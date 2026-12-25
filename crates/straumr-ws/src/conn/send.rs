@@ -703,6 +703,9 @@ impl Connection {
     /// assert_eq!(conn.output(), b"bc");
     /// ```
     pub fn advance_output(&mut self, n: usize) {
+        if n > 0 {
+            self.output_moved();
+        }
         if let Err(error) = self.writer.queue.advance(n) {
             // This cannot return the error. Without a note of it the next poll
             // would report a connection that closed for no reason.

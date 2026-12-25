@@ -109,6 +109,16 @@ that came during a write is taken for silence. Nobody waits within a `without_wa
 around the exchange. A transport that has the mark and does not say how to wait gives a timeout
 after such a step. Without the mark the WebSocket waits for input alone.
 
+A driver can have timers of its own, as the blocking WebSocket has, and a call that waits has to
+return for them. It makes the call within a `straumr_time::Operation`, whose `Bound` holds for this
+thread. The transport asks `Waits::until` before it waits and gets the earlier of that end and its
+own. If the bound was first, the `WouldBlock` carries a mark for that one use of it, also through a
+`TlsStream`, and so does that of the read that a write without room leads to. Only the driver
+that set the bound knows the mark, by `Operation::cut`. It does its work and makes the call again,
+which has what was left of the transport's own timeout. So a timeout without the mark is the
+transport's, and is the caller's to hear of. A write that a deadline has ended for good is not
+tried once more at its end, and any other is. A transport that does not ask cannot be interrupted.
+
 A stream that is polled waits with `Pending`, so a timeout that it returns itself, as the
 system does of a connection that is dead, has ended it, for a read too. The sockets of
 straumr-http and the drivers of straumr-ws report it as above. So it is no limit of ours

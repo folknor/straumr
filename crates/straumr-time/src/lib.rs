@@ -20,7 +20,9 @@ pub use clock::{Alarm, Clock, Cutoff, Limit, Sleep};
 pub use over::{ended_by, lasting, over, poll_stream};
 #[cfg(feature = "socket")]
 pub use socket::{Socket, TimedSocket};
-pub use waits::{Exchanged, Step, Waits, Watch, exchange, without_waiting};
+pub use waits::{
+    Bound, Exchanged, Operation, Step, Until, Waits, Watch, Way, exchange, without_waiting,
+};
 
 /// The longest step in waiting for a deadline. Some timers refuse or overflow
 /// on a distant instant, though the clock can represent it.

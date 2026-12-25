@@ -55,6 +55,10 @@ transports participate in that mechanism. When a write finds no room,
 `exchange` drives both directions under the earliest read deadline. Its
 `Watch` measures waits and spaces out repeated wakeups without progress.
 
+`Operation` lets a driver with timers of its own have a blocking read or write return by a
+`Bound`, through the same layers, and tells that from a timeout of the transport, which is
+kept for the next call. A transport takes part by asking `Waits::until` before it waits.
+
 ## Features
 
 With no features enabled, `straumr-time` has no dependencies.

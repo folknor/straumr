@@ -184,6 +184,13 @@ impl Dialer {
     /// or `wss`, and for a tunnel
     /// ([`RouteRequirement::Tunnel`](straumr_http::RouteRequirement::Tunnel)).
     ///
+    /// Make a connector once, and give clones of its `Arc` to every dialer and every
+    /// reconnect. That of `straumr-proxy` remembers which logins a proxy has refused and
+    /// which proxies are down. One made anew for each attempt knows neither: it can send a
+    /// refused password again and again, until the account is locked.
+    /// `HttpConnector::shared_system` there (feature `system-trust`) makes one that goes by the
+    /// proxy settings and the trust of this machine.
+    ///
     /// # Examples
     ///
     /// ```
@@ -685,7 +692,7 @@ pub(crate) mod blocking {
         task::{Wake, Waker, ready},
         time::Instant,
     };
-    use straumr_time::{Deadline, Waits, Watch};
+    use straumr_time::{Deadline, Until, Waits, Watch, Way};
 
     /// Opens a connection to a `ws://` or `wss://` URL and returns it ready
     /// to use, with the subprotocol the server selected.
@@ -694,9 +701,9 @@ pub(crate) mod blocking {
     /// keepalive. It can be used again: every call sends a fresh nonce in
     /// place of its own.
     ///
-    /// The deadline of `dialer` ends with this call. To have the keepalive
-    /// tick, set [`Stream::set_read_timeout`] on
-    /// [`get_mut`](WebSocket::get_mut).
+    /// The deadline of `dialer` ends with this call. After it the keepalive runs by itself
+    /// while [`WebSocket::read`] waits. [`Stream::set_read_timeout`] on
+    /// [`get_mut`](WebSocket::get_mut) is for a read that is to return before anything comes.
     ///
     /// # Errors
     ///
@@ -942,23 +949,32 @@ pub(crate) mod blocking {
             result
         }
 
+        fn until(&self, way: Way, timeout: Option<Duration>) -> Until {
+            let timeout = timeout.unwrap_or(Duration::MAX);
+            let own = Cutoff::after(Arc::clone(&self.clock), timeout).end();
+            self.waits.until(way, own, || self.clock.now())
+        }
+
         fn output<T>(
             &mut self,
             mut poll: impl FnMut(Pin<&mut Box<dyn Duplex>>, &mut Context<'_>) -> Poll<io::Result<T>>,
         ) -> io::Result<T> {
+            let until =
+                (!self.waits.suspended()).then(|| self.until(Way::Write, self.write_timeout));
             let io = &mut self.io;
             let poll = |cx: &mut Context<'_>| poll(Pin::new(&mut *io), cx);
-            let done = if self.waits.suspended() {
-                attempt(&self.wakes, poll)
-            } else {
-                wait(&self.clock, self.write_timeout, poll)
+            let done = match until {
+                None => attempt(&self.wakes, poll).ok_or_else(|| self.waits.no_room()),
+                Some(until) => {
+                    wait(&self.clock, &until, poll).ok_or_else(|| self.waits.no_room_by(&until))
+                }
             };
             match done {
-                None => {
+                Err(no_room) => {
                     self.room_awaited = true;
-                    Err(self.waits.no_room())
+                    Err(no_room)
                 }
-                Some(done) => {
+                Ok(done) => {
                     // The success takes the wake with it that a wait for room counts
                     // on, and more may be waiting for that room than this call knows.
                     if self.room_awaited && done.is_ok() {
@@ -1000,37 +1016,37 @@ pub(crate) mod blocking {
     /// the time is over. What the stream itself calls a timeout is its end.
     fn wait<T>(
         clock: &Arc<dyn Clock>,
-        timeout: Option<Duration>,
+        until: &Until,
         mut poll: impl FnMut(&mut Context<'_>) -> Poll<io::Result<T>>,
     ) -> Option<io::Result<T>> {
-        let work = poll_fn(|cx| poll_stream(poll(cx), cx).map(Some));
-        match timeout {
-            None => future::block_on(work),
-            Some(timeout) => {
-                let end = Cutoff::after(Arc::clone(clock), timeout);
-                // Poll I/O first, even at expiry. A ready write has taken
-                // bytes the caller would send twice if Cutoff::race turned
-                // that success into a timeout.
-                future::block_on(future::or(work, async {
-                    end.wait().await;
-                    None
-                }))
+        let end = until.end();
+        let mut alarm = Cutoff::after(Arc::clone(clock), Duration::MAX).alarm();
+        alarm.set(end);
+        future::block_on(poll_fn(|cx| {
+            if !until.last_look() && end.passed(clock.now()) {
+                // Past the end nothing is begun.
+                return Poll::Ready(None);
             }
-        }
+            // Poll I/O first, even at expiry. A ready write has taken
+            // bytes the caller would send twice if Cutoff::race turned
+            // that success into a timeout.
+            if let Poll::Ready(done) = poll_stream(poll(cx), cx) {
+                return Poll::Ready(Some(done));
+            }
+            alarm.poll(cx).map(|()| None)
+        }))
     }
 
     impl io::Read for Stream {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let until = self.until(Way::Read, self.read_timeout);
             let io = &mut self.io;
             let poll = |cx: &mut Context<'_>| Pin::new(&mut *io).poll_read(cx, buf);
-            let mut expired = io::ErrorKind::TimedOut;
-            let done = if self.waits.suspended() {
-                expired = io::ErrorKind::WouldBlock;
-                let timeout = self.read_timeout.unwrap_or(Duration::MAX);
-                let end = Cutoff::after(Arc::clone(&self.clock), timeout).end();
+            let suspended = self.waits.suspended();
+            let done = if suspended {
                 let done = attempt(&self.wakes, poll);
                 if done.is_none() {
-                    self.waits.no_input(end, || {
+                    self.waits.no_input(&until, || {
                         // budget: fixed: two handles in a box
                         Box::new(Woken {
                             wakes: Arc::clone(&self.wakes),
@@ -1040,9 +1056,15 @@ pub(crate) mod blocking {
                 }
                 done
             } else {
-                wait(&self.clock, self.read_timeout, poll)
+                wait(&self.clock, &until, poll)
             };
-            done.unwrap_or_else(|| Err(expired.into()))
+            done.unwrap_or_else(|| {
+                Err(if suspended || until.bounded() {
+                    self.waits.nothing_by(&until)
+                } else {
+                    io::ErrorKind::TimedOut.into()
+                })
+            })
         }
     }
 

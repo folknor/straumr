@@ -265,6 +265,8 @@ pub struct AcceptPolicy {
     require_protocol: bool,
     limits: Limits,
     keepalive: Keepalive,
+    /// None is off.
+    write_timeout: Option<std::time::Duration>,
     /// Allowed `Host` authorities, validated; empty means any.
     hosts: std::sync::Arc<[straumr_http_core::grammar::OwnedAuthority]>,
     /// Whether the endpoint is reached over TLS, when known.
@@ -565,6 +567,23 @@ impl AcceptPolicy {
         self
     }
 
+    /// Sets the write timeout of accepted connections, which is off otherwise: see
+    /// [`Connection::with_write_timeout`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Duration;
+    ///
+    /// let policy = straumr_ws::AcceptPolicy::new().with_write_timeout(Duration::from_secs(10));
+    /// # let _ = policy;
+    /// ```
+    #[must_use]
+    pub fn with_write_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.write_timeout = straumr_time::limit(timeout);
+        self
+    }
+
     /// Removes the Host restriction, restoring the default of accepting any valid Host.
     #[must_use]
     pub fn any_host(mut self) -> Self {
@@ -708,7 +727,7 @@ impl AcceptPolicy {
         &self.limits
     }
 
-    /// A server [`Connection`] with this policy's limits and keepalive: for
+    /// A server [`Connection`] with this policy's limits and timeouts: for
     /// an HTTP server that wrote the `101` itself, after
     /// [`check`](Self::check).
     ///
@@ -725,6 +744,7 @@ impl AcceptPolicy {
         Connection::server()
             .with_limits(self.limits)
             .with_keepalive(self.keepalive)
+            .with_write_timeout(self.write_timeout.unwrap_or(std::time::Duration::MAX))
     }
 
     /// Decides on a validated request without writing anything: for an

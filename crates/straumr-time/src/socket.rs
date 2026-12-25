@@ -1,7 +1,7 @@
 #[cfg(unix)]
 use crate::sockets::{SAMPLE, timespec};
 use crate::{
-    Deadline, Waits, Watch, over,
+    Deadline, Waits, Watch, Way, over,
     sockets::{PACE, READABLE, STEP, first, no_linger, wait},
 };
 use rustix::event::PollFlags;
@@ -89,6 +89,9 @@ family!(UnixStream, SAMPLE, |_: &UnixStream| Ok(()));
 /// makes a promise with it: see [`without_waiting`](crate::without_waiting). In there no call
 /// waits, whatever its timeout or deadline, and `WouldBlock` is said at once. With
 /// [`exchange`](crate::exchange) that stream can wait for input and for room together.
+///
+/// A driver with timers of its own can have a call return earlier, whatever the timeouts
+/// are: see [`Operation`](crate::Operation).
 ///
 /// ```
 /// use std::{io::{ErrorKind, Read}, net::{TcpListener, TcpStream}, time::Duration};
@@ -189,12 +192,16 @@ impl<S: Socket> TimedSocket<S> {
         if buf.is_empty() {
             return Ok(0);
         }
-        let read = self.call(READABLE, end, true, |socket| socket.read(buf));
-        if matches!(&read, Err(error) if error.kind() == ErrorKind::WouldBlock) {
-            self.waits
-                .no_input(end, || Box::new(BothWays(Arc::downgrade(&self.socket))));
-        }
-        read
+        let until = self.waits.until(Way::Read, end, Instant::now);
+        let read = self.call(READABLE, until.end(), true, |socket| socket.read(buf));
+        read.map_err(|error| match error.kind() {
+            ErrorKind::WouldBlock => {
+                self.waits
+                    .no_input(&until, || Box::new(BothWays(Arc::downgrade(&self.socket))));
+                self.waits.nothing_by(&until)
+            }
+            _ => error,
+        })
     }
 
     /// A write that waits until `end` and not for the write timeout. Once it has seen that
@@ -209,9 +216,21 @@ impl<S: Socket> TimedSocket<S> {
             return Ok(0);
         }
         let data = first(data);
-        let written = self.call(PollFlags::OUT, end, look_again, |socket| socket.write(data));
+        if self.waits.suspended() {
+            // It does not wait, so nothing but the socket ends it.
+            let written = self.call(PollFlags::OUT, end, look_again, |socket| socket.write(data));
+            return written.map_err(|error| match error.kind() {
+                ErrorKind::WouldBlock => self.waits.no_room(),
+                _ => error,
+            });
+        }
+        let until = self.waits.until(Way::Write, end, Instant::now);
+        let look_again = look_again && until.last_look();
+        let written = self.call(PollFlags::OUT, until.end(), look_again, |socket| {
+            socket.write(data)
+        });
         written.map_err(|error| match error.kind() {
-            ErrorKind::WouldBlock => self.waits.no_room(),
+            ErrorKind::WouldBlock => self.waits.no_room_by(&until),
             _ => error,
         })
     }
@@ -733,14 +752,14 @@ mod tests {
 
     #[test]
     fn an_exchange_waits_for_input_and_for_room() {
-        use crate::Exchanged::{Done, NotNow};
+        use crate::Exchanged::Done;
         let (mut near, mut far) = pair();
         let full = fill(&mut near);
 
         near.set_read_timeout(Some(MS * 60));
         let start = Instant::now();
         let ended = crate::exchange(&full, |last| both_ways(&mut near, last, false));
-        assert!(matches!(ended, NotNow), "{ended:?}");
+        assert!(matches!(ended, crate::Exchanged::NotNow(_)), "{ended:?}");
         assert!(start.elapsed() >= MS * 60);
 
         near.set_read_timeout(None);

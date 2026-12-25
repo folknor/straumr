@@ -11,6 +11,10 @@ use straumr_time::Cutoff;
 
 use crate::{AcceptPolicy, Accepted, Acceptor, ClientHandshake, ClientOpening, Connection, Error};
 
+/// The time that `accept`, `accept_with`, `connect` and `connect_with` have for the whole
+/// opening handshake, in both drivers. Their `_until` forms take any other.
+pub const OPENING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub(crate) trait OpeningIo {
     fn poll_read(&mut self, cx: &mut Context<'_>, chunk: &mut [u8]) -> Poll<io::Result<usize>>;
     fn poll_write(&mut self, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>>;

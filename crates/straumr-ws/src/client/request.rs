@@ -1,5 +1,5 @@
 use crate::fields;
-use core::fmt;
+use core::{fmt, time::Duration};
 
 use crate::{
     AcceptKey, ConfigError, Connection, Keepalive, Limits, WsError, accept_key,
@@ -41,6 +41,7 @@ pub struct ClientHandshake {
     /// What the resulting connection starts with.
     limits: Limits,
     keepalive: Keepalive,
+    write_timeout: Duration,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,6 +100,7 @@ impl ClientHandshake {
             headers: Vec::new(),
             limits: Limits::new(),
             keepalive: Keepalive::new(),
+            write_timeout: Duration::MAX,
         }
     }
 
@@ -158,6 +160,23 @@ impl ClientHandshake {
     #[must_use]
     pub fn with_keepalive(mut self, keepalive: Keepalive) -> Self {
         self.keepalive = keepalive;
+        self
+    }
+
+    /// Sets the write timeout of the resulting connection, which is off otherwise: see
+    /// [`Connection::with_write_timeout`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Duration;
+    ///
+    /// let request = straumr_ws::ClientHandshake::template().with_write_timeout(Duration::from_secs(10));
+    /// # let _ = request;
+    /// ```
+    #[must_use]
+    pub fn with_write_timeout(mut self, timeout: Duration) -> Self {
+        self.write_timeout = timeout;
         self
     }
 
@@ -337,7 +356,7 @@ impl ClientHandshake {
     }
 
     /// The client [`Connection`] for a verified response, with this
-    /// handshake's limits and keepalive, and masking keys from the operating
+    /// handshake's limits and timeouts, and masking keys from the operating
     /// system.
     ///
     /// # Errors
@@ -361,9 +380,7 @@ impl ClientHandshake {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn connection(&self) -> Result<Connection, crate::WsError> {
-        Ok(Connection::try_client()?
-            .with_limits(self.limits)
-            .with_keepalive(self.keepalive))
+        Ok(self.configure(Connection::try_client()?))
     }
 
     /// Makes a client connection using the caller's cryptographic source
@@ -372,9 +389,14 @@ impl ClientHandshake {
         &self,
         fill: impl Fn(&mut [u8]) -> Result<(), crate::EntropyError> + Send + Sync + 'static,
     ) -> Result<Connection, crate::WsError> {
-        Ok(Connection::try_client_with_entropy(fill)?
+        Ok(self.configure(Connection::try_client_with_entropy(fill)?))
+    }
+
+    fn configure(&self, connection: Connection) -> Connection {
+        connection
             .with_limits(self.limits)
-            .with_keepalive(self.keepalive))
+            .with_keepalive(self.keepalive)
+            .with_write_timeout(self.write_timeout)
     }
 }
 /// Header names only: extra headers carry credentials (`Authorization`,

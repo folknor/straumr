@@ -154,7 +154,8 @@ fn every_blocking_handshake_gets_its_timeout() {
     assert!(error.is_timeout(), "{error:?}");
 }
 
-/// TLS keeps an interruption to itself, so only a timeout lets the timers above it run.
+/// TLS keeps an interruption to itself, and no timeout is set. The timers of the connection
+/// reach the socket all the same.
 #[test]
 fn the_keepalive_of_a_websocket_ticks_over_tls() {
     let identity = Identity::self_signed(&["localhost"]).unwrap();
@@ -181,19 +182,15 @@ fn the_keepalive_of_a_websocket_ticks_over_tls() {
     socket.set_read_timeout(Some(LIMIT));
     let mut tls = TlsStream::new(socket, Connection::client(&config).unwrap()).unwrap();
     let error = under_signals(move || {
-        tls.get_mut().set_read_timeout(Some(TIMEOUT / 2));
+        // Nothing else makes a read return.
+        tls.get_mut().set_read_timeout(None);
         let keepalive = Keepalive::new()
             .with_ping_interval(NonZeroDuration::new(TIMEOUT).unwrap())
             .with_idle_timeout(TIMEOUT * 15);
         let connection = ClientHandshake::try_new().unwrap().connection().unwrap();
-        let mut ws =
-            blocking::WebSocket::from_upgraded(tls, &[], connection).with_keepalive(keepalive);
-        let error = loop {
-            match ws.read() {
-                Err(error) if error.is_timeout() => {}
-                result => break result.unwrap_err(),
-            }
-        };
+        let mut ws = blocking::WebSocket::from_upgraded(tls, &[], connection);
+        ws.set_keepalive(keepalive);
+        let error = ws.read().unwrap_err();
         ws.into_inner().close().unwrap();
         error
     });
@@ -374,4 +371,44 @@ fn what_came_while_the_process_was_stopped_is_read() {
     reader.signal(Signal::CONT);
     let said = reader.said();
     assert!(said.contains("the read gave Ok(1)"), "{said}");
+}
+
+/// The deadline of an opening holds through TLS too, whatever the timeouts of the socket.
+#[test]
+fn an_opening_over_tls_gets_its_deadline() {
+    for own in [None, Some(Duration::ZERO)] {
+        let identity = Identity::self_signed(&["localhost"]).unwrap();
+        let mut roots = RootCertStore::new();
+        roots.add_pem(&identity.certificate_pem()).unwrap();
+        let acceptor = Acceptor::new(identity).unwrap();
+        let (socket, listener) = silent();
+        let (done, end) = mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let stream = acceptor
+                .accept(listener.accept().unwrap().0, LIMIT)
+                .unwrap();
+            end.recv().ok();
+            drop(stream);
+        });
+        let config = ClientConfig::builder(ClientPolicy::public())
+            .roots(roots)
+            .server_name("localhost")
+            .build()
+            .unwrap();
+        let mut socket = TimedSocket::new(socket).unwrap();
+        socket.set_read_timeout(Some(LIMIT));
+        let mut tls = TlsStream::new(socket, Connection::client(&config).unwrap()).unwrap();
+        tls.get_mut().set_read_timeout(own);
+        let (error, took) = under_signals(move || {
+            let begun = Instant::now();
+            let handshake = ClientHandshake::try_new().unwrap();
+            let opened =
+                blocking::connect_until(tls, "localhost", "/", &handshake, begun + TIMEOUT);
+            (opened.unwrap_err(), begun.elapsed())
+        });
+        assert!(error.is_timeout(), "{error:?}");
+        assert!(took >= TIMEOUT, "{took:?}");
+        drop(done);
+        server.join().unwrap();
+    }
 }

@@ -920,38 +920,34 @@ for listeners on both servers.
 
 Bench: N/A
 
-## HTTP-129 - A keepalive on the blocking driver does nothing until three other things are set
+## HTTP-129 - Nothing can interrupt a blocking WebSocket over a stream that takes no part in the bounds
+
+*From `ws`; paths relative to `crates/`.*
+
+The keepalive, message, close and write timeouts of `straumr_ws::blocking` run while a call waits, over a stream that asks
+`straumr_time::Waits::until` how long it may wait: `TimedSocket`, also under a blocking `TlsStream`, and
+`dial::blocking::Stream`. Over any other they are looked at between calls only, and never without a read timeout:
+
+- the blocking `Stream` of an upgrade in `straumr-server/src/web/blocking.rs`, whose reads and writes keep their time by
+  `Deadline` and `left` and do not ask. Its default read timeout is a day, so a keepalive set there does as good as nothing.
+  Move: a `Waits` in it, `until` in `read` and `output`, and `nothing_by` and `no_room_by` for the errors. A parked session
+  waits for nothing and is not concerned. Enforced by: a test in which the only thing set is the keepalive;
+- a bare `TcpStream`, and any stream of a caller. `WebSocket<S: Read + Write>` cannot tell them apart. A trait in place of
+  `Read + Write` would say at compile time which streams keep to the timers, at the price of a wrapper for every foreign
+  type.
+
+Bench: N/A
+
+## HTTP-130 - The time limit of a blocking WebSocket opening cannot interrupt every stream
 
 *From `ws`; paths relative to `crates/straumr-ws/`.*
 
-`Keepalive::with_ping_interval(30 s)` in a `ClientHandshake` given to `blocking::dial` is accepted and never
-fires: `Stream` starts with `read_timeout: None`, and timers run only between reads. The same goes for the idle
-timeout, the message timeout of 60 s that protects memory, and the close timeout of 5 s. Everything "on by default"
-is off by default there. It is documented, in the module text, the README, the guide and on `dial`, which is
-four places for a trap that the code could close.
+`accept`, `accept_with`, `connect` and `connect_with` have 10 s in both drivers. On the blocking one that ends a wait only
+over the streams that HTTP-129 names as taking part. Over a bare `TcpStream` a peer that says nothing still keeps
+the thread, which the page of `accept` says. The trait of HTTP-129 would refuse that at compile time, as `Punctual` does for
+`accept_until` and `connect_until`.
 
-The driver has all it needs. For a stream that can wait with a clock (`TimedSocket`, `dial::blocking::Stream`,
-whatever has `straumr_time::Waits`) one read could be bounded by the earlier of the stream's own timeout and
-`Connection::next_deadline`, tick, and go on. Then a `Keepalive` works by itself, a Ping is late by nothing, and
-the rule of HTTP-126 shrinks to "above the ping interval plus a round trip". Only a bare `Read + Write` would keep today's
-terms. That is a real change of the blocking pump, and the right one. Enforced by: a test in which the only
-thing set is the keepalive.
-
-Bench: PARTLY - `brokkr bench ws-blocking-idle --ping-interval 5000 --read-timeout 0,100 --seconds 30`: keepalive_pongs is 0 without a read timeout today and has to be about 6 for each connection after a fix, with reads and vol_cs_delta (sidecar) no higher than the Pings need. Missed: the idle, message and close timeouts.
-
-## HTTP-130 - A WebSocket opening has a time limit only where it is asked for
-
-*From `ws`; paths relative to `crates/straumr-ws/`.*
-
-Default for the opening handshake in the family: server 10 s, `Dialer` 30 s, HTTP client 10 s, proxy 9 s. In this
-crate `accept`, `accept_with`, `connect` and `connect_with`, in both drivers, have none. The Tokio ones say so
-at `accept`. The blocking `accept`, the shortest way to a server and the one the module text shows, does not say it
-on its own page, nor does the client in `connect`. A silent peer keeps the thread.
-
-Move: make the deadline a parameter of the plain functions (`Duration::MAX` or `Cutoff` for never) and drop the
-`_until` pair, so that nobody gets the unbounded one by choosing the shorter name. Enforced by: the signature.
-
-Bench: PARTLY - `brokkr bench ws-handshake --driver blocking,tokio --side server,client`: us_per_handshake, what a deadline on every opening adds. Missed: the silent peer itself, which no bench has.
+Bench: PARTLY - `brokkr bench ws-handshake --driver blocking,tokio --side server,client`: us_per_handshake, what the limit on every opening adds.
 
 ## HTTP-133 - A refusal that straumr-http can read is a protocol error here
 
@@ -1067,17 +1063,13 @@ Bench: PARTLY - `brokkr bench ws-messages --content ping --size 8 --driver tokio
 
 Bench: N/A
 
-## HTTP-154 - Two moves that would settle most of the WebSocket findings
+## HTTP-154 - A move that would settle most of the WebSocket findings
 
 *From `ws`; paths relative to `crates/straumr-ws/`.*
 
-Two moves take most of the list with them.
+One move takes most of the list with it: **one settings object, checked once.** `Limits`, `Keepalive`, the write timeout, the
+opening's deadline and head budget and the clock are given at several places in three forms, and their relations (frame and
+message, idle and ping, message and output) are prose. A `Settings` with private fields and a `build` that refuses
+contradictions, taken by `AcceptPolicy`, `ClientHandshake` and `Dialer` alike, answers HTTP-133 and HTTP-145.
 
-1. **One settings object, checked once.** `Limits`, `Keepalive`, the opening's deadline and head budget and the clock are
-   given at four places in three forms, and their relations (frame and message, idle and ping, read timeout and
-   keepalive, message and output) are prose. A `Settings` with private fields and a `build` that refuses contradictions,
-   taken by `AcceptPolicy`, `ClientHandshake` and `Dialer` alike, answers BUG-045, BUG-046, BUG-048, HTTP-126, HTTP-128, HTTP-130 to HTTP-134 and HTTP-145.
-2. **A blocking pump that waits until the engine's next deadline.** Then both drivers have the same contract, the keepalive
-   works where it is set, and a page of the blocking module text goes away. That answers HTTP-126 and HTTP-129, and HTTP-150 on the way.
-
-Bench: PARTLY - the second move: `brokkr bench ws-blocking-idle --ping-interval 5000 --read-timeout 0,100 --seconds 30` (keepalive_pongs, reads, vol_cs_delta of the sidecar) and `brokkr bench ws-messages --driver blocking` (wall, which must not rise). Missed: idle, message and close timeouts; the first move is API.
+Bench: N/A

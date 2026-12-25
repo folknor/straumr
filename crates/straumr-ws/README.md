@@ -57,31 +57,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-The dialer timeout covers only the opening handshake. After that, the blocking
-driver uses the stream's read and write timeouts, and `Keepalive` pings/idle
-checks run around each `read` call. So set both timeouts and loop on `read`, following
-the [idle timeout rule](https://docs.rs/straumr-ws/latest/straumr_ws/struct.Keepalive.html#method.with_idle_timeout). The Tokio driver runs its own timer.
+The dialer timeout covers only the opening handshake. After that, a `Keepalive` on the
+`ClientHandshake` sends pings and lets a silent server go while `read` waits, in both
+drivers, and `with_write_timeout` ends a connection whose peer has stopped reading. Both
+work without any timeout on the stream. On the blocking driver that takes a stream which can be
+interrupted: that of `dial`, or a `TimedSocket`, also under a blocking `TlsStream`. The timeouts
+set here are for calls that are to return before that. `set_keepalive` changes the timers of an
+open connection.
 
 ## A server
 
 ```rust,no_run
-use std::{net::TcpListener, thread, time::{Duration, Instant}};
-use straumr_ws::{AcceptPolicy, Endpoint, Transport, blocking::{self, TimedSocket}};
+use std::{net::TcpListener, thread, time::Duration};
+use straumr_ws::{AcceptPolicy, Endpoint, Keepalive, Transport, blocking::{self, TimedSocket}};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let policy = AcceptPolicy::new()
         .with_hosts(&["localhost:8081", "127.0.0.1:8081"])?
-        .with_endpoint(Endpoint::Known(Transport::Plain));
+        .with_endpoint(Endpoint::Known(Transport::Plain))
+        // A client that is silent for longer is let go, and one that does not read.
+        .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_secs(300)))
+        .with_write_timeout(Duration::from_secs(30));
     let listener = TcpListener::bind("127.0.0.1:8081")?;
     for stream in listener.incoming() {
-        // Its timeouts hold whatever signals come, which those of a `TcpStream` do not.
-        let (mut stream, policy) = (TimedSocket::new(stream?)?, policy.clone());
-        // For after the opening. A client that is silent for longer is let go.
-        stream.set_read_timeout(Some(Duration::from_secs(300)));
-        stream.set_write_timeout(Some(Duration::from_secs(30)));
+        // The timers cannot interrupt a bare `TcpStream`.
+        let (stream, policy) = (TimedSocket::new(stream?)?, policy.clone());
         thread::spawn(move || -> Result<(), straumr_ws::Error> {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            let (mut ws, _request) = blocking::accept_until(stream, &policy, deadline)?;
+            // It has 10 seconds. `accept_until` takes any other deadline.
+            let (mut ws, _request) = blocking::accept_with(stream, &policy)?;
             loop {
                 let message = ws.read()?;
                 if message.is_data() {
@@ -125,8 +128,7 @@ default (`with_max_message`), in one frame or in many: the frame limit follows
 the message limit unless you set it with `try_with_max_frame`.
 `try_with_max_frame`, `try_with_send_frame` and `try_with_input_buffer` return
 `InvalidLimit` with the requested value and inclusive bounds on error. A message that is
-still incomplete after 60 s times out (`Keepalive::DEFAULT_MESSAGE_TIMEOUT`,
-checked around reads on the blocking driver), so raise
+still incomplete after 60 s times out (`Keepalive::DEFAULT_MESSAGE_TIMEOUT`), so raise
 `Keepalive::with_message_timeout` as well for large messages on slow
 connections. WebSocket extensions (including compression) are not supported.
 

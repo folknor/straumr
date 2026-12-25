@@ -833,7 +833,12 @@ fn test_the_clock_of_the_dialer_runs_the_open_connection() {
         assert!(ws.read().unwrap_err().is_timeout());
     }
     let e = ws.read().unwrap_err();
-    assert_eq!(clock.now() - received, HOUR);
+    // The engine counts in whole milliseconds, and may be one ahead.
+    let took = clock.now() - received;
+    assert!(
+        took <= HOUR && took + Duration::from_millis(1) > HOUR,
+        "{took:?}"
+    );
     assert!(
         matches!(e, Error::Protocol(WsError::IdleTimeout)),
         "blocking {e:?}"

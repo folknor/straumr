@@ -153,6 +153,7 @@ impl Connection {
         };
         self.writer.phase = Phase::Closed { by, transport };
         self.writer.abandon_output();
+        self.output_moved();
     }
 
     /// Expiry alone can end the transport wait only *after* the parser
@@ -173,6 +174,7 @@ impl Connection {
                 transport: TransportEnd::TimedOut,
             };
             self.writer.abandon_output();
+            self.output_moved();
         }
     }
 

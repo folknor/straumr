@@ -2422,3 +2422,151 @@ async fn test_driver_clock_interrupted_shutdown_at_expiry() {
     ));
     ws.finish().await.unwrap();
 }
+
+/// A pipe that is full from the start. What the peer reads makes room.
+async fn full() -> (DuplexStream, DuplexStream) {
+    use tokio::io::AsyncWriteExt;
+    let (mut near, far) = tokio::io::duplex(8);
+    near.write_all(&[0; 8]).await.unwrap();
+    (near, far)
+}
+
+fn is_write_timeout<T>(result: &Result<T, Error>) -> bool {
+    matches!(result, Err(Error::Protocol(WsError::WriteTimeout)))
+}
+
+const WRITE: Duration = Duration::from_secs(10);
+
+/// The peer reads nothing. The time counts from the last byte it took.
+#[tokio::test(start_paused = true)]
+async fn test_async_write_timeout_ends_a_send() {
+    use tokio::io::AsyncReadExt;
+    let (near, mut far) = full().await;
+    let conn = Connection::server().with_write_timeout(WRITE);
+    let mut ws = WebSocket::from_upgraded(near, &[], conn);
+    let begun = tokio::time::Instant::now();
+    let (sent, _far) = tokio::join!(ws.send("0123456789"), async {
+        tokio::time::sleep(WRITE / 2).await;
+        far.read_exact(&mut [0; 4]).await.unwrap();
+        far
+    });
+    assert!(is_write_timeout(&sent), "{sent:?}");
+    let took = begun.elapsed();
+    assert!(took >= WRITE * 3 / 2 && took < WRITE * 2, "{took:?}");
+    assert!(is_write_timeout(&ws.send("x").await));
+    assert!(is_write_timeout(&ws.recv().await.unwrap()));
+    assert!(ws.recv().await.is_none());
+}
+
+/// A send that is given up and made again does not start the time over, and one that
+/// nobody has made for long loses no peer that has room by then.
+#[tokio::test(start_paused = true)]
+async fn test_async_write_timeout_survives_cancellation() {
+    use tokio::io::AsyncReadExt;
+    let conn = || Connection::server().with_write_timeout(WRITE);
+    let (near, _far) = full().await;
+    let mut ws = WebSocket::from_upgraded(near, &[], conn());
+    ws.feed("0123456789").await.unwrap();
+    let begun = tokio::time::Instant::now();
+    let end = loop {
+        if let Ok(end) = tokio::time::timeout(WRITE / 4, ws.flush()).await {
+            break end;
+        }
+    };
+    assert!(is_write_timeout(&end), "{end:?}");
+    assert!(begun.elapsed() < WRITE * 5 / 4);
+
+    let (near, mut far) = full().await;
+    let mut ws = WebSocket::from_upgraded(near, &[], conn());
+    ws.feed("0123").await.unwrap();
+    assert!(once(pin!(ws.flush())).await.is_pending());
+    tokio::time::sleep(WRITE * 3).await;
+    far.read_exact(&mut [0; 8]).await.unwrap();
+    ws.flush().await.unwrap();
+}
+
+/// It covers the Pong that a receive writes, and both halves hear of it.
+#[tokio::test(start_paused = true)]
+async fn test_async_write_timeout_covers_what_a_receive_writes() {
+    use tokio::io::AsyncWriteExt;
+    let (near, mut far) = full().await;
+    let conn = Connection::server().with_write_timeout(WRITE);
+    let (mut recv, mut send) = WebSocket::from_upgraded(near, &[], conn).split();
+    far.write_all(&client_frame(9, true, b"")).await.unwrap();
+    let begun = tokio::time::Instant::now();
+    let receiver = async {
+        assert!(matches!(recv.recv().await, Some(Ok(Message::Ping(_)))));
+        recv.recv().await
+    };
+    let (end, sent) = tokio::join!(receiver, send.send("behind it"));
+    assert!(is_write_timeout(&end.unwrap()) && is_write_timeout(&sent));
+    assert!(begun.elapsed() >= WRITE && begun.elapsed() < WRITE * 5 / 4);
+}
+
+/// A receiver that waits without any timer gets one, from either half, and it counts from
+/// then on.
+#[tokio::test(start_paused = true)]
+async fn test_async_keepalive_can_be_changed_while_a_receive_waits() {
+    let second = Duration::from_secs(1);
+    let idle = |n: u32| Keepalive::new().with_idle_timeout(second * n);
+    let ends_at = |begun: tokio::time::Instant, seconds: u32| {
+        let took = begun.elapsed();
+        assert!(
+            took >= second * seconds && took < second * (seconds + 1),
+            "{took:?}"
+        );
+    };
+    let (near, _far) = tokio::io::duplex(64);
+    let (mut recv, mut send) = WebSocket::from_upgraded(near, &[], Connection::server()).split();
+    let begun = tokio::time::Instant::now();
+    let setter = async {
+        tokio::time::sleep(second * 100).await;
+        send.set_keepalive(idle(50));
+        // And with a later one armed, then an earlier one.
+        tokio::time::sleep(second * 20).await;
+        send.set_keepalive(idle(60));
+        tokio::time::sleep(second * 10).await;
+        send.set_keepalive(idle(5));
+    };
+    let (end, ()) = tokio::join!(recv.recv(), setter);
+    assert!(matches!(
+        end,
+        Some(Err(Error::Protocol(WsError::IdleTimeout)))
+    ));
+    ends_at(begun, 135);
+
+    // Before the split, and by the receiving half, with a Ping.
+    let (near, mut far) = tokio::io::duplex(64);
+    let mut ws = WebSocket::from_upgraded(near, &[], Connection::server());
+    ws.set_keepalive(idle(50));
+    let (mut recv, _send) = ws.split();
+    tokio::time::sleep(second * 100).await;
+    let interval = straumr_ws::NonZeroDuration::new(second * 5).unwrap();
+    recv.set_keepalive(idle(8).with_ping_interval(interval));
+    let begun = tokio::time::Instant::now();
+    assert!(matches!(
+        recv.recv().await,
+        Some(Err(Error::Protocol(WsError::IdleTimeout)))
+    ));
+    ends_at(begun, 8);
+    let mut ping = [0; 2];
+    tokio::io::AsyncReadExt::read_exact(&mut far, &mut ping)
+        .await
+        .unwrap();
+    assert_eq!(ping, [0x89, 8]);
+}
+
+/// Nobody asked for a time limit, and a silent peer is let go all the same.
+#[tokio::test(start_paused = true)]
+async fn test_async_plain_openings_have_a_time_limit() {
+    use straumr_ws::OPENING_TIMEOUT;
+    let begun = tokio::time::Instant::now();
+    let (near, _far) = tokio::io::duplex(4096);
+    assert!(ws::accept(near).await.unwrap_err().is_timeout());
+    assert!(begun.elapsed() >= OPENING_TIMEOUT);
+    let (near, _far) = tokio::io::duplex(4096);
+    let error = ws::connect(near, "a.example", "/").await.unwrap_err();
+    assert!(error.is_timeout());
+    let took = begun.elapsed();
+    assert!(took >= OPENING_TIMEOUT * 2 && took < OPENING_TIMEOUT * 3);
+}

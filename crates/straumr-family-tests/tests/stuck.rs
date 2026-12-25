@@ -102,8 +102,8 @@ fn talk<C, P>(
     let clock = HandClock::new();
     let time = Arc::clone(&clock);
     let connection = ClientHandshake::try_new().unwrap().connection().unwrap();
-    let mut ws = WebSocket::from_upgraded_with_clock(client, &[], connection, move || time.time())
-        .with_keepalive(Keepalive::new().with_idle_timeout(IDLE));
+    let mut ws = WebSocket::from_upgraded_with_clock(client, &[], connection, move || time.time());
+    ws.set_keepalive(Keepalive::new().with_idle_timeout(IDLE));
     let mut peer = WebSocket::from_upgraded(server, &[], straumr_ws::Connection::server());
 
     let sent = fill(&mut ws);

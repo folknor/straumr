@@ -22,9 +22,10 @@
 //! use straumr_ws::{ClientHandshake, Limits, WsUrl, blocking::{self, TimedSocket}};
 //!
 //! let url = WsUrl::parse("ws://127.0.0.1:9222/devtools/page/1")?;
-//! let mut stream = TimedSocket::new(TcpStream::connect((url.host(), url.port()))?)?;
-//! stream.set_write_timeout(Some(Duration::from_secs(30)));
-//! let handshake = ClientHandshake::try_new()?.with_limits(Limits::new().with_max_message(1 << 30));
+//! let stream = TimedSocket::new(TcpStream::connect((url.host(), url.port()))?)?;
+//! let handshake = ClientHandshake::try_new()?
+//!     .with_limits(Limits::new().with_max_message(1 << 30))
+//!     .with_write_timeout(Duration::from_secs(30));
 //! let deadline = Instant::now() + Duration::from_secs(10);
 //! let (mut ws, _protocol) =
 //!     blocking::connect_until(stream, url.authority(), url.target(), &handshake, deadline)?;
@@ -151,6 +152,7 @@ pub use keepalive::{Keepalive, Millis, Tick};
 pub use keys::{AcceptKey, accept_key};
 pub use limits::{InvalidLimit, Limits};
 pub use message::{Message, MessageKind, Received, Stats};
+pub use opening::OPENING_TIMEOUT;
 pub use prepared::PreparedMessage;
 pub use straumr_time::NonZeroDuration;
 pub use straumr_time::{Clock, Cutoff, Sleep};

@@ -15,7 +15,7 @@
 --       used, so take several runs, and the next figure for what is held
 --   offered_bytes_per_connection   the buffer a waiting read has, exactly
 --   reads, empty_reads, writes     calls of the driver on its stream, and per
---       connection-second. An empty read is a timeout that passed, and frees
+--       connection-second. An empty read is a timeout or a timer that passed, and frees
 --       the buffers, which the next read grows again
 --   cpu_ticks                      CPU time, in ticks of the clock
 --   messages_received, pings_answered
@@ -24,11 +24,10 @@
 --   first_answer_*, last_answer_*  microseconds from the sending of a burst or
 --       a Ping to its first and its last answer, over all connections
 --
--- The keepalive of a blocking connection runs when a read returns, so now it
--- needs --read-timeout, whose wakes it pays for: --ping-interval 5000
--- --read-timeout 100 has fifty for each Ping. With --read-timeout 0 it sends
--- none, and keepalive_pongs is 0. A keepalive that works by itself shows up
--- there, and has to need no more reads and wakes than Pings.
+-- The keepalive of a blocking connection runs while a read waits, whatever the
+-- timeout of the stream. With --ping-interval 5000 --read-timeout 0 it has to
+-- need no more empty reads and wakes than Pings. --read-timeout 100 adds fifty
+-- for each.
 --
 -- To compare a burst after quiet with one whose buffers were kept, take
 -- --traffic messages with a --read-timeout below and above the --interval. For a
@@ -108,8 +107,7 @@ function bench(params, keys)
     if timeout > 0 and timeout * 2 <= quiet and child.empty_reads == 0 then
         fail("no read timed out, although the quiet is longer than the read timeout")
     end
-    -- Where today's keepalive can send its Pings, it has to.
-    if pings > 0 and timeout > 0 and pings + 2 * timeout <= quiet and child.keepalive_pongs == 0 then
+    if pings > 0 and pings + 2 * timeout <= quiet and child.keepalive_pongs == 0 then
         fail("the keepalive sent no Ping")
     end
     record.child = child

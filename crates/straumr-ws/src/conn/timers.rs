@@ -62,6 +62,11 @@ pub(super) struct Clock {
     idle: Timeout,
     close: CloseTimer,
     message: Timeout,
+    write: Timeout,
+    /// When the transport first had no room for output, with none taken since.
+    stuck: Option<ClockMillis>,
+    /// That was seen with nothing queued: it is a flush that waits.
+    flush_waits: bool,
     /// When new input bytes were last noticed: by a driver as it reads them,
     /// otherwise by the tick after them. The start, before there were any.
     last_rx: Option<ClockMillis>,
@@ -85,6 +90,9 @@ impl Default for Clock {
             idle: Timeout::Off,
             close: CloseTimer::Waiting(Timeout::Off),
             message: Timeout::Off,
+            write: Timeout::Off,
+            stuck: None,
+            flush_waits: false,
             last_rx: None,
             ping_sent: false,
             message_timer: ProgressTimer::default(),
@@ -121,6 +129,14 @@ impl Clock {
             CloseTimer::Waiting(delay) => delay.deadline(self.now),
             CloseTimer::Running(at) => Some(at),
         }
+    }
+
+    /// When output that has no room at `now` has waited too long.
+    fn write_end(&self, now: Duration) -> Option<Millis> {
+        let since = self
+            .stuck
+            .map_or_else(|| ceil_millis(now), ClockMillis::millis);
+        self.write.deadline(since)
     }
 
     fn set(&mut self, k: Keepalive) {
@@ -163,6 +179,15 @@ impl ProgressTimer {
         due(self.started, limit).is_some_and(|d| d <= now)
     }
 
+    /// Counts from `at` in place of an earlier start.
+    fn restart(&mut self, at: ClockMillis) {
+        if let Some(started) = &mut self.started
+            && started.millis() < at.millis()
+        {
+            *started = at;
+        }
+    }
+
     fn start(&mut self, seq: u64, at: ClockMillis) {
         if self.starts_over(seq) {
             self.started = Some(at);
@@ -190,9 +215,9 @@ fn due(at: Option<ClockMillis>, timeout: Timeout) -> Option<Millis> {
 }
 
 impl Connection {
-    /// Sets the keepalive and timeout rules (see [`Keepalive`]); they take
-    /// effect at the next [`on_time`](Self::on_time). A running close
-    /// deadline stays fixed.
+    /// Sets the keepalive and timeout rules (see [`Keepalive`]) of a connection
+    /// that has not begun yet. For a later change there is
+    /// [`set_keepalive`](Self::set_keepalive).
     ///
     /// # Examples
     ///
@@ -201,6 +226,167 @@ impl Connection {
     pub fn with_keepalive(mut self, keepalive: Keepalive) -> Self {
         self.clock.set(keepalive);
         self
+    }
+
+    /// Replaces the keepalive and timeout rules at `now`, the time of
+    /// [`on_time`](Self::on_time). They count from then on: silence before that is
+    /// forgotten, and so is the time that an unfinished message has taken, and a Ping can
+    /// go out again. A close deadline that runs stays fixed, and the write timeout is not
+    /// touched. Ask [`next_deadline`](Self::next_deadline) again after it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use core::time::Duration;
+    /// use straumr_ws::{Connection, Keepalive, Millis};
+    ///
+    /// let mut conn = Connection::server();
+    /// conn.on_time(Millis(0))?;
+    /// // An hour later the peer says how often it wants to hear from this end.
+    /// let interval = straumr_ws::NonZeroDuration::new(Duration::from_secs(30)).unwrap();
+    /// conn.set_keepalive(Keepalive::new().with_ping_interval(interval), Millis(3_600_000));
+    /// assert_eq!(conn.next_deadline(), Some(Millis(3_630_000)));
+    /// # Ok::<(), straumr_ws::WsError>(())
+    /// ```
+    pub fn set_keepalive(&mut self, keepalive: Keepalive, now: Millis) {
+        let clock = &mut self.clock;
+        clock.set(keepalive);
+        // What was seen after `now` was read counts from when it was seen.
+        clock.now = clock.now.max(now);
+        let now = ClockMillis::new(clock.now);
+        clock.last_rx = Some(now);
+        clock.ping_sent = false;
+        clock.message_timer.restart(now);
+        clock.partial_timer.restart(now);
+    }
+
+    /// Ends the connection with [`WsError::WriteTimeout`] once the transport has taken
+    /// no output for `timeout`, though there was some all the time. Off without this, and
+    /// with [`Duration::MAX`].
+    ///
+    /// It covers all that is sent: messages, and the Pongs, Pings and Closes that the
+    /// connection sends by itself. Every byte that the transport takes, and every flush that
+    /// is done, starts the time over. The drivers look at it when a write finds no room, so
+    /// a caller that stayed away for longer has not lost a peer that has room now, and
+    /// nothing ends while nobody calls. A stream that keeps bytes to itself, as TLS
+    /// does, has taken them, so over one it can last up to twice as long.
+    ///
+    /// On the blocking driver it holds as the timers of the keepalive do, see
+    /// [Timers](crate::blocking#timers). A write timeout of the stream itself still only
+    /// ends the call.
+    ///
+    /// Without a driver, say [`output_blocked`](Self::output_blocked) and
+    /// [`output_flushed`](Self::output_flushed).
+    ///
+    /// # Examples
+    ///
+    /// See [`output_blocked`](Self::output_blocked).
+    #[must_use]
+    pub fn with_write_timeout(mut self, timeout: Duration) -> Self {
+        self.clock.write = Timeout::from_duration(straumr_time::limit(timeout));
+        self
+    }
+
+    /// Says that an attempt to write or flush [`output`](Self::output), begun at `now`,
+    /// found no room. The first one starts the time of the
+    /// [write timeout](Self::with_write_timeout), and
+    /// [`advance_output`](Self::advance_output) and
+    /// [`output_flushed`](Self::output_flushed) stop it. At
+    /// [`next_deadline`](Self::next_deadline) make the attempt again, and say so again if
+    /// there is still no room: only that ends the connection, and
+    /// [`on_time`](Self::on_time) does not.
+    ///
+    /// # Errors
+    ///
+    /// [`WsError::WriteTimeout`] for an attempt that was begun when the time was over.
+    /// Nothing more is sent; close the transport.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use core::time::Duration;
+    /// use straumr_ws::{Connection, Millis, WsError};
+    ///
+    /// let mut conn = Connection::server().with_write_timeout(Duration::from_secs(10));
+    /// conn.send_text("hi")?;
+    /// conn.output_blocked(Millis(0))?;
+    /// conn.advance_output(1); // some room after all
+    /// conn.output_blocked(Millis(7_000))?;
+    /// assert_eq!(conn.next_deadline(), Some(Millis(17_000)));
+    /// assert_eq!(conn.output_blocked(Millis(17_000)), Err(WsError::WriteTimeout));
+    /// assert!(conn.should_close_transport());
+    /// # Ok::<(), WsError>(())
+    /// ```
+    pub fn output_blocked(&mut self, now: Millis) -> Result<(), WsError> {
+        if self.output_stalled(Duration::from_millis(now.0)) {
+            self.give_up(GiveUp::Transport);
+            return Err(WsError::WriteTimeout);
+        }
+        Ok(())
+    }
+
+    /// Says that the transport has flushed all that it took.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use core::time::Duration;
+    /// use straumr_ws::{Connection, Millis};
+    ///
+    /// let mut conn = Connection::server().with_write_timeout(Duration::from_secs(10));
+    /// conn.output_blocked(Millis(0))?; // a flush that waits
+    /// conn.output_flushed();
+    /// assert_eq!(conn.next_deadline(), None);
+    /// # Ok::<(), straumr_ws::WsError>(())
+    /// ```
+    pub fn output_flushed(&mut self) {
+        self.output_moved();
+    }
+
+    pub(super) fn output_moved(&mut self) {
+        self.clock.stuck = None;
+        self.clock.flush_waits = false;
+    }
+
+    /// Whether an attempt begun at `begun`, which found no room, was one too many. It
+    /// leaves the parser alone: a driver still delivers what was received.
+    pub(crate) fn output_stalled(&mut self, begun: Duration) -> bool {
+        if matches!(self.clock.write, Timeout::Off) {
+            return false;
+        }
+        if self.write_overdue(begun) {
+            self.output_moved();
+            crate::report_engine(straumr_diagnostics::Event::WsWriteTimeout);
+            return true;
+        }
+        let begun = ClockMillis::new(ceil_millis(begun));
+        self.clock.stuck.get_or_insert(begun);
+        self.clock.flush_waits |= self.buffered_output() == 0;
+        false
+    }
+
+    /// Whether the time of output that has found no room is over.
+    pub(crate) fn write_overdue(&self, now: Duration) -> bool {
+        due(self.clock.stuck, self.clock.write).is_some_and(|at| at <= Millis::from_duration(now))
+    }
+
+    /// Until when an attempt begun at `now` may wait for room.
+    pub(crate) fn write_end(&self, now: Duration) -> Option<Millis> {
+        self.clock.write_end(now)
+    }
+
+    /// When there is an attempt to make for the write timeout. None if all that waited was
+    /// withdrawn.
+    fn write_deadline(&self) -> Option<Millis> {
+        due(self.clock.stuck, self.clock.write)
+            .filter(|_| self.clock.flush_waits || self.buffered_output() > 0)
+    }
+
+    /// For whoever only waits for room.
+    #[cfg(any(feature = "tokio", test))]
+    pub(crate) fn output_deadline(&self) -> Option<Millis> {
+        let both = [self.close_deadline(), self.write_deadline()];
+        both.into_iter().flatten().min()
     }
 
     /// Applies the keepalive rules at `now`, the caller's monotonic time.
@@ -372,7 +558,8 @@ impl Connection {
     /// `None` when no timer is armed: sleep until then, and an idle
     /// connection costs no CPU. A fresh connection has no deadline. Call
     /// `on_time` after a Close or failure to start the close timer. Until
-    /// then its deadline is projected from the latest tick.
+    /// then its deadline is projected from the latest tick. With a write timeout it
+    /// can also be time to [try the output again](Self::output_blocked).
     ///
     /// # Examples
     ///
@@ -388,8 +575,9 @@ impl Connection {
         } else {
             c.next_close()
         };
+        let write = self.write_deadline();
         if self.state() == State::Closed {
-            return close;
+            return [close, write].into_iter().flatten().min();
         }
         let ping = if !c.ping_sent && self.is_open() {
             due(c.last_rx, c.ping)
@@ -404,7 +592,7 @@ impl Connection {
         let partial = c
             .partial_timer
             .deadline(r.in_partial(), r.frames_in, c.now, c.message);
-        [ping, idle, close, message, partial]
+        [ping, idle, close, message, partial, write]
             .into_iter()
             .flatten()
             .min()

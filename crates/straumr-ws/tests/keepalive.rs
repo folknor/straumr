@@ -284,3 +284,58 @@ fn test_idle_timeout_at_largest_time() {
     assert!(conn.on_time(Millis(0)).is_ok());
     assert_eq!(conn.on_time(Millis(u64::MAX)), Err(WsError::IdleTimeout));
 }
+
+#[test]
+fn test_set_keepalive_counts_from_its_time() {
+    let mut conn = Connection::server();
+    conn.on_time(Millis(0)).unwrap();
+    // Half of a message has taken a while.
+    assert_eq!(conn.feed(&[0x01, 0x80, 0, 0, 0, 0]), 6);
+    assert!(matches!(conn.poll(), Ok(Event::NeedInput)));
+    conn.on_time(Millis(1000)).unwrap();
+    let k = Keepalive::new()
+        .with_idle_timeout(secs(30))
+        .with_message_timeout(secs(10));
+    conn.set_keepalive(k, Millis(50_000));
+    assert_eq!(conn.next_deadline(), Some(Millis(60_000)));
+    assert_eq!(conn.on_time(Millis(59_999)), Ok(Tick::Nothing));
+    assert_eq!(conn.on_time(Millis(60_000)), Err(WsError::MessageTimeout));
+
+    // A Ping is due again for the new silence, and a close deadline that runs stays.
+    let mut conn = Connection::server().with_keepalive(editor_tool());
+    conn.on_time(Millis(0)).unwrap();
+    let first = conn.next_deadline().unwrap();
+    assert_eq!(conn.on_time(first), Ok(Tick::PingQueued));
+    conn.set_keepalive(editor_tool(), first);
+    assert_eq!(conn.on_time(Millis(first.0 * 2)), Ok(Tick::PingQueued));
+    conn.close(straumr_ws::CloseCode::NORMAL, "").unwrap();
+    conn.on_time(Millis(first.0 * 2)).unwrap();
+    let end = conn.next_deadline();
+    let k = Keepalive::new().with_close_timeout(secs(1));
+    conn.set_keepalive(k, Millis(first.0 * 2 + 10));
+    assert_eq!(conn.next_deadline(), end);
+}
+
+/// Queued output alone is no peer that does not read.
+#[test]
+fn test_write_timeout_needs_a_failed_attempt() {
+    let mut conn = Connection::server().with_write_timeout(secs(10));
+    conn.send_text("x").unwrap();
+    assert_eq!(conn.on_time(Millis(1_000_000)), Ok(Tick::Nothing));
+    assert_eq!(conn.next_deadline(), None);
+    let now = |s: u64| Millis(1_000_000 + s * 1000);
+    conn.output_blocked(now(0)).unwrap();
+    conn.output_blocked(now(9)).unwrap();
+    assert_eq!(conn.next_deadline(), Some(now(10)));
+    // The time does not end it by itself.
+    assert_eq!(conn.on_time(now(20)), Ok(Tick::Nothing));
+    assert_eq!(conn.output_blocked(now(20)), Err(WsError::WriteTimeout));
+    assert_eq!(conn.state(), State::Closed);
+    assert!(conn.output().is_empty());
+    // Off is off.
+    let mut conn = Connection::server().with_write_timeout(Duration::MAX);
+    conn.send_text("x").unwrap();
+    conn.output_blocked(Millis(0)).unwrap();
+    conn.output_blocked(Millis(u64::MAX)).unwrap();
+    assert_eq!(conn.next_deadline(), None);
+}

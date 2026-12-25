@@ -196,6 +196,11 @@ pub enum WsError {
     /// past the message timeout (a slow peer holds its memory). A Close with 1008 was queued; flush it,
     /// then close the transport.
     MessageTimeout,
+    /// The transport took no output for the write timeout
+    /// ([`Connection::with_write_timeout`](crate::Connection::with_write_timeout)), though
+    /// there was some all the time. Nothing more is sent (1006 is reported, never sent);
+    /// close the transport.
+    WriteTimeout,
     /// A connection buffer could not grow. A refused data send leaves
     /// earlier output intact. Receive failures attempt a 1011 Close when
     /// there is enough memory to queue it.
@@ -205,7 +210,7 @@ pub enum WsError {
 impl WsError {
     /// For a connection failure, its status code: the code of the Close
     /// frame to send if possible, or 1006 for abnormal closure (EOF,
-    /// close timeout or failure to obtain a mandatory reply's mask).
+    /// close or write timeout, or failure to obtain a mandatory reply's mask).
     /// `None` for a refused call, which leaves the connection unchanged.
     ///
     /// # Examples
@@ -236,7 +241,7 @@ impl WsError {
             Self::FrameTooLarge | Self::MessageTooLarge => Some(CloseCode::MESSAGE_TOO_BIG),
             Self::UnexpectedEof | Self::ReplyMaskUnavailable(_) => Some(CloseCode::ABNORMAL),
             Self::IdleTimeout => Some(CloseCode::GOING_AWAY),
-            Self::CloseTimeout => Some(CloseCode::ABNORMAL),
+            Self::CloseTimeout | Self::WriteTimeout => Some(CloseCode::ABNORMAL),
             Self::MessageTimeout => Some(CloseCode::POLICY_VIOLATION),
             Self::AllocationFailed => Some(CloseCode::INTERNAL_ERROR),
             Self::Refused(_) | Self::RandomUnavailable(_) | Self::OutputFull => None,
@@ -271,6 +276,7 @@ impl fmt::Display for WsError {
             Self::IdleTimeout => "no input within the idle timeout",
             Self::CloseTimeout => "the connection did not finish closing within the close timeout",
             Self::MessageTimeout => "a message stayed incomplete past the message timeout",
+            Self::WriteTimeout => "the stream took no output within the write timeout",
             Self::AllocationFailed => "memory for a connection buffer could not be allocated",
         };
         f.write_str(msg)

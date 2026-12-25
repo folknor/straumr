@@ -195,9 +195,10 @@ test("ws-blocking-idle refuses connections that ended or were not answered", fun
     refused("ws-blocking-idle", { "--traffic", "ping", "--interval", "5000", "--seconds", "10" }, "--interval")
 end)
 
-test("ws-blocking-idle wants Pings only where the keepalive can send them today", function()
+test("ws-blocking-idle wants Pings with and without a read timeout", function()
     for _, case in ipairs({
-        { "100", "0", "failed" }, { "100", "50", "completed" }, { "0", "0", "completed" },
+        { "100", "0", "failed" }, { "100", "50", "completed" },
+        { "0", "0", "failed" }, { "0", "50", "completed" },
     }) do
         local r = run_one("ws-blocking-idle",
             { "--ping-interval", "2000", "--read-timeout", case[1], "--seconds", "10" },

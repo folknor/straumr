@@ -3,7 +3,10 @@ use std::{
     cell::RefCell,
     fmt,
     io::{self, ErrorKind},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -16,7 +19,12 @@ thread_local! {
     /// The transports that do not wait in this thread at the moment, one entry for
     /// each scope, the outermost first.
     static SUSPENDED: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
+    /// The bounds that hold in this thread at the moment, the outermost first.
+    static BOUNDS: RefCell<Vec<Active>> = const { RefCell::new(Vec::new()) };
 }
+
+/// One count for all threads, since an error can get from one to another.
+static LAST_MARK: AtomicU64 = AtomicU64::new(0);
 
 struct Entry {
     /// It keeps its allocation, so nobody else has the same one.
@@ -25,14 +33,204 @@ struct Entry {
 }
 
 enum Kind {
-    Still,
+    /// With the mark of the error that it was begun for.
+    Still(Option<Mark>),
     /// A step of an [`exchange`], and what a read without input left for it.
     Exchange(Option<Silence>),
 }
 
 struct Silence {
     end: Deadline,
+    /// Of the bound whose end that is.
+    mark: Option<Mark>,
     watch: Box<dyn Watch>,
+}
+
+/// Which use of a bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Mark(u64);
+
+/// The direction of a call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Way {
+    Read,
+    /// A write or a flush.
+    Write,
+}
+
+/// How long the calls of an [`Operation`] may wait, for a driver that has timers of its
+/// own.
+#[derive(Clone)]
+pub struct Bound {
+    /// The end, on `clock`.
+    pub end: Instant,
+    /// The clock of the driver. What is left is worked out when the transport is about to
+    /// wait, and then counted on the transport's own clock.
+    pub clock: Arc<dyn Fn() -> Instant + Send + Sync>,
+    /// Whether a write may try once more when it has waited until `end`. Without it none
+    /// is begun once the transport has seen that `end` has passed.
+    pub last_look: bool,
+    /// Whether the timeouts of the transport itself are left out. A bound around this one
+    /// still holds.
+    pub alone: bool,
+}
+
+impl fmt::Debug for Bound {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Bound")
+            .field("end", &self.end)
+            .field("last_look", &self.last_look)
+            .field("alone", &self.alone)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The transport and the end that its own timeout gave a call.
+type Kept = Option<(Arc<()>, Deadline)>;
+
+struct Active {
+    /// None if the call only goes on with what is kept.
+    bound: Option<Bound>,
+    mark: Mark,
+    /// Of calls that this bound has ended, by direction.
+    kept: [Kept; 2],
+}
+
+/// One read or one write of a driver, over as many calls of the transport as its timers
+/// make of it.
+///
+/// A blocking call returns when the transport has waited long enough, and a driver may have
+/// something to do before that, such as a Ping. It makes the call [within](Self::within)
+/// a [`Bound`]. A transport that asks its [`Waits`] for the end of each wait, as
+/// `TimedSocket` does, then returns by the end of the bound, and [`cut`](Self::cut) tells
+/// that from a timeout of its own. The driver does its work and makes the call again, which
+/// has what was left of the transport's own timeout. A transport that does not ask waits as
+/// long as it always does.
+///
+/// It works through all that lies between, if that passes a `WouldBlock` on as it is. The
+/// bound is this thread's, and holds for every such transport that is used in the call.
+///
+/// ```
+/// # #[cfg(feature = "socket")]
+/// # fn main() -> std::io::Result<()> {
+/// use std::{io::Read, net::{TcpListener, TcpStream}, sync::Arc, time::{Duration, Instant}};
+/// use straumr_time::{Bound, Operation, TimedSocket};
+///
+/// let listener = TcpListener::bind("127.0.0.1:0")?;
+/// // No timeout is set, and the peer says nothing.
+/// let mut socket = TimedSocket::new(TcpStream::connect(listener.local_addr()?)?)?;
+/// let mut read = Operation::default();
+/// let bound = Bound {
+///     end: Instant::now() + Duration::from_millis(10),
+///     clock: Arc::new(Instant::now),
+///     last_look: true,
+///     alone: false,
+/// };
+/// let error = read.within(Some(bound), || socket.read(&mut [0])).unwrap_err();
+/// assert!(read.cut(&error));
+/// # Ok(())
+/// # }
+/// # #[cfg(not(feature = "socket"))]
+/// # fn main() {}
+/// ```
+#[derive(Default)]
+pub struct Operation {
+    mark: Option<Mark>,
+    kept: [Kept; 2],
+    /// The last call was cut, and the next one goes on with it.
+    goes_on: bool,
+}
+
+impl fmt::Debug for Operation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Operation").finish_non_exhaustive()
+    }
+}
+
+impl Operation {
+    /// Does `work` within `bound`. Without one it is only done.
+    pub fn within<T>(&mut self, bound: Option<Bound>, work: impl FnOnce() -> T) -> T {
+        /// Takes the bound away, after a panic too.
+        struct Ends;
+        impl Drop for Ends {
+            fn drop(&mut self) {
+                let active = BOUNDS.try_with(|all| all.borrow_mut().pop());
+                // The clock is somebody else's, and is dropped outside of the borrow.
+                drop(active);
+            }
+        }
+        let kept = std::mem::take(&mut self.kept);
+        let goes_on = std::mem::take(&mut self.goes_on);
+        self.mark = None;
+        if bound.is_none() && !goes_on {
+            return work();
+        }
+        let mark = Mark(LAST_MARK.fetch_add(1, Ordering::Relaxed));
+        let active = Active {
+            bound,
+            mark,
+            kept: if goes_on { kept } else { [None, None] },
+        };
+        if BOUNDS
+            .try_with(|all| all.borrow_mut().push(active))
+            .is_err()
+        {
+            // With the thread nearly gone there are no bounds any more.
+            return work();
+        }
+        self.mark = Some(mark);
+        let ends = Ends;
+        let done = work();
+        let kept = BOUNDS.try_with(|all| {
+            let mut all = all.borrow_mut();
+            all.last_mut()
+                .map(|active| std::mem::take(&mut active.kept))
+        });
+        self.kept = kept.ok().flatten().unwrap_or_default();
+        drop(ends);
+        done
+    }
+
+    /// Whether the bound of the last call ended it, and not a timeout of the transport.
+    /// `error` is what the call gave.
+    pub fn cut(&mut self, error: &io::Error) -> bool {
+        self.goes_on = self.mark.is_some() && marked(error) == self.mark;
+        self.goes_on
+    }
+}
+
+/// The end of one wait of a transport, from [`Waits::until`].
+#[derive(Clone, Copy, Debug)]
+pub struct Until {
+    end: Deadline,
+    own: Deadline,
+    way: Way,
+    last_look: bool,
+    mark: Option<Mark>,
+    /// The mark is that of an earlier call, so there is no end to remember.
+    inherited: bool,
+}
+
+impl Until {
+    /// On the clock of the transport.
+    #[must_use]
+    pub fn end(&self) -> Deadline {
+        self.end
+    }
+
+    /// Whether a write that has waited until [`end`](Self::end) may try once more. If not,
+    /// it begins nothing once it has seen that the end has passed.
+    #[must_use]
+    pub fn last_look(&self) -> bool {
+        self.last_look
+    }
+
+    /// Whether the end is that of a [`Bound`], or the call goes on for one that a bound
+    /// has ended.
+    #[must_use]
+    pub fn bounded(&self) -> bool {
+        self.mark.is_some()
+    }
 }
 
 /// The way to wait for a transport from outside of its calls, see
@@ -82,7 +280,7 @@ impl Waits {
     /// The [`WouldBlock`](ErrorKind::WouldBlock) of a write or a flush.
     #[must_use]
     pub fn no_room(&self) -> io::Error {
-        io::Error::new(ErrorKind::WouldBlock, NoRoom(Arc::clone(&self.0)))
+        io::Error::new(ErrorKind::WouldBlock, NoRoom(Arc::clone(&self.0), None))
     }
 
     /// Whether no call may wait now. One that would says `WouldBlock` at once, after a
@@ -99,20 +297,121 @@ impl Waits {
             .unwrap_or(false)
     }
 
+    /// Until when a call may wait whose own timeout ends at `own`. `now` is the clock of
+    /// the transport. Every read, and every write or flush that waits, asks this first, so
+    /// that it returns in time for the driver of an [`Operation`]. If the time then runs
+    /// out, the error is that of [`no_room_by`](Self::no_room_by) or
+    /// [`nothing_by`](Self::nothing_by).
+    #[must_use]
+    pub fn until(&self, way: Way, own: Deadline, now: impl Fn() -> Instant) -> Until {
+        let mut until = Until {
+            end: own,
+            own,
+            way,
+            last_look: true,
+            mark: None,
+            inherited: false,
+        };
+        // Only the outermost scope counts, as for a wait in an exchange.
+        let still = SUSPENDED.try_with(|all| {
+            let all = all.borrow();
+            match all
+                .iter()
+                .find(|one| Arc::ptr_eq(&one.waits, &self.0))?
+                .scope
+            {
+                Kind::Still(mark) => Some(mark),
+                Kind::Exchange(_) => None,
+            }
+        });
+        if let Ok(Some(mark)) = still {
+            until.mark = mark;
+            until.inherited = true;
+            return until;
+        }
+        let bounds = BOUNDS.try_with(|all| {
+            let mut all = all.borrow_mut();
+            for active in all.iter_mut() {
+                let kept = &mut active.kept[way as usize];
+                if let Some((_, own)) = kept.take_if(|(waits, _)| Arc::ptr_eq(waits, &self.0)) {
+                    until.own = own;
+                    until.end = own;
+                }
+            }
+            all.len()
+        });
+        let mut first: Option<(Deadline, bool, Mark)> = None;
+        let mut alone = false;
+        for at in 0..bounds.unwrap_or(0) {
+            // The clock is somebody else's, and is read outside of the borrow.
+            let active = BOUNDS.try_with(|all| {
+                let all = all.borrow();
+                let active = all.get(at)?;
+                Some((active.bound.clone()?, active.mark))
+            });
+            let Ok(Some((bound, mark))) = active else {
+                continue;
+            };
+            // In this order, so that the wait does not end before the bound does.
+            let left = bound.end.saturating_duration_since((bound.clock)());
+            let end = Deadline::after(now(), left);
+            alone |= bound.alone;
+            if first.is_none_or(|(first, ..)| end < first) {
+                first = Some((end, bound.last_look, mark));
+            }
+        }
+        if let Some((end, last_look, mark)) = first
+            && (alone || end < until.end)
+        {
+            (until.end, until.last_look, until.mark) = (end, last_look, Some(mark));
+        }
+        until
+    }
+
+    /// [`no_room`](Self::no_room) of a write or a flush that has waited, or would have.
+    #[must_use]
+    pub fn no_room_by(&self, until: &Until) -> io::Error {
+        self.keep(until);
+        io::Error::new(
+            ErrorKind::WouldBlock,
+            NoRoom(Arc::clone(&self.0), until.mark),
+        )
+    }
+
+    /// The [`WouldBlock`](ErrorKind::WouldBlock) of a read that has found nothing.
+    #[must_use]
+    pub fn nothing_by(&self, until: &Until) -> io::Error {
+        self.keep(until);
+        nothing(until.mark)
+    }
+
+    /// The next call goes on with the timeout of this one.
+    fn keep(&self, until: &Until) {
+        let Some(mark) = until.mark.filter(|_| !until.inherited) else {
+            return;
+        };
+        let before = BOUNDS.try_with(|all| {
+            let mut all = all.borrow_mut();
+            let active = all.iter_mut().find(|active| active.mark == mark)?;
+            active.kept[until.way as usize].replace((Arc::clone(&self.0), until.own))
+        });
+        drop(before);
+    }
+
     /// For a read that found nothing while it was [suspended](Self::suspended), and
-    /// would have waited until `end`. It lets an [`exchange`] wait in its place, for
-    /// input and for room. `watch` is asked for only if there is one, and not if
-    /// somebody around the exchange has suspended the waits as well.
+    /// would have waited until the end it was [given](Self::until). It lets an [`exchange`]
+    /// wait in its place, for input and for room. `watch` is asked for only if there is
+    /// one, and not if somebody around the exchange has suspended the waits as well.
     ///
     /// A transport that never says this still works in an exchange, which then ends once
     /// neither direction can go on, whatever the timeout of the read is.
-    pub fn no_input(&self, end: Deadline, watch: impl FnOnce() -> Box<dyn Watch>) {
+    pub fn no_input(&self, until: &Until, watch: impl FnOnce() -> Box<dyn Watch>) {
         // Only the outermost scope can wait: around it nobody minds.
         fn left<'a>(all: &'a mut [Entry], waits: &Arc<()>) -> Option<&'a mut Option<Silence>> {
             let entry = all.iter_mut().find(|one| Arc::ptr_eq(&one.waits, waits))?;
             match &mut entry.scope {
                 Kind::Exchange(silence) => Some(silence),
-                Kind::Still => None,
+                Kind::Still(_) => None,
             }
         }
         let wanted = SUSPENDED.try_with(|all| left(&mut all.borrow_mut(), &self.0).is_some());
@@ -120,15 +419,18 @@ impl Waits {
             return;
         }
         let mut silence = Silence {
-            end,
+            end: until.end,
+            mark: until.mark,
             watch: watch(),
         };
         // The one from before is somebody else's, and is dropped outside of the borrow.
         let before = SUSPENDED.try_with(|all| {
             let mut all = all.borrow_mut();
             let left = left(&mut all, &self.0)?;
-            if let Some(before) = left {
-                silence.end = end.min(before.end);
+            if let Some(before) = left
+                && before.end <= silence.end
+            {
+                (silence.end, silence.mark) = (before.end, before.mark);
             }
             left.replace(silence)
         });
@@ -136,7 +438,7 @@ impl Waits {
     }
 }
 
-struct NoRoom(Arc<()>);
+struct NoRoom(Arc<()>, Option<Mark>);
 
 impl fmt::Display for NoRoom {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -151,6 +453,33 @@ impl fmt::Debug for NoRoom {
 }
 
 impl std::error::Error for NoRoom {}
+
+/// The payload of a read that a bound has ended.
+#[derive(Debug)]
+struct Nothing(Mark);
+
+impl fmt::Display for Nothing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("nothing has come in time")
+    }
+}
+
+impl std::error::Error for Nothing {}
+
+fn nothing(mark: Option<Mark>) -> io::Error {
+    match mark {
+        Some(mark) => io::Error::new(ErrorKind::WouldBlock, Nothing(mark)),
+        None => ErrorKind::WouldBlock.into(),
+    }
+}
+
+fn marked(error: &io::Error) -> Option<Mark> {
+    let payload = error.get_ref()?;
+    match payload.downcast_ref() {
+        Some(NoRoom(_, mark)) => *mark,
+        None => payload.downcast_ref().map(|Nothing(mark)| *mark),
+    }
+}
 
 /// Takes the entry of its scope away, after a panic too.
 struct Scope;
@@ -189,8 +518,8 @@ fn scoped<T>(
     Some((done, silence.ok().flatten()))
 }
 
-fn mark(error: &io::Error) -> Option<&Arc<()>> {
-    let NoRoom(waits) = error.get_ref()?.downcast_ref()?;
+fn transport(error: &io::Error) -> Option<&Arc<()>> {
+    let NoRoom(waits, _) = error.get_ref()?.downcast_ref()?;
     Some(waits)
 }
 
@@ -246,7 +575,7 @@ fn mark(error: &io::Error) -> Option<&Arc<()>> {
 /// assert!(without_waiting(&ErrorKind::WouldBlock.into(), || ()).is_none());
 /// ```
 pub fn without_waiting<T>(error: &io::Error, work: impl FnOnce() -> T) -> Option<T> {
-    scoped(mark(error)?, Kind::Still, work).map(|(done, _)| done)
+    scoped(transport(error)?, Kind::Still(marked(error)), work).map(|(done, _)| done)
 }
 
 /// What came of one step of an [`exchange`].
@@ -267,8 +596,9 @@ pub enum Exchanged<T> {
     Done(T),
     /// The time of the read has passed and the last look found no input, or nobody may
     /// wait here: because of a [`without_waiting`] around this, or because the
-    /// transport does not say how, see [`Waits::no_input`].
-    NotNow,
+    /// transport does not say how, see [`Waits::no_input`]. The error is the `WouldBlock`
+    /// of that read, and [`Operation::cut`] knows it if a bound was the first to end.
+    NotNow(io::Error),
     /// The error is not from a transport that can do this. No step was made.
     Unable,
     /// The wait itself failed, for good.
@@ -325,10 +655,10 @@ pub enum Exchanged<T> {
 /// # fn main() {}
 /// ```
 pub fn exchange<T>(error: &io::Error, mut step: impl FnMut(bool) -> Step<T>) -> Exchanged<T> {
-    let Some(waits) = mark(error) else {
+    let Some(waits) = transport(error) else {
         return Exchanged::Unable;
     };
-    let mut end = Deadline::NEVER;
+    let (mut end, mut mark) = (Deadline::NEVER, None);
     let mut last = false;
     // Also a step without a read, or whose read was cut short, is held to the end.
     let mut watch = None;
@@ -340,13 +670,16 @@ pub fn exchange<T>(error: &io::Error, mut step: impl FnMut(bool) -> Step<T>) -> 
         };
         let found = silence.is_some();
         if let Some(silence) = silence {
-            end = end.min(silence.end);
+            if silence.end < end {
+                (end, mark) = (silence.end, silence.mark);
+            }
             watch = Some(silence.watch);
         }
         match made {
             Step::Done(done) => return Exchanged::Done(done),
             Step::Again => in_vain = 0,
-            Step::Blocked if last || !found => return Exchanged::NotNow,
+            Step::Blocked if last => return Exchanged::NotNow(nothing(mark)),
+            Step::Blocked if !found => return Exchanged::NotNow(nothing(None)),
             Step::Blocked => {
                 let left = || {
                     watch
@@ -444,6 +777,10 @@ mod tests {
     fn at(start: Instant, seconds: u32) -> Deadline {
         Deadline::at(start + Duration::from_secs(1) * seconds)
     }
+    /// For a read without a bound.
+    fn own(waits: &Waits, end: Deadline) -> Until {
+        waits.until(Way::Read, end, || panic!("there is no bound"))
+    }
     struct FakeWatch(Instant, Rc<Cell<u32>>, Option<ErrorKind>);
     impl Watch for FakeWatch {
         fn now(&self) -> Instant {
@@ -459,7 +796,7 @@ mod tests {
     }
     impl Fake {
         fn silent(&self, waits: &Waits, start: Instant, end: u32) {
-            waits.no_input(at(start, end), || {
+            waits.no_input(&own(waits, at(start, end)), || {
                 Box::new(FakeWatch(start, Rc::clone(&self.seconds), self.fails))
             });
         }
@@ -480,7 +817,7 @@ mod tests {
             }
             Step::<()>::Blocked
         });
-        assert!(matches!(ended, Exchanged::NotNow));
+        assert!(matches!(ended, Exchanged::NotNow(_)));
         assert_eq!(looks, [false, false, false, true, true]);
         assert_eq!(fake.seconds.get(), 3);
         assert!(!waits.suspended());
@@ -500,7 +837,7 @@ mod tests {
             fake.seconds.set(steps);
             Step::<()>::Again
         });
-        assert!(matches!(ended, Exchanged::NotNow));
+        assert!(matches!(ended, Exchanged::NotNow(_)));
         assert_eq!(steps, 2);
     }
 
@@ -516,7 +853,7 @@ mod tests {
                 fake.silent(&waits, start, 9);
                 Step::<()>::Blocked
             });
-            assert!(matches!(ended, Exchanged::NotNow));
+            assert!(matches!(ended, Exchanged::NotNow(_)));
             assert_eq!((steps, fake.seconds.get()), (1, 0));
         };
         without_waiting(&error, once).unwrap();
@@ -550,7 +887,7 @@ mod tests {
         // It can be suspended and does not say how to wait.
         let waits = Waits::default();
         let ended = exchange(&waits.no_room(), |_| Step::<()>::Blocked);
-        assert!(matches!(ended, Exchanged::NotNow));
+        assert!(matches!(ended, Exchanged::NotNow(_)));
         // A wait that fails is the end, and one that was interrupted is not.
         let start = Instant::now();
         for (kind, waited) in [(ErrorKind::OutOfMemory, 1), (ErrorKind::Interrupted, 3)] {
@@ -564,7 +901,7 @@ mod tests {
             });
             match ended {
                 Exchanged::Failed(error) => assert_eq!(error.kind(), ErrorKind::OutOfMemory),
-                Exchanged::NotNow => assert_eq!(kind, ErrorKind::Interrupted),
+                Exchanged::NotNow(_) => assert_eq!(kind, ErrorKind::Interrupted),
                 ended => panic!("{ended:?}"),
             }
             assert_eq!(fake.seconds.get(), waited);
@@ -589,10 +926,12 @@ mod tests {
         let now = Rc::new(Cell::new(start));
         let end = start + PACE * 3 + PACE / 2;
         let ended = exchange(&waits.no_room(), |_| {
-            waits.no_input(Deadline::at(end), || Box::new(Immediate(Rc::clone(&now))));
+            waits.no_input(&own(&waits, Deadline::at(end)), || {
+                Box::new(Immediate(Rc::clone(&now)))
+            });
             Step::<()>::Blocked
         });
-        assert!(matches!(ended, Exchanged::NotNow));
+        assert!(matches!(ended, Exchanged::NotNow(_)));
         assert_eq!(now.get(), end);
     }
 
@@ -614,5 +953,160 @@ mod tests {
             Step::Again
         });
         assert!(matches!(ended, Exchanged::Done(4)), "{ended:?}");
+    }
+
+    /// A transport on a clock of its own, whose every wait takes all of its time.
+    struct Timed {
+        waits: Waits,
+        now: Rc<Cell<Instant>>,
+        own: Duration,
+    }
+    impl Timed {
+        fn read(&self) -> io::Error {
+            let own = Deadline::after(self.now.get(), self.own);
+            let until = self.waits.until(Way::Read, own, || self.now.get());
+            self.now.set(until.end().instant().unwrap());
+            self.waits.nothing_by(&until)
+        }
+    }
+    fn bound(end: Instant) -> Bound {
+        let begun = Instant::now();
+        Bound {
+            end: begun + end.saturating_duration_since(begun),
+            clock: Arc::new(move || begun),
+            last_look: true,
+            alone: false,
+        }
+    }
+
+    /// However often a bound cuts a read short, its own timeout is there once. After a
+    /// call that was not cut it begins anew.
+    #[test]
+    fn a_read_that_is_cut_keeps_its_own_end() {
+        let start = Instant::now();
+        let timed = Timed {
+            waits: Waits::default(),
+            now: Rc::new(Cell::new(start)),
+            own: PACE * 5,
+        };
+        let mut read = Operation::default();
+        for _ in 0..2 {
+            let begun = timed.now.get();
+            for passed in [2, 4] {
+                let error = read.within(Some(bound(Instant::now() + PACE * 2)), || timed.read());
+                assert_eq!(error.kind(), ErrorKind::WouldBlock);
+                assert!(read.cut(&error));
+                assert!(timed.now.get() - begun >= PACE * passed - PACE / 2);
+            }
+            // Also if there is no bound any more.
+            let error = read.within(None, || timed.read());
+            assert!(!read.cut(&error));
+            assert_eq!(timed.now.get(), begun + PACE * 5);
+        }
+        // An error of an earlier use is not this one's.
+        let old = read.within(Some(bound(start)), || timed.read());
+        let new = read.within(Some(bound(start)), || timed.read());
+        assert!(!read.cut(&old) && read.cut(&new));
+    }
+
+    #[test]
+    fn a_bound_can_leave_the_own_timeout_out() {
+        let timed = Timed {
+            waits: Waits::default(),
+            now: Rc::new(Cell::new(Instant::now())),
+            own: Duration::ZERO,
+        };
+        let begun = timed.now.get();
+        let mut read = Operation::default();
+        let mut alone = bound(Instant::now() + PACE);
+        alone.alone = true;
+        let error = read.within(Some(alone), || timed.read());
+        assert!(read.cut(&error));
+        assert!(timed.now.get() > begun);
+        // Not that of a driver around it.
+        let mut outer = Operation::default();
+        let begun = timed.now.get();
+        let error = outer.within(Some(bound(Instant::now())), || {
+            let mut alone = bound(Instant::now() + PACE);
+            alone.alone = true;
+            let error = read.within(Some(alone), || timed.read());
+            assert!(!read.cut(&error));
+            error
+        });
+        assert!(outer.cut(&error));
+        assert_eq!(timed.now.get(), begun);
+    }
+
+    /// The driver of the inner one has a later end than the outer one's, and hears of a
+    /// timeout. The outer one knows its own.
+    #[test]
+    fn the_bound_that_ends_first_is_told() {
+        let timed = Timed {
+            waits: Waits::default(),
+            now: Rc::new(Cell::new(Instant::now())),
+            own: PACE * 9,
+        };
+        let (mut outer, mut inner) = (Operation::default(), Operation::default());
+        let now = Instant::now();
+        let error = outer.within(Some(bound(now + PACE)), || {
+            let error = inner.within(Some(bound(now + PACE * 5)), || timed.read());
+            assert!(!inner.cut(&error));
+            error
+        });
+        assert!(outer.cut(&error));
+    }
+
+    /// TLS finds no room in time, and looks for input because of that. What that read
+    /// says is the doing of the same bound.
+    #[test]
+    fn a_read_for_want_of_room_has_the_mark_of_the_write() {
+        let (waits, start) = (Waits::default(), Instant::now());
+        let mut write = Operation::default();
+        let read = |waits: &Waits| waits.until(Way::Read, Deadline::NEVER, || start);
+        let error = write.within(Some(bound(start)), || {
+            let until = waits.until(Way::Write, Deadline::NEVER, || start);
+            let no_room = waits.no_room_by(&until);
+            without_waiting(&no_room, || waits.nothing_by(&read(&waits))).unwrap()
+        });
+        assert!(write.cut(&error));
+        // A write that ran into its own timeout leaves none.
+        let mut write = Operation::default();
+        let error = write.within(Some(bound(start + PACE * 9)), || {
+            let until = waits.until(Way::Write, Deadline::at(start), || start);
+            without_waiting(&waits.no_room_by(&until), || {
+                waits.nothing_by(&read(&waits))
+            })
+            .unwrap()
+        });
+        assert!(!write.cut(&error));
+    }
+
+    /// The last step need not get as far as the transport.
+    #[test]
+    fn an_exchange_tells_which_end_it_was() {
+        let (waits, fake, start) = (Waits::default(), Fake::default(), Instant::now());
+        for (own, cut) in [(1, false), (3, true)] {
+            fake.seconds.set(0);
+            let mut read = Operation::default();
+            let seconds = Rc::clone(&fake.seconds);
+            let bound = bound(Instant::now() + Duration::from_secs(2));
+            let ended = read.within(Some(bound), || {
+                exchange(&waits.no_room(), |last| {
+                    if !last {
+                        let now = || start + Duration::from_secs(1) * seconds.get();
+                        let until = waits.until(Way::Read, at(start, own), now);
+                        waits.no_input(&until, || {
+                            Box::new(FakeWatch(start, Rc::clone(&fake.seconds), None))
+                        });
+                        drop(waits.nothing_by(&until));
+                    }
+                    Step::<()>::Blocked
+                })
+            });
+            let Exchanged::NotNow(error) = ended else {
+                panic!("{ended:?}")
+            };
+            assert_eq!(read.cut(&error), cut);
+        }
     }
 }

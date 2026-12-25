@@ -229,6 +229,7 @@ pub enum Event {
     WsRefusalWriteFailed {
         kind: std::io::ErrorKind,
     },
+    WsWriteTimeout,
 }
 
 /// The side of a TLS connection that a configuration is for.
@@ -448,7 +449,8 @@ impl Event {
             | Self::WsCloseTimeout
             | Self::WsIdleTimeout
             | Self::WsPongSuppressed
-            | Self::WsRefusalWriteFailed { .. } => Level::Debug,
+            | Self::WsRefusalWriteFailed { .. }
+            | Self::WsWriteTimeout => Level::Debug,
         }
     }
 }

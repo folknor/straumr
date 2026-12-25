@@ -65,6 +65,9 @@ impl Add<Duration> for Millis {
 /// | [`close_timeout`](Self::with_close_timeout) | [`DEFAULT_CLOSE_TIMEOUT`](Self::DEFAULT_CLOSE_TIMEOUT) | this end sent Close and the peer did not answer: fail with [`CloseTimeout`](crate::WsError::CloseTimeout), nothing more sent |
 /// | [`message_timeout`](Self::with_message_timeout) | [`DEFAULT_MESSAGE_TIMEOUT`](Self::DEFAULT_MESSAGE_TIMEOUT) | a data message, or a frame header or control frame, stayed incomplete this long: fail with [`MessageTimeout`](crate::WsError::MessageTimeout), Close 1008 queued |
 ///
+/// The write timeout is no part of this, so that a change of these settings leaves it as it
+/// is: see [`Connection::with_write_timeout`](crate::Connection::with_write_timeout).
+///
 /// Pass [`Duration::MAX`] to turn a timer off; its getter then returns `None`.
 /// The engine rounds configured delays up to whole milliseconds.
 ///
@@ -154,10 +157,10 @@ impl Keepalive {
     }
 
     /// Fail the connection when no byte has arrived for `timeout`. Set it
-    /// above the ping interval plus a round trip and scheduling delay.
-    /// On the blocking driver set both stream timeouts. Allow for the read
-    /// timeout and every write wait before the Ping gets through. Several writes may block,
-    /// so a per-call timeout alone cannot bound this delay. An idle timeout
+    /// above the ping interval plus a round trip and scheduling delay, and
+    /// allow for the time that a Ping waits behind output that is slow to leave.
+    /// On the blocking driver this takes a stream that keeps to the timers, or a read
+    /// timeout to add to it: see [Timers](crate::blocking#timers). An idle timeout
     /// at or below the interval can drop a quiet peer before a Ping is sent.
     /// Idle detection also works with pings disabled.
     ///

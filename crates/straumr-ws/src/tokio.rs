@@ -58,6 +58,14 @@
 //! off (tokio does that to a task that has used its share of a turn) says
 //! nothing about the peer, so an idle timeout waits for one that was made.
 //!
+//! A send to a peer that has stopped reading waits for as long as the stream does. Give the
+//! connection a [write timeout](crate::Connection::with_write_timeout), in the
+//! [`AcceptPolicy`] or the [`ClientHandshake`], and it ends with
+//! [`WsError::WriteTimeout`](crate::WsError::WriteTimeout) instead, whichever half finds out. That
+//! is no `timeout` around a [`send`](WebSocket::send), which would leave the message queued. It covers what
+//! a receive writes too. [`set_keepalive`](WebSocket::set_keepalive) changes the other
+//! timers of an open connection.
+//!
 //! ## The end
 //!
 //! One deadline, the close timeout of the keepalive, runs from the first of
@@ -102,7 +110,7 @@ use std::{
     mem::MaybeUninit,
     ops::DerefMut,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
-    pin::Pin,
+    pin::{Pin, pin},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     task::{Context, Poll, Wake, Waker, ready},
     time::{Duration, Instant},
@@ -121,9 +129,9 @@ use crate::{
     AcceptPolicy, ClientHandshake, ServerHandshake,
     close::CloseCode,
     conn::{Connection, Polled},
-    ending::{Attempts, Driver, ReadFeedback, Request, Step},
+    ending::{Attempts, Driver, ReadFeedback, Request, Step, elapsed},
     error::{Error, WsError},
-    keepalive::Millis,
+    keepalive::{Keepalive, Millis},
     message::{Message, Received},
     opening::{self, OpeningIo},
     prepared::PreparedMessage,
@@ -256,11 +264,12 @@ fn contain(work: impl FnOnce()) {
 // an event per frame while the connection is locked.
 use straumr_diagnostics::Event as Diagnostic;
 
-const EVENTS: [Diagnostic; 4] = [
+const EVENTS: [Diagnostic; 5] = [
     Diagnostic::WsPongSuppressed,
     Diagnostic::WsCloseTimeout,
     Diagnostic::WsIdleTimeout,
     Diagnostic::EntropyUnavailable,
+    Diagnostic::WsWriteTimeout,
 ];
 
 thread_local! {
@@ -504,7 +513,7 @@ impl<S> Core<S> {
             // Nothing depends on the time any more.
             return Duration::ZERO;
         }
-        crate::ending::elapsed(self.start, self.clock.now())
+        elapsed(self.start, self.clock.now())
     }
 
     // A single Cutoff::wait would hide intermediate wakes. At each step
@@ -570,9 +579,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
                 Ok(result) => return Poll::Ready(result),
                 Err(Request::Write) => {
                     ready!(turn.spend());
+                    attempts.begun = now;
                     let bytes = self.driver.conn.output();
                     match Pin::new(&mut self.stream).poll_write(turn.cx, bytes) {
-                        Poll::Pending => attempts.write_pending = true,
+                        Poll::Pending => self.no_room(now, turn, &mut attempts),
                         Poll::Ready(result) => {
                             self.driver.wrote(self.elapsed(), &mut attempts, result);
                             turn.wrote(&self.driver);
@@ -581,8 +591,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
                 }
                 Err(Request::Flush) => {
                     ready!(turn.spend());
+                    attempts.begun = now;
                     match Pin::new(&mut self.stream).poll_flush(turn.cx) {
-                        Poll::Pending => attempts.write_pending = true,
+                        Poll::Pending => self.no_room(now, turn, &mut attempts),
                         Poll::Ready(result) => {
                             self.driver.flushed(self.elapsed(), &mut attempts, result);
                             turn.wrote(&self.driver);
@@ -617,6 +628,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
                     attempts = Attempts::default();
                 }
             }
+        }
+    }
+
+    fn no_room(&mut self, now: Duration, turn: &mut Turn<'_, '_>, attempts: &mut Attempts) {
+        if self.driver.no_room(now, attempts) {
+            // The state of the connection need not change with it, and the other half may
+            // wait for nothing else.
+            turn.tell_other = true;
+        } else {
+            attempts.write_pending = true;
         }
     }
 
@@ -852,15 +873,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> OpeningIo for TokioIo<'_, S> {
 /// ([`AcceptPolicy::new`]: same-origin): reads the request head, writes the
 /// `101` or the refusal, and returns the connection.
 ///
-/// There is no timeout on the peer's request: use [`accept_until`].
+/// All of it has [`OPENING_TIMEOUT`](crate::OPENING_TIMEOUT), and so have [`accept_with`],
+/// [`connect`] and [`connect_with`]. Use [`accept_until`] or [`connect_until`] for any other
+/// time, or for none.
 ///
-/// This, [`accept_with`], [`connect`] and [`connect_with`] run on the clock of
-/// the runtime they are called in, and panic outside one. [`accept_until`] and
-/// [`connect_until`] run on that of their deadline.
+/// These four run on the clock of the runtime they are called in, and panic outside
+/// one. [`accept_until`] and [`connect_until`] run on that of their deadline.
 ///
 /// # Errors
 ///
-/// [`Error::Io`]; [`Error::Request`] after attempting to write the refusal.
+/// [`Error::Io`], which [is a timeout](Error::is_timeout) once the time is over;
+/// [`Error::Request`] after attempting to write the refusal.
 ///
 /// # Examples
 ///
@@ -907,7 +930,7 @@ pub async fn accept_with<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    accept_on(stream, policy, &Cutoff::after(own_clock(), Duration::MAX)).await
+    accept_until(stream, policy, &by_default()).await
 }
 
 async fn accept_on<S>(
@@ -928,6 +951,10 @@ where
     Ok((ws, accepted.handshake))
 }
 
+fn by_default() -> Cutoff {
+    Cutoff::after(own_clock(), crate::OPENING_TIMEOUT)
+}
+
 /// That of the runtime this is called in.
 fn own_clock() -> Arc<dyn Clock> {
     // budget: fixed: one clock handle
@@ -936,11 +963,12 @@ fn own_clock() -> Arc<dyn Clock> {
 
 /// Opens a WebSocket over `stream` as a client: writes the request for `path`
 /// on `host` with a fresh nonce, verifies the `101`, and returns the
-/// connection. [`WsUrl`](crate::WsUrl) takes both out of a URL.
+/// connection. [`WsUrl`](crate::WsUrl) takes both out of a URL. The time for it is that
+/// of [`accept`].
 ///
 /// # Errors
 ///
-/// [`Error::Io`], [`Error::Refused`], [`Error::Response`], [`Error::Config`] or
+/// [`Error::Io`], which [is a timeout](Error::is_timeout) once the time is over, [`Error::Refused`], [`Error::Response`], [`Error::Config`] or
 /// [`Error::Protocol`] if the random source fails.
 ///
 /// # Examples
@@ -974,14 +1002,7 @@ pub async fn connect_with<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    connect_on(
-        stream,
-        host,
-        path,
-        handshake,
-        &Cutoff::after(own_clock(), Duration::MAX),
-    )
-    .await
+    connect_until(stream, host, path, handshake, &by_default()).await
 }
 
 async fn connect_on<S>(
@@ -1031,9 +1052,9 @@ pub async fn accept_until<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    deadline
-        .race(accept_on(stream, policy, deadline), too_late())
-        .await
+    // Pinned here, since `race` has room for its work twice, as argument and as local.
+    let opening = pin!(accept_on(stream, policy, deadline));
+    deadline.race(opening, too_late()).await
 }
 
 /// Opens a client handshake within one absolute deadline. The connection goes
@@ -1056,12 +1077,8 @@ pub async fn connect_until<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    deadline
-        .race(
-            connect_on(stream, host, path, handshake, deadline),
-            too_late(),
-        )
-        .await
+    let opening = pin!(connect_on(stream, host, path, handshake, deadline));
+    deadline.race(opening, too_late()).await
 }
 
 fn too_late() -> Error {
@@ -1101,12 +1118,27 @@ pub struct SendHalf<S>(Arc<Shared<S>>);
 struct Shared<S> {
     core: Mutex<Core<S>>,
     wakers: Arc<Wakers>,
+    /// Those of the connection, to read the time without the lock.
+    clock: Arc<dyn Clock>,
+    start: Instant,
 }
 
 impl<S> Shared<S> {
     fn lock(&self) -> MutexGuard<'_, Core<S>> {
         // `drive` lets no panic pass while it holds this.
         self.core.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set_keepalive(&self, keepalive: Keepalive) {
+        // The clock is the caller's code, and stays out of the lock.
+        let now = elapsed(self.start, self.clock.now());
+        let mut core = self.lock();
+        core.driver
+            .conn
+            .set_keepalive(keepalive, Millis::from_duration(now));
+        drop(core);
+        // A receiver may wait without any timer, or with one that is no longer right.
+        self.wakers.fire();
     }
 }
 
@@ -1231,10 +1263,39 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
     pub fn split(self) -> (RecvHalf<S>, SendHalf<S>) {
         // budget: fixed: one allocation
         let shared = Arc::new(Shared {
+            clock: Arc::clone(&self.core.clock),
+            start: self.core.start,
             core: Mutex::new(*self.core),
             wakers: self.wakers,
         });
         (RecvHalf(Arc::clone(&shared)), SendHalf(shared))
+    }
+
+    /// Replaces the keepalive and timeout rules of the connection, also while a receive
+    /// waits in another task after [`split`](Self::split), where both halves have this.
+    /// They count from this call on: see [`Connection::set_keepalive`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use straumr_ws::{Connection, Error, Keepalive, WsError, tokio::WebSocket};
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() {
+    /// let (stream, _silent) = tokio::io::duplex(64);
+    /// let mut ws = WebSocket::from_upgraded(stream, &[], Connection::server());
+    /// // The peer has said how often it will be heard from.
+    /// ws.set_keepalive(Keepalive::new().with_idle_timeout(Duration::from_millis(20)));
+    /// let end = ws.recv().await;
+    /// assert!(matches!(end, Some(Err(Error::Protocol(WsError::IdleTimeout)))));
+    /// # }
+    /// ```
+    pub fn set_keepalive(&mut self, keepalive: Keepalive) {
+        let now = Millis::from_duration(self.core.elapsed());
+        self.core.driver.conn.set_keepalive(keepalive, now);
+        // One that was polled and not dropped waits for what held then.
+        self.wakers.fire();
     }
 
     /// The connection, for its state, counters, and limits.
@@ -1298,6 +1359,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> RecvHalf<S> {
+    /// As [`WebSocket::set_keepalive`], for both halves.
+    pub fn set_keepalive(&mut self, keepalive: Keepalive) {
+        self.0.set_keepalive(keepalive);
+    }
+
     fn drive<R>(
         &mut self,
         side: Side,
@@ -1309,6 +1375,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RecvHalf<S> {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> SendHalf<S> {
+    /// As [`WebSocket::set_keepalive`], for both halves.
+    pub fn set_keepalive(&mut self, keepalive: Keepalive) {
+        self.0.set_keepalive(keepalive);
+    }
+
     fn drive<R>(
         &mut self,
         side: Side,
@@ -1452,7 +1523,8 @@ macro_rules! sending {
             ///
             /// # Errors
             ///
-            /// [`Error::Io`]; [`WsError::CloseTimeout`] while closing.
+            /// [`Error::Io`]; [`WsError::CloseTimeout`] while closing;
+            /// [`WsError::WriteTimeout`].
             ///
             /// # Examples
             ///
@@ -1581,7 +1653,7 @@ fn nested_turns_restore_the_outer_diagnostics() {
     let inner = Reports::begin();
     assert_eq!(PENDING.get(), Some([0; EVENTS.len()]));
     drop(inner);
-    assert_eq!(PENDING.get(), Some([1, 0, 0, 0]));
+    assert_eq!(PENDING.get(), Some([1, 0, 0, 0, 0]));
     drop(outer);
     assert!(PENDING.get().is_none());
 }

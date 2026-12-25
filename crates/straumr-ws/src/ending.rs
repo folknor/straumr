@@ -87,6 +87,9 @@ pub(crate) enum ReadFeedback {
     Eof,
     Failed(io::Error),
     Timeout(io::Error),
+    /// A blocking read has found nothing by the time of a timer. That is the driver's
+    /// to see to, and nothing to return.
+    Due(io::Error),
     #[cfg(any(feature = "tokio", test))]
     Pending,
     #[cfg(any(feature = "tokio", test))]
@@ -110,6 +113,15 @@ pub(crate) struct Attempts {
     read: Option<ReadFeedback>,
     /// When the last read was asked for.
     pub(crate) asked: Duration,
+    /// When the last write or flush was begun.
+    pub(crate) begun: Duration,
+    /// A timer ended the wait of the last write or flush, and not the stream.
+    pub(crate) cut: bool,
+    /// The write is one of a call that reads, whose timers all go on meanwhile.
+    pub(crate) receiving: bool,
+    /// It only sends what it can of a reply, behind a message that is about to be
+    /// returned.
+    reply: bool,
 }
 
 impl Attempts {
@@ -123,6 +135,13 @@ impl Attempts {
     pub(crate) fn explicit_flush() -> Self {
         Self {
             flush_stream: true,
+            ..Self::blocking()
+        }
+    }
+
+    pub(crate) fn reply() -> Self {
+        Self {
+            reply: true,
             ..Self::blocking()
         }
     }
@@ -147,6 +166,8 @@ enum Delivery {
 enum Abandoned {
     /// Shared by everybody who asks.
     Write(Arc<io::Error>),
+    /// It took nothing for the write timeout.
+    Stalled,
     Deadline,
     Transport,
 }
@@ -155,6 +176,7 @@ impl Abandoned {
     fn error(&self) -> Error {
         match self {
             Self::Write(e) => Error::Io(Arc::clone(e)),
+            Self::Stalled => WsError::WriteTimeout.into(),
             Self::Deadline => WsError::CloseTimeout.into(),
             Self::Transport => Error::Closed,
         }
@@ -258,7 +280,7 @@ impl Driver {
 
     pub(crate) fn write_failure(&self) -> Option<Error> {
         match &self.abandoned {
-            Some(why @ Abandoned::Write(_)) => Some(why.error()),
+            Some(why @ (Abandoned::Write(_) | Abandoned::Stalled)) => Some(why.error()),
             _ => None,
         }
     }
@@ -294,6 +316,7 @@ impl Driver {
         match result {
             Ok(()) => {
                 self.dirty = false;
+                self.conn.output_flushed();
                 turn.flush_stream = false;
                 // A flush is asked for only once the queue is empty.
                 self.close_out |= self.conn.state() == State::Closing;
@@ -310,12 +333,34 @@ impl Driver {
         // out has ended the stream, as on Windows, and a pollable one has no
         // business blocking.
         if turn.blocking && e.kind() == io::ErrorKind::WouldBlock {
-            turn.write_timeout = Some(e);
+            if self.no_room(now, turn) {
+                return;
+            }
+            if turn.cut && !turn.reply {
+                // A call that reads looks for input before it takes this for silence.
+                turn.stuck = Some(e);
+            } else {
+                turn.write_timeout = Some(e);
+            }
             return;
         }
-        self.conn.start_ending(now);
         // budget: fixed: one error
-        self.abandoned = Some(Abandoned::Write(Arc::new(over(e))));
+        self.abandon(now, turn, Abandoned::Write(Arc::new(over(e))));
+    }
+
+    /// The last write or flush found no room. Whether that was once too often, which
+    /// both halves have to hear of.
+    pub(crate) fn no_room(&mut self, now: Duration, turn: &mut Attempts) -> bool {
+        let stalled = self.conn.output_stalled(turn.begun);
+        if stalled {
+            self.abandon(now, turn, Abandoned::Stalled);
+        }
+        stalled
+    }
+
+    fn abandon(&mut self, now: Duration, turn: &mut Attempts, why: Abandoned) {
+        self.conn.start_ending(now);
+        self.abandoned = Some(why);
         // A quiet read before the write cannot settle what came with its failure.
         if !turn.blocking && turn.quiet() {
             turn.read = None;
@@ -355,10 +400,35 @@ impl Driver {
         if late || !(self.pending() || turn.flush_stream) {
             return Ok(Ok(()));
         }
+        #[cfg(any(feature = "tokio", test))]
         if turn.write_pending {
-            return Err(Request::Wait(self.conn.close_deadline()));
+            return Err(Request::Wait(self.conn.output_deadline()));
         }
+        turn.receiving = turn.reply;
         Err(self.output_request())
+    }
+
+    /// Until when a blocking call may wait on the stream, and whether past that nothing
+    /// more is to be written. `write` is for a write or a flush.
+    pub(crate) fn limit(
+        &self,
+        now: Duration,
+        turn: &Attempts,
+        write: bool,
+    ) -> Option<(Millis, bool)> {
+        let close = self.conn.close_deadline();
+        let timers = if !write || turn.receiving {
+            self.conn.next_deadline()
+        } else {
+            None
+        };
+        let room = if write {
+            self.conn.write_end(now)
+        } else {
+            None
+        };
+        let first = [close, timers, room].into_iter().flatten().min()?;
+        Some((first, close == Some(first)))
     }
 
     /// Idempotent across retry and cancellation, including Sink::poll_close.
@@ -390,7 +460,7 @@ impl Driver {
         self.conn.start_ending(now);
         let error = self.write_failure().unwrap_or(error);
         self.conn.give_up(match error {
-            Error::Io(_) => GiveUp::Transport,
+            Error::Io(_) | Error::Protocol(WsError::WriteTimeout) => GiveUp::Transport,
             _ => GiveUp::CloseTimeout,
         });
         self.abandoned.get_or_insert(Abandoned::Transport);
@@ -463,6 +533,14 @@ impl Driver {
             }
             #[cfg(any(feature = "tokio", test))]
             ReadFeedback::Yielded => turn.read = Some(result),
+            ReadFeedback::Due(e) => {
+                self.silent(now);
+                // With nothing in `turn.read` the call goes on, in both directions. Past
+                // the close deadline it was the last look.
+                if self.watch(now) {
+                    turn.read = Some(ReadFeedback::Timeout(e));
+                }
+            }
             quiet => {
                 turn.read = Some(quiet);
                 self.silent(now);
@@ -484,7 +562,7 @@ impl Driver {
     /// A read and a write alternate on a pollable transport. A blocking
     /// transport must finish the write before waiting for a reply. If the
     /// write itself timed out it does both together.
-    fn input(&self, late: bool, turn: &Attempts) -> Request {
+    fn input(&self, now: Duration, late: bool, turn: &mut Attempts) -> Request {
         #[cfg(any(feature = "tokio", test))]
         if matches!(turn.read, Some(ReadFeedback::Skipped)) {
             return Request::Wait(None);
@@ -495,7 +573,10 @@ impl Driver {
             && self.abandoned.is_none()
             && !turn.write_pending
         {
-            if !stuck {
+            // A timeout of the stream is returned to the caller, who may not come back. If
+            // the write timeout is over as well, one more attempt has to tell first.
+            if !stuck || (turn.blocking && turn.quiet() && self.conn.write_overdue(now)) {
+                turn.receiving = true;
                 return self.output_request();
             }
             if turn.read.is_none() {
@@ -573,7 +654,7 @@ impl Driver {
                         self.hold(now, Err(e));
                         break;
                     }
-                    let request = self.input(late, turn);
+                    let request = self.input(now, late, turn);
                     if matches!(request, Request::Read { .. } | Request::Exchange) {
                         turn.asked = now;
                         if !fresh && !late {
@@ -1275,5 +1356,137 @@ mod tests {
             d.finish(now, t).unwrap().unwrap();
             d.finish(now, t).unwrap().unwrap();
         }
+    }
+
+    const LIMIT: Duration = Duration::from_secs(2);
+
+    /// An attempt begun at `now` finds no room, by the time of a timer if `cut`.
+    fn blocked(d: &mut Driver, now: Duration, t: &mut Attempts, flush: bool, cut: bool) {
+        (t.begun, t.cut) = (now, cut);
+        let error = io::Error::from(io::ErrorKind::WouldBlock);
+        if flush {
+            d.flushed(now, t, Err(error));
+        } else {
+            d.wrote(now, t, Err(error));
+        }
+    }
+
+    /// What is told once a write has waited too long: a Close that is held first, and a
+    /// failure of the peer in place of it.
+    #[test]
+    fn a_stalled_echo_follows_the_peer_close_once() {
+        for (input, close) in [(CLOSE, true), (&[0x81, 0], false)] {
+            let conn = Connection::server().with_write_timeout(LIMIT);
+            let mut d = Driver::new(conn, input);
+            let t = &mut Attempts::blocking();
+            for now in [NOW, LIMIT] {
+                assert!(matches!(receive(&mut d, now, t), Err(Request::Write)));
+                blocked(&mut d, now, t, false, true);
+            }
+            let first = receive(&mut d, LIMIT, t).unwrap();
+            if close {
+                assert_eq!(first.unwrap(), Message::Close(None));
+                assert!(matches!(
+                    receive(&mut d, LIMIT, t),
+                    Ok(Err(Error::Protocol(WsError::WriteTimeout)))
+                ));
+            } else {
+                assert!(matches!(
+                    first,
+                    Err(Error::Protocol(WsError::UnmaskedFrame))
+                ));
+            }
+            assert!(matches!(receive(&mut d, LIMIT, t), Ok(Err(Error::Closed))));
+            assert!(matches!(
+                d.drain(LIMIT, t),
+                Ok(Err(Error::Protocol(WsError::WriteTimeout)))
+            ));
+        }
+    }
+
+    /// A Pong that is taken back behind a Close that still waits to be flushed is no progress.
+    #[test]
+    fn a_withdrawn_pong_does_not_start_the_write_timeout_over() {
+        let mut d = Driver::new(Connection::server().with_write_timeout(LIMIT), &[]);
+        let t = &mut Attempts::blocking();
+        assert!(matches!(
+            d.close(NOW, t, CloseCode::NORMAL, ""),
+            Err(Request::Write)
+        ));
+        d.wrote(NOW, t, Ok(4));
+        assert!(matches!(d.drain(NOW, t), Err(Request::Flush)));
+        blocked(&mut d, NOW, t, true, false);
+        assert_eq!(d.conn.output_deadline(), Some(Millis(2000)));
+        assert_eq!(d.conn.feed(&[0x89, 0x80, 0, 0, 0, 0]), 6);
+        assert!(matches!(d.conn.poll(), Ok(crate::Event::Ping(_))));
+        d.conn.withdraw_pong();
+        let t = &mut Attempts::blocking();
+        assert!(matches!(d.drain(LIMIT, t), Err(Request::Flush)));
+        blocked(&mut d, LIMIT, t, true, false);
+        assert!(matches!(
+            d.drain(LIMIT, t),
+            Ok(Err(Error::Protocol(WsError::WriteTimeout)))
+        ));
+    }
+
+    /// The stream's own timeout comes back late, with the write timeout over too. Whoever
+    /// gets it may not call again, so there is one more attempt before that.
+    #[test]
+    fn a_read_timeout_does_not_hide_a_stalled_write() {
+        for room in [false, true] {
+            let mut d = Driver::new(Connection::server().with_write_timeout(LIMIT), &[]);
+            d.conn.send_text("data").unwrap();
+            let t = &mut Attempts::blocking();
+            assert!(matches!(receive(&mut d, NOW, t), Err(Request::Write)));
+            blocked(&mut d, NOW, t, false, true);
+            assert!(matches!(receive(&mut d, NOW, t), Err(Request::Exchange)));
+            let silence = ReadFeedback::Timeout(io::ErrorKind::WouldBlock.into());
+            d.read(LATE, t, false, silence);
+            assert!(matches!(receive(&mut d, LATE, t), Err(Request::Write)));
+            if room {
+                d.wrote(LATE, t, Ok(1));
+                assert!(receive(&mut d, LATE, t).unwrap().unwrap_err().is_timeout());
+            } else {
+                blocked(&mut d, LATE, t, false, true);
+                assert!(matches!(
+                    receive(&mut d, LATE, t),
+                    Ok(Err(Error::Protocol(WsError::WriteTimeout)))
+                ));
+            }
+        }
+    }
+
+    /// The time of a timer is no timeout to return, unless it is the last of them.
+    #[test]
+    fn a_due_timer_goes_on_reading() {
+        let interval = crate::NonZeroDuration::new(LIMIT).unwrap();
+        let conn = Connection::server()
+            .with_keepalive(crate::Keepalive::new().with_ping_interval(interval));
+        let mut d = Driver::new(conn, &[]);
+        let t = &mut Attempts::blocking();
+        let due = || ReadFeedback::Due(io::ErrorKind::WouldBlock.into());
+        assert!(matches!(receive(&mut d, NOW, t), Err(Request::Read { .. })));
+        assert_eq!(d.limit(NOW, t, false), Some((Millis(2000), false)));
+        d.read(LIMIT, t, false, due());
+        assert!(matches!(receive(&mut d, LIMIT, t), Err(Request::Write)));
+        let n = d.conn.output().len();
+        d.wrote(LIMIT, t, Ok(n));
+        assert!(matches!(receive(&mut d, LIMIT, t), Err(Request::Flush)));
+        d.flushed(LIMIT, t, Ok(()));
+        assert!(matches!(
+            receive(&mut d, LIMIT, t),
+            Err(Request::Read { .. })
+        ));
+        assert_eq!(d.limit(LIMIT, t, false), None);
+
+        let mut d = closing(4096, &[]);
+        let t = &mut Attempts::blocking();
+        assert!(matches!(receive(&mut d, NOW, t), Err(Request::Read { .. })));
+        assert_eq!(d.limit(NOW, t, true), Some((Millis(5000), true)));
+        d.read(LATE, t, false, due());
+        assert!(matches!(
+            receive(&mut d, LATE, t),
+            Ok(Err(Error::Protocol(WsError::CloseTimeout)))
+        ));
     }
 }
