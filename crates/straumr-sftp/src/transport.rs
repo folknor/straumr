@@ -10,17 +10,28 @@ use std::time::Instant;
 
 use straumr_time::Deadline;
 
-use crate::error::{Failure, Result};
-use crate::session::Session;
+use crate::error::Failure;
+use crate::session::{ReceiveError, Session};
+
+pub(crate) enum TransportEnd {
+    Ended,
+    Session(ReceiveError),
+}
 
 pub(crate) enum StepError {
     Deadline,
-    Transport(crate::Error),
+    End(TransportEnd),
 }
 
-impl From<crate::Error> for StepError {
-    fn from(error: crate::Error) -> Self {
-        Self::Transport(error)
+impl From<ReceiveError> for TransportEnd {
+    fn from(error: ReceiveError) -> Self {
+        Self::Session(error)
+    }
+}
+
+impl From<ReceiveError> for StepError {
+    fn from(error: ReceiveError) -> Self {
+        Self::End(error.into())
     }
 }
 
@@ -50,7 +61,7 @@ pub(crate) trait Transport {
     /// Send and receive what is possible without waiting, and have `cx` woken
     /// when more is. The end of the connection, as in [`Transport::poll_step`], is
     /// an error, after everything received before it has been processed.
-    fn pump(&mut self, cx: &mut Context<'_>, session: &mut Session) -> Result<()>;
+    fn pump(&mut self, cx: &mut Context<'_>, session: &mut Session) -> Result<(), TransportEnd>;
 
     /// Ready once `deadline` has passed. Otherwise `cx` is woken then, if the
     /// driver can.
@@ -87,7 +98,7 @@ pub(crate) trait Transport {
         cx: &mut Context<'_>,
         session: &mut Session,
         deadline: Deadline,
-    ) -> Poll<Result<bool>>;
+    ) -> Poll<Result<bool, TransportEnd>>;
 
     /// End the connection at once, without waiting.
     fn abort(&mut self);

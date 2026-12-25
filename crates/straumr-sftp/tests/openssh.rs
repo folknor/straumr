@@ -484,6 +484,20 @@ fn the_remote_command_cannot_be_mistaken_for_ssh() {
         let config = world.config(Auth::Default);
         connect(&config.program(world.script("pose", &body))).unwrap_err()
     };
+    let hint = "command-line: line 0: Bad configuration option: permitremoteopen";
+    let Error::Connect(failure) = fails(&[hint]) else {
+        panic!("unmarked diagnostic")
+    };
+    assert_eq!(
+        failure.rejected_option,
+        Some(straumr_sftp::RejectedOption::PermitRemoteOpen)
+    );
+    assert_eq!(failure.login_marks, Some(straumr_sftp::LoginMarks::Unseen));
+    let Error::Connect(failure) = fails(&[&logged_in, hint]) else {
+        panic!("remote diagnostic")
+    };
+    assert_eq!(failure.rejected_option, None);
+    assert_eq!(failure.login_marks, Some(straumr_sftp::LoginMarks::Seen));
     let error = fails(&[&refused]);
     assert!(matches!(error, Error::HostKey(_)), "{error}");
     for lines in [&[POSES[0]][..], &[&logged_in, &refused]] {

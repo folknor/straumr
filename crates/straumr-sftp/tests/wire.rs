@@ -869,11 +869,11 @@ fn replies_may_come_in_any_order() {
         .unwrap();
     session.take_output();
     session.receive(&handle(1, b"h")).unwrap();
-    assert_eq!(session.take_reply(first), None);
-    assert_eq!(session.take_reply(second), Some(Ok(decoded(b"h"))));
-    assert_eq!(session.take_reply(second), None);
+    assert_eq!(session.take_reply(first).unwrap(), None);
+    assert_eq!(session.take_reply(second).unwrap(), Some(Ok(decoded(b"h"))));
+    assert_eq!(session.take_reply(second).unwrap(), None);
     session.receive(&attrs(0, 1, 2)).unwrap();
-    assert!(session.take_reply(first).is_some());
+    assert!(session.take_reply(first).unwrap().is_some());
     assert_eq!(session.outstanding(), 0);
 }
 
@@ -891,7 +891,7 @@ fn debug_shows_no_file_contents() {
     session.take_output();
     session.receive(&data(1, secret)).unwrap();
     shown += &format!("{session:?}");
-    let answer = session.take_reply(ticket).unwrap().unwrap();
+    let answer = session.take_reply(ticket).unwrap().unwrap().unwrap();
     assert_eq!(answer, Answer::Data(secret.to_vec()));
     shown += &format!("{answer:?} {:?}", Reply::Extended(secret.to_vec()));
     assert!(
@@ -910,8 +910,71 @@ fn a_foreign_ticket_cannot_consume_a_reply() {
     let ticket = second.request(calls::open_dir(&path)).unwrap();
     second.take_output();
     second.receive(&handle(0, b"h")).unwrap();
-    assert_eq!(second.take_reply(foreign), None);
-    assert_eq!(second.take_reply(ticket), Some(Ok(decoded(b"h"))));
+    assert_eq!(second.take_reply(foreign).unwrap(), None);
+    assert_eq!(second.take_reply(ticket).unwrap(), Some(Ok(decoded(b"h"))));
+}
+
+#[test]
+fn every_typed_call_takes_its_wire_reply() {
+    fn check<R>(call: Call<'_, R>, response: &[u8]) -> R {
+        let mut session = Session::new();
+        session.take_output();
+        session
+            .receive(&version(&[
+                ("posix-rename@openssh.com", "1"),
+                ("fsync@openssh.com", "1"),
+                ("hardlink@openssh.com", "1"),
+                ("statvfs@openssh.com", "2"),
+                ("limits@openssh.com", "1"),
+            ]))
+            .unwrap();
+        let ticket = session.request(call).unwrap();
+        session.take_output();
+        session.receive(response).unwrap();
+        session.take_reply(ticket).unwrap().unwrap().unwrap()
+    }
+    let p = common::remote("a");
+    let q = common::remote("b");
+    let pair = PathPair { from: &p, to: &q };
+    let target = SymlinkTarget::new("t").unwrap();
+    let file = decoded(b"h");
+    let a = Attrs::default();
+    for call in [
+        calls::open(&p, OpenOptions::read(), &a),
+        calls::open_dir(&p),
+    ] {
+        assert_eq!(check(call, &handle(0, b"h")), file);
+    }
+    for call in [calls::stat(&p), calls::lstat(&p), calls::fstat(&file)] {
+        assert_eq!(check(call, &attrs(0, 7, 1)).size, Some(7));
+    }
+    for call in [
+        calls::close(&file),
+        calls::write(&file, 0, b"a"),
+        calls::set_stat(&p, &a),
+        calls::fset_stat(&file, &a),
+        calls::remove(&p),
+        calls::mkdir(&p, &a),
+        calls::rmdir(&p),
+        calls::rename(pair),
+        calls::symlink(&target, &p),
+        calls::posix_rename(pair),
+        calls::fsync(&file),
+        calls::hard_link(pair),
+    ] {
+        check(call, &status(0, 0));
+    }
+    assert_eq!(check(calls::read(&file, 1, 2), &data(0, b"ab")), b"ab");
+    for call in [calls::read_link(&p), calls::real_path(&p)] {
+        assert_eq!(check(call, &names(0, &[b"abc"])), b"abc");
+    }
+    assert_eq!(
+        check(calls::read_dir(&file), &names(0, &[b"a", b"b"])).len(),
+        2
+    );
+    let extended = |count| (0..count).fold(fields().u32(0), Fields::u64).message(201);
+    check(calls::stat_vfs(&p), &extended(11));
+    check(calls::limits(), &extended(4));
 }
 
 #[test]

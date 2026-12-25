@@ -394,6 +394,10 @@ pub enum Setting {
     OptionName(usize),
     /// Index of an additional inherited variable.
     EnvironmentName(usize),
+    /// Index in the supplied environment.
+    EnvironmentEntry(usize),
+    /// Directory for relative SSH settings.
+    BaseDirectory,
     /// The value of an extra option, by its position, counting from 0.
     OptionValue(usize),
     /// A session timeout.
@@ -413,6 +417,8 @@ impl fmt::Display for Setting {
             Self::ConfigFile => "the configuration file",
             Self::Program => "the SSH program",
             Self::Askpass => "the askpass program",
+            Self::BaseDirectory => "the SSH settings directory",
+            Self::EnvironmentEntry(index) => return write!(f, "environment entry #{index}"),
             Self::EnvironmentName(index) => return write!(f, "environment variable #{index}"),
             Self::OptionName(index) => return write!(f, "the name of extra option #{index}"),
             Self::OptionValue(index) => return write!(f, "the value of extra option #{index}"),
@@ -437,6 +443,10 @@ pub enum SettingFault {
     NotAlphanumeric,
     /// Expected an ASCII identifier.
     InvalidIdentifier,
+    /// An empty variable name, an equals sign in it, or a NUL in either part.
+    InvalidEnvironment,
+    /// A base directory must be absolute. Drive-relative paths are unsupported.
+    RelativePath,
     /// It holds a line break or a NUL.
     LineBreakOrNul,
     /// It has more than `max` bytes.
@@ -475,6 +485,8 @@ impl fmt::Display for SettingFault {
             Self::Empty => "is empty",
             Self::NotAHost => "is not a host name or address",
             Self::UnsafeText => "is not one that ssh accepts",
+            Self::InvalidEnvironment => "has an empty name, an equals sign in the name, or a NUL",
+            Self::RelativePath => "requires an absolute path",
             Self::InvalidIdentifier => "is not an ASCII identifier",
             Self::NotAlphanumeric => "holds more than ASCII letters and digits",
             Self::LineBreakOrNul => "holds a line break or a NUL",
@@ -596,6 +608,11 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct Failure {
+    /// Evidence for recognizing SSH login messages. Absent for custom transports.
+    pub login_marks: Option<crate::LoginMarks>,
+    /// An option refusal seen before any observed login success. Shared stderr
+    /// can contain remote text. This hint never determines the error category.
+    pub rejected_option: Option<crate::RejectedOption>,
     /// Process exit code, if observed.
     pub exit_code: Option<i32>,
     /// Terminating Unix signal, if observed.
@@ -710,6 +727,8 @@ impl fmt::Display for PathFault {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum InternalFault {
+    /// A checked reply did not match the ticket that requested it.
+    ReplyType,
     /// A blocking operation did not finish.
     BlockingPending,
     /// A change has no entry.
@@ -725,6 +744,7 @@ pub enum InternalFault {
 impl fmt::Display for InternalFault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::ReplyType => "a checked reply disagreed with its ticket",
             Self::BlockingPending => "a blocking operation did not finish",
             Self::MissingEntry => "a change has no entry",
             Self::MissingRequest => "a refusal without its request",

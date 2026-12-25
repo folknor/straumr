@@ -33,13 +33,13 @@ pub use straumr_time::TokioClock;
 use super::Timer;
 use crate::api::shared_methods;
 use crate::client::Client;
-use crate::error::{Error, Failure, PipeFailure, PipeOp, Result};
+use crate::error::{Failure, PipeFailure, PipeOp, Result};
 use crate::local::{TokioFile, open_tokio_upload};
 use crate::login::Login;
 use crate::process::ProcessFailure;
 use crate::session::Session;
 use crate::ssh::{SshConfig, ValidatedSshConfig};
-use crate::transport::{Sink, Source, StepError, Transport};
+use crate::transport::{Sink, Source, StepError, Transport, TransportEnd};
 use crate::types::{
     DownloadCheckpoint, DownloadOptions, SessionOptions, UploadCheckpoint, UploadOptions,
 };
@@ -184,25 +184,25 @@ impl Transport for Pipes {
         let _ = self.poll_output(cx, session);
         let wrote = std::mem::replace(&mut self.reported, self.written) != self.written;
         let Some(read) = &mut self.read else {
-            return Poll::Ready(Err(Error::Closed(Failure::default()).into()));
+            return Poll::Ready(Err(StepError::End(TransportEnd::Ended)));
         };
         let mut buf = ReadBuf::new(&mut self.buf);
         match retry(read.as_mut().poll_read(cx, &mut buf), cx) {
             Poll::Ready(Ok(())) if !buf.filled().is_empty() => {
-                return Poll::Ready(session.receive(buf.filled()).map_err(Into::into));
+                return Poll::Ready(session.receive_input(buf.filled()).map_err(Into::into));
             }
             Poll::Ready(Err(error)) => {
                 self.failure
                     .get_or_insert(PipeFailure::new(PipeOp::ReadOutput, error));
-                return Poll::Ready(Err(Error::Closed(Failure::default()).into()));
+                return Poll::Ready(Err(StepError::End(TransportEnd::Ended)));
             }
             Poll::Ready(Ok(())) => {
-                return Poll::Ready(Err(Error::Closed(Failure::default()).into()));
+                return Poll::Ready(Err(StepError::End(TransportEnd::Ended)));
             }
             Poll::Pending => {}
         }
         if self.is_over(session) {
-            return Poll::Ready(Err(Error::Closed(Failure::default()).into()));
+            return Poll::Ready(Err(StepError::End(TransportEnd::Ended)));
         }
         if wrote {
             return Poll::Ready(Ok(()));
@@ -211,7 +211,11 @@ impl Transport for Pipes {
         Poll::Ready(Err(StepError::Deadline))
     }
 
-    fn pump(&mut self, cx: &mut Context<'_>, session: &mut Session) -> Result<()> {
+    fn pump(
+        &mut self,
+        cx: &mut Context<'_>,
+        session: &mut Session,
+    ) -> std::result::Result<(), TransportEnd> {
         #[expect(
             clippy::let_underscore_must_use,
             reason = "the write side's progress is read from `written`, not from this poll"
@@ -222,26 +226,22 @@ impl Transport for Pipes {
         while let Some(read) = &mut self.read {
             let mut buf = ReadBuf::new(&mut self.buf);
             match retry(read.as_mut().poll_read(cx, &mut buf), cx) {
-                Poll::Ready(Ok(())) if !buf.filled().is_empty() => session.receive(buf.filled())?,
+                Poll::Ready(Ok(())) if !buf.filled().is_empty() => {
+                    session.receive_input(buf.filled())?;
+                }
                 Poll::Ready(Err(error)) => {
                     self.failure
                         .get_or_insert(PipeFailure::new(PipeOp::ReadOutput, error));
-                    return Err(Error::Closed(Failure {
-                        io: self.failure.clone(),
-                        ..Failure::default()
-                    }));
+                    return Err(TransportEnd::Ended);
                 }
                 Poll::Ready(Ok(())) => {
-                    return Err(Error::Closed(Failure {
-                        io: self.failure.clone(),
-                        ..Failure::default()
-                    }));
+                    return Err(TransportEnd::Ended);
                 }
                 Poll::Pending => break,
             }
         }
         if self.is_over(session) {
-            return Err(Error::Closed(Failure::default()));
+            return Err(TransportEnd::Ended);
         }
         Ok(())
     }
@@ -297,13 +297,13 @@ impl Transport for Pipes {
         cx: &mut Context<'_>,
         session: &mut Session,
         deadline: Deadline,
-    ) -> Poll<Result<bool>> {
+    ) -> Poll<std::result::Result<bool, TransportEnd>> {
         if self.poll_deadline(cx, deadline).is_ready() {
             return Poll::Ready(Ok(false));
         }
         ready!(self.poll_output(cx, session));
         if self.write.is_none() && !self.finished {
-            return Poll::Ready(Err(Error::Closed(Failure::default())));
+            return Poll::Ready(Err(TransportEnd::Ended));
         }
         self.finished = true;
         if let Some(write) = &mut self.write {
@@ -311,7 +311,7 @@ impl Transport for Pipes {
                 self.failure
                     .get_or_insert(PipeFailure::new(PipeOp::ShutdownInput, error));
                 self.write = None;
-                return Poll::Ready(Err(Error::Closed(Failure::default())));
+                return Poll::Ready(Err(TransportEnd::Ended));
             }
             self.write = None;
         }

@@ -40,7 +40,8 @@ fn exchange() -> Result<()> {
   operations as async functions.
 - **Sans-I/O (`session::Session`):** build typed requests with `session::calls`,
   queue them with `Session::request`, and collect responses with
-  `Session::take_reply`. Return read buffers with `Session::recycle` to avoid
+  `Session::take_reply(ticket)?`. This yields `None` while waiting and
+  `Some(Ok(value))` or `Some(Err(status))` once answered. Return read buffers with `Session::recycle` to avoid
   per-reply allocation.
 
 ## Connecting and authentication
@@ -50,6 +51,15 @@ passes `ssh` only the variables listed under `SshConfigFile::Isolated`, refuses
 unknown host keys, and never prompts the terminal. `SshConfig::inherit_env` adds
 a variable to those. Use `SshConfig::validate` to resolve paths and build a reusable
 command template for `connect_validated`.
+
+Direct connections and validation both resolve the executable and snapshot the
+environment at command preparation. On Unix the default prefers executable
+`/usr/bin/ssh`. Bare names use only `PATH`. An absent `PATH` supplies no
+candidates. Empty entries search the working directory on Unix and are skipped
+on Windows. Use `SshConfig::environment` to replace the parent environment,
+including the search path. Use `base_directory` for relative SSH settings.
+Relative search directories and local file transfers still use the process
+working directory. A resolved path can change on disk before spawn.
 
 Authentication modes (`Auth`):
 
@@ -110,7 +120,11 @@ positive and at most one day. `set_deadline` bounds all subsequent work on a
 session.
 
 The client recognizes `Error::HostKey` and `Error::Authentication` from `ssh`
-stderr. Unclassified connection failures give `Error::Connect`. The session
+stderr. Unclassified connection failures give `Error::Connect`.
+Inspect `Failure::login_marks` to see whether the reader saw a matching process
+ID. When `Failure::rejected_option` is present, `required_version()` gives the
+OpenSSH requirement for that option. Anyone sharing stderr can supply that
+message, so it cannot establish the installed version. The session
 clock reports `Error::TimedOut`. Use these
 categories for messages, not for security decisions. Invalid settings fail before spawning with `Error::InvalidConfig` without echoing
 setting values. The first session-ending error is returned once; subsequent

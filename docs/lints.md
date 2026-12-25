@@ -66,7 +66,9 @@ Clippy reads only the nearest `clippy.toml`. Those of `straumr-proxy` and `strau
 repeat the list beside bans of their own, and the `workspace` script compares them with
 the root's. `straumr-proxy` bans the system's clocks, and `straumr-sftp` every open of a
 local file but the one in `local::open_regular`, since opening a named pipe can wait for
-ever.
+ever. In `straumr-sftp` the process environment is read at SSH preparation.
+The working directory is read there for relative paths and separately when
+binding a local transfer path.
 
 ## unsafe
 

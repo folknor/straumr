@@ -37,7 +37,7 @@ use crate::login::Login;
 use crate::process::ProcessFailure;
 use crate::session::Session;
 use crate::ssh::{SshConfig, ValidatedSshConfig};
-use crate::transport::{Blocking, StepError, Transport, checked_read, checked_write};
+use crate::transport::{Blocking, StepError, Transport, TransportEnd, checked_read, checked_write};
 use crate::types::{
     DownloadCheckpoint, DownloadOptions, SessionOptions, UploadCheckpoint, UploadOptions,
 };
@@ -567,13 +567,13 @@ impl Pipes {
                 let bytes = std::mem::take(&mut state.received);
                 drop(state);
                 self.shared.changed.notify_all();
-                return session.receive(&bytes).map_err(Into::into);
+                return session.receive_input(&bytes).map_err(Into::into);
             }
             // With a failed write, replies to earlier requests may still come,
             // and the end of the other pipe follows.
             drop(state);
             if self.is_over(session) {
-                return Err(Error::Closed(Failure::default()).into());
+                return Err(StepError::End(TransportEnd::Ended));
             }
             if wrote {
                 return Ok(());
@@ -582,13 +582,17 @@ impl Pipes {
         }
     }
 
-    fn close(&mut self, session: &mut Session, deadline: Deadline) -> Result<bool> {
+    fn close(
+        &mut self,
+        session: &mut Session,
+        deadline: Deadline,
+    ) -> std::result::Result<bool, TransportEnd> {
         loop {
             let late = deadline.passed(self.now());
             let mut state = self.shared.lock();
             state.news = false;
             if state.write_failed {
-                return Err(Error::Closed(Failure::default()));
+                return Err(TransportEnd::Ended);
             }
             if late {
                 return Ok(false);
@@ -676,16 +680,20 @@ impl Transport for Pipes {
         Poll::Ready(self.step(session, deadline))
     }
 
-    fn pump(&mut self, _: &mut Context<'_>, session: &mut Session) -> Result<()> {
+    fn pump(
+        &mut self,
+        _: &mut Context<'_>,
+        session: &mut Session,
+    ) -> std::result::Result<(), TransportEnd> {
         let mut state = self.shared.lock();
         self.shared.hand_over(&mut state, session);
         let bytes = std::mem::take(&mut state.received);
 
         drop(state);
         self.shared.changed.notify_all();
-        session.receive(&bytes)?;
+        session.receive_input(&bytes)?;
         if self.is_over(session) {
-            return Err(Error::Closed(Failure::default()));
+            return Err(TransportEnd::Ended);
         }
         Ok(())
     }
@@ -746,7 +754,7 @@ impl Transport for Pipes {
         _: &mut Context<'_>,
         session: &mut Session,
         deadline: Deadline,
-    ) -> Poll<Result<bool>> {
+    ) -> Poll<std::result::Result<bool, TransportEnd>> {
         Poll::Ready(self.close(session, deadline))
     }
 

@@ -29,12 +29,13 @@ pub use error::{
     Capability, Change, Error, Failure, InternalFault, InvalidConfig, IoCause, Limit, LocalOp, Op,
     PathFault, PipeFailure, PipeOp, RequiredBy, Result, Setting, SettingFault, Timeout, Violation,
 };
+pub use login::LoginMarks;
 pub use model::{Attrs, FileType, Handle, Limits, Mode, OpenOptions, Owner, StatVfs, Times};
 pub use model::{PathPair, RemoteName, RemotePath, SymlinkTarget};
 pub use proto::{Extension, ExtensionRecord, Extensions};
 pub use ssh::{
-    Auth, HostKeyPolicy, ISOLATED_ENVIRONMENT, Secret, SshCommand, SshConfig, SshConfigFile,
-    ValidatedSshConfig,
+    Auth, HostKeyPolicy, ISOLATED_ENVIRONMENT, RejectedOption, Secret, SshCommand, SshConfig,
+    SshConfigFile, ValidatedSshConfig,
 };
 pub use straumr_time::{Clock, Sleep};
 pub use text::ForeignText;

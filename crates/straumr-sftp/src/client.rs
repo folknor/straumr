@@ -35,7 +35,7 @@ use crate::model::{Attrs, FileType, Handle, Limits, Mode, OpenOptions, StatVfs};
 use crate::process::ProcessFailure;
 use crate::proto::{Extension, Extensions, MAX_PACKET, Status, StatusCode};
 use crate::session::{Answer, Call, Session, Ticket, calls};
-use crate::transport::{Sink, Source, StepError, Transport};
+use crate::transport::{Sink, Source, StepError, Transport, TransportEnd};
 use crate::types::{
     DirEntry, DownloadCheckpoint, DownloadOptions, InterruptedUpload, Leftover, Length,
     Publication, RemoteFile, SessionOptions, UploadCheckpoint, UploadOptions,
@@ -43,6 +43,17 @@ use crate::types::{
 use crate::{ForeignText, PathPair, RemoteName, RemotePath, SymlinkTarget};
 
 type Entropy = dyn Fn(&mut [u8]) -> Result<()> + Send + Sync;
+
+enum End {
+    Waiting(Deadline),
+    Finished(Error),
+}
+
+enum Reason {
+    Transport(TransportEnd),
+    Timeout(Timeout),
+    Local(Error),
+}
 
 pub(crate) struct Client<T> {
     pub(crate) entropy: Box<Entropy>,
@@ -58,12 +69,9 @@ pub(crate) struct Client<T> {
     atomic: Option<Atomic>,
     interrupted: Option<InterruptedUpload>,
     /// What ended the session. The first failure stays, whatever comes after.
-    end: Option<Error>,
+    end: Option<End>,
     /// Whether a call has returned `end` to the caller.
     told: bool,
-    /// The session has ended, and until then the process may say why. Nothing
-    /// waits elsewhere meanwhile without asking for this too.
-    words_until: Option<Deadline>,
     /// On the driver's clock, as every time here.
     deadline: Deadline,
     /// What is left of the idle timeout since the last progress. Only
@@ -126,7 +134,6 @@ impl<T: Transport> Client<T> {
             interrupted: None,
             end: None,
             told: false,
-            words_until: None,
             deadline,
             idle_left: None,
             counted: (0, 0),
@@ -307,9 +314,9 @@ impl<T: Transport> Client<T> {
         watch(&mut self.session);
         let error = match result {
             Ok(()) => return Ok(()),
-            Err(StepError::Deadline) if hard_expires_first => timed_out(Timeout::Deadline),
-            Err(StepError::Deadline) => timed_out(Timeout::Idle),
-            Err(StepError::Transport(error)) => error,
+            Err(StepError::Deadline) if hard_expires_first => Reason::Timeout(Timeout::Deadline),
+            Err(StepError::Deadline) => Reason::Timeout(Timeout::Idle),
+            Err(StepError::End(end)) => Reason::Transport(end),
         };
         Err(self.fail(error).await)
     }
@@ -318,70 +325,66 @@ impl<T: Transport> Client<T> {
     /// this has its answer, and the next one is told.
     fn notice_end(&mut self) {
         if self.is_usable() && self.transport.is_over(&mut self.session) {
-            self.end_with(Error::Closed(Failure::default()));
+            self.end_with(Reason::Transport(TransportEnd::Ended));
         }
     }
 
     /// End the session over `error`, and find out more if the process can tell.
-    async fn fail(&mut self, error: Error) -> Fault {
+    async fn fail(&mut self, error: Reason) -> Fault {
         self.end_with(error);
         self.ended().await
     }
 
     /// End the session over `error`. All that must not be lost is kept in here,
     /// before anybody waits for more.
-    fn end_with(&mut self, error: Error) {
+    fn end_with(&mut self, error: Reason) {
         self.die();
         if self.end.is_some() {
             return;
         }
-        match error {
-            // The process has something to say, and time to do it.
-            Error::Closed(_) => {
+        self.end = Some(match error {
+            Reason::Transport(TransportEnd::Ended) => {
                 let patience = self.options.last_words_timeout.get();
                 let (until, _) = self.bounded_deadline(self.transport.now(), patience);
-                self.words_until = Some(until);
-                self.end = Some(error);
+                End::Waiting(until)
             }
-            // The time is up. What it has said already counts.
-            Error::TimedOut { limit, .. } => {
-                let duration = (limit == Timeout::Idle).then(|| self.options.idle_timeout.get());
-                let failure = self.transport.known_failure();
-                self.end = Some(Error::TimedOut {
-                    limit,
-                    duration,
-                    failure,
-                });
-            }
-            error => {
+            Reason::Timeout(limit) => End::Finished(Error::TimedOut {
+                limit,
+                duration: (limit == Timeout::Idle).then(|| self.options.idle_timeout.get()),
+                failure: self.transport.known_failure(),
+            }),
+            Reason::Transport(TransportEnd::Session(error)) => {
                 self.transport.abort();
-                self.end = Some(error);
+                End::Finished(error.into_error())
             }
-        }
+            Reason::Local(error) => {
+                self.transport.abort();
+                End::Finished(error)
+            }
+        });
     }
 
     fn poll_words(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-        let Some(until) = self.words_until else {
+        let Some(End::Waiting(until)) = self.end else {
             return Poll::Ready(());
         };
         let Poll::Ready(failure) = self.transport.poll_failure(cx, until) else {
             return Poll::Pending;
         };
-        self.words_until = None;
-        self.end = Some(Error::Closed(failure));
+        self.end = Some(End::Finished(Error::Closed(failure)));
         Poll::Ready(())
     }
 
     /// Nobody waits any longer for the process to end.
     fn cut_words_short(&mut self) {
-        if self.words_until.take().is_some() {
-            self.end = Some(Error::Closed(self.transport.known_failure()));
+        if matches!(self.end, Some(End::Waiting(_))) {
+            self.end = Some(End::Finished(Error::Closed(self.transport.known_failure())));
         }
     }
 
     /// Why there is no session any more, with what the process says as it ends.
     async fn ended(&mut self) -> Fault {
-        if self.words_until.is_some() {
+        if matches!(self.end, Some(End::Waiting(_))) {
             let mut wait = Wait {
                 client: self,
                 since: None,
@@ -391,7 +394,7 @@ impl<T: Transport> Client<T> {
             wait.over = true;
         }
         match &self.end {
-            Some(error) if !self.told => Fault {
+            Some(End::Finished(error)) if !self.told => Fault {
                 error: error.clone(),
                 ended: true,
             },
@@ -406,6 +409,9 @@ impl<T: Transport> Client<T> {
         self.apply();
         self.transport.stop_output(&mut self.session);
         self.session.end();
+        // A batch of closes can span the last byte handed over. Judge every
+        // ticket separately and restart the iterator because conclude can
+        // remove an entry. A single waiting slot would lose earlier closes.
         loop {
             let Some((id, ticket)) = self.changes.waiting().next() else {
                 break;
@@ -419,12 +425,12 @@ impl<T: Transport> Client<T> {
 
     async fn wait<R>(&mut self, id: Ticket<R>) -> Res<(Op, std::result::Result<R, Status>)> {
         loop {
-            if let Some(reply) = self.session.take_reply(id) {
+            if let Some(reply) = self.session.take_reply(id)? {
                 return Ok((id.operation, reply));
             }
             if let Err(fault) = self.step().await {
                 // What came before the end counts, and the end is kept.
-                return match self.session.take_reply(id) {
+                return match self.session.take_reply(id)? {
                     Some(reply) => Ok((id.operation, reply)),
                     None => Err(fault),
                 };
@@ -456,11 +462,12 @@ impl<T: Transport> Client<T> {
             let answered = self
                 .changes
                 .waiting()
-                .find_map(|(id, ticket)| Some((id, session.take_reply(ticket)?)));
+                .find_map(|(id, ticket)| Some((id, session.take_answer(ticket)?)));
             let Some((id, reply)) = answered else {
                 return;
             };
             let fate = match reply {
+                Err(status) => status.into(),
                 Ok(answer) => {
                     if let Answer::Handle(handle) = answer {
                         // Whoever wants it takes it from there. Without anybody it
@@ -469,7 +476,6 @@ impl<T: Transport> Client<T> {
                     }
                     Fate::Done
                 }
-                Err(status) => status.into(),
             };
             self.conclude(id, fate);
         }
@@ -650,7 +656,7 @@ impl<T: Transport> Client<T> {
                     let result = client.transport.pump(cx, &mut client.session);
                     let stop = watch(&mut client.session);
                     if let Err(error) = result {
-                        client.end_with(error);
+                        client.end_with(Reason::Transport(error));
                         if pumped == Some(LocalOp::ReadSource) {
                             return Poll::Ready(Err(Over::Ended));
                         }
@@ -683,7 +689,7 @@ impl<T: Transport> Client<T> {
         match result {
             Ok(local) => Ok(local),
             Err(Over::Late) if self.is_usable() => {
-                Err(self.fail(timed_out(Timeout::Deadline)).await)
+                Err(self.fail(Reason::Timeout(Timeout::Deadline)).await)
             }
             // The session ended over something else, which is still to be told.
             Err(Over::Late) => Err(timed_out(Timeout::Deadline).into()),
@@ -710,7 +716,7 @@ impl<T: Transport> Client<T> {
     /// An operation that begins too late leaves no trace.
     async fn check_deadline(&mut self) -> Res<()> {
         if self.deadline != Deadline::NEVER && self.deadline.passed(self.transport.now()) {
-            return Err(self.fail(timed_out(Timeout::Deadline)).await);
+            return Err(self.fail(Reason::Timeout(Timeout::Deadline)).await);
         }
         Ok(())
     }
@@ -727,7 +733,7 @@ impl<T: Transport> Client<T> {
         // Before `release`, which gives up on every request without an answer.
         self.settle_changes().await?;
         if let Err(error) = self.release() {
-            return Err(self.fail(error).await);
+            return Err(self.fail(Reason::Local(error)).await);
         }
         self.remove_temporary().await?;
         while self.session.outstanding() > 0 {
@@ -1386,7 +1392,7 @@ impl<T: Transport> Client<T> {
             let closed = poll_fn(|cx| transport.poll_close(cx, session, until)).await;
             let late = matches!(closed, Ok(false));
             if let Err(error) = closed {
-                result = Err(self.fail(error).await);
+                result = Err(self.fail(Reason::Transport(error)).await);
             }
             self.die();
             self.transport.abort();

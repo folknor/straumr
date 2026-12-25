@@ -133,7 +133,7 @@ mod tests {
     const LINES: &[u8] = b"\n\n\n\nmore\n\n\n\n";
 
     fn state() -> Arc<Mutex<ProcessFailure>> {
-        let login = Some(Login::new(true));
+        let login = Some(Login::new(true, true, false));
         Arc::new(Mutex::new(ProcessFailure::new(true, login)))
     }
 

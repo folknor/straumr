@@ -20,6 +20,7 @@
 //! nobody can read it while `ssh` runs.
 
 use crate::limits::LINE_MAX;
+use crate::ssh::RejectedOption;
 
 /// The functions of OpenSSH that are made to mark what they say, and their files.
 const PLACES: [(&str, &str); 5] = [
@@ -70,11 +71,28 @@ enum Phase {
     Refused(Verdict),
 }
 
+/// Evidence available for attributing login diagnostics to the launched SSH process.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum LoginMarks {
+    /// A percent sign in the resolved program path precludes safe marking.
+    Disabled,
+    /// The process ID was unavailable.
+    NoPid,
+    /// No matching line yet. Even a current client can fail before emitting one.
+    Unseen,
+    /// At least one recognised line bore the expected process ID.
+    Seen,
+}
+
 /// Reads standard error of `ssh` as it comes, a line at a time, whatever part of it
 /// is kept for the caller.
 pub(crate) struct Login {
     /// Without it nothing is evidence.
     pid: Option<u32>,
+    pub(crate) marks: LoginMarks,
+    pub(crate) hint: Option<RejectedOption>,
+    reads_config: bool,
     phase: Phase,
     /// The beginning of a line.
     pending: Vec<u8>,
@@ -97,9 +115,16 @@ enum Notice {
 
 impl Login {
     /// `new_keys` as for [`log_verbose`].
-    pub(crate) fn new(new_keys: bool) -> Self {
+    pub(crate) fn new(new_keys: bool, marking: bool, reads_config: bool) -> Self {
         Self {
             pid: None,
+            marks: if marking {
+                LoginMarks::NoPid
+            } else {
+                LoginMarks::Disabled
+            },
+            hint: None,
+            reads_config,
             phase: Phase::LoggingIn,
             pending: Vec::new(),
             overlong: false,
@@ -114,7 +139,12 @@ impl Login {
 
     /// Whose lines count. Said before anything is read.
     pub(crate) fn started(&mut self, pid: Option<u32>) {
-        self.pid = pid;
+        if self.marks != LoginMarks::Disabled {
+            self.pid = pid;
+            if pid.is_some() {
+                self.marks = LoginMarks::Unseen;
+            }
+        }
     }
 
     pub(crate) fn verdict(&self) -> Option<Verdict> {
@@ -167,6 +197,28 @@ impl Login {
         let text = std::str::from_utf8(line).unwrap_or_default();
         let content = text.trim_end_matches(['\r', '\n']);
         let Some(said) = self.pid.and_then(|pid| Said::parse(content, pid)) else {
+            // Option parsing precedes login and has no PID mark. Never use
+            // this text for a verdict or to infer the installed version.
+            if self.phase == Phase::LoggingIn && self.hint.is_none() {
+                let diagnostic = content
+                    .strip_prefix("command-line: line 0: ")
+                    .or_else(|| content.strip_prefix("command-line: "))
+                    .unwrap_or(content);
+                if let Some(option) = diagnostic.strip_prefix("Bad configuration option: ") {
+                    self.hint = match option {
+                        s if s.eq_ignore_ascii_case("permitremoteopen") => {
+                            Some(RejectedOption::PermitRemoteOpen)
+                        }
+                        s if s.eq_ignore_ascii_case("logverbose") => {
+                            Some(RejectedOption::LogVerbose)
+                        }
+                        s if self.reads_config && s.eq_ignore_ascii_case("stdinnull") => {
+                            Some(RejectedOption::StdinNull)
+                        }
+                        _ => None,
+                    };
+                }
+            }
             if self.phase == Phase::LoggingIn && is_cut_success(content) {
                 self.phase = Phase::LoggedIn;
             }
@@ -174,6 +226,7 @@ impl Login {
             shown.extend_from_slice(line);
             return;
         };
+        self.marks = LoginMarks::Seen;
         let logged_in = said.function == LOGIN && said.message.starts_with("Authenticated to ");
         if said.debug || logged_in {
             if logged_in && self.phase == Phase::LoggingIn {
@@ -293,8 +346,40 @@ mod tests {
     const TOO_MANY: &str =
         "Received disconnect from 10.0.0.1 port 22:2: Too many authentication failures\r\n";
 
+    #[test]
+    fn unmarked_option_hints_are_never_verdicts() {
+        for (option, hint, version) in [
+            ("permitremoteopen", RejectedOption::PermitRemoteOpen, "8.5"),
+            ("stdinnull", RejectedOption::StdinNull, "8.7"),
+            ("LogVerbose", RejectedOption::LogVerbose, "8.5"),
+        ] {
+            let mut reader = Login::new(false, false, true);
+            reader.started(Some(PID));
+            let text = format!("command-line: line 0: Bad configuration option: {option}");
+            for byte in text.as_bytes() {
+                reader.read(&[*byte]);
+            }
+            assert_eq!(reader.hint, None);
+            reader.read(b"\r\n");
+            assert_eq!(reader.hint, Some(hint));
+            assert_eq!(hint.required_version(), version);
+            reader
+                .read(format!("{}Host key verification failed.\n", marks(KEY, PID)[0]).as_bytes());
+            assert_eq!(reader.marks, LoginMarks::Disabled);
+            assert_eq!(reader.verdict(), None);
+        }
+        let mut reader = login();
+        reader.read(b"Bad configuration option: stdinnull\n");
+        assert_eq!(reader.hint, None);
+        assert_eq!(reader.marks, LoginMarks::Unseen);
+        reader.read(format!("{}Authenticated to h\n", marks(SUCCESS, PID)[0]).as_bytes());
+        reader.read(b"Bad configuration option: permitremoteopen\n");
+        assert_eq!(reader.marks, LoginMarks::Seen);
+        assert_eq!(reader.hint, None);
+    }
+
     fn login() -> Login {
-        let mut login = Login::new(true);
+        let mut login = Login::new(true, true, false);
         login.started(Some(PID));
         login
     }
@@ -408,7 +493,7 @@ mod tests {
         let debug = format!("debug2: {}we did not send a packet", marks(DENIAL, PID)[0]);
         assert_eq!(verdict(&format!("{debug}\r\n")), None);
         // Nothing counts as long as nobody has said whose lines do.
-        let mut unknown = Login::new(true);
+        let mut unknown = Login::new(true, true, false);
         unknown.read(format!("{}Host key verification failed.\n", marks(KEY, 0)[0]).as_bytes());
         assert_eq!(unknown.verdict(), None);
     }
@@ -481,7 +566,7 @@ mod tests {
             assert!(!login.take_new_host_key());
             login.read(format!("{mark}{added}").as_bytes());
             assert!(!login.take_new_host_key());
-            let mut unasked = Login::new(false);
+            let mut unasked = Login::new(false, true, false);
             unasked.started(Some(PID));
             unasked.read(format!("{mark}{added}").as_bytes());
             assert!(!unasked.take_new_host_key());

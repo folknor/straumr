@@ -26,7 +26,7 @@ pub struct Ticket<R> {
     session: u64,
     end: u64,
     pub(crate) operation: Op,
-    extract: fn(Answer) -> std::result::Result<R, Status>,
+    project: fn(Answer) -> Option<R>,
 }
 impl<R> Copy for Ticket<R> {}
 impl<R> Clone for Ticket<R> {
@@ -77,7 +77,7 @@ impl fmt::Debug for Answer {
 pub struct Call<'a, R> {
     request: Request<'a>,
     expect: Expect,
-    extract: fn(Answer) -> std::result::Result<R, Status>,
+    project: fn(Answer) -> Option<R>,
 }
 
 impl<R> Copy for Call<'_, R> {}
@@ -93,10 +93,7 @@ impl<'a, R> Call<'a, R> {
         Call {
             request: self.request,
             expect: self.expect,
-            extract: |answer| match answer {
-                Answer::Status(status) if status.code != StatusCode::Ok => Err(status),
-                answer => Ok(answer),
-            },
+            project: Some,
         }
     }
 
@@ -110,167 +107,145 @@ pub mod calls {
     //! Constructors for typed session requests.
     use super::*;
     use crate::{OpenOptions, PathPair, RemotePath, SymlinkTarget};
+    // The same kind selects both the wire check and the successful projection.
+    // Only Read carries a bound, taken from the argument encoded in that request.
+    macro_rules! typed {
+        (Read { $handle:ident, $offset:ident, $len:ident }) => {
+            typed!(@make Request::Read { $handle, $offset, $len }, Data($len))
+        };
+        ($request:expr, Status) => {
+            Call {
+                request: $request,
+                expect: Expect::Status,
+                project: |answer| match answer {
+                    Answer::Status(status) if status.code == StatusCode::Ok => Some(()),
+                    _ => None,
+                },
+            }
+        };
+        ($request:expr, $kind:ident) => { typed!(@make $request, $kind) };
+        (@make $request:expr, $kind:ident $(($bound:ident))?) => {
+            Call {
+                request: $request,
+                expect: Expect::$kind $(($bound))?,
+                project: |answer| match answer {
+                    Answer::$kind(value) => Some(value),
+                    _ => None,
+                },
+            }
+        };
+    }
+
     macro_rules! define_calls {
         ($(
             #[$doc:meta]
             fn $name:ident $(<$lifetime:lifetime>)? ($($arg:ident: $ty:ty),* $(,)?)
-            -> $call:ty; $request:expr, $expect:expr, $extract:ident;
+            -> $call:ty; $variant:ident $fields:tt => $kind:ident;
         )*) => {$(
             #[$doc]
             pub fn $name $(<$lifetime>)? ($($arg: $ty),*) -> $call {
-                Call { request: $request, expect: $expect, extract: $extract }
+                define_calls!(@call $variant $fields => $kind)
             }
         )*};
+        (@call Read $fields:tt => Data) => { typed!(Read $fields) };
+        (@call Read $fields:tt => $kind:ident) => { compile_error!("Read requires bounded data") };
+        (@call $variant:ident $fields:tt => $kind:ident) => {
+            typed!(Request::$variant $fields, $kind)
+        };
     }
 
     define_calls! {
-        /// Queue the open operation.
+        /// Build the open operation.
         fn open<'a>(path: &'a RemotePath, options: OpenOptions, attrs: &'a Attrs) -> Call<'a, Handle>;
-            Request::Open { path, options, attrs }, Expect::Handle, extract_handle;
+            Open { path, options, attrs } => Handle;
 
-        /// Queue the close operation.
+        /// Build the close operation.
         fn close<'a>(handle: &'a Handle) -> Call<'a, ()>;
-            Request::Close { handle }, Expect::Status, extract_status;
+            Close { handle } => Status;
 
-        /// Queue the read operation.
+        /// Build the read operation.
         fn read<'a>(handle: &'a Handle, offset: u64, len: u32) -> Call<'a, Vec<u8>>;
-            Request::Read { handle, offset, len }, Expect::Data(len), extract_data;
+            Read { handle, offset, len } => Data;
 
-        /// Queue the write operation.
+        /// Build the write operation.
         fn write<'a>(handle: &'a Handle, offset: u64, data: &'a [u8]) -> Call<'a, ()>;
-            Request::Write { handle, offset, data }, Expect::Status, extract_status;
+            Write { handle, offset, data } => Status;
 
-        /// Queue the lstat operation.
+        /// Build the lstat operation.
         fn lstat<'a>(path: &'a RemotePath) -> Call<'a, Attrs>;
-            Request::Lstat { path }, Expect::Attrs, extract_attrs;
+            Lstat { path } => Attrs;
 
-        /// Queue the fstat operation.
+        /// Build the fstat operation.
         fn fstat<'a>(handle: &'a Handle) -> Call<'a, Attrs>;
-            Request::Fstat { handle }, Expect::Attrs, extract_attrs;
+            Fstat { handle } => Attrs;
 
-        /// Queue the set stat operation.
+        /// Build the set stat operation.
         fn set_stat<'a>(path: &'a RemotePath, attrs: &'a Attrs) -> Call<'a, ()>;
-            Request::SetStat { path, attrs }, Expect::Status, extract_status;
+            SetStat { path, attrs } => Status;
 
-        /// Queue the fset stat operation.
+        /// Build the fset stat operation.
         fn fset_stat<'a>(handle: &'a Handle, attrs: &'a Attrs) -> Call<'a, ()>;
-            Request::FsetStat { handle, attrs }, Expect::Status, extract_status;
+            FsetStat { handle, attrs } => Status;
 
-        /// Queue the open dir operation.
+        /// Build the open dir operation.
         fn open_dir<'a>(path: &'a RemotePath) -> Call<'a, Handle>;
-            Request::OpenDir { path }, Expect::Handle, extract_handle;
+            OpenDir { path } => Handle;
 
-        /// Queue the read dir operation.
+        /// Build the read dir operation.
         fn read_dir<'a>(handle: &'a Handle) -> Call<'a, Vec<Name>>;
-            Request::ReadDir { handle }, Expect::Name, extract_name;
+            ReadDir { handle } => Name;
 
-        /// Queue the remove operation.
+        /// Build the remove operation.
         fn remove<'a>(path: &'a RemotePath) -> Call<'a, ()>;
-            Request::Remove { path }, Expect::Status, extract_status;
+            Remove { path } => Status;
 
-        /// Queue the mkdir operation.
+        /// Build the mkdir operation.
         fn mkdir<'a>(path: &'a RemotePath, attrs: &'a Attrs) -> Call<'a, ()>;
-            Request::Mkdir { path, attrs }, Expect::Status, extract_status;
+            Mkdir { path, attrs } => Status;
 
-        /// Queue the rmdir operation.
+        /// Build the rmdir operation.
         fn rmdir<'a>(path: &'a RemotePath) -> Call<'a, ()>;
-            Request::Rmdir { path }, Expect::Status, extract_status;
+            Rmdir { path } => Status;
 
-        /// Queue the real path operation.
+        /// Build the real path operation.
         fn real_path<'a>(path: &'a RemotePath) -> Call<'a, Vec<u8>>;
-            Request::RealPath { path }, Expect::OneName, extract_one_name;
+            RealPath { path } => OneName;
 
-        /// Queue the stat operation.
+        /// Build the stat operation.
         fn stat<'a>(path: &'a RemotePath) -> Call<'a, Attrs>;
-            Request::Stat { path }, Expect::Attrs, extract_attrs;
+            Stat { path } => Attrs;
 
-        /// Queue the rename operation.
+        /// Build the rename operation.
         fn rename<'a>(paths: PathPair<'a>) -> Call<'a, ()>;
-            Request::Rename(paths), Expect::Status, extract_status;
+            Rename(paths) => Status;
 
-        /// Queue the read link operation.
+        /// Build the read link operation.
         fn read_link<'a>(path: &'a RemotePath) -> Call<'a, Vec<u8>>;
-            Request::ReadLink { path }, Expect::OneName, extract_one_name;
+            ReadLink { path } => OneName;
 
-        /// Queue the symlink operation.
+        /// Build the symlink operation.
         fn symlink<'a>(target: &'a SymlinkTarget, link: &'a RemotePath) -> Call<'a, ()>;
-            Request::Symlink { target, link }, Expect::Status, extract_status;
+            Symlink { target, link } => Status;
 
-        /// Queue the posix rename operation.
+        /// Build the posix rename operation.
         fn posix_rename<'a>(paths: PathPair<'a>) -> Call<'a, ()>;
-            Request::PosixRename(paths), Expect::Status, extract_status;
+            PosixRename(paths) => Status;
 
-        /// Queue the fsync operation.
+        /// Build the fsync operation.
         fn fsync<'a>(handle: &'a Handle) -> Call<'a, ()>;
-            Request::Fsync { handle }, Expect::Status, extract_status;
+            Fsync { handle } => Status;
 
-        /// Queue the stat vfs operation.
+        /// Build the stat vfs operation.
         fn stat_vfs<'a>(path: &'a RemotePath) -> Call<'a, StatVfs>;
-            Request::StatVfs { path }, Expect::StatVfs, extract_stat_vfs;
+            StatVfs { path } => StatVfs;
 
-        /// Queue the hard link operation.
+        /// Build the hard link operation.
         fn hard_link<'a>(paths: PathPair<'a>) -> Call<'a, ()>;
-            Request::HardLink(paths), Expect::Status, extract_status;
+            HardLink(paths) => Status;
 
-        /// Queue the limits operation.
+        /// Build the limits operation.
         fn limits() -> Call<'static, Limits>;
-            Request::Limits, Expect::Limits, extract_limits;
-    }
-}
-fn extract_attrs(answer: Answer) -> std::result::Result<Attrs, Status> {
-    match answer {
-        Answer::Attrs(value) => Ok(value),
-        Answer::Status(status) => Err(status),
-        _ => unreachable!("validated reply and ticket disagree"),
-    }
-}
-fn extract_handle(answer: Answer) -> std::result::Result<Handle, Status> {
-    match answer {
-        Answer::Handle(value) => Ok(value),
-        Answer::Status(status) => Err(status),
-        _ => unreachable!("validated reply and ticket disagree"),
-    }
-}
-fn extract_limits(answer: Answer) -> std::result::Result<Limits, Status> {
-    match answer {
-        Answer::Limits(value) => Ok(value),
-        Answer::Status(status) => Err(status),
-        _ => unreachable!("validated reply and ticket disagree"),
-    }
-}
-fn extract_stat_vfs(answer: Answer) -> std::result::Result<StatVfs, Status> {
-    match answer {
-        Answer::StatVfs(value) => Ok(value),
-        Answer::Status(status) => Err(status),
-        _ => unreachable!("validated reply and ticket disagree"),
-    }
-}
-fn extract_name(answer: Answer) -> std::result::Result<Vec<Name>, Status> {
-    match answer {
-        Answer::Name(value) => Ok(value),
-        Answer::Status(status) => Err(status),
-        _ => unreachable!("validated reply and ticket disagree"),
-    }
-}
-fn extract_data(answer: Answer) -> std::result::Result<Vec<u8>, Status> {
-    match answer {
-        Answer::Data(value) => Ok(value),
-        Answer::Status(status) => Err(status),
-        _ => unreachable!("validated reply and ticket disagree"),
-    }
-}
-fn extract_one_name(answer: Answer) -> std::result::Result<Vec<u8>, Status> {
-    match answer {
-        Answer::OneName(value) => Ok(value),
-        Answer::Status(status) => Err(status),
-        _ => unreachable!("validated reply and ticket disagree"),
-    }
-}
-fn extract_status(answer: Answer) -> std::result::Result<(), Status> {
-    match answer {
-        Answer::Status(status) if status.code == StatusCode::Ok => Ok(()),
-        Answer::Status(status) => Err(status),
-        _ => unreachable!("validated reply and ticket disagree"),
+            Limits {} => Limits;
     }
 }
 /// The reply a request may get, besides a status that reports a failure.
@@ -331,6 +306,15 @@ impl fmt::Debug for Session {
 impl Default for Session {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Only a failed receive can supply the session error of a transport.
+pub(crate) struct ReceiveError(Error);
+
+impl ReceiveError {
+    pub(crate) fn into_error(self) -> Error {
+        self.0
     }
 }
 
@@ -442,11 +426,11 @@ impl Session {
             session: self.identity,
             end,
             operation: call.request.operation(),
-            extract: call.extract,
+            project: call.project,
         })
     }
 
-    /// Queue the close of a handle whose owner is gone.
+    /// Build the close of a handle whose owner is gone.
     pub fn close_abandoned(&mut self, handle: &Handle) -> Result<()> {
         if self.ended {
             return Err(Error::Disconnected);
@@ -509,6 +493,10 @@ impl Session {
         let result = self.receive_inner(bytes);
         self.ended = result.is_err();
         result
+    }
+
+    pub(crate) fn receive_input(&mut self, bytes: &[u8]) -> std::result::Result<(), ReceiveError> {
+        self.receive(bytes).map_err(ReceiveError)
     }
 
     fn receive_inner(&mut self, mut bytes: &[u8]) -> Result<()> {
@@ -610,15 +598,40 @@ impl Session {
         self.decoder.recycle(data);
     }
 
-    /// The reply to `id`, once it has arrived. It is handed out once.
-    /// Tickets from other sessions return `None`.
-    pub fn take_reply<R>(&mut self, id: Ticket<R>) -> Option<std::result::Result<R, Status>> {
+    fn remove_reply<R>(&mut self, id: Ticket<R>) -> Option<std::result::Result<Answer, Status>> {
         if id.session != self.identity || self.replies.get(&id.number)?.0 != id.end {
             return None;
         }
         self.replies
             .remove(&id.number)
-            .map(|(_, answer)| (id.extract)(answer))
+            .map(|(_, answer)| match answer {
+                Answer::Status(status) if status.code != StatusCode::Ok => Err(status),
+                other => Ok(other),
+            })
+    }
+
+    /// An erased change keeps the entire answer, including any refusal.
+    pub(crate) fn take_answer(
+        &mut self,
+        id: Ticket<Answer>,
+    ) -> Option<std::result::Result<Answer, Status>> {
+        self.remove_reply(id)
+    }
+
+    /// Take the reply once. A foreign, outstanding or already collected ticket
+    /// gives `Ok(None)`. The inner result distinguishes success from a server
+    /// refusal. Only a disagreement inside the client fails the outer result.
+    pub fn take_reply<R>(
+        &mut self,
+        id: Ticket<R>,
+    ) -> Result<Option<std::result::Result<R, Status>>> {
+        let answer = match self.remove_reply(id) {
+            None => return Ok(None),
+            Some(Err(status)) => return Ok(Some(Err(status))),
+            Some(Ok(answer)) => answer,
+        };
+        let value = (id.project)(answer).ok_or(Error::Internal(crate::InternalFault::ReplyType))?;
+        Ok(Some(Ok(value)))
     }
 
     /// Say that no more than the first `count` bytes of all output can have
@@ -663,5 +676,36 @@ impl Session {
             self.discard(reply)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_broken_projection_is_an_internal_error_and_leaves_siblings_alone() {
+        let mut session = Session::new();
+        session.take_output();
+        session.receive(&[0, 0, 0, 5, 2, 0, 0, 0, 3]).unwrap();
+        let path = crate::RemotePath::new("p").unwrap();
+        let mut broken = session.request(calls::stat(&path)).unwrap();
+        let sibling = session.request(calls::stat(&path)).unwrap();
+        session.take_output();
+        for id in [0, 1] {
+            session
+                .receive(&[0, 0, 0, 9, 105, 0, 0, 0, id, 0, 0, 0, 0])
+                .unwrap();
+        }
+        broken.project = |_| None;
+        assert!(matches!(
+            session.take_reply(broken),
+            Err(Error::Internal(crate::InternalFault::ReplyType))
+        ));
+        assert_eq!(
+            session.take_reply(sibling).unwrap(),
+            Some(Ok(Attrs::default()))
+        );
+        assert_eq!(session.outstanding(), 0);
     }
 }

@@ -6,6 +6,9 @@
 # directions, which the peer can do at any moment. docs/lints.md says what to do instead.
 # `allow-invalid` is for what a platform or a feature lacks.
 disallowed-methods = [
+    { path = "std::env::var_os", reason = "use the environment supplied to SSH preparation" },
+    { path = "std::env::vars_os", reason = "snapshot only at SSH preparation" },
+    { path = "std::env::current_dir", reason = "resolve paths at SSH preparation or local transfer start" },
     { path = "tokio::time::sleep", reason = "use the session clock for timeouts", allow-invalid = true },
     { path = "std::fs::File::open", reason = "use local::open_regular so a FIFO cannot block a transfer" },
     { path = "std::fs::OpenOptions::open", reason = "only local::open_regular checks the path and opened handle" },

@@ -71,6 +71,15 @@ pub(crate) struct Place {
 }
 
 impl Place {
+    // Local transfers resolve names when the transfer starts. A reusable SSH
+    // template can have been prepared in an entirely different directory.
+    #[cfg_attr(
+        unix,
+        expect(
+            clippy::disallowed_methods,
+            reason = "resolve a local transfer path at the call boundary"
+        )
+    )]
     pub(crate) fn new(path: &Path) -> io::Result<Self> {
         // Joined to a directory it would be that directory.
         if path.as_os_str().is_empty() {

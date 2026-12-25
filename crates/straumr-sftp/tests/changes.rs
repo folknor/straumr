@@ -586,6 +586,57 @@ fn closes_of_dropped_files_are_told_one_by_one() {
 }
 
 #[test]
+fn a_close_batch_straddles_the_last_byte_sent() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    run(async {
+        for shutdown in [false, true] {
+            // Each CLOSE has a one-byte handle. Leave the final byte of the
+            // fourth in the session when the reader reports EOF.
+            let (write, mut requests) = tokio::io::duplex(4 * 14 - 1);
+            let (read, mut replies) = tokio::io::duplex(256);
+            replies.write_all(&common::version(&[])).await.unwrap();
+            let mut sftp = Sftp::from_io(read, write, quick()).await.unwrap();
+            requests.read_exact(&mut [0; 9]).await.unwrap();
+            let mut files = Vec::new();
+            for (id, path) in (0..).zip(["/lost", "/ok", "/no", "/short"]) {
+                replies.write_all(&handle(id, b"h")).await.unwrap();
+                files.push(open_named(&mut sftp, path).await);
+                let len = requests.read_u32().await.unwrap();
+                requests
+                    .read_exact(&mut vec![0; len as usize])
+                    .await
+                    .unwrap();
+            }
+            drop(files);
+            replies
+                .write_all(&status(6, StatusCode::Failure.as_raw()))
+                .await
+                .unwrap();
+            replies.write_all(&status(5, 0)).await.unwrap();
+            drop(replies);
+            let dropped = if shutdown {
+                let Err(Error::Unsettled { dropped, .. }) = sftp.close().await else {
+                    panic!("unsettled closes");
+                };
+                dropped
+            } else {
+                assert!(matches!(stat(&mut sftp).await, Err(Error::Closed(_))));
+                let dropped = sftp.take_dropped_changes();
+                assert_eq!(sftp.take_dropped_changes(), DroppedChanges::default());
+                dropped
+            };
+            let outcomes = closes(&dropped);
+            assert!(
+                matches!(&outcomes[..], [(a, Outcome::Unknown),
+                (b, Outcome::Refused { .. }), (c, Outcome::NotSent)]
+                if a == "/lost" && b == "/no" && c == "/short"),
+                "{outcomes:?}"
+            );
+        }
+    });
+}
+
+#[test]
 fn many_files_that_close_well_hide_no_refusal_and_are_no_failure() {
     run(async {
         for refuses in [true, false] {

@@ -600,9 +600,9 @@ impl Changes {
         at
     }
 
-    /// Those that wait for the server. Every call settles them before it asks
-    /// for a change of its own, so there is only ever more than one when closes
-    /// are made up for.
+    /// Dropped files can have a whole batch of closes in flight. Settlement
+    /// before the next operation preserves ordering, but cannot prove that
+    /// there is only one ticket here. Replies can also arrive out of order.
     pub(crate) fn waiting(&mut self) -> impl Iterator<Item = (u64, Ticket<Answer>)> {
         let at = self.first_open();
         self.entries

@@ -185,6 +185,8 @@ impl ProcessFailure {
             #[cfg(not(unix))]
             signal: None,
             message,
+            login_marks: self.login.as_ref().map(|login| login.marks),
+            rejected_option: self.login.as_ref().and_then(|login| login.hint),
             io: self
                 .read_error
                 .as_ref()
@@ -290,7 +292,7 @@ mod tests {
     /// kept too.
     #[test]
     fn a_verdict_outlives_the_text_it_was_read_from() {
-        let mut state = ProcessFailure::new(true, Some(Login::new(true)));
+        let mut state = ProcessFailure::new(true, Some(Login::new(true, true, false)));
         state.started(Some(7));
         state.push(b"sshconnect2.c:verify_host_key_callback():1 (pid=7): no\r\n");
         assert_eq!(state.failure().message, "no");
@@ -302,9 +304,25 @@ mod tests {
     }
 
     #[test]
+    fn an_option_hint_survives_the_stderr_tail() {
+        let mut state = ProcessFailure::new(true, Some(Login::new(false, true, false)));
+        state.push(b"command-line: line 0: Bad configuration option: permitremoteopen\n");
+        state.push(&vec![b'x'; STDERR_TAIL * 2]);
+        state.push(b"\nthe end");
+        let failure = state.last_words();
+        assert_eq!(failure.message, "the end");
+        assert_eq!(failure.login_marks, Some(crate::LoginMarks::NoPid));
+        assert_eq!(
+            failure.rejected_option,
+            Some(crate::RejectedOption::PermitRemoteOpen)
+        );
+        assert_eq!(state.verdict(), None);
+    }
+
+    #[test]
     fn the_verdict_is_that_of_the_last_words() {
         let refusal = b"sshconnect2.c:verify_host_key_callback():1 (pid=7): no\r\n";
-        let mut state = ProcessFailure::new(true, Some(Login::new(true)));
+        let mut state = ProcessFailure::new(true, Some(Login::new(true, true, false)));
         state.started(Some(7));
         assert_eq!(state.last_words().message, "");
         assert!(!state.record_read(refusal, Ok(refusal.len())));
@@ -316,7 +334,7 @@ mod tests {
     /// The tail is not longer for the line that is still held back.
     #[test]
     fn a_line_without_an_end_counts_for_the_limit() {
-        let mut state = ProcessFailure::new(true, Some(Login::new(true)));
+        let mut state = ProcessFailure::new(true, Some(Login::new(true, true, false)));
         state.push(b"cut\n");
         for _ in 0..STDERR_TAIL / 16 - 1 {
             state.push(b"fifteen letters\n");

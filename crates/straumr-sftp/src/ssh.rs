@@ -4,7 +4,7 @@
 //! the option parser of `ssh`, and its `%` and `${}` expansion. Each value is
 //! checked or quoted for all of them.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::net::Ipv6Addr;
 use std::path::{Path, PathBuf};
@@ -145,6 +145,29 @@ pub enum SshConfigFile {
     File(PathBuf),
 }
 
+/// A minimum-version option named in a diagnostic on shared standard error.
+/// This is a hint only. A jump host or the server can supply that text.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum RejectedOption {
+    /// The command sets `PermitRemoteOpen` even in isolated mode.
+    PermitRemoteOpen,
+    /// Commands reading configuration files also set `StdinNull`.
+    StdinNull,
+    /// Login diagnostics use `LogVerbose`.
+    LogVerbose,
+}
+
+impl RejectedOption {
+    /// Minimum OpenSSH release required by this client for the named option.
+    pub fn required_version(self) -> &'static str {
+        match self {
+            Self::PermitRemoteOpen | Self::LogVerbose => "8.5",
+            Self::StdinNull => "8.7",
+        }
+    }
+}
+
 /// How to reach a server with the system's `ssh`.
 ///
 /// `ssh` never asks the terminal for anything. Whatever it would ask for and
@@ -165,6 +188,8 @@ pub struct SshConfig {
     host_key_policy: HostKeyPolicy,
     config: SshConfigFile,
     extra_env: Vec<String>,
+    environment: Option<Variables>,
+    base: Option<PathBuf>,
     program: Option<PathBuf>,
     askpass: Option<PathBuf>,
     options: Vec<(String, String)>,
@@ -172,7 +197,7 @@ pub struct SshConfig {
 
 /// An SSH command template with paths and environment resolved at validation time.
 ///
-/// The template may hold credentials in its environment. Its debug output is
+/// The template may hold credentials. Its debug output is
 /// redacted, and it should be kept only as long as reconnects are needed.
 pub struct ValidatedSshConfig(CommandTemplate);
 
@@ -214,19 +239,32 @@ pub struct SshCommand {
 
 #[derive(Clone)]
 struct CommandTemplate {
-    program: OsString,
+    program: ResolvedProgram,
     default_program: bool,
     args: Vec<OsString>,
-    environment: Environment,
-    overrides: Vec<(OsString, OsString)>,
+    environment: Variables,
+    askpass: PathBuf,
+    answers: Option<(Vec<String>, Secret)>,
+    reads_config: bool,
     host_key_policy: HostKeyPolicy,
 }
 
+type Variables = Vec<(OsString, OsString)>;
+
 #[derive(Clone)]
-enum Environment {
-    Isolated(Vec<(OsString, OsString)>),
-    Inherit,
-    Snapshot(Vec<(OsString, OsString)>),
+struct ResolvedProgram(PathBuf);
+
+fn variable<'a>(vars: &'a Variables, name: &str) -> Option<&'a OsStr> {
+    vars.iter()
+        .rev()
+        .find(|(key, _)| {
+            if cfg!(windows) {
+                key.as_encoded_bytes().eq_ignore_ascii_case(name.as_bytes())
+            } else {
+                key == name
+            }
+        })
+        .map(|(_, value)| value.as_os_str())
 }
 
 impl fmt::Debug for SshCommand {
@@ -242,19 +280,22 @@ impl SshCommand {
     }
 
     fn render(self, log_verbose: Option<&str>) -> Command {
-        let mut command = Command::new(self.template.program);
+        let mut command = Command::new(self.template.program.0);
         if let Some(log_verbose) = log_verbose {
             command.arg("-o").arg(format!("LogVerbose={log_verbose}"));
         }
         connect_timeout_arg(&mut command, self.connect_timeout.get());
         command.args(self.template.args);
-        match self.template.environment {
-            Environment::Isolated(vars) | Environment::Snapshot(vars) => {
-                command.env_clear().envs(vars);
+        command
+            .env_clear()
+            .envs(self.template.environment)
+            .env("SSH_ASKPASS_REQUIRE", "force")
+            .env("SSH_ASKPASS", self.template.askpass);
+        if let Some((prompts, secret)) = self.template.answers {
+            for prompt in prompts {
+                command.env(prompt, &secret.0);
             }
-            Environment::Inherit => {}
         }
-        command.envs(self.template.overrides);
         crate::process::pipe_stdio(&mut command);
         command
     }
@@ -264,11 +305,18 @@ impl SshCommand {
         // format string, so a `%` in it could crash `ssh`. Then nothing may be marked,
         // whatever the caller's configuration says.
         let new_keys = self.template.host_key_policy == HostKeyPolicy::AcceptNew;
-        let login = (!self.template.program.as_encoded_bytes().contains(&b'%'))
-            .then(|| Login::new(new_keys));
-        let marks = match &login {
-            Some(_) => log_verbose(new_keys),
-            None => "none".to_owned(),
+        let marking = !self
+            .template
+            .program
+            .0
+            .as_os_str()
+            .as_encoded_bytes()
+            .contains(&b'%');
+        let login = Some(Login::new(new_keys, marking, self.template.reads_config));
+        let marks = if marking {
+            log_verbose(new_keys)
+        } else {
+            "none".to_owned()
         };
         SshLaunch {
             default_program: self.template.default_program,
@@ -281,7 +329,7 @@ impl SshCommand {
 pub(crate) struct SshLaunch {
     pub(crate) command: Command,
     pub(crate) default_program: bool,
-    /// Reads what the command says, if it can be made to mark it.
+    /// Even without marks the reader can collect option hints.
     pub(crate) login: Option<Login>,
 }
 
@@ -300,6 +348,8 @@ impl SshConfig {
             host_key_policy: HostKeyPolicy::Strict,
             config: SshConfigFile::Isolated,
             extra_env: Vec::new(),
+            environment: None,
+            base: None,
             program: None,
             askpass: None,
             options: Vec::new(),
@@ -349,7 +399,10 @@ impl SshConfig {
     }
 
     /// The `ssh` program to run. On Unix an executable `/usr/bin/ssh` takes
-    /// precedence. Otherwise the default is the bare name `ssh`.
+    /// precedence by default. Otherwise the default is the bare name `ssh`.
+    /// Bare names are searched only in `PATH` at command preparation.
+    /// Missing programs fail with [`Error::InvalidConfig`]. Starting the
+    /// resolved executable can still fail with [`Error::Spawn`].
     ///
     /// With a shell script here, a password or passphrase needs
     /// [`SshConfig::askpass`]: shells do not pass on the variable that carries
@@ -400,6 +453,31 @@ impl SshConfig {
         self
     }
 
+    /// Replace the parent environment for program lookup and inheritance.
+    /// Missing names stay absent. The last value wins, ignoring ASCII case
+    /// on Windows. Isolated commands still inherit only the selected names.
+    /// Trust these values as you would the environment of this process.
+    pub fn environment<K: Into<OsString>, V: Into<OsString>>(
+        mut self,
+        vars: impl IntoIterator<Item = (K, V)>,
+    ) -> Self {
+        self.environment = Some(
+            vars.into_iter()
+                .map(|(k, v)| (k.into(), v.into()))
+                .collect(),
+        );
+        self
+    }
+
+    /// Resolve relative SSH settings, including explicit program paths, under
+    /// this absolute directory. Relative PATH entries still use the process
+    /// working directory. Neither the child nor local transfers change directory.
+    /// Windows drive-relative paths such as `D:key` are unsupported.
+    pub fn base_directory(mut self, path: impl Into<PathBuf>) -> Self {
+        self.base = Some(path.into());
+        self
+    }
+
     /// Resolve local settings once for subsequent connections. Nothing is run for it, so
     /// the names given to [`SshConfig::option`] are not compared with those that `ssh` knows.
     pub fn validate(&self) -> Result<ValidatedSshConfig> {
@@ -407,15 +485,7 @@ impl SshConfig {
         // runs every `Match exec` in them. Asked only where there are no such files, the
         // same mistake would be found here or there depending on a setting that has nothing
         // to do with it, at the price of a process and a time limit for it.
-        let mut config = self.clone();
-        let program = config.ssh_program();
-        config.program = Some(resolve_program(&program)?);
-        let mut command = config.template()?;
-        command.default_program = self.program.is_none();
-        if matches!(command.environment, Environment::Inherit) {
-            command.environment = Environment::Snapshot(std::env::vars_os().collect());
-        }
-        Ok(ValidatedSshConfig(command))
+        self.template().map(ValidatedSshConfig)
     }
 
     /// Check the settings and build the command. Its standard streams are
@@ -442,6 +512,7 @@ impl SshConfig {
                 ));
             }
         }
+        let mut paths = Paths::new(self.base.as_deref())?;
         let isolated = matches!(self.config, SshConfigFile::Isolated);
         let mut args = Vec::new();
         match &self.config {
@@ -450,7 +521,7 @@ impl SshConfig {
             SshConfigFile::File(path) => {
                 args.extend([
                     OsString::from("-F"),
-                    readable(path, Setting::ConfigFile)?.into_os_string(),
+                    paths.readable(path, Setting::ConfigFile)?.into_os_string(),
                 ]);
             }
         }
@@ -518,8 +589,8 @@ impl SshConfig {
         }
         if let Some(path) = &self.known_hosts {
             let path = match self.host_key_policy {
-                HostKeyPolicy::Strict => readable(path, Setting::KnownHosts)?,
-                HostKeyPolicy::AcceptNew => absolute(path, Setting::KnownHosts)?,
+                HostKeyPolicy::Strict => paths.readable(path, Setting::KnownHosts)?,
+                HostKeyPolicy::AcceptNew => paths.absolute(path, Setting::KnownHosts)?,
             };
             set("UserKnownHostsFile", &quote(&path, Setting::KnownHosts)?);
             set("GlobalKnownHostsFile", null_device());
@@ -539,7 +610,7 @@ impl SshConfig {
                 Some(secret)
             }
             Auth::Key { path, passphrase } => {
-                let path = readable(path, Setting::PrivateKey)?;
+                let path = paths.readable(path, Setting::PrivateKey)?;
                 set("PreferredAuthentications", "publickey");
                 set("IdentitiesOnly", "yes");
                 set("IdentityAgent", "none");
@@ -584,37 +655,27 @@ impl SshConfig {
         }
 
         args.extend(["-s", "--", &self.host, "sftp"].map(OsString::from));
-        let mut overrides = Vec::new();
-        self.set_askpass(&mut overrides, secret, &prompts, isolated)?;
+        let askpass = self.askpass_program(&mut paths, secret, &prompts, isolated)?;
+        let answers = secret
+            .filter(|_| self.askpass.is_none())
+            .map(|s| (prompts, s.clone()));
+        let parent = self.variables()?;
+        let program = paths.resolve_program(self.program.as_deref(), variable(&parent, "PATH"))?;
+        let environment = if isolated {
+            self.isolated_environment(&parent)
+        } else {
+            parent.into_owned()
+        };
         Ok(CommandTemplate {
-            program: self.ssh_program().into_os_string(),
+            program,
             default_program: self.program.is_none(),
             args,
-            environment: if isolated {
-                Environment::Isolated(self.isolated_environment())
-            } else {
-                Environment::Inherit
-            },
-            overrides,
+            environment,
+            askpass,
+            answers,
+            reads_config: !isolated,
             host_key_policy: self.host_key_policy,
         })
-    }
-
-    fn ssh_program(&self) -> PathBuf {
-        match &self.program {
-            Some(path) => path.clone(),
-            None => {
-                // A Unix root without a drive is relative to the current drive on Windows.
-                #[cfg(unix)]
-                {
-                    let usual = PathBuf::from("/usr/bin/ssh");
-                    if executable(&usual, Setting::Program).is_ok() {
-                        return usual;
-                    }
-                }
-                PathBuf::from("ssh")
-            }
-        }
     }
 
     /// In isolated mode, also inherit this trusted parent variable when present.
@@ -625,45 +686,62 @@ impl SshConfig {
         self
     }
 
-    fn isolated_environment(&self) -> Vec<(OsString, OsString)> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the process snapshot is the default input at preparation"
+    )]
+    fn variables(&self) -> Result<std::borrow::Cow<'_, Variables>> {
+        if let Some(vars) = &self.environment {
+            for (index, (key, value)) in vars.iter().enumerate() {
+                if key.is_empty()
+                    || key.as_encoded_bytes().iter().any(|b| matches!(b, 0 | b'='))
+                    || value.as_encoded_bytes().contains(&0)
+                {
+                    return Err(Error::config(
+                        Setting::EnvironmentEntry(index),
+                        SettingFault::InvalidEnvironment,
+                    ));
+                }
+            }
+            Ok(std::borrow::Cow::Borrowed(vars))
+        } else {
+            Ok(std::borrow::Cow::Owned(std::env::vars_os().collect()))
+        }
+    }
+
+    fn isolated_environment(&self, vars: &Variables) -> Variables {
         let agent = matches!(self.auth, Auth::Default).then_some("SSH_AUTH_SOCK");
         ISOLATED_ENVIRONMENT
             .iter()
             .copied()
             .chain(agent)
             .chain(self.extra_env.iter().map(String::as_str))
-            .filter_map(|name| std::env::var_os(name).map(|value| (OsString::from(name), value)))
+            .filter_map(|name| variable(vars, name).map(|value| (name.into(), value.to_owned())))
             .collect()
     }
 
     /// With `force`, `ssh` takes every answer from the askpass program and
     /// never opens the terminal. Other `ssh` processes it starts, such as for
     /// a jump host, inherit that.
-    fn set_askpass(
+    fn askpass_program(
         &self,
-        overrides: &mut Vec<(OsString, OsString)>,
+        paths: &mut Paths<'_>,
         secret: Option<&Secret>,
         prompts: &[String],
         isolated: bool,
-    ) -> Result<()> {
-        overrides.push(("SSH_ASKPASS_REQUIRE".into(), "force".into()));
-        // A file that cannot be executed, which answers every question with
-        // nothing.
-        overrides.push(("SSH_ASKPASS".into(), null_device().into()));
+    ) -> Result<PathBuf> {
         let Some(secret) = secret else {
-            return Ok(());
+            return Ok(null_device().into());
         };
         if let Some(program) = &self.askpass {
-            let program = absolute(program, Setting::Askpass)?;
-            overrides.push(("SSH_ASKPASS".into(), program.into_os_string()));
-            return Ok(());
+            return paths.absolute(program, Setting::Askpass);
         }
         // The secret, and what its prompt is made of besides the checked host.
         let (kind, asked) = match self.auth {
             Auth::Key { .. } => (Setting::Passphrase, Setting::PrivateKey),
             Auth::Default | Auth::Password(_) => (Setting::Password, Setting::User),
         };
-        let value = secret.checked(kind)?;
+        secret.checked(kind)?;
         let needed = |by| required(Setting::Askpass, by);
         if !isolated {
             return Err(needed(RequiredBy::ConfigFile));
@@ -680,11 +758,7 @@ impl SshConfig {
         if let Some(index) = self.options.iter().position(leaks) {
             return Err(needed(RequiredBy::LeakingOption(index)));
         }
-        overrides.push(("SSH_ASKPASS".into(), printenv.as_os_str().to_owned()));
-        for prompt in prompts {
-            overrides.push((prompt.into(), value.into()));
-        }
-        Ok(())
+        Ok(printenv.into())
     }
 }
 
@@ -722,36 +796,71 @@ fn cut(s: &str, max: usize) -> &str {
     &s[..end]
 }
 
-fn search_dirs(path: &std::ffi::OsStr) -> impl Iterator<Item = PathBuf> + '_ {
+fn search_dirs(path: &OsStr) -> impl Iterator<Item = PathBuf> + '_ {
     // Windows skips empty PATH entries. Unix searches the current directory.
     std::env::split_paths(path).filter(|dir| !cfg!(windows) || !dir.as_os_str().is_empty())
 }
 
-fn resolve_program(program: &Path) -> Result<PathBuf> {
-    let setting = Setting::Program;
-    if program.as_os_str().is_empty() {
-        return Err(Error::config(setting, SettingFault::Empty));
+struct Paths<'a> {
+    base: Option<&'a Path>,
+    cwd: Option<PathBuf>,
+}
+
+impl<'a> Paths<'a> {
+    fn new(base: Option<&'a Path>) -> Result<Self> {
+        if base.is_some_and(|path| !path.is_absolute()) {
+            return Err(Error::config(
+                Setting::BaseDirectory,
+                SettingFault::RelativePath,
+            ));
+        }
+        Ok(Self { base, cwd: None })
     }
-    // Only a bare name is searched for, which `/`, `..` and `name/` are not.
-    if program.file_name() != Some(program.as_os_str()) {
-        let path = absolute(program, setting)?;
-        executable(&path, setting)?;
-        return Ok(path);
-    }
-    // One place without it says nothing about the next, so the reasons of
-    // the single places are not reported.
-    let found = |search_path: OsString| {
-        search_dirs(&search_path).find_map(|dir| {
-            let mut candidate = absolute(&dir.join(program), setting).ok()?;
-            if cfg!(windows) && candidate.extension().is_none() {
-                candidate.set_extension("exe");
+
+    fn resolve_program(
+        &mut self,
+        program: Option<&Path>,
+        search: Option<&OsStr>,
+    ) -> Result<ResolvedProgram> {
+        let setting = Setting::Program;
+        let program = if let Some(program) = program {
+            program
+        } else {
+            // On Windows a root without a drive depends on the current drive.
+            #[cfg(unix)]
+            {
+                let usual = Path::new("/usr/bin/ssh");
+                if executable(usual, setting).is_ok() {
+                    return Ok(ResolvedProgram(usual.to_owned()));
+                }
             }
-            executable(&candidate, setting).ok().map(|()| candidate)
-        })
-    };
-    std::env::var_os("PATH")
-        .and_then(found)
-        .ok_or_else(|| Error::config(setting, SettingFault::ProgramNotFound))
+            Path::new("ssh")
+        };
+        if program.as_os_str().is_empty() {
+            return Err(Error::config(setting, SettingFault::Empty));
+        }
+        // Only a bare name is searched for, which `/`, `..` and `name/` are not.
+        if program.file_name() != Some(program.as_os_str()) {
+            let path = self.absolute(program, setting)?;
+            executable(&path, setting)?;
+            return Ok(ResolvedProgram(path));
+        }
+        // One place without it says nothing about the next, so the reasons of
+        // the single places are not reported.
+        let found = |search_path: &OsStr| {
+            search_dirs(search_path).find_map(|dir| {
+                let mut candidate = self.resolve(&dir.join(program), setting, None).ok()?;
+                if cfg!(windows) && candidate.extension().is_none() {
+                    candidate.set_extension("exe");
+                }
+                executable(&candidate, setting).ok().map(|()| candidate)
+            })
+        };
+        search
+            .and_then(found)
+            .map(ResolvedProgram)
+            .ok_or_else(|| Error::config(setting, SettingFault::ProgramNotFound))
+    }
 }
 
 fn executable(path: &Path, setting: Setting) -> Result<()> {
@@ -830,29 +939,63 @@ fn check_user(user: &str) -> Result<()> {
     Ok(())
 }
 
-/// An absolute path cannot start with `-` or `~`, or be the word `none`.
-fn absolute(path: &Path, setting: Setting) -> Result<PathBuf> {
-    let mut absolute =
-        std::path::absolute(path).map_err(|source| Error::unresolved(setting, source))?;
-    // `file/.` names no file. The standard library drops the dot, but keeps a
-    // slash, which says the same.
-    if path.as_os_str().as_encoded_bytes().ends_with(b"/.") {
-        absolute.push("");
+impl Paths<'_> {
+    /// An absolute path cannot start with `-` or `~`, or be the word `none`.
+    fn absolute(&mut self, path: &Path, setting: Setting) -> Result<PathBuf> {
+        self.resolve(path, setting, self.base)
     }
-    Ok(absolute)
-}
 
-/// Check now what `ssh` would only mention in passing.
-fn readable(path: &Path, setting: Setting) -> Result<PathBuf> {
-    let path = absolute(path, setting)?;
-    let unreadable = |source| Error::unreadable(setting, source);
-    // Opening something like a named pipe could block.
-    if !path.metadata().map_err(unreadable)?.is_file() {
-        return Err(Error::config(setting, SettingFault::NotAFile));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "capture the working directory once for relative settings and PATH"
+    )]
+    fn resolve(&mut self, path: &Path, setting: Setting, base: Option<&Path>) -> Result<PathBuf> {
+        let joined;
+        let path = if path.is_absolute() || path.as_os_str().is_empty() {
+            path
+        } else {
+            #[cfg(windows)]
+            if matches!(
+                path.components().next(),
+                Some(std::path::Component::Prefix(_))
+            ) {
+                return Err(Error::config(setting, SettingFault::RelativePath));
+            }
+            let dir = if let Some(base) = base {
+                base
+            } else {
+                match &mut self.cwd {
+                    Some(dir) => dir.as_path(),
+                    slot @ None => slot
+                        .insert(std::env::current_dir().map_err(|e| Error::unresolved(setting, e))?)
+                        .as_path(),
+                }
+            };
+            joined = dir.join(path);
+            &joined
+        };
+        let mut absolute =
+            std::path::absolute(path).map_err(|source| Error::unresolved(setting, source))?;
+        // `file/.` names no file. The standard library drops the dot, but keeps a
+        // slash, which says the same.
+        if path.as_os_str().as_encoded_bytes().ends_with(b"/.") {
+            absolute.push("");
+        }
+        Ok(absolute)
     }
-    crate::local::open_regular(&path, std::fs::OpenOptions::new().read(true))
-        .map_err(unreadable)?;
-    Ok(path)
+
+    /// Check now what `ssh` would only mention in passing.
+    fn readable(&mut self, path: &Path, setting: Setting) -> Result<PathBuf> {
+        let path = self.absolute(path, setting)?;
+        let unreadable = |source| Error::unreadable(setting, source);
+        // Opening something like a named pipe could block.
+        if !path.metadata().map_err(unreadable)?.is_file() {
+            return Err(Error::config(setting, SettingFault::NotAFile));
+        }
+        crate::local::open_regular(&path, std::fs::OpenOptions::new().read(true))
+            .map_err(unreadable)?;
+        Ok(path)
+    }
 }
 
 fn text(path: &Path, setting: Setting) -> Result<&str> {
@@ -890,6 +1033,23 @@ mod tests {
             assert_eq!(dirs, ["a", "b"].map(PathBuf::from));
         } else {
             assert_eq!(dirs, ["a", "", "b", ""].map(PathBuf::from));
+        }
+    }
+
+    #[test]
+    fn empty_path_uses_the_preparation_directory_only_on_unix() {
+        let exe = std::env::current_exe().unwrap();
+        let mut paths = Paths {
+            base: None,
+            cwd: Some(exe.parent().unwrap().to_owned()),
+        };
+        let name = Path::new(exe.file_name().unwrap());
+        assert!(paths.resolve_program(Some(name), None).is_err());
+        let found = paths.resolve_program(Some(name), Some(OsStr::new("")));
+        if cfg!(windows) {
+            assert!(found.is_err());
+        } else {
+            assert_eq!(found.unwrap().0, exe);
         }
     }
 
@@ -939,6 +1099,120 @@ mod tests {
             "a\\",
         ] {
             assert!(check_user(user).is_err(), "{user:?}");
+        }
+    }
+
+    #[test]
+    fn preparation_uses_only_the_supplied_environment() {
+        let exe = std::env::current_exe().unwrap();
+        let parent = exe.parent().unwrap();
+        let name = exe.file_name().unwrap();
+        let timeout = SessionTimeout::new(Duration::from_secs(1)).unwrap();
+        let config = SshConfig::new("h")
+            .program(name)
+            .environment([
+                ("PATH", OsString::new()),
+                (
+                    if cfg!(windows) { "Path" } else { "PATH" },
+                    parent.as_os_str().to_owned(),
+                ),
+                ("SSH_AUTH_SOCK", "agent".into()),
+                ("SSH_ASKPASS_REQUIRE", "never".into()),
+                ("EXTRA", "one".into()),
+                ("some.name", "hidden".into()),
+            ])
+            .inherit_env("EXTRA");
+        for (auth, agent) in [
+            (Auth::Default, true),
+            (
+                Auth::Key {
+                    path: exe.clone(),
+                    passphrase: None,
+                },
+                false,
+            ),
+            (Auth::Password("private".into()), false),
+        ] {
+            let config = config.clone().user("alice").auth(auth).askpass(&exe);
+            for prepared in [
+                config.command(timeout).unwrap(),
+                config.validate().unwrap().command(timeout),
+            ] {
+                let command = prepared.into_command();
+                assert_eq!(Path::new(command.get_program()), exe);
+                let has = |key: &str, value: &str| {
+                    command
+                        .get_envs()
+                        .any(|(k, v)| k == key && v == Some(value.as_ref()))
+                };
+                assert_eq!(has("SSH_AUTH_SOCK", "agent"), agent);
+                assert!(has("EXTRA", "one"));
+                assert!(!has("some.name", "hidden"));
+                assert!(has("SSH_ASKPASS_REQUIRE", "force"));
+                assert!(!command.get_envs().any(|(k, _)| k == "HOME"));
+            }
+        }
+        let user = config
+            .config_file(SshConfigFile::User)
+            .command(timeout)
+            .unwrap()
+            .into_command();
+        assert!(user.get_envs().any(|(k, _)| k == "some.name"));
+        assert!(!user.get_envs().any(|(k, _)| k == "HOME"));
+        let explicit = SshConfig::new("h")
+            .base_directory(parent)
+            .program(Path::new(".").join(name))
+            .environment([("OTHER", "value")]);
+        assert_eq!(
+            Path::new(
+                explicit
+                    .command(timeout)
+                    .unwrap()
+                    .into_command()
+                    .get_program()
+            ),
+            exe
+        );
+        let missing = explicit.program(name);
+        for err in [
+            missing.validate().unwrap_err(),
+            missing.command(timeout).unwrap_err(),
+            crate::Sftp::connect(&missing).unwrap_err(),
+        ] {
+            assert!(
+                matches!(err, Error::InvalidConfig(e) if e.setting() == Setting::Program
+                && e.fault() == SettingFault::ProgramNotFound)
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_snapshots_are_rejected_without_printing_the_entry() {
+        for entry in [("", "sentinel"), ("a=b", "sentinel"), ("sentinel", "a\0b")] {
+            let config = SshConfig::new("h").environment([entry]);
+            let error = config.validate().unwrap_err();
+            assert!(!format!("{config:?} {error:?} {error}").contains("sentinel"));
+            assert!(matches!(error, Error::InvalidConfig(e)
+                if e.fault() == SettingFault::InvalidEnvironment));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rooted_settings_keep_the_base_drive_or_share() {
+        for base in [r"C:\keys", r"\\server\share\keys"] {
+            let base = Path::new(base);
+            let mut paths = Paths::new(Some(base)).unwrap();
+            let rooted = Path::new(r"\key");
+            assert_eq!(
+                paths.absolute(rooted, Setting::PrivateKey).unwrap(),
+                base.join(rooted)
+            );
+            assert!(
+                paths
+                    .absolute(Path::new("D:key"), Setting::PrivateKey)
+                    .is_err()
+            );
         }
     }
 
@@ -1138,9 +1412,13 @@ mod tests {
         assert_eq!(cause.to_string(), PASTED);
         assert!(format!("{error:?}").contains("Other"), "{error:?}");
         check(error);
-        // Without `validate`, a program is found missing when it is started.
+        // Connecting runs the same checks as validation.
         let error = Sftp::connect(&config().program(PASTED)).unwrap_err();
-        assert!(matches!(error, Error::Spawn { .. }), "{error}");
+        assert!(
+            matches!(&error, Error::InvalidConfig(e) if e.setting() == Setting::Program
+            && e.fault() == Fault::Unreadable),
+            "{error}"
+        );
         check(error);
     }
 
@@ -1177,18 +1455,32 @@ mod tests {
     #[test]
     fn marks_come_first_and_only_where_the_program_can_have_them() {
         let timeout = SessionTimeout::new(Duration::from_secs(1)).unwrap();
-        for (program, policy, marked) in [
-            ("/ssh", HostKeyPolicy::Strict, Some(false)),
-            ("/ssh", HostKeyPolicy::AcceptNew, Some(true)),
-            ("/100%s/ssh", HostKeyPolicy::Strict, None),
+        let scratch = straumr_test_support::Scratch::new("sftp-marks");
+        for (name, policy, marked) in [
+            ("ordinary", HostKeyPolicy::Strict, Some(false)),
+            ("accept", HostKeyPolicy::AcceptNew, Some(true)),
+            ("100%s", HostKeyPolicy::Strict, None),
         ] {
+            let directory = scratch.path().join(name);
+            std::fs::create_dir(&directory).unwrap();
+            let file = directory.join(if cfg!(windows) { "ssh.exe" } else { "ssh" });
+            std::fs::write(&file, b"fixture").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
             let launch = SshConfig::new("example.invalid")
-                .program(program)
+                .program("ssh")
+                .environment([("PATH", directory)])
                 .host_key_policy(policy)
                 .command(timeout)
                 .unwrap()
                 .launch();
-            assert_eq!(launch.login.is_some(), marked.is_some());
+            assert_eq!(
+                launch.login.unwrap().marks != crate::LoginMarks::Disabled,
+                marked.is_some()
+            );
             let first = launch
                 .command
                 .get_args()
@@ -1201,7 +1493,11 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn default_search_has_no_drive_relative_prefix() {
-        assert_eq!(SshConfig::new("h").ssh_program(), Path::new("ssh"));
+        let mut paths = Paths::new(None).unwrap();
+        assert!(
+            matches!(paths.resolve_program(None, None), Err(Error::InvalidConfig(error))
+            if error.fault() == SettingFault::ProgramNotFound)
+        );
     }
 
     #[test]
@@ -1218,6 +1514,7 @@ mod tests {
                 if e.fault() == SettingFault::AlreadySet));
         }
         SshConfig::new("h")
+            .program(std::env::current_exe().unwrap())
             .option("IdentityFile", "first")
             .option("IdentityFile", "second")
             .command(timeout)
@@ -1226,7 +1523,7 @@ mod tests {
 
     #[test]
     fn connect_timeout_rounds_up_for_openssh() {
-        let cfg = SshConfig::new("example.invalid");
+        let cfg = SshConfig::new("example.invalid").program(std::env::current_exe().unwrap());
         let timeout = Duration::from_millis(1900);
         let command = cfg
             .command(SessionTimeout::new(timeout).unwrap())

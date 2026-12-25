@@ -11,8 +11,9 @@ struct Writes<'a> {
     /// The source has no more.
     ended: bool,
     acknowledged: &'a mut u64,
-    /// The first refusal, once all in front of it are acknowledged.
-    refused: Option<Status>,
+    /// The first refusal after the acknowledged prefix, or a projection
+    /// failure saved by the synchronous progress callback for the caller.
+    refused: Option<Result<Status>>,
     /// Whether any is refused. Then nothing more is worth sending.
     stopped: bool,
     /// Replies the session had completed at the last look.
@@ -24,21 +25,28 @@ impl Writes<'_> {
         !self.ended && !self.stopped && self.pending.len() < self.window
     }
 
-    /// Take in what has arrived, in order. Returns whether a write was refused.
+    /// Take in what has arrived, in order. Returns whether to stop sending.
     fn absorb(&mut self, session: &mut Session) -> bool {
         let completed = session.completed();
-        if self.stopped && self.refused.is_some() || self.seen == completed {
+        if self.refused.is_some() || self.seen == completed {
             return self.stopped;
         }
         self.seen = completed;
-        while let Some(&(id, len)) = self.pending.front()
-            && let Some(reply) = session.take_reply(id)
-        {
+        while let Some(&(id, len)) = self.pending.front() {
+            let reply = match session.take_reply(id) {
+                Ok(None) => break,
+                Ok(Some(reply)) => reply,
+                Err(error) => {
+                    self.refused = Some(Err(error));
+                    self.stopped = true;
+                    return true;
+                }
+            };
             self.pending.pop_front();
             match reply {
                 Ok(()) => *self.acknowledged += len,
                 Err(status) => {
-                    self.refused = Some(status);
+                    self.refused = Some(Ok(status));
                     break;
                 }
             }
@@ -50,13 +58,19 @@ impl Writes<'_> {
 
     /// The first refusal there is, even with writes in front of it that will
     /// never be answered.
-    fn refusal(&mut self, session: &mut Session) -> Option<Status> {
+    fn refusal(&mut self, session: &mut Session) -> Result<Option<Status>> {
         self.absorb(session);
-        let mut pending = self.pending.iter();
-        self.refused.take().or_else(|| {
-            let &(id, _) = pending.find(|&&(id, _)| session.was_refused(id))?;
-            session.take_reply(id)?.err()
-        })
+        if let Some(result) = self.refused.take() {
+            return result.map(Some);
+        }
+        let Some(&(id, _)) = self
+            .pending
+            .iter()
+            .find(|&&(id, _)| session.was_refused(id))
+        else {
+            return Ok(None);
+        };
+        Ok(session.take_reply(id)?.and_then(std::result::Result::err))
     }
 }
 
@@ -147,7 +161,7 @@ impl<T: Transport> Client<T> {
             seen: self.session.completed(),
         };
         let result = self.send_data(handle, source, &mut writes).await;
-        match writes.refusal(&mut self.session) {
+        match writes.refusal(&mut self.session)? {
             // What ended the session is told by the next call.
             Some(status) if result.is_ok() || ended(&result) => {
                 return Err(refused(Op::Write, &status, path));
