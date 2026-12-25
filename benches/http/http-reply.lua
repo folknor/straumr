@@ -11,10 +11,9 @@
 -- closure and from an asynchronous reader. --bytes gives any kind another size.
 --
 -- shared is a body that the application holds for all its replies, 64 KiB unless
--- --bytes says otherwise. A response takes only static bytes or its own, so each
--- reply has a copy. buffered with as many --bytes is the same without: what lies
--- between the two is the most that a body of shared bytes can save, allocation
--- and release included.
+-- --bytes says otherwise, and that no reply copies. buffered with as many --bytes is
+-- the same for static ones: what lies between the two is what sharing costs. Commits
+-- from before a response took shared bytes copy the body for each reply here.
 --
 -- pieces and chunked-pieces come from a reader that gives 64 bytes a
 -- read: the Tokio server runs it on a worker, which joins what the connection

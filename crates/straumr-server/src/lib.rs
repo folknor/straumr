@@ -43,7 +43,7 @@ extern crate alloc;
 pub use clock::Clocks;
 use std::time::Duration;
 pub use straumr_http_core::{
-    BodyFraming, BodyLimit, FinalStatus, Limits, Method, OwnedRequestHead, PeerError,
+    BodyFraming, BodyLimit, Bytes, FinalStatus, Limits, Method, OwnedRequestHead, PeerError,
     RefusalStatus, RequestHead, Response, UsageError, Version,
 };
 use straumr_http_core::{

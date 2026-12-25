@@ -6,13 +6,13 @@
 //! from the body and the exchange; setting them by hand is refused, which
 //! makes conflicting framing on the way out impossible.
 
-use super::OutBody;
+use super::{Framing, OutBody};
 use crate::{
     HeaderValues, ListElements, OutgoingBody, PeerError, UsageError,
     fields::{check_advertised_protocols, check_response_field, check_upgrade_protocol},
     headers::FieldBlock,
 };
-use std::borrow::Cow;
+use bytes::Bytes;
 use std::fmt;
 
 /// A response for a [`ServerConn`](crate::ServerConn) to send.
@@ -41,7 +41,7 @@ use std::fmt;
 pub struct Response<S = crate::FinalStatus> {
     status: S,
     fields: FieldBlock,
-    rejected_field: Option<usize>,
+    rejected_field: Option<u32>,
     pub(crate) body: OutBody,
     pub(crate) close: bool,
     pub(crate) upgrade: bool,
@@ -94,7 +94,7 @@ impl<S: Copy> Response<S> {
             status,
             fields: FieldBlock::default(),
             rejected_field: None,
-            body: OutBody::Empty,
+            body: OutBody::Unbuffered(Framing::Empty),
             close: false,
             upgrade: false,
             has_date: false,
@@ -253,7 +253,7 @@ impl<S: Copy> Response<S> {
                 }
             }
             if self.error.is_some() {
-                self.rejected_field = Some(self.fields.fields.len());
+                self.rejected_field = Some(self.fields.count());
             }
         }
         self
@@ -268,12 +268,24 @@ impl<S: Copy> Response<S> {
     // wrong place.
     #[must_use]
     pub const fn rejected_field_index(&self) -> Option<usize> {
-        self.rejected_field
+        match self.rejected_field {
+            Some(index) => Some(index as usize),
+            None => None,
+        }
     }
 
-    /// Sets the whole body; it is sent with `content-length`. Static data
-    /// (an embedded asset) is borrowed rather than copied. For `HEAD` the
+    /// Sets the whole body; it is sent with `content-length`. For `HEAD` the
     /// length alone is sent, that of an empty body included.
+    ///
+    /// `Vec<u8>`, `String` and `Box<[u8]>` give their storage away and nothing is
+    /// copied. Static slices and strings are borrowed. `include_bytes!` gives a
+    /// reference to an array, so an embedded file takes an `as_slice()` behind it.
+    ///
+    /// Keep content that answers many requests as [`Bytes`], and pass a clone or a
+    /// [`slice`](Bytes::slice) for each response, which share it. An `Arc<[u8]>`,
+    /// or any other owner that is `AsRef<[u8]> + Send + 'static`, becomes one with
+    /// [`Bytes::from_owner`], once, when it is loaded. The owner is dropped on the
+    /// thread that lets go of the last of them, which can be one of the server's.
     ///
     /// # Examples
     ///
@@ -282,8 +294,21 @@ impl<S: Copy> Response<S> {
     /// let r = straumr_http_core::Response::new(straumr_http_core::FinalStatus::OK).body(PAGE);
     /// assert_eq!(r.body_bytes(), Some(PAGE));
     /// ```
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use straumr_http_core::{Bytes, FinalStatus, Response};
+    ///
+    /// let loaded: Arc<[u8]> = Arc::from(&b"an image"[..]);
+    /// let image = Bytes::from_owner(Arc::clone(&loaded));
+    ///
+    /// let whole = Response::new(FinalStatus::OK).body(image.clone());
+    /// assert!(std::ptr::eq(whole.body_bytes().unwrap(), &*loaded));
+    /// let part = Response::new(FinalStatus::PARTIAL_CONTENT).body(image.slice(3..));
+    /// assert!(std::ptr::eq(part.body_bytes().unwrap(), &loaded[3..]));
+    /// ```
     #[must_use]
-    pub fn body(mut self, body: impl Into<Cow<'static, [u8]>>) -> Self {
+    pub fn body(mut self, body: impl Into<Bytes>) -> Self {
         self.body = OutBody::Full(body.into());
         self
     }
@@ -304,7 +329,7 @@ impl<S: Copy> Response<S> {
     /// ```
     #[must_use]
     pub fn chunked(mut self) -> Self {
-        self.body = OutBody::Chunked;
+        self.body = OutBody::Unbuffered(Framing::Chunked);
         self
     }
 
@@ -319,7 +344,7 @@ impl<S: Copy> Response<S> {
     /// ```
     #[must_use]
     pub fn content_length(mut self, len: u64) -> Self {
-        self.body = OutBody::Length(len);
+        self.body = OutBody::Unbuffered(Framing::Length(len));
         self
     }
 
@@ -336,7 +361,7 @@ impl<S: Copy> Response<S> {
     /// ```
     #[must_use]
     pub fn without_body(mut self) -> Self {
-        self.body = OutBody::Empty;
+        self.body = OutBody::Unbuffered(Framing::Empty);
         self
     }
 
@@ -357,8 +382,8 @@ impl<S: Copy> Response<S> {
 
     /// Resets the response to `Response::new(status)` while keeping the
     /// allocation of its field storage, so one `Response` per connection
-    /// can be reused without allocating for every request. An owned body is
-    /// dropped.
+    /// can be reused without allocating for every request. The body is
+    /// released.
     ///
     /// # Examples
     ///
@@ -376,7 +401,7 @@ impl<S: Copy> Response<S> {
     pub fn clear(&mut self, status: S) {
         self.status = status;
         self.fields.clear();
-        self.body = OutBody::Empty;
+        self.body = OutBody::Unbuffered(Framing::Empty);
         self.close = false;
         self.upgrade = false;
         self.has_date = false;
@@ -518,12 +543,7 @@ impl<S: Copy> Response<S> {
     #[inline]
     #[must_use]
     pub fn outgoing_body(&self) -> OutgoingBody {
-        match &self.body {
-            OutBody::Empty => OutgoingBody::Empty,
-            OutBody::Full(b) => OutgoingBody::Full(b.len() as u64),
-            OutBody::Length(n) => OutgoingBody::Length(*n),
-            OutBody::Chunked => OutgoingBody::Chunked,
-        }
+        self.body.outgoing()
     }
 
     /// Takes a full body out of the response, leaving it without one, so that
@@ -537,11 +557,11 @@ impl<S: Copy> Response<S> {
     /// assert_eq!(r.body_bytes(), Some(&[][..]));
     /// assert_eq!(straumr_http_core::Response::new(straumr_http_core::FinalStatus::OK).chunked().take_body(), None);
     /// ```
-    pub fn take_body(&mut self) -> Option<Cow<'static, [u8]>> {
-        match std::mem::replace(&mut self.body, OutBody::Empty) {
-            OutBody::Empty => Some(Cow::Borrowed(&[])),
+    pub fn take_body(&mut self) -> Option<Bytes> {
+        match std::mem::replace(&mut self.body, OutBody::Unbuffered(Framing::Empty)) {
             OutBody::Full(b) => Some(b),
-            streamed => {
+            OutBody::Unbuffered(Framing::Empty) => Some(Bytes::new()),
+            streamed @ OutBody::Unbuffered(Framing::Length(_) | Framing::Chunked) => {
                 self.body = streamed;
                 None
             }

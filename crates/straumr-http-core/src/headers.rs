@@ -76,6 +76,12 @@ impl FieldBlock {
         self.bytes.truncate(dest);
     }
 
+    /// How many fields there are.
+    pub(crate) fn count(&self) -> u32 {
+        // Each takes more than four bytes of a block that `push` keeps within u32.
+        u32::try_from(self.fields.len()).expect("fields of a block within u32")
+    }
+
     pub(crate) fn iter(&self) -> Headers<'_> {
         Headers::new(&self.bytes, &self.fields)
     }

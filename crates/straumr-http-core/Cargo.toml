@@ -19,6 +19,7 @@ default = []
 client = []
 
 [dependencies]
+bytes.workspace = true
 http.workspace = true
 straumr-diagnostics.workspace = true
 

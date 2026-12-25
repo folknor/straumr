@@ -339,6 +339,58 @@ mod drive {
     }
     type Wait = std::time::Duration;
 
+    /// What the application holds for all replies is not copied for one, also not
+    /// behind a filter, but for the block that is under way.
+    #[test]
+    fn a_reply_of_shared_bytes_copies_no_body() {
+        use straumr_server::{Bytes, FinalStatus, Method, web::BodyFilter};
+        const LEN: usize = 8 * BLOCK + 3;
+        struct Same;
+        impl BodyFilter for Same {
+            fn push(&mut self, data: &[u8], out: &mut Vec<u8>) -> std::io::Result<()> {
+                out.extend_from_slice(data);
+                Ok(())
+            }
+        }
+        let content: Vec<u8> = (0..=250).cycle().take(LEN + 1).collect();
+        let shared = Bytes::from_owner(std::sync::Arc::<[u8]>::from(content.as_slice())).slice(1..);
+        for filtered in [false, true] {
+            let mut app = App::default();
+            let shared = shared.clone();
+            app.route(Method::GET, "/", BodyLimit(0), move |_| {
+                let reply = Reply::from(Response::new(FinalStatus::OK).body(shared.clone()));
+                let bytes = reply.response().body_bytes().unwrap();
+                assert!(std::ptr::eq(bytes, &*shared));
+                std::future::ready(if filtered {
+                    reply.filter_body(Same)
+                } else {
+                    reply
+                })
+            });
+            let output = std::rc::Rc::new(std::cell::RefCell::new(Vec::with_capacity(2 * LEN)));
+            let stream = Chunks {
+                input: [b"GET / HTTP/1.0\r\nHost: a\r\n\r\n".to_vec()].into(),
+                output: std::rc::Rc::clone(&output),
+            };
+            let (done, m) = measure(|| {
+                let info = straumr_server::web::ContextInfo::default();
+                let (cfg, whose) = (Config::default(), Default::default());
+                let served = straumr_server::web::serve_connection(stream, &app, cfg, info, whose);
+                served.map(|upgraded| upgraded.is_none())
+            });
+            assert!(done.unwrap());
+            let output = output.borrow();
+            let end = output.windows(4).position(|at| at == b"\r\n\r\n").unwrap() + 4;
+            let (head, body) = output.split_at(end);
+            let head = std::str::from_utf8(head).unwrap();
+            assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+            let length = format!("content-length: {LEN}\r\n");
+            assert_eq!(head.contains(&length), !filtered, "{head}");
+            assert!(body == &content[1..], "filtered={filtered}");
+            assert_eq!(m.at_least(8 * BLOCK), 0, "filtered={filtered}: {m:?}");
+        }
+    }
+
     /// An upload arrives in packets, and the one the handler has emptied
     /// takes the next.
     #[test]

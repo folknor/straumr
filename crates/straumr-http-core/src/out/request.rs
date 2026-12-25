@@ -5,10 +5,10 @@
 //! request can be built in one chained expression; the problem surfaces as
 //! an error when the connection writes it.
 
-use std::borrow::Cow;
+use bytes::Bytes;
 use std::fmt;
 
-use super::OutBody;
+use super::{Framing, OutBody};
 use crate::{
     BodyFraming, HeaderValues, ListElements, Method, RequestHead, UsageError,
     fields::{check_request_field, check_upgrade_protocol},
@@ -49,7 +49,7 @@ pub struct Request {
     method: Method,
     target: String,
     fields: FieldBlock,
-    rejected_field: Option<usize>,
+    rejected_field: Option<u32>,
     pub(crate) body: OutBody,
     pub(crate) close: bool,
     pub(crate) upgrade: bool,
@@ -80,7 +80,7 @@ impl Request {
             target: target.into(),
             fields: FieldBlock::default(),
             rejected_field: None,
-            body: OutBody::Empty,
+            body: OutBody::Unbuffered(Framing::Empty),
             close: false,
             upgrade: false,
             has_host: false,
@@ -318,7 +318,7 @@ impl Request {
                 }
             }
             if self.error.is_some() {
-                self.rejected_field = Some(self.fields.fields.len());
+                self.rejected_field = Some(self.fields.count());
             }
         }
         self
@@ -333,10 +333,14 @@ impl Request {
     // wrong place.
     #[must_use]
     pub const fn rejected_field_index(&self) -> Option<usize> {
-        self.rejected_field
+        match self.rejected_field {
+            Some(index) => Some(index as usize),
+            None => None,
+        }
     }
 
-    /// Sets the whole body, sent with `content-length`.
+    /// Sets the whole body, sent with `content-length`. It takes what
+    /// [`Response::body`](crate::Response::body) takes.
     ///
     /// # Examples
     ///
@@ -345,7 +349,7 @@ impl Request {
     /// assert_eq!(r.body_bytes(), Some(&b"x=1"[..]));
     /// ```
     #[must_use]
-    pub fn body(mut self, body: impl Into<Cow<'static, [u8]>>) -> Self {
+    pub fn body(mut self, body: impl Into<Bytes>) -> Self {
         self.body = OutBody::Full(body.into());
         self
     }
@@ -361,7 +365,7 @@ impl Request {
     /// ```
     #[must_use]
     pub fn chunked(mut self) -> Self {
-        self.body = OutBody::Chunked;
+        self.body = OutBody::Unbuffered(Framing::Chunked);
         self
     }
 
@@ -374,7 +378,7 @@ impl Request {
     /// ```
     #[must_use]
     pub fn content_length(mut self, len: u64) -> Self {
-        self.body = OutBody::Length(len);
+        self.body = OutBody::Unbuffered(Framing::Length(len));
         self
     }
 

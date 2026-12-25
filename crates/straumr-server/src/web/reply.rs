@@ -5,14 +5,13 @@ use super::{
     sse, sync,
 };
 use crate::{
-    BodyError, FailureCause, Method, OutgoingBody, Response,
+    BodyError, Bytes, FailureCause, Method, OutgoingBody, Response,
     exchange::UploadState,
     failure::{Failed, Kept},
 };
 use futures_lite::{AsyncRead, Stream, io::Cursor};
 use std::{
     any::Any,
-    borrow::Cow,
     io::{self, Write as _},
     pin::Pin,
     sync::{Arc, Mutex, PoisonError, Weak},
@@ -85,7 +84,7 @@ pub(crate) enum Source {
     Push(Producer),
     /// The bytes of a buffered reply behind filters. They need no worker and
     /// wait for nobody, so no budget for a silent source applies.
-    Held(Cow<'static, [u8]>),
+    Held(Bytes),
 }
 impl Source {
     pub(super) fn reader(&mut self) -> &mut Reader {
@@ -112,7 +111,7 @@ impl Streamed {
         })
     }
     fn take(&mut self) -> (Source, Option<Box<Chain>>) {
-        let nothing = Source::Held(Cow::Borrowed(&[]));
+        let nothing = Source::Held(Bytes::new());
         (
             std::mem::replace(&mut self.source, nothing),
             self.chain.take(),
@@ -204,7 +203,7 @@ impl Streamed {
     /// it, so nothing may wait for a second. No head is out yet, so a panic
     /// ends the HTTP/1 connection or the individual HTTP/2 stream.
     pub(super) fn launch_empty(&mut self, admitted: sync::Admitted) {
-        let nothing = Source::Held(Cow::Borrowed(&[]));
+        let nothing = Source::Held(Bytes::new());
         self.source = Source::Async(match std::mem::replace(&mut self.source, nothing) {
             Source::Blocking(mut reader) => sync::check(admitted, move |alive| {
                 loop {

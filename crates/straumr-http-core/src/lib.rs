@@ -69,6 +69,9 @@ mod wipe_growth;
 pub mod wire;
 mod write;
 
+/// Bytes that several owners share, see [`Response::body`].
+pub use bytes::Bytes;
+
 pub use body::{BodyLength, BodyToken};
 pub use chunked::{ChunkStep, ChunkedDecoder};
 #[cfg(feature = "client")]

@@ -3,8 +3,8 @@
 use std::collections::VecDeque;
 
 use crate::{
-    CloseReason, HandOff, Headers, Limits, PeerError, Persistence, Progress, Request, ResponseHead,
-    TargetForm, UsageError,
+    CloseReason, HandOff, Headers, Limits, OutgoingBody, PeerError, Persistence, Progress, Request,
+    ResponseHead, TargetForm, UsageError,
     body::{BodyLength, BodyToken, Decoder, Encoder, Step, TrailerMode},
     buffer::Buffer,
     fields::check_trailers,
@@ -506,12 +506,11 @@ fn write_request(
     }
     let method = Kind::from(request.method());
     let expects_body = matches!(method, Kind::Post | Kind::Put | Kind::Patch);
-    let mut encoder = match &request.body {
-        body if !expects_body && body.bytes().is_some_and(<[u8]>::is_empty) => Encoder::Discard,
-        OutBody::Empty => Encoder::Length(BodyLength::new(0)),
-        OutBody::Full(b) => Encoder::Length(BodyLength::new(b.len() as u64)),
-        OutBody::Length(n) => Encoder::Length(BodyLength::new(*n)),
-        OutBody::Chunked => Encoder::Chunked,
+    let mut encoder = match request.body.outgoing() {
+        OutgoingBody::Empty | OutgoingBody::Full(0) if !expects_body => Encoder::Discard,
+        OutgoingBody::Empty => Encoder::Length(BodyLength::new(0)),
+        OutgoingBody::Full(n) | OutgoingBody::Length(n) => Encoder::Length(BodyLength::new(n)),
+        OutgoingBody::Chunked => Encoder::Chunked,
     };
     // RFC 9110 section 9.3.6: a CONNECT request has no content. One proxy
     // would read it as a body, another as the start of the tunnel or, once it
@@ -529,12 +528,12 @@ fn write_request(
         ));
     }
     // Issue before emitting the head so exhaustion leaves the output intact.
-    let upload = match request.body {
-        OutBody::Empty | OutBody::Full(_) => ReqWrite::Sent,
-        OutBody::Length(_) | OutBody::Chunked if request.expect_continue == Continue::Wait => {
-            ReqWrite::WaitingContinue(BodyToken::issue()?, encoder)
-        }
-        OutBody::Length(_) | OutBody::Chunked => ReqWrite::Streaming(BodyToken::issue()?, encoder),
+    let upload = if request.body.bytes().is_some() {
+        ReqWrite::Sent
+    } else if request.expect_continue == Continue::Wait {
+        ReqWrite::WaitingContinue(BodyToken::issue()?, encoder)
+    } else {
+        ReqWrite::Streaming(BodyToken::issue()?, encoder)
     };
     let form = TargetForm::classify(method, request.target().as_bytes());
     let plan = RequestPlan {

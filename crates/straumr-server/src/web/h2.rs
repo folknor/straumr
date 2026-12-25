@@ -997,7 +997,7 @@ impl<'a> Conn<'a> {
         match ResponseHead::new(method, &response, &date) {
             Ok(head) => {
                 if head.has_body() {
-                    stream.block = response.take_body().unwrap_or_default().into_owned();
+                    stream.block = response.take_body().unwrap_or_default().into();
                 }
                 stream.head = Some(head);
                 stream.end = Some(End::Whole(None));

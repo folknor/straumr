@@ -10,9 +10,8 @@
 //!
 //! * `buffered`: bytes that are part of the program, two unless `--bytes` says
 //!   otherwise.
-//! * `shared`: 64 KiB that the application holds for all replies, as an
-//!   `Arc<[u8]>`. A response takes only bytes that are static or its own, so each
-//!   reply has a copy.
+//! * `shared`: 64 KiB that the application holds for all replies, as `Bytes`
+//!   around an `Arc<[u8]>`.
 //! * `reader`: two bytes from a synchronous reader, with their length.
 //! * `writer`: the same from a closure, without.
 //! * `async`: the same from an asynchronous reader, with their length.
@@ -39,7 +38,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 use straumr_server::web::{App, Reply, Request, blocking, runtime};
-use straumr_server::{BLOCK, BodyLimit, FinalStatus, Method, Response};
+use straumr_server::{BLOCK, BodyLimit, Bytes, FinalStatus, Method, Response};
 
 const MAX_DEPTH: u64 = 64;
 const MAX_FIELDS: u64 = 64;
@@ -130,7 +129,7 @@ struct Work {
     kind: Kind,
     /// Each byte depends on its place, so that lost or repeated ones show.
     content: &'static [u8],
-    shared: Arc<[u8]>,
+    shared: Bytes,
     /// The application's fields on a reply, and those a request has.
     headers: Fields,
     fields: Fields,
@@ -181,8 +180,7 @@ impl Work {
         let pieces = || futures_lite::stream::iter(content.chunks(PIECE).map(io::Result::Ok));
         match self.kind {
             Kind::Buffered => ok.body(content).into(),
-            // The one copy that this kind is about.
-            Kind::Shared => ok.body(self.shared.to_vec()).into(),
+            Kind::Shared => ok.body(self.shared.clone()).into(),
             Kind::Reader => Reply::reader(ok, known, content),
             Kind::Writer => Reply::writer(ok, known, move |out| out.write_all(content)),
             Kind::Async => Reply::stream(ok, known, Cursor::new(content)),
@@ -431,7 +429,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let content: Vec<u8> = (0..=250).cycle().take(length).collect();
     let work = Arc::new(Work {
         kind,
-        shared: Arc::from(content.as_slice()),
+        shared: Bytes::from_owner(Arc::<[u8]>::from(content.as_slice())),
         content: Vec::leak(content),
         headers: fields("header", header_count),
         fields: fields("field", field_count),
