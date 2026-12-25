@@ -81,6 +81,9 @@ impl H2Engine {
         Self {
             conn: conn::ClientConn::new(
                 conn::Config::new()
+                    .max_concurrent_streams(
+                        u32::try_from(cfg.limits.h2_streams).expect("validated h2_streams"),
+                    )
                     .stream_window(cfg.limits.h2_stream_window)
                     .connection_window(cfg.limits.h2_connection_window)
                     .adaptive_window(true)

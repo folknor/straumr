@@ -40,17 +40,6 @@ decoded certificates has to be gone through first. From reading, not run.
 
 ## HTTP
 
-## STR-911 - The pooled HTTP client does not tell the HTTP/2 engine how many requests it opens
-
-`H2Engine::new` in `straumr-http/src/session/http2.rs` leaves `max_concurrent_streams` of the engine's `Config` at 100,
-while `limits.h2_streams` can be set higher. A client sends no such setting, but the default bursts of the control and
-reset budgets, the default of `max_unread_answers` and the number of given-up streams that the engine remembers follow
-it, and its documentation asks a client to set it to the requests it will have open if they are more than 100. It takes
-`h2_streams` well over 100 and a server that allows as many. Then more than 1000 control frames with no request and no
-body data between them end the connection with `ControlFlood`, and once more than 256 requests have been given up,
-late frames of those no longer remembered count against that budget. The default of `h2_streams` is not affected. Move:
-pass it on to the engine. From reading, not run.
-
 ## SFTP
 
 ## Server
