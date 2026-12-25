@@ -84,76 +84,15 @@ the table test of SHR-031 for completeness.
 
 Bench: N/A
 
-## EDGE-008 - Knobs of the proxy resolver that are accepted and do nothing
+## EDGE-008 - Standalone PAC scripts accept resolver cache lifetimes
 
 *From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
 
-`ResolverBuilder` takes everything and decides in `build`, without a word:
-
-- `settings_reader`, `refresh`, `settings_failure_ttl`, `pac_failure`, when any proxy
-  variable is set, or when `settings` is given too (which wins over the reader).
-- `settings_reader` with `system(false)`: ignored. `settings` with `system(false)`:
-  used. The two ways to inject settings answer the same switch differently.
-- `pac_tuning`: ignored on macOS altogether (`let _ = (clock, tuning)` in
-  `Engine::new`), and on Windows it reaches only scripts given as text.
-- `pac_auto_logon`: does nothing outside Windows, for scripts run by Boa on Windows
-  either.
-- `PacScript::with_runtime` takes a whole `PacTuning`, of which `script_ttl` and
-  `failure_ttl` mean nothing there.
-- `login(Proxy)` keeps the credentials and **drops the header fields**:
-  `ConfiguredLogins::add` stores `(address, credentials)`. A proxy made with
-  `.with_header("Proxy-Authorization", ...)`, which `docs/proxy-discovery.md` describes
-  as the override for every built-in login, is accepted as the login of a discovered
-  proxy and never sent. An entry without credentials is kept as well and hides a later
-  one for the same address.
-
-
-Enforce: types. A builder that has `settings(Source)` with an enum (system, given,
-reader, none) cannot hold two. `login` could take `(ProxyAddress, Credentials)`. The
-connector could pass resolver, delay and pool on to `SystemNetwork`, whose place it
-is; otherwise `BlockingClient` could refuse the combination, for which `Connector`
-would have to say what it honours.
-
-Bench: PARTLY - `brokkr bench proxy-open --setting resolver,dns,delay --connector http,direct`: ms_per_round, whether HttpConnector passes on the client's resolver, DNS pool and attempt delay. The other knobs are API shape.
-
-## EDGE-009 - Nothing in the proxy configuration is validated, where the HTTP client validates everything
-
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
-
-`straumr_http::Config::validate` refuses a zero `connect_timeout` and names the
-setting. Here `with_timeout(ZERO)`, `pac_timeout(ZERO)` and zeros in `PacTuning` are
-taken, and every connection fails with `Timeout { step: Routes }`, a full limit or a
-deadline. `Resolver::routes(vec![])` fails at the first connection
-(`EmptyRouteList`), `Resolver::pac_url("htp:/typo")` at the first lookup
-(`PacFetchFailure::Location`), although `Resolver::explicit` returns a `Result` for
-its strings at once. A keepalive that the system does not take fails each dial, as a
-local failure, so no other route is tried.
-
-`ResolverBuilder::build()` cannot fail by design (a bad variable must fail its targets,
-not the program), and `invalid_environment_variables()` is the check for startup. But
-that asks about three variables only. It does not say that entries of `NO_PROXY` were
-skipped (a second method does), nor anything about the settings of the system, whose
-own skipped exceptions are only at `settings()?.bypass.skipped()`. There is no one call
-"tell me all that is wrong with this configuration", which is what a program would run
-at boot.
-
-Move: `try_build`/`validate` returning a list of typed problems: variables, skipped
-entries, unusable URL, zero limits, knobs without effect (EDGE-008), and optionally one
-settings read. Enforce: `NonZeroDuration` from straumr-time in the signatures, and a
-non-empty route list as a type.
-
-Bench: N/A
-
-## EDGE-010 - The proxy crate's effective configuration cannot be shown
-
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
-
-`Debug` of `ProxyConnector`, `Resolver`, `ProxyConfig`, `ResolverBuilder` (none) and
-`Bypass` print `(..)`, and there are no getters for the timeouts, backoff, TTLs,
-limits or policy. `straumr_http::Config` prints every tunable and hides only what can
-be a secret. So a support log can say what the client was set to and not what the
-connector under it was. `Origin` is available through `settings()`, which can start
-programs.
+`PacScript::with_runtime` in `pac/script.rs` takes a `PacTuning`. Its
+`script_ttl` and `failure_ttl` govern the resolver cache in `pac/script/cache.rs`.
+A standalone caller holds the script itself and gets load errors directly.
+Give standalone scripts only the DNS timeout, DNS cache lifetime and quarantine
+duration that they use.
 
 Bench: N/A
 
@@ -171,29 +110,6 @@ which `Network`'s rustdoc rules out for the resolver) would also spare the tests
 servers. In the same function every time limit of `Config` is turned off one by one; a
 limit that straumr-http adds would be on here. `Config::without_limits()` there would own
 that list.
-
-Bench: N/A
-
-## EDGE-012 - A failure to find the routes is reported by nobody
-
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
-
-`ProxyConnector::open` reports `ProxyRouteFailed` in the loop over the routes. If the
-**lookup** fails, it returns before that. So these reach the caller as an error and the
-observer not at all: a PAC script that cannot be fetched, throws, is quarantined; a
-malformed variable; unreadable system settings; the time running out while choosing a
-route. They are the failures an operator can do something about. Both failures after the
-route are missing too: the origin's TLS in `HttpConnector::transport`, and a forwarded
-407.
-
-Two variants of `ProxyRouteFailure` are therefore dead: `Lookup` (its own rustdoc
-says that "route attempts do not produce them today") and `OriginTls`, since
-`Error::OriginTls` is made only in `http.rs`, behind `open`. `route_failure` maps
-eleven errors to `Lookup` that never get there. Whoever reads the enum believes that
-lookups are covered.
-
-Move: an event `ProxyLookupFailed { cause }` from the one place that has the error,
-or report in `ProxyConnector::report`, which sees every outcome once already.
 
 Bench: N/A
 
@@ -247,25 +163,19 @@ Bench: N/A
 
 Bench: N/A
 
-## EDGE-018 - PAC and WPAD failures shed their numbers
+## EDGE-018 - Preserve terminal PAC and WPAD evidence in the public error chain
 
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
+In `crates/straumr-proxy/src/error.rs`, the unit variants of `PacFetchFailure`
+and `WpadFailure` cannot carry even a status. Change them together with
+`pac/script/cache/fetch.rs`, `pac/wpad.rs`, the cached causes and `Error::tls`.
+Keep the HTTP status, TLS, content coding or body cause, the file operation and
+I/O error, the lease helper failure and which domain file failed and why.
+Identify a terminal lease or guess by kind and ordinal without retaining URLs,
+paths or hostnames. Share non-copy causes across callers under rules 6 and 7
+of `reference/error-model.md`.
 
-`PacFailureCause` and everything in it is `Copy`, so nothing can be kept:
-
-- `PacFetchFailure::Refused`: `FetchFailure::Status` has the status and the `From`
-  drops it. A 403 from a captive portal and a 503 look the same. Rule 6 allows numbers.
-- `PacFetchFailure::Failed`: covers a TLS failure, a content coding, a broken body.
-  `docs/proxy-discovery.md` tells people to look for a "mismatched certificate" on
-  wildcard DNS, and the error does not say certificate. `Error::tls()` is `None`.
-- `FileUnreadable`: not found, or not permitted?
-- `WpadFailure::Lease`: `Err(_)` in `leases` drops program, exit code and I/O error,
-  which the same helper gives in full as `SettingsProgram` when it reads settings.
-  `Domain`: which of three files, and why.
-- For discovery, whether it was the lease or which guess that ended the search.
-
-`reference/error-model.md` rule 7 ("a cause survives until the caller has it") is what
-this breaks. Move: an `Arc`ed cause, as `Error::SystemRead` has.
+Keep absence distinct from failure. A guessed 404, 410 or 421 can lead to a
+parent candidate. A named 404 and a guessed 403 must still stop the search.
 
 Bench: N/A
 
@@ -309,90 +219,41 @@ the platform readers.
 
 Bench: N/A
 
-## EDGE-026 - The date functions of a script read the system's clock and time zone, past the ban on both
+## EDGE-027 - Give the resolver an explicit helper environment policy
 
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
-
-`prelude.js` uses `new Date()`, Boa takes `SystemTime::now` and `localtime_r`. So
-`timeRange`, `dateRange` and `weekdayRange` cannot be tested except with ranges that
-are always true, and that is what `functions()` does: `timeRange(0, 23)`,
-`weekdayRange('SUN', 'SAT')`. Whether `timeRange(9, 17)` ends at 17:59:59, wrap-around
-and `GMT`, which the head of `prelude.js` promises, no test here checks. The clippy ban
-on `SystemTime::now` does not see into Boa. If the offset cannot be found, Boa takes 0
-without a word, so a script with office hours goes by UTC. In a container without
-`TZ` or zone data it is UTC as well.
-
-`Ntlm::with_sources` shows how this crate injects wall time elsewhere. Boa's `Context`
-takes a clock and host hooks when it is built. Move: a wall clock in `Runtime` beside the
-monotonic one, passed to both. The variable `__clock` in the prelude is a hook for just that,
-and nothing uses it. The names with `__` are also global, so a script can overwrite them; that
-harms only itself.
+In `crates/straumr-proxy/src/resolver.rs`, a resolver can select a desktop
+at construction and then reach another session when `system/process.rs`
+starts a helper at refresh. Standalone `SystemSettings::read` samples afresh
+by design. Keep live inheritance available and allow a caller to pin the
+application environment for desktop helpers and WPAD lease queries. Define
+executable lookup without PATH, clear inheritance for a pinned environment
+and apply the existing locale overrides last. The discovery snapshot filters
+variables and can come from `ResolverBuilder::environment`. Never use those
+inputs to select executables or automatically retain every application secret.
 
 Bench: N/A
 
-## EDGE-027 - `SystemSettings::read` and the helpers read the environment again
+## EDGE-028 - Remove the unused test variant of SettingsHelper
 
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
-
-`build()` takes a snapshot; `SystemSettings::read` (public) reads `vars_os` anew; and
-`gsettings` and `nmcli` inherit the environment of the process **at the time they are
-started**, up to minutes later and again at each refresh. So one resolver can choose the
-desktop by one environment and ask it in another. The doc says that the helpers get the
-application's environment, not that it is the later one. For
-`ResolverBuilder::environment` that is a stated limitation, whose only way out is to
-replace the reader altogether. Move: the snapshot type of EDGE-002 with an "inherit" flag,
-passed to `Command`.
+In `crates/straumr-proxy/src/error.rs` delete `SettingsHelper::Test` and
+its Display arm together with the corresponding match arm in
+`system/process.rs`. Shell tests now supply the executable privately and
+desktop tests supply raw process outcomes through `posix::read_with`.
 
 Bench: N/A
 
-## EDGE-028 - The desktop readers cannot be tested between a real program and no reader
+## EDGE-031 - Bind PAC worker access to admission
 
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
+In `crates/straumr-proxy/src/work.rs` and `pac/script.rs`, make the turn
+claim carry the worker so evaluation cannot be called without admission.
+The private slot now acquires only by try_lock, but a caller skipping the
+turn could still take an idle slot and make an admitted call hit the
+contention invariant. Preserve the pool rule that neither a place nor the
+turn is held while waiting for the other, including cancellation after a
+job starts.
 
-`run` can only start what is on `PATH`. The tests get there with
-`SettingsHelper::Test(&'static str)`, a `#[cfg(test)]` variant inside a **public** enum.
-What `read` in `posix.rs` does with two active connections, a missing helper or an exit
-code is therefore untested: the parsers are, the sequence is not. A
-`trait Helpers { fn run(...) }` handed to `read` would do, and the variant could go.
-
-Bench: N/A
-
-## EDGE-030 - Two writers of one attempt, kept apart by a comment
-
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
-
-`Attempt` in `connector.rs` has `waiting: AtomicU8` and `step: Mutex<ConnectStep>`.
-`change`, `peer` and `network` load and then store. "Two threads never write at the same
-time: a `Network` is heard under the lock of its `Term`, and the attempt writes nothing
-itself during one". True today as far as I can follow: `lookup` and `dial` drop the term
-before going on. But it rests on every future caller of `start` doing the same, and
-`admit` writes the pair in two steps. The result decides whether traffic may go to the
-next route, direct included.
-
-Move: one `Mutex<Waiting { phase, step }>` with the transitions as methods, or
-`fetch_update`. The states exist twice as well: the `u8` constants `LOCAL`, `NETWORK`,
-`LATE`, `PARTIAL` with their odd order, and the enum `Phase`. `ProgressMark::get` maps
-discriminants back by hand and ends in `unreachable!`. Enforce: the enum inside the
-mutex makes the lost update impossible.
-
-Bench: PARTLY - `brokkr bench proxy-http --route connect --resolver fixed --reuse no`: us_per_later_request, what one mutex costs an open. The race itself does not show.
-
-## EDGE-031 - The PAC worker's lock is held across a blocking wait
-
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
-
-`PacScript::find_with_budget` holds the `std::sync::Mutex` of the worker while it waits
-in `answer` for up to the whole PAC timeout, and in `start` for the load. The comment
-says that the caller has the turn, so nobody waits. Both callers do take it, by
-convention: `find_on` drops nothing and `find_proxy` holds `_turn`. A third caller would
-block an executor thread. Enforce: let the turn guard **own** the worker (an
-`async_lock::Mutex<Worker>` whose guard is the claim), so there is no second lock.
-
-`resolve` in the same file keeps `NAMES` mutably borrowed while it waits for DNS and
-then calls the application's clock. It is a thread-local, so only a clock that itself runs a
-script on this thread could meet it.
-
-Bench: PARTLY - `brokkr bench proxy-pac --work evaluate --script small`: us_per_operation, what another way to lock the worker costs a question. One caller only, so no waiting for the lock.
+Bench: PARTLY - `brokkr bench proxy-pac --work evaluate --script small`
+measures the cost per evaluation for one caller, without contention.
 
 ## EDGE-032 - Whether an entry is in use is read from reference counts
 
@@ -404,19 +265,6 @@ whether to forget a refused login or a script. They are asked under the lock of 
 which is what makes it sound, and the comments say so. A `Weak`, or a clone kept for a
 debug field, would silently change what is evicted. Noted, not urgent: a test pins the
 logins.
-
-Bench: N/A
-
-## EDGE-034 - 1,024 refused logins are for ever
-
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
-
-The table never forgets a refusal, on purpose. An application that rotates credentials
-(a token as the proxy password, a login per tenant) fills it with refusals, and after
-that **new** logins fail with `LoginCapacity` until `clear_refusals()`, which also makes
-all the refused ones go out again. There is no event when it fills up, no count to
-look at, and no way to forget one login. A `clear_refusal(&Proxy)` and a counter would
-help.
 
 Bench: N/A
 
@@ -474,33 +322,6 @@ response came", the wrapper in the PAC fetch would go. That is a question to str
 
 Bench: N/A
 
-## EDGE-040 - Three searches for the same program
-
-*From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-Where `ssh` is, is decided by:
-
-- `ssh_program`: `/usr/bin/ssh` if executable, else the bare name;
-- `resolve_program`, only through `validate`: its own walk over `PATH`, `.exe` if the name
-  has no extension, the execute bits, `NotFound` if `PATH` is unset;
-- the system or the standard library when `connect` starts the bare name: `execvp`, which
-  has a built-in path where `PATH` is unset, or on Windows the directories of the child's
-  `PATH`, of the application and of the system.
-
-They have diverged (BUG-056). An unset `PATH` works with `connect` and fails with `validate`. The
-same wrong program is `InvalidConfig(Program, ProgramNotFound)` from one and `Error::Spawn`
-from the other, which the last case in `refused_settings_are_named_and_never_quoted` pins.
-A fourth copy is `find` in straumr-test-support, with the same bits and the same `.exe`
-rule. That one is forced: the crate is not published, so production cannot use it, and it
-must not use production code as its oracle. Nothing keeps it in step and nothing has to.
-
-Move: `command` resolves the program as `validate` does. Then `connect` is `validate` plus
-start, there is one rule, and a typo is the same error by both ways.
-Enforce: `SshCommand.program` as a newtype `ResolvedProgram(PathBuf)` that only
-`resolve_program` makes.
-
-Bench: N/A
-
 ## EDGE-051 - What becomes of a failed kill depends on the crate
 
 *From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
@@ -513,48 +334,6 @@ and can leave one behind. An operator hears of one of them.
 Move: one event `ProcessStopFailed { owner, kind }` for both.
 Enforce: nothing mechanical that is worth it. `Child::kill` in `disallowed_methods` for both
 crates would at least make each site give a reason.
-
-Bench: N/A
-
-## EDGE-053 - The SFTP client reaches for the environment and the working directory
-
-*From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-`std::env::var_os` in `isolated_environment`, `vars_os` in `validate`, `PATH` in
-`resolve_program`, `current_dir` in `local::Place::new`, and `std::path::absolute` for every
-path of the configuration. None can be given. straumr-proxy has solved this:
-`DesktopEnvironment::from_vars` and the resolver take a list of variables and fall back to
-the process. So here no unit test shows which variables pass, that `SSH_AUTH_SOCK` stays
-out for a key or a password, or what an empty `PATH` does (BUG-056).
-
-They are also read at different times. `connect` reads them at each connect, `validate`
-once. With `SshConfigFile::User` one connect passes on whatever the process has then.
-
-Move: `SshConfig::environment(vars)`, with the process's own as the default, read once when
-the command is made.
-Enforce: `std::env::{var_os, vars_os, current_dir}` in `disallowed_methods` for the crate.
-
-Bench: N/A
-
-## EDGE-056 - An `ssh` that is too old is found out by its symptoms
-
-*From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-- Before 8.5: `-o PermitRemoteOpen=none` is in the command line for no other reason than to
-  make such an `ssh` fail before it can ask on a terminal. A clever tripwire. What the
-  operator sees is `Error::Connect` with "Bad configuration option: permitremoteopen",
-  about an option that nobody set.
-- 8.5 and 8.6 with a configuration file: the same with `stdinnull`.
-- 8.5 and 8.6 without one: it works, and every refused key and every wrong password is
-  `Error::Connect`. So it is with a `%` in the program's path, a path that is too long, or a
-  script that does not `exec`. Nobody is told that classification is off. A caller that asks for
-  a new password on `Authentication` never does.
-
-Move: when the output holds the refusal of one of our own options, say `SshTooOld` with the
-version that is needed. For the rest an accessor or an event that says that the failures of
-this `ssh` have no category: `launch` knows it for the `%`, and for the others the reader
-knows it once an unmarked line has come where a marked one must be.
-Enforce: a test that feeds the reader the output of an old `ssh`.
 
 Bench: N/A
 
@@ -613,69 +392,14 @@ Enforce: both are single places already. A test like `tests/diagnostics.rs` for 
 
 Bench: N/A
 
-## EDGE-064 - The end of the connection is an error with an empty payload, made at thirteen places
+## EDGE-070 - Remaining SFTP diagnostics and lint coverage
 
 *From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
 
-`Error::Closed(Failure::default())` is what the transports return to say "over". The client
-matches `Error::Closed(_)`, throws the payload away and fills it from `known_failure`. Two
-sites in `pump` of the Tokio driver do fill in `io` first, for nobody. Whoever adds a detail
-at such a site will find that it never arrives.
-
-Move: `StepError { Deadline, Ended, Session(Error) }`, and the same for `pump` and
-`poll_close`. `end_with` then takes an enum that says whether the process is to be heard.
-Enforce: the type. A driver can no longer make an `Error::Closed`.
-
-Bench: N/A
-
-## EDGE-065 - `Expect` and the function that takes the answer apart are paired by hand
-
-*From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-Each row of `define_calls!` in `session.rs` names an `Expect` and an `extract_*`. If the two do
-not match, it compiles, and the reply of the server ends in `unreachable!("validated reply and
-ticket disagree")`, a panic in the caller's process, set off by the peer. All rows are right
-today. The eight `extract_*` functions are the same ten lines.
-
-Move: a trait on the result type with `const EXPECT` and `fn from_answer`, and the return
-type picks both. The two `Vec<u8>` (data and a single name) need a newtype.
-Enforce: that is the enforcement. The panics go.
-
-While there: each of these functions is documented as "Queue the ... operation". They make a
-`Call`. `Session::request` queues it.
-
-Bench: N/A
-
-## EDGE-069 - That at most one change waits is a convention
-
-*From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-- **At most one change waits.** `Changes::waiting` searches for "the one that waits" and says
-  that there is never another, since each call settles first. `ask`, `ask_step`, `write_part`
-  and `admit_close` each make an entry `Waiting` without a look. If a second one existed,
-  `die` would settle only the newer at the end of the session. The older would stay
-  `Waiting` and be told as `Unknown` for ever, also where its request was never sent. The rule is kept by every public operation calling `settle` as its
-  first line, which is a convention over some twenty functions.
-
-  Move: `settle` returns a token `Settled<'_>`, which `ask` takes by value. Enforce: the
-  token. Until then a `debug_assert` in `Changes::push`.
-
-Bench: N/A
-
-## EDGE-070 - Three moves that would settle most of the SFTP findings
-
-*From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-Three of these are worth doing as one change each:
-
-1. **`command` = resolve once, then render** (BUG-055, BUG-056, EDGE-040, EDGE-049, EDGE-050, SHR-024, EDGE-053, EDGE-067). One template
-   that has the program, the variables, the secret as `Secret`, and the names of its options,
-   made from an environment that is handed in. `connect` and `connect_validated` then differ
-   in who keeps it.
-2. **An end with a reason** (SHR-005, EDGE-060, EDGE-061, EDGE-062, EDGE-064). The transports say `Ended`, the client
-   makes the reason, and error and event come from the same value with the same number.
-3. **A `clippy.toml` for the crate**, as straumr-proxy has one, with `std::env`,
-   `File::open`, `thread::sleep`, `tokio::time::sleep` and `Instant::now`. The `workspace`
-   script already compares the family's list with that of a crate that has its own.
+- Check whether the session end reason and the event in EDGE-060 can report
+  the same values from the client.
+- Review `thread::sleep` and `Instant::now` for the crate's existing
+  `clippy.toml` alongside the bans on environment access, local file opens
+  and `tokio::time::sleep`.
 
 Bench: N/A

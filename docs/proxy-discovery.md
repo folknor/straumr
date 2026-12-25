@@ -47,11 +47,43 @@ To bypass environment and system discovery completely, construct a fixed
 resolver with `Resolver::explicit(&ProxyConfig)`, `Resolver::pac_url`,
 `Resolver::pac_script`, `Resolver::routes`, or `Resolver::direct`. Use
 `Resolver::builder()` to supply a custom environment (`environment`), disable
-system reads (`system(false)`), inject `SystemSettings` (`settings` or
-`settings_reader`), control settings caching (`refresh`, default 60 seconds;
+system reads (`settings(SettingsSource::Disabled)`), supply fixed settings or a reader, control settings caching (`refresh`, default 60 seconds;
 `settings_failure_ttl`, default 30 seconds, though a local shortage of readers or
 threads is tried again at once), change PAC fallback
 (`pac_failure`), or add default credentials (`login`).
+
+### Checking startup settings
+
+Each call to `ResolverBuilder::settings` replaces the previous source. Pass a
+`SystemSettings` value directly, or choose `SettingsSource::Desktop` (the default),
+`SettingsSource::Disabled` or `SettingsSource::reader(read)`. A reader receives
+the cutoff for the whole read and must honour it. Environment proxy variables
+still take precedence. Fixed settings skip the read cache and can still select PAC.
+
+Call `ProxyConnector::validate()` for a list of `ConfigIssue` values. It checks
+the resolver snapshot and connector timeout without running a reader. Use
+`validate_with_settings()` at startup to include a settings read through the
+shared cache. This can block and start desktop helpers. Both methods are also
+available on `Resolver`. Neither fetches a script, tests a socket or runs login
+or TLS callbacks. PAC locations are checked for URL syntax and supported schemes.
+Native engines decide which locations they can load.
+
+Review findings per setting. An ignored option or skipped exception may be
+intentional. An empty fixed route list fails every lookup. A zero timeout can
+leave no time for the operation, while a zero cache lifetime disables reuse.
+A live settings source may select a different script after refresh. Portable
+PAC tuning applies to script text only on Windows and to no resolver scripts
+on macOS. Windows auto-logon applies only to native discovery and downloads.
+
+`Debug` shows source selection, counts, timing and limits without reading
+settings or printing addresses, scripts or credentials. The HTTP client supplies
+its own socket options. A dynamic desktop origin is known only after a read.
+
+For failed opens, diagnostics report `ProxyLookupFailed` before a route can be
+tried and `ProxyRouteFailed` per failed attempt, including `LoginCapacity`.
+`ProxyOriginTlsFailed` distinguishes session setup from the handshake.
+`ProxyForward407` reports whether the transport took the whole request and
+whether the exchange rejected a login, even with `refusals_as_responses()`.
 
 ## Environment variables and `NO_PROXY`
 
@@ -136,7 +168,7 @@ application's environment (inheriting `PATH` and desktop session variables,
 with `LC_ALL=C.UTF-8` and `LANGUAGE` removed). `ResolverBuilder::environment`
 controls proxy variables and desktop selection (`XDG_CURRENT_DESKTOP`,
 `XDG_CONFIG_DIRS`, `XDG_CONFIG_HOME`, `HOME`), not helper process environments;
-use `ResolverBuilder::settings_reader` to replace helper reads.
+use `settings(SettingsSource::reader(read))` to replace helper reads.
 
 A missing helper or non-zero exit counts as nothing to read, with exceptions
 for missing NetworkManager profiles and for [WPAD](#wpad) lease discovery.
@@ -417,12 +449,12 @@ tunnel (`CONNECT` or SOCKS) and never speak TLS to the origin.
 `HttpConnector` (for `straumr-http`) defaults to `CONNECT` even for plain
 `http://`. Call `HttpConnector::new(proxies).forward_http()` to send
 absolute-form plain HTTP/1.1 requests (one request per connection). HTTPS
-origins, HTTP/2, address overrides, SOCKS proxies, connection-bound
-authentication (`Negotiate` / `NTLM`), and custom `CONNECT` headers
-(`Proxy::with_header`) still use tunnels. `Proxy::with_header` rejects framing,
-hop-by-hop, `Host`, and `Expect` fields; a single `Proxy-Authorization` header
-overrides built-in logins for both `CONNECT` and forwarding. Call
-`HttpConnector::refusals_as_responses()` to receive a forwarded `407` as an HTTP
+origins, plain HTTP with `ProtocolPolicy::Http2PriorKnowledgeOnHttp`, address
+overrides, SOCKS proxies, connection-bound authentication (`Negotiate` /
+`NTLM`), and custom `CONNECT` headers (`Proxy::with_header`) still use tunnels.
+`Proxy::with_header` rejects framing, hop-by-hop, `Host`, and `Expect` fields; a
+single `Proxy-Authorization` header overrides built-in logins for both `CONNECT`
+and forwarding. Call `HttpConnector::refusals_as_responses()` to receive a forwarded `407` as an HTTP
 response instead of an error (the login is still judged and `on_failure` is
 still called).
 
@@ -549,7 +581,10 @@ across routes and how `ConnectError` reports earlier failed routes.
 Credentials come from the proxy URL, GNOME HTTP auth settings, or
 `ResolverBuilder::login(Proxy)`. `ResolverBuilder::login` supplies defaults for
 routes without credentials; the first entry matching the exact scheme, host,
-and port wins, and discovered credentials always take precedence. Credentials
+and port wins, and discovered credentials always take precedence. An entry
+without credentials masks later defaults for that address. The method returns
+a `Result` and rejects all headers, including `Proxy-Authorization`. Attach
+headers to an explicit route instead. Credentials
 go to the proxy only-never into the tunnel or to the origin-and never appear in
 `Display`, `Debug`, or errors.
 
@@ -576,7 +611,7 @@ Supports RFC 7616 with `qop=auth` only, UTF-8 charset, and `SHA-256` /
   connections. If the renewed nonce is also called stale, the login is marked
   exhausted/refused unless an in-flight Digest request still succeeds.
 - Once a proxy has asked for Digest, later requests never fall back to Basic
-  until `clear_refusals()`.
+  until its entry is cleared.
 - If another request learns of Digest while a tunnel is about to send Basic,
   the tunnel switches to Digest. A forwarded request in that position (or
   meeting the first Digest challenge) fails with `ProxyAuthenticationRequired`
@@ -623,10 +658,18 @@ cross the network in the clear:
 ### Remembered refusals
 
 A refused password is remembered per `(ProxyAddress, Credentials)` across
-connector clones and is not sent again until `ProxyConnector::clear_refusals()`,
+connector clones and is not sent again until the entry is cleared,
 preventing retries from locking accounts. This works only as long as the
 connector lives, so [share one](#one-connector-for-the-program).
 
+- `ProxyConnector::refusal_count()` counts currently blocked logins, including
+  exhausted Digest renewals. `clear_refusal(&proxy)` removes just that blocked
+  address and credential pair and returns whether it did so. A spent renewal
+  that can still succeed stays pinned. Clearing also forgets that login's
+  Digest preference, so Basic may go out again.
+- `clear_refusals()` resets the entire table, including active gates, backoff
+  and Digest history. Both operations affect all clones. Attempts holding an
+  old entry keep it and cannot change its replacement.
 - `Error::AuthenticationRejected { remembered }` distinguishes a fresh refusal
   from the proxy (`false`) from a recalled one (`true`). Count fresh refusals
   in `ProxyConnector::on_failure`.

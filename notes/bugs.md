@@ -208,33 +208,39 @@ expects one event each, and none for a refused `Response::header`.
 
 Bench: N/A
 
-## BUG-042 - The clock of a `ShutdownHandle` depends on who calls first
+## BUG-072 - A request that was given up with its HEADERS still queued stays `MaybeSent` when nothing of it went out
 
-*From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
+*Met while reviewing; paths relative to `crates/straumr-http/src/`.*
 
-It is a `OnceLock` that
-falls back to `Instant::now`. `blocking::Server` sets it at construction.
-`web::blocking::Server` has its `config` as a public field and can only call
-`initialize_clock` in `serve`. A stop before that, which the handle is made for ("take this
-before serving"), records `Stop::Draining` with the system's instant, and `Registry::check`
-then compares that with the application's clock. If that one is behind, the drain ends
-that much later, and if it is ahead by more than the drain time, everybody is cut off at once. `set_drain` and
-`grace` are set late for the same reason, with `Admission::default()` as stand-in until then.
-Fix: `Stop::Requested` until the server serves, and an instant from its own clock when it
-starts to drain. Or a handle that exists only once the configuration is final.
+`Session::end` in `session.rs` records `Dispatch::NotSent` for a request that has not begun only if the whole output queue
+is empty. When a caller gives up an HTTP/2 request, or it runs out of time, while its HEADERS still wait behind other bytes,
+the span goes to `departed`, or nowhere if the upload was not read to its end. If the connection then fails before those
+bytes go out, nobody looks again: the end of the pump records `NotSent` for the active exchanges alone. The answer is safe,
+but whoever looks at the evidence after the failure is told not to retry although a retry was harmless. It takes a queue
+that does not drain, a request given up at that moment, a failure after it, and a caller that reads the evidence late; most
+callers have their error before the connection fails. From reading, not reproduced.
+
+Move: what ends a connection settles the departed spans and the given-up requests that had not begun, as it does the active
+ones. Enforce: a test beside those of `session.rs` that cancels behind a stuck write and then breaks it.
 
 Bench: N/A
 
-## BUG-054 - The refusal of a WebSocket request can be lost on its way
+## BUG-073 - The HTTP client closes TLS connections without `close_notify`
 
-*From `ws`; paths relative to `crates/straumr-ws/`.*
+*Met while reviewing; paths relative to `crates/straumr-http/src/`.*
 
-`opening::accept` writes the refusal and returns the error, and the driver drops the stream. If input is left unread, the
-system answers a close with a reset, and the client may lose the 431 or 403. For `HeadTooLarge` there is unread input
-almost by definition. straumr-server has half-close and a bounded linger for this (`linger_timeout`, `linger_bytes`).
-Here is no rule and no word on it. At least return the stream with the error, so that whoever owns the socket can end
-it well, or shut down and drain within the deadline. Enforced by: a test that sends 20 KiB and expects to read a 431.
-I have not run this, it follows from how TCP closes.
+The pump in `session.rs` closes its side of the transport (`poll_close`) only in `farewell`, which runs after a connection
+error that the engine has a `GOAWAY` or the like for. At every ordinary end (idle expiry, the idle limit and eviction, the
+pool dropped) and at other failures the transport is dropped, and dropping a `straumr-tls` stream sends nothing. So a peer
+of an `https` connection, HTTP/1.1 or HTTP/2, sees the TCP end with no `close_notify`, which RFC 8446 section 6.1 asks of each side
+before it closes its write side. It happens to every pooled TLS connection that idles out. No request is harmed, since all
+have their answers. A peer that insists on the alert sees a cut stream, which is what `docs/security.md` says straumr
+itself reports for an end without one. From reading, not run.
 
-Bench: NONE - needs a refused opening with unread input over TCP, which counts the clients that read the status; in ws-handshake every opening succeeds on one stream that stays open.
+No `GOAWAY` is wanted at these ends: the client takes no streams, and one without an error would say no more than the close.
 
+Move: at an end without a failure, close the transport with a bound on the time, as `farewell` does, without holding up
+whoever waits for the connection slot. Enforce: a test with a TLS peer that lets a pooled connection expire and asserts that
+it received `close_notify`.
+
+Bench: N/A

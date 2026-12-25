@@ -158,8 +158,8 @@ Bench: N/A
 - `UpgradeHeadScan` clamps what it is given to 24 bytes and 16 MiB.
 
 `straumr-http` refuses the same HTTP/2 values itself before it hands them over.
-`straumr-server` does not, so `Http2 { limits: Config::new().stream_window(1000) }`
-serves with 65,535 and no one is told, while the HTTP/1.1 limits beside it in the
+`straumr-server` does not, so `Http2::default().stream_window(1000)`
+serves with 65,535 (visible through `Http2::limits`), while the HTTP/1.1 limits beside it in the
 same configuration would have been refused.
 
 Move: `try_` setters for `Config` with `InvalidLimit`, the error that exists.
@@ -267,27 +267,6 @@ rest on order:
   yield them.
 
 Bench: N/A
-
-## HTTP-027 - What still grows in the HTTP/2 engine
-
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-The budgets are thorough, and `Paid` in `budget.rs` is the model of a rule that
-cannot be forgotten. Remaining:
-
-- `late_cap` only grows. It follows the most streams ever open at once, times two,
-  and never comes down, not in `shrink_idle_above` either. The entries are small
-  and the peer's stream limit and the caller bound it.
-- `recent_resets` is searched linearly for each late frame, `closing` as well. With
-  `max_concurrent_streams` in the thousands this is thousands of steps for a frame
-  that costs one unit of the control budget.
-- `max_header_list_size` without an upper bound: BUG-022.
-- With the adaptive window on, `stream_window` stops being a bound: every stream's
-  window grows to 16 MiB, whatever was configured. It is documented. There is no
-  setting for the ceiling (HTTP-010), so an operator with a memory budget can only turn
-  it off.
-
-Bench: PARTLY - `brokkr bench http-cancel --late 40 --lag 0,200 --requests 100000`: wall, for the search of recent_resets with up to 256 records; `brokkr bench http-body --protocol h2`: client_window_last, for the growth of the window. Missed: records and `closing` with thousands of streams, late_cap that never falls, and the memory of a grown window with a slow reader.
 
 ## HTTP-028 - Wiping exists for one protocol of two, and no driver can turn it on
 
@@ -481,7 +460,7 @@ find or set:
 | `[0; 512]` and `cap.min(512)` | `drive::drive` | first read of a head |
 | `Crowd::MOST`, `EMPTY` | `blocking.rs`, `chunks.rs` | 32 |
 | `DEEPEST` | inside `Failure::is_behind`, `outbox.rs` | 64 |
-| `pairs.len() >= 16`, `8192` | `multipart.rs` | parameters of a field, bytes per read |
+| `8192` | `multipart.rs` | bytes per read |
 
 Not all of these should be settings. They should be in one `web/limits.rs`, as the TLS
 engines have theirs.
@@ -492,56 +471,18 @@ public `Duration` fields of the config types and requires each name on the page.
 
 Bench: N/A
 
-## HTTP-070 - No configuration of the servers is validated
+## HTTP-070 - Give server setup errors a typed setting and reason
 
-*From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
-*No configuration is validated.*
+*From `server-core` and `server-web`, paths relative to `crates/straumr-server/src/`.*
 
-`straumr_http::Config` has `validate()` and names the
-setting at fault (`InvalidSetting`). The server has only two checks on
-`cancel_on_disconnect`, in four call sites: `validate_simple` from `serve`,
-from `serve_connection` and from `Stub::start_with_retention`, and a second rule
-written out in `serve_with_context`. Neither error has a type or an accessor, only a
-sentence. Everything else is accepted and fails on each connection:
-  - `write_timeout` zero: no reply can be sent, and each connection ends with a timeout
-    that is reported as if the client had been slow.
-  - `HeadTimeouts::head` zero, `handshake_timeout` zero, `body_timeout` zero: every
-    request, handshake or upload is refused, and the client gets the blame (408).
-  - `connection_timeout: Some(ZERO)`: the queue silently has no capacity
-    (`AdmissionQueue::new`) and every connection ends at once.
-
-  For some, zero has a documented meaning (`linger_timeout`, `max_pending`,
-  `max_connections`), which is a reason to have the others checked. `Server::bind(addr,
-  config)` has both in its hand and returns `io::Result`, but the refusal comes from `serve`,
-  after the port has been opened.
-  Fix: `Config::validate() -> Result<(), InvalidSetting>` for all three server kinds,
-  called by `bind`/`from_listener` and by each `serve`. Or use `NonZeroDuration`, which
-  the crate already has for three intervals, so that zero cannot be written. The second is
-  the enforcement.
-
-*From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
-*No configuration of the web servers is validated.*
-
-`blocking::Config` has `validate_simple`, `straumr_http::Config` has `validate`.
-`web::blocking::Server::serve` and `web::runtime::Server::run` check only that there is a
-listener. What a typo does instead:
-
-- `silence: Duration::ZERO`: every asynchronous reply breaks off after its head.
-- `write_timeout: Duration::ZERO`: every reply fails, reported as the client's timeout.
-- `App::max_workers(0)`: every synchronous route on Tokio, and on HTTP/2, is a 503 that
-  nobody reports (finding HTTP-102).
-- `heartbeat` over half of `silence`, and `session_output` under 16 KiB: changed without
-  a word. Both are documented, neither is visible at run time.
-- `Http2::limits`: three values that the caller can set are replaced in `Conn::new`. The
-  rustdoc says so. The type could: a server-side wrapper without those three.
-- An empty listener list on Tokio says "invalid listener range", the same as an
-  overflowing `Server::listener`. The blocking server says "the server needs at least one
-  listener".
-
-Direction: `Config::validate() -> Result<(), ConfigError>` called by both `serve`s, with
-`NonZeroDuration` for what may not be zero, as `heartbeat` and `poll_retry` have.
-
-Enforcement: by type for the zeros, by one table-driven test for the rest.
+A caller still has to parse the text of `InvalidInput` to distinguish a bad
+`Admission::accept_retry`, incompatible `cancel_on_disconnect` and keep-alive,
+a handler without cancellation context, a blocking app with `request_timeout`,
+an empty listener set and a listener number overflow. Give these refusals a
+public error payload with a setting accessor and matchable reasons. Preserve it
+through the listener, stub and single-stream setup paths, including
+`web/drive.rs`. Cover the public error lists in `lib.rs`, `failure.rs` and
+`straumr-family-tests/tests/errors.rs` and test recovery through the public APIs.
 
 Bench: N/A
 

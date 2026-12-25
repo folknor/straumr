@@ -11,7 +11,7 @@ repository.workspace = true
 straumr-diagnostics = { workspace = true, features = ["observer"] }
 straumr-http-core = { workspace = true, features = ["client"] }
 straumr-http = { workspace = true, features = ["high-level-client", "tokio"] }
-straumr-proxy = { workspace = true, features = ["http-connector", "tokio"] }
+straumr-proxy = { workspace = true, features = ["http-connector", "pac", "tokio"] }
 straumr-server = { workspace = true, features = ["tls", "tokio", "web"] }
 straumr-sftp = { workspace = true, features = ["tokio"] }
 straumr-test-support.workspace = true

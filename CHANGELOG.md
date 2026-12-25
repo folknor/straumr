@@ -6,6 +6,32 @@ breaking: raise the requirements on all straumr crates together.
 
 ## Unreleased
 
+- **straumr-sftp** now resolves the SSH program and snapshots the environment
+  when preparing a command. Missing programs give `InvalidConfig` even on a
+  direct connection. Bare names use only `PATH`. Use `SshConfig::environment`
+  and `base_directory` to supply settings. Inspect `Failure::login_marks` and
+  `rejected_option` for SSH diagnostics. **Breaking change** for sans-I/O
+  callers. Use `Session::take_reply(ticket)?` to propagate internal errors
+  before checking for an answer and its server status.
+
+- **straumr-server**: **Breaking change**: use the limit setters on `web::Http2::default()`
+  and `with_prior_knowledge` in place of struct literals. Inspect the effective engine
+  settings with `http2.limits(config.exchange.limits)`. The web servers expose
+  `Config::effective_heartbeat` and the blocking server exposes `effective_session_output`.
+  Listener setup now rejects zero `Admission::accept_retry`. Use a positive pause.
+  `blocking::Server` rejects disconnect monitoring with keep-alive before binding.
+  Check settings in advance with `blocking::Config::validate` or either web server's
+  `validate` method.
+
+- **straumr-server**: A blocking web server stopped before serving admits nobody.
+  A stop racing startup now measures the drain with the configured clock throughout.
+
+- **straumr-proxy** now takes one settings source. Replace `system(false)` with
+  `settings(SettingsSource::Disabled)` and `settings_reader(read)` with
+  `settings(SettingsSource::reader(read))`. `ResolverBuilder::login` returns a
+  `Result` and rejects headers. Inspect configuration with `validate()` or
+  `validate_with_settings()` and clear a single blocked login with `clear_refusal`.
+
 - **straumr-sftp**: Use `RemoteName::new` to check a file name from your application
   before passing it to `RemotePath::join`. Invalid names return `Error::InvalidPath`.
 
@@ -22,6 +48,17 @@ breaking: raise the requirements on all straumr crates together.
 - **straumr-tls**: **Breaking change**: replaced `AnyPublicKey::verify` with
   `signature_registry::verify` and `AnyPublicKey::signature_algorithm` with
   `signature_registry::resolve`. The key is their first argument, and they answer as before.
+- **straumr-tls**: **Breaking changes**: the keys have a module of their own. `AnyPublicKey`,
+  `AnyPrivateKey`, `Pkcs8ReadOptions`, `PssParams` and `PssRestriction` are in `keys` in place of
+  `x509`, and `Ps256Signer` and `Ps256Verifier` in `jose` in place of `rsa`. Reading a public key,
+  and `Ps256Verifier::new`, fail with `keys::PublicKeyError`, which converts into `x509::Error`,
+  and reading a private key with `keys::PrivateKeyError`. `x509::Error` has lost
+  `PasswordRequired` and `Decryption`. `CertSigner::try_from(&key)` replaces
+  `AnyPrivateKey::cert_signer`. `AnyPublicKey`, `AnyPrivateKey`, `PssParams`, `PssRestriction`
+  and `CurveId` are no longer `#[non_exhaustive]`, so a `match` can and should name every kind.
+  No key is judged differently.
+- **straumr-server**: **Breaking change**: the source of an `IdentityError` over a PKCS#8 key is a
+  `straumr_tls::keys::PrivateKeyError`. It was an `x509::Error` with the same causes.
 - **straumr-tls**: A peer's bad key share is always answered with `illegal_parameter`, and
   one that is empty with `decode_error`. In TLS 1.2 a point off the curve, and in both versions
   an X25519 key of the wrong length, was `decode_error`.
@@ -39,6 +76,19 @@ breaking: raise the requirements on all straumr crates together.
 - **straumr-server**: Over HTTP/2, uploads that wait for their place in an `App::sync_route` no
   longer use up the window of the connection, which stopped those that had places until they
   got a 408. Added `Connection::set_parked` to the engine in straumr-http-core.
+- **straumr-server**: `Request::json` and `Request::form` look at the `content-type`, answer
+  another one with 415 and leave the rest of the request usable. `json_blocking` and
+  `form_blocking` are for synchronous handlers. The error is `BodyError::UnsupportedType`.
+  **Breaking change**: `json` and `form` of `Body` and `BlockingBody`, which never looked, are now
+  `json_any_type` and `form_any_type`. Use those of `Request` unless a sender gets the type wrong.
+- **straumr-server**: `Part::text` and `Part::collect` read a small field of a multipart form
+  whole, with a cap of its own. **Breaking changes**: `Request::multipart(limits)` replaces
+  `Multipart::new(request, limits)` and answers another type than `multipart/form-data` with 415
+  in place of 400. `Multipart::next` gives a `Part`, with its name, file name and type,
+  in place of an `Event`. `Part::data` gives its pieces, and a part that is dropped is passed over.
+- **straumr-server** and **straumr-http-core**: A handler can return a bare `FinalStatus` or
+  `RefusalStatus`, also as the error of a `Result`. Both turn into a `Reply` and a `Response`.
+  `Reply` is below 128 bytes, so clippy accepts `Result<(), Reply>`.
 - **straumr-http**, **straumr-proxy** and **straumr-ws**: `Config::resolver`,
   `ClientLimits::dns` and `ClientLimits::attempt_delay` now also hold with an
   `HttpConnector`, which ignored them: for direct routes, for the name of the proxy, and
@@ -51,6 +101,14 @@ breaking: raise the requirements on all straumr crates together.
   `ConnectUntil`. `DialOptions::resolve` and `dial` replace `socket::resolve`,
   `socket::dial` and `DnsPool::resolve`. In straumr-proxy, `Lookup::options` is new and
   `Dial::options` replaces `Dial::keepalive`.
+- **straumr-http**: With `ProtocolPolicy::NegotiateHttp2OverTls` in `Config::protocol` a client
+  offers HTTP/2 to `https` servers and speaks HTTP/1.1 to `http` ones, so one client can talk
+  to both. An `HttpConnector` with `forward_http` can forward its plain `http` requests, as
+  those of a client for HTTP/1.1. **Breaking changes**: `Config::protocol` is a
+  `ProtocolPolicy`. In place of `Protocol::Http2`, which also spoke HTTP/2 to every `http`
+  server without asking, choose `NegotiateHttp2OverTls` or, to keep that,
+  `Http2PriorKnowledgeOnHttp`. `Protocol` only says what a connection speaks and has no
+  `Default`. `Target::protocol` is now `Target::preferred_protocol`.
 - **straumr-http**: A load of the configured roots that takes longer than the connect
   timeout is finished and kept. It began again with every request, and none succeeded.
 - **straumr-http**: Requests that wait for a place on an HTTP/2 connection get one in the
@@ -88,7 +146,16 @@ breaking: raise the requirements on all straumr crates together.
 - **straumr-ws**: **Breaking change**: `accept`, `accept_with`, `connect` and `connect_with` give up
   after 10 seconds (`OPENING_TIMEOUT`). They waited for a silent peer for ever. Use `accept_until`
   or `connect_until` for any other time. On the blocking driver those now take a `TlsStream` over
-  a `TimedSocket` too, and the 10 seconds cannot interrupt a bare `TcpStream`.
+  a `TimedSocket` too, and the 10 seconds of `connect` cannot interrupt a bare `TcpStream`.
+- **straumr-ws**: A refusal is less easily lost on its way to a client that is still sending. Behind a
+  refusal, such as the 431 for a head that is too large, `accept` and its kin in both drivers
+  now end the output and throw away what comes until the client closes, for a second and 1 MiB
+  at most. They dropped the stream, and the system could answer with a reset that takes the refusal along. The Tokio ones return
+  `Error::Request` also if the time runs out while the refusal is sent. That was a timeout.
+  **Breaking change**: `blocking::accept` and `accept_with` take only what `accept_until` takes,
+  a `TimedSocket` or a `TlsStream` over one. Put a `TcpStream` into `TimedSocket::new`. For any other
+  stream there are `Acceptor` and `WebSocket::from_upgraded`.
+- **straumr-time**: Added `TimedSocket::shutdown`.
 - **straumr-time**: Added `Operation` and `Bound`, with which a driver has a blocking call return for
   its own timers. A transport takes part with `Waits::until`, `nothing_by` and `no_room_by`.
   **Breaking changes**: `Waits::no_input` takes that `Until`, and `Exchanged::NotNow` has the error.

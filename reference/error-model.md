@@ -43,8 +43,8 @@ knows both. Most faults this model was made for were in such conversions.
    has the same code of the operating system, which says all that there was.
 8. **A stream says "go on" in one way**, see below.
 9. **An error type that can grow is `#[non_exhaustive]`, and every public one is `Send`
-   and `Sync`**, one with a parameter if that is. `Dispatch`, `HeadReadError` and
-   `VerifierError` are closed on purpose:
+   and `Sync`**, one with a parameter if that is. `Dispatch`, `HeadReadError`,
+   `VerifierError` and `PublicKeyError` are closed on purpose:
    whoever matches them has to deal with every case. So is `straumr_proxy::Step`, since
    a caller that passes over a step gets no further. Settings and other enums that are no errors are not
    bound by this.
@@ -236,7 +236,9 @@ neither published nor undone, or entries that were let go. The close of a file t
 dropped while open for writing has an entry too, since a server may store the last of the
 data only then. It goes once the server has accepted the close: nobody asked for an answer,
 and the ordinary case must neither push out other entries nor make `close` fail. A file
-that is still held when `close` makes up its account is not in it. The data of an upload has no
+that is still held when `close` makes up its account is not in it. Several
+closes can be in flight together. At shutdown the client applies all available
+answers, then checks each remaining ticket against the last byte handed over. The data of an upload has no
 entry, since its checkpoint is the account, and neither have the temporary files of an atomic
 one, which `interrupted_upload` tells of. What is said of an atomic upload that is still to
 be cleaned up is provisional, and a refused rename can still turn out to be unknown.

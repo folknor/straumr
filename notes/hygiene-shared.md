@@ -595,8 +595,8 @@ has an `#[allow]`, where `docs/lints.md` asks for `#[expect]`.
 *Direct uses of the system's clock in the scope.*
 
 `time::retry` (measures how long one
-call took, which is right), `tls::Acceptor::accept` (it has an
-`accept_with_clock` beside it), and `ShutdownHandle::now` for as long as no clock is set, see BUG-042.
+call took, which is right) and `tls::Acceptor::accept` (it has an
+`accept_with_clock` beside it).
 Outside the scope but on the same connections: `web/sync.rs`, `Poller::pause`,
 `Exec::pace`. The lint above would list them.
 
@@ -969,74 +969,6 @@ whoever has a bundle of roots has to write the same split again. An iterator ove
 in `der/pem.rs`, for both.
 
 Bench: PARTLY - `brokkr bench roots-load --source pem,directory` (wall) has the splitter of `roots.rs`, so it shows what one shared iterator costs. Misses `Identity::from_pem` and the PEM forms of keys; key-load takes DER.
-
-## SHR-031 - Defaults are copied into prose with nothing that compares them
-
-*From `ws`; paths relative to `crates/straumr-ws/`.*
-*`docs/timeouts-and-errors.md` names a method that does not exist.*
-
-The table for straumr-ws has `Dialer::with_keepalive`. The method is `Dialer::with_tcp_keepalive`, and has
-to be, since `Keepalive` is something else here. The row for `ProxyConnector::with_keepalive` is right,
-which may be where it came from. Enforced by: compiling the names. The README of the crate is already a
-doctest through `include_str!`. A `rust` block in the page with one call of each setting it lists, included
-by a doc item in `straumr-family-tests`, would fail on a renamed method.
-
-*From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
-
-`docs/timeouts-and-errors.md`
-(about twenty server values), `docs/security.md` (six of `Admission`), and `README.md`
-(256 and 16). All that I compared are right today. Fact, of the same kind and found on the way: the same
-table names `Dialer::with_keepalive`, and the method is `Dialer::with_tcp_keepalive`
-(`crates/straumr-ws/src/dial.rs`).
-Enforce: a unit test that reads the table and compares it with `Default`, or a `script_check`
-that at least checks that every `Type::name` in the first column exists. The second would
-have caught the wrong name.
-
-*From `http-client`; paths relative to `crates/straumr-http/src/`.*
-*Documentation restates defaults that no test compares.*
-
-`docs/timeouts-and-errors.md` repeats nine defaults of this crate, `docs/security.md` five and the README
-one. The rustdoc of `socket::dial` says "or 250 ms pass" where the code says `DEFAULT_ATTEMPT_DELAY`, and
-that of `DnsPool` says "16 permits". `LimitKind::ResponseLine` says "8 KiB each" of a default that belongs to
-`straumr_http_core::Limits`. All agree today.
-
-This copy is forced: a guide has to say numbers. What is missing is something that keeps the two in step.
-
-Enforce: a unit test that reads the table of the guide and compares, or the asserting doctest of HTTP-044 with the
-guide linking to it. For rustdoc, name the constant.
-
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
-*Defaults and limits are copied into prose in four places.*
-
-`tuning.rs` owns the numbers. They are repeated in rustdoc ("9 seconds by default",
-"3 seconds by default", "one minute", "30 seconds", "60 seconds", "more than 1 MiB"
-at `SettingsFileFailure::TooLong`), in `docs/proxy-discovery.md` (20,000,000 loops,
-recursion 400, 32 lookups, 1 MiB three times, 1,024, 64, 300 s, 4 addresses, 2/4/8 s),
-in `docs/timeouts-and-errors.md` and in the README. "9 s" is moreover derived
-(`DEFAULT_CONNECT_TIMEOUT` minus `CONNECT_MARGIN`), so a change in **straumr-http**
-makes three texts here wrong. All agree today as far as I compared them.
-
-Enforce: this is checkable. A script in `scripts/` that reads the constants and looks
-for them in the docs' tables, or a test in this crate that includes
-`docs/timeouts-and-errors.md` and asserts the rows. Else drop the numbers from
-rustdoc and link to the table.
-
-*From `foundations`; paths relative to `crates/`.*
-
-- `docs/timeouts-and-errors.md`, table of straumr-ws: `Dialer::with_keepalive`
-  does not exist. It is `Dialer::with_tcp_keepalive`.
-
-*From `foundations`; paths relative to `crates/`.*
-
-- Its tables leave out settings that exist: `Admission::accept_retry` (25 ms,
-  mentioned above the table without its default), `Admission::accept_poll_interval`
-  (5 ms), `blocking::Config::disconnect_poll_interval` (5 ms), `worker_idle_timeout`
-  of both web servers (10 s), and `ResolverBuilder::refresh` (60 s) of the proxy.
-  "Every timeout below" is then true and not the answer to "what can I tune".
-- The same file says which crates honour `Duration::MAX`: time, http, server, ws and
-  proxy. straumr-tls does too (`Readiness::wait_timeout`).
-
-Bench: N/A
 
 ## SHR-032 - Names in `straumr-time` that collide, and hidden API that nothing compares
 

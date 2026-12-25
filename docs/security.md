@@ -116,8 +116,9 @@ limits.
   printed in errors or `Debug`.
 - **SFTP (`straumr-sftp`):** `SshConfig` runs `ssh` isolated by default (no SSH
   config file, unknown host keys refused, and `SSH_ASKPASS_REQUIRE=force` so
-  `ssh` never prompts the terminal). Of this program's environment it then gets
-  only the variables in `ISOLATED_ENVIRONMENT`, `SSH_AUTH_SOCK` with
+  `ssh` never prompts the terminal). `SshConfig::environment` replaces the
+  process environment for program lookup and inheritance. Trust its `PATH`
+  as well as the executable. In isolated mode `ssh` inherits only the variables\n  in `ISOLATED_ENVIRONMENT`, `SSH_AUTH_SOCK` with
   `Auth::Default`, and those that `SshConfig::inherit_env` names. Name only
   variables you trust: some make `ssh` load code or run programs. `Secret`
   wipes its allocation with volatile writes on drop. `RemoteName::as_local`
@@ -143,15 +144,16 @@ The web listeners in `straumr-server` enable HTTP/2 by default. Set
 - **A stream of your own** in `web::runtime::serve_connection` is treated as
   cleartext too, unless `ContextInfo::tls` has the `Info` of its TLS handshake.
   Then the protocol negotiated there applies.
-- **The pooled client** (`straumr-http`) speaks HTTP/1.1 unless
-  `Config::protocol` is `Protocol::Http2`. It then offers `h2` and `http/1.1`
-  by ALPN over TLS, and speaks HTTP/2 without negotiation over cleartext.
+- **The pooled client** (`straumr-http`) speaks HTTP/1.1 by default. With
+  `ProtocolPolicy::NegotiateHttp2OverTls` it offers `h2` and `http/1.1` by ALPN over
+  TLS, and still speaks HTTP/1.1 over cleartext. Only
+  `ProtocolPolicy::Http2PriorKnowledgeOnHttp` also has it speak HTTP/2 without
+  negotiation over cleartext, to every `http` server that it gets to.
 
 The limits below keep a peer from using up memory or processing time. The web
-server takes them from `Http2::limits`, whose defaults are given here, except
-that it sets `max_output`, `auto_release`, `connect_protocol` and
-`request_limits` itself. The
-client has settings for some of them in `ClientLimits`, and uses the same
+server takes them from the setters on `Http2`. To see the effective settings,
+call `http2.limits(config.exchange.limits)`. The server sets `max_output`,
+`auto_release`, `connect_protocol` and `request_limits` itself. The client has settings for some of them in `ClientLimits`, and uses the same
 defaults for the others.
 
 - **Request heads:** the web server holds a request to the same limits over both
@@ -349,7 +351,9 @@ Third-party Rust dependencies (such as `rustix`, `socket2`, `tokio`,
   `SshConfig::askpass` program (or use key/agent authentication) if exposing
   the secret in `ssh`'s environment is unacceptable. Also treat `Error::HostKey`
   and `Error::Authentication` (classified from `ssh` stderr) as diagnostic
-  labels, not security decisions.
+  labels, not security decisions. A rejected option on shared stderr can
+  come from another process or the server. `Failure::rejected_option` gives
+  a version requirement to check, never a verdict on the installed client.
 - **PAC scripts and WPAD (`straumr-proxy`):** on Windows and macOS, system PAC
   scripts are evaluated by WinHTTP and CFNetwork, on macOS also every script given
   as text. Elsewhere, and for a text on Windows, enabling the `pac`

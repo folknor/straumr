@@ -11,7 +11,8 @@ In `straumr-time`, `straumr-http`, `straumr-server`, `straumr-ws`, and
 a timer. Any smaller duration is finite: deadlines past the end of the clock
 clamp to the clock's last representable instant, and drivers wait at most
 `straumr_time::MAX_WAIT` (one day) at a time so distant deadlines never overflow
-a timer.
+a timer. In `straumr-tls`, `Readiness::wait_timeout(Duration::MAX)` waits
+indefinitely for the signer.
 
 There are two exceptions to keep in mind:
 
@@ -63,14 +64,22 @@ and clone that same Arc for `Config::clock` and the cutoff.
 
 ### `straumr-server`
 
-Every timeout below accepts `Duration::MAX` to disable it.
+Every timeout in the first table accepts `Duration::MAX` to disable it.
+A zero budget expires immediately when the operation needs it. For example,
+a zero body budget still lets a request through if it has no body.
+
+Check listener settings with `blocking::Config::validate()`,
+`web::blocking::Server::validate()` or `web::runtime::Server::validate(count)`.
+The last takes the number of listeners. The servers also check automatically.
+`blocking::Server` checks before binding. Its `cancel_on_disconnect` needs
+`exchange.keep_alive` off and a handler passed to `serve_with_context`.
+Listener setup errors for these settings have kind `InvalidInput`.
 
 | Setting | Default | What it counts |
 | --- | --- | --- |
 | `TransportConfig::connection_timeout` | `None` | Whole connection lifetime from acceptance through queueing, TLS handshake, every exchange, and upgrades. The web servers and `web::serve_connection` drop an async handler that still waits then. Synchronous code cannot be interrupted. |
 | `TransportConfig::write_timeout` | 10 s | Whole final response on `blocking::Server` and `stub`; on `web` servers, the response head and again each block of `straumr_server::BLOCK` bytes (16 KiB). On HTTP/2, each such block that the connection sends, and each one of a reply for as long as only its own window holds it up (it is then reset with `CANCEL`). |
 | `TransportConfig::linger_timeout` | 1 s | Time to drain suspected unread client bytes during closing. `Duration::ZERO` disables discarding. On HTTP/2 also the time a client has to answer the `PING` that asks if it has read everything, see [below](#the-end-of-an-http2-connection). |
-| `TransportConfig::read_slice` | 100 ms | Interval between cancellation checks on interruptible blocking reads (capped at one day). |
 | `TransportConfig::tcp` (`keepalive`, `user_timeout_floor`) | `None` (`TransportConfig::default`) / 60 s, 90 s (`web::Config::default`, both web servers) | OS TCP keepalive idle time and Linux/Android `TCP_USER_TIMEOUT` floor. `None` or `Duration::MAX` keeps the OS default. |
 | `HeadTimeouts::head` | 10 s (`ExchangeConfig::default`) / 30 s (`ExchangeConfig::streaming`, used by `web::Config`) | Time to receive a complete request head once the connection has its slot and any handshake is done. On HTTP/2, the time to the first request, and for each field block that comes in parts, until the server takes no more requests. A block that is late ends the connection, but not the requests that are open on it: see [below](#the-end-of-an-http2-connection). |
 | `HeadTimeouts::idle` | `None` / `Some(60 s)` (`streaming`) | Separate wait for the first byte between keep-alive requests. When `None`, `head` covers that wait too. On HTTP/2 it runs while the connection is [idle](#the-end-of-an-http2-connection) and no field block is on its way, and only a request starts it again: a `PING` does not. |
@@ -85,15 +94,28 @@ Every timeout below accepts `Duration::MAX` to disable it.
 | `web::Config::silence` | 60 s | Per-read silence limit for async response body sources (including filters). |
 | `web::Config::heartbeat` | 15 s | Interval for automatic SSE heartbeats on quiet async event streams (shortened to half of `silence` if smaller; `Duration::MAX` disables heartbeats). |
 | `web::Config::idle_buffer_timeout` | 1 s | Time to retain connection buffers while idle between keep-alive requests before shrinking them. |
+| `web::blocking::Server::worker_idle_timeout` | 10 s | How long to keep an idle worker available for reuse. |
+| `web::runtime::Server::worker_idle_timeout` | 10 s | How long to keep an idle worker for synchronous work. |
+
+These intervals control how often the server checks or retries something.
+`Duration::MAX` does not turn off the checks.
+
+| Interval | Default | What it controls |
+| --- | --- | --- |
+| `TransportConfig::read_slice` | 100 ms | Interval between cancellation checks on interruptible blocking reads (capped at one day). |
+| `Admission::accept_retry` | 25 ms | Positive pause before retrying a failed accept. Zero is rejected. |
+| `blocking::Config::disconnect_poll_interval` | 5 ms | How often a waiting handler checks for a disconnect when monitoring is enabled. |
+| `web::blocking::Server::poll_retry` | 25 ms | Delay before retrying a failed poll or deferred dispatch, or checking a connection the poller cannot watch. |
 
 ### `straumr-ws`
 
 | Setting | Default | What it counts |
 | --- | --- | --- |
-| `Dialer::with_timeout` (`dial` feature) | 30 s | Opening handshake from DNS lookup through proxy, TLS, and verified `101` response. (A connector such as `ProxyConnector` may enforce a shorter limit.) |
-| `accept`, `accept_with`, `connect`, `connect_with` | 10 s (`OPENING_TIMEOUT`) | The whole opening handshake on a stream of your own. On the blocking driver it cannot interrupt every stream, such as a bare `TcpStream`: see below. `accept_until` and `connect_until` take any other time. |
-| `Dialer::with_tcp_keepalive` (`dial` feature) | `Some(60 s)` | OS TCP keepalive idle time on dialled sockets. |
-| `Dialer::with_attempt_delay` (`dial` feature) | 250 ms | As `limits.attempt_delay` of `straumr-http`. |
+| `Dialer::with_timeout` (`straumr-ws/dial` feature) | 30 s | Opening handshake from DNS lookup through proxy, TLS, and verified `101` response. (A connector such as `ProxyConnector` may enforce a shorter limit.) |
+| `accept`, `accept_with`, `connect`, `connect_with` | 10 s (`OPENING_TIMEOUT`) | The whole opening handshake on a stream of your own. `accept_until` and `connect_until` take any other time. The blocking `connect` and `connect_with` cannot interrupt every stream, such as a bare `TcpStream`: see below. The blocking `accept` functions take only a `TimedSocket`, or a blocking `TlsStream` over one. |
+| The end of a refused opening, after any `accept` | 1 s, not adjustable | Once the refusal is out, the server ends its output and throws away what still comes until the client closes too: 1 MiB at most, as the socket has it on the blocking driver, and as the stream you gave does on Tokio. Without that a reset could take the refusal along, as it still can for a client that goes on past these limits. It counts towards the time for the opening. The call returns `Error::Request` when it is over, also if either time ran out. |
+| `Dialer::with_tcp_keepalive` (`straumr-ws/dial` feature) | `Some(60 s)` | OS TCP keepalive idle time on dialled sockets. |
+| `Dialer::with_attempt_delay` (`straumr-ws/dial` feature) | 250 ms | As `limits.attempt_delay` of `straumr-http`. |
 | `Keepalive::with_ping_interval` | off | Silence without any incoming byte before queueing a Ping. Never zero, by its type. |
 | `Keepalive::with_idle_timeout` | off | Silence without any incoming byte before failing with `WsError::IdleTimeout` (queues Close 1001). |
 | `Keepalive::with_close_timeout` | 5 s (`Keepalive::DEFAULT_CLOSE_TIMEOUT`) | Wait for the closing handshake, final writes, or shutdown after either side starts closing or a failure occurs (`WsError::CloseTimeout`). |
@@ -119,7 +141,7 @@ The WebSocket `Limits` setters use bytes. Pass the result to `with_limits` on
 
 `Dialer::with_timeout` covers only the opening handshake. On the blocking driver
 `accept_until` and `connect_until` take an `Instant`, and a `TimedSocket` or a blocking
-`TlsStream` over one. After opening:
+`TlsStream` over one, as `accept` and `accept_with` do. After opening:
 
 - `set_keepalive` replaces the `Keepalive` of an open connection, in both drivers. On
   Tokio both halves have it after `split`, and a receive that waits goes by the new one at
@@ -146,8 +168,9 @@ The WebSocket `Limits` setters use bytes. Pass the result to `with_limits` on
 | `ProxyConnector::with_login_backoff` | 64 s | Maximum wait after password attempts that received no clear verdict. |
 | `ProxyConnector::with_keepalive` | `Some(60 s)` | OS TCP keepalive idle time (overridden by `straumr-http`'s `tcp_keepalive` when used through `HttpConnector`). |
 | `ResolverBuilder::lookup_timeout` | 3 s | Time allowed for system proxy settings reads and PAC lookups, including script fetching and evaluation. |
+| `ResolverBuilder::refresh` | 60 s | How long to cache a successful read of system proxy settings. |
 | `ResolverBuilder::settings_failure_ttl` | 30 s | How long a failed system-settings read is cached. A read that failed for want of a reader or a thread is tried again at once. |
-| `PacTuning` (`pac` feature) | `dns_timeout` 2 s, `dns_ttl` 30 s, `quarantine` 30 s, `script_ttl` 300 s, `failure_ttl` 30 s | Timeouts and cache lifetimes for the portable PAC engine; any field may be `Duration::MAX`. |
+| `PacTuning` (`straumr-proxy/pac` feature) | `dns_timeout` 2 s, `dns_ttl` 30 s, `quarantine` 30 s, `script_ttl` 300 s, `failure_ttl` 30 s | Timeouts and cache lifetimes for the portable PAC engine; any field may be `Duration::MAX`. |
 
 ### `straumr-sftp`
 
@@ -474,8 +497,8 @@ that retrying is safe.
   same two places, with its path. It can mean that data was not stored.
 - **`straumr-proxy`:** `ProxyConnector` fails over to the next route only when a
   proxy never sent a byte (unreachable, dial failure, or silent before
-  answering). Refused credentials are remembered until `clear_refusals()` so
-  retries do not lock accounts.
+  answering). Refused credentials stay blocked until `clear_refusal(&proxy)`
+  or `clear_refusals()` so retries do not lock accounts.
 
 ## Connecting `straumr-diagnostics` and server events
 

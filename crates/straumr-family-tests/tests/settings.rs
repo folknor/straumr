@@ -1,0 +1,695 @@
+//! Hold the guide to the settings visible to a caller. The HTTP client's own
+//! test covers its longer, two-column table and the rustdoc of those fields.
+//! For private defaults we check the source of the initializer and its inputs.
+//! That checks the binding, not what happens on the wire.
+use std::time::Duration;
+
+const GUIDE: &str = include_str!("../../../docs/timeouts-and-errors.md");
+const SECURITY: &str = include_str!("../../../docs/security.md");
+const TIMEOUTS: &str = "| Setting | Default | What it counts |";
+
+type Row = (&'static str, String);
+
+fn tables(name: &str, expected: &[(&str, &[Row])]) {
+    let heading = format!("### `straumr-{name}`");
+    assert_eq!(
+        GUIDE.lines().filter(|line| *line == heading).count(),
+        1,
+        "{heading}"
+    );
+    let mut lines = GUIDE
+        .lines()
+        .skip_while(|line| *line != heading)
+        .skip(1)
+        .take_while(|line| !line.starts_with("##"));
+
+    for &(header, rows) in expected {
+        assert_eq!(
+            lines.find(|line| line.starts_with('|')),
+            Some(header),
+            "{heading}"
+        );
+        assert!(matches!(
+            lines.next(),
+            Some("| --- | --- | --- |" | "|---|---:|---|")
+        ));
+        for &(setting, ref value) in rows {
+            let line = lines
+                .next()
+                .unwrap_or_else(|| panic!("{heading} missing {setting}"));
+            let cells: Vec<_> = line.split('|').map(str::trim).collect();
+            let ["", actual, default, description, ""] = cells[..] else {
+                panic!("{heading} malformed row {line}");
+            };
+            assert!(!description.is_empty(), "{line}");
+            assert_eq!(actual, setting, "{heading} {line}");
+            assert_eq!(default, value, "{heading} {setting}");
+        }
+        assert!(
+            lines.next().is_none_or(str::is_empty),
+            "{heading} extra row after {header}"
+        );
+    }
+    assert!(
+        !lines.any(|line| line.starts_with('|')),
+        "{heading} unexpected table"
+    );
+}
+
+fn time(d: Duration) -> String {
+    assert_eq!(d.subsec_nanos() % 1_000_000, 0, "{d:?}");
+    if d.subsec_nanos() == 0 {
+        format!("{} s", d.as_secs())
+    } else {
+        format!("{} ms", d.as_millis())
+    }
+}
+
+fn optional(d: Option<Duration>) -> String {
+    d.map_or_else(|| "`None`".into(), |d| format!("`Some({})`", time(d)))
+}
+
+fn bytes(n: impl TryInto<u64>) -> String {
+    let Ok(n) = n.try_into() else {
+        panic!("byte count must fit in u64")
+    };
+    if n.is_multiple_of(1 << 20) {
+        format!("{} MiB", n >> 20)
+    } else if n.is_multiple_of(1024) {
+        format!("{} KiB", n >> 10)
+    } else {
+        format!("{n} B")
+    }
+}
+
+fn contains_once(text: &str, claim: &str) {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(flat.matches(claim).count(), 1, "expected once: {claim}");
+}
+
+// Bind the printed name to the same tokens Rust resolves.
+macro_rules! method {
+    ($path:path) => {{
+        let _ = $path;
+        concat!("`", stringify!($path), "`")
+    }};
+}
+
+#[test]
+fn guide_http() {
+    let c = straumr_http::Config::default();
+    macro_rules! field {
+        ($field:ident) => {
+            (concat!("`", stringify!($field), "`"), time(c.$field))
+        };
+    }
+    tables(
+        "http",
+        &[(
+            TIMEOUTS,
+            &[
+                field!(connect_timeout),
+                field!(head_timeout),
+                field!(idle_timeout),
+                field!(total_timeout),
+                field!(continue_timeout),
+                (
+                    "`ping_interval` / `ping_timeout`",
+                    format!(
+                        "{} / {}",
+                        time(c.ping_interval.unwrap().get()),
+                        time(c.ping_timeout)
+                    ),
+                ),
+                (
+                    "`idle_pool` (`IdlePool::timeout`)",
+                    time(c.idle_pool.unwrap().timeout.get()),
+                ),
+                ("`tcp_keepalive`", optional(c.tcp_keepalive)),
+                ("`limits.attempt_delay`", time(c.limits.attempt_delay)),
+            ],
+        )],
+    );
+    let limits = c.limits;
+    let buffered = bytes(limits.buffered_body.0);
+    contains_once(
+        include_str!("../../straumr-http/README.md"),
+        &format!("`ClientLimits::buffered_body` (default {buffered})"),
+    );
+    for claim in [
+        format!("`ClientLimits::buffered_body` ({buffered} default)"),
+        format!(
+            "may take {} on the client (`ClientLimits::h2_response_header_list_size`)",
+            bytes(limits.h2_response_header_list_size)
+        ),
+        format!(
+            "`ClientLimits::h2_streams` ({} by default)",
+            limits.h2_streams
+        ),
+        // The security overview rounds to KiB. The client table gives exact bytes.
+        format!(
+            "The client starts with {} KiB and {} (`ClientLimits::h2_stream_window` and `h2_connection_window`)",
+            (u64::from(limits.h2_stream_window) + 512) / 1024,
+            bytes(limits.h2_connection_window)
+        ),
+        format!(
+            "Across {} live HTTP/2 connections (the default client limit)",
+            limits.connections
+        ),
+    ] {
+        contains_once(SECURITY, &claim);
+    }
+    let lines = straumr_http_core::Limits::default();
+    assert_eq!(lines.max_start_line(), lines.max_field_line());
+    contains_once(
+        include_str!("../../straumr-http/src/error.rs"),
+        &format!(
+            "response, {} each. Not a setting.",
+            bytes(lines.max_start_line())
+        ),
+    );
+    let dns = include_str!("../../straumr-http/src/socket/tuning.rs");
+    contains_once(dns, "const DEFAULT_LOOKUPS: usize = 16;");
+    contains_once(dns, "standalone socket lookups share 16 permits.");
+    // The socket delay now lives on DialOptions, not in dial's prose.
+    let dial = straumr_http::socket::DialOptions::default();
+    let options = include_str!("../../straumr-http/src/socket/options.rs");
+    contains_once(options, "Default: the 16 that are shared.");
+    contains_once(
+        options,
+        &format!("Default: {}. pub attempt_delay:", time(dial.attempt_delay)),
+    );
+}
+
+#[test]
+fn guide_sftp() {
+    let options = straumr_sftp::SessionOptions::default();
+    macro_rules! field {
+        ($field:ident) => {
+            (
+                concat!("`", stringify!($field), "`"),
+                time(options.$field.get()),
+            )
+        };
+    }
+    tables(
+        "sftp",
+        &[(
+            TIMEOUTS,
+            &[
+                field!(connect_timeout),
+                field!(idle_timeout),
+                field!(shutdown_timeout),
+                field!(last_words_timeout),
+            ],
+        )],
+    );
+}
+
+#[test]
+fn guide_server() {
+    use straumr_server::{Admission, ExchangeConfig, TransportConfig, blocking, web};
+    let t = TransportConfig::default();
+    let a = Admission::default();
+    let b = blocking::Config::default();
+    let w = web::Config::default();
+    let sync = web::blocking::Server::new(web::App::default());
+    let runtime = web::runtime::Server::new(web::App::default());
+    let normal: straumr_server::HeadTimeouts = ExchangeConfig::default().head_timeouts;
+    let streaming = ExchangeConfig::streaming().head_timeouts;
+    assert_eq!(t.tcp.keepalive, None);
+    assert_eq!(t.tcp.user_timeout_floor, None);
+    let tcp = w.transport.tcp;
+    for config in [&w, &sync.config, &runtime.config] {
+        assert_eq!(config.transport.tcp.keepalive, tcp.keepalive);
+        assert_eq!(
+            config.transport.tcp.user_timeout_floor,
+            tcp.user_timeout_floor
+        );
+        assert_eq!(config.exchange.head_timeouts.head, streaming.head);
+        assert_eq!(config.exchange.head_timeouts.idle, streaming.idle);
+    }
+    macro_rules! field {
+        ($owner:path, $config:ident, $field:ident $(.$get:ident())?) => {{
+            let config: &$owner = &$config;
+            (concat!("`", stringify!($owner),"::",stringify!($field),"`"), time(config.$field$(.$get())?))
+        }};
+    }
+    let _: fn(usize, usize, Duration) -> web::Concurrency = web::Concurrency::with_queue;
+    tables(
+        "server",
+        &[
+            (
+                TIMEOUTS,
+                &[
+                    (
+                        "`TransportConfig::connection_timeout`",
+                        optional(t.connection_timeout),
+                    ),
+                    field!(TransportConfig, t, write_timeout),
+                    field!(TransportConfig, t, linger_timeout),
+                    (
+                        "`TransportConfig::tcp` (`keepalive`, `user_timeout_floor`)",
+                        format!(
+                            "`None` (`TransportConfig::default`) / {}, {} (`web::Config::default`, both web servers)",
+                            time(tcp.keepalive.unwrap()),
+                            time(tcp.user_timeout_floor.unwrap())
+                        ),
+                    ),
+                    (
+                        "`HeadTimeouts::head`",
+                        format!(
+                            "{} (`ExchangeConfig::default`) / {} (`ExchangeConfig::streaming`, used by `web::Config`)",
+                            time(normal.head),
+                            time(streaming.head)
+                        ),
+                    ),
+                    (
+                        "`HeadTimeouts::idle`",
+                        format!(
+                            "{} / {} (`streaming`)",
+                            optional(normal.idle),
+                            optional(streaming.idle)
+                        ),
+                    ),
+                    field!(Admission, a, admission_timeout),
+                    field!(Admission, a, handshake_timeout),
+                    field!(Admission, a, head_grace),
+                    field!(Admission, a, drain_timeout),
+                    field!(blocking::Config, b, body_timeout),
+                    field!(web::Config, w, upload_timeout),
+                    ("`web::Config::upload_total`", optional(w.upload_total)),
+                    (
+                        "`web::Concurrency::with_queue` (`timeout`)",
+                        "set by the caller".into(),
+                    ),
+                    field!(web::Config, w, silence),
+                    field!(web::Config, w, heartbeat.get()),
+                    field!(web::Config, w, idle_buffer_timeout),
+                    field!(web::blocking::Server, sync, worker_idle_timeout),
+                    field!(web::runtime::Server, runtime, worker_idle_timeout),
+                ],
+            ),
+            (
+                "| Interval | Default | What it controls |",
+                &[
+                    field!(TransportConfig, t, read_slice.get()),
+                    // Admission has a retry delay. Disconnect polling belongs to blocking::Config.
+                    field!(Admission, a, accept_retry),
+                    field!(blocking::Config, b, disconnect_poll_interval.get()),
+                    field!(web::blocking::Server, sync, poll_retry.get()),
+                ],
+            ),
+        ],
+    );
+    contains_once(
+        SECURITY,
+        &format!(
+            "`Admission` limits ({} concurrent connections, {} queued, {} handshake timeout, {} admission timeout, {} head grace, {} drain timeout by default)",
+            a.max_connections,
+            a.max_pending,
+            time(a.handshake_timeout),
+            time(a.admission_timeout),
+            time(a.head_grace),
+            time(a.drain_timeout)
+        ),
+    );
+    contains_once(
+        include_str!("../../straumr-server/README.md"),
+        &format!(
+            "`Admission` ({} active connections and {} queued by default)",
+            a.max_connections, a.max_pending
+        ),
+    );
+}
+
+#[test]
+fn guide_signer() {
+    let _ = straumr_tls::tls::Readiness::wait_timeout;
+    contains_once(
+        GUIDE,
+        "`Readiness::wait_timeout(Duration::MAX)` waits indefinitely for the signer.",
+    );
+}
+
+#[test]
+fn guide_websocket() {
+    use straumr_ws::{
+        AcceptPolicy, ClientHandshake, Connection, Dialer, Keepalive, Limits, OPENING_TIMEOUT,
+        blocking, tokio,
+    };
+    let dial = straumr_http::socket::DialOptions::default();
+    let source = include_str!("../../straumr-ws/src/dial.rs");
+    contains_once(
+        source,
+        "timeout: Self::DEFAULT_TIMEOUT, options: DialOptions::default(),",
+    );
+    let keep = Keepalive::default();
+    assert_eq!(keep.ping_interval(), None);
+    assert_eq!(keep.idle_timeout(), None);
+    assert_eq!(keep.close_timeout(), Some(Keepalive::DEFAULT_CLOSE_TIMEOUT));
+    assert_eq!(
+        keep.message_timeout(),
+        Some(Keepalive::DEFAULT_MESSAGE_TIMEOUT)
+    );
+    macro_rules! dialer {
+        ($name:ident) => {{
+            let _ = Dialer::$name;
+            concat!(
+                "`Dialer::",
+                stringify!($name),
+                "` (`straumr-ws/dial` feature)"
+            )
+        }};
+    }
+    macro_rules! opening {
+        ($($name:ident),+) => {{
+            $(
+                let _ = blocking::$name::<straumr_time::TimedSocket>;
+                let _ = tokio::$name::<::tokio::io::DuplexStream>;
+            )+
+        }};
+    }
+    opening!(
+        accept,
+        accept_with,
+        connect,
+        connect_with,
+        accept_until,
+        connect_until
+    );
+    let tuning = include_str!("../../straumr-ws/src/tuning.rs");
+    contains_once(
+        tuning,
+        "const GOODBYE_TIME: core::time::Duration = core::time::Duration::from_secs(1);",
+    );
+    contains_once(tuning, "const GOODBYE_BYTES: usize = 1024 * 1024;");
+    contains_once(
+        include_str!("../../straumr-ws/src/blocking.rs"),
+        "end.min(Instant::now() + crate::tuning::GOODBYE_TIME)",
+    );
+    contains_once(
+        include_str!("../../straumr-ws/src/tokio.rs"),
+        "deadline.within(crate::tuning::GOODBYE_TIME)",
+    );
+    contains_once(
+        include_str!("../../straumr-ws/src/opening.rs"),
+        "let mut left = crate::tuning::GOODBYE_BYTES;",
+    );
+    let refusal = GUIDE
+        .lines()
+        .find(|line| line.starts_with("| The end of a refused opening,"))
+        .unwrap();
+    contains_once(refusal, "1 MiB at most");
+    let _ = (
+        AcceptPolicy::with_write_timeout,
+        ClientHandshake::with_write_timeout,
+        Connection::with_write_timeout,
+    );
+    assert_eq!(
+        AcceptPolicy::new(),
+        AcceptPolicy::new().with_write_timeout(Duration::MAX)
+    );
+    contains_once(
+        include_str!("../../straumr-ws/src/client/request.rs"),
+        "write_timeout: Duration::MAX,",
+    );
+    contains_once(
+        include_str!("../../straumr-ws/src/conn/timers.rs"),
+        "write: Timeout::Off,",
+    );
+    let l = Limits::default();
+    macro_rules! limit {
+        ($setter:ident, $getter:ident) => {{
+            let _ = Limits::$setter;
+            (concat!("`", stringify!($setter), "`"), bytes(l.$getter()))
+        }};
+    }
+    tables(
+        "ws",
+        &[
+            (
+                TIMEOUTS,
+                &[
+                    (dialer!(with_timeout), time(Dialer::DEFAULT_TIMEOUT)),
+                    (
+                        "`accept`, `accept_with`, `connect`, `connect_with`",
+                        format!("{} (`OPENING_TIMEOUT`)", time(OPENING_TIMEOUT)),
+                    ),
+                    (
+                        "The end of a refused opening, after any `accept`",
+                        "1 s, not adjustable".into(),
+                    ),
+                    (dialer!(with_tcp_keepalive), optional(dial.keepalive)),
+                    (dialer!(with_attempt_delay), time(dial.attempt_delay)),
+                    (method!(Keepalive::with_ping_interval), "off".into()),
+                    (method!(Keepalive::with_idle_timeout), "off".into()),
+                    (
+                        method!(Keepalive::with_close_timeout),
+                        format!(
+                            "{} (`Keepalive::DEFAULT_CLOSE_TIMEOUT`)",
+                            time(Keepalive::DEFAULT_CLOSE_TIMEOUT)
+                        ),
+                    ),
+                    (
+                        "`with_write_timeout` on `AcceptPolicy`, `ClientHandshake` or `Connection`",
+                        "off".into(),
+                    ),
+                    (
+                        method!(Keepalive::with_message_timeout),
+                        format!(
+                            "{} (`Keepalive::DEFAULT_MESSAGE_TIMEOUT`)",
+                            time(Keepalive::DEFAULT_MESSAGE_TIMEOUT)
+                        ),
+                    ),
+                ],
+            ),
+            (
+                "| Setter | Default | Controls |",
+                &[
+                    limit!(try_with_max_frame, max_frame),
+                    limit!(with_max_message, max_message),
+                    limit!(try_with_send_frame, send_frame),
+                    limit!(with_max_output, max_output),
+                    limit!(try_with_input_buffer, input_buffer),
+                    limit!(with_retain, retain),
+                    limit!(with_send_ahead, send_ahead),
+                    limit!(with_close_search, close_search),
+                ],
+            ),
+        ],
+    );
+    let _settings = (
+        Dialer::with_address,
+        Dialer::with_resolver,
+        Dialer::with_dns_pool,
+        Dialer::with_clock,
+        |d: Dialer| d.with_entropy(|_| Ok(())),
+        Dialer::with_connector,
+        Dialer::with_tls,
+    );
+    contains_once(
+        GUIDE,
+        "`Dialer` also accepts `with_address`, `with_resolver`, `with_dns_pool`, `with_clock`, `with_entropy`, `with_connector` and `with_tls`.",
+    );
+    contains_once(
+        SECURITY,
+        &format!(
+            "`Limits` default to {} per message and a {} output buffer",
+            bytes(l.max_message()),
+            bytes(l.max_output())
+        ),
+    );
+    contains_once(
+        SECURITY,
+        &format!(
+            "An incomplete message times out after {} (`Keepalive::DEFAULT_MESSAGE_TIMEOUT`), and the wait for the peer's Close after {} (`Keepalive::DEFAULT_CLOSE_TIMEOUT`)",
+            time(Keepalive::DEFAULT_MESSAGE_TIMEOUT),
+            time(Keepalive::DEFAULT_CLOSE_TIMEOUT)
+        ),
+    );
+}
+
+const TUNING: &str = include_str!("../../straumr-proxy/src/tuning.rs");
+const CONNECTOR: &str = include_str!("../../straumr-proxy/src/connector.rs");
+const RESOLVER: &str = include_str!("../../straumr-proxy/src/resolver.rs");
+const DISCOVERY: &str = include_str!("../../../docs/proxy-discovery.md");
+
+// Private tuning values. Make a change to the definition or to the
+// constructor that selects it fail here, even if the old number survives elsewhere.
+fn seconds(name: &str, n: u64) -> Duration {
+    contains_once(
+        TUNING,
+        &format!("const {name}: Duration = Duration::from_secs({n});"),
+    );
+    Duration::from_secs(n)
+}
+
+#[test]
+fn guide_proxy() {
+    use straumr_http::socket::{DEFAULT_CONNECT_TIMEOUT, DEFAULT_TCP_KEEPALIVE};
+    use straumr_proxy::{PacTuning, ProxyConnector, ResolverBuilder};
+
+    for binding in [
+        "timeout: straumr_http::socket::DEFAULT_CONNECT_TIMEOUT .saturating_sub(crate::tuning::CONNECT_MARGIN),",
+        "keepalive: Some(straumr_http::socket::DEFAULT_TCP_KEEPALIVE),",
+        "down_ttl: crate::tuning::DOWN_TTL,",
+        "login_backoff: crate::tuning::LOGIN_BACKOFF,",
+        "socks_addresses: crate::tuning::SOCKS_ADDRESSES,",
+    ] {
+        contains_once(CONNECTOR, binding);
+    }
+    for binding in [
+        "source: SettingsSource::Desktop, options: Options::default(),",
+        "#[derive(Default)] struct Options {",
+        "self.lookup_timeout.unwrap_or(crate::tuning::LOOKUP_TIMEOUT)",
+        "self.refresh .unwrap_or(Some(crate::tuning::SETTINGS_REFRESH))",
+        "self.failure_ttl .unwrap_or(crate::tuning::SETTINGS_FAILURE_TTL)",
+    ] {
+        contains_once(RESOLVER, binding);
+    }
+    let margin = seconds("CONNECT_MARGIN", 1);
+    let timeout = DEFAULT_CONNECT_TIMEOUT.saturating_sub(margin);
+    let down = seconds("DOWN_TTL", 300);
+    let backoff = seconds("LOGIN_BACKOFF", 64);
+    let lookup = seconds("LOOKUP_TIMEOUT", 3);
+    let refresh = seconds("SETTINGS_REFRESH", 60);
+    let failure = seconds("SETTINGS_FAILURE_TTL", 30);
+    let pac = PacTuning::default();
+    macro_rules! pac_fields {
+        ($($field:ident),+) => {
+            [$(format!("`{}` {}",stringify!($field),time(pac.$field))),+].join(", ")
+        };
+    }
+    tables(
+        "proxy",
+        &[(
+            TIMEOUTS,
+            &[
+                (method!(ProxyConnector::with_timeout), time(timeout)),
+                (method!(ProxyConnector::with_down_ttl), time(down)),
+                (method!(ProxyConnector::with_login_backoff), time(backoff)),
+                (
+                    method!(ProxyConnector::with_keepalive),
+                    optional(Some(DEFAULT_TCP_KEEPALIVE)),
+                ),
+                (method!(ResolverBuilder::lookup_timeout), time(lookup)),
+                (method!(ResolverBuilder::refresh), time(refresh)),
+                (
+                    method!(ResolverBuilder::settings_failure_ttl),
+                    time(failure),
+                ),
+                (
+                    "`PacTuning` (`straumr-proxy/pac` feature)",
+                    pac_fields!(dns_timeout, dns_ttl, quarantine, script_ttl, failure_ttl),
+                ),
+            ],
+        )],
+    );
+    contains_once(
+        GUIDE,
+        &format!(
+            "Default is {} under `straumr-http`'s {} `connect_timeout`",
+            time(margin),
+            time(straumr_http::Config::default().connect_timeout)
+        ),
+    );
+    // The README's socket read timeout is set by the example itself.
+    contains_once(
+        CONNECTOR,
+        &format!(
+            "For everything from the lookup to the open stream, {} seconds by /// default.",
+            timeout.as_secs()
+        ),
+    );
+    contains_once(
+        CONNECTOR,
+        &format!(
+            "Idle time before TCP probes the peer, {} seconds by default.",
+            DEFAULT_TCP_KEEPALIVE.as_secs()
+        ),
+    );
+    contains_once(
+        RESOLVER,
+        "How long successful settings reads are kept, one minute by default.",
+    );
+    assert_eq!(refresh, Duration::from_secs(60));
+    contains_once(
+        RESOLVER,
+        &format!(
+            "after at most {} seconds by default. pub fn refresh",
+            failure.as_secs()
+        ),
+    );
+    contains_once(
+        RESOLVER,
+        &format!(
+            "For reading settings or getting a script, {} seconds by default.",
+            lookup.as_secs()
+        ),
+    );
+    assert_eq!(pac.quarantine.subsec_nanos(), 0);
+    for claim in [
+        format!("`refresh`, default {} seconds", refresh.as_secs()),
+        format!(
+            "`settings_failure_ttl`, default {} seconds",
+            failure.as_secs()
+        ),
+        format!(
+            "`PacTuning::quarantine`, default {} seconds",
+            pac.quarantine.as_secs()
+        ),
+        format!("`with_down_ttl` (default {} seconds)", down.as_secs()),
+        format!(
+            "`ProxyConnector::with_login_backoff` (default {} seconds)",
+            backoff.as_secs()
+        ),
+    ] {
+        contains_once(DISCOVERY, &claim);
+    }
+}
+
+#[test]
+fn guide_proxy_limits() {
+    let _ = straumr_proxy::ProxyConnector::with_socks_addresses;
+    for definition in [
+        "const BYTES: usize = 1 << 20;",
+        "const SCRIPT_BYTES: usize = 1 << 20;",
+        "const LOOP_ITERATIONS: u64 = 20_000_000;",
+        "const RECURSION: usize = 400;",
+        "const LOOKUPS_PER_CALL: u32 = 32;",
+        "const DOWN_CAPACITY: usize = 1024;",
+        "const FAIR_WAIT: Duration = Duration::from_millis(1500);",
+        "const SOCKS_ADDRESSES: usize = 4;",
+        "const LOGIN_CAPACITY: usize = 1024;",
+        "const LOGIN_SWEEP: usize = 64;",
+    ] {
+        contains_once(TUNING, definition);
+    }
+    contains_once(
+        include_str!("../../straumr-proxy/src/error.rs"),
+        "The files have more than 1 MiB together.",
+    );
+    contains_once(CONNECTOR, "waited for with 1.5 seconds or more to go.");
+    let logins = include_str!("../../straumr-proxy/src/logins.rs");
+    contains_once(logins, "login.doubts = login.doubts.saturating_add(1);");
+    contains_once(
+        logins,
+        ".min(Duration::from_secs(1 << login.doubts.min(63)))",
+    );
+    for claim in [
+        "All `kioslaverc` files combined are capped at 1 MiB",
+        "scripts directly (up to 1 MiB, without proxy credentials)",
+        "Each file is capped at 1 MiB",
+        "loop iterations (20,000,000), recursion depth (400)",
+        "DNS lookups per call (32)",
+        "memory of down proxies (up to 1,024 entries)",
+        "marked down if at least 1.5 seconds were left",
+        "up to `with_socks_addresses` (default 4) origin addresses",
+        "Up to 1,024 logins are tracked (swept starting at 64 entries)",
+        "If all 1,024 slots are pinned",
+        "the next attempt waits longer: 2 s, 4 s, 8 s, ... up to",
+    ] {
+        contains_once(DISCOVERY, claim);
+    }
+}
