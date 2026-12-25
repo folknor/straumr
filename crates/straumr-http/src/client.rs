@@ -14,7 +14,7 @@ use crate::{
 use futures_lite::future::block_on;
 use futures_lite::{AsyncRead, AsyncReadExt};
 pub use policy::ReservedHeader;
-use policy::{RedirectPolicy, RedirectStep, RequestPolicy, Route};
+use policy::{RedirectPolicy, RedirectStep, RequestPolicy, Route, repeats};
 use pool::{Checkout, Pool, RoutePartition};
 use std::{
     collections::HashMap,
@@ -59,6 +59,43 @@ pub enum RedirectRefusal {
         /// The request rule that failed, when applicable.
         invalid: Option<InvalidRequest>,
     },
+}
+
+/// Whether the client makes a request again by itself. Redirects are a matter of
+/// [`Redirect`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Replay {
+    /// Every failure is the caller's to deal with.
+    #[default]
+    Never,
+    /// Make a request once more if the pooled connection that it was given turns out
+    /// to be gone. A server can close one just as a request starts on it.
+    ///
+    /// All of this has to hold:
+    /// - The connection was in the pool, and was not dialled for this request.
+    /// - It closed, broke or did not answer an HTTP/2 ping, or the server's `GOAWAY`
+    ///   left the request out: [`ErrorKind::ConnectionClosed`],
+    ///   [`Transport`](ErrorKind::Transport), [`Truncated`](ErrorKind::Truncated),
+    ///   [`PingTimeout`](ErrorKind::PingTimeout) or [`GoAway`](ErrorKind::GoAway).
+    /// - Nothing had come that is known to belong to an answer to this request, not even
+    ///   a part of its head.
+    /// - The method is idempotent (`GET`, `HEAD`, `OPTIONS`, `TRACE`, `PUT`, `DELETE`),
+    ///   or it is certain that nobody acted on the request, which then can be any.
+    /// - The body was made with [`Body::bytes`] or [`Body::empty`], as those of
+    ///   [`Request::json`] and [`Request::form`] are. One that is read from somewhere,
+    ///   a [`Multipart`] among them, cannot be sent twice.
+    ///
+    /// The second attempt goes to a connection that came into the pool after the first
+    /// was lost, and to a new one if there is none. So it does not meet another that
+    /// has been as idle as that. It counts towards the same total timeout, and every
+    /// redirect that is followed can have one too. It is the last: if it fails, that is
+    /// the error, with the first one in [`Error::lost_attempts`]. It can also find no
+    /// connection, or no place for one ([`ErrorKind::PoolFull`]).
+    ///
+    /// The server can have acted on the first attempt, so a `DELETE` that is made again
+    /// can be answered 404, and a `PUT` with a condition 412, though it was this very
+    /// request that did it. [`Response::lost_attempts`] tells.
+    StaleConnection,
 }
 
 /// Allowed URL schemes for requests and redirect destinations.
@@ -185,6 +222,9 @@ pub struct Config {
     pub resolver: Option<Arc<dyn Resolver>>,
     /// Default: manual.
     pub redirects: Redirect,
+    /// Whether a request is made again if its pooled connection is gone.
+    /// Default: never.
+    pub replay: Replay,
     /// Default: any HTTP or HTTPS origin.
     pub scheme_policy: SchemePolicy,
     /// Limit representation bytes before content decoding.
@@ -214,6 +254,7 @@ impl std::fmt::Debug for Config {
             .field("idle_pool", &self.idle_pool)
             .field("max_connections_per_host", &self.max_connections_per_host)
             .field("redirects", &self.redirects)
+            .field("replay", &self.replay)
             .field("scheme_policy", &self.scheme_policy)
             .field("wire_limit", &self.wire_limit)
             .field("decode", &self.decode)
@@ -370,6 +411,7 @@ impl Default for Config {
             connector: Arc::new(Direct::default()),
             resolver: None,
             redirects: Redirect::Manual,
+            replay: Replay::Never,
             scheme_policy: SchemePolicy::Any,
             wire_limit: WireBytes(DEFAULT_REPRESENTATION_LIMIT),
             decode: true,
@@ -388,6 +430,8 @@ struct Hop {
     /// The requests that were answered with a redirect. The last bytes of one
     /// can still be on their way out when the next is made.
     earlier: Vec<Arc<session::Progress>>,
+    /// The attempts at this request and at those before it that were made again.
+    lost: Vec<Error>,
 }
 
 /// Only the caller waiting for a connection needs a stage. A response keeps
@@ -403,9 +447,23 @@ impl Hop {
     /// Everything that `error` says of a request is replaced by what is known of
     /// this one.
     fn failure(&self, error: Error) -> Error {
-        let (stream, evidence) =
+        let (stream, mut evidence) =
             session::Progress::evidence(self.progress.as_deref(), &self.earlier);
-        error.of(&self.origin, stream, evidence)
+        for attempt in &self.lost {
+            evidence.dispatch = evidence
+                .dispatch
+                .max(attempt.dispatch().unwrap_or(crate::Dispatch::MaybeSent));
+            evidence.unprocessed &= attempt.unprocessed();
+        }
+        error.of(&self.origin, stream, evidence, &self.lost)
+    }
+
+    /// The request is made again behind `error`, which is about this attempt alone.
+    fn lose(&mut self, error: Error) {
+        let progress = self.progress.take();
+        let (stream, evidence) = session::Progress::evidence(progress.as_deref(), &[]);
+        self.lost
+            .push(error.of(&self.origin, stream, evidence, &[]));
     }
 }
 
@@ -489,14 +547,17 @@ impl Client {
         })
     }
 
+    /// A place on a connection that came into the pool after `after`, and whether it
+    /// did so for somebody else. See [`Pool::checkout`].
     async fn acquire(
         &self,
         host: &OriginHost,
         total: &Cutoff,
         home: &Home,
         route: Route,
+        after: u64,
         call: &mut Connecting,
-    ) -> Result<Reservation> {
+    ) -> Result<(Reservation, bool)> {
         let cfg = &self.cfg;
         let origin = Arc::clone(&call.hop.origin);
         call.stage = Some(ConnectStage::Pool);
@@ -511,11 +572,11 @@ impl Client {
         let preferred = cfg.protocol.preferred(host.scheme());
         let checkout = self
             .pool
-            .checkout(&origin, preferred, partition, home, &deadline);
+            .checkout(&origin, preferred, partition, home, after, &deadline);
         let ticket = match in_time(total, &deadline, checkout.await)? {
             Checkout::Reused(r) => {
                 call.stage = None;
-                return Ok(r);
+                return Ok((r, true));
             }
             Checkout::Dial(ticket) => ticket,
         };
@@ -555,7 +616,7 @@ impl Client {
         let connected = ticket.connected(stream, cfg, total.clock());
         let reservation = in_time(total, &deadline, connected)?;
         call.stage = None;
-        Ok(reservation)
+        Ok((reservation, false))
     }
 
     /// Send a request and wait for the head of its response.
@@ -591,6 +652,7 @@ impl Client {
                 origin: Arc::new(req.url.origin()),
                 progress: None,
                 earlier: Vec::new(),
+                lost: Vec::new(),
             },
             stage: None,
         };
@@ -620,6 +682,9 @@ impl Client {
     ) -> Result<Response> {
         let cfg = &self.cfg;
         let mut redirects = RedirectPolicy::new(req.redirects.unwrap_or(cfg.redirects));
+        let replay = req.replay.unwrap_or(cfg.replay);
+        // When the first attempt at this hop was lost. Zero is before anything.
+        let mut after = 0;
         let mut admitted = RequestPolicy::admit(req, cfg, false)?;
         loop {
             let request = &mut admitted.request;
@@ -638,15 +703,38 @@ impl Client {
                 return Err(Error::new(ErrorKind::TotalTimeout));
             }
             let sent = admitted.sent();
-            let reserve = self
-                .acquire(&admitted.host, total, home, admitted.route, call)
+            let (reserve, pooled) = self
+                .acquire(&admitted.host, total, home, admitted.route, after, call)
                 .await?;
             let hop = &mut call.hop;
-            hop.progress = Some(reserve.progress());
+            let progress = reserve.progress();
+            hop.progress = Some(Arc::clone(&progress));
+            let again = (pooled && after == 0 && replay == Replay::StaleConnection)
+                .then(|| admitted.again())
+                .flatten();
             // The pool gave out a connection on the same time as `total`.
-            let (mut head, reader) = reserve
+            let started = reserve
                 .start(admitted.request, admitted.host, total.end())
-                .await?;
+                .await;
+            let (mut head, reader) = match started {
+                Ok(answer) => answer,
+                Err(error) => {
+                    let loss = progress.loss();
+                    let repeats = |next: &policy::Admitted| {
+                        repeats(error.kind(), loss, &next.request.method) && !total.expired()
+                    };
+                    let Some(next) = again.filter(repeats) else {
+                        return Err(error);
+                    };
+                    straumr_diagnostics::report!(straumr_diagnostics::Event::HttpReplay {
+                        failure: session::failure(&error)
+                    });
+                    hop.lose(error);
+                    after = loss.retired.unwrap_or_else(|| self.pool.lost());
+                    admitted = next;
+                    continue;
+                }
+            };
             let expected = sent.expected(&head)?;
             let redirect_refused = match redirects.next(&sent, &hop.origin, &mut head, cfg) {
                 RedirectStep::Final => None,
@@ -663,6 +751,7 @@ impl Client {
                     admitted = next;
                     hop.origin = Arc::new(origin);
                     hop.earlier.extend(hop.progress.take());
+                    after = 0;
                     continue;
                 }
             };
@@ -775,6 +864,14 @@ impl Response {
             .progress
             .as_ref()
             .is_some_and(|progress| progress.upload_complete())
+    }
+    /// The failures behind which this client made a request of the call again, for
+    /// [`Replay::StaleConnection`]. Empty if it had to do that for none, neither for this
+    /// request nor for a redirect before it. As [`Error::lost_attempts`]: if one of them is not
+    /// [`unprocessed`](Error::unprocessed), the server can have acted on it before the
+    /// request that this response answers.
+    pub fn lost_attempts(&self) -> &[Error] {
+        &self.hop.lost
     }
     /// Read the next portion into a caller-owned buffer, resizing it as needed.
     pub async fn chunk_into(&mut self, data: &mut Vec<u8>) -> Result<usize> {
@@ -958,6 +1055,7 @@ mod body_tests {
                 origin: Arc::new(url.origin()),
                 progress: Some(Arc::clone(&progress)),
                 earlier: Vec::new(),
+                lost: Vec::new(),
             },
             status: StatusCode::OK,
             url,

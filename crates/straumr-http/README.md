@@ -7,8 +7,8 @@ The default client speaks HTTP/1.1 over plain TCP or authenticated TLS. Set
 `Config::protocol` to `ProtocolPolicy::NegotiateHttp2OverTls` to offer HTTP/2 to
 `https` servers via ALPN, with HTTP/1.1 fallback. It speaks
 HTTP/1.1 to `http` servers, so one client can talk to both.
-Neither driver consults proxy settings (pair with `straumr-proxy` for that) or
-retries requests automatically.
+Neither driver consults proxy settings (pair with `straumr-proxy` for that), and
+neither makes a request again unless `Config::replay` or `Request::replay` asks for it.
 
 ## Quick start
 
@@ -23,6 +23,27 @@ fn download() -> straumr_http::Result<()> {
     if response.status.is_success() {
         std::io::copy(&mut response, &mut std::io::stdout())?;
     }
+    Ok(())
+}
+```
+
+Each step of making a request can fail, and has its error there. A client's own
+`get`, `post`, `request` and so on start a `RequestBuilder` instead, whose steps do
+not fail. The first mistake comes out of `send` or `build`, as an error of a request
+that was never sent:
+
+```rust,no_run
+#[cfg(feature = "blocking")]
+fn upload(client: &straumr_http::BlockingClient) -> straumr_http::Result<()> {
+    use straumr_http::{Body, Multipart};
+    let form = Multipart::new()
+        .text("title", "Notes")
+        .part("file", Some("notes.txt"), "text/plain", Body::bytes("text"));
+    client
+        .post("https://example.com/files")
+        .bearer("token")
+        .multipart(form)
+        .send()?;
     Ok(())
 }
 ```
@@ -106,6 +127,12 @@ on invalid settings.
   is reused only from the runtime that opened it. Requests that wait for a place
   on an HTTP/2 connection get one in the order in which they came. One whose
   future is not polled when its turn comes loses it to the next after a moment.
+- **Connections that are gone**: A server can close an idle connection just as a
+  request starts on it. With `Config::replay` (or `Request::replay`) set to
+  `Replay::StaleConnection` the client makes such a request again, once and on a newer
+  connection, if the method is idempotent or nobody can have acted on it, the body
+  is one of bytes, and nothing of an answer had come.
+  `Response::lost_attempts` tells of it. The default is to report the failure.
 - **Streaming responses**: Read a response through EOF to observe framing and
   decoder errors and return its slot to the pool. Dropping an unfinished
   HTTP/1.1 response retires its connection; HTTP/2 cancels the stream. Use
@@ -154,7 +181,8 @@ and more). Additional context is available via `origin()`, `stream()`,
 No error kind implies that a request is safe to retry. Check
 `Error::unprocessed()` (true only when it is certain nobody acted on the HTTP
 request) and `Error::dispatch()` (`NotSent`, `MaybeSent`, `Sent`) to decide
-whether to retry.
+whether to retry. `Error::lost_attempts()` has the failures behind which the client
+itself went on.
 
 Errors produced by this crate omit URLs, header values, and bodies, and `Debug`
 on `Request` and `Response` prints header names only. `Display` describes one

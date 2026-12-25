@@ -150,7 +150,35 @@ pub(super) struct Sent {
     decode: decode::Plan,
 }
 
+/// Whether a request that got `kind` for an answer, on a connection from the pool, is
+/// made again under [`Replay::StaleConnection`].
+///
+/// [`ErrorKind::ConnectionClosed`] is about a request that had not gone out at all, so
+/// it does not matter here what ended the connection for the others.
+pub(super) fn repeats(kind: ErrorKind, loss: session::Loss, method: &Method) -> bool {
+    let gone = matches!(
+        kind,
+        ErrorKind::ConnectionClosed
+            | ErrorKind::Transport
+            | ErrorKind::Truncated
+            | ErrorKind::GoAway(_)
+            | ErrorKind::PingTimeout
+    );
+    gone && loss.silent && (loss.unprocessed || method.is_idempotent())
+}
+
 impl Admitted {
+    /// The same request once more, if its body can be read again.
+    pub fn again(&self) -> Option<Self> {
+        Some(Self {
+            request: self.request.again()?,
+            route: self.route,
+            host: self.host.clone(),
+            decoded_limit: self.decoded_limit,
+            decode: self.decode.clone(),
+        })
+    }
+
     pub fn sent(&self) -> Sent {
         let req = &self.request;
         Sent {
@@ -292,7 +320,9 @@ impl RedirectPolicy {
             timeout: None,
             head_timeout: sent.head_timeout,
             resume: None,
+            // Both were settled for the whole call.
             redirects: None,
+            replay: None,
             decoded_limit: Some(sent.decoded_limit),
             // The new URL can hold what was protected in the old one, or in
             // the field it came in.
@@ -380,6 +410,55 @@ mod tests {
                 err.source().unwrap().downcast_ref::<ReservedHeader>(),
                 Some(&reason)
             );
+        }
+    }
+
+    #[test]
+    fn a_lost_request_is_made_again_if_it_is_idempotent_or_unprocessed() {
+        use ErrorKind as Kind;
+        let gone = [
+            Kind::ConnectionClosed,
+            Kind::Transport,
+            Kind::Truncated,
+            Kind::GoAway(h2::ErrorCode::NO_ERROR),
+            Kind::PingTimeout,
+        ];
+        let others = [
+            Kind::HeadTimeout,
+            Kind::OriginTls,
+            Kind::Protocol,
+            Kind::PoolFull(PoolLimit::Streams),
+            Kind::Reset(h2::ErrorCode::REFUSED_STREAM),
+            Kind::Local(LocalKind::Task),
+        ];
+        for silent in [true, false] {
+            for unprocessed in [true, false] {
+                let loss = session::Loss {
+                    silent,
+                    unprocessed,
+                    retired: None,
+                };
+                for kind in gone {
+                    for method in [
+                        Method::GET,
+                        Method::HEAD,
+                        Method::OPTIONS,
+                        Method::TRACE,
+                        Method::PUT,
+                        Method::DELETE,
+                    ] {
+                        assert_eq!(repeats(kind, loss, &method), silent);
+                    }
+                    for method in [Method::POST, Method::PATCH] {
+                        assert_eq!(repeats(kind, loss, &method), silent && unprocessed);
+                    }
+                }
+                for kind in others {
+                    for method in [Method::GET, Method::POST] {
+                        assert!(!repeats(kind, loss, &method));
+                    }
+                }
+            }
         }
     }
 

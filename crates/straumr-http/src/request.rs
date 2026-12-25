@@ -5,7 +5,9 @@ use std::time::{Duration, SystemTime};
 /// Request framing and authority come exclusively from the body and URL.
 ///
 /// A method here that fails says so of a request that was never sent:
-/// [`Error::unprocessed`] is true of its error.
+/// [`Error::unprocessed`] is true of its error. To hear of the first mistake only when
+/// the request is sent, start with [`Client::get`] and the like, which give a
+/// [`RequestBuilder`].
 pub struct Request {
     pub method: Method,
     pub url: Url,
@@ -16,6 +18,8 @@ pub struct Request {
     pub(crate) resume: Option<resume::Download>,
     pub expect_continue: bool,
     pub redirects: Option<Redirect>,
+    /// Override [`Config::replay`], for the redirects that are followed as well.
+    pub replay: Option<Replay>,
     /// Override the default decoded response size for this redirect chain.
     pub decoded_limit: Option<DecodedBytes>,
     /// Over HTTP/2, send `:path`, which includes the query, and `:authority`
@@ -64,8 +68,26 @@ impl Request {
             resume: None,
             expect_continue: false,
             redirects: None,
+            replay: None,
             decoded_limit: None,
             never_index_target: false,
+        })
+    }
+    /// A copy to send once more, if the body can be read again.
+    pub(crate) fn again(&self) -> Option<Self> {
+        Some(Self {
+            method: self.method.clone(),
+            url: self.url.clone(),
+            headers: self.headers.clone(),
+            body: self.body.replay()?,
+            timeout: self.timeout,
+            head_timeout: self.head_timeout,
+            resume: self.resume.clone(),
+            expect_continue: self.expect_continue,
+            redirects: self.redirects,
+            replay: self.replay,
+            decoded_limit: self.decoded_limit,
+            never_index_target: self.never_index_target,
         })
     }
     pub fn get(url: &str) -> Result<Self> {
@@ -88,6 +110,27 @@ impl Request {
         self.headers
             .try_insert(name, value)
             .map_err(|_| Unbuilt::HeaderMap)?;
+        Ok(self)
+    }
+    /// Each replaces the fields of its name, as [`Self::header`] does. Several values of
+    /// one name in `fields` stay together, in their order.
+    pub fn headers(mut self, fields: HeaderMap) -> Result<Self> {
+        let mut last = None;
+        for (name, mut value) in fields {
+            // Only the first value of a name comes with it.
+            let first = name.is_some();
+            last = name.or(last);
+            let Some(name) = &last else { continue };
+            if straumr_http_core::fields::is_credential(name) {
+                value.set_sensitive(true);
+            }
+            let kept = if first {
+                self.headers.try_insert(name.clone(), value).map(drop)
+            } else {
+                self.headers.try_append(name.clone(), value).map(drop)
+            };
+            kept.map_err(|_| Unbuilt::HeaderMap)?;
+        }
         Ok(self)
     }
     pub fn bearer(self, token: &str) -> Result<Self> {

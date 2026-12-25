@@ -283,19 +283,30 @@ end)
 -- ---- http-stale
 
 local STALE = report {
-    driver = "blocking", protocol = "h1", close = "unanswered", requests = 100, failures = 10,
+    driver = "blocking", protocol = "h1", close = "unanswered", replay = "no",
+    requests = 100, failures = 10, replays = 0,
     failures_not_sent = 0, failures_unprocessed = 0, connections_used_up = 10, p50_us = "30.0",
     p99_us = "200.0", window_dials = 10, peer_requests = 110, peer_responses = 100,
 }
 
 test("http-stale passes its params and counts the attempts", function()
     local params = { "--requests", "100" }
-    completes("http-stale", params, STALE, { close = "unanswered", after = "10", requests = "100" })
-    -- A client that replays by itself has the same attempts and no failures.
-    completes("http-stale", params, STALE, {}, { failures = 0 })
+    completes("http-stale", params, STALE,
+        { close = "unanswered", replay = "no", after = "10", requests = "100" })
     fails("http-stale", params, STALE, { peer_requests = 100 }, "attempts")
     fails("http-stale", params, STALE, { window_dials = 9 }, "9 dials")
     fails("http-stale", params, STALE, { peer_responses = 99 }, "99 answers")
+    fails("http-stale", params, STALE, { replays = 1 }, "nobody asked for")
+    fails("http-stale", params, STALE, { replay = "yes" }, "another workload")
+end)
+
+test("http-stale holds a client that replays to it", function()
+    local params = { "--requests", "100", "--replay", "yes" }
+    -- The same attempts, and no failures.
+    local replayed = { replay = "yes", failures = 0, replays = 10 }
+    completes("http-stale", params, STALE, { replay = "yes" }, replayed)
+    fails("http-stale", params, STALE, { replay = "yes", failures = 0, replays = 9 }, "9 replays")
+    fails("http-stale", params, STALE, { replay = "yes", failures = 1, replays = 10 }, "1 failures")
 end)
 
 test("http-stale leaves the race of a close behind the answer open", function()

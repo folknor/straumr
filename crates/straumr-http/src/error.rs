@@ -107,7 +107,8 @@ pub enum LocalKind {
     DecoderAllocation,
 }
 
-/// What happened. No kind says whether to retry: see [`Error::unprocessed`].
+/// What happened. No kind says whether to retry: see [`Error::unprocessed`], and
+/// [`Replay`](crate::Replay) for what the client can do about it.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum ErrorKind {
@@ -163,7 +164,8 @@ pub enum ErrorKind {
     /// There was no place for the request.
     PoolFull(PoolLimit),
     /// The connection that the request was given stopped taking requests
-    /// before this one began on it. The source says why if it failed.
+    /// before this one began on it, or before any of it was sent. The source says why
+    /// if it failed.
     ConnectionClosed,
     /// The connection broke. An HTTP/2 server can have said before why it goes
     /// away: see [`Error::peer_goaway`].
@@ -332,6 +334,8 @@ pub struct Error {
     /// timeout.
     limit: Option<Spent>,
     evidence: Option<Evidence>,
+    /// What became of earlier attempts at the same requests. `None` for none.
+    lost: Option<Arc<Vec<Self>>>,
     /// A response gives it as a reader, in an `io::Error`. Only [`Self::into_read`]
     /// says so, and only of the copy that is the payload there.
     read: bool,
@@ -349,6 +353,7 @@ impl Error {
             connect_stage: None,
             limit: None,
             evidence: None,
+            lost: None,
             read: false,
         }
     }
@@ -640,10 +645,12 @@ impl Error {
         origin: &Arc<url::Origin>,
         stream: Option<StreamId>,
         evidence: Evidence,
+        lost: &[Self],
     ) -> Self {
         self.origin = Some(Arc::clone(origin));
         self.stream = stream;
         self.evidence = Some(evidence);
+        self.lost = (!lost.is_empty()).then(|| Arc::new(lost.to_vec()));
         self
     }
 
@@ -664,7 +671,8 @@ impl Error {
     ///
     /// After a redirect this is the furthest that any request of the call came,
     /// at least [`Dispatch::MaybeSent`], since the first one was answered. A
-    /// complete request can still have been refused: see [`Self::unprocessed`].
+    /// complete request can still have been refused: see [`Self::unprocessed`]. The
+    /// [attempts that were lost](Self::lost_attempts) count too.
     pub fn dispatch(&self) -> Option<Dispatch> {
         self.evidence.map(|known| known.dispatch)
     }
@@ -681,12 +689,21 @@ impl Error {
     ///
     /// It is about one request, or one call to send with its redirects. If an
     /// operation has several, and a later one could not be made, that says nothing
-    /// about those before it.
+    /// about those before it. If the client [made the request again](crate::Replay), it
+    /// is true only if it is certain of every attempt.
     pub fn unprocessed(&self) -> bool {
         self.evidence.is_some_and(|known| known.unprocessed)
     }
 
-    /// Whether an earlier request had begun on the connection when this one did. `None` if it never began on one, or if that is not known.
+    /// Whether an earlier request had begun on the connection when this one did. `None`
+    /// if it never began on one, which it can also have been given from the pool, or if
+    /// that is not known. After a lost attempt this is about the last one.
+    ///
+    /// `Some(true)` does not say that the server had closed the connection before the
+    /// request came. A [`Truncated`](ErrorKind::Truncated) request can have been
+    /// answered in part, up to a piece of the response's head, which no error tells.
+    /// [`Replay::StaleConnection`](crate::Replay::StaleConnection) does make that
+    /// difference.
     pub fn connection_reused(&self) -> Option<bool> {
         self.evidence?.reused
     }
@@ -710,6 +727,17 @@ impl Error {
     pub fn redirected(&self) -> bool {
         self.evidence.is_some_and(|known| known.redirected)
     }
+
+    /// The failures behind which this client made a request of the call again, for
+    /// [`Replay::StaleConnection`](crate::Replay::StaleConnection): one at most for the
+    /// request and for every redirect that was followed, in that order. This error is
+    /// not among them. Each speaks of its own attempt alone, so its
+    /// [`unprocessed`](Self::unprocessed) says whether the server can have acted on that
+    /// one. An attempt is here once the client has decided to make the next, also if
+    /// that then got no connection.
+    pub fn lost_attempts(&self) -> &[Self] {
+        self.lost.as_deref().map_or(&[], Vec::as_slice)
+    }
 }
 
 impl fmt::Debug for Error {
@@ -727,6 +755,9 @@ impl fmt::Debug for Error {
         }
         if let Some(evidence) = &self.evidence {
             out.field("evidence", evidence);
+        }
+        if let Some(lost) = &self.lost {
+            out.field("lost_attempts", lost);
         }
         if let Some(cause) = &self.source
             && let Some(error) = cause.error()
@@ -1019,7 +1050,7 @@ mod tests {
                 goaway: None,
             };
             let origin = Arc::new(url::Origin::new_opaque());
-            Error::new(ErrorKind::PingTimeout).of(&origin, None, known)
+            Error::new(ErrorKind::PingTimeout).of(&origin, None, known, &[])
         };
         // An early answer can end a request of which nothing had gone.
         for dispatch in [Dispatch::NotSent, Dispatch::MaybeSent, Dispatch::Sent] {
@@ -1062,7 +1093,7 @@ mod tests {
                 goaway,
             };
             let reset = io::Error::from(io::ErrorKind::ConnectionReset);
-            let error = Error::with_source(kind, reset).of(&origin, None, known);
+            let error = Error::with_source(kind, reset).of(&origin, None, known, &[]);
             let code = error.peer_goaway().map(|goaway| goaway.code);
             assert_eq!(code, Some(h2::ErrorCode::ENHANCE_YOUR_CALM));
             assert_eq!(error.to_string().contains("ENHANCE_YOUR_CALM"), said);
@@ -1098,7 +1129,7 @@ mod tests {
         };
         let form = Multipart::new;
         let invalid = |result: Result<Request>, why| (result.err().unwrap(), Some(why));
-        let part = |result: Result<Multipart>, why| (result.err().unwrap(), Some(why));
+        let part = |form: Multipart, why| invalid(get().multipart(form), why);
         for (error, why) in [
             invalid(Request::new(http::Method::PUT, "a"), Why::Url),
             invalid(Request::get("https://["), Why::Url),
@@ -1116,6 +1147,14 @@ mod tests {
                 Why::PartName,
             ),
             part(form().part("a", None, "\n", Body::empty()), Why::PartType),
+            // The first of two, behind a part that is in order.
+            part(
+                form()
+                    .text("a", "b")
+                    .part("a", None, "\n", Body::empty())
+                    .text("\n", ""),
+                Why::PartType,
+            ),
             invalid(resume::download("a", 0, "\"e\""), Why::Url),
             invalid(resume::download(URL, 0, "e"), Why::EntityTag),
             invalid(

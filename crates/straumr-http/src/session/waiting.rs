@@ -25,6 +25,10 @@ use std::{
 /// Whoever has the gate, and so may dial, waits for a place that only an offer
 /// hides from it, but no longer than an offer lasts.
 ///
+/// A caller that makes its request again after a connection was lost wants none that
+/// was in the pool before that. It has its turn like the others, and is offered
+/// places on later connections only.
+///
 /// This lock is the last in the order: pool, slots, capacity, waiting.
 #[derive(Default)]
 pub(crate) struct Waiting(Mutex<Table>);
@@ -41,8 +45,10 @@ struct Table {
     /// is woken when anybody leaves, since that can be what it waits for.
     first: Option<u64>,
     /// Connections that are idle beyond the limit of the origin and stay open for
-    /// the callers above. Never more than those, and each at most once.
-    spares: Vec<Weak<Capacity>>,
+    /// the callers above, each at most once, from the first that came into the pool
+    /// to the last. There is a caller for each of them that can use it: see
+    /// [`Self::wanted`].
+    spares: Vec<Spare>,
 }
 
 #[derive(Default)]
@@ -51,6 +57,14 @@ struct Seat {
     /// It gets no offer: it is about to leave, or let one lapse and was not polled
     /// since.
     absent: bool,
+    /// Only connections that came into the pool after this are of use to it.
+    after: u64,
+}
+
+struct Spare {
+    cap: Weak<Capacity>,
+    /// When it came into the pool.
+    opened: u64,
 }
 
 struct Offer {
@@ -74,15 +88,29 @@ impl Table {
         held.min(free)
     }
 
+    /// Whether the callers that wait can use all of the spares, one each. Whoever can
+    /// use one can use all that are newer. So it is enough to look, for each, whether
+    /// as many callers can use it as there are spares up to it. When this no longer
+    /// holds because one caller has left, it does again without the oldest spare.
+    fn wanted(&self) -> bool {
+        self.spares.iter().enumerate().all(|(i, spare)| {
+            let seats = self.waiters.values();
+            seats.filter(|seat| seat.after < spare.opened).count() > i
+        })
+    }
+
     /// Brings the offers of a connection in line with its free places.
-    fn align(&mut self, cap: &Weak<Capacity>, free: usize) -> Calls {
+    fn align(&mut self, cap: &Weak<Capacity>, opened: u64, free: usize) -> Calls {
         let mut held = self.trim(cap, free);
         let mut calls = Calls::default();
         if held == free {
             return calls;
         }
         for (&waiter, seat) in &mut self.waiters {
-            if seat.absent || self.offers.iter().any(|offer| offer.waiter == waiter) {
+            if seat.absent
+                || seat.after >= opened
+                || self.offers.iter().any(|offer| offer.waiter == waiter)
+            {
                 continue;
             }
             self.offers.push(Offer {
@@ -135,19 +163,26 @@ impl Waiting {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) fn join(self: Arc<Self>) -> Waiter {
+    /// The caller can use connections that came into the pool after `after`. Zero is
+    /// before all of them.
+    pub(crate) fn join(self: Arc<Self>, after: u64) -> Waiter {
         let mut table = self.lock();
         table.last += 1;
         let id = table.last;
-        table.waiters.insert(id, Seat::default());
+        let seat = Seat {
+            after,
+            ..Seat::default()
+        };
+        table.waiters.insert(id, seat);
         drop(table);
         Waiter { waiting: self, id }
     }
 
     /// The connection has `free` places. Its capacity is locked here and in all
-    /// that follows with a `cap`, so that the number is right.
-    pub(super) fn offer(&self, cap: &Weak<Capacity>, free: usize) -> Calls {
-        self.lock().align(cap, free)
+    /// that follows with a `cap`, so that the number is right. `opened` is when the
+    /// connection came into the pool.
+    pub(super) fn offer(&self, cap: &Weak<Capacity>, opened: u64, free: usize) -> Calls {
+        self.lock().align(cap, opened, free)
     }
 
     /// The connection has no more than `free` places. Offers none.
@@ -172,18 +207,25 @@ impl Waiting {
     }
 
     /// The caller does not use its offer, which goes on to the next.
-    pub(super) fn withdraw(&self, cap: &Weak<Capacity>, free: usize, waiter: u64) -> Calls {
+    pub(super) fn withdraw(
+        &self,
+        cap: &Weak<Capacity>,
+        opened: u64,
+        free: usize,
+        waiter: u64,
+    ) -> Calls {
         let mut table = self.lock();
         table
             .offers
             .retain(|offer| offer.waiter != waiter || !offer.cap.ptr_eq(cap));
-        table.align(cap, free)
+        table.align(cap, opened, free)
     }
 
     /// Passes on the offers that have lapsed. Returns when the next one does.
     pub(super) fn lapse(
         &self,
         cap: &Weak<Capacity>,
+        opened: u64,
         free: usize,
         now: Instant,
     ) -> (Calls, Deadline) {
@@ -198,7 +240,7 @@ impl Waiting {
             }
             !over
         });
-        let calls = table.align(cap, free);
+        let calls = table.align(cap, opened, free);
         let mut next = Deadline::NEVER;
         for offer in &mut table.offers {
             if offer.cap.ptr_eq(cap) {
@@ -212,20 +254,23 @@ impl Waiting {
     }
 
     /// Whether the idle connection may stay open for a caller that waits.
-    pub(super) fn keep(&self, cap: &Weak<Capacity>) -> bool {
+    pub(super) fn keep(&self, cap: &Weak<Capacity>, opened: u64) -> bool {
         let mut table = self.lock();
-        if table.spares.iter().any(|spare| spare.ptr_eq(cap)) {
+        if table.spares.iter().any(|spare| spare.cap.ptr_eq(cap)) {
             return true;
         }
-        let wanted = table.spares.len() < table.waiters.len();
-        if wanted {
-            table.spares.push(Weak::clone(cap));
+        let at = table.spares.partition_point(|spare| spare.opened < opened);
+        let cap = Weak::clone(cap);
+        table.spares.insert(at, Spare { cap, opened });
+        let wanted = table.wanted();
+        if !wanted {
+            table.spares.remove(at);
         }
         wanted
     }
 
     pub(super) fn forget(&self, cap: &Weak<Capacity>) {
-        self.lock().spares.retain(|spare| !spare.ptr_eq(cap));
+        self.lock().spares.retain(|spare| !spare.cap.ptr_eq(cap));
     }
 }
 
@@ -303,12 +348,11 @@ impl Drop for Waiter {
         if let Some(seat) = id.and_then(|id| table.waiters.get_mut(&id)) {
             first.wakers.extend(seat.waker.take());
         }
-        let excess = table.spares.len() > table.waiters.len();
-        let spare = excess.then(|| table.spares.pop()).flatten();
+        let spare = (!table.wanted()).then(|| table.spares.remove(0));
         drop(table);
         // By now it can be in use, or kept for somebody else. It decides from
         // what is so then, and whoever took it off the list has to ask it.
-        if let Some(cap) = spare.and_then(|spare| spare.upgrade()) {
+        if let Some(cap) = spare.and_then(|spare| spare.cap.upgrade()) {
             cap.rest();
         }
     }
@@ -317,27 +361,28 @@ impl Drop for Waiter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
 
     struct Route {
         room: Arc<AtomicUsize>,
         waiting: Arc<Waiting>,
+        count: Arc<AtomicU64>,
     }
     impl Route {
         fn new(permits: usize) -> Self {
             Self {
                 room: Arc::new(AtomicUsize::new(permits)),
                 waiting: Arc::default(),
+                count: Arc::default(),
             }
         }
         fn join(&self) -> Waiter {
-            Arc::clone(&self.waiting).join()
+            Arc::clone(&self.waiting).join(0)
         }
         fn open(&self) -> (Entry, Reservation, Line) {
             let opened = Entry::open(1, None, None);
-            opened
-                .0
-                .join(Arc::clone(&self.room), Arc::clone(&self.waiting));
+            let waiting = Arc::clone(&self.waiting);
+            opened.0.join(Arc::clone(&self.room), waiting, &self.count);
             opened
         }
         fn spares(&self) -> usize {
@@ -496,6 +541,40 @@ mod tests {
         // So it is with a connection that takes no more requests.
         entry.capacity().drain(Retirement::GoAway);
         assert!(route.offers().is_empty() && !late.offered());
+    }
+
+    /// A caller whose last connection was lost comes first, and has no use for one that
+    /// was there by then: not for a place on it, and not for it to stay open.
+    #[test]
+    fn connections_from_before_a_loss_are_kept_and_offered_to_others_only() {
+        let route = Route::new(0);
+        let (old, busy, _line) = route.open();
+        let (lost, held, _lost_line) = route.open();
+        lost.capacity().drain(Retirement::GoAway);
+        drop(held);
+        let after = lost.capacity().retired().unwrap();
+        lost.capacity().drain(Retirement::PeerClosed);
+        assert_eq!(lost.capacity().retired(), Some(after), "once and for all");
+        let again = Arc::clone(&route.waiting).join(after);
+        let (new, other, _new_line) = route.open();
+        let any = route.join();
+        drop(busy);
+        assert_eq!(route.offers(), [any.id]);
+        drop(other);
+        assert_eq!(route.offers(), [any.id, again.id]);
+        assert!(look(&new, &again).is_some());
+        assert_eq!(route.spares(), 2);
+        drop(any);
+        assert!(old.leaving() && !new.leaving());
+        assert_eq!(route.offers(), [again.id]);
+        // Alone it keeps no other from before either.
+        let (older, held, _line) = route.open();
+        let late = Arc::clone(&route.waiting).join(u64::MAX);
+        drop(again);
+        assert!(new.leaving());
+        drop(held);
+        assert!(older.leaving());
+        drop(late);
     }
 
     /// The one that goes has its offer from the one connection. That lowers its

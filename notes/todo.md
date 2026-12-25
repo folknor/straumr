@@ -179,10 +179,11 @@ code of their own, which is not listed here.
 - **ML-DSA only by choice, in private TLS 1.3.** When it should be required is in
   straumr#25.
   Bench: PARTLY - `brokkr bench tls-negotiation --versions tls13 --identity ecdsa-p256,mldsa65` (kv.us_per_handshake, kv.server_bytes_per_handshake) for the cost. When to require it is not a matter of time.
-- **The HTTP client neither retries nor looks up proxies by itself.** Only the
+- **The HTTP client neither retries nor looks up proxies unless it is told to.** Only the
   application knows whether a request can be repeated.
-  `Error::unprocessed()` tells when one was certainly not processed.
-  Bench: COVERED - `brokkr bench http-stale --close unanswered,behind --driver blocking,tokio`, failures, failures_unprocessed and peer_requests. A replay in the client would show as failures = 0 with as many requests at the origin. See straumr#54.
+  `Error::unprocessed()` tells when one was certainly not processed, and
+  `Replay::StaleConnection` repeats a request once whose pooled connection was gone.
+  Bench: COVERED - `brokkr bench http-stale --close unanswered,behind --driver blocking,tokio --replay no,yes`, failures, replays and peer_requests.
 - **No NTLMv1 or LM, and no `auth-int` in Digest.** The first two are broken, the
   third is hardly used.
   Bench: N/A

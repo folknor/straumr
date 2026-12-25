@@ -156,6 +156,10 @@ impl Engine for H1Engine {
         Ok(self.conn.feed(bytes))
     }
 
+    fn receiving(&self) -> Option<()> {
+        self.began_at.map(drop)
+    }
+
     fn output(&self) -> &[u8] {
         &self.out.bytes[self.out.sent..]
     }

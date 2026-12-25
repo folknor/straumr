@@ -17,6 +17,7 @@ knows both. Most faults this model was made for were in such conversions.
    accessor and does not change the kind.
 2. **No kind says whether to retry.** `straumr_http::Error::unprocessed` says that nobody
    acted on the HTTP request. Nothing says that repeating the operation is a good idea.
+   Whether the client does so is a setting of the caller's, `Replay`, and no kind.
 3. **What is not known is `None`, or false with that meaning.** No error starts out with a
    reassuring default.
 4. **"Could not check" is not "refused", and a wrong setting is not the peer's fault.** A
@@ -209,9 +210,24 @@ can fail, under one lock, so that no two moments mix. What is uncertain counts a
 `MaybeSent`. After a redirect `dispatch()` is the furthest that any request of the call came,
 and at least `MaybeSent`. A dial that failed for several requests says nothing of any of them.
 
-Both speak of one request, or of one call to send with its redirects. That a later request
-of the same operation could not be made says nothing of an earlier one. Every error from
-making or sending a request and from its response has a `dispatch()`. `None` establishes
+Under `Replay::StaleConnection` the client makes a request again, once, whose pooled connection
+was gone. The kind of the failure and the record of that attempt alone decide, and not the
+evidence that an error has: a call that was redirected before has no `unprocessed()` any more, and the attempt can have it all the same.
+A part of an answer rules it out, since the server had begun on this very request then. A request
+that never began on a connection that is gone goes to another, whatever ended that one: it was
+about others. The new connection has to have come into the pool after the old one was lost. That
+moment is recorded with the connection, so all who lose it together have the same one, and
+a connection that one of them has opened is new enough for the others.
+
+The failure of the first attempt is not dropped. `lost_attempts()` has it, on the response and
+on a later error, with the evidence of that attempt alone. The later error speaks for all: its
+`dispatch()` is the furthest, and it is `unprocessed()` only if every attempt was. Its kind,
+origin, stream and connection are those of the last.
+
+`dispatch()` and `unprocessed()` speak of one request, or of one call to send with its
+redirects. That a later request of the same operation could not be made says nothing of an
+earlier one. Every error from making or sending a request and from its response has a
+`dispatch()`. `None` establishes
 neither that something was sent nor that nothing was. What a cause says of its request
 belongs to that cause. So an `io::Error` becomes the client's own error again only if its
 payload is one that a response gave as a reader, which `Response` marks where it makes one.
@@ -362,8 +378,9 @@ The identifier of an unsupported extension is not printed either:
 
 - **A verdict on retrying**, as a kind or a method. "Not sent" and "refused unprocessed"
   ask for the same action, and whether a second try is wanted depends on what only the
-  caller knows. No request or operation of the application is made again by itself. Other
-  routes and further connections for a login come before it.
+  caller knows. No request or operation of the application is made again unless the
+  caller asked for it beforehand, as with `Replay`. Other routes and further connections for
+  a login come before it.
 - **Finding the TLS error by a search through the chain.** It finds that of another
   connection.
 - **The origin in the messages of straumr-http.** No error of the network crates has a

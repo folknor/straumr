@@ -48,6 +48,11 @@ mod body;
     feature = "high-level-client",
     any(feature = "blocking", feature = "tokio")
 ))]
+mod builder;
+#[cfg(all(
+    feature = "high-level-client",
+    any(feature = "blocking", feature = "tokio")
+))]
 mod client;
 #[cfg(all(
     feature = "high-level-client",
@@ -103,12 +108,13 @@ driver_items! {
 #[cfg(feature = "high-level-client")]
 driver_items! {
     pub use body::{Body, Multipart};
+    pub use builder::RequestBuilder;
     pub use bytes::Bytes;
     #[cfg(feature = "blocking")]
     pub use client::{BlockingClient, BlockingResponse};
     pub use client::{
-        Client, Config, IdlePool, ProtocolPolicy, Redirect, RedirectRefusal, ReservedHeader,
-        Response, SchemePolicy,
+        Client, Config, IdlePool, ProtocolPolicy, Redirect, RedirectRefusal, Replay,
+        ReservedHeader, Response, SchemePolicy,
     };
     pub use http::{self, HeaderMap, Method, StatusCode};
     #[cfg(unix)]

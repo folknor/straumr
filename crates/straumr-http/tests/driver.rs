@@ -1173,11 +1173,9 @@ fn driver_policy() {
     );
     assert!(resume::download("http://localhost", 3, "W/\"x\"").is_err());
     assert!(resume::upload("http://localhost", u64::MAX, 10, Body::bytes(b"a")).is_err());
-    assert!(
-        Multipart::new()
-            .part("file", Some("bad\r\nInjected"), "text/plain", Body::empty())
-            .is_err()
-    );
+    let form = Multipart::new().part("file", Some("bad\r\nInjected"), "text/plain", Body::empty());
+    let request = Request::get("http://localhost").unwrap();
+    assert!(request.multipart(form).is_err());
     let closed = straumr_test_support::ClosedPort::new();
     let error = BlockingClient::new(Config {
         addresses: [("localhost".into(), closed.address())].into(),

@@ -59,6 +59,7 @@ fn actual() -> Vec<Row> {
         connector: _,
         resolver,
         redirects,
+        replay,
         scheme_policy,
         wire_limit,
         decode,
@@ -95,6 +96,10 @@ fn actual() -> Vec<Row> {
         Redirect::Manual => "manual",
         Redirect::SameOrigin(_) => "same origin",
         Redirect::Follow(_) => "followed",
+    };
+    let replay = match replay {
+        Replay::Never => "never",
+        Replay::StaleConnection => "once",
     };
     let scheme_policy = match scheme_policy {
         SchemePolicy::Any => "any HTTP or HTTPS origin",
@@ -137,6 +142,7 @@ fn actual() -> Vec<Row> {
         ("connector", "direct".to_owned()),
         ("resolver", "system resolver".to_owned()),
         ("redirects", redirects.to_owned()),
+        ("replay", replay.to_owned()),
         ("scheme_policy", scheme_policy.to_owned()),
         ("wire_limit", bytes(wire_limit.0)),
         (

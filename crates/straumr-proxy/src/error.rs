@@ -350,8 +350,8 @@ reasons! {
         DuplicateProxyAuthorization => "duplicate proxy authorization",
         TotalLimit => "proxy total limit",
         LoginLimit => "proxy login limit",
-        /// An entry of a [`LoginPolicy`](crate::LoginPolicy) is no host.
         LoginHeaders => "header fields in a default proxy login",
+        /// An entry of a [`LoginPolicy`](crate::LoginPolicy) is no host.
         LoginHost => "host in a login policy",
         UnresolvedSocks4Target => "unresolved target for a socks4 proxy",
         UnresolvedSocks5Target => "unresolved target for a socks5 proxy",

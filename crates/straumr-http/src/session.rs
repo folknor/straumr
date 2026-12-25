@@ -30,7 +30,7 @@ mod waiting;
 pub(crate) use home::{Home, HomeId};
 
 use pipe::{Bin, Capacity, Ending, Expiry, Job, Line, Next};
-pub(crate) use pipe::{Entry, Head, Progress, Reservation};
+pub(crate) use pipe::{Entry, Head, Loss, Progress, Reservation, failure};
 pub(crate) use slots::{Slot, Slots};
 use waiting::Calls;
 pub(crate) use waiting::{Waiter, Waiting};
@@ -64,7 +64,10 @@ mod pipe {
     use futures_util::task::AtomicWaker;
     use std::{
         collections::VecDeque,
-        sync::{Mutex, PoisonError, Weak, atomic::AtomicUsize},
+        sync::{
+            Mutex, PoisonError, Weak,
+            atomic::{AtomicU64, AtomicUsize},
+        },
     };
 
     #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -112,6 +115,13 @@ mod pipe {
         /// done with the wire, which every one is by [`Self::settle`], whether it
         /// ended, was refused or was given up.
         goaway: Option<PeerGoAway>,
+        /// When the pool lost the connection: a number in the same order as
+        /// [`Site::opened`], from the step in which it stopped being open. An
+        /// exchange has it from here as it has the `goaway`, so all that go down
+        /// with one connection have the same, whenever their callers run. `None`
+        /// also if it was over before it was in the pool, where nobody else had a
+        /// place on it.
+        retired: Option<u64>,
     }
     /// What a connection shares with others of its origin. With it, the last
     /// caller can retire an excess connection without taking the pool lock or
@@ -125,6 +135,13 @@ mod pipe {
         waiting: Arc<Waiting>,
         /// The connection itself, to put on that list.
         cap: Weak<Capacity>,
+        /// When it came into the pool, in the order of `count`.
+        opened: u64,
+        /// The pool's, for what comes in and what goes.
+        count: Arc<AtomicU64>,
+    }
+    fn number(count: &AtomicU64) -> u64 {
+        count.fetch_add(1, SeqCst) + 1
     }
     impl Site {
         /// Whether the connection, which is idle, may stay open. The answer
@@ -140,7 +157,7 @@ mod pipe {
             if self.permit {
                 self.waiting.forget(&self.cap);
             }
-            self.permit || self.waiting.keep(&self.cap)
+            self.permit || self.waiting.keep(&self.cap, self.opened)
         }
         fn leave_idle(&mut self) {
             if std::mem::take(&mut self.permit) {
@@ -161,7 +178,7 @@ mod pipe {
         /// Offers what is free to the callers that wait.
         fn offer(&self) -> Calls {
             match &self.site {
-                Some(site) => site.waiting.offer(&site.cap, self.free()),
+                Some(site) => site.waiting.offer(&site.cap, site.opened, self.free()),
                 None => Calls::default(),
             }
         }
@@ -186,7 +203,7 @@ mod pipe {
             }
             if from.on_wire() && !to.on_wire() {
                 self.leases -= 1;
-                place.pipe.progress.over(self.goaway);
+                place.pipe.progress.over(self.goaway, self.retired);
             }
             from
         }
@@ -224,8 +241,17 @@ mod pipe {
         }
         fn drain(&mut self, reason: Retirement) {
             self.leave_idle();
+            self.retire();
             self.state.drain(reason);
             self.trim();
+        }
+        /// Before the state changes, for good. The first time is what counts.
+        fn retire(&mut self) {
+            if self.state == ConnState::Open
+                && let Some(site) = &self.site
+            {
+                self.retired = Some(number(&site.count));
+            }
         }
         fn idle(&self) -> bool {
             self.state == ConnState::Open && self.used == 0
@@ -264,7 +290,7 @@ mod pipe {
     }
 
     /// The kind of a connection's error as diagnostics have it.
-    pub(super) fn failure(error: &Error) -> HttpFailure {
+    pub(crate) fn failure(error: &Error) -> HttpFailure {
         use ErrorKind as Kind;
         match error.kind() {
             Kind::Limit(_) => HttpFailure::Limit,
@@ -318,6 +344,10 @@ mod pipe {
             self.shared.lock().unwrap_or_else(PoisonError::into_inner)
         }
         #[cfg(test)]
+        pub(super) fn retired(&self) -> Option<u64> {
+            self.lock().retired
+        }
+        #[cfg(test)]
         pub(super) fn set_max(&self, max: usize) {
             self.update(max, None, None);
         }
@@ -349,7 +379,10 @@ mod pipe {
         pub(super) fn withdraw(&self, waiter: u64) -> Calls {
             let shared = self.lock();
             let calls = match &shared.site {
-                Some(site) => site.waiting.withdraw(&site.cap, shared.free(), waiter),
+                Some(site) => {
+                    let (cap, free) = (&site.cap, shared.free());
+                    site.waiting.withdraw(cap, site.opened, free, waiter)
+                }
                 None => Calls::default(),
             };
             drop(shared);
@@ -364,7 +397,9 @@ mod pipe {
             let Some(site) = &shared.site else {
                 return Deadline::NEVER;
             };
-            let (calls, next) = site.waiting.lapse(&site.cap, shared.free(), now);
+            let (calls, next) = site
+                .waiting
+                .lapse(&site.cap, site.opened, shared.free(), now);
             drop(shared);
             drop(calls);
             next
@@ -500,6 +535,7 @@ mod pipe {
             let admitted = shared.state.admits();
             let settling = std::mem::take(&mut shared.settling);
             shared.leave_idle();
+            shared.retire();
             shared.state = ConnState::Closed(reason);
             shared.trim();
             let failure = ending.as_ref().map(|ending| ending.failure);
@@ -705,14 +741,25 @@ mod pipe {
         pub fn leaving(&self) -> bool {
             self.cap.leaving()
         }
-        /// Installed at checkin while the initial reservation is held.
-        pub fn join(&self, idle_room: Arc<AtomicUsize>, waiting: Arc<Waiting>) {
-            self.cap.lock().site = Some(Site {
+        /// Installed at checkin while the initial reservation is held. Returns when
+        /// that was, in the order of `count`.
+        pub fn join(
+            &self,
+            idle_room: Arc<AtomicUsize>,
+            waiting: Arc<Waiting>,
+            count: &Arc<AtomicU64>,
+        ) -> u64 {
+            let mut shared = self.cap.lock();
+            let opened = number(count);
+            shared.site = Some(Site {
                 idle_room,
                 permit: false,
                 waiting,
                 cap: Arc::downgrade(&self.cap),
+                opened,
+                count: Arc::clone(count),
             });
+            opened
         }
         #[cfg(test)]
         pub fn idle(&self) -> bool {
@@ -987,10 +1034,14 @@ mod pipe {
         begun: Option<Begun>,
         /// A response head came, an interim one included.
         answered: bool,
+        /// Something of an answer came, perhaps not even a whole head.
+        answering: bool,
         /// The peer gave its word that it did nothing with the request.
         refused: bool,
         /// The last `GOAWAY` on the connection when this was done with the wire.
         goaway: Option<PeerGoAway>,
+        /// When the pool lost the connection, if it had by then.
+        retired: Option<u64>,
     }
     #[derive(Clone, Copy)]
     struct Begun {
@@ -1002,6 +1053,21 @@ mod pipe {
         fn dispatch(&self) -> Dispatch {
             self.dispatch.unwrap_or(Dispatch::MaybeSent)
         }
+        /// Nobody acted on the request of this one exchange.
+        fn unprocessed(&self) -> bool {
+            !self.answered && (self.refused || self.dispatch() == Dispatch::NotSent)
+        }
+    }
+    /// What there is to know of an exchange that has failed, for whoever would make
+    /// its request again.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct Loss {
+        /// Nothing came that belongs to an answer.
+        pub silent: bool,
+        /// Nobody acted on it, whatever became of the redirects before it.
+        pub unprocessed: bool,
+        /// When the pool lost the connection, if it has.
+        pub retired: Option<u64>,
     }
     impl Progress {
         fn lock(&self) -> std::sync::MutexGuard<'_, Record> {
@@ -1037,8 +1103,21 @@ mod pipe {
             self.lock().answered
         }
         /// The exchange is done with the wire. What comes there later is not about it.
-        fn over(&self, goaway: Option<PeerGoAway>) {
-            self.lock().goaway = goaway;
+        fn over(&self, goaway: Option<PeerGoAway>, retired: Option<u64>) {
+            let mut record = self.lock();
+            record.goaway = goaway;
+            record.retired = retired;
+        }
+        pub(super) fn answering(&self) {
+            self.lock().answering = true;
+        }
+        pub(crate) fn loss(&self) -> Loss {
+            let record = *self.lock();
+            Loss {
+                silent: !record.answered && !record.answering,
+                unprocessed: record.unprocessed(),
+                retired: record.retired,
+            }
         }
         pub(super) fn refused(&self) {
             self.lock().refused = true;
@@ -1070,9 +1149,7 @@ mod pipe {
                 .fold(own, Dispatch::max);
             let evidence = Evidence {
                 dispatch: furthest,
-                unprocessed: !redirected
-                    && !record.answered
-                    && (record.refused || own == Dispatch::NotSent),
+                unprocessed: !redirected && record.unprocessed(),
                 reused: record.begun.map(|begun| begun.reused),
                 redirected,
                 goaway: record.goaway,
@@ -1511,7 +1588,8 @@ trait Engine: Send + 'static {
     fn goaway(&self) -> Option<PeerGoAway> {
         None
     }
-    /// An exchange whose input is still too short to produce an event.
+    /// An exchange that some input belongs to which is still too short to produce an
+    /// event.
     fn receiving(&self) -> Option<Self::Key> {
         None
     }
@@ -1726,6 +1804,7 @@ impl<E: Engine> Session<E> {
                 && let Some(x) = self.active.get_mut(&key)
             {
                 x.idle_end = Deadline::after(now, self.cfg.idle_timeout);
+                x.job.pipe().progress.answering();
             }
             if n == bytes.len() {
                 return Ok(());
@@ -2633,7 +2712,8 @@ mod tests {
 
         let room = Arc::new(AtomicUsize::new(1));
         let (mut w, first) = wired(h1);
-        w.entry.join(Arc::clone(&room), Arc::default());
+        w.entry
+            .join(Arc::clone(&room), Arc::default(), &Arc::default());
         drop(first);
         assert_eq!(room.load(SeqCst), 0);
         let next = w.entry.reserve().unwrap();
@@ -2642,7 +2722,7 @@ mod tests {
         w.received(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap();
         let (_, reader) = call.answer().unwrap();
         let (other, held, _line) = Entry::open(1, None, None);
-        other.join(Arc::clone(&room), Arc::default());
+        other.join(Arc::clone(&room), Arc::default(), &Arc::default());
         drop(held);
         assert!(other.idle());
         let woken = Arc::new(Woken::default());
@@ -4958,8 +5038,8 @@ mod tests {
         let bombs = || {
             let form = Multipart::new()
                 .part("a", None, "text/plain", body_bomb())
-                .and_then(|form| form.part("b", None, "text/plain", body_bomb()));
-            form.unwrap().finish().unwrap().0
+                .part("b", None, "text/plain", body_bomb());
+            form.finish().unwrap().0
         };
         // The peer breaks the rules after our write failed, or does not.
         for frame in [&PING[..], &SETTINGS] {

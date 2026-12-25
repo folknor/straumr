@@ -104,11 +104,10 @@ fn interop_payloads() {
     both(|p| {
         let c = BlockingClient::new(p.config());
         let part = Body::reader(Cursor::new(vec![65; 50000]), Some(50000));
-        let form = Multipart::new()
-            .text("field", "yo")
-            .unwrap()
-            .part("upload", Some("a.txt"), "text/plain", part)
-            .unwrap();
+        let form =
+            Multipart::new()
+                .text("field", "yo")
+                .part("upload", Some("a.txt"), "text/plain", part);
         let req = p
             .post("/details")
             .multipart(form)

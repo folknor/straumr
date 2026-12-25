@@ -56,6 +56,12 @@ pub enum Event {
     HttpRedirect {
         cross_origin: bool,
     },
+    /// The client is about to make a request again, since the pooled connection that it
+    /// was given was gone. Only one that is set to do so does.
+    HttpReplay {
+        /// How the first attempt failed.
+        failure: HttpFailure,
+    },
     ProxyBypassEntrySkipped,
     /// The settings ask for automatic discovery, and nothing here can evaluate a
     /// PAC script. No network was asked.
@@ -437,6 +443,7 @@ impl Event {
             | Self::HttpPingTimeout
             | Self::HttpTlsFailed { .. }
             | Self::HttpRedirect { .. }
+            | Self::HttpReplay { .. }
             | Self::ProxyDiscoveryEngineMissing
             | Self::ProxyLoginExhausted
             | Self::ProxyPasswordBackoff

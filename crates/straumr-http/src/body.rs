@@ -177,12 +177,23 @@ impl AsyncRead for Checked {
     }
 }
 
-/// Streaming multipart/form-data with per-part length enforcement. Its errors are
-/// about a request that was never sent, as those of [`Request`].
-#[derive(Default)]
+/// Streaming multipart/form-data with per-part length enforcement.
+///
+/// Its methods do not fail. The first part that cannot be sent takes the place of all
+/// others, and [`Request::multipart`] returns the error, which is about a request
+/// that was never sent, as those of [`Request`].
+#[must_use]
 pub struct Multipart {
     boundary_salt: Option<[u8; 16]>,
-    parts: Vec<(String, Body)>,
+    parts: Result<Vec<(String, Body)>>,
+}
+impl Default for Multipart {
+    fn default() -> Self {
+        Self {
+            boundary_salt: None,
+            parts: Ok(Vec::new()),
+        }
+    }
 }
 impl Multipart {
     pub fn new() -> Self {
@@ -194,16 +205,21 @@ impl Multipart {
         self.boundary_salt = Some(salt);
         self
     }
-    pub fn text(self, name: &str, value: impl Into<Vec<u8>>) -> Result<Self> {
+    pub fn text(self, name: &str, value: impl Into<Vec<u8>>) -> Self {
+        // The conversion is the caller's, and has no use any more.
+        if self.parts.is_err() {
+            return self;
+        }
         self.part(name, None, "text/plain; charset=utf-8", Body::bytes(value))
     }
-    pub fn part(
-        mut self,
-        name: &str,
-        filename: Option<&str>,
-        mime: &str,
-        body: Body,
-    ) -> Result<Self> {
+    pub fn part(mut self, name: &str, filename: Option<&str>, mime: &str, body: Body) -> Self {
+        self.parts = self.parts.and_then(|mut parts| {
+            parts.push((Self::head(name, filename, mime)?, body));
+            Ok(parts)
+        });
+        self
+    }
+    fn head(name: &str, filename: Option<&str>, mime: &str) -> Result<String> {
         fn quote(s: &str) -> Result<String> {
             if s.chars().any(char::is_control) {
                 return Err(Unbuilt::Invalid(InvalidRequest::PartName).into());
@@ -216,10 +232,10 @@ impl Multipart {
             head.push_str(&format!("; filename=\"{}\"", quote(file)?));
         }
         head.push_str(&format!("\r\nContent-Type: {mime}\r\n\r\n"));
-        self.parts.push((head, body));
-        Ok(self)
+        Ok(head)
     }
     pub(crate) fn finish(self) -> Result<(Body, String)> {
+        let given = self.parts?;
         let salt = match self.boundary_salt {
             Some(salt) => salt,
             None => {
@@ -237,7 +253,7 @@ impl Multipart {
         let boundary = format!("straumr-{:032x}", u128::from_le_bytes(salt));
         let mut len = Some(0u64);
         let mut parts = std::collections::VecDeque::new();
-        for (head, body) in self.parts {
+        for (head, body) in given {
             let prefix = format!("--{boundary}\r\n{head}").into_bytes();
             len = len
                 .zip(body.length)
