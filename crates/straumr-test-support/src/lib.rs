@@ -7,10 +7,12 @@ mod counting;
 pub use counting::{Counting, Heap, Measured, allocations, live_bytes, measure};
 
 mod clock;
+mod machine;
 mod net;
 mod peer;
 mod wait;
 pub use clock::HandClock;
+pub use machine::{is_test_machine, on_test_machine};
 pub use net::ClosedPort;
 pub use peer::{Peer, accept_until};
 pub use wait::{eventually, guarded, patience, watched};

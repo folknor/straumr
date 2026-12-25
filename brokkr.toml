@@ -296,6 +296,18 @@ region = "code"
 test_code = "skip"
 message = "add the codepoint to the codec's u16_id! table and use its name"
 
+# A peer's ECDHE share is read in one place, so the same bad one gets the same alert in both
+# versions, from both roles and as half of a hybrid.
+[[textlint]]
+name = "tls-peer-share-owner"
+pattern = '\b(?:BoxedEcPublicKey::from_sec1|X25519PublicKey::from_bytes)\b|\.diffie_hellman\('
+require_live_paths = true
+paths = ["crates/straumr-tls/src/tls/conn/**/*.rs", "crates/straumr-tls/src/tls/connection/**/*.rs", "crates/straumr-tls/src/tls/crypto/**/*.rs"]
+exclude = ["crates/straumr-tls/src/tls/crypto/kex/ecdhe.rs"]
+region = "code"
+test_code = "skip"
+message = "agree on the secret with EcdheKey in crates/straumr-tls/src/tls/crypto/kex/ecdhe.rs"
+
 # Handshake state the engines derive in one step is held in one type
 # (`Session12`, `HandshakeKeys`, `ClientFinishKeys`), so no handler unwraps a
 # field on the promise that an earlier handler set it. No `region`: under "code"
@@ -391,7 +403,7 @@ paths = ["crates/**/*.rs"]
 exclude = ["crates/straumr-tls/tests/support/trust.rs"]
 region = "code"
 allow_marker = "// machine trust"
-message = "take the trust from test_trust in crates/straumr-tls/tests/support/trust.rs"
+message = "take the trust from test_trust in crates/straumr-tls/tests/support/trust.rs, within straumr_test_support::on_test_machine"
 
 [manifest]
 lints_workspace_required = true
@@ -687,7 +699,7 @@ name = "test-environment-owners"
 pattern = '"STRAUMR_[A-Z_]+"'
 require_live_paths = true
 paths = ["crates/**/*.rs"]
-exclude = ["crates/straumr-test-support/src/lib.rs", "crates/straumr-test-support/src/wait.rs", "crates/straumr-tls/src/cpu.rs", "crates/straumr-ws/tests/support/test_env.rs"]
+exclude = ["crates/straumr-test-support/src/lib.rs", "crates/straumr-test-support/src/machine.rs", "crates/straumr-test-support/src/wait.rs", "crates/straumr-tls/src/cpu.rs", "crates/straumr-ws/tests/support/test_env.rs"]
 message = "declare the variable in its test environment owner and document it in docs/test-environment.md"
 
 # CI lists what a run has skipped, and goes by how such a line begins. One helper writes

@@ -64,6 +64,9 @@ tungstenite = { version = "0.30.0", default-features = false }
 ureq = { version = "3.6.0", default-features = false }
 url = "2.5.9"
 webpki-root-certs = "1.0.12"
+# What webpki-root-certs leaves out: the name constraints that Mozilla imposes. For a
+# test of straumr-tls.
+webpki-roots = "1.0.12"
 windows-sys = "0.101.0"
 # The other side of straumr-server's DEFLATE tests and straumr-fuzz's gzip target.
 # Its default features would take memory from the C library.

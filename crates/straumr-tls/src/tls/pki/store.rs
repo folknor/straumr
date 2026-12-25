@@ -3,7 +3,7 @@
 use super::error::{CertificateReason, StoreError};
 use super::search::IssuerKey;
 use crate::x509::cert::{CaConstraints, ParsedCert, PolicyLimits};
-use crate::x509::{AnyPublicKey, Certificate, KeyUsage, cert::CaRole};
+use crate::x509::{AnyPublicKey, Certificate, KeyUsage, NameConstraints, cert::CaRole};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -39,6 +39,10 @@ pub(crate) struct TrustAnchor {
     key_usage: KeyUsage,
     pub(super) constraints: CaConstraints,
     pub(super) policy_limits: PolicyLimits,
+    /// What whoever published the root allows it, which the certificate does not say.
+    /// It holds beside the constraints of the certificate, not in their place: a
+    /// name has to be within both.
+    imposed: Option<NameConstraints>,
 }
 
 impl TrustAnchor {
@@ -64,11 +68,17 @@ impl TrustAnchor {
             key_usage: cert.usage,
             constraints: cert.constraints,
             policy_limits: cert.policies.limits,
+            imposed: None,
         })
     }
 
     pub(super) fn usage(&self) -> KeyUsage {
         self.key_usage
+    }
+
+    /// The name constraints for everything below it, each to be met by itself.
+    pub(crate) fn names(&self) -> impl Iterator<Item = &NameConstraints> {
+        self.constraints.names.iter().chain(&self.imposed)
     }
 
     /// Whether it may issue certificates. If not, it is trusted as itself alone.
@@ -151,11 +161,35 @@ impl RootCertStore {
     /// parse is rejected rather than added with its constraints silently
     /// ignored.
     ///
+    /// Mozilla trusts a few roots only for some names, without a word of it in the
+    /// certificate. What is loaded from a bundle keeps to that. A root added here is trusted as
+    /// the certificate says, also if a bundle has it too.
+    ///
     /// [`StoreError`] distinguishes invalid certificates, unsupported critical
     /// extensions and key usages that the kind of key rules out.
     pub fn add_der(&mut self, der: Vec<u8>) -> Result<(), StoreError> {
         let cert = Certificate::from_der(der).map_err(StoreError::Certificate)?;
         self.add_certificate(&cert)
+    }
+
+    /// Adds a root out of a bundle that somebody else put together. `imposed` says by the
+    /// SHA-256 fingerprint which names it is good for, beyond what it says itself.
+    #[cfg(any(
+        feature = "webpki-roots",
+        feature = "native-roots",
+        feature = "system-trust",
+        test
+    ))]
+    pub(crate) fn add_imported(
+        &mut self,
+        der: &[u8],
+        imposed: impl FnOnce(&[u8; 32]) -> Option<NameConstraints>,
+    ) -> Result<(), StoreError> {
+        let parsed = Certificate::decode_checked(der).map_err(StoreError::Certificate)?;
+        let mut anchor = TrustAnchor::new(parsed)?;
+        anchor.imposed = imposed(&anchor.cert_sha256);
+        self.add_anchor(anchor);
+        Ok(())
     }
 
     /// Adds a trust anchor from a PEM-encoded root certificate.
@@ -173,10 +207,19 @@ impl RootCertStore {
     pub(crate) fn add_anchor(&mut self, anchor: TrustAnchor) {
         // Bundled, installed and caller-supplied roots can overlap. A renewal
         // can share both name and key, so compare the whole certificate.
-        if self
-            .anchors_with_subject(&anchor.subject_der)
-            .any(|known| known.cert_sha256 == anchor.cert_sha256)
+        let mut same_name = self
+            .by_subject
+            .get(&anchor.subject_der)
+            .into_iter()
+            .flatten();
+        if let Some(&known) =
+            same_name.find(|&&i| self.anchors[i].cert_sha256 == anchor.cert_sha256)
         {
+            // The store trusts what any source grants. So a root that is also there
+            // without a limit has none, in whichever order the two came.
+            if anchor.imposed.is_none() && self.anchors[known].imposed.is_some() {
+                Arc::make_mut(&mut self.anchors)[known].imposed = None;
+            }
             return;
         }
         Arc::make_mut(&mut self.by_subject)
@@ -324,6 +367,125 @@ impl RootCertStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A limit from outside of the certificate binds all below the root and holds beside
+    /// the certificate's own. A root that is granted without it as well is free of it,
+    /// in either order, and copies of the store made before keep it.
+    #[test]
+    fn an_imposed_constraint_holds_until_the_root_is_granted_without() {
+        use crate::tls::{CertificatePolicy, Error, NameForm, ReferenceName};
+        use crate::x509::KeyUsageBits as Ku;
+        use crate::x509::{
+            CertSigner, DistinguishedName, DnsSubtree, GeneralName, NameSubtrees, Time, Validity,
+            extension::{basic_constraints, key_usage, name_constraints, subject_alt_name},
+        };
+        let key = |seed| crate::test_util::p384_key(seed);
+        let (ca, middle, leaf) = (key(b"ca"), key(b"middle"), key(b"leaf"));
+        let (ca, middle) = (CertSigner::Ecdsa(&ca), CertSigner::Ecdsa(&middle));
+        let leaf_key = CertSigner::Ecdsa(&leaf).public_key();
+        let named = DistinguishedName::common_name;
+        let valid = Validity::new(
+            Time::utc(2024, 1, 1, 0, 0, 0),
+            Time::utc(2034, 1, 1, 0, 0, 0),
+        );
+        let now = Time::utc(2026, 1, 1, 0, 0, 0);
+        let issuing = || alloc::vec![basic_constraints(true, None), key_usage(Ku::KEY_CERT_SIGN)];
+        let imposed = |_: &[u8; 32]| {
+            Some(NameConstraints {
+                permitted: NameSubtrees {
+                    dns: alloc::vec![DnsSubtree::from(".tr")],
+                    ..NameSubtrees::default()
+                },
+                ..NameConstraints::default()
+            })
+        };
+        // The root's own constraint permits what follows, or a part of it.
+        for own in [None, Some("example.tr")] {
+            let mut extensions = issuing();
+            let own_names = own.map(|name| GeneralName::Dns(name.into()));
+            extensions.extend(own_names.map(|name| name_constraints(&[name], &[])));
+            let root = Certificate::self_signed_with_extensions(
+                &ca,
+                &named("root"),
+                &valid,
+                1,
+                &extensions,
+            )
+            .unwrap();
+            let between = Certificate::issue_with_extensions(
+                &ca,
+                &named("root"),
+                &named("middle"),
+                &middle.public_key(),
+                &valid,
+                2,
+                &issuing(),
+            )
+            .unwrap();
+            let verdict = |store: &RootCertStore, host: &str, direct: bool| {
+                let (signer, issuer) = if direct {
+                    (&ca, "root")
+                } else {
+                    (&middle, "middle")
+                };
+                let leaf = Certificate::issue_with_extensions(
+                    signer,
+                    &named(issuer),
+                    &named("leaf"),
+                    &leaf_key,
+                    &valid,
+                    3,
+                    &[
+                        basic_constraints(false, None),
+                        key_usage(Ku::DIGITAL_SIGNATURE),
+                        subject_alt_name(&[GeneralName::Dns(host.into())]),
+                    ],
+                )
+                .unwrap();
+                let mut chain = alloc::vec![leaf.to_der().to_vec()];
+                if !direct {
+                    chain.push(between.to_der().to_vec());
+                }
+                let name = ReferenceName::parse(host).unwrap();
+                let policy = CertificatePolicy::new(store.clone());
+                match policy.verify_server_chain(&chain, &name, &now) {
+                    Ok(()) => true,
+                    Err(Error::Certificate(refusal)) => {
+                        let expected = CertificateReason::NameConstraint(NameForm::Dns);
+                        assert_eq!(refusal.reason(), &expected);
+                        false
+                    }
+                    Err(other) => panic!("{other:?}"),
+                }
+            };
+            let der = root.to_der();
+            let mut limited = RootCertStore::new();
+            limited.add_imported(der, imposed).unwrap();
+            let before = limited.clone();
+            // Once more with the limit changes nothing.
+            limited.add_imported(der, imposed).unwrap();
+            let mut last = limited.clone();
+            last.add_der(der.to_vec()).unwrap();
+            let mut first = RootCertStore::new();
+            first.add_der(der.to_vec()).unwrap();
+            first.add_imported(der, imposed).unwrap();
+            for (store, is_limited) in [
+                (&limited, true),
+                (&before, true),
+                (&last, false),
+                (&first, false),
+            ] {
+                assert_eq!(store.len(), 1);
+                for direct in [true, false] {
+                    for host in ["a.example.tr", "other.tr", "example.com", "a.tr.example"] {
+                        let within = own.is_none_or(|own| host.ends_with(own));
+                        let within = within && (!is_limited || host.ends_with(".tr"));
+                        assert_eq!(verdict(store, host, direct), within, "{own:?} {host}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn malformed_certificate_never_matches_distrust() {

@@ -1,22 +1,27 @@
 use super::*;
-use crate::tls::opts::EngineCommon;
+use crate::tls::opts::{ClientCommon, ServerCommon};
 use crate::tls::plan::CertificateRequestPlan;
 use alloc::sync::Arc;
 
 macro_rules! fixture_options {
-    ($($ty:ty),*) => { $(
+    ($($ty:ty, $common:ty;)*) => { $(
         impl $ty {
-            pub(in crate::tls::conn) fn options(&mut self) -> &mut EngineCommon {
+            pub(in crate::tls::conn) fn options(&mut self) -> &mut $common {
                 Arc::make_mut(&mut self.common)
             }
-            pub(in crate::tls::conn) fn configure(mut self, change: impl FnOnce(&mut EngineCommon)) -> Self {
+            pub(in crate::tls::conn) fn configure(mut self, change: impl FnOnce(&mut $common)) -> Self {
                 change(self.options());
                 self
             }
         }
     )* };
 }
-fixture_options!(ClientConfig, ClientConfig12, ServerConfig, ServerConfig12);
+fixture_options!(
+    ClientConfig, ClientCommon;
+    ClientConfig12, ClientCommon;
+    ServerConfig, ServerCommon;
+    ServerConfig12, ServerCommon;
+);
 
 impl ServerConfig12 {
     /// Has clients authenticate by another policy.

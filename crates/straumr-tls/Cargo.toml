@@ -68,6 +68,7 @@ serde_json.workspace = true
 # that only works while the standard library has the sole impl.
 # gzip shows that a cut under a compressed body is still told as one.
 ureq = { workspace = true, features = ["gzip", "json"]}
+webpki-roots.workspace = true
 
 [[example]]
 name = "https_get"

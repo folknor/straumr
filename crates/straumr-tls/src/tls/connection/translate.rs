@@ -10,11 +10,9 @@ use super::super::config::{
 };
 use super::super::conn;
 use super::super::error::{AlertDescription, Error};
-use super::super::groups;
-use super::super::opts::{EngineCommon, EngineIdentity};
+use super::super::opts::{ClientCommon, EngineCommon, EngineIdentity, ServerCommon};
 use super::super::plan::{ClientPlan, ServerPlan};
 use super::super::policy::{Offer, Resolved};
-use super::super::version::ProtocolVersion;
 use super::super::{
     CertificateError, CertificateReason, CertificateVerifier, ConfigError, EntropySource,
     HandshakeSigner, VerifierError,
@@ -103,7 +101,7 @@ fn entropy(common: &Common) -> Result<Arc<dyn EntropySource>, ConfigError> {
 
 /// What every connection of a [`ClientConfig`](super::super::ClientConfig) is made from.
 pub(crate) struct ClientEngines {
-    pub(crate) common: Arc<EngineCommon>,
+    pub(crate) common: Arc<ClientCommon>,
     pub(crate) plan: ClientPlan,
     /// The plan again, for whoever asks.
     pub(crate) offer: Arc<Offer>,
@@ -121,32 +119,41 @@ impl ClientEngines {
             signatures,
             issuers,
         } = resolved;
+        // Exhaustive, so that no setting is forgotten.
+        let ClientSettings {
+            policy: _,
+            common,
+            identity,
+            roots,
+            server_auth,
+            request_stapled_crl,
+        } = settings;
         // The verifier that runs: that of the platform with what this adds to it, or the
         // one of the caller's that stands beside the built-in check.
-        let verifier: Option<Arc<dyn CertificateVerifier>> = match &settings.server_auth {
+        let verifier: Option<Arc<dyn CertificateVerifier>> = match server_auth {
             ServerAuth::Platform(verifier, _) => Some(Arc::new(Platform {
                 verifier: verifier.clone(),
                 policy: signatures.clone(),
                 #[cfg(feature = "system-trust")]
                 issuers: issuers.clone(),
             })),
-            _ => settings.common.certificate_verifier.clone(),
+            _ => common.certificate_verifier.clone(),
         };
-        let identity = settings.identity.as_ref();
-        let common = EngineCommon {
-            roots: settings.roots.clone(),
-            request_stapled_crl: settings.request_stapled_crl,
-            chain_status: settings.server_auth.chain_status(),
-            name_check: settings.server_auth.name_check(),
-            identity: identity.map(|id| Arc::new(EngineIdentity::new(id, &signatures))),
-            ..EngineCommon::of(&settings.common, verifier, signatures, issuers)
-        };
+        let identity = identity.as_ref();
+        let own = identity.map(|id| Arc::new(EngineIdentity::new(id, &signatures)));
         Ok(Self {
-            common: Arc::new(common),
+            common: Arc::new(ClientCommon {
+                core: EngineCommon::new(common, verifier, signatures, issuers),
+                roots: roots.clone(),
+                request_stapled_crl: *request_stapled_crl,
+                chain_status: server_auth.chain_status(),
+                name_check: server_auth.name_check(),
+                identity: own,
+            }),
             offer: Arc::new(Offer::of(&plan)),
             plan,
             signer: identity.and_then(|id| id.signer().cloned()),
-            rng: entropy(&settings.common)?,
+            rng: entropy(common)?,
         })
     }
 
@@ -226,7 +233,7 @@ pub(crate) enum ServerEngine {
 /// What every connection of a [`ServerConfig`](super::super::ServerConfig) is made from.
 pub(crate) struct ServerEngines {
     pub(crate) plan: ServerPlan,
-    pub(crate) common: Arc<EngineCommon>,
+    pub(crate) common: Arc<ServerCommon>,
     pub(crate) engine: ServerEngine,
     pub(crate) signer: Option<Arc<dyn HandshakeSigner>>,
     pub(crate) rng: Arc<dyn EntropySource>,
@@ -242,34 +249,43 @@ impl ServerEngines {
             signatures,
             issuers,
         } = resolved;
-        let identity = Arc::new(EngineIdentity::new(&settings.identity, &signatures));
-        let verifier = settings.common.certificate_verifier.clone();
-        let common = Arc::new(EngineCommon {
-            client_auth: settings.client_auth.clone(),
-            stapled_ocsp_response: settings.stapled_ocsp_response.clone(),
-            prefer_client_order: settings.policy.follows_client_order(),
-            ..EngineCommon::of(&settings.common, verifier, signatures, issuers)
+        // Exhaustive, so that no setting is forgotten.
+        let ServerSettings {
+            policy,
+            common,
+            identity,
+            client_auth,
+            stapled_crl,
+            stapled_ocsp_response,
+            #[cfg(test)]
+            chain_ocsp_responses,
+            #[cfg(test)]
+                unchecked_staples: _,
+        } = settings;
+        let own = Arc::new(EngineIdentity::new(identity, &signatures));
+        let verifier = common.certificate_verifier.clone();
+        let shared = Arc::new(ServerCommon {
+            core: EngineCommon::new(common, verifier, signatures, issuers),
+            client_auth: client_auth.clone(),
+            stapled_ocsp_response: stapled_ocsp_response.clone(),
+            prefer_client_order: policy.follows_client_order(),
         });
         let tls13 = || {
-            let mut config =
-                conn::ServerConfig::from_common(Arc::clone(&common), Arc::clone(&identity));
-            config.stapled_crl.clone_from(&settings.stapled_crl);
-            #[cfg(test)]
-            config
-                .chain_ocsp_responses
-                .clone_from(&settings.chain_ocsp_responses);
-            config.groups = groups::wire(&plan.groups);
-            config.cipher_suites = plan.suites(ProtocolVersion::TLSv1_3);
-            Arc::new(config)
+            Arc::new(conn::ServerConfig::new(
+                Arc::clone(&shared),
+                Arc::clone(&own),
+                &plan,
+                stapled_crl.clone(),
+                #[cfg(test)]
+                chain_ocsp_responses.clone(),
+            ))
         };
         let tls12 = || {
-            let mut config =
-                conn::ServerConfig12::from_common(Arc::clone(&common), Arc::clone(&identity));
-            config.groups = groups::wire12(&plan.groups);
-            config.cipher_suites = plan.suites(ProtocolVersion::TLSv1_2);
-            // The sentinel is about what the server could have done.
-            config.supports_tls13 = plan.versions != Versions::Tls12;
-            Arc::new(config)
+            Arc::new(conn::ServerConfig12::new(
+                Arc::clone(&shared),
+                Arc::clone(&own),
+                &plan,
+            ))
         };
         let engine = match plan.versions {
             Versions::Tls12 => ServerEngine::Tls12(tls12()),
@@ -282,9 +298,9 @@ impl ServerEngines {
         Ok(Self {
             plan,
             engine,
-            signer: settings.identity.signer().cloned(),
-            rng: entropy(&settings.common)?,
-            common,
+            signer: identity.signer().cloned(),
+            rng: entropy(common)?,
+            common: shared,
         })
     }
 }

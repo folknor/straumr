@@ -266,12 +266,14 @@ impl TlsPolicy {
         &self,
         load: impl FnOnce() -> io::Result<RootCertStore> + Send + 'static,
     ) -> io::Result<RootCertStore> {
-        let mut cache = self.configured.lock().await;
+        let mut cache = self.configured.lock_arc().await;
         if let Some(roots) = cache.as_ref() {
             return Ok(roots.clone());
         }
-        let roots = crate::offload::run(load).await?;
-        Ok(cache.insert(roots).clone())
+        // The lock goes with the work, which puts the roots there itself. If only its
+        // caller did, a load that takes longer than any caller has would be lost each
+        // time, and begun again by the next.
+        crate::offload::run(move || Ok(cache.insert(load()?).clone())).await
     }
 
     fn overrides(&self) -> bool {
@@ -413,6 +415,33 @@ mod tests {
         });
     }
 
+    /// A load that takes longer than any caller has. All of them give up, and what it
+    /// comes to is there for the next.
+    #[test]
+    fn a_root_load_outlives_the_callers_that_gave_up_on_it() {
+        use futures_lite::future::{block_on, poll_once};
+        let policy = TlsPolicy::default();
+        let (started, has_started) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let load = move || {
+            started.send(()).unwrap();
+            released.recv().unwrap();
+            Ok(RootCertStore::new())
+        };
+        let again = || panic!("a second load");
+        block_on(async {
+            let mut first = Box::pin(policy.configured_roots(load));
+            assert!(poll_once(&mut first).await.is_none());
+            has_started.recv().unwrap();
+            drop(first);
+            let mut second = Box::pin(policy.configured_roots(again));
+            assert!(poll_once(&mut second).await.is_none());
+            drop(second);
+            release.send(()).unwrap();
+            policy.configured_roots(again).await.unwrap();
+        });
+    }
+
     #[cfg(feature = "system-trust")]
     mod trust {
         use straumr_tls::SystemTrust;
@@ -449,7 +478,8 @@ mod tests {
         use crate::{Cutoff, Driver, socket};
         let long = Cutoff::after(Driver::Blocking.clock(), Duration::MAX);
         let waits = socket::Waits::default();
-        socket::dial(vec![address], Driver::Blocking, None, &long, &waits)
+        socket::DialOptions::default()
+            .dial(vec![address], Driver::Blocking, &long, &waits)
             .await
             .unwrap()
     }
@@ -751,13 +781,18 @@ mod tests {
         for policy in [
             roots(),
             TlsPolicy::dangerously_accept_invalid_certificates(),
-            #[cfg(feature = "system-trust")]
-            TlsPolicy::with_system_trust(trust::test_trust([])),
         ] {
             assert_eq!(config(&policy).unwrap().offer().groups.len(), 4);
             let narrow = policy.with_client_policy(ClientPolicy::public().hybrid_only());
             assert_eq!(config(&narrow).unwrap().offer().groups, hybrid);
         }
+        #[cfg(feature = "system-trust")]
+        straumr_test_support::on_test_machine(|| {
+            let policy = TlsPolicy::with_system_trust(trust::test_trust([]));
+            assert_eq!(config(&policy).unwrap().offer().groups.len(), 4);
+            let narrow = policy.with_client_policy(ClientPolicy::public().hybrid_only());
+            assert_eq!(config(&narrow).unwrap().offer().groups, hybrid);
+        });
         // The rule in the policy cannot be used, and the one set beside it can.
         let private = ClientPolicy::private().issuers(IssuerPolicy::accept_p256());
         let private = roots().with_client_policy(private);
@@ -793,9 +828,11 @@ mod tests {
     #[cfg(feature = "system-trust")]
     #[test]
     fn system_trust_refuses_a_stranger() {
-        let trust = trust::test_trust([]);
-        let (client, _) = connect(&TlsPolicy::with_system_trust(trust), &[], async {});
-        let e = client.unwrap_err();
-        assert_eq!(refusal(&e), Some(AlertDescription::UnknownCa));
+        straumr_test_support::on_test_machine(|| {
+            let trust = trust::test_trust([]);
+            let (client, _) = connect(&TlsPolicy::with_system_trust(trust), &[], async {});
+            let e = client.unwrap_err();
+            assert_eq!(refusal(&e), Some(AlertDescription::UnknownCa));
+        });
     }
 }

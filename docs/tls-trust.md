@@ -32,6 +32,11 @@ built-in checks and can only refuse more.
 which roots were skipped and why, and `straumr-diagnostics` (if enabled) reports
 the skipped count on the first call to `mozilla()`.
 
+Mozilla trusts some roots only for certain names, such as that of the Turkish government for
+names below `.tr`. The certificate does not say so, and `straumr-tls` applies that limit when
+it loads the root from a bundle, whether compiled in or installed. A root that you add yourself
+with `add_der` or `add_pem` is trusted as its certificate says, even if a bundle has it too.
+
 ### `native-roots`
 
 `RootCertStore::native()` and `add_native_roots()` load roots from Unix bundle files
@@ -71,8 +76,10 @@ Platform caveats:
   added to or distrusted in a keychain are not seen.
 - **Setuid / raised-privilege programs:** unlike OpenSSL, `native-roots` honours
   `SSL_CERT_FILE` and `SSL_CERT_DIR` even under raised privileges. Pass explicit
-  paths with `RootCertStore::add_native_roots_from` or
-  `SystemTrust::from_sources` instead.
+  paths with `RootCertStore::add_native_roots_from` instead. With both a file and a list of
+  directories, which can be empty, it reads those and nothing else, on every platform.
+  `SystemTrust` reads the two variables too
+  where it goes by files, which is on Unix other than macOS.
 
 ### `system-trust`
 
@@ -87,6 +94,10 @@ fn config() -> Result<ClientConfig, Box<dyn std::error::Error>> {
     Ok(ClientConfig::builder(ClientPolicy::public()).system_trust(&trust).build()?)
 }
 ```
+
+`SystemTrust` always asks the platform. To trust the files you name instead, load them into a
+`RootCertStore` with `add_native_roots_from` and pass that to `roots`. Unlike `system_trust`,
+`roots` leaves an opt-out such as `dangerously_accept_invalid_certificates()` as it was.
 
 In `straumr-http`, `straumr-proxy`, and `straumr-ws` (with `dial`), pass the
 same `SystemTrust` to `TlsPolicy::with_system_trust(trust)`.
@@ -401,12 +412,10 @@ Platform behaviour differs from the built-in verifier in several ways:
   interrupted by a timeout (async drivers run it off the executor). Extra roots
   apply only when an unknown root is the sole fault on a single simple chain;
   machine distrust and revocation still apply below them.
-  `SystemTrust::from_sources` ignores file and directory arguments on Windows.
 - **macOS (Security.framework):** evaluates against current keychain trust
   settings (which can block while fetching missing intermediates). An extra
   root that already has keychain trust settings in any domain is left to macOS.
-  `SystemTrust::from_sources` uses the built-in verifier instead of
-  Security.framework. Under `dangerously_accept_invalid_hostnames()`, macOS is
+  Under `dangerously_accept_invalid_hostnames()`, macOS is
   asked with the hostname first, and exceptions from `SecTrustCopyExceptions`
   are re-applied only if the undocumented plist structure records a hostname
   mismatch on the leaf and no other fault; any other layout is refused.

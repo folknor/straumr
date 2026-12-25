@@ -6,6 +6,19 @@ breaking: raise the requirements on all straumr crates together.
 
 ## Unreleased
 
+- **straumr-tls**: A root that Mozilla trusts only for some names, today that of the
+  Turkish government for names below `.tr`, is limited to those when it is loaded from a bundle,
+  compiled in or installed. It was trusted for every name. `RootCertStore::add_der` and
+  `add_pem` trust a root as its certificate says.
+- **straumr-tls**: **Breaking change**: removed `SystemTrust::from_sources`, which ignored the
+  files it was given on Windows and trusted the machine's store. Load the files with
+  `RootCertStore::add_native_roots_from` and pass the store to `ClientConfigBuilder::roots`
+  or `TlsPolicy::with_roots`. `SystemTrust` now always asks the platform. On a
+  `ClientConfigBuilder`, `roots` does not take back an earlier opt-out of verification, as
+  `system_trust` does.
+- **straumr-tls**: A peer's bad key share is always answered with `illegal_parameter`, and
+  one that is empty with `decode_error`. In TLS 1.2 a point off the curve, and in both versions
+  an X25519 key of the wrong length, was `decode_error`.
 - **straumr-server** and **straumr-http-core**: The web servers hold a request over HTTP/2 to
   the limits in `ExchangeConfig::limits`, as over HTTP/1.1, and answer with the same 414 or
   431. The number of fields had no limit there, and the others differed. For the engine alone

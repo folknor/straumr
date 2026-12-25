@@ -6,7 +6,7 @@ use std::{
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use straumr_test_support::Peer;
+use straumr_test_support::{Peer, on_test_machine};
 use straumr_tls::{
     SystemTrust, TlsStream,
     tls::{
@@ -74,57 +74,59 @@ fn reason(e: &io::Error) -> &Error {
 
 #[test]
 fn system_handshakes() {
-    for version in [TLSv1_2, TLSv1_3] {
-        for (known, name, exempt, refusal) in [
-            (true, "localhost", false, None),
-            (false, "localhost", false, Some(AlertDescription::UnknownCa)),
-            (
-                true,
-                "other.example",
-                false,
-                Some(AlertDescription::BadCertificate),
-            ),
-            (true, "other.example", true, None),
-            (
-                false,
-                "other.example",
-                true,
-                Some(AlertDescription::UnknownCa),
-            ),
-        ] {
-            let (port, der, peer) = serve();
-            let trust = test_trust(known.then_some(der));
-            let mut config = ClientConfig::builder(ClientPolicy::public().versions(&[version]))
-                .server_name(name)
-                .system_trust(&trust);
-            if exempt {
-                config = config.dangerously_accept_invalid_hostnames();
-            }
-            let config = config.build().unwrap();
-            let socket = Peer::connect(("127.0.0.1", port), LIMIT);
-            match TlsStream::new(socket, Connection::client(&config).unwrap()) {
-                Ok(mut tls) => {
-                    assert_eq!(refusal, None);
-                    tls.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
-                    let mut reply = String::new();
-                    tls.read_to_string(&mut reply).unwrap();
-                    assert!(reply.ends_with("hello"));
+    on_test_machine(|| {
+        for version in [TLSv1_2, TLSv1_3] {
+            for (known, name, exempt, refusal) in [
+                (true, "localhost", false, None),
+                (false, "localhost", false, Some(AlertDescription::UnknownCa)),
+                (
+                    true,
+                    "other.example",
+                    false,
+                    Some(AlertDescription::BadCertificate),
+                ),
+                (true, "other.example", true, None),
+                (
+                    false,
+                    "other.example",
+                    true,
+                    Some(AlertDescription::UnknownCa),
+                ),
+            ] {
+                let (port, der, peer) = serve();
+                let trust = test_trust(known.then_some(der));
+                let mut config = ClientConfig::builder(ClientPolicy::public().versions(&[version]))
+                    .server_name(name)
+                    .system_trust(&trust);
+                if exempt {
+                    config = config.dangerously_accept_invalid_hostnames();
                 }
-                Err(e) => {
-                    let refused = reason(&e).certificate().unwrap_or_else(|| panic!("{e:?}"));
-                    assert_eq!(Some(refused.alert()), refusal, "{e:?}");
-                    let expected = if known {
-                        CertificateReason::NameMismatch
-                    } else {
-                        CertificateReason::SelfSigned
-                    };
-                    assert_eq!(refused.reason(), &expected);
-                    assert_eq!(refused.position(), Some(0));
+                let config = config.build().unwrap();
+                let socket = Peer::connect(("127.0.0.1", port), LIMIT);
+                match TlsStream::new(socket, Connection::client(&config).unwrap()) {
+                    Ok(mut tls) => {
+                        assert_eq!(refusal, None);
+                        tls.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+                        let mut reply = String::new();
+                        tls.read_to_string(&mut reply).unwrap();
+                        assert!(reply.ends_with("hello"));
+                    }
+                    Err(e) => {
+                        let refused = reason(&e).certificate().unwrap_or_else(|| panic!("{e:?}"));
+                        assert_eq!(Some(refused.alert()), refusal, "{e:?}");
+                        let expected = if known {
+                            CertificateReason::NameMismatch
+                        } else {
+                            CertificateReason::SelfSigned
+                        };
+                        assert_eq!(refused.reason(), &expected);
+                        assert_eq!(refused.position(), Some(0));
+                    }
                 }
+                peer.join().unwrap();
             }
-            peer.join().unwrap();
         }
-    }
+    });
 }
 
 #[cfg(feature = "ureq")]
@@ -171,24 +173,26 @@ mod http {
 
     #[test]
     fn system_ureq() {
-        let (port, der, peer) = serve();
-        let trust = test_trust([der]);
-        let url = format!("https://localhost:{port}/");
-        let body = get(connector(trusting(&trust)), &url);
-        assert_eq!(body.unwrap(), "hello");
-        peer.join().unwrap();
+        on_test_machine(|| {
+            let (port, der, peer) = serve();
+            let trust = test_trust([der]);
+            let url = format!("https://localhost:{port}/");
+            let body = get(connector(trusting(&trust)), &url);
+            assert_eq!(body.unwrap(), "hello");
+            peer.join().unwrap();
 
-        let (port, _, peer) = serve();
-        let trust = test_trust([]);
-        let url = format!("https://localhost:{port}/");
-        let error = refusal(get(connector(trusting(&trust)), &url));
-        assert_eq!(
-            error
-                .certificate()
-                .map(straumr_tls::tls::CertificateError::alert),
-            Some(AlertDescription::UnknownCa)
-        );
-        peer.join().unwrap();
+            let (port, _, peer) = serve();
+            let trust = test_trust([]);
+            let url = format!("https://localhost:{port}/");
+            let error = refusal(get(connector(trusting(&trust)), &url));
+            assert_eq!(
+                error
+                    .certificate()
+                    .map(straumr_tls::tls::CertificateError::alert),
+                Some(AlertDescription::UnknownCa)
+            );
+            peer.join().unwrap();
+        });
     }
 
     /// The certificate names `localhost` and 127.0.0.1, so 127.0.0.2 is
@@ -196,33 +200,35 @@ mod http {
     #[cfg(target_os = "linux")]
     #[test]
     fn system_ureq_hostname_exemption() {
-        // The two keep their own answers, whichever is asked first.
-        for lax_first in [true, false] {
-            let (port, der, peer) = serve_on("127.0.0.2");
-            let (second, der2, peer2) = serve_on("127.0.0.2");
-            let trust = test_trust([der, der2]);
-            let strict = connector(trusting(&trust));
-            let lax = connector(trusting(&trust).dangerously_accept_invalid_hostnames());
-            assert!(format!("{lax:?}").contains("any_hostname: true"));
-            assert!(format!("{strict:?}").contains("any_hostname: false"));
-            let ask = |connector: &TlsConnector, port| {
-                get(connector.clone(), &format!("https://127.0.0.2:{port}/"))
-            };
-            let (accepted, refused) = if lax_first {
-                let accepted = ask(&lax, port);
-                (accepted, ask(&strict, second))
-            } else {
-                let refused = ask(&strict, second);
-                (ask(&lax, port), refused)
-            };
-            assert_eq!(accepted.unwrap(), "hello");
-            assert_eq!(
-                refusal(refused).certificate().unwrap().reason(),
-                &CertificateReason::NameMismatch
-            );
-            peer.join().unwrap();
-            peer2.join().unwrap();
-        }
+        on_test_machine(|| {
+            // The two keep their own answers, whichever is asked first.
+            for lax_first in [true, false] {
+                let (port, der, peer) = serve_on("127.0.0.2");
+                let (second, der2, peer2) = serve_on("127.0.0.2");
+                let trust = test_trust([der, der2]);
+                let strict = connector(trusting(&trust));
+                let lax = connector(trusting(&trust).dangerously_accept_invalid_hostnames());
+                assert!(format!("{lax:?}").contains("any_hostname: true"));
+                assert!(format!("{strict:?}").contains("any_hostname: false"));
+                let ask = |connector: &TlsConnector, port| {
+                    get(connector.clone(), &format!("https://127.0.0.2:{port}/"))
+                };
+                let (accepted, refused) = if lax_first {
+                    let accepted = ask(&lax, port);
+                    (accepted, ask(&strict, second))
+                } else {
+                    let refused = ask(&strict, second);
+                    (ask(&lax, port), refused)
+                };
+                assert_eq!(accepted.unwrap(), "hello");
+                assert_eq!(
+                    refusal(refused).certificate().unwrap().reason(),
+                    &CertificateReason::NameMismatch
+                );
+                peer.join().unwrap();
+                peer2.join().unwrap();
+            }
+        });
     }
 
     /// A verifier that could not check is not a verdict on the certificate.

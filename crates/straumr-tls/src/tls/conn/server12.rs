@@ -21,16 +21,15 @@
 use super::common::{CloseReason, Closed};
 use crate::tls::SigningKey;
 use crate::tls::SupportedCipherSuite;
+use crate::tls::crypto::kex::ecdhe::{Curve, EcdheKey};
 #[cfg(test)]
 use crate::tls::crypto::sign::LeafRsaForm;
-use crate::tls::crypto::{SigKind, SuiteParams, default_suites};
+use crate::tls::crypto::{SigKind, SuiteParams};
 #[cfg(test)]
 use crate::tls::limits::MAX_HANDSHAKE_REASSEMBLY;
 
 #[cfg(test)]
 use crate::ec::BoxedEcdsaPrivateKey;
-use crate::ec::x25519::{X25519PrivateKey, X25519PublicKey};
-use crate::ec::{BoxedEcdhPrivateKey, CurveId};
 
 use crate::rng::RngCore;
 #[cfg(test)]
@@ -56,10 +55,9 @@ use crate::tls::crypto::prf::{
 use super::record12::{self, Engine12, Hello12, Inbound, Records12, Session12, VersionRule};
 
 use crate::tls::crypto::verify_signature;
-use crate::tls::plan::CertificateRequestPlan;
+use crate::tls::plan::{CertificateRequestPlan, ServerPlan};
 use crate::tls::{Alert, AlertDescription, ContentType, Error, Negotiated, ProtocolVersion};
 use crate::x509::AnyPublicKey;
-use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -68,15 +66,14 @@ use alloc::vec::Vec;
 /// Parallels [`super::server::ServerConfig`], including mTLS via
 /// [`crate::tls::ServerConfigBuilder::client_auth`]. The server key is RSA or ECDSA.
 pub(crate) struct ServerConfig12 {
-    pub(crate) common: Arc<crate::tls::opts::EngineCommon>,
+    pub(crate) common: Arc<crate::tls::opts::ServerCommon>,
     /// Certificate chain (leaf first) presented to the peer.
     identity: Arc<crate::tls::opts::EngineIdentity>,
     /// Whether the *deployment* supports TLS 1.3 (i.e. this 1.2 engine is the
     /// downgrade target of a version-spanning server, not a pinned `max=1.2`
     /// server). Per RFC 8446 §4.1.3 ONLY a 1.3-capable server sets the
     /// `DOWNGRD\x01` sentinel in `server_random`; a pure 1.2 server must NOT,
-    /// or 1.3-capable clients abort with `illegal_parameter`. Defaults to
-    /// `false`; set if the plan of the server has TLS 1.3 as well.
+    /// or 1.3-capable clients abort with `illegal_parameter`.
     pub(crate) supports_tls13: bool,
     /// Supported suites in server preference order, resolved once at configuration.
     pub(crate) cipher_suites: Vec<SuiteParams>,
@@ -89,17 +86,20 @@ pub(crate) struct ServerConfig12 {
 impl ServerConfig12 {
     #[cfg(test)]
     pub(crate) fn from_key(cert_chain: Vec<Vec<u8>>, key: SigningKey) -> Self {
-        Self::from_common(
-            Arc::default(),
-            Arc::new(crate::tls::opts::EngineIdentity::from_key(
-                crate::tls::CertChain::new(cert_chain).unwrap(),
-                key,
-            )),
-        )
+        let identity = crate::tls::opts::EngineIdentity::from_key(
+            crate::tls::CertChain::new(cert_chain).unwrap(),
+            key,
+        );
+        let plan = ServerPlan::of_defaults(crate::tls::Versions::Tls12);
+        Self::new(Arc::default(), Arc::new(identity), &plan)
     }
-    pub(crate) fn from_common(
-        common: Arc<crate::tls::opts::EngineCommon>,
+
+    /// The groups and suites are those of the `plan` and never a default: a server whose
+    /// policy is narrower would accept what that leaves out.
+    pub(crate) fn new(
+        common: Arc<crate::tls::opts::ServerCommon>,
         identity: Arc<crate::tls::opts::EngineIdentity>,
+        plan: &ServerPlan,
     ) -> Self {
         ServerConfig12 {
             request: CertificateRequestPlan::new(
@@ -109,10 +109,11 @@ impl ServerConfig12 {
             ),
             common,
             identity,
-            supports_tls13: false,
+            // The sentinel is about what the server could have done.
+            supports_tls13: plan.versions != crate::tls::Versions::Tls12,
 
-            cipher_suites: default_suites(crate::tls::ProtocolVersion::TLSv1_2),
-            groups: crate::tls::groups::wire12(&crate::tls::NamedGroup::SERVER),
+            cipher_suites: plan.suites(ProtocolVersion::TLSv1_2),
+            groups: crate::tls::groups::wire12(&plan.groups),
         }
     }
 
@@ -175,12 +176,6 @@ enum State {
     Closed(Closed),
 }
 
-/// Our ephemeral private key, on the group that was picked.
-enum Ephemeral {
-    X25519(X25519PrivateKey),
-    Nist(CurveId, BoxedEcdhPrivateKey),
-}
-
 /// A TLS 1.2 server connection.
 pub struct ServerConnection12<R: RngCore + crate::rng::CryptoRng> {
     config: alloc::sync::Arc<ServerConfig12>,
@@ -195,7 +190,7 @@ pub struct ServerConnection12<R: RngCore + crate::rng::CryptoRng> {
     transcript: Transcript,
 
     /// Set by our `ServerKeyExchange`, dropped once the master secret is derived.
-    ephemeral: Option<Box<Ephemeral>>,
+    ephemeral: Option<EcdheKey>,
     /// Negotiated group (one of `ServerConfig12::groups`).
     group: Option<NamedGroup>,
 
@@ -966,23 +961,10 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
         let sr = hello.server_random;
 
         // Generate our ephemeral key and capture the on-wire share.
-        let nist = match group {
-            NamedGroup::X25519 => None,
-            NamedGroup::SECP256R1 => Some(CurveId::P256),
-            NamedGroup::SECP384R1 => Some(CurveId::P384),
-            _ => return Err(Error::HandshakeFailure),
-        };
-        let (own, point) = if let Some(curve) = nist {
-            let sk =
-                BoxedEcdhPrivateKey::try_generate(curve, &mut self.rng).map_err(Error::Entropy)?;
-            let point = sk.public_key().to_sec1();
-            (Ephemeral::Nist(curve, sk), point)
-        } else {
-            let sk = X25519PrivateKey::try_generate(&mut self.rng).map_err(Error::Entropy)?;
-            let point = sk.public_key().as_bytes().to_vec();
-            (Ephemeral::X25519(sk), point)
-        };
-        self.ephemeral = Some(Box::new(own));
+        let curve = Curve::of(group).ok_or(Error::HandshakeFailure)?;
+        let own = EcdheKey::generate(curve, &mut self.rng)?;
+        let point = crate::tls::crypto::kex::outgoing(own.share());
+        self.ephemeral = Some(own);
 
         let to_sign = signed_message(&cr, &sr, group, &point);
         // Settled against the client's offer on the ClientHello.
@@ -1027,22 +1009,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
 
         // Complete ECDHE and derive the premaster. Our key is of no use after that.
         let own = self.ephemeral.take().ok_or(Error::InappropriateState)?;
-        let premaster: crate::Zeroizing<Vec<u8>> = match &*own {
-            Ephemeral::X25519(sk) => {
-                let peer: [u8; 32] = cke.point.as_slice().try_into().map_err(|_| Error::Decode)?;
-                let peer = X25519PublicKey::from_bytes(peer);
-                // RFC 7748 §6.1: reject the all-zero (small-order) DH output.
-                sk.diffie_hellman(&peer)
-                    .map_err(|_| Error::IllegalParameter)?
-                    .to_vec()
-                    .into()
-            }
-            Ephemeral::Nist(curve, sk) => {
-                let peer = super::client12::peer_uncompressed_point(*curve, &cke.point)?;
-                sk.diffie_hellman(&peer)
-                    .map_err(|_| Error::PeerMisbehaved)?
-            }
-        };
+        let premaster = own.agree(&cke.point)?;
         drop(own);
 
         // master_secret + key_block. The transcript at this point covers
@@ -1766,37 +1733,6 @@ mod tests {
         assert_eq!(s.client_cert_chain.as_ref().unwrap().as_slice().len(), 1);
         assert!(s.client_leaf_key.is_some());
         assert_eq!(s.state, State::WaitClientKeyExchange);
-    }
-
-    /// The ECDHE peer value must be an uncompressed SEC1 point
-    /// (RFC 8422 §5.4.1); the compressed encoding of a valid point, and
-    /// wrong lengths, are refused with `illegal_parameter`.
-    #[test]
-    fn tls12_ecdhe_rejects_compressed_points() {
-        use super::super::client12::peer_uncompressed_point;
-        use crate::ec::BoxedEcdhPrivateKey;
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"s12-compressed", b"nonce", &[]);
-        for curve in [CurveId::P256, CurveId::P384, CurveId::P521] {
-            let sk = BoxedEcdhPrivateKey::try_generate(curve, &mut rng).unwrap();
-            let unc = sk.public_key().to_sec1();
-            assert!(peer_uncompressed_point(curve, &unc).is_ok());
-            let flen = curve.field_len();
-            let mut comp = alloc::vec![0x02 | (unc[unc.len() - 1] & 1)];
-            comp.extend_from_slice(&unc[1..1 + flen]);
-            assert!(
-                crate::ec::BoxedEcPublicKey::from_sec1(curve, &comp).is_ok(),
-                "fixture: the compressed form decodes in from_sec1"
-            );
-            assert!(matches!(
-                peer_uncompressed_point(curve, &comp),
-                Err(Error::IllegalParameter)
-            ));
-            assert!(matches!(
-                peer_uncompressed_point(curve, &unc[..unc.len() - 1]),
-                Err(Error::IllegalParameter)
-            ));
-            assert!(peer_uncompressed_point(curve, &[]).is_err());
-        }
     }
 
     /// RFC 5246 §7.4.1.2: `SessionID<0..32>`. A longer one is `decode_error`.

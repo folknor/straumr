@@ -667,13 +667,15 @@ mod trust {
 #[cfg(feature = "system-trust")]
 #[test]
 fn test_system_trust_refuses_a_private_server() {
-    let (addr, _) = secure_echo();
-    let trust = trust::test_trust([]);
-    let dialer = Dialer::new().with_tls(TlsPolicy::with_system_trust(trust));
-    let url = format!("wss://localhost:{}/", addr.port());
-    fails(&url, &request(), &dialer, |e| {
-        let untrusted = matches!(e, DialError::Certificate(error) if error.connect_stage() == Some(straumr_http::ConnectStage::Tls));
-        assert!(untrusted, "{e:?}");
+    straumr_test_support::on_test_machine(|| {
+        let (addr, _) = secure_echo();
+        let trust = trust::test_trust([]);
+        let dialer = Dialer::new().with_tls(TlsPolicy::with_system_trust(trust));
+        let url = format!("wss://localhost:{}/", addr.port());
+        fails(&url, &request(), &dialer, |e| {
+            let untrusted = matches!(e, DialError::Certificate(error) if error.connect_stage() == Some(straumr_http::ConnectStage::Tls));
+            assert!(untrusted, "{e:?}");
+        });
     });
 }
 
@@ -683,7 +685,7 @@ const TIME: Duration = Duration::from_secs(1);
 /// Never finishes, like a lookup that hangs. Its time passes meanwhile.
 struct Stuck(Arc<HandClock>);
 impl Connector for Stuck {
-    fn connect(&self, _: Target) -> Connect {
+    fn connect(&self, _: Target) -> Connect<'_> {
         let clock = Arc::clone(&self.0);
         Box::pin(std::future::poll_fn(move |_| {
             clock.advance(TIME);
@@ -859,7 +861,7 @@ fn test_the_clock_of_the_dialer_runs_the_open_connection() {
 fn test_an_upgrade_that_ends_too_late_is_a_timeout() {
     struct Jump(Arc<Leap>);
     impl Connector for Jump {
-        fn connect(&self, target: Target) -> Connect {
+        fn connect(&self, target: Target) -> Connect<'_> {
             let clock = Arc::clone(&self.0);
             Box::pin(async move {
                 let transport = straumr_http::Tcp.connect(target).await?;
@@ -931,17 +933,9 @@ fn test_an_upgrade_that_ends_too_late_is_a_timeout() {
 struct Unanswered(Arc<HandClock>);
 #[cfg(target_os = "linux")]
 impl Connector for Unanswered {
-    fn connect(&self, _: Target) -> Connect {
-        unreachable!("the dialer brings a deadline")
-    }
     /// As the one below says it: the stage is that connector's own.
-    fn connect_until<'a>(
-        &'a self,
-        target: Target,
-        resolver: Option<&'a dyn straumr_http::Resolver>,
-        limits: &'a straumr_http::ClientLimits,
-    ) -> straumr_http::ConnectUntil<'a> {
-        let mut dial = straumr_http::Tcp.connect_until(target, resolver, limits);
+    fn connect(&self, target: Target) -> Connect<'_> {
+        let mut dial = straumr_http::Tcp.connect(target);
         Box::pin(std::future::poll_fn(move |cx| {
             let dialled = dial.as_mut().poll(cx);
             if dialled.is_pending() {
@@ -991,7 +985,7 @@ fn test_deadline_while_connecting() {
 #[derive(Default)]
 struct Wrong(Arc<Mutex<HashMap<String, straumr_http::RouteRequirement>>>);
 impl Connector for Wrong {
-    fn connect(&self, target: Target) -> Connect {
+    fn connect(&self, target: Target) -> Connect<'_> {
         let asked = target.origin.url().to_string();
         self.0.lock().unwrap().insert(asked, target.requirement);
         Box::pin(async move {

@@ -160,7 +160,7 @@ pub enum IpSubtree {
 ///
 /// Per RFC 5280 §6.1.4, the constraints apply regardless of whether the
 /// extension was marked critical.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NameConstraints {
     /// `permittedSubtrees`: for every name form with at least one entry
     /// here, each name of that form in a subordinate certificate must fall
@@ -171,6 +171,12 @@ pub struct NameConstraints {
 }
 
 impl NameConstraints {
+    /// From the value of the extension.
+    #[cfg(all(test, feature = "webpki-roots"))]
+    pub(crate) fn from_der(value: &[u8]) -> Result<Self, Error> {
+        parse_name_constraints(value)
+    }
+
     /// Unsupported forms appearing in either list.
     pub fn unsupported_forms(&self) -> GeneralNameForms {
         GeneralNameForms(self.permitted.unsupported_forms.0 | self.excluded.unsupported_forms.0)
@@ -179,7 +185,7 @@ impl NameConstraints {
 
 /// One `GeneralSubtrees` list of a [`NameConstraints`] extension, split by
 /// `GeneralName` form.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NameSubtrees {
     pub dns: Vec<DnsSubtree>,
     pub ip: Vec<IpSubtree>,

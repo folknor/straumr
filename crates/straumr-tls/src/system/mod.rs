@@ -47,13 +47,15 @@ pub(crate) use path::judge;
 /// On macOS each handshake evaluates the server with Security.framework
 /// and the current keychain trust settings. This can block, including while
 /// fetching missing intermediates. Caller-supplied roots with existing trust
-/// settings are evaluated under those settings. Explicit file sources use the built-in
-/// verifier instead.
+/// settings are evaluated under those settings.
 ///
 /// On other systems the installed roots are read once, honoring
 /// `SSL_CERT_FILE` and `SSL_CERT_DIR`, and the built-in verifier checks the
-/// chain. A program with raised privileges, which must not take these from
-/// whoever starts it, uses [`from_sources`](Self::from_sources).
+/// chain. A program with raised privileges must not take these from whoever starts it.
+/// There it names its files itself, with
+/// [`RootCertStore::add_native_roots_from`], and hands the store to
+/// [`ClientConfigBuilder::roots`]. That reads the files named on every system and never
+/// asks Windows or macOS.
 ///
 /// To reach a server whose certificate is for another name, follow
 /// `system_trust` with
@@ -89,7 +91,7 @@ enum Backend {
         )
     )]
     Platform(Arc<dyn PathVerifier>),
-    #[cfg_attr(windows, expect(dead_code, reason = "Windows always uses CryptoAPI"))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     BuiltIn {
         roots: RootCertStore,
         skipped: Vec<crate::Skipped>,
@@ -118,59 +120,36 @@ impl SystemTrust {
     /// What the machine distrusts or knows to be revoked stays refused on
     /// Windows, below an extra root too. macOS applies the keychain settings.
     pub fn with_extra_roots(roots: impl IntoIterator<Item = Vec<u8>>) -> io::Result<Self> {
-        Self::build(roots, None)
-    }
-
-    /// [`with_extra_roots`](Self::with_extra_roots), with the installed
-    /// roots read from these sources instead of those `SSL_CERT_FILE` and
-    /// `SSL_CERT_DIR` name: nothing reads the environment. `None` takes the
-    /// platform's usual paths, an empty directory slice reads no directory,
-    /// as in
-    /// [`RootCertStore::add_native_roots_from`](crate::tls::RootCertStore::add_native_roots_from).
-    /// On Windows there are no files to read and both are ignored.
-    pub fn from_sources(
-        file: Option<&std::path::Path>,
-        dirs: Option<&[std::path::PathBuf]>,
-        roots: impl IntoIterator<Item = Vec<u8>>,
-    ) -> io::Result<Self> {
-        Self::build(roots, Some((file, dirs)))
-    }
-
-    /// `sources` is `None` for the environment's choice.
-    fn build(
-        roots: impl IntoIterator<Item = Vec<u8>>,
-        sources: Option<(Option<&std::path::Path>, Option<&[std::path::PathBuf]>)>,
-    ) -> io::Result<Self> {
         #[cfg(windows)]
         {
-            let _ = sources;
-            Ok(Self(Backend::Platform(Arc::new(windows::Verifier::new(
-                platform_extras(roots)?,
-            )))))
+            let verifier = windows::Verifier::new(platform_extras(roots)?);
+            Ok(Self(Backend::Platform(Arc::new(verifier))))
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
         {
-            #[cfg(target_os = "macos")]
-            if sources.is_none() {
-                return Ok(Self(Backend::Platform(Arc::new(macos::Verifier(
-                    platform_extras(roots)?,
-                )))));
-            }
-            let extras = roots;
-            let mut roots = RootCertStore::new();
-            for (index, der) in extras.into_iter().enumerate() {
-                let (anchor, _) =
-                    parse_extra(&der).map_err(|error| ExtraRootError::input(index, error))?;
-                roots.add_anchor(anchor);
-            }
-            let report = match sources {
-                None => roots.add_native_roots_reporting(),
-                Some((file, dirs)) => roots.add_native_roots_from(file, dirs),
-            };
-            let skipped = report.skipped.clone();
-            report.into_result()?;
-            Ok(Self(Backend::BuiltIn { roots, skipped }))
+            let verifier = macos::Verifier(platform_extras(roots)?);
+            Ok(Self(Backend::Platform(Arc::new(verifier))))
         }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        Self::built_in(roots, RootCertStore::add_native_roots_reporting)
+    }
+
+    /// The built-in verifier over what `installed` loads.
+    #[cfg(not(any(windows, target_os = "macos")))]
+    fn built_in(
+        extras: impl IntoIterator<Item = Vec<u8>>,
+        installed: impl FnOnce(&mut RootCertStore) -> crate::NativeRoots,
+    ) -> io::Result<Self> {
+        let mut roots = RootCertStore::new();
+        for (index, der) in extras.into_iter().enumerate() {
+            let (anchor, _) =
+                parse_extra(&der).map_err(|error| ExtraRootError::input(index, error))?;
+            roots.add_anchor(anchor);
+        }
+        let report = installed(&mut roots);
+        let skipped = report.skipped.clone();
+        report.into_result()?;
+        Ok(Self(Backend::BuiltIn { roots, skipped }))
     }
 
     /// Whether feeding a connection during its handshake can block on disk or
@@ -184,6 +163,7 @@ impl SystemTrust {
     pub fn skipped(&self) -> &[crate::Skipped] {
         match &self.0 {
             Backend::Platform(_) => &[],
+            #[cfg(not(any(windows, target_os = "macos")))]
             Backend::BuiltIn { skipped, .. } => skipped,
         }
     }
@@ -197,6 +177,7 @@ impl ClientConfigBuilder {
             Backend::Platform(verifier) => self
                 .roots(RootCertStore::new())
                 .delegate(PlatformVerifier::System(Arc::clone(verifier))),
+            #[cfg(not(any(windows, target_os = "macos")))]
             Backend::BuiltIn { roots, .. } => self.restore_verification().roots(roots.clone()),
         }
     }

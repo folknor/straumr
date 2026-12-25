@@ -347,6 +347,7 @@ mod conformance;
 mod exporters;
 mod fixtures;
 mod handshake;
+mod key_shares;
 mod key_update;
 mod keylog;
 mod negotiation;

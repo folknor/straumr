@@ -2,9 +2,8 @@
 //! X25519MLKEM768 and P-384 first in SecP384r1MLKEM1024. The same
 //! order applies to both shares and the input to HKDF-Extract.
 
-use super::peer_point;
-use crate::ec::x25519::{X25519PrivateKey, X25519PublicKey};
-use crate::ec::{BoxedEcdhPrivateKey, CurveId};
+use super::ecdhe::{Curve, EcdheKey};
+use crate::ec::CurveId;
 use crate::mlkem::{
     MlKem768Ciphertext, MlKem768DecapsKey, MlKem768EncapsKey, MlKem1024Ciphertext,
     MlKem1024DecapsKey, MlKem1024EncapsKey,
@@ -19,12 +18,11 @@ use alloc::{boxed::Box, vec::Vec};
 /// One independent scalar per offered group, even when two use the
 /// same curve. Draw all entropy before CH1 so a retry needs no RNG.
 // Move only handles between vectors. Consuming an iterator does not wipe
-// its old slots. NIST scalars already own a separate limb allocation.
+// its old slots.
 enum Reserved {
-    X25519(Box<X25519PrivateKey>),
-    Nist(CurveId, BoxedEcdhPrivateKey),
-    X25519MlKem768(Box<X25519PrivateKey>, Seeds),
-    P384MlKem1024(BoxedEcdhPrivateKey, Seeds),
+    Ecdhe(EcdheKey),
+    X25519MlKem768(EcdheKey, Seeds),
+    P384MlKem1024(EcdheKey, Seeds),
 }
 
 type Seeds = Box<Zeroizing<[[u8; 32]; 2]>>;
@@ -32,10 +30,9 @@ type Seeds = Box<Zeroizing<[[u8; 32]; 2]>>;
 /// Expand only keys that go on the wire. A reservation is consumed in
 /// doing so and its seeds are wiped. The expanded keys wipe on drop.
 enum Sent {
-    X25519(Box<X25519PrivateKey>),
-    Nist(CurveId, BoxedEcdhPrivateKey),
-    X25519MlKem768(Box<X25519PrivateKey>, Box<MlKem768DecapsKey>),
-    P384MlKem1024(BoxedEcdhPrivateKey, Box<MlKem1024DecapsKey>),
+    Ecdhe(EcdheKey),
+    X25519MlKem768(EcdheKey, Box<MlKem768DecapsKey>),
+    P384MlKem1024(EcdheKey, Box<MlKem1024DecapsKey>),
 }
 
 fn seeds(rng: &mut impl RngCore) -> Result<Seeds, Error> {
@@ -45,26 +42,19 @@ fn seeds(rng: &mut impl RngCore) -> Result<Seeds, Error> {
     Ok(bytes)
 }
 
-fn x25519(rng: &mut (impl RngCore + CryptoRng)) -> Result<X25519PrivateKey, Error> {
-    X25519PrivateKey::try_generate(rng).map_err(Error::Entropy)
-}
-
-fn nist(
-    curve: CurveId,
-    rng: &mut (impl RngCore + CryptoRng),
-) -> Result<BoxedEcdhPrivateKey, Error> {
-    BoxedEcdhPrivateKey::try_generate(curve, rng).map_err(Error::Entropy)
-}
+const P384: Curve = Curve::Nist(CurveId::P384);
 
 impl Reserved {
     fn new(group: Group, rng: &mut (impl RngCore + CryptoRng)) -> Result<Self, Error> {
+        if let Some(curve) = Curve::of(group) {
+            return EcdheKey::generate(curve, rng).map(Self::Ecdhe);
+        }
         Ok(match group {
-            Group::X25519 => Self::X25519(Box::new(x25519(rng)?)),
-            Group::SECP256R1 => Self::Nist(CurveId::P256, nist(CurveId::P256, rng)?),
-            Group::SECP384R1 => Self::Nist(CurveId::P384, nist(CurveId::P384, rng)?),
-            Group::X25519MLKEM768 => Self::X25519MlKem768(Box::new(x25519(rng)?), seeds(rng)?),
+            Group::X25519MLKEM768 => {
+                Self::X25519MlKem768(EcdheKey::generate(Curve::X25519, rng)?, seeds(rng)?)
+            }
             Group::SECP384R1MLKEM1024 => {
-                Self::P384MlKem1024(nist(CurveId::P384, rng)?, seeds(rng)?)
+                Self::P384MlKem1024(EcdheKey::generate(P384, rng)?, seeds(rng)?)
             }
             _ => return Err(Error::HandshakeFailure),
         })
@@ -72,18 +62,17 @@ impl Reserved {
 
     fn share(self) -> (Vec<u8>, Sent) {
         match self {
-            Self::X25519(key) => (key.public_key().as_bytes().to_vec(), Sent::X25519(key)),
-            Self::Nist(curve, key) => (key.public_key().to_sec1(), Sent::Nist(curve, key)),
+            Self::Ecdhe(key) => (key.share(), Sent::Ecdhe(key)),
             Self::X25519MlKem768(key, seed) => {
                 let [d, z] = &**seed;
                 let (dk, ek) = MlKem768DecapsKey::from_seeds(d, z);
-                let share = x_share(&key, &ek.to_bytes());
+                let share = [&ek.to_bytes()[..], &key.share()].concat();
                 (share, Sent::X25519MlKem768(key, Box::new(dk)))
             }
             Self::P384MlKem1024(key, seed) => {
                 let [d, z] = &**seed;
                 let (dk, ek) = MlKem1024DecapsKey::from_seeds(d, z);
-                let share = p_share(&key, &ek.to_bytes());
+                let share = [&key.share()[..], &ek.to_bytes()].concat();
                 (share, Sent::P384MlKem1024(key, Box::new(dk)))
             }
         }
@@ -103,7 +92,7 @@ impl Shares {
         let mut keys = Vec::with_capacity(entries.len());
         for (group, reservation) in entries {
             let (share, key) = reservation.share();
-            shares.push((group, share));
+            shares.push((group, super::outgoing(share)));
             keys.push((group, key));
         }
         Self {
@@ -169,20 +158,16 @@ impl ClientExchange {
             .find(|(g, _)| *g == group)
             .ok_or(Error::IllegalParameter)?;
         match key {
-            Sent::X25519(key) => {
-                let public = peer.try_into().map_err(|_| Error::Decode)?;
-                Ok(Secret::new(&x_secret(key, public)?[..]))
-            }
-            Sent::Nist(curve, key) => Ok(Secret::new(&ec_secret(*curve, key, peer)?)),
+            Sent::Ecdhe(key) => Ok(Secret::new(&key.agree(peer)?)),
             Sent::X25519MlKem768(key, dk) => {
                 let (ct, x) = split::<{ MlKem768Ciphertext::BYTES }, 32>(peer)?;
-                let dh = x_secret(key, x)?;
+                let dh = key.agree(&x)?;
                 let kem = dk.decapsulate(&MlKem768Ciphertext::from_bytes(ct));
                 Ok(x_combined(&dh, &kem))
             }
             Sent::P384MlKem1024(key, dk) => {
                 let (p, ct) = split::<P384_POINT, { MlKem1024Ciphertext::BYTES }>(peer)?;
-                let dh = ec_secret(CurveId::P384, key, &p)?;
+                let dh = key.agree(&p)?;
                 // Fixed-length decapsulation is infallible, including implicit rejection.
                 let kem = dk.decapsulate(&MlKem1024Ciphertext::from_bytes(ct));
                 Ok(p_combined(&dh, &kem))
@@ -196,41 +181,41 @@ pub(crate) fn server(
     peer: &[u8],
     rng: &mut (impl RngCore + CryptoRng),
 ) -> Result<(Vec<u8>, Secret), Error> {
+    let (share, secret) = answer(group, peer, rng)?;
+    Ok((super::outgoing(share), secret))
+}
+
+fn answer(
+    group: Group,
+    peer: &[u8],
+    rng: &mut (impl RngCore + CryptoRng),
+) -> Result<(Vec<u8>, Secret), Error> {
+    if let Some(curve) = Curve::of(group) {
+        let key = EcdheKey::generate(curve, rng)?;
+        let dh = key.agree(peer)?;
+        return Ok((key.share(), Secret::new(&dh)));
+    }
     match group {
-        Group::X25519 => {
-            let public = peer.try_into().map_err(|_| Error::Decode)?;
-            let key = x25519(rng)?;
-            let dh = x_secret(&key, public)?;
-            Ok((key.public_key().as_bytes().to_vec(), Secret::new(&dh)))
-        }
-        Group::SECP256R1 | Group::SECP384R1 => {
-            let curve = if group == Group::SECP256R1 {
-                CurveId::P256
-            } else {
-                CurveId::P384
-            };
-            let key = nist(curve, rng)?;
-            let dh = ec_secret(curve, &key, peer)?;
-            Ok((key.public_key().to_sec1(), Secret::new(&dh)))
-        }
         Group::X25519MLKEM768 => {
             let (ek, x) = split::<{ MlKem768EncapsKey::BYTES }, 32>(peer)?;
             let ek =
                 MlKem768EncapsKey::from_bytes_validated(ek).map_err(|_| Error::IllegalParameter)?;
-            let key = x25519(rng)?;
-            let dh = x_secret(&key, x)?;
+            let key = EcdheKey::generate(Curve::X25519, rng)?;
+            let dh = key.agree(&x)?;
             let (ct, kem) = ek.try_encapsulate(rng).map_err(Error::Entropy)?;
-            Ok((x_share(&key, &ct.to_bytes()), x_combined(&dh, &kem)))
+            let share = [&ct.to_bytes()[..], &key.share()].concat();
+            Ok((share, x_combined(&dh, &kem)))
         }
         Group::SECP384R1MLKEM1024 => {
             let (p, ek) = split::<P384_POINT, { MlKem1024EncapsKey::BYTES }>(peer)?;
             // RFC 10024 §4.2 requires the FIPS 203 §7.2 encapsulation key check.
             let ek = MlKem1024EncapsKey::from_bytes_validated(ek)
                 .map_err(|_| Error::IllegalParameter)?;
-            let key = nist(CurveId::P384, rng)?;
-            let dh = ec_secret(CurveId::P384, &key, &p)?;
+            let key = EcdheKey::generate(P384, rng)?;
+            let dh = key.agree(&p)?;
             let (ct, kem) = ek.try_encapsulate(rng).map_err(Error::Entropy)?;
-            Ok((p_share(&key, &ct.to_bytes()), p_combined(&dh, &kem)))
+            let share = [&key.share()[..], &ct.to_bytes()].concat();
+            Ok((share, p_combined(&dh, &kem)))
         }
         _ => Err(Error::HandshakeFailure),
     }
@@ -250,32 +235,7 @@ fn split<const A: usize, const B: usize>(peer: &[u8]) -> Result<([u8; A], [u8; B
     ))
 }
 
-fn ec_secret(
-    curve: CurveId,
-    key: &BoxedEcdhPrivateKey,
-    peer: &[u8],
-) -> Result<Zeroizing<Vec<u8>>, Error> {
-    let point = peer_point(curve, peer)?;
-    key.diffie_hellman(&point)
-        .map_err(|_| Error::IllegalParameter)
-}
-
-fn x_secret(key: &X25519PrivateKey, peer: [u8; 32]) -> Result<SharedSecret<32>, Error> {
-    key.diffie_hellman(&X25519PublicKey::from_bytes(peer))
-        .map_err(|_| Error::IllegalParameter)
-}
-
-fn x_share(key: &X25519PrivateKey, kem: &[u8]) -> Vec<u8> {
-    [kem, key.public_key().as_bytes()].concat()
-}
-
-fn p_share(key: &BoxedEcdhPrivateKey, kem: &[u8]) -> Vec<u8> {
-    let mut share = key.public_key().to_sec1();
-    share.extend_from_slice(kem);
-    share
-}
-
-fn x_combined(dh: &SharedSecret<32>, kem: &SharedSecret<32>) -> Secret {
+fn x_combined(dh: &[u8], kem: &SharedSecret<32>) -> Secret {
     let mut combined = Zeroizing::new([0; 64]);
     combined[..32].copy_from_slice(kem);
     combined[32..].copy_from_slice(dh);

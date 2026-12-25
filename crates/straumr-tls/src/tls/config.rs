@@ -1281,7 +1281,7 @@ impl ClientConfigBuilder {
         self
     }
     /// The built-in verification of chain and name, whatever was opted out of before.
-    #[cfg(feature = "system-trust")]
+    #[cfg(all(feature = "system-trust", not(any(windows, target_os = "macos"))))]
     pub(crate) fn restore_verification(mut self) -> Self {
         self.settings.server_auth = ServerAuth::default();
         self

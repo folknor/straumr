@@ -1066,10 +1066,11 @@ fn every_engine_holds_the_signature_to_its_own_policy() {
         let engines = Arc::clone(&judge.engines);
         for (policy, expected) in [(&modern, None), (&pairs, Some(refusal.clone()))] {
             judge.engines = Arc::new(ClientEngines {
-                common: Arc::new(crate::tls::opts::EngineCommon {
-                    signature_policy: policy.clone(),
-                    ..(*engines.common).clone()
-                }),
+                common: {
+                    let mut common = (*engines.common).clone();
+                    common.signature_policy = policy.clone();
+                    Arc::new(common)
+                },
                 plan: engines.plan.clone(),
                 offer: Arc::clone(&engines.offer),
                 signer: None,
@@ -1087,22 +1088,29 @@ fn every_engine_holds_the_signature_to_its_own_policy() {
         );
         let engines = Arc::clone(&judge.engines);
         for (policy, expected) in [(&modern, None), (&pairs, Some(refusal.clone()))] {
-            let common = Arc::new(crate::tls::opts::EngineCommon {
-                signature_policy: policy.clone(),
-                ..(*engines.common).clone()
-            });
+            let mut common = (*engines.common).clone();
+            common.signature_policy = policy.clone();
+            let common = Arc::new(common);
             let identity = crate::tls::opts::EngineIdentity::new(judge.identity(), &modern);
             let identity = Arc::new(identity);
             let request =
                 CertificateRequestPlan::new(version, &modern, &IssuerPolicy::accept_p256());
             let engine = if version == TLSv1_2 {
-                let mut config =
-                    crate::tls::conn::ServerConfig12::from_common(Arc::clone(&common), identity);
+                let mut config = crate::tls::conn::ServerConfig12::new(
+                    Arc::clone(&common),
+                    identity,
+                    &engines.plan,
+                );
                 config.request = request;
                 ServerEngine::Tls12(Arc::new(config))
             } else {
-                let mut config =
-                    crate::tls::conn::ServerConfig::from_common(Arc::clone(&common), identity);
+                let mut config = crate::tls::conn::ServerConfig::new(
+                    Arc::clone(&common),
+                    identity,
+                    &engines.plan,
+                    None,
+                    Vec::new(),
+                );
                 config.request = request;
                 ServerEngine::Tls13(Arc::new(config))
             };

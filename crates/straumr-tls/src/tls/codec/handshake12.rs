@@ -80,7 +80,7 @@ impl ServerKeyExchange {
             return Err(Error::IllegalParameter);
         }
         let group = NamedGroup(c.u16()?);
-        let point = c.vec_u8()?.to_vec();
+        let point = read_point(&mut c)?;
         let scheme = SignatureScheme(c.u16()?);
         let signature = c.vec_u16()?.to_vec();
         c.expect_empty()?;
@@ -119,6 +119,15 @@ pub(crate) fn signed_message(
     out
 }
 
+/// `opaque point <1..2^8-1>` (RFC 8422 section 5.4). Whether it is any good is up to the
+/// key exchange, which knows the group.
+fn read_point(c: &mut ReadCursor<'_>) -> Result<Vec<u8>, Error> {
+    match c.vec_u8()? {
+        [] => Err(Error::Decode),
+        point => Ok(point.to_vec()),
+    }
+}
+
 /// `ClientKeyExchange` for ECDHE cipher suites (RFC 4492 §5.7).
 ///
 /// Wire form is just the client's ephemeral EC point inside a `u8`-length
@@ -142,7 +151,7 @@ impl ClientKeyExchange {
     /// Decodes a `ClientKeyExchange` from a handshake-message body.
     pub(crate) fn decode(body: &[u8]) -> Result<Self, Error> {
         let mut c = ReadCursor::new(body);
-        let point = c.vec_u8()?.to_vec();
+        let point = read_point(&mut c)?;
         c.expect_empty()?;
         Ok(ClientKeyExchange { point })
     }
@@ -464,6 +473,23 @@ mod tests {
         expected.extend_from_slice(&point);
 
         assert_eq!(m, expected);
+    }
+
+    /// RFC 8422 section 5.4: `opaque point <1..2^8-1>`. One that is cut off cannot be read
+    /// either. What is in it is the business of the key exchange.
+    #[test]
+    fn an_empty_or_cut_point_is_no_message() {
+        for (point, expected) in [
+            (&[0][..], Err(Error::Decode)),
+            (&[2, 4], Err(Error::Decode)),
+            (&[1, 4], Ok(alloc::vec![4])),
+        ] {
+            let client = ClientKeyExchange::decode(point).map(|cke| cke.point);
+            assert_eq!(client, expected);
+            let server = [&[3, 0, 29], point, &[8, 4, 0, 1, 0]].concat();
+            let server = ServerKeyExchange::decode(&server).map(|ske| ske.point);
+            assert_eq!(server, expected);
+        }
     }
 
     #[test]

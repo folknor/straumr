@@ -268,6 +268,24 @@ impl ServerPlan {
     }
 }
 
+#[cfg(test)]
+impl ServerPlan {
+    /// That of the default groups and of every suite, whatever the key is, for tests of a
+    /// single engine.
+    pub(crate) fn of_defaults(versions: Versions) -> Self {
+        Self {
+            versions,
+            groups: NamedGroup::SERVER.to_vec(),
+            suites: versions
+                .each()
+                .iter()
+                .copied()
+                .flat_map(default_suites)
+                .collect(),
+        }
+    }
+}
+
 /// What a server asks of a client in one version.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CertificateRequestPlan {

@@ -199,19 +199,21 @@ mod trust {
 #[cfg(feature = "system-trust")]
 #[test]
 fn system_trust_refuses_a_private_origin() {
-    let (https, log, _) = https_origin();
-    let (addr, _) = proxy(Rules::default());
-    let trust = trust::test_trust([]);
-    let c = client(
-        ProxyConnector::new(explicit(&format!("http://{addr}")))
-            .with_origin_tls(TlsPolicy::with_system_trust(trust)),
-    );
-    let url = format!("https://localhost:{}/", https.port());
-    let Err(e) = c.send(Request::get(&url).unwrap()) else {
-        panic!("the private origin was accepted");
-    };
-    assert_eq!(e.kind(), straumr_http::ErrorKind::OriginCertificate);
-    assert!(log.lock().unwrap().is_empty());
+    straumr_test_support::on_test_machine(|| {
+        let (https, log, _) = https_origin();
+        let (addr, _) = proxy(Rules::default());
+        let trust = trust::test_trust([]);
+        let c = client(
+            ProxyConnector::new(explicit(&format!("http://{addr}")))
+                .with_origin_tls(TlsPolicy::with_system_trust(trust)),
+        );
+        let url = format!("https://localhost:{}/", https.port());
+        let Err(e) = c.send(Request::get(&url).unwrap()) else {
+            panic!("the private origin was accepted");
+        };
+        assert_eq!(e.kind(), straumr_http::ErrorKind::OriginCertificate);
+        assert!(log.lock().unwrap().is_empty());
+    });
 }
 #[test]
 fn http2_is_negotiated_with_the_origin() {

@@ -21,7 +21,8 @@ with the program name. The proxy tests need `::1` as well as `127.0.0.1` on the
 loopback interface, and on Linux a TLS test needs `127.0.0.2`.
 
 Where trust comes from files, no test of the gate needs installed roots: those that take
-some `SystemTrust` get one whose installed root is checked in, from
+some `SystemTrust` run again in a process of their own, whose installed root is checked in.
+`straumr_test_support::on_test_machine` does that, and the trust is that of
 `crates/straumr-tls/tests/support/trust.rs`. On Windows and macOS they ask the system.
 `brokkr test -p straumr-tls native_bundle` loads the roots of a Linux host. The gate
 leaves it out.
@@ -40,6 +41,7 @@ directories and sockets need up to about 50 of them, whatever the test is called
 | `STRAUMR_LIMBO_JSON` | Test support | Required path to the external x509-limbo JSON corpus for `compare_limbo`. |
 | `STRAUMR_SURVEY_HOSTS` | Test support | Required path to the server list for the ignored public internet surveys. |
 | `STRAUMR_SURVEY_GROUPS` | Test support | Comma-separated UTF-8 group names for the custom survey. Unset uses the public policy. |
+| `STRAUMR_TEST_MACHINE` | Test support | Set by `on_test_machine` alone, for the process it starts: the name of the test that runs there. Never set it by hand. |
 | `STRAUMR_TEST_PATIENCE` | Test support | Positive whole number of seconds that a test waits for what has to happen before it calls it stuck, default 10. Some wait a multiple of it. Raise it on a slow or busy machine. No limit that is itself under test depends on it. |
 | `STRAUMR_TEST_CPU` | TLS CPU probes | Capability level for unit tests and for bench builds (`--cfg straumr_bench`, see `brokkr.d/benches.toml`). Unset uses the host. Use a name from `LEVELS` in `crates/straumr-tls/src/cpu/levels.rs` to cap detected features. Unknown names fail. The shared `crypto_mask` in `brokkr.d/benches-crypto.toml` offers a subset across architectures. Its `none` unsets the variable. Outside x86-64 its x86 masks select portable paths. Other builds ignore it. Unit tests also walk all the levels by themselves. |
 | `STRAUMR_EXPECT_XMM` | TLS CPU probes | Only `1` enables the XMM dispatch assertion in the TLS GCM unit test. |

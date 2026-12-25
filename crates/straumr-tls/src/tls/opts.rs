@@ -1,4 +1,5 @@
-//! Inputs shared by the four engines. Keep client and server trust separate.
+//! Inputs shared by the four engines, by role where a role has its own. The trust of a
+//! client and that of a server are different types.
 //! A missing client-auth policy differs from one with an empty trust store.
 //! The server name belongs to individual connections.
 
@@ -16,10 +17,10 @@ use crate::x509::{AnyPublicKey, Time};
 use crate::{ec::BoxedEcdsaPrivateKey, rsa::BoxedRsaPrivateKey};
 use alloc::{sync::Arc, vec::Vec};
 
+/// What the engines of both roles have.
 #[derive(Clone)]
 pub(crate) struct EngineCommon {
     pub clock: Arc<dyn Clock>,
-    pub roots: RootCertStore,
     pub crls: CrlStore,
     pub signature_policy: SignaturePolicy,
     pub issuer_policy: IssuerPolicy,
@@ -27,27 +28,59 @@ pub(crate) struct EngineCommon {
     pub alpn_protocols: Vec<Vec<u8>>,
     pub record_size_limit: Option<RecordSizeLimit>,
     pub key_log: Option<Arc<dyn KeyLog>>,
-    pub client_auth: Option<ClientAuth>,
-    pub stapled_ocsp_response: Option<Vec<u8>>,
-    pub request_stapled_crl: bool,
     pub require_extended_master_secret: bool,
 
     /// The verifier that this engine asks about its peer, whichever role it has.
     pub peer_verifier: Option<Arc<dyn CertificateVerifier>>,
+}
+
+/// What the client engines have. There is no value to start from but in tests: a setting
+/// that was forgotten would come out as its default, and nobody would see it.
+#[derive(Clone)]
+pub(crate) struct ClientCommon {
+    pub core: EngineCommon,
+    pub roots: RootCertStore,
+    pub request_stapled_crl: bool,
     pub chain_status: ChainStatus,
     pub name_check: NameCheck,
     pub identity: Option<Arc<EngineIdentity>>,
+}
+
+/// What the server engines have, as [`ClientCommon`]. Without `client_auth` a server asks
+/// nobody for a certificate, so that one least of all may be forgotten.
+#[derive(Clone)]
+#[cfg_attr(test, derive(Default))]
+pub(crate) struct ServerCommon {
+    pub core: EngineCommon,
+    pub client_auth: Option<ClientAuth>,
+    pub stapled_ocsp_response: Option<Vec<u8>>,
     pub prefer_client_order: bool,
 }
 
+macro_rules! has_core {
+    ($($ty:ty),*) => { $(
+        impl core::ops::Deref for $ty {
+            type Target = EngineCommon;
+            fn deref(&self) -> &EngineCommon {
+                &self.core
+            }
+        }
+
+        #[cfg(test)]
+        impl core::ops::DerefMut for $ty {
+            fn deref_mut(&mut self) -> &mut EngineCommon {
+                &mut self.core
+            }
+        }
+    )* };
+}
+has_core!(ClientCommon, ServerCommon);
+
 impl EngineCommon {
-    /// What both roles have. The rest is that of a client or a server with nothing else
-    /// set, and for the role to fill in.
-    ///
     /// Each role says which verifier its engine runs. It is an argument, so that none can
     /// forget it: a client with a platform verifier must not run the callback in `common`,
     /// and a server without its callback would accept what that refuses.
-    pub(crate) fn of(
+    pub(crate) fn new(
         common: &Common,
         peer_verifier: Option<Arc<dyn CertificateVerifier>>,
         signatures: SignaturePolicy,
@@ -76,15 +109,6 @@ impl EngineCommon {
             key_log: key_log.clone(),
             peer_verifier,
             require_extended_master_secret: *require_extended_master_secret,
-
-            roots: RootCertStore::new(),
-            client_auth: None,
-            stapled_ocsp_response: None,
-            request_stapled_crl: false,
-            chain_status: ChainStatus::Verified,
-            name_check: NameCheck::Required,
-            identity: None,
-            prefer_client_order: false,
         }
     }
 
@@ -95,7 +119,9 @@ impl EngineCommon {
             .with_signature_policy(self.signature_policy.clone())
             .with_issuer_policy(self.issuer_policy.clone())
     }
+}
 
+impl ClientCommon {
     /// Whether a client asks for OCSP responses. It has to refuse the server over one
     /// it asked for that does not satisfy it (RFC 6066 §8), so not if the built-in
     /// check could judge none: a certificate trusted as itself has no issuer that
@@ -118,12 +144,26 @@ impl EngineCommon {
 #[cfg(test)]
 impl Default for EngineCommon {
     fn default() -> Self {
-        Self::of(
+        Self::new(
             &Common::default(),
             None,
             SignaturePolicy::modern(),
             IssuerPolicy::default(),
         )
+    }
+}
+
+#[cfg(test)]
+impl Default for ClientCommon {
+    fn default() -> Self {
+        Self {
+            core: EngineCommon::default(),
+            roots: RootCertStore::new(),
+            request_stapled_crl: false,
+            chain_status: ChainStatus::Verified,
+            name_check: NameCheck::Required,
+            identity: None,
+        }
     }
 }
 

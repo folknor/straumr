@@ -27,10 +27,10 @@ use crate::tls::codec::{
     ReadCursor, ServerHello, SignatureScheme, hs_type, read_handshake, with_len_u16, with_len_u24,
 };
 use crate::tls::crypto::{
-    KeySchedule, Secret, SuiteParams, certificate_verify_content, default_suites,
-    finished_verify_data, kex, tls_exporter,
+    KeySchedule, Secret, SuiteParams, certificate_verify_content, finished_verify_data, kex,
+    tls_exporter,
 };
-use crate::tls::plan::CertificateRequestPlan;
+use crate::tls::plan::{CertificateRequestPlan, ServerPlan};
 use crate::tls::{AlertDescription, Error, Negotiated, ProtocolVersion, SigningKey};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -43,7 +43,7 @@ use crate::tls::limits::REJECTED_EARLY_DATA_BUDGET;
 /// `pub(crate)`: external users build a [`crate::tls::ServerConfig`], which makes this
 /// one for the connections of [`crate::tls::Connection::server`].
 pub(crate) struct ServerConfig {
-    pub(crate) common: Arc<crate::tls::opts::EngineCommon>,
+    pub(crate) common: Arc<crate::tls::opts::ServerCommon>,
     identity: Arc<crate::tls::opts::EngineIdentity>,
     /// The DER-encoded CRL to staple on an X.509 leaf for a client that asks
     /// for one (this crate's private extension `STAPLED_CRL`).
@@ -74,17 +74,22 @@ impl ServerConfig {
 
     #[cfg(test)]
     pub(crate) fn from_key(cert_chain: Vec<Vec<u8>>, key: SigningKey) -> Self {
-        Self::from_common(
-            Arc::default(),
-            Arc::new(crate::tls::opts::EngineIdentity::from_key(
-                crate::tls::CertChain::new(cert_chain).unwrap(),
-                key,
-            )),
-        )
+        let identity = crate::tls::opts::EngineIdentity::from_key(
+            crate::tls::CertChain::new(cert_chain).unwrap(),
+            key,
+        );
+        let plan = ServerPlan::of_defaults(crate::tls::Versions::Tls13);
+        Self::new(Arc::default(), Arc::new(identity), &plan, None, Vec::new())
     }
-    pub(crate) fn from_common(
-        common: Arc<crate::tls::opts::EngineCommon>,
+
+    /// The groups and suites are those of the `plan` and never a default: a server whose
+    /// policy is narrower would accept what that leaves out.
+    pub(crate) fn new(
+        common: Arc<crate::tls::opts::ServerCommon>,
         identity: Arc<crate::tls::opts::EngineIdentity>,
+        plan: &ServerPlan,
+        stapled_crl: Option<Vec<u8>>,
+        #[cfg(test)] chain_ocsp_responses: Vec<Option<Vec<u8>>>,
     ) -> Self {
         ServerConfig {
             request: CertificateRequestPlan::new(
@@ -94,12 +99,12 @@ impl ServerConfig {
             ),
             common,
             identity,
-            stapled_crl: None,
+            stapled_crl,
             #[cfg(test)]
-            chain_ocsp_responses: Vec::new(),
+            chain_ocsp_responses,
 
-            groups: crate::tls::groups::wire(&crate::tls::NamedGroup::SERVER),
-            cipher_suites: default_suites(crate::tls::ProtocolVersion::TLSv1_3),
+            groups: crate::tls::groups::wire(&plan.groups),
+            cipher_suites: plan.suites(ProtocolVersion::TLSv1_3),
         }
     }
 

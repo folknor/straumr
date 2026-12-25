@@ -46,7 +46,7 @@ use crate::tls::limits::MAX_HRR_COOKIE_LEN;
 /// [`crate::tls::Connection::client`] makes this one.
 #[derive(Clone)]
 pub(crate) struct ClientConfig {
-    pub(crate) common: Arc<crate::tls::opts::EngineCommon>,
+    pub(crate) common: Arc<crate::tls::opts::ClientCommon>,
     /// What the hellos say. If it has TLS 1.2 as well, there is
     /// `ec_point_formats` and `extended_master_secret` in them, and on a 1.2
     /// ServerHello the engine signals a downgrade rather than erroring.
@@ -59,7 +59,7 @@ pub(crate) struct ClientConfig {
 impl ClientConfig {
     #[cfg(test)]
     pub fn trusting(roots: RootCertStore) -> Self {
-        let common = crate::tls::opts::EngineCommon {
+        let common = crate::tls::opts::ClientCommon {
             roots,
             ..Default::default()
         };
@@ -73,7 +73,7 @@ impl ClientConfig {
         self.plan = ClientPlan::of_defaults(&self.common, Versions::Both);
         self
     }
-    pub(crate) fn new(common: Arc<crate::tls::opts::EngineCommon>, plan: ClientPlan) -> Self {
+    pub(crate) fn new(common: Arc<crate::tls::opts::ClientCommon>, plan: ClientPlan) -> Self {
         ClientConfig {
             common,
             plan,

@@ -492,7 +492,23 @@ fn wall() -> Time {
     Time::from_unix(now.as_secs() - 60)
 }
 
-include!("../../tests/support/trust.rs");
+/// The trust of a machine whose only installed root is one that nobody signs with here.
+/// Windows and macOS are asked themselves.
+fn test_trust(roots: impl IntoIterator<Item = Vec<u8>>) -> SystemTrust {
+    #[cfg(any(windows, target_os = "macos"))]
+    return SystemTrust::with_extra_roots(roots).unwrap(); // machine trust
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let file = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/ed25519_refusal_root.pem"
+        );
+        SystemTrust::built_in(roots, |store| {
+            store.add_native_roots_from(Some(file.as_ref()), Some(&[]))
+        })
+        .unwrap()
+    }
+}
 
 /// Setting the system trust replaces earlier roots, on every platform.
 #[test]
@@ -1235,37 +1251,6 @@ fn system_trust_applies_the_rule_in_a_handshake() {
             }
         }
     }
-}
-
-/// Explicit sources replace the environment's: the named file is read, and
-/// one that is missing is an error rather than a fall back to other paths.
-#[cfg(not(windows))]
-#[test]
-fn system_from_sources() {
-    let (cert, _) = Certificate::loopback_server(&years(2024, 2044), &["localhost"]).unwrap();
-    let dir = straumr_test_support::Scratch::new("system-sources");
-    let file = dir.path().join("roots.pem");
-    std::fs::write(&file, crate::der::pem_encode("CERTIFICATE", cert.to_der())).unwrap();
-    let none = Vec::<Vec<u8>>::new;
-    let trust = SystemTrust::from_sources(Some(&file), Some(&[]), none()).unwrap();
-    crate::tls::ClientConfig::builder(crate::tls::ClientPolicy::public())
-        .system_trust(&trust)
-        .build()
-        .unwrap()
-        .server_policy()
-        .unwrap()
-        .verify_server_chain(
-            &[cert.to_der().to_vec()],
-            &crate::tls::ReferenceName::parse("localhost").unwrap(),
-            &wall(),
-        )
-        .unwrap();
-    let absent = dir.path().join("absent.pem");
-    let missing = SystemTrust::from_sources(Some(&absent), Some(&[]), none());
-    assert_eq!(
-        missing.err().map(|e| e.kind()),
-        Some(std::io::ErrorKind::NotFound)
-    );
 }
 
 /// A revocation stapled on the leaf or on the intermediate refuses, on either

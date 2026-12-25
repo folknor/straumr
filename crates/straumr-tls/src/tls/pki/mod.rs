@@ -55,7 +55,7 @@ pub use issuers::IssuerPolicy;
 pub(crate) use issuers::is_p256;
 pub(crate) const MAX_CERTIFICATE_ENTRIES: usize = VERIFY_LIMITS.certificates;
 pub use store::RootCertStore;
-#[cfg(feature = "system-trust")]
+#[cfg(any(feature = "system-trust", all(test, feature = "webpki-roots")))]
 pub(crate) use store::TrustAnchor;
 pub use verify::CertificatePolicy;
 pub(crate) use verify::{decode_peer, is_self_signed, platform_leaf, verification_time};

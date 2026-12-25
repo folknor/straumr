@@ -17,6 +17,8 @@ exceptions = [
   { crate = "straumr-tls", allow = ["MPL-2.0"] },
   # The Mozilla root certificates, as webpki-root-certs publishes them.
   { crate = "webpki-root-certs", allow = ["CDLA-Permissive-2.0"] },
+  # The same roots as trust anchors, with the constraints Mozilla puts on them. Tests only.
+  { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
 ]
 
 # =============================================================================

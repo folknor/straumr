@@ -856,7 +856,7 @@ mod tests {
         use crate::tls::conn::{
             ClientConfig, ClientConfig12, ClientConnection, ClientConnection12,
         };
-        let common = alloc::sync::Arc::new(crate::tls::opts::EngineCommon::default());
+        let common = alloc::sync::Arc::new(crate::tls::opts::ClientCommon::default());
         let mut rng = crate::rng::HmacDrbg::<crate::hash::Sha256>::fixed(b"offer", b"n", &[]);
         let record = if plan.versions == Versions::Tls12 {
             let config = ClientConfig12::new(common, plan);

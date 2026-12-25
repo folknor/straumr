@@ -583,6 +583,11 @@ impl BoxedEcdhPrivateKey {
         Ok(Self { curve, d })
     }
 
+    /// The named curve this key lives on.
+    pub(crate) fn curve(&self) -> CurveId {
+        self.curve
+    }
+
     /// The public key `d * G` to send to the peer.
     pub fn public_key(&self) -> BoxedEcPublicKey {
         derive_public_key(self.curve, &self.d)
@@ -620,11 +625,6 @@ impl BoxedEcdhPrivateKey {
     /// [`BoxedEcdsaPrivateKey::to_bytes`].
     pub(crate) fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
         Zeroizing::new(self.d.to_be_bytes(self.curve.order_len()))
-    }
-
-    /// The named curve this key lives on.
-    pub(crate) fn curve(&self) -> CurveId {
-        self.curve
     }
 }
 

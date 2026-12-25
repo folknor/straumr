@@ -374,13 +374,18 @@ impl<'a> PathState<'a> {
             )?,
             purpose: search.purpose,
         };
-        state.constrain(&anchor.constraints, CaRole::Anchor)?;
+        state.constrain(&anchor.constraints, anchor.names(), CaRole::Anchor)?;
         Ok(state)
     }
 
     /// For one fixed purpose, intersecting EKUs is a rejection as soon
     /// as any issuer excludes that purpose.
-    fn constrain(&mut self, ca: &'a CaConstraints, role: CaRole) -> Result<(), CertificateReason> {
+    fn constrain(
+        &mut self,
+        ca: &'a CaConstraints,
+        names: impl IntoIterator<Item = &'a NameConstraints>,
+        role: CaRole,
+    ) -> Result<(), CertificateReason> {
         if !role.permits_eku(&ca.eku, &self.purpose.required_eku()) {
             return Err(CertificateReason::Purpose);
         }
@@ -390,9 +395,7 @@ impl<'a> PathState<'a> {
         {
             self.remaining = self.remaining.min(limit);
         }
-        if let Some(names) = &ca.names {
-            self.names.push(names);
-        }
+        self.names.extend(names);
         Ok(())
     }
 
@@ -409,7 +412,8 @@ impl<'a> PathState<'a> {
                 .ok_or(CertificateReason::PathLen)?;
             check_names(&child.cert, &self.names, false, work)?;
         }
-        next.constrain(&child.cert.constraints, CaRole::Intermediate)?;
+        let ca = &child.cert.constraints;
+        next.constrain(ca, &ca.names, CaRole::Intermediate)?;
         next.policies
             .intermediate(&child.cert.policies, child.cert.self_issued)?;
         next.path.push(child);

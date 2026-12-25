@@ -137,7 +137,7 @@ pub(super) struct ServerEvidence<'a> {
 /// `admit` refuses a key the negotiated parameters cannot use, before the
 /// verifier is asked.
 pub(super) fn judge_server(
-    common: &crate::tls::opts::EngineCommon,
+    common: &crate::tls::opts::ClientCommon,
     name: Option<&crate::tls::ReferenceName>,
     evidence: &ServerEvidence<'_>,
     admit: impl FnOnce(&AnyPublicKey) -> Result<(), Error>,

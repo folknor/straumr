@@ -70,11 +70,39 @@ fn fingerprint_hex() {
 }
 
 use crate::tls::RootCertStore;
+
+/// The names that Mozilla trusts a root for, where that is not all of them. NSS has this in
+/// its code, and neither the certificate nor a file of roots says it. So it goes by the
+/// SHA-256 fingerprint, for each bundle that a root comes from. The tests compare
+/// this with what `webpki-roots` publishes.
+#[cfg(any(
+    feature = "webpki-roots",
+    feature = "native-roots",
+    feature = "system-trust"
+))]
+fn imposed_names(fingerprint: &[u8; 32]) -> Option<crate::x509::NameConstraints> {
+    use crate::x509::{NameConstraints, NameSubtrees};
+    /// TUBITAK Kamu SM SSL Kok Sertifikasi - Surum 1, of the Turkish government.
+    const TUBITAK: [u8; 32] = [
+        0x46, 0xed, 0xc3, 0x68, 0x90, 0x46, 0xd5, 0x3a, 0x45, 0x3f, 0xb3, 0x10, 0x4a, 0xb8, 0x0d,
+        0xca, 0xec, 0x65, 0x8b, 0x26, 0x60, 0xea, 0x16, 0x29, 0xdd, 0x7e, 0x86, 0x79, 0x90, 0x64,
+        0x87, 0x16,
+    ];
+    (*fingerprint == TUBITAK).then(|| NameConstraints {
+        permitted: NameSubtrees {
+            dns: alloc::vec![".tr".into()],
+            ..NameSubtrees::default()
+        },
+        ..NameConstraints::default()
+    })
+}
+
 impl RootCertStore {
     /// The bundled Mozilla server roots alone.
     ///
     /// The bundle comes from `webpki-root-certs`, whose version is up to your lock
-    /// file. A root in it that this crate cannot use is left out.
+    /// file. A root that Mozilla trusts only for some names is trusted for those alone.
+    /// A root in it that this crate cannot use is left out.
     /// [`add_webpki_roots`](Self::add_webpki_roots) says which and why. The first call
     /// here also reports how many as an event of `straumr-diagnostics`, if the
     /// application has turned that on.
@@ -155,7 +183,7 @@ impl RootCertStore {
         let before = self.len();
         let mut skipped = alloc::vec::Vec::new();
         for der in bundle {
-            if let Err(reason) = self.add_der(der.to_vec()) {
+            if let Err(reason) = self.add_imported(der, imposed_names) {
                 skipped.push(SkippedRoot { der, reason });
             }
         }
@@ -198,6 +226,9 @@ impl RootCertStore {
     /// empty entry of `SSL_CERT_DIR` names no directory. How many were skipped is
     /// also an event of `straumr-diagnostics`, once for each load.
     ///
+    /// A root that Mozilla trusts only for some names is limited to those here too,
+    /// though the files do not say so.
+    ///
     /// Unlike OpenSSL, this heeds the two variables in a program with raised
     /// privileges (setuid) as well, where whoever starts it says with them whom
     /// it trusts. Such a program names its sources itself, with
@@ -220,6 +251,11 @@ impl RootCertStore {
     /// Load roots with caller-supplied source overrides, without reading the
     /// environment. An omitted override selects the platform's usual paths.
     /// An empty directory slice disables hashed-directory loading.
+    ///
+    /// Whatever the file, it counts as a bundle: a root that Mozilla trusts only for some
+    /// names is limited to those, as in
+    /// [`add_native_roots_reporting`](Self::add_native_roots_reporting).
+    /// [`add_der`](Self::add_der) trusts it without.
     #[cfg(any(feature = "native-roots", feature = "system-trust"))]
     pub fn add_native_roots_from(
         &mut self,
@@ -739,7 +775,7 @@ mod native {
             seen.entry(crate::hash::sha256(&der))
                 .or_insert_with(|| {
                     let before = store.len();
-                    store.add_der(der)?;
+                    store.add_imported(&der, super::imposed_names)?;
                     out.usable = true;
                     out.loaded += store.len() - before;
                     Ok(())
@@ -897,6 +933,37 @@ mod native {
                 [(bundle, Some(1)), (hashed_dir.join("00000001.0"), None)],
                 "{report:?}"
             );
+        }
+
+        /// Installed bundles come from Mozilla too, and have lost what it imposes.
+        #[cfg(feature = "webpki-roots")]
+        #[test]
+        fn an_installed_root_has_the_constraint_of_mozilla() {
+            let scratch = straumr_test_support::Scratch::new("imposed");
+            let bundle = scratch.path().join("bundle.pem");
+            let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter();
+            let pem: alloc::string::String = roots
+                .map(|der| crate::der::pem_encode("CERTIFICATE", der))
+                .collect();
+            std::fs::write(&bundle, pem).unwrap();
+            let mut store = RootCertStore::new();
+            store
+                .add_native_roots_from(Some(&bundle), Some(&[]))
+                .into_result()
+                .unwrap();
+            let bundled = RootCertStore::mozilla();
+            let mut limited = 0;
+            for der in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
+                let cert = crate::x509::Certificate::decode_checked(der).unwrap();
+                let subject = cert.fields.subject;
+                let names = |store: &RootCertStore| -> Vec<_> {
+                    let anchors = store.anchors_with_subject(subject);
+                    anchors.flat_map(|a| a.names().cloned()).collect()
+                };
+                assert_eq!(names(&store), names(&bundled));
+                limited += names(&store).len();
+            }
+            assert_ne!(limited, 0);
         }
 
         #[cfg(unix)]
@@ -1179,6 +1246,46 @@ mod native {
             assert_eq!(sources.dirs, named);
         }
 
+        /// Whoever names a file and no directory trusts what is in it and nothing else, also
+        /// where the system has a verifier of its own. Without the file nobody is trusted.
+        #[test]
+        fn a_named_file_is_all_that_is_trusted_on_every_system() {
+            use crate::tls::{ClientConfig, ClientPolicy, ReferenceName};
+            use crate::x509::{Certificate, Time, Validity};
+            let valid = Validity::new(
+                Time::utc(2024, 1, 1, 0, 0, 0),
+                Time::utc(2044, 1, 1, 0, 0, 0),
+            );
+            let server = || {
+                Certificate::loopback_server(&valid, &["localhost"])
+                    .unwrap()
+                    .0
+            };
+            let (known, stranger) = (server(), server());
+            let scratch = straumr_test_support::Scratch::new("named-alone");
+            let file = scratch.path().join("roots.pem");
+            std::fs::write(&file, crate::der::pem_encode("CERTIFICATE", known.to_der())).unwrap();
+            let mut roots = RootCertStore::new();
+            let report = roots.add_native_roots_from(Some(&file), Some(&[]));
+            assert_eq!((report.into_result().unwrap(), roots.len()), (1, 1));
+            let config = ClientConfig::builder(ClientPolicy::public()).roots(roots);
+            let policy = config.build().unwrap().server_policy().unwrap();
+            let now = Time::utc(2026, 1, 1, 0, 0, 0);
+            let name = ReferenceName::parse("localhost").unwrap();
+            for (cert, trusted) in [(&known, true), (&stranger, false)] {
+                let chain = [cert.to_der().to_vec()];
+                let verdict = policy.verify_server_chain(&chain, &name, &now);
+                assert_eq!(verdict.is_ok(), trusted, "{verdict:?}");
+            }
+
+            let absent = scratch.path().join("absent.pem");
+            let mut roots = RootCertStore::new();
+            let report = roots.add_native_roots_from(Some(&absent), Some(&[]));
+            let error = report.into_result().unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::NotFound);
+            assert!(roots.is_empty());
+        }
+
         /// A named file that is missing is reported, not silently passed.
         #[test]
         fn named_file_missing() {
@@ -1376,6 +1483,58 @@ mod tests {
         let again = store.add_webpki_roots();
         assert_eq!((again.loaded, again.skipped.len()), (0, REFUSED.len()));
         assert_eq!(store.len(), report.loaded);
+    }
+
+    /// `webpki-roots` publishes the same roots with the name constraints that Mozilla
+    /// imposes on some, which no certificate says. A new one there, or one that is
+    /// lifted, fails here. Mend `imposed_names`.
+    #[cfg(feature = "webpki-roots")]
+    #[test]
+    fn bundled_roots_have_the_constraints_of_mozilla() {
+        use crate::{der::encode_sequence, tls::pki::TrustAnchor, x509::NameConstraints};
+        use alloc::{collections::BTreeMap, vec::Vec};
+        // By subject and key, as often as there are certificates for them.
+        type Names = Vec<NameConstraints>;
+        let mut expected: BTreeMap<_, Vec<Names>> = BTreeMap::new();
+        for root in webpki_roots::TLS_SERVER_ROOTS {
+            let imposed = root.name_constraints.as_ref();
+            let imposed =
+                imposed.map(|der| NameConstraints::from_der(&encode_sequence(der)).unwrap());
+            expected
+                .entry((
+                    encode_sequence(&root.subject),
+                    encode_sequence(&root.subject_public_key_info),
+                ))
+                .or_default()
+                .push(imposed.into_iter().collect());
+        }
+        let store = super::RootCertStore::mozilla();
+        let mut constrained = 0;
+        for der in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
+            let bare = crate::x509::Certificate::decode_checked(der).unwrap();
+            let bare = TrustAnchor::new(bare).unwrap();
+            let loaded = store
+                .anchors_with_subject(&bare.subject_der)
+                .find(|anchor| anchor.cert_sha256 == bare.cert_sha256)
+                .unwrap();
+            let listed = expected
+                .get_mut(&(bare.subject_der.clone(), bare.spki_der.clone()))
+                .and_then(Vec::pop)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{} is not in webpki-roots",
+                        super::CertSha256(bare.cert_sha256)
+                    )
+                });
+            let own = bare.names().cloned();
+            let wanted: Vec<_> = own.chain(listed).collect();
+            constrained += usize::from(!wanted.is_empty());
+            let names: Vec<_> = loaded.names().cloned().collect();
+            assert_eq!(names, wanted, "{}", super::CertSha256(bare.cert_sha256));
+        }
+        assert!(expected.values().all(Vec::is_empty), "only in webpki-roots");
+        // Or this would compare nothing with nothing.
+        assert_ne!(constrained, 0);
     }
 
     /// A root that cannot be used costs none of the others and is named.

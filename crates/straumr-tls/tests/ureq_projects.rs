@@ -1387,32 +1387,34 @@ mod trust {
 #[cfg(all(feature = "system-trust", target_os = "linux"))]
 #[test]
 fn ureq_projects_linux_roots_with_extra() {
-    use straumr_tls::SystemTrust;
-    let trusted = |system: &SystemTrust| {
-        let config = ClientConfig::builder(ClientPolicy::public()).system_trust(system);
-        TlsConnector::new(&config.build().unwrap()).unwrap()
-    };
-    let (url, _, _, task) = peer(reject_peer);
-    let system = trust::test_trust([]);
-    let error = agent(config().build(), trusted(&system))
-        .get(url)
-        .call()
-        .unwrap_err();
-    let refusal = tls_error(&error).unwrap().certificate().unwrap();
-    assert_eq!(
-        refusal.reason(),
-        &straumr_tls::tls::CertificateReason::SelfSigned
-    );
-    task.join().unwrap();
+    straumr_test_support::on_test_machine(|| {
+        use straumr_tls::SystemTrust;
+        let trusted = |system: &SystemTrust| {
+            let config = ClientConfig::builder(ClientPolicy::public()).system_trust(system);
+            TlsConnector::new(&config.build().unwrap()).unwrap()
+        };
+        let (url, _, _, task) = peer(reject_peer);
+        let system = trust::test_trust([]);
+        let error = agent(config().build(), trusted(&system))
+            .get(url)
+            .call()
+            .unwrap_err();
+        let refusal = tls_error(&error).unwrap().certificate().unwrap();
+        assert_eq!(
+            refusal.reason(),
+            &straumr_tls::tls::CertificateReason::SelfSigned
+        );
+        task.join().unwrap();
 
-    let (url, _, der, task) = peer(ok_peer);
-    let system = trust::test_trust([der]);
-    let mut response = agent(config().build(), trusted(&system))
-        .get(url)
-        .call()
-        .unwrap();
-    assert_eq!(response.body_mut().read_to_string().unwrap(), "ok");
-    task.join().unwrap();
+        let (url, _, der, task) = peer(ok_peer);
+        let system = trust::test_trust([der]);
+        let mut response = agent(config().build(), trusted(&system))
+            .get(url)
+            .call()
+            .unwrap();
+        assert_eq!(response.body_mut().read_to_string().unwrap(), "ok");
+        task.join().unwrap();
+    });
 }
 
 #[derive(Debug)]

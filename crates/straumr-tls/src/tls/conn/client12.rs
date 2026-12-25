@@ -32,8 +32,6 @@ use super::common::{CloseReason, Closed};
 use crate::tls::limits::MAX_HANDSHAKE_REASSEMBLY;
 use crate::tls::{CertificateError, CertificateReason, SupportedCipherSuite};
 
-use crate::ec::x25519::{X25519PrivateKey, X25519PublicKey};
-use crate::ec::{BoxedEcPublicKey, BoxedEcdhPrivateKey, CurveId};
 use crate::tls::SigningKey;
 
 use crate::rng::RngCore;
@@ -51,6 +49,7 @@ use crate::tls::codec::{
 use crate::tls::crypto::aead12::RecordCrypter12;
 #[cfg(test)]
 use crate::tls::crypto::default_suites;
+use crate::tls::crypto::kex::ecdhe::{Curve, EcdheKey};
 use crate::tls::crypto::{SigKind, SuiteParams, lookup_tls12};
 
 use crate::tls::crypto::prf::{
@@ -70,7 +69,6 @@ use crate::tls::{RootCertStore, Versions};
 use crate::x509::AnyPublicKey;
 #[cfg(test)]
 use crate::x509::Time;
-use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -80,7 +78,7 @@ use alloc::vec::Vec;
 /// ([`crate::tls::opts::EngineIdentity`], shared with the TLS 1.3 path).
 #[derive(Clone)]
 pub(crate) struct ClientConfig12 {
-    pub(crate) common: Arc<crate::tls::opts::EngineCommon>,
+    pub(crate) common: Arc<crate::tls::opts::ClientCommon>,
     /// What a hello of its own says. A client that adopts one for both versions
     /// reads that instead.
     pub(crate) plan: ClientPlan,
@@ -94,14 +92,14 @@ pub(crate) struct ClientConfig12 {
 impl ClientConfig12 {
     #[cfg(test)]
     pub fn trusting(roots: RootCertStore) -> Self {
-        let common = crate::tls::opts::EngineCommon {
+        let common = crate::tls::opts::ClientCommon {
             roots,
             ..Default::default()
         };
         let plan = ClientPlan::of_defaults(&common, Versions::Tls12);
         Self::new(Arc::new(common), plan)
     }
-    pub(crate) fn new(common: Arc<crate::tls::opts::EngineCommon>, plan: ClientPlan) -> Self {
+    pub(crate) fn new(common: Arc<crate::tls::opts::ClientCommon>, plan: ClientPlan) -> Self {
         ClientConfig12 {
             common,
             plan,
@@ -119,23 +117,6 @@ impl ClientConfig12 {
         }
         self.plan.schemes.clone()
     }
-}
-
-/// Parses a peer's ECDHE public value as an **uncompressed** SEC1 point on
-/// `curve`. `BoxedEcPublicKey::from_sec1` also decodes the compressed
-/// forms (`0x02`/`0x03`), which the protocol does not allow: RFC 8422
-/// §5.4.1 deprecates every point format but `uncompressed` (the only one we
-/// advertise in `ec_point_formats`), and RFC 8446 §4.2.8.2 defines `UncompressedPointRepresentation` only. Pin the form and
-/// the length first (`illegal_parameter`); an off-curve point is a decode
-/// error, as before.
-pub(crate) fn peer_uncompressed_point(
-    curve: CurveId,
-    bytes: &[u8],
-) -> Result<BoxedEcPublicKey, Error> {
-    if bytes.len() != 1 + 2 * curve.field_len() || bytes[0] != 0x04 {
-        return Err(Error::IllegalParameter);
-    }
-    BoxedEcPublicKey::from_sec1(curve, bytes).map_err(|_| Error::Decode)
 }
 
 /// Whether the leaf's public key is compatible with `kind` (matches what the
@@ -189,37 +170,30 @@ enum State {
 
 /// An ephemeral key for every group we can be asked for, since a client learns the group
 /// only when it needs the key.
-struct Ephemerals {
-    x25519: Option<X25519PrivateKey>,
-    p256: Option<BoxedEcdhPrivateKey>,
-    p384: Option<BoxedEcdhPrivateKey>,
-}
+struct Ephemerals(Vec<(NamedGroup, EcdheKey)>);
 
 impl Ephemerals {
+    /// Groups that TLS 1.2 does not have get none.
     fn try_generate<R: RngCore + crate::rng::CryptoRng>(
         rng: &mut R,
         groups: &[NamedGroup],
-    ) -> Result<Box<Self>, Error> {
-        let nist = |curve, rng: &mut R| BoxedEcdhPrivateKey::try_generate(curve, rng);
-        Ok(Box::new(Self {
-            x25519: groups
-                .contains(&NamedGroup::X25519)
-                .then(|| X25519PrivateKey::try_generate(rng))
-                .transpose()
-                .map_err(Error::Entropy)?,
-            p256: groups
-                .contains(&NamedGroup::SECP256R1)
-                .then(|| nist(CurveId::P256, rng))
-                .transpose()
-                .map_err(Error::Entropy)?,
-            p384: groups
-                .contains(&NamedGroup::SECP384R1)
-                .then(|| nist(CurveId::P384, rng))
-                .transpose()
-                .map_err(Error::Entropy)?,
-        }))
+    ) -> Result<Self, Error> {
+        let curves = groups.iter().filter_map(|&g| Some((g, Curve::of(g)?)));
+        curves
+            .map(|(group, curve)| Ok((group, EcdheKey::generate(curve, rng)?)))
+            .collect::<Result<_, _>>()
+            .map(Self)
+    }
+
+    /// The premaster secret with a server that sent `peer`, and our share.
+    fn agree(&self, group: NamedGroup, peer: &[u8]) -> Result<(Premaster, Vec<u8>), Error> {
+        let key = self.0.iter().find(|(g, _)| *g == group);
+        let (_, key) = key.ok_or(Error::InappropriateState)?;
+        Ok((key.agree(peer)?, key.share()))
     }
 }
+
+type Premaster = crate::Zeroizing<Vec<u8>>;
 
 /// A TLS 1.2 client connection.
 ///
@@ -243,7 +217,7 @@ pub struct ClientConnection12 {
     transcript: Transcript,
 
     /// Dropped once the master secret is derived.
-    ephemerals: Option<Box<Ephemerals>>,
+    ephemerals: Option<Ephemerals>,
 
     /// Our random, sent in the ClientHello.
     client_random: Random,
@@ -1173,8 +1147,10 @@ impl ClientConnection12 {
             .as_ref()
             .cloned()
             .ok_or(Error::InappropriateState)?;
-        let (premaster, our_point) = self.ecdhe(group, &peer_point)?;
-        self.ephemerals = None;
+        let own = self.ephemerals.take().ok_or(Error::InappropriateState)?;
+        let (premaster, our_point) = own.agree(group, &peer_point)?;
+        drop(own);
+        let our_point = crate::tls::crypto::kex::outgoing(our_point);
 
         // RFC 5246 §7.4.7.1 - the CKE goes into the transcript next. We need
         // its hash captured BEFORE we feed any further messages so the EMS
@@ -1362,45 +1338,6 @@ impl ClientConnection12 {
         self.state = State::Connected;
         Ok(())
     }
-
-    /// Builds the ECDHE shared secret with the server. Returns
-    /// `(premaster, our_public_point)`.
-    fn ecdhe(
-        &self,
-        group: NamedGroup,
-        peer_point: &[u8],
-    ) -> Result<(crate::Zeroizing<Vec<u8>>, Vec<u8>), Error> {
-        let own = self.ephemerals.as_ref().ok_or(Error::InappropriateState)?;
-        match group {
-            NamedGroup::X25519 => {
-                let peer: [u8; 32] = peer_point.try_into().map_err(|_| Error::Decode)?;
-                let peer = X25519PublicKey::from_bytes(peer);
-                // RFC 8446 §7.4.2 / RFC 7748 §6.1: small-order peer rejection.
-                let key = own.x25519.as_ref().ok_or(Error::InappropriateState)?;
-                let ss = key
-                    .diffie_hellman(&peer)
-                    .map_err(|_| Error::IllegalParameter)?;
-                Ok((ss.to_vec().into(), key.public_key().as_bytes().to_vec()))
-            }
-            NamedGroup::SECP256R1 => {
-                let peer = peer_uncompressed_point(CurveId::P256, peer_point)?;
-                let key = own.p256.as_ref().ok_or(Error::InappropriateState)?;
-                let ss = key
-                    .diffie_hellman(&peer)
-                    .map_err(|_| Error::PeerMisbehaved)?;
-                Ok((ss, key.public_key().to_sec1()))
-            }
-            NamedGroup::SECP384R1 => {
-                let peer = peer_uncompressed_point(CurveId::P384, peer_point)?;
-                let key = own.p384.as_ref().ok_or(Error::InappropriateState)?;
-                let ss = key
-                    .diffie_hellman(&peer)
-                    .map_err(|_| Error::PeerMisbehaved)?;
-                Ok((ss, key.public_key().to_sec1()))
-            }
-            _ => Err(Error::HandshakeFailure),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1415,7 +1352,8 @@ mod tests {
     fn generates_only_offered_ephemerals() {
         let mut rng = HmacDrbg::<Sha256>::fixed(b"groups", b"nonce", &[]);
         let keys = Ephemerals::try_generate(&mut rng, &[NamedGroup::SECP384R1]).unwrap();
-        assert!(keys.x25519.is_none() && keys.p256.is_none() && keys.p384.is_some());
+        let groups: Vec<_> = keys.0.iter().map(|(group, _)| *group).collect();
+        assert_eq!(groups, [NamedGroup::SECP384R1]);
     }
 
     /// Settles a hello on `c` as its ServerHello would, without one.
@@ -2049,7 +1987,7 @@ mod tests {
             }
         }
         let mut rng = HmacDrbg::<Sha256>::fixed(b"c12-staple-left-out", b"nonce", &[]);
-        let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+        let key = BoxedEcdsaPrivateKey::try_generate(crate::ec::CurveId::P256, &mut rng).unwrap();
         let cert = Certificate::self_signed_general(
             &CertSigner::Ecdsa(&key),
             &DistinguishedName::common_name("loopback.example"),
