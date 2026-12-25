@@ -71,14 +71,14 @@ Every timeout below accepts `Duration::MAX` to disable it.
 | `TransportConfig::linger_timeout` | 1 s | Time to drain suspected unread client bytes during closing. `Duration::ZERO` disables discarding. On HTTP/2 also the time a client has to answer the `PING` that asks if it has read everything, see [below](#the-end-of-an-http2-connection). |
 | `TransportConfig::read_slice` | 100 ms | Interval between cancellation checks on interruptible blocking reads (capped at one day). |
 | `TransportConfig::tcp` (`keepalive`, `user_timeout_floor`) | `None` (blocking) / 60 s, 90 s (Tokio `web`) | OS TCP keepalive idle time and Linux `TCP_USER_TIMEOUT` floor. `None` or `Duration::MAX` keeps the OS default. |
-| `HeadTimeouts::head` | 10 s (`ExchangeConfig::default`) / 30 s (`ExchangeConfig::streaming`, used by `web::Config`) | Time to receive a complete request head once the connection has its slot and any handshake is done. On HTTP/2, the time to the first request, and for each field block that comes in parts. A block that is late ends the connection, and the requests that are open on it. |
+| `HeadTimeouts::head` | 10 s (`ExchangeConfig::default`) / 30 s (`ExchangeConfig::streaming`, used by `web::Config`) | Time to receive a complete request head once the connection has its slot and any handshake is done. On HTTP/2, the time to the first request, and for each field block that comes in parts, until the server takes no more requests. A block that is late ends the connection, but not the requests that are open on it: see [below](#the-end-of-an-http2-connection). |
 | `HeadTimeouts::idle` | `None` / `Some(60 s)` (`streaming`) | Separate wait for the first byte between keep-alive requests. When `None`, `head` covers that wait too. On HTTP/2 it runs while the connection is [idle](#the-end-of-an-http2-connection) and no field block is on its way, and only a request starts it again: a `PING` does not. |
 | `Admission::admission_timeout` | 5 s | Time an accepted connection may wait in the queue for a slot (capped by `connection_timeout`). |
 | `Admission::handshake_timeout` | 10 s | TLS handshake (or Tokio accept hook), starting once the connection has its slot. |
 | `Admission::head_grace` | 2 s | Time a peer waiting for a head may hold its slot before being evicted for a queued peer. `Duration::MAX` evicts only idle connections. |
 | `Admission::drain_timeout` | 30 s | Time for admitted exchanges to finish after graceful `shutdown()`. |
 | `blocking::Config::body_timeout` | 30 s | Total time to collect an admitted request body, including interim responses. |
-| `web::Config::upload_timeout` | 30 s | Wait for each 16 KiB of decoded request body progress. On HTTP/2 it counts only while the handler waits for the body and has not answered. |
+| `web::Config::upload_timeout` | 30 s | Wait for each 16 KiB of decoded request body progress. It runs from a read that finds nothing until the next bytes or the end of the body come, also if that read was given up, for example by a `select`. It is checked when something comes or the body is read again. On HTTP/2 it no longer counts once the handler has answered. |
 | `web::Config::upload_total` | `None` | Total time to read a request body. |
 | `web::Concurrency::with_queue` (`timeout`) | set by the caller | Wait for a place under the limit, until one is given to this caller. If none is in time, the answer is 503. `connection_timeout` and `drain_timeout` count this wait as well. |
 | `web::Config::silence` | 60 s | Per-read silence limit for async response body sources (including filters). |
@@ -169,6 +169,9 @@ blocking local readers/writers still keep to real time), and `straumr-server`
 via `TransportConfig::clocks` (`Clocks { monotonic, wall }`, where `wall`
 supplies the HTTP `Date` header). A `web::Concurrency` limit can be shared by
 several servers, so its timeout goes by the system's clock whatever theirs is.
+A server asks its clocks from any thread and in the middle of its work, so they must
+not panic, wait for anything, or use a connection or a request's body. They may call
+`ShutdownHandle::shutdown` or `abort`, but not again from the call those make to it.
 
 ## Blocking sockets: use `TimedSocket`, not bare `TcpStream` timeouts
 
@@ -234,10 +237,11 @@ fn report(error: &dyn std::error::Error) -> String {
   error.
 - **Branch on types and accessors, not strings.**
   - `straumr-http`: `error.kind()`, `origin()`, `connect_stage()`, `stream()`,
-    `tls()`, `peer_goaway()`. The last has the code of an HTTP/2 `GOAWAY` that came
-    before the request failed, whatever the failure then looked like. Only an
-    `io::Error` that a `Response` gave as a reader becomes its own error again
-    with `?`. Any other is `ErrorKind::Io` with the original as its source.
+    `tls()`, `peer_goaway()`. The last has the latest HTTP/2 `GOAWAY` known when
+    the request was done with its connection, whatever the failure looked like.
+    With `?` an `io::Error` becomes the client's own error again only if its
+    payload is one that a `Response` gave as a reader. Any other is
+    `ErrorKind::Io` with the original as its source.
   - `straumr-tls`: `tls::Error::of(&io_err)` checks only the direct payload of
     a `TlsStream` error; `straumr_tls::transport_error(&io_err)` unwraps a
     transport failure beneath TLS (for example, proxy TLS beneath origin TLS).
@@ -248,9 +252,25 @@ fn report(error: &dyn std::error::Error) -> String {
 
 On HTTP/2 a failure of one request is reported like that of a connection, with the
 `id` of the connection, which goes on. A client that cancels a request is
-`Cancelled::PeerDisconnected(ConnectionReset)`. A client that breaks the protocol
-is `FailureCause::Http2`: `Http2Error::Connection` ends the connection,
-`Http2Error::Request` and `Http2Error::Stream` end one request.
+`Cancelled::PeerDisconnected(ConnectionReset)`, and the payload of the `io::Error`
+beside that is the `h2::conn::ResetCause::Peer` with the code the client gave. A client
+that breaks the protocol is `FailureCause::Http2`: `Http2Error::Connection` ends the
+connection, `Http2Error::Request` and `Http2Error::Stream` end one request.
+
+If the connection or the request ends while a handler still reads the body, the
+`BodyError::Io` it gets has that same error as its source: the reset, the failure of TLS,
+the time that ran out, or the `Cancelled` that says how the server ended it. That
+holds over HTTP/1.1 too, also for synchronous code that outlives its connection.
+`BodyError::Unavailable` means that the reply or the work on the request was over first, or
+that the request was refused at its head.
+
+An HTTP/2 upload that had arrived in full has not failed when its stream or its
+connection ends. If `on_disconnect` lets the handler go on, it can read the rest until the
+work on its request is done. Of the uploads of requests that a client has cancelled, the server
+keeps one of any size, or several that take up to 1 MiB of memory together. The rest of any
+other is lost, and a read of it fails with the reset, unless something else such as
+`upload_total` has ended the body by then. If the work is dropped as well, synchronous code that still
+reads gets the error that ended the request.
 
 ### The end of an HTTP/2 connection
 
@@ -273,7 +293,15 @@ client has not read by then can be lost:
   confirmed its last reply, is closed at once. That no request came in time is
   reported as a timeout all the same.
 
-It is idle once no request has work under way and the system has taken all of the
+If a field block is late (`HeadTimeouts::head`) while requests are open, the server reports
+the timeout and takes no more requests, as at a stop. The client can send nothing else before it
+has finished that block, neither the rest of a body nor room for a reply. So the open
+requests go on under their own times, such as `upload_timeout` and `write_timeout`. Once
+the last of them is done and the system has its reply, the client has at most `linger_timeout`
+to say that it has read that. No other block has a time from then on. Set
+`connection_timeout` if a handler can take for ever.
+
+A connection is idle once no request has work under way and the system has taken all of the
 replies.
 
 Once the server sees the end of the client's sending side, it sends no more

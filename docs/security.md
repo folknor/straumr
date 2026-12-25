@@ -161,23 +161,43 @@ defaults for the others.
   1 MiB per connection (`connection_window`). The client starts with 64 KiB and
   8 MiB (`ClientLimits::h2_stream_window` and `h2_connection_window`) and can
   raise each to 16 MiB on a fast connection.
+- **Uploads that outlive their requests**: with `OnDisconnect::Ignore` a handler can
+  still read an upload that had arrived in full when its client cancelled, which gives
+  the client that part of the connection's window back. The server keeps up
+  to 1 MiB of memory for these per connection, or one upload of any size that its
+  stream's window allowed. When the connection ends, what is unread of the complete uploads still open,
+  which its window has bounded, also stays until their handlers are done.
 - **Rapid resets** (`reset_budget`): a peer can cause work cheaply by starting
-  requests and resetting them at once. The connection ends when the resets
-  exceed both 200 and four times the number of completed responses. The server
-  counts requests that the client resets before their response is complete, and
-  those that it rejects itself because they are malformed, too large, or more
-  than may be open at once. The client counts responses that it rejects as
-  malformed or too large.
+  requests and resetting them at once. By default 200 resets in a row are
+  allowed, and every completed response allows four more, but never more than
+  200 are left over. One reset more ends the connection. The server counts
+  requests that the client resets before their response is complete, and those
+  that it refuses or resets itself for a fault of the client, such as a request
+  that is malformed, too large, or more than may be open at once. The client
+  counts responses that it gives up for a fault of the server. This is a policy:
+  a client that keeps cancelling whole pages of requests before any response is
+  complete can lose the connection as well.
 - **Control frames** (`control_budget`), such as `PING` and `SETTINGS`, cost work
-  but bring no request or body. The connection ends when they exceed both 1000
-  and ten times the number of requests, responses and body frames, or when more
-  than 1000 come with none of those between them.
+  but bring no request or body. By default 1000 in a row are allowed. Every
+  request that the server accepts or the client sends allows ten more, and so
+  does every body frame that is not empty, in either direction, but never more
+  than 1000 are left over. One more ends the connection. Not counted is what
+  answers this side: acknowledgments, window updates for the body data it sent,
+  and frames that were on their way when it gave up a request. Each of these has
+  a bound of its own, described at `Config::control_budget`.
 - **Output** that the peer does not read is bounded in two ways. Body data
   waits while the output is full (`max_output`), at 128 KiB on the web server
   and 256 KiB on the client. Headers and control frames can still be queued
-  then, but the connection ends when more than 1000 answers to the peer's own
-  frames, such as `PING` acknowledgments and resets, wait unread
-  (`max_unread_answers`).
+  then, but by default the connection ends when more than 1000 answers to the
+  peer's own frames wait unread (`max_unread_answers`). Those are `PING` and
+  `SETTINGS` acknowledgments, resets, window updates and responses to requests
+  that the client has reset. Each counts as one, whatever its size, so the
+  memory this takes depends on how large the headers of the application's
+  responses are.
+
+If `max_concurrent_streams` is over 100, the defaults of the last three limits
+grow with it: two resets, ten control frames and ten unread answers for each
+stream. Values that you set yourself stay as they are.
 
 On the web server, a cancelled request keeps its place among the concurrent
 streams while the server continues its work, including synchronous code that
@@ -269,7 +289,7 @@ Every published crate sets either `#![forbid(unsafe_code)]` or
   (`src/mldsa/memcheck.rs`). See [CPU.md](../crates/straumr-tls/CPU.md).
 - **`straumr-proxy` (`#![deny(unsafe_code)]`):** Windows WinHTTP
   (`src/system/winhttp.rs`), Windows SSPI (`src/auth/sspi.rs`), and macOS
-  CFNetwork (`src/system/cfnetwork.rs`).
+  CFNetwork and System Configuration (`src/system/cfnetwork.rs`).
 - **`straumr-server` (`#![deny(unsafe_code)]`):** `kqueue` calls for idle
   connection parking (`src/web/park.rs`) and Windows `NtOpenFile` to open
   static files without traversing symlinks or junctions
@@ -294,7 +314,8 @@ Third-party Rust dependencies (such as `rustix`, `socket2`, `tokio`,
   and `Error::Authentication` (classified from `ssh` stderr) as diagnostic
   labels, not security decisions.
 - **PAC scripts and WPAD (`straumr-proxy`):** on Windows and macOS, system PAC
-  scripts are evaluated by WinHTTP and CFNetwork. Elsewhere, enabling the `pac`
+  scripts are evaluated by WinHTTP and CFNetwork, on macOS also every script given
+  as text. Elsewhere, and for a text on Windows, enabling the `pac`
   feature runs untrusted JavaScript in-process on Boa; time, recursion, and
   loop iterations are bounded, but memory is not, so a hostile script can
   exhaust process memory. With WPAD auto-discovery enabled, the script URL may

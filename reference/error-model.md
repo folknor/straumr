@@ -198,12 +198,13 @@ Both speak of one request, or of one call to send with its redirects. That a lat
 of the same operation could not be made says nothing of an earlier one. Every error from
 making or sending a request and from its response has a `dispatch()`. `None` establishes
 neither that something was sent nor that nothing was. What a cause says of its request
-belongs to that cause. So an `io::Error` becomes the client's own error again only if a
-response gave it as a reader, which `Response` marks on the payload where it makes one. Any
-other becomes `Io` and keeps the original as its source, also if there is an error of the
+belongs to that cause. So an `io::Error` becomes the client's own error again only if its
+payload is one that a response gave as a reader, which `Response` marks where it makes one.
+Any other becomes `Io` and keeps the original as its source, also if there is an error of the
 client in it: a writer that failed over a request of its own would otherwise pass that off as
 the failure of the answered one. The mark is that of a response and not of this one. If the
-writer passes on what another response gave it as a reader, `?` gives the error of that one,
+writer passes on what another response gave it as a reader, or puts that payload into an
+`io::Error` of its own, `?` gives the error of that one,
 which names its own origin. Whoever has to know which side failed reads with `chunk_into`,
 whose error is typed, and writes by itself.
 
@@ -250,7 +251,26 @@ On HTTP/2 a request can fail and leave its connection in peace. That is reported
 way, by the connection, with the phase that the request was in. Only the connection knows why a
 stream has ended, so it alone tells, and the work on the request, which learns of it by an error
 too, keeps silent. What the protocol calls the client's fault is an `Http2Error`: of a request
-the application never saw, of one that it has, or of the whole connection.
+the application never saw, of one that it has, or of the whole connection. A client may
+cancel a request, so that is `Cancelled`, and the error beside it is the `ResetCause::Peer`
+with the client's code.
+
+Whatever ends a connection or a stream under a body that is still read is told to the
+reader as well, and it is the same error (`Failed::shared`). An HTTP/2 upload that had
+arrived in full has not failed then. If the work on its request goes on, the rest of it can
+still be read. If there is no room to keep that, a reset is what a read of it finds, and only a read of it makes this a failed upload: a
+handler that never asks for it has none. If the work is dropped, the rest goes too, and a synchronous reader
+that is left hears why. Whoever had read all of the body has lost nothing in any case. The driver can also be dropped in the middle, with a
+synchronous reader left on another thread. If the time of the connection or of the drain is
+up, that is recorded before, and without a reason it was an abort. The guard that is dropped
+first passes this on (`Cut`), as an error of its own with the same `Cancelled`. So does an HTTP/2
+connection whose time is up, to work that had lost its stream before.
+
+Nobody is dropped only because the server ends while it is parked. After the cut
+`web::blocking::Server` runs each parked connection a last time, so it finds the end
+itself and reports by the usual way: the first failure of its output or the error of its session
+comes before the cut. A guard (`Ending`) reports what is dropped all the same, and knows of the
+cut alone.
 
 When the HTTP/2 engine resets an open stream for a peer fault, `ResetCause::Local`
 keeps the `StreamError` that decided the wire code. A frame error or a rejected field
@@ -265,8 +285,8 @@ nobody can say that it came of the `GOAWAY`. So that is a fact beside them, as t
 `straumr_http::Error::peer_goaway` has the last one that the client knew of when the request was
 done with the connection, also for one that had not begun. It comes from the record of that
 exchange, so no error from elsewhere brings one. A `GOAWAY` that raises the last stream is a
-fault of the peer and does not count. `Display` adds the code where the connection has ended,
-since no cause has it.
+fault of the peer and does not count. `Display` adds the code for the kinds that say that
+the connection has ended, since no cause has it.
 
 ## `Debug`
 

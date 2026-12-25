@@ -38,52 +38,20 @@ only notes such a qualifier, and `CaRole::check_critical_extensions` refuses the
 fault elsewhere in the certificate, but `Certificate::parse_der` would then accept it, so every reader of
 decoded certificates has to be gone through first. From reading, not run.
 
+## STR-907 - `SystemTrust` takes an extra root on Windows and macOS that `RootCertStore` refuses
+
+`parse_extra` in `straumr-tls/src/system/mod.rs` decodes the certificate and checks only that it names itself as its
+issuer. Where the roots go into a `RootCertStore`, `add_parsed` (`tls/pki/store.rs`) then refuses a key whose key usage
+forbids it, and a critical extension that is not known for an anchor (`StoreError::UnsupportedCritical`).
+`Extra::parse`, which the platform verifiers of Windows and macOS use, does neither, so `with_extra_roots` takes there
+without a word what it refuses elsewhere. Whether the system then refuses such a root by itself was not checked. It takes
+a caller who installs such a root. Move: one check of an anchor for both. From reading, not run.
+
 ## HTTP
 
 ## SFTP
 
-## STR-882 - On Tokio a process can be left running after `Error::Spawn`
-
-`from_process` in `straumr-sftp/src/driver/tokio.rs` starts the process with Tokio's `Command::spawn`
-and `kill_on_drop(true)`. Tokio (1.55.0) starts it with the standard library first, and only then
-registers its pipes and, on Unix, the wait for its end (`build_child` in its `process/unix/mod.rs`
-and `process/windows.rs`). The guard that kills on drop is made after that. If a registration fails, for
-which it takes something like no file descriptors left, Tokio on Unix leaves the process to its queue of
-orphans, which reaps it but does not kill it, and on Windows it just lets go of it. The caller gets
-`Error::Spawn`, and a process that does not end when its pipes close runs on. The blocking
-driver owns its child before anything else can fail. Move: spawn with the standard library here too, own the
-child at once, and adapt the pipes afterwards. Open: how to wait for its end then, since Tokio's `Child` comes only from
-Tokio's own spawn. From reading, not reproduced.
-
-## STR-883 - On Windows the end of a process can lock up an executor that polls inside `wake`
-
-The driver in `straumr-sftp/src/driver/tokio.rs` polls Tokio's `child.wait()` in the task of the
-caller (`poll_failure` and `poll_close`). On Windows Tokio (1.55.0, `process/windows.rs`) waits with
-`RegisterWaitForSingleObject`, and the callback of that sends on a oneshot channel, which wakes the
-task. If the executor polls the task right there, the wait is over and Tokio drops it, with a call to
-`UnregisterWaitEx` that waits for running callbacks to finish. It is inside that callback, so it
-waits for itself. Tokio's own executor never polls inside `wake`, so it takes another one inside an entered
-Tokio runtime, as in STR-795, which is about another library. The test
-`an_executor_that_polls_while_it_is_woken_gets_the_last_words` in `tests/tokio.rs` has such an
-executor and runs on Unix only. The fault is Tokio's and has not been reported there. Here the driver could
-wait for the process in a task on the runtime, as `Pipes::stop` does for reaping, and hear of the end from that. First: run
-that test's case on Windows. From reading, not reproduced.
-
 ## Server
-
-## STR-884 - The outbox of a parked session asks the application's clock under its lock
-
-`record`, `room`, `push` and `advance` in `straumr-server/src/web/outbox.rs` call the configured
-monotonic clock while they hold the lock of the outbox. The head of the module names that as its one
-exception, but `Clocks` in `clock.rs`, where the application would look, says nothing about what a clock
-may not do. A clock that comes back to the same outbox waits for itself. It can get there by
-`Stream::set_write_timeout` on a stream that the session shares with it, by a mutex of the application's that
-another thread holds while it uses the stream, or by a stop that drops the waiting pump of this
-outbox on this thread, for which the poller has to be finished and no thread to be had. A plain stop
-from the clock is harmless. The poller and the registry of the listener sample the clock before
-they lock. Doing so here needs thought: `advance` judges the peer's time only after it has offered the socket the
-queue, and the first failure is recorded under the lock that found it. If it stays, `Clocks` should say that a
-clock must not touch a connection or wait for anything. From reading, not reproduced.
 
 ## STR-885 - An expired budget of one connection can pass for that of another
 
@@ -100,31 +68,6 @@ stream returns it, in `Conn::read_unless` (`blocking/transport.rs`) and `Inlet::
 (`web/runtime.rs`). The crate's own TLS and outbox streams give marked errors of their own on purpose and
 must keep them. From reading, not reproduced.
 
-## STR-900 - A web server on threads whose listener panics leaves its poller behind
-
-`Server::serve` in `straumr-server/src/web/blocking.rs` starts the poller with its thread, and ends them with
-`poller.finish()` and a join after `Listen::serve` has returned. If that panics, neither happens. The thread
-holds the `Arc<Poller>` itself, so it stays for the life of the process, with the epoll descriptor, the
-bell and whatever is parked after that. The guard in `Listen::serve` also runs the stop hook during the unwind,
-which hands every parked connection to a thread through `Poller::submit`, and that asks the application's clock. If the clock
-panics there again, the process aborts. It takes a `transport.clocks.monotonic` that panics on the thread of the
-listener, and an application that catches the panic and goes on. A diagnostics observer that panics does
-it too, but is told not to. Move: a guard in `serve` that finishes the poller on the way out, whatever the way, and no
-question to the clock while it unwinds. From reading, not reproduced.
-
-## STR-901 - A parked session that is cut off can end without an event
-
-A session on `web::blocking::Server` whose output is queued waits in the outbox (`State::after` in
-`straumr-server/src/web/outbox.rs`), and its pump runs it once the queue is sent or has failed. If the pump comes to
-the poller only after `Poller::finish`, `park` drops it, and `Pump::drop` drops the connection with it, without running it. The
-stream names the reason to whoever still holds it, but no `ListenerEvent::Failure` tells of the output that was
-lost. A job in the backlog of the poller, for which no thread could be started, is dropped by `finish` in the same way, and so
-is a connection that comes to wait for input after it (`Exec::advance` in `web/blocking.rs`), which has no output to
-lose. It takes a pump that is between two registrations as the server cuts it off and that comes back only
-after `serve` has gone on to `finish`, or a system out of threads at that moment. Move: let whoever is dropped by a finished
-poller report first, from what is known without running the application's code, for a drop can happen on any thread. From
-reading, not reproduced.
-
 ## STR-902 - The server has a socket of its own that does what `TimedSocket` does
 
 `straumr-server/src/blocking/endpoint.rs`, with `retry` in `time.rs`, and `straumr-time/src/socket.rs` each have a
@@ -139,6 +82,34 @@ room at once (`no_room_yet`), where `TimedSocket` pauses instead. An `EAGAIN` of
 again. Move: one set of waits and constants in straumr-time, for both. The server needs its own clock, a look at the
 stop between waits, and the registrations of its poller, so the loop itself may have to stay. If they stay apart, take the steps for a Unix socket over. From
 reading, not reproduced.
+
+## STR-908 - The HTTP/1.1 drivers for Tokio and memory tell a body's reader nothing of an impossible parser state
+
+In `straumr-server/src/web/drive.rs`, `Upload::run` returns the `FailureCause::Internal` failure of `receive` ("parser
+input full"), and `Upload::interim` that of a refused interim response, without recording anything in the `UploadState`.
+A reader on another thread then gets `BodyError::Unavailable`, which says that the reply was over first or the request
+was refused at its head. The blocking server records `BodyError::Invariant` for the same thing (`Upload::astray` in
+`web/blocking.rs`). It takes a bug of ours elsewhere. Move: record `BodyError::Invariant` there too, and keep the
+listener's cause `Internal`, which `lose_wire` would not. From reading, not reproduced.
+
+## STR-909 - A synchronous reply's producer is always told that the client has left
+
+In `straumr-server/src/web/sync.rs` the liveness check of a producer without a body gives
+`Cancelled::PeerDisconnected(BrokenPipe)`, and `PipeWriter` a bare `BrokenPipe`, whenever the reading side is gone. That
+is so too if this server ended the connection, by `connection_timeout`, `drain_timeout`, an abort or a write timeout,
+over HTTP/1.1 and HTTP/2. Whoever reads a request body is told why in these cases, and rule 7 of
+`reference/error-model.md` wants the cause to reach the caller here too. The listener's event is right. It takes a
+`Reply::writer`, or a synchronous producer on a worker, that looks at its error after such an end. Move: give the
+producer the error that ended the connection, as the readers of a body get it. From reading, not reproduced.
+
+## STR-910 - A failed upload goes unreported if the handler does not come back
+
+A body that fails by a timeout or a limit is reported as a `ListenerEvent::Failure` in `Phase::Body` only once the
+handler has returned: `drive::tell`, called after the exchange in `straumr-server/src/web/drive.rs`, and `Job::work` in
+`web/h2/job.rs`, which asks again after the reply. If the handler panics, or is dropped because the client leaves, the
+stream is reset or the connection ends, nobody reports the body's failure. The panic or the end of the connection is
+still reported, but not that the upload had failed before it. Move: report it from whoever outlives the handler, once.
+From reading, not reproduced.
 
 ## Channels, locks and wakes
 
@@ -172,17 +143,3 @@ release has the fix: require that version in the manifest of straumr-http, for
 at whether a new timer still notifies the reactor.
 
 ## Proxy
-
-## STR-401 - An inline PAC script of macOS is not read
-
-System Configuration can hold the text of a script (`ProxyAutoConfigJavaScript`)
-in place of its location. `straumr-proxy/src/system/macos.rs` reads the location
-only, so such a machine gets `PacSource::Unreadable` and every lookup fails. That
-is safe but useless. Move: read the text and run it with
-`CFNetworkExecuteProxyAutoConfigurationScript`. The output of `scutil --proxy` is
-split into lines here, which a script does not survive, so the settings would
-have to come from `CFNetworkCopySystemProxySettings`, which
-`system/cfnetwork.rs` calls already. `pac/mod.rs` has to change too: it gives every
-`Source::Text` to Boa, and says `MissingEngine` without the `pac` feature. With
-automatic discovery on, the script's location is not looked at, so the failure is only
-without it. From reading, not run.

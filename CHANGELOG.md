@@ -48,6 +48,16 @@ breaking: raise the requirements on all straumr crates together.
   servers can prepare a reply with `h2::conn::ResponseHead`, inspect send windows,
   discard received bytes, check for a partial head and shrink idle buffers. They can
   also use `ping` and `awaiting_ping`, including while draining a connection.
+- **straumr-server**: Synchronous code that still reads a request body when its connection
+  ends by `connection_timeout`, the end of `drain_timeout` or an abort gets a
+  `BodyError::Io` with the `Cancelled` that says so, on the Tokio server as well. It was
+  `BodyError::Unavailable`. An upload that a handler has read to its end no longer counts as
+  failed if the connection is lost after that.
+- **straumr-server**: On `web::blocking::Server`, a panic of the listener, or one of its
+  clock on the thread that watches parked connections, no longer leaves that thread
+  behind or takes parked connections along. A parked session that the end of the server
+  cuts off is reported with its own error if it had one. `Clocks` says what a clock may
+  not do.
 - **straumr-server**: A graceful stop removes the path of a Unix socket before it waits
   for the requests under way, on `web::blocking::Server` and `web::runtime::Local::serve`
   as well.
@@ -57,16 +67,33 @@ breaking: raise the requirements on all straumr crates together.
   `idle_timeout` or `head_timeout`. Those that wait on it fail as unprocessed.
 - **straumr-http-core**: HTTP/2 announces freed window credit as soon as the peer runs
   out, so bodies that nobody reads no longer stop other uploads. Cancelling many
-  requests at once no longer ends the connection. Window updates count against
-  `max_unread_answers`. Added `Connection::field_blocks`. `ResponseHead::send` refuses a
-  2xx to a CONNECT, and `send_trailers` refuses a CONNECT without a final response.
+  requests at once no longer ends the connection, and neither does a client that reads a
+  large response in small steps after all of it was sent. Window updates count against
+  `max_unread_answers`. `reset_budget` and `control_budget` of `h2::conn::Config` take the
+  most frames in a row and what each response or piece of work adds, never beyond that.
+  Their defaults and that of `max_unread_answers` grow with `max_concurrent_streams`.
+  Added `Connection::field_blocks`. `ResponseHead::send` refuses a 2xx to a CONNECT, and
+  `send_trailers` refuses a CONNECT without a final response.
   **Breaking change**: `h2::conn::ResetCause::Local` carries a `StreamError` with the
-  reason instead of the wire code, which `StreamError::code` gives. A server that closes
-  after a GOAWAY leaves its code in the new `PeerGoAway`, the source of
-  `ErrorKind::Truncated` in straumr-http.
+  reason instead of the wire code, which `StreamError::code` gives. Added
+  `Connection::peer_goaway`, which gives the last GOAWAY of the peer as a `PeerGoAway`.
+- **straumr-http**: `Error::peer_goaway` has the last GOAWAY known when a failed request was
+  done with its connection, whether the server closed that in order or not. `Display`
+  names its code for the kinds that say that the connection ended. **Breaking change**:
+  `?` turns an `io::Error` into the client's own error only if its payload is the one
+  that a `Response` gave as a reader. An `Error` that you convert yourself, such as from
+  `Response::chunk`, becomes `ErrorKind::Io` with the original as its source.
 - **straumr-proxy**: Plain HTTP connections can be reused across paths of one origin
   when a PAC script cannot distinguish them. Changes to system settings take effect
   when a new connection opens.
+- **straumr-proxy**: On macOS, a PAC script that the system settings hold as text, as
+  a VPN profile can, is run instead of failing every lookup. CFNetwork runs it, and
+  that of `Resolver::pac_script`, without the `pac` feature and also with it, so there a
+  script sees `ws` as `http` and other schemes as `https`. **Breaking changes**: the
+  settings of macOS are no longer read with `scutil`. A failure to read them is the new
+  `Error::MacOsSettings` and no longer passes for a machine without settings. Removed
+  `SettingsHelper::Scutil`, `SettingsProgramFailure::Unavailable` and
+  `NativePacFailure::NoSystemSettings`.
 - **straumr-proxy**: **Breaking changes**: add `ftp` to `ManualProxies` literals.
   System settings can now route FTP separately. Selecting an `ftp://` gateway fails
   because it cannot make a tunnel. MATE reads `org.gnome.system.proxy` and reports
@@ -75,6 +102,11 @@ breaking: raise the requirements on all straumr crates together.
   unless `use-same-proxy` is false.
 - **straumr-diagnostics**: **Breaking changes**: removed `ProxySettingsOrigin::Mate`
   (use `Gnome`), `Event::ServerExecutorFallback` and `Event::ServerCompressionSetupFailed`.
+- **straumr-tls**: A blocking `TlsStream` whose transport panics has failed in both directions,
+  as an asynchronous one has, and no longer sends the same bytes again if it is used after
+  that. What it then reports is not passed off as an error of the transport by
+  `transport_error`. An entropy source that fails while a `HandshakeSigner` draws from it is
+  reported as `TlsEntropyUnavailable`, like one that fails the engine.
 - **straumr-tls**: `TlsConnector::agent` now honours ureq's proxy configuration,
   including proxies from the environment, with CONNECT and SOCKS support.
 - **straumr-server** and **straumr-time**: On macOS, a peer closing before socket
