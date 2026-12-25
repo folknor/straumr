@@ -255,7 +255,7 @@ impl Driver {
         if self.pending() && self.abandoned.is_none() {
             self.abandoned = Some(Abandoned::Deadline);
         }
-        self.conn.expire_transport();
+        self.conn.expire_transport(self.dirty);
         true
     }
 

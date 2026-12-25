@@ -57,9 +57,6 @@ pub(crate) fn run_unless(
     if end.expired() {
         return Err(fail(Failure::Deadline));
     }
-    let slot = READERS
-        .try_acquire()
-        .ok_or_else(|| fail(Failure::ReaderCapacity))?;
     let mut command = Command::new(program.command());
     command
         .args(args)
@@ -73,7 +70,7 @@ pub(crate) fn run_unless(
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let until = end.clone();
-    let done = aside(end, move || supervise(command, slot, &until));
+    let done = aside(end, &READERS, move |slot| supervise(command, slot, &until));
     let Some((out, status)) = done
         .unwrap_or_else(|why| Err(unanswered(why, Failure::Stopped)))
         .map_err(fail)?
@@ -93,6 +90,7 @@ pub(crate) fn run_unless(
 
 fn unanswered(why: Unanswered, gone: Failure) -> Failure {
     match why {
+        Unanswered::Capacity => Failure::ReaderCapacity,
         Unanswered::Expired => Failure::Deadline,
         Unanswered::Gone => gone,
         Unanswered::Start(error) => Failure::WorkerStart(error),
@@ -119,8 +117,7 @@ fn supervise(
     // A grandchild can hold the pipe open past the kill. If the start of the
     // program took all the time, this does not begin.
     let until = end.clone();
-    let out = aside(end, move || {
-        let _slot = reading;
+    let out = crate::aside::read_output(end, reading, move || {
         read_within(stdout, HELPER_OUTPUT, &until)
     })
     .map_err(|why| unanswered(why, Failure::ReadOutput))?

@@ -4,11 +4,11 @@
 from pathlib import Path
 import re
 import sys
-import tomllib
 
+# Brokkr runs Python isolated. Import only from this script directory.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from workspace import DEPENDENCY_TABLES, LICENSES, ROOT, published, read, report, workspace
 
-ROOT = Path(__file__).resolve().parents[1]
-DEPENDENCY_TABLES = ("dependencies", "dev-dependencies", "build-dependencies")
 # The gate's sweep over everything, and its shape for the foreign targets.
 FULL_SWEEPS = ("all", "doctests", "windows-all", "macos-all")
 # Every published crate alone, with all its features. brokkr gives each crate those of
@@ -16,30 +16,67 @@ FULL_SWEEPS = ("all", "doctests", "windows-all", "macos-all")
 ALONE_SWEEP = "alone"
 
 
-def read(path):
-    return tomllib.loads(path.read_text(encoding="utf-8"))
+def tokio_errors(pkg):
+    # Metadata resolves workspace inheritance, target tables and dependency aliases.
+    aliases = set()
+    for dep in pkg["dependencies"]:
+        if dep["name"] == "tokio" and dep["kind"] != "dev":
+            alias = dep["rename"] or dep["name"]
+            aliases.add(alias)
+            if not dep["optional"]:
+                yield f"{pkg['name']}: {alias} (tokio) must be optional"
+
+    # Follow local feature edges, including implicit optional dependency features.
+    # A weak alias?/feature only forwards when the dependency is already enabled.
+    features = pkg["features"]
+    pending = ["default"]
+    seen = set()
+    while pending:
+        feature = pending.pop()
+        if feature in seen:
+            continue
+        seen.add(feature)
+        for entry in features.get(feature, []):
+            if entry in features:
+                pending.append(entry)
+            elif entry.removeprefix("dep:").split("/")[0] in aliases:
+                yield f"{pkg['name']}: {feature} enables tokio by default via {entry}"
+
+
+def check_tokio_policy():
+    dep = dict(name="tokio", rename="runtime", kind=None, optional=True)
+    cases = [
+        (dep, ["loop", "runtime?/time"], False),
+        (dep, ["dep:runtime"], True),
+        (dep, ["runtime/time"], True),
+        (dict(dep, optional=False, kind="build"), [], True),
+        (dict(dep, optional=False, kind="dev"), [], False),
+    ]
+    for dependency, entries, rejected in cases:
+        features = {"default": ["loop"], "loop": entries}
+        pkg = dict(name="example", dependencies=[dependency], features=features)
+        if bool(list(tokio_errors(pkg))) != rejected:
+            sys.exit(f"tokio policy self-test failed for {pkg}")
 
 
 def main():
-    workspace = read(ROOT / "Cargo.toml")["workspace"]
-    excluded = {path for pattern in workspace.get("exclude", [])
-                for path in ROOT.glob(pattern)}
-    paths = {path / "Cargo.toml" for pattern in workspace["members"]
-             for path in ROOT.glob(pattern) if path not in excluded}
+    check_tokio_policy()
+    inventory = workspace()
+    published_names = set(published(inventory))
+    paths = {Path(pkg["manifest_path"]) for pkg in inventory.values()}
     config = read(ROOT / "brokkr.toml")
     packages = set()
-    published = set()
     features = set()
     names = set()
     errors = []
-    for filename in ("LICENSE-APACHE", "LICENSE-MIT"):
+    for filename in LICENSES:
         if not (ROOT / filename).is_file():
             errors.append(f"missing {filename}")
     for path in sorted(paths):
         manifest = read(path)
         package = manifest["package"]
         name = package["name"]
-        if package.get("publish") is not False and not (path.parent / "README.md").is_file():
+        if name in published_names and not (path.parent / "README.md").is_file():
             errors.append(f"{name}: missing README.md")
         notice = path.parent / "NOTICE"
         notice_text = notice.read_text(encoding="utf-8") if notice.is_file() else ""
@@ -59,8 +96,8 @@ def main():
         packages.add(name)
         own = set(manifest.get("features", {})) - {"default"}
         features.update(f"{name}/{feature}" for feature in own)
-        if package.get("publish") is not False:
-            published.add(name)
+        if name in published_names:
+            errors.extend(tokio_errors(inventory[name]))
             names.update(own)
         normal = set()
         development = set()
@@ -84,8 +121,8 @@ def main():
     for sweep in sweeps:
         name = sweep["name"]
         alone = name == ALONE_SWEEP
-        inventory = (published, names) if alone else (packages, features)
-        for field, expected in zip(("packages", "features"), inventory):
+        expected_fields = (published_names, names) if alone else (packages, features)
+        for field, expected in zip(("packages", "features"), expected_fields):
             entries = sweep.get(field, [])
             actual = set(entries)
             if len(entries) != len(actual):
@@ -115,15 +152,11 @@ def main():
         errors.append("member_check: must run in every check")
     if not {"lib", "bins"} <= set(members.get("targets", ("lib", "bins"))):
         errors.append("member_check: must build libraries and binaries")
-    skipped = published & {entry["package"] for entry in members.get("skip", [])}
+    skipped = published_names & {entry["package"] for entry in members.get("skip", [])}
     if skipped:
         errors.append(f"member_check: skips {', '.join(sorted(skipped))}")
 
-    if errors:
-        print("\n".join(errors), file=sys.stderr)
-        return 1
-    print("workspace ok")
-    return 0
+    return report(errors, "workspace ok")
 
 
 if __name__ == "__main__":

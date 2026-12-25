@@ -94,7 +94,7 @@ fn not_begun(e: h1::UsageError) -> Error {
         Usage::UnexpectedData | Usage::InvalidState(State::ConnectionGone | State::ReachedEof) => {
             ErrorKind::ConnectionClosed
         }
-        Usage::InvalidState(_) | Usage::MissingHost => ErrorKind::Local(LocalKind::Invariant),
+        Usage::InvalidState(_) | Usage::MissingHost => return Error::invariant_from(e),
         _ => ErrorKind::Invalid,
     };
     Error::with_source(kind, e)
@@ -274,7 +274,7 @@ impl Engine for H1Engine {
     fn send(&mut self, token: h1::BodyToken, bytes: &[u8], last: bool) -> Result<usize> {
         // The reader is held to the length, and the upload ends with an answer
         // that did not wait for it.
-        let upload = |e| Error::with_source(ErrorKind::Local(LocalKind::Invariant), e);
+        let upload = |e| Error::invariant_from(e);
         if !bytes.is_empty() {
             self.conn
                 .send_body(token, bytes, &mut self.out.bytes)
@@ -581,8 +581,14 @@ mod tests {
             request.method = Method::GET;
             let again = wire.begin(&request, host.authority()).err().unwrap();
             assert_eq!(again.kind(), invariant, "{end:?}");
-            // The core may refuse it as well, and would be the source then.
-            assert!(std::error::Error::source(&again).is_none(), "{end:?}");
+            // The core may refuse it as well, and would be the source then. Here
+            // the source is the place where this crate refused it itself.
+            let source = std::error::Error::source(&again).unwrap();
+            assert!(!source.is::<h1::UsageError>(), "{end:?}");
+            assert!(
+                source.to_string().starts_with("invariant failed at "),
+                "{end:?}: {source}"
+            );
             let kept = matches!(wire.forward, Forward::Prepared(_));
             let over = matches!(wire.forward, Forward::Over);
             assert_eq!((kept, over), (end == End::Waits, end != End::Waits));

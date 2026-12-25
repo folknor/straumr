@@ -4,7 +4,9 @@ Structured diagnostics for the straumr networking stack.
 
 The straumr crates emit typed `Event` values carrying connection IDs, stages,
 counts, numeric protocol codes, and I/O error kinds. Events carry no
-peer-provided text, credentials, URLs, paths, message bodies, or raw errors.
+peer-provided text, credentials, URLs, paths, message bodies, or raw errors. The
+one file they name is a source file of straumr's own, in `Event::HttpInvariant`,
+which reports a bug in the HTTP client.
 
 ## Features
 

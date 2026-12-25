@@ -65,10 +65,9 @@ impl CurveId {
         if curve.peek_tag() == Some(tag::BIT_STRING) {
             // A seed may end partway through an octet. DER requires the
             // unused low bits to be zero (X.690 §§8.6, 11.2).
-            match curve.read_tlv(tag::BIT_STRING).map_err(mal)? {
-                [0, ..] => {}
-                [unused @ 1..=7, .., last] if last & ((1u8 << unused) - 1) == 0 => {}
-                _ => return Err(Error::Malformed),
+            let seed = curve.read_tlv(tag::BIT_STRING).map_err(mal)?;
+            if !crate::der::is_canonical_bit_string(seed) {
+                return Err(Error::Malformed);
             }
         } else if version != [1] {
             // SEC 1 §C.2 requires curve.seed for ecdpVer2 and ecdpVer3.

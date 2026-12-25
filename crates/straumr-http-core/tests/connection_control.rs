@@ -1,7 +1,6 @@
 #![cfg(feature = "client")]
 
-//! What a driver controls and observes on a live connection (FR-26,
-//! FR-27, FR-36, FR-49, FR-50; E-46, E-122, E-128, E-142, E-177), the
+//! What a driver controls and observes on a live connection, the
 //! per-line field budget, and the 0.4 reserved field names.
 
 mod common;
@@ -21,7 +20,7 @@ fn closes(out: &[u8]) -> bool {
     out.windows(17).any(|w| w == b"connection: close")
 }
 
-/// E-122: `set_keep_alive(false)` before responding writes
+/// `set_keep_alive(false)` before responding writes
 /// `connection: close` and ends the connection after the response, with a
 /// pipelined request left unparsed.
 #[test]
@@ -46,7 +45,7 @@ fn test_server_set_keep_alive_false_before_respond_closes_after_it() {
     assert!(matches!(conn.poll().unwrap(), ServerEvent::Closed));
 }
 
-/// E-122: called while a streamed response is already being written, the
+/// Called while a streamed response is already being written, the
 /// connection still ends after that response (its head said keep-alive).
 #[test]
 fn test_server_set_keep_alive_false_mid_stream_ends_after_the_response() {
@@ -105,7 +104,7 @@ fn test_server_set_keep_alive_applies_early_and_cannot_force_open() {
     assert!(matches!(conn.poll().unwrap(), ServerEvent::Closed));
 }
 
-/// FR-49: responses are counted when complete: full bodies when written,
+/// Responses are counted when complete: full bodies when written,
 /// streamed ones at `end_body`, error answers too.
 #[test]
 fn test_server_requests_served_counts_completed_responses() {
@@ -151,7 +150,7 @@ fn test_server_requests_served_counts_completed_responses() {
     assert_eq!(conn.requests_served(), 0);
 }
 
-/// FR-50: the server's progress at every step of an exchange.
+/// The server's progress at every step of an exchange.
 #[test]
 fn test_server_progress_follows_each_phase() {
     let mut conn = ServerConn::new();
@@ -217,9 +216,9 @@ fn test_server_progress_follows_each_phase() {
     assert_eq!(conn.progress(), Progress::Upgraded);
 }
 
-/// FR-50: a request with no body answered at `ServerEvent::Request`, before
+/// A request with no body answered at `ServerEvent::Request`, before
 /// `RequestEnd` is polled, leaves a keep-alive connection `Idle`, not
-/// `Closed` (fixed in 0.9.0: a driver that closes on `Closed` dropped a
+/// `Closed` (regression: a driver that closes on `Closed` dropped a
 /// healthy connection). A `close` answer still reports `Closed`.
 #[test]
 fn test_server_progress_answered_at_request_event_stays_idle() {
@@ -266,7 +265,7 @@ fn test_server_progress_answered_at_request_event_stays_idle() {
     }
 }
 
-/// FR-50: empty lines leave a connection `Idle`, and closing there is clean,
+/// Empty lines leave a connection `Idle`, and closing there is clean,
 /// but they use up the budget of the start line. The first byte of a request
 /// makes it `Head`, also when it is buffered behind the one just answered.
 #[test]
@@ -366,7 +365,7 @@ fn test_error_answers_know_head_behind_empty_lines() {
     }
 }
 
-/// FR-50: the client's progress at every step.
+/// The client's progress at every step.
 #[test]
 fn test_client_progress_follows_each_phase() {
     let mut conn = ClientConn::new();
@@ -435,7 +434,7 @@ fn test_client_is_reusable_rules() {
     );
 }
 
-/// FR-36 / E-177: `respond_with_date` adds the date, a caller-set `date`
+/// `respond_with_date` adds the date, a caller-set `date`
 /// wins, and the cache returns the formatted value.
 #[test]
 fn test_server_respond_with_date_and_caller_date_wins() {
@@ -465,7 +464,7 @@ fn test_server_respond_with_date_and_caller_date_wins() {
     assert!(text.contains("date: Tue, 15 Nov 1994 08:12:31 GMT"));
 }
 
-/// FR-26 / E-128: unknown expectations are reported for any version and
+/// Unknown expectations are reported for any version and
 /// never change framing.
 #[test]
 fn test_has_unknown_expectation_reported_never_frames() {
@@ -519,7 +518,7 @@ fn test_has_unknown_expectation_reported_never_frames() {
     }
 }
 
-/// FR-27 / E-142: the offered protocols, `h2c` left out; empty when the
+/// The offered protocols, `h2c` left out; empty when the
 /// request is not an upgrade.
 #[test]
 fn test_upgrade_protocols_omit_h2c_and_need_an_upgrade() {
@@ -606,7 +605,7 @@ fn with_field_line(len: usize) -> Vec<u8> {
     v
 }
 
-/// E-46: a field line of exactly `max_field_line` passes, one byte more is
+/// A field line of exactly `max_field_line` passes, one byte more is
 /// `FieldLineTooLong` (431), whole and byte by byte, with the default 8 KiB
 /// budget and a small one.
 #[test]
@@ -634,7 +633,7 @@ fn test_field_line_at_budget_passes_one_more_is_field_line_too_long() {
     assert_eq!(PeerError::FieldLineTooLong.status(), 431);
 }
 
-/// E-46: the line is refused as soon as it is too long, before its end
+/// The line is refused as soon as it is too long, before its end
 /// arrives.
 #[test]
 fn test_field_line_refused_before_the_line_completes() {

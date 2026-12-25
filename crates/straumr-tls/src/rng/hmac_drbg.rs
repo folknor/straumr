@@ -1,9 +1,5 @@
 //! HMAC-DRBG - deterministic random bit generator (NIST SP 800-90A), generic
 //! over any [`Digest`].
-#![allow(
-    clippy::cast_possible_truncation,
-    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
-)]
 
 use super::{CryptoRng, RngCore, RngError};
 use crate::hash::{Digest, Hmac};
@@ -532,22 +528,18 @@ mod tests {
     #[test]
     fn matches_rekeying_reference() {
         let mut x = 0x0123_4567_89ab_cdefu64;
-        let mut next = move || {
+        let mut next = move |bound: u64| {
             x ^= x << 13;
             x ^= x >> 7;
             x ^= x << 17;
-            x
+            usize::try_from(x % bound).unwrap()
         };
         let mut bytes = [0u8; 200];
         for (i, b) in bytes.iter_mut().enumerate() {
-            *b = (i as u8).wrapping_mul(37) ^ 0x5c;
+            *b = i.to_le_bytes()[0].wrapping_mul(37) ^ 0x5c;
         }
         for _ in 0..40 {
-            let (e, n, p) = (
-                1 + next() as usize % 64,
-                next() as usize % 32,
-                next() as usize % 80,
-            );
+            let (e, n, p) = (1 + next(64), next(32), next(80));
             let mut d =
                 HmacDrbg::<Sha256>::new(&bytes[..e], &bytes[50..50 + n], &bytes[100..100 + p])
                     .unwrap();
@@ -557,14 +549,14 @@ mod tests {
             };
             r.update(&[&bytes[..e], &bytes[50..50 + n], &bytes[100..100 + p]]);
             for _ in 0..4 {
-                let len = next() as usize % 130;
-                let add = &bytes[next() as usize % 100..][..next() as usize % 3 * 17];
+                let len = next(130);
+                let add = &bytes[next(100)..][..next(3) * 17];
                 let (mut a, mut b) = ([0u8; 130], [0u8; 130]);
                 d.generate(&mut a[..len], add).unwrap();
                 r.generate(&mut b[..len], add);
                 assert_eq!(a[..len], b[..len]);
-                if next() % 3 == 0 {
-                    let ent = &bytes[next() as usize % 100..][..1 + next() as usize % 40];
+                if next(3) == 0 {
+                    let ent = &bytes[next(100)..][..1 + next(40)];
                     d.reseed(ent, add).unwrap();
                     r.update(&[ent, add]);
                 }

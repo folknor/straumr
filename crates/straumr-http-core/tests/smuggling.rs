@@ -258,7 +258,7 @@ fn test_outgoing_messages_cannot_inject_framing() {
         .unwrap();
 }
 
-/// T-22, response splitting and CRLF injection through the builders: a CR,
+/// Response splitting and CRLF injection through the builders: a CR,
 /// LF, or space in a request target or method, and a NUL, VT, CR, bare LF,
 /// or surrounding space in a field value, is refused with its documented
 /// error when the message is written (`send_request` / `respond`). Nothing
@@ -328,7 +328,7 @@ fn test_builder_injection_is_refused_and_writes_nothing() {
     assert!(out.starts_with(b"HTTP/1.1 200 OK\r\n"));
 }
 
-/// T-23, caller-set framing fields on the request side: `content-length`,
+/// Caller-set framing fields on the request side: `content-length`,
 /// `transfer-encoding`, `connection`, and `upgrade`, in any case, are owned
 /// by the connection. Setting one by hand is `ReservedHeader` at
 /// `send_request`, nothing is written, and the connection stays usable.
@@ -417,7 +417,7 @@ fn test_connect_is_never_sent_with_a_body() {
     assert_eq!(out, b"CONNECT a:443 HTTP/1.1\r\nhost: a:443\r\n\r\n");
 }
 
-/// T-3, TE.TE across fields: the coding list is every `Transfer-Encoding`
+/// TE.TE across fields: the coding list is every `Transfer-Encoding`
 /// field joined in order, so `chunked` in two fields repeats it
 /// (`InvalidTransferEncoding`), and `gzip` then `chunked` in two fields
 /// asks for a coding other than chunked (`UnsupportedTransferEncoding`,
@@ -446,7 +446,7 @@ fn test_transfer_encoding_split_across_fields_is_refused() {
     assert_eq!(PeerError::UnsupportedTransferEncoding.status(), 501);
 }
 
-/// T-9, Funky Chunks (TERM.EXT and EXT.TERM): a CR or LF inside a chunk
+/// Funky Chunks (TERM.EXT and EXT.TERM): a CR or LF inside a chunk
 /// extension that one hop reads as a line end and another as extension
 /// bytes (Netty CVE-2025-58056 and CVE-2026-33870, Jetty CVE-2026-2332,
 /// ASP.NET Core CVE-2025-55315). Chunk lines end only at CRLF: a lone LF is
@@ -491,7 +491,7 @@ const FUNKY_CHUNKS: &[(&str, &[u8], PeerError)] = &[
     ),
 ];
 
-/// T-9: every Funky Chunks vector is refused with its exact error, whole and
+/// Every Funky Chunks vector is refused with its exact error, whole and
 /// at every split, and the request smuggled after it is never parsed.
 #[test]
 fn test_funky_chunks_vectors_split_anywhere_are_refused() {

@@ -216,17 +216,39 @@ impl Endpoint {
         each!(self, s => s.shutdown(how))
     }
     /// The descriptor, for the poller.
-    #[cfg(all(unix, feature = "web"))]
-    #[allow(dead_code, reason = "for epoll and kqueue, where they exist")]
+    #[cfg(all(
+        feature = "web",
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        )
+    ))]
     pub(crate) fn fd(&self) -> rustix::fd::BorrowedFd<'_> {
         use rustix::fd::AsFd;
         each!(self, s => s.as_fd())
     }
-    #[cfg(feature = "web")]
-    #[allow(
-        dead_code,
-        reason = "for the poll fallback, where epoll and kqueue are missing"
-    )]
+    #[cfg(all(
+        feature = "web",
+        any(
+            test,
+            not(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd",
+                target_os = "dragonfly"
+            ))
+        )
+    ))]
     pub(crate) fn poll_fd(&self, flags: PollFlags) -> PollFd<'_> {
         each!(self, s => PollFd::new(s, flags))
     }
@@ -303,7 +325,10 @@ impl Stream for &Endpoint {
 pub(crate) enum Source {
     Tcp(TcpListener, Security),
     #[cfg(unix)]
-    #[cfg_attr(not(feature = "web"), allow(dead_code))]
+    #[cfg_attr(
+        not(feature = "web"),
+        expect(dead_code, reason = "only web listeners bind Unix sockets")
+    )]
     Unix(UnixListener),
 }
 

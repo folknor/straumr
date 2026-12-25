@@ -96,7 +96,7 @@ impl Default for IssuerPolicy {
     }
 }
 
-pub(super) fn is_p256(key: &AnyPublicKey) -> bool {
+pub(crate) fn is_p256(key: &AnyPublicKey) -> bool {
     matches!(key, AnyPublicKey::Ecdsa(key) if key.curve() == CurveId::P256)
 }
 

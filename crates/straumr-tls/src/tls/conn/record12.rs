@@ -287,6 +287,7 @@ impl Records12 {
         loop {
             // A complete buffered handshake message takes priority.
             if let Some(msg) = self.io.hs_pending.pop() {
+                self.io.budget.control()?;
                 return Ok(Some(Incoming12::Handshake(msg)));
             }
 
@@ -314,7 +315,10 @@ impl Records12 {
                 VersionRule::Negotiated => version == ProtocolVersion::TLSv1_2.as_u16(),
             };
             if !valid {
-                return Err(Error::UnsupportedVersion);
+                return Err(match at.version {
+                    VersionRule::Negotiated => Error::IllegalParameter,
+                    _ => Error::UnsupportedVersion,
+                });
             }
             // The header is the AAD; the fragment is decrypted where it is.
             let mut header = [0u8; 5];
@@ -340,6 +344,7 @@ impl Records12 {
                     }
                     let read = self.pending_read.take().ok_or(Error::UnexpectedMessage)?;
                     self.read = Some(read);
+                    self.io.budget.control()?;
                     self.ccs_received = true;
                 }
                 ContentType::Handshake => {

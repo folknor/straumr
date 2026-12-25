@@ -23,43 +23,6 @@ square brackets is a question of the hunt's brief.
 
 ---
 
-## TOOL-002 - Which crates are members, and which are published, is decided in four ways
-
-*From `tooling`; paths relative to the repository.*
-
-- `check_package_files.workspace` and `published`: `cargo metadata`, published is `publish != []`.
-- `check_workspace.main`: globs `workspace.members` itself, published is `publish is not False`.
-- `check_deps.project_files`: walks the whole tree for any `Cargo.toml`, with a hard-coded list of
-  directories to leave out.
-- `brokkr.toml`, the `alone` sweep: a literal list, checked by the second of these.
-
-The two rules for "published" already differ: `publish = []` is unpublished for the first and
-published for the second, and the comment in the first script says it knows both spellings.
-No manifest uses that spelling today, so no wrong answer yet.
-
-Fix: one module (`scripts/workspace.py`, say) that gives root, members, published members and
-dependency tables, imported by all of them the way `check_release.py` already imports from
-`check_package_files.py`. Enforceable: by the import, and a textlint on `"publish"` in the
-other scripts.
-
-## TOOL-003 - Small constants repeated between the scripts
-
-*From `tooling`; paths relative to the repository.*
-
-- The repository root: `ROOT` by `os.path` in `check_deps.py`, by `pathlib` in
-  `check_package_files.py` and `check_workspace.py`, and in `check_tls_features.py` a path relative to
-  the **current directory** (`Path("crates/straumr-tls")`). Run from elsewhere, that one dies
-  with a missing file while the others work.
-- `DEPENDENCY_TABLES`: in `check_workspace.py`, in `check_release.py`, and as an inline tuple
-  in `check_deps.wildcard_errors`.
-- The two licence file names: `LICENSES` in `check_package_files.py`, a literal in
-  `check_workspace.py`.
-- The crates.io index URL: `CRATES_IO` in `check_release.py`, `allow-registry` in `deny.toml`.
-- What does not belong in a package: `REPOSITORY_ONLY` in `check_package_files.py` and the
-  `exclude` key of eight manifests. This one is a deliberate second opinion and fine as such.
-
-Enforceable: by the shared module of TOOL-002.
-
 ## TOOL-004 - The Rust version and the nextest version are each spelled many times, with no comparison
 
 *From `tooling`; paths relative to the repository.*
@@ -458,13 +421,6 @@ dirty tree and the sizes, and then all warnings that Cargo gave. Output on stdou
 warnings remain and the rest become "and N more". For a check that is run once per release,
 print the warnings to a file beside the archives and note the path.
 
-## TOOL-020 - Errors go to stdout in one script and stderr in the others
-
-*From `tooling`; paths relative to the repository.*
-
-`check_deps.py` prints its errors to stdout; the other checks print them to stderr. brokkr shows both on a failure, so
-the effect is small. One `report(errors, ok)` in the shared module of TOOL-002 settles it.
-
 ## TOOL-021 - Vectors and fixtures follow different rules of provenance
 
 *From `tooling`; paths relative to the repository.*
@@ -585,15 +541,6 @@ reason is not written anywhere.
 Fix: `check_deps.py` already reads the registry cache. A check that takes every `pub fn set_*` of
 those files, and demands each to be banned or in a list of exceptions with a reason, holds both
 directions. The one reason that 60 entries repeat could then be generated. Enforceable: yes.
-
-## TOOL-026 - A rule of the project that nothing checks: Tokio only behind a feature that is off
-
-*From `tooling`; paths relative to the repository.*
-
-AGENTS.md: "tokio is allowed only behind an off-by-default feature". `deny.toml` bans rustls, ring, aws-lc and hyper by
-name. For Tokio there is no check. All manifests obey today. `check_workspace.py` reads them all, and could
-demand for each published crate that `tokio` is optional outside `dev-dependencies` and is not reached from
-`default`. Enforceable: yes, about ten lines.
 
 ## TOOL-027 - The feature check runs for one crate of nine
 
@@ -730,15 +677,11 @@ Its one extra is TLS 1.3 with ECDSA P-256 and X25519 alone. Move: a param of `tl
   brokkr's store, comparable with nothing. The one in `cipher/mod.rs` looks covered by `tls-bulk`; for the field arithmetic
   there is no bench.
 
-## TOOL-034 - `data/` appears in the tree and is not ignored
+## TOOL-034 - `sftp-idle` leaves a file of process numbers behind and kills by it
 
 *From `tooling`; paths relative to the repository.*
 
-**Confirmed.** brokkr puts the working directories of a bench under `data/scratch` by default. `.gitignore` does not name it. An empty directory
-does not show in `git status`, but an iteration that is running or has crashed does, and releasing starts from
-"`git status` has to be empty". Set `scratch = ".brokkr"` for the host, or ignore `/data`.
-
-`sftp-idle` writes `sftp-idle-holders.pid` into the current directory and does not remove it. Under brokkr that is the
+`sftp-idle` (`devtools/bench/src/sftp/idle.rs`) writes `sftp-idle-holders.pid` into the current directory and does not remove it. Under brokkr that is the
 iteration's own. Started by hand it is the checkout. It should be a param, or go by a pipe. It then runs
 `kill` on the numbers it reads back.
 
@@ -834,12 +777,13 @@ the local gate cannot run.
 `check_deps.py` tests its licence parser on every run. The others have nothing that shows they can fail:
 `check_workspace.py`, `check_package_files.py`, `check_release.py`, `ci_required_tests.py` (which decides whether a platform counts as tested) and
 `ci_doctest_runner.py` (which decides whether a hang is noticed). TOOL-001 is what that costs. A `scripts/tests/` with a small broken
-workspace and a few JUnit files, run by a script check. 
+workspace and a few JUnit files, run by a script check.
 
-## TOOL-041 - Two leftovers seen beside the tooling
+## TOOL-042 - The check of the Tokio policy does not follow a sibling's feature
 
-*From `tooling`; paths relative to the repository.*
+*Paths relative to the repository.*
 
-- `straumr-tls/src/wycheproof/common.rs`, `Fields::parse` percent-decodes the comment, which `convert.py` does not encode. A
-  comment with `%41` in it would be shown wrongly. Only in messages.
-- `straumr-http/tests/interop.rs` writes its own `SKIPPED:` line, see TOOL-018.
+`scripts/check_workspace.py` demands that no default feature of a published crate turns on Tokio, and follows only the
+features of the crate itself. A default feature that enables it through a sibling, such as `straumr-http/tokio`, passes,
+although `docs/lints.md` says that none does. Fix: follow `crate/feature` into the manifests of the workspace.
+Enforceable: a self-check beside those that the script has.

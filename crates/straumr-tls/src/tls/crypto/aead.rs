@@ -222,7 +222,7 @@ impl RecordCrypter {
         content: &[u8],
         out: &mut Vec<u8>,
     ) -> Result<(), Error> {
-        if content.len() > (1usize << 14) {
+        if content.len() > crate::tls::codec::MAX_PLAINTEXT_FRAGMENT {
             return Err(Error::RecordOverflow);
         }
         let fragment_len = content.len() + 1 + AEAD_TAG_LEN; // inner + type byte + tag

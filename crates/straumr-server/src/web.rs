@@ -90,7 +90,13 @@ pub mod sse;
 
 #[derive(Clone, Default)]
 pub struct ContextInfo {
-    /// The connection clocks, also used for handler deadlines.
+    /// What handler deadlines and [`wait_stop`](Self::wait_stop) go by. A serving
+    /// driver replaces it with `Config::transport.clocks` before dispatch, so there set
+    /// the clocks of the transport. In a request made in the process, which no driver
+    /// touches, what is set here counts.
+    // Public for that request, and since a private field would keep callers from
+    // `ContextInfo { tls, ..ContextInfo::default() }`, which a driver of a stream of
+    // one's own begins with.
     pub clocks: crate::Clocks,
     pub peer: Peer,
     pub id: u64,

@@ -36,7 +36,7 @@ fn test_ending_starts_once_and_rounds_up() {
     assert!(!conn.ending_expired(Duration::from_micros(101_999)));
     assert!(conn.ending_expired(Duration::from_millis(102)));
     // Observation alone must leave the late search possible.
-    conn.expire_transport();
+    conn.expire_transport(false);
     assert_eq!(conn.state(), State::Closing);
     assert!(!conn.transport_end(Drain::Abandoned));
     conn.give_up(GiveUp::CloseTimeout);

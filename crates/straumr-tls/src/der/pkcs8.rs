@@ -15,9 +15,7 @@ pub(crate) struct PrivateKeyInfo<'a> {
 
 impl<'a> PrivateKeyInfo<'a> {
     pub(crate) fn parse(der: &'a [u8]) -> Result<Self, Error> {
-        let mut reader = Reader::new(der);
-        let mut seq = reader.read_sequence()?;
-        reader.finish()?;
+        let mut seq = Reader::only_sequence(der)?;
         let v2 = match seq.read_unsigned_integer_bytes()? {
             [0] => false,
             [1] => true,
@@ -44,10 +42,7 @@ impl<'a> PrivateKeyInfo<'a> {
         // RFC 5958 uses an implicit BIT STRING. Also recognize the explicit
         // spelling used by some EC encoders, with the same alignment check.
         let public_key = match seq.peek_tag() {
-            Some(t) if v2 && t == tag::context_primitive(1) => match seq.read_tlv(t)? {
-                [0, rest @ ..] => Some(rest),
-                _ => return Err(Error::Malformed),
-            },
+            Some(t) if v2 && t == tag::context_primitive(1) => Some(seq.read_implicit_bits(t)?),
             Some(t) if v2 && t == tag::context(1) => {
                 let mut inner = Reader::new(seq.read_tlv(t)?);
                 let bits = inner.read_bit_string()?;

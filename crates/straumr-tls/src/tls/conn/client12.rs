@@ -837,7 +837,6 @@ impl ClientConnection12 {
     fn handle_handshake(&mut self, msg: &[u8]) -> Result<(), Error> {
         let mut c = ReadCursor::new(msg);
         let (msg_type, body) = read_handshake(&mut c)?;
-        self.rec.io.budget.control()?;
 
         // RFC 5246 §7.4.1.1 excludes HelloRequest from the transcript.
         if matches!(self.state, State::Closed(_)) {
@@ -923,7 +922,7 @@ impl ClientConnection12 {
         // SCSV pseudo-suite 0x5600 is never in `offered_suites`, so a server
         // echoing it as the selected suite gets rejected here.)
         if !self.offered_suites.contains(&sh.cipher_suite) {
-            return Err(Error::HandshakeFailure);
+            return Err(Error::IllegalParameter);
         }
         let suite = lookup_tls12(sh.cipher_suite).ok_or(Error::HandshakeFailure)?;
 
@@ -1191,7 +1190,7 @@ impl ClientConnection12 {
         drop(premaster);
 
         if let Some(kl) = self.config.common.key_log.as_ref() {
-            kl.log("CLIENT_RANDOM", &cr, master.bytes());
+            kl.log_master_secret(&cr, master.bytes());
         }
 
         // key_block (RFC 5246 §6.3): the two write keys and the two write
@@ -1617,7 +1616,7 @@ mod tests {
     }
 
     /// A ServerHello picking an unsupported cipher suite is rejected with
-    /// `HandshakeFailure`.
+    /// `IllegalParameter`.
     #[test]
     fn client12_rejects_unknown_suite() {
         let mut rng = HmacDrbg::<Sha256>::fixed(b"c12-bad-suite", b"nonce", &[]);
@@ -1636,7 +1635,7 @@ mod tests {
         c.read_tls(&sh);
         assert!(matches!(
             c.process_new_packets(),
-            Err(Error::HandshakeFailure)
+            Err(Error::IllegalParameter)
         ));
     }
 

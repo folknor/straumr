@@ -42,11 +42,7 @@ fn attributes(exts: &[Extension]) -> Vec<u8> {
         return encode_context(0, &[]);
     }
     // extensionRequest ::= Extensions ::= SEQUENCE OF Extension.
-    let mut body = Vec::new();
-    for e in exts {
-        body.extend_from_slice(&e.to_der());
-    }
-    let exts_seq = encode_sequence(&body);
+    let exts_seq = extension::encode_extensions(exts);
     let values = encode_tlv(tag::SET, &exts_seq); // values SET OF { Extensions }
     let attr = encode_sequence(&[oid_tlv(oid::EXTENSION_REQUEST), values].concat());
     encode_context(0, &attr) // [0] IMPLICIT SET OF Attribute
@@ -120,9 +116,7 @@ impl CertificationRequest {
     /// checked: before [`verify_self_signed`](Self::verify_self_signed) nobody
     /// has shown to hold the key, and what the accessors return is a claim.
     pub fn from_der(der: Vec<u8>) -> Result<Self, Error> {
-        let mut r = Reader::new(&der);
-        r.read_sequence()?;
-        r.finish()?;
+        Reader::only_sequence(&der)?;
         Ok(CertificationRequest { der })
     }
 
@@ -167,8 +161,7 @@ impl CertificationRequest {
     /// certificate and CRL parsers take on their version fields.
     fn cri_after_version(&self) -> Result<Reader<'_>, Error> {
         let cri = self.parts()?.cri;
-        let mut outer = Reader::new(cri);
-        let mut seq = outer.read_sequence()?;
+        let mut seq = Reader::only_sequence(cri)?;
         if seq.read_integer_bytes()? != [0x00] {
             return Err(Error::Malformed);
         }

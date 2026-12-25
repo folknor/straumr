@@ -312,9 +312,10 @@ They decline renegotiation.
   reassembly is bounded at 128 KiB and a chain at 64 certificates within
   that byte budget. At most 4 MiB of plaintext may await collection.
 * The receiver permits 32 consecutive empty application records. A separate
-  1,024-event budget covers empty records and selected control traffic
-  between nonempty application records. 64 key updates in a row are accepted, not
-  counting one that may answer a request of ours. These are local resource limits.
+  1,024-event budget covers empty records, alerts that end nothing, change_cipher_spec
+  and every complete handshake message between nonempty application records. 64 key
+  updates in a row are accepted. Neither counts a key update that may answer a request
+  of ours. These are local resource limits.
 * What a peer sends obliges this side to at most one key update, and one more for
   each application record it sends itself, so output that the peer does not take
   stays as it is while input is read.

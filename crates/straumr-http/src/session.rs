@@ -842,13 +842,14 @@ mod pipe {
     /// believed about what it says of a request.
     #[derive(Default)]
     pub(crate) struct Progress {
-        pub(crate) upload_complete: AtomicBool,
         /// One lock: facts from two moments could together say something that
         /// never was so.
         record: Mutex<Record>,
     }
     #[derive(Clone, Copy, Default)]
     struct Record {
+        /// A bodyless request has no upload even before its head is dispatched.
+        upload_complete: bool,
         /// Set as soon as it is certain. That nothing was sent is recorded
         /// wherever a request is refused or withdrawn from the queue.
         dispatch: Option<Dispatch>,
@@ -882,8 +883,15 @@ mod pipe {
         }
         /// The transport took the last byte of the request.
         pub(super) fn complete(&self) {
-            self.finish(Dispatch::Sent);
-            self.upload_complete.store(true, SeqCst);
+            let mut record = self.lock();
+            record.dispatch.get_or_insert(Dispatch::Sent);
+            record.upload_complete = true;
+        }
+        pub(super) fn no_body(&self) {
+            self.lock().upload_complete = true;
+        }
+        pub(crate) fn upload_complete(&self) -> bool {
+            self.lock().upload_complete
         }
         /// Whoever waits for the head can give up before it comes, and still
         /// learns the stream.
@@ -1006,7 +1014,7 @@ mod pipe {
                     .as_ref()
                     .err()
                     .cloned()
-                    .unwrap_or_else(Error::invariant))),
+                    .unwrap_or_else(|| Error::invariant()))),
             };
             if let Ok(mut data) = reply.pipe.data.lock() {
                 data.done = Some(result);
@@ -1106,10 +1114,9 @@ impl<Upload: Copy> Exchange<Upload> {
         // waits to be written. Otherwise only the write that reaches the
         // end of this request can mark it complete alongside Dispatch::Sent.
         // The shared queue can empty between chunks or after a refusal.
-        job.pipe()
-            .progress
-            .upload_complete
-            .store(upload.is_none(), SeqCst);
+        if upload.is_none() {
+            job.pipe().progress.no_body();
+        }
         let left = job.req.body.length;
         let upload = upload.map(|id| {
             (
@@ -1545,9 +1552,7 @@ impl<E: Engine> Session<E> {
     /// learns of the end.
     fn end(&mut self, key: E::Key, head: Option<Head>, result: Result<()>) {
         if let Some(x) = self.active.remove(&key) {
-            let result = if result.is_ok()
-                && x.success
-                && !x.job.pipe().progress.upload_complete.load(SeqCst)
+            let result = if result.is_ok() && x.success && !x.job.pipe().progress.upload_complete()
             {
                 Err(Error::cut_short(self.dead.as_ref().filter(|_| x.cut)))
             } else {
@@ -2499,7 +2504,7 @@ mod tests {
             Body::stream(futures_lite::io::Cursor::new(b"a"), Some(1)),
         ] {
             let mut call = w.sent(reservation, body);
-            assert!(call.pipe.progress.upload_complete.load(SeqCst));
+            assert!(call.pipe.progress.upload_complete());
             assert_eq!(call.pipe.progress.dispatch(), Dispatch::Sent);
             assert!(!w.released_first(&mut call, |w| {
                 w.received(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap();
@@ -2511,7 +2516,7 @@ mod tests {
         // Without a length only the reader's end is the end.
         let body = Body::stream(futures_lite::io::Cursor::new(b"a"), None);
         let call = w.sent(reservation, body);
-        assert!(!call.pipe.progress.upload_complete.load(SeqCst));
+        assert!(!call.pipe.progress.upload_complete());
     }
 
     /// The reader is done before the transport is. Until then the upload can
@@ -2551,7 +2556,7 @@ mod tests {
         }));
         assert_eq!(call.answer().unwrap().0.status.as_u16(), 413);
         assert!(w.work.session.wire.output().is_empty());
-        assert!(!call.pipe.progress.upload_complete.load(SeqCst));
+        assert!(!call.pipe.progress.upload_complete());
         assert_eq!(call.pipe.progress.dispatch(), Dispatch::MaybeSent);
     }
 
@@ -2645,10 +2650,10 @@ mod tests {
         let later = Deadline::after(w.now, idle * 2);
         x.written(12, later);
         assert_eq!(x.patience().0, later, "the write is progress");
-        assert!(!progress.upload_complete.load(SeqCst));
+        assert!(!progress.upload_complete());
         assert!(x.span.end.is_some());
         x.written(1, Deadline::NEVER);
-        assert!(progress.upload_complete.load(SeqCst));
+        assert!(progress.upload_complete());
         assert_eq!(progress.dispatch(), Dispatch::Sent);
     }
 
@@ -2672,7 +2677,7 @@ mod tests {
         assert!(x.stopped && x.tail > 0);
         x.written(n, Deadline::NEVER);
         assert!(!x.uploading());
-        assert!(!call.pipe.progress.upload_complete.load(SeqCst));
+        assert!(!call.pipe.progress.upload_complete());
         assert_eq!(call.pipe.progress.dispatch(), Dispatch::MaybeSent);
     }
 
@@ -4146,7 +4151,7 @@ mod tests {
             // Writing even the preface moves every queued upload closer
             // to the socket, so it resets each one's idle timer.
             assert_eq!(x.idle_end, Deadline::NEVER);
-            assert!(!x.job.pipe().progress.upload_complete.load(SeqCst));
+            assert!(!x.job.pipe().progress.upload_complete());
             x.written(1, Deadline::NEVER);
         }
         assert_eq!(pump.active.values().filter(|x| x.span.started).count(), 1);

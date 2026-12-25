@@ -43,11 +43,6 @@ pub(crate) fn legacy_extensions(is_ca: bool, sans: &[&str]) -> Vec<Extension> {
     basic_extensions(is_ca, &names_from_strings(sans))
 }
 
-/// Encodes the `[3] Extensions` field for an arbitrary slice of extensions.
-fn extensions_explicit(exts: &[Extension]) -> Vec<u8> {
-    extension::encode_extensions_field(exts)
-}
-
 /// Builds the DER `TBSCertificate` from pre-encoded issuer and subject names,
 /// `SubjectPublicKeyInfo`, inner `signature` AlgorithmIdentifier, and an
 /// arbitrary slice of v3 extensions.
@@ -74,7 +69,7 @@ pub(crate) fn build_tbs_raw(
     // rejects it), so omit the OPTIONAL `[3]` field entirely when the
     // caller supplies no extensions.
     if !extensions.is_empty() {
-        body.extend_from_slice(&extensions_explicit(extensions));
+        body.extend_from_slice(&extension::encode_extensions_field(extensions));
     }
     Ok(encode_sequence(&body))
 }

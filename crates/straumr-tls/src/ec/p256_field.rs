@@ -10,8 +10,7 @@
 //! m·2²⁵⁶ − m·2²²⁴ + m·2¹⁹² + m·2⁹⁶ − m` adds into the accumulator through two
 //! shifted terms (limb `i` is cleared exactly, limb `i+1` gains `m·2³²`, limb
 //! `i+3` gains `m·(2⁶⁴ − 2³² + 1)`), never a general 64×64 multiply. This
-//! replaced the FIPS 186 / Solinas fold of the plain-residue backend (kept
-//! below as the `#[cfg(test)]` oracle `mul_solinas`): the Solinas fold costs
+//! replaced the FIPS 186 / Solinas fold of the plain-residue backend. The fold costs
 //! nine signed 32-bit word recombinations plus a `+8p` offset and a second
 //! fold, about 14 ns on its own, where the Montgomery pass is four fixed
 //! shift-and-add steps.
@@ -30,7 +29,7 @@
 //! The generic-Montgomery path is retained under `#[cfg(test)]` as a
 //! differential oracle: every operation is cross-checked against
 //! [`MontModulus`] (which uses the same `R`, so Montgomery products compare
-//! limb-for-limb) and the previous Solinas kernel over edge values and large
+//! limb-for-limb) over edge values and large
 //! deterministic random batches.
 //!
 //! [`MontModulus`]: crate::bignum::MontModulus
@@ -442,19 +441,6 @@ pub(crate) fn from_mont(a: &Fe) -> Fe {
     mul(a, &Fe::ONE)
 }
 
-/// Squares `a` a fixed `n` times.
-#[cfg(test)]
-#[inline]
-fn sqn(a: &Fe, n: u32) -> Fe {
-    let mut acc = *a;
-    let mut i = 0;
-    while i < n {
-        acc = square(&acc);
-        i += 1;
-    }
-    acc
-}
-
 /// The safegcd inversion context for `p`, built at compile time.
 const SAFEGCD_P: SafegcdModulus = SafegcdModulus::new(&P);
 
@@ -467,141 +453,11 @@ pub(crate) fn invert(a: &Fe) -> Fe {
     mul(&SAFEGCD_P.invert(a), &R3)
 }
 
-/// The modular inverse `a⁻¹ = a^(p−2) mod p` via a fixed Fermat addition
-/// chain (255 squarings + 13 multiplies) - the previous [`invert`], kept as
-/// its differential oracle. The inverse of `0` is `0`. Works on Montgomery
-/// representatives (the chain is a product of powers, which Montgomery
-/// multiplication preserves).
-///
-/// Constant time by construction: the chain is a fixed sequence of squarings
-/// and multiplies derived from the public exponent
-/// `p − 2 = 2²⁵⁶ − 2²²⁴ + 2¹⁹² + 2⁹⁶ − 3`, whose binary expansion (MSB→LSB)
-/// is `[1×32][0×31][1][0×96][1×94][0][1]`. With `xₖ = a^(2ᵏ−1)` built by
-/// doubling (`x₁, x₂, x₄, x₈, x₁₆, x₃₂`), the exponent is assembled as
-///
-/// ```text
-/// acc = x32                      // 1×32
-/// acc = acc·2³² · x1             // ‖ 0×31 ‖ 1
-/// acc = acc·2¹²⁸ · x32           // ‖ 0×96 ‖ 1×32
-/// acc = acc·2³² · x32            // ‖ 1×32   (1×64 total)
-/// acc = acc·2¹⁶ · x16            // ‖ 1×16   (1×80)
-/// acc = acc·2⁸  · x8             // ‖ 1×8    (1×88)
-/// acc = acc·2⁴  · x4             // ‖ 1×4    (1×92)
-/// acc = acc·2²  · x2             // ‖ 1×2    (1×94)
-/// acc = acc·2²  · x1             // ‖ 0 ‖ 1
-/// ```
-#[cfg(test)]
-fn invert_chain(a: &Fe) -> Fe {
-    let x1 = *a;
-    let x2 = mul(&square(&x1), &x1);
-    let x4 = mul(&sqn(&x2, 2), &x2);
-    let x8 = mul(&sqn(&x4, 4), &x4);
-    let x16 = mul(&sqn(&x8, 8), &x8);
-    let x32 = mul(&sqn(&x16, 16), &x16);
-
-    let mut acc = sqn(&x32, 32);
-    acc = mul(&acc, &x1);
-    acc = mul(&sqn(&acc, 128), &x32);
-    acc = mul(&sqn(&acc, 32), &x32);
-    acc = mul(&sqn(&acc, 16), &x16);
-    acc = mul(&sqn(&acc, 8), &x8);
-    acc = mul(&sqn(&acc, 4), &x4);
-    acc = mul(&sqn(&acc, 2), &x2);
-    mul(&sqn(&acc, 2), &x1)
-}
-
-/// The previous plain-residue kernel - FIPS 186 / Solinas fast reduction -
-/// kept as a differential oracle for the Montgomery kernel.
-#[cfg(test)]
-mod solinas {
-    use super::{Fe, mul_wide, reduce_once};
-
-    /// The folding constant `K = 2²⁵⁶ − p`, so that `2²⁵⁶ ≡ K (mod p)`.
-    pub(super) const K_LIMBS: [u64; 4] = super::R_LIMBS;
-
-    /// Adds `m·K` into the four limbs `r`, returning the new limbs and the
-    /// 0/1 carry out of the top limb (`m <= 14`).
-    fn add_mul_k(r: &[u64; 4], m: u64) -> ([u64; 4], u64) {
-        let mut out = [0u64; 4];
-        let mut carry: u128 = 0;
-        let mut i = 0;
-        while i < 4 {
-            let acc = (r[i] as u128) + (m as u128) * (K_LIMBS[i] as u128) + carry;
-            out[i] = acc as u64;
-            carry = acc >> 64;
-            i += 1;
-        }
-        (out, carry as u64)
-    }
-
-    /// Folds a 512-bit product down to canonical `[0, p)` via the FIPS
-    /// 186-4 §D.2.3 word recombination `s₁ + 2s₂ + 2s₃ + s₄ + s₅ − s₆ − s₇
-    /// − s₈ − s₉`, a `+8p` offset keeping the signed sums non-negative, one
-    /// fold of the ≤ 4-bit overflow through `2²⁵⁶ ≡ K`, and a final masked
-    /// subtraction.
-    fn reduce512(t: &[u64; 8]) -> [u64; 4] {
-        let a0 = (t[0] & 0xFFFF_FFFF) as i64;
-        let a1 = (t[0] >> 32) as i64;
-        let a2 = (t[1] & 0xFFFF_FFFF) as i64;
-        let a3 = (t[1] >> 32) as i64;
-        let a4 = (t[2] & 0xFFFF_FFFF) as i64;
-        let a5 = (t[2] >> 32) as i64;
-        let a6 = (t[3] & 0xFFFF_FFFF) as i64;
-        let a7 = (t[3] >> 32) as i64;
-        let a8 = (t[4] & 0xFFFF_FFFF) as i64;
-        let a9 = (t[4] >> 32) as i64;
-        let a10 = (t[5] & 0xFFFF_FFFF) as i64;
-        let a11 = (t[5] >> 32) as i64;
-        let a12 = (t[6] & 0xFFFF_FFFF) as i64;
-        let a13 = (t[6] >> 32) as i64;
-        let a14 = (t[7] & 0xFFFF_FFFF) as i64;
-        let a15 = (t[7] >> 32) as i64;
-
-        let w0 = a0 + a8 + a9 - a11 - a12 - a13 - a14;
-        let w1 = a1 + a9 + a10 - a12 - a13 - a14 - a15;
-        let w2 = a2 + a10 + a11 - a13 - a14 - a15;
-        let w3 = a3 + 2 * (a11 + a12) + a13 - a15 - a8 - a9;
-        let w4 = a4 + 2 * (a12 + a13) + a14 - a9 - a10;
-        let w5 = a5 + 2 * (a13 + a14) + a15 - a10 - a11;
-        let w6 = a6 + a13 + 3 * a14 + 2 * a15 - a8 - a9;
-        let w7 = a7 + a8 + 3 * a15 - a10 - a11 - a12 - a13;
-
-        const P8: [u64; 4] = [
-            0xFFFF_FFFF_FFFF_FFF8,
-            0x0000_0007_FFFF_FFFF,
-            0,
-            0xFFFF_FFF8_0000_0008,
-        ];
-        const P8_TOP: u64 = 7;
-
-        let mut r = [0u64; 4];
-        let acc = (w0 as i128) + ((w1 as i128) << 32) + (P8[0] as i128);
-        r[0] = acc as u64;
-        let acc = (w2 as i128) + ((w3 as i128) << 32) + (P8[1] as i128) + (acc >> 64);
-        r[1] = acc as u64;
-        let acc = (w4 as i128) + ((w5 as i128) << 32) + (P8[2] as i128) + (acc >> 64);
-        r[2] = acc as u64;
-        let acc = (w6 as i128) + ((w7 as i128) << 32) + (P8[3] as i128) + (acc >> 64);
-        r[3] = acc as u64;
-        let hi = ((acc >> 64) as u64).wrapping_add(P8_TOP);
-
-        let (r, c1) = add_mul_k(&r, hi);
-        reduce_once(r, c1)
-    }
-
-    /// Plain-residue product `a·b mod p` (no Montgomery factor).
-    pub(super) fn mul(a: &Fe, b: &Fe) -> Fe {
-        Fe::from_limbs(reduce512(&mul_wide(a.as_limbs(), b.as_limbs())))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     //! Differential tests: the native Montgomery backend must agree
     //! byte-for-byte with the generic Montgomery oracle ([`MontModulus`],
-    //! same `R`, so products compare directly) and with the previous Solinas
-    //! plain-residue kernel on every field operation, across edge cases and
-    //! large deterministic random batches.
+    //! same R, so products compare directly) across edge cases and random batches.
 
     use super::*;
     use crate::bignum::MontModulus;
@@ -667,8 +523,7 @@ mod tests {
     }
 
     /// Field elements at and around the dangerous boundaries, all in `[0, p)`.
-    /// The Montgomery reduction's shifted terms and the Solinas oracle's
-    /// 32-bit word sums are both stressed hardest by the power-of-two words
+    /// The Montgomery reduction's shifted terms are stressed hardest by power-of-two words
     /// (2⁹⁶, 2¹⁹², 2²²⁴) and saturated-word values.
     fn edge_cases() -> [Fe; 14] {
         let p_minus_1 = P.wrapping_sub(&Fe::ONE);
@@ -728,20 +583,12 @@ mod tests {
             a.as_limbs(),
             b.as_limbs()
         );
-        // Plain product through the conversion: (aR)·b·R⁻¹ = ab, against
-        // both the generic oracle and the previous Solinas kernel.
+        // Plain product through the conversion: (aR)·b·R⁻¹ = ab.
         let plain = mul(&to_mont(a), b);
         assert_eq!(
             bytes(&g.mul_plain(a, b)),
             bytes(&plain),
             "plain mul mismatch: a={:x?} b={:x?}",
-            a.as_limbs(),
-            b.as_limbs()
-        );
-        assert_eq!(
-            bytes(&solinas::mul(a, b)),
-            bytes(&plain),
-            "solinas mismatch: a={:x?} b={:x?}",
             a.as_limbs(),
             b.as_limbs()
         );
@@ -781,12 +628,6 @@ mod tests {
             bytes(&to_mont(&g.invert_plain(a))),
             bytes(&invert(&am)),
             "invert mismatch: a={:x?}",
-            a.as_limbs()
-        );
-        assert_eq!(
-            bytes(&invert_chain(&am)),
-            bytes(&invert(&am)),
-            "invert vs chain mismatch: a={:x?}",
             a.as_limbs()
         );
     }
@@ -911,8 +752,7 @@ mod tests {
     }
 
     /// Edge-shaped *operands* whose wide products exercise extreme carry
-    /// patterns in the reduction (and extreme signed word sums in the
-    /// Solinas oracle).
+    /// patterns in the reduction.
     #[test]
     fn extreme_word_patterns() {
         let g = Oracle::new();

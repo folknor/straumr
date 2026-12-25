@@ -605,7 +605,12 @@ fn platform(
         use crate::tls::config::PathVerifier;
         super::macos::Verifier(extras).accepted_path(peer)?
     };
-    super::judge(peer, &path, issuers)
+    super::judge(
+        peer,
+        &path,
+        issuers,
+        &crate::signature_registry::SignaturePolicy::modern(),
+    )
 }
 
 /// What the machine says about a chain below a private root, through the same
@@ -915,8 +920,12 @@ fn system_staples_veto_a_revoked_path() {
     let name = crate::tls::ReferenceName::parse("server.example").unwrap();
     let revoked = |sent: &[Vec<u8>], ocsp: &[Option<Vec<u8>>], path: &[Vec<u8>]| {
         let sent = crate::tls::CertChain::new(sent.to_vec()).unwrap();
-        let refusal =
-            super::staples::revocation(&peer(&sent, &name, false, ocsp, Some(&now)), path, &now)?;
+        let refusal = super::staples::revocation(
+            &peer(&sent, &name, false, ocsp, Some(&now)),
+            path,
+            &now,
+            &crate::signature_registry::SignaturePolicy::modern(),
+        )?;
         assert_eq!(refusal.reason(), &Reason::Revoked);
         Some((
             refusal.position().unwrap(),
@@ -1018,7 +1027,12 @@ fn system_judges_the_issuers_of_the_path() {
             .iter()
             .map(|chain| chain.iter().copied().cloned().collect())
             .collect();
-        super::judge(&peer(&sent, &name, false, &[], Some(&now)), &path, issuers)
+        super::judge(
+            &peer(&sent, &name, false, &[], Some(&now)),
+            &path,
+            issuers,
+            &crate::signature_registry::SignaturePolicy::modern(),
+        )
     };
     let refused = |position: Option<usize>| {
         let refusal = CertificateError::new(Reason::P256Issuer);
@@ -1034,6 +1048,13 @@ fn system_judges_the_issuers_of_the_path() {
     // The server's own certificate, trusted as itself or not, is no issuer.
     assert_eq!(judge(&[&[&leaf]], &strict), Ok(()));
     assert_eq!(judge(&[&[&leaf, &strong_root]], &strict), Ok(()));
+    let denied = super::judge(
+        &peer(&sent, &name, false, &[], Some(&now)),
+        &[vec![leaf.clone(), strong_root.clone()]],
+        &strict,
+        &crate::signature_registry::SignaturePolicy::empty(),
+    );
+    assert!(denied.is_err());
     for path in [
         &[&leaf, &weak_root][..],
         &[&leaf, &weak_root, &strong_root],
@@ -1110,6 +1131,7 @@ fn system_reports_a_revocation_before_an_issuer() {
         &peer(&sent, &name, false, &ocsp, Some(&now)),
         &path,
         &strict,
+        &crate::signature_registry::SignaturePolicy::modern(),
     );
     let Err(VerifierError::Refused(refusal)) = said else {
         panic!("{said:?}");

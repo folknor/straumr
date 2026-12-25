@@ -7,7 +7,7 @@ use crate::{
     auth::{LoginProvider, LoginVerdict, Nonces},
 };
 use std::{fmt, num::NonZeroUsize, sync::Arc};
-use straumr_http_core::Limits as HttpLimits;
+use straumr_http_core::{LimitKind, Limits as HttpLimits};
 use straumr_tls::tls::EntropySource;
 
 pub(crate) const HANDSHAKE_READ_SIZE: usize = 4096;
@@ -78,7 +78,7 @@ impl Limits {
             .try_with_max_start_line(head_bytes)
             .and_then(|limits| limits.try_with_max_header_bytes(head_bytes))
             .and_then(|limits| limits.try_with_max_field_line(head_bytes))
-            .and_then(|limits| limits.try_with_max_headers(65_536))
+            .and_then(|limits| limits.try_with_max_headers(LimitKind::Headers.bounds().1))
             .and_then(|l| l.try_with_max_chunk_line(body.max_chunk_line()))
             .and_then(|l| l.try_with_max_chunk_extension_bytes(body.max_chunk_extension_bytes()))
             .and_then(|l| l.try_with_max_trailer_bytes(body.max_trailer_bytes()))

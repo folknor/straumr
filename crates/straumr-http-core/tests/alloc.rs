@@ -415,7 +415,7 @@ fn test_endless_chunk_extensions_stay_bounded_and_end_extensions_too_large() {
     assert_bounded(&limits, &m);
 }
 
-/// T-11 / T-27: one endless chunk line (a size, `;`, and an extension name
+/// One endless chunk line (a size, `;`, and an extension name
 /// that never ends) is refused with `ChunkLineTooLong` once it passes the
 /// line budget, and memory stays within the buffer's bound however much of
 /// the 10 MiB stream arrives.
@@ -475,7 +475,7 @@ fn test_endless_chunks_stay_bounded_under_a_large_body_budget() {
 
 const POST_TRAILERS: &[u8] = b"POST /api/upload HTTP/1.1\r\nHost: app.example.com\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nContent-Digest: sha-256=:x:\r\nX-Rows: 1\r\n\r\n";
 
-/// NFR-4 with trailers reported (FR-19): the trailer index is reused like
+/// With trailers reported, the trailer index is reused like
 /// the field index, so 10,000 requests with trailers allocate nothing after
 /// warm-up.
 #[test]
@@ -643,8 +643,8 @@ fn test_chunked_decoder_allocates_nothing() {
 
 const RESPONSE_HINTS_TRAILERS: &[u8] = b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </b.js>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nServer-Timing: db;dur=5\r\n\r\n";
 
-/// NFR-4 on the client with interim responses and trailers reported
-/// (FR-39, FR-19): nothing is allocated per response after warm-up.
+/// On the client with interim responses and trailers reported,
+/// nothing is allocated per response after warm-up.
 #[test]
 fn test_client_reported_interim_and_trailers_steady_state_allocates_nothing() {
     let mut conn = ClientConn::new();
@@ -693,7 +693,7 @@ fn test_client_reported_interim_and_trailers_steady_state_allocates_nothing() {
     );
 }
 
-/// FR-42: the pipelining queue is a fixed array, so eight requests in
+/// The pipelining queue is a fixed array, so eight requests in
 /// flight at a time allocate nothing after warm-up.
 #[test]
 fn test_client_pipelined_steady_state_allocates_nothing() {
@@ -733,7 +733,7 @@ fn test_client_pipelined_steady_state_allocates_nothing() {
     );
 }
 
-/// FR-59: wiping consumed input costs a memset, never an allocation.
+/// Wiping consumed input costs a memset, never an allocation.
 #[test]
 fn test_server_wipe_steady_state_allocates_nothing() {
     let mut conn = ServerConn::new();
@@ -751,7 +751,7 @@ fn test_server_wipe_steady_state_allocates_nothing() {
     assert_eq!(m.allocations, 0, "10,000 wiped requests allocated {m:?}");
 }
 
-/// FR-48: a connection reset for a new peer keeps its allocations.
+/// A connection reset for a new peer keeps its allocations.
 #[test]
 fn test_server_reset_reuse_allocates_nothing() {
     let mut conn = ServerConn::new();
@@ -769,7 +769,7 @@ fn test_server_reset_reuse_allocates_nothing() {
     assert_eq!(m.allocations, 0, "1,000 reset connections allocated {m:?}");
 }
 
-/// NFR-5: the stateless parsers allocate nothing at all, not even on the
+/// The stateless parsers allocate nothing at all, not even on the
 /// first call: the field records go into the caller's array.
 #[test]
 fn test_stateless_parsers_allocate_nothing_ever() {
@@ -795,7 +795,7 @@ fn test_stateless_parsers_allocate_nothing_ever() {
     assert_eq!(m.allocations, 0, "stateless parsing allocated {m:?}");
 }
 
-/// FR-43: copying heads out into a passport's reused vectors allocates
+/// Copying heads out into reused vectors allocates
 /// nothing once the vectors have grown to the largest head.
 #[test]
 fn test_copy_into_reused_vectors_allocates_nothing() {

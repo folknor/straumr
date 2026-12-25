@@ -350,8 +350,7 @@ pub fn decrypt_with_limits(
     limits: &Pbes2Limits,
 ) -> Result<Zeroizing<Vec<u8>>, Error> {
     // ---- Outer SEQUENCE ----
-    let mut reader = Reader::new(encrypted_pkcs8_der);
-    let mut outer = reader.read_sequence().map_err(|_| Error::BadEncoding)?;
+    let mut outer = Reader::only_sequence(encrypted_pkcs8_der).map_err(|_| Error::BadEncoding)?;
     let mut algid = outer.read_sequence().map_err(|_| Error::BadEncoding)?;
 
     // ---- encryptionAlgorithm OID ----
@@ -375,7 +374,6 @@ pub fn decrypt_with_limits(
     // ---- encryptedData OCTET STRING ----
     let ciphertext = outer.read_octet_string().map_err(|_| Error::BadEncoding)?;
     outer.finish().map_err(|_| Error::BadEncoding)?;
-    reader.finish().map_err(|_| Error::BadEncoding)?;
 
     // ---- Cipher: decrypt ----
     // Check the envelope before paying for PBKDF2.

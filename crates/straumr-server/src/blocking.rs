@@ -152,6 +152,8 @@ pub struct Config {
     /// Treat EOF after successful collection as cancellation. Requires
     /// [Server::serve_with_context] and a single exchange per connection.
     pub cancel_on_disconnect: bool,
+    /// How often a waiting handler checks for disconnects while monitoring.
+    /// Without monitoring, it checks for cancellation at the transport read slice.
     pub disconnect_poll_interval: crate::NonZeroDuration,
 }
 

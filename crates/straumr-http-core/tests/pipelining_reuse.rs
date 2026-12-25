@@ -1,7 +1,7 @@
 #![cfg(feature = "client")]
 
-//! Client pipelining (FR-42), connection reuse and buffer pooling (FR-48),
-//! and wiping of consumed input (FR-59, threat T-36).
+//! Client pipelining, connection reuse and buffer pooling,
+//! and wiping of consumed input.
 
 use proptest::prelude::*;
 use straumr_http_core::{
@@ -282,7 +282,7 @@ fn test_server_with_buffer_uses_up_to_the_capacity_and_gives_it_back() {
         .try_with_max_header_bytes(1024)
         .unwrap();
     let mut conn = ServerConn::with_buffer(Vec::with_capacity(1 << 20), limits);
-    // Far more input than the capacity: only the capacity is taken (E-187).
+    // Far more input than the capacity: only the capacity is taken.
     let big = vec![b'a'; 1 << 20];
     assert_eq!(conn.feed(&big), limits.buffer_capacity());
     let back = conn.into_buffer();
@@ -295,7 +295,7 @@ fn test_shrink_idle_only_frees_an_idle_connection() {
     assert!(!conn.shrink_idle(), "nothing allocated yet");
     let _feed_result = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\nGET /next");
     assert!(matches!(conn.poll(), Ok(ServerEvent::Request(_))));
-    assert!(!conn.shrink_idle(), "E-186: mid-request");
+    assert!(!conn.shrink_idle(), "mid-request");
     assert!(matches!(conn.poll(), Ok(ServerEvent::RequestEnd)));
     conn.respond(
         &Response::new(straumr_http_core::FinalStatus::NO_CONTENT),
@@ -398,7 +398,7 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
 }
 
-/// Threat T-36, E-188: with wiping on, a finished request's bytes are zero
+/// With wiping on, a finished request's bytes are zero
 /// once the next request starts, and nothing is left on release.
 #[test]
 fn test_wipe_zeroes_finished_requests_and_the_released_buffer() {
@@ -448,7 +448,7 @@ fn test_wipe_zeroes_finished_requests_and_the_released_buffer() {
     assert!(back.iter().all(|&b| b == 0));
 }
 
-/// Threat T-36: `reset` with wiping on zeroes the whole buffer, so a
+/// `reset` with wiping on zeroes the whole buffer, so a
 /// request cut off mid-body (the socket closed) leaves no credentials for
 /// the next peer of a pooled connection. Wiping is switched off after the
 /// reset so the storage is taken as the reset left it; the control run
@@ -529,8 +529,8 @@ fn test_wipe_covers_stale_copies_left_by_compaction() {
 
 /// RFC 9112 section 9.6: once the response being read says the connection
 /// ends with it (`Connection: close`, HTTP/1.0 without keep-alive, a body
-/// read until close), the client sends no further request on it (fixed in
-/// 0.9.1: `can_send` looked only at the requests).
+/// read until close), the client sends no further request on it (regression:
+/// `can_send` looked only at the requests).
 #[test]
 fn test_no_pipelining_after_a_response_that_closes() {
     for response in [
@@ -575,7 +575,7 @@ fn test_no_pipelining_after_a_response_that_closes() {
 }
 
 /// `outstanding()` after a failure counts the request whose response failed
-/// (fixed in 0.9.2: it was left out, so a driver retrying from the count
+/// (regression: it was left out, so a driver retrying from the count
 /// dropped one idempotent request). A clean close counts only the requests
 /// after the last complete response.
 #[test]
@@ -623,7 +623,7 @@ fn test_outstanding_counts_the_response_that_failed() {
 }
 
 /// At `ResponseEnd`, before the next `poll`, every query agrees with what
-/// `send_request` does (fixed in 0.9.2: `is_reusable` said yes while
+/// `send_request` does (regression: `is_reusable` said yes while
 /// `send_request` refused anything but a pipelined idempotent request, and
 /// `progress` said `Idle` with a pipelined request outstanding).
 #[test]

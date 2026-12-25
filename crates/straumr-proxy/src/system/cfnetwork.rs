@@ -433,12 +433,8 @@ static EVALUATIONS: async_lock::Semaphore =
 /// no other run loop sources either.
 fn execute(source: &Source, target: &Target, budget: &straumr_http::Cutoff) -> Result<Outcome> {
     let failed = |why| Error::NativePac(why);
-    let slot = EVALUATIONS
-        .try_acquire()
-        .ok_or(failed(NativePacFailure::CfNetworkCapacity))?;
     let (source, asked, until) = (source.clone(), target.native_pac_url(), budget.clone());
-    let asked = aside(budget, move || {
-        let _slot = slot;
+    let asked = aside(budget, &EVALUATIONS, move |_slot| {
         let location = |location: &str| {
             url(location)
                 .map(|url| (CFNetworkExecuteProxyAutoConfigurationURL as Execute, url))
@@ -463,6 +459,7 @@ fn execute(source: &Source, target: &Target, budget: &straumr_http::Cutoff) -> R
     });
     match asked {
         Ok(outcome) => outcome,
+        Err(Unanswered::Capacity) => Err(failed(NativePacFailure::CfNetworkCapacity)),
         Err(Unanswered::Expired) => Ok(Outcome::Expired),
         Err(Unanswered::Gone) => Err(failed(NativePacFailure::CfNetworkPanicked)),
         Err(Unanswered::Start(_error)) => Err(failed(NativePacFailure::CfNetworkThread)),

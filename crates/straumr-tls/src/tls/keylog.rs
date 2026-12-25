@@ -59,6 +59,29 @@ pub trait KeyLog: Send + Sync {
     fn log(&self, label: &str, client_random: &[u8; 32], secret: &[u8]);
 }
 
+impl dyn KeyLog {
+    pub(crate) fn log_master_secret(&self, random: &[u8; 32], master: &[u8]) {
+        self.log("CLIENT_RANDOM", random, master);
+    }
+
+    pub(crate) fn log_handshake_secrets(&self, random: &[u8; 32], client: &[u8], server: &[u8]) {
+        self.log("CLIENT_HANDSHAKE_TRAFFIC_SECRET", random, client);
+        self.log("SERVER_HANDSHAKE_TRAFFIC_SECRET", random, server);
+    }
+
+    pub(crate) fn log_application_secrets(
+        &self,
+        random: &[u8; 32],
+        client: &[u8],
+        server: &[u8],
+        exporter: &[u8],
+    ) {
+        self.log("CLIENT_TRAFFIC_SECRET_0", random, client);
+        self.log("SERVER_TRAFFIC_SECRET_0", random, server);
+        self.log("EXPORTER_SECRET", random, exporter);
+    }
+}
+
 /// A [`KeyLog`] that writes one `SSLKEYLOGFILE` line per call to any
 /// `std::io::Write`. The writer is held behind a `Mutex` so the sink is
 /// `Send + Sync`. Writes and flushes are best effort. Failures produce

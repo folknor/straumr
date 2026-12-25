@@ -1797,9 +1797,11 @@ fn legacy_floor_is_256_bits() {
 fn cached_blinding_through_refreshes() {
     use crate::rsa::private_op::REFRESH_INTERVAL;
     let key = gen_small_key(b"blinding-cache");
+    assert!(!key.blind_cache.allocated());
     let pk = key.public_key();
     let sig0 = key.sign_pkcs1v15::<Sha256>(b"cache").unwrap();
     pk.verify_pkcs1v15::<Sha256>(b"cache", &sig0).unwrap();
+    assert!(key.blind_cache.allocated());
     assert_eq!(key.blind_cache.uses_left(), REFRESH_INTERVAL - 1);
     for i in 0..2 * REFRESH_INTERVAL + 5 {
         let sig = key.sign_pkcs1v15::<Sha256>(b"cache").unwrap();
@@ -1820,6 +1822,7 @@ fn cached_blinding_through_refreshes() {
             .take(&clone.public.mont, 0, || panic!("refresh"));
     });
     assert!(refresh.is_err());
+    assert!(!clone.blind_cache.allocated());
     assert!(clone.blind_cache.try_lock().is_some());
     assert_eq!(clone.blind_cache.uses_left(), 0);
     assert_eq!(clone.sign_pkcs1v15::<Sha256>(b"cache").unwrap(), sig0);

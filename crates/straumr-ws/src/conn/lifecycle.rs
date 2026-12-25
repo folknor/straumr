@@ -157,12 +157,17 @@ impl Connection {
 
     /// Expiry alone can end the transport wait only *after* the parser
     /// finished. A driver may still find a buffered Close at the deadline.
-    pub(crate) fn expire_transport(&mut self) {
+    pub(crate) fn expire_transport(&mut self, unflushed: bool) {
         if let Phase::Closed {
             by,
             transport: TransportEnd::Draining(_),
         } = self.writer.phase
         {
+            // Waiting only for peer EOF after a successful flush is normal.
+            if unflushed || self.buffered_output() != 0 {
+                self.give_up(GiveUp::CloseTimeout);
+                return;
+            }
             self.writer.phase = Phase::Closed {
                 by,
                 transport: TransportEnd::TimedOut,

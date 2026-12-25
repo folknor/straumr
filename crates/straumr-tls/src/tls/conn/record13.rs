@@ -787,20 +787,28 @@ impl ConnectionCore {
     /// cost no more output than the first one. A `KeyUpdate` that was the only
     /// record under the key it retires extends the run; any other traffic
     /// under that key resets it. Past the limit the connection is failed as
-    /// `PeerFlood`. One update that may be the answer to a request of ours is
-    /// not counted. Nothing tells whether it is.
+    /// `PeerFlood`.
+    ///
+    /// The run is told from the read sequence number alone, so an update split
+    /// over two records, or one behind an empty data record, never extends it.
+    /// That needs no closer count: [`next_message`](Self::next_message) charges
+    /// every completed message to `MAX_QUIET_MESSAGES`, whatever it asks for and
+    /// whoever drives this, and only application data clears that. So the run is
+    /// the earlier end of the plain flood, and that budget the end of any other.
+    ///
+    /// One update that may be the answer to a request of ours counts in neither.
+    /// A stream in one direction can rekey for as long as it lasts, with nothing
+    /// but answers from the peer.
     pub(crate) fn receive_key_update(&mut self, body: &[u8]) -> Result<(), Error> {
         let ku = KeyUpdate::decode(body)?;
-        if ku.request_update {
-            self.io.budget.control()?;
-        }
         let under_retired_key = self.read.crypter().map_or(0, RecordCrypter::seq);
         let traffic = self.traffic.as_mut().ok_or(Error::IllegalParameter)?;
         if under_retired_key > 1 {
             traffic.consecutive = 0;
         }
-        let answer = core::mem::take(&mut traffic.asked) && !ku.request_update;
-        if !answer {
+        if core::mem::take(&mut traffic.asked) && !ku.request_update {
+            self.io.budget.solicited();
+        } else {
             traffic.consecutive = traffic.consecutive.saturating_add(1);
         }
         if traffic.consecutive > MAX_CONSECUTIVE_KEY_UPDATES {
@@ -975,6 +983,7 @@ impl ConnectionCore {
         loop {
             // A complete buffered handshake message takes priority.
             if let Some(msg) = self.pop_handshake() {
+                self.io.budget.control()?;
                 return Ok(Some(Incoming::Handshake(msg)));
             }
 
@@ -1412,6 +1421,21 @@ mod tests {
         core.read_tls(&plain(ContentType::Handshake, first));
         core.read_tls(&plain(ContentType::Handshake, rest));
         assert!(matches!(core.next_message(), Ok(Some(Incoming::Handshake(m))) if m == msg));
+
+        // Only completion spends the last slot, even across two records.
+        let mut limited = ConnectionCore::new_client();
+        for _ in 1..crate::tls::limits::MAX_QUIET_MESSAGES {
+            limited.io.budget.control().unwrap();
+        }
+        limited.read_tls(&plain(ContentType::Handshake, first));
+        assert!(matches!(limited.next_message(), Ok(None)));
+        limited.read_tls(&plain(ContentType::Handshake, rest));
+        assert!(matches!(
+            limited.next_message(),
+            Ok(Some(Incoming::Handshake(_)))
+        ));
+        limited.read_tls(&plain(ContentType::Handshake, &msg));
+        assert!(matches!(limited.next_message(), Err(Error::PeerFlood)));
 
         // Plaintext alert, or a middlebox CCS, between the fragments.
         for (ct, body) in [
@@ -1862,6 +1886,80 @@ mod tests {
         assert_eq!(core.write_seq(), Some(KEY_UPDATE_SOFT_LIMIT + 3));
     }
 
+    /// An update split over two records is not the only one under the key it
+    /// retires, so it extends no run. Whatever it asks for, the budget for messages
+    /// without data ends a stream of them, and data begins that again. The
+    /// answers to our own requests are not charged.
+    #[test]
+    fn split_key_updates_end_at_the_quiet_budget() {
+        use crate::tls::limits::{MAX_CONSECUTIVE_KEY_UPDATES, MAX_QUIET_MESSAGES};
+
+        struct Peer {
+            secret: Secret,
+            write: RecordCrypter,
+        }
+        impl Peer {
+            fn update(&mut self, request_update: bool) -> Vec<u8> {
+                let message = KeyUpdate { request_update }.encode();
+                let (first, rest) = message.split_at(2);
+                let mut wire = self.write.encrypt(ContentType::Handshake, first).unwrap();
+                wire.extend(self.write.encrypt(ContentType::Handshake, rest).unwrap());
+                self.secret = next_traffic_secret(HashAlg::Sha256, &self.secret);
+                self.write = crypter(&self.secret);
+                wire
+            }
+        }
+        fn take(core: &mut ConnectionCore, wire: &[u8]) -> Result<(), Error> {
+            core.read_tls(wire);
+            match core.next_message()? {
+                Some(Incoming::Handshake(message)) => core.receive_key_update(&message[4..]),
+                _ => panic!("a whole update"),
+            }
+        }
+
+        let secret = Secret::new(&[0x46u8; 32]);
+        for request_update in [false, true] {
+            let mut core = application_core(&secret);
+            let mut peer = Peer {
+                secret: secret.clone(),
+                write: crypter(&secret),
+            };
+            for _ in 0..2 {
+                for _ in 0..MAX_QUIET_MESSAGES {
+                    take(&mut core, &peer.update(request_update)).unwrap();
+                }
+                core.read_tls(
+                    &peer
+                        .write
+                        .encrypt(ContentType::ApplicationData, b"x")
+                        .unwrap(),
+                );
+                assert!(matches!(
+                    core.next_message(),
+                    Ok(Some(Incoming::ApplicationData))
+                ));
+            }
+            for _ in 0..MAX_QUIET_MESSAGES {
+                take(&mut core, &peer.update(request_update)).unwrap();
+            }
+            assert!(core.traffic.as_ref().unwrap().consecutive <= MAX_CONSECUTIVE_KEY_UPDATES);
+            assert_eq!(
+                take(&mut core, &peer.update(request_update)),
+                Err(Error::PeerFlood)
+            );
+        }
+
+        let mut core = application_core(&secret);
+        let mut peer = Peer {
+            secret: secret.clone(),
+            write: crypter(&secret),
+        };
+        for _ in 0..2 * MAX_QUIET_MESSAGES {
+            core.traffic.as_mut().unwrap().asked = true;
+            take(&mut core, &peer.update(false)).unwrap();
+        }
+    }
+
     /// RFC 8446 §5.1: a plaintext record longer than 2^14 bytes is a
     /// `record_overflow` even though the record layer's framing allows the
     /// ciphertext ceiling of 2^14 + 256.
@@ -1869,7 +1967,8 @@ mod tests {
     fn oversized_plaintext_record_is_record_overflow() {
         let mut core = ConnectionCore::new_client();
         let mut wire = alloc::vec![22u8, 0x03, 0x03];
-        wire.extend_from_slice(&((1u16 << 14) + 1).to_be_bytes());
+        let length = u16::try_from(MAX_PLAINTEXT_FRAGMENT + 1).unwrap();
+        wire.extend_from_slice(&length.to_be_bytes());
         wire.extend(core::iter::repeat_n(0u8, MAX_PLAINTEXT_FRAGMENT + 1));
         core.read_tls(&wire);
         assert!(matches!(core.next_message(), Err(Error::RecordOverflow)));

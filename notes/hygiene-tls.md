@@ -388,33 +388,6 @@ third IP parser in the crate with one production caller, and its comment argues 
 `ReferenceName::parse` does not take and issuance needs. Move: one function in `ident.rs`, "a name to certify", with the wildcard as
 its only difference, used by both; remove `parse_ipv4`. Enforce: a type for it in place of `&[&str]`.
 
-## TLS-016 - Small DER primitives written again
-
-*From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-
-- Canonical BIT STRING: `der::is_canonical_bit_string`, and by hand in `ec/parameters.rs::from_ec_parameters_der`.
-- Stripping leading zeros or the sign octet: `encode_unsigned`, `Zeroizing::der_integer`, `der::unsigned_magnitude`,
-  `SerialNumber::from_magnitude`, `SerialNumber::without_sign_pad`.
-- An implicit BIT STRING without unused bits (`[0, rest @ ..]`): `der/pkcs8.rs` and `mldsa/encoding.rs`.
-- "One SEQUENCE and nothing after it": `Reader::only_sequence` does it, and most readers still write
-  `Reader::new`, `read_sequence`, `finish` by hand, as does the helper `sequence` in `mldsa/encoding.rs`.
-- `encode_octet_string(..)` and the like are `encode_tlv` with a guessed capacity of four octets of header; `Zeroizing::der_*`
-  uses the real maximum.
-
-Move: every such reader onto `Reader::only_sequence`, and a `Reader::read_implicit_bits(tag)`. Enforce: weakly, by a text
-rule for `read_sequence` on a fresh `Reader` in these folders.
-
-## TLS-017 - `SEQUENCE OF Extension` is written in five places
-
-*From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-
-`encode_extensions_field`, `csr.rs::attributes`, `encode_revoked` with `crl_reason_extension`, `encode_tbs_cert_list` with
-`crl_number_extension`, and twice in `ocsp.rs`. The two CRL ones build the Extension by hand though `Extension::to_der` exists. The
-OCSP request and response builders share a copy each of the whole CertID encoding, the nonce extension and the nonce's
-length check, and `OcspRequestBuilder` and `OcspResponseBuilder` repeat the fields and their comments. `extensions_explicit` in
-`cert/build.rs` is a wrapper that adds nothing. Move: `extension::encode_extensions(&[Extension])` and a `CertId` type with
-`new(leaf, issuer, hash)`, `to_der`, `read` and `matches`, which also takes in `hash_pair`. Enforce: no.
-
 ## TLS-018 - The RSA limits of a private key cannot be set where keys are read
 
 *From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
@@ -441,14 +414,6 @@ parser. Missing forms:
 So an encrypted legacy key can be read by no public path, and the generic loader
 cannot be told a stricter floor. One parser that always takes a policy, with
 `Default`, would replace the pairs. Enforceable by the signature.
-
-## TLS-020 - Hash algorithms as `&'static [u64]`, checked when signing
-
-*From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-
-`OcspResponseBuilder::hash_algorithm` and `OcspRequestBuilder::hash_algorithm` take any arc list. "Unknown OIDs fail at sign
-time", as `UnsupportedAlgorithm`. Four values are possible and `hash_pair` lists them. The rule of the nonce length is the same: taken
-by the setter, refused by `sign` or `build`. Move: an enum of four, and a fallible or typed nonce. Enforce: by the type.
 
 ## TLS-021 - How strict a version field or an empty list is depends on the object
 
@@ -702,18 +667,6 @@ enums have sentences.
 47. `straumr-tls/src/lib.rs` has a crate-wide `#![allow(clippy::chunks_exact_to_as_chunks)]` without a reason.
     `docs/lints.md` says of exceptions: never on a crate, and always with a reason.
 
-## TLS-031 - `is_public_suffix` answers "no" for a name in the wrong form
-
-*From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
-
-The rustdoc asks for "ASCII, any case, no trailing dot". Nothing checks it. `co.uk.` and a
-name in Unicode both give `false`, which means "not a suffix, go ahead". Every other matcher
-in the crate normalises a trailing dot first (`ident::strip_trailing_dot`). `wpad.rs` had to
-know this and maps to ASCII beforehand.
-
-Enforce: by a type. Take `&DnsName`, which is ASCII, lowercase and without a dot by
-construction. That also removes a `to_ascii_lowercase` allocation per question.
-
 ## TLS-032 - The age of the trust data is recorded nowhere, and nothing asks for a refresh
 
 *From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
@@ -890,39 +843,6 @@ hands that to `PathVerifier`. The extras can live beside it, and `supplied` with
 Enforce: by that type. A verifier that gets a `&ReferenceName` and a `&Time` cannot forget them.
 The event can then be deleted.
 
-## TLS-042 - "Is this a P-256 issuer" is asked in two ways
-
-*From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
-
-`issuers::is_p256` takes a key. `system/path.rs::refused_issuer` has its own `matches!` on
-`AnyPublicKey::Ecdsa(key) if key.curve() == CurveId::P256`. The rule is mandatory from a known
-date on, and the two verifiers have to agree on it.
-
-`refused_issuer` also treats a key it cannot read as "not P-256" and passes it. That is safe
-only because `judge` asks `refused_algorithm` first, which refuses such a key. The order is
-kept by a chain of `or_else` and a comment about which reason says more, not about safety.
-
-Repair: `IssuerPolicy::permits(key, anchor_sha256)` as the one method for both, and one pass
-over the authorities that decodes each once and yields a key or a refusal. Today `Parts::of`
-runs up to four times for a certificate.
-
-Enforce: by the types, if the issuer rule can only be asked with a decoded key.
-
-## TLS-043 - The policy for a platform's path is chosen in three places
-
-*From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
-
-`system/path.rs` names `SignaturePolicy::modern()` twice and `system/staples.rs` uses
-`SignaturePolicy::default()`. They are the same now. `translate::Platform` holds the resolved
-policy too, for telling a self-signed leaf. `check_trust` in `config.rs` refuses any policy
-whose chains differ from the public ones, which is why the constant is right.
-
-If the default ever changes, or the conflict rule is relaxed, the three part ways.
-
-Repair: hand `Platform::policy` to `judge` and use nothing else there.
-
-Enforce: by the signature.
-
 ## TLS-044 - How a certificate is shown by its fingerprint is written twice
 
 *From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
@@ -1088,28 +1008,6 @@ Enforce: a macOS-only test that asks `SecCopyErrorMessageString` for each code a
 symbolic text. Name the three literals; the year 9999 belongs in `x509/time.rs`, which has the
 same number in a test.
 
-## TLS-055 - `2^14` is written out where the owner rule cannot see it
-
-*From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-*`2^14` has five more production sites that the owner rule cannot see.*
-
-`tls-record-size-owner` holds `MAX_PLAINTEXT_FRAGMENT` to one definition, but excludes
-`tls/crypto/**`, and its pattern `\b1 << 14\b` does not match `1usize << 14`, the way it is written
-there. Production: `RecordCrypter::encrypt_into` (`crypto/aead.rs`), and `open_in_place` and
-`encrypt_into` (`crypto/aead12.rs`). Two more are in test-only twins (finding TLS-074).
-`RECORD_SIZE_LIMIT_MAX` in `codec/extension.rs` writes `(1 << 14) + 1` and then asserts that it
-equals the constant, instead of being made from it.
-
-Move: name the constant at each, define `RECORD_SIZE_LIMIT_MAX` from it, drop both exclusions, and
-widen the pattern to `\b1(?:_?[ui]\w+)? << 14\b`.
-
-*From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
-*The record size is spelled out beside its owner.*
-
-`RecordCrypter::encrypt_into` in `tls/crypto/aead.rs` compares with `1usize << 14`.
-`tls-record-size-owner` wants the name `MAX_PLAINTEXT_FRAGMENT`, and its `exclude`
-leaves out all of `tls/crypto/`. For the hunter of the record layer.
-
 ## TLS-056 - The record header is `5` by hand nearly everywhere
 
 *From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
@@ -1147,28 +1045,6 @@ length-prefixed body" where `encode_extensions` exists and is private.
 
 Enforceable: a text rule that `hs_type::` constants are pushed or put into a `vec!` only in `codec/`,
 and `<< 16` nowhere else in the engines.
-
-## TLS-059 - The key log labels are strings at every call
-
-*From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`CLIENT_HANDSHAKE_TRAFFIC_SECRET` and the four others of TLS 1.3 are literals in both `client.rs`
-and `server.rs`, and `CLIENT_RANDOM` in both TLS 1.2 engines, and all again in the table of
-`keylog.rs`. A misspelt one is a line that Wireshark ignores without a word, and it only shows in
-one role. The tests list them too, so they would catch a change, though not say which copy is right.
-
-Move: the engines call `log_handshake_secrets(client, server)` and `log_application_secrets(...)` on
-one helper in `keylog.rs`, which owns the strings and their order. That also removes the `if let
-Some(kl)` block repeated six times.
-
-Enforceable: a text rule for `"(CLIENT|SERVER|EXPORTER)_` outside `keylog.rs` and tests.
-
-*From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
-
-- **44. The NSS labels of the key log are string literals in each engine** (`tls/conn/client.rs`, `server.rs`, `client12.rs`,
-  `server12.rs`) and once more in the table of `tls/keylog.rs`. `KeyLog::log` takes any `&str`, so a typo writes a line that
-  Wireshark skips without a word. They agree today. An enum `KeyLogLabel` with `as_str` in `keylog.rs`, as the type of the
-  parameter, makes a wrong one impossible. [1]
 
 ## TLS-062 - Defaults that a forgotten assignment would silently bring back
 
@@ -1218,28 +1094,6 @@ None has diverged. Users need the numbers and rustdoc cannot interpolate a const
 copies in prose have to exist. Move: `RECORD_SIZE_LIMIT_MIN` and `write!` in `Display`. For the prose, a test in
 `tls/limits.rs` that reads `HANDSHAKE.md` and the two source files with `include_str!` and looks for each
 value formatted from its constant. That is the only thing that would keep them in step.
-
-## TLS-064 - What `limits.rs` says the message count does holds for TLS 1.2 alone
-
-*From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-The module says the shared record core "counts messages and empty records", and `MAX_QUIET_MESSAGES`
-is "Handshake and other non-application messages the record core accepts in a row ... a fragmented
-certificate counts once". In TLS 1.2 both engines charge every handshake message, at the top of
-`handle_handshake`. In TLS 1.3 nothing of the sort happens. Charged are change_cipher_spec, tickets,
-alerts that go on, empty records, and only those key updates that ask for an answer. A certificate
-is not counted, and neither is an update that asks for nothing, which is half of finding BUG-001.
-
-The charge is made by hand at seven places in five files, and which events pay is decided at each.
-Also stale in the same file: the run "also covers several `KeyUpdate`s coalesced into one record".
-A coalesced second one is refused as `UnexpectedMessage` by the `hs_pending` check of
-`receive_key_update`.
-
-Move: charge in one place, where `next_message` hands a message out, for both versions. Then the doc
-is true, and finding BUG-001 would have been bounded at 1024.
-
-Enforceable: `ReceiveBudget::control` private to `records.rs`, so that no engine can choose not to
-call it.
 
 ## TLS-065 - No limit can be changed, by an operator or by a test
 
@@ -1361,26 +1215,6 @@ Move: `InappropriateState` or a new `Internal` for the first three, and a varian
 caller. Then drop the comment.
 
 Enforceable: after finding TLS-069, `HandshakeFailure` need not exist as a bare variant.
-
-## TLS-071 - The same fault gets another error by message or version
-
-*From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-- **An unoffered cipher suite** is `IllegalParameter` in `client.rs` and `HandshakeFailure` in
-  `client12.rs`, for the same fault.
-- **A nonzero compression method** in a ServerHello is `Decode` (`ServerHello::decode`), and in a
-  ClientHello `IllegalParameter`. The byte decodes well in both.
-- **An empty ALPN name** is `IllegalParameter` in `parse_alpn`. Every other empty element of a
-  vector with a minimum length of one is `Decode` (key share, PSK identity, CA name, certificate).
-- **`status_type` other than OCSP** is `Decode` in `parse_status_request` and `IllegalParameter` in
-  `parse_certificate_status`. The first is a client that offers a kind of status we do not know, and
-  both servers fail its handshake, with an error that says it was malformed, instead of not stapling.
-  RFC 6066 has the type so that more can be added. It is worth settling on purpose.
-- **A record with another version** in its header after negotiation is `UnsupportedVersion`
-  ("unsupported TLS version"), from `next_message` in `record12.rs` and again from `check_read` in
-  `aead12.rs`, where it can no longer happen. That text sends the reader to the version settings.
-- **`Error::CertificateRequired`** displays "server required a client certificate" on the server
-  itself.
 
 ## TLS-074 - The unit tests of TLS 1.2 record protection run a copy of it
 

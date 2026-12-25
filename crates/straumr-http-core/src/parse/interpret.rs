@@ -4,8 +4,8 @@ use super::scanner::Field;
 use crate::{
     BodyFraming, CloseReason, Limits, PeerError, Persistence, Span, TargetForm, Version,
     grammar::{
-        is_host_value, is_target_chars, is_token, is_upgrade_protocol, list_elements,
-        parse_decimal, transfer_codings,
+        add_content_length, is_host_value, is_target_chars, is_token, is_upgrade_protocol,
+        list_elements, transfer_codings,
     },
     memchr::find_byte,
     method::Kind,
@@ -93,11 +93,7 @@ fn scan_fields(
         }
         let value = field.value.get(head);
         if !policy.ignore_framing && name.eq_ignore_ascii_case(b"content-length") {
-            if facts.content_length.is_some() {
-                return Err(PeerError::DuplicateContentLength);
-            }
-            facts.content_length =
-                Some(parse_decimal(value).ok_or(PeerError::InvalidContentLength)?);
+            add_content_length(&mut facts.content_length, value)?;
         } else if !policy.ignore_framing && name.eq_ignore_ascii_case(b"transfer-encoding") {
             facts.te_seen = true;
             let mut chunked_params = false;

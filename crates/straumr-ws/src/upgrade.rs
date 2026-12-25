@@ -1,5 +1,6 @@
 //! WebSocket handoff for HTTP servers using straumr-http-core.
 
+use crate::fields;
 use std::{any::Any, io};
 
 use straumr_http_core::{RequestHead, Response};
@@ -53,9 +54,9 @@ impl Decision<'_> {
     fn response(&self) -> Response {
         // The HTTP writer reserves both hop-by-hop fields and supplies
         // them itself. Only the WebSocket fields belong in its header list.
-        let mut response = Response::switching_protocols("websocket");
+        let mut response = Response::switching_protocols(fields::WEBSOCKET);
         for (name, value) in self.response_fields() {
-            if !matches!(name, "upgrade" | "connection") {
+            if !matches!(name, fields::UPGRADE | fields::CONNECTION) {
                 response = response.header(name, value);
             }
         }
@@ -77,9 +78,13 @@ impl RequestRefusal {
     #[must_use]
     pub fn response(&self) -> Response {
         if *self == Self::UnsupportedVersion {
-            Response::upgrade_required("websocket")
-                .close()
-                .header("sec-websocket-version", "13")
+            let mut response = Response::upgrade_required(fields::WEBSOCKET).close();
+            for (name, value) in self.response_fields() {
+                if !matches!(name, fields::UPGRADE | fields::CONNECTION) {
+                    response = response.header(name, value);
+                }
+            }
+            response
         } else {
             Response::new(self.status().into()).close()
         }
@@ -111,5 +116,63 @@ impl Upgrade {
                 "expected WebSocket server connection",
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_and_http_responses_agree() {
+        use straumr_http_core::{Response, ServerConn, ServerEvent};
+
+        fn compare(raw: &[u8], response: &Response) {
+            let mut conn = ServerConn::new();
+            let head =
+                b"GET / HTTP/1.1\r\nHost: a\r\nconnection: upgrade\r\nupgrade: websocket\r\n\r\n";
+            assert_eq!(conn.feed(head), head.len());
+            while !matches!(conn.poll().unwrap(), ServerEvent::RequestEnd) {}
+            let mut encoded = Vec::new();
+            conn.respond(response, &mut encoded).unwrap();
+
+            // Connection options may occupy separate lines or a single list.
+            let normalize = |head: &[u8]| {
+                let mut lines = core::str::from_utf8(head).unwrap().lines();
+                let status = lines.next().unwrap().to_owned();
+                let mut fields = Vec::new();
+                for line in lines.take_while(|line| !line.is_empty()) {
+                    let (name, value) = line.split_once(": ").unwrap();
+                    for token in value.split(',') {
+                        fields.push((name.to_owned(), token.trim().to_owned()));
+                    }
+                }
+                fields.sort();
+                (status, fields)
+            };
+            assert_eq!(normalize(raw), normalize(&encoded));
+        }
+
+        let request = ServerHandshake::from_request(
+            &crate::Method::GET,
+            "/",
+            [
+                ("Host", &b"a"[..]),
+                ("Upgrade", b"websocket"),
+                ("Connection", b"Upgrade"),
+                ("Sec-WebSocket-Version", b"13"),
+                ("Sec-WebSocket-Key", b"dGhlIHNhbXBsZSBub25jZQ=="),
+                ("Origin", b"http://a"),
+            ],
+        )
+        .unwrap();
+        let decision = AcceptPolicy::new().check(&request).unwrap();
+        let mut raw = Vec::new();
+        decision.write_response(&mut raw);
+        compare(&raw, &decision.response());
+
+        raw.clear();
+        RequestRefusal::UnsupportedVersion.write_response(&mut raw);
+        compare(&raw, &RequestRefusal::UnsupportedVersion.response());
     }
 }

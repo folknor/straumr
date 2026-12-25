@@ -51,7 +51,7 @@ pub use keylog::{WriterKeyLog, file_keylog};
 pub use peek::{ClientHelloInfo, ClientHelloPeeker, peek_client_hello};
 pub use pki::{
     CertChain, CertificatePolicy, CertificateReason, CrlStore, IssuerPolicy, NameForm, OcspRefusal,
-    PathLimit, RootCertStore, StoreError, is_public_suffix,
+    PathLimit, RootCertStore, StoreError, registry_suffix,
 };
 pub use policy::{ClientPolicy, Offer, PolicySetting, PrivateAuthentication, ServerPolicy};
 pub use refusal::{CertificateError, VerifierError, VerifierUnavailable};

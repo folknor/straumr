@@ -597,6 +597,11 @@ impl<V: Vector, const N: usize> WordBuffer<V, N> {
     }
 }
 
+/// Wipe key schedules, power tables and persistent accumulators, plus
+/// reusable block buffers that can retain keystream. Round temporaries and
+/// register-local groups are outside this contract. Neither registers nor
+/// compiler-generated copies can be reliably scrubbed.
+///
 /// Best-effort wipe of vectors: volatile stores and a compiler fence, the
 /// contract of [`crate::zeroize::Zeroize`], which cannot take a vendor vector
 /// type. It reaches the memory the vectors live in and not the slots the
@@ -739,7 +744,7 @@ mod tests {
     #[test]
     fn implied_features_match_the_compiler() {
         let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-        let enabled = |extra: &str| -> Option<Vec<std::string::String>> {
+        let enabled = |extra: &str| -> Vec<std::string::String> {
             let out = std::process::Command::new(&rustc)
                 .args(["--print", "cfg", "--target"])
                 .arg(if cfg!(target_arch = "x86_64") {
@@ -749,22 +754,17 @@ mod tests {
                 })
                 .arg(std::format!("-Ctarget-feature={extra}"))
                 .output()
-                .ok()?;
+                .expect("rustc is required to compare implied CPU features");
             assert!(out.status.success(), "rustc --print cfg failed: {out:?}");
             let text = std::string::String::from_utf8(out.stdout).unwrap();
-            Some(
-                text.lines()
-                    .filter_map(|l| l.strip_prefix("target_feature=\"")?.strip_suffix('"'))
-                    .map(std::string::ToString::to_string)
-                    .collect(),
-            )
+            text.lines()
+                .filter_map(|l| l.strip_prefix("target_feature=\"")?.strip_suffix('"'))
+                .map(std::string::ToString::to_string)
+                .collect()
         };
-        let Some(baseline) = enabled("") else {
-            std::eprintln!("cpu: no rustc here, implied features not compared");
-            return;
-        };
+        let baseline = enabled("");
         for (name, _) in FEATURES {
-            let mut compiler = enabled(&std::format!("+{name}")).unwrap();
+            let mut compiler = enabled(&std::format!("+{name}"));
             compiler.retain(|f| !baseline.contains(f));
             compiler.sort();
             let set = required(&[*name]);

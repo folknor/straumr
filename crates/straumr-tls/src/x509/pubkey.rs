@@ -156,14 +156,12 @@ impl PssRestriction {
             return Err(Error::UnsupportedAlgorithm);
         }
         let body = params.read_tlv(tag::context(1))?;
-        let mut r = Reader::new(body);
-        let mut mgf = r.read_sequence()?;
+        let mut mgf = Reader::only_sequence(body)?;
         if parse_oid(mgf.read_oid()?)?.as_slice() != oid::ID_MGF1 {
             return Err(Error::UnsupportedAlgorithm);
         }
         let mgf1_hash = decode_hash_algid(mgf.read_element()?)?;
         mgf.finish()?;
-        r.finish()?;
         // saltLength [2] EXPLICIT, DEFAULT 20.
         let salt_len = if params.peek_tag() == Some(tag::context(2)) {
             let body = params.read_tlv(tag::context(2))?;
@@ -230,14 +228,12 @@ impl PssRestriction {
 /// OPTIONAL }`, both encodings accepted per RFC 4055 §2.1) into a
 /// [`HashId`], refusing any other digest as unsupported.
 fn decode_hash_algid(der: &[u8]) -> Result<HashId, Error> {
-    let mut r = Reader::new(der);
-    let mut h = r.read_sequence()?;
+    let mut h = Reader::only_sequence(der)?;
     let arcs = parse_oid(h.read_oid()?)?;
     if !h.is_empty() {
         h.read_null()?;
     }
     h.finish()?;
-    r.finish()?;
     HashId::from_oid(arcs.as_slice()).ok_or(Error::UnsupportedAlgorithm)
 }
 
@@ -372,11 +368,9 @@ impl AnyPublicKey {
     pub fn from_spki_der_with_rsa_policy(der: &[u8], rsa: &RsaPolicy) -> Result<Self, Error> {
         let policy = rsa;
         let rsa = |bits: &[u8]| BoxedRsaPublicKey::from_pkcs1_der_with_policy(bits, policy);
-        let mut reader = Reader::new(der);
-        let mut spki = reader.read_sequence()?;
         // Nothing may follow the outer SEQUENCE: a trailing byte after a
         // well-formed SPKI is not DER (Wycheproof `InvalidAsn`).
-        reader.finish()?;
+        let mut spki = Reader::only_sequence(der)?;
         let mut algid = spki.read_sequence()?;
         let alg = parse_oid(algid.read_oid()?)?;
 

@@ -53,6 +53,7 @@ getrandom = { workspace = true, optional = true }
 rustix = { workspace = true, optional = true }
 
 [dev-dependencies]
+straumr-diagnostics = { workspace = true, features = ["observer"] }
 tokio = { workspace = true, features = ["macros", "test-util"] }
 async-channel.workspace = true
 socket2.workspace = true

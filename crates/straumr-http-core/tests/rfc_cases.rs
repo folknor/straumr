@@ -188,7 +188,7 @@ const ACCEPT: &[Accept] = &[
         keep_alive: true,
     },
     Accept {
-        // E-16: a one-byte method is a token.
+        // A one-byte method is a token.
         name: "one-byte extension method",
         input: b"X / HTTP/1.1\r\nHost: a\r\n\r\n",
         method: "X",
@@ -199,7 +199,7 @@ const ACCEPT: &[Accept] = &[
         keep_alive: true,
     },
     Accept {
-        // E-37: the scheme is the application's decision, not the parser's.
+        // The scheme is the application's decision, not the parser's.
         name: "absolute-form with a non-http scheme",
         input: b"GET ftp://h/ HTTP/1.1\r\nHost: h\r\n\r\n",
         method: "GET",
@@ -598,7 +598,7 @@ const REJECT: &[(&str, &[u8], PeerError)] = &[
         PeerError::UnexpectedEof,
     ),
     (
-        // E-18, T-42: prior-knowledge HTTP/2 to an HTTP/1.1-only listener,
+        // Prior-knowledge HTTP/2 to an HTTP/1.1-only listener,
         // recognised before version parsing from 0.5 (505 either way).
         "HTTP/2 connection preface",
         b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
@@ -680,7 +680,7 @@ fn test_limit_cases_at_the_boundary() {
     let over = drive_server(&[&section(16 * 1024 + 1)], long_lines);
     assert_eq!(over.last(), Some(&Ev::Err(PeerError::HeadersTooLarge)));
     // With the default 8 KiB field-line budget the same line is refused as a
-    // line, before the section budget is reached (E-46).
+    // line, before the section budget is reached.
     assert_eq!(
         common::server_error(&section(16 * 1024)),
         Some(PeerError::FieldLineTooLong)
@@ -763,7 +763,7 @@ const RESPONSES: &[ResponseCase] = &[
         expect: Ok((200, BodyFraming::None, b"")),
     },
     ResponseCase {
-        // E-152: senders MUST send the space, but real servers omit it and
+        // Senders MUST send the space, but real servers omit it and
         // it cannot change framing, so the client accepts it from 0.3.
         name: "status line without the space after the code",
         request: get,
@@ -866,7 +866,7 @@ fn test_response_cases() {
     }
 }
 
-/// T-38, HTTP/0.9 messages on the client: an HTTP/0.9 server answers a GET
+/// HTTP/0.9 messages on the client: an HTTP/0.9 server answers a GET
 /// with the bare body and no status line. A client must not read that as a
 /// response: bytes without a status line are `InvalidStartLine`, and a
 /// status line that says `HTTP/0.9` is `UnsupportedVersion`. Whole and fed
@@ -890,7 +890,7 @@ fn test_http09_response_to_the_client_is_refused() {
 }
 
 // ---------------------------------------------------------------------------
-// 0.3 edge-case rows (specification section 12.3)
+// Additional edge cases
 // ---------------------------------------------------------------------------
 
 /// The first request head of `input`, fed whole, checked by `f`.
@@ -908,7 +908,6 @@ fn with_head(input: &[u8], limits: Limits, f: impl FnOnce(&straumr_http_core::Re
 
 #[test]
 fn test_method_of_eight_kib_is_start_line_too_long() {
-    // E-17
     let mut input = vec![b'M'; 8 * 1024];
     input.extend_from_slice(b" / HTTP/1.1\r\nHost: a\r\n\r\n");
     assert_eq!(
@@ -919,7 +918,6 @@ fn test_method_of_eight_kib_is_start_line_too_long() {
 
 #[test]
 fn test_empty_query_is_some_empty() {
-    // E-28
     with_head(b"GET /a? HTTP/1.1\r\nHost: a\r\n\r\n", Limits::new(), |r| {
         assert_eq!(r.path(), "/a");
         assert_eq!(r.query(), Some(""));
@@ -935,7 +933,7 @@ fn test_empty_query_is_some_empty() {
 
 #[test]
 fn test_target_form_reports_all_four_forms() {
-    // E-37 and the four forms of RFC 9112 section 3.2.
+    // The four forms of RFC 9112 section 3.2.
     let cases: &[(&[u8], TargetForm, &str, &str)] = &[
         (
             b"GET /p?q HTTP/1.1\r\nHost: h\r\n\r\n",
@@ -984,7 +982,7 @@ fn test_target_form_reports_all_four_forms() {
 
 #[test]
 fn test_target_of_exactly_the_remaining_budget_is_accepted() {
-    // E-40: "GET " + target + " HTTP/1.1\r\n" fills the start-line budget.
+    // "GET " + target + " HTTP/1.1\r\n" fills the start-line budget.
     let limits = Limits::new().try_with_max_start_line(64).unwrap();
     let line = |target_len: usize| {
         let mut v = b"GET /".to_vec();
@@ -1002,7 +1000,6 @@ fn test_target_of_exactly_the_remaining_budget_is_accepted() {
 
 #[test]
 fn test_zero_header_budget_accepts_fieldless_http10_only() {
-    // E-45
     let limits = Limits::new().try_with_max_headers(0).unwrap();
     with_head(b"GET / HTTP/1.0\r\n\r\n", limits, |r| {
         assert_eq!(r.headers().len(), 0);
@@ -1015,7 +1012,7 @@ fn test_zero_header_budget_accepts_fieldless_http10_only() {
 
 #[test]
 fn test_field_names_with_every_tchar_punctuation_are_accepted() {
-    // E-60: the 15 punctuation characters of RFC 9110 section 5.6.2.
+    // The 15 punctuation characters of RFC 9110 section 5.6.2.
     for c in "!#$%&'*+-.^_`|~".chars() {
         let name = format!("X{c}Y");
         let input = format!("GET / HTTP/1.1\r\nHost: a\r\n{name}: v\r\n\r\n");
@@ -1027,7 +1024,6 @@ fn test_field_names_with_every_tchar_punctuation_are_accepted() {
 
 #[test]
 fn test_duplicate_fields_are_kept_in_order() {
-    // E-61
     with_head(
         b"GET / HTTP/1.1\r\nHost: a\r\nAccept: text/html\r\naccept: */*\r\n\r\n",
         Limits::new(),
@@ -1042,7 +1038,6 @@ fn test_duplicate_fields_are_kept_in_order() {
 
 #[test]
 fn test_content_length_zero_is_distinct_from_absent() {
-    // E-74
     with_head(
         b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n",
         Limits::new(),
@@ -1063,7 +1058,7 @@ fn test_content_length_zero_is_distinct_from_absent() {
 
 #[test]
 fn test_te_request_field_does_not_affect_framing() {
-    // E-92: `TE` is not `Transfer-Encoding`.
+    // `TE` is not `Transfer-Encoding`.
     with_head(
         b"GET / HTTP/1.1\r\nHost: a\r\nTE: trailers\r\n\r\n",
         Limits::new(),
@@ -1078,7 +1073,6 @@ fn test_te_request_field_does_not_affect_framing() {
 
 #[test]
 fn test_ten_thousand_one_byte_chunks_decode_correctly() {
-    // E-113
     let mut input = b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
     let mut expected = Vec::new();
     for i in 0..10_000u32 {
@@ -1099,7 +1093,7 @@ fn test_ten_thousand_one_byte_chunks_decode_correctly() {
 
 #[test]
 fn test_client_half_close_after_complete_request_still_gets_response() {
-    // E-123: the client shut down its sending side after the request.
+    // The client shut down its sending side after the request.
     let mut conn = ServerConn::new();
     let _feed_result = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     conn.feed_eof();
@@ -1117,7 +1111,6 @@ fn test_client_half_close_after_complete_request_still_gets_response() {
 
 #[test]
 fn test_two_set_cookie_fields_are_never_joined() {
-    // E-162
     let mut conn = ClientConn::new();
     conn.send_request(&get(), &mut Vec::new()).unwrap();
     let _feed_result = conn.feed(
@@ -1133,7 +1126,7 @@ fn test_two_set_cookie_fields_are_never_joined() {
 
 #[test]
 fn test_unregistered_status_keeps_the_space_before_an_empty_reason() {
-    // E-176: RFC 9112 section 4, `status-code SP [ reason-phrase ]`.
+    // RFC 9112 section 4, `status-code SP [ reason-phrase ]`.
     let mut conn = ServerConn::new();
     let _feed_result = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     while !matches!(conn.poll(), Ok(ServerEvent::RequestEnd)) {}
@@ -1171,9 +1164,9 @@ fn error_answer(input: &[u8]) -> (PeerError, Vec<u8>) {
 }
 
 /// RFC 9110 section 9.3.2: a response to `HEAD` carries no content, also
-/// when the request fails, in its body (fixed in 0.9.1: such a failure was
-/// answered as a `GET`, with the error text as content) or later in its head
-/// (fixed in 0.9.2). Only a request line that was never read has no method
+/// when the request fails, in its body (regression: such a failure was
+/// answered as a `GET`, with the error text as content) or later in its head.
+/// Only a request line that was never read has no method
 /// to honour.
 #[test]
 fn test_error_answer_to_head_has_no_content() {

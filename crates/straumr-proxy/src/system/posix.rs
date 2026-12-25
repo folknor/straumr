@@ -165,6 +165,20 @@ fn locks(options: &str) -> bool {
 // The file is read again on refresh and can then name different variables.
 // Keep the resolver's snapshot, wiping the values when it is dropped.
 type KdeEnvironment = BTreeMap<String, Zeroizing<Vec<u8>>>;
+
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+fn kde_variables(vars: crate::resolver::EnvironmentSnapshot) -> KdeEnvironment {
+    vars.into_vars()
+        .into_iter()
+        .filter_map(|(key, value)| {
+            Some((
+                key.into_string().ok()?,
+                Zeroizing::new(value.into_encoded_bytes()),
+            ))
+        })
+        .collect()
+}
+
 /// By key in lower case, each with whether it is locked. One can hold a login.
 type KdeValues = BTreeMap<String, (Zeroizing<String>, bool)>;
 
@@ -221,10 +235,6 @@ fn kde(values: &KdeValues, env: &KdeEnvironment) -> Option<SystemSettings> {
             // Resolve it only after merging all files and applying locks.
             let indirect = mode == "4";
             let lookup = |name: &str| {
-                // A CGI request can supply HTTP_* variables through headers.
-                if name.starts_with("HTTP_") && env.contains_key("REQUEST_METHOD") {
-                    return None;
-                }
                 std::str::from_utf8(env.get(name)?)
                     .ok()
                     .map(str::trim)
@@ -330,15 +340,16 @@ pub(crate) struct DesktopEnvironment {
 #[cfg(all(unix, not(target_os = "macos")))]
 impl DesktopEnvironment {
     pub(crate) fn from_vars(vars: Vec<(std::ffi::OsString, std::ffi::OsString)>) -> Self {
+        let vars = crate::resolver::EnvironmentSnapshot::new(vars, false);
+        Self::from_snapshot(vars)
+    }
+
+    pub(crate) fn from_snapshot(vars: crate::resolver::EnvironmentSnapshot) -> Self {
         use std::{
             ffi::{OsStr, OsString},
             path::PathBuf,
         };
-        let get = |key| {
-            vars.iter()
-                .find(|(name, _)| name == key)
-                .map(|(_, value)| value)
-        };
+        let get = |key| vars.get(key);
         let shared = get("XDG_CONFIG_DIRS")
             .filter(|dirs| !dirs.is_empty())
             .map_or(OsStr::new("/etc/xdg"), OsString::as_os_str);
@@ -358,18 +369,7 @@ impl DesktopEnvironment {
                 .unwrap_or_default()
                 .to_owned(),
             config_dirs,
-            // The map keeps the last of two with one name, and everything
-            // else that reads an environment the first.
-            variables: vars
-                .into_iter()
-                .rev()
-                .filter_map(|(key, value)| {
-                    Some((
-                        key.into_string().ok()?,
-                        Zeroizing::new(value.into_encoded_bytes()),
-                    ))
-                })
-                .collect(),
+            variables: kde_variables(vars),
         }
     }
 }
@@ -395,10 +395,8 @@ fn read_kde(
     if end.expired() {
         return Err(Failure::Deadline);
     }
-    let slot = KDE_READS.try_acquire().ok_or(Failure::ReaderCapacity)?;
     let (dirs, until) = (dirs.to_vec(), end.clone());
-    aside(end, move || {
-        let _slot = slot;
+    aside(end, &KDE_READS, move |_slot| {
         let mut left = crate::tuning::FILE_BYTES;
         let mut text = |dir: &std::path::PathBuf| {
             // The file before can have taken any time.
@@ -423,6 +421,7 @@ fn read_kde(
     })
     .unwrap_or_else(|why| {
         Err(match why {
+            Unanswered::Capacity => Failure::ReaderCapacity,
             Unanswered::Expired => Failure::Deadline,
             Unanswered::Gone => Failure::Stopped,
             Unanswered::Start(error) => Failure::WorkerStart(error),
@@ -634,18 +633,18 @@ mod tests {
 
     #[test]
     fn discovery_kde_looks_up_the_merged_names_once() {
-        let vars = KdeEnvironment::from([
-            ("REQUEST_METHOD".into(), Zeroizing::new(Vec::new())),
-            ("HTTP_PROXY".into(), Zeroizing::new(b"header".to_vec())),
-            ("HTTP_SKIP".into(), Zeroizing::new(b"*".to_vec())),
-            ("EMPTY".into(), Zeroizing::new(b"  ".to_vec())),
-            ("INVALID".into(), Zeroizing::new(vec![0xff])),
-            (
-                "Office".into(),
-                Zeroizing::new(b" https://u:p@p.example ".to_vec()),
-            ),
-            ("ONLY".into(), Zeroizing::new(b"inside.example".to_vec())),
-        ]);
+        let mut vars = kde_variables(crate::resolver::EnvironmentSnapshot::new(
+            vec![
+                ("REQUEST_METHOD".into(), "".into()),
+                ("HTTP_PROXY".into(), "header".into()),
+                ("HTTP_SKIP".into(), "*".into()),
+                ("EMPTY".into(), "  ".into()),
+                ("Office".into(), " https://u:p@p.example ".into()),
+                ("ONLY".into(), "inside.example".into()),
+            ],
+            false,
+        ));
+        vars.insert("INVALID".into(), Zeroizing::new(vec![0xff]));
         let admin = "[Proxy Settings]\nProxyType=4\nhttpProxy[$i]=Office\nReversedException=true";
         let settings = |name: &str| {
             let user = format!(

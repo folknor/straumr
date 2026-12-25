@@ -118,7 +118,8 @@ is added to `allow` only after reading its licence, with the crate named in a
 comment if only one crate needs it.
 
 The separate `workspace` script checks dependency inheritance, production
-features that mention dev-only dependencies, that a crate's own `clippy.toml` has the
+features that mention dev-only dependencies, that Tokio is optional in every published
+crate and no default feature turns it on, that a crate's own `clippy.toml` has the
 root's list, and that the sweeps with every
 feature (`all`, `doctests`, `windows-all`, `macos-all`, and any other that names all
 packages) list every package and feature.
@@ -155,9 +156,14 @@ In `brokkr.toml`, all text-only and fast:
   see them: in doctests, and in code for other platforms. It goes by the result
   that those setters return and ours do not, so it can miss one. A line that has an
   `expect` for clippy ends in `// held-peer`.
-- `tls-no-allow-dead-code`: `straumr-tls` code unused on some targets carries
-  a per-item, cfg-scoped `expect(dead_code, reason = ...)`, never an `allow`,
-  so the exception fails once the code is used or gone.
+- `no-allow-dead-code`: code in a crate's `src/` that is unused on some targets
+  or without some feature carries a per-item, cfg-scoped
+  `expect(dead_code, reason = ...)`, never an `allow`, so the exception fails
+  once the code is used or gone. Helpers shared by integration tests may have
+  the `allow`, since each test binary uses others of them.
+- `tls-record-size-owner`: the 2^14 bytes of a TLS record are
+  `MAX_PLAINTEXT_FRAGMENT` of the codec and what is derived from it, in tests as
+  well.
 - `tls-cpu-probe-owner`, `tls-attributed-kernels-are-safe` and
   `tls-token-kernels-import-no-intrinsics`: they keep `straumr-tls`'s
   accelerated kernels inside the scheme `src/cpu.rs` describes, where the
@@ -170,6 +176,9 @@ In `brokkr.toml`, all text-only and fast:
   scheme by its name in the codec's tables, never by its number.
 - `http2-preface-owner` and `http-continue-owner`: the HTTP/2 preface and the
   `100-continue` expectation are spelled in `straumr-http-core` alone.
+- `http1-line-owner`: in `straumr-http-core` a request line and a field line are put
+  together from their parts by the functions in `wire.rs`. A whole line that is
+  constant, such as `connection: close`, is written out where it is sent.
 - `http2-initial-values-owner`: 65,535 and 4096 in the HTTP/2 code are the named initial
   values of a connection. A line where the number is something else ends in
   `// no HTTP/2 initial value`.

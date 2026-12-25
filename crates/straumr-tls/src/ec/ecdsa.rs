@@ -118,7 +118,7 @@ fn bits2int<const L: usize>(data: &[u8], bits: usize) -> Uint<L> {
 }
 
 fn in_range<const L: usize>(v: &Uint<L>, n: &Uint<L>) -> bool {
-    (!v.is_zero() & v.ct_lt(n)).declassify()
+    super::scalar_in_range(v.is_zero(), v.ct_lt(n))
 }
 
 const MAX_BYTES: usize = weierstrass::MAX_LIMBS * 8;

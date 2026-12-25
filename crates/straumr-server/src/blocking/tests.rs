@@ -88,6 +88,23 @@ type Answer = Decision<fn(Result<Vec<u8>, BodyError>, &Context<'_>) -> Result<Re
 fn driver(config: Config, start: Instant) -> Driver {
     Driver::new(config, start, None, Whose::default())
 }
+#[test]
+fn only_disconnect_monitoring_uses_the_short_poll_interval() {
+    let config = Config {
+        cancel_on_disconnect: true,
+        ..Config::default()
+    };
+    let driver = driver(config, Instant::now());
+    assert_eq!(
+        Context::new(&driver, false).wait_slice(),
+        config.transport.read_slice.get()
+    );
+    assert_eq!(
+        Context::new(&driver, true).wait_slice(),
+        config.disconnect_poll_interval.get()
+    );
+}
+
 fn reject(_: &RequestHead<'_>, _: &Context<'_>) -> Answer {
     Decision::Respond(Response::new(crate::FinalStatus::FORBIDDEN))
 }

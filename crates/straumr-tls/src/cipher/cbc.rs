@@ -4,10 +4,6 @@
 //! only; callers must pad the plaintext (e.g. PKCS#7) so its length is a
 //! multiple of 16. It provides confidentiality only - it is unauthenticated.
 //! A (key, IV) pair must never be reused, and the IV must be unpredictable.
-#![allow(
-    clippy::cast_possible_truncation,
-    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
-)]
 
 #[cfg(target_arch = "x86_64")]
 use super::aes::{with_schedule, x86_wide};
@@ -159,7 +155,8 @@ mod tests {
     fn windowed_decrypt_roundtrips_across_calls() {
         let key = from_hex::<16>(KEY);
         let iv = from_hex::<16>(IV);
-        let pt: [u8; 16 * 40] = core::array::from_fn(|i| (i as u8).wrapping_mul(13) ^ 0x3c);
+        let pt: [u8; 16 * 40] =
+            core::array::from_fn(|i| i.to_le_bytes()[0].wrapping_mul(13) ^ 0x3c);
         for blocks in 0..=40 {
             let mut buf = pt;
             let data = &mut buf[..16 * blocks];

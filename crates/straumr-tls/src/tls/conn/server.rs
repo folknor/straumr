@@ -1014,12 +1014,11 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
             self.core.set_peer_record_size_limit(limit);
         }
 
-        // RFC 6066 §8: detect OCSP-stapling opt-in. We accept the body
+        // RFC 6066 §8: detect OCSP-stapling opt-in. We check the body
         // shape unconditionally and remember the offer; emission of the
         // staple is gated on `config.common.stapled_ocsp_response` being set.
         if let Some(sr_body) = ext::find(&ch.extensions, ExtensionType::STATUS_REQUEST) {
-            ext::parse_status_request(sr_body)?;
-            self.peer_offered_ocsp_staple = true;
+            self.peer_offered_ocsp_staple = ext::parse_status_request(sr_body)?;
         }
 
         // The code point is private, so without a CRL to staple another
@@ -1100,17 +1099,8 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
         let chts = ks.client_handshake_traffic_secret(th.as_slice());
         let shts = ks.server_handshake_traffic_secret(th.as_slice());
 
-        if let Some(kl) = self.config.common.key_log.as_ref() {
-            kl.log(
-                "CLIENT_HANDSHAKE_TRAFFIC_SECRET",
-                &ch.random,
-                chts.as_slice(),
-            );
-            kl.log(
-                "SERVER_HANDSHAKE_TRAFFIC_SECRET",
-                &ch.random,
-                shts.as_slice(),
-            );
+        if let Some(key_logger) = self.config.common.key_log.as_ref() {
+            key_logger.log_handshake_secrets(&ch.random, chts.as_slice(), shts.as_slice());
         }
 
         self.core.set_write(suite.crypter(&shts));
@@ -1213,10 +1203,13 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
         let cats = ks.client_application_traffic_secret(th_app.as_slice());
         let sats = ks.server_application_traffic_secret(th_app.as_slice());
         let ems = ks.exporter_master_secret(th_app.as_slice());
-        if let Some(kl) = self.config.common.key_log.as_ref() {
-            kl.log("CLIENT_TRAFFIC_SECRET_0", &ch_random, cats.as_slice());
-            kl.log("SERVER_TRAFFIC_SECRET_0", &ch_random, sats.as_slice());
-            kl.log("EXPORTER_SECRET", &ch_random, ems.as_slice());
+        if let Some(key_logger) = self.config.common.key_log.as_ref() {
+            key_logger.log_application_secrets(
+                &ch_random,
+                cats.as_slice(),
+                sats.as_slice(),
+                ems.as_slice(),
+            );
         }
         self.exporter_secret = Some(ems);
 

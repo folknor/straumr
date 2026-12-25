@@ -556,7 +556,7 @@ fn as_pairs(trailers: &[(String, Vec<u8>)]) -> Vec<(&str, &[u8])> {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
-    /// FR-19 / FR-35: request trailers written by `ClientConn` arrive at
+    /// Request trailers written by `ClientConn` arrive at
     /// `ServerConn` unchanged, after the body, at any split.
     #[test]
     fn prop_request_trailers_round_trip(
@@ -588,7 +588,7 @@ proptest! {
         }
     }
 
-    /// FR-19 / FR-35: response trailers written by `ServerConn` arrive at
+    /// Response trailers written by `ServerConn` arrive at
     /// `ClientConn` unchanged, at any split.
     #[test]
     fn prop_response_trailers_round_trip(
@@ -614,7 +614,7 @@ proptest! {
         prop_assert!(events.contains(&Ev::End));
     }
 
-    /// FR-34 / FR-39: interim responses sent by `ServerConn` reach a
+    /// Interim responses sent by `ServerConn` reach a
     /// reporting `ClientConn` in order with their fields, and are skipped by
     /// a default one; the final response is the same either way.
     #[test]
@@ -667,7 +667,7 @@ proptest! {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(2048))]
 
-    /// FR-36: `DateCache` gives what direct formatting gives, for any
+    /// `DateCache` gives what direct formatting gives, for any
     /// sequence of seconds across the whole IMF-fixdate range.
     #[test]
     fn prop_date_cache_equals_direct_formatting(

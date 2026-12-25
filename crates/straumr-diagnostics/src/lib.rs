@@ -4,7 +4,8 @@
 //! feature, dispatch compiles away.
 //!
 //! Events can include numeric protocol codes. They carry no peer-provided
-//! text, credentials, URLs, paths, message bodies, or raw errors.
+//! text, credentials, URLs, paths, message bodies, or raw errors. The one file
+//! they name is a source file of straumr's own, in [`Event::HttpInvariant`].
 #![forbid(unsafe_code)]
 
 /// A diagnostic emitted by a member of the straumr family.
@@ -16,11 +17,22 @@ pub enum Event {
     HttpConnectionRetired {
         reason: HttpRetirement,
     },
-    HttpDecodeRejected,
+    /// The content of a response could not be decoded. Its framing was fine.
+    HttpDecodeRejected {
+        coding: HttpCoding,
+        cause: HttpDecodeRejection,
+    },
     HttpDialFailed,
     HttpDialFailureReused,
     HttpGoAway,
     HttpHeadRejected,
+    /// The HTTP client broke an invariant of its own, at this place in its source.
+    /// The file is as the compiler was given it, as in the message of a panic.
+    /// This is a bug in straumr. Please report it.
+    HttpInvariant {
+        file: &'static str,
+        line: u32,
+    },
     HttpOriginsEvicted {
         count: usize,
     },
@@ -161,6 +173,31 @@ pub enum Event {
     },
 }
 
+/// The content coding that a client was undoing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HttpCoding {
+    Gzip,
+    Brotli,
+    Zstd,
+}
+
+/// Why content could not be decoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HttpDecodeRejection {
+    /// It breaks the rules of its coding.
+    Corrupt,
+    /// The message is complete and its content is not.
+    EndsEarly,
+    /// Something follows the end of the content.
+    TrailingData,
+    /// It needs a dictionary, which the client does not have.
+    DictionaryRequired,
+    /// It needs a larger window than the client allows.
+    Window,
+}
+
 /// First reason a client connection stopped accepting reservations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpRetirement {
@@ -208,7 +245,9 @@ impl Event {
     /// Severity used by the log adapter and available to observers.
     pub const fn level(self) -> Level {
         match self {
-            Self::ServerPanicked { .. } | Self::ServerTaskPanicked => Level::Error,
+            Self::HttpInvariant { .. } | Self::ServerPanicked { .. } | Self::ServerTaskPanicked => {
+                Level::Error
+            }
             Self::ProxyPacFallback
             | Self::HttpPingTimeout
             | Self::SftpReadFailed { .. }

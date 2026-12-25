@@ -305,7 +305,12 @@ impl<'a> Reader<'a> {
     /// Reads a `BIT STRING`, returning its bits. Only the common case of zero
     /// unused bits is supported.
     pub fn read_bit_string(&mut self) -> Result<&'a [u8], Error> {
-        match self.read_tlv(tag::BIT_STRING)?.split_first() {
+        self.read_implicit_bits(tag::BIT_STRING)
+    }
+
+    /// Reads an octet-aligned BIT STRING under the supplied tag.
+    pub(crate) fn read_implicit_bits(&mut self, tag: u8) -> Result<&'a [u8], Error> {
+        match self.read_tlv(tag)?.split_first() {
             Some((0, rest)) => Ok(rest),
             _ => Err(Error::Malformed),
         }
@@ -390,6 +395,14 @@ pub(crate) fn is_canonical_bit_string(body: &[u8]) -> bool {
         [0, ..] => true,
         [unused @ 1..=7, .., last] => last & ((1 << unused) - 1) == 0,
         _ => false,
+    }
+}
+
+/// INTEGER zero needs one content octet even for an empty input.
+pub(crate) fn integer_magnitude(bytes: &[u8]) -> &[u8] {
+    match unsigned_magnitude(bytes).0 {
+        [] => &[0],
+        magnitude => magnitude,
     }
 }
 

@@ -51,7 +51,12 @@ pub enum RedirectRefusal {
     /// This client sends no request like the one asked for: its URL has
     /// credentials or a scheme that [`Config::scheme_policy`] refuses, or it is
     /// over a limit.
-    Inadmissible,
+    Inadmissible {
+        /// Admission failure, including the specific limit when exceeded.
+        kind: ErrorKind,
+        /// The request rule that failed, when applicable.
+        invalid: Option<InvalidRequest>,
+    },
 }
 
 /// Allowed URL schemes for requests and redirect destinations.
@@ -654,11 +659,10 @@ impl Response {
     /// Whether the transport has accepted the request body. A successful
     /// response can arrive earlier. This does not prove remote persistence.
     pub fn upload_complete(&self) -> bool {
-        self.hop.progress.as_ref().is_some_and(|progress| {
-            progress
-                .upload_complete
-                .load(std::sync::atomic::Ordering::SeqCst)
-        })
+        self.hop
+            .progress
+            .as_ref()
+            .is_some_and(|progress| progress.upload_complete())
     }
     /// Read the next portion into a caller-owned buffer, resizing it as needed.
     pub async fn chunk_into(&mut self, data: &mut Vec<u8>) -> Result<usize> {

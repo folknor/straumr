@@ -149,8 +149,36 @@ fn decoder(coding: ContentCoding, input: BufReader<Reader>) -> Result<Reader> {
     };
     Ok(decoded)
 }
+/// Everything that is wrong with the coding of a body passes here, also what a
+/// decoder says by itself, which `Decoded` translates. A failure of the
+/// transport does not.
 fn fault(reason: DecodeError) -> io::Error {
-    Error::with_source(ErrorKind::Decode, reason).into()
+    report(reason);
+    let kind = match reason {
+        DecodeError::Window { .. } => ErrorKind::Limit(LimitKind::DecoderWindow),
+        _ => ErrorKind::Decode,
+    };
+    Error::with_source(kind, reason).into()
+}
+fn report(reason: DecodeError) {
+    use straumr_diagnostics::{Event, HttpCoding, HttpDecodeRejection as Cause};
+    let (coding, cause) = match reason {
+        DecodeError::Corrupt(coding) => (coding, Cause::Corrupt),
+        DecodeError::EndsEarly(coding) => (coding, Cause::EndsEarly),
+        DecodeError::TrailingData(coding) => (coding, Cause::TrailingData),
+        DecodeError::DictionaryRequired => (ContentCoding::Zstd, Cause::DictionaryRequired),
+        DecodeError::Window { .. } => (ContentCoding::Zstd, Cause::Window),
+        // About text, whose coding was undone before that.
+        DecodeError::NotUtf8 { .. } => return,
+    };
+    let coding = match coding {
+        ContentCoding::Gzip => HttpCoding::Gzip,
+        ContentCoding::Br => HttpCoding::Brotli,
+        ContentCoding::Zstd => HttpCoding::Zstd,
+        // It has no decoder that could refuse anything.
+        ContentCoding::Identity => return,
+    };
+    straumr_diagnostics::report!(Event::HttpDecodeRejected { coding, cause });
 }
 /// What a decoder says is replaced: its text is not ours to pass on.
 struct Decoded {
@@ -212,7 +240,6 @@ impl AsyncRead for Brotli {
         let n = ready!(Pin::new(&mut self.0).poll_read(cx, out))?;
         // Decoder EOF cannot hide a missing HTTP terminator or trailing data.
         if n == 0 && !ready!(Pin::new(self.0.get_mut()).poll_fill_buf(cx))?.is_empty() {
-            straumr_diagnostics::report!(straumr_diagnostics::Event::HttpDecodeRejected);
             return Poll::Ready(Err(fault(DecodeError::TrailingData(ContentCoding::Br))));
         }
         Poll::Ready(Ok(n))
@@ -222,11 +249,9 @@ fn zstd_error(error: &mzstd::DecodeError) -> io::Error {
     use mzstd::DecodeError as Z;
     let coding = ContentCoding::Zstd;
     match *error {
-        Z::WindowLimitExceeded { window_size, limit } => Error::with_source(
-            ErrorKind::Limit(LimitKind::DecoderWindow),
-            DecodeError::Window { window_size, limit },
-        )
-        .into(),
+        Z::WindowLimitExceeded { window_size, limit } => {
+            fault(DecodeError::Window { window_size, limit })
+        }
         Z::DictionaryUnsupported { .. } | Z::DictionaryMismatch { .. } => {
             fault(DecodeError::DictionaryRequired)
         }
@@ -235,7 +260,15 @@ fn zstd_error(error: &mzstd::DecodeError) -> io::Error {
         Z::InvalidData { .. } | Z::ChecksumMismatch { .. } | Z::ContentSizeMismatch { .. } => {
             fault(DecodeError::Corrupt(coding))
         }
-        // Streaming output and no session byte limits.
+        Z::AllocationFailed => {
+            Error::new(ErrorKind::Local(crate::LocalKind::DecoderAllocation)).into()
+        }
+        // Streaming output and no session byte limits. The upstream enum is
+        // non-exhaustive, so unknown failures also need a fallback.
+        Z::OutputTooSmall { .. }
+        | Z::InputLimitExceeded { .. }
+        | Z::OutputLimitExceeded { .. }
+        | Z::InvalidState => Error::invariant().into(),
         _ => Error::invariant().into(),
     }
 }
@@ -256,7 +289,6 @@ impl AsyncRead for Zstd {
         loop {
             if s.finished {
                 if !ready!(Pin::new(&mut s.input).poll_fill_buf(cx))?.is_empty() {
-                    straumr_diagnostics::report!(straumr_diagnostics::Event::HttpDecodeRejected);
                     return Poll::Ready(Err(fault(DecodeError::TrailingData(ContentCoding::Zstd))));
                 }
                 return Poll::Ready(Ok(0));
@@ -279,7 +311,6 @@ impl AsyncRead for Zstd {
             s.flush = p.status == DecoderStatus::NeedsOutput;
             s.finished = p.status == DecoderStatus::Finished;
             if p.consumed == 0 && p.produced == 0 && !s.finished && flushing == s.flush {
-                straumr_diagnostics::report!(straumr_diagnostics::Event::HttpDecodeRejected);
                 return Poll::Ready(Err(fault(reason)));
             }
             if p.produced > 0 {
@@ -342,6 +373,16 @@ mod tests {
         }
         h
     }
+    #[test]
+    fn allocation_failure_is_local() {
+        let io = zstd_error(&mzstd::DecodeError::AllocationFailed);
+        let error = io.get_ref().unwrap().downcast_ref::<Error>().unwrap();
+        assert_eq!(
+            error.kind(),
+            ErrorKind::Local(crate::LocalKind::DecoderAllocation)
+        );
+    }
+
     #[test]
     fn oversized_zstd_window_is_a_limit() {
         // Non-single-segment frame with window log 25 and a final empty block.

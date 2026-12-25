@@ -494,6 +494,9 @@ mod tests {
     type Answer = (Versions, Vec<u16>, Vec<u16>, Vec<u16>);
 
     impl Question {
+        /// How many bits tell one from another.
+        const BITS: u32 = 14;
+
         fn new(bits: u32) -> Self {
             let on = |bit: usize| bits >> bit & 1 == 1;
             let pick = |from: usize, all: &[u16]| -> Vec<u16> {
@@ -629,7 +632,7 @@ mod tests {
     #[test]
     fn every_choice_of_a_server_is_acceptable() {
         let mut offers = [0, 0];
-        for bits in 0..1_u32 << 14 {
+        for bits in 0..1_u32 << Question::BITS {
             let question = Question::new(bits);
             let answer = question.ask().ok();
             assert_eq!(answer, question.best(), "{question:?}");

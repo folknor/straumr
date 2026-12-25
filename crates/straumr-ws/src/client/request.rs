@@ -1,3 +1,4 @@
+use crate::fields;
 use core::fmt;
 
 use crate::{
@@ -314,16 +315,32 @@ impl ClientHandshake {
         append(path.as_bytes())?;
         append(b" HTTP/1.1\r\nhost: ")?;
         append(host.as_bytes())?;
-        append(b"\r\nupgrade: websocket\r\nconnection: upgrade\r\nsec-websocket-key: ")?;
+        for (name, value) in [
+            (fields::UPGRADE, fields::WEBSOCKET),
+            (fields::CONNECTION, fields::UPGRADE),
+        ] {
+            append(b"\r\n")?;
+            append(name.as_bytes())?;
+            append(b": ")?;
+            append(value.as_bytes())?;
+        }
+        append(b"\r\n")?;
+        append(fields::KEY_FIELD.as_bytes())?;
+        append(b": ")?;
         append(key)?;
-        append(b"\r\nsec-websocket-version: 13\r\n")?;
+        append(b"\r\n")?;
+        append(fields::VERSION_FIELD.as_bytes())?;
+        append(b": ")?;
+        append(fields::VERSION.as_bytes())?;
+        append(b"\r\n")?;
         if let Some(origin) = &self.origin {
             append(b"origin: ")?;
             append(origin.0.as_bytes())?;
             append(b"\r\n")?;
         }
         if !self.protocols.is_empty() {
-            append(b"sec-websocket-protocol: ")?;
+            append(fields::PROTOCOL_FIELD.as_bytes())?;
+            append(b": ")?;
             for (i, p) in self.protocols.iter().enumerate() {
                 if i > 0 {
                     append(b", ")?;

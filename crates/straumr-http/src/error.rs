@@ -103,6 +103,8 @@ pub enum LocalKind {
     /// Something in this crate that cannot happen did. A bug here, which no
     /// waiting repairs.
     Invariant,
+    /// The zstd decoder could not allocate memory.
+    DecoderAllocation,
 }
 
 /// What happened. No kind says whether to retry: see [`Error::unprocessed`].
@@ -460,9 +462,21 @@ impl Error {
         Self::new(ErrorKind::Limit(limit))
     }
 
-    /// What broke in this crate, without a caller or a peer at fault.
+    /// What broke in this crate, without a caller or a peer at fault. The place is
+    /// that of the call, so make it in a closure and do not pass the function.
+    #[track_caller]
     pub(crate) fn invariant() -> Self {
-        Self::new(ErrorKind::Local(LocalKind::Invariant))
+        let site = InvariantSite(std::panic::Location::caller());
+        site.report();
+        Self::with_plain_source(ErrorKind::Local(LocalKind::Invariant), site)
+    }
+
+    /// As [`Self::invariant`], for a refusal by the protocol engine that nothing
+    /// outside this crate can bring about. The refusal is the source.
+    #[track_caller]
+    pub(crate) fn invariant_from(refusal: impl StdError + Send + Sync + 'static) -> Self {
+        InvariantSite(std::panic::Location::caller()).report();
+        Self::with_source(ErrorKind::Local(LocalKind::Invariant), refusal)
     }
 
     /// What the stream of a [`Transport`](crate::Transport) reported while an
@@ -772,6 +786,9 @@ impl fmt::Display for ErrorKind {
             Self::Local(LocalKind::Thread) => "no thread could be started for the connection",
             Self::Local(LocalKind::Task) => "the task that drives the connection is gone",
             Self::Local(LocalKind::Socket) => "this host could not set up a connection",
+            Self::Local(LocalKind::DecoderAllocation) => {
+                "the zstd decoder could not allocate memory"
+            }
             Self::Local(LocalKind::Invariant) => "the HTTP client broke an invariant of its own",
             Self::TlsSetup => "the TLS policy cannot be used",
             Self::Connect => "no connection could be made",
@@ -849,6 +866,28 @@ impl fmt::Display for Error {
         }
     }
 }
+
+/// Where an invariant was found broken.
+#[derive(Debug)]
+struct InvariantSite(&'static std::panic::Location<'static>);
+
+impl InvariantSite {
+    fn report(&self) {
+        straumr_diagnostics::report!(straumr_diagnostics::Event::HttpInvariant {
+            file: self.0.file(),
+            line: self.0.line(),
+        });
+    }
+}
+
+impl fmt::Display for InvariantSite {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "invariant failed at {}", self.0)
+    }
+}
+
+impl StdError for InvariantSite {}
+
 impl StdError for Error {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
         self.source.as_ref()?.error().map(|error| error as _)

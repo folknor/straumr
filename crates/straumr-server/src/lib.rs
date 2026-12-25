@@ -312,7 +312,7 @@ pub struct TcpOptions {
     /// interval between probes is the system default on Unix and one second
     /// on Windows.
     pub keepalive: Option<Duration>,
-    /// On Linux, bound unacknowledged data using the larger of this floor
+    /// On Linux and Android, bound unacknowledged data using the larger of this floor
     /// and the HTTP write timeout, or 24 days, the longest the kernel takes,
     /// if that is longer or there is none. `None` and [`Duration::MAX`] keep
     /// the kernel default, which gives up after a quarter of an hour or so.
@@ -378,7 +378,7 @@ impl TcpOptions {
             )]
             socket.set_tcp_keepalive(&keepalive)?;
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Some(floor) = self.user_timeout_floor.and_then(straumr_time::limit) {
             // A signed count of milliseconds, where zero is the default.
             const LONGEST: Duration = Duration::from_millis(i32::MAX as u64);
@@ -389,7 +389,7 @@ impl TcpOptions {
             )]
             socket.set_tcp_user_timeout(Some(bound.min(LONGEST)))?;
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let _ = write_timeout;
         Ok(())
     }
@@ -416,7 +416,7 @@ mod time;
 
 /// The kernel counts milliseconds in a signed integer, and zero is its own
 /// default.
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 #[test]
 fn tcp_timers_take_every_budget() {
     let ms = Duration::from_millis;
@@ -449,7 +449,7 @@ fn tcp_timers_take_every_budget() {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 #[test]
 fn tcp_keepalive_rounds_up_to_what_the_kernel_takes() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

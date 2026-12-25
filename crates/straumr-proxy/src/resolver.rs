@@ -62,6 +62,28 @@ pub struct ProxyConfig {
     pub all: String,
     pub no_proxy: String,
 }
+/// A malformed endpoint in a named field of [`ProxyConfig`].
+#[non_exhaustive]
+#[derive(Debug)]
+pub struct ConfigError {
+    /// The field name, one of `http`, `https` or `all`.
+    pub field: &'static str,
+    /// What is wrong with it, without its text.
+    pub source: Error,
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ProxyConfig.{} names no usable proxy", self.field)
+    }
+}
+
+impl std::error::Error for ConfigError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
 impl fmt::Debug for ProxyConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("ProxyConfig(..)")
@@ -85,6 +107,8 @@ pub enum PacFailure {
 struct Table {
     /// The variable behind each unreadable slot of `proxies`.
     invalid: Vec<(RouteSlot, ProxyVariable)>,
+    /// From a [`ProxyConfig`] and not from variables.
+    explicit: bool,
     proxies: ManualProxies,
     bypass: Bypass,
 }
@@ -186,15 +210,20 @@ impl Resolver {
     pub fn routes(routes: Vec<Route>) -> Self {
         Self::plain(Kind::Fixed(routes))
     }
-    /// Fails when a value cannot be read.
-    pub fn explicit(config: &ProxyConfig) -> Result<Self> {
-        let mut table = Table::default();
-        for (key, value) in [
-            (RouteSlot::Http, &config.http),
-            (RouteSlot::Https, &config.https),
-            (RouteSlot::Fallback, &config.all),
+    /// Reports the first malformed proxy field in http, https, all order.
+    pub fn explicit(config: &ProxyConfig) -> std::result::Result<Self, ConfigError> {
+        let mut table = Table {
+            explicit: true,
+            ..Table::default()
+        };
+        for (key, field, value) in [
+            (RouteSlot::Http, "http", &config.http),
+            (RouteSlot::Https, "https", &config.https),
+            (RouteSlot::Fallback, "all", &config.all),
         ] {
-            table.proxies.set(key, parse_proxy_setting(value)?);
+            let proxy =
+                parse_proxy_setting(value).map_err(|source| ConfigError { field, source })?;
+            table.proxies.set(key, proxy);
         }
         table.bypass = Bypass::parse(&config.no_proxy, Dialect::NoProxy);
         table.bypass.loopback = false;
@@ -292,6 +321,18 @@ impl Resolver {
             _ => &[],
         };
         invalid.iter().map(|&(_, key)| key)
+    }
+
+    /// The configuration field or variable behind [`Self::skipped_bypass_entries`].
+    /// Returns `None` when there are no skipped entries.
+    pub fn skipped_bypass_source(&self) -> Option<&'static str> {
+        if self.skipped_bypass_entries().is_empty() {
+            return None;
+        }
+        match &self.0.kind {
+            Kind::Table(table) if table.explicit => Some("ProxyConfig.no_proxy"),
+            _ => Some("NO_PROXY"),
+        }
     }
 
     /// Entries ignored while parsing the explicit or environment bypass list.
@@ -588,6 +629,7 @@ impl ResolverBuilder {
         let vars = self
             .environment
             .unwrap_or_else(|| std::env::vars_os().collect());
+        let vars = EnvironmentSnapshot::new(vars, cfg!(windows));
         let table = environment(&vars, cfg!(windows));
         let kind = if !table.proxies.is_empty() || !self.system && self.settings.is_none() {
             Kind::Table(Box::new(table))
@@ -598,7 +640,7 @@ impl ResolverBuilder {
                 reader: self.reader.unwrap_or_else(|| {
                     #[cfg(all(unix, not(target_os = "macos")))]
                     {
-                        let desktop = crate::system::DesktopEnvironment::from_vars(vars);
+                        let desktop = crate::system::DesktopEnvironment::from_snapshot(vars);
                         Arc::new(move |end: &Cutoff| crate::system::read_posix(end, &desktop))
                     }
                     #[cfg(not(all(unix, not(target_os = "macos"))))]
@@ -622,28 +664,58 @@ fn parse_proxy_setting(value: &str) -> Result<ProxySlot> {
     }
 }
 
-fn environment(vars: &[(OsString, OsString)], ignore_case: bool) -> Table {
-    let matches = |key: &std::ffi::OsStr, name: &str| {
-        key.to_str()
-            .is_some_and(|k| k == name || ignore_case && k.eq_ignore_ascii_case(name))
-    };
-    let get = |name: &str| {
-        // Discard empty values before choosing the spelling. A value
-        // that cannot be decoded is still set.
-        let find = |name: &str| {
-            vars.iter()
-                .find(|(k, v)| matches(k, name) && v.to_str().is_none_or(|v| !v.trim().is_empty()))
-        };
-        // A CGI server sets HTTP_PROXY from a Proxy header of the request.
-        let cgi = name == "HTTP_PROXY" && vars.iter().any(|(k, _)| matches(k, "REQUEST_METHOD"));
-        if cgi {
+/// Resolve duplicates and remove request headers before any desktop or proxy
+/// lookup. An empty first value still shadows later copies of the same name.
+pub(crate) struct EnvironmentSnapshot(Vec<(OsString, OsString)>);
+
+impl EnvironmentSnapshot {
+    pub(crate) fn new(mut vars: Vec<(OsString, OsString)>, ignore_case: bool) -> Self {
+        let canonical = |name: &str| {
             if ignore_case {
-                return None;
+                name.to_ascii_uppercase()
+            } else {
+                name.to_owned()
             }
-            return find("http_proxy");
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        vars.retain(|(key, _)| {
+            key.to_str()
+                .is_some_and(|name| seen.insert(canonical(name)))
+        });
+        // CGI supplies HTTP_* from request headers, including the Proxy header.
+        if seen.contains("REQUEST_METHOD") {
+            vars.retain(|(key, _)| {
+                key.to_str()
+                    .is_some_and(|name| !canonical(name).starts_with("HTTP_"))
+            });
         }
+        Self(vars)
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    pub(crate) fn get(&self, name: &str) -> Option<&OsString> {
+        self.0.iter().find(|(key, _)| key == name).map(|(_, v)| v)
+    }
+
+    #[cfg(any(test, all(unix, not(target_os = "macos"))))]
+    pub(crate) fn into_vars(self) -> Vec<(OsString, OsString)> {
+        self.0
+    }
+
+    fn proxy(&self, name: &str, ignore_case: bool) -> Option<&(OsString, OsString)> {
+        let find = |name: &str| {
+            self.0.iter().find(|(key, value)| {
+                key.to_str()
+                    .is_some_and(|k| k == name || ignore_case && k.eq_ignore_ascii_case(name))
+                    && value.to_str().is_none_or(|v| !v.trim().is_empty())
+            })
+        };
         find(name).or_else(|| find(&name.to_ascii_lowercase()))
-    };
+    }
+}
+
+fn environment(vars: &EnvironmentSnapshot, ignore_case: bool) -> Table {
+    let get = |name: &str| vars.proxy(name, ignore_case);
     let mut table = Table::default();
     for slot in SLOTS {
         if let Some((key, value)) = get(variable(slot)) {
@@ -690,6 +762,20 @@ mod tests {
         show(r.lookup(&Target::parse(url).unwrap()))
     }
     const BAD: &str = "invalid proxy environment variable HTTPS_PROXY";
+
+    #[test]
+    fn empty_first_copy_shadows_a_duplicate() {
+        let vars = [
+            ("HTTP_PROXY".into(), "".into()),
+            ("HTTP_PROXY".into(), "p".into()),
+        ];
+        assert!(environment(&vars, false).proxies.is_empty());
+    }
+
+    fn environment(vars: &[(OsString, OsString)], ignore_case: bool) -> Table {
+        let snapshot = EnvironmentSnapshot::new(vars.to_vec(), ignore_case);
+        super::environment(&snapshot, ignore_case)
+    }
 
     #[test]
     fn discovery_environment_precedence() {
@@ -1101,7 +1187,13 @@ mod tests {
             http: "nope://p".into(),
             ..Default::default()
         };
-        assert!(Resolver::explicit(&bad).is_err());
+        let error = Resolver::explicit(&bad).unwrap_err();
+        assert_eq!(error.field, "http");
+        let source = std::error::Error::source(&error).unwrap().to_string();
+        assert!(!error.to_string().contains(&source));
+        assert!(!error.to_string().contains("nope"));
+        assert_eq!(r.skipped_bypass_source(), Some("ProxyConfig.no_proxy"));
+        assert_eq!(none.skipped_bypass_source(), None);
     }
     #[test]
     fn unreadable_environment_slot_identifies_the_selected_variable() {
@@ -1185,6 +1277,7 @@ mod tests {
         // NO_PROXY covers the system's proxies too.
         let r = build(&[("NO_PROXY", "a.x,10.0.0.0/33")]);
         assert_eq!(r.skipped_bypass_entries(), ["10.0.0.0/33"]);
+        assert_eq!(r.skipped_bypass_source(), Some("NO_PROXY"));
         assert_eq!(show(r.lookup(&target)), "direct");
         // Any proxy variable makes the environment decide alone.
         let r = build(&[("HTTP_PROXY", "p:1")]);

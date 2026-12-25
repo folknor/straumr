@@ -489,7 +489,7 @@ fn test_trailer_count_and_size_are_limited() {
 
 #[test]
 fn test_client_interim_flood_is_budgeted() {
-    // T-31: interim responses are budgeted by count (`max_interim`, 16 by
+    // Interim responses are budgeted by count (`max_interim`, 16 by
     // default) and together by bytes (the header budget), so a server
     // cannot keep a client busy forever without ever answering.
     let one = b"HTTP/1.1 100 Continue\r\n\r\n";
@@ -623,7 +623,7 @@ fn test_chunk_sizes_cannot_overflow_the_running_total() {
 }
 
 // ---------------------------------------------------------------------------
-// 0.3 attack vectors: 0.CL, Expect, Host, h2c, offered protocols
+// Attack vectors: 0.CL, Expect, Host, h2c, offered protocols
 // ---------------------------------------------------------------------------
 
 /// Runs `input` whole and split at every byte; all runs must agree.
@@ -651,7 +651,7 @@ fn targets(events: &[Ev]) -> Vec<&str> {
         .collect()
 }
 
-/// T-14, 0.CL desync (E-91): a GET with `Content-Length` and a body. A hop
+/// 0.CL desync: a GET with `Content-Length` and a body. A hop
 /// that ignores the body on GET would read it as the next request; this
 /// crate honours `Content-Length` on every method, so the body stays body
 /// and the pipelined request after it is the second request.
@@ -667,7 +667,7 @@ fn test_get_with_content_length_body_then_pipelined_request_frames_both() {
     assert_eq!(*framing, BodyFraming::Length(5));
 }
 
-/// T-14, 0.CL: answering before the declared body was read closes the
+/// 0.CL: answering before the declared body was read closes the
 /// connection, so whatever the peer sends as "body" is never parsed as a
 /// request.
 #[test]
@@ -688,7 +688,7 @@ fn test_early_answer_with_unread_body_closes_before_smuggled_request() {
     assert!(matches!(conn.poll(), Ok(ServerEvent::Closed)));
 }
 
-/// T-15, Expect-based desync: obfuscated `Expect` values make hops disagree
+/// Expect-based desync: obfuscated `Expect` values make hops disagree
 /// on whether a body follows. Here `Expect` never changes framing: each
 /// request is framed by its `Content-Length`, the pipelined request after
 /// it is parsed as the second request, and `expects_continue()` is true
@@ -740,7 +740,7 @@ fn test_expect_variants_never_change_framing() {
     assert!(!req.expects_continue());
 }
 
-/// T-18, Host attacks (E-67 to E-72): an empty host before a port and a `%`
+/// Host attacks: an empty host before a port and a `%`
 /// not followed by two hex digits are refused; other RFC 3986 shapes are
 /// accepted. The same rules apply to authority-form and absolute-form
 /// targets and to an outgoing `host` field.
@@ -796,7 +796,7 @@ fn test_host_percent_escapes_and_empty_host_with_port() {
     }
 }
 
-/// T-20, h2c smuggling (E-141): `Upgrade: h2c` with `HTTP2-Settings` is
+/// H2c smuggling: `Upgrade: h2c` with `HTTP2-Settings` is
 /// never an upgrade offer; the request is served as plain HTTP/1.1 and the
 /// connection stays keep-alive.
 #[test]
@@ -826,7 +826,7 @@ fn test_h2c_upgrade_is_served_as_http11() {
     assert!(matches!(conn.poll(), Ok(ServerEvent::Request(_))));
 }
 
-/// T-20 (E-142): `h2c` beside another protocol: the request is an upgrade
+/// `h2c` beside another protocol: the request is an upgrade
 /// offer for the other protocol only.
 #[test]
 fn test_h2c_beside_websocket_offers_websocket_only() {
@@ -850,7 +850,7 @@ fn test_h2c_beside_websocket_offers_websocket_only() {
     assert!(conn.is_upgraded());
 }
 
-/// T-20: a client never asks for h2c.
+/// A client never asks for h2c.
 #[test]
 fn test_client_refuses_to_offer_h2c() {
     let mut conn = ClientConn::new();
@@ -867,7 +867,7 @@ fn test_client_refuses_to_offer_h2c() {
         .unwrap();
 }
 
-/// T-21, upgrade smuggling (E-143): a 101 must name a protocol the request
+/// Upgrade smuggling: a 101 must name a protocol the request
 /// offered (RFC 9110 section 7.8). A refused 101 writes nothing and leaves
 /// the connection in HTTP, able to send a normal response.
 #[test]
@@ -927,7 +927,7 @@ fn upgrade_request() -> Request {
     Request::get("/").header("host", "a").upgrade("websocket")
 }
 
-/// T-21, upgrade smuggling: a client that asked to upgrade and got a final
+/// Upgrade smuggling: a client that asked to upgrade and got a final
 /// answer other than 101 (a 426, or a plain 200) stays in HTTP. The answer
 /// is read as an ordinary response framed by its own `Content-Length`, at
 /// every split; the connection never reports `Upgraded`, and `progress()`
@@ -981,7 +981,7 @@ fn test_client_upgrade_answered_without_101_stays_http() {
     }
 }
 
-/// T-21: a 101 with no `Upgrade` field, or an empty one, names no protocol
+/// A 101 with no `Upgrade` field, or an empty one, names no protocol
 /// to switch to, so even in answer to a request that asked to upgrade it is
 /// refused with `UnexpectedUpgrade` and the connection is closed, never
 /// switched.
@@ -1011,7 +1011,7 @@ fn test_client_101_without_an_upgrade_protocol_is_unexpected_upgrade() {
     }
 }
 
-/// T-21: the server switches only once the upgrade request has been read
+/// The server switches only once the upgrade request has been read
 /// to its end. A 101 at the `Request` event, while the declared body is
 /// still unread, is refused with `InvalidState` and writes nothing (the
 /// unread body would otherwise reach the new protocol as its first bytes);
@@ -1054,7 +1054,7 @@ fn chunk_line_request(ext: usize) -> Vec<u8> {
     input
 }
 
-/// T-11 / T-27: one chunk-size line longer than the line budget
+/// One chunk-size line longer than the line budget
 /// (`Limits::max_start_line`, 8 KiB by default) is refused with
 /// `ChunkLineTooLong`, whole and split at every byte, before any chunk data
 /// is delivered.
@@ -1072,7 +1072,7 @@ fn test_chunk_line_over_the_line_budget_is_chunk_line_too_long() {
     assert_eq!(PeerError::ChunkLineTooLong.status(), 400);
 }
 
-/// T-11 / T-27: the chunk-line budget counts the whole line with its CRLF
+/// The chunk-line budget counts the whole line with its CRLF
 /// (`find_line` refuses a line whose LF ends past `max_start_line` bytes,
 /// and a partial line once it holds `max_start_line` bytes with no LF). A
 /// line of exactly the budget is accepted; one byte more is
@@ -1095,7 +1095,7 @@ fn test_chunk_line_of_exactly_the_budget_is_accepted_one_more_is_refused() {
     assert!(!over.iter().any(|e| matches!(e, Ev::Body(_))));
 }
 
-/// T-29, pipelining flood: a peer that pipelines 100,000 requests and never
+/// Pipelining flood: a peer that pipelines 100,000 requests and never
 /// reads a response gets exactly one request parsed. The rest waits in the
 /// bounded input buffer: `feed` takes at most `Limits::buffer_capacity()`
 /// bytes in all and then returns 0, and `poll` reports `AwaitingResponse`
@@ -1195,7 +1195,7 @@ fn test_from_error_uses_the_status_and_static_text_of_every_variant() {
     }
 }
 
-/// T-37: the answer to a refused request carries none of the refused
+/// The answer to a refused request carries none of the refused
 /// bytes, only the static text.
 #[test]
 fn test_error_answer_never_reflects_the_refused_bytes() {

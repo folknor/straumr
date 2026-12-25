@@ -19,10 +19,6 @@
 //!
 //! The logic is pure so it can be unit-tested natively with mock hosts; the
 //! module is compiled on the wasm target that uses it and under `test`.
-#![allow(
-    clippy::cast_possible_truncation,
-    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
-)]
 
 use super::Unwritten;
 
@@ -39,7 +35,7 @@ const MIN_CHUNK: usize = 2 * TAIL_WINDOW;
 /// Position-dependent pattern written before the host call.
 #[inline]
 fn sentinel(i: usize) -> u8 {
-    0xA5 ^ (i as u8)
+    0xA5 ^ i.to_le_bytes()[0]
 }
 
 /// Overwrites `chunk` with the sentinel pattern ahead of the host call.
@@ -154,7 +150,7 @@ mod tests {
             x ^= x >> 17;
             x ^= x << 5;
             self.state = x;
-            x as u8
+            x.to_le_bytes()[0]
         }
         /// Writes the first `n` bytes of `buf` (the rest is left as-is).
         fn write_prefix(&mut self, buf: &mut [u8], n: usize) {

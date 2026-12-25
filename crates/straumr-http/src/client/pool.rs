@@ -179,7 +179,7 @@ impl DialTicket<'_> {
         let (entry, reservation) =
             session::spawn(slot, transport, Arc::clone(cfg), home, Arc::clone(clock))?;
         let mut origins = pool.lock()?;
-        let origin = origins.get_mut(key).ok_or_else(Error::invariant)?;
+        let origin = origins.get_mut(key).ok_or_else(|| Error::invariant())?;
         let waiting = origin.waiting(&route);
         entry.join(Arc::clone(&origin.idle_room), Arc::clone(&waiting));
         origin.connections.push(Connection {
@@ -399,7 +399,7 @@ impl Pool {
         now: Instant,
         mut origins: MutexGuard<'_, Origins>,
     ) -> Result<Checkout<'a>> {
-        let origin = origins.get_mut(key).ok_or_else(Error::invariant)?;
+        let origin = origins.get_mut(key).ok_or_else(|| Error::invariant())?;
         let fell_back = origin.fell_back(&route);
         origin.prune();
         if let Some(reservation) = origin.reserve(&route, now) {

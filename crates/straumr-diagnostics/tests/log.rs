@@ -26,6 +26,13 @@ fn each_event_level_can_enable_diagnostics() {
     log::set_logger(&LOGGER).unwrap();
     for (level, event) in [
         (log::Level::Error, Event::ServerTaskPanicked),
+        (
+            log::Level::Error,
+            Event::HttpInvariant {
+                file: file!(),
+                line: line!(),
+            },
+        ),
         (log::Level::Warn, Event::HttpPingTimeout),
         (log::Level::Debug, Event::HttpGoAway),
     ] {

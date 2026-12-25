@@ -752,10 +752,7 @@ impl ClientConnection {
     /// * Anything else fails with `unexpected_message`.
     fn on_post_handshake(&mut self, msg_type: u8, body: &[u8]) -> Result<(), Error> {
         match msg_type {
-            hs_type::NEW_SESSION_TICKET => {
-                self.core.io.budget.control()?;
-                validate_new_session_ticket(body)
-            }
+            hs_type::NEW_SESSION_TICKET => validate_new_session_ticket(body),
             hs_type::KEY_UPDATE => self.core.receive_key_update(body),
             _ => Err(Error::UnexpectedMessage),
         }
@@ -881,17 +878,8 @@ impl ClientConnection {
         let chts = ks.client_handshake_traffic_secret(th.as_slice());
         let shts = ks.server_handshake_traffic_secret(th.as_slice());
 
-        if let Some(kl) = self.config.common.key_log.as_ref() {
-            kl.log(
-                "CLIENT_HANDSHAKE_TRAFFIC_SECRET",
-                &self.client_random,
-                chts.as_slice(),
-            );
-            kl.log(
-                "SERVER_HANDSHAKE_TRAFFIC_SECRET",
-                &self.client_random,
-                shts.as_slice(),
-            );
+        if let Some(key_logger) = self.config.common.key_log.as_ref() {
+            key_logger.log_handshake_secrets(&self.client_random, chts.as_slice(), shts.as_slice());
         }
 
         self.core
@@ -1236,18 +1224,13 @@ impl ClientConnection {
             (cats, sats, ems)
         };
         drop(hs);
-        if let Some(kl) = self.config.common.key_log.as_ref() {
-            kl.log(
-                "CLIENT_TRAFFIC_SECRET_0",
+        if let Some(key_logger) = self.config.common.key_log.as_ref() {
+            key_logger.log_application_secrets(
                 &self.client_random,
                 cats.as_slice(),
-            );
-            kl.log(
-                "SERVER_TRAFFIC_SECRET_0",
-                &self.client_random,
                 sats.as_slice(),
+                ems.as_slice(),
             );
-            kl.log("EXPORTER_SECRET", &self.client_random, ems.as_slice());
         }
         self.exporter_secret = Some(ems);
 
@@ -2713,8 +2696,22 @@ mod tests {
             client.handle_handshake_for_test(&ticket(0, 3600)),
             Err(Error::Decode)
         );
-        let flood = (0..=crate::tls::limits::MAX_QUIET_MESSAGES)
-            .find_map(|_| client.handle_handshake_for_test(&ticket(64, 3600)).err());
+        // They are counted where the record layer delivers them.
+        let mut record = Vec::new();
+        crate::tls::codec::write_record(
+            &mut record,
+            crate::tls::ContentType::Handshake,
+            crate::tls::ProtocolVersion::TLSv1_2,
+            &ticket(64, 3600),
+        )
+        .unwrap();
+        let most = crate::tls::limits::MAX_QUIET_MESSAGES;
+        for _ in 0..most {
+            client.read_tls(&record);
+            client.process_new_packets().unwrap();
+        }
+        client.read_tls(&record);
+        let flood = client.process_new_packets().err();
         assert_eq!(flood, Some(Error::PeerFlood));
     }
 }

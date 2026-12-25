@@ -23,15 +23,6 @@ use crate::zeroize::Zeroizing;
 use alloc::vec;
 use alloc::vec::Vec;
 
-/// Magnitude width of a strict-DER unsigned INTEGER body: the body minus the
-/// optional `0x00` sign octet (`[0x00]`, the canonical zero, has width 0).
-pub(super) fn der_magnitude_len(body: &[u8]) -> usize {
-    match body {
-        [0x00, rest @ ..] => rest.len(),
-        _ => body.len(),
-    }
-}
-
 /// A validated affine point for ECDSA verification or ECDH.
 #[derive(Clone, Debug)]
 pub struct BoxedEcPublicKey {
@@ -69,7 +60,7 @@ fn in_range(v: &BoxedUint, n: &BoxedUint) -> bool {
     // Public in every caller: a key-import verdict the caller sees as
     // `Ok`/`Err`, or an RFC 6979 / rejection-sampling decision whose only
     // observable is the (public) retry count.
-    (!v.ct_is_zero() & v.ct_lt(n)).declassify()
+    super::scalar_in_range(v.ct_is_zero(), v.ct_lt(n))
 }
 
 /// A uniformly random scalar in `[1, n-1]` via rejection sampling.
@@ -354,8 +345,10 @@ impl BoxedEcdsaSignature {
         seq.finish().map_err(|_| Error::Malformed)?;
         reader.finish().map_err(|_| Error::Malformed)?;
         // Bound allocation using the DER magnitude before decoding either integer.
-        if der_magnitude_len(r) > max_len || der_magnitude_len(s) > max_len {
-            return Err(Error::Malformed);
+        let (r, _) = crate::der::unsigned_magnitude(r);
+        let (s, _) = crate::der::unsigned_magnitude(s);
+        if r.len() > max_len || s.len() > max_len {
+            return Err(Error::Verification);
         }
         Self::from_components(
             curve,
@@ -1174,7 +1167,7 @@ x2dqVh/sT12MnE=\n\
         let der = encode_sequence(&[encode_integer(&[0x7f; 40]), encode_integer(&[1])].concat());
         assert_eq!(
             BoxedEcdsaSignature::from_der(&der, CurveId::P256),
-            Err(Error::Malformed)
+            Err(Error::Verification)
         );
         let sig = BoxedEcdsaSignature::from_der(&der, CurveId::P384).unwrap();
         assert_eq!(sig.r_bytes().len(), 48);
@@ -1525,7 +1518,7 @@ x2dqVh/sT12MnE=\n\
             for encoded in [der(&wide, &[1]), der(&[1], &wide)] {
                 assert_eq!(
                     BoxedEcdsaSignature::from_der(&encoded, curve),
-                    Err(Error::Malformed)
+                    Err(Error::Verification)
                 );
             }
         }

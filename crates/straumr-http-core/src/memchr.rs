@@ -7,8 +7,7 @@ pub(crate) fn find_byte(needle: u8, hay: &[u8]) -> Option<usize> {
         x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080
     };
     // Eight bytes per step. Sixteen (two words, one branch) measured about
-    // 12% slower on the head benchmarks: field lines are short (decision
-    // D-45).
+    // 12% slower on the head benchmarks: field lines are short.
     let mut base = 0usize;
     let (chunks, rest) = hay.as_chunks::<8>();
     for chunk in chunks {

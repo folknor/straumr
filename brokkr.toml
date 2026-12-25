@@ -189,7 +189,7 @@ message = "a build script's rustc-env recompiles the whole package graph when it
 # the registry cache to read licences from.
 [[script_check]]
 name = "deps"
-command = "python3 -I scripts/check_deps.py"
+command = "python3 -IB scripts/check_deps.py"
 expect = "deps ok"
 match = "last-line"
 stage = "pre-test"
@@ -270,10 +270,10 @@ message = "declare peer-facing bounds in crates/straumr-tls/src/tls/limits.rs"
 # one place; elsewhere name `MAX_PLAINTEXT_FRAGMENT` and its relatives.
 [[textlint]]
 name = "tls-record-size-owner"
-pattern = '\b1 << 14\b|\b0x4000\b'
+pattern = '\b1(?:_?[ui]\w+)? << 14\b|\b0x4000\b'
 require_live_paths = true
 paths = ["crates/straumr-tls/src/tls/**/*.rs", "crates/straumr-tls/src/stream.rs", "crates/straumr-tls/src/stream/**/*.rs"]
-exclude = ["crates/straumr-tls/src/tls/codec/record.rs", "crates/straumr-tls/src/tls/codec/extension.rs", "crates/straumr-tls/src/tls/pki/**/*.rs", "crates/straumr-tls/src/tls/crypto/**/*.rs"]
+exclude = ["crates/straumr-tls/src/tls/codec/record.rs"]
 message = "name the record-size constant from crates/straumr-tls/src/tls/codec/record.rs"
 
 # Wire codepoints are named once, in the codec's `u16_id!` tables; the engines
@@ -315,10 +315,10 @@ message = "wipe with crate::zeroize or cpu::wipe, and take a mask through crate:
 # Code unused on some targets says so per item with `expect(dead_code)`, so the
 # attribute fails the build the day the code becomes used or goes away.
 [[textlint]]
-name = "tls-no-allow-dead-code"
+name = "no-allow-dead-code"
 pattern = '\ballow\(\s*dead_code\b'
 require_live_paths = true
-paths = ["crates/straumr-tls/src/**/*.rs"]
+paths = ["crates/*/src/**/*.rs"]
 message = "use a per-item, cfg-scoped expect(dead_code, reason = ...)"
 
 [manifest]
@@ -519,21 +519,21 @@ when = "off"
 
 [[script_check]]
 name = "workspace"
-command = "python3 -I scripts/check_workspace.py"
+command = "python3 -IB scripts/check_workspace.py"
 expect = "workspace ok"
 match = "last-line"
 stage = "pre-test"
 
 [[script_check]]
 name = "tls-features"
-command = "python3 -I scripts/check_tls_features.py"
+command = "python3 -IB scripts/check_tls_features.py"
 expect = "tls features ok"
 match = "last-line"
 stage = "pre-test"
 
 [[script_check]]
 name = "package-files"
-command = "python3 -I scripts/check_package_files.py"
+command = "python3 -IB scripts/check_package_files.py"
 expect = "package files ok"
 
 # What crates.io would get, built from its own contents: reference/releasing.md. Too slow
@@ -621,6 +621,17 @@ exclude = ["crates/straumr-http-core/src/fields.rs"]
 region = "string"
 test_code = "skip"
 message = "use CONTINUE_EXPECTATION or is_continue of straumr_http_core::fields"
+
+# A request line and a field line are put together from parts in one place, so what is
+# between the parts cannot differ. A line that is constant is written out where it is sent.
+[[textlint]]
+name = "http1-line-owner"
+pattern = 'b"(?:: | HTTP/1\.1)'
+require_live_paths = true
+paths = ["crates/straumr-http-core/src/**/*.rs"]
+exclude = ["crates/straumr-http-core/src/wire.rs"]
+test_code = "skip"
+message = "use write_request_line, write_field or write_field_parts of crate::wire"
 
 # The values that HTTP/2 gives a connection before any SETTINGS. In these files
 # either number is nearly always one of them.

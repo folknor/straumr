@@ -140,10 +140,7 @@ impl<'a> Iterator for Headers<'a> {
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         let field = self.fields.next()?;
-        Some((
-            core::str::from_utf8(field.name.get(self.head)).unwrap_or(""),
-            field.value.get(self.head),
-        ))
+        Some((field.name.text(self.head), field.value.get(self.head)))
     }
 
     #[inline]

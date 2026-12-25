@@ -46,10 +46,30 @@ pub(crate) fn push_framing<O: Output + ?Sized>(out: &mut O, encoder: Encoder) {
     }
 }
 
-pub(crate) fn write_field<O: Output + ?Sized>(out: &mut O, name: &str, value: &[u8]) {
-    out.put(name.as_bytes());
+/// Components without CRLF for adapters that index the start line separately.
+pub(crate) fn request_line<'a>(method: &'a [u8], target: &'a [u8]) -> [&'a [u8]; 4] {
+    [method, b" ", target, b" HTTP/1.1"]
+}
+
+pub(crate) fn write_request_line<O: Output + ?Sized>(out: &mut O, method: &[u8], target: &[u8]) {
+    for part in request_line(method, target) {
+        out.put(part);
+    }
+    out.put(b"\r\n");
+}
+
+pub(crate) fn write_field<O: Output + ?Sized>(out: &mut O, name: impl AsRef<[u8]>, value: &[u8]) {
+    write_field_parts(out, name.as_ref(), |out| out.put(value));
+}
+
+pub(crate) fn write_field_parts<O: Output + ?Sized>(
+    out: &mut O,
+    name: &[u8],
+    write_value: impl FnOnce(&mut O),
+) {
+    out.put(name);
     out.put(b": ");
-    out.put(value);
+    write_value(out);
     out.put(b"\r\n");
 }
 

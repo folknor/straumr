@@ -25,6 +25,11 @@ impl ReceiveBudget {
         self.quiet += 1;
         Ok(())
     }
+    /// Takes the charge back for a message that we had asked for. We decide how many of
+    /// those there are, so they are no sign of a flood.
+    pub(super) fn solicited(&mut self) {
+        self.quiet = self.quiet.saturating_sub(1);
+    }
     pub(super) fn handshake_fragment(&mut self) {
         self.empty = 0;
     }

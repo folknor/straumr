@@ -51,23 +51,6 @@ the ureq agent that straumr-tls builds could default to `.proxy(None)` and take 
 proxy explicitly, or the README there carries the table. What would keep it true is a
 family test that feeds both with one environment.
 
-## EDGE-002 - The CGI rule is stated twice
-
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
-
-`environment` in `resolver.rs` (name equals `HTTP_PROXY`, `REQUEST_METHOD` present,
-case by platform) and `kde` in `system/posix.rs` (any name that starts with `HTTP_`,
-case-sensitive). They agree in effect today, since none of the other variables starts
-with `HTTP_`. A fourth variable such as `HTTP2_PROXY`, or CGI on another platform,
-would have to be added in both. The same pair also states "the first of two variables
-with one name counts" three times: `find`, `get` in `from_vars`, and the `.rev()`
-before the collect.
-
-Move: one `EnvironmentSnapshot` type (made once from `vars_os` or from
-`ResolverBuilder::environment`) with `get(name)`, `from_request_header(name)` and the
-empty rule. It would also be the place for BUG-032. Enforce: a text rule that
-`REQUEST_METHOD` and `"HTTP_` appear in that file only.
-
 ## EDGE-005 - Whether there is a PAC engine is written three times (kept in step)
 
 *From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
@@ -269,14 +252,6 @@ by a later route.
   quote the URL. That leaves "the script failed" for a script of a few hundred lines.
   Line and column are numbers, which rule 6 of the error model allows.
 
-## EDGE-017 - `Resolver::explicit` does not say which field
-
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
-
-Three strings are parsed with one `?`, and what arrives is `invalid proxy port`. The
-environment path has a variant for exactly this. Likewise `skipped_bypass_entries`
-gives strings without a source.
-
 ## EDGE-018 - PAC and WPAD failures shed their numbers
 
 *From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
@@ -379,18 +354,6 @@ in mode 4, and then for five names. On a machine where `XDG_CURRENT_DESKTOP` nam
 another desktop, `choose` never asks KDE, and that is known at construction. Move: keep
 none in that case. Better still, look the names up at the read in the environment that
 the application handed in, or keep only variables that parse as a proxy or list.
-
-## EDGE-025 - Taking a permit before a blocking read is written out seven times
-
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
-
-Some limits refuse at once (`KDE_READS`, `READERS`, `HOST_READS`, `FILE_READS`,
-`DNS_LOOKUPS`, `EVALUATIONS` and `READS` on macOS, `SCRIPT_WORKERS`), others wait (`LOOKUPS`, the resolver's
-places, turns). The reason is given once, at `aside`, and is right. But the pattern
-"check `end`, take a permit or fail with this enum's `ReaderCapacity`, move the permit
-into the closure, map `Unanswered`" is written out seven times, and `aside` can only ask
-its callers in prose to do it. Move: `aside(end, &'static Semaphore, work)` with
-`Unanswered::Capacity`, so that no caller can forget the bound. Enforce: that signature.
 
 ## EDGE-026 - The date functions of a script read the system's clock and time zone, past the ban on both
 

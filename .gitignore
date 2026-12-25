@@ -7,3 +7,5 @@ briefs
 .claude
 .maki
 .plans
+/data/scratch/
+__pycache__

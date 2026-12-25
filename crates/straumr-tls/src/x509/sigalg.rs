@@ -100,8 +100,7 @@ impl SignatureAlgorithmIdentifier {
     ///
     /// [`AnyPublicKey::from_spki_der`]: super::AnyPublicKey::from_spki_der
     pub fn from_der(der: &[u8]) -> Result<Self, Error> {
-        let mut r = Reader::new(der);
-        let mut algid = r.read_sequence()?;
+        let mut algid = Reader::only_sequence(der)?;
         let oid = parse_oid(algid.read_oid()?)?;
         let params = if oid.as_slice() == oid::ID_RSASSA_PSS {
             match PssRestriction::decode(&mut algid)? {
@@ -119,7 +118,6 @@ impl SignatureAlgorithmIdentifier {
         }
         // Everything an identifier may carry has been consumed by now.
         algid.finish()?;
-        r.finish()?;
         Ok(SignatureAlgorithmIdentifier { oid, params })
     }
 
@@ -168,9 +166,7 @@ pub(crate) fn uses_broken_hash(der: &[u8]) -> Result<bool, Error> {
     const OIW: [u64; 5] = [1, 3, 14, 3, 2];
     const DSA_WITH_SHA1: [u64; 6] = [1, 2, 840, 10040, 4, 3];
     const ECDSA_WITH_SHA1: [u64; 6] = [1, 2, 840, 10045, 4, 1];
-    let mut r = Reader::new(der);
-    let mut algid = r.read_sequence()?;
-    r.finish()?;
+    let mut algid = Reader::only_sequence(der)?;
     let oid = parse_oid(algid.read_oid()?)?;
     if oid == oid::ID_RSASSA_PSS {
         let mut params = algid.read_sequence()?;
@@ -213,9 +209,7 @@ fn pss_uses_broken_hash(params: &mut Reader<'_>) -> Result<bool, Error> {
     let (Some(message), Some(mask)) = (message, mask) else {
         return Ok(true);
     };
-    let mut r = Reader::new(mask);
-    let mut mask = r.read_sequence()?;
-    r.finish()?;
+    let mut mask = Reader::only_sequence(mask)?;
     // Another mask than MGF1 has no such digest.
     let mgf1 = parse_oid(mask.read_oid()?)? == oid::ID_MGF1;
     Ok(broken(message)? || (mgf1 && broken(mask.read_element()?)?))

@@ -54,7 +54,8 @@ system reads (`system(false)`), inject `SystemSettings` (`settings` or
 
 ## Environment variables and `NO_PROXY`
 
-Empty and whitespace-only values count as unset. On Unix, uppercase names are
+For duplicate names the first value wins, even when empty. Empty and
+whitespace-only values count as unset. On Unix, uppercase names are
 checked before lowercase (`HTTP_PROXY` before `http_proxy`, after discarding
 empty values). On Windows, environment variable names are case-insensitive.
 
@@ -88,7 +89,13 @@ target that selects it, even when `ALL_PROXY` is valid.
   `Resolver::explicit` has no implicit loopback exception.
 
 Unparseable bypass entries are skipped (those targets keep using the proxy) and
-can be inspected via `Resolver::skipped_bypass_entries()`.
+can be inspected via `Resolver::skipped_bypass_entries()`. When entries were
+skipped, `Resolver::skipped_bypass_source()` identifies `NO_PROXY` or
+`ProxyConfig.no_proxy`.
+
+`Resolver::explicit` returns a `ConfigError` for a malformed proxy endpoint.
+Its `field` names the first failing field in order (`http`, `https`, `all`).
+Its `source` preserves the parse error.
 
 ## Proxy URLs, schemes, and percent-encoding
 

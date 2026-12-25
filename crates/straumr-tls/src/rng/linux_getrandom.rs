@@ -34,18 +34,6 @@
 //! looping.
 
 #![allow(unsafe_code)]
-#![allow(
-    clippy::cast_possible_truncation,
-    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
-)]
-#![allow(
-    clippy::cast_possible_wrap,
-    reason = "two's-complement reinterpretation in constant-time and carry arithmetic"
-)]
-#![allow(
-    clippy::cast_sign_loss,
-    reason = "two's-complement reinterpretation in constant-time and carry arithmetic"
-)]
 
 const ENOSYS: i32 = 38;
 const EINTR: i32 = 4;
@@ -63,7 +51,7 @@ pub(super) enum Error {
     /// Any other error (EFAULT, EAGAIN with GRND_NONBLOCK - we don't pass
     /// that flag - etc.). Treated as fatal by the caller.
     Other(i32),
-    /// The syscall reported success but returned an impossible byte count:
+    /// The syscall returned an unrepresentable errno or an impossible count:
     /// 0 for a non-empty request, or more than was asked for. `getrandom(2)`
     /// never does either (it blocks, writes 1..=len bytes, or fails), so it
     /// is treated as a kernel-level failure rather than retried - retrying
@@ -101,7 +89,9 @@ fn fill_with(
         let remaining = buf.len() - filled;
         let ret = syscall(buf[filled..].as_mut_ptr(), remaining);
         if ret < 0 {
-            let errno = -ret as i32;
+            let Some(errno) = ret.checked_neg().and_then(|n| i32::try_from(n).ok()) else {
+                return Err(Error::BadCount);
+            };
             if errno == EINTR {
                 continue;
             }
@@ -115,10 +105,11 @@ fn fill_with(
         // (or a seccomp/ptrace shim standing in for it) is misbehaving;
         // fail closed instead of spinning on it forever. A count beyond the
         // request is equally impossible and equally untrustworthy.
-        if ret == 0 || ret as usize > remaining {
+        let count = ret.unsigned_abs();
+        if count == 0 || count > remaining {
             return Err(Error::BadCount);
         }
-        filled += ret as usize;
+        filled += count;
     }
     Ok(())
 }
@@ -233,7 +224,7 @@ core::cfg_select! {
         /// run `asm!` but can read `/dev/urandom` under
         /// `-Zmiri-disable-isolation`. The buffer is not touched.
         unsafe fn getrandom_syscall(_buf: *mut u8, _len: usize, _flags: u32) -> isize {
-            -(ENOSYS as isize)
+            -isize::try_from(ENOSYS).unwrap()
         }
     }
 }
@@ -290,9 +281,12 @@ mod tests {
         assert_eq!(r, Err(Error::BadCount));
         assert_eq!(calls, 1);
 
+        let r = fill_with(&mut buf, |_, _| isize::MIN);
+        assert_eq!(r, Err(Error::BadCount));
+
         // A count beyond the request is rejected the same way.
         let mut buf = [0u8; 32];
-        let r = fill_with(&mut buf, |_, len| len as isize + 1);
+        let r = fill_with(&mut buf, |_, len| isize::try_from(len).unwrap() + 1);
         assert_eq!(r, Err(Error::BadCount));
     }
 

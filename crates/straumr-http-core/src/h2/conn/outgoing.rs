@@ -174,11 +174,8 @@ impl<'a> Section<'a> {
             let field = lowered(field, &mut self.name);
             rule(&field).map_err(SendError::Field)?;
             if field.name == b"content-length" {
-                let n = crate::grammar::parse_decimal(field.value);
-                if length.is_some() || n.is_none() {
-                    return Err(SendError::Field(Malformed::ContentLength));
-                }
-                length = n;
+                crate::grammar::add_content_length(&mut length, field.value)
+                    .map_err(|_| SendError::Field(Malformed::ContentLength))?;
             }
         }
         Ok(length)

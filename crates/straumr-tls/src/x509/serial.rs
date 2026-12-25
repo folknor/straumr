@@ -12,10 +12,7 @@ impl SerialNumber {
     /// Constructs a serial from an unsigned big-endian magnitude.
     /// Leading zeros are ignored, and an empty magnitude represents zero.
     pub fn from_magnitude(bytes: &[u8]) -> Self {
-        let magnitude = bytes
-            .iter()
-            .position(|&byte| byte != 0)
-            .map_or(&[0][..], |start| &bytes[start..]);
+        let magnitude = crate::der::integer_magnitude(bytes);
         Self(magnitude.to_vec())
     }
 

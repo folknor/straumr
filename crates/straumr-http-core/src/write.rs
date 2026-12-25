@@ -1,4 +1,4 @@
-//! The allocation-free response writer (Tier 3): where serialized bytes go
+//! The allocation-free response writer: where serialized bytes go
 //! ([`Output`]), a borrowed description of a response head
 //! ([`ResponseHeadRef`]), and the [`ServerConn`] methods that write into any
 //! `Output`.
@@ -23,7 +23,7 @@ use crate::{
 /// Where serialized bytes go.
 ///
 /// `Vec<u8>` is the default; a driver can write straight into its own buffer
-/// instead (a zeroizing buffer that wipes on drop, a fixed slab in a passport,
+/// instead (a zeroizing buffer that wipes on drop, a pooled slab,
 /// a socket's send queue). [`put`](Self::put) cannot fail: an `Output` with a
 /// fixed capacity must grow, or mark itself poisoned and have its owner close
 /// the connection, because a half-written response cannot be recovered

@@ -104,15 +104,25 @@ impl<'a> Context<'a> {
                     Err(TryRecvError::Empty) => Wait::Expired,
                 });
             }
-            let slice = self.driver.config.disconnect_poll_interval.get();
-            let slice = slice.min(crate::time::MAX_WAIT);
-            let outcome = rx.recv_timeout(wait.min(left).min(slice));
+            let outcome = rx.recv_timeout(wait.min(left).min(self.wait_slice()));
             self.live()?;
             match outcome {
                 Ok(reply) => return Ok(Wait::Ready(reply)),
                 Err(RecvTimeoutError::Disconnected) => return Ok(Wait::Closed),
                 Err(RecvTimeoutError::Timeout) => {}
             }
+        }
+    }
+
+    pub(super) fn wait_slice(&self) -> std::time::Duration {
+        if self.monitor {
+            self.driver
+                .config
+                .disconnect_poll_interval
+                .get()
+                .min(crate::time::MAX_WAIT)
+        } else {
+            self.driver.io.read_slice()
         }
     }
 }

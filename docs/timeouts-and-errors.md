@@ -70,7 +70,7 @@ Every timeout below accepts `Duration::MAX` to disable it.
 | `TransportConfig::write_timeout` | 10 s | Whole final response on `blocking::Server` and `stub`; on `web` servers, the response head and again each block of `straumr_server::BLOCK` bytes (16 KiB). On HTTP/2, each such block that the connection sends, and each one of a reply for as long as only its own window holds it up (it is then reset with `CANCEL`). |
 | `TransportConfig::linger_timeout` | 1 s | Time to drain suspected unread client bytes during closing. `Duration::ZERO` disables discarding. On HTTP/2 also the time a client has to answer the `PING` that asks if it has read everything, see [below](#the-end-of-an-http2-connection). |
 | `TransportConfig::read_slice` | 100 ms | Interval between cancellation checks on interruptible blocking reads (capped at one day). |
-| `TransportConfig::tcp` (`keepalive`, `user_timeout_floor`) | `None` (blocking) / 60 s, 90 s (Tokio `web`) | OS TCP keepalive idle time and Linux `TCP_USER_TIMEOUT` floor. `None` or `Duration::MAX` keeps the OS default. |
+| `TransportConfig::tcp` (`keepalive`, `user_timeout_floor`) | `None` (blocking) / 60 s, 90 s (Tokio `web`) | OS TCP keepalive idle time and Linux/Android `TCP_USER_TIMEOUT` floor. `None` or `Duration::MAX` keeps the OS default. |
 | `HeadTimeouts::head` | 10 s (`ExchangeConfig::default`) / 30 s (`ExchangeConfig::streaming`, used by `web::Config`) | Time to receive a complete request head once the connection has its slot and any handshake is done. On HTTP/2, the time to the first request, and for each field block that comes in parts, until the server takes no more requests. A block that is late ends the connection, but not the requests that are open on it: see [below](#the-end-of-an-http2-connection). |
 | `HeadTimeouts::idle` | `None` / `Some(60 s)` (`streaming`) | Separate wait for the first byte between keep-alive requests. When `None`, `head` covers that wait too. On HTTP/2 it runs while the connection is [idle](#the-end-of-an-http2-connection) and no field block is on its way, and only a request starts it again: a `PING` does not. |
 | `Admission::admission_timeout` | 5 s | Time an accepted connection may wait in the queue for a slot (capped by `connection_timeout`). |
@@ -423,7 +423,10 @@ let _ = straumr_diagnostics::set_observer(|event| {
 
 `Event` values carry typed fields only (connection IDs, stages, counts, numeric
 protocol codes, `io::ErrorKind`) and no peer-provided text, credentials, URLs,
-paths, message bodies, or raw errors.
+paths, message bodies, or raw errors. The one exception is `HttpInvariant`, which
+names the place in straumr's source where the HTTP client broke an invariant of its
+own. That is a bug here. The error of the request, `LocalKind::Invariant`, has the
+place as its source, or what the protocol engine said.
 
 ### Server events (`straumr-server`)
 

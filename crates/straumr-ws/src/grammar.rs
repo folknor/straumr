@@ -104,8 +104,8 @@ fn reserved(name: &str) -> bool {
     straumr_http_core::fields::ReservedHeader::for_name(name).is_some()
         || name.eq_ignore_ascii_case("origin")
         || name
-            .get(..14)
-            .is_some_and(|p| p.eq_ignore_ascii_case("sec-websocket-"))
+            .get(..crate::fields::PREFIX.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(crate::fields::PREFIX))
 }
 
 /// Checks an extra header: a token name that is not reserved, and a field

@@ -1887,7 +1887,15 @@ fn driver_a_redirect_that_cannot_be_followed_is_the_response() {
         let reason = if location == "/%zz" {
             RedirectRefusal::InvalidLocation
         } else {
-            RedirectRefusal::Inadmissible
+            let invalid = match location {
+                "http://other.invalid/" => InvalidRequest::SchemePolicy,
+                "http://u:p@localhost/" => InvalidRequest::UrlCredentials,
+                _ => InvalidRequest::Scheme,
+            };
+            RedirectRefusal::Inadmissible {
+                kind: ErrorKind::Invalid,
+                invalid: Some(invalid),
+            }
         };
         assert_eq!(response.redirect_refused, Some(reason), "{location}");
         assert_eq!(response.text().unwrap(), "stay");

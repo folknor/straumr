@@ -20,60 +20,54 @@
 #[path = "public_suffix_list.rs"]
 mod list;
 
-/// Whether `name` (ASCII, any case, no trailing dot) is itself a public
-/// suffix under the PSL algorithm: an exception rule says it is not, an
-/// exact rule or a wildcard over its parent says it is, and any single
-/// label is one by the implicit `*` rule, known TLD or not.
-///
-/// Only the ICANN section is consulted: private-section names such as
-/// `github.io` are not public suffixes here. Without the `public-suffix`
-/// feature only the implicit rule is left and every multi-label name is
-/// reported as not a public suffix, so a caller that must not reach one
-/// (`co.uk`, `ca.us`) needs its own refusal when the feature is off.
-#[cfg(feature = "public-suffix")]
+use crate::ident::DnsName;
+
+/// The registry-controlled suffix of this DNS name under the ICANN rules.
+/// For example, both city.kawasaki.jp and its children have the suffix
+/// kawasaki.jp. Private rules are excluded. Without the public-suffix
+/// feature only the final label is known.
 #[must_use]
-pub fn is_public_suffix(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    let found = |table: &[&str], key: &str| table.binary_search(&key).is_ok();
-    if found(list::EXCEPTION, &name) {
-        return false;
+pub fn registry_suffix(name: &DnsName) -> &str {
+    let mut candidate = name.as_str();
+    #[cfg(feature = "public-suffix")]
+    let mut longest = None;
+    while let Some((_, parent)) = candidate.split_once('.') {
+        #[cfg(feature = "public-suffix")]
+        {
+            let found = |table: &[&str], key: &str| table.binary_search(&key).is_ok();
+            if found(list::EXCEPTION, candidate) {
+                return parent;
+            }
+            if longest.is_none() && (found(list::EXACT, candidate) || found(list::WILDCARD, parent))
+            {
+                longest = Some(candidate);
+            }
+        }
+        candidate = parent;
     }
-    if found(list::EXACT, &name) {
-        return true;
+    #[cfg(feature = "public-suffix")]
+    if let Some(suffix) = longest {
+        return suffix;
     }
-    match name.split_once('.') {
-        Some((_, parent)) => found(list::WILDCARD, parent),
-        None => true,
-    }
-}
-
-/// Whether an exception rule names `name` (ASCII, any case, no trailing dot).
-/// Its public suffix is then its parent (`kawasaki.jp` for
-/// `city.kawasaki.jp`), which [`is_public_suffix`] cannot tell when it is asked
-/// about the parent alone: only a wildcard below that is on the list.
-#[cfg(feature = "public-suffix")]
-pub(super) fn is_exception(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    list::EXCEPTION.binary_search(&name.as_str()).is_ok()
-}
-
-/// Without the list there are no exceptions to know of.
-#[cfg(not(feature = "public-suffix"))]
-pub(super) fn is_exception(_name: &str) -> bool {
-    false
-}
-
-/// Without the list, only the implicit `*` rule: a single label is a public
-/// suffix, any longer name is not. See the module docs for what this loses.
-#[cfg(not(feature = "public-suffix"))]
-#[must_use]
-pub fn is_public_suffix(name: &str) -> bool {
-    !name.contains('.')
+    candidate
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ident::ReferenceName;
+
+    fn dns(input: &str) -> DnsName {
+        let Some(ReferenceName::Dns(name)) = ReferenceName::parse(input) else {
+            panic!("invalid test name {input}");
+        };
+        name
+    }
+
+    fn is_public_suffix(input: &str) -> bool {
+        let name = dns(input);
+        registry_suffix(&name) == name.as_str()
+    }
 
     #[cfg(feature = "public-suffix")]
     #[test]
@@ -129,6 +123,8 @@ mod tests {
     #[cfg(feature = "public-suffix")]
     #[test]
     fn psl_algorithm() {
+        assert_eq!(registry_suffix(&dns("PC.City.Kawasaki.JP.")), "kawasaki.jp");
+        assert_eq!(registry_suffix(&dns("example.公司.cn")), "xn--55qx5d.cn");
         for suffix in [
             "com",
             "uk",

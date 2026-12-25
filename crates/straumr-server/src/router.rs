@@ -168,7 +168,6 @@ impl<T> Router<T> {
     }
 
     /// Match the request, or produce the 404 or 405 response.
-    #[allow(clippy::result_large_err)]
     pub fn resolve<'a>(&'a self, request: &RequestHead<'a>) -> Result<Matched<'a, T>, Response> {
         let mut allowed = MethodSet::default();
         let requested = request.method();

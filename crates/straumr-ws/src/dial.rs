@@ -538,8 +538,8 @@ impl fmt::Display for DialError {
             Self::Tls(_) => f.write_str("TLS with the server failed"),
             Self::TlsSetup(_) => f.write_str("no TLS session could be prepared"),
             Self::Connector(_) => f.write_str("the connector failed"),
-            Self::Refused(r) => write!(f, "the server answered {} instead of 101", r.status()),
-            Self::Response(_) => f.write_str("the server's answer breaks the rules"),
+            Self::Refused(r) => core::fmt::Display::fmt(r, f),
+            Self::Response(_) => f.write_str(crate::error::INVALID_ANSWER),
             Self::Io(_) => f.write_str("the stream broke during the upgrade"),
             Self::Timeout { stage, .. } => f.write_str(match stage {
                 Stage::Resolve => "timed out looking up the host",

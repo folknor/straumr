@@ -1,8 +1,7 @@
 //! The `Date` field: IMF-fixdate formatting and a per-second cache.
 //!
-//! The caller supplies the time as Unix seconds. The civil calendar comes
-//! from `parse-net`. The fixed layout and cache let both constructors stay
-//! `const`.
+//! The caller supplies the time as Unix seconds, and the civil calendar is
+//! computed here. The fixed layout and cache let both constructors stay `const`.
 
 use crate::grammar::{parse_decimal, trim_ows};
 use core::fmt;
@@ -40,7 +39,7 @@ impl RetryAfter {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HttpDate([u8; 29]);
 
-// ISO 8601 order, as parse-net's `weekday_from_days` counts (1 = Monday).
+// ISO 8601 order (1 = Monday).
 const WEEKDAYS: [&[u8; 3]; 7] = [b"Mon", b"Tue", b"Wed", b"Thu", b"Fri", b"Sat", b"Sun"];
 const MONTHS: [&[u8; 3]; 12] = [
     b"Jan", b"Feb", b"Mar", b"Apr", b"May", b"Jun", b"Jul", b"Aug", b"Sep", b"Oct", b"Nov", b"Dec",
@@ -248,7 +247,7 @@ impl HttpDate {
     #[must_use]
     pub fn as_str(&self) -> &str {
         // Built only from ASCII digits, names, and separators.
-        core::str::from_utf8(&self.0).unwrap_or("")
+        core::str::from_utf8(&self.0).expect("validated ASCII text")
     }
 }
 
@@ -524,8 +523,7 @@ mod tests {
         }
     }
 
-    /// The http-net 0.7 formatter, copied verbatim as the reference for the
-    /// section 7.9 equality test.
+    /// Reference formatter from http-net 0.7 for byte-for-byte comparisons.
     mod old {
         use super::super::{copy3, two_digits};
         use super::MAX_SECONDS;
@@ -576,7 +574,7 @@ mod tests {
 
     /// Every day from 1970 to 9999, at a second that moves through every
     /// hour, minute, and second value: the new formatter writes the bytes
-    /// the 0.7 one wrote.
+    /// the reference formatter wrote.
     #[test]
     fn test_formatter_matches_07_on_every_day_to_9999() {
         let last_day = MAX_SECONDS / 86_400;

@@ -954,6 +954,7 @@ pub(super) mod ifma {
         }
         let sum: [u64; 3] = core::array::from_fn(|l| isa._mm512_reduce_add_epi64(tot[l]) as u64);
         st.set_h44(sum);
+        cpu::wipe(&mut tot);
     }
 
     #[inline(always)]
@@ -1309,8 +1310,8 @@ mod simd {
         // r⁸⁻ᵏ, lane k of the second r⁴⁻ᵏ; then sum all eight lanes.
         let (mut rpa, mut spa) = multiplier(isa, [&r8, &r7, &r6, &r5]);
         let (mut rpb, mut spb) = multiplier(isa, [&r4, &r3, &r2, &r1]);
-        let ha = mul_carry(isa, &ha, &rpa, &spa);
-        let hb = mul_carry(isa, &hb, &rpb, &spb);
+        ha = mul_carry(isa, &ha, &rpa, &spa);
+        hb = mul_carry(isa, &hb, &rpb, &spb);
 
         let mut sum = [0u64; 5];
         for i in 0..5 {
@@ -1342,6 +1343,8 @@ mod simd {
         let h0 = h0 as u64 + c * 5;
         let carry = (h0 >> 26) as u32;
         st.set_h26([(h0 as u32) & 0x03ff_ffff, h1 + carry, h2, h3, h4]);
+        cpu::wipe(&mut ha);
+        cpu::wipe(&mut hb);
         sum.zeroize();
         h_in.zeroize();
 
@@ -1531,7 +1534,7 @@ mod tests {
 
     /// The AVX2 kernel makes three multipliers of the powers of `r` (r⁸ in
     /// every lane, r⁸ to r⁵, and r⁴ to r¹), each five limbs and four
-    /// wrap-around limbs, and must wipe them all.
+    /// wrap-around limbs, plus two five-limb accumulators. All are wiped.
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn avx2_kernel_wipes_its_powers() {
@@ -1543,7 +1546,7 @@ mod tests {
             super::simd::blocks(isa, &mut st, &[[0x55; 128]; 2]);
         });
         st.wipe();
-        assert_eq!(wiped, 3 * (5 + 4));
+        assert_eq!(wiped, 3 * (5 + 4) + 2 * 5);
     }
 
     /// Exercise both x86-64 state conversions even on CPUs without SIMD

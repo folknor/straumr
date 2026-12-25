@@ -9,6 +9,7 @@
 //! change it, so the check is the defense. The same-origin rule applies by
 //! default.
 
+use crate::fields;
 use crate::{
     AcceptKey, ConfigError, Connection, Keepalive, Limits, RequestRefusal, ServerHandshake,
     grammar::{Authority, Host, HostPort, Origin, Subprotocol, check_extra, trim_ows},
@@ -415,7 +416,10 @@ impl<'a> Decision<'a> {
     /// ```
     pub fn write_response(&self, out: &mut Vec<u8>) {
         // budget: max_head: fixed lines, the accept value, and one protocol from the request
-        out.extend_from_slice(b"HTTP/1.1 101 Switching Protocols\r\n");
+        straumr_http_core::status::write_status_line(
+            out,
+            straumr_http_core::status::SWITCHING_PROTOCOLS,
+        );
         for (name, value) in self.response_fields() {
             out.extend_from_slice(name.as_bytes());
             out.extend_from_slice(b": ");
@@ -453,12 +457,12 @@ impl<'s> Iterator for ResponseFields<'s> {
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             let item = match self.next {
-                0 => Some(("upgrade", &b"websocket"[..])),
-                1 => Some(("connection", &b"upgrade"[..])),
-                2 => Some(("sec-websocket-accept", self.accept)),
+                0 => Some((fields::UPGRADE, fields::WEBSOCKET.as_bytes())),
+                1 => Some((fields::CONNECTION, fields::UPGRADE.as_bytes())),
+                2 => Some((fields::ACCEPT_FIELD, self.accept)),
                 3 => self
                     .protocol
-                    .map(|p| ("sec-websocket-protocol", p.as_bytes())),
+                    .map(|p| (fields::PROTOCOL_FIELD, p.as_bytes())),
                 _ => return None,
             };
             self.next += 1;

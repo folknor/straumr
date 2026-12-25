@@ -268,7 +268,8 @@ fn a_server_goes_on_after_a_cancellation_in_plaintext() {
         server.feed(&client.pop().unwrap()).unwrap();
         (client, server)
     };
-    let most = usize::from(crate::tls::limits::MAX_QUIET_MESSAGES);
+    // The hello counts as well.
+    let most = usize::from(crate::tls::limits::MAX_QUIET_MESSAGES) - 1;
 
     let (mut client, mut server) = greeted();
     server.feed(&CANCELED).unwrap();

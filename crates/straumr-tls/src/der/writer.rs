@@ -25,7 +25,7 @@ fn encode_length(len: usize, out: &mut Vec<u8>) {
 
 /// Encodes a tag-length-value with the given `tag` wrapping `content`.
 pub fn encode_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(content.len() + 4);
+    let mut out = Vec::with_capacity(content.len() + MAX_HEADER);
     out.push(tag);
     encode_length(content.len(), &mut out);
     out.extend_from_slice(content);
@@ -45,16 +45,7 @@ pub fn encode_integer(unsigned_be: &[u8]) -> Vec<u8> {
 }
 
 pub(crate) fn encode_unsigned(tag: u8, unsigned_be: &[u8]) -> Vec<u8> {
-    if unsigned_be.is_empty() {
-        // Canonical zero encoding rather than panicking on `trimmed[0]`.
-        return encode_tlv(tag, &[0u8]);
-    }
-    // Strip leading zero bytes, keeping at least one byte.
-    let mut start = 0;
-    while start + 1 < unsigned_be.len() && unsigned_be[start] == 0 {
-        start += 1;
-    }
-    let trimmed = &unsigned_be[start..];
+    let trimmed = super::integer_magnitude(unsigned_be);
 
     let mut content = Vec::with_capacity(trimmed.len() + 1);
     if trimmed[0] & 0x80 != 0 {
@@ -134,12 +125,7 @@ impl crate::zeroize::Zeroizing<Vec<u8>> {
     /// bit, the empty slice encoded as zero), without the intermediate
     /// content buffer.
     pub(crate) fn der_integer(unsigned_be: &[u8]) -> Self {
-        let start = unsigned_be
-            .iter()
-            .position(|&b| b != 0)
-            .unwrap_or(unsigned_be.len().saturating_sub(1));
-        let trimmed = unsigned_be.get(start..).unwrap_or(&[]);
-        let trimmed: &[u8] = if trimmed.is_empty() { &[0] } else { trimmed };
+        let trimmed = super::integer_magnitude(unsigned_be);
         let pad = usize::from(trimmed[0] & 0x80 != 0);
         let len = trimmed.len() + pad;
         let mut out = Self::new(Vec::with_capacity(len + MAX_HEADER));

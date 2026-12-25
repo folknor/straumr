@@ -138,32 +138,17 @@ points others to the same detour. RSA and ECDSA are deterministic here (with the
 `sign_with(rng)`. Enforce: the signature. Otherwise this scope is clean: the clock is always passed in, and nothing reads the
 environment, the working directory or a file.
 
-## CRY-008 - The kernels do not agree on what they wipe
+## CRY-008 - Three kernels have no test that they wipe
 
 *From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
 
-- The IFMA kernel of Poly1305 wipes its accumulators and says that the AVX2 kernel
-  does likewise. The AVX2 one wipes the powers and leaves `ha` and `hb` (shadowed
-  before the fold). The IFMA `fold` leaves `tot` and `f`.
-- The narrow AES kernels (`aes/x86.rs`, `aes/arm.rs`) and the fused Arm kernel wipe
-  the last group's blocks, "raw keystream when the caller is a CTR mode". `ecb_group`,
-  `ctr_group` and `gcm_group` on the wide x86 path do not, with the note that the
-  array is meant to stay in registers. Both are arguable, one of them is the rule.
-- `encrypt_many` in `aes/x86.rs` wipes the groups and not `s` in its tail loop,
-  while the Arm twin copies the tail back into `b` so that it is covered.
-- The Keccak kernels and SHA-NI leave their state vectors unmentioned. SHA-256 and
-  SHA-512 explain why theirs are not covered.
+`cpu.rs` states beside `wipe` which arrays a kernel wipes. Two tests count wiped
+vectors (`bulk_kernel_wipes_its_powers`, `avx2_kernel_wipes_its_powers`). There is
+none for the IFMA kernel of Poly1305, for the round keys of AES, or for ChaCha20's
+state, so a wipe that is dropped there goes unnoticed.
 
-Two tests count wiped vectors (`bulk_kernel_wipes_its_powers`,
-`avx2_kernel_wipes_its_powers`). There is none for IFMA, for the round keys of AES,
-or for ChaCha20's state.
-
-Move: write the rule once, in `cpu.rs` beside `wipe`: which named arrays a kernel
-wipes, and that registers and spills are not covered. Then the comments at each
-kernel can go.
-
-Enforceable: partly. `count_wiped` in the level tests could demand a minimum for
-each kernel. A lint cannot see it.
+Move: `count_wiped` in the level tests demands a minimum for each of them. A lint
+cannot see it.
 
 ## CRY-009 - `Digest::zeroize` does nothing by default, and hashers have no `Drop`
 
@@ -235,18 +220,6 @@ use. `kernels()` as it is discloses nothing secret.
 
 Enforceable: not needed beyond the function being there.
 
-## CRY-016 - The check of implied features passes without checking
-
-*From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
-
-`implied_features_match_the_compiler` in `cpu.rs` returns early if no `rustc` can be
-started, with a line on stderr in a third format, which nextest hides. It compares
-the table that the soundness of every kernel entry rests on. The test is in no
-required list. Move: fail unless the run says that there is no compiler, or name it
-in `REQUIRED`.
-
-Enforceable: yes, with `ci_required_tests.py`.
-
 ## CRY-017 - Test generators are written out again in every file
 
 *From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
@@ -275,26 +248,6 @@ As a function in `bignum/boxed.rs`, `boxed_montgomery.rs`, `montgomery.rs`,
 `bignum/inverse.rs` has another generator of its own. `lib.rs` has a `test_util`
 for this, with the hex decoders in it. A textlint on the constant
 `9e37_?79b9_?7f4a_?7c15` with one owner would hold it.
-
-## CRY-019 - The reasons on `allow` attributes are copied and do not fit
-
-*From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
-
-"limb, lane and byte arithmetic: each truncation takes the low bits on purpose" and
-"two's-complement reinterpretation in constant-time and carry arithmetic" stand on
-nearly every file of the scope, also where nothing of the kind happens:
-`linux_getrandom.rs` (an errno and a byte count), `cbc.rs` (casts only in the
-tests), `host_fill.rs`, `hmac_drbg.rs` and `nist_kat.rs`. In
-`linux_getrandom.rs` the module scope covers the cast of a length returned by the
-kernel, the very kind for which `docs/lints.md` wants a sited `expect` with its
-proof. The two `allow(clippy::manual_rotate)` in `sha256.rs` and `sha512.rs`, and
-`allow(clippy::too_many_arguments)` in `fused_x86.rs`, have no `reason`.
-
-Move: remove the module `allow` where only a test casts, and use sited `expect`s in
-`rng/`.
-
-Enforceable: the missing reasons by clippy's `allow_attributes_without_reason`. The
-fit of a reason only by reading.
 
 ## CRY-020 - Small duplicates in the symmetric code
 
@@ -338,23 +291,6 @@ Move: one form, fallible, under the plain name. The module `cipher` is private, 
 this touches three callers.
 
 Enforceable: by there being no second form.
-
-## CRY-022 - Error types written for a public that the module does not have
-
-*From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
-
-`cipher` is private (`mod cipher;` in `lib.rs`). `InvalidLength`, `TagMismatch`,
-`AeadError` and `CounterOverflow` have `Display` and `core::error::Error`,
-`AeadError` is `#[non_exhaustive]`, and long `# Panics` and `# Errors` sections
-address outside callers. Every caller maps them away (`map_err(|_| ..)`, `.is_err()`),
-and `CounterOverflow` reaches only an `expect`. The texts can never be shown.
-`InvalidNonceLength` is a variant under `cfg(test)`.
-
-rustc does not call any of it dead because `pub` items and trait impls are exempt.
-Move: `pub(crate)`, no `Display`, one unit error for a tag that does not match.
-
-Enforceable: `unreachable_pub` would show the visibility. `docs/lints.md` lists it as
-not adopted. For this crate alone it may be worth it.
 
 ## CRY-024 - Fast paths of this crate are methods of a public trait
 
@@ -643,15 +579,6 @@ RSA-8192 key falls back to the portable ladder on a CPU that has IFMA:
 `CPU.md` does not. A `const` assertion relating `MAX_V` to `MAX_RSA_BITS`, or a
 sentence in `CPU.md`, would make the choice visible.
 
-## CRY-044 - The range check of a scalar is written twice
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-
-`in_range` is in `ec/boxed.rs` for `BoxedUint` and in `ec/ecdsa.rs` for `Uint`,
-since keys and signatures are heap integers and the arithmetic is on the stack
-(see CRY-072). `der_magnitude_len` in `ec/boxed.rs` is a second version of
-`der::unsigned_magnitude`, which `ec/parameters.rs` next to it uses.
-
 ## CRY-046 - Nothing says what the tunables of the public-key code are
 
 *From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
@@ -720,17 +647,6 @@ could require the event.
 prints the OpenSSL version with `eprintln!`, beside `cpu::report_kernel`, the owner
 for kernel lines. This is test output and only matters if the logs are read by a
 tool.
-
-## CRY-052 - Oversized and out-of-range signature numbers are told apart by accident
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-
-`BoxedEcdsaSignature::from_der` returns `Malformed` if `r` or `s` has more bytes
-than the order, and `Verification` if it is above the order but not longer. Both
-are well-formed DER for a number out of range. Through BUG-016 the peer gets two
-different alerts for one fault. The test
-`der_signature_components_must_be_nonzero_and_below_the_order` pins this. The
-bound on the allocation is right; only the error should be the same.
 
 ## CRY-053 - The unchecked constructors panic on an even modulus
 
@@ -819,35 +735,6 @@ file and the one caller is correct.
 `Vec<BoxedUint>` would do the same without splitting limbs into halves. The module
 doc presents "no `std::sync` lock" as a feature; the reason for it left with
 `no_std`. A poisoned mutex can count as busy.
-
-## CRY-063 - Every RSA private key allocates its blinding cache when it is made
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-
-Nothing found that a peer can grow. Sizes are checked before numbers are built (RSA
-and EC parsers), ML-DSA and ML-KEM inputs have exact lengths, and the searches of
-key generation are bounded, except the one in CRY-058.
-
-One fixed cost is larger than it has to be. Every RSA private key allocates the
-whole blinding cache on construction, 34 values of the size of the modulus: 8.5 KiB
-for RSA-2048 and 34 KiB for RSA-8192. Keys without primes and multi-prime keys never
-use it, and neither does a key loaded only to read its public half. Allocate on
-first use.
-
-## CRY-064 - Nothing keeps a printing `Debug` off the secret key types
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-
-Nothing found. The integer types, both Montgomery contexts, `BoxedRsaPrivateKey`
-and `BoxedRsaCrt` have `Debug` impls that show widths, with tests.
-`BoxedEcdsaPrivateKey`, `BoxedEcdhPrivateKey`, `X25519PrivateKey`,
-`mldsa::PrivateKey` and the ML-KEM decapsulation keys have none. No error carries
-key material.
-
-What is missing is something that keeps it so: adding `#[derive(Debug)]` to
-`X25519PrivateKey` would compile and print the scalar. A compile-time assertion
-that these types do not implement `Debug`, or one redacting impl for all with a
-test, would close it. `AnyPrivateKey` has the redacting form already.
 
 ## CRY-065 - Modular exponentiation on fixed-width integers has no production caller
 
@@ -977,16 +864,6 @@ safe. This boundary is the reason for the second range check (CRY-044), and for 
 validation in the type. A larger change; I note it because three findings come from
 it.
 
-## CRY-073 - Two tests repeat what others hold
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-
-- `registry_has_modern_entries` checks `find_by_id(x).id() == x` for five values.
-  `registry_keys_are_unique_and_round_trip` does it for all.
-- The Solinas kernel (`mod solinas`, `ec/p256_field.rs`) and `invert_chain` are
-  former implementations kept as further oracles beside `MontModulus`. Three
-  independent answers for one product are more than the other fields have.
-
 ## CRY-074 - Files that look like production code hold only tests
 
 *From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
@@ -1019,30 +896,6 @@ fail inside `pkeyutl`. The minimum belongs into
 
 No production code in scope reads files, the environment, the clock or the core
 count. The CPU goes through `crate::cpu` tokens throughout.
-
-## CRY-077 - Nothing says that every vector file is used
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-
-`INCLUDE` in the converter, the files in `testdata/wycheproof/`, and the names in
-`src/wycheproof/*.rs` are three lists kept by hand. Reading them side by side, the
-public-key files are all used. But dropping a line from the array in
-`pss_verify`, or never adding one, leaves a file that no test opens and a green
-gate. A script check that each `*.txt` stem occurs in `src/wycheproof/` and in
-`INCLUDE` is a few lines. (The symmetric files belong to another hunter; the check
-would cover them.)
-
-## CRY-078 - An undecided case would pass either way
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-
-`run_with` lets an `acceptable` case pass either way unless the caller tightens it.
-RSA, ECDH and X25519 do. `ecdsa_file` and the ML-KEM suites use `check` or
-`check_at_every_level`, which do not. Their files have no `acceptable` case at the
-pinned commit, so nothing is loose today, and a refresh of the vectors could change
-that without a word. For ECDH, `ecdh_strict` returns `None` for flags it does not
-know. Requiring a strictness function from every caller, or failing on an
-`acceptable` case that nobody decided, settles it.
 
 ## CRY-079 - The big tables are checked; how to make them differs
 

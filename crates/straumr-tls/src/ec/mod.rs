@@ -58,3 +58,33 @@ impl core::error::Error for Error {
         }
     }
 }
+
+/// Evaluate both scalar bounds before revealing the import, retry or verification verdict.
+fn scalar_in_range(is_zero: crate::ct::Choice, below_order: crate::ct::Choice) -> bool {
+    (!is_zero & below_order).declassify()
+}
+
+#[cfg(test)]
+mod secret_debug {
+    use super::{BoxedEcdhPrivateKey, BoxedEcdsaPrivateKey, X25519PrivateKey};
+    use crate::mldsa::PrivateKey;
+    use crate::mlkem::{MlKem768DecapsKey, MlKem1024DecapsKey};
+
+    // A Debug implementation would give the compiler two possible markers.
+    trait Check<Marker> {
+        const OK: ();
+    }
+    impl<T> Check<()> for T {
+        const OK: () = ();
+    }
+    impl<T: core::fmt::Debug> Check<u8> for T {
+        const OK: () = ();
+    }
+
+    const _: () = <BoxedEcdsaPrivateKey as Check<_>>::OK;
+    const _: () = <BoxedEcdhPrivateKey as Check<_>>::OK;
+    const _: () = <X25519PrivateKey as Check<_>>::OK;
+    const _: () = <PrivateKey as Check<_>>::OK;
+    const _: () = <MlKem768DecapsKey as Check<_>>::OK;
+    const _: () = <MlKem1024DecapsKey as Check<_>>::OK;
+}

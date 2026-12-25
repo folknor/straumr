@@ -303,7 +303,7 @@ fn test_header_section_budget_edges_every_split() {
     let field = b"X: 0123456789\r\n"; // 15 bytes
     for n in [30usize, 31, 32, 33] {
         let limits = Limits::new().try_with_max_header_bytes(n).unwrap();
-        // Host line 9 bytes + field 15 + final 2 = 26 ... pad the field value
+        // Host line 9 bytes + field 15 + final 2 = 26: pad the field value
         let pad = n.saturating_sub(26);
         let mut input = b"GET / HTTP/1.1\r\nHost: a\r\nX: 0123456789".to_vec();
         input.extend(std::iter::repeat_n(b'z', pad));

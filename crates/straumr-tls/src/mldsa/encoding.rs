@@ -64,13 +64,6 @@ impl ParameterSet {
     }
 }
 
-fn sequence(bytes: &[u8]) -> Result<Reader<'_>, der::Error> {
-    let mut outer = Reader::new(bytes);
-    let seq = outer.read_sequence()?;
-    outer.finish()?;
-    Ok(seq)
-}
-
 impl PublicKey {
     /// Encodes an RFC 9881 SubjectPublicKeyInfo with absent parameters.
     pub fn to_spki_der(&self) -> Vec<u8> {
@@ -84,7 +77,7 @@ impl PublicKey {
     }
     /// Decodes a complete RFC 9881 SubjectPublicKeyInfo.
     pub fn from_spki_der(bytes: &[u8]) -> Result<Self, der::Error> {
-        let mut seq = sequence(bytes)?;
+        let mut seq = Reader::only_sequence(bytes)?;
         let set = ParameterSet::read(&mut seq)?;
         let key = seq.read_bit_string()?;
         seq.finish()?;
@@ -114,16 +107,13 @@ impl PrivateKey {
     /// an implicit, matching public key. See [Self::from_expanded_bytes].
     pub fn from_pkcs8_der(bytes: &[u8]) -> Result<Self, der::Error> {
         use der::Error::Malformed;
-        let mut seq = sequence(bytes)?;
+        let mut seq = Reader::only_sequence(bytes)?;
         let version = seq.read_unsigned_integer_bytes()?;
         let set = ParameterSet::read(&mut seq)?;
         let mut inner = Reader::new(seq.read_octet_string()?);
         let public = match version {
             [0] => None,
-            [1] => match seq.read_tlv(tag::context_primitive(1))? {
-                [0, pk @ ..] => Some(pk),
-                _ => return Err(Malformed),
-            },
+            [1] => Some(seq.read_implicit_bits(tag::context_primitive(1))?),
             _ => return Err(Malformed),
         };
         seq.finish()?;

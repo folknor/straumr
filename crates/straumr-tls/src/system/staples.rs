@@ -17,12 +17,13 @@ pub(super) fn revocation(
     peer: &PeerCertificates<'_>,
     path: &[Vec<u8>],
     time: &Time,
+    policy: &SignaturePolicy,
 ) -> Option<CertificateError> {
     let sent = peer.chain().as_slice();
     path.windows(2).find_map(|pair| {
         let entry = (0..sent.len()).filter(|&i| sent[i] == pair[0]).find(|&i| {
             peer.ocsp_response(i)
-                .is_some_and(|response| says_revoked(&pair[0], &pair[1], response, time))
+                .is_some_and(|response| says_revoked(&pair[0], &pair[1], response, time, policy))
         })?;
         Some(CertificateError::from(Fault {
             ocsp_position: Some(entry),
@@ -36,7 +37,13 @@ pub(super) fn position(sent: &[Vec<u8>], cert: &[u8]) -> Option<usize> {
     sent.iter().position(|der| der == cert)
 }
 
-fn says_revoked(cert: &[u8], issuer: &[u8], response: &[u8], time: &Time) -> bool {
+fn says_revoked(
+    cert: &[u8],
+    issuer: &[u8],
+    response: &[u8],
+    time: &Time,
+    policy: &SignaturePolicy,
+) -> bool {
     let (Ok(cert), Ok(issuer), Ok(response)) = (
         Certificate::from_der(cert.to_vec()),
         Certificate::from_der(issuer.to_vec()),
@@ -44,8 +51,7 @@ fn says_revoked(cert: &[u8], issuer: &[u8], response: &[u8], time: &Time) -> boo
     ) else {
         return false;
     };
-    let policy = SignaturePolicy::default();
-    let options = OcspCheckOptions::new(&policy, time);
+    let options = OcspCheckOptions::new(policy, time);
     matches!(
         response.check_for_cert_with_options(&cert, &issuer, &options),
         Ok(OcspCertStatus::Revoked { .. })

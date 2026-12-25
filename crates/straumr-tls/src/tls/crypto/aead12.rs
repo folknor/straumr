@@ -262,7 +262,7 @@ impl RecordCrypter12 {
             return Err(Error::TooManyRecords);
         }
         if header[1..3] != ProtocolVersion::TLSv1_2.as_u16().to_be_bytes() {
-            return Err(Error::UnsupportedVersion);
+            return Err(Error::IllegalParameter);
         }
         Ok(())
     }
@@ -323,7 +323,7 @@ impl RecordCrypter12 {
         let (ct_bytes, tag_bytes) = body.split_at(body.len() - AeadTag::LEN);
         let tag = AeadTag(tag_bytes.try_into().map_err(|_| Error::Decode)?);
         let plaintext_len = ct_bytes.len();
-        if plaintext_len > (1usize << 14) {
+        if plaintext_len > crate::tls::codec::MAX_PLAINTEXT_FRAGMENT {
             return Err(Error::RecordOverflow);
         }
         let aad = aad_for(u16::try_from(plaintext_len).map_err(|_| Error::RecordOverflow)?);
@@ -354,7 +354,7 @@ impl RecordCrypter12 {
             return Err(Error::Decode);
         }
         let plaintext_len = fragment.len() - explicit_len - AeadTag::LEN;
-        if plaintext_len > (1usize << 14) {
+        if plaintext_len > crate::tls::codec::MAX_PLAINTEXT_FRAGMENT {
             return Err(Error::RecordOverflow);
         }
         let aad = aad_for(u16::try_from(plaintext_len).map_err(|_| Error::RecordOverflow)?);
@@ -396,7 +396,7 @@ impl RecordCrypter12 {
         content_type: ContentType,
         payload: &[u8],
     ) -> Result<Vec<u8>, Error> {
-        if payload.len() > (1usize << 14) {
+        if payload.len() > crate::tls::codec::MAX_PLAINTEXT_FRAGMENT {
             return Err(Error::RecordOverflow);
         }
         self.check_write(content_type, payload)?;
@@ -421,7 +421,7 @@ impl RecordCrypter12 {
         payload: &[u8],
         out: &mut Vec<u8>,
     ) -> Result<(), Error> {
-        if payload.len() > (1usize << 14) {
+        if payload.len() > crate::tls::codec::MAX_PLAINTEXT_FRAGMENT {
             return Err(Error::RecordOverflow);
         }
         self.check_write(content_type, payload)?;
@@ -864,10 +864,7 @@ mod tests {
         reader.set_seq_for_test(seq);
         let mut wrong = header(ct, &data);
         wrong[2] = 1;
-        assert_eq!(
-            reader.decrypt(&wrong, &data),
-            Err(Error::UnsupportedVersion)
-        );
+        assert_eq!(reader.decrypt(&wrong, &data), Err(Error::IllegalParameter));
         assert_eq!(reader.decrypt(&header(ct, &data), &data).unwrap().1, b"x");
 
         for ty in [

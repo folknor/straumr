@@ -625,10 +625,8 @@ fn resolve(host: &str) -> JsResult<Vec<IpAddr>> {
             fell_short();
             JsError::from_opaque(JsValue::undefined())
         };
-        let slot = DNS_LOOKUPS.try_acquire().ok_or_else(unable)?;
         let name = host.to_string();
-        let answer = aside(&wait, move || {
-            let _slot = slot;
+        let answer = aside(&wait, &DNS_LOOKUPS, move |_slot| {
             (name.as_str(), 0)
                 .to_socket_addrs()
                 .map(|l| l.map(|a| a.ip()).collect())
@@ -637,6 +635,8 @@ fn resolve(host: &str) -> JsResult<Vec<IpAddr>> {
         let list: Vec<_> = match answer {
             Ok(Ok(list)) => list,
             Ok(Err(e)) if !lookup_broke(&e) => Vec::new(),
+            Err(Unanswered::Capacity) => return Err(unable()),
+            // Bound, so that the error counts as read where no other code reads it.
             Err(Unanswered::Start(_error)) => return Err(unable()),
             _ => {
                 fell_short();
@@ -1121,16 +1121,15 @@ fn read_file(
     budget: &Cutoff,
 ) -> std::result::Result<Vec<u8>, crate::PacFetchFailure> {
     use crate::PacFetchFailure::{Deadline, FileUnreadable, ReaderCapacity, TooLong};
-    let slot = FILE_READS.try_acquire().ok_or(ReaderCapacity)?;
     let end = budget.clone();
-    let read = aside(budget, move || {
-        let _slot = slot;
+    let read = aside(budget, &FILE_READS, move |_slot| {
         let file = std::fs::File::open(path).map_err(Unread::Failed)?;
         read_within(file, limits::SCRIPT_BYTES, &end)
     });
     match read {
         Ok(Ok(mut bytes)) => Ok(std::mem::take(&mut *bytes)),
         Ok(Err(Unread::TooLong)) => Err(TooLong),
+        Err(Unanswered::Capacity) => Err(ReaderCapacity),
         Ok(Err(Unread::Expired)) | Err(Unanswered::Expired) => Err(Deadline),
         Ok(Err(Unread::Failed(_))) | Err(Unanswered::Gone | Unanswered::Start(_)) => {
             Err(FileUnreadable)

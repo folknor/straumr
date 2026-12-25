@@ -9,6 +9,8 @@
 /// ever lowers that sum and never sizes a buffer.
 pub(crate) const HARD_CAP: usize = 16 * 1024 * 1024;
 
+pub(crate) const MAX_FIELDS: usize = 65_536;
+
 /// Bytes of buffer space, beyond the head budget, used to stream body data.
 const BODY_WINDOW: usize = 16 * 1024;
 
@@ -132,6 +134,19 @@ impl Default for Limits {
 }
 
 impl Limits {
+    /// Parser budgets for an HTTP/1 rendering of an HTTP/2 field list.
+    pub(crate) fn synthetic(list_bytes: usize) -> Self {
+        let bytes = list_bytes.saturating_add(64).min(HARD_CAP);
+        Self {
+            start_line: bytes,
+            header_bytes: bytes,
+            field_line: bytes,
+            // Each entry costs at least 32 bytes. Allow two generated fields.
+            headers: (list_bytes / 32 + 2).min(MAX_FIELDS),
+            ..Self::new().with_max_body(crate::BodyLimit(u64::MAX))
+        }
+    }
+
     /// The default budgets. Trailer bytes and fields follow the header budgets,
     /// the chunk line follows the start line, and cumulative chunk extensions
     /// and interim heads each follow the header byte budget until overridden.
@@ -608,10 +623,10 @@ impl LimitKind {
             Self::HeadBytes => (crate::H2_PREFACE.len(), 2 * HARD_CAP),
             Self::StartLine => (16, HARD_CAP),
             Self::HeaderBytes => (2, HARD_CAP),
-            Self::Headers => (0, 65_536),
+            Self::Headers => (0, MAX_FIELDS),
             Self::FieldLine => (4, HARD_CAP),
             Self::TrailerBytes => (2, HARD_CAP),
-            Self::TrailerFields => (0, 65_536),
+            Self::TrailerFields => (0, MAX_FIELDS),
             Self::ChunkLine => (3, HARD_CAP),
             Self::ChunkExtensionBytes => (0, HARD_CAP),
             Self::InterimBytes => (0, HARD_CAP),
@@ -637,6 +652,19 @@ const fn validate(limit: LimitKind, supplied: usize) -> Result<(), InvalidLimit>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn synthetic_limits_cover_empty_and_saturated_lists() {
+        let small = Limits::synthetic(0);
+        assert_eq!(small.max_start_line(), 64);
+        assert_eq!(small.max_headers(), 2);
+        let large = Limits::synthetic(usize::MAX);
+        assert_eq!(large.max_start_line(), HARD_CAP);
+        assert_eq!(large.max_header_bytes(), HARD_CAP);
+        assert_eq!(large.max_field_line(), HARD_CAP);
+        assert_eq!(large.max_headers(), MAX_FIELDS);
+        assert_eq!(large.max_body().0, u64::MAX);
+    }
 
     #[test]
     fn checked_builders_preserve_values_and_refuse_outside_the_range() {

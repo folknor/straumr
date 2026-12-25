@@ -24,7 +24,8 @@ use super::ConfigRng;
 /// A platform verifier with what the configuration adds to it.
 struct Platform {
     verifier: PlatformVerifier,
-    /// For classifying a refusal.
+    /// The signatures this configuration accepts. They judge the path that the system
+    /// accepted, and tell whether the leaf of a refused one signed itself.
     policy: crate::signature_registry::SignaturePolicy,
     #[cfg(feature = "system-trust")]
     issuers: super::super::IssuerPolicy,
@@ -44,7 +45,7 @@ impl Platform {
             #[cfg(feature = "system-trust")]
             PlatformVerifier::System(verifier) => {
                 let path = verifier.accepted_path(peer)?;
-                crate::system::judge(peer, &path, &self.issuers)
+                crate::system::judge(peer, &path, &self.issuers, &self.policy)
             }
         }
     }

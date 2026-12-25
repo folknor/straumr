@@ -22,32 +22,6 @@ square brackets is a question of the hunt's brief.
 
 ---
 
-## BUG-001 - A `KeyUpdate` split over two records is never counted as a flood
-
-*From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`ConnectionCore::receive_key_update` (`conn/record13.rs`) infers "there was other traffic" from the
-read sequence number: `if under_retired_key > 1 { consecutive = 0 }`. The number counts records and
-not messages. A peer that sends each five-byte `KeyUpdate` as two handshake records has a sequence
-number of 2 every time, so the run is reset to 0 every time and never passes
-`MAX_CONSECUTIVE_KEY_UPDATES`. With `update_not_requested` nothing else stops it:
-
-- `budget.control()` is charged only `if ku.request_update`;
-- `budget.handshake_fragment()` resets the count of empty records and charges nothing.
-
-Each such update costs two HKDF expansions and an AEAD key schedule, the cost the limit exists for.
-The drivers still end it at `MAX_QUIET_BYTES` (1 MiB, roughly twenty thousand updates at some 50
-wire bytes each). A caller of the sans-IO `Connection` has no such backstop, so there it has no end.
-No test in `conn/tests/key_update.rs` splits an update.
-
-Move: do not infer. Count a run of `KeyUpdate`s and clear it where a nonempty application record is
-accounted, in the same place where `ReceiveBudget::account` clears `quiet`. Then one type owns
-"has the peer sent anything useful", instead of `ReceiveBudget` and `TrafficSecrets::consecutive`
-each having its own idea of it. If tickets are to keep resetting the run, they are at least bounded
-by `quiet`.
-
-Enforceable: by a test that sends `MAX_CONSECUTIVE_KEY_UPDATES + 1` split updates of each kind.
-
 ## BUG-003 - The same bad key share gets different answers, because the check is written twice
 
 *From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
@@ -108,30 +82,6 @@ the certificate; there it can only be documented, or the same table applied by f
 Enforce: yes, by a test. Take `webpki-roots` as a dev-dependency, match its anchors to ours by
 subject and key, and require equal constraints. A new imposed constraint upstream then fails
 the gate.
-
-## BUG-005 - The WPAD search reaches a registry, because "is this a public suffix" cannot answer the question
-
-*From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
-
-`public_suffix::is_exception` explains that for `city.kawasaki.jp` the public suffix is
-`kawasaki.jp`, "which `is_public_suffix` cannot tell when it is asked about the parent alone".
-The matcher in `identity::dns_name_matches` therefore asks a third question,
-`is_exception(host)`, beside `is_public_suffix(suffix)` and `is_public_suffix(host)`.
-
-`crates/straumr-proxy/src/pac/wpad.rs` uses only the public `is_public_suffix`. Its comment
-says "the search never reaches a public suffix". Its test pins
-`domains("pc.city.kawasaki.jp") == ["city.kawasaki.jp", "kawasaki.jp"]`, so the machine asks
-`wpad.kawasaki.jp`. By the module's own account that is one step too far. The two users of one
-rule have diverged.
-
-The host name under a wildcard rule is normally held by the registry, so the practical risk
-is small. The API invites the mistake all the same.
-
-Repair: export the question callers have, for instance `registry_suffix(host) -> &str`
-(the longest matching rule, exceptions applied), and build both callers on it. Keep
-`is_public_suffix` private or drop it.
-
-Enforce: by the signature, once the partial question is not public.
 
 ## BUG-006 - `SystemTrust::from_sources` widens trust on Windows without a word
 
@@ -692,21 +642,6 @@ single item otherwise, and add `async `. Moving `Says` into the test module does
 the audit that it reached the last production item of every file, for instance by requiring that a
 `#[cfg(test)]` which ends the scan is followed by `mod tests`.
 
-## BUG-052 - The WebSocket close timeout is reported by the wrong half
-
-*From `ws`; paths relative to `crates/straumr-ws/`.*
-
-`Connection::tick` reports `WsCloseTimeout` in two cases: this end's Close was not answered, and the last bytes
-or the peer's EOF did not come in time. A driver never gets to the second. `Driver::silent` calls `watch` first,
-and that calls `Connection::expire_transport`, which reports nothing and leaves a connection that `tick` is done
-with. So with both drivers a final flush that runs into the deadline ends in `WsError::CloseTimeout` for the caller
-and in no event. Somebody who drives the engine alone gets an event even for a client whose server just did not
-close first, which the comment there calls no second error.
-
-Move: report in `expire_transport`, if output was abandoned, and nowhere in `tick`. Enforced by: a test with an
-observer that runs the same ending through the engine and both drivers. `straumr-family-tests` is the place, since the
-observer is one for the process.
-
 ## BUG-053 - Out of memory is a refusal in one WebSocket buffer and an abort in the others
 
 *From `ws`; paths relative to `crates/straumr-ws/`.*
@@ -828,13 +763,12 @@ Two checks of that peer (`debug_assert_eq!` on the response plan in `serve` and 
 the one on the shape of a report key in `Report::put`, are never compiled in: every bench
 builds with `profile = "release"`. Make them real checks.
 
-## BUG-066 - Out of memory in the zstd decoder is reported as a bug of the client
+## BUG-067 - The answer to our own key update can end a connection at the edge of the quiet budget
 
-*Met while reviewing the decoder's error mapping; paths relative to `crates/straumr-http/src/`.*
+*Read from the code, not run; paths relative to `crates/straumr-tls/src/tls/`.*
 
-`zstd_error` in `decode.rs` maps the errors of `mzstd` one by one. Its `AllocationFailed` falls into the
-wildcard arm and becomes an internal invariant error, "a bug here". The system had no memory to give, which is
-neither a bug nor a corrupt body. The comment on that arm does not mention the case.
+`conn/record13.rs` charges every completed handshake message to the quiet budget and refunds a `KeyUpdate` that
+answers a request of ours. The charge comes first. If exactly the permitted number of quiet messages went before
+it, the answer fails as `PeerFlood`, though `HANDSHAKE.md` and the changelog say that it never counts.
 
-Fix: a reason of its own, or the local kind that the crate uses for a system that has run out. Enforceable: by
-naming the variants of `mzstd` in the match, as far as its error type allows.
+Fix: recognise the answer before it is charged. Enforceable: a test with a full budget and then an answer.

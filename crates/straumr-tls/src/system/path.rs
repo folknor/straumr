@@ -3,8 +3,8 @@
 //! that all of it is tested on any host.
 use super::{PlatformError, staples};
 use crate::der::Reader;
-use crate::ec::CurveId;
 use crate::signature_registry::{SignaturePolicy, SignatureRefusal, Use, operation};
+use crate::tls::pki::is_p256;
 use crate::tls::{
     CertificateError, CertificateReason, Error, IssuerPolicy, PeerCertificates, VerifierError,
 };
@@ -18,6 +18,7 @@ pub(crate) fn judge(
     peer: &PeerCertificates<'_>,
     path: &[Vec<Vec<u8>>],
     issuers: &IssuerPolicy,
+    policy: &SignaturePolicy,
 ) -> Result<(), VerifierError> {
     if path.is_empty() || path.iter().any(Vec::is_empty) {
         return Err(PlatformError::failed(
@@ -28,75 +29,73 @@ pub(crate) fn judge(
     let time = peer.verification_time.ok_or(Error::NoVerificationTime)?;
     let revoked = path
         .iter()
-        .find_map(|chain| staples::revocation(peer, chain, time));
+        .find_map(|chain| staples::revocation(peer, chain, time, policy));
     revoked
-        .or_else(|| refused_algorithm(peer, path))
-        .or_else(|| refused_issuer(peer, path, issuers))
+        .or_else(|| refused_path(peer, path, issuers, policy))
         .map_or(Ok(()), |refusal| Err(refusal.into()))
 }
 
-/// The certificates of `path` that are authorities, each with the chain it is in.
-///
-/// Within a chain every certificate but the first issued the one before it. In the
-/// first chain that one is `leaf`, the server's own, and is not judged. A later chain says
-/// why the anchor of the one before it is trusted, by way of a certificate trust
-/// list. Windows does not document what its first certificate did for that, so it
-/// counts as an authority too.
-fn authorities<'a>(
-    leaf: &'a [u8],
-    path: &'a [Vec<Vec<u8>>],
-) -> impl Iterator<Item = (&'a [Vec<u8>], &'a [u8])> {
-    path.iter().enumerate().flat_map(move |(index, chain)| {
-        let own = index == 0 && chain.first().is_some_and(|first| first == leaf);
-        let above = chain.iter().skip(usize::from(own));
-        above.map(move |cert| (&chain[..], &cert[..]))
-    })
-}
-
-/// The refusal over an algorithm or a key that no path may have, whoever is its
-/// anchor and whatever the rule for P-256 says.
-///
-/// The system checked the signatures. Which algorithms it did that with is judged
-/// here, by the policy for public servers. The key of the server is judged with its
-/// handshake signature.
-fn refused_algorithm(
+/// Keep the first refusal of each kind so a later bad key still takes
+/// precedence over a bad signature, and either over an issuer restriction.
+fn refused_path(
     peer: &PeerCertificates<'_>,
     path: &[Vec<Vec<u8>>],
+    issuers: &IssuerPolicy,
+    policy: &SignaturePolicy,
 ) -> Option<CertificateError> {
-    let policy = SignaturePolicy::modern();
-    let unfit = authorities(peer.chain().leaf(), path)
-        .find(|(_, cert)| Parts::of(cert).and_then(|p| p.key(&policy)).is_none())
-        .map(|(_, cert)| about(peer, CertificateReason::DisallowedKey, cert));
-    unfit.or_else(|| {
-        let mut pairs = path.iter().flat_map(|chain| chain.windows(2));
-        pairs.find_map(|pair| {
-            let reason = refused_signature(&pair[0], &pair[1], &policy)?;
-            Some(about(peer, reason, &pair[0]))
-        })
-    })
+    let mut signature = None;
+    let mut issuer = None;
+    for (index, chain) in path.iter().enumerate() {
+        let anchor = chain.last()?;
+        let mut child = None;
+        for cert in chain {
+            let parts = Parts::of(cert);
+            // Only the peer's own leaf is exempt. A Windows trust list's
+            // first certificate counts as an authority too.
+            let own = index == 0 && child.is_none() && cert.as_slice() == peer.chain().leaf();
+            if !own {
+                let Some(key) = parts.as_ref().and_then(|p| p.key(policy)) else {
+                    return Some(about(peer, CertificateReason::DisallowedKey, cert));
+                };
+                if issuer.is_none()
+                    && is_p256(&key)
+                    && !issuers.permits_p256_below(&crate::hash::sha256(anchor))
+                {
+                    issuer = Some(about(peer, CertificateReason::P256Issuer, cert));
+                }
+                if signature.is_none()
+                    && let Some((der, algorithm)) = child
+                    && let Some(reason) = refused_signature(algorithm, &key, policy)
+                {
+                    signature = Some(about(peer, reason, der));
+                }
+            }
+            child = Some((cert.as_slice(), parts.and_then(|p| p.algorithm())));
+        }
+    }
+    signature.or(issuer)
 }
 
-/// Why the signature that `issuer` made on `cert` does not count. There is no
+/// Why a signature under this issuer key does not count. There is no
 /// signature check behind this, so one that such a key cannot make at all is
 /// refused here.
 fn refused_signature(
-    cert: &[u8],
-    issuer: &[u8],
+    algorithm: Option<SignatureAlgorithmIdentifier>,
+    key: &AnyPublicKey,
     policy: &SignaturePolicy,
 ) -> Option<CertificateReason> {
     let judged = || {
-        let key = Parts::of(issuer)?.key(policy)?;
-        let algorithm = Parts::of(cert)?.algorithm()?;
+        let algorithm = algorithm?;
         let entry = key.signature_algorithm(&algorithm)?;
-        if let AnyPublicKey::RsaPss(_, restriction) = &key
+        if let AnyPublicKey::RsaPss(_, restriction) = key
             && !algorithm
                 .pss_params()
                 .is_some_and(|params| restriction.permits_params(params))
         {
             return None;
         }
-        let operation = operation(Use::Chain, entry.id(), &key)?;
-        Some(policy.check(Use::Chain, operation, &key))
+        let operation = operation(Use::Chain, entry.id(), key)?;
+        Some(policy.check(Use::Chain, operation, key))
     };
     match judged() {
         Some(Ok(())) => None,
@@ -104,26 +103,6 @@ fn refused_signature(
         Some(Err(_)) => Some(CertificateReason::DisallowedAlgorithm),
         None => Some(CertificateReason::UnsupportedAlgorithm),
     }
-}
-
-/// The refusal over an issuer with a P-256 key. Each chain is judged below its own
-/// anchor: what vouches for a private authority is not that authority.
-fn refused_issuer(
-    peer: &PeerCertificates<'_>,
-    path: &[Vec<Vec<u8>>],
-    issuers: &IssuerPolicy,
-) -> Option<CertificateError> {
-    let policy = SignaturePolicy::modern();
-    authorities(peer.chain().leaf(), path)
-        .find(|(chain, cert)| {
-            let p256 = matches!(
-                Parts::of(cert).and_then(|p| p.key(&policy)),
-                Some(AnyPublicKey::Ecdsa(key)) if key.curve() == CurveId::P256
-            );
-            let anchor = chain.last().map(|der| crate::hash::sha256(der));
-            p256 && !anchor.is_some_and(|sha256| issuers.permits_p256_below(&sha256))
-        })
-        .map(|(_, cert)| about(peer, CertificateReason::P256Issuer, cert))
 }
 
 fn about(peer: &PeerCertificates<'_>, reason: CertificateReason, cert: &[u8]) -> CertificateError {
@@ -219,7 +198,10 @@ mod tests {
             CertSigner::RsaPss(&rsa, HashId::Sha384),
         ]
         .map(|signer| cert(&signer));
-        let judged = |child: &[u8], issuer: &[u8]| refused_signature(child, issuer, &policy);
+        let judged = |child: &[u8], issuer: &[u8]| {
+            let key = Parts::of(issuer).unwrap().key(&policy).unwrap();
+            refused_signature(Parts::of(child).and_then(|p| p.algorithm()), &key, &policy)
+        };
         for child in &certs {
             assert_eq!(judged(child, child), None);
         }

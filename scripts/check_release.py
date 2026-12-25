@@ -23,17 +23,14 @@ import tomllib
 
 # Brokkr runs Python isolated. Import only from this script directory.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from check_package_files import GENERATED, ROOT, cargo, check_files, published, run, workspace
+from check_package_files import GENERATED, check_files
+from workspace import DEPENDENCY_TABLES, ROOT, cargo, published, read, run, workspace
 
 TARGET = ROOT / "target" / "release-check"
 MAX_UPLOAD = 10 * 1024 * 1024
-CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
-DEPENDENCY_TABLES = ("dependencies", "dev-dependencies", "build-dependencies")
-
-
-def read(path):
-    with path.open("rb") as file:
-        return tomllib.load(file)
+# Release verification requires exactly one registry.
+[registry] = read(ROOT / "deny.toml")["sources"]["allow-registry"]
+CRATES_IO = "registry+" + registry
 
 
 def resolution(lock):

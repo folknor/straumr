@@ -77,7 +77,7 @@ impl<'a> RequestHead<'a> {
     /// ```
     #[must_use]
     pub fn method_str(&self) -> &'a str {
-        core::str::from_utf8(self.info.method_span.get(self.head)).unwrap_or("")
+        self.info.method_span.text(self.head)
     }
 
     /// The request target exactly as received (origin form `/path?query`,
@@ -94,7 +94,7 @@ impl<'a> RequestHead<'a> {
     /// ```
     #[must_use]
     pub fn target(&self) -> &'a str {
-        core::str::from_utf8(self.info.target.get(self.head)).unwrap_or("")
+        self.info.target.text(self.head)
     }
 
     /// Which of the four RFC 9112 section 3.2 forms the target uses.
@@ -165,7 +165,7 @@ impl<'a> RequestHead<'a> {
 
     /// The path-and-query part of the target.
     fn origin(&self) -> &'a str {
-        core::str::from_utf8(self.info.origin.get(self.head)).unwrap_or("")
+        self.info.origin.text(self.head)
     }
 
     /// The protocol version.

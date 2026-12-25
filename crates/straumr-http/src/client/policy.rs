@@ -294,8 +294,17 @@ impl RedirectPolicy {
             never_index_target: sent.never_index_target || location.is_sensitive(),
         };
         let left_origin = self.left_origin || cross_origin;
-        let Ok(next) = RequestPolicy::admit(request, cfg, left_origin) else {
-            return RedirectStep::Refused(RedirectRefusal::Inadmissible);
+        let next = match RequestPolicy::admit(request, cfg, left_origin) {
+            Ok(next) => next,
+            Err(error) => {
+                let invalid = std::error::Error::source(&error)
+                    .and_then(|cause| cause.downcast_ref::<InvalidRequest>())
+                    .copied();
+                return RedirectStep::Refused(RedirectRefusal::Inadmissible {
+                    kind: error.kind(),
+                    invalid,
+                });
+            }
         };
         self.followed += 1;
         self.left_origin = left_origin;
@@ -832,8 +841,20 @@ mod tests {
             (&["/%zz"], InvalidLocation),
             (&["/a?%zz"], InvalidLocation),
             (&["http://localhost"], Downgrade),
-            (&["https://user@example.test/"], Inadmissible),
-            (&[&long], Inadmissible),
+            (
+                &["https://user@example.test/"],
+                Inadmissible {
+                    kind: ErrorKind::Invalid,
+                    invalid: Some(InvalidRequest::UrlCredentials),
+                },
+            ),
+            (
+                &[&long],
+                Inadmissible {
+                    kind: ErrorKind::Limit(LimitKind::UrlBytes),
+                    invalid: None,
+                },
+            ),
         ] {
             let step = step(&mut policy, get(), 302, locations);
             assert!(

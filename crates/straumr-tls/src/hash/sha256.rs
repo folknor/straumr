@@ -121,7 +121,10 @@ impl Compress<64> for Sha256Compression {
 // Intentionally NOT `x.rotate_right(n)`: that lowers to a non-inlined
 // `core::intrinsics::rotate_right` call in debug builds (the whole point here).
 #[inline(always)]
-#[allow(clippy::manual_rotate)]
+#[allow(
+    clippy::manual_rotate,
+    reason = "inline the shift pair in debug builds"
+)]
 const fn rotr(x: u32, n: u32) -> u32 {
     (x >> n) | (x << (32 - n))
 }

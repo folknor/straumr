@@ -48,10 +48,12 @@ mod verify;
 pub use crls::CrlStore;
 pub(crate) use error::Fault;
 pub use error::{CertificateReason, NameForm, OcspRefusal, PathLimit, StoreError};
-pub use identity::is_public_suffix;
+pub use identity::registry_suffix;
 #[cfg(test)]
 pub(crate) use identity::verify_hostname;
 pub use issuers::IssuerPolicy;
+#[cfg(feature = "system-trust")]
+pub(crate) use issuers::is_p256;
 #[allow(unused_imports)]
 pub(crate) const MAX_CERTIFICATE_ENTRIES: usize = VERIFY_LIMITS.certificates;
 #[allow(unused_imports)]

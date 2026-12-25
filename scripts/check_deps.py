@@ -24,7 +24,9 @@ import os
 import sys
 import tomllib
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# Brokkr runs Python isolated. Import only from this script directory.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from workspace import DEPENDENCY_TABLES, ROOT, report, workspace
 
 # `-sys` crates and `links` keys that bind an OS interface directly, in Rust,
 # with no C compiler and no C library: Linux syscalls, the Windows API
@@ -130,23 +132,11 @@ def wildcard_errors():
         manifest = tomllib.loads(path.read_text(encoding="utf-8"))
         tables = (manifest, manifest.get("workspace", {}), *manifest.get("target", {}).values())
         for table in tables:
-            for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+            for section in DEPENDENCY_TABLES:
                 for name, spec in table.get(section, {}).items():
                     version = spec if isinstance(spec, str) else spec.get("version")
                     if version and version.strip() == "*":
                         yield f"{path.relative_to(ROOT)}: wildcard version for {name}"
-
-
-def member_manifests():
-    out = {}
-    for path in project_files("Cargo.toml"):
-        with open(path, "rb") as f:
-            pkg = tomllib.load(f).get("package", {})
-        if "name" in pkg:
-            out[pkg["name"]] = pkg
-    with open(os.path.join(ROOT, "Cargo.toml"), "rb") as f:
-        ws = tomllib.load(f).get("workspace", {}).get("package", {})
-    return out, ws
 
 
 def main():
@@ -162,7 +152,7 @@ def main():
     allow = set(deny["licenses"]["allow"])
     exceptions = {e["crate"]: set(e["allow"]) for e in deny["licenses"].get("exceptions", [])}
     banned = {d["crate"]: d.get("reason", "") for d in deny["bans"].get("deny", [])}
-    members, ws_pkg = member_manifests()
+    members = workspace()
 
     errors = list(wildcard_errors()) if deny["bans"]["wildcards"] == "deny" else []
     duplicate_policy = deny["bans"]["multiple-versions"]
@@ -176,7 +166,7 @@ def main():
                 if duplicate_policy == "deny":
                     errors.append(message)
                 elif duplicate_policy == "warn":
-                    print(f"warning: {message}")
+                    print(f"warning: {message}", file=sys.stderr)
 
     for name, version, source in sorted(packages, key=lambda entry: (entry[0], entry[1], entry[2] or "")):
         label = f"{name} {version}"
@@ -203,8 +193,6 @@ def main():
             errors.append(f"{label}: links = {links!r}, a native library")
 
         licence = manifest.get("license")
-        if isinstance(licence, dict) and licence.get("workspace"):
-            licence = ws_pkg.get("license")
         if not isinstance(licence, str):
             errors.append(f"{label}: no SPDX licence expression")
             continue
@@ -221,12 +209,7 @@ def main():
         if not any(package[0] == name for package in packages):
             errors.append(f"deny.toml: licence exception for {name}, which is not in Cargo.lock")
 
-    if errors:
-        for e in errors:
-            print(e)
-        return 1
-    print("deps ok")
-    return 0
+    return report(errors, "deps ok")
 
 
 if __name__ == "__main__":

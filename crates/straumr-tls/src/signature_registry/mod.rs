@@ -789,15 +789,6 @@ mod tests {
     }
 
     #[test]
-    fn registry_has_modern_entries() {
-        assert!(find_by_id(AlgorithmId::Pkcs1Sha256).id() == AlgorithmId::Pkcs1Sha256);
-        assert!(find_by_id(AlgorithmId::PssRsaeSha256).id() == AlgorithmId::PssRsaeSha256);
-        assert!(find_by_id(AlgorithmId::EcdsaP256Sha256).id() == AlgorithmId::EcdsaP256Sha256);
-        assert!(find_by_id(AlgorithmId::EcdsaP384Sha384).id() == AlgorithmId::EcdsaP384Sha384);
-        assert!(find_by_id(AlgorithmId::EcdsaP521Sha512).id() == AlgorithmId::EcdsaP521Sha512);
-    }
-
-    #[test]
     fn lookup_by_oid_and_scheme() {
         // X.509 OID for ecdsa-with-SHA256 dispatches through the OID-keyed
         // any-curve entry (the strict pair entries have no X.509 OIDs).

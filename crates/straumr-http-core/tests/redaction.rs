@@ -1,6 +1,6 @@
 #![cfg(feature = "client")]
 
-//! T-35: secrets leaked through logs.
+//! Secrets leaked through logs.
 //!
 //! `Debug` of a message, and of whatever holds or processes one, shows
 //! structure: methods, field names, protocol metadata, lengths and counts. No

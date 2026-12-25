@@ -170,7 +170,7 @@ const ROWS: &[Row] = &[
         },
     },
     Row {
-        section: "RFC 9112 3.2 (0.3)",
+        section: "RFC 9112 3.2",
         statement: "Host is uri-host [\":\" port]; an empty host before a port (\":80\") is invalid",
         check: || {
             expect_error(
@@ -180,7 +180,7 @@ const ROWS: &[Row] = &[
         },
     },
     Row {
-        section: "RFC 9112 3.2 (0.3)",
+        section: "RFC 9112 3.2",
         statement: "a reg-name's pct-encoded triple is \"%\" HEXDIG HEXDIG; a bad escape in Host is invalid",
         check: || {
             expect_error(
@@ -255,7 +255,7 @@ const ROWS: &[Row] = &[
         },
     },
     Row {
-        section: "RFC 9112 4 (0.3)",
+        section: "RFC 9112 4",
         statement: "a status line without the SP after the code is accepted by the client (senders MUST send it; real servers omit it)",
         check: || {
             ensure(
@@ -759,7 +759,7 @@ const ROWS: &[Row] = &[
         },
     },
     Row {
-        section: "RFC 9110 7.8 (0.3)",
+        section: "RFC 9110 7.8",
         statement: "a server MUST NOT switch to a protocol that was not indicated by the client",
         check: || {
             let mut conn = ServerConn::new();
@@ -774,7 +774,7 @@ const ROWS: &[Row] = &[
         },
     },
     Row {
-        section: "RFC 9113 3.1 (0.3)",
+        section: "RFC 9113 3.1",
         statement: "the h2c upgrade token is deprecated: a request offering only h2c is served as HTTP/1.1",
         check: || {
             with_head(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQAoAAA\r\n\r\n", |r| ensure(!r.is_upgrade(), "h2c treated as an upgrade offer"))
@@ -823,7 +823,7 @@ const ROWS: &[Row] = &[
         },
     },
     Row {
-        section: "RFC 9110 15.2 (0.4)",
+        section: "RFC 9110 15.2",
         statement: "a server must not send a 1xx response to an HTTP/1.0 client",
         check: || {
             let mut conn = ServerConn::new();
@@ -844,7 +844,7 @@ const ROWS: &[Row] = &[
         },
     },
     Row {
-        section: "RFC 9110 15.2 (0.4)",
+        section: "RFC 9110 15.2",
         statement: "interim responses precede the final response, any number of them, and a client that did not ask for them skips them",
         check: || {
             let mut conn = ServerConn::new();
@@ -879,7 +879,7 @@ const ROWS: &[Row] = &[
         },
     },
     Row {
-        section: "RFC 9110 10.1.1 (0.4)",
+        section: "RFC 9110 10.1.1",
         statement: "a client that sends 100-continue waits for 100 or a final status before the body; a final status means the body is not sent",
         check: || {
             let mut conn = ClientConn::new();
@@ -904,7 +904,7 @@ const ROWS: &[Row] = &[
         },
     },
     Row {
-        section: "RFC 9110 10.1.1 (0.4)",
+        section: "RFC 9110 10.1.1",
         statement: "a server may answer an unknown expectation with 417; the expectation is reported, never acted on, and never changes framing",
         check: || {
             with_head(
@@ -921,7 +921,7 @@ const ROWS: &[Row] = &[
         },
     },
     Row {
-        section: "RFC 9110 6.5.1 (0.4)",
+        section: "RFC 9110 6.5.1",
         statement: "a sender must not generate trailer fields that frame, route, authenticate, modify, or describe the message",
         check: || {
             let mut conn = ServerConn::new();
@@ -953,7 +953,7 @@ const ROWS: &[Row] = &[
         },
     },
     Row {
-        section: "RFC 9110 6.5 (0.4)",
+        section: "RFC 9110 6.5",
         statement: "trailer fields may be discarded and never change how the message was framed",
         check: || {
             let input = b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\nContent-Length: 99\r\n\r\nGET /next HTTP/1.1\r\nHost: a\r\n\r\n";
@@ -965,7 +965,7 @@ const ROWS: &[Row] = &[
         },
     },
     Row {
-        section: "RFC 9110 7.6.1 (0.5)",
+        section: "RFC 9110 7.6.1",
         statement: "a proxy MUST remove the hop-by-hop fields, including every field the Connection field lists, before forwarding",
         check: || {
             let mut conn = ServerConn::new();
@@ -984,7 +984,7 @@ const ROWS: &[Row] = &[
         },
     },
     Row {
-        section: "RFC 9112 3.2.2 (0.10)",
+        section: "RFC 9112 3.2.2",
         statement: "a proxy that forwards an absolute-form request MUST generate a new Host from the target, not forward the received Host",
         check: || {
             let mut conn = ServerConn::new();
@@ -1004,7 +1004,7 @@ const ROWS: &[Row] = &[
         },
     },
     Row {
-        section: "RFC 9112 5.2 (0.5)",
+        section: "RFC 9112 5.2",
         statement: "a user agent that receives obs-fold in a response MUST replace each fold with one or more SP before interpreting the value (opt-in here; refused by default)",
         check: || {
             let folded = b"HTTP/1.1 200 OK\r\nX: a\r\n b\r\nContent-Length: 0\r\n\r\n";
@@ -1025,7 +1025,7 @@ const ROWS: &[Row] = &[
         },
     },
     Row {
-        section: "RFC 9113 3.4 (0.5)",
+        section: "RFC 9113 3.4",
         statement: "a connection that starts with the HTTP/2 preface is prior-knowledge HTTP/2, not an HTTP/1.1 request",
         check: || expect_error(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", PeerError::Http2Preface),
     },

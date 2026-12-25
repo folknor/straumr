@@ -123,26 +123,33 @@ pub(super) struct BlindingCache {
     uses_left: AtomicU32,
     /// `SLOTS` values of `limbs` limbs: `A = rᵉ`, `B = r⁻¹`, then the
     /// multiplier tables `Xₜ = x^(e·t)` and `Yₜ = x^(−t)`.
-    words: Vec<AtomicU32>,
+    words: std::sync::OnceLock<Vec<AtomicU32>>,
     limbs: usize,
 }
 
 impl BlindingCache {
     /// An empty cache for a modulus of `limbs` limbs.
     pub(super) fn new(limbs: usize) -> Self {
-        let mut words = Vec::with_capacity(SLOTS * limbs * 2);
-        words.resize_with(SLOTS * limbs * 2, || AtomicU32::new(0));
         BlindingCache {
             lock: AtomicBool::new(false),
             uses_left: AtomicU32::new(0),
-            words,
+            words: std::sync::OnceLock::new(),
             limbs,
         }
     }
 
+    fn words(&self) -> &[AtomicU32] {
+        self.words.get_or_init(|| {
+            let len = SLOTS * self.limbs * 2;
+            let mut words = Vec::with_capacity(len);
+            words.resize_with(len, || AtomicU32::new(0));
+            words
+        })
+    }
+
     fn load(&self, slot: usize) -> BoxedUint {
         let base = slot * self.limbs * 2;
-        let w = &self.words[base..base + self.limbs * 2];
+        let w = &self.words()[base..base + self.limbs * 2];
         let limbs = w
             .chunks_exact(2)
             .map(|p| {
@@ -154,7 +161,7 @@ impl BlindingCache {
 
     fn store(&self, slot: usize, v: &BoxedUint) {
         let base = slot * self.limbs * 2;
-        let w = &self.words[base..base + self.limbs * 2];
+        let w = &self.words()[base..base + self.limbs * 2];
         let src = v.as_limbs();
         for (j, p) in w.chunks_exact(2).enumerate() {
             let x = src.get(j).copied().unwrap_or(0);
@@ -170,7 +177,7 @@ impl BlindingCache {
         for i in 0..TABLE {
             let mask = crate::ct::limb_mask(i.ct_eq(&t));
             let base = first(i) * self.limbs * 2;
-            let w = &self.words[base..base + self.limbs * 2];
+            let w = &self.words()[base..base + self.limbs * 2];
             for (a, p) in acc.iter_mut().zip(w.chunks_exact(2)) {
                 let x = p[0].load(Ordering::Relaxed) as u64
                     | ((p[1].load(Ordering::Relaxed) as u64) << 32);
@@ -281,6 +288,10 @@ impl Drop for BlindingLock<'_> {
 // Used only by the `boxed` tests, which share their `der` gate.
 #[cfg(test)]
 impl BlindingCache {
+    pub(super) fn allocated(&self) -> bool {
+        self.words.get().is_some()
+    }
+
     /// Operations left before the next refresh (0: empty).
     pub(super) fn uses_left(&self) -> u32 {
         self.uses_left.load(Ordering::SeqCst)
@@ -289,7 +300,10 @@ impl BlindingCache {
 
 impl Drop for BlindingCache {
     fn drop(&mut self) {
-        for w in &mut self.words {
+        let Some(words) = self.words.get_mut() else {
+            return;
+        };
+        for w in words {
             crate::zeroize::Zeroize::zeroize(w.get_mut());
         }
     }

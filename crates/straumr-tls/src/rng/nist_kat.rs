@@ -5,10 +5,6 @@
 //!
 //! Test-only: it is a deterministic generator with no prediction
 //! resistance and must never back real key generation.
-#![allow(
-    clippy::cast_possible_truncation,
-    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
-)]
 
 use super::{CryptoRng, RngCore, RngError};
 use crate::cipher::{Aes256, AesKey};
@@ -88,7 +84,7 @@ mod tests {
     fn matches_pqcgenkat_seed_stream() {
         let mut entropy = [0u8; 48];
         for (i, b) in entropy.iter_mut().enumerate() {
-            *b = i as u8;
+            *b = i.to_le_bytes()[0];
         }
         let mut drbg = NistKatDrbg::new(&entropy);
         let mut seed0 = [0u8; 48];

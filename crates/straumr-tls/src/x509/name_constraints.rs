@@ -216,8 +216,7 @@ pub struct NameSubtrees {
 /// `permittedSubtrees [0] OPTIONAL` and `excludedSubtrees [1] OPTIONAL`).
 pub(super) fn parse_name_constraints(value: &[u8]) -> Result<NameConstraints, Error> {
     let mut out = NameConstraints::default();
-    let mut r = Reader::new(value);
-    let mut seq = r.read_sequence()?;
+    let mut seq = Reader::only_sequence(value)?;
     let mut any_subtrees = false;
     // permittedSubtrees [0] IMPLICIT GeneralSubtrees → constructed tag 0xA0.
     if seq.peek_tag() == Some(tag::context(0)) {
@@ -231,7 +230,6 @@ pub(super) fn parse_name_constraints(value: &[u8]) -> Result<NameConstraints, Er
         parse_subtrees(body, &mut out.excluded)?;
     }
     seq.finish()?;
-    r.finish()?;
     // RFC 5280 §4.2.1.10: "Conforming CAs MUST NOT issue certificates where
     // name constraints is an empty sequence. That is, either the
     // permittedSubtrees field or the excludedSubtrees MUST be present."

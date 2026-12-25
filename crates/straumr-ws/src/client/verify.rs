@@ -1,3 +1,4 @@
+use crate::fields;
 use crate::{
     ClientHandshake, HeadReader, Refusal, ResponseRejected,
     grammar::{self, Listed, Subprotocol, is_token},
@@ -57,9 +58,9 @@ impl ClientHandshake {
         // The accept value and selected protocol still match exactly.
         let headers = headers.into_iter().map(|(name, value)| {
             let list = status == straumr_http_core::status::SWITCHING_PROTOCOLS
-                && (name.eq_ignore_ascii_case("upgrade")
-                    || name.eq_ignore_ascii_case("connection")
-                    || name.eq_ignore_ascii_case("sec-websocket-extensions"));
+                && (name.eq_ignore_ascii_case(fields::UPGRADE)
+                    || name.eq_ignore_ascii_case(fields::CONNECTION)
+                    || name.eq_ignore_ascii_case(fields::EXTENSIONS_FIELD));
             (
                 name,
                 if list {
@@ -114,22 +115,22 @@ impl ClientHandshake {
         let mut selected: Option<&str> = None;
         let mut protocol_fields = 0usize;
         for (name, value) in headers {
-            if name.eq_ignore_ascii_case("upgrade") {
+            if name.eq_ignore_ascii_case(fields::UPGRADE) {
                 // RFC 6455 section 4.1 requires the response value to
                 // match "websocket" as a whole, including across lines.
-                if upgrade || !value.eq_ignore_ascii_case(b"websocket") {
+                if upgrade || !value.eq_ignore_ascii_case(fields::WEBSOCKET.as_bytes()) {
                     return Err(ResponseRejected::MissingUpgrade);
                 }
                 upgrade = true;
-            } else if name.eq_ignore_ascii_case("connection") {
-                connection.read(value, b"upgrade", is_token);
-            } else if name.eq_ignore_ascii_case("sec-websocket-accept") {
+            } else if name.eq_ignore_ascii_case(fields::CONNECTION) {
+                connection.read(value, fields::UPGRADE.as_bytes(), is_token);
+            } else if name.eq_ignore_ascii_case(fields::ACCEPT_FIELD) {
                 accepts += 1;
                 accept_ok = value == expected.as_bytes();
-            } else if name.eq_ignore_ascii_case("sec-websocket-extensions") {
+            } else if name.eq_ignore_ascii_case(fields::EXTENSIONS_FIELD) {
                 // None was offered, so the field itself is a violation.
                 return Err(ResponseRejected::UnexpectedExtension);
-            } else if name.eq_ignore_ascii_case("sec-websocket-protocol") {
+            } else if name.eq_ignore_ascii_case(fields::PROTOCOL_FIELD) {
                 protocol_fields += 1;
                 selected = self
                     .protocols

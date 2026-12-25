@@ -244,7 +244,7 @@ pub(crate) fn parse_alpn(body: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
     while !c.is_empty() {
         let p = c.vec_u8()?;
         if p.is_empty() {
-            return Err(Error::IllegalParameter);
+            return Err(Error::Decode);
         }
         out.push(p.to_vec());
     }
@@ -318,8 +318,15 @@ pub(crate) fn record_size_limit(limit: u16) -> RawExtension {
 
 /// The largest `record_size_limit` a TLS 1.3 endpoint may send: the 2^14
 /// plaintext ceiling plus the inner content-type byte (RFC 8449 §4).
-pub(crate) const RECORD_SIZE_LIMIT_MAX: u16 = (1 << 14) + 1;
-const _: () = assert!(RECORD_SIZE_LIMIT_MAX as usize == super::record::MAX_PLAINTEXT_FRAGMENT + 1);
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the assertion checks it at compile time"
+)]
+pub(crate) const RECORD_SIZE_LIMIT_MAX: u16 = {
+    let limit = super::record::MAX_PLAINTEXT_FRAGMENT + 1;
+    assert!(limit <= u16::MAX as usize);
+    limit as u16
+};
 
 /// Parses a `record_size_limit` extension body as received by a **client**.
 ///
@@ -365,26 +372,26 @@ pub(crate) fn status_request_ocsp() -> RawExtension {
     (ExtensionType::STATUS_REQUEST, body)
 }
 
-/// Parses an incoming ClientHello `status_request` body. Returns `Ok(())` if
+/// Parses an incoming ClientHello `status_request` body. Returns `Ok(true)` if
 /// the body advertises stapling support that we can honour (i.e.
 /// `status_type = ocsp`; nested lists may be empty or non-empty - we ignore
 /// their contents since we always staple the single leaf response we have).
-/// Returns `Err(Error::Decode)` on any structural malformation.
+/// Returns `Ok(false)` for an unknown status type and a decode error for
+/// a missing discriminator or malformed OCSP request.
 ///
 /// RFC 6066 §8 says the server MAY ignore the responder_id_list /
 /// request_extensions; we always do.
-pub(crate) fn parse_status_request(body: &[u8]) -> Result<(), Error> {
+pub(crate) fn parse_status_request(body: &[u8]) -> Result<bool, Error> {
     let mut c = ReadCursor::new(body);
-    let status_type = c.u8()?;
+    // RFC 6066 §8 selects the request layout by type. Only OCSP has
+    // a layout we can parse and a response we can staple.
+    if c.u8()? != OCSP {
+        return Ok(false);
+    }
     let _responder_id_list = c.vec_u16()?;
     let _request_extensions = c.vec_u16()?;
     c.expect_empty()?;
-    // status_type 1 = ocsp. Any other value (currently none are assigned)
-    // is unsupported.
-    if status_type != OCSP {
-        return Err(Error::Decode);
-    }
-    Ok(())
+    Ok(true)
 }
 
 /// The request for a stapled CRL in a ClientHello: empty.
@@ -718,6 +725,19 @@ pub(crate) fn client_pre_shared_key(offered: &[(&[u8], usize)]) -> RawExtension 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_status_request_selects_the_body_format() {
+        assert_eq!(parse_status_request(&[]), Err(Error::Decode));
+        assert_eq!(parse_status_request(&[OCSP, 0]), Err(Error::Decode));
+        assert_eq!(parse_status_request(&[OCSP, 0, 0, 0, 0]), Ok(true));
+        assert_eq!(parse_status_request(&[99, 1, 2]), Ok(false));
+    }
+
+    #[test]
+    fn empty_protocol_name_is_a_length_error() {
+        assert_eq!(parse_alpn(&[0, 1, 0]), Err(Error::Decode));
+    }
 
     /// An offer that is never looked up is still held to its form (RFC 8446
     /// §4.2.11). Binders fit hashes this crate has no suite for as well.

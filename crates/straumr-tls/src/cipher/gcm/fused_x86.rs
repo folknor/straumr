@@ -138,7 +138,10 @@ unsafe fn ctr_run<V: Lanes, S: Schedule>(
 /// encrypting, this group's when decrypting - so the AES units and the
 /// carry-less multiplier work at the same time.
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the stitched round needs both schedules, both data pointers and live counters"
+)]
 unsafe fn gcm_group<V: Lanes, S: Schedule>(
     isa: V::Cpu,
     k: &[V; 15],

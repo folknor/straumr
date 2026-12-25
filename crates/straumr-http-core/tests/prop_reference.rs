@@ -470,7 +470,7 @@ fn test_every_single_byte_mutation_agrees() {
 
 /// Chunk sizes at the top of the 16-digit range, whose sum with the body so
 /// far overflowed the reference's arithmetic (found by the `reference_diff`
-/// fuzz target in the 0.9.x pass; the crate already refused them). Both
+/// fuzz target; the crate already refused them). Both
 /// sides refuse them as over the body budget.
 #[test]
 fn test_huge_chunk_sizes_agree() {

@@ -556,11 +556,16 @@ pub fn ct_poison() -> Extension {
 /// Encodes a slice of [`Extension`]s as the `[3] EXPLICIT Extensions` field
 /// of a `TBSCertificate`.
 pub(crate) fn encode_extensions_field(exts: &[Extension]) -> Vec<u8> {
+    encode_context(3, &encode_extensions(exts))
+}
+
+/// Encodes Extensions before any enclosing explicit tag.
+pub(crate) fn encode_extensions(exts: &[Extension]) -> Vec<u8> {
     let mut body = Vec::new();
     for e in exts {
         body.extend_from_slice(&e.to_der());
     }
-    encode_context(3, &encode_sequence(&body))
+    encode_sequence(&body)
 }
 
 #[cfg(test)]

@@ -40,7 +40,7 @@ pub use name_constraints::{
     NameConstraints, NameSubtrees,
 };
 pub use ocsp::{
-    OcspCertStatus, OcspCheckOptions, OcspRequest, OcspRequestBuilder, OcspResponse,
+    OcspCertStatus, OcspCheckOptions, OcspHash, OcspRequest, OcspRequestBuilder, OcspResponse,
     OcspResponseBuilder, OcspResponseStatus, OcspSigner, OcspSingleResponse, PreparedOcsp,
     VerifiedStaple,
 };

@@ -10,21 +10,15 @@ use std::io;
 
 static HOST_READS: async_lock::Semaphore = async_lock::Semaphore::new(LOCAL_FILE_READERS);
 
-/// Whether the search must stop at `domain`. Anyone could register
-/// `wpad.co.uk` and serve every machine under it a PAC script, so the search
-/// never reaches a public suffix. With the `public-suffix` feature that is
-/// straumr-tls's ICANN Public Suffix List; without it no multi-label suffix
-/// is known, so only names of three labels or more are searched.
-fn stops_at(domain: &str) -> bool {
-    if cfg!(feature = "public-suffix") {
-        straumr_tls::tls::is_public_suffix(domain)
-    } else {
-        domain.split('.').count() < 3
-    }
-}
 /// Parent domains, nearest first, up to the first public suffix. In ASCII, as
 /// they are asked for and as the list has them. None if there cannot be a host
 /// `wpad` in them, which has to fit in a DNS name with them.
+///
+/// Anyone could register `wpad.co.uk` and serve every machine under it a PAC
+/// script, so the search never reaches a public suffix. With the `public-suffix`
+/// feature that is straumr-tls's ICANN Public Suffix List; without it no
+/// multi-label suffix is known, so only names of three labels or more are
+/// searched.
 fn domains(fqdn: &str) -> Vec<String> {
     let Some((_, domain)) = fqdn.trim_matches('.').split_once('.') else {
         return Vec::new();
@@ -35,15 +29,33 @@ fn domains(fqdn: &str) -> Vec<String> {
     if domain.split('.').any(str::is_empty) {
         return Vec::new();
     }
-    std::iter::successors(Some(domain.as_str()), |domain| {
+    let mut candidates = std::iter::successors(Some(domain.as_str()), |domain| {
         domain.split_once('.').map(|(_, parent)| parent)
     })
     .filter(|domain| {
         "wpad.".len() + domain.len() <= 253 && domain.split('.').all(|label| label.len() <= 63)
     })
-    .take_while(|domain| !stops_at(domain))
-    .map(String::from)
-    .collect()
+    .peekable();
+    // Skip overlong candidates before parsing, so a usable parent survives.
+    // Judge the name that would be asked for: the list may know a suffix only by
+    // the rules below it, and `kawasaki.jp` alone does not look like one.
+    let Some(&nearest) = candidates.peek() else {
+        return Vec::new();
+    };
+    let boundary = if cfg!(feature = "public-suffix") {
+        use straumr_tls::tls::{ReferenceName, registry_suffix};
+        let asked = format!("wpad.{nearest}");
+        let Some(ReferenceName::Dns(name)) = ReferenceName::parse(&asked) else {
+            return Vec::new();
+        };
+        registry_suffix(&name).len()
+    } else {
+        nearest.rsplit('.').take(2).map(str::len).sum::<usize>() + 1
+    };
+    candidates
+        .take_while(|domain| domain.len() > boundary)
+        .map(String::from)
+        .collect()
 }
 /// The URI scheme a text begins with.
 fn scheme(text: &str) -> Option<&str> {
@@ -149,15 +161,8 @@ fn opened<T>(file: io::Result<T>) -> Result<Option<T>, WpadFailure> {
 }
 /// The name of this host from its files, on a thread that may be left behind.
 fn host_name(end: &straumr_http::Cutoff) -> Result<Option<String>, WpadFailure> {
-    if end.expired() {
-        return Err(WpadFailure::DomainDeadline);
-    }
-    let slot = HOST_READS
-        .try_acquire()
-        .ok_or(WpadFailure::ReaderCapacity)?;
     let until = end.clone();
-    aside(end, move || {
-        let _slot = slot;
+    aside(end, &HOST_READS, move |_slot| {
         fqdn(|path| {
             if until.expired() {
                 return Err(WpadFailure::DomainDeadline);
@@ -174,6 +179,7 @@ fn host_name(end: &straumr_http::Cutoff) -> Result<Option<String>, WpadFailure> 
     })
     .unwrap_or_else(|why| {
         Err(match why {
+            Unanswered::Capacity => WpadFailure::ReaderCapacity,
             Unanswered::Expired => WpadFailure::DomainDeadline,
             Unanswered::Gone | Unanswered::Start(_) => WpadFailure::Domain,
         })
@@ -348,9 +354,10 @@ mod tests {
         // misses; `*.kawasaki.jp` is a wildcard rule, `city.kawasaki.jp`
         // its exception.
         assert_eq!(domains("pc.foo.k12.ca.us"), ["foo.k12.ca.us"]);
+        assert_eq!(domains("pc.city.kawasaki.jp"), ["city.kawasaki.jp"]);
         assert_eq!(
-            domains("pc.city.kawasaki.jp"),
-            ["city.kawasaki.jp", "kawasaki.jp"]
+            domains("pc.eng.city.kawasaki.jp"),
+            ["eng.city.kawasaki.jp", "city.kawasaki.jp"]
         );
         // The list has the suffix in ASCII.
         assert_eq!(
@@ -365,6 +372,8 @@ mod tests {
             "pc.k12.ca.us",
             "pc.ca.us",
             "pc.foo.kawasaki.jp",
+            "pc.kawasaki.jp",
+            "city.kawasaki.jp",
             "pc..example.com",
             "pc.\u{fffd}.example.com",
             "pc.example.com/extra",

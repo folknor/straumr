@@ -536,7 +536,6 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
     fn handle_handshake(&mut self, msg: &[u8]) -> Result<(), Error> {
         let mut c = ReadCursor::new(msg);
         let (msg_type, body) = read_handshake(&mut c)?;
-        self.rec.io.budget.control()?;
 
         // RFC 5246 §7.4.1.1: `HelloRequest` is server-emitted only. A client
         // that sends one to us is misbehaving - reject in every state.
@@ -632,13 +631,12 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
             self.rec.inbound_record_size_limit = self.config.common.record_size_limit;
         }
 
-        // RFC 6066 §8: detect OCSP-stapling opt-in. We accept the body
+        // RFC 6066 §8: detect OCSP-stapling opt-in. We check the body
         // shape unconditionally and remember the offer; the SH echo and the
         // `CertificateStatus` emission below are both gated on this flag and
         // on `config.common.stapled_ocsp_response` being set.
         if let Some(sr_body) = ext::find(&ch.extensions, ExtensionType::STATUS_REQUEST) {
-            ext::parse_status_request(sr_body)?;
-            self.peer_offered_ocsp_staple = true;
+            self.peer_offered_ocsp_staple = ext::parse_status_request(sr_body)?;
         }
 
         // RFC 5746 §3.6: echo `renegotiation_info` iff the peer signalled
@@ -1069,7 +1067,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
         // derived; scrub it so it does not linger in freed memory.
         drop(premaster);
         if let Some(kl) = self.config.common.key_log.as_ref() {
-            kl.log("CLIENT_RANDOM", &cr, master.bytes());
+            kl.log_master_secret(&cr, master.bytes());
         }
         // key_block (RFC 5246 §6.3), laid out per the suite's AEAD (RFC 5288
         // §3 / RFC 7905 §2) by `derive_pair`. Stash the crypters; we install

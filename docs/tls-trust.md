@@ -386,8 +386,9 @@ Platform behaviour differs from the built-in verifier in several ways:
 - **Post-verdict checks (Windows and macOS):** both receive all stapled OCSP
   responses. After the OS accepts a path, `straumr-tls` independently checks
   any stapled OCSP response along that path (refusing if it verifies as
-  `revoked`), holds the path's issuers and signatures to the public signature
-  policy (refusing SHA-1 or RSA below 2048 bits even if the OS accepted them),
+  `revoked`), holds the path's issuers and signatures to the
+  configuration's signature policy (whose rules for chains are always the public
+  ones here: SHA-1 or RSA below 2048 bits is refused even if the OS accepted it),
   and enforces `IssuerPolicy`. A post-verdict refusal is final even if another
   path might have worked.
 - **Disallowed combinations (`ConfigError::PlatformVerifierConflict`):** when

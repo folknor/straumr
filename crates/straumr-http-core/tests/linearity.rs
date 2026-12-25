@@ -1,6 +1,6 @@
 #![cfg(feature = "client")]
 
-//! The linearity guard (spec section 11.2): a head fed one byte at a time
+//! The linearity guard: a head fed one byte at a time
 //! costs time linear in its size. The scanner resumes where its search
 //! stopped and the buffer compacts only when full, so 8 times the bytes
 //! must cost about 8 times the time; a scanner that re-read the head on
@@ -113,7 +113,7 @@ fn test_byte_at_a_time_parses_what_whole_input_parses() {
 /// `forward_from` on a head whose fields and `Connection` options a client
 /// controls: eight times the fields and options cost little more than eight
 /// times the time (the options are sorted, and each field is one binary
-/// search among them). Before 0.10 each field re-read every option and every
+/// search among them). Previously each field re-read every option and every
 /// field, so the same growth cost 64 times.
 #[test]
 fn test_forward_from_does_not_multiply_fields_by_connection_options() {

@@ -841,7 +841,6 @@ impl Server {
 }
 
 /// Where a connection came from.
-#[cfg_attr(not(feature = "web"), allow(dead_code))]
 pub(crate) struct Origin {
     /// Index of the listener.
     pub source: usize,

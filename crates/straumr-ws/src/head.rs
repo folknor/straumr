@@ -241,6 +241,17 @@ impl Refusal {
     }
 }
 
+impl core::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "the server answered {} instead of {}",
+            self.status(),
+            straumr_http_core::status::SWITCHING_PROTOCOLS
+        )
+    }
+}
+
 /// Header names only: a value can be a cookie.
 impl core::fmt::Debug for Refusal {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {

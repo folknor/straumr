@@ -45,8 +45,8 @@ use super::{
     UnsupportedExtension, oid,
 };
 use crate::der::{
-    Reader, encode_bit_string, encode_context, encode_integer, encode_octet_string,
-    encode_sequence, oid_tlv, parse_oid, pem_decode, pem_encode, tag,
+    Reader, encode_bit_string, encode_context, encode_integer, encode_sequence, parse_oid,
+    pem_decode, pem_encode, tag,
 };
 
 const PEM_LABEL: &str = "X509 CRL";
@@ -359,12 +359,14 @@ impl PreparedCrl {
 }
 
 /// Encodes a `cRLReason` per-entry extension carrying an ENUMERATED.
-fn crl_reason_extension(reason: CrlReason) -> Vec<u8> {
+fn crl_reason_extension(reason: CrlReason) -> super::Extension {
     // ENUMERATED ::= a single-byte body for the reason code.
     let enumerated = crate::der::encode_enumerated(reason as u8);
-    let mut ext = oid_tlv(oid::CRL_REASON_CODE);
-    ext.extend_from_slice(&encode_octet_string(&enumerated));
-    encode_sequence(&ext)
+    super::Extension {
+        oid: oid::CRL_REASON_CODE.to_vec(),
+        critical: false,
+        value: enumerated,
+    }
 }
 
 /// Encodes one row of `revokedCertificates`.
@@ -379,18 +381,19 @@ fn encode_revoked(entry: &RevokedCertificate) -> Result<Vec<u8>, Error> {
     {
         // `crlEntryExtensions ::= Extensions ::= SEQUENCE OF Extension`.
         let ext = crl_reason_extension(reason.in_complete_crl()?);
-        body.extend_from_slice(&encode_sequence(&ext));
+        body.extend_from_slice(&super::extension::encode_extensions(&[ext]));
     }
     Ok(encode_sequence(&body))
 }
 
 /// Encodes the non-critical `cRLNumber` top-level extension carrying the
 /// unsigned big-endian `number` as a DER INTEGER.
-fn crl_number_extension(number: &[u8]) -> Vec<u8> {
-    let mut ext = oid_tlv(OID_CRL_NUMBER);
-    // `critical` defaults to FALSE and is omitted under DER.
-    ext.extend_from_slice(&encode_octet_string(&encode_integer(number)));
-    encode_sequence(&ext)
+fn crl_number_extension(number: &[u8]) -> super::Extension {
+    super::Extension {
+        oid: OID_CRL_NUMBER.to_vec(),
+        critical: false,
+        value: encode_integer(number),
+    }
 }
 
 /// Encodes a `TBSCertList`, with the inner `signature` algid set to `algid`
@@ -429,7 +432,7 @@ fn encode_tbs_cert_list(
     }
     // `crlExtensions [0] EXPLICIT Extensions OPTIONAL`.
     if let Some(number) = crl_number {
-        let exts = encode_sequence(&crl_number_extension(number));
+        let exts = super::extension::encode_extensions(&[crl_number_extension(number)]);
         body.extend_from_slice(&encode_context(0, &exts));
     }
     Ok(encode_sequence(&body))
@@ -455,9 +458,7 @@ impl CertificateRevocationList {
     /// of [`entries`](Self::entries), and a serial listed twice is refused.
     /// This fails closed, mirroring the certificate parser.
     pub fn from_der(der: Vec<u8>) -> Result<Self, CrlError> {
-        let mut r = Reader::new(&der);
-        r.read_sequence()?;
-        r.finish()?;
+        Reader::only_sequence(&der)?;
         let unindexed = CertificateRevocationList(Arc::new(Listed {
             der,
             serials: Vec::new(),
@@ -518,8 +519,7 @@ impl CertificateRevocationList {
     /// signature `AlgorithmIdentifier`.
     fn tbs_after_algid(&self) -> Result<Reader<'_>, Error> {
         let tbs = self.parts()?.tbs;
-        let mut outer = Reader::new(tbs);
-        let mut seq = outer.read_sequence()?;
+        let mut seq = Reader::only_sequence(tbs)?;
         // Optional INTEGER version; v2 = 1. RFC 5280 §5.1 defines only v1
         // (absent) and v2 (1) - anything else is malformed.
         if seq.peek_tag() == Some(tag::INTEGER) {
@@ -537,8 +537,7 @@ impl CertificateRevocationList {
     /// inside `TBSCertList`.
     pub(crate) fn inner_signature_algid_der(&self) -> Result<&[u8], Error> {
         let tbs = self.parts()?.tbs;
-        let mut outer = Reader::new(tbs);
-        let mut seq = outer.read_sequence()?;
+        let mut seq = Reader::only_sequence(tbs)?;
         if seq.peek_tag() == Some(tag::INTEGER) {
             let v = seq.read_integer_bytes()?;
             if v.len() != 1 || (v[0] != 0 && v[0] != 1) {
@@ -551,8 +550,7 @@ impl CertificateRevocationList {
     /// Returns the DER bytes of the outer `signatureAlgorithm`
     /// AlgorithmIdentifier (RFC 5280 §5.1.1.2).
     pub(crate) fn outer_signature_algid_der(&self) -> Result<&[u8], Error> {
-        let mut outer = Reader::new(&self.0.der);
-        let mut crl = outer.read_sequence()?;
+        let mut crl = Reader::only_sequence(&self.0.der)?;
         crl.read_element()?; // skip TBSCertList
         Ok(crl.read_element()?)
     }
@@ -694,9 +692,7 @@ impl CertificateRevocationList {
         }
         let wrapper = seq.read_tlv(tag::context(0))?;
         seq.finish()?;
-        let mut outer = Reader::new(wrapper);
-        let mut exts = outer.read_sequence()?;
-        outer.finish()?;
+        let mut exts = Reader::only_sequence(wrapper)?;
         // Extensions ::= SEQUENCE SIZE (1..MAX): a present-but-empty block is
         // malformed.
         if exts.is_empty() {
@@ -758,9 +754,7 @@ impl CertificateRevocationList {
             return Ok(None);
         }
         let wrapper = seq.read_tlv(tag::context(0))?;
-        let mut outer = Reader::new(wrapper);
-        let mut exts = outer.read_sequence()?;
-        outer.finish()?;
+        let mut exts = Reader::only_sequence(wrapper)?;
         // Structure and criticality were vetted by `validate_extensions` at
         // construction; only locate the value here.
         while !exts.is_empty() {
@@ -816,8 +810,7 @@ impl CertificateRevocationList {
         // Optional revokedCertificates SEQUENCE OF SEQUENCE.
         if seq.peek_tag() == Some(tag::SEQUENCE) {
             let inner = seq.read_element()?;
-            let mut r = Reader::new(inner);
-            let mut list = r.read_sequence()?;
+            let mut list = Reader::only_sequence(inner)?;
             while !list.is_empty() {
                 let mut entry = list.read_sequence()?;
                 // Minimal DER, so one sign pad at most, as SerialNumber::read.
@@ -909,7 +902,7 @@ impl CertificateRevocationList {
 mod tests {
     use super::super::algorithm_identifier;
     use super::*;
-    use crate::der::encode_tlv;
+    use crate::der::{encode_octet_string, encode_tlv, oid_tlv};
     use crate::rsa::BoxedRsaPrivateKey;
     use crate::x509::{CertSigner, DistinguishedName, Validity};
 
@@ -1630,11 +1623,11 @@ mod tests {
     fn removal_belongs_only_in_a_delta_crl() {
         let removal = CrlReason::RemoveFromCRL;
         assert_eq!(
-            with_entry_extension(&crl_reason_extension(removal)),
+            with_entry_extension(&crl_reason_extension(removal).to_der()),
             Err(CrlError::Invalid(Error::Malformed))
         );
         let hold = CrlReason::CertificateHold;
-        let crl = with_entry_extension(&crl_reason_extension(hold)).unwrap();
+        let crl = with_entry_extension(&crl_reason_extension(hold).to_der()).unwrap();
         assert_eq!(crl.entries().unwrap()[0].reason, Some(hold));
 
         let at = Time::utc(2026, 1, 1, 0, 0, 0);

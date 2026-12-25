@@ -1,5 +1,5 @@
-//! Tier 3: the bytes and offsets behind a parsed head, copying a head out
-//! (the zero-copy passport path), owned heads, and the stateless parsers.
+//! The bytes and offsets behind a parsed head, copying a head out
+//! (reusing buffers), owned heads, and the stateless parsers.
 //!
 //! A head is its bytes plus `u32` spans into them, so it can be moved or
 //! copied without re-parsing: [`RequestHead::copy_into`] copies the bytes
@@ -189,7 +189,7 @@ pub(crate) fn head_len(bytes: &[u8], start_line: u32, fields: &[Field]) -> usize
 
 impl<'a> RequestHead<'a> {
     /// The head's bytes and the spans of its parts, for code that works on
-    /// offsets (passports, proxies, other engines).
+    /// offsets (buffer pools, proxies, other engines).
     ///
     /// # Examples
     ///
@@ -215,7 +215,7 @@ impl<'a> RequestHead<'a> {
 
     /// Copies the head bytes (one copy) and field spans into `bytes` and
     /// `fields`, which are cleared first, and returns the interpreted facts:
-    /// with them, [`OwnedRequestHead::from_parts`] (or a passport) rebuilds a
+    /// with them, [`OwnedRequestHead::from_parts`] rebuilds a
     /// view without parsing again. Once the vectors have grown to the
     /// largest head seen, the copy allocates nothing.
     ///
@@ -224,7 +224,7 @@ impl<'a> RequestHead<'a> {
     /// ```
     /// use straumr_http_core::{OwnedRequestHead, ServerConn, ServerEvent};
     ///
-    /// // A passport's buffers, reused for every request.
+    /// // A pool's buffers, reused for every request.
     /// let (mut bytes, mut fields) = (Vec::with_capacity(4096), Vec::with_capacity(64));
     /// let mut conn = ServerConn::new();
     /// let _ = conn.feed(b"POST /api HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\nhi");
@@ -280,7 +280,7 @@ impl<'a> RequestHead<'a> {
 
 /// A request head that owns its bytes and spans: from
 /// [`RequestHead::to_owned`], made from a method, a target and fields with
-/// [`build`](Self::build), or rebuilt from a passport's parts with
+/// [`build`](Self::build), or rebuilt from saved parts with
 /// [`from_parts`](Self::from_parts). `Debug` shows the head the way
 /// [`RequestHead`] does, without its values.
 ///
@@ -291,6 +291,18 @@ impl<'a> RequestHead<'a> {
 pub struct OwnedRequestHead {
     block: crate::headers::FieldBlock,
     facts: HeadFacts,
+}
+
+struct BoundedHead<'a> {
+    bytes: &'a mut Vec<u8>,
+    room: usize,
+}
+
+impl crate::Output for BoundedHead<'_> {
+    fn put(&mut self, part: &[u8]) {
+        let left = self.room - self.bytes.len();
+        self.bytes.extend_from_slice(&part[..part.len().min(left)]);
+    }
 }
 
 impl OwnedRequestHead {
@@ -337,28 +349,22 @@ impl OwnedRequestHead {
         // the limit that is broken first.
         let room = limits.max_head_bytes() + 1;
         let mut bytes = Vec::new();
-        let mut write = |parts: &[&[u8]]| {
-            for part in parts {
-                let left = room - bytes.len();
-                bytes.extend_from_slice(part.get(..left).unwrap_or(part));
-            }
-            bytes.len() < room
+        let mut out = BoundedHead {
+            bytes: &mut bytes,
+            room,
         };
-        let mut fits = write(&[
-            method.as_str().as_bytes(),
-            b" ",
-            target.as_bytes(),
-            b" HTTP/1.1\r\n",
-        ]);
+        crate::wire::write_request_line(&mut out, method.as_str().as_bytes(), target.as_bytes());
         let mut fields = fields.into_iter();
-        while fits && let Some((name, value)) = fields.next() {
+        while out.bytes.len() < room
+            && let Some((name, value)) = fields.next()
+        {
             if !is_token(name.as_bytes()) {
                 return Err(PeerError::InvalidHeaderName);
             }
             check_field_value(value)?;
-            fits = write(&[name.as_bytes(), b": ", value, b"\r\n"]);
+            crate::wire::write_field(&mut out, name, value);
         }
-        write(&[b"\r\n"]);
+        crate::Output::put(&mut out, b"\r\n");
 
         let mut lines = LineScan::new();
         let mut fields = Vec::new();
@@ -392,11 +398,11 @@ impl OwnedRequestHead {
     /// without control bytes or surrounding whitespace, the lines in order
     /// and back to back, the blank line last). The target form, authority
     /// and origin boundaries must still match. Any Host must be unique,
-    /// valid and at its recorded span. A passport whose
+    /// valid and at its recorded span. A pooled buffer whose
     /// structure was changed is refused, never read. The check is
     /// structural, not an integrity check: a change that keeps every rule (a
     /// different target, `Host`, or field value of valid bytes) is accepted,
-    /// so a passport that crosses a trust boundary needs its own MAC.
+    /// so a pooled buffer that crosses a trust boundary needs its own MAC.
     ///
     /// The framing facts themselves (body length, keep-alive) are taken as
     /// given: they come from the same trusted copy, and recomputing them
@@ -435,7 +441,7 @@ impl OwnedRequestHead {
         })
     }
 
-    /// Gives the parts back, so a passport pool can reuse the vectors for
+    /// Gives the parts back, so a buffer pool can reuse the vectors for
     /// the next head without allocating.
     ///
     /// # Examples
@@ -901,7 +907,7 @@ mod tests {
         }
     }
 
-    /// Every way a passport buffer can be changed after the copy is refused.
+    /// Every way a pooled buffer can be changed after the copy is refused.
     #[test]
     fn test_from_parts_refuses_every_tampered_part() {
         let input = b"GET /a HTTP/1.1\r\nHost: h\r\nX-Two: v\r\n\r\n";
@@ -1149,7 +1155,9 @@ mod tests {
             }
         }
         // It takes no more fields than it has room for.
-        let many = Limits::new().try_with_max_headers(65_536).unwrap();
+        let many = Limits::new()
+            .try_with_max_headers(crate::limits::MAX_FIELDS)
+            .unwrap();
         for limits in [limits, many] {
             let mut left = limits.max_head_bytes() - b"GET / HTTP/1.1\r\n".len();
             let mut over = false;

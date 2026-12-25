@@ -232,6 +232,41 @@ breaking: raise the requirements on all straumr crates together.
   does. **Breaking changes**: `Error::InvalidPath` holds a `PathFault` and `Error::Internal` an
   `InternalFault` in place of text. A temporary name that hits its own target is
   `Error::TemporaryNameCollision`. `Capability` is exported at the root of the crate only.
+- **straumr-tls**: **Breaking changes**: `tls::is_public_suffix` is replaced by
+  `tls::registry_suffix`, which takes a `DnsName` and gives the public suffix it is under.
+  `hash_algorithm` of `OcspRequestBuilder` and `OcspResponseBuilder` takes an
+  `x509::OcspHash` in place of an object identifier, and their `nonce` returns a `Result`,
+  where a wrong length failed only when building or signing.
+- **straumr-tls**: Alerts follow the RFCs more closely. A TLS 1.2 server that picks a suite
+  that was not offered, a ServerHello with compression and a record of another version after
+  the negotiation are `IllegalParameter`, and an empty ALPN name is `Decode`. A server ignores
+  a `status_request` of a type it does not know, which ended the handshake. An ECDSA signature
+  with a number too long for its curve is `ec::Error::Verification` and not `Malformed`.
+- **straumr-tls**: Every complete handshake message counts towards the limit of messages
+  without application data, for users of `Connection` as well. Some key updates did not. The
+  answer to a key update that this side asked for never counts. On Windows and macOS the path
+  that the system accepted is judged by the signature policy of the configuration. An RSA key
+  allocates its blinding values with the first signature.
+- **straumr-http**: **Breaking change**: `RedirectRefusal::Inadmissible` says why, with the
+  `kind` of the error and the `InvalidRequest` behind it. Added
+  `LocalKind::DecoderAllocation` for a zstd decoder without memory, which was `Invariant`. An
+  error of kind `Invariant` names the place in the source.
+- **straumr-diagnostics**: **Breaking change**: `Event::HttpDecodeRejected` has the `coding` and
+  the `cause`, and is reported for every content that cannot be decoded. The new
+  `Event::HttpInvariant` reports a bug in the HTTP client at `Level::Error`, with its place in
+  the source. `Event::WsCloseTimeout` is reported once if a WebSocket gives up output or the
+  wait for the peer's Close, and no longer if only the end of the stream is missing.
+- **straumr-server**: `tls::Acceptor::set_identity` no longer holds up new handshakes while it
+  prepares the certificate. A handler that waits in `blocking::Context` without
+  `cancel_on_disconnect` wakes every `TransportConfig::read_slice` and not every
+  `disconnect_poll_interval`. `TcpOptions::user_timeout_floor` works on Android as well.
+- **straumr-ws** and **straumr-http-core**: Added `RequestRefusal::response_fields` for an
+  HTTP layer that writes the answer itself, `Display` for `Refusal`, and
+  `status::write_status_line`.
+- **straumr-proxy**: **Breaking change**: `Resolver::explicit` fails with a `ConfigError` that
+  names the field of `ProxyConfig`. Added `Resolver::skipped_bypass_source`. Of variables with
+  one name the first counts everywhere, also if it is empty. WPAD no longer asks a public
+  suffix that the list knows only by an exception below it, such as `kawasaki.jp`.
 
 ## 0.0.1 - 2026-12-23
 

@@ -23,23 +23,6 @@ square brackets is a question of the hunt's brief.
 
 ---
 
-## HTTP-003 - The parser's ceilings are copied into the HTTP/2 connection, where they are unwrapped
-
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-`limits.rs` owns `HARD_CAP` (16 MiB). `Connection::with_config` writes
-`16 * 1024 * 1024` and `65_536` out again and hands the results to four checked
-builders with `.unwrap()`. `65_536` is a literal in both builders for field
-counts, in the limits test, in `with_config`, in `UpgradeHeadScan::scan_lines`,
-and in `straumr-proxy/src/handshake.rs`.
-
-If someone lowers `HARD_CAP`, or the field ceiling, every HTTP/2 connection whose
-`max_header_list_size` is over the new value panics in its constructor. The value
-comes from the operator (`Http2::limits`). It cannot happen today.
-
-Move: HTTP-004 removes all four copies. Failing that, `MAX_FIELDS` beside `HARD_CAP`.
-Enforce: `unwrap` cannot stay if the constructor used is infallible.
-
 ## HTTP-004 - "A budget for a whole head" is worked out four times
 
 *From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
@@ -71,30 +54,19 @@ history, and it is why the table on `Limits` has five rows that name another row
 Enforce: a textlint for `try_with_max_field_line` outside `limits.rs` would catch a
 fifth copy. A type for "head budget" is stronger.
 
-## HTTP-006 - The request line and the field line are written by hand in several places
+## HTTP-006 - `straumr-ws` writes its request line and its fields by hand
 
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
+*From `http-core`; paths relative to `crates/`.*
 
-`wire::write_field` owns `name: value CRLF`. Beside it, spelled out:
-`OwnedRequestHead::build` (`raw.rs`), `map_request` (`h2/conn/fields.rs`, three
-times: host, the fields, cookie), `commit_response` for `date` and `HeadSource for
-ResponseHeadRef` for `connection`/`upgrade` (`server.rs`), and in `straumr-ws`
-three more (`client/request.rs`, two in `server/policy.rs`).
+`straumr-http-core/src/wire.rs` owns the request line and the field line within
+that crate. `straumr-ws/src/client/request.rs` still writes both itself, and the
+field loops in `server/policy.rs` do the same for a response. That nothing can end
+a line early has to be argued for each of them.
 
-`method SP target SP HTTP/1.1` has four writers in this crate: `write_request`
-(`client.rs`), `HeadBuffer::request` (`parse/parts.rs`), `OwnedRequestHead::build`,
-`map_request`; `straumr-ws/src/client/request.rs` is a fifth, and
-`Decision::write_response` there has the 101 status line as text although
-`status::write_status_line` makes it (that function is private).
-
-Each site validates first in its own way, which is what makes this more than
-tidiness: that nothing can end its line early is a property of every one of the
-writers and has to be argued for each. `Section` in `h2/conn/outgoing.rs` shows
-the other way, a type that only a check can make.
-
-Move: `wire::write_request_line` and `write_field` everywhere, and make the status
-line writer public for `straumr-ws`.
-Enforce: a textlint on `b": "` and `b" HTTP/1.1` in code outside `wire.rs`.
+The writers of the core are private because they take unchecked bytes. `straumr-ws`
+needs a public form that only a check can make, in the way of `Section` in
+`straumr-http-core/src/h2/conn/outgoing.rs`, or its requests built by the core.
+Enforce: the lint `http1-line-owner`, extended to `straumr-ws`.
 
 ## HTTP-008 - RFC 3986's character sets are written twice
 
@@ -265,21 +237,6 @@ Move: an encoder for frames we build ourselves that cannot fail (the checked
 Enforce: a textlint on `let _\w+_result\b` in `src/`, which is what this spelling is
 only ever used for.
 
-## HTTP-018 - Text that is not UTF-8 or not in range becomes an empty string
-
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-`Headers::next` (`name`), `method_str`, `target`, `origin`, `HttpDate::as_str`, and
-`Span::get` for spans out of range all end in `unwrap_or("")` or `&[]`. Validation
-has excluded each case, so this is a bug hidden rather than an error swallowed.
-But `method()` on the same bytes uses `expect("validated method token")`. One
-policy would do, and an empty `target()` going into a router is the worse of the
-two outcomes. `ResponseHead::reason` is different: there the empty string is a
-documented answer to a peer's non-UTF-8 text, but the caller cannot tell it from
-"no reason".
-
-Move: `debug_assert` in one helper for validated text, used by all of them.
-
 ## HTTP-019 - Error variants of the HTTP core that stand for several mistakes
 
 *From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
@@ -364,17 +321,6 @@ came through.
 Move: `OwnedRequestHead::build` with a reusable buffer covers `HeadBuffer`, which
 is what sets that one apart. A response counterpart of `build` is missing and would
 be needed.
-
-## HTTP-023 - `Content-Length` is read three times
-
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-`scan_fields`, `check_response` and `Section::check` each parse it and look for a
-second one. Over HTTP/2 the same fault then has two names:
-`Malformed::Http(DuplicateContentLength)` in a request and
-`Malformed::ContentLength` in a response. The rule agrees in all three.
-
-Move: a small accumulator (`ContentLength::add(value) -> Result`) used by the three.
 
 ## HTTP-024 - The client engine's caller parses frames again to learn what is arriving
 
@@ -524,26 +470,6 @@ every byte.
 What would be lost: comparison over random field values, targets and hosts. Check
 that `prop_reference` covers those, then delete. NOTICE needs no change, since
 adapted code stays.
-
-## HTTP-032 - The HTTP core refers to documents that are not here
-
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-- `memchr.rs`: "decision D-45".
-- `date.rs`: "the section 7.9 equality test".
-- `raw.rs` and `write.rs`: "Tier 3", with no tiers 1 and 2 anywhere.
-- `raw.rs`, `write.rs`, `scanner.rs`: "a passport", in a dozen places including public
-  docs. It is a concept of the original author's other crates. A reader of the
-  published docs cannot know what it is.
-- `server.rs`: "`respond` measured about 7% slower than in 0.4".
-- `tests/`: `FR-19`, `NFR-4`, `E-128`, `T-31`, "spec section 11.2", "fixed in 0.9.2",
-  "Before 0.10" throughout. This crate's version is 0.0.1.
-- `date.rs`: "The civil calendar comes from `parse-net`" reads as if it were a
-  dependency; the code is in the file.
-
-Move: reword to what the code does, say "a pooled buffer" for passport.
-Enforce: a textlint for `\b(?:N?FR|[DET])-\d+\b`, `passport` and `Tier \d` under
-`crates/straumr-http-core`.
 
 ## HTTP-034 - The byte class table is what is left of a larger one
 
@@ -764,40 +690,6 @@ DecodedBytes`, or better the name `decoded_limit` in both places.
 
 Enforce: by the types.
 
-## HTTP-050 - An invariant that breaks does not say which one
-
-*From `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-`Error::invariant()` has no argument and no source. Sixteen sites use it: the poisoned pool lock, an origin
-missing from the pool (twice), an exchange that ends without a head or an error, a poisoned body buffer (twice), a decoder limit that was refused, an identity coding, a lost decoder state, a second
-head, a `feed` that takes nothing, two states of a forward proxy, an unexpected client event, a missing
-`ResponseEnd`, and an outstanding probe. The operator reads "the HTTP client broke an invariant of its own"
-in all of them. The kind is documented as "A bug here", so the one thing that it is for is a bug report,
-and the report cannot say where. No event is sent either.
-
-The sites that wrap a cause (`not_begun`, `send`) are fine: they have a source.
-
-Repair: `Error::invariant(Invariant::...)`, a plain enum as the source, or the caller's
-`std::panic::Location` through `#[track_caller]`. Report it as an `Error` level event: today no event of the
-client has that level.
-
-Enforce: by the signature.
-
-## HTTP-051 - `Inadmissible` throws the reason away
-
-*From `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-`RedirectPolicy::next` admits the next request and maps any failure to
-`RedirectStep::Refused(RedirectRefusal::Inadmissible)`. What is lost is exact: `InvalidRequest::UrlCredentials`,
-`SchemePolicy`, `PinnedAddress`, `LimitKind::UrlBytes`, `RequestFields` and others. The rustdoc of the variant
-lists the possibilities, so the caller can only guess. Raising a limit helps in one case and is wrong in
-another.
-
-Repair: keep the `Error` beside the refusal, on `Response`, or make the variant carry the
-`InvalidRequest` or the `LimitKind`. Both are `Copy`, as `RedirectRefusal` is.
-
-Enforce: by the type.
-
 ## HTTP-052 - A lookup that waits on this side looks like a slow resolver
 
 *From `http-client`; paths relative to `crates/straumr-http/src/`.*
@@ -873,20 +765,6 @@ settled (`Hop::failure`) and where a connection ends. Then every kind has one le
 Enforce: an exhaustive `match` over `ErrorKind` in that method, and a textlint in the shape of
 `diagnostic-facade-owner` that keeps `report!(..Http..)` in the owning file.
 
-## HTTP-056 - Which bad bodies are reported depends on the coding and on the fault
-
-*From `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-`HttpDecodeRejected` is sent at three places in `decode.rs`: trailing data after Brotli, trailing data after
-zstd, and a zstd session that makes no progress. It is not sent for a corrupt gzip, Brotli or zstd stream, for
-one that ends early, or for anything wrong with gzip, trailing data included. `Decoded::poll_read` is the one
-place that every decoding error passes, and it reports nothing.
-
-Repair: report there, once, with the coding and the `DecodeError` variant as fields. Remove the three.
-
-Enforce: extend `only_a_complete_stream_in_a_complete_body_ends_well` with an observer count, or make `fault`
-the only maker of such an error and report in it.
-
 ## HTTP-057 - The reason `PoolDropped` stands for several different events
 
 *From `http-client`; paths relative to `crates/straumr-http/src/`.*
@@ -917,21 +795,6 @@ thread-local, that ranks only rise. The same thread-local answers "is any of our
 asserted in `Calls::drop`, `Cause::drop` and `Guarded::drop`, where foreign code runs.
 
 Enforce: that is the enforcement. A textlint can keep a bare `Mutex<` out of `client/` and `session/`.
-
-## HTTP-059 - Whether an upload is complete is recorded twice
-
-*From `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-`Progress` says of its `record` "One lock: facts from two moments could together say something that never was
-so". Beside it is `upload_complete: AtomicBool`, public in the crate, written in `Progress::complete` after the
-record and set directly in `Exchange::new`. For a request without a body the two disagree from the beginning:
-the flag is true before the head has gone, while `dispatch` is not yet `Sent`. That is intended and explained
-at the write, not at the field, whose name says something else.
-
-Repair: a field of `Record`, with `complete` and `no_body` as its only writers, and a reader method for
-`Response::upload_complete`.
-
-Enforce: by privacy.
 
 ## HTTP-060 - Every blocking connection is a thread
 
@@ -1374,25 +1237,6 @@ takes `*rest` for a literal. `insert_app` panics on the one and captures the oth
 caller who moves from `Router` to `App` meets both. `Router` is public and used by nobody
 but `App` and tests. There is no compatibility to keep, so give it the rules of `App`.
 
-## HTTP-089 - The server treats Android as Linux in one place and not in another
-
-*From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
-
-`retryable_accept` treats Android as Linux.
-`TcpOptions::set` asks for `target_os = "linux"` alone, so `user_timeout_floor` does nothing on
-Android, without a word, and the kernel has the option.
-
-## HTTP-091 - `Acceptor::set_identity` builds under the write lock
-
-*From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
-
-It holds the `RwLock` while it
-builds three configurations and checks the signer. `Acceptor::connection` waits for that lock
-in `read()`, on the connection's thread or, on Tokio, on the executor's. The comment there says
-that building must not hold up a swap; here the swap holds up everybody who builds. The lock is
-needed only so that two swaps do not lose each other's change. Fix: a `Mutex` for the
-writers, build, then a short write.
-
 ## HTTP-092 - The server's defaults permit a lot of collected body at once
 
 *From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
@@ -1400,18 +1244,6 @@ writers, build, then a short write.
 `collection_limit` 1 MiB for 256 connections, with
 a thread each. That is a documented product, but nobody multiplies it for the reader. A sentence
 at `blocking::Config`.
-
-## HTTP-093 - `Context::wait` wakes 200 times a second for each waiting handler
-
-*From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
-
-`Context::wait` wakes 200 times a second for each waiting handler, also when there is
-nothing to look for. `disconnect_poll_interval` (5 ms) caps each `recv_timeout`,
-whether or not `cancel_on_disconnect` is on. Off is the default, and then only a stop or an
-abort can come, for which every other wait here takes 100 ms (`SAMPLE`,
-`read_slice`). With 256 connections in a queue, which is what the module's own example is for,
-that is some fifty thousand wake-ups a second for nothing. Fix: use `read_slice` if there
-is no monitor. A test with a counting clock can hold it.
 
 ## HTTP-094 - `Debug` of a `ListenerEvent` prints the peer's address
 
@@ -1426,18 +1258,6 @@ logging the whole event.
 - `ListenerEvent`'s `Debug` prints the client's address (`Peer`). The process-wide events
   leave it out on purpose. Whoever logs the first with `{event:?}` logs personal data.
   Worth a sentence in the rustdoc.
-
-## HTTP-095 - `allow` stands in the server where the house rule is `expect`
-
-*From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
-
-`docs/lints.md` says "`expect` rather than
-`allow`". In scope: `Origin` and `Source::Unix` (`cfg_attr(not(feature = "web"),
-allow(dead_code))`, no reason), `Endpoint::fd` and `Endpoint::poll_fd`
-(`allow(dead_code, reason)`), `Router::resolve` (`allow(clippy::result_large_err)`, no
-reason). The first two can be `expect` as they are. The textlint
-`tls-no-allow-dead-code` has the pattern already and only covers `straumr-tls`.
-Extend its `paths` to `crates/*/src/**`.
 
 ## HTTP-096 - The scale tests print and hardly check
 
@@ -1610,18 +1430,6 @@ is on, since `StopToken` has no future. The comment in `wait_stop` ("A caller ca
 both kinds") exists only because of the two fields.
 
 Direction: one `StopToken` with `stopping()`, `wait(timeout)` and an async `stopped()`.
-
-## HTTP-107 - `ContextInfo::clocks` is overwritten without a word
-
-*From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
-
-It is a public field of a struct that the caller of both `serve_connection`s fills in.
-`drive::drive` begins with `info.clocks = cfg.transport.clocks`. So a caller who sets
-the clocks there gets the ones of the `Config`, and nothing documents that. The rustdoc
-says only "The connection clocks, also used for handler deadlines".
-
-Direction: make it a method, or let the driver own it. A private field with a getter
-makes the wrong spelling impossible.
 
 ## HTTP-108 - The time rules of a body exist two or three times each
 
@@ -1987,45 +1795,6 @@ server in front was configured to take. Move: a `max_head` in `Limits`, read by 
 `UpgradeHeadScan`. Enforced by: nothing mechanical for the relation between the two crates. A family test could
 send one head of 20 KiB through both clients.
 
-## HTTP-136 - The vocabulary of the WebSocket handshake is spelled at every site
-
-*From `ws`; paths relative to `crates/straumr-ws/`.*
-
-`13`, `websocket`, `upgrade` and the five `sec-websocket-` names are literals in `client/request.rs`,
-`client/verify.rs`, `server/request.rs`, `server/policy.rs`, `server/acceptor.rs`, `upgrade.rs`, `grammar.rs` and
-`error.rs`. The version alone is written by the client, checked by the server, advertised in two 426 answers and
-printed in an error. `grammar::reserved` compares the first 14 bytes with `sec-websocket-`, a number that
-follows from the string beside it.
-
-They cannot diverge by a protocol change. They can by a typo in a branch that compares and never matches, and the
-compiler would not say so. Move: a `fields.rs` with constants, or a small enum with `for_name` as
-`ReservedHeader` in straumr-http-core has, so that a match over it is exhaustive. Enforced by: a text rule for
-`"sec-websocket-` in `src/` outside that file.
-
-## HTTP-137 - Two writers for a 101 and two for a 426
-
-*From `ws`; paths relative to `crates/straumr-ws/`.*
-
-- `Decision::write_response` writes the raw 101, `Decision::response` builds one for straumr-http-core. The second
-  goes through `response_fields` and filters `upgrade` and `connection` out by name.
-- `write_refusal` writes a 426 with both `connection` fields by hand, `RequestRefusal::response` builds one with
-  `Response::upgrade_required`. Order and shape of the fields differ, the meaning does not.
-- `write_response` also spells the status line that straumr-http-core makes from its registry, because
-  `write_status_line` is private there.
-- `RequestRefusal`'s rustdoc tells whoever uses another HTTP layer to add three headers to a 426, which is a
-  fourth copy, in prose. There is `response_fields` for an acceptance and nothing like it for a refusal.
-
-Move: let `RequestRefusal` have `response_fields` too, and let the raw writers iterate over them. Every path then
-reads one list. Enforced by: a test that the raw bytes and the bytes that straumr-http-core writes for the
-`Response` have the same set of fields, for both statuses.
-
-## HTTP-139 - "HTTP/1.1 101" text and the errors of the dialer
-
-*From `ws`; paths relative to `crates/straumr-ws/`.*
-
-`DialError` and `Error` both write "the server answered {} instead of 101" and "the server's answer breaks the
-rules". One wraps what the other says, and a third variant pair will drift. A `Display` helper on `Refusal` would own the first.
-
 ## HTTP-140 - Copies in the tests, the fuzzer and the Autobahn scripts of `straumr-ws`
 
 *From `ws`; paths relative to `crates/straumr-ws/`.*
@@ -2248,3 +2017,14 @@ Two moves take most of the list with them.
    taken by `AcceptPolicy`, `ClientHandshake` and `Dialer` alike, answers BUG-045, BUG-046, BUG-048, HTTP-126, HTTP-128, HTTP-130 to HTTP-134 and HTTP-145.
 2. **A blocking pump that waits until the engine's next deadline.** Then both drivers have the same contract, the keepalive
    works where it is set, and a page of the blocking module text goes away. That answers HTTP-126 and HTTP-129, and HTTP-150 on the way.
+
+## HTTP-155 - The zstd decoder's branches for trailing data look unreachable
+
+*Read from `mzstd`, not proven; paths relative to `crates/straumr-http/src/`.*
+
+`decode.rs` runs `mzstd` in its default mode for concatenated frames. A byte after a complete frame is then the start
+of a next frame, and the body fails as `EndsEarly`, which `tests/diagnostics.rs` shows. That leaves the arm for
+`TrailingData` and the check for input left over after the end with nothing to do.
+
+Fix: decide whether a body may hold several frames. If not, decode one frame, and both branches come alive. If so, remove
+them.

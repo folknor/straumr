@@ -1,7 +1,6 @@
 #![cfg(feature = "client")]
 
-//! Trailer sections, both directions (FR-18, FR-19, FR-35; E-109 to E-112,
-//! E-178; threat T-13), and quote-aware list splitting (X-7).
+//! Trailer sections, both directions, and quote-aware list splitting.
 //!
 //! Incoming trailers are validated with the header rules and their own
 //! budgets, never merged into the head and never used for framing; they are
@@ -42,7 +41,7 @@ fn whole_and_bytewise(input: &[u8], limits: Limits, opts: Opts) -> Vec<Ev> {
     whole
 }
 
-/// E-112: with reporting on, the trailer fields arrive as one event just
+/// With reporting on, the trailer fields arrive as one event just
 /// before the end of the request, at every split.
 #[test]
 fn test_server_trailers_reported_when_on_arrive_before_request_end() {
@@ -60,7 +59,7 @@ fn test_server_trailers_reported_when_on_arrive_before_request_end() {
     assert_eq!(events[at + 1], Ev::End);
 }
 
-/// E-112: with reporting off (the default) they are validated and dropped.
+/// With reporting off (the default) they are validated and dropped.
 #[test]
 fn test_server_trailers_reported_when_off_are_absent() {
     let input = chunked_request(b"Digest: sha-256=x\r\n");
@@ -69,7 +68,7 @@ fn test_server_trailers_reported_when_off_are_absent() {
     assert!(events.contains(&Ev::End));
 }
 
-/// E-112: an empty trailer section gives no event even with reporting on.
+/// An empty trailer section gives no event even with reporting on.
 #[test]
 fn test_server_trailers_empty_section_with_report_on_gives_no_event() {
     let input = chunked_request(b"");
@@ -78,7 +77,7 @@ fn test_server_trailers_empty_section_with_report_on_gives_no_event() {
     assert!(events.contains(&Ev::End));
 }
 
-/// T-13 / E-109: a framing field in a trailer is dropped and frames
+/// A framing field in a trailer is dropped and frames
 /// nothing: the pipelined request after it is parsed normally.
 #[test]
 fn test_server_trailers_framing_fields_do_not_reframe_the_next_request() {
@@ -153,7 +152,7 @@ fn test_server_switch_at_trailers_event_keeps_them_out_of_the_new_protocol() {
     }
 }
 
-/// E-110: the trailer field count has its own budget.
+/// The trailer field count has its own budget.
 #[test]
 fn test_server_trailers_over_count_budget_are_too_many_headers() {
     let limits = Limits::new().try_with_max_trailer_fields(2).unwrap();
@@ -168,7 +167,7 @@ fn test_server_trailers_over_count_budget_are_too_many_headers() {
     assert!(whole_and_bytewise(many_headers, limits, REPORT).contains(&Ev::End));
 }
 
-/// E-110: the trailer section has its own byte budget; at the budget it
+/// The trailer section has its own byte budget; at the budget it
 /// passes, one byte over it does not.
 #[test]
 fn test_server_trailers_over_byte_budget_are_headers_too_large() {
@@ -181,7 +180,7 @@ fn test_server_trailers_over_byte_budget_are_headers_too_large() {
     assert_eq!(events.last(), Some(&Ev::Err(PeerError::HeadersTooLarge)));
 }
 
-/// E-46 for trailers: one trailer line over `max_field_line` is refused.
+/// One trailer line over `max_field_line` is refused.
 #[test]
 fn test_server_trailers_long_field_line_is_field_line_too_long() {
     // 32 bytes leaves room for the head's own lines (the longest is
@@ -195,7 +194,7 @@ fn test_server_trailers_long_field_line_is_field_line_too_long() {
     assert_eq!(events.last(), Some(&Ev::Err(PeerError::FieldLineTooLong)));
 }
 
-/// E-111: trailer lines follow the header rules.
+/// Trailer lines follow the header rules.
 #[test]
 fn test_server_trailers_bad_lines_are_refused_like_headers() {
     for (trailer, err) in [
@@ -229,7 +228,7 @@ fn test_client_trailers_reported_when_on_and_absent_when_off() {
     }
 }
 
-/// T-13 on the client: trailer fields cannot reframe a pipelined response
+/// Trailer fields cannot reframe a pipelined response
 /// stream. With two GETs in flight, a `Content-Length: 50` in the first
 /// response's trailers is not applied to anything: the second response is
 /// framed by its own head, so the bodies are `z` then `ok`, with trailer
@@ -285,7 +284,7 @@ fn streaming_server(request: &[u8]) -> (ServerConn, Vec<u8>) {
     (conn, Vec::new())
 }
 
-/// E-178: every forbidden field, in any case, is refused and nothing is
+/// Every forbidden field, in any case, is refused and nothing is
 /// written; a valid call afterwards still finishes the body.
 #[test]
 fn test_server_trailers_forbidden_fields_are_refused_and_write_nothing() {
@@ -316,7 +315,7 @@ fn test_server_trailers_forbidden_fields_are_refused_and_write_nothing() {
     }
 }
 
-/// E-178 on the client: forbidden request trailers are refused too.
+/// Forbidden request trailers are refused too.
 #[test]
 fn test_client_trailers_forbidden_fields_are_refused() {
     for &name in FORBIDDEN {
@@ -363,7 +362,7 @@ fn test_server_trailers_invalid_fields_are_refused() {
     }
 }
 
-/// E-178: trailers on a `content_length` body are refused (on both sides);
+/// Trailers on a `content_length` body are refused (on both sides);
 /// an empty trailer list is the same as `end_body`.
 #[test]
 fn test_trailers_on_content_length_body_are_refused() {
@@ -405,7 +404,7 @@ fn test_trailers_on_content_length_body_are_refused() {
     client.end_body(token, &mut out).unwrap();
 }
 
-/// FR-35: trailers are dropped with the body for an HTTP/1.0 client (close
+/// Trailers are dropped with the body for an HTTP/1.0 client (close
 /// delimited), but are still validated, so the same call fails the same way
 /// whatever framing the client forced.
 #[test]
@@ -501,7 +500,7 @@ fn test_trailers_written_by_client_parse_on_server() {
     }
 }
 
-/// X-7: a list field is split on commas outside quoted strings only, across
+/// A list field is split on commas outside quoted strings only, across
 /// every line with that name.
 #[test]
 fn test_header_list_quoted_commas_do_not_split_elements() {
@@ -517,7 +516,7 @@ fn test_header_list_quoted_commas_do_not_split_elements() {
     assert_eq!(req.header_list("missing").count(), 0);
 }
 
-/// X-7: a quoted comma inside a `chunked` parameter keeps it one element,
+/// A quoted comma inside a `chunked` parameter keeps it one element,
 /// which is still refused (parameters on `chunked` are invalid), so no
 /// message the 0.3 splitter accepted is accepted now.
 #[test]

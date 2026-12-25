@@ -1370,9 +1370,8 @@ impl ServerConn {
     /// Validates and writes a response head, and moves the connection to
     /// the state it implies: the one code path behind `respond`,
     /// `respond_into`, and `write_head`. Nothing is written on error.
-    // Forced inline, with both its halves: called from several entry points,
-    // it otherwise stays out of line and `respond` measured about 7% slower
-    // than in 0.4.
+    // Forced inline, with both its halves: with several entry points it
+    // otherwise stays out of line, which measurably slows `respond`.
     #[inline(always)]
     pub(crate) fn start_response<S: HeadSource + ?Sized, O: Output + ?Sized>(
         &mut self,
@@ -1466,9 +1465,7 @@ impl ServerConn {
             _ => {}
         }
         if let Some(date) = date.filter(|_| !has_date) {
-            out.put(b"date: ");
-            out.put(date);
-            out.put(b"\r\n");
+            write_field(out, "date", date);
         }
         spec.write_fields(out);
         out.put(b"\r\n");
@@ -1849,9 +1846,8 @@ impl HeadSource for ResponseHeadRef<'_> {
         if let Some(protocol) = self.upgrade {
             // The same lines, in the same place, as
             // Response::switching_protocols and upgrade_required write.
-            out.put(b"connection: upgrade\r\nupgrade: ");
-            out.put(protocol.as_bytes());
-            out.put(b"\r\n");
+            write_field(out, "connection", b"upgrade");
+            write_field(out, "upgrade", protocol.as_bytes());
         }
         for &(name, value) in self.fields {
             write_field(out, name, value);

@@ -262,14 +262,9 @@ pub(crate) fn map_request(
     }
     // The HTTP/1.1 rendering.
     synth.clear();
-    synth.extend_from_slice(method);
-    synth.push(b' ');
-    synth.extend_from_slice(target);
-    synth.extend_from_slice(b" HTTP/1.1\r\n");
+    crate::wire::write_request_line(synth, method, target);
     if let Some(a) = authority {
-        synth.extend_from_slice(b"host: ");
-        synth.extend_from_slice(a);
-        synth.extend_from_slice(b"\r\n");
+        crate::wire::write_field(synth, "host", a);
     }
     let mut cookies = 0usize;
     for f in list.iter() {
@@ -280,22 +275,19 @@ pub(crate) fn map_request(
             cookies += 1;
             continue;
         }
-        synth.extend_from_slice(f.name);
-        synth.extend_from_slice(b": ");
-        synth.extend_from_slice(f.value);
-        synth.extend_from_slice(b"\r\n");
+        crate::wire::write_field(synth, f.name, f.value);
     }
     if cookies > 0 {
-        synth.extend_from_slice(b"cookie: ");
-        let mut first = true;
-        for f in list.iter().filter(|f| f.name == b"cookie") {
-            if !first {
-                synth.extend_from_slice(b"; ");
+        crate::wire::write_field_parts(synth, b"cookie", |out| {
+            let mut first = true;
+            for f in list.iter().filter(|f| f.name == b"cookie") {
+                if !first {
+                    out.extend_from_slice(b"; ");
+                }
+                first = false;
+                out.extend_from_slice(f.value);
             }
-            first = false;
-            synth.extend_from_slice(f.value);
-        }
-        synth.extend_from_slice(b"\r\n");
+        });
     }
     // An open CONNECT stream carries tunnel data, even when the
     // HTTP/1.1 rendering of an extended CONNECT says GET.
@@ -416,10 +408,8 @@ pub(super) fn check_response(
         check_response_field(&f)?;
         // RFC 9110 section 9.3.6 ignores Content-Length on a tunnel.
         if f.name == b"content-length" && !matches!(status, Some((_, ResponseKind::HandOff(_)))) {
-            let n = crate::grammar::parse_decimal(f.value).ok_or(Malformed::ContentLength)?;
-            if content_length.replace(n).is_some() {
-                return Err(Malformed::ContentLength);
-            }
+            crate::grammar::add_content_length(&mut content_length, f.value)
+                .map_err(|_| Malformed::ContentLength)?;
         }
     }
     let (field, kind) = status.ok_or(Malformed::Status)?;

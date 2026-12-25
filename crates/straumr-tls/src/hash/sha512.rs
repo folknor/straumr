@@ -149,7 +149,10 @@ impl Compress<128> for Sha512Compression {
 /// `bmi2`-enabled x86_64 kernel). (See the SHA-256 `rotr` for the profile.)
 // Intentionally NOT `x.rotate_right(n)` - see the SHA-256 `rotr`.
 #[inline(always)]
-#[allow(clippy::manual_rotate)]
+#[allow(
+    clippy::manual_rotate,
+    reason = "inline the shift pair in debug builds"
+)]
 const fn rotr(x: u64, n: u32) -> u64 {
     (x >> n) | (x << (64 - n))
 }

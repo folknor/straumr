@@ -554,10 +554,11 @@ fn write_request(
             crate::InvalidState::NotPipelinable,
         ));
     }
-    out.extend_from_slice(request.method().as_str().as_bytes());
-    out.push(b' ');
-    out.extend_from_slice(request.target().as_bytes());
-    out.extend_from_slice(b" HTTP/1.1\r\n");
+    crate::wire::write_request_line(
+        out,
+        request.method().as_str().as_bytes(),
+        request.target().as_bytes(),
+    );
     out.extend_from_slice(request.fields());
     push_framing(out, encoder);
     if request.close {
@@ -1717,7 +1718,7 @@ mod tests {
         }
     }
 
-    /// T-21: a `101` switches only to a protocol the request offered (RFC
+    /// A `101` switches only to a protocol the request offered (RFC
     /// 9110 section 7.8); a back end answering an upgrade to something else
     /// must not take over the connection.
     #[test]

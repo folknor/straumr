@@ -13,7 +13,7 @@ use super::error::{CertificateReason, Fault};
 
 #[path = "public_suffix.rs"]
 mod public_suffix;
-pub use public_suffix::is_public_suffix;
+pub use public_suffix::registry_suffix;
 
 /// RFC 9525 uses only SAN identities. A CN cannot substitute for a SAN.
 #[cfg(test)]
@@ -88,9 +88,8 @@ pub(super) fn dns_name_matches(pattern: &str, host: &str) -> bool {
                 !label.is_empty()
                     && !rest.is_empty()
                     && rest.eq_ignore_ascii_case(suffix)
-                    && !is_public_suffix(suffix)
-                    && !is_public_suffix(host)
-                    && !public_suffix::is_exception(host)
+                    && matches!(ReferenceName::parse(host), Some(ReferenceName::Dns(name))
+                        if registry_suffix(&name).len() < suffix.len())
             }
             None => false,
         }

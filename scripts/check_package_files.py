@@ -1,53 +1,18 @@
 #!/usr/bin/env python3
 """Check Cargo's release file lists without building or publishing a crate."""
 
-import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 
 
-ROOT = Path(__file__).resolve().parents[1]
-LICENSES = ("LICENSE-APACHE", "LICENSE-MIT")
+# Brokkr runs Python isolated. Import only from this script directory.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from workspace import LICENSES, ROOT, cargo, published, report, run, workspace
+
 GENERATED = {"Cargo.toml", "Cargo.lock", ".cargo_vcs_info.json"}
 # What belongs to the repository and not to a package.
 REPOSITORY_ONLY = {"tests", "testdata", "tools", "autobahn", "proptest-regressions"}
-
-
-def run(*command, cwd=ROOT, warnings=None):
-    # Stay in brokkr's process group and under its deadline. Only intercept
-    # diagnostics when the release check wants to report warnings on success.
-    result = subprocess.run(command, cwd=cwd, stdin=subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE if warnings is not None else None)
-    if result.returncode:
-        if result.stderr:
-            sys.stderr.buffer.write(result.stderr)
-        sys.exit(f"{' '.join(command)} exited with {result.returncode}")
-    if warnings is not None:
-        warnings.update(line for line in result.stderr.decode(errors="replace").splitlines()
-                        if line.startswith("warning:") and "ignoring test " not in line)
-    return result.stdout
-
-
-def cargo(*args, warnings=None):
-    # Even package --list can resolve and update an existing workspace lock.
-    return run("cargo", *args, "--frozen", "--color", "never", warnings=warnings)
-
-
-def workspace():
-    # Cargo expands workspace globs, exclusions, inherited fields and renamed
-    # dependencies. With --no-deps it returns only workspace members.
-    data = json.loads(cargo("metadata", "--format-version=1", "--no-deps"))
-    return {pkg["name"]: pkg for pkg in data["packages"]}
-
-
-def published(packages):
-    # publish = false and publish = [] both become [] in metadata.
-    members = {name: pkg for name, pkg in packages.items() if pkg["publish"] != []}
-    if not members:
-        sys.exit("no publishable workspace members")
-    return members
 
 
 def sources(pkg):
@@ -95,11 +60,7 @@ def main():
         errors.extend(check_files(pkg, files))
         print(f"{name}: {len(files)} package files")
 
-    if errors:
-        print("\n".join(errors), file=sys.stderr)
-        return 1
-    print("package files ok")
-    return 0
+    return report(errors, "package files ok")
 
 
 if __name__ == "__main__":

@@ -268,7 +268,7 @@ impl ServerHello {
         let cipher_suite = CipherSuite(c.u16()?);
         let compression = c.u8()?;
         if compression != 0 {
-            return Err(Error::Decode);
+            return Err(Error::IllegalParameter);
         }
         // RFC 5246 §7.4.1.3: a server without extensions can leave out their
         // length as well.

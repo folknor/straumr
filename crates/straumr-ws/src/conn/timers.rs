@@ -281,8 +281,7 @@ impl Connection {
                 }
                 // Only draining or waiting for EOF. The protocol outcome
                 // was already delivered, so there is no second error.
-                self.expire_transport();
-                straumr_diagnostics::report!(straumr_diagnostics::Event::WsCloseTimeout);
+                self.expire_transport(false);
             }
         }
         if self.state() == State::Closed {

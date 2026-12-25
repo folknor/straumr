@@ -146,15 +146,12 @@ pub(super) fn read(end: &straumr_http::Cutoff) -> crate::Result<Option<SystemSet
     };
     static READS: async_lock::Semaphore =
         async_lock::Semaphore::new(crate::tuning::SETTINGS_READERS);
-    let slot = READS
-        .try_acquire()
-        .ok_or(Error::MacOsSettings(Failure::ReaderCapacity))?;
-    aside(end, move || {
-        let _slot = slot;
+    aside(end, &READS, move |_slot| {
         super::cfnetwork::settings().map(|values| settings(&values))
     })
     .map_err(|why| {
         Error::MacOsSettings(match why {
+            Unanswered::Capacity => Failure::ReaderCapacity,
             Unanswered::Expired => Failure::Deadline,
             Unanswered::Gone => Failure::Stopped,
             Unanswered::Start(_error) => Failure::WorkerStart,

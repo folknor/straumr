@@ -441,7 +441,7 @@ impl core::fmt::Display for Error {
             Error::InappropriateFallback => {
                 f.write_str("TLS_FALLBACK_SCSV offered below our maximum version")
             }
-            Error::CertificateRequired => f.write_str("server required a client certificate"),
+            Error::CertificateRequired => f.write_str("client certificate required"),
             Error::NoVerificationTime => {
                 f.write_str("no clock reading or verification_time to check certificates at")
             }

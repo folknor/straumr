@@ -37,7 +37,7 @@ use std::{
     error::Error,
     io,
     net::TcpStream,
-    sync::{Arc, PoisonError, RwLock},
+    sync::{Arc, Mutex, PoisonError, RwLock},
     time::{Duration, Instant},
 };
 /// The TLS crate, for [`ServerConfig`] and its types.
@@ -315,7 +315,12 @@ impl Info {
 
 /// Starts TLS on accepted connections. Clones share one configuration.
 #[derive(Clone)]
-pub struct Acceptor(Arc<RwLock<Arc<Offers>>>);
+pub struct Acceptor(Arc<Shared>);
+
+struct Shared {
+    writers: Mutex<()>,
+    offers: RwLock<Arc<Offers>>,
+}
 
 /// One configuration for drivers of either kind.
 struct Offers {
@@ -362,7 +367,10 @@ impl Acceptor {
     /// whatever else the thread runs. Nobody here would sign by hand for a
     /// [`SigningKey::External`], so that is an error.
     pub fn with_config(config: &ServerConfig) -> io::Result<Self> {
-        Ok(Self(Arc::new(RwLock::new(prepare(config)?))))
+        Ok(Self(Arc::new(Shared {
+            writers: Mutex::new(()),
+            offers: RwLock::new(prepare(config)?),
+        })))
     }
 
     /// Swap the certificate. Handshakes that start later use it. Connections
@@ -370,16 +378,31 @@ impl Acceptor {
     /// old certificate goes with it. The policy stays, and one that does not let the new
     /// identity sign is an error. On error nothing changes.
     pub fn set_identity(&self, identity: Identity) -> io::Result<()> {
-        let mut slot = self.0.write().unwrap_or_else(PoisonError::into_inner);
-        let config = slot.all.to_builder().identity(identity.0).build();
-        *slot = prepare(&config.map_err(invalid)?)?;
+        // Serialize rotations while handshakes keep using the current offers.
+        let _writer = self
+            .0
+            .writers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let current = self.offers();
+        let config = current.all.to_builder().identity(identity.0).build();
+        let next = prepare(&config.map_err(invalid)?)?;
+        *self
+            .0
+            .offers
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = next;
         Ok(())
+    }
+
+    fn offers(&self) -> Arc<Offers> {
+        Arc::clone(&self.0.offers.read().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// For a driver that speaks HTTP/2 or does not.
     pub(crate) fn connection(&self, http2: bool) -> Connection {
         // Building the connection must not hold up a swap.
-        let offers = Arc::clone(&self.0.read().unwrap_or_else(PoisonError::into_inner));
+        let offers = self.offers();
         Connection::server(if http2 { &offers.all } else { &offers.http1 })
     }
 
@@ -546,11 +569,11 @@ mod tests {
     fn a_refused_identity_leaves_the_old_one() {
         let generated = || Identity::self_signed(&["localhost"]).unwrap();
         let acceptor = Acceptor::private(generated()).unwrap();
-        let before = Arc::clone(&acceptor.0.read().unwrap());
+        let before = acceptor.offers();
         let refused = Some(&tls::ConfigError::IdentityNotPermitted);
         let error = acceptor.set_identity(p256()).unwrap_err();
         assert_eq!(config_error(&error), refused);
-        assert!(Arc::ptr_eq(&before, &acceptor.0.read().unwrap()));
+        assert!(Arc::ptr_eq(&before, &acceptor.offers()));
         acceptor.set_identity(generated()).unwrap();
         // The policy is still the private one.
         let error = acceptor.set_identity(p256()).unwrap_err();

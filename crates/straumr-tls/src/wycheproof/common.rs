@@ -20,7 +20,7 @@ pub enum Expected {
     Valid,
     Invalid,
     /// Legal-but-discouraged input (e.g. a non-canonical encoding). The
-    /// implementation may accept or reject; a harness may tighten this per
+    /// implementation may accept or reject. The suite must decide per
     /// flag.
     Acceptable,
 }
@@ -46,7 +46,7 @@ impl Fields {
                 } else {
                     format!("{v} {tail}")
                 };
-                out.push((k.to_string(), percent_decode(&v)));
+                out.push((k.to_string(), v));
                 break;
             }
             out.push((k.to_string(), percent_decode(v)));
@@ -234,8 +234,8 @@ pub struct Tally {
 
 /// Runs every case of `file` through `f` and asserts the outcome matches
 /// the expected result: `valid` must be [`Outcome::Accepted`], `invalid`
-/// must be [`Outcome::Rejected`], `acceptable` may be either unless
-/// `strict_acceptable(case)` says it must be rejected.
+/// must be [`Outcome::Rejected`]. Each `acceptable` case needs an explicit
+/// decision from the family policy.
 ///
 /// The tightening rules stay with their algorithm family on purpose
 /// (`rsa::policy`, `ec_agree::ecdh_strict` and `xdh_strict`): Wycheproof
@@ -253,19 +253,24 @@ where
     for group in &file.groups {
         for case in &group.tests {
             let outcome = f(&group.fields, case);
-            let mut expected = case.expected();
-            if expected == Expected::Acceptable
-                && let Some(e) = strict(&group.fields, case)
-            {
-                expected = e;
-            }
-            let ok = match (outcome, expected) {
-                (Outcome::Wrong(_), _) => false,
-                (Outcome::Accepted, Expected::Valid) => true,
-                (Outcome::Rejected, Expected::Invalid) => true,
-                (_, Expected::Acceptable) => true,
-                _ => false,
+            let expected = match case.expected() {
+                Expected::Acceptable => strict(&group.fields, case)
+                    .filter(|e| *e != Expected::Acceptable)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{}: undecided acceptable tcId {} flags={:?} comment={:?}",
+                            file.name,
+                            case.tc_id(),
+                            case.flags(),
+                            case.comment()
+                        )
+                    }),
+                other => other,
             };
+            let ok = matches!(
+                (outcome, expected),
+                (Outcome::Accepted, Expected::Valid) | (Outcome::Rejected, Expected::Invalid)
+            );
             if ok {
                 match case.expected() {
                     Expected::Valid => tally.valid += 1,
@@ -307,7 +312,7 @@ where
     tally
 }
 
-/// [`run_with`] with no tightening of `acceptable` cases.
+/// [`run_with`] for files that must contain no `acceptable` cases.
 pub fn run<F>(file: &TestFile, f: F) -> Tally
 where
     F: FnMut(&Fields, &Fields) -> Outcome,
@@ -387,5 +392,72 @@ pub fn check_eq(actual: &[u8], expected: &[u8], what: &'static str) -> Outcome {
         Outcome::Accepted
     } else {
         Outcome::Wrong(what)
+    }
+}
+
+#[test]
+fn comments_are_literal() {
+    let fields = Fields::parse("label=a%20b comment=literal %41");
+    assert_eq!(fields.str("label"), "a b");
+    assert_eq!(fields.comment(), "literal %41");
+}
+
+#[test]
+#[should_panic(expected = "undecided acceptable tcId 1")]
+fn acceptable_requires_policy() {
+    let file = TestFile {
+        name: "example".to_string(),
+        groups: vec![Group {
+            tests: vec![Fields::parse("tcId=1 result=acceptable")],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    run(&file, |_, _| Outcome::Accepted);
+}
+
+#[test]
+fn vector_inventory() {
+    use std::collections::BTreeSet;
+
+    let converter = include_str!("../../tools/wycheproof/convert.py");
+    let (_, list) = converter.split_once("INCLUDE = [").unwrap();
+    let (list, _) = list.split_once(']').unwrap();
+    let included: BTreeSet<_> = list
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| entry.trim_matches('"').to_string())
+        .collect();
+    let mut files = BTreeSet::new();
+    for entry in std::fs::read_dir(vector_path("").parent().unwrap()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "txt") {
+            files.insert(path.file_stem().unwrap().to_str().unwrap().to_string());
+        }
+    }
+    assert_eq!(
+        files, included,
+        "vector files differ from converter INCLUDE"
+    );
+
+    // Suites use string literals or stringify! on macro arguments. Match
+    // whole tokens so a longer parameterized variant cannot cover its base.
+    let suites = [
+        include_str!("aead.rs"),
+        include_str!("ec_agree.rs"),
+        include_str!("ecdsa.rs"),
+        include_str!("mac_kdf.rs"),
+        include_str!("pq.rs"),
+        include_str!("rsa.rs"),
+    ];
+    let tokens: BTreeSet<_> = suites
+        .iter()
+        .flat_map(|source| source.lines())
+        .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
+        .flat_map(|code| code.split(|c: char| !c.is_ascii_alphanumeric() && c != '_'))
+        .collect();
+    for name in files {
+        assert!(tokens.contains(name.as_str()), "unused vector file {name}");
     }
 }

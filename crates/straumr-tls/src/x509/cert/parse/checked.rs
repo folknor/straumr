@@ -63,7 +63,7 @@ impl<'a> Frame<'a> {
             sig_algid,
             signature,
         } = Certificate::read_parts(der)?;
-        let mut seq = Reader::new(tbs).read_sequence()?;
+        let mut seq = Reader::only_sequence(tbs)?;
         let version = Certificate::read_version(&mut seq)?;
         let serial = Certificate::read_serial(&mut seq)?;
         if seq.read_element()? != sig_algid || signature.is_empty() {
@@ -81,7 +81,7 @@ impl<'a> Frame<'a> {
         let subject = seq.read_element()?;
         let (common_name, subject_emails) = read_subject(&mut Reader::new(subject))?;
         let spki = seq.read_element()?;
-        let mut key = Reader::new(spki).read_sequence()?;
+        let mut key = Reader::only_sequence(spki)?;
         read_opaque_algorithm(&mut key)?;
         if key.read_bit_string()?.is_empty() {
             return Err(Error::Malformed);

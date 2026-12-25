@@ -13,9 +13,12 @@ features and are skipped.
 from pathlib import Path
 import re
 import sys
-import tomllib
 
-ROOT = Path("crates/straumr-tls")
+# Brokkr runs Python isolated. Import only from this script directory.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from workspace import ROOT, read, report
+
+TLS = ROOT / "crates/straumr-tls"
 
 CFG = re.compile(r'(?<![\w_])feature\s*=\s*"([^"]+)"')
 BEFORE = re.compile(r"`([A-Za-z0-9_-]+)`\s+feature\b")
@@ -24,14 +27,14 @@ FLAG = re.compile(r"--features[ =]([A-Za-z0-9_,-]+)")
 
 
 def main():
-    manifest = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+    manifest = read(TLS / "Cargo.toml")
     declared = set(manifest.get("features", {}))
     declared.update(
         name for name, spec in manifest.get("dependencies", {}).items()
         if isinstance(spec, dict) and spec.get("optional")
     )
     errors = []
-    files = sorted(ROOT.rglob("*.rs")) + sorted(ROOT.rglob("*.md"))
+    files = sorted(TLS.rglob("*.rs")) + sorted(TLS.rglob("*.md"))
     for path in files:
         text = path.read_text(encoding="utf-8")
         for number, line in enumerate(text.splitlines(), 1):
@@ -49,12 +52,8 @@ def main():
                 names.extend(match.group(1).split(","))
             for name in names:
                 if name and name not in declared:
-                    errors.append(f"{path}:{number}: undeclared feature `{name}`")
-    if errors:
-        print("\n".join(errors), file=sys.stderr)
-        return 1
-    print("tls features ok")
-    return 0
+                    errors.append(f"{path.relative_to(ROOT)}:{number}: undeclared feature `{name}`")
+    return report(errors, "tls features ok")
 
 
 if __name__ == "__main__":

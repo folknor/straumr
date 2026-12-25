@@ -7,6 +7,8 @@ use straumr_http::Cutoff;
 /// Why there is no result.
 #[derive(Debug)]
 pub(crate) enum Unanswered {
+    /// Every place is taken, by work that may have been left behind.
+    Capacity,
     /// The time is up. The work may still be at it, or was never begun.
     Expired,
     /// The work panicked.
@@ -17,21 +19,46 @@ pub(crate) enum Unanswered {
 /// Runs `work` on a thread of its own, which is left behind if it does not
 /// return by `end`.
 ///
-/// Whoever calls this bounds the number of such threads: a permit, taken before
-/// and at once or not at all, belongs into `work`. So it is held until the work
-/// is over, also when nobody waits for it any more, and it is free again before
-/// the result is there. Waiting for a permit would be charged to the lookup and
-/// would hold one of the few places for lookups.
+/// `places` bounds the number of such threads. The work gets a permit of it, taken
+/// at once or not at all, and holds it until it is over, also when nobody waits for
+/// it any more. It is free again before the result is there. Waiting for a permit
+/// would be charged to the lookup and would hold one of the few places for lookups.
 ///
 /// Work of several steps has to look at `end` before each of them, since what
 /// held up one can let go hours later.
 pub(crate) fn aside<T: Send + 'static>(
     end: &Cutoff,
-    work: impl FnOnce() -> T + Send + 'static,
+    places: &'static async_lock::Semaphore,
+    work: impl FnOnce(async_lock::SemaphoreGuard<'static>) -> T + Send + 'static,
 ) -> Result<T, Unanswered> {
     if end.expired() {
         return Err(Unanswered::Expired);
     }
+    let slot = places.try_acquire().ok_or(Unanswered::Capacity)?;
+    spawn(end, move || work(slot))
+}
+
+/// Reads the output of a helper under the place that its supervisor has, which is
+/// taken until both are done.
+#[cfg(any(
+    all(unix, any(test, not(target_os = "macos"))),
+    all(feature = "pac", any(test, not(any(windows, target_os = "macos"))))
+))]
+pub(crate) fn read_output<T: Send + 'static>(
+    end: &Cutoff,
+    slot: std::sync::Arc<async_lock::SemaphoreGuard<'static>>,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Unanswered> {
+    spawn(end, move || {
+        let _slot = slot;
+        work()
+    })
+}
+
+fn spawn<T: Send + 'static>(
+    end: &Cutoff,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Unanswered> {
     let (tx, rx) = async_channel::bounded(1);
     let until = end.clone();
     thread::Builder::new()
@@ -107,39 +134,32 @@ mod tests {
         static PLACES: async_lock::Semaphore = async_lock::Semaphore::new(1);
         let slot = || PLACES.try_acquire();
         for _ in 0..200 {
-            let held = slot().unwrap();
             let end = Cutoff::after(Arc::new(SystemClock), LONG);
-            let done = aside(&end, move || {
-                let _slot = held;
-                7
-            });
+            let done = aside(&end, &PLACES, |_| 7);
             assert!(matches!(done, Ok(7)));
             assert!(slot().is_some());
         }
-        let held = slot().unwrap();
         let (release, hold) = mpsc::channel::<()>();
         // The time is up once the work has begun, however late that is.
         let clock = Arc::new(crate::testing::Manual::new());
         let short = Cutoff::after(Arc::<crate::testing::Manual>::clone(&clock), LONG);
-        let left = aside(&short, move || {
-            let _slot = held;
+        let left = aside(&short, &PLACES, move |_slot| {
             clock.pass(LONG);
             let _released = hold.recv();
         });
         assert!(matches!(left, Err(Unanswered::Expired)));
         assert!(slot().is_none());
+        let live = Cutoff::after(Arc::new(SystemClock), LONG);
+        let full = aside::<()>(&live, &PLACES, |_| panic!("no free place"));
+        assert!(matches!(full, Err(Unanswered::Capacity)));
         drop(release);
         let begun = crate::tuning::monotonic_now();
         while slot().is_none() {
             assert!(begun.elapsed() < LONG);
             thread::sleep(Duration::from_millis(1));
         }
-        let held = slot().unwrap();
         let end = Cutoff::after(Arc::new(SystemClock), LONG);
-        let broken = aside(&end, move || {
-            let _slot = held;
-            panic!("the work")
-        });
+        let broken = aside(&end, &PLACES, |_slot| panic!("the work"));
         assert!(matches!(broken, Err::<(), _>(Unanswered::Gone)));
         assert!(slot().is_some());
     }
@@ -172,7 +192,8 @@ mod tests {
             });
             let end = Cutoff::after(clock, Duration::from_secs(1));
             let (began, begins) = mpsc::channel();
-            let result = aside(&end, move || began.send(()).unwrap());
+            static PLACE: async_lock::Semaphore = async_lock::Semaphore::new(1);
+            let result = aside(&end, &PLACE, move |_| began.send(()).unwrap());
             assert!(matches!(result, Err(Unanswered::Expired)));
             // Ends with the thread, which has the other end.
             assert!(begins.recv().is_err(), "{in_time}");

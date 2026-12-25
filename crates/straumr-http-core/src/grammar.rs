@@ -326,6 +326,18 @@ pub fn is_protocol(s: &[u8]) -> bool {
     }
 }
 
+/// Record a single decimal length, rejecting even identical duplicates.
+pub(crate) fn add_content_length(
+    slot: &mut Option<u64>,
+    value: &[u8],
+) -> Result<(), crate::PeerError> {
+    if slot.is_some() {
+        return Err(crate::PeerError::DuplicateContentLength);
+    }
+    *slot = Some(parse_decimal(value).ok_or(crate::PeerError::InvalidContentLength)?);
+    Ok(())
+}
+
 /// Parses `1*DIGIT` into a `u64`, refusing signs, spaces, and overflow.
 ///
 /// # Examples

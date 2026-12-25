@@ -419,9 +419,7 @@ pub fn reconstruct_precert_tbs(cert: &Certificate) -> Result<Vec<u8>, Error> {
 fn rebuild_tbs_without(tbs_der: &[u8], remove_oids: &[&[u64]]) -> Result<Vec<u8>, Error> {
     use crate::der::{encode_context, encode_sequence, parse_oid, tag};
 
-    let mut outer = Reader::new(tbs_der);
-    let mut seq = outer.read_sequence()?;
-    outer.finish()?;
+    let mut seq = Reader::only_sequence(tbs_der)?;
 
     // Collect the leading fields verbatim (everything up to, but not
     // including, the [3] extensions wrapper): version[0]?, serial, sigalg,
@@ -454,16 +452,13 @@ fn rebuild_tbs_without(tbs_der: &[u8], remove_oids: &[&[u64]]) -> Result<Vec<u8>
     };
     seq.finish()?;
 
-    let mut ew = Reader::new(exts_wrapper);
-    let mut exts = ew.read_sequence()?;
-    ew.finish()?;
+    let mut exts = Reader::only_sequence(exts_wrapper)?;
 
     let mut kept: Vec<u8> = Vec::new();
     while !exts.is_empty() {
         let ext_tlv = exts.read_element()?;
         // Peek the extension's OID without consuming the whole TLV body.
-        let mut er = Reader::new(ext_tlv);
-        let mut es = er.read_sequence()?;
+        let mut es = Reader::only_sequence(ext_tlv)?;
         let id = parse_oid(es.read_oid()?)?;
         let remove = remove_oids.contains(&id.as_slice());
         if !remove {

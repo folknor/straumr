@@ -136,7 +136,7 @@ fn tls12_initial_record_uses_compatibility_version_only_for_client_hello() {
         client.send(b"x").unwrap();
         let mut record = client.pop().unwrap();
         record[2] = 1;
-        assert_eq!(server.feed(&record), Err(Error::UnsupportedVersion));
+        assert_eq!(server.feed(&record), Err(Error::IllegalParameter));
     }
 }
 

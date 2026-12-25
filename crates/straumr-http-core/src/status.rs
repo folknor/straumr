@@ -287,7 +287,7 @@ pub fn write_refusal_head<O: crate::Output + ?Sized>(out: &mut O, status: Refusa
 /// table for a registered code, the parts otherwise (an unregistered code
 /// still gets the space after it, RFC 9112 section 4).
 #[inline]
-pub(crate) fn write_status_line<O: crate::Output + ?Sized>(out: &mut O, status: Status) {
+pub fn write_status_line<O: crate::Output + ?Sized>(out: &mut O, status: Status) {
     if let Some(line) = status_line(status) {
         out.put(line);
     } else {

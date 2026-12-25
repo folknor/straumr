@@ -104,6 +104,7 @@ mod conn;
 mod dial;
 mod ending;
 mod error;
+mod fields;
 pub mod frame;
 mod grammar;
 mod head;

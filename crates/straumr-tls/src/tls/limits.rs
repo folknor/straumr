@@ -34,7 +34,8 @@ pub(crate) const MAX_QUIET_BYTES: usize = 1 << 20;
 
 /// Handshake and other non-application messages the record core accepts in a
 /// row without application data. Counted per message, not per fragment, so a
-/// fragmented certificate counts once.
+/// fragmented certificate counts once. A `KeyUpdate` that answers a request of
+/// ours does not count.
 pub(crate) const MAX_QUIET_MESSAGES: u16 = 1024;
 
 /// Consecutive zero-length records the record core accepts before failing
@@ -59,13 +60,14 @@ pub(crate) const MAX_PENDING_OUTPUT: usize = 4 * 1024 * 1024;
 /// The rule is a bound on the *run* of back-to-back updates, not a lifetime
 /// count: a `KeyUpdate` that was the only record deprotected under the read
 /// key it retires (the read sequence number is at most 1 when it is
-/// processed - this also covers several `KeyUpdate`s coalesced into one
-/// record) extends the run; any other record under that key - application
+/// processed) extends the run; any other record under that key - application
 /// data, a ticket, an alert - resets it to zero. Once a run exceeds this
 /// constant the connection is failed as `PeerFlood`. A peer that
 /// rekeys on a timer over live traffic is therefore never limited, however
 /// long the connection lives; only a peer sending nothing but `KeyUpdate`s,
-/// sixty-five in a row, is cut off. (A legitimate peer that rekeys
+/// sixty-five in a row, is cut off. One that hides them from this count, by
+/// splitting each over two records for instance, is cut off by
+/// [`MAX_QUIET_MESSAGES`]. (A legitimate peer that rekeys
 /// *because* the key is nearing its per-key record cap always has traffic
 /// under it.)
 pub(crate) const MAX_CONSECUTIVE_KEY_UPDATES: u32 = 64;

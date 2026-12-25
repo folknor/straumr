@@ -227,7 +227,7 @@ impl Engine for H2Engine {
                         ErrorKind::ConnectionClosed
                     }
                     conn::SendError::Field(_) => ErrorKind::Invalid,
-                    _ => ErrorKind::Local(LocalKind::Invariant),
+                    _ => return Error::invariant_from(e),
                 };
                 Error::with_source(kind, e)
             })?;
@@ -240,7 +240,7 @@ impl Engine for H2Engine {
             let kind = match e {
                 conn::SendError::Closed | conn::SendError::UnknownStream => ErrorKind::Transport,
                 // The reader is held to the length.
-                _ => ErrorKind::Local(LocalKind::Invariant),
+                _ => return Error::invariant_from(e),
             };
             Error::with_source(kind, e)
         })

@@ -156,7 +156,7 @@ pub struct OcspSingleResponse {
     /// The hash input is the complete DER `Name` element, which is what
     /// OpenSSL and every deployed responder compute; an earlier version of
     /// this comment claimed the tag and length were excluded, but the code
-    /// (see `hash_pair` / [`OcspResponse::find_response_for`]) has always
+    /// (see `OcspHash` / [`OcspResponse::find_response_for`]) has always
     /// hashed the full TLV and is the correct side of that discrepancy.
     ///
     /// Note that no round-trip test can catch a "fix" in the other direction:
@@ -416,9 +416,7 @@ impl OcspResponse {
     /// Wraps existing OCSP-response DER. Validates only that the outer
     /// structure is a single SEQUENCE with no trailing bytes.
     pub fn from_der(der: Vec<u8>) -> Result<Self, Error> {
-        let mut r = Reader::new(&der);
-        r.read_sequence()?;
-        r.finish()?;
+        Reader::only_sequence(&der)?;
         Ok(OcspResponse { der })
     }
 
@@ -441,8 +439,7 @@ impl OcspResponse {
 
     /// Top-level `responseStatus`.
     pub fn response_status(&self) -> Result<OcspResponseStatus, Error> {
-        let mut outer = Reader::new(&self.der);
-        let mut seq = outer.read_sequence()?;
+        let mut seq = Reader::only_sequence(&self.der)?;
         OcspResponseStatus::from_u8(seq.read_enumerated()?)
     }
 
@@ -463,8 +460,7 @@ impl OcspResponse {
         // The OCSPResponse SEQUENCE ends here - reject trailing fields, for
         // parity with Certificate / CRL strictness.
         seq.finish()?;
-        let mut rb = Reader::new(rb_tlv);
-        let mut rb_seq = rb.read_sequence()?;
+        let mut rb_seq = Reader::only_sequence(rb_tlv)?;
         let resp_type = parse_oid(rb_seq.read_oid()?)?;
         if resp_type.as_slice() != oid::ID_PKIX_OCSP_BASIC {
             return Err(Error::UnsupportedAlgorithm);
@@ -472,8 +468,6 @@ impl OcspResponse {
         // `response OCTET STRING` whose content is the BasicOCSPResponse DER.
         let basic = rb_seq.read_octet_string()?;
         rb_seq.finish()?;
-        // ...and the `[0]` EXPLICIT wrapper holds exactly one ResponseBytes.
-        rb.finish()?;
         Ok(Some(basic))
     }
 
@@ -558,7 +552,7 @@ impl OcspResponse {
     /// what a version other than v1 would mean by them, so that is refused, as
     /// it is in a certificate and a CRL. DER leaves v1 out, and some spell it.
     fn response_data(&self) -> Result<Reader<'_>, Error> {
-        let mut data = Reader::new(self.basic_parts()?.tbs).read_sequence()?;
+        let mut data = Reader::only_sequence(self.basic_parts()?.tbs)?;
         if data.peek_tag() == Some(tag::context(0)) {
             let mut version = Reader::new(data.read_tlv(tag::context(0))?);
             if version.read_integer_bytes()? != [0] {
@@ -612,8 +606,7 @@ impl OcspResponse {
         let Some(certs) = self.basic_parts()?.certs_inner else {
             return Ok(found);
         };
-        let mut outer = Reader::new(certs);
-        let mut list = outer.read_sequence()?;
+        let mut list = Reader::only_sequence(certs)?;
         let mut index = 0;
         while !list.is_empty() {
             let der = list.read_element()?;
@@ -667,13 +660,10 @@ impl OcspResponse {
         read_generalized_time(&mut td)?;
         // responses
         let responses_tlv = td.read_element()?;
-        let mut rr = Reader::new(responses_tlv);
-        let mut rseq = rr.read_sequence()?;
+        let mut rseq = Reader::only_sequence(responses_tlv)?;
         while !rseq.is_empty() {
             out.push(read_single_response(&mut rseq)?);
         }
-        // No trailing bytes after the responses SEQUENCE TLV.
-        rr.finish()?;
         // responseExtensions [1] EXPLICIT Extensions OPTIONAL - the values are
         // not surfaced here (see `nonce()`), but the block must still be
         // walked: RFC 6960 inherits the X.509 §4.2 rule that a critical
@@ -707,8 +697,7 @@ impl OcspResponse {
             return Ok(None);
         }
         let wrapper = td.read_tlv(tag::context(1))?;
-        let mut outer_ext = Reader::new(wrapper);
-        let mut exts = outer_ext.read_sequence()?;
+        let mut exts = Reader::only_sequence(wrapper)?;
         while !exts.is_empty() {
             let mut ext = exts.read_sequence()?;
             let id = parse_oid(ext.read_oid()?)?;
@@ -823,7 +812,12 @@ impl OcspResponse {
             row.serial == *serial
                 && hashed
                     .entry(row.hash_alg_oid.clone())
-                    .or_insert_with_key(|alg| hash_pair(alg, issuer_name_tlv, issuer_key_bits))
+                    .or_insert_with_key(|alg| {
+                        // Unknown wire algorithms cannot match this certificate.
+                        OcspHash::from_oid(alg).map(|hash| {
+                            (hash.digest(issuer_name_tlv), hash.digest(issuer_key_bits))
+                        })
+                    })
                     .as_ref()
                     .is_some_and(|(name, key)| {
                         row.issuer_name_hash == *name && row.issuer_key_hash == *key
@@ -879,9 +873,7 @@ fn read_generalized_time(r: &mut Reader<'_>) -> Result<Time, Error> {
 
 /// Reads one `SingleResponse` row.
 fn read_single_response(reader: &mut Reader<'_>) -> Result<OcspSingleResponse, Error> {
-    let entry = reader.read_element()?;
-    let mut r = Reader::new(entry);
-    let mut s = r.read_sequence()?;
+    let mut s = reader.read_sequence()?;
 
     // CertID ::= SEQUENCE { hashAlgorithm, issuerNameHash, issuerKeyHash, serialNumber }
     let mut cert_id = s.read_sequence()?;
@@ -961,7 +953,6 @@ fn read_single_response(reader: &mut Reader<'_>) -> Result<OcspSingleResponse, E
         let wrapper = s.read_tlv(tag::context(1))?;
         reject_unknown_critical_exts(wrapper)?;
     }
-    // No trailing bytes after the SingleResponse SEQUENCE.
     s.finish()?;
 
     Ok(OcspSingleResponse {
@@ -987,9 +978,7 @@ fn read_single_response(reader: &mut Reader<'_>) -> Result<OcspSingleResponse, E
 /// (§4.4.8), both of which *qualify* the asserted status - is fatal when
 /// critical. Non-critical extensions are ignored, as the RFC allows.
 fn reject_unknown_critical_exts(wrapper: &[u8]) -> Result<(), Error> {
-    let mut outer = Reader::new(wrapper);
-    let mut exts = outer.read_sequence()?;
-    outer.finish()?;
+    let mut exts = Reader::only_sequence(wrapper)?;
     while !exts.is_empty() {
         let mut ext = exts.read_sequence()?;
         let id = parse_oid(ext.read_oid()?)?;
@@ -1003,22 +992,89 @@ fn reject_unknown_critical_exts(wrapper: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
-/// Hashes `(name_tlv, key_bits)` under `hash_alg_oid`. `name_tlv` MUST be the
-/// full DER `Name` TLV (tag + length + content) - RFC 6960 §4.1.1 specifies
-/// `issuerNameHash` as the hash of the complete `Name`, which is what every
-/// conformant responder (OpenSSL, Let's Encrypt) computes. Returns `None` for
-/// unsupported OIDs (the caller skips that row).
-fn hash_pair(hash_alg_oid: &[u64], name_tlv: &[u8], key_bits: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
-    if hash_alg_oid == oid::ID_SHA1 {
-        Some((sha1(name_tlv).to_vec(), sha1(key_bits).to_vec()))
-    } else if hash_alg_oid == oid::ID_SHA256 {
-        Some((sha256(name_tlv).to_vec(), sha256(key_bits).to_vec()))
-    } else if hash_alg_oid == oid::ID_SHA384 {
-        Some((sha384(name_tlv).to_vec(), sha384(key_bits).to_vec()))
-    } else if hash_alg_oid == oid::ID_SHA512 {
-        Some((sha512(name_tlv).to_vec(), sha512(key_bits).to_vec()))
-    } else {
-        None
+/// Digest for the two issuer hashes in an OCSP CertID.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OcspHash {
+    /// RFC 6960 interoperability default.
+    Sha1,
+    /// SHA-256.
+    Sha256,
+    /// SHA-384.
+    Sha384,
+    /// SHA-512.
+    Sha512,
+}
+
+impl OcspHash {
+    fn oid(self) -> &'static [u64] {
+        match self {
+            Self::Sha1 => oid::ID_SHA1,
+            Self::Sha256 => oid::ID_SHA256,
+            Self::Sha384 => oid::ID_SHA384,
+            Self::Sha512 => oid::ID_SHA512,
+        }
+    }
+
+    fn from_oid(arcs: &[u64]) -> Option<Self> {
+        [Self::Sha1, Self::Sha256, Self::Sha384, Self::Sha512]
+            .into_iter()
+            .find(|hash| hash.oid() == arcs)
+    }
+
+    fn digest(self, bytes: &[u8]) -> Vec<u8> {
+        match self {
+            Self::Sha1 => sha1(bytes).to_vec(),
+            Self::Sha256 => sha256(bytes).to_vec(),
+            Self::Sha384 => sha384(bytes).to_vec(),
+            Self::Sha512 => sha512(bytes).to_vec(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CertId {
+    // RFC 6960 §4.1.1 hashes the complete issuer Name TLV.
+    issuer_name_tlv: Vec<u8>,
+    issuer_key_bits: Vec<u8>,
+    serial: SerialNumber,
+    hash: OcspHash,
+}
+
+impl CertId {
+    fn new(leaf: &Certificate, issuer: &Certificate) -> Result<Self, Error> {
+        Ok(Self {
+            issuer_name_tlv: leaf.issuer_der()?.to_vec(),
+            issuer_key_bits: issuer.subject_public_key_bits()?.to_vec(),
+            serial: leaf.serial_number()?,
+            hash: OcspHash::Sha1,
+        })
+    }
+
+    fn to_der(&self) -> Vec<u8> {
+        let mut body = ocsp_hash_algid(self.hash.oid());
+        body.extend_from_slice(&encode_octet_string(
+            &self.hash.digest(&self.issuer_name_tlv),
+        ));
+        body.extend_from_slice(&encode_octet_string(
+            &self.hash.digest(&self.issuer_key_bits),
+        ));
+        body.extend_from_slice(&encode_integer(self.serial.magnitude()));
+        encode_sequence(&body)
+    }
+}
+
+fn checked_nonce(bytes: &[u8], minimum: usize) -> Result<Vec<u8>, Error> {
+    if !(minimum..=MAX_NONCE).contains(&bytes.len()) {
+        return Err(Error::Malformed);
+    }
+    Ok(bytes.to_vec())
+}
+
+fn nonce_extension(bytes: &[u8]) -> Extension {
+    Extension {
+        oid: oid::ID_PKIX_OCSP_NONCE.to_vec(),
+        critical: false,
+        value: encode_octet_string(bytes),
     }
 }
 
@@ -1028,9 +1084,7 @@ fn hash_pair(hash_alg_oid: &[u64], name_tlv: &[u8], key_bits: &[u8]) -> Option<(
 /// The counterpart of `Certificate::subject_public_key_bits` for an SPKI held
 /// outside a certificate (a trust anchor).
 fn spki_key_bits(spki_der: &[u8]) -> Result<&[u8], Error> {
-    let mut r = Reader::new(spki_der);
-    let mut spki = r.read_sequence()?;
-    r.finish()?;
+    let mut spki = Reader::only_sequence(spki_der)?;
     spki.read_sequence()?; // AlgorithmIdentifier
     let bits = spki.read_bit_string()?;
     spki.finish()?;
@@ -1053,16 +1107,11 @@ fn ocsp_hash_algid(arcs: &[u64]) -> Vec<u8> {
 /// out-of-band by the CA and emit DER blobs we just relay.
 #[derive(Clone, Debug)]
 pub struct OcspResponseBuilder {
-    /// The full DER `Name` TLV of the leaf's issuer field (RFC 6960 §4.1.1
-    /// hashes the complete TLV, not just the SEQUENCE body).
-    issuer_name_tlv: Vec<u8>,
-    issuer_key_bits: Vec<u8>,
-    serial: SerialNumber,
+    id: CertId,
     status: OcspCertStatus,
     this_update: Time,
     next_update: Option<Time>,
     produced_at: Option<Time>,
-    hash_alg_oid: &'static [u64],
     /// The issuer's own `Name` TLV, for a response signed by it.
     issuer_subject_tlv: Vec<u8>,
     responder_id_by_key: bool,
@@ -1114,14 +1163,11 @@ impl OcspResponseBuilder {
         status: OcspCertStatus,
     ) -> Result<Self, Error> {
         Ok(OcspResponseBuilder {
-            issuer_name_tlv: leaf.issuer_der()?.to_vec(),
-            issuer_key_bits: issuer.subject_public_key_bits()?.to_vec(),
-            serial: leaf.serial_number()?,
+            id: CertId::new(leaf, issuer)?,
             status,
             this_update,
             next_update,
             produced_at: None,
-            hash_alg_oid: oid::ID_SHA1,
             issuer_subject_tlv: issuer.subject_der()?.to_vec(),
             responder_id_by_key: true,
             responder: None,
@@ -1137,9 +1183,9 @@ impl OcspResponseBuilder {
     }
 
     /// Selects SHA-1, SHA-256, SHA-384 or SHA-512 for the two CertID hashes.
-    /// A byKey ResponderID always uses SHA-1. Unknown OIDs fail at sign time.
-    pub fn hash_algorithm(mut self, arcs: &'static [u64]) -> Self {
-        self.hash_alg_oid = arcs;
+    /// A byKey ResponderID always uses SHA-1.
+    pub fn hash_algorithm(mut self, hash: OcspHash) -> Self {
+        self.id.hash = hash;
         self
     }
 
@@ -1177,10 +1223,10 @@ impl OcspResponseBuilder {
     /// shape.
     ///
     /// Per RFC 9654 §2.1 the nonce body must be 1-128 octets; anything else is
-    /// rejected at sign time.
-    pub fn nonce(mut self, nonce: &[u8]) -> Self {
-        self.nonce = Some(nonce.to_vec());
-        self
+    /// rejected by this setter.
+    pub fn nonce(mut self, nonce: &[u8]) -> Result<Self, Error> {
+        self.nonce = Some(checked_nonce(nonce, MIN_RESPONSE_NONCE)?);
+        Ok(self)
     }
 
     /// Signs the response, producing a complete RFC 6960 `OCSPResponse` with
@@ -1219,20 +1265,7 @@ impl OcspResponseBuilder {
     /// [`prepare`](Self::prepare).
     fn build_tbs_response_data(&self) -> Result<Vec<u8>, Error> {
         // Compute CertID using the chosen hash algorithm.
-        let (name_hash, key_hash) = hash_pair(
-            self.hash_alg_oid,
-            &self.issuer_name_tlv,
-            &self.issuer_key_bits,
-        )
-        .ok_or(Error::UnsupportedAlgorithm)?;
-
-        // CertID body.
-        let mut cert_id_body = Vec::new();
-        cert_id_body.extend_from_slice(&ocsp_hash_algid(self.hash_alg_oid));
-        cert_id_body.extend_from_slice(&encode_octet_string(&name_hash));
-        cert_id_body.extend_from_slice(&encode_octet_string(&key_hash));
-        cert_id_body.extend_from_slice(&encode_integer(self.serial.magnitude()));
-        let cert_id = encode_sequence(&cert_id_body);
+        let cert_id = self.id.to_der();
 
         // CertStatus.
         let cert_status = match &self.status {
@@ -1276,7 +1309,7 @@ impl OcspResponseBuilder {
             .transpose()?;
         let (name, key_bits) = match &responder {
             Some(cert) => (cert.subject_der()?, cert.subject_public_key_bits()?),
-            None => (&self.issuer_subject_tlv[..], &self.issuer_key_bits[..]),
+            None => (&self.issuer_subject_tlv[..], &self.id.issuer_key_bits[..]),
         };
         let responder_id = if self.responder_id_by_key {
             // byKey [2] EXPLICIT KeyHash - KeyHash ::= OCTET STRING (SHA-1).
@@ -1292,22 +1325,9 @@ impl OcspResponseBuilder {
         td.extend_from_slice(&responder_id);
         td.extend_from_slice(&produced_at.to_generalized_time()?);
         td.extend_from_slice(&responses);
-        if let Some(nonce_bytes) = &self.nonce {
-            // RFC 9654 §2.1: nonce body is 1-128 octets; the extnValue OCTET
-            // STRING wraps an inner OCTET STRING that carries the nonce.
-            if !(MIN_RESPONSE_NONCE..=MAX_NONCE).contains(&nonce_bytes.len()) {
-                return Err(Error::Malformed);
-            }
-            let inner = encode_octet_string(nonce_bytes);
-            let nonce_ext = Extension {
-                oid: oid::ID_PKIX_OCSP_NONCE.to_vec(),
-                critical: false,
-                value: inner,
-            }
-            .to_der();
-            // responseExtensions [1] EXPLICIT SEQUENCE OF Extension.
-            let exts_seq = encode_sequence(&nonce_ext);
-            td.extend_from_slice(&encode_context(1, &exts_seq));
+        if let Some(bytes) = &self.nonce {
+            let extensions = super::extension::encode_extensions(&[nonce_extension(bytes)]);
+            td.extend_from_slice(&encode_context(1, &extensions));
         }
         Ok(encode_sequence(&td))
     }
@@ -1404,12 +1424,7 @@ pub struct OcspRequest {
 /// nonce (if any), then call [`build`](Self::build).
 #[derive(Clone, Debug)]
 pub struct OcspRequestBuilder {
-    /// The full DER `Name` TLV of the leaf's issuer field (RFC 6960 §4.1.1
-    /// hashes the complete TLV, not just the SEQUENCE body).
-    issuer_name_tlv: Vec<u8>,
-    issuer_key_bits: Vec<u8>,
-    serial: SerialNumber,
-    hash_alg_oid: &'static [u64],
+    id: CertId,
     nonce: Option<Vec<u8>>,
 }
 
@@ -1419,32 +1434,29 @@ impl OcspRequestBuilder {
     /// SHA-256 too but SHA-1 maximises interop).
     pub fn new(leaf: &Certificate, issuer: &Certificate) -> Result<Self, Error> {
         Ok(OcspRequestBuilder {
-            issuer_name_tlv: leaf.issuer_der()?.to_vec(),
-            issuer_key_bits: issuer.subject_public_key_bits()?.to_vec(),
-            serial: leaf.serial_number()?,
-            hash_alg_oid: oid::ID_SHA1,
+            id: CertId::new(leaf, issuer)?,
             nonce: None,
         })
     }
 
     /// Switches the CertID hash algorithm. Accepted: `id-sha1`, `id-sha256`,
-    /// `id-sha384`, `id-sha512`. Unknown OIDs are rejected at build time.
-    pub fn hash_algorithm(mut self, arcs: &'static [u64]) -> Self {
-        self.hash_alg_oid = arcs;
+    /// `id-sha384`, `id-sha512`.
+    pub fn hash_algorithm(mut self, hash: OcspHash) -> Self {
+        self.id.hash = hash;
         self
     }
 
     /// Embeds `nonce` verbatim as the `id-pkix-ocsp-nonce` extension
     /// (RFC 6960 §4.4.1, RFC 9654 §2.1). The nonce body must be 32-128 octets;
-    /// other lengths are rejected at build time.
+    /// other lengths are rejected by this setter.
     ///
     /// The same nonce is later passed to
     /// [`OcspResponse::check_for_cert_with_nonce`] to bind request and
     /// response, preventing replay of a stale-but-still-fresh-looking
     /// stapled response.
-    pub fn nonce(mut self, nonce: &[u8]) -> Self {
-        self.nonce = Some(nonce.to_vec());
-        self
+    pub fn nonce(mut self, nonce: &[u8]) -> Result<Self, Error> {
+        self.nonce = Some(checked_nonce(nonce, MIN_REQUEST_NONCE)?);
+        Ok(self)
     }
 
     /// Generates a 32-byte nonce from `rng`. A failed draw returns
@@ -1460,20 +1472,7 @@ impl OcspRequestBuilder {
     /// is unsigned (RFC 6960 §4.1.2 leaves `optionalSignature` truly
     /// optional, and real-world responders accept the unsigned form).
     pub fn build(self) -> Result<OcspRequest, Error> {
-        let (name_hash, key_hash) = hash_pair(
-            self.hash_alg_oid,
-            &self.issuer_name_tlv,
-            &self.issuer_key_bits,
-        )
-        .ok_or(Error::UnsupportedAlgorithm)?;
-
-        // CertID body - same shape used in the response.
-        let mut cert_id_body = Vec::new();
-        cert_id_body.extend_from_slice(&ocsp_hash_algid(self.hash_alg_oid));
-        cert_id_body.extend_from_slice(&encode_octet_string(&name_hash));
-        cert_id_body.extend_from_slice(&encode_octet_string(&key_hash));
-        cert_id_body.extend_from_slice(&encode_integer(self.serial.magnitude()));
-        let cert_id = encode_sequence(&cert_id_body);
+        let cert_id = self.id.to_der();
 
         // Request ::= SEQUENCE { reqCert CertID, singleRequestExtensions? }
         let request_one = encode_sequence(&cert_id);
@@ -1483,19 +1482,9 @@ impl OcspRequestBuilder {
         // requestExtensions [2] EXPLICIT Extensions OPTIONAL.
         let mut tbs = Vec::new();
         tbs.extend_from_slice(&request_list);
-        if let Some(nonce_bytes) = &self.nonce {
-            if !(MIN_REQUEST_NONCE..=MAX_NONCE).contains(&nonce_bytes.len()) {
-                return Err(Error::Malformed);
-            }
-            let inner = encode_octet_string(nonce_bytes);
-            let nonce_ext = Extension {
-                oid: oid::ID_PKIX_OCSP_NONCE.to_vec(),
-                critical: false,
-                value: inner,
-            }
-            .to_der();
-            let exts_seq = encode_sequence(&nonce_ext);
-            tbs.extend_from_slice(&encode_context(2, &exts_seq));
+        if let Some(bytes) = &self.nonce {
+            let extensions = super::extension::encode_extensions(&[nonce_extension(bytes)]);
+            tbs.extend_from_slice(&encode_context(2, &extensions));
         }
         let tbs_request = encode_sequence(&tbs);
 
@@ -2338,7 +2327,7 @@ mod tests {
             .finish(&signature)
         };
         let fine = row(good(until.clone()));
-        let bad = row(revoked(until.clone()).hash_algorithm(oid::ID_SHA256));
+        let bad = row(revoked(until.clone()).hash_algorithm(OcspHash::Sha256));
         let stale = row(good(old.clone()));
         let was_bad = row(revoked(old));
         let other = row(OcspResponseBuilder::revoked(
@@ -2629,7 +2618,7 @@ mod tests {
         let signer = CertSigner::Rsa(&issuer_key);
         let resp = OcspResponseBuilder::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
             .unwrap()
-            .hash_algorithm(oid::ID_SHA256)
+            .hash_algorithm(OcspHash::Sha256)
             .sign(&signer)
             .unwrap();
         let single = resp.find_response_for(&leaf, &issuer).unwrap().unwrap();
@@ -2652,6 +2641,7 @@ mod tests {
         let resp = OcspResponseBuilder::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
             .unwrap()
             .nonce(&nonce)
+            .unwrap()
             .sign(&signer)
             .unwrap();
         // The accessor returns exactly the bytes the builder embedded.
@@ -2686,6 +2676,7 @@ mod tests {
         )
         .unwrap()
         .nonce(nonce)
+        .unwrap()
         .sign(&signer)
         .unwrap();
         let status = resp
@@ -2726,6 +2717,7 @@ mod tests {
         )
         .unwrap()
         .nonce(b"responder-chose-different")
+        .unwrap()
         .sign(&signer)
         .unwrap();
         let result = resp.check_for_cert_with_nonce(&leaf, &issuer, &now, b"client-asked");
@@ -2739,6 +2731,7 @@ mod tests {
         let req = OcspRequestBuilder::new(&leaf, &issuer)
             .unwrap()
             .nonce(nonce)
+            .unwrap()
             .build()
             .unwrap();
         assert_eq!(req.nonce(), Some(nonce.as_slice()));
@@ -2771,8 +2764,7 @@ mod tests {
         let too_long = [0u8; 129];
         let r = OcspRequestBuilder::new(&leaf, &issuer)
             .unwrap()
-            .nonce(&too_long)
-            .build();
+            .nonce(&too_long);
         assert!(matches!(r, Err(Error::Malformed)));
     }
 
@@ -2781,20 +2773,28 @@ mod tests {
         let (issuer, leaf, _) = issuer_and_leaf();
         let r = OcspRequestBuilder::new(&leaf, &issuer)
             .unwrap()
-            .nonce(&[0; 31])
-            .build();
+            .nonce(&[0; 31]);
         assert!(matches!(r, Err(Error::Malformed)));
     }
 
     #[test]
+    fn nonce_limits_depend_on_direction() {
+        let (issuer, leaf, _) = issuer_and_leaf();
+        let now = Time::utc(2026, 1, 1, 0, 0, 0);
+        let response = OcspResponseBuilder::good(&leaf, &issuer, now, None).unwrap();
+        assert!(matches!(response.clone().nonce(&[]), Err(Error::Malformed)));
+        assert!(response.nonce(&[0]).is_ok());
+        let request = OcspRequestBuilder::new(&leaf, &issuer).unwrap();
+        assert!(request.nonce(&[0; 32]).is_ok());
+    }
+
+    #[test]
     fn response_builder_rejects_oversize_nonce() {
-        let (issuer, leaf, issuer_key) = issuer_and_leaf();
-        let signer = CertSigner::Rsa(&issuer_key);
+        let (issuer, leaf, _) = issuer_and_leaf();
         let too_long = [0u8; 129];
         let r = OcspResponseBuilder::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
             .unwrap()
-            .nonce(&too_long)
-            .sign(&signer);
+            .nonce(&too_long);
         assert!(matches!(r, Err(Error::Malformed)));
     }
 

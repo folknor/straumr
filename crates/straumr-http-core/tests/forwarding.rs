@@ -1,9 +1,8 @@
 #![cfg(feature = "client")]
 
-//! Proxy-side helpers and the two connection-start and leniency rules of
-//! 0.5: hop-by-hop removal and `Request::forward_from` (FR-47), HTTP/2
-//! preface detection (FR-51, T-42), and the opt-in client obs-fold
-//! tolerance (FR-60, T-7).
+//! Proxy-side helpers, hop-by-hop removal and `Request::forward_from`, and two
+//! rules of a connection: HTTP/2 preface detection and the opt-in client
+//! obs-fold tolerance.
 
 mod common;
 
@@ -71,7 +70,7 @@ fn field<'a>(fields: &'a [(String, Vec<u8>)], name: &str) -> Option<&'a [u8]> {
         .map(|(_, v)| v.as_slice())
 }
 
-/// T-7: obs-fold in a response is refused by default and, with the opt-in
+/// Obs-fold in a response is refused by default and, with the opt-in
 /// tolerance, replaced by spaces in place: whole, byte by byte, and at
 /// every cut.
 #[test]
@@ -90,8 +89,8 @@ fn test_obs_fold_in_response_refused_by_default_replaced_when_lenient() {
     assert_eq!(fields.len(), 2);
 }
 
-/// The tolerance covers folds only: every other refusal stays (T-1, T-5,
-/// T-6, T-8), and whitespace before the first field is still refused.
+/// The tolerance covers folds only: every other refusal stays, and whitespace
+/// before the first field is still refused.
 #[test]
 fn test_obs_fold_leniency_tolerates_nothing_else() {
     let cases: &[(&[u8], PeerError)] = &[
@@ -344,7 +343,7 @@ fn test_leniency_is_decided_at_the_first_byte_of_a_head() {
 
 const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
-/// T-42, E-18: the HTTP/2 preface at the start of a connection is
+/// The HTTP/2 preface at the start of a connection is
 /// `Http2Preface` (505), however the bytes arrive, and the connection
 /// waits while the input could still be the preface.
 #[test]
@@ -403,7 +402,7 @@ fn received(input: &[u8]) -> (ServerConn, Request) {
     (conn, request)
 }
 
-/// FR-47: `forward_from` drops exactly the hop-by-hop fields (the fixed set
+/// `forward_from` drops exactly the hop-by-hop fields (the fixed set
 /// and the names listed in `Connection`), keeps the rest in order, and keeps
 /// the framing mode.
 #[test]
@@ -520,7 +519,7 @@ fn test_hop_by_hop_uses_every_connection_line() {
 
 /// RFC 9112 section 3.2.2: a proxy generates `Host` from an absolute-form
 /// target and never forwards the received one, so the next hop sees the
-/// authority `host()` returned (fixed in 0.10: the client's `Host` was
+/// authority `host()` returned (regression: the client's `Host` was
 /// copied, naming another virtual host than the one checked).
 #[test]
 fn test_forward_from_absolute_target_writes_host_from_the_authority() {
@@ -547,7 +546,7 @@ fn test_forward_from_absolute_target_writes_host_from_the_authority() {
 }
 
 /// RFC 9110 section 11.7.2: `Proxy-Authorization` is this proxy's
-/// credential and is not relayed (fixed in 0.10); `Authorization` is the
+/// credential and is not relayed; `Authorization` is the
 /// origin's and is.
 #[test]
 fn test_forward_from_drops_proxy_authorization() {

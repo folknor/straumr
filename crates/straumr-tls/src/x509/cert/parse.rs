@@ -43,9 +43,7 @@ impl Certificate {
     /// the rest whatever algorithms it uses, and [`parse_der`](Self::parse_der) looks closer
     /// still.
     pub fn from_der(der: Vec<u8>) -> Result<Certificate, Error> {
-        let mut r = Reader::new(&der);
-        r.read_sequence()?;
-        r.finish()?;
+        Reader::only_sequence(&der)?;
         Ok(Certificate { der })
     }
 
@@ -95,9 +93,7 @@ impl Certificate {
     }
 
     fn read_parts(der: &[u8]) -> Result<Parts<'_>, Error> {
-        let mut outer = Reader::new(der);
-        let mut cert = outer.read_sequence()?;
-        outer.finish()?;
+        let mut cert = Reader::only_sequence(der)?;
         let tbs = cert.read_element()?;
         let sig_algid = cert.read_element()?;
         let signature = cert.read_bit_string()?;
@@ -117,8 +113,7 @@ impl Certificate {
     /// the issuer (version, serial, and inner signature algorithm skipped).
     fn tbs_after_algid(&self) -> Result<Reader<'_>, Error> {
         let tbs = self.parts()?.tbs;
-        let mut outer = Reader::new(tbs);
-        let mut seq = outer.read_sequence()?;
+        let mut seq = Reader::only_sequence(tbs)?;
         if seq.peek_tag() == Some(tag::context(0)) {
             seq.read_tlv(tag::context(0))?; // version
         }
@@ -131,8 +126,7 @@ impl Certificate {
     /// 20-octet magnitude limit.
     pub fn serial_number(&self) -> Result<crate::x509::SerialNumber, Error> {
         let tbs = self.parts()?.tbs;
-        let mut outer = Reader::new(tbs);
-        let mut seq = outer.read_sequence()?;
+        let mut seq = Reader::only_sequence(tbs)?;
         if seq.peek_tag() == Some(tag::context(0)) {
             seq.read_tlv(tag::context(0))?; // version
         }
@@ -156,8 +150,7 @@ impl Certificate {
     // also work before a full parse has compared the two identifiers.
     pub(crate) fn inner_signature_algid_der(&self) -> Result<&[u8], Error> {
         let tbs = self.parts()?.tbs;
-        let mut outer = Reader::new(tbs);
-        let mut seq = outer.read_sequence()?;
+        let mut seq = Reader::only_sequence(tbs)?;
         if seq.peek_tag() == Some(tag::context(0)) {
             seq.read_tlv(tag::context(0))?;
         }
@@ -329,8 +322,7 @@ impl Certificate {
         Validity::decode(&mut seq)?; // validity
         Name::skip(&mut seq)?; // subject
         let spki = seq.read_element()?; // full SubjectPublicKeyInfo TLV
-        let mut spki_r = Reader::new(spki);
-        let mut spki_seq = spki_r.read_sequence()?;
+        let mut spki_seq = Reader::only_sequence(spki)?;
         spki_seq.read_sequence()?; // algid
         Ok(spki_seq.read_bit_string()?)
     }
@@ -734,8 +726,7 @@ impl Certificate {
     /// TBSCertificate `version` field (absent means v1, RFC 5280 §4.1.2.1).
     pub(crate) fn version(&self) -> Result<u8, Error> {
         let tbs_bytes = self.parts()?.tbs;
-        let mut outer = Reader::new(tbs_bytes);
-        let mut seq = outer.read_sequence()?;
+        let mut seq = Reader::only_sequence(tbs_bytes)?;
         Self::read_version(&mut seq)
     }
 
@@ -823,11 +814,9 @@ impl Certificate {
         // `extensions` is the last TBSCertificate field (RFC 5280 §4.1):
         // nothing may follow it.
         seq.finish()?;
-        let mut outer = Reader::new(wrapper);
-        let mut exts = outer.read_sequence()?;
+        let mut exts = Reader::only_sequence(wrapper)?;
         // No trailing bytes between the extensions SEQUENCE and the end of
         // the [3] wrapper.
-        outer.finish()?;
         // RFC 5280 §4.1.2.9: `Extensions ::= SEQUENCE SIZE (1..MAX) OF
         // Extension` - a present-but-empty extensions block is malformed.
         if exts.is_empty() {
@@ -907,8 +896,7 @@ impl Certificate {
 }
 
 pub(super) fn parse_ca_status(value: &[u8]) -> Result<CaStatus, Error> {
-    let mut r = Reader::new(value);
-    let mut seq = r.read_sequence()?;
+    let mut seq = Reader::only_sequence(value)?;
     // `cA BOOLEAN DEFAULT FALSE`: an explicit FALSE is not DER.
     let is_ca = crate::x509::read_default_false_boolean(&mut seq)?;
     let path_len = if !seq.is_empty() {
@@ -926,7 +914,6 @@ pub(super) fn parse_ca_status(value: &[u8]) -> Result<CaStatus, Error> {
     // No trailing bytes inside the BasicConstraints SEQUENCE,
     // and nothing after it inside the extnValue.
     seq.finish()?;
-    r.finish()?;
 
     Ok(if is_ca {
         CaStatus::Ca { path_len }
@@ -943,8 +930,7 @@ fn parse_certificate_policies(value: &[u8], critical: bool) -> Result<Vec<Policy
     // id-qt-cps and id-qt-unotice.
     const QUALIFIERS: [&[u64]; 2] = [&[1, 3, 6, 1, 5, 5, 7, 2, 1], &[1, 3, 6, 1, 5, 5, 7, 2, 2]];
     let mut oids = Vec::new();
-    let mut r = Reader::new(value);
-    let mut seq = r.read_sequence()?;
+    let mut seq = Reader::only_sequence(value)?;
     // RFC 5280 §4.2.1.4: `certificatePolicies ::= SEQUENCE SIZE
     // (1..MAX) OF PolicyInformation` - an empty list is malformed.
     if seq.is_empty() {
@@ -985,15 +971,13 @@ fn parse_certificate_policies(value: &[u8], critical: bool) -> Result<Vec<Policy
         }
         pi.finish()?;
     }
-    r.finish()?;
 
     Ok(oids)
 }
 
 fn parse_policy_mappings(value: &[u8]) -> Result<Vec<(PolicyOid, PolicyOid)>, Error> {
     let mut pairs = Vec::new();
-    let mut r = Reader::new(value);
-    let mut seq = r.read_sequence()?;
+    let mut seq = Reader::only_sequence(value)?;
     if seq.is_empty() {
         // SEQUENCE SIZE (1..MAX): an empty mapping list is malformed.
         return Err(Error::Malformed);
@@ -1012,14 +996,12 @@ fn parse_policy_mappings(value: &[u8]) -> Result<Vec<(PolicyOid, PolicyOid)>, Er
         }
         pairs.push((issuer.into(), subject.into()));
     }
-    r.finish()?;
 
     Ok(pairs)
 }
 
 fn parse_policy_constraints(value: &[u8]) -> Result<(Option<u32>, Option<u32>), Error> {
-    let mut r = Reader::new(value);
-    let mut seq = r.read_sequence()?;
+    let mut seq = Reader::only_sequence(value)?;
     // PolicyConstraints ::= SEQUENCE {
     //   requireExplicitPolicy [0] SkipCerts OPTIONAL,
     //   inhibitPolicyMapping  [1] SkipCerts OPTIONAL }
@@ -1040,7 +1022,6 @@ fn parse_policy_constraints(value: &[u8]) -> Result<(Option<u32>, Option<u32>), 
         None
     };
     seq.finish()?;
-    r.finish()?;
     // RFC 5280 §4.2.1.11: the extension MUST carry at least one
     // of the two fields - an empty SEQUENCE is malformed.
     if require.is_none() && inhibit.is_none() {
@@ -1096,8 +1077,7 @@ pub(super) fn parse_key_usage(value: &[u8]) -> Result<KeyUsage, Error> {
 
 fn parse_extended_key_usages(value: &[u8]) -> Result<ExtendedKeyUsage, Error> {
     let mut out = Vec::new();
-    let mut r = Reader::new(value);
-    let mut seq = r.read_sequence()?;
+    let mut seq = Reader::only_sequence(value)?;
     // RFC 5280 §4.2.1.12: `ExtKeyUsageSyntax ::= SEQUENCE SIZE
     // (1..MAX) OF KeyPurposeId`. An empty list is malformed -
     // absence of the extension is represented separately.
@@ -1108,8 +1088,6 @@ fn parse_extended_key_usages(value: &[u8]) -> Result<ExtendedKeyUsage, Error> {
         let raw = seq.read_oid()?;
         out.push(KeyPurpose::from(parse_oid(raw)?));
     }
-    // No trailing bytes after the SEQUENCE inside extnValue.
-    r.finish()?;
     Ok(ExtendedKeyUsage::Present(out))
 }
 
@@ -1189,8 +1167,7 @@ fn walk_general_names<'a>(
     der: &'a [u8],
     mut f: impl FnMut(Form, &'a [u8]) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    let mut reader = Reader::new(der);
-    let mut seq = reader.read_sequence()?;
+    let mut seq = Reader::only_sequence(der)?;
     // RFC 5280 §4.2.1.6: `GeneralNames ::= SEQUENCE SIZE (1..MAX) OF
     // GeneralName` - an empty subjectAltName is malformed.
     if seq.is_empty() {
@@ -1204,8 +1181,6 @@ fn walk_general_names<'a>(
             read => read?,
         }
     }
-    // No trailing bytes after the SEQUENCE inside extnValue.
-    reader.finish()?;
     if unsupported {
         return Err(Error::UnsupportedName);
     }

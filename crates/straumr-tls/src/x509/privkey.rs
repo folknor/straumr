@@ -203,8 +203,7 @@ impl AnyPrivateKey {
 /// version `INTEGER`) from an `EncryptedPrivateKeyInfo` (first inner element is
 /// the PBES2 `AlgorithmIdentifier` `SEQUENCE`).
 fn is_encrypted_pkcs8(der: &[u8]) -> Result<bool, Error> {
-    let mut reader = Reader::new(der);
-    let seq = reader.read_sequence()?;
+    let seq = Reader::only_sequence(der)?;
     match seq.peek_tag() {
         Some(tag::INTEGER) => Ok(false),
         Some(tag::SEQUENCE) => Ok(true),

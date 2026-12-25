@@ -244,9 +244,8 @@ impl core::error::Error for WsError {}
 /// Why an opening handshake was refused.
 ///
 /// On the server, answer with [`write_response`](RequestRefusal::write_response)
-/// (or, behind an HTTP layer, with [`status`](RequestRefusal::status) and,
-/// for [`UnsupportedVersion`](RequestRefusal::UnsupportedVersion), the
-/// `Upgrade: websocket`, `Connection: Upgrade` and `Sec-WebSocket-Version: 13` headers), then
+/// (or, behind an HTTP layer, with [`status`](RequestRefusal::status) and
+/// [`response_fields`](RequestRefusal::response_fields)), then
 /// close the connection.
 ///
 /// # Examples
@@ -317,9 +316,18 @@ impl fmt::Display for RequestRefusal {
             Self::InvalidOrigin => f.write_str("repeated or invalid Origin"),
             Self::MissingUpgrade => f.write_str("missing `Upgrade: websocket`"),
             Self::MissingConnectionUpgrade => f.write_str("missing `Connection: upgrade`"),
-            Self::MissingKey => f.write_str("missing or repeated Sec-WebSocket-Key"),
-            Self::InvalidKey => f.write_str("Sec-WebSocket-Key is not 16 base64-encoded bytes"),
-            Self::UnsupportedVersion => f.write_str("Sec-WebSocket-Version must be 13"),
+            Self::MissingKey => write!(f, "missing or repeated {}", crate::fields::KEY_FIELD),
+            Self::InvalidKey => write!(
+                f,
+                "{} is not 16 base64-encoded bytes",
+                crate::fields::KEY_FIELD
+            ),
+            Self::UnsupportedVersion => write!(
+                f,
+                "{} must be {}",
+                crate::fields::VERSION_FIELD,
+                crate::fields::VERSION
+            ),
             Self::InvalidProtocol => {
                 f.write_str("invalid, repeated, or excessive subprotocol offer")
             }
@@ -365,6 +373,12 @@ impl RequestRefusal {
             | Self::UnexpectedBody
             | Self::ProtocolRequired => straumr_http_core::RefusalStatus::BAD_REQUEST,
         }
+    }
+
+    /// Additional handshake fields for an HTTP layer supplying its own
+    /// status line, empty body framing and Connection: close.
+    pub fn response_fields(&self) -> impl Iterator<Item = (&'static str, &'static str)> {
+        crate::fields::refusal_fields(self.status())
     }
 
     /// Appends the complete HTTP response refusing the request: the
@@ -419,7 +433,9 @@ impl fmt::Display for ResponseRejected {
             Self::HeadTooLarge => f.write_str("the HTTP head exceeds the opening byte budget"),
             Self::MissingUpgrade => f.write_str("missing `Upgrade: websocket`"),
             Self::MissingConnectionUpgrade => f.write_str("missing `Connection: upgrade`"),
-            Self::AcceptMismatch => f.write_str("Sec-WebSocket-Accept does not match the key"),
+            Self::AcceptMismatch => {
+                write!(f, "{} does not match the key", crate::fields::ACCEPT_FIELD)
+            }
             Self::UnexpectedExtension => {
                 f.write_str("server accepted an extension that was not offered")
             }
@@ -651,6 +667,8 @@ pub(crate) fn is_timeout(e: &io::Error) -> bool {
     )
 }
 
+pub(crate) const INVALID_ANSWER: &str = "the server's answer breaks the rules";
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -660,9 +678,9 @@ impl fmt::Display for Error {
             }
             Self::Protocol(_) => f.write_str("the WebSocket connection failed"),
             Self::Request(_) => f.write_str("the opening request was refused"),
-            Self::Response(_) => f.write_str("the server's answer breaks the rules"),
+            Self::Response(_) => f.write_str(crate::error::INVALID_ANSWER),
             Self::Config(_) => f.write_str("the handshake cannot be sent as configured"),
-            Self::Refused(r) => write!(f, "the server answered {} instead of 101", r.status()),
+            Self::Refused(r) => core::fmt::Display::fmt(r, f),
             Self::Closed => f.write_str("the connection is closed"),
         }
     }

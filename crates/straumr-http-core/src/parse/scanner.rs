@@ -26,7 +26,7 @@ use crate::{
 /// below `u32::MAX`; body bytes are counted in `u64` and never indexed.
 /// Spans stay valid when the head
 /// bytes are moved or copied, which is what makes a head cheap to copy into
-/// a passport ([`crate::RequestHead::copy_into`]).
+/// a pooled buffer ([`crate::RequestHead::copy_into`]).
 ///
 /// # Examples
 ///
@@ -74,9 +74,16 @@ impl Span {
     /// ```
     #[inline]
     #[must_use]
+    // Callers can construct arbitrary public spans. Only parsed spans are validated.
     pub fn get<'b>(&self, head: &'b [u8]) -> &'b [u8] {
         head.get(self.start as usize..self.end as usize)
             .unwrap_or(&[])
+    }
+
+    /// The method, target or field name that a validated head has here.
+    #[inline]
+    pub(crate) fn text<'b>(&self, head: &'b [u8]) -> &'b str {
+        core::str::from_utf8(self.get(head)).expect("validated ASCII text")
     }
 
     /// The span's length in bytes (0 for a reversed span).
@@ -668,7 +675,9 @@ impl UpgradeHeadScan {
             .try_with_max_start_line(parser_budget)
             .and_then(|limits| limits.try_with_max_header_bytes(parser_budget))
             .and_then(|limits| limits.try_with_max_field_line(parser_budget))
-            .and_then(|limits| limits.try_with_max_headers(max_bytes.min(65_536)))
+            .and_then(|limits| {
+                limits.try_with_max_headers(max_bytes.min(crate::limits::MAX_FIELDS))
+            })
             .and_then(|limits| {
                 limits.try_with_max_head_bytes(
                     max_bytes.clamp(crate::H2_PREFACE.len(), 2 * crate::limits::HARD_CAP),

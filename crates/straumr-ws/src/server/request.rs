@@ -1,3 +1,4 @@
+use crate::fields;
 use std::{fmt, ops::Range};
 use straumr_http_core::{BodyFraming, HeadBuffer, Method, Parsed, RequestHead, TargetForm};
 
@@ -188,26 +189,26 @@ impl ServerHandshake {
         let mut extension_field = false;
         let mut extension_offered = false;
         for (name, value) in request.headers() {
-            if name.eq_ignore_ascii_case("upgrade") {
-                upgrade.read(value, b"websocket", grammar::is_protocol);
-            } else if name.eq_ignore_ascii_case("connection") {
-                connection.read(value, b"upgrade", is_token);
+            if name.eq_ignore_ascii_case(fields::UPGRADE) {
+                upgrade.read(value, fields::WEBSOCKET.as_bytes(), grammar::is_protocol);
+            } else if name.eq_ignore_ascii_case(fields::CONNECTION) {
+                connection.read(value, fields::UPGRADE.as_bytes(), is_token);
             } else if name.eq_ignore_ascii_case("expect")
                 && grammar::list_elements(value).any(straumr_http_core::fields::is_continue)
             {
                 // RFC 9110 sections 7.8 and 10.1.1. A 100 would have
                 // to precede the 101, but this GET cannot have content.
                 return Err(RequestRefusal::UnexpectedBody);
-            } else if name.eq_ignore_ascii_case("sec-websocket-key") {
+            } else if name.eq_ignore_ascii_case(fields::KEY_FIELD) {
                 keys += 1;
                 key = value;
-            } else if name.eq_ignore_ascii_case("sec-websocket-version") {
+            } else if name.eq_ignore_ascii_case(fields::VERSION_FIELD) {
                 versions += 1;
-                version_ok = value == b"13";
+                version_ok = value == fields::VERSION.as_bytes();
             } else if name.eq_ignore_ascii_case("origin") {
                 origins += 1;
                 origin = value;
-            } else if name.eq_ignore_ascii_case("sec-websocket-extensions") {
+            } else if name.eq_ignore_ascii_case(fields::EXTENSIONS_FIELD) {
                 extension_field = true;
                 for member in grammar::list_elements(value) {
                     if !grammar::is_extension(member) {
@@ -215,7 +216,7 @@ impl ServerHandshake {
                     }
                     extension_offered = true;
                 }
-            } else if name.eq_ignore_ascii_case("sec-websocket-protocol") {
+            } else if name.eq_ignore_ascii_case(fields::PROTOCOL_FIELD) {
                 protocol_field = true;
                 for p in grammar::list_elements(value) {
                     if !is_token(p) || protocols[..protocol_count].contains(&p) {

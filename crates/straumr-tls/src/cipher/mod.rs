@@ -134,28 +134,12 @@ mod rollback_tests {
 /// Error returned by block-oriented modes (e.g. CBC) when the input length is
 /// not a whole number of blocks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InvalidLength;
-
-impl core::fmt::Display for InvalidLength {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("input length is not a multiple of the block size")
-    }
-}
-
-impl core::error::Error for InvalidLength {}
+pub(crate) struct InvalidLength;
 
 /// Error returned by AEAD decryption when the authentication tag does not
 /// match - the ciphertext is inauthentic and the plaintext must be discarded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TagMismatch;
-
-impl core::fmt::Display for TagMismatch {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("AEAD authentication tag mismatch")
-    }
-}
-
-impl core::error::Error for TagMismatch {}
+pub(crate) struct TagMismatch;
 
 /// A 96-bit nonce for AES-GCM and ChaCha20-Poly1305.
 ///
@@ -184,8 +168,7 @@ fn reject_aead(error: AeadError) -> ! {
 
 /// A length or authentication error from a fallible AEAD operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum AeadError {
+pub(crate) enum AeadError {
     /// The nonce is outside the range accepted by the GCM vector harness.
     #[cfg(test)]
     InvalidNonceLength,
@@ -207,8 +190,6 @@ impl core::fmt::Display for AeadError {
     }
 }
 
-impl core::error::Error for AeadError {}
-
 impl From<TagMismatch> for AeadError {
     fn from(_: TagMismatch) -> Self {
         AeadError::TagMismatch
@@ -222,15 +203,7 @@ impl From<TagMismatch> for AeadError {
 /// (key, nonce) - a two-time pad - so these functions refuse instead and leave
 /// the buffer untouched: the check happens before any byte is processed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CounterOverflow;
-
-impl core::fmt::Display for CounterOverflow {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("stream cipher block counter would overflow")
-    }
-}
-
-impl core::error::Error for CounterOverflow {}
+pub(crate) struct CounterOverflow;
 
 #[cfg(test)]
 #[test]

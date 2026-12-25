@@ -30,12 +30,7 @@ impl HeadBuffer {
         max_bytes: usize,
     ) -> Result<ParsedRequest<'_>, PeerError> {
         let start = self.build(
-            &[
-                method.as_str().as_bytes(),
-                b" ",
-                target.as_bytes(),
-                b" HTTP/1.1",
-            ],
+            &crate::wire::request_line(method.as_str().as_bytes(), target.as_bytes()),
             headers,
             max_bytes,
         )?;

@@ -1,7 +1,6 @@
 #![cfg(feature = "client")]
 
-//! Interim (1xx) responses and `Expect: 100-continue`, both sides (FR-25,
-//! FR-34, FR-39, FR-40; E-129 to E-136; threat T-31).
+//! Interim (1xx) responses and `Expect: 100-continue`, both sides.
 
 mod common;
 
@@ -24,7 +23,7 @@ fn server_at_request_end(input: &[u8]) -> ServerConn {
     conn
 }
 
-/// E-131: a 103 and then the final response are written in order, and the
+/// A 103 and then the final response are written in order, and the
 /// interim response leaves the exchange untouched.
 #[test]
 fn test_server_send_informational_then_final_are_written_in_order() {
@@ -55,7 +54,7 @@ fn test_server_send_informational_then_final_are_written_in_order() {
     assert!(matches!(conn.poll().unwrap(), ServerEvent::NeedInput));
 }
 
-/// E-131 for `HEAD`: interim responses go to any method (RFC 9110 section
+/// Interim responses go to any method (RFC 9110 section
 /// 15.2), and before the body has been read.
 #[test]
 fn test_server_send_informational_any_method_and_before_the_body() {
@@ -80,7 +79,7 @@ fn test_server_send_informational_any_method_and_before_the_body() {
     assert!(out.ends_with(b"HTTP/1.1 102 Processing\r\n\r\n"));
 }
 
-/// E-132: only 102..=199 are interim responses this call sends (100 has
+/// Only 102..=199 are interim responses this call sends (100 has
 /// `send_continue`, 101 `switching_protocols`).
 #[test]
 fn test_server_send_informational_wrong_status_is_invalid_status() {
@@ -92,7 +91,7 @@ fn test_server_send_informational_wrong_status_is_invalid_status() {
     }
 }
 
-/// E-133: never to an HTTP/1.0 client; never once the final response has
+/// Never to an HTTP/1.0 client; never once the final response has
 /// started; never with a body; never without a request.
 #[test]
 fn test_server_send_informational_refusals() {
@@ -166,7 +165,7 @@ fn test_server_send_informational_refusals() {
     ));
 }
 
-/// E-134: interim responses are skipped by default and reported in order
+/// Interim responses are skipped by default and reported in order
 /// with reporting on; a `100` nobody waited for is reported like any other.
 #[test]
 fn test_client_interim_responses_reported_when_on_skipped_when_off() {
@@ -198,7 +197,7 @@ fn test_client_interim_responses_reported_when_on_skipped_when_off() {
     assert!(off.contains(&Ev::Body(b"ok".to_vec())));
 }
 
-/// E-135 with reporting on: the count budget holds whether interim
+/// With reporting on, the count budget holds whether interim
 /// responses are reported or skipped.
 #[test]
 fn test_client_interim_over_count_with_report_on_is_too_many_interim() {
@@ -247,7 +246,7 @@ fn upload() -> Request {
         .expect_continue()
 }
 
-/// FR-40: `100` first, then the body, then the final response; the
+/// `100` first, then the body, then the final response; the
 /// connection is reusable after.
 #[test]
 fn test_client_expect_continue_then_body_then_final() {
@@ -270,7 +269,7 @@ fn test_client_expect_continue_then_body_then_final() {
     assert!(conn.is_reusable());
 }
 
-/// FR-40: the caller may send the body without waiting for `100`; a `100`
+/// The caller may send the body without waiting for `100`; a `100`
 /// that arrives afterwards is then an ordinary interim response.
 #[test]
 fn test_client_expect_continue_body_without_waiting() {
@@ -287,7 +286,7 @@ fn test_client_expect_continue_body_without_waiting() {
     assert!(matches!(conn.poll().unwrap(), ClientEvent::Idle));
 }
 
-/// E-136: a final status instead of `100` means the body must not be sent;
+/// A final status instead of `100` means the body must not be sent;
 /// the promised body is never finished, so the connection closes.
 #[test]
 fn test_client_expect_continue_final_status_refuses_the_body() {
@@ -383,7 +382,7 @@ fn test_expect_continue_round_trip_between_client_and_server() {
     assert!(matches!(client.poll().unwrap(), ClientEvent::Response(r) if r.status() == 204));
 }
 
-/// E-129: `100 Continue` after a body byte was read is refused.
+/// `100 Continue` after a body byte was read is refused.
 #[test]
 fn test_server_send_continue_after_body_began_is_interim_not_allowed() {
     let mut conn = ServerConn::new();
