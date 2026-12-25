@@ -244,7 +244,7 @@ impl Poller {
         key: u64,
         socket: Endpoint,
         interest: Interest,
-        times: Times,
+        mut times: Times,
         task: Task,
     ) -> u64 {
         let now = (self.clock)();
@@ -268,6 +268,15 @@ impl Poller {
         } else {
             None
         };
+        // The system may not tell of the end of a wait for room. Whoever runs then finds
+        // out by its next write, and `end` stays what it is.
+        if look.is_none()
+            && interest.room()
+            && let Some(step) = socket.room_look()
+        {
+            let sample = Deadline::after(now, step).instant();
+            times.wake = times.wake.into_iter().chain(sample).min();
+        }
         table.serial += 1;
         let serial = table.serial;
         let parked = Parked {
@@ -920,9 +929,9 @@ mod sys {
 ))]
 mod fallback {
     use super::{Bell, Duration, Endpoint, HashMap, Interest, Mutex, PoisonError, io};
-    use crate::blocking::endpoint::{PACE, READABLE, no_room_yet, timespec};
     use rustix::event::{PollFd, PollFlags, poll};
     use std::collections::HashSet;
+    use straumr_time::sockets::{PACE, READABLE, no_room_yet, timespec};
 
     type Watched = (Endpoint, Interest);
 
@@ -1228,6 +1237,58 @@ mod tests {
         assert_eq!(poller.table().roused, [1]);
         poller.forget(1);
         assert!(poller.table().timers.is_empty());
+        poller.finish();
+    }
+
+    /// Only a wait for room in a Unix socket is cut into steps. An earlier wake stays, the
+    /// end is not touched, and nothing is left once the connection is claimed.
+    #[cfg(unix)]
+    #[test]
+    fn a_wait_for_room_in_a_unix_socket_is_looked_at_again() {
+        // It stands still.
+        fn clock() -> Instant {
+            static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+            *START.get_or_init(Instant::now)
+        }
+        let poller = Arc::new(Poller {
+            clock,
+            threads: Threads::default(),
+            retry: Duration::from_secs(60),
+            sys: sys::Sys::new().unwrap(),
+            table: Mutex::default(),
+            rung: Rung::default(),
+        });
+        let (near, _far) = std::os::unix::net::UnixStream::pair().unwrap();
+        near.set_nonblocking(true).unwrap();
+        let unix = Endpoint::Unix(Arc::new(near));
+        let (_peer, tcp) = pair();
+        let both = |room| Interest::Duplex { input: true, room };
+        let start = clock();
+        let sample = start + crate::blocking::endpoint::SAMPLE;
+        let end = Some(start + LIMIT);
+        for (socket, interest, steps) in [
+            (&unix, Interest::Room, true),
+            (&unix, both(true), true),
+            (&unix, both(false), false),
+            (&unix, Interest::Input, false),
+            // It is looked at in any case.
+            (&unix, Interest::Later, false),
+            (&tcp, Interest::Room, false),
+        ] {
+            for wake in [None, Some(start), Some(start + LIMIT)] {
+                let times = Times { wake, end };
+                poller.park(1, socket.clone(), interest, times, Box::new(drop));
+                let parked = poller.take_if(1, |_| true).unwrap();
+                assert_eq!(parked.times.end, end);
+                let expected = if steps && wake != Some(start) {
+                    Some(sample)
+                } else {
+                    wake
+                };
+                assert_eq!(parked.times.wake, expected, "{interest:?}");
+                assert!(poller.table().timers.is_empty());
+            }
+        }
         poller.finish();
     }
 

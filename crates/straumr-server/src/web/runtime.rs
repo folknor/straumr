@@ -462,7 +462,8 @@ impl Inlet {
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>> {
         let mut read = ReadBuf::new(buf);
-        std::task::ready!(Pin::new(stream).poll_read(cx, &mut read))?;
+        let polled = std::task::ready!(Pin::new(stream).poll_read(cx, &mut read));
+        polled.map_err(crate::time::of_stream)?;
         let n = read.filled().len();
         self.eof |= n == 0 && !buf.is_empty();
         Poll::Ready(Ok(n))

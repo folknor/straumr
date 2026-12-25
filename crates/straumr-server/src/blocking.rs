@@ -106,7 +106,7 @@ pub(crate) mod transport;
 pub use endpoint::Socket;
 pub use listener::{Server, ShutdownHandle, StopToken};
 use std::cell::Cell;
-use std::io::{self, Read, Write};
+use std::io;
 use std::net::{Shutdown, TcpStream};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};

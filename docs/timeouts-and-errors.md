@@ -344,7 +344,8 @@ How each crate separates its own time limits from a broken connection:
   `FailureCause::Transport` and `FailureCause::Cancelled(Cancelled::PeerDisconnected(_))`
   mark a lost client; `Cancelled::ConnectionDeadline` marks `connection_timeout`.
   The server sends `408 Request Timeout` only for its own head and body budgets,
-  never for an OS timeout on a dead socket. On HTTP/2 a client that sends no
+  never for an OS timeout on a dead socket, nor for a timeout that a stream of
+  yours returns, whichever connection it came from. On HTTP/2 a client that sends no
   request in time gets a `GOAWAY` instead.
 - **`straumr-proxy`:** `Error::Timeout { step, limit, shared_out }` reports a
   time limit (distinguishing `TimeLimit::Connector` from `TimeLimit::Caller` and

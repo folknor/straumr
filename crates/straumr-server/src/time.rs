@@ -29,6 +29,19 @@ pub(crate) fn is_expired(error: &io::Error) -> bool {
     matches!(error.get_ref(), Some(cause) if cause.is::<Expired>())
 }
 
+/// An error that a stream has returned. No budget of its driver is behind that, whatever
+/// it says: the driver looks at its own clock beside the calls. The mark of another
+/// connection can still be on it, since errors with one reach the application, and a
+/// stream of its own may pass them on. Such an error becomes the payload of one of the
+/// same kind, which [`is_expired`] does not look into.
+pub(crate) fn of_stream(error: io::Error) -> io::Error {
+    if is_expired(&error) {
+        io::Error::new(error.kind(), error)
+    } else {
+        error
+    }
+}
+
 /// Why the server has cancelled the connection, if that is what `error` says or
 /// what TLS passes on from the socket under it.
 pub(crate) fn cancelled(error: &io::Error) -> Option<Cancelled> {
@@ -129,6 +142,18 @@ mod tests {
             assert_eq!(result.is_ok(), again, "{kind:?}");
             assert_eq!(calls, if again { 3 } else { 1 }, "{kind:?}");
         }
+    }
+
+    /// It is that of any stream that has timed out by itself then.
+    #[test]
+    fn no_budget_is_behind_what_a_stream_says() {
+        let error = of_stream(expired());
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(!is_expired(&error) && !crate::exchange::phase_timeout(&error));
+        let original = error.get_ref().unwrap().downcast_ref::<io::Error>();
+        assert!(is_expired(original.unwrap()));
+        let reset = of_stream(io::Error::from_raw_os_error(2));
+        assert_eq!(reset.raw_os_error(), Some(2));
     }
 
     #[test]

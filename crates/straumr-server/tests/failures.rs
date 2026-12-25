@@ -1320,6 +1320,160 @@ fn what_finds_no_room_is_counted_on_tokio_too() {
     assert_eq!(events.iter().count(), 1);
 }
 
+/// The error of another connection, whose budget has run out.
+fn spent() -> io::Error {
+    let mut config = Config::default();
+    config.transport.write_timeout = Duration::ZERO;
+    let other = Memory::new(GET.as_bytes());
+    let info = ContextInfo::default();
+    let served = web::serve_connection(other, &App::default(), config, info, EventSink::default());
+    served.err().unwrap().into()
+}
+
+/// A stream of the caller's that says nothing more after its input, or passes on what
+/// another connection has said.
+struct Relay {
+    wire: Memory,
+    fails: bool,
+}
+impl Relay {
+    fn next(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if !self.wire.input.is_empty() {
+            return self.wire.read_within(buf, TIME, TIME);
+        }
+        Err(if self.fails {
+            spent()
+        } else {
+            ErrorKind::WouldBlock.into()
+        })
+    }
+}
+impl Stream for Relay {
+    fn read_within(&mut self, buf: &mut [u8], wait: Duration, _: Duration) -> io::Result<usize> {
+        let read = self.next(buf);
+        if matches!(&read, Err(error) if error.kind() == ErrorKind::WouldBlock) {
+            thread::sleep(wait.min(SHORT));
+        }
+        read
+    }
+    fn write_within(&mut self, data: &[u8], left: Duration) -> io::Result<usize> {
+        self.wire.write_within(data, left)
+    }
+    fn flush_within(&mut self, _: Duration) -> io::Result<()> {
+        Ok(())
+    }
+    fn finish_writing(&mut self, _: Duration) -> io::Result<()> {
+        Ok(())
+    }
+}
+impl tokio::io::AsyncRead for Relay {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.next(buf.initialize_unfilled()) {
+            // The driver's own timer comes back to it.
+            Err(error) if error.kind() == ErrorKind::WouldBlock => Poll::Pending,
+            read => {
+                buf.advance(read?);
+                Poll::Ready(Ok(()))
+            }
+        }
+    }
+}
+impl tokio::io::AsyncWrite for Relay {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Poll::Ready(self.wire.write_within(data, TIME))
+    }
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// A 408 is for a budget of the very connection. A stream that passes on the timeout of
+/// another has failed.
+#[test]
+fn the_expired_budget_of_another_connection_is_a_failure_of_the_stream() {
+    #[derive(Clone, Copy, Debug)]
+    enum Driver {
+        Plain,
+        Web,
+        Tokio,
+    }
+    let partial = [
+        ("GET / HT", Phase::Head),
+        (
+            "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 9\r\n\r\nabc",
+            Phase::Body,
+        ),
+    ];
+    for driver in [Driver::Plain, Driver::Web, Driver::Tokio] {
+        for (input, phase) in partial {
+            for fails in [true, false] {
+                let at = format!("{driver:?} {phase:?} fails={fails}");
+                let wire = Memory::new(input.as_bytes());
+                let out = Arc::clone(&wire.out);
+                let relay = Relay { wire, fails };
+                let mut config = Config::default();
+                // No budget of this connection can be up if the stream fails.
+                let budget = if fails { Duration::MAX } else { SHORT };
+                config.exchange.head_timeouts.head = budget;
+                config.upload_timeout = budget;
+                config.transport.linger_timeout = Duration::ZERO;
+                let mut app = App::default();
+                app.route(Method::POST, "/", BodyLimit(9), |req| async {
+                    req.body.collect(BodyLimit(9)).await.map(|_| ok())
+                });
+                let info = ContextInfo::default();
+                let events = EventSink::default();
+                let ended = match driver {
+                    Driver::Plain => {
+                        let config = blocking::Config {
+                            exchange: config.exchange,
+                            transport: config.transport,
+                            body_timeout: budget,
+                            ..blocking::Config::default()
+                        };
+                        blocking::serve_connection(relay, config, events, |_| {
+                            Decision::ReadBody(|body: Result<Vec<u8>, BodyError>| {
+                                body.map_or_else(|e| Response::new(e.status()), |_| ok())
+                            })
+                        })
+                    }
+                    Driver::Web => {
+                        web::serve_connection(relay, &app, config, info, events).map(drop)
+                    }
+                    Driver::Tokio => tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap()
+                        .block_on(runtime::serve_connection(relay, &app, config, info, events))
+                        .map(drop),
+                };
+                let out = String::from_utf8(out.lock().unwrap().concat()).unwrap();
+                if fails {
+                    assert_eq!(out, "", "{at}");
+                    let ended = ended.unwrap_err();
+                    // Of the client's side, as any timeout that a stream reports.
+                    let told = (ended.phase, ended.cause, ended.error.kind());
+                    let expected = (phase, FailureCause::Timeout, ErrorKind::TimedOut);
+                    assert_eq!(told, expected, "{at}");
+                } else {
+                    assert!(out.starts_with("HTTP/1.1 408 "), "{at}: {out}");
+                }
+            }
+        }
+    }
+}
+
 /// What the hook and the upgrade callback return is theirs, though the hook has
 /// heard of a budget and the callback of the end of the connection.
 #[test]
@@ -1350,13 +1504,7 @@ fn the_callbacks_of_a_tokio_server_answer_for_themselves() {
                     return Ok(socket);
                 }
                 // The budget of something else it does meanwhile.
-                let mut config = Config::default();
-                config.transport.write_timeout = Duration::ZERO;
-                let other = Memory::new(GET.as_bytes());
-                let info = ContextInfo::default();
-                let app = App::default();
-                let served = web::serve_connection(other, &app, config, info, EventSink::default());
-                Err(io::Error::from(served.err().unwrap()))
+                Err(spent())
             };
             let upgrade = |_| async { Err(Cancelled::ConnectionDeadline.into()) };
             let stop = async { drop(client.await.unwrap()) };

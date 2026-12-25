@@ -10,7 +10,7 @@ use std::{
 
 /// How long to leave a transport alone that says it is ready and is not. A wait that
 /// took at least this long is one that waited.
-pub(crate) const PACE: Duration = Duration::from_millis(10);
+pub const PACE: Duration = Duration::from_millis(10);
 
 thread_local! {
     /// The transports that do not wait in this thread at the moment, one entry for

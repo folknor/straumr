@@ -1,5 +1,6 @@
 use super::*;
 use crate::HeadErrors;
+use std::io::Read;
 
 const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
 const EXPECT: &[u8] =

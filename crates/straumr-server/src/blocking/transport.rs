@@ -145,12 +145,15 @@ impl Conn {
     }
 
     /// A failure of the stream, or the end of the connection behind it. Not if
-    /// the server had ended the wait already.
+    /// the server had ended the wait already. It is never a budget of this
+    /// connection, see [`of_stream`](crate::time::of_stream), so every error of a
+    /// stream comes through here, and none of [`left`](Self::left) does.
     /// Whatever can be tried again stays as it is, and so does a failure of a
     /// head that no end of the connection can have caused. Later there may be
     /// nobody who wants to know of that, as in a goodbye.
     pub(crate) fn blame(&self, error: io::Error) -> io::Error {
         use io::ErrorKind::{Interrupted, WouldBlock};
+        let error = crate::time::of_stream(error);
         if self.current() == Phase::Head && crate::failure::stands(&error) {
             return error;
         }

@@ -7,6 +7,9 @@ mod clock;
 mod over;
 #[cfg(feature = "socket")]
 mod socket;
+#[cfg(feature = "socket")]
+#[doc(hidden)]
+pub mod sockets;
 mod waits;
 #[cfg(feature = "tokio")]
 pub use clock::TokioClock;

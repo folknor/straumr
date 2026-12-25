@@ -50,7 +50,8 @@ the standard library, socket2, rustix, Tokio and async-net. What to do instead:
   its timeouts beside the socket, so they can be set at any time, and its
   constructors set a small receive buffer or an end with a reset before they connect.
   A test never ignores the error, which would hide real faults.
-- Outside tests, a timeout belongs to `straumr_time::TimedSocket`. An option is set
+- Outside tests, a timeout belongs to `straumr_time::TimedSocket`, or to a driver with a
+  clock of its own that waits with `straumr_time::sockets`. An option is set
   before the connect if there is one. On an accepted socket the refusal is no failure:
   the code goes on, reads what has come before that, and hears then how the connection
   ended.

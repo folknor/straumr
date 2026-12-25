@@ -40,7 +40,7 @@ stub = []
 [dependencies]
 straumr-diagnostics.workspace = true
 straumr-http-core.workspace = true
-straumr-time.workspace = true
+straumr-time = { workspace = true, features = ["socket"] }
 straumr-tls = { workspace = true, optional = true }
 futures-lite = { workspace = true, optional = true }
 async-channel = { workspace = true, optional = true }

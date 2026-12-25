@@ -83,7 +83,9 @@ cannot. A `TcpStream` does not either. `straumr_time::TimedSocket` does, for soc
 blocking code: one call has its timeout once. A read says `WouldBlock` only after a look at
 the socket that began when the time was up, since the process can have been stopped meanwhile,
 and what came by then is no silence. Whatever timeout the system reports of such a socket is the
-end of the connection, as with one that is polled.
+end of the connection, as with one that is polled. The blocking servers have a clock of their
+own and look for a stop between two waits, so they have their own loop. What a single wait
+takes on each system is written once for both, in the hidden module `straumr_time::sockets`.
 
 A stream that sends before it reads, as a blocking `TlsStream` does, may find no room. It must
 not wait for input then, since the peer may wait for the rest, and a timeout from its read would
@@ -242,7 +244,10 @@ for the receiver: an event without room is dropped and counted. A request holds 
 weakly, and work that may outlive its connection strongly.
 
 A 408 is only for a budget of the driver itself that is marked as such. Any other `TimedOut`
-can be that of a dead connection. The reply to a failed upload belongs to that upload: each
+can be that of a dead connection. Errors with the mark reach the application, which may pass
+one on through a stream of its own, so the driver takes the mark off whatever a stream
+returns (`time::of_stream`): its own budgets run out beside the calls of the stream and never
+in one. The reply to a failed upload belongs to that upload: each
 layer settles the status by the upload of the request it passed on, and the server once more
 by the original one. A reply that already answers another failed upload does not count as the
 answer to this one.

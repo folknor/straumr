@@ -896,6 +896,56 @@ mod tests {
         rig.finish();
     }
 
+    /// Linux tells nobody who waits for room in a Unix socket that there will be none, and
+    /// here no time ends the wait. A peer that is only slow gets all of it.
+    #[cfg(unix)]
+    #[test]
+    fn a_unix_peer_that_reads_no_more_is_found_without_any_timeout() {
+        use std::os::unix::net::UnixStream;
+        let last = if cfg!(target_os = "linux") { 3 } else { 2 };
+        for end in 0..last {
+            let (near, mut far) = UnixStream::pair().unwrap();
+            near.set_nonblocking(true).unwrap();
+            let socket = Endpoint::Unix(Arc::new(near));
+            let mut rig = Rig::new(usize::MAX, Duration::MAX);
+            rig.outbox = Outbox::new(
+                (socket.clone(), KEY),
+                &rig.poller,
+                ShutdownHandle::default(),
+                Deadline::NEVER,
+                Instant::now,
+                (usize::MAX, Duration::MAX),
+            );
+            rig.outbox.begin().unwrap();
+            rig.push(LOTS);
+            thread::sleep(SAMPLE * 5);
+            assert!(matches!(rig.outbox.rest(), Rest::Queued));
+            match end {
+                0 => {
+                    let reading = thread::spawn(move || {
+                        far.read_exact(&mut vec![0; LOTS]).unwrap();
+                        far
+                    });
+                    assert!(matches!(rig.settled(), Rest::Sent));
+                    drop(reading.join().unwrap());
+                }
+                _ => {
+                    if end == 1 {
+                        socket.shutdown(Shutdown::Write).unwrap();
+                    } else {
+                        far.shutdown(Shutdown::Read).unwrap();
+                    }
+                    let Rest::Failed(error) = rig.settled() else {
+                        panic!("it is not sent");
+                    };
+                    assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+                    drop(far);
+                }
+            }
+            rig.finish();
+        }
+    }
+
     /// A new time is for the next queue, so nobody has to be woken for it.
     #[test]
     fn the_time_of_a_queue_stays_as_it_was() {

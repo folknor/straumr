@@ -171,7 +171,7 @@ impl ShutdownHandle {
             #[cfg(windows)]
             {
                 let mut writer = socket;
-                super::endpoint::send_wakeup(|| writer.write(&[0]));
+                super::endpoint::send_wakeup(|| io::Write::write(&mut writer, &[0]));
             }
         }
     }
@@ -1039,7 +1039,7 @@ impl Listen {
                         #[cfg(unix)]
                         let event = wake.recv(&mut events);
                         #[cfg(windows)]
-                        let event = (&wake).read(&mut events);
+                        let event = io::Read::read(&mut &wake, &mut events);
                         if !matches!(event, Ok(n) if n > 0) {
                             break;
                         }
@@ -1289,7 +1289,7 @@ fn everybody_hears_the_first_reason() {
     assert_eq!(stop.check(|| late), Err(Cancelled::DrainExpired));
     stop.abort();
     assert_eq!(stop.check(|| now), Err(Cancelled::DrainExpired));
-    assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    assert_eq!(io::Read::read(&mut peer, &mut [0]).unwrap(), 0);
 
     // Nobody has found it before the abort itself.
     let (stop, _peer) = draining();

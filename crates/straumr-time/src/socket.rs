@@ -1,9 +1,12 @@
-use crate::{Deadline, MAX_WAIT, Waits, Watch, over, waits::PACE};
-use rustix::{
-    event::{PollFd, PollFlags, Timespec, poll},
-    io::Errno,
-    net::sockopt::{set_socket_linger, socket_linger},
+#[cfg(unix)]
+use crate::sockets::{SAMPLE, timespec};
+use crate::{
+    Deadline, Waits, Watch, over,
+    sockets::{PACE, READABLE, STEP, first, no_linger, wait},
 };
+use rustix::event::PollFlags;
+#[cfg(unix)]
+use rustix::event::poll;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::{
@@ -12,26 +15,6 @@ use std::{
     net::TcpStream,
     sync::{Arc, Weak},
     time::{Duration, Instant},
-};
-
-/// The longest wait at a time. Shutting a socket down ends no wait for it on
-/// Windows, so whoever waits there has to look up now and then.
-const STEP: Duration = if cfg!(windows) { SAMPLE } else { MAX_WAIT };
-
-/// How often a wait that nothing may wake looks for a reason to end.
-const SAMPLE: Duration = Duration::from_millis(100);
-
-/// The most to hand the system in one write. Winsock can take a send whole, of
-/// whatever size, although there is little room, and no timeout sees then that the
-/// peer takes none of it.
-const MOST: usize = if cfg!(windows) { 1 << 16 } else { usize::MAX };
-
-/// Input to read. Winsock counts urgent data in `POLLIN`, which no ordinary read
-/// takes.
-const READABLE: PollFlags = if cfg!(windows) {
-    PollFlags::RDNORM
-} else {
-    PollFlags::IN
 };
 
 mod family {
@@ -84,22 +67,6 @@ family!(TcpStream, STEP, no_linger);
 // down, or that the peer reads no more.
 #[cfg(unix)]
 family!(UnixStream, SAMPLE, |_: &UnixStream| Ok(()));
-
-/// A socket that lingers makes whoever closes it wait, and Winsock does not close a
-/// non-blocking one at all then. A linger time of zero, which resets, is no wait.
-fn no_linger(socket: &TcpStream) -> io::Result<()> {
-    if socket_linger(socket)?.is_none_or(|time| time.is_zero()) {
-        return Ok(());
-    }
-    #[expect(clippy::disallowed_methods, reason = "a refusal is dealt with here")]
-    match set_socket_linger(socket, None) {
-        // macOS says this to every option of a socket that is shut in both directions,
-        // which a reset by the peer does too. What came before that can still be read,
-        // and the next call says how the connection ended.
-        Err(Errno::INVAL) if cfg!(target_vendor = "apple") => Ok(()),
-        result => Ok(result?),
-    }
-}
 
 /// A connected socket for blocking code, whose timeouts hold.
 ///
@@ -241,7 +208,7 @@ impl<S: Socket> TimedSocket<S> {
         if data.is_empty() {
             return Ok(0);
         }
-        let data = data.chunks(MOST).next().unwrap_or(data);
+        let data = first(data);
         let written = self.call(PollFlags::OUT, end, look_again, |socket| socket.write(data));
         written.map_err(|error| match error.kind() {
             ErrorKind::WouldBlock => self.waits.no_room(),
@@ -279,9 +246,7 @@ impl<S: Socket> Watch for BothWays<S> {
             return Ok(());
         };
         // What no wait for room is told of, the next attempt finds out.
-        let limit = self.left(end).min(STEP).min(S::WRITE_STEP);
-        let mut fds = [PollFd::new(&*socket, READABLE | PollFlags::OUT)];
-        match poll(&mut fds, Some(&timespec(limit))).map_err(io::Error::from) {
+        match wait(&*socket, READABLE | PollFlags::OUT, self.left(end)) {
             Err(error)
                 if !matches!(error.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) =>
             {
@@ -387,10 +352,6 @@ struct OnSocket<'a, S, F> {
     op: F,
 }
 
-fn timespec(limit: Duration) -> Timespec {
-    Timespec::try_from(limit.min(MAX_WAIT)).expect("the limit is at most a day")
-}
-
 impl<T, S: Socket, F: FnMut(&S) -> io::Result<T>> Steps<T> for OnSocket<'_, S, F> {
     fn now(&self) -> Instant {
         Instant::now()
@@ -398,15 +359,8 @@ impl<T, S: Socket, F: FnMut(&S) -> io::Result<T>> Steps<T> for OnSocket<'_, S, F
     fn attempt(&mut self) -> io::Result<T> {
         (self.op)(self.socket)
     }
-    /// An error or a hangup counts as ready: the next attempt says which.
     fn wait(&mut self, limit: Duration) -> io::Result<bool> {
-        let step = if self.flags == PollFlags::OUT {
-            S::WRITE_STEP
-        } else {
-            STEP
-        };
-        let mut fds = [PollFd::new(self.socket, self.flags)];
-        Ok(poll(&mut fds, Some(&timespec(limit.min(step))))? != 0)
+        wait(self.socket, self.flags, limit)
     }
     fn pause(&mut self, length: Duration) {
         // A sleep of the standard library goes on after a signal.
@@ -421,6 +375,7 @@ impl<T, S: Socket, F: FnMut(&S) -> io::Result<T>> Steps<T> for OnSocket<'_, S, F
 mod tests {
     use super::*;
     use ErrorKind::{Interrupted, TimedOut, WouldBlock};
+    use rustix::net::sockopt::{set_socket_linger, socket_linger};
     use std::{cell::Cell, collections::VecDeque, net::TcpListener, thread};
 
     const MS: Duration = Duration::from_millis(1);

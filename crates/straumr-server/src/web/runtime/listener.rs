@@ -36,7 +36,7 @@ impl Listen for TcpListener {
     fn poll(&self, cx: &mut Context<'_>) -> Poll<io::Result<(TcpStream, Peer)>> {
         self.poll_accept(cx).map_ok(|(s, p)| {
             // As the blocking listeners do.
-            drop(crate::blocking::endpoint::no_linger(&(&s).into()));
+            drop(crate::blocking::endpoint::no_linger(&s));
             (s, Peer::Tcp(p))
         })
     }

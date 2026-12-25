@@ -4,76 +4,22 @@
 //! wait is a `poll` for readiness. The socket's own timeouts would not do:
 //! Windows leaves a socket unusable once one of them ran out. Nor would a
 //! flag per call, since macOS ignores `MSG_DONTWAIT` in a send.
-use super::{Duration, Read, Shutdown, Stream, TcpStream, Write, io};
-use crate::{Peer, time::MAX_WAIT};
-use rustix::{
-    event::{PollFd, PollFlags, Timespec, poll},
-    fd::AsFd,
-};
+use super::{Duration, Shutdown, Stream, TcpStream, io};
+use crate::Peer;
+use rustix::event::{PollFd, PollFlags};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::{net::TcpListener, sync::Arc};
-
-/// How often a wait that nothing wakes looks for a reason to end.
-pub(crate) const SAMPLE: Duration = Duration::from_millis(100);
-
-/// The longest wait at a time. Shutting a socket ends no wait for it on
-/// Windows, so whoever waits there has to look up now and then.
-const STEP: Duration = if cfg!(windows) { SAMPLE } else { MAX_WAIT };
-
-/// The most to hand the system in one write. Winsock can take a send whole, of
-/// whatever size, although there is little room. What it has taken is beyond
-/// every budget: no timeout sees that the peer takes none of it, and it is the
-/// system's memory.
-pub(crate) const MOST: usize = if cfg!(windows) { 1 << 16 } else { usize::MAX };
-
-/// As much of `data` as goes into one write.
-pub(crate) fn first(data: &[u8]) -> &[u8] {
-    data.chunks(MOST).next().unwrap_or(data)
-}
-
-/// How long to leave a socket alone that cannot be waited for.
-pub(crate) const PACE: Duration = Duration::from_millis(10);
-
-/// Whether a poll for room came back for the end of the peer's input alone.
-/// Winsock reports that whatever it is asked for, and at once every time, so
-/// nothing waits for room after it. Elsewhere a hangup is that of both sides.
-pub(crate) fn no_room_yet(events: PollFlags) -> bool {
-    cfg!(windows) && events == PollFlags::HUP
-}
-
-/// Input to read. Winsock counts urgent data in `POLLIN`, which no ordinary
-/// read takes, so a wait would end at once for as long as it is there.
-pub(crate) const READABLE: PollFlags = if cfg!(windows) {
-    PollFlags::RDNORM
-} else {
-    PollFlags::IN
-};
-
-/// A timeout as the system takes it, a day at most: old Linux kernels refuse
-/// one past 24 days.
-pub(crate) fn timespec(timeout: Duration) -> Timespec {
-    Timespec::try_from(timeout.min(MAX_WAIT)).expect("timeout is capped at a day")
-}
-
-/// Wait until `socket` may be ready, `limit` at most. False can come back
-/// early. An error or a hangup counts as ready: the next call says which.
-pub(crate) fn wait(socket: &impl AsFd, flags: PollFlags, limit: Duration) -> io::Result<bool> {
-    let timeout = timespec(limit.min(STEP));
-    let mut fds = [PollFd::new(socket, flags)];
-    let start = std::time::Instant::now();
-    let ready = poll(&mut fds, Some(&timeout))? != 0;
-    if ready && flags == PollFlags::OUT && no_room_yet(fds[0].revents()) {
-        std::thread::sleep(limit.saturating_sub(start.elapsed()).min(PACE));
-        return Ok(false);
-    }
-    Ok(ready)
-}
+#[cfg(feature = "web")]
+pub(crate) use straumr_time::sockets::PACE;
+#[cfg(any(feature = "tls", feature = "web"))]
+pub(crate) use straumr_time::sockets::SAMPLE;
+pub(crate) use straumr_time::sockets::{READABLE, first, no_linger, timespec, wait};
 
 /// Do `op` on a non-blocking socket, and once more after a [`wait`] if it has
 /// to. [`WouldBlock`](io::ErrorKind::WouldBlock) can come back early too.
-fn once_ready<T>(
-    socket: &impl AsFd,
+fn once_ready<S: straumr_time::Socket, T>(
+    socket: &S,
     flags: PollFlags,
     limit: Duration,
     mut op: impl FnMut() -> io::Result<T>,
@@ -90,34 +36,25 @@ fn once_ready<T>(
     }
 }
 
-pub(crate) fn read<S: AsFd>(mut socket: &S, buf: &mut [u8], limit: Duration) -> io::Result<usize>
-where
-    for<'a> &'a S: Read,
-{
-    let fd = socket;
-    once_ready(fd, READABLE, limit, || socket.read(buf))
+pub(crate) fn read<S: straumr_time::Socket>(
+    socket: &S,
+    buf: &mut [u8],
+    limit: Duration,
+) -> io::Result<usize> {
+    once_ready(socket, READABLE, limit, || socket.read(buf))
 }
 
-pub(crate) fn write<S: AsFd>(mut socket: &S, data: &[u8], limit: Duration) -> io::Result<usize>
-where
-    for<'a> &'a S: Write,
-{
-    let fd = socket;
-    once_ready(fd, PollFlags::OUT, limit, || socket.write(first(data)))
-}
-
-/// A socket that lingers makes whoever closes it wait, past every budget of the
-/// driver's, and Winsock does not close a non-blocking one at all then.
-/// A linger time of zero, which resets, is no wait and stays.
-pub(crate) fn no_linger(socket: &socket2::SockRef<'_>) -> io::Result<()> {
-    if socket.linger()?.is_some_and(|time| !time.is_zero()) {
-        linger(socket, None)?;
-    }
-    Ok(())
+pub(crate) fn write<S: straumr_time::Socket>(
+    socket: &S,
+    data: &[u8],
+    limit: Duration,
+) -> io::Result<usize> {
+    once_ready(socket, PollFlags::OUT, limit, || socket.write(first(data)))
 }
 
 /// One that macOS refuses because the connection is over is no failure: nothing is
 /// left to wait for or to reset, and the next read says how it ended.
+#[cfg(any(feature = "stub", all(test, unix)))]
 fn linger(socket: &socket2::SockRef<'_>, time: Option<Duration>) -> io::Result<()> {
     #[expect(clippy::disallowed_methods, reason = "a refusal is dealt with here")]
     match socket.set_linger(time) {
@@ -135,33 +72,19 @@ fn linger(socket: &socket2::SockRef<'_>, time: Option<Duration>) -> io::Result<(
 pub struct Socket<S = TcpStream>(S);
 
 mod family {
-    use super::{Shutdown, TcpStream, io, no_linger};
+    use super::{Shutdown, TcpStream, io};
 
     /// The sockets a [`Socket`](super::Socket) can hold.
-    pub trait Family {
-        fn prepare(&self) -> io::Result<()>;
-        fn set_nonblocking(&self, on: bool) -> io::Result<()>;
+    pub trait Family: straumr_time::Socket {
         fn end_writing(&self) -> io::Result<()>;
     }
     impl Family for TcpStream {
-        fn prepare(&self) -> io::Result<()> {
-            no_linger(&self.into())
-        }
-        fn set_nonblocking(&self, on: bool) -> io::Result<()> {
-            self.set_nonblocking(on)
-        }
         fn end_writing(&self) -> io::Result<()> {
             self.shutdown(Shutdown::Write)
         }
     }
     #[cfg(unix)]
     impl Family for super::UnixStream {
-        fn prepare(&self) -> io::Result<()> {
-            Ok(())
-        }
-        fn set_nonblocking(&self, on: bool) -> io::Result<()> {
-            self.set_nonblocking(on)
-        }
         fn end_writing(&self) -> io::Result<()> {
             self.shutdown(Shutdown::Write)
         }
@@ -190,10 +113,7 @@ impl<S: Family> Socket<S> {
     }
 }
 
-impl<S: Family + AsFd> Stream for Socket<S>
-where
-    for<'a> &'a S: Read + Write,
-{
+impl<S: Family> Stream for Socket<S> {
     fn read_within(&mut self, buf: &mut [u8], wait: Duration, _: Duration) -> io::Result<usize> {
         read(&self.0, buf, wait)
     }
@@ -299,6 +219,7 @@ impl Endpoint {
     #[cfg(all(unix, feature = "web"))]
     #[allow(dead_code, reason = "for epoll and kqueue, where they exist")]
     pub(crate) fn fd(&self) -> rustix::fd::BorrowedFd<'_> {
+        use rustix::fd::AsFd;
         each!(self, s => s.as_fd())
     }
     #[cfg(feature = "web")]
@@ -321,6 +242,17 @@ impl Endpoint {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
                 Err(e) => Err(e),
             };
+        }
+    }
+    /// How long to wait for room at a time where nobody may be told that there will
+    /// be none, see [`room_step`](straumr_time::sockets::room_step). For a TCP socket
+    /// the poller needs no such look: whoever of this server ends one tells it.
+    #[cfg(feature = "web")]
+    pub(crate) fn room_look(&self) -> Option<Duration> {
+        match self {
+            Self::Tcp(..) => None,
+            #[cfg(unix)]
+            Self::Unix(socket) => Some(straumr_time::sockets::room_step(&**socket)),
         }
     }
     #[cfg(feature = "web")]
@@ -398,7 +330,7 @@ impl Source {
                 // It came with the listener's setting, perhaps before this
                 // server had the listener. Whatever goes wrong with one
                 // connection is no failure of the listener.
-                drop(no_linger(&(&s).into()));
+                drop(no_linger(&s));
                 (
                     Endpoint::Tcp(Arc::new(s), security.clone()),
                     Peer::Tcp(peer),
@@ -457,7 +389,7 @@ pub(crate) fn wake_pair() -> io::Result<(std::net::TcpStream, std::net::TcpStrea
 /// room for a small one.
 #[cfg(all(test, feature = "web"))]
 pub(crate) fn fill(mut socket: &TcpStream) {
-    use std::time::Instant;
+    use std::{io::Write, time::Instant};
     let full = |error: &io::Error| error.kind() == io::ErrorKind::WouldBlock;
     let start = Instant::now();
     let mut quiet = start;
@@ -486,7 +418,10 @@ pub(crate) fn fill(mut socket: &TcpStream) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
+    use std::{
+        io::{Read, Write},
+        time::Instant,
+    };
 
     fn pair() -> (TcpStream, Socket) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -567,7 +502,9 @@ mod tests {
             .set_linger(Some(Duration::from_secs(5)))
             .unwrap();
         let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        assert!(wait(&listener, PollFlags::IN, Duration::from_secs(5)).unwrap());
+        let mut fds = [PollFd::new(&listener, PollFlags::IN)];
+        let limit = timespec(Duration::from_secs(5));
+        assert_eq!(rustix::event::poll(&mut fds, Some(&limit)).unwrap(), 1);
         let source = Source::Tcp(listener, Security::Plain);
         source.prepare().unwrap();
         let (socket, _) = source.accept().unwrap();
@@ -644,6 +581,48 @@ mod tests {
         assert!((&socket).write_within(b"x", Duration::ZERO).is_err());
         // Whoever comes second finds it done.
         assert!(socket.wake(true));
+    }
+
+    /// Linux tells nobody who waits for room in a Unix socket that this side was shut
+    /// down, or that the peer reads no more.
+    #[cfg(unix)]
+    #[test]
+    fn a_unix_socket_that_is_shut_down_ends_a_wait_for_room() {
+        // On macOS the peer's end of reading says nothing to whoever writes.
+        for by_the_peer in [false, true]
+            .into_iter()
+            .take(if cfg!(target_os = "linux") { 2 } else { 1 })
+        {
+            let (near, far) = UnixStream::pair().unwrap();
+            let clone = near.try_clone().unwrap();
+            let mut socket = Socket::new(near).unwrap();
+            let full = loop {
+                if let Err(error) = socket.write_within(&[0; 1 << 16], Duration::ZERO) {
+                    break error;
+                }
+            };
+            assert_eq!(full.kind(), io::ErrorKind::WouldBlock);
+            let (begin, begun) = std::sync::mpsc::channel();
+            let waiting = std::thread::spawn(move || {
+                begin.send(()).unwrap();
+                let end = crate::time::Deadline::after(Instant::now(), Duration::from_secs(10));
+                let left = || crate::time::left(end, Instant::now());
+                loop {
+                    let write = |left| socket.write_within(&[0; 1 << 16], left);
+                    if let Err(error) = crate::time::retry(left, write) {
+                        return error;
+                    }
+                }
+            });
+            begun.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            if by_the_peer {
+                far.shutdown(Shutdown::Read).unwrap();
+            } else {
+                clone.shutdown(Shutdown::Write).unwrap();
+            }
+            assert_eq!(waiting.join().unwrap().kind(), io::ErrorKind::BrokenPipe);
+        }
     }
 
     #[test]

@@ -70,6 +70,12 @@ breaking: raise the requirements on all straumr crates together.
 - **straumr-server**: A graceful stop removes the path of a Unix socket before it waits
   for the requests under way, on `web::blocking::Server` and `web::runtime::Local::serve`
   as well.
+- **straumr-server**: A stream of yours that passes on the timeout of another connection of
+  this crate has failed. It no longer gets a 408 or a `BodyError::Timeout`, as if a budget
+  of its own connection had run out.
+- **straumr-server**: On a Unix socket under Linux, the blocking servers and
+  `blocking::Socket` find out within moments that the write side was shut down or that
+  the peer has shut down its read side, also while they wait for room and without any timeout.
 - **straumr-http**: `IdlePool::max_per_host` closes the excess as soon as connections
   become idle, except while a request waits that could use one, and a connection past
   `IdlePool::timeout` is never used again. An HTTP/2 connection whose server takes no
