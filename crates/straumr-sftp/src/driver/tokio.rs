@@ -13,6 +13,7 @@
 //!
 //! With a named local file it is the same: see [`local_file_at_rest`].
 
+mod child;
 mod stderr;
 
 use std::future::Future;
@@ -25,7 +26,7 @@ use std::task::{Context, Poll, ready};
 use std::time::Instant;
 
 use ::tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use ::tokio::process::Child;
+use ::tokio::process::{ChildStdin, ChildStdout};
 use straumr_time::Deadline;
 pub use straumr_time::TokioClock;
 
@@ -44,11 +45,11 @@ use crate::types::{
 };
 
 struct Process {
-    child: Child,
+    /// Killed when this is dropped.
+    child: child::Child,
     stderr: Arc<Mutex<ProcessFailure>>,
     /// Reads standard error, unless that goes to a file of the caller.
     stderr_task: Option<::tokio::task::JoinHandle<()>>,
-    runtime: ::tokio::runtime::Handle,
 }
 
 impl Drop for Process {
@@ -62,6 +63,31 @@ impl Process {
         if let Some(task) = &self.stderr_task {
             task.abort();
         }
+    }
+
+    /// Wait until `enough` is known of the process.
+    fn poll_end(
+        &mut self,
+        cx: &mut Context<'_>,
+        enough: impl FnOnce(&ProcessFailure) -> bool,
+    ) -> Poll<()> {
+        let exit = self.child.try_wait();
+        // A waker is somebody else's code. It is cloned and dropped outside
+        // the lock.
+        let waker = cx.waker().clone();
+        let mut state = self.stderr.lock().unwrap_or_else(PoisonError::into_inner);
+        state.observe_wait(exit);
+        if enough(&state) {
+            return Poll::Ready(());
+        }
+        let runs = !state.has_ended();
+        let old = state.waker.replace(waker);
+        drop(state);
+        drop(old);
+        if runs {
+            self.child.watch(&self.stderr);
+        }
+        Poll::Pending
     }
 }
 
@@ -261,23 +287,7 @@ impl Transport for Pipes {
         if let Some(process) = &mut self.process
             && !late
         {
-            let exit = std::pin::pin!(process.child.wait()).poll(cx);
-            // A waker is somebody else's code. It is cloned and dropped outside
-            // the lock.
-            let waker = cx.waker().clone();
-            let mut state = process
-                .stderr
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if let Poll::Ready(result) = exit {
-                state.observe_wait(result.map(Some));
-            }
-            if !state.is_complete() {
-                let old = state.waker.replace(waker);
-                drop(state);
-                drop(old);
-                return Poll::Pending;
-            }
+            ready!(process.poll_end(cx, ProcessFailure::is_complete));
         }
         Poll::Ready(self.known_failure())
     }
@@ -306,7 +316,7 @@ impl Transport for Pipes {
             self.write = None;
         }
         if let Some(process) = &mut self.process {
-            drop(ready!(std::pin::pin!(process.child.wait()).poll(cx)));
+            ready!(process.poll_end(cx, ProcessFailure::has_ended));
         }
         Poll::Ready(Ok(()))
     }
@@ -323,17 +333,7 @@ impl Pipes {
         self.write = None;
         let mut process = self.process.take()?;
         process.stop_collecting();
-        let (reap, failure) =
-            crate::process::stop(&mut process.child, Child::try_wait, Child::start_kill);
-        if reap {
-            drop(process.runtime.clone().spawn(async move {
-                if let Err(error) = process.child.wait().await {
-                    crate::process::report_stop_failure(&error);
-                }
-                drop(process);
-            }));
-        }
-        failure
+        process.child.stop()
     }
 }
 
@@ -447,6 +447,9 @@ impl Sftp {
 
     /// Run `command` and speak SFTP over its standard input and output, as
     /// with a local `sftp-server`.
+    ///
+    /// When the session ends or does not come about, the process is killed, but not
+    /// what it has started.
     pub async fn from_command(command: Command, options: SessionOptions) -> Result<Self> {
         let (timer, deadline) = begin(&options);
         Self::from_process(command, None, options, timer, deadline, None).await
@@ -494,20 +497,26 @@ impl Sftp {
         } else {
             None
         };
-        let mut child = ::tokio::process::Command::from(command)
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(&spawn_error)?;
-        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        // From here `child` owns the process: an error or a panic below kills it.
+        let (child, stdio) = child::Child::spawn(command).map_err(&spawn_error)?;
+        #[cfg(test)]
+        child::faults::started();
+        let (Some(stdin), Some(stdout)) = (stdio.stdin, stdio.stdout) else {
             return Err(spawn_error(io::Error::other("the pipes are missing")));
         };
+        let stdin = ChildStdin::from_std(stdin).map_err(&spawn_error)?;
+        let stdout = ChildStdout::from_std(stdout).map_err(&spawn_error)?;
         #[cfg(not(windows))]
-        let stderr = child.stderr.take();
+        let stderr = stdio
+            .stderr
+            .map(::tokio::process::ChildStderr::from_std)
+            .transpose()
+            .map_err(&spawn_error)?;
         if collects != stderr.is_some() {
             return Err(spawn_error(io::Error::other("the stderr pipe is missing")));
         }
         let mut state = ProcessFailure::new(collects, login);
-        state.started(child.id());
+        state.started(Some(child.id()));
         let tail = Arc::new(Mutex::new(state));
         let stderr_task =
             stderr.map(|stderr| ::tokio::spawn(stderr::collect(stderr, Arc::clone(&tail))));
@@ -518,7 +527,6 @@ impl Sftp {
                 child,
                 stderr: Arc::clone(&tail),
                 stderr_task,
-                runtime: ::tokio::runtime::Handle::current(),
             }),
             options,
             timer,

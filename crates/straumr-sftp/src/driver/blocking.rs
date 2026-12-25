@@ -627,7 +627,6 @@ impl Pipes {
     }
 
     fn stop(&mut self) -> Option<PipeFailure> {
-        let mut failure = None;
         self.disarm();
         self.shared.lock().stop = true;
         // Behind the flag, which is what those it wakes look at.
@@ -638,14 +637,10 @@ impl Pipes {
             // This is the caller's code and may block, so nobody waits for it.
             give(&interrupt, ());
         }
-        if let Some(mut process) = self.process.take() {
-            let (reap, error) = crate::process::stop(&mut process.child, look, Child::kill);
-            failure = error;
-            if reap {
-                give(&process.keeper, Chore::Reap(process.child));
-            }
-        }
-        failure
+        let Process { child, keeper, .. } = self.process.take()?;
+        crate::process::stop(child, look, Child::kill, |child| {
+            give(&keeper, Chore::Reap(child));
+        })
     }
 }
 

@@ -21,7 +21,7 @@ tokio = ["dep:tokio", "straumr-time/tokio"]
 getrandom.workspace = true
 straumr-diagnostics.workspace = true
 straumr-time.workspace = true
-tokio = { workspace = true, optional = true, features = ["rt", "time", "process", "io-util", "fs", "sync"] }
+tokio = { workspace = true, optional = true, features = ["rt", "time", "process", "signal", "io-util", "fs", "sync"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["fs", "event"] }

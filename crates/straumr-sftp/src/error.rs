@@ -689,6 +689,8 @@ pub enum Error {
     RandomUnavailable,
     /// Starting the configured process or setting up its pipes failed. Which
     /// program that was is left out, as is every value in [`InvalidConfig`].
+    /// A process that was running by then is not left to itself: the system has been
+    /// told to kill it.
     Spawn {
         /// What the system said.
         source: IoCause,

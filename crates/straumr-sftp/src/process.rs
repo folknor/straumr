@@ -24,7 +24,7 @@ pub(crate) struct ProcessFailure {
     /// Whether somebody has the last words. What is read after them changes nothing,
     /// so that the verdict is about the text that goes with it.
     closed: bool,
-    /// Whom to wake when it ends.
+    /// Whom to wake when the stream or the process ends.
     #[cfg(feature = "tokio")]
     pub(crate) waker: Option<std::task::Waker>,
 }
@@ -86,6 +86,19 @@ pub(crate) fn record(state: &Mutex<ProcessFailure>, buf: &[u8], result: io::Resu
     ended
 }
 
+/// Record the end of the process, and wake whoever waits for it.
+#[cfg(feature = "tokio")]
+pub(crate) fn record_end(state: &Mutex<ProcessFailure>, end: io::Result<ExitStatus>) {
+    let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+    state.observe_wait(end.map(Some));
+    let waker = state.waker.take();
+    // As in `record`.
+    drop(state);
+    if let Some(waker) = waker {
+        waker.wake();
+    }
+}
+
 impl ProcessFailure {
     /// Without a pipe there is no end of it to wait for.
     pub(crate) fn new(collects_stderr: bool, login: Option<Login>) -> Self {
@@ -138,8 +151,13 @@ impl ProcessFailure {
         }
     }
 
+    /// Whether nothing more is to be learned from the process itself.
+    pub(crate) fn has_ended(&self) -> bool {
+        self.exit.is_some() || self.wait_error.is_some()
+    }
+
     pub(crate) fn is_complete(&self) -> bool {
-        (self.exit.is_some() || self.wait_error.is_some()) && self.ended
+        self.has_ended() && self.ended
     }
 
     /// What is known now, and nothing that comes later counts.
@@ -192,30 +210,40 @@ impl Backoff {
     }
 }
 
-/// Returns whether a deferred reap is still needed and the first cleanup error.
+/// Kill the process unless it has ended. If it is still there after that, `reap` gets it,
+/// to wait for its end. Returns the first cleanup error.
+///
+/// The observer is somebody else's code. By the time it is called, and may panic, the
+/// child is reaped or handed to `reap`.
 pub(crate) fn stop<C>(
-    child: &mut C,
+    mut child: C,
     mut try_wait: impl FnMut(&mut C) -> io::Result<Option<ExitStatus>>,
     kill: impl FnOnce(&mut C) -> io::Result<()>,
-) -> (bool, Option<PipeFailure>) {
-    let mut failure = match try_wait(child) {
-        Ok(Some(_)) => return (false, None),
+    reap: impl FnOnce(C),
+) -> Option<PipeFailure> {
+    let mut failure = match try_wait(&mut child) {
+        Ok(Some(_)) => return None,
         Ok(None) => None,
         Err(error) => Some(PipeFailure::new(PipeOp::Reap, error)),
     };
-    straumr_diagnostics::report!(straumr_diagnostics::Event::SftpProcessStopRequested);
-    if let Err(error) = kill(child) {
-        report_stop_failure(&error);
+    let refused = kill(&mut child).err();
+    let refusal = refused.as_ref().map(io::Error::kind);
+    if let Some(error) = refused {
         failure.get_or_insert(PipeFailure::new(PipeOp::Kill, error));
     }
-    match try_wait(child) {
-        Ok(Some(_)) => (false, failure),
-        Ok(None) => (true, failure),
+    match try_wait(&mut child) {
+        Ok(Some(_)) => {}
+        Ok(None) => reap(child),
         Err(error) => {
             failure.get_or_insert(PipeFailure::new(PipeOp::Reap, error));
-            (true, failure)
+            reap(child);
         }
     }
+    straumr_diagnostics::report!(straumr_diagnostics::Event::SftpProcessStopRequested);
+    if let Some(kind) = refusal {
+        straumr_diagnostics::report!(straumr_diagnostics::Event::SftpProcessStopFailed { kind });
+    }
+    failure
 }
 
 pub(crate) fn report_stop_failure(error: &io::Error) {
@@ -323,12 +351,14 @@ mod tests {
 
     #[test]
     fn cleanup_retains_kill_error_and_requests_deferred_reap() {
-        let (reap, failure) = stop(
-            &mut (),
+        let mut reaped = false;
+        let failure = stop(
+            (),
             |()| Ok(None),
             |()| Err(io::ErrorKind::PermissionDenied.into()),
+            |()| reaped = true,
         );
-        assert!(reap);
+        assert!(reaped);
         assert_eq!(failure.unwrap().operation, PipeOp::Kill);
     }
 }

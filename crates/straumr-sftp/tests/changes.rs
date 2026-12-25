@@ -1364,9 +1364,10 @@ fn last_words_that_nobody_waits_for_are_kept() {
         let mut sftp = Sftp::from_command(command, options).await.unwrap();
         // The clock stands still, so no other call can wait to the end.
         let waited_for = async {
-            // The one task there is reads the words, and ends when it has them.
+            // One task reads the words, and ends when it has them. The other waits for
+            // the process, which stays. The same poll that waits on the clock starts it.
             let tasks = tokio::runtime::Handle::current().metrics();
-            while !clock.waits(Duration::from_secs(15)) || tasks.num_alive_tasks() != 0 {
+            while !clock.waits(Duration::from_secs(15)) || tasks.num_alive_tasks() != 1 {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         };
