@@ -1,0 +1,323 @@
+# Splitting straumr-tls
+
+Rewritten 2026-12-25 after a reading of the source and four rounds of argument with
+a second reviewer (Codex, `write-l4`). It replaces a proposal that was written from the notes
+alone. Nothing was built or measured for it. The counts are of a tree that others were editing,
+so they are approximate. What is a guess is marked **guess**.
+
+## Verdict
+
+**Yes: two crates, `straumr-crypto` below `straumr-tls`. Not three.**
+
+It is worth doing for what it does to the code, and not for the reasons first given. It is also
+closer than it looks. Most of the gain in understanding comes from redesigning the
+interface inside the one crate (slices 1 to 5 below). The second crate then adds three things
+that one crate cannot have:
+
+- **The compiler holds the direction.** Module privacy keeps TLS out of the insides of the
+  cryptography, but nothing keeps the cryptography from using TLS. That has happened: the
+  random generator returns a trait of `tls`, the curves and RSA take identifiers from `x509`,
+  and the JOSE code has an error of `x509`. A text rule can discourage it, by text and not by name.
+- **Each half builds and is tested while the other is broken.** Today a half-finished
+  handshake engine stops the vectors of AES from compiling.
+- **The cryptography can be used and optimized alone**, with a build profile of its own.
+
+**What would change the verdict.** If slice 7 needs a much larger public interface than slices
+1 to 5 have designed, the line is wrong. Stop there and keep one crate: slices 1 to 5 stand on their own.
+
+## The six questions
+
+| Will it be easier to... | Answer | Evidence |
+|---|---|---|
+| **maintain** | Better | The lower half has few reasons to change with the upper: of 189 commits to `src`, 55 touched both, 42 only the lower, 92 only the upper. (Five days of history, so weak evidence.) About 73,000 of 175,000 lines leave the crate, 22,000 of them generated tables. The unsafe code that stays in shipped `straumr-tls` is the two platform verifiers. Worse: one more crate to release. |
+| **trace** | Same | The same calls in the same order, with one step into another crate. |
+| **understand** | Better | One sentence says where a thing is: a key, how it is written down and what it computes is below; whom to trust and what is said on the wire is above. Mostly earned by slices 1 to 5. |
+| **debug** | Same | A fault in a primitive can be reproduced without TLS. Observing one through a real handshake needs a special build. |
+| **test** | Better for each half, same for the gate, worse across the border | Each suite runs alone. The full gate still runs every vector, so it does not get shorter. A handful of tests look from TLS into the private state of a primitive, and `cfg(test)` does not reach a dependency: they need the probe of slice 6. |
+| **optimize** | Slightly better | A build profile for the arithmetic alone and a shorter loop on a kernel. No kernel gets faster by moving, the benches exist already, and generic code can still be compiled in the crate that uses it. |
+
+## What was wrong in the first proposal
+
+- **It does not solve straumr#87 by itself.** Without `dial`, `straumr-ws` takes two things from
+  `straumr-tls`: SHA-1 for the accept key, and `tls::Error::of`, twice in `drive_client`
+  (`src/opening.rs`). The second is a question about TLS errors and does not move with the
+  cryptography. See slice 9.
+- **Hardly anybody needs the primitives without TLS.** Only `straumr-ws` does, for SHA-1.
+  `straumr-http-core` and `straumr-sftp` want wiping and nothing else. `straumr-proxy` uses the
+  digests and the random generator, but needs TLS too.
+- **The knots are fewer than the table said.** Shipped code below reaches up for three things:
+  the identifiers in `x509::oid`, the trait `tls::EntropySource`, and `AnyPublicKey` with
+  `x509::Error` in `rsa/jose.rs`. `rsa/codec.rs`, `ec/boxed.rs` and `rsa/mod.rs` name the upper
+  types only in comments, and `cipher/gcm/fused_x86.rs` only in a test.
+- **A pure move is not possible, and would be the wrong thing.** `x509/pubkey.rs` has methods
+  on `HashId` and `BoxedEcPublicKey`, which Rust forbids across crates. Making public whatever the
+  compiler asks for would publish barriers, padding arithmetic and the whole cipher module.
+- **No further decision is needed on `der`, the registry and the key types.** See the next section.
+
+## The line
+
+| `straumr-crypto` | `straumr-tls` |
+|---|---|
+| `cipher`, `hash`, `kdf`, `rng`, `ec`, `rsa`, `mldsa`, `mlkem`, `bignum`, `ct`, `cpu`, `zeroize` | record layer, key schedule, engines, drivers, connector |
+| the traits and sources of randomness, `EntropySource` included | the configuration that picks a source, `ConfigRng` |
+| `der`, PEM, PKCS#8, PBES2, and identifiers of algorithms, curves and digests | identifiers of extensions, names, policies and revocation |
+| a new module `keys`: `AnyPublicKey`, `AnyPrivateKey`, their loading options, SPKI, PSS parameters and restrictions, an error of its own | `CertSigner`, `KeyUsage`, identities, certificates, CRLs, OCSP |
+| what a key can do: parse it, sign, verify, whether a signature fits its modulus | what is allowed: `signature_registry`, `SignaturePolicy`, TLS code points |
+| JOSE PS256 | path validation, roots, platform trust, `ident` with `idna` |
+| Wycheproof, ACVP and the tests of the kernels | protocol vectors, interop, tests across the border |
+
+Why this line and not a simpler one:
+
+- **The key types go down with the keys.** With only the single keys below, half of a public
+  key's encoding would be read in each crate. The Wycheproof tests for ECDH, X25519, ECDSA
+  and RSA read their keys through `AnyPublicKey`, so they would lose their place.
+- **The registry stays up whole.** It maps TLS versions and code points to algorithms and knows
+  what a chain and a handshake permit.
+- **The identifiers are divided.** If all went down, a new certificate extension would mean a
+  change to the cryptography.
+
+### The interface
+
+Operations, and not the present `pub(crate)` items made public:
+
+- An AEAD with its key types: key, 96-bit nonce, detached tag, seal, open. It gives the
+  input back unchanged if the tag is wrong. Which kernel runs, CBC and nonces of other lengths stay private.
+  TLS keeps nonces, sequence numbers, record limits, framing and alerts.
+- A constant-time search for the last byte that is not zero, for the padding of TLS 1.3. The
+  compiler barriers stay private.
+- A digest result that wipes itself and lets its bytes be read, and a MAC over several parts.
+- A question to an RSA key whether a given signature fits.
+- Deterministic PSS for issuing certificates, whose blinding still takes fresh randomness.
+- Both encodings of an EC key as SPKI, plain and compressed. The distrust list of
+  `RootCertStore` compares both, in shipped code.
+
+`AnyPublicKey`, `AnyPrivateKey`, `CurveId`, `PssParams` and `PssRestriction` lose
+`#[non_exhaustive]`. Across a crate it forces a wildcard arm on every match, and a new kind of key would
+then silently get the answer for "anything else", such as "no forbidden usage".
+
+## Why not three crates
+
+After this split `straumr-tls` has about 100,000 lines: 47,000 for certificates and trust
+(`x509`, `tls/pki`, `signature_registry`, `roots`, `system`, `ident`) and 53,000 for the
+protocol. A crate for the first part is a respectable idea with much of the same benefit, and the
+imports that stand in its way are few. The objection is what the line would run through:
+
+- Path search itself decides by handshake rules: it admits the leaf under `Use::Handshake` and
+  the others under `Use::Chain`, while other paths are still open.
+- `conn/peer.rs` merges a stapled CRL, hands OCSP answers to the search by position, exempts names and
+  orders refusals. Which side does what, and when, affects the result. All of that would become a
+  public contract.
+- The platform verifiers implement traits of the TLS configuration and answer with alerts.
+- 61 of the 147 commits to these two parts touched both, against 55 of 189 at the crypto line.
+
+| For a PKI crate | maintain | trace | understand | debug | test | optimize |
+|---|---|---|---|---|---|---|
+| | mixed | slightly worse | slightly better | mixed | better alone, harder jointly | slightly better |
+
+Size is no reason, and neither is it that nobody uses certificates without TLS: that is nearly as true of the
+cryptography. What decides is that cryptography can state its contract
+without knowing its caller's decisions, and the path search cannot yet.
+
+These changes are worth making inside `straumr-tls` anyway, and are **not part of the schedule**:
+one description of each algorithm with the lookup by TLS scheme kept apart (CRY-033), a path result and refusal
+of its own instead of `tls::Error`, `Trust` and the check of a client chain moved from
+`conn/peer.rs` to `tls/pki`, and the platform verifiers parted from the configuration builder. After them, ask
+again whether a reader can understand the contract of path validation without reading the
+connection. If so, a third crate is a good idea.
+
+## The alternative that was rejected
+
+One crate, with the same redesign, the modules under `crypto`, `pub(in crate::crypto)` for their insides
+and a text rule for the direction. It gives nearly all of the understanding, needs no probe and
+adds nothing to a release. It is the fallback if the split stops at slice 5. It lacks the three gains named
+under the verdict.
+
+## Schedule
+
+Eight agents, one after the other, and a ninth that can be left out. Each starts without
+context, so give it this whole file and the number of its slice.
+
+**Before the first:** the work under way in `straumr-tls` and in the crates that depend on it is finished
+and committed, `brokkr check` is green, and nobody else edits `straumr-tls` until slice 8 is done. Slice 7
+touches manifests and callers in nearly every crate, so it needs the tree for itself.
+
+**For every slice:**
+
+- Work on main, commit named paths, never push or publish. `brokkr check` passes on the commit.
+- Behaviour does not change unless the slice says so. A verdict, an error or an order of checks
+  that changes is a defect of the slice. If a fault turns up that was there before, file it with `bz`.
+- No compatibility re-exports, no second copy of an implementation, no rewrite of a kernel, no
+  entry of the hygiene notes solved on the side.
+- No test is weakened or dropped. Account for each one that moves or is renamed.
+- Update the documents that the change makes false. Correct the paths and names in this file that the slice changes.
+- At the end, add to "Handoff" below: first and last commit, contracts changed, tests moved,
+  renamed or given another `cfg`, checks run with results, and what is left for which slice.
+
+### Slice 1: evidence, and the registry resolves signatures
+
+- **First, before any edit:** note under "Handoff" the commit that is the baseline (**A**), with a clean tree, and the names of all tests of
+  `straumr-tls` at that commit, in counts for each module and lane.
+- **Covers:** `AnyPublicKey::verify` and `AnyPublicKey::signature_algorithm` become functions of
+  `signature_registry`, with all callers.
+- **Paths:** `x509/pubkey.rs`, `signature_registry/`, callers in `x509`, `tls`, `system`, `devtools/`.
+- **Not:** redesign the registry. It answers some pairs that cannot fit, and leaves the refusal to
+  the verification. Keep that and pin it with tests, PSS and wrong kinds of key included.
+- **Done when:** `AnyPublicKey` names nothing of the registry, comments included, and the new
+  tests pass on the old answers.
+
+### Slice 2: the module `keys`
+
+- **Covers:** a module `keys` inside `straumr-tls` with what the table puts there; `jose` on
+  top of it; the methods on `HashId` and `BoxedEcPublicKey` moved to their types;
+  `AnyPrivateKey::cert_signer` as a constructor of `CertSigner`; `AnyPublicKey::forbidden_usage`
+  on the side of `KeyUsage`, with every caller (identities, path search, trust anchors, OCSP
+  responders); the enums closed.
+- **Take care of:** absent PSS parameters mean "unrestricted" in a key and are refused in a
+  signature, so the codec is shared and the two readers decide by themselves. No conversion may drop a
+  PSS restriction. `Fault::of_key` turns an unsupported algorithm or a modulus outside the
+  bounds into `DisallowedKey` and anything else into `Malformed`: keep that and the causes.
+  `SignaturePolicy::key_from_spki` parses under `RsaPolicy::LEGACY` and judges afterwards: keep that.
+- **Not:** leave a wildcard arm on a closed enum without having decided that it is right.
+- **Done when:** `keys` and `jose` name nothing of `x509`, `signature_registry` or `tls` (the
+  identifiers excepted), and the tests of errors, distrust of compressed keys and admission are unchanged.
+
+### Slice 3: the last references upward
+
+- **Covers:** identifiers of algorithms, curves and digests move beside `der`, the rest stays in
+  `x509::oid`; the text rule `tls-oid-owner` gets two owner files; `EntropySource` moves to `rng`;
+  links in comments no longer point up.
+- **Adds:** a text rule that shipped code of the lower modules names nothing above. The tests are
+  exempt until slice 6. A file that is a test only through a `mod` line elsewhere does not look like one to the
+  rule, so check what it really covers by breaking it once.
+- **Not:** introduce an `Oid` type (TLS-001), or choose between `getrandom` and our own (SHR-002).
+- **Done when:** the rule is in the gate and has been seen to fail.
+
+### Slice 4: the AEAD and the padding
+
+- **Covers:** `Aead` and `AeadKey` from `tls/crypto/aead.rs` become an operation of `cipher`, with an algorithm type of
+  its own. TLS maps its suites to that explicitly and exhaustively, both ways, since the TLS
+  1.2 record layer asks a key for its algorithm. The padding scan moves to `ct`, with its tests.
+- **Not:** touch a kernel, the order of undoing a failed open, wiping, record limits or alerts.
+- **Done when:** `tls` names nothing of `cipher` but the operation, and nothing of `ct::barrier`.
+  `tls-bulk` with `--record-bytes 256,16384` is no slower than at A.
+
+### Slice 5: the rest of the interface
+
+- **Covers:** the wiped digest result, the MAC over parts, whether a signature fits a
+  modulus, deterministic PSS; readers of `der` that `x509` needs, reviewed one by one. The two events
+  `TlsBlindingCacheBusy` and `TlsRsaFault` of `straumr-diagnostics` get names that say RSA, since
+  JOSE reports them too.
+- **Not:** mix what fits a modulus with what a policy permits. The blinding of
+  deterministic PSS must not come from the generator that makes its salt.
+- **Done when:** this file has a list of every item that crosses the border in shipped code, each with a
+  reason, and slice 7 needs nothing else. Note the last commit of slices 1 to 5.
+
+### Slice 6: tests on their side, and the probe
+
+One slice, since a test may leave the ordinary run only in the commit in which its new run begins.
+
+- **Covers, without a probe:** convenience helpers (`HmacDrbg::fixed`, `xorshift`, hex) as free functions in
+  test support; RSA keys of 1024 bits as checked-in files read under `RsaPolicy::LEGACY` in place of
+  the generator for tests; every test moved to the side whose behaviour it asserts.
+- **Covers, with a probe:** a `cfg` named `straumr_probe`, declared in the workspace manifest, that is
+  neither a feature nor `straumr_bench`. Features unify across a workspace and would be published, and a
+  timing build must not count blocks. It offers four things:
+  1. an assertion, owned by the lower side, that runs a closure at every CPU level and checks
+     which GCM kernel completed how many blocks, for `tls_gcm_dispatch`. The closure makes the record
+     keys, since a key keeps the kernel that it was made for;
+  2. a closure at one named CPU level, for `mldsa_on_baseline_and_avx2_without_aes`. It can
+     only take capabilities away, and restores them on a panic;
+  3. an assertion that two fresh copies of a key do not end on the same blinding, for
+     `deterministic_pss_issuance_does_not_repeat_the_blinding`;
+  4. an RSA key without primes whose exponent is wrong, for `a_wrong_rsa_signature_is_not_handed_out`
+     and `a_client_whose_own_key_fails_shows_no_certificate`.
+- **Also:** these exercises stay in the ordinary run too, with what can be seen from outside. The probe adds
+  the look inside. Three sweeps in `brokkr.toml` use `rustflags`: one without a CPU mask, and the two present
+  masked ones, which today filter for `cpu_profile_tier` and `tls_gcm_dispatch`. Each has to show that every
+  test it names ran.
+  The workflows call cargo and not brokkr, so each gets a step for the probe.
+  `scripts/ci_required_tests.py` needs a list for each kind of run, by platform and architecture, and
+  its check of the sources covers both.
+- **Beware:** inside one crate a probe can pass because `cfg(test)` is on. Exercise it from an
+  integration test as well, which links the library without `cfg(test)`. The evidence check of
+  `HANDSHAKE.md` only looks for the name of a test in the source, so it stays green if a test no longer runs.
+- **Done when:** the text rule of slice 3 holds for tests too, and the list of tests from
+  slice 1 is accounted for by name. The commit before slice 7 is **B**.
+
+### Slice 7: the move
+
+- **Covers, in one commit:** `crates/straumr-crypto` with its sources, vectors and tools; callers in all
+  crates and `devtools`; `straumr-proxy` takes the digests from it, and the feature
+  `legacy-digests` goes along; `pub use straumr_crypto;` in `straumr-tls`, as the family does
+  for whole crates that are in its signatures.
+- **And what goes by path or name:** `NOTICE` and `LICENSES/` divided by what each crate holds; `CPU.md`; README and doctests;
+  text rules, sweeps and package lists in `brokkr.toml`; `[profile.dev.package]`, which needs an entry
+  for the new crate, as `"*"` leaves out members of the workspace; `scripts/check_vectors.py`,
+  `check_tls_evidence.py`, `ci_required_tests.py`, which name `straumr-tls`; the workflows; the bench
+  report of kernels; the fuzz targets; the tables in `AGENTS.md` and `README.md`; `docs/`,
+  `reference/releasing.md` and `CHANGELOG.md`. The import that a wasm host provides is called
+  `straumr_tls.random_get` and gets the name of the new crate.
+- **Not:** make an item public because the compiler asks for it. It is either on the list of slice 5, or
+  belongs to the other side. `#[doc(hidden)]` is no way out. If the list grows by more than a few
+  items, stop, take back your own uncommitted changes and report: that is evidence against the split.
+- **Done when:** the gate and `brokkr check --script release` pass (the second on the clean tree after the commit);
+  the clippy sweeps `windows-all`, `macos-all`, `aarch64` and `riscv64` pass or their absence is reported;
+  the crypto suite runs by itself; no test is missing against slice 6. This commit is **C**.
+
+### Slice 8: comparison
+
+- **Covers:** `brokkr bench --rounds N --commit A --commit B --commit C`, a few minutes at a time, for `tls-bulk`
+  (`--record-bytes 256,16384`), `tls-negotiation`, `signature`, `key-agreement`, `digest`, `mlkem`, `ct-eq`,
+  `key-load`, `cert-issue` and `x509-parse`, with the `kernel_NAME` lines and, where they matter,
+  `--build allocations`. A to B shows the cost of the new interface, B to C that of the border.
+- **Repairs:** only what these commits made slower, such as a missing `#[inline]`. Whatever else
+  could be faster goes to `bz`.
+- **Done when:** every difference is explained or repaired, the same kernels run, and the numbers are under "Handoff".
+  Whether the new profile makes the tests faster belongs there too (**guess**: somewhat).
+
+### Slice 9, optional: straumr-ws without straumr-tls (straumr#87)
+
+Nothing depends on it. Leave it out if the time or the answer is lacking.
+
+- **Covers:** SHA-1 and wiping from `straumr-crypto`, and `straumr-tls` no longer a dependency
+  without `dial`.
+- **The open point:** after a failed write the driver reads once more for a reply. The check
+  of the write error for TLS seems redundant for our own `TlsStream`, whose own failures never have
+  one of the three kinds that lead there. Pin that with a test. The check of the read error is needed: the alert of a peer
+  has to win over a broken pipe, also for a caller who brings a `TlsStream` without `dial`.
+- **First candidate:** a small error type in `straumr-diagnostics` that means "the peer
+  itself gave a reason", returned by `source()` of the two TLS errors for an alert. `straumr-ws`
+  looks at the payload and that one step. Its weak point: a signer or verifier of the application can hand the same
+  type on as its own cause. The agent may choose another way.
+- **Acceptance,** blocking and on Tokio, after a failed write: an alert or a refused offer of the peer is
+  reported; so is a complete HTTP refusal. The original write error is reported for a local TLS
+  failure, a failed signer or verifier with any cause, an alert of a TLS session under another one,
+  a plain `InvalidData`, and a 101.
+- **Not:** hide the check behind `dial`, match text, or walk the chain of causes.
+- **Done when:** the table holds and a build without `dial` has neither `straumr-tls` nor `idna`. If no way passes, take
+  only SHA-1 and wiping, and say so in straumr#87.
+
+## Afterwards
+
+The hygiene entries whose code moves are not solved by this, and are easier in the new crate:
+randomness (CRY-001, CRY-004 to CRY-006, SHR-002), kernels (CRY-015, CRY-025, CRY-030, PERF-001), constant time and
+wiping (CRY-027, CRY-057), big integers (CRY-065, where `bignum` can become mostly private), RSA
+(CRY-047, CRY-060, CRY-066), curves (CRY-068 to CRY-072), shape (CRY-056, CRY-059, CRY-067). Their paths
+change with slice 7. Entries that meet the border: BUG-016, CRY-033, TLS-001, TLS-002, TLS-005, TLS-008, TLS-022, TLS-023.
+SHR-001 (a base crate) and wiping in `straumr-http-core` and `straumr-sftp` (SHR-024) are questions
+of their own: neither crate should depend on all of the cryptography only to wipe a buffer.
+
+## Decisions
+
+Taken here, so that the schedule can run. Each can be changed before the slice it concerns.
+
+- The name `straumr-crypto` (slice 7). Whether it is free on crates.io was not checked. It matters only at the next release.
+- The crate is published, since `straumr-tls` is, and documented as usable by others. Most of its modules are public API today.
+- `straumr-tls` re-exports it whole and none of its modules (slice 7).
+- The probe is a `cfg` and no feature (slice 6).
+
+For the owner alone: publishing, and whether slice 9 runs.
+
+## Handoff
+
+Nothing yet.

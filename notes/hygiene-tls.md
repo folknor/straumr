@@ -41,6 +41,8 @@ an `Option` or an iterator for display. `Extension::oid`, `KeyPurpose`, `PolicyO
 `UnsupportedExtension`, `SignatureAlgorithmIdentifier`, `OcspSingleResponse::hash_alg_oid` and `PrivateKeyInfo::alg_oid`
 all take it. Enforce: by the type.
 
+Bench: COVERED - `brokkr bench --iterations 1 x509-parse --case all --build allocations --count 100`, kv.allocations_per_op; the time is the wall of `brokkr bench x509-parse --case cert-leaf-read,crl` and `brokkr bench crl-ingest --size 5k-random,5k-reasons`. BUG-010 and BUG-012 are not shown.
+
 ## TLS-002 - One reader each for "signed object", "Extensions" and "AlgorithmIdentifier"
 
 *From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
@@ -52,6 +54,8 @@ drifted apart in what they refuse. Move: a borrowed `Signed<'a> { tbs, algorithm
 `Extensions<'a>` reader that owns framing, emptiness, duplicates and the count limit, and an
 `AlgorithmIdentifier<'a> { oid, parameters }`. The four types become thin. Enforce: a text rule that
 `read_default_false_boolean` is called in the one module that owns `Extensions` is enough to catch a ninth walker.
+
+Bench: PARTLY - `brokkr bench x509-parse --case all` and `brokkr bench crl-ingest --size 5k-random,5k-reasons`, wall, and kv.allocations_per_op with `--build allocations`; in context `web-verify --staple all`. Missed: the reader of certification requests, and what each reader refuses.
 
 ## TLS-003 - Eight walkers of `Extensions`, which no longer agree
 
@@ -74,6 +78,8 @@ the first. `nonce()` calls neither `ext.finish()` nor `outer_ext.finish()`. `che
 which covers the trailing bytes but not the duplicates; a direct caller of the public `nonce()` gets neither. The CRL walkers
 compare allocated `Vec<Vec<u64>>`, the other two borrowed bytes. Move: the rewrite in TLS-002. Enforce: see TLS-002.
 
+Bench: PARTLY - `brokkr bench crl-ingest --size 5k-random,5k-reasons` (the two differ only by an extension on each entry) and `brokkr bench x509-parse --case crl,ocsp,cert-leaf-read`, wall, and kv.allocations_per_op with `--build allocations`. Missed: `nonce()`, `crl_number()`, `rebuild_tbs_without` and requests; no input has a duplicate or an empty list.
+
 ## TLS-004 - The builders of extensions silently make values that no reader takes, or drop what they were given
 
 *From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
@@ -92,6 +98,8 @@ All functions in `extension.rs` are infallible, so they have nowhere to say no:
 "The extensions are the caller's own affair" is said on `issue_with_extensions`, but these are our own typed builders, not
 raw bytes. Move: return `Result`, or take types that cannot be empty (`CaStatus` instead of `(bool, Option<u32>)` already
 exists and rules out the first). Enforce: signatures, plus one round-trip test per builder.
+
+Bench: N/A
 
 ## TLS-005 - A dozen readers of `AlgorithmIdentifier`, and one unknown curve with two names
 
@@ -133,6 +141,8 @@ Add `ec::Error::UnsupportedCurve`, return it from all three, and map it to
 `BoxedEcdsaPrivateKey::from_pkcs8_der` has the same fault for a key of another
 type: an RSA key gives `Malformed`.
 
+Bench: PARTLY - `brokkr bench x509-parse --case cert-leaf-read,ocsp`, `brokkr bench key-load --key all` and `brokkr bench cert-issue --work prepare`, wall, and kv.allocations_per_op with `--build allocations`, for the cost of common readers and writers. Missed: the error for an unsupported curve, which is no measurement.
+
 ## TLS-006 - `Error::Malformed` says nothing, some two hundred times
 
 *From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
@@ -148,6 +158,8 @@ Move: `Malformed(Fault)` with a closed, `Copy` enum of rules ("empty subjectAltN
 notAfter", "explicit FALSE", ...). It holds no text of the peer's, so rule 6 stays intact, and tests could pin the reason
 instead of "is malformed", which today passes for the wrong cause as well. Enforce: by the type, as a unit
 `Malformed` no longer exists.
+
+Bench: N/A
 
 ## TLS-007 - Variants that name another event than the one that happened
 
@@ -174,6 +186,8 @@ no such method and its rustdoc sends callers off to write their own rules. Rule 
 Move: variants for the real events, and drop the two. Enforce: not mechanically, but finding TLS-006's enum removes most of the
 temptation.
 
+Bench: N/A
+
 ## TLS-008 - Readers of EC and ML-DSA keys drop the cause of a failure
 
 *From `tls-x509` and `tls-pubkey`; paths relative to `crates/straumr-tls/src/`.*
@@ -193,6 +207,8 @@ cause are still:
 Move: `Der(der::Error)` and `Entropy(RngError)` in `ec::Error` and for ML-DSA, as RSA has. Then
 `clippy::map_err_ignore` for these modules, with an exception where the cause is withheld on purpose.
 
+Bench: N/A
+
 ## TLS-009 - The parsers that read the most foreign input are not fuzzed
 
 *From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
@@ -204,6 +220,8 @@ or `reconstruct_precert_tbs`: only the raw extension value is fetched. `from_pkc
 `pbes2` stops at `PasswordRequired`. Move: call the accessors as `x509` and `crl` do; a target for SCT lists; `pbes2` with
 `max_iterations: 1` or so. Enforce: hard. A list of public `from_der`-like functions that the fuzzer must name would do, as a
 script check.
+
+Bench: N/A
 
 ## TLS-012 - The limits of the TLS crate have several homes, and no page lists them
 
@@ -308,6 +326,8 @@ bounds, which are outside `limits.rs`. The missing ones are those that an operat
 the number. Move: with TLS-012, `ParseLimit` can say it, and the table in `docs/tls-trust.md` gets the rest. Enforce: a unit test
 that finds each number of `VERIFY_LIMITS` in that section, as `public_suffix.rs` reads its notice and generator.
 
+Bench: N/A
+
 ## TLS-021 - How strict a version field or an empty list is depends on the object
 
 *From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
@@ -326,6 +346,8 @@ that finds each number of `VERIFY_LIMITS` in that section, as `public_suffix.rs`
 None of these admits a revoked certificate as far as I can tell. They are disagreements about what a well-formed object is. Move: the rewrite in TLS-002, and
 a `Frame::read` for CRLs as there is one for certificates. Enforce: one table-driven test over all four objects with the
 same faults.
+
+Bench: PARTLY - `brokkr bench crl-ingest --size 5k-random,5k-reasons` and `brokkr bench x509-parse --case crl,ocsp`, wall: what stricter checks and a `Frame::read` for CRLs cost. Missed: the disagreements themselves, since every input is well-formed.
 
 ## TLS-022 - Four rules for a v2 PKCS#8 envelope, and a second parser
 
@@ -357,6 +379,8 @@ If `PrivateKeyInfo` recorded whether attributes were present and which tag the
 public key had, each type could state its rule in one line and the second walk
 would go. The duplicate has a real reason today, and the comment in `privkey.rs`
 gives it. What keeps the two in step is only the tests of each.
+
+Bench: PARTLY - `brokkr bench key-load --key all`, wall, and kv.allocations_per_op with `--build allocations`; mldsa65 is the key that is parsed twice, though the expansion of its seed is most of the time. Missed: which v2 envelopes are taken.
 
 ## TLS-023 - Whether an exported private key is wiped depends on its type
 
@@ -408,6 +432,8 @@ Imports have the same split: `X25519PrivateKey::from_bytes` and
 with the caller, while `from_seeds` and ML-DSA borrow. Return `Zeroizing` and
 borrow on import.
 
+Bench: N/A
+
 ## TLS-024 - Representations of the same thing at the boundary of the module
 
 *From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
@@ -425,6 +451,8 @@ borrow on import.
 
 Move: `SerialNumber` and a number type everywhere, `IpAddr` everywhere, `Time` as seconds with the text made when written, and
 only the checked conversion. Enforce: signatures.
+
+Bench: PARTLY - `brokkr bench --iterations 1 x509-parse --case cert-leaf-read,cert-leaf --build allocations --count 100`, kv.allocations_per_op, for the string in `Time` and the Vec in `SerialNumber`; `brokkr bench cert-issue --work prepare` for the writing. Missed: addresses, cRLNumber and `to_unix`, which are API shape.
 
 ## TLS-027 - `Certificate` is a byte string that is parsed again for each question
 
@@ -445,6 +473,8 @@ gets a type of its own with little on it. The same for the CSR: today `subject()
 rustdoc says so. A `VerifiedRequest` from `verify_self_signed` would let `issue_from_csr` ask for the proof. Enforce: by the type.
 This is a big rewrite and I think it is the right one, after or together with TLS-002.
 
+Bench: COVERED - `brokkr bench x509-parse --case cert-leaf-read,cert-leaf-many-read,cert-leaf,cert-leaf-many`, wall, and kv.allocations_per_op with `--build allocations`: in the -read cases each accessor walks the certificate anew, the others are the strict decode. Requests are in no bench.
+
 ## TLS-035 - The five seconds for revocation on Windows cannot be changed or seen
 
 *From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
@@ -460,6 +490,8 @@ as it likes. The rustdoc says it "can block" and gives no duration.
 Repair: a setting on `SystemTrust` with this default.
 
 Enforce: no, beyond having one constant that the docs link to.
+
+Bench: NONE - needs Windows with a slow or dead revocation server, and macOS; no bench runs `SystemTrust`.
 
 ## TLS-038 - The same class of event is loud in one place and quiet or missing in another
 
@@ -486,6 +518,8 @@ detail.
 
 Enforce: once there is one place, a test that sends each kind of refusal through it.
 
+Bench: N/A
+
 ## TLS-039 - Events about trust name no subject
 
 *From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
@@ -498,6 +532,8 @@ Enforce: once there is one place, a test that sends each kind of refusal through
 - One refused chain can give an event for each candidate edge, up to the 512 expansions.
 
 Enforce: by the shape of the variants, once they have the fields.
+
+Bench: N/A
 
 ## TLS-041 - Both platform verifiers begin with the same checks, already in another order
 
@@ -523,6 +559,8 @@ hands that to `PathVerifier`. The extras can live beside it, and `supplied` with
 Enforce: by that type. A verifier that gets a `&ReferenceName` and a `&Time` cannot forget them.
 The event can then be deleted.
 
+Bench: N/A
+
 ## TLS-047 - What a stapled response could not tell is lost on a platform path
 
 *From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
@@ -538,6 +576,8 @@ detail of encoding, switches off the check that this module exists for.
 `check_for_cert_with_issuer_info`, which needs only the name and the key of the issuer.
 
 Enforce: return `Checked | Unverifiable(reason)` in place of `bool`, and report the second.
+
+Bench: NONE - `staples::says_revoked` runs only behind the verifiers of Windows and macOS. web-verify checks a staple on the path of the built-in verifier.
 
 ## TLS-050 - Production never has a policy requirement, and tests run another verifier
 
@@ -559,6 +599,8 @@ Enforce: a textlint against `#[cfg(test)]` on a parameter or a field in `tls/pki
 `CheckTime::Skip` is a third switch of the kind: it turns off validity checks and exists only
 in tests.
 
+Bench: PARTLY - `brokkr bench web-verify --staple none`, wall, and kv.allocations_per_op with `--build allocations`: the leaf and its issuer have certificatePolicies, so the policy state is in there, under the signatures. Missed: a caller's policy requirement, which nothing can set, and the state by itself.
+
 ## TLS-053 - Some codes of macOS are still only typed by hand
 
 *From `tls-trust`; paths relative to `crates/straumr-tls/src/system/`.*
@@ -567,6 +609,8 @@ A test on macOS compares eight codes for trust and certificates in `macos_decide
 operational codes there have no such check. Neither have the keys that `SecTrustCopyExceptions` uses ("SHA1Digest",
 "SSLHostname" and so on), which Apple does not document. If a release of macOS renames one, the exemption of the name
 starts to refuse and an unknown issuer loses its reason. Both fail closed, and only the workflow for macOS would show it.
+
+Bench: N/A
 
 ## TLS-057 - The handshake header and its 24-bit length are decoded in four places
 
@@ -590,22 +634,7 @@ length-prefixed body" where `encode_extensions` exists and is private.
 Enforceable: a text rule that `hs_type::` constants are pushed or put into a `vec!` only in `codec/`,
 and `<< 16` nowhere else in the engines.
 
-## TLS-062 - Defaults that a forgotten assignment would silently bring back
-
-*From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`conn::ServerConfig::from_common` and `ServerConfig12::from_common` fill `groups` and
-`cipher_suites` with the public defaults, `supports_tls13` with `false`, `stapled_crl` with `None`.
-`ServerEngines::new` (`connection/translate.rs`) then overwrites them one by one from the plan. If an
-assignment is left out, a server with a narrowed or private policy accepts the public groups. That is
-a wrong accept, and nothing at the site would look odd. `EngineCommon::of` already guards the other
-half with an exhaustive destructuring "so that no setting is forgotten", and so do the client's
-configs, which take the plan.
-
-Move: the constructors take the `ServerPlan`, as `ClientConfig::new` takes the `ClientPlan`. The
-defaults move to a `#[cfg(test)]` constructor beside `ClientPlan::of_defaults`.
-
-Enforceable: by the signature.
+Bench: COVERED - `brokkr bench tls-negotiation --versions tls12,tls13,server-tls12 --client-auth yes`, kv.us_per_handshake, and kv.allocations_per_op with `--build allocations`. The keys and signatures are most of the time, so the allocations show a change of the codec better.
 
 ## TLS-065 - No limit can be changed, by an operator or by a test
 
@@ -624,6 +653,8 @@ All limits are `pub(crate) const`. Two consequences:
 Move: a `ReceiveLimits` value held by `RecordBuffers` and the selectors, `Default` from the constants,
 handed in through `EngineCommon`. Which fields become public settings is a separate decision. The
 compile-time relations become a `validate` at `build`, plus the assertions on the default.
+
+Bench: N/A
 
 ## TLS-068 - Local limits are reported as faults of the message, each in another way
 
@@ -649,6 +680,8 @@ that each has today.
 Enforceable: if the limits come through one type (finding TLS-065), its check functions return that error
 and no site chooses.
 
+Bench: N/A
+
 ## TLS-069 - Whoever reads the error learns the kind of fault and nothing else
 
 *From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
@@ -670,6 +703,8 @@ nothing of the peer. The four variants become one. Tests that pin `Err(IllegalPa
 would pass if another check fired first, would pin the rule.
 
 Enforceable: by the type, since an error without a rule could not be made.
+
+Bench: N/A
 
 ## TLS-070 - `HandshakeFailure` and `IllegalParameter` are also used for our own faults
 
@@ -699,6 +734,8 @@ caller. Then drop the comment.
 
 Enforceable: after finding TLS-069, `HandshakeFailure` need not exist as a bare variant.
 
+Bench: N/A
+
 ## TLS-075 - The state of a handshake is spread over options that the state enum implies
 
 *From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
@@ -724,6 +761,8 @@ Move: each state carries what it needs, and what outlives the handshake goes int
 remove findings BUG-002 and TLS-073 with it. It is worth it: the property "a server that requires a certificate
 reaches `Connected` only with a verified one" would be in a type.
 
+Bench: COVERED - `brokkr bench tls-idle --build allocations --side client,server --protocol tls12,tls13`, kv.held_bytes_per_connection and kv.inline_bytes_per_connection, for what is left of the handshake; `brokkr bench tls-negotiation --versions tls12,tls13`, kv.us_per_handshake, for a handshake with the new states. The hand cleanup in `send_close_notify` is not measured.
+
 ## TLS-077 - Four engines repeat what is the same for all
 
 *From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
@@ -742,6 +781,8 @@ engine, and elsewhere by other means. `record_size_limit_negotiated` was forgott
 Move: a shell `Engine<V: Version, R: Role>` that owns the record core, `Closed` and the accessors,
 with the role's handlers as the only thing that differs. `Observed` is then implemented once.
 
+Bench: COVERED - `brokkr bench tls-bulk --suite tls13-aes128-gcm,tls12-ecdhe-ecdsa-aes128-gcm --record-bytes 256`, wall, for the record paths of both versions (`feed` and `compact`); `brokkr bench tls-negotiation --versions tls12,tls13`, kv.us_per_handshake; `brokkr bench tls-idle --build allocations --side client,server --protocol tls12,tls13`, kv.inline_bytes_per_connection.
+
 ## TLS-080 - A downgraded client reads its own hello back from bytes
 
 *From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
@@ -755,6 +796,8 @@ times: in the transcript, in `sent_client_hello` (cloned for every client, also 
 Move: the 1.3 engine hands over a `SentHello { bytes, random, suites, groups, schemes, extensions }`
 by value. The transcript bytes move with it. `ClientHello::find` of extensions is then not needed, nor
 the hand-written header parse of finding TLS-057.
+
+Bench: COVERED - `brokkr bench tls-idle --build allocations --side client --protocol tls12,tls13`, kv.heap_bytes_per_connection, for the hello that is held for life; `brokkr bench --iterations 1 tls-negotiation --versions server-tls12 --build allocations --count 1000`, kv.bytes_per_op and kv.peak_bytes, for the downgraded client that reads its own back.
 
 ## TLS-081 - What a server supports is parsed several times from one hello
 
@@ -771,6 +814,8 @@ Move: `OfferedHello::parse(&ClientHello)` in the codec: every known extension on
 rules of form that do not depend on us (order of `pre_shared_key`, pairs of extensions, duplicates).
 Both servers and the peeker take that. `supported_versions` becomes a list with `contains`.
 
+Bench: COVERED - `brokkr bench tls-negotiation --outcome no-group`, kv.us_per_handshake: the server reads the hello and refuses before it makes a key (the client's hello is in it too). Also kv.allocations_per_op with `--build allocations`, there and with `--versions both,client-tls12`.
+
 ## TLS-082 - `TlsServerSelected12` cannot be acted on
 
 *From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
@@ -783,6 +828,8 @@ of straumr-server have an `id`. The TLS engines have none to give.
 Move: a completed-handshake event with version, suite, group and whether there was a retry, all
 numeric or fieldless and so within the rules of the diagnostics crate, for both roles, emitted where
 `Connection` first sees completion. `TlsServerSelected12` is then a special case and can go.
+
+Bench: N/A
 
 ## TLS-085 - Every enforcement rule over the engines lets something through
 
@@ -799,8 +846,10 @@ stop. Together, since the fix is one edit:
 | `tls-engine-no-expect-set` | the `expect` in `server.rs`, two in `hash.rs`, two `unreachable!` | goes by the word "set", `conn/` only |
 | `tls-no-allow-dead-code` | nine `allow(unused_imports)`, one `expect` over a whole `impl` | one lint name |
 
-Where a type can do it (findings TLS-056, TLS-058, TLS-060, TLS-062, TLS-069, TLS-076), it is the better tool, since none of these
+Where a type can do it (findings TLS-056, TLS-058, TLS-060, TLS-069, TLS-076), it is the better tool, since none of these
 patterns could be written so that the next variation is caught.
+
+Bench: N/A
 
 ## TLS-090 - The `io::ErrorKind` of a TLS failure is chosen at each call site
 
@@ -818,6 +867,8 @@ Move: `Error::kind()` in `tls/error.rs`, exhaustive, and `Failure::Own(Error)` w
 independent of ureq and public, with a role: straumr-proxy (`ProxyTlsFault`) and straumr-http want that answer as well. Do not
 add `From<tls::Error> for io::Error`, since `Error::of` relies on the stream having made the payload.
 Enforced by: the signature, since a kind can then not be passed.
+
+Bench: N/A
 
 ## TLS-092 - A configuration that trusts nobody builds, and fails at the first peer
 
@@ -839,6 +890,8 @@ with `required`. For clients that are optional the same store is no better. A te
 nobody says so with an explicit constructor. Enforced by: a typestate would do it (`builder(policy, trust)` with a
 `Trust` that has no empty value, as the server's builder already demands an identity), and it also solves TLS-093.
 
+Bench: N/A
+
 ## TLS-093 - Trust depends on the order of the calls, while the policy next to it does not
 
 *From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
@@ -858,6 +911,8 @@ chain or none at all.
 Move: one `trust(Trust)` setter with `BuiltIn { roots, names }`, `Platform { verifier, names }` and `Unchecked`, and staples as part of
 a `ServerIdentity`. Then there is no order. straumr-http's `Source` has this shape already. Enforced by: the types.
 
+Bench: N/A
+
 ## TLS-094 - The rule for issuers is set in two places
 
 *From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
@@ -869,6 +924,8 @@ policy cannot be changed after that. Move: if `to_builder` gave access to narrow
 (`narrow(|policy| ..)`, which can only remove), the special setter would go, since a rule for issuers is part of that. Enforced by: not
 having the method.
 
+Bench: N/A
+
 ## TLS-099 - Outside Unix the key log has almost no protection, and only the docs say so
 
 *From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
@@ -877,6 +934,8 @@ On Windows neither owner nor permissions are looked at. The file inherits those 
 read the session secrets. The rustdoc has it in its last paragraph. Nothing at run time tells the caller, who asked for an "owner-only" file by
 using this function and not `File::create`. Move: set a DACL for the owner (`windows-sys` is already there, but optional), or
 refuse on systems without a check unless called by a name that says so. Enforced by: a Windows test in CI.
+
+Bench: N/A
 
 ## TLS-100 - The waits for a signer use the ambient clock and cannot be tested without waiting
 
@@ -896,6 +955,8 @@ Move: `await_signer` should ask the `wait` callback whether the pause is over (`
 `Instant` in the loop goes. For async, let the pause come from a `straumr_time::Clock`, with the timer thread as the default.
 Enforced by: `disallowed_methods` for `Instant::now` in this crate, with an `#[expect]` at the default clock.
 
+Bench: PARTLY - `brokkr bench tls-connect --signer polled --driver blocking,tokio,futures-io`, record.child.signer_done_to_resume_p50_us and kv.resumes_per_handshake: that the pauses stay as they are when their clock changes. Missed: a manual or paused clock, which is for a test.
+
 ## TLS-101 - A blocked platform check leaves a thread for every attempt
 
 *From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
@@ -910,6 +971,8 @@ same situation with PAC scripts (`ProxyPacWorkerQuarantined`).
 Move: a bounded pool for verifier checks in the crate, with an error (`VerifierUnavailable`) and an event when all
 places are taken by checks nobody waits for any more. Enforced by: a test with a verifier that never returns and N cancelled handshakes, counting live
 workers. From reading. How long the systems can really block was not measured.
+
+Bench: COVERED - `brokkr bench tls-connect --side client --verifier blocking --abandoned 64 --concurrent 16 --count 2000`, record.child.threads_at_start, threads_at_end and stuck_at_end: now a thread for each abandoned check, with a pool at most its size, and then refused, timed_out and stuck_refused say who paid. `--concurrent 256` without `--abandoned` gives verifier_threads. How long a real platform blocks needs Windows or macOS.
 
 ## TLS-104 - The blocking and the asynchronous driver each have the rules of the stream
 
@@ -926,3 +989,5 @@ I found no divergence that is not deliberate (a timeout of a read, and the wait 
 has to be put in twice all the same. Move: write the loops once against `Wire`, whose `Poll` a blocking transport gives by
 mapping `WouldBlock` to `Pending` with the error kept beside it, and have the blocking driver decide what a `Pending` means. That is a
 real rewrite of the most delicate file here, and `stream/tests.rs` is a good net for it. Enforced by: there being one loop.
+
+Bench: COVERED - `brokkr bench tls-stream --driver blocking,tokio,futures-io --transport memory,choppy`, wall, and kv.writes_per_record, flushes_per_record and reads_per_record; per call `--read-bytes 1` or `--write-bytes 1` with kv.ns_per_read and kv.ns_per_write. Constructors: `brokkr bench tls-connect --driver blocking,tokio,futures-io`. The alerts and the order of failures are for the tests.

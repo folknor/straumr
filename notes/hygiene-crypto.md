@@ -42,6 +42,8 @@ that no libc dependency is wanted. `rustix::io::fcntl_getfd` is that without a l
 
 Enforceable: with finding SHR-002's rule.
 
+Bench: PARTLY - `brokkr bench key-agreement --group x25519` and `brokkr bench tls-negotiation`, wall: both draw from the system, so a dearer call would show. Missed: a draw by itself, and the other architectures; needs a bench of `OsRng` alone.
+
 ## CRY-004 - The cached `/dev/urandom` descriptor trusts the rest of the process
 
 *From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
@@ -58,6 +60,8 @@ kernels without the call. Move: SHR-002 or CRY-001 makes the fallback nearly
 unreachable. If it stays, compare device and inode before use, or open per draw.
 
 Enforceable: a test that closes the descriptor could pin the check, no lint can.
+
+Bench: NONE - Linux with getrandom never takes the fallback. A bench of `OsRng` with /dev/urandom forced would show what a check of the inode or an open for each draw costs.
 
 ## CRY-005 - The branches for targets without an entropy source cannot be reached
 
@@ -79,6 +83,8 @@ finding CRY-002 with a sweep for `wasm32-unknown-unknown` and `wasm32-wasip1`, o
 the branches.
 
 Enforceable: yes, by a `[[lint_sweep]]` for each target claimed.
+
+Bench: N/A
 
 ## CRY-006 - Signing reaches for the operating system's randomness by itself
 
@@ -138,6 +144,8 @@ points others to the same detour. RSA and ECDSA are deterministic here (with the
 `sign_with(rng)`. Enforce: the signature. Otherwise this scope is clean: the clock is always passed in, and nothing reads the
 environment, the working directory or a file.
 
+Bench: PARTLY - `brokkr bench cert-issue --key rsa2048,mldsa65`, wall: `CertSigner::sign` with its own draw from the system (`signature` hands its randomness in). It should not move. Missed: signing without entropy, which is for a test.
+
 ## CRY-015 - No operator can find out which kernel runs
 
 *From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
@@ -154,6 +162,8 @@ Move: make the report a normal public function, or report one event at the first
 use. `kernels()` as it is discloses nothing secret.
 
 Enforceable: not needed beyond the function being there.
+
+Bench: PARTLY - `brokkr bench tls-bulk --suite tls13-aes128-gcm --mask sandybridge,portable --bytes 67108864`, wall and record.child.kernel_aes and kernel_gcm: what the silent fallback costs, and which kernels ran. Missed: that a program outside the bench build can ask.
 
 ## CRY-025 - The wide x86 kernels for ECB and CBC serve one private key file
 
@@ -182,6 +192,8 @@ What tells that it is dead: `cipher` is private, and the calls above are all tha
 Enforceable: `cpu::levels` records which kernels were entered. A test that runs the
 TLS and PBES2 paths and lists the entries never reached would find this kind again.
 
+Bench: PARTLY - `brokkr bench key-load --form encrypted`, wall, for CBC decryption, which PBKDF2 hides: no change is the expected result. `brokkr bench tls-bulk --suite tls13-aes128-gcm --mask none --record-bytes 200,16384`, wall, for the tail that `gctr` takes. Missed: CBC encryption (no bench writes an encrypted key) and the rollback after a wrong tag.
+
 ## CRY-027 - No-op markers beside a checker that exists
 
 *From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
@@ -202,6 +214,8 @@ report for its size.
 
 Enforceable: by the Valgrind test, by hand, and by removing the second pair.
 
+Bench: N/A
+
 ## CRY-030 - Where two kernels of purecrypto came from is not known
 
 *From `tls-symmetric`; paths relative to `crates/straumr-tls/`.*
@@ -213,6 +227,8 @@ established. Under the licence of OpenSSL that would need a notice.
 
 Move: compare the two files with both projects, at the revision of purecrypto that `NOTICE` names, and credit or rule out
 each.
+
+Bench: PARTLY - if other code has to replace them: `brokkr bench digest --algo sha512 --mask haswell` for the AVX2 SHA-512 (check record.child.kernel_sha512), wall, and `brokkr bench tls-bulk --suite tls13-chacha20 --mask sandybridge,haswell --record-bytes 200,16384`, wall, for Poly1305. Missed: Poly1305 without the cipher. Where the code came from is no measurement.
 
 ## CRY-033 - What a signature algorithm is, is spread over about ten matches
 
@@ -254,6 +270,8 @@ Enforceable: yes, by type. With the fields in the row, a missing fact does not
 compile. As a first step, remove the `_` arms on `AlgorithmId`;
 `clippy::wildcard_enum_match_arm` on this module would hold that.
 
+Bench: N/A
+
 ## CRY-047 - `MAX_RSA_BITS` cannot be changed
 
 *From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
@@ -263,6 +281,8 @@ way in. A caller with an RSA-16384 root cannot admit it, and one who wants to ca
 verification cost at 4096 cannot either. The minimum can also be set above the
 maximum. Then no RSA is left, which is documented and not refused where it is set.
 
+Bench: N/A
+
 ## CRY-056 - Four shapes for "it did not verify"
 
 *From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
@@ -271,6 +291,8 @@ maximum. Then no RSA is left, which is documented and not refused where it is se
 `X25519Error`, a one-variant enum outside `ec::Error`, and `mlkem` a unit struct.
 Display texts of `ec::Error` say "ECDSA" for a type that ECDH returns as well. No
 harm, but BUG-016, TLS-005 and TLS-008 come from each module deciding alone.
+
+Bench: N/A
 
 ## CRY-057 - Wiping is done by the type and again by hand
 
@@ -301,6 +323,8 @@ Rule to adopt: a secret is held in a type that wipes on drop. Then `.zeroize()` 
 needed only inside such types. Enforceable by a textlint on `\.zeroize\(\)` in
 `rsa/`, and by making `BoxedUint::zeroize` private to `bignum`.
 
+Bench: COVERED - `brokkr bench signature --key rsa2048,rsa4096`, kv.us_per_op, for the wipes in `private_op.rs` and `boxed_montgomery.rs`; `brokkr bench key-load --key rsa2048,ecdsa-p384` and `brokkr bench mlkem --op keygen`, wall, for the keys and `pke_keygen`.
+
 ## CRY-059 - What a signature does about faults and randomness depends on the algorithm
 
 *From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
@@ -312,6 +336,8 @@ add randomness. Each choice is defensible, and none is written down as a choice.
 that fault attacks are usually described for, so either a check in
 `BoxedEcdsaPrivateKey::sign_prehash` or a line in `docs/security.md` under the
 known trade-offs is due.
+
+Bench: COVERED - `brokkr bench signature --key ecdsa-p256,ecdsa-p384`, kv.us_per_op, before and after a check of each ECDSA signature or added randomness; `brokkr bench tls-negotiation --identity ecdsa-p256,ecdsa-p384`, kv.us_per_handshake, for a handshake. The RSA check is in `signature --key rsa2048`.
 
 ## CRY-060 - The blinding cache is guarded by convention
 
@@ -330,6 +356,8 @@ file and the one caller is correct.
 `Vec<BoxedUint>` would do the same without splitting limbs into halves. The module
 doc presents "no `std::sync` lock" as a feature; the reason for it left with
 `no_std`. A poisoned mutex can count as busy.
+
+Bench: COVERED - `brokkr bench --rounds 3 --versus threads signature --key rsa2048 --threads 1,2,4,8`, kv.ops_per_second and kv.busy_per_op; one thread shows the plain cost of the lock and of the split limbs.
 
 ## CRY-065 - Modular exponentiation on fixed-width integers has no production caller
 
@@ -361,6 +389,8 @@ rough estimate from reading is several hundred lines including their own tests.
 
 `SecretExponent` and `PublicExponent` stay useful either way.
 
+Bench: N/A
+
 ## CRY-066 - The RSA padding layer is generic over one key type and avoids allocations that happen anyway
 
 *From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
@@ -381,6 +411,8 @@ the module does not have.
 Rewrite as plain functions on `BoxedRsaPublicKey` and `BoxedRsaPrivateKey`. The
 `s < n` check becomes `s.ct_lt(&self.n)`.
 
+Bench: COVERED - `brokkr bench signature --key rsa2048,rsa4096 --op sign,verify`, kv.us_per_op, and kv.allocations_per_op with `--build allocations`. That is PSS; PKCS#1 v1.5 is in `brokkr bench chain-verify --kind rsa` and `brokkr bench cert-issue --key rsa2048`.
+
 ## CRY-067 - "Boxed" no longer distinguishes anything
 
 *From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
@@ -395,6 +427,8 @@ kind while the crates are new.
 
 The test `ecdh_p256_matches_const_generic` (`ec/boxed.rs`) says it compares with
 the const-generic implementation. It checks that two parties agree.
+
+Bench: N/A
 
 ## CRY-068 - The generic P-256 engine, and point formulas written twice
 
@@ -412,6 +446,8 @@ field differs. A small `Field` trait would leave one transcription, and `CurveAr
 shows the crate knows how. `P256` as a struct holds only the constant `b` and is
 built with `new()` for each operation; it could be a unit type.
 
+Bench: COVERED - `brokkr bench signature --key ecdsa-p256,ecdsa-p384 --op sign,verify,keygen` and `brokkr bench key-agreement --group p256,p384`, kv.us_per_op, for one transcription of the formulas; `brokkr bench x509-parse --case cert-leaf`, wall, for decoding a P-256 point with the generic engine.
+
 ## CRY-069 - `safegcd` supports sizes that only its tests use
 
 *From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
@@ -427,7 +463,9 @@ it, which is true and has no reason.
 Either use it: `p256.rs` claims about six times over Fermat for its order, and
 P-384 is the preferred curve of the private profile. Or cut it to four limbs. This
 is the one place where the dead generality is probably worth making live; I have not
-measured it, and there is no bench for ECDSA or ECDH on P-384.
+measured it. ECDSA on P-384 is in the bench `signature`, ECDH in `key-agreement`.
+
+Bench: COVERED - `brokkr bench signature --key ecdsa-p384 --op sign,keygen` and `brokkr bench key-agreement --group p384`, kv.us_per_op, for safegcd in place of Fermat; the same with `ecdsa-p256`, `--group p256` and `--group x25519` for a cut to four limbs. P-521 is in no bench.
 
 ## CRY-070 - Constants of a curve are stored in a struct that already has them as a type
 
@@ -438,6 +476,8 @@ measured it, and there is no bench for ECDSA or ECDH on P-384.
 and `mul` uses `C::P` is then a matter of habit. The engine could be a zero-sized
 type over `C`.
 
+Bench: COVERED - `brokkr bench signature --key ecdsa-p384 --op sign,verify,keygen` and `brokkr bench key-agreement --group p384`, kv.us_per_op. P-521 is in no bench.
+
 ## CRY-071 - The type-erased oracle
 
 *From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
@@ -446,6 +486,8 @@ type over `C`.
 describes itself as what "the runtime-curve layers see". It was that; now only
 tests see it, and it still wipes test scalars. A macro like `with_curve!` over the
 generic functions would let the tests run on `Engine` itself.
+
+Bench: N/A
 
 ## CRY-072 - Keys on the heap, arithmetic on the stack
 
@@ -458,3 +500,5 @@ safe. This boundary is the reason for the second range check (CRY-044), and for 
 `[u8; 66]`-backed or `Uint<9>` scalar with a private constructor would carry the
 validation in the type. A larger change; I note it because three findings come from
 it.
+
+Bench: COVERED - `brokkr bench signature --key ecdsa-p256,ecdsa-p384 --op sign,verify,keygen`, kv.us_per_op, and kv.allocations_per_op with `--build allocations`; `brokkr bench key-load --key ecdsa-p256,ecdsa-p384`, wall and the same allocations, for the import.

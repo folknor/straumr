@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use straumr_sftp::tokio::{Sftp as TokioSftp, TokioClock};
 use straumr_sftp::{ChunkSize, Clock, SessionOptions, Sftp, Sleep, TransferWindow};
+#[cfg(unix)]
 use tokio::net::unix::pipe;
 use tokio::runtime::{Builder, Handle, Runtime};
 
@@ -215,13 +216,21 @@ impl Opener {
         let options = self.options.clone();
         match &self.transport {
             Transport::Io => {
-                let (read, write, server) = Server::start(self.plan.clone())?;
-                let read = pipe::Receiver::from_owned_fd(read.into()).map_err(say)?;
-                let write = pipe::Sender::from_owned_fd(write.into()).map_err(say)?;
-                let sftp = TokioSftp::from_io(read, write, options)
-                    .await
-                    .map_err(say)?;
-                Ok((sftp, Some(server)))
+                #[cfg(unix)]
+                {
+                    let (read, write, server) = Server::start(self.plan.clone())?;
+                    let read = pipe::Receiver::from_owned_fd(read.into()).map_err(say)?;
+                    let write = pipe::Sender::from_owned_fd(write.into()).map_err(say)?;
+                    let sftp = TokioSftp::from_io(read, write, options)
+                        .await
+                        .map_err(say)?;
+                    Ok((sftp, Some(server)))
+                }
+                // Tokio reads and writes anonymous pipes on Unix alone.
+                #[cfg(not(unix))]
+                {
+                    Err("--transport io with --driver tokio is for Unix".to_owned())
+                }
             }
             Transport::Process(server) => {
                 let sftp = TokioSftp::from_command(server_command(server), options)

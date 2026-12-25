@@ -38,6 +38,8 @@ only notes such a qualifier, and `CaRole::check_critical_extensions` refuses the
 fault elsewhere in the certificate, but `Certificate::parse_der` would then accept it, so every reader of
 decoded certificates has to be gone through first. From reading, not run.
 
+Bench: N/A
+
 ## STR-913 - On Windows and macOS the limits that an extra root sets itself are left to the system
 
 A root given to `SystemTrust::with_extra_roots` can limit the certificates below it, by name constraints, an extended
@@ -51,6 +53,8 @@ macOS (CI). A check of our own, if one is needed, cannot go by the last certific
 system may trust that root by itself, and macOS leaves out an extra root that has keychain settings. It has to know that
 the extra root is what supplied the trust. From reading, not run.
 
+Bench: NONE - needs Windows and macOS, and is a question of right or wrong for a test there.
+
 ## STR-914 - An extra root that the system cannot read fails handshakes and not the constructor
 
 `SystemTrust::with_extra_roots` reads a root with this crate's parser only. On Windows, `check` in
@@ -59,6 +63,8 @@ malformed is a `PlatformError`, so no server can be reached, those that Windows 
 `extra_certificate` (`macos.rs`) does the same for the roots that can matter to the server. It fails closed. It takes a
 certificate on which the two parsers disagree, and none is known. Move: have the system read each root once in the
 constructor, and report it as an `ExtraRootError`. From reading, not run.
+
+Bench: NONE - needs Windows and macOS, and a root on which the two parsers disagree.
 
 ## HTTP
 
@@ -75,6 +81,8 @@ was refused at its head. The blocking server records `BodyError::Invariant` for 
 `web/blocking.rs`). It takes a bug of ours elsewhere. Move: record `BodyError::Invariant` there too, and keep the
 listener's cause `Internal`, which `lose_wire` would not. From reading, not reproduced.
 
+Bench: N/A
+
 ## STR-916 - The Tokio servers do not notice that a Unix socket will never have room again
 
 Linux tells nobody who waits for room in a Unix stream socket that its write side was shut down, or that the peer has
@@ -87,6 +95,8 @@ fit into the socket, and a peer that calls `shutdown(Read)` without closing. Wit
 time, and only the reason told is the timeout and not the broken pipe. The blocking servers and
 `straumr_time::TimedSocket` try again every 100 ms for this. Move: the same retry in the Tokio driver, which has to get
 past Tokio's cached readiness, since a poll alone makes no system call. From reading, not reproduced on Tokio.
+
+Bench: PARTLY - `brokkr bench server-idle --server blocking,tokio --state stalled`, voluntary_switches_per_connection_s, is what a retry every 100 ms costs: the blocking server has it, the Tokio server would get it. Its clients never shut down reading, so the wait without an end does not show.
 
 ## Channels, locks and wakes
 
@@ -109,6 +119,8 @@ its list before any wake, also where a listener that is dropped passes its notif
 require that version in the manifests of straumr-http, straumr-server and straumr-proxy, for
 `Cargo.lock` binds nobody else. From reading.
 
+Bench: PARTLY - `brokkr bench http-callers --driver tokio,tokio-current --protocol h1,h2 --idle 64` (wall) for the head of a response, and `brokkr bench server-reply --driver tokio,tokio-multi --handler sync` (server_cpu_us_per_request) for synchronous handlers: what a new version costs. The lock-up needs an executor that polls inside `wake`, which no bench has.
+
 ## STR-800 - The wake for the async-io reactor on Windows can go one day
 
 `crates/straumr-http/src/socket/reactor.rs` follows every pending wait with a timer,
@@ -118,5 +130,7 @@ release has the fix: require that version in the manifest of straumr-http, for
 `Cargo.lock` binds nobody else, then remove `Rearm`. `AsyncIoStream` and
 `tests/reactor.rs` can stay. An update of async-io or polling before that needs a look
 at whether a new timer still notifies the reactor.
+
+Bench: NONE - needs Windows; http-callers with TCP there would show it.
 
 ## Proxy

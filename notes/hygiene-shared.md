@@ -38,6 +38,8 @@ theirs alone) would give them one, let `straumr-time` be about time again, and
 make most of the textlints in these entries one-liners of the form "this name only in that
 crate". I would do that first, and the clock (SHR-014, SHR-015) second.
 
+Bench: N/A
+
 ## SHR-002 - The family has two entropy providers and four ways to hand one in
 
 *From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
@@ -129,6 +131,8 @@ Enforce: `getrandom::fill` in `disallowed_methods` outside one function of the f
   handed in through `TlsPolicy::with_entropy`. It has an injection point, `with_boundary_salt`, but one that
   a caller has to use for each form. A source in `Config` would serve both. Other crates of the family use
   `getrandom` the same way.
+
+Bench: PARTLY - `brokkr bench key-agreement --group x25519` for the generator of straumr-tls, `brokkr bench ws-messages --transport memory --flow send --side client --size 16 --send queued --depth 64` for the masking keys of straumr-ws, `brokkr bench sftp-files --transport io --local memory --publish atomic` for the temporary names of straumr-sftp; read the wall. No client multipart form is sent by any bench, and what differs by platform needs those systems.
 
 ## SHR-005 - Events leave out whose they are and what one would need
 
@@ -234,6 +238,8 @@ Move: that number in each event and as an accessor on `Sftp` and in the errors t
 session. The process ID beside it for the process events.
 Enforce: by the type. A tuple `SftpSession(u64)` that each variant has to take.
 
+Bench: N/A
+
 ## SHR-006 - No event says which TLS failure ended a connection
 
 *From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
@@ -267,6 +273,8 @@ to the driver on top has to be decided once, or failures are reported twice.
 Enforced by: the exhaustive match, so that a new `Error` variant does not compile without a class. That an event
 is emitted at all needs a test per driver.
 
+Bench: N/A
+
 ## SHR-008 - The observer cannot be handed in, so each test of an event needs a process
 
 *From `foundations`; paths relative to `crates/`.*
@@ -286,6 +294,8 @@ locks. I did not check that every site does.
 
 Move: a thread-scoped observer for tests (`with_observer(|e| ..., || work)`),
 behind the `observer` feature, and an `Arc<dyn Fn(Event)>` for the global one.
+
+Bench: N/A
 
 ## SHR-010 - The `Debug` rule for foreign errors is written many times, and the copies disagree
 
@@ -363,6 +373,8 @@ leaves only the lists. Enforced by: a textlint against `get_ref().is_none()` and
 the owner, in the manner of `ct-barrier-owner`. That a list is complete can only be tested: the
 list of public error types in `tests/errors.rs` of straumr-family-tests could be run through it.
 
+Bench: N/A
+
 ## SHR-013 - `run_both` and `contain` are copied between two crates, with relatives in two more
 
 *From `foundations`; paths relative to `crates/`.*
@@ -388,6 +400,8 @@ unpublished-API crate.
 Enforceable: textlint on `catch_unwind` in `crates/*/src/**` outside that module
 and the few places that carry a panic to somebody (`perform`, `Worker::run`,
 `drive`, `unless_it_panics`), which get a marker.
+
+Bench: N/A
 
 ## SHR-014 - The family has several clocks, and the server's cannot carry state
 
@@ -492,6 +506,8 @@ Enforcement: yes. After it, `Instant::now` and `SystemTime::now` can go into
 `disallowed-methods` for the crate (`clippy.toml` reads only the nearest file, so the
 crate would need its own copy, which the `workspace` script already compares).
 
+Bench: PARTLY - `brokkr bench server-reply --driver blocking,tokio --handler ready --size 64 --layers 0`, server_cpu_us_per_request, is what a server clock behind an `Arc<dyn Clock>` costs each request. The server's waits that run out by a clock, and the real sleeps in the tests, are in no bench. Related: straumr#169.
+
 ## SHR-015 - The system's clock lives in the HTTP client
 
 *From `foundations`; paths relative to `crates/`.*
@@ -516,6 +532,8 @@ Then `Pipes::wait` has one path.
 
 Enforceable: once it is there, a textlint for `impl Clock for` in `crates/*/src/**`
 outside `straumr-time` and `cfg(test)` code.
+
+Bench: COVERED - `brokkr bench sftp-ops --clock own,tokio` (wall, timers_armed) for SFTP waits with and without timers; `brokkr bench http-callers --protocol h1 --callers 64 --idle 64 --driver blocking` (wall) for the HTTP client's timers; `brokkr bench tls-connect --signer polled --driver tokio` (signer_done_to_resume, wall) for the timer thread of straumr-tls. See straumr#169, and straumr#176 for the pauses.
 
 ## SHR-016 - Production code reads the real clock past the injected one, and one crate forbids it
 
@@ -601,6 +619,8 @@ The last three measure how long something really took, and are right to. `Crowd`
 
 Enforcement: the lint of SHR-014, with an `expect` and a reason on each of the few that stay.
 
+Bench: N/A
+
 ## SHR-017 - Interrupted calls on a stream follow several rules
 
 *From `foundations`; paths relative to `crates/`.*
@@ -657,6 +677,8 @@ stream, keep `retry` and say why.
 Enforce: a textlint on `ErrorKind::Interrupted` in `src/` outside `transport.rs` and
 `Shared::attempt`.
 
+Bench: PARTLY - `brokkr bench tls-stream --driver tokio,futures-io --read-bytes 1` (wall, kv.ns_per_read) for a budget in the TLS loops, and `brokkr bench sftp-ops --driver tokio` (us_per_op) for `poll_stream` in place of `retry`. Neither has a transport that says `Interrupted`, so the spin itself does not show.
+
 ## SHR-019 - What macOS says to an option of a dead socket, three times
 
 *From `foundations`; paths relative to `crates/`.*
@@ -672,6 +694,8 @@ fails there where the server goes on. I cannot tell from reading whether it can.
 Move: one `refused_as_over(&io::Error)` in `straumr_time::sockets`, used by all.
 Enforceable: textlint on `target_vendor = "apple"` near `INVAL`/`InvalidInput`; weak.
 A macOS test that resets a peer and then applies each option is the real one.
+
+Bench: NONE - needs macOS, and a peer that resets before the options are set.
 
 ## SHR-022 - How often a wait looks up is chosen per site
 
@@ -697,6 +721,8 @@ no, except by the constants being the only ones there.
 `Outbox::room` has another `const PAUSE` "for a socket that says it has room and takes
 nothing". Same value, same reason. The neighbouring case in `Crowd` uses
 `straumr_time::sockets::PACE` instead.
+
+Bench: PARTLY - `brokkr bench server-idle --server callback --state idle,sync`, `brokkr bench server-idle --server blocking --state sync,stalled` and, for the slice of a signer, `brokkr bench tls-connect --driver tokio --signer descriptor --wait-us 100000`. Read voluntary_switches_per_connection_s for the servers and signer_done_to_resume for the signer. Misses the stub server, the macOS run loop, and the pauses for a stream that lies about being ready. See straumr#112.
 
 ## SHR-023 - Base64 and the civil calendar are written again
 
@@ -737,6 +763,8 @@ Neither is a wrong answer today: both have tests. If they stay, the family tests
   long as there is no lower home. Both depend on, or could depend on, a small crate:
   `straumr-time` is under `straumr-tls` already, though its subject is timeouts.
   Nothing keeps the two in step; each has its own tests.
+
+Bench: PARTLY - `brokkr bench ws-handshake --side client --transport memory` (us_per_handshake) has the encoder of straumr-ws, and `brokkr bench roots-load --source pem` (wall) the PEM decoder of straumr-tls. Misses the users of the `base64` crate, both calendars by themselves, and `is_tchar` in `web/forwarded.rs`.
 
 ## SHR-024 - Secrets are wiped with several strengths
 
@@ -812,6 +840,8 @@ copies in `Command` and in the child, which nobody can wipe. Then say so in
 Enforce: `Environment` overrides typed as an enum with a `Secret` variant, so that a secret
 cannot be an `OsString` before `render`.
 
+Bench: PARTLY - `brokkr bench ws-messages --transport memory --size 1048576 --flow recv,send` (wall) for the message buffers, and `brokkr bench ws-messages --transport memory --flow send --side client --size 16 --send queued --depth 64` for the mask keys. The wipes of straumr-http-core are off by default and no bench turns them on, no bench uses the `Secret` of straumr-sftp, and whether a wipe really happens is for a test. See straumr#152.
+
 ## SHR-025 - A poisoned lock has several answers
 
 *From `foundations`; paths relative to `crates/`.*
@@ -860,6 +890,8 @@ Repair: `stage` needs no lock of its own. Its comment says that it is changed "o
 the capacity's lock". Keep the stage inside `Shared`, keyed by a place number, and the question is gone.
 
 Enforce: by the structure.
+
+Bench: N/A
 
 ## SHR-028 - PEM is split into blocks at many places, by different rules
 
@@ -936,6 +968,8 @@ in `der`, would fix both. Enforceable by the signature, or by a text rule on
 whoever has a bundle of roots has to write the same split again. An iterator over blocks belongs
 in `der/pem.rs`, for both.
 
+Bench: PARTLY - `brokkr bench roots-load --source pem,directory` (wall) has the splitter of `roots.rs`, so it shows what one shared iterator costs. Misses `Identity::from_pem` and the PEM forms of keys; key-load takes DER.
+
 ## SHR-031 - Defaults are copied into prose with nothing that compares them
 
 *From `ws`; paths relative to `crates/straumr-ws/`.*
@@ -1002,6 +1036,8 @@ rustdoc and link to the table.
 - The same file says which crates honour `Duration::MAX`: time, http, server, ws and
   proxy. straumr-tls does too (`Readiness::wait_timeout`).
 
+Bench: N/A
+
 ## SHR-032 - Names in `straumr-time` that collide, and hidden API that nothing compares
 
 *From `foundations`; paths relative to `crates/`.*
@@ -1012,6 +1048,8 @@ rustdoc and link to the table.
 - `sockets` is public and hidden from the documentation, and its siblings use it by a caret requirement. It promises
   the same as the visible API now. Nothing checks that before a release: a comparison of the public API that includes
   hidden items would.
+
+Bench: N/A
 
 ## SHR-033 - Every crate's tests make clocks of their own
 
@@ -1052,6 +1090,8 @@ something of their own. The other crates have several more of each kind.
 Repair: `HandClock::waiting_until(at) -> usize`, and `Ticking` and `Leaping` as modes of the support clock.
 
 Enforce: a textlint on `impl .*Clock for` in tests, with a list of owners, as `test-environment-owners` does.
+
+Bench: N/A
 
 ## SHR-034 - Test peers, identities and their dates are set up again in each file
 
@@ -1112,6 +1152,8 @@ Unix seconds, so as not to depend on `straumr-tls`.
 
 Enforce: no, short of review.
 
+Bench: N/A
+
 ## SHR-035 - Many tests still choose their own patience
 
 *From `foundations`; paths relative to `crates/`.*
@@ -1123,6 +1165,8 @@ reaches it", and a slow machine cannot raise those.
 
 Move: go through them, and leave alone each time that is what the test is about. A text rule would be noisy, for the same
 reason.
+
+Bench: N/A
 
 ## SHR-037 - Host programs are required by some tests and optional in others
 
@@ -1147,6 +1191,8 @@ today. The production one could be used by nobody else, so that duplicate is
 fine as it is, except that a difference would let a sftp test find an `ssh` that
 the crate would not.
 
+Bench: N/A
+
 ## SHR-039 - Nothing says when a public error type is missing from the family's lists
 
 *From `foundations`; paths relative to `crates/`.*
@@ -1155,3 +1201,5 @@ the crate would not.
 time for its own. A new type has two places to be forgotten in. A search of the sources is not enough, since it does not
 see re-exports and features. Move: an `error!` macro that defines the assertion with the type, or a comparison with the
 output of rustdoc.
+
+Bench: N/A

@@ -28,5 +28,7 @@ square brackets is a question of the hunt's brief.
 *From `tls-pubkey` and `tooling`; paths relative to the repository.*
 
 The timing tests inside `straumr-tls` are gone, since `brokkr bench` replaced them. Two of them measured what no bench
-does: the field and the group operations of P-256. ECDSA, ECDH and RSA signing have no bench of their own either, and
-show only as part of a handshake. If somebody works on that code, `devtools/bench/src/crypto.rs` is the place for one.
+does: the field and the group operations of P-256. ECDSA, ECDH and RSA signing have benches of their own now,
+`signature` and `key-agreement`. If somebody works on that code, `devtools/bench/src/crypto.rs` is the place for one.
+
+Bench: PARTLY - `brokkr bench signature --key ecdsa-p256 --op sign,verify,keygen` (kv.us_per_op) and `brokkr bench key-agreement --group p256` (wall): whole operations. A single field or group operation is not measured by itself.

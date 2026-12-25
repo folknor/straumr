@@ -51,6 +51,8 @@ the ureq agent that straumr-tls builds could default to `.proxy(None)` and take 
 proxy explicitly, or the README there carries the table. What would keep it true is a
 family test that feeds both with one environment.
 
+Bench: N/A
+
 ## EDGE-006 - The proxy crate's tunables have no single answer
 
 *From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
@@ -79,6 +81,8 @@ running into one is a public error (`ReaderCapacity`, `WorkerCapacity`,
 Enforce: a text rule like `tls-limits-owner` (`^(?:pub(?:\([a-z]+\))? )?const [A-Z_]+:
 (usize|u32|u64|Duration)` outside `tuning.rs`, with exceptions for wire constants), and
 the table test of SHR-031 for completeness.
+
+Bench: N/A
 
 ## EDGE-008 - Knobs of the proxy resolver that are accepted and do nothing
 
@@ -110,6 +114,8 @@ connector could pass resolver, delay and pool on to `SystemNetwork`, whose place
 is; otherwise `BlockingClient` could refuse the combination, for which `Connector`
 would have to say what it honours.
 
+Bench: PARTLY - `brokkr bench proxy-open --setting resolver,dns,delay --connector http,direct`: ms_per_round, whether HttpConnector passes on the client's resolver, DNS pool and attempt delay. The other knobs are API shape.
+
 ## EDGE-009 - Nothing in the proxy configuration is validated, where the HTTP client validates everything
 
 *From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
@@ -136,6 +142,8 @@ entries, unusable URL, zero limits, knobs without effect (EDGE-008), and optiona
 settings read. Enforce: `NonZeroDuration` from straumr-time in the signatures, and a
 non-empty route list as a type.
 
+Bench: N/A
+
 ## EDGE-010 - The proxy crate's effective configuration cannot be shown
 
 *From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
@@ -146,6 +154,8 @@ limits or policy. `straumr_http::Config` prints every tunable and hides only wha
 be a secret. So a support log can say what the client was set to and not what the
 connector under it was. `Origin` is available through `settings()`, which can start
 programs.
+
+Bench: N/A
 
 ## EDGE-011 - Fetching a script over HTTPS trusts what cannot be changed
 
@@ -161,6 +171,8 @@ which `Network`'s rustdoc rules out for the resolver) would also spare the tests
 servers. In the same function every time limit of `Config` is turned off one by one; a
 limit that straumr-http adds would be on here. `Config::without_limits()` there would own
 that list.
+
+Bench: N/A
 
 ## EDGE-012 - A failure to find the routes is reported by nobody
 
@@ -183,6 +195,8 @@ lookups are covered.
 Move: an event `ProxyLookupFailed { cause }` from the one place that has the error,
 or report in `ProxyConnector::report`, which sees every outcome once already.
 
+Bench: N/A
+
 ## EDGE-013 - Proxy events omit what one would need
 
 *From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
@@ -198,6 +212,8 @@ Host names are ruled out by the crate's promise ("no URLs"), but typed fields ar
 - `ProxyMarkedDown` and `ProxyRouteFailed`: the scheme, and the route's index and
   count. With two proxies the log cannot tell a dead one from two.
 
+Bench: N/A
+
 ## EDGE-015 - `ProxySystemSettingsSelected` is sent for each lookup and not for each change
 
 *From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
@@ -207,6 +223,8 @@ settings say direct and when nothing changed. The news is a change of origin, or
 "has a script". There is no event when a proxy that was down answers again
 (`DownList::recovered`), although every success calls it, nor when a connection was made
 by a later route.
+
+Bench: N/A
 
 ## EDGE-016 - Degradations in the proxy crate that have no event
 
@@ -226,6 +244,8 @@ by a later route.
 - `alert()` is thrown away, and what a script throws is dropped (`work`) since it can
   quote the URL. That leaves "the script failed" for a script of a few hundred lines.
   Line and column are numbers, which rule 6 of the error model allows.
+
+Bench: N/A
 
 ## EDGE-018 - PAC and WPAD failures shed their numbers
 
@@ -247,6 +267,8 @@ by a later route.
 `reference/error-model.md` rule 7 ("a cause survives until the caller has it") is what
 this breaks. Move: an `Arc`ed cause, as `Error::SystemRead` has.
 
+Bench: N/A
+
 ## EDGE-019 - Some failures of a proxy reader still lose their cause
 
 *From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
@@ -258,6 +280,8 @@ without: `NativePacFailure::CfNetworkThread`, `ScriptFailure::WorkerStart`, and 
 There are several enums with "deadline, stopped, no thread, capacity, unreadable" and a set of sentences for each.
 `Unanswered` and `Unread` in `aside.rs` are the common core. If they were public (`ReadFailure`), each source would add its
 own part, and the closures that map them would go. Enforce: the type.
+
+Bench: N/A
 
 ## EDGE-022 - Proxy secrets are wiped on one platform and by one reader
 
@@ -283,6 +307,8 @@ then the pains in `strings()` are for nothing, or it holds for all. Enforce: a
 `SecretText` type as the only input of `Proxy::parse_endpoint` and the only output of
 the platform readers.
 
+Bench: N/A
+
 ## EDGE-026 - The date functions of a script read the system's clock and time zone, past the ban on both
 
 *From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
@@ -302,6 +328,8 @@ monotonic one, passed to both. The variable `__clock` in the prelude is a hook f
 and nothing uses it. The names with `__` are also global, so a script can overwrite them; that
 harms only itself.
 
+Bench: N/A
+
 ## EDGE-027 - `SystemSettings::read` and the helpers read the environment again
 
 *From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
@@ -315,6 +343,8 @@ application's environment, not that it is the later one. For
 replace the reader altogether. Move: the snapshot type of EDGE-002 with an "inherit" flag,
 passed to `Command`.
 
+Bench: N/A
+
 ## EDGE-028 - The desktop readers cannot be tested between a real program and no reader
 
 *From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
@@ -324,6 +354,8 @@ passed to `Command`.
 What `read` in `posix.rs` does with two active connections, a missing helper or an exit
 code is therefore untested: the parsers are, the sequence is not. A
 `trait Helpers { fn run(...) }` handed to `read` would do, and the variant could go.
+
+Bench: N/A
 
 ## EDGE-030 - Two writers of one attempt, kept apart by a comment
 
@@ -343,6 +375,8 @@ Move: one `Mutex<Waiting { phase, step }>` with the transitions as methods, or
 discriminants back by hand and ends in `unreachable!`. Enforce: the enum inside the
 mutex makes the lost update impossible.
 
+Bench: PARTLY - `brokkr bench proxy-http --route connect --resolver fixed --reuse no`: us_per_later_request, what one mutex costs an open. The race itself does not show.
+
 ## EDGE-031 - The PAC worker's lock is held across a blocking wait
 
 *From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
@@ -358,6 +392,8 @@ block an executor thread. Enforce: let the turn guard **own** the worker (an
 then calls the application's clock. It is a thread-local, so only a clock that itself runs a
 script on this thread could meet it.
 
+Bench: PARTLY - `brokkr bench proxy-pac --work evaluate --script small`: us_per_operation, what another way to lock the worker costs a question. One caller only, so no waiting for the lock.
+
 ## EDGE-032 - Whether an entry is in use is read from reference counts
 
 *From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
@@ -369,6 +405,8 @@ which is what makes it sound, and the comments say so. A `Weak`, or a clone kept
 debug field, would silently change what is evicted. Noted, not urgent: a test pins the
 logins.
 
+Bench: N/A
+
 ## EDGE-034 - 1,024 refused logins are for ever
 
 *From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
@@ -379,6 +417,8 @@ that **new** logins fail with `LoginCapacity` until `clear_refusals()`, which al
 all the refused ones go out again. There is no event when it fills up, no count to
 look at, and no way to forget one login. A `clear_refusal(&Proxy)` and a counter would
 help.
+
+Bench: N/A
 
 ## EDGE-036 - What the proxy crate assumes about its host
 
@@ -406,6 +446,8 @@ help.
 - Nothing in this crate writes a file, in production or in its tests outside the shared
   scratch directory.
 
+Bench: N/A
+
 ## EDGE-038 - `connector.rs` holds four things
 
 *From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
@@ -418,6 +460,8 @@ standing alone: `marks_down` and `fallback` are two boolean functions over (erro
 phase, limit) whose whole table could be one `match` in one file, with the doc's lists
 "Failover tries the next route" and "When a proxy is marked down" next to it.
 
+Bench: N/A
+
 ## EDGE-039 - Two streams that watch, called `Heard`
 
 *From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
@@ -427,6 +471,8 @@ ever said a word, with different rules about what counts as hanging up
 (`Line::note` lists kinds, `fault` goes by a marker and `Truncated`). The second exists
 since "the errors of HTTP do not say it". If `ConnectError` or the HTTP error told "no byte of a
 response came", the wrapper in the PAC fetch would go. That is a question to straumr-http.
+
+Bench: N/A
 
 ## EDGE-040 - Three searches for the same program
 
@@ -453,6 +499,8 @@ start, there is one rule, and a typo is the same error by both ways.
 Enforce: `SshCommand.program` as a newtype `ResolvedProgram(PathBuf)` that only
 `resolve_program` makes.
 
+Bench: N/A
+
 ## EDGE-051 - What becomes of a failed kill depends on the crate
 
 *From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
@@ -465,6 +513,8 @@ and can leave one behind. An operator hears of one of them.
 Move: one event `ProcessStopFailed { owner, kind }` for both.
 Enforce: nothing mechanical that is worth it. `Child::kill` in `disallowed_methods` for both
 crates would at least make each site give a reason.
+
+Bench: N/A
 
 ## EDGE-053 - The SFTP client reaches for the environment and the working directory
 
@@ -483,6 +533,8 @@ once. With `SshConfigFile::User` one connect passes on whatever the process has 
 Move: `SshConfig::environment(vars)`, with the process's own as the default, read once when
 the command is made.
 Enforce: `std::env::{var_os, vars_os, current_dir}` in `disallowed_methods` for the crate.
+
+Bench: N/A
 
 ## EDGE-056 - An `ssh` that is too old is found out by its symptoms
 
@@ -504,6 +556,8 @@ this `ssh` have no category: `launch` knows it for the `%`, and for the others t
 knows it once an unmarked line has come where a marked one must be.
 Enforce: a test that feeds the reader the output of an old `ssh`.
 
+Bench: N/A
+
 ## EDGE-057 - The Windows half of `ssh.rs` has never met an `ssh`
 
 *From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
@@ -517,6 +571,8 @@ The runner image has an `ssh` client, if I remember it right.
 Move: at least `connect` to a `ProxyCommand` that ends, and a refused host key, with the
 system's own `ssh`.
 Enforce: `scripts/ci_required_tests.py`, which exists for exactly this.
+
+Bench: N/A
 
 ## EDGE-058 - Processes that cannot be killed are kept and asked for ever
 
@@ -534,6 +590,8 @@ a word.
 Move: nothing can be done for the process, so tell: an event with the count when a
 process has not ended some seconds after its kill.
 Enforce: nothing beyond a test of the event.
+
+Bench: NONE - needs processes that outlive their kill, with the wake-ups of whoever asks after them. Those of sftp-close all die of it.
 
 ## EDGE-060 - The moments that matter in an SFTP session have no event
 
@@ -553,6 +611,8 @@ Move: `SftpEnded { session, reason }`, from `Client::end_with`, which is the one
 every end goes through, and `SftpPipeFailed { op, kind }` from `PipeFailure::new` for all.
 Enforce: both are single places already. A test like `tests/diagnostics.rs` for each reason.
 
+Bench: N/A
+
 ## EDGE-064 - The end of the connection is an error with an empty payload, made at thirteen places
 
 *From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
@@ -565,6 +625,8 @@ at such a site will find that it never arrives.
 Move: `StepError { Deadline, Ended, Session(Error) }`, and the same for `pump` and
 `poll_close`. `end_with` then takes an enum that says whether the process is to be heard.
 Enforce: the type. A driver can no longer make an `Error::Closed`.
+
+Bench: N/A
 
 ## EDGE-065 - `Expect` and the function that takes the answer apart are paired by hand
 
@@ -582,6 +644,8 @@ Enforce: that is the enforcement. The panics go.
 While there: each of these functions is documented as "Queue the ... operation". They make a
 `Call`. `Session::request` queues it.
 
+Bench: N/A
+
 ## EDGE-069 - That at most one change waits is a convention
 
 *From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
@@ -595,6 +659,8 @@ While there: each of these functions is documented as "Queue the ... operation".
 
   Move: `settle` returns a token `Settled<'_>`, which `ask` takes by value. Enforce: the
   token. Until then a `debug_assert` in `Changes::push`.
+
+Bench: N/A
 
 ## EDGE-070 - Three moves that would settle most of the SFTP findings
 
@@ -611,3 +677,5 @@ Three of these are worth doing as one change each:
 3. **A `clippy.toml` for the crate**, as straumr-proxy has one, with `std::env`,
    `File::open`, `thread::sleep`, `tokio::time::sleep` and `Instant::now`. The `workspace`
    script already compares the family's list with that of a crate that has its own.
+
+Bench: N/A

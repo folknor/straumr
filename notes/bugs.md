@@ -22,88 +22,6 @@ square brackets is a question of the hunt's brief.
 
 ---
 
-## BUG-003 - The same bad key share gets different answers, because the check is written twice
-
-*From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-Two functions parse a peer's uncompressed NIST point, with the same comment about compressed forms:
-
-| | wrong form or length | off the curve | failed ECDH |
-| --- | --- | --- | --- |
-| `crypto/kex.rs::peer_point` (TLS 1.3) | `IllegalParameter` | `IllegalParameter` | `IllegalParameter` |
-| `conn/client12.rs::peer_uncompressed_point` (TLS 1.2, both roles) | `IllegalParameter` | **`Decode`** | **`PeerMisbehaved`** |
-
-So an off-curve point is `illegal_parameter` in 1.3 and `decode_error` in 1.2. The comment there
-says "as before", so the difference was kept and not chosen.
-
-X25519 has the same trouble inside of TLS 1.3. A wrong length of a plain X25519 share is `Decode`
-(`agree` and `server` in `crypto/kex/tls13.rs`), while a wrong length of the X25519 part of a hybrid
-is `IllegalParameter` (`split`), as is the wrong length of a NIST share. TLS 1.2 uses `Decode` for
-X25519 as well, in `client12.rs::ecdhe` and `server12.rs::on_client_key_exchange`.
-
-Move: one module for plain ECDHE, keyed by group: generate, share, agree. `kex/tls13.rs` has it
-nearly complete (`x25519`, `nist`, `ec_secret`, `x_secret`). Both TLS 1.2 engines carry a third and a
-fourth copy of it (`Ephemerals` + `ecdhe`, and `Ephemeral` + the match in
-`on_client_key_exchange`).
-
-Enforceable: with the module in place, a text rule that `BoxedEcPublicKey::from_sec1` and
-`X25519PublicKey::from_bytes` occur in the engines only under `crypto/kex`. One table test of bad
-shares over all versions, roles and groups pins the answers.
-
-## BUG-004 - `RootCertStore::mozilla()` drops a constraint that Mozilla puts on a root
-
-*From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
-
-Mozilla trusts "TUBITAK Kamu SM SSL Kok Sertifikasi - Surum 1" only for names under `.tr`.
-That limit is imposed by the root program and is not in the certificate.
-
-What I compared, in the cargo registry:
-
-- `webpki-roots` 1.0.12 has the root with `name_constraints: Some(..)`, a permitted dNSName
-  subtree `.tr`. It is the only entry there with a constraint.
-- `webpki-root-certs` 1.0.12, the version in our `Cargo.lock`, has the same root as a full
-  certificate. Its DER has three extensions: subject key identifier, key usage and basic
-  constraints. No name constraints.
-
-`RootCertStore::add_webpki_roots` takes that DER through `add_der`, so the anchor is
-unconstrained. The built-in verifier therefore accepts a certificate below this root for any
-name, where the data that `webpki-roots` publishes allows `.tr` alone. This holds for
-`mozilla()`, `configured()` and the default `TlsPolicy` of the HTTP, proxy and WebSocket crates.
-
-Nothing says so. `docs/tls-trust.md` calls the source "consistent across machines; ignores
-local enterprise CAs and OS distrust lists". The test `mozilla_bundle` accounts for every root
-by fingerprint and does not look at constraints.
-
-Repair: a table of imposed constraints by SHA-256 fingerprint in `roots.rs`, applied when the
-bundle is loaded. `TrustAnchor` already has `constraints`, which the search enforces. The
-installed bundles (`native()`) can have the same gap for any root whose limits live outside
-the certificate; there it can only be documented, or the same table applied by fingerprint.
-
-Enforce: yes, by a test. Take `webpki-roots` as a dev-dependency, match its anchors to ours by
-subject and key, and require equal constraints. A new imposed constraint upstream then fails
-the gate.
-
-## BUG-006 - `SystemTrust::from_sources` widens trust on Windows without a word
-
-*From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
-
-A caller who names a bundle and an empty list of directories asks for exactly those roots. On
-Unix and macOS that is what it gets, and a source that cannot be read is an error. On Windows
-`SystemTrust::build` does `let _ = sources;` and trusts the whole machine store. A path that
-does not exist succeeds there too.
-
-It is documented ("on Windows there are no files to read and both are ignored"), but the
-result is broader trust than was asked for, on one platform only, and
-`docs/tls-trust.md` recommends this constructor to setuid programs as the safe choice.
-
-On macOS the same constructor swaps the verifier: `from_sources(None, None, ..)` reads
-`/etc/ssl/cert.pem` where `new()` asks the keychains. The arguments look like "the usual".
-
-Repair: refuse a named source on Windows with `InvalidInput`, or split the type: one that asks
-the platform and one that reads files. The built-in half is then just a `RootCertStore`.
-
-Enforce: by the split, which leaves nothing to ignore. Otherwise by a Windows unit test.
-
 ## BUG-008 - The allowance for signatures is not shared where a platform decides
 
 *From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
@@ -119,6 +37,8 @@ It also parses the two certificates again for each response (`says_revoked`).
 Repair: one `SignatureWork` for the whole judgement, as in the search.
 
 Enforce: a test that counts, as `SignatureWork::spent` allows for the built-in path.
+
+Bench: NONE - needs Windows or macOS, and a server that sends one certificate many times with staples; web-verify has only the built-in path.
 
 ## BUG-010 - A caller's identifier can abort the process
 
@@ -138,6 +58,8 @@ All of the issuing functions return `Result<_, x509::Error>` and give `Malformed
 zero, so a caller has every reason to think bad input comes back as an error. None of the public functions documents the panic.
 Only `encode_oid_arcs` does. Move: the rewrite in TLS-001, or `check_extensions` refuses an inexpressible identifier and the two builders
 become fallible. Enforce: by the type; otherwise a test that feeds `vec![]`, `vec![1]` and `vec![3, 1]` to each public path.
+
+Bench: PARTLY - `brokkr bench cert-issue --work prepare` (wall) is what a check of the identifiers costs. The panic does not show.
 
 ## BUG-011 - Certificates are signed that this crate's own reader refuses
 
@@ -161,6 +83,8 @@ meets every check a received one does"; `PreparedCertificate::finish` and `Prepa
 `decode_checked`, with a deliberate list of what may still be issued that it refuses. The check of the inputs before signing stays, so nothing
 wrong is signed. Enforce: a property test that whatever `issue_with_extensions` returns, `parse_der` accepts.
 
+Bench: PARTLY - `brokkr bench cert-issue --work issue,prepare` (wall) is what reading every issued certificate once more costs. That unreadable ones are signed does not show, and CRLs and OCSP responses are not issued in any bench.
+
 ## BUG-012 - A sound certificate is refused for a long arc in an identifier
 
 *From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
@@ -177,6 +101,8 @@ whole certificate unreadable:
 The error is `Error::Der(der::Error::Malformed)`, "the X.509 structure is not valid DER", which is false. `2.25.<UUID>` is
 open to anybody without registration, so private CAs are where it will turn up. It fails closed. Move: the rewrite in TLS-001. Enforce: by
 the type, and a test with a 128-bit arc in each position.
+
+Bench: PARTLY - `brokkr bench x509-parse --case all` (wall, or allocations with `--build allocations`) is what another reader of identifiers costs. No fixture has an arc beyond `u64`, so the refusal does not show.
 
 ## BUG-015 - Certificate Transparency: one new entry fails the list, and a wrong setting is blamed on the certificate
 
@@ -202,6 +128,8 @@ the type, and a test with a 128-bit arc in each position.
 
 Enforce: types for the third and fifth; the rest tests.
 
+Bench: NONE - needs a bench that verifies embedded SCTs against a log list; the leaves of web-verify and x509-parse carry SCTs, signed by nobody and never checked.
+
 ## BUG-016 - A malformed signature is `Decode` for ECDSA and `DecryptError` for the rest
 
 *From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
@@ -226,6 +154,8 @@ and the mapping needs all three.
 `verifiers_refuse_by_cause` covers only ECDSA. Extending it to one malformed
 signature per family would hold the rule.
 
+Bench: N/A
+
 ## BUG-020 - A contained panic leaves again when its payload is dropped
 
 *From `foundations`; paths relative to `crates/`.*
@@ -237,6 +167,8 @@ panics leaves `Guarded::drop` or `Cause::drop` as a panic, in the middle of
 taking a connection's task down, which is what both comments say must not happen.
 From reading, not reproduced. It takes a caller whose reader or error panics with
 such a payload.
+
+Bench: N/A
 
 ## BUG-023 - `HttpHeadRejected` is reported for the wrong things and not for the right ones
 
@@ -274,139 +206,7 @@ Enforce: a textlint that forbids `straumr_diagnostics` in `src/grammar*` and
 `src/fields.rs`; a test with an observer that feeds one input per `PeerError` and
 expects one event each, and none for a refused `Response::header`.
 
-## BUG-025 - The limits on a request head differ by protocol version, and the client chooses the version
-
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
-*The limits on a head differ by protocol version.*
-
-The same server, with its defaults, for the same request:
-
-| | HTTP/1.1 | HTTP/2 |
-|---|---|---|
-| fields | 100 | as many as fit into 16 KiB at 32 bytes each, near 500 |
-| one field line | 8 KiB | 16 KiB, the whole list |
-| target | 8 KiB | 16 KiB |
-| sum of the interim heads (client) | 16 KiB | 16 heads of a full list each |
-
-And `ExchangeConfig::limits` does not reach HTTP/2 except for `max_body`
-(`straumr-server/src/web/h2.rs`). An operator who lowers `max_headers` to 30
-because the application cannot cope with more has a limit that every client can
-step over by negotiating `h2`. `Http2::limits` is a separate setting, and it has no
-field count at all.
-
-The parser that enforces them is the same, `map_request` runs `parse_request_head`
-with `Limits`. `with_config` builds these so that they never bind.
-
-Move: `Config` takes a field count, or the connection takes the driver's `Limits`
-for the parts the two versions share. `max_interim` is already read from
-`Limits::new()`, which shows the intent.
-Enforce: a family test that sends the same heads over both versions and expects the
-same verdicts for equal settings.
-
-*From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
-*Two owners for the size of a request head.*
-
-HTTP/1.1 takes `config.exchange.limits` (`Limits`), HTTP/2 takes
-`config.http2.limits` (`h2::conn::Config`). `Conn::request` reads only
-`exchange.limits.max_body()` from the first. An operator who lowers
-`max_header_bytes`, `max_headers` or `max_field_line` has done so for one of the two
-versions that the same port speaks, and the client chooses which. Neither rustdoc
-mentions the other. `docs/security.md` lists the HTTP/2 defaults and not this.
-`RequestBuilder::limits` ("The limits a server for this request would have") means the
-first only.
-
-Direction: derive the overlapping HTTP/2 values from `Limits` unless set, or refuse a
-pair that differs, in the validation of HTTP-070.
-
-## BUG-027 - A resolver, a DNS pool and an attempt delay do nothing once a proxy connector is installed
-
-*From `http-client`; paths relative to `crates/straumr-http/src/`.*
-*Three settings do nothing once a proxy connector is installed.*
-
-`Connector::connect_until` takes the client's `resolver` and `limits` as arguments that an implementation
-may ignore. `HttpConnector` in `straumr-proxy/src/http.rs` names both `_`. Its `SystemNetwork`
-(`straumr-proxy/src/network.rs`) calls the free functions `resolve` and `dial`, which use
-`DnsPool::default()` and `DEFAULT_ATTEMPT_DELAY`.
-
-So a caller who sets these and then puts an `HttpConnector` into `Config::connector` loses them, also for
-targets that go direct:
-
-- `Config::resolver`. Names go to the system's resolver.
-- `ClientLimits::dns`. The lookups take the process-wide 16 permits, not the caller's pool.
-- `ClientLimits::attempt_delay`.
-
-`Config::validate` accepts the combination and no event tells of it. The rustdoc says "for direct
-connections" of the first two, which reads as "when no proxy is used", not as "only with the `Direct` type".
-For a resolver that was set for privacy or for a split DNS this is a wrong answer and not only a lost
-tuning. `straumr-ws/src/dial.rs` passes `None` and `ClientLimits::default()`, so the WebSocket dialer offers
-none of the three at all.
-
-Repair: see HTTP-041. In the meantime the proxy connector can take the resolver and the limits into its `Means`.
-
-Enforce: a family test that sets a resolver, a one-permit `DnsPool` and a delay, and asks each built-in
-connector, direct and through a proxy, what it used.
-
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
-
-And one across the crates: under `HttpConnector`, `straumr_http::Config::resolver`,
-`ClientLimits::attempt_delay` and `ClientLimits::dns` are ignored
-(`connect_until` in `http.rs` names them `_`), also for a direct route. `dial` in
-straumr-http then uses its fixed `DEFAULT_ATTEMPT_DELAY` and the shared DNS pool. The
-trait says that "custom connectors own their DNS policy", but `Config::resolver` says
-"for direct connections", and a direct route through this connector is one. An
-application that pins its DNS there and then adds proxy support loses the pin silently.
-
-*From `ws`; paths relative to `crates/straumr-ws/`.*
-
-- `Dialer` hands `ClientLimits::default()` and no waits to its connector, so the delay between addresses and the
-  pool for lookups cannot be set for a WebSocket.
-
-## BUG-031 - Root loading starts over whenever its caller gives up
-
-*From `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-`TlsPolicy::configured_roots` holds an async lock across `offload::run(RootCertStore::configured).await`. That
-is meant to have one load for many callers. But the load belongs to the future of the first caller. When its
-connect timeout passes, the future is dropped: the work goes on in its thread, its result is thrown away, and
-the next caller takes the lock and begins the same load again.
-
-If reading the certificates takes longer than the 10 s of the connect timeout, for instance from a network
-file system, no request ever succeeds, however often it is tried. Every try leaves one more thread at work in
-the pool that lookups also use.
-
-`straumr-proxy/src/work.rs` has the solution and names the problem. `Flight` keeps a result "also when every
-caller has given up. Ending it with the last caller would mean that callers with less time than the work takes
-never get a result, however often they ask". So the policy exists twice, and this crate has the version that
-the other was written to replace.
-
-That a failure is cached for good is in HTTP-064.
-
-Repair: move `Flight` down into this crate and use it for both.
-
-Enforce: a test with a loader that blocks and two callers with short deadlines, which must run it once.
-
-## BUG-036 - Host names are normalised by four rules, and one of them fails without a word
-
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
-
-- `host::parse_host`: IDNA, IPv4 shorthand, one trailing dot, 253/63 limits.
-- `bypass::parse_place` and `idna`: IDNA, one trailing dot, brackets, no length limit.
-- `wpad::domains`: IDNA, all trailing and leading dots, its own 253/63 limits.
-- `LoginPolicy::new` in `auth/policy.rs`: lower case, all trailing dots, nothing else.
-
-`LoginPolicy` is the diverged one. The proxy's host is compared in its normalised form,
-so these entries never match and nobody is told: `bücher.corp` (the proxy is
-`xn--...`), `[::1]`, `0:0:0:0:0:0:0:1`, `127.1`, and `proxy.corp:8080`. The policy is
-closed by default, so it fails safe: NTLM is silently not used, and the
-credentials of the URL are then sent as preemptive **Basic**, over plain HTTP too
-(`docs/proxy-discovery.md`, "Negotiate and NTLM"). So the typo in the policy does not
-just turn a login off, it downgrades it.
-
-Move: `LoginPolicy::new` parses with `host::parse_host` and `HostPattern`, and returns
-an error for an entry that is no host. Enforce: `HostPattern` with a private
-constructor that takes a `url::Host`, so that no unnormalised string can be a pattern;
-the DNS limits as one function in `host.rs`, used by `wpad`. `parse_entry` in
-`pac/mod.rs` adds a fifth bound (300 characters), and straumr-sftp (`ssh.rs`) a sixth.
+Bench: N/A
 
 ## BUG-042 - The clock of a `ShutdownHandle` depends on who calls first
 
@@ -423,23 +223,7 @@ that much later, and if it is ahead by more than the drain time, everybody is cu
 Fix: `Stop::Requested` until the server serves, and an instant from its own clock when it
 starts to drain. Or a handle that exists only once the configuration is final.
 
-## BUG-044 - `collected_route` holds one body per stream, not per connection
-
-*From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
-
-Its rustdoc says "Every connection can have up to `limit` bytes in memory for this". On
-HTTP/2 a connection has up to `max_concurrent_streams` requests, 100 by default, and
-each one collects into a `Vec` of its own. Reading a block releases it to the client's
-window, so the window bounds nothing here. With the defaults (256 connections, 100
-streams, HTTP/2 on) and the `BodyLimit(1 << 20)` of the rustdoc example the bound is 100
-MiB per connection and 25 GiB for the server. The early `is_full()` check looks only at
-the queue as it is when the head comes, and 100 heads can pass it together.
-
-`Body::collect` in an async route has the same product, but does not promise otherwise.
-
-Direction: count the collecting requests, or their bytes, against the `Concurrency` that
-is already there (a place in the queue before the upload), and correct the sentence.
-Until then `docs/security.md` should have the product.
+Bench: N/A
 
 ## BUG-054 - The refusal of a WebSocket request can be lost on its way
 
@@ -452,26 +236,5 @@ Here is no rule and no word on it. At least return the stream with the error, so
 it well, or shut down and drain within the deadline. Enforced by: a test that sends 20 KiB and expects to read a 431.
 I have not run this, it follows from how TCP closes.
 
-## BUG-058 - Dropping a file that was opened for writing loses its failed close, and `close` says that all is well
+Bench: NONE - needs a refused opening with unread input over TCP, which counts the clients that read the status; in ws-handshake every opening succeeds on one stream that stays open.
 
-*From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-`Error::Unsettled` and `take_dropped_changes` exist so that no change goes unreported.
-`Mutation::CloseFile` is one of them, since "some servers store the last of the data only
-then". The two ways to abandon that close get different answers:
-
-- the future of `close_file` is dropped: `begin_close` has made an entry, a refusal comes
-  out of `take_dropped_changes`, and `close` fails with `Unsettled`;
-- the `RemoteFile` is dropped: `Drop` pushes the bare handle into `dropped_files`,
-  `settle_before` sends `close_abandoned`, and a refusal is discarded. What is left is
-  `Event::SftpCloseRefused` at debug level, without a path. `close` returns `Ok`.
-
-The rustdoc of `RemoteFile` admits it ("nobody learns how that ends"). `write_at`, then a
-`?` that leaves the function, then `close()` with success is an ordinary way to get there.
-
-Move: put `(path, handle, writes)` into the queue, and let the settling make a listed
-`CloseFile` entry for those that were open for writing. Files opened only to read stay as
-they are.
-Enforce: by the type of the queue. `Session::close_abandoned` would then be called for
-transient handles only. A test beside `a_dropped_file_is_closed_before_the_next_operation`,
-whose file is opened for reading.

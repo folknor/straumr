@@ -39,6 +39,8 @@ Without another engine: run the script in a process of its own with a memory
 limit. Open question: a library has no binary of its own to start, so the
 application would have to supply one or let itself be started again.
 
+Bench: PARTLY - `brokkr bench proxy-pac --work load,evaluate --script all`, us_per_operation, load_us, load_peak_kib and loaded_rss_kib, and window_allocated_bytes and window_peak_bytes with `--build allocations`: the baseline for another engine. No script there tries to use up memory, and none runs in a process of its own. See straumr#162.
+
 ### All unsafe code, for review
 
 Everything that uses `unsafe`, listed on 2026-12-23 at the owner's request, also where
@@ -52,69 +54,94 @@ straumr-tls, CPU instructions and constant time:
 - [ ] `src/cpu.rs`: entry into functions for CPU features found at run time, some
   intrinsics, unaligned vector loads and stores, zeroed vectors, wiping. The base of
   the kernels below. Look for intrinsics and loads that current Rust has as safe ones.
+  Bench: PARTLY - `brokkr bench tls-bulk --suite tls13-aes128-gcm,tls13-chacha20 --mask none,haswell,sandybridge`, `brokkr bench digest --algo sha256,sha512 --mask none,sandybridge` and `brokkr bench mlkem --mask none,sandybridge`, the wall and the kernel_NAME lines. Kernels for AVX-512 need a host that has it.
 - [ ] `src/cipher/wide_x86.rs`: loads and stores of 1, 2 or 4 blocks for each vector.
+  Bench: PARTLY - `brokkr bench tls-bulk --suite tls13-aes128-gcm --mask none,alderlake,sandybridge --record-bytes 256,16384`, the wall and kernel_gcm. The form with 4 blocks for each vector needs AVX-512.
 - [ ] `src/cipher/aes/x86_wide.rs`: AES in ECB and CBC on raw pointers.
+  Bench: PARTLY - `brokkr bench tls-bulk --suite tls13-aes128-gcm --mask none,alderlake,sandybridge --record-bytes 256,16384` (wall) runs its rounds inside the GCM kernel. ECB and CBC over long input are in no bench: key-load with `--form encrypted` decrypts a few blocks of CBC behind PBKDF2.
 - [ ] `src/cipher/gcm/fused_x86.rs`: AES-CTR and GHASH in one pass, on raw pointers.
+  Bench: PARTLY - `brokkr bench tls-bulk --suite tls13-aes128-gcm --mask none,alderlake,sandybridge --record-bytes 256,16384`, the wall and kernel_gcm. The form with 4 blocks for each vector needs AVX-512.
 - [ ] `src/cipher/ghash/clmul_x86.rs`: GHASH with carryless multiplication, on raw
   pointers. For these three: slices or fixed arrays instead of pointers, if the speed
   holds in the benches.
+  Bench: PARTLY - `brokkr bench tls-bulk --suite tls13-aes128-gcm --mask none,alderlake,sandybridge --record-bytes 256,16384` (wall), where it runs inside the GCM kernel; by itself it has no bench.
 - [ ] `src/ct/barrier.rs`: an empty assembly block, so that the compiler makes no
   branch out of a secret mask. Without it only `black_box` is left, which promises
   nothing.
+  Bench: PARTLY - `brokkr bench ct-eq --len 16,48,47` and `brokkr bench signature --key ecdsa-p256` (wall) for the time it costs. Whether a branch comes out of a mask is not a matter of time. See straumr#191.
 
 straumr-tls, wiping secrets:
 
 - [ ] `src/zeroize.rs`: volatile writes, spare capacity of vectors, strings as bytes.
+  Bench: PARTLY - `brokkr bench tls-bulk --suite tls13-chacha20 --record-bytes 200,16384` and `brokkr bench key-agreement --group x25519` (wall). The wipes of vectors and strings are not told apart in any bench. See straumr#181.
 - [ ] `src/bignum/uint.rs`: calls the same for its limbs. The `zeroize` crate would
   move both into a dependency.
+  Bench: COVERED - `brokkr bench signature --key ecdsa-p256,ecdsa-p384` and `brokkr bench key-agreement --group p256,p384`, the wall or kv.us_per_op.
 
 straumr-tls, calls into the operating system:
 
 - [ ] `src/rng/linux_getrandom.rs`: the system call in assembly, for each architecture,
   and two writes in its tests. `rustix` or `getrandom` would move it into a dependency.
+  Bench: COVERED - `brokkr bench key-agreement --group x25519`, the wall or kv.us_per_op: each key comes from the system's randomness inside the window. Other architectures need such a host.
 - [ ] `src/rng/mod.rs`: `getentropy` on other Unix systems, `ProcessPrng` on Windows,
   and `fcntl`. `getrandom` would do for the first two.
+  Bench: NONE - needs macOS, a BSD or Windows; key-agreement there would do.
 - [ ] `src/rng/wasm.rs`: `random_get` of the host.
+  Bench: NONE - needs a wasm host.
 - [ ] `src/system/windows.rs`: CryptoAPI, for certificates and the stores of Windows.
+  Bench: NONE - needs Windows, and a bench of `SystemTrust`. Related: straumr#195.
 - [ ] `src/system/macos.rs`: Security.framework and CoreFoundation, for the same on
   macOS. Without these two there is no `SystemTrust` there.
+  Bench: NONE - needs macOS, and a bench of `SystemTrust`. Related: straumr#195.
 
 straumr-proxy:
 
 - [ ] `src/system/winhttp.rs`: Internet Options and PAC scripts through WinHTTP, with
   a callback and `Send` and `Sync` for its handle.
+  Bench: NONE - needs Windows.
 - [ ] `src/system/cfnetwork.rs`: proxy settings and PAC scripts of macOS, with a
   callback on a run loop.
+  Bench: NONE - needs macOS.
 - [ ] `src/auth/sspi.rs`: Negotiate and NTLM through SSPI on Windows, with `Send` for
   its state. For NTLM there is `Ntlm`, in safe Rust.
+  Bench: NONE - needs Windows, and a proxy that asks for a login.
 
 straumr-server:
 
 - [ ] `src/web/park.rs`: two calls of `kevent` on macOS and the BSDs. `rustix` marks it
   unsafe because of the lifetime of descriptors. `poll` is the safe alternative, and
   costs more with many idle connections.
+  Bench: NONE - needs macOS or a BSD, and server-idle runs on Linux alone.
 - [ ] `src/web/files/disk/windows.rs`: `NtOpenFile`, to open a static file without
   following symbolic links or junctions.
+  Bench: NONE - needs Windows, and a bench that serves static files, which there is on no system.
 
 straumr-sftp:
 
 - [ ] `src/ssh.rs`: wipes a `Secret` when it is dropped. The code in straumr-tls does
   the same, but straumr-sftp does not depend on that crate.
+  Bench: N/A
 - [ ] `src/windows_pipe.rs`: `PeekNamedPipe`, to read what `ssh` says without waiting.
   Overlapped I/O (straumr#33) may replace it, with unsafe code of its own.
+  Bench: NONE - needs Windows, where sftp-idle and sftp-transfer over a process would do.
 
 Tests and tools, which are not in the published packages except for the first:
 
 - [ ] `straumr-tls/src/mldsa/memcheck.rs`: requests to Valgrind in assembly, for a test.
+  Bench: N/A
 - [ ] Allocators that count or inspect allocations: `tests/alloc.rs` in straumr-tls,
   straumr-http-core and straumr-sftp, `tests/web_alloc.rs` in straumr-server, and
   `tests/{connections,memory,read_into,soak,wipe}.rs` in straumr-ws. The trait
   `GlobalAlloc` is unsafe, so there is no other way to write one.
+  Bench: N/A
 - [ ] `tests/keepalive.rs` in straumr-http and straumr-server: a call into Windows, to
   read a socket option.
+  Bench: N/A
 - [ ] `straumr-family-tests/tests/signals.rs`: `signal` and `pthread_kill`.
+  Bench: N/A
 - [ ] `devtools/fuzz/engine/src/lib.rs`: the coverage counters that the compiler puts
   into the binary.
+  Bench: N/A
 
 Dependencies such as `rustix`, `socket2`, `tokio`, `windows-sys` and Boa have unsafe
 code of their own, which is not listed here.
@@ -122,6 +149,7 @@ code of their own, which is not listed here.
 ### In `bz`
 
 - straumr#25: the post-quantum profiles.
+  Bench: PARTLY - `brokkr bench tls-negotiation --versions tls13 --identity mldsa65 --group x25519mlkem768,secp384r1mlkem1024` (kv.us_per_handshake and the bytes), `brokkr bench signature --key mldsa44,mldsa65,mldsa87 --op sign,verify` and `brokkr bench mlkem --set 1024` for the costs. When to require what is not a matter of time.
 
 ## Only if somebody needs it
 
@@ -129,8 +157,10 @@ code of their own, which is not listed here.
   feeds. It costs memory for every connection, needs a limit against
   decompression bombs, and message sizes can give away secrets. Peers have to
   work without it, so nothing is broken by its absence.
+  Bench: NONE - needs a parameter for compression in ws-messages and in the idle benches. Today's baseline is ws-messages by size, and ws-idle for the memory.
 - **Kerberos outside Windows.** Matters on company networks with Linux or macOS
   clients. A large piece of work without C libraries.
+  Bench: NONE - needs a KDC and a proxy that asks for a login; no bench logs in to a proxy.
 - **`FTP_PROXY`** (`ftp_proxy`). It is not read, so an FTP target uses `ALL_PROXY`
   or goes direct although the variable names a proxy; curl reads it. It must not
   become just another proxy variable: any of them keeps the system's settings from
@@ -138,19 +168,25 @@ code of their own, which is not listed here.
   script. Instead, with none of `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` set, it
   could decide for FTP targets alone and the system for all others. To settle too:
   whether KDE's exceptions still hold when its mode 4 names this variable.
+  Bench: N/A
 
 ## Settled: leave as it is
 
 - **TLS without resumption, pre-shared keys, early data, raw public keys and
   Ed25519 certificates.** They add state and risk, and connection pools recover
   much of the cost. Public web sites do not use Ed25519 certificates.
+  Bench: PARTLY - `brokkr bench http-connect --tls no,yes --driver blocking,tokio` (p50_us, wall) is what a full handshake adds to each new connection, and `brokkr bench http-callers --tls yes` what a pool recovers. What a resumed handshake would cost does not show.
 - **ML-DSA only by choice, in private TLS 1.3.** When it should be required is in
   straumr#25.
+  Bench: PARTLY - `brokkr bench tls-negotiation --versions tls13 --identity ecdsa-p256,mldsa65` (kv.us_per_handshake, kv.server_bytes_per_handshake) for the cost. When to require it is not a matter of time.
 - **The HTTP client neither retries nor looks up proxies by itself.** Only the
   application knows whether a request can be repeated.
   `Error::unprocessed()` tells when one was certainly not processed.
+  Bench: COVERED - `brokkr bench http-stale --close unanswered,behind --driver blocking,tokio`, failures, failures_unprocessed and peer_requests. A replay in the client would show as failures = 0 with as many requests at the origin. See straumr#54.
 - **No NTLMv1 or LM, and no `auth-int` in Digest.** The first two are broken, the
   third is hardly used.
+  Bench: N/A
 - **SFTP version 3 over the system's `ssh`, without repeating anything.** Keys,
   agent, configuration and jump hosts come with `ssh`, and version 3 is what
   OpenSSH speaks.
+  Bench: N/A

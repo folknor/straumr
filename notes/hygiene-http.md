@@ -54,6 +54,8 @@ history, and it is why the table on `Limits` has five rows that name another row
 Enforce: a textlint for `try_with_max_field_line` outside `limits.rs` would catch a
 fifth copy. A type for "head budget" is stronger.
 
+Bench: N/A
+
 ## HTTP-010 - No place answers what the tunables of the HTTP core are
 
 *From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
@@ -87,6 +89,8 @@ can say `Config::new().get_max_header_block()` and not 64 KiB.
 Enforce: the same textlint as in `straumr-tls`, for `^(pub.*)?const (MAX|MIN)_`
 and for numeric literals in `Config::new`.
 
+Bench: N/A
+
 ## HTTP-012 - The adaptive window can be on and do nothing
 
 *From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
@@ -99,6 +103,8 @@ performance fault.
 Move: `feed(bytes, now)`, or `Config` without the switch and
 `Connection::adapt(now)`. Then the missing clock does not compile.
 
+Bench: PARTLY - `brokkr bench http-body --protocol h2`: client_window_first against client_window_last shows that the window still grows through the client's driver. Missed: a caller of the sans-IO engine that sets no time; every bench goes through a driver that does.
+
 ## HTTP-013 - The resets and connection ends of HTTP/2 have no event of their own
 
 *From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
@@ -108,6 +114,8 @@ as abuse (`is_abuse`). The core says it only in the returned error, which is rig
 for a sans-IO core as long as the drivers report it. The client maps all but one of
 them to `ErrorKind::Protocol`. If BUG-023 is resolved by moving the event to the
 engines, these belong to it.
+
+Bench: N/A
 
 ## HTTP-015 - `PeerError` puts several events under one kind
 
@@ -134,6 +142,8 @@ Move: `Limit { which: LimitKind, max: usize }`. `LimitKind` exists in `limits.rs
 names every budget, has a `Display` with the setting's name, and is used only for
 wrong settings today. The status follows from it.
 Enforce: the type.
+
+Bench: N/A
 
 ## HTTP-020 - Out of range means three things, and one engine is only promised valid limits
 
@@ -174,6 +184,8 @@ Repair: `Settings` holds both `h1::Limits` and `h2::conn::Config`, derived once.
 
 Enforce: by the types.
 
+Bench: N/A
+
 ## HTTP-022 - Two functions make a head from parts, by different rules
 
 *From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
@@ -196,6 +208,8 @@ Move: `OwnedRequestHead::build` with a reusable buffer covers `HeadBuffer`, whic
 is what sets that one apart. A response counterpart of `build` is missing and would
 be needed.
 
+Bench: PARTLY - `brokkr bench ws-handshake --side server,client --transport memory` for HeadBuffer (us_per_handshake), `brokkr bench http-compress --type png --bytes 1 --requests 2000000` for OwnedRequestHead::build (us_per_request), `brokkr bench server-reply --protocol h2` for map_request (server_cpu_us_per_request). They give the cost of a merge; that the rules differ is not seen.
+
 ## HTTP-024 - The client engine's caller parses frames again to learn what is arriving
 
 *From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
@@ -210,6 +224,8 @@ core, which alone validates the input").
 Move: `Connection::receiving() -> Option<Receiving { stream, fields: bool }>` for
 both, and `Incoming` goes, with the public need for `FrameHeader`, `flags` and
 `HEADER_LEN` there.
+
+Bench: COVERED - `brokkr bench http-body --protocol h2` and `brokkr bench http-send --protocol h2`: wall, and avg_cores of the sidecar's window phase. The second reader runs for all input of both; its share is small, so take several rounds.
 
 ## HTTP-025 - Body tokens come from a process-wide counter
 
@@ -231,6 +247,8 @@ Move: drop the branch, or add a 32-bit sweep (`when = "off"`, like the others) a
 decide it for the workspace. For exhaustion, an issuer with a settable start under
 `cfg(test)`.
 
+Bench: N/A
+
 ## HTTP-026 - Two invariants of the HTTP core rest on order
 
 *From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
@@ -247,6 +265,8 @@ rest on order:
   two only come from the builders". An `Option<Protocols>` in place of the flag and
   the two fields would make the pair one thing; `header_fields()` would then have to
   yield them.
+
+Bench: N/A
 
 ## HTTP-027 - What still grows in the HTTP/2 engine
 
@@ -266,6 +286,8 @@ cannot be forgotten. Remaining:
   window grows to 16 MiB, whatever was configured. It is documented. There is no
   setting for the ceiling (HTTP-010), so an operator with a memory budget can only turn
   it off.
+
+Bench: PARTLY - `brokkr bench http-cancel --late 40 --lag 0,200 --requests 100000`: wall, for the search of recent_resets with up to 256 records; `brokkr bench http-body --protocol h2`: client_window_last, for the growth of the window. Missed: records and `closing` with thousands of streams, late_cap that never falls, and the memory of a grown window with a slow reader.
 
 ## HTTP-028 - Wiping exists for one protocol of two, and no driver can turn it on
 
@@ -297,6 +319,8 @@ branch in the buffer, two test hooks inside production functions
 the family can call in.
 Enforce: one owner for "zero this" and a textlint on `black_box` in this crate.
 
+Bench: PARTLY - `brokkr bench http-send --protocol h1` and `brokkr bench server-reply --protocol h1`: wall and server_cpu_us_per_request with the branch and without it, probably below the noise. Missed: no bench turns wiping on, so what wiping costs needs a parameter once a driver has the setting.
+
 ## HTTP-040 - The server finds out again which method a response answers
 
 *From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
@@ -307,25 +331,7 @@ Enforce: one owner for "zero this" and a textlint on `black_box` in this crate.
   `ServerConn::would_hand_off(status)` would replace the string comparison and its
   comment on failed CONNECTs.
 
-## HTTP-041 - The connector trait has two entrances, and the simple one forgets the settings
-
-*From `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-`Connector` has `connect(target)` and `connect_until(target, resolver, limits)`.
-
-- `Tcp`, `Direct` and `Unix` each implement `connect` by cloning themselves and calling `connect_until` with
-  `None` and `&ClientLimits::default()`. That is the same adapter three times.
-- The default `connect_until` calls `connect` and names the other two arguments `_resolver` and `_limits`.
-  A wrapper around `Direct` that implements only the required method therefore drops the resolver and the
-  limits without a word. `Asked` in `tests/driver.rs` is such a wrapper.
-- The test `driver_a_timeout_is_shared_only_if_it_is_the_connectors_own` has to write
-  `unreachable!("the client brings a deadline")` for the entrance that the client never uses.
-
-Repair: one method. Move the resolver, the DNS pool and the attempt delay into `Target`, which already
-carries the address, driver, keepalive and deadline. A wrapper that passes the target on then passes
-everything on. Offer the deadline race as a free helper for connectors that do not end by themselves.
-
-Enforce: by the signature.
+Bench: COVERED - `brokkr bench server-reply --protocol h1`: server_cpu_us_per_request, as every HTTP/1.1 reply asks this. Expect a difference near the noise.
 
 ## HTTP-048 - Where name lookups and root loading run is decided by what other crates enable
 
@@ -354,6 +360,8 @@ Repair: pass the `Driver` or `Home` to `offload::run`. Remove `Default` from `Dr
 Enforce: the first two by signature. An all-features test that a Tokio client offloads into its own runtime
 holds the behaviour.
 
+Bench: PARTLY - `brokkr bench http-connect --lookup system --callers 1,64 --driver tokio,tokio-current`: p50_us, p99_us and the wall for lookups on one pool or the other. Missed: a build without the `blocking` feature (the instrument always has it), root loading, and stalled uploads that fill the pool.
+
 ## HTTP-049 - `Duration::MAX`, `None` and "no timer" are three spellings of off
 
 *From `http-client`; paths relative to `crates/straumr-http/src/`.*
@@ -371,6 +379,8 @@ Repair: one `Limit` type for times in `straumr-time` whose only "off" is a varia
 DecodedBytes`, or better the name `decoded_limit` in both places.
 
 Enforce: by the types.
+
+Bench: N/A
 
 ## HTTP-055 - The same class of failure is told with a cause at one place and without at the next
 
@@ -397,6 +407,8 @@ settled (`Hop::failure`) and where a connection ends. Then every kind has one le
 Enforce: an exhaustive `match` over `ErrorKind` in that method, and a textlint in the shape of
 `diagnostic-facade-owner` that keeps `report!(..Http..)` in the owning file.
 
+Bench: N/A
+
 ## HTTP-058 - The lock order is prose in two files, for some of the locks
 
 *From `http-client`; paths relative to `crates/straumr-http/src/`.*
@@ -412,6 +424,8 @@ thread-local, that ranks only rise. The same thread-local answers "is any of our
 asserted in `Calls::drop`, `Cause::drop` and `Guarded::drop`, where foreign code runs.
 
 Enforce: that is the enforcement. A textlint can keep a bare `Mutex<` out of `client/` and `session/`.
+
+Bench: N/A
 
 ## HTTP-068 - Nothing answers what the tunables of the server are
 
@@ -476,6 +490,8 @@ Enforcement: yes, and the precedent is `tls-limits-owner` in `brokkr.toml`, whos
 can be repeated for `src/web/**`. For the docs table, a test or script that lists the
 public `Duration` fields of the config types and requires each name on the page.
 
+Bench: N/A
+
 ## HTTP-070 - No configuration of the servers is validated
 
 *From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
@@ -527,6 +543,8 @@ Direction: `Config::validate() -> Result<(), ConfigError>` called by both `serve
 
 Enforcement: by type for the zeros, by one table-driven test for the rest.
 
+Bench: N/A
+
 ## HTTP-075 - Two channels with different contents
 
 *From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
@@ -539,6 +557,8 @@ an application that uses `with_events` never hears of `ServerPollWaitFailed`,
 bypass `EventSink` and call `report!` themselves (`blocking/listener.rs`, `web/park.rs`).
 Fix: everything goes through `EventSink::emit`. Enforce: textlint, `report!` in
 `crates/straumr-server/src` only in `events.rs` and `stub.rs`.
+
+Bench: N/A
 
 ## HTTP-077 - Significant things in the server that nobody reports
 
@@ -556,6 +576,8 @@ Fix: everything goes through `EventSink::emit`. Enforce: textlint, `report!` in
     nor a handshake says anything once that is overdue. As far as I read,
     `tls::Identity::new` does not look at the validity either. The clients see it, the server
     does not.
+
+Bench: N/A
 
 ## HTTP-079 - The server's lists of its own error types are kept by hand and disagree
 
@@ -603,6 +625,8 @@ and redacts its own cause.
 Enforcement: yes. A private trait `Ours` implemented by each payload type, or one macro
 table that both read. Today a new payload type compiles and is wrong in both.
 
+Bench: N/A
+
 ## HTTP-086 - The accept loop, admission and drain exist twice
 
 *From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
@@ -623,12 +647,16 @@ drain, cut. `reject` is the same function twice, with the two counters in
   a real rewrite, and the one that would pay most in this scope: findings HTTP-072, HTTP-073, HTTP-077, BUG-041
   and HTTP-085 each have to be fixed twice without it. Enforced by structure.
 
+Bench: PARTLY - `brokkr bench server-connect --driver blocking,tokio,tokio-multi`, also with `--mode queue --clients 256 --places 32` and with `--mode evict`: wall, latency_p99_us, evictions and spare_evictions, which one shared core must not make worse. Missed: rejected peers, more than one listener, and connections cut at the drain.
+
 ## HTTP-097 - `wake_pair` needs a loopback interface on Windows
 
 *From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
 
 `wake_pair` needs a loopback interface on Windows, and says so by failing `serve`
 with the bare error of a bind or connect. It does try IPv6. Add what it was for.
+
+Bench: N/A
 
 ## HTTP-099 - A certificate whose key is in a device cannot be rotated
 
@@ -640,6 +668,8 @@ PEM or DER: there is `From<Identity> for tls::Identity` and nothing the other wa
 A stapled OCSP response cannot be renewed either: `set_identity` drops it, and there is no
 `set_config`. For a server that runs longer than its certificate that means a restart.
 Fix: `Acceptor::set_config(&ServerConfig)`, or `set_identity(impl Into<tls::Identity>)`.
+
+Bench: N/A
 
 ## HTTP-101 - Every server test has a harness and patience of its own
 
@@ -672,6 +702,8 @@ Direction: `tests/support/` in this crate (as `straumr-ws` has one), or `Running
 Enforcement: a textlint against `const TIME: Duration` and `struct Running` in
 `crates/straumr-server/tests/*.rs`.
 
+Bench: N/A
+
 ## HTTP-102 - Running out of capacity is silent on every path
 
 *From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
@@ -685,7 +717,7 @@ to `straumr-diagnostics`:
   `Unsent::Busy` with `map_err(|_| ...)`, and `stand_in` makes the 503.
 - `sync::admitted`: reports only `NoPlace::NoThread`. `NoPlace::Full` and
   `NoPlace::TimedOut` pass without a word.
-- `collected_route`: `if parallel.is_full() { return unavailable(); }`.
+- `collected_route`: `let Some(seat) = parallel.seat() else { return unavailable(); }`.
 - `launch` in `sync.rs`: the `Err(_) => unavailable()` arm ("No worker ever ran it").
 - `h2::Conn::request`: `self.places() >= self.max_streams` resets with
   `REFUSED_STREAM`. The neighbouring `Event::Rejected` arm does report its refusals.
@@ -704,6 +736,8 @@ Enforcement: yes, by type. Make `unavailable()` take the reason and the `Whose`,
 make it the only constructor of a 503 in the crate. A textlint on
 `SERVICE_UNAVAILABLE` in `src/web/**`, with one owner file, keeps it so. Four sites
 spell it today: finding HTTP-104.
+
+Bench: PARTLY - `brokkr bench server-bodies --route collected`: refused_503 beside server_events shows refusals by a full Concurrency queue without an event for each. A new kind of event fails the run until the instrument allows it (it takes ListenerEvent::Failure alone). Missed: max_workers, collected bodies over the limit, a queue timeout and refused streams.
 
 ## HTTP-103 - "The system has no thread to give" has six policies
 
@@ -736,6 +770,8 @@ different per caller; the report should not.
 Enforcement: partly. If `reserve` reports, no caller can forget. That it stays the only
 way to a thread can be held by a textlint on `spawn_named` with its three owners.
 
+Bench: N/A
+
 ## HTTP-106 - Two mechanisms for one stop
 
 *From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
@@ -747,6 +783,8 @@ is on, since `StopToken` has no future. The comment in `wait_stop` ("A caller ca
 both kinds") exists only because of the two fields.
 
 Direction: one `StopToken` with `stopping()`, `wait(timeout)` and an async `stopped()`.
+
+Bench: PARTLY - `brokkr bench server-idle --server blocking,tokio --state sync`: threads_start, cpu_ticks and voluntary_switches of handlers in wait_stop. Missed: an async wait for the stop, which no bench has.
 
 ## HTTP-108 - The time rules of a body exist two or three times each
 
@@ -773,6 +811,8 @@ one `Quiet { end, tick }` state machine with
 Enforcement: by type, once `Config::silence` and `Config::heartbeat` are read only by the
 constructor of `Quiet`. A textlint on `\.silence\b` outside of it would do.
 
+Bench: PARTLY - `brokkr bench server-upload --driver blocking,tokio --protocol h1,h2 --size 1048576` for the pace of uploads, `brokkr bench server-reply --driver blocking,tokio --protocol h1,h2 --reply stream --size 1048576` for silence and the pace of output: wall and server_cpu_us_per_request must not rise. Missed: heartbeats, and any of the times running out.
+
 ## HTTP-109 - The held-back last block is written five times
 
 *From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
@@ -790,6 +830,8 @@ HTTP/2 sends them), which is documented and must stay.
 Direction: a body source that yields `Block { bytes, last }` with the length already
 checked, consumed by both.
 
+Bench: PARTLY - `brokkr bench server-reply --driver blocking,tokio --protocol h1,h2 --reply stream,reader,writer --size 65536` (wall, server_cpu_us_per_request) and `brokkr bench http-reply --driver blocking,tokio --reply async,async-pieces` (us_per_request) for an async source with a length. Missed: trailers, and an error after the last block.
+
 ## HTTP-110 - Two goodbyes
 
 *From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
@@ -800,6 +842,8 @@ discard up to `linger_bytes`, `UnexpectedEof` is fine, any other error is a fail
 `Phase::Linger`, and a `LingerLimit` at the end. Only `Closing` is shared. The special
 cases already sit in different places: an evicted connection is handled at the top of
 one, and after the fact by `close()` in the other.
+
+Bench: PARTLY - `brokkr bench server-connect --closer server --driver blocking,tokio --tls no,yes`: wall and latency_p99_us of connections that the server ends. Missed: unread input to discard, the linger limit, and the goodbye of an evicted connection by itself (it is only part of `--mode evict`).
 
 ## HTTP-113 - The process-wide workers cannot be configured
 
@@ -816,6 +860,8 @@ injection point, and it is private and used by one test.
 Direction: a `Threads` (and an event sink, and a stop) in one `Driver` or `Host` value
 that every `serve_connection` takes.
 
+Bench: N/A
+
 ## HTTP-116 - Refusing any `content-encoding` is a rule nobody wrote down
 
 *From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
@@ -828,6 +874,8 @@ this crate decompresses nothing. It is not in the rustdoc of `App`, `route` or `
 nor in `docs/`, and cannot be turned off.
 
 Direction: a policy per route or app, `identity` let through, and routing first.
+
+Bench: N/A
 
 ## HTTP-118 - The server's socket is lent and given back by promise
 
@@ -855,6 +903,8 @@ Enforcement: `brokkr.toml` has the precedent, `tls-engine-no-expect-set`, which 
 `expect("... set ...")` in the TLS engines for just this reason. The same rule fits
 `src/web/**` once these are gone.
 
+Bench: N/A
+
 ## HTTP-119 - The ids of two servers collide
 
 *From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
@@ -867,6 +917,8 @@ log.
 
 Direction: one process-wide counter for ids, or a server number in `Whose`. The offset
 for listeners on both servers.
+
+Bench: N/A
 
 ## HTTP-129 - A keepalive on the blocking driver does nothing until three other things are set
 
@@ -885,6 +937,8 @@ the rule of HTTP-126 shrinks to "above the ping interval plus a round trip". Onl
 terms. That is a real change of the blocking pump, and the right one. Enforced by: a test in which the only
 thing set is the keepalive.
 
+Bench: PARTLY - `brokkr bench ws-blocking-idle --ping-interval 5000 --read-timeout 0,100 --seconds 30`: keepalive_pongs is 0 without a read timeout today and has to be about 6 for each connection after a fix, with reads and vol_cs_delta (sidecar) no higher than the Pings need. Missed: the idle, message and close timeouts.
+
 ## HTTP-130 - A WebSocket opening has a time limit only where it is asked for
 
 *From `ws`; paths relative to `crates/straumr-ws/`.*
@@ -896,6 +950,8 @@ on its own page, nor does the client in `connect`. A silent peer keeps the threa
 
 Move: make the deadline a parameter of the plain functions (`Duration::MAX` or `Cutoff` for never) and drop the
 `_until` pair, so that nobody gets the unbounded one by choosing the shorter name. Enforced by: the signature.
+
+Bench: PARTLY - `brokkr bench ws-handshake --driver blocking,tokio --side server,client`: us_per_handshake, what a deadline on every opening adds. Missed: the silent peer itself, which no bench has.
 
 ## HTTP-133 - A refusal that straumr-http can read is a protocol error here
 
@@ -911,6 +967,8 @@ On the server side, `ServerHandshake::from_http` holds the retained text to `MAX
 server in front was configured to take. Move: a `max_head` in `Limits`, read by both sides, and passed to
 `UpgradeHeadScan`. Enforced by: nothing mechanical for the relation between the two crates. A family test could
 send one head of 20 KiB through both clients.
+
+Bench: N/A
 
 ## HTTP-141 - Significant WebSocket events that are silent
 
@@ -931,6 +989,8 @@ operator of one that does not. Move: `WsFailed { role, cause }` and `WsRefused {
 cause as an enum of the diagnostics crate. Both are single places: `Writer::fail` and `AcceptPolicy::check`.
 Enforced by: an exhaustive match from `WsError` and `RequestRefusal` to that enum, so that a new variant has to choose.
 
+Bench: N/A
+
 ## HTTP-145 - Three ways to give a time to `straumr-ws`, by driver
 
 *From `ws`; paths relative to `crates/straumr-ws/`.*
@@ -950,6 +1010,8 @@ Move: `Cutoff` in both drivers. `TimedSocket` in straumr-time has to take a cloc
 business and would help the HTTP server as well. Enforced by: `disallowed_methods` for `std::time::Instant::now`
 in this crate, as `clippy.toml` does for socket options, with an `expect` on the one default.
 
+Bench: N/A
+
 ## HTTP-147 - The clock and the stream are called with the WebSocket connection locked
 
 *From `ws`; paths relative to `crates/straumr-ws/`.*
@@ -964,6 +1026,8 @@ What can be structural: `clock.now()` can be read before the lock is taken, and 
 dropped behind it, as the panic path already does with `timer`. That leaves the polls, which cannot leave.
 Enforced by: a test clock that takes the other half's lock in `now` and in the drop of its sleep.
 
+Bench: PARTLY - `brokkr bench ws-messages --transport memory --driver tokio,tokio-split --keepalive off,armed`: us_per_message, what the move of clock and sleeps out of the lock costs or saves. Missed: the deadlock with a clock of the caller's, which is for a test.
+
 ## HTTP-148 - The lock order of the WebSocket driver is a comment
 
 *From `ws`; paths relative to `crates/straumr-ws/`.*
@@ -971,6 +1035,8 @@ Enforced by: a test clock that takes the other half's lock in `now` and in the d
 "Locks are taken in one order, connection then wakers" on `drive`, with `Wakers::forget` and `fire` relying on not
 holding the first. Correct as read. If `Wakers::lock` took the `MutexGuard` of the core or a token for "not in a poll", the
 order would be checked. Worth it only if this code is touched again.
+
+Bench: N/A
 
 ## HTTP-149 - After a split nobody can see the counters that floods are judged by
 
@@ -986,6 +1052,8 @@ Move: `RecvHalf::stats`, `state` and `with_stream`, and `reunite`. Enforced by: 
 in the engine for control frames and empty fragments, as the HTTP/2 engine has with `control_budget`. Today a
 peer that sends whole empty fragments is stopped by the message timeout alone, and `Duration::MAX` lifts that.
 
+Bench: PARTLY - `brokkr bench ws-messages --content ping --size 8 --driver tokio,tokio-split`: us_per_message, what a budget for control frames would add. Missed: a flood without waiting and empty fragments (--frame is 125 or more); access to the counters is API.
+
 ## HTTP-153 - An upgraded WebSocket route finds out at run time whose state it has
 
 *From `ws`; paths relative to `crates/`.*
@@ -996,6 +1064,8 @@ peer that sends whole empty fragments is stopped by the message timeout alone, a
   is erased would make the mistake impossible.
 - `WsUrl::connector_url` goes through a URL to get an `OriginHost`, and can fail after the WebSocket URL was found
   valid. A constructor of `OriginHost` in straumr-http from scheme, host and port would not.
+
+Bench: N/A
 
 ## HTTP-154 - Two moves that would settle most of the WebSocket findings
 
@@ -1009,3 +1079,5 @@ Two moves take most of the list with them.
    taken by `AcceptPolicy`, `ClientHandshake` and `Dialer` alike, answers BUG-045, BUG-046, BUG-048, HTTP-126, HTTP-128, HTTP-130 to HTTP-134 and HTTP-145.
 2. **A blocking pump that waits until the engine's next deadline.** Then both drivers have the same contract, the keepalive
    works where it is set, and a page of the blocking module text goes away. That answers HTTP-126 and HTTP-129, and HTTP-150 on the way.
+
+Bench: PARTLY - the second move: `brokkr bench ws-blocking-idle --ping-interval 5000 --read-timeout 0,100 --seconds 30` (keepalive_pongs, reads, vol_cs_delta of the sidecar) and `brokkr bench ws-messages --driver blocking` (wall, which must not rise). Missed: idle, message and close timeouts; the first move is API.

@@ -26,7 +26,7 @@ says how they measure), with calibration figures from this host noted:
 
 | Finding | Benches | First reading |
 |---|---|---|
-| PERF-001 | `tls-bulk`, `tls-handshake`, `digest`, `mlkem` | what is left needs a real Sandy Bridge; measure with `--build x86-64` elsewhere, see the entry |
+| PERF-001 | `tls-bulk`, `tls-handshake`, `digest`, `mlkem`, `signature` | what is left needs a real Sandy Bridge; measure with `--build x86-64` elsewhere, see the entry |
 
 ---
 
@@ -97,8 +97,8 @@ What is left all needs a real Sandy Bridge:
 
 Never looked at: **Keccak**, which ML-KEM and ML-DSA spend their time in. Its
 kernels need AVX2 or AVX-512, so a Sandy Bridge runs it scalar. The hunter named
-that, and nobody has decided whether a kernel for SSE or AVX is worth it. `mlkem`
-and `digest` measure it.
+that, and nobody has decided whether a kernel for SSE or AVX is worth it. `mlkem`,
+`digest` and, with an ML-DSA key, `signature` measure it.
 
 A server could also follow a client that lists ChaCha20 first, as OpenSSL's
 `SSL_OP_PRIORITIZE_CHACHA` does, which spares a phone without AES instructions.
@@ -107,3 +107,5 @@ whole order of every client. A mode for ChaCha20 alone does not exist.
 
 Sandy Bridge figures here come from masked runs on a newer host; crossover
 and throughput claims still want a run on the real machine.
+
+Bench: PARTLY - the runs named above; for Keccak `brokkr bench mlkem --op keygen,encapsulate,decapsulate`, `brokkr bench digest --algo sha3-256,shake128` and `brokkr bench signature --key mldsa65`, and for the AEAD `brokkr bench tls-bulk --suite tls13-chacha20 --build x86-64 --record-bytes 1024,16384`, wall. Missed: everything that needs a real Sandy Bridge, and Poly1305 by itself (cycles per block).
