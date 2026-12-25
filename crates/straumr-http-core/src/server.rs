@@ -66,6 +66,13 @@ pub enum ServerEvent<'a> {
     /// [`set_report_trailers(true)`](ServerConn::set_report_trailers) and a
     /// non-empty trailer section. They never change how the request was
     /// framed. `Debug` shows the names of its fields and no values.
+    ///
+    /// Fields that trailers may not hold are dropped, so there is no event
+    /// for a section without others
+    /// ([`is_trailer_forbidden`](crate::fields::is_trailer_forbidden)).
+    /// Keep the rest apart from the head: only the definition of a field can
+    /// allow it to be merged. To forward them, also leave out those that
+    /// [`RequestHead::hop_by_hop`] names.
     Trailers(Headers<'a>),
     /// The request is complete. Send the response if it has not been sent.
     RequestEnd,

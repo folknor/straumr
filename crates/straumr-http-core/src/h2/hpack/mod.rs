@@ -193,6 +193,17 @@ struct Stored {
     sensitive: bool,
 }
 
+impl Stored {
+    fn field<'a>(&self, bytes: &'a [u8]) -> HeaderField<'a> {
+        let value = self.at + self.name;
+        HeaderField {
+            name: bytes.get(self.at..value).unwrap_or_default(),
+            value: bytes.get(value..value + self.value).unwrap_or_default(),
+            sensitive: self.sensitive,
+        }
+    }
+}
+
 /// A decoded field section, with a budget on its size.
 ///
 /// The size is RFC 9113's: each field's name and value plus 32 bytes. A
@@ -299,20 +310,14 @@ impl HeaderList {
     /// [`HeaderField::sensitive`] per occurrence. Even two fields with the
     /// same name and value can have different never-indexed marks.
     pub fn iter(&self) -> impl ExactSizeIterator<Item = HeaderField<'_>> + '_ {
-        self.fields.iter().map(|s| self.field(s))
+        self.fields.iter().map(|s| s.field(&self.bytes))
     }
 
-    fn field(&self, s: &Stored) -> HeaderField<'_> {
-        let name = self.bytes.get(s.at..s.at + s.name).unwrap_or_default();
-        let value = self
-            .bytes
-            .get(s.at + s.name..s.at + s.name + s.value)
-            .unwrap_or_default();
-        HeaderField {
-            name,
-            value,
-            sensitive: s.sensitive,
-        }
+    /// Removes the fields whose name `keep` refuses. The size stays that of
+    /// what was decoded.
+    pub(crate) fn retain(&mut self, keep: impl Fn(&[u8]) -> bool) {
+        let bytes = &self.bytes;
+        self.fields.retain(|s| keep(s.field(bytes).name));
     }
 
     /// The value of the first field named `name` (compared exactly; HTTP/2

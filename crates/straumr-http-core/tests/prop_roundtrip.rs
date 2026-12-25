@@ -530,47 +530,9 @@ proptest! {
     }
 }
 
-/// Names RFC 9110 section 6.5.1 keeps out of trailers (and the crate
-/// refuses).
-const TRAILER_FORBIDDEN: &[&str] = &[
-    "content-length",
-    "transfer-encoding",
-    "host",
-    "connection",
-    "keep-alive",
-    "te",
-    "trailer",
-    "upgrade",
-    "proxy-connection",
-    "expect",
-    "max-forwards",
-    "range",
-    "if-match",
-    "if-none-match",
-    "if-modified-since",
-    "if-unmodified-since",
-    "if-range",
-    "authorization",
-    "proxy-authorization",
-    "www-authenticate",
-    "proxy-authenticate",
-    "cookie",
-    "set-cookie",
-    "content-type",
-    "content-encoding",
-    "content-range",
-    "cache-control",
-    "expires",
-    "date",
-    "location",
-    "retry-after",
-    "vary",
-    "age",
-];
-
 fn trailer_name() -> impl Strategy<Value = String> {
     token().prop_filter("not allowed in trailers", |n| {
-        !TRAILER_FORBIDDEN.iter().any(|r| r.eq_ignore_ascii_case(n))
+        !common::reference::is_dropped_trailer(n.as_bytes())
     })
 }
 

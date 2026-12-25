@@ -26,6 +26,7 @@ use super::error::Malformed;
 use crate::h2::hpack::{HeaderField, HeaderList};
 
 pub(crate) use crate::fields::is_h2_connection_specific as is_connection_specific;
+use crate::fields::is_trailer_forbidden;
 
 /// The request's scheme.
 #[non_exhaustive]
@@ -107,23 +108,32 @@ pub(super) fn check_response_field(field: &HeaderField<'_>) -> Result<(), Malfor
     Ok(())
 }
 
+/// Checks a trailer to send.
 pub(super) fn check_trailer(field: &HeaderField<'_>) -> Result<(), Malformed> {
     check_regular(field)?;
-    let name = core::str::from_utf8(field.name).map_err(|_| Malformed::FieldName)?;
-    if crate::fields::is_trailer_forbidden(name) {
+    if is_trailer_forbidden(field.name) {
         return Err(Malformed::ForbiddenTrailer);
     }
     Ok(())
 }
 
-/// Checks trailers: regular fields only.
-pub(crate) fn check_trailers(list: &HeaderList) -> Result<(), Malformed> {
+/// Checks received trailers, and drops the fields that only their sender had
+/// to keep out (RFC 9110 section 6.5.1), once the whole section has passed.
+/// `check` is what a regular field of the message has to pass: the fields
+/// RFC 9113 section 8.2.2 forbids make a message malformed in its trailers
+/// as well. Its exception for `te: trailers` in a request is applied to the
+/// request's trailers too, where the field is then dropped.
+pub(super) fn receive_trailers(
+    list: &mut HeaderList,
+    check: impl Fn(&HeaderField<'_>) -> Result<(), Malformed>,
+) -> Result<(), Malformed> {
     for f in list.iter() {
         if f.name.first() == Some(&b':') {
             return Err(Malformed::PseudoInTrailers);
         }
-        check_trailer(&f)?;
+        check(&f)?;
     }
+    list.retain(|name| !is_trailer_forbidden(name));
     Ok(())
 }
 
@@ -778,7 +788,10 @@ mod tests {
                 assert_eq!(check_value(value).err(), want, "{value:?}");
                 assert_eq!(check_regular(&field).err(), want);
                 assert_eq!(check_response_field(&field).err(), want);
-                assert_eq!(check_trailers(&list(&[(b"a", value)])).err(), want);
+                for check in [check_regular, check_response_field] {
+                    let mut trailers = list(&[(b"a", value)]);
+                    assert_eq!(receive_trailers(&mut trailers, check).err(), want);
+                }
                 let response = list(&[OK, (b"a", value)]);
                 assert_eq!(check_response(&response, Kind::Get).err(), want);
                 let mut request = BASE.to_vec();
@@ -807,14 +820,73 @@ mod tests {
 
     #[test]
     fn test_trailers() {
-        assert!(check_trailers(&list(&[(b"x-sum", b"1")])).is_ok());
+        type Check = fn(&HeaderField<'_>) -> Result<(), Malformed>;
+        const REQUEST: Check = check_regular;
+        const RESPONSE: Check = check_response_field;
+        // Behind a field that would be dropped, a fault still counts.
+        let faults: &[(&[u8], &[u8], Malformed)] = &[
+            (b":path", b"/", Malformed::PseudoInTrailers),
+            (b":status", b"200", Malformed::PseudoInTrailers),
+            (b"X", b"1", Malformed::FieldName),
+            (b"Date", b"1", Malformed::FieldName),
+            (b"date", b" 1", Malformed::FieldValue),
+            (b"cookie", b"a\r\nb: c", Malformed::FieldValue),
+            (b"connection", b"close", Malformed::ConnectionSpecific),
+            (b"keep-alive", b"1", Malformed::ConnectionSpecific),
+            (b"proxy-connection", b"a", Malformed::ConnectionSpecific),
+            (b"transfer-encoding", b"a", Malformed::ConnectionSpecific),
+            (b"upgrade", b"a", Malformed::ConnectionSpecific),
+            (b"te", b"gzip", Malformed::Te),
+        ];
+        for check in [REQUEST, RESPONSE] {
+            for &(name, value, fault) in faults {
+                let mut l = list(&[(b"date", b"now"), (b"x-sum", b"1"), (name, value)]);
+                assert_eq!(receive_trailers(&mut l, check), Err(fault), "{name:?}");
+            }
+        }
+        let te: &[(&[u8], &[u8])] = &[(b"te", b"trailers")];
+        assert_eq!(receive_trailers(&mut list(te), REQUEST), Ok(()));
         assert_eq!(
-            check_trailers(&list(&[(b":path", b"/")])),
-            Err(Malformed::PseudoInTrailers)
+            receive_trailers(&mut list(te), RESPONSE),
+            Err(Malformed::Te)
         );
-        assert_eq!(
-            check_trailers(&list(&[(b"X", b"1")])),
-            Err(Malformed::FieldName)
-        );
+    }
+
+    /// What is left keeps its order, its values and its marks, and the size
+    /// is that of what came.
+    #[test]
+    fn trailers_lose_what_only_the_sender_had_to_keep_out() {
+        let sent = [
+            HeaderField::new(b"content-length", b"50"),
+            HeaderField::new(b"x-sum", b"1"),
+            HeaderField::new(b"host", b"evil"),
+            HeaderField::sensitive(b"authorization", b"Basic eA=="),
+            HeaderField::sensitive(b"x-sum", b"1"),
+            HeaderField::new(b"trailer", b"x-sum"),
+            HeaderField::new(b"accept-ranges", b"bytes"),
+            HeaderField::new(b"set-cookie", b"a=1"),
+        ];
+        let mut block = vec![];
+        Encoder::new(0).encode(sent, &mut block);
+        let mut l = HeaderList::new(64 * 1024);
+        Decoder::new(4096).decode(&block, &mut l).unwrap();
+        let size = l.size();
+        assert_eq!(size, sent.iter().map(HeaderField::size).sum::<usize>());
+        for check in [check_regular, check_response_field] {
+            let mut l = l.clone();
+            assert_eq!(receive_trailers(&mut l, check), Ok(()));
+            assert_eq!(
+                l.iter().collect::<Vec<_>>(),
+                [
+                    HeaderField::new(b"x-sum", b"1"),
+                    HeaderField::sensitive(b"x-sum", b"1"),
+                    HeaderField::new(b"accept-ranges", b"bytes"),
+                ]
+            );
+            assert_eq!(l.get("authorization"), None);
+            assert_eq!((l.size(), l.is_oversized()), (size, false));
+            // Every one of them may be sent.
+            assert!(l.iter().all(|f| check_trailer(&f).is_ok()));
+        }
     }
 }

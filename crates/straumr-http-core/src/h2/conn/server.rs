@@ -118,7 +118,7 @@ impl Connection<Server> {
     fn request_block(&mut self, stream: StreamId, end_stream: bool) -> Handled {
         let id = stream.value();
         if let Some(s) = self.streams.get(&id) {
-            if let Some(error) = self.trailers_error(s, end_stream) {
+            if let Err(error) = Self::receive_trailers(s, &mut self.list, end_stream) {
                 return self.reset_for_peer(stream, error, end_stream);
             }
             self.end_peer(stream);
@@ -223,23 +223,26 @@ impl Connection<Server> {
         PriorityParams::parse(&joined)
     }
 
-    /// What is wrong with a section on an open stream, if it is not its trailers.
-    fn trailers_error(&self, s: &Stream<ServerStream>, end_stream: bool) -> Option<StreamError> {
+    /// Takes a section on an open stream as its trailers, or says what is
+    /// wrong with that.
+    fn receive_trailers(
+        s: &Stream<ServerStream>,
+        list: &mut HeaderList,
+        end_stream: bool,
+    ) -> Result<(), StreamError> {
         if s.peer_ended {
-            return Some(StreamError::StreamClosed);
+            return Err(StreamError::StreamClosed);
         }
-        let problem = if !end_stream {
-            Some(Rejection::Malformed(Malformed::TrailersWithoutEnd))
-        } else if self.list.is_oversized() {
-            Some(Rejection::HeadersTooLarge)
+        let taken = if !end_stream {
+            Err(Rejection::Malformed(Malformed::TrailersWithoutEnd))
+        } else if list.is_oversized() {
+            Err(Rejection::HeadersTooLarge)
         } else if s.data_length(true).is_some_and(|cl| cl != s.received) {
-            Some(Rejection::Malformed(Malformed::ContentLength))
+            Err(Rejection::Malformed(Malformed::ContentLength))
         } else {
-            fields::check_trailers(&self.list)
-                .err()
-                .map(Rejection::Malformed)
+            fields::receive_trailers(list, fields::check_regular).map_err(Rejection::Malformed)
         };
-        problem.map(StreamError::Fields)
+        taken.map_err(StreamError::Fields)
     }
 
     fn send_head(

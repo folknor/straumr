@@ -5,14 +5,15 @@
 //!
 //! Incoming trailers are validated with the header rules and their own
 //! budgets, never merged into the head and never used for framing; they are
-//! reported only when asked for. Outgoing trailers are refused when RFC 9110
+//! reported only when asked for, without the fields that RFC 9110 section
+//! 6.5.1 keeps out of trailers. Outgoing trailers are refused when RFC 9110
 //! section 6.5.1 keeps the field out of trailers, or when the body is not
 //! chunked, and dropped (after validation) when the peer forced a body that
 //! cannot carry them.
 
 mod common;
 
-use common::{Ev, Opts, drive_server_opts, split};
+use common::{Ev, Opts, drive_server_opts, reference::TRAILER_FORBIDDEN as FORBIDDEN, split};
 use straumr_http_core::{
     BodyFraming, BodyPlan, ClientConn, ClientEvent, Limits, PeerError, Request, Response,
     ServerConn, ServerEvent, UsageError,
@@ -23,43 +24,6 @@ const REPORT: Opts = Opts {
     report_informational: false,
     unfold: false,
 };
-
-/// Every name `fields.rs` keeps out of outgoing trailers.
-const FORBIDDEN: &[&str] = &[
-    "content-length",
-    "transfer-encoding",
-    "host",
-    "connection",
-    "keep-alive",
-    "te",
-    "trailer",
-    "upgrade",
-    "proxy-connection",
-    "expect",
-    "max-forwards",
-    "range",
-    "if-match",
-    "if-none-match",
-    "if-modified-since",
-    "if-unmodified-since",
-    "if-range",
-    "authorization",
-    "proxy-authorization",
-    "www-authenticate",
-    "proxy-authenticate",
-    "cookie",
-    "set-cookie",
-    "content-type",
-    "content-encoding",
-    "content-range",
-    "cache-control",
-    "expires",
-    "date",
-    "location",
-    "retry-after",
-    "vary",
-    "age",
-];
 
 fn chunked_request(trailers: &[u8]) -> Vec<u8> {
     let mut v =
@@ -114,7 +78,7 @@ fn test_server_trailers_empty_section_with_report_on_gives_no_event() {
     assert!(events.contains(&Ev::End));
 }
 
-/// T-13 / E-109: a framing field in a trailer is reported but frames
+/// T-13 / E-109: a framing field in a trailer is dropped and frames
 /// nothing: the pipelined request after it is parsed normally.
 #[test]
 fn test_server_trailers_framing_fields_do_not_reframe_the_next_request() {
@@ -567,11 +531,46 @@ fn test_transfer_encoding_quoted_parameter_still_refused() {
     assert!(common::server_error(input).is_some());
 }
 
-/// RFC 9110 section 6.5.1: `content-length`, `transfer-encoding`, and
-/// `host` in a trailer section are dropped from the trailer event, on the
-/// server and the client, so nothing downstream merges or relays them
-/// (0.10). Other fields are reported; a section of only those fields gives
-/// no event.
+/// RFC 9110 section 6.5.1: every field that may not be sent in trailers is
+/// dropped from the trailer event, on the server and the client, so nothing
+/// downstream merges or relays it. Other fields are reported; a section
+/// without them gives no event.
+#[test]
+fn test_trailers_drop_each_forbidden_field() {
+    for name in FORBIDDEN {
+        for name in [name.to_string(), name.to_ascii_uppercase()] {
+            for (kept, line) in [(true, "X-Sum: 1\r\n"), (false, "")] {
+                let section = format!("{name}: v\r\n{line}{name}: w\r\n");
+                let trailers = kept.then(|| Ev::Trailers(vec![("X-Sum".into(), b"1".to_vec())]));
+                let mut expected = vec![Ev::Body(b"Wiki".to_vec())];
+                expected.extend(trailers);
+                expected.push(Ev::End);
+
+                let input = chunked_request(section.as_bytes());
+                let events = drive_server_opts(&[&input], Limits::new(), REPORT);
+                assert_eq!(events[1..=expected.len()], expected, "{section}");
+
+                let input = format!(
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n0\r\n{section}\r\n"
+                );
+                let get = Request::get("/").header("host", "a");
+                let events =
+                    common::drive_client_opts(&get, &[input.as_bytes()], Limits::new(), REPORT);
+                assert_eq!(events[1..=expected.len()], expected, "{section}");
+            }
+        }
+    }
+}
+
+/// Dropping a field does not excuse it from the rules every field has.
+#[test]
+fn test_dropped_trailers_are_validated() {
+    let input = chunked_request(b"Authorization: a\x00b\r\n");
+    let events = whole_and_bytewise(&input, Limits::new(), REPORT);
+    assert_eq!(events.last(), Some(&Ev::Err(PeerError::InvalidHeaderValue)));
+}
+
+/// Dropped fields leave the others as they were, at any split.
 #[test]
 fn test_trailers_drop_framing_and_routing_fields() {
     let input = chunked_request(

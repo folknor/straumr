@@ -32,7 +32,7 @@ impl ReservedHeader {
             {
                 Some(Self::Framing)
             }
-            _ if is_standard_hop_by_hop(name) => Some(Self::HopByHop),
+            _ if is_standard_hop_by_hop(name.as_bytes()) => Some(Self::HopByHop),
             _ => None,
         }
     }
@@ -118,15 +118,19 @@ pub(crate) const HOP_BY_HOP: &[&str] = &[
 ];
 
 /// Whether a field applies to one hop, independent of any Connection options.
-pub fn is_standard_hop_by_hop(name: &str) -> bool {
-    HOP_BY_HOP
+pub fn is_standard_hop_by_hop(name: &[u8]) -> bool {
+    is_one_of(HOP_BY_HOP, name)
+}
+
+fn is_one_of(names: &[&str], name: &[u8]) -> bool {
+    names
         .iter()
-        .any(|field| field.eq_ignore_ascii_case(name))
+        .any(|field| field.as_bytes().eq_ignore_ascii_case(name))
 }
 
 /// HTTP/1.1 fields managed by connection framing and forwarding.
-pub fn is_h1_managed_field(name: &str) -> bool {
-    name.eq_ignore_ascii_case("content-length") || is_standard_hop_by_hop(name)
+pub fn is_h1_managed_field(name: &[u8]) -> bool {
+    name.eq_ignore_ascii_case(b"content-length") || is_standard_hop_by_hop(name)
 }
 
 /// Connection-specific fields forbidden by RFC 9113 section 8.2.2.
@@ -137,10 +141,13 @@ pub fn is_h2_connection_specific(name: &[u8]) -> bool {
     })
 }
 
-/// Fields RFC 9110 section 6.5.1 keeps out of trailers: those that frame
-/// the message, route or authenticate it, modify the request, control the
-/// response, or describe the content. A recipient may process a trailer
-/// after the body, too late for any of them. Reviewed once per version.
+/// The standard fields in the categories RFC 9110 section 6.5.1 keeps out
+/// of trailers: those that frame the message, route or authenticate it,
+/// modify the request, control the response, or describe the content. A
+/// recipient may process a trailer after the body, too late for any of them.
+/// A field whose definition allows it in trailers, such as `accept-ranges`,
+/// `etag` or `authentication-info`, does not belong here. Reviewed once per
+/// version.
 const TRAILER_FORBIDDEN: &[&str] = &[
     "host",
     "expect",
@@ -169,12 +176,16 @@ const TRAILER_FORBIDDEN: &[&str] = &[
     "age",
 ];
 
-/// HTTP/1.1 fields forbidden in trailers.
-pub fn is_trailer_forbidden(name: &str) -> bool {
-    is_h1_managed_field(name)
-        || TRAILER_FORBIDDEN
-            .iter()
-            .any(|field| field.eq_ignore_ascii_case(name))
+/// Whether trailers may not hold a field named `name`, in either version of
+/// HTTP. It is an error to send one, and the trailers that a connection
+/// reports never have one. RFC 9110 section 6.5.1 forbids only the sender, so
+/// a received one is dropped and the message stays good, unless it is one
+/// that makes any HTTP/2 message malformed (RFC 9113 section 8.2.2).
+///
+/// Other fields are not safe to merge into a head for that: only the
+/// definition of a field can allow it.
+pub fn is_trailer_forbidden(name: &[u8]) -> bool {
+    is_h1_managed_field(name) || is_one_of(TRAILER_FORBIDDEN, name)
 }
 
 /// Checks the protocol of a `101`: a token or a `name/version` product
@@ -201,7 +212,7 @@ pub(crate) fn check_advertised_protocols(protocols: &[u8]) -> Result<(), UsageEr
 /// Checks one outgoing response field with the rules of
 /// [`crate::Response::header`]; returns whether it is the `date` field.
 pub(crate) fn check_response_field(name: &str, value: &[u8]) -> Result<bool, UsageError> {
-    check_field(name, value, is_h1_managed_field(name))?;
+    check_field(name, value, is_h1_managed_field(name.as_bytes()))?;
     Ok(name.eq_ignore_ascii_case("date"))
 }
 
@@ -210,7 +221,7 @@ pub(crate) fn check_response_field(name: &str, value: &[u8]) -> Result<bool, Usa
 /// call fails the same way whatever framing the peer forced.
 pub(crate) fn check_trailers(trailers: &[(&str, &[u8])]) -> Result<(), UsageError> {
     for &(name, value) in trailers {
-        if is_trailer_forbidden(name) {
+        if is_trailer_forbidden(name.as_bytes()) {
             return Err(UsageError::TrailerNotAllowed);
         }
         validate_field(name, value)?;
@@ -264,7 +275,7 @@ pub(crate) fn check_request_field(
     if host && (has_host || !crate::grammar::is_host_value(value)) {
         return Err(UsageError::InvalidHost);
     }
-    check_field(name, value, is_h1_managed_field(name))?;
+    check_field(name, value, is_h1_managed_field(name.as_bytes()))?;
     Ok(host)
 }
 

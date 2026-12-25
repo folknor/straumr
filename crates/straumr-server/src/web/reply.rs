@@ -327,8 +327,9 @@ pub(super) struct Trouble {
 }
 pub(super) type Pending = Pin<Box<dyn Future<Output = io::Result<Trailers>> + Send>>;
 /// The fields of [`Reply::trailers`]. As on a [`Response`], the first field that
-/// may not be sent is reported when they are, and breaks the reply off. No
-/// field may be one that says how to read or route the message, or who may:
+/// may not be sent is reported when they are, and breaks the reply off. A field
+/// that a recipient needs before the body, such as `content-type`, `set-cookie`
+/// or `date`, is a
 /// [`UsageError::TrailerNotAllowed`](crate::UsageError::TrailerNotAllowed).
 #[derive(Clone, Default)]
 pub struct Trailers {
@@ -342,7 +343,7 @@ impl Trailers {
     #[must_use]
     pub fn field(mut self, name: &str, value: impl AsRef<[u8]>) -> Self {
         let value = value.as_ref();
-        let checked = if is_trailer_forbidden(name) {
+        let checked = if is_trailer_forbidden(name.as_bytes()) {
             Err(crate::UsageError::TrailerNotAllowed)
         } else {
             validate_field(name, value)

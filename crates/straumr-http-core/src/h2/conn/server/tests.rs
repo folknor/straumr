@@ -628,6 +628,87 @@ fn test_trailers() {
     }));
 }
 
+/// Fields that only the sender had to keep out of trailers are dropped, and
+/// the request is complete even if nothing is left. A trailing
+/// `content-length` says nothing about the body, whose length the head gave.
+#[test]
+fn trailers_that_may_not_be_sent_are_dropped() {
+    let (mut conn, mut reader) = open(Config::new().auto_release(true));
+    let mut c = Client::bare();
+    let dropped: &[(&[u8], &[u8])] = &[
+        (b"date", b"now"),
+        (b"vary", b"accept"),
+        (b"host", b"evil"),
+        (b"content-length", b"4"),
+        (b"te", b"trailers"),
+        (b"authorization", b"Basic eA=="),
+    ];
+    for (stream, extra, left) in [(1, None, 0), (3, Some((&b"x-sum"[..], &b"1"[..])), 1)] {
+        let fields: Vec<_> = dropped.iter().copied().chain(extra).collect();
+        c.post(stream, &[(b"content-length", b"5")])
+            .data(stream, b"hello", false)
+            .headers(stream, &fields, true);
+        let evs = run(&mut conn, &c.take());
+        assert!(
+            matches!(
+                evs[..],
+                [Ev::Request { .. }, Ev::Data { end: false, .. }, Ev::Trailers { stream: s, fields }]
+                    if s == stream && fields == left
+            ),
+            "{evs:?}"
+        );
+    }
+    // The dropped fields are in the table of the decoder all the same.
+    assert_eq!(c.block(&[(b"vary", b"accept")]).len(), 1, "an index");
+    c.post(5, &[(b"vary", b"accept")]);
+    let wire = c.take();
+    assert_eq!(conn.feed(&wire), wire.len());
+    let Ok(Some(Event::Request { head, .. })) = conn.poll() else {
+        panic!("no request");
+    };
+    assert_eq!(head.view().header_str("vary"), Some("accept"));
+    assert!(
+        !reader
+            .read(&mut conn)
+            .iter()
+            .any(|out| matches!(out, Out::Rst { .. }))
+    );
+
+    // One byte short of what the head said.
+    c.post(7, &[(b"content-length", b"5")])
+        .data(7, b"hell", false)
+        .headers(7, dropped, true);
+    let evs = run(&mut conn, &c.take());
+    assert_eq!(
+        evs.last(),
+        Some(&Ev::Reset {
+            stream: 7,
+            cause: ResetCause::Local(StreamError::Fields(Rejection::Malformed(
+                Malformed::ContentLength
+            ))),
+            unprocessed: false
+        })
+    );
+    // What no message may have is refused behind them.
+    for (stream, name, value, fault) in [
+        (9, &b"te"[..], &b"gzip"[..], Malformed::Te),
+        (11, b"connection", b"x", Malformed::ConnectionSpecific),
+        (13, b":path", b"/", Malformed::PseudoInTrailers),
+    ] {
+        c.post(stream, &[])
+            .headers(stream, &[(b"date", b"now"), (name, value)], true);
+        let evs = run(&mut conn, &c.take());
+        assert_eq!(
+            evs.last(),
+            Some(&Ev::Reset {
+                stream,
+                cause: ResetCause::Local(StreamError::Fields(Rejection::Malformed(fault))),
+                unprocessed: false
+            })
+        );
+    }
+}
+
 #[test]
 fn test_malformed_request_is_reset_without_reaching_the_application() {
     let (mut conn, mut reader) = open(Config::new());

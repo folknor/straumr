@@ -310,6 +310,7 @@ const FIELD_LINES: &[&[u8]] = &[
     b"Transfer-Encoding: chunked\r\n",
     b"Host: b\r\n",
     b"Connection: close, x-a\r\n",
+    b"COOKIE: a=1\r\n",
 ];
 
 /// Lines that break a rule, each in every place a field line can be.

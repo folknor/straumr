@@ -43,12 +43,12 @@ pub enum ChunkStep {
     /// both, and the next call reports [`ChunkStep::Done`]. Only reported for
     /// a section that has at least one field.
     ///
-    /// The bytes are validated, not filtered: a section may name
-    /// `content-length`, `transfer-encoding`, or `host`, which the
-    /// connections drop from their trailer events (RFC 9110 section 6.5.1).
+    /// The bytes are validated, not filtered: a section may hold the fields
+    /// that the connections drop from their trailer events, such as
+    /// `content-length` or `authorization`
+    /// ([`is_trailer_forbidden`](crate::fields::is_trailer_forbidden)).
     /// A proxy must not relay these bytes as they are; re-emit the fields it
-    /// keeps with `end_body_with_trailers`, which refuses the names a
-    /// trailer may not carry.
+    /// keeps with `end_body_with_trailers`, which refuses those names.
     Trailers {
         /// Framing bytes before the section.
         skip: usize,

@@ -309,7 +309,9 @@ pub enum Malformed {
     Authority,
     /// Pseudo-headers in trailers.
     PseudoInTrailers,
-    /// A field with framing, routing or other semantics forbidden in trailers.
+    /// A field to send that trailers may not hold
+    /// ([`is_trailer_forbidden`](crate::fields::is_trailer_forbidden)).
+    /// Received trailers are never refused for this.
     ForbiddenTrailer,
     /// A second field section without `END_STREAM`.
     TrailersWithoutEnd,

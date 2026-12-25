@@ -63,7 +63,8 @@ impl Connection<Client> {
             if s.data_length(false).is_some_and(|cl| cl != s.received) {
                 return reject(self, Rejection::Malformed(Malformed::ContentLength));
             }
-            if let Err(m) = fields::check_trailers(&self.list) {
+            let check = fields::check_response_field;
+            if let Err(m) = fields::receive_trailers(&mut self.list, check) {
                 return reject(self, Rejection::Malformed(m));
             }
             self.end_peer(stream);

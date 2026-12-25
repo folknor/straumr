@@ -584,6 +584,11 @@ pub enum Event<'a> {
         end_stream: bool,
     },
     /// Request or response trailers. The body is complete.
+    ///
+    /// Fields that trailers may not hold are dropped
+    /// ([`is_trailer_forbidden`](crate::fields::is_trailer_forbidden)), and
+    /// the event comes even if there are no others. Keep the rest apart from
+    /// the head: only the definition of a field can allow it to be merged.
     Trailers {
         /// The stream.
         stream: StreamId,

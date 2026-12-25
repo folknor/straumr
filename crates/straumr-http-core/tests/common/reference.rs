@@ -392,12 +392,49 @@ pub fn name_values(input: &[u8], fields: &[FieldRanges]) -> Vec<NameValue> {
         .collect()
 }
 
-/// Whether a connection hides a trailer with this name (RFC 9110 section
-/// 6.5.1: framing and routing).
+/// Every name kept out of trailers (RFC 9110 section 6.5.1): it cannot be sent
+/// there, and a connection does not report it.
+pub const TRAILER_FORBIDDEN: &[&str] = &[
+    "content-length",
+    "transfer-encoding",
+    "host",
+    "connection",
+    "keep-alive",
+    "te",
+    "trailer",
+    "upgrade",
+    "proxy-connection",
+    "expect",
+    "max-forwards",
+    "range",
+    "if-match",
+    "if-none-match",
+    "if-modified-since",
+    "if-unmodified-since",
+    "if-range",
+    "authorization",
+    "proxy-authorization",
+    "www-authenticate",
+    "proxy-authenticate",
+    "cookie",
+    "set-cookie",
+    "content-type",
+    "content-encoding",
+    "content-range",
+    "cache-control",
+    "expires",
+    "date",
+    "location",
+    "retry-after",
+    "vary",
+    "age",
+];
+
+/// Whether a connection hides a trailer with this name.
 pub fn is_dropped_trailer(name: &[u8]) -> bool {
-    [&b"content-length"[..], b"transfer-encoding", b"host"]
+    TRAILER_FORBIDDEN
         .iter()
-        .any(|n| name.eq_ignore_ascii_case(n))
+        .any(|n| name.eq_ignore_ascii_case(n.as_bytes()))
 }
 
 fn ws_len(s: &[u8]) -> usize {

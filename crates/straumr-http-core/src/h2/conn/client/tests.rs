@@ -921,6 +921,41 @@ fn test_malformed_responses_are_reset() {
     }
 }
 
+/// A complete response is not lost to a field that its server should have
+/// kept out of the trailers. `te` is for requests alone, there as in a head.
+#[test]
+fn response_trailers_lose_only_what_may_not_be_sent() {
+    let mut c = client_with_stream("GET");
+    let mut enc = Encoder::new(4096);
+    let open = |c: &mut ClientConn, enc: &mut Encoder| {
+        let got = headers(c, enc, 1, &[(b":status", b"200")], false);
+        assert!(matches!(got[..], [C::Response { end: false, .. }]));
+    };
+    open(&mut c, &mut enc);
+    let sent: &[(&[u8], &[u8])] = &[
+        (b"date", b"now"),
+        (b"vary", b"accept"),
+        (b"set-cookie", b"a=1"),
+        (b"content-length", b"9"),
+        (b"x-sum", b"1"),
+    ];
+    assert_eq!(
+        headers(&mut c, &mut enc, 1, sent, true),
+        [C::Trailers {
+            stream: 1,
+            fields: 1
+        }]
+    );
+    assert_eq!(c.open_streams(), 0);
+
+    let mut c = client_with_stream("GET");
+    let mut enc = Encoder::new(4096);
+    open(&mut c, &mut enc);
+    let sent: &[(&[u8], &[u8])] = &[(b"date", b"now"), (b"te", b"trailers")];
+    let got = headers(&mut c, &mut enc, 1, sent, true);
+    assert_eq!(got, rejected(Malformed::Te));
+}
+
 #[test]
 fn test_response_body_rules() {
     let data = |c: &mut ClientConn, d: &[u8], end: bool| {

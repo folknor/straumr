@@ -105,7 +105,7 @@ impl<'a> HopByHop<'a> {
     /// compare ASCII case-insensitively.
     #[must_use]
     pub fn contains(&self, name: &str) -> bool {
-        is_standard_hop_by_hop(name)
+        is_standard_hop_by_hop(name.as_bytes())
             || self
                 .listed
                 .binary_search_by(|o| cmp_ignore_case(o, name.as_bytes()))

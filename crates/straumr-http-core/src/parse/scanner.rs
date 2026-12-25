@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 
 use crate::{
     Limits, PeerError,
+    fields::is_trailer_forbidden,
     grammar::{field_text_run, field_value_error, is_ows, is_tchar},
     memchr::find_byte,
 };
@@ -137,18 +138,11 @@ pub struct FieldSpan {
 /// The connections' own name for a field record.
 pub(crate) type Field = FieldSpan;
 
-/// Removes the fields a trailer section may not carry and a recipient
-/// could act on if it merged them into the head: framing
-/// (`content-length`, `transfer-encoding`) and routing (`host`), RFC 9110
-/// section 6.5.1. They never frame the message here; dropping them keeps a
-/// proxy or an application from relaying or merging them.
+/// Removes the fields a trailer section may not hold. None of them has an
+/// effect here. An application or a proxy that got them could act on them
+/// after the decision they are for.
 pub(crate) fn drop_forbidden_trailers(head: &[u8], fields: &mut Vec<Field>) {
-    fields.retain(|f| {
-        let name = f.name.get(head);
-        !(name.eq_ignore_ascii_case(b"content-length")
-            || name.eq_ignore_ascii_case(b"transfer-encoding")
-            || name.eq_ignore_ascii_case(b"host"))
-    });
+    fields.retain(|f| !is_trailer_forbidden(f.name.get(head)));
 }
 
 /// Where scanned field records go: the connection's reusable vector, a

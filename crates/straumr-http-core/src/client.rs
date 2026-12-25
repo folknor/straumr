@@ -119,6 +119,13 @@ pub enum ClientEvent<'a> {
     /// [`ResponseEnd`](ClientEvent::ResponseEnd): only with
     /// [`set_report_trailers(true)`](ClientConn::set_report_trailers) and a
     /// non-empty trailer section.
+    ///
+    /// Fields that trailers may not hold are dropped, so there is no event
+    /// for a section without others
+    /// ([`is_trailer_forbidden`](crate::fields::is_trailer_forbidden)).
+    /// Keep the rest apart from the head: only the definition of a field can
+    /// allow it to be merged. To forward them, also leave out those that
+    /// [`ResponseHead::hop_by_hop`] names.
     Trailers(Headers<'a>),
     /// The response is complete.
     ResponseEnd,
