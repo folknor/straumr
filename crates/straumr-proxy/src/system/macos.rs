@@ -1,53 +1,79 @@
-//! macOS System Configuration, as `scutil --proxy` prints it.
+//! The proxy settings of macOS System Configuration, whose dictionary
+//! `cfnetwork` copies and turns into plain values.
 use super::{Origin, PacSource, SystemSettings};
 use crate::target::RouteSlot;
 use crate::{Bypass, Dialect, proxy::Vocabulary};
 use std::collections::BTreeMap;
 
-/// Plain values, and the items of the arrays at the top level. No Debug: a
-/// value can hold a login.
-#[derive(Default)]
-struct Dump {
-    values: BTreeMap<String, String>,
-    arrays: BTreeMap<String, Vec<String>>,
-}
-fn parse(output: &str) -> Dump {
-    let mut dump = Dump::default();
-    // Nested dictionaries hold per-interface settings, which do not count.
-    let mut open: Vec<Option<String>> = Vec::new();
-    for line in output.lines().map(str::trim) {
-        if line == "}" {
-            open.pop();
-        } else if line.ends_with('{') {
-            let array = line
-                .strip_suffix("<array> {")
-                .map(|s| s.trim().trim_end_matches(':').trim().to_string());
-            open.push(array.filter(|_| open.len() == 1));
-        } else if let Some((key, value)) = line.split_once(" : ") {
-            match open.as_slice() {
-                [_] => {
-                    dump.values.insert(key.into(), value.into());
-                }
-                [_, Some(array)] => dump
-                    .arrays
-                    .entry(array.clone())
-                    .or_default()
-                    .push(value.into()),
-                _ => {}
-            }
-        }
-    }
-    dump
+/// What a key of the settings holds. No Debug: a value can hold a login.
+#[cfg_attr(test, derive(Clone))]
+pub(super) enum Value {
+    Number(i64),
+    Text(String),
+    /// The texts of an array.
+    List(Vec<String>),
+    /// Something else, such as the settings of each interface, or a value that
+    /// cannot be read.
+    Other,
 }
 
-pub(crate) fn settings(output: &str) -> Option<SystemSettings> {
-    let dump = parse(output);
-    if dump.values.is_empty() {
+/// The settings by their keys. Only the top level: what is nested in it is for
+/// one interface or service.
+#[derive(Default)]
+pub(super) struct Settings(BTreeMap<String, Value>);
+
+impl FromIterator<(String, Value)> for Settings {
+    fn from_iter<I: IntoIterator<Item = (String, Value)>>(values: I) -> Self {
+        Self(values.into_iter().collect())
+    }
+}
+
+impl Settings {
+    /// As System Configuration reads its flags: what is no number is off. It
+    /// turns off most of those itself before anybody sees them.
+    pub(super) fn on(&self, key: &str) -> bool {
+        matches!(self.0.get(key), Some(Value::Number(n)) if *n != 0)
+    }
+    /// None without the key, and None in it for a value that is no text.
+    pub(super) fn text(&self, key: &str) -> Option<Option<&str>> {
+        self.0.get(key).map(|value| match value {
+            Value::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+    }
+    /// A host or a port as it would be written. Empty for anything else.
+    fn written(&self, key: &str) -> String {
+        match self.0.get(key) {
+            Some(Value::Number(n)) => n.to_string(),
+            Some(Value::Text(text)) => text.clone(),
+            _ => String::new(),
+        }
+    }
+
+    /// These settings, unless they are empty because of a failure.
+    ///
+    /// `SCDynamicStoreCopyProxies` gives an empty dictionary where there are no
+    /// settings, and the same one when it could not ask for them. Only the
+    /// `status` that it leaves behind tells the two apart. Taken for no settings,
+    /// a failure would send every target past the proxy.
+    pub(super) fn unless_failed(self, status: i32) -> crate::Result<Self> {
+        /// `kSCStatusOK`: empty settings are stored.
+        const OK: i32 = 0;
+        /// `kSCStatusNoKey`: none are.
+        const NO_KEY: i32 = 1004;
+        if self.0.is_empty() && !matches!(status, OK | NO_KEY) {
+            return Err(crate::Error::MacOsSettings(
+                crate::MacOsSettingsFailure::Store(status),
+            ));
+        }
+        Ok(self)
+    }
+}
+
+pub(super) fn settings(values: &Settings) -> Option<SystemSettings> {
+    if values.0.is_empty() {
         return None;
     }
-    let text = |key: &str| dump.values.get(key).map_or("", String::as_str);
-    // As System Configuration reads its flags.
-    let on = |key: &str| text(key).parse::<i64>().is_ok_and(|n| n != 0);
     let mut s = SystemSettings::new(Origin::MacOs);
     for (name, key) in [
         ("HTTP", RouteSlot::Http),
@@ -55,84 +81,126 @@ pub(crate) fn settings(output: &str) -> Option<SystemSettings> {
         ("FTP", RouteSlot::Ftp),
         ("SOCKS", RouteSlot::Fallback),
     ] {
+        let written = |field: &str| values.written(&format!("{name}{field}"));
+        let endpoint = values
+            .on(&format!("{name}Enable"))
+            .then(|| (written("Proxy"), written("Port")));
         s.set_at(
             key,
-            on(&format!("{name}Enable"))
-                .then(|| (text(&format!("{name}Proxy")), text(&format!("{name}Port")))),
+            endpoint
+                .as_ref()
+                .map(|(host, port)| (host.as_str(), port.as_str())),
             Vocabulary::MacOs,
         );
     }
-    s.auto_detect = on("ProxyAutoDiscoveryEnable");
-    // While discovery is on configd publishes the script it found as if it
-    // were configured, and it turns discovery off when one is configured. So
-    // this location is discovery's, whose evaluation reads it afresh. Taken
-    // for a configured one it would fail every connection of a network
-    // without a script under `PacFailure::Error`, and outlive the network.
-    if on("ProxyAutoConfigEnable") && !s.auto_detect {
-        let url = text("ProxyAutoConfigURLString").trim();
-        s.pac = Some(if url.is_empty() {
-            PacSource::Unreadable
-        } else {
-            PacSource::Location(url.into())
-        });
+    s.auto_detect = values.on("ProxyAutoDiscoveryEnable");
+    if values.on("ProxyAutoConfigEnable") {
+        let script = |text: Option<&str>, source: fn(String) -> PacSource| {
+            text.filter(|text| !text.trim().is_empty())
+                .map_or(PacSource::Unreadable, |text| source(text.into()))
+        };
+        // System Configuration drops the text of a script that has a location.
+        s.pac = match values.text("ProxyAutoConfigURLString") {
+            // While discovery is on configd publishes the script it found as if
+            // it were configured, and it turns discovery off when one is
+            // configured. So this location is discovery's, whose evaluation
+            // reads it afresh. Taken for a configured one it would fail every
+            // connection of a network without a script under
+            // `PacFailure::Error`, and outlive the network.
+            Some(_) if s.auto_detect => None,
+            Some(url) => Some(script(url.map(str::trim), PacSource::Location)),
+            None => match values.text("ProxyAutoConfigJavaScript") {
+                // Discovery finds locations only, so somebody configured this
+                // text, and discovery must not answer in its place.
+                Some(text) => {
+                    s.auto_detect = false;
+                    Some(script(text, PacSource::Text))
+                }
+                None => (!s.auto_detect).then_some(PacSource::Unreadable),
+            },
+        };
     }
-    let exceptions = dump.arrays.get("ExceptionsList").into_iter().flatten();
+    let exceptions = match values.0.get("ExceptionsList") {
+        Some(Value::List(list)) => list.as_slice(),
+        _ => &[],
+    };
     s.bypass = Bypass::from_entries(
         exceptions
+            .iter()
             .map(String::as_str)
-            .chain(on("ExcludeSimpleHostnames").then_some("<local>")),
+            .chain(values.on("ExcludeSimpleHostnames").then_some("<local>")),
         Dialect::MacOs,
     );
     Some(s)
 }
 
+/// System Configuration asks another process, which nothing interrupts.
 #[cfg(target_os = "macos")]
 pub(super) fn read(end: &straumr_http::Cutoff) -> crate::Result<Option<SystemSettings>> {
-    let dump = super::process::run(crate::SettingsHelper::Scutil, &["--proxy"], end)?.ok_or(
-        crate::Error::SettingsProgram {
-            program: crate::SettingsHelper::Scutil,
-            cause: crate::SettingsProgramFailure::Unavailable,
-        },
-    )?;
-    Ok(settings(&dump))
+    use crate::{
+        Error, MacOsSettingsFailure as Failure,
+        aside::{Unanswered, aside},
+    };
+    static READS: async_lock::Semaphore =
+        async_lock::Semaphore::new(crate::tuning::SETTINGS_READERS);
+    let slot = READS
+        .try_acquire()
+        .ok_or(Error::MacOsSettings(Failure::ReaderCapacity))?;
+    aside(end, move || {
+        let _slot = slot;
+        super::cfnetwork::settings().map(|values| settings(&values))
+    })
+    .map_err(|why| {
+        Error::MacOsSettings(match why {
+            Unanswered::Expired => Failure::Deadline,
+            Unanswered::Gone => Failure::Stopped,
+            Unanswered::Start(_error) => Failure::WorkerStart,
+        })
+    })?
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{Route, Target};
 
-    const DUMP: &str = "<dictionary> {
-  ExceptionsList : <array> {
-    0 : *.local
-    1 : 169.254/16
-  }
-  ExcludeSimpleHostnames : 1
-  FTPPassive : 1
-  HTTPEnable : 1
-  HTTPPort : 3128
-  HTTPProxy : proxy.corp
-  HTTPSEnable : 1
-  HTTPSPort : 3129
-  HTTPSProxy : proxy.corp
-  ProxyAutoConfigEnable : 1
-  ProxyAutoConfigURLString : http://pac.corp/proxy.pac
-  SOCKSEnable : 0
-  SOCKSPort : 1080
-  SOCKSProxy : socks.corp
-  __SCOPED__ : <dictionary> {
-    en0 : <dictionary> {
-      HTTPProxy : other.corp
-      ExceptionsList : <array> {
-        0 : everything.example
-      }
+    pub(in crate::system) fn of<'a>(
+        values: impl IntoIterator<Item = (&'a str, Value)>,
+    ) -> Settings {
+        values
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value))
+            .collect()
     }
-  }
-}
-";
+    pub(in crate::system) fn text(text: &str) -> Value {
+        Value::Text(text.into())
+    }
+    use Value::Number;
+
     #[test]
-    fn scutil_dump() {
-        let s = settings(DUMP).unwrap();
+    fn system_configuration() {
+        let list = |entries: &[&str]| Value::List(entries.iter().map(|&e| e.into()).collect());
+        let s = settings(&of([
+            ("ExceptionsList", list(&["*.local", "169.254/16"])),
+            ("ExcludeSimpleHostnames", Number(1)),
+            ("FTPPassive", Number(1)),
+            ("HTTPEnable", Number(1)),
+            ("HTTPPort", Number(3128)),
+            ("HTTPProxy", text("proxy.corp")),
+            ("HTTPSEnable", Number(1)),
+            ("HTTPSPort", Number(3129)),
+            ("HTTPSProxy", text("proxy.corp")),
+            ("ProxyAutoConfigEnable", Number(1)),
+            (
+                "ProxyAutoConfigURLString",
+                text("http://pac.corp/proxy.pac"),
+            ),
+            ("SOCKSEnable", Number(0)),
+            ("SOCKSPort", Number(1080)),
+            ("SOCKSProxy", text("socks.corp")),
+            ("__SCOPED__", Value::Other),
+        ]))
+        .unwrap();
         assert_eq!(
             s.proxies.http.expect_proxy().to_string(),
             "http://proxy.corp:3128"
@@ -142,6 +210,8 @@ mod tests {
             "http://proxy.corp:3129"
         );
         assert!(s.proxies.fallback.is_unset());
+        // `FTPPassive` is not about proxies.
+        assert!(s.proxies.ftp.is_unset());
         assert_eq!(
             s.pac,
             Some(PacSource::Location("http://pac.corp/proxy.pac".into()))
@@ -155,18 +225,19 @@ mod tests {
             let routes = s.manual(&Target::parse(url).unwrap()).unwrap();
             assert_eq!(routes == [Route::Direct], direct, "{url}");
         }
-        assert!(settings("").is_none());
-        assert!(settings("No proxy configuration available\n").is_none());
-        let off = settings("<dictionary> {\n  HTTPEnable : 0\n}\n").unwrap();
+        assert!(settings(&Settings::default()).is_none());
+        let off = settings(&of([("HTTPEnable", Number(0))])).unwrap();
         assert!(!off.covers_more_than_ftp());
-        // `FTPPassive` in the dump above is not about proxies.
-        assert!(s.proxies.ftp.is_unset());
-        let ftp = |on: u8, host: &str| {
-            let text = format!(
-                "<dictionary> {{\n  FTPEnable : {on}\n  FTPPort : 8021\n  FTPProxy : {host}\n  \
-                 SOCKSEnable : 1\n  SOCKSPort : 1080\n  SOCKSProxy : socks.corp\n}}\n"
-            );
-            settings(&text).unwrap()
+        let ftp = |on, host| {
+            settings(&of([
+                ("FTPEnable", Number(on)),
+                ("FTPPort", Number(8021)),
+                ("FTPProxy", text(host)),
+                ("SOCKSEnable", Number(1)),
+                ("SOCKSPort", Number(1080)),
+                ("SOCKSProxy", text("socks.corp")),
+            ]))
+            .unwrap()
         };
         let target = Target::parse("ftp://a.x/").unwrap();
         for (settings, expected) in [
@@ -178,29 +249,158 @@ mod tests {
         }
         assert!(ftp(1, "ftp://files.corp").manual(&target).is_err());
         // An unreadable slot fails closed only for targets that select it.
-        let lost = settings("<dictionary> {\n  HTTPSEnable : 1\n}\n").unwrap();
+        for host in [None, Some(Value::Other)] {
+            let host = host.map(|host| ("HTTPSProxy", host));
+            let lost = settings(&of([("HTTPSEnable", Number(1))].into_iter().chain(host))).unwrap();
+            assert!(
+                lost.manual(&Target::parse("https://a.x/").unwrap())
+                    .is_err()
+            );
+            assert_eq!(
+                lost.manual(&Target::parse("http://a.x/").unwrap()).unwrap(),
+                [Route::Direct]
+            );
+        }
+    }
+
+    /// Which script the settings name, and whether discovery is asked before it.
+    #[test]
+    fn the_configured_script_is_the_one_that_is_named() {
+        const URL: &str = "http://pac.corp/proxy.pac";
+        const SCRIPT: &str = "\nfunction FindProxyForURL(u, h) { return 'DIRECT'; }\n";
+        let named = || Some(PacSource::Location(URL.into()));
+        let given = || Some(PacSource::Text(SCRIPT.into()));
+        let lost = || Some(PacSource::Unreadable);
+        let blank = || Some(text(" \n"));
+        let other = || Some(Value::Other);
+        for (case, discovery, url, script, pac, asked_first) in [
+            ("location", 0, Some(text(URL)), None, named(), false),
+            // Not a character of the text is changed.
+            ("text", 0, None, Some(text(SCRIPT)), given(), false),
+            (
+                "both",
+                0,
+                Some(text(URL)),
+                Some(text(SCRIPT)),
+                named(),
+                false,
+            ),
+            ("neither", 0, None, None, lost(), false),
+            (
+                "blank location",
+                0,
+                blank(),
+                Some(text(SCRIPT)),
+                lost(),
+                false,
+            ),
+            ("no location", 0, other(), Some(text(SCRIPT)), lost(), false),
+            ("blank text", 0, None, blank(), lost(), false),
+            ("no text", 0, None, other(), lost(), false),
+            // What discovery found is not a script that somebody named.
+            ("found", 1, Some(text(URL)), None, None, true),
+            ("nothing found", 1, None, None, None, true),
+            // It never finds a text.
+            (
+                "text, discovery",
+                1,
+                None,
+                Some(text(SCRIPT)),
+                given(),
+                false,
+            ),
+            ("blank text, discovery", 1, None, blank(), lost(), false),
+        ] {
+            for on in [1, 0] {
+                let values = [
+                    ("ProxyAutoDiscoveryEnable", Some(Number(discovery))),
+                    ("ProxyAutoConfigEnable", Some(Number(on))),
+                    ("ProxyAutoConfigURLString", url.clone()),
+                    ("ProxyAutoConfigJavaScript", script.clone()),
+                ];
+                let values = values
+                    .into_iter()
+                    .filter_map(|(key, value)| Some((key, value?)));
+                let s = settings(&of(values)).unwrap();
+                if on == 1 {
+                    assert_eq!(s.pac, pac, "{case}");
+                    assert_eq!(s.auto_detect, asked_first, "{case}");
+                } else {
+                    assert_eq!(s.pac, None, "{case}");
+                    assert_eq!(s.auto_detect, discovery == 1, "{case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_read_that_failed_is_not_a_machine_without_settings() {
+        for (status, none) in [(0, true), (1004, true), (1001, false), (2002, false)] {
+            let read = Settings::default().unless_failed(status);
+            assert_eq!(read.is_ok(), none, "{status}");
+            if let Err(error) = read {
+                assert!(matches!(
+                    error,
+                    crate::Error::MacOsSettings(crate::MacOsSettingsFailure::Store(code))
+                        if code == status
+                ));
+            }
+            // What was read is there, whatever is said besides.
+            assert!(
+                of([("HTTPEnable", Number(0))])
+                    .unless_failed(status)
+                    .is_ok()
+            );
+        }
+    }
+
+    /// A script whose lines look like settings, among settings that name a proxy
+    /// of their own and discovery.
+    #[cfg(any(feature = "pac", target_os = "macos"))]
+    pub(in crate::system) const SCRIPT: &str = "function FindProxyForURL(url, host) {
+  /* a line of its own:
+  HTTPEnable : 0
+  ProxyAutoConfigEnable : 0
+  }
+  */
+  if (host == 'broken.example') {
+    throw 1;
+  }
+  return 'PROXY pac.example:3128';
+}
+";
+    /// What a text script answers decides alone, also when it fails.
+    #[cfg(any(feature = "pac", target_os = "macos"))]
+    #[track_caller]
+    pub(in crate::system) fn only_the_script_answers(values: &Settings) {
+        let resolver = crate::Resolver::builder()
+            .environment([("", ""); 0])
+            .settings(settings(values).unwrap())
+            .build();
+        let ask = |url| resolver.lookup(&Target::parse(url).unwrap());
+        let proxy = Route::Proxy(crate::Proxy::parse("http://pac.example:3128").unwrap());
+        assert_eq!(ask("http://a.example/").unwrap(), [proxy]);
+        let broken = ask("http://broken.example/");
         assert!(
-            lost.manual(&Target::parse("https://a.x/").unwrap())
-                .is_err()
+            matches!(
+                broken,
+                Err(crate::Error::PacLookup {
+                    discovery: crate::PacDiscovery::Inline,
+                    ..
+                })
+            ),
+            "{broken:?}"
         );
-        assert_eq!(
-            lost.manual(&Target::parse("http://a.x/").unwrap()).unwrap(),
-            [Route::Direct]
-        );
-        // The resolver handles an enabled script with a missing URL.
-        let lost = settings("<dictionary> {\n  ProxyAutoConfigEnable : 1\n}\n").unwrap();
-        assert_eq!(lost.pac, Some(PacSource::Unreadable));
-        assert!(lost.covers_more_than_ftp());
-        // What discovery found is not a script that somebody named.
-        let found = settings(
-            "<dictionary> {\n  ProxyAutoConfigEnable : 1\n  \
-             ProxyAutoConfigURLString : http://wpad/wpad.dat\n  \
-             ProxyAutoDiscoveryEnable : 1\n}\n",
-        )
-        .unwrap();
-        assert!(found.auto_detect);
-        assert_eq!(found.pac, None);
-        // Unbalanced output is read without a panic.
-        let _ = settings("}\n}\na : <array> {\n x : y");
+    }
+    #[cfg(any(feature = "pac", target_os = "macos"))]
+    #[test]
+    fn a_text_script_is_asked_before_everything_else() {
+        only_the_script_answers(&of([
+            ("HTTPEnable", Number(1)),
+            ("HTTPProxy", text("manual.example")),
+            ("ProxyAutoConfigEnable", Number(1)),
+            ("ProxyAutoConfigJavaScript", text(SCRIPT)),
+            ("ProxyAutoDiscoveryEnable", Number(1)),
+        ]));
     }
 }

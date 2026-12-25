@@ -291,6 +291,7 @@ fn http_kind(error: &Error) -> ErrorKind {
         | Error::LoginCapacity
         | Error::SettingsProgram { .. }
         | Error::KdeSettings(_)
+        | Error::MacOsSettings(_)
         | Error::SystemRead(_)
         | Error::WinHttpSettings(_)
         | Error::Script(_)

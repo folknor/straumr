@@ -14,7 +14,10 @@ mod native_pac;
 #[cfg(any(all(unix, not(target_os = "macos")), test))]
 mod posix;
 // The Windows test build needs it only for the WPAD tests.
-#[cfg(any(unix, all(feature = "pac", any(test, not(windows)))))]
+#[cfg(any(
+    all(unix, any(test, not(target_os = "macos"))),
+    all(feature = "pac", any(test, not(any(windows, target_os = "macos"))))
+))]
 pub(crate) mod process;
 #[cfg(windows)]
 pub(crate) mod winhttp;
@@ -56,7 +59,7 @@ impl From<Origin> for straumr_diagnostics::ProxySettingsOrigin {
 pub enum PacSource {
     Location(String),
     Text(String),
-    /// A script was required but its location could not be read.
+    /// A script was required but its location or its text could not be read.
     Unreadable,
 }
 
@@ -117,8 +120,8 @@ impl SystemSettings {
     /// missing or reports failure counts as having nothing to read, since that
     /// is how it looks where its desktop or service is not in use.
     ///
-    /// Windows gives the Internet Options of the user and macOS the output of
-    /// `scutil --proxy`. Other Unix systems give those of the running desktop
+    /// Windows gives the Internet Options of the user and macOS the proxies of
+    /// System Configuration. Other Unix systems give those of the running desktop
     /// where `XDG_CURRENT_DESKTOP` names one, then NetworkManager. This may
     /// run helper programs and read files. It returns at the given cutoff and
     /// leaves it to a thread to kill what still runs. What the system itself

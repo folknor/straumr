@@ -1457,6 +1457,7 @@ fn route_failure(proxied: bool, error: &Error) -> straumr_diagnostics::Event {
         | Error::InvalidSystemSettings(_)
         | Error::SettingsProgram { .. }
         | Error::KdeSettings(_)
+        | Error::MacOsSettings(_)
         | Error::SystemRead(_)
         | Error::WinHttpSettings(_)
         | Error::Script(_)

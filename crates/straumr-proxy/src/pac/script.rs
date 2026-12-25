@@ -2,11 +2,14 @@
 //! does not finish is left behind and its caller goes on.
 #[cfg(any(test, not(any(windows, target_os = "macos"))))]
 use super::wpad::{self, Candidate};
+#[cfg(any(test, not(target_os = "macos")))]
 use super::{Pac, Source, parse_pac_result};
+#[cfg(any(test, not(target_os = "macos")))]
+use crate::work::{Allowance, Flight};
 use crate::{
     Error, Result, Target,
     bypass::{Meter, contains, glob_within},
-    work::{Allowance, Flight, Runner, Turn},
+    work::{Runner, Turn},
 };
 use boa_engine::{
     Context, JsArgs, JsError, JsResult, JsString, JsValue, NativeFunction, Source as Code,
@@ -26,11 +29,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(any(test, not(target_os = "macos")))]
+use crate::PacFailureCause as Cause;
+use crate::ScriptFailure;
 use crate::aside::{Unanswered, aside};
 #[cfg(any(test, not(any(windows, target_os = "macos"))))]
 use crate::aside::{Unread, read_within};
 use crate::tuning::{NoAnswer, answer, pac as limits};
-use crate::{PacFailureCause as Cause, ScriptFailure};
 use straumr_http::Cutoff;
 
 #[cfg(any(test, not(any(windows, target_os = "macos"))))]
@@ -149,6 +154,7 @@ impl PacScript {
         self.find_with_budget(target, budget)
     }
 
+    #[cfg(any(test, not(target_os = "macos")))]
     async fn find_on(
         self: &Arc<Self>,
         target: &Target,
@@ -694,6 +700,8 @@ fn lookup_broke(e: &std::io::Error) -> bool {
             .is_some_and(|code| !cfg!(windows) || matches!(code, 10024 | 10055))
 }
 
+// CFNetwork runs every script of a resolver on macOS.
+#[cfg(any(test, not(target_os = "macos")))]
 enum Loaded {
     Script(Arc<PacScript>),
     #[cfg(any(test, not(any(windows, target_os = "macos"))))]
@@ -705,6 +713,7 @@ enum Loaded {
     /// says anything about the script, so whoever asks next tries again.
     Hurried(Cause),
 }
+#[cfg(any(test, not(target_os = "macos")))]
 impl Loaded {
     fn on(self, whole: bool) -> Self {
         match self {
@@ -723,11 +732,14 @@ impl Loaded {
         }
     }
 }
+#[cfg(any(test, not(target_os = "macos")))]
 type CachedScript = Arc<Flight<Loaded>>;
+#[cfg(any(test, not(target_os = "macos")))]
 pub(super) struct Cache {
     entries: Mutex<HashMap<Source, CachedScript>>,
     runtime: Runtime,
 }
+#[cfg(any(test, not(target_os = "macos")))]
 impl Cache {
     pub fn new(clock: Arc<dyn straumr_http::Clock>, tuning: crate::PacTuning) -> Self {
         Self {
@@ -826,6 +838,7 @@ impl Cache {
         }
     }
 }
+#[cfg(any(test, not(target_os = "macos")))]
 fn load_source(source: &Source, budget: &Cutoff, runtime: &Runtime) -> Loaded {
     match source {
         Source::Text(text) => load_text(text, budget, runtime),
@@ -833,10 +846,11 @@ fn load_source(source: &Source, budget: &Cutoff, runtime: &Runtime) -> Loaded {
         Source::Location(url) => load_named(url, budget, runtime),
         #[cfg(any(test, not(any(windows, target_os = "macos"))))]
         Source::Detect => search(wpad::discover(budget), budget, runtime),
-        #[cfg(all(not(test), any(windows, target_os = "macos")))]
+        #[cfg(all(not(test), windows))]
         Source::Location(_) | Source::Detect => unreachable!("native PAC handles remote sources"),
     }
 }
+#[cfg(any(test, not(target_os = "macos")))]
 fn load_text(text: &str, budget: &Cutoff, runtime: &Runtime) -> Loaded {
     match PacScript::load(text, budget.left(), budget, runtime.clone()) {
         Ok(script) => Loaded::Script(Arc::new(script)),

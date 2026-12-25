@@ -20,7 +20,8 @@ public-suffix = ["straumr-tls/public-suffix", "straumr-http/public-suffix"]
 http-connector = ["straumr-http/high-level-client"]
 # Dial on tokio sockets. The caller's runtime needs IO and time enabled.
 tokio = ["dep:tokio", "straumr-http/tokio"]
-# Run PAC scripts with the Boa engine. Windows and macOS run them natively.
+# Run PAC scripts with the Boa engine. macOS runs them natively, and Windows
+# all but those given as text.
 pac = ["http-connector", "dep:boa_engine"]
 webpki-roots = ["straumr-tls/webpki-roots"]
 native-roots = ["straumr-tls/native-roots"]

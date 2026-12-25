@@ -195,7 +195,8 @@ impl Resolver {
     pub fn pac_url(url: &str) -> Self {
         Self::plain(Kind::Pac(Source::Location(url.trim().into())))
     }
-    /// Ask this script. It needs the `pac` feature on every system.
+    /// Ask this script. macOS runs it natively and shows it what it shows the one
+    /// of [`Self::pac_url`]. Every other system needs the `pac` feature.
     pub fn pac_script(text: &str) -> Self {
         Self::plain(Kind::Pac(Source::Text(text.into())))
     }

@@ -7,9 +7,15 @@ pub(crate) const SETTINGS_REFRESH: Duration = Duration::from_secs(60);
 pub(crate) const PAC_TIMEOUT: Duration = Duration::from_secs(3);
 pub(crate) const DOWN_TTL: Duration = Duration::from_secs(300);
 pub(crate) const SOCKS_ADDRESSES: usize = 4;
-#[cfg(any(unix, all(feature = "pac", any(test, not(windows)))))]
+#[cfg(any(
+    all(unix, any(test, not(target_os = "macos"))),
+    all(feature = "pac", any(test, not(any(windows, target_os = "macos"))))
+))]
 pub(crate) const HELPER_POLL: Duration = Duration::from_millis(1);
-#[cfg(any(unix, all(feature = "pac", any(test, not(windows)))))]
+#[cfg(any(
+    all(unix, any(test, not(target_os = "macos"))),
+    all(feature = "pac", any(test, not(any(windows, target_os = "macos"))))
+))]
 pub(crate) const HELPER_OUTPUT: usize = 1 << 20;
 
 pub(crate) const LOGIN_SWEEP: usize = 64;
@@ -20,7 +26,10 @@ pub(crate) const LOOKUP_CAPACITY: usize = 16;
 /// Of those, for one resolver. More than one because WinHTTP and CFNetwork
 /// evaluate a script for several targets at once.
 pub(crate) const LOOKUP_PLACES: usize = 4;
-#[cfg(any(unix, all(feature = "pac", any(test, not(windows)))))]
+#[cfg(any(
+    all(unix, any(test, not(target_os = "macos"))),
+    all(feature = "pac", any(test, not(any(windows, target_os = "macos"))))
+))]
 pub(crate) const HELPER_READERS: usize = 16;
 /// Reads of `kioslaverc`, and as many of the host name files. Each holds a
 /// thread, also when it was given up. Well above `LOOKUP_CAPACITY`.
@@ -37,6 +46,14 @@ pub(crate) const FILE_READERS: usize = 64;
 pub(crate) const FILE_BYTES: usize = 1 << 20;
 #[cfg(target_os = "macos")]
 pub(crate) const CF_RUN_LOOP_SLICE: Duration = Duration::from_millis(50);
+/// Evaluations of a script by CFNetwork, one for each lookup under way. Each holds
+/// a thread, also when it was given up. Well above `LOOKUP_CAPACITY`, since every
+/// thread that calls the synchronous interface can have one too.
+#[cfg(target_os = "macos")]
+pub(crate) const CF_EVALUATIONS: usize = 256;
+/// Reads of the settings of macOS. A resolver has one at a time.
+#[cfg(target_os = "macos")]
+pub(crate) const SETTINGS_READERS: usize = 16;
 pub(crate) const CONNECT_MARGIN: Duration = Duration::from_secs(1);
 
 #[cfg(feature = "pac")]
@@ -45,6 +62,7 @@ pub(crate) mod pac {
     pub(crate) const SCRIPT_STACK: usize = 16 << 20;
     pub(crate) const LOOP_ITERATIONS: u64 = 20_000_000;
     pub(crate) const RECURSION: usize = 400;
+    #[cfg(any(test, not(target_os = "macos")))]
     pub(crate) const CACHED_SCRIPTS: usize = 8;
     pub(crate) const CACHED_NAMES: usize = 256;
     pub(crate) const GLOB_STEPS: u64 = 50_000_000;

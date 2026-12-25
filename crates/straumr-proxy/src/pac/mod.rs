@@ -1,5 +1,5 @@
-//! PAC scripts. Windows and macOS find, fetch and run them natively. Other
-//! systems need the `pac` feature.
+//! PAC scripts. Windows and macOS find, fetch and run them natively, macOS also
+//! one that is given as text. Everything else needs the `pac` feature.
 use crate::proxy::Vocabulary;
 use crate::{
     Error, Proxy, Result, Route, Scheme, Target,
@@ -122,13 +122,13 @@ pub(crate) struct Engine {
     session: Option<crate::system::winhttp::Session>,
     #[cfg(windows)]
     auto_logon: bool,
-    #[cfg(feature = "pac")]
+    #[cfg(all(feature = "pac", not(target_os = "macos")))]
     scripts: script::Cache,
 }
 impl Engine {
     /// Without one, [`Self::evaluate`] is [`Error::MissingEngine`] for every
-    /// source and target. The engines of the system do not take a script given
-    /// as text, which needs the `pac` feature there too.
+    /// source and target. The one of Windows does not take a script given as
+    /// text, which needs the `pac` feature there too.
     #[cfg(feature = "http-connector")]
     pub const AVAILABLE: bool = cfg!(any(windows, target_os = "macos", feature = "pac"));
 
@@ -139,12 +139,14 @@ impl Engine {
         #[cfg(feature = "pac")] tuning: crate::PacTuning,
     ) -> Self {
         let _ = (timeout, auto_logon);
+        #[cfg(all(feature = "pac", target_os = "macos"))]
+        let _ = (clock, tuning);
         Self {
             #[cfg(windows)]
             session: crate::system::winhttp::Session::new(timeout),
             #[cfg(windows)]
             auto_logon,
-            #[cfg(feature = "pac")]
+            #[cfg(all(feature = "pac", not(target_os = "macos")))]
             scripts: script::Cache::new(clock, tuning),
         }
     }
@@ -162,7 +164,7 @@ impl Engine {
         // Time that was spent before says nothing about a script, so nobody is
         // asked for one, and this is not a network without one either.
         #[cfg(any(windows, target_os = "macos"))]
-        if !matches!(source, Source::Text(_)) && time.is_spent() {
+        if (cfg!(target_os = "macos") || !matches!(source, Source::Text(_))) && time.is_spent() {
             return Err(source.failure(crate::PacFailureCause::Evaluate(
                 crate::ScriptFailure::BudgetSpent,
             )));
@@ -189,25 +191,23 @@ impl Engine {
                 .await
                 .map_err(|error| source.native_error(error));
         }
+        // Every script, and with the `pac` feature too: that some other crate
+        // turned it on must not change who runs a script and what it sees.
         #[cfg(target_os = "macos")]
-        if !matches!(source, Source::Text(_)) {
-            let url = match source {
-                Source::Location(url) => Some(url.clone()),
-                _ => None,
-            };
-            let target = target.clone();
-            return runner
+        {
+            let (asked, target) = (source.clone(), target.clone());
+            runner
                 .claim()
                 .await
                 .run(time, move |budget| {
-                    crate::system::cfnetwork::evaluate(url.as_deref(), &target, budget)
+                    crate::system::cfnetwork::evaluate(&asked, &target, budget)
                 })
                 .await
-                .map_err(|error| source.native_error(error));
+                .map_err(|error| source.native_error(error))
         }
-        #[cfg(feature = "pac")]
+        #[cfg(all(feature = "pac", not(target_os = "macos")))]
         return self.scripts.evaluate(source, target, runner, time).await;
-        #[cfg(not(feature = "pac"))]
+        #[cfg(not(any(feature = "pac", target_os = "macos")))]
         {
             let _ = (source, target, runner, time);
             Err(Error::MissingEngine)

@@ -1,12 +1,22 @@
-//! CFNetwork fetches and runs PAC scripts on macOS, so no engine is needed.
+//! The frameworks of macOS that know about proxies. System Configuration has
+//! the settings. CFNetwork fetches and runs PAC scripts, so no engine is needed.
 #![allow(unsafe_code)]
-use super::native_pac::{self, Outcome};
-use crate::{Error, Proxy, Result, Route, Scheme, Target, pac::Pac, proxy::Vocabulary};
-use std::{ffi::c_void, ptr, thread};
+use super::{
+    macos::{Settings, Value},
+    native_pac::{self, Outcome},
+};
+use crate::{
+    Error, MacOsSettingsFailure, NativePacFailure, Proxy, Result, Route, Scheme, Target,
+    aside::{Unanswered, aside},
+    pac::{Pac, Source},
+    proxy::Vocabulary,
+};
+use std::{ffi::c_void, ptr};
 
 type Ref = *const c_void;
 const UTF8: u32 = 0x0800_0100;
 const SINT32: isize = 3;
+const SINT64: isize = 4;
 /// The run loop has nothing left to wait for.
 const RUN_FINISHED: i32 = 1;
 
@@ -24,6 +34,8 @@ struct Range {
     length: isize,
 }
 type Callback = extern "C" fn(*mut c_void, Ref, Ref);
+/// Starts a script: its location or its text, and the target.
+type Execute = unsafe extern "C" fn(Ref, Ref, Callback, *mut ClientContext) -> Ref;
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
@@ -65,9 +77,12 @@ unsafe extern "C" {
     fn CFURLGetTypeID() -> usize;
     fn CFURLGetString(url: Ref) -> Ref;
     fn CFURLCreateWithString(allocator: Ref, string: Ref, base: Ref) -> Ref;
+    fn CFArrayGetTypeID() -> usize;
     fn CFArrayGetCount(array: Ref) -> isize;
     fn CFArrayGetValueAtIndex(array: Ref, index: isize) -> Ref;
     fn CFDictionaryGetValue(dictionary: Ref, key: Ref) -> Ref;
+    fn CFDictionaryGetCount(dictionary: Ref) -> isize;
+    fn CFDictionaryGetKeysAndValues(dictionary: Ref, keys: *mut Ref, values: *mut Ref);
     fn CFNumberGetValue(number: Ref, kind: isize, out: *mut c_void) -> u8;
     fn CFRunLoopGetCurrent() -> Ref;
     fn CFRunLoopAddSource(run_loop: Ref, source: Ref, mode: Ref);
@@ -83,7 +98,6 @@ unsafe extern "C" {
     static kCFProxyTypeHTTP: Ref;
     static kCFProxyTypeHTTPS: Ref;
     static kCFProxyTypeSOCKS: Ref;
-    fn CFNetworkCopySystemProxySettings() -> Ref;
     fn CFNetworkCopyProxiesForURL(url: Ref, settings: Ref) -> Ref;
     fn CFNetworkExecuteProxyAutoConfigurationURL(
         script: Ref,
@@ -91,6 +105,18 @@ unsafe extern "C" {
         callback: Callback,
         context: *mut ClientContext,
     ) -> Ref;
+    fn CFNetworkExecuteProxyAutoConfigurationScript(
+        script: Ref,
+        target: Ref,
+        callback: Callback,
+        context: *mut ClientContext,
+    ) -> Ref;
+}
+#[link(name = "SystemConfiguration", kind = "framework")]
+unsafe extern "C" {
+    fn SCDynamicStoreCreate(allocator: Ref, name: Ref, callback: Ref, context: *mut c_void) -> Ref;
+    fn SCDynamicStoreCopyProxies(store: Ref) -> Ref;
+    fn SCError() -> i32;
 }
 
 /// One owned reference.
@@ -246,7 +272,15 @@ extern "C" fn answered(info: *mut c_void, list: Ref, error: Ref) {
     });
 }
 /// Run a script on this thread, which must have no other run loop sources.
-fn run(script: &Owned, target: &Owned, budget: &straumr_http::Cutoff) -> Outcome {
+///
+/// # Safety
+/// `script` is what `execute` takes: a URL or a string.
+unsafe fn run(
+    execute: Execute,
+    script: &Owned,
+    target: &Owned,
+    budget: &straumr_http::Cutoff,
+) -> Outcome {
     if budget.expired() {
         return Outcome::Expired;
     }
@@ -259,10 +293,10 @@ fn run(script: &Owned, target: &Owned, budget: &straumr_http::Cutoff) -> Outcome
         release: ptr::null(),
         description: ptr::null(),
     };
-    // SAFETY: both URLs are live, and the context is copied by the call.
-    let source = Owned::new(unsafe {
-        CFNetworkExecuteProxyAutoConfigurationURL(script.0, target.0, answered, &mut context)
-    });
+    // SAFETY: the script is what this function takes, as the caller says. It and
+    // the target are live, and the context is copied by the call.
+    let source =
+        Owned::new(unsafe { execute(script.0, target.0, answered, ptr::from_mut(&mut context)) });
     let Some(source) = source else {
         return Outcome::Silent;
     };
@@ -290,37 +324,79 @@ fn run(script: &Owned, target: &Owned, budget: &straumr_http::Cutoff) -> Outcome
     answer.unwrap_or(Outcome::Expired)
 }
 
-/// The script that discovery finds here, from the settings as they are now.
-fn discovered() -> Result<String> {
-    // SAFETY: the copy is owned and released when it drops.
-    let settings = Owned::new(unsafe { CFNetworkCopySystemProxySettings() })
-        .ok_or(Error::NativePac(crate::NativePacFailure::NoSystemSettings))?;
-    let value = |key: &str| {
-        let key = string(key)?;
-        // SAFETY: the dictionary and the key are live. The value lives as
-        // long as the dictionary, which outlives every use below.
-        let value = unsafe { CFDictionaryGetValue(settings.0, key.0) };
-        (!value.is_null()).then_some(value)
-    };
-    let on = |key: &str| {
-        value(key).is_some_and(|number| {
-            let mut n = 0i32;
-            // SAFETY: the value is live, and read as a number only if it is.
-            unsafe {
-                CFGetTypeID(number) == CFNumberGetTypeID()
-                    && CFNumberGetValue(number, SINT32, ptr::from_mut(&mut n).cast()) != 0
+/// A value of the settings.
+///
+/// # Safety
+/// `value` is a live Core Foundation object.
+unsafe fn value(value: Ref) -> Value {
+    // SAFETY: the object is live, and used as what its type says it is. The
+    // items of an array live as long as it.
+    unsafe {
+        let kind = CFGetTypeID(value);
+        if kind == CFNumberGetTypeID() {
+            let mut n = 0i64;
+            if CFNumberGetValue(value, SINT64, ptr::from_mut(&mut n).cast()) != 0 {
+                return Value::Number(n);
             }
-            .then_some(n)
-            .is_some_and(|n| n != 0)
-        })
+        } else if kind == CFStringGetTypeID() {
+            if let Some(text) = text(value) {
+                return Value::Text(text);
+            }
+        } else if kind == CFArrayGetTypeID() {
+            let items = (0..CFArrayGetCount(value)).map(|i| CFArrayGetValueAtIndex(value, i));
+            return Value::List(items.filter_map(|item| text(item)).collect());
+        }
+    }
+    Value::Other
+}
+
+/// The top level of a dictionary with settings. An error if a key cannot be
+/// read, since nobody knows what it would have said.
+///
+/// # Safety
+/// `dictionary` is a live CFDictionary of Core Foundation objects.
+unsafe fn decode(dictionary: &Owned) -> Result<Settings> {
+    let unreadable = || Error::MacOsSettings(MacOsSettingsFailure::Unreadable);
+    // SAFETY: the dictionary is live.
+    let count = unsafe { CFDictionaryGetCount(dictionary.0) };
+    let count = usize::try_from(count).map_err(|_| unreadable())?;
+    let (mut keys, mut values) = (vec![ptr::null(); count], vec![ptr::null(); count]);
+    // SAFETY: both have room for every entry. What is put there lives as long as
+    // the dictionary, which nobody else has and which outlives this function.
+    unsafe {
+        CFDictionaryGetKeysAndValues(dictionary.0, keys.as_mut_ptr(), values.as_mut_ptr());
+        keys.into_iter()
+            .zip(values)
+            .map(|(key, entry)| Ok((text(key).ok_or_else(unreadable)?, value(entry))))
+            .collect()
+    }
+}
+
+/// The settings as they are now, empty if there are none. This asks another
+/// process and can take as long as that does.
+pub(super) fn settings() -> Result<Settings> {
+    let name =
+        string("straumr-proxy").ok_or(Error::MacOsSettings(MacOsSettingsFailure::Unreadable))?;
+    // A session of its own. The one that a null store stands for is made once
+    // in a process, and if that failed, every read after it finds no settings and
+    // no error.
+    // SAFETY: the name is live, and neither a callback nor its context is needed.
+    let store = Owned::new(unsafe {
+        SCDynamicStoreCreate(ptr::null(), name.0, ptr::null(), ptr::null_mut())
+    });
+    // SAFETY: this reads a number that is kept for this thread.
+    let status = || unsafe { SCError() };
+    let store = store.ok_or_else(|| Error::MacOsSettings(MacOsSettingsFailure::Store(status())))?;
+    // SAFETY: the store is live.
+    let proxies = unsafe { SCDynamicStoreCopyProxies(store.0) };
+    // Before any other call, which could leave a status of its own.
+    let status = status();
+    let settings = match Owned::new(proxies) {
+        // SAFETY: this is the dictionary that was just copied.
+        Some(proxies) => unsafe { decode(&proxies) }?,
+        None => Settings::default(),
     };
-    // SAFETY: the value is live.
-    let location = value("ProxyAutoConfigURLString").map(|value| unsafe { text(value) });
-    native_pac::discovered(
-        on("ProxyAutoDiscoveryEnable"),
-        on("ProxyAutoConfigEnable"),
-        location,
-    )
+    settings.unless_failed(status)
 }
 
 /// CFNetwork sets up what a script needs on the first call of this one. See
@@ -338,34 +414,59 @@ fn prepare(target: &Owned) {
     }
 }
 
-/// Ask the script at a location, or the one that discovery finds.
+/// Ask a script: the one at a location, the one that discovery finds, or a text.
 pub(crate) fn evaluate(
-    script: Option<&str>,
+    source: &Source,
     target: &Target,
     budget: &straumr_http::Cutoff,
 ) -> Result<Pac> {
-    let script = match script {
-        Some(script) => script.into(),
-        None => discovered()?,
-    };
-    native_pac::judge(execute(script, target, budget)?)
+    native_pac::judge(execute(source, target, budget)?, source)
 }
 
-fn execute(script: String, target: &Target, budget: &straumr_http::Cutoff) -> Result<Outcome> {
-    let asked = target.native_pac_url();
-    let budget = budget.clone();
-    // A thread of its own has no other run loop sources.
-    let asker = thread::Builder::new().spawn(move || {
-        let script =
-            url(&script).ok_or(Error::NativePac(crate::NativePacFailure::ScriptLocation))?;
+/// Held by an evaluation until it is over, also when nobody waits for it any
+/// more.
+static EVALUATIONS: async_lock::Semaphore =
+    async_lock::Semaphore::new(crate::tuning::CF_EVALUATIONS);
+
+/// Nothing says that CFNetwork comes back to the run loop while a script runs, so
+/// this happens on a thread that may be left behind. As a thread of its own it has
+/// no other run loop sources either.
+fn execute(source: &Source, target: &Target, budget: &straumr_http::Cutoff) -> Result<Outcome> {
+    let failed = |why| Error::NativePac(why);
+    let slot = EVALUATIONS
+        .try_acquire()
+        .ok_or(failed(NativePacFailure::CfNetworkCapacity))?;
+    let (source, asked, until) = (source.clone(), target.native_pac_url(), budget.clone());
+    let asked = aside(budget, move || {
+        let _slot = slot;
+        let location = |location: &str| {
+            url(location)
+                .map(|url| (CFNetworkExecuteProxyAutoConfigurationURL as Execute, url))
+                .ok_or(failed(NativePacFailure::ScriptLocation))
+        };
+        let (execute, script) = match &source {
+            Source::Detect => location(&native_pac::discovered(&settings()?)?)?,
+            Source::Location(script) => location(script)?,
+            Source::Text(script) => (
+                CFNetworkExecuteProxyAutoConfigurationScript as Execute,
+                string(script).ok_or(failed(NativePacFailure::NoCfNetworkAnswer))?,
+            ),
+        };
         let target = url(&asked).ok_or(Error::Invalid(crate::InvalidInput::TargetUrl))?;
+        // Reading the settings can have taken all the time.
+        if until.expired() {
+            return Ok(Outcome::Expired);
+        }
         prepare(&target);
-        Ok(run(&script, &target, &budget))
+        // SAFETY: each function is paired above with a script of its kind.
+        Ok(unsafe { run(execute, &script, &target, &until) })
     });
-    let asker = asker.map_err(|_| Error::NativePac(crate::NativePacFailure::CfNetworkThread))?;
-    asker
-        .join()
-        .map_err(|_| Error::NativePac(crate::NativePacFailure::CfNetworkPanicked))?
+    match asked {
+        Ok(outcome) => outcome,
+        Err(Unanswered::Expired) => Ok(Outcome::Expired),
+        Err(Unanswered::Gone) => Err(failed(NativePacFailure::CfNetworkPanicked)),
+        Err(Unanswered::Start(_error)) => Err(failed(NativePacFailure::CfNetworkThread)),
+    }
 }
 
 /// These need the frameworks. What they expect of a failure is what
@@ -373,7 +474,7 @@ fn execute(script: String, target: &Target, budget: &straumr_http::Cutoff) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{NativePacFailure, testing::Server};
+    use crate::testing::Server;
     use std::{
         io::{BufRead, BufReader, Write},
         time::Duration,
@@ -382,9 +483,12 @@ mod tests {
 
     /// What CFNetwork said, and what is made of it.
     fn ask(script: &str, target: &str, time: Duration) -> (String, Result<Pac>) {
+        ask_source(&Source::Location(script.into()), target, time)
+    }
+    fn ask_source(source: &Source, target: &str, time: Duration) -> (String, Result<Pac>) {
         let budget = Cutoff::after(std::sync::Arc::new(SystemClock), time);
-        let outcome = execute(script.into(), &Target::parse(target).unwrap(), &budget).unwrap();
-        (format!("{outcome:?}"), native_pac::judge(outcome))
+        let outcome = execute(source, &Target::parse(target).unwrap(), &budget).unwrap();
+        (format!("{outcome:?}"), native_pac::judge(outcome, source))
     }
     const LONG: Duration = Duration::from_secs(20);
 
@@ -513,6 +617,69 @@ mod tests {
         );
     }
 
+    fn text_script(script: &str) -> Source {
+        Source::Text(script.into())
+    }
+
+    /// It sees what a script at a location sees.
+    #[test]
+    fn a_text_script_is_asked() {
+        let script = text_script(
+            "function FindProxyForURL(url, host) {
+                return url == 'http://a.example/p' || url == 'https://a.example:143/'
+                    ? 'PROXY pac.example:3128' : 'PROXY other.example:1'; }",
+        );
+        for target in ["ws://a.example/p", "imap://a.example:143/"] {
+            names_the_proxy(ask_source(&script, target, LONG));
+        }
+    }
+
+    #[test]
+    fn a_text_script_that_fails_is_an_error() {
+        for script in [
+            "function FindProxyForURL(url, host) { throw 1; }",
+            "<html>no script</html>",
+            "var other = 1;",
+        ] {
+            let (said, answer) = ask_source(&text_script(script), "http://a.example/", LONG);
+            assert!(answer.is_err(), "{script}: {said}");
+        }
+    }
+
+    /// Wherever CFNetwork runs it, nobody waits for it longer than allowed.
+    #[test]
+    fn a_text_script_without_an_end_runs_out_of_time() {
+        let script = text_script("function FindProxyForURL(url, host) { while (true) {} }");
+        let time = Duration::from_millis(500);
+        let (said, answer) = ask_source(&script, "http://a.example/", time);
+        assert!(
+            matches!(
+                answer,
+                Err(Error::NativePac(NativePacFailure::CfNetworkWait))
+            ),
+            "{said}"
+        );
+    }
+
+    /// From the dictionary to the route, as when a VPN brings the script.
+    #[test]
+    fn a_script_in_the_settings_is_asked() {
+        let script = crate::system::macos::tests::SCRIPT;
+        assert!(!script.contains(['<', '&']), "it goes into XML as it is");
+        let dictionary = property_list(&format!(
+            "<key>HTTPEnable</key><integer>1</integer>\
+             <key>HTTPProxy</key><string>manual.example</string>\
+             <key>ProxyAutoConfigEnable</key><integer>1</integer>\
+             <key>ProxyAutoConfigJavaScript</key><string>{script}</string>\
+             <key>ExceptionsList</key><array><string>*.local</string></array>\
+             <key>__SCOPED__</key><dict><key>en0</key><dict/></dict>"
+        ))
+        .unwrap();
+        // SAFETY: a property list has nothing but Core Foundation objects.
+        let settings = unsafe { decode(&dictionary) }.unwrap();
+        crate::system::macos::tests::only_the_script_answers(&settings);
+    }
+
     #[test]
     fn a_server_that_says_nothing_runs_out_of_time() {
         let mut held = Vec::new();
@@ -541,6 +708,30 @@ mod tests {
         ) -> Ref;
     }
 
+    /// A dictionary with these entries, or why there is none.
+    fn property_list(entries: &str) -> std::result::Result<Owned, String> {
+        let list = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+             <plist version=\"1.0\"><dict>{entries}</dict></plist>"
+        );
+        let len = isize::try_from(list.len()).map_err(|e| e.to_string())?;
+        // SAFETY: the bytes outlive the call, which copies them.
+        let data = Owned::new(unsafe { CFDataCreate(ptr::null(), list.as_ptr(), len) })
+            .ok_or("no data for the settings")?;
+        let mut error = ptr::null();
+        // SAFETY: the data is live, the format may be null, and the error is
+        // written to a local.
+        let list = Owned::new(unsafe {
+            CFPropertyListCreateWithData(ptr::null(), data.0, 0, ptr::null_mut(), &mut error)
+        });
+        // An error is ours to release.
+        let error = Owned::new(error);
+        list.ok_or_else(|| {
+            let why = error.map(|error| description(&error));
+            format!("the settings were not read: {why:?}")
+        })
+    }
+
     /// The port of the proxy for `http`. The one for `https` is the next.
     const PORT: u16 = 3128;
 
@@ -548,35 +739,19 @@ mod tests {
     /// all that it said. The settings are only handed to the call: those of
     /// the machine are neither read nor changed.
     fn with_exception(exception: &str, target: &str, proxy: &Route) -> (&'static str, String) {
-        let settings = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict>\
-             <key>HTTPEnable</key><integer>1</integer>\
+        let settings = property_list(&format!(
+            "<key>HTTPEnable</key><integer>1</integer>\
              <key>HTTPProxy</key><string>proxy.test</string>\
              <key>HTTPPort</key><integer>{PORT}</integer>\
              <key>HTTPSEnable</key><integer>1</integer>\
              <key>HTTPSProxy</key><string>proxy.test</string>\
              <key>HTTPSPort</key><integer>{}</integer>\
-             <key>ExceptionsList</key><array><string>{exception}</string></array>\
-             </dict></plist>",
+             <key>ExceptionsList</key><array><string>{exception}</string></array>",
             PORT + 1
-        );
-        let len = isize::try_from(settings.len()).unwrap();
-        // SAFETY: the bytes outlive the call, which copies them.
-        let data = Owned::new(unsafe { CFDataCreate(ptr::null(), settings.as_ptr(), len) });
-        let Some(data) = data else {
-            return ("unclear", "no data for the settings".into());
-        };
-        let mut error = ptr::null();
-        // SAFETY: the data is live, the format may be null, and the error is
-        // written to a local.
-        let settings = Owned::new(unsafe {
-            CFPropertyListCreateWithData(ptr::null(), data.0, 0, ptr::null_mut(), &mut error)
-        });
-        // An error is ours to release.
-        let error = Owned::new(error);
-        let Some(settings) = settings else {
-            let why = error.map(|error| description(&error));
-            return ("unclear", format!("the settings were not read: {why:?}"));
+        ));
+        let settings = match settings {
+            Ok(settings) => settings,
+            Err(why) => return ("unclear", why),
         };
         let Some(target) = url(target) else {
             return ("unclear", "no URL for the target".into());
@@ -665,13 +840,10 @@ mod tests {
         );
     }
 
-    /// A machine can have no settings at all.
+    /// The settings of this machine, if it has any.
     #[test]
     fn discovery_names_a_script() {
-        match discovered() {
-            Ok(script) => assert!(url(&script).is_some(), "{script}"),
-            Err(Error::NativePac(NativePacFailure::NoSystemSettings)) => {}
-            Err(error) => panic!("{error:?}"),
-        }
+        let script = native_pac::discovered(&settings().unwrap()).unwrap();
+        assert!(url(&script).is_some(), "{script}");
     }
 }

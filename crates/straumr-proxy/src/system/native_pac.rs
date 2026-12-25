@@ -1,6 +1,10 @@
 //! What CFNetwork is asked and what its answers mean, apart from the calls
 //! themselves, so that it is tested on every host.
-use crate::{Error, NativeErrorDomain, NativePacFailure, Result, Route, pac::Pac};
+use super::macos::Settings;
+use crate::{
+    Error, NativeErrorDomain, NativePacFailure, Result, Route,
+    pac::{Pac, Source},
+};
 
 /// The script of the network when DHCP names none, as configd has it.
 const WELL_KNOWN: &str = "http://wpad/wpad.dat";
@@ -11,16 +15,10 @@ const WELL_KNOWN: &str = "http://wpad/wpad.dat";
 /// location that comes with discovery on is always a discovered one. An
 /// application can ask for discovery on a machine that has it off: then a
 /// configured script is not an answer.
-///
-/// `location` is None when there is none, and holds None when it cannot be
-/// read.
-pub(super) fn discovered(
-    discovery: bool,
-    enabled: bool,
-    location: Option<Option<String>>,
-) -> Result<String> {
-    match location {
-        Some(location) if discovery && enabled => {
+pub(super) fn discovered(settings: &Settings) -> Result<String> {
+    let on = settings.on("ProxyAutoDiscoveryEnable") && settings.on("ProxyAutoConfigEnable");
+    match settings.text("ProxyAutoConfigURLString") {
+        Some(location) if on => {
             let location = location.ok_or(Error::NativePac(NativePacFailure::ScriptLocation))?;
             let location = location.trim();
             Ok(if location.is_empty() {
@@ -50,9 +48,10 @@ pub(super) enum Outcome {
 
 /// Only an error that says there was no way to a script makes it unreachable.
 /// Everything else is an error, or a script that ran and failed could be
-/// passed over. That includes `kCFErrorPACFileError` (308), which is reported
+/// passed over. So is every error of a script given as text, which is there
+/// already, whatever its own lookups may have met. That includes `kCFErrorPACFileError` (308), which is reported
 /// for a script that cannot be loaded and for one that cannot be run.
-pub(super) fn judge(outcome: Outcome) -> Result<Pac> {
+pub(super) fn judge(outcome: Outcome, source: &Source) -> Result<Pac> {
     let failure = match outcome {
         Outcome::Answered(routes) => return crate::pac::collect(routes).map(Pac::Routes),
         Outcome::Failed { domain, code } => {
@@ -61,7 +60,7 @@ pub(super) fn judge(outcome: Outcome) -> Result<Pac> {
                 "kCFErrorDomainCFNetwork" => NativeErrorDomain::CfNetwork,
                 _ => NativeErrorDomain::Other,
             };
-            if unreachable(domain, code) {
+            if !matches!(source, Source::Text(_)) && unreachable(domain, code) {
                 return Ok(Pac::Unreachable);
             }
             NativePacFailure::CfNetwork { domain, code }
@@ -91,27 +90,47 @@ fn unreachable(domain: NativeErrorDomain, code: isize) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::macos::{
+        Value,
+        tests::{of, text},
+    };
     use super::*;
     use crate::ScriptFailure;
 
+    fn named() -> Source {
+        Source::Location("http://w/p".into())
+    }
+
     #[test]
     fn only_a_discovered_script_answers_discovery() {
-        let found = || Some(Some("http://dhcp.x/p.pac".to_string()));
+        let found = || Some(text("http://dhcp.x/p.pac"));
+        let ask = |discovery, enabled, location: Option<Value>| {
+            let flag = |on| Value::Number(i64::from(on));
+            let values = [
+                ("ProxyAutoDiscoveryEnable", Some(flag(discovery))),
+                ("ProxyAutoConfigEnable", Some(flag(enabled))),
+                ("ProxyAutoConfigURLString", location),
+            ];
+            discovered(&of(values
+                .into_iter()
+                .filter_map(|(key, value)| Some((key, value?)))))
+        };
         for (discovery, enabled, location, expected) in [
             (true, true, found(), "http://dhcp.x/p.pac"),
             // A script that is configured, and one that is off.
             (false, true, found(), WELL_KNOWN),
             (true, false, found(), WELL_KNOWN),
             (true, true, None, WELL_KNOWN),
-            (true, true, Some(Some(" ".into())), WELL_KNOWN),
-            (false, true, Some(None), WELL_KNOWN),
+            (true, true, Some(text(" ")), WELL_KNOWN),
+            (false, true, Some(Value::Other), WELL_KNOWN),
         ] {
-            assert_eq!(discovered(discovery, enabled, location).unwrap(), expected);
+            assert_eq!(ask(discovery, enabled, location).unwrap(), expected);
         }
         assert!(matches!(
-            discovered(true, true, Some(None)),
+            ask(true, true, Some(Value::Other)),
             Err(Error::NativePac(NativePacFailure::ScriptLocation))
         ));
+        assert_eq!(discovered(&Settings::default()).unwrap(), WELL_KNOWN);
     }
 
     /// What a script that ran and failed can look like is never unreachable.
@@ -141,25 +160,32 @@ mod tests {
             ("NSPOSIXErrorDomain", 1, false),
             ("", -1003, false),
         ] {
-            let failed = Outcome::Failed {
-                domain: domain.into(),
-                code,
-            };
-            match judge(failed) {
-                Ok(Pac::Unreachable) => assert!(expected, "{domain} {code}"),
-                Err(Error::NativePac(NativePacFailure::CfNetwork { code: told, .. })) => {
-                    assert!(!expected, "{domain} {code}");
-                    assert_eq!(told, code);
+            // A script that is there already is never out of reach.
+            for (source, expected) in [
+                (named(), expected),
+                (Source::Detect, expected),
+                (Source::Text(String::new()), false),
+            ] {
+                let failed = Outcome::Failed {
+                    domain: domain.into(),
+                    code,
+                };
+                match judge(failed, &source) {
+                    Ok(Pac::Unreachable) => assert!(expected, "{source:?} {domain} {code}"),
+                    Err(Error::NativePac(NativePacFailure::CfNetwork { code: told, .. })) => {
+                        assert!(!expected, "{source:?} {domain} {code}");
+                        assert_eq!(told, code);
+                    }
+                    other => panic!("{source:?} {domain} {code}: {other:?}"),
                 }
-                other => panic!("{domain} {code}: {other:?}"),
             }
         }
         assert!(matches!(
-            judge(Outcome::Silent),
+            judge(Outcome::Silent, &named()),
             Err(Error::NativePac(NativePacFailure::NoCfNetworkAnswer))
         ));
         assert!(matches!(
-            judge(Outcome::Expired),
+            judge(Outcome::Expired, &named()),
             Err(Error::NativePac(NativePacFailure::CfNetworkWait))
         ));
     }
@@ -168,12 +194,12 @@ mod tests {
     fn an_answer_without_a_usable_route_is_an_error() {
         for routes in [vec![], vec![None], vec![None, Some(Route::Direct)]] {
             assert!(matches!(
-                judge(Outcome::Answered(routes)),
+                judge(Outcome::Answered(routes), &named()),
                 Err(Error::Script(ScriptFailure::UnusableAnswer))
             ));
         }
         assert!(matches!(
-            judge(Outcome::Answered(vec![Some(Route::Direct), None])),
+            judge(Outcome::Answered(vec![Some(Route::Direct), None]), &named()),
             Ok(Pac::Routes(routes)) if routes == [Route::Direct]
         ));
     }

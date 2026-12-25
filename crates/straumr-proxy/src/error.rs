@@ -44,6 +44,8 @@ pub enum Error {
     },
     /// The `kioslaverc` files of KDE could not be read.
     KdeSettings(SettingsFileFailure),
+    /// System Configuration of macOS did not give its proxy settings.
+    MacOsSettings(MacOsSettingsFailure),
     /// A cached system settings read failure.
     SystemRead(std::sync::Arc<Error>),
     /// WinHTTP could not return the current user's proxy configuration.
@@ -171,6 +173,7 @@ impl Error {
             | Self::InvalidSystemSettings(_)
             | Self::SettingsProgram { .. }
             | Self::KdeSettings(_)
+            | Self::MacOsSettings(_)
             | Self::SystemRead(_)
             | Self::WinHttpSettings(_)
             | Self::OriginTls(_)
@@ -515,7 +518,6 @@ pub enum NativePacFailure {
     /// The wait for WinHTTP's callback ran out of time.
     WinHttpWait,
     WinHttpCallbackLost,
-    NoSystemSettings,
     /// CFNetwork did not start, or gave neither an answer nor an error.
     NoCfNetworkAnswer,
     /// CFNetwork reported this error. Some of its codes do not say whether the
@@ -527,6 +529,8 @@ pub enum NativePacFailure {
     /// The wait for CFNetwork's answer ran out of time.
     CfNetworkWait,
     ScriptLocation,
+    /// Too many other evaluations are not over yet. This one was not begun.
+    CfNetworkCapacity,
     /// The system refused the thread that asks CFNetwork.
     CfNetworkThread,
     CfNetworkPanicked,
@@ -550,7 +554,6 @@ impl fmt::Display for NativePacFailure {
             Self::WinHttpStart => f.write_str("WinHTTP did not start"),
             Self::WinHttpWait => f.write_str("WinHTTP evaluation timed out"),
             Self::WinHttpCallbackLost => f.write_str("WinHTTP evaluation callback disconnected"),
-            Self::NoSystemSettings => f.write_str("no system proxy settings"),
             Self::NoCfNetworkAnswer => f.write_str("no answer from CFNetwork"),
             Self::CfNetwork { domain, code } => write!(
                 f,
@@ -558,6 +561,9 @@ impl fmt::Display for NativePacFailure {
             ),
             Self::CfNetworkWait => f.write_str("CFNetwork evaluation timed out"),
             Self::ScriptLocation => f.write_str("script location"),
+            Self::CfNetworkCapacity => {
+                f.write_str("too many other CFNetwork evaluations are not over")
+            }
             Self::CfNetworkThread => f.write_str("no thread for the CFNetwork evaluation"),
             Self::CfNetworkPanicked => f.write_str("CFNetwork evaluation thread panicked"),
         }
@@ -570,19 +576,20 @@ impl fmt::Display for NativePacFailure {
 pub enum SettingsHelper {
     Gsettings,
     Nmcli,
-    Scutil,
     #[cfg(test)]
     #[doc(hidden)]
     Test(&'static str),
 }
 impl SettingsHelper {
     /// The program that is run.
-    #[cfg(any(unix, all(feature = "pac", any(test, not(windows)))))]
+    #[cfg(any(
+        all(unix, any(test, not(target_os = "macos"))),
+        all(feature = "pac", any(test, not(any(windows, target_os = "macos"))))
+    ))]
     pub(crate) fn command(self) -> &'static str {
         match self {
             Self::Gsettings => "gsettings",
             Self::Nmcli => "nmcli",
-            Self::Scutil => "/usr/sbin/scutil",
             #[cfg(test)]
             Self::Test(program) => program,
         }
@@ -593,7 +600,6 @@ impl fmt::Display for SettingsHelper {
         f.write_str(match self {
             Self::Gsettings => "gsettings",
             Self::Nmcli => "nmcli",
-            Self::Scutil => "scutil",
             #[cfg(test)]
             Self::Test(program) => program,
         })
@@ -619,7 +625,6 @@ pub enum SettingsProgramFailure {
     InvalidUtf8,
     /// It ended with this exit code, or by a signal if there is none.
     Exit(Option<i32>),
-    Unavailable,
 }
 
 impl fmt::Debug for SettingsProgramFailure {
@@ -638,7 +643,6 @@ impl fmt::Debug for SettingsProgramFailure {
             Self::Deadline => "Deadline",
             Self::OutputLimit => "OutputLimit",
             Self::InvalidUtf8 => "InvalidUtf8",
-            Self::Unavailable => "Unavailable",
         })
     }
 }
@@ -658,7 +662,38 @@ impl fmt::Display for SettingsProgramFailure {
             Self::InvalidUtf8 => "output is not UTF-8",
             Self::Exit(Some(code)) => return write!(f, "failed with exit code {code}"),
             Self::Exit(None) => "was ended by a signal",
-            Self::Unavailable => "did not return settings",
+        })
+    }
+}
+
+/// Why System Configuration of macOS gave no proxy settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum MacOsSettingsFailure {
+    /// They could not be asked for, with the status of `SCError`.
+    Store(i32),
+    /// What it gave cannot be read.
+    Unreadable,
+    /// The time for the lookup was over.
+    Deadline,
+    /// There was no thread to read them on.
+    WorkerStart,
+    /// The thread that read them is gone.
+    Stopped,
+    /// Too many other reads have not come back yet. This one was not begun.
+    ReaderCapacity,
+}
+impl fmt::Display for MacOsSettingsFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Store(status) => {
+                return write!(f, "could not be asked for (status {status})");
+            }
+            Self::Unreadable => "cannot be read",
+            Self::Deadline => "were not read within the deadline",
+            Self::WorkerStart => "there was no thread to read them",
+            Self::Stopped => "reading them was broken off",
+            Self::ReaderCapacity => "too many other reads have not come back",
         })
     }
 }
@@ -741,6 +776,7 @@ impl fmt::Debug for Error {
                 .field("cause", cause)
                 .finish(),
             Self::KdeSettings(e) => one(f, "KdeSettings", e),
+            Self::MacOsSettings(why) => one(f, "MacOsSettings", why),
             Self::SystemRead(e) => one(f, "SystemRead", e),
             Self::WinHttpSettings(code) => one(f, "WinHttpSettings", code),
             Self::Io(e) => one(f, "Io", &SafeDebug(e)),
@@ -799,6 +835,7 @@ impl fmt::Display for Error {
                 f.write_str("the proxy settings of the system could not be read")
             }
             Self::KdeSettings(cause) => write!(f, "kioslaverc: {cause}"),
+            Self::MacOsSettings(cause) => write!(f, "the proxy settings of macOS: {cause}"),
             Self::WinHttpSettings(code) => write!(
                 f,
                 "WinHttpGetIEProxyConfigForCurrentUser failed with code {code}"
@@ -892,6 +929,7 @@ impl std::error::Error for Error {
             | Self::ProxyTls { source: e, .. } => Some(e),
             Self::SettingsProgram { .. }
             | Self::KdeSettings(_)
+            | Self::MacOsSettings(_)
             | Self::Invalid(_)
             | Self::Unsupported(_)
             | Self::InvalidEnvironment(_)
@@ -939,6 +977,7 @@ impl Error {
             // The detail is in the wrapped error; io has no kind for these.
             Self::SettingsProgram { .. }
             | Self::KdeSettings(_)
+            | Self::MacOsSettings(_)
             | Self::SystemRead(_)
             | Self::WinHttpSettings(_)
             | Self::ProxyTls { .. }

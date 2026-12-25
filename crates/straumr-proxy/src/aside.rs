@@ -49,7 +49,10 @@ pub(crate) fn aside<T: Send + 'static>(
 }
 
 /// Why a source was not read to its end.
-#[cfg(any(unix, all(feature = "pac", any(test, not(windows)))))]
+#[cfg(any(
+    all(unix, any(test, not(target_os = "macos"))),
+    all(feature = "pac", any(test, not(any(windows, target_os = "macos"))))
+))]
 #[derive(Debug)]
 pub(crate) enum Unread {
     Expired,
@@ -59,7 +62,10 @@ pub(crate) enum Unread {
 
 /// All of `source`, if that is at most `limit` bytes. It is read into one wiped
 /// allocation, since settings can hold a password.
-#[cfg(any(unix, all(feature = "pac", any(test, not(windows)))))]
+#[cfg(any(
+    all(unix, any(test, not(target_os = "macos"))),
+    all(feature = "pac", any(test, not(any(windows, target_os = "macos"))))
+))]
 pub(crate) fn read_within(
     mut source: impl io::Read,
     limit: usize,
@@ -173,7 +179,10 @@ mod tests {
         }
     }
 
-    #[cfg(any(unix, all(feature = "pac", any(test, not(windows)))))]
+    #[cfg(any(
+        all(unix, any(test, not(target_os = "macos"))),
+        all(feature = "pac", any(test, not(any(windows, target_os = "macos"))))
+    ))]
     #[test]
     fn a_source_is_read_up_to_its_limit() {
         let end = Cutoff::after(Arc::new(SystemClock), LONG);

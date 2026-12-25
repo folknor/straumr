@@ -123,7 +123,7 @@ Credentials in a proxy URL are percent-decoded. In a username or password:
 
 ## System settings
 
-Desktop helper programs (`scutil`, `gsettings`, `nmcli`) run in the
+Desktop helper programs (`gsettings`, `nmcli`) run in the
 application's environment (inheriting `PATH` and desktop session variables,
 with `LC_ALL=C.UTF-8` and `LANGUAGE` removed). `ResolverBuilder::environment`
 controls proxy variables and desktop selection (`XDG_CURRENT_DESKTOP`,
@@ -163,8 +163,12 @@ matches hostnames without a dot.
 
 ### macOS (System Configuration)
 
-Read by running `scutil --proxy`. Only top-level values and arrays are read;
-per-interface nested dictionaries (`__SCOPED__`) are ignored.
+Read with `SCDynamicStoreCopyProxies`, which gives the settings that
+`scutil --proxy` prints. Only top-level values and arrays are read; per-interface
+nested dictionaries (`__SCOPED__`) are ignored. Settings that System
+Configuration cannot be asked for, or not in time, are an
+`Error::MacOsSettings` (wrapped in `Error::SystemRead`), never a direct
+connection.
 
 - Manual slots read `HTTPEnable`/`HTTPProxy`/`HTTPPort`,
   `HTTPSEnable`/`HTTPSProxy`/`HTTPSPort`, `FTPEnable`/`FTPProxy`/`FTPPort`, and
@@ -177,6 +181,13 @@ per-interface nested dictionaries (`__SCOPED__`) are ignored.
   discovered URL in `ProxyAutoConfigURLString` with `ProxyAutoConfigEnable`
   set. `straumr-proxy` treats that as discovery only, not a configured PAC
   script, so `PacFailure::Error` will not fail on networks that have no script.
+- A configured PAC script is a location (`ProxyAutoConfigURLString`) or, as a VPN
+  profile can have it, the text itself (`ProxyAutoConfigJavaScript`). The location
+  takes precedence. `configd` never publishes a text for discovery, so a text
+  counts as configured, and discovery is not asked before it. While discovery is
+  off, an enabled script whose location or text is missing or blank fails every
+  target with `Error::InvalidSystemSettings`, and so does a blank text while it is
+  on.
 
 ### GNOME, MATE, KDE, and NetworkManager
 
@@ -257,7 +268,11 @@ Windows (WinHTTP) and macOS (CFNetwork) fetch and run system PAC scripts and
 which embeds the Boa JavaScript engine. **The dependency on Boa is probably
 temporary.** Without `pac` on those platforms, a configured PAC script fails
 with `Error::MissingEngine`, and WPAD discovery counts as having found nothing.
-`Resolver::pac_script` (inline script text) requires `pac` on every platform.
+
+A script given as text (`Resolver::pac_script`, `PacSource::Text`) is run by
+CFNetwork on macOS, also with the `pac` feature on. On every other platform,
+Windows included, it requires `pac`. Without it the lookup fails with
+`Error::MissingEngine`.
 
 ### Security and resource limits in Boa
 
@@ -300,7 +315,9 @@ left-or where skipping an earlier entry would leave `DIRECT` first-fails with
 - **macOS error classification**: CFNetwork permits fallback only for specific
   reachability error codes (`NSURLErrorDomain` / `kCFErrorDomainCFNetwork`
   codes `-1003`, `-1004`, `-1005`, `-1006`, `-1009`, and CFNetwork host lookup
-  codes `1` and `2`). Other failures return `NativePacFailure::CfNetwork`.
+  codes `1` and `2`). Other codes return `NativePacFailure::CfNetwork`, and
+  so does every code for a script given as text, which has no server to reach: no
+  failure of such a script permits fallback.
 - **Redirects to unreachable hosts**: Boa follows up to 3 redirects and reports
   `PacFetchFailure::Redirect` when a reachable PAC server redirects to an
   unreachable destination. WinHTTP and CFNetwork do not distinguish that from

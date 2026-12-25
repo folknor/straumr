@@ -19,7 +19,7 @@ it, picks the script. It can use up the memory of the application. The README
 says so now, and advises to leave `pac` or discovery off on such networks.
 
 It concerns systems other than Windows and macOS, which run the scripts of the
-system natively, and `Resolver::pac_script` on all of them.
+system natively, and `Resolver::pac_script` on all but macOS.
 
 Engines looked at on 2026-12-23, from their documents only, none of them run:
 

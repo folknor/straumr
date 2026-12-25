@@ -52,6 +52,9 @@ REQUIRED = {
     "darwin": EVERYWHERE + VERIFIERS + [
         # Only CFNetwork itself can say what an exception to the proxy covers.
         "straumr-proxy system::cfnetwork::tests::exceptions_cover_what_cfnetwork_says",
+        # Nowhere else is a PAC script in the settings read and run.
+        "straumr-proxy system::cfnetwork::tests::a_script_in_the_settings_is_asked",
+        "straumr-proxy system::cfnetwork::tests::a_text_script_without_an_end_runs_out_of_time",
         # The Arm instructions themselves. Elsewhere the kernel runs over a model.
         "straumr-tls hash::sha512_arm::tests::instructions_match_the_model_and_the_standard",
         "straumr-tls hash::sha512::tests::every_kernel_matches_the_textbook_loop",

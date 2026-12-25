@@ -1064,9 +1064,14 @@ org.gnome.system.proxy.http authentication-password 's3cret'
             let kde = kde(&format!(
                 "[Proxy Settings]\nProxyType=1\nhttpProxy={host} {port}"
             ));
-            let mac = super::super::macos::settings(&format!(
-                "<dictionary> {{\n HTTPEnable : 1\n HTTPProxy : {host}\n HTTPPort : {port}\n}}"
-            ));
+            let mac = {
+                use super::super::macos::{Value, settings, tests as macos};
+                settings(&macos::of([
+                    ("HTTPEnable", Value::Number(1)),
+                    ("HTTPProxy", macos::text(host)),
+                    ("HTTPPort", Value::Number(port.parse().unwrap())),
+                ]))
+            };
             for settings in [linux, kde, mac] {
                 assert_eq!(settings.unwrap().manual(&target).is_err(), invalid);
             }

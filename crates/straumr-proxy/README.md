@@ -119,8 +119,9 @@ and `socks5h://` delegate DNS resolution to the proxy.
 Windows (WinHTTP) and macOS (CFNetwork) evaluate system PAC scripts natively.
 On other platforms, enable the `pac` feature (Boa engine); without it, a
 system-configured PAC script fails and WPAD discovery finds nothing.
-`Resolver::pac_script` requires `pac` on every platform. The dependency on Boa
-is probably temporary.
+A script given as text (`Resolver::pac_script`, `PacSource::Text`) runs natively
+on macOS and requires `pac` on every other platform, Windows included. The
+dependency on Boa is probably temporary.
 
 Boa bounds execution time and loop iterations, but not memory, and scripts run
 in-process. With WPAD auto-discovery enabled, the script URL may come from DHCP
