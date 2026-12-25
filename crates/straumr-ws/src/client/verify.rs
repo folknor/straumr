@@ -56,7 +56,7 @@ impl ClientHandshake {
         // members. Preserve even an empty Extensions field for rejection.
         // The accept value and selected protocol still match exactly.
         let headers = headers.into_iter().map(|(name, value)| {
-            let list = status == 101
+            let list = status == straumr_http_core::status::SWITCHING_PROTOCOLS
                 && (name.eq_ignore_ascii_case("upgrade")
                     || name.eq_ignore_ascii_case("connection")
                     || name.eq_ignore_ascii_case("sec-websocket-extensions"));
@@ -99,7 +99,7 @@ impl ClientHandshake {
             .opening
             .as_ref()
             .ok_or(ResponseRejected::MissingNonce)?;
-        if status != 101 {
+        if status != straumr_http_core::status::SWITCHING_PROTOCOLS {
             if response.is_informational() {
                 return Ok(None);
             }

@@ -13,7 +13,7 @@ use crate::{
 };
 use boa_engine::{
     Context, JsArgs, JsError, JsResult, JsString, JsValue, NativeFunction, Source as Code,
-    error::EngineError, js_string, object::builtins::JsFunction,
+    error::EngineError, object::builtins::JsFunction,
 };
 #[cfg(any(test, not(any(windows, target_os = "macos"))))]
 use futures_lite::{AsyncRead, AsyncWrite};
@@ -47,6 +47,8 @@ use std::{
 
 /// The date and time functions, which follow Chromium.
 const PRELUDE: &str = include_str!("prelude.js");
+/// The function that every script defines.
+const ENTRY_POINT: &str = "FindProxyForURL";
 // A timed-out lookup retains its permit until the system resolver returns.
 static DNS_LOOKUPS: async_lock::Semaphore = async_lock::Semaphore::new(limits::DNS_WORKERS);
 static SCRIPT_WORKERS: async_lock::Semaphore = async_lock::Semaphore::new(limits::SCRIPT_WORKERS);
@@ -268,7 +270,7 @@ fn work(
 fn entry(context: &mut Context) -> JsResult<JsFunction> {
     context
         .global_object()
-        .get(js_string!("FindProxyForURL"), context)?
+        .get(JsString::from(ENTRY_POINT), context)?
         .as_object()
         .and_then(JsFunction::from_object)
         .ok_or_else(|| JsError::from_opaque(JsValue::undefined()))
@@ -919,7 +921,7 @@ fn load_guessed(url: &str, budget: &Cutoff, runtime: &Runtime) -> Loaded {
         // neither says which one is a script. The name of its function does.
         // What is missed is a broken script that nowhere spells that name.
         Loaded::Failed(Cause::Evaluate(ScriptFailure::DoesNotLoad))
-            if !document.declared && !text.contains("FindProxyForURL") =>
+            if !document.declared && !text.contains(ENTRY_POINT) =>
         {
             Loaded::Unreachable
         }

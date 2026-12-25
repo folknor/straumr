@@ -14,8 +14,8 @@ pub(crate) use oid::is_canonical_oid;
 pub use oid::{encode_oid_arcs, oid_tlv, parse_oid};
 pub use pem::{base64_decode, base64_encode, pem_decode, pem_encode};
 pub use writer::{
-    encode_bit_string, encode_boolean, encode_context, encode_integer, encode_null,
-    encode_octet_string, encode_oid, encode_sequence, encode_string, encode_tlv,
+    encode_bit_string, encode_boolean, encode_context, encode_enumerated, encode_integer,
+    encode_null, encode_octet_string, encode_oid, encode_sequence, encode_string, encode_tlv,
 };
 
 /// DER tag bytes for the supported types.
@@ -47,8 +47,24 @@ pub mod tag {
     /// `SET` (constructed).
     pub const SET: u8 = 0x31;
 
+    /// ENUMERATED.
+    pub const ENUMERATED: u8 = 0x0a;
+    /// TeletexString.
+    pub const TELETEX_STRING: u8 = 0x14;
+    /// BMPString.
+    pub const BMP_STRING: u8 = 0x1e;
+    /// UniversalString.
+    pub const UNIVERSAL_STRING: u8 = 0x1c;
+
+    /// Primitive context-specific tag in short form.
+    pub const fn context_primitive(n: u8) -> u8 {
+        assert!(n < 31);
+        0x80 | n
+    }
+
     /// Constructed context-specific tag `[n]`.
     pub const fn context(n: u8) -> u8 {
+        assert!(n < 31);
         0xA0 | n
     }
 }
@@ -204,6 +220,14 @@ impl<'a> Reader<'a> {
             previous = current;
         }
         Ok(Self::new(bytes))
+    }
+
+    /// Reads one ENUMERATED octet. The status or reason decoder checks its code.
+    pub fn read_enumerated(&mut self) -> Result<u8, Error> {
+        match self.read_tlv(tag::ENUMERATED)? {
+            [value] => Ok(*value),
+            _ => Err(Error::Malformed),
+        }
     }
 
     /// Reads a tag-length-value with the given `expected_tag`, returning the
@@ -398,6 +422,24 @@ pub(crate) fn unsigned_u32(body: &[u8]) -> Result<Option<u32>, Error> {
 mod tests {
     use super::*;
     use alloc::vec;
+
+    #[test]
+    #[should_panic]
+    fn high_context_number_requires_long_form() {
+        encode_context(31, &[]);
+    }
+
+    #[test]
+    fn enumerated_status_range() {
+        for value in [0, 127] {
+            let der = encode_enumerated(value);
+            assert_eq!(Reader::new(&der).read_enumerated(), Ok(value));
+        }
+        for body in [&[][..], &[0, 1]] {
+            let der = encode_tlv(tag::ENUMERATED, body);
+            assert!(Reader::new(&der).read_enumerated().is_err());
+        }
+    }
 
     #[test]
     fn roundtrip_sequence_of_integers() {

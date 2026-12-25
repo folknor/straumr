@@ -794,7 +794,7 @@ fn both_engines_agree_on_handoff_and_leave_the_new_protocol_untouched() {
 }
 
 #[test]
-fn trace_never_sends_content_or_standard_credentials() {
+fn trace_never_sends_content_or_credentials() {
     let trace = || Request::new(straumr_http_core::Method::TRACE, "/").header("host", "a");
     let mut client = ClientConn::new();
     let mut out = Vec::new();
@@ -808,15 +808,21 @@ fn trace_never_sends_content_or_standard_credentials() {
             Err(UsageError::BodyNotAllowed)
         );
     }
-    for name in ["Authorization", "Proxy-Authorization", "cOoKiE"] {
+    for name in [
+        "Authorization",
+        "Proxy-Authorization",
+        "cOoKiE",
+        "X-Api-Key",
+    ] {
         assert_eq!(
             client.send_request(&trace().header(name, "value"), &mut out),
             Err(UsageError::TraceCredential)
         );
     }
     assert!(out.is_empty());
-    assert_eq!(client.send_request(&trace(), &mut out), Ok(None));
-    assert_eq!(out, b"TRACE / HTTP/1.1\r\nhost: a\r\n\r\n");
+    let plain = trace().header("x-id", "1");
+    assert_eq!(client.send_request(&plain, &mut out), Ok(None));
+    assert_eq!(out, b"TRACE / HTTP/1.1\r\nhost: a\r\nx-id: 1\r\n\r\n");
 }
 
 #[test]

@@ -346,11 +346,6 @@ fn parse_record_size_limit_raw(body: &[u8]) -> Result<u16, Error> {
     let mut c = ReadCursor::new(body);
     let v = c.u16()?;
     c.expect_empty()?;
-    // RFC 8449 §4: "endpoints MUST NOT send a value smaller than 64" and a
-    // receiver treats one as `illegal_parameter`.
-    if v < 64 {
-        return Err(Error::IllegalParameter);
-    }
     Ok(v)
 }
 

@@ -347,7 +347,9 @@ impl Default for SettingValues {
 
 impl SettingValues {
     /// Applies every parameter of `settings` in order. The values were
-    /// checked when the frame was read.
+    /// checked when the frame was read. Use this for the final values only.
+    /// A connection must process each setting separately so intermediate
+    /// changes take effect even when a later entry overrides them.
     pub fn apply(&mut self, settings: &Settings<'_>) {
         for (id, value) in settings.iter() {
             self.set(id, value);

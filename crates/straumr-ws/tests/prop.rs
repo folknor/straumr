@@ -642,7 +642,7 @@ proptest! {
             if r == Err(WsError::OutputFull) {
                 prop_assert_eq!(conn.output(), &before[..], "a refused send changes nothing");
             }
-            prop_assert!(conn.buffered_output() as u64 <= budget + 407);
+            prop_assert!(conn.buffered_output() as u64 <= budget + Limits::CONTROL_HEADROOM);
         }
     }
 
@@ -655,7 +655,7 @@ proptest! {
         steps in prop::collection::vec((0usize..126, 0usize..140, 0u64..40), 0..30),
     ) {
         let keepalive = straumr_ws::Keepalive::new()
-            .with_ping_interval(core::time::Duration::from_millis(20));
+            .with_ping_interval(straumr_ws::NonZeroDuration::new(core::time::Duration::from_millis(20)).unwrap());
         let mut conn = if client {
             Connection::client_with_seed([8; 32])
         } else {
@@ -678,7 +678,7 @@ proptest! {
             let _on_time_result = conn.on_time(straumr_ws::Millis(now));
             now += wait;
             let _on_time_result = conn.on_time(straumr_ws::Millis(now));
-            prop_assert!(conn.buffered_output() as u64 <= budget + 276);
+            prop_assert!(conn.buffered_output() as u64 <= budget + Limits::AUTOMATIC_HEADROOM);
             let n = written.min(conn.output().len());
             wire.extend_from_slice(&conn.output()[..n]);
             conn.advance_output(n);
@@ -741,7 +741,7 @@ proptest! {
     ) {
         use core::time::Duration;
         let k = straumr_ws::Keepalive::new()
-            .with_ping_interval(Duration::from_millis(ping))
+            .with_ping_interval(straumr_ws::NonZeroDuration::new(Duration::from_millis(ping)).unwrap())
             .with_idle_timeout(Duration::from_millis(idle));
         let mut conn = Connection::server().with_keepalive(k);
         let mut now = 0u64;

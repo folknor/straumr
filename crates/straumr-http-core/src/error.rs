@@ -103,7 +103,7 @@ pub enum PeerError {
     /// `Transfer-Encoding` is forbidden on this response, malformed, or
     /// cannot frame the body with one final `chunked` coding. A repeated
     /// `chunked` is refused even where no body follows (`HEAD` and 304).
-    /// Requests refuse empty list elements and responses tolerate at most 16.
+    /// Requests refuse empty list elements and responses tolerate a bounded number.
     InvalidTransferEncoding,
     /// A transfer coding before the final `chunked` (for example
     /// `gzip, chunked`). Answer 501. A `Transfer-Encoding` that does not end
@@ -174,10 +174,7 @@ impl PeerError {
             Self::InvalidTarget => "invalid request target",
             Self::InvalidVersion => "invalid HTTP version: expected HTTP/DIGIT.DIGIT",
             Self::UnsupportedVersion => "unsupported HTTP version: only HTTP/1.0 and HTTP/1.1",
-            Self::Http2Preface => {
-                "HTTP/2 connection preface on an HTTP/1.1 connection: route it to an HTTP/2 \
-                 engine or answer 505"
-            }
+            Self::Http2Preface => "this server speaks HTTP/1.1 here",
             Self::InvalidStatus => "invalid status code: expected three digits in 100..=599",
             Self::StartLineTooLong => "start line exceeds the configured limit",
             Self::HeadersTooLarge => "header section exceeds the configured byte limit",
@@ -204,9 +201,7 @@ impl PeerError {
             Self::InvalidChunkExtension => "invalid chunk extension",
             Self::InvalidChunkTerminator => "chunk data not followed by CRLF",
             Self::ChunkLineTooLong => "chunk-size line exceeds the configured limit",
-            Self::ChunkExtensionsTooLarge => {
-                "chunk extensions exceed the header byte limit for the message"
-            }
+            Self::ChunkExtensionsTooLarge => "chunk extensions exceed the limit for the message",
             Self::BodyTooLarge => "body exceeds the configured limit",
             Self::UnexpectedEof => "connection closed in the middle of a message",
             Self::UnexpectedData => "data received when no message was expected",
@@ -426,6 +421,19 @@ impl From<PeerError> for std::io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refusal_bodies_describe_the_peer_error() {
+        assert_eq!(
+            PeerError::Http2Preface.message(),
+            "this server speaks HTTP/1.1 here"
+        );
+        assert_eq!(
+            PeerError::ChunkExtensionsTooLarge.message(),
+            "chunk extensions exceed the limit for the message"
+        );
+    }
+
     const ALL: &[PeerError] = &[
         PeerError::InvalidStartLine,
         PeerError::InvalidMethod,

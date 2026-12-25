@@ -6,10 +6,7 @@
 //! here. It can only turn an accept into a refusal. Whatever cannot be verified
 //! is left to the platform.
 use crate::signature_registry::SignaturePolicy;
-use crate::tls::{
-    CertificateError, CertificateReason, PeerCertificates,
-    pki::{Fault, STAPLE_MAX_AGE},
-};
+use crate::tls::{CertificateError, CertificateReason, PeerCertificates, pki::Fault};
 use crate::x509::{Certificate, OcspCertStatus, OcspCheckOptions, OcspResponse, Time};
 use alloc::vec::Vec;
 
@@ -48,7 +45,7 @@ fn says_revoked(cert: &[u8], issuer: &[u8], response: &[u8], time: &Time) -> boo
         return false;
     };
     let policy = SignaturePolicy::default();
-    let options = OcspCheckOptions::new(&policy, time).with_max_age(STAPLE_MAX_AGE);
+    let options = OcspCheckOptions::new(&policy, time);
     matches!(
         response.check_for_cert_with_options(&cert, &issuer, &options),
         Ok(OcspCertStatus::Revoked { .. })

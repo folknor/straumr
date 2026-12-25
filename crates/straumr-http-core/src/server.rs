@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use crate::{
     CloseReason, Headers, HttpDate, Limits, PeerError, Persistence, RequestHead, Response, Span,
     UsageError, Version,
-    body::{BodyLength, BodyToken, Decoder, Encoder, Step},
+    body::{BodyLength, BodyToken, Decoder, Encoder, Step, TrailerMode},
     buffer::Buffer,
     fields::{
         check_advertised_protocols, check_response_field, check_trailers, check_upgrade_protocol,
@@ -275,7 +275,7 @@ pub struct ServerConn {
     resp: ResponsePhase,
     /// Cleared by `set_keep_alive(false)`: every later response closes.
     allow_keep_alive: bool,
-    report_trailers: bool,
+    trailer_mode: TrailerMode,
     requests_served: u64,
 }
 
@@ -385,7 +385,7 @@ impl ServerConn {
             state: RequestPhase::Preface,
             resp: ResponsePhase::Idle,
             allow_keep_alive: true,
-            report_trailers: false,
+            trailer_mode: TrailerMode::Discard,
             requests_served: 0,
         }
     }
@@ -609,7 +609,7 @@ impl ServerConn {
                 self.buf.is_eof(),
                 &self.limits,
                 &mut self.trailers,
-                self.report_trailers,
+                self.trailer_mode,
                 &mut framing_bytes,
             );
             self.buf.consume(framing_bytes);
@@ -1176,7 +1176,7 @@ impl ServerConn {
     /// assert_eq!(digest.as_deref(), Some(&b"sha-256=x"[..]));
     /// ```
     pub fn set_report_trailers(&mut self, report: bool) {
-        self.report_trailers = report;
+        self.trailer_mode = TrailerMode::reporting(report);
     }
 
     /// Returns the connection to its initial state for a new socket,

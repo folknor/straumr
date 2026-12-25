@@ -14,7 +14,7 @@
 //!   * If CRLs naming the issuer are present, at least one must be usable -
 //!     signed by an issuer permitted to sign CRLs under the key usage and
 //!     signature policy, current, and carrying a `cRLNumber`. Any usable
-//!     list can establish revocation ([`CertificateRevocationList::is_revoked`]).
+//!     list can establish revocation ([`CertificateRevocationList::contains_serial`]).
 //!   * RFC 5280 §5.1.2.5 has every CA state a `nextUpdate` and does not say
 //!     what to make of a list without one. Here such a list still revokes
 //!     what it names, and is not usable otherwise. That includes a

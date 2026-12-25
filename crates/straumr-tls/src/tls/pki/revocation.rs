@@ -54,8 +54,9 @@ impl OcspResponse {
     ///   is verified against the issuer, and has to carry the
     ///   `id-kp-OCSPSigning` EKU (RFC 6960 §4.2.2.2) and be inside its own
     ///   validity period.
-    /// - Freshness: requires `thisUpdate <= now` and (when present)
-    ///   `now < nextUpdate`.
+    /// - Freshness: requires `thisUpdate <= now` and `now < nextUpdate`. Without
+    ///   a `nextUpdate`, `thisUpdate` may be no older than the maximum age in
+    ///   `opts`.
     /// - Match: every `SingleResponse` about the certificate counts. A current
     ///   one that says revoked decides, and one that is not current is an
     ///   error even beside a good one.
@@ -293,12 +294,6 @@ fn check_responder(
     Ok(())
 }
 
-/// How long after its thisUpdate a response counts that names no nextUpdate, in
-/// seconds. It says that newer information is always to be had (RFC 6960 §4.2.2.1),
-/// so whoever staples an old one keeps something back. Firefox allows the same day.
-/// A revocation ages like the rest, since a hold can be lifted.
-pub(crate) const STAPLE_MAX_AGE: u64 = 24 * 60 * 60;
-
 /// A response as the peer sent it, for one certificate.
 pub(super) struct Staple {
     /// Position in the peer's chain of the entry that carried it. It names the
@@ -372,7 +367,7 @@ pub(super) fn check_staple(
         .time
         .instant()
         .ok_or_else(|| check(OcspCheckError::InvalidTime))?;
-    let opts = OcspCheckOptions::new(rules.policy, now).with_max_age(STAPLE_MAX_AGE);
+    let opts = OcspCheckOptions::new(rules.policy, now);
     let judge = |signer: Option<Embedded<'_>>, work: &mut super::search::SignatureWork| {
         // The memo is by key. Two certificates for that key may authorize
         // different uses, so check this on every path outside the memo.
@@ -1542,7 +1537,7 @@ mod tests {
         let mut store = RootCertStore::new();
         store.add_der(root.to_der().to_vec()).unwrap();
 
-        // CRL signed by the OTHER key, not the CA. is_revoked would say
+        // CRL signed by the OTHER key, not the CA. contains_serial would say
         // true, but the signature won't verify under the CA.
         let bogus_signer_key = crate::rsa::BoxedRsaPrivateKey::from_pkcs1_pem(include_str!(
             "../../../testdata/rsa2048_test_b.pem"

@@ -451,7 +451,7 @@ mod tests {
         Arc::new(Settings::new(cfg.clone()).unwrap())
     }
     fn home() -> Home {
-        Home::current(Driver::Tokio)
+        Home::current(Driver::Tokio).unwrap()
     }
     fn deadline() -> Cutoff {
         Cutoff::after(Driver::Tokio.clock(), Duration::from_secs(1))

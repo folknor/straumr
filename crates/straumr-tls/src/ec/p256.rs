@@ -20,6 +20,7 @@ use crate::bignum::safegcd::SafegcdModulus;
 use crate::bignum::{MontModulus, Uint};
 #[cfg(test)]
 use crate::ct::ConstantTimeEq;
+use crate::ct::barrier::{eq_mask, mask_from_bit};
 use crate::ct::{Choice, ConditionallySelectable};
 use crate::zeroize::Zeroize;
 
@@ -770,7 +771,7 @@ impl Zeroize for Jacobian {
 fn gather_affine(window: &[[u64; 8]], (index, neg): (u64, u64)) -> (Fe, Fe) {
     let mut sel = [0u64; 8];
     for (j, entry) in window.iter().enumerate() {
-        let mask = mask_eq(j as u64, index);
+        let mask = eq_mask(j as u64, index);
         for (s, e) in sel.iter_mut().zip(entry) {
             *s |= e & mask;
         }
@@ -872,22 +873,6 @@ impl Zeroize for OddScalar {
         self.k.zeroize();
         self.negate_result.zeroize();
     }
-}
-
-/// Returns an all-ones/all-zeros `u64` mask from a 0/1 bit, behind an
-/// optimisation barrier so the masked selects it feeds (digit signs, the
-/// final negation) cannot be lowered to a branch or conditional move on
-/// the secret bit.
-#[inline]
-fn mask_from_bit(bit: u64) -> u64 {
-    field::mask_from_bit(bit)
-}
-
-/// All-ones iff `a == b`, by arithmetic only.
-#[inline]
-fn mask_eq(a: u64, b: u64) -> u64 {
-    let x = a ^ b;
-    mask_from_bit(((x | x.wrapping_neg()) >> 63) ^ 1)
 }
 
 /// `−y` when `mask` is all-ones, `y` when it is zero (a masked select over

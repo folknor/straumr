@@ -261,7 +261,11 @@ impl fmt::Display for Violation {
             Self::TrailingBytes => f.write_str("a message has bytes left over"),
             Self::AttributeFlags(flags) => write!(f, "unknown attribute flags {flags:#x}"),
             Self::HandleTooLong => f.write_str("a handle is too long"),
-            Self::Version(version) => write!(f, "the server speaks SFTP version {version}, not 3"),
+            Self::Version(version) => write!(
+                f,
+                "the server speaks SFTP version {version}, not {}",
+                crate::proto::kinds::PROTOCOL_VERSION
+            ),
             Self::SecondVersion => f.write_str("a second version message"),
             Self::UnknownReply(id) => write!(f, "a reply to unknown request {id}"),
             Self::EarlyReply(op) => {

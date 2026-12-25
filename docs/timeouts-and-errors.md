@@ -67,7 +67,7 @@ Every timeout below accepts `Duration::MAX` to disable it.
 | Setting | Default | What it counts |
 | --- | --- | --- |
 | `TransportConfig::connection_timeout` | `None` | Whole connection lifetime from acceptance through queueing, TLS handshake, every exchange, and upgrades. The web servers and `web::serve_connection` drop an async handler that still waits then. Synchronous code cannot be interrupted. |
-| `TransportConfig::write_timeout` | 10 s | Whole final response on `blocking::Server` and `stub`; on `web` servers, the response head and again each 16 KiB block. On HTTP/2, each 16 KiB that the connection sends, and each 16 KiB of one reply for as long as only its own window holds it up (it is then reset with `CANCEL`). |
+| `TransportConfig::write_timeout` | 10 s | Whole final response on `blocking::Server` and `stub`; on `web` servers, the response head and again each block of `straumr_server::BLOCK` bytes (16 KiB). On HTTP/2, each such block that the connection sends, and each one of a reply for as long as only its own window holds it up (it is then reset with `CANCEL`). |
 | `TransportConfig::linger_timeout` | 1 s | Time to drain suspected unread client bytes during closing. `Duration::ZERO` disables discarding. On HTTP/2 also the time a client has to answer the `PING` that asks if it has read everything, see [below](#the-end-of-an-http2-connection). |
 | `TransportConfig::read_slice` | 100 ms | Interval between cancellation checks on interruptible blocking reads (capped at one day). |
 | `TransportConfig::tcp` (`keepalive`, `user_timeout_floor`) | `None` (blocking) / 60 s, 90 s (Tokio `web`) | OS TCP keepalive idle time and Linux `TCP_USER_TIMEOUT` floor. `None` or `Duration::MAX` keeps the OS default. |
@@ -78,7 +78,7 @@ Every timeout below accepts `Duration::MAX` to disable it.
 | `Admission::head_grace` | 2 s | Time a peer waiting for a head may hold its slot before being evicted for a queued peer. `Duration::MAX` evicts only idle connections. |
 | `Admission::drain_timeout` | 30 s | Time for admitted exchanges to finish after graceful `shutdown()`. |
 | `blocking::Config::body_timeout` | 30 s | Total time to collect an admitted request body, including interim responses. |
-| `web::Config::upload_timeout` | 30 s | Wait for each 16 KiB of decoded request body progress. It runs from a read that finds nothing until the next bytes or the end of the body come, also if that read was given up, for example by a `select`. It is checked when something comes or the body is read again. On HTTP/2 it no longer counts once the handler has answered. |
+| `web::Config::upload_timeout` | 30 s | Wait for each `straumr_server::BLOCK` bytes (16 KiB) of decoded request body progress. It runs from a read that finds nothing until the next bytes or the end of the body come, also if that read was given up, for example by a `select`. It is checked when something comes or the body is read again. On HTTP/2 it no longer counts once the handler has answered. |
 | `web::Config::upload_total` | `None` | Total time to read a request body. |
 | `web::Concurrency::with_queue` (`timeout`) | set by the caller | Wait for a place under the limit, until one is given to this caller. If none is in time, the answer is 503. `connection_timeout` and `drain_timeout` count this wait as well. |
 | `web::Config::silence` | 60 s | Per-read silence limit for async response body sources (including filters). |
@@ -91,7 +91,7 @@ Every timeout below accepts `Duration::MAX` to disable it.
 | --- | --- | --- |
 | `Dialer::with_timeout` (`dial` feature) | 30 s | Opening handshake from DNS lookup through proxy, TLS, and verified `101` response. (A connector such as `ProxyConnector` may enforce a shorter limit.) |
 | `Dialer::with_keepalive` (`dial` feature) | `Some(60 s)` | OS TCP keepalive idle time on dialled sockets. |
-| `Keepalive::with_ping_interval` | off | Silence without any incoming byte before queueing a Ping. |
+| `Keepalive::with_ping_interval` | off | Silence without any incoming byte before queueing a Ping. Never zero, by its type. |
 | `Keepalive::with_idle_timeout` | off | Silence without any incoming byte before failing with `WsError::IdleTimeout` (queues Close 1001). |
 | `Keepalive::with_close_timeout` | 5 s | Wait for the closing handshake, final writes, or shutdown after either side starts closing or a failure occurs (`WsError::CloseTimeout`). |
 | `Keepalive::with_message_timeout` | 60 s | Time a data message, frame header, or control frame may remain incomplete (`WsError::MessageTimeout`, queues Close 1008). |

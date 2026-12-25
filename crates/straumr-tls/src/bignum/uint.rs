@@ -318,7 +318,7 @@ impl<const LIMBS: usize> Uint<LIMBS> {
 
     /// Returns the bit length (position of the most significant set bit plus
     /// one); zero for a zero value. Not constant time - depends on the value.
-    pub fn bit_len(&self) -> usize {
+    pub const fn bit_len(&self) -> usize {
         let mut i = LIMBS;
         while i > 0 {
             i -= 1;

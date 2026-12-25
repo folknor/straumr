@@ -323,7 +323,7 @@ impl core::error::Error for OcspCheckError {
 ///
 /// Provide a verification time for both response freshness and delegated
 /// responder validity.
-/// The nonce and maximum age are optional.
+/// The nonce is optional. The maximum age has a default.
 ///
 /// ```ignore
 /// let opts = OcspCheckOptions::new(&policy, &now)
@@ -339,9 +339,20 @@ pub struct OcspCheckOptions<'a> {
 }
 
 impl<'a> OcspCheckOptions<'a> {
+    /// How long after its `thisUpdate` a response counts that names no
+    /// `nextUpdate`, in seconds, unless [`with_max_age`](Self::with_max_age) says
+    /// otherwise. The handshake holds stapled responses to the same.
+    ///
+    /// Such a response says that newer information is always to be had (RFC 6960
+    /// section 4.2.2.1), so whoever hands over an old one keeps something back.
+    /// Firefox allows the same day. A revocation ages like the rest, since a hold
+    /// can be lifted.
+    pub const DEFAULT_MAX_AGE: u64 = 24 * 60 * 60;
+
     /// New options gating every verified signature - the BasicOCSPResponse
     /// signature and any delegated-responder cert signature - by `policy`.
-    /// The same instant governs response freshness and responder validity.
+    /// The same instant governs response freshness and responder validity. A
+    /// response without `nextUpdate` counts for [`DEFAULT_MAX_AGE`](Self::DEFAULT_MAX_AGE).
     ///
     /// ```compile_fail
     /// use straumr_tls::{signature_registry::SignaturePolicy, x509::OcspCheckOptions};
@@ -353,7 +364,7 @@ impl<'a> OcspCheckOptions<'a> {
             policy,
             now,
             nonce: None,
-            max_age: None,
+            max_age: Some(Self::DEFAULT_MAX_AGE),
         }
     }
 
@@ -365,7 +376,8 @@ impl<'a> OcspCheckOptions<'a> {
         self
     }
 
-    /// Caps how old a response with **no `nextUpdate`** may be, in seconds.
+    /// Caps how old a response with **no `nextUpdate`** may be, in seconds, in
+    /// place of [`DEFAULT_MAX_AGE`](Self::DEFAULT_MAX_AGE).
     ///
     /// RFC 6960 §4.2.2.1 makes `nextUpdate` optional, and its absence means
     /// "newer status information is always available" - a responder saying
@@ -379,6 +391,14 @@ impl<'a> OcspCheckOptions<'a> {
     /// present it remains the responder-stated bound.
     pub fn with_max_age(mut self, max_age: u64) -> Self {
         self.max_age = Some(max_age);
+        self
+    }
+
+    /// Lets a response without `nextUpdate` count for ever. A captured `good` can
+    /// then be replayed for the life of the certificate, see
+    /// [`with_max_age`](Self::with_max_age).
+    pub fn without_max_age(mut self) -> Self {
+        self.max_age = None;
         self
     }
 }
@@ -414,11 +434,7 @@ impl OcspResponse {
     pub fn response_status(&self) -> Result<OcspResponseStatus, Error> {
         let mut outer = Reader::new(&self.der);
         let mut seq = outer.read_sequence()?;
-        let v = seq.read_tlv(0x0a)?; // ENUMERATED
-        if v.len() != 1 {
-            return Err(Error::Malformed);
-        }
-        OcspResponseStatus::from_u8(v[0])
+        OcspResponseStatus::from_u8(seq.read_enumerated()?)
     }
 
     /// Returns the inner BasicOCSPResponse DER, or `None` if
@@ -426,8 +442,8 @@ impl OcspResponse {
     fn basic_response_der(&self) -> Result<Option<&[u8]>, Error> {
         let mut outer = Reader::new(&self.der);
         let mut seq = outer.read_sequence()?;
-        let status = seq.read_tlv(0x0a)?;
-        if status.len() != 1 || status[0] != 0 {
+        let status = seq.read_enumerated()?;
+        if status != 0 {
             // Successful (= 0) is the only status that carries responseBytes.
             return Ok(None);
         }
@@ -882,14 +898,14 @@ fn read_single_response(reader: &mut Reader<'_>) -> Result<OcspSingleResponse, E
     let (status_tag, status_body) = s.read_any()?;
     let status = match status_tag {
         // [0] IMPLICIT NULL - primitive, empty body.
-        0x80 => {
+        t if t == tag::context_primitive(0) => {
             if !status_body.is_empty() {
                 return Err(Error::Malformed);
             }
             OcspCertStatus::Good
         }
         // [1] IMPLICIT SEQUENCE - RevokedInfo (constructed).
-        0xa1 => {
+        t if t == tag::context(1) => {
             let mut ri = Reader::new(status_body);
             let revocation_time = read_generalized_time(&mut ri)?;
             let mut reason = None;
@@ -897,11 +913,7 @@ fn read_single_response(reader: &mut Reader<'_>) -> Result<OcspSingleResponse, E
                 // [0] EXPLICIT CRLReason ::= ENUMERATED
                 let body = ri.read_tlv(tag::context(0))?;
                 let mut br = Reader::new(body);
-                let enum_body = br.read_tlv(0x0a)?;
-                if enum_body.len() != 1 {
-                    return Err(Error::Malformed);
-                }
-                reason = Some(CrlReason::from_u8(enum_body[0])?);
+                reason = Some(CrlReason::from_u8(br.read_enumerated()?)?);
                 br.finish()?;
             }
             // No trailing bytes inside RevokedInfo after the optional reason.
@@ -912,7 +924,7 @@ fn read_single_response(reader: &mut Reader<'_>) -> Result<OcspSingleResponse, E
             }
         }
         // [2] IMPLICIT NULL - primitive, empty body.
-        0x82 => {
+        t if t == tag::context_primitive(2) => {
             if !status_body.is_empty() {
                 return Err(Error::Malformed);
             }
@@ -1218,7 +1230,7 @@ impl OcspResponseBuilder {
         // CertStatus.
         let cert_status = match &self.status {
             // good [0] IMPLICIT NULL - primitive, empty body.
-            OcspCertStatus::Good => encode_tlv(0x80, &[]),
+            OcspCertStatus::Good => encode_tlv(tag::context_primitive(0), &[]),
             // revoked [1] IMPLICIT RevokedInfo - constructed SEQUENCE body.
             OcspCertStatus::Revoked {
                 revocation_time,
@@ -1227,13 +1239,13 @@ impl OcspResponseBuilder {
                 let mut ri = Vec::new();
                 ri.extend_from_slice(&revocation_time.to_generalized_time()?);
                 if let Some(r) = reason {
-                    let enumerated = encode_tlv(0x0a, &[*r as u8]);
+                    let enumerated = crate::der::encode_enumerated(*r as u8);
                     ri.extend_from_slice(&encode_context(0, &enumerated));
                 }
-                encode_tlv(0xa1, &ri)
+                encode_tlv(tag::context(1), &ri)
             }
             // unknown [2] IMPLICIT NULL - primitive, empty body.
-            OcspCertStatus::Unknown => encode_tlv(0x82, &[]),
+            OcspCertStatus::Unknown => encode_tlv(tag::context_primitive(2), &[]),
         };
 
         // SingleResponse body.
@@ -1336,7 +1348,7 @@ impl PreparedOcsp {
         let response_bytes = encode_sequence(&rb);
 
         // OCSPResponse ::= SEQUENCE { responseStatus, [0] responseBytes }.
-        let status = encode_tlv(0x0a, &[OcspResponseStatus::Successful as u8]);
+        let status = crate::der::encode_enumerated(OcspResponseStatus::Successful as u8);
         let mut out = Vec::new();
         out.extend_from_slice(&status);
         out.extend_from_slice(&encode_context(0, &response_bytes));
@@ -1860,7 +1872,8 @@ mod tests {
     /// Build a delegated OCSP responder cert (signed by `issuer_key`, carrying
     /// the `id-kp-OCSPSigning` EKU) whose own validity window is `validity`,
     /// plus a `good` OCSP response signed by that responder and embedding the
-    /// cert in `BasicOCSPResponse.certs[0]`.
+    /// cert in `BasicOCSPResponse.certs[0]`. It is of 2026-06-01 and names no
+    /// `nextUpdate`.
     fn delegated_good_response(
         issuer: &Certificate,
         leaf: &Certificate,
@@ -1890,7 +1903,7 @@ mod tests {
         )
         .expect("issue responder");
 
-        OcspResponseBuilder::good(leaf, issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
+        OcspResponseBuilder::good(leaf, issuer, Time::utc(2026, 6, 1, 0, 0, 0), None)
             .unwrap()
             .delegated_responder_cert(responder_cert.to_der().to_vec())
             .sign(&CertSigner::Ecdsa(&responder_key))
@@ -2111,7 +2124,7 @@ mod tests {
             &responder_extensions,
         )
         .expect("issue responder");
-        let resp = OcspResponseBuilder::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
+        let resp = OcspResponseBuilder::good(&leaf, &issuer, now.clone(), None)
             .unwrap()
             .delegated_responder_cert(responder_cert.to_der().to_vec())
             .sign(&CertSigner::Ecdsa(&responder_key))
@@ -2436,7 +2449,7 @@ mod tests {
 
         let now = Time::utc(2026, 1, 1, 0, 0, 0);
         let mut sr = cert_id;
-        sr.extend_from_slice(&encode_tlv(0x80, &[])); // good [0] IMPLICIT NULL
+        sr.extend_from_slice(&encode_tlv(tag::context_primitive(0), &[])); // good [0] IMPLICIT NULL
         sr.extend_from_slice(&now.to_generalized_time().unwrap()); // thisUpdate
         if !single_exts.is_empty() {
             sr.extend_from_slice(&encode_context(1, &ext_block(single_exts)));
@@ -2461,7 +2474,7 @@ mod tests {
         rb.extend_from_slice(&encode_octet_string(&basic));
         let response_bytes = encode_sequence(&rb);
 
-        let mut out = encode_tlv(0x0a, &[OcspResponseStatus::Successful as u8]);
+        let mut out = crate::der::encode_enumerated(OcspResponseStatus::Successful as u8);
         out.extend_from_slice(&encode_context(0, &response_bytes));
         OcspResponse::from_der(encode_sequence(&out)).expect("well-formed OCSPResponse")
     }
@@ -2513,10 +2526,7 @@ mod tests {
         assert_eq!(nonce_ok.responses().unwrap().len(), 1);
     }
 
-    /// LOW: a response with no `nextUpdate` states no expiry, so without an
-    /// explicit ceiling it stays replayable forever. `with_max_age` bounds it
-    /// against `thisUpdate`; the default (unset) stays permissive, since
-    /// omitting `nextUpdate` is conformant.
+    /// The default ceiling applies only when nextUpdate is absent.
     #[test]
     fn missing_next_update_bounded_by_max_age() {
         let (issuer, leaf, issuer_key) = issuer_and_leaf();
@@ -2531,17 +2541,16 @@ mod tests {
         let later = Time::utc(2026, 1, 3, 0, 0, 0);
         let policy = SignaturePolicy::modern();
 
-        // No ceiling configured: accepted (unchanged, conformant-responder
-        // behavior).
-        let lenient = OcspCheckOptions::new(&policy, &later);
+        // The ceiling taken off: accepted.
+        let lenient = OcspCheckOptions::new(&policy, &later).without_max_age();
         assert_eq!(
             resp.check_for_cert_with_options(&leaf, &issuer, &lenient)
                 .unwrap(),
             OcspCertStatus::Good
         );
 
-        // 1-day ceiling: the two-day-old staple is stale.
-        let strict = OcspCheckOptions::new(&policy, &later).with_max_age(86_400);
+        // The default of one day: the two-day-old response is stale.
+        let strict = OcspCheckOptions::new(&policy, &later);
         assert!(matches!(
             resp.check_for_cert_with_options(&leaf, &issuer, &strict),
             Err(OcspCheckError::MaxAgeExceeded)

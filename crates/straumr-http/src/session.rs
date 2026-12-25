@@ -3,7 +3,7 @@ use super::*;
 use crate::{
     body::Reader,
     client::Settings,
-    limits::{BODY_BLOCK, PUMP_STEPS_PER_POLL},
+    limits::{OUTPUT_HIGH_WATER, PUMP_STEPS_PER_POLL, READ_BLOCK, UPLOAD_BLOCK},
 };
 use futures_lite::{AsyncRead, AsyncWrite};
 use std::{
@@ -1162,7 +1162,9 @@ impl<Upload: Copy> Exchange<Upload> {
         let Some((upload, reader)) = &mut self.upload else {
             return Poll::Pending;
         };
-        if matches!(self.expect, Expectation::Waiting(_)) || wire.output().len() >= BODY_BLOCK {
+        if matches!(self.expect, Expectation::Waiting(_))
+            || wire.output().len() >= OUTPUT_HIGH_WATER
+        {
             return Poll::Pending;
         }
         let end = if self.answered {
@@ -1178,7 +1180,7 @@ impl<Upload: Copy> Exchange<Upload> {
             return Poll::Pending;
         }
         if self.pos == self.chunk.len() && !self.read {
-            self.chunk.resize(BODY_BLOCK, 0);
+            self.chunk.resize(UPLOAD_BLOCK, 0);
             self.pos = 0;
             match Pin::new(reader).poll_read(cx, &mut self.chunk) {
                 Poll::Ready(Ok(n)) => {
@@ -1481,7 +1483,7 @@ impl<E: Engine> Session<E> {
     /// Take one request from the queue. Returns whether anything was done.
     fn take(&mut self, now: Instant) -> bool {
         // A request that waits here can still be sent elsewhere.
-        let full = self.wire.output().len() >= BODY_BLOCK;
+        let full = self.wire.output().len() >= OUTPUT_HIGH_WATER;
         // A request with the wire to itself has times that cover this.
         if full && self.backlog.is_none() && self.wire.exclusive().is_none() {
             self.backlog = Some(Backlog {
@@ -1830,7 +1832,7 @@ impl<E: Engine> Session<E> {
             !complete
         });
         self.wire.consume(n, now);
-        if self.wire.output().len() < BODY_BLOCK {
+        if self.wire.output().len() < OUTPUT_HIGH_WATER {
             self.backlog = None;
         } else if let Some(backlog) = &mut self.backlog {
             backlog.byte = idle_end;
@@ -1894,20 +1896,20 @@ impl<E: Engine> Session<E> {
     /// reader can reduce the buffered count while the pump is reading.
     fn read_room(&self) -> usize {
         let Some((key, limit)) = self.wire.exclusive() else {
-            return BODY_BLOCK;
+            return READ_BLOCK;
         };
         let Some(x) = self.active.get(&key) else {
-            return BODY_BLOCK;
+            return READ_BLOCK;
         };
         let buffered = x.job.pipe().buffered.load(SeqCst);
         let room = limit.saturating_sub(buffered);
         // Small application reads must not turn into equally small socket
         // reads. Wait for half the pipe or a full block, whichever is less.
         // Only a nonempty pipe can be held back, so its reader can progress.
-        if room < (limit / 2).min(BODY_BLOCK) {
+        if room < (limit / 2).min(READ_BLOCK) {
             return 0;
         }
-        room.min(BODY_BLOCK)
+        room.min(READ_BLOCK)
     }
 
     fn io_progress(&mut self, now: Instant) {
@@ -2015,7 +2017,7 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
         ..
     } = &mut work;
     let mut alarm = Cutoff::after(Arc::clone(&clock), Duration::MAX).alarm();
-    let mut buf = vec![0; BODY_BLOCK];
+    let mut buf = vec![0; READ_BLOCK];
     let mut flush = false;
     let mut retried_read = false;
     let result: Result<()> = std::future::poll_fn(|cx| {
@@ -2489,7 +2491,7 @@ mod tests {
     /// The response can arrive before the pump looks at the upload again.
     #[test]
     fn a_body_of_known_length_ends_with_its_last_byte() {
-        let long = vec![b'x'; BODY_BLOCK];
+        let long = vec![b'x'; UPLOAD_BLOCK];
         let (mut w, mut reservation) = wired(h1);
         for body in [
             Body::bytes(b"abc"),
@@ -2518,7 +2520,11 @@ mod tests {
     fn an_upload_goes_on_until_its_last_byte_is_written() {
         let stuck = || {
             let (mut w, first) = wired(h1);
-            let call = w.queue(first, Deadline::NEVER, Body::bytes(vec![b'x'; BODY_BLOCK]));
+            let call = w.queue(
+                first,
+                Deadline::NEVER,
+                Body::bytes(vec![b'x'; UPLOAD_BLOCK]),
+            );
             let s = &mut w.work.session;
             assert!(s.take(w.now));
             let head = s.wire.output().len();
@@ -2530,7 +2536,7 @@ mod tests {
             x.written(head, Deadline::after(w.now, s.cfg.idle_timeout));
             x.head_end = Deadline::NEVER;
             s.wire.consume(head, w.now);
-            assert_eq!(s.wire.output().len(), BODY_BLOCK);
+            assert_eq!(s.wire.output().len(), UPLOAD_BLOCK);
             (w, call)
         };
         let (mut w, mut call) = stuck();
@@ -2949,14 +2955,18 @@ mod tests {
     fn a_request_that_cannot_go_out_is_refused_behind_a_full_queue() {
         let (mut w, first) = wired(h2);
         w.entry.capacity().set_max(2);
-        let _busy = w.queue(first, Deadline::NEVER, Body::bytes(vec![b'x'; BODY_BLOCK]));
+        let _busy = w.queue(
+            first,
+            Deadline::NEVER,
+            Body::bytes(vec![b'x'; UPLOAD_BLOCK]),
+        );
         let second = w.entry.reserve().unwrap();
         let s = &mut w.work.session;
         assert!(s.take(w.now));
         s.uploads(&mut Context::from_waker(std::task::Waker::noop()), &|| {
             w.now
         });
-        assert!(s.wire.output().len() >= BODY_BLOCK);
+        assert!(s.wire.output().len() >= OUTPUT_HIGH_WATER);
         let mut call = w.queue(second, Deadline::NEVER, Body::empty());
         let s = &mut w.work.session;
         assert!(!s.take(w.now), "there is no room for it yet");
@@ -2977,7 +2987,11 @@ mod tests {
             let (mut w, first) = wired(h2);
             w.entry.capacity().set_max(2);
             let second = w.entry.reserve().unwrap();
-            let _busy = w.queue(first, Deadline::NEVER, Body::bytes(vec![b'x'; BODY_BLOCK]));
+            let _busy = w.queue(
+                first,
+                Deadline::NEVER,
+                Body::bytes(vec![b'x'; UPLOAD_BLOCK]),
+            );
             let start = w.now;
             let s = &mut w.work.session;
             s.received(&[0, 0, 0, 4, 0, 0, 0, 0, 0], start).unwrap();
@@ -3005,7 +3019,7 @@ mod tests {
                     s.written(1, now);
                 }
             }
-            assert!(s.wire.output().len() >= BODY_BLOCK);
+            assert!(s.wire.output().len() >= OUTPUT_HIGH_WATER);
             assert!(s.judge(now, now).unwrap().acted);
             assert!(s.take(now));
             let error = call.answer().err().expect("an error");
@@ -3022,7 +3036,11 @@ mod tests {
     #[test]
     fn a_full_queue_leaves_what_is_under_way_alone() {
         let (mut w, first) = wired(h2);
-        let mut call = w.queue(first, Deadline::NEVER, Body::bytes(vec![b'x'; BODY_BLOCK]));
+        let mut call = w.queue(
+            first,
+            Deadline::NEVER,
+            Body::bytes(vec![b'x'; UPLOAD_BLOCK]),
+        );
         let start = w.now;
         let s = &mut w.work.session;
         assert!(s.take(start));
@@ -3042,7 +3060,11 @@ mod tests {
         assert_eq!(s.active.len(), 1);
 
         let (mut w, first) = wired(h2);
-        let _call = w.queue(first, Deadline::NEVER, Body::bytes(vec![b'x'; BODY_BLOCK]));
+        let _call = w.queue(
+            first,
+            Deadline::NEVER,
+            Body::bytes(vec![b'x'; UPLOAD_BLOCK]),
+        );
         let start = w.now;
         let s = &mut w.work.session;
         assert!(s.take(start));
@@ -3463,7 +3485,7 @@ mod tests {
         let (_, mut reader) = call.answer().unwrap();
         let mut frame = vec![0, 0x40, 0, 0, 0, 0, 0, 0, 1];
         frame.resize(9 + 16_384, b'x');
-        assert!(frame.len() > BODY_BLOCK);
+        assert!(frame.len() > READ_BLOCK);
         p.pass(IDLE);
         p.push(&frame);
         p.run();
@@ -3721,7 +3743,7 @@ mod tests {
             (&refusal[..1], false),
             (torn, false),
         ] {
-            let body = Body::bytes(vec![b'x'; BODY_BLOCK * 4]);
+            let body = Body::bytes(vec![b'x'; UPLOAD_BLOCK * 4]);
             let (mut p, mut call) = pumped(h1, Duration::MAX, body);
             p.script.0.lock().unwrap().breaks =
                 Some(parts.iter().map(|part| part.to_vec()).collect());
@@ -3777,7 +3799,7 @@ mod tests {
 
     #[test]
     fn small_http1_body_reads_refill_in_blocks() {
-        for limit in [2000, BODY_BLOCK * 3] {
+        for limit in [2000, READ_BLOCK * 3] {
             let small = |cfg: &Settings, now| {
                 let mut cfg = Config::clone(cfg);
                 cfg.limits.h1_read_ahead = limit;
@@ -3790,7 +3812,7 @@ mod tests {
             p.push(&vec![b'x'; n]);
             p.run();
             let (_, mut reader) = call.answer().unwrap();
-            let refill = (limit / 2).min(BODY_BLOCK);
+            let refill = (limit / 2).min(READ_BLOCK);
             for taken in 1..=refill {
                 assert_eq!(take(&mut reader, 1).unwrap(), b"x");
                 p.run();

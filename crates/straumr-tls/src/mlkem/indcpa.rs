@@ -27,7 +27,7 @@ use crate::{Zeroize, Zeroizing};
 /// Bytes per `ByteEncode₁₂` polynomial.
 pub(super) const POLYBYTES: usize = 384;
 /// SHAKE128 rate, the matrix-XOF squeeze block (divisible by 3).
-const XOF_BLOCK: usize = 168;
+const XOF_BLOCK: usize = Shake128::BLOCK_LEN;
 
 /// Rejection-samples one matrix entry from `SHAKE128(seed ‖ x ‖ y)`.
 fn gen_matrix_entry(seed: &[u8; 32], x: u8, y: u8, out: &mut Poly) {
@@ -68,7 +68,7 @@ fn gen_matrix_batched<P: Permute<L>, const K: usize, const L: usize>(
             msg[33] = y;
         }
         let msgs_ref: [&[u8]; L] = core::array::from_fn(|l| &msgs[l][..]);
-        let mut xof = KeccakXn::new(kernel, XOF_BLOCK, msgs_ref, 0x1F);
+        let mut xof = KeccakXn::shake128(kernel, msgs_ref);
         let mut blocks = [[0u8; MAX_RATE]; L];
         let mut ctrs = [0usize; L];
         while ctrs.iter().any(|&c| c < N) {
@@ -148,7 +148,7 @@ fn getnoise_xn<P: Permute<L>, const L: usize>(
         msg[32] = base + l as u8;
     }
     let refs: [&[u8]; L] = core::array::from_fn(|l| &msgs[l][..]);
-    let mut xof = KeccakXn::new(kernel, 136, refs, 0x1f);
+    let mut xof = KeccakXn::shake256(kernel, refs);
     let mut blocks = Zeroizing::new([[0; MAX_RATE]; L]);
     xof.squeeze_blocks(&mut blocks);
     for (p, block) in out.iter_mut().zip(blocks.iter()) {

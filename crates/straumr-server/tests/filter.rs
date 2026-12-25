@@ -334,7 +334,7 @@ fn a_panic_below_the_filters_fails_the_body() {
     thread_local! {
         static ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
-    const MORE: usize = (16 << 10) + 1;
+    const MORE: usize = straumr_server::BLOCK + 1;
     for filtered in [false, true] {
         let (tx, seen) = mpsc::channel();
         let mut app = App::default();
@@ -388,7 +388,7 @@ fn a_panic_below_the_filters_fails_the_body() {
 /// Too much from a source is noticed before any of what waits goes out.
 #[test]
 fn a_filter_sees_nothing_past_the_declared_length() {
-    const BLOCK: usize = 16 << 10;
+    use straumr_server::BLOCK;
     let reply = || {
         Reply::writer(ok(), Some(BLOCK as u64), |out| {
             out.write_all(&[b'x'; BLOCK])?;

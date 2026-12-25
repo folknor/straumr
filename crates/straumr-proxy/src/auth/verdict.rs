@@ -1,4 +1,5 @@
 use super::{Answer, Challenges, Next, Nonces, Seen, Session, Stale};
+use straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED;
 
 /// Credentials on a completed request, excluding caller-provided headers.
 #[derive(Clone, Copy)]
@@ -57,14 +58,14 @@ impl LoginVerdict {
         seen: &Seen,
     ) -> (Self, Option<Next>) {
         let disclosed = !matches!(sent, Sent::Anonymous);
-        let verdict = match status.as_u16() {
-            200..=299 if disclosed => {
+        let verdict = match status {
+            _ if disclosed && status.class() == straumr_http_core::StatusClass::Success => {
                 if let Sent::Digest(answer) = sent {
                     nonces.succeeded(answer);
                 }
                 Self::Accepted
             }
-            407 => match (Session::pick(offers), sent) {
+            PROXY_AUTHENTICATION_REQUIRED => match (Session::pick(offers), sent) {
                 (Some((offer, stale)), Sent::Digest(answer)) => {
                     match nonces.challenged(answer, offer, stale) {
                         Stale::Refused => Self::Refused,

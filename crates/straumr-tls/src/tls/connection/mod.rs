@@ -824,7 +824,7 @@ impl Connection {
     }
 
     /// RFC 8449: `true` when both sides sent `record_size_limit`, so the
-    /// negotiated limits bind this connection. TLS 1.3 only.
+    /// negotiated limits bind this connection.
     pub fn record_size_limit_negotiated(&self) -> bool {
         self.session.seen().negotiated().record_size_limit
     }

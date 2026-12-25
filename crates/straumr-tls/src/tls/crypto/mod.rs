@@ -9,7 +9,6 @@ pub(crate) mod aead12;
 mod hash;
 pub(crate) mod kex;
 pub(crate) mod prf;
-pub(crate) mod record_prot;
 mod schedule;
 pub(crate) mod sign;
 mod suite;

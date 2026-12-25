@@ -22,9 +22,12 @@ impl Proxy {
         pair.extend_from_slice(&c.user);
         pair.push(b':');
         pair.extend_from_slice(&c.password);
-        let mut value =
-            http::HeaderValue::from_str(&format!("Basic {}", STANDARD.encode(pair.as_slice())))
-                .map_err(|_| Error::Invalid(crate::InvalidInput::BasicCredentials))?;
+        let mut value = http::HeaderValue::from_str(&format!(
+            "{} {}",
+            super::BASIC,
+            STANDARD.encode(pair.as_slice())
+        ))
+        .map_err(|_| Error::Invalid(crate::InvalidInput::BasicCredentials))?;
         value.set_sensitive(true);
         Ok(Some(value))
     }

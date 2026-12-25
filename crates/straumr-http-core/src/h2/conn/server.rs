@@ -19,6 +19,7 @@ pub enum ResponsePlan {
 }
 
 #[derive(Debug, Default)]
+// The public Sealed trait exposes this associated type through Role.
 pub struct ServerStream {
     priority: PriorityParams,
     /// An extended CONNECT's :protocol.

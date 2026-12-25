@@ -25,7 +25,15 @@ pub const MAX_HANDLE: usize = 256;
 const SPARE_DATA: usize = 4;
 
 /// The bytes of a message's length prefix.
-const PREFIX: usize = 4;
+pub(crate) const PREFIX: usize = std::mem::size_of::<u32>();
+
+pub(crate) const fn frame_len(body: usize) -> usize {
+    PREFIX + body
+}
+
+// Message type, request ID and length-prefixed handle.
+pub(crate) const MAX_CLOSE_FRAME: usize =
+    frame_len(1 + std::mem::size_of::<u32>() + frame_len(MAX_HANDLE));
 
 /// How much of what is not SFTP an error quotes.
 const QUOTED_TEXT: usize = 120;
@@ -339,10 +347,10 @@ impl Request<'_> {
             out.truncate(start);
             return Err(error);
         }
-        let length = out.len() - start - 4;
+        let length = out.len() - start - PREFIX;
         // RequestBody enforces MAX_PACKET, which fits in the length prefix.
         let length = u32::try_from(length).unwrap_or(u32::MAX);
-        out[start..start + 4].copy_from_slice(&length.to_be_bytes());
+        out[start..start + PREFIX].copy_from_slice(&length.to_be_bytes());
         Ok(())
     }
 

@@ -102,7 +102,7 @@ fn limits() -> Limits {
 
 fn keepalive() -> Keepalive {
     Keepalive::new()
-        .with_ping_interval(Duration::from_secs(30))
+        .with_ping_interval(straumr_ws::NonZeroDuration::new(Duration::from_secs(30)).unwrap())
         .with_idle_timeout(Duration::from_secs(600))
         .with_message_timeout(Duration::from_secs(120))
 }
@@ -169,7 +169,8 @@ fn test_soak_memory_bounded_no_growth() {
     let per_busy = 2
         * (INPUT
             + 2 * usize::try_from(MAX_MESSAGE).unwrap()
-            + 2 * (usize::try_from(MAX_OUTPUT).unwrap() + 407)
+            + 2 * (usize::try_from(MAX_OUTPUT).unwrap()
+                + usize::try_from(Limits::CONTROL_HEADROOM).unwrap())
             + 64 * 1024);
     let inline = pairs_n * 2 * std::mem::size_of::<Connection>();
     while started.elapsed() < Duration::from_secs(secs) {
@@ -234,8 +235,8 @@ fn test_soak_memory_bounded_no_growth() {
             for p in &pairs {
                 assert!(p.client.memory_in_use() <= per_busy / 2);
                 assert!(p.server.memory_in_use() <= per_busy / 2);
-                assert!(p.client.buffered_output() as u64 <= MAX_OUTPUT + 407);
-                assert!(p.server.buffered_output() as u64 <= MAX_OUTPUT + 407);
+                assert!(p.client.buffered_output() as u64 <= MAX_OUTPUT + Limits::CONTROL_HEADROOM);
+                assert!(p.server.buffered_output() as u64 <= MAX_OUTPUT + Limits::CONTROL_HEADROOM);
             }
             samples.push(used);
             if samples.len() % 60 == 1 {

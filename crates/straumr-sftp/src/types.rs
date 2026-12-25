@@ -429,7 +429,7 @@ pub(crate) fn validate_timeout(timeout: Duration) -> Result<()> {
     Ok(())
 }
 
-pub(crate) const DEFAULT_CHUNK: u32 = 32 * 1024;
+const DEFAULT_CHUNK: u32 = 32 * 1024;
 const DEFAULT_WINDOW: usize = 64;
 const DEFAULT_MAX_ENTRIES: usize = 1_000_000;
 

@@ -100,6 +100,11 @@ pub(crate) const fn mont_final_sub(n: &[Limb], t: &[Limb], ts: Limb, out: &mut [
 ///
 /// `const` so that [`MontModulus::new`] can run at compile time; at runtime
 /// the same code is constant time in `a`, `b` and `n`.
+///
+/// The curve engine in `ec::weierstrass` has a CIOS loop, [`add_mod`] and
+/// [`sub_mod`] of its own, on purpose. Its modulus is a compile-time constant
+/// that the loops specialise to, and its masks pass the `asm!` barrier, which a
+/// `const fn` cannot call. The width and the modulus are run-time data here.
 #[inline(always)]
 pub(crate) const fn mont_mul_kernel(
     n: &[Limb],

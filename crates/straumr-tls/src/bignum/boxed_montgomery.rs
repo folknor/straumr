@@ -76,7 +76,7 @@ fn add_mod_in_place(n: &[Limb], a: &mut [Limb], b: &[Limb], out: &mut [Limb]) {
 }
 
 /// `(a - b) mod n` for equal-length `a, b < n`.
-fn sub_mod_limbs(n: &[Limb], a: &[Limb], b: &[Limb]) -> Vec<Limb> {
+pub(super) fn sub_mod_limbs(n: &[Limb], a: &[Limb], b: &[Limb]) -> Vec<Limb> {
     let (diff, borrow) = sbb_limbs(a, b, 0);
     let diff = Zeroizing::new(diff);
     let (wrapped, _) = adc_limbs(&diff, n, 0);

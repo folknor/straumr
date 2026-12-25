@@ -201,6 +201,7 @@ impl Forwarded {
         asked: straumr_http::Dispatch,
     ) -> Result<()> {
         use straumr_http::Dispatch;
+        use straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED as REQUIRED;
         const REFUSED: Error = Error::AuthenticationRejected { remembered: false };
         // A proxy that did not wait for the whole request says nothing about the
         // login in it.
@@ -216,9 +217,9 @@ impl Forwarded {
         let Some(mut permit) = permit else {
             let sent = whole && !matches!(used, Used::Nothing(_));
             // Application-supplied authorization has no cached login.
-            return match (status.as_u16(), sent) {
-                (407, true) => Err(REFUSED),
-                (407, false) => Err(Error::AuthenticationRequired),
+            return match (status, sent) {
+                (REQUIRED, true) => Err(REFUSED),
+                (REQUIRED, false) => Err(Error::AuthenticationRequired),
                 _ => Ok(()),
             };
         };
@@ -227,7 +228,7 @@ impl Forwarded {
         if whole {
             permit.answered();
         }
-        let offers = if status == 407 {
+        let offers = if status == REQUIRED {
             Challenges::new(fields.iter().copied())
         } else {
             Challenges::default()
@@ -243,13 +244,15 @@ impl Forwarded {
         // The next request answers, with what is known by then.
         let (verdict, next) = LoginVerdict::judge(status, sent, &offers, &nonces, &seen);
         permit.record(verdict);
-        match (status.as_u16(), verdict) {
-            (407, LoginVerdict::Refused | LoginVerdict::Exhausted) => Err(REFUSED),
-            (407, _) if next.is_none() && offers.basic() && matches!(used, Used::Nothing(_)) => {
+        match (status, verdict) {
+            (REQUIRED, LoginVerdict::Refused | LoginVerdict::Exhausted) => Err(REFUSED),
+            (REQUIRED, _)
+                if next.is_none() && offers.basic() && matches!(used, Used::Nothing(_)) =>
+            {
                 let unusable = proxy.basic_authorization().err();
                 Err(unusable.unwrap_or(Error::AuthenticationRequired))
             }
-            (407, _) => Err(Error::AuthenticationRequired),
+            (REQUIRED, _) => Err(Error::AuthenticationRequired),
             _ => Ok(()),
         }
     }

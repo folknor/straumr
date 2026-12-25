@@ -162,7 +162,7 @@ impl Default for Config {
             exchange: crate::ExchangeConfig::default(),
             admission: crate::Admission::default(),
             collection_limit: crate::Limits::new().max_body(),
-            body_timeout: crate::DEFAULT_UPLOAD_TIMEOUT,
+            body_timeout: crate::DEFAULT_BODY_TIMEOUT,
             cancel_on_disconnect: false,
             disconnect_poll_interval: crate::NonZeroDuration::new(Duration::from_millis(5))
                 .unwrap(),
@@ -337,7 +337,20 @@ impl Driver {
                 Ok(UploadStep::End) => return Ok(Ok(body)),
                 Ok(UploadStep::Read(d, limit)) => {
                     if let Err(e) = self.receive(stream, conn, d, usize::MAX) {
-                        return Ok(Err(BodyError::read(e.error, limit)));
+                        self.io.remaining()?;
+                        // A phase deadline can still get a final response.
+                        let error = e.error;
+                        if !crate::exchange::phase_timeout(&error)
+                            && matches!(
+                                error.kind(),
+                                io::ErrorKind::ConnectionReset
+                                    | io::ErrorKind::ConnectionAborted
+                                    | io::ErrorKind::TimedOut
+                            )
+                        {
+                            return Err(Failed::new(crate::FailureCause::wire(&error), error));
+                        }
+                        return Ok(Err(BodyError::read(error, limit)));
                     }
                 }
                 Ok(UploadStep::Continue(d)) => {
@@ -454,24 +467,8 @@ impl Driver {
             self.collect(stream, conn, deadline, budget, expect)?
         };
         self.io.remaining()?;
-        match body {
-            // The peer is known to be gone, so no reply is worth asking for.
-            Err(BodyError::Io(e))
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::ConnectionReset
-                        | io::ErrorKind::ConnectionAborted
-                        | io::ErrorKind::TimedOut
-                ) =>
-            {
-                let cause = crate::FailureCause::wire(&e);
-                let error = std::sync::Arc::into_inner(e).expect("nobody was told of it");
-                return Err(Failed::new(cause, error));
-            }
-            Err(ref e) => {
-                self.io.upload_failure(e);
-            }
-            Ok(_) => {}
+        if let Err(e) = &body {
+            self.io.upload_failure(e);
         }
         let failed = body.is_err();
         self.io.phase(Phase::Completion);

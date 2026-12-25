@@ -1415,7 +1415,7 @@ fn informational_heads_forbid_content_length() {
         &[(b":status", b"103"), (b"content-length", b"0")],
         false,
     );
-    assert!(matches!(events.first(), Some(C::Rejected { .. })));
+    assert_eq!(events, rejected(Malformed::ContentLength));
 }
 
 #[test]
@@ -1802,16 +1802,22 @@ fn a_status_mark_survives_forwarding() {
 }
 
 #[test]
-fn trace_never_sends_content_or_standard_credentials() {
+fn trace_never_sends_content_or_credentials() {
     let mut client = ClientConn::new(Config::new());
     let trace = RequestParts {
         method: crate::Method::TRACE,
         ..get("/")
     };
     let before = client.output().len();
-    for name in ["Authorization", "Proxy-Authorization", "cOoKiE"] {
+    for field in [
+        HeaderField::new(b"Authorization", b"value"),
+        HeaderField::new(b"Proxy-Authorization", b"value"),
+        HeaderField::new(b"cOoKiE", b"value"),
+        HeaderField::new(b"X-Api-Key", b"value"),
+        HeaderField::sensitive(b"x-id", b"value"),
+    ] {
         let request = RequestParts {
-            fields: &[HeaderField::new(name.as_bytes(), b"value")],
+            fields: &[field],
             ..trace.clone()
         };
         assert_eq!(

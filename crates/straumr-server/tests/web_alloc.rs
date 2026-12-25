@@ -10,12 +10,12 @@ use std::{
     cell::Cell,
 };
 
+use straumr_server::BLOCK;
+
 struct Counting;
 
 /// A block of an upload, as `a_packet_goes_back_to_be_filled_again` sends it.
 const PACKET: usize = 512;
-/// A block of a response, as the server reads and writes one.
-const BLOCK: usize = 16 * 1024;
 
 struct Counters {
     measuring: Cell<bool>,
@@ -305,6 +305,7 @@ mod drive {
             m
         };
         let (few, many) = (run(10), run(40));
+        assert!(few.blocks > 0, "no block allocations observed");
         // The output collected here has to double twice more.
         let more = many.blocks - few.blocks;
         assert!(

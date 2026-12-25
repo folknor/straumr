@@ -49,6 +49,10 @@ struct Retry {
     remaining: Option<u64>,
 }
 
+// The names of the login fields of a proxy (RFC 9110 section 11.7).
+const PROXY_AUTHENTICATE: &str = "proxy-authenticate";
+const PROXY_AUTHORIZATION: &str = "Proxy-Authorization";
+
 fn response_error(error: PeerError) -> Error {
     Error::Protocol(ProxyViolation::HttpResponse(error))
 }
@@ -100,7 +104,7 @@ impl Connect {
     fn request(&mut self, authorization: Option<&[u8]>) -> Result<Vec<u8>> {
         let mut request = Request::connect(self.authority.view());
         if let Some(value) = authorization {
-            request = request.header("Proxy-Authorization", value);
+            request = request.header(PROXY_AUTHORIZATION, value);
         }
         for (name, value) in &self.proxy.connect_headers {
             request = request.header(name.as_str(), value.as_bytes());
@@ -154,7 +158,7 @@ impl Connect {
                 ClientEvent::Response(head) => match head.status() {
                     status if status.class() == straumr_http_core::StatusClass::Success => continue, // wait for Upgraded
                     straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED => {
-                        let offers = Challenges::new(head.header_all("proxy-authenticate"));
+                        let offers = Challenges::new(head.header_all(PROXY_AUTHENTICATE));
                         let reusable = head.persistence().is_keep_alive();
                         let remaining = head.content_length();
                         // First, so that no limit of ours hides a refusal.
@@ -207,7 +211,7 @@ impl Connect {
                         .conn
                         .response()
                         .ok_or(Error::Internal(Invariant::HttpEvent))?;
-                    let offers = Challenges::new(head.header_all("proxy-authenticate"));
+                    let offers = Challenges::new(head.header_all(PROXY_AUTHENTICATE));
                     let (verdict, token) =
                         self.login
                             .success(head.status(), &offers, &self.nonces, &self.seen)?;

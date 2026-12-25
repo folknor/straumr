@@ -1348,7 +1348,7 @@ mod tests {
     #[test]
     fn readiness_and_notification_claim_a_parked_task_once() {
         let (poller, watcher) =
-            Poller::start(Instant::now, Threads::default(), crate::ACCEPT_RETRY).unwrap();
+            Poller::start(Instant::now, Threads::default(), crate::DEFAULT_POLL_RETRY).unwrap();
         let (mut client, socket) = pair();
         let (sent, received) = mpsc::channel();
         poller.park(
@@ -1388,7 +1388,7 @@ mod tests {
     #[test]
     fn parks_expires_notifies_and_stops() {
         let (poller, watcher) =
-            Poller::start(Instant::now, Threads::default(), crate::ACCEPT_RETRY).unwrap();
+            Poller::start(Instant::now, Threads::default(), crate::DEFAULT_POLL_RETRY).unwrap();
         let (tx, rx) = mpsc::channel();
         let task = |tx: mpsc::Sender<(u64, Reason)>, key| -> Task {
             Box::new(move |why| tx.send((key, why)).unwrap())
@@ -1627,7 +1627,7 @@ mod tests {
             Instant::now()
         }
         let (poller, watcher) =
-            Poller::start(clock, Threads::default(), crate::ACCEPT_RETRY).unwrap();
+            Poller::start(clock, Threads::default(), crate::DEFAULT_POLL_RETRY).unwrap();
         let (tx, rx) = mpsc::channel();
         let (mut client, socket) = pair();
         for panics in 1..=3 {
@@ -1710,7 +1710,7 @@ mod tests {
     #[test]
     fn a_wait_always_ends_when_the_table_says() {
         let (poller, watcher) =
-            Poller::start(Instant::now, Threads::default(), crate::ACCEPT_RETRY).unwrap();
+            Poller::start(Instant::now, Threads::default(), crate::DEFAULT_POLL_RETRY).unwrap();
         // Nobody has parked yet. A deadline further away than what is noted
         // here wakes nobody up, so it had better be true.
         let start = Instant::now();
@@ -1888,7 +1888,7 @@ mod tests {
     #[test]
     fn parking_again_and_again_leaves_one_timer() {
         let (poller, watcher) =
-            Poller::start(Instant::now, Threads::default(), crate::ACCEPT_RETRY).unwrap();
+            Poller::start(Instant::now, Threads::default(), crate::DEFAULT_POLL_RETRY).unwrap();
         let (_client, socket) = pair();
         let late = until(Instant::now() + Duration::from_secs(3600));
         for _ in 0..100 {

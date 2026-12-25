@@ -95,7 +95,8 @@ pub struct Config {
     /// buffer exceeds it, release its storage and field index too, keeping
     /// only a pending CR. Defaults to zero.
     pub idle_buffer_bytes: usize,
-    /// Time waiting for each 16 KiB of decoded upload progress. It runs from a read
+    /// Time waiting for each [`crate::BLOCK`] bytes of decoded upload progress.
+    /// It runs from a read
     /// that finds nothing until more comes, also if that read is given up.
     pub upload_timeout: Duration,
     pub upload_total: Option<Duration>,

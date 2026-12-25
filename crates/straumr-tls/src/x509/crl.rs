@@ -46,7 +46,7 @@ use super::{
 };
 use crate::der::{
     Reader, encode_bit_string, encode_context, encode_integer, encode_octet_string,
-    encode_sequence, encode_tlv, oid_tlv, parse_oid, pem_decode, pem_encode, tag,
+    encode_sequence, oid_tlv, parse_oid, pem_decode, pem_encode, tag,
 };
 
 const PEM_LABEL: &str = "X509 CRL";
@@ -366,7 +366,7 @@ impl PreparedCrl {
 /// Encodes a `cRLReason` per-entry extension carrying an ENUMERATED.
 fn crl_reason_extension(reason: CrlReason) -> Vec<u8> {
     // ENUMERATED ::= a single-byte body for the reason code.
-    let enumerated = encode_tlv(0x0a, &[reason as u8]);
+    let enumerated = crate::der::encode_enumerated(reason as u8);
     let mut ext = oid_tlv(oid::CRL_REASON_CODE);
     ext.extend_from_slice(&encode_octet_string(&enumerated));
     encode_sequence(&ext)
@@ -867,15 +867,8 @@ impl CertificateRevocationList {
                         ext.finish()?;
                         if id == oid::CRL_REASON_CODE {
                             let mut vr = Reader::new(value);
-                            let enum_body = vr.read_tlv(0x0a)?;
-                            // ENUMERATED is single-byte in practice for the
-                            // values defined by RFC 5280 §5.3.1; reject out-
-                            // of-range codes (including the reserved value 7
-                            // and any unassigned value ≥ 11).
-                            if enum_body.len() != 1 {
-                                return Err(Error::Malformed.into());
-                            }
-                            let code = CrlReason::from_u8(enum_body[0])?;
+                            let code = CrlReason::from_u8(vr.read_enumerated()?)?;
+                            vr.finish()?;
                             reason = Some(code.in_complete_crl()?);
                         } else if id == OID_CERTIFICATE_ISSUER {
                             // Indirect CRLs are not supported; refuse the entry
@@ -912,11 +905,6 @@ impl CertificateRevocationList {
             .is_ok()
     }
 
-    /// Checks a big-endian serial, allowing one leading zero sign pad.
-    pub fn is_revoked(&self, serial_be: &[u8]) -> bool {
-        self.lists(SerialNumber::without_sign_pad(serial_be))
-    }
-
     /// Checks whether the CRL lists this serial number.
     pub fn contains_serial(&self, serial: &SerialNumber) -> bool {
         self.lists(serial.magnitude())
@@ -927,6 +915,7 @@ impl CertificateRevocationList {
 mod tests {
     use super::super::algorithm_identifier;
     use super::*;
+    use crate::der::encode_tlv;
     use crate::rsa::BoxedRsaPrivateKey;
     use crate::x509::{CertSigner, DistinguishedName, Validity};
 
@@ -1025,17 +1014,16 @@ mod tests {
         let issuer_pub = signer.public_key();
         crl.verify_signature_with(&issuer_pub).unwrap();
 
-        // is_revoked matches on the magnitude.
-        assert!(crl.is_revoked(&[0x01]));
-        assert!(crl.is_revoked(&[0x02, 0x03]));
-        // Strict-DER canonical comparison: a sign-protection 0x00 is
-        // transparently stripped, once.
-        assert!(crl.is_revoked(&[0x00, 0x01]));
-        assert!(!crl.is_revoked(&[0x00, 0x00, 0x01]));
+        // Lookup matches on the magnitude.
+        assert!(crl.contains_serial(&SerialNumber::from_magnitude(&[0x01])));
+        assert!(crl.contains_serial(&SerialNumber::from_magnitude(&[0x02, 0x03])));
+        // Fixed-width magnitudes can have multiple leading zeros.
+        assert!(crl.contains_serial(&SerialNumber::from_magnitude(&[0x00, 0x01])));
+        assert!(crl.contains_serial(&SerialNumber::from_magnitude(&[0x00, 0x00, 0x01])));
         // A different serial: not revoked.
-        assert!(!crl.is_revoked(&[0x07]));
-        assert!(!crl.is_revoked(&[0x02]));
-        assert!(!crl.is_revoked(&[0x02, 0x03, 0x00]));
+        assert!(!crl.contains_serial(&SerialNumber::from_magnitude(&[0x07])));
+        assert!(!crl.contains_serial(&SerialNumber::from_magnitude(&[0x02])));
+        assert!(!crl.contains_serial(&SerialNumber::from_magnitude(&[0x02, 0x03, 0x00])));
         assert!(crl.contains_serial(&SerialNumber::from_magnitude(&[0, 0, 2, 3])));
         assert!(!crl.contains_serial(&SerialNumber::from_magnitude(&[3])));
     }
@@ -1095,7 +1083,7 @@ mod tests {
                 .err(),
                 Some(Error::UnsupportedAlgorithm)
             );
-            assert!(crl.is_revoked(&[0x01]));
+            assert!(crl.contains_serial(&SerialNumber::from_magnitude(&[0x01])));
             // Two-phase: the same identifier, an external PSS signature.
             let prepared = build().prepare(alg_id).unwrap();
             let sig = signer.sign(prepared.tbs()).unwrap();
@@ -1300,8 +1288,7 @@ mod tests {
     }
 
     /// Lookups against a list of mixed widths in no particular order, zero
-    /// and a sign-padded serial among them: both entry points, the one pad
-    /// `is_revoked` strips, and the wire order `entries` keeps.
+    /// and a sign-padded serial among them: magnitude normalization, and the wire order `entries` keeps.
     #[test]
     fn lookups_over_an_unsorted_list() {
         let wire: [&[u8]; 6] = [
@@ -1329,13 +1316,13 @@ mod tests {
         ];
         assert_eq!(order, magnitudes.map(<[u8]>::to_vec));
         for (query, listed) in [
-            (&[][..], false),
+            (&[][..], true),
             (&[0x00], true),
             (&[0x00, 0x00], true),
-            (&[0x00, 0x00, 0x00], false),
+            (&[0x00, 0x00, 0x00], true),
             (&[0x80], true),
             (&[0x00, 0x80], true),
-            (&[0x00, 0x00, 0x80], false),
+            (&[0x00, 0x00, 0x80], true),
             (&[0x7f], true),
             (&[0x00, 0x7f], true),
             (&[0x01], false),
@@ -1346,7 +1333,11 @@ mod tests {
             (&[0x06], false),
             (&[0xff], false),
         ] {
-            assert_eq!(crl.is_revoked(query), listed, "{query:02x?}");
+            assert_eq!(
+                crl.contains_serial(&SerialNumber::from_magnitude(query)),
+                listed,
+                "{query:02x?}"
+            );
         }
         for magnitude in magnitudes {
             assert!(crl.contains_serial(&SerialNumber::from_magnitude(magnitude)));
@@ -1743,7 +1734,7 @@ mod tests {
             let parsed = CertificateRevocationList::from_der(crl.to_der().to_vec()).unwrap();
             parsed.verify_signature_with(&signer.public_key()).unwrap();
             assert_eq!(parsed.crl_number().unwrap(), Some(magnitude));
-            assert!(parsed.is_revoked(&[0x07]));
+            assert!(parsed.contains_serial(&SerialNumber::from_magnitude(&[0x07])));
             assert_eq!(parsed.entries().unwrap().len(), 1);
         }
 
@@ -1795,7 +1786,7 @@ mod tests {
         for (b, next) in [(b(), Some(until.clone())), (b().undated(), None)] {
             let crl = b.sign(&signer).unwrap();
             assert!(crl.entries().unwrap().is_empty());
-            assert!(!crl.is_revoked(&[0x42]));
+            assert!(!crl.contains_serial(&SerialNumber::from_magnitude(&[0x42])));
             assert_eq!(crl.next_update().unwrap(), next);
         }
     }

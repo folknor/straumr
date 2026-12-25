@@ -285,8 +285,9 @@ impl Request {
 
     /// Adds a header field, validated as for [`crate::Response::header`].
     /// TE requires a Connection option the serializer does not emit.
-    /// TRACE refuses authorization, proxy-authorization and cookie. Leave
-    /// out any other sensitive fields too (RFC 9110 section 9.3.8).
+    /// TRACE refuses a field whose name says that it carries credentials, see
+    /// [`trace_credential`](crate::fields::trace_credential). Leave out any other
+    /// sensitive fields too (RFC 9110 section 9.3.8).
     /// A second `host`, or a `host` value
     /// that is not `host[:port]`, is refused with [`UsageError::InvalidHost`].
     ///
@@ -304,7 +305,7 @@ impl Request {
                 Err(e) => self.error = Some(e),
                 Ok(_)
                     if self.method == Method::TRACE
-                        && crate::fields::trace_credential(name.as_bytes()) =>
+                        && crate::fields::trace_credential(name.as_bytes(), false) =>
                 {
                     self.error = Some(UsageError::TraceCredential);
                 }

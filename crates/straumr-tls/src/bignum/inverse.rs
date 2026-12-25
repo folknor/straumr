@@ -17,19 +17,10 @@
 )]
 
 use super::LIMB_BITS;
-use super::boxed::{BoxedUint, adc_limbs, sbb_limbs, select_limbs};
+use super::boxed::{BoxedUint, adc_limbs, sbb_limbs};
+use super::boxed_montgomery::sub_mod_limbs;
 use crate::ct::{Choice, ConstantTimeEq};
 use crate::zeroize::Zeroizing;
-use alloc::vec::Vec;
-
-/// `(a − b) mod m` on limb slices of equal length, `a, b < m`.
-fn sub_mod_limbs(a: &[u64], b: &[u64], m: &[u64]) -> Vec<u64> {
-    let (diff, borrow) = sbb_limbs(a, b, 0);
-    let diff = Zeroizing::new(diff);
-    let (fixed, _) = adc_limbs(&diff, m, 0);
-    let fixed = Zeroizing::new(fixed);
-    select_limbs(&fixed, &diff, Choice::from(borrow as u8))
-}
 
 /// `dst ← src` when `choice`, else unchanged (constant time).
 fn cmov(dst: &mut [u64], src: &[u64], choice: Choice) {
@@ -161,7 +152,7 @@ pub(crate) fn inv_mod_ct_boxed(e: &BoxedUint, phi: &BoxedUint) -> (BoxedUint, Ch
     let w = phi.limbs();
     let t = phi.reduce(e);
     let zero = alloc::vec![0u64; e.limbs()];
-    let neg_t = sub_mod_limbs(&zero, &t.limbs_at(e.limbs()), e.as_limbs());
+    let neg_t = sub_mod_limbs(e.as_limbs(), &zero, &t.limbs_at(e.limbs()));
     // When there is no inverse `y` is garbage, and the arithmetic below runs on it
     // regardless (same work).
     let (y, ok) = inv_mod_odd_ct_boxed(&BoxedUint::from_limbs(neg_t), e);
@@ -192,6 +183,7 @@ pub(crate) fn inv_mod_ct_boxed(e: &BoxedUint, phi: &BoxedUint) -> (BoxedUint, Ch
 mod tests {
     use super::*;
     use crate::bignum::test_support::inverse_oracle::inv_mod_boxed;
+    use alloc::vec::Vec;
 
     fn lcg(state: &mut u64) -> u64 {
         *state = state

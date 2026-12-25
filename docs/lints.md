@@ -159,6 +159,8 @@ In `brokkr.toml`, all text-only and fast:
   accelerated kernels inside the scheme `src/cpu.rs` describes, where the
   compiler compares a kernel's instructions with what was probed. They are
   tripwires for the ways around it, not the check itself.
+- `proxy-login-status-name`: `straumr-proxy` compares with the named status and
+  not with a bare 407. Comments and tests may write the number.
 - `tls-features` (a script check, `scripts/check_tls_features.py`): no
   `straumr-tls` cfg, doc or README names a Cargo feature the crate does not
   declare. The crate was cut from a larger one whose features its prose kept

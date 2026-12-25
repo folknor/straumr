@@ -791,7 +791,7 @@ mod tests {
     fn an_interrupted_blocking_read_ticks_as_of_its_beginning() {
         let conn = Connection::server().with_keepalive(
             crate::Keepalive::new()
-                .with_ping_interval(Duration::from_millis(10))
+                .with_ping_interval(crate::NonZeroDuration::new(Duration::from_millis(10)).unwrap())
                 .with_idle_timeout(Duration::from_millis(30)),
         );
         let mut d = Driver::new(conn, &[]);

@@ -49,6 +49,11 @@ Duplicates across sources are added once. Unparseable or unsupported entries
 `add_native_roots_reporting()`. An unreadable path named explicitly by
 `SSL_CERT_FILE` or `SSL_CERT_DIR` aborts loading.
 
+Bundles must be regular files of at most 16 MiB. Each hashed file must be
+a regular file of at most 1 MiB. An empty variable restores the defaults of its
+source. A nonempty directory list containing only separators selects no
+directories.
+
 Platform caveats:
 
 - **Windows and other non-Unix targets** have no built-in file locations.

@@ -5,7 +5,7 @@ use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
 use crate::{
     CloseReason, HandOff, Headers, Limits, PeerError, Persistence, Progress, Request, ResponseHead,
     TargetForm, UsageError,
-    body::{BodyLength, BodyToken, Decoder, Encoder, Step},
+    body::{BodyLength, BodyToken, Decoder, Encoder, Step, TrailerMode},
     buffer::Buffer,
     fields::check_trailers,
     grammar::{is_upgrade_protocol, protocol_matches},
@@ -462,7 +462,7 @@ pub struct ClientConn {
     queue: VecDeque<RequestPlan>,
     state: State,
     report_interim: bool,
-    report_trailers: bool,
+    trailer_mode: TrailerMode,
     leniency: ClientLeniency,
     folds: Folds,
 }
@@ -644,7 +644,7 @@ impl ClientConn {
             }),
             state: State::Idle,
             report_interim: false,
-            report_trailers: false,
+            trailer_mode: TrailerMode::Discard,
             leniency: ClientLeniency::new(),
             folds: Folds::Undecided,
         }
@@ -1273,7 +1273,7 @@ impl ClientConn {
                 self.buf.is_eof(),
                 &self.limits,
                 &mut self.trailers,
-                self.report_trailers,
+                self.trailer_mode,
                 &mut framing_bytes,
             );
             self.buf.consume(framing_bytes);
@@ -1438,7 +1438,7 @@ impl ClientConn {
     /// # Ok::<(), std::io::Error>(())
     /// ```
     pub fn set_report_trailers(&mut self, report: bool) {
-        self.report_trailers = report;
+        self.trailer_mode = TrailerMode::reporting(report);
     }
 
     /// When `true`, the bytes of every finished response (head, body, and

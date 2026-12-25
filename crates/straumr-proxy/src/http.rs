@@ -70,9 +70,10 @@ impl HttpConnector {
             shared_out: false,
             mode: Mode::for_request(self.forward, request, target),
         };
-        let secure = match request.origin.url().scheme() {
-            "http" => false,
-            "https" => true,
+        use straumr_http_core::WebScheme;
+        let secure = match WebScheme::parse(request.origin.url().scheme()) {
+            Some(WebScheme::Http) => false,
+            Some(WebScheme::Https) => true,
             _ => {
                 let error = Error::Invalid(crate::InvalidInput::TargetScheme);
                 return Err(ConnectError::without_route(error));
@@ -183,7 +184,12 @@ impl ForwardExchange for Prepared {
         let verdict = login.response(status, challenges, asked);
         let verdict = verdict.map_err(|e| call.failed(e));
         match call.routes.report(&call.target, verdict) {
-            Err(_) if call.refusals && status == 407 => Ok(()),
+            Err(_)
+                if call.refusals
+                    && status == straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED =>
+            {
+                Ok(())
+            }
             verdict => verdict.map_err(http_error),
         }
     }

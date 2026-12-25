@@ -203,7 +203,7 @@ struct Work {
 impl Default for Threads {
     /// Idle threads end after ten seconds.
     fn default() -> Self {
-        Self::new(Duration::from_secs(10))
+        Self::new(crate::DEFAULT_WORKER_IDLE_TIMEOUT)
     }
 }
 impl Threads {
@@ -899,7 +899,7 @@ impl ContextInfo {
 #[cfg(all(test, feature = "tokio"))]
 #[test]
 fn web_driver_wait_stop_observes_both_signals() {
-    let stop = crate::blocking::ShutdownHandle::default();
+    let stop = crate::blocking::ShutdownHandle::detached();
     let (tx, rx) = tokio::sync::watch::channel(false);
     let info = ContextInfo {
         stop: Some(super::StopToken::new(stop.clone())),

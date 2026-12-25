@@ -55,15 +55,10 @@ use crate::bignum::safegcd::SafegcdModulus;
 pub(crate) type Fe = Uint<4>;
 
 /// The prime `p = 2²⁵⁶ − 2²²⁴ + 2¹⁹² + 2⁹⁶ − 1` as little-endian 64-bit limbs.
-pub(crate) const P_LIMBS: [u64; 4] = [
-    0xFFFF_FFFF_FFFF_FFFF,
-    0x0000_0000_FFFF_FFFF,
-    0x0000_0000_0000_0000,
-    0xFFFF_FFFF_0000_0001,
-];
+pub(crate) const P_LIMBS: [u64; 4] = *P.as_limbs();
 
 /// The prime `p` as a [`Uint`].
-pub(crate) const P: Fe = Fe::from_limbs(P_LIMBS);
+pub(crate) const P: Fe = Fe::from_be_hex_const(super::CurveId::P256.params().p);
 
 /// `R mod p = 2²⁵⁶ − p = 2²²⁴ − 2¹⁹² − 2⁹⁶ + 1`: the Montgomery form of `1`.
 const R_LIMBS: [u64; 4] = [
@@ -97,7 +92,7 @@ const R3: Fe = mul_const(&R2, &R2);
 /// crate's optimisation barrier: without it LLVM sees a mask that is provably
 /// `0` or `−1` and lowers the masked selects below into a conditional
 /// move or branch on the bit. One barrier per selection.
-pub(crate) use crate::ct::barrier::mask_from_bit;
+use crate::ct::barrier::mask_from_bit;
 
 /// [`mask_from_bit`] without the barrier, for the `const` chain that
 /// derives compile-time constants (`R2`, `R3`, the Montgomery form of the

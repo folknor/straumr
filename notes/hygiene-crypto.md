@@ -273,33 +273,6 @@ Move: make `zeroize` a required method, or give the state types (`MdBuffer`,
 
 Enforceable: by the type in both variants.
 
-## CRY-010 - Spare capacity is wiped a byte at a time
-
-*From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
-
-`volatile::zero_uninit` in `zeroize.rs` does one volatile store for each byte, and
-`Vec::zeroize` calls it for the whole capacity left after `clear`, so the live part
-is wiped twice, the second time bytewise. The module's text explains at length why
-`zero_bytes_of` goes word by word. `CPU.md` says of `zeroize` that whole words are
-used. Move: one routine over raw pointers for both, called once over the capacity.
-
-Enforceable: no, and it needs none once there is one routine.
-
-## CRY-011 - Text in `zeroize.rs` that is no longer true
-
-*From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
-
-- The documentation of `volatile` names `zero_bulk` and one `read_volatile`. Neither
-  exists.
-- It is called "the module's only `unsafe`", and the macro above it has an `unsafe`
-  call as well.
-- `SharedSecret`, a key agreement type, stands between the `Zeroize` impls for
-  `Box<[Z]>` and `Box<str>`. It belongs with the key exchange.
-
-Enforceable: the link by rustdoc's `private_intra_doc_links` and
-`broken_intra_doc_links`, which `docs/lints.md` says are not adopted for want of a
-rustdoc phase.
-
 ## CRY-012 - The bench report restates the dispatch order that it claims to read
 
 *From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
@@ -439,37 +412,6 @@ As a function in `bignum/boxed.rs`, `boxed_montgomery.rs`, `montgomery.rs`,
 for this, with the hex decoders in it. A textlint on the constant
 `9e37_?79b9_?7f4a_?7c15` with one owner would hold it.
 
-## CRY-018 - SHAKE's rates and domain byte are typed into the lattice code
-
-*From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
-*SHAKE's rate and domain byte.*
-
-The rates 168 and 136 and the byte `0x1F` are arguments of the macro in
-`hash/shake.rs` and are published as `ExtendableOutput::BLOCK_LEN`. They are written
-again as `MAX_RATE` in `keccak.rs`, as `XOF_BLOCK`, `136` and `0x1F`/`0x1f` in
-`mlkem/indcpa.rs`, and as `[0; 168]` and `[0; 136]` in `mldsa/sample.rs`. A wrong
-pair in `KeccakXn::new(kernel, rate, msgs, pad)` compiles and gives another function
-on AVX2 hosts only, the failure its own comment warns about.
-
-Move: `KeccakXn::new` takes a type (`Shake128`, `Shake256`) and reads rate and byte
-from it. The buffers use `Shake128::BLOCK_LEN`.
-
-Enforceable: by the signature.
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-*SHAKE rates and the domain byte are typed into the lattice code.*
-
-168 is `XOF_BLOCK` in `mlkem/indcpa.rs`, a literal in `mldsa/sample.rs`, and an
-argument in `hash/shake.rs`. 136 is a literal in `getnoise_xn`
-(`mlkem/indcpa.rs`), in `mldsa/sample.rs`, and implied by the 272 of
-`mldsa/sample.rs::challenge`. The SHAKE domain byte is passed by hand to
-`KeccakXn::new`, as `0x1F` in one ML-KEM call and `0x1f` in the other. A wrong rate
-there would give a different, self-consistent hash; only the known answers would
-catch it.
-
-`Shake128::RATE` and `Shake256::RATE`, and `KeccakXn::shake128(kernel, msgs)` /
-`shake256`, would make the bad call impossible to write.
-
 ## CRY-019 - The reasons on `allow` attributes are copied and do not fit
 
 *From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
@@ -600,16 +542,6 @@ What tells that it is dead: `cipher` is private, and the calls above are all tha
 
 Enforceable: `cpu::levels` records which kernels were entered. A test that runs the
 TLS and PBES2 paths and lists the entries never reached would find this kind again.
-
-## CRY-026 - Macro arguments that nothing uses
-
-*From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
-
-`sha512_variant!` (`$tag`, given `SHA512` and `SHA384`), `keccak_hash!` (`$tag`) and
-`shake!` (`$tag`) take an identifier that their bodies never mention.
-
-Enforceable: rustc has the lint `unused_macro_rules` for arms, none I know of for
-parameters.
 
 ## CRY-027 - No-op markers beside a checker that exists
 
@@ -927,47 +859,6 @@ say 768, and the module covers 1024 too. Outside the module only a test
 (`tls/conn/tests/retry.rs`) uses one. Production uses `BYTES`. Remove them;
 nothing needs enforcing afterwards.
 
-## CRY-041 - Field constants of P-256 exist twice
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-
-`ec/p256.rs` reads `b`, `gx`, `gy` and `n` from the table in `ec/curves.rs`. The
-prime comes from `P_LIMBS` in `ec/p256_field.rs`, typed separately. That module
-needs it in a special form, but nothing compares the two directly. The tests of
-the field use `P` itself for the oracle, so a wrong prime would show only through
-the curve-level tests. Add `const _: () = assert!(...)` comparing `P` with
-`CurveId::P256.params().p`.
-
-## CRY-042 - Limb helpers were copied instead of imported
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-
-- `mac`, `adc`, `sbb`: `bignum/mul.rs` and `bignum/uint.rs`, and again in
-  `ec/weierstrass.rs` with identical bodies.
-- `neg_inv_mod_2_64` in `ec/weierstrass.rs` is `inv_mod_2_64` of
-  `bignum/montgomery.rs` plus a negation.
-- `bit_len` in `ec/weierstrass.rs` exists because `Uint::bit_len` is not `const`.
-  Making that one `const` removes the copy.
-- CIOS multiplication: `mont_mul_kernel` in `bignum/montgomery.rs` and `mont_mul`
-  in `ec/weierstrass.rs`. The second exists so that the modulus is an immediate.
-- `add_mod` / `sub_mod`: `bignum/montgomery.rs`, `ec/weierstrass.rs`, and the
-  slice forms in `bignum/boxed_montgomery.rs` and `bignum/inverse.rs`.
-
-The last pair is a trap. `sub_mod_limbs(n, a, b)` in `boxed_montgomery.rs` and
-`sub_mod_limbs(a, b, m)` in `inverse.rs` have the same body, name and types, and
-the modulus at opposite ends. Keep one.
-
-## CRY-043 - `mask_from_bit` has three wrappers
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-
-`ct::barrier::mask_from_bit` is re-exported by `ec/p256_field.rs`, wrapped by
-`ec/p256.rs`, wrapped by `ec/curve25519/field.rs` and wrapped as `mask` in
-`ec/weierstrass.rs`. The equality mask is written twice, `mask_eq` in `p256.rs`
-and `eq_mask` in `field.rs`, with one barrier and two. If the second barrier is
-needed for the reason given in `field.rs`, P-256's scan of its table has the same
-reason. One `ct::barrier::eq_mask` settles it.
-
 ## CRY-044 - The range check of a scalar is written twice
 
 *From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
@@ -976,15 +867,6 @@ reason. One `ct::barrier::eq_mask` settles it.
 since keys and signatures are heap integers and the arithmetic is on the stack
 (see CRY-072). `der_magnitude_len` in `ec/boxed.rs` is a second version of
 `der::unsigned_magnitude`, which `ec/parameters.rs` next to it uses.
-
-## CRY-045 - X25519 clamping is written twice
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-
-`x25519` and `x25519_base` in `ec/x25519.rs` each clamp with the same three
-lines, and a test has a third copy. A `clamped()` on the key would do. Harmless
-today; the two paths must agree, or public key and secret stop matching.
-`base_comb_matches_ladder` would notice.
 
 ## CRY-046 - Nothing says what the tunables of the public-key code are
 
@@ -1018,13 +900,6 @@ short table there or in `CPU.md` would answer the question. The TLS engines have
 way in. A caller with an RSA-16384 root cannot admit it, and one who wants to cap
 verification cost at 4096 cannot either. The minimum can also be set above the
 maximum. Then no RSA is left, which is documented and not refused where it is set.
-
-## CRY-048 - `BLINDING_REFRESH_INTERVAL` is public and informs nobody
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-
-`rsa/mod.rs` exports it. No crate, bench or doc names it. It reports a constant
-that a caller can neither set nor act on. Make it private again.
 
 ## CRY-049 - A CRT fault while signing leaves no trace
 
@@ -1153,19 +1028,6 @@ Rule to adopt: a secret is held in a type that wipes on drop. Then `.zeroize()` 
 needed only inside such types. Enforceable by a textlint on `\.zeroize\(\)` in
 `rsa/`, and by making `BoxedUint::zeroize` private to `bignum`.
 
-## CRY-058 - The search for a blinder has no limit, unlike every other search
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-
-`invertible_blinder` (`rsa/private_op.rs`) loops until it finds a blinder that is a
-unit. With a real key it ends at once. All other searches of this kind have a limit
-and an error (key generation, scalars, Miller-Rabin bases, ML-DSA attempts), and
-`rsa/keygen.rs` says why. The unchecked constructors of CRY-053 accept tiny factors,
-where this can spin for a while; I found no input for which it never ends. Each
-round also takes a number from the shared counter. A limit with
-`RetryLimitExceeded` would complete the rule. `rng::rfc6979` is likewise bounded
-only by the reseed interval of its DRBG.
-
 ## CRY-059 - What a signature does about faults and randomness depends on the algorithm
 
 *From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
@@ -1195,26 +1057,6 @@ file and the one caller is correct.
 `Vec<BoxedUint>` would do the same without splitting limbs into halves. The module
 doc presents "no `std::sync` lock" as a feature; the reason for it left with
 `no_std`. A poisoned mutex can count as busy.
-
-## CRY-061 - A panic in `refresh` releases a half-written cache
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-
-`uses_left` is zero until the refresh has stored everything, so the next caller
-starts over. For the update path, `SLOT_A` is stored, then `SLOT_B`, then the count.
-A panic between them would leave a pair that does not match. Nothing there is
-expected to panic, and the public check catches a wrong result, at the price of CRY-049
-on every operation until the next refresh. Setting `uses_left` to zero first and to
-the new value last would make it safe by order.
-
-## CRY-062 - The width of the blinding cache is computed in two ways
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-
-The constructors use `BlindingCache::new(k.div_ceil(8))`, `Clone` uses
-`mont.limbs()`. `take` returns `None` if the width does not fit the modulus, which
-means the slow path for the life of the key and no message. They are equal for
-every key the constructors build. Use `mont.limbs()` in both.
 
 ## CRY-063 - Every RSA private key allocates its blinding cache when it is made
 
@@ -1461,13 +1303,6 @@ files, as `public_suffix_list.py` does for its table, would be better. A textlin
 ML-KEM's `ZETAS` in `mlkem/poly.rs` is 128 typed numbers with no generator. ML-DSA
 computes its table at compile time from the root of unity, in twenty lines. The same
 would do here. Today the table is covered by the NTT tests and known answers.
-
-## CRY-080 - Curve names are mapped twice in the harness
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-
-`curve_id` in `wycheproof/ec_agree.rs` and `curve_of` in `wycheproof/ecdsa.rs`. The
-first is public and does the job of the second.
 
 ## CRY-081 - Smaller findings in the public-key code
 

@@ -356,7 +356,7 @@ const fn two_digits(dst: &mut [u8; 29], at: usize, v: u64) {
     dst[at + 1] = b'0' + (v % 10) as u8;
 }
 
-pub const fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
+pub(crate) const fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
     let m = month as i64;
     let y = if m <= 2 { year as i64 - 1 } else { year as i64 };
     let era = if y >= 0 { y } else { y - 399 } / 400;
@@ -376,7 +376,7 @@ const DAYS_MAX: i64 = days_from_civil(i32::MAX, 12, 31);
     clippy::cast_sign_loss,
     reason = "the clamp keeps every part in range"
 )]
-pub const fn civil_from_days(days: i64) -> (i32, u8, u8) {
+pub(crate) const fn civil_from_days(days: i64) -> (i32, u8, u8) {
     let days = if days > DAYS_MAX {
         DAYS_MAX
     } else if days < DAYS_MIN {
@@ -405,7 +405,7 @@ pub const fn civil_from_days(days: i64) -> (i32, u8, u8) {
     clippy::cast_sign_loss,
     reason = "the result is 1 to 7"
 )]
-pub const fn weekday_from_days(days: i64) -> u8 {
+pub(crate) const fn weekday_from_days(days: i64) -> u8 {
     // 1970-01-01 was a Thursday (4); the result is 1 to 7.
     ((days.rem_euclid(7) + 3) % 7 + 1) as u8
 }

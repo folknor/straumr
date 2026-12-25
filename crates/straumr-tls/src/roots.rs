@@ -150,6 +150,8 @@ impl RootCertStore {
     ///    (`5ad8a5d6.0`) count, so the bundle that usually sits in the same
     ///    directory is not read twice.
     ///
+    /// Bundles must be regular files of at most 16 MiB and hashed files
+    /// regular files of at most 1 MiB.
     /// A certificate found twice is added once. A file that cannot be read
     /// and each occurrence of a certificate that does not parse or is refused
     /// as an anchor are skipped and listed in the report. A missing PEM footer
@@ -259,9 +261,9 @@ pub struct Skipped {
 pub enum SkipReason {
     /// It cannot be read.
     Io(alloc::sync::Arc<std::io::Error>),
-    /// It is no regular file, in a directory of certificates.
+    /// The source is not a regular file.
     NotAFile,
-    /// It is too large for a single certificate, in a directory of them.
+    /// The file exceeds the limit for its source.
     TooLarge,
     /// It is neither PEM nor DER.
     UnknownFormat,
@@ -284,7 +286,7 @@ impl core::fmt::Display for SkipReason {
         f.write_str(match self {
             Self::Io(_) => "it cannot be read",
             Self::NotAFile => "expected a regular root file",
-            Self::TooLarge => "hashed root file is too large",
+            Self::TooLarge => "root file is too large",
             Self::UnknownFormat => "neither PEM nor DER",
             Self::NoCertificate => "no certificate in file",
             Self::UnterminatedPem => "unterminated PEM block",
@@ -337,7 +339,8 @@ pub enum RootsError {
     Unreadable {
         /// What named it.
         setting: RootSetting,
-        /// The system's error.
+        /// The system's error, or `InvalidData` around the [`SkipReason`] for a
+        /// file that is not regular or too large.
         source: alloc::sync::Arc<std::io::Error>,
     },
     /// There is neither a bundle nor a directory of roots.
@@ -364,13 +367,21 @@ impl core::fmt::Display for RootsError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
             Self::Unreadable { setting, .. } => match setting {
-                RootSetting::EnvFile => "the root certificates SSL_CERT_FILE names cannot be read",
-                RootSetting::EnvDirs => "a directory SSL_CERT_DIR names cannot be read",
+                RootSetting::EnvFile => {
+                    return write!(
+                        f,
+                        "the root certificates {} names cannot be read",
+                        native::ENV_FILE
+                    );
+                }
+                RootSetting::EnvDirs => {
+                    return write!(f, "a directory {} names cannot be read", native::ENV_DIR);
+                }
                 RootSetting::File => "the given file of root certificates cannot be read",
                 RootSetting::Dirs => "a given directory of root certificates cannot be read",
             },
-            Self::NotInstalled if cfg!(windows) => {
-                "Windows has no root certificate bundle (SystemTrust uses its own trust)"
+            Self::NotInstalled if !native::HAS_KNOWN_LOCATIONS => {
+                "no known root file locations on this platform"
             }
             Self::NotInstalled => "no root certificate bundle or directory installed",
             Self::Unusable(_) => "no usable root certificate",
@@ -432,11 +443,15 @@ mod native {
         path::{Path, PathBuf},
     };
 
+    pub(super) const HAS_KNOWN_LOCATIONS: bool = cfg!(unix);
+    pub(super) const ENV_FILE: &str = "SSL_CERT_FILE";
+    pub(super) const ENV_DIR: &str = "SSL_CERT_DIR";
+
     /// The known locations, which are those of Unix. Windows must not look
     /// there: `/etc/ssl` is then a directory of the current drive, and where
     /// nobody has made it, any user may and could put a root of their own in it.
-    const FILES: &[&str] = if cfg!(unix) { UNIX_FILES } else { &[] };
-    const DIRS: &[&str] = if cfg!(unix) { UNIX_DIRS } else { &[] };
+    const FILES: &[&str] = if HAS_KNOWN_LOCATIONS { UNIX_FILES } else { &[] };
+    const DIRS: &[&str] = if HAS_KNOWN_LOCATIONS { UNIX_DIRS } else { &[] };
 
     /// Bundle files, the first readable one wins. Most come from Go's
     /// `crypto/x509` and `openssl-probe`.
@@ -491,9 +506,13 @@ mod native {
 
     impl Sources {
         pub fn from_env() -> Self {
-            let var = |name| std::env::var_os(name).filter(|v: &OsString| !v.is_empty());
-            let file = var("SSL_CERT_FILE").map(PathBuf::from);
-            let dirs = var("SSL_CERT_DIR").map(|dirs| listed_dirs(&dirs));
+            Self::resolve(|name| std::env::var_os(name))
+        }
+
+        fn resolve(lookup: impl Fn(&str) -> Option<OsString>) -> Self {
+            let var = |name| lookup(name).filter(|v| !v.is_empty());
+            let file = var(ENV_FILE).map(PathBuf::from);
+            let dirs = var(ENV_DIR).map(|dirs| listed_dirs(&dirs));
             Self {
                 env: true,
                 ..Self::with_overrides(file.as_deref(), dirs.as_deref())
@@ -539,9 +558,12 @@ mod native {
                 reason,
             });
         };
-        let fail = |mut out: NativeRoots, setting, path: &Path, e: std::io::Error| {
-            let source = Arc::new(e);
-            skip(&mut out, path, SkipReason::Io(Arc::clone(&source)));
+        let fail = |mut out: NativeRoots, setting, path: &Path, reason: SkipReason| {
+            let source = match &reason {
+                SkipReason::Io(e) => Arc::clone(e),
+                other => Arc::new(std::io::Error::new(ErrorKind::InvalidData, other.clone())),
+            };
+            skip(&mut out, path, reason);
             out.source_error = Some(RootsError::Unreadable { setting, source });
             out.loaded = 0;
             out
@@ -552,7 +574,7 @@ mod native {
             (RootSetting::File, RootSetting::Dirs)
         };
         for path in &sources.files {
-            match std::fs::read(path) {
+            match read_root_file(path, MAX_BUNDLE_BYTES) {
                 Ok(bytes) => {
                     out.sources.push(path.clone());
                     add_file(&mut staged, &mut seen, &mut out, path, &bytes);
@@ -560,18 +582,24 @@ mod native {
                         break;
                     }
                 }
-                Err(e) if !sources.first_file_only => return fail(out, file_setting, path, e),
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => skip(&mut out, path, SkipReason::Io(Arc::new(e))),
+                Err(reason) if !sources.first_file_only => {
+                    return fail(out, file_setting, path, reason);
+                }
+                Err(SkipReason::Io(e)) if e.kind() == ErrorKind::NotFound => {}
+                Err(reason) => skip(&mut out, path, reason),
             }
         }
         for dir in &sources.dirs {
-            // A listing that breaks off is no listing.
+            // A listing that breaks off is no listing. The number of entries has
+            // no cap: whoever can fill a directory of roots can add a root to it,
+            // which is worse, and dropping some of many would hide roots.
             let listed: std::io::Result<Vec<PathBuf>> = std::fs::read_dir(dir)
                 .and_then(|entries| entries.map(|entry| Ok(entry?.path())).collect());
             let mut names = match listed {
                 Ok(names) => names,
-                Err(e) if sources.explicit_dirs => return fail(out, dirs_setting, dir, e),
+                Err(e) if sources.explicit_dirs => {
+                    return fail(out, dirs_setting, dir, SkipReason::Io(Arc::new(e)));
+                }
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
                 Err(e) => {
                     skip(&mut out, dir, SkipReason::Io(Arc::new(e)));
@@ -582,7 +610,7 @@ mod native {
             names.retain(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(hashed));
             names.sort();
             for path in names {
-                match read_hashed_file(&path) {
+                match read_root_file(&path, MAX_HASHED_FILE_BYTES) {
                     Ok(bytes) => add_file(&mut staged, &mut seen, &mut out, &path, &bytes),
                     Err(reason) => skip(&mut out, &path, reason),
                 }
@@ -592,21 +620,31 @@ mod native {
         out
     }
 
+    const MAX_BUNDLE_BYTES: u64 = 16 * 1024 * 1024;
+    const MAX_HASHED_FILE_BYTES: u64 = 1024 * 1024;
+
     /// Bound reads even if a file grows after the metadata check.
-    fn read_hashed_file(path: &Path) -> Result<Vec<u8>, SkipReason> {
+    fn read_root_file(path: &Path, limit: u64) -> Result<Vec<u8>, SkipReason> {
         use std::io::Read;
-        const MAX_HASHED_FILE_BYTES: u64 = 1024 * 1024;
         let io = |e| SkipReason::Io(Arc::new(e));
+        // Opening a named pipe would block, so look first. The path can change
+        // before it is opened, so look at the handle again. A pipe put there in
+        // between still blocks. That is left as it is: whoever can do it can put a
+        // root of their own there as well.
         if !std::fs::metadata(path).map_err(io)?.is_file() {
             return Err(SkipReason::NotAFile);
         }
+        let file = std::fs::File::open(path).map_err(io)?;
+        let metadata = file.metadata().map_err(io)?;
+        if !metadata.is_file() {
+            return Err(SkipReason::NotAFile);
+        }
+        if metadata.len() > limit {
+            return Err(SkipReason::TooLarge);
+        }
         let mut bytes = Vec::new();
-        std::fs::File::open(path)
-            .map_err(io)?
-            .take(MAX_HASHED_FILE_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(io)?;
-        if bytes.len() as u64 > MAX_HASHED_FILE_BYTES {
+        file.take(limit + 1).read_to_end(&mut bytes).map_err(io)?;
+        if bytes.len() as u64 > limit {
             return Err(SkipReason::TooLarge);
         }
         Ok(bytes)
@@ -910,6 +948,53 @@ mod native {
         }
 
         #[test]
+        fn environment_overrides_each_source_independently() {
+            let resolve = |file: &str, dirs: &str| {
+                Sources::resolve(|name| match name {
+                    ENV_FILE => Some(file.into()),
+                    ENV_DIR => Some(dirs.into()),
+                    _ => panic!("unexpected variable {name}"),
+                })
+            };
+            let defaults = Sources::resolve(|_| None);
+            let empty = resolve("", "");
+            assert_eq!(empty.files, defaults.files);
+            assert_eq!(empty.dirs, defaults.dirs);
+            let file = resolve("bundle", "");
+            assert_eq!(file.files, [PathBuf::from("bundle")]);
+            assert_eq!(file.dirs, defaults.dirs);
+            let dirs = resolve("", "certs");
+            assert_eq!(dirs.files, defaults.files);
+            assert_eq!(dirs.dirs, [PathBuf::from("certs")]);
+            let separators = std::env::join_paths(["", ""]).unwrap();
+            let none = resolve("", separators.to_str().unwrap());
+            assert!(none.explicit_dirs && none.dirs.is_empty());
+        }
+
+        #[test]
+        fn root_file_limits() {
+            let dir = straumr_test_support::Scratch::new("root-limits");
+            let path = dir.path().join("roots");
+            std::fs::write(&path, b"abc").unwrap();
+            assert_eq!(read_root_file(&path, 3).unwrap(), b"abc");
+            for limit in [MAX_HASHED_FILE_BYTES, MAX_BUNDLE_BYTES] {
+                std::fs::File::create(&path)
+                    .unwrap()
+                    .set_len(limit + 1)
+                    .unwrap();
+                assert!(matches!(
+                    read_root_file(&path, limit),
+                    Err(SkipReason::TooLarge)
+                ));
+            }
+            let sources = Sources::with_overrides(Some(&path), Some(&[]));
+            let error = load(&mut RootCertStore::new(), &sources)
+                .into_result()
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+        }
+
+        #[test]
         fn an_empty_entry_names_no_directory() {
             let joined = |dirs: &[&str]| std::env::join_paths(dirs).unwrap();
             for (value, expected) in [
@@ -1012,13 +1097,13 @@ mod native {
         fn known_locations_are_those_of_unix() {
             let named = [PathBuf::from("named")];
             let sources = Sources::with_overrides(None, None);
-            assert_eq!(sources.files.is_empty(), !cfg!(unix));
-            assert_eq!(sources.dirs.is_empty(), !cfg!(unix));
+            assert_eq!(sources.files.is_empty(), !HAS_KNOWN_LOCATIONS);
+            assert_eq!(sources.dirs.is_empty(), !HAS_KNOWN_LOCATIONS);
             let sources = Sources::with_overrides(Some(&named[0]), None);
             assert_eq!(sources.files, named);
-            assert_eq!(sources.dirs.is_empty(), !cfg!(unix));
+            assert_eq!(sources.dirs.is_empty(), !HAS_KNOWN_LOCATIONS);
             let sources = Sources::with_overrides(None, Some(&named));
-            assert_eq!(sources.files.is_empty(), !cfg!(unix));
+            assert_eq!(sources.files.is_empty(), !HAS_KNOWN_LOCATIONS);
             assert_eq!(sources.dirs, named);
         }
 
@@ -1047,30 +1132,29 @@ mod native {
             error.get_ref().unwrap().downcast_ref().unwrap()
         }
 
-        /// A failure keeps its kind and the system's code, and names the variable
-        /// only if that is where the source comes from.
+        /// A failure keeps its reason, and names the variable only if that is where
+        /// the source comes from.
         #[test]
-        fn an_unreadable_source_says_what_the_system_said() {
+        fn an_unusable_named_file_says_why() {
             let dir = straumr_test_support::Scratch::new("unreadable");
-            // A directory cannot be read as a file. Unlike a file without
-            // permission it also fails for root.
+            // A directory is no regular file. Unlike a file without permission it
+            // also fails for root.
             for (env, expected) in [(true, RootSetting::EnvFile), (false, RootSetting::File)] {
                 let sources = Sources {
                     env,
                     ..Sources::with_overrides(Some(dir.path()), Some(&[]))
                 };
-                let system = std::fs::read(dir.path()).unwrap_err();
-                assert_ne!(system.kind(), ErrorKind::NotFound);
                 let report = load(&mut RootCertStore::new(), &sources);
-                assert!(matches!(report.skipped[0].reason, SkipReason::Io(_)));
+                assert!(matches!(report.skipped[0].reason, SkipReason::NotAFile));
                 let error = report.into_result().unwrap_err();
-                assert_eq!(error.kind(), system.kind());
+                assert_eq!(error.kind(), ErrorKind::InvalidData);
                 let RootsError::Unreadable { setting, source } = cause(&error) else {
                     panic!("{error:?}");
                 };
                 assert_eq!(*setting, expected);
-                assert_eq!(source.raw_os_error(), system.raw_os_error());
-                assert_eq!(error.to_string().contains("SSL_CERT_FILE"), env);
+                let reason = source.get_ref().unwrap().downcast_ref::<SkipReason>();
+                assert!(matches!(reason, Some(SkipReason::NotAFile)));
+                assert_eq!(error.to_string().contains(ENV_FILE), env);
             }
         }
 
@@ -1105,15 +1189,14 @@ mod native {
                 files: alloc::vec![dir.path().join("missing"), dir.path().to_path_buf()],
                 ..Sources::with_overrides(None, Some(&[]))
             };
-            let system = std::fs::read(dir.path()).unwrap_err();
             let error = load(&mut RootCertStore::new(), &sources)
                 .into_result()
                 .unwrap_err();
-            assert_eq!(error.kind(), system.kind());
-            let RootsError::Unusable(Some(SkipReason::Io(source))) = cause(&error) else {
-                panic!("{error:?}");
-            };
-            assert_eq!(source.raw_os_error(), system.raw_os_error());
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert!(matches!(
+                cause(&error),
+                RootsError::Unusable(Some(SkipReason::NotAFile))
+            ));
         }
 
         /// A label comes from the file, which may be something else entirely.

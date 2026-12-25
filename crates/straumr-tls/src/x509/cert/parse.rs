@@ -152,6 +152,8 @@ impl Certificate {
     /// `signatureAlgorithm` MUST match these bytes byte-for-byte; a
     /// difference indicates an algorithm-substitution attempt and triggers
     /// rejection in [`check_signature_algid_consistent`].
+    // Certificate::from_der checks only the envelope, so these accessors must
+    // also work before a full parse has compared the two identifiers.
     pub(crate) fn inner_signature_algid_der(&self) -> Result<&[u8], Error> {
         let tbs = self.parts()?.tbs;
         let mut outer = Reader::new(tbs);
@@ -208,6 +210,7 @@ impl Certificate {
 
     /// Uses the same exact Name comparison as chain building. A rollover
     /// can be self-issued without being signed by its new subject key.
+    // Envelope-only certificates have no parsed frame to query.
     pub(crate) fn is_self_issued(&self) -> Result<bool, Error> {
         Ok(self.subject_der()? == self.issuer_der()?)
     }
@@ -791,7 +794,7 @@ impl Certificate {
         // - a v1 cert carrying them is malformed, and we will reject any
         // v1/v2 cert that exposes an extensions block below anyway.
         // v2/v3 unique identifiers are IMPLICIT BIT STRINGs, in tag order.
-        for tag in [0x81, 0x82] {
+        for tag in [tag::context_primitive(1), tag::context_primitive(2)] {
             if seq.peek_tag() == Some(tag) {
                 let raw = seq.read_tlv(tag)?;
                 if version == 1 || !is_canonical_bit_string(raw) {
@@ -1044,8 +1047,8 @@ fn parse_policy_constraints(value: &[u8]) -> Result<(Option<u32>, Option<u32>), 
     // tagged on a primitive INTEGER, so they carry the PRIMITIVE
     // context tags 0x80 ([0]) / 0x81 ([1]) - not the constructed
     // 0xA0 / 0xA1.
-    const CTX0: u8 = 0x80;
-    const CTX1: u8 = 0x81;
+    const CTX0: u8 = tag::context_primitive(0);
+    const CTX1: u8 = tag::context_primitive(1);
     let require = if seq.peek_tag() == Some(CTX0) {
         Some(read_skipcerts(seq.read_tlv(CTX0)?)?)
     } else {
@@ -1092,20 +1095,7 @@ pub(super) fn parse_key_usage(value: &[u8]) -> Result<KeyUsage, Error> {
     }
     let unused = raw[0];
     let bytes = &raw[1..];
-    // DER §11.2.1: the `unused` trailing bits of the final content
-    // octet MUST be zero. A BIT STRING that declares N unused bits
-    // but leaves any of them set is non-canonical - reject it,
-    // matching the codebase's strict-DER stance (it rejects
-    // non-canonical INTEGERs and trailing data elsewhere). With no
-    // content octets there are no trailing bits, so `unused` must
-    // also be 0 (an empty BIT STRING cannot have unused bits).
-    if let Some(&last) = bytes.last() {
-        if unused > 0 && (last & ((1u8 << unused) - 1)) != 0 {
-            return Err(Error::Malformed);
-        }
-    } else if unused != 0 {
-        return Err(Error::Malformed);
-    }
+    // Equality with the trailing-zero count also checks that all unused bits are zero.
     // DER §11.2.2 (named bit list): trailing zero bits are
     // removed, so the final content octet is never 0x00 and
     // `KeyUsage` (nine named bits) never needs more than two
@@ -1121,13 +1111,7 @@ pub(super) fn parse_key_usage(value: &[u8]) -> Result<KeyUsage, Error> {
     {
         return Err(Error::Malformed);
     }
-    let mut mask: u16 = 0;
-    if !bytes.is_empty() {
-        mask |= bytes[0] as u16;
-    }
-    if bytes.len() > 1 {
-        mask |= (bytes[1] as u16) << 8;
-    }
+    let mask = u16::from_le_bytes([bytes[0], bytes.get(1).copied().unwrap_or_default()]);
     // No trailing bytes after the BIT STRING inside extnValue.
     r.finish()?;
 
@@ -1209,7 +1193,7 @@ pub(in crate::x509) fn parse_general_names(der: &[u8]) -> Result<Vec<GeneralName
     Ok(out)
 }
 
-fn dns_san_name(value: &[u8]) -> Result<&str, Error> {
+pub(crate) fn dns_san_name(value: &[u8]) -> Result<&str, Error> {
     let s = ia5_san_name(value)?;
     if looks_like_ip_literal(s) || has_empty_dns_label(s) {
         return Err(Error::Malformed);

@@ -147,7 +147,7 @@ fn check(key: &BoxedRsaPrivateKey, rng: &mut impl RngCore) -> Result<(), Error> 
     let crt = key.crt.as_deref().ok_or(Error::InvalidKey)?;
     let salt = salt_from(rng).map_err(Error::Entropy)?;
     let c = BoxedUint::from_u64(2);
-    let m = raw_private_crt_blinded(key, crt, 0, &salt, &c);
+    let m = raw_private_crt_blinded(key, crt, 0, &salt, &c)?;
     let back = key
         .public
         .mont

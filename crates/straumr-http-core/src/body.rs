@@ -91,11 +91,17 @@ pub(crate) enum TrailerMode {
     Locate,
 }
 
+impl TrailerMode {
+    pub(crate) const fn reporting(report: bool) -> Self {
+        if report { Self::Store } else { Self::Discard }
+    }
+}
+
 pub(crate) struct Decoder {
     state: State,
     scan: usize,
     total: u64,
-    /// Chunk-extension bytes seen in this message, against the header
+    /// Chunk-extension bytes seen in this message, against their own
     /// budget: each chunk line is bounded, but their number is not.
     ext_bytes: usize,
 }
@@ -159,32 +165,11 @@ impl Decoder {
 
     /// Advances over `unread`, consuming framing bytes through `consume` and
     /// stopping at the first data run or when more input is needed.
-    /// `trailers` scans the trailer section; with `report` its fields are
-    /// stored and a non-empty section is returned as [`Step::Trailers`]
-    /// before [`Step::Done`], otherwise they are validated and discarded.
-    pub(crate) fn step(
-        &mut self,
-        unread: &[u8],
-        eof: bool,
-        limits: &Limits,
-        trailers: &mut HeadScanner,
-        report: bool,
-        consume: &mut usize,
-    ) -> Result<Step, PeerError> {
-        let mode = if report {
-            TrailerMode::Store
-        } else {
-            TrailerMode::Discard
-        };
-        self.step_with(unread, eof, limits, trailers, mode, consume)
-    }
-
-    /// As [`step`](Self::step), with the trailer handling spelled out:
     /// [`TrailerMode::Locate`] reports a non-empty trailer section as
     /// [`Step::Trailers`] (its length in [`trailer_len`](Self::trailer_len))
     /// without storing its fields, so nothing is allocated.
     #[inline]
-    pub(crate) fn step_with(
+    pub(crate) fn step(
         &mut self,
         unread: &[u8],
         eof: bool,
@@ -564,7 +549,7 @@ mod tests {
                 true,
                 limits,
                 &mut trailers,
-                true,
+                TrailerMode::Store,
                 &mut consumed,
             )?;
             pos += consumed;

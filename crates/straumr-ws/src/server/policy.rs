@@ -546,12 +546,19 @@ impl AcceptPolicy {
     /// use core::time::Duration;
     /// use straumr_ws::{AcceptPolicy, Keepalive};
     ///
-    /// let k = Keepalive::new().with_ping_interval(Duration::from_secs(30));
+    /// let k = Keepalive::new().with_ping_interval(straumr_ws::NonZeroDuration::new(Duration::from_secs(30)).unwrap());
     /// assert_eq!(AcceptPolicy::new().with_keepalive(k).keepalive(), Some(&k));
     /// ```
     #[must_use]
     pub fn with_keepalive(mut self, keepalive: Keepalive) -> Self {
         self.keepalive = Some(keepalive);
+        self
+    }
+
+    /// Removes the Host restriction, restoring the default of accepting any valid Host.
+    #[must_use]
+    pub fn any_host(mut self) -> Self {
+        self.hosts = Vec::new();
         self
     }
 
@@ -566,7 +573,7 @@ impl AcceptPolicy {
     ///
     /// # Errors
     ///
-    /// [`ConfigError::InvalidHost`] for an entry that is not an
+    /// [`ConfigError::InvalidHost`] for an empty list or an entry that is not an
     /// authority (userinfo, an empty or invalid port, a path).
     ///
     /// # Examples
@@ -576,12 +583,16 @@ impl AcceptPolicy {
     ///
     /// let p = AcceptPolicy::new().with_hosts(&["chat.example.com", "[::1]:8080"])?;
     /// assert_eq!(p.hosts().count(), 2);
+    /// assert_eq!(p.with_hosts(&[]), Err(ConfigError::InvalidHost));
     /// for bad in ["u@chat.example", "chat.example:", "chat.example:65536", "chat.example/x", ""] {
     ///     assert_eq!(AcceptPolicy::new().with_hosts(&[bad]), Err(ConfigError::InvalidHost));
     /// }
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn with_hosts(mut self, hosts: &[&str]) -> Result<Self, ConfigError> {
+        if hosts.is_empty() {
+            return Err(ConfigError::InvalidHost);
+        }
         // budget: caller
         let mut list = Vec::with_capacity(hosts.len());
         for entry in hosts {

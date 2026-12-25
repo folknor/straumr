@@ -96,7 +96,8 @@ fn x509(data: &[u8]) {
 fn crl(data: &[u8]) {
     if let Ok(l) = CertificateRevocationList::from_der(data.to_vec()) {
         drop((l.issuer(), l.this_update(), l.next_update(), l.crl_number()));
-        drop((l.is_revoked(&[1]), l.signature_algorithm()));
+        let one = straumr_tls::x509::SerialNumber::from_magnitude(&[1]);
+        drop((l.contains_serial(&one), l.signature_algorithm()));
         // A CRL that was made has readable entries, and the lookup index
         // answers for exactly them.
         let entries = l.entries().expect("checked when made");
@@ -104,7 +105,7 @@ fn crl(data: &[u8]) {
             assert!(l.contains_serial(&entry.serial));
         }
         if entries.is_empty() {
-            assert!(!l.is_revoked(&[1]));
+            assert!(!l.contains_serial(&one));
         }
     }
 }

@@ -76,6 +76,8 @@ pub enum LimitKind {
     ResponseHeaderList,
     /// [`Config::wire_limit`](crate::Config::wire_limit).
     WireBody,
+    /// The zstd window exceeds 16 MiB.
+    DecoderWindow,
     /// [`Config::body_limit`](crate::Config::body_limit) or
     /// [`Request::decoded_limit`](crate::Request::decoded_limit).
     DecodedBody,
@@ -753,6 +755,7 @@ impl fmt::Display for LimitKind {
             Self::ResponseHeaderList => {
                 "the header fields of an HTTP/2 response are over the limit"
             }
+            Self::DecoderWindow => "the decoder window is over the limit",
             Self::WireBody => "the encoded body of the response is over the limit",
             Self::DecodedBody => "the body of the response is over the limit",
             Self::BufferedBody => "the body of the response is over the limit for collecting it",

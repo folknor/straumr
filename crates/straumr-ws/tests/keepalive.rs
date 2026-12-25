@@ -17,7 +17,7 @@ fn secs(s: u64) -> Duration {
 
 fn editor_tool() -> Keepalive {
     Keepalive::new()
-        .with_ping_interval(secs(30))
+        .with_ping_interval(straumr_ws::NonZeroDuration::new(secs(30)).unwrap())
         .with_idle_timeout(secs(75))
 }
 
@@ -230,7 +230,7 @@ fn test_keepalive_ping_refused_by_full_output_moves_deadline_on() {
     // A Ping that does not fit must not leave the deadline in the past,
     // which would make a timer loop spin.
     let k = Keepalive::new()
-        .with_ping_interval(Duration::from_secs(30))
+        .with_ping_interval(straumr_ws::NonZeroDuration::new(Duration::from_secs(30)).unwrap())
         .with_idle_timeout(Duration::from_secs(75));
     let mut conn = Connection::server()
         .with_limits(Limits::new().with_max_output(100))

@@ -10,6 +10,10 @@ pub use path::{PathPair, RemoteName, RemotePath, SymlinkTarget};
 pub struct OpenOptions(pub(crate) u32);
 
 impl OpenOptions {
+    const READ: u32 = 0x01;
+    const WRITE: u32 = 0x02;
+    const APPEND: u32 = 0x04;
+    const CREATE: u32 = 0x08;
     const TRUNCATE: u32 = 0x10;
     const EXCLUSIVE: u32 = 0x20;
 
@@ -18,22 +22,22 @@ impl OpenOptions {
     }
 
     pub(crate) const fn appends(self) -> bool {
-        self.0 & 0x04 != 0
+        self.0 & Self::APPEND != 0
     }
 
     /// Whether opening the file can itself change something.
     pub(crate) const fn changes(self) -> bool {
-        self.0 & (0x08 | Self::TRUNCATE) != 0
+        self.0 & (Self::CREATE | Self::TRUNCATE) != 0
     }
 
     /// Read an existing file.
     pub const fn read() -> Self {
-        Self(0x01)
+        Self(Self::READ)
     }
 
     /// Write an existing file without truncation.
     pub const fn write() -> Self {
-        Self(0x02)
+        Self(Self::WRITE)
     }
 
     /// Read and write an existing file.
@@ -43,12 +47,12 @@ impl OpenOptions {
 
     /// Write at the end regardless of offset.
     pub const fn append(self) -> Self {
-        Self(self.0 | Self::write().0 | 0x04)
+        Self(self.0 | Self::write().0 | Self::APPEND)
     }
 
     /// Create the file if missing.
     pub const fn create(self) -> Self {
-        Self(self.0 | Self::write().0 | 0x08)
+        Self(self.0 | Self::write().0 | Self::CREATE)
     }
 
     /// Create the file or empty it if it exists.

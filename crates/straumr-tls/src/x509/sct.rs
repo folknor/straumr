@@ -436,7 +436,10 @@ fn rebuild_tbs_without(tbs_der: &[u8], remove_oids: &[&[u64]]) -> Result<Vec<u8>
     prefix.extend_from_slice(seq.read_element()?); // validity
     prefix.extend_from_slice(seq.read_element()?); // subject
     prefix.extend_from_slice(seq.read_element()?); // SPKI
-    while matches!(seq.peek_tag(), Some(0x81) | Some(0x82)) {
+    while seq
+        .peek_tag()
+        .is_some_and(|t| [tag::context_primitive(1), tag::context_primitive(2)].contains(&t))
+    {
         prefix.extend_from_slice(seq.read_element()?); // unique IDs
     }
 

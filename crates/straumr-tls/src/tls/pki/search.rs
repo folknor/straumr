@@ -855,8 +855,10 @@ impl Verifier<'_> {
                 .anchors_with_subject(leaf.cert.subject)
                 .any(|a| a.key.digest() == leaf.key.digest())
         {
-            let own = work.signature(leaf.index, &leaf.cert, &leaf.key, self.rules.policy)?;
-            if own.is_ok() {
+            // This check can only refine the diagnosis. Keep the refusal
+            // already found when the search spent the last signature.
+            if let Ok(Ok(())) = work.signature(leaf.index, &leaf.cert, &leaf.key, self.rules.policy)
+            {
                 failure.remember(Fault::at(CertificateReason::SelfSigned, leaf.index));
             }
         }
@@ -1219,6 +1221,36 @@ mod tests {
         assert_eq!(
             path.verify_hostname(&crate::tls::ReferenceName::parse("ignored.example").unwrap()),
             Err(Fault::at(CertificateReason::NameMismatch, 0).into())
+        );
+    }
+
+    #[test]
+    fn spent_signature_budget_preserves_unknown_issuer() {
+        let cert = Certificate::self_signed(
+            &rsa_test_key_a(),
+            &DistinguishedName::common_name("leaf"),
+            &validity(),
+            1,
+            false,
+        )
+        .unwrap();
+        let roots = RootCertStore::new();
+        let crls = CrlStore::new();
+        let policy = SignaturePolicy::modern();
+        let verifier = Verifier::new(
+            &roots,
+            &crls,
+            CheckTime::Skip,
+            &policy,
+            ChainPurpose::Client,
+        );
+        let leaf = verifier.candidate(cert.to_der(), 0).unwrap();
+        let kind = check_leaf_profile(&leaf.cert, ChainPurpose::Client).unwrap();
+        let mut work = Work::new();
+        work.signatures.remaining = 0;
+        assert_eq!(
+            verifier.search_anchors(&[leaf], &[], kind, &mut work),
+            Err(Fault::at(CertificateReason::UnknownIssuer, 0))
         );
     }
 

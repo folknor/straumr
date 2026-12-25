@@ -122,7 +122,7 @@ fn connection(data: &[u8], make: fn(u8) -> Connection) {
         out = &out[n + usize::try_from(h.payload_len).unwrap()..];
     }
     if select % 3 == 0 {
-        assert!(conn.memory_in_use() <= 256 + 500 + 300 + 407 + 4096);
+        assert!(conn.memory_in_use() as u64 <= 256 + 500 + 300 + Limits::CONTROL_HEADROOM + 4096);
     }
 }
 
@@ -149,7 +149,7 @@ fn connection_api(data: &[u8]) {
         .with_max_output(u64::from(first) * 16)
         .with_send_frame(130);
     let keepalive = Keepalive::new()
-        .with_ping_interval(Duration::from_millis(50))
+        .with_ping_interval(straumr_ws::NonZeroDuration::new(Duration::from_millis(50)).unwrap())
         .with_idle_timeout(Duration::from_millis(400))
         .with_message_timeout(Duration::from_millis(200));
     let mut conn = if first & 1 == 0 {
@@ -215,7 +215,11 @@ fn connection_api(data: &[u8]) {
         let state = conn.state();
         assert!(rank(state) >= rank(last), "{last:?} -> {state:?}");
         last = state;
-        let over = if state == State::Open { 276 } else { 407 };
+        let over = if state == State::Open {
+            Limits::AUTOMATIC_HEADROOM
+        } else {
+            Limits::CONTROL_HEADROOM
+        };
         assert!(conn.buffered_output() as u64 <= limits.max_output() + over);
     }
 }

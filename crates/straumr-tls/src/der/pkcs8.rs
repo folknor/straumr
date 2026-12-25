@@ -44,7 +44,7 @@ impl<'a> PrivateKeyInfo<'a> {
         // RFC 5958 uses an implicit BIT STRING. Also recognize the explicit
         // spelling used by some EC encoders, with the same alignment check.
         let public_key = match seq.peek_tag() {
-            Some(0x81) if v2 => match seq.read_tlv(0x81)? {
+            Some(t) if v2 && t == tag::context_primitive(1) => match seq.read_tlv(t)? {
                 [0, rest @ ..] => Some(rest),
                 _ => return Err(Error::Malformed),
             },

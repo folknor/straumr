@@ -677,23 +677,21 @@ fn dn_in_subtree(name: &[u8], base: &[u8], fail_closed: bool) -> bool {
     in_directory(&dn_rdns(name), &dn_rdns(base), fail_closed)
 }
 
-/// Whether a subject commonName is plausible as a DNS name, applying the same
-/// syntax checks `parse_dns_names` (the SAN parser in `x509::cert`) applies
-/// to SAN dNSName entries: non-empty, printable ASCII only (`0x20..=0x7E` - no
-/// control characters, NUL, or DEL), not an IP literal in disguise, and no
-/// empty label (such a CN matches no host either, `dns_name_matches`). Only
-/// such CNs take part in the dNSName name-constraint evaluation (the
-/// CN-fallback path of [`enforce_constraints_on_cert`]).
+/// Apply the SAN dNSName rules to the common name used for CN fallback.
 pub(super) fn cn_is_plausible_dns_name(cn: &str) -> bool {
-    !cn.is_empty()
-        && cn.bytes().all(|b| (0x20..=0x7E).contains(&b))
-        && !looks_like_ip_literal(cn)
-        && !crate::ident::has_empty_dns_label(cn)
+    crate::x509::cert::dns_san_name(cn.as_bytes()).is_ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blank_cn_is_not_a_dns_name() {
+        assert!(!cn_is_plausible_dns_name(" "));
+        assert!(cn_is_plausible_dns_name("example.org"));
+    }
+
     use crate::tls::pki::test_support::*;
     use crate::tls::pki::{
         CrlStore, RootCertStore,

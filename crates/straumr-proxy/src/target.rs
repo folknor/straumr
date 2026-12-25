@@ -148,8 +148,8 @@ impl Target {
             TargetScheme::Other(_) => straumr_http_core::Transport::Tls,
         };
         let scheme = match transport {
-            straumr_http_core::Transport::Plain => "http",
-            straumr_http_core::Transport::Tls => "https",
+            straumr_http_core::Transport::Plain => straumr_http_core::WebScheme::Http.as_str(),
+            straumr_http_core::Transport::Tls => straumr_http_core::WebScheme::Https.as_str(),
         };
         self.shown_as(scheme, transport.default_port())
     }

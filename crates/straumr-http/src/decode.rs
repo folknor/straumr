@@ -122,6 +122,9 @@ pub(super) fn reader(headers: &mut HeaderMap, source: Reader) -> Reader {
     })
 }
 
+// Bound history per decoder independently of the response byte budget.
+const ZSTD_WINDOW_LOG: u8 = 24;
+
 fn decoder(coding: ContentCoding, input: BufReader<Reader>) -> Result<Reader> {
     let decoded: Reader = match coding {
         ContentCoding::Gzip => {
@@ -132,7 +135,7 @@ fn decoder(coding: ContentCoding, input: BufReader<Reader>) -> Result<Reader> {
         ContentCoding::Br => Box::new(Brotli(BrotliDecoder::new(input))),
         ContentCoding::Zstd => {
             let limits = DecodeLimits::default()
-                .with_max_window_log(24)
+                .with_max_window_log(ZSTD_WINDOW_LOG)
                 .map_err(|_| Error::invariant())?;
             Box::new(Zstd {
                 input,
@@ -215,6 +218,28 @@ impl AsyncRead for Brotli {
         Poll::Ready(Ok(n))
     }
 }
+fn zstd_error(error: &mzstd::DecodeError) -> io::Error {
+    use mzstd::DecodeError as Z;
+    let coding = ContentCoding::Zstd;
+    match *error {
+        Z::WindowLimitExceeded { window_size, limit } => Error::with_source(
+            ErrorKind::Limit(LimitKind::DecoderWindow),
+            DecodeError::Window { window_size, limit },
+        )
+        .into(),
+        Z::DictionaryUnsupported { .. } | Z::DictionaryMismatch { .. } => {
+            fault(DecodeError::DictionaryRequired)
+        }
+        Z::UnexpectedEndOfInput => fault(DecodeError::EndsEarly(coding)),
+        Z::TrailingData { .. } => fault(DecodeError::TrailingData(coding)),
+        Z::InvalidData { .. } | Z::ChecksumMismatch { .. } | Z::ContentSizeMismatch { .. } => {
+            fault(DecodeError::Corrupt(coding))
+        }
+        // Streaming output and no session byte limits.
+        _ => Error::invariant().into(),
+    }
+}
+
 struct Zstd {
     input: BufReader<Reader>,
     session: mzstd::DecoderSessionOwned,
@@ -249,7 +274,7 @@ impl AsyncRead for Zstd {
                     s.session.process(bytes, out, DecodeOperation::Process)
                 }
             }
-            .map_err(|_| fault(reason))?;
+            .map_err(|failure| zstd_error(&failure.into_error()))?;
             Pin::new(&mut s.input).consume(p.consumed);
             s.flush = p.status == DecoderStatus::NeedsOutput;
             s.finished = p.status == DecoderStatus::Finished;
@@ -317,6 +342,16 @@ mod tests {
         }
         h
     }
+    #[test]
+    fn oversized_zstd_window_is_a_limit() {
+        // Non-single-segment frame with window log 25 and a final empty block.
+        let frame = vec![0x28u8, 0xb5, 0x2f, 0xfd, 0, 0x78, 1, 0, 0];
+        let mut body = reader(&mut map(&["zstd"]), Box::new(Cursor::new(frame)));
+        let io = block_on(body.read_to_end(&mut Vec::new())).unwrap_err();
+        let error = io.get_ref().unwrap().downcast_ref::<Error>().unwrap();
+        assert_eq!(error.kind(), ErrorKind::Limit(LimitKind::DecoderWindow));
+    }
+
     #[test]
     fn which_coding_is_undone() {
         for advertised in ACCEPTED_CODINGS.split(',').map(str::trim) {

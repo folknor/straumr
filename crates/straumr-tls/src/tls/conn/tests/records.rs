@@ -568,6 +568,8 @@ fn tls12_rejects_ccs_before_cke() {
 fn tls12_record_size_limit_enforced_on_receive_and_honoured_on_send() {
     use crate::tls::codec::read_record;
     let (mut client, mut server) = rsl_loopback_12(Some(256), Some(256), b"rsl12-rx");
+    assert!(client.record_size_limit_negotiated());
+    assert!(server.record_size_limit_negotiated());
 
     let ok = alloc::vec![0x44u8; 256];
     server
@@ -615,6 +617,8 @@ fn tls12_record_size_limit_enforced_on_receive_and_honoured_on_send() {
 #[test]
 fn tls12_record_size_limit_not_enforced_unless_negotiated() {
     let (mut client, mut server) = rsl_loopback_12(Some(256), None, b"rsl12-unneg");
+    assert!(!client.record_size_limit_negotiated());
+    assert!(!server.record_size_limit_negotiated());
     let big = alloc::vec![0x77u8; 4000];
     server
         .emit_unfragmented_application_data_for_test(&big)

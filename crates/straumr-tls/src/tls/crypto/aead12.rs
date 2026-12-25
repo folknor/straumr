@@ -261,7 +261,7 @@ impl RecordCrypter12 {
         if self.seq == u64::MAX {
             return Err(Error::TooManyRecords);
         }
-        if header[1..3] != [3, 3] {
+        if header[1..3] != ProtocolVersion::TLSv1_2.as_u16().to_be_bytes() {
             return Err(Error::UnsupportedVersion);
         }
         Ok(())
@@ -273,8 +273,7 @@ impl RecordCrypter12 {
         let mut aad = [0u8; 13];
         aad[..8].copy_from_slice(&seq.to_be_bytes());
         aad[8] = content_type.as_u8();
-        aad[9] = 0x03;
-        aad[10] = 0x03;
+        aad[9..11].copy_from_slice(&ProtocolVersion::TLSv1_2.as_u16().to_be_bytes());
         aad[11..13].copy_from_slice(&plaintext_len.to_be_bytes());
         aad
     }
@@ -419,7 +418,6 @@ impl RecordCrypter12 {
     pub(crate) fn encrypt_into(
         &mut self,
         content_type: ContentType,
-        version: ProtocolVersion,
         payload: &[u8],
         out: &mut Vec<u8>,
     ) -> Result<(), Error> {
@@ -436,7 +434,7 @@ impl RecordCrypter12 {
         let wire_len = u16::try_from(fragment_len).map_err(|_| Error::RecordOverflow)?;
         out.reserve(5 + fragment_len);
         out.push(content_type.as_u8());
-        out.extend_from_slice(&version.as_u16().to_be_bytes());
+        out.extend_from_slice(&ProtocolVersion::TLSv1_2.as_u16().to_be_bytes());
         // Fits: at most 2^14 + 8 + 16.
         out.extend_from_slice(&wire_len.to_be_bytes());
         self.seal_into(self.seq, &aad, payload, out);
@@ -882,13 +880,12 @@ mod tests {
             w.set_seq_for_test(u64::MAX - 1);
             r.set_seq_for_test(u64::MAX - 1);
             let mut wire = Vec::new();
-            w.encrypt_into(ty, ProtocolVersion::TLSv1_2, &[1, 0], &mut wire)
-                .unwrap();
+            w.encrypt_into(ty, &[1, 0], &mut wire).unwrap();
             let h = header(ty, &wire[5..]);
             r.decrypt_in_place(&h, &mut wire[5..]).unwrap();
             let n = wire.len();
             assert_eq!(
-                w.encrypt_into(ty, ProtocolVersion::TLSv1_2, &[1, 0], &mut wire),
+                w.encrypt_into(ty, &[1, 0], &mut wire),
                 Err(Error::TooManyRecords)
             );
             assert_eq!(wire.len(), n);

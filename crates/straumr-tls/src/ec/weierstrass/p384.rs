@@ -13,7 +13,8 @@
 //! Eight passes reuse the same 24 KiB of rows. Doubling between passes
 //! gives the selection in pass t the remaining weight 2^t.
 
-use super::{CurveParams, Engine, Point, Uint, mask};
+use super::{CurveParams, Engine, Point, Uint};
+use crate::ct::barrier::mask_from_bit;
 use crate::ct::{Choice, ConditionallySelectable, ConstantTimeEq};
 use crate::ec::curves::P384Params;
 use crate::zeroize::{Zeroize, Zeroizing};
@@ -62,7 +63,7 @@ impl Engine<P384Params, 6> {
         let mut x = Zeroizing::new([0u64; 6]);
         let mut y = Zeroizing::new([0u64; 6]);
         for (j, q) in row.iter().enumerate() {
-            let hit = mask(j.ct_eq(&index).unwrap_u8() as u64);
+            let hit = mask_from_bit(j.ct_eq(&index).unwrap_u8() as u64);
             for i in 0..6 {
                 x[i] |= q.x.as_limbs()[i] & hit;
                 y[i] |= q.y.as_limbs()[i] & hit;

@@ -155,7 +155,7 @@ fn test_memory_per_connection_matches_formula() {
     }
     assert!(conn.buffered_output() as u64 <= limits.max_output());
     let peak = peak_since(base);
-    let bound = 2 * ((1 << 20) + 256) + 64 * 1024;
+    let bound = 2 * ((1 << 20) + usize::try_from(Limits::CONTROL_HEADROOM).unwrap()) + 64 * 1024;
     assert!(
         peak <= bound,
         "output peak {peak} > {bound} after {sent} sends"
@@ -232,8 +232,9 @@ fn test_memory_per_connection_matches_formula() {
         frame_into(&mut fragments, 0x80, b"part two");
     }
     let prepared = PreparedMessage::text("broadcast");
-    let mut conn = Connection::server()
-        .with_keepalive(Keepalive::new().with_ping_interval(core::time::Duration::from_secs(60)));
+    let mut conn = Connection::server().with_keepalive(Keepalive::new().with_ping_interval(
+        straumr_ws::NonZeroDuration::new(core::time::Duration::from_secs(60)).unwrap(),
+    ));
     let _on_time_result = conn.on_time(Millis(0));
     let _ = drive(&mut conn, &fragments);
     for _ in 0..100 {

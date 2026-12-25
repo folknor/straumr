@@ -82,22 +82,6 @@ pub(crate) struct ClientConfig12 {
     /// What a hello of its own says. A client that adopts one for both versions
     /// reads that instead.
     pub(crate) plan: ClientPlan,
-    /// RFC 7507: when `true`, prepend the `TLS_FALLBACK_SCSV` pseudo-suite
-    /// (`0x5600`) to the offered cipher-suite list. Set this **only** when the
-    /// caller is explicitly downgrading from a higher TLS version after a
-    /// previous attempt failed - a fresh TLS 1.2 client must NOT send it, or
-    /// 1.3-aware servers will (correctly) abort with `inappropriate_fallback`.
-    /// Default `false`.
-    pub send_fallback_scsv: bool,
-    /// RFC 8446 §4.1.3 downgrade-sentinel acceptance. Defaults to `true`:
-    /// the sentinel is meaningful only for a TLS-1.3-aware client that
-    /// negotiated 1.2, and *this* implementation is a pure TLS 1.2 client
-    /// that never offers `supported_versions = 1.3` - so the sentinel is
-    /// informational rather than evidence of an attack. Set to `false`
-    /// only if you wrap this client in a higher-layer fallback chain that
-    /// also probes TLS 1.3, in which case a sentinel here would indicate a
-    /// downgrade past the 1.3 attempt.
-    pub accept_downgrade_sentinel: bool,
     /// Test-only: the `signature_algorithms` the ClientHello carries in
     /// place of what the policy permits, to model a peer whose
     /// 1.2 offer differs from ours (Mbed TLS lists no RSA-PSS scheme).
@@ -119,9 +103,6 @@ impl ClientConfig12 {
         ClientConfig12 {
             common,
             plan,
-            send_fallback_scsv: false,
-            accept_downgrade_sentinel: true,
-
             #[cfg(test)]
             test_signature_algorithms: None,
         }
@@ -136,56 +117,7 @@ impl ClientConfig12 {
         }
         self.plan.schemes.clone()
     }
-
-    /// RFC 7507: enable/disable emitting `TLS_FALLBACK_SCSV` (`0x5600`).
-    /// Default is `false`. Use this only when the caller has deliberately
-    /// downgraded to TLS 1.2 after a prior higher-version attempt failed.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "engine knobs and accessors the public Connection does not surface; tests use them"
-        )
-    )]
-    pub fn with_fallback_scsv(mut self, enabled: bool) -> Self {
-        self.send_fallback_scsv = enabled;
-        self
-    }
-
-    /// RFC 8446 §4.1.3: when `true`, the client accepts a `server_random`
-    /// whose last 8 bytes match the version-downgrade sentinel; when
-    /// `false`, the client aborts with `illegal_parameter`. Default is
-    /// `true` because this code only ever negotiates TLS 1.2 and the
-    /// sentinel is informational; flip to `false` only when wrapping the
-    /// client in a TLS-1.3 fallback chain.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "engine knobs and accessors the public Connection does not surface; tests use them"
-        )
-    )]
-    pub fn with_accept_downgrade_sentinel(mut self, enabled: bool) -> Self {
-        self.accept_downgrade_sentinel = enabled;
-        self
-    }
 }
-
-/// RFC 8446 §4.1.3 downgrade sentinels - the final 8 bytes of `server_random`
-/// a TLS 1.3-aware server sets to flag that it has downgraded the connection.
-///
-/// * `DOWNGRADE_SENTINEL_TLS12` - server downgraded from 1.3 to 1.2.
-/// * `DOWNGRADE_SENTINEL_TLS11_OR_BELOW` - server downgraded from 1.3 to 1.1
-///   / 1.0. We never accept those versions ourselves, but include the value so
-///   the client can still detect and reject a misbehaving peer that returned
-///   such a marker in a 1.2 SH.
-pub(crate) const DOWNGRADE_SENTINEL_TLS12: [u8; 8] =
-    [0x44, 0x4F, 0x57, 0x4E, 0x47, 0x52, 0x44, 0x01];
-pub(crate) const DOWNGRADE_SENTINEL_TLS11_OR_BELOW: [u8; 8] =
-    [0x44, 0x4F, 0x57, 0x4E, 0x47, 0x52, 0x44, 0x00];
-
-/// RFC 7507 §4: the `TLS_FALLBACK_SCSV` pseudo-suite codepoint.
-pub(crate) const TLS_FALLBACK_SCSV: u16 = 0x5600;
 
 /// Parses a peer's ECDHE public value as an **uncompressed** SEC1 point on
 /// `curve`. `BoxedEcPublicKey::from_sec1` also decodes the compressed
@@ -334,18 +266,10 @@ pub struct ClientConnection12 {
     /// `None` when the configured identity is not "suitable" for the
     /// request, in which case §7.4.6 has us send an empty `Certificate`.
     client_cert_scheme: Option<SignatureScheme>,
-    /// RFC 7627 §3 - we always offer `extended_master_secret` in our
-    /// ClientHello; this flag stays `true` for the connection lifetime
-    /// once the CH is built.
-    pub(crate) ems_offered: bool,
     /// RFC 7627 §3 - set when the server echoed `extended_master_secret`
     /// in its ServerHello. Drives the master-secret derivation choice
     /// (EMS vs legacy).
     pub(crate) ems_negotiated: bool,
-    /// RFC 7627 §4 - snapshot of `Hash(CH ‖ SH ‖ ... ‖ CKE)` captured the
-    /// instant the ClientKeyExchange is fed into the transcript. Used as
-    /// the `session_hash` input to `extended_master_secret`.
-    ems_session_hash: Option<Vec<u8>>,
     /// Whether our ClientHello asked for an OCSP response.
     offered_ocsp: bool,
     /// RFC 6066 §8: server echoed an empty `status_request` in SH. We then
@@ -408,8 +332,6 @@ impl ClientConnection12 {
             .filter(|s| lookup_tls12(*s).is_some())
             .collect();
 
-        // The ClientHello always carries `extended_master_secret` (RFC 7627).
-        let offers_ems = true;
         let offered_sig_schemes = config.tls12_signature_schemes();
         let offered_ocsp = config.common.requests_ocsp();
         let mut conn = ClientConnection12 {
@@ -438,9 +360,7 @@ impl ClientConnection12 {
             cert_request_received: false,
             client_cert_scheme: None,
             // We offer EMS (RFC 7627 §3) on every ClientHello.
-            ems_offered: offers_ems,
             ems_negotiated: false,
-            ems_session_hash: None,
             server_echoed_ocsp_staple: false,
             peer_ocsp_response: None,
         };
@@ -483,6 +403,10 @@ impl ClientConnection12 {
             return Err(Error::Decode);
         }
         let ch = ClientHello::decode(&sent_ch[4..4 + body_len])?;
+        // The dual-version builder must offer EMS just like our own builder.
+        if ext::find(&ch.extensions, ExtensionType::EXTENDED_MASTER_SECRET).is_none() {
+            return Err(Error::IllegalParameter);
+        }
         let client_random = ch.random;
         let offered_sig_schemes = ext::find(&ch.extensions, ExtensionType::SIGNATURE_ALGORITHMS)
             .map(ext::parse_signature_algorithms)
@@ -540,9 +464,7 @@ impl ClientConnection12 {
             alpn_negotiated: None,
             cert_request_received: false,
             client_cert_scheme: None,
-            ems_offered: true,
             ems_negotiated: false,
-            ems_session_hash: None,
             server_echoed_ocsp_staple: false,
             peer_ocsp_response: None,
         };
@@ -601,23 +523,12 @@ impl ClientConnection12 {
             extensions.push(ext::status_request_ocsp());
         }
 
-        // RFC 7507 §4: caller opted into emitting `TLS_FALLBACK_SCSV`
-        // (`0x5600`) to flag a deliberate downgrade. Prepend it to the wire
-        // suite list; it never enters `self.offered_suites` (which is the
-        // server-echo whitelist), so a server that mis-echoes 0x5600 in its
-        // SH still gets rejected.
-        let mut cipher_suites_wire: Vec<CipherSuite> = Vec::with_capacity(suites.len() + 1);
-        if self.config.send_fallback_scsv {
-            cipher_suites_wire.push(CipherSuite(TLS_FALLBACK_SCSV));
-        }
-        cipher_suites_wire.extend_from_slice(suites);
-
         ClientHello {
             legacy_version: 0x0303,
             random: self.client_random,
             // Empty: this client resumes nothing.
             session_id: Vec::new(),
-            cipher_suites: cipher_suites_wire,
+            cipher_suites: suites.to_vec(),
             extensions,
         }
         .try_encode()
@@ -684,6 +595,10 @@ impl ClientConnection12 {
     /// [`Self::peer_certificates`].
     pub fn peer_ocsp_responses(&self) -> &[Option<Vec<u8>>] {
         core::slice::from_ref(&self.peer_ocsp_response)
+    }
+
+    pub(crate) fn record_size_limit_negotiated(&self) -> bool {
+        self.rec.inbound_record_size_limit.is_some()
     }
 
     /// Whether the handshake negotiated RFC 7627 Extended Master Secret.
@@ -997,19 +912,6 @@ impl ClientConnection12 {
             }
         }
 
-        // RFC 8446 §4.1.3: a TLS-1.3-aware server that downgraded to TLS 1.2
-        // (or 1.1) sets the last 8 bytes of `server_random` to a sentinel.
-        // This client did not offer 1.3, so the sentinel is what such a server
-        // has to send, and is accepted unless `accept_downgrade_sentinel` is
-        // off. After an offer of both versions the TLS 1.3 engine has refused
-        // it before this one gets to see the ServerHello.
-        let tail: &[u8] = &sh.random[24..];
-        let sentinel_seen =
-            tail == DOWNGRADE_SENTINEL_TLS12 || tail == DOWNGRADE_SENTINEL_TLS11_OR_BELOW;
-        if sentinel_seen && !self.config.accept_downgrade_sentinel {
-            return Err(Error::IllegalParameter);
-        }
-
         // Selected suite must be one we offered AND one we recognise. (The
         // SCSV pseudo-suite 0x5600 is never in `offered_suites`, so a server
         // echoing it as the selected suite gets rejected here.)
@@ -1050,18 +952,9 @@ impl ClientConnection12 {
             ext::parse_status_request_sh_ack(sr_body)?;
             self.server_echoed_ocsp_staple = true;
         }
-        // RFC 7627 §5.1: server echoes `extended_master_secret` iff it
-        // supports EMS. A server that echoes it MUST also have seen our
-        // offer (which we always send) - if not, that's a server bug and
-        // we reject with `IllegalParameter`. Empty body is mandatory; a
-        // non-empty body is a protocol violation (`Decode` → decode_error).
+        // Both ClientHello builders offer EMS. Validate the empty echo (RFC 7627 §5.1).
         if let Some(ems_body) = ext::find(&sh.extensions, ExtensionType::EXTENDED_MASTER_SECRET) {
             ext::parse_extended_master_secret(ems_body)?;
-            if !self.ems_offered {
-                // We always offer; this branch is defensive in case a
-                // future caller suppresses the offer.
-                return Err(Error::IllegalParameter);
-            }
             self.ems_negotiated = true;
         } else {
             self.ems_negotiated = false;
@@ -1070,7 +963,7 @@ impl ClientConnection12 {
             // default). Without EMS the master secret is not bound to
             // the handshake transcript, opening the triple-handshake
             // family of cross-protocol attacks (TLS-3 audit finding).
-            if self.config.common.require_extended_master_secret && self.ems_offered {
+            if self.config.common.require_extended_master_secret {
                 return Err(Error::ExtendedMasterSecretRequired);
             }
         }
@@ -1277,22 +1170,15 @@ impl ClientConnection12 {
 
         let cke = ClientKeyExchange { point: our_point }.encode();
         self.transcript.update(&cke);
-        // Snapshot the EMS session_hash AFTER feeding CKE (and any earlier
-        // client `Certificate`) into the transcript; this is exactly
-        // `Hash(CH..CKE)`.
-        let session_hash = self
-            .ems_negotiated
-            .then(|| self.transcript.current_hash().as_slice().to_vec());
-
-        // Derive master_secret. RFC 7627 §4 vs RFC 5246 §8.1 - the choice
-        // depends on whether both peers offered/echoed EMS.
+        // RFC 7627 §4 binds EMS to the transcript through ClientKeyExchange.
         let cr = hello.client_random;
         let sr = hello.server_random;
-        let master = match &session_hash {
-            Some(session_hash) => extended_master_secret(suite.hash, &premaster, session_hash),
-            None => master_secret(suite.hash, &premaster, &cr, &sr),
+        let master = if self.ems_negotiated {
+            let session_hash = self.transcript.current_hash();
+            extended_master_secret(suite.hash, &premaster, session_hash.as_slice())
+        } else {
+            master_secret(suite.hash, &premaster, &cr, &sr)
         };
-        self.ems_session_hash = session_hash;
         // The raw ECDHE premaster is no longer needed once the master secret is
         // derived; scrub it so it does not linger in freed memory.
         drop(premaster);

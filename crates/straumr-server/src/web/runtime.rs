@@ -994,7 +994,7 @@ impl Server {
             },
             admission: crate::Admission::default(),
             listener: 0,
-            worker_idle_timeout: Duration::from_secs(10),
+            worker_idle_timeout: crate::DEFAULT_WORKER_IDLE_TIMEOUT,
             admission_stats: AdmissionStats::default(),
             events: EventSink::default(),
         }

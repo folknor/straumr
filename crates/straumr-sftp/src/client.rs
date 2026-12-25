@@ -13,7 +13,9 @@
 //! [`Client::begin`] and [`Client::deliver`], which is where a call hands over
 //! what it knows. One that is dropped never gets there.
 
-use crate::types::DEFAULT_CHUNK;
+// A v3 peer must accept 34000-byte packets. Leave room for request
+// fields and the handle even when the configured chunk grows.
+const UNSTATED_LIMIT: u32 = 32 * 1024;
 
 #[path = "atomic.rs"]
 mod atomic;
@@ -1259,7 +1261,7 @@ impl<T: Transport> Client<T> {
         let limit = self
             .limits
             .read
-            .unwrap_or(u64::from(DEFAULT_CHUNK))
+            .unwrap_or(u64::from(UNSTATED_LIMIT))
             .min(most);
         // At most MAX_PACKET, so it fits.
         u32::try_from(u64::from(self.options.chunk_size.get()).min(limit)).unwrap_or(u32::MAX)
@@ -1271,7 +1273,7 @@ impl<T: Transport> Client<T> {
         let limit = self
             .limits
             .write
-            .unwrap_or(u64::from(DEFAULT_CHUNK))
+            .unwrap_or(u64::from(UNSTATED_LIMIT))
             .min(packet);
         usize::try_from(u64::from(self.options.chunk_size.get()).min(limit.max(1)))
             .unwrap_or(usize::MAX)

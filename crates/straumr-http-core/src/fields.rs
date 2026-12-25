@@ -40,19 +40,27 @@ impl ReservedHeader {
 
 impl std::fmt::Display for ReservedHeader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "reserved HTTP request header ({self:?})")
+        let reason = match self {
+            Self::Framing => "message framing",
+            Self::HopByHop => "hop-by-hop",
+            Self::Routing => "routing",
+            Self::Expectation => "expectation",
+            Self::ProxyCredential => "proxy credentials",
+        };
+        write!(f, "reserved HTTP request header ({reason})")
     }
 }
 
 impl std::error::Error for ReservedHeader {}
 
-/// Standard credential fields that TRACE would ask the server to echo
-/// (RFC 9110 section 9.3.8). Callers must also omit their own sensitive fields.
+/// Whether a TRACE must not have this field, since the answer repeats it
+/// (RFC 9110 section 9.3.8): one that is marked `sensitive`, or whose name says
+/// that it carries credentials, as for [`is_credential`]. Refusing a harmless
+/// field costs a diagnostic request, and letting a secret through gives it away.
+/// A secret in any other field is for the caller to leave out.
 #[must_use]
-pub fn trace_credential(name: &[u8]) -> bool {
-    name.eq_ignore_ascii_case(b"authorization")
-        || name.eq_ignore_ascii_case(b"proxy-authorization")
-        || name.eq_ignore_ascii_case(b"cookie")
+pub fn trace_credential(name: &[u8], sensitive: bool) -> bool {
+    sensitive || credential_bytes(name)
 }
 
 /// Whether a field named `name` carries credentials.

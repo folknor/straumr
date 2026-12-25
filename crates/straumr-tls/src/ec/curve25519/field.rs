@@ -75,29 +75,7 @@ fn m(a: u64, b: u64) -> u128 {
     (a as u128) * (b as u128)
 }
 
-/// Expands a secret `0`/`1` bit into an all-zeros / all-ones limb mask
-/// behind a single optimisation barrier, so LLVM cannot turn the masked
-/// arithmetic that follows back into a conditional jump. Every select and
-/// swap in this backend derives **one** such mask per decision and applies
-/// it with plain `&`/`^` across all limbs - the barrier is paid once per
-/// selection, not once per limb.
-#[inline(always)]
-pub(crate) fn mask_from_bit(bit: u64) -> u64 {
-    crate::ct::barrier::mask_from_bit(bit)
-}
-
-/// All-ones iff `a == b`, else zero, without a branch. One barrier sits on
-/// the XOR difference, so the inputs are never a value the compiler can
-/// compare-and-branch on; a second sits on the verdict, so the compiler
-/// cannot prove the mask is `0` or `!0` and turn a downstream
-/// [`Fe::select`] back into a branch (such as in the comb's table scan).
-#[inline(always)]
-pub(crate) fn eq_mask(a: u64, b: u64) -> u64 {
-    let d = crate::ct::barrier::opaque(a ^ b);
-    // `(d | −d) >> 63` is 1 iff `d != 0`; subtracting 1 flips it to the
-    // "equal" sense as a full mask.
-    crate::ct::barrier::opaque(((d | d.wrapping_neg()) >> 63).wrapping_sub(1))
-}
+pub(crate) use crate::ct::barrier::{eq_mask, mask_from_bit};
 
 impl Fe {
     /// The additive identity `0`.

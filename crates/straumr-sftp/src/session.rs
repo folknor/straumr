@@ -26,7 +26,7 @@ pub(crate) const CLOSE_RESERVE: usize = 1024;
 /// Compact the consumed prefix when another maximum-size frame would cross this threshold.
 /// Outstanding request slots and the per-frame encoder bound the queued bytes.
 const OUTPUT_COMPACT_AT: usize =
-    MAX_OUTSTANDING * (proto::MAX_PACKET + 4) + CLOSE_RESERVE * (proto::MAX_HANDLE + 13);
+    MAX_OUTSTANDING * proto::frame_len(proto::MAX_PACKET) + CLOSE_RESERVE * proto::MAX_CLOSE_FRAME;
 
 /// Names one request and its response type.
 #[derive(Debug)]
@@ -474,7 +474,7 @@ impl Session {
         abandoned: bool,
     ) -> Result<(u32, u64)> {
         // Keep consumed bytes from accumulating if writes and requests interleave.
-        if self.output.len() + proto::MAX_PACKET + 4 > OUTPUT_COMPACT_AT {
+        if self.output.len() + proto::frame_len(proto::MAX_PACKET) > OUTPUT_COMPACT_AT {
             self.output.drain(..self.written);
             self.written = 0;
         }

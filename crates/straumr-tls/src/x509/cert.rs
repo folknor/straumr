@@ -14,7 +14,7 @@ pub(super) use build::{check_extensions, names_from_strings};
 pub use parse::SanIp;
 pub(super) use parse::parse_general_names;
 pub(crate) use parse::{
-    CaConstraints, CertFields, ParsedCert, Policies, PolicyLimits, SubjectAltNames,
+    CaConstraints, CertFields, ParsedCert, Policies, PolicyLimits, SubjectAltNames, dns_san_name,
 };
 
 /// Upper bound on the number of entries accepted in a certificate's

@@ -122,7 +122,7 @@ pub struct Server {
     /// the wire. A peer that takes nothing costs a buffer for that and no
     /// thread. A session that sends more in one call waits on its thread for
     /// room, as a handler does. One write over TLS can go past it, and less
-    /// than 16 KiB counts as that. The default is 32 MiB, as much as a
+    /// than [`crate::BLOCK`] bytes counts as that. The default is 32 MiB, as much as a
     /// WebSocket queues for its peer by default.
     pub session_output: usize,
     places: Vec<endpoint::Source>,
@@ -137,8 +137,8 @@ impl Server {
             app: Arc::new(app),
             config: Config::default(),
             admission: crate::Admission::default(),
-            worker_idle_timeout: Duration::from_secs(10),
-            poll_retry: crate::NonZeroDuration::new(crate::ACCEPT_RETRY).unwrap(),
+            worker_idle_timeout: crate::DEFAULT_WORKER_IDLE_TIMEOUT,
+            poll_retry: crate::NonZeroDuration::new(crate::DEFAULT_POLL_RETRY).unwrap(),
             session_output: 32 << 20,
             places: Vec::new(),
             #[cfg(unix)]
@@ -1798,7 +1798,7 @@ mod tests {
             slot.phase(Phase::Upgrade);
             let threads = crate::web::Threads::default();
             let (poller, watcher) =
-                Poller::start(Instant::now, threads.clone(), crate::ACCEPT_RETRY).unwrap();
+                Poller::start(Instant::now, threads.clone(), crate::DEFAULT_POLL_RETRY).unwrap();
             let cell = Arc::new(ParkCell::default());
             let life = Life::new(&Config::default().transport, Instant::now(), Some(&slot));
             let outbox = Outbox::new(
@@ -1867,7 +1867,7 @@ mod tests {
         let (poller, watcher) = Poller::start(
             Instant::now,
             crate::web::Threads::default(),
-            crate::ACCEPT_RETRY,
+            crate::DEFAULT_POLL_RETRY,
         )
         .unwrap();
         let outbox = Outbox::new(

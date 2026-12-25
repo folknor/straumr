@@ -16,22 +16,29 @@ use std::{
 };
 use straumr_http::Cutoff;
 
-/// Environment variable used to select a proxy.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum ProxyVariable {
-    Http,
-    Https,
-    All,
-}
+/// An environment variable that selects a proxy, in the spelling that was found.
+/// Padded with zeros to the longest of the names, so that it can be copied.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ProxyVariable([u8; "HTTPS_PROXY".len()]);
 
 impl ProxyVariable {
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Self::Http => "HTTP_PROXY",
-            Self::Https => "HTTPS_PROXY",
-            Self::All => "ALL_PROXY",
-        }
+    pub(crate) fn new(name: &str) -> Self {
+        let mut bytes = [0; "HTTPS_PROXY".len()];
+        bytes[..name.len()].copy_from_slice(name.as_bytes());
+        Self(bytes)
+    }
+
+    /// The name of the variable, such as `https_proxy`.
+    pub fn name(&self) -> &str {
+        std::str::from_utf8(&self.0)
+            .expect("ASCII variable")
+            .trim_end_matches(char::from(0))
+    }
+}
+
+impl fmt::Debug for ProxyVariable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ProxyVariable({})", self.name())
     }
 }
 
@@ -76,6 +83,8 @@ pub enum PacFailure {
 
 #[derive(Default)]
 struct Table {
+    /// The variable behind each unreadable slot of `proxies`.
+    invalid: Vec<(RouteSlot, ProxyVariable)>,
     proxies: ManualProxies,
     bypass: Bypass,
 }
@@ -86,11 +95,11 @@ struct Table {
 /// from every other target.
 const SLOTS: [RouteSlot; 3] = [RouteSlot::Http, RouteSlot::Https, RouteSlot::Fallback];
 
-fn variable(slot: RouteSlot) -> ProxyVariable {
+fn variable(slot: RouteSlot) -> &'static str {
     match slot {
-        RouteSlot::Http => ProxyVariable::Http,
-        RouteSlot::Https => ProxyVariable::Https,
-        RouteSlot::Ftp | RouteSlot::Fallback => ProxyVariable::All,
+        RouteSlot::Http => "HTTP_PROXY",
+        RouteSlot::Https => "HTTPS_PROXY",
+        RouteSlot::Ftp | RouteSlot::Fallback => "ALL_PROXY",
     }
 }
 
@@ -248,7 +257,8 @@ impl Resolver {
         let routes = match &inner.kind {
             Kind::Fixed(routes) => routes.clone(),
             Kind::Table(table) => table.proxies.routes(&table.bypass, target, |slot| {
-                Error::InvalidEnvironment(variable(slot))
+                let selected = table.invalid.iter().find(|(key, _)| *key == slot);
+                Error::InvalidEnvironment(selected.expect("invalid slot").1)
             })?,
             Kind::Pac(source) => match inner.ask(source, target, runner, &mut time).await? {
                 Pac::Routes(routes) => routes,
@@ -276,13 +286,11 @@ impl Resolver {
     /// Reports only the selected variable for each slot, according to
     /// the same precedence as lookup. Values are never returned.
     pub fn invalid_environment_variables(&self) -> impl Iterator<Item = ProxyVariable> + '_ {
-        SLOTS
-            .into_iter()
-            .filter(|&slot| {
-                matches!(&self.0.kind, Kind::Table(table)
-                if matches!(table.proxies.get(slot), ProxySlot::Unreadable))
-            })
-            .map(variable)
+        let invalid = match &self.0.kind {
+            Kind::Table(table) => table.invalid.as_slice(),
+            _ => &[],
+        };
+        invalid.iter().map(|&(_, key)| key)
     }
 
     /// Entries ignored while parsing the explicit or environment bypass list.
@@ -624,7 +632,6 @@ fn environment(vars: &[(OsString, OsString)], ignore_case: bool) -> Table {
         let find = |name: &str| {
             vars.iter()
                 .find(|(k, v)| matches(k, name) && v.to_str().is_none_or(|v| !v.trim().is_empty()))
-                .map(|(_, v)| v)
         };
         // A CGI server sets HTTP_PROXY from a Proxy header of the request.
         let cgi = name == "HTTP_PROXY" && vars.iter().any(|(k, _)| matches(k, "REQUEST_METHOD"));
@@ -638,15 +645,19 @@ fn environment(vars: &[(OsString, OsString)], ignore_case: bool) -> Table {
     };
     let mut table = Table::default();
     for slot in SLOTS {
-        if let Some(value) = get(variable(slot).name()) {
+        if let Some((key, value)) = get(variable(slot)) {
             let proxy = value
                 .to_str()
                 .and_then(|value| parse_proxy_setting(value).ok())
                 .unwrap_or(ProxySlot::Unreadable);
+            if matches!(proxy, ProxySlot::Unreadable) {
+                let name = key.to_str().expect("matched ASCII key");
+                table.invalid.push((slot, ProxyVariable::new(name)));
+            }
             table.proxies.set(slot, proxy);
         }
     }
-    let list = get("NO_PROXY").map(|v| v.to_string_lossy());
+    let list = get("NO_PROXY").map(|(_, v)| v.to_string_lossy());
     table.bypass = Bypass::parse(&list.unwrap_or_default(), Dialect::NoProxy);
     table
 }
@@ -825,7 +836,10 @@ mod tests {
             malformed
                 .invalid_environment_variables()
                 .collect::<Vec<_>>(),
-            [ProxyVariable::Https, ProxyVariable::All]
+            [
+                ProxyVariable::new("HTTPS_PROXY"),
+                ProxyVariable::new("ALL_PROXY")
+            ]
         );
 
         let explicit = Resolver::explicit(&ProxyConfig {
@@ -1090,6 +1104,16 @@ mod tests {
     }
     #[test]
     fn unreadable_environment_slot_identifies_the_selected_variable() {
+        let vars = [
+            ("REQUEST_METHOD".into(), "GET".into()),
+            ("HTTP_PROXY".into(), "ignored".into()),
+            ("http_proxy".into(), "bad:port".into()),
+        ];
+        let selected = environment(&vars, false).invalid[0].1;
+        assert_eq!(selected.name(), "http_proxy");
+        assert_eq!(format!("{selected:?}"), "ProxyVariable(http_proxy)");
+        let mixed = [("Https_Proxy".into(), "bad:port".into())];
+        assert_eq!(environment(&mixed, true).invalid[0].1.name(), "Https_Proxy");
         let env = Resolver::builder()
             .environment([("HTTP_PROXY", "bad:port"), ("ALL_PROXY", "fallback:81")])
             .build();
@@ -1097,7 +1121,7 @@ mod tests {
             let target = Target::new(scheme, "a.x", 81).unwrap();
             assert!(matches!(
                 env.lookup(&target),
-                Err(Error::InvalidEnvironment(ProxyVariable::Http))
+                Err(Error::InvalidEnvironment(key)) if key.name() == "HTTP_PROXY"
             ));
         }
         for scheme in ["https", "wss", "imap"] {

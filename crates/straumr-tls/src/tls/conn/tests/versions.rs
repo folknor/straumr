@@ -66,6 +66,16 @@ fn tls12_server_writes_downgrade_sentinel() {
 /// legacy renegotiation disabled".
 #[test]
 fn tls12_server_echoes_renegotiation_info_for_the_scsv() {
+    check_scsv(false);
+}
+
+/// RFC 7507 §3 permits a fallback to the server's maximum version.
+#[test]
+fn tls12_server_accepts_fallback_at_its_maximum() {
+    check_scsv(true);
+}
+
+fn check_scsv(fallback: bool) {
     let (server_config, _cert_der) = rsa_server12();
     let srng = HmacDrbg::<Sha256>::new(b"scsv-echo-s", b"nonce", &[]);
     let mut server = ServerConnection12::new(server_config, srng);
@@ -73,7 +83,7 @@ fn tls12_server_echoes_renegotiation_info_for_the_scsv() {
     let mut crng = HmacDrbg::<Sha256>::new(b"scsv-echo-c", b"nonce", &[]);
     let mut random = [0u8; 32];
     crng.try_fill_bytes(&mut random).unwrap();
-    let ch = ClientHello {
+    let mut ch = ClientHello {
         legacy_version: 0x0303,
         random,
         session_id: Vec::new(),
@@ -88,8 +98,11 @@ fn tls12_server_echoes_renegotiation_info_for_the_scsv() {
             ext::ec_point_formats(),
             ext::extended_master_secret_empty(),
         ],
+    };
+    if fallback {
+        ch.cipher_suites.insert(0, CipherSuite::TLS_FALLBACK_SCSV);
     }
-    .encode();
+    let ch = ch.encode();
     let mut rec: Vec<u8> = Vec::new();
     crate::tls::codec::write_record(
         &mut rec,
@@ -113,53 +126,6 @@ fn tls12_server_echoes_renegotiation_info_for_the_scsv() {
     )
     .expect("renegotiation_info echoed for the SCSV");
     assert_eq!(reneg, &[0u8], "empty renegotiated_connection");
-}
-
-/// A TLS 1.2 client opted into the strict policy (via
-/// `with_accept_downgrade_sentinel(false)`) MUST abort with
-/// `IllegalParameter` when the `server_random` tail is the RFC 8446
-/// §4.1.3 downgrade sentinel. (The default policy here is permissive
-/// because this is a pure TLS 1.2 client and the sentinel is only
-/// meaningful inside a higher-version fallback chain.)
-#[test]
-fn tls12_client_rejects_downgrade_sentinel() {
-    let (server_config, server_cert_der) = rsa_server12();
-    let mut roots = RootCertStore::new();
-    roots.add_der(server_cert_der).unwrap();
-
-    let mut crng = HmacDrbg::<Sha256>::new(b"sentinel-rej-c", b"nonce", &[]);
-    let cfg = client_config12(roots).with_accept_downgrade_sentinel(false);
-    let mut client = ClientConnection12::new(cfg, loopback(), &mut crng).unwrap();
-    // Drain the CH so the client is in `WaitServerHello`.
-    let _ch_bytes = client.write_tls();
-
-    // Hand-craft an SH whose server_random ends with the 1.3-↓-1.2
-    // sentinel. We don't need to drive a real server: the sentinel check
-    // fires before suite/extension validation paths that would touch
-    // crypto state.
-    let mut sr = [0xAAu8; 32];
-    sr[24..].copy_from_slice(&[0x44, 0x4F, 0x57, 0x4E, 0x47, 0x52, 0x44, 0x01]);
-    let sh = ServerHello {
-        random: sr,
-        session_id: Vec::new(),
-        cipher_suite: CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-        extensions: alloc::vec![ext::renegotiation_info_empty()],
-    }
-    .encode();
-    let _ = server_config; // suppress unused warning; we just needed the cert.
-    let mut rec: Vec<u8> = Vec::new();
-    crate::tls::codec::write_record(
-        &mut rec,
-        ContentType::Handshake,
-        ProtocolVersion::TLSv1_2,
-        &sh,
-    )
-    .unwrap();
-    client.read_tls(&rec);
-    assert!(matches!(
-        client.process_new_packets(),
-        Err(Error::IllegalParameter)
-    ));
 }
 
 /// A `HelloRequest` (RFC 5246 §7.4.1.1) is a renegotiation prompt. The
@@ -275,11 +241,9 @@ fn tls12_client_rejects_hello_request_post_handshake() {
 }
 
 /// RFC 7507 §4: a fresh TLS 1.2 client does NOT emit `TLS_FALLBACK_SCSV`
-/// (`0x5600`) by default. Opting in via `with_fallback_scsv(true)`
-/// prepends it to the offered suite list. Our 1.2-only server ignores it
-/// (it would only matter to a server that also speaks 1.3).
+/// on its first attempt.
 #[test]
-fn tls12_fallback_scsv_default_off_and_opt_in() {
+fn tls12_client_omits_fallback_scsv() {
     // Default: SCSV is absent from the CH suite list.
     let mut crng = HmacDrbg::<Sha256>::new(b"scsv-off", b"nonce", &[]);
     let cfg = client_config12(RootCertStore::new());
@@ -290,40 +254,9 @@ fn tls12_fallback_scsv_default_off_and_opt_in() {
     let (_ty, body) = read_handshake(&mut cur).unwrap();
     let ch = ClientHello::decode(body).unwrap();
     assert!(
-        !ch.cipher_suites.iter().any(|s| s.0 == 0x5600),
+        !ch.cipher_suites.contains(&CipherSuite::TLS_FALLBACK_SCSV),
         "default client must NOT advertise TLS_FALLBACK_SCSV",
     );
-
-    // Opted in: 0x5600 is the FIRST suite on the wire.
-    let mut crng = HmacDrbg::<Sha256>::new(b"scsv-on", b"nonce", &[]);
-    let cfg = client_config12(RootCertStore::new()).with_fallback_scsv(true);
-    let mut client = ClientConnection12::new(cfg, host("example.com"), &mut crng).unwrap();
-    let bytes = client.write_tls();
-    let rec = read_record(&bytes).unwrap().unwrap();
-    let mut cur = ReadCursor::new(rec.fragment);
-    let (_ty, body) = read_handshake(&mut cur).unwrap();
-    let ch = ClientHello::decode(body).unwrap();
-    assert_eq!(
-        ch.cipher_suites.first().map(|s| s.0),
-        Some(0x5600),
-        "with_fallback_scsv(true) must prepend TLS_FALLBACK_SCSV",
-    );
-
-    // The server still accepts an SCSV-bearing CH (we are at our cap).
-    let (server_config, server_cert_der) = rsa_server12();
-    let mut roots = RootCertStore::new();
-    roots.add_der(server_cert_der).unwrap();
-    let mut crng = HmacDrbg::<Sha256>::new(b"scsv-full-c", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::new(b"scsv-full-s", b"nonce", &[]);
-    let mut client = ClientConnection12::new(
-        client_config12(roots).with_fallback_scsv(true),
-        loopback(),
-        &mut crng,
-    )
-    .unwrap();
-    let mut server = ServerConnection12::new(server_config, srng);
-    drive_pair(&mut client, &mut server);
-    assert!(!client.is_handshaking() && !server.is_handshaking());
 }
 
 /// RFC 7507 §3 is about a client that asks for less than the server supports.
@@ -331,7 +264,10 @@ fn tls12_fallback_scsv_default_off_and_opt_in() {
 #[test]
 fn tls13_passes_over_the_fallback_scsv() {
     run(
-        &[CipherSuite(0x5600), CipherSuite::AES_128_GCM_SHA256],
+        &[
+            CipherSuite::TLS_FALLBACK_SCSV,
+            CipherSuite::AES_128_GCM_SHA256,
+        ],
         &[NamedGroup::X25519],
     );
 }

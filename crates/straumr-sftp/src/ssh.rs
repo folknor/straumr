@@ -254,6 +254,8 @@ pub(crate) struct SshLaunch {
     pub(crate) login: Option<Login>,
 }
 
+const DEFAULT_SSH_PORT: u16 = 22;
+
 impl SshConfig {
     /// Connect to `host`: a DNS name, an address, or an alias from the
     /// configuration file.
@@ -438,7 +440,10 @@ impl SshConfig {
         // For another port, ssh looks up `[host]:port` and then accepts a key
         // recorded for the bare host. Under an alias it looks up only that.
         let mut name = self.host.to_ascii_lowercase();
-        if let Some(port) = self.port.filter(|&port| isolated && port != 22) {
+        if let Some(port) = self
+            .port
+            .filter(|&port| isolated && port != DEFAULT_SSH_PORT)
+        {
             name = format!("[{name}]:{port}");
             set("HostKeyAlias", &name);
         }
@@ -642,6 +647,11 @@ fn cut(s: &str, max: usize) -> &str {
     &s[..end]
 }
 
+fn search_dirs(path: &std::ffi::OsStr) -> impl Iterator<Item = PathBuf> + '_ {
+    // Windows skips empty PATH entries. Unix searches the current directory.
+    std::env::split_paths(path).filter(|dir| !cfg!(windows) || !dir.as_os_str().is_empty())
+}
+
 fn resolve_program(program: &Path) -> Result<PathBuf> {
     let setting = Setting::Program;
     if program.as_os_str().is_empty() {
@@ -656,7 +666,7 @@ fn resolve_program(program: &Path) -> Result<PathBuf> {
     // One place without it says nothing about the next, so the reasons of
     // the single places are not reported.
     let found = |search_path: OsString| {
-        std::env::split_paths(&search_path).find_map(|dir| {
+        search_dirs(&search_path).find_map(|dir| {
             let mut candidate = absolute(&dir.join(program), setting).ok()?;
             if cfg!(windows) && candidate.extension().is_none() {
                 candidate.set_extension("exe");
@@ -795,6 +805,17 @@ fn quote(path: &Path, setting: Setting) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_search_entries_follow_the_platform() {
+        let path = std::env::join_paths(["a", "", "b", ""]).unwrap();
+        let dirs: Vec<_> = search_dirs(&path).collect();
+        if cfg!(windows) {
+            assert_eq!(dirs, ["a", "b"].map(PathBuf::from));
+        } else {
+            assert_eq!(dirs, ["a", "", "b", ""].map(PathBuf::from));
+        }
+    }
 
     #[test]
     fn hosts_cannot_carry_options_users_or_urls() {

@@ -1134,7 +1134,7 @@ fn writes(length: usize) -> [Vec<usize>; 2] {
 /// A small one goes out with its head, and of a large one the odd bytes do.
 #[test]
 fn a_buffered_reply_takes_no_write_for_its_head_alone() {
-    const BLOCK: usize = 16384;
+    use straumr_server::BLOCK;
     for length in [0, 1, 1000, BLOCK - 400] {
         let [web, plain] = writes(length);
         assert_eq!((web.len(), plain.len()), (1, 1), "{length}");

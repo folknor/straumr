@@ -576,6 +576,17 @@ paths = ["crates/*/src/**/*.rs"]
 exclude = ["crates/straumr-diagnostics/src/lib.rs"]
 message = "route library diagnostics through straumr-diagnostics"
 
+# The status that asks for a proxy login has a name. The tests of the login
+# spell the number out.
+[[textlint]]
+name = "proxy-login-status-name"
+pattern = '\b407\b'
+require_live_paths = true
+paths = ["crates/straumr-proxy/src/**/*.rs"]
+region = "code"
+test_code = "skip"
+message = "use straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED"
+
 [[textlint]]
 name = "sftp-temporary-name-entropy"
 pattern = '\bRandomState\b'

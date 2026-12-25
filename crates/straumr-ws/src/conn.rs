@@ -13,9 +13,9 @@ use core::fmt;
 use lifecycle::ClosedBy;
 pub(crate) use lifecycle::{Drain, GiveUp};
 use recv::Reader;
-pub(crate) use send::CONTROL_HEADROOM;
 pub use send::Sender;
 use send::Writer;
+pub(crate) use send::{AUTOMATIC, CONTROL_HEADROOM};
 use timers::Clock;
 
 /// Which end of the connection this is. Clients mask every frame they send

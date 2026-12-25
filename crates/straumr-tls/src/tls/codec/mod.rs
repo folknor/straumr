@@ -16,8 +16,9 @@ pub(crate) use certificate::{CertificateFormat, CertificateList};
 pub(crate) use handshake::NewSessionTicket;
 #[allow(unused_imports)]
 pub(crate) use handshake::{
-    ClientHello, HRR_RANDOM, KeyUpdate, RawExtension, ServerHello, hs_type, parse_extensions,
-    read_handshake, validate_new_session_ticket,
+    ClientHello, DOWNGRADE_SENTINEL_TLS11_OR_BELOW, DOWNGRADE_SENTINEL_TLS12, HRR_RANDOM,
+    KeyUpdate, RawExtension, ServerHello, hs_type, parse_extensions, read_handshake,
+    validate_new_session_ticket,
 };
 #[allow(unused_imports)]
 pub(crate) use handshake12::{
@@ -28,8 +29,8 @@ pub use primitives::SignatureScheme;
 pub(crate) use primitives::{CipherSuite, ExtensionType, NamedGroup, Random};
 #[allow(unused_imports)]
 pub(crate) use record::{
-    MAX_FRAGMENT, MAX_FRAGMENT_BLOCK, MAX_PLAINTEXT_FRAGMENT, ParsedRecord, fragments,
-    is_legal_record_version, read_record, read_record_with_max, write_record,
+    MAX_FRAGMENT, MAX_PLAINTEXT_FRAGMENT, ParsedRecord, fragments, is_legal_record_version,
+    read_record, read_record_with_max, write_record,
 };
 
 use super::{ContentType, Error};

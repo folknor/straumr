@@ -74,7 +74,7 @@ fn leased(output: &str) -> Vec<String> {
         .filter_map(|line| {
             let (key, rest) = line.split_once(':')?;
             let (name, value) = rest.split_once('=')?;
-            let value = value.replace("\\:", ":");
+            let value = crate::system::nmcli::unescape(value);
             let value = value.trim().trim_matches('"').trim();
             let known = ["wpad", "wpad_url", "private_252", "option_252"];
             (key.contains(".OPTION[") && known.contains(&name.trim()) && scheme(value).is_some())
@@ -105,7 +105,9 @@ fn leases(end: &straumr_http::Cutoff) -> Result<Vec<String>, WpadFailure> {
 }
 
 // These files are the portable backend's hostname sources. If the local
-// hostname lacks a domain, the first configured search domain supplies it.
+// hostname lacks a domain, the first name on the last `search` or `domain` line
+// supplies it, since the last such line replaces the others (resolv.conf(5)). One
+// that names nothing is passed over.
 //
 // `read` gives None for a file that is not there.
 fn fqdn(
@@ -126,12 +128,15 @@ fn fqdn(
         return Ok(Some(name.into()));
     }
     let resolv = read("/etc/resolv.conf")?.unwrap_or_default();
-    let domain = resolv.split(|b| *b == b'\n').find_map(|line| {
+    let mut domain = None;
+    for line in resolv.split(|b| *b == b'\n') {
         let mut words = line
             .split(u8::is_ascii_whitespace)
             .filter(|word| !word.is_empty());
-        matches!(words.next()?, b"search" | b"domain").then(|| words.next())?
-    });
+        if matches!(words.next(), Some(b"search" | b"domain")) {
+            domain = words.next().or(domain);
+        }
+    }
     let domain = domain.map(text).transpose()?;
     Ok(domain.map(|domain| format!("{name}.{domain}")))
 }
@@ -282,10 +287,17 @@ mod tests {
                 ],
                 Ok(Some("pc.a.x")),
             ),
+            (
+                &[
+                    (PROC, Ok(b"pc")),
+                    (RESOLV, Ok(b"search old.x\ndomain new.x\nsearch")),
+                ],
+                Ok(Some("pc.new.x")),
+            ),
             (&[(PROC, denied), (ETC, Ok(b"pc.a.x"))], Err(())),
             (&[(ETC, denied)], Err(())),
             (&[(PROC, Ok(b"pc")), (RESOLV, denied)], Err(())),
-        ] as [(&[File], Result<Option<&str>, ()>); 8]
+        ] as [(&[File], Result<Option<&str>, ()>); 9]
         {
             let name = fqdn(|path| {
                 let file = files.iter().find(|(name, _)| *name == path);
@@ -374,6 +386,10 @@ mod tests {
     }
     #[test]
     fn a_leased_value_with_a_scheme_is_a_location() {
+        assert_eq!(
+            super::leased(r"DHCP4.OPTION[1]:wpad = http\://p/a\\b"),
+            [r"http://p/a\b"]
+        );
         let output = "DHCP4.OPTION[1]:domain_name = http://not/this\n\
             DHCP4.OPTION[2]:wpad = http://wpad.corp/wpad.dat\n\
             DHCP4.OPTION[3]:wpad = \n\

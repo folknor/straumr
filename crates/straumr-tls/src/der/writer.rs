@@ -165,3 +165,9 @@ impl crate::zeroize::Zeroizing<Vec<u8>> {
         core::mem::take(&mut *self)
     }
 }
+
+/// Encodes a nonnegative ENUMERATED value in one content octet.
+pub fn encode_enumerated(value: u8) -> Vec<u8> {
+    assert!(value < 128);
+    encode_tlv(tag::ENUMERATED, &[value])
+}

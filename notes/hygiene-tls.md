@@ -265,26 +265,6 @@ text rule for `&\[(?:0|1|2), \d+, ` in `src/`, outside the table and tests, like
 Either move the arcs into the table or drop the claim. A text rule on
 `&\[(1|2), \d+, \d+` in non-test code outside the table would hold it.
 
-## TLS-011 - Tags as bare numbers, and one borrowed from another type
-
-*From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-
-- `ENUMERATED` (`0x0a`) is not in `der::tag`. It is spelled in seven places of production code in `crl.rs` and `ocsp.rs`.
-- There is `tag::context(n)` for constructed tags and nothing for primitive ones. `0x80`, `0x81` and `0x82` are spelled in
-  `extension.rs`, `cert/parse.rs` (`CTX0`, `CTX1`, and `[0x81, 0x82]` for the unique identifiers), `sct.rs`, `ocsp.rs`,
-  `der/pkcs8.rs` and `mldsa/encoding.rs`.
-- For want of one, `extension::policy_constraints` writes `inhibitPolicyMapping [1]` with
-  `GeneralNameForm::Email as u8`. The number is right, and the name is that of a mail address. Whoever touches the enum
-  changes policy constraints.
-- `GeneralNameForm` has its tags in the enum and again in `decode`.
-- The string tags `TAG_TELETEX`, `TAG_BMP` and `TAG_UNIVERSAL` are private to `name.rs`.
-- `tag::context` and `encode_context` are public and take any `u8`. 31 gives a tag this crate's own reader refuses, and
-  anything from 32 on sets bits of its class or is lost.
-
-Move: `tag::ENUMERATED`, `tag::context_primitive`, the string tags, an assertion `n < 31` in the `const fn`, and
-`Reader::read_enumerated` / `encode_enumerated` for the seven sites, each of which also repeats "one octet, else malformed".
-Enforce: yes, a text rule for `(?:encode|read)_tlv\(0x`, `peek_tag\(\) == Some\(0x` and `=> 0x..` in these folders, tests skipped.
-
 ## TLS-012 - The limits of the TLS crate have several homes, and no page lists them
 
 *From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
@@ -417,16 +397,6 @@ third IP parser in the crate with one production caller, and its comment argues 
 `ReferenceName::parse` does not take and issuance needs. Move: one function in `ident.rs`, "a name to certify", with the wildcard as
 its only difference, used by both; remove `parse_ipv4`. Enforce: a type for it in place of `&[&str]`.
 
-## TLS-015 - A second copy of the rules for a dNSName, already different
-
-*From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-
-`tls/pki/name_constraints.rs::cn_is_plausible_dns_name` says that it applies "the same syntax checks `parse_dns_names`" does. The checks moved
-to `dns_san_name` and `ia5_san_name`, which refuse an entry of spaces alone. The copy only refuses an empty one, so a CN of
-`" "` is a plausible DNS name. The effect is on the strict side as far as I can see (the CN takes part in constraints). Move: the CN
-goes through `dns_san_name(cn.as_bytes()).is_ok()`. `name_constraints.rs` in `x509/` also names `parse_dns_names` as the place of the
-rule. Enforce: no, but one function leaves nothing to enforce.
-
 ## TLS-016 - Small DER primitives written again
 
 *From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
@@ -485,16 +455,6 @@ parser. Missing forms:
 So an encrypted legacy key can be read by no public path, and the generic loader
 cannot be told a stricter floor. One parser that always takes a policy, with
 `Default`, would replace the pairs. Enforceable by the signature.
-
-## TLS-019 - Without options, an OCSP response without `nextUpdate` never gets old
-
-*From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-
-`OcspCheckOptions::new` leaves `max_age` at `None`, and `check_for_cert` and `check_for_cert_with_nonce` use that. The rustdoc
-of `with_max_age` says what follows: "a single captured `good` staple stays replayable for the life of the certificate". The TLS
-path passes `STAPLE_MAX_AGE`, one day, with a comment on why. So the convenient public function has the unsafe default, and
-the safe number is `pub(crate)` in another module. Move: the day is the default in `OcspCheckOptions::new`, public as a
-constant, and `without_max_age` is what a caller has to write. Enforce: by the constructor.
 
 ## TLS-020 - Hash algorithms as `&'static [u64]`, checked when signing
 
@@ -695,17 +655,6 @@ check took ten lines of Python and would do as a script check.
 - **43. Comments cite findings of old audits** (`CFG-F4` in the test of `file_keylog`, "Finding: the hex secret line was
   built in a plain `String`"). The first is an ID that nobody can look up. Say what is tested instead.
 
-## TLS-026 - X.509 checks and functions with no work left
-
-*From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-
-- `parse_key_usage`: after the test for canonical named bits an empty value is already refused (`is_none_or`), so
-  `if !bytes.is_empty()` is always true, as is the comment on what an empty BIT STRING means.
-- `Certificate::is_self_issued`, `inner_signature_algid_der`, `outer_signature_algid_der` and `check_signature_algid_consistent` repeat what `Frame::read` establishes
-  (`self_issued`, `seq.read_element()? != sig_algid`). They remain for certificates made with `from_der`, which is the next finding.
-
-Enforce: neither mechanically. rustc and clippy see both as live.
-
 ## TLS-027 - `Certificate` is a byte string that is parsed again for each question
 
 *From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
@@ -858,30 +807,6 @@ as it likes. The rustdoc says it "can block" and gives no duration.
 Repair: a setting on `SystemTrust` with this default.
 
 Enforce: no, beyond having one constant that the docs link to.
-
-## TLS-036 - How `SSL_CERT_FILE` and `SSL_CERT_DIR` are resolved has no test
-
-*From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
-
-`native::Sources::from_env` reads `std::env::var_os` directly. The rules in it decide whom a
-process trusts:
-
-- an empty variable counts as not set;
-- each variable replaces only its own half of the sources;
-- a value of `SSL_CERT_DIR` with only empty entries (`:`) counts as set and names no directory.
-
-The first and third differ: `SSL_CERT_DIR=` gives the usual directories and `SSL_CERT_DIR=:`
-gives none. `listed_dirs` is tested, and `with_overrides` is, but not the step between. The
-comments in `Sources` and the three public docs state the rules in prose.
-
-Repair: `Sources::resolve(lookup: impl Fn(&str) -> Option<OsString>)`, with `from_env` as its
-one caller. Decide whether `:` means "none" or "not set".
-
-The variable names are also spelled in `RootsError`'s messages and in `from_env`. Constants
-would do.
-
-Enforce: by a test of the resolver, and a textlint that allows `"SSL_CERT_` in one place. The
-current `test-environment-owners` rule knows only `STRAUMR_`.
 
 ## TLS-037 - Installed roots that are left out are reported to nobody
 
@@ -1060,22 +985,6 @@ dropping by number has to wait until then or be the caller's explicit choice.
 
 Enforce: a test that adding a list twice leaves `len()` as it was.
 
-## TLS-046 - A bundle is read whole, whatever its size
-
-*From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
-
-`native::load` reads the bundle with `std::fs::read`. A file in a hashed directory is checked
-to be a regular file and capped at 1 MiB. The bundle has neither rule: `SSL_CERT_FILE` at a
-device or a pipe reads without end or waits for ever, and the number of files in a directory
-is not capped either. The operator is trusted here, so this is about a typo and not an attack.
-The two readers simply differ.
-
-`read_hashed_file` asks `metadata(path)` and then opens the path again. A swap between the two
-gets past the check. Open first and ask the handle.
-
-Enforce: `std::fs::read` can go on the `disallowed_methods` list for this crate's production
-code, with one capped reader.
-
 ## TLS-047 - What a stapled response could not tell is lost on a platform path
 
 *From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
@@ -1108,18 +1017,6 @@ Repair: keep both times, the algorithm and the number in the parsed value. The a
 do not fail, and the list is not parsed again for each certificate of each handshake.
 
 Enforce: by those signatures.
-
-## TLS-049 - The message about Windows is chosen by `cfg!(windows)` and the rule by `cfg!(unix)`
-
-*From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
-
-`FILES` and `DIRS` are empty wherever the target is not Unix. `RootsError::NotInstalled`
-explains itself only on Windows. On another target without known places, such as wasm, it says
-"no root certificate bundle or directory installed", as if one could be. `configured()` has a
-third sentence for the same fact. One predicate, "this platform has no known places", would
-serve all three.
-
-Enforce: by a constant, with `cfg!` nowhere else in the file.
 
 ## TLS-050 - Production never has a policy requirement, and tests run another verifier
 
@@ -1212,21 +1109,6 @@ by hand, would show it.
 Enforce: a macOS-only test that asks `SecCopyErrorMessageString` for each code and compares the
 symbolic text. Name the three literals; the year 9999 belongs in `x509/time.rs`, which has the
 same number in a test.
-
-## TLS-054 - The downgrade sentinel is spelled twice
-
-*From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`DOWNGRADE_SENTINEL_TLS12` in `conn/client12.rs`, and `SENTINEL` inside `apply_downgrade_sentinel` in
-`conn/server12.rs`, with the bytes once more in two comments. They agree today. The client side
-checks one and the server writes the other. `client.rs` (1.3) and `server12.rs` reach into the TLS
-1.2 *client* for shared protocol facts: the sentinels, `TLS_FALLBACK_SCSV`,
-`peer_uncompressed_point`, `admits_signing_curve`.
-
-Move: the sentinels beside `HRR_RANDOM` in `codec/handshake.rs`, which is the same kind of value (a
-magic `random`) and says of itself that both sides use that exact constant.
-
-Enforceable: a text rule for `0x44, 0x4F, 0x57` outside the codec.
 
 ## TLS-055 - `2^14` is written out where the owner rule cannot see it
 
@@ -1358,15 +1240,6 @@ of `verify_data` is likewise in `prf.rs` as an array length and in both engines 
 Move: a `Label` enum in `prf.rs` that `prf` takes. `RESERVED` is then all its variants, and a label
 that is used and not reserved cannot be written. The length check belongs into
 `prf::verify_finished`, where its 1.3 twin leaves it to the comparison.
-
-## TLS-061 - `64` is the least `record_size_limit` in two parsers and a constructor
-
-*From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`parse_record_size_limit_raw` (`codec/extension.rs`) compares with 64 and then both callers put the
-value through `RecordSizeLimit::new` (`config.rs`), which compares with 64 again. The text of
-`ConfigError::RecordSizeLimit` has "64 to 16385" by hand. The first check can go: `new` refuses the
-same values with the same result.
 
 ## TLS-062 - Defaults that a forgotten assignment would silently bring back
 
@@ -1580,48 +1453,6 @@ Enforceable: after finding TLS-069, `HandshakeFailure` need not exist as a bare 
 - **`Error::CertificateRequired`** displays "server required a client certificate" on the server
   itself.
 
-## TLS-072 - Leftovers of versions and features that were cut
-
-*From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-- `MAX_FRAGMENT_BLOCK` (`codec/record.rs`), the bound for CBC records, explained with GnuTLS's
-  padding. There is no CBC. Its one use is as the backstop of `write_record`, where it lets a record
-  through that no engine of ours would accept. `MAX_FRAGMENT` is the right one.
-- `RecordProtection` (`crypto/record_prot.rs`): an enum with one variant, `Aead`, and five methods
-  that match on it. `max_fragment_len` returns a constant. `Records12` can hold a
-  `Box<RecordCrypter12>`.
-- `Records12::version`: always `TLSv1_2`, set once, passed through three layers as a parameter, while
-  `aead12.rs::aad` writes `3, 3` itself. If it ever were something else, nothing would open.
-- Ten legacy CBC constants in `codec/primitives.rs` and `hs_type::COMPRESSED_CERTIFICATE`, each with
-  `#[expect(dead_code)]` and no reason. The compiler says that they are dead. `offer_name`, the
-  public function whose table repeats the suites, has no caller but tests. It is public, so it is
-  not dead for that alone, but it is where these belong.
-- `VersionRule::ClientFirstFlight` and `is_legal_record_version` are alive. The comment in the latter's
-  test about an "opt-in legacy build" that takes SSL 3.0 is not.
-
-Dead because: grep over the crate for each name. For the enum, that it has one constructor.
-
-## TLS-073 - Switches that have one value in production
-
-*From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`conn/client12.rs`:
-
-- `send_fallback_scsv` is `false`, `accept_downgrade_sentinel` is `true`. Only the two builder methods
-  change them, and those are `expect(dead_code)` outside of tests. The long docs tell a caller when
-  to set them, and no caller can.
-- `ems_offered` is `true` in both constructors. Two branches of `on_server_hello` ask for it, one
-  saying of itself that it is defensive.
-- `ems_session_hash`, here and in `conn/server12.rs`, is written and never read, in a test or
-  otherwise. It is a heap copy kept for the connection's life.
-- In `ClientHello` building, `offers_ems` is a local `true` with one use.
-
-Move: delete them. The two tests of the 1.2 client's SCSV and sentinel test behaviour that nobody can
-have. The server's side of the SCSV stays, and its test can prepend the suite itself.
-
-Enforceable: `dead_code` does not see a field that is written, or read behind a constant. A lint
-cannot hold this. That `pub(crate)` config fields are set only by `translate.rs` could be a text rule.
-
 ## TLS-074 - The unit tests of TLS 1.2 record protection run a copy of it
 
 *From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
@@ -1703,19 +1534,6 @@ engine, and elsewhere by other means. `record_size_limit_negotiated` was forgott
 
 Move: a shell `Engine<V: Version, R: Role>` that owns the record core, `Closed` and the accessors,
 with the role's handlers as the only thing that differs. `Observed` is then implemented once.
-
-## TLS-078 - `record_size_limit_negotiated` is false for a TLS 1.2 connection that negotiated it
-
-*From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-Both TLS 1.2 engines negotiate and enforce RFC 8449, but their `negotiated()` leaves
-`record_size_limit` to `..Negotiated::default()`. The rustdoc of `Connection` says first "true when
-both sides sent `record_size_limit`" and then "TLS 1.3 only", so it is known, but the method answers
-"no" where the truth is "yes". `..default()` is what let it happen: `Remains::of` lists every field.
-
-Move: report it for both. Spell out all fields in the 1.2 implementations.
-
-Enforceable: `Negotiated` without `Default`, apart from the empty one of the server's selector.
 
 ## TLS-079 - Two verifier fields, one of which a client must not use
 

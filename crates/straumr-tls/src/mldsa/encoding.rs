@@ -97,7 +97,7 @@ impl PrivateKey {
     pub fn to_pkcs8_der(&self) -> Zeroizing<Vec<u8>> {
         type Secret = Zeroizing<Vec<u8>>;
         let inner = match self.seed() {
-            Some(seed) => Secret::der_tlv(0x80, seed),
+            Some(seed) => Secret::der_tlv(tag::context_primitive(0), seed),
             None => Secret::der_tlv(tag::OCTET_STRING, self.expanded_bytes()),
         };
         let wrapped = Secret::der_tlv(tag::OCTET_STRING, &inner);
@@ -120,7 +120,7 @@ impl PrivateKey {
         let mut inner = Reader::new(seq.read_octet_string()?);
         let public = match version {
             [0] => None,
-            [1] => match seq.read_tlv(0x81)? {
+            [1] => match seq.read_tlv(tag::context_primitive(1))? {
                 [0, pk @ ..] => Some(pk),
                 _ => return Err(Malformed),
             },
@@ -130,7 +130,9 @@ impl PrivateKey {
         let (kind, value) = inner.read_any()?;
         inner.finish()?;
         let key = match kind {
-            0x80 => Self::from_seed(set, value.try_into().map_err(|_| Malformed)?),
+            t if t == tag::context_primitive(0) => {
+                Self::from_seed(set, value.try_into().map_err(|_| Malformed)?)
+            }
             tag::OCTET_STRING => Self::from_expanded_bytes(set, value).map_err(|_| Malformed)?,
             tag::SEQUENCE => {
                 let mut pair = Reader::new(value);

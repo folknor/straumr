@@ -21,6 +21,7 @@ pub(crate) const LANES8: usize = 8;
 /// `[u64; 25 * L]` needs unstable generic-const-expressions to spell.
 const MAX_STATE: usize = 25 * LANES8;
 
+use super::ExtendableOutput;
 pub(crate) use super::keccak::MAX_RATE;
 
 /// A CPU capability that permutes `L` states at a time. The lane count belongs
@@ -313,6 +314,24 @@ pub(crate) struct KeccakXn<K: Permute<L>, const L: usize> {
 }
 
 impl<K: Permute<L>, const L: usize> KeccakXn<K, L> {
+    pub(crate) fn shake128(kernel: K, msgs: [&[u8]; L]) -> Self {
+        Self::new(
+            kernel,
+            super::Shake128::BLOCK_LEN,
+            msgs,
+            super::shake::DOMAIN,
+        )
+    }
+
+    pub(crate) fn shake256(kernel: K, msgs: [&[u8]; L]) -> Self {
+        Self::new(
+            kernel,
+            super::Shake256::BLOCK_LEN,
+            msgs,
+            super::shake::DOMAIN,
+        )
+    }
+
     /// Absorbs `msgs[l]` into stream `l` with domain-separation byte `pad`.
     /// Each message must be shorter than `rate` (a single padded block).
     ///
@@ -325,7 +344,7 @@ impl<K: Permute<L>, const L: usize> KeccakXn<K, L> {
     /// with no domain separation and non-injective padding that diverges from
     /// the scalar [`super::keccak::Keccak`] on AVX2/AVX-512 hosts only. They run
     /// once per sponge, not per block, so the cost is nil.
-    pub(crate) fn new(kernel: K, rate: usize, msgs: [&[u8]; L], pad: u8) -> Self {
+    fn new(kernel: K, rate: usize, msgs: [&[u8]; L], pad: u8) -> Self {
         assert!(
             rate <= MAX_RATE && rate.is_multiple_of(8),
             "Keccak rate must be a multiple of 8 and at most MAX_RATE"
@@ -474,7 +493,7 @@ mod tests {
     fn absorb_rejects_message_at_or_above_rate() {
         let msg = [0u8; 136];
         let msgs: [&[u8]; LANES] = [&msg[..]; LANES];
-        let _ = KeccakXn::new(Unreached, 136, msgs, 0x1F);
+        let _ = KeccakXn::shake256(Unreached, msgs);
     }
 
     /// Likewise for a rate the interleaved block buffer cannot hold.
@@ -491,7 +510,11 @@ mod tests {
             let msgs_buf: [[u8; 34]; L] =
                 core::array::from_fn(|l| core::array::from_fn(|i| (l * 37 + i) as u8));
             let msgs: [&[u8]; L] = core::array::from_fn(|l| &msgs_buf[l][..]);
-            let mut x = KeccakXn::new(kernel, rate, msgs, pad);
+            let mut x = if rate == 168 {
+                KeccakXn::shake128(kernel, msgs)
+            } else {
+                KeccakXn::shake256(kernel, msgs)
+            };
             let mut blocks = [[0u8; MAX_RATE]; L];
             let mut scalars: [crate::hash::keccak::Keccak; L] = core::array::from_fn(|l| {
                 let mut k = crate::hash::keccak::Keccak::new(rate);

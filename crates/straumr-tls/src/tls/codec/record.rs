@@ -21,16 +21,6 @@ pub(crate) const MAX_PLAINTEXT_FRAGMENT: usize = 1 << 14;
 /// tighter cap costs nothing and rejects garbage sooner.
 pub(crate) const MAX_FRAGMENT: usize = MAX_PLAINTEXT_FRAGMENT + 256;
 
-/// Maximum ciphertext fragment length for a TLS 1.2 block-cipher (CBC)
-/// record: `2^14 + 2048` (RFC 5246 §6.2.3). A CBC record carries the IV,
-/// up to a 32-byte MAC and up to 256 bytes of padding on top of the 2^14
-/// plaintext - and peers such as GnuTLS deliberately use random padding
-/// lengths, so a full-size record can legitimately exceed [`MAX_FRAGMENT`].
-///
-/// This is also the largest fragment any TLS record may legally carry, so
-/// it doubles as the ceiling [`write_record`] enforces on the send side.
-pub(crate) const MAX_FRAGMENT_BLOCK: usize = MAX_PLAINTEXT_FRAGMENT + 2048;
-
 /// One parsed record: its content type, fragment, and total wire length.
 pub(crate) struct ParsedRecord<'a> {
     pub(crate) content_type: ContentType,
@@ -88,7 +78,7 @@ pub(crate) fn is_legal_record_version(version: u16) -> bool {
 /// Writes a record (header + `fragment`) to `out`.
 ///
 /// Refuses (`Err(RecordOverflow)`, nothing written) a fragment longer than
-/// [`MAX_FRAGMENT_BLOCK`], the largest any TLS record may carry: the length
+/// [`MAX_FRAGMENT`], the ciphertext ceiling for supported suites: the length
 /// field is 16 bits, so a longer fragment used to be framed with a
 /// silently truncated length and the peer would have read the tail as the
 /// start of the next record. Fragmenting to the plaintext cap is the
@@ -99,7 +89,7 @@ pub(crate) fn write_record(
     version: ProtocolVersion,
     fragment: &[u8],
 ) -> Result<(), Error> {
-    if fragment.len() > MAX_FRAGMENT_BLOCK {
+    if fragment.len() > MAX_FRAGMENT {
         return Err(Error::RecordOverflow);
     }
     let len = u16::try_from(fragment.len()).map_err(|_| Error::RecordOverflow)?;
@@ -175,7 +165,7 @@ mod tests {
     #[test]
     fn write_record_refuses_oversized_fragment() {
         let mut out = Vec::new();
-        let too_big = alloc::vec![0u8; MAX_FRAGMENT_BLOCK + 1];
+        let too_big = alloc::vec![0u8; MAX_FRAGMENT + 1];
         assert!(matches!(
             write_record(
                 &mut out,
@@ -202,7 +192,7 @@ mod tests {
         ));
         assert!(out.is_empty());
         // Exactly the ceiling still frames.
-        let max = alloc::vec![0u8; MAX_FRAGMENT_BLOCK];
+        let max = alloc::vec![0u8; MAX_FRAGMENT];
         write_record(
             &mut out,
             ContentType::ApplicationData,
@@ -210,7 +200,7 @@ mod tests {
             &max,
         )
         .unwrap();
-        assert_eq!(out.len(), 5 + MAX_FRAGMENT_BLOCK);
+        assert_eq!(out.len(), 5 + MAX_FRAGMENT);
     }
 
     /// `fragments` splits at the cap, keeps order, and still yields one
@@ -236,8 +226,7 @@ mod tests {
         assert!(is_legal_record_version(0x0301));
         assert!(is_legal_record_version(0x0302));
         assert!(is_legal_record_version(0x0303));
-        // SSL 3.0 (0x0300): accepted only on the opt-in legacy build, otherwise
-        // a downgrade attempt.
+        // SSL 3.0 is always rejected.
         assert!(!is_legal_record_version(0x0300));
         // SSL 2.0 and earlier: always rejected.
         assert!(!is_legal_record_version(0x0200));

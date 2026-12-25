@@ -368,7 +368,7 @@ impl BoxedRsaPrivateKey {
     /// an odd modulus).
     pub fn from_components(n: BoxedUint, e: BoxedUint, d: BoxedUint) -> Self {
         let public = BoxedRsaPublicKey::from_checked_components(n, e);
-        let k = public.k;
+        let blind_cache = BlindingCache::new(public.mont.limbs());
         let p = BoxedUint::zero(1);
         let q = BoxedUint::zero(1);
         let (phi_n_minus_1, blinding_seed) = derive_blinding_boxed(&[&p, &q], &d);
@@ -382,7 +382,7 @@ impl BoxedRsaPrivateKey {
             crt: None,
             blinding_seed,
             blind_counter: AtomicU32::new(0),
-            blind_cache: BlindingCache::new(k.div_ceil(8)),
+            blind_cache,
         }
     }
 
@@ -440,7 +440,7 @@ impl BoxedRsaPrivateKey {
         other_primes: Vec<BoxedUint>,
     ) -> Self {
         let public = BoxedRsaPublicKey::from_checked_components(n, e);
-        let k = public.k;
+        let blind_cache = BlindingCache::new(public.mont.limbs());
         let (phi_n_minus_1, blinding_seed) = {
             let mut all: Vec<&BoxedUint> = alloc::vec![&p, &q];
             all.extend(other_primes.iter());
@@ -457,7 +457,7 @@ impl BoxedRsaPrivateKey {
             crt,
             blinding_seed,
             blind_counter: AtomicU32::new(0),
-            blind_cache: BlindingCache::new(k.div_ceil(8)),
+            blind_cache,
         }
     }
 

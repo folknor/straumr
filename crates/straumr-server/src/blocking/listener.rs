@@ -136,10 +136,14 @@ struct Shared {
 type EvictHook = Arc<dyn Fn(u64) + Send + Sync>;
 
 /// May outlive the server, including after a fatal accept error.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct ShutdownHandle(Arc<Shared>);
 
 impl ShutdownHandle {
+    pub(crate) fn detached() -> Self {
+        Self(Arc::default())
+    }
+
     pub(crate) fn with_clock(clock: fn() -> Instant) -> Self {
         Self(Arc::new(Shared {
             clock: OnceLock::from(clock),
@@ -433,11 +437,20 @@ impl StopToken {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct Events {
     pub stop: ShutdownHandle,
     pub sink: EventSink,
 }
+impl Default for Events {
+    fn default() -> Self {
+        Self {
+            stop: ShutdownHandle::detached(),
+            sink: EventSink::default(),
+        }
+    }
+}
+
 impl Events {
     /// The handle knows what is lost, and does not keep the channel open.
     pub fn with_channel(self, tx: mpsc::SyncSender<ListenerEvent>) -> Self {
@@ -1263,7 +1276,7 @@ fn draining() -> (ShutdownHandle, straumr_test_support::Peer) {
         polite: false,
         shut: false,
     };
-    let stop = ShutdownHandle::default();
+    let stop = ShutdownHandle::detached();
     stop.lock().places.admit(1, Instant::now(), entry);
     stop.shutdown();
     (stop, peer)

@@ -70,7 +70,7 @@ impl Session {
     pub fn pick(offers: &Challenges) -> Option<(Self, bool)> {
         let mut best: Option<(Self, bool)> = None;
         for c in &offers.list {
-            if c.scheme != "digest" {
+            if !c.scheme.eq_ignore_ascii_case(super::DIGEST) {
                 continue;
             }
             let (Some(realm), Some(nonce)) = (c.param("realm"), c.param("nonce")) else {
@@ -260,8 +260,9 @@ impl Session {
             (Hash::Sha256, true) => "SHA-256-sess",
         };
         let mut value = format!(
-            "Digest {user}, realm={}, uri={}, algorithm={algorithm}, nonce={}, nc={nc}, \
+            "{} {user}, realm={}, uri={}, algorithm={algorithm}, nonce={}, nc={nc}, \
              cnonce={}, qop=auth, response={}",
+            super::DIGEST,
             quote(&self.realm),
             quote(uri),
             quote(&self.nonce),

@@ -9,7 +9,7 @@ use super::keccak::Keccak;
 
 /// Generates a fixed-output Keccak hash with the given rate and domain byte.
 macro_rules! keccak_hash {
-    ($name:ident, $func:ident, $out:expr, $rate:expr, $pad:expr, $doc:literal, $tag:ident) => {
+    ($name:ident, $func:ident, $out:expr, $rate:expr, $pad:expr, $doc:literal) => {
         #[doc = $doc]
         #[derive(Clone)]
         pub struct $name {
@@ -71,8 +71,7 @@ keccak_hash!(
     32,
     136,
     0x06,
-    "The SHA3-256 hash function.",
-    SHA3_256
+    "The SHA3-256 hash function."
 );
 keccak_hash!(
     Sha3_512,
@@ -80,8 +79,7 @@ keccak_hash!(
     64,
     72,
     0x06,
-    "The SHA3-512 hash function.",
-    SHA3_512
+    "The SHA3-512 hash function."
 );
 #[cfg(test)]
 mod tests {

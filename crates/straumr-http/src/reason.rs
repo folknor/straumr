@@ -89,6 +89,8 @@ reasons! {
         /// byte in it. A name outside the file system, which Linux has, begins with
         /// one and can have more.
         SocketPath => "the path of the Unix socket cannot be the name of one",
+        /// A Tokio client was polled outside a runtime.
+        Runtime => "the client requires a current Tokio runtime",
         /// See [`BlockingClient::send_within`](crate::BlockingClient::send_within).
         Clock => "the cutoff is not on the clock of the client",
         /// A forward proxy where the request needs a tunnel, or HTTP/2 where it
@@ -131,13 +133,21 @@ reasons! {
     }
 }
 
-/// Why the body of a response cannot be decoded: the source of
-/// [`ErrorKind::Decode`](crate::ErrorKind::Decode).
+/// Why decoding failed. A window limit accompanies
+/// [`crate::LimitKind::DecoderWindow`]. Other reasons accompany [`crate::ErrorKind::Decode`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecodeError {
-    /// It breaks the rules of its content coding, or needs more memory than the
-    /// decoder may have.
+    /// The frame needs an external dictionary.
+    DictionaryRequired,
+    /// Required and permitted zstd window sizes in bytes.
+    Window {
+        /// Required bytes.
+        window_size: u64,
+        /// Allowed bytes.
+        limit: u64,
+    },
+    /// It breaks the rules of its content coding.
     Corrupt(ContentCoding),
     /// The HTTP message is complete and its content is not.
     EndsEarly(ContentCoding),
@@ -152,6 +162,13 @@ pub enum DecodeError {
 impl fmt::Display for DecodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::DictionaryRequired => f.write_str("the zstd content requires a dictionary"),
+            Self::Window { window_size, limit } => {
+                write!(
+                    f,
+                    "the zstd window requires {window_size} bytes, limit {limit}"
+                )
+            }
             Self::Corrupt(coding) => write!(f, "the {} content is corrupt", coding.token()),
             Self::EndsEarly(coding) => write!(f, "the {} content ends early", coding.token()),
             Self::TrailingData(coding) => {

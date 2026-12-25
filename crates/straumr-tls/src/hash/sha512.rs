@@ -701,7 +701,7 @@ mod xmm {
 
 /// Generates a SHA-512-variant type with the given IV and output length.
 macro_rules! sha512_variant {
-    ($(#[$meta:meta])* $name:ident, $iv:expr, $out:literal, $fn_name:ident, $fn_doc:literal, $tag:ident) => {
+    ($(#[$meta:meta])* $name:ident, $iv:expr, $out:literal, $fn_name:ident, $fn_doc:literal) => {
         $(#[$meta])*
         #[derive(Clone)]
         pub struct $name {
@@ -777,8 +777,7 @@ sha512_variant!(
     H512,
     64,
     sha512,
-    "Computes the SHA-512 digest of `data`.",
-    SHA512
+    "Computes the SHA-512 digest of `data`."
 );
 sha512_variant!(
     /// The SHA-384 hash function (SHA-512 with a different IV, truncated to 384 bits).
@@ -786,8 +785,7 @@ sha512_variant!(
     H384,
     48,
     sha384,
-    "Computes the SHA-384 digest of `data`.",
-    SHA384
+    "Computes the SHA-384 digest of `data`."
 );
 #[cfg(test)]
 mod tests {

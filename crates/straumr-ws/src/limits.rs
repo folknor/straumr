@@ -65,6 +65,9 @@ impl Limits {
     /// See [`Self::with_max_output`].
     pub const CONTROL_HEADROOM: u64 = crate::conn::CONTROL_HEADROOM;
 
+    /// Extra bytes available to automatic frames before closing.
+    pub const AUTOMATIC_HEADROOM: u64 = crate::conn::AUTOMATIC as u64;
+
     /// The default incoming frame budget: 16 MiB, a full default message.
     pub const DEFAULT_MAX_FRAME: u64 = 16 * 1024 * 1024;
     /// The default outgoing frame payload: 1 MiB.

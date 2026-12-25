@@ -30,12 +30,14 @@ impl Home {
         }
     }
 
-    pub(crate) fn current(driver: Driver) -> Self {
+    pub(crate) fn current(driver: Driver) -> crate::Result<Self> {
         match driver {
             #[cfg(feature = "blocking")]
-            Driver::Blocking => Self::Thread,
+            Driver::Blocking => Ok(Self::Thread),
             #[cfg(feature = "tokio")]
-            Driver::Tokio => Self::Runtime(tokio::runtime::Handle::current()),
+            Driver::Tokio => tokio::runtime::Handle::try_current()
+                .map(Self::Runtime)
+                .map_err(|_| crate::Error::invalid(crate::InvalidRequest::Runtime)),
         }
     }
 

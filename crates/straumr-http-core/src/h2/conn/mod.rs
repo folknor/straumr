@@ -345,14 +345,14 @@ impl Config {
     /// These are not, because something else bounds them:
     ///
     /// - An acknowledgment of what this side sent.
-    /// - Window updates that answer `DATA` this side sent: two for each KiB
-    ///   begun of a frame, up to 32,768 of them. They can come long after the
+    /// - Window updates that answer `DATA` this side sent: a bounded allowance per KiB
+    ///   begun of a frame. They can come long after the
     ///   last of that `DATA`. Updates beyond that are counted.
     /// - What a peer had sent before it read that this side gave a stream up: as
     ///   much `DATA` as the stream's window still allowed, the field sections it
     ///   still had to come, the end of the stream, and one `RST_STREAM`. This
-    ///   needs a record of the stream. Those of the latest 256 streams are kept,
-    ///   or of twice as many as may be open at once, if that is more. Without
+    ///   needs a record of the stream. The connection keeps a bounded history of recent
+    ///   resets that grows with stream concurrency. Without
     ///   one the frame is counted, but `DATA` and `HEADERS` are an error to a
     ///   server.
     /// - `DATA` that was on its way when a server's final `GOAWAY` left its
@@ -452,6 +452,36 @@ const fn clamp(n: u32, lo: u32, hi: u32) -> u32 {
         hi
     } else {
         n
+    }
+}
+
+/// `docs/security.md` gives these numbers too, since whoever judges the limits has
+/// to see them. Change both together.
+#[cfg(test)]
+#[test]
+fn documented_config_defaults() {
+    let config = Config::new();
+    assert_eq!(config.max_concurrent_streams, 100);
+    assert_eq!(config.stream_window, 256 * 1024);
+    assert_eq!(config.connection_window, 1024 * 1024);
+    assert_eq!(config.max_frame_size, 16_384);
+    assert_eq!(config.header_table_size, 4096);
+    assert_eq!(config.max_header_list_size, 16 * 1024);
+    assert_eq!(config.max_interim, crate::Limits::new().max_interim());
+    assert_eq!(config.max_header_block, 64 * 1024);
+    assert_eq!(config.max_continuations, 32);
+    assert_eq!(config.encoder_table_size, 4096);
+    assert_eq!(config.max_output, 256 * 1024);
+    assert!(!config.auto_release);
+    assert!(!config.connect_protocol);
+    assert!(!config.adaptive_window);
+    assert_eq!(config.reset_rate, 4);
+    assert_eq!(config.control_rate, 10);
+    for streams in [1, 100, 150] {
+        let adjusted = config.max_concurrent_streams(streams);
+        assert_eq!(adjusted.reset_burst(), (2 * streams).max(200));
+        assert_eq!(adjusted.control_burst(), (10 * streams).max(1000));
+        assert_eq!(adjusted.unread_limit(), (10 * streams).max(1000));
     }
 }
 
@@ -899,9 +929,9 @@ struct Block {
     continuations: u32,
 }
 
-const SHUTDOWN_PING: [u8; 8] = *b"h2-net\x00\x01";
+const SHUTDOWN_PING: [u8; 8] = *b"straum\x00\x01";
 /// The adaptive window's round-trip sample.
-const BDP_PING: [u8; 8] = *b"h2-net\x00\x02";
+const BDP_PING: [u8; 8] = *b"straum\x00\x02";
 
 mod sealed {
     use super::*;

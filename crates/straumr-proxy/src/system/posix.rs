@@ -303,13 +303,8 @@ fn network_manager(output: &str) -> Option<SystemSettings> {
         "" | "--" | "none" => return None,
         _ => return Some(SystemSettings::unreadable(Origin::NetworkManager)),
     }
-    // Terse output escapes colons and backslashes.
     let unescape = |value: &str| {
-        let mut text = String::new();
-        let mut chars = value.trim().chars();
-        while let Some(c) = chars.next() {
-            text.extend(if c == '\\' { chars.next() } else { Some(c) });
-        }
+        let text = super::nmcli::unescape(value.trim());
         (!text.is_empty() && text != "--").then_some(text)
     };
     let mut s = SystemSettings::new(Origin::NetworkManager);
@@ -356,11 +351,10 @@ impl DesktopEnvironment {
             .filter(|dir| dir.is_absolute())
             .collect();
         config_dirs.reverse();
+        // Relative roots would let the working directory supply proxy settings.
+        let absolute = |key| get(key).map(PathBuf::from).filter(|dir| dir.is_absolute());
         config_dirs.extend(
-            get("XDG_CONFIG_HOME")
-                .filter(|dir| !dir.is_empty())
-                .map(PathBuf::from)
-                .or_else(|| get("HOME").map(|home| PathBuf::from(home).join(".config"))),
+            absolute("XDG_CONFIG_HOME").or_else(|| absolute("HOME").map(|h| h.join(".config"))),
         );
         Self {
             desktop: get("XDG_CURRENT_DESKTOP")
@@ -767,6 +761,12 @@ mod tests {
         };
         for (vars, expected) in [
             (&[][..], "/etc/xdg"),
+            (&[("HOME", "")], "/etc/xdg"),
+            (&[("HOME", "relative")], "/etc/xdg"),
+            (
+                &[("HOME", "/h"), ("XDG_CONFIG_HOME", "relative")],
+                "/etc/xdg /h/.config",
+            ),
             (&[("HOME", "/h")], "/etc/xdg /h/.config"),
             (&[("HOME", "/h"), ("XDG_CONFIG_HOME", "/c")], "/etc/xdg /c"),
             (

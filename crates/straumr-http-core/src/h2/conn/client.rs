@@ -2,6 +2,7 @@
 use super::*;
 
 #[derive(Debug, Default)]
+// The public Sealed trait exposes this associated type through Role.
 pub struct ClientStream {
     interim: u16,
 }
@@ -146,9 +147,10 @@ impl Connection<Client> {
     /// [`send_data`](Connection::send_data), whose total must match a
     /// `content-length` given here. CONNECT and TRACE have no content.
     /// Wait for a 2xx response to CONNECT before sending tunnel bytes.
-    /// An empty DATA frame can still end the request. For TRACE
-    /// omit sensitive fields. Authorization, Proxy-Authorization and Cookie
-    /// are refused. A 100-continue expectation requires a body.
+    /// An empty DATA frame can still end the request. TRACE refuses a field
+    /// that is marked sensitive or whose name says that it carries credentials,
+    /// see [`trace_credential`](crate::fields::trace_credential). Leave out any
+    /// other sensitive fields too. A 100-continue expectation requires a body.
     ///
     /// # Errors
     ///

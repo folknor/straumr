@@ -798,8 +798,8 @@ impl ClientConnection {
         // `illegal_parameter`. (This precedes the version branch below so the
         // attack is caught whether or not we were willing to speak 1.2.)
         let tail: &[u8] = &sh.random[24..];
-        if tail == super::client12::DOWNGRADE_SENTINEL_TLS12
-            || tail == super::client12::DOWNGRADE_SENTINEL_TLS11_OR_BELOW
+        if tail == crate::tls::codec::DOWNGRADE_SENTINEL_TLS12
+            || tail == crate::tls::codec::DOWNGRADE_SENTINEL_TLS11_OR_BELOW
         {
             return Err(Error::IllegalParameter);
         }

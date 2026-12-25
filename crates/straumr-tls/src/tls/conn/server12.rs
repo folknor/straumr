@@ -251,10 +251,6 @@ pub struct ServerConnection12<R: RngCore + crate::rng::CryptoRng> {
     /// derivation against an EMS-offering client.
     #[cfg(test)]
     pub(crate) test_force_no_ems: bool,
-    /// RFC 7627 §4 - snapshot of `Hash(CH ‖ SH ‖ ... ‖ CKE)` captured the
-    /// instant the ClientKeyExchange is fed into the transcript. Used as
-    /// the `session_hash` input to `extended_master_secret`.
-    ems_session_hash: Option<Vec<u8>>,
 }
 
 // The master secret lives in `session`, which scrubs it on drop.
@@ -287,7 +283,6 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
             peer_signature_scheme: None,
             peer_offered_ocsp_staple: false,
             ems_negotiated: false,
-            ems_session_hash: None,
             #[cfg(test)]
             test_force_no_ems: false,
         }
@@ -341,6 +336,10 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
     #[cfg(test)]
     pub fn master_secret(&self) -> Option<&crate::tls::secret::MasterSecret> {
         self.session.master()
+    }
+
+    pub(crate) fn record_size_limit_negotiated(&self) -> bool {
+        self.rec.inbound_record_size_limit.is_some()
     }
 
     /// Whether the handshake negotiated RFC 7627 Extended Master Secret.
@@ -566,10 +565,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
 
         // A version-spanning server can also negotiate TLS 1.3. Its
         // dispatcher chose this engine because the client did not offer it.
-        if ch
-            .cipher_suites
-            .contains(&CipherSuite(super::client12::TLS_FALLBACK_SCSV))
-            && self.config.supports_tls13
+        if ch.cipher_suites.contains(&CipherSuite::TLS_FALLBACK_SCSV) && self.config.supports_tls13
         {
             return Err(Error::InappropriateFallback);
         }
@@ -1057,7 +1053,6 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
         let sr = hello.server_random;
         let master = if self.ems_negotiated {
             let sh = self.transcript.current_hash();
-            self.ems_session_hash = Some(sh.as_slice().to_vec());
             extended_master_secret(suite.hash, &premaster, sh.as_slice())
         } else {
             master_secret(suite.hash, &premaster, &cr, &sr)
@@ -1171,14 +1166,9 @@ fn build_finished(verify_data: &[u8; 12]) -> Vec<u8> {
     out
 }
 
-/// RFC 8446 §4.1.3 downgrade sentinel: overwrite the last 8 bytes of
-/// `server_random` with `44 4F 57 4E 47 52 44 01` ("DOWNGRD\x01") so a
-/// TLS 1.3-aware client can detect that we downgraded the connection from
-/// 1.3 to 1.2.
+/// RFC 8446 §4.1.3 marks a TLS 1.3 server negotiating TLS 1.2.
 fn apply_downgrade_sentinel(sr: &mut [u8; 32]) {
-    // "DOWNGRD\x01"
-    const SENTINEL: [u8; 8] = [0x44, 0x4F, 0x57, 0x4E, 0x47, 0x52, 0x44, 0x01];
-    sr[24..].copy_from_slice(&SENTINEL);
+    sr[24..].copy_from_slice(&crate::tls::codec::DOWNGRADE_SENTINEL_TLS12);
 }
 
 impl<R: RngCore + crate::rng::CryptoRng> Engine12 for ServerConnection12<R> {

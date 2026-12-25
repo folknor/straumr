@@ -101,11 +101,11 @@ impl<T: Transport> Client<T> {
     /// Writes past the checkpoint may have left gaps. Drop them.
     async fn cut_back(&mut self, path: &RemotePath, handle: &Handle, offset: u64) -> Res<()> {
         let unsupported = Error::Unsupported(Capability::OpenFileSize);
-        let size = match self.call(calls::fstat(handle)).await? {
-            (_, Ok(attrs)) => attrs.size.ok_or(unsupported)?,
-            (_, Err(status)) if status.code.means_unsupported() => return Err(unsupported.into()),
-            (op, Err(status)) => return Err(refused(op, &status, path)),
-        };
+        let size = self
+            .fstat_if_possible(handle, path)
+            .await?
+            .size
+            .ok_or(unsupported)?;
         if size < offset {
             return Err(Error::Changed(Change::ShorterThanCheckpoint).into());
         }

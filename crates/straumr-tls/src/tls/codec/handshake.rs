@@ -42,19 +42,11 @@ pub(crate) mod hs_type {
     pub(crate) const CLIENT_KEY_EXCHANGE: u8 = 16;
     pub(crate) const FINISHED: u8 = 20;
     pub(crate) const KEY_UPDATE: u8 = 24;
-    /// `compressed_certificate` (RFC 8879 §4). TLS 1.3+ only. Replaces a
-    /// regular `Certificate` (type 11) on the wire when both peers have
-    /// negotiated certificate compression. Body:
-    /// `algorithm u16 ‖ uncompressed_length u24 ‖ compressed_certificate_message<u24>`.
-    /// The decompressed body must be exactly `uncompressed_length` bytes and
-    /// is then processed as if it were the original `Certificate`. The
-    /// transcript hash is computed over the `CompressedCertificate` wire
-    /// bytes (matching the BoringSSL / rustls convention; RFC 8879 leaves it
-    /// unstated but the wire-bytes interpretation is what peers can both
-    /// reproduce).
-    #[expect(dead_code)]
-    pub(crate) const COMPRESSED_CERTIFICATE: u8 = 25;
 }
+
+/// RFC 8446 §4.1.3 downgrade markers in the last eight bytes of ServerHello.random.
+pub(crate) const DOWNGRADE_SENTINEL_TLS12: [u8; 8] = *b"DOWNGRD\x01";
+pub(crate) const DOWNGRADE_SENTINEL_TLS11_OR_BELOW: [u8; 8] = *b"DOWNGRD\x00";
 
 /// The HelloRetryRequest sentinel `ServerHello.random` (RFC 8446 §4.1.3):
 /// `SHA-256("HelloRetryRequest")`. Both the client (detection) and the

@@ -71,7 +71,7 @@ fn test_output_budget_ping_flood_unread_stays_bounded() {
         frames[1],
         (Opcode::Pong, true, 9_999u32.to_be_bytes().to_vec())
     );
-    assert!(conn.buffered_output() <= 1000 + 407);
+    assert!(conn.buffered_output() as u64 <= 1000 + Limits::CONTROL_HEADROOM);
 }
 
 #[test]
@@ -550,4 +550,10 @@ fn test_control_frame_split_counted_once() {
         (3, 1, 1)
     );
     assert_eq!(stats.data_frames_in(), 2);
+}
+
+#[test]
+fn control_reservations_match_masked_wire_sizes() {
+    assert_eq!(Limits::CONTROL_HEADROOM, 407);
+    assert_eq!(Limits::AUTOMATIC_HEADROOM, 276);
 }

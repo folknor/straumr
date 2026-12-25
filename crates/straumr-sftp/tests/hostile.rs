@@ -638,6 +638,29 @@ fn an_upload_checkpoint_stops_at_the_first_failed_write() {
 }
 
 #[test]
+fn resume_requires_a_size_from_the_open_file() {
+    for code in [4, 8] {
+        let mut sftp = answering(quick(), &[], move |r| {
+            Some(match r.kind {
+                OPEN => handle(r.id, b"h"),
+                FSTAT => status(r.id, code),
+                CLOSE => status(r.id, StatusCode::Ok.as_raw()),
+                kind => panic!("request {kind}"),
+            })
+        });
+        let mut checkpoint = UploadCheckpoint::resume(remote("/a"), 11, true);
+        let options = UploadOptions::default();
+        let error = sftp
+            .upload_with(common::remote("/a"), io::empty(), &options, &mut checkpoint)
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            Error::Unsupported(straumr_sftp::Capability::OpenFileSize)
+        ));
+    }
+}
+
+#[test]
 fn an_upload_resumes_only_onto_a_long_enough_file() {
     let mut sftp = answering(quick(), &[], |r| {
         Some(match r.kind {

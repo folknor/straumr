@@ -3,12 +3,14 @@ use super::*;
 use crate::hash::{Shake128, XofReader};
 use poly::mask;
 
+const CHALLENGE_BYTES: usize = 2 * Shake256::BLOCK_LEN;
+
 pub(super) fn matrix(rho: &[u8], row: usize, column: usize, out: &mut Ntt) {
     let mut h = Shake128::new();
     h.update(rho);
     h.update(&[column as u8, row as u8]);
     let mut xof = h.finalize_xof();
-    let mut block = [0; 168];
+    let mut block = [0; Shake128::BLOCK_LEN];
     let mut i = 0;
     loop {
         xof.read(&mut block);
@@ -39,7 +41,7 @@ pub(super) fn noise(seed: &[u8], eta: i32, nonce: u16, out: &mut Poly) {
     h.update(seed);
     h.update(&nonce.to_le_bytes());
     let mut xof = h.finalize_xof();
-    let mut block = Zeroizing::new([0; 136]);
+    let mut block = Zeroizing::new([0; Shake256::BLOCK_LEN]);
     let mut i = 0;
     loop {
         xof.read(&mut block[..]);
@@ -68,7 +70,7 @@ pub(super) fn masks(p: Params, seed: &[u8; 64], nonce: u16, out: &mut [Poly]) {
 }
 
 pub(super) fn challenge(seed: &[u8], tau: u8, c: &mut Poly) -> bool {
-    let mut bytes = Zeroizing::new([0; 272]);
+    let mut bytes = Zeroizing::new([0; CHALLENGE_BYTES]);
     shake(&[seed], &mut bytes[..]);
     from_bytes(&bytes, tau, c)
 }
@@ -77,7 +79,7 @@ pub(super) fn challenge(seed: &[u8], tau: u8, c: &mut Poly) -> bool {
 // blocks (including eight sign bytes) and touch every possible destination
 // in public order. A missing selection sticks even if a later round finds
 // a usable byte. Only exhaustion may be released before the norm checks.
-fn from_bytes(bytes: &[u8; 272], tau: u8, c: &mut Poly) -> bool {
+fn from_bytes(bytes: &[u8; CHALLENGE_BYTES], tau: u8, c: &mut Poly) -> bool {
     c.0.fill(0);
     let mut cursor = 8u32;
     let mut failed = 0;
@@ -108,7 +110,7 @@ fn from_bytes(bytes: &[u8; 272], tau: u8, c: &mut Poly) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn literal(bytes: &[u8; 272], tau: u8) -> Option<[i32; N]> {
+    fn literal(bytes: &[u8; CHALLENGE_BYTES], tau: u8) -> Option<[i32; N]> {
         let mut out = [0; N];
         let mut values = bytes[8..].iter().copied().map(usize::from);
         let mut signs = u64::from_le_bytes(bytes[..8].try_into().unwrap());
@@ -129,8 +131,8 @@ mod tests {
     #[test]
     fn sampler() {
         for tau in [39, 49, 60] {
-            let mut last = [255; 272];
-            let start = 272 - usize::from(tau);
+            let mut last = [255; CHALLENGE_BYTES];
+            let start = CHALLENGE_BYTES - usize::from(tau);
             last[start..].fill(0);
             let mut late = last;
             late[start] = 255;
@@ -138,14 +140,19 @@ mod tests {
             for (i, x) in same[start..].iter_mut().enumerate() {
                 *x = (N - usize::from(tau) + i) as u8;
             }
-            for bytes in [[0; 272], [255; 272], last, late, same]
-                .into_iter()
-                .chain((0..32).map(|n| {
-                    let mut bytes = [0; 272];
-                    shake(&[&[n]], &mut bytes);
-                    bytes
-                }))
-            {
+            for bytes in [
+                [0; CHALLENGE_BYTES],
+                [255; CHALLENGE_BYTES],
+                last,
+                late,
+                same,
+            ]
+            .into_iter()
+            .chain((0..32).map(|n| {
+                let mut bytes = [0; CHALLENGE_BYTES];
+                shake(&[&[n]], &mut bytes);
+                bytes
+            })) {
                 let mut c = Poly::zero();
                 let failed = from_bytes(&bytes, tau, &mut c);
                 assert_eq!((!failed).then_some(c.0), literal(&bytes, tau));

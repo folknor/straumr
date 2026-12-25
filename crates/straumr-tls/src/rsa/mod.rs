@@ -20,7 +20,6 @@ mod pss;
 pub use pss::{PssSalt, PssSpec};
 
 pub use key::{BoxedRsaPrivateKey, BoxedRsaPublicKey};
-pub use private_op::REFRESH_INTERVAL as BLINDING_REFRESH_INTERVAL;
 
 pub use digest_info::Pkcs1Digest;
 pub use emsa::{Mgf1Scheme, PssHasher, PssShake, ShakeScheme};

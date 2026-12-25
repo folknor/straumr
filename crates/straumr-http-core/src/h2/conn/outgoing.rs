@@ -79,7 +79,7 @@ impl<'a> Section<'a> {
                 expects_continue |= crate::grammar::list_elements(field.value)
                     .any(|e| e.eq_ignore_ascii_case(b"100-continue"));
             }
-            if kind == Kind::Trace && crate::fields::trace_credential(field.name) {
+            if kind == Kind::Trace && crate::fields::trace_credential(field.name, field.sensitive) {
                 return Err(Malformed::TraceCredential);
             }
             // The authority has its own pseudo-field.

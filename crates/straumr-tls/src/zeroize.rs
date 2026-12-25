@@ -166,7 +166,8 @@ impl<Z: Zeroize> Zeroize for Vec<Z> {
     fn zeroize(&mut self) {
         self.as_mut_slice().zeroize();
         self.clear();
-        volatile::zero_uninit(self.spare_capacity_mut());
+        // After clear the entire allocation is spare. MaybeUninit accepts zeros.
+        volatile::zero_spare(self.spare_capacity_mut());
     }
 }
 
@@ -192,6 +193,17 @@ impl<Z: Zeroize> Zeroize for Box<[Z]> {
     }
 }
 
+impl Zeroize for Box<str> {
+    /// Overwrites every byte with `0` (which is valid UTF-8, so the string
+    /// stays well-formed at the same length).
+    #[inline]
+    fn zeroize(&mut self) {
+        volatile::zeroize_box_str(self);
+    }
+}
+
+// Here and not with the key exchange in `tls::crypto`, because `ec::x25519` and
+// `mlkem` return it. They know nothing of TLS, and the key exchange builds on them.
 /// A key agreement result. Its bytes are wiped on drop, including
 /// when another contribution to a hybrid exchange fails.
 #[derive(Debug)]
@@ -209,15 +221,6 @@ impl<const N: usize> core::ops::Deref for SharedSecret<N> {
 impl<const N: usize> core::ops::DerefMut for SharedSecret<N> {
     fn deref_mut(&mut self) -> &mut [u8] {
         &mut self.0[..]
-    }
-}
-
-impl Zeroize for Box<str> {
-    /// Overwrites every byte with `0` (which is valid UTF-8, so the string
-    /// stays well-formed at the same length).
-    #[inline]
-    fn zeroize(&mut self) {
-        volatile::zeroize_box_str(self);
     }
 }
 
@@ -341,15 +344,11 @@ impl<Z: Zeroize> core::fmt::Debug for Zeroizing<Z> {
 
 /// The volatile stores behind every [`Zeroize`] impl.
 ///
-/// This is the module's only `unsafe`; it is kept to the bare minimum needed to
-/// issue [`core::ptr::write_volatile`] (and, for [`zero_bulk`], one
-/// [`core::ptr::read_volatile`]) through references that safe Rust has
-/// already proven valid. The `#![allow(unsafe_code)]` scope is local, matching
-/// the crate's `unsafe_code = "deny"` policy of scoped opt-ins.
+/// The primitive impls above establish the zero bit pattern is valid.
+/// This module handles the raw stores and the container storage borrows.
 pub(crate) mod volatile {
     #![allow(unsafe_code)]
 
-    use core::mem::MaybeUninit;
     use core::sync::atomic::{Ordering, compiler_fence};
 
     /// Stops the compiler from moving or eliding the preceding stores.
@@ -417,7 +416,7 @@ pub(crate) mod volatile {
                 // SAFETY: `i < len`, and `slice` is a live exclusive borrow of
                 // `len` contiguous bytes from `ptr`, so `ptr.add(i)` is in
                 // bounds and trivially aligned for `u8`. Writing a zero byte
-                // is valid for `T` by this function's contract.
+                // is valid for `T` by the caller's contract.
                 unsafe { core::ptr::write_volatile(ptr.add(i), 0u8) };
                 i += 1;
             }
@@ -442,29 +441,12 @@ pub(crate) mod volatile {
         fence();
     }
 
-    /// Volatile-stores zero bytes over every byte of `slice`, which may be
-    /// uninitialised (hence `MaybeUninit`, which has no validity invariant to
-    /// uphold).
-    ///
-    /// Used by the container impls (`Vec`, `String`, `Box<str>`) to wipe
-    /// spare capacity.
+    /// Volatile-stores zero over storage that may never have been initialised.
+    /// Nothing is read from it.
     #[inline]
-    pub(super) fn zero_uninit<T>(slice: &mut [MaybeUninit<T>]) {
-        let len = slice
-            .len()
-            .checked_mul(core::mem::size_of::<T>())
-            .expect("slice byte length overflows usize");
-        let ptr = slice.as_mut_ptr().cast::<u8>();
-        for i in 0..len {
-            // SAFETY: `slice` is a live exclusive borrow of `len` contiguous
-            // bytes starting at `ptr` (a slice never exceeds `isize::MAX`
-            // bytes), so `ptr.add(i)` with `i < len` stays in bounds, is
-            // trivially aligned for `u8`, and writing an arbitrary byte into a
-            // `MaybeUninit<T>` cannot break any invariant. For a zero-sized
-            // `T` the loop body never runs.
-            unsafe { core::ptr::write_volatile(ptr.add(i), 0u8) };
-        }
-        fence();
+    pub(super) fn zero_spare<T>(slice: &mut [core::mem::MaybeUninit<T>]) {
+        // SAFETY: `MaybeUninit` accepts every bit pattern.
+        unsafe { zero_bytes_of(slice) };
     }
 
     /// Wipes a `String` through its byte vector.
@@ -485,7 +467,7 @@ pub(crate) mod volatile {
     }
 
     /// Test helper: marks the entire capacity of `v` as live, so a test can
-    /// inspect the bytes that `zero_uninit` wrote into the spare capacity.
+    /// inspect the bytes that `zero_spare` wrote into the spare capacity.
     #[cfg(test)]
     pub(super) fn expose_capacity(v: &mut alloc::vec::Vec<u8>) {
         let cap = v.capacity();

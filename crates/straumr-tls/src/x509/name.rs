@@ -414,9 +414,9 @@ impl ValueKind {
                 tag::UTF8_STRING
                 | tag::PRINTABLE_STRING
                 | tag::IA5_STRING
-                | TAG_TELETEX
-                | TAG_BMP
-                | TAG_UNIVERSAL,
+                | tag::TELETEX_STRING
+                | tag::BMP_STRING
+                | tag::UNIVERSAL_STRING,
             ) => Ok(Self::Text),
             (oid::X500_UNIQUE_IDENTIFIER, tag::BIT_STRING) => Ok(Self::Bits),
             // These are strings by their definition.
@@ -458,13 +458,6 @@ impl<'a> NameValue<'a> {
     }
 }
 
-/// `TeletexString` / `T61String` tag.
-const TAG_TELETEX: u8 = 0x14;
-/// `BMPString` (UTF-16BE) tag.
-const TAG_BMP: u8 = 0x1e;
-/// `UniversalString` (UTF-32BE) tag.
-const TAG_UNIVERSAL: u8 = 0x1c;
-
 /// Decodes an X.501 attribute value according to its ASN.1 string `tag`,
 /// transcoding the wide string types to `String` rather than reinterpreting
 /// their raw bytes as UTF-8 (which would silently mis-render and enable
@@ -482,7 +475,7 @@ pub(crate) fn check_directory_string(tag: u8, value: &[u8]) -> Result<(), Error>
     let mut bad = tag == tag::IA5_STRING || value.is_empty();
     for_each_directory_char(tag, value, |c| {
         // A BMPString has no surrogate pairs.
-        bad |= c.is_control() || (tag == TAG_BMP && c > '\u{ffff}');
+        bad |= c.is_control() || (tag == tag::BMP_STRING && c > '\u{ffff}');
     })?;
     if bad {
         return Err(Error::Malformed);
@@ -513,7 +506,7 @@ fn for_each_directory_char(tag: u8, value: &[u8], mut f: impl FnMut(char)) -> Re
         }
         // BMPString: UTF-16BE code units. Reject odd-length bodies and any
         // ill-formed (lone-surrogate) sequence.
-        TAG_BMP => {
+        tag::BMP_STRING => {
             if !value.len().is_multiple_of(2) {
                 return Err(Error::Malformed);
             }
@@ -526,7 +519,7 @@ fn for_each_directory_char(tag: u8, value: &[u8], mut f: impl FnMut(char)) -> Re
         }
         // UniversalString: UTF-32BE scalar values. Reject lengths that aren't a
         // multiple of four and any value that isn't a valid Unicode scalar.
-        TAG_UNIVERSAL => {
+        tag::UNIVERSAL_STRING => {
             if !value.len().is_multiple_of(4) {
                 return Err(Error::Malformed);
             }
@@ -539,7 +532,7 @@ fn for_each_directory_char(tag: u8, value: &[u8], mut f: impl FnMut(char)) -> Re
         // emit Latin-1 in this slot. Decode each byte as a Latin-1 code point
         // (a lossless, unambiguous byte→scalar mapping) rather than guessing a
         // multi-byte charset or treating it as UTF-8.
-        TAG_TELETEX => value.iter().for_each(|&b| f(b as char)),
+        tag::TELETEX_STRING => value.iter().for_each(|&b| f(b as char)),
         // Any other tag is not a directory string we accept.
         _ => return Err(Error::Malformed),
     }
@@ -594,13 +587,13 @@ mod tests {
             atv(tag::IA5_STRING, b"tab\there"),
             atv(tag::IA5_STRING, "h\u{e9}".as_bytes()),
             atv(tag::PRINTABLE_STRING, "h\u{e9}".as_bytes()),
-            atv(TAG_BMP, &[0x00, 0x41, 0xd8, 0x00]),
-            atv(TAG_BMP, &[0x00, 0x41, 0x00]),
-            atv(TAG_BMP, &[0x00, 0x41, 0x00, 0x42]),
-            atv(TAG_UNIVERSAL, &[0, 0, 0, 0x41, 0, 0x11, 0, 0]),
-            atv(TAG_UNIVERSAL, &[0, 0, 0, 0x41]),
-            atv(TAG_TELETEX, &[0x41, 0xe9, 0x85]),
-            atv(TAG_TELETEX, &[0x41, 0xe9]),
+            atv(tag::BMP_STRING, &[0x00, 0x41, 0xd8, 0x00]),
+            atv(tag::BMP_STRING, &[0x00, 0x41, 0x00]),
+            atv(tag::BMP_STRING, &[0x00, 0x41, 0x00, 0x42]),
+            atv(tag::UNIVERSAL_STRING, &[0, 0, 0, 0x41, 0, 0x11, 0, 0]),
+            atv(tag::UNIVERSAL_STRING, &[0, 0, 0, 0x41]),
+            atv(tag::TELETEX_STRING, &[0x41, 0xe9, 0x85]),
+            atv(tag::TELETEX_STRING, &[0x41, 0xe9]),
             atv(0x04, b"octets"),
             name_with(oid::X500_UNIQUE_IDENTIFIER, tag::BIT_STRING, &[4, 0xa0]),
             name_with(oid::X500_UNIQUE_IDENTIFIER, 0x04, b"octets"),
@@ -759,7 +752,7 @@ mod tests {
                 encode_tlv(
                     tag::SET,
                     &[
-                        atv(LOCALITY, TAG_BMP, &[0, b'O']),
+                        atv(LOCALITY, tag::BMP_STRING, &[0, b'O']),
                         atv(PRIVATE, tag::UTF8_STRING, b"n"),
                     ]
                     .concat(),
@@ -790,7 +783,7 @@ mod tests {
                 text("North")
             )],
             alloc::vec![
-                (LOCALITY.to_vec(), TAG_BMP, text("O")),
+                (LOCALITY.to_vec(), tag::BMP_STRING, text("O")),
                 (PRIVATE.to_vec(), tag::UTF8_STRING, text("n")),
             ],
             alloc::vec![(
@@ -876,8 +869,8 @@ mod tests {
                 &empty,
                 &one(oid::ORGANIZATION, tag::PRINTABLE_STRING, b"  "),
             ]),
-            read(&[&cn(TAG_BMP, &[0, b' '])]),
-            read(&[&cn(TAG_UNIVERSAL, &[0, 0, 0, b' '])]),
+            read(&[&cn(tag::BMP_STRING, &[0, b' '])]),
+            read(&[&cn(tag::UNIVERSAL_STRING, &[0, 0, 0, b' '])]),
         ] {
             assert!(!blank.is_empty());
             assert_eq!(blank.check_for_signing(), Err(Error::Malformed));

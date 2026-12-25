@@ -10,31 +10,34 @@ use crate::der::{Reader, tag};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum GeneralNameForm {
-    Other = 0xa0,
-    Email = 0x81,
-    Dns = 0x82,
-    X400 = 0xa3,
-    Directory = 0xa4,
-    EdiParty = 0xa5,
-    Uri = 0x86,
-    Ip = 0x87,
-    RegisteredId = 0x88,
+    Other = tag::context(0),
+    Email = tag::context_primitive(1),
+    Dns = tag::context_primitive(2),
+    X400 = tag::context(3),
+    Directory = tag::context(4),
+    EdiParty = tag::context(5),
+    Uri = tag::context_primitive(6),
+    Ip = tag::context_primitive(7),
+    RegisteredId = tag::context_primitive(8),
 }
 
 impl GeneralNameForm {
     pub(super) fn decode(tag: u8) -> Result<Self, Error> {
-        match tag {
-            0xa0 => Ok(Self::Other),
-            0x81 => Ok(Self::Email),
-            0x82 => Ok(Self::Dns),
-            0xa3 => Ok(Self::X400),
-            0xa4 => Ok(Self::Directory),
-            0xa5 => Ok(Self::EdiParty),
-            0x86 => Ok(Self::Uri),
-            0x87 => Ok(Self::Ip),
-            0x88 => Ok(Self::RegisteredId),
-            _ => Err(Error::Malformed),
-        }
+        use GeneralNameForm::*;
+        [
+            Other,
+            Email,
+            Dns,
+            X400,
+            Directory,
+            EdiParty,
+            Uri,
+            Ip,
+            RegisteredId,
+        ]
+        .into_iter()
+        .find(|form| *form as u8 == tag)
+        .ok_or(Error::Malformed)
     }
 
     fn bit(self) -> u16 {
@@ -303,7 +306,7 @@ pub(super) fn parse_subtrees(body: &[u8], out: &mut NameSubtrees) -> Result<(), 
             Form::Email => out.email.push(ia5_name(value)?.into()),
             // dNSName [2] IMPLICIT IA5String → primitive context 0x82.
             Form::Dns => {
-                // Mirror the SAN dNSName validation in `parse_dns_names` for
+                // Mirror the SAN dNSName validation in `dns_san_name` for
                 // the byte repertoire: any byte outside printable ASCII
                 // (control chars, NUL, DEL) is rejected - an embedded NUL or
                 // newline in a constraint string can confuse a downstream name

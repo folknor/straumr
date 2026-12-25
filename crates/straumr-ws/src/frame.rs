@@ -123,6 +123,9 @@ pub const MAX_HEADER_LEN: usize = 14;
 /// ```
 pub const MAX_CONTROL_PAYLOAD: usize = 125;
 
+/// Bytes left for UTF-8 after the two-byte Close code.
+pub const MAX_CLOSE_REASON: usize = MAX_CONTROL_PAYLOAD - 2;
+
 /// Owned Ping or Pong bytes, bounded by [`MAX_CONTROL_PAYLOAD`].
 /// The payload is immutable so it stays valid after construction.
 ///
@@ -220,8 +223,9 @@ pub struct FrameHeader {
 
 /// Width of the shortest encoding, including the optional masking key.
 pub(crate) const fn header_len(len: u64, masked: bool) -> usize {
+    const INLINE_MAX: u64 = MAX_CONTROL_PAYLOAD as u64;
     let base = match len {
-        0..=125 => 2,
+        0..=INLINE_MAX => 2,
         126..=65535 => 4,
         _ => 10,
     };
@@ -363,7 +367,7 @@ impl FrameHeader {
             if !fin {
                 return Err(WsError::FragmentedControl);
             }
-            if len7 > 125 {
+            if usize::from(len7) > MAX_CONTROL_PAYLOAD {
                 return Err(WsError::ControlTooLong);
             }
         }
@@ -483,7 +487,7 @@ impl FrameHeader {
             if !self.fin {
                 return Err(WsError::FragmentedControl);
             }
-            if self.payload_len > 125 {
+            if self.payload_len > MAX_CONTROL_PAYLOAD as u64 {
                 return Err(WsError::ControlTooLong);
             }
         }

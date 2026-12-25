@@ -1,22 +1,14 @@
 //! DER ECDSA signatures and SPKI public keys on the TLS curves.
 use super::common::{Fields, Outcome, check, outcome_of};
-use crate::ec::{BoxedEcPublicKey, BoxedEcdsaSignature, CurveId};
+use crate::ec::{BoxedEcPublicKey, BoxedEcdsaSignature};
 use crate::hash::{Sha256, Sha384, Sha512};
 use core::panic;
-fn curve_of(name: &str) -> CurveId {
-    match name {
-        "secp256r1" => CurveId::P256,
-        "secp384r1" => CurveId::P384,
-        "secp521r1" => CurveId::P521,
-        other => panic!("unsupported curve {other}"),
-    }
-}
 
 /// The group's public key, parsed from SEC1. The SPKI form is parsed too and
 /// must decode to the same point, so the DER key path is exercised on every
 /// group (`x509::AnyPublicKey` owns the public SPKI parser).
 fn public_key(group: &Fields) -> BoxedEcPublicKey {
-    let curve = curve_of(group.str("publicKey.curve"));
+    let curve = super::ec_agree::curve_id(group.str("publicKey.curve")).expect("supported curve");
     let pk = BoxedEcPublicKey::from_sec1(curve, &group.hex("publicKey.uncompressed"))
         .expect("group public key is valid");
     {

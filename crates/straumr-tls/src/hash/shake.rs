@@ -5,9 +5,11 @@
 use super::ExtendableOutput;
 use super::keccak::{Keccak, KeccakReader};
 
+pub(super) const DOMAIN: u8 = 0x1F;
+
 /// Generates a SHAKE variant with the given rate.
 macro_rules! shake {
-    ($name:ident, $func:ident, $rate:expr, $doc:literal, $tag:ident) => {
+    ($name:ident, $func:ident, $rate:expr, $doc:literal) => {
         #[doc = $doc]
         #[derive(Clone)]
         pub struct $name {
@@ -30,7 +32,7 @@ macro_rules! shake {
             }
             #[inline]
             fn finalize_xof(self) -> KeccakReader {
-                KeccakReader::new(self.keccak, 0x1F)
+                KeccakReader::new(self.keccak, DOMAIN)
             }
         }
 
@@ -48,15 +50,13 @@ shake!(
     Shake128,
     shake128,
     168,
-    "The SHAKE128 extendable-output function.",
-    SHAKE128
+    "The SHAKE128 extendable-output function."
 );
 shake!(
     Shake256,
     shake256,
     136,
-    "The SHAKE256 extendable-output function.",
-    SHAKE256
+    "The SHAKE256 extendable-output function."
 );
 
 #[cfg(test)]

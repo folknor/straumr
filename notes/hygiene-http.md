@@ -198,33 +198,6 @@ own `skip_ows` that spells out SP and HTAB.
 Move: `SUB_DELIM` and `UNRESERVED` bits in the class table. See HTTP-030 for the rest
 of that table. Enforce: nothing cheap; the tests over all bytes catch divergence.
 
-## HTTP-009 - Doc tables and texts of the HTTP core restate values
-
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-- The table on `Limits` has every default as text, and the setters have every
-  range as text (`16..=16 MiB`, `0..=65536`), beside the literals in
-  `validate(...)`. The test has the ranges a third time, for six of eleven.
-- `Config`'s docs state each default. "up to 32,768 of them" in `control_budget` is
-  `MAX_UPDATES` in `budget.rs`, "the latest 256 streams ... twice as many" is
-  `with_config`'s `late_cap`, "at least 200" and "at least 1000" are 2 and 10 times
-  the 100 inside `per_stream`.
-- `docs/security.md` has the same defaults again, by its own account.
-- `PeerError::InvalidTransferEncoding` says "tolerate at most 16"; that is a literal
-  in `interpret_response`.
-- **Already wrong:** the message of `PeerError::ChunkExtensionsTooLarge` is "chunk
-  extensions exceed the header byte limit for the message". The limit has been its
-  own setting since `max_chunk_extension_bytes`. That text is sent to clients.
-  `Decoder::ext_bytes` in `body.rs` has the same stale comment.
-- `ResponseHeadRef::status` is documented as "`100..=599`; among the 1xx codes only
-  `101`", which is the type's job now.
-
-Move: for the defaults, doctests or `concat!` of constants; `Limits::new()` already
-has doctests that would fail. Ranges could be associated constants, used by
-`validate`, the test and `straumr-http`'s own checks.
-Enforce: a test can hold docs to constants only if the docs are generated from
-them. Fix the stale message by not naming what the limit is.
-
 ## HTTP-010 - No place answers what the tunables of the HTTP core are
 
 *From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
@@ -356,19 +329,6 @@ Move: `Limit { which: LimitKind, max: usize }`. `LimitKind` exists in `limits.rs
 names every budget, has a `Display` with the setting's name, and is used only for
 wrong settings today. The status follows from it.
 Enforce: the type.
-
-## HTTP-016 - The refusal text for the HTTP/2 preface is addressed to the wrong party
-
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-`PeerError::message` is "static text safe for a refusal body", and
-`Response::from_error` sends it. For `Http2Preface` it is "HTTP/2 connection preface
-on an HTTP/1.1 connection: route it to an HTTP/2 engine or answer 505". That is
-advice to the programmer, sent to the client. With `HeadErrors::Detailed`, the
-default of `straumr-server`, it goes out.
-
-Move: "this server speaks HTTP/1.1 here", and the advice stays in the docs of the
-variant, where it is already.
 
 ## HTTP-017 - A frame that cannot be written is dropped without a trace
 
@@ -674,15 +634,6 @@ Move: reword to what the code does, say "a pooled buffer" for passport.
 Enforce: a textlint for `\b(?:N?FR|[DET])-\d+\b`, `passport` and `Tier \d` under
 `crates/straumr-http-core`.
 
-## HTTP-033 - Another crate's name is sent on the wire
-
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-`SHUTDOWN_PING` and `BDP_PING` are `h2-net\0\x01` and `h2-net\0\x02`. Every peer
-sees them, and whoever debugs a trace looks for a stack with that name.
-`tests/alloc.rs` sends `server: http-net`. The values matter only in that they
-differ from each other and from the probes' payloads, whose top byte is zero.
-
 ## HTTP-034 - The byte class table is what is left of a larger one
 
 *From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
@@ -709,27 +660,6 @@ take `Vec`, `String` and `format!` from the prelude. It suggests to a reader tha
 `no_std` is supported or guarded. It is neither.
 
 Move: `std` throughout, or a real `no_std` build with a sweep that holds it.
-
-## HTTP-036 - Small leftovers in the HTTP core
-
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-- `date.rs`: `days_from_civil`, `civil_from_days` and `weekday_from_days` are `pub`
-  in a private module and not exported. `unreachable_pub` is not enforced
-  (`docs/lints.md`), so nothing says so. Many items in `h2/conn/budget.rs`,
-  `h2/conn/client.rs` (`ClientStream`) and `server.rs` (`ServerStream`) are the same.
-- `Decoder::step` in `body.rs` is `step_with` with a `bool` for a `TrailerMode` that
-  exists. Its two callers have the bool from a setting; two conversions would do.
-- `SettingValues::apply` is called only by its doctest; the connection has to use
-  `set` one by one to see intermediate values.
-- `ChunkedDecoder`, `ServerConn::write_head`, `respond_into`, `with_buffer`,
-  `RequestHead::copy_into` and the stateless parsers have no caller in the workspace
-  outside tests and fuzzers (`parse_request_head` is used by HTTP/2 inside). They are
-  public API of a library and not dead for that. Listed since `ResponseHeadRef` costs
-  a second path through `start_response` (`HeadSource`), with forced inlining, that
-  only outside users can want.
-- `ReservedHeader`'s `Display` is "reserved HTTP request header (HopByHop)": the
-  `Debug` form of the enum in operator-facing text.
 
 ## HTTP-037 - A linearity test asserts a ratio of wall-clock times
 
@@ -879,43 +809,6 @@ README or `docs/`. Put the three pool limits into one struct with `IdlePool`.
 Enforce: yes. A doctest on `Config` that asserts each default by value fails when a value changes without its
 text. A textlint in the shape of `tls-limits-owner` can keep `const ...: Duration|usize|u32` out of the other
 files.
-
-## HTTP-045 - `BODY_BLOCK` is one constant with six meanings
-
-*From `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-`limits.rs` calls it the "upper bound on bytes moved by one body read or pump operation". It is also:
-
-- the size of the read buffer that every connection keeps (`pump`), and of each upload's chunk;
-- the high-water mark of the output queue, over which no request is admitted and no upload goes on
-  (`Session::take`, `Exchange::poll_upload`);
-- the point at which a `Backlog` begins and ends (`Session::take`, `Session::written`);
-- the refill threshold of the HTTP/1.1 pipe (`read_room`);
-- the size of a chunk given to the caller (`Response::chunk_into`).
-
-Raising it for throughput changes how long requests wait behind a slow peer and when they are refused.
-Nobody who reads the comment would expect that.
-
-Repair: separate names, equal today: `READ_BLOCK`, `UPLOAD_BLOCK`, `OUTPUT_HIGH_WATER`, `CHUNK`.
-
-Enforce: not by a tool. Names are the enforcement.
-
-## HTTP-046 - The 32 bytes that each field counts are spelled again
-
-*From `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-`RequestPolicy::admit` in `client/policy.rs` does `.checked_sub(32)`. The core exports
-`h2::hpack::FIELD_OVERHEAD` and `HeaderField::size()`, and `Config::derive` uses the latter for the least
-response. The test beside it writes `64` for two fields.
-
-The rustdoc of `request_field_bytes` does not say that 32 bytes are counted per field, although that of
-`h2_response_header_list_size` does. With the default limits the overhead alone uses the 64 KiB budget at
-2048 fields, so `request_fields` at 2048 can never be reached by fields that have a name. The two defaults
-have been chosen without looking at each other.
-
-Repair: `HeaderField::from((k, v)).size()`. Document the count. Pick defaults that both can bind.
-
-Enforce: a unit test that a request can hit each of the two limits at their defaults.
 
 ## HTTP-047 - The scheme of a URL is decided again at nine places, by string
 
@@ -1267,65 +1160,6 @@ Enforce: by a test with a loader that fails once.
   the reactor and not a timeout, so it is right to ignore the client's clock. `notes/structural.md` has when it
   can go.
 
-## HTTP-066 - `DEFAULT_UPLOAD_TIMEOUT` is one constant for two meanings
-
-*From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
-
-`blocking::Config::body_timeout`
-is the time for the *whole* body. `web::Config::upload_timeout` is the time for each
-16 KiB. Both take their default from it (`lib.rs`), so whoever tunes one moves the
-other. The reverse of duplication, with the same result. Fix: two constants, or the
-literals in the two `Default` impls. Enforcement: none that is worth it; a test on the
-defaults (see SHR-031) would show the coupling.
-
-## HTTP-067 - `ACCEPT_RETRY` is also the default of the poller's retry, and other server defaults are spelled twice
-
-*From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
-*`ACCEPT_RETRY` is also the default of `web::blocking::Server::poll_retry`.*
-
-`ACCEPT_RETRY` is also the default of `web::blocking::Server::poll_retry`, a retry of
-the poller and of deferred dispatch that has nothing to do with accepting. Same fix as HTTP-066.
-
-*From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
-*The thread and worker defaults.*
-
-`worker_idle_timeout` is `Duration::from_secs(10)` in
-`web/runtime.rs`, in `web/blocking.rs` and in `Threads::default` (`web/sync.rs`). Still
-equal. One constant; the web hunter may have it as well.
-
-*From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
-*`16 KiB`.*
-
-`16 KiB` is `exchange::BLOCK`, one owner in the code, but the figure is written out in
-the rustdoc of `TransportConfig`, `web::Config` and `session_output`, in
-`docs/timeouts-and-errors.md`, and in tests as `16384`, `16 * 1024` and `16 << 10`
-(`tests/failures.rs`, `tests/web_alloc.rs`, `tests/filter.rs`). Tests cannot see a
-`pub(crate)` constant. If the block is part of the contract, as the docs treat it, make it a
-public constant, and docs and tests can name it.
-
-*From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
-*Defaults spelled at more than one site.*
-
-- Ten seconds for an idle worker: `Threads::default`, `blocking::Server::new`,
-  `runtime::Server::new`, and the rustdoc "Idle threads end after ten seconds".
-- 256 workers: `Workers::default`, the rustdoc of `App::max_workers`, that of
-  `Reply::into_reader` ("256 of them") and `docs/security.md`. `Admission` has another
-  256, which a comment on `Workers` has to explain is unrelated.
-- `poll_retry` defaults to `crate::ACCEPT_RETRY`, so the accept backoff cannot be tuned
-  without moving the poller's. The poller's tests use the same constant.
-- 16 KiB (`exchange::BLOCK`) in prose: `lib.rs` (`write_timeout`), `web/blocking.rs`
-  (`session_output`), `drive.rs` (three times), `mail.rs`, `docs/`. 1 MiB (`KEPT`) in
-  `drive.rs`, `docs/security.md` and `docs/timeouts-and-errors.md`. 64 causes
-  (`DEEPEST`) in the rustdoc of `Session`. 128 KiB (`2 * OUTPUT`) in `docs/security.md`.
-- `tests/web_alloc.rs` has `const BLOCK: usize = 16 * 1024`, "a block of a response, as
-  the server reads and writes one". The real one is `pub(crate)`. If the server's
-  shrinks, the counters see no block at all, and the reuse test passes for nothing.
-
-A test cannot import a private constant, so that copy needs a check instead: assert that
-the first reply does allocate one block of that size. The defaults can be held by a named
-constant each. Prose about a value is best worded without it where the value is not a
-contract ("a block").
-
 ## HTTP-068 - Nothing answers what the tunables of the server are
 
 *From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
@@ -1645,15 +1479,6 @@ table that both read. Today a new payload type compiles and is wrong in both.
   Enforce: textlint on `ErrorKind::NotConnected` outside `failure.rs`, with
   `Endpoint::end` as the one exception.
 
-## HTTP-081 - `Driver::admitted` takes an error back out of an `Arc` with `expect`
-
-*From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
-
-`Arc::into_inner(e).expect("nobody
-was told of it")` in `Driver::admitted` holds only because `collect` has made the `Arc` a few lines
-before. If `collect` returned the `io::Error` and `BodyError` were made after the check,
-there would be nothing to expect.
-
 ## HTTP-082 - Three private markers mean "a time ran out"
 
 *From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
@@ -1758,14 +1583,6 @@ but `App` and tests. There is no compatibility to keep, so give it the rules of 
 `TcpOptions::set` asks for `target_os = "linux"` alone, so `user_timeout_floor` does nothing on
 Android, without a word, and the kernel has the option.
 
-## HTTP-090 - `ShutdownHandle` has a public `Default`
-
-*From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
-
-`ShutdownHandle` has a public `Default` (derived, and needed by `Events`). A handle
-that belongs to no server compiles, and `shutdown()` on it does nothing and says nothing.
-Fix: `pub(crate) fn detached()` in place of the derive.
-
 ## HTTP-091 - `Acceptor::set_identity` builds under the write lock
 
 *From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
@@ -1860,13 +1677,6 @@ PEM or DER: there is `From<Identity> for tls::Identity` and nothing the other wa
 A stapled OCSP response cannot be renewed either: `set_identity` drops it, and there is no
 `set_config`. For a server that runs longer than its certificate that means a restart.
 Fix: `Acceptor::set_config(&ServerConfig)`, or `set_identity(impl Into<tls::Identity>)`.
-
-## HTTP-100 - `README.md` lists the parts of `blocking::Config` as `transport`, `exchange` and `collection_limit`
-
-*From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
-
-It also has `admission`, `body_timeout`, `cancel_on_disconnect` and
-`disconnect_poll_interval`.
 
 ## HTTP-101 - Every server test has a harness and patience of its own
 
@@ -2417,23 +2227,6 @@ send one head of 20 KiB through both clients.
 size, and the server stops at 16 KiB. The client could refuse both with a `ConfigError` before it dials.
 `with_protocols` also differs between the two ends in what it refuses: the client's a repeated name, the server's not.
 
-## HTTP-135 - 125, 123 and what follows from them
-
-*From `ws`; paths relative to `crates/straumr-ws/`.*
-
-`frame::MAX_CONTROL_PAYLOAD` is public and is 125. `frame.rs` still writes 125 in `header_len`, in `decode` and in
-`encode_to_slice`. The longest close reason, 125 - 2, has no name: 123 stands twice in `conn/send.rs`, in
-`Writer::close` and in `queue_close`. The second one cuts a longer reason at that byte, which could split a
-character. It cannot be reached, since `close` has refused by then, so it should be an assertion.
-
-`conn/send.rs` derives the room for automatic frames correctly: 276 for `AUTOMATIC`, 407 for the public
-`Limits::CONTROL_HEADROOM`. Outside, both are typed: 407 in `tests/soak.rs` (three times), `tests/backpressure.rs`,
-`tests/attacks.rs`, `tests/prop.rs` and twice in `devtools/fuzz-ws/src/main.rs`, and 276 in `tests/prop.rs` and the
-fuzzer. `tests/memory.rs` allows 256 for the same thing.
-
-Enforced by: a `MAX_CLOSE_REASON` constant and a text rule on `\b(407|276)\b` in the crate and the fuzzer. An
-independent number in one test, as an assertion on the constant, is worth keeping.
-
 ## HTTP-136 - The vocabulary of the WebSocket handshake is spelled at every site
 
 *From `ws`; paths relative to `crates/straumr-ws/`.*
@@ -2465,13 +2258,6 @@ compiler would not say so. Move: a `fields.rs` with constants, or a small enum w
 Move: let `RequestRefusal` have `response_fields` too, and let the raw writers iterate over them. Every path then
 reads one list. Enforced by: a test that the raw bytes and the bytes that straumr-http-core writes for the
 `Response` have the same set of fields, for both statuses.
-
-## HTTP-138 - WebSocket code writes status numbers where there are names
-
-*From `ws`; paths relative to `crates/straumr-ws/`.*
-
-`status == 101`, `status != 101` in `client/verify.rs` and `status == 426` in `server/acceptor.rs`, with
-`status::SWITCHING_PROTOCOLS` and `UPGRADE_REQUIRED` used two lines or one file away.
 
 ## HTTP-139 - "HTTP/1.1 101" text and the errors of the dialer
 

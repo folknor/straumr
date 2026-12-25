@@ -92,7 +92,7 @@ pub(super) struct Mail {
     bell: Arc<Bell>,
     pub state: Arc<UploadState>,
     clock: fn() -> Instant,
-    /// Time for each 16 KiB of the body.
+    /// Time for each [`crate::BLOCK`] bytes of the body.
     pace: Duration,
     inner: Mutex<Inner>,
 }

@@ -27,6 +27,10 @@ pub use policy::LoginPolicy;
 pub use sspi::{Sspi, SspiFailure, SspiOperation};
 pub(crate) use verdict::{LoginVerdict, News, Sent};
 
+/// As they are sent. Those of a peer are compared without regard to case.
+const BASIC: &str = "Basic";
+const DIGEST: &str = "Digest";
+
 /// A scheme whose token exchange is bound to the connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]

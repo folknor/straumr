@@ -370,22 +370,25 @@ fn tls_records_use_the_fused_kernel() {
     };
     let expected = Tier::get().map(|t| (lanes(t), data.len() / 16));
     macro_rules! exchange {
-        ($ctor:expr $(,$version:expr)?) => {{
+        ($ctor:expr) => {{
             let mut enc = $ctor;
             let mut dec = $ctor;
             wire.clear();
             COMPLETED.set(None);
-            enc.encrypt_into(ContentType::ApplicationData, $($version,)? &data, &mut wire).unwrap();
+            enc.encrypt_into(ContentType::ApplicationData, &data, &mut wire)
+                .unwrap();
             assert_eq!(COMPLETED.take(), expected);
-            let (_, plain) = dec.decrypt(wire[..5].try_into().unwrap(), &wire[5..]).unwrap();
+            let (_, plain) = dec
+                .decrypt(wire[..5].try_into().unwrap(), &wire[5..])
+                .unwrap();
             assert_eq!(plain, data);
             assert_eq!(COMPLETED.take(), expected);
         }};
     }
-    exchange!(
-        RecordCrypter12::new(AeadKey::Aes128(crate::Zeroizing::new([1; 16])), &[2; 4]),
-        crate::tls::ProtocolVersion::TLSv1_2
-    );
+    exchange!(RecordCrypter12::new(
+        AeadKey::Aes128(crate::Zeroizing::new([1; 16])),
+        &[2; 4]
+    ));
     exchange!(RecordCrypter::new(
         HashAlg::Sha256,
         alg,

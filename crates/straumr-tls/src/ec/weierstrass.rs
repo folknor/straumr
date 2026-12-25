@@ -19,8 +19,8 @@
     reason = "two's-complement reinterpretation in constant-time and carry arithmetic"
 )]
 
-use crate::bignum::BoxedUint;
-use crate::bignum::{Limb, MontModulus, Uint};
+use crate::bignum::{BoxedUint, Limb, MontModulus, Uint, adc, inv_mod_2_64, mac, sbb};
+use crate::ct::barrier::mask_from_bit;
 use crate::ct::{Choice, ConstantTimeEq};
 use crate::zeroize::{Zeroize, Zeroizing};
 
@@ -58,9 +58,9 @@ pub(crate) trait CurveParams<const L: usize>: 'static + Sync {
     /// Montgomery context for `n` (compile time only, as `FP`).
     const FQ: MontModulus<L> = MontModulus::new(Self::N);
     /// `−p⁻¹ mod 2⁶⁴`.
-    const P_INV: Limb = neg_inv_mod_2_64(Self::P.as_limbs()[0]);
+    const P_INV: Limb = inv_mod_2_64(Self::P.as_limbs()[0]).wrapping_neg();
     /// `−n⁻¹ mod 2⁶⁴`.
-    const N_INV: Limb = neg_inv_mod_2_64(Self::N.as_limbs()[0]);
+    const N_INV: Limb = inv_mod_2_64(Self::N.as_limbs()[0]).wrapping_neg();
     /// `R mod p`: the Montgomery form of 1.
     const ONE_MONT: Uint<L> = Self::FP.to_mont(&Uint::ONE);
     /// `R² mod p`: multiplying by it converts into Montgomery form.
@@ -84,9 +84,9 @@ pub(crate) trait CurveParams<const L: usize>: 'static + Sync {
     /// `(p + 1) / 4`, the square-root exponent when `p ≡ 3 (mod 4)`.
     const SQRT_EXP: Uint<L> = Self::P.adc(&Uint::ONE, 0).0.shr1().shr1();
     /// Bit length of `p`.
-    const P_BITS: usize = bit_len(&Self::P);
+    const P_BITS: usize = Self::P.bit_len();
     /// Bit length of `n`.
-    const N_BITS: usize = bit_len(&Self::N);
+    const N_BITS: usize = Self::N.bit_len();
 
     /// Constant-time base multiplication over the full scalar width.
     /// Curves without a precomputed table use the general ladder.
@@ -98,67 +98,17 @@ pub(crate) trait CurveParams<const L: usize>: 'static + Sync {
     }
 }
 
-/// `−n⁻¹ mod 2⁶⁴` for odd `n` (Newton: each step doubles the correct bits).
-const fn neg_inv_mod_2_64(n: Limb) -> Limb {
-    let mut x = 1 as Limb;
-    let mut i = 0;
-    while i < 6 {
-        x = x.wrapping_mul(2u64.wrapping_sub(n.wrapping_mul(x)));
-        i += 1;
-    }
-    x.wrapping_neg()
-}
-
-/// Bit length of a `Uint` (compile-time helper; `Uint::bit_len` is not
-/// `const`).
-const fn bit_len<const L: usize>(v: &Uint<L>) -> usize {
-    let limbs = v.as_limbs();
-    let mut i = L;
-    while i > 0 {
-        i -= 1;
-        if limbs[i] != 0 {
-            return 64 * i + (64 - limbs[i].leading_zeros() as usize);
-        }
-    }
-    0
-}
-
-// --- limb helpers -----------------------------------------------------------
-
-#[inline(always)]
-fn mac(a: Limb, b: Limb, c: Limb, carry: Limb) -> (Limb, Limb) {
-    let r = (a as u128) + (b as u128) * (c as u128) + (carry as u128);
-    (r as Limb, (r >> 64) as Limb)
-}
-
-#[inline(always)]
-fn adc(a: Limb, b: Limb, carry: Limb) -> (Limb, Limb) {
-    let r = (a as u128) + (b as u128) + (carry as u128);
-    (r as Limb, (r >> 64) as Limb)
-}
-
-#[inline(always)]
-fn sbb(a: Limb, b: Limb, borrow: Limb) -> (Limb, Limb) {
-    let r = (a as u128).wrapping_sub((b as u128) + (borrow as u128));
-    (r as Limb, ((r >> 64) as Limb) & 1)
-}
-
-/// All-ones when `bit` is 1, all-zeros when 0 (`bit ∈ {0, 1}`). The field
-/// kernels derive it once per decision and apply it with plain `&`/`^`
-/// across the limbs, the discipline of the native P-256 field.
-#[inline(always)]
-fn mask(bit: Limb) -> Limb {
-    // Barrier: the bit is a borrow or carry out of a secret operand, and
-    // without it LLVM may lower the masked select that follows into a
-    // branch on that bit. Measured at a few percent on the field kernels.
-    crate::ct::barrier::mask_from_bit(bit)
-}
-
 /// Montgomery multiplication `a·b·R⁻¹ mod m` (CIOS) for `a, b < m`, with the
 /// modulus `m` and `−m⁻¹ mod 2⁶⁴` as parameters. Always inlined into its
 /// per-curve callers, where both are compile-time constants, so the limb
 /// loop specialises to the curve's immediates. The final subtraction is a
 /// masked select (no branch on the value).
+///
+/// `bignum::montgomery` has its own CIOS loop and modular add and subtract, on
+/// purpose. Those take the modulus as run-time data and are `const fn`s, so
+/// their masks can only go through `black_box`. Here the modulus is a
+/// compile-time constant and every mask passes the `asm!` barrier. One
+/// function for both would lose the specialisation or the barrier.
 #[inline(always)]
 pub(crate) fn mont_mul<const L: usize>(
     a: &Uint<L>,
@@ -201,7 +151,7 @@ pub(crate) fn mont_mul<const L: usize>(
     }
     let (_, borrow) = sbb(ts, 0, borrow);
     // borrow == 1: the value was below m, keep t.
-    let keep_t = mask(borrow);
+    let keep_t = mask_from_bit(borrow);
     for j in 0..L {
         diff[j] ^= keep_t & (diff[j] ^ t[j]);
     }
@@ -214,7 +164,7 @@ pub(crate) fn add_mod<const L: usize>(a: &Uint<L>, b: &Uint<L>, m: &Uint<L>) -> 
     let (sum, carry) = a.adc(b, 0);
     let (diff, borrow) = sum.sbb(m, 0);
     // Keep the sum iff it neither overflowed nor reached m.
-    let keep_sum = mask(borrow & (carry ^ 1));
+    let keep_sum = mask_from_bit(borrow & (carry ^ 1));
     let (s, d) = (sum.as_limbs(), diff.as_limbs());
     let mut out = [0 as Limb; L];
     for j in 0..L {
@@ -229,7 +179,7 @@ fn sub_mod<const L: usize>(a: &Uint<L>, b: &Uint<L>, m: &Uint<L>) -> Uint<L> {
     let (diff, borrow) = a.sbb(b, 0);
     let (wrapped, _) = diff.adc(m, 0);
     // A borrow means the true difference was negative: add m back.
-    let add_m = mask(borrow);
+    let add_m = mask_from_bit(borrow);
     let (d, w) = (diff.as_limbs(), wrapped.as_limbs());
     let mut out = [0 as Limb; L];
     for j in 0..L {
@@ -307,7 +257,7 @@ impl<const L: usize> Point<L> {
         let mut y = [0 as Limb; L];
         let mut z = [0 as Limb; L];
         for (j, entry) in table.iter().enumerate() {
-            let hit = mask(j.ct_eq(&digit).unwrap_u8() as Limb);
+            let hit = mask_from_bit(j.ct_eq(&digit).unwrap_u8() as Limb);
             let (ex, ey, ez) = (entry.x.as_limbs(), entry.y.as_limbs(), entry.z.as_limbs());
             for i in 0..L {
                 x[i] |= ex[i] & hit;

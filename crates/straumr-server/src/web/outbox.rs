@@ -787,7 +787,7 @@ mod tests {
     }
     impl Rig {
         fn new(limit: usize, timeout: Duration) -> Self {
-            Self::retrying(limit, timeout, crate::ACCEPT_RETRY)
+            Self::retrying(limit, timeout, crate::DEFAULT_POLL_RETRY)
         }
         fn retrying(limit: usize, timeout: Duration, retry: Duration) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -802,7 +802,7 @@ mod tests {
             let outbox = Outbox::new(
                 (socket.clone(), KEY),
                 &poller,
-                ShutdownHandle::default(),
+                ShutdownHandle::detached(),
                 Deadline::NEVER,
                 Instant::now,
                 (limit, timeout),
@@ -911,7 +911,7 @@ mod tests {
             rig.outbox = Outbox::new(
                 (socket.clone(), KEY),
                 &rig.poller,
-                ShutdownHandle::default(),
+                ShutdownHandle::detached(),
                 Deadline::NEVER,
                 Instant::now,
                 (usize::MAX, Duration::MAX),
@@ -1183,7 +1183,7 @@ mod tests {
         let outbox = Outbox::new(
             (rig.socket.clone(), KEY),
             &rig.poller,
-            ShutdownHandle::default(),
+            ShutdownHandle::detached(),
             Deadline::at(Instant::now()),
             Instant::now,
             (usize::MAX, SOON),
@@ -1303,7 +1303,7 @@ mod tests {
             let outbox = Outbox::new(
                 (rig.socket.clone(), KEY),
                 &rig.poller,
-                ShutdownHandle::default(),
+                ShutdownHandle::detached(),
                 Deadline::NEVER,
                 Instant::now,
                 (usize::MAX, Duration::MAX),
@@ -1408,7 +1408,7 @@ mod tests {
             let outbox = Outbox::new(
                 (rig.socket.clone(), KEY),
                 &rig.poller,
-                ShutdownHandle::default(),
+                ShutdownHandle::detached(),
                 Deadline::NEVER,
                 clock,
                 (BLOCK, SHORT * 2),

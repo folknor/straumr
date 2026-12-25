@@ -316,7 +316,11 @@ impl Observed for ClientConnection12 {
             peer_signature_scheme: self.peer_signature_scheme(),
             extended_master_secret: self.is_handshake_complete().then(|| self.ems_negotiated()),
             peer_ocsp_responses: self.peer_ocsp_responses(),
-            ..Negotiated::default()
+            hello_retry_request: false,
+            retry_request: None,
+            peer_key_updates: 0,
+            sent_key_updates: 0,
+            record_size_limit: self.record_size_limit_negotiated(),
         }
     }
 }
@@ -375,7 +379,12 @@ impl Observed for ServerConnection12<ConfigRng> {
             peer_certificates: self.peer_certificates(),
             peer_signature_scheme: self.peer_signature_scheme(),
             extended_master_secret: self.is_handshake_complete().then(|| self.ems_negotiated()),
-            ..Negotiated::default()
+            peer_ocsp_responses: &[],
+            hello_retry_request: false,
+            retry_request: None,
+            peer_key_updates: 0,
+            sent_key_updates: 0,
+            record_size_limit: self.record_size_limit_negotiated(),
         }
     }
     fn peer_server_name(&self) -> Option<&str> {

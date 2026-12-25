@@ -1070,7 +1070,10 @@ mod tests {
             (Error::Socks(SocksReply::V5(3.into())), false),
             (Error::Protocol(ProxyViolation::ReplyTooLong), false),
             (Error::InvalidConnect(UsageError::ReservedHeader), false),
-            (Error::InvalidEnvironment(crate::ProxyVariable::Http), false),
+            (
+                Error::InvalidEnvironment(crate::ProxyVariable::new("HTTP_PROXY")),
+                false,
+            ),
         ] {
             assert_eq!(error.unreachable(), unreachable, "{error:?}");
         }

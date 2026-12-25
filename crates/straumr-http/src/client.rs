@@ -3,7 +3,7 @@ use straumr_http_core::{self as h1, h2};
 mod pool;
 
 use super::*;
-use crate::limits::{BODY_BLOCK, BodyBudget, BodyFailure, DEFAULT_REPRESENTATION_LIMIT};
+use crate::limits::{BodyBudget, BodyFailure, CHUNK, DEFAULT_REPRESENTATION_LIMIT};
 use crate::{
     body::Reader,
     session::{self, Entry, Home, Reservation, Slot, Slots, Waiter, Waiting},
@@ -457,6 +457,13 @@ impl Client {
         Ok(reservation)
     }
 
+    /// Send a request and wait for the head of its response.
+    ///
+    /// Outside a Tokio runtime a client for Tokio returns
+    /// [`InvalidRequest::Runtime`].
+    ///
+    /// # Panics
+    /// Tokio can panic if its runtime lacks the time or I/O driver.
     pub async fn send(&self, req: Request) -> Result<Response> {
         self.send_until(req, None).await
     }
@@ -464,7 +471,7 @@ impl Client {
     async fn send_until(&self, req: Request, outer: Option<&Cutoff>) -> Result<Response> {
         // Once for the whole request: what it leaves with a connection is
         // judged there, on the same time.
-        let home = Home::current(self.driver);
+        let home = Home::current(self.driver)?;
         let clock = self.cfg.clock.clone().unwrap_or_else(|| home.clock());
         let mut hop = Hop {
             origin: Arc::new(req.url.origin()),
@@ -655,7 +662,7 @@ impl Response {
     }
     /// Read the next portion into a caller-owned buffer, resizing it as needed.
     pub async fn chunk_into(&mut self, data: &mut Vec<u8>) -> Result<usize> {
-        data.resize(BODY_BLOCK, 0);
+        data.resize(CHUNK, 0);
         match self.read(data).await {
             Ok(n) => {
                 data.truncate(n);
@@ -1058,4 +1065,21 @@ mod clock_tests {
         let error = client.send_within(request, &spent).err().unwrap();
         assert_eq!(error.kind(), ErrorKind::TotalTimeout);
     }
+}
+
+#[cfg(all(test, feature = "tokio"))]
+#[test]
+fn send_outside_tokio() {
+    let client = Client::try_tokio(Config::default()).unwrap();
+    let request = Request::get("http://example.org/").unwrap();
+    let result = futures_lite::future::block_on(client.send(request));
+    let Err(error) = result else {
+        panic!("request succeeded outside Tokio");
+    };
+    assert_eq!(error.kind(), ErrorKind::Invalid);
+    let source = std::error::Error::source(&error).unwrap();
+    assert_eq!(
+        source.downcast_ref::<InvalidRequest>(),
+        Some(&InvalidRequest::Runtime)
+    );
 }

@@ -23,7 +23,7 @@ pub(super) const CONTROL_MAX: usize =
 /// caller queued: a Pong partly written, a keepalive Ping, and the latest
 /// Pong. They are not counted against the caller's budget, so an item that
 /// fits an empty queue fits whatever the connection queued by itself since.
-const AUTOMATIC: usize = CONTROL_MAX + MAX_HEADER_LEN + CONTROL_MAX;
+pub(crate) const AUTOMATIC: usize = CONTROL_MAX + MAX_HEADER_LEN + CONTROL_MAX;
 /// Output allowed above `max_output`: the automatic frames, then a Close, so
 /// a full queue can still answer and close.
 pub(crate) const CONTROL_HEADROOM: u64 = (AUTOMATIC + CONTROL_MAX) as u64;
@@ -472,7 +472,7 @@ impl Writer {
         } else if !reason.is_empty() {
             return Err(WsError::Refused(CallRefusal::ReasonWithoutCode));
         }
-        if reason.len() > 123 {
+        if reason.len() > crate::frame::MAX_CLOSE_REASON {
             return Err(WsError::Refused(CallRefusal::ReasonTooLong));
         }
         self.queue_close(code, reason)?;
@@ -519,8 +519,9 @@ impl Writer {
         let len = match code {
             Some(c) => {
                 payload[..2].copy_from_slice(&c.as_u16().to_be_bytes());
-                let n = reason.len().min(123);
-                payload[2..2 + n].copy_from_slice(&reason.as_bytes()[..n]);
+                let n = reason.len();
+                assert!(n <= crate::frame::MAX_CLOSE_REASON);
+                payload[2..2 + n].copy_from_slice(reason.as_bytes());
                 2 + n
             }
             None => 0,

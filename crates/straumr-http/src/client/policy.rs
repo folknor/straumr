@@ -80,16 +80,8 @@ impl RequestPolicy {
         // RFC 9110 section 9.3.8. The engines refuse both too, but only once
         // there is a connection, and HTTP/2 a body of unknown length only after
         // its head.
-        if request.method == Method::TRACE {
-            if request.body.length != Some(0) {
-                return Err(Error::invalid(InvalidRequest::TraceBody));
-            }
-            let credential = |name: &HeaderName| {
-                straumr_http_core::fields::trace_credential(name.as_str().as_bytes())
-            };
-            if request.headers.keys().any(credential) {
-                return Err(Error::invalid(InvalidRequest::TraceCredentials));
-            }
+        if request.method == Method::TRACE && request.body.length != Some(0) {
+            return Err(Error::invalid(InvalidRequest::TraceBody));
         }
         if request.url.as_str().len() > cfg.limits.url_bytes {
             return Err(Error::limit(LimitKind::UrlBytes));
@@ -107,15 +99,24 @@ impl RequestPolicy {
                 .try_insert(USER_AGENT, agent.clone())
                 .map_err(|_| Error::limit(LimitKind::HeaderMap))?;
         }
+        // Once the client's own fields are in.
+        if request.method == Method::TRACE
+            && headers.iter().any(|(name, value)| {
+                straumr_http_core::fields::trace_credential(
+                    name.as_str().as_bytes(),
+                    value.is_sensitive(),
+                )
+            })
+        {
+            return Err(Error::invalid(InvalidRequest::TraceCredentials));
+        }
         if headers.len() > cfg.limits.request_fields {
             return Err(Error::limit(LimitKind::RequestFields));
         }
         let left = headers
             .iter()
             .try_fold(cfg.limits.request_field_bytes, |left, (k, v)| {
-                left.checked_sub(k.as_str().len())?
-                    .checked_sub(v.len())?
-                    .checked_sub(32)
+                left.checked_sub(h2::hpack::HeaderField::from((k, v)).size())
             });
         if left.is_none() {
             return Err(Error::limit(LimitKind::RequestFieldBytes));
@@ -368,6 +369,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn both_default_field_limits_bind() {
+        let cfg = Config::default();
+        let mut request = get();
+        for _ in 1..cfg.limits.request_fields {
+            request.headers.append("x", HeaderValue::from_static(""));
+        }
+        let mut request = RequestPolicy::admit(request, &cfg, false).unwrap().request;
+        request.headers.append("x", HeaderValue::from_static(""));
+        let count = RequestPolicy::admit(request, &cfg, false).err().unwrap();
+        assert_eq!(count.kind(), ErrorKind::Limit(LimitKind::RequestFields));
+
+        let request = get()
+            .header("x", vec![b'a'; cfg.limits.request_field_bytes])
+            .unwrap();
+        let bytes = RequestPolicy::admit(request, &cfg, false).err().unwrap();
+        assert_eq!(bytes.kind(), ErrorKind::Limit(LimitKind::RequestFieldBytes));
+    }
+
     /// Before there is a connection, and the same for either protocol.
     #[test]
     fn a_trace_has_neither_a_body_nor_credentials() {
@@ -385,6 +405,18 @@ mod tests {
             ),
             (
                 trace().bearer("secret").unwrap(),
+                Some(InvalidRequest::TraceCredentials),
+            ),
+            (
+                trace().header("x-api-key", "secret").unwrap(),
+                Some(InvalidRequest::TraceCredentials),
+            ),
+            (
+                {
+                    let mut request = trace().header("x-id", "private").unwrap();
+                    request.headers.get_mut("x-id").unwrap().set_sensitive(true);
+                    request
+                },
                 Some(InvalidRequest::TraceCredentials),
             ),
             (trace(), None),
@@ -469,7 +501,7 @@ mod tests {
         };
         cfg.limits.url_bytes = URL.len();
         cfg.limits.request_fields = 2;
-        cfg.limits.request_field_bytes = 64
+        cfg.limits.request_field_bytes = 2 * h2::hpack::FIELD_OVERHEAD
             + "user-agent".len()
             + "agent".len()
             + "accept-encoding".len()

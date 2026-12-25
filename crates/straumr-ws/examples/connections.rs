@@ -96,7 +96,7 @@ async fn server(count: usize) -> Result<()> {
         .spawn()?;
     // Pings, so that the timers are part of the measurement.
     let keepalive = Keepalive::new()
-        .with_ping_interval(Duration::from_secs(30))
+        .with_ping_interval(straumr_ws::NonZeroDuration::new(Duration::from_secs(30)).unwrap())
         .with_idle_timeout(Duration::from_secs(90));
     let policy = Arc::new(AcceptPolicy::new().with_keepalive(keepalive));
     let (send, _) = broadcast::channel(16);

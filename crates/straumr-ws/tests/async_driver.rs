@@ -899,8 +899,10 @@ fn test_async_a_waker_that_panics_does_not_keep_the_other_half_asleep() {
 fn test_async_a_sleep_that_panics_as_it_goes_wakes_the_other_half() {
     let stream = Eager::default();
     stream.set(|s| s.stuck_write = true);
-    let conn = Connection::server()
-        .with_keepalive(Keepalive::new().with_ping_interval(Duration::from_secs(2)));
+    let conn = Connection::server().with_keepalive(
+        Keepalive::new()
+            .with_ping_interval(straumr_ws::NonZeroDuration::new(Duration::from_secs(2)).unwrap()),
+    );
     let (mut recv, mut send) = Brittle::new(true).split(&stream, conn);
     let mut cx = Context::from_waker(Waker::noop());
     assert!(pin!(recv.recv()).poll(&mut cx).is_pending());
@@ -930,8 +932,10 @@ fn test_async_split_uses_one_injected_clock() {
     })));
     let stream = Eager::default();
     stream.set(|s| s.stuck_write = true);
-    let conn = Connection::server()
-        .with_keepalive(Keepalive::new().with_ping_interval(Duration::from_secs(2)));
+    let conn = Connection::server().with_keepalive(
+        Keepalive::new()
+            .with_ping_interval(straumr_ws::NonZeroDuration::new(Duration::from_secs(2)).unwrap()),
+    );
     let (mut recv, mut send) =
         WebSocket::from_upgraded_with_clock(stream.clone(), &[], conn, Arc::new(clock.clone()))
             .split();
@@ -984,7 +988,9 @@ fn test_async_distant_deadline_is_waited_for_in_steps() {
     stream.set(|s| s.stuck_write = true);
     let conn = Connection::server().with_keepalive(
         Keepalive::new()
-            .with_ping_interval(DAY * 2 + Duration::from_secs(60))
+            .with_ping_interval(
+                straumr_ws::NonZeroDuration::new(DAY * 2 + Duration::from_secs(60)).unwrap(),
+            )
             .with_close_timeout(DAY * 3),
     );
     let (mut recv, mut send) =
@@ -1057,7 +1063,9 @@ fn test_async_dropped_half_or_call_takes_its_timer_along() {
         let stream = Eager::default();
         stream.set(|s| s.stuck_write = true);
         let huge = Duration::MAX - Duration::from_nanos(1);
-        let conn = Connection::server().with_keepalive(Keepalive::new().with_ping_interval(huge));
+        let conn = Connection::server().with_keepalive(
+            Keepalive::new().with_ping_interval(straumr_ws::NonZeroDuration::new(huge).unwrap()),
+        );
         let (mut recv, mut send) =
             WebSocket::from_upgraded_with_clock(stream.clone(), &[], conn, Arc::new(clock.clone()))
                 .split();
@@ -1230,7 +1238,7 @@ async fn test_async_huge_timers_neither_panic_nor_fire() {
     let huge = Duration::MAX - Duration::from_nanos(1);
     let conn = Connection::server().with_keepalive(
         Keepalive::new()
-            .with_ping_interval(huge)
+            .with_ping_interval(straumr_ws::NonZeroDuration::new(huge).unwrap())
             .with_idle_timeout(huge)
             .with_close_timeout(huge)
             .with_message_timeout(huge),
@@ -1874,9 +1882,12 @@ async fn test_async_sink_readiness_survives_a_keepalive_ping() {
         s.write_at_most = 1 << 10;
         s.input = client_frame(0x9, true, b"a");
     });
-    let conn = Connection::server()
-        .with_limits(Limits::new().with_max_output(20))
-        .with_keepalive(Keepalive::new().with_ping_interval(Duration::from_secs(1)));
+    let conn =
+        Connection::server()
+            .with_limits(Limits::new().with_max_output(20))
+            .with_keepalive(Keepalive::new().with_ping_interval(
+                straumr_ws::NonZeroDuration::new(Duration::from_secs(1)).unwrap(),
+            ));
     let (mut recv, mut send) = WebSocket::from_upgraded(stream.clone(), &[], conn).split();
     poll_fn(|cx| SinkExt::poll_ready_unpin(&mut send, cx))
         .await
@@ -1951,7 +1962,7 @@ async fn test_async_slow_writer_does_not_hide_a_close() {
 async fn test_async_keepalive_pings_then_gives_up() {
     let (stream, mut peer) = duplex(4096);
     let keepalive = Keepalive::new()
-        .with_ping_interval(Duration::from_secs(30))
+        .with_ping_interval(straumr_ws::NonZeroDuration::new(Duration::from_secs(30)).unwrap())
         .with_idle_timeout(Duration::from_secs(75));
     let conn = Connection::server().with_keepalive(keepalive);
     let mut ws = WebSocket::from_upgraded(stream, &[], conn);

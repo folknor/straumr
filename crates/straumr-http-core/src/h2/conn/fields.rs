@@ -424,7 +424,7 @@ pub(super) fn check_response(
     }
     let (field, kind) = status.ok_or(Malformed::Status)?;
     if field.status.is_informational() && content_length.is_some() {
-        return Err(Malformed::Status);
+        return Err(Malformed::ContentLength);
     }
     Ok((field, ResponseFraming::new(kind, content_length)))
 }

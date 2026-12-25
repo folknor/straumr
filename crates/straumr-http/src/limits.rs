@@ -1,8 +1,14 @@
 //! Defaults and bounds for the HTTP client driver.
 use crate::{LimitKind, ResumeError};
 
-/// Upper bound on bytes moved by one body read or pump operation.
-pub(crate) const BODY_BLOCK: usize = 16 * 1024;
+/// Socket read buffer and maximum HTTP/1 refill threshold.
+pub(crate) const READ_BLOCK: usize = 16 * 1024;
+/// Scratch space per upload.
+pub(crate) const UPLOAD_BLOCK: usize = 16 * 1024;
+/// Pause admission and uploads at this output queue depth.
+pub(crate) const OUTPUT_HIGH_WATER: usize = 16 * 1024;
+/// Maximum decoded chunk and body budget probe.
+pub(crate) const CHUNK: usize = 16 * 1024;
 // Local work boundaries for blocking adaptation and cooperative polling.
 #[cfg(feature = "blocking")]
 pub(crate) const BLOCKING_READER_BUFFER: usize = 32 * 1024;
@@ -11,7 +17,10 @@ pub(crate) const PUMP_STEPS_PER_POLL: usize = 32;
 pub(crate) const DEFAULT_REPRESENTATION_LIMIT: u64 = 2 << 30;
 /// Bound the number of origin records retained by a client.
 pub(crate) const MAX_ORIGINS: usize = 256;
-pub(crate) const MAX_REQUEST_FIELDS: usize = 2048;
+/// Each field also counts 32 bytes against [`MAX_REQUEST_FIELD_BYTES`]. At 2048
+/// fields these alone would use that up, and this limit could never be the one
+/// that is met.
+pub(crate) const MAX_REQUEST_FIELDS: usize = 1024;
 pub(crate) const MAX_URL_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_REQUEST_FIELD_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_H1_RESPONSE_HEAD_BYTES: usize = 64 * 1024;
@@ -73,7 +82,7 @@ impl BodyBudget {
         let end = self.limit.min(self.exact.unwrap_or(u64::MAX));
         usize::try_from((end - self.read).saturating_add(1))
             .unwrap_or(usize::MAX)
-            .min(BODY_BLOCK)
+            .min(CHUNK)
     }
 
     pub(crate) fn accept(&mut self, n: usize) -> Result<(), BodyFailure> {
@@ -105,6 +114,7 @@ pub struct ClientLimits {
     /// Longest request URL, without its fragment. At least 9, the length of
     /// `http://a/`.
     pub url_bytes: usize,
+    /// Name and value lengths plus 32 bytes per field, including defaults.
     pub request_field_bytes: usize,
     /// Bytes of the field lines in one HTTP/1.1 response head and of the empty
     /// line after them. The range is that of

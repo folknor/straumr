@@ -178,7 +178,7 @@ impl ChunkedDecoder {
             self.decoder.take_trailers();
         }
         let mut consumed = 0;
-        let step = self.decoder.step_with(
+        let step = self.decoder.step(
             input,
             eof,
             &self.limits,

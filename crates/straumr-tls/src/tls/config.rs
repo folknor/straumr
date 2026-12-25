@@ -970,7 +970,14 @@ impl core::fmt::Display for ConfigError {
             }
             ConfigError::Alpn => "the ALPN protocols cannot be put into a hello",
             ConfigError::MissingEntropySource => "there is no entropy source",
-            ConfigError::RecordSizeLimit => "record_size_limit must be 64 to 16385 bytes",
+            ConfigError::RecordSizeLimit => {
+                return write!(
+                    f,
+                    "record_size_limit must be {} to {} bytes",
+                    RecordSizeLimit::MIN,
+                    super::codec::extension::RECORD_SIZE_LIMIT_MAX
+                );
+            }
             ConfigError::PlatformVerifierConflict => {
                 "a platform verifier cannot be combined with other trust settings"
             }
@@ -1269,8 +1276,10 @@ impl ServerConfigBuilder {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RecordSizeLimit(u16);
 impl RecordSizeLimit {
+    const MIN: u16 = 64;
+
     pub fn new(bytes: u16) -> Result<Self, ConfigError> {
-        if (64..=super::codec::extension::RECORD_SIZE_LIMIT_MAX).contains(&bytes) {
+        if (Self::MIN..=super::codec::extension::RECORD_SIZE_LIMIT_MAX).contains(&bytes) {
             Ok(Self(bytes))
         } else {
             Err(ConfigError::RecordSizeLimit)

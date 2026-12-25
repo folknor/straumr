@@ -320,7 +320,9 @@ impl fmt::Display for RequestRefusal {
             Self::MissingKey => f.write_str("missing or repeated Sec-WebSocket-Key"),
             Self::InvalidKey => f.write_str("Sec-WebSocket-Key is not 16 base64-encoded bytes"),
             Self::UnsupportedVersion => f.write_str("Sec-WebSocket-Version must be 13"),
-            Self::InvalidProtocol => f.write_str("invalid or unoffered subprotocol"),
+            Self::InvalidProtocol => {
+                f.write_str("invalid, repeated, or excessive subprotocol offer")
+            }
             Self::UnexpectedBody => {
                 f.write_str("the upgrade request declares a body or has invalid framing")
             }
@@ -433,7 +435,7 @@ impl core::error::Error for ResponseRejected {}
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ConfigError {
-    /// Invalid request host or Host allowlist entry.
+    /// Invalid request host, empty Host allowlist or invalid entry.
     InvalidHost,
     /// Invalid Origin header or origin allowlist entry.
     InvalidOrigin,
@@ -453,7 +455,9 @@ impl fmt::Display for ConfigError {
             Self::InvalidHost => f.write_str("invalid configured host"),
             Self::InvalidOrigin => f.write_str("invalid configured origin"),
             Self::InvalidTarget => f.write_str("invalid request target"),
-            Self::InvalidProtocol => f.write_str("invalid or unoffered subprotocol"),
+            Self::InvalidProtocol => {
+                f.write_str("invalid configured subprotocol or repeated client offer")
+            }
             Self::InvalidExtraHeader => f.write_str("reserved or malformed extra handshake header"),
             Self::MissingNonce => f.write_str("the handshake has no opening nonce"),
         }
@@ -798,4 +802,15 @@ mod tests {
         );
         assert_eq!(RequestRefusal::UnsupportedVersion.status(), 426);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn subprotocol_errors_identify_the_handshake_stage() {
+    let offer = RequestRefusal::InvalidProtocol.to_string();
+    let selection = ResponseRejected::InvalidProtocol.to_string();
+    let config = ConfigError::InvalidProtocol.to_string();
+    assert_ne!(offer, selection);
+    assert_ne!(offer, config);
+    assert_ne!(selection, config);
 }

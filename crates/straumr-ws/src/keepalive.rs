@@ -81,7 +81,7 @@ impl Add<Duration> for Millis {
 ///
 /// // A Ping after 30 s of silence, give up after 75 s.
 /// let k = Keepalive::new()
-///     .with_ping_interval(Duration::from_secs(30))
+///     .with_ping_interval(straumr_ws::NonZeroDuration::new(Duration::from_secs(30)).unwrap())
 ///     .with_idle_timeout(Duration::from_secs(75));
 /// assert_eq!(k.close_timeout(), Some(Duration::from_secs(5)));
 /// assert_eq!(k.message_timeout(), Some(Duration::from_secs(60)));
@@ -135,10 +135,16 @@ impl Keepalive {
     ///
     /// # Examples
     ///
-    /// See [`Keepalive`].
+    /// ```
+    /// use straumr_ws::{Keepalive, NonZeroDuration};
+    /// use core::time::Duration;
+    /// assert!(NonZeroDuration::new(Duration::ZERO).is_none());
+    /// let off = NonZeroDuration::new(Duration::MAX).unwrap();
+    /// assert_eq!(Keepalive::new().with_ping_interval(off).ping_interval(), None);
+    /// ```
     #[must_use]
-    pub const fn with_ping_interval(mut self, interval: Duration) -> Self {
-        self.ping = straumr_time::limit(interval);
+    pub const fn with_ping_interval(mut self, interval: straumr_time::NonZeroDuration) -> Self {
+        self.ping = straumr_time::limit(interval.get());
         self
     }
 

@@ -750,11 +750,11 @@ mod tests {
         use crate::web::{Threads, outbox::Outbox, park::Poller};
         let (_peer, mut wire) = wire(false);
         let (poller, watcher) =
-            Poller::start(Instant::now, Threads::default(), crate::ACCEPT_RETRY).unwrap();
+            Poller::start(Instant::now, Threads::default(), crate::DEFAULT_POLL_RETRY).unwrap();
         let outbox = Outbox::new(
             (Endpoint::Tcp(Arc::clone(&wire.socket), Security::Plain), 1),
             &poller,
-            blocking::ShutdownHandle::default(),
+            blocking::ShutdownHandle::detached(),
             Deadline::NEVER,
             Instant::now,
             (1, DRAIN),
@@ -779,12 +779,12 @@ mod tests {
         use crate::web::{Threads, outbox::Outbox, park::Poller};
         let (_peer, mut wire) = wire(false);
         let (poller, watcher) =
-            Poller::start(Instant::now, Threads::default(), crate::ACCEPT_RETRY).unwrap();
+            Poller::start(Instant::now, Threads::default(), crate::DEFAULT_POLL_RETRY).unwrap();
         let security = Security::Plain;
         let outbox = Outbox::new(
             (Endpoint::Tcp(Arc::clone(&wire.socket), security), 1),
             &poller,
-            blocking::ShutdownHandle::default(),
+            blocking::ShutdownHandle::detached(),
             Deadline::NEVER,
             Instant::now,
             (1, DRAIN),

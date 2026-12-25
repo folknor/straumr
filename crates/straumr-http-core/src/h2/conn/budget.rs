@@ -17,7 +17,7 @@ pub struct Paid(());
 
 /// What bounds a frame that no account pays for.
 #[derive(Clone, Copy, Debug)]
-pub enum Bound {
+pub(super) enum Bound {
     /// It answers one thing this side sent, or a connection has one of it.
     Once,
     /// `DATA` that uses up a window which is never refilled.
@@ -73,7 +73,7 @@ const MAX_UPDATES: u32 = UPDATES_PER_KIB * 16 * 1024;
 
 /// The accounts of one connection.
 #[derive(Debug)]
-pub struct Ledger {
+pub(super) struct Ledger {
     resets: Budget,
     control: Budget,
     /// Window updates that answer the `DATA` sent. They can all come after the

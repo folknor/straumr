@@ -70,9 +70,31 @@ pub(crate) fn count_masks(f: impl FnOnce()) -> usize {
     MASKS.get().wrapping_sub(before)
 }
 
+/// All-ones iff `a == b`, else zero, without a branch. One barrier sits on
+/// the XOR difference, so the inputs are never a value the compiler can
+/// compare-and-branch on; a second sits on the verdict, so the compiler
+/// cannot prove the mask is `0` or `!0` and turn a downstream
+/// field selection back into a branch (such as in the comb's table scan).
+#[inline(always)]
+pub(crate) fn eq_mask(a: u64, b: u64) -> u64 {
+    let d = opaque(a ^ b);
+    // `(d | −d) >> 63` is 1 iff `d != 0`; subtracting 1 flips it to the
+    // "equal" sense as a full mask.
+    opaque(((d | d.wrapping_neg()) >> 63).wrapping_sub(1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn equality_masks() {
+        for a in [0, 1, 1 << 63, u64::MAX] {
+            for b in [0, 1, 1 << 63, u64::MAX] {
+                assert_eq!(eq_mask(a, b), if a == b { u64::MAX } else { 0 });
+            }
+        }
+    }
 
     #[test]
     fn masks() {

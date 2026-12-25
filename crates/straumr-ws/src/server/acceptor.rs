@@ -24,7 +24,7 @@ pub fn write_refusal(
 ) {
     // budget: fixed status and framing plus at most ten decimal digits.
     straumr_http_core::status::write_refusal_head(out, status);
-    if status == 426 {
+    if status == straumr_http_core::RefusalStatus::UPGRADE_REQUIRED {
         // RFC 9110 sections 7.8 and 15.5.22. This second Connection
         // field adds the Upgrade option to the existing close option.
         out.extend_from_slice(

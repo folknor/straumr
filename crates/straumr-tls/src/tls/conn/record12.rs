@@ -13,12 +13,13 @@
 use super::common::CloseReason;
 use super::records::RecordBuffers;
 use crate::tls::codec::{
-    AlertAction, InboundAlertPolicy, MAX_PLAINTEXT_FRAGMENT, ParsedRecord, Random, fragments,
-    is_legal_record_version, read_record_with_max, write_record,
+    AlertAction, InboundAlertPolicy, MAX_FRAGMENT, MAX_PLAINTEXT_FRAGMENT, ParsedRecord, Random,
+    fragments, is_legal_record_version, read_record_with_max, write_record,
 };
 use crate::tls::crypto::SuiteParams;
-use crate::tls::crypto::record_prot::RecordProtection;
+use crate::tls::crypto::aead12::RecordCrypter12;
 use crate::tls::{Alert, AlertDescription, AlertLevel, ContentType, Error, ProtocolVersion};
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ops::Range;
 
@@ -57,17 +58,14 @@ pub(super) struct Inbound {
 /// The TLS 1.2 record layer of one connection.
 pub(crate) struct Records12 {
     pub(super) io: RecordBuffers,
-    /// Record-header version. Always TLS 1.2: the engines negotiate nothing
-    /// lower.
-    version: ProtocolVersion,
     /// Our protection, once our own `ChangeCipherSpec` is out.
-    write: Option<RecordProtection>,
+    write: Option<Box<RecordCrypter12>>,
     /// The peer's protection, once its `ChangeCipherSpec` is in.
-    read: Option<RecordProtection>,
+    read: Option<Box<RecordCrypter12>>,
     /// The peer's key, derived and waiting for its `ChangeCipherSpec`.
-    pending_read: Option<RecordProtection>,
+    pending_read: Option<Box<RecordCrypter12>>,
     /// Our key, derived and waiting for our `ChangeCipherSpec`.
-    pending_write: Option<RecordProtection>,
+    pending_write: Option<Box<RecordCrypter12>>,
     /// `true` while a `ChangeCipherSpec` may arrive (from the hello to the
     /// peer's `Finished`).
     ccs_window_open: bool,
@@ -92,7 +90,6 @@ impl Records12 {
     pub(super) fn new() -> Self {
         Records12 {
             io: RecordBuffers::default(),
-            version: ProtocolVersion::TLSv1_2,
             write: None,
             read: None,
             pending_read: None,
@@ -121,7 +118,7 @@ impl Records12 {
     }
 
     /// Parks both derived keys until the `ChangeCipherSpec` of each side.
-    pub(super) fn stage_keys(&mut self, read: RecordProtection, write: RecordProtection) {
+    pub(super) fn stage_keys(&mut self, read: Box<RecordCrypter12>, write: Box<RecordCrypter12>) {
         self.pending_read = Some(read);
         self.pending_write = Some(write);
     }
@@ -133,13 +130,13 @@ impl Records12 {
     }
 
     /// Parks the peer's key until its `ChangeCipherSpec`.
-    pub(super) fn stage_read(&mut self, read: RecordProtection) {
+    pub(super) fn stage_read(&mut self, read: Box<RecordCrypter12>) {
         self.pending_read = Some(read);
     }
 
     /// Sends our `ChangeCipherSpec` and protects everything after it under
     /// `write`.
-    pub(super) fn change_write_key(&mut self, write: RecordProtection) {
+    pub(super) fn change_write_key(&mut self, write: Box<RecordCrypter12>) {
         self.emit_plain(ContentType::ChangeCipherSpec, &[0x01]);
         if self.write_error.is_none() {
             self.write = Some(write);
@@ -164,7 +161,9 @@ impl Records12 {
             return;
         }
         for chunk in fragments(payload, MAX_PLAINTEXT_FRAGMENT) {
-            if let Err(error) = write_record(&mut self.io.outbuf, ct, self.version, chunk) {
+            if let Err(error) =
+                write_record(&mut self.io.outbuf, ct, ProtocolVersion::TLSv1_2, chunk)
+            {
                 self.write_error = Some(error);
                 break;
             }
@@ -176,7 +175,7 @@ impl Records12 {
     pub(super) fn emit_encrypted(&mut self, ct: ContentType, payload: &[u8]) -> Result<(), Error> {
         self.check_write_error()?;
         let crypter = self.write.as_mut().ok_or(Error::InappropriateState)?;
-        crypter.encrypt_into(ct, self.version, payload, &mut self.io.outbuf)
+        crypter.encrypt_into(ct, payload, &mut self.io.outbuf)
     }
 
     /// Queues an alert, protected once our write key is in.
@@ -223,7 +222,7 @@ impl Records12 {
         let write = self.write.as_ref().ok_or(Error::InappropriateState)?;
         self.io.check_output(
             data.len()
-                .saturating_add(chunks.len().saturating_mul(write.overhead())),
+                .saturating_add(chunks.len().saturating_mul(5 + write.expansion())),
         )?;
         write.check_application_capacity(chunks.len())?;
         for chunk in chunks {
@@ -292,10 +291,11 @@ impl Records12 {
             }
 
             // Only protected records have room for ciphertext expansion.
-            let max_fragment = self
-                .read
-                .as_ref()
-                .map_or(MAX_PLAINTEXT_FRAGMENT, RecordProtection::max_fragment_len);
+            let max_fragment = if self.read.is_some() {
+                MAX_FRAGMENT
+            } else {
+                MAX_PLAINTEXT_FRAGMENT
+            };
             let Some(ParsedRecord {
                 content_type,
                 version,
@@ -311,7 +311,7 @@ impl Records12 {
                     version >> 8 == 3
                 }
                 VersionRule::ServerFirstFlight => is_legal_record_version(version),
-                VersionRule::Negotiated => version == 0x0303,
+                VersionRule::Negotiated => version == ProtocolVersion::TLSv1_2.as_u16(),
             };
             if !valid {
                 return Err(Error::UnsupportedVersion);
@@ -540,7 +540,7 @@ fn drain<E: Engine12>(engine: &mut E) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tls::crypto::{AeadAlg, AeadKey, aead12::RecordCrypter12};
+    use crate::tls::crypto::{AeadAlg, AeadKey};
 
     #[test]
     fn close_notify_at_write_cap_latches_error() {

@@ -148,6 +148,40 @@ breaking: raise the requirements on all straumr crates together.
   running be killed. On Windows, waiting for it to exit could deadlock an executor
   that polls inside `wake`. Both drivers now arrange to kill and reap the process
   before notifying the observer on abort.
+- **straumr-http-core** and **straumr-http**: A TRACE is refused if it has any field whose
+  name says that it carries credentials, such as `x-api-key`, or one marked sensitive. It
+  was `authorization`, `proxy-authorization` and `cookie` alone. **Breaking change**:
+  `fields::trace_credential` also takes whether the field is marked sensitive. Added
+  `LimitKind::bounds`.
+- **straumr-http**: `ClientLimits::request_fields` defaults to 1024 in place of 2048, which
+  `request_field_bytes` never let a request reach. A zstd window over 16 MiB is
+  `LimitKind::DecoderWindow` and content that needs a dictionary is
+  `DecodeError::DictionaryRequired`. Both were `DecodeError::Corrupt`. A Tokio client used
+  outside a runtime returns `InvalidRequest::Runtime` instead of panicking.
+- **straumr-server**: Added `BLOCK`, the size that the write and upload timeouts count in.
+  **Breaking change**: `blocking::ShutdownHandle` has no `Default`, since such a handle
+  stopped nothing.
+- **straumr-ws**: **Breaking changes**: `Keepalive::with_ping_interval` takes a
+  `NonZeroDuration`, and `AcceptPolicy::with_hosts` refuses an empty list, which allowed
+  every host. Use `AcceptPolicy::any_host` for that. Added `Limits::AUTOMATIC_HEADROOM`
+  and `frame::MAX_CLOSE_REASON`.
+- **straumr-proxy**: A malformed proxy variable is reported in the spelling that was found.
+  **Breaking change**: `ProxyVariable` is no longer an enum: compare its `name()`. An empty
+  or relative `HOME` or `XDG_CONFIG_HOME` no longer makes KDE's settings be read from the
+  working directory. WPAD takes the domain from the last `search` or `domain` line of
+  `resolv.conf`, as the system does.
+- **straumr-tls**: **Breaking changes**: with `OcspCheckOptions::new`, `check_for_cert` and
+  `check_for_cert_with_nonce`, an OCSP response without `nextUpdate` counts for one day, as
+  it does in the handshake. Use `without_max_age` for the former behaviour. Removed
+  `CertificateRevocationList::is_revoked` (use `contains_serial` with
+  `SerialNumber::from_magnitude`) and `rsa::BLINDING_REFRESH_INTERVAL`.
+  `der::encode_context` panics for a tag number over 30.
+- **straumr-tls**: Files of installed roots have to be regular files, a bundle of at most
+  16 MiB and a hashed file of at most 1 MiB. `Connection::record_size_limit_negotiated`
+  answers for TLS 1.2 as well.
+- **straumr-sftp**: Resuming an upload on a server without `fstat` fails with
+  `Error::Unsupported` also if the server answers with a plain failure. On Windows
+  `SshConfig::validate` passes over empty entries of `PATH`, as starting `ssh` does.
 
 ## 0.0.1 - 2026-12-23
 

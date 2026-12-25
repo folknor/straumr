@@ -23,7 +23,9 @@ impl Challenges {
     }
 
     pub fn basic(&self) -> bool {
-        self.list.iter().any(|c| c.scheme == "basic")
+        self.list
+            .iter()
+            .any(|c| c.scheme.eq_ignore_ascii_case(super::BASIC))
     }
 
     fn find(&self, scheme: LoginScheme) -> Option<&Challenge> {

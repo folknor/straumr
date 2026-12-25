@@ -27,7 +27,10 @@ mod uint;
 pub use boxed::BoxedUint;
 pub use boxed_montgomery::BoxedMontModulus;
 pub use montgomery::MontModulus;
+pub(crate) use montgomery::inv_mod_2_64;
+pub(crate) use mul::mac;
 pub use uint::{LIMB_BITS, Limb, Uint};
+pub(crate) use uint::{adc, sbb};
 
 /// A borrowed exponent for fixed-window, constant-time exponentiation.
 /// Its storage width and any supplied bit bound must be public.

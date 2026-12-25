@@ -1294,7 +1294,7 @@ fn corrupted_third_prime_exponent_falls_back_to_correct_signature() {
     // The raw faulty CRT output really is wrong (so the check did work).
     let x = BoxedUint::from_u64(0xabcdef);
     let salt = [0u8; 16];
-    let faulty = raw_private_crt_blinded(&key, key.crt.as_deref().unwrap(), 0, &salt, &x);
+    let faulty = raw_private_crt_blinded(&key, key.crt.as_deref().unwrap(), 0, &salt, &x).unwrap();
     assert_ne!(faulty, key.public.mont.pow(&x, SecretExponent(&c.d)));
     assert_eq!(
         raw_private_checked_boxed(&key, &x, &[0; 16]).unwrap(),

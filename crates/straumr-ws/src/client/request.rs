@@ -167,7 +167,7 @@ impl ClientHandshake {
     /// use std::time::Duration;
     /// use straumr_ws::{ClientHandshake, Keepalive};
     ///
-    /// let k = Keepalive::new().with_ping_interval(Duration::from_secs(30));
+    /// let k = Keepalive::new().with_ping_interval(straumr_ws::NonZeroDuration::new(Duration::from_secs(30)).unwrap());
     /// let h = ClientHandshake::with_nonce([0; 16]).with_keepalive(k);
     /// # let _ = h;
     /// ```

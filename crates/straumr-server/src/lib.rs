@@ -58,7 +58,7 @@ mod events;
 mod exchange;
 mod failure;
 pub use events::{EventSink, ListenerEvent};
-pub use exchange::{HandoffRefused, HeadErrors};
+pub use exchange::{BLOCK, HandoffRefused, HeadErrors};
 #[cfg(feature = "web")]
 pub use failure::Http2Error;
 pub use failure::{
@@ -114,8 +114,27 @@ pub mod tls;
 #[cfg(feature = "web")]
 pub mod web;
 
+#[cfg(all(test, feature = "web"))]
+#[test]
+fn server_timeouts_and_retries() {
+    let blocking = blocking::Config::default();
+    assert_eq!(blocking.body_timeout, Duration::from_secs(30));
+    assert_eq!(blocking.admission.accept_retry, Duration::from_millis(25));
+    assert_eq!(
+        web::Config::default().upload_timeout,
+        Duration::from_secs(30)
+    );
+    assert_eq!(BLOCK, 16 * 1024);
+}
+
 const ACCEPT_RETRY: Duration = Duration::from_millis(25);
 
+#[cfg(feature = "web")]
+const DEFAULT_POLL_RETRY: Duration = Duration::from_millis(25);
+#[cfg(feature = "web")]
+const DEFAULT_WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_BODY_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(feature = "web")]
 const DEFAULT_UPLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_LINGER_TIMEOUT: Duration = Duration::from_secs(1);
@@ -147,7 +166,7 @@ pub struct TransportConfig {
     /// The blocking server and the stub allow this for a whole final
     /// response, an interim one included in the time to collect the body. The
     /// web servers, whose bodies have no bounded size, allow it for the head
-    /// and again for each block of 16 KiB. The odd bytes of a buffered body go
+    /// and again for each [`BLOCK`] bytes. The odd bytes of a buffered body go
     /// out with the head if both fit in one block, and share its time.
     ///
     /// On HTTP/2 each block of a connection's output has it, for as long as the

@@ -227,6 +227,7 @@ for every target: settings of two sources are never combined.
 - **KDE** (`[Proxy Settings]` in `kioslaverc`):
   - Reads `kioslaverc` from `XDG_CONFIG_DIRS` (default `/etc/xdg`, least
     important first) followed by `XDG_CONFIG_HOME` (or `$HOME/.config`).
+    Only absolute directory paths qualify.
   - Administrator locks (`[$i]` on a key, section, or whole file) prevent later
     files from overriding locked values. A lock on the section or file stops
     reading further files, so an unreachable home directory behind a lock is
@@ -351,8 +352,9 @@ left-or where skipping an earlier entry would leave `DIRECT` first-fails with
      domain upward, stopping before any public suffix (using the ICANN Public
      Suffix List when `public-suffix` is enabled, or stopping below three
      labels without it). The host's FQDN comes from `/proc/sys/kernel/hostname`
-     or `/etc/hostname`, supplemented by the first `search` or `domain` entry in
-     `/etc/resolv.conf` if the hostname has no dot. Each file is capped at
+     or `/etc/hostname`, supplemented by the first name on the last `search` or `domain` line in
+     `/etc/resolv.conf` if the hostname has no dot. Discovery ignores `LOCALDOMAIN`.
+     Each file is capped at
      1 MiB; unreadable, oversized, or timed-out files fail discovery.
 
 The portable search moves past a candidate only when it is known to have no

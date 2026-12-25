@@ -40,39 +40,8 @@ u16_id!(
         /// TLS_EMPTY_RENEGOTIATION_INFO_SCSV (RFC 5746 §3.3): a signalling
         /// value standing for an empty `renegotiation_info`, never a suite.
         EMPTY_RENEGOTIATION_INFO_SCSV = 0x00FF,
-
-        // --- Legacy CBC suites (SSLv3 / TLS 1.0 / 1.1, deprecated by RFC
-        // 8996). Named only; no engine negotiates them. ---
-        /// TLS_RSA_WITH_3DES_EDE_CBC_SHA (static RSA, 3DES-CBC, HMAC-SHA1).
-        #[expect(dead_code)]
-        TLS_RSA_WITH_3DES_EDE_CBC_SHA = 0x000A,
-        /// TLS_RSA_WITH_AES_128_CBC_SHA (static RSA, AES-128-CBC, HMAC-SHA1).
-        #[expect(dead_code)]
-        TLS_RSA_WITH_AES_128_CBC_SHA = 0x002F,
-        /// TLS_RSA_WITH_AES_256_CBC_SHA (static RSA, AES-256-CBC, HMAC-SHA1).
-        #[expect(dead_code)]
-        TLS_RSA_WITH_AES_256_CBC_SHA = 0x0035,
-        /// TLS_RSA_WITH_AES_128_CBC_SHA256 (static RSA, AES-128-CBC, HMAC-SHA256).
-        #[expect(dead_code)]
-        TLS_RSA_WITH_AES_128_CBC_SHA256 = 0x003C,
-        /// TLS_RSA_WITH_AES_256_CBC_SHA256 (static RSA, AES-256-CBC, HMAC-SHA256).
-        #[expect(dead_code)]
-        TLS_RSA_WITH_AES_256_CBC_SHA256 = 0x003D,
-        /// TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA (ECDHE-RSA, 3DES-CBC, HMAC-SHA1).
-        #[expect(dead_code)]
-        TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA = 0xC012,
-        /// TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA (ECDHE-RSA, AES-128-CBC, HMAC-SHA1).
-        #[expect(dead_code)]
-        TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA = 0xC013,
-        /// TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA (ECDHE-RSA, AES-256-CBC, HMAC-SHA1).
-        #[expect(dead_code)]
-        TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA = 0xC014,
-        /// TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256 (ECDHE-RSA, AES-128-CBC, HMAC-SHA256).
-        #[expect(dead_code)]
-        TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256 = 0xC027,
-        /// TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA256 (ECDHE-RSA, AES-256-CBC, HMAC-SHA256).
-        #[expect(dead_code)]
-        TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA256 = 0xC028,
+        /// RFC 7507 §4 signals a deliberate fallback.
+        TLS_FALLBACK_SCSV = 0x5600,
     }
 );
 

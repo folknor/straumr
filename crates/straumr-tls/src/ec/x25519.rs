@@ -43,6 +43,15 @@ impl core::error::Error for X25519Error {}
 /// multiplication [`Fe::mul_small`].
 const A24: u64 = 121665;
 
+/// RFC 7748 §5 scalar decoding for both multiplication paths.
+fn clamped(scalar: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    let mut k = Zeroizing::new(*scalar);
+    k[0] &= 248;
+    k[31] &= 127;
+    k[31] |= 64;
+    k
+}
+
 /// Computes the raw X25519 function: `scalar * point` on Curve25519, returning
 /// the resulting u-coordinate (little-endian, 32 bytes).
 ///
@@ -53,11 +62,7 @@ const A24: u64 = 121665;
 ///   input should use [`X25519PrivateKey::diffie_hellman`] (which returns
 ///   `Result`) instead.
 fn x25519(scalar: &X25519PrivateKey, point: &X25519PublicKey) -> [u8; 32] {
-    // Clamp the scalar (RFC 7748 §5).
-    let mut k = crate::zeroize::Zeroizing::new(scalar.scalar);
-    k[0] &= 248;
-    k[31] &= 127;
-    k[31] |= 64;
+    let k = clamped(&scalar.scalar);
 
     // Decode the u-coordinate: mask the top bit. The value may be a
     // non-canonical residue (`p ≤ u < 2^255`) - the lazy 51-bit
@@ -161,10 +166,7 @@ fn ladder(k: &[u8; 32], x1: &Fe) -> (Fe, Fe) {
 /// as the ladder: the comb gathers by masked scans, and the projective
 /// `(Z + Y)/(Z − Y)` costs one constant-time inversion.
 fn x25519_base(scalar: &[u8; 32]) -> [u8; 32] {
-    let mut k = crate::zeroize::Zeroizing::new(*scalar);
-    k[0] &= 248;
-    k[31] &= 127;
-    k[31] |= 64;
+    let k = clamped(scalar);
 
     let mut p = crate::ec::curve25519::point::mul_base(&k);
     let mut num = p.z.add(&p.y);
@@ -368,10 +370,7 @@ mod tests {
             ub[31] &= 127;
             let x1 = Fe::from_bytes(&ub);
             for k in &ks {
-                let mut kc = *k;
-                kc[0] &= 248;
-                kc[31] &= 127;
-                kc[31] |= 64;
+                let kc = clamped(k);
                 let (x2, z2) = ladder(&kc, &x1);
                 let (vx2, vz2) = ifma::ladder(isa, &kc, &x1);
                 assert_eq!(x2.to_bytes(), vx2.to_bytes(), "x2 for u={u:02x?}");

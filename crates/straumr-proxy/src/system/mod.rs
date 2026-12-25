@@ -11,6 +11,12 @@ pub(crate) mod cfnetwork;
 mod macos;
 #[cfg(any(target_os = "macos", test))]
 mod native_pac;
+#[cfg(any(
+    test,
+    all(unix, not(target_os = "macos")),
+    all(feature = "pac", not(any(windows, target_os = "macos")))
+))]
+pub(crate) mod nmcli;
 #[cfg(any(all(unix, not(target_os = "macos")), test))]
 mod posix;
 // The Windows test build needs it only for the WPAD tests.

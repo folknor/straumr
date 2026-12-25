@@ -385,7 +385,7 @@ pub fn subject_key_identifier_raw(ski: &[u8]) -> Extension {
 pub fn authority_key_identifier(issuer_ski: &[u8]) -> Extension {
     // AuthorityKeyIdentifier ::= SEQUENCE { keyIdentifier [0] IMPLICIT OCTET STRING OPTIONAL, ... }
     // [0] IMPLICIT OCTET STRING is a primitive context-specific tag 0x80.
-    let ki = encode_tlv(0x80, issuer_ski);
+    let ki = encode_tlv(tag::context_primitive(0), issuer_ski);
     Extension {
         oid: oid::AUTHORITY_KEY_IDENTIFIER.to_vec(),
         critical: false,
@@ -474,12 +474,15 @@ pub fn policy_constraints(
     if let Some(n) = require_explicit {
         let int = encode_integer(&n.to_be_bytes());
         // Strip the INTEGER tag+len, keep the content, re-tag as [0] primitive.
-        body.extend_from_slice(&encode_tlv(0x80, integer_content(&int)));
+        body.extend_from_slice(&encode_tlv(
+            tag::context_primitive(0),
+            integer_content(&int),
+        ));
     }
     if let Some(n) = inhibit_mapping {
         let int = encode_integer(&n.to_be_bytes());
         body.extend_from_slice(&encode_tlv(
-            GeneralNameForm::Email as u8,
+            tag::context_primitive(1),
             integer_content(&int),
         ));
     }

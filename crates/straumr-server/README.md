@@ -46,8 +46,12 @@ fn main() -> std::io::Result<()> {
 }
 ```
 
-`Config` groups transport settings (`transport`), HTTP policy (`exchange`), and
-`collection_limit` (`BodyLimit`). Listeners share `Admission` (256 active
+`Config` groups transport settings (`transport`), HTTP policy
+(`exchange`), listener limits (`admission`), and body collection limits
+(`collection_limit` and `body_timeout`). With `serve_with_context` and one
+exchange per connection, enable `cancel_on_disconnect` and set
+`disconnect_poll_interval` to control how often the server checks for EOF.
+Listeners share `Admission` (256 active
 connections and 16 queued by default). Call `shutdown_handle()` before serving
 to stop a blocking listener from another thread. Throughout this crate, a
 timeout of `Duration::MAX` disables that limit. To drive a connection of your

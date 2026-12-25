@@ -292,7 +292,7 @@ fn protocol_contract_positive_timers_never_truncate_to_zero() {
     let short = Duration::from_nanos(1);
     let mut conn = Connection::server().with_keepalive(
         Keepalive::new()
-            .with_ping_interval(short)
+            .with_ping_interval(crate::NonZeroDuration::new(short).unwrap())
             .with_idle_timeout(Duration::from_micros(1001)),
     );
     assert_eq!(conn.on_time(Millis(10)), Ok(Tick::Nothing));

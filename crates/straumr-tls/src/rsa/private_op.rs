@@ -95,7 +95,7 @@ pub(super) fn ambient_salt() -> Zeroizing<[u8; 16]> {
 /// Private operations between two full re-derivations of a key's cached
 /// blinding pair (a fresh base and its inverse). Between refreshes the pair
 /// is updated by squaring and a per-operation multiplier.
-pub const REFRESH_INTERVAL: u32 = 64;
+pub(super) const REFRESH_INTERVAL: u32 = 64;
 
 /// Size of the per-operation multiplier table (`t ∈ 0..TABLE`).
 const TABLE: usize = 16;
@@ -259,6 +259,8 @@ impl BlindingCache {
         for v in [&mut a, &mut b, &mut xt, &mut yt, &mut a2, &mut b2] {
             v.zeroize();
         }
+        // An unwind between stores must force a fresh pair on the next use.
+        self.uses_left.store(0, Ordering::Relaxed);
         self.store(SLOT_A, &na);
         self.store(SLOT_B, &nb);
         self.uses_left.store(left - 1, Ordering::Relaxed);
@@ -531,8 +533,11 @@ fn invertible_blinder(
     mut nonce: u32,
     salt: &[u8; 16],
     c: &BoxedUint,
-) -> BoxedUint {
-    loop {
+) -> Result<BoxedUint, super::Error> {
+    find_blinder(|attempt| {
+        if attempt != 0 {
+            nonce = key.blind_counter.fetch_add(1, Ordering::Relaxed);
+        }
         let r = derive_blinder_boxed(
             &key.public.mont,
             &key.blinding_seed,
@@ -544,17 +549,28 @@ fn invertible_blinder(
         let Some(crt) = key.crt.as_deref() else {
             // Only unchecked, unusable factors reach this path. The
             // public result check still applies.
-            return r;
+            return Some(r);
         };
         let mut reject = crt.mont_p.reduce(&r).ct_is_zero() | crt.mont_q.reduce(&r).ct_is_zero();
         for extra in &crt.others {
             reject |= extra.mont.reduce(&r).ct_is_zero();
         }
-        if !reject.declassify() {
-            return r;
+        (!reject.declassify()).then_some(r)
+    })
+}
+
+// Bound work even for unchecked factors.
+fn find_blinder(
+    mut candidate: impl FnMut(u32) -> Option<BoxedUint>,
+) -> Result<BoxedUint, super::Error> {
+    for attempt in 0..64 {
+        if let Some(r) = candidate(attempt) {
+            return Ok(r);
         }
-        nonce = key.blind_counter.fetch_add(1, Ordering::Relaxed);
     }
+    Err(super::Error::Entropy(
+        crate::rng::RngError::RetryLimitExceeded,
+    ))
 }
 
 /// Base-blinded raw RSA private op via the CRT: two half-width
@@ -595,9 +611,9 @@ pub(super) fn raw_private_crt_blinded(
     nonce: u32,
     salt: &[u8; 16],
     c: &BoxedUint,
-) -> BoxedUint {
+) -> Result<BoxedUint, super::Error> {
     let mont = &key.public.mont;
-    let mut r = invertible_blinder(key, nonce, salt, c);
+    let mut r = invertible_blinder(key, nonce, salt, c)?;
     let mut r_e = mont.pow_public(&r, PublicExponent(&key.public.e));
     let mut c_blind = mont.mul_mod(c, &r_e);
 
@@ -675,7 +691,7 @@ pub(super) fn raw_private_crt_blinded(
 
     r.zeroize();
     c_blind.zeroize();
-    m
+    Ok(m)
 }
 
 /// Garner recombination of the two-prime CRT residues:
@@ -813,14 +829,14 @@ fn raw_private_full_width(
     nonce: u32,
     salt: &[u8; 16],
     c: &BoxedUint,
-) -> BoxedUint {
+) -> Result<BoxedUint, super::Error> {
     let mont = &key.public.mont;
     let phi_n_minus_1 = match key.phi_n_minus_1.as_ref() {
         Some(v) => v,
-        None => return mont.pow(c, SecretExponent(&key.d)), // imported key without primes
+        None => return Ok(mont.pow(c, SecretExponent(&key.d))), // imported key without primes
     };
 
-    let r = invertible_blinder(key, nonce, salt, c);
+    let r = invertible_blinder(key, nonce, salt, c)?;
     // `e` is public, so the exponent-length ladder applies (still branchless
     // and constant-time in the secret base `r`).
     let r_e = mont.pow_public(&r, PublicExponent(&key.public.e));
@@ -829,13 +845,13 @@ fn raw_private_full_width(
     // blinder in one joint ladder. The bound is the (public) storage width
     // of the exponents, padded to the modulus as `pow` does.
     let bits = 64 * mont.limbs().max(key.d.limbs()).max(phi_n_minus_1.limbs());
-    mont.pow2_bits(
+    Ok(mont.pow2_bits(
         &c_blind,
         SecretExponent(&key.d),
         &r,
         SecretExponent(phi_n_minus_1),
         bits,
-    )
+    ))
 }
 
 /// Check every private result before release, including keys without
@@ -867,15 +883,34 @@ pub(super) fn raw_private_checked_boxed(
         } else {
             None
         };
-        let m = cached.unwrap_or_else(|| raw_private_crt_blinded(key, crt, nonce, salt, c));
+        let m = match cached {
+            Some(m) => m,
+            None => raw_private_crt_blinded(key, crt, nonce, salt, c)?,
+        };
         if verified(&m) {
             return Ok(m);
         }
     }
-    let m = raw_private_full_width(key, nonce, salt, c);
+    let m = raw_private_full_width(key, nonce, salt, c)?;
     if verified(&m) {
         Ok(m)
     } else {
         Err(super::Error::InvalidKey)
     }
+}
+
+#[test]
+fn blinder_search_stops_after_repeated_rejection() {
+    let mut calls = 0;
+    let result = find_blinder(|_| {
+        calls += 1;
+        None
+    });
+    assert_eq!(calls, 64);
+    assert_eq!(
+        result.err(),
+        Some(super::Error::Entropy(
+            crate::rng::RngError::RetryLimitExceeded
+        ))
+    );
 }

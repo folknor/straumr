@@ -201,20 +201,6 @@ Repair: one `SignatureWork` for the whole judgement, as in the search.
 
 Enforce: a test that counts, as `SignatureWork::spent` allows for the built-in path.
 
-## BUG-009 - The search can trade a reason it has for "too much work"
-
-*From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
-
-`Work::refuse` says: "That no work is left to look for a better reason takes nothing from one
-that was found." At the end of `search_anchors` the test for a self-signed leaf runs
-`work.signature(..)?`. If the allowance is exactly used up, the `?` returns
-`Limit(Signatures)` and drops the recorded `InvalidSignature`, `RejectedIssuerCandidate` or
-`UnknownIssuer`. It stays a refusal; only the reason is wrong.
-
-Repair: `if let Ok(Ok(())) = work.signature(..)`.
-
-Enforce: a test with a spent allowance.
-
 ## BUG-010 - A caller's identifier can abort the process
 
 *From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
@@ -287,18 +273,6 @@ Both give `Error::Malformed` for a value that does not fit, although the type is
 sound. No path is that long, so such a value means "no limit in practice" and could be clamped to `u32::MAX`; or it is
 `LimitExceeded`, which needs a new `ParseLimit`. Either way: one function. Enforce: `pub(crate)` helper only; no lint would
 recognise a fourth fold.
-
-## BUG-014 - Two normalisations of a serial number, and the lookup is the strict one
-
-*From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-
-`CrlBuilder::revoke(&[u8])` goes through `SerialNumber::from_magnitude`, which strips every leading zero and takes the empty slice
-for zero. `CertificateRevocationList::is_revoked(&[u8])` strips one zero at most (`without_sign_pad`). So `revoke(&[0, 0, 5])`
-revokes 5, `is_revoked(&[0, 0, 5])` is `false`, and `is_revoked(&[])` is `false` for a revoked zero. A test pins this. A caller with a fixed-width
-serial from a database or an HSM, padded to 20 octets, is told "not revoked" for a certificate that is. The answer that
-is wrong is the unsafe one, and it is a `bool`. The path validation is not affected: it uses `contains_serial`. Outside tests and
-fuzzing I found no caller of `is_revoked` in the workspace. Move: remove `is_revoked`, keep `contains_serial(&SerialNumber)`.
-Enforce: by the type.
 
 ## BUG-015 - Certificate Transparency: one new entry fails the list, and a wrong setting is blamed on the certificate
 
@@ -475,16 +449,6 @@ Enforce: a textlint that forbids `straumr_diagnostics` in `src/grammar*` and
 `src/fields.rs`; a test with an observer that feeds one input per `PeerError` and
 expects one event each, and none for a refused `Response::header`.
 
-## BUG-024 - Interim heads over HTTP/2 with a `content-length` get the wrong reason
-
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-`check_response` returns `Malformed::Status` for an informational head that has a
-`content-length`: "the status is missing or not allowed there". The status is fine.
-`Malformed::ContentLength` says "forbidden, invalid, repeated ..." and is what the
-sending side (`Section::response`) uses for the same thing. The test
-`informational_heads_forbid_content_length` checks only that there is a rejection.
-
 ## BUG-025 - The limits on a request head differ by protocol version, and the client chooses the version
 
 *From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
@@ -587,80 +551,6 @@ application that pins its DNS there and then adds proxy support loses the pin si
 - `Dialer` hands `ClientLimits::default()` and no waits to its connector, so the delay between addresses and the
   pool for lookups cannot be set for a WebSocket.
 
-## BUG-028 - A decoder limit is reported as a corrupt body
-
-*From `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-`decode.rs` limits the zstd window to 2^24 bytes. `mzstd` answers a larger one with
-`DecodeError::WindowLimitExceeded { window_size, limit }`. The reader maps every error of the session with
-`|_|` to `DecodeError::Corrupt(Zstd)`, whose text is "the zstd content is corrupt". A frame that needs a
-dictionary gets the same.
-
-`reason.rs` admits it: "It breaks the rules of its content coding, or needs more memory than the decoder may
-have". Rule 1 of `reference/error-model.md` asks for the opposite: where two events ask for different action,
-the error tells them apart. For a limit of ours the action is to lift it or to ask for another coding, and the
-crate has `ErrorKind::Limit` for just that.
-
-The bound itself is a literal with no comment, no setting and no line in the documentation.
-
-Repair: `LimitKind::DecoderWindow` with the source kept as a plain reason, a named constant, and a sentence in
-the README. Match the other `mzstd` variants instead of dropping them; none quotes the body.
-
-Enforce: a test with a frame header that declares 32 MiB.
-
-## BUG-029 - `try_tokio` validates the settings and `send` still panics
-
-*From `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-`Client::try_tokio` is the constructor for callers who do not want a panic. `Client::send` then calls
-`Home::current`, which is `tokio::runtime::Handle::current()`, and that panics outside a runtime. The rustdoc
-of `Driver::clock` has a `# Panics` section, `Client::tokio` says "to be used inside a Tokio runtime", and
-`send` says nothing. A runtime without the time or IO driver panics later, inside a timer or the dial.
-
-The crate has a better answer for a neighbouring mistake: a cutoff on the wrong clock is
-`InvalidRequest::Clock`.
-
-Repair: `Handle::try_current()` and an `InvalidRequest::Runtime`. For the missing drivers a `# Panics` section
-is all that is possible, since Tokio has no way to ask.
-
-Enforce: a test that polls `send` without a runtime.
-
-## BUG-030 - A `TRACE` goes out with fields that the crate knows to be credentials
-
-*From `http-client`; paths relative to `crates/straumr-http/src/`.*
-*Two rules for what a credential is, and TRACE has the narrow one.*
-
-`Request::header` marks a value as sensitive if `fields::is_credential(name)` says so: `x-api-key`,
-`x-auth-token`, `x-session-id` and others. The redirect policy goes by the mark. The HPACK encoder goes by the
-mark and by the same name rule.
-
-The TRACE check in `RequestPolicy::admit` goes by `fields::trace_credential(name)`, which knows
-`authorization`, `proxy-authorization` and `cookie` only, and does not look at the mark. The rustdoc of that
-function says "Callers must also omit their own sensitive fields". This caller does not: a TRACE with
-`x-api-key` set through `Request::header`, or with any value that the application marked itself, goes out and
-is echoed, while the crate's own type knows that it is a secret.
-
-Repair: refuse if `trace_credential(name) || value.is_sensitive()`.
-
-Enforce: two rows in `a_trace_has_neither_a_body_nor_credentials`. Better, a core function that takes the
-field and not only its name.
-
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
-*Two answers to "does this field hold a credential".*
-
-`fields::is_credential` finds `auth`, `cookie`, `token`, `key`, `secret` and others
-anywhere in a name, and decides what is marked sensitive and what is never indexed.
-`fields::trace_credential` is an exact list of three, and decides what a `TRACE`
-may carry. So `x-api-key` is a credential when it is compressed or shown and not
-when it would be echoed by the peer. The docs say that callers must see to the rest
-themselves. All three sites that refuse (`Request::header`, `Section::request`,
-`straumr-http`'s admission) use the same short list, so it is consistent, and the
-question is only why the wide one was not taken. The comment there, "redacting a
-harmless field is cheaper than printing a secret", fits TRACE as well: nobody loses
-much by a `TRACE` without `x-session-id`.
-
-Also `set_sensitive(true)` by the application is not looked at for `TRACE`.
-
 ## BUG-031 - Root loading starts over whenever its caller gives up
 
 *From `http-client`; paths relative to `crates/straumr-http/src/`.*
@@ -684,66 +574,6 @@ That a failure is cached for good is in HTTP-064.
 Repair: move `Flight` down into this crate and use it for both.
 
 Enforce: a test with a loader that blocks and two callers with short deadlines, which must run it once.
-
-## BUG-032 - With `HOME` set but empty, KDE's proxy settings are read from the working directory
-
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
-
-`DesktopEnvironment::from_vars` in `system/posix.rs` resolves the user's
-directory as
-
-```rust
-get("XDG_CONFIG_HOME").filter(|dir| !dir.is_empty()).map(PathBuf::from)
-    .or_else(|| get("HOME").map(|home| PathBuf::from(home).join(".config")))
-```
-
-`HOME=""` gives the relative path `.config`, so `read_kde` opens
-`./.config/kioslaverc`. A relative `XDG_CONFIG_HOME` is taken as well. Three
-lines up, relative entries of `XDG_CONFIG_DIRS` are filtered out with
-`is_absolute`, so the two rules already disagree in one function. With no proxy
-variable set, KDE is also consulted where `XDG_CURRENT_DESKTOP` is unset and GNOME's
-settings name nothing, as in most services and containers. Whoever can write to the
-directory a program is started in can then choose its proxy or its PAC script. It
-takes an empty `HOME` or a relative `XDG_CONFIG_HOME`. How often that occurs I do not
-know. From reading, not reproduced.
-
-The test `kde_directories_end_with_the_users_own` covers a relative shared
-directory and no relative or empty home.
-
-Move: one function "an absolute directory from this variable, or none", used for
-all three. Enforce: a small `AbsoluteDir` newtype that `config_dirs` is a `Vec` of,
-so a relative path cannot be stored, plus two rows in that test.
-
-## BUG-033 - WPAD takes the first `search`/`domain` line of `resolv.conf`, the system takes the last
-
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
-
-`fqdn` in `pac/wpad.rs` uses `find_map` over the lines. `resolv.conf(5)`: "If
-there are multiple search directives, only the search list from the last instance
-is used", and `domain` is another name for the same directive. On a host with two
-such lines, discovery asks `http://wpad.<other domain>/wpad.dat`: another
-organisation's name, over plain HTTP, for a script that decides where traffic goes.
-`docs/proxy-discovery.md` ("the first `search` or `domain` entry") can be read as
-the first name of the list or as the first line, so it hides the difference.
-The per-process override `LOCALDOMAIN` is not looked at either, which is fine if the
-doc says so.
-
-Enforce: a test row in `a_domain_that_cannot_be_read_is_an_error` with two lines.
-
-## BUG-034 - `nmcli`'s terse escaping is undone in two places, by two rules
-
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
-
-`network_manager` in `system/posix.rs` drops the backslash before any character.
-`leased` in `pac/wpad.rs` does `value.replace("\\:", ":")` and leaves `\\`
-doubled. nmcli escapes both `:` and `\` in terse output, as the comment in `posix.rs`
-says. A leased location with a backslash in it reaches `fetchable` in another
-spelling than the network leased. The value is rarely such, but this is the one
-rule of the helper's output, written twice and already diverged.
-
-Move: one `nmcli::unescape`, best in a module that owns everything about that
-program: field lists, exit codes 1 and 8, `--` for "nothing", escaping.
-Enforce: by placement (the helper's `run` private to that module), not by a lint.
 
 ## BUG-035 - A script server that answers 404 is "unreachable" on Windows and an error elsewhere, and no document says so
 
@@ -810,17 +640,6 @@ Move: `HttpConnector` could derive its limit from the time that it is given less
 `CONNECT_MARGIN`, so that the relation holds for every value and not for one pair of
 constants. Enforce: a test in the family crate that dials a silent proxy with a 5 s
 client and asserts the order of the next attempt.
-
-## BUG-038 - A malformed proxy setting is reported under the wrong variable
-
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
-
-`InvalidEnvironment(ProxyVariable)` displays `HTTPS_PROXY` also if `https_proxy` was
-read. `get` knows which spelling won and does not say. The worst case is CGI: there
-`HTTP_PROXY` is ignored by rule and `http_proxy` is what was malformed, and the message
-points to the variable that the request's sender controls and that was not used. The
-rustdoc of `invalid_environment_variables` promises "only the selected variable for each
-slot". Move: `ProxyVariable` carries the spelling, a `&'static str` out of six.
 
 ## BUG-039 - A WinHTTP session that fails once fails for good
 
@@ -928,29 +747,6 @@ contradict by omission. Enforced by: the type, plus a test that `with_max_messag
 The same shape on the way out: `max_output` (32 MiB) has to exceed the largest message sent, and nothing
 says so before `OutputFull` on that message. `with_max_output(0)` makes a connection that can only close.
 
-## BUG-046 - A ping interval of zero is a ping storm
-
-*From `ws`; paths relative to `crates/straumr-ws/`.*
-
-`Keepalive::with_ping_interval` takes any `Duration`. With zero, `Connection::tick` finds a Ping due as soon
-as anything has arrived. The Pong is an arrival, so it clears `ping_sent` and the next quiet read sends
-another: one Ping for each round trip, for ever, at each end that is set up so. straumr-http has the same
-setting as `Option<NonZeroDuration>`, a type that `straumr-time` made "for what is done again at that
-interval". Move: take that type here. Enforced by: the type.
-
-## BUG-047 - An empty `Host` list means everybody, an empty origin list means nobody
-
-*From `ws`; paths relative to `crates/straumr-ws/`.*
-
-`AcceptPolicy::with_hosts(&[])` is accepted and `host_allowed` reads an empty list as "any".
-`OriginPolicy::allow(&[])` is accepted and refuses every request with an `Origin`. Both are filled from
-configuration in real programs. A list that comes out empty by mistake therefore turns the DNS rebinding
-defence off without a word, while the other one fails closed.
-
-Move: hold the rule as an enum (`Any`, `Only(list)`), let `with_hosts` refuse an empty list with
-`ConfigError::InvalidHost`, and give "any" a loud name as `OriginPolicy::any_origin` has. Enforced by: the
-type and one test for each list.
-
 ## BUG-048 - `require_protocol` without protocols refuses every client
 
 *From `ws`; paths relative to `crates/straumr-ws/`.*
@@ -959,17 +755,6 @@ type and one test for each list.
 is "none of the server's subprotocols was offered" and blames the client. This is a contradiction in the
 settings that can be seen before the first client. Move: one call that takes the list and whether it is
 required (`with_required_protocols(&[..])`), refusing an empty one. Enforced by: the signature.
-
-## BUG-049 - "invalid or unoffered subprotocol" at three sites, wrong at two
-
-*From `ws`; paths relative to `crates/straumr-ws/`.*
-
-`RequestRefusal::InvalidProtocol`, `ResponseRejected::InvalidProtocol` and `ConfigError::InvalidProtocol` in
-`src/error.rs` share one sentence. It is right for the response. On the server the event is an offer that is
-malformed, repeated or longer than 64, so "unoffered" cannot be true. In the configuration it is a name that is no
-token or stands twice. Whoever reads the log of a server gets the client's sentence. Enforced by: a test that
-no two enums share a sentence unless it is listed. `the HTTP head exceeds the opening byte budget` and
-`missing Upgrade: websocket` are shared too, and right.
 
 ## BUG-050 - The random source fails, and the caller is told that it forgot a nonce
 
@@ -1064,20 +849,6 @@ absolute program paths, and a textlint against `"/usr/` and `"/bin/` in
 `crates/*/src/**` outside it. A unit test under `cfg(windows)` that the default is absolute
 (`Path::is_absolute` is false for `\usr\bin\ssh`).
 
-## BUG-056 - `validate` can pick an `ssh.exe` from the working directory that starting it by name would not
-
-*From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-`resolve_program` walks `std::env::split_paths(PATH)` and turns each entry into an absolute
-path. An empty entry becomes the working directory. On Unix that is what `execvp` does
-too. On Windows the standard library leaves empty entries out (`search_paths` filters
-them), and a `PATH` with a trailing or doubled `;` is common there. So `connect` ignores
-`.\ssh.exe` and `validate` followed by `connect_validated`, the more careful way, takes it.
-
-Move: skip empty entries on Windows, or everywhere. Better see EDGE-040.
-Enforce: a test row with a leading, a doubled and a trailing separator. It needs `PATH` as an
-argument (EDGE-053), since no test can set it for a whole process.
-
 ## BUG-057 - The user names that `ssh` refuses are copied, and the copy is out of date
 
 *From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
@@ -1123,23 +894,20 @@ Enforce: by the type of the queue. `Session::close_abandoned` would then be call
 transient handles only. A test beside `a_dropped_file_is_closed_before_the_next_operation`,
 whose file is opened for reading.
 
-## BUG-059 - What a server without `fstat` answers is known at one of three sites
+## BUG-059 - A download from a server without `fstat` fails when all of it has arrived
 
-*From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
+*Read from the code, not run; paths relative to `crates/straumr-sftp/src/`.*
 
-`fstat_if_possible` in `client.rs` says "Servers without this request answer with either
-code" and takes `Failure` like `OpUnsupported`. `cut_back` in `transfer/upload.rs` takes
-only `OpUnsupported` for `Error::Unsupported(OpenFileSize)`, and turns `Failure` into a
-plain `Error::Status`. `compare` in `transfer/download.rs` takes neither. So with the very
-server the comment is about, a fresh upload works, and resuming it fails with "fstat
-/a: SFTP status 4" instead of the typed capability a caller can act on. `compare` would do the
-same to a download, but only from a server that has once stated a size. `only_a_missing_fstat_is_forgiven` in
-`tests/hostile.rs` tests both codes for a fresh upload only.
+`compare` in `transfer/download.rs` asks for the attributes once more at the end, and passes every failure on.
+A server that has no `fstat` at all has never stated a size or a time, so there is nothing to compare with,
+and a fresh download without `allow_changes` fails all the same once its data is there.
 
-Move: one `fstat` in the client that returns `Option<Attrs>`, with `None` for "cannot
-tell", and each caller decides about `None`.
-Enforce: `calls::fstat` named in one function of the client. A textlint could hold it, a
-second test row for a resume holds the behaviour.
+A server that did answer once and fails later is another case: there the change cannot be ruled out, and the
+error with its checkpoint is right. `a_download_that_cannot_be_checked_keeps_its_checkpoint` in
+`tests/changes.rs` pins that. Taking the failure as "cannot tell" for both breaks it.
+
+Move: forgive the failed `fstat` only if neither a size nor a time was ever learned.
+Enforce: a test row for a fresh download, beside the one for uploads in `tests/hostile.rs`.
 
 ## BUG-060 - A local path that is no regular file: checked for a key, not for an upload
 
@@ -1244,3 +1012,14 @@ say in the param's help what the number needs. Enforceable: no.
 Two checks of that peer (`debug_assert_eq!` on the response plan in `serve` and `answer_h2`), and
 the one on the shape of a report key in `Report::put`, are never compiled in: every bench
 builds with `profile = "release"`. Make them real checks.
+
+## BUG-066 - Out of memory in the zstd decoder is reported as a bug of the client
+
+*Met while reviewing the decoder's error mapping; paths relative to `crates/straumr-http/src/`.*
+
+`zstd_error` in `decode.rs` maps the errors of `mzstd` one by one. Its `AllocationFailed` falls into the
+wildcard arm and becomes an internal invariant error, "a bug here". The system had no memory to give, which is
+neither a bug nor a corrupt body. The comment on that arm does not mention the case.
+
+Fix: a reason of its own, or the local kind that the crate uses for a system that has run out. Enforceable: by
+naming the variants of `mzstd` in the match, as far as its error type allows.

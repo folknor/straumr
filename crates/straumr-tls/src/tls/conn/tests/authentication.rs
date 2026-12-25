@@ -99,7 +99,7 @@ fn rejects_expired_certificate() {
 }
 
 /// Server staples a CRL that does NOT revoke the leaf → handshake
-/// completes (the CRL is consulted but is_revoked returns false).
+/// completes (the CRL is consulted but contains_serial returns false).
 #[test]
 fn stapled_crl_no_revocation() {
     use crate::x509::{CrlBuilder, DistinguishedName};

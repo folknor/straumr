@@ -788,7 +788,8 @@ impl UploadState {
     }
 }
 
-pub(crate) const BLOCK: usize = 16384;
+/// Bytes per block for web upload progress and response write deadlines.
+pub const BLOCK: usize = 16 * 1024;
 
 /// The parser and the upload timer advance together. Continue is asked for
 /// only once input is needed: content that came with the head answers the

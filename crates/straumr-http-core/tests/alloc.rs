@@ -528,7 +528,7 @@ fn test_write_head_into_reused_vec_allocates_nothing() {
     let fields: [(&str, &[u8]); 5] = [
         ("content-type", b"application/json"),
         ("cache-control", b"no-store"),
-        ("server", b"http-net"),
+        ("server", b"straumr"),
         ("x-request-id", b"0123456789abcdef"),
         ("vary", b"accept-encoding"),
     ];

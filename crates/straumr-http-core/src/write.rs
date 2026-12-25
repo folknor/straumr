@@ -216,7 +216,7 @@ pub enum BodyPlan {
 /// ```
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ResponseHeadRef<'a> {
-    /// The status code (`100..=599`; among the 1xx codes only `101`).
+    /// The response status.
     pub status: crate::FinalStatus,
     /// The fields, in order, as `(name, value)`.
     pub fields: &'a [(&'a str, &'a [u8])],

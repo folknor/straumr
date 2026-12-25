@@ -87,24 +87,6 @@ Enforce: `const _: () = assert!(HELPER_READERS > LOOKUP_CAPACITY)` and so on bes
 the constants, as straumr-tls does in its `limits.rs`. That turns the prose into a
 check and decides which of the numbers is wrong.
 
-## EDGE-004 - 407, header names and schemes are spelled at the site in the proxy crate
-
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
-
-`straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED` is used in
-`handshake/connect.rs` and `auth/attempt.rs`; the literal 407 in `forward.rs` (six
-times), `http.rs` and `auth/verdict.rs`. `"proxy-authenticate"` twice in
-`connect.rs`; `"Proxy-Authorization"` once in production. `"basic"` and `"digest"` in
-`challenge.rs` and `digest.rs` beside `LoginScheme::name` for the other two.
-`"http"`/`"https"` as text in `http.rs` (`transport`) and `Target::native_pac_url`,
-where `WebScheme` exists. `"FindProxyForURL"` twice in `pac/script.rs`: the entry point
-that is called and the text that `load_guessed` searches for, which have to be equal.
-`wpad.dat` in `pac/wpad.rs` and `system/native_pac.rs` (two different rules, so a
-common constant would only be the file name).
-
-Enforce: a `[[textlint]]` for `\b407\b` with `region = "code"`, `test_code = "skip"`
-over this crate, as `tls-codepoint-owner` does for TLS.
-
 ## EDGE-005 - Whether there is a PAC engine is written three times (kept in step)
 
 *From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
@@ -670,36 +652,6 @@ Move: `command` resolves the program as `validate` does. Then `connect` is `vali
 start, there is one rule, and a typo is the same error by both ways.
 Enforce: `SshCommand.program` as a newtype `ResolvedProgram(PathBuf)` that only
 `resolve_program` makes.
-
-## EDGE-041 - The default chunk is also the guess about a silent server
-
-*From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-`DEFAULT_CHUNK` (32 KiB, `types.rs`) is the default of `SessionOptions::chunk_size` and, in
-`read_chunk` and `write_chunk`, the limit assumed of a server that does not state one. The
-first is a tunable. The second is a fact about the protocol, which obliges servers to take
-packets of 34000 bytes. Whoever raises the default for speed also sends more than old
-servers must accept, on the servers that cannot say so.
-
-Move: `UNSTATED_LIMIT` beside the packet sizes in `proto`, with the reason.
-Enforce: `const _: () = assert!(UNSTATED_LIMIT + OVERHEAD <= 34_000)`.
-
-## EDGE-042 - Sizes and flags of the protocol written as bare numbers
-
-*From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-- The four bytes of the length prefix have a name, `PREFIX`, private to `proto/codec.rs`.
-  They are also `4` in `Request::encode` (twice), in `OUTPUT_COMPACT_AT` and in
-  `Session::queue`. `MAX_HANDLE + 13` beside that is a CLOSE frame, worked out by hand.
-- The open flags in `model/mod.rs`: `TRUNCATE` and `EXCLUSIVE` have names. `0x01` and
-  `0x02` are in the constructors, `0x04` is in `appends` and `append`, `0x08` in `changes`
-  and `create`. The attribute flags are all in `proto/kinds.rs`.
-- `PROTOCOL_VERSION` is 3. `Violation::Version` prints "not 3".
-- Port 22 is in `SshConfig::command`, and three rustdocs.
-
-Move: all of them to `proto/kinds.rs`, and a `const fn frame_len(body)`.
-Enforce: the compiler for the names. `tests/wire.rs` spells the numbers out on purpose and
-is the independent check that must stay.
 
 ## EDGE-043 - The SFTP defaults are in three places, and one of them is incomplete
 

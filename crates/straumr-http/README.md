@@ -105,6 +105,7 @@ on invalid settings.
   pool, DNS, and HTTP/2 limits.
 - **Compression**: Automatic decoding (`Config::decode`, default `true`) handles
   complete responses with a single supported coding (`gzip`, `br`, `zstd`).
+  The zstd decoder accepts windows up to 16 MiB and has no external dictionary.
   `HEAD`, `205`, partial responses, range requests, and stacked or unknown
   codings are passed through unchanged.
 - **Redirects and schemes**: Redirects default to `Redirect::Manual`.

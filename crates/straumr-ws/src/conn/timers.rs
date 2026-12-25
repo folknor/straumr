@@ -229,7 +229,7 @@ impl Connection {
     /// use straumr_ws::{Connection, Keepalive, Millis, Tick, WsError};
     ///
     /// let keepalive = Keepalive::new()
-    ///     .with_ping_interval(Duration::from_secs(30))
+    ///     .with_ping_interval(straumr_ws::NonZeroDuration::new(Duration::from_secs(30)).unwrap())
     ///     .with_idle_timeout(Duration::from_secs(75));
     /// let mut conn = Connection::server().with_keepalive(keepalive);
     /// assert_eq!(conn.on_time(Millis(0))?, Tick::Nothing);

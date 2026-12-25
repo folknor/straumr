@@ -25,7 +25,7 @@ use straumr_tls::{
     TlsStream,
     tls::{ClientConfig, ClientPolicy, Connection, RootCertStore},
 };
-use straumr_ws::{ClientHandshake, Keepalive, WsError, blocking};
+use straumr_ws::{ClientHandshake, Keepalive, NonZeroDuration, WsError, blocking};
 
 const LIMIT: Duration = Duration::from_secs(20);
 const TIMEOUT: Duration = Duration::from_millis(100);
@@ -185,7 +185,7 @@ fn the_keepalive_of_a_websocket_ticks_over_tls() {
     let error = under_signals(move || {
         tls.get_mut().set_read_timeout(Some(TIMEOUT / 2));
         let keepalive = Keepalive::new()
-            .with_ping_interval(TIMEOUT)
+            .with_ping_interval(NonZeroDuration::new(TIMEOUT).unwrap())
             .with_idle_timeout(TIMEOUT * 15);
         let connection = ClientHandshake::try_new().unwrap().connection().unwrap();
         let mut ws =
