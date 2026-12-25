@@ -83,19 +83,43 @@ pub(crate) mod pac {
     }
 }
 
-/// Time limits and cache lifetimes for the portable PAC engine. Any of them
-/// can be `Duration::MAX`: that limit is then off, and what would have expired
-/// is kept. A script in `quarantine` is then not asked again while it is cached.
+/// What holds within one script on the portable PAC engine, for a
+/// [`PacScript`](crate::PacScript) as for those of a resolver. Any of them can be
+/// `Duration::MAX`: that limit is then off, and what would have expired is kept.
+#[cfg(feature = "pac")]
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct PacScriptTuning {
+    /// For each name that the script looks up.
+    pub dns_timeout: Duration,
+    /// How long the script is given the same answer for a name.
+    pub dns_ttl: Duration,
+    /// How long a script that did not answer in time is not asked again.
+    pub quarantine: Duration,
+}
+
+#[cfg(feature = "pac")]
+impl Default for PacScriptTuning {
+    fn default() -> Self {
+        Self {
+            dns_timeout: Duration::from_secs(2),
+            dns_ttl: Duration::from_secs(30),
+            quarantine: Duration::from_secs(30),
+        }
+    }
+}
+
+/// For the scripts that a resolver loads and keeps on the portable PAC engine. A
+/// lifetime of `Duration::MAX` keeps what it is for. A script in quarantine without
+/// an end is then not asked again while it is kept.
 #[cfg(feature = "pac")]
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct PacTuning {
-    pub dns_timeout: Duration,
-    pub dns_ttl: Duration,
-    pub quarantine: Duration,
-    /// Resolver cache only. A standalone script is held by its caller.
+    pub script: PacScriptTuning,
+    /// How long a script is kept.
     pub script_ttl: Duration,
-    /// Resolver cache only. Standalone load failures return to the caller.
+    /// How long a failure to load one is kept.
     pub failure_ttl: Duration,
 }
 
@@ -103,9 +127,7 @@ pub struct PacTuning {
 impl Default for PacTuning {
     fn default() -> Self {
         Self {
-            dns_timeout: Duration::from_secs(2),
-            dns_ttl: Duration::from_secs(30),
-            quarantine: Duration::from_secs(30),
+            script: PacScriptTuning::default(),
             script_ttl: Duration::from_secs(300),
             failure_ttl: Duration::from_secs(30),
         }

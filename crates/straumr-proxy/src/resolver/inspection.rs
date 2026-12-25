@@ -30,6 +30,7 @@ impl fmt::Debug for Options {
             .field("settings_failure_ttl", &self.failure_ttl())
             .field("pac_failure", &self.failure.unwrap_or_default())
             .field("pac_auto_logon", &self.auto_logon.unwrap_or_default())
+            .field("helper_environment", &self.helpers.is_pinned())
             .field("logins", &self.logins.len())
             .field("shadowed_logins", &self.logins.duplicates);
         #[cfg(feature = "pac")]
@@ -227,7 +228,12 @@ impl Resolver {
         let remote = live || named || detect;
         let portable = PORTABLE && (live || text || !cfg!(windows) && remote);
         let lookup = live || portable || NATIVE && remote || cfg!(target_os = "macos") && text;
+        // The desktop is read through them, and a lease for a search of our own.
+        let desktop = o.requested_source.unwrap_or(SourceKind::Desktop) == SourceKind::Desktop;
+        let helpers = cfg!(all(unix, not(target_os = "macos")))
+            && (live && desktop || PORTABLE && (live || detect));
         for (set, used, name) in [
+            (o.helpers.is_pinned(), helpers, "helper_environment"),
             (o.refresh.is_some(), live, "refresh"),
             (o.failure_ttl.is_some(), live, "settings_failure_ttl"),
             (
@@ -253,7 +259,7 @@ impl Resolver {
         if let Some(tuning) = &o.pac_tuning {
             if !portable {
                 issues.push(Ignored("pac_tuning"));
-            } else if tuning.dns_timeout.is_zero() {
+            } else if tuning.script.dns_timeout.is_zero() {
                 issues.push(ZeroTimeout("dns_timeout"));
             }
         }

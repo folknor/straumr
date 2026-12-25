@@ -1,6 +1,6 @@
 //! The programs that Unix systems keep their settings behind.
 use crate::{
-    Error, Result, SettingsHelper, SettingsProgramFailure as Failure,
+    SettingsHelper, SettingsProgramFailure as Failure,
     aside::{
         Unanswered, aside,
         bounded::{Unread, read_output, read_within},
@@ -15,6 +15,7 @@ use std::{
     thread,
 };
 
+use super::HelperEnvironment;
 use straumr_http::Cutoff;
 use straumr_tls::Zeroizing;
 
@@ -26,8 +27,6 @@ impl SettingsHelper {
         match self {
             Self::Gsettings => "gsettings",
             Self::Nmcli => "nmcli",
-            #[cfg(test)]
-            Self::Test(program) => program,
         }
     }
 }
@@ -52,22 +51,32 @@ impl Drop for Running {
 }
 
 pub(super) type Ended = (Zeroizing<Vec<u8>>, ExitStatus);
-pub(super) type Output = std::result::Result<Option<Ended>, Failure>;
+pub(super) type Output = Result<Option<Ended>, Failure>;
 
 #[cfg(any(feature = "pac", not(target_os = "macos")))]
-pub(crate) fn execute(program: SettingsHelper, args: &[&str], end: &Cutoff) -> Output {
-    command(program.command(), args, end)
+pub(crate) fn execute(
+    environment: &HelperEnvironment,
+    program: SettingsHelper,
+    args: &[&str],
+    end: &Cutoff,
+) -> Output {
+    command(environment, program.command(), args, end)
 }
 
 /// It is started on a thread that may be left behind as well: the search for it
 /// goes through every directory of `PATH`, and one can be on a file server that
 /// is gone. The same thread kills it, so it can still be there when this returns,
 /// and one that is held up is not killed before it has started.
-fn command(name: &str, args: &[&str], end: &Cutoff) -> Output {
+///
+/// A pinned environment has the `PATH` for that search, which then goes by nothing
+/// else. With that of this process it is the system's, also if there is no `PATH`.
+fn command(environment: &HelperEnvironment, name: &str, args: &[&str], end: &Cutoff) -> Output {
     if end.expired() {
         return Err(Failure::Deadline);
     }
     let mut command = Command::new(name);
+    environment.apply(&mut command);
+    // After the environment, whoever gave it.
     command
         .args(args)
         // In the plain C locale GLib prints a `?` for every letter outside
@@ -92,23 +101,21 @@ fn command(name: &str, args: &[&str], end: &Cutoff) -> Output {
 /// Each query defines which unsuccessful exits mean absence. Check
 /// this before decoding any partial output of an unsuccessful program.
 pub(crate) fn classify(
-    program: SettingsHelper,
     done: Output,
     nothing: impl FnOnce(i32) -> bool,
-) -> Result<Option<Zeroizing<String>>> {
-    let fail = |cause| Error::SettingsProgram { program, cause };
-    let Some((out, status)) = done.map_err(fail)? else {
+) -> Result<Option<Zeroizing<String>>, Failure> {
+    let Some((out, status)) = done? else {
         straumr_diagnostics::report!(straumr_diagnostics::Event::ProxySettingsHelperMissing);
         return Ok(None);
     };
     match status.code() {
         Some(0) => {}
         Some(code) if nothing(code) => return Ok(None),
-        code => return Err(fail(Failure::Exit(code))),
+        code => return Err(Failure::Exit(code)),
     }
     std::str::from_utf8(&out)
         .map(|text| Some(Zeroizing::new(text.to_owned())))
-        .map_err(|_| fail(Failure::InvalidUtf8))
+        .map_err(|_| Failure::InvalidUtf8)
 }
 
 fn unanswered(why: Unanswered, gone: Failure) -> Failure {
@@ -199,10 +206,7 @@ mod tests {
                 });
                 assert!(matches!(
                     run_at("sh", &["-c", &script, "sh", shown], &end),
-                    Err(Error::SettingsProgram {
-                        cause: Failure::Deadline,
-                        ..
-                    })
+                    Err(Failure::Deadline)
                 ));
                 started.join().unwrap()
             });
@@ -259,24 +263,77 @@ mod tests {
         let script = "head -c 1048577 /dev/zero; exec sleep 20";
         assert!(matches!(
             run("sh", &["-c", script], Duration::from_secs(10)),
-            Err(Error::SettingsProgram {
-                cause: Failure::OutputLimit,
-                ..
-            })
+            Err(Failure::OutputLimit)
         ));
     }
 
-    fn run_at(name: &str, args: &[&str], end: &Cutoff) -> Result<Option<Zeroizing<String>>> {
-        classify(SettingsHelper::Gsettings, command(name, args, end), |_| {
-            true
-        })
+    type Ran = Result<Option<Zeroizing<String>>, Failure>;
+
+    fn run_at(name: &str, args: &[&str], end: &Cutoff) -> Ran {
+        let environment = HelperEnvironment::default();
+        classify(command(&environment, name, args, end), |_| true)
     }
 
-    fn run(
-        program: &'static str,
-        args: &[&str],
-        time: Duration,
-    ) -> Result<Option<Zeroizing<String>>> {
+    /// Nothing of this process reaches a helper then, the program is found by the
+    /// `PATH` that was given, and the locale is set all the same.
+    // Where no helper runs, what was given is not looked at.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_pinned_environment_is_all_that_a_helper_gets() {
+        let scratch = straumr_test_support::Scratch::new("helper-path");
+        // One name in two directories, and a third without it.
+        for (dir, says) in [("one", "first"), ("two", "second"), ("none", "")] {
+            let dir = scratch.path().join(dir);
+            std::fs::create_dir(&dir).unwrap();
+            if says.is_empty() {
+                continue;
+            }
+            let program = dir.join("straumr-helper");
+            let script = format!(
+                "#!/bin/sh\necho {says} \"$MARK\" \"$HOME\" \"$LC_ALL\" \"$LANGUAGE\" \"$PATH\"\n"
+            );
+            std::fs::write(&program, script).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(&program, mode).unwrap();
+        }
+        let at = |dir: &str| scratch.path().join(dir).to_str().unwrap().to_owned();
+        let end = Cutoff::after(Arc::new(SystemClock), Duration::from_secs(10));
+        let ask = |path: &str| {
+            let environment = HelperEnvironment::pinned(
+                [
+                    ("MARK", "mark"),
+                    ("LC_ALL", "C"),
+                    ("LANGUAGE", "de"),
+                    ("PATH", path),
+                ]
+                .map(|(name, value)| (name.into(), value.into()))
+                .into(),
+            )
+            .unwrap();
+            classify(command(&environment, "straumr-helper", &[], &end), |_| {
+                false
+            })
+            .unwrap()
+            .map(|said| said.trim_end().to_owned())
+        };
+        for (path, expected) in [
+            (format!("{}:{}", at("one"), at("two")), Some("first")),
+            (format!("{}:.:{}", at("none"), at("two")), Some("second")),
+            (at("none"), None),
+        ] {
+            let seen = path.replace(":.:", ":");
+            // `HOME` is not there, so nothing stands for it.
+            let expected = expected.map(|says| format!("{says} mark  C.UTF-8  {seen}"));
+            assert_eq!(ask(&path), expected);
+        }
+        // A program that this process would find.
+        let none = HelperEnvironment::pinned(vec![("PATH".into(), at("none").into())]).unwrap();
+        let shell = command(&none, "sh", &["-c", ":"], &end);
+        assert!(matches!(shell, Ok(None)));
+    }
+
+    fn run(program: &'static str, args: &[&str], time: Duration) -> Ran {
         run_at(program, args, &Cutoff::after(Arc::new(SystemClock), time))
     }
     #[test]
@@ -301,34 +358,18 @@ mod tests {
         assert!(run("straumr-no-such-program", &[], long).unwrap().is_none());
         for (script, code) in [("exit 3", Some(3)), ("kill -9 $$", None)] {
             let end = Cutoff::after(Arc::new(SystemClock), long);
-            let result = classify(
-                SettingsHelper::Nmcli,
-                command("sh", &["-c", script], &end),
-                |code| code == 1,
-            );
-            assert!(matches!(
-                result,
-                Err(Error::SettingsProgram { cause: Failure::Exit(c), .. }) if c == code
-            ));
+            let environment = HelperEnvironment::default();
+            let done = command(&environment, "sh", &["-c", script], &end);
+            let result = classify(done, |code| code == 1);
+            assert!(matches!(result, Err(Failure::Exit(c)) if c == code));
         }
         assert!(run("sh", &["-c", "kill -9 $$"], long).is_err());
         assert!(matches!(
             run("sh", &["-c", "printf '\\377'"], long),
-            Err(Error::SettingsProgram {
-                cause: Failure::InvalidUtf8,
-                ..
-            })
+            Err(Failure::InvalidUtf8)
         ));
         let start = crate::tuning::monotonic_now();
-        let is_deadline = |result| {
-            matches!(
-                result,
-                Err(Error::SettingsProgram {
-                    cause: Failure::Deadline,
-                    ..
-                })
-            )
-        };
+        let is_deadline = |result| matches!(result, Err(Failure::Deadline));
         assert!(is_deadline(run(
             "sleep",
             &["20"],

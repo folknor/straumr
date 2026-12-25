@@ -1,7 +1,7 @@
 use super::super::*;
 use super::fetch::search;
 use super::*;
-use crate::pac::wpad::Candidate;
+use crate::{FileFailure, PacFetchFailure as Fetch, pac::wpad::Candidate};
 use futures_lite::future::{block_on, poll_once};
 use std::thread;
 
@@ -15,7 +15,7 @@ fn script_dates_use_the_same_sources_on_load_calls_and_restart() {
     let now = Arc::new(Mutex::new(1_640_973_599_000_i64));
     let wall = Arc::clone(&now);
     let clock: Arc<dyn straumr_http::Clock> = Arc::new(straumr_http::SystemClock);
-    let mut script = PacScript::with_date_sources(
+    let script = PacScript::with_date_sources(
         "var loaded = Date.now();
          function FindProxyForURL() {
            return [loaded, new Date().getTime(), timeRange(9,17,'GMT'),
@@ -26,7 +26,7 @@ fn script_dates_use_the_same_sources_on_load_calls_and_restart() {
          }",
         LONG,
         Arc::clone(&clock),
-        crate::PacTuning::default(),
+        crate::PacScriptTuning::default(),
         move || *wall.lock().unwrap(),
         |seconds| {
             if seconds < 1_640_973_600 {
@@ -47,22 +47,11 @@ fn script_dates_use_the_same_sources_on_load_calls_and_restart() {
         script.find_proxy(&target).unwrap(),
         "1640973599000 1640973600000 false false true true true true true true -420 -420"
     );
-    script
-        .worker
-        .replace(Worker::Stuck(Cutoff::after(clock, Duration::ZERO)));
+    block_on(script.worker.enter()).state = State::Stuck(Cutoff::after(clock, Duration::ZERO));
     assert_eq!(
         script.find_proxy(&target).unwrap(),
         "1640973600000 1640973600000 false false true true true true true true -420 -420"
     );
-}
-
-#[test]
-fn worker_access_never_waits_for_a_second_lock() {
-    let slot = slot::Slot::new(Worker::Running(mpsc::channel().0));
-    let guard = slot.enter().unwrap();
-    assert!(slot.enter().is_none());
-    drop(guard);
-    assert!(slot.enter().is_some());
 }
 
 #[test]
@@ -109,6 +98,7 @@ fn discovery_clock_is_called_outside_the_script_cache_lock() {
     let cache = Arc::new(Cache::new(
         Arc::<Checking>::clone(&clock),
         crate::PacTuning::default(),
+        HelperEnvironment::default(),
     ));
     clock.0.set(Arc::downgrade(&cache)).unwrap();
     let _entry = cache.entry(&Source::Detect).unwrap();
@@ -116,10 +106,7 @@ fn discovery_clock_is_called_outside_the_script_cache_lock() {
 
 #[test]
 fn script_cache_distinguishes_sources_and_bounds_entries() {
-    let cache = Cache::new(
-        Arc::new(straumr_http::SystemClock),
-        crate::PacTuning::default(),
-    );
+    let cache = cache(Arc::new(straumr_http::SystemClock));
     let target = Target::parse("https://example.test/").unwrap();
     let timeout = LONG;
     let ask = |source: &Source| {
@@ -130,20 +117,16 @@ fn script_cache_distinguishes_sources_and_bounds_entries() {
         let location = Source::Location(format!("invalid URL {i}"));
         assert!(matches!(
             ask(&location),
-            Err(Error::PacLookup {
-                cause: crate::PacFailureCause::Fetch(crate::PacFetchFailure::Location),
-                ..
-            })
+            Err(Error::PacLookup { cause, .. })
+                if matches!(*cause, Cause::Fetch(Fetch::Location))
         ));
     }
     assert_eq!(cache.entries.lock().unwrap().len(), limits::CACHED_SCRIPTS);
     let text = Source::Text(format!("invalid URL {}", 2 * limits::CACHED_SCRIPTS - 1));
     assert!(matches!(
         ask(&text),
-        Err(Error::PacLookup {
-            cause: crate::PacFailureCause::Evaluate(crate::ScriptFailure::DoesNotLoad),
-            ..
-        })
+        Err(Error::PacLookup { cause, .. })
+            if matches!(*cause, Cause::Evaluate(ScriptFailure::DoesNotLoad))
     ));
 }
 
@@ -152,7 +135,7 @@ fn script_cache_distinguishes_sources_and_bounds_entries() {
 #[test]
 fn abandoned_loads_do_not_fill_the_cache() {
     let clock: Arc<dyn straumr_http::Clock> = Arc::new(straumr_http::SystemClock);
-    let cache = Cache::new(Arc::clone(&clock), crate::PacTuning::default());
+    let cache = cache(Arc::clone(&clock));
     let target = Target::parse("https://example.test/").unwrap();
     let none = Runner::Pool(Arc::new(async_lock::Semaphore::new(0)));
     let time = || Allowance::new(Arc::clone(&clock), Duration::from_secs(5));
@@ -179,13 +162,13 @@ fn abandoned_loads_do_not_fill_the_cache() {
 #[test]
 fn an_abandoned_caller_leaves_the_queue() {
     let text = "var n = 0; function FindProxyForURL(u, h) { return '' + ++n; }";
-    let script = Arc::new(PacScript::new(text, Duration::from_secs(5)).unwrap());
+    let script = PacScript::new(text, Duration::from_secs(5)).unwrap();
     let clock: Arc<dyn straumr_http::Clock> = Arc::new(straumr_http::SystemClock);
     let time = || Allowance::new(Arc::clone(&clock), Duration::from_secs(5));
     let target = Target::parse("https://example.test/").unwrap();
     let pool = Runner::pool();
     block_on(async {
-        let turn = Runner::Caller.claim_turn(&script.turn).await;
+        let turn = Runner::Caller.claim_turn(&script.worker).await;
         for _ in 0..3 {
             let mut time = time();
             assert!(
@@ -219,7 +202,7 @@ fn an_abandoned_caller_leaves_the_queue_behind_a_synchronous_one() {
     }
     let text = "var n = 0; function FindProxyForURL(u, h) { return '' + ++n; }";
     let limit = Duration::from_secs(5);
-    let script = Arc::new(PacScript::new(text, limit).unwrap());
+    let script = PacScript::new(text, limit).unwrap();
     let clock: Arc<dyn straumr_http::Clock> = Arc::new(straumr_http::SystemClock);
     let time = || Allowance::new(Arc::clone(&clock), limit);
     let target = Target::parse("https://example.test/").unwrap();
@@ -335,7 +318,7 @@ fn file_size_is_checked_before_latin1_decoding() {
     let mut bytes = b"function FindProxyForURL(u, h) { return 'DIRECT'; } //".to_vec();
     bytes.resize(limits::SCRIPT_BYTES, 0xe9);
     std::fs::write(&path, &bytes).unwrap();
-    let Loaded::Script(script) = load_source(
+    let Loaded::Script(script) = load_from(
         &source,
         &Cutoff::after(Arc::clone(&runtime.clock), timeout),
         &runtime,
@@ -346,16 +329,28 @@ fn file_size_is_checked_before_latin1_decoding() {
 
     bytes.push(0xe9);
     std::fs::write(&path, &bytes).unwrap();
+    let loaded = load_from(
+        &source,
+        &Cutoff::after(Arc::clone(&runtime.clock), timeout),
+        &runtime,
+    );
+    assert_eq!(verdict(&loaded), "Fetch(File(TooLong))");
+    // What the system says of a file is there, and the path is not.
+    std::fs::remove_file(&path).unwrap();
+    let loaded = load_from(
+        &source,
+        &Cutoff::after(Arc::clone(&runtime.clock), timeout),
+        &runtime,
+    );
+    let Loaded::Failed(why) = loaded else {
+        panic!("a script without a file");
+    };
     assert!(matches!(
-        load_source(
-            &source,
-            &Cutoff::after(Arc::clone(&runtime.clock), timeout),
-            &runtime
-        ),
-        Loaded::Failed(crate::PacFailureCause::Fetch(
-            crate::PacFetchFailure::TooLong
-        ))
+        &*why,
+        Cause::Fetch(Fetch::File(FileFailure::Open(error)))
+            if error.kind() == std::io::ErrorKind::NotFound
     ));
+    assert!(!format!("{why:?} {why}").contains("proxy.pac"));
 }
 
 /// Nothing interrupts the opening of a pipe that nobody writes to.
@@ -381,8 +376,8 @@ fn a_file_that_cannot_be_read_in_time_is_left_behind() {
         drop(both.unwrap());
     });
     let (budget, runtime) = within(Duration::from_millis(50));
-    let loaded = load_source(&source, &budget, &runtime);
-    assert_eq!(verdict(&loaded), "Fetch(Deadline)");
+    let loaded = load_from(&source, &budget, &runtime);
+    assert_eq!(verdict(&loaded), "Fetch(File(Deadline))");
     drop(done);
     writer.join().unwrap();
 }
@@ -441,26 +436,25 @@ fn a_fetch_held_up_past_its_end_is_out_of_time() {
         let runtime = Runtime {
             dates: None,
             clock,
-            tuning: crate::PacTuning::default(),
+            tuning: crate::PacScriptTuning::default(),
         };
         let budget = Cutoff::after(Arc::clone(&runtime.clock), Duration::from_secs(5));
-        load_source(
+        load_from(
             &Source::Location(format!("http://{address}/{path}")),
             &budget,
             &runtime,
         )
     };
     assert!(matches!(load("proxy.pac", usize::MAX), Loaded::Script(_)));
-    assert!(matches!(load("closes", usize::MAX), Loaded::Unreachable));
+    assert!(matches!(load("closes", usize::MAX), Loaded::Unreachable(_)));
     for path in ["proxy.pac", "closes"] {
         for at in 1..=8 {
-            assert!(
-                matches!(
-                    load(path, at),
-                    Loaded::Failed(crate::PacFailureCause::Fetch(_))
-                ),
-                "{path} held at {at}"
-            );
+            // Never as something that is remembered beyond a lookup in a hurry.
+            let Loaded::Failed(why) = load(path, at) else {
+                panic!("{path} held at {at}");
+            };
+            assert!(matches!(*why, Cause::Fetch(_)), "{path} held at {at}");
+            assert_eq!(why.says(), Says::Time, "{path} held at {at}: {why:?}");
         }
     }
 }
@@ -503,9 +497,50 @@ fn answering_and(
 pub(super) fn verdict(loaded: &Loaded) -> String {
     match loaded {
         Loaded::Script(_) => "script".into(),
-        Loaded::Unreachable => "absent".into(),
-        Loaded::Failed(why) => format!("{why:?}"),
-        Loaded::Hurried(why) => format!("hurried {why:?}"),
+        Loaded::Absent => "absent".into(),
+        Loaded::Unreachable(_) => "unreachable".into(),
+        Loaded::Failed(why) => shown(why),
+        Loaded::Hurried(why) => format!("hurried {}", shown(why)),
+    }
+}
+/// The reason and its number, without what else an error has to say.
+fn shown(why: &Cause) -> String {
+    match why {
+        Cause::Fetch(Fetch::Http(error)) => {
+            let after = if error.redirected() {
+                " after a redirect"
+            } else {
+                ""
+            };
+            format!("Http({:?}){after}", error.kind())
+        }
+        Cause::Fetch(Fetch::Status(status)) => format!("Status({})", status.as_u16()),
+        Cause::Fetch(Fetch::Redirect { status, refusal }) => {
+            format!("Redirect({}, {refusal:?})", status.as_u16())
+        }
+        why => format!("{why:?}"),
+    }
+}
+fn load_from(source: &Source, budget: &Cutoff, runtime: &Runtime) -> Loaded {
+    load_source(source, budget, runtime, &HelperEnvironment::default()).loaded
+}
+fn cache(clock: Arc<dyn straumr_http::Clock>) -> Cache {
+    Cache::new(
+        clock,
+        crate::PacTuning::default(),
+        HelperEnvironment::default(),
+    )
+}
+fn lease(url: String) -> Candidate {
+    Candidate {
+        at: WpadCandidate::Lease { index: 0 },
+        url,
+    }
+}
+fn guess(url: String) -> Candidate {
+    Candidate {
+        at: WpadCandidate::Guess { index: 0 },
+        url,
     }
 }
 fn within(time: Duration) -> (Cutoff, Runtime) {
@@ -519,9 +554,8 @@ const LONG: Duration = Duration::from_secs(20);
 /// that gives something else than a script, lets the search go on.
 #[test]
 fn an_answer_is_judged_by_who_named_the_address() {
-    const REFUSED: &str = "Fetch(Refused)";
-    const FAILED: &str = "Fetch(Failed)";
-    const REDIRECT: &str = "Fetch(Redirect)";
+    const TRUNCATED: &str = "Http(Truncated)";
+    const CODING: &str = "Fetch(ContentCoding)";
     const BROKEN: &str = "Evaluate(DoesNotLoad)";
     const LIMIT: &str = "Evaluate(Limit)";
     const PAC_TYPE: &str = "Content-Type: Application/x-ns-proxy-autoconfig; a=b\r\n";
@@ -560,8 +594,8 @@ fn an_answer_is_judged_by_who_named_the_address() {
         (
             "unknown-coding",
             plain("200 OK", "Content-Encoding: x\r\n", "x"),
-            FAILED,
-            FAILED,
+            CODING,
+            CODING,
         ),
         // Not a script, though the second parses and throws.
         ("page", ok("<html>welcome</html>"), "absent", BROKEN),
@@ -599,18 +633,18 @@ fn an_answer_is_judged_by_who_named_the_address() {
             LIMIT,
             LIMIT,
         ),
-        ("closes", Vec::new(), "absent", "absent"),
+        ("closes", Vec::new(), "unreachable", "unreachable"),
         (
             "half-a-head",
             b"HTTP/1.1 200 OK\r\nContent-Le".to_vec(),
-            FAILED,
-            FAILED,
+            TRUNCATED,
+            TRUNCATED,
         ),
         (
             "half-a-body",
             b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nx".to_vec(),
-            FAILED,
-            FAILED,
+            TRUNCATED,
+            TRUNCATED,
         ),
         (
             "too-long",
@@ -618,33 +652,50 @@ fn an_answer_is_judged_by_who_named_the_address() {
             "Fetch(TooLong)",
             "Fetch(TooLong)",
         ),
-        ("not-http", b"SSH-2.0-x\r\n".to_vec(), FAILED, FAILED),
+        ("not-http", b"SSH-2.0-x\r\n".to_vec(), TRUNCATED, TRUNCATED),
         ("to-script", to("/script"), "script", "script"),
         ("to-page", to("/page"), "absent", BROKEN),
-        ("to-404", to("/404"), "absent", REFUSED),
-        ("to-503", to("/503"), REFUSED, REFUSED),
-        ("to-closes", to("/closes"), REDIRECT, REDIRECT),
+        ("to-404", to("/404"), "absent", "Status(404)"),
+        ("to-503", to("/503"), "Status(503)", "Status(503)"),
+        (
+            "to-closes",
+            to("/closes"),
+            "Http(Truncated) after a redirect",
+            "Http(Truncated) after a redirect",
+        ),
         (
             "to-dead",
             to(&format!("http://{}/", dead.address())),
-            REDIRECT,
-            REDIRECT,
+            "Http(Connect) after a redirect",
+            "Http(Connect) after a redirect",
         ),
-        ("to-itself", to("/to-itself"), REDIRECT, REDIRECT),
-        ("to-nowhere", to("/%zz"), REDIRECT, REDIRECT),
+        (
+            "to-itself",
+            to("/to-itself"),
+            "Redirect(302, TooManyRedirects)",
+            "Redirect(302, TooManyRedirects)",
+        ),
+        (
+            "to-nowhere",
+            to("/%zz"),
+            "Redirect(302, InvalidLocation)",
+            "Redirect(302, InvalidLocation)",
+        ),
     ];
     const STATUSES: [&str; 14] = [
         "404", "410", "421", "204", "206", "302", "400", "401", "403", "407", "408", "429", "500",
         "503",
     ];
+    let refused = STATUSES.map(|status| format!("Status({status})"));
     for (i, status) in STATUSES.into_iter().enumerate() {
-        let guess = if i < 3 { "absent" } else { REFUSED };
+        let refused = refused[i].as_str();
+        let guess = if i < 3 { "absent" } else { refused };
         // A script in the body of a refusal is not taken.
         let reply = match status {
             "204" => b"HTTP/1.1 204 X\r\n\r\n".to_vec(),
             _ => plain(&format!("{status} X"), "", PAC),
         };
-        cases.push((status, reply, guess, REFUSED));
+        cases.push((status, reply, guess, refused));
     }
     let server = answering(
         cases
@@ -652,20 +703,25 @@ fn an_answer_is_judged_by_who_named_the_address() {
             .map(|(path, reply, ..)| (format!("/{path}"), reply.clone()))
             .collect(),
     );
-    for (path, _, guess, lease) in &cases {
+    for (path, _, guessed, leased) in &cases {
         let url = format!("http://{}/{path}", server.address());
-        for (candidate, expected) in [
-            (Candidate::Guess(url.clone()), guess),
-            (Candidate::Lease(url.clone()), lease),
-        ] {
+        for (candidate, expected) in [(guess(url.clone()), guessed), (lease(url.clone()), leased)] {
             let (budget, runtime) = within(LONG);
-            let loaded = search([Ok(candidate)], &budget, &runtime);
-            assert_eq!(verdict(&loaded), *expected, "{path}, {guess} for a guess");
+            let at = candidate.at;
+            let judged = search([Ok(candidate)], &budget, &runtime);
+            // What is not there is passed over, however that is known.
+            let expected = match *expected {
+                "unreachable" => "absent",
+                expected => expected,
+            };
+            assert_eq!(verdict(&judged.loaded), expected, "{path}, {at:?}");
+            let decided = (expected != "absent").then_some(at);
+            assert_eq!(judged.candidate, decided, "{path}");
         }
         // A script that somebody named is judged as a leased one.
         let (budget, runtime) = within(LONG);
-        let loaded = load_source(&Source::Location(url), &budget, &runtime);
-        assert_eq!(verdict(&loaded), *lease, "{path}");
+        let loaded = load_from(&Source::Location(url), &budget, &runtime);
+        assert_eq!(verdict(&loaded), *leased, "{path}");
     }
 }
 
@@ -684,14 +740,16 @@ fn a_failure_in_a_hurry_is_not_kept() {
     }
     let server = answering(vec![("/script".into(), plain("200 OK", "", PAC))]);
     let clock = Arc::new(Manual(Mutex::new(crate::tuning::monotonic_now())));
-    let cache = Cache::new(Arc::<Manual>::clone(&clock), crate::PacTuning::default());
+    let cache = cache(Arc::<Manual>::clone(&clock));
     let target = Target::parse("https://example.test/").unwrap();
     let source = Source::Location(format!("http://{}/script", server.address()));
-    let late = Cause::Fetch(crate::PacFetchFailure::Deadline);
     for (whole, kept) in [(false, false), (true, true)] {
         let entry = cache.entry(&source).unwrap();
         let mut time = Allowance::new(Arc::<Manual>::clone(&clock), LONG);
-        let load = move |_: &Cutoff| Loaded::Failed(late).on(whole);
+        let load = move |_: &Cutoff| Judged {
+            candidate: None,
+            loaded: Loaded::failed(Cause::Fetch(Fetch::Deadline)).on(whole),
+        };
         block_on(entry.join(&Runner::Caller, &mut time, load));
         drop(entry);
         let mut time = Allowance::new(Arc::<Manual>::clone(&clock), LONG);
@@ -700,29 +758,189 @@ fn a_failure_in_a_hurry_is_not_kept() {
         assert_eq!(block_on(ask).is_err(), kept);
         cache.entries.lock().unwrap().clear();
     }
-    for why in [
-        crate::WpadFailure::LeaseDeadline,
-        crate::WpadFailure::DomainDeadline,
+    use crate::{SettingsProgramFailure as Program, WpadFailure};
+    use std::io::{Error as Io, ErrorKind as Kind};
+    let http = |kind| Cause::Fetch(Fetch::Http(straumr_http::Error::new(kind)));
+    let domain = |cause| Cause::Discovery(WpadFailure::Domain { file: None, cause });
+    let lease = |why| Cause::Discovery(WpadFailure::Lease(why));
+    let file = |why| Cause::Fetch(Fetch::File(why));
+    let io = || Io::from(Kind::PermissionDenied);
+    for (why, says) in [
+        (lease(Program::Deadline), Says::Time),
+        (domain(FileFailure::Deadline), Says::Time),
+        (file(FileFailure::Deadline), Says::Time),
+        (http(straumr_http::ErrorKind::TotalTimeout), Says::Time),
+        // A local limit says nothing about the source, even on a full budget.
+        (file(FileFailure::ReaderCapacity), Says::Here),
+        (domain(FileFailure::ReaderCapacity), Says::Here),
+        (lease(Program::ReaderCapacity), Says::Here),
+        (domain(FileFailure::WorkerStart(io())), Says::Here),
+        (lease(Program::WorkerStart(io())), Says::Here),
+        (file(FileFailure::WorkerStart(io())), Says::Here),
+        (file(FileFailure::Stopped), Says::Here),
+        (Cause::Evaluate(ScriptFailure::WorkerCapacity), Says::Here),
+        (Cause::Evaluate(ScriptFailure::WorkerStart), Says::Here),
+        (Cause::Evaluate(ScriptFailure::Limit), Says::Here),
+        // What is no matter of time is kept in any case.
+        (Cause::Evaluate(ScriptFailure::DoesNotLoad), Says::Source),
+        (http(straumr_http::ErrorKind::Truncated), Says::Source),
+        (lease(Program::Spawn(io())), Says::Source),
+        (domain(FileFailure::Open(io())), Says::Source),
     ] {
-        let late = || Loaded::Failed(Cause::Discovery(why));
-        assert!(matches!(late().on(false), Loaded::Hurried(_)));
-        assert!(matches!(late().on(true), Loaded::Failed(_)));
+        assert_eq!(why.says(), says, "{why:?}");
+        let (hurried, whole) = (Loaded::failed(why).on(false), says != Says::Here);
+        assert_eq!(matches!(hurried, Loaded::Failed(_)), says == Says::Source);
+        if let Loaded::Failed(why) | Loaded::Hurried(why) = hurried {
+            assert_eq!(
+                matches!(Loaded::Failed(why).on(true), Loaded::Failed(_)),
+                whole
+            );
+        }
     }
-    // A local limit says nothing about the source, even on a full budget.
-    for why in [
-        Cause::Fetch(crate::PacFetchFailure::ReaderCapacity),
-        Cause::Discovery(crate::WpadFailure::ReaderCapacity),
-        Cause::Discovery(crate::WpadFailure::ReaderStart),
-        Cause::Fetch(crate::PacFetchFailure::ReaderStart),
-        Cause::Evaluate(ScriptFailure::WorkerCapacity),
-        Cause::Evaluate(ScriptFailure::WorkerStart),
-        Cause::Evaluate(ScriptFailure::Limit),
-    ] {
-        assert!(matches!(Loaded::Failed(why).on(true), Loaded::Hurried(_)));
+}
+
+/// A caller that had spent most of its time starts the load, and one with all of its
+/// own joins it. Both are told the same, and the next one asks again. The other way
+/// round it is kept.
+#[test]
+fn a_shared_load_is_judged_by_the_time_of_who_began_it() {
+    let clock = straumr_test_support::HandClock::new();
+    let target = Target::parse("https://example.test/").unwrap();
+    for (first_whole, kept) in [(false, false), (true, true)] {
+        let cache = Arc::new(cache(clock.handle()));
+        let (asked_tx, asked) = mpsc::channel::<()>();
+        let (go, wait) = mpsc::channel::<()>();
+        let advance = Arc::clone(&clock);
+        // It is asked, says nothing, and the time ends.
+        let server = answering_and(Vec::new(), move || {
+            asked_tx.send(()).unwrap();
+            wait.recv().unwrap();
+            advance.advance(LONG);
+        });
+        let source = Source::Location(format!("http://{}/silent", server.address()));
+        let spent = |time: &mut Allowance| {
+            // As the read of the settings does it.
+            let other = Arc::new(Flight::default());
+            let pass = Arc::clone(&clock);
+            let work = move |_: &Cutoff| pass.advance(Duration::from_secs(1));
+            block_on(other.join(&Runner::Caller, time, work));
+        };
+        let ask = |whole: bool| {
+            let (cache, source, target) = (Arc::clone(&cache), source.clone(), target.clone());
+            let mut time = Allowance::new(clock.handle(), LONG);
+            if !whole {
+                spent(&mut time);
+            }
+            thread::spawn(move || {
+                let pool = Runner::pool();
+                let asked = cache.evaluate(&source, &target, &pool, &mut time);
+                block_on(asked).map(|_| ()).unwrap_err()
+            })
+        };
+        let first = ask(first_whole);
+        asked.recv().unwrap();
+        let entry = cache
+            .entries
+            .lock()
+            .unwrap()
+            .values()
+            .next()
+            .map(Arc::clone);
+        let entry = entry.unwrap();
+        let before = Arc::strong_count(&entry);
+        let second = ask(!first_whole);
+        while Arc::strong_count(&entry) == before {
+            thread::yield_now();
+        }
+        go.send(()).unwrap();
+        let causes = [first, second].map(|asked| match asked.join().unwrap() {
+            Error::PacLookup { cause, .. } => cause,
+            other => panic!("{other:?}"),
+        });
+        assert!(Arc::ptr_eq(&causes[0], &causes[1]));
+        assert_eq!(shown(&causes[0]), "Http(TotalTimeout)");
+        drop(entry);
+        let again = cache.entry(&source).unwrap();
+        assert_eq!(again.done().is_some(), kept);
     }
-    // What is no matter of time is kept in any case.
-    let broken = Loaded::Failed(Cause::Evaluate(ScriptFailure::DoesNotLoad));
-    assert!(matches!(broken.on(false), Loaded::Failed(_)));
+}
+
+/// A script that discovery found is told apart by its place, also when it is loaded
+/// already and only its answer fails.
+#[test]
+fn a_failed_answer_names_the_candidate_that_gave_the_script() {
+    let server = answering(vec![(
+        "/script".into(),
+        plain("200 OK", "", "function FindProxyForURL() { throw 1; }"),
+    )]);
+    let url = format!("http://{}/script", server.address());
+    let clock: Arc<dyn straumr_http::Clock> = Arc::new(straumr_http::SystemClock);
+    let cache = cache(Arc::clone(&clock));
+    let target = Target::parse("https://example.test/").unwrap();
+    let at = WpadCandidate::Guess { index: 2 };
+    let runtime = cache.runtime.clone();
+    let load = move |budget: &Cutoff| search([Ok(Candidate { at, url })], budget, &runtime);
+    let mut time = Allowance::new(Arc::clone(&clock), LONG);
+    let entry = cache.entry(&Source::Detect).unwrap();
+    block_on(entry.join(&Runner::Caller, &mut time, load));
+    for _ in 0..2 {
+        let mut time = Allowance::new(Arc::clone(&clock), LONG);
+        let ask = cache.evaluate(&Source::Detect, &target, &Runner::Caller, &mut time);
+        let Err(error) = block_on(ask) else {
+            panic!("the script throws");
+        };
+        assert!(matches!(
+            &error,
+            Error::PacLookup { discovery: crate::PacDiscovery::Wpad(Some(found)), cause }
+                if *found == at && matches!(**cause, Cause::Evaluate(ScriptFailure::Threw))
+        ));
+        assert!(error.to_string().contains("index 2"), "{error}");
+    }
+}
+
+/// The report of a quarantine finds the script and the places free, and comes also if
+/// the caller has gone.
+#[test]
+fn whoever_is_told_of_a_quarantine_can_ask_again() {
+    let text = "function FindProxyForURL(u, h) { return 'DIRECT'; }";
+    let script = Arc::new(PacScript::new(text, LONG).unwrap());
+    // A worker that hangs.
+    let (hung, _questions) = mpsc::channel();
+    block_on(script.worker.enter()).state = State::Running(hung);
+    let clock = straumr_test_support::HandClock::new();
+    let target = Target::parse("http://a.x/").unwrap();
+    let places = Arc::new(async_lock::Semaphore::new(1));
+    let pool = Runner::Pool(Arc::clone(&places));
+    let mut time = Allowance::new(clock.handle(), LONG);
+    let (told_tx, told) = mpsc::channel();
+    block_on(async {
+        let claim = pool.claim_turn(&script.worker).await;
+        let (begun_tx, begun) = mpsc::channel();
+        let (again, free) = (Arc::clone(&script), Arc::clone(&places));
+        let asked = target.clone();
+        let mut lookup = Box::pin(claim.run_then(
+            &mut time,
+            move |worker, budget| {
+                begun_tx.send(()).unwrap();
+                worker.ask(&asked, budget)
+            },
+            move |asked| {
+                assert!(asked.hung);
+                let place = free.try_acquire().is_some();
+                told_tx.send((place, again.find_proxy(&target))).unwrap();
+            },
+        ));
+        assert!(poll_once(&mut lookup).await.is_none());
+        begun.recv().unwrap();
+        drop(lookup);
+    });
+    clock.advance(LONG);
+    let (place, answer) = told.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(place);
+    assert!(matches!(
+        answer,
+        Err(Error::Script(ScriptFailure::Quarantined))
+    ));
 }
 
 #[test]
@@ -737,15 +955,20 @@ fn a_name_that_does_not_exist_is_no_fault_of_the_system() {
 /// and never gets to a script behind it.
 #[test]
 fn the_first_candidate_that_is_not_absent_decides() {
-    use crate::WpadFailure::{Domain, Lease};
+    let failing = || {
+        Err(crate::WpadFailure::Lease(
+            crate::SettingsProgramFailure::InvalidUtf8,
+        ))
+    };
+    const FAILED: &str = "Discovery(Lease(InvalidUtf8))";
     let server = answering(vec![
         ("/script".into(), plain("200 OK", "", PAC)),
         ("/404".into(), plain("404 X", "", "")),
         ("/503".into(), plain("503 X", "", "")),
     ]);
     let at = |path: &str| format!("http://{}/{path}", server.address());
-    let guess = |path| Ok(Candidate::Guess(at(path)));
-    let lease = |url: &str| Ok(Candidate::Lease(url.into()));
+    let guess = |path| Ok(self::guess(at(path)));
+    let lease = |url: &str| Ok(self::lease(url.into()));
     let port = server.address().port();
     for (candidates, expected) in [
         (vec![], "absent"),
@@ -754,12 +977,12 @@ fn the_first_candidate_that_is_not_absent_decides() {
             vec![guess("404"), guess("closes"), guess("script")],
             "script",
         ),
-        (vec![guess("503"), guess("script")], "Fetch(Refused)"),
-        (vec![lease(&at("404")), guess("script")], "Fetch(Refused)"),
+        (vec![guess("503"), guess("script")], "Status(503)"),
+        (vec![lease(&at("404")), guess("script")], "Status(404)"),
         (vec![lease(&at("closes")), guess("script")], "script"),
-        (vec![Err(Lease), guess("script")], "Discovery(Lease)"),
-        (vec![guess("script"), Err(Domain)], "script"),
-        (vec![guess("404"), Err(Domain)], "Discovery(Domain)"),
+        (vec![failing(), guess("script")], FAILED),
+        (vec![guess("script"), failing()], "script"),
+        (vec![guess("404"), failing()], FAILED),
         (
             vec![lease("file:///etc/hosts"), guess("script")],
             "Fetch(Location)",
@@ -775,7 +998,8 @@ fn the_first_candidate_that_is_not_absent_decides() {
         (vec![lease(&at("script").replace("http", "HTTP"))], "script"),
     ] {
         let (budget, runtime) = within(LONG);
-        assert_eq!(verdict(&search(candidates, &budget, &runtime)), expected);
+        let judged = search(candidates, &budget, &runtime);
+        assert_eq!(verdict(&judged.loaded), expected);
     }
 }
 
@@ -787,7 +1011,7 @@ fn silence_is_not_absence() {
     let runtime = Runtime {
         dates: None,
         clock: clock.handle(),
-        tuning: crate::PacTuning::default(),
+        tuning: crate::PacScriptTuning::default(),
     };
     let replies = vec![
         ("/script".into(), plain("200 OK", "", PAC)),
@@ -801,19 +1025,22 @@ fn silence_is_not_absence() {
     let at = |path| format!("http://{}/{path}", server.address());
     let within = || Cutoff::after(Arc::clone(&runtime.clock), LONG);
     let budget = within();
-    let candidates = ["silent", "script"].map(|path| Ok(Candidate::Guess(at(path))));
-    let loaded = search(candidates, &budget, &runtime);
-    assert_eq!(verdict(&loaded), "Fetch(Deadline)");
+    let candidates = ["silent", "script"].map(|path| Ok(guess(at(path))));
+    let judged = search(candidates, &budget, &runtime);
+    assert_eq!(verdict(&judged.loaded), "Http(TotalTimeout)");
     // Also at the end of a redirect.
     {
-        let candidates = [Ok(Candidate::Guess(at("to-silent")))];
-        let loaded = search(candidates, &within(), &runtime);
-        assert_eq!(verdict(&loaded), "Fetch(Deadline)");
+        let candidates = [Ok(guess(at("to-silent")))];
+        let judged = search(candidates, &within(), &runtime);
+        assert_eq!(
+            verdict(&judged.loaded),
+            "Http(TotalTimeout) after a redirect"
+        );
     }
     // Nor is it a verdict on an address that no time was left for.
-    let next = || [Ok(Candidate::Guess(at("script")))];
+    let next = [Ok(guess(at("script")))];
     assert_eq!(
-        verdict(&search(next(), &budget, &runtime)),
+        verdict(&search(next, &budget, &runtime).loaded),
         "Fetch(Deadline)"
     );
 }
@@ -835,18 +1062,19 @@ fn time_that_ends_after_the_last_candidate_changes_nothing() {
     let runtime = Runtime {
         dates: None,
         clock: Arc::<Manual>::clone(&clock),
-        tuning: crate::PacTuning::default(),
+        tuning: crate::PacScriptTuning::default(),
     };
     let budget = Cutoff::after(Arc::clone(&runtime.clock), LONG);
     let mut left = Some(format!("http://{}/404", server.address()));
     let candidates = std::iter::from_fn(|| {
-        let next = left.take().map(|url| Ok(Candidate::Guess(url)));
+        let next = left.take().map(|url| Ok(guess(url)));
         if next.is_none() {
             *clock.0.lock().unwrap() += LONG;
         }
         next
     });
-    assert_eq!(verdict(&search(candidates, &budget, &runtime)), "absent");
+    let judged = search(candidates, &budget, &runtime);
+    assert_eq!(verdict(&judged.loaded), "absent");
     assert!(budget.expired());
 }
 
@@ -869,7 +1097,7 @@ fn a_call_waits_for_its_turn_no_longer_than_its_time() {
     let target = Target::parse("http://a.x/").unwrap();
     let text = "function FindProxyForURL(u, h) { return 'DIRECT'; }";
     let mut script = PacScript::new(text, LONG).unwrap();
-    let held = block_on(Runner::Caller.claim_turn(&script.turn));
+    let held = block_on(script.worker.enter());
     script.timeout = Duration::from_millis(20);
     assert!(matches!(
         script.find_proxy(&target),
@@ -887,17 +1115,17 @@ fn script_limits_can_be_off_or_huge() {
         let script = PacScript::new(text, long).unwrap();
         assert_eq!(script.find_proxy(&target).unwrap(), "DIRECT");
 
-        let tuning = crate::PacTuning {
+        let tuning = crate::PacScriptTuning {
             quarantine: long,
             ..Default::default()
         };
         let clock = Arc::new(straumr_http::SystemClock);
         let timeout = Duration::from_secs(1);
-        let mut script = PacScript::with_runtime(text, timeout, clock, tuning).unwrap();
+        let script = PacScript::with_runtime(text, timeout, clock, tuning).unwrap();
         // A worker that hangs. A script that loops can reach its iteration
         // limit first, and that is an answer.
         let (hung, _questions) = mpsc::channel();
-        script.worker.replace(Worker::Running(hung));
+        block_on(script.worker.enter()).state = State::Running(hung);
         for expected in ["NoAnswer", "Quarantined"] {
             let Err(Error::Script(why)) = script.find_proxy(&target) else {
                 panic!("a slow script answered");
@@ -972,7 +1200,7 @@ fn no_host_function_begins_past_the_deadline() {
     RUNTIME.set(Runtime {
         dates: None,
         clock: Arc::clone(&clock),
-        tuning: crate::PacTuning::default(),
+        tuning: crate::PacScriptTuning::default(),
     });
     NAMES.with_borrow_mut(|names| {
         let list = vec![IpAddr::from([192, 0, 2, 1])];
@@ -1018,7 +1246,7 @@ fn a_loop_at_load_hits_a_cacheable_execution_limit() {
         panic!("loop loaded");
     };
     assert_eq!(why, ScriptFailure::ExecutionLimit);
-    assert!(Cause::Evaluate(why).is_about_source(false));
+    assert_eq!(Cause::Evaluate(why).says(), Says::Source);
 }
 
 #[test]

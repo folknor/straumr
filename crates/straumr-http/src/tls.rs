@@ -19,6 +19,9 @@ use straumr_tls::tls::{
 pub enum TlsPeer {
     Origin,
     Proxy,
+    /// The server that straumr-proxy asked for a PAC script, before there was a
+    /// connection to anybody else. No connector declares it for a transport.
+    PacServer,
 }
 
 type Make = dyn Fn(&str, &[&[u8]]) -> io::Result<ClientConfig> + Send + Sync;

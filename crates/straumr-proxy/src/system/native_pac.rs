@@ -61,10 +61,11 @@ pub(super) fn judge(outcome: Outcome, source: &Source) -> Result<Pac> {
                 "kCFErrorDomainCFNetwork" => NativeErrorDomain::CfNetwork,
                 _ => NativeErrorDomain::Other,
             };
+            let failure = NativePacFailure::CfNetwork { domain, code };
             if !matches!(source, Source::Text(_)) && unreachable(domain, code) {
-                return Ok(Pac::Unreachable);
+                return Ok(Source::native_unreachable(failure));
             }
-            NativePacFailure::CfNetwork { domain, code }
+            failure
         }
         Outcome::Silent => NativePacFailure::NoCfNetworkAnswer,
         Outcome::Expired => NativePacFailure::CfNetworkWait,
@@ -129,10 +130,8 @@ mod tests {
         }
         assert!(matches!(
             ask(true, true, Some(Value::Other)),
-            Err(Error::PacLookup {
-                cause: PacFailureCause::Native(NativePacFailure::ScriptLocation),
-                ..
-            })
+            Err(Error::PacLookup { cause, .. })
+                if matches!(*cause, PacFailureCause::Native(NativePacFailure::ScriptLocation))
         ));
         assert_eq!(discovered(&Settings::default()).unwrap(), WELL_KNOWN);
     }
@@ -175,14 +174,24 @@ mod tests {
                     code,
                 };
                 match judge(failed, &source) {
-                    Ok(Pac::Unreachable) => assert!(expected, "{source:?} {domain} {code}"),
-                    Err(Error::PacLookup {
-                        cause:
-                            PacFailureCause::Native(NativePacFailure::CfNetwork { code: told, .. }),
-                        ..
-                    }) => {
+                    // The code is told either way.
+                    Ok(Pac::Unreachable(why)) => {
+                        assert!(expected, "{source:?} {domain} {code}");
+                        assert!(matches!(
+                            *why,
+                            PacFailureCause::Unreachable(crate::PacUnreachable::Native(
+                                NativePacFailure::CfNetwork { code: told, .. }
+                            )) if told == code
+                        ));
+                    }
+                    Err(Error::PacLookup { cause, .. }) => {
                         assert!(!expected, "{source:?} {domain} {code}");
-                        assert_eq!(told, code);
+                        assert!(matches!(
+                            *cause,
+                            PacFailureCause::Native(NativePacFailure::CfNetwork {
+                                code: told, ..
+                            }) if told == code
+                        ));
                     }
                     other => panic!("{source:?} {domain} {code}: {other:?}"),
                 }
@@ -190,17 +199,13 @@ mod tests {
         }
         assert!(matches!(
             judge(Outcome::Silent, &named()),
-            Err(Error::PacLookup {
-                cause: PacFailureCause::Native(NativePacFailure::NoCfNetworkAnswer),
-                ..
-            })
+            Err(Error::PacLookup { cause, .. })
+                if matches!(*cause, PacFailureCause::Native(NativePacFailure::NoCfNetworkAnswer))
         ));
         assert!(matches!(
             judge(Outcome::Expired, &named()),
-            Err(Error::PacLookup {
-                cause: PacFailureCause::Native(NativePacFailure::CfNetworkWait),
-                ..
-            })
+            Err(Error::PacLookup { cause, .. })
+                if matches!(*cause, PacFailureCause::Native(NativePacFailure::CfNetworkWait))
         ));
     }
 

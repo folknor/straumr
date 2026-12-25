@@ -29,7 +29,7 @@ use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, read_fixtur
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
-use straumr_proxy::{Clock, PacScript, PacTuning, Sleep, SystemClock, Target};
+use straumr_proxy::{Clock, PacScript, PacScriptTuning, Sleep, SystemClock, Target};
 
 /// For a load, for an answer and for a thread to end.
 const LIMIT: Duration = Duration::from_secs(30);
@@ -58,9 +58,13 @@ struct Loaded {
 impl Loaded {
     fn new(text: &str) -> Result<Self, Failure> {
         let (tx, over) = channel();
-        let script =
-            PacScript::with_runtime(text, LIMIT, Arc::new(Watched(tx)), PacTuning::default())
-                .map_err(|e| format!("loading the script: {}", told(&e)))?;
+        let script = PacScript::with_runtime(
+            text,
+            LIMIT,
+            Arc::new(Watched(tx)),
+            PacScriptTuning::default(),
+        )
+        .map_err(|e| format!("loading the script: {}", told(&e)))?;
         Ok(Self { script, over })
     }
 

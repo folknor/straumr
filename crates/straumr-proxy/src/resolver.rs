@@ -4,6 +4,7 @@ use crate::{
     SystemSettings, Target,
     auth::ConfiguredLogins,
     pac::{Engine, Pac, Source},
+    system::HelperEnvironment,
     target::RouteSlot,
     work::{Allowance, Flight, Runner},
 };
@@ -150,26 +151,10 @@ struct Reading {
 }
 
 fn cache_settings_error(error: &Error, whole: bool) -> bool {
-    use crate::{
-        MacOsSettingsFailure as Mac, SettingsFileFailure as File, SettingsProgramFailure as Program,
-    };
+    use crate::MacOsSettingsFailure as Mac;
     match error {
-        Error::SettingsProgram { cause, .. } => match cause {
-            Program::ReaderCapacity | Program::WorkerStart(_) | Program::Stopped => false,
-            Program::Deadline => whole,
-            Program::Spawn(_)
-            | Program::MissingOutput
-            | Program::ReadOutput(_)
-            | Program::Wait(_)
-            | Program::OutputLimit
-            | Program::InvalidUtf8
-            | Program::Exit(_) => true,
-        },
-        Error::KdeSettings(cause) => match cause {
-            File::ReaderCapacity | File::WorkerStart(_) | File::Stopped => false,
-            File::Deadline => whole,
-            File::Read(_) | File::TooLong | File::InvalidUtf8 => true,
-        },
+        Error::SettingsProgram { cause, .. } => cause.says().lasts(whole),
+        Error::KdeSettings(cause) => cause.says().lasts(whole),
         Error::MacOsSettings(cause) => match cause {
             Mac::ReaderCapacity | Mac::WorkerStart(_) | Mac::Stopped => false,
             Mac::Deadline => whole,
@@ -365,10 +350,10 @@ impl Resolver {
                 let selected = table.invalid.iter().find(|(key, _)| *key == slot);
                 Error::InvalidEnvironment(selected.expect("invalid slot").1)
             })?,
-            Kind::Pac(source) => match inner.ask(source, target, runner, &mut time).await? {
-                Pac::Routes(routes) => routes,
-                Pac::Unreachable => return Err(source.failure(crate::PacFailureCause::Unreachable)),
-            },
+            Kind::Pac(source) => inner
+                .named(source, target, runner, &mut time)
+                .await?
+                .map_err(|why| source.failure(why))?,
             Kind::System(s) if s.bypass.matches(target) => vec![Route::Direct],
             Kind::System(_) => match self.settings_with(runner, &mut time).await? {
                 Some(s) => {
@@ -506,6 +491,33 @@ impl Inner {
         debug_assert!(self.may_ask_script(target), "{target:?}");
         self.engine.evaluate(source, target, runner, time).await
     }
+    /// The routes of a script that somebody named, or why there is no way to it.
+    async fn named(
+        &self,
+        source: &Source,
+        target: &Target,
+        runner: &Runner,
+        time: &mut Allowance,
+    ) -> Result<std::result::Result<Vec<Route>, Arc<crate::PacFailureCause>>> {
+        match self.ask(source, target, runner, time).await? {
+            Pac::Routes(routes) => Ok(Ok(routes)),
+            Pac::Unreachable(why) => Ok(Err(why)),
+            #[cfg(all(feature = "pac", any(test, not(any(windows, target_os = "macos")))))]
+            Pac::Absent => unreachable!("only a search comes to no script"),
+        }
+    }
+    /// The routes of the script of this network, or `None` if it has none.
+    async fn detected(
+        &self,
+        target: &Target,
+        runner: &Runner,
+        time: &mut Allowance,
+    ) -> Result<Option<Vec<Route>>> {
+        match self.ask(&Source::Detect, target, runner, time).await? {
+            Pac::Routes(routes) => Ok(Some(routes)),
+            _ => Ok(None),
+        }
+    }
     async fn system(
         &self,
         mut s: SystemSettings,
@@ -517,14 +529,14 @@ impl Inner {
         if s.auto_detect {
             // Without an engine there is no discovery, which is the same as
             // finding nothing.
-            match self.ask(&Source::Detect, target, runner, time).await {
-                Ok(Pac::Routes(routes)) => return Ok(routes),
+            match self.detected(target, runner, time).await {
+                Ok(Some(routes)) => return Ok(routes),
                 Err(Error::MissingEngine) => {
                     straumr_diagnostics::report!(
                         straumr_diagnostics::Event::ProxyDiscoveryEngineMissing,
                     );
                 }
-                Ok(Pac::Unreachable) => {
+                Ok(None) => {
                     straumr_diagnostics::report!(
                         straumr_diagnostics::Event::ProxyDiscoveryUnavailable,
                     );
@@ -538,12 +550,10 @@ impl Inner {
                 PacSource::Text(script) => Source::Text(script),
                 PacSource::Unreadable => return Err(Error::InvalidSystemSettings(s.origin)),
             };
-            match self.ask(&source, target, runner, time).await? {
-                Pac::Routes(routes) => return Ok(routes),
-                Pac::Unreachable if failure == PacFailure::Error => {
-                    return Err(source.failure(crate::PacFailureCause::Unreachable));
-                }
-                Pac::Unreachable => {
+            match self.named(&source, target, runner, time).await? {
+                Ok(routes) => return Ok(routes),
+                Err(why) if failure == PacFailure::Error => return Err(source.failure(why)),
+                Err(_) => {
                     straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyPacFallback);
                 }
             }
@@ -564,6 +574,7 @@ struct Options {
     clock: Option<Arc<dyn straumr_http::Clock>>,
     lookup_timeout: Option<Duration>,
     auto_logon: Option<bool>,
+    helpers: HelperEnvironment,
     #[cfg(feature = "pac")]
     pac_tuning: Option<crate::PacTuning>,
     logins: ConfiguredLogins,
@@ -593,6 +604,7 @@ impl Options {
                 Arc::clone(&clock),
                 #[cfg(feature = "pac")]
                 self.pac_tuning.clone().unwrap_or_default(),
+                &self.helpers,
             )),
             clock,
             options: self,
@@ -655,10 +667,8 @@ impl ResolverBuilder {
         self
     }
 
-    /// Use these variables for proxy discovery and desktop selection.
-    /// System helper processes inherit the application's environment, so they
-    /// can reach its desktop session. Supply [`SettingsSource::reader`] to replace
-    /// helper-based settings reads.
+    /// Use these variables for proxy discovery and desktop selection. The helper
+    /// programs of the system never get them: see [`Self::helper_environment`].
     pub fn environment<K: Into<OsString>, V: Into<OsString>>(
         mut self,
         vars: impl IntoIterator<Item = (K, V)>,
@@ -669,6 +679,38 @@ impl ResolverBuilder {
                 .collect(),
         );
         self
+    }
+    /// Runs the helper programs of the system with these variables and none of the
+    /// application's: `gsettings` and `nmcli`, for the settings of the desktop and for the DHCP lease
+    /// that WPAD begins with. Without this they inherit the environment of the
+    /// application, as it is whenever one starts, and with it the desktop session it
+    /// reaches by then.
+    ///
+    /// Give all that such a program needs, `DBUS_SESSION_BUS_ADDRESS` and
+    /// `XDG_RUNTIME_DIR` among them. `std::env::vars_os()` pins everything there is
+    /// now, the application's secrets included: they are kept as long as the resolver.
+    /// The first of several with one name counts. `LC_ALL` is
+    /// `C.UTF-8` and `LANGUAGE` is left out whatever is given, since the output has to
+    /// be readable.
+    ///
+    /// The programs are looked for in the absolute directories of its `PATH`, which
+    /// are all that they get of it, and nowhere else. One that is not there counts as
+    /// not installed. An error if there is no such directory, or for a variable that no
+    /// process can have.
+    ///
+    /// Which desktop is asked and where KDE keeps its files is still up to
+    /// [`Self::environment`]. Windows and macOS run no helper, so there it is ignored,
+    /// which [`Resolver::validate`] tells.
+    pub fn helper_environment<K: Into<OsString>, V: Into<OsString>>(
+        mut self,
+        vars: impl IntoIterator<Item = (K, V)>,
+    ) -> Result<Self> {
+        self.options.helpers = HelperEnvironment::pinned(
+            vars.into_iter()
+                .map(|(k, v)| (k.into(), v.into()))
+                .collect(),
+        )?;
+        Ok(self)
     }
     /// Replace the previous source. Accepts fixed [`SystemSettings`] directly.
     /// Any proxy variable still takes precedence, including a malformed one.
@@ -759,8 +801,9 @@ impl ResolverBuilder {
                     #[cfg(all(unix, not(target_os = "macos")))]
                     {
                         let desktop = crate::system::DesktopEnvironment::from_snapshot(vars);
+                        let helpers = self.options.helpers.clone();
                         live(Arc::new(move |end: &Cutoff| {
-                            crate::system::read_posix(end, &desktop)
+                            crate::system::read_posix(end, &desktop, &helpers)
                         }))
                     }
                     #[cfg(not(all(unix, not(target_os = "macos"))))]
@@ -1082,9 +1125,9 @@ mod tests {
         let late = Error::MacOsSettings(crate::MacOsSettingsFailure::Deadline);
         assert!(!cache_settings_error(&late, false));
         assert!(cache_settings_error(&late, true));
-        let start = Error::KdeSettings(crate::SettingsFileFailure::WorkerStart(
-            std::io::Error::other("thread"),
-        ));
+        let start = Error::KdeSettings(crate::FileFailure::WorkerStart(std::io::Error::other(
+            "thread",
+        )));
         assert!(!cache_settings_error(&start, true));
     }
 
@@ -1095,9 +1138,7 @@ mod tests {
             .environment([("", ""); 0])
             .settings(SettingsSource::reader(move |_| {
                 if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
-                    return Err(Error::KdeSettings(
-                        crate::SettingsFileFailure::ReaderCapacity,
-                    ));
+                    return Err(Error::KdeSettings(crate::FileFailure::ReaderCapacity));
                 }
                 Ok(None)
             }))
@@ -1464,7 +1505,11 @@ mod tests {
                 if manual {
                     s.proxies.https = ProxySlot::from(Proxy::parse("manual:1").unwrap());
                 }
-                for failure in [None, Some(PacFailureCause::Discovery(WpadFailure::Lease))] {
+                for failed in [false, true] {
+                    let failure = failed.then(|| {
+                        let why = crate::SettingsProgramFailure::InvalidUtf8;
+                        PacFailureCause::Discovery(WpadFailure::Lease(why))
+                    });
                     let resolver = Resolver::builder()
                         .environment([("", ""); 0])
                         .settings(s.clone())
@@ -1472,13 +1517,17 @@ mod tests {
                         .build();
                     resolver.0.engine.searched(failure);
                     let routes = resolver.lookup(&target);
-                    match failure {
-                        None => assert_eq!(show(routes), next),
-                        Some(why) => assert!(matches!(
+                    if failed {
+                        assert!(matches!(
                             routes,
-                            Err(Error::PacLookup { discovery: PacDiscovery::Wpad, cause })
-                                if cause == why
-                        )),
+                            Err(Error::PacLookup { discovery: PacDiscovery::Wpad(None), cause })
+                                if matches!(
+                                    *cause,
+                                    PacFailureCause::Discovery(WpadFailure::Lease(_))
+                                )
+                        ));
+                    } else {
+                        assert_eq!(show(routes), next);
                     }
                 }
             }

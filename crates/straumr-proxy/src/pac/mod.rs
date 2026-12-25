@@ -2,7 +2,8 @@
 //! one that is given as text. Everything else needs the `pac` feature.
 use crate::proxy::Vocabulary;
 use crate::{
-    Error, Proxy, Result, Route, Scheme, Target,
+    Error, PacFailureCause, Proxy, Result, Route, Scheme, Target,
+    system::HelperEnvironment,
     work::{Allowance, Runner},
 };
 use std::{sync::Arc, time::Duration};
@@ -25,8 +26,12 @@ pub use script::PacScript;
 )]
 pub(crate) enum Pac {
     Routes(Vec<Route>),
-    /// There is no script on this network, or no way to its server.
-    Unreachable,
+    /// A search of this crate's own that came to no script.
+    #[cfg(all(feature = "pac", any(test, not(any(windows, target_os = "macos")))))]
+    Absent,
+    /// There is no way to the server of the script. Where the engine of the system
+    /// searches, that is also how it says that there is none on this network.
+    Unreachable(Arc<PacFailureCause>),
 }
 
 /// Read what `FindProxyForURL` returned. An empty answer means direct. Entries
@@ -104,18 +109,37 @@ impl std::fmt::Debug for Source {
 }
 
 impl Source {
-    pub(crate) fn failure(&self, cause: crate::PacFailureCause) -> Error {
+    pub(crate) fn failure(&self, cause: impl Into<Arc<PacFailureCause>>) -> Error {
+        self.failure_at(None, cause)
+    }
+
+    /// With the candidate at which a search ended.
+    pub(crate) fn failure_at(
+        &self,
+        candidate: Option<crate::WpadCandidate>,
+        cause: impl Into<Arc<PacFailureCause>>,
+    ) -> Error {
         let discovery = match self {
             Self::Location(_) => crate::PacDiscovery::Named,
             Self::Text(_) => crate::PacDiscovery::Inline,
-            Self::Detect => crate::PacDiscovery::Wpad,
+            Self::Detect => crate::PacDiscovery::Wpad(candidate),
         };
-        Error::PacLookup { discovery, cause }
+        Error::PacLookup {
+            discovery,
+            cause: cause.into(),
+        }
     }
 
     #[cfg(any(windows, target_os = "macos", test))]
     pub(crate) fn native_failure(&self, why: crate::NativePacFailure) -> Error {
         self.failure(crate::PacFailureCause::Native(why))
+    }
+
+    /// The engine of the system says that there is no way to the script.
+    #[cfg(any(windows, target_os = "macos", test))]
+    pub(crate) fn native_unreachable(why: crate::NativePacFailure) -> Pac {
+        let why = crate::PacUnreachable::Native(why);
+        Pac::Unreachable(Arc::new(PacFailureCause::Unreachable(why)))
     }
 
     #[cfg(any(windows, target_os = "macos"))]
@@ -150,8 +174,9 @@ impl Engine {
         auto_logon: bool,
         #[cfg(feature = "pac")] clock: std::sync::Arc<dyn straumr_http::Clock>,
         #[cfg(feature = "pac")] tuning: crate::PacTuning,
+        helpers: &HelperEnvironment,
     ) -> Self {
-        let _ = (timeout, auto_logon);
+        let _ = (timeout, auto_logon, helpers);
         #[cfg(all(feature = "pac", target_os = "macos"))]
         let _ = (clock, tuning);
         Self {
@@ -162,7 +187,7 @@ impl Engine {
             #[cfg(windows)]
             auto_logon,
             #[cfg(all(feature = "pac", not(target_os = "macos")))]
-            scripts: script::cache::Cache::new(clock, tuning),
+            scripts: script::cache::Cache::new(clock, tuning, helpers.clone()),
         }
     }
     #[cfg(all(test, feature = "pac", not(any(windows, target_os = "macos"))))]
@@ -190,7 +215,7 @@ impl Engine {
         if !matches!(source, Source::Text(_)) {
             let asked = source.clone();
             let (this, target) = (Arc::clone(self), target.clone());
-            let ask = move |budget: &straumr_http::Cutoff| {
+            let ask = move |_: &mut (), budget: &straumr_http::Cutoff| {
                 let session = match this.session.get() {
                     Some(session) => session,
                     None => {
@@ -217,7 +242,7 @@ impl Engine {
             runner
                 .claim()
                 .await
-                .run(time, move |budget| {
+                .run(time, move |_, budget| {
                     crate::system::cfnetwork::evaluate(&asked, &target, budget)
                 })
                 .await

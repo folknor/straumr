@@ -5,11 +5,11 @@
 pub(super) mod cache;
 
 #[cfg(any(test, not(target_os = "macos")))]
-use crate::work::Allowance;
+use crate::work::{Allowance, Runner};
 use crate::{
     Error, Result, Target,
     bypass::{Meter, contains, glob_within},
-    work::{Runner, Turn},
+    work::Turn,
 };
 use boa_engine::{
     Context, JsArgs, JsError, JsResult, JsString, JsValue, NativeFunction, Source as Code,
@@ -43,7 +43,7 @@ static SCRIPT_WORKERS: async_lock::Semaphore = async_lock::Semaphore::new(limits
 struct Runtime {
     dates: Option<Arc<DateSources>>,
     clock: Arc<dyn straumr_http::Clock>,
-    tuning: crate::PacTuning,
+    tuning: crate::PacScriptTuning,
 }
 
 impl Default for Runtime {
@@ -51,7 +51,7 @@ impl Default for Runtime {
         Self {
             dates: None,
             clock: Arc::new(straumr_http::SystemClock),
-            tuning: crate::PacTuning::default(),
+            tuning: crate::PacScriptTuning::default(),
         }
     }
 }
@@ -88,10 +88,95 @@ struct Question {
     reply: async_channel::Sender<Result<String>>,
     budget: Cutoff,
 }
-enum Worker {
+enum State {
     Running(Sender<Question>),
     /// Refused until then, so that a looping script costs one thread.
     Stuck(Cutoff),
+}
+
+/// The thread of a script, and all it takes to start another one. A script keeps it
+/// in its [`Turn`], so whoever asks it has been admitted, and waits for nobody else
+/// from then on.
+struct Worker {
+    text: Arc<str>,
+    runtime: Runtime,
+    state: State,
+}
+
+/// What came of asking a worker.
+struct Asked {
+    answer: Result<String>,
+    /// It gave no answer in time, and is set aside now.
+    hung: bool,
+}
+impl Asked {
+    /// Only once the turn is over: whoever is told of it can ask the same script.
+    fn told(self) -> Result<String> {
+        if self.hung {
+            straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyPacWorkerQuarantined);
+        }
+        self.answer
+    }
+}
+
+impl Worker {
+    // Callers bound the input in bytes before any character decoding.
+    fn load(text: &str, budget: &Cutoff, runtime: Runtime) -> Result<Self> {
+        let text: Arc<str> = text.into();
+        let state = State::Running(start(Arc::clone(&text), budget, runtime.clone())?);
+        Ok(Self {
+            text,
+            runtime,
+            state,
+        })
+    }
+
+    /// Until the answer is there or the time is up, so that a timeout sets aside
+    /// the very context that did not answer.
+    fn ask(&mut self, target: &Target, budget: &Cutoff) -> Asked {
+        let refused = |why| Asked {
+            answer: Err(why),
+            hung: false,
+        };
+        if budget.expired() {
+            return refused(Error::Script(ScriptFailure::BudgetSpent));
+        }
+        let tx = match &self.state {
+            State::Running(tx) => tx.clone(),
+            State::Stuck(until) => {
+                if !until.expired() {
+                    return refused(Error::Script(ScriptFailure::Quarantined));
+                }
+                match start(Arc::clone(&self.text), budget, self.runtime.clone()) {
+                    Ok(tx) => {
+                        self.state = State::Running(tx.clone());
+                        tx
+                    }
+                    Err(why) => return refused(why),
+                }
+            }
+        };
+        let (reply, rx) = async_channel::bounded(1);
+        let question = Question {
+            url: target.pac_url(),
+            host: target.host(),
+            reply,
+            budget: budget.clone(),
+        };
+        let asked = tx.send(question).ok();
+        if let Some(Ok(answer)) = asked.map(|()| answer(budget, &rx)) {
+            return Asked {
+                answer,
+                hung: false,
+            };
+        }
+        let clock = Arc::clone(&self.runtime.clock);
+        self.state = State::Stuck(Cutoff::after(clock, self.runtime.tuning.quarantine));
+        Asked {
+            answer: Err(Error::Script(ScriptFailure::NoAnswer)),
+            hung: true,
+        }
+    }
 }
 
 /// A loaded script. Calls run one at a time.
@@ -99,13 +184,11 @@ enum Worker {
 /// Loops, recursion and the time of each call are bounded. Memory is not:
 /// Boa offers no limit, so a hostile script can exhaust it.
 pub struct PacScript {
-    text: Arc<str>,
     timeout: Duration,
-    worker: slot::Slot,
+    clock: Arc<dyn straumr_http::Clock>,
     /// Held by a call, so that the next one waits for the script no longer than
     /// it has time, and one of the resolver without a thread.
-    turn: Turn,
-    runtime: Runtime,
+    worker: Turn<Worker>,
 }
 impl std::fmt::Debug for PacScript {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -119,13 +202,14 @@ impl PacScript {
         Self::load_inline(text, timeout, Runtime::default())
     }
 
-    /// Supplies a clock and cache lifetimes for a standalone PAC script. The
-    /// clock has to wake a thread that is blocked by the call.
+    /// Like [`Self::new`], with a clock and with what holds for the script's name
+    /// lookups and its quarantine. The clock has to wake a thread that is blocked by
+    /// the call. How long a script is kept is up to whoever has this.
     pub fn with_runtime(
         text: &str,
         timeout: Duration,
         clock: Arc<dyn straumr_http::Clock>,
-        tuning: crate::PacTuning,
+        tuning: crate::PacScriptTuning,
     ) -> Result<Self> {
         Self::load_inline(
             text,
@@ -151,7 +235,7 @@ impl PacScript {
         text: &str,
         timeout: Duration,
         clock: Arc<dyn straumr_http::Clock>,
-        tuning: crate::PacTuning,
+        tuning: crate::PacScriptTuning,
         unix_millis: impl Fn() -> i64 + Send + Sync + 'static,
         offset_seconds: impl Fn(i64) -> i32 + Send + Sync + 'static,
     ) -> Result<Self> {
@@ -178,20 +262,12 @@ impl PacScript {
         Self::load(text, timeout, &budget, runtime)
     }
 
-    // Callers bound the input in bytes before any character decoding.
     fn load(text: &str, timeout: Duration, budget: &Cutoff, runtime: Runtime) -> Result<Self> {
-        let text: Arc<str> = text.into();
-        let worker = slot::Slot::new(Worker::Running(start(
-            Arc::clone(&text),
-            budget,
-            runtime.clone(),
-        )?));
+        let clock = Arc::clone(&runtime.clock);
         Ok(Self {
-            text,
             timeout,
-            worker,
-            turn: Turn::default(),
-            runtime,
+            clock,
+            worker: Turn::new(Worker::load(text, budget, runtime)?),
         })
     }
     /// What the script answers, such as `PROXY a:1; DIRECT`. It sees no
@@ -199,114 +275,32 @@ impl PacScript {
     ///
     /// Waiting for the calls before this one takes of its time too.
     pub fn find_proxy(&self, target: &Target) -> Result<String> {
-        let budget = Cutoff::after(Arc::clone(&self.runtime.clock), self.timeout);
+        let budget = Cutoff::after(Arc::clone(&self.clock), self.timeout);
         // Those calls have as much time each, and more can get in between.
-        let turn = async { Ok(Runner::Caller.claim_turn(&self.turn).await) };
+        let turn = async { Ok(self.worker.enter().await) };
         let late = Error::Script(crate::ScriptFailure::BudgetSpent);
-        let _turn = futures_lite::future::block_on(budget.race(turn, late))?;
-        self.find_with_budget(target, budget)
+        let mut worker = futures_lite::future::block_on(budget.race(turn, late))?;
+        let asked = worker.ask(target, &budget);
+        drop(worker);
+        asked.told()
     }
 
     #[cfg(any(test, not(target_os = "macos")))]
     async fn find_on(
-        self: &Arc<Self>,
+        &self,
         target: &Target,
         runner: &Runner,
         time: &mut Allowance,
     ) -> Result<String> {
-        let claim = runner.claim_turn(&self.turn).await;
-        let (this, target) = (Arc::clone(self), target.clone());
+        let claim = runner.claim_turn(&self.worker).await;
+        let target = target.clone();
         claim
-            .run(time, move |budget| {
-                this.find_with_budget(&target, budget.clone())
-            })
+            .run_then(
+                time,
+                move |worker, budget| worker.ask(&target, budget),
+                Asked::told,
+            )
             .await
-    }
-
-    fn find_with_budget(&self, target: &Target, budget: Cutoff) -> Result<String> {
-        let Some(worker) = self.worker.enter() else {
-            unreachable!("the admitted call owns the PAC worker");
-        };
-        worker.evaluate(self, target, budget)
-    }
-}
-
-// Turn coordinates pool places with callers on their own threads. A second
-// wait here would escape that admission protocol and the caller's deadline.
-mod slot {
-    use super::*;
-    use std::sync::{Mutex, MutexGuard, TryLockError};
-
-    pub(super) struct Slot(Mutex<Worker>);
-    pub(super) struct Guard<'a>(MutexGuard<'a, Worker>);
-
-    impl Slot {
-        pub(super) fn new(worker: Worker) -> Self {
-            Self(Mutex::new(worker))
-        }
-
-        pub(super) fn enter(&self) -> Option<Guard<'_>> {
-            Some(Guard(match self.0.try_lock() {
-                Ok(guard) => guard,
-                Err(TryLockError::Poisoned(error)) => error.into_inner(),
-                Err(TryLockError::WouldBlock) => return None,
-            }))
-        }
-
-        #[cfg(test)]
-        pub(super) fn replace(&mut self, worker: Worker) {
-            self.0 = Mutex::new(worker);
-        }
-    }
-
-    impl Guard<'_> {
-        // Serialize send through answer so a timeout quarantines that exact context.
-        pub(super) fn evaluate(
-            mut self,
-            script: &PacScript,
-            target: &Target,
-            budget: Cutoff,
-        ) -> Result<String> {
-            if budget.expired() {
-                return Err(Error::Script(crate::ScriptFailure::BudgetSpent));
-            }
-            let tx = match &*self.0 {
-                Worker::Running(tx) => tx.clone(),
-                Worker::Stuck(until) => {
-                    if !until.expired() {
-                        return Err(Error::Script(crate::ScriptFailure::Quarantined));
-                    }
-                    let tx = start(
-                        std::sync::Arc::<_>::clone(&script.text),
-                        &budget,
-                        script.runtime.clone(),
-                    )?;
-                    *self.0 = Worker::Running(tx.clone());
-                    tx
-                }
-            };
-            let (reply, rx) = async_channel::bounded(1);
-            let wait_budget = budget.clone();
-            let question = Question {
-                url: target.pac_url(),
-                host: target.host(),
-                reply,
-                budget,
-            };
-            let asked = tx.send(question).ok();
-            match asked.map(|()| answer(&wait_budget, &rx)) {
-                Some(Ok(answer)) => answer,
-                _ => {
-                    let clock = Arc::clone(&script.runtime.clock);
-                    *self.0 = Worker::Stuck(Cutoff::after(clock, script.runtime.tuning.quarantine));
-                    drop(self);
-                    straumr_diagnostics::report!(
-                        straumr_diagnostics::Event::ProxyPacWorkerQuarantined
-                    );
-                    Err(Error::Script(crate::ScriptFailure::NoAnswer))
-                }
-            }
-        }
     }
 }
 

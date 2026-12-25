@@ -471,7 +471,7 @@ fn execute(source: &Source, target: &Target, budget: &straumr_http::Cutoff) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::Server;
+    use crate::{PacFailureCause, testing::Server};
     use std::{
         io::{BufRead, BufReader, Write},
         time::Duration,
@@ -570,7 +570,10 @@ mod tests {
             "http://name.invalid/proxy.pac".into(),
         ] {
             let (said, answer) = ask(&script, "http://a.example/", LONG);
-            assert!(matches!(answer, Ok(Pac::Unreachable)), "{script}: {said}");
+            assert!(
+                matches!(answer, Ok(Pac::Unreachable(_))),
+                "{script}: {said}"
+            );
         }
     }
 
@@ -582,11 +585,9 @@ mod tests {
         let (said, answer) = ask(&location(&server), "http://a.example/", LONG);
         let told = matches!(
             answer,
-            Err(Error::PacLookup {
-                cause: crate::PacFailureCause::Native(NativePacFailure::CfNetwork { .. }),
-                ..
-            } | Error::Script(_))
-        );
+            Err(Error::PacLookup { ref cause, .. })
+                if matches!(**cause, PacFailureCause::Native(NativePacFailure::CfNetwork { .. }))
+        ) || matches!(answer, Err(Error::Script(_)));
         assert!(told, "{said}");
     }
 
@@ -655,10 +656,8 @@ mod tests {
         assert!(
             matches!(
                 answer,
-                Err(Error::PacLookup {
-                    cause: crate::PacFailureCause::Native(NativePacFailure::CfNetworkWait),
-                    ..
-                })
+                Err(Error::PacLookup { cause, .. })
+                    if matches!(*cause, PacFailureCause::Native(NativePacFailure::CfNetworkWait))
             ),
             "{said}"
         );
@@ -692,10 +691,8 @@ mod tests {
         assert!(
             matches!(
                 answer,
-                Err(Error::PacLookup {
-                    cause: crate::PacFailureCause::Native(NativePacFailure::CfNetworkWait),
-                    ..
-                })
+                Err(Error::PacLookup { cause, .. })
+                    if matches!(*cause, PacFailureCause::Native(NativePacFailure::CfNetworkWait))
             ),
             "{said}"
         );

@@ -1585,9 +1585,9 @@ fn selection_failure(error: Error, earlier: Option<Vec<FailedRoute>>) -> Connect
             | Error::MacOsSettings(_)
             | Error::WinHttpSettings(_) => Cause::SettingsRead,
             Error::MissingEngine => Cause::MissingEngine,
-            Error::PacLookup { cause, .. } => match cause {
+            Error::PacLookup { cause, .. } => match &**cause {
                 Pac::Discovery(_) => Cause::PacDiscovery,
-                Pac::Fetch(_) | Pac::Unreachable => Cause::PacFetch,
+                Pac::Fetch(_) | Pac::Unreachable(_) => Cause::PacFetch,
                 Pac::Native(_) => Cause::PacNative,
                 Pac::Evaluate(_) => Cause::PacEvaluation,
             },

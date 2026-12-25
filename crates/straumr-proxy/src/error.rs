@@ -1,4 +1,4 @@
-use std::{fmt, io};
+use std::{fmt, io, sync::Arc};
 use straumr_http::{SafeDebug, SocksReply, TlsPeer, socket::DialError};
 use straumr_http_core::{InvalidLimit, PeerError, UsageError};
 
@@ -43,7 +43,7 @@ pub enum Error {
         cause: SettingsProgramFailure,
     },
     /// The `kioslaverc` files of KDE could not be read.
-    KdeSettings(SettingsFileFailure),
+    KdeSettings(FileFailure),
     /// System Configuration of macOS did not give its proxy settings.
     MacOsSettings(MacOsSettingsFailure),
     /// A shared system settings read failure.
@@ -131,10 +131,12 @@ pub enum Error {
     /// A standalone `PacScript` failed or `parse_pac_result` found no usable route.
     /// Resolver lookups report script failures through [`Self::PacLookup`].
     Script(ScriptFailure),
-    /// A PAC lookup failed, with its discovery source and redacted cause.
+    /// A PAC lookup failed: which script it was about, and why. All who asked while
+    /// that failure was kept share the cause. Neither has an address, a path or a
+    /// host name.
     PacLookup {
         discovery: PacDiscovery,
-        cause: PacFailureCause,
+        cause: Arc<PacFailureCause>,
     },
     /// This build cannot evaluate the requested PAC script.
     MissingEngine,
@@ -142,11 +144,21 @@ pub enum Error {
 impl Error {
     /// The TLS error behind this one, and whose TLS it is. `None` also if the
     /// connection under it failed, and for an [`Error::Io`], since the stream it
-    /// comes from can be anybody's.
+    /// comes from can be anybody's. For [`Error::PacLookup`] it is
+    /// [`TlsPeer::PacServer`]: the server of the script, and nobody on the way to
+    /// the target.
     pub fn tls(&self) -> Option<(TlsPeer, &straumr_tls::tls::Error)> {
         let (peer, error) = match self {
             Self::OriginTls(error) => (TlsPeer::Origin, error),
             Self::ProxyTls { source, .. } => (TlsPeer::Proxy, source),
+            // To the client that fetched it, that server was the origin.
+            #[cfg(feature = "pac")]
+            Self::PacLookup { cause, .. } => {
+                return cause
+                    .http()?
+                    .tls()
+                    .map(|(_, error)| (TlsPeer::PacServer, error));
+            }
             _ => return None,
         };
         Some((peer, straumr_tls::tls::Error::of(error)?))
@@ -280,14 +292,36 @@ pub enum ProxyTlsFault {
 pub enum PacDiscovery {
     Named,
     Inline,
-    Wpad,
+    /// By discovery, which ended at this candidate. `None` if it failed before it had
+    /// one, such as when it could not read the DHCP lease, and for the engine of the
+    /// system, which does not say.
+    Wpad(Option<WpadCandidate>),
 }
 
-/// The stage and redacted reason for a PAC failure.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// An address that discovery asked for a script. Those before it had none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum WpadCandidate {
+    /// The network named it in a DHCP lease.
+    Lease {
+        /// Among all that were leased, from zero, as NetworkManager lists them.
+        index: usize,
+    },
+    /// The host `wpad` in a domain of this machine.
+    Guess {
+        /// Zero for the nearest domain, and one more for each parent.
+        index: usize,
+    },
+}
+
+/// The stage of a PAC lookup that failed, and why.
+#[derive(Debug)]
 #[non_exhaustive]
 pub enum PacFailureCause {
-    Unreachable,
+    /// There is no way to the server of a script that was named. It is an error only
+    /// for [`Resolver::pac_url`](crate::Resolver::pac_url) and with
+    /// [`PacFailure::Error`](crate::PacFailure::Error).
+    Unreachable(PacUnreachable),
     /// Discovery could not find out where to look.
     Discovery(WpadFailure),
     Fetch(PacFetchFailure),
@@ -295,10 +329,41 @@ pub enum PacFailureCause {
     Native(NativePacFailure),
 }
 
+/// How it is known that a script cannot be reached.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum PacUnreachable {
+    /// The request for it got no connection, or that ended without a word.
+    #[cfg(feature = "pac")]
+    Http(straumr_http::Error),
+    /// The engine of the system says so. For WinHTTP that covers a server that
+    /// answered with 404.
+    Native(NativePacFailure),
+}
+
+impl PacFailureCause {
+    /// What became of the HTTP request for the script, if that is what failed. Its
+    /// [`origin`](straumr_http::Error::origin) is left out.
+    #[cfg(feature = "pac")]
+    pub fn http(&self) -> Option<&straumr_http::Error> {
+        match self {
+            Self::Unreachable(PacUnreachable::Http(error))
+            | Self::Fetch(PacFetchFailure::Http(error)) => Some(error),
+            _ => None,
+        }
+    }
+}
+
 impl fmt::Display for PacFailureCause {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unreachable => f.write_str("the script cannot be reached"),
+            #[cfg(feature = "pac")]
+            Self::Unreachable(PacUnreachable::Http(_)) => {
+                f.write_str("the script cannot be reached")
+            }
+            Self::Unreachable(PacUnreachable::Native(why)) => {
+                write!(f, "the script cannot be reached: {why}")
+            }
             Self::Discovery(why) => write!(f, "discovery: {why}"),
             Self::Fetch(why) => write!(f, "fetch: {why}"),
             Self::Evaluate(why) => write!(f, "evaluation: {why}"),
@@ -307,7 +372,44 @@ impl fmt::Display for PacFailureCause {
     }
 }
 
-impl std::error::Error for PacFailureCause {}
+impl std::error::Error for PacFailureCause {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            #[cfg(feature = "pac")]
+            Self::Unreachable(PacUnreachable::Http(error))
+            | Self::Fetch(PacFetchFailure::Http(error)) => Some(error),
+            Self::Discovery(WpadFailure::Lease(why)) => why.source(),
+            Self::Discovery(WpadFailure::Domain { cause, .. })
+            | Self::Fetch(PacFetchFailure::File(cause)) => cause.source(),
+            Self::Unreachable(_) | Self::Fetch(_) | Self::Evaluate(_) | Self::Native(_) => None,
+        }
+    }
+}
+
+/// What a failure to read something says, and so for how long it is remembered.
+#[cfg(any(unix, windows, feature = "pac"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Says {
+    /// Something of what was read. The next one would find the same.
+    Source,
+    /// That there was too little time. A lookup that had spent a part of its own
+    /// elsewhere says nothing by that.
+    Time,
+    /// Something of this process alone.
+    Here,
+}
+#[cfg(any(unix, windows, feature = "pac"))]
+impl Says {
+    /// Whether the next lookup is to be told as well. `whole` if this one had all of
+    /// its time.
+    pub(crate) fn lasts(self, whole: bool) -> bool {
+        match self {
+            Self::Source => true,
+            Self::Time => whole,
+            Self::Here => false,
+        }
+    }
+}
 
 /// A closed list of reasons, each with its fixed text.
 macro_rules! reasons {
@@ -344,6 +446,11 @@ reasons! {
         TargetPort => "target port",
         TargetHost => "target host",
         TargetUrl => "target URL",
+        /// An empty name, one with `=`, or a zero byte, in the
+        /// [environment for the helpers](crate::ResolverBuilder::helper_environment).
+        HelperVariable => "environment variable for the settings helpers",
+        /// That environment has no `PATH` with an absolute directory.
+        HelperPath => "PATH for the settings helpers",
         /// The request URI a Digest answer covers cannot go in a header.
         RequestUri => "request URI",
         EmptyRouteList => "empty route list",
@@ -483,32 +590,101 @@ reasons! {
     }
 }
 
-reasons! {
-    /// Why discovery could not find out where this network has its PAC script.
-    WpadFailure {
-        ReaderStart => "the discovery reader could not start",
-        LeaseDeadline => "the DHCP lease was not read in time",
-        Lease => "the DHCP lease cannot be read",
-        DomainDeadline => "the domain of this host was not read in time",
-        Domain => "the domain of this host cannot be read",
-        /// Too many other reads have not come back yet. This one was not begun.
-        ReaderCapacity => "too many other reads have not come back",
+/// Why discovery could not find out where this network has its PAC script.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum WpadFailure {
+    /// `nmcli` did not give the DHCP lease.
+    Lease(SettingsProgramFailure),
+    /// The domain of this host is not known.
+    Domain {
+        /// `None` if it is not known which, such as when they were not read in time.
+        file: Option<HostFile>,
+        cause: FileFailure,
+    },
+}
+impl fmt::Display for WpadFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Lease(why) => write!(
+                f,
+                "the DHCP lease cannot be read ({}: {why})",
+                SettingsHelper::Nmcli
+            ),
+            Self::Domain { file, cause } => {
+                f.write_str("the domain of this host cannot be read (")?;
+                match file {
+                    Some(file) => write!(f, "{file} {cause})"),
+                    None => write!(f, "its source {cause})"),
+                }
+            }
+        }
     }
 }
 
 reasons! {
-    /// Why a PAC script could not be fetched.
-    PacFetchFailure {
-        ReaderStart => "the script reader could not start",
-        Deadline => "the fetch deadline expired",
-        Location => "script location",
-        FileUnreadable => "the script file cannot be read",
-        /// Too many other reads have not come back yet. This one was not begun.
-        ReaderCapacity => "too many other reads have not come back",
-        TooLong => "the script is too long",
-        Redirect => "the script redirect could not be followed",
-        Failed => "the script cannot be fetched",
-        Refused => "the script server refused",
+    /// Where discovery reads the name and the domain of this host.
+    HostFile {
+        KernelHostname => "/proc/sys/kernel/hostname",
+        EtcHostname => "/etc/hostname",
+        ResolvConf => "/etc/resolv.conf",
+    }
+}
+
+/// Why a PAC script could not be fetched.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum PacFetchFailure {
+    /// It is no URL that a script can be fetched from.
+    Location,
+    /// The time for the lookup was over before the fetch began.
+    Deadline,
+    /// That of a `file` URL.
+    File(FileFailure),
+    /// The server answered with this status and no script.
+    Status(http::StatusCode),
+    /// The server names another place that nobody goes to.
+    #[cfg(feature = "pac")]
+    Redirect {
+        status: http::StatusCode,
+        refusal: straumr_http::RedirectRefusal,
+    },
+    /// The server used a content coding that the client does not know.
+    ContentCoding,
+    /// The server has more than 1 MiB.
+    TooLong,
+    /// The request failed, or the rest of its answer did not come. The error says
+    /// whether the time for the lookup [ended](straumr_http::Error::is_timeout) it and
+    /// whether the server had [redirected](straumr_http::Error::redirected) it before.
+    /// If the system gave up on a silent address before that, the kind is
+    /// [`Connect`](straumr_http::ErrorKind::Connect), over a [`DialError::Silent`].
+    #[cfg(feature = "pac")]
+    Http(straumr_http::Error),
+}
+impl fmt::Display for PacFetchFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Location => f.write_str("script location"),
+            Self::Deadline => f.write_str("no time was left for it"),
+            Self::File(why) => write!(f, "the script file {why}"),
+            Self::Status(status) => write!(
+                f,
+                "the script server answered with HTTP {}",
+                status.as_u16()
+            ),
+            #[cfg(feature = "pac")]
+            Self::Redirect { status, .. } => {
+                write!(
+                    f,
+                    "the script server's redirect (HTTP {}) was not followed",
+                    status.as_u16()
+                )
+            }
+            Self::ContentCoding => f.write_str("the script has a content coding that is not known"),
+            Self::TooLong => f.write_str("the script is too long"),
+            #[cfg(feature = "pac")]
+            Self::Http(_) => f.write_str("the script cannot be fetched"),
+        }
     }
 }
 
@@ -580,17 +756,12 @@ impl fmt::Display for NativePacFailure {
 pub enum SettingsHelper {
     Gsettings,
     Nmcli,
-    #[cfg(test)]
-    #[doc(hidden)]
-    Test(&'static str),
 }
 impl fmt::Display for SettingsHelper {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Gsettings => "gsettings",
             Self::Nmcli => "nmcli",
-            #[cfg(test)]
-            Self::Test(program) => program,
         })
     }
 }
@@ -615,6 +786,40 @@ pub enum SettingsProgramFailure {
     InvalidUtf8,
     /// It ended with this exit code, or by a signal if there is none.
     Exit(Option<i32>),
+}
+
+impl SettingsProgramFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Spawn(error)
+            | Self::WorkerStart(error)
+            | Self::ReadOutput(Some(error))
+            | Self::Wait(error) => Some(error),
+            Self::Stopped
+            | Self::MissingOutput
+            | Self::ReaderCapacity
+            | Self::ReadOutput(None)
+            | Self::Deadline
+            | Self::OutputLimit
+            | Self::InvalidUtf8
+            | Self::Exit(_) => None,
+        }
+    }
+
+    #[cfg(any(unix, windows, feature = "pac"))]
+    pub(crate) fn says(&self) -> Says {
+        match self {
+            Self::ReaderCapacity | Self::WorkerStart(_) | Self::Stopped => Says::Here,
+            Self::Deadline => Says::Time,
+            Self::Spawn(_)
+            | Self::MissingOutput
+            | Self::ReadOutput(_)
+            | Self::Wait(_)
+            | Self::OutputLimit
+            | Self::InvalidUtf8
+            | Self::Exit(_) => Says::Source,
+        }
+    }
 }
 
 impl fmt::Debug for SettingsProgramFailure {
@@ -704,10 +909,13 @@ impl fmt::Display for MacOsSettingsFailure {
     }
 }
 
-/// Why a file with settings gave none.
+/// Why a file gave nothing: one with settings, one with a PAC script, or one that
+/// this host has its name or domain in.
 #[non_exhaustive]
-pub enum SettingsFileFailure {
+pub enum FileFailure {
     /// What the system said. A `TimedOut` in it is the system's as well.
+    Open(io::Error),
+    /// The same, after it was opened.
     Read(io::Error),
     /// There was no thread to read it on.
     WorkerStart(io::Error),
@@ -717,14 +925,37 @@ pub enum SettingsFileFailure {
     ReaderCapacity,
     /// The time for the lookup was over.
     Deadline,
-    /// The files have more than 1 MiB together.
+    /// It has more than 1 MiB, or the settings files have together.
     TooLong,
     InvalidUtf8,
 }
 
-impl fmt::Debug for SettingsFileFailure {
+impl FileFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Open(error) | Self::Read(error) | Self::WorkerStart(error) => Some(error),
+            Self::Stopped
+            | Self::ReaderCapacity
+            | Self::Deadline
+            | Self::TooLong
+            | Self::InvalidUtf8 => None,
+        }
+    }
+
+    #[cfg(any(unix, windows, feature = "pac"))]
+    pub(crate) fn says(&self) -> Says {
+        match self {
+            Self::ReaderCapacity | Self::WorkerStart(_) | Self::Stopped => Says::Here,
+            Self::Deadline => Says::Time,
+            Self::Open(_) | Self::Read(_) | Self::TooLong | Self::InvalidUtf8 => Says::Source,
+        }
+    }
+}
+
+impl fmt::Debug for FileFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::Open(e) => return f.debug_tuple("Open").field(&SafeDebug(e)).finish(),
             Self::Read(e) => return f.debug_tuple("Read").field(&SafeDebug(e)).finish(),
             Self::WorkerStart(e) => {
                 return f.debug_tuple("WorkerStart").field(&SafeDebug(e)).finish();
@@ -738,9 +969,10 @@ impl fmt::Debug for SettingsFileFailure {
     }
 }
 
-impl fmt::Display for SettingsFileFailure {
+impl fmt::Display for FileFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::Open(_) => "could not be opened",
             Self::Read(_) => "could not be read",
             Self::WorkerStart(_) => "there was no thread to read it",
             Self::Stopped => "reading it was broken off",
@@ -898,7 +1130,19 @@ impl fmt::Display for Error {
             Self::PacLookup { discovery, .. } => f.write_str(match discovery {
                 PacDiscovery::Named => "the named PAC script gave no route",
                 PacDiscovery::Inline => "the given PAC script gave no route",
-                PacDiscovery::Wpad => "discovery of a PAC script gave no route",
+                PacDiscovery::Wpad(None) => "discovery of a PAC script gave no route",
+                PacDiscovery::Wpad(Some(WpadCandidate::Lease { index })) => {
+                    return write!(
+                        f,
+                        "the PAC script that the network named gave no route (index {index})"
+                    );
+                }
+                PacDiscovery::Wpad(Some(WpadCandidate::Guess { index })) => {
+                    return write!(
+                        f,
+                        "the PAC script at a guessed address gave no route (index {index})"
+                    );
+                }
             }),
             Self::Script(what) => write!(f, "proxy auto-configuration failed: {what}"),
             Self::MissingEngine => {
@@ -916,19 +1160,10 @@ impl std::error::Error for Error {
             Self::SystemRead(error) => Some(error.as_ref()),
             Self::Entropy(error) => Some(error),
             Self::LoginProvider(error) | Self::LoginDenied(error) => Some(&**error),
-            Self::PacLookup { cause, .. } => Some(cause),
-            Self::SettingsProgram {
-                cause:
-                    SettingsProgramFailure::Spawn(error)
-                    | SettingsProgramFailure::WorkerStart(error)
-                    | SettingsProgramFailure::ReadOutput(Some(error))
-                    | SettingsProgramFailure::Wait(error),
-                ..
-            }
-            | Self::MacOsSettings(MacOsSettingsFailure::WorkerStart(error))
-            | Self::KdeSettings(
-                SettingsFileFailure::Read(error) | SettingsFileFailure::WorkerStart(error),
-            ) => Some(error),
+            Self::PacLookup { cause, .. } => Some(cause.as_ref()),
+            Self::SettingsProgram { cause, .. } => cause.source(),
+            Self::KdeSettings(cause) => cause.source(),
+            Self::MacOsSettings(MacOsSettingsFailure::WorkerStart(error)) => Some(error),
             Self::Dial { source, .. } => Some(source),
             Self::Io(e)
             | Self::NotReady(e)
@@ -936,9 +1171,7 @@ impl std::error::Error for Error {
             | Self::OriginTlsSetup(e)
             | Self::ProxyTlsSetup(e)
             | Self::ProxyTls { source: e, .. } => Some(e),
-            Self::SettingsProgram { .. }
-            | Self::KdeSettings(_)
-            | Self::MacOsSettings(_)
+            Self::MacOsSettings(_)
             | Self::Invalid(_)
             | Self::Unsupported(_)
             | Self::InvalidEnvironment(_)
@@ -1086,6 +1319,13 @@ mod tests {
         }
     }
 
+    fn lookup(cause: PacFailureCause) -> Error {
+        Error::PacLookup {
+            discovery: PacDiscovery::Wpad(None),
+            cause: Arc::new(cause),
+        }
+    }
+
     /// What a factory, a resolver or a provider says is for whoever asks.
     #[test]
     fn foreign_text_is_in_no_debug_and_no_display() {
@@ -1112,7 +1352,17 @@ mod tests {
                 program: SettingsHelper::Nmcli,
                 cause: SettingsProgramFailure::Spawn(foreign()),
             })),
-            Error::KdeSettings(SettingsFileFailure::Read(foreign())),
+            Error::KdeSettings(FileFailure::Read(foreign())),
+            lookup(PacFailureCause::Discovery(WpadFailure::Lease(
+                SettingsProgramFailure::Wait(foreign()),
+            ))),
+            lookup(PacFailureCause::Discovery(WpadFailure::Domain {
+                file: Some(HostFile::ResolvConf),
+                cause: FileFailure::Open(foreign()),
+            })),
+            lookup(PacFailureCause::Fetch(PacFetchFailure::File(
+                FileFailure::WorkerStart(foreign()),
+            ))),
         ] {
             let shown = format!("{error:?} {error:#?} {error}");
             assert!(!shown.contains(MARKER), "{shown}");
@@ -1138,16 +1388,33 @@ mod tests {
             Error::InvalidConnect(UsageError::ReservedHeader),
             Error::Protocol(ProxyViolation::HttpResponse(PeerError::InvalidStatus)),
             Error::SystemRead(std::sync::Arc::new(Error::WinHttpSettings(5))),
-            Error::KdeSettings(SettingsFileFailure::Read(io::ErrorKind::TimedOut.into())),
+            Error::KdeSettings(FileFailure::Read(io::ErrorKind::TimedOut.into())),
             Error::Entropy(straumr_tls::rng::RngError::Unavailable),
-            Error::PacLookup {
-                discovery: PacDiscovery::Wpad,
-                cause: PacFailureCause::Unreachable,
-            },
+            lookup(PacFailureCause::Unreachable(PacUnreachable::Native(
+                NativePacFailure::WinHttp(12180),
+            ))),
+            lookup(PacFailureCause::Discovery(WpadFailure::Lease(
+                SettingsProgramFailure::Spawn(io::ErrorKind::PermissionDenied.into()),
+            ))),
+            lookup(PacFailureCause::Discovery(WpadFailure::Domain {
+                file: Some(HostFile::EtcHostname),
+                cause: FileFailure::Read(io::ErrorKind::TimedOut.into()),
+            })),
+            #[cfg(feature = "pac")]
+            lookup(PacFailureCause::Fetch(PacFetchFailure::Http(
+                straumr_http::Error::from_dial(
+                    straumr_http::ConnectStage::Dial,
+                    DialError::Local(io::ErrorKind::AddrInUse.into()),
+                ),
+            ))),
             Error::Io(io::ErrorKind::BrokenPipe.into()),
         ] {
-            let source = std::error::Error::source(&error).unwrap().to_string();
-            assert!(!error.to_string().contains(&source), "{error} / {source}");
+            let mut link: &dyn std::error::Error = &error;
+            while let Some(source) = link.source() {
+                let (this, below) = (link.to_string(), source.to_string());
+                assert!(!this.contains(&below), "{this} / {below}");
+                link = source;
+            }
         }
     }
 }

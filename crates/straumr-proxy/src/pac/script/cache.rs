@@ -4,8 +4,10 @@ mod fetch;
 
 use super::{PacScript, Runtime};
 use crate::{
-    Error, PacFailureCause as Cause, Result, ScriptFailure, Target,
+    Error, PacFailureCause as Cause, Result, ScriptFailure, Target, WpadCandidate,
+    error::Says,
     pac::{Pac, Source, parse_pac_result},
+    system::HelperEnvironment,
     tuning::pac as limits,
     work::{Allowance, Flight, Runner},
 };
@@ -16,41 +18,50 @@ use std::{
 };
 use straumr_http::Cutoff;
 
+/// What became of a source, and at which candidate if it was searched for.
+struct Judged {
+    candidate: Option<WpadCandidate>,
+    loaded: Loaded,
+}
+
 enum Loaded {
-    Script(Arc<PacScript>),
+    Script(PacScript),
+    /// A search came to no script.
     #[cfg(any(test, not(any(windows, target_os = "macos"))))]
-    /// No way to the script, or none on this network.
-    Unreachable,
-    Failed(Cause),
+    Absent,
+    /// No way to the script.
+    #[cfg(any(test, not(any(windows, target_os = "macos"))))]
+    Unreachable(Arc<Cause>),
+    Failed(Arc<Cause>),
     /// A local resource limit or a shortened deadline says nothing about
     /// the script, so whoever asks next tries again.
-    Hurried(Cause),
+    Hurried(Arc<Cause>),
 }
 impl Cause {
-    fn is_about_source(&self, whole: bool) -> bool {
+    fn says(&self) -> Says {
         use crate::{PacFetchFailure as Fetch, WpadFailure as Discovery};
         match self {
-            Self::Fetch(Fetch::ReaderCapacity | Fetch::ReaderStart)
-            | Self::Discovery(Discovery::ReaderCapacity | Discovery::ReaderStart)
-            | Self::Evaluate(
+            Self::Discovery(Discovery::Lease(why)) => why.says(),
+            Self::Discovery(Discovery::Domain { cause, .. }) | Self::Fetch(Fetch::File(cause)) => {
+                cause.says()
+            }
+            Self::Fetch(Fetch::Deadline) | Self::Evaluate(ScriptFailure::LoadTimeout) => Says::Time,
+            Self::Fetch(Fetch::Http(error)) if ran_out(error) => Says::Time,
+            Self::Evaluate(
                 ScriptFailure::WorkerCapacity
                 | ScriptFailure::WorkerStart
                 | ScriptFailure::Limit
                 | ScriptFailure::BudgetSpent
                 | ScriptFailure::CacheCapacity,
-            ) => false,
-            Self::Fetch(Fetch::Deadline)
-            | Self::Discovery(Discovery::LeaseDeadline | Discovery::DomainDeadline)
-            | Self::Evaluate(ScriptFailure::LoadTimeout) => whole,
+            ) => Says::Here,
             Self::Fetch(
                 Fetch::Location
-                | Fetch::FileUnreadable
+                | Fetch::Status(_)
+                | Fetch::Redirect { .. }
+                | Fetch::ContentCoding
                 | Fetch::TooLong
-                | Fetch::Redirect
-                | Fetch::Failed
-                | Fetch::Refused,
+                | Fetch::Http(_),
             )
-            | Self::Discovery(Discovery::Lease | Discovery::Domain)
             | Self::Evaluate(
                 ScriptFailure::TooLong
                 | ScriptFailure::Quarantined
@@ -63,33 +74,73 @@ impl Cause {
                 | ScriptFailure::UnusableAnswer,
             )
             | Self::Native(_)
-            | Self::Unreachable => true,
+            | Self::Unreachable(_) => Says::Source,
         }
     }
 }
 
+/// Whether nobody answered the request for a script in time. Another one with more of
+/// it could find an answer, and whoever is silent is not known to be gone.
+fn ran_out(error: &straumr_http::Error) -> bool {
+    use straumr_http::{ErrorKind, socket::DialError};
+    match own_error(error) {
+        Some(Error::Timeout { .. }) => true,
+        // The system gave up on an address that did not answer.
+        Some(Error::Dial { source, .. }) => matches!(source, DialError::Silent(_)),
+        _ => error.kind() == ErrorKind::TotalTimeout,
+    }
+}
+
+/// What this crate's connector has said under an error of the HTTP client.
+fn own_error(error: &straumr_http::Error) -> Option<&Error> {
+    std::error::Error::source(error)
+        .and_then(|source| source.downcast_ref::<crate::ConnectError>())
+        .map(crate::ConnectError::error)
+}
+
 impl Loaded {
+    fn failed(why: Cause) -> Self {
+        Self::Failed(Arc::new(why))
+    }
+
     fn on(self, whole: bool) -> Self {
         match self {
-            Self::Failed(why) if !why.is_about_source(whole) => Self::Hurried(why),
+            Self::Failed(why) if !why.says().lasts(whole) => Self::Hurried(why),
             loaded => loaded,
         }
     }
 }
-type CachedScript = Arc<Flight<Loaded>>;
+type CachedScript = Arc<Flight<Judged>>;
 pub(in crate::pac) struct Cache {
     entries: Mutex<HashMap<Source, CachedScript>>,
+    /// Of each script.
     runtime: Runtime,
+    script_ttl: Duration,
+    failure_ttl: Duration,
+    /// For the lease that a search begins with.
+    helpers: HelperEnvironment,
 }
 impl Cache {
-    pub fn new(clock: Arc<dyn straumr_http::Clock>, tuning: crate::PacTuning) -> Self {
+    pub fn new(
+        clock: Arc<dyn straumr_http::Clock>,
+        tuning: crate::PacTuning,
+        helpers: HelperEnvironment,
+    ) -> Self {
+        let crate::PacTuning {
+            script,
+            script_ttl,
+            failure_ttl,
+        } = tuning;
         Self {
             entries: Mutex::default(),
             runtime: Runtime {
                 clock,
-                tuning,
+                tuning: script,
                 dates: None,
             },
+            script_ttl,
+            failure_ttl,
+            helpers,
         }
     }
 
@@ -101,12 +152,12 @@ impl Cache {
             // Asked first: a load can end, and let go, in between.
             let held = Arc::get_mut(entry).is_none();
             match entry.done() {
-                Some((at, loaded)) => {
+                Some((at, judged)) => {
                     now.saturating_duration_since(at)
-                        < match loaded {
-                            Loaded::Script(_) => self.runtime.tuning.script_ttl,
+                        < match judged.loaded {
+                            Loaded::Script(_) => self.script_ttl,
                             Loaded::Hurried(_) => Duration::ZERO,
-                            _ => self.runtime.tuning.failure_ttl,
+                            _ => self.failure_ttl,
                         }
                 }
                 // Every caller gave up before the script was asked for.
@@ -140,7 +191,10 @@ impl Cache {
     pub fn searched(&self, failure: Option<Cause>) {
         let entry = self.entry(&Source::Detect).unwrap();
         let mut time = Allowance::new(Arc::clone(&self.runtime.clock), Duration::MAX);
-        let loaded = move |_: &Cutoff| failure.map_or(Loaded::Unreachable, Loaded::Failed);
+        let loaded = move |_: &Cutoff| Judged {
+            candidate: None,
+            loaded: failure.map_or(Loaded::Absent, Loaded::failed),
+        };
         futures_lite::future::block_on(entry.join(&Runner::Caller, &mut time, loaded));
     }
 
@@ -164,41 +218,69 @@ impl Cache {
                 crate::ScriptFailure::BudgetSpent,
             )));
         }
-        let (named, runtime) = (source.clone(), self.runtime.clone());
+        let (named, runtime, helpers) =
+            (source.clone(), self.runtime.clone(), self.helpers.clone());
+        // Of whoever has the load run, also for those who join with more time.
         let whole = time.is_whole();
-        let load = move |budget: &Cutoff| load_source(&named, budget, &runtime).on(whole);
-        match entry.join(runner, time, load).await {
+        let load = move |budget: &Cutoff| {
+            let judged = load_source(&named, budget, &runtime, &helpers);
+            Judged {
+                loaded: judged.loaded.on(whole),
+                ..judged
+            }
+        };
+        let judged = entry.join(runner, time, load).await;
+        match &judged.loaded {
             Loaded::Script(script) => script
                 .find_on(target, runner, time)
                 .await
                 .and_then(|answer| parse_pac_result(&answer))
                 .map(Pac::Routes)
                 .map_err(|error| match error {
-                    Error::Script(why) => source.failure(crate::PacFailureCause::Evaluate(why)),
+                    Error::Script(why) => source.failure_at(judged.candidate, Cause::Evaluate(why)),
                     other => other,
                 }),
             #[cfg(any(test, not(any(windows, target_os = "macos"))))]
-            Loaded::Unreachable => Ok(Pac::Unreachable),
-            Loaded::Failed(why) | Loaded::Hurried(why) => Err(source.failure(*why)),
+            Loaded::Absent => Ok(Pac::Absent),
+            #[cfg(any(test, not(any(windows, target_os = "macos"))))]
+            Loaded::Unreachable(why) => Ok(Pac::Unreachable(Arc::clone(why))),
+            Loaded::Failed(why) | Loaded::Hurried(why) => {
+                Err(source.failure_at(judged.candidate, Arc::clone(why)))
+            }
         }
     }
 }
-fn load_source(source: &Source, budget: &Cutoff, runtime: &Runtime) -> Loaded {
-    match source {
+fn load_source(
+    source: &Source,
+    budget: &Cutoff,
+    runtime: &Runtime,
+    helpers: &HelperEnvironment,
+) -> Judged {
+    let loaded = match source {
         Source::Text(text) => load_text(text, budget, runtime),
         #[cfg(any(test, not(any(windows, target_os = "macos"))))]
         Source::Location(url) => fetch::load_named(url, budget, runtime),
         #[cfg(any(test, not(any(windows, target_os = "macos"))))]
-        Source::Detect => fetch::search(crate::pac::wpad::discover(budget), budget, runtime),
+        Source::Detect => {
+            let candidates = crate::pac::wpad::discover(budget, helpers);
+            return fetch::search(candidates, budget, runtime);
+        }
         #[cfg(all(not(test), windows))]
-        Source::Location(_) | Source::Detect => unreachable!("native PAC handles remote sources"),
+        Source::Location(_) | Source::Detect => {
+            let _ = helpers;
+            unreachable!("native PAC handles remote sources")
+        }
+    };
+    Judged {
+        candidate: None,
+        loaded,
     }
 }
 fn load_text(text: &str, budget: &Cutoff, runtime: &Runtime) -> Loaded {
     match PacScript::load(text, budget.left(), budget, runtime.clone()) {
-        Ok(script) => Loaded::Script(Arc::new(script)),
-        Err(Error::Script(why)) => Loaded::Failed(Cause::Evaluate(why)),
-        Err(_) => Loaded::Failed(Cause::Evaluate(ScriptFailure::Engine)),
+        Ok(script) => Loaded::Script(script),
+        Err(Error::Script(why)) => Loaded::failed(Cause::Evaluate(why)),
+        Err(_) => Loaded::failed(Cause::Evaluate(ScriptFailure::Engine)),
     }
 }
 

@@ -39,11 +39,11 @@ pub use crate::bypass::{Bypass, Dialect};
 pub use crate::connector::{BlockingTunnel, ProxyConnector, Tunnel};
 pub use crate::drive::{Progress, drive};
 pub use crate::error::{
-    ConnectStep, DialStep, DialTarget, Error, HttpViolation, InvalidInput, Invariant,
-    MacOsSettingsFailure, Misuse, NativeErrorDomain, NativePacFailure, NtlmViolation, PacDiscovery,
-    PacFailureCause, PacFetchFailure, ProxyTlsFault, ProxyViolation, Result, ScriptFailure,
-    SettingsFileFailure, SettingsHelper, SettingsProgramFailure, SocksViolation, TimeLimit,
-    UnsupportedFeature, WpadFailure,
+    ConnectStep, DialStep, DialTarget, Error, FileFailure, HostFile, HttpViolation, InvalidInput,
+    Invariant, MacOsSettingsFailure, Misuse, NativeErrorDomain, NativePacFailure, NtlmViolation,
+    PacDiscovery, PacFailureCause, PacFetchFailure, PacUnreachable, ProxyTlsFault, ProxyViolation,
+    Result, ScriptFailure, SettingsHelper, SettingsProgramFailure, SocksViolation, TimeLimit,
+    UnsupportedFeature, WpadCandidate, WpadFailure,
 };
 pub use crate::handshake::{Handshake, Limits, Step};
 #[cfg(feature = "http-connector")]
@@ -77,4 +77,4 @@ pub use straumr_tls;
 pub use url::Url;
 
 #[cfg(feature = "pac")]
-pub use crate::tuning::PacTuning;
+pub use crate::tuning::{PacScriptTuning, PacTuning};

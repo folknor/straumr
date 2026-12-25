@@ -225,6 +225,8 @@ impl ErrorKind {
             (TlsPeer::Origin, false) => Self::OriginTls,
             (TlsPeer::Proxy, true) => Self::ProxyCertificate,
             (TlsPeer::Proxy, false) => Self::ProxyTls,
+            // To find a proxy is a part of using one.
+            (TlsPeer::PacServer, _) => Self::Proxy,
         }
     }
 }
@@ -613,8 +615,8 @@ impl Error {
         self.connect_stage
     }
 
-    /// The TLS error behind this one, and whether it is of the TLS with the origin
-    /// or with a proxy. `None` if there is none or if it is not known whose it is,
+    /// The TLS error behind this one, and whether it is of the TLS with the origin,
+    /// with a proxy or with the server of a PAC script. `None` if there is none or if it is not known whose it is,
     /// as for a custom connector that does not say so in
     /// [`Transport::tls_peer`](crate::Transport::tls_peer).
     ///
@@ -630,6 +632,24 @@ impl Error {
     /// a request that could not be made: there was no hop.
     pub fn origin(&self) -> Option<&url::Origin> {
         self.origin.as_deref()
+    }
+
+    /// The same failure without [`Self::origin`], for whoever passes it on to somebody
+    /// who is not to learn where the request went. The [lost
+    /// attempts](Self::lost_attempts) lose theirs too, and so does an error of this type
+    /// that is the direct [`source`](std::error::Error::source), as a total timeout
+    /// has it. What somebody else wrapped or wrote into a cause stays as it is.
+    pub fn without_origin(mut self) -> Self {
+        self.origin = None;
+        if let Some(cause) = &mut self.source
+            && let Some(inner) = cause.error().and_then(|error| error.downcast_ref::<Self>())
+        {
+            cause.error = Some(Arc::new(inner.clone().without_origin()));
+        }
+        if let Some(lost) = &mut self.lost {
+            *lost = Arc::new(lost.iter().cloned().map(Self::without_origin).collect());
+        }
+        self
     }
 
     /// The HTTP/2 stream, once assigned. HTTP/1 has no stream identifier.
@@ -1219,6 +1239,11 @@ mod tests {
                 assert!(error.source().unwrap().is::<io::Error>());
             }
         }
+        let script = Error::from_tls(
+            TlsPeer::PacServer,
+            io::Error::other(TlsError::HandshakeFailure),
+        );
+        assert_eq!(script.kind(), ErrorKind::Proxy);
         // The connection under it, and what TLS under the TLS said.
         let error = Error::from_tls(Origin, io::Error::from(io::ErrorKind::BrokenPipe));
         assert_eq!((error.kind(), error.tls()), (ErrorKind::OriginTls, None));
@@ -1316,6 +1341,39 @@ mod tests {
             let outer = total.behind_total(end);
             assert!(outer.source().unwrap().is::<Error>());
         }
+    }
+
+    /// Also of what the total timeout replaced and of the attempts before.
+    #[test]
+    fn an_error_can_do_without_its_origin() {
+        let origin = Arc::new(url::Url::parse("https://o.invalid/").unwrap().origin());
+        let of = |error: Error, lost: &[Error]| {
+            let (stream, evidence) = crate::session::Progress::evidence(None, &[]);
+            error.of(&origin, stream, evidence, lost)
+        };
+        let lost = of(Error::new(ErrorKind::Truncated), &[]);
+        let inner = of(
+            Error::from_tls(TlsPeer::Origin, io::Error::other(TlsError::BadRecordMac)),
+            &[],
+        );
+        let whole = of(
+            inner.behind_total(Deadline::NEVER),
+            std::slice::from_ref(&lost),
+        );
+        let known = |error: &Error| {
+            let inner = error.source().unwrap().downcast_ref::<Error>().unwrap();
+            assert_eq!(inner.kind(), ErrorKind::OriginTls);
+            assert!(inner.source().unwrap().is::<io::Error>());
+            [error, inner, &error.lost_attempts()[0]].map(|error| error.origin().is_some())
+        };
+        assert_eq!(known(&whole), [true; 3]);
+        let bare = whole.clone().without_origin();
+        assert_eq!(known(&bare), [false; 3]);
+        // A copy that somebody else has keeps its own.
+        assert_eq!(known(&whole), [true; 3]);
+        assert_eq!(bare.kind(), ErrorKind::TotalTimeout);
+        assert_eq!(bare.tls(), whole.tls());
+        assert_eq!(bare.dispatch(), whole.dispatch());
     }
 
     #[test]

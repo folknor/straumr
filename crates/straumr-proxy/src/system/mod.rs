@@ -7,6 +7,7 @@ use straumr_http::Cutoff;
 
 #[cfg(target_os = "macos")]
 pub(crate) mod cfnetwork;
+mod helpers;
 #[cfg(any(target_os = "macos", test))]
 mod macos;
 #[cfg(any(target_os = "macos", test))]
@@ -30,6 +31,7 @@ pub(crate) mod winhttp;
 #[cfg(any(windows, test))]
 mod wininet;
 
+pub(crate) use helpers::HelperEnvironment;
 #[cfg(all(unix, not(target_os = "macos")))]
 pub(crate) use posix::{DesktopEnvironment, read as read_posix};
 
@@ -152,8 +154,10 @@ impl SystemSettings {
     ///
     /// On Unix desktops other than macOS this standalone read samples the
     /// desktop environment on each call. A resolver instead captures desktop
-    /// selection and KDE variables at construction. In both cases helpers
-    /// inherit the application environment at spawn, with locale overrides.
+    /// selection and KDE variables at construction. Here helpers inherit the
+    /// environment of the application as it is when they start, with locale
+    /// overrides, as they do in a resolver without a
+    /// [`helper_environment`](crate::ResolverBuilder::helper_environment).
     pub fn read(end: &Cutoff) -> Result<Option<Self>> {
         #[cfg(windows)]
         {
@@ -167,7 +171,7 @@ impl SystemSettings {
         #[cfg(all(unix, not(target_os = "macos")))]
         {
             let vars = posix::DesktopEnvironment::from_vars(std::env::vars_os().collect());
-            posix::read(end, &vars)
+            posix::read(end, &vars, &HelperEnvironment::default())
         }
         #[cfg(not(any(windows, unix)))]
         {

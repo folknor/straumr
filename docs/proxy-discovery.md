@@ -163,12 +163,27 @@ Credentials in a proxy URL are percent-decoded. In a username or password:
 
 ## System settings
 
-Desktop helper programs (`gsettings`, `nmcli`) run in the
-application's environment (inheriting `PATH` and desktop session variables,
-with `LC_ALL=C.UTF-8` and `LANGUAGE` removed). `ResolverBuilder::environment`
-controls proxy variables and desktop selection (`XDG_CURRENT_DESKTOP`,
-`XDG_CONFIG_DIRS`, `XDG_CONFIG_HOME`, `HOME`), not helper process environments;
-use `settings(SettingsSource::reader(read))` to replace helper reads.
+Desktop helper programs (`gsettings`, `nmcli`) inherit the application's
+environment, `PATH` and the desktop session included, as it is each time one starts.
+`LC_ALL` is always `C.UTF-8` and `LANGUAGE` is removed. Without a `PATH` the system
+looks where it does for any program. Two settings of the resolver bear on this, and
+neither affects the other:
+
+- `ResolverBuilder::environment` controls proxy variables and desktop selection
+  (`XDG_CURRENT_DESKTOP`, `XDG_CONFIG_DIRS`, `XDG_CONFIG_HOME`, `HOME`), and never
+  reaches a helper.
+- `ResolverBuilder::helper_environment` replaces what helpers inherit, for settings reads
+  and for the DHCP lease of [WPAD](#wpad). A resolver that outlives a desktop session
+  then keeps asking the one it was made in. They get the given variables, with
+  the same `LC_ALL` and without `LANGUAGE`, and nothing else of the application, so include what the programs need, such as `DBUS_SESSION_BUS_ADDRESS` and
+  `XDG_RUNTIME_DIR`. Programs are looked for in the absolute directories of the given
+  `PATH`, which are also all that they get of it. An environment without one is refused,
+  since a program that is not found counts as a desktop that is not in use. The
+  variables are kept as long as the resolver, with every secret among them. It has no
+  effect on Windows and macOS, which run no helper.
+
+Use `settings(SettingsSource::reader(read))` to replace settings reads. A search with
+WPAD still asks `nmcli` for the lease. `SystemSettings::read` always inherits.
 
 A missing helper or non-zero exit counts as nothing to read, with exceptions
 for missing NetworkManager profiles and for [WPAD](#wpad) lease discovery.
@@ -323,7 +338,7 @@ Windows included, it requires `pac`. Without it the lookup fails with
 
 Boa bounds execution time, loop iterations (20,000,000), recursion depth (400),
 `shExpMatch` glob work, and DNS lookups per call (32), and quarantines
-timed-out script workers (`PacTuning::quarantine`, default 30 seconds). **Boa
+timed-out script workers (`PacScriptTuning::quarantine`, default 30 seconds). **Boa
 has no memory limit**, and scripts run inside your process. With WPAD enabled,
 anyone who answers DHCP or `http://wpad.<domain>/wpad.dat` (without TLS)
 supplies that script. Leave `pac` or WPAD discovery disabled on untrusted
@@ -348,6 +363,25 @@ worker, a thread that could not start, a deadline that other work had already us
 of, or a host function shortage during loading (`ScriptFailure::Limit`). Boa's
 execution limits, such as the loop count during loading, produce
 `ScriptFailure::ExecutionLimit` and are remembered for the failure TTL.
+
+### What a failure says
+
+A lookup that fails over a script is an `Error::PacLookup`. Its `discovery` says how the
+script was selected, for a script that the portable search found or stopped at also as
+which one: `PacDiscovery::Wpad(Some(WpadCandidate::Guess { index: 1 }))` is the second
+nearest domain. Its `cause` has the stage and the evidence:
+
+- `PacFailureCause::Fetch`: the HTTP status, the refused redirect, the
+  `straumr_http::Error` of the request, or what the system said of the file.
+- `PacFailureCause::Unreachable`: the same error of the request, or the code of the
+  engine of the system.
+- `PacFailureCause::Discovery`: why `nmcli` gave no lease, or which file with the name or
+  the domain of this host could not be read and why.
+
+`Error::tls()` gives a failure of TLS with the server of the script as that of
+`TlsPeer::PacServer`. None of these says where a script is or how this host is called: the
+error of the request has no `origin()`. All lookups that share a failed load, or meet it while
+it is remembered, get the same cause.
 
 ### How the engines differ
 
@@ -376,10 +410,12 @@ execution limits, such as the loop count during loading, produce
   codes `1` and `2`). Other codes return `NativePacFailure::CfNetwork`, and
   so does every code for a script given as text, which has no server to reach: no
   failure of such a script permits fallback.
-- **Redirects to unreachable hosts**: Boa follows up to 3 redirects and reports
-  `PacFetchFailure::Redirect` when a reachable PAC server redirects to an
-  unreachable destination. WinHTTP and CFNetwork do not distinguish that from
-  an unreachable PAC server.
+- **Redirects to unreachable hosts**: Boa follows up to 3 redirects. When a reachable
+  PAC server redirects to an unreachable destination, that is a
+  `PacFetchFailure::Http` whose error says `redirected()`, and never permits fallback.
+  One redirect too many, or one to no usable URL, is a `PacFetchFailure::Redirect`.
+  WinHTTP and CFNetwork do not distinguish an unreachable destination from an
+  unreachable PAC server.
 - **Fetching and TLS**: Boa fetches `http://`, `https://`, and `file://`
   scripts directly (up to 1 MiB, without proxy credentials). HTTPS PAC fetches
   use the compiled-in root sets; `with_proxy_tls` and `with_origin_tls` do not

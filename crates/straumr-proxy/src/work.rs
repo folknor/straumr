@@ -61,19 +61,36 @@ pub(crate) enum Runner {
     Pool(Arc<Semaphore>),
 }
 
-/// What work that is done one at a time is claimed by.
+/// What work that is done one at a time is claimed by. It has what that work needs
+/// to have for itself, and there is no way to it without the turn.
 #[derive(Default)]
-pub(crate) struct Turn {
+pub(crate) struct Turn<W = ()> {
     /// Held by the one caller for the pool that is getting its claim together.
     admission: Gate<()>,
     /// Held while the work runs, on the pool or on a caller's thread.
-    running: Arc<Gate<()>>,
+    running: Arc<Gate<W>>,
 }
 
-/// The right to run a piece of blocking work, given back when it ends.
-pub(crate) struct Claim {
+impl<W> Turn<W> {
+    #[cfg(feature = "pac")]
+    pub(crate) fn new(own: W) -> Self {
+        Self {
+            admission: Gate::default(),
+            running: Arc::new(Gate::new(own)),
+        }
+    }
+
+    /// For work on the thread that asked, which needs no place.
+    pub(crate) async fn enter(&self) -> MutexGuardArc<W> {
+        self.running.lock_arc().await
+    }
+}
+
+/// The right to run a piece of blocking work, given back when it ends. `T` is
+/// the turn, or nothing for work that needs none.
+pub(crate) struct Claim<T> {
     places: Option<(SemaphoreGuardArc, SemaphoreGuard<'static>)>,
-    _turn: Option<MutexGuardArc<()>>,
+    turn: T,
 }
 
 impl Runner {
@@ -82,38 +99,35 @@ impl Runner {
     }
 
     #[cfg(any(windows, target_os = "macos"))]
-    pub(crate) async fn claim(&self) -> Claim {
+    pub(crate) async fn claim(&self) -> Claim<()> {
         let places = match self {
             Self::Caller => None,
             Self::Pool(own) => Some((own.acquire_arc().await, LOOKUPS.acquire().await)),
         };
-        Claim {
-            places,
-            _turn: None,
-        }
+        Claim { places, turn: () }
     }
 
     /// The same for work that is done one at a time. Neither the turn nor a
     /// place is kept while waiting for the other: a caller on its own thread
     /// needs no place, so it must not wait for one that does.
-    pub(crate) async fn claim_turn(&self, turn: &Turn) -> Claim {
+    pub(crate) async fn claim_turn<W>(&self, turn: &Turn<W>) -> Claim<MutexGuardArc<W>> {
         let Self::Pool(own) = self else {
             return Claim {
                 places: None,
-                _turn: Some(turn.running.lock_arc().await),
+                turn: turn.enter().await,
             };
         };
         // With two here, each could keep taking what the other one lacks. One
         // alone only fails to get the turn when a caller's thread has it.
         let _first = turn.admission.lock().await;
         loop {
-            let running = turn.running.lock_arc().await;
+            let running = turn.enter().await;
             if let Some(place) = own.try_acquire_arc()
                 && let Some(lookup) = LOOKUPS.try_acquire()
             {
                 return Claim {
                     places: Some((place, lookup)),
-                    _turn: Some(running),
+                    turn: running,
                 };
             }
             drop(running);
@@ -121,29 +135,44 @@ impl Runner {
             if let Some(running) = turn.running.try_lock_arc() {
                 return Claim {
                     places: Some(places),
-                    _turn: Some(running),
+                    turn: running,
                 };
             }
         }
     }
 }
 
-impl Claim {
+impl<T: Send + 'static> Claim<T> {
     /// Once this has been polled the work runs to its end, and the claim is
     /// held till then, also when this is dropped. Work still queued on the
     /// pool by then is dropped instead, when a thread gets to it.
-    pub(crate) async fn run<T: Send + 'static>(
+    pub(crate) async fn run<R: Send + 'static>(
         self,
         time: &mut Allowance,
-        work: impl FnOnce(&Cutoff) -> T + Send + 'static,
-    ) -> T {
+        work: impl FnOnce(&mut T, &Cutoff) -> R + Send + 'static,
+    ) -> R {
+        self.run_then(time, work, |result| result).await
+    }
+
+    /// The same, with `after` for what follows on the work and has to be done as
+    /// surely, such as to report it to the application. By then neither a place nor
+    /// the turn is held any more, so whoever is told can start a lookup of its own.
+    /// It is not charged for.
+    pub(crate) async fn run_then<R: Send + 'static, A: Send + 'static>(
+        self,
+        time: &mut Allowance,
+        work: impl FnOnce(&mut T, &Cutoff) -> R + Send + 'static,
+        after: impl FnOnce(R) -> A + Send + 'static,
+    ) -> A {
         let own = time.clone();
         let pooled = self.places.is_some();
         let timed = move || {
-            let _claim = self;
+            let mut claim = self;
             let start = own.clock.now();
-            let result = work(&own.budget());
-            (result, own.clock.now().saturating_duration_since(start))
+            let result = work(&mut claim.turn, &own.budget());
+            let spent = own.clock.now().saturating_duration_since(start);
+            drop(claim);
+            (after(result), spent)
         };
         let (result, spent) = if pooled {
             blocking::unblock(timed).await
@@ -210,7 +239,7 @@ impl<T: Send + Sync + 'static> Flight<T> {
             && self.done.get().is_none()
         {
             let (this, clock) = (Arc::clone(self), Arc::clone(&time.clock));
-            let fill = move |budget: &Cutoff| {
+            let fill = move |_: &mut MutexGuardArc<()>, budget: &Cutoff| {
                 let started = clock.now();
                 let value = work(budget);
                 let at = clock.now();
@@ -346,7 +375,7 @@ mod tests {
     fn one_caller_at_a_time_gets_its_claim_together() {
         let runner = Runner::pool();
         let free = places(&runner);
-        let turn = Turn::default();
+        let turn: Turn = Turn::default();
         block_on(async {
             let mut held: Vec<_> = std::iter::from_fn(|| free.try_acquire_arc()).collect();
             let mut first = Box::pin(runner.claim_turn(&turn));

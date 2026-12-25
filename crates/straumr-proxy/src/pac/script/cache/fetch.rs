@@ -1,12 +1,9 @@
 //! Fetching named and discovered scripts on platforms without native PAC.
 use super::super::ENTRY_POINT;
-use super::{Cause, Loaded, Runtime, ScriptFailure, limits, load_text};
+use super::{Cause, Judged, Loaded, Runtime, ScriptFailure, limits, load_text, own_error, ran_out};
 use crate::{
-    Error,
-    aside::{
-        Unanswered, aside,
-        bounded::{Unread, read_within},
-    },
+    Error, FileFailure, PacFetchFailure, PacUnreachable, WpadCandidate,
+    aside::{aside, bounded::read_within},
     pac::wpad::{self, Candidate},
 };
 use futures_lite::{AsyncRead, AsyncWrite};
@@ -43,28 +40,38 @@ pub(super) fn search(
     candidates: impl IntoIterator<Item = wpad::Found>,
     budget: &Cutoff,
     runtime: &Runtime,
-) -> Loaded {
-    for candidate in candidates {
-        let loaded = match candidate {
-            Err(why) => Loaded::Failed(Cause::Discovery(why)),
-            Ok(Candidate::Lease(url)) if !wpad::fetchable(&url) => {
-                Loaded::Failed(Cause::Fetch(crate::PacFetchFailure::Location))
+) -> Judged {
+    for found in candidates {
+        let (candidate, loaded) = match found {
+            Err(why) => (None, Loaded::failed(Cause::Discovery(why))),
+            Ok(Candidate { at, url }) => {
+                let loaded = match at {
+                    WpadCandidate::Lease { .. } if !wpad::fetchable(&url) => {
+                        Loaded::failed(Cause::Fetch(PacFetchFailure::Location))
+                    }
+                    WpadCandidate::Lease { .. } => load_named(&url, budget, runtime),
+                    WpadCandidate::Guess { .. } => load_guessed(&url, budget, runtime),
+                };
+                (Some(at), loaded)
             }
-            Ok(Candidate::Lease(url)) => load_named(&url, budget, runtime),
-            Ok(Candidate::Guess(url)) => load_guessed(&url, budget, runtime),
         };
-        if matches!(loaded, Loaded::Failed(_) | Loaded::Hurried(_)) {
-            straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyWpadCandidateFailed);
+        match loaded {
+            Loaded::Absent | Loaded::Unreachable(_) => continue,
+            Loaded::Script(_) => {}
+            Loaded::Failed(_) | Loaded::Hurried(_) => {
+                straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyWpadCandidateFailed);
+            }
         }
-        if !matches!(loaded, Loaded::Unreachable) {
-            return loaded;
-        }
+        return Judged { candidate, loaded };
     }
     // Every candidate is judged, so the time does not matter any more.
-    Loaded::Unreachable
+    Judged {
+        candidate: None,
+        loaded: Loaded::Absent,
+    }
 }
 /// Nobody said that there is a script at this address, so its host can have
-/// nothing to do with one. `Unreachable` if it says so, or gives something
+/// nothing to do with one. `Absent` if it says so, or gives something
 /// else, also at the end of a redirect: a host that takes every name sends
 /// everybody to its front page.
 fn load_guessed(url: &str, budget: &Cutoff, runtime: &Runtime) -> Loaded {
@@ -73,9 +80,16 @@ fn load_guessed(url: &str, budget: &Cutoff, runtime: &Runtime) -> Loaded {
         Ok(document) => document,
         // Every other status says no, not now or not to you, and not that
         // there is nothing.
-        Err(FetchFailure::Status(
-            StatusCode::NOT_FOUND | StatusCode::GONE | StatusCode::MISDIRECTED_REQUEST,
-        )) => return Loaded::Unreachable,
+        Err(FetchFailure::Failed(PacFetchFailure::Status(status)))
+            if [
+                StatusCode::NOT_FOUND,
+                StatusCode::GONE,
+                StatusCode::MISDIRECTED_REQUEST,
+            ]
+            .contains(&status) =>
+        {
+            return Loaded::Absent;
+        }
         Err(failure) => return failure.into(),
     };
     let text = decode(document.bytes);
@@ -83,10 +97,12 @@ fn load_guessed(url: &str, budget: &Cutoff, runtime: &Runtime) -> Loaded {
         // `OK` runs and throws, and a typo makes a script no JavaScript, so
         // neither says which one is a script. The name of its function does.
         // What is missed is a broken script that nowhere spells that name.
-        Loaded::Failed(Cause::Evaluate(ScriptFailure::DoesNotLoad))
-            if !document.declared && !text.contains(ENTRY_POINT) =>
+        Loaded::Failed(why)
+            if matches!(*why, Cause::Evaluate(ScriptFailure::DoesNotLoad))
+                && !document.declared
+                && !text.contains(ENTRY_POINT) =>
         {
-            Loaded::Unreachable
+            Loaded::Absent
         }
         loaded => loaded,
     }
@@ -105,18 +121,17 @@ struct Document {
 }
 enum FetchFailure {
     /// There was no way to a server, or it hung up without a word.
-    Unreachable,
-    /// The server answered with this status.
-    Status(straumr_http::StatusCode),
-    Failed(crate::PacFetchFailure),
+    Unreachable(straumr_http::Error),
+    Failed(PacFetchFailure),
 }
 impl From<FetchFailure> for Loaded {
     fn from(failure: FetchFailure) -> Self {
-        Self::Failed(Cause::Fetch(match failure {
-            FetchFailure::Unreachable => return Self::Unreachable,
-            FetchFailure::Status(_) => crate::PacFetchFailure::Refused,
-            FetchFailure::Failed(why) => why,
-        }))
+        match failure {
+            FetchFailure::Unreachable(error) => {
+                Self::Unreachable(Arc::new(Cause::Unreachable(PacUnreachable::Http(error))))
+            }
+            FetchFailure::Failed(why) => Self::failed(Cause::Fetch(why)),
+        }
     }
 }
 
@@ -224,74 +239,52 @@ impl AsyncWrite for Heard {
 /// lets everyone who shares the cached result go past the script. The time is
 /// not looked at again: a late wakeup could turn a server that refused into one
 /// that was slow.
-fn judge(error: &straumr_http::Error, hung_up: bool) -> FetchFailure {
-    use std::error::Error as _;
-    use straumr_http::{ErrorKind, socket::DialError};
-    let failed = FetchFailure::Failed;
-    let own = error
-        .source()
-        .and_then(|source| source.downcast_ref::<crate::ConnectError>())
-        .map(crate::ConnectError::error);
-    let silent = match own {
-        Some(Error::Timeout { .. }) => true,
-        // The system gave up on an address that did not answer.
-        Some(Error::Dial { source, .. }) => matches!(source, DialError::Silent(_)),
-        _ => error.kind() == ErrorKind::TotalTimeout,
-    };
-    if silent {
-        return failed(crate::PacFetchFailure::Deadline);
-    }
-    // A server that answered said where to go on.
-    if error.redirected() {
-        return failed(crate::PacFetchFailure::Redirect);
-    }
+///
+/// The error goes to the application, which is not told of any host.
+fn judge(error: straumr_http::Error, hung_up: bool) -> FetchFailure {
+    use straumr_http::ErrorKind;
     let ended = matches!(
         error.kind(),
         ErrorKind::Truncated | ErrorKind::Transport | ErrorKind::ConnectionClosed
     );
-    if ended && hung_up || own.is_some_and(Error::unreachable) {
-        return FetchFailure::Unreachable;
+    // A server that answered said where to go on.
+    let unreachable = !ran_out(&error)
+        && !error.redirected()
+        && (ended && hung_up || own_error(&error).is_some_and(Error::unreachable));
+    let error = error.without_origin();
+    if unreachable {
+        FetchFailure::Unreachable(error)
+    } else {
+        FetchFailure::Failed(PacFetchFailure::Http(error))
     }
-    failed(crate::PacFetchFailure::Failed)
 }
 
 /// Nothing interrupts the read of a file whose server is gone, or of a pipe that
 /// nobody writes to, so it runs on a thread that may be left behind.
-fn read_file(
-    path: std::path::PathBuf,
-    budget: &Cutoff,
-) -> std::result::Result<Vec<u8>, crate::PacFetchFailure> {
-    use crate::PacFetchFailure::{Deadline, FileUnreadable, ReaderCapacity, TooLong};
+fn read_file(path: std::path::PathBuf, budget: &Cutoff) -> Result<Vec<u8>, FileFailure> {
     let end = budget.clone();
-    let read = aside(budget, &FILE_READS, move |_slot| {
-        let file = std::fs::File::open(path).map_err(Unread::Failed)?;
-        read_within(file, limits::SCRIPT_BYTES, &end)
-    });
-    match read {
-        Ok(Ok(mut bytes)) => Ok(std::mem::take(&mut *bytes)),
-        Ok(Err(Unread::TooLong)) => Err(TooLong),
-        Err(Unanswered::Capacity) => Err(ReaderCapacity),
-        Ok(Err(Unread::Expired)) | Err(Unanswered::Expired) => Err(Deadline),
-        Ok(Err(Unread::Failed(_))) | Err(Unanswered::Gone) => Err(FileUnreadable),
-        Err(Unanswered::Start(_)) => Err(crate::PacFetchFailure::ReaderStart),
-    }
+    let mut bytes = aside(budget, &FILE_READS, move |_slot| {
+        let file = std::fs::File::open(path).map_err(FileFailure::Open)?;
+        Ok::<_, FileFailure>(read_within(file, limits::SCRIPT_BYTES, &end)?)
+    })??;
+    Ok(std::mem::take(&mut *bytes))
 }
 
 /// Fetch directly, without proxy credentials.
-fn fetch(location: &str, budget: &Cutoff) -> std::result::Result<Document, FetchFailure> {
+fn fetch(location: &str, budget: &Cutoff) -> Result<Document, FetchFailure> {
     use FetchFailure::Failed;
     use straumr_http::{
         BlockingClient, Config, ErrorKind, LimitKind, Redirect, Request, http::header,
     };
     if budget.expired() {
-        return Err(Failed(crate::PacFetchFailure::Deadline));
+        return Err(Failed(PacFetchFailure::Deadline));
     }
-    let url = url::Url::parse(location).map_err(|_| Failed(crate::PacFetchFailure::Location))?;
+    let url = url::Url::parse(location).map_err(|_| Failed(PacFetchFailure::Location))?;
     if url.scheme() == "file" {
         let path = url
             .to_file_path()
-            .map_err(|()| Failed(crate::PacFetchFailure::Location))?;
-        let bytes = read_file(path, budget).map_err(Failed)?;
+            .map_err(|()| Failed(PacFetchFailure::Location))?;
+        let bytes = read_file(path, budget).map_err(|why| Failed(PacFetchFailure::File(why)))?;
         return Ok(Document {
             bytes,
             declared: false,
@@ -318,16 +311,17 @@ fn fetch(location: &str, budget: &Cutoff) -> std::result::Result<Document, Fetch
         idle_pool: None,
         ..Config::default()
     });
-    let request = Request::get(location).map_err(|_| Failed(crate::PacFetchFailure::Location))?;
+    let request = Request::get(location).map_err(|_| Failed(PacFetchFailure::Location))?;
     let response = client
         .send_within(request, budget)
-        .map_err(|error| judge(&error, line.hung_up()))?;
+        .map_err(|error| judge(error, line.hung_up()))?;
     // It says where to go on, and the client does not go there.
-    if response.redirect_refused.is_some() {
-        return Err(Failed(crate::PacFetchFailure::Redirect));
+    let status = response.status;
+    if let Some(refusal) = response.redirect_refused {
+        return Err(Failed(PacFetchFailure::Redirect { status, refusal }));
     }
-    if response.status != straumr_http::StatusCode::OK {
-        return Err(FetchFailure::Status(response.status));
+    if status != straumr_http::StatusCode::OK {
+        return Err(Failed(PacFetchFailure::Status(status)));
     }
     // What the client decoded it does not list any more.
     let coded = response
@@ -338,7 +332,7 @@ fn fetch(location: &str, budget: &Cutoff) -> std::result::Result<Document, Fetch
         .map(<[u8]>::trim_ascii)
         .any(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case(b"identity"));
     if coded {
-        return Err(Failed(crate::PacFetchFailure::Failed));
+        return Err(Failed(PacFetchFailure::ContentCoding));
     }
     let declared = response
         .headers
@@ -349,11 +343,11 @@ fn fetch(location: &str, budget: &Cutoff) -> std::result::Result<Document, Fetch
             kind.trim_ascii()
                 .eq_ignore_ascii_case(b"application/x-ns-proxy-autoconfig")
         });
+    // Whatever happens now, there is a server and it has answered.
     let bytes = response.bytes().map_err(|error| {
         Failed(match error.kind() {
-            ErrorKind::TotalTimeout => crate::PacFetchFailure::Deadline,
-            ErrorKind::Limit(LimitKind::DecodedBody) => crate::PacFetchFailure::TooLong,
-            _ => crate::PacFetchFailure::Failed,
+            ErrorKind::Limit(LimitKind::DecodedBody) => PacFetchFailure::TooLong,
+            _ => PacFetchFailure::Http(error.without_origin()),
         })
     })?;
     Ok(Document { bytes, declared })
@@ -361,7 +355,7 @@ fn fetch(location: &str, budget: &Cutoff) -> std::result::Result<Document, Fetch
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::verdict;
+    use super::super::{Says, tests::verdict};
     use super::*;
     use futures_lite::future::block_on;
 
@@ -401,14 +395,26 @@ mod tests {
         }
         use futures_lite::{AsyncReadExt, AsyncWriteExt};
         let tls = || Io::new(UnexpectedEof, straumr_tls::tls::Error::Truncated);
-        const FAILED: &str = "Fetch(Failed)";
+        const FAILED: &str = "failed";
+        let verdict = |failure: FetchFailure| match &failure.into() {
+            Loaded::Unreachable(why) => {
+                assert!(why.http().is_some());
+                "unreachable".into()
+            }
+            Loaded::Failed(why) if why.says() == Says::Time => "late".into(),
+            Loaded::Failed(why) => {
+                assert!(why.http().is_some());
+                FAILED.into()
+            }
+            loaded => verdict(loaded),
+        };
         // What the connection does, and what a request makes of its end that
         // was already on its way or still waiting.
         for (events, expected) in [
             (vec![], FAILED),
-            (vec![Ok(0)], "absent"),
-            (vec![Err(ConnectionReset.into())], "absent"),
-            (vec![Err(Interrupted.into()), Ok(0)], "absent"),
+            (vec![Ok(0)], "unreachable"),
+            (vec![Err(ConnectionReset.into())], "unreachable"),
+            (vec![Err(Interrupted.into()), Ok(0)], "unreachable"),
             (vec![Ok(1), Ok(0)], FAILED),
             (vec![Ok(1), Err(ConnectionReset.into())], FAILED),
             (vec![Err(tls())], FAILED),
@@ -430,13 +436,10 @@ mod tests {
                 ErrorKind::Truncated,
                 ErrorKind::Transport,
             ] {
-                let failure = judge(&Http::new(kind), line.hung_up());
-                assert_eq!(verdict(&failure.into()), expected, "{kind:?}");
+                let failure = judge(Http::new(kind), line.hung_up());
+                assert_eq!(verdict(failure), expected, "{kind:?}");
             }
-            assert_eq!(
-                verdict(&judge(&Http::new(ErrorKind::Protocol), true).into()),
-                FAILED
-            );
+            assert_eq!(verdict(judge(Http::new(ErrorKind::Protocol), true)), FAILED);
         }
         // The reset can also be met by the request.
         let line = Line::default();
@@ -467,17 +470,21 @@ mod tests {
         for (error, expected) in [
             (
                 dial(DialError::Unreachable(ConnectionRefused.into())),
-                "absent",
+                "unreachable",
             ),
-            (dial(DialError::NoRoute(AddrNotAvailable.into())), "absent"),
+            (
+                dial(DialError::NoRoute(AddrNotAvailable.into())),
+                "unreachable",
+            ),
             // By the system, in a lookup with more time than that has patience.
-            (dial(DialError::Silent(TimedOut.into())), "Fetch(Deadline)"),
+            (dial(DialError::Silent(TimedOut.into())), "late"),
             // Also a local port that was taken, which says nothing about the
             // server.
             (dial(DialError::Local(AddrInUse.into())), FAILED),
-            (Http::new(ErrorKind::TotalTimeout), "Fetch(Deadline)"),
+            (Http::new(ErrorKind::TotalTimeout), "late"),
         ] {
-            assert_eq!(verdict(&judge(&error, false).into()), expected, "{error:?}");
+            let shown = format!("{error:?}");
+            assert_eq!(verdict(judge(error, false)), expected, "{shown}");
         }
     }
 }

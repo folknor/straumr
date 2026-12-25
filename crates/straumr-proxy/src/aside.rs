@@ -16,6 +16,19 @@ pub(crate) enum Unanswered {
     Start(io::Error),
 }
 
+/// Of a file, which nothing else is read by that is reported as one.
+#[cfg(any(unix, feature = "pac"))]
+impl From<Unanswered> for crate::FileFailure {
+    fn from(why: Unanswered) -> Self {
+        match why {
+            Unanswered::Capacity => Self::ReaderCapacity,
+            Unanswered::Expired => Self::Deadline,
+            Unanswered::Gone => Self::Stopped,
+            Unanswered::Start(error) => Self::WorkerStart(error),
+        }
+    }
+}
+
 /// Runs `work` on a thread of its own, which is left behind if it does not
 /// return by `end`.
 ///
@@ -84,6 +97,17 @@ pub(crate) mod bounded {
         Expired,
         TooLong,
         Failed(io::Error),
+    }
+
+    /// Of a file that is open.
+    impl From<Unread> for crate::FileFailure {
+        fn from(why: Unread) -> Self {
+            match why {
+                Unread::Expired => Self::Deadline,
+                Unread::TooLong => Self::TooLong,
+                Unread::Failed(error) => Self::Read(error),
+            }
+        }
     }
 
     /// All of `source`, if that is at most `limit` bytes. It is read into one wiped

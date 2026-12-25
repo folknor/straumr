@@ -178,11 +178,49 @@ fn default_logins_reject_headers_and_keep_the_first_mask() {
     );
 }
 
+/// It is ignored where nothing would start a helper, and that depends on the build.
+#[test]
+fn a_helper_environment_matters_only_where_helpers_run() {
+    let helpers = cfg!(all(unix, not(target_os = "macos")));
+    let builder = || {
+        Resolver::builder()
+            .environment([] as [(&str, &str); 0])
+            .helper_environment([("PATH", "/usr/bin"), ("TOKEN", "secret")])
+            .unwrap()
+    };
+    let ignored = |r: Resolver| {
+        assert!(!format!("{r:?}").contains("secret"));
+        r.validate().contains(&Ignored("helper_environment"))
+    };
+    assert_eq!(ignored(builder().build()), !helpers);
+    let mut search = SystemSettings::new(Origin::Application);
+    search.auto_detect = true;
+    let engine = helpers && cfg!(feature = "pac");
+    assert_eq!(ignored(builder().settings(search).build()), !engine);
+    let reader = SettingsSource::reader(|_| Ok(None));
+    assert_eq!(ignored(builder().settings(reader).build()), !engine);
+    let manual = SystemSettings::new(Origin::Application);
+    assert!(ignored(builder().settings(manual).build()));
+    assert!(ignored(
+        builder().settings(SettingsSource::Disabled).build()
+    ));
+    // Elsewhere the variables of a process are taken as they are.
+    let without = Resolver::builder().helper_environment([("TOKEN", "secret")]);
+    if helpers {
+        let Err(Error::Invalid(why)) = without else {
+            panic!("no place to look for a program");
+        };
+        assert_eq!(why, InvalidInput::HelperPath);
+    } else {
+        assert!(without.is_ok());
+    }
+}
+
 #[cfg(feature = "pac")]
 #[test]
 fn portable_tuning_depends_on_platform_and_source() {
     let mut tuning = straumr_proxy::PacTuning::default();
-    tuning.dns_timeout = Duration::ZERO;
+    tuning.script.dns_timeout = Duration::ZERO;
     tuning.script_ttl = Duration::ZERO;
     let mut s = SystemSettings::new(Origin::Application);
     s.pac = Some(PacSource::Text("secret".into()));

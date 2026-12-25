@@ -1,13 +1,13 @@
 //! Where WPAD looks: the URL in the DHCP lease, then `wpad` in the domains
 //! this machine is in.
 use crate::{
-    Error, SettingsHelper, SettingsProgramFailure, WpadFailure,
-    aside::{
-        Unanswered, aside,
-        bounded::{Unread, read_within},
-    },
+    FileFailure, HostFile, SettingsHelper, WpadCandidate, WpadFailure,
+    aside::{aside, bounded::read_within},
     host::fits_dns,
-    system::process::{classify, execute},
+    system::{
+        HelperEnvironment,
+        process::{classify, execute},
+    },
     tuning::files,
 };
 use std::io;
@@ -96,31 +96,17 @@ fn leased(output: &str) -> Vec<String> {
         })
         .collect()
 }
-fn leases(end: &straumr_http::Cutoff) -> Result<Vec<String>, WpadFailure> {
+fn leases(
+    end: &straumr_http::Cutoff,
+    helpers: &HelperEnvironment,
+) -> Result<Vec<String>, WpadFailure> {
     let args = ["-t", "-f", "DHCP4,DHCP6", "device", "show"];
+    let output = execute(helpers, SettingsHelper::Nmcli, &args, end);
     // 8 is a NetworkManager that does not run. 1 can be any failure, but it is
     // also what a machine without a message bus gives, which has no lease to
     // read there and never will. Taken for an error it would fail every lookup.
-    let program = SettingsHelper::Nmcli;
-    let output = classify(program, execute(program, &args, end), |code| {
-        matches!(code, 1 | 8)
-    });
-    match output {
-        Ok(output) => Ok(output.map_or_else(Vec::new, |out| leased(&out))),
-        Err(Error::SettingsProgram {
-            cause: SettingsProgramFailure::Deadline,
-            ..
-        }) => Err(WpadFailure::LeaseDeadline),
-        Err(Error::SettingsProgram {
-            cause: SettingsProgramFailure::ReaderCapacity,
-            ..
-        }) => Err(WpadFailure::ReaderCapacity),
-        Err(Error::SettingsProgram {
-            cause: SettingsProgramFailure::WorkerStart(_),
-            ..
-        }) => Err(WpadFailure::ReaderStart),
-        Err(_) => Err(WpadFailure::Lease),
-    }
+    let output = classify(output, |code| matches!(code, 1 | 8)).map_err(WpadFailure::Lease)?;
+    Ok(output.map_or_else(Vec::new, |out| leased(&out)))
 }
 
 // These files are the portable backend's hostname sources. If the local
@@ -130,23 +116,34 @@ fn leases(end: &straumr_http::Cutoff) -> Result<Vec<String>, WpadFailure> {
 //
 // `read` gives None for a file that is not there.
 fn fqdn(
-    read: impl Fn(&str) -> Result<Option<Vec<u8>>, WpadFailure>,
+    read: impl Fn(HostFile) -> Result<Option<Vec<u8>>, FileFailure>,
 ) -> Result<Option<String>, WpadFailure> {
+    let failed = |file| {
+        move |cause| WpadFailure::Domain {
+            file: Some(file),
+            cause,
+        }
+    };
+    let read = |file| read(file).map_err(failed(file));
     // Decode only the fields we use. A comment may hold arbitrary
     // bytes, but an unreadable search domain is a failed discovery.
-    let text = |bytes| std::str::from_utf8(bytes).map_err(|_| WpadFailure::Domain);
-    let name = match read("/proc/sys/kernel/hostname")? {
-        Some(name) => Some(name),
-        None => read("/etc/hostname")?,
-    };
+    fn text(bytes: &[u8]) -> Result<&str, FileFailure> {
+        std::str::from_utf8(bytes).map_err(|_| FileFailure::InvalidUtf8)
+    }
+    let mut source = HostFile::KernelHostname;
+    let mut name = read(source)?;
+    if name.is_none() {
+        source = HostFile::EtcHostname;
+        name = read(source)?;
+    }
     let Some(name) = name else {
         return Ok(None);
     };
-    let name = text(&name)?.trim();
+    let name = text(&name).map_err(failed(source))?.trim();
     if name.contains('.') {
         return Ok(Some(name.into()));
     }
-    let resolv = read("/etc/resolv.conf")?.unwrap_or_default();
+    let resolv = read(HostFile::ResolvConf)?.unwrap_or_default();
     let mut domain = None;
     for line in resolv.split(|b| *b == b'\n') {
         let mut words = line
@@ -156,40 +153,39 @@ fn fqdn(
             domain = words.next().or(domain);
         }
     }
-    let domain = domain.map(text).transpose()?;
+    let domain = domain
+        .map(text)
+        .transpose()
+        .map_err(failed(HostFile::ResolvConf))?;
     Ok(domain.map(|domain| format!("{name}.{domain}")))
 }
-fn opened<T>(file: io::Result<T>) -> Result<Option<T>, WpadFailure> {
+fn opened<T>(file: io::Result<T>) -> Result<Option<T>, FileFailure> {
     match file {
         Ok(file) => Ok(Some(file)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(_) => Err(WpadFailure::Domain),
+        Err(e) => Err(FileFailure::Open(e)),
     }
 }
 /// The name of this host from its files, on a thread that may be left behind.
 fn host_name(end: &straumr_http::Cutoff) -> Result<Option<String>, WpadFailure> {
     let until = end.clone();
     aside(end, &HOST_READS, move |_slot| {
-        fqdn(|path| {
+        fqdn(|file| {
             if until.expired() {
-                return Err(WpadFailure::DomainDeadline);
+                return Err(FileFailure::Deadline);
             }
-            let Some(file) = opened(std::fs::File::open(path))? else {
+            // What the file is called in messages is its path.
+            let Some(file) = opened(std::fs::File::open(file.to_string()))? else {
                 return Ok(None);
             };
-            match read_within(file, files::BYTES, &until) {
-                Ok(mut bytes) => Ok(Some(std::mem::take(&mut *bytes))),
-                Err(Unread::Expired) => Err(WpadFailure::DomainDeadline),
-                Err(Unread::TooLong | Unread::Failed(_)) => Err(WpadFailure::Domain),
-            }
+            let mut bytes = read_within(file, files::BYTES, &until)?;
+            Ok(Some(std::mem::take(&mut *bytes)))
         })
     })
     .unwrap_or_else(|why| {
-        Err(match why {
-            Unanswered::Capacity => WpadFailure::ReaderCapacity,
-            Unanswered::Expired => WpadFailure::DomainDeadline,
-            Unanswered::Gone => WpadFailure::Domain,
-            Unanswered::Start(_) => WpadFailure::ReaderStart,
+        Err(WpadFailure::Domain {
+            file: None,
+            cause: why.into(),
         })
     })
 }
@@ -200,20 +196,22 @@ fn guesses(name: Option<&str>) -> Vec<String> {
         .collect()
 }
 
-/// An address that may have the script, by who named it.
-pub(super) enum Candidate {
-    /// The network did, for this very purpose.
-    Lease(String),
-    /// Nobody did.
-    Guess(String),
+/// An address that may have the script. It stays in here: what is told of it is who
+/// named it, and as which one.
+pub(super) struct Candidate {
+    pub at: WpadCandidate,
+    pub url: String,
 }
 pub(super) type Found = Result<Candidate, WpadFailure>;
 
 /// Where to look, the nearest first. Nothing is read before the search gets to
 /// it, so that a source that fails does not matter behind a script.
-pub(super) fn discover(end: &straumr_http::Cutoff) -> impl Iterator<Item = Found> {
+pub(super) fn discover(
+    end: &straumr_http::Cutoff,
+    helpers: &HelperEnvironment,
+) -> impl Iterator<Item = Found> {
     let domain = || host_name(end).map(|name| guesses(name.as_deref()));
-    in_order(|| leases(end), domain)
+    in_order(|| leases(end, helpers), domain)
 }
 fn in_order(
     leases: impl FnOnce() -> Result<Vec<String>, WpadFailure>,
@@ -221,7 +219,7 @@ fn in_order(
 ) -> impl Iterator<Item = Found> {
     fn each(
         read: impl FnOnce() -> Result<Vec<String>, WpadFailure>,
-        kind: fn(String) -> Candidate,
+        at: fn(usize) -> WpadCandidate,
     ) -> impl Iterator<Item = Found> {
         std::iter::once_with(read).flat_map(move |list| {
             let (list, failure) = match list {
@@ -229,51 +227,82 @@ fn in_order(
                 Err(why) => (Vec::new(), Some(Err(why))),
             };
             list.into_iter()
-                .map(move |url| Ok(kind(url)))
+                .enumerate()
+                .map(move |(index, url)| Ok(Candidate { at: at(index), url }))
                 .chain(failure)
         })
     }
-    each(leases, Candidate::Lease).chain(each(guesses, Candidate::Guess))
+    each(leases, |index| WpadCandidate::Lease { index })
+        .chain(each(guesses, |index| WpadCandidate::Guess { index }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SettingsProgramFailure;
     #[test]
     fn sources_are_read_in_order_and_only_when_needed() {
         let read = std::cell::Cell::new(false);
         let lease = "http://lease.example/wpad.dat";
         let mut found = in_order(
-            || Ok(vec![lease.into()]),
+            || Ok(vec![lease.into(), "file:///etc/passwd".into()]),
             || {
                 read.set(true);
                 Ok(guesses(Some("machine.office.corp.example.com")))
             },
         );
-        assert!(matches!(found.next(), Some(Ok(Candidate::Lease(url))) if url == lease));
+        let mut next = || {
+            let Candidate { at, url } = found.next().unwrap().unwrap();
+            (at, url)
+        };
+        let leased = |index| WpadCandidate::Lease { index };
+        assert_eq!(next(), (leased(0), lease.into()));
+        // One that cannot be used has its place all the same.
+        assert_eq!(next(), (leased(1), "file:///etc/passwd".into()));
         assert!(!read.get());
+        for (index, domain) in ["office.corp.example.com", "corp.example.com"]
+            .into_iter()
+            .enumerate()
+        {
+            let url = format!("http://wpad.{domain}/wpad.dat");
+            assert_eq!(next(), (WpadCandidate::Guess { index }, url));
+        }
+        let failing: Vec<_> = in_order(
+            || Err(WpadFailure::Lease(SettingsProgramFailure::Deadline)),
+            || {
+                Err(WpadFailure::Domain {
+                    file: None,
+                    cause: FileFailure::Stopped,
+                })
+            },
+        )
+        .map(Result::err)
+        .collect();
         assert!(matches!(
-            found.next(),
-            Some(Ok(Candidate::Guess(url))) if url == "http://wpad.office.corp.example.com/wpad.dat"
+            &failing[..],
+            [
+                Some(WpadFailure::Lease(SettingsProgramFailure::Deadline)),
+                Some(WpadFailure::Domain { .. })
+            ]
         ));
-        let failing: Vec<_> = in_order(|| Err(WpadFailure::Lease), || Err(WpadFailure::Domain))
-            .map(Result::err)
-            .collect();
-        assert_eq!(
-            failing,
-            [Some(WpadFailure::Lease), Some(WpadFailure::Domain)]
-        );
     }
 
     #[test]
     fn discovery_unreadable_domain_is_not_an_absent_domain() {
-        for name in [b"pc.\xff.example.org".as_slice(), b"pc"] {
-            let result = fqdn(|path| match path {
-                "/proc/sys/kernel/hostname" => Ok(Some(name.into())),
-                "/etc/resolv.conf" => Ok(Some(b"search \xff.example.org".to_vec())),
-                _ => unreachable!(),
+        for (name, bad) in [
+            (b"pc.\xff.example.org".as_slice(), HostFile::KernelHostname),
+            (b"pc", HostFile::ResolvConf),
+        ] {
+            let result = fqdn(|file| match file {
+                HostFile::KernelHostname => Ok(Some(name.into())),
+                HostFile::ResolvConf => Ok(Some(b"search \xff.example.org".to_vec())),
+                HostFile::EtcHostname => unreachable!(),
             });
-            assert!(result.is_err());
+            assert!(matches!(
+                result,
+                Err(WpadFailure::Domain { file: Some(file), cause: FileFailure::InvalidUtf8 })
+                    if file == bad
+            ));
         }
     }
 
@@ -281,10 +310,8 @@ mod tests {
     /// hold the domain.
     #[test]
     fn a_domain_that_cannot_be_read_is_an_error() {
-        const PROC: &str = "/proc/sys/kernel/hostname";
-        const ETC: &str = "/etc/hostname";
-        const RESOLV: &str = "/etc/resolv.conf";
-        type File = (&'static str, Result<&'static [u8], io::ErrorKind>);
+        use HostFile::{EtcHostname as ETC, KernelHostname as PROC, ResolvConf as RESOLV};
+        type File = (HostFile, Result<&'static [u8], io::ErrorKind>);
         let denied = Err(io::ErrorKind::PermissionDenied);
         for (files, expected) in [
             (&[][..], Ok(None)),
@@ -308,18 +335,24 @@ mod tests {
                 ],
                 Ok(Some("pc.new.x")),
             ),
-            (&[(PROC, denied), (ETC, Ok(b"pc.a.x"))], Err(())),
-            (&[(ETC, denied)], Err(())),
-            (&[(PROC, Ok(b"pc")), (RESOLV, denied)], Err(())),
-        ] as [(&[File], Result<Option<&str>, ()>); 9]
+            (&[(PROC, denied), (ETC, Ok(b"pc.a.x"))], Err(PROC)),
+            (&[(ETC, denied)], Err(ETC)),
+            (&[(PROC, Ok(b"pc")), (RESOLV, denied)], Err(RESOLV)),
+        ] as [(&[File], Result<Option<&str>, HostFile>); 9]
         {
-            let name = fqdn(|path| {
-                let file = files.iter().find(|(name, _)| *name == path);
+            let name = fqdn(|asked| {
+                let file = files.iter().find(|(name, _)| *name == asked);
                 let content = file.map_or(Err(io::ErrorKind::NotFound), |(_, content)| *content);
                 opened(content.map(<[u8]>::to_vec).map_err(io::Error::from))
             });
             assert_eq!(
-                name.map_err(|_| ()),
+                name.map_err(|why| match why {
+                    WpadFailure::Domain {
+                        file: Some(file),
+                        cause: FileFailure::Open(error),
+                    } if error.kind() == io::ErrorKind::PermissionDenied => file,
+                    other => panic!("{other:?}"),
+                }),
                 expected.map(|n| n.map(String::from)),
                 "{files:?}"
             );
@@ -330,7 +363,13 @@ mod tests {
     fn a_host_name_is_not_read_out_of_time() {
         let clock = std::sync::Arc::new(straumr_http::SystemClock);
         let none = straumr_http::Cutoff::after(clock, std::time::Duration::ZERO);
-        assert_eq!(host_name(&none), Err(WpadFailure::DomainDeadline));
+        assert!(matches!(
+            host_name(&none),
+            Err(WpadFailure::Domain {
+                file: None,
+                cause: FileFailure::Deadline
+            })
+        ));
     }
 
     /// `wpad` in the nearest domain would be too long a name, in its parent not.

@@ -396,13 +396,10 @@ static KDE_READS: async_lock::Semaphore = async_lock::Semaphore::new(crate::tuni
 fn read_kde(
     dirs: &[std::path::PathBuf],
     end: &straumr_http::Cutoff,
-) -> std::result::Result<Option<KdeValues>, crate::SettingsFileFailure> {
+) -> std::result::Result<Option<KdeValues>, crate::FileFailure> {
     use crate::{
-        SettingsFileFailure as Failure,
-        aside::{
-            Unanswered, aside,
-            bounded::{Unread, read_within},
-        },
+        FileFailure as Failure,
+        aside::{aside, bounded::read_within},
     };
     if dirs.is_empty() {
         return Ok(None);
@@ -421,35 +418,27 @@ fn read_kde(
             let file = match std::fs::File::open(dir.join("kioslaverc")) {
                 Ok(file) => file,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(error) => return Err(Failure::Read(error)),
+                Err(error) => return Err(Failure::Open(error)),
             };
-            let bytes = read_within(file, left, &until).map_err(|why| match why {
-                Unread::Expired => Failure::Deadline,
-                Unread::TooLong => Failure::TooLong,
-                Unread::Failed(error) => Failure::Read(error),
-            })?;
+            let bytes = read_within(file, left, &until)?;
             left -= bytes.len();
             let text = std::str::from_utf8(&bytes).map_err(|_| Failure::InvalidUtf8)?;
             Ok(Some(Zeroizing::new(text.to_owned())))
         };
         merge_kde(dirs.iter().filter_map(|dir| text(dir).transpose()))
     })
-    .unwrap_or_else(|why| {
-        Err(match why {
-            Unanswered::Capacity => Failure::ReaderCapacity,
-            Unanswered::Expired => Failure::Deadline,
-            Unanswered::Gone => Failure::Stopped,
-            Unanswered::Start(error) => Failure::WorkerStart(error),
-        })
-    })
+    .unwrap_or_else(|why| Err(why.into()))
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
 pub(crate) fn read(
     end: &straumr_http::Cutoff,
     env: &DesktopEnvironment,
+    helpers: &super::HelperEnvironment,
 ) -> Result<Option<SystemSettings>> {
-    read_with(end, env, super::process::execute)
+    read_with(end, env, |program, args, end| {
+        super::process::execute(helpers, program, args, end)
+    })
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -458,26 +447,21 @@ fn read_with(
     env: &DesktopEnvironment,
     execute: impl Fn(crate::SettingsHelper, &[&str], &straumr_http::Cutoff) -> super::process::Output,
 ) -> Result<Option<SystemSettings>> {
-    use super::process::classify;
+    let run = |program, args: &[&str], nothing: fn(i32) -> bool| {
+        super::process::classify(execute(program, args, end), nothing)
+            .map_err(|cause| crate::Error::SettingsProgram { program, cause })
+    };
     let gnome = || {
-        let program = crate::SettingsHelper::Gsettings;
-        let output = classify(
-            program,
-            execute(program, &["list-recursively", SCHEMA], end),
-            |_| true,
-        )?;
+        let args = ["list-recursively", SCHEMA];
+        let output = run(crate::SettingsHelper::Gsettings, &args, |_| true)?;
         Ok(output.and_then(|out| gsettings(&parse_gsettings(&out))))
     };
     let kioslaverc = || {
         let values = read_kde(&env.config_dirs, end).map_err(crate::Error::KdeSettings)?;
         Ok(values.and_then(|values| kde(&values, &env.variables)))
     };
-    let network = || {
-        active_proxy(|args| {
-            let program = crate::SettingsHelper::Nmcli;
-            classify(program, execute(program, args, end), |code| code != 10)
-        })
-    };
+    let network =
+        || active_proxy(|args| run(crate::SettingsHelper::Nmcli, args, |code| code != 10));
     choose(&env.desktop, &gnome, &kioslaverc, &network)
 }
 
@@ -773,7 +757,7 @@ mod tests {
     #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn a_kioslaverc_that_cannot_be_read_in_time_is_left_behind() {
-        use crate::{Error, Resolver, SettingsFileFailure as Failure};
+        use crate::{Error, FileFailure as Failure, Resolver};
         use std::time::Duration;
         let scratch = straumr_test_support::Scratch::new("kde-pipe");
         let file = scratch.path().join("kioslaverc");
@@ -818,7 +802,7 @@ mod tests {
     #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn kde_files_share_one_limit() {
-        use crate::{SettingsFileFailure as Failure, tuning::files};
+        use crate::{FileFailure as Failure, tuning::files};
         let scratch = straumr_test_support::Scratch::new("kde-limit");
         let dirs = ["a", "b", "missing"].map(|dir| scratch.path().join(dir));
         let end = straumr_http::Cutoff::after(

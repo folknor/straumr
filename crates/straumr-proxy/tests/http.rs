@@ -726,22 +726,108 @@ mod pac {
         let error = system(&url, PacFailure::NextSource)
             .lookup(&target)
             .unwrap_err();
+        let failure = fetched(&error);
+        assert_eq!(failure.kind(), straumr_http::ErrorKind::Connect);
+        assert!(failure.redirected());
+        assert_eq!(error.tls(), None);
+        no_place(&error, closed.address().port());
+        // Nor is one whose server cannot prove who it is, whoever sent us there.
+        let (https, _, _) = https_origin();
+        let secure = format!("https://localhost:{}/private-pac-token", https.port());
+        let sent = script_server(format!(
+            "HTTP/1.1 302 Found\r\nLocation: {secure}\r\nContent-Length: 0\r\n\r\n"
+        ));
+        for (url, redirected) in [(secure, false), (sent, true)] {
+            let error = system(&url, PacFailure::NextSource)
+                .lookup(&target)
+                .unwrap_err();
+            let failure = fetched(&error);
+            assert_eq!(failure.kind(), straumr_http::ErrorKind::OriginCertificate);
+            assert_eq!(failure.redirected(), redirected);
+            // It is the server of the script, and not the origin of any request.
+            let (peer, cause) = error.tls().unwrap();
+            assert_eq!(peer, straumr_proxy::TlsPeer::PacServer);
+            assert!(cause.certificate().is_some());
+            no_place(&error, https.port());
+            // The request that needed the script has it as a failure of the proxy.
+            let c = client(ProxyConnector::new(system(&url, PacFailure::NextSource)));
+            let error = c.send(Request::get("https://a.x/").unwrap()).err().unwrap();
+            assert_eq!(error.kind(), straumr_http::ErrorKind::Proxy);
+            assert_eq!(error.tls().unwrap().0, straumr_proxy::TlsPeer::PacServer);
+        }
+    }
+    /// The lease that a search begins with is asked for in the environment that was
+    /// pinned, also where the settings are the application's own.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_pinned_environment_reaches_the_lease() {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = straumr_test_support::Scratch::new("pinned-lease");
+        let program = scratch.path().join("nmcli");
+        std::fs::write(
+            &program,
+            "#!/bin/sh\n[ -z \"$HOME\" ] && echo \"DHCP4.OPTION[1]:wpad = $LEASED\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let target = Target::parse("https://a.x/").unwrap();
+        let ask = |leased: &str| {
+            let mut s = SystemSettings::new(Origin::Application);
+            s.auto_detect = true;
+            Resolver::builder()
+                .environment([("PATH", "/nowhere")])
+                .settings(s)
+                .helper_environment([
+                    ("PATH", scratch.path().to_str().unwrap()),
+                    ("LEASED", leased),
+                ])
+                .unwrap()
+                .lookup_timeout(Duration::from_secs(10))
+                .build()
+                .lookup(&target)
+        };
+        let leased = script_server(ok(
+            "function FindProxyForURL() { return 'PROXY leased:1'; }",
+        ));
+        let routes = ask(&leased).unwrap();
+        assert!(matches!(&routes[..], [Route::Proxy(p)] if p.host() == "leased"));
+        let error = ask("file:///etc/hosts").unwrap_err();
         assert!(matches!(
-            &error,
+            error,
             Error::PacLookup {
-                discovery: straumr_proxy::PacDiscovery::Named,
-                cause: straumr_proxy::PacFailureCause::Fetch(
-                    straumr_proxy::PacFetchFailure::Redirect
-                ),
+                discovery: straumr_proxy::PacDiscovery::Wpad(Some(
+                    straumr_proxy::WpadCandidate::Lease { index: 0 }
+                )),
+                ..
             }
         ));
-        assert!(std::error::Error::source(&error).is_some());
-        assert!(!format!("{error:?} {error}").contains("private-pac-token"));
-        // Nor is one whose server cannot prove who it is.
-        let (https, _, _) = https_origin();
-        let url = format!("https://localhost:{}/p", https.port());
-        let result = system(&url, PacFailure::NextSource).lookup(&target);
-        assert!(matches!(result, Err(Error::PacLookup { .. })));
+    }
+    /// What the fetch of a script came to.
+    fn fetched(error: &Error) -> &straumr_http::Error {
+        let Error::PacLookup { discovery, cause } = error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(*discovery, straumr_proxy::PacDiscovery::Named);
+        assert!(matches!(**cause, straumr_proxy::PacFailureCause::Fetch(_)));
+        cause.http().unwrap()
+    }
+    /// Neither the text nor any error of the chain says where the script is.
+    fn no_place(error: &Error, port: u16) {
+        fn origins(error: &straumr_http::Error) {
+            assert!(error.origin().is_none());
+            error.lost_attempts().iter().for_each(origins);
+        }
+        let mut link: Option<&(dyn std::error::Error + 'static)> = Some(error);
+        while let Some(this) = link {
+            let shown = format!("{this:?} {this}");
+            for secret in ["private-pac-token", "localhost", &port.to_string()] {
+                assert!(!shown.contains(secret), "{secret} in {shown}");
+            }
+            if let Some(http) = this.downcast_ref::<straumr_http::Error>() {
+                origins(http);
+            }
+            link = this.source();
+        }
     }
     #[test]
     fn pac_connection_closed_before_the_response() {
@@ -755,19 +841,19 @@ mod pac {
         let url = script_server(String::new());
         assert!(matches!(
             system(&url, PacFailure::Error).lookup(&target),
-            Err(Error::PacLookup {
-                cause: straumr_proxy::PacFailureCause::Unreachable,
-                ..
-            })
+            Err(Error::PacLookup { cause, .. }) if matches!(
+                &*cause,
+                straumr_proxy::PacFailureCause::Unreachable(
+                    straumr_proxy::PacUnreachable::Http(error)
+                ) if error.kind() == straumr_http::ErrorKind::Truncated
+            )
         ));
 
         let url = script_server("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nx".into());
         assert!(matches!(
             system(&url, PacFailure::NextSource).lookup(&target),
-            Err(Error::PacLookup {
-                cause: straumr_proxy::PacFailureCause::Fetch(_),
-                ..
-            })
+            Err(Error::PacLookup { cause, .. })
+                if matches!(*cause, straumr_proxy::PacFailureCause::Fetch(_))
         ));
     }
     #[test]

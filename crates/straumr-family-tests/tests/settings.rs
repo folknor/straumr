@@ -556,9 +556,10 @@ fn guide_proxy() {
     let refresh = seconds("SETTINGS_REFRESH", 60);
     let failure = seconds("SETTINGS_FAILURE_TTL", 30);
     let pac = PacTuning::default();
+    let script = &pac.script;
     macro_rules! pac_fields {
-        ($($field:ident),+) => {
-            [$(format!("`{}` {}",stringify!($field),time(pac.$field))),+].join(", ")
+        ($of:ident: $($field:ident),+) => {
+            [$(format!("`{}` {}",stringify!($field),time($of.$field))),+].join(", ")
         };
     }
     tables(
@@ -580,8 +581,12 @@ fn guide_proxy() {
                     time(failure),
                 ),
                 (
+                    "`PacScriptTuning` (`straumr-proxy/pac` feature)",
+                    pac_fields!(script: dns_timeout, dns_ttl, quarantine),
+                ),
+                (
                     "`PacTuning` (`straumr-proxy/pac` feature)",
-                    pac_fields!(dns_timeout, dns_ttl, quarantine, script_ttl, failure_ttl),
+                    pac_fields!(pac: script_ttl, failure_ttl),
                 ),
             ],
         )],
@@ -628,7 +633,7 @@ fn guide_proxy() {
             lookup.as_secs()
         ),
     );
-    assert_eq!(pac.quarantine.subsec_nanos(), 0);
+    assert_eq!(script.quarantine.subsec_nanos(), 0);
     for claim in [
         format!("`refresh`, default {} seconds", refresh.as_secs()),
         format!(
@@ -636,8 +641,8 @@ fn guide_proxy() {
             failure.as_secs()
         ),
         format!(
-            "`PacTuning::quarantine`, default {} seconds",
-            pac.quarantine.as_secs()
+            "`PacScriptTuning::quarantine`, default {} seconds",
+            script.quarantine.as_secs()
         ),
         format!("`with_down_ttl` (default {} seconds)", down.as_secs()),
         format!(
@@ -668,7 +673,11 @@ fn guide_proxy_limits() {
     }
     contains_once(
         include_str!("../../straumr-proxy/src/error.rs"),
-        "The files have more than 1 MiB together.",
+        "It has more than 1 MiB, or the settings files have together.",
+    );
+    contains_once(
+        include_str!("../../straumr-proxy/src/error.rs"),
+        "The server has more than 1 MiB.",
     );
     contains_once(CONNECTOR, "waited for with 1.5 seconds or more to go.");
     let logins = include_str!("../../straumr-proxy/src/logins.rs");

@@ -39,6 +39,9 @@ knows both. Most faults this model was made for were in such conversions.
    files included, loses its middle if it is long. A path given as a setting is no exception: the name of the
    setting says which it is. This is about what we write. An error of somebody else, such as
    a TLS factory's, is kept as a cause, and `source()` gives it with whatever it says.
+   The address of a PAC script can hold a token, or name a host inside a network that the
+   application never asked for, so the HTTP error of its fetch is kept
+   without its `origin()`.
 7. **A cause survives until the caller has it.** Nothing rebuilds an error from its kind
    and text. What is reported twice is the same error, names the original as its source, or
    has the same code of the operating system, which says all that there was.
@@ -155,7 +158,9 @@ the way, are marked only where the connector makes the agent itself.
 
 An HTTP error keeps the `tls::Error` and its `TlsPeer` beside its source, and `tls()` gives
 both, also on the errors of straumr-proxy and on the dial errors of straumr-ws. `None` means
-that it is not known. A login provider, a body's reader or a TLS factory can fail with the
+that it is not known. The client that fetches a PAC script runs that TLS and calls the server its
+origin. straumr-proxy passes the error on as that of `TlsPeer::PacServer`, since to the request
+that needed the script it is neither the origin nor a proxy. A login provider, a body's reader or a TLS factory can fail with the
 TLS error of another connection, which is why nothing searches for one.
 
 A connection cannot fail over its configuration. What is wrong with one is a `ConfigError`, of
