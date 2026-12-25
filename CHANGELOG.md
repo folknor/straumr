@@ -129,7 +129,7 @@ breaking: raise the requirements on all straumr crates together.
   as an asynchronous one has, and no longer sends the same bytes again if it is used after
   that. What it then reports is not passed off as an error of the transport by
   `transport_error`. An entropy source that fails while a `HandshakeSigner` draws from it is
-  reported as `TlsEntropyUnavailable`, like one that fails the engine.
+  reported as `EntropyUnavailable`, like one that fails the engine.
 - **straumr-tls**: On Windows and macOS too, `SystemTrust::with_extra_roots` refuses a root
   that `RootCertStore::add_der` refuses: one with a critical extension that
   `straumr-tls` does not recognize on a trust anchor, such as `certificatePolicies`, or an
@@ -284,11 +284,15 @@ breaking: raise the requirements on all straumr crates together.
   hello count.
 - **straumr-http**: **Breaking change**: `OriginHost::from_url` gives `None` for a scheme other
   than `http` and `https`, and `OriginHost::scheme` says which of them it is.
-- **straumr-server**: An accept error that ends a server, on threads or on Tokio, comes as a
-  `ListenerError`, which says which listener it was. The kind is the same, and the system's
-  error with its code is `ListenerError::error` and the source: `raw_os_error()` of what
-  serving returns is `None` now. A blocking listener that finds no memory for a wait tries
-  again after `Admission::accept_retry` instead of ending. **Breaking change**: `Phase` is
+- **straumr-server**: A listener that fails for good no longer ends the server, on threads or
+  on Tokio. Its socket is closed, the others go on, and it is reported at once as the new
+  `ListenerEvent::AcceptFailed`, and as `Event::ServerAcceptFailed` at `Level::Error`. Watch
+  for one of them, since the server keeps running. When the last listener has failed the
+  server drains and returns a `ListenerError`, which says which listener it was. The kind is
+  the same, and the system's error with its code is `ListenerError::error` and the source:
+  `raw_os_error()` of what serving returns is `None` now. Only errors that say that the socket
+  itself is unusable count as final. Any other is tried again after `Admission::accept_retry`,
+  as is a blocking listener that finds no memory for a wait. **Breaking change**: `Phase` is
   `#[non_exhaustive]`.
 - **straumr-ws**: **Breaking changes**: what needs randomness says so when it fails. Use
   `Connection::try_client` in place of `client` and `ClientHandshake::try_new` in place of
@@ -385,6 +389,107 @@ breaking: raise the requirements on all straumr crates together.
   remembered like other faults of a script. `SettingsProgramFailure::ReadOutput` and `Wait`
   and `MacOsSettingsFailure::WorkerStart` hold the system's error, which is their source.
   `MacOsSettingsFailure` is no longer `Clone`, `Copy` or comparable.
+- **straumr-server**: `web::blocking::Server` has the TCP keepalive of 60 seconds and the user
+  timeout of 90 that the Tokio server had. Both are now defaults of `web::Config`, so they
+  stay if you replace the configuration of either server. Set `transport.tcp` to
+  `TcpOptions::default()` to leave them to the system. `TransportConfig::default()` still does.
+- **straumr-server**: **Breaking changes**: `blocking::serve_connection` takes a
+  `ConnectionInfo` before the event sink, with the number, listener and peer that its events
+  name. `web::conditional::plan` and `Directory::serve` take the current time, such as
+  `(req.info.clocks.wall)()`, to read dates with a year of two digits. An app with
+  `App::request_timeout`, which needs Tokio, is refused with `InvalidInput` by
+  `web::blocking::Server` and `web::serve_connection` before they serve anything.
+- **straumr-server**: The entity tags that `Directory::open` gives files no longer show the
+  inode and the device. All of them change once with this version, so clients download those
+  files again. `ContextInfo::wait_stop` wakes as soon as either stop signal changes, where it
+  could look every 50 milliseconds. A Unix socket that is bound without its lock, or whose file
+  is left behind, is reported.
+- **straumr-tls**: An RSA signature that fails its check is still computed again without the
+  CRT, and every such fault is now reported as `Event::TlsRsaFault` at `Level::Error`. The key
+  is damaged in memory or the machine miscomputes, so suspect the hardware.
+- **straumr-tls**: **Breaking changes**: `pop`, `pop_into`, `recv`, `recv_into` and
+  `abort_with_alert` of `Connection` could not fail and no longer return a `Result`. An empty
+  name given to `ClientConfigBuilder::server_name` fails `build` with
+  `ConfigError::InvalidServerName`, where it counted as none. `Prk::from_secret` returns `None`
+  for a secret of the wrong length and no longer panics. `MontModulus::to_mont` and `pow` panic
+  in release builds too if the input is not below the modulus.
+- **straumr-tls**: **Breaking changes**: `BoxedRsaPrivateKey::from_components`,
+  `from_components_with_primes` and `from_components_with_other_primes`, which checked nothing,
+  are gone. Use the new `from_crt_components`, which checks that all eight numbers fit together,
+  or a parser for a key of more than two primes. Every key can be exported now, where one
+  without its primes panicked. `PssSalt::Any` is replaced by `PssSpec::verify_any_salt`, so
+  `PssSpec::salt_len` returns a `usize` and `rsa::Error::InvalidSaltPolicy` is gone.
+- **straumr-tls**: The names given as strings to `Certificate::issue_with_sans`,
+  `issue_general` and `CertificationRequest::create` may be IPv6 addresses and
+  internationalized names, which become ASCII. Duplicates are left out. **Breaking changes**:
+  `x509::Error::NameMismatch` is gone, and a bad name for a loopback certificate is `Malformed`.
+  A PKCS#8 key that cannot be parsed can be `x509::Error::Der` with the reason in place of
+  `Malformed`. An OCSP response whose responder is not found among its certificates, of which
+  one cannot be read, gives the error of that certificate.
+- **straumr-tls**: Added `logs_keys` to `ClientConfig` and `ServerConfig`. Building one that logs
+  its keys is reported as `Event::TlsKeyLogEnabled`. `ServerConfig` also has `versions`,
+  `key_exchange_groups`, `cipher_suites` and `requires_extended_master_secret`, both have
+  `Debug`, and `ALPN_H2` names HTTP/2. Installed roots that are left out are reported as
+  `Event::TlsInstalledRootsSkipped`, and a directory that you named without hashed names in it
+  as `SkipReason::NoHashedFiles`. A client for TLS 1.2 alone makes keys only for the groups it
+  offers.
+- **straumr-http-core**: **Breaking changes**: `HttpDate::parse_unix_seconds` and
+  `RetryAfter::parse` take the current time in Unix seconds. A year of two digits is at most 50
+  years ahead of it, as RFC 9110 asks, where 70 to 99 was always the last century.
+- **straumr-http-core**: Unless set, `max_header_block` of `h2::conn::Config` grows with
+  `max_header_list_size`, and `max_continuations` with the block, so that a raised list size is
+  honoured. The default for the latter is 36 in place of 32. Added
+  `rejected_field_index` to `Request` and `Response`, which says which header was refused,
+  `h2::conn::Scheme::parse` and `transport`, `grammar::StoredHostPort` and the module `wire` for
+  writing an upgrade request.
+- **straumr-http**: Making a client fails with `ErrorKind::TlsSetup` if the settings of its
+  `TlsPolicy` cannot work together, where every request failed. A connector of your own can
+  implement `Connector::check` for that. Added `TlsPolicy::check`, and `TlsPolicy::preload` to
+  load the roots before the first request. A connect timeout that ran out in the client's own
+  queue for lookups has a `DialError::Local` as its source.
+- **straumr-http**, **straumr-proxy** and **straumr-ws**: A TCP keepalive that the system does
+  not take no longer fails every dial. It is rounded up to a whole second, or millisecond on
+  Windows, and capped at 32767 seconds, as on the server.
+- **straumr-proxy**: A proxy that stays silent is skipped for a while (`with_down_ttl`) also if
+  a deadline of the caller's ended the wait, such as a short connect timeout, provided that it
+  had at least 1.5 seconds. Only the connector's own timeout did that. `HttpConnector` checks
+  the TLS policies for origins and for an `https://` proxy it was given when the HTTP client is
+  made.
+- **straumr-proxy**: NetworkManager is asked for the proxy settings of all active connections at
+  once. One that goes away meanwhile makes the lookup start over, and no longer fail.
+- **straumr-ws**: Added `Dialer::check`, which finds a connector that cannot work before the first
+  dial. If a buffer cannot grow, the connection fails with `WsError::AllocationFailed` where the
+  process aborted, and `Event::to_message` returns `None`. The opening request, which can carry
+  credentials, is wiped from memory on both sides. On Tokio, diagnostics observers are called
+  after the lock of the connection is released.
+- **straumr-sftp**: Closing a session waits 5 seconds for `ssh` to exit in place of 60, and then
+  kills it. That alone is still no error, but is reported as `Event::SftpShutdownTimedOut`. Set
+  `SessionOptions::shutdown_timeout` for more.
+- **straumr-sftp**: **Breaking changes**: `SshConfig::option` refuses an option that the crate sets
+  itself, such as `ConnectTimeout` or `BatchMode`, with `SettingFault::AlreadySet`. `ssh` ignored
+  it. `IdentityFile` can still be added. `Error::TimedOut` has the `duration` of the timeout and
+  `Error::Spawn` says with `default_program` if the program was the crate's choice.
+  `Error::WorkerSpawn` names its thread without `sftp-`.
+- **straumr-sftp**: Added `Sftp::messages`, what `ssh` has written to its standard error so far,
+  and `SshConfig::inherit_env`, which passes on one more variable to an isolated `ssh`, beside
+  those in `ISOLATED_ENVIRONMENT`. On Windows `/usr/bin/ssh` is no longer looked for on the
+  current drive.
+- **straumr-diagnostics**: The names of all threads begin with `straumr-` and are short enough for
+  Linux to show the kind. Those of straumr-sftp began with `sftp-`: `sftp-process` is
+  `straumr-stderr` and `sftp-interrupt` is `straumr-intr`. In straumr-tls `straumr-tls-timer` is
+  `straumr-timer` and `straumr-tls-worker` is `straumr-tls-job`.
+- **straumr-diagnostics**: **Breaking changes**: `ThreadStartFailed`, with the name of the thread,
+  replaces `ServerPollWorkerSpawnFailed` and `SftpWorkerStartFailed` and covers all crates.
+  `EntropyUnavailable` replaces `TlsEntropyUnavailable`. Removed `TlsPlatformNameMissing`, which
+  comes as `Error::MissingServerName`. `HttpConnectionRetired` has the `failure` that ended the
+  connection and the `code` of the last GOAWAY. `ServerFailed` has a `cause`, and is a warning if
+  that is the application or the server itself. A wait that ends the listener loop is
+  `ServerPollWaitFatal` at `Level::Error`.
+- **straumr-diagnostics**: Added `HttpLookupQueued`, and `ProxyLoginExhausted` and
+  `ProxyDiscoveryEngineMissing` for what was reported as `ProxyPasswordRefused` and
+  `ProxyDiscoveryUnavailable`. These two are `Debug` and not `Warn`.
+- **straumr-time**: Added `Backoff` for doubling pauses, `wait_step` and `Deadline::step` for
+  waiting in bounded steps, and `lasting` for an error that must not invite another try.
 
 ## 0.0.1 - 2026-12-23
 
