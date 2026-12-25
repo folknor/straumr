@@ -768,7 +768,7 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::TimedOut);
         assert!(!crate::time::is_expired(&error), "found by the outbox");
         assert_eq!(outbox.check().unwrap_err().kind(), ErrorKind::TimedOut);
-        poller.end(watcher);
+        drop(watcher);
     }
 
     /// The server ends the socket when the output of a parked session has
@@ -796,7 +796,7 @@ mod tests {
             let error = wire.read(&mut [0; 4]).unwrap_err();
             assert_eq!(error.kind(), ErrorKind::TimedOut, "{error:?}");
         }
-        poller.end(watcher);
+        drop(watcher);
     }
 
     /// The end of what a head reader reads is its own server's doing then,

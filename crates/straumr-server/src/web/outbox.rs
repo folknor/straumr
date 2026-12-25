@@ -20,9 +20,15 @@
 //!   socket once at most, for input or for room.
 //!
 //! No call to the poller, no job and nothing of the application's runs under
-//! the lock, but for the clock it configured. Whoever finds a failure may be
-//! any thread of the application's. It ends the socket and has the poller see
-//! to the rest: the connection is never run or dropped there.
+//! the lock, and that goes for the clock it configured too: that may come back
+//! here, or wait for somebody who does. So each step is judged by a time that
+//! was asked for before the lock was taken, and the time of the queue, which
+//! begins anew with whatever the peer takes, is set in a step of its own
+//! ([`Outbox::date`]).
+//!
+//! Whoever finds a failure may be any thread of the application's. It ends the
+//! socket and has the poller see to the rest: the connection is never run or
+//! dropped there.
 //!
 //! The pump drains on a worker so a large queue cannot hold up the poller.
 //! When a session fills its own queue, its thread helps send: a parked session
@@ -32,7 +38,7 @@
 //! that is gone neither the socket nor the bytes stay behind for a thread to
 //! come by.
 use super::{
-    park::{Interest, Poller, Times},
+    park::{Interest, Poller, Reason, Times},
     sync::Job,
 };
 use crate::{
@@ -92,10 +98,24 @@ struct State {
     /// is a queue, so `end` only ever moves away.
     window: Duration,
     end: Deadline,
+    /// Counts what the peer has taken, and the queues there were.
+    progress: u64,
+    /// `end` knows of the last of that. Nobody is late before.
+    dated: bool,
     /// Why the queue was not sent.
     failed: Option<Failure>,
     /// The connection, waiting for the end of the queue.
     after: Option<Job>,
+}
+
+/// What became of an offer to the socket.
+enum Offer {
+    /// It took some, so [`Outbox::date`] is next, unless that was all.
+    Moved,
+    /// It had no room, and nobody has set the time for that yet.
+    Undated,
+    /// It had no room, and there is time left.
+    Full,
 }
 
 /// What a finished call of the session has left.
@@ -134,6 +154,8 @@ impl Outbox {
                 timeout,
                 window: timeout,
                 end: Deadline::NEVER,
+                progress: 0,
+                dated: true,
                 failed: None,
                 after: None,
             }),
@@ -163,10 +185,16 @@ impl Outbox {
     /// The connection is over because of `error`, whatever becomes of the
     /// stream that found it. Returns the failure that counts, the first.
     pub fn fail(&self, error: io::Error) -> io::Error {
-        self.fail_locked(self.lock(), error)
+        let now = self.now();
+        self.fail_locked(self.lock(), error, now)
     }
-    fn fail_locked(&self, mut state: MutexGuard<'_, State>, error: io::Error) -> io::Error {
-        let first = self.record(&mut state, error);
+    fn fail_locked(
+        &self,
+        mut state: MutexGuard<'_, State>,
+        error: io::Error,
+        now: Instant,
+    ) -> io::Error {
+        let first = self.record(&mut state, error, now);
         let counts = state.usable().expect_err("recorded above");
         drop(state);
         if first {
@@ -174,15 +202,15 @@ impl Outbox {
         }
         counts
     }
-    /// Whether this is the first failure. Call [`end`](Self::end) then,
-    /// without the lock.
-    fn record(&self, state: &mut State, error: io::Error) -> bool {
+    /// Whether this is the first failure, as of `now`. Call [`end`](Self::end)
+    /// then, without the lock.
+    fn record(&self, state: &mut State, error: io::Error, now: Instant) -> bool {
         if state.usable().is_err() {
             return false;
         }
         // A budget cut short by the time of the connection looks like one that
         // ran out by itself.
-        let error = match self.cutoff(self.now()) {
+        let error = match self.cutoff(now) {
             Err(reason) => reason.into(),
             Ok(_) => error,
         };
@@ -277,7 +305,10 @@ impl Outbox {
         const PAUSE: Duration = Duration::from_millis(1);
         // What the queue was when it last got shorter, and the time from then.
         let mut stalled: Option<(usize, Deadline)> = None;
+        // It goes on for as long as the socket takes any.
+        let mut helping = false;
         loop {
+            let now = self.now();
             let mut state = self.lock();
             state.usable()?;
             if state.fin {
@@ -286,30 +317,35 @@ impl Outbox {
             if !state.called_here() {
                 return Ok(usize::MAX);
             }
-            if state.queue.len() < self.limit {
-                return Ok(self.limit - state.queue.len());
+            let len = state.queue.len();
+            if len < self.limit && !(helping && len > 1) {
+                return Ok(self.limit - len);
             }
-            let left = match self.advance(&mut state, 1).and_then(|_| {
-                let (now, len) = (self.now(), state.queue.len());
-                // Nobody adds to it meanwhile.
-                let end = match stalled {
-                    Some((before, end)) if len == before => end,
-                    _ => Deadline::after(now, state.timeout),
-                };
-                stalled = Some((len, end));
-                if len < self.limit {
-                    return Ok(Duration::ZERO);
+            let left = match self.offer(&mut state, 1, now) {
+                Ok(Offer::Moved | Offer::Undated) => {
+                    drop(state);
+                    self.date();
+                    helping = true;
+                    continue;
                 }
-                let left = crate::time::left(end, now)?;
-                let window = state.end.left(now);
-                Ok(self.cutoff(now)?.min(window).min(left).min(SAMPLE))
-            }) {
-                Ok(left) => left,
-                Err(error) => return Err(self.fail_locked(state, error)),
+                Ok(Offer::Full) if len < self.limit => return Ok(self.limit - len),
+                Ok(Offer::Full) => {
+                    // Nobody adds to it meanwhile.
+                    let end = match stalled {
+                        Some((before, end)) if len == before => end,
+                        _ => Deadline::after(now, state.timeout),
+                    };
+                    stalled = Some((len, end));
+                    let window = state.end.left(now);
+                    crate::time::left(end, now)
+                        .and_then(|left| Ok(self.cutoff(now)?.min(window).min(left).min(SAMPLE)))
+                }
+                Err(error) => Err(error),
             };
-            if state.queue.len() < self.limit {
-                continue;
-            }
+            let left = match left {
+                Ok(left) => left,
+                Err(error) => return Err(self.fail_locked(state, error, now)),
+            };
             drop(state);
             let start = Instant::now();
             // What is wrong with the socket, the next write to it says.
@@ -324,57 +360,64 @@ impl Outbox {
     /// count is short only if the socket fails. Outside of a call this waits
     /// for the queue, for `left` at most, and leaves the write to the caller.
     pub fn push(self: &Arc<Self>, data: &[u8], left: Duration) -> io::Result<Option<usize>> {
-        let end = Deadline::after(self.now(), left);
-        let mut state = self.lock();
-        loop {
+        let mut now = self.now();
+        let end = Deadline::after(now, left);
+        let mut state = loop {
+            let state = self.lock();
             state.usable()?;
             if state.fin {
                 return Err(ErrorKind::BrokenPipe.into());
             }
             if state.called_here() {
-                break;
+                break state;
             }
             // However the wait ended, and before anything is written.
-            let now = self.now();
             let outer = self.cutoff(now)?;
             let left = match crate::time::left(end, now) {
                 Ok(left) => left.min(outer),
-                Err(error) => return Err(self.fail_locked(state, error)),
+                Err(error) => return Err(self.fail_locked(state, error, now)),
             };
             if !state.pumping {
                 return Ok(None);
             }
-            state = self
-                .settled
-                .wait_timeout(state, left.min(SAMPLE))
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
-        }
+            drop(
+                self.settled
+                    .wait_timeout(state, left.min(SAMPLE))
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
+            now = self.now();
+        };
         let mut sent = 0;
-        if !state.pumping {
-            while sent < data.len() {
-                match self
-                    .cutoff(self.now())
-                    .map_err(Into::into)
-                    .and_then(|_| self.socket.try_write(&data[sent..]))
-                {
-                    Ok(Some(n)) => sent += n,
-                    Ok(None) => break,
-                    Err(_) if sent > 0 => return Ok(Some(sent)),
-                    Err(error) => return Err(error),
+        while !state.pumping && sent < data.len() {
+            let wrote = state
+                .usable()
+                .and_then(|()| Ok(self.cutoff(now)?))
+                .and_then(|_| self.socket.try_write(&data[sent..]));
+            match wrote {
+                Ok(Some(n)) => sent += n,
+                Ok(None) => break,
+                Err(_) if sent > 0 => return Ok(Some(sent)),
+                Err(error) => return Err(error),
+            }
+            if sent < data.len() {
+                drop(state);
+                now = self.now();
+                state = self.lock();
+                // The rest finds out why.
+                if state.fin {
+                    return Ok(Some(sent));
                 }
             }
         }
         if sent == data.len() {
             return Ok(Some(sent));
         }
-        // Asked first. Between a queue and its pump nothing may go wrong.
-        let now = self.now();
         state.queue.extend(&data[sent..]);
         if !state.pumping {
             state.pumping = true;
             state.window = state.timeout;
-            state.end = Deadline::after(now, state.window);
+            state.moved();
+            // It is there before anything can go wrong with the time.
             let pump = Pump {
                 outbox: Arc::downgrade(self),
                 paused: false,
@@ -425,31 +468,55 @@ impl Outbox {
         Ok(drain.min(self.total).left(now))
     }
 
-    /// Offer the socket the queue but for the last `keep` bytes. Whether it
-    /// took any, which starts the peer's time again. That it did not in all of
-    /// that time is an error, and it is asked before that is judged.
-    fn advance(&self, state: &mut State, keep: usize) -> io::Result<bool> {
-        let mut progress = false;
-        while state.queue.len() > keep {
-            let now = self.now();
-            self.cutoff(now)?;
-            let (front, _) = state.queue.as_slices();
-            let front = &front[..front.len().min(state.queue.len() - keep)];
-            let Some(n) = self.socket.try_write(front)? else {
-                break;
-            };
+    /// Offer the socket the queue but for the last `keep` bytes, once. There are
+    /// more than that. If it has no room although all of the peer's time was up
+    /// by `now`, before it was asked, that is an error.
+    fn offer(&self, state: &mut State, keep: usize, now: Instant) -> io::Result<Offer> {
+        self.cutoff(now)?;
+        let (front, _) = state.queue.as_slices();
+        let front = &front[..front.len().min(state.queue.len() - keep)];
+        if let Some(n) = self.socket.try_write(front)? {
             state.queue.drain(..n);
-            state.end = Deadline::after(now, state.window);
-            progress = true;
+            state.moved();
+            return Ok(Offer::Moved);
         }
-        if !progress && state.end.passed(self.now()) {
+        if !state.dated {
+            return Ok(Offer::Undated);
+        }
+        if state.end.passed(now) {
             return Err(expired());
         }
-        Ok(progress)
+        Ok(Offer::Full)
+    }
+
+    /// When the peer's time for the queue is up. If it has taken some since that
+    /// was set, it is set anew, by a time asked for after that. Whoever comes by
+    /// does this, for the one that saw it may have been kept from it.
+    fn date(&self) -> Deadline {
+        loop {
+            let seen = {
+                let state = self.lock();
+                if state.dated {
+                    return state.end;
+                }
+                state.progress
+            };
+            let now = self.now();
+            let mut state = self.lock();
+            // Only the first to do it for this progress may.
+            if !state.dated && state.progress == seen {
+                state.end = Deadline::after(now, state.window);
+                state.dated = true;
+            }
+        }
     }
 }
 
 impl State {
+    fn moved(&mut self) {
+        self.progress = self.progress.wrapping_add(1);
+        self.dated = false;
+    }
     fn called_here(&self) -> bool {
         self.caller == Some(thread::current().id())
     }
@@ -559,7 +626,7 @@ impl Pump {
         };
         let stop = outbox.stop.deadline();
         let end = match stop {
-            Ok(end) => outbox.lock().end.min(end).min(outbox.total),
+            Ok(end) => outbox.date().min(end).min(outbox.total),
             Err(_) => Deadline::at(outbox.now()),
         };
         let interest = if self.paused {
@@ -577,7 +644,7 @@ impl Pump {
             socket,
             interest,
             times,
-            Box::new(move |_| self.run()),
+            Box::new(move |reason| self.run(reason == Reason::Finished)),
         );
         // Whoever stops, fails or gives up in between has found nobody to wake.
         let (over, failed) = {
@@ -593,26 +660,44 @@ impl Pump {
         }
     }
 
-    fn run(mut self) {
+    /// Send what there is room for. If this is the `last` time, whatever is left
+    /// then has failed, and the connection that waits hears of it.
+    fn run(mut self, last: bool) {
         // The connection is gone.
         let Some(outbox) = self.outbox.upgrade() else {
             return;
         };
-        let mut state = outbox.lock();
-        if state.over {
-            return;
-        }
+        let mut progress = false;
         let mut failed = false;
-        if state.failed.is_none() {
-            let sent = outbox.advance(&mut state, 0).and_then(|progress| {
+        let state = loop {
+            let now = outbox.now();
+            let mut state = outbox.lock();
+            if state.over {
+                return;
+            }
+            // The queue goes with a failure, so that comes first.
+            if state.failed.is_some() {
+                break state;
+            }
+            let offered = if state.queue.is_empty() {
+                Ok(Offer::Moved)
+            } else {
+                outbox.offer(&mut state, 0, now)
+            };
+            let sent = offered.and_then(|offer| {
                 if state.queue.is_empty() && state.fin {
                     outbox.socket.shutdown(Shutdown::Write)?;
                     state.shut = true;
                 }
-                Ok(progress)
+                Ok(offer)
             });
-            match sent {
-                Ok(progress) if !state.queue.is_empty() => {
+            let error = match sent {
+                Ok(_) if state.queue.is_empty() => break state,
+                Ok(Offer::Full) if last => {
+                    let cut = outbox.stop.deadline().err();
+                    cut.unwrap_or(Cancelled::Forced).into()
+                }
+                Ok(Offer::Full) => {
                     drop(state);
                     // Every other time at most, or a peer that takes nothing
                     // would be asked again and again.
@@ -620,10 +705,17 @@ impl Pump {
                     self.arm(&outbox);
                     return;
                 }
-                Ok(_) => {}
-                Err(error) => failed = outbox.record(&mut state, error),
-            }
-        }
+                Ok(offer) => {
+                    drop(state);
+                    progress |= matches!(offer, Offer::Moved);
+                    outbox.date();
+                    continue;
+                }
+                Err(error) => error,
+            };
+            failed = outbox.record(&mut state, error, now);
+            break state;
+        };
         // Before anybody can start the next one.
         self.done = true;
         let after = settle(&outbox, state);
@@ -671,7 +763,10 @@ impl Drop for Pump {
 
 #[cfg(test)]
 mod tests {
-    use super::{super::Threads, *};
+    use super::{
+        super::{Threads, park::Watcher},
+        *,
+    };
     use crate::{blocking::endpoint::Security, time::is_expired};
     use std::{io::Read, net::TcpListener, sync::mpsc};
     use straumr_test_support::Peer;
@@ -686,7 +781,7 @@ mod tests {
         peer: Peer,
         socket: Endpoint,
         poller: Arc<Poller>,
-        watcher: thread::JoinHandle<()>,
+        watcher: Watcher,
         threads: Threads,
         outbox: Arc<Outbox>,
     }
@@ -747,7 +842,7 @@ mod tests {
             }
         }
         fn finish(self) {
-            self.poller.end(self.watcher);
+            drop(self.watcher);
         }
     }
     /// Whether the time of the queue ran out, however the error got here.
@@ -875,7 +970,7 @@ mod tests {
         rig.threads.set_barren(true);
         rig.push(LOTS);
         rig.poller.stopping();
-        assert_eq!(rig.poller.parked(), 0);
+        rig.wait_for("the pump stays parked", |rig| rig.poller.parked() == 0);
         let Rig {
             outbox,
             socket,
@@ -889,7 +984,7 @@ mod tests {
         assert_eq!(left.strong_count(), 0);
         // What the system had taken, and then the end.
         assert!(peer.read_to_end(&mut Vec::new()).unwrap() < LOTS);
-        poller.end(watcher);
+        drop((poller, watcher));
     }
 
     /// Although the queue is full, which a write has to wait for otherwise.
@@ -1202,7 +1297,12 @@ mod tests {
                 rig.outbox.stop.shutdown();
             }
             rig.outbox.stop.abort();
-            rig.poller.finish();
+            drop(rig.watcher);
+            // The connection waits, and hears it too.
+            rig.outbox.rest();
+            let (tx, rx) = mpsc::channel();
+            let job: Job = Box::new(move || tx.send(()).unwrap());
+            assert!(rig.outbox.wait(job).is_none());
             let pump = Pump {
                 outbox: Arc::downgrade(&rig.outbox),
                 paused: false,
@@ -1211,7 +1311,7 @@ mod tests {
             pump.arm(&rig.outbox);
             let error = rig.outbox.check().unwrap_err();
             assert_eq!(cancelled(&error), Some(reason));
-            rig.finish();
+            assert_eq!(rx.try_recv(), Ok(()));
         }
     }
 
@@ -1227,6 +1327,7 @@ mod tests {
             if barren {
                 // Its pump waits for a thread.
                 rig.poller.stopping();
+                rig.wait_for("it stays parked", |rig| rig.poller.parked() == 0);
             }
             let outbox = Arc::downgrade(&rig.outbox);
             rig.finish();
@@ -1237,6 +1338,73 @@ mod tests {
                 thread::sleep(Duration::from_millis(1));
             }
         }
+    }
+
+    /// The clock is the application's, and may have the stream that it shares
+    /// with the session.
+    #[test]
+    fn the_outbox_never_calls_the_clock_under_its_lock() {
+        static OUTBOX: Mutex<Option<Weak<Outbox>>> = Mutex::new(None);
+        fn clock() -> Instant {
+            let outbox = OUTBOX.lock().unwrap().clone();
+            if let Some(outbox) = outbox.and_then(|outbox| outbox.upgrade()) {
+                outbox.set_timeout(SHORT * 2);
+            }
+            Instant::now()
+        }
+        let (done, waits) = mpsc::channel();
+        thread::spawn(move || {
+            let rig = Rig::new(BLOCK, SOON);
+            let outbox = Outbox::new(
+                (rig.socket.clone(), KEY),
+                &rig.poller,
+                ShutdownHandle::default(),
+                Deadline::NEVER,
+                clock,
+                (BLOCK, SHORT * 2),
+            );
+            *OUTBOX.lock().unwrap() = Some(Arc::downgrade(&outbox));
+            let rig = Rig { outbox, ..rig };
+            rig.outbox.begin().unwrap();
+            rig.push(LOTS);
+            let mut peer = rig.peer.try_clone().unwrap();
+            let reads = thread::spawn(move || peer.read_exact(&mut vec![0; LOTS]).unwrap());
+            assert!(rig.outbox.room().unwrap() > 0);
+            reads.join().unwrap();
+            assert!(matches!(rig.settled(), Rest::Sent));
+            // Outside of a call, one that waits for the queue and has not the time.
+            rig.outbox.begin().unwrap();
+            rig.push(LOTS);
+            rig.outbox.rest();
+            assert!(rig.outbox.push(b"x", SHORT / 2).is_err());
+            assert!(matches!(rig.settled(), Rest::Failed(_)));
+            rig.finish();
+            done.send(()).unwrap();
+        });
+        waits.recv_timeout(SOON * 2).expect("it waits for itself");
+    }
+
+    /// Whoever saw the peer take something may never get to say when.
+    #[test]
+    fn a_queue_without_a_time_gets_one_from_whoever_comes_next() {
+        let rig = Rig::new(BLOCK, SHORT);
+        rig.threads.set_barren(true);
+        rig.push(LOTS);
+        // From here on that of the queue is the only time there is.
+        rig.outbox.set_timeout(Duration::MAX);
+        rig.outbox.lock().moved();
+        // Its time begins only now, and once.
+        let start = Instant::now();
+        let end = rig.outbox.date();
+        assert!(end.passed(start + SHORT * 2) && !end.passed(start));
+        assert_eq!(rig.outbox.date(), end);
+        // By now that is up, but there was progress since.
+        thread::sleep(SHORT * 2);
+        let start = Instant::now();
+        rig.outbox.lock().moved();
+        assert!(late(&rig.outbox.room().unwrap_err()));
+        assert!(start.elapsed() >= SHORT);
+        rig.finish();
     }
 
     #[test]

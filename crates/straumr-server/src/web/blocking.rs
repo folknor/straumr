@@ -71,7 +71,7 @@ use super::{
     drive::{Cut, Found, Runs, Wire, drive},
     h2,
     outbox::{Outbox, Owner, Rest},
-    park::{Interest, Poller, Times},
+    park::{Interest, Poller, Reason, Times},
 };
 use crate::{
     BodyError, Cancelled, ListenerEvent, Phase, ServerConn,
@@ -220,7 +220,8 @@ impl Server {
             .stop
             .initialize_clock(self.config.transport.clocks.monotonic);
         let threads = super::Threads::new(self.worker_idle_timeout);
-        let (poller, watcher) = Poller::start(
+        // Dropped however this ends, once the listener has cut off whoever is left.
+        let (poller, _watcher) = Poller::start(
             self.config.transport.clocks.monotonic,
             super::Threads::clone(&threads),
             self.poll_retry.get(),
@@ -254,7 +255,7 @@ impl Server {
         let behind = Box::new(self.files);
         #[cfg(not(unix))]
         let behind = Box::new(());
-        let result = Listen {
+        Listen {
             behind,
             sources: self.places,
             events: self.events,
@@ -264,10 +265,7 @@ impl Server {
         .serve(move |slot, origin| {
             let connection = worker.start(slot, origin);
             move || connection.run()
-        });
-        poller.finish();
-        drop(watcher.join());
-        result
+        })
     }
 }
 
@@ -418,8 +416,9 @@ pub(super) fn waits(phase: Phase) -> bool {
         Phase::Setup | Phase::Handshake | Phase::Head | Phase::Linger
     )
 }
-/// Reports a connection that is dropped while it is parked, since the server has
-/// ended: one that came to park too late to hear of that.
+/// Reports a connection that is dropped before its own end. Whoever is parked when
+/// the server ends has a last run instead, which knows more. So this is for one
+/// that is not over after that either.
 struct Ending<'a> {
     slot: &'a Slot,
     cut: Cut,
@@ -790,7 +789,14 @@ impl Exec {
     /// The connection owns the thread for as long as this takes, so its
     /// synchronous code may run in place.
     fn run(self) {
-        super::sync::lend(self.leave, || self.advance());
+        self.go(false);
+    }
+    /// Once the poller has ended it cannot wait any more, so this is the last time.
+    fn resume(self, reason: Reason) {
+        self.go(reason == Reason::Finished);
+    }
+    fn go(self, last: bool) {
+        super::sync::lend(self.leave, || self.advance(last));
     }
     /// What to wait for, and until when at most, if the socket may be one that
     /// only says it has room.
@@ -807,7 +813,7 @@ impl Exec {
         let wake = wake.into_iter().chain(pause.instant()).min();
         (Interest::Duplex { input, room }, wake)
     }
-    fn advance(mut self) {
+    fn advance(mut self, last: bool) {
         let waker = Waker::from(Arc::clone(&self.call));
         let mut cx = Context::from_waker(&waker);
         loop {
@@ -825,8 +831,16 @@ impl Exec {
                 // It may be out by now. Going on right here would nest one
                 // call in the other.
                 if let Some(job) = outbox.wait(Box::new(move || self.run())) {
-                    poller.submit(times, job);
+                    // The poller may have ended, and there may be no thread. The
+                    // server has cut the connection off then, so that is all.
+                    if let Some(job) = poller.submit(times, job) {
+                        job();
+                    }
                 }
+                return;
+            }
+            // The server has cut it off, and that was the time to say so.
+            if last {
                 return;
             }
             if let Some(Ask::Input {
@@ -850,7 +864,7 @@ impl Exec {
                     self.slot.socket().clone(),
                     interest,
                     times,
-                    Box::new(move |_| self.run()),
+                    Box::new(move |reason| self.resume(reason)),
                 );
                 // Whoever came before the registration found nobody to wake.
                 // By now another thread may have the connection, and at worst
@@ -887,7 +901,7 @@ impl Exec {
                 self.slot.socket().clone(),
                 interest,
                 times,
-                Box::new(move |_| self.run()),
+                Box::new(move |reason| self.resume(reason)),
             );
             // As above.
             if told == Some(false) && handle.woken(call.key) {
@@ -1729,11 +1743,180 @@ mod tests {
         })
     }
 
+    #[cfg(feature = "tls")]
+    struct Heard {
+        events: std::sync::mpsc::Receiver<ListenerEvent>,
+        _sink: crate::EventSink,
+    }
+    #[cfg(feature = "tls")]
+    fn admitted() -> (Arc<Slot>, Heard, straumr_test_support::Peer) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = straumr_test_support::Peer::connect(addr, Duration::from_secs(5));
+        let (socket, _) = listener.accept().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let socket = endpoint::Endpoint::Tcp(Arc::new(socket), Security::Plain);
+        let (tx, events) = std::sync::mpsc::sync_channel(4);
+        let sink = crate::EventSink::new(tx);
+        let mut slot = Slot::register(socket, false);
+        slot.whose = crate::web::Whose {
+            events: sink.weak(),
+            ..slot.whose.clone()
+        };
+        let heard = Heard {
+            events,
+            _sink: sink,
+        };
+        (Arc::new(slot), heard, peer)
+    }
+    #[cfg(feature = "tls")]
+    fn failures(heard: &Heard) -> Vec<(Phase, crate::FailureCause)> {
+        let told = |event| match event {
+            ListenerEvent::Failure { phase, cause, .. } => (phase, cause),
+            other => panic!("{other:?}"),
+        };
+        heard.events.try_iter().map(told).collect()
+    }
+
+    /// It comes to wait only after the poller has ended, with an error of its own
+    /// to tell or without, and the system may have no thread for anybody.
+    #[cfg(feature = "tls")]
+    #[test]
+    fn a_connection_that_waits_too_late_tells_what_it_knows() {
+        use crate::{FailureCause, blocking::listener::Fate};
+        let cut = FailureCause::Cancelled(Cancelled::Forced);
+        for (queued, own, expected) in [
+            (false, true, FailureCause::Application),
+            (true, true, FailureCause::Application),
+            // These never see their end.
+            (true, false, cut),
+            (false, false, cut),
+        ] {
+            let (slot, events, _peer) = admitted();
+            slot.phase(Phase::Upgrade);
+            let threads = crate::web::Threads::default();
+            let (poller, watcher) =
+                Poller::start(Instant::now, threads.clone(), crate::ACCEPT_RETRY).unwrap();
+            let cell = Arc::new(ParkCell::default());
+            let life = Life::new(&Config::default().transport, Instant::now(), Some(&slot));
+            let outbox = Outbox::new(
+                (slot.socket().clone(), 1),
+                &poller,
+                slot.handle(),
+                Deadline::NEVER,
+                Instant::now,
+                (usize::MAX, Duration::MAX),
+            );
+            let (owned, inner) = (Arc::clone(&slot), Arc::clone(&cell));
+            let future = Box::pin(async move {
+                let mut ending = Ending {
+                    slot: &owned,
+                    cut: Cut::Life(life),
+                    done: false,
+                };
+                let ask = if queued {
+                    // It is out by the time anybody could wait for it.
+                    Ask::Sent(Times::default(), outbox)
+                } else {
+                    Ask::Input {
+                        times: Times::default(),
+                        session: None,
+                        told: true,
+                        room: false,
+                    }
+                };
+                Parking(&inner, Some(ask)).await;
+                if !own {
+                    std::future::pending::<()>().await;
+                }
+                ending.done = true;
+                owned.failure(Failed::callback(io::Error::other("the session's own")));
+            });
+            let exec = Exec {
+                future,
+                cell,
+                call: Arc::new(Call {
+                    key: 1,
+                    made: AtomicBool::new(false),
+                    poller: Arc::downgrade(&poller),
+                }),
+                poller,
+                leave: crate::web::sync::Leave::new(),
+                end: Deadline::NEVER,
+                crowd: Crowd::default(),
+                slot: Arc::clone(&slot),
+            };
+            slot.meet(Fate::Forced);
+            drop(watcher);
+            threads.set_barren(true);
+            exec.run();
+            let expected = vec![(Phase::Upgrade, expected)];
+            assert_eq!(failures(&events), expected, "queued={queued} own={own}");
+        }
+    }
+
+    /// It has given up for a reason of its own, and only waits for its output. The
+    /// end of the server is no better reason.
+    #[cfg(feature = "tls")]
+    #[test]
+    fn a_session_that_has_failed_says_so_whatever_ends_its_output() {
+        use crate::{FailureCause, blocking::listener::Fate};
+        let (slot, _events, _peer) = admitted();
+        let (poller, watcher) = Poller::start(
+            Instant::now,
+            crate::web::Threads::default(),
+            crate::ACCEPT_RETRY,
+        )
+        .unwrap();
+        let outbox = Outbox::new(
+            (slot.socket().clone(), 1),
+            &poller,
+            slot.handle(),
+            Deadline::NEVER,
+            Instant::now,
+            (usize::MAX, Duration::MAX),
+        );
+        let output = Arc::clone(&outbox);
+        let open = move || {
+            // More than the system keeps for a peer.
+            output.push(&vec![1; 16 << 20], Duration::MAX)?;
+            Err(io::Error::other("the session's own"))
+        };
+        let cell = ParkCell::default();
+        let times: (_, fn() -> Instant) = (Deadline::NEVER, Instant::now);
+        let session = parked(
+            &slot,
+            open,
+            Arc::default(),
+            &cell,
+            Owner(Arc::clone(&outbox)),
+            times,
+        );
+        let mut session = std::pin::pin!(session);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(session.as_mut().poll(&mut cx).is_pending());
+        assert!(matches!(cell.lock().take(), Some(Ask::Sent(..))));
+        slot.meet(Fate::Forced);
+        drop(watcher);
+        // The pump has its last run on another thread.
+        let start = Instant::now();
+        let failed = loop {
+            if let Poll::Ready(ended) = session.as_mut().poll(&mut cx) {
+                break ended.unwrap_err();
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "it waits on");
+            thread::yield_now();
+        };
+        assert_eq!(failed.cause, FailureCause::Application);
+        let cut = outbox.check().unwrap_err();
+        assert_eq!(crate::time::cancelled(&cut), Some(Cancelled::Forced));
+    }
+
     /// The server is aborted, and ends before the connection could hear of it.
     #[cfg(feature = "tls")]
     #[test]
     fn a_connection_that_is_dropped_with_a_request_is_told_whatever_it_was_at() {
-        use crate::{EventSink, FailureCause, blocking::listener::Fate, web::Whose};
+        use crate::{FailureCause, blocking::listener::Fate};
         for (phase, told) in [
             (Phase::Head, false),
             (Phase::Handler, true),
@@ -1741,19 +1924,7 @@ mod tests {
             (Phase::Upgrade, true),
             (Phase::Linger, false),
         ] {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = listener.local_addr().unwrap();
-            let _peer = std::net::TcpStream::connect(addr).unwrap();
-            let (socket, _) = listener.accept().unwrap();
-            let socket = endpoint::Endpoint::Tcp(Arc::new(socket), Security::Plain);
-            let (tx, events) = std::sync::mpsc::sync_channel(4);
-            let sink = EventSink::new(tx);
-            let mut slot = Slot::register(socket, false);
-            slot.whose = Whose {
-                events: sink.weak(),
-                ..slot.whose.clone()
-            };
-            let slot = Arc::new(slot);
+            let (slot, events, _peer) = admitted();
             slot.phase(phase);
             let life = Life::new(&Config::default().transport, Instant::now(), Some(&slot));
             let ending = Ending {
@@ -1763,16 +1934,9 @@ mod tests {
             };
             slot.meet(Fate::Forced);
             drop(ending);
-            let failures: Vec<_> = events
-                .try_iter()
-                .map(|event| match event {
-                    ListenerEvent::Failure { phase, cause, .. } => (phase, cause),
-                    other => panic!("{other:?}"),
-                })
-                .collect();
             let cut = (phase, FailureCause::Cancelled(Cancelled::Forced));
             let expected = if told { vec![cut] } else { vec![] };
-            assert_eq!(failures, expected);
+            assert_eq!(failures(&events), expected);
         }
     }
 

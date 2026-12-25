@@ -1856,3 +1856,80 @@ fn a_blocking_server_says_why_it_has_cut_off_what_is_left() {
         assert_eq!(stop.wait(TIME), 0, "{at}");
     }
 }
+
+/// The clock panics on the listener's thread, whatever asks it there, also while
+/// that unwinds. Whoever is parked is none of that.
+#[test]
+fn a_listener_that_panics_takes_no_parked_session_along() {
+    std::thread_local! {
+        static LISTENS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    static PANIC: AtomicBool = AtomicBool::new(false);
+    fn clock() -> Instant {
+        let panics = LISTENS.get() && PANIC.load(Ordering::SeqCst);
+        assert!(!panics, "test clock panic");
+        Instant::now()
+    }
+    struct Gone(mpsc::Sender<bool>);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            self.0.send(thread::panicking()).unwrap();
+        }
+    }
+    let (gone, dropped) = mpsc::channel();
+    let (opened, parks) = mpsc::channel();
+    let (tx, events) = mpsc::sync_channel(8);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut app = App::default();
+    app.blocking_route(Method::GET, "/", BodyLimit(0), move |_| {
+        let (gone, opened) = (gone.clone(), opened.clone());
+        Reply::session(Response::switching_protocols("demo"), move |mut up, _| {
+            let gone = Gone(gone);
+            Ok(Box::new(move |_| {
+                let _held = &gone;
+                let read = up.stream.read(&mut [0; 8]);
+                assert_eq!(read.unwrap_err().kind(), ErrorKind::WouldBlock);
+                opened.send(()).unwrap();
+                Ok(web::blocking::Next::Wait)
+            }))
+        })
+    });
+    let mut server = web::blocking::Server::new(app)
+        .tcp(listener)
+        .with_events(tx);
+    server.config.transport.clocks.monotonic = clock;
+    let stop = server.shutdown_handle();
+    let serving = thread::spawn(move || {
+        LISTENS.set(true);
+        server.serve()
+    });
+    let upgrade = b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: demo\r\n\r\n";
+    let peers: Vec<_> = (0..3)
+        .map(|_| {
+            let mut peer = connect(address);
+            peer.write_all(upgrade).unwrap();
+            parks.recv_timeout(TIME).unwrap();
+            peer
+        })
+        .collect();
+    // They have been called, and are about to be parked.
+    thread::sleep(SHORT);
+    PANIC.store(true, Ordering::SeqCst);
+    // It wakes the listener, which asks for the time.
+    let _another = connect(address);
+    assert!(serving.join().is_err());
+    assert_eq!(stop.wait(TIME), 0);
+    let mut told: Vec<_> = events
+        .try_iter()
+        .map(|event| match event {
+            ListenerEvent::Failure { id, cause, .. } => (id, cause),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    told.sort_by_key(|(id, _)| *id);
+    let forced = FailureCause::Cancelled(Cancelled::Forced);
+    assert_eq!(told, [(1, forced), (2, forced), (3, forced)]);
+    assert_eq!(dropped.try_iter().collect::<Vec<_>>(), [false; 3]);
+    drop(peers);
+}
