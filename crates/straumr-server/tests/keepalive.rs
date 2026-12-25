@@ -93,7 +93,6 @@ async fn an_accepted_socket_has_the_keepalive_asked_for() {
                 let _taken = tx.send(socket);
                 async { Err::<TcpStream, _>(std::io::ErrorKind::Other.into()) }
             },
-            |_| async { Ok(()) },
         );
         let socket = tokio::select! {
             socket = accepted.recv() => socket.unwrap(),

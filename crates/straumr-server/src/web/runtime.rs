@@ -1,5 +1,5 @@
 //! Tokio drivers. Shutdown closes the listeners, wakes idle readers and gives
-//! active handlers and upgrades a shared drain budget.
+//! active handlers and upgraded sessions a shared drain budget.
 //!
 //! Pass an array or vector of listeners to [`Server::tcp`] to share one
 //! admission budget. Use [`Server::serve`] for a mix of transports.
@@ -32,8 +32,8 @@
 //! }
 //! ```
 use super::{
-    App, Config, ContextInfo, OnDisconnect, Peer, Reader, Source, Threads, Upgrade, Upgraded,
-    Whose,
+    App, Config, ContextInfo, Handoff, OnDisconnect, Peer, Reader, Source, Threads, Upgrade,
+    Upgraded, Whose,
     ahead::Ahead,
     blocking::waits,
     drive::{self, Cut, Wire},
@@ -173,7 +173,6 @@ struct Socket<'a, S> {
     stop: watch::Receiver<bool>,
     place: &'a Held,
     ends: Arc<Ends>,
-    can_upgrade: bool,
     /// On a listener, whose requests can have tasks of their own.
     shared: Option<h2::Shared>,
     head: bool,
@@ -625,7 +624,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
         Some(&mut self.inlet.ahead)
     }
     fn takes(&self, upgrade: &Upgrade) -> bool {
-        self.can_upgrade && matches!(upgrade, Upgrade::State(_))
+        // A listener has nobody to give a state to, and whoever drives a stream of its
+        // own has not asked for any session to run.
+        match upgrade {
+            Upgrade::Tokio(_) => self.shared.is_some(),
+            Upgrade::State(_) => self.shared.is_none(),
+            Upgrade::Takeover(_) | Upgrade::Session(_) => false,
+        }
     }
     fn phase(&mut self, phase: Phase) {
         *self.phase = phase;
@@ -811,7 +816,6 @@ struct Host<'a> {
     total: Deadline,
     place: &'a Held,
     ends: Arc<Ends>,
-    can_upgrade: bool,
     shared: Option<h2::Shared>,
     threads: &'a Threads,
     phase: &'a mut Phase,
@@ -824,7 +828,7 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
     cfg: Config,
     mut info: ContextInfo,
     host: Host<'_>,
-) -> Result<Option<Upgraded<S>>, Failed> {
+) -> Result<Option<(Upgraded<S>, Upgrade)>, Failed> {
     let (_hold, rx) = watch::channel(false);
     let mut wire = Socket {
         stream: Some(stream),
@@ -833,7 +837,6 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
         stop: info.shutdown.clone().unwrap_or(rx),
         place: host.place,
         ends: host.ends,
-        can_upgrade: host.can_upgrade,
         shared: host.shared,
         head: true,
         inlet: Inlet::default(),
@@ -843,14 +846,19 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
     };
     let served = drive::drive(&mut wire, app, cfg, &mut info, host.whose, host.threads);
     let result = served.await?;
-    Ok(result.map(|(leftover, upgrade)| Upgraded {
-        stream: wire.stream.expect(HELD),
-        leftover,
-        state: upgrade.into_state(),
-        info,
+    Ok(result.map(|(leftover, upgrade)| {
+        let up = Upgraded {
+            stream: wire.stream.expect(HELD),
+            leftover,
+            info,
+        };
+        (up, upgrade)
     }))
 }
 /// Drive one stream of your own.
+///
+/// If the application has answered with [`Reply::upgrade`](super::Reply::upgrade), the
+/// connection comes back once that is sent, with the state that the reply had.
 ///
 /// What went wrong and was answered goes to `events`, for the connection that
 /// `info` names. What ends the connection is returned, and nowhere else.
@@ -860,7 +868,7 @@ pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
     cfg: Config,
     info: ContextInfo,
     events: EventSink,
-) -> Result<Option<Upgraded<S>>, ConnectionError> {
+) -> Result<Option<Handoff<S>>, ConnectionError> {
     // Nobody waits for the place of a connection without a listener.
     let place = Held::admit(Arc::default(), info.id, cfg.transport.clocks.monotonic);
     let whose = Whose {
@@ -889,7 +897,6 @@ pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 total,
                 place: &place,
                 ends: Arc::clone(&ends),
-                can_upgrade: true,
                 shared: None,
                 threads: &Threads::shared(),
                 phase: &mut phase,
@@ -902,6 +909,7 @@ pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
     if let Some(ended) = ended {
         return ended.map(|()| None).map_err(|failed| failed.ended(phase));
     }
+    let served = served.map(|up| up.map(|(up, upgrade)| (up, upgrade.into_state())));
     served.or_else(|unfinished| {
         let stopping = stop.is_some_and(|stop| *stop.borrow());
         match unfinished.failure(phase, stopping) {
@@ -1000,9 +1008,14 @@ impl AdmissionStats {
 }
 
 mod listener;
-use listener::{Accepted, Io, Listen, Setup, next_accept};
+use listener::{Accepted, Listen, Setup, next_accept};
 pub use listener::{Listener, Listeners};
+mod stream;
+pub use stream::Stream;
 
+/// Serves an [`App`] on listeners. A reply made with
+/// [`Reply::takeover_tokio`](super::Reply::takeover_tokio) can take the connection over on
+/// every one of them.
 pub struct Server {
     pub app: Arc<App>,
     pub config: Config,
@@ -1064,7 +1077,7 @@ impl Server {
     }
 
     /// Serve any combination of HTTP and HTTPS listeners. Each TLS listener
-    /// has its own acceptor. Use [`Self::tcp_with`] for typed upgrades.
+    /// has its own acceptor.
     pub async fn serve(
         self,
         listeners: impl IntoIterator<Item = Listener>,
@@ -1074,7 +1087,6 @@ impl Server {
             Listeners(listeners.into_iter().collect()),
             shutdown,
             Accepted::open,
-            None::<fn(Upgraded<Box<dyn Io>>) -> std::future::Ready<io::Result<()>>>,
         )
         .await
     }
@@ -1085,14 +1097,13 @@ impl Server {
         listeners: impl Into<Listeners<TcpListener>>,
         shutdown: impl Future<Output = ()>,
     ) -> io::Result<()> {
-        self.run(
-            listeners.into(),
-            shutdown,
-            |s: TcpStream, _| async { Ok(Ready::from(s)) },
-            None::<fn(Upgraded<TcpStream>) -> std::future::Ready<io::Result<()>>>,
-        )
+        self.run(listeners.into(), shutdown, |s: TcpStream, _| async {
+            Ok(Ready::from(s))
+        })
         .await
     }
+    /// Serve HTTP over what `accept` makes of each TCP connection.
+    ///
     /// The accept hook runs inside admission and may perform a TLS handshake.
     /// It must finish within `handshake_timeout`, and once `head_grace` is over
     /// its future can be dropped to make room for another peer. An error it returns is
@@ -1100,20 +1111,16 @@ impl Server {
     /// payload is a [`Cancelled`] or it is directly that of a TLS stream of
     /// straumr-tls. That is taken for the stream it makes of this socket, so
     /// wrap the error of any other.
-    /// The upgrade callback owns the socket until it returns or drain expires.
-    pub async fn tcp_with<S, H, F, U, G>(
+    pub async fn tcp_with<S, H, F>(
         self,
         listeners: impl Into<Listeners<TcpListener>>,
         shutdown: impl Future<Output = ()>,
         accept: H,
-        upgrade: U,
     ) -> io::Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
         H: Fn(TcpStream) -> F + Send + Sync + 'static,
         F: Future<Output = io::Result<S>> + Send,
-        U: Fn(Upgraded<S>) -> G + Send + Sync + 'static,
-        G: Future<Output = io::Result<()>> + Send,
     {
         let accept = Arc::new(accept);
         self.run(
@@ -1127,7 +1134,6 @@ impl Server {
                     handshake.within(opening).await.map(Ready::from)
                 }
             },
-            Some(upgrade),
         )
         .await
     }
@@ -1141,45 +1147,10 @@ impl Server {
         acceptor: crate::tls::Acceptor,
         shutdown: impl Future<Output = ()>,
     ) -> io::Result<()> {
-        self.encrypted(listeners, acceptor, shutdown, None::<Never>)
-            .await
-    }
-    /// HTTPS with upgrades. The callback owns the TLS stream and ends it with
-    /// `AsyncWriteExt::shutdown`, or through its WebSocket. That also answers a
-    /// client that has said goodbye:
-    /// [`end_before_answer`](straumr_tls::TlsStream::end_before_answer) is set.
-    #[cfg(feature = "tls")]
-    pub async fn tls_with<U, G>(
-        self,
-        listeners: impl Into<Listeners<TcpListener>>,
-        acceptor: crate::tls::Acceptor,
-        shutdown: impl Future<Output = ()>,
-        upgrade: U,
-    ) -> io::Result<()>
-    where
-        U: Fn(Upgraded<crate::tls::AsyncStream>) -> G + Send + Sync + 'static,
-        G: Future<Output = io::Result<()>> + Send,
-    {
-        self.encrypted(listeners, acceptor, shutdown, Some(upgrade))
-            .await
-    }
-    #[cfg(feature = "tls")]
-    async fn encrypted<U, G>(
-        self,
-        listeners: impl Into<Listeners<TcpListener>>,
-        acceptor: crate::tls::Acceptor,
-        shutdown: impl Future<Output = ()>,
-        upgrade: Option<U>,
-    ) -> io::Result<()>
-    where
-        U: Fn(Upgraded<crate::tls::AsyncStream>) -> G + Send + Sync + 'static,
-        G: Future<Output = io::Result<()>> + Send,
-    {
         self.run(
             listeners.into(),
             shutdown,
             move |s, handshake: Handshake| handshake.open_tls(s, acceptor.clone()),
-            upgrade,
         )
         .await
     }
@@ -1193,23 +1164,19 @@ impl Server {
             listeners.into(),
             shutdown,
             |s: tokio::net::UnixStream, _| async { Ok(Ready::from(s)) },
-            None::<fn(Upgraded<tokio::net::UnixStream>) -> std::future::Ready<io::Result<()>>>,
         )
         .await
     }
-    async fn run<L: Listen, S, H, F, U, G>(
+    async fn run<L: Listen, S, H, F>(
         self,
         listeners: Listeners<L>,
         shutdown: impl Future<Output = ()>,
         accept: H,
-        upgrade: Option<U>,
     ) -> io::Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
         H: Fn(L::Stream, Handshake) -> F + Send + Sync + 'static,
         F: Future<Output = Result<Ready<S>, Failed>> + Send,
-        U: Fn(Upgraded<S>) -> G + Send + Sync + 'static,
-        G: Future<Output = io::Result<()>> + Send,
     {
         use straumr_diagnostics::{Event as Diagnostic, report};
         let Listeners(listeners) = listeners;
@@ -1224,7 +1191,7 @@ impl Server {
         pressure.lock().grace = self.admission.head_grace;
         // This loop alone gives places away. Others only make room.
         let free = || pressure.lock().free(limit);
-        let hooks = Arc::new((accept, upgrade));
+        let accept = Arc::new(accept);
         let threads = Threads::new(self.worker_idle_timeout);
         let mut id = 0u64;
         tokio::pin!(shutdown);
@@ -1336,7 +1303,7 @@ impl Server {
             };
             // Before the task, which may be dropped without ever running.
             let place = Held::admit(Arc::clone(&pressure), id, clock);
-            let hooks = std::sync::Arc::<_>::clone(&hooks);
+            let accept = Arc::clone(&accept);
             let threads = Threads::clone(&threads);
             let ends = Arc::new(Ends {
                 server: Arc::clone(&cut),
@@ -1375,7 +1342,7 @@ impl Server {
                             biased;
                             _ = stopped(&mut rx) => return Ok(Ended::Cut),
                             _ = place.wake.notified() => return Ok(Ended::Cut),
-                            r = (hooks.0)(stream, handshake) => r?,
+                            r = accept(stream, handshake) => r?,
                         };
                         // The handshake has a budget of its own, which may outlast
                         // the connection's. No request is served then.
@@ -1395,7 +1362,6 @@ impl Server {
                             total,
                             place: &place,
                             ends: Arc::clone(&ends),
-                            can_upgrade: hooks.1.is_some(),
                             shared: Some(h2::Shared {
                                 app: Arc::clone(&app),
                                 alive,
@@ -1405,14 +1371,17 @@ impl Server {
                             ended,
                             whose: whose.clone(),
                         };
-                        if let Some(up) = connection(ready.stream, &app, cfg, info, host).await? {
+                        let served = connection(ready.stream, &app, cfg, info, host).await?;
+                        if let Some((up, upgrade)) = served {
                             connected(total, clock())?;
                             *phase = Phase::Upgrade;
-                            // No handoff is taken without it.
-                            if let Some(callback) = &hooks.1 {
-                                let done = callback(up).await;
-                                done.map_err(|e| Failed::callback(e).during(Phase::Upgrade))?;
-                            }
+                            let up = Upgraded {
+                                stream: Stream::new(up.stream),
+                                leftover: up.leftover,
+                                info: up.info,
+                            };
+                            let done = upgrade.into_session()(up).await;
+                            done.map_err(|e| Failed::callback(e).during(Phase::Upgrade))?;
                         } else if place.evicted() {
                             return Ok(Ended::Cut);
                         }
@@ -1499,8 +1468,6 @@ impl<S> From<S> for Ready<S> {
         }
     }
 }
-#[cfg(feature = "tls")]
-type Never = fn(Upgraded<crate::tls::AsyncStream>) -> std::future::Ready<io::Result<()>>;
 /// A bounded pipe for an event stream. The producer can select on shutdown and
 /// may be quiet between two events: heartbeats are looked after, see
 /// [`Reply::sse`](super::Reply::sse). Writes wait for downstream capacity.
@@ -1969,7 +1936,6 @@ async fn an_interruption_is_no_error_to_http2() {
         stop,
         place: &place,
         ends: Arc::default(),
-        can_upgrade: false,
         shared: None,
         head: true,
         inlet: Inlet::default(),
@@ -2003,7 +1969,6 @@ async fn idle_buffers_expire_even_with_empty_lines_ready() {
         stop,
         place: &place,
         ends: Arc::default(),
-        can_upgrade: false,
         shared: None,
         head: true,
         inlet: Inlet::default(),

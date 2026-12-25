@@ -428,6 +428,130 @@ fn refusals_of_every_layer_have_the_cors_headers() {
     }
 }
 
+fn trim(path: &str) -> std::borrow::Cow<'_, str> {
+    path.trim_end_matches('/').into()
+}
+
+/// Both spellings of a path meet the same layers, those of the app included, and
+/// nobody sees another path than the one that was matched.
+#[test]
+fn a_rewritten_path_is_the_only_one() {
+    let log = Log::default();
+    let mut set = Routes::default();
+    set.sync_layer(log.key("key"));
+    set.blocking_route(Method::GET, "/", NONE, log.handler("root"));
+    set.blocking_route(Method::GET, "/x/:id", NONE, |req| {
+        assert_eq!(req.param("id").unwrap().as_str(), "a%2f");
+        Response::text(FinalStatus::OK, req.head.view().target())
+    });
+    let mut app = App::default();
+    app.rewrite_path(trim);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let paths = Arc::clone(&seen);
+    app.sync_layer(move |req, next| {
+        let path = req.head.view().path().to_owned();
+        paths.lock().unwrap().push(path);
+        next.run(req)
+    });
+    app.mount("/in", set);
+    app.blocking_route(Method::GET, "/", NONE, log.handler("top"));
+    app.blocking_route(Method::GET, "/*rest", NONE, log.handler("rest"));
+    app.blocking_route(Method::POST, "/up", BodyLimit(9), |req| {
+        let body = req.body.blocking().collect(BodyLimit(9))?;
+        Ok::<_, straumr_server::BodyError>(Response::new(FinalStatus::OK).body(body))
+    });
+    let last = || seen.lock().unwrap().pop().unwrap();
+    for (line, status, path, ran) in [
+        ("GET /in", 401, "/in", &["key"][..]),
+        // Not the route for the rest, which has no layers.
+        ("GET /in/", 401, "/in", &["key"]),
+        ("GET /in//?q=/", 401, "/in", &["key"]),
+        ("GET http://a/in/", 401, "/in", &["key"]),
+        ("GET /", 200, "/", &["top"]),
+        ("GET //", 200, "/", &["top"]),
+        ("GET http://a", 200, "/", &["top"]),
+        ("GET /other/", 200, "/other", &["rest"]),
+        ("PUT /in/", 405, "/in", &[]),
+        ("OPTIONS *", 404, "*", &[]),
+        ("CONNECT a:1", 404, "a:1", &[]),
+    ] {
+        let reply = ask(&app, line, "");
+        assert_eq!(reply.response().status(), status, "{line}");
+        assert_eq!((last(), last()), (path.into(), path.into()), "{line}");
+        assert_eq!(log.take(), [ran, ran].concat(), "{line}");
+    }
+    let reply = ask(&app, "GET /in/x/a%2f/?q=/", "key");
+    assert_eq!(reply.response().body_bytes(), Some(&b"/in/x/a%2f?q=/"[..]));
+    // There is no redirect, so the body is there.
+    let wire = b"POST /up/ HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\nabc";
+    let out = block_on(app.exchange(wire, straumr_server::web::Config::default())).unwrap();
+    assert!(out.starts_with(b"HTTP/1.1 200 ") && out.ends_with(b"\r\n\r\nabc"));
+}
+
+/// Each gets what the last one made of it, and an app that is called does it again
+/// with its own.
+#[test]
+fn paths_are_rewritten_in_order_and_by_every_app() {
+    let mut inner = App::default();
+    inner.rewrite_path(|path| path.replace("/c", "/d").into());
+    inner.blocking_route(Method::GET, "/d", NONE, |_| FinalStatus::NO_CONTENT);
+    let mut app = App::default();
+    app.rewrite_path(|path| {
+        assert!(!path.contains('?'));
+        path.strip_prefix("/v1").unwrap_or(path).into()
+    });
+    app.rewrite_path(|path| {
+        assert!(!path.is_empty(), "that is a slash");
+        path.replace("/b", "/c").into()
+    });
+    app.blocking_route(Method::GET, "/", NONE, |_| FinalStatus::OK);
+    app.route(Method::GET, "/c", NONE, {
+        let inner = Arc::new(inner);
+        move |req| {
+            let inner = Arc::clone(&inner);
+            async move { inner.call(req).await }
+        }
+    });
+    for (line, status) in [
+        ("GET /v1/b?q", 204),
+        ("GET /b", 204),
+        ("GET /v1", 200),
+        ("GET /d", 404),
+    ] {
+        assert_eq!(ask(&app, line, "").response().status(), status, "{line}");
+    }
+}
+
+/// It is as if nobody had rewritten anything, but that no route is looked for.
+#[test]
+fn a_path_that_is_rewritten_into_none_is_a_500() {
+    let log = Log::default();
+    for to in ["b", "/a b", "/a?b", "/a#b", "http://b/", "/\u{e5}"] {
+        let mut app = App::default();
+        app.permissive_cors();
+        app.rewrite_path(|path| [path, "/more"].concat().into());
+        app.rewrite_path(move |_| to.into());
+        app.rewrite_path(|_| unreachable!("the last one was none"));
+        app.sync_layer(|req, next| {
+            assert_eq!(req.head.view().target(), "/a?q");
+            let reply = next.run(req);
+            assert!(reply.error().unwrap().to_string().contains("rewrite_path"));
+            reply
+        });
+        app.blocking_route(Method::GET, "/*rest", NONE, log.handler("rest"));
+        let reply = ask(&app, "GET /a?q", "");
+        assert_eq!(reply.response().status(), 500, "{to}");
+        assert_eq!(reply.response().body_bytes(), Some(&b""[..]));
+        assert!(log.take().is_empty());
+        let preflight = Request::build(Method::OPTIONS, "/a?q")
+            .header("host", "a")
+            .header("origin", "http://b")
+            .header("access-control-request-method", "GET");
+        let reply = app.call_blocking(preflight.body("").unwrap());
+        assert_eq!(reply.response().status(), 500, "{to}");
+    }
+}
+
 /// A set is made before anybody knows which app it goes into.
 #[test]
 fn mounted_routes_run_under_the_workers_of_their_app() {

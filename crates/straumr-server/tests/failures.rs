@@ -1359,8 +1359,7 @@ fn a_refused_handshake_is_a_failure_of_tls() {
                             let acceptor = acceptor.clone();
                             async move { Ok(acceptor.accept_async(socket).await?.0) }
                         };
-                        let upgrade = |_| async { Ok(()) };
-                        let served = server.tcp_with(listener, stopped, accept, upgrade);
+                        let served = server.tcp_with(listener, stopped, accept);
                         served.await.unwrap();
                     } else {
                         server.tls(listener, acceptor, stopped).await.unwrap();
@@ -1639,8 +1638,8 @@ fn the_expired_budget_of_another_connection_is_a_failure_of_the_stream() {
     }
 }
 
-/// What the hook and the upgrade callback return is theirs, though the hook has
-/// heard of a budget and the callback of the end of the connection.
+/// What the hook and an upgraded session return is theirs, though the hook has
+/// heard of a budget and the session of the end of the connection.
 #[test]
 fn the_callbacks_of_a_tokio_server_answer_for_themselves() {
     for hook in [true, false] {
@@ -1649,7 +1648,9 @@ fn the_callbacks_of_a_tokio_server_answer_for_themselves() {
         let addr = listener.local_addr().unwrap();
         let mut app = App::default();
         app.route(Method::GET, "/", BodyLimit(0), |_| async {
-            Reply::upgrade(Response::switching_protocols("demo"), ())
+            Reply::takeover_tokio(Response::switching_protocols("demo"), |_| async {
+                Err(Cancelled::ConnectionDeadline.into())
+            })
         });
         let (tx, events) = mpsc::sync_channel(8);
         let server = runtime::Server::new(app).with_events(tx);
@@ -1671,12 +1672,8 @@ fn the_callbacks_of_a_tokio_server_answer_for_themselves() {
                 // The budget of something else it does meanwhile.
                 Err(spent())
             };
-            let upgrade = |_| async { Err(Cancelled::ConnectionDeadline.into()) };
             let stop = async { drop(client.await.unwrap()) };
-            server
-                .tcp_with(listener, stop, accept, upgrade)
-                .await
-                .unwrap();
+            server.tcp_with(listener, stop, accept).await.unwrap();
         });
         let failed = failures(events.iter().collect());
         let expected = if hook {
@@ -1709,8 +1706,16 @@ fn a_tokio_server_says_what_it_has_cut_off() {
                 std::future::pending::<Response>().await
             }
         });
-        app.route(Method::GET, "/up", BodyLimit(0), |_| async {
-            Reply::upgrade(Response::switching_protocols("demo"), ())
+        app.route(Method::GET, "/up", BodyLimit(0), move |_| {
+            let entered = entered.clone();
+            async {
+                let head = Response::switching_protocols("demo");
+                Reply::takeover_tokio(head, |up| async move {
+                    let _held = up;
+                    entered.send(()).unwrap();
+                    std::future::pending::<io::Result<()>>().await
+                })
+            }
         });
         let (tx, events) = mpsc::sync_channel(8);
         let mut server = runtime::Server::new(app).with_events(tx);
@@ -1723,20 +1728,7 @@ fn a_tokio_server_says_what_it_has_cut_off() {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-            let upgrade = move |up: web::Upgraded<tokio::net::TcpStream>| {
-                let entered = entered.clone();
-                async move {
-                    let _held = up;
-                    entered.send(()).unwrap();
-                    std::future::pending::<io::Result<()>>().await
-                }
-            };
-            let serving = tokio::spawn(server.tcp_with(
-                listener,
-                async move { stopped.await.unwrap() },
-                |socket| async { Ok(socket) },
-                upgrade,
-            ));
+            let serving = tokio::spawn(server.tcp(listener, async move { stopped.await.unwrap() }));
             let mut peers = Vec::new();
             for request in [
                 "GET /ok HTTP/1.1\r\nHost: a\r\n\r\n",
@@ -1991,8 +1983,7 @@ fn an_upload_that_is_cut_off_names_what_was_waited_for() {
                     }
                 };
                 let stopped = async move { stopped.await.unwrap() };
-                let serving =
-                    tokio::spawn(server.tcp_with(listener, stopped, accept, |_| async { Ok(()) }));
+                let serving = tokio::spawn(server.tcp_with(listener, stopped, accept));
                 let mut until = async |mark| {
                     let come = async { while seen.recv().await.unwrap() != mark {} };
                     let come = tokio::time::timeout(TIME, come).await;

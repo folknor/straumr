@@ -2,8 +2,8 @@
 #[cfg(unix)]
 use super::Local;
 use super::{
-    AcceptBackoff, AsyncRead, AsyncWrite, Duration, Failed, Handshake, Instant, Peer, Ready,
-    TcpListener, TcpStream, io,
+    AcceptBackoff, Duration, Failed, Handshake, Instant, Peer, Ready, Stream, TcpListener,
+    TcpStream, io,
 };
 use std::task::{Context, Poll};
 
@@ -98,23 +98,20 @@ impl Setup for Accepted {
     }
 }
 
-pub(super) trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
-
 impl Accepted {
-    pub(super) async fn open(self, _handshake: Handshake) -> Result<Ready<Box<dyn Io>>, Failed> {
-        let stream: Box<dyn Io> = match self {
-            Self::Tcp(stream) => Box::new(stream),
+    pub(super) async fn open(self, _handshake: Handshake) -> Result<Ready<Stream>, Failed> {
+        let stream = match self {
+            Self::Tcp(stream) => Stream::new(stream),
             #[cfg(feature = "tls")]
             Self::Tls(socket, acceptor) => {
                 let ready = _handshake.open_tls(socket, acceptor).await?;
                 return Ok(Ready {
-                    stream: Box::new(ready.stream),
+                    stream: Stream::new(ready.stream),
                     tls: ready.tls,
                 });
             }
             #[cfg(unix)]
-            Self::Unix(stream) => Box::new(stream),
+            Self::Unix(stream) => Stream::new(stream),
         };
         Ok(Ready::from(stream))
     }

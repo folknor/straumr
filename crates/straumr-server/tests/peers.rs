@@ -127,7 +127,7 @@ fn websocket() {
     let mut wire=b"GET / HTTP/1.1\r\nHost: example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n".to_vec();
     wire.extend_from_slice(&[0x81, 0x82, 1, 2, 3, 4, b'h' ^ 1, b'i' ^ 2]);
     peer.write_all(&wire).unwrap();
-    let up = serve_connection(
+    let (up, state) = serve_connection(
         Socket::new(l.accept().unwrap().0).unwrap(),
         &server,
         config(),
@@ -139,7 +139,7 @@ fn websocket() {
     let mut ws = WebSocket::from_upgraded(
         up.stream.into_inner().unwrap(),
         &up.leftover,
-        *up.state.downcast::<Connection>().ok().unwrap(),
+        *state.downcast::<Connection>().ok().unwrap(),
     );
     assert_eq!(ws.read().unwrap().as_text(), Some("hi"));
     let mut response = [0; 12];

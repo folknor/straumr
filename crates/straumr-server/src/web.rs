@@ -55,7 +55,7 @@ mod routes;
 pub use crate::Peer;
 use app::Task;
 pub use app::{App, Next};
-pub use body::{BlockingBody, Body};
+pub use body::{BlockingBody, Body, BodyWatch};
 use body::{Incoming, Packet};
 pub use build::RequestBuilder;
 pub use concurrency::{Concurrency, NoPlace, Place};
@@ -75,7 +75,7 @@ pub(crate) mod park;
 mod sync;
 mod values;
 pub use crate::blocking::StopToken;
-pub use drive::{Config, OnDisconnect, Upgraded, serve_connection};
+pub use drive::{Config, Handoff, OnDisconnect, Upgraded, serve_connection};
 pub use sync::{NoWorker, SyncNext, Threads};
 pub use values::{NoValue, Values};
 #[cfg(any(feature = "compression", feature = "files"))]

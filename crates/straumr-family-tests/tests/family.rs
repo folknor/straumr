@@ -125,7 +125,7 @@ fn blocking_origin() -> (SocketAddr, RootCertStore, thread::JoinHandle<()>) {
     let task = thread::spawn(move || {
         let socket = accept_until(&listener, Instant::now() + LIMIT).unwrap();
         let stream = acceptor.accept(socket, LIMIT).unwrap();
-        if let Some(mut up) = web::serve_connection(
+        if let Some((mut up, state)) = web::serve_connection(
             stream,
             &app(),
             server_config(),
@@ -139,7 +139,7 @@ fn blocking_origin() -> (SocketAddr, RootCertStore, thread::JoinHandle<()>) {
             let mut socket = ws::blocking::WebSocket::from_upgraded(
                 up.stream,
                 &up.leftover,
-                ws::Upgrade::recover(up.state).unwrap(),
+                ws::Upgrade::recover(state).unwrap(),
             );
             let message = socket.read().unwrap();
             socket.send(&message).unwrap();
@@ -264,7 +264,7 @@ mod asynchronous {
                     tls: Some(tls),
                     ..web::ContextInfo::default()
                 };
-                if let Some(up) = web::runtime::serve_connection(
+                if let Some((up, state)) = web::runtime::serve_connection(
                     stream,
                     &app(),
                     server_config(),
@@ -277,7 +277,7 @@ mod asynchronous {
                     let mut socket = ws::tokio::WebSocket::from_upgraded(
                         up.stream,
                         &up.leftover,
-                        ws::Upgrade::recover(up.state).unwrap(),
+                        ws::Upgrade::recover(state).unwrap(),
                     );
                     let message = socket.recv().await.unwrap().unwrap();
                     socket.send(message).await.unwrap();
@@ -370,25 +370,25 @@ mod asynchronous {
             let address = listener.local_addr().unwrap();
             let (acceptor, roots) = identity();
             let (shutdown, stopped) = tokio::sync::oneshot::channel();
-            let mut server = web::runtime::Server::new(app());
-            server.config = server_config();
-            let task = tokio::spawn(server.tls_with(
-                listener,
-                acceptor,
-                async { stopped.await.unwrap() },
-                |up| async move {
+            let mut app = app();
+            let method = straumr_http_core::Method::GET;
+            app.route(method, "/echo", BodyLimit(0), |req| async move {
+                let accepted = ws::AcceptPolicy::new().upgrade(&req.head.view());
+                let (response, connection) = accepted.unwrap().into_parts();
+                Reply::takeover_tokio(response, |up| async move {
                     let tls = up.info.tls.as_ref().expect("TLS upgrade metadata");
                     assert_eq!(tls.server_name.as_deref(), Some("localhost"));
-                    let mut socket = ws::tokio::WebSocket::from_upgraded(
-                        up.stream,
-                        &up.leftover,
-                        ws::Upgrade::recover(up.state)?,
-                    );
+                    let mut socket =
+                        ws::tokio::WebSocket::from_upgraded(up.stream, &up.leftover, connection);
                     let message = socket.recv().await.unwrap().map_err(io::Error::other)?;
                     socket.send(message).await.map_err(io::Error::other)?;
                     socket.finish().await.map_err(io::Error::other)
-                },
-            ));
+                })
+            });
+            let mut server = web::runtime::Server::new(app);
+            server.config = server_config();
+            let stop = async { stopped.await.unwrap() };
+            let task = tokio::spawn(server.tls(listener, acceptor, stop));
 
             let client = http::Client::tokio(newer(client_config(roots.clone(), None)));
             let response = client
@@ -405,7 +405,7 @@ mod asynchronous {
             let connection = Connection::client(&client_tls(roots)).unwrap();
             let stream = TlsStream::new_async(socket, connection).await.unwrap();
             let mut socket =
-                ws::tokio::connect(stream, &format!("localhost:{}", address.port()), "/ws")
+                ws::tokio::connect(stream, &format!("localhost:{}", address.port()), "/echo")
                     .await
                     .unwrap();
             socket.send("secure echo").await.unwrap();

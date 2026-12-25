@@ -221,7 +221,14 @@ fn start(kind: Kind, acceptor: Acceptor, handshake: Duration, connections: usize
             let addr = listener.local_addr().unwrap();
             listener.set_nonblocking(true).unwrap();
             let (stop, mut stopped) = tokio::sync::watch::channel(false);
-            let mut server = runtime::Server::new(app());
+            let mut app = app();
+            app.route(
+                straumr_server::Method::GET,
+                "/wss",
+                BodyLimit(0),
+                |req| async move { Reply::takeover_tokio(switch(&req), echo) },
+            );
+            let mut server = runtime::Server::new(app);
             server.admission.handshake_timeout = handshake;
             server.admission.max_connections = connections;
             server.admission.max_pending = 1;
@@ -235,7 +242,7 @@ fn start(kind: Kind, acceptor: Acceptor, handshake: Duration, connections: usize
                         let stop = async {
                             stopped.wait_for(|v| *v).await.unwrap();
                         };
-                        server.tls_with(listener, acceptor, stop, echo).await
+                        server.tls(listener, acceptor, stop).await
                     })
                     .unwrap();
             });
@@ -250,7 +257,7 @@ fn start(kind: Kind, acceptor: Acceptor, handshake: Duration, connections: usize
     }
 }
 
-async fn echo(up: web::Upgraded<straumr_server::tls::AsyncStream>) -> io::Result<()> {
+async fn echo(up: web::Upgraded<runtime::Stream>) -> io::Result<()> {
     assert!(up.info.tls.is_some());
     let mut ws = straumr_ws::tokio::WebSocket::from_upgraded(
         up.stream,
@@ -543,7 +550,7 @@ impl straumr_tls::tls::HandshakeSigner for Device {
         &self,
         scheme: straumr_tls::signature_registry::SignatureScheme,
         message: &[u8],
-        entropy: &dyn straumr_tls::tls::EntropySource,
+        entropy: &dyn straumr_tls::rng::EntropySource,
     ) -> Result<Box<dyn straumr_tls::tls::SignOp>, straumr_tls::tls::Error> {
         let signature = Some(self.key.start_sign(scheme, message, entropy)?);
         let wait = Duration::from_millis(120);
@@ -1236,7 +1243,7 @@ async fn websocket_over_the_tokio_listener() {
     let socket = tokio::net::TcpStream::connect(server.addr).await.unwrap();
     let client = Connection::client(&trust(&id).build().unwrap()).unwrap();
     let stream = TlsStream::new_async(socket, client).await.unwrap();
-    let mut ws = straumr_ws::tokio::connect(stream, "localhost", "/ws")
+    let mut ws = straumr_ws::tokio::connect(stream, "localhost", "/wss")
         .await
         .unwrap();
     ws.send("hello").await.unwrap();
@@ -1259,7 +1266,7 @@ fn websocket_over_a_blocking_stream() {
             tls: Some(std::sync::Arc::<_>::clone(stream.info())),
             ..ContextInfo::default()
         };
-        let up = web::serve_connection(
+        let (up, _) = web::serve_connection(
             stream,
             &app(),
             web::Config::default(),

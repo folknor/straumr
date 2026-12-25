@@ -522,6 +522,18 @@ impl UploadState {
             ..Self::default()
         }
     }
+    /// For a body that is all there and has nothing to do with a connection. It ends
+    /// with its last byte, as one that comes over the wire with its length does.
+    pub fn held(length: u64) -> Self {
+        Self {
+            flow: std::sync::Mutex::new(UploadFlow {
+                left: Some(length),
+                read: length == 0,
+                ..UploadFlow::default()
+            }),
+            ..Self::default()
+        }
+    }
     /// For an exchange whose two directions have nothing to do with each other:
     /// whoever has the body can go on reading while the answer is sent.
     pub fn duplex(framing: BodyFraming, total: Deadline, now: fn() -> Instant) -> Self {
@@ -663,8 +675,9 @@ impl UploadState {
         Ok(true)
     }
     /// After a read into a nonempty buffer. Bytes that lost the race against
-    /// the end of the exchange are not delivered.
-    pub fn delivered(&self, n: usize) -> Result<(), BodyError> {
+    /// the end of the exchange are not delivered. True if there are no more after
+    /// these.
+    pub fn delivered(&self, n: usize) -> Result<bool, BodyError> {
         // The source can block after open(), including on the final read.
         // Sample the caller's clock outside the lock, then settle delivery,
         // failure and close under the same lock.
@@ -683,10 +696,11 @@ impl UploadState {
             *left = left.saturating_sub(n as u64);
         }
         flow.read |= n == 0 || flow.left == Some(0);
-        if flow.read {
+        let ended = flow.read;
+        if ended {
             Self::unwanted(flow);
         }
-        Ok(())
+        Ok(ended)
     }
     /// The application has answered. How the upload had failed by then is what
     /// the answer is judged by. That is the end of it, unless the exchange is a
@@ -994,7 +1008,7 @@ mod tests {
         let ends: [(Deadline, End); 4] = [
             (Deadline::NEVER, UploadState::close),
             (Deadline::NEVER, |s| drop(s.fail(BodyError::TooLarge))),
-            (Deadline::NEVER, |s| s.delivered(1).unwrap()),
+            (Deadline::NEVER, |s| assert!(s.delivered(1).unwrap())),
             (Deadline::at(Instant::now()), |s| {
                 assert!(s.delivered(1).is_err());
             }),

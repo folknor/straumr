@@ -67,6 +67,9 @@ impl AsyncRead for Reader {
 pub(super) type SyncReader = Box<dyn io::Read + Send>;
 pub(super) type Producer = Box<dyn FnOnce(&mut dyn io::Write) -> io::Result<()> + Send>;
 type Takeover = Box<dyn FnOnce(Upgraded<blocking::Stream>) -> io::Result<()> + Send>;
+#[cfg(feature = "tokio")]
+type TokioTakeover =
+    Box<dyn FnOnce(Upgraded<super::runtime::Stream>) -> super::Task<io::Result<()>> + Send>;
 type Opening = Box<
     dyn FnOnce(
             Upgraded<blocking::Stream>,
@@ -292,8 +295,11 @@ pub(super) fn run_empty(
     }
     done.map_err(Failed::application)
 }
+/// Each driver has one kind that it takes, and refuses the others before the head is out.
 pub(crate) enum Upgrade {
     State(Box<dyn Any + Send>),
+    #[cfg(feature = "tokio")]
+    Tokio(TokioTakeover),
     Takeover(Takeover),
     Session(Opening),
 }
@@ -301,9 +307,14 @@ impl Upgrade {
     pub(super) fn into_state(self) -> Box<dyn Any + Send> {
         match self {
             Self::State(state) => state,
-            Self::Takeover(_) | Self::Session(_) => {
-                unreachable!("only the blocking server takes it")
-            }
+            _ => unreachable!("only a server takes it"),
+        }
+    }
+    #[cfg(feature = "tokio")]
+    pub(super) fn into_session(self) -> TokioTakeover {
+        match self {
+            Self::Tokio(session) => session,
+            _ => unreachable!("only another driver takes it"),
         }
     }
 }
@@ -859,12 +870,19 @@ impl Reply {
         use tokio_util::compat::TokioAsyncReadCompatExt;
         Self::stream(head, len, reader.compat())
     }
-    /// For the Tokio listeners and [`serve_connection`](super::runtime::serve_connection). On
-    /// [`blocking::Server`] use [`takeover`](Self::takeover).
+    /// Have [`serve_connection`](super::serve_connection), or the one of the `runtime`
+    /// module, return the connection once the handshake response is sent, with this state
+    /// for whoever drives it to downcast. The servers have nobody to return it to and
+    /// answer 500. For them the reply says what is to be done with the connection:
+    /// [`takeover`](Self::takeover) or [`session`](Self::session) on [`blocking::Server`],
+    /// and `takeover_tokio` on Tokio.
     ///
     /// The caller validates the protocol handshake and constructs the 101
-    /// with Response::switching_protocols. State crosses the boundary once
-    /// the driver has flushed the handshake. Downcast it in the callback.
+    /// with [`Response::switching_protocols`].
+    ///
+    /// The state is dropped if the connection never comes back with it: with this reply, if
+    /// another one takes its place, if a body of the request was not read to its end, and if
+    /// the connection ends before the response is out.
     pub fn upgrade(response: Response, state: impl Any + Send) -> Self {
         Self::handoff(response, Upgrade::State(Box::new(state)))
     }
@@ -872,6 +890,12 @@ impl Reply {
     /// on the connection's thread once the handshake response is sent. The
     /// caller validates the request and constructs the 101 with
     /// Response::switching_protocols. Other drivers answer 500.
+    ///
+    /// If the connection is never handed over, `session` is dropped without a call, with all
+    /// that it has captured, a permit for one. That is so once the reply itself is gone,
+    /// which another may have taken the place of, if the server cannot do it (HTTP/2, or a
+    /// request body that was not read to its end), and if the connection ends before the
+    /// response is out or the stream is given away.
     ///
     /// ```
     /// use straumr_server::{BodyLimit, web::{App, Reply}};
@@ -896,6 +920,55 @@ impl Reply {
     ) -> Self {
         Self::handoff(response, Upgrade::Takeover(Box::new(session)))
     }
+    /// Let a closure take the connection over on [`runtime::Server`](super::runtime::Server),
+    /// whichever listener it came from. Its future is awaited in the task of the connection
+    /// once the handshake response is sent, and keeps the place of the connection until it is
+    /// done. It is dropped when `connection_timeout` or the time to drain is over: watch
+    /// [`ContextInfo::shutdown`](super::ContextInfo::shutdown) to say goodbye before. The
+    /// caller validates the request and constructs the 101 with
+    /// [`Response::switching_protocols`]. Other drivers answer 500.
+    ///
+    /// If the connection is never handed over, `session` is dropped without a call, with all
+    /// that it has captured, a permit for one. That is so once the reply itself is gone,
+    /// which another may have taken the place of, if the server cannot do it (HTTP/2, or a
+    /// request body that was not read to its end), and if the connection ends before the
+    /// response is out or the stream is given away.
+    ///
+    /// ```
+    /// use std::io;
+    /// use straumr_server::{BodyLimit, Method, web::{App, Reply}};
+    /// use straumr_ws::{AcceptPolicy, Endpoint, Transport, tokio::WebSocket};
+    ///
+    /// let mut app = App::default();
+    /// app.route(Method::GET, "/ws", BodyLimit(0), |req| async move {
+    ///     let policy = AcceptPolicy::new().with_endpoint(Endpoint::Known(Transport::Plain));
+    ///     let (head, connection) = match policy.upgrade(&req.head.view()) {
+    ///         Ok(upgrade) => upgrade.into_parts(),
+    ///         Err(refused) => return refused.response().into(),
+    ///     };
+    ///     Reply::takeover_tokio(head, |up| async move {
+    ///         let mut ws = WebSocket::from_upgraded(up.stream, &up.leftover, connection);
+    ///         while let Some(message) = ws.recv().await {
+    ///             let message = message.map_err(io::Error::other)?;
+    ///             if message.is_data() {
+    ///                 ws.send(message).await.map_err(io::Error::other)?;
+    ///             }
+    ///         }
+    ///         Ok(())
+    ///     })
+    /// });
+    /// ```
+    #[cfg(feature = "tokio")]
+    pub fn takeover_tokio<F>(
+        response: Response,
+        session: impl FnOnce(Upgraded<super::runtime::Stream>) -> F + Send + 'static,
+    ) -> Self
+    where
+        F: Future<Output = io::Result<()>> + Send + 'static,
+    {
+        let session: TokioTakeover = Box::new(move |up| Box::pin(session(up)));
+        Self::handoff(response, Upgrade::Tokio(session))
+    }
     /// Keep the connection on [`blocking::Server`] without a thread of its
     /// own. `open` runs once the handshake response is sent, and returns the
     /// [`Session`](blocking::Session) that is then called whenever the peer
@@ -908,7 +981,8 @@ impl Reply {
     /// server keeps what there is no room for, sends it when there is, and
     /// calls the session again once the system has all of it. A peer that
     /// takes nothing for the write timeout has lost the connection. Other
-    /// drivers answer 500.
+    /// drivers answer 500, and `open` is dropped as the closure of a
+    /// [`takeover`](Self::takeover) is.
     ///
     /// ```
     /// use std::{io, sync::{Arc, Mutex}};

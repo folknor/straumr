@@ -1,7 +1,10 @@
 use std::{future::pending, io};
 use straumr_server::{
     BodyLimit,
-    web::{App, Reply, runtime::Server},
+    web::{
+        App, Reply, Upgraded,
+        runtime::{Server, Stream},
+    },
 };
 use straumr_ws as ws;
 use tokio::net::TcpListener;
@@ -23,29 +26,22 @@ async fn main() -> io::Result<()> {
             {
                 Ok(upgrade) => {
                     let (response, connection) = upgrade.into_parts();
-                    Reply::upgrade(response, connection)
+                    Reply::takeover_tokio(response, |up| echo(up, connection))
                 }
                 Err(refused) => refused.response().into(),
             }
         },
     );
-    Server::new(app)
-        .tcp_with(
-            listener,
-            pending(),
-            |socket| async { Ok(socket) },
-            |up| async move {
-                let connection = ws::Upgrade::recover(up.state)?;
-                let mut socket =
-                    ws::tokio::WebSocket::from_upgraded(up.stream, &up.leftover, connection);
-                while let Some(message) = socket.recv().await {
-                    let message = message.map_err(io::Error::other)?;
-                    if message.is_data() {
-                        socket.send(message).await.map_err(io::Error::other)?;
-                    }
-                }
-                Ok(())
-            },
-        )
-        .await
+    Server::new(app).tcp(listener, pending()).await
+}
+
+async fn echo(up: Upgraded<Stream>, connection: ws::Connection) -> io::Result<()> {
+    let mut socket = ws::tokio::WebSocket::from_upgraded(up.stream, &up.leftover, connection);
+    while let Some(message) = socket.recv().await {
+        let message = message.map_err(io::Error::other)?;
+        if message.is_data() {
+            socket.send(message).await.map_err(io::Error::other)?;
+        }
+    }
+    Ok(())
 }

@@ -57,13 +57,17 @@ impl std::fmt::Display for Segment {
     }
 }
 
+/// Whether a request can have this path.
+pub(crate) fn is_path(path: &str) -> bool {
+    path.starts_with('/')
+        && !path.contains('?')
+        && straumr_http_core::grammar::is_target_chars(path.as_bytes())
+}
+
 /// What is between the slashes. The first segment is the empty one before the first
 /// slash.
 fn parse(pattern: &str) -> Result<Vec<Segment>, &'static str> {
-    if !pattern.starts_with('/')
-        || !straumr_http_core::grammar::is_target_chars(pattern.as_bytes())
-        || pattern.contains('?')
-    {
+    if !is_path(pattern) {
         return Err("invalid route pattern");
     }
     let mut parts = pattern.split('/').peekable();

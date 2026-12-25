@@ -777,7 +777,8 @@ async fn an_upgrade_has_what_was_read_ahead() {
         go.send(()).unwrap();
     };
     let (served, ()) = tokio::join!(served, client);
-    assert_eq!(served.unwrap().unwrap().leftover, b"abcd");
+    let (up, _) = served.unwrap().unwrap();
+    assert_eq!(up.leftover, b"abcd");
 }
 
 /// The blocking drivers read such a source on the connection's thread.

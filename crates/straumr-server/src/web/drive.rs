@@ -144,12 +144,16 @@ impl Default for Config {
         }
     }
 }
+/// A connection that speaks another protocol from here on.
 pub struct Upgraded<S> {
     pub stream: S,
+    /// What the peer has sent of the new protocol already. It comes before all that the
+    /// stream gives.
     pub leftover: Vec<u8>,
-    pub state: Box<dyn Any + Send>,
     pub info: ContextInfo,
 }
+/// A connection with the state of the [`Reply::upgrade`] that has ended HTTP on it.
+pub type Handoff<S> = (Upgraded<S>, Box<dyn Any + Send>);
 /// Where the application's part of a reply runs.
 pub(crate) trait Runs {
     /// Read the source of a reply. What goes wrong with it is the
@@ -312,6 +316,9 @@ impl App {
 /// a blocking read can wait until the read budget expires. Keep an external
 /// socket handle if the entire exchange must be interruptible.
 ///
+/// If the application has answered with [`Reply::upgrade`], the connection comes back once
+/// that is sent, with the state that the reply had.
+///
 /// An app with `App::request_timeout` fails at setup with `InvalidInput`
 /// before the first read.
 ///
@@ -323,7 +330,7 @@ pub fn serve_connection<S: Stream>(
     cfg: Config,
     mut info: ContextInfo,
     events: EventSink,
-) -> Result<Option<Upgraded<S>>, ConnectionError> {
+) -> Result<Option<Handoff<S>>, ConnectionError> {
     app.check_blocking().map_err(|error| ConnectionError {
         phase: Phase::Setup,
         cause: FailureCause::Application,
@@ -339,11 +346,13 @@ pub fn serve_connection<S: Stream>(
     // Only a worker that is still busy may have something to report.
     drop(events);
     let upgrade = served.map_err(|failed| failed.ended(wire.io.current()))?;
-    Ok(upgrade.map(|(leftover, upgrade)| Upgraded {
-        stream: wire.stream,
-        leftover,
-        state: upgrade.into_state(),
-        info,
+    Ok(upgrade.map(|(leftover, upgrade)| {
+        let up = Upgraded {
+            stream: wire.stream,
+            leftover,
+            info,
+        };
+        (up, upgrade.into_state())
     }))
 }
 impl<S: Stream> Socket<S> {

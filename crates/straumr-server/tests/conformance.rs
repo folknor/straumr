@@ -1348,7 +1348,7 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
             drop(tx);
             Outcome {
                 result,
-                leftover: up.map(|up| up.leftover),
+                leftover: up.map(|(up, _)| up.leftover),
                 ..Outcome::new(out.lock().unwrap().clone(), Some(events))
             }
         }
@@ -1458,10 +1458,10 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
                     if delivery == Drip {
                         let served =
                             runtime::serve_connection(ByByte(stream), &app, config, info, sink());
-                        served.await.map(|up| up.map(|up| up.leftover))
+                        served.await.map(|up| up.map(|(up, _)| up.leftover))
                     } else {
                         let served = runtime::serve_connection(stream, &app, config, info, sink());
-                        served.await.map(|up| up.map(|up| up.leftover))
+                        served.await.map(|up| up.map(|(up, _)| up.leftover))
                     }
                 };
                 let (out, result) =

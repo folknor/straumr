@@ -376,7 +376,6 @@ impl Worker {
         let up = |stream: Stream| Upgraded {
             stream,
             leftover,
-            state: Box::new(()),
             info,
         };
         match upgrade {
@@ -407,6 +406,8 @@ impl Worker {
                 ended.map_err(upgraded)
             }
             Upgrade::State(_) => unreachable!("refused before the 101"),
+            #[cfg(feature = "tokio")]
+            Upgrade::Tokio(_) => unreachable!("refused before the 101"),
         }
     }
 }

@@ -3,10 +3,29 @@ use super::{
     routes::{Chain, Handler, Layers},
     sync,
 };
-use crate::{BodyLimit, Response};
-use std::{future::Future, pin::Pin, sync::Arc};
+use crate::{BodyLimit, OwnedRequestHead, Response, UsageError, router::is_path};
+use std::{borrow::Cow, future::Future, pin::Pin, sync::Arc};
+use straumr_http_core::TargetForm;
 
 pub(super) type Task<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+type Rewrite = Box<dyn for<'a> Fn(&'a str) -> Cow<'a, str> + Send + Sync>;
+/// Why no route is looked for, or none was found.
+enum Miss {
+    Answer(Box<Response>),
+    /// [`App::rewrite_path`] has made one that is none.
+    Path,
+}
+impl Miss {
+    fn reply(&self) -> Reply {
+        match self {
+            Self::Answer(response) => (**response).clone().into(),
+            Self::Path => {
+                let told = "App::rewrite_path has made a path that no request can have";
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, told).into()
+            }
+        }
+    }
+}
 /// The remainder of the middleware chain: the layers of the app, those of each set
 /// that the route is in from the outermost to the innermost, those of the route, and
 /// its handler. In each of these the first registered layer runs first.
@@ -88,6 +107,7 @@ impl Next {
 pub struct App {
     /// Its layers are those of the app, which see the misses as well.
     pub(super) routes: Routes,
+    rewrites: Vec<Rewrite>,
     cors: bool,
     #[cfg(feature = "tokio")]
     pub(super) needs_tokio_time: bool,
@@ -137,6 +157,83 @@ impl App {
         F: Future<Output: Into<Reply>> + Send + 'static,
     {
         self.routes.layer(layer);
+    }
+    /// Have requests go by another path than the one that was sent, which this gives to
+    /// `rewrite`: up to the query, and with its percent-encoding. The usual case is a
+    /// slash at the end that is not to count. The client is not redirected, so a POST
+    /// keeps its body.
+    ///
+    /// ```
+    /// use straumr_server::{BodyLimit, FinalStatus, Method, web::{App, Request}};
+    ///
+    /// let mut app = App::default();
+    /// app.rewrite_path(|path| path.trim_end_matches('/').into());
+    /// app.blocking_route(Method::GET, "/", BodyLimit(0), |_| FinalStatus::NO_CONTENT);
+    /// app.blocking_route(Method::POST, "/news", BodyLimit(9), |_| FinalStatus::CREATED);
+    /// for (method, path, status) in [
+    ///     (Method::POST, "/news", 201),
+    ///     (Method::POST, "/news/?draft=1", 201),
+    ///     // Nothing is left of it, and that is taken for a slash.
+    ///     (Method::GET, "/", 204),
+    /// ] {
+    ///     let request = Request::build(method, path).header("host", "localhost").body("")?;
+    ///     assert_eq!(app.call_blocking(request).response().status(), status);
+    /// }
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    ///
+    /// This comes before everything else that the app does. The new path takes the place
+    /// of the old one in [`Request::head`], so the routes, all layers and the handler see
+    /// the same, and a check that looks at the path cannot be passed by with another
+    /// spelling of it. Nobody finds out what was sent. If a signature covers that, leave
+    /// such paths as they are. Routes can then only be reached by what comes out of this:
+    /// with the example, none whose pattern ends with a slash, and `/files/*name` only
+    /// with a name.
+    ///
+    /// Each one that is added gets what those before it have made of the path, and an
+    /// empty result is `/` by then. The target `*` and that of `CONNECT` are no paths, and
+    /// are left alone. Any other result that is no path, since it has no slash at the
+    /// start, a `?` or a character that has to be encoded, is a mistake of the
+    /// application's: no route gets the request. The layers of the app see it with the
+    /// path that was sent, and what they get for it from [`Next::run`] is a 500 with the
+    /// reason in [`Reply::error`].
+    ///
+    /// An app that is given the request with [`call`](Self::call) rewrites the path
+    /// again, by its own rules.
+    pub fn rewrite_path(
+        &mut self,
+        rewrite: impl for<'a> Fn(&'a str) -> Cow<'a, str> + Send + Sync + 'static,
+    ) {
+        self.rewrites.push(Box::new(rewrite));
+    }
+    /// All of it or nothing.
+    fn rewrite(&self, head: &mut OwnedRequestHead) -> Result<(), UsageError> {
+        let view = head.view();
+        if self.rewrites.is_empty()
+            || !matches!(
+                view.target_form(),
+                TargetForm::Origin | TargetForm::Absolute
+            )
+        {
+            return Ok(());
+        }
+        let mut path = Cow::Borrowed(view.path());
+        for rewrite in &self.rewrites {
+            path = match path {
+                Cow::Borrowed(path) => rewrite(path),
+                Cow::Owned(path) => rewrite(&path).into_owned().into(),
+            };
+            if path.is_empty() {
+                path = "/".into();
+            } else if !is_path(&path) {
+                return Err(UsageError::InvalidTarget);
+            }
+        }
+        if path == view.path() {
+            return Ok(());
+        }
+        let path = path.into_owned();
+        head.set_path(&path)
     }
     /// Register a method and raw path with optional :param and final *rest.
     /// Capture shared state in the closure. A duplicate route shape is a
@@ -232,14 +329,23 @@ impl App {
     ///
     /// The [`values`](Request::values) of a request go along, while its captures are
     /// replaced by those of the route here, or taken away if there is none. So whoever
-    /// passes a request on to another app vouches for what is attached to it.
+    /// passes a request on to another app vouches for what is attached to it. That is so
+    /// for the path that the other one makes of it as well, if that has a
+    /// [`rewrite_path`](Self::rewrite_path): claims that were given for `/a` are there for
+    /// the route of `/b` if it takes the one for the other.
     pub fn call(&self, req: Request) -> impl Future<Output = Reply> + Send {
         self.serve(req, sync::Leave::default())
     }
     /// A call whose synchronous code may run wherever `leave` holds.
     pub(super) async fn serve(&self, mut req: Request, leave: sync::Leave) -> Reply {
+        let rewritten = self.rewrite(&mut req.head);
         let head = req.head.view();
-        let refusal = crate::exchange::expectation_refusal(&head, req.route_unknown_expectations);
+        let refusal = if rewritten.is_err() {
+            Some(Miss::Path)
+        } else {
+            crate::exchange::expectation_refusal(&head, req.route_unknown_expectations)
+                .map(|response| Miss::Answer(Box::new(response)))
+        };
         // The head goes to the layers.
         #[cfg(feature = "compression")]
         let compression = self
@@ -258,17 +364,17 @@ impl App {
             };
         }
         let (handler, limit, layers): (Handler, _, _) =
-            match refusal.map_or_else(|| self.dispatch(&mut req), |r| Err(Box::new(r))) {
+            match refusal.map_or_else(|| self.dispatch(&mut req), Err) {
                 Ok((handler, limit, layers)) => (handler, Some(limit), Some(layers)),
-                Err(response) => {
+                Err(miss) => {
                     // A nested call may still carry the outer route's captures.
                     req.params = Params::default();
                     // Logging and request taps also see misses. No layer may
                     // demand an upload we refused at its head.
                     req.body.refuse();
                     let miss = move |_, _, _: &sync::Offload| -> Task<Reply> {
-                        let response = (*response).clone();
-                        Box::pin(async move { response.into() })
+                        let reply = miss.reply();
+                        Box::pin(async move { reply })
                     };
                     (Arc::new(miss), None, None)
                 }
@@ -306,14 +412,15 @@ impl App {
         }
         reply
     }
-    fn dispatch(&self, req: &mut Request) -> Result<(Handler, BodyLimit, Layers), Box<Response>> {
+    fn dispatch(&self, req: &mut Request) -> Result<(Handler, BodyLimit, Layers), Miss> {
         let head = req.head.view();
+        let answer = |response| Miss::Answer(Box::new(response));
         if head.header("content-encoding").is_some() {
-            return Err(Box::new(Response::new(
+            return Err(answer(Response::new(
                 crate::FinalStatus::UNSUPPORTED_MEDIA_TYPE,
             )));
         }
-        let matched = self.routes.table.resolve(&head).map_err(Box::new)?;
+        let matched = self.routes.table.resolve(&head).map_err(answer)?;
         let Route {
             limit,
             layers,

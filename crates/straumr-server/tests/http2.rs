@@ -2635,7 +2635,6 @@ fn a_hook_that_shakes_hands_itself_speaks_http1() {
             listener,
             async { drop(stopped.await) },
             accept,
-            |_| async { Ok(()) },
         ));
         let answer = tokio::task::spawn_blocking(move || {
             let mut roots = RootCertStore::new();
@@ -3113,5 +3112,60 @@ fn uploads_beyond_the_queue_are_refused_before_they_are_sent() {
         }
         drop(client);
         server.finish();
+    });
+}
+
+/// A reply that has begun does not end what is read of the request, so whoever counts
+/// goes by the body and not by the reply. The path is that of the route.
+#[test]
+fn a_watcher_sees_an_upload_that_goes_on_beside_its_reply() {
+    struct Count(Vec<u8>, bool, mpsc::Sender<(Vec<u8>, bool)>);
+    impl straumr_server::web::BodyWatch for Count {
+        fn push(&mut self, data: &[u8]) {
+            self.0.extend_from_slice(data);
+        }
+        fn finish(&mut self) {
+            self.1 = true;
+        }
+    }
+    impl Drop for Count {
+        fn drop(&mut self) {
+            let _told = self.2.send((std::mem::take(&mut self.0), self.1));
+        }
+    }
+    everywhere(|at| {
+        let (tx, seen) = mpsc::channel();
+        let mut app = app();
+        app.rewrite_path(|path| path.trim_end_matches('/').into());
+        app.layer(move |mut req, next| {
+            assert_ne!(req.head.view().path(), "/echo/");
+            req.body.watch(Count(Vec::new(), false, tx.clone()));
+            next.run(req)
+        });
+        let server = start(at, app);
+        let mut client = server.client();
+        let call = client.post("/echo/?q=/");
+        client.send(call, b"one", false);
+        client.until(|client| client.on(call).body == b"one");
+        assert!(
+            seen.try_recv().is_err(),
+            "the reply is under way, and so is the body"
+        );
+        client.send(call, b"two", true);
+        assert_eq!(client.wait(call).body, b"onetwo");
+        assert_eq!(seen.recv_timeout(TIME).unwrap(), (b"onetwo".to_vec(), true));
+        // One that breaks off has not finished.
+        let call = client.post("/echo");
+        client.send(call, b"one", false);
+        client.until(|client| client.on(call).body == b"one");
+        client.conn.reset(call, ErrorCode::CANCEL);
+        client.flush().unwrap();
+        assert_eq!(seen.recv_timeout(TIME).unwrap(), (b"one".to_vec(), false));
+        // A request without content has all of it.
+        let call = client.get("/");
+        assert_eq!(client.wait(call).status, 200);
+        assert_eq!(seen.recv_timeout(TIME).unwrap(), (Vec::new(), true));
+        drop(client);
+        drop(server.finish());
     });
 }

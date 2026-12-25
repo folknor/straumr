@@ -443,11 +443,7 @@ fn an_accept_hook_makes_room() {
             Ok(socket)
         };
         let done = async { clients.await.unwrap() };
-        let upgrade = |_| async { Ok(()) };
-        server
-            .tcp_with(listener, done, accept, upgrade)
-            .await
-            .unwrap();
+        server.tcp_with(listener, done, accept).await.unwrap();
     });
     assert_eq!((CALLS.load(SeqCst), DROPS.load(SeqCst)), (2, 1));
     let events: Vec<_> = events.iter().collect();

@@ -13,8 +13,8 @@
 use std::fmt;
 
 use crate::{
-    FieldSpan, InvalidHead, Limits, PeerError, RequestHead, Span, UsageError,
-    grammar::{check_field_value, is_host_value, is_ows, is_token},
+    FieldSpan, InvalidHead, Limits, PeerError, RequestHead, Span, TargetForm, UsageError,
+    grammar::{check_field_value, is_host_value, is_ows, is_target_chars, is_token},
     memchr::find_byte,
     method::Kind,
     parse::{
@@ -387,6 +387,78 @@ impl OwnedRequestHead {
     #[must_use]
     pub fn view(&self) -> RequestHead<'_> {
         RequestHead::new(&self.block.bytes, &self.block.fields, &self.facts.info)
+    }
+
+    /// Puts another path in the place of [`RequestHead::path`], for a server that
+    /// takes one path for another. It is percent-encoded as in a target, and
+    /// everything else stays: the query, the authority of an absolute-form
+    /// target, the version and the fields. The [`Limits`] that the head was read
+    /// under do not count here.
+    ///
+    /// # Errors
+    ///
+    /// [`UsageError::InvalidTarget`] for a path that does not start with a slash,
+    /// or has a `?` or a byte that no target may have, and for a target that has
+    /// no path: `*` and that of `CONNECT`. [`UsageError::HeadersTooLarge`] for a
+    /// head of more than 4 GiB. The head stays as it was then.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use straumr_http_core::{Limits, Method, OwnedRequestHead, UsageError};
+    ///
+    /// let fields = [("host", &b"a"[..])];
+    /// let mut head = OwnedRequestHead::build(&Method::GET, "/news/?page=2", fields, &Limits::new())?;
+    /// head.set_path("/news")?;
+    /// assert_eq!(head.view().target(), "/news?page=2");
+    /// assert_eq!(head.set_path("/a?b"), Err(UsageError::InvalidTarget));
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    pub fn set_path(&mut self, path: &str) -> Result<(), UsageError> {
+        let view = self.view();
+        if !matches!(
+            view.target_form(),
+            TargetForm::Origin | TargetForm::Absolute
+        ) || !path.starts_with('/')
+            || path.contains('?')
+            || !is_target_chars(path.as_bytes())
+        {
+            return Err(UsageError::InvalidTarget);
+        }
+        if view.path() == path {
+            return Ok(());
+        }
+        let (bytes, info) = (&mut self.block.bytes, &mut self.facts.info);
+        // Not the length of the view's path: that is a slash where an
+        // absolute-form target has none.
+        let origin = info.origin.get(bytes);
+        let old = find_byte(b'?', origin).unwrap_or(origin.len());
+        let start = info.origin.start as usize;
+        let end = start + old;
+        if u32::try_from(bytes.len() - old + path.len()).is_err() {
+            return Err(UsageError::HeadersTooLarge);
+        }
+        bytes.splice(start..end, path.bytes());
+        // All of these are behind the path, or end with it.
+        let (from, to) = (Span::new(0, end).end, Span::new(0, start + path.len()).end);
+        let shift = |at: &mut u32| *at = *at - from + to;
+        for end in [
+            &mut info.origin.end,
+            &mut info.target.end,
+            &mut info.start_line,
+        ] {
+            shift(end);
+        }
+        let values = self.block.fields.iter_mut().map(|field| &mut field.value);
+        for span in values.chain(info.host.as_mut()) {
+            shift(&mut span.start);
+            shift(&mut span.end);
+        }
+        for field in &mut self.block.fields {
+            shift(&mut field.name.start);
+            shift(&mut field.name.end);
+        }
+        Ok(())
     }
 
     /// Rebuilds an owned head from copied parts ([`RequestHead::copy_into`]),
@@ -1052,6 +1124,53 @@ mod tests {
             OwnedRequestHead::from_parts(bytes, spans, facts).unwrap()
         );
         assert_eq!(built.view().header("x-obs"), Some(&b"\xff x"[..]));
+    }
+
+    /// It is the head that the wire would have given with the other path.
+    #[test]
+    fn a_path_is_replaced_and_nothing_else() {
+        let head = |method: &str, target: &str, version: &str| {
+            let fields = "X-A: 1\r\nHost:  h:80 \r\nX-Empty:\r\nCookie: s=1\r\n\r\n";
+            let wire = format!("{method} {target} HTTP/{version}\r\n{fields}");
+            let (bytes, fields, facts) = owned_parts(wire.as_bytes());
+            OwnedRequestHead::from_parts(bytes, fields, facts).unwrap()
+        };
+        for version in ["1.0", "1.1"] {
+            for (before, path, after) in [
+                ("/a/", "/a", "/a"),
+                ("/a/?q=/?", "/longer/path", "/longer/path?q=/?"),
+                ("/", "//b", "//b"),
+                ("/a", "/a", "/a"),
+                ("http://x/a/?q", "/a", "http://x/a?q"),
+                // There is no path in these.
+                ("http://x?q", "/a", "http://x/a?q"),
+                ("http://x", "/a", "http://x/a"),
+                ("http://x?q", "/", "http://x?q"),
+            ] {
+                let mut changed = head("GET", before, version);
+                changed.set_path(path).unwrap();
+                assert_eq!(changed, head("GET", after, version), "{before}");
+                assert_eq!(changed.view().path(), path);
+                let (bytes, fields, facts) = changed.into_parts();
+                assert!(OwnedRequestHead::from_parts(bytes, fields, facts).is_ok());
+            }
+            for (method, target, path) in [
+                ("GET", "/a", ""),
+                ("GET", "/a", "b"),
+                ("GET", "/a", "/b?c"),
+                ("GET", "/a", "/b c"),
+                ("GET", "/a", "/b\r\nx: y"),
+                ("GET", "/a", "/b#c"),
+                ("GET", "/a", "http://x/"),
+                ("GET", "/a", "/\u{e5}"),
+                ("OPTIONS", "*", "/"),
+                ("CONNECT", "x:1", "/"),
+            ] {
+                let mut kept = head(method, target, version);
+                assert_eq!(kept.set_path(path), Err(UsageError::InvalidTarget));
+                assert_eq!(kept, head(method, target, version));
+            }
+        }
     }
 
     /// For each byte, wherever it is: a part stays within its place, or the

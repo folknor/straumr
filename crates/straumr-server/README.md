@@ -210,6 +210,11 @@ assert_eq!(app.call_blocking(request.body("")?).response().status(), 401);
 - **Values:** `Request::values` holds one value of each type for the layers and the
   handler to come, `Reply::with_value` one for the layers around the reply. A missing
   one is the error `NoValue`, which becomes a 500 with `?`.
+- **Slashes at the end:** `/news` and `/news/` are two paths, unless
+  `app.rewrite_path(|path| path.trim_end_matches('/').into())` makes them one. It comes before
+  the routes and all layers, and they and the handler see the new path. There is no redirect.
+- **Bytes of an upload:** `req.body.watch(watcher)` in a layer has a `BodyWatch` see them as
+  they are read, to count or to hash them. `Reply::filter_body` does it for replies.
 
 ### Without a connection
 
@@ -285,7 +290,7 @@ let server = Server::new(app)
 let app = server.app.clone();
 std::thread::spawn(move || server.serve());
 
-// Tokio. `tls_with` also takes the upgrade callback of `tcp_with`.
+// Tokio.
 let mut server = runtime::Server::new(App::default());
 server.app = app;
 server.tls(listener, acceptor, stop).await?;
@@ -367,28 +372,23 @@ TLS) and `with_hosts`.
 
 On `web::blocking::Server`, `Reply::takeover` runs the upgraded session on the
 connection's thread, while `Reply::session` parks idle sessions on the OS
-poller. On Tokio, return `Reply::upgrade` and handle the upgraded stream in
-`tcp_with` or `tls_with` (watching `up.info.shutdown` during drain):
+poller. On Tokio, `Reply::takeover_tokio` awaits the session in the connection's task, on
+every listener (watch `up.info.shutdown` during drain). So each route has a session of its
+own, and what it captures is dropped if the upgrade never comes about:
 
 ```rust,no_run
 use straumr_server::{BodyLimit, web::{App, Reply, runtime::Server}};
-use straumr_ws::{AcceptPolicy, Endpoint, Transport, Upgrade, tokio::WebSocket};
+use straumr_ws::{AcceptPolicy, Endpoint, Transport, tokio::WebSocket};
 
 # async fn run(listener: tokio::net::TcpListener, stop: impl Future<Output = ()>) -> std::io::Result<()> {
 let mut app = App::default();
 app.route(straumr_server::Method::GET, "/ws", BodyLimit(0), |req| async move {
     let policy = AcceptPolicy::new().with_endpoint(Endpoint::Known(Transport::Plain));
-    match policy.upgrade(&req.head.view()) {
-        Ok(upgrade) => {
-            let (head, connection) = upgrade.into_parts();
-            Reply::upgrade(head, connection)
-        }
-        Err(refused) => refused.response().into(),
-    }
-});
-Server::new(app)
-    .tcp_with(listener, stop, |s| async { Ok(s) }, |up| async move {
-        let connection = Upgrade::recover(up.state)?;
+    let (head, connection) = match policy.upgrade(&req.head.view()) {
+        Ok(upgrade) => upgrade.into_parts(),
+        Err(refused) => return refused.response().into(),
+    };
+    Reply::takeover_tokio(head, |up| async move {
         let mut ws = WebSocket::from_upgraded(up.stream, &up.leftover, connection);
         while let Some(Ok(message)) = ws.recv().await {
             if message.as_text().is_some() && ws.send(message).await.is_err() {
@@ -397,7 +397,8 @@ Server::new(app)
         }
         Ok(())
     })
-    .await?;
+});
+Server::new(app).tcp(listener, stop).await?;
 # Ok(())
 # }
 ```

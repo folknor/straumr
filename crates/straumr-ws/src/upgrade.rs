@@ -92,8 +92,8 @@ impl RequestRefusal {
 }
 
 impl Upgrade {
-    /// Send the response and pass the connection as the server's upgrade
-    /// state. Feed any bytes read past the request head to that connection.
+    /// Send the response and use the connection once that is out. Feed any
+    /// bytes read past the request head to that connection.
     ///
     /// See [`AcceptPolicy::upgrade`] for an example.
     #[must_use]
@@ -102,14 +102,14 @@ impl Upgrade {
     }
 
     /// Recover the connection passed as the state of a straumr-server
-    /// `Reply::upgrade` in the listener's callback.
+    /// `Reply::upgrade` from what `serve_connection` returns. The servers of
+    /// that crate need none of this: the closure of a `Reply::takeover` or
+    /// `Reply::takeover_tokio` has the connection.
     ///
     /// # Errors
     ///
     /// Returns [`io::ErrorKind::InvalidInput`] if the state is not a server
     /// WebSocket connection.
-    // The server erases route state before handing it back. Only the
-    // server can tie the response and callback types together before erasure.
     pub fn recover(state: Box<dyn Any + Send>) -> io::Result<Connection> {
         match state.downcast::<Connection>() {
             Ok(connection) if connection.role() == Role::Server => Ok(*connection),

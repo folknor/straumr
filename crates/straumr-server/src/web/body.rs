@@ -101,6 +101,32 @@ impl Feed for Cursor<Vec<u8>> {
     }
 }
 
+/// Sees the bytes of a request body as they are read, without changing them. A layer
+/// adds one with [`Body::watch`]. For the body of a reply there is
+/// [`BodyFilter`](super::BodyFilter).
+///
+/// It runs where the body is read: in an async task, on a worker or on the
+/// connection's thread. So it must not block, and cannot count on a runtime.
+///
+/// It is dropped once it has [finished](Self::finish), and without that if a read fails,
+/// if the limit of a route refuses the body, or with the body itself, which need not have
+/// been read to its end. So what it has counted is best passed on when it is dropped.
+/// That can be long after the handler has answered, or without anybody who reads on, for
+/// as long as something still has the body.
+pub trait BodyWatch: Send + 'static {
+    /// The next bytes, never none, that a read has given to the application. What
+    /// nobody reads is not seen here, whether the client has sent it or not. Neither is
+    /// a byte over the limit.
+    ///
+    /// A panic is one of the read. The bytes are lost to the reader then, and all watchers
+    /// that the body has are dropped.
+    fn push(&mut self, data: &[u8]);
+    /// The application has got all of the body. With a `content-length` that is so once
+    /// it has the last byte, and otherwise once it has seen the end. What it makes of the
+    /// content is another matter.
+    fn finish(&mut self) {}
+}
+
 /// Owned futures-io reader, suitable for forwarding directly to straumr-http.
 /// It never blocks the thread that polls it, whichever that is.
 ///
@@ -120,6 +146,8 @@ pub struct Body {
     /// A read waits, and is woken when the state is closed, which its source
     /// may know nothing of.
     waits: bool,
+    /// Gone once there is nothing more to tell them.
+    watchers: Vec<Box<dyn BodyWatch>>,
 }
 impl Drop for Body {
     /// Nobody can ask for the rest, so nobody waits for it any longer, and a
@@ -142,9 +170,10 @@ impl AsyncRead for Body {
 impl From<Vec<u8>> for Body {
     fn from(data: Vec<u8>) -> Self {
         let len = data.len() as u64;
-        let mut body = Self::new(Box::new(Cursor::new(data)), Arc::default());
-        body.length = Some(len);
-        body
+        Self::new(
+            Box::new(Cursor::new(data)),
+            Arc::new(UploadState::held(len)),
+        )
     }
 }
 impl Body {
@@ -157,6 +186,68 @@ impl Body {
             state,
             blocks: false,
             waits: false,
+            watchers: Vec::new(),
+        }
+    }
+    /// Have `watcher` see what is read from here on, wherever the body goes: into JSON or
+    /// the parts of a form, to a handler that wants all of it, or to another app. Those
+    /// that are there already stay, and are called first.
+    ///
+    /// If the body has ended before this, since the request has no content or all of it
+    /// was read, the watcher [finishes](BodyWatch::finish) at once. If there is nothing
+    /// more to come of it for another reason, such as an unknown path, it is dropped.
+    ///
+    /// ```
+    /// use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+    /// use straumr_server::{BodyError, BodyLimit, FinalStatus, Method, web::{App, BodyWatch, Request}};
+    ///
+    /// struct Count(Arc<AtomicU64>);
+    /// impl BodyWatch for Count {
+    ///     fn push(&mut self, data: &[u8]) {
+    ///         self.0.fetch_add(data.len() as u64, Ordering::Relaxed);
+    ///     }
+    /// }
+    /// let received = Arc::new(AtomicU64::new(0));
+    /// let count = Arc::clone(&received);
+    /// let mut app = App::default();
+    /// app.layer(move |mut req, next| {
+    ///     req.body.watch(Count(Arc::clone(&count)));
+    ///     next.run(req)
+    /// });
+    /// app.blocking_route(Method::POST, "/", BodyLimit(9), |req| {
+    ///     let _data = req.body.blocking().collect(BodyLimit(9))?;
+    ///     Ok::<_, BodyError>(FinalStatus::NO_CONTENT)
+    /// });
+    /// let request = Request::build(Method::POST, "/").header("host", "localhost").body("hello")?;
+    /// app.call_blocking(request);
+    /// assert_eq!(received.load(Ordering::Relaxed), 5);
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    pub fn watch(&mut self, mut watcher: impl BodyWatch) {
+        // First, since a request without content that no route gets has lost its body
+        // as well, and there was nothing to lose.
+        if self.state.finished() {
+            watcher.finish();
+        } else if self.source.is_some() && self.state.failure().is_none() {
+            self.watchers.push(Box::new(watcher));
+        }
+    }
+    fn tell(&mut self, data: &[u8], ended: bool) {
+        if self.watchers.is_empty() {
+            return;
+        }
+        // They come back only from a good call, so none is called after a panic.
+        let mut watchers = std::mem::take(&mut self.watchers);
+        for watcher in &mut watchers {
+            if !data.is_empty() {
+                watcher.push(data);
+            }
+            if ended {
+                watcher.finish();
+            }
+        }
+        if !ended {
+            self.watchers = watchers;
         }
     }
     fn poll_body(
@@ -165,6 +256,9 @@ impl Body {
         buf: &mut [u8],
     ) -> Poll<Result<usize, BodyError>> {
         let result = self.poll_source(cx, buf);
+        if matches!(result, Poll::Ready(Err(_))) {
+            self.watchers = Vec::new();
+        }
         // A failed upload can never yield another byte. Release its feed now,
         // even if the handler keeps the Body. On HTTP/2 this returns unread
         // bytes to the connection window, including on a local limit or timeout.
@@ -220,7 +314,9 @@ impl Body {
         if self.budget.take(n).is_err() {
             return Poll::Ready(Err(self.state.fail(BodyError::TooLarge)));
         }
-        self.state.delivered(n)?;
+        let ended = self.state.delivered(n)?;
+        // Without any lock held, as this is somebody else's code.
+        self.tell(&buf[..n], ended);
         Poll::Ready(Ok(n))
     }
     pub(super) async fn read(&mut self, buf: &mut [u8]) -> Result<usize, BodyError> {
@@ -238,6 +334,7 @@ impl Body {
             state: Arc::default(),
             blocks: false,
             waits: false,
+            watchers: Vec::new(),
         };
         std::mem::replace(self, spent)
     }
@@ -269,6 +366,7 @@ impl Body {
         self.stop_waiting();
         self.state.close();
         self.source = None;
+        self.watchers = Vec::new();
     }
     /// Read synchronously, in a synchronous handler or layer, or on a thread
     /// of your own. Never block the task driving a Tokio connection, which
