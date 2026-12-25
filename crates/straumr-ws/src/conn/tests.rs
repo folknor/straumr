@@ -529,3 +529,145 @@ fn protocol_contract_latest_pong_survives_backpressure() {
     conn.advance_output(before.len());
     assert_eq!(conn.output(), [&[0x8a, 125][..], &[7; 125]].concat());
 }
+
+#[global_allocator]
+static COUNTING: straumr_test_support::Counting = straumr_test_support::Counting;
+
+#[test]
+fn receive_growing_messages_reuse_both_buffers() {
+    for opcode in [1, 2] {
+        for (fragmented, retain) in [(false, 4096), (true, 4096), (true, 64)] {
+            let mut conn = Connection::server()
+                .with_limits(Limits::new().with_retain(retain).with_max_message(1500));
+            let mut into = Vec::new();
+            let frames: Vec<_> = (1000..=1500)
+                .map(|len| {
+                    let payload = vec![b'x'; len];
+                    if fragmented {
+                        let mut wire = masked(opcode, false, &payload[..500]);
+                        wire.extend(masked(0, true, &payload[500..]));
+                        wire
+                    } else {
+                        masked(opcode, true, &payload)
+                    }
+                })
+                .collect();
+            let _ = conn.read_buf();
+            let count = straumr_test_support::allocations(|| {
+                for (i, wire) in frames.iter().enumerate() {
+                    assert_eq!(conn.feed(wire), wire.len());
+                    assert!(matches!(conn.poll_into(&mut into), Ok(Polled::Message(_))));
+                    assert_eq!(into.len(), 1000 + i);
+                    assert!(into.capacity() <= 1500);
+                    assert!(into.iter().all(|&b| b == b'x'));
+                }
+            });
+            if retain == 64 {
+                // Neither swapped allocation survives to the next reassembly.
+                assert!(count >= frames.len());
+            } else {
+                // A direct copy grows one buffer. Fragmentation fills two
+                // alternating buffers, each starting with a half message.
+                let limit = if fragmented { 6 } else { 2 };
+                assert!(
+                    count <= limit,
+                    "{opcode} fragmented={fragmented}: {count} allocations"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn receive_promotes_full_reads_only_and_keeps_partial_control() {
+    let mut conn = Connection::server();
+    let window = conn.read_buf().len();
+    assert_eq!(window, 4096);
+    let mut wire = masked(2, true, &vec![1; window - 9]);
+    let ping = masked(9, true, b"hi");
+    wire.push(ping[0]);
+    assert_eq!(wire.len(), window);
+    conn.read_buf().copy_from_slice(&wire);
+    conn.commit(window);
+    assert!(matches!(conn.poll(), Ok(Event::Binary(_))));
+    assert!(matches!(conn.poll(), Ok(Event::NeedInput)));
+    assert_eq!(conn.read_buf().len(), 2 * window - 1);
+    assert_eq!(conn.read_buf().len(), 2 * window - 1);
+    assert_eq!(conn.feed(&ping[1..]), ping.len() - 1);
+    assert!(matches!(conn.poll(), Ok(Event::Ping(b"hi"))));
+    conn.release_memory();
+    assert_eq!(conn.read_buf().len(), window);
+
+    let frame = masked(2, true, &vec![1; window - 8]);
+    for chunk in frame.chunks(1) {
+        assert_eq!(conn.feed(chunk), 1);
+    }
+    assert!(matches!(conn.poll(), Ok(Event::Binary(_))));
+    assert_eq!(conn.read_buf().len(), window);
+    conn.feed_all(&frame);
+    assert!(matches!(conn.poll(), Ok(Event::Binary(_))));
+    assert!(matches!(conn.poll(), Ok(Event::NeedInput)));
+    assert_eq!(conn.read_buf().len(), 2 * window);
+}
+
+#[test]
+fn receive_large_frames_use_bounded_intermediate_storage() {
+    let mut conn = Connection::server();
+    let wire = masked(2, true, &vec![7; 1 << 20]);
+    for expected in [20, 17] {
+        let mut rest = &wire[..];
+        let mut reads = 0;
+        while !rest.is_empty() {
+            let buf = conn.read_buf();
+            let n = rest.len().min(buf.len());
+            assert_ne!(n, 0);
+            buf[..n].copy_from_slice(&rest[..n]);
+            conn.commit(n);
+            reads += 1;
+            rest = &rest[n..];
+            if rest.is_empty() {
+                let Polled::Message(Message::Binary(data)) = conn.poll_message().unwrap() else {
+                    panic!("missing owned message");
+                };
+                assert_eq!(data.len(), 1 << 20);
+                assert!(data.iter().all(|&b| b == 7));
+            } else {
+                assert!(matches!(conn.poll_message(), Ok(Polled::NeedInput)));
+                if expected == 17 && reads == 1 {
+                    assert_eq!(conn.reader.msg.capacity(), 128 << 10);
+                }
+            }
+        }
+        assert_eq!(reads, expected);
+        assert!(matches!(conn.poll_message(), Ok(Polled::NeedInput)));
+    }
+}
+
+#[test]
+fn receive_owned_text_across_move_threshold() {
+    for len in 4095..=4097 {
+        let text = "\u{1f642}".repeat(len / 4) + &"x".repeat(len % 4);
+        for fragmented in [false, true] {
+            let mut conn = Connection::server();
+            let wire = if fragmented {
+                let mut wire = masked(1, false, &text.as_bytes()[..3]);
+                wire.extend(masked(9, true, b"hi"));
+                wire.extend(masked(0, true, &text.as_bytes()[3..]));
+                wire
+            } else {
+                masked(1, true, text.as_bytes())
+            };
+            conn.feed_all(&wire);
+            if fragmented {
+                assert!(matches!(
+                    conn.poll_into(&mut Vec::new()),
+                    Ok(Polled::Message(_))
+                ));
+            }
+            assert!(
+                matches!(conn.poll_message(), Ok(Polled::Message(Message::Text(s))) if s == text)
+            );
+            assert_eq!(conn.detach_message(&mut Vec::new()), None);
+        }
+    }
+}

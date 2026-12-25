@@ -67,7 +67,10 @@ fn expect(ws: &mut WebSocket<Wire>, buf: &mut Vec<u8>, i: usize) {
 
 #[test]
 fn test_read_into_reused_buffer_allocates_nothing() {
-    let (warm, measured) = (16, 500);
+    // Three buffers take turns, and each grows once, when it first holds the
+    // largest message. A single-frame message is reassembled only when a
+    // read splits it, so with a large input window the last turn comes late.
+    let (warm, measured) = (32, 500);
     let wire = Wire(Cursor::new(frames(warm + measured)));
     let mut ws = WebSocket::from_upgraded(wire, &[], Connection::server());
     let mut buf = Vec::new();

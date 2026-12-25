@@ -131,16 +131,21 @@ impl Event<'_> {
     /// ```
     #[must_use]
     pub fn to_message(&self) -> Option<Message> {
-        let copy = |data: &[u8]| {
-            // budget: max_message: validated data, or caller for a hand-built event
-            let mut bytes = Vec::new();
-            bytes.try_reserve_exact(data.len()).ok()?;
-            bytes.extend_from_slice(data);
-            Some(bytes)
-        };
         Some(match self {
-            Event::Text(text) => Message::Text(String::from_utf8(copy(text.as_bytes())?).ok()?),
-            Event::Binary(data) => Message::Binary(copy(data)?),
+            Event::Text(text) => {
+                // budget: max_message: validated text, or a caller-built event
+                let mut owned = String::new();
+                owned.try_reserve_exact(text.len()).ok()?;
+                owned.push_str(text);
+                Message::Text(owned)
+            }
+            Event::Binary(data) => {
+                // budget: max_message: validated data, or a caller-built event
+                let mut bytes = Vec::new();
+                bytes.try_reserve_exact(data.len()).ok()?;
+                bytes.extend_from_slice(data);
+                Message::Binary(bytes)
+            }
             Event::Ping(data) => Message::Ping(ControlPayload::new(data).ok()?),
             Event::Pong(data) => Message::Pong(ControlPayload::new(data).ok()?),
             Event::Close(frame) => owned_close(*frame),

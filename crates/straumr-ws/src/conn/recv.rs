@@ -60,6 +60,9 @@ pub(super) struct Reader {
     input: WipedVec,
     pos: usize,
     filled: usize,
+    /// A single read filled a whole window. Polling may drain it before
+    /// the transport asks for space again.
+    promote: bool,
     frame: Option<Streaming>,
     message: Reassembly,
     pub(super) msg: WipedVec,
@@ -85,22 +88,25 @@ impl Reader {
         if self.allocation_failed {
             return &mut [];
         }
-        if self.input.len() > cap {
-            // Grown by `feed_all`: back to the input buffer once what is
-            // unread fits it, and no more input until then.
+        let len = self.input.len();
+        let promote = core::mem::take(&mut self.promote);
+        if len > cap || (promote && len < cap) {
+            // Shrink after feed_all, or double after a full read. Move
+            // only the unread suffix and wipe the old allocation.
+            let target = len.saturating_mul(2).min(cap);
             let unread = self.filled - self.pos;
-            if unread > cap {
+            if unread > target {
                 return &mut [];
             }
             // budget: input_buffer
             let mut fresh = Vec::new();
-            if fresh.try_reserve_exact(cap).is_err() {
+            if fresh.try_reserve_exact(target).is_err() {
                 self.allocation_failed = true;
                 return &mut [];
             }
             fresh.extend_from_slice(self.input.get(self.pos..self.filled).unwrap_or(&[]));
             // budget: input_buffer: within the capacity just allocated
-            fresh.resize(cap, 0);
+            fresh.resize(target, 0);
             self.input.replace(fresh);
             self.filled = unread;
             self.pos = 0;
@@ -158,6 +164,7 @@ impl Reader {
         self.input.replace(fresh);
         self.filled = size;
         self.pos = 0;
+        self.promote = false;
         self.appended(rest.len());
     }
 
@@ -265,6 +272,7 @@ impl Reader {
     }
 
     fn release_input(&mut self) {
+        self.promote = false;
         self.input = WipedVec::default();
         self.pos = 0;
         self.filled = 0;
@@ -447,6 +455,7 @@ impl Connection {
         }
         let mut taken = 0;
         let cap = self.limits().input_buffer();
+        let window = self.reader.input.len().max(INPUT_MIN.min(cap));
         while !bytes.is_empty() {
             let spare = self.reader.spare(cap);
             if spare.is_empty() {
@@ -457,6 +466,11 @@ impl Connection {
             self.reader.filled += n;
             taken += n;
             bytes = &bytes[n..];
+        }
+        // A feed can grow through several sizes on its own. Only earn
+        // another doubling if this call did not already grow the window.
+        if taken >= window && self.reader.input.len() == window {
+            self.reader.promote = true;
         }
         self.reader.appended(taken);
         taken
@@ -545,7 +559,10 @@ impl Connection {
         }
         let before = self.reader.filled;
         self.reader.filled = before.saturating_add(n).min(self.reader.input.len());
-        self.reader.appended(self.reader.filled - before);
+        let written = self.reader.filled - before;
+        // Filling a short tail over several reads is not a full read.
+        self.reader.promote = written != 0 && written == self.reader.input.len();
+        self.reader.appended(written);
     }
 
     /// Records that the transport closed. Before the closing handshake
@@ -585,7 +602,7 @@ impl Connection {
     /// assert_eq!(conn.output(), [0x88, 0x02, 0x03, 0xEF]);
     /// ```
     pub fn poll(&mut self) -> Result<Event<'_>, WsError> {
-        poll_inner(&mut self.reader, &mut self.writer)
+        Ok(poll_inner(&mut self.reader, &mut self.writer, Delivery::Borrow)?.event())
     }
 
     /// As [`poll`](Self::poll), also returning a [`Sender`] that borrows
@@ -611,20 +628,49 @@ impl Connection {
     /// # Ok::<(), straumr_ws::WsError>(())
     /// ```
     pub fn poll_split(&mut self) -> Result<(Event<'_>, Sender<'_>), WsError> {
-        let event = poll_inner(&mut self.reader, &mut self.writer)?;
+        let event = poll_inner(&mut self.reader, &mut self.writer, Delivery::Borrow)?.event();
         let writer = &mut self.writer;
         Ok((event, Sender { writer }))
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Delivery {
+    Borrow,
+    Own,
+    Reuse,
+}
+
+/// A complete reassembly can move into an owned message. Input slices
+/// already carry validation, including the UTF-8 proof for text.
+enum Parsed<'a> {
+    Event(Event<'a>),
+    Text(&'a mut WipedText),
+    Binary(&'a mut WipedVec),
+}
+
+impl<'a> Parsed<'a> {
+    fn event(self) -> Event<'a> {
+        match self {
+            Self::Event(event) => event,
+            Self::Text(text) => Event::Text(text),
+            Self::Binary(bytes) => Event::Binary(bytes),
+        }
+    }
+}
+
 /// The receive state machine, over the two halves so that a [`Sender`] can
 /// borrow the writer while the event borrows the reader.
-fn poll_inner<'r>(reader: &'r mut Reader, writer: &mut Writer) -> Result<Event<'r>, WsError> {
+fn poll_inner<'r>(
+    reader: &'r mut Reader,
+    writer: &mut Writer,
+    delivery: Delivery,
+) -> Result<Parsed<'r>, WsError> {
+    reader.lent = None;
     if core::mem::take(&mut reader.allocation_failed) {
         return Err(writer.fail(WsError::AllocationFailed));
     }
     let limits = writer.queue.limits;
-    reader.lent = None;
     if matches!(reader.message, Reassembly::Delivered) {
         reader.message = Reassembly::Idle;
         reader.reclaim_text();
@@ -642,7 +688,7 @@ fn poll_inner<'r>(reader: &'r mut Reader, writer: &mut Writer) -> Result<Event<'
         reader.filled = 0;
     }
     if writer.phase.state() == State::Closed {
-        return Ok(Event::Closed);
+        return Ok(Parsed::Event(Event::Closed));
     }
     {
         loop {
@@ -653,7 +699,7 @@ fn poll_inner<'r>(reader: &'r mut Reader, writer: &mut Writer) -> Result<Event<'
                     if writer.phase.eof() {
                         return Err(writer.fail(WsError::UnexpectedEof));
                     }
-                    return Ok(Event::NeedInput);
+                    return Ok(Parsed::Event(Event::NeedInput));
                 }
                 let n = usize::try_from(f.remaining)
                     .unwrap_or(usize::MAX)
@@ -669,6 +715,11 @@ fn poll_inner<'r>(reader: &'r mut Reader, writer: &mut Writer) -> Result<Event<'
                         ahead: usize::try_from(f.remaining).unwrap_or(usize::MAX),
                         last: f.fin,
                         floor: limits.input_buffer(),
+                        reuse: if delivery == Delivery::Reuse {
+                            limits.retain()
+                        } else {
+                            0
+                        },
                     };
                     let max = limits.max_message();
                     match f.kind {
@@ -704,10 +755,12 @@ fn poll_inner<'r>(reader: &'r mut Reader, writer: &mut Writer) -> Result<Event<'
                 }
                 reader.message = Reassembly::Delivered;
                 reader.messages_in = reader.messages_in.saturating_add(1);
-                reader.lent = Some(Lent::Reassembled(f.kind));
+                if delivery != Delivery::Own {
+                    reader.lent = Some(Lent::Reassembled(f.kind));
+                }
                 return Ok(match f.kind {
-                    MessageKind::Text => Event::Text(&reader.text),
-                    MessageKind::Binary => Event::Binary(&reader.msg),
+                    MessageKind::Text => Parsed::Text(&mut reader.text),
+                    MessageKind::Binary => Parsed::Binary(&mut reader.msg),
                 });
             }
 
@@ -715,7 +768,7 @@ fn poll_inner<'r>(reader: &'r mut Reader, writer: &mut Writer) -> Result<Event<'
             let (header, header_len) = match FrameHeader::decode(unread) {
                 Ok(Some(h)) => h,
                 Ok(None) if writer.phase.eof() => return Err(writer.fail(WsError::UnexpectedEof)),
-                Ok(None) => return Ok(Event::NeedInput),
+                Ok(None) => return Ok(Parsed::Event(Event::NeedInput)),
                 Err(e) => return Err(writer.fail(e)),
             };
             // No extension is ever negotiated, so every reserved bit is an
@@ -757,7 +810,7 @@ fn poll_inner<'r>(reader: &'r mut Reader, writer: &mut Writer) -> Result<Event<'
                     if writer.phase.eof() {
                         return Err(writer.fail(WsError::UnexpectedEof));
                     }
-                    return Ok(Event::NeedInput);
+                    return Ok(Parsed::Event(Event::NeedInput));
                 }
                 // Counted once whole: the header is decoded again on every
                 // poll until the payload is here.
@@ -775,11 +828,11 @@ fn poll_inner<'r>(reader: &'r mut Reader, writer: &mut Writer) -> Result<Event<'
                         // RFC 6455 section 5.5.2 ends this duty on receipt
                         // of the peer's Close, even if we sent ours first.
                         writer.queue_pong(payload)?;
-                        return Ok(Event::Ping(payload));
+                        return Ok(Parsed::Event(Event::Ping(payload)));
                     }
                     Opcode::Pong => {
                         reader.pongs_in = reader.pongs_in.saturating_add(1);
-                        return Ok(Event::Pong(payload));
+                        return Ok(Parsed::Event(Event::Pong(payload)));
                     }
                     _ => {
                         reader.closes_in = reader.closes_in.saturating_add(1);
@@ -788,7 +841,7 @@ fn poll_inner<'r>(reader: &'r mut Reader, writer: &mut Writer) -> Result<Event<'
                             Err(e) => return Err(writer.fail(e)),
                         };
                         writer.peer_close(frame.map(|f| f.code))?;
-                        return Ok(Event::Close(frame));
+                        return Ok(Parsed::Event(Event::Close(frame)));
                     }
                 }
             }
@@ -834,8 +887,10 @@ fn poll_inner<'r>(reader: &'r mut Reader, writer: &mut Writer) -> Result<Event<'
                     MessageKind::Binary => Event::Binary(payload),
                 };
                 reader.messages_in = reader.messages_in.saturating_add(1);
-                reader.lent = Some(Lent::Input(kind, start, end));
-                return Ok(event);
+                if delivery != Delivery::Own {
+                    reader.lent = Some(Lent::Input(kind, start, end));
+                }
+                return Ok(Parsed::Event(event));
             }
 
             reader.pos += header_len;
@@ -848,8 +903,7 @@ fn poll_inner<'r>(reader: &'r mut Reader, writer: &mut Writer) -> Result<Event<'
             }
             // Nothing is reserved for the announced length: it is the
             // peer's claim, so 14 bytes of header could hold a frame budget
-            // of memory. The buffer grows as payload bytes arrive, to at
-            // most eight times what arrived (see `room`).
+            // of memory. Only arriving payload can trigger growth (see `room`).
             let streaming = Streaming {
                 kind,
                 fin: header.fin,
@@ -890,73 +944,39 @@ fn parse_close(payload: &[u8], declared: usize) -> Result<Option<CloseFrame<'_>>
 impl Connection {
     /// Polls for a message, moving large allocations out of the reader.
     pub(crate) fn poll_message(&mut self) -> Result<Polled<Message>, WsError> {
-        let event = self.poll()?;
-        match event {
-            Event::NeedInput => return Ok(Polled::NeedInput),
-            Event::Close(frame) => return Ok(Polled::Close(owned_close(frame))),
-            Event::Closed => return Ok(Polled::Closed),
-            // All data copies use the same fallible path below.
-            Event::Text(_) | Event::Binary(_) => {}
-            Event::Ping(data) => {
-                return Ok(Polled::Message(Message::Ping(ControlPayload::new(data)?)));
-            }
-            Event::Pong(data) => {
-                return Ok(Polled::Message(Message::Pong(ControlPayload::new(data)?)));
-            }
-        }
-        let writer = &mut self.writer;
-        let mut copy = |data: &[u8]| {
-            let mut bytes = Vec::new();
-            // budget: max_message: copy only validated live bytes
-            bytes
-                .try_reserve_exact(data.len())
-                .map_err(|_| writer.fail(WsError::AllocationFailed))?;
-            bytes.extend_from_slice(data);
-            Ok::<_, WsError>(bytes)
-        };
-        let r = &mut self.reader;
-        // A buffer more than half empty is copied: moving it would hand the
-        // caller memory for what the peer claimed, not for what it sent.
+        let parsed = poll_inner(&mut self.reader, &mut self.writer, Delivery::Own)?;
+        // Moving a mostly empty buffer would charge the caller for the
+        // peer's claim. Copy only the validated live data in that case.
         let tight = |len: usize, capacity: usize| len >= MOVE_MIN && capacity / 2 <= len;
-        let message = match r.lent.take() {
-            Some(Lent::Reassembled(MessageKind::Text)) => {
-                Message::Text(if tight(r.text.len(), r.text.capacity()) {
-                    r.text.take()
-                } else {
-                    // budget: max_message: copy only live bytes
-                    String::from_utf8(copy(r.text.as_bytes())?).map_err(|_| WsError::InvalidUtf8)?
-                })
+        let message = match parsed {
+            Parsed::Text(text) if tight(text.len(), text.capacity()) => Message::Text(text.take()),
+            Parsed::Binary(bytes) if tight(bytes.len(), bytes.capacity()) => {
+                Message::Binary(bytes.take())
             }
-            Some(Lent::Reassembled(MessageKind::Binary)) => {
-                Message::Binary(if tight(r.msg.len(), r.msg.capacity()) {
-                    r.msg.take()
-                } else {
-                    // budget: max_message: copy only live bytes
-                    copy(&r.msg)?
-                })
-            }
-            Some(Lent::Input(kind, start, end)) => {
-                // budget: max_message: the delivered message, owned
-                let bytes = copy(r.input.get(start..end).unwrap_or(&[]))?;
-                match kind {
-                    // `poll` validated it, so this cannot fail.
-                    MessageKind::Text => {
-                        Message::Text(String::from_utf8(bytes).map_err(|_| WsError::InvalidUtf8)?)
-                    }
-                    MessageKind::Binary => Message::Binary(bytes),
-                }
-            }
-            None => return Ok(Polled::NeedInput),
+            other => match other.event() {
+                Event::NeedInput => return Ok(Polled::NeedInput),
+                Event::Close(frame) => return Ok(Polled::Close(owned_close(frame))),
+                Event::Closed => return Ok(Polled::Closed),
+                Event::Ping(data) => Message::Ping(ControlPayload::new(data)?),
+                Event::Pong(data) => Message::Pong(ControlPayload::new(data)?),
+                data @ (Event::Text(_) | Event::Binary(_)) => data
+                    .to_message()
+                    .ok_or_else(|| self.writer.fail(WsError::AllocationFailed))?,
+            },
         };
         Ok(Polled::Message(message))
     }
 
     pub(crate) fn poll_into(&mut self, into: &mut Vec<u8>) -> Result<Polled<Received>, WsError> {
-        Ok(match self.poll()? {
-            Event::Text(_) | Event::Binary(_) => match self.detach_message(into) {
-                Some(kind) => Polled::Message(Received::Data(kind)),
-                None => Polled::NeedInput,
-            },
+        let parsed = poll_inner(&mut self.reader, &mut self.writer, Delivery::Reuse)?;
+        Ok(match parsed.event() {
+            Event::Text(_) | Event::Binary(_) => {
+                let Some(lent) = self.reader.lent.take() else {
+                    unreachable!("data delivery registered a loan")
+                };
+                let kind = self.detach(lent, into).map_err(|e| self.writer.fail(e))?;
+                Polled::Message(Received::Data(kind))
+            }
             Event::Close(frame) => Polled::Close(owned_close(frame)),
             Event::NeedInput => Polled::NeedInput,
             Event::Closed => Polled::Closed,
@@ -983,7 +1003,8 @@ impl Connection {
     /// first, and returns its kind. A reassembled message is moved by
     /// swapping buffers, with no copy (the connection keeps `into`'s old
     /// allocation for the next message); a single-frame message lent from
-    /// the input buffer is copied (at most the input buffer size).
+    /// the input buffer is copied. The copy grows the caller's buffer
+    /// geometrically up to the message limit for use on later calls.
     ///
     /// Returns `None`, changing nothing, when the last poll returned no data
     /// message, or when input was fed since. If the copy cannot allocate,
@@ -1004,30 +1025,43 @@ impl Connection {
     /// # Ok::<(), straumr_ws::WsError>(())
     /// ```
     pub fn detach_message(&mut self, into: &mut Vec<u8>) -> Option<MessageKind> {
+        let lent = self.reader.lent.take()?;
+        self.detach(lent, into)
+            .inspect_err(|_| self.reader.allocation_failed = true)
+            .ok()
+    }
+
+    fn detach(&mut self, lent: Lent, into: &mut Vec<u8>) -> Result<MessageKind, WsError> {
+        let budget = usize::try_from(self.limits().max_message()).unwrap_or(usize::MAX);
         let r = &mut self.reader;
-        let lent = r.lent.take()?;
         into.clear();
         match lent {
             Lent::Reassembled(MessageKind::Text) => {
                 let text = r.text.take().into_bytes();
-                // `into` was cleared, so it is valid UTF-8 and the text
-                // buffer goes on in the caller's allocation.
+                // The cleared caller buffer is valid UTF-8.
                 r.text.reuse(core::mem::replace(into, text));
-                Some(MessageKind::Text)
+                Ok(MessageKind::Text)
             }
             Lent::Reassembled(kind) => {
                 r.msg.swap(into);
-                Some(kind)
+                Ok(kind)
             }
             Lent::Input(kind, start, end) => {
-                // budget: max_message: the delivered message, into the caller's buffer
-                let data = r.input.get(start..end).unwrap_or(&[]);
-                if into.try_reserve_exact(data.len()).is_err() {
-                    r.allocation_failed = true;
-                    return None;
+                // budget: max_message: double only when more room is needed
+                let data = &r.input[start..end];
+                if data.len() > into.capacity() {
+                    let target = into
+                        .capacity()
+                        .saturating_mul(2)
+                        .min(budget)
+                        .max(data.len());
+                    if into.try_reserve_exact(target).is_err() {
+                        into.try_reserve_exact(data.len())
+                            .map_err(|_| WsError::AllocationFailed)?;
+                    }
                 }
                 into.extend_from_slice(data);
-                Some(kind)
+                Ok(kind)
             }
         }
     }
