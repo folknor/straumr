@@ -4,8 +4,8 @@
 //! construction/parsing of individual extensions lives in the handshake logic.
 
 use super::{
-    CipherSuite, ExtensionType, Random, ReadCursor, extension as ext, put_u8, put_u16, with_len_u8,
-    with_len_u16, with_len_u24,
+    CipherSuite, ExtensionType, Random, ReadCursor, SignatureScheme, extension as ext, put_u8,
+    put_u16, with_len_u8, with_len_u16, with_len_u24,
 };
 use crate::tls::Error;
 use crate::tls::limits::MAX_EXTENSIONS;
@@ -60,14 +60,21 @@ pub(crate) const HRR_RANDOM: Random = [
 /// A raw extension: its type and opaque body.
 pub(crate) type RawExtension = (ExtensionType, Vec<u8>);
 
+pub(crate) const HANDSHAKE_HEADER_LEN: usize = 4;
+
+fn read_header(cursor: &mut ReadCursor<'_>) -> Result<(u8, usize), Error> {
+    Ok((cursor.u8()?, cursor.u24()?))
+}
+
 /// Total handshake length as soon as the four-byte header is available.
 /// The selector and both record layers must agree before buffering the body.
 pub(crate) fn handshake_len(bytes: &[u8]) -> Result<Option<usize>, Error> {
-    let [kind, a, b, c, ..] = bytes else {
+    if bytes.len() < HANDSHAKE_HEADER_LEN {
         return Ok(None);
-    };
-    let len = 4 + ((usize::from(*a) << 16) | (usize::from(*b) << 8) | usize::from(*c));
-    if *kind == hs_type::CLIENT_HELLO && len > crate::tls::limits::MAX_CLIENT_HELLO {
+    }
+    let (kind, body_len) = read_header(&mut ReadCursor::new(bytes))?;
+    let len = HANDSHAKE_HEADER_LEN + body_len;
+    if kind == hs_type::CLIENT_HELLO && len > crate::tls::limits::MAX_CLIENT_HELLO {
         return Err(Error::Decode);
     }
     Ok(Some(len))
@@ -75,12 +82,86 @@ pub(crate) fn handshake_len(bytes: &[u8]) -> Result<Option<usize>, Error> {
 
 /// Reads one handshake message header, returning `(msg_type, body)`.
 pub(crate) fn read_handshake<'a>(cursor: &mut ReadCursor<'a>) -> Result<(u8, &'a [u8]), Error> {
-    let msg_type = cursor.u8()?;
-    let body = cursor.vec_u24()?;
+    let (msg_type, len) = read_header(cursor)?;
+    let body = cursor.take(len)?;
     Ok((msg_type, body))
 }
 
-fn encode_extensions(out: &mut Vec<u8>, extensions: &[RawExtension]) {
+pub(super) fn encode_handshake(
+    kind: u8,
+    body_capacity: usize,
+    body: impl FnOnce(&mut Vec<u8>),
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(HANDSHAKE_HEADER_LEN + body_capacity);
+    out.push(kind);
+    with_len_u24(&mut out, body);
+    out
+}
+
+/// The body is the verify_data itself. TLS 1.3 checks its length against
+/// the negotiated hash during verification. TLS 1.2 has a fixed width.
+pub(crate) struct Finished<'a>(pub(crate) &'a [u8]);
+
+impl Finished<'_> {
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        encode_handshake(hs_type::FINISHED, self.0.len(), |b| {
+            b.extend_from_slice(self.0);
+        })
+    }
+
+    pub(crate) fn decode_tls12(body: &[u8]) -> Result<&crate::tls::crypto::prf::VerifyData, Error> {
+        body.try_into().map_err(|_| Error::Decode)
+    }
+}
+
+pub(crate) struct CertificateVerify<'a> {
+    pub(crate) scheme: SignatureScheme,
+    pub(crate) signature: &'a [u8],
+}
+
+impl<'a> CertificateVerify<'a> {
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        encode_handshake(hs_type::CERTIFICATE_VERIFY, 4 + self.signature.len(), |b| {
+            put_u16(b, self.scheme.0);
+            with_len_u16(b, |s| s.extend_from_slice(self.signature));
+        })
+    }
+
+    pub(crate) fn decode(body: &'a [u8]) -> Result<Self, Error> {
+        let mut c = ReadCursor::new(body);
+        let scheme = SignatureScheme(c.u16()?);
+        let signature = c.vec_u16()?;
+        c.expect_empty()?;
+        Ok(Self { scheme, signature })
+    }
+}
+
+pub(crate) struct EncryptedExtensions(pub(crate) Vec<RawExtension>);
+
+impl EncryptedExtensions {
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        encode_handshake(hs_type::ENCRYPTED_EXTENSIONS, 0, |b| {
+            encode_extensions(b, &self.0);
+        })
+    }
+
+    pub(crate) fn decode(body: &[u8]) -> Result<Self, Error> {
+        let mut c = ReadCursor::new(body);
+        let block = c.vec_u16()?;
+        c.expect_empty()?;
+        Ok(Self(parse_extensions(block)?))
+    }
+}
+
+/// In-handshake authentication always uses an empty request context.
+pub(crate) fn encode_certificate_request(extensions: &[RawExtension]) -> Vec<u8> {
+    encode_handshake(hs_type::CERTIFICATE_REQUEST, 0, |b| {
+        b.push(0);
+        encode_extensions(b, extensions);
+    })
+}
+
+pub(super) fn encode_extensions(out: &mut Vec<u8>, extensions: &[RawExtension]) {
     with_len_u16(out, |b| {
         for (ty, data) in extensions {
             put_u16(b, ty.0);
@@ -380,6 +461,43 @@ impl NewSessionTicket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn header_length_includes_all_three_octets() {
+        let header = [hs_type::CERTIFICATE, 1, 2, 3];
+        for n in 0..header.len() {
+            assert_eq!(handshake_len(&header[..n]), Ok(None));
+        }
+        assert_eq!(handshake_len(&header), Ok(Some(4 + 0x010203)));
+        assert_eq!(
+            read_handshake(&mut ReadCursor::new(&header)),
+            Err(Error::Decode)
+        );
+    }
+
+    #[test]
+    fn certificate_verify_consumes_exactly_one_signature() {
+        let cv = CertificateVerify {
+            scheme: SignatureScheme(0x0804),
+            signature: &[1, 2],
+        };
+        let encoded = cv.encode();
+        assert_eq!(encoded, [15, 0, 0, 6, 8, 4, 0, 2, 1, 2]);
+        let (_, body) = read_handshake(&mut ReadCursor::new(&encoded)).unwrap();
+        let decoded = CertificateVerify::decode(body).unwrap();
+        assert_eq!(decoded.scheme, cv.scheme);
+        assert_eq!(decoded.signature, cv.signature);
+        for n in 0..body.len() {
+            assert_eq!(
+                CertificateVerify::decode(&body[..n]).err(),
+                Some(Error::Decode)
+            );
+        }
+        assert_eq!(
+            CertificateVerify::decode(&[body, &[0]].concat()).err(),
+            Some(Error::Decode)
+        );
+    }
 
     #[test]
     fn client_hello_roundtrip() {

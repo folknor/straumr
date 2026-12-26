@@ -371,6 +371,19 @@ region = "code"
 test_code = "skip"
 message = "agree on the secret with EcdheKey in crates/straumr-tls/src/tls/crypto/kex/ecdhe.rs"
 
+# The codec owns handshake framing. Tests also forge malformed messages.
+# Only the downgrade path still reads back the header of its own ClientHello.
+[[textlint]]
+name = "tls-engine-handshake-framing"
+pattern = '(?:\.push\s*\(|\bvec\s*!\s*[\[({])\s*(?:\w+::)*hs_type::|<<\s*16\b'
+require_live_paths = true
+paths = ["crates/straumr-tls/src/tls/conn/**/*.rs"]
+region = "code"
+multiline = true
+test_code = "skip"
+allow_marker = "((sent_ch[1] as usize) << 16)"
+message = "read and write handshake messages through tls::codec"
+
 # Handshake state the engines derive in one step is held in one type
 # (`Session12`, `HandshakeKeys`, `ClientFinishKeys`), so no handler unwraps a
 # field on the promise that an earlier handler set it. No `region`: under "code"

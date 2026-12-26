@@ -14,8 +14,9 @@ use crate::tls::SupportedCipherSuite;
 use crate::tls::codec::CipherSuite;
 use crate::tls::codec::extension as ext;
 use crate::tls::codec::{
-    CertificateFormat, CertificateList, ClientHello, ExtensionType, HRR_RANDOM, NamedGroup, Random,
-    ReadCursor, ServerHello, SignatureScheme, hs_type, read_handshake, with_len_u16, with_len_u24,
+    CertificateFormat, CertificateList, CertificateVerify, ClientHello, EncryptedExtensions,
+    ExtensionType, Finished, HRR_RANDOM, NamedGroup, Random, ReadCursor, ServerHello,
+    SignatureScheme, hs_type, read_handshake,
 };
 use crate::tls::crypto::{
     KeySchedule, Secret, SuiteParams, certificate_verify_content, finished_verify_data, kex,
@@ -1183,11 +1184,7 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection<R> {
     /// Builds and emits the `CertificateVerify` handshake message from a
     /// negotiated `scheme` and the produced `signature` bytes (RFC 8446 §4.4.3).
     fn emit_certificate_verify(&mut self, scheme: SignatureScheme, signature: &[u8]) {
-        let mut msg = alloc::vec![hs_type::CERTIFICATE_VERIFY];
-        with_len_u24(&mut msg, |b| {
-            b.extend_from_slice(&scheme.0.to_be_bytes());
-            with_len_u16(b, |s| s.extend_from_slice(signature));
-        });
+        let msg = CertificateVerify { scheme, signature }.encode();
         self.core.emit_handshake(&msg);
     }
 
@@ -1279,66 +1276,49 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection<R> {
     }
 
     fn send_encrypted_extensions(&mut self) {
-        let mut msg = alloc::vec![hs_type::ENCRYPTED_EXTENSIONS];
-        with_len_u24(&mut msg, |b| {
-            with_len_u16(b, |exts| {
-                // ALPN, when negotiated, echoes the chosen protocol as a list
-                // of one entry per RFC 7301.
-                if let Some(p) = self.alpn_negotiated.as_ref() {
-                    let (ty, body) = ext::alpn_protocols(&[p.as_slice()]);
-                    crate::tls::codec::put_u16(exts, ty.0);
-                    crate::tls::codec::with_len_u16(exts, |b| b.extend_from_slice(&body));
-                }
-                // record_size_limit, when configured and offered by the
-                // client (RFC 8446 §4.2: never an unsolicited response).
-                if let Some(limit) = self.core.record_size_limits().1 {
-                    let (ty, body) = ext::record_size_limit(limit.bytes());
-                    crate::tls::codec::put_u16(exts, ty.0);
-                    crate::tls::codec::with_len_u16(exts, |b| b.extend_from_slice(&body));
-                }
-            });
-        });
-        self.core.emit_handshake(&msg);
+        let mut extensions = Vec::new();
+        if let Some(p) = &self.alpn_negotiated {
+            extensions.push(ext::alpn_protocols(&[p.as_slice()]));
+        }
+        if let Some(limit) = self.core.record_size_limits().1 {
+            extensions.push(ext::record_size_limit(limit.bytes()));
+        }
+        self.core
+            .emit_handshake(&EncryptedExtensions(extensions).encode());
     }
 
     fn send_certificate(&mut self) {
-        let mut msg = alloc::vec![hs_type::CERTIFICATE];
-        with_len_u24(&mut msg, |b| {
-            b.push(0); // certificate_request_context: empty
-            with_len_u24(b, |list| {
-                for (i, cert) in self.config.identity.chain().iter().enumerate() {
-                    with_len_u24(list, |c| c.extend_from_slice(cert));
-                    // Per-certificate extensions: only the leaf (i == 0)
-                    // ever carries any, and only what the client asked for
-                    // (RFC 8446 §4.4.2): the RFC 6066 §8 `status_request`
-                    // carrying a stapled OCSP response, and the crate-private
-                    // STAPLED_CRL.
-                    with_len_u16(list, |b| {
-                        if i == 0
-                            && self.peer_offered_ocsp_staple
-                            && let Some(ocsp) = &self.config.common.stapled_ocsp_response
-                        {
-                            let body = ext::certificate_status_ocsp(ocsp);
-                            crate::tls::codec::put_u16(b, ExtensionType::STATUS_REQUEST.0);
-                            crate::tls::codec::with_len_u16(b, |bb| bb.extend_from_slice(&body));
-                        }
-                        if i == 0
-                            && self.peer_requested_crl
-                            && let Some(crl) = &self.config.stapled_crl
-                        {
-                            crate::tls::codec::put_u16(b, ExtensionType::STAPLED_CRL.0);
-                            crate::tls::codec::with_len_u16(b, |bb| bb.extend_from_slice(crl));
-                        }
-                        #[cfg(test)]
-                        if let Some(Some(ocsp)) = self.config.chain_ocsp_responses.get(i) {
-                            let body = ext::certificate_status_ocsp(ocsp);
-                            crate::tls::codec::put_u16(b, ExtensionType::STATUS_REQUEST.0);
-                            crate::tls::codec::with_len_u16(b, |bb| bb.extend_from_slice(&body));
-                        }
-                    });
+        let msg = CertificateList::encode(
+            self.config.identity.chain(),
+            CertificateFormat::Tls13Server,
+            |i| {
+                let mut extensions = Vec::new();
+                // Only the leaf carries staples and only when requested.
+                if i == 0
+                    && self.peer_offered_ocsp_staple
+                    && let Some(ocsp) = &self.config.common.stapled_ocsp_response
+                {
+                    extensions.push((
+                        ExtensionType::STATUS_REQUEST,
+                        ext::certificate_status_ocsp(ocsp),
+                    ));
                 }
-            });
-        });
+                if i == 0
+                    && self.peer_requested_crl
+                    && let Some(crl) = &self.config.stapled_crl
+                {
+                    extensions.push((ExtensionType::STAPLED_CRL, crl.clone()));
+                }
+                #[cfg(test)]
+                if let Some(Some(ocsp)) = self.config.chain_ocsp_responses.get(i) {
+                    extensions.push((
+                        ExtensionType::STATUS_REQUEST,
+                        ext::certificate_status_ocsp(ocsp),
+                    ));
+                }
+                extensions
+            },
+        );
         self.core.emit_handshake(&msg);
     }
 
@@ -1346,27 +1326,17 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection<R> {
     /// algorithms we accept. `certificate_request_context` is empty for
     /// handshake (non-post-handshake) authentication.
     fn send_certificate_request(&mut self) {
-        let mut msg = alloc::vec![hs_type::CERTIFICATE_REQUEST];
-        with_len_u24(&mut msg, |b| {
-            b.push(0); // certificate_request_context = empty
-            with_len_u16(b, |exts| {
-                let request = &self.config.request;
-                let own = ext::signature_algorithms_list(&request.schemes);
-                let chain = ext::certificate_schemes(&request.certificate_schemes);
-                for (ty, body) in core::iter::once(own).chain(chain) {
-                    crate::tls::codec::put_u16(exts, ty.0);
-                    crate::tls::codec::with_len_u16(exts, |b| b.extend_from_slice(&body));
-                }
-            });
-        });
+        let request = &self.config.request;
+        let mut extensions = alloc::vec![ext::signature_algorithms_list(&request.schemes)];
+        extensions.extend(ext::certificate_schemes(&request.certificate_schemes));
+        let msg = crate::tls::codec::encode_certificate_request(&extensions);
         self.core.emit_handshake(&msg);
     }
 
     fn send_finished(&mut self, suite: SuiteParams, shts: &Secret) -> Result<(), Error> {
         let th = self.core.transcript.current_hash()?;
         let verify_data = finished_verify_data(suite.hash, shts, th.as_slice());
-        let mut msg = alloc::vec![hs_type::FINISHED];
-        with_len_u24(&mut msg, |b| b.extend_from_slice(verify_data.as_slice()));
+        let msg = Finished(verify_data.as_slice()).encode();
         self.core.emit_handshake(&msg);
         Ok(())
     }
@@ -1423,10 +1393,7 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection<R> {
         if msg_type != hs_type::CERTIFICATE_VERIFY {
             return Err(Error::UnexpectedMessage);
         }
-        let mut c = ReadCursor::new(body);
-        let scheme = SignatureScheme(c.u16()?);
-        let signature = c.vec_u16()?.to_vec();
-        c.expect_empty()?;
+        let CertificateVerify { scheme, signature } = CertificateVerify::decode(body)?;
 
         // RFC 8446 §4.4.3: rsa_pkcs1_* schemes MUST NOT appear in TLS 1.3
         // CertificateVerify (legacy chain signatures only).
@@ -1455,7 +1422,7 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection<R> {
             scheme,
             leaf_key,
             &content,
-            &signature,
+            signature,
             &self.config.common.signature_policy,
         )?;
         self.peer_signature_scheme = Some(scheme);

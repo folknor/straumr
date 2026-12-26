@@ -1,6 +1,7 @@
 //! Certificate message framing (RFC 5246 §7.4.2 and RFC 8446 §4.4.2).
 
-use super::{Error, RawExtension, ReadCursor, parse_extensions};
+use super::handshake::{encode_extensions, encode_handshake, hs_type};
+use super::{Error, RawExtension, ReadCursor, parse_extensions, with_len_u24};
 use crate::tls::pki::{CertificateReason, MAX_CERTIFICATE_ENTRIES, PathLimit};
 use alloc::vec::Vec;
 
@@ -21,6 +22,37 @@ struct CertificateEntry<'a> {
 pub(crate) struct CertificateList<'a>(Vec<CertificateEntry<'a>>);
 
 impl<'a> CertificateList<'a> {
+    /// Send DER directly from the configured chain. Only a TLS 1.3
+    /// server has per-entry extensions to supply.
+    pub(crate) fn encode(
+        chain: &[Vec<u8>],
+        format: CertificateFormat,
+        extensions: impl Fn(usize) -> Vec<RawExtension>,
+    ) -> Vec<u8> {
+        // Reserve the list and its length prefixes. Staple sizes are
+        // known only when the server supplies the entry extensions.
+        let tls13 = usize::from(format != CertificateFormat::Tls12);
+        let entries = chain
+            .iter()
+            .map(|der| 3 + der.len() + 2 * tls13)
+            .sum::<usize>();
+        encode_handshake(hs_type::CERTIFICATE, tls13 + 3 + entries, |body| {
+            if format != CertificateFormat::Tls12 {
+                body.push(0); // empty certificate_request_context
+            }
+            with_len_u24(body, |list| {
+                for (i, cert) in chain.iter().enumerate() {
+                    with_len_u24(list, |entry| entry.extend_from_slice(cert));
+                    match format {
+                        CertificateFormat::Tls12 => {}
+                        CertificateFormat::Tls13Client => encode_extensions(list, &[]),
+                        CertificateFormat::Tls13Server => encode_extensions(list, &extensions(i)),
+                    }
+                }
+            });
+        })
+    }
+
     pub(crate) fn decode(body: &'a [u8], format: CertificateFormat) -> Result<Self, Error> {
         let mut message = ReadCursor::new(body);
         // The server uses an empty context and our in-handshake request
@@ -77,6 +109,33 @@ impl<'a> CertificateList<'a> {
 #[cfg(test)]
 mod tests {
     use super::{CertificateFormat::*, CertificateList, Error};
+    use crate::tls::codec::ExtensionType;
+
+    #[test]
+    fn only_tls13_frames_context_and_entry_extensions() {
+        let chain = [alloc::vec![1], alloc::vec![2]];
+        assert_eq!(
+            CertificateList::encode(&chain, Tls12, |_| unreachable!()),
+            [11, 0, 0, 11, 0, 0, 8, 0, 0, 1, 1, 0, 0, 1, 2]
+        );
+        assert_eq!(
+            CertificateList::encode(&[], Tls13Client, |_| unreachable!()),
+            [11, 0, 0, 4, 0, 0, 0, 0]
+        );
+        let encoded = CertificateList::encode(&chain, Tls13Server, |i| {
+            if i == 0 {
+                alloc::vec![(ExtensionType::STATUS_REQUEST, alloc::vec![7])]
+            } else {
+                alloc::vec![]
+            }
+        });
+        assert_eq!(
+            encoded,
+            [
+                11, 0, 0, 21, 0, 0, 0, 17, 0, 0, 1, 1, 0, 5, 0, 5, 0, 1, 7, 0, 0, 1, 2, 0, 0
+            ]
+        );
+    }
 
     #[test]
     fn empty_list_and_malformed_entry_are_distinct() {

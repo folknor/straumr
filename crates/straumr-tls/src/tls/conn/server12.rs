@@ -37,18 +37,18 @@ use straumr_crypto::rng::RngCore;
 use straumr_crypto::rsa::BoxedRsaPrivateKey;
 
 use crate::tls::codec::handshake12::{
-    CertificateRequest12, ClientKeyExchange, ServerHelloDone, ServerKeyExchange, build_finished,
-    signed_message,
+    CertificateRequest12, ClientKeyExchange, ServerHelloDone, ServerKeyExchange, signed_message,
 };
 use crate::tls::codec::{
-    CertificateFormat, CertificateList, CipherSuite, ClientHello, ExtensionType, NamedGroup,
-    Random, ReadCursor, ServerHello, SignatureScheme, hs_type, read_handshake, with_len_u24,
+    CertificateFormat, CertificateList, CertificateVerify, CipherSuite, ClientHello, ExtensionType,
+    Finished, NamedGroup, Random, ReadCursor, ServerHello, SignatureScheme, hs_type,
+    read_handshake,
 };
 use crate::tls::crypto::Transcript;
 use crate::tls::crypto::aead12::RecordCrypter12;
 
 use crate::tls::crypto::prf::{
-    Label, VerifyData, check_exporter, extended_master_secret, finished_verify_data, master_secret,
+    Label, check_exporter, extended_master_secret, finished_verify_data, master_secret,
     tls12_exporter,
 };
 
@@ -829,16 +829,11 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection12<R> {
     }
 
     fn send_certificate(&mut self) {
-        // TLS 1.2 Certificate body: u24-length list of u24-length cert DERs
-        // (no per-cert extensions).
-        let mut msg = alloc::vec![hs_type::CERTIFICATE];
-        with_len_u24(&mut msg, |b| {
-            with_len_u24(b, |list| {
-                for cert in self.config.identity.chain() {
-                    with_len_u24(list, |c| c.extend_from_slice(cert));
-                }
-            });
-        });
+        let msg = CertificateList::encode(
+            self.config.identity.chain(),
+            CertificateFormat::Tls12,
+            |_| Vec::new(),
+        );
         self.transcript.update(&msg);
         self.rec.emit_plain(ContentType::Handshake, &msg);
     }
@@ -847,9 +842,7 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection12<R> {
     /// stapled OCSP response `ocsp`. Called right after `send_certificate`,
     /// when the ServerHello echoed an empty `status_request`.
     fn send_certificate_status(&mut self, ocsp: &[u8]) {
-        let body = ext::certificate_status_ocsp(ocsp);
-        let mut msg = alloc::vec![hs_type::CERTIFICATE_STATUS];
-        with_len_u24(&mut msg, |b| b.extend_from_slice(&body));
+        let msg = crate::tls::codec::handshake12::encode_certificate_status(ocsp);
         self.transcript.update(&msg);
         self.rec.emit_plain(ContentType::Handshake, &msg);
     }
@@ -928,10 +921,7 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection12<R> {
         if msg_type != hs_type::CERTIFICATE_VERIFY {
             return Err(Error::UnexpectedMessage);
         }
-        let mut c = ReadCursor::new(body);
-        let scheme = SignatureScheme(c.u16()?);
-        let signature = c.vec_u16()?.to_vec();
-        c.expect_empty()?;
+        let CertificateVerify { scheme, signature } = CertificateVerify::decode(body)?;
         // RFC 5246 §7.4.8: "The hash and signature algorithms used in the
         // signature MUST be one of those present in the
         // supported_signature_algorithms field of the CertificateRequest
@@ -953,7 +943,7 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection12<R> {
             scheme,
             leaf_key,
             &message,
-            &signature,
+            signature,
             &self.config.common.signature_policy,
         )?;
         self.peer_signature_scheme = Some(scheme);
@@ -1069,7 +1059,7 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection12<R> {
         if msg_type != hs_type::FINISHED {
             return Err(Error::UnexpectedMessage);
         }
-        let body: &VerifyData = body.try_into().map_err(|_| Error::Decode)?;
+        let body = Finished::decode_tls12(body)?;
         if !self.rec.peer_keys_active() {
             return Err(Error::UnexpectedMessage);
         }
@@ -1120,7 +1110,7 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection12<R> {
             Label::SERVER_FINISHED,
             th2.as_slice(),
         );
-        let finished = build_finished(&verify_data);
+        let finished = Finished(&verify_data).encode();
         self.rec.emit_encrypted(ContentType::Handshake, &finished)?;
 
         self.rec.close_ccs_window();

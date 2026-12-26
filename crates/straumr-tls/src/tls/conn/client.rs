@@ -14,9 +14,9 @@ use crate::tls::ReferenceName;
 use crate::tls::SupportedCipherSuite;
 use crate::tls::codec::extension as ext;
 use crate::tls::codec::{
-    CertificateFormat, CertificateList, CipherSuite, ClientHello, ExtensionType, NamedGroup,
-    Random, ReadCursor, ServerHello, SignatureScheme, hs_type, read_handshake,
-    validate_new_session_ticket, with_len_u16, with_len_u24,
+    CertificateFormat, CertificateList, CertificateVerify, CipherSuite, ClientHello,
+    EncryptedExtensions, ExtensionType, Finished, NamedGroup, Random, ReadCursor, ServerHello,
+    SignatureScheme, hs_type, read_handshake, validate_new_session_ticket,
 };
 use crate::tls::crypto::{
     KeySchedule, Secret, SuiteParams, certificate_verify_content, finished_verify_data,
@@ -715,7 +715,7 @@ impl ClientConnection {
 
         match self.state {
             State::WaitServerHello(_) => self.on_server_hello(msg_type, body, msg),
-            State::WaitEncryptedExtensions => self.on_encrypted_extensions(msg_type, msg),
+            State::WaitEncryptedExtensions => self.on_encrypted_extensions(msg_type, body, msg),
             State::WaitCertificate => self.on_certificate(msg_type, body, msg),
             State::WaitCertificateVerify => self.on_certificate_verify(msg_type, body, msg),
             State::WaitFinished => self.on_finished(msg_type, body, msg),
@@ -999,21 +999,16 @@ impl ClientConnection {
         self.hs.is_some() || self.client_hs_secret.is_some() || self.signing_seed.is_some()
     }
 
-    pub(crate) fn on_encrypted_extensions(
+    fn on_encrypted_extensions(
         &mut self,
         msg_type: u8,
+        body: &[u8],
         raw: &[u8],
     ) -> Result<(), Error> {
         if msg_type != hs_type::ENCRYPTED_EXTENSIONS {
             return Err(Error::UnexpectedMessage);
         }
-        // RFC 8446 §4.3.1: the message is exactly the extensions vector;
-        // trailing bytes are a malformed message, not padding. It follows the
-        // 4-byte handshake header.
-        let mut c = ReadCursor::new(raw.get(4..).ok_or(Error::Decode)?);
-        let block = c.vec_u16()?;
-        c.expect_empty()?;
-        let extensions = crate::tls::codec::parse_extensions(block)?;
+        let EncryptedExtensions(extensions) = EncryptedExtensions::decode(body)?;
         self.check_responses(&extensions, ext::ServerMessage::EncryptedExtensions)?;
         let mut alpn = None;
         for (ty, ext_body) in &extensions {
@@ -1133,10 +1128,7 @@ impl ClientConnection {
         if msg_type != hs_type::CERTIFICATE_VERIFY {
             return Err(Error::UnexpectedMessage);
         }
-        let mut c = ReadCursor::new(body);
-        let scheme = SignatureScheme(c.u16()?);
-        let signature = c.vec_u16()?.to_vec();
-        c.expect_empty()?;
+        let CertificateVerify { scheme, signature } = CertificateVerify::decode(body)?;
 
         // RFC 8446 §4.4.3: the rsa_pkcs1_* schemes MUST NOT appear in
         // `CertificateVerify` (they are reserved for legacy chain signatures
@@ -1176,7 +1168,7 @@ impl ClientConnection {
             scheme,
             &leaf_key,
             &content,
-            &signature,
+            signature,
             &self.config.common.signature_policy,
         )?;
         self.peer_signature_scheme = Some(scheme);
@@ -1278,11 +1270,11 @@ impl ClientConnection {
         signature: &[u8],
     ) -> Result<(), Error> {
         self.core.emit_handshake(&flight.certificate);
-        let mut msg = alloc::vec![hs_type::CERTIFICATE_VERIFY];
-        with_len_u24(&mut msg, |b| {
-            b.extend_from_slice(&flight.scheme.0.to_be_bytes());
-            with_len_u16(b, |s| s.extend_from_slice(signature));
-        });
+        let msg = CertificateVerify {
+            scheme: flight.scheme,
+            signature,
+        }
+        .encode();
         self.core.emit_handshake(&msg);
         self.finish_client_flight()
     }
@@ -1297,7 +1289,7 @@ impl ClientConnection {
             .ok_or(Error::InappropriateState)?;
         let th_for_cfin = self.core.transcript.current_hash()?;
         let verify_data = finished_verify_data(suite.hash, &chts, th_for_cfin.as_slice());
-        let finished = build_finished(verify_data.as_slice());
+        let finished = Finished(verify_data.as_slice()).encode();
         self.core.emit_handshake(&finished);
 
         // The flight - CertificateVerify, Finished - must be queued before
@@ -1399,39 +1391,26 @@ fn selects_tls13(hello: &ServerHello) -> Result<bool, Error> {
 
 /// Our `Certificate`: `chain`, or the empty one that says there is none.
 fn certificate_message(chain: &[Vec<u8>]) -> Vec<u8> {
-    let mut msg = alloc::vec![hs_type::CERTIFICATE];
-    with_len_u24(&mut msg, |b| {
-        b.push(0); // certificate_request_context: empty
-        with_len_u24(b, |list| {
-            for cert in chain {
-                with_len_u24(list, |c| c.extend_from_slice(cert));
-                with_len_u16(list, |_| {});
-            }
-        });
-    });
-    msg
-}
-
-/// Builds a `Finished` handshake message from its `verify_data`.
-fn build_finished(verify_data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(4 + verify_data.len());
-    out.push(hs_type::FINISHED);
-    let len = verify_data.len();
-    out.extend_from_slice(&[
-        len.to_le_bytes()[2],
-        len.to_le_bytes()[1],
-        len.to_le_bytes()[0],
-    ]);
-    out.extend_from_slice(verify_data);
-    out
+    CertificateList::encode(chain, CertificateFormat::Tls13Client, |_| Vec::new())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tls::codec::{with_len_u16, with_len_u24};
+
     use crate::tls::ContentType;
     use crate::tls::codec::{ClientHello, ExtensionType, read_record};
     use crate::tls::conn::{host, loopback};
+
+    impl ClientConnection {
+        fn receive_ee(&mut self, raw: &[u8]) -> Result<(), Error> {
+            let mut c = ReadCursor::new(raw);
+            let (kind, body) = read_handshake(&mut c)?;
+            c.expect_empty()?;
+            self.on_encrypted_extensions(kind, body, raw)
+        }
+    }
 
     #[test]
     fn client_hello_is_well_formed() {
@@ -1584,10 +1563,7 @@ mod tests {
                 }
             });
         });
-        assert_eq!(
-            client.on_encrypted_extensions(hs_type::ENCRYPTED_EXTENSIONS, &raw),
-            Err(Error::Decode)
-        );
+        assert_eq!(client.receive_ee(&raw), Err(Error::Decode));
         assert_eq!(client.alpn_protocol(), None);
     }
 
@@ -1630,9 +1606,7 @@ mod tests {
         raw.extend_from_slice(&u16::try_from(body.len()).unwrap().to_be_bytes());
         raw.extend_from_slice(&body);
 
-        let err = client
-            .on_encrypted_extensions(hs_type::ENCRYPTED_EXTENSIONS, &raw)
-            .unwrap_err();
+        let err = client.receive_ee(&raw).unwrap_err();
         assert!(matches!(err, Error::IllegalParameter));
     }
 
@@ -1656,16 +1630,10 @@ mod tests {
             u8::try_from(body.len()).unwrap()
         ];
         raw.extend_from_slice(&body);
-        assert!(
-            client
-                .on_encrypted_extensions(hs_type::ENCRYPTED_EXTENSIONS, &raw)
-                .is_err()
-        );
+        assert!(client.receive_ee(&raw).is_err());
         // Control: the same message without the stray byte parses.
         let raw_ok = alloc::vec![hs_type::ENCRYPTED_EXTENSIONS, 0x00, 0x00, 0x02, 0x00, 0x00];
-        client
-            .on_encrypted_extensions(hs_type::ENCRYPTED_EXTENSIONS, &raw_ok)
-            .unwrap();
+        client.receive_ee(&raw_ok).unwrap();
     }
 
     /// A client whose clock has no reading and with no configured
@@ -1798,10 +1766,7 @@ mod tests {
         )
         .unwrap();
         let err = client
-            .on_encrypted_extensions(
-                hs_type::ENCRYPTED_EXTENSIONS,
-                &ee_with_n_exts(MAX_EXTENSIONS),
-            )
+            .receive_ee(&ee_with_n_exts(MAX_EXTENSIONS))
             .unwrap_err();
         assert!(
             matches!(err, Error::UnsupportedExtension),
@@ -1817,10 +1782,7 @@ mod tests {
         )
         .unwrap();
         let err = client2
-            .on_encrypted_extensions(
-                hs_type::ENCRYPTED_EXTENSIONS,
-                &ee_with_n_exts(MAX_EXTENSIONS + 1),
-            )
+            .receive_ee(&ee_with_n_exts(MAX_EXTENSIONS + 1))
             .unwrap_err();
         assert!(
             matches!(err, Error::Decode),
@@ -2219,9 +2181,7 @@ mod tests {
         ] {
             let mut client = fresh(b"unsol-ee");
             let _ = client.write_tls();
-            let err = client
-                .on_encrypted_extensions(hs_type::ENCRYPTED_EXTENSIONS, &ee(&exts))
-                .unwrap_err();
+            let err = client.receive_ee(&ee(&exts)).unwrap_err();
             assert!(
                 matches!(err, Error::UnsupportedExtension),
                 "{exts:?} must be unsupported_extension, got {err:?}"
@@ -2258,7 +2218,7 @@ mod tests {
         ] {
             let mut client = fresh(b"misplaced-ee");
             assert_eq!(
-                client.on_encrypted_extensions(hs_type::ENCRYPTED_EXTENSIONS, &ee(&[(ty.0, body)])),
+                client.receive_ee(&ee(&[(ty.0, body)])),
                 Err(expected),
                 "{ty:?}"
             );
@@ -2267,13 +2227,10 @@ mod tests {
         let mut client = fresh(b"unsol-ee-ok");
         let _ = client.write_tls();
         client
-            .on_encrypted_extensions(
-                hs_type::ENCRYPTED_EXTENSIONS,
-                &ee(&[(
-                    ExtensionType::SUPPORTED_GROUPS.0,
-                    ext::supported_groups_list(&[NamedGroup::X25519]).1,
-                )]),
-            )
+            .receive_ee(&ee(&[(
+                ExtensionType::SUPPORTED_GROUPS.0,
+                ext::supported_groups_list(&[NamedGroup::X25519]).1,
+            )]))
             .unwrap();
     }
 
@@ -2298,7 +2255,7 @@ mod tests {
             )
             .unwrap();
             let _ = client.write_tls();
-            let res = client.on_encrypted_extensions(hs_type::ENCRYPTED_EXTENSIONS, &raw);
+            let res = client.receive_ee(&raw);
             if expect_ok {
                 res.unwrap();
             } else {

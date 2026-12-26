@@ -20,12 +20,11 @@ pub(crate) const RSA_SIGN: u8 = 1;
 /// `ClientCertificateType` for a certified ECDSA key (RFC 8422 §5.5).
 pub(crate) const ECDSA_SIGN: u8 = 64;
 
-/// The whole `Finished` message, header included (RFC 5246 §7.4.9).
-pub(crate) fn build_finished(verify_data: &crate::tls::crypto::prf::VerifyData) -> Vec<u8> {
-    let mut out = Vec::with_capacity(4 + verify_data.len());
-    out.push(hs_type::FINISHED);
-    with_len_u24(&mut out, |body| body.extend_from_slice(verify_data));
-    out
+pub(crate) fn encode_certificate_status(ocsp: &[u8]) -> Vec<u8> {
+    let body = super::extension::certificate_status_ocsp(ocsp);
+    super::handshake::encode_handshake(hs_type::CERTIFICATE_STATUS, body.len(), |b| {
+        b.extend_from_slice(&body);
+    })
 }
 
 /// `ServerKeyExchange` for ECDHE cipher suites (RFC 5246 §7.4.3, RFC 4492 §5.4).
@@ -298,7 +297,7 @@ mod tests {
     fn finished_encodes_the_verify_data_length() {
         let mut expected = alloc::vec![20, 0, 0, 12];
         expected.extend_from_slice(&[0xab; 12]);
-        assert_eq!(build_finished(&[0xab; 12]), expected);
+        assert_eq!(crate::tls::codec::Finished(&[0xab; 12]).encode(), expected);
     }
 
     #[test]

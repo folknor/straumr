@@ -1,7 +1,7 @@
 //! Shared record buffers, receive budgets and handshake framing.
 use crate::tls::{
     Error,
-    codec::{handshake_len, hs_type},
+    codec::{HANDSHAKE_HEADER_LEN, handshake_len, hs_type},
     limits::{
         MAX_EMPTY_RECORDS, MAX_HANDSHAKE_REASSEMBLY, MAX_PENDING_OUTPUT, MAX_PENDING_PLAINTEXT,
         MAX_QUIET_MESSAGES,
@@ -210,7 +210,7 @@ impl HandshakeReassembly {
     pub(super) fn push_client_hello<'a>(&mut self, mut bytes: &'a [u8]) -> Result<&'a [u8], Error> {
         loop {
             let end = match handshake_len(&self.bytes)? {
-                None => 4,
+                None => HANDSHAKE_HEADER_LEN,
                 Some(_) if self.bytes[0] != hs_type::CLIENT_HELLO => {
                     return Err(Error::UnexpectedMessage);
                 }

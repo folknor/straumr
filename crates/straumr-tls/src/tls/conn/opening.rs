@@ -2,7 +2,8 @@
 //! far as the end of the first ClientHello.
 use super::records::{HandshakeReassembly, ReceiveBudget, RecordBuffers};
 use crate::tls::codec::{
-    ClientHello, InboundAlertPolicy, MAX_PLAINTEXT_FRAGMENT, read_record_with_max,
+    ClientHello, InboundAlertPolicy, MAX_PLAINTEXT_FRAGMENT, ReadCursor, read_handshake,
+    read_record_with_max,
 };
 use crate::tls::{Alert, ContentType, Error};
 use alloc::vec::Vec;
@@ -42,7 +43,8 @@ impl Opening {
     pub(crate) fn read(&mut self, wire: &[u8]) -> Result<Option<ClientHello>, Error> {
         loop {
             if let Some(message) = self.hello.first() {
-                return ClientHello::decode(&message[4..]).map(Some);
+                let (_, body) = read_handshake(&mut ReadCursor::new(message))?;
+                return ClientHello::decode(body).map(Some);
             }
             // Nothing is encrypted yet, so no record has room for a tag.
             let rest = wire.get(self.at..).ok_or(Error::InappropriateState)?;

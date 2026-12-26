@@ -16,9 +16,10 @@ pub(crate) use crate::tls::limits::{MAX_FRAGMENT, MAX_PLAINTEXT_FRAGMENT, RECORD
 #[cfg(test)]
 pub(crate) use handshake::NewSessionTicket;
 pub(crate) use handshake::{
-    ClientHello, DOWNGRADE_SENTINEL_TLS11_OR_BELOW, DOWNGRADE_SENTINEL_TLS12, HRR_RANDOM,
-    KeyUpdate, RawExtension, ServerHello, handshake_len, hs_type, parse_extensions, read_handshake,
-    validate_new_session_ticket,
+    CertificateVerify, ClientHello, DOWNGRADE_SENTINEL_TLS11_OR_BELOW, DOWNGRADE_SENTINEL_TLS12,
+    EncryptedExtensions, Finished, HANDSHAKE_HEADER_LEN, HRR_RANDOM, KeyUpdate, RawExtension,
+    ServerHello, encode_certificate_request, handshake_len, hs_type, parse_extensions,
+    read_handshake, validate_new_session_ticket,
 };
 #[cfg(test)]
 pub(crate) use handshake12::{CertificateRequest12, ServerKeyExchange, signed_message};
