@@ -129,10 +129,11 @@ already runs in the gate.
 | Change | Command and prerequisites |
 |---|---|
 | Platform code, features or toolchain | `brokkr clippy --sweep NAME` for each affected target. Use `windows`, `windows-all`, `macos`, `macos-all`, `aarch64` and `riscv64`. Run all six for toolchain changes. |
-| Parsers and protocol engines | In each affected directory (`devtools/fuzz`, `devtools/fuzz-ws`) run `python3 run_all.py 10`. Save failing seeds and corpora. |
+| Parsers and protocol engines | In each affected directory (`devtools/fuzz`, `devtools/fuzz-ws`) run `python3 run_all.py 10`. It skips the targets that have passed since their code last changed, and adds a line for each run to [the log](fuzzes.md): commit those. Save failing seeds and corpora. |
 | WebSocket framing or drivers | `brokkr build autobahn --features straumr-ws/tokio`, then `brokkr run autobahn-suite CASES BINARY` with upstream cases and the printed binary. Run `brokkr test -p straumr-ws test_soak_memory_bounded_no_growth` for allocation changes. |
 | Certificate validation or suffix data | `STRAUMR_LIMBO_JSON=/path/to/limbo.json brokkr test -p straumr-tls compare_limbo` for validation. For suffix updates use `python3 crates/straumr-tls/src/tls/pki/public_suffix_list.py --check public_suffix_list.dat` with the recorded input. |
-| ML-DSA arithmetic, decoding or signing | `brokkr test -p straumr-crypto FILTER` with `all_coefficients` and `decoder_mutations`. With Valgrind installed run `brokkr test --release -p straumr-crypto signing_trace` for signing changes. |
+| ML-DSA arithmetic, decoding or signing | `brokkr test -p straumr-crypto FILTER` with `all_coefficients` and `decoder_mutations`. |
+| Arithmetic, ciphers, digests or comparisons in `straumr-crypto`, how they pick a kernel, or the compiler | With Valgrind installed on Linux x86-64 run `brokkr test --release --sweep all -p straumr-crypto memcheck`. It looks for branches and addresses that depend on a secret, with each choice of kernels that the CPU allows, by default up to `haswell`. |
 | X25519 arithmetic | `brokkr test -p straumr-crypto rfc7748_iterated_million`. |
 | Server concurrency or streaming | `brokkr test -p straumr-server FILTER` with `scale_idle_tokio`, `scale_idle_blocking` and `scale_stream` on a host with spare descriptors and loopback capacity. |
 | Desktop proxy discovery | `brokkr test -p straumr-proxy this_machine_can_be_read` in a desktop session. |

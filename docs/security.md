@@ -110,11 +110,18 @@ limits.
   `cache-control: no-transform`.
   `Acceptor::private` applies the private TLS 1.3 profile. Unix socket binding
   refuses non-socket paths, including symlinks.
-- **WebSocket (`straumr-ws`):** `AcceptPolicy` rejects cross-origin requests by
-  default when an `Origin` header is present (browser-facing servers should set
-  both `with_endpoint` and `with_hosts`). `Limits` default to 16 MiB per message
+- **WebSocket (`straumr-ws`):** By default, `AcceptPolicy` accepts a missing
+  `Origin`. When present, its host and port must match `Host`. The default
+  `Endpoint::BehindProxy` uses the origin scheme's default port when `Host`
+  omits the port and skips the scheme check. For example, a page at
+  `http://a.example` can open `wss://a.example` with `Host: a.example`.
+  Browser-facing servers should restrict hosts with `with_hosts` and set
+  `with_endpoint(Endpoint::Known(Transport::Tls))` for public `wss` or
+  `Endpoint::Known(Transport::Plain)` for public `ws` to check the scheme.
+  `Limits` default to 16 MiB per message
   and a 32 MiB output buffer. A frame may be as large as a message unless
-  `try_with_max_frame` says otherwise. An incomplete message times out after 60 s
+  `try_with_max_frame` says otherwise. A server that reads the opening request itself
+  takes 16 KiB of it, and a client 64 KiB of response heads. An incomplete message times out after 60 s
   (`Keepalive::DEFAULT_MESSAGE_TIMEOUT`), and the wait for the peer's Close after
   5 s (`Keepalive::DEFAULT_CLOSE_TIMEOUT`). `wss://` fails closed before dialing if no trust roots are
   configured.
@@ -225,15 +232,23 @@ defaults for the others.
 - **Rapid resets** (`reset_budget`): a peer can cause work cheaply by starting
   requests and resetting them at once. By default 200 resets in a row are
   allowed, and every completed response allows four more, but never more than
-  200 are left over. One reset more ends the connection. The server counts
+  200 are left over. With one reset more the connection takes no more requests.
+  Those that are open are finished, and then it closes. The server counts
   requests that the client resets before their response is complete, and those
   that it refuses or resets itself for a fault of the client, such as a request
   that is malformed, whose head is too large, or more than may be open at once.
   Each counts once, and the `414` or `431` to a head that is too large allows no
   more resets. The client
-  counts responses that it gives up for a fault of the server. This is a policy:
-  a client that keeps cancelling whole pages of requests before any response is
-  complete can lose the connection as well.
+  counts responses that it gives up for a fault of the server, and sends further
+  requests on another connection. This is a policy, and no time gives the credit
+  back: a client that does nothing wrong gets there as well if it cancels many
+  requests before any response is complete, be it whole pages at once or one long
+  poll after another. That does not interrupt the requests that the server has
+  taken. Its `GOAWAY` has `NO_ERROR` and names the last of them, so those that were on
+  their way can be sent again on a new connection, unless the client no longer has
+  the body. The server tells its listener once, with `Http2Error::ResetsSpent`,
+  or only of the error if the same frame breaks the connection as well.
+  If you count what an address does, count these too, though one alone proves nothing.
 - **Control frames** (`control_budget`), such as `PING` and `SETTINGS`, cost work
   but bring no request or body. By default 1000 in a row are allowed. Every
   request that the server accepts or the client sends allows ten more, and so
@@ -291,17 +306,23 @@ has no room for, see [Timeouts and errors](timeouts-and-errors.md#requests-witho
   `httparse`), `straumr-http`, `straumr-ws`, `straumr-proxy`, and
   `straumr-sftp`.
 - **Fuzzing:** pure-Rust coverage-guided fuzzers live in `devtools/fuzz` (DER,
-  X.509, CRL, OCSP, keys, PEM, TLS ClientHello, ML-DSA, P-384+ML-KEM-1024
+  X.509, CSRs, CRLs, OCSP, SCT lists, public and private keys, encrypted keys,
+  PEM, TLS ClientHello, ML-DSA, P-384+ML-KEM-1024
   shares, HTTP/1.1, HPACK, HTTP/2, proxy replies/URLs/bypass, and the gzip
   encoder of replies, whose output `zlib-rs` has to decode) and
   `devtools/fuzz-ws` (WebSocket framing, handshakes, drivers, and differential
-  fuzzing against `tungstenite`). They are run manually on demand. The tests
-  replay the seed of each target and the inputs saved under `regressions/`.
+  fuzzing against `tungstenite`). They are run by hand before a release, for what
+  has changed, and on demand. [The log](../reference/fuzzes.md) has the runs and
+  their results. The tests replay the inputs saved under `regressions/` and the seeds of each target,
+  which have to get as far into it as they state. They also hold a list of the
+  public readers of DER, PEM and SCTs in `straumr-crypto` and `straumr-tls`
+  against the source: a new one needs a target with a seed that it reads.
 - **CPU dispatch and constant-time checks:** `straumr-crypto` tests each primitive
   across all CPU capability levels the host can emulate, checks that release
-  builds stay within the baseline x86-64 target, and includes an ignored
-  Valgrind Memcheck test for ML-DSA signing on Linux x86-64. See
-  [CPU.md](../crates/straumr-crypto/CPU.md).
+  builds stay within the baseline x86-64 target, and includes ignored tests
+  that look with Valgrind Memcheck for branches and addresses that depend on a
+  secret, in the unit-test build on Linux x86-64. What they cover, and what a
+  pass does not show, is in [CPU.md](../crates/straumr-crypto/CPU.md).
 - **Static checks:** strict workspace lints (including integer-cast lints in
   protocol parsers) and offline dependency/license checks (see
   [lints.md](lints.md)).
@@ -309,10 +330,12 @@ has no room for, see [Timeouts and errors](timeouts-and-errors.md#requests-witho
 ### What does not exist today
 
 - **No outside audit** or independent cryptographic review.
-- **No formal verification** or compiler-level constant-time proofs, and no
-  comprehensive timing or taint study across all primitives (`CPU.md` says which
-  claims are made of the source, and that compilers can change the timing).
-- **No continuous fuzzing** (such as OSS-Fuzz); fuzzers run manually.
+- **No formal verification** or compiler-level constant-time proofs, no
+  measurement of timing, and no check for secret-dependent work in the build that
+  an application links, in the AVX-512 and Arm kernels, or in `straumr-tls`
+  (`CPU.md` says which claims are made of the source, and that compilers can
+  change the timing).
+- **No continuous fuzzing** (such as OSS-Fuzz); fuzzers are run by hand.
 - **No CI coverage for other targets** beyond Linux x86-64, Windows x86-64, and
   macOS AArch64, and no live PAC/WPAD or SSPI proxy fixtures in CI on Windows
   and macOS.
@@ -344,7 +367,7 @@ Every published crate sets either `#![forbid(unsafe_code)]` or
   `src/cipher/`), volatile memory wiping (`src/zeroize.rs`,
   `src/bignum/uint.rs`), inline-assembly constant-time barrier
   (`src/ct/barrier.rs`), and test-only Valgrind Memcheck requests
-  (`src/mldsa/memcheck.rs`). See [CPU.md](../crates/straumr-crypto/CPU.md).
+  (`src/memcheck.rs`). See [CPU.md](../crates/straumr-crypto/CPU.md).
 - **`straumr-tls` (`#![deny(unsafe_code)]`):** Windows CryptoAPI and
   macOS Security.framework bindings (`src/system/`).
 - **`straumr-proxy` (`#![deny(unsafe_code)]`):** Windows WinHTTP

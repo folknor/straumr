@@ -127,6 +127,11 @@ line, what was changed. Upstream license texts go in the crate's `LICENSES/`.
   leave the command in your report. The time limit is for those runs only:
   `brokkr check` and `brokkr test` take the time they take, and the full gate is
   still yours to run.
+- Agents do not start timed fuzz runs on their own. Those are done before a release,
+  as `reference/releasing.md` asks, or when the user asks for one. If you change a
+  parser or a fuzz target, rely on the gate, which replays the seeds and the saved
+  inputs, and leave the `run_all.py` command in your report. Many short runs in a
+  row count as one long one. `reference/fuzzes.md` is the log of all runs.
 - Commit only your own paths, named explicitly. Include `Cargo.lock` when it
   changed. End commit messages with `Coded by an LLM.`
 - Never publish to crates.io, push, or create remotes.
