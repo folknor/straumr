@@ -1099,17 +1099,18 @@ fn test_invalid_requests_dial_nothing() {
 #[test]
 fn nonce_and_mask_failures_precede_connect() {
     use straumr_ws::WsError;
+    use straumr_ws::straumr_crypto::rng::{RngError, entropy_source};
     let wrong = Wrong::default();
     let asked = Arc::clone(&wrong.0);
     let dialer = Dialer::new().with_connector(Arc::new(wrong));
     for fail_at in [16, 1024] {
-        let dialer = dialer.clone().with_entropy(move |bytes| {
+        let dialer = dialer.clone().with_entropy(entropy_source(move |bytes| {
             if bytes.len() == fail_at {
-                return Err(straumr_ws::EntropyError::Unavailable);
+                return Err(RngError::Unavailable);
             }
             bytes.fill(1);
             Ok(())
-        });
+        }));
         fails(
             "ws://a.example/",
             &ClientHandshake::template(),
@@ -1119,7 +1120,7 @@ fn nonce_and_mask_failures_precede_connect() {
                     matches!(
                         e,
                         DialError::ConnectionSetup(WsError::RandomUnavailable(
-                            straumr_ws::EntropyError::Unavailable
+                            RngError::Unavailable
                         ))
                     ),
                     "{e:?}"

@@ -3,44 +3,9 @@
 
 use std::{fmt, io, sync::Arc};
 
+use straumr_crypto::rng::RngError;
+
 use crate::{close::CloseCode, message::MessageKind};
-
-/// Failure to fill a nonce or masking batch. A custom source can return
-/// [`Self::Unavailable`] or preserve a provider failure with [`Self::Provider`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EntropyError {
-    /// The source supplied no further information.
-    Unavailable,
-    /// The random provider reported an error.
-    Provider(getrandom::Error),
-}
-
-impl core::hash::Hash for EntropyError {
-    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
-        core::hash::Hash::hash(&core::mem::discriminant(self), state);
-        if let Self::Provider(error) = self {
-            core::hash::Hash::hash(&error.raw_os_error(), state);
-        }
-    }
-}
-
-impl fmt::Display for EntropyError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Unavailable => f.write_str("entropy source unavailable"),
-            Self::Provider(_) => f.write_str("random provider failed"),
-        }
-    }
-}
-
-impl core::error::Error for EntropyError {
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        match self {
-            Self::Provider(error) => Some(error),
-            Self::Unavailable => None,
-        }
-    }
-}
 
 /// Why a WebSocket operation was refused without changing the connection.
 #[non_exhaustive]
@@ -172,11 +137,11 @@ pub enum WsError {
     Refused(CallRefusal),
     /// The random source failed during opening, setup or a send. The
     /// operation queued nothing.
-    RandomUnavailable(EntropyError),
+    RandomUnavailable(RngError),
     /// A mandatory reply could not be masked. The connection failed
     /// without a Close frame (abnormal closure, 1006). Flush what was
     /// queued before, then close the transport.
-    ReplyMaskUnavailable(EntropyError),
+    ReplyMaskUnavailable(RngError),
     /// Refused: the send would take the pending output over
     /// [`Limits::max_output`](crate::Limits::max_output). Nothing was
     /// queued. Write the output and retry once

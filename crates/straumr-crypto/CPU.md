@@ -67,7 +67,6 @@ compiler's check, and on building for the baseline.
 | bignum/ifma, ec/curve25519/ifma | IFMA requires Foundation. Curve25519 also needs VL. Montgomery batches check matching digit widths. Vector transfers copy fixed arrays of eight or four u64 lanes respectively. |
 | ct/barrier | x86-64 and AArch64 use empty assembly to constrain register optimization. Other targets and constant functions in `bignum::montgomery` use `core::hint::black_box` as a best-effort barrier. |
 | zeroize | Exclusive slices provide the extent. Volatile byte stores reach word alignment, whole words stay within the slice, then a byte tail. Spare storage uses MaybeUninit. String erasure leaves valid UTF-8. |
-| rng/{mod,linux_getrandom,wasm} | Writable slices supply the pointer and byte count to the platform RNG or host import. Linux handles short reads and EINTR and rejects zero or oversized progress. The syscall assembly declares register inputs, outputs and clobbers. |
 
 ## Secret-dependent work
 

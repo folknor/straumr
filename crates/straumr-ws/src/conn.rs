@@ -8,6 +8,8 @@ mod send;
 mod timers;
 
 use crate::frame::ControlPayload;
+use std::sync::Arc;
+use straumr_crypto::rng::{EntropySource, OsRng};
 use straumr_http_core::Hidden;
 
 use crate::{CloseFrame, Limits, Message, Stats, WsError, keys::MaskGen};
@@ -263,11 +265,13 @@ impl Connection {
     }
 
     /// A client connection whose masking batches come from the caller's
-    /// cryptographically secure source, including refills after idle release.
-    pub fn try_client_with_entropy(
-        fill: impl Fn(&mut [u8]) -> Result<(), crate::EntropyError> + Send + Sync + 'static,
-    ) -> Result<Self, WsError> {
-        let masks = MaskGen::from_source(Some(std::sync::Arc::new(fill)))?;
+    /// source, including refills after idle release.
+    ///
+    /// # Errors
+    ///
+    /// [`WsError::RandomUnavailable`] when it cannot supply the first batch.
+    pub fn try_client_with_entropy(source: Arc<dyn EntropySource>) -> Result<Self, WsError> {
+        let masks = MaskGen::from_source(source)?;
         Ok(Self::with_endpoint(Endpoint::Client(masks)))
     }
 
@@ -287,8 +291,7 @@ impl Connection {
     /// # Ok::<(), straumr_ws::WsError>(())
     /// ```
     pub fn try_client() -> Result<Self, WsError> {
-        let masks = MaskGen::from_source(None)?;
-        Ok(Self::with_endpoint(Endpoint::Client(masks)))
+        Self::try_client_with_entropy(Arc::new(OsRng))
     }
 
     /// Replaces the limits.

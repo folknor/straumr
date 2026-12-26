@@ -5,6 +5,7 @@ use crate::{
 };
 use core::time::Duration;
 use std::vec;
+use straumr_crypto::rng::{RngError, entropy_source};
 
 use super::*;
 
@@ -407,15 +408,13 @@ fn protocol_contract_eof_cannot_be_undone() {
 /// A client whose source of masking keys fails after the first batch.
 fn client_with_one_batch() -> Connection {
     let first = std::sync::atomic::AtomicBool::new(true);
-    Connection::try_client_with_entropy(move |buf| {
+    Connection::try_client_with_entropy(entropy_source(move |buf| {
         if !first.swap(false, std::sync::atomic::Ordering::Relaxed) {
-            return Err(crate::EntropyError::Provider(getrandom::Error::new_custom(
-                9,
-            )));
+            return Err(RngError::Os(9));
         }
         buf.fill(1);
         Ok(())
-    })
+    }))
     .unwrap()
 }
 
@@ -497,12 +496,7 @@ fn protocol_contract_automatic_mask_failure_is_terminal() {
         conn.release_memory();
         conn.feed_all(&[opcode, 0]);
         let error = conn.poll().unwrap_err();
-        assert_eq!(
-            error,
-            WsError::ReplyMaskUnavailable(crate::EntropyError::Provider(
-                getrandom::Error::new_custom(9)
-            ))
-        );
+        assert_eq!(error, WsError::ReplyMaskUnavailable(RngError::Os(9)));
         assert_eq!(error.close_code(), Some(CloseCode::ABNORMAL));
         assert!(conn.output().is_empty());
         assert!(conn.should_close_transport());

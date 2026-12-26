@@ -30,6 +30,7 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
+use straumr_crypto::rng::entropy_source;
 use straumr_ws::blocking::TimedSocket;
 use straumr_ws::{AcceptPolicy, ClientHandshake, OriginPolicy, accept_key, blocking, tokio as ws};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -180,10 +181,10 @@ impl Plan {
     fn client(offers: &[&str], nonce: Nonce) -> Result<ClientHandshake, Failure> {
         let handshake = match nonce {
             Nonce::System => ClientHandshake::try_new(),
-            Nonce::Fixed => ClientHandshake::try_with_entropy(&|bytes| {
+            Nonce::Fixed => ClientHandshake::try_with_entropy(&*entropy_source(|bytes| {
                 bytes.fill(7);
                 Ok(())
-            }),
+            })),
         };
         handshake
             .map_err(|e| e.to_string())?

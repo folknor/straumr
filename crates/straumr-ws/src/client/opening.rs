@@ -2,6 +2,8 @@ use crate::{
     ClientHandshake, Connection, Error, HeadReadError, HeadReader, OpeningResponse,
     ResponseRejected, WsError, head,
 };
+use std::sync::Arc;
+use straumr_crypto::rng::EntropySource;
 use straumr_http_core::{Method, Parsed};
 
 impl HeadReader<ResponseRejected> {
@@ -140,11 +142,11 @@ impl ClientOpening {
         template: &ClientHandshake,
         authority: &str,
         target: &str,
-        fill: impl Fn(&mut [u8]) -> Result<(), crate::EntropyError> + Send + Sync + 'static,
+        source: Arc<dyn EntropySource>,
     ) -> Result<Self, Error> {
-        let handshake = template.renewed(Some(&fill))?;
+        let handshake = template.renewed(&*source)?;
         Self::prepare(handshake, authority, target, |h| {
-            h.connection_with_entropy(fill)
+            h.connection_with_entropy(source)
         })
     }
 

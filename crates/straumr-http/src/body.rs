@@ -6,6 +6,7 @@ use std::{
     sync::Arc,
     task::{Context, Poll},
 };
+use straumr_crypto::rng::{EntropySource, OsRng};
 
 pub(crate) type Reader = Box<dyn AsyncRead + Unpin + Send>;
 
@@ -184,13 +185,13 @@ impl AsyncRead for Checked {
 /// that was never sent, as those of [`Request`].
 #[must_use]
 pub struct Multipart {
-    boundary_salt: Option<[u8; 16]>,
+    entropy: Arc<dyn EntropySource>,
     parts: Result<Vec<(String, Body)>>,
 }
 impl Default for Multipart {
     fn default() -> Self {
         Self {
-            boundary_salt: None,
+            entropy: Arc::new(OsRng),
             parts: Ok(Vec::new()),
         }
     }
@@ -199,10 +200,14 @@ impl Multipart {
     pub fn new() -> Self {
         Self::default()
     }
-    /// Uses a caller-supplied salt for the multipart boundary. Choose a
-    /// fresh, unpredictable salt in production.
-    pub fn with_boundary_salt(mut self, salt: [u8; 16]) -> Self {
-        self.boundary_salt = Some(salt);
+    /// Draws the boundary between the parts from `source` instead of the system's
+    /// [`OsRng`], once, in [`Request::multipart`]. Whoever can predict it can end a part
+    /// from inside its content.
+    // A setting of the client would come too late. The boundary is in the content type,
+    // and a request is complete before a client sees it, so that an application can look
+    // at its fields or sign them.
+    pub fn with_entropy(mut self, source: Arc<dyn EntropySource>) -> Self {
+        self.entropy = source;
         self
     }
     pub fn text(self, name: &str, value: impl Into<Vec<u8>>) -> Self {
@@ -236,20 +241,13 @@ impl Multipart {
     }
     pub(crate) fn finish(self) -> Result<(Body, String)> {
         let given = self.parts?;
-        let salt = match self.boundary_salt {
-            Some(salt) => salt,
-            None => {
-                let mut salt = [0; 16];
-                getrandom::fill(&mut salt)
-                    .inspect_err(|_| {
-                        straumr_diagnostics::report!(
-                            straumr_diagnostics::Event::EntropyUnavailable
-                        );
-                    })
-                    .map_err(Unbuilt::Random)?;
-                salt
-            }
-        };
+        let mut salt = [0; 16];
+        self.entropy
+            .try_fill(&mut salt)
+            .inspect_err(|_| {
+                straumr_diagnostics::report!(straumr_diagnostics::Event::EntropyUnavailable);
+            })
+            .map_err(Unbuilt::Random)?;
         let boundary = format!("straumr-{:032x}", u128::from_le_bytes(salt));
         let mut len = Some(0u64);
         let mut parts = std::collections::VecDeque::new();

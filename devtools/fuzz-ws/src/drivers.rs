@@ -308,10 +308,10 @@ impl futures_lite::AsyncWrite for Peer {
 
 fn local(host: &str, stream: Option<Stream>) -> straumr_ws::Dialer {
     straumr_ws::Dialer::new()
-        .with_entropy(|bytes| {
+        .with_entropy(straumr_ws::straumr_crypto::rng::entropy_source(|bytes| {
             bytes.fill(0);
             Ok(())
-        })
+        }))
         .with_connector(std::sync::Arc::new(Local {
             host: host.to_owned(),
             stream,

@@ -13,6 +13,7 @@ use std::{
 };
 
 use futures_lite::{AsyncRead, AsyncWrite, future};
+use straumr_crypto::rng::{EntropySource, OsRng};
 use straumr_http::{
     ConnectStage, Connector, DialOptions, Direct, Driver, Duplex, Error as HttpError, ErrorKind,
     InvalidRequest, LocalKind, Protocol, Resolver, Target, TlsPeer, TlsPolicy, TransportRoute,
@@ -22,10 +23,9 @@ use straumr_http::{
 use straumr_time::{Clock, Cutoff, poll_stream};
 
 use crate::{
-    ClientHandshake, ClientOpening, EntropyError, Error, Refusal,
+    ClientHandshake, ClientOpening, Error, Refusal,
     conn::Connection,
     error::{ConfigError, ResponseRejected, UrlError},
-    keys::Entropy,
     opening::{self, OpeningIo},
     url::WsUrl,
 };
@@ -59,7 +59,7 @@ use crate::{
 pub struct Dialer {
     connector: Arc<dyn Connector>,
     clock: Option<Arc<dyn Clock>>,
-    entropy: Option<Arc<Entropy>>,
+    entropy: Arc<dyn EntropySource>,
     timeout: Duration,
     options: DialOptions,
     address: Option<SocketAddr>,
@@ -95,7 +95,7 @@ impl Dialer {
         Self {
             connector: Arc::new(Direct::default()),
             clock: None,
-            entropy: None,
+            entropy: Arc::new(OsRng),
             timeout: Self::DEFAULT_TIMEOUT,
             options: DialOptions::default(),
             address: None,
@@ -122,13 +122,12 @@ impl Dialer {
         self
     }
 
-    /// Supplies cryptographically secure bytes for the opening nonce and
-    /// the connection's masking keys.
-    pub fn with_entropy(
-        mut self,
-        fill: impl Fn(&mut [u8]) -> Result<(), EntropyError> + Send + Sync + 'static,
-    ) -> Self {
-        self.entropy = Some(Arc::new(fill));
+    /// Draws the opening nonce and the connection's masking keys from `source` instead of
+    /// the system's [`OsRng`]. TLS has a source of its own:
+    /// [`TlsPolicy::with_entropy`](crate::TlsPolicy::with_entropy).
+    #[must_use]
+    pub fn with_entropy(mut self, source: Arc<dyn EntropySource>) -> Self {
+        self.entropy = source;
         self
     }
 
@@ -316,17 +315,9 @@ impl Dialer {
         let deadline = Cutoff::after(clock, self.timeout);
         // All that can be wrong with the request, before anything is dialled.
         let url = WsUrl::parse(url).map_err(DialError::Url)?;
-        let client = if let Some(fill) = self.entropy.clone() {
-            ClientOpening::with_entropy(handshake, url.authority(), url.target(), move |dest| {
-                fill(dest)
-            })
-        } else {
-            let fresh = handshake
-                .renewed(None)
-                .map_err(DialError::ConnectionSetup)?;
-            ClientOpening::new(fresh, url.authority(), url.target())
-        }
-        .map_err(opening_error)?;
+        let source = Arc::clone(&self.entropy);
+        let client = ClientOpening::with_entropy(handshake, url.authority(), url.target(), source)
+            .map_err(opening_error)?;
         let target = Target {
             origin: straumr_http::OriginHost::from_url(
                 url.connector_url().map_err(DialError::Url)?,
@@ -1526,12 +1517,13 @@ mod tests {
         let expected = [16, 1024, 16, 1024];
         let draws = Arc::new(AtomicUsize::new(0));
         let observed = Arc::clone(&draws);
-        let dialer = Dialer::new().with_entropy(move |bytes| {
-            let index = observed.fetch_add(1, Ordering::Relaxed);
-            assert_eq!(bytes.len(), expected[index]);
-            bytes.fill(u8::try_from(index).unwrap());
-            Ok(())
-        });
+        let dialer =
+            Dialer::new().with_entropy(straumr_crypto::rng::entropy_source(move |bytes| {
+                let index = observed.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(bytes.len(), expected[index]);
+                bytes.fill(u8::try_from(index).unwrap());
+                Ok(())
+            }));
         let template = ClientHandshake::template();
         let prepare = || dialer.prepare("ws://example.test/", &template, Driver::Blocking);
         let first = prepare().unwrap();

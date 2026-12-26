@@ -436,17 +436,19 @@ fn control_payload_checks_the_wire_limit_before_queueing() {
 #[test]
 fn failed_mask_refill_rolls_back_fragments_and_keeps_pong_replaceable() {
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use straumr_ws::straumr_crypto::rng::{RngError, entropy_source};
 
     let draws = AtomicUsize::new(0);
-    let mut client = Connection::try_client_with_entropy(move |bytes| {
+    let source = entropy_source(move |bytes| {
         if draws.fetch_add(1, Ordering::Relaxed) == 1 {
-            return Err(straumr_ws::EntropyError::Unavailable);
+            return Err(RngError::Unavailable);
         }
         bytes.fill(7);
         Ok(())
-    })
-    .unwrap()
-    .with_limits(Limits::new().try_with_send_frame(125).unwrap());
+    });
+    let mut client = Connection::try_client_with_entropy(source)
+        .unwrap()
+        .with_limits(Limits::new().try_with_send_frame(125).unwrap());
 
     client.feed_all(&common::server_frame(0x9, true, b"first"));
     assert!(matches!(client.poll(), Ok(Event::Ping(b"first"))));
@@ -455,9 +457,7 @@ fn failed_mask_refill_rolls_back_fragments_and_keeps_pong_replaceable() {
     // batch while writing, after 255 fragments are already in the queue.
     assert_eq!(
         client.send_binary(&[0; 256 * 125]),
-        Err(WsError::RandomUnavailable(
-            straumr_ws::EntropyError::Unavailable
-        ))
+        Err(WsError::RandomUnavailable(RngError::Unavailable))
     );
     assert_eq!(client.output(), before);
     assert_eq!(client.stats().messages_out, 0);

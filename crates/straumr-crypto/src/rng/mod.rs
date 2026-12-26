@@ -2,63 +2,29 @@
 //!
 //! [`RngCore`] is the byte-source interface; [`CryptoRng`] marks generators
 //! that are cryptographically secure. [`HmacDrbg`] is a deterministic
-//! SP 800-90A generator built on our HMAC, and [`OsRng`] draws
-//! directly from the operating system's entropy pool. The OS-side source
-//! varies by target:
-//!
-//! * **Apple** (macOS, iOS, tvOS, watchOS, visionOS): `getentropy(3)`
-//!   from `libSystem`.
-//! * **Windows**: `ProcessPrng` from `bcryptprimitives.dll`.
-//! * **Linux** uses `getrandom(2)` on supported architectures. An
-//!   unsupported architecture or an `ENOSYS` result falls back to the
-//!   process-wide `/dev/urandom` file descriptor. Other syscall errors are
-//!   returned by [`RngCore::try_fill_bytes`].
-//! * **Other Unix** (FreeBSD, OpenBSD, NetBSD, etc.): `/dev/urandom`.
-//!
-//! On Linux, Android and NetBSD `/dev/urandom` answers even before the kernel
-//! has seeded its generator. There the first use reads a byte from
-//! `/dev/random`, which waits for the seed, and fails if it cannot.
+//! SP 800-90A generator built on our HMAC, and [`OsRng`] draws directly from
+//! the operating system. [`EntropySource`] is either of these to share, or a
+//! source that the application brings.
 
 mod hmac_drbg;
-#[cfg(target_os = "linux")]
-mod linux_getrandom;
 // NIST PQCgenKAT AES-256 CTR_DRBG, for reproducing official PQC `.rsp` KATs.
 #[cfg(test)]
 pub(crate) mod nist_kat;
 
-// On wasm32-unknown-unknown, the embedder supplies the entropy import.
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-mod wasm;
-// Chunked, sentinel-checked filling for the browser/generic-host import
-// backend. Pure logic, so it is also compiled natively under `test` to keep
-// its fail-closed checks unit-tested with mock hosts.
-#[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
-mod host_fill;
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-pub use wasm::OsRng;
+use std::sync::Arc;
 
 pub use hmac_drbg::HmacDrbg;
 pub(crate) use hmac_drbg::rfc6979;
 
 /// The requested random output could not be produced.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum RngError {
-    /// A system call or device operation returned an OS error.
+    /// The operating system refused, with this error number.
     Os(i32),
-    /// Linux getrandom failed.
-    Getrandom(i32),
-    /// The WebAssembly embedder returned a nonzero status.
-    Host(i32),
-    /// An entropy device operation failed.
-    Device {
-        /// Operation and device name.
-        operation: &'static str,
-        /// Native error number when supplied by the OS.
-        errno: Option<i32>,
-        /// Portable classification, including unexpected EOF.
-        kind: std::io::ErrorKind,
-    },
+    /// The operating system's generator failed without an error number. What there is to
+    /// say is in `source()`.
+    System(SystemFailure),
     /// The entropy provider failed without a more specific diagnostic.
     Unavailable,
     /// Instantiation or reseeding received no entropy.
@@ -67,36 +33,29 @@ pub enum RngError {
     ReseedRequired,
     /// Rejection sampling exhausted its retry limit.
     RetryLimitExceeded,
-    /// The WebAssembly host reported success but did not fill the buffer.
-    HostUnwritten(Unwritten),
-    /// The OS returned zero bytes or a count larger than the requested buffer.
-    InvalidReadCount,
-    /// Windows `ProcessPrng` reported failure.
-    ProcessPrngFailed,
 }
 
-/// What gave away that the host had not filled a buffer: see
-/// [`RngError::HostUnwritten`]. These are observations, and text of nobody else's.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Unwritten {
-    /// The buffer was as it had been before the call.
-    Unchanged,
-    /// The end of the buffer was as it had been before the call.
-    UnchangedTail,
-    /// Every byte of the output was zero.
-    AllZero,
-    /// Every byte of the output was the same nonzero one.
-    Constant,
-}
+/// What [`RngError::System`] is about: that the target has no generator, for one.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct SystemFailure(getrandom::Error);
 
-impl core::fmt::Display for Unwritten {
+impl core::fmt::Debug for SystemFailure {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(match self {
-            Self::Unchanged => "it is as it was before the call",
-            Self::UnchangedTail => "its end is as it was before the call",
-            Self::AllZero => "it holds only zeros",
-            Self::Constant => "it holds only one repeated byte",
-        })
+        self.0.fmt(f)
+    }
+}
+
+/// All of them have one hash. The error inside has none, and gives nothing else to tell
+/// two of them apart by but its text.
+impl core::hash::Hash for SystemFailure {
+    fn hash<H: core::hash::Hasher>(&self, _: &mut H) {}
+}
+
+impl From<getrandom::Error> for RngError {
+    fn from(error: getrandom::Error) -> Self {
+        error
+            .raw_os_error()
+            .map_or(Self::System(SystemFailure(error)), Self::Os)
     }
 }
 
@@ -105,43 +64,25 @@ impl core::fmt::Display for RngError {
         match self {
             Self::Os(code) => {
                 let error = std::io::Error::from_raw_os_error(*code);
-                let source = if cfg!(target_vendor = "apple") {
-                    "getentropy"
-                } else {
-                    "OS entropy"
-                };
-                write!(f, "{source} failed: {error}")
+                write!(f, "OS entropy failed: {error}")
             }
-            Self::Getrandom(code) => {
-                let error = std::io::Error::from_raw_os_error(*code);
-                write!(f, "getrandom failed: {error}")
-            }
-            Self::Host(status) => write!(f, "WebAssembly entropy host returned status {status}"),
-            Self::Device {
-                operation,
-                errno,
-                kind,
-            } => {
-                let error = errno.map_or_else(
-                    || std::io::Error::from(*kind),
-                    std::io::Error::from_raw_os_error,
-                );
-                write!(f, "{operation} failed: {error}")
-            }
+            Self::System(_) => f.write_str("OS entropy failed"),
             Self::Unavailable => f.write_str("entropy source unavailable"),
             Self::EmptyEntropy => f.write_str("HMAC-DRBG requires non-empty entropy"),
             Self::ReseedRequired => f.write_str("random generator requires reseeding"),
             Self::RetryLimitExceeded => f.write_str("random sampling retry limit exceeded"),
-            Self::HostUnwritten(sign) => {
-                write!(f, "the host did not fill the entropy buffer: {sign}")
-            }
-            Self::InvalidReadCount => f.write_str("getrandom returned an invalid byte count"),
-            Self::ProcessPrngFailed => f.write_str("Windows ProcessPrng failed"),
         }
     }
 }
 
-impl core::error::Error for RngError {}
+impl core::error::Error for RngError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::System(failure) => Some(&failure.0),
+            _ => None,
+        }
+    }
+}
 
 /// A source of random bytes.
 ///
@@ -176,12 +117,17 @@ impl<R: RngCore + ?Sized> RngCore for &mut R {
 impl<R: CryptoRng + ?Sized> CryptoRng for &mut R {}
 
 /// A shared source of cryptographically secure bytes: [`OsRng`], or one that the
-/// application brings, such as the generator of a TPM or HSM.
+/// application brings, such as the generator of a TPM or HSM. [`entropy_source`] makes
+/// one of a function.
 ///
 /// Implementations MUST be cryptographically secure - the bytes seed keys,
 /// nonces, and signature salts. There is one way to draw, and it can fail, so a
 /// source that fails has to say so. It takes `&self` (not `&mut self` as
 /// [`RngCore`] does) so whoever draws can share one source behind an `Arc`.
+///
+/// Every crate of the family that takes a source takes this one. Whoever draws from it
+/// reports a failure as the event `EntropyUnavailable` of `straumr-diagnostics`, so the
+/// source need not.
 pub trait EntropySource: Send + Sync {
     /// Fills all of `dest` with cryptographically secure random bytes.
     ///
@@ -195,204 +141,93 @@ pub trait EntropySource: Send + Sync {
     fn try_fill(&self, dest: &mut [u8]) -> Result<(), RngError>;
 }
 
-/// Best-effort OS entropy for defence-in-depth paths that must stay
-/// infallible (currently the RSA blinding salts).
+/// `fill` as an [`EntropySource`]. To call this is to promise what that trait asks of an
+/// implementation: secure bytes, all of them, or an error.
 ///
-/// Fills `dest` and returns `true` when the target has an [`OsRng`] (unix,
-/// windows, or the wasm host backend) and it succeeded. On a target without
-/// one, or when the OS source fails, it returns `false` (`dest` may be
-/// partly written) and the caller falls back to its deterministic
-/// derivation. Deliberately not a `Result`: these callers sit inside
-/// infallible key constructors and private operations, and a missing OS
-/// source must degrade to the still constant-time key-derived blinder
-/// rather than abort an operation.
-pub(crate) fn try_os_entropy(dest: &mut [u8]) -> bool {
-    platform::fill(dest)
+/// ```
+/// use straumr_crypto::rng::{EntropySource, OsRng, entropy_source};
+///
+/// let counted = std::sync::atomic::AtomicUsize::new(0);
+/// let source = entropy_source(move |dest| {
+///     counted.fetch_add(dest.len(), std::sync::atomic::Ordering::Relaxed);
+///     OsRng.try_fill(dest)
+/// });
+/// source.try_fill(&mut [0; 32])?;
+/// # Ok::<(), straumr_crypto::rng::RngError>(())
+/// ```
+// No implementation for every function of this shape: `|_| Ok(())` would be a source of
+// entropy then, and nobody would have said so.
+pub fn entropy_source(
+    fill: impl Fn(&mut [u8]) -> Result<(), RngError> + Send + Sync + 'static,
+) -> Arc<dyn EntropySource> {
+    struct Function<F>(F);
+
+    impl<F: Fn(&mut [u8]) -> Result<(), RngError> + Send + Sync> EntropySource for Function<F> {
+        fn try_fill(&self, dest: &mut [u8]) -> Result<(), RngError> {
+            (self.0)(dest)
+        }
+    }
+
+    Arc::new(Function(fill))
 }
 
-/// [`OsRng`] as a source to share, or `None` where this crate knows of none and the
-/// application has to bring one. That there is one does not mean that it will answer.
-pub fn platform_source() -> Option<std::sync::Arc<dyn EntropySource>> {
-    platform::source()
-}
-
-/// Operating-system entropy source.
+/// The random bytes of the operating system, on every target that this crate compiles
+/// for. The crate [`getrandom`] knows how to ask each one, and what a system promises is
+/// told there. This much of it can be a matter for the program:
 ///
-/// `getentropy(3)` on Apple targets, `getrandom(2)` on supported Linux
-/// architectures, and `/dev/urandom` otherwise (see the module docs).
-#[cfg(unix)]
+/// * A draw waits until the system has gathered entropy after a start, where the system
+///   can tell. On NetBSD it does so with the `getrandom` of the C library, which came
+///   with NetBSD 10. Without that one nothing waits. Early after a start, see to it that
+///   such a system has been seeded, or hand in an [`EntropySource`] where one is taken.
+/// * Some systems are read through `/dev/urandom`: a Linux or Android whose kernel or C
+///   library has no `getrandom`, a Linux where a filter forbids that call, and a few that
+///   have nothing else. The file stays open for the life of the process. A program that
+///   closes every descriptor, as one that becomes a daemon does, has to do that before
+///   anything in the process first draws from `getrandom`, also before a `fork`. The
+///   file is not opened again, and whatever gets its number next would be read as random.
+/// * `wasm32-unknown-unknown` names no host, so the application chooses for all crates
+///   that it is made of: `wasm_js`, a Cargo feature of `getrandom`, for a browser or Node,
+///   or a backend of its own. Without a choice nothing compiles.
+///
+/// [`getrandom`]: https://docs.rs/getrandom
+// The descriptor is the business of that crate. To check here what it reads, or to open
+// the file for each draw, would take a second implementation beside it, which is what was
+// here before: system calls for systems that nobody ran it on.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OsRng;
 
-// One process-wide `/dev/urandom` handle, opened on first use: the open
-// dominates the cost of a small entropy draw, and a per-thread handle would
-// hold one descriptor per thread that ever drew entropy. `&File` is `Read`,
-// and concurrent reads of `/dev/urandom` are safe. An open failure is not
-// cached: the next draw retries. Apple uses the system entropy call.
-#[cfg(all(unix, not(target_vendor = "apple")))]
-static URANDOM: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
-
-#[cfg(all(unix, target_vendor = "apple"))]
-mod os_apple {
-    #![allow(unsafe_code)]
-    use super::RngError;
-
-    unsafe extern "C" {
-        fn getentropy(buf: *mut core::ffi::c_void, len: usize) -> i32;
-    }
-
-    pub(super) fn fill(dest: &mut [u8]) -> Result<(), RngError> {
-        // getentropy accepts at most 256 bytes per call.
-        for chunk in dest.chunks_mut(256) {
-            // SAFETY: chunk is writable for exactly the requested length.
-            if unsafe { getentropy(chunk.as_mut_ptr().cast(), chunk.len()) } != 0 {
-                let error = std::io::Error::last_os_error();
-                return Err(error
-                    .raw_os_error()
-                    .map_or(RngError::Unavailable, RngError::Os));
-            }
-        }
-        Ok(())
+impl EntropySource for OsRng {
+    fn try_fill(&self, dest: &mut [u8]) -> Result<(), RngError> {
+        Ok(getrandom::fill(dest)?)
     }
 }
 
-#[cfg(unix)]
 impl RngCore for OsRng {
     fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
-        if dest.is_empty() {
-            return Ok(());
-        }
-
-        #[cfg(target_vendor = "apple")]
-        {
-            os_apple::fill(dest)
-        }
-
-        #[cfg(not(target_vendor = "apple"))]
-        {
-            // Linux: try the syscall
-            // first; fall back to /dev/urandom on ENOSYS or unsupported
-            // arch, report any other errno.
-            #[cfg(target_os = "linux")]
-            match linux_getrandom::try_getrandom(dest) {
-                Ok(()) => return Ok(()),
-                Err(linux_getrandom::Error::NotImplemented) => {} // fall through
-                Err(linux_getrandom::Error::Other(e)) => {
-                    return Err(RngError::Getrandom(e));
-                }
-                Err(linux_getrandom::Error::BadCount) => {
-                    return Err(RngError::InvalidReadCount);
-                }
-            }
-
-            urandom_fill(dest)
-        }
+        self.try_fill(dest)
     }
 }
 
-#[cfg(all(unix, not(target_vendor = "apple")))]
-fn device_error(operation: &'static str) -> impl FnOnce(std::io::Error) -> RngError {
-    move |error| RngError::Device {
-        operation,
-        errno: error.raw_os_error(),
-        kind: error.kind(),
-    }
-}
-
-/// Opens the device `urandom`. Where it does not wait for the kernel to seed
-/// its generator, a byte is read from the device `random` first, which does.
-/// Bytes from before that can be the same on every boot of an image.
-#[cfg(all(unix, not(target_vendor = "apple")))]
-fn open_seeded(random: &str, urandom: &str) -> Result<std::fs::File, RngError> {
-    use std::io::Read;
-
-    // The byte is discarded. An old kernel counts what it hands out here, so
-    // ask for no more than one.
-    if cfg!(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "netbsd"
-    )) {
-        std::fs::File::open(random)
-            .map_err(device_error("open /dev/random"))?
-            .read_exact(&mut [0])
-            .map_err(device_error("read /dev/random"))?;
-    }
-    // File::open sets close-on-exec with the target's own flags.
-    // Even within Linux the O_CLOEXEC bit differs on SPARC.
-    std::fs::File::open(urandom).map_err(device_error("open /dev/urandom"))
-}
-
-#[cfg(all(unix, not(target_vendor = "apple")))]
-fn urandom_fill(dest: &mut [u8]) -> Result<(), RngError> {
-    use std::io::Read;
-
-    let file = match URANDOM.get() {
-        Some(file) => file,
-        None => {
-            let opened = open_seeded("/dev/random", "/dev/urandom")?;
-            // A racing thread may have set it first; either handle serves,
-            // and the loser's is closed here.
-            URANDOM.get_or_init(|| opened)
-        }
-    };
-    let mut reader: &std::fs::File = file;
-    reader
-        .read_exact(dest)
-        .map_err(device_error("read /dev/urandom"))
-}
-
-#[cfg(unix)]
 impl CryptoRng for OsRng {}
 
-/// Operating-system entropy source for Windows, via the Win32 system CSPRNG.
+/// Best-effort OS entropy for defence-in-depth paths that must stay
+/// infallible (currently the RSA blinding salts).
 ///
-/// Unlike Unix's `/dev/urandom`, Windows has no file-based entropy, so this
-/// calls `ProcessPrng` (bcryptprimitives.dll) directly, behind a module-level
-/// `#![allow(unsafe_code)]`.
-#[cfg(windows)]
-mod os_windows {
-    #![allow(unsafe_code)]
-    use super::{CryptoRng, RngCore, RngError};
-
-    // `BOOL ProcessPrng(PBYTE pbData, SIZE_T cbData)` - documented to always
-    // succeed (it returns TRUE), drawing from the same CSPRNG as BCryptGenRandom.
-    // `kind = "raw-dylib"` synthesizes the import from the DLL directly: the
-    // Windows SDK ships bcryptprimitives.dll but no import `.lib` for it (this is
-    // the approach the `getrandom` crate uses for the same function).
-    #[link(name = "bcryptprimitives", kind = "raw-dylib")]
-    unsafe extern "system" {
-        fn ProcessPrng(data: *mut u8, len: usize) -> i32;
-    }
-
-    /// Operating-system entropy source.
-    #[derive(Debug, Clone, Copy, Default)]
-    pub struct OsRng;
-
-    impl RngCore for OsRng {
-        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
-            if dest.is_empty() {
-                return Ok(());
-            }
-            // SAFETY: dest exclusively provides exactly dest.len() writable bytes
-            // for this synchronous call. ProcessPrng does not retain the pointer.
-            let ok = unsafe { ProcessPrng(dest.as_mut_ptr(), dest.len()) };
-            if ok == 0 {
-                return Err(RngError::ProcessPrngFailed);
-            }
-            Ok(())
-        }
-    }
-
-    impl CryptoRng for OsRng {}
+/// Fills `dest` and returns `true` if [`OsRng`] succeeded. Otherwise it returns
+/// `false` (`dest` may be partly written) and the caller falls back to its
+/// deterministic derivation. Deliberately not a `Result`: these callers sit
+/// inside infallible key constructors and private operations, and a failing OS
+/// source must degrade to the still constant-time key-derived blinder
+/// rather than abort an operation.
+pub(crate) fn try_os_entropy(dest: &mut [u8]) -> bool {
+    OsRng.try_fill(dest).is_ok()
 }
 
-#[cfg(windows)]
-pub use os_windows::OsRng;
-
-#[cfg(all(test, any(unix, windows)))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::{format, string::ToString};
+    use core::error::Error as _;
 
     #[test]
     fn os_rng_fills_and_varies() {
@@ -426,115 +261,44 @@ mod tests {
         assert_eq!(dry.0, 1);
     }
 
-    /// The fallback device is not opened until the waiting one has given a
-    /// byte. Stand-ins show it: one that has a byte, one at its end, and one
-    /// that is not there.
-    #[cfg(target_os = "linux")]
     #[test]
-    fn the_fallback_waits_for_a_seeded_kernel() {
-        use std::io::Read;
-
-        let mut byte = [0xff];
-        let mut opened = open_seeded("/dev/zero", "/dev/zero").unwrap();
-        opened.read_exact(&mut byte).unwrap();
-        assert_eq!(byte, [0]);
-        let error = open_seeded("/dev/null", "/dev/zero").unwrap_err();
-        assert!(matches!(
-            error,
-            RngError::Device {
-                operation: "read /dev/random",
-                kind: std::io::ErrorKind::UnexpectedEof,
-                ..
+    fn a_function_is_a_source_with_its_own_error() {
+        let source = entropy_source(|dest| {
+            dest.fill(7);
+            if dest.len() > 2 {
+                return Err(RngError::Os(5));
             }
-        ));
-        let error = open_seeded("/dev/straumr-no-such-device", "/dev/zero").unwrap_err();
-        assert!(matches!(
-            error,
-            RngError::Device {
-                operation: "open /dev/random",
-                kind: std::io::ErrorKind::NotFound,
-                ..
-            }
-        ));
+            Ok(())
+        });
+        let mut dest = [0; 2];
+        assert_eq!(source.try_fill(&mut dest), Ok(()));
+        assert_eq!(dest, [7; 2]);
+        assert_eq!(source.try_fill(&mut [0; 3]), Err(RngError::Os(5)));
     }
 
-    // Open via the fallback even on Linux hosts with getrandom support.
-    #[cfg(all(unix, not(target_vendor = "apple")))]
+    /// A number says all there is. What comes without one is kept, and printed once.
     #[test]
-    fn urandom_fd_is_cloexec() {
-        use std::os::fd::AsRawFd;
+    fn a_failure_of_the_system_keeps_its_cause() {
+        let known = std::fs::File::open("/straumr/no/such/file").unwrap_err();
+        let number = RngError::Os(known.raw_os_error().unwrap());
+        assert_eq!(number.to_string(), format!("OS entropy failed: {known}"));
+        assert!(number.source().is_none());
 
-        urandom_fill(&mut [0; 16]).unwrap();
-        let fd = URANDOM.get().expect("cached fd").as_raw_fd();
-
-        // F_GETFD = 1, FD_CLOEXEC = 1 (both fixed across Unix). Use raw
-        // libc-style probe via a tiny extern; we deliberately don't pull
-        // a libc dep, so spell it inline.
-        #[allow(unsafe_code)]
-        mod probe {
-            unsafe extern "C" {
-                pub(super) fn fcntl(fd: i32, cmd: i32, ...) -> i32;
-            }
+        let causes = [
+            getrandom::Error::UNSUPPORTED,
+            getrandom::Error::UNEXPECTED,
+            getrandom::Error::new_custom(7),
+        ];
+        for cause in causes {
+            let error = RngError::from(cause);
+            assert_eq!(error, RngError::System(SystemFailure(cause)));
+            assert_eq!(error.source().unwrap().downcast_ref(), Some(&cause));
+            assert_eq!(
+                crate::WithCauses(&error).to_string(),
+                format!("{error}: {cause}")
+            );
+            assert_eq!(format!("{error:?}"), format!("System({cause:?})"));
         }
-        const F_GETFD: i32 = 1;
-        const FD_CLOEXEC: i32 = 1;
-        #[allow(unsafe_code)]
-        // SAFETY: F_GETFD takes no third argument. The file owns fd through this call.
-        let flags = unsafe { probe::fcntl(fd, F_GETFD) };
-        assert!(flags >= 0, "fcntl(F_GETFD) failed");
-        assert!(
-            flags & FD_CLOEXEC != 0,
-            "/dev/urandom fd missing FD_CLOEXEC (got flags = {flags:#x})"
-        );
-    }
-}
-
-#[cfg(any(unix, windows, all(target_arch = "wasm32", target_os = "unknown")))]
-mod platform {
-    use super::{EntropySource, OsRng, RngCore, RngError};
-    use std::sync::Arc;
-
-    pub(super) fn source() -> Option<Arc<dyn EntropySource>> {
-        Some(Arc::new(OsRng))
-    }
-
-    pub(super) fn fill(dest: &mut [u8]) -> bool {
-        OsRng.try_fill_bytes(dest).is_ok()
-    }
-
-    impl EntropySource for OsRng {
-        fn try_fill(&self, dest: &mut [u8]) -> Result<(), RngError> {
-            OsRng.try_fill_bytes(dest)
-        }
-    }
-}
-
-#[cfg(not(any(unix, windows, all(target_arch = "wasm32", target_os = "unknown"))))]
-mod platform {
-    pub(super) fn source() -> Option<std::sync::Arc<dyn super::EntropySource>> {
-        None
-    }
-
-    pub(super) fn fill(_: &mut [u8]) -> bool {
-        false
-    }
-}
-
-#[cfg(test)]
-mod diagnostics {
-    use super::RngError;
-    use alloc::string::ToString;
-
-    #[test]
-    fn host_status_is_distinct_from_errno() {
-        assert_eq!(
-            RngError::Host(1).to_string(),
-            "WebAssembly entropy host returned status 1"
-        );
-        let error = std::io::Error::from_raw_os_error(1);
-        assert_eq!(
-            RngError::Getrandom(1).to_string(),
-            alloc::format!("getrandom failed: {error}")
-        );
+        assert_ne!(RngError::from(causes[0]), RngError::from(causes[1]));
     }
 }

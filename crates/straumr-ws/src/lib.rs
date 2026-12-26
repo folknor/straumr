@@ -149,8 +149,8 @@ pub use conn::{Connection, Event, Role, Sender, State};
 #[cfg(feature = "dial")]
 pub use dial::{DialError, Dialer, Stage};
 pub use error::{
-    CallRefusal, ConfigError, EntropyError, Error, HeadReadError, RequestRefusal, ResponseRejected,
-    UrlError, WsError,
+    CallRefusal, ConfigError, Error, HeadReadError, RequestRefusal, ResponseRejected, UrlError,
+    WsError,
 };
 pub use head::{HeadReader, Refusal};
 pub use keepalive::{Keepalive, Millis, Tick};
@@ -159,6 +159,8 @@ pub use limits::{InvalidLimit, Limits};
 pub use message::{Message, MessageKind, Received, Stats};
 pub use opening::OPENING_TIMEOUT;
 pub use prepared::PreparedMessage;
+/// For `rng::EntropySource`, which the functions that take a source of randomness take.
+pub use straumr_crypto;
 pub use straumr_diagnostics::WithCauses;
 pub use straumr_time::NonZeroDuration;
 pub use straumr_time::{Clock, Cutoff, Sleep};

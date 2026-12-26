@@ -426,16 +426,6 @@ impl Sftp {
         state.failure().message
     }
 
-    /// Supplies cryptographically secure bytes for unique atomic-upload names.
-    #[must_use]
-    pub fn with_entropy(
-        mut self,
-        fill: impl Fn(&mut [u8]) -> Result<()> + Send + Sync + 'static,
-    ) -> Self {
-        self.client.entropy = Box::new(fill);
-        self
-    }
-
     /// Connect with `ssh` and the default options.
     pub async fn connect(config: &SshConfig) -> Result<Self> {
         Self::connect_with(config, SessionOptions::default()).await

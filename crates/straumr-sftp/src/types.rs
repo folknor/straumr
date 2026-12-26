@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use straumr_crypto::rng::{EntropySource, OsRng};
 use straumr_time::Clock;
 
 use crate::RemotePath;
@@ -106,6 +107,9 @@ pub struct SessionOptions {
     /// and to retry stderr reads on Windows. Pausing runtime time can delay
     /// those polls even while the session clock advances.
     pub clock: Option<Arc<dyn Clock>>,
+    /// Where the random part of a temporary name comes from, for an atomic upload.
+    /// Defaults to the system's [`OsRng`].
+    pub entropy: Arc<dyn EntropySource>,
     /// Time allowed from the call until the session can be used. It covers
     /// the network connection, the key exchange and the login. Starting the
     /// process counts too but cannot be interrupted. Must be positive and at
@@ -162,6 +166,7 @@ impl Default for SessionOptions {
     fn default() -> Self {
         Self {
             clock: None,
+            entropy: Arc::new(OsRng),
             connect_timeout: SessionTimeout(Duration::from_secs(30)),
             idle_timeout: SessionTimeout(Duration::from_secs(60)),
             shutdown_timeout: SessionTimeout(Duration::from_secs(5)),

@@ -91,7 +91,7 @@ impl<'a> Known<'a> {
             straumr_http_core::h2::conn::SendError,
             http::header::InvalidHeaderName,
             http::header::InvalidHeaderValue,
-            getrandom::Error,
+            straumr_crypto::rng::RngError,
         );
         None
     }

@@ -14,11 +14,12 @@ use straumr_ws::{
 
 #[test]
 fn entropy_failure_is_reported_at_construction() {
-    let provider = getrandom::Error::new_custom(42);
-    let cause = straumr_ws::EntropyError::Provider(provider);
-    let fail = move |_: &mut [u8]| Err(cause);
+    use straumr_ws::straumr_crypto::rng::{RngError, entropy_source};
+
+    let cause = RngError::Os(42);
+    let fail = entropy_source(move |_| Err(cause));
     assert!(matches!(
-        ClientHandshake::try_with_entropy(&fail),
+        ClientHandshake::try_with_entropy(&*fail),
         Err(WsError::RandomUnavailable(error)) if error == cause
     ));
     assert!(matches!(

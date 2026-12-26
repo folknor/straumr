@@ -18,6 +18,8 @@ all-features = true
 legacy-digests = []
 
 [dependencies]
+# Named by no other crate of the family: the others draw from `rng::OsRng`.
+getrandom.workspace = true
 straumr-diagnostics.workspace = true
 
 [dev-dependencies]

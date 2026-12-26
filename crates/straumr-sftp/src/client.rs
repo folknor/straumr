@@ -42,8 +42,6 @@ use crate::types::{
 };
 use crate::{ForeignText, PathPair, RemoteName, RemotePath, SymlinkTarget};
 
-type Entropy = dyn Fn(&mut [u8]) -> Result<()> + Send + Sync;
-
 enum End {
     Waiting(Deadline),
     Finished(Error),
@@ -56,7 +54,6 @@ enum Reason {
 }
 
 pub(crate) struct Client<T> {
-    pub(crate) entropy: Box<Entropy>,
     session: Session,
     pub(crate) transport: T,
     options: SessionOptions,
@@ -117,15 +114,6 @@ impl<T: Transport> Client<T> {
         let mut client = Self {
             session: Session::new(),
             transport,
-            entropy: Box::new(|dest| {
-                getrandom::fill(dest)
-                    .inspect_err(|_| {
-                        straumr_diagnostics::report!(
-                            straumr_diagnostics::Event::EntropyUnavailable
-                        );
-                    })
-                    .map_err(|_| Error::RandomUnavailable)
-            }),
             limits: Limits::default(),
             dropped_files: Arc::default(),
             transient: Vec::new(),

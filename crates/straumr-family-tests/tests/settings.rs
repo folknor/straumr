@@ -484,7 +484,7 @@ fn guide_websocket() {
         Dialer::with_resolver,
         Dialer::with_dns_pool,
         Dialer::with_clock,
-        |d: Dialer| d.with_entropy(|_| Ok(())),
+        Dialer::with_entropy,
         Dialer::with_connector,
         Dialer::with_tls,
     );

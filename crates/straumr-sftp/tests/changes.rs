@@ -1454,16 +1454,19 @@ fn a_session_that_has_not_begun_can_still_begin() {
 #[test]
 fn a_temporary_name_is_never_the_target() {
     run(async {
-        let mut sftp = scripted_async(EXTENSIONS, |r| async move {
+        let settings = SessionOptions {
+            entropy: straumr_sftp::straumr_crypto::rng::entropy_source(|bytes| {
+                bytes.fill(0);
+                Ok(())
+            }),
+            ..quick()
+        };
+        let mut sftp = common::scripted_async_with(settings, EXTENSIONS, |r| async move {
             panic!("request {}", r.kind);
             #[expect(unreachable_code, reason = "gives the block its type")]
             None
         })
-        .await
-        .with_entropy(|bytes| {
-            bytes.fill(0);
-            Ok(())
-        });
+        .await;
         let name = format!("/d/.straumr-{}.part", "0".repeat(32));
         let options = UploadOptions::default();
         let upload = sftp.upload_atomic(remote(&name), &b"x"[..], &options);

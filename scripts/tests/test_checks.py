@@ -51,6 +51,13 @@ class Checks(unittest.TestCase):
         self.assertEqual(list(workspace.tokio_errors(pkg, {"app": pkg})),
                          ["app: app/default enables tokio via dep:runtime"])
 
+    def test_workspace_has_one_owner_of_system_entropy(self):
+        # Under another name, and in the tests of a crate as well.
+        dep = dict(name="getrandom", kind="dev", rename="random", optional=False)
+        for name, expected in (("straumr-crypto", 0), ("app", 1)):
+            pkg = dict(name=name, dependencies=[dict(dep, name="libc"), dep])
+            self.assertEqual(len(list(workspace.entropy_errors(pkg))), expected)
+
     def test_package_contents(self):
         files = dict.fromkeys(package.GENERATED)
         files["src/lib.rs"] = b"changed"

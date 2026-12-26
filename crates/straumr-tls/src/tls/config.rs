@@ -20,7 +20,7 @@ use super::trust::{ClientAuth, ServerAuth, Trust};
 use super::version::ProtocolVersion;
 use crate::tls::SupportedCipherSuite;
 use crate::x509::Time;
-use straumr_crypto::rng::EntropySource;
+use straumr_crypto::rng::{EntropySource, OsRng};
 use straumr_diagnostics::TlsRole;
 
 /// Supplies the time certificates are checked at.
@@ -46,8 +46,7 @@ impl Clock for SystemClock {
 #[derive(Clone)]
 pub(crate) struct Common {
     pub(crate) clock: Arc<dyn Clock>,
-    /// The default is that of the platform, where there is one.
-    pub(crate) rng: Option<Arc<dyn EntropySource>>,
+    pub(crate) rng: Arc<dyn EntropySource>,
     pub(crate) crls: CrlStore,
     pub(crate) verification_time: Option<Time>,
     pub(crate) alpn_protocols: Vec<Vec<u8>>,
@@ -61,7 +60,7 @@ impl Default for Common {
     fn default() -> Self {
         Self {
             clock: Arc::new(SystemClock),
-            rng: straumr_crypto::rng::platform_source(),
+            rng: Arc::new(OsRng),
             crls: CrlStore::new(),
             verification_time: None,
             alpn_protocols: Vec::new(),
@@ -86,11 +85,6 @@ impl Common {
         }
         Ok(())
     }
-
-    /// The last thing that is asked, of whichever role. It is not asked for any bytes.
-    fn entropy(&self) -> Result<Arc<dyn EntropySource>, ConfigError> {
-        self.rng.clone().ok_or(ConfigError::MissingEntropySource)
-    }
 }
 
 /// What a client was asked to be, but for whom it trusts.
@@ -102,12 +96,10 @@ pub(crate) struct ClientSettings {
     pub(crate) request_stapled_crl: bool,
 }
 
-type Settled<Plan> = (Resolved<Plan>, Arc<dyn EntropySource>);
-
 impl ClientSettings {
     /// What comes of it, or why nothing can. `None` is the built-in verification with roots
     /// that are still to come, which goes with everything.
-    fn resolve(&self, trust: Option<&Trust>) -> Result<Settled<ClientPlan>, ConfigError> {
+    fn resolve(&self, trust: Option<&Trust>) -> Result<Resolved<ClientPlan>, ConfigError> {
         let private = self.policy.is_private();
         let resolved = self.policy.resolve(self.identity.as_ref())?;
         self.common.check(private)?;
@@ -127,7 +119,7 @@ impl ClientSettings {
         if old && !baseline && self.common.alpn_protocols.iter().any(|p| p == H2) {
             return Err(ConfigError::Http2NeedsTls13);
         }
-        Ok((resolved, self.common.entropy()?))
+        Ok(resolved)
     }
 
     /// Trust is chosen apart from the algorithms, and not every choice can enforce them.
@@ -187,11 +179,11 @@ pub(crate) struct ServerSettings {
 }
 
 impl ServerSettings {
-    fn resolve(&self) -> Result<Settled<ServerPlan>, ConfigError> {
+    fn resolve(&self) -> Result<Resolved<ServerPlan>, ConfigError> {
         let resolved = self.policy.resolve(self.identity.identity())?;
         self.common.check(self.policy.is_private())?;
         self.check_staples(resolved.plan.versions)?;
-        Ok((resolved, self.common.entropy()?))
+        Ok(resolved)
     }
 
     /// The clients that ask would refuse the server over a staple that they cannot read.
@@ -247,7 +239,7 @@ impl core::fmt::Debug for Common {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let Self {
             clock: _,
-            rng,
+            rng: _,
             crls,
             verification_time,
             alpn_protocols,
@@ -258,7 +250,7 @@ impl core::fmt::Debug for Common {
         } = self;
         f.debug_struct("Common")
             .field("clock", &"configured")
-            .field("rng", &rng.is_some())
+            .field("rng", &"configured")
             .field("crls", &!crls.is_empty())
             .field("verification_time", &verification_time.is_some())
             .field("alpn_protocols", &!alpn_protocols.is_empty())
@@ -833,10 +825,6 @@ pub enum ConfigError {
     /// An ALPN protocol is empty or longer than 255 bytes, or a client offers more of them
     /// than there is always room for in a hello: 49151 bytes, with one for the length of each.
     Alpn,
-    /// No entropy source: the sans-I/O engine takes randomness as an input
-    /// and never falls back to a default, so where the platform has none, set `rng` on
-    /// the builder.
-    MissingEntropySource,
     /// A record limit outside the RFC 8449 bounds.
     RecordSizeLimit,
     /// The platform or a verifier of the caller's decides about servers, and something else
@@ -956,7 +944,6 @@ impl core::fmt::Display for ConfigError {
                 "offering h2 with TLS 1.2 requires P-256 and TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
             }
             ConfigError::Alpn => "the ALPN protocols cannot be put into a hello",
-            ConfigError::MissingEntropySource => "there is no entropy source",
             ConfigError::RecordSizeLimit => {
                 return write!(
                     f,
@@ -1016,10 +1003,10 @@ macro_rules! common_settings {
             }
 
             /// Draws all randomness, for keys, randoms and signature salts, from `source`
-            /// (e.g. a TPM/HSM RNG) instead of the platform's
+            /// (e.g. a TPM/HSM RNG) instead of the system's
             /// [`OsRng`][straumr_crypto::rng::OsRng]. See [`EntropySource`].
             pub fn rng(mut self, source: Arc<dyn EntropySource>) -> Self {
-                self.settings.common.rng = Some(source);
+                self.settings.common.rng = source;
                 self
             }
 
@@ -1176,8 +1163,8 @@ impl ClientConfigBuilder {
     /// Works out what a client with these settings does, or says why it cannot be.
     pub fn build(self) -> Result<ClientConfig, ConfigError> {
         let server_name = self.name()?;
-        let (resolved, rng) = self.settings.resolve(Some(&self.trust))?;
-        let engines = ClientEngines::new(&self.settings, self.trust.auth(), resolved, rng);
+        let resolved = self.settings.resolve(Some(&self.trust))?;
+        let engines = ClientEngines::new(&self.settings, self.trust.auth(), resolved);
         self.settings.common.report_key_log(TlsRole::Client);
         Ok(ClientConfig {
             settings: Arc::new(self.settings),
@@ -1224,8 +1211,8 @@ impl ServerConfigBuilder {
 
     /// Works out what a server with these settings does, or says why it cannot be.
     pub fn build(self) -> Result<ServerConfig, ConfigError> {
-        let (resolved, rng) = self.settings.resolve()?;
-        let engines = ServerEngines::new(&self.settings, resolved, rng);
+        let resolved = self.settings.resolve()?;
+        let engines = ServerEngines::new(&self.settings, resolved);
         self.settings.common.report_key_log(TlsRole::Server);
         Ok(ServerConfig {
             settings: Arc::new(self.settings),

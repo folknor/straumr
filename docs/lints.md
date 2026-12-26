@@ -141,7 +141,8 @@ and that each nextest run has time to report after its global timeout.
 
 It also checks dependency inheritance, production
 features that mention dev-only dependencies, that Tokio is optional in every published
-crate and no default feature turns it on even through sibling features, that a crate's own `clippy.toml` has the
+crate and no default feature turns it on even through sibling features, that
+`straumr-crypto` alone depends on `getrandom`, that a crate's own `clippy.toml` has the
 root's list, that the two fuzz packages build and run alike, that the table in
 [test environment](test-environment.md) has the variables that tests read, and that the sweeps with every
 feature (`all`, `doctests`, `windows-all`, `macos-all`, and any other that names all
@@ -163,6 +164,11 @@ type-checked by hand when it changes, with `brokkr clippy --sweep NAME`:
 - `macos` and `macos-all`: cargo builds the standard library from source, so
   they need no installed target, but a nightly toolchain with `rust-src`. This
   is the real target, tests included, so every `cfg` for macOS is compiled.
+- `wasm`: `wasm32-unknown-unknown`, for the crates that open no socket. Add
+  `--lib`, since the tests need more of a system. It builds with the backend
+  `unsupported` of `getrandom`, which always fails, so it shows that the crates
+  compile and not that a host gives them random bytes. WASI has a backend in
+  `getrandom` too, and nothing here checks it.
 
 The `-all` sweeps are the ones that reach code behind a feature, such as system
 trust. A clean sweep says that the code compiles and passes the lints. It does

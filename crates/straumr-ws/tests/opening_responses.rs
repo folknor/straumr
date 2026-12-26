@@ -521,15 +521,16 @@ fn client_opening_consumes_deltas_and_transfers_the_connection_once() {
         .with_protocols(&["chat"])
         .unwrap()
         .with_limits(Limits::new().with_max_message(512));
-    let mut opening = ClientOpening::with_entropy(&template, "example.com", "/chat", |dest| {
+    let source = straumr_ws::straumr_crypto::rng::entropy_source(|dest| {
         if dest.len() == 16 {
             dest.copy_from_slice(b"the sample nonce");
         } else {
             dest.fill(0x73);
         }
         Ok(())
-    })
-    .unwrap();
+    });
+    let mut opening =
+        ClientOpening::with_entropy(&template, "example.com", "/chat", source).unwrap();
     let (request, len) = straumr_ws::ServerHandshake::from_head(opening.request())
         .unwrap()
         .unwrap();
@@ -589,19 +590,20 @@ fn client_opening_terminal_results_and_budget() {
     let opened = valid.feed(&wire).unwrap().unwrap();
     assert!(std::ptr::eq(opened.leftover, &wire[SWITCH.len() - 4..]));
 
+    use straumr_ws::straumr_crypto::rng::{RngError, entropy_source};
     for fail_at in [16, 1024] {
-        let result =
-            ClientOpening::with_entropy(&ClientHandshake::template(), "x", "/", move |dest| {
-                if dest.len() == fail_at {
-                    return Err(straumr_ws::EntropyError::Unavailable);
-                }
-                dest.fill(1);
-                Ok(())
-            });
+        let source = entropy_source(move |dest| {
+            if dest.len() == fail_at {
+                return Err(RngError::Unavailable);
+            }
+            dest.fill(1);
+            Ok(())
+        });
+        let result = ClientOpening::with_entropy(&ClientHandshake::template(), "x", "/", source);
         assert!(matches!(
             result,
             Err(Error::Protocol(WsError::RandomUnavailable(
-                straumr_ws::EntropyError::Unavailable
+                RngError::Unavailable
             )))
         ));
     }

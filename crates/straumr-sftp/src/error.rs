@@ -3,6 +3,8 @@
 use std::sync::Arc;
 use std::{fmt, io};
 
+use straumr_crypto::rng::RngError;
+
 use crate::RemotePath;
 use crate::change::{DroppedChanges, Mutation};
 use crate::proto::{Extension, StatusCode};
@@ -789,8 +791,9 @@ pub enum Error {
     NotReady,
     /// A mistake of this crate.
     Internal(InternalFault),
-    /// Could not generate a temporary upload name.
-    RandomUnavailable,
+    /// [`SessionOptions::entropy`](crate::SessionOptions::entropy) gave no random bytes for
+    /// a temporary upload name. Nothing was asked of the server.
+    RandomUnavailable(RngError),
     /// The entropy source generated the destination itself as the temporary name.
     TemporaryNameCollision,
     /// Starting the configured process failed. Which
@@ -1017,7 +1020,9 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::InvalidConfig(invalid) => write!(f, "invalid SFTP settings: {invalid}"),
-            Error::RandomUnavailable => f.write_str("temporary upload name entropy unavailable"),
+            Error::RandomUnavailable(_) => {
+                f.write_str("no random bytes for the name of a temporary file")
+            }
             Error::TemporaryNameCollision => {
                 f.write_str("temporary upload name collides with its destination")
             }
@@ -1140,6 +1145,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Error::InvalidConfig(invalid) => invalid.source(),
+            Error::RandomUnavailable(error) => Some(error),
             Error::WorkerSpawn { source, .. }
             | Error::Spawn { source, .. }
             | Error::Pipes { source }
@@ -1201,7 +1207,7 @@ impl From<Error> for io::Error {
             | Error::Internal(_)
             | Error::LimitExceeded(_)
             | Error::TemporaryNameCollision
-            | Error::RandomUnavailable => io::ErrorKind::Other,
+            | Error::RandomUnavailable(_) => io::ErrorKind::Other,
         };
         io::Error::new(kind, error)
     }

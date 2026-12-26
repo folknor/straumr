@@ -1499,6 +1499,7 @@ dependencies = [
 name = "straumr-crypto"
 version = "0.0.1"
 dependencies = [
+ "getrandom",
  "straumr-diagnostics",
  "straumr-test-support",
 ]
@@ -1561,7 +1562,6 @@ dependencies = [
  "bytes",
  "futures-lite",
  "futures-util",
- "getrandom",
  "http",
  "mzstd",
  "proptest",
@@ -1650,9 +1650,9 @@ dependencies = [
 name = "straumr-sftp"
 version = "0.0.1"
 dependencies = [
- "getrandom",
  "proptest",
  "rustix",
+ "straumr-crypto",
  "straumr-diagnostics",
  "straumr-test-support",
  "straumr-time",
@@ -1707,7 +1707,6 @@ dependencies = [
  "futures-lite",
  "futures-sink",
  "futures-util",
- "getrandom",
  "proptest",
  "straumr-crypto",
  "straumr-diagnostics",

@@ -265,7 +265,7 @@ pub(crate) enum Unbuilt {
     /// A header map cannot hold the field.
     HeaderMap,
     /// There was no random boundary for a multipart form.
-    Random(getrandom::Error),
+    Random(straumr_crypto::rng::RngError),
 }
 impl From<Unbuilt> for Error {
     fn from(why: Unbuilt) -> Self {
@@ -1187,7 +1187,10 @@ mod tests {
             (full(), None),
             (get().header(&"a".repeat(1 << 16), "").err().unwrap(), None),
             // The system does not fail to order.
-            (Unbuilt::Random(getrandom::Error::UNSUPPORTED).into(), None),
+            (
+                Unbuilt::Random(straumr_crypto::rng::RngError::Unavailable).into(),
+                None,
+            ),
         ] {
             assert_eq!(error.dispatch(), Some(Dispatch::NotSent), "{error:?}");
             assert!(error.unprocessed() && !error.redirected());

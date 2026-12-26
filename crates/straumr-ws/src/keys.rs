@@ -1,16 +1,19 @@
 //! Unpredictable values a client needs: masking keys (RFC 6455 section
 //! 5.3) and the handshake nonce (section 4.1).
 //!
-//! Masking keys come from the OS or caller entropy in batches of 256.
+//! Masking keys come from an entropy source, the system's or the caller's, in batches of 256.
 //! An idle connection can release the batch. A failed refill refuses the send.
 //!
 //! The purpose of masking is that a peer cannot predict the keys of frames
 //! it has not seen; it is not encryption.
 use std::{fmt, sync::Arc, vec::Vec};
 
-use straumr_crypto::hash::{Digest, Sha1};
+use straumr_crypto::{
+    hash::{Digest, Sha1},
+    rng::{EntropySource, RngError},
+};
 
-use crate::{EntropyError, WsError, tuning::OS_BATCH};
+use crate::{WsError, tuning::OS_BATCH};
 
 /// The GUID RFC 6455 section 1.3 appends to the client's key.
 const GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -120,20 +123,13 @@ pub(crate) fn encode_base64<const N: usize>(input: &[u8]) -> [u8; N] {
     output
 }
 
-pub(crate) type Entropy = dyn Fn(&mut [u8]) -> Result<(), EntropyError> + Send + Sync;
-
-pub(crate) fn fill_entropy(source: Option<&Entropy>, dest: &mut [u8]) -> Result<(), EntropyError> {
-    match source {
-        Some(fill) => fill(dest),
-        None => getrandom::fill(dest)
-            .inspect_err(|_| {
-                crate::report_engine(straumr_diagnostics::Event::EntropyUnavailable);
-            })
-            .map_err(EntropyError::Provider),
-    }
+fn fill_entropy(source: &dyn EntropySource, dest: &mut [u8]) -> Result<(), RngError> {
+    source.try_fill(dest).inspect_err(|_| {
+        crate::report_engine(straumr_diagnostics::Event::EntropyUnavailable);
+    })
 }
 
-pub(crate) fn opening_nonce(source: Option<&Entropy>) -> Result<[u8; 16], WsError> {
+pub(crate) fn opening_nonce(source: &dyn EntropySource) -> Result<[u8; 16], WsError> {
     let mut nonce = [0; 16];
     fill_entropy(source, &mut nonce).map_err(WsError::RandomUnavailable)?;
     Ok(nonce)
@@ -142,7 +138,7 @@ pub(crate) fn opening_nonce(source: Option<&Entropy>) -> Result<[u8; 16], WsErro
 pub(crate) struct MaskGen {
     pool: Vec<u8>,
     used: usize,
-    source: Option<Arc<Entropy>>,
+    source: Arc<dyn EntropySource>,
 }
 
 impl Drop for MaskGen {
@@ -152,10 +148,10 @@ impl Drop for MaskGen {
 }
 
 impl MaskGen {
-    pub(crate) fn from_source(source: Option<Arc<Entropy>>) -> Result<Self, WsError> {
+    pub(crate) fn from_source(source: Arc<dyn EntropySource>) -> Result<Self, WsError> {
         // budget: fixed: `OS_BATCH`
         let mut pool = std::vec![0u8; OS_BATCH];
-        if let Err(error) = fill_entropy(source.as_deref(), &mut pool) {
+        if let Err(error) = fill_entropy(&*source, &mut pool) {
             pool.fill(0);
             let _wiped = core::hint::black_box(&mut pool);
             return Err(WsError::RandomUnavailable(error));
@@ -187,7 +183,7 @@ impl MaskGen {
     }
 
     /// The next key, or an error when the source fails on a refill.
-    pub(crate) fn next_key(&mut self) -> Result<[u8; 4], EntropyError> {
+    pub(crate) fn next_key(&mut self) -> Result<[u8; 4], RngError> {
         let Self { pool, used, source } = self;
         if *used + 4 > pool.len() {
             if pool.len() < OS_BATCH {
@@ -195,7 +191,7 @@ impl MaskGen {
                 pool.resize(OS_BATCH, 0);
             }
             *used = pool.len();
-            if let Err(error) = fill_entropy(source.as_deref(), pool) {
+            if let Err(error) = fill_entropy(&**source, pool) {
                 pool.fill(0);
                 return Err(error);
             }
@@ -224,10 +220,11 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
+    use straumr_crypto::rng::{OsRng, entropy_source};
 
     #[test]
     fn test_os_keys_distinct_across_refills() {
-        let mut g = MaskGen::from_source(None).unwrap();
+        let mut g = MaskGen::from_source(Arc::new(OsRng)).unwrap();
         let mut seen = BTreeSet::new();
         for _ in 0..2_000 {
             let _ = seen.insert(g.next_key().unwrap());
@@ -244,22 +241,19 @@ mod tests {
         use std::sync::atomic::{AtomicU8, Ordering};
 
         let calls = AtomicU8::new(0);
-        let mut masks = MaskGen::from_source(Some(Arc::new(move |bytes| {
+        let mut masks = MaskGen::from_source(entropy_source(move |bytes| {
             let call = calls.fetch_add(1, Ordering::Relaxed);
             bytes.fill(call + 1);
             if call == 1 {
-                Err(EntropyError::Provider(getrandom::Error::new_custom(7)))
+                Err(RngError::Os(7))
             } else {
                 Ok(())
             }
-        })))
+        }))
         .unwrap();
         assert_eq!(masks.next_key(), Ok([1; 4]));
         masks.release();
-        assert_eq!(
-            masks.next_key(),
-            Err(EntropyError::Provider(getrandom::Error::new_custom(7)))
-        );
+        assert_eq!(masks.next_key(), Err(RngError::Os(7)));
         assert_eq!(masks.next_key(), Ok([3; 4]));
     }
 }

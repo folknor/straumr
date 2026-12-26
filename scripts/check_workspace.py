@@ -103,6 +103,16 @@ def check_tokio_policy():
         sys.exit("indirect sibling self-test failed")
 
 
+def entropy_errors(pkg):
+    # The random bytes of the system come from one place, so what holds of them holds in
+    # every crate, and a source of the application's own takes the place of all.
+    if pkg["name"] == "straumr-crypto":
+        return
+    for dep in pkg["dependencies"]:
+        if dep["name"] == "getrandom":
+            yield f"{pkg['name']}: draw from straumr_crypto::rng::OsRng, not from getrandom"
+
+
 def version_errors(package):
     version = package["version"]
     dependency = re.compile(r"""\bstraumr-[\w-]+\s*=\s*(?:\{\s*version\s*=\s*)?["']([^"']+)["']""")
@@ -237,6 +247,7 @@ def main():
                 if re.match(r"Copyright (?:\([cC]\) )?\d", line) and line not in notice_text:
                     errors.append(f"{name}: NOTICE omits copyright from {filename}: {line}")
         packages.add(name)
+        errors.extend(entropy_errors(inventory[name]))
         own = set(manifest.get("features", {})) - {"default"}
         features.update(f"{name}/{feature}" for feature in own)
         if name in published_names:

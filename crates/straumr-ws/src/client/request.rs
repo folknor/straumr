@@ -1,10 +1,12 @@
 use crate::fields;
 use core::{fmt, time::Duration};
+use std::sync::Arc;
+use straumr_crypto::rng::{EntropySource, OsRng};
 
 use crate::{
     AcceptKey, ConfigError, Connection, Keepalive, Limits, WsError, accept_key,
     grammar::{self, Subprotocol, check_extra},
-    keys::{Entropy, encode_base64, opening_nonce},
+    keys::{encode_base64, opening_nonce},
 };
 
 /// The client side of the opening handshake: the request to send and the
@@ -75,7 +77,7 @@ impl ClientHandshake {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn try_new() -> Result<Self, WsError> {
-        Ok(Self::with_nonce(opening_nonce(None)?))
+        Ok(Self::with_nonce(opening_nonce(&OsRng)?))
     }
 
     /// A handshake with a fresh nonce from a caller's cryptographically secure source.
@@ -83,8 +85,8 @@ impl ClientHandshake {
     /// # Errors
     ///
     /// Returns [`WsError::RandomUnavailable`] with the entropy source's error.
-    pub fn try_with_entropy(fill: &Entropy) -> Result<Self, WsError> {
-        Ok(Self::with_nonce(opening_nonce(Some(fill))?))
+    pub fn try_with_entropy(source: &dyn EntropySource) -> Result<Self, WsError> {
+        Ok(Self::with_nonce(opening_nonce(source)?))
     }
 
     /// Request options for a dialer, which draws a fresh nonce on each opening.
@@ -120,7 +122,7 @@ impl ClientHandshake {
     }
 
     /// Resolve the request options with a fresh nonce from the dialer's source.
-    pub(crate) fn renewed(&self, source: Option<&Entropy>) -> Result<Self, WsError> {
+    pub(crate) fn renewed(&self, source: &dyn EntropySource) -> Result<Self, WsError> {
         let fresh = Self::with_nonce(opening_nonce(source)?);
         Ok(Self {
             opening: fresh.opening,
@@ -387,9 +389,9 @@ impl ClientHandshake {
     /// for masking keys.
     pub fn connection_with_entropy(
         &self,
-        fill: impl Fn(&mut [u8]) -> Result<(), crate::EntropyError> + Send + Sync + 'static,
+        source: Arc<dyn EntropySource>,
     ) -> Result<Connection, crate::WsError> {
-        Ok(self.configure(Connection::try_client_with_entropy(fill)?))
+        Ok(self.configure(Connection::try_client_with_entropy(source)?))
     }
 
     fn configure(&self, connection: Connection) -> Connection {

@@ -145,7 +145,15 @@ impl<T: Transport> Client<T> {
         if options.fsync {
             self.session.require_extension(Extension::FSYNC)?;
         }
-        let temporary = path.temporary(self.entropy.as_ref())?;
+        let temporary = path.temporary(|dest| {
+            self.options
+                .entropy
+                .try_fill(dest)
+                .inspect_err(|_| {
+                    straumr_diagnostics::report!(straumr_diagnostics::Event::EntropyUnavailable);
+                })
+                .map_err(Error::RandomUnavailable)
+        })?;
         let result = self
             .upload_atomic_inner(path, temporary.clone(), source, options)
             .await;
