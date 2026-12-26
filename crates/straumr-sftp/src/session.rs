@@ -339,6 +339,10 @@ impl Session {
         }
     }
 
+    pub(crate) fn identity(&self) -> u64 {
+        self.identity
+    }
+
     /// Whether this session can continue exchanging messages.
     pub fn is_usable(&self) -> bool {
         !self.ended

@@ -93,64 +93,7 @@ impl fmt::Display for Op {
     }
 }
 
-/// An operation on the local transport or subprocess.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum PipeOp {
-    /// Reading SFTP output.
-    ReadOutput,
-    /// Writing SFTP input.
-    WriteInput,
-    /// Flushing SFTP input.
-    FlushInput,
-    /// Shutting down SFTP input.
-    ShutdownInput,
-    /// Reading process stderr.
-    ReadStderr,
-    /// Waiting for the SFTP process.
-    Wait,
-    /// Killing the SFTP process.
-    Kill,
-    /// Reaping the SFTP process.
-    Reap,
-}
-
-impl fmt::Display for PipeOp {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::ReadOutput => "reading SFTP output",
-            Self::WriteInput => "writing SFTP input",
-            Self::FlushInput => "flushing SFTP input",
-            Self::ShutdownInput => "shutting down SFTP input",
-            Self::ReadStderr => "reading process stderr",
-            Self::Wait => "waiting for the SFTP process",
-            Self::Kill => "killing the SFTP process",
-            Self::Reap => "reaping the SFTP process",
-        })
-    }
-}
-
-/// The deadline that expired.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Timeout {
-    /// Connecting to the server.
-    Connect,
-    /// The deadline for the session has passed.
-    Deadline,
-    /// No progress from the server.
-    Idle,
-}
-
-impl fmt::Display for Timeout {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Connect => "connecting to the server",
-            Self::Deadline => "the deadline for the session has passed",
-            Self::Idle => "no progress from the server",
-        })
-    }
-}
+pub use straumr_diagnostics::{SftpPipeOp as PipeOp, SftpTimeout as Timeout};
 
 /// An operation on the local source or sink of a transfer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -637,12 +580,10 @@ pub struct PipeFailure {
 
 impl PipeFailure {
     pub(crate) fn new(operation: PipeOp, error: io::Error) -> Self {
-        if matches!(operation, PipeOp::ReadOutput | PipeOp::ReadStderr) {
-            straumr_diagnostics::report!(straumr_diagnostics::Event::SftpReadFailed {
-                stderr: operation == PipeOp::ReadStderr,
-                kind: error.kind(),
-            });
-        }
+        straumr_diagnostics::report!(straumr_diagnostics::Event::SftpPipeFailed {
+            op: operation,
+            kind: error.kind(),
+        });
         Self {
             operation,
             source: error.into(),

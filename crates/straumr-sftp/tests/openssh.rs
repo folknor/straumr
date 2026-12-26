@@ -334,9 +334,16 @@ fn paths_with_every_special_character_are_taken_literally() {
 #[test]
 fn unknown_and_changed_host_keys_are_refused() {
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use straumr_diagnostics::{Event, SftpEnd};
+    thread_local! {
+        static ENDS: std::cell::RefCell<Vec<SftpEnd>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
     static ACCEPTED: AtomicUsize = AtomicUsize::new(0);
     straumr_diagnostics::set_observer(|event| {
-        if event == straumr_diagnostics::Event::SftpHostKeyAccepted {
+        if let Event::SftpEnded { reason, .. } = event {
+            ENDS.with_borrow_mut(|ends| ends.push(reason));
+        }
+        if event == Event::SftpHostKeyAccepted {
             ACCEPTED.fetch_add(1, Ordering::Relaxed);
         }
     })
@@ -363,11 +370,15 @@ fn unknown_and_changed_host_keys_are_refused() {
                     let marked = failure.message.to_string_lossy().contains("():");
                     assert!(!marked, "{failure}");
                     assert!(failure.exit_code == Some(255));
+                    assert_eq!(ENDS.take(), [SftpEnd::HostKey]);
                 }
                 error => panic!("{known}: {error}"),
             }
         }
     }
+    let stranger = world.config(world.key("stranger", None));
+    assert!(matches!(connect(&stranger), Err(Error::Authentication(_))));
+    assert_eq!(ENDS.take(), [SftpEnd::Authentication]);
     // Nothing was written by the refusals.
     assert_eq!(fs::read(world.dir.path("empty")).unwrap(), b"");
 
@@ -380,6 +391,10 @@ fn unknown_and_changed_host_keys_are_refused() {
     let started = Instant::now();
     while ACCEPTED.load(Ordering::Relaxed) == 0 {
         assert!(started.elapsed() < Duration::from_secs(10), "not reported");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "wait for the stderr collector thread"
+        )]
         thread::sleep(Duration::from_millis(5));
     }
     drop(session);

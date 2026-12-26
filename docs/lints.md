@@ -81,7 +81,9 @@ the root's. It bans every open of a
 local file but the one in `local::open_regular`, since opening a named pipe can wait for
 ever. In `straumr-sftp` the process environment is read at SSH preparation.
 The working directory is read there for relative paths and separately when
-binding a local transfer path.
+binding a local transfer path. The crate also bans `std::thread::sleep` and
+`tokio::time::sleep` for session waits. The orphan reaper runs independently of every
+session and runtime, so it can sleep between checks of a killed process.
 
 ## Clocks
 

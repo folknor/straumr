@@ -111,7 +111,7 @@ impl Child {
             |killed| {
                 drop(runtime.spawn(async move {
                     if let Err(error) = ended(&killed.0).await {
-                        crate::process::report_stop_failure(&error);
+                        crate::process::report_reap_failure(error);
                     }
                 }));
             },
@@ -257,11 +257,15 @@ mod orphans {
             // The observer is somebody else's code.
             drop(orphans);
             for error in lost {
-                crate::process::report_stop_failure(&error);
+                crate::process::report_reap_failure(error);
             }
             if done {
                 return;
             }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the orphan reaper outlives the runtime and has no session clock"
+            )]
             thread::sleep(pauses.pause());
         }
     }

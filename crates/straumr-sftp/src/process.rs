@@ -71,6 +71,7 @@ impl Tail {
 /// The observer and the waker are somebody else's code, which can ask here again.
 /// They are called without the lock.
 pub(crate) fn record(state: &Lock<ProcessFailure>, buf: &[u8], result: io::Result<usize>) -> bool {
+    let result = result.map_err(|error| PipeFailure::new(PipeOp::ReadStderr, error));
     let mut state = state.lock();
     let ended = state.record_read(buf, result);
     let new_host_key = state.login.as_mut().is_some_and(Login::take_new_host_key);
@@ -90,14 +91,28 @@ pub(crate) fn record(state: &Lock<ProcessFailure>, buf: &[u8], result: io::Resul
 /// Record the end of the process, and wake whoever waits for it.
 #[cfg(feature = "tokio")]
 pub(crate) fn record_end(state: &Lock<ProcessFailure>, end: io::Result<ExitStatus>) {
-    let mut state = state.lock();
-    state.observe_wait(end.map(Some));
+    let mut state = observe_wait(state, end.map(Some));
     let waker = state.waker.take();
     // As in `record`.
     drop(state);
     if let Some(waker) = waker {
         waker.wake();
     }
+}
+
+/// Report a failed wait before taking the lock, as for a failed read.
+pub(crate) fn observe_wait(
+    state: &Lock<ProcessFailure>,
+    result: io::Result<Option<ExitStatus>>,
+) -> std::sync::MutexGuard<'_, ProcessFailure> {
+    let result = result.map_err(|error| PipeFailure::new(PipeOp::Wait, error));
+    let mut state = state.lock();
+    match result {
+        Ok(Some(exit)) => state.exit = Some(exit),
+        Ok(None) => {}
+        Err(error) => state.wait_error = Some(error),
+    }
+    state
 }
 
 impl ProcessFailure {
@@ -122,9 +137,9 @@ impl ProcessFailure {
         self.login.as_ref().and_then(Login::verdict)
     }
 
-    fn record_read(&mut self, buf: &[u8], result: io::Result<usize>) -> bool {
+    fn record_read(&mut self, buf: &[u8], result: Result<usize, PipeFailure>) -> bool {
         let count = result.unwrap_or_else(|error| {
-            self.read_error = Some(PipeFailure::new(PipeOp::ReadStderr, error));
+            self.read_error = Some(error);
             0
         });
         self.push(&buf[..count]);
@@ -139,16 +154,6 @@ impl ProcessFailure {
         match &mut self.login {
             Some(login) => self.tail.push(&login.read(bytes)),
             None => self.tail.push(bytes),
-        }
-    }
-
-    pub(crate) fn observe_wait(&mut self, result: io::Result<Option<ExitStatus>>) {
-        match result {
-            Ok(Some(exit)) => self.exit = Some(exit),
-            Ok(None) => {}
-            Err(error) => {
-                self.wait_error = Some(PipeFailure::new(PipeOp::Wait, error));
-            }
         }
     }
 
@@ -225,35 +230,36 @@ pub(crate) fn stop<C>(
     kill: impl FnOnce(&mut C) -> io::Result<()>,
     reap: impl FnOnce(C),
 ) -> Option<PipeFailure> {
-    let mut failure = match try_wait(&mut child) {
+    let before = match try_wait(&mut child) {
         Ok(Some(_)) => return None,
         Ok(None) => None,
-        Err(error) => Some(PipeFailure::new(PipeOp::Reap, error)),
+        Err(error) => Some(error),
     };
     let refused = kill(&mut child).err();
-    let refusal = refused.as_ref().map(io::Error::kind);
-    if let Some(error) = refused {
-        failure.get_or_insert(PipeFailure::new(PipeOp::Kill, error));
-    }
-    match try_wait(&mut child) {
-        Ok(Some(_)) => {}
-        Ok(None) => reap(child),
-        Err(error) => {
-            failure.get_or_insert(PipeFailure::new(PipeOp::Reap, error));
+    let after = match try_wait(&mut child) {
+        Ok(Some(_)) => None,
+        result => {
             reap(child);
+            result.err()
         }
-    }
+    };
     straumr_diagnostics::report!(straumr_diagnostics::Event::SftpProcessStopRequested);
-    if let Some(kind) = refusal {
-        straumr_diagnostics::report!(straumr_diagnostics::Event::SftpProcessStopFailed { kind });
+    // Report every failure, even though the caller gets only the first.
+    let mut failure = None;
+    for (op, error) in [
+        (PipeOp::Reap, before),
+        (PipeOp::Kill, refused),
+        (PipeOp::Reap, after),
+    ] {
+        if let Some(error) = error {
+            failure.get_or_insert(PipeFailure::new(op, error));
+        }
     }
     failure
 }
 
-pub(crate) fn report_stop_failure(error: &io::Error) {
-    straumr_diagnostics::report!(straumr_diagnostics::Event::SftpProcessStopFailed {
-        kind: error.kind()
-    });
+pub(crate) fn report_reap_failure(error: io::Error) {
+    PipeFailure::new(PipeOp::Reap, error);
 }
 
 pub(crate) fn pipe_stdio(command: &mut std::process::Command) {
@@ -347,8 +353,8 @@ mod tests {
 
     #[test]
     fn wait_failure_and_stderr_end_are_both_required_for_completion() {
-        let mut state = ProcessFailure::default();
-        state.observe_wait(Err(io::ErrorKind::PermissionDenied.into()));
+        let state = Lock::new(ProcessFailure::default());
+        let mut state = observe_wait(&state, Err(io::ErrorKind::PermissionDenied.into()));
         assert!(!state.is_complete());
         assert!(!state.record_read(b"detail", Ok(6)));
         assert!(state.record_read(&[], Ok(0)));
@@ -370,6 +376,44 @@ mod tests {
             state.push(end.as_bytes());
             assert_eq!(state.failure().message.as_bytes().len(), STDERR_TAIL - 1);
         }
+    }
+
+    #[test]
+    fn process_events_run_unlocked_and_after_handing_off_the_child() {
+        use straumr_diagnostics::Event;
+        thread_local! {
+            static STATE: Lock<ProcessFailure> = Lock::new(ProcessFailure::default());
+            static REAPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+            static OPS: std::cell::RefCell<Vec<(PipeOp, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        straumr_diagnostics::set_observer(|event| {
+            if let Event::SftpPipeFailed { op, .. } = event {
+                STATE.with(|state| assert!(state.try_lock().is_some()));
+                OPS.with_borrow_mut(|ops| ops.push((op, REAPED.get())));
+            }
+        })
+        .unwrap();
+        STATE.with(|state| {
+            assert!(record(state, &[], Err(io::ErrorKind::InvalidData.into())));
+            assert!(observe_wait(state, Err(io::ErrorKind::PermissionDenied.into())).has_ended());
+        });
+        let failure = stop(
+            (),
+            |()| Err(io::ErrorKind::InvalidInput.into()),
+            |()| Err(io::ErrorKind::PermissionDenied.into()),
+            |()| REAPED.set(true),
+        );
+        assert_eq!(failure.unwrap().operation, PipeOp::Reap);
+        assert_eq!(
+            OPS.take(),
+            [
+                (PipeOp::ReadStderr, false),
+                (PipeOp::Wait, false),
+                (PipeOp::Reap, true),
+                (PipeOp::Kill, true),
+                (PipeOp::Reap, true)
+            ]
+        );
     }
 
     #[test]

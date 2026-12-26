@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use straumr_base::Lock;
+use straumr_diagnostics::{Event, SftpEnd, report};
 
 use straumr_time::Deadline;
 
@@ -42,6 +43,26 @@ use crate::types::{
     Publication, RemoteFile, SessionOptions, UploadCheckpoint, UploadOptions,
 };
 use crate::{ForeignText, PathPair, RemoteName, RemotePath, SymlinkTarget};
+
+fn end_reason(error: &Error) -> SftpEnd {
+    match error {
+        Error::Connect(_) => SftpEnd::Connect,
+        Error::HostKey(_) => SftpEnd::HostKey,
+        Error::Authentication(_) => SftpEnd::Authentication,
+        Error::TimedOut { limit, .. } => SftpEnd::TimedOut(*limit),
+        Error::Closed(_) => SftpEnd::Transport,
+        Error::Protocol(_) => SftpEnd::Protocol,
+        _ => SftpEnd::Local,
+    }
+}
+
+#[test]
+fn exhausting_the_cleanup_reserve_is_a_local_end() {
+    assert_eq!(
+        end_reason(&Error::LimitExceeded(Limit::Cleanup)),
+        SftpEnd::Local
+    );
+}
 
 enum End {
     Waiting(Deadline),
@@ -136,32 +157,42 @@ impl<T: Transport> Client<T> {
         if !client.is_usable() && result.is_ok() {
             result = Err(client.ended().await);
         }
-        match result.map_err(|fault| fault.error) {
+        let error = match result.map_err(|fault| fault.error) {
             Ok(()) => {
                 client.deadline = Deadline::NEVER;
                 client.idle_left = Some(client.options.idle_timeout.get());
-                Ok(client)
+                report!(Event::SftpStarted {
+                    session: client.session.identity()
+                });
+                return Ok(client);
             }
-            Err(Error::TimedOut { failure, .. }) => Err(Error::TimedOut {
+            Err(Error::TimedOut { failure, .. }) => Error::TimedOut {
                 limit: Timeout::Connect,
                 duration: Some(client.options.connect_timeout.get()),
                 failure,
-            }),
+            },
             // After the server has spoken SFTP, its messages can no longer be
             // those of ssh about the login.
-            Err(Error::Closed(failure)) if client.session.is_ready() => {
-                Err(Error::Connect(failure))
-            }
+            Err(Error::Closed(failure)) if client.session.is_ready() => Error::Connect(failure),
             Err(Error::Closed(failure)) => {
                 let verdict = ssh.and_then(|ssh| ssh.lock().verdict());
-                Err(match verdict {
+                match verdict {
                     Some(Verdict::HostKey) => Error::HostKey(failure),
                     Some(Verdict::Denied) => Error::Authentication(failure),
                     None => Error::Connect(failure),
-                })
+                }
             }
-            Err(error) => Err(error),
-        }
+            Err(error) => error,
+        };
+        client.report_end(end_reason(&error));
+        Err(error)
+    }
+
+    fn report_end(&self, reason: SftpEnd) {
+        report!(Event::SftpEnded {
+            session: self.session.identity(),
+            reason,
+        });
     }
 
     async fn handshake(&mut self) -> Res<()> {
@@ -350,6 +381,16 @@ impl<T: Transport> Client<T> {
                 End::Finished(error)
             }
         });
+        // Opening has its own deadline and can still learn the SSH verdict from
+        // the last words. Only start knows the error it will hand to the caller.
+        if self.idle_left.is_some()
+            && let Some(end) = &self.end
+        {
+            self.report_end(match end {
+                End::Finished(error) => end_reason(error),
+                End::Waiting(_) => SftpEnd::Transport,
+            });
+        }
     }
 
     fn poll_words(&mut self, cx: &mut Context<'_>) -> Poll<()> {
@@ -1379,6 +1420,9 @@ impl<T: Transport> Client<T> {
             }
             self.die();
             self.transport.abort();
+            if self.end.is_none() {
+                self.report_end(SftpEnd::Closed);
+            }
             // The observer is somebody else's code, and the process is stopped by now.
             if late {
                 straumr_diagnostics::report!(straumr_diagnostics::Event::SftpShutdownTimedOut {
@@ -1401,8 +1445,12 @@ impl<T: Transport> Client<T> {
     }
 
     pub(crate) fn abort(&mut self) {
+        let open = self.is_usable();
         self.die();
         self.transport.abort();
+        if open {
+            self.report_end(SftpEnd::Dropped);
+        }
     }
 }
 

@@ -99,8 +99,7 @@ impl Process {
         // A waker is somebody else's code. It is cloned and dropped outside
         // the lock.
         let waker = cx.waker().clone();
-        let mut state = self.stderr.lock();
-        state.observe_wait(exit);
+        let mut state = crate::process::observe_wait(&self.stderr, exit);
         if enough(&state) {
             return Poll::Ready(());
         }
@@ -294,8 +293,7 @@ impl Transport for Pipes {
         let mut failure = Failure::default();
         if let Some(process) = &mut self.process {
             let exit = process.child.try_wait();
-            let mut state = process.stderr.lock();
-            state.observe_wait(exit);
+            let mut state = crate::process::observe_wait(&process.stderr, exit);
             failure = state.last_words();
         }
         failure.io = self.failure.clone().or(failure.io);

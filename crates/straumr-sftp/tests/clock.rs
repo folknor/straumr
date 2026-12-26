@@ -74,6 +74,10 @@ fn a_clock_that_stands_still_ends_nothing() {
     let mut sftp = scripted(options, |read, write| {
         write.write_all(&version(&[]))?;
         let request = read_request(read)?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the test peer stalls while the session clock stands still"
+        )]
         std::thread::sleep(Duration::from_millis(50));
         write.write_all(&attrs(request.id, 1, 1))
     })

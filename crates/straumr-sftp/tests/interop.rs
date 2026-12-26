@@ -599,6 +599,7 @@ fn probe(marker: &std::path::Path) -> String {
             started.elapsed() < Duration::from_secs(3),
             "the probe did not run"
         );
+        #[expect(clippy::disallowed_methods, reason = "wait for the probe process")]
         std::thread::sleep(Duration::from_millis(10));
     }
 }

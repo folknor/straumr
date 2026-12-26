@@ -466,6 +466,10 @@ mod tests {
                 assert!(begun.elapsed() < Duration::from_secs(20), "no gate");
                 std::thread::yield_now();
             }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "give the file opener time to run on another thread"
+            )]
             std::thread::sleep(Duration::from_millis(30));
             assert!(!other.is_finished());
             if !upload {

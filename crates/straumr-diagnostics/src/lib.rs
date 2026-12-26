@@ -14,6 +14,88 @@ mod thread;
 #[doc(hidden)]
 pub use thread::NamedThread;
 
+/// An operation on the local transport or subprocess.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SftpPipeOp {
+    /// Reading SFTP output.
+    ReadOutput,
+    /// Writing SFTP input.
+    WriteInput,
+    /// Flushing SFTP input.
+    FlushInput,
+    /// Shutting down SFTP input.
+    ShutdownInput,
+    /// Reading process stderr.
+    ReadStderr,
+    /// Waiting for the SFTP process.
+    Wait,
+    /// Killing the SFTP process.
+    Kill,
+    /// Reaping the SFTP process.
+    Reap,
+}
+
+impl std::fmt::Display for SftpPipeOp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::ReadOutput => "reading SFTP output",
+            Self::WriteInput => "writing SFTP input",
+            Self::FlushInput => "flushing SFTP input",
+            Self::ShutdownInput => "shutting down SFTP input",
+            Self::ReadStderr => "reading process stderr",
+            Self::Wait => "waiting for the SFTP process",
+            Self::Kill => "killing the SFTP process",
+            Self::Reap => "reaping the SFTP process",
+        })
+    }
+}
+
+/// The deadline that expired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SftpTimeout {
+    /// Connecting to the server.
+    Connect,
+    /// The deadline for the session has passed.
+    Deadline,
+    /// No progress from the server.
+    Idle,
+}
+
+impl std::fmt::Display for SftpTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Connect => "connecting to the server",
+            Self::Deadline => "the deadline for the session has passed",
+            Self::Idle => "no progress from the server",
+        })
+    }
+}
+
+/// What ended an SFTP client session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SftpEnd {
+    /// The transport ended during opening without a more specific verdict.
+    Connect,
+    /// SSH refused the host key.
+    HostKey,
+    /// SSH reported a login refusal.
+    Authentication,
+    TimedOut(SftpTimeout),
+    /// The transport ended after opening.
+    Transport,
+    /// The client rejected a protocol message.
+    Protocol,
+    /// A local failure prevented further work.
+    Local,
+    /// The caller finished closing the session.
+    Closed,
+    /// The caller dropped a session that was still open.
+    Dropped,
+}
+
 /// A diagnostic emitted by a member of the straumr family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -280,12 +362,18 @@ pub enum Event {
     ServerTaskPanicked,
     SftpCloseRefused,
     SftpHostKeyAccepted,
-    SftpProcessStopFailed {
-        kind: std::io::ErrorKind,
+    /// A driver finished opening a usable session.
+    SftpStarted {
+        session: u64,
+    },
+    /// The first end of a session, including a failed opening.
+    SftpEnded {
+        session: u64,
+        reason: SftpEnd,
     },
     SftpProcessStopRequested,
-    SftpReadFailed {
-        stderr: bool,
+    SftpPipeFailed {
+        op: SftpPipeOp,
         kind: std::io::ErrorKind,
     },
     /// Closing a session took longer than it may, and its process was killed if it
@@ -653,8 +741,7 @@ impl Event {
             | Self::ServerSocketCleanupFailed { .. }
             | Self::SftpCloseRefused
             | Self::SftpHostKeyAccepted
-            | Self::SftpProcessStopFailed { .. }
-            | Self::SftpReadFailed { .. }
+            | Self::SftpPipeFailed { .. }
             | Self::SftpShutdownTimedOut { .. }
             | Self::SftpUploadTemporaryRetained { .. }
             | Self::ThreadStartFailed { .. }
@@ -699,6 +786,8 @@ impl Event {
             | Self::ServerStopping { .. }
             | Self::ServerStubFailed { .. }
             | Self::ServerStubUnmatched
+            | Self::SftpStarted { .. }
+            | Self::SftpEnded { .. }
             | Self::SftpProcessStopRequested
             | Self::TlsCertificateRejected { .. }
             | Self::TlsCrlSkipped { .. }

@@ -4,9 +4,9 @@ use std::io::{self, ErrorKind};
 use std::pin::Pin;
 use std::sync::Mutex;
 use std::task::{Context, Poll};
-use straumr_diagnostics::Event;
-use straumr_sftp::{SessionOptions, Sftp};
-use tokio::io::{AsyncRead, ReadBuf};
+use straumr_diagnostics::{Event, SftpEnd};
+use straumr_sftp::{Error, PipeOp, RemotePath, SessionOptions, Sftp, Timeout};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 struct Broken(bool);
 
@@ -35,9 +35,133 @@ impl AsyncRead for Broken {
     }
 }
 
+static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
+
+fn events() -> Vec<Event> {
+    std::mem::take(&mut *EVENTS.lock().unwrap())
+}
+
+struct FailedInput(PipeOp);
+
+impl FailedInput {
+    fn attempt<T>(&self, op: PipeOp, value: T) -> Poll<io::Result<T>> {
+        Poll::Ready(if self.0 == op {
+            Err(io::Error::new(ErrorKind::BrokenPipe, "private detail"))
+        } else {
+            Ok(value)
+        })
+    }
+}
+
+impl AsyncWrite for FailedInput {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.attempt(PipeOp::WriteInput, bytes.len())
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.attempt(PipeOp::FlushInput, ())
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.attempt(PipeOp::ShutdownInput, ())
+    }
+}
+
+async fn session_events() {
+    use straumr_sftp::tokio::Sftp;
+    const VERSION: &[u8] = &[0, 0, 0, 5, 2, 0, 0, 0, 3];
+    let open = |read| Sftp::from_io(read, tokio::io::sink(), SessionOptions::default());
+    let (read, _peer) = tokio::io::duplex(64);
+    assert!(matches!(
+        open(read).await,
+        Err(Error::TimedOut {
+            limit: Timeout::Connect,
+            ..
+        })
+    ));
+    assert!(matches!(
+        events().as_slice(),
+        [Event::SftpEnded {
+            reason: SftpEnd::TimedOut(Timeout::Connect),
+            ..
+        }]
+    ));
+
+    for reason in [
+        SftpEnd::Closed,
+        SftpEnd::Dropped,
+        SftpEnd::Transport,
+        SftpEnd::Protocol,
+        SftpEnd::TimedOut(Timeout::Idle),
+        SftpEnd::TimedOut(Timeout::Deadline),
+    ] {
+        let (read, mut peer) = tokio::io::duplex(64);
+        peer.write_all(VERSION).await.unwrap();
+        let mut client = open(read).await.unwrap();
+        match reason {
+            SftpEnd::Closed => client.close().await.unwrap(),
+            SftpEnd::Dropped => drop(client),
+            _ => {
+                match reason {
+                    SftpEnd::Transport => drop(peer),
+                    SftpEnd::Protocol => peer.write_all(VERSION).await.unwrap(),
+                    SftpEnd::TimedOut(Timeout::Deadline) => {
+                        client.set_deadline(std::time::Duration::ZERO);
+                    }
+                    _ => {}
+                }
+                let path = RemotePath::new("/").unwrap();
+                let error = client.stat(&path).await.unwrap_err();
+                match error {
+                    Error::Closed(_) => assert_eq!(reason, SftpEnd::Transport),
+                    Error::Protocol(_) => assert_eq!(reason, SftpEnd::Protocol),
+                    Error::TimedOut { limit, .. } => assert_eq!(reason, SftpEnd::TimedOut(limit)),
+                    other => panic!("{other:?}"),
+                }
+                assert!(matches!(client.stat(&path).await, Err(Error::Disconnected)));
+                drop(client);
+            }
+        }
+        let seen = events();
+        assert!(
+            matches!(seen.as_slice(), [
+            Event::SftpStarted {session},
+            Event::SftpEnded {session: ended, reason: actual}
+        ] if session == ended && *actual == reason),
+            "{seen:?}"
+        );
+    }
+
+    for op in [
+        PipeOp::WriteInput,
+        PipeOp::FlushInput,
+        PipeOp::ShutdownInput,
+    ] {
+        let result = Sftp::from_io(VERSION, FailedInput(op), SessionOptions::default()).await;
+        if op == PipeOp::ShutdownInput {
+            result.unwrap().close().await.unwrap_err();
+        } else {
+            result.unwrap_err();
+        }
+        let seen = events();
+        let failure = Event::SftpPipeFailed {
+            op,
+            kind: ErrorKind::BrokenPipe,
+        };
+        assert_eq!(
+            seen.iter().filter(|e| **e == failure).count(),
+            1,
+            "{seen:?}"
+        );
+    }
+}
+
 #[test]
-fn both_drivers_report_a_failed_read_and_a_late_close() {
-    static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
+fn both_drivers_report_session_and_pipe_events() {
     straumr_diagnostics::set_observer(|event| EVENTS.lock().unwrap().push(event)).unwrap();
     let check = |error: straumr_sftp::Error| {
         assert_eq!(
@@ -45,13 +169,19 @@ fn both_drivers_report_a_failed_read_and_a_late_close() {
             "private detail"
         );
         assert!(!format!("{error:?}").contains("private detail"));
-        assert_eq!(
-            std::mem::take(&mut *EVENTS.lock().unwrap()),
-            [Event::SftpReadFailed {
-                stderr: false,
-                kind: ErrorKind::InvalidData,
-            }]
-        );
+        assert!(matches!(
+            events().as_slice(),
+            [
+                Event::SftpPipeFailed {
+                    op: PipeOp::ReadOutput,
+                    kind: ErrorKind::InvalidData,
+                },
+                Event::SftpEnded {
+                    reason: SftpEnd::Connect,
+                    ..
+                }
+            ]
+        ));
     };
     check(Sftp::from_io(Broken(true), io::sink(), None, SessionOptions::default()).unwrap_err());
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -70,6 +200,13 @@ fn both_drivers_report_a_failed_read_and_a_late_close() {
         }
     });
 
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap()
+        .block_on(session_events());
+
     #[cfg(unix)]
     {
         let timeout = std::time::Duration::from_millis(100);
@@ -87,7 +224,7 @@ fn both_drivers_report_a_failed_read_and_a_late_close() {
             command
         };
         let check = || {
-            let events = std::mem::take(&mut *EVENTS.lock().unwrap());
+            let events = events();
             let late = Event::SftpShutdownTimedOut { timeout };
             assert_eq!(events.iter().filter(|event| **event == late).count(), 1);
         };

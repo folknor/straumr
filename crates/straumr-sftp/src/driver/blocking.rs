@@ -424,9 +424,7 @@ impl Process {
     /// Look at the process and at what is known of it.
     fn observe(&mut self) -> MutexGuard<'_, ProcessFailure> {
         let result = self.child.try_wait();
-        let mut state = self.stderr.lock();
-        state.observe_wait(result);
-        state
+        crate::process::observe_wait(&self.stderr, result)
     }
 }
 
@@ -491,7 +489,7 @@ impl Pipes {
                     Chore::Reap(mut child) => {
                         drop(collector);
                         if let Err(error) = child.wait() {
-                            crate::process::report_stop_failure(&error);
+                            crate::process::report_reap_failure(error);
                         }
                         return;
                     }
@@ -579,9 +577,7 @@ impl Pipes {
             }
             self.wait(deadline, None);
         }
-        Ok(self.wait_for_process(deadline, |process| {
-            !matches!(process.child.try_wait(), Ok(None))
-        }))
+        Ok(self.wait_for_process(deadline, |process| process.observe().has_ended()))
     }
 
     /// Ask until `done` or `deadline`, once at least. Whether it is done. The standard library

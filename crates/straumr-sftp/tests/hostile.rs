@@ -1285,6 +1285,10 @@ fn a_lost_connection_is_noticed_before_the_source_is_read_again() {
             self.0 += 1;
             assert!(self.0 < 20, "still reading long after the end");
             // Give the real pipe reader time to observe EOF on another thread.
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "give the pipe reader time to observe EOF"
+            )]
             std::thread::sleep(Duration::from_millis(50));
             Ok(buf.len())
         }
