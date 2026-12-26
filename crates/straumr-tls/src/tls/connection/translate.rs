@@ -38,13 +38,30 @@ impl Platform {
         }
     }
     fn ask(&self, peer: &super::super::PeerCertificates<'_>) -> Result<(), VerifierError> {
+        let explained = |answer| self.explained(peer.chain.leaf(), answer);
         match &self.verifier {
-            PlatformVerifier::Opaque(verifier) => verifier.verify(peer),
+            PlatformVerifier::Opaque(verifier) => verifier.verify(peer).map_err(explained),
             #[cfg(feature = "system-trust")]
             PlatformVerifier::System(verifier) => {
-                let path = verifier.accepted_path(peer)?;
+                let path = verifier.accepted_path(peer).map_err(explained)?;
+                // This says itself what is wrong.
                 crate::system::judge(peer, &path, &self.issuers, &self.policy)
             }
+        }
+    }
+    /// The answer of a verifier that cannot say that a leaf signed itself. Look at the
+    /// certificate then, but only for an answer that is about the chain as a whole or about
+    /// its leaf, and that says no more than that the issuer is unknown.
+    fn explained(&self, leaf: &[u8], answer: VerifierError) -> VerifierError {
+        match answer {
+            VerifierError::Refused(refusal)
+                if issuer_unknown(&refusal)
+                    && crate::x509::Certificate::parse_der(leaf)
+                        .is_ok_and(|c| super::super::pki::is_self_signed(&c, &self.policy)) =>
+            {
+                VerifierError::Refused(refusal.with_reason(CertificateReason::SelfSigned).at(0))
+            }
+            answer => answer,
         }
     }
 }
@@ -70,19 +87,7 @@ impl CertificateVerifier for Platform {
             NameCheck::Required
         };
         super::super::pki::platform_leaf(leaf, name, check, self.supplied(leaf))?;
-        self.ask(peer).map_err(|answer| match answer {
-            // The verifier did not say it, so look at the certificate. Only for
-            // an answer that is about the chain as a whole or about its leaf,
-            // and that says no more than that the issuer is unknown.
-            VerifierError::Refused(refusal)
-                if issuer_unknown(&refusal)
-                    && crate::x509::Certificate::parse_der(leaf)
-                        .is_ok_and(|c| super::super::pki::is_self_signed(&c, &self.policy)) =>
-            {
-                VerifierError::Refused(refusal.with_reason(CertificateReason::SelfSigned).at(0))
-            }
-            answer => answer,
-        })
+        self.ask(peer)
     }
 }
 
@@ -110,7 +115,6 @@ impl ClientEngines {
         settings: &ClientSettings,
         trust: &ServerAuth,
         resolved: Resolved<ClientPlan>,
-        rng: Arc<dyn EntropySource>,
     ) -> Self {
         let Resolved {
             plan,
@@ -152,7 +156,7 @@ impl ClientEngines {
             offer: Arc::new(Offer::of(&plan)),
             plan,
             signer: identity.and_then(|id| id.signer().cloned()),
-            rng,
+            rng: Arc::clone(&common.rng),
         }
     }
 
@@ -239,11 +243,7 @@ pub(crate) struct ServerEngines {
 }
 
 impl ServerEngines {
-    pub(crate) fn new(
-        settings: &ServerSettings,
-        resolved: Resolved<ServerPlan>,
-        rng: Arc<dyn EntropySource>,
-    ) -> Self {
+    pub(crate) fn new(settings: &ServerSettings, resolved: Resolved<ServerPlan>) -> Self {
         let Resolved {
             plan,
             signatures,
@@ -297,7 +297,7 @@ impl ServerEngines {
             plan,
             engine,
             signer: identity.identity().signer().cloned(),
-            rng,
+            rng: Arc::clone(&common.rng),
             common: shared,
         }
     }

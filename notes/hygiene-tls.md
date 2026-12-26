@@ -28,43 +28,6 @@ Since then the cryptography has become `straumr-crypto`. Where an entry gives pa
 
 ---
 
-## TLS-002 - One reader each for "signed object", "Extensions" and "AlgorithmIdentifier"
-
-*From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-
-`Certificate`, `CertificationRequest`, `CertificateRevocationList` and `OcspResponse` each have their own `from_der`
-envelope check, `from_pem`, `to_pem`, `parts()`, `signature_algorithm_oid`, `signature_algorithm`, and a verify function.
-Below that there are eight walkers of `Extensions` (TLS-003) and about ten readers of an `AlgorithmIdentifier` (TLS-005). They have
-drifted apart in what they refuse. Move: a borrowed `Signed<'a> { tbs, algorithm, signature }`, an
-`Extensions<'a>` reader that owns framing, emptiness, duplicates and the count limit, and an
-`AlgorithmIdentifier<'a> { oid, parameters }`. The four types become thin. Enforce: a text rule that
-`read_default_false_boolean` is called in the one module that owns `Extensions` is enough to catch a ninth walker.
-
-Bench: PARTLY - `brokkr bench x509-parse --case all` and `brokkr bench crl-ingest --size 5k-random,5k-reasons`, wall, and kv.allocations_per_op with `--build allocations`; in context `web-verify --staple all`. Missed: the reader of certification requests, and what each reader refuses.
-
-## TLS-003 - Eight walkers of `Extensions`, which no longer agree
-
-*From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-
-| Where | Duplicate refused | Empty refused | Count limit | Trailing bytes refused |
-|---|---|---|---|---|
-| `Certificate::read_extensions` | yes | yes | 64 | yes |
-| `CertificationRequest::walk_extension_requests` | yes | yes | 64 | yes |
-| `CertificateRevocationList::validate_extensions` | yes | yes | 32 | yes |
-| `CertificateRevocationList::each_entry` | yes | **no** | 32 | yes |
-| `CertificateRevocationList::crl_number` | relies on the third | | | |
-| `ocsp::reject_unknown_critical_exts` | **no** | **no** | **no** | yes |
-| `OcspResponse::nonce` | **no**, first wins | **no** | **no** | **no** |
-| `sct::rebuild_tbs_without` | **no** | drops the field | **no** | partly |
-
-The comments in the first four explain at length why a duplicate must be refused ("two parsers that disagree on which copy
-wins"). The two of OCSP, also a signed object, do not do it: a response with two nonces is accepted, and `nonce()` returns
-the first. `nonce()` calls neither `ext.finish()` nor `outer_ext.finish()`. `checked_status` calls `responses()` first,
-which covers the trailing bytes but not the duplicates; a direct caller of the public `nonce()` gets neither.
-Move: the rewrite in TLS-002. Enforce: see TLS-002.
-
-Bench: PARTLY - `brokkr bench crl-ingest --size 5k-random,5k-reasons` (the two differ only by an extension on each entry) and `brokkr bench x509-parse --case crl,ocsp,cert-leaf-read`, wall, and kv.allocations_per_op with `--build allocations`. Missed: `nonce()`, `crl_number()`, `rebuild_tbs_without` and requests; no input has a duplicate or an empty list.
-
 ## TLS-004 - The builders of extensions silently make values that no reader takes, or drop what they were given
 
 *From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
@@ -86,47 +49,19 @@ exists and rules out the first). Enforce: signatures, plus one round-trip test p
 
 Bench: N/A
 
-## TLS-005 - A dozen readers of `AlgorithmIdentifier`, and one unknown curve with two names
+## TLS-005 - The RSA half still reads and writes its own `AlgorithmIdentifier`
 
-*From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
+*Paths relative to `crates/straumr-crypto/src/`.*
 
-Read separately in `SignatureAlgorithmIdentifier::from_der`, `sigalg::algid_oid`, `uses_broken_hash`,
-`checked.rs::read_opaque_algorithm`, `straumr-crypto/src/keys/pss.rs::decode_hash_algid`, `from_spki_der_with_rsa_policy`, inline in
-`ocsp.rs::read_single_response`, `PrivateKeyInfo::parse`, `ParameterSet::read` in `straumr-crypto/src/mldsa/encoding.rs`, and three places in
-`pbes2.rs`. `algid_oid` does not call `finish` on anything, so it accepts bytes behind the element.
-`PssParams::decode` and `sigalg::pss_uses_broken_hash` read the same `RSASSA-PSS-params` twice; there the second copy has
-a reason (it has to understand what the first refuses), and nothing but the comment keeps the two in step.
+`der::AlgorithmIdentifier` reads one everywhere else, and `der::algorithm_identifier` writes it. In `rsa/codec.rs`,
+`to_pkcs8_der` still puts one together from `encode_oid` and `encode_null`, and the PKCS#8 reader there compares
+`PrivateKeyInfo::alg_params` with the bytes of a NULL. For that reader `PrivateKeyInfo` in `der/pkcs8.rs` has `alg_oid` and
+`alg_params` in place of the identifier. `rsa/` was in other hands when the rest was done.
 
-Written separately in `der::algorithm_identifier`, `ocsp::ocsp_hash_algid` (the same function with `null_params = true`),
-`BoxedRsaPrivateKey::to_pkcs8_der`, `ParameterSet::algorithm`, `encode_curve_private_key`, the X25519 arm of `to_spki_der` and
-`pbes2::encode_pbkdf2_algid`.
+Move: `algorithm_identifier(RSA_ENCRYPTION, true)` for the writer, a field `algorithm: AlgorithmIdentifier` in `PrivateKeyInfo`, and
+`algorithm.null()` for the reader. `ec/boxed.rs`, `ec/x25519.rs` and `keys/private.rs` follow.
 
-The divergence that a user sees: a public key on a curve that is not supported is `Error::UnsupportedAlgorithm`
-(`from_spki_der_with_rsa_policy`), and a private key on the same curve is `Error::Ec(Malformed)`, because
-`CurveId::from_ec_parameters_der` maps an unknown OID to `Malformed` (documented there). `AnyPrivateKey::from_pkcs8_der` promises
-the opposite: "An algorithm this crate does not support ... yields `Error::UnsupportedAlgorithm`, in the envelope as in the
-key". Whoever loads a secp256k1 key is told that it is damaged. Move: the rewrite in TLS-002, and an `Unsupported` variant in `ec::Error`.
-Enforce: a test over the unsupported curves whose OIDs `x509::oid` already has under `cfg(test)`, for both halves.
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-*An unsupported curve is "unsupported" in a certificate and "malformed" in a key.*
-
-`AnyPublicKey::from_spki_der` answers an EC key on an unknown curve with
-`UnsupportedAlgorithm`. `CurveId::from_ec_parameters_der` answers the same OID
-with `ec::Error::Malformed`, and all private key parsers go through it. So loading
-a well-formed secp256k1 or Brainpool key file says "malformed elliptic-curve
-encoding", and the operator looks for damage in a file that is fine. If the same
-curve is written with explicit parameters, the answer is a third one,
-`InvalidInput`.
-
-Add `ec::Error::UnsupportedCurve`, return it from all three, and map it to
-`UnsupportedAlgorithm` in `x509`. A table test over the curves in
-`straumr-crypto/testdata/ec-explicit` and their OIDs, for both parsers, would hold it.
-
-`BoxedEcdsaPrivateKey::from_pkcs8_der` has the same fault for a key of another
-type: an RSA key gives `Malformed`.
-
-Bench: PARTLY - `brokkr bench x509-parse --case cert-leaf-read,ocsp`, `brokkr bench key-load --key all` and `brokkr bench cert-issue --work prepare`, wall, and kv.allocations_per_op with `--build allocations`, for the cost of common readers and writers. Missed: the error for an unsupported curve, which is no measurement.
+Bench: N/A
 
 ## TLS-006 - `Error::Malformed` says nothing, some two hundred times
 
@@ -306,27 +241,6 @@ the number. Move: with TLS-012, `ParseLimit` can say it, and the table in `docs/
 that finds each number of `VERIFY_LIMITS` in that section, as `public_suffix.rs` reads its notice and generator.
 
 Bench: N/A
-
-## TLS-021 - How strict a version field or an empty list is depends on the object
-
-*From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-
-- Explicit v1 is refused in a certificate, accepted in a CRL (`[0]` for v1) and accepted in an OCSP response (documented there).
-- Extensions in a v1 certificate are refused "historically a downgrade vector". In a CRL without a version they are read:
-  `tbs_after_algid` checks the number and forgets it. RFC 5280 section 5.1.2.1 asks for v2 then.
-- `revokedCertificates` that is there and empty is accepted; section 5.1.2.6 has it left out. `crlEntryExtensions` likewise (TLS-003).
-- A critical `invalidityDate` in a CRL entry is passed over as a "recognized, non-critical hint". A critical `cRLNumber` or
-  `authorityKeyIdentifier` is refused, since the RFC wants those non-critical. It wants that of `invalidityDate` too.
-- `CrlBuilder` refuses an empty issuer. `CertificateRevocationList::from_der` does not look at the issuer at all, though its
-  type says "a CRL whose entries cannot be read ... never exists"; `CrlStore::add` finds an unreadable one, and an empty one passes.
-- The CRL's version check is written twice, in `tbs_after_algid` and `inner_signature_algid_der`. The certificate's version is skipped
-  unread in three walkers (`tbs_after_algid`, `serial_number`, `inner_signature_algid_der`) and read in a fourth.
-
-None of these admits a revoked certificate as far as I can tell. They are disagreements about what a well-formed object is. Move: the rewrite in TLS-002, and
-a `Frame::read` for CRLs as there is one for certificates. Enforce: one table-driven test over all four objects with the
-same faults.
-
-Bench: PARTLY - `brokkr bench crl-ingest --size 5k-random,5k-reasons` and `brokkr bench x509-parse --case crl,ocsp`, wall: what stricter checks and a `Frame::read` for CRLs cost. Missed: the disagreements themselves, since every input is well-formed.
 
 ## TLS-022 - Four rules for a v2 PKCS#8 envelope, and a second parser
 
@@ -893,22 +807,20 @@ Enforced by: `disallowed_methods` for `Instant::now` in this crate, with an `#[e
 
 Bench: PARTLY - `brokkr bench tls-connect --signer polled --driver blocking,tokio,futures-io`, record.child.signer_done_to_resume_p50_us and kv.resumes_per_handshake: that the pauses stay as they are when their clock changes. Missed: a manual or paused clock, which is for a test.
 
-## TLS-101 - A blocked platform check leaves a thread for every attempt
+## TLS-101 - No event says that certificate checks hang
 
-*From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
+*Paths relative to `crates/straumr-tls/src/`.*
 
-A handshake whose verifier blocks starts a thread of its own (`Worker::new` in `stream/reactorless.rs`). Dropping the future does
-not end the check, as documented: the thread stays until the verifier returns. `SystemTrust` on Windows and macOS is such a verifier, and
-can wait on the network for revocation or missing roots. If that hangs, every connect
-timeout leaves another thread behind, and a client that tries again, or a pool with many origins, adds one with
-each try. Nothing counts or bounds them, and no event says that it happens. straumr-proxy has a quarantine for the
-same situation with PAC scripts (`ProxyPacWorkerQuarantined`).
+The threads for verifiers that block have two limits (`Checks` in `stream/crew.rs`), and a handshake that is refused for them
+fails with `VerifierUnavailable` over a `VerifierLimit`. Only that error says it, to whoever made the handshake. An operator who
+sees nothing but the log does not hear that 64 threads hang, which is the kind of thing that `ProxyPacWorkerQuarantined` is a warning
+for. straumr-diagnostics was in the hands of others when the limits came.
 
-Move: a bounded pool for verifier checks in the crate, with an error (`VerifierUnavailable`) and an event when all
-places are taken by checks nobody waits for any more. Enforced by: a test with a verifier that never returns and N cancelled handshakes, counting live
-workers. From reading. How long the systems can really block was not measured.
+Move: a `Warn` event in `straumr-diagnostics`, reported by `Checks` with its lock released, once as the refusals begin and not for each,
+and again only after there was room. Say so in `docs/timeouts-and-errors.md`. Enforced by: the observer in `tests/abandoned_checks.rs`, which has a process of its own.
 
-Bench: COVERED - `brokkr bench tls-connect --side client --verifier blocking --abandoned 64 --concurrent 16 --count 2000`, record.child.threads_at_start, threads_at_end and stuck_at_end: now a thread for each abandoned check, with a pool at most its size, and then refused, timed_out and stuck_refused say who paid. `--concurrent 256` without `--abandoned` gives verifier_threads. How long a real platform blocks needs Windows or macOS.
+With it, in files that were not free either: `CertificateVerifier::blocks` in `tls/config.rs` should say that its verifier needs a timeout
+of its own and leaves nothing changed on a thread that is used again, as `TlsStream::new_async` does.
 
 ## TLS-104 - The blocking and the asynchronous driver each have the rules of the stream
 

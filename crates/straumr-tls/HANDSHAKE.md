@@ -13,8 +13,8 @@ or is cancelled, discard the transport.
 While an external signer works, the asynchronous driver listens to the peer as well. A
 fatal alert or the end of the connection ends the handshake and drops the operation of the signer,
 so that nobody is asked for a signature that no one wants. A read that is pending must not
-keep the transport from writing. The signer's readiness descriptor is waited on by a
-thread of the handshake's own, which a cancelled handshake releases within one poll slice.
+keep the transport from writing. The signer's readiness descriptor is waited on by
+another thread, which a cancelled handshake releases within one poll slice.
 `TlsStream::new` waits for the signer alone, with no regard to the peer or to any timeout. On a
 thread `TlsStream::new_awaiting` does better: the caller waits for both, with a deadline if there
 is one. Either driver stops listening once the session has taken in 512 KiB, since a TLS 1.3 server
@@ -50,6 +50,20 @@ refused from then on. A `TlsStream` that loses its transport, a panic in that in
 no record is to be opened or sealed any more. A failed read alone does not count, since writes go on after it, nor
 does a failed write while input may still come. Data that could be read before still can, and so
 can what was negotiated. Two goodbyes without a failure change nothing for an exporter.
+
+A certificate verifier that says it blocks, as `SystemTrust` does on Windows and macOS, is asked
+on another thread by the asynchronous driver. Nothing can stop such a check. A handshake that is
+given up leaves it behind, with its thread and its session, until the verifier returns. The process
+has two limits on such threads, for all verifiers together. While 64 of them work for handshakes that
+were given up, no other handshake gets one, so attempts that are repeated against a system that hangs
+do not pile up. At most 1024 are at work at all, so that is the worst that handshakes given up
+together can leave.
+A handshake that needs one more fails with `Error::VerifierUnavailable`, whose source is a
+`VerifierLimit`, and the driver tries to tell the peer `internal_error`. It does not queue. The driver
+cannot tell which input of a handshake leads to the verifier, so each piece takes a place among these
+until the handshake is complete, and a handshake can be refused although its peer was verified. If a
+verifier never returns, its place is gone for as long as the process lives: a verifier that waits
+for something needs a timeout of its own. The threads are used again, and end when idle.
 
 ## Negotiation
 
@@ -314,8 +328,11 @@ They decline renegotiation.
   `Error::OutputBufferFull`, drain the queue and retry the whole write.
   An empty queue can take a single larger write.
 * Servers and the public peeker allow a 64 KiB ClientHello including its
-  handshake header. Record headers and later messages do not count. Handshake
-  reassembly is bounded at 128 KiB and a chain at 64 certificates within
+  handshake header. Record headers and later messages do not count. While a
+  hello is incomplete a server keeps the message and a bounded input buffer,
+  whichever versions it speaks, and no history of the records. The buffer that
+  the peeker is shown is the caller's and can approach 407 KiB before there is
+  an answer. Handshake reassembly is bounded at 128 KiB and a chain at 64 certificates within
   that byte budget. At most 4 MiB of plaintext may await collection.
 * The receiver permits 32 consecutive empty application records. A separate
   1,024-event budget covers empty records, alerts that end nothing, change_cipher_spec
@@ -340,6 +357,7 @@ examples and the code responsible for each rule.
 | What a profile forbids is refused as a leaf, an issuer, a responder, a signature and a group, for each role and version, from peers that ignore the offer | `policy.rs`, `conn/peer.rs`, `pki/`, `crypto/sign.rs`, all engines | `a_client_takes_only_the_leaves_of_its_profile`, `a_server_takes_only_the_leaves_of_its_profile`, `the_issuers_of_a_server_have_keys_of_the_profile`, `the_issuers_of_a_client_have_keys_of_the_profile`, `an_ocsp_responder_has_a_key_of_the_profile`, `a_crl_is_signed_with_what_the_policy_permits`, `a_handshake_signature_is_one_that_was_offered`, `a_client_that_has_only_rsa_left_is_as_strict_with_it`, `every_engine_holds_the_signature_to_its_own_policy`, `a_client_that_checks_no_chain_still_checks_the_signature`, `a_key_exchange_has_a_group_of_the_profile`, `a_server_cannot_choose_another_group` |
 | The exact offer of a client and the exact terms of a server, by profile | `policy.rs`, `plan.rs` | `the_exact_offer_of_each_profile`, `the_exact_terms_of_each_server_profile`, `a_profile_takes_more_certificates_than_it_can_name`, `an_impossible_narrowing_builds_nothing` |
 | Versions follow the range, the suites and the groups, and no peer lowers them | `config.rs`, `connection/mod.rs`, `connection/select.rs` | `suites_decide_the_versions_of_both_roles`, `auto_client_aborts_on_downgrade_sentinel` |
+| Choosing the version keeps the checks of the opening records, hands the count of alerts and the bytes of the handshake to the engine, and replays no records | `conn/opening.rs`, `connection/select.rs`, `peek.rs` | `what_is_no_hello_gets_one_alert`, `what_is_behind_the_hello_is_judged_last`, `the_major_version_of_an_early_record_is_judged_by_the_version_chosen`, `alerts_ahead_of_the_hello_count_for_the_engine`, `test_an_endless_hello_is_kept_without_its_records` |
 | [Where a server's extensions may appear](https://www.rfc-editor.org/rfc/rfc8446.html#section-4.2), and that they answer the last ClientHello | `codec/extension.rs`, `conn/client.rs`, `conn/peer.rs` | `every_extension_of_a_server_certificate_is_judged`, `requests_and_tickets_refuse_only_misplaced_extensions`, `client_rejects_unsolicited_extensions` |
 | [Key updates](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.7.3): who is silent answers once, one request at a time, and the limit of a sender | `conn/record13.rs` | `a_silent_endpoint_answers_once_and_again_before_its_data`, `a_request_waits_for_the_one_before_it`, `there_is_a_last_key_update` |
 | An offer that says only what is accepted, and a request that names the keys that can answer | `plan.rs`, all engines | `every_choice_of_a_server_is_acceptable`, `tls12_offers_ecdsa_only_if_every_answer_is_acceptable`, `what_tls12_cannot_have_is_still_offered_in_tls13`, `a_request_names_the_kinds_of_keys_that_can_answer`, `a_client_sends_no_chain_that_the_server_cannot_take` |

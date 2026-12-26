@@ -112,7 +112,10 @@ system trust. Every extra root must be self-issued (subject equals issuer); a
 non-issuing certificate only vouches for itself. `SystemTrust` does not accept a
 pin of a leaf whose issuer has another name. On every platform it refuses a root that
 `RootCertStore::add_der` refuses, and does so when it is constructed (see
-[below](#private-roots-pins-and-client-authentication)).
+[below](#private-roots-pins-and-client-authentication)). Wherever an extra root provides the
+trust in a server, its own name constraints, extended key usage, path length and policy limits
+are enforced, on every platform (see
+[Windows and macOS verifiers](#windows-and-macos-verifiers-systemtrust-and-platform_verifier)).
 
 ### Private roots, pins, and client authentication
 
@@ -289,7 +292,8 @@ algorithm rules.
 ### Name constraints
 
 `nameConstraints` extensions are enforced on both in-chain intermediates and
-trust anchors in `RootCertStore`. A root whose `nameConstraints` cannot be
+trust anchors in `RootCertStore`, and on an extra root of `SystemTrust` where it
+provides the trust. A root whose `nameConstraints` cannot be
 parsed is rejected by `add_der` / `add_pem`.
 
 - **Supported forms:** `dNSName`, `iPAddress`, `rfc822Name` (falling back to
@@ -321,6 +325,9 @@ authorized by that issuer), current, and `good`. A response without a
 `nextUpdate` counts for 24 hours from its `thisUpdate`. In TLS 1.3, this applies
 to every intermediate on the accepted path as well as the leaf.
 
+- The whole response has to be well-formed before any status in it counts, a revocation
+  included: every row, every list of extensions, and a nonce that is marked critical. Of
+  the certificates in it, only one that the response names as its signer is judged.
 - A delegated responder certificate is checked for issuer, validity,
   `id-kp-OCSPSigning` EKU, distrust, and CRLs (unless it carries
   `id-pkix-ocsp-nocheck`).
@@ -357,7 +364,12 @@ still share the signature budget with path validation.
 - **Accepted CRLs:** only complete CRLs are admitted. Delta CRLs
   (`deltaCRLIndicator`), indirect CRLs (`certificateIssuer`), CRLs carrying
   `issuingDistributionPoint` (even non-critical - note that many public CAs
-  publish only IDP CRLs), and unknown critical extensions are refused.
+  publish only IDP CRLs), and unknown critical extensions are refused. So is a CRL
+  that breaks the rules of RFC 5280 for its structure: an issuer that is empty or
+  cannot be read, extensions without the version that has them, a list of extensions
+  that is empty or has one twice, a critical `cRLReason` or `invalidityDate`, or two
+  different signature algorithms. Only an empty list of revoked certificates, which some issuers
+  write where the field should be left out, is taken for no list.
 - **Decision rule:** an issuer with no matching CRL is not checked. Once any
   CRL names an issuer, at least one usable CRL (signed by the issuer under the
   active policy, current, carrying `cRLNumber`, from an issuer whose key usage
@@ -418,24 +430,38 @@ Platform behaviour differs from the built-in verifier in several ways:
   5-second accumulative fetch timeout (unknown or offline revocation does not
   fail). Missing intermediates and roots may be fetched under Windows' own
   limits. The OS call blocks the thread that feeds the connection and cannot be
-  interrupted by a timeout (async drivers run it off the executor). Extra roots
+  interrupted by a timeout (async drivers run it off the executor, with a limit
+  on [checks that hang](#checks-that-hang)). Extra roots
   apply only when an unknown root is the sole fault on a single simple chain;
   machine distrust and revocation still apply below them.
 - **macOS (Security.framework):** evaluates against current keychain trust
   settings (which can block while fetching missing intermediates). An extra
   root that already has keychain trust settings in any domain is left to macOS.
+  One for which macOS reports no settings in all three, and that may issue or is
+  the server's own certificate, is handed over as an anchor, the latter only within its
+  validity. A path that ends at it counts as trusted because of it.
   Under `dangerously_accept_invalid_hostnames()`, macOS is
   asked with the hostname first, and exceptions from `SecTrustCopyExceptions`
   are re-applied only if the undocumented plist structure records a hostname
   mismatch on the leaf and no other fault; any other layout is refused.
 - **Post-verdict checks (Windows and macOS):** both receive all stapled OCSP
-  responses. After the OS accepts a path, `straumr-tls` independently checks
-  any stapled OCSP response along that path (refusing if it verifies as
-  `revoked`), holds the path's issuers and signatures to the
+  responses. After the OS accepts a path under its own trust, `straumr-tls`
+  independently checks any stapled OCSP response along that path (refusing if it
+  verifies as `revoked`), holds the path's issuers and signatures to the
   configuration's signature policy (whose rules for chains are always the public
   ones here: SHA-1 or RSA below 2048 bits is refused even if the OS accepted it),
-  and enforces `IssuerPolicy`. A post-verdict refusal is final even if another
-  path might have worked.
+  and enforces `IssuerPolicy`. The rest, such as the limits that a root of the
+  machine sets itself, is left to the OS. A post-verdict refusal is final even if
+  another path might have worked.
+- **Below an extra root (Windows and macOS):** when a root that you supplied
+  provides the trust for the path that the OS chose, that same path also has to
+  pass the built-in verifier, with every certificate on it. So the root's own name
+  constraints, extended key usage, path length and policy limits are enforced,
+  whether or not the OS reads them, and so is everything else in this section that
+  holds for a `RootCertStore`: issuer names that match byte for byte, the path
+  limits, and stapled OCSP responses that vouch for their certificates (a stale
+  or unverifiable one refuses). A path that breaks one of these rules is refused even
+  if the OS tolerates it, and that is final as well.
 - **Disallowed combinations (`ConfigError::PlatformVerifierConflict`):** when
   using Windows/macOS `SystemTrust` or a custom `platform_verifier`, you cannot
   also set `crls`, a pinned `verification_time`, a
@@ -450,6 +476,19 @@ Platform behaviour differs from the built-in verifier in several ways:
   `CertificateReason::Verifier { code }`). A failed OS call reports
   `Error::VerifierUnavailable` with a `PlatformError` cause and says nothing
   about the certificate.
+
+### Checks that hang
+
+An OS call or a verifier of yours that blocks cannot be stopped. On an async
+driver, a handshake that is cancelled or runs into your timeout leaves the check
+running on its thread, which keeps the thread and the TLS session until the
+check returns. While 64 threads work for such handshakes, or 1024 for handshakes
+with a verifier that blocks in all, no other is given out: a handshake that needs one fails with
+`Error::VerifierUnavailable`, whose `source()` is a `straumr_tls::VerifierLimit`.
+The limits are for the whole process, so a verifier of yours that hangs can keep
+`SystemTrust` from being asked, and the other way round. Both go away by
+themselves as checks return. Give a verifier that waits for something a timeout
+of its own.
 
 ### Custom checks with `CertificatePolicy`
 

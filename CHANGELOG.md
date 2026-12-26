@@ -14,14 +14,34 @@ breaking: raise the requirements on all straumr crates together.
   The types are the same ones that straumr-tls takes and returns, and it exports the crate as
   `straumr_tls::straumr_crypto`. So do straumr-http and straumr-proxy at their root, and
   straumr-server in `tls`. The feature `legacy-digests` is one of straumr-crypto and no longer one
-  of straumr-tls. On `wasm32-unknown-unknown` the host supplies `random_get` in the import module
-  `straumr_crypto` in place of `straumr_tls`. A `[profile.dev.package.straumr-tls]` that is there
+  of straumr-tls. A `[profile.dev.package.straumr-tls]` that is there
   to generate RSA keys faster has to name `straumr-crypto`. Entries below that speak of one of
   these modules under straumr-tls were written before the move.
 - **straumr-crypto**: New beside what moved: the module `cipher`, with an AEAD over AES-GCM and
   ChaCha20-Poly1305, `ct::last_nonzero`, the macro `with_digest!`, `Hmac::mac_parts`, PSS with a
   given salt (`PssSpec::sign_with_salt`), and the questions whether a signature fits an RSA key
   (`PssSpec::fits`, `BoxedRsaPublicKey::fits_pkcs1v15`).
+
+- **All crates** draw from one generator, `straumr_crypto::rng::OsRng`, and take a source of your own
+  as one type, an `Arc<dyn straumr_crypto::rng::EntropySource>`. **Breaking changes**: in place of a
+  closure, `Dialer`, `ClientOpening`, `ClientHandshake` and `Connection` of straumr-ws take such a
+  source. Wrap the closure in `rng::entropy_source`, and let it return an `RngError` when it fails.
+  `SessionOptions::entropy` replaces `Sftp::with_entropy` of straumr-sftp, and
+  `Multipart::with_entropy` replaces `with_boundary_salt` of straumr-http.
+  `WsError::RandomUnavailable`, `WsError::ReplyMaskUnavailable` and
+  `straumr_sftp::Error::RandomUnavailable` hold the `RngError` and give it as their source. The event
+  `EntropyUnavailable` is reported for your source as for the system's. straumr-ws and straumr-sftp
+  export straumr-crypto at their root, and straumr-sftp depends on it now.
+- **straumr-crypto**: `OsRng` asks the system through the crate `getrandom`, as the other crates did.
+  So it is there on every target that this crate compiles for, and an Android or BSD whose `/dev`
+  cannot be reached has one that works. **Breaking changes**: on `wasm32-unknown-unknown` the import
+  `straumr_tls.random_get` is gone. Choose a backend of `getrandom` 0.4 for your application, which its
+  documentation explains, such as its `wasm_js`. Nothing checks any more that the host has
+  written what it says, so a backend of your own has to fail when it could not. Of `RngError`,
+  `HostUnwritten`, `InvalidReadCount` and `ProcessPrngFailed` are gone. `Os` has the number that the
+  system gave, and the new `System` a failure without one. `tls::ConfigError::MissingEntropySource` of
+  straumr-tls is gone, since no configuration is without a source. On NetBSD before version 10 the
+  first draw no longer waits until the system has gathered entropy.
 
 - **All crates**: `WithCauses` prints an error with every cause behind it, as
   `eprintln!("{}", WithCauses(&error))`. It takes any error. All crates with errors have it at
@@ -47,6 +67,16 @@ breaking: raise the requirements on all straumr crates together.
 
 - **straumr-server**: A blocking web server stopped before serving admits nobody.
   A stop racing startup now measures the drain with the configured clock throughout.
+
+- **straumr-proxy** and **straumr-diagnostics**: Proxy discovery says when it goes on with less than
+  it asked for. The event `ProxyPacShortage` tells that a PAC script had to do without a name lookup
+  or something else, and `ProxyHelperFailed` that `gsettings` or `nmcli` failed and was taken for
+  having no settings. In Boa a name whose lookup was too slow is no longer missing to the script for
+  30 seconds, but until the lookup is over, and a script that was loaded without it is loaded again
+  if the name turns out to exist. **Breaking changes**: `ProxyHelperMissing` replaces `ProxySettingsHelperMissing`
+  and has the `query`. `ScriptFailure::Threw` and `DoesNotLoad` have a field `at` with the line and
+  column. An exception of a host function that ends a call is `ScriptFailure::Limit`, or `NoAnswer` if
+  it came of the deadline, and a limit of the engine is `ExecutionLimit`. All were `Threw`.
 
 - **straumr-proxy** now takes one settings source. Replace `system(false)` with
   `settings(SettingsSource::Disabled)` and `settings_reader(read)` with
@@ -159,9 +189,38 @@ breaking: raise the requirements on all straumr crates together.
 - **straumr-tls**: A certificate, CRL, OCSP response, request or PKCS#8 key with a number beyond 64 bits in
   an object identifier, such as a UUID under 2.25, is read like any other. It was refused as
   malformed, even over an extension that is not critical.
+- **straumr-tls**: Certificates, requests, CRLs and OCSP responses are held to the same rules for their
+  envelope, their algorithm identifiers and their extensions. Newly refused are, in an OCSP response, an
+  extension that is there twice, more than 64 of them, an empty list, a critical nonce that is not one of 1 to
+  128 octets, one beside a single status if it is critical, and `responseBytes` beside an error. In a CRL
+  they are an empty list of extensions in an entry, any extension without a version, version 1 spelled out, a
+  critical `cRLReason` or `invalidityDate`, and an empty issuer. `Certificate::verify_signature_with` refuses
+  an empty signature as malformed, and `OcspResponse::nonce` a nonce of another length. A CRL and each
+  entry in it may have 64 extensions, where it was 32.
+- **straumr-tls**: **Breaking changes**: a CRL is checked when it is made. One with two different signature
+  algorithms or without an issuer that can be read is `CrlError::AlgorithmMismatch` or `CrlError::Issuer` there,
+  and no longer a `StoreError` of its own. `CertificateRevocationList::issuer`, `signature_algorithm_oid`
+  and `entries` and `CrlStore::add` cannot fail any more, so drop the `?` behind them. `issuer` returns a
+  reference. `check_signature_algid_consistent` is gone. Every accessor of `CertificationRequest` and
+  `OcspResponse` reads the structure of all of it first and fails for a fault anywhere in it, except
+  `response_status`, which does not look into what a successful one holds. A successful one that holds
+  nothing is malformed for it too. `CertificationRequest::create_with_extensions` gives `LimitExceeded` for too many extensions.
+- **straumr-crypto**: A private key on an elliptic curve that is not here, such as secp256k1, is
+  `PrivateKeyError::UnsupportedAlgorithm`, as a public one is, also if the curve is spelled out. It was called
+  malformed. `ec::Error` has `UnsupportedCurve`, and `NotAnEcKey` for a PKCS#8 key of another kind.
+- **straumr-crypto**: Added `der::AlgorithmIdentifier` and `keys::SubjectPublicKeyInfo`, which read these
+  structures for a key or an algorithm of any kind.
 - **straumr-crypto**: **Breaking change**: `BoxedRsaPrivateKey::public_key` returns a reference, as
   that of an ML-DSA key does. Clone it where you need to own it. The output of a `hash::Digest` can
   be held in `Zeroizing` in generic code too.
+- **straumr-crypto**: **Breaking changes**: the module `bignum` is there for the numbers in an RSA
+  key and no longer a library of big integers. It has `BoxedUint` with `from_be_bytes`,
+  `to_be_bytes`, `write_be_bytes`, `bit_len` and comparison. The arithmetic on it, `Uint`, `Limb`,
+  `LIMB_BITS`, `MontModulus`, `BoxedMontModulus`, `SecretExponent` and `PublicExponent` are gone
+  from the public API without a replacement.
+- **straumr-crypto**: `BoxedRsaPrivateKey::sign_pkcs1v15_with_rng` does not ask the random source if
+  the modulus is too short for the digest. That is `Error::MessageTooLong`, also if the source
+  would have failed.
 - **straumr-diagnostics**: **Breaking change**: `TlsBlindingCacheBusy` is `RsaBlindingCacheBusy`,
   and `TlsRsaFault` is `RsaFault`, since signing for JOSE reports them as well.
 - **straumr-server**: **Breaking change**: the source of an `IdentityError` over a PKCS#8 key is a
@@ -176,6 +235,16 @@ breaking: raise the requirements on all straumr crates together.
   was. Unless set, `max_header_list_size` follows from these limits, about 36 KiB in place of
   16. The informational responses to one HTTP/2 request may together take no more than one
   header list.
+- **straumr-server**: The `431` or `414` to a request over HTTP/2 whose head is too large is an
+  answer like any other: it has the headers of `App::permissive_cors` and a `date`, and goes by
+  `ExchangeConfig::head_errors`. It was a status and nothing else. While the server stops, or without
+  room for the request, such a stream is refused like any other. What is still sent of an upload that
+  is refused at its head no longer takes room from the other uploads of the connection.
+- **straumr-http-core**: **Breaking change**: `h2::conn::Event::Request` has a `request`, which is a
+  `ReceivedRequest` with the `head`, `fields` and `scheme`, or an `OversizedHead` if the head is over
+  a limit. The connection no longer answers the latter itself. Answer the stream with the status of
+  `OversizedHead::error`, or reset it. `ResponseHead::without_content` is for one whose `method` is
+  not known. `Event::Rejected` is only for what the connection has reset.
 - **straumr-server**: `App::collected_route` never has more uploads in memory than its
   `Concurrency` limit has places and lets wait, and refuses the others before they are sent. It
   held one for every request of every connection. An upload under way counts as one that waits,
@@ -274,6 +343,10 @@ breaking: raise the requirements on all straumr crates together.
 - **straumr-http**: The client closes a connection that it is done with, and does not just drop
   it. Over TLS that sends a `close_notify` when a pooled connection expires, makes room for
   another or goes with its client. A request that waits for its place is not held up.
+- **straumr-proxy**: The connector tries to send an `https` proxy a `close_notify` when it gives
+  up the connection to it, for instance after a refused CONNECT, at a timeout, or where a login
+  goes on over a new one. Nothing waits for that. A `NetworkStream` of your own can get one more
+  write and one more flush for it, also where the connector's future is dropped.
 - **straumr-http-core** and **straumr-diagnostics**: **Breaking change**: Removed the event
   `HttpHeadRejected`. It came for a forbidden byte in any field value, also one of your own that
   was only checked, and for no other fault of a head. Look at `ServerFailed` and
@@ -503,6 +576,21 @@ breaking: raise the requirements on all straumr crates together.
   `straumr-tls` does not recognize on a trust anchor, such as `certificatePolicies`, or an
   ML-DSA root with a key usage that such a key cannot have. For the latter there is
   `StoreError::ForbiddenKeyUsage`, in place of `Certificate` with `Malformed`.
+- **straumr-tls**: A root given to `SystemTrust::with_extra_roots` grants on Windows and macOS
+  what it grants elsewhere, and no more. A server that the system accepts because of it has to
+  pass the built-in verifier as well, on the path that the system chose. So the root's own name
+  constraints, extended key usage, path length and policy limits count, whether or not the
+  system reads them. A private CA whose certificates only the system tolerates is now refused
+  there as on Linux, for instance over an issuer name that is encoded differently, and so is a
+  server that staples an OCSP response that is stale or cannot be verified.
+- **straumr-tls**: Certificate checks that hang no longer keep a thread each without a limit. Nothing
+  can stop a verifier that blocks, as `SystemTrust` does on Windows and macOS, when its handshake is
+  given up. While 64 threads work for such handshakes, or 1024 for handshakes with a verifier that
+  blocks at all, `TlsStream::new_async` and `new_futures` fail with `Error::VerifierUnavailable`,
+  whose source is the new `VerifierLimit`. The limits are for the whole process. These threads are
+  used again and serve a handshake only while it has work for them, so a peer that says nothing
+  costs none. If the system refuses a thread, that is `VerifierUnavailable` too, and in each case
+  the driver tries to tell the peer `internal_error`.
 - **straumr-tls**: `TlsConnector::agent` now honours ureq's proxy configuration,
   including proxies from the environment, with CONNECT and SOCKS support.
 - **straumr-server** and **straumr-time**: On macOS, a peer closing before socket
@@ -551,9 +639,7 @@ breaking: raise the requirements on all straumr crates together.
   `Error::Unsupported` also if the server answers with a plain failure. On Windows
   `SshConfig::validate` passes over empty entries of `PATH`, as starting `ssh` does.
 - **straumr-tls**: **Breaking changes**: `HmacDrbg::new` and `reseed` return a `Result`, with
-  `RngError::EmptyEntropy` where they panicked. A failure of the system's entropy says what
-  failed: `RngError::Getrandom`, `Device` with the operation, and `Host` for the status of a
-  WebAssembly host. `Os` is left for `getentropy` on Apple systems.
+  `RngError::EmptyEntropy` where they panicked.
   `mlkem::EncapsKeyCheckError` is now `KeyValidationError`, since it is about either key. Use
   the `BYTES` of the ML-KEM-768 types in place of `mlkem::ENCAPS_KEY_BYTES`,
   `DECAPS_KEY_BYTES` and `CIPHERTEXT_BYTES`. `Debug` of post-quantum public keys and
@@ -649,7 +735,9 @@ breaking: raise the requirements on all straumr crates together.
   and for `peek_client_hello` and `ClientHelloPeeker`. One that declares more is refused with
   `Error::Decode` as soon as its header is there. A server for one version took more, and
   the peekers asked for more without end. Neither record headers nor what follows a complete
-  hello count.
+  hello count. A server keeps no records of a hello that is not complete, also one for both
+  versions. The buffer that you peek into can approach 407 KiB before there is an answer, since a
+  hello can come in records of a byte each.
 - **straumr-http**: **Breaking change**: `OriginHost::from_url` gives `None` for a scheme other
   than `http` and `https`, and `OriginHost::scheme` says which of them it is.
 - **straumr-server**: A listener that fails for good no longer ends the server, on threads or
@@ -701,8 +789,7 @@ breaking: raise the requirements on all straumr crates together.
   `SignatureScheme` and prints its name with the number. `Alert`, `AlertLevel` and `ContentType`
   are no longer public, since nothing public used them.
 - **straumr-ws**: Blocking reads that time out free the buffers that hold nothing, as the Tokio
-  driver does. **Breaking changes**: a source of entropy returns the new `EntropyError`, which
-  `WsError::RandomUnavailable` and `ReplyMaskUnavailable` hold and give as their source. A head
+  driver does. **Breaking changes**: a head
   that is no valid HTTP is `RequestRefusal::HttpHead` or `ResponseRejected::HttpHead` with the
   `PeerError` of straumr-http-core, which this crate exports. `MalformedHead` is left for the
   version, the form of the target and the extension offer. `UrlError::InvalidUrl` is replaced by
@@ -779,8 +866,7 @@ breaking: raise the requirements on all straumr crates together.
   `abort_with_alert` of `Connection` could not fail and no longer return a `Result`. An empty
   name given to `ClientConfigBuilder::server_name` fails `build` with
   `ConfigError::InvalidServerName`, where it counted as none. `Prk::from_secret` returns `None`
-  for a secret of the wrong length and no longer panics. `MontModulus::to_mont` and `pow` panic
-  in release builds too if the input is not below the modulus.
+  for a secret of the wrong length and no longer panics.
 - **straumr-tls**: **Breaking changes**: `BoxedRsaPrivateKey::from_components`,
   `from_components_with_primes` and `from_components_with_other_primes`, which checked nothing,
   are gone. Use the new `from_crt_components`, which checks that all eight numbers fit together,

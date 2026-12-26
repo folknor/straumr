@@ -415,6 +415,14 @@ or if another one may wait for the outcome of a proxy login on it. Then, and if 
 exits or the Tokio runtime ends first, the `close_notify` may not get out. The stream of a
 connector of yours is closed with its `poll_close`.
 
+A connection to an `https` proxy can come to its end before there is one of the client's: the
+proxy refuses the tunnel, a login needs a new connection, TLS with the origin fails in the tunnel,
+the time runs out, or you drop the future. If TLS with the proxy was established by then,
+`straumr-proxy` tries once to send a `close_notify`, and drops the connection without any wait. It
+does not try after that TLS stream has failed in either direction, nor while a part of what it had
+written still waits to go out, since that can hold a password. Once you have a `Tunnel` its end is
+yours to announce, with a close.
+
 ### The end of an HTTP/2 connection
 
 When the client ends a connection because the server broke the protocol, went over a limit
@@ -613,6 +621,11 @@ Some events say what no error does:
   under way.
 - `ProxyLoginExhausted`: a login can make no further answer for its proxy, which has not
   refused it.
+- `ProxyHelperMissing` and `ProxyHelperFailed`: `gsettings` or `nmcli` was not found, or ended
+  with that exit `code`, and counts as having nothing to say about what was asked (`query`).
+- `ProxyPacShortage`: a PAC script in Boa had to do without something, such as a name that was not
+  looked up in time, and can have given [other routes](proxy-discovery.md#names-that-a-script-asks-for)
+  for it.
 - `ThreadStartFailed`: the system refused a thread. `name` says which, without the
   `straumr-` that the names of all threads here begin with. Whatever needed it reports its
   own failure, or goes on without it. This comes for each thread. A web server tells its own

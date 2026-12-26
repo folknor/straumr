@@ -280,6 +280,18 @@ exclude = ["crates/straumr-crypto/src/cpu.rs"]
 region = "code"
 message = "take the kernel's token from crate::cpu of straumr-crypto"
 
+# The system's random bytes come through one function, over the crate `getrandom`. The
+# `workspace` script keeps that crate out of every other manifest, and this finds who asks
+# the system past it. What a system calls its generator is no secret, so a new name can
+# get by: this is for the ones that were here.
+[[textlint]]
+name = "system-entropy-owner"
+pattern = '\bgetrandom\b|\bgetentropy\b|\barc4random\w*|\bProcessPrng\b|\bRtlGenRandom\b|\bBCryptGenRandom\b|\bCCRandomGenerateBytes\b|\bSecRandomCopyBytes\b|/dev/u?random\b'
+require_live_paths = true
+paths = ["crates/**/*.rs", "devtools/**/*.rs"]
+exclude = ["crates/straumr-crypto/src/rng/mod.rs"]
+message = "draw from straumr_crypto::rng::OsRng, or from the EntropySource that the caller gave"
+
 # An intrinsic inside `unsafe` escapes the compiler's check that the kernel is
 # compiled with the features it needs. An attributed kernel is a safe function,
 # and `unsafe` is for memory.
@@ -384,6 +396,20 @@ region = "code"
 multiline = true
 test_code = "skip"
 message = "add the identifier to straumr_crypto::algorithm_oid, or to straumr_tls::x509::oid if only certificates know it, and use its name"
+
+# A list of X.509 extensions has one reader, `Extensions` of x509/extension.rs, so that a
+# certificate, a request, a CRL and an OCSP response cannot differ about what is one. Whoever
+# writes another needs the BOOLEAN of `critical`. The only other one that is read is that of
+# basicConstraints, by the same function there.
+[[textlint]]
+name = "extension-list-owner"
+pattern = '\bread_boolean\b|\btag::BOOLEAN\b'
+require_live_paths = true
+paths = ["crates/straumr-tls/src/**/*.rs"]
+exclude = ["crates/straumr-tls/src/x509/extension.rs"]
+region = "code"
+test_code = "skip"
+message = "read the list as crate::x509::extension::Extensions and go through its entries"
 
 # Not adopted: a rule against `map_err(|_|` in the readers of keys and certificates of
 # straumr-crypto and straumr-tls, with a marker for the deliberate ones. Most of what it finds is right. A
@@ -686,6 +712,17 @@ when = "off"
 name = "riscv64"
 target = "riscv64gc-unknown-linux-gnu"
 when = "off"
+
+# Where there is no system: what opens no socket, with a generator that always fails. The
+# tests do not compile there, so run it with `--lib`. The rustflags take the place of the
+# owner's.
+[[lint_sweep]]
+name = "wasm"
+target = "wasm32-unknown-unknown"
+when = "off"
+packages = ["straumr-crypto", "straumr-http-core", "straumr-tls"]
+no_default_features = true
+rustflags = ["--cfg", 'getrandom_backend="unsupported"']
 
 [[script_check]]
 name = "workspace"

@@ -58,8 +58,10 @@ limits.
   SOCKS4/4a/5/5h, TLS to `https` proxies, Basic/Digest/NTLM/SSPI proxy
   authentication, and PAC evaluation (native on Windows/macOS, opt-in Boa
   elsewhere).
-- **`straumr-sftp`:** SFTP version 3 client over the system `ssh` binary. There
-  is no SSH or cryptography implementation in-process.
+- **`straumr-sftp`:** SFTP version 3 client over the system `ssh` binary. The
+  external `ssh` process performs SSH key exchange, authentication and
+  encryption. This crate uses `straumr-crypto` for the random bytes in the names
+  of temporary files.
 - **`straumr-time` and `straumr-diagnostics`:** shared deadline/timeout rules
   and opt-in structured event reporting. Diagnostic events carry typed fields
   only (connection IDs, stages, counts, error kinds) and omit peer-provided
@@ -169,8 +171,9 @@ defaults for the others.
   versions of HTTP, those of `ExchangeConfig::limits`: by default 8 KiB for the
   request line, 16 KiB for all header lines and 100 of them, and 8 KiB for one.
   A request over HTTP/2 is measured as it reads in HTTP/1.1, where several
-  `cookie` fields are one, and the answer is the same `414` or `431`. Trailers
-  are held to the limits for trailers. The connection goes on.
+  `cookie` fields are one, and the answer is the same `414` or `431`. It goes by
+  `ExchangeConfig::head_errors` and has the headers of `App::permissive_cors` in
+  both. Trailers are held to the limits for trailers. The connection goes on.
 - **Header lists:** a decoded header list, counting 32 bytes for each field beside
   its name and value, may take 64 KiB on the client
   (`ClientLimits::h2_response_header_list_size`), and informational responses to
@@ -223,7 +226,9 @@ defaults for the others.
   200 are left over. One reset more ends the connection. The server counts
   requests that the client resets before their response is complete, and those
   that it refuses or resets itself for a fault of the client, such as a request
-  that is malformed, too large, or more than may be open at once. The client
+  that is malformed, whose head is too large, or more than may be open at once.
+  Each counts once, and the `414` or `431` to a head that is too large allows no
+  more resets. The client
   counts responses that it gives up for a fault of the server. This is a policy:
   a client that keeps cancelling whole pages of requests before any response is
   complete can lose the connection as well.
@@ -336,7 +341,7 @@ Every published crate sets either `#![forbid(unsafe_code)]` or
   wide x86 AES/GCM/GHASH vector loads/stores (`src/cpu.rs` and
   `src/cipher/`), volatile memory wiping (`src/zeroize.rs`,
   `src/bignum/uint.rs`), inline-assembly constant-time barrier
-  (`src/ct/barrier.rs`), OS entropy calls (`src/rng/`), and test-only Valgrind Memcheck requests
+  (`src/ct/barrier.rs`), and test-only Valgrind Memcheck requests
   (`src/mldsa/memcheck.rs`). See [CPU.md](../crates/straumr-crypto/CPU.md).
 - **`straumr-tls` (`#![deny(unsafe_code)]`):** Windows CryptoAPI and
   macOS Security.framework bindings (`src/system/`).
@@ -351,7 +356,8 @@ Every published crate sets either `#![forbid(unsafe_code)]` or
   drop (`src/ssh.rs`) and Windows `PeekNamedPipe` on `ssh` stderr
   (`src/windows_pipe.rs`).
 
-Third-party Rust dependencies (such as `rustix`, `socket2`, `tokio`,
+Third-party Rust dependencies (such as `getrandom`, which every random byte of
+the system comes through, `rustix`, `socket2`, `tokio`,
 `windows-sys`, and `boa_engine`) contain `unsafe` of their own.
 
 ## Known trade-offs

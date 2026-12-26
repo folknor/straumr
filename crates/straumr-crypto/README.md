@@ -28,7 +28,8 @@ what is tested and what is not.
 | `jose` | `Ps256Signer` and `Ps256Verifier`: PS256 for JOSE |
 | `der` | A strict DER reader and writer, PEM, PKCS#8 and PBES2 |
 | `algorithm_oid` | The object identifiers of algorithms, kinds of key, curves and digests |
-| `ct`, `bignum` | Constant-time comparison and selection, and big integers |
+| `ct` | Constant-time comparison and selection |
+| `bignum` | The type of the numbers in an RSA key, without arithmetic |
 
 At the root are `Zeroizing` and the traits behind it, which wipe a value when it
 is dropped, and `Choice`, a truth value that is not branched on.
@@ -92,9 +93,12 @@ The kernels for a CPU's own instructions are chosen at run time, and a portable
 one stands behind each. [CPU.md](CPU.md) says what is chosen when, which sizes of
 RSA keys are taken, and what is done to keep secrets out of the timing.
 
-`OsRng` asks the operating system. On `wasm32-unknown-unknown` it calls the
-function `random_get` in the import module `straumr_crypto`, which the host has
-to supply. The documentation of `rng` has an example.
+`OsRng` asks the operating system through
+[`getrandom`](https://docs.rs/getrandom). `wasm32-unknown-unknown` has none, so
+there the application has to choose a
+[backend](https://docs.rs/getrandom/latest/getrandom/#webassembly-support) of that
+crate, or nothing compiles. The documentation of `OsRng` says what else a program
+has to know about its system.
 
 ## License
 

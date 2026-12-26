@@ -467,7 +467,7 @@ fn native() -> crate::tls::trust::PlatformVerifier {
         fn accepted_path(
             &self,
             _: &crate::tls::PeerCertificates<'_>,
-        ) -> Result<Vec<Vec<Vec<u8>>>, crate::tls::VerifierError> {
+        ) -> Result<crate::tls::trust::AcceptedPath<'_>, crate::tls::VerifierError> {
             Err(AlertDescription::InternalError.into())
         }
     }
@@ -642,16 +642,6 @@ fn what_cannot_be_used_is_no_configuration() {
     );
     let name = crate::tls::ReferenceName::parse(HOST).unwrap();
     Connection::client(&nameless.with_server_name(name)).unwrap();
-
-    let server = || ServerConfig::builder(ServerPolicy::public(), ecdsa(CurveId::P384));
-    let mut client = public();
-    client.settings.common.rng = None;
-    let missing = Some(ConfigError::MissingEntropySource);
-    assert_eq!(client.check().err(), missing);
-    assert_eq!(client.build().err(), missing);
-    let mut without = server();
-    without.settings.common.rng = None;
-    assert_eq!(without.build().err(), missing);
 
     // An OCSP response has a message of its own in TLS 1.2, with 24 bits for the length.
     let staple = |versions: &[ProtocolVersion], size: usize| {

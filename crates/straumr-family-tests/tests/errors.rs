@@ -92,6 +92,7 @@ fn every_public_error_can_be_sent_and_shared() {
     error::<straumr_tls::PlatformError>();
     error::<straumr_tls::RootsError>();
     error::<straumr_tls::SkipReason>();
+    error::<straumr_tls::VerifierLimit>();
     error::<straumr_crypto::der::Error>();
     error::<straumr_crypto::der::InvalidOidArcs>();
     error::<straumr_crypto::der::pkcs8::pbes2::Error>();
@@ -119,7 +120,6 @@ fn every_public_error_can_be_sent_and_shared() {
 
     error::<ws::ConfigError>();
     error::<ws::DialError>();
-    error::<ws::EntropyError>();
     error::<ws::Error>();
     error::<ws::HeadReadError<ws::RequestRefusal>>();
     error::<ws::HeadReadError<ws::ResponseRejected>>();
@@ -261,9 +261,10 @@ fn websocket_opening_errors_read_well() {
     let rule = PeerError::BareLf;
     reads_well(&ws::RequestRefusal::HttpHead(rule));
     reads_well(&ws::ResponseRejected::HttpHead(rule));
-    let entropy = ws::EntropyError::Unavailable;
+    let entropy = straumr_crypto::rng::RngError::Unavailable;
     reads_well(&ws::WsError::RandomUnavailable(entropy));
     reads_well(&ws::WsError::ReplyMaskUnavailable(entropy));
+    reads_well(&straumr_sftp::Error::RandomUnavailable(entropy));
 }
 
 #[test]
@@ -311,11 +312,11 @@ fn a_printed_chain_has_every_cause() {
     let text = straumr_diagnostics::WithCauses(&ended).to_string();
     assert_eq!(text.matches("silence").count(), 1, "{text}");
 
-    let entropy = ws::WsError::RandomUnavailable(ws::EntropyError::Unavailable);
+    let entropy = ws::WsError::RandomUnavailable(straumr_crypto::rng::RngError::Unavailable);
     let text = ws::WithCauses(&entropy).to_string();
     assert_eq!(
         text,
-        format!("{entropy}: {}", ws::EntropyError::Unavailable)
+        format!("{entropy}: {}", straumr_crypto::rng::RngError::Unavailable)
     );
 }
 

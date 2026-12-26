@@ -26,6 +26,7 @@ mod target;
 #[cfg(test)]
 mod testing;
 mod tuning;
+mod unclaimed;
 mod util;
 mod work;
 pub(crate) use straumr_http::tls;
@@ -42,8 +43,8 @@ pub use crate::error::{
     ConnectStep, DialStep, DialTarget, Error, FileFailure, HostFile, HttpViolation, InvalidInput,
     Invariant, MacOsSettingsFailure, Misuse, NativeErrorDomain, NativePacFailure, NtlmViolation,
     PacDiscovery, PacFailureCause, PacFetchFailure, PacUnreachable, ProxyTlsFault, ProxyViolation,
-    Result, ScriptFailure, SettingsHelper, SettingsProgramFailure, SocksViolation, TimeLimit,
-    UnsupportedFeature, WpadCandidate, WpadFailure,
+    Result, ScriptFailure, ScriptPosition, SettingsHelper, SettingsProgramFailure, SocksViolation,
+    TimeLimit, UnsupportedFeature, WpadCandidate, WpadFailure,
 };
 pub use crate::handshake::{Handshake, Limits, Step};
 #[cfg(feature = "http-connector")]
