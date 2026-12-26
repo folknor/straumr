@@ -423,6 +423,7 @@ impl PathVerifier for Verifier {
                 )?;
             }
             macos_decide::verdict(
+                peer.judgement,
                 evaluate(&trust),
                 peer.name_exempt,
                 || without_the_name(&trust, leaf),

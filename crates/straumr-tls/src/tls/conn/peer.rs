@@ -10,12 +10,13 @@ use crate::signature_registry::{SignaturePolicy, Use};
 use crate::tls::config::{ChainStatus, NameCheck};
 use crate::tls::pki::search::{ChainPurpose, CheckTime, Verifier};
 use crate::tls::pki::{
-    CertificateReason, CrlStore, Fault, IssuerPolicy, RootCertStore, decode_peer,
+    CertificateReason, CrlStore, Fault, IssuerPolicy, Judgement, RootCertStore, decode_peer,
 };
 use crate::tls::{Error, VerifierError, VerifierUnavailable};
 use crate::x509::Time;
 use alloc::vec::Vec;
 use straumr_crypto::keys::AnyPublicKey;
+use straumr_diagnostics::TlsRole;
 
 /// What a chain is checked against.
 #[derive(Clone, Copy)]
@@ -101,6 +102,7 @@ pub(crate) fn verify_server(
     name: &crate::tls::ReferenceName,
     check: NameCheck,
     time: &Time,
+    judgement: Judgement,
 ) -> Result<AnyPublicKey, Error> {
     let (merged, unreadable) = match stapled.crl.map(CrlStore::from_staple) {
         None => (None, None),
@@ -111,7 +113,7 @@ pub(crate) fn verify_server(
         crls: merged.as_ref().unwrap_or(trust.crls),
         ..*trust
     };
-    let path = Verifier::of(&trust, CheckTime::At(time), ChainPurpose::Server)
+    let path = Verifier::of(&trust, CheckTime::At(time), ChainPurpose::Server, judgement)
         .with_staples(stapled.ocsp)
         .verify(chain.as_slice())?;
     match check {
@@ -136,12 +138,27 @@ pub(super) struct ServerEvidence<'a> {
 /// The certificate chain, its staple and the caller's verifier are all judged
 /// at one reading of the clock, so there is a moment at which everything held.
 /// `admit` refuses a key the negotiated parameters cannot use, before the
-/// verifier is asked.
+/// verifier is asked. That is a fault of the handshake, and nothing is said against
+/// the certificate.
+///
+/// Whatever refuses the certificate, it is told here and nowhere else.
 pub(super) fn judge_server(
     common: &crate::tls::opts::ClientCommon,
     name: Option<&crate::tls::ReferenceName>,
     evidence: &ServerEvidence<'_>,
     admit: impl FnOnce(&AnyPublicKey) -> Result<(), Error>,
+) -> Result<AnyPublicKey, Error> {
+    let judgement = Judgement::begin();
+    let verdict = server_verdict(common, name, evidence, admit, judgement);
+    judgement.settle(TlsRole::Client, verdict)
+}
+
+fn server_verdict(
+    common: &crate::tls::opts::ClientCommon,
+    name: Option<&crate::tls::ReferenceName>,
+    evidence: &ServerEvidence<'_>,
+    admit: impl FnOnce(&AnyPublicKey) -> Result<(), Error>,
+    judgement: Judgement,
 ) -> Result<AnyPublicKey, Error> {
     let policy = &common.signature_policy;
     let chain = evidence.chain;
@@ -160,6 +177,7 @@ pub(super) fn judge_server(
             name.ok_or(Error::MissingServerName)?,
             common.name_check,
             now.as_ref().map_err(Clone::clone)?,
+            judgement,
         )?
     } else {
         leaf_key(chain, policy)?
@@ -175,6 +193,7 @@ pub(super) fn judge_server(
             peer_is_server: true,
             stapled: evidence.stapled,
             verification_time: now.as_ref().ok(),
+            judgement,
         },
     )?;
     Ok(key)
@@ -184,10 +203,23 @@ pub(super) fn judge_server(
 /// 5246 §7.4.6), for both versions: the built-in checks against the
 /// client-auth `roots`, then the caller's verifier, at one reading of the
 /// clock. Returns the leaf key its `CertificateVerify` is then checked under.
+///
+/// Whatever refuses the certificate, it is told here and nowhere else.
 pub(super) fn judge_client(
     common: &crate::tls::opts::EngineCommon,
     roots: &RootCertStore,
     chain: &crate::tls::CertChain,
+) -> Result<AnyPublicKey, Error> {
+    let judgement = Judgement::begin();
+    let verdict = client_verdict(common, roots, chain, judgement);
+    judgement.settle(TlsRole::Server, verdict)
+}
+
+fn client_verdict(
+    common: &crate::tls::opts::EngineCommon,
+    roots: &RootCertStore,
+    chain: &crate::tls::CertChain,
+    judgement: Judgement,
 ) -> Result<AnyPublicKey, Error> {
     let now =
         crate::tls::pki::verification_time(common.verification_time.as_ref(), &*common.clock)?;
@@ -197,7 +229,7 @@ pub(super) fn judge_client(
         policy: &common.signature_policy,
         issuers: &common.issuer_policy,
     };
-    let key = verify_client(&trust, chain.as_slice(), &now)?;
+    let key = verify_client(&trust, chain.as_slice(), &now, judgement)?;
     run_certificate_verifier(
         &common.peer_verifier,
         &crate::tls::PeerCertificates {
@@ -208,6 +240,7 @@ pub(super) fn judge_client(
             peer_is_server: false,
             stapled: Stapled::default(),
             verification_time: Some(&now),
+            judgement,
         },
     )?;
     Ok(key)
@@ -219,8 +252,9 @@ pub(crate) fn verify_client(
     trust: &Trust<'_>,
     chain: &[Vec<u8>],
     time: &Time,
+    judgement: Judgement,
 ) -> Result<AnyPublicKey, Error> {
-    Verifier::of(trust, CheckTime::At(time), ChainPurpose::Client)
+    Verifier::of(trust, CheckTime::At(time), ChainPurpose::Client, judgement)
         .verify(chain)
         .map(|path| path.leaf_key)
 }

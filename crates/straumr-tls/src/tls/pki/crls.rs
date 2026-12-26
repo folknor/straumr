@@ -35,6 +35,7 @@ use super::name_constraints::name_key;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use straumr_diagnostics::TlsCrl;
 
 use crate::x509::{CertificateRevocationList, KeyUsage, KeyUsageBit};
 
@@ -60,11 +61,39 @@ struct StoredCrl {
     crl: CertificateRevocationList,
     /// The [`name_key`] of its issuer.
     issuer: Vec<u8>,
+    /// A server sent it.
+    stapled: bool,
 }
 
-/// The index of an entry within the one store a search uses.
+/// An entry of the one store that a search uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct CrlId(usize);
+pub(super) struct CrlId {
+    /// Those of the configuration come first, so this is their place in it too.
+    index: usize,
+    stapled: bool,
+}
+
+impl CrlId {
+    /// As the diagnostics name it.
+    pub(super) fn told(self) -> TlsCrl {
+        if self.stapled {
+            TlsCrl::Stapled
+        } else {
+            TlsCrl::Configured(self.index)
+        }
+    }
+}
+
+impl StoredCrl {
+    fn new(crl: CertificateRevocationList, stapled: bool) -> Self {
+        let issuer = name_key(crl.issuer().to_der());
+        Self {
+            crl,
+            issuer,
+            stapled,
+        }
+    }
+}
 
 type IndexedCrl<'a> = (CrlId, &'a CertificateRevocationList);
 
@@ -97,16 +126,23 @@ impl CrlStore {
     /// staple: every judgement of one goes through here, and so does a
     /// server's configuration before it sends one.
     pub(crate) fn from_staple(der: &[u8]) -> Result<Self, StoreError> {
+        let crl = CertificateRevocationList::from_der(der.to_vec()).map_err(StoreError::Crl)?;
         let mut store = Self::new();
-        store.add_der(der.to_vec())?;
+        store.push(StoredCrl::new(crl, true));
         Ok(store)
     }
 
     /// Adds a CRL already parsed, which has been through all the checks of
     /// [`add_der`](Self::add_der).
     pub fn add(&mut self, crl: CertificateRevocationList) {
-        let issuer = name_key(crl.issuer().to_der());
-        self.push(StoredCrl { crl, issuer });
+        self.push(StoredCrl::new(crl, false));
+    }
+
+    /// The CRLs in the order in which they were added, without those that were there before.
+    /// [`retain`](Self::retain) keeps that order. A diagnostic about a list names its place
+    /// in here.
+    pub fn iter(&self) -> impl Iterator<Item = &CertificateRevocationList> {
+        self.crls.iter().map(|stored| &stored.crl)
     }
 
     /// Keeps the lists selected by the application and rebuilds the issuer index.
@@ -184,11 +220,11 @@ impl CrlStore {
         if !usage.permits(KeyUsageBit::CrlSign) {
             return Err(CertificateReason::MissingKeyUsage(KeyUsageBit::CrlSign));
         }
-        Ok(Coverage::Lists(
-            indices
-                .iter()
-                .map(|&index| (CrlId(index), &self.crls[index].crl)),
-        ))
+        Ok(Coverage::Lists(indices.iter().map(|&index| {
+            let StoredCrl { crl, stapled, .. } = &self.crls[index];
+            let stapled = *stapled;
+            (CrlId { index, stapled }, crl)
+        })))
     }
 
     /// Builds a new store containing every CRL from `self` followed by every

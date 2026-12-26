@@ -21,6 +21,7 @@
 use super::crls::CrlId;
 use super::error::{CertificateReason, Fault, OcspRefusal, PathLimit, SignatureFault};
 use super::issuers::{IssuerPolicy, is_p256};
+use super::judgement::{Judgement, Trail};
 use super::policy::PolicyState;
 use super::verify::*;
 #[cfg(test)]
@@ -43,7 +44,7 @@ use crate::{
 };
 use alloc::{boxed::Box, vec::Vec};
 use straumr_crypto::keys::AnyPublicKey;
-use straumr_diagnostics::{Event, report};
+use straumr_diagnostics::{CrlRejection, Event};
 
 struct Candidate<'a> {
     /// Position in the peer's chain. On a path that a platform chose there can be some that
@@ -78,6 +79,7 @@ pub(in crate::tls) struct Verifier<'a> {
     rules: Rules<'a>,
     issuers: &'a IssuerPolicy,
     purpose: ChainPurpose,
+    judgement: Judgement,
     /// The OCSP responses the peer stapled, by position in its chain.
     staples: &'a [Option<Vec<u8>>],
     #[cfg(test)]
@@ -89,6 +91,7 @@ impl<'a> Verifier<'a> {
         trust: &Trust<'a>,
         time: CheckTime<'a>,
         purpose: ChainPurpose,
+        judgement: Judgement,
     ) -> Self {
         // By name, so that nothing trust depends on is left out.
         let Trust {
@@ -106,6 +109,7 @@ impl<'a> Verifier<'a> {
             },
             issuers,
             purpose,
+            judgement,
             staples: &[],
             #[cfg(test)]
             options: super::policy::PolicyOptions::none(),
@@ -128,7 +132,7 @@ impl<'a> Verifier<'a> {
             policy,
             issuers: &ANY,
         };
-        Self::of(&trust, time, purpose)
+        Self::of(&trust, time, purpose, Judgement::begin())
     }
 
     /// The same, for a peer that stapled `staples`: one place for each
@@ -184,17 +188,31 @@ pub(super) struct Work {
 }
 
 impl Work {
-    fn new() -> Self {
+    /// For one search, from its beginning.
+    fn new(judgement: Judgement) -> Self {
         Self {
             limits: &VERIFY_LIMITS,
             edges: Vec::new(),
-            signatures: SignatureWork::new(),
+            signatures: SignatureWork::new(judgement),
             refused: Vec::new(),
             expansions: 0,
             closures: 0,
             comparisons: 0,
             failure: CertificateReason::UnknownIssuer.into(),
         }
+    }
+
+    /// Tells that `child` does not hold below `anchor`, or below another certificate.
+    fn rejected(&mut self, child: usize, anchor: bool, reason: &CertificateReason) {
+        self.signatures
+            .trail
+            .tell(|judgement, search| Event::TlsPathRejected {
+                judgement,
+                search,
+                child_index: child,
+                anchor,
+                cause: reason.diagnostic(),
+            });
     }
 
     /// Remembers why something was refused, and says whether to go on.
@@ -256,8 +274,9 @@ impl Work {
 
 /// Certificate edges, CRLs and OCSP responses debit one allowance. A delegated
 /// OCSP responder is often checked against the CRLs its issuer's other
-/// certificates were.
+/// certificates were. All of them tell what they find on one trail.
 pub(super) struct SignatureWork {
+    trail: Trail,
     remaining: usize,
     crls: Vec<(CrlId, Fingerprint, bool)>,
     /// Whether one of those the response of a chain entry may be signed by did sign
@@ -277,12 +296,23 @@ struct StapleVerdict {
 }
 
 impl SignatureWork {
-    pub fn new() -> Self {
+    pub fn new(judgement: Judgement) -> Self {
         Self {
+            trail: Trail::new(judgement),
             remaining: VERIFY_LIMITS.signatures,
             crls: Vec::new(),
             staples: Vec::new(),
         }
+    }
+
+    /// Tells that a try to use this list came to nothing.
+    pub fn skipped(&mut self, id: CrlId, cause: CrlRejection) {
+        self.trail.tell(|judgement, search| Event::TlsCrlSkipped {
+            judgement,
+            search,
+            list: id.told(),
+            cause,
+        });
     }
 
     /// How many signatures were checked.
@@ -578,6 +608,10 @@ enum IssuerId {
 }
 
 impl<'a> Issuer<'a> {
+    fn is_anchor(self) -> bool {
+        matches!(self, Self::Anchor(_))
+    }
+
     fn id(self) -> IssuerId {
         match self {
             Self::Anchor(a) => IssuerId::Anchor(a.cert_sha256),
@@ -660,11 +694,7 @@ impl Verifier<'_> {
     }
 
     pub fn verify<'d>(&self, chain: &'d [Vec<u8>]) -> Result<VerifiedChain<'d>, Error> {
-        self.build_path(chain)
-            .inspect_err(|fault| {
-                report!(Event::TlsPathVerificationFailed(fault.reason.diagnostic()));
-            })
-            .map_err(Error::from)
+        self.build_path(chain).map_err(Error::from)
     }
 
     /// The responses that came with `der`. A certificate sent twice has those of
@@ -684,17 +714,13 @@ impl Verifier<'_> {
 
     fn build_path<'d>(&self, chain: &'d [Vec<u8>]) -> Result<VerifiedChain<'d>, Fault> {
         super::check_chain_size(chain)?;
+        let mut work = Work::new(self.judgement);
+        // What is wrong with this one is the verdict, and not told as a detail.
         let (target, kind) = self
             .candidate(&chain[0], 0)
             .and_then(|target| {
                 let kind = check_leaf_profile(&target.cert, self.purpose)?;
                 Ok((target, kind))
-            })
-            .inspect_err(|error| {
-                report!(Event::TlsCertificateRejected {
-                    index: 0,
-                    cause: error.diagnostic()
-                });
             })
             .map_err(|reason| Fault::at(reason, 0))?;
         debug_assert!(self.staples.len() <= chain.len());
@@ -707,10 +733,14 @@ impl Verifier<'_> {
             match self.candidate(der, index) {
                 Ok(c) => candidates.push(c),
                 Err(e) => {
-                    report!(Event::TlsCertificateRejected {
-                        index,
-                        cause: e.diagnostic()
-                    });
+                    work.signatures
+                        .trail
+                        .tell(|judgement, search| Event::TlsCertificateRejected {
+                            judgement,
+                            search,
+                            index,
+                            cause: e.diagnostic(),
+                        });
                     // A readable subject explains why an issuer was unusable
                     // even when strict decoding failed. Only the name is a
                     // hint. Neither the certificate nor its verdict enters
@@ -728,7 +758,7 @@ impl Verifier<'_> {
                 candidate.staples = self.stapled_on(chain, candidate.cert.der);
             }
         }
-        self.search_anchors(&candidates, &rejected, kind, &mut Work::new())?;
+        self.search_anchors(&candidates, &rejected, kind, &mut work)?;
         let target = candidates.swap_remove(0);
         Ok(VerifiedChain {
             leaf: target.cert,
@@ -910,11 +940,7 @@ impl Verifier<'_> {
             },
             Ok(state) => self.walk(route, Issuer::Anchor(anchor), &state, work),
             Err(e) => {
-                report!(Event::TlsPathRejected {
-                    index: child.index,
-                    anchor: true,
-                    cause: e.reason.diagnostic(),
-                });
+                work.rejected(child.index, true, &e.reason);
                 work.refuse(e, route.explains)
             }
         }
@@ -994,7 +1020,6 @@ impl Verifier<'_> {
     ) -> Result<(), Fault> {
         debug_assert!(!path.is_empty() && path.first() == sent.first());
         self.check_chosen(sent, path, anchor).map_err(|mut fault| {
-            report!(Event::TlsPathVerificationFailed(fault.reason.diagnostic()));
             fault.position = fault.position.filter(|&index| index < sent.len());
             fault
         })
@@ -1019,7 +1044,7 @@ impl Verifier<'_> {
             position: fault.position.map(number),
             ..fault
         })?;
-        let mut work = Work::new();
+        let mut work = Work::new(self.judgement);
         if below.len() > work.limits.depth {
             return Err(CertificateReason::PathDepth.into());
         }
@@ -1103,11 +1128,7 @@ impl Verifier<'_> {
         self.check_completed(state, leaf, work)
             .map_err(|(edge, fault)| {
                 if let Some((child, issuer)) = edge {
-                    report!(Event::TlsPathRejected {
-                        index: child.index,
-                        anchor: matches!(issuer, Issuer::Anchor(_)),
-                        cause: fault.reason.diagnostic(),
-                    });
+                    work.rejected(child.index, issuer.is_anchor(), &fault.reason);
                     if !matches!(fault.reason, CertificateReason::Limit(_)) {
                         work.refused.push((child.index, issuer.id(), fault.clone()));
                     }
@@ -1246,11 +1267,11 @@ impl Verifier<'_> {
             // still succeed under the same global work allowance.
             if !leaf && state.path.len() + 1 >= work.limits.depth {
                 work.failure.remember(CertificateReason::PathDepth.into());
-                report!(Event::TlsPathRejected {
-                    index: child.index,
-                    anchor: matches!(issuer, Issuer::Anchor(_)),
-                    cause: CertificateReason::PathDepth.diagnostic(),
-                });
+                work.rejected(
+                    child.index,
+                    issuer.is_anchor(),
+                    &CertificateReason::PathDepth,
+                );
                 continue;
             }
             if let Err(limit) = work.expand() {
@@ -1263,11 +1284,7 @@ impl Verifier<'_> {
                 },
                 Ok(Some(next)) => self.walk(route, Issuer::Intermediate(child), &next, work),
                 Err(e) => {
-                    report!(Event::TlsPathRejected {
-                        index: child.index,
-                        anchor: matches!(issuer, Issuer::Anchor(_)),
-                        cause: e.reason.diagnostic(),
-                    });
+                    work.rejected(child.index, issuer.is_anchor(), &e.reason);
                     work.refuse(e, route.explains)
                 }
             };
@@ -1375,7 +1392,7 @@ mod tests {
         );
         let leaf = verifier.candidate(cert.to_der(), 0).unwrap();
         let kind = check_leaf_profile(&leaf.cert, ChainPurpose::Client).unwrap();
-        let mut work = Work::new();
+        let mut work = Work::new(Judgement::begin());
         work.signatures.remaining = 0;
         assert_eq!(
             verifier.search_anchors(&[leaf], &[], kind, &mut work),
@@ -1400,7 +1417,7 @@ mod tests {
         );
         let cert = Certificate::decode_checked(cert.to_der()).unwrap().fields;
         let policy = SignaturePolicy::empty();
-        let mut work = Work::new();
+        let mut work = Work::new(Judgement::begin());
         for _ in 0..2 {
             assert_eq!(
                 work.signature(0, &cert, &key, &policy),

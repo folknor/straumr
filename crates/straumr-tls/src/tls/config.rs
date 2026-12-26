@@ -554,6 +554,12 @@ pub trait CertificateVerifier: Send + Sync {
     /// [`Connection::verifier_blocks`](super::Connection::verifier_blocks),
     /// and `TlsStream::new_async` and `new_futures` then feed handshake bytes on another
     /// thread. The default is `false`.
+    ///
+    /// Give one that can wait a timeout of its own. Nothing else ends its call, which keeps the
+    /// thread and the TLS session also after the handshake was given up, and there is a
+    /// limit for the whole process on how many may do so. `TlsStream::new_async` says which. That
+    /// thread is used again, for the peers of other connections and other verifiers: put back
+    /// whatever `verify` changes for its thread, and leave nothing of one peer there for the next.
     fn blocks(&self) -> bool {
         false
     }
@@ -600,6 +606,7 @@ pub struct PeerCertificates<'a> {
     pub(crate) peer_is_server: bool,
     pub(crate) stapled: super::conn::peer::Stapled<'a>,
     pub(crate) verification_time: Option<&'a Time>,
+    pub(crate) judgement: super::pki::Judgement,
 }
 
 impl<'a> PeerCertificates<'a> {
@@ -715,15 +722,16 @@ impl<'a> PeerCertificates<'a> {
         } else {
             NameCheck::Required
         };
-        super::conn::peer::verify_server(
+        let verdict = super::conn::peer::verify_server(
             &policy.trust(),
             self.chain,
             self.stapled,
             name,
             check,
             time,
-        )
-        .map(|_| ())
+            self.judgement,
+        );
+        self.judgement.mark(verdict.map(|_| ()))
     }
 
     /// Checks a client's certificates against `policy`, whose roots are then
@@ -743,7 +751,9 @@ impl<'a> PeerCertificates<'a> {
         let time = self
             .verification_time
             .ok_or(super::Error::NoVerificationTime)?;
-        policy.verify_client_chain(self.chain.as_slice(), time)
+        let (trust, chain) = (policy.trust(), self.chain.as_slice());
+        let verdict = super::conn::peer::verify_client(&trust, chain, time, self.judgement);
+        self.judgement.mark(verdict.map(|_| ()))
     }
 }
 

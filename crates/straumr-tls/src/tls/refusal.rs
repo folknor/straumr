@@ -8,8 +8,21 @@ use straumr_base::Shown;
 ///
 /// `Display` says why, and `source()` gives what is behind that reason, if
 /// there is more to it.
-#[derive(Clone, PartialEq, Eq)]
-pub struct CertificateError(Arc<Detail>);
+///
+/// Two are equal if they say the same, whichever [judgement](Self::judgement) they are from.
+#[derive(Clone)]
+pub struct CertificateError {
+    detail: Arc<Detail>,
+    judgement: Option<u64>,
+}
+
+impl PartialEq for CertificateError {
+    fn eq(&self, other: &Self) -> bool {
+        self.detail == other.detail
+    }
+}
+
+impl Eq for CertificateError {}
 
 #[derive(Clone, PartialEq, Eq)]
 struct Detail {
@@ -34,32 +47,32 @@ impl CertificateError {
     pub fn with_alert(mut self, alert: AlertDescription) -> Self {
         // One spelling for each code, or `Unknown(48)` would not be the
         // `UnknownCa` that it is.
-        Arc::make_mut(&mut self.0).alert = AlertDescription::from_u8(alert.as_u8());
+        Arc::make_mut(&mut self.detail).alert = AlertDescription::from_u8(alert.as_u8());
         self
     }
 
     /// The same refusal about the certificate at `position`.
     pub fn at(mut self, position: usize) -> Self {
-        Arc::make_mut(&mut self.0).position = Some(position);
+        Arc::make_mut(&mut self.detail).position = Some(position);
         self
     }
 
     /// The same refusal, alert and evidence, for another reason.
     pub fn with_reason(mut self, reason: CertificateReason) -> Self {
-        Arc::make_mut(&mut self.0).reason = reason;
+        Arc::make_mut(&mut self.detail).reason = reason;
         self
     }
 
     /// The same refusal over the OCSP response that came with `entry` of the
     /// chain.
     pub fn with_ocsp_position(mut self, entry: usize) -> Self {
-        Arc::make_mut(&mut self.0).ocsp_position = Some(entry);
+        Arc::make_mut(&mut self.detail).ocsp_position = Some(entry);
         self
     }
 
     /// Why.
     pub fn reason(&self) -> &CertificateReason {
-        &self.0.reason
+        &self.detail.reason
     }
 
     /// Which certificate the failed check was about, counting from the leaf, 0,
@@ -72,7 +85,7 @@ impl CertificateError {
     /// trust anchor, and other certificates may be at fault too. `None` if the
     /// failure cannot be laid to a single certificate that the peer sent.
     pub fn position(&self) -> Option<usize> {
-        self.0.position
+        self.detail.position
     }
 
     /// The entry of the chain whose stapled OCSP response led to this, for
@@ -80,20 +93,36 @@ impl CertificateError {
     /// It differs from [`position`](Self::position) if a certificate was sent
     /// twice and the response came with the second one.
     pub fn ocsp_position(&self) -> Option<usize> {
-        self.0.ocsp_position
+        self.detail.ocsp_position
     }
 
     /// The alert that tells the peer. Verifiers can choose different ones for
     /// the same reason: Windows calls a wrong usage `unsupported_certificate`,
     /// the built-in verification `bad_certificate`.
     pub fn alert(&self) -> AlertDescription {
-        self.0.alert.for_abort()
+        self.detail.alert.for_abort()
+    }
+
+    /// The number that the events of `straumr-diagnostics` about the same judgement have, by
+    /// which they can be found for a connection. Of a handshake that is the event
+    /// `TlsPeerRefused`, and for this and any other check there can be some that say more. `None`
+    /// if nobody was listening for events of that level, and for a refusal that no check has
+    /// returned yet.
+    pub fn judgement(&self) -> Option<u64> {
+        self.judgement
+    }
+
+    /// The same refusal, as the outcome of this judgement and of no other. A verifier can
+    /// give the one that it had from an earlier connection.
+    pub(crate) fn of_judgement(mut self, number: Option<u64>) -> Self {
+        self.judgement = number;
+        self
     }
 
     /// The refusal said `internal_error` itself. A closure code, which is only
     /// sent as one, does not.
     pub(crate) fn chose_internal_error(&self) -> bool {
-        self.0.alert == AlertDescription::InternalError
+        self.detail.alert == AlertDescription::InternalError
     }
 }
 
@@ -113,35 +142,41 @@ impl From<Fault> for CertificateError {
             CertificateReason::OcspResponse(_) => A::BadCertificateStatusResponse,
             _ => A::BadCertificate,
         };
-        Self(Arc::new(Detail {
-            reason: fault.reason,
-            position: fault.position,
-            ocsp_position: fault.ocsp_position,
-            alert,
-        }))
+        Self {
+            detail: Arc::new(Detail {
+                reason: fault.reason,
+                position: fault.position,
+                ocsp_position: fault.ocsp_position,
+                alert,
+            }),
+            judgement: None,
+        }
     }
 }
 
 impl core::fmt::Debug for CertificateError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("CertificateError")
-            .field("reason", &self.0.reason)
-            .field("position", &self.0.position)
-            .field("ocsp_position", &self.0.ocsp_position)
-            .field("alert", &self.0.alert)
-            .finish()
+        let mut out = f.debug_struct("CertificateError");
+        out.field("reason", &self.detail.reason)
+            .field("position", &self.detail.position)
+            .field("ocsp_position", &self.detail.ocsp_position)
+            .field("alert", &self.detail.alert);
+        if let Some(number) = self.judgement {
+            out.field("judgement", &number);
+        }
+        out.finish()
     }
 }
 
 impl core::fmt::Display for CertificateError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "the peer was not authenticated: {}", self.0.reason)
+        write!(f, "the peer was not authenticated: {}", self.detail.reason)
     }
 }
 
 impl core::error::Error for CertificateError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        self.0.reason.source()
+        self.detail.reason.source()
     }
 }
 
@@ -244,7 +279,8 @@ impl VerifierUnavailable {
     }
 
     pub(crate) fn answered(refusal: CertificateError) -> Self {
-        Self(Why::Answered(refusal))
+        // It is the outcome of no judgement.
+        Self(Why::Answered(refusal.of_judgement(None)))
     }
 
     /// What the verifier said, if it did not name a cause but refused with the
@@ -262,7 +298,7 @@ impl PartialEq for VerifierUnavailable {
     fn eq(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
             (Why::Failed(one), Why::Failed(other)) => Arc::ptr_eq(one, other),
-            (Why::Answered(one), Why::Answered(other)) => Arc::ptr_eq(&one.0, &other.0),
+            (Why::Answered(one), Why::Answered(other)) => Arc::ptr_eq(&one.detail, &other.detail),
             _ => false,
         }
     }

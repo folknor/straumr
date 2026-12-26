@@ -2,7 +2,8 @@
 
 use std::sync::Mutex;
 use straumr_diagnostics::{
-    Event, LOG_TARGET, ProxyHelperQuery as Query, ProxyPacShortage as Shortage, emit, enabled,
+    Event, LOG_TARGET, Level, ProxyHelperQuery as Query, ProxyPacShortage as Shortage,
+    TlsVerifierLimit, emit, enabled, enabled_for,
 };
 
 // Keep the process-wide logger separate from tests that install an observer.
@@ -47,12 +48,23 @@ fn each_event_level_can_enable_diagnostics() {
             },
         ),
         (log::Level::Warn, Event::EntropyUnavailable),
+        (
+            log::Level::Warn,
+            Event::TlsVerifierLimitReached {
+                limit: TlsVerifierLimit::Abandoned,
+                refused: 1,
+                since: None,
+            },
+        ),
         (log::Level::Debug, Event::HttpPingTimeout),
         (log::Level::Debug, Event::ServerDrained { survivors: 0 }),
         (log::Level::Warn, Event::ServerDrained { survivors: 1 }),
     ] {
         log::set_max_level(level.to_level_filter());
         assert!(enabled(), "{level}");
+        for other in [Level::Debug, Level::Warn, Level::Error] {
+            assert_eq!(enabled_for(other), other == event.level(), "{level}");
+        }
         emit(event);
         assert_eq!(LOGGER.0.lock().unwrap().take(), Some(level));
     }

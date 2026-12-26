@@ -399,10 +399,15 @@ mod tests {
         }
         let strict = policy(IssuerPolicy::refuse_p256(), &[weak.root()]).with_crls(crls);
         let now = Time::utc(2026, 1, 1, 0, 0, 0);
-        let said = Verifier::of(&strict.trust(), CheckTime::At(&now), ChainPurpose::Server)
-            .with_staples(&staples)
-            .verify(&sent)
-            .map(|_| ());
+        let said = Verifier::of(
+            &strict.trust(),
+            CheckTime::At(&now),
+            ChainPurpose::Server,
+            super::super::Judgement::begin(),
+        )
+        .with_staples(&staples)
+        .verify(&sent)
+        .map(|_| ());
         assert_eq!(said, Err(stapled(Reason::Revoked, 0, 0)));
     }
 

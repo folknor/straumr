@@ -58,6 +58,8 @@ mod system;
 #[cfg(feature = "system-trust")]
 pub use system::{ExtraRootError, ExtraRootFault, PlatformError, PlatformOperation, SystemTrust};
 
+#[cfg(test)]
+mod observed;
 // The same file as in straumr-crypto, over the public API alone.
 #[cfg(test)]
 #[path = "../../straumr-crypto/src/test_util.rs"]

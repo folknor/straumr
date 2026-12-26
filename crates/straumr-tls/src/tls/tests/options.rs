@@ -39,7 +39,7 @@ pub(super) fn ecdsa_key(seed: &[u8]) -> BoxedEcdsaPrivateKey {
 }
 
 /// Two RSA keys of 1024 bits, less than the default policy takes.
-fn small_rsa_keys() -> [BoxedRsaPrivateKey; 2] {
+pub(super) fn small_rsa_keys() -> [BoxedRsaPrivateKey; 2] {
     let keys = [
         include_str!("../../../testdata/rsa1024_test_a.pem"),
         include_str!("../../../testdata/rsa1024_test_b.pem"),
@@ -491,7 +491,7 @@ impl CaFixture {
     }
 
     /// A CRL signed by this CA revoking `serial`.
-    fn crl_revoking(&self, serial: u8) -> crate::tls::CrlStore {
+    pub(super) fn crl_revoking(&self, serial: u8) -> crate::tls::CrlStore {
         let mut store = crate::tls::CrlStore::new();
         store.add_der(self.crl_der_revoking(serial)).unwrap();
         store
@@ -510,7 +510,7 @@ impl CaFixture {
     }
 
     /// An OCSP response for the certificate `leaf` signed by this CA.
-    fn ocsp(&self, leaf: &[u8], revoked: bool) -> Vec<u8> {
+    pub(super) fn ocsp(&self, leaf: &[u8], revoked: bool) -> Vec<u8> {
         use crate::x509::OcspResponseBuilder;
         let cert = Certificate::from_der(leaf.to_vec()).unwrap();
         let issuer = Certificate::from_der(self.ca_der.clone()).unwrap();
@@ -1680,23 +1680,23 @@ fn a_verifier_with_a_policy_gets_the_staples_after_the_built_in_check() {
 }
 
 /// A CA, one leaf of it for [`HOST`] with serial 70, and handshakes about it.
-struct Stapling {
-    ca: CaFixture,
-    leaf: Vec<u8>,
-    key: SigningKey,
+pub(super) struct Stapling {
+    pub(super) ca: CaFixture,
+    pub(super) leaf: Vec<u8>,
+    pub(super) key: SigningKey,
 }
 
 const V13: ProtocolVersion = ProtocolVersion::TLSv1_3;
 
 impl Stapling {
-    fn new(seed: &[u8]) -> Self {
+    pub(super) fn new(seed: &[u8]) -> Self {
         let ca = CaFixture::new(seed);
         let (leaf, key) = ca.issue(b"stapling-leaf", HOST, 70, &validity());
         Self { ca, leaf, key }
     }
 
     /// A server that staples `crl`, readable or not.
-    fn server(&self, crl: Option<Vec<u8>>) -> ServerConfig {
+    pub(super) fn server(&self, crl: Option<Vec<u8>>) -> ServerConfig {
         let mut server = server_builder(
             ProtocolVersion::TLSv1_2,
             V13,
@@ -1710,7 +1710,7 @@ impl Stapling {
     }
 
     /// Trusts the CA and asks for a CRL.
-    fn client(&self) -> ClientConfigBuilder {
+    pub(super) fn client(&self) -> ClientConfigBuilder {
         verifying_client(V13, V13, self.ca.roots()).request_stapled_crl(true)
     }
 
@@ -1730,11 +1730,17 @@ impl Stapling {
         let crl = list.sign(&CertSigner::Ecdsa(&self.ca.ca_key)).unwrap();
         crl.to_der().to_vec()
     }
-    fn crl(&self, serial: u8) -> Vec<u8> {
+    pub(super) fn crl(&self, serial: u8) -> Vec<u8> {
         self.signed(self.list(serial))
     }
+    /// One that was current until some months before [`now`].
+    pub(super) fn expired_crl(&self) -> Vec<u8> {
+        let month = |month| Time::utc(2030, month, 1, 0, 0, 0);
+        let list = crate::x509::CrlBuilder::new(&self.ca.ca_name, month(1), month(2));
+        self.signed(list.unwrap())
+    }
     /// One without a nextUpdate.
-    fn undated_crl(&self, serial: u8) -> Vec<u8> {
+    pub(super) fn undated_crl(&self, serial: u8) -> Vec<u8> {
         self.signed(self.list(serial).undated())
     }
 }
@@ -2118,6 +2124,7 @@ fn a_policy_does_not_supply_a_missing_time_or_name() {
             peer_is_server: true,
             stapled: crate::tls::conn::peer::Stapled::default(),
             verification_time: Some(&now),
+            judgement: crate::tls::pki::Judgement::begin(),
         };
         assert_eq!(peer.verify_server_with(&policy), Ok(()));
         let mut nameless = peer;

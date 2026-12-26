@@ -1,9 +1,11 @@
 //! Pure decisions for Security.framework. OSStatus values from Apple's SecBase.h.
 use super::{Extra, PlatformError, PlatformOperation};
+use crate::tls::pki::Judgement;
 use crate::tls::trust::AcceptedPath;
 use crate::tls::{AlertDescription, CertificateError, CertificateReason, VerifierError};
 use crate::x509::Time;
 use alloc::vec::Vec;
+use straumr_diagnostics::TlsSystemVerdict;
 
 const ITEM_NOT_FOUND: i32 = -25300;
 const NO_TRUST_SETTINGS: i32 = -25263;
@@ -179,7 +181,11 @@ pub(super) enum Evaluation {
 /// path of `first`. It is not asked for after a second evaluation: reading the
 /// record then makes macOS evaluate a third time without the exception, and that
 /// one may be about another path.
+///
+/// The code behind a refusal is told as part of `judgement`, since most have a reason of ours
+/// in place of it.
 pub(super) fn verdict(
+    judgement: Judgement,
     first: Evaluation,
     name_exempt: bool,
     without_the_name: impl FnOnce() -> Result<Option<Evaluation>, VerifierError>,
@@ -202,6 +208,8 @@ pub(super) fn verdict(
             i64::try_from(code).ok(),
         ));
     }
+    let raw = code.and_then(|code| i64::try_from(code).ok());
+    judgement.system(TlsSystemVerdict::MacOsRefused { code: raw });
     let refusal = refusal(code);
     // Several faults share this code, a denylisted key among them. Only one of
     // them is that the path ends nowhere.
@@ -461,7 +469,56 @@ mod tests {
             reset_count: false,
             anchor_untrusted,
         };
-        verdict(said, false, || panic!("not exempt"), || Some(recorded))
+        verdict(
+            Judgement::begin(),
+            said,
+            false,
+            || panic!("not exempt"),
+            || Some(recorded),
+        )
+    }
+
+    /// The answer that decided is told with its code, also if it has a reason of ours. A second
+    /// one takes the place of the first, and a call that failed is no answer.
+    #[test]
+    fn the_code_of_a_refusal_is_told() {
+        use Evaluation::{Not, Trusted};
+        use straumr_diagnostics::Event;
+        let name = Not(Some(-67602));
+        for (first, second, told) in [
+            (Not(Some(-67818)), None, Some(Some(-67818))),
+            (Not(None), None, Some(None)),
+            (name, None, Some(Some(-67602))),
+            (name, Some(Not(Some(-67820))), Some(Some(-67820))),
+            (name, Some(Trusted), None),
+            (name, Some(Not(Some(-108))), None),
+            (Not(Some(-108)), None, None),
+            (Trusted, None, None),
+        ] {
+            let (number, events) = crate::observed::observed(|| {
+                let judgement = Judgement::begin();
+                let said = verdict(judgement, first, true, || Ok(second), || None);
+                let Err(VerifierError::Refused(refusal)) = said else {
+                    return None;
+                };
+                let error = judgement.mark::<()>(Err(refusal.into())).unwrap_err();
+                error.certificate().and_then(CertificateError::judgement)
+            });
+            let codes: Vec<_> = events
+                .iter()
+                .map(|event| match event {
+                    Event::TlsSystemVerdict {
+                        verdict: TlsSystemVerdict::MacOsRefused { code },
+                        judgement,
+                    } => {
+                        assert_eq!(Some(*judgement), number);
+                        *code
+                    }
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            assert_eq!(codes, Vec::from_iter(told), "{first:?} {second:?}");
+        }
     }
 
     /// That the issuer is unknown takes more than the code that says "not
@@ -486,7 +543,7 @@ mod tests {
         use Evaluation::{Not, Trusted};
         let name = Not(Some(-67602));
         let ask = |first, exempt, second: Result<Option<Evaluation>, VerifierError>| {
-            verdict(first, exempt, || second, || None)
+            verdict(Judgement::begin(), first, exempt, || second, || None)
         };
         let refused = |code| Err(VerifierError::Refused(refusal(Some(code))));
         assert_eq!(ask(name, true, Ok(Some(Trusted))), Ok(()));
@@ -502,6 +559,7 @@ mod tests {
         ));
         let untrusted = Not(Some(-67843));
         let said = verdict(
+            Judgement::begin(),
             name,
             true,
             || Ok(Some(untrusted)),
@@ -512,7 +570,13 @@ mod tests {
         assert_eq!(ask(name, true, Err(failed.clone())), Err(failed));
         for code in [None, Some(-67818), Some(-67843)] {
             let first = Not(code);
-            let said = verdict(first, true, || panic!("asked again"), || None);
+            let said = verdict(
+                Judgement::begin(),
+                first,
+                true,
+                || panic!("asked again"),
+                || None,
+            );
             assert_eq!(said, Err(refusal(code).into()));
         }
     }

@@ -12,6 +12,7 @@ use crate::x509::SignatureAlgorithmIdentifier;
 use alloc::vec::Vec;
 use straumr_crypto::der::Reader;
 use straumr_crypto::keys::AnyPublicKey;
+use straumr_diagnostics::TlsSystemVerdict;
 
 /// Judges the path a platform accepted `peer` on, as
 /// [`PathVerifier`](crate::tls::trust::PathVerifier) gives it.
@@ -23,22 +24,43 @@ use straumr_crypto::keys::AnyPublicKey;
 /// to the platform. Of an anchor that issues, trustd reads neither the extended key usage
 /// nor the limits on policies, going by the source that Apple published as
 /// Security-61901.120.67. What Windows reads is not documented.
+///
+/// With a refusal goes word that the platform had accepted, and for whose trust. Whoever looks
+/// into it would search the machine's settings otherwise.
 pub(crate) fn judge(
     peer: &PeerCertificates<'_>,
     accepted: &AcceptedPath<'_>,
     issuers: &IssuerPolicy,
     policy: &SignaturePolicy,
 ) -> Result<(), VerifierError> {
-    match accepted {
-        AcceptedPath::Machine(path) => judge_machine(peer, path, issuers, policy),
-        AcceptedPath::Supplied { path, anchor } => {
-            if !leads_to(path, peer.chain().leaf(), anchor) {
-                return Err(PlatformError::failed(PlatformOperation::ReadPath, None));
-            }
-            let time = peer.verification_time.ok_or(Error::NoVerificationTime)?;
-            Ok(supplied_path(peer, path, anchor, issuers, policy, time)?)
-        }
+    let (said, verdict) = match accepted {
+        AcceptedPath::Machine(path) => (
+            TlsSystemVerdict::Trusted,
+            judge_machine(peer, path, issuers, policy),
+        ),
+        AcceptedPath::Supplied { path, anchor } => (
+            TlsSystemVerdict::ExtraRoot,
+            judge_supplied(peer, path, anchor, issuers, policy),
+        ),
+    };
+    if matches!(verdict, Err(VerifierError::Refused(_))) {
+        peer.judgement.system(said);
     }
+    verdict
+}
+
+fn judge_supplied(
+    peer: &PeerCertificates<'_>,
+    path: &[Vec<u8>],
+    anchor: &TrustAnchor,
+    issuers: &IssuerPolicy,
+    policy: &SignaturePolicy,
+) -> Result<(), VerifierError> {
+    if !leads_to(path, peer.chain().leaf(), anchor) {
+        return Err(PlatformError::failed(PlatformOperation::ReadPath, None));
+    }
+    let time = peer.verification_time.ok_or(Error::NoVerificationTime)?;
+    Ok(supplied_path(peer, path, anchor, issuers, policy, time)?)
 }
 
 /// Whether `path` is one from `leaf` to `anchor` at all, with no certificate on it twice.

@@ -27,7 +27,7 @@
 use super::error::{CertificateReason, Fault, SignatureFault};
 use super::store::RootCertStore;
 use super::{
-    CrlStore, IssuerPolicy,
+    CrlStore, IssuerPolicy, Judgement,
     search::{ChainPurpose, CheckTime, Verifier},
 };
 use crate::signature_registry::{self, SignaturePolicy, Use};
@@ -184,10 +184,15 @@ pub(crate) fn supplied_path(
         policy,
         issuers,
     };
-    Verifier::of(&trust, CheckTime::At(time), ChainPurpose::Server)
-        .with_staples(peer.stapled.ocsp)
-        .verify_chosen(peer.chain().as_slice(), path, anchor)
-        .map_err(CertificateError::from)
+    Verifier::of(
+        &trust,
+        CheckTime::At(time),
+        ChainPurpose::Server,
+        peer.judgement,
+    )
+    .with_staples(peer.stapled.ocsp)
+    .verify_chosen(peer.chain().as_slice(), path, anchor)
+    .map_err(CertificateError::from)
 }
 
 /// Decodes a certificate the peer sent, and says whether its fields or its key
@@ -274,12 +279,17 @@ impl CertificatePolicy {
         }
     }
 
-    fn server_path<'d>(
+    /// `then` is what is left to check of a path that holds.
+    fn judge_server(
         &self,
-        chain: &'d [Vec<u8>],
+        chain: &[Vec<u8>],
         time: &Time,
-    ) -> Result<VerifiedChain<'d>, Error> {
-        Verifier::of(&self.trust(), CheckTime::At(time), ChainPurpose::Server).verify(chain)
+        then: impl FnOnce(&VerifiedChain<'_>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let judgement = Judgement::begin();
+        let (time, purpose) = (CheckTime::At(time), ChainPurpose::Server);
+        let path = Verifier::of(&self.trust(), time, purpose, judgement).verify(chain);
+        judgement.mark(path.and_then(|path| then(&path)))
     }
 
     /// Checks a leaf-first server chain and that its leaf is for `name`, at
@@ -290,20 +300,21 @@ impl CertificatePolicy {
         name: &ReferenceName,
         time: &Time,
     ) -> Result<(), Error> {
-        self.server_path(chain, time)?.verify_hostname(name)
+        self.judge_server(chain, time, |path| path.verify_hostname(name))
     }
 
     /// Checks a leaf-first server chain at `time` without a service identity.
     /// This alone does not authenticate any host: see
     /// [`verify_server_chain`](Self::verify_server_chain).
     pub fn verify_server_path(&self, chain: &[Vec<u8>], time: &Time) -> Result<(), Error> {
-        self.server_path(chain, time).map(|_| ())
+        self.judge_server(chain, time, |_| Ok(()))
     }
 
     /// Checks a leaf-first chain for the TLS client purpose at `time`. The
     /// application still has to authorize the certified identity.
     pub fn verify_client_chain(&self, chain: &[Vec<u8>], time: &Time) -> Result<(), Error> {
-        verify_client(&self.trust(), chain, time).map(|_| ())
+        let judgement = Judgement::begin();
+        judgement.mark(verify_client(&self.trust(), chain, time, judgement).map(|_| ()))
     }
 }
 

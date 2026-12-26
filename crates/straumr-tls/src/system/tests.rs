@@ -3,6 +3,7 @@ use super::{
     decide::{self, Allowed, Answer, Report, code, trust},
 };
 use crate::{
+    observed::observed,
     tls::{
         AlertDescription as Alert, CertificateError, Error, IssuerPolicy, VerifierError,
         refusal::expect::*, trust::AcceptedPath,
@@ -18,6 +19,7 @@ use straumr_crypto::{
     ec::{BoxedEcdsaPrivateKey, CurveId},
     rng::OsRng,
 };
+use straumr_diagnostics::{Event, TlsSystemVerdict};
 
 fn key() -> BoxedEcdsaPrivateKey {
     BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap()
@@ -632,6 +634,7 @@ fn peer<'a>(
         peer_is_server: true,
         stapled: crate::tls::conn::peer::Stapled { ocsp, crl: None },
         verification_time: time,
+        judgement: crate::tls::pki::Judgement::begin(),
     }
 }
 
@@ -1550,6 +1553,25 @@ fn a_supplied_pin_asks_for_good_staples() {
     }
 }
 
+/// What was told of the system before the one refusal that is `error`, in the same judgement.
+#[track_caller]
+fn system_verdict(events: &[Event], error: &Error) -> Option<TlsSystemVerdict> {
+    let Some(number) = error.certificate().and_then(CertificateError::judgement) else {
+        panic!("{error:?}");
+    };
+    let (before, last) = match events {
+        [last] => (None, last),
+        [Event::TlsSystemVerdict { judgement, verdict }, last] => {
+            assert_eq!(*judgement, number);
+            (Some(*verdict), last)
+        }
+        other => panic!("{other:?}"),
+    };
+    let told = matches!(last, Event::TlsPeerRefused { judgement, .. } if *judgement == number);
+    assert!(told, "{last:?}");
+    before
+}
+
 /// What this crate finds on a path is said as it is. Only the platform's own "unknown issuer"
 /// is looked into for a server that signed itself.
 #[test]
@@ -1581,9 +1603,13 @@ fn a_fault_of_the_path_is_not_taken_for_a_self_signed_server() {
         .unwrap();
     let above = root("above", &self::key(), true, Ku::KEY_CERT_SIGN);
     let above = Extra::parse(above.to_der().to_vec()).unwrap();
-    for (says, reason) in [
-        (Says(None), Reason::SelfSigned),
-        (Says(Some(above)), Reason::UnknownIssuer),
+    for (says, reason, told) in [
+        (Says(None), Reason::SelfSigned, None),
+        (
+            Says(Some(above)),
+            Reason::UnknownIssuer,
+            Some(TlsSystemVerdict::ExtraRoot),
+        ),
     ] {
         let trust = SystemTrust(super::Backend::Platform(alloc::sync::Arc::new(says)));
         let client = ClientConfig::builder(ClientPolicy::public(), Trust::system(&trust))
@@ -1592,8 +1618,9 @@ fn a_fault_of_the_path_is_not_taken_for_a_self_signed_server() {
             .unwrap();
         let mut client = Connection::client(&client).unwrap();
         let mut server = Connection::server(&server);
-        let out = crate::tls::pair::run(&mut client, &mut server);
+        let (out, events) = observed(|| crate::tls::pair::run(&mut client, &mut server));
         assert_eq!(out.client, Err(Fault::at(reason, 0).into()));
+        assert_eq!(system_verdict(&events, &out.client.unwrap_err()), told);
     }
 }
 
@@ -1687,8 +1714,16 @@ fn system_trust_applies_the_rule_in_a_handshake() {
                 let mut client = Connection::client(&client).unwrap();
                 let mut server = Connection::server(&server);
                 assert!(client.verifier_blocks());
-                let out = crate::tls::pair::run(&mut client, &mut server);
+                let (out, events) = observed(|| crate::tls::pair::run(&mut client, &mut server));
                 assert_eq!(out.client, expected, "{version:?}");
+                // Whoever looks into it learns that the machine had no objection.
+                match out.client {
+                    Ok(()) => assert_eq!(events, []),
+                    Err(error) => {
+                        let trusted = Some(TlsSystemVerdict::Trusted);
+                        assert_eq!(system_verdict(&events, &error), trusted);
+                    }
+                }
             }
         }
     }

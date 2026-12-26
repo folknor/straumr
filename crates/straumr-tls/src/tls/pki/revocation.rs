@@ -478,33 +478,33 @@ pub(super) fn check_revocation(
     let (issuer_key, issuer_digest) = (issuer.key.key(), issuer.key.digest());
     let undetermined = || Fault::at(CertificateReason::RevocationUndetermined, position);
     let mut usable = false;
-    use straumr_diagnostics::{CrlRejection, Event, report};
+    use straumr_diagnostics::CrlRejection;
     for (id, crl) in candidates {
         // RFC 5280 §5.1.1.2: the CRL's `signatureAlgorithm` must be one we
         // accept under `policy` - the same whitelist that gates cert-chain
         // signatures.
         let Ok(crl_sig_alg) = crl.signature_algorithm() else {
-            report!(Event::TlsCrlSkipped(CrlRejection::InvalidAlgorithm));
+            work.skipped(id, CrlRejection::InvalidAlgorithm);
             continue;
         };
         if let Err(reason) = policy.check_chain_signature(issuer_key, &crl_sig_alg) {
-            report!(Event::TlsCrlSkipped(reason.into()));
+            work.skipped(id, reason.into());
             continue;
         }
         if !matches!(crl.crl_number(), Ok(Some(_))) {
-            report!(Event::TlsCrlSkipped(CrlRejection::MissingOrInvalidNumber));
+            work.skipped(id, CrlRejection::MissingOrInvalidNumber);
             continue;
         }
         let next_update = crl.next_update();
         if let Some(n) = rules.time.instant() {
             let this_update = crl.this_update();
             if !this_update.current_through(next_update.as_ref(), n) {
-                report!(Event::TlsCrlSkipped(CrlRejection::OutsideValidity));
+                work.skipped(id, CrlRejection::OutsideValidity);
                 continue;
             }
         }
         if !work.check_crl(id, crl, issuer_key, issuer_digest)? {
-            report!(Event::TlsCrlSkipped(CrlRejection::InvalidSignature));
+            work.skipped(id, CrlRejection::InvalidSignature);
             continue;
         }
         // A list whose entries cannot be read is never constructed, so the
@@ -513,7 +513,7 @@ pub(super) fn check_revocation(
             return Err(Fault::at(CertificateReason::Revoked, position));
         }
         if next_update.is_none() {
-            report!(Event::TlsCrlSkipped(CrlRejection::MissingNextUpdate));
+            work.skipped(id, CrlRejection::MissingNextUpdate);
             continue;
         }
         usable = true;
@@ -671,7 +671,7 @@ mod ocsp_tests {
         // A successful path stops the search. Exercise a later restricted
         // issuer explicitly against an already populated signature cache.
         use super::super::search::{IssuerKey, SignatureWork};
-        let mut work = SignatureWork::new();
+        let mut work = SignatureWork::new(crate::tls::pki::Judgement::begin());
         let issuer = IssuerKey::new(signer.public_key());
         let leaf = Certificate::decode_fields(leaf.to_der()).unwrap();
         let rules = Rules {
@@ -2038,7 +2038,7 @@ mod tests {
                         time: CheckTime::At(&now),
                         policy: &policy,
                     };
-                    let mut work = SignatureWork::new();
+                    let mut work = SignatureWork::new(crate::tls::pki::Judgement::begin());
                     let said = check_revocation(&leaf, Some(0), &view, &rules, &mut work);
                     let expected = match (counts, revoked) {
                         (true, false) => Ok(()),

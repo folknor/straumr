@@ -5,8 +5,9 @@ use std::{
     error::Error as _,
     io,
     sync::{Arc, Condvar, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
+use straumr_diagnostics::{CertificateRejection, Event, TlsRole, TlsVerifierLimit};
 use straumr_test_support::{patience, watched};
 use straumr_tls::{
     TlsStream, VerifierLimit,
@@ -27,6 +28,8 @@ const LIMIT: usize = 64;
 struct Gate {
     state: Mutex<State>,
     changed: Condvar,
+    /// Whom it lets go it refuses.
+    refuses: bool,
 }
 #[derive(Default)]
 struct State {
@@ -55,6 +58,9 @@ impl CertificateVerifier for Gate {
             state = self.changed.wait(state).unwrap();
         }
         state.left += 1;
+        if self.refuses {
+            return Err(AlertDescription::AccessDenied.into());
+        }
         Ok(())
     }
     fn blocks(&self) -> bool {
@@ -222,6 +228,9 @@ async fn room(ends: &Ends) {
     }
 }
 
+/// What the process says of its limits and of peers, on whichever thread.
+static WARNINGS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
+
 async fn both_limits_hold(versions: [Ends; 2]) {
     let gate = Arc::new(Gate::default());
     let hanging = || Arc::<Gate>::clone(&gate) as Arc<dyn CertificateVerifier>;
@@ -231,6 +240,8 @@ async fn both_limits_hold(versions: [Ends; 2]) {
     for i in 0..LIMIT {
         versions[i % 2].abandon(&gate, i % 4 < 2, 1).await;
     }
+    assert_eq!(*WARNINGS.lock().unwrap(), [], "nobody was refused");
+    let first_refusal = Instant::now();
     let threads_at_limit = threads();
     assert!(threads_at_limit.is_none_or(|n| n >= LIMIT));
     let verifiers: [&dyn Fn() -> Arc<dyn CertificateVerifier>; 2] = [&hanging, &blocking];
@@ -274,10 +285,55 @@ async fn both_limits_hold(versions: [Ends; 2]) {
     assert_eq!(gate.entered(), 2 * LIMIT);
     gate.release(2 * LIMIT);
     room(ends).await;
+
+    // An operator hears of it, and not each time.
+    let warnings = std::mem::take(&mut *WARNINGS.lock().unwrap());
+    let first = Event::TlsVerifierLimitReached {
+        limit: TlsVerifierLimit::Abandoned,
+        refused: 1,
+        since: None,
+    };
+    assert_eq!(warnings[0], first);
+    if first_refusal.elapsed() < Duration::from_secs(60) {
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+    }
+
+    // The end of a judgement is told whenever it comes, also if its handshake is long over.
+    let gate = Arc::new(Gate {
+        refuses: true,
+        ..Gate::default()
+    });
+    ends.abandon(&gate, true, 1).await;
+    assert_eq!(*WARNINGS.lock().unwrap(), []);
+    gate.release(1);
+    // Its session has the last one, and is gone once there is no more to tell.
+    while Arc::strong_count(&gate) > 1 {
+        tokio::task::yield_now().await;
+    }
+    let told = std::mem::take(&mut *WARNINGS.lock().unwrap());
+    let refused = matches!(
+        told[..],
+        [Event::TlsPeerRefused {
+            role: TlsRole::Client,
+            cause: CertificateRejection::Verifier,
+            alert: 49,
+            ..
+        }]
+    );
+    assert!(refused, "{told:?}");
 }
 
 #[test]
 fn abandoned_checks_have_a_limit() {
+    straumr_diagnostics::set_observer(|event| {
+        if matches!(
+            event,
+            Event::TlsVerifierLimitReached { .. } | Event::TlsPeerRefused { .. }
+        ) {
+            WARNINGS.lock().unwrap().push(event);
+        }
+    })
+    .unwrap();
     watched(3 * patience(), || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()

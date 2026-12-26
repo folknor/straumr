@@ -221,7 +221,6 @@ pub enum ExtraRootFault {
 
 impl ExtraRootError {
     fn input(index: usize, fault: ExtraRootFault) -> io::Error {
-        straumr_diagnostics::report!(straumr_diagnostics::Event::TlsExtraRootRejected { index });
         io::Error::new(io::ErrorKind::InvalidInput, Self { index, fault })
     }
 

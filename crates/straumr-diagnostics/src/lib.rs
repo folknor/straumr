@@ -238,13 +238,36 @@ pub enum Event {
     TlsBundledRootsSkipped {
         count: usize,
     },
+    /// A certificate that the peer sent beside its own cannot be an issuer. The peer may be
+    /// accepted without it.
+    ///
+    /// This is a detail of a judgement, as [`TlsPathRejected`](Self::TlsPathRejected) and
+    /// [`TlsCrlSkipped`](Self::TlsCrlSkipped) are. All events about one judgement of a peer
+    /// have its number, and the details also that of the search for a path that they are from:
+    /// a verifier of the application's can have the peer checked again, against other roots
+    /// and lists. A handshake judges its peer once. The numbers say nothing else, and those of
+    /// a judgement and of a search are never the same.
     TlsCertificateRejected {
+        judgement: u64,
+        search: u64,
+        /// In the chain as the peer sent it.
         index: usize,
         cause: CertificateRejection,
     },
-    /// Final built-in path verdict, after considering alternate issuers.
-    TlsPathVerificationFailed(CertificateRejection),
-    TlsCrlSkipped(CrlRejection),
+    /// A try to use a revocation list came to nothing. The same list can count for another
+    /// issuer of that name, and it may have shown before that a certificate is revoked.
+    TlsCrlSkipped {
+        judgement: u64,
+        search: u64,
+        list: TlsCrl,
+        cause: CrlRejection,
+    },
+    /// This search had more to tell than it may. Each different detail is told once, and no
+    /// more than 32 of them. A [`TlsPeerRefused`](Self::TlsPeerRefused) is never left out for that.
+    TlsDetailOmitted {
+        judgement: u64,
+        search: u64,
+    },
     /// So many files or entries of the system's trust store cannot be used. What
     /// only they vouch for is not trusted.
     TlsInstalledRootsSkipped {
@@ -255,24 +278,56 @@ pub enum Event {
     TlsKeyLogEnabled {
         role: TlsRole,
     },
-    TlsExtraRootRejected {
-        index: usize,
-    },
     TlsKeyLogFailed {
         kind: std::io::ErrorKind,
     },
-    /// One step of a candidate path failed: the certificate at `index` in
-    /// the peer's chain did not chain to the anchor (`anchor`) or to the
-    /// in-chain issuer it was tried with. Other paths may still succeed.
+    /// A candidate path was given up at the certificate at `child_index` in the peer's
+    /// chain, which would have come below a trust anchor (`anchor`) or below another
+    /// certificate of that chain. The fault can lie with either of the two, or with
+    /// another certificate below, and may have been found before the two were
+    /// compared. A certificate that is trusted as itself is its own anchor, and there is
+    /// nothing below. Other paths may still succeed.
     TlsPathRejected {
-        index: usize,
+        judgement: u64,
+        search: u64,
+        child_index: usize,
         anchor: bool,
         cause: CertificateRejection,
     },
+    /// A handshake judged the certificate of its peer and refused it, whoever did: the
+    /// built-in verification, the system or a verifier of the application's. This is the end
+    /// of the judgement and says the same as the error, whose `CertificateError::judgement`
+    /// is this number. It can come after the handshake was given up, and then no error does.
+    TlsPeerRefused {
+        judgement: u64,
+        /// Of this side. A client refused a server.
+        role: TlsRole,
+        cause: CertificateRejection,
+        /// The alert that tells the peer.
+        alert: u8,
+        /// The certificate that the failed check was about, in the chain as the peer sent it, if
+        /// it was one of those. It need not be the one to replace: a signature can fail for the
+        /// issuer that was tried.
+        index: Option<usize>,
+        /// The entry of that chain whose stapled OCSP response led to this.
+        ocsp_index: Option<usize>,
+    },
     TlsServerSelected12,
-    TlsWindowsTrustRejected {
-        policy: u32,
-        status: u32,
+    /// What Windows or macOS had decided about a peer that is refused. If it had accepted,
+    /// a rule of this stack refuses.
+    TlsSystemVerdict {
+        judgement: u64,
+        verdict: TlsSystemVerdict,
+    },
+    /// A handshake found no thread for a verifier that blocks, since too many are at work
+    /// already. Told for the first one, and after that for the first that comes a minute or more
+    /// after this was told.
+    TlsVerifierLimitReached {
+        limit: TlsVerifierLimit,
+        /// So many were refused for this limit since the event before, this one included.
+        refused: u64,
+        /// The time since that event, if there was one.
+        since: Option<std::time::Duration>,
     },
     WsCloseTimeout,
     WsIdleTimeout,
@@ -288,6 +343,41 @@ pub enum Event {
 pub enum TlsRole {
     Client,
     Server,
+}
+
+/// A revocation list that a search had.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlsCrl {
+    /// One of the application's, by its place in `CrlStore::iter` of the store that the search
+    /// had. That is the store of the configuration, or of the `CertificatePolicy` that a
+    /// verifier asked.
+    Configured(usize),
+    /// The one that the server sent.
+    Stapled,
+}
+
+/// What the system said about a server, after everything that the configuration allows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TlsSystemVerdict {
+    /// It trusts the server by itself.
+    Trusted,
+    /// It accepted a path to an extra root that the application had supplied.
+    ExtraRoot,
+    /// The error of the SSL policy and the status bits of the path.
+    WindowsRefused { policy: u32, status: u32 },
+    /// The code of the error, if there was one.
+    MacOsRefused { code: Option<i64> },
+}
+
+/// Which limit on the threads for verifiers that block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TlsVerifierLimit {
+    /// On those at work for handshakes that were given up, as when a verifier hangs.
+    Abandoned,
+    /// On all that are at work, for whomever.
+    AtOnce,
 }
 
 /// The content coding that a client was undoing.
@@ -487,10 +577,10 @@ impl Event {
             | Self::SftpUploadTemporaryRetained { .. }
             | Self::ThreadStartFailed { .. }
             | Self::TlsBundledRootsSkipped { .. }
-            | Self::TlsExtraRootRejected { .. }
             | Self::TlsInstalledRootsSkipped { .. }
             | Self::TlsKeyLogEnabled { .. }
-            | Self::TlsKeyLogFailed { .. } => Level::Warn,
+            | Self::TlsKeyLogFailed { .. }
+            | Self::TlsVerifierLimitReached { .. } => Level::Warn,
             Self::HttpAlternateAddress
             | Self::HttpConnectionRetired { .. }
             | Self::HttpDecodeRejected { .. }
@@ -527,11 +617,12 @@ impl Event {
             | Self::ServerStubUnmatched
             | Self::SftpProcessStopRequested
             | Self::TlsCertificateRejected { .. }
-            | Self::TlsPathVerificationFailed(_)
-            | Self::TlsCrlSkipped(_)
+            | Self::TlsCrlSkipped { .. }
+            | Self::TlsDetailOmitted { .. }
             | Self::TlsPathRejected { .. }
+            | Self::TlsPeerRefused { .. }
             | Self::TlsServerSelected12
-            | Self::TlsWindowsTrustRejected { .. }
+            | Self::TlsSystemVerdict { .. }
             | Self::WsCloseTimeout
             | Self::WsIdleTimeout
             | Self::WsPongSuppressed
@@ -759,19 +850,38 @@ pub fn set_observer(observer: fn(Event)) -> Result<(), fn(Event)> {
 /// Whether an observer is installed or the logger accepts at least one
 /// diagnostic level for the `straumr` target.
 pub fn enabled() -> bool {
+    [Level::Debug, Level::Warn, Level::Error]
+        .into_iter()
+        .any(enabled_for)
+}
+
+/// Whether somebody hears of events of this level: an observer hears of all.
+pub fn enabled_for(level: Level) -> bool {
     #[cfg(feature = "observer")]
     let observer = OBSERVER.get().is_some();
     #[cfg(not(feature = "observer"))]
     let observer = false;
 
     #[cfg(feature = "log")]
-    let logging = [log::Level::Debug, log::Level::Warn, log::Level::Error]
-        .into_iter()
-        .any(|level| log::log_enabled!(target: LOG_TARGET, level));
+    let logging = log::log_enabled!(target: LOG_TARGET, level.of_log());
     #[cfg(not(feature = "log"))]
-    let logging = false;
+    let logging = {
+        let _ = level;
+        false
+    };
 
     observer || logging
+}
+
+#[cfg(feature = "log")]
+impl Level {
+    const fn of_log(self) -> log::Level {
+        match self {
+            Self::Debug => log::Level::Debug,
+            Self::Warn => log::Level::Warn,
+            Self::Error => log::Level::Error,
+        }
+    }
 }
 
 /// Implementation entry point for the reporting macro.
@@ -783,14 +893,7 @@ pub fn emit(event: Event) {
         observer(event);
     }
     #[cfg(feature = "log")]
-    {
-        let level = match event.level() {
-            Level::Debug => log::Level::Debug,
-            Level::Warn => log::Level::Warn,
-            Level::Error => log::Level::Error,
-        };
-        log::log!(target: LOG_TARGET, level, "{event:?}");
-    }
+    log::log!(target: LOG_TARGET, event.level().of_log(), "{event:?}");
     #[cfg(not(feature = "observer"))]
     let _ = event;
 }
@@ -805,7 +908,7 @@ mod tests {
         use std::sync::Mutex;
         static SEEN: Mutex<Option<Event>> = Mutex::new(None);
         set_observer(|event| *SEEN.lock().unwrap() = Some(event)).unwrap();
-        let event = Event::TlsExtraRootRejected { index: 3 };
+        let event = Event::TlsBundledRootsSkipped { count: 3 };
         report!(event);
         assert_eq!(*SEEN.lock().unwrap(), Some(event));
         assert!(set_observer(drop).is_err());

@@ -21,6 +21,7 @@ use core::{
     ptr::{self, NonNull},
     slice,
 };
+use straumr_diagnostics::TlsSystemVerdict;
 use windows_sys::Win32::{Foundation as error, Security::Cryptography::*};
 
 /// For revocation data, all certificates together.
@@ -135,7 +136,7 @@ fn check<'a>(
     })?;
     let supplied = verdict.map_err(|answer| {
         // The answer that decided, which need not be the first one.
-        straumr_diagnostics::report!(straumr_diagnostics::Event::TlsWindowsTrustRejected {
+        peer.judgement.system(TlsSystemVerdict::WindowsRefused {
             policy: answer.code,
             status: report.status,
         });

@@ -19,7 +19,9 @@ use core::time::Duration;
 use std::io;
 use std::sync::{MutexGuard, mpsc};
 use std::thread::ThreadId;
+use std::time::Instant;
 use straumr_base::{Lock, panics::contain};
+use straumr_diagnostics::{Event, TlsVerifierLimit, report};
 
 type Job = Box<dyn FnOnce() + Send>;
 
@@ -124,6 +126,43 @@ struct Load {
     taken: usize,
     /// Those of them that nobody waits for.
     abandoned: usize,
+    /// The refusals for each of the two.
+    refused_at_once: Refusals,
+    refused_abandoned: Refusals,
+}
+
+/// A warning says so much of the refusals for one limit: that they begin, and then once in a
+/// while how many there were. To tell of them again whenever there was room in between would be
+/// a warning for each check that ends while the process is at its limit.
+#[derive(Default)]
+struct Refusals {
+    told: Option<Instant>,
+    /// Since then.
+    untold: u64,
+}
+
+/// How long the refusals after one that was told are only counted.
+const QUIET: Duration = Duration::from_secs(60);
+
+impl Refusals {
+    const fn new() -> Self {
+        Self {
+            told: None,
+            untold: 0,
+        }
+    }
+
+    /// One more. If it is to be told, so many there were since the last time, and how long ago
+    /// that is.
+    fn add(&mut self, now: Instant) -> Option<(u64, Option<Duration>)> {
+        self.untold = self.untold.saturating_add(1);
+        let since = self.told.map(|told| now.saturating_duration_since(told));
+        if since.is_some_and(|since| since < QUIET) {
+            return None;
+        }
+        self.told = Some(now);
+        Some((core::mem::take(&mut self.untold), since))
+    }
 }
 
 /// `at_once` bounds the damage if every check hangs at the same moment and all the
@@ -137,6 +176,8 @@ impl Checks {
         let load = Load {
             taken: 0,
             abandoned: 0,
+            refused_at_once: Refusals::new(),
+            refused_abandoned: Refusals::new(),
         };
         Self {
             load: Lock::new(load),
@@ -152,17 +193,34 @@ impl Checks {
     fn take(&'static self) -> Result<Place, VerifierLimit> {
         let mut load = self.load();
         // It says more than the other one: to wait a little will not help.
-        if load.abandoned >= self.abandoned {
-            return Err(VerifierLimit::Abandoned);
+        let (limit, told_as, refusals) = if load.abandoned >= self.abandoned {
+            let refusals = &mut load.refused_abandoned;
+            (
+                VerifierLimit::Abandoned,
+                TlsVerifierLimit::Abandoned,
+                refusals,
+            )
+        } else if load.taken >= self.at_once {
+            let refusals = &mut load.refused_at_once;
+            (VerifierLimit::AtOnce, TlsVerifierLimit::AtOnce, refusals)
+        } else {
+            load.taken += 1;
+            return Ok(Place {
+                checks: self,
+                abandoned: false,
+            });
+        };
+        let tell = refusals.add(Instant::now());
+        // Whoever hears of it can be a logger that has a handshake of its own.
+        drop(load);
+        if let Some((refused, since)) = tell {
+            report!(Event::TlsVerifierLimitReached {
+                limit: told_as,
+                refused,
+                since,
+            });
         }
-        if load.taken >= self.at_once {
-            return Err(VerifierLimit::AtOnce);
-        }
-        load.taken += 1;
-        Ok(Place {
-            checks: self,
-            abandoned: false,
-        })
+        Err(limit)
     }
 }
 
@@ -286,6 +344,7 @@ async fn in_slices(mut wait: impl FnMut() -> io::Result<bool> + Send + 'static) 
 mod tests {
     use super::super::reactorless::{pause, tests::*};
     use super::*;
+    use crate::observed::observed;
     use alloc::sync::Weak;
     use core::cell::RefCell;
     use core::pin::{Pin, pin};
@@ -295,7 +354,6 @@ mod tests {
     use std::string::ToString;
     use std::task::Wake;
     use std::thread;
-    use std::time::Instant;
     use straumr_test_support::{eventually, patience, watched};
 
     type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -408,6 +466,61 @@ mod tests {
             assert_eq!(block_on(run(checks, || 7)), 7);
             hanging.gates.clear();
             eventually("the end of all", || counts(checks) == (0, 0));
+        });
+    }
+
+    /// The first refusal, then the first after a minute of quiet, with all those between. The
+    /// quiet begins when one is told, however many come after it.
+    #[test]
+    fn refusals_are_told_once_in_a_while_with_their_number() {
+        let begin = Instant::now();
+        let mut refusals = Refusals::new();
+        for (millis, expected) in [
+            (0, Some((1, None))),
+            (1_000, None),
+            (59_999, None),
+            (60_000, Some((3, Some(60_000)))),
+            (60_000, None),
+            (100_000, None),
+            (120_000, Some((3, Some(60_000)))),
+            (400_000_000, Some((1, Some(399_880_000)))),
+        ] {
+            let told = refusals.add(begin + Duration::from_millis(millis));
+            let expected = expected.map(|(count, since)| (count, since.map(Duration::from_millis)));
+            assert_eq!(told, expected, "{millis}");
+        }
+    }
+
+    /// Each limit has its own warning, and room in between makes no new one.
+    #[test]
+    fn the_first_refusal_for_a_limit_is_a_warning() {
+        watched(patience(), || {
+            let checks = checks(3, 2);
+            let begun = Instant::now();
+            let ((), events) = observed(|| {
+                let mut places: Vec<_> = (0..3).map(|_| checks.take().unwrap()).collect();
+                let refused = || checks.take().err().unwrap();
+                for _ in 0..3 {
+                    assert_eq!(refused(), VerifierLimit::AtOnce);
+                }
+                for place in &mut places[..2] {
+                    place.abandon();
+                }
+                for _ in 0..3 {
+                    assert_eq!(refused(), VerifierLimit::Abandoned);
+                }
+                places.clear();
+                places.extend((0..3).map(|_| checks.take().unwrap()));
+                assert_eq!(refused(), VerifierLimit::AtOnce);
+            });
+            assert!(begun.elapsed() < QUIET, "too slow to tell");
+            let first = |limit| Event::TlsVerifierLimitReached {
+                limit,
+                refused: 1,
+                since: None,
+            };
+            let [at_once, abandoned] = [TlsVerifierLimit::AtOnce, TlsVerifierLimit::Abandoned];
+            assert_eq!(events, [first(at_once), first(abandoned)]);
         });
     }
 

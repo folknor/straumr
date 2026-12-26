@@ -475,7 +475,9 @@ Platform behaviour differs from the built-in verifier in several ways:
   platform-specific faults without a common reason use
   `CertificateReason::Verifier { code }`). A failed OS call reports
   `Error::VerifierUnavailable` with a `PlatformError` cause and says nothing
-  about the certificate.
+  about the certificate. If the OS had come to a verdict on a server that is refused, the
+  [event](timeouts-and-errors.md#process-wide-diagnostics-straumr-diagnostics)
+  `TlsSystemVerdict` has it: the code of its refusal, or that it had accepted.
 
 ### Checks that hang
 
@@ -488,7 +490,8 @@ with a verifier that blocks in all, no other is given out: a handshake that need
 The limits are for the whole process, so a verifier of yours that hangs can keep
 `SystemTrust` from being asked, and the other way round. Both go away by
 themselves as checks return. Give a verifier that waits for something a timeout
-of its own.
+of its own. `straumr-diagnostics` (if enabled) warns with `TlsVerifierLimitReached` when
+handshakes are refused for a limit, and at most once a minute for each of the two.
 
 ### Custom checks with `CertificatePolicy`
 

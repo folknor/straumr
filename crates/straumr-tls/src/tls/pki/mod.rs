@@ -35,6 +35,7 @@ mod crls;
 mod error;
 mod identity;
 mod issuers;
+mod judgement;
 mod name_constraints;
 mod policy;
 mod revocation;
@@ -53,6 +54,7 @@ pub(crate) use identity::verify_hostname;
 pub use issuers::IssuerPolicy;
 #[cfg(feature = "system-trust")]
 pub(crate) use issuers::is_p256;
+pub(crate) use judgement::Judgement;
 pub(crate) const MAX_CERTIFICATE_ENTRIES: usize = VERIFY_LIMITS.certificates;
 pub use store::RootCertStore;
 #[cfg(any(feature = "system-trust", all(test, feature = "webpki-roots")))]
