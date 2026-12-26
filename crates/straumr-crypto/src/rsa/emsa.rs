@@ -1,10 +1,12 @@
-//! EMSA padding for RSA signatures (RFC 8017).
+//! EMSA padding for RSA signatures (RFC 8017 §9).
 //!
-//! The buffers a caller must supply are all `k = key_size()` octets. Two
-//! techniques keep it to that: `m'` in PSS is streamed into the digest rather
-//! than assembled, and the mask generation function XORs its mask directly
-//! into the destination ([`mgf1_xor`], [`PssHasher::mask_xor`]) rather than
-//! materializing it.
+//! Everything here is about octets, and nothing about keys. The primitives that turn an
+//! encoded message into a signature and back are methods of the keys,
+//! `BoxedRsaPrivateKey::sign_encoded` and `BoxedRsaPublicKey::recover`.
+//!
+//! No mask and no `m'` of PSS is ever assembled: `m'` is streamed into the digest, and the
+//! mask generation function XORs its mask directly into the destination ([`mgf1_xor`],
+//! [`PssHasher::mask_xor`]).
 //!
 //! # PSS hash / MGF pairs
 //!
@@ -16,120 +18,14 @@
 //! counter - as the mask generation function).
 
 use super::{Error, Pkcs1Digest};
-use crate::ct::{ConstantTimeEq, ConstantTimeLess};
+use crate::ct::ConstantTimeEq;
 use crate::hash::{Digest, ExtendableOutput, Shake128, Shake256, XofReader};
+use alloc::{vec, vec::Vec};
 use core::marker::PhantomData;
-
-/// The raw RSA public operation (`m^e mod n`) plus modulus metadata.
-pub(crate) trait RawPublic {
-    /// Modulus length in octets (`k`).
-    fn key_size(&self) -> usize;
-    /// Modulus bit length.
-    fn modulus_bits(&self) -> usize;
-    /// `m^e mod n` computed in place: `buf` is exactly `key_size()` octets and
-    /// holds the big-endian base (`< n`) on entry, the big-endian result on
-    /// exit. In-place so a whole operation needs one `k`-byte buffer rather
-    /// than a separate input and output.
-    fn raw_public_in_place(&self, buf: &mut [u8]);
-}
-
-/// Exposes the modulus `n` as a `k`-byte big-endian buffer so signature
-/// verification can enforce RFC 8017 §5.2.2 RSAVP1 step 1 (`0 <= s < n`)
-/// before applying the public op. Without this check, the Montgomery `pow`
-/// implicitly reduces the base mod `n`, so `s + t·n` would verify identically
-/// to `s` - a signature-malleability gap.
-pub(crate) trait PublicModulus {
-    /// Writes the modulus `n` into `out` as exactly `key_size()` big-endian
-    /// octets.
-    fn modulus_be_into(&self, out: &mut [u8]);
-}
-
-/// Constant-time `a < b` for two equal-length big-endian byte slices.
-///
-/// Walks every byte; the running time depends only on the (public) length,
-/// not on where the slices first differ. Used to reject signature
-/// representatives `s >= n` (RFC 8017 §5.2.2 step 1) without an early-exit
-/// that would leak the magnitude of `s` relative to `n`.
-pub(crate) fn ct_lt_be(a: &[u8], b: &[u8]) -> bool {
-    debug_assert_eq!(a.len(), b.len());
-    // `lt` is all ones once a strictly-smaller higher-order byte has
-    // been seen, `gt` likewise for strictly-greater. Only the first differing
-    // position (scanning MSB -> LSB) may flip a flag, since each update is
-    // gated on neither flag being set yet; the final `lt` is therefore the
-    // big-integer comparison. No data-dependent branches.
-    let mut lt: u8 = 0;
-    let mut gt: u8 = 0;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        let undecided = !(lt | gt);
-        lt |= undecided & x.ct_lt(&y).to_mask_u8();
-        gt |= undecided & y.ct_lt(&x).to_mask_u8();
-    }
-    (lt & 1) == 1
-}
-
-/// The raw RSA private operation (`c^d mod n`) plus modulus metadata.
-pub(crate) trait RawPrivate {
-    /// Modulus length in octets (`k`).
-    fn key_size(&self) -> usize;
-    /// `c^d mod n` computed in place, with the same buffer contract as
-    /// [`RawPublic::raw_public_in_place`]. `salt` is this operation's
-    /// blinding salt (see `rsa::private_op`).
-    fn raw_private_in_place(&self, buf: &mut [u8], salt: &[u8; 16]) -> Result<(), Error>;
-}
 
 // --------------------------------------------------------------------------
 // PKCS#1 v1.5
 // --------------------------------------------------------------------------
-
-/// Signs into `out`, which must be exactly `key_size()` octets, blinding
-/// the private operation with `salt`.
-pub(crate) fn sign_pkcs1v15<D: Pkcs1Digest, K: RawPrivate>(
-    key: &K,
-    msg: &[u8],
-    salt: &[u8; 16],
-    out: &mut [u8],
-) -> Result<(), Error> {
-    if out.len() != key.key_size() {
-        return Err(Error::InvalidLength);
-    }
-    encode_pkcs1v15::<D>(msg, out)?;
-    key.raw_private_in_place(out, salt)
-}
-
-/// Verification needs two `key_size()`-octet scratch buffers: one for the
-/// recovered encoded message and one that holds first the modulus (for the
-/// RSAVP1 range check) and then the expected encoding to compare against.
-pub(crate) fn verify_pkcs1v15<D: Pkcs1Digest, K: RawPublic + PublicModulus>(
-    key: &K,
-    msg: &[u8],
-    sig: &[u8],
-    em: &mut [u8],
-    expected: &mut [u8],
-) -> Result<(), Error> {
-    let k = key.key_size();
-    if sig.len() != k || em.len() != k || expected.len() != k {
-        return Err(Error::InvalidLength);
-    }
-    // RFC 8017 §5.2.2 RSAVP1 step 1: reject the signature representative unless
-    // `0 <= s < n`. The Montgomery `pow` would otherwise reduce `s` mod `n`
-    // implicitly, so `s + t·n` would verify identically to `s` (signature
-    // malleability). `sig` is already exactly `k` bytes (length checked above)
-    // and `n`'s buffer is `k` bytes, so the comparison is over equal widths.
-    key.modulus_be_into(expected);
-    if !ct_lt_be(sig, expected) {
-        return Err(Error::Verification);
-    }
-    em.copy_from_slice(sig);
-    key.raw_public_in_place(em);
-    // `expected` has served its turn as the modulus buffer; reuse it for the
-    // expected encoding rather than demanding a third buffer from the caller.
-    encode_pkcs1v15::<D>(msg, expected)?;
-    if em.ct_eq(&*expected).declassify() {
-        Ok(())
-    } else {
-        Err(Error::Verification)
-    }
-}
 
 /// Whether `k` octets have room for the encoding: the DigestInfo, eight octets of
 /// padding at least and three fixed ones (RFC 8017 §9.2).
@@ -146,25 +42,21 @@ pub(super) fn pss_fits(h_len: usize, salt_len: usize, em_len: usize) -> bool {
         .is_some_and(|minimum| minimum <= em_len)
 }
 
-/// EMSA-PKCS1-v1_5: `0x00 || 0x01 || PS(0xff...) || 0x00 || DigestInfo`.
-fn encode_pkcs1v15<D: Pkcs1Digest>(msg: &[u8], em: &mut [u8]) -> Result<(), Error> {
-    let k = em.len();
-    let digest = D::digest(msg);
-    let prefix = D::DIGEST_INFO_PREFIX;
-    let t_len = prefix.len() + digest.as_ref().len();
+/// EMSA-PKCS1-v1_5 (RFC 8017 §9.2) in `k` octets:
+/// `0x00 || 0x01 || PS(0xff...) || 0x00 || DigestInfo`.
+pub(super) fn pkcs1_encode<D: Pkcs1Digest>(msg: &[u8], k: usize) -> Result<Vec<u8>, Error> {
     if !pkcs1_fits::<D>(k) {
         return Err(Error::MessageTooLong);
     }
-    let ps_len = k - t_len - 3;
-    em.fill(0);
-    em[1] = 0x01;
-    for b in &mut em[2..2 + ps_len] {
-        *b = 0xff;
-    }
-    let t_start = 2 + ps_len + 1;
-    em[t_start..t_start + prefix.len()].copy_from_slice(prefix);
-    em[t_start + prefix.len()..].copy_from_slice(digest.as_ref());
-    Ok(())
+    let digest = D::digest(msg);
+    let (prefix, digest) = (D::DIGEST_INFO_PREFIX, digest.as_ref());
+    let mut em = vec![0xff; k];
+    let info = k - prefix.len() - digest.len();
+    em[..2].copy_from_slice(&[0x00, 0x01]);
+    em[info - 1] = 0x00;
+    em[info..info + prefix.len()].copy_from_slice(prefix);
+    em[info + prefix.len()..].copy_from_slice(digest);
+    Ok(em)
 }
 
 // --------------------------------------------------------------------------
@@ -291,43 +183,6 @@ impl<X: PssShake> PssHasher for ShakeScheme<X> {
     }
 }
 
-/// `em` and `db` are both `key_size()`-octet scratch buffers: `em` holds the
-/// modulus for the RSAVP1 range check and then the recovered encoded message,
-/// `db` the unmasked data block (which is shorter than `k`, so only a prefix is
-/// used). `salt_len` is `Some(n)` to require an `n`-octet salt, `None` to
-/// recover the length from the encoding.
-pub(super) fn verify_pss_scheme<S: PssHasher, K: RawPublic + PublicModulus>(
-    key: &K,
-    msg: &[u8],
-    sig: &[u8],
-    salt_len: Option<usize>,
-    em: &mut [u8],
-    db: &mut [u8],
-) -> Result<(), Error> {
-    let k = key.key_size();
-    if sig.len() != k || em.len() != k || db.len() != k {
-        return Err(Error::InvalidLength);
-    }
-    // RFC 8017 §5.2.2 RSAVP1 step 1: reject `s >= n` (see verify_pkcs1v15 for
-    // why the implicit Montgomery reduction makes this a malleability gap).
-    key.modulus_be_into(em);
-    if !ct_lt_be(sig, em) {
-        return Err(Error::Verification);
-    }
-    em.copy_from_slice(sig);
-    key.raw_public_in_place(em);
-    let m: &[u8] = em;
-    let em_bits = key.modulus_bits() - 1;
-    let em_len = em_bits.div_ceil(8);
-    // I2OSP(m, emLen) must fit. When modBits ≡ 1 mod 8 the
-    // recovered representative can fit the modulus yet need one
-    // more octet than the encoded message.
-    if m[..k - em_len].iter().any(|&b| b != 0) {
-        return Err(Error::Verification);
-    }
-    emsa_pss_verify::<S>(msg, &m[k - em_len..], em_bits, salt_len, db)
-}
-
 // --------------------------------------------------------------------------
 /// MGF1 (RFC 8017 B.2.1) using hash `D`, XOR-ed into `dst` a digest block at a
 /// time.
@@ -350,35 +205,32 @@ fn mgf1_xor<D: Digest>(seed: &[u8], dst: &mut [u8]) {
     }
 }
 
-/// Writes the PSS encoded message into `em`, which must be exactly `em_len`
-/// (`em_bits.div_ceil(8)`) octets. `S` supplies the message hash and the MGF.
+/// EMSA-PSS-ENCODE (RFC 8017 §9.1.1): the encoded message, `em_bits.div_ceil(8)` octets
+/// long. `S` supplies the message hash and the MGF. `fill_salt` gets the place of the salt
+/// once there is known to be room.
 ///
 /// Everything is built in place. The salt goes straight into its final
 /// position inside DB, so `m' = 0x00⁸ ‖ mHash ‖ salt` can be streamed into the
 /// digest instead of assembled in a buffer, and the DB masking reads `H` out of
 /// `em` through a `split_at_mut` so no copy of it is needed either.
-pub(super) fn emsa_pss_encode<S: PssHasher>(
+pub(super) fn pss_encode<S: PssHasher>(
     msg: &[u8],
     em_bits: usize,
     salt_len: usize,
     fill_salt: impl FnOnce(&mut [u8]) -> Result<(), Error>,
-    em: &mut [u8],
-) -> Result<(), Error> {
+) -> Result<Vec<u8>, Error> {
     let h_len = S::H_LEN;
     let s_len = salt_len;
     let em_len = em_bits.div_ceil(8);
     if !pss_fits(h_len, s_len, em_len) {
         return Err(Error::MessageTooLong);
     }
-    if em.len() != em_len {
-        return Err(Error::InvalidLength);
-    }
+    let mut em = vec![0; em_len];
 
     let m_hash = S::digest(msg);
     let db_len = em_len - h_len - 1;
 
     // DB = PS(0x00...) ‖ 0x01 ‖ salt, with the salt filled in place.
-    em[..db_len].fill(0);
     fill_salt(&mut em[db_len - s_len..db_len])?;
 
     // H = Hash(0x00⁸ ‖ mHash ‖ salt), streamed rather than buffered.
@@ -402,11 +254,11 @@ pub(super) fn emsa_pss_encode<S: PssHasher>(
     if clear > 0 {
         db_part[0] &= 0xff >> clear;
     }
-    Ok(())
+    Ok(em)
 }
 
 /// EMSA-PSS-VERIFY (RFC 8017 §9.1.2). `S` supplies the message hash and the
-/// MGF.
+/// MGF. DB is unmasked where it stands, so `em` is of no use to anybody afterwards.
 ///
 /// `salt_len` selects how the salt length is determined:
 /// * `Some(n)` - require the salt to be exactly `n` octets (the `0x01`
@@ -416,12 +268,11 @@ pub(super) fn emsa_pss_encode<S: PssHasher>(
 ///   variable-salt verify): DB is zero padding, then a single `0x01` octet,
 ///   then the salt. More interoperable; salt length does not affect PSS
 ///   security.
-fn emsa_pss_verify<S: PssHasher>(
+pub(super) fn pss_verify<S: PssHasher>(
     msg: &[u8],
-    em: &[u8],
+    em: &mut [u8],
     em_bits: usize,
     salt_len: Option<usize>,
-    db_buf: &mut [u8],
 ) -> Result<(), Error> {
     let h_len = S::H_LEN;
     let em_len = em.len();
@@ -431,19 +282,14 @@ fn emsa_pss_verify<S: PssHasher>(
     }
 
     let db_len = em_len - h_len - 1;
-    let masked_db = &em[..db_len];
-    let h = &em[db_len..db_len + h_len];
+    let (db, tail) = em.split_at_mut(db_len);
+    let h = &tail[..h_len];
 
     let clear = 8 * em_len - em_bits;
-    if clear > 0 && masked_db[0] & (0xffu8 << (8 - clear)) != 0 {
+    if clear > 0 && db[0] & (0xffu8 << (8 - clear)) != 0 {
         return Err(Error::Verification);
     }
 
-    if db_buf.len() < db_len {
-        return Err(Error::InvalidLength);
-    }
-    let db = &mut db_buf[..db_len];
-    db.copy_from_slice(masked_db);
     S::mask_xor(h, db);
     if clear > 0 {
         db[0] &= 0xff >> clear;
@@ -476,7 +322,7 @@ fn emsa_pss_verify<S: PssHasher>(
     };
 
     let m_hash = S::digest(msg);
-    // m' = 0x00⁸ ‖ mHash ‖ salt, streamed into the digest (see emsa_pss_encode).
+    // m' = 0x00⁸ ‖ mHash ‖ salt, streamed into the digest (see pss_encode).
     let h_prime = {
         let mut d = S::new();
         d.update(&[0u8; 8]);
@@ -500,9 +346,6 @@ mod tests {
 
     use crate::bignum::BoxedUint;
     use crate::hash::Sha256;
-    // RSAVP1 step 1 (`s < n`) + strict PSS leading-octet check.
-    // ----------------------------------------------------------------------
-
     // These run on the embedded test key, parsed from a PEM fixture (`der`).
     use crate::rsa::Error;
     use crate::test_util::rsa_test_key_a;
@@ -510,8 +353,8 @@ mod tests {
     /// (a) A genuine PSS signature still verifies, and (b) `s + n` is rejected.
     /// The widened modulus also drives verification through the leading-octet
     /// drop (`k - em_len = 8 > 0`), so part (a) doubles as the strict
-    /// leading-zero-octet path (F4 part 2): a correct zero-check accepts a
-    /// legitimately zero-padded `m`.
+    /// leading-zero-octet path: a correct check accepts a legitimately
+    /// zero-padded `m`.
     #[test]
     fn pss_rejects_s_plus_n_and_exercises_leading_octet() {
         // Deliberately overprovision the test buffers by one limb so
@@ -530,8 +373,8 @@ mod tests {
             k - em_len
         );
 
-        let mut rng = crate::test_util::drbg(b"f4-pss", b"nonce");
-        let msg = b"f4 pss";
+        let mut rng = crate::test_util::drbg(b"s-plus-n-pss", b"nonce");
+        let msg = b"s + n pss";
         let sig = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
             .sign(&sk, msg, &mut rng)
             .unwrap();
@@ -574,8 +417,7 @@ mod tests {
         let k = 256;
 
         for i in 0u32..256 {
-            let mut msg = *b"f4-boxed-s-plus-n-0000";
-            msg[18..].copy_from_slice(&i.to_be_bytes());
+            let msg = i.to_be_bytes();
             let sig = key.sign_pkcs1v15::<Sha256>(&msg).unwrap();
             // Sanity: the honest signature verifies on the boxed path.
             boxed_pk.verify_pkcs1v15::<Sha256>(&msg, &sig).unwrap();
@@ -595,25 +437,6 @@ mod tests {
             return; // found a representable s + n and asserted rejection.
         }
         panic!("no message yielded a representable s + n in 256 tries");
-    }
-
-    /// Direct unit test for the constant-time big-endian comparator used by the
-    /// RSAVP1 check, covering equal / less / greater across byte positions.
-    #[test]
-    fn ct_lt_be_matches_integer_order() {
-        let cases: &[(&[u8], &[u8], bool)] = &[
-            (&[0, 0, 0], &[0, 0, 0], false), // equal
-            (&[0, 0, 1], &[0, 0, 2], true),  // differ in LSB
-            (&[0, 1, 0], &[0, 2, 0], true),  // differ in middle
-            (&[1, 0, 0], &[2, 0, 0], true),  // differ in MSB
-            (&[2, 0, 0], &[1, 0, 0], false), // greater in MSB
-            (&[0, 2, 0], &[1, 0, 0], true),  // MSB dominates over middle
-            (&[0xff, 0xff], &[0xff, 0xff], false),
-            (&[0x7f, 0xff], &[0x80, 0x00], true),
-        ];
-        for (a, b, want) in cases {
-            assert_eq!(super::ct_lt_be(a, b), *want, "ct_lt_be({a:?}, {b:?})");
-        }
     }
 
     // ----------------------------------------------------------------------
@@ -661,8 +484,8 @@ mod tests {
     /// Pins the RFC 8702 encoding structure by building it by hand - `mHash
     /// = SHAKE(M, hLen)`, `H = SHAKE(0⁸ ‖ mHash ‖ salt, hLen)`, `maskedDB =
     /// DB ⊕ SHAKE(H, emLen − hLen − 1)`, trailer `0xbc` - with a DRBG salt,
-    /// and comparing against `emsa_pss_encode` driven by an identically
-    /// seeded DRBG. Then `emsa_pss_verify` accepts it at exactly `hLen`
+    /// and comparing against `pss_encode` driven by an identically
+    /// seeded DRBG. Then `pss_verify` accepts it at exactly `hLen`
     /// (strict and recovered) and rejects a wrong salt length.
     #[test]
     fn shake_pss_encoding_structure() {
@@ -700,36 +523,17 @@ mod tests {
             expect.push(0xbc);
 
             // Through the encoder.
-            let mut em = alloc::vec![0u8; em_len];
             let fill = |salt: &mut [u8]| drbg().try_fill_bytes(salt).map_err(Error::Entropy);
-            super::emsa_pss_encode::<ShakeScheme<X>>(msg, em_bits, s_len, fill, &mut em).unwrap();
+            let em = super::pss_encode::<ShakeScheme<X>>(msg, em_bits, s_len, fill).unwrap();
             assert_eq!(em, expect, "hLen={h_len} emBits={em_bits}");
 
-            let mut scratch = alloc::vec![0u8; em_len];
-            super::emsa_pss_verify::<ShakeScheme<X>>(msg, &em, em_bits, Some(s_len), &mut scratch)
-                .unwrap();
-            super::emsa_pss_verify::<ShakeScheme<X>>(msg, &em, em_bits, None, &mut scratch)
-                .unwrap();
-            assert_eq!(
-                super::emsa_pss_verify::<ShakeScheme<X>>(
-                    msg,
-                    &em,
-                    em_bits,
-                    Some(s_len - 1),
-                    &mut scratch
-                ),
-                Err(Error::Verification)
-            );
-            assert_eq!(
-                super::emsa_pss_verify::<ShakeScheme<X>>(
-                    b"other",
-                    &em,
-                    em_bits,
-                    Some(s_len),
-                    &mut scratch
-                ),
-                Err(Error::Verification)
-            );
+            let verify = |msg: &[u8], salt_len| {
+                super::pss_verify::<ShakeScheme<X>>(msg, &mut em.clone(), em_bits, salt_len)
+            };
+            assert_eq!(verify(msg, Some(s_len)), Ok(()));
+            assert_eq!(verify(msg, None), Ok(()));
+            assert_eq!(verify(msg, Some(s_len - 1)), Err(Error::Verification));
+            assert_eq!(verify(b"other", Some(s_len)), Err(Error::Verification));
         }
         check::<Shake128>(b"rfc 8702", 2047);
         check::<Shake256>(b"rfc 8702", 2047);

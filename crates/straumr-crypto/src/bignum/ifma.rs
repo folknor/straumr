@@ -52,7 +52,7 @@
 // the same register number; iterator chains would obscure that.
 #![allow(clippy::needless_range_loop)]
 
-use super::modpow::window;
+use super::boxed_montgomery::window;
 use super::montgomery::{inv_mod_2_64, mont_final_sub};
 use super::uint::Limb;
 use crate::cpu::{self, Avx512Ifma};

@@ -2,20 +2,19 @@
 
 mod codec;
 mod digest_info;
-#[cfg(test)]
-#[path = "tests/fixtures.rs"]
-pub(crate) mod fixtures;
-mod key;
-mod keygen;
-mod private_op;
-// Allocation-free: works entirely in caller-supplied buffers.
 mod emsa;
 #[cfg(test)]
 #[path = "tests/encoding.rs"]
 mod encoding_tests;
 #[cfg(test)]
+#[path = "tests/fixtures.rs"]
+pub(crate) mod fixtures;
+mod key;
+mod keygen;
+#[cfg(test)]
 #[path = "tests/pkcs1.rs"]
 mod pkcs1;
+mod private_op;
 mod pss;
 pub use pss::{PssSalt, PssSpec};
 

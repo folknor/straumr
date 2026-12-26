@@ -1224,7 +1224,7 @@ mod tests {
                 for b in &vals {
                     assert_eq!(c.mul_mod_n(a, b), fq.mul_mod(a, b), "{id:?} mul");
                     assert_eq!(c.add_mod_n(a, b), fq.add_mod(a, b), "{id:?} add");
-                    assert_eq!(c.sub_mod_n(a, b), fq.sub_mod(a, b), "{id:?} sub");
+                    assert_eq!(c.sub_mod_n(a, b), fq.sub_residues(a, b), "{id:?} sub");
                 }
                 if !a.is_zero() {
                     let inv = c.invert_scalar(a);

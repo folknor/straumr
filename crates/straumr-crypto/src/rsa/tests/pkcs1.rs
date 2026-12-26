@@ -118,4 +118,33 @@ mod tests {
             );
         }
     }
+
+    /// The source is asked for the salt of the blinding, and not at all if the modulus has no
+    /// room for the encoding.
+    #[test]
+    fn signing_asks_its_source_only_if_there_is_room() {
+        use crate::hash::Sha512;
+        use crate::rng::{CryptoRng, RngCore, RngError};
+        struct Fails(Vec<usize>);
+        impl RngCore for Fails {
+            fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
+                self.0.push(dest.len());
+                Err(RngError::Os(5))
+            }
+        }
+        impl CryptoRng for Fails {}
+
+        let mut rng = crate::test_util::drbg(b"pkcs1-room", b"nonce");
+        let e = crate::bignum::BoxedUint::from_u64(65537);
+        let key = crate::rsa::fixtures::try_generate(512, e, &mut rng).unwrap();
+        let mut source = Fails(Vec::new());
+        let signed = key.sign_pkcs1v15_with_rng::<Sha512, _>(b"m", &mut source);
+        assert_eq!(
+            (signed, &source.0[..]),
+            (Err(Error::MessageTooLong), &[][..])
+        );
+        let signed = key.sign_pkcs1v15_with_rng::<Sha256, _>(b"m", &mut source);
+        let failed = Err(Error::Entropy(RngError::Os(5)));
+        assert_eq!((signed, &source.0[..]), (failed, &[16][..]));
+    }
 }

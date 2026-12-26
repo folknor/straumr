@@ -1,8 +1,8 @@
 //! Constant-time Montgomery modular arithmetic for [`BoxedUint`].
 //!
-//! A runtime-width port of [`MontModulus`](super::MontModulus): same CIOS
-//! multiplication and square-and-multiply-always exponentiation, over
-//! `Vec<Limb>` scratch so the modulus width is chosen at runtime.
+//! What RSA runs on. The CIOS multiplication is that of
+//! [`MontModulus`](super::MontModulus), over `Vec<Limb>` scratch so the modulus
+//! width is chosen at runtime, and the fixed-window exponentiations are only here.
 #![allow(
     clippy::cast_possible_truncation,
     reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
@@ -14,13 +14,12 @@
 
 type PowerProduct<'a> = (
     &'a BoxedUint,
-    SecretExponent<'a, BoxedUint>,
+    SecretExponent<'a>,
     &'a BoxedUint,
-    SecretExponent<'a, BoxedUint>,
+    SecretExponent<'a>,
 );
 
 use super::boxed::{BoxedUint, LimbsAt, adc_limbs, sbb_limbs, select_limbs};
-use super::modpow::window;
 use super::montgomery::{inv_mod_2_64, mont_mul_kernel, mont_sqr_kernel};
 use super::uint::{Limb, adc, sbb};
 use crate::bignum::{PublicExponent, SecretExponent};
@@ -41,6 +40,24 @@ use super::ifma::{self, IfmaModulus, Job};
 #[inline]
 fn zeroize_limbs(v: &mut [Limb]) {
     crate::zeroize::Zeroize::zeroize(v);
+}
+
+/// `width` bits of `e` from bit `pos`, with bits at or above `bound` read
+/// as zero. Every index and shift is a public position.
+#[inline(always)]
+pub(super) fn window(e: &[Limb], pos: usize, width: usize, bound: usize) -> usize {
+    if pos >= bound {
+        return 0;
+    }
+    let w = width.min(bound - pos);
+    let (li, sh) = (pos / 64, pos % 64);
+    let lo = e.get(li).copied().unwrap_or(0) >> sh;
+    let hi = if sh + w > 64 {
+        e.get(li + 1).copied().unwrap_or(0) << (64 - sh)
+    } else {
+        0
+    };
+    ((lo | hi) & ((1u64 << w) - 1)) as usize
 }
 
 #[cfg(test)]
@@ -90,7 +107,7 @@ pub(super) fn sub_mod_limbs(n: &[Limb], a: &[Limb], b: &[Limb]) -> Vec<Limb> {
 /// per prime factor, so `n` here is `p` or `q`. Consequently this type wipes
 /// its buffers on drop and its `Debug` never prints them.
 #[derive(Clone)]
-pub struct BoxedMontModulus {
+pub(crate) struct BoxedMontModulus {
     n: Vec<Limb>,
     n_prime: Limb,
     r2: Vec<Limb>,
@@ -144,7 +161,7 @@ impl BoxedMontModulus {
     ///
     /// # Panics
     /// Panics if `modulus` is even or zero.
-    pub fn new(modulus: &BoxedUint) -> Self {
+    pub(crate) fn new(modulus: &BoxedUint) -> Self {
         // Zero is even, so the odd-modulus assertion below also catches it;
         // we check explicitly first to give a precise diagnostic and to
         // document that a zero modulus is rejected rather than silently
@@ -272,7 +289,7 @@ impl BoxedMontModulus {
 
     /// The modulus width in limbs.
     #[inline]
-    pub fn limbs(&self) -> usize {
+    pub(crate) fn limbs(&self) -> usize {
         self.limbs
     }
 
@@ -327,25 +344,20 @@ impl BoxedMontModulus {
         self.mont_mul_limbs(x, &one)
     }
 
-    /// The modulus as a [`BoxedUint`].
-    pub fn modulus(&self) -> BoxedUint {
-        BoxedUint::from_limbs(self.n.clone())
-    }
-
     /// Converts a plain value `< n` into the Montgomery domain.
-    pub fn to_mont(&self, x: &BoxedUint) -> BoxedUint {
+    pub(crate) fn to_mont(&self, x: &BoxedUint) -> BoxedUint {
         BoxedUint::from_limbs(self.to_mont_limbs(&x.limbs_at(self.limbs)))
     }
 
     #[cfg(test)]
     /// Converts a Montgomery-domain value back to a plain value.
-    pub fn from_mont(&self, x: &BoxedUint) -> BoxedUint {
+    pub(crate) fn demont(&self, x: &BoxedUint) -> BoxedUint {
         BoxedUint::from_limbs(self.demont_limbs(&x.limbs_at(self.limbs)))
     }
 
     /// Montgomery-domain multiply: given `a, b` in Montgomery form, returns
     /// `a·b` in Montgomery form (a single CIOS reduction).
-    pub fn mont_mul(&self, a: &BoxedUint, b: &BoxedUint) -> BoxedUint {
+    pub(crate) fn mont_mul(&self, a: &BoxedUint, b: &BoxedUint) -> BoxedUint {
         BoxedUint::from_limbs(self.mont_mul_limbs(&a.limbs_at(self.limbs), &b.limbs_at(self.limbs)))
     }
 
@@ -356,7 +368,7 @@ impl BoxedMontModulus {
     /// (CIOS only needs one operand below `n` for its `< 2n` output bound),
     /// and `M(acc·R) = mont_mul(M(acc), R²)`, so each chunk costs two
     /// Montgomery multiplications plus a modular addition, and one final
-    /// `from_mont` undoes the domain. For the RSA CRT split (a 2048-bit value
+    /// multiplication by 1 undoes the domain. For the RSA CRT split (a 2048-bit value
     /// mod a 1024-bit prime) that is five half-width multiplies instead of
     /// the 2048 trial subtractions of [`BoxedUint::reduce`].
     ///
@@ -364,7 +376,7 @@ impl BoxedMontModulus {
     /// the (public) widths of `x` and `n`; the arithmetic is the masked CIOS
     /// and add/select code, so neither the value of `x` nor of a secret `n`
     /// steers anything.
-    pub fn reduce(&self, x: &BoxedUint) -> BoxedUint {
+    pub(crate) fn reduce(&self, x: &BoxedUint) -> BoxedUint {
         let l = self.limbs;
         let xl = x.as_limbs();
         let chunks = xl.len().div_ceil(l);
@@ -385,7 +397,7 @@ impl BoxedMontModulus {
                 add_mod_in_place(&self.n, &mut c, &cm, &mut acc);
             }
         }
-        // from_mont: multiply by plain 1 (`cm` reused as the constant).
+        // Out of the Montgomery domain: multiply by plain 1 (`cm` reused as the constant).
         cm.fill(0);
         cm[0] = 1;
         self.mont_mul_to(&acc, &cm, &mut t, &mut c);
@@ -398,7 +410,7 @@ impl BoxedMontModulus {
     /// Montgomery-domain squaring: given `a` in Montgomery form, returns `a²`
     /// in Montgomery form - [`mont_mul`](Self::mont_mul)`(a, a)` with the
     /// dedicated squaring's roughly halved multiply count.
-    pub fn mont_sqr(&self, a: &BoxedUint) -> BoxedUint {
+    pub(crate) fn mont_sqr(&self, a: &BoxedUint) -> BoxedUint {
         let mut t = vec![0 as Limb; 2 * self.limbs];
         let mut out = vec![0 as Limb; self.limbs];
         self.mont_sqr_to(&a.limbs_at(self.limbs), &mut t, &mut out);
@@ -407,7 +419,7 @@ impl BoxedMontModulus {
     }
 
     /// Returns `(a * b) mod n` for `a, b < n`.
-    pub fn mul_mod(&self, a: &BoxedUint, b: &BoxedUint) -> BoxedUint {
+    pub(crate) fn mul_mod(&self, a: &BoxedUint, b: &BoxedUint) -> BoxedUint {
         // `t = a·b·R⁻¹` is as secret as the operands: wipe it on drop.
         let t =
             Zeroizing::new(self.mont_mul_limbs(&a.limbs_at(self.limbs), &b.limbs_at(self.limbs)));
@@ -425,10 +437,10 @@ impl BoxedMontModulus {
     /// `exp mod 2^(64·self.limbs)`. A caller whose secret exponent has a
     /// smaller public bound should use [`pow_bits`](Self::pow_bits) to skip
     /// the padding.
-    pub fn pow(
+    pub(crate) fn pow(
         &self,
         base: &BoxedUint,
-        SecretExponent(exp): SecretExponent<'_, BoxedUint>,
+        SecretExponent(exp): SecretExponent<'_>,
     ) -> BoxedUint {
         // `exp.limbs()` (the storage width) is public; `significant_limbs()`
         // would scan the secret exponent's leading zero limbs.
@@ -454,10 +466,10 @@ impl BoxedMontModulus {
     /// On x86_64 CPUs with AVX-512 IFMA the same ladder runs on the 52-bit
     /// radix kernels of `bignum::ifma` (5-bit windows, 32-entry table), with
     /// the identical constant-time structure.
-    pub fn pow_bits(
+    pub(crate) fn pow_bits(
         &self,
         base: &BoxedUint,
-        SecretExponent(exp): SecretExponent<'_, BoxedUint>,
+        SecretExponent(exp): SecretExponent<'_>,
         bits: usize,
     ) -> BoxedUint {
         #[cfg(target_arch = "x86_64")]
@@ -518,12 +530,12 @@ impl BoxedMontModulus {
     /// (`r^(p−2)`) into the exponentiation it unblinds. Same constant-time
     /// discipline as `pow_bits`: the 16-entry table is gathered by a full
     /// masked scan and every window multiplies unconditionally.
-    pub fn pow2_bits(
+    pub(crate) fn pow2_bits(
         &self,
         a: &BoxedUint,
-        SecretExponent(x): SecretExponent<'_, BoxedUint>,
+        SecretExponent(x): SecretExponent<'_>,
         b: &BoxedUint,
-        SecretExponent(y): SecretExponent<'_, BoxedUint>,
+        SecretExponent(y): SecretExponent<'_>,
         bits: usize,
     ) -> BoxedUint {
         #[cfg(target_arch = "x86_64")]
@@ -674,10 +686,10 @@ impl BoxedMontModulus {
     /// Exponents up to 64 bits (RSA `e = 65537`: 16 squarings and one
     /// multiply) run left-to-right binary, multiplying only on set bits;
     /// wider ones a fixed 4-bit window that skips zero windows.
-    pub fn pow_public(
+    pub(crate) fn pow_public(
         &self,
         base: &BoxedUint,
-        PublicExponent(exp): PublicExponent<'_, BoxedUint>,
+        PublicExponent(exp): PublicExponent<'_>,
     ) -> BoxedUint {
         #[cfg(target_arch = "x86_64")]
         if exp.bit_len() <= 64
@@ -764,10 +776,10 @@ impl BoxedMontModulus {
     pub(crate) fn pow_bits_pair(
         ma: &Self,
         base_a: &BoxedUint,
-        SecretExponent(exp_a): SecretExponent<'_, BoxedUint>,
+        SecretExponent(exp_a): SecretExponent<'_>,
         mb: &Self,
         base_b: &BoxedUint,
-        SecretExponent(exp_b): SecretExponent<'_, BoxedUint>,
+        SecretExponent(exp_b): SecretExponent<'_>,
         bits: usize,
     ) -> (BoxedUint, BoxedUint) {
         #[cfg(target_arch = "x86_64")]
@@ -846,7 +858,7 @@ impl BoxedMontModulus {
 
     #[cfg(test)]
     /// Returns `(a + b) mod n` for residues below `n`.
-    pub fn add_mod(&self, a: &BoxedUint, b: &BoxedUint) -> BoxedUint {
+    pub(crate) fn add_mod(&self, a: &BoxedUint, b: &BoxedUint) -> BoxedUint {
         BoxedUint::from_limbs(add_mod_limbs(
             &self.n,
             &a.limbs_at(self.limbs),
@@ -854,13 +866,8 @@ impl BoxedMontModulus {
         ))
     }
 
-    /// Returns `(a - b) mod n` for inputs of any width.
-    pub fn sub_mod(&self, a: &BoxedUint, b: &BoxedUint) -> BoxedUint {
-        self.sub_residues(&self.reduce(a), &self.reduce(b))
-    }
-
-    /// The CRT operands are already reduced. One conditional addition
-    /// of n suffices to correct a borrow.
+    /// Returns `(a - b) mod n` for residues below `n`, as the CRT has them. One
+    /// conditional addition of `n` suffices to correct a borrow.
     pub(crate) fn sub_residues(&self, a: &BoxedUint, b: &BoxedUint) -> BoxedUint {
         BoxedUint::from_limbs(sub_mod_limbs(
             &self.n,
@@ -890,15 +897,6 @@ mod tests {
                 "Debug leaked a limb: {s}"
             );
         }
-    }
-
-    #[test]
-    fn subtraction_contract_unreduced_inputs() {
-        let m = BoxedMontModulus::new(&BoxedUint::from_u64(17));
-        let a = BoxedUint::from_limbs(vec![2, 1]);
-        let b = BoxedUint::from_u64(55);
-        assert_eq!(m.sub_mod(&a, &b), BoxedUint::from_u64(16));
-        assert_eq!(m.sub_mod(&b, &a), BoxedUint::from_u64(1));
     }
 
     #[test]
@@ -1030,7 +1028,7 @@ mod tests {
         assert_eq!(m.pow(&ct, SecretExponent(&BoxedUint::from_u64(2753))), msg);
     }
 
-    /// `add_mod` / `sub_mod` against `u128` arithmetic on a 64-bit modulus,
+    /// `add_mod` / `sub_residues` against `u128` arithmetic on a 64-bit modulus,
     /// including the wrap-around cases (sum >= n, a < b) and operands padded
     /// with leading zero limbs.
     #[test]
@@ -1044,10 +1042,11 @@ mod tests {
                 let sum = ((a as u128 + b as u128) % n as u128) as u64;
                 let diff = ((a as u128 + n as u128 - b as u128) % n as u128) as u64;
                 assert_eq!(m.add_mod(&ba, &bb), BoxedUint::from_u64(sum), "{a}+{b}");
-                assert_eq!(m.sub_mod(&ba, &bb), BoxedUint::from_u64(diff), "{a}-{b}");
+                let got = m.sub_residues(&ba, &bb);
+                assert_eq!(got, BoxedUint::from_u64(diff), "{a}-{b}");
                 // Wider-than-modulus (zero-padded) operands are resized.
                 let wide = BoxedUint::from_limbs(vec![a, 0, 0]);
-                assert_eq!(m.sub_mod(&wide, &bb), BoxedUint::from_u64(diff));
+                assert_eq!(m.sub_residues(&wide, &bb), BoxedUint::from_u64(diff));
             }
         }
     }
@@ -1101,10 +1100,15 @@ mod tests {
             // More modulus/value samples at the small widths where edge
             // cases concentrate; keep the total runtime sane at width 64.
             let moduli_per_width = if limbs <= 8 { 4 } else { 2 };
-            for _ in 0..moduli_per_width {
+            for shape in 0..moduli_per_width {
                 let mut n_limbs: Vec<Limb> = (0..limbs).map(|_| splitmix64(&mut rng)).collect();
                 n_limbs[0] |= 1; // odd
-                n_limbs[limbs - 1] |= 1 << 63; // full width
+                if shape % 2 == 0 {
+                    n_limbs[limbs - 1] |= 1 << 63; // full width
+                } else {
+                    // One bit short of it, as the prime of Curve25519 is.
+                    n_limbs[limbs - 1] = n_limbs[limbs - 1] >> 1 | 1 << 62;
+                }
                 let n = BoxedUint::from_limbs(n_limbs);
                 let m = BoxedMontModulus::new(&n);
                 assert_eq!(m.limbs(), limbs);
@@ -1331,7 +1335,7 @@ mod tests {
 
     #[test]
     fn matches_const_generic_256bit() {
-        // Boxed modexp must equal the fixed-width path on a 256-bit modulus.
+        // Boxed modexp must equal bitwise powers over the fixed-width type.
         let n4 = Uint::<4>::from_limbs([
             0x1234_5678_9abc_def1,
             0xfedc_ba98_7654_3211,
@@ -1343,7 +1347,7 @@ mod tests {
 
         let base4 = Uint::<4>::from_u64(0xdead_beef);
         let exp4 = Uint::<4>::from_u64(65537);
-        let fixed = MontModulus::new(n4).pow(&base4, SecretExponent(&exp4));
+        let fixed = MontModulus::new(n4).pow_vartime(&base4, &exp4);
         let mut fixed_bytes = [0u8; 32];
         fixed.write_be_bytes(&mut fixed_bytes);
 

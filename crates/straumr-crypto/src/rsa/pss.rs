@@ -1,9 +1,9 @@
 //! Parameterized RSA-PSS signatures.
-use super::emsa::{self, RawPrivate, RawPublic};
+use super::emsa;
 use super::private_op::{ambient_salt, salt_from};
 use super::{BoxedRsaPrivateKey, BoxedRsaPublicKey, Error, PssHasher};
 use crate::rng::{CryptoRng, RngCore};
-use alloc::{vec, vec::Vec};
+use alloc::vec::Vec;
 use core::marker::PhantomData;
 
 /// Salt policy for PSS. Only verification can recover a salt length.
@@ -42,8 +42,7 @@ impl<S: PssHasher> PssSpec<S> {
     /// Signing with a shorter one is [`Error::MessageTooLong`]. Whether that length
     /// is safe is another question.
     pub fn fits(&self, key: &BoxedRsaPublicKey) -> bool {
-        let em_len = (key.modulus_bits() - 1).div_ceil(8);
-        emsa::pss_fits(S::H_LEN, self.salt_len(), em_len)
+        emsa::pss_fits(S::H_LEN, self.salt_len(), em_bits(key).div_ceil(8))
     }
 
     /// Sign with a fresh salt. Any-length recovery is verification-only.
@@ -62,12 +61,11 @@ impl<S: PssHasher> PssSpec<S> {
         msg: &[u8],
         rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<Vec<u8>, Error> {
-        let mut out = Self::encode(&key.public, msg, self.salt_len(), |salt| {
+        let em = emsa::pss_encode::<S>(msg, em_bits(&key.public), self.salt_len(), |salt| {
             rng.try_fill_bytes(salt).map_err(Error::Entropy)
         })?;
         let blinding = salt_from(rng).map_err(Error::Entropy)?;
-        key.raw_private_in_place(&mut out, &blinding)?;
-        Ok(out)
+        key.sign_encoded(em, &blinding)
     }
 
     /// Sign with this very salt, for signatures that have to come out the same every
@@ -84,35 +82,16 @@ impl<S: PssHasher> PssSpec<S> {
         msg: &[u8],
         salt: &[u8],
     ) -> Result<Vec<u8>, Error> {
-        let mut out = Self::encode(&key.public, msg, salt.len(), |place| {
+        let em = emsa::pss_encode::<S>(msg, em_bits(&key.public), salt.len(), |place| {
             place.copy_from_slice(salt);
             Ok(())
         })?;
-        key.raw_private_in_place(&mut out, &ambient_salt())?;
-        Ok(out)
-    }
-
-    /// The representative of `msg` that the private operation takes, as wide as the
-    /// modulus. `fill_salt` gets the place of the salt once there is known to be room.
-    fn encode(
-        key: &BoxedRsaPublicKey,
-        msg: &[u8],
-        salt_len: usize,
-        fill_salt: impl FnOnce(&mut [u8]) -> Result<(), Error>,
-    ) -> Result<Vec<u8>, Error> {
-        let em_bits = key.modulus_bits() - 1;
-        // EM is right-aligned. When modBits ≡ 1 mod 8, it is one octet shorter than
-        // the modulus and the leading octet stays zero.
-        let start = key.k - em_bits.div_ceil(8);
-        let mut out = vec![0; key.k];
-        emsa::emsa_pss_encode::<S>(msg, em_bits, salt_len, fill_salt, &mut out[start..])?;
-        Ok(out)
+        key.sign_encoded(em, &ambient_salt())
     }
 
     /// Verify the message with the configured hash, mask and salt policy.
     pub fn verify(&self, key: &BoxedRsaPublicKey, msg: &[u8], sig: &[u8]) -> Result<(), Error> {
-        let (mut em, mut db) = (vec![0; key.k], vec![0; key.k]);
-        emsa::verify_pss_scheme::<S, _>(key, msg, sig, Some(self.salt_len()), &mut em, &mut db)
+        Self::check(key, msg, sig, Some(self.salt_len()))
     }
 
     /// Verify while recovering the salt length from the encoding.
@@ -122,9 +101,32 @@ impl<S: PssHasher> PssSpec<S> {
     /// let _ = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Any);
     /// ```
     pub fn verify_any_salt(key: &BoxedRsaPublicKey, msg: &[u8], sig: &[u8]) -> Result<(), Error> {
-        let (mut em, mut db) = (vec![0; key.k], vec![0; key.k]);
-        emsa::verify_pss_scheme::<S, _>(key, msg, sig, None, &mut em, &mut db)
+        Self::check(key, msg, sig, None)
     }
+
+    /// RSASSA-PSS-VERIFY (RFC 8017 §8.1.2), for a salt of `salt_len` octets or, without
+    /// one, for that which the encoding has.
+    fn check(
+        key: &BoxedRsaPublicKey,
+        msg: &[u8],
+        sig: &[u8],
+        salt_len: Option<usize>,
+    ) -> Result<(), Error> {
+        let em_bits = em_bits(key);
+        let em_len = em_bits.div_ceil(8);
+        let m = key.recover(sig)?;
+        // With modBits ≡ 1 mod 8 the encoded message is one octet shorter than the
+        // modulus, and a value below the modulus can need that octet.
+        if m.bit_len() > 8 * em_len {
+            return Err(Error::Verification);
+        }
+        emsa::pss_verify::<S>(msg, &mut m.to_be_bytes(em_len), em_bits, salt_len)
+    }
+}
+
+/// The length in bits of a message encoded for `key`, one less than that of the modulus.
+fn em_bits(key: &BoxedRsaPublicKey) -> usize {
+    key.n.bit_len() - 1
 }
 
 // The tests run on the embedded test keys, parsed from PEM fixtures.

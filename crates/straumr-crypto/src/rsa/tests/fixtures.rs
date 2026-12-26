@@ -1,10 +1,11 @@
 //! Test keys, raw primitive checks and generation.
 use super::key::public_exponent_shape;
 use super::private_op::raw_private_checked_boxed;
-use super::{BoxedRsaPrivateKey, Error, RsaPolicy, emsa};
+use super::{BoxedRsaPrivateKey, Error, RsaPolicy};
 use crate::bignum::BoxedUint;
 use crate::bignum::prime::TrialDivision;
 use crate::bignum::test_support::inverse_oracle::inv_mod_boxed;
+use crate::ct::ConstantTimeLess;
 use crate::rng::{CryptoRng, RngCore};
 use alloc::{vec, vec::Vec};
 
@@ -22,22 +23,17 @@ fn keygen_exponent_ok(bits: usize, e: &BoxedUint) -> bool {
     public_exponent_shape(e, &RsaPolicy::DEFAULT) && e.bit_len() < bits
 }
 
-/// Left-pads a raw-primitive `input` to the modulus width `k` and checks it
-/// is a representative `< n` (RFC 8017 §5.1.1 / §5.1.2 step 1). The input
-/// may be secret (the message of a raw private-key "encryption"), so the
-/// range check is the constant-time byte compare and a rejected buffer is
-/// wiped; only the verdict is branched on.
-pub(super) fn raw_input_be(k: usize, n: &BoxedUint, input: &[u8]) -> Result<Vec<u8>, Error> {
+/// The integer of a raw-primitive `input` of at most `k` octets, checked to be a
+/// representative `< n` (RFC 8017 §5.1.1 / §5.1.2 step 1).
+pub(super) fn raw_input(k: usize, n: &BoxedUint, input: &[u8]) -> Result<BoxedUint, Error> {
     if input.len() > k {
         return Err(Error::InvalidLength);
     }
-    let mut buf = vec![0u8; k];
-    buf[k - input.len()..].copy_from_slice(input);
-    if !emsa::ct_lt_be(&buf, &n.to_be_bytes(k)) {
-        crate::zeroize::Zeroize::zeroize(&mut buf[..]);
+    let value = BoxedUint::from_be_bytes(input);
+    if !value.ct_lt(n).declassify() {
         return Err(Error::MessageTooLong);
     }
-    Ok(buf)
+    Ok(value)
 }
 
 /// The CRT parameters `(dP, dQ, qInv)` of RFC 8017 §3.2 -
@@ -133,11 +129,7 @@ pub(super) fn three_prime_key(seed: &[u8]) -> BoxedRsaPrivateKey {
 /// * [`Error::InvalidKey`] - the full-width result failed verification (a persistent fault, or a key whose
 ///   `e`, `d` and primes are not consistent); nothing is released.
 pub(super) fn raw_private(key: &BoxedRsaPrivateKey, input: &[u8]) -> Result<Vec<u8>, Error> {
-    let mut buf = raw_input_be(key.public.k, &key.public.n, input)?;
-    let c = BoxedUint::from_be_bytes(&buf);
-    // `buf` held the input, which can be secret (a raw "private
-    // encryption" of a message); `c` wipes itself on drop.
-    crate::zeroize::Zeroize::zeroize(&mut buf[..]);
+    let c = raw_input(key.public.k, &key.public.n, input)?;
     let salt = crate::rsa::private_op::ambient_salt();
     let m = raw_private_checked_boxed(key, &c, &salt)?;
     Ok(m.to_be_bytes(key.public.k))

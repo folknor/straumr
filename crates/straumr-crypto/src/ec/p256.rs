@@ -129,8 +129,8 @@ impl P256 {
 
     /// `a⁻¹ mod n` for a scalar `a < n` (`0 ↦ 0`), by the Bernstein-Yang
     /// safegcd: a fixed 590-divstep schedule, constant time in `a` (the
-    /// ECDSA nonce on the signing path) and ~6× faster than the Montgomery
-    /// Fermat ladder (`MontModulus::inv_prime`) it replaced.
+    /// ECDSA nonce on the signing path) and ~6× faster than the constant-time
+    /// Fermat ladder it replaced.
     #[inline]
     pub(crate) fn invert_scalar(a: &Fe) -> Fe {
         ORDER_SAFEGCD.invert(a)

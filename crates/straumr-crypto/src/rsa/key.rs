@@ -8,17 +8,16 @@
     reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
 )]
 
-use alloc::vec;
 use alloc::vec::Vec;
 
-use super::emsa::{self, RawPrivate, RawPublic};
+use super::emsa;
 use super::private_op::{
-    BlindingCache, BoxedRsaCrt, blinding_seed, derive_crt_boxed, raw_private_checked_boxed,
-    totient_minus_1,
+    BlindingCache, BoxedRsaCrt, ambient_salt, blinding_seed, derive_crt_boxed,
+    raw_private_checked_boxed, salt_from, totient_minus_1,
 };
 use super::{Error, Pkcs1Digest, RsaPolicy};
 use crate::bignum::{BoxedMontModulus, BoxedUint, PublicExponent};
-use crate::ct::ConstantTimeEq;
+use crate::ct::{ConstantTimeEq, ConstantTimeLess};
 use crate::rng::{CryptoRng, RngCore};
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -350,8 +349,36 @@ impl BoxedRsaPublicKey {
 
     /// Verifies a PKCS#1 v1.5 signature over `msg`, hashing with `D`.
     pub fn verify_pkcs1v15<D: Pkcs1Digest>(&self, msg: &[u8], sig: &[u8]) -> Result<(), Error> {
-        let (mut em, mut expected) = (vec![0u8; self.k], vec![0u8; self.k]);
-        emsa::verify_pkcs1v15::<D, _>(self, msg, sig, &mut em, &mut expected)
+        let em = self.recover(sig)?.to_be_bytes(self.k);
+        let expected = emsa::pkcs1_encode::<D>(msg, self.k)?;
+        if em.ct_eq(&expected).declassify() {
+            Ok(())
+        } else {
+            Err(Error::Verification)
+        }
+    }
+
+    /// The integer that `sig` was made from: RSAVP1 (RFC 8017 §5.2.2), with the length
+    /// check that both schemes begin with. Verification has no other way to the public
+    /// operation, so none can leave out a check.
+    ///
+    /// # Errors
+    /// * [`Error::InvalidLength`] if `sig` is not as long as the modulus.
+    /// * [`Error::Verification`] if its value is not below the modulus. The Montgomery
+    ///   power reduces its base, so without this `s + n` would pass wherever `s` does,
+    ///   and anybody could make a second signature out of one.
+    pub(super) fn recover(&self, sig: &[u8]) -> Result<BoxedUint, Error> {
+        if sig.len() != self.k {
+            return Err(Error::InvalidLength);
+        }
+        let s = BoxedUint::from_be_bytes(sig);
+        if !s.ct_lt(&self.n).declassify() {
+            return Err(Error::Verification);
+        }
+        // `e` and `s` are both public, so the public-exponent modexp - sized to
+        // `e`'s bit length instead of the modulus width - is the right tool. (For
+        // e = 65537 this is ~17 squarings instead of ~2048.)
+        Ok(self.mont.pow_public(&s, PublicExponent(&self.e)))
     }
 }
 
@@ -495,63 +522,33 @@ impl BoxedRsaPrivateKey {
     /// is none; [`sign_pkcs1v15_with_rng`](Self::sign_pkcs1v15_with_rng)
     /// takes it from the caller's source instead.
     pub fn sign_pkcs1v15<D: Pkcs1Digest>(&self, msg: &[u8]) -> Result<Vec<u8>, Error> {
-        let mut out = vec![0u8; self.public.k];
-        let salt = crate::rsa::private_op::ambient_salt();
-        emsa::sign_pkcs1v15::<D, _>(self, msg, &salt, &mut out)?;
-        Ok(out)
+        let em = emsa::pkcs1_encode::<D>(msg, self.public.k)?;
+        self.sign_encoded(em, &ambient_salt())
     }
 
     /// [`sign_pkcs1v15`](Self::sign_pkcs1v15) with the blinding salt drawn
     /// from `rng`. The signature is the same; a failing source is
-    /// [`Error::Entropy`].
+    /// [`Error::Entropy`]. It is not asked if the modulus is too short.
     pub fn sign_pkcs1v15_with_rng<D: Pkcs1Digest, R: RngCore + CryptoRng>(
         &self,
         msg: &[u8],
         rng: &mut R,
     ) -> Result<Vec<u8>, Error> {
-        let mut out = vec![0u8; self.public.k];
-        let salt = crate::rsa::private_op::salt_from(rng).map_err(Error::Entropy)?;
-        emsa::sign_pkcs1v15::<D, _>(self, msg, &salt, &mut out)?;
-        Ok(out)
+        let em = emsa::pkcs1_encode::<D>(msg, self.public.k)?;
+        let salt = salt_from(rng).map_err(Error::Entropy)?;
+        self.sign_encoded(em, &salt)
     }
-}
 
-impl RawPublic for BoxedRsaPublicKey {
-    fn key_size(&self) -> usize {
-        self.k
-    }
-    fn modulus_bits(&self) -> usize {
-        self.n.bit_len()
-    }
-    fn raw_public_in_place(&self, buf: &mut [u8]) {
-        // `e` and `m` are both public on every RSA public-key op (signature
-        // verification, encryption), so the public-exponent modexp - sized to
-        // `e`'s bit length instead of the modulus width - is the right tool. It
-        // is still branchless and leaks nothing about a secret. (For e = 65537
-        // this is ~17 squarings instead of ~2048.)
-        self.mont
-            .pow_public(&BoxedUint::from_be_bytes(buf), PublicExponent(&self.e))
-            .write_be_bytes(buf);
-    }
-}
-
-impl emsa::PublicModulus for BoxedRsaPublicKey {
-    fn modulus_be_into(&self, out: &mut [u8]) {
-        // `k`-wide big-endian `n`, matching the width of a validated signature
-        // so the RSAVP1 `s < n` comparison in `emsa::verify_*` is over equal
-        // lengths.
-        self.n.write_be_bytes(out);
-    }
-}
-
-impl RawPrivate for BoxedRsaPrivateKey {
-    fn key_size(&self) -> usize {
-        self.public.k
-    }
-    fn raw_private_in_place(&self, buf: &mut [u8], salt: &[u8; 16]) -> Result<(), Error> {
-        let c_uint = BoxedUint::from_be_bytes(buf);
-        raw_private_checked_boxed(self, &c_uint, salt)?.write_be_bytes(buf);
-        Ok(())
+    /// The signature over an encoded message: RSASP1 (RFC 8017 §5.2.1), as long as the
+    /// modulus. `em` may be shorter than that, as PSS can make it. Its value has to be
+    /// below the modulus, which the leading zeros of both encodings see to. `salt`
+    /// blinds this operation (see `rsa::private_op`).
+    pub(super) fn sign_encoded(&self, mut em: Vec<u8>, salt: &[u8; 16]) -> Result<Vec<u8>, Error> {
+        let m = BoxedUint::from_be_bytes(&em);
+        let s = raw_private_checked_boxed(self, &m, salt)?;
+        em.resize(self.public.k, 0);
+        s.write_be_bytes(&mut em);
+        Ok(em)
     }
 }
 

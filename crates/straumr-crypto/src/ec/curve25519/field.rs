@@ -498,7 +498,7 @@ mod tests {
         }
         fn out(&self, v: &ScalarInt) -> [u8; 32] {
             let mut o = [0u8; 32];
-            self.fp.from_mont(v).write_le_bytes(&mut o);
+            self.fp.demont(v).write_le_bytes(&mut o);
             o
         }
         fn pow(&self, base: &ScalarInt, exp: &ScalarInt) -> ScalarInt {
@@ -507,7 +507,7 @@ mod tests {
             let mut i = 256;
             while i > 0 {
                 i -= 1;
-                r = self.fp.mont_sqr(&r);
+                r = self.fp.mont_mul(&r, &r);
                 if (limbs[i / 64] >> (i % 64)) & 1 == 1 {
                     r = self.fp.mont_mul(&r, base);
                 }
@@ -588,7 +588,8 @@ mod tests {
                 o.out(&o.fp.sub_mod(&ScalarInt::ZERO, &am)),
                 "neg mismatch"
             );
-            assert_eq!(a.sq().to_bytes(), o.out(&o.fp.mont_sqr(&am)), "sq mismatch");
+            let square = o.fp.mont_mul(&am, &am);
+            assert_eq!(a.sq().to_bytes(), o.out(&square), "sq mismatch");
             let p_minus_2 = P_INT.wrapping_sub(&ScalarInt::from_u64(2));
             assert_eq!(
                 a.invert_fermat().to_bytes(),
@@ -704,7 +705,7 @@ mod tests {
             let va = oracle_value(&o, a);
             let s = fa.sq();
             assert!(reduced_ok(&s), "sq output bound {a:x?}");
-            assert_eq!(s.to_bytes(), o.out(&o.fp.mont_sqr(&va)), "sq {a:x?}");
+            assert_eq!(s.to_bytes(), o.out(&o.fp.mont_mul(&va, &va)), "sq {a:x?}");
             let k = fa.mul_small(121665);
             assert!(reduced_ok(&k), "mul_small output bound");
             assert_eq!(

@@ -13,7 +13,7 @@ use crate::bignum::BoxedUint;
 
 /// Runtime-sized counterpart of [`inv_mod`] for [`BoxedUint`]. Same iterative
 /// extended-Euclid algorithm and non-constant-time caveat.
-pub fn inv_mod_boxed(a: &BoxedUint, m: &BoxedUint) -> Option<BoxedUint> {
+pub(crate) fn inv_mod_boxed(a: &BoxedUint, m: &BoxedUint) -> Option<BoxedUint> {
     if a.is_zero() || m.is_zero() {
         return None;
     }
@@ -69,7 +69,7 @@ fn signed_sub_boxed(a: &BoxedUint, a_neg: bool, b: &BoxedUint, b_neg: bool) -> (
 /// coefficient for `a` as a sign-magnitude value (its magnitude stays below
 /// `m`). **This routine is not constant time** - its control flow and
 /// iteration count depend on the operands.
-pub fn inv_mod<const LIMBS: usize>(a: &Uint<LIMBS>, m: &Uint<LIMBS>) -> Option<Uint<LIMBS>> {
+pub(crate) fn inv_mod<const LIMBS: usize>(a: &Uint<LIMBS>, m: &Uint<LIMBS>) -> Option<Uint<LIMBS>> {
     if bool::from(a.is_zero()) || bool::from(m.is_zero()) {
         return None;
     }

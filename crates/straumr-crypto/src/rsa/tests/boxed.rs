@@ -5,17 +5,17 @@ use crate::bignum::prime::is_prime_boxed;
 use crate::bignum::test_support::inverse_oracle::inv_mod_boxed;
 use crate::hash::{Sha1, Sha256};
 use crate::rsa::fixtures::{
-    MIN_RSA_KEYGEN_BITS, ThreePrime, crt_params, from_pkcs8_pem_encrypted, raw_input_be,
-    raw_private, three_prime_components,
+    MIN_RSA_KEYGEN_BITS, ThreePrime, crt_params, from_pkcs8_pem_encrypted, raw_input, raw_private,
+    three_prime_components,
 };
 use crate::rsa::private_op::{derive_blinder_boxed, fresh_blinding_base, raw_private_crt_blinded};
 use crate::rsa::{Mgf1Scheme, PssSalt, PssSpec, ShakeScheme};
 use crate::test_util::rsa_test_key_a;
 
 fn raw_public(key: &BoxedRsaPublicKey, input: &[u8]) -> Result<Vec<u8>, Error> {
-    let mut buf = raw_input_be(key.k, &key.n, input)?;
-    key.raw_public_in_place(&mut buf);
-    Ok(buf)
+    let m = raw_input(key.k, &key.n, input)?;
+    let c = key.mont.pow_public(&m, PublicExponent(&key.e));
+    Ok(c.to_be_bytes(key.k))
 }
 
 /// A finished key of which both the full-width exponent and a CRT one were changed.
@@ -1682,7 +1682,7 @@ fn cached_blinding_pairs_are_consistent() {
                 fresh_blinding_base(&key, i as u32, &salt, &c)
             })
             .unwrap();
-        let (a, b) = (mont.from_mont(&a), mont.from_mont(&b));
+        let (a, b) = (mont.demont(&a), mont.demont(&b));
         let check = mont.mul_mod(&a, &mont.pow_public(&b, PublicExponent(&key.public.e)));
         assert!(
             check.ct_eq(&BoxedUint::from_u64(1)).declassify(),

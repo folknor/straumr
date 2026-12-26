@@ -11,10 +11,10 @@ use crate::ct::{
 use crate::zeroize::{DefaultIsZeroes, volatile};
 
 /// A single limb of a [`Uint`].
-pub type Limb = u64;
+pub(crate) type Limb = u64;
 
 /// Number of bits in a [`Limb`].
-pub const LIMB_BITS: usize = 64;
+pub(crate) const LIMB_BITS: usize = 64;
 
 /// An unsigned integer of `LIMBS * 64` bits, stored little-endian (limb 0 is
 /// least significant).
@@ -27,7 +27,7 @@ pub const LIMB_BITS: usize = 64;
 /// Format [`as_limbs`](Self::as_limbs) to see it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
-pub struct Uint<const LIMBS: usize> {
+pub(crate) struct Uint<const LIMBS: usize> {
     limbs: [Limb; LIMBS],
 }
 
@@ -170,17 +170,14 @@ impl<const LIMBS: usize> Uint<LIMBS> {
         Self::from_limbs(limbs)
     }
 
-    /// The number of limbs.
-    pub const LIMBS: usize = LIMBS;
-
     /// The zero value.
-    pub const ZERO: Self = Uint { limbs: [0; LIMBS] };
+    pub(crate) const ZERO: Self = Uint { limbs: [0; LIMBS] };
 
     /// The value one.
-    pub const ONE: Self = Self::from_u64(1);
+    pub(crate) const ONE: Self = Self::from_u64(1);
 
     /// Creates a `Uint` from a single 64-bit value.
-    pub const fn from_u64(v: u64) -> Self {
+    pub(crate) const fn from_u64(v: u64) -> Self {
         let mut limbs = [0; LIMBS];
         limbs[0] = v;
         Uint { limbs }
@@ -188,13 +185,13 @@ impl<const LIMBS: usize> Uint<LIMBS> {
 
     /// Returns the limbs (little-endian).
     #[inline]
-    pub const fn as_limbs(&self) -> &[Limb; LIMBS] {
+    pub(crate) const fn as_limbs(&self) -> &[Limb; LIMBS] {
         &self.limbs
     }
 
     /// Builds a `Uint` directly from little-endian limbs.
     #[inline]
-    pub const fn from_limbs(limbs: [Limb; LIMBS]) -> Self {
+    pub(crate) const fn from_limbs(limbs: [Limb; LIMBS]) -> Self {
         Uint { limbs }
     }
 
@@ -203,7 +200,7 @@ impl<const LIMBS: usize> Uint<LIMBS> {
     ///
     /// # Panics
     /// Panics if `bytes` is longer than the integer can hold (`LIMBS * 8`).
-    pub const fn from_be_bytes(bytes: &[u8]) -> Self {
+    pub(crate) const fn from_be_bytes(bytes: &[u8]) -> Self {
         assert!(bytes.len() <= LIMBS * 8, "input too large for Uint");
         let mut limbs = [0; LIMBS];
         // Byte `j` counted from the least-significant end lands in limb
@@ -223,7 +220,7 @@ impl<const LIMBS: usize> Uint<LIMBS> {
     ///
     /// # Panics
     /// Panics if `out.len() != LIMBS * 8`.
-    pub fn write_be_bytes(&self, out: &mut [u8]) {
+    pub(crate) fn write_be_bytes(&self, out: &mut [u8]) {
         assert_eq!(out.len(), LIMBS * 8, "output buffer has wrong length");
         for i in 0..LIMBS {
             let limb = self.limbs[LIMBS - 1 - i];
@@ -236,7 +233,7 @@ impl<const LIMBS: usize> Uint<LIMBS> {
     ///
     /// # Panics
     /// Panics if `bytes` is longer than the integer can hold (`LIMBS * 8`).
-    pub fn from_le_bytes(bytes: &[u8]) -> Self {
+    pub(crate) fn from_le_bytes(bytes: &[u8]) -> Self {
         assert!(bytes.len() <= LIMBS * 8, "input too large for Uint");
         let mut limbs = [0; LIMBS];
         let mut i = 0;
@@ -255,7 +252,7 @@ impl<const LIMBS: usize> Uint<LIMBS> {
     ///
     /// # Panics
     /// Panics if `out.len() != LIMBS * 8`.
-    pub fn write_le_bytes(&self, out: &mut [u8]) {
+    pub(crate) fn write_le_bytes(&self, out: &mut [u8]) {
         assert_eq!(out.len(), LIMBS * 8, "output buffer has wrong length");
         for i in 0..LIMBS {
             out[i * 8..i * 8 + 8].copy_from_slice(&self.limbs[i].to_le_bytes());
@@ -264,7 +261,7 @@ impl<const LIMBS: usize> Uint<LIMBS> {
 
     /// Adds `self + rhs + carry`, returning the sum and the carry out of the
     /// most significant limb.
-    pub const fn adc(&self, rhs: &Self, carry: Limb) -> (Self, Limb) {
+    pub(crate) const fn adc(&self, rhs: &Self, carry: Limb) -> (Self, Limb) {
         let mut limbs = [0; LIMBS];
         let mut c = carry;
         let mut i = 0;
@@ -279,7 +276,7 @@ impl<const LIMBS: usize> Uint<LIMBS> {
 
     /// Subtracts `self - rhs - borrow`, returning the difference and the borrow
     /// out (`1` if the true result was negative).
-    pub const fn sbb(&self, rhs: &Self, borrow: Limb) -> (Self, Limb) {
+    pub(crate) const fn sbb(&self, rhs: &Self, borrow: Limb) -> (Self, Limb) {
         let mut limbs = [0; LIMBS];
         let mut b = borrow;
         let mut i = 0;
@@ -294,31 +291,31 @@ impl<const LIMBS: usize> Uint<LIMBS> {
 
     /// Adds modulo `2^(64*LIMBS)`, discarding the final carry.
     #[inline]
-    pub fn wrapping_add(&self, rhs: &Self) -> Self {
+    pub(crate) fn wrapping_add(&self, rhs: &Self) -> Self {
         self.adc(rhs, 0).0
     }
 
     /// Subtracts modulo `2^(64*LIMBS)`, discarding the final borrow.
     #[inline]
-    pub const fn wrapping_sub(&self, rhs: &Self) -> Self {
+    pub(crate) const fn wrapping_sub(&self, rhs: &Self) -> Self {
         self.sbb(rhs, 0).0
     }
 
     /// Returns a [`Choice`] that is true iff this value is zero.
     #[inline]
-    pub fn is_zero(&self) -> Choice {
+    pub(crate) fn is_zero(&self) -> Choice {
         self.ct_eq(&Self::ZERO)
     }
 
     /// Returns a [`Choice`] that is true iff this value is odd.
     #[inline]
-    pub fn is_odd(&self) -> Choice {
+    pub(crate) fn is_odd(&self) -> Choice {
         Choice::from((self.limbs[0] & 1) as u8)
     }
 
     /// Returns the bit length (position of the most significant set bit plus
     /// one); zero for a zero value. Not constant time - depends on the value.
-    pub const fn bit_len(&self) -> usize {
+    pub(crate) const fn bit_len(&self) -> usize {
         let mut i = LIMBS;
         while i > 0 {
             i -= 1;
@@ -332,7 +329,7 @@ impl<const LIMBS: usize> Uint<LIMBS> {
     /// Returns `self >> shift` (logical right shift by a **public** bit
     /// count; the limb schedule depends only on `shift`). Shifting by the
     /// full width or more yields zero.
-    pub fn shr_bits(&self, shift: usize) -> Self {
+    pub(crate) fn shr_bits(&self, shift: usize) -> Self {
         let limb_shift = shift / LIMB_BITS;
         let bit_shift = shift % LIMB_BITS;
         let mut out = [0 as Limb; LIMBS];
@@ -352,7 +349,7 @@ impl<const LIMBS: usize> Uint<LIMBS> {
     }
 
     /// Returns `self >> 1` (one-bit logical right shift).
-    pub const fn shr1(&self) -> Self {
+    pub(crate) const fn shr1(&self) -> Self {
         let mut limbs = self.limbs;
         let mut carry = 0;
         let mut i = LIMBS;
@@ -365,6 +362,7 @@ impl<const LIMBS: usize> Uint<LIMBS> {
         Uint { limbs }
     }
 
+    #[cfg(test)]
     /// Reduces `self` modulo `modulus` via bitwise long division.
     ///
     /// Constant time in the values (the schedule depends only on the bit
@@ -375,7 +373,7 @@ impl<const LIMBS: usize> Uint<LIMBS> {
     /// produce a meaningless result - every iteration "subtracts" because
     /// the borrow never fires - so the precondition is checked rather than
     /// returning garbage.)
-    pub fn reduce(&self, modulus: &Self) -> Self {
+    pub(crate) fn reduce(&self, modulus: &Self) -> Self {
         // Declassified: whether the modulus is zero is a
         // public structural fact (a panic), as for `BoxedUint`.
         assert!(
@@ -408,7 +406,7 @@ impl<const LIMBS: usize> Uint<LIMBS> {
     /// # Panics
     /// Panics if `divisor` is zero. (See [`Uint::reduce`] for why this is
     /// checked rather than returning a meaningless result.)
-    pub fn divrem(&self, divisor: &Self) -> (Self, Self) {
+    pub(crate) fn divrem(&self, divisor: &Self) -> (Self, Self) {
         assert!(
             !divisor.is_zero().declassify(),
             "Uint::divrem: divisor must be nonzero"

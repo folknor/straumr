@@ -101,11 +101,14 @@ fn long_divide(
     }
 }
 
-/// An unsigned integer of runtime-chosen width, stored as little-endian 64-bit
-/// limbs (limb 0 is least significant).
+/// An unsigned integer of any width, such as the modulus or a prime of an RSA key.
+/// It is made from big-endian bytes and written as such.
 ///
-/// Its `Debug` shows only the width: the value may be a private exponent or a
-/// prime. Format [`as_limbs`](Self::as_limbs) to see it.
+/// It wipes itself on drop. Its `Debug` shows only the width in 64-bit limbs, since
+/// the value may be a private exponent or a prime. How long `==` and
+/// [`bit_len`](Self::bit_len) take depends on the value. Compare secret ones with
+/// [`ct_eq`](ConstantTimeEq::ct_eq). Numbers are equal if their values are, whatever
+/// the number of bytes they were made from.
 #[derive(Clone)]
 pub struct BoxedUint {
     pub(super) limbs: Vec<Limb>,
@@ -120,20 +123,21 @@ impl core::fmt::Debug for BoxedUint {
 }
 
 impl BoxedUint {
+    #[cfg(test)]
     /// The value zero, occupying `limbs` limbs.
-    pub fn zero(limbs: usize) -> Self {
+    pub(crate) fn zero(limbs: usize) -> Self {
         BoxedUint {
             limbs: vec![0; limbs.max(1)],
         }
     }
 
     /// Creates a `BoxedUint` from a single 64-bit value.
-    pub fn from_u64(v: u64) -> Self {
+    pub(crate) fn from_u64(v: u64) -> Self {
         BoxedUint { limbs: vec![v] }
     }
 
     /// Builds a value directly from little-endian limbs.
-    pub fn from_limbs(limbs: Vec<Limb>) -> Self {
+    pub(crate) fn from_limbs(limbs: Vec<Limb>) -> Self {
         BoxedUint {
             limbs: if limbs.is_empty() { vec![0] } else { limbs },
         }
@@ -211,13 +215,13 @@ impl BoxedUint {
 
     /// The number of limbs in the current representation.
     #[inline]
-    pub fn limbs(&self) -> usize {
+    pub(crate) fn limbs(&self) -> usize {
         self.limbs.len()
     }
 
     /// The limbs (little-endian).
     #[inline]
-    pub fn as_limbs(&self) -> &[Limb] {
+    pub(crate) fn as_limbs(&self) -> &[Limb] {
         &self.limbs
     }
 
@@ -234,7 +238,8 @@ impl BoxedUint {
         crate::zeroize::Zeroize::zeroize(self.limbs.as_mut_slice());
     }
 
-    /// The bit length (most-significant set bit + 1); zero for zero.
+    /// The bit length (most-significant set bit + 1); zero for zero. Not constant
+    /// time.
     pub fn bit_len(&self) -> usize {
         for i in (0..self.limbs.len()).rev() {
             if self.limbs[i] != 0 {
@@ -246,14 +251,14 @@ impl BoxedUint {
 
     /// Whether the value is odd.
     #[inline]
-    pub fn is_odd(&self) -> bool {
+    pub(crate) fn is_odd(&self) -> bool {
         self.limbs.first().is_some_and(|l| l & 1 == 1)
     }
 
     /// Whether the value is zero. **Not constant time** (stops at the first
     /// non-zero limb) - use [`ct_is_zero`](Self::ct_is_zero) on secret values.
     #[inline]
-    pub fn is_zero(&self) -> bool {
+    pub(crate) fn is_zero(&self) -> bool {
         self.limbs.iter().all(|&l| l == 0)
     }
 
@@ -261,7 +266,7 @@ impl BoxedUint {
     /// position of the first non-zero limb does not leak. Use this instead of
     /// [`is_zero`](Self::is_zero) on secret values (private scalars, nonce
     /// candidates, ...).
-    pub fn ct_is_zero(&self) -> Choice {
+    pub(crate) fn ct_is_zero(&self) -> Choice {
         let acc = self.limbs.iter().fold(0 as Limb, |acc, &l| acc | l);
         acc.ct_eq(&0)
     }
@@ -307,14 +312,14 @@ impl BoxedUint {
 
     /// Wrapping subtraction `self - other` (the result is sized to the wider
     /// operand; an underflow wraps modulo `2^(64·limbs)`).
-    pub fn sub(&self, other: &BoxedUint) -> BoxedUint {
+    pub(crate) fn sub(&self, other: &BoxedUint) -> BoxedUint {
         let n = self.limbs.len().max(other.limbs.len());
         let (diff, _borrow) = sbb_limbs(&self.limbs_at(n), &other.limbs_at(n), 0);
         BoxedUint::from_limbs(diff)
     }
 
     /// Returns `self >> shift` (logical right shift by `shift` bits).
-    pub fn shr_bits(&self, shift: usize) -> BoxedUint {
+    pub(crate) fn shr_bits(&self, shift: usize) -> BoxedUint {
         let limb_shift = shift / LIMB_BITS;
         let bit_shift = shift % LIMB_BITS;
         let n = self.limbs.len();
@@ -346,7 +351,7 @@ impl BoxedUint {
     /// produce a meaningless result - every iteration "subtracts" because
     /// the borrow never fires - so the precondition is checked rather than
     /// returning garbage.)
-    pub fn reduce(&self, modulus: &BoxedUint) -> BoxedUint {
+    pub(crate) fn reduce(&self, modulus: &BoxedUint) -> BoxedUint {
         // The modulus may be secret (an RSA prime): test it without an early
         // exit. The verdict is public - it is a panic.
         assert!(
@@ -364,7 +369,7 @@ impl BoxedUint {
 
     /// Wrapping addition `self + other`, widened by one limb so no carry is
     /// lost.
-    pub fn add(&self, other: &BoxedUint) -> BoxedUint {
+    pub(crate) fn add(&self, other: &BoxedUint) -> BoxedUint {
         let n = self.limbs.len().max(other.limbs.len());
         // The result is sized `n + 1` up front and the operands are read in
         // place (no `limbs_resized` copies): a `Vec` that has to grow for
@@ -394,7 +399,7 @@ impl BoxedUint {
     }
 
     /// Widening multiply `self * other` (schoolbook).
-    pub fn mul(&self, other: &BoxedUint) -> BoxedUint {
+    pub(crate) fn mul(&self, other: &BoxedUint) -> BoxedUint {
         #[cfg(test)]
         MULTIPLICATIONS.set(MULTIPLICATIONS.get() + 1);
         let a = &self.limbs;
@@ -413,12 +418,13 @@ impl BoxedUint {
     }
 
     /// Whether `self < other` (not constant time).
-    pub fn lt(&self, other: &BoxedUint) -> bool {
+    pub(crate) fn lt(&self, other: &BoxedUint) -> bool {
         let n = self.limbs.len().max(other.limbs.len());
         let (_, borrow) = sbb_limbs(&self.limbs_at(n), &other.limbs_at(n), 0);
         borrow == 1
     }
 
+    #[cfg(test)]
     /// Returns `(quotient, remainder)` for `self / divisor`, via bitwise long
     /// division. The schedule depends only on the bit widths; `divisor` must be
     /// nonzero.
@@ -426,7 +432,7 @@ impl BoxedUint {
     /// # Panics
     /// Panics if `divisor` is zero. (See [`BoxedUint::reduce`] for why this
     /// is checked rather than returning a meaningless result.)
-    pub fn divrem(&self, divisor: &BoxedUint) -> (BoxedUint, BoxedUint) {
+    pub(crate) fn divrem(&self, divisor: &BoxedUint) -> (BoxedUint, BoxedUint) {
         assert!(
             !divisor.ct_is_zero().declassify(),
             "BoxedUint::divrem: divisor must be nonzero"
@@ -449,7 +455,7 @@ impl BoxedUint {
     /// resized to the wider limb count). [`BoxedUint`] cannot implement
     /// [`ConditionallySelectable`](crate::ct::ConditionallySelectable) because
     /// that trait requires `Copy`, so this is an inherent method.
-    pub fn conditional_select(a: &Self, b: &Self, choice: Choice) -> Self {
+    pub(crate) fn conditional_select(a: &Self, b: &Self, choice: Choice) -> Self {
         let n = a.limbs.len().max(b.limbs.len());
         BoxedUint::from_limbs(select_limbs(&a.limbs_at(n), &b.limbs_at(n), choice))
     }

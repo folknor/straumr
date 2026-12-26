@@ -33,10 +33,7 @@ pub(crate) const fn inv_mod_2_64(n: u64) -> u64 {
 /// [`ConditionallySelectable::conditional_select`]
 /// with a `black_box`-masked limb select (the `asm!` barrier in
 /// `ct::barrier` is not `const`-callable, so these `const fn`s keep
-/// `black_box`), so that [`add_mod`],
-/// [`sub_mod`], [`MontModulus::new`] and [`MontModulus::mont_mul`] can run at
-/// compile time while staying
-/// constant time when called at runtime on secret moduli (RSA primes).
+/// `black_box`), so that [`MontModulus::new`] can run at compile time.
 #[inline]
 const fn select<const LIMBS: usize>(a: &Uint<LIMBS>, b: &Uint<LIMBS>, bit: Limb) -> Uint<LIMBS> {
     // All-ones when bit is 1, all-zeros when 0.
@@ -102,8 +99,8 @@ pub(crate) const fn mont_final_sub(n: &[Limb], t: &[Limb], ts: Limb, out: &mut [
 /// `const` so that [`MontModulus::new`] can run at compile time; at runtime
 /// the same code is constant time in `a`, `b` and `n`.
 ///
-/// The curve engine in `ec::weierstrass` has a CIOS loop, [`add_mod`] and
-/// [`sub_mod`] of its own, on purpose. Its modulus is a compile-time constant
+/// The curve engine in `ec::weierstrass` has a CIOS loop, a modular add and
+/// subtract of its own, on purpose. Its modulus is a compile-time constant
 /// that the loops specialise to, and its masks pass the `asm!` barrier, which a
 /// `const fn` cannot call. The width and the modulus are run-time data here.
 #[inline(always)]
@@ -337,112 +334,46 @@ const fn add_mod<const LIMBS: usize>(
     select(&diff, &sum, subtract)
 }
 
-/// Returns `(a - b) mod n`, assuming `a, b < n`.
-const fn sub_mod<const LIMBS: usize>(
-    n: &Uint<LIMBS>,
-    a: &Uint<LIMBS>,
-    b: &Uint<LIMBS>,
-) -> Uint<LIMBS> {
-    let (diff, borrow) = a.sbb(b, 0);
-    let (wrapped, _) = diff.adc(n, 0);
-    // If a < b (borrow), the true result wrapped negative; add n back.
-    select(&wrapped, &diff, borrow)
-}
-
-/// Parameters for modular arithmetic with a fixed odd modulus.
-///
-/// The arithmetic runs at the modulus's *significant* width `s ≤ LIMBS`
-/// (its non-leading-zero limbs): a half-width prime held in a full-width
-/// type - an RSA CRT factor in the key's `Uint<LIMBS>` - costs a quarter of
-/// the full-width multiply. `R = 2^(64·s)` accordingly, so Montgomery-form
-/// values are only meaningful within one context; the plain-residue API
-/// (`pow`, `mul_mod`, `to_mont` ∘ `from_mont`) is unaffected. The width is
-/// public by convention (see [`new`](Self::new)), and all that `Debug` shows.
-#[derive(Clone)]
-pub struct MontModulus<const LIMBS: usize> {
+/// Parameters for modular arithmetic with a fixed odd modulus and `R = 2^(64·LIMBS)`:
+/// the field or the order of a curve, so the modulus is public. An RSA modulus or
+/// prime, whose width is known only at run time, is a [`super::BoxedMontModulus`].
+pub(crate) struct MontModulus<const LIMBS: usize> {
     modulus: Uint<LIMBS>,
     /// `-N^-1 mod 2^64`.
     n_prime: Limb,
     /// `R^2 mod N`, used to convert into Montgomery form.
     r2: Uint<LIMBS>,
-    /// Significant limbs of the modulus: the width every kernel runs at.
-    limbs: usize,
-}
-
-// `n_prime` gives away the low limb of the modulus as surely as the modulus does.
-impl<const LIMBS: usize> core::fmt::Debug for MontModulus<LIMBS> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("MontModulus")
-            .field("limbs", &self.limbs)
-            .finish_non_exhaustive()
-    }
 }
 
 impl<const LIMBS: usize> MontModulus<LIMBS> {
-    /// Builds modular parameters for an odd `modulus`.
+    /// Builds modular parameters for an odd `modulus` above one, best once and as a
+    /// `const`.
     ///
     /// # Panics
-    /// Panics if `modulus` is even (Montgomery reduction requires an odd
-    /// modulus). In a `const` context that panic is a compile error.
+    /// Panics if `modulus` is even or one. In a `const` context that panic is a
+    /// compile error.
     ///
-    /// Costs `s + 1` modular doublings plus six Montgomery multiplications
-    /// at the modulus's significant width `s` (plus one doubling per bit the
-    /// top limb is short of full) - cheap, but a fixed modulus should still
-    /// be built once, ideally as a `const`.
-    ///
-    /// The significant width and bit length of the modulus steer the
-    /// construction. They are public by convention - an RSA prime's size is
-    /// fixed by the key size, a Miller-Rabin candidate's by the generator -
-    /// the same "widths are public" rule `BoxedUint::significant_limbs`
-    /// follows. Use public moduli here. RSA prime contexts are
-    /// built by the runtime-sized key.
-    pub const fn new(modulus: Uint<LIMBS>) -> Self {
-        let n = modulus.as_limbs();
-        assert!(n[0] & 1 == 1, "Montgomery modulus must be odd");
-        let mut s = LIMBS;
-        while s > 1 && n[s - 1] == 0 {
-            s -= 1;
-        }
-        let bits = 64 * s - n[s - 1].leading_zeros() as usize;
-        Self::with_shape(modulus, s, bits)
-    }
-
-    /// The construction proper, for a modulus of `s` significant limbs and
-    /// `bits` bits (both public).
-    ///
-    /// `R² mod N`, `R = 2^(64·s)`, without the `2·64·s` doublings of the
-    /// textbook loop. With `M(x) = x·R mod N`, a modular doubling maps
-    /// `M(2^e)` to `M(2^(e+1))` and a Montgomery squaring maps it to
-    /// `M(2^(2e))`; the target is `R² = M(2^(64·s))`. Starting from
-    /// `2^(bits−1)` - below `N`, which has that bit set - `64·s − bits + 1 + s`
-    /// doublings reach `M(2^s)`, and six squarings (`64 = 2^6`) then reach
-    /// `M(2^(64·s))`. Six is about where the squaring count stops paying
-    /// for the doublings it replaces (a doubling is ~3 limb operations, a
-    /// squaring ~s² multiplies), and `s + 1` doublings for a full-width
-    /// modulus is a fraction of one squaring.
-    ///
-    /// Constant time in the modulus value: every loop bound is a function of
-    /// `s` and `bits`, the arithmetic is the masked add/select and the
-    /// Montgomery kernel. (`mont_mul` rather than `mont_sqr` so this stays
-    /// `const`.)
-    const fn with_shape(modulus: Uint<LIMBS>, s: usize, bits: usize) -> Self {
-        // The constructor checks oddness before computing the inverse.
-        let n_prime = inv_mod_2_64(modulus.as_limbs()[0]).wrapping_neg();
+    /// `R² mod N` is made without the `2·64·LIMBS` doublings of the textbook loop.
+    /// With `M(x) = x·R mod N`, a modular doubling maps `M(2^e)` to `M(2^(e+1))`
+    /// and a Montgomery squaring maps it to `M(2^(2e))`; the target is
+    /// `R² = M(2^(64·LIMBS))`. Starting from `2^(bits−1)` - below `N`, which has
+    /// that bit set and is odd - `64·LIMBS − bits + 1 + LIMBS` doublings reach
+    /// `M(2^LIMBS)`, and six squarings (`64 = 2^6`) then reach `M(2^(64·LIMBS))`.
+    pub(crate) const fn new(modulus: Uint<LIMBS>) -> Self {
+        let low = modulus.as_limbs()[0];
+        assert!(low & 1 == 1, "Montgomery modulus must be odd");
+        let bits = modulus.bit_len();
+        assert!(bits > 1, "Montgomery modulus must be above one");
         let mut m = MontModulus {
             modulus,
-            n_prime,
+            n_prime: inv_mod_2_64(low).wrapping_neg(),
             r2: Uint::ZERO,
-            limbs: s,
         };
-        if bits == 1 {
-            // Modulo 1 even the starting power of two reduces to zero.
-            return m;
-        }
         let mut start = [0 as Limb; LIMBS];
         start[(bits - 1) / 64] = 1 << ((bits - 1) % 64);
         let mut x = Uint::from_limbs(start);
         let mut i = 0;
-        while i < 64 * s - bits + 1 + s {
+        while i < 64 * LIMBS - bits + 1 + LIMBS {
             x = add_mod(&modulus, &x, &x);
             i += 1;
         }
@@ -455,37 +386,15 @@ impl<const LIMBS: usize> MontModulus<LIMBS> {
         m
     }
 
-    /// The significant width of the modulus in limbs - the width every
-    /// operation of this context runs at (public by convention).
-    #[inline]
-    pub fn limbs(&self) -> usize {
-        self.limbs
-    }
-
-    /// `R² mod N` (for `reduce`).
-    #[inline]
-    pub(crate) fn r2(&self) -> &Uint<LIMBS> {
-        &self.r2
-    }
-
-    /// The modulus `N`.
-    #[inline]
-    pub fn modulus(&self) -> &Uint<LIMBS> {
-        &self.modulus
-    }
-
     /// Montgomery multiplication: given `a, b` in Montgomery form, returns
     /// `a*b*R^-1 mod N` (the Montgomery form of the product). CIOS with
     /// merged, two-rows-per-pass inner loops (`mont_mul_kernel`), constant
     /// time.
-    pub const fn mont_mul(&self, a: &Uint<LIMBS>, b: &Uint<LIMBS>) -> Uint<LIMBS> {
+    pub(crate) const fn mont_mul(&self, a: &Uint<LIMBS>, b: &Uint<LIMBS>) -> Uint<LIMBS> {
         let mut t = [0 as Limb; LIMBS];
         let mut out = [0 as Limb; LIMBS];
-        // At the significant width: operands below the modulus have zero
-        // limbs above it, and so does the result.
-        let (n, _) = self.modulus.as_limbs().split_at(self.limbs);
         mont_mul_kernel(
-            n,
+            self.modulus.as_limbs(),
             self.n_prime,
             a.as_limbs(),
             b.as_limbs(),
@@ -495,34 +404,12 @@ impl<const LIMBS: usize> MontModulus<LIMBS> {
         Uint::from_limbs(out)
     }
 
-    /// Montgomery squaring: given `a` in Montgomery form, returns
-    /// `a²·R^-1 mod N` - exactly [`mont_mul`](Self::mont_mul)`(a, a)`, but
-    /// with each off-diagonal product computed once (`mont_sqr_kernel`:
-    /// roughly half the multiplies of the general product), constant time.
-    ///
-    /// The `2·LIMBS`-limb square lives in a `[[Limb; 2]; LIMBS]` viewed as
-    /// one flat slice (`2 * LIMBS` is not expressible as an array length on
-    /// stable), so the kernel indexes a single contiguous buffer - no
-    /// `lo`/`hi` split branching on every column.
-    pub fn mont_sqr(&self, a: &Uint<LIMBS>) -> Uint<LIMBS> {
-        let mut p = [[0 as Limb; 2]; LIMBS];
-        let mut out = [0 as Limb; LIMBS];
-        mont_sqr_kernel(
-            &self.modulus.as_limbs()[..self.limbs],
-            self.n_prime,
-            a.as_limbs(),
-            p.as_flattened_mut(),
-            &mut out,
-        );
-        Uint::from_limbs(out)
-    }
-
     /// Converts `x` (a plain residue `< N`) into Montgomery form `xR mod N`.
     ///
     /// # Panics
-    /// Panics if `x >= N`, including when called through [`pow`](Self::pow).
+    /// Panics if `x >= N`.
     #[inline]
-    pub const fn to_mont(&self, x: &Uint<LIMBS>) -> Uint<LIMBS> {
+    pub(crate) const fn to_mont(&self, x: &Uint<LIMBS>) -> Uint<LIMBS> {
         // x < N iff x − N borrows (a `const`-usable comparison).
         assert!(
             x.sbb(&self.modulus, 0).1 == 1,
@@ -531,26 +418,8 @@ impl<const LIMBS: usize> MontModulus<LIMBS> {
         self.mont_mul(x, &self.r2)
     }
 
-    /// Converts `x` out of Montgomery form, returning the plain residue.
-    #[inline]
-    pub const fn from_mont(&self, x: &Uint<LIMBS>) -> Uint<LIMBS> {
-        self.mont_mul(x, &Uint::ONE)
-    }
-
-    /// Returns `(a + b) mod N` for plain residues `a, b < N`.
-    #[inline]
-    pub const fn add_mod(&self, a: &Uint<LIMBS>, b: &Uint<LIMBS>) -> Uint<LIMBS> {
-        add_mod(&self.modulus, a, b)
-    }
-
-    /// Returns `(a - b) mod N` for plain residues `a, b < N`.
-    #[inline]
-    pub const fn sub_mod(&self, a: &Uint<LIMBS>, b: &Uint<LIMBS>) -> Uint<LIMBS> {
-        sub_mod(&self.modulus, a, b)
-    }
-
     /// Returns `(a * b) mod N` for plain residues `a, b < N`.
-    pub fn mul_mod(&self, a: &Uint<LIMBS>, b: &Uint<LIMBS>) -> Uint<LIMBS> {
+    pub(crate) fn mul_mod(&self, a: &Uint<LIMBS>, b: &Uint<LIMBS>) -> Uint<LIMBS> {
         // mont_mul(a, b) = ab·R^-1; multiplying by R^2 (·R^-1) restores ab.
         // In r·d of ECDSA the first product is as secret as d: r is public.
         let t = crate::zeroize::Zeroizing::new(self.mont_mul(a, b));
@@ -558,13 +427,30 @@ impl<const LIMBS: usize> MontModulus<LIMBS> {
     }
 }
 
-// The modulus is secret whenever it is an RSA prime factor (the fixed-width
-// CRT path builds one context per prime), so a key can wipe its contexts.
-impl<const LIMBS: usize> crate::zeroize::Zeroize for MontModulus<LIMBS> {
-    fn zeroize(&mut self) {
-        self.modulus.zeroize();
-        self.r2.zeroize();
-        self.n_prime.zeroize();
+/// What the tests of the curves compare their own field arithmetic with.
+#[cfg(test)]
+impl<const LIMBS: usize> MontModulus<LIMBS> {
+    /// The modulus `N`.
+    pub(crate) const fn modulus(&self) -> &Uint<LIMBS> {
+        &self.modulus
+    }
+
+    /// Converts `x` out of Montgomery form, returning the plain residue.
+    pub(crate) const fn demont(&self, x: &Uint<LIMBS>) -> Uint<LIMBS> {
+        self.mont_mul(x, &Uint::ONE)
+    }
+
+    /// Returns `(a + b) mod N` for residues `a, b < N`.
+    pub(crate) const fn add_mod(&self, a: &Uint<LIMBS>, b: &Uint<LIMBS>) -> Uint<LIMBS> {
+        add_mod(&self.modulus, a, b)
+    }
+
+    /// Returns `(a - b) mod N` for residues `a, b < N`.
+    pub(crate) const fn sub_mod(&self, a: &Uint<LIMBS>, b: &Uint<LIMBS>) -> Uint<LIMBS> {
+        let (diff, borrow) = a.sbb(b, 0);
+        let (wrapped, _) = diff.adc(&self.modulus, 0);
+        // If a < b (borrow), the true result wrapped negative; add N back.
+        select(&wrapped, &diff, borrow)
     }
 }
 
@@ -629,6 +515,31 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "Montgomery modulus must be above one")]
+    fn new_rejects_one() {
+        let _ = MontModulus::new(Uint::<2>::ONE);
+    }
+
+    /// Three limbs take a pass over two rows and one over the last row, here also for a
+    /// modulus that leaves its top limb empty.
+    #[test]
+    fn mulmod_matches_reference_192bit() {
+        let mut rng: u64 = 0x3A5C_96E1_0F7B_2D48;
+        for top in [0, 1, u64::MAX >> 1] {
+            let n =
+                Uint::<3>::from_limbs([splitmix64(&mut rng) | 1, splitmix64(&mut rng) >> 1, top]);
+            let m = MontModulus::new(n);
+            for _ in 0..20 {
+                let [a, b] = [(); 2].map(|()| {
+                    let limbs = [(); 3].map(|()| splitmix64(&mut rng));
+                    reduce(&Uint::from_limbs(limbs), &n)
+                });
+                assert_eq!(m.mul_mod(&a, &b), mulmod_ref(&a, &b, &n), "top={top:x}");
+            }
+        }
+    }
+
+    #[test]
     fn mulmod_matches_reference_128bit() {
         // Odd 128-bit moduli with values spanning both limbs.
         let moduli = [
@@ -652,7 +563,7 @@ mod tests {
                     assert_eq!(m.mul_mod(&a, &b), mulmod_ref(&a, &b, n));
                     assert_eq!(m.add_mod(&a, &b), addmod_ref(&a, &b, n));
                     // Montgomery roundtrip.
-                    assert_eq!(m.from_mont(&m.to_mont(&a)), a);
+                    assert_eq!(m.demont(&m.to_mont(&a)), a);
                 }
             }
         }
@@ -677,85 +588,13 @@ mod tests {
 
     use straumr_test_support::random::splitmix64;
 
-    /// Differential: `mont_sqr(a)` must be bit-identical to `mont_mul(a, a)`
-    /// for random odd moduli and residues, plus the edge values 0, 1, n-1,
-    /// and all-limbs-set (reduced).
-    fn sqr_matches_mul_width<const L: usize>(rng: &mut u64) {
-        for _ in 0..4 {
-            let mut n_limbs = [0 as Limb; L];
-            for l in &mut n_limbs {
-                *l = splitmix64(rng);
-            }
-            n_limbs[0] |= 1; // odd
-            n_limbs[L - 1] &= !(1 << 63); // top bit clear so `reduce` works
-            n_limbs[L - 1] |= 1 << 62; // ...but still (64L-1)-bit wide
-            let n = Uint::<L>::from_limbs(n_limbs);
-            let m = MontModulus::new(n);
-
-            let mut values = [Uint::<L>::ZERO; 10];
-            values[1] = Uint::ONE;
-            values[2] = n.wrapping_sub(&Uint::ONE);
-            values[3] = reduce(&Uint::from_limbs([Limb::MAX; L]), &n);
-            for k in 0..6 {
-                let mut v = [0 as Limb; L];
-                for (j, l) in v.iter_mut().enumerate() {
-                    // Include top-heavy values (low limbs zero).
-                    *l = if k >= 4 && j < L / 2 {
-                        0
-                    } else {
-                        splitmix64(rng)
-                    };
-                }
-                values[4 + k] = reduce(&Uint::from_limbs(v), &n);
-            }
-            for a in &values {
-                let limbs = a.as_limbs();
-                assert_eq!(m.mont_sqr(a), m.mont_mul(a, a), "L={L} {limbs:x?}");
-            }
-        }
-    }
-
-    #[test]
-    fn mont_sqr_matches_mont_mul() {
-        let mut rng: u64 = 0xD1F5_ACE5_0FBE_EF01;
-        sqr_matches_mul_width::<1>(&mut rng);
-        sqr_matches_mul_width::<2>(&mut rng);
-        sqr_matches_mul_width::<3>(&mut rng);
-        sqr_matches_mul_width::<4>(&mut rng);
-        sqr_matches_mul_width::<7>(&mut rng);
-        sqr_matches_mul_width::<8>(&mut rng);
-        sqr_matches_mul_width::<16>(&mut rng);
-    }
-
-    /// The textbook `R²` loop `new` replaced: `2·64·s` doublings of 1, for
-    /// `R = 2^(64·s)` at the modulus's significant width `s`.
+    /// The textbook `R²` loop `new` replaced: `2·64·L` doublings of 1.
     fn r2_by_doubling<const L: usize>(n: &Uint<L>) -> Uint<L> {
-        let s = n
-            .as_limbs()
-            .iter()
-            .rposition(|&l| l != 0)
-            .map_or(1, |i| i + 1);
         let mut r2 = Uint::ONE;
-        for _ in 0..2 * 64 * s {
+        for _ in 0..2 * 64 * L {
             r2 = add_mod(n, &r2, &r2);
         }
         r2
-    }
-
-    /// `new` sizes the context to the modulus's significant limbs.
-    #[test]
-    fn new_tracks_significant_width() {
-        let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
-        for top in [1usize, 2, 5, 8] {
-            let mut v = [0 as Limb; 8];
-            for l in v.iter_mut().take(top) {
-                *l = splitmix64(&mut rng);
-            }
-            v[0] |= 1;
-            let n = Uint::<8>::from_limbs(v);
-            let a = MontModulus::new(n);
-            assert_eq!(a.limbs, top);
-        }
     }
 
     fn r2_matches_width<const L: usize>(rng: &mut u64) {
@@ -764,8 +603,7 @@ mod tests {
             for l in &mut v {
                 *l = splitmix64(rng);
             }
-            // Full-width, short (leading zero limbs, as a half-width RSA
-            // prime in a full-width type), and a single-limb top.
+            // Full-width, short (leading zero limbs), and a single-limb top.
             let top = if k < 3 { L } else { 1 + (k % L) };
             for l in v.iter_mut().skip(top) {
                 *l = 0;
@@ -780,16 +618,6 @@ mod tests {
             let n = Uint::<L>::from_limbs(v);
             assert_eq!(MontModulus::new(n).r2, r2_by_doubling(&n), "L={L} {v:x?}");
         }
-    }
-
-    #[test]
-    fn debug_does_not_print_the_modulus() {
-        let m = MontModulus::new(Uint::<3>::from_limbs([
-            0xC005_0001_2345_6789,
-            0x1234_5678_9ABC_DEF0,
-            0,
-        ]));
-        assert_eq!(alloc::format!("{m:?}"), "MontModulus { limbs: 2, .. }");
     }
 
     #[test]
