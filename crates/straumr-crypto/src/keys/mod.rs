@@ -5,6 +5,8 @@
 //! `id-RSASSA-PSS` key carries included. Whom to trust with it and what a policy permits
 //! does not.
 
+#[cfg(test)]
+mod envelope_tests;
 mod private;
 mod pss;
 mod public;

@@ -146,7 +146,14 @@ impl Params {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
-    /// Invalid key encoding or inconsistent key fields.
+    /// The encoding of a key is not valid DER, or not that of RFC 9881.
+    Der(crate::der::Error),
+    /// The algorithm that a PKCS#8 structure or a `SubjectPublicKeyInfo` names is no
+    /// parameter set of ML-DSA. It can be a sound key for something else.
+    UnexpectedAlgorithm,
+    /// A seed, raw key or expanded key of the wrong length or with values out of range,
+    /// or fields that do not belong together: a seed and an expanded key, or a private
+    /// key and the public key beside it.
     InvalidKey,
     /// The length or hint encoding is invalid.
     MalformedSignature,
@@ -156,13 +163,30 @@ pub enum Error {
 impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
+            Self::Der(_) => "the encoding of the ML-DSA key is invalid",
+            Self::UnexpectedAlgorithm => "the algorithm of the key is not ML-DSA",
             Self::InvalidKey => "invalid ML-DSA key",
             Self::MalformedSignature => "malformed ML-DSA signature",
             Self::Verification => "ML-DSA signature verification failed",
         })
     }
 }
-impl core::error::Error for Error {}
+impl core::error::Error for Error {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Der(cause) => Some(cause),
+            Self::UnexpectedAlgorithm
+            | Self::InvalidKey
+            | Self::MalformedSignature
+            | Self::Verification => None,
+        }
+    }
+}
+impl From<crate::der::Error> for Error {
+    fn from(cause: crate::der::Error) -> Self {
+        Self::Der(cause)
+    }
+}
 
 fn shake(parts: &[&[u8]], out: &mut [u8]) {
     let mut h = Shake256::new();

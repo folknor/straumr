@@ -489,19 +489,19 @@ impl BoxedEcdsaPrivateKey {
         crate::der::pem_encode("PRIVATE KEY", &der)
     }
 
-    /// Parses an unencrypted PKCS#8 `PrivateKeyInfo` (RFC 5958) wrapping a SEC1
+    /// Parses an unencrypted PKCS#8 `PrivateKeyInfo` (see
+    /// [`der::pkcs8`](crate::der::pkcs8)) wrapping a SEC1
     /// EC private key. The curve is taken from the `privateKeyAlgorithm`
     /// parameters (a named curve, or explicit ones - see
-    /// [`CurveId::from_ec_parameters_der`]). The version must be 0 (v1) or 1 (v2,
-    /// `OneAsymmetricKey`), and the inner SEC1 version 1.
+    /// [`CurveId::from_ec_parameters_der`]).
     ///
-    /// The inner SEC1 private scalar may be of any width, as in
-    /// [`from_sec1_der`](Self::from_sec1_der). An optional `[0]` parameter
-    /// must name the same curve as the PKCS#8 algorithm parameter, and a
-    /// `[1]` publicKey must be the public key of the private scalar. The
+    /// The inner SEC1 version must be 1, and its private scalar may be of any
+    /// width, as in [`from_sec1_der`](Self::from_sec1_der). An optional `[0]`
+    /// parameter must name the same curve as the PKCS#8 algorithm parameter,
+    /// and a `[1]` publicKey must be the public key of the private scalar. The
     /// outer public key, if present, must also match the scalar. Trailing
-    /// data after either structure is rejected. A key of another algorithm is
-    /// [`Error::NotAnEcKey`].
+    /// data after either structure is rejected. An algorithm other than
+    /// `id-ecPublicKey` is [`Error::UnexpectedAlgorithm`].
     pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, Error> {
         let info = crate::der::pkcs8::PrivateKeyInfo::parse(der).map_err(|_| Error::Malformed)?;
         Self::from_pkcs8_info(&info)
@@ -510,10 +510,11 @@ impl BoxedEcdsaPrivateKey {
     pub(crate) fn from_pkcs8_info(
         info: &crate::der::pkcs8::PrivateKeyInfo<'_>,
     ) -> Result<Self, Error> {
-        if info.alg_oid != algorithm_oid::EC_PUBLIC_KEY {
-            return Err(Error::NotAnEcKey);
+        if info.algorithm.oid() != algorithm_oid::EC_PUBLIC_KEY {
+            return Err(Error::UnexpectedAlgorithm);
         }
-        let curve = CurveId::from_ec_parameters_der(info.alg_params.ok_or(Error::Malformed)?)?;
+        let parameters = info.algorithm.raw_parameters().ok_or(Error::Malformed)?;
+        let curve = CurveId::from_ec_parameters_der(parameters)?;
         let key = Self::parse_sec1(info.private_key, Some(curve))?;
         if let Some(bits) = info.public_key {
             check_public_point(&key, bits)?;
@@ -1392,11 +1393,14 @@ x2dqVh/sT12MnE=\n\
         // PKCS#8: 30 81 93 02 01 vv - the version byte is at offset 5.
         let p8 = sk.to_pkcs8_der();
         assert_eq!(p8[3..6], [0x02, 0x01, 0x00]);
-        // v2 (OneAsymmetricKey) is accepted, as its trailing fields are.
+        // v2 (OneAsymmetricKey) goes with a public key in the PKCS#8 structure. The one
+        // within the SEC1 structure is not it.
         let mut v2 = p8.clone();
         v2[5] = 1;
-        let parsed = BoxedEcdsaPrivateKey::from_pkcs8_der(&v2).unwrap();
-        assert_eq!(parsed.public_key().to_sec1(), public);
+        assert_eq!(
+            BoxedEcdsaPrivateKey::from_pkcs8_der(&v2).err(),
+            Some(Error::Malformed)
+        );
         let with_public = |version, point: &[u8]| {
             let mut body = p8[3..].to_vec();
             body[2] = version;

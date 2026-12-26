@@ -57,7 +57,8 @@ fn sizes_and_round_trips() {
                 .expanded_bytes(),
             expanded
         );
-        assert!(PrivateKey::from_pkcs8_der(&both(&sk, &expanded)).is_err());
+        let mixed = PrivateKey::from_pkcs8_der(&both(&sk, &expanded));
+        assert_eq!(mixed.err(), Some(Error::InvalidKey));
         expanded[128] = 255;
         assert!(PrivateKey::from_expanded_bytes(set, &expanded).is_err());
     }
@@ -85,54 +86,119 @@ fn both(key: &PrivateKey, expanded: &[u8]) -> Vec<u8> {
     container(key.parameter_set(), 0, &pair, &[])
 }
 
+/// What RFC 9881 has within the envelope, which is that of every private key.
 #[test]
 fn strict_der() {
+    use crate::der::Error as DerError;
     let set = SETS[0];
     let key = PrivateKey::from_seed(set, &[42; 32]);
+    let seed = encode_octet_string(&[42; 32]);
+    let expanded = encode_octet_string(key.expanded_bytes());
+    let pair = |parts: &[&[u8]]| encode_sequence(&parts.concat());
     let inner = encode_tlv(0x80, &[42; 32]);
-    let mut bits = vec![0];
-    bits.extend_from_slice(key.public_key().as_bytes());
-    let field = encode_tlv(0x81, &bits);
-    assert_eq!(
-        PrivateKey::from_pkcs8_der(&container(set, 1, &inner, &field))
-            .unwrap()
-            .public_key(),
-        key.public_key()
-    );
-    for bad in [
-        container(set, 0, &inner, &field),
-        container(set, 1, &inner, &[]),
-        container(set, 0, &inner, &[0xa0, 0]),
-        container(set, 1, &inner, &encode_tlv(0xa1, &encode_tlv(3, &bits))),
-        container(set, 0, key.expanded_bytes(), &[]),
-        container(set, 0, &encode_octet_string(&[42; 32]), &[]),
-        container(SETS[1], 1, &inner, &field),
+    let wrong_tag = |expected, found| Error::Der(DerError::UnexpectedTag { expected, found });
+    for (inner, expected) in [
+        (&inner[..], None),
+        (&expanded, None),
+        (&pair(&[&seed, &expanded]), None),
+        // A seed under the tag of the expanded key, and one of another length.
+        (&seed, Some(Error::InvalidKey)),
+        (&encode_tlv(0x80, &[42; 31]), Some(Error::InvalidKey)),
+        (&encode_tlv(0x80, &[42; 33]), Some(Error::InvalidKey)),
+        (
+            &pair(&[&encode_octet_string(&[42; 31]), &expanded]),
+            Some(Error::InvalidKey),
+        ),
+        (&pair(&[&seed, &seed]), Some(Error::InvalidKey)),
+        (&pair(&[&seed]), Some(Error::Der(DerError::Truncated))),
+        (&pair(&[&inner, &expanded]), Some(wrong_tag(4, 0x80))),
+        (
+            &pair(&[&seed, &expanded, &seed]),
+            Some(Error::Der(DerError::TrailingData)),
+        ),
+        (
+            &encode_tlv(0xa0, &seed),
+            Some(Error::Der(DerError::Malformed)),
+        ),
+        (&inner[..33], Some(Error::Der(DerError::Truncated))),
+        (
+            &[&inner[..], &[0]].concat(),
+            Some(Error::Der(DerError::TrailingData)),
+        ),
     ] {
-        assert!(PrivateKey::from_pkcs8_der(&bad).is_err());
+        let read = PrivateKey::from_pkcs8_der(&container(set, 0, inner, &[]));
+        let head = &inner[..inner.len().min(40)];
+        assert_eq!(read.as_ref().err(), expected.as_ref(), "{head:02x?}");
+        if let Ok(read) = read {
+            assert_eq!(read.expanded_bytes(), key.expanded_bytes());
+        }
     }
-    for pos in [0, 1] {
-        bits[pos] ^= 1;
-        assert!(
-            PrivateKey::from_pkcs8_der(&container(set, 1, &inner, &encode_tlv(0x81, &bits)))
-                .is_err()
-        );
-        bits[pos] ^= 1;
+
+    // A raw key has no tag at all.
+    let raw = container(set, 0, key.expanded_bytes(), &[]);
+    assert!(PrivateKey::from_pkcs8_der(&raw).is_err());
+
+    // A seed does not say which set it is for. The public key beside it tells them apart.
+    let public = encode_tlv(0x81, &[&[0][..], key.public_key().as_bytes()].concat());
+    let read = PrivateKey::from_pkcs8_der(&container(SETS[1], 1, &inner, &public));
+    assert_eq!(read.err(), Some(Error::InvalidKey));
+}
+
+/// Who has another kind of key learns that, whatever parameters it has.
+#[test]
+fn a_public_key_says_what_is_wrong_with_it() {
+    use crate::algorithm_oid::{ID_X25519, RSA_ENCRYPTION};
+    use crate::der::{
+        Error as DerError, algorithm_identifier, algorithm_identifier_with, encode_bit_string,
+    };
+    use crate::keys::{AnyPublicKey, PublicKeyError};
+    let key = PrivateKey::from_seed(SETS[0], &[42; 32]);
+    let key = key.public_key().as_bytes();
+    let oid = SETS[0].oid();
+    for (algorithm, key, expected, any) in [
+        (
+            algorithm_identifier(RSA_ENCRYPTION, true),
+            key,
+            Error::UnexpectedAlgorithm,
+            None,
+        ),
+        (
+            algorithm_identifier(ID_X25519, false),
+            key,
+            Error::UnexpectedAlgorithm,
+            None,
+        ),
+        (
+            algorithm_identifier(oid, true),
+            key,
+            Error::Der(DerError::TrailingData),
+            Some(PublicKeyError::Der(DerError::TrailingData)),
+        ),
+        (
+            algorithm_identifier_with(oid, &encode_octet_string(&[])),
+            key,
+            Error::Der(DerError::TrailingData),
+            Some(PublicKeyError::Der(DerError::TrailingData)),
+        ),
+        (
+            algorithm_identifier(oid, false),
+            &key[1..],
+            Error::InvalidKey,
+            Some(PublicKeyError::Malformed),
+        ),
+        (
+            algorithm_identifier(SETS[1].oid(), false),
+            key,
+            Error::InvalidKey,
+            Some(PublicKeyError::Malformed),
+        ),
+    ] {
+        let spki = encode_sequence(&[algorithm, encode_bit_string(key)].concat());
+        assert_eq!(PublicKey::from_spki_der(&spki).err(), Some(expected));
+        if any.is_some() {
+            assert_eq!(AnyPublicKey::from_spki_der(&spki).err(), any);
+        }
     }
-    let mut alg = set.algorithm();
-    alg[1] += 2;
-    alg.extend_from_slice(&[5, 0]);
-    assert!(
-        PublicKey::from_spki_der(&encode_sequence(
-            &[alg.clone(), encode_tlv(3, &bits)].concat()
-        ))
-        .is_err()
-    );
-    assert!(
-        PrivateKey::from_pkcs8_der(&encode_sequence(
-            &[encode_integer(&[0]), alg, encode_octet_string(&inner)].concat()
-        ))
-        .is_err()
-    );
 }
 
 #[test]

@@ -316,11 +316,6 @@ mod tests {
                 "{damaged:02x?}"
             );
         }
-        let other = algorithm_identifier_with(algorithm_oid::RSA_ENCRYPTION, &implicit);
-        assert_eq!(
-            BoxedEcdsaPrivateKey::from_pkcs8_der(&pkcs8(other, sec1(None))).err(),
-            Some(Error::NotAnEcKey)
-        );
     }
 
     fn explicit_p521(version: u8, b: &[u8], seed: Option<&[u8]>) -> Vec<u8> {

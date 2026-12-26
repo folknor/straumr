@@ -15,30 +15,55 @@ use crate::ec::curve25519::field::{Fe, mask_from_bit};
 use crate::rng::RngCore;
 use crate::zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-/// An X25519 Diffie-Hellman failure mode. Currently only one: the peer
-/// supplied a low-order public key whose product with our scalar is the
-/// identity (encoded as the all-zero 32-byte u-coordinate). RFC 7748 §6.1
-/// says implementations MAY check for this and abort; RFC 8446 §7.4.2 makes
-/// it a MUST, aborting the handshake with `illegal_parameter`.
+/// Errors from reading an X25519 private key and from agreeing on a secret.
+///
+/// An agreement has one way to fail, [`SmallOrderPeer`](Self::SmallOrderPeer).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum X25519Error {
-    /// The shared secret is the canonical zero point (peer sent a small-order
-    /// or otherwise degenerate public key).
+    /// The shared secret is the canonical zero point: the peer sent a public
+    /// key of low order, whose product with our scalar is the identity (the
+    /// all-zero 32-byte u-coordinate). RFC 7748 §6.1 says implementations MAY
+    /// check for this and abort; RFC 8446 §7.4.2 makes it a MUST, aborting the
+    /// handshake with `illegal_parameter`.
     SmallOrderPeer,
+    /// The encoding of a private key is not valid DER or PEM, or not that of RFC 8410.
+    Der(crate::der::Error),
+    /// The algorithm that a PKCS#8 structure names is not `id-X25519`. The file can be a
+    /// sound key for something else.
+    UnexpectedAlgorithm,
+    /// A private key that is not 32 octets long, or a public key beside it that is not
+    /// its own.
+    InvalidKey,
 }
 
 impl core::fmt::Display for X25519Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            X25519Error::SmallOrderPeer => {
-                f.write_str("X25519 peer public key is a small-order / contributory-failure point")
+        f.write_str(match self {
+            Self::SmallOrderPeer => {
+                "X25519 peer public key is a small-order / contributory-failure point"
             }
+            Self::Der(_) => "the encoding of the X25519 key is invalid",
+            Self::UnexpectedAlgorithm => "the algorithm of the private key is not id-X25519",
+            Self::InvalidKey => "invalid X25519 private key",
+        })
+    }
+}
+
+impl core::error::Error for X25519Error {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Der(cause) => Some(cause),
+            Self::SmallOrderPeer | Self::UnexpectedAlgorithm | Self::InvalidKey => None,
         }
     }
 }
 
-impl core::error::Error for X25519Error {}
+impl From<crate::der::Error> for X25519Error {
+    fn from(cause: crate::der::Error) -> Self {
+        Self::Der(cause)
+    }
+}
 
 /// `(A - 2) / 4 = 121665` for Curve25519, applied with the small-constant
 /// multiplication [`Fe::mul_small`].
@@ -296,27 +321,40 @@ impl X25519PrivateKey {
         crate::der::pem_encode("PRIVATE KEY", &der)
     }
 
-    /// Parses a PKCS#8 `OneAsymmetricKey` DER structure.
-    pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, crate::der::Error> {
+    /// Parses a PKCS#8 `OneAsymmetricKey` DER structure (see
+    /// [`der::pkcs8`](crate::der::pkcs8)). An algorithm other than `id-X25519` is
+    /// [`X25519Error::UnexpectedAlgorithm`].
+    pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, X25519Error> {
         let info = crate::der::pkcs8::PrivateKeyInfo::parse(der)?;
         Self::from_pkcs8_info(&info)
     }
 
     pub(crate) fn from_pkcs8_info(
         info: &crate::der::pkcs8::PrivateKeyInfo<'_>,
-    ) -> Result<Self, crate::der::Error> {
-        let key = Self::from_bytes(*info.curve_private_key(algorithm_oid::ID_X25519)?);
+    ) -> Result<Self, X25519Error> {
+        if info.algorithm.oid() != algorithm_oid::ID_X25519 {
+            return Err(X25519Error::UnexpectedAlgorithm);
+        }
+        // RFC 8410 §3 forbids parameters and §7 wraps the raw key once more.
+        info.algorithm.no_parameters()?;
+        let mut inner = crate::der::Reader::new(info.private_key);
+        let scalar: &[u8; 32] = inner
+            .read_octet_string()?
+            .try_into()
+            .map_err(|_| X25519Error::InvalidKey)?;
+        inner.finish()?;
+        let key = Self::from_bytes(*scalar);
         if info
             .public_key
             .is_some_and(|bits| bits != key.public_key().as_bytes())
         {
-            return Err(crate::der::Error::Malformed);
+            return Err(X25519Error::InvalidKey);
         }
         Ok(key)
     }
 
-    /// Parses a PKCS#8 PEM private key.
-    pub fn from_pkcs8_pem(pem: &str) -> Result<Self, crate::der::Error> {
+    /// Parses a PKCS#8 PEM private key, as [`from_pkcs8_der`](Self::from_pkcs8_der).
+    pub fn from_pkcs8_pem(pem: &str) -> Result<Self, X25519Error> {
         // The decoded plaintext DER is wiped once the key has been read.
         let der = crate::zeroize::Zeroizing::new(crate::der::pem_decode(pem, "PRIVATE KEY")?);
         Self::from_pkcs8_der(&der)

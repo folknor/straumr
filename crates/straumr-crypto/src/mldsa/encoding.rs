@@ -1,6 +1,6 @@
 //! FIPS 204 bit strings and the RFC 9881 containers.
 use super::*;
-use crate::der::{self, AlgorithmIdentifier, Oid, Reader, tag};
+use crate::der::{self, AlgorithmIdentifier, Oid, Reader, pkcs8::PrivateKeyInfo, tag};
 use crate::keys::SubjectPublicKeyInfo;
 
 impl Poly {
@@ -59,9 +59,11 @@ impl ParameterSet {
         der::algorithm_identifier(self.oid(), false)
     }
 
-    fn from_algorithm(algorithm: &AlgorithmIdentifier<'_>) -> Result<Self, der::Error> {
+    // Parameters are a fault only where the algorithm is one of ours: others have some.
+    fn from_algorithm(algorithm: &AlgorithmIdentifier<'_>) -> Result<Self, Error> {
+        let set = Self::from_oid(algorithm.oid()).ok_or(Error::UnexpectedAlgorithm)?;
         algorithm.no_parameters()?;
-        Self::from_oid(algorithm.oid()).ok_or(der::Error::Malformed)
+        Ok(set)
     }
 }
 
@@ -76,14 +78,15 @@ impl PublicKey {
             .concat(),
         )
     }
-    /// Decodes a complete RFC 9881 SubjectPublicKeyInfo.
-    pub fn from_spki_der(bytes: &[u8]) -> Result<Self, der::Error> {
+    /// Decodes a complete RFC 9881 SubjectPublicKeyInfo. A key of another algorithm is
+    /// [`Error::UnexpectedAlgorithm`].
+    pub fn from_spki_der(bytes: &[u8]) -> Result<Self, Error> {
         Self::from_spki(&SubjectPublicKeyInfo::from_der(bytes)?)
     }
 
-    pub(crate) fn from_spki(spki: &SubjectPublicKeyInfo<'_>) -> Result<Self, der::Error> {
+    pub(crate) fn from_spki(spki: &SubjectPublicKeyInfo<'_>) -> Result<Self, Error> {
         let set = ParameterSet::from_algorithm(&spki.algorithm)?;
-        Self::from_bytes(set, spki.key).map_err(|_| der::Error::Malformed)
+        Self::from_bytes(set, spki.key)
     }
 }
 
@@ -104,44 +107,42 @@ impl PrivateKey {
         Secret::der_tlv(tag::SEQUENCE, &body)
     }
 
-    /// Imports RFC 9881 seed, expanded or both. Requires absent parameters,
-    /// no attributes, and version 0 without a public key or version 1 with
-    /// an implicit, matching public key. See [Self::from_expanded_bytes].
-    pub fn from_pkcs8_der(bytes: &[u8]) -> Result<Self, der::Error> {
-        use der::Error::Malformed;
-        let mut seq = Reader::only_sequence(bytes)?;
-        let version = seq.read_unsigned_integer_bytes()?;
-        let set = ParameterSet::from_algorithm(&AlgorithmIdentifier::read(&mut seq)?)?;
-        let mut inner = Reader::new(seq.read_octet_string()?);
-        let public = match version {
-            [0] => None,
-            [1] => Some(seq.read_implicit_bits(tag::context_primitive(1))?),
-            _ => return Err(Malformed),
+    /// Imports the seed, the expanded key or both from the PKCS#8 structure of
+    /// RFC 9881 (see [`der::pkcs8`]). The algorithm has no parameters, and any
+    /// other than ML-DSA is [`Error::UnexpectedAlgorithm`]. A public key beside
+    /// the private one has to be its own. See [Self::from_expanded_bytes].
+    pub fn from_pkcs8_der(bytes: &[u8]) -> Result<Self, Error> {
+        Self::from_pkcs8_info(&PrivateKeyInfo::parse(bytes)?)
+    }
+
+    pub(crate) fn from_pkcs8_info(info: &PrivateKeyInfo<'_>) -> Result<Self, Error> {
+        let set = ParameterSet::from_algorithm(&info.algorithm)?;
+        let seed = |bytes: &[u8]| -> Result<Self, Error> {
+            let seed = bytes.try_into().map_err(|_| Error::InvalidKey)?;
+            Ok(Self::from_seed(set, seed))
         };
-        seq.finish()?;
+        let mut inner = Reader::new(info.private_key);
         let (kind, value) = inner.read_any()?;
         inner.finish()?;
         let key = match kind {
-            t if t == tag::context_primitive(0) => {
-                Self::from_seed(set, value.try_into().map_err(|_| Malformed)?)
-            }
-            tag::OCTET_STRING => Self::from_expanded_bytes(set, value).map_err(|_| Malformed)?,
+            t if t == tag::context_primitive(0) => seed(value)?,
+            tag::OCTET_STRING => Self::from_expanded_bytes(set, value)?,
             tag::SEQUENCE => {
                 let mut pair = Reader::new(value);
-                let seed = pair
-                    .read_octet_string()?
-                    .try_into()
-                    .map_err(|_| Malformed)?;
+                let short = pair.read_octet_string()?;
                 let expanded = pair.read_octet_string()?;
                 pair.finish()?;
-                let key = Self::from_seed(set, seed);
-                key.check_expanded(expanded).map_err(|_| Malformed)?;
+                let key = seed(short)?;
+                key.check_expanded(expanded)?;
                 key
             }
-            _ => return Err(Malformed),
+            _ => return Err(der::Error::Malformed.into()),
         };
-        if public.is_some_and(|pk| pk != key.public_key().as_bytes()) {
-            return Err(Malformed);
+        if info
+            .public_key
+            .is_some_and(|public| public != key.public_key().as_bytes())
+        {
+            return Err(Error::InvalidKey);
         }
         Ok(key)
     }

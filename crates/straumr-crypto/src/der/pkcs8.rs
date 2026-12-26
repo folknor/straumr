@@ -1,15 +1,30 @@
-//! Borrowed RFC 5958 OneAsymmetricKey. The private octets never leave the
-//! caller's buffer until the algorithm-specific decoder imports the key.
+//! PKCS#8 private keys, the `OneAsymmetricKey` of RFC 5958.
+//!
+//! Every key type here is read from the same envelope, by the same rules:
+//!
+//! * The version is 1 (v2) if there is a `publicKey`, and 0 (v1) if there is none (RFC 5958
+//!   §2, RFC 8410 appendix A). Any other pairing is malformed.
+//! * The `publicKey` has the IMPLICIT tag of RFC 5958, and the reader of the key compares it
+//!   with that of the private key.
+//! * Attributes may be there. Their framing and order are checked, and nothing else. What
+//!   they say, such as a key usage or a certificate, is not enforced, and is gone when the
+//!   key is written again.
+//!
+//! An encrypted key is in the envelope of [`pbes2`].
 pub mod pbes2;
 
 use super::{AlgorithmIdentifier, Error, Oid, Reader, tag};
 
+/// What is in the envelope. The octets of the private key stay in the caller's buffer until
+/// the reader for the algorithm imports them.
+///
+/// It says nothing of the version, of attributes or of tags, since [`parse`](Self::parse)
+/// alone decides over them. A reader looks at the algorithm, then at its parameters and then
+/// at the keys.
 pub(crate) struct PrivateKeyInfo<'a> {
-    pub(crate) alg_oid: Oid<'a>,
-    pub(crate) alg_params: Option<&'a [u8]>,
+    pub(crate) algorithm: AlgorithmIdentifier<'a>,
     pub(crate) private_key: &'a [u8],
     pub(crate) public_key: Option<&'a [u8]>,
-    pub(crate) v2: bool,
 }
 
 impl<'a> PrivateKeyInfo<'a> {
@@ -35,37 +50,15 @@ impl<'a> PrivateKeyInfo<'a> {
                 attribute.finish()?;
             }
         }
-        // RFC 5958 uses an implicit BIT STRING. Also recognize the explicit
-        // spelling used by some EC encoders, with the same alignment check.
-        let public_key = match seq.peek_tag() {
-            Some(t) if v2 && t == tag::context_primitive(1) => Some(seq.read_implicit_bits(t)?),
-            Some(t) if v2 && t == tag::context(1) => {
-                let mut inner = Reader::new(seq.read_tlv(t)?);
-                let bits = inner.read_bit_string()?;
-                inner.finish()?;
-                Some(bits)
-            }
-            _ => None,
-        };
+        let public_key = v2
+            .then(|| seq.read_implicit_bits(tag::context_primitive(1)))
+            .transpose()?;
         seq.finish()?;
         Ok(Self {
-            alg_oid: algorithm.oid(),
-            alg_params: algorithm.raw_parameters(),
+            algorithm,
             private_key,
             public_key,
-            v2,
         })
-    }
-
-    /// RFC 8410 §3 forbids parameters and §7 wraps the raw key once more.
-    pub(crate) fn curve_private_key(&self, oid: Oid<'_>) -> Result<&'a [u8; 32], Error> {
-        if self.alg_oid != oid || self.alg_params.is_some() {
-            return Err(Error::Malformed);
-        }
-        let mut inner = Reader::new(self.private_key);
-        let secret = inner.read_octet_string()?;
-        inner.finish()?;
-        secret.try_into().map_err(|_| Error::Malformed)
     }
 }
 

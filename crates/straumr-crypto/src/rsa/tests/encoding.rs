@@ -129,58 +129,6 @@ fn pkcs8_pem_roundtrip() {
     assert_eq!(parsed.modulus(), key.modulus());
 }
 
-#[test]
-fn pkcs8_v2_checks_rsa_public_key_and_envelope() {
-    use crate::der::{encode_context, encode_tlv};
-    let key = rsa_test_key_a();
-    let mut bits = vec![0];
-    bits.extend(key.public_key().to_pkcs1_der());
-    let build = |version, bits: &[u8], tail: &[u8]| {
-        encode_sequence(
-            &[
-                encode_integer(&[version]),
-                rsa_encryption_algid(),
-                encode_octet_string(&key.to_pkcs1_der()),
-                encode_context(0, &[]),
-                encode_tlv(0x81, bits),
-                tail.to_vec(),
-            ]
-            .concat(),
-        )
-    };
-    let check = |der: &[u8], accepted| {
-        assert_eq!(BoxedRsaPrivateKey::from_pkcs8_der(der).is_ok(), accepted);
-        assert_eq!(
-            crate::keys::AnyPrivateKey::from_pkcs8_der(der, crate::keys::Pkcs8ReadOptions::new())
-                .is_ok(),
-            accepted
-        );
-    };
-    check(&build(1, &bits, &[]), true);
-    check(&build(0, &bits, &[]), false);
-    check(&build(2, &bits, &[]), false);
-    check(&build(1, &bits, &encode_tlv(0x81, &bits)), false);
-    bits[0] = 1;
-    check(&build(1, &bits, &[]), false);
-    bits[0] = 0;
-    *bits.last_mut().unwrap() ^= 2;
-    check(&build(1, &bits, &[]), false);
-}
-
-#[test]
-fn pkcs8_rejects_v2_without_public_key() {
-    let key = rsa_test_key_a();
-    let der = encode_sequence(
-        &[
-            encode_integer(&[1]),
-            rsa_encryption_algid(),
-            encode_octet_string(&key.to_pkcs1_der()),
-        ]
-        .concat(),
-    );
-    assert!(BoxedRsaPrivateKey::from_pkcs8_der(&der).is_err());
-}
-
 /// RFC 8017 A.1.2: `version` must be 0 for the two-prime `RSAPrivateKey`.
 /// The parser used to read and discard the field, accepting `version = 1`
 /// (the multi-prime marker) or any other value.

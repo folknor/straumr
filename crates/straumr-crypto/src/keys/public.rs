@@ -191,7 +191,16 @@ impl AnyPublicKey {
                 BoxedEcPublicKey::from_sec1(curve, key).map_err(PublicKeyError::Ec)?,
             ))
         } else if crate::mldsa::ParameterSet::from_oid(alg).is_some() {
-            Ok(Self::MlDsa(crate::mldsa::PublicKey::from_spki(&spki)?))
+            use crate::mldsa::Error;
+            // Without a wildcard, so that a new reason has to be decided on here.
+            let key = crate::mldsa::PublicKey::from_spki(&spki).map_err(|error| match error {
+                Error::Der(cause) => PublicKeyError::Der(cause),
+                Error::InvalidKey
+                | Error::UnexpectedAlgorithm
+                | Error::MalformedSignature
+                | Error::Verification => PublicKeyError::Malformed,
+            })?;
+            Ok(Self::MlDsa(key))
         } else if alg == algorithm_oid::ID_X25519 {
             // RFC 8410 §3: AlgorithmIdentifier MUST be the bare OID - no
             // parameters at all.

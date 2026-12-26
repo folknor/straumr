@@ -373,13 +373,26 @@ fn process_and_identity_errors_read_well() {
 /// The server says which part of an identity is at fault, and the reader of the key why.
 #[test]
 fn an_unusable_private_key_keeps_its_cause() {
-    use straumr_crypto::{der, keys::PrivateKeyError as KeyError};
+    use straumr_crypto::ec::x25519::X25519Error;
+    use straumr_crypto::{algorithm_oid, der, keys::PrivateKeyError as KeyError, mldsa};
     use straumr_server::tls::{IdentityError, IdentityField};
     let encrypted = include_str!("../../straumr-crypto/testdata/p256_pkcs8_openssl_default.pem");
     let damaged = der::pem_encode("PRIVATE KEY", &[0x30, 5, 2, 1, 0]);
+    // The algorithm has parameters, which neither of these may have.
+    let [mldsa, x25519] = [algorithm_oid::ID_ML_DSA_44, algorithm_oid::ID_X25519].map(|oid| {
+        let fields = [
+            der::encode_integer(&[0]),
+            der::algorithm_identifier(oid, true),
+            der::encode_octet_string(&[]),
+        ];
+        der::pem_encode("PRIVATE KEY", &der::encode_sequence(&fields.concat()))
+    });
+    let trailing = der::Error::TrailingData;
     for (pem, expected) in [
         (encrypted, KeyError::PasswordRequired),
         (&damaged, KeyError::Der(der::Error::Truncated)),
+        (&mldsa, KeyError::MlDsa(mldsa::Error::Der(trailing))),
+        (&x25519, KeyError::X25519(X25519Error::Der(trailing))),
     ] {
         let error = Identity::from_pem("", pem).err().unwrap();
         let error = IdentityError::of(&error).unwrap();
@@ -387,12 +400,20 @@ fn an_unusable_private_key_keeps_its_cause() {
         assert_eq!(error.field(), IdentityField::PrivateKey);
         let reason = error.source().unwrap();
         assert_eq!(reason.downcast_ref(), Some(&expected));
-        match expected {
-            KeyError::Der(below) => {
-                let cause = reason.source().and_then(|cause| cause.downcast_ref());
-                assert_eq!(cause, Some(&below));
+        let below: Vec<_> =
+            std::iter::successors(reason.source(), |&cause| cause.source()).collect();
+        match (expected, &below[..]) {
+            (KeyError::PasswordRequired, []) => {}
+            (KeyError::Der(cause), [root]) => assert_eq!(root.downcast_ref(), Some(&cause)),
+            (KeyError::MlDsa(cause), [key, root]) => {
+                assert_eq!(key.downcast_ref(), Some(&cause));
+                assert_eq!(root.downcast_ref(), Some(&trailing));
             }
-            _ => assert!(reason.source().is_none()),
+            (KeyError::X25519(cause), [key, root]) => {
+                assert_eq!(key.downcast_ref(), Some(&cause));
+                assert_eq!(root.downcast_ref(), Some(&trailing));
+            }
+            _ => panic!("{expected:?}: {below:?}"),
         }
     }
 }

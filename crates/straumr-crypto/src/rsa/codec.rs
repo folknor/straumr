@@ -241,8 +241,8 @@ impl BoxedRsaPrivateKey {
     ///
     /// Use [Self::to_pkcs8_der_encrypted] for password-based encryption.
     pub fn to_pkcs8_der(&self) -> Vec<u8> {
-        use crate::der::{encode_integer, encode_null, encode_oid, encode_sequence, tag};
-        let algid = encode_sequence(&[encode_oid(RSA_ENCRYPTION), encode_null()].concat());
+        use crate::der::{algorithm_identifier, encode_integer, tag};
+        let algid = algorithm_identifier(RSA_ENCRYPTION, true);
         let pkcs1 = Zeroizing::new(self.to_pkcs1_der());
         let key = Zeroizing::der_tlv(tag::OCTET_STRING, &pkcs1);
         let body = Zeroizing::der_concat(&[&encode_integer(&[0]), &algid, &key]);
@@ -256,11 +256,14 @@ impl BoxedRsaPrivateKey {
         crate::der::pem_encode("PRIVATE KEY", &Zeroizing::new(self.to_pkcs8_der()))
     }
 
-    /// Parses an unencrypted PKCS#8 `PrivateKeyInfo` DER structure for an
-    /// RSA private key. Checks v1 or v2 with matching RSAPublicKey, that the algorithm is
-    /// `rsaEncryption` with explicit `NULL` parameters, and the inner OCTET
-    /// STRING decodes as a valid PKCS#1 `RSAPrivateKey` (two-prime or
-    /// multi-prime, see [`from_pkcs1_der`](Self::from_pkcs1_der)).
+    /// Parses an unencrypted PKCS#8 `PrivateKeyInfo` DER structure (see
+    /// [`der::pkcs8`](crate::der::pkcs8)) for an RSA private key. The
+    /// algorithm has to be `rsaEncryption` with explicit `NULL` parameters.
+    /// Any other, `id-RSASSA-PSS` among them, is
+    /// [`Error::UnexpectedAlgorithm`](super::Error::UnexpectedAlgorithm).
+    /// The inner OCTET STRING has to decode as a valid PKCS#1 `RSAPrivateKey`
+    /// (two-prime or multi-prime, see [`from_pkcs1_der`](Self::from_pkcs1_der)),
+    /// and a public key beside it has to be its own.
     ///
     /// Encrypted PKCS#8 (`EncryptedPrivateKeyInfo`, RFC 5958 §3) is rejected
     /// at the outer SEQUENCE - its first field is an `AlgorithmIdentifier`,
@@ -282,21 +285,18 @@ impl BoxedRsaPrivateKey {
         info: &crate::der::pkcs8::PrivateKeyInfo<'_>,
         policy: &RsaPolicy,
     ) -> Result<Self, super::Error> {
-        use crate::der::Error;
-        // RSA imports follow RFC 5958 §2 strictly. Existing EC formats
-        // additionally accept a v2 envelope with no public key.
-        if info.alg_oid != RSA_ENCRYPTION
-            || info.alg_params != Some(&[crate::der::tag::NULL, 0][..])
-            || info.v2 != info.public_key.is_some()
-        {
-            return Err(Error::Malformed.into());
+        if info.algorithm.oid() != RSA_ENCRYPTION {
+            return Err(super::Error::UnexpectedAlgorithm);
         }
+        info.algorithm.null()?;
         let key = Self::from_pkcs1_der_with_policy(info.private_key, policy)?;
+        // DER has one encoding of a public key, so there is nothing to parse. A policy
+        // would only complain of a modulus that is not that of this key.
         if info
             .public_key
             .is_some_and(|bits| bits != key.public_key().to_pkcs1_der())
         {
-            return Err(Error::Malformed.into());
+            return Err(super::Error::InvalidKey);
         }
         Ok(key)
     }

@@ -5,8 +5,10 @@
 //! `privateKeyAlgorithm` OID names the key type. [`AnyPrivateKey::from_pkcs8_der`]
 //! reads that OID and dispatches to the concrete key type's own parser, so a
 //! caller can load "whatever key is in this file" without knowing its type up
-//! front. Encrypted keys (PBES2 `EncryptedPrivateKeyInfo`) are decrypted
-//! transparently when a password is supplied via [`Pkcs8ReadOptions`].
+//! front. What the structure around the key may look like is the same for every
+//! type, see [`der::pkcs8`](crate::der::pkcs8). Encrypted keys (PBES2
+//! `EncryptedPrivateKeyInfo`) are decrypted transparently when a password is
+//! supplied via [`Pkcs8ReadOptions`].
 
 use crate::algorithm_oid;
 use crate::der::{
@@ -26,12 +28,17 @@ use alloc::vec::Vec;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PrivateKeyError {
-    /// The encoding is not valid DER or PEM.
+    /// The encoding is not valid DER or PEM, or not a PKCS#8 structure (see
+    /// [`der::pkcs8`](crate::der::pkcs8)).
     Der(crate::der::Error),
     /// The RSA key is not well formed, or outside the limits that were asked for.
     Rsa(crate::rsa::Error),
     /// The elliptic curve key is not well formed.
     Ec(crate::ec::Error),
+    /// The X25519 key is not well formed.
+    X25519(crate::ec::x25519::X25519Error),
+    /// The ML-DSA key is not well formed.
+    MlDsa(crate::mldsa::Error),
     /// A key of a kind or on a curve, or an envelope with an algorithm, that is not
     /// supported or that the limits exclude.
     UnsupportedAlgorithm,
@@ -57,12 +64,26 @@ impl From<crate::rsa::Error> for PrivateKeyError {
     }
 }
 
+impl From<crate::ec::x25519::X25519Error> for PrivateKeyError {
+    fn from(cause: crate::ec::x25519::X25519Error) -> Self {
+        Self::X25519(cause)
+    }
+}
+
+impl From<crate::mldsa::Error> for PrivateKeyError {
+    fn from(cause: crate::mldsa::Error) -> Self {
+        Self::MlDsa(cause)
+    }
+}
+
 impl core::fmt::Display for PrivateKeyError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
             Self::Der(_) => "the encoding of the private key is invalid",
             Self::Rsa(_) => "the RSA private key cannot be used",
             Self::Ec(_) => "the elliptic curve private key cannot be used",
+            Self::X25519(_) => "the X25519 private key cannot be used",
+            Self::MlDsa(_) => "the ML-DSA private key cannot be used",
             Self::UnsupportedAlgorithm => "private key or encryption algorithm not supported",
             Self::Malformed => "malformed private key",
             Self::PasswordRequired => "the encrypted private key requires a password",
@@ -77,6 +98,8 @@ impl core::error::Error for PrivateKeyError {
             Self::Der(cause) => Some(cause),
             Self::Rsa(cause) => Some(cause),
             Self::Ec(cause) => Some(cause),
+            Self::X25519(cause) => Some(cause),
+            Self::MlDsa(cause) => Some(cause),
             Self::Decryption(cause) => Some(cause),
             Self::UnsupportedAlgorithm | Self::Malformed | Self::PasswordRequired => None,
         }
@@ -167,6 +190,9 @@ impl AnyPrivateKey {
     /// [`PrivateKeyError::PasswordRequired`]); a plaintext key ignores any supplied
     /// password.
     ///
+    /// What attributes in the structure say, such as a key usage or a certificate, is
+    /// neither heeded nor kept (see [`der::pkcs8`](crate::der::pkcs8)).
+    ///
     /// Encrypted input is PBES2 (PBKDF2 with HMAC-SHA-256 or HMAC-SHA-512, and
     /// AES-256 in CBC or GCM mode) within the
     /// [`limits`](Pkcs8ReadOptions::limits), by default those that admit what
@@ -197,7 +223,7 @@ impl AnyPrivateKey {
         };
 
         let info = PrivateKeyInfo::parse(plain)?;
-        let alg = info.alg_oid;
+        let alg = info.algorithm.oid();
         if alg == algorithm_oid::RSA_ENCRYPTION {
             Ok(AnyPrivateKey::Rsa(BoxedRsaPrivateKey::from_pkcs8_info(
                 &info,
@@ -211,10 +237,8 @@ impl AnyPrivateKey {
                 })?,
             ))
         } else if crate::mldsa::ParameterSet::from_oid(alg).is_some() {
-            // The generic parser accepts attributes and explicit public fields.
-            // Give RFC 9881 the original encoding so neither can slip through.
-            Ok(Self::MlDsa(crate::mldsa::PrivateKey::from_pkcs8_der(
-                plain,
+            Ok(Self::MlDsa(crate::mldsa::PrivateKey::from_pkcs8_info(
+                &info,
             )?))
         } else if alg == algorithm_oid::ID_X25519 {
             Ok(AnyPrivateKey::X25519(X25519PrivateKey::from_pkcs8_info(
@@ -324,34 +348,6 @@ mod tests {
         assert!(matches!(
             AnyPrivateKey::from_pkcs8_der(&envelope, Pkcs8ReadOptions::new().password(b"pw")),
             Err(PrivateKeyError::UnsupportedAlgorithm)
-        ));
-    }
-
-    #[test]
-    fn dispatch_x25519_checks_embedded_key_and_parameters() {
-        use crate::der::{
-            encode_integer, encode_null, encode_octet_string, encode_oid, encode_sequence,
-            encode_tlv,
-        };
-        let key = X25519PrivateKey::from_bytes([42; 32]);
-        let check = |params: Vec<u8>, public: [u8; 32]| {
-            let alg = encode_sequence(&[encode_oid(algorithm_oid::ID_X25519), params].concat());
-            let private = encode_octet_string(&encode_octet_string(&key.to_bytes()));
-            let bits = encode_tlv(0x81, &[&[0][..], &public].concat());
-            let der = encode_sequence(&[encode_integer(&[1]), alg, private, bits].concat());
-            AnyPrivateKey::from_pkcs8_der(&der, Pkcs8ReadOptions::new())
-        };
-        assert!(matches!(
-            check(Vec::new(), key.public_key().to_bytes()),
-            Ok(AnyPrivateKey::X25519(_))
-        ));
-        assert!(matches!(
-            check(encode_null(), key.public_key().to_bytes()),
-            Err(PrivateKeyError::Der(crate::der::Error::Malformed))
-        ));
-        assert!(matches!(
-            check(Vec::new(), [0; 32]),
-            Err(PrivateKeyError::Der(crate::der::Error::Malformed))
         ));
     }
 
@@ -568,30 +564,31 @@ x2dqVh/sT12MnE=\n\
         ));
     }
 
-    /// RFC 5958 §2: only v1 (0) and v2 (1) exist. Any other version is
-    /// Malformed before the algorithm is even looked at; the two defined
-    /// values get past the version gate (and then trip on the bogus OID).
+    /// RFC 5958 §2: only v1 (0) and v2 (1) exist, and v2 has a public key. A
+    /// structure that is broken in this respect is refused before the
+    /// algorithm is even looked at; a sound one trips on the bogus OID.
     #[test]
-    fn pkcs8_version_must_be_v1_or_v2() {
-        let with_version = |v: u8| -> alloc::vec::Vec<u8> {
-            alloc::vec![
-                0x30, 0x0b, // SEQUENCE (11 content bytes)
+    fn the_version_comes_before_the_algorithm() {
+        let read = |v: u8, public: &[u8]| {
+            let head = [
                 0x02, 0x01, v, // version
                 0x30, 0x04, 0x06, 0x02, 0x2a, 0x03, // SEQUENCE { OID 1.2.3 }
                 0x04, 0x00, // privateKey OCTET STRING (empty)
-            ]
+            ];
+            let der = crate::der::encode_sequence(&[&head[..], public].concat());
+            AnyPrivateKey::from_pkcs8_der(&der, Pkcs8ReadOptions::new()).err()
         };
-        for v in [0u8, 1] {
-            assert!(matches!(
-                AnyPrivateKey::from_pkcs8_der(&with_version(v), Pkcs8ReadOptions::new()),
-                Err(PrivateKeyError::UnsupportedAlgorithm)
-            ));
+        let public = [0x81, 0x01, 0x00];
+        for (v, public) in [(0, &[][..]), (1, &public)] {
+            assert_eq!(read(v, public), Some(PrivateKeyError::UnsupportedAlgorithm));
         }
-        for v in [2u8, 3, 0x7f] {
-            assert!(matches!(
-                AnyPrivateKey::from_pkcs8_der(&with_version(v), Pkcs8ReadOptions::new()),
-                Err(PrivateKeyError::Der(crate::der::Error::Malformed))
-            ));
+        for (v, public, cause) in [
+            (0, &public[..], crate::der::Error::TrailingData),
+            (1, &[], crate::der::Error::Truncated),
+            (2, &public, crate::der::Error::Malformed),
+            (0x7f, &[], crate::der::Error::Malformed),
+        ] {
+            assert_eq!(read(v, public), Some(PrivateKeyError::Der(cause)), "{v}");
         }
     }
 }

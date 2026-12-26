@@ -98,6 +98,9 @@ impl Default for RsaPolicy {
 pub enum Error {
     /// Key encoding error.
     Der(crate::der::Error),
+    /// The algorithm that a PKCS#8 structure names is not `rsaEncryption`. The file can be
+    /// a sound key for something else, an elliptic curve or RSASSA-PSS alone, say.
+    UnexpectedAlgorithm,
     /// Modulus size outside the requested policy, in bits.
     ModulusBits { bits: usize, policy: RsaPolicy },
     /// The modulus is even.
@@ -114,7 +117,8 @@ pub enum Error {
     InvalidLength,
     /// Signature verification failed.
     Verification,
-    /// The components of a private key do not fit together. From signing: the
+    /// The components of a private key do not fit together, or the public key
+    /// beside it in a PKCS#8 structure is not its own. From signing: the
     /// result failed the check with the public exponent, because of that or
     /// of a fault in the computation, and was not released. From generating a
     /// key: the new key did not pass its check.
@@ -127,6 +131,7 @@ impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let msg = match self {
             Error::Der(_) => "the encoding of the RSA key is invalid",
+            Error::UnexpectedAlgorithm => "the algorithm of the private key is not rsaEncryption",
             Error::Entropy(_) => "no usable randomness for the RSA operation",
             Error::MessageTooLong => "message too long for RSA modulus",
             Error::InvalidLength => "signature length mismatch",
