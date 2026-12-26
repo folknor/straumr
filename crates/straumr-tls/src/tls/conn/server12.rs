@@ -1272,22 +1272,50 @@ mod tests {
         ));
     }
 
+    fn rsa_hello(extra: Option<crate::tls::codec::RawExtension>) -> Vec<u8> {
+        let mut extensions = alloc::vec![
+            ext::signature_algorithms(),
+            ext::extended_master_secret_empty()
+        ];
+        extensions.extend(extra);
+        ClientHello {
+            legacy_version: 0x0303,
+            random: [42; 32],
+            session_id: Vec::new(),
+            cipher_suites: alloc::vec![CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
+            extensions,
+        }
+        .encode()
+    }
+
+    /// RFC 5246 §§7.4.1.3, 7.4.3. Suite selection needs a signing
+    /// kind. An inconsistent local identity is an internal error (§7.2.2).
+    #[test]
+    fn hello_without_a_local_signing_kind() {
+        let mut config = test_rsa_server_config();
+        let identity = Arc::make_mut(&mut config.identity);
+        identity.key = SigningKey::External {
+            schemes: identity.schemes12.clone(),
+        };
+        let rng = crate::test_util::drbg(b"no-signing-kind", b"nonce");
+        let mut server = ServerConnection12::new(config, rng);
+        let mut record = Vec::new();
+        write_record(
+            &mut record,
+            ContentType::Handshake,
+            ProtocolVersion::TLSv1_2,
+            &rsa_hello(None),
+        )
+        .unwrap();
+        server.read_tls(&record);
+        assert_eq!(server.process_new_packets(), Err(Error::UnsupportedKeyType));
+        assert_eq!(server.write_tls(), [21, 3, 3, 0, 2, 2, 80]);
+    }
+
     #[test]
     fn tls12_optional_ec_extensions_and_explicit_versions() {
-        let hello = |extra: Option<crate::tls::codec::RawExtension>| {
-            let mut extensions = alloc::vec![
-                ext::signature_algorithms(),
-                ext::extended_master_secret_empty()
-            ];
-            extensions.extend(extra);
-            let raw = ClientHello {
-                legacy_version: 0x0303,
-                random: [42; 32],
-                session_id: Vec::new(),
-                cipher_suites: alloc::vec![CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
-                extensions,
-            }
-            .encode();
+        let hello = |extra| {
+            let raw = rsa_hello(extra);
             let rng = crate::test_util::drbg(b"ec-formats", b"nonce");
             let mut server = ServerConnection12::new(test_rsa_server_config(), rng);
             server.on_client_hello(hs_type::CLIENT_HELLO, &raw[4..], &raw)?;

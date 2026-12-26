@@ -12,6 +12,8 @@ use AlertDescription as A;
 use ProtocolVersion::{TLSv1_2, TLSv1_3};
 use alloc::vec;
 
+mod hello;
+
 const BOTH: &[ProtocolVersion] = &[TLSv1_2, TLSv1_3];
 const CANCELED: [u8; 2] = [1, 90];
 

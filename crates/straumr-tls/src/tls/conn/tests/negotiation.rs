@@ -519,22 +519,11 @@ fn tls13_server_rejects_non_null_compression_methods() {
     let mut client = x25519_client(b"compress-c");
     let ch_rec = client.write_tls();
     let rec = read_record(&ch_rec).unwrap().unwrap();
-    let mut msg = rec.fragment.to_vec();
-    // msg = type(1) ‖ len(3) ‖ version(2) ‖ random(32) ‖ sid_len(1)=0 ‖
-    //       cs_len(2) ‖ suites ‖ comp_len(1) ‖ comp ‖ ...
-    assert_eq!(msg[38], 0, "this client offers an empty session id");
-    let cs_len = u16::from_be_bytes([msg[39], msg[40]]) as usize;
-    let comp_off = 41 + cs_len;
-    assert_eq!(&msg[comp_off..comp_off + 2], &[1, 0]);
-    // Offer null AND deflate: [0, 1].
-    msg[comp_off] = 2;
-    msg.insert(comp_off + 2, 1);
-    let body_len = msg.len() - 4;
-    msg[1..4].copy_from_slice(&[
-        body_len.to_le_bytes()[2],
-        body_len.to_le_bytes()[1],
-        body_len.to_le_bytes()[0],
-    ]);
+    assert_eq!(
+        rec.fragment[38], 0,
+        "this client offers an empty session id"
+    );
+    let msg = ClientHello::replace_compression(rec.fragment, &[0, 1]);
     let mut wire = Vec::new();
     write_record(
         &mut wire,

@@ -253,6 +253,14 @@ mod retry_tests {
             extensions: alloc::vec![(ExtensionType(0xff11), alloc::vec![7]), psk(3)],
         };
         let first = snapshot(&hello);
+        // RFC 8446 §4.1.4. Check the snapshot itself as well, since
+        // the later legacy_version check gives the same alert on the wire.
+        let mut changed = hello.clone();
+        changed.legacy_version -= 1;
+        assert_eq!(
+            first.verify_ch2_matches(&snapshot(&changed), false, 32),
+            Err(Error::IllegalParameter)
+        );
         hello.extensions[1] = psk(4);
         assert_eq!(
             first.verify_ch2_matches(&snapshot(&hello), false, 32),
@@ -1920,6 +1928,55 @@ mod tests {
                 .retain(|(ty, _)| *ty != ExtensionType::KEY_SHARE);
         };
         assert_eq!(answer(&removed, &[P]), Err(Error::MissingExtension));
+    }
+
+    /// RFC 8446 §4.1.4. A retry needs both the outstanding request and
+    /// the original suite. Only an internal state error can lose either.
+    #[test]
+    fn hello_retry_needs_the_saved_request_and_suite() {
+        use crate::tls::codec::write_record;
+        let x = NamedGroup::X25519;
+        let mut record = Vec::new();
+        write_record(
+            &mut record,
+            ContentType::Handshake,
+            ProtocolVersion::TLSv1_2,
+            &forged_hello(&[x], &[valid_share(x)]).encode(),
+        )
+        .unwrap();
+        for lose_request in [true, false] {
+            let (mut server, result) = default_server_after_ch(&[x], &[]);
+            result.unwrap();
+            assert!(server.state == State::WaitClientHelloRetry);
+            server.write_tls();
+            if lose_request {
+                server.hrr = None;
+            } else {
+                server.suite = None;
+            }
+            server.read_tls(&record);
+            assert_eq!(server.process_new_packets(), Err(Error::HandshakeFailure));
+            assert_eq!(server.write_tls(), [21, 3, 3, 0, 2, 2, 40]);
+        }
+    }
+
+    /// RFC 8446 §4.1.4. The dispatcher never asks twice. Exercise
+    /// the emission guard directly, before any alert can be queued.
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "second HelloRetryRequest attempted")
+    )]
+    fn hello_retry_cannot_be_emitted_twice() {
+        let x = NamedGroup::X25519;
+        let (mut server, result) = default_server_after_ch(&[x], &[]);
+        result.unwrap();
+        let suite = server.suite.unwrap();
+        let err = server
+            .emit_hello_retry_request(forged_hello(&[x], &[]), Vec::new(), suite, x)
+            .unwrap_err();
+        assert_eq!(err, Error::HandshakeFailure);
+        assert_eq!(err.alert(), AlertDescription::HandshakeFailure);
     }
 
     /// A bad share for the best group is the client's fault. It is not asked for

@@ -259,6 +259,24 @@ impl ClientHello {
         out
     }
 
+    /// Replace the null method in an encoded ClientHello, keeping the
+    /// enclosing handshake length exact even for an empty vector.
+    #[cfg(test)]
+    pub(crate) fn replace_compression(message: &[u8], methods: &[u8]) -> Vec<u8> {
+        let body = &message[HANDSHAKE_HEADER_LEN..];
+        let suites = 2 + 32 + 1 + usize::from(body[34]);
+        let len = u16::from_be_bytes([body[suites], body[suites + 1]]);
+        let at = suites + 2 + usize::from(len);
+        assert_eq!(&body[at..at + 2], &[1, 0]);
+        let mut out = alloc::vec![hs_type::CLIENT_HELLO];
+        with_len_u24(&mut out, |b| {
+            b.extend_from_slice(&body[..at]);
+            with_len_u8(b, |v| v.extend_from_slice(methods));
+            b.extend_from_slice(&body[at + 2..]);
+        });
+        out
+    }
+
     /// Fallible [`Self::encode`]: returns `Err(HandshakeFailure)` instead of
     /// panicking when a field would overflow its wire length prefix. Use
     /// whenever the hello carries bytes a peer can influence (an HRR `cookie`).
@@ -490,6 +508,16 @@ mod tests {
         assert_eq!(
             CertificateVerify::decode(&[body, &[0]].concat()).err(),
             Some(Error::Decode)
+        );
+    }
+
+    /// RFC 5246 §7.4.1.2 and RFC 8446 §4.1.2. Check Random itself:
+    /// a short read must fail before the session ID is even attempted.
+    #[test]
+    fn client_hello_short_random() {
+        assert_eq!(
+            read_random(&mut ReadCursor::new(&[7; 31])),
+            Err(Error::Decode)
         );
     }
 

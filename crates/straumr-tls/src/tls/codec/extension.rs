@@ -716,6 +716,13 @@ pub(crate) fn client_pre_shared_key(offered: &[(&[u8], usize)]) -> RawExtension 
     (ExtensionType::PRE_SHARED_KEY, body)
 }
 
+/// The identities of one offer with the binders of another (RFC 8446 §4.2.11).
+#[cfg(test)]
+pub(crate) fn mixed_psk_lists(ids: &[u8], binders: &[u8]) -> Vec<u8> {
+    let split = |body: &[u8]| 2 + usize::from(u16::from_be_bytes([body[0], body[1]]));
+    [&ids[..split(ids)], &binders[split(binders)..]].concat()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -749,15 +756,10 @@ mod tests {
         );
         let one = client_pre_shared_key(&[(b"a", 32)]).1;
         let two = client_pre_shared_key(&[(b"a", 32), (b"b", 32)]).1;
-        // The identities of one offer with the binders of the other.
-        let mixed = |ids: &[u8], binders: &[u8]| {
-            let split = |body: &[u8]| 2 + usize::from(u16::from_be_bytes([body[0], body[1]]));
-            [&ids[..split(ids)], &binders[split(binders)..]].concat()
-        };
         let trailing = [&one[..], &[0]].concat();
         for (body, expected) in [
-            (mixed(&one, &two), Error::IllegalParameter),
-            (mixed(&two, &one), Error::IllegalParameter),
+            (mixed_psk_lists(&one, &two), Error::IllegalParameter),
+            (mixed_psk_lists(&two, &one), Error::IllegalParameter),
             (client_pre_shared_key(&[(b"a", 31)]).1, Error::Decode),
             (client_pre_shared_key(&[(b"", 32)]).1, Error::Decode),
             (client_pre_shared_key(&[]).1, Error::Decode),
@@ -786,6 +788,11 @@ mod tests {
         assert_eq!(
             parse_client_versions(&[6, 3, 4, 0xaa, 0xaa, 3, 3]).unwrap(),
             [TLSv1_3, Unknown(0xaaaa), TLSv1_2]
+        );
+        // RFC 8446 §4.2.1. Repeats survive decoding in wire order.
+        assert_eq!(
+            parse_client_versions(&[4, 3, 4, 3, 4]).unwrap(),
+            [TLSv1_3, TLSv1_3]
         );
         for body in [&[0][..], &[2, 3, 4, 0], &[3, 3, 4, 0], &[4, 3, 4]] {
             assert_eq!(parse_client_versions(body), Err(Error::Decode));
