@@ -1,7 +1,8 @@
 //! Strict decoding for path validation. Borrow signed bytes and identities
 //! from the input so signature checks and name linking never re-encode them.
 use super::*;
-use crate::x509::{EMPTY_NAME, SerialNumber, SignatureAlgorithmIdentifier, read_subject};
+use crate::x509::extension::ExtensionRef;
+use crate::x509::read_subject;
 use straumr_crypto::keys::AnyPublicKey;
 
 #[derive(Debug)]
@@ -42,8 +43,6 @@ impl core::fmt::Debug for CertFields<'_> {
 /// place for the rules about that, for [`Certificate::check_well_formed`], for
 /// strict decoding, and by its half [`Frame::read_tbs`] for what is to be signed.
 pub(super) struct Frame<'a> {
-    tbs: &'a [u8],
-    sig_algid: &'a [u8],
     version: u8,
     serial: SerialNumber,
     issuer: &'a [u8],
@@ -52,76 +51,51 @@ pub(super) struct Frame<'a> {
     common_name: Option<String>,
     subject_emails: Vec<String>,
     spki: &'a [u8],
+    pub(super) extensions: Extensions<'a>,
 }
 
 impl<'a> Frame<'a> {
-    /// Reads the whole certificate and hands the identifier, critical flag and
-    /// value of each extension to `extension`. The signature comes beside it.
-    pub(super) fn read(
-        der: &'a [u8],
-        extension: impl FnMut(Oid<'a>, bool, &'a [u8]) -> Result<(), Error>,
-    ) -> Result<(Self, &'a [u8]), Error> {
-        let Parts {
-            tbs,
-            sig_algid,
-            signature,
-        } = Certificate::read_parts(der)?;
-        if signature.is_empty() {
-            return Err(Error::Malformed);
-        }
-        Ok((Self::read_tbs(tbs, sig_algid, extension)?, signature))
+    /// Reads the whole certificate. What was signed and the signature come beside it.
+    pub(super) fn read(der: &'a [u8]) -> Result<(Self, Signed<'a>), Error> {
+        let signed = Envelope::from_der(der)?.signed()?;
+        Ok((
+            Self::read_tbs(signed.tbs(), &signed.raw_algorithm())?,
+            signed,
+        ))
     }
 
-    /// Reads a `TBSCertificate` that is signed, or is to be, under the
-    /// `AlgorithmIdentifier` `sig_algid`.
-    fn read_tbs(
-        tbs: &'a [u8],
-        sig_algid: &'a [u8],
-        mut extension: impl FnMut(Oid<'a>, bool, &'a [u8]) -> Result<(), Error>,
-    ) -> Result<Self, Error> {
-        let mut seq = Reader::only_sequence(tbs)?;
-        let version = Certificate::read_version(&mut seq)?;
-        let serial = Certificate::read_serial(&mut seq)?;
-        if seq.read_element()? != sig_algid {
+    /// Reads a `TBSCertificate` that is signed, or is to be, under `algorithm`.
+    fn read_tbs(tbs: &'a [u8], algorithm: &AlgorithmIdentifier<'_>) -> Result<Self, Error> {
+        let tbs = Tbs::read(tbs)?;
+        let serial = tbs.serial()?;
+        if tbs.algorithm != *algorithm {
             return Err(Error::Malformed);
         }
-        let mut algorithm = Reader::new(sig_algid);
-        read_opaque_algorithm(&mut algorithm)?;
-        algorithm.finish()?;
-        let issuer = seq.read_element()?;
-        Name::skip(&mut Reader::new(issuer))?;
-        let validity = Validity::decode(&mut seq)?;
-        if issuer == EMPTY_NAME || !validity.is_ordered() {
+        let validity = tbs.validity()?;
+        if tbs.issuer == EMPTY_NAME || !validity.is_ordered() {
             return Err(Error::Malformed);
         }
-        let subject = seq.read_element()?;
-        let (common_name, subject_emails) = read_subject(&mut Reader::new(subject))?;
-        let spki = seq.read_element()?;
-        let mut key = Reader::only_sequence(spki)?;
-        read_opaque_algorithm(&mut key)?;
-        if key.read_bit_string()?.is_empty() {
+        let (common_name, subject_emails) = read_subject(&mut Reader::new(tbs.subject))?;
+        if SubjectPublicKeyInfo::from_der(tbs.spki)?.key.is_empty() {
             return Err(Error::Malformed);
         }
-        key.finish()?;
-        let mut critical_san = false;
-        Certificate::read_extensions(seq, version, |id, critical, value| {
-            critical_san |= critical && id == oid::SUBJECT_ALT_NAME;
-            extension(id, critical, value)
-        })?;
-        if subject == EMPTY_NAME && !critical_san {
-            return Err(Error::Malformed);
+        let extensions = tbs.extensions()?;
+        if tbs.subject == EMPTY_NAME {
+            let names = extensions.get(oid::SUBJECT_ALT_NAME);
+            if !names.is_some_and(|names| names.critical) {
+                return Err(Error::Malformed);
+            }
         }
         Ok(Self {
-            tbs,
-            sig_algid,
-            version,
+            version: tbs.version,
             serial,
-            issuer,
+            issuer: tbs.issuer,
             validity,
-            subject,
+            subject: tbs.subject,
             common_name,
             subject_emails,
-            spki,
+            spki: tbs.spki,
+            extensions,
         })
     }
 }
@@ -133,24 +107,18 @@ pub(in crate::x509::cert) fn check_tbs_for_signing(
     tbs: &[u8],
     sig_algid: &[u8],
 ) -> Result<(), Error> {
-    let (mut constraints, mut usage) = (None, None);
-    let frame = Frame::read_tbs(tbs, sig_algid, |id, _, value| {
-        match id {
-            oid::BASIC_CONSTRAINTS => constraints = Some(value),
-            oid::KEY_USAGE => usage = Some(value),
-            _ => {}
-        }
-        Ok(())
-    })?;
-    SignatureAlgorithmIdentifier::from_der(sig_algid)?;
+    let algorithm = AlgorithmIdentifier::from_der(sig_algid)?;
+    let frame = Frame::read_tbs(tbs, &algorithm)?;
+    SignatureAlgorithmIdentifier::read(&algorithm)?;
     read_subject_key(frame.spki)?;
     if frame.subject == EMPTY_NAME {
-        let status = constraints
+        let value = |id| frame.extensions.get(id).map(|extension| extension.value);
+        let status = value(oid::BASIC_CONSTRAINTS)
             .map(parse_ca_status)
             .transpose()?
             .unwrap_or(CaStatus::EndEntity);
-        let usage = usage.map(parse_key_usage).transpose()?.unwrap_or_default();
-        check_empty_subject(status, usage)?;
+        let usage = value(oid::KEY_USAGE).map(parse_key_usage).transpose()?;
+        check_empty_subject(status, usage.unwrap_or_default())?;
     }
     Ok(())
 }
@@ -170,17 +138,6 @@ fn read_subject_key(spki: &[u8]) -> Result<AnyPublicKey, Error> {
         spki,
         &straumr_crypto::rsa::RsaPolicy::LEGACY,
     )?)
-}
-
-/// Reads past an `AlgorithmIdentifier`, whatever it names. Its parameters are
-/// one element that nobody looks into.
-fn read_opaque_algorithm(reader: &mut Reader<'_>) -> Result<(), Error> {
-    let mut algorithm = reader.read_sequence()?;
-    algorithm.read_oid()?;
-    if !algorithm.is_empty() {
-        algorithm.read_element()?;
-    }
-    Ok(algorithm.finish()?)
 }
 
 /// The contents of the extensions this crate knows.
@@ -294,11 +251,12 @@ impl<'a> CertFields<'a> {
 }
 
 impl<'a> Contents<'a> {
-    fn extension(&mut self, id: Oid<'a>, critical: bool, value: &'a [u8]) -> Result<(), Error> {
+    fn extension(&mut self, extension: ExtensionRef<'a>) -> Result<(), Error> {
+        let (critical, value) = (extension.critical, extension.value);
         if critical {
-            self.critical.push(id);
+            self.critical.push(extension.id);
         }
-        match id {
+        match extension.id {
             oid::BASIC_CONSTRAINTS => self.status = Some(parse_ca_status(value)?),
             oid::KEY_USAGE => self.usage = parse_key_usage(value)?,
             oid::EXT_KEY_USAGE => self.eku = parse_extended_key_usages(value)?,
@@ -327,12 +285,9 @@ impl Certificate {
     #[cfg(test)]
     pub(crate) fn sans(&self) -> Result<SubjectAltNames<'_>, Error> {
         let mut san = SubjectAltNames::default();
-        self.walk_extensions(|id, critical, value| {
-            if id == oid::SUBJECT_ALT_NAME {
-                san.decode(value, critical)?;
-            }
-            Ok(())
-        })?;
+        if let Some(names) = self.checked_extensions()?.get(oid::SUBJECT_ALT_NAME) {
+            san.decode(names.value, names.critical)?;
+        }
         Ok(san)
     }
 
@@ -345,24 +300,20 @@ impl Certificate {
     /// Everything but the subject's key, which can fail for other reasons.
     pub(crate) fn decode_fields(der: &[u8]) -> Result<CertFields<'_>, Error> {
         let mut contents = Contents::default();
-        let (frame, signature) = Frame::read(der, |id, critical, value| {
-            contents.extension(id, critical, value)
-        })?;
-        let unstated = if frame.version < 3 {
-            CaStatus::LegacyUnstated
-        } else {
-            CaStatus::EndEntity
-        };
+        let (frame, signed) = Frame::read(der)?;
+        for extension in frame.extensions.iter() {
+            contents.extension(extension)?;
+        }
+        let unstated = CaStatus::unstated(frame.version);
         let status = contents.status.unwrap_or(unstated);
         if frame.subject == EMPTY_NAME {
             check_empty_subject(status, contents.usage)?;
         }
-        let algorithm = SignatureAlgorithmIdentifier::from_der(frame.sig_algid)?;
         Ok(CertFields {
             der,
-            tbs: frame.tbs,
-            algorithm,
-            signature,
+            tbs: signed.tbs(),
+            algorithm: signed.algorithm()?,
+            signature: signed.signature(),
             serial: frame.serial,
             self_issued: frame.subject == frame.issuer,
             issuer: frame.issuer,

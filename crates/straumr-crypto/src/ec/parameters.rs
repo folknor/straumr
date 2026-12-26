@@ -25,9 +25,12 @@ impl CurveId {
     /// Every supported curve has cofactor one. If present it must agree.
     /// Field and order widths are bounded before constructing bignums.
     ///
-    /// Returns [`Error::Malformed`] for a structural error, an unknown OID
-    /// or `implicitCurve`, and [`Error::InvalidInput`] for parameters that
-    /// fail validation or do not match a named curve.
+    /// Returns [`Error::Malformed`] for a structural error,
+    /// [`Error::UnsupportedCurve`] for a curve that is none of [`CurveId::ALL`]
+    /// and for `implicitCurve`, which does not say which one it is, and
+    /// [`Error::InvalidInput`] for values that contradict each other: a
+    /// coefficient wider than the field, or one of these curves with another
+    /// cofactor.
     pub fn from_ec_parameters_der(der: &[u8]) -> Result<Self, Error> {
         use crate::der::{Reader, tag};
         let mal = |_| Error::Malformed;
@@ -35,7 +38,12 @@ impl CurveId {
         if r.peek_tag() == Some(tag::OID) {
             let oid = r.read_oid().map_err(mal)?;
             r.finish().map_err(mal)?;
-            return CurveId::from_named_curve_oid(oid).ok_or(Error::Malformed);
+            return CurveId::from_named_curve_oid(oid).ok_or(Error::UnsupportedCurve);
+        }
+        if r.peek_tag() == Some(tag::NULL) {
+            r.read_null().map_err(mal)?;
+            r.finish().map_err(mal)?;
+            return Err(Error::UnsupportedCurve);
         }
         let mut seq = r.read_sequence().map_err(mal)?;
         r.finish().map_err(mal)?;
@@ -46,10 +54,13 @@ impl CurveId {
         let mut field = seq.read_sequence().map_err(mal)?;
         let field_type = field.read_oid().map_err(mal)?;
         if field_type != algorithm_oid::PRIME_FIELD {
-            return Err(Error::Malformed);
+            // What describes a curve over such a field has another type, and nobody here
+            // reads that.
+            return Err(Error::UnsupportedCurve);
         }
         // Bound all input widths before constructing bignums.
-        let p = bounded_uint(field.read_unsigned_integer_bytes().map_err(mal)?, MAX_BITS)?;
+        let p = bounded_uint(field.read_unsigned_integer_bytes().map_err(mal)?, MAX_BITS)
+            .ok_or(Error::UnsupportedCurve)?;
         field.finish().map_err(mal)?;
         let flen = p.bit_len().div_ceil(8);
         let mut curve = seq.read_sequence().map_err(mal)?;
@@ -57,8 +68,11 @@ impl CurveId {
         // OpenSSL before 1.1.1 left out leading zeros, and b of P-521 has
         // one. Both must equal a named curve's in the end, so the width of
         // the encoding is not checked.
-        let a = bounded_uint(curve.read_octet_string().map_err(mal)?, p.bit_len())?;
-        let b = bounded_uint(curve.read_octet_string().map_err(mal)?, p.bit_len())?;
+        let mut coefficient = || {
+            let bytes = curve.read_octet_string().map_err(mal)?;
+            bounded_uint(bytes, p.bit_len()).ok_or(Error::InvalidInput)
+        };
+        let (a, b) = (coefficient()?, coefficient()?);
         if curve.peek_tag() == Some(tag::BIT_STRING) {
             // A seed may end partway through an octet. DER requires the
             // unused low bits to be zero (X.690 §§8.6, 11.2).
@@ -79,18 +93,21 @@ impl CurveId {
             ),
             _ => return Err(Error::Malformed),
         };
-        let n = bounded_uint(seq.read_unsigned_integer_bytes().map_err(mal)?, MAX_BITS)?;
-        if seq.peek_tag() == Some(tag::INTEGER)
-            && seq.read_unsigned_integer_bytes().map_err(mal)? != [1]
-        {
-            return Err(Error::InvalidInput);
-        }
+        let n = bounded_uint(seq.read_unsigned_integer_bytes().map_err(mal)?, MAX_BITS)
+            .ok_or(Error::UnsupportedCurve)?;
+        let cofactor = (seq.peek_tag() == Some(tag::INTEGER))
+            .then(|| seq.read_unsigned_integer_bytes().map_err(mal))
+            .transpose()?;
         seq.finish().map_err(mal)?;
-        TABLE
+        let curve = TABLE
             .iter()
             .position(|candidate| *candidate == [p, a, b, gx, gy, n])
             .map(|i| Self::ALL[i])
-            .ok_or(Error::InvalidInput)
+            .ok_or(Error::UnsupportedCurve)?;
+        match cofactor {
+            None | Some([1]) => Ok(curve),
+            Some(_) => Err(Error::InvalidInput),
+        }
     }
 }
 
@@ -118,15 +135,12 @@ const TABLE: [[Parameter; 6]; CurveId::ALL.len()] = {
 
 const MAX_BITS: usize = 64 * MAX_LIMBS;
 
-/// The integer of the big-endian `bytes`, or [`Error::InvalidInput`] if it
+/// The integer of the big-endian `bytes`, or `None` if it
 /// is wider than `max_bits`. Strip leading zero octets and check the bit
 /// width before building a `Parameter`.
-fn bounded_uint(bytes: &[u8], max_bits: usize) -> Result<Parameter, Error> {
+fn bounded_uint(bytes: &[u8], max_bits: usize) -> Option<Parameter> {
     let (magnitude, bits) = crate::der::unsigned_magnitude(bytes);
-    if bits > max_bits {
-        return Err(Error::InvalidInput);
-    }
-    Ok(Parameter::from_be_bytes(magnitude))
+    (bits <= max_bits).then(|| Parameter::from_be_bytes(magnitude))
 }
 
 #[cfg(test)]
@@ -189,7 +203,7 @@ mod tests {
         for (name, der) in &PARAMS[..23] {
             assert_eq!(
                 CurveId::from_ec_parameters_der(der),
-                Err(Error::InvalidInput),
+                Err(Error::UnsupportedCurve),
                 "{name}"
             );
         }
@@ -210,6 +224,102 @@ mod tests {
         assert_eq!(
             CurveId::from_ec_parameters_der(&bad),
             Err(Error::InvalidInput)
+        );
+    }
+
+    /// Whoever has a key on another curve is told so, whichever way the file says it and
+    /// whatever kind of key it is. Damage is still damage.
+    #[test]
+    fn a_curve_that_is_not_here_is_called_unsupported() {
+        use crate::der::{
+            algorithm_identifier_with, encode_bit_string, encode_context, encode_integer,
+            encode_octet_string, encode_oid, encode_sequence,
+        };
+        use crate::keys::{
+            AnyPrivateKey, AnyPublicKey, Pkcs8ReadOptions, PrivateKeyError, PublicKeyError,
+        };
+        let sec1 = |parameters: Option<&[u8]>| {
+            let parameters = parameters.map_or_else(Vec::new, |der| encode_context(0, der));
+            let head = [encode_integer(&[1]), encode_octet_string(&[7; 32])].concat();
+            encode_sequence(&[head, parameters].concat())
+        };
+        let pkcs8 = |algorithm: Vec<u8>, key: Vec<u8>| {
+            encode_sequence(&[encode_integer(&[0]), algorithm, encode_octet_string(&key)].concat())
+        };
+        let ec =
+            |parameters: &[u8]| algorithm_identifier_with(algorithm_oid::EC_PUBLIC_KEY, parameters);
+        let public = |parameters: &[u8]| {
+            let key = encode_bit_string(&[4; 65]);
+            AnyPublicKey::from_spki_der(&encode_sequence(&[ec(parameters), key].concat()))
+        };
+
+        let named = [
+            crate::oid!(1, 3, 132, 0, 10),
+            crate::oid!(1, 3, 132, 0, 33),
+            crate::oid!(1, 2, 156, 10197, 1, 301),
+            crate::oid!(1, 3, 36, 3, 3, 2, 8, 1, 1, 7),
+            crate::oid!(1, 2, 840, 10045, 3, 1, 1),
+            // No standard has this one.
+            crate::oid!(1, 3, 132, 0, 99, 7),
+        ]
+        .map(encode_oid);
+        let binary = {
+            let field = encode_sequence(&encode_oid(crate::oid!(1, 2, 840, 10045, 1, 2)));
+            encode_sequence(&[encode_integer(&[1]), field].concat())
+        };
+        // The cofactor of such a curve is nobody's business either.
+        let cofactor = specified_curve_raw(&[0x7f; 32], &[0x7f; 32], Some(&[4]));
+        let explicit = PARAMS[..23].iter().map(|(_, der)| *der);
+        let explicit = explicit.chain([&binary[..], &cofactor]);
+        for parameters in named.iter().map(Vec::as_slice).chain(explicit) {
+            let unsupported = Some(Error::UnsupportedCurve);
+            let read = CurveId::from_ec_parameters_der(parameters);
+            assert_eq!(read.err(), unsupported, "{parameters:02x?}");
+            let read = BoxedEcdsaPrivateKey::from_sec1_der(&sec1(Some(parameters)));
+            assert_eq!(read.err(), unsupported, "{parameters:02x?}");
+            let der = pkcs8(ec(parameters), sec1(None));
+            let read = BoxedEcdsaPrivateKey::from_pkcs8_der(&der);
+            assert_eq!(read.err(), unsupported, "{parameters:02x?}");
+            let read = AnyPrivateKey::from_pkcs8_der(&der, Pkcs8ReadOptions::new());
+            assert_eq!(
+                read.err(),
+                Some(PrivateKeyError::UnsupportedAlgorithm),
+                "{parameters:02x?}"
+            );
+            assert_eq!(
+                public(parameters).err(),
+                Some(PublicKeyError::UnsupportedAlgorithm),
+                "{parameters:02x?}"
+            );
+        }
+        let implicit = crate::der::encode_null();
+        assert_eq!(
+            CurveId::from_ec_parameters_der(&implicit),
+            Err(Error::UnsupportedCurve)
+        );
+        // In a public key even a curve that is known has to be named.
+        assert_eq!(
+            public(PARAMS[23].1).err(),
+            Some(PublicKeyError::UnsupportedAlgorithm)
+        );
+
+        for damaged in [
+            &[][..],
+            &[5, 1, 0],
+            &[5, 0, 5, 0],
+            &[6, 1, 0x80],
+            &[2, 1, 1],
+        ] {
+            assert_eq!(
+                CurveId::from_ec_parameters_der(damaged),
+                Err(Error::Malformed),
+                "{damaged:02x?}"
+            );
+        }
+        let other = algorithm_identifier_with(algorithm_oid::RSA_ENCRYPTION, &implicit);
+        assert_eq!(
+            BoxedEcdsaPrivateKey::from_pkcs8_der(&pkcs8(other, sec1(None))).err(),
+            Some(Error::NotAnEcKey)
         );
     }
 
@@ -255,10 +365,13 @@ mod tests {
         assert_eq!(parse(&[&[0][..], &b].concat()), Ok(CurveId::P521));
         // Only leading zeros are free: any other value is another curve.
         for other in [&b[2..], &b[..b.len() - 1], &[]] {
-            assert_eq!(parse(other), Err(Error::InvalidInput), "{other:x?}");
+            assert_eq!(parse(other), Err(Error::UnsupportedCurve), "{other:x?}");
         }
-        let wider = [&[1][..], &b[1..]].concat();
-        assert_eq!(parse(&wider), Err(Error::InvalidInput));
+        // As wide as the prime is another curve too, and wider is no element of its field.
+        for (top, error) in [(1, Error::UnsupportedCurve), (2, Error::InvalidInput)] {
+            let other = [&[top][..], &b[1..]].concat();
+            assert_eq!(parse(&other), Err(error), "{top}");
+        }
     }
 
     #[test]
@@ -315,14 +428,8 @@ mod tests {
     /// oversized INTEGER or OCTET STRING never becomes a bignum at all.
     #[test]
     fn bounded_uint_checks_width_before_construction() {
-        assert_eq!(
-            bounded_uint(&[0xff; 73], MAX_BITS).err(),
-            Some(Error::InvalidInput)
-        );
-        assert_eq!(
-            bounded_uint(&[0x01; 64 * 1024], MAX_BITS).err(),
-            Some(Error::InvalidInput)
-        );
+        assert_eq!(bounded_uint(&[0xff; 73], MAX_BITS), None);
+        assert_eq!(bounded_uint(&[0x01; 64 * 1024], MAX_BITS), None);
         // Exactly at the bound, with and without a sign octet / padding.
         let max = bounded_uint(&[0xff; 72], MAX_BITS).unwrap();
         assert_eq!(max.bit_len(), MAX_BITS);
@@ -334,7 +441,7 @@ mod tests {
         assert_eq!(same.as_limbs().len(), MAX_LIMBS);
         assert_eq!(bounded_uint(&[], 0).unwrap().bit_len(), 0);
         assert_eq!(bounded_uint(&[0, 0], 0).unwrap().bit_len(), 0);
-        assert_eq!(bounded_uint(&[1], 0).err(), Some(Error::InvalidInput));
+        assert_eq!(bounded_uint(&[1], 0), None);
     }
 
     /// A specifiedCurve with a 64 KiB `p` and `n` and no cofactor used to
@@ -349,19 +456,16 @@ mod tests {
         let der = specified_curve_raw(&big, &big, None);
         assert_eq!(
             CurveId::from_ec_parameters_der(&der).err(),
-            Some(Error::InvalidInput)
+            Some(Error::UnsupportedCurve)
         );
         // Oversized n alone, with and without a cofactor.
-        let der = specified_curve_raw(&small, &big, None);
-        assert_eq!(
-            CurveId::from_ec_parameters_der(&der).err(),
-            Some(Error::InvalidInput)
-        );
-        let der = specified_curve_raw(&small, &big, Some(&[1]));
-        assert_eq!(
-            CurveId::from_ec_parameters_der(&der).err(),
-            Some(Error::InvalidInput)
-        );
+        for cofactor in [None, Some(&[1][..])] {
+            let der = specified_curve_raw(&small, &big, cofactor);
+            assert_eq!(
+                CurveId::from_ec_parameters_der(&der).err(),
+                Some(Error::UnsupportedCurve)
+            );
+        }
         // Oversized a (an OCTET STRING wider than the field).
         let mut der = specified_curve_raw(&small, &small, Some(&[1]));
         let at = der

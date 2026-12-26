@@ -37,10 +37,10 @@ use straumr_crypto::algorithm_oid;
 
 use super::{Certificate, Error, ParseLimit, Time, oid};
 use crate::tls::codec::ReadCursor;
-use straumr_crypto::der::{Oid, Reader};
+use straumr_crypto::der::Reader;
 use straumr_crypto::ec::CurveId;
 use straumr_crypto::hash::{Digest, Sha256};
-use straumr_crypto::keys::{AnyPublicKey, PublicKeyError, spki_key_bits};
+use straumr_crypto::keys::{AnyPublicKey, PublicKeyError, SubjectPublicKeyInfo};
 use straumr_crypto::rsa::RsaPolicy;
 
 /// Upper bound on the number of SCTs accepted in one
@@ -146,9 +146,9 @@ impl CtLog {
             AnyPublicKey::Rsa(_) => true,
             // A compressed point is the same key under another `LogID`.
             AnyPublicKey::Ecdsa(ec) => {
-                let bits = spki_key_bits(spki_der)
+                let spki = SubjectPublicKeyInfo::from_der(spki_der)
                     .map_err(|error| CtLogError::Key(PublicKeyError::Der(error)))?;
-                ec.curve() == CurveId::P256 && bits.first() == Some(&4)
+                ec.curve() == CurveId::P256 && spki.key.first() == Some(&4)
             }
             AnyPublicKey::RsaPss(..) | AnyPublicKey::X25519(_) | AnyPublicKey::MlDsa(_) => false,
         };
@@ -468,69 +468,22 @@ fn wire_len(len: usize) -> Result<[u8; 2], Error> {
 /// the embedded SCT we must reproduce the signed TBS by stripping BOTH
 /// extensions from the issued cert's TBS and re-encoding.
 ///
-/// Returns the re-encoded `TBSCertificate` DER.
+/// Returns the re-encoded `TBSCertificate` DER. All that stays is copied as it is. A
+/// certificate that the other readers refuse for its names, its validity or the structure of
+/// its extensions is refused here as well.
 pub fn reconstruct_precert_tbs(cert: &Certificate) -> Result<Vec<u8>, Error> {
-    let tbs = cert.tbs_der()?;
-    rebuild_tbs_without(tbs, &[oid::CT_POISON, oid::SCT_LIST])
-}
+    use straumr_crypto::der::{encode_context, encode_sequence};
 
-/// Re-encodes a `TBSCertificate` with every extension whose OID is in
-/// `remove_oids` deleted. The `extensions [3]` wrapper and inner `SEQUENCE`
-/// are rebuilt; if no extensions remain, the `[3]` field is omitted entirely
-/// (RFC 5280 §4.1.2.9 - an empty extensions SEQUENCE is not allowed, and a
-/// precert always has at least the poison so post-removal emptiness is
-/// possible only for degenerate inputs).
-fn rebuild_tbs_without(tbs_der: &[u8], remove_oids: &[Oid<'_>]) -> Result<Vec<u8>, Error> {
-    use straumr_crypto::der::{encode_context, encode_sequence, tag};
-
-    let mut seq = Reader::only_sequence(tbs_der)?;
-
-    // Collect the leading fields verbatim (everything up to, but not
-    // including, the [3] extensions wrapper): version[0]?, serial, sigalg,
-    // issuer, validity, subject, spki, then optional issuer/subject unique IDs.
-    let mut prefix: Vec<u8> = Vec::new();
-    if seq.peek_tag() == Some(tag::context(0)) {
-        prefix.extend_from_slice(seq.read_element()?); // version
-    }
-    prefix.extend_from_slice(seq.read_element()?); // serialNumber
-    prefix.extend_from_slice(seq.read_element()?); // signature algid
-    prefix.extend_from_slice(seq.read_element()?); // issuer
-    prefix.extend_from_slice(seq.read_element()?); // validity
-    prefix.extend_from_slice(seq.read_element()?); // subject
-    prefix.extend_from_slice(seq.read_element()?); // SPKI
-    while seq
-        .peek_tag()
-        .is_some_and(|t| [tag::context_primitive(1), tag::context_primitive(2)].contains(&t))
-    {
-        prefix.extend_from_slice(seq.read_element()?); // unique IDs
-    }
-
-    // The [3] EXPLICIT extensions wrapper.
-    let exts_wrapper = match seq.peek_tag() {
-        Some(t) if t == tag::context(3) => seq.read_tlv(tag::context(3))?,
-        // No extensions to filter - return the TBS unchanged.
-        _ => {
-            seq.finish()?;
-            return Ok(tbs_der.to_vec());
-        }
-    };
-    seq.finish()?;
-
-    let mut exts = Reader::only_sequence(exts_wrapper)?;
-
-    let mut kept: Vec<u8> = Vec::new();
-    while !exts.is_empty() {
-        let ext_tlv = exts.read_element()?;
-        // Peek the extension's OID without consuming the whole TLV body.
-        let mut es = Reader::only_sequence(ext_tlv)?;
-        let id = es.read_oid()?;
-        let remove = remove_oids.contains(&id);
-        if !remove {
-            kept.extend_from_slice(ext_tlv);
-        }
-    }
-
-    let mut rebuilt = prefix;
+    let (fields, extensions) = cert.split_at_extensions()?;
+    let kept: Vec<u8> = extensions
+        .iter()
+        .filter(|extension| ![oid::CT_POISON, oid::SCT_LIST].contains(&extension.id))
+        .flat_map(|extension| extension.der)
+        .copied()
+        .collect();
+    let mut rebuilt = fields.to_vec();
+    // A list of extensions is not empty (RFC 5280 §4.1.2.9), so without any there is no
+    // field. A precertificate always has the poison, and need not have another.
     if !kept.is_empty() {
         rebuilt.extend_from_slice(&encode_context(3, &encode_sequence(&kept)));
     }
@@ -908,6 +861,7 @@ mod tests {
     /// signed what has it.
     #[test]
     fn only_the_extensions_of_the_protocol_are_taken_out() {
+        use straumr_crypto::der::Oid;
         let below = Oid::from_body(&[oid::SCT_LIST.body(), &[0x84], &[0x80; 17], &[1]].concat())
             .unwrap()
             .into();
@@ -935,6 +889,42 @@ mod tests {
         kept.insert(0, extension::ct_poison());
         let rebuilt = reconstruct_precert_tbs(&issue(&kept)).unwrap();
         assert_eq!(rebuilt, without.tbs_der().unwrap());
+
+        // Without another extension there is no list at all, and none to begin with is no
+        // reason to refuse.
+        let bare = issue(&[]);
+        let (list, poison) = (extension::sct_list(&[0, 0]), extension::ct_poison());
+        for only in [&[][..], &[list], &[poison]] {
+            let rebuilt = reconstruct_precert_tbs(&issue(only)).unwrap();
+            assert_eq!(rebuilt, bare.tbs_der().unwrap(), "{only:?}");
+        }
+    }
+
+    /// Nobody vouches for bytes that another reader would refuse to go by.
+    #[test]
+    fn a_certificate_that_is_refused_elsewhere_is_not_rebuilt() {
+        let twice = [extension::ct_poison(), extension::ct_poison()];
+        let good = Certificate::self_signed_with_extensions(
+            &CertSigner::Rsa(&rsa_test_key_a()),
+            &DistinguishedName::common_name("x"),
+            &validity(),
+            1,
+            &twice[..1],
+        )
+        .unwrap();
+        assert!(reconstruct_precert_tbs(&good).is_ok());
+        let mut fields = Reader::only_sequence(good.tbs_der().unwrap()).unwrap();
+        let mut tbs = Vec::new();
+        while fields.peek_tag() != Some(0xa3) {
+            tbs.extend_from_slice(fields.read_element().unwrap());
+        }
+        tbs.extend(extension::encode_extensions_field(&twice));
+        let mut outer = Reader::only_sequence(good.to_der()).unwrap();
+        outer.read_element().unwrap();
+        let tbs = straumr_crypto::der::encode_sequence(&tbs);
+        let der = [&tbs[..], outer.remaining()].concat();
+        let bad = Certificate::from_der(straumr_crypto::der::encode_sequence(&der)).unwrap();
+        assert_eq!(reconstruct_precert_tbs(&bad), Err(Error::Malformed));
     }
 
     #[test]

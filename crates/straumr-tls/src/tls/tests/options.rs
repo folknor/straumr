@@ -1812,7 +1812,7 @@ fn an_unreadable_stapled_crl_is_refused() {
         &|refusal| matches!(refusal, StoreError::Crl(CrlError::Invalid(_))),
         &|refusal| *refusal == malformed,
         &|refusal| *refusal == malformed,
-        &|refusal| matches!(refusal, StoreError::CrlAlgorithm(_)),
+        &|refusal| *refusal == StoreError::Crl(CrlError::AlgorithmMismatch),
         &|refusal| extension(refusal, 28),
         &|refusal| extension(refusal, 99),
     ];

@@ -32,8 +32,8 @@ pub enum PrivateKeyError {
     Rsa(crate::rsa::Error),
     /// The elliptic curve key is not well formed.
     Ec(crate::ec::Error),
-    /// A key of a kind, or an envelope with an algorithm, that is not supported or that
-    /// the limits exclude.
+    /// A key of a kind or on a curve, or an envelope with an algorithm, that is not
+    /// supported or that the limits exclude.
     UnsupportedAlgorithm,
     /// The structure is valid DER and breaks another rule.
     Malformed,
@@ -87,9 +87,12 @@ impl core::error::Error for PrivateKeyError {
 ///
 /// A `Debug` is provided but deliberately redacts the secret key material.
 #[derive(Clone)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "each key is held inline; the enum is built by the parsers and moved rarely, so boxing the largest buys nothing"
+#[cfg_attr(
+    target_pointer_width = "64",
+    expect(
+        clippy::large_enum_variant,
+        reason = "each key is held inline; the enum is built by the parsers and moved rarely, so boxing the largest buys nothing"
+    )
 )]
 pub enum AnyPrivateKey {
     /// An RSA private key (runtime-sized).
@@ -202,7 +205,10 @@ impl AnyPrivateKey {
             )?))
         } else if alg == algorithm_oid::EC_PUBLIC_KEY {
             Ok(AnyPrivateKey::Ecdsa(
-                BoxedEcdsaPrivateKey::from_pkcs8_info(&info).map_err(PrivateKeyError::Ec)?,
+                BoxedEcdsaPrivateKey::from_pkcs8_info(&info).map_err(|error| match error {
+                    crate::ec::Error::UnsupportedCurve => PrivateKeyError::UnsupportedAlgorithm,
+                    cause => PrivateKeyError::Ec(cause),
+                })?,
             ))
         } else if crate::mldsa::ParameterSet::from_oid(alg).is_some() {
             // The generic parser accepts attributes and explicit public fields.

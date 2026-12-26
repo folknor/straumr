@@ -9,13 +9,13 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use super::{GeneralNameForm, Name, oid};
+use super::{CaStatus, Error, GeneralNameForm, Name, ParseLimit, oid};
 use straumr_crypto::der::{
-    Oid, OidBuf, encode_boolean, encode_context, encode_integer, encode_octet_string, encode_oid,
-    encode_sequence, encode_tlv, tag,
+    Oid, OidBuf, Reader, encode_boolean, encode_context, encode_integer, encode_octet_string,
+    encode_oid, encode_sequence, encode_tlv, tag,
 };
 use straumr_crypto::hash::{Digest, Sha1};
-use straumr_crypto::keys::AnyPublicKey;
+use straumr_crypto::keys::{AnyPublicKey, SubjectPublicKeyInfo};
 
 /// One X.509 v3 extension: oid + critical bit + DER-encoded inner value.
 ///
@@ -410,11 +410,11 @@ pub fn subject_alt_name(names: &[GeneralName]) -> Extension {
 /// # Errors
 ///
 /// The error of reading those bits back out of the key's own encoding.
-pub fn subject_key_identifier(key: &AnyPublicKey) -> Result<Extension, super::Error> {
+pub fn subject_key_identifier(key: &AnyPublicKey) -> Result<Extension, Error> {
     let spki = key.to_spki_der();
-    Ok(identifier_from_bits(straumr_crypto::keys::spki_key_bits(
-        &spki,
-    )?))
+    Ok(identifier_from_bits(
+        SubjectPublicKeyInfo::from_der(&spki)?.key,
+    ))
 }
 
 fn identifier_from_bits(bits: &[u8]) -> Extension {
@@ -604,6 +604,197 @@ pub fn ct_poison() -> Extension {
     }
 }
 
+/// The most entries read in one list of extensions, wherever it stands: a certificate, a
+/// request, a CRL or one of its entries, an OCSP response or one of its rows.
+///
+/// Each identifier is compared with all before it, so a list costs the square of its
+/// length, and most are read before any signature is checked. A 128 KiB list of small
+/// distinct extensions would cost tens of millions of comparisons. Real certificates have
+/// well under twenty (the CA/Browser Forum profile lists about a dozen) and the others
+/// fewer, so this leaves room for extensions of the issuer's own.
+pub(crate) const MAX_EXTENSIONS: usize = super::limits::VERIFY_LIMITS.extensions;
+
+/// One extension where it stands in an encoding.
+#[derive(Clone, Copy)]
+pub(crate) struct ExtensionRef<'a> {
+    /// All of it, for whoever puts it into another structure as it is.
+    pub der: &'a [u8],
+    pub id: Oid<'a>,
+    pub critical: bool,
+    /// The contents of `extnValue`, which nobody has looked into.
+    pub value: &'a [u8],
+}
+
+impl<'a> ExtensionRef<'a> {
+    fn read(list: &mut Reader<'a>) -> Result<Self, Error> {
+        let before = list.remaining();
+        let mut fields = list.read_sequence()?;
+        let der = &before[..before.len() - list.remaining().len()];
+        let id = fields.read_oid()?;
+        let critical = read_default_false_boolean(&mut fields)?;
+        let value = fields.read_octet_string()?;
+        fields.finish()?;
+        Ok(Self {
+            der,
+            id,
+            critical,
+            value,
+        })
+    }
+}
+
+impl From<ExtensionRef<'_>> for Extension {
+    fn from(extension: ExtensionRef<'_>) -> Self {
+        Self {
+            oid: extension.id.into(),
+            critical: extension.critical,
+            value: extension.value.to_vec(),
+        }
+    }
+}
+
+/// A list of extensions whose structure is in order: at least one, none of them twice, at
+/// most [`MAX_EXTENSIONS`], each framed as DER and with nothing left over. A default one
+/// stands for a list that is absent.
+///
+/// Nobody else reads a list of extensions. What an identifier or a value means, and
+/// whether a critical one is known, is for the caller.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Extensions<'a>(&'a [u8]);
+
+impl<'a> Extensions<'a> {
+    /// Reads the `Extensions` that come next in `reader`.
+    pub(crate) fn read(reader: &mut Reader<'a>) -> Result<Self, Error> {
+        let mut rest = reader.read_sequence()?;
+        let list = rest.remaining();
+        // `SEQUENCE SIZE (1..MAX)` (RFC 5280 §4.1): whoever has none leaves the field out.
+        if rest.is_empty() {
+            return Err(Error::Malformed);
+        }
+        let first = ExtensionRef::read(&mut rest)?;
+        if !rest.is_empty() {
+            Self::check_others(first.id, rest)?;
+        }
+        Ok(Self(list))
+    }
+
+    /// RFC 5280 §4.2: "A certificate MUST NOT include more than one instance of a
+    /// particular extension." Of two readers one can go by the first and the other by the
+    /// last, and so read a different policy from the same signed bytes.
+    ///
+    /// A function of its own, because an entry of a CRL nearly always has one extension and
+    /// there are many entries.
+    fn check_others(first: Oid<'a>, mut rest: Reader<'a>) -> Result<(), Error> {
+        let mut seen = [first; MAX_EXTENSIONS];
+        let mut count = 1;
+        while !rest.is_empty() {
+            let id = ExtensionRef::read(&mut rest)?.id;
+            // A duplicate is a defect and the limit is ours, so the defect is reported.
+            if seen[..count].contains(&id) {
+                return Err(Error::Malformed);
+            }
+            *seen
+                .get_mut(count)
+                .ok_or(Error::LimitExceeded(ParseLimit::Extensions))? = id;
+            count += 1;
+        }
+        Ok(())
+    }
+
+    /// Reads `[number] EXPLICIT Extensions OPTIONAL`, which is the last field of every
+    /// structure that has one: `rest` is what comes after the other fields.
+    ///
+    /// Any other element is refused. To take it for the end of the structure would hide
+    /// every extension that comes after it, critical ones included.
+    pub(crate) fn read_last_field(mut rest: Reader<'a>, number: u8) -> Result<Self, Error> {
+        let Some(found) = rest.peek_tag() else {
+            return Ok(Self::default());
+        };
+        if found != tag::context(number) {
+            return Err(Error::Malformed);
+        }
+        let mut wrapper = Reader::new(rest.read_tlv(found)?);
+        rest.finish()?;
+        let extensions = Self::read(&mut wrapper)?;
+        wrapper.finish()?;
+        Ok(extensions)
+    }
+
+    /// Whether the field is absent: one that is there has an entry.
+    pub(crate) fn is_empty(self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// All of them in their order.
+    pub(crate) fn iter(self) -> impl Iterator<Item = ExtensionRef<'a>> {
+        let mut rest = Reader::new(self.0);
+        core::iter::from_fn(move || (!rest.is_empty()).then(|| read_again(&mut rest)))
+    }
+
+    /// The one with this identifier.
+    pub(crate) fn get(self, id: Oid<'_>) -> Option<ExtensionRef<'a>> {
+        self.iter().find(|extension| extension.id == id)
+    }
+}
+
+fn read_again<'a>(list: &mut Reader<'a>) -> ExtensionRef<'a> {
+    ExtensionRef::read(list).expect("every extension is read when the list is made")
+}
+
+/// Reads a `BOOLEAN DEFAULT FALSE` field at the reader's current position: an
+/// `Extension`'s `critical` and `BasicConstraints`' `cA`.
+///
+/// Absent yields `false`, `TRUE` yields `true`. An explicit `FALSE` is
+/// [`Error::Malformed`]: DER (X.690 §11.5) forbids encoding a value equal
+/// to its DEFAULT, and a decoder that tolerates it accepts an encoding a
+/// strict peer rejects - the kind of disagreement that lets two parsers
+/// read different policy from the same bytes. The embedded root bundle
+/// and the fixtures all omit the default, so there is nothing to grandfather.
+fn read_default_false_boolean(r: &mut Reader<'_>) -> Result<bool, Error> {
+    if r.peek_tag() != Some(tag::BOOLEAN) {
+        return Ok(false);
+    }
+    if r.read_boolean()? {
+        Ok(true)
+    } else {
+        Err(Error::Malformed)
+    }
+}
+
+/// Reads the value of `basicConstraints` (RFC 5280 §4.2.1.9).
+pub(super) fn parse_ca_status(value: &[u8]) -> Result<CaStatus, Error> {
+    let mut seq = Reader::only_sequence(value)?;
+    // `cA BOOLEAN DEFAULT FALSE`: an explicit FALSE is not DER.
+    let is_ca = read_default_false_boolean(&mut seq)?;
+    let path_len = if !seq.is_empty() {
+        Some(certificate_count(seq.read_tlv(tag::INTEGER)?)?)
+    } else {
+        None
+    };
+    // RFC 5280 §4.2.1.9: pathLenConstraint is only meaningful
+    // when cA=TRUE (and keyCertSign is asserted). A cA=FALSE
+    // cert carrying one is malformed - reject it rather than
+    // let two parsers disagree on what it means.
+    if !is_ca && path_len.is_some() {
+        return Err(Error::Malformed);
+    }
+    // No trailing bytes inside the BasicConstraints SEQUENCE,
+    // and nothing after it inside the extnValue.
+    seq.finish()?;
+
+    Ok(if is_ca {
+        CaStatus::Ca { path_len }
+    } else {
+        CaStatus::EndEntity
+    })
+}
+
+/// RFC 5280 pathLenConstraint and SkipCerts count certificates without an
+/// upper bound. No supported path can exhaust a count larger than [`u32::MAX`].
+pub(super) fn certificate_count(body: &[u8]) -> Result<u32, Error> {
+    Ok(straumr_crypto::der::unsigned_u32(body)?.unwrap_or(u32::MAX))
+}
+
 /// Encodes a slice of [`Extension`]s as the `[3] EXPLICIT Extensions` field
 /// of a `TBSCertificate`.
 pub(crate) fn encode_extensions_field(exts: &[Extension]) -> Vec<u8> {
@@ -623,7 +814,13 @@ pub(crate) fn encode_extensions(exts: &[Extension]) -> Vec<u8> {
 mod tests {
     use super::*;
     use alloc::vec;
-    use straumr_crypto::der::Reader;
+
+    #[test]
+    fn certificate_counts_saturate_only_after_der_validation() {
+        assert_eq!(certificate_count(&[1, 0, 0, 0, 0]), Ok(u32::MAX));
+        assert!(certificate_count(&[0, 1, 0, 0, 0, 0]).is_err());
+        assert!(certificate_count(&[0xff, 0, 0, 0, 0]).is_err());
+    }
 
     #[test]
     fn absent_empty_and_asserted_key_usage() {

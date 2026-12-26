@@ -343,7 +343,7 @@ fn rsa_public_key(args: &mut Args, report: &mut Report, markers: &Markers) -> Ou
 fn crl_entries(der: &[u8], path: &Path) -> Result<usize, Failure> {
     let refused = |e: straumr_tls::x509::CrlError| format!("{}: {e:?}", path.display());
     let crl = CertificateRevocationList::from_der(der.to_vec()).map_err(refused)?;
-    Ok(crl.entries().map_err(refused)?.len())
+    Ok(crl.entries().len())
 }
 
 /// One verification before the window, so a fixture that does not give the

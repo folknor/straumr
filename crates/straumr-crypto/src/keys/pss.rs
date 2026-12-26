@@ -4,7 +4,10 @@
 use super::AnyPublicKey;
 use super::PublicKeyError;
 use crate::algorithm_oid;
-use crate::der::{Reader, encode_context, encode_integer, encode_oid, encode_sequence, tag};
+use crate::der::{
+    AlgorithmIdentifier, Error, Oid, Reader, algorithm_identifier, algorithm_identifier_with,
+    encode_context, encode_integer, encode_sequence, tag,
+};
 use crate::hash::HashId;
 use alloc::vec::Vec;
 
@@ -41,10 +44,9 @@ impl PssParams {
         }
     }
 
-    /// Reads one strict `RSASSA-PSS-params` SEQUENCE from the
-    /// `AlgorithmIdentifier.parameters` that `algid` is at. The caller checks for
-    /// trailing junk, and says before what it means if there are no parameters: an
-    /// unrestricted key, or a signature that nobody can verify.
+    /// Reads the strict `RSASSA-PSS-params` that the parameters of `algorithm` are. The
+    /// caller says before what it means if there are none: an unrestricted key, or a
+    /// signature that nobody can verify.
     ///
     /// DER `DEFAULT` handling is load-bearing: an *absent* field encodes the
     /// SHA-1 / MGF1-SHA-1 / saltLength 20 default, so an empty SEQUENCE names
@@ -52,50 +54,24 @@ impl PssParams {
     /// and a written saltLength of 20 is not DER. A `trailerField` other
     /// than 1 is malformed. Its default may be written: RFC 4055 §3.1 has
     /// every verifier accept both.
-    pub fn decode(algid: &mut Reader<'_>) -> Result<Self, PublicKeyError> {
-        let mut params = algid.read_sequence()?;
-        // hashAlgorithm [0] EXPLICIT, DEFAULT sha1 - SHA-1 is unsupported,
-        // so the field must be present.
-        if params.peek_tag() != Some(tag::context(0)) {
-            return Err(PublicKeyError::UnsupportedAlgorithm);
-        }
-        let hash = decode_hash_algid(params.read_tlv(tag::context(0))?)?;
-        // maskGenAlgorithm [1] EXPLICIT, DEFAULT mgf1SHA1 - same reasoning.
-        if params.peek_tag() != Some(tag::context(1)) {
-            return Err(PublicKeyError::UnsupportedAlgorithm);
-        }
-        let body = params.read_tlv(tag::context(1))?;
-        let mut mgf = Reader::only_sequence(body)?;
-        if mgf.read_oid()? != algorithm_oid::ID_MGF1 {
-            return Err(PublicKeyError::UnsupportedAlgorithm);
-        }
-        let mgf1_hash = decode_hash_algid(mgf.read_element()?)?;
-        mgf.finish()?;
-        // saltLength [2] EXPLICIT, DEFAULT 20.
-        let salt_len = if params.peek_tag() == Some(tag::context(2)) {
-            let body = params.read_tlv(tag::context(2))?;
-            let mut r = Reader::new(body);
-            let bytes = r.read_integer_bytes()?;
-            r.finish()?;
+    pub fn from_algorithm(algorithm: &AlgorithmIdentifier<'_>) -> Result<Self, PublicKeyError> {
+        let written = Written::read(algorithm)?;
+        let hash = supported_hash(&written.hash)?;
+        let mgf1_hash = written
+            .mgf1_hash
+            .ok_or(PublicKeyError::UnsupportedAlgorithm)?;
+        let mgf1_hash = supported_hash(&mgf1_hash)?;
+        let salt_len = match written.salt_len {
+            None => 20,
             // No modulus has room for a salt whose length needs more bits.
-            match crate::der::unsigned_u32(bytes)? {
+            Some(body) => match crate::der::unsigned_u32(body)? {
                 None | Some(20) => return Err(PublicKeyError::Malformed),
                 Some(len) => len,
-            }
-        } else {
-            20
+            },
         };
-        // trailerField [3] EXPLICIT, DEFAULT 1 - the only legal value.
-        if params.peek_tag() == Some(tag::context(3)) {
-            let body = params.read_tlv(tag::context(3))?;
-            let mut r = Reader::new(body);
-            let trailer = r.read_integer_bytes()?;
-            r.finish()?;
-            if trailer != [1] {
-                return Err(PublicKeyError::Malformed);
-            }
+        if !matches!(written.trailer_field, None | Some([1])) {
+            return Err(PublicKeyError::Malformed);
         }
-        params.finish()?;
         Ok(PssParams {
             hash,
             mgf1_hash,
@@ -104,17 +80,32 @@ impl PssParams {
         })
     }
 
+    /// The digests that the parameters of `algorithm` name, supported or not: the one over
+    /// the message, and the one in the mask. There is none in a mask that is not MGF1. What is
+    /// left out stands for SHA-1, but there have to be parameters.
+    ///
+    /// This does not judge the salt length or the trailer field.
+    pub fn named_digests<'a>(
+        algorithm: &AlgorithmIdentifier<'a>,
+    ) -> Result<(Oid<'a>, Option<Oid<'a>>), Error> {
+        let written = Written::read(algorithm)?;
+        Ok((
+            written.hash.oid(),
+            written.mgf1_hash.map(|mgf1_hash| mgf1_hash.oid()),
+        ))
+    }
+
     /// Encodes the DER `RSASSA-PSS-params` SEQUENCE (fields equal to their
     /// `DEFAULT` omitted, as DER requires; the digest `AlgorithmIdentifier`s
     /// carry absent parameters per RFC 4055 §2.1). A `trailer_field` other than 1 is
-    /// written as it is, and [`decode`](Self::decode) refuses it.
+    /// written as it is, and [`from_algorithm`](Self::from_algorithm) refuses it.
     pub fn encode(&self) -> Vec<u8> {
         let mut body = Vec::new();
         // hashAlgorithm: a `HashId` is never the SHA-1 default.
-        let hash = encode_sequence(&encode_oid(self.hash.oid()));
+        let hash = algorithm_identifier(self.hash.oid(), false);
         body.extend_from_slice(&encode_context(0, &hash));
-        let mgf1_hash = encode_sequence(&encode_oid(self.mgf1_hash.oid()));
-        let mgf = encode_sequence(&[encode_oid(algorithm_oid::ID_MGF1), mgf1_hash].concat());
+        let mgf1_hash = algorithm_identifier(self.mgf1_hash.oid(), false);
+        let mgf = algorithm_identifier_with(algorithm_oid::ID_MGF1, &mgf1_hash);
         body.extend_from_slice(&encode_context(1, &mgf));
         if self.salt_len != 20 {
             let salt = encode_integer(&self.salt_len.to_be_bytes());
@@ -179,17 +170,59 @@ impl PssRestriction {
     }
 }
 
-/// Decodes one digest `AlgorithmIdentifier` (`SEQUENCE { OID, NULL
-/// OPTIONAL }`, both encodings accepted per RFC 4055 §2.1) into a
-/// [`HashId`], refusing any other digest as unsupported.
-fn decode_hash_algid(der: &[u8]) -> Result<HashId, PublicKeyError> {
-    let mut h = Reader::only_sequence(der)?;
-    let oid = h.read_oid()?;
-    if !h.is_empty() {
-        h.read_null()?;
+/// `RSASSA-PSS-params` as they are written, with SHA-1 where they leave a digest out. Only the
+/// structure has been checked: every field is what its type has it be, in order, and nothing
+/// follows.
+struct Written<'a> {
+    hash: AlgorithmIdentifier<'a>,
+    /// `None` if the mask is not MGF1, whose parameters are the only ones known here.
+    mgf1_hash: Option<AlgorithmIdentifier<'a>>,
+    /// The body of an INTEGER, which nobody has looked at yet.
+    salt_len: Option<&'a [u8]>,
+    trailer_field: Option<&'a [u8]>,
+}
+
+impl<'a> Written<'a> {
+    fn read(algorithm: &AlgorithmIdentifier<'a>) -> Result<Self, Error> {
+        let mut params = algorithm.parameters().read_sequence()?;
+        let mut field = |number| {
+            let number = tag::context(number);
+            (params.peek_tag() == Some(number))
+                .then(|| params.read_tlv(number))
+                .transpose()
+        };
+        let [hash, mask, salt_len, trailer_field] = [field(0)?, field(1)?, field(2)?, field(3)?];
+        params.finish()?;
+
+        let sha1 = AlgorithmIdentifier::new(algorithm_oid::ID_SHA1);
+        let hash = hash.map_or(Ok(sha1), AlgorithmIdentifier::from_der)?;
+        let mgf1_hash = match mask.map(AlgorithmIdentifier::from_der).transpose()? {
+            None => Some(sha1),
+            Some(mask) if mask.oid() == algorithm_oid::ID_MGF1 => {
+                let mut parameters = mask.parameters();
+                Some(AlgorithmIdentifier::read(&mut parameters)?)
+            }
+            Some(_) => None,
+        };
+        let integer = |body| {
+            let mut field = Reader::new(body);
+            let integer = field.read_integer_bytes()?;
+            field.finish()?;
+            Ok(integer)
+        };
+        Ok(Self {
+            hash,
+            mgf1_hash,
+            salt_len: salt_len.map(integer).transpose()?,
+            trailer_field: trailer_field.map(integer).transpose()?,
+        })
     }
-    h.finish()?;
-    HashId::from_oid(oid).ok_or(PublicKeyError::UnsupportedAlgorithm)
+}
+
+/// The digest that `algorithm` names, with `NULL` or without parameters (RFC 4055 §2.1).
+fn supported_hash(algorithm: &AlgorithmIdentifier<'_>) -> Result<HashId, PublicKeyError> {
+    algorithm.null_or_nothing()?;
+    HashId::from_oid(algorithm.oid()).ok_or(PublicKeyError::UnsupportedAlgorithm)
 }
 
 #[cfg(test)]
@@ -201,15 +234,16 @@ mod tests {
     /// is not written.
     #[test]
     fn a_salt_length_is_read_in_its_only_encoding() {
-        let hash = encode_sequence(&encode_oid(algorithm_oid::ID_SHA256));
-        let mgf = encode_sequence(&[encode_oid(algorithm_oid::ID_MGF1), hash.clone()].concat());
+        let hash = algorithm_identifier(algorithm_oid::ID_SHA256, false);
+        let mgf = algorithm_identifier_with(algorithm_oid::ID_MGF1, &hash);
         let read = |salt: Option<&[u8]>| {
             let salt = salt.map_or_else(Vec::new, |body| {
                 encode_context(2, &encode_tlv(tag::INTEGER, body))
             });
             let params = [encode_context(0, &hash), encode_context(1, &mgf), salt].concat();
             let der = encode_sequence(&params);
-            let read = PssParams::decode(&mut Reader::new(&der))?;
+            let algorithm = algorithm_identifier_with(algorithm_oid::ID_RSASSA_PSS, &der);
+            let read = PssParams::from_algorithm(&AlgorithmIdentifier::from_der(&algorithm)?)?;
             assert_eq!(read.encode(), der);
             Ok::<_, PublicKeyError>(read.salt_len)
         };

@@ -219,7 +219,7 @@ fn mixed_issuance_and_revocation() {
             let crl = builder.sign(issuer).unwrap();
             crl.verify_signature_with(&issuer.public_key()).unwrap();
             let mut lists = CrlStore::new();
-            lists.add(crl).unwrap();
+            lists.add(crl);
             let error = verifier
                 .with_crls(lists)
                 .verify_server_path(&chain, &now)

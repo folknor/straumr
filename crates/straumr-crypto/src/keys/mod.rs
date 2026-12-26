@@ -13,18 +13,28 @@ pub use private::{AnyPrivateKey, Pkcs8ReadOptions, PrivateKeyError};
 pub use pss::{PssParams, PssRestriction};
 pub use public::{AnyPublicKey, PublicKeyError};
 
-use crate::der::{Error, Reader};
+use crate::der::{AlgorithmIdentifier, Error, Reader};
 
-/// The raw `subjectPublicKey` BIT STRING content of a DER
-/// `SubjectPublicKeyInfo` TLV - the bytes an OCSP `issuerKeyHash` is computed
-/// over (RFC 6960 §4.1.1: excluding the tag, length and unused-bits octets).
-/// SKI method 1 hashes the same bytes, including for a newly generated key.
-///
-/// The algorithm is not looked at, so this reads a key of any kind.
-pub fn spki_key_bits(spki_der: &[u8]) -> Result<&[u8], Error> {
-    let mut spki = Reader::only_sequence(spki_der)?;
-    spki.read_sequence()?; // AlgorithmIdentifier
-    let bits = spki.read_bit_string()?;
-    spki.finish()?;
-    Ok(bits)
+/// A borrowed `SubjectPublicKeyInfo` of a key of any kind. Only its framing has been checked:
+/// [`AnyPublicKey::from_spki_der`] reads the key.
+#[derive(Clone, Copy, Debug)]
+pub struct SubjectPublicKeyInfo<'a> {
+    /// What kind of key it is.
+    pub algorithm: AlgorithmIdentifier<'a>,
+    /// The content of the `subjectPublicKey` BIT STRING without its count of unused bits,
+    /// which is zero. The `issuerKeyHash` of OCSP (RFC 6960 §4.1.1) and a key identifier by
+    /// method 1 (RFC 5280 §4.2.1.2) hash these bytes.
+    pub key: &'a [u8],
+}
+
+impl<'a> SubjectPublicKeyInfo<'a> {
+    /// Reads one that is all there is in `der`. Nothing may follow the outer SEQUENCE: a
+    /// trailing byte after a well-formed one is not DER (Wycheproof `InvalidAsn`).
+    pub fn from_der(der: &'a [u8]) -> Result<Self, Error> {
+        let mut spki = Reader::only_sequence(der)?;
+        let algorithm = AlgorithmIdentifier::read(&mut spki)?;
+        let key = spki.read_bit_string()?;
+        spki.finish()?;
+        Ok(Self { algorithm, key })
+    }
 }

@@ -18,10 +18,8 @@ pub(crate) struct VerifyLimits {
     pub policy_entries: usize,
     /// Includes the root and all rows, including mapped siblings.
     pub policy_nodes: usize,
-    /// Bound quadratic duplicate detection in certificates and CSRs.
-    pub certificate_extensions: usize,
-    /// Per CRL and per revoked entry.
-    pub crl_extensions: usize,
+    /// Bounds quadratic duplicate detection in every list of extensions.
+    pub extensions: usize,
 }
 
 pub(crate) const VERIFY_LIMITS: VerifyLimits = VerifyLimits {
@@ -37,6 +35,5 @@ pub(crate) const VERIFY_LIMITS: VerifyLimits = VerifyLimits {
     policy_entries: 256,
     // Same policy tree ceiling as OpenSSL after CVE-2023-0464.
     policy_nodes: 1000,
-    certificate_extensions: 64,
-    crl_extensions: 32,
+    extensions: 64,
 };

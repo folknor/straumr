@@ -81,16 +81,16 @@ impl CrlStore {
 
     /// Adds a CRL from its DER encoding. The CRL's signature is **not**
     /// verified at this point - verification happens during chain
-    /// validation, where the issuer key is known. Only the wire-format
-    /// well-formedness is checked here (single SEQUENCE, readable entries
-    /// listing each serial once, no extension this crate would have to act
-    /// on and cannot, parsable issuer, internal algid consistency). [`StoreError`] identifies the failed check.
+    /// validation, where the issuer key is known. Here it has to be one that
+    /// [`CertificateRevocationList::from_der`] reads, and [`StoreError::Crl`] says why it
+    /// is not.
     ///
     /// A list without a `nextUpdate` is taken for what it revokes. By itself
     /// it makes every other certificate of its issuer fail, so add a dated
     /// one as well. [`CertificateRevocationList::next_update`] tells which it is.
     pub fn add_der(&mut self, der: Vec<u8>) -> Result<(), StoreError> {
-        self.add(CertificateRevocationList::from_der(der).map_err(StoreError::Crl)?)
+        self.add(CertificateRevocationList::from_der(der).map_err(StoreError::Crl)?);
+        Ok(())
     }
 
     /// The store of the one CRL a server stapled. This is what admits a
@@ -102,14 +102,11 @@ impl CrlStore {
         Ok(store)
     }
 
-    /// Adds a CRL already parsed; the checks of [`add_der`](Self::add_der)
-    /// that the type does not guarantee run here.
-    pub fn add(&mut self, crl: CertificateRevocationList) -> Result<(), StoreError> {
-        crl.check_signature_algid_consistent()
-            .map_err(StoreError::CrlAlgorithm)?;
-        let issuer = name_key(crl.issuer().map_err(StoreError::CrlIssuer)?.to_der());
+    /// Adds a CRL already parsed, which has been through all the checks of
+    /// [`add_der`](Self::add_der).
+    pub fn add(&mut self, crl: CertificateRevocationList) {
+        let issuer = name_key(crl.issuer().to_der());
         self.push(StoredCrl { crl, issuer });
-        Ok(())
     }
 
     /// Keeps the lists selected by the application and rebuilds the issuer index.
@@ -145,7 +142,8 @@ impl CrlStore {
 
     /// Adds a CRL from its PEM encoding (RFC 7468 `X509 CRL` label).
     pub fn add_pem(&mut self, pem: &str) -> Result<(), StoreError> {
-        self.add(CertificateRevocationList::from_pem(pem).map_err(StoreError::Crl)?)
+        self.add(CertificateRevocationList::from_pem(pem).map_err(StoreError::Crl)?);
+        Ok(())
     }
 
     /// Whether every CRL has a `nextUpdate`, without which it vouches for
@@ -242,7 +240,7 @@ mod tests {
         let mut store = CrlStore::new();
         assert!(store.is_empty());
         store.add_der(crl.to_der().to_vec()).unwrap();
-        store.add(crl.clone()).unwrap();
+        store.add(crl.clone());
         assert_eq!(store.len(), 1);
         let mut merged = store.merged_with(&store);
         assert_eq!(merged.len(), 1);
@@ -292,7 +290,7 @@ mod tests {
         .sign(&CertSigner::Rsa(&key))
         .unwrap();
         let mut store = CrlStore::new();
-        store.add(crl).unwrap();
+        store.add(crl);
         for (string, cn, known) in [
             (tag::UTF8_STRING, "crl-store-test", true),
             (tag::PRINTABLE_STRING, "crl-store-test", true),

@@ -64,6 +64,14 @@ fn derive_public_key(curve: CurveId, d: &BoxedUint) -> BoxedEcPublicKey {
     BoxedEcPublicKey { curve, x, y }
 }
 
+/// The `AlgorithmIdentifier` of a key on `curve`, public or private.
+fn key_algorithm(curve: CurveId) -> Vec<u8> {
+    crate::der::algorithm_identifier_with(
+        algorithm_oid::EC_PUBLIC_KEY,
+        &curve.to_ec_parameters_der(),
+    )
+}
+
 impl BoxedEcPublicKey {
     /// Parses a SEC1 point on `curve`, accepting both the uncompressed form
     /// (`0x04 || X || Y`, `1 + 2·field_len` bytes) and the **compressed** form
@@ -104,15 +112,8 @@ impl BoxedEcPublicKey {
     }
 
     fn spki_with_point(&self, point: &[u8]) -> Vec<u8> {
-        use crate::der::{encode_bit_string, encode_oid, encode_sequence};
-        let algid = encode_sequence(
-            &[
-                encode_oid(algorithm_oid::EC_PUBLIC_KEY),
-                encode_oid(self.curve().named_curve_oid()),
-            ]
-            .concat(),
-        );
-        encode_sequence(&[algid, encode_bit_string(point)].concat())
+        use crate::der::{encode_bit_string, encode_sequence};
+        encode_sequence(&[key_algorithm(self.curve), encode_bit_string(point)].concat())
     }
 
     /// The named curve this key belongs to.
@@ -465,14 +466,8 @@ impl BoxedEcdsaPrivateKey {
     /// `id-ecPublicKey` + the curve parameters, wrapping the SEC1
     /// `ECPrivateKey` ([`Self::to_sec1_der`]) in the `privateKey` OCTET STRING.
     pub fn to_pkcs8_der(&self) -> Vec<u8> {
-        use crate::der::{encode_integer, encode_octet_string, encode_oid, encode_sequence};
-        let algid = encode_sequence(
-            &[
-                encode_oid(algorithm_oid::EC_PUBLIC_KEY),
-                self.curve.to_ec_parameters_der(),
-            ]
-            .concat(),
-        );
+        use crate::der::{encode_integer, encode_octet_string, encode_sequence};
+        let algid = key_algorithm(self.curve);
         // The SEC1 encoding and its OCTET STRING wrapping hold `d`: wipe
         // both on drop, and size `body` up front so no growth leaves a copy.
         let sec1 = Zeroizing::new(self.to_sec1_der());
@@ -505,7 +500,8 @@ impl BoxedEcdsaPrivateKey {
     /// must name the same curve as the PKCS#8 algorithm parameter, and a
     /// `[1]` publicKey must be the public key of the private scalar. The
     /// outer public key, if present, must also match the scalar. Trailing
-    /// data after either structure is rejected.
+    /// data after either structure is rejected. A key of another algorithm is
+    /// [`Error::NotAnEcKey`].
     pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, Error> {
         let info = crate::der::pkcs8::PrivateKeyInfo::parse(der).map_err(|_| Error::Malformed)?;
         Self::from_pkcs8_info(&info)
@@ -515,7 +511,7 @@ impl BoxedEcdsaPrivateKey {
         info: &crate::der::pkcs8::PrivateKeyInfo<'_>,
     ) -> Result<Self, Error> {
         if info.alg_oid != algorithm_oid::EC_PUBLIC_KEY {
-            return Err(Error::Malformed);
+            return Err(Error::NotAnEcKey);
         }
         let curve = CurveId::from_ec_parameters_der(info.alg_params.ok_or(Error::Malformed)?)?;
         let key = Self::parse_sec1(info.private_key, Some(curve))?;
@@ -874,14 +870,11 @@ mod tests {
     #[test]
     fn ec_private_key_of_any_width_is_read_in_both_containers() {
         use crate::der::{
-            encode_bit_string, encode_context, encode_integer, encode_octet_string, encode_oid,
-            encode_sequence,
+            encode_bit_string, encode_context, encode_integer, encode_octet_string, encode_sequence,
         };
         for &curve in CurveId::ALL {
             let params = curve.to_ec_parameters_der();
-            let alg = encode_sequence(
-                &[encode_oid(algorithm_oid::EC_PUBLIC_KEY), params.clone()].concat(),
-            );
+            let alg = key_algorithm(curve);
             let width = curve.order_len();
             let public = |scalar: u8| {
                 BoxedEcdsaPrivateKey::from_bytes(curve, &[scalar])
@@ -968,13 +961,7 @@ mod tests {
             encode_sequence(&body)
         };
         let pkcs8 = |inner: Vec<u8>| {
-            let algid = encode_sequence(
-                &[
-                    encode_oid(algorithm_oid::EC_PUBLIC_KEY),
-                    encode_oid(CurveId::P256.named_curve_oid()),
-                ]
-                .concat(),
-            );
+            let algid = key_algorithm(CurveId::P256);
             encode_sequence(&[encode_integer(&[0]), algid, encode_octet_string(&inner)].concat())
         };
 

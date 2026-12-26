@@ -2,7 +2,7 @@
 //! caller's buffer until the algorithm-specific decoder imports the key.
 pub mod pbes2;
 
-use super::{Error, Oid, Reader, tag};
+use super::{AlgorithmIdentifier, Error, Oid, Reader, tag};
 
 pub(crate) struct PrivateKeyInfo<'a> {
     pub(crate) alg_oid: Oid<'a>,
@@ -20,10 +20,7 @@ impl<'a> PrivateKeyInfo<'a> {
             [1] => true,
             _ => return Err(Error::Malformed),
         };
-        let mut alg = seq.read_sequence()?;
-        let alg_oid = alg.read_oid()?;
-        let alg_params = (!alg.is_empty()).then(|| alg.read_element()).transpose()?;
-        alg.finish()?;
+        let algorithm = AlgorithmIdentifier::read(&mut seq)?;
         let private_key = seq.read_octet_string()?;
         if seq.peek_tag() == Some(tag::context(0)) {
             // [0] IMPLICIT SET OF Attribute. Values have open types, but
@@ -52,8 +49,8 @@ impl<'a> PrivateKeyInfo<'a> {
         };
         seq.finish()?;
         Ok(Self {
-            alg_oid,
-            alg_params,
+            alg_oid: algorithm.oid(),
+            alg_params: algorithm.raw_parameters(),
             private_key,
             public_key,
             v2,
@@ -81,10 +78,10 @@ impl<'a> PrivateKeyInfo<'a> {
 /// no growth leaves an unwiped copy behind; only the returned encoding
 /// outlives the call.
 pub(crate) fn encode_curve_private_key(oid: Oid<'_>, secret: &[u8]) -> alloc::vec::Vec<u8> {
-    use crate::der::{encode_integer, encode_octet_string, encode_oid, encode_sequence};
+    use crate::der::{algorithm_identifier, encode_integer, encode_octet_string, encode_sequence};
     use crate::zeroize::Zeroizing;
     let version = encode_integer(&[0]);
-    let algid = encode_sequence(&encode_oid(oid));
+    let algid = algorithm_identifier(oid, false);
     // privateKey is an OCTET STRING wrapping the CurvePrivateKey OCTET STRING.
     let curve_key = Zeroizing::new(encode_octet_string(secret));
     let privkey = Zeroizing::new(encode_octet_string(&curve_key));
@@ -101,8 +98,7 @@ pub(crate) fn encode_curve_private_key(oid: Oid<'_>, secret: &[u8]) -> alloc::ve
 mod tests {
     use super::*;
     use crate::der::{
-        encode_context, encode_integer, encode_octet_string, encode_oid, encode_sequence,
-        encode_tlv,
+        encode_context, encode_integer, encode_octet_string, encode_sequence, encode_tlv,
     };
 
     #[test]
@@ -110,7 +106,7 @@ mod tests {
         let parse = |attrs: &[u8]| {
             let body = [
                 encode_integer(&[0]),
-                encode_sequence(&encode_oid(crate::oid!(1, 3, 101, 112))),
+                crate::der::algorithm_identifier(crate::oid!(1, 3, 101, 112), false),
                 encode_octet_string(&[0; 32]),
                 encode_context(0, attrs),
             ]

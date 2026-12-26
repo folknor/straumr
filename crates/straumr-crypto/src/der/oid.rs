@@ -1,6 +1,6 @@
 //! OBJECT IDENTIFIER, held as its DER contents.
 
-use super::{Error, encode_null, encode_oid, encode_sequence};
+use super::Error;
 use alloc::borrow::Cow;
 use alloc::vec::Vec;
 
@@ -297,19 +297,9 @@ macro_rules! oid {
     }};
 }
 
-/// Encodes an `AlgorithmIdentifier`: `SEQUENCE { algorithm OID, parameters }`.
-/// `parameters` is `NULL` if `null_params` is set, as for RSA, and absent if not. For
-/// others put the sequence together.
-pub fn algorithm_identifier(algorithm: Oid<'_>, null_params: bool) -> Vec<u8> {
-    let mut body = encode_oid(algorithm);
-    if null_params {
-        body.extend_from_slice(&encode_null());
-    }
-    encode_sequence(&body)
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::encode_oid;
     use super::*;
     use alloc::string::ToString;
 

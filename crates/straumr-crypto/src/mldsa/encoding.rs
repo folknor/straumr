@@ -1,6 +1,7 @@
 //! FIPS 204 bit strings and the RFC 9881 containers.
 use super::*;
-use crate::der::{self, Oid, Reader, tag};
+use crate::der::{self, AlgorithmIdentifier, Oid, Reader, tag};
+use crate::keys::SubjectPublicKeyInfo;
 
 impl Poly {
     // Every encoded polynomial has 256 fields and no partial final byte.
@@ -55,14 +56,12 @@ impl ParameterSet {
     }
 
     pub(super) fn algorithm(self) -> Vec<u8> {
-        der::encode_sequence(&der::encode_oid(self.oid()))
+        der::algorithm_identifier(self.oid(), false)
     }
 
-    fn read(seq: &mut Reader<'_>) -> Result<Self, der::Error> {
-        let mut alg = seq.read_sequence()?;
-        let oid = alg.read_oid()?;
-        alg.finish()?;
-        Self::from_oid(oid).ok_or(der::Error::Malformed)
+    fn from_algorithm(algorithm: &AlgorithmIdentifier<'_>) -> Result<Self, der::Error> {
+        algorithm.no_parameters()?;
+        Self::from_oid(algorithm.oid()).ok_or(der::Error::Malformed)
     }
 }
 
@@ -79,11 +78,12 @@ impl PublicKey {
     }
     /// Decodes a complete RFC 9881 SubjectPublicKeyInfo.
     pub fn from_spki_der(bytes: &[u8]) -> Result<Self, der::Error> {
-        let mut seq = Reader::only_sequence(bytes)?;
-        let set = ParameterSet::read(&mut seq)?;
-        let key = seq.read_bit_string()?;
-        seq.finish()?;
-        Self::from_bytes(set, key).map_err(|_| der::Error::Malformed)
+        Self::from_spki(&SubjectPublicKeyInfo::from_der(bytes)?)
+    }
+
+    pub(crate) fn from_spki(spki: &SubjectPublicKeyInfo<'_>) -> Result<Self, der::Error> {
+        let set = ParameterSet::from_algorithm(&spki.algorithm)?;
+        Self::from_bytes(set, spki.key).map_err(|_| der::Error::Malformed)
     }
 }
 
@@ -111,7 +111,7 @@ impl PrivateKey {
         use der::Error::Malformed;
         let mut seq = Reader::only_sequence(bytes)?;
         let version = seq.read_unsigned_integer_bytes()?;
-        let set = ParameterSet::read(&mut seq)?;
+        let set = ParameterSet::from_algorithm(&AlgorithmIdentifier::read(&mut seq)?)?;
         let mut inner = Reader::new(seq.read_octet_string()?);
         let public = match version {
             [0] => None,

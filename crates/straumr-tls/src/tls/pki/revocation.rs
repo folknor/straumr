@@ -22,7 +22,7 @@ use crate::x509::{
     KeyPurpose, KeyUsage, VerifiedStaple,
     cert::{CaRole, CertFields, ParsedCert},
     limits::VERIFY_LIMITS,
-    ocsp::{Embedded, OcspCheckError},
+    ocsp::{Basic, Embedded, OcspCheckError},
 };
 use straumr_crypto::keys::AnyPublicKey;
 
@@ -149,11 +149,19 @@ impl OcspResponse {
             left = left.checked_sub(1).ok_or(OcspCheckError::SignatureLimit)?;
             Ok(())
         };
+        let response = self.basic()?;
         let mut signer = Err(OcspCheckError::ResponderId);
-        for candidate in self.signers(&[issuer_name_der, issuer_name], issuer_spki_der)? {
+        for candidate in response.signers(&[issuer_name_der, issuer_name], issuer_spki_der)? {
             signer = issuer_usage(&issuer_key, usage, candidate.is_some())
                 .and_then(|()| {
-                    self.authenticate(candidate, issuer_name_der, &issuer_key, opts, &mut charge)
+                    authenticate(
+                        &response,
+                        candidate,
+                        issuer_name_der,
+                        &issuer_key,
+                        opts,
+                        &mut charge,
+                    )
                 })
                 .map(|cert| match cert {
                     None => OcspSigner::Issuer,
@@ -164,55 +172,9 @@ impl OcspResponse {
             }
         }
         let signer = signer?;
-        let status =
-            self.checked_status(&leaf.serial_number()?, issuer_name, issuer_spki_der, opts)?;
+        let serial = leaf.serial_number()?;
+        let status = response.checked_status(&serial, issuer_name, issuer_spki_der, opts)?;
         Ok(VerifiedStaple { status, signer })
-    }
-
-    /// Whether `signer`, one of [`signers`](Self::signers), signed the response: the
-    /// issuer itself (`None`), or a responder it certified for that, whose
-    /// certificate is returned. Both the `BasicOCSPResponse` signature and the
-    /// responder certificate's are gated by the policy. `charge` is asked
-    /// before each signature check, and what it says ends the matter.
-    ///
-    /// What the relying party thinks of the responder beyond that, its
-    /// distrust and its revocation, is still to be asked.
-    fn authenticate<'r, E: From<OcspCheckError>>(
-        &self,
-        signer: Option<Embedded<'r>>,
-        issuer_name_der: &[u8],
-        issuer_key: &AnyPublicKey,
-        opts: &OcspCheckOptions<'_>,
-        mut charge: impl FnMut() -> Result<(), E>,
-    ) -> Result<Option<CertFields<'r>>, E> {
-        let policy = opts.policy;
-        let Some(embedded) = signer else {
-            charge()?;
-            self.verify_signature_with_policy(issuer_key, policy)?;
-            return Ok(None);
-        };
-        let ParsedCert {
-            fields: responder,
-            key: responder_key,
-        } = Certificate::decode_checked(embedded.der).map_err(OcspCheckError::from)?;
-        if responder.usage.forbidden_for(&responder_key).is_some() {
-            return Err(OcspCheckError::ResponderKeyUsage.into());
-        }
-        check_responder(&responder, issuer_name_der, opts.now)?;
-        // The responder cert chains back to the issuer (single hop - RFC 6960
-        // §4.2.2.2 requires the delegation come from the same CA that issued
-        // the certificate the response covers). Gate the responder cert's own
-        // signatureAlgorithm through `policy` before verifying it.
-        charge()?;
-        super::verify::verify_cert_against_issuer(&responder, issuer_key, policy).map_err(
-            |err| match err {
-                SignatureFault::Refused(_) => OcspCheckError::SignaturePolicy,
-                SignatureFault::Invalid => OcspCheckError::ResponderSignature,
-            },
-        )?;
-        charge()?;
-        self.verify_signature_with_policy(&responder_key, policy)?;
-        Ok(Some(responder))
     }
 
     /// Like [`check_for_cert`](Self::check_for_cert), but additionally
@@ -246,6 +208,52 @@ impl OcspResponse {
             &OcspCheckOptions::new(&policy, now).with_nonce(expected_nonce),
         )
     }
+}
+
+/// Whether `signer`, one of [`Basic::signers`], signed the response: the
+/// issuer itself (`None`), or a responder it certified for that, whose
+/// certificate is returned. Both the `BasicOCSPResponse` signature and the
+/// responder certificate's are gated by the policy. `charge` is asked
+/// before each signature check, and what it says ends the matter.
+///
+/// What the relying party thinks of the responder beyond that, its
+/// distrust and its revocation, is still to be asked.
+fn authenticate<'r, E: From<OcspCheckError>>(
+    response: &Basic<'_>,
+    signer: Option<Embedded<'r>>,
+    issuer_name_der: &[u8],
+    issuer_key: &AnyPublicKey,
+    opts: &OcspCheckOptions<'_>,
+    mut charge: impl FnMut() -> Result<(), E>,
+) -> Result<Option<CertFields<'r>>, E> {
+    let policy = opts.policy;
+    let Some(embedded) = signer else {
+        charge()?;
+        response.verify_with_policy(issuer_key, policy)?;
+        return Ok(None);
+    };
+    let ParsedCert {
+        fields: responder,
+        key: responder_key,
+    } = Certificate::decode_checked(embedded.der).map_err(OcspCheckError::from)?;
+    if responder.usage.forbidden_for(&responder_key).is_some() {
+        return Err(OcspCheckError::ResponderKeyUsage.into());
+    }
+    check_responder(&responder, issuer_name_der, opts.now)?;
+    // The responder cert chains back to the issuer (single hop - RFC 6960
+    // §4.2.2.2 requires the delegation come from the same CA that issued
+    // the certificate the response covers). Gate the responder cert's own
+    // signatureAlgorithm through `policy` before verifying it.
+    charge()?;
+    super::verify::verify_cert_against_issuer(&responder, issuer_key, policy).map_err(|err| {
+        match err {
+            SignatureFault::Refused(_) => OcspCheckError::SignaturePolicy,
+            SignatureFault::Invalid => OcspCheckError::ResponderSignature,
+        }
+    })?;
+    charge()?;
+    response.verify_with_policy(&responder_key, policy)?;
+    Ok(Some(responder))
 }
 
 // An ML-DSA signature authorizing a responder is a certificate signature.
@@ -382,15 +390,15 @@ pub(super) fn check_staple(
         .instant()
         .ok_or_else(|| check(OcspCheckError::InvalidTime))?;
     let opts = OcspCheckOptions::new(rules.policy, now);
+    let response = response.basic()?;
     let judge = |signer: Option<Embedded<'_>>, work: &mut super::search::SignatureWork| {
         // The memo is by key. Two certificates for that key may authorize
         // different uses, so check this on every path outside the memo.
         issuer_usage(issuer.key.key(), issuer.usage, signer.is_some()).map_err(check)?;
         let candidate = signer.map(|cert| cert.index);
         work.authenticate_staple(staple.entry, candidate, issuer.key.digest(), |charge| {
-            response
-                .authenticate(signer, issuer.name, issuer.key.key(), &opts, charge)
-                .map(|_| ())
+            let issuer_key = issuer.key.key();
+            authenticate(&response, signer, issuer.name, issuer_key, &opts, charge).map(|_| ())
         })?;
         let Some(embedded) = signer else {
             return Ok(());
@@ -1077,7 +1085,7 @@ mod ocsp_tests {
             ] {
                 let mut crls = CrlStore::new();
                 for number in 0..count {
-                    crls.add(clean(u64::try_from(number).unwrap())).unwrap();
+                    crls.add(clean(u64::try_from(number).unwrap()));
                 }
                 let chain = [der(&p.leaf)];
                 let verdict =
@@ -1114,7 +1122,7 @@ mod ocsp_tests {
         ] {
             let mut crls = CrlStore::new();
             for number in 0..count {
-                crls.add(clean(u64::try_from(number).unwrap())).unwrap();
+                crls.add(clean(u64::try_from(number).unwrap()));
             }
             let policy = SignaturePolicy::modern();
             let chain = [der(&p.leaf)];
@@ -1368,7 +1376,7 @@ mod tests {
                 CrlBuilder::new(&issuer_name, now.clone(), Time::utc(2099, 1, 1, 0, 0, 0)).unwrap();
             list.revoke(&[serial], now.clone(), None);
             let mut crls = CrlStore::new();
-            crls.add(list.sign(signer).unwrap()).unwrap();
+            crls.add(list.sign(signer).unwrap());
             let verdict = Verifier::new(
                 &store,
                 &crls,
@@ -1438,7 +1446,7 @@ mod tests {
         ] {
             let mut crls = CrlStore::new();
             for list in lists {
-                crls.add(list).unwrap();
+                crls.add(list);
             }
             let verdict = Verifier::new(
                 &store,
@@ -2010,7 +2018,7 @@ mod tests {
                     CrlBuilder::new(&name, since.clone(), Time::utc(2099, 1, 1, 0, 0, 0)).unwrap();
                 list.revoke(&[if revoked { 7 } else { 8 }], since.clone(), None);
                 let mut crls = CrlStore::new();
-                crls.add(list.sign(&signer).unwrap()).unwrap();
+                crls.add(list.sign(&signer).unwrap());
                 for (policy, counts) in [
                     (public(), by_public),
                     (without(), by_the_ban),

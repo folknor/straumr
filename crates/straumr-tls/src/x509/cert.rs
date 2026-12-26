@@ -17,20 +17,6 @@ pub(crate) use parse::{
     CaConstraints, CertFields, ParsedCert, Policies, PolicyLimits, SubjectAltNames, dns_san_name,
 };
 
-/// Upper bound on the number of entries accepted in a certificate's
-/// `extensions` field.
-///
-/// Duplicate-extension detection in [`Certificate::walk_extensions`] is a
-/// linear scan over the OIDs seen so far, so one walk is quadratic in the
-/// entry count. Checked decoding walks the extensions once. Even then,
-/// a 128 KiB TLS `Certificate` message could carry one certificate with
-/// ~10 000 minimal, distinct extensions, which would cost on the order of
-/// 50 million slice comparisons per handshake. Real certificates carry well under
-/// twenty extensions (the CA/Browser Forum profile lists about a dozen), so
-/// 64 leaves room for issuer-specific extensions. CSRs use the same
-/// limit for the extensions they request. CRLs carry a smaller set.
-pub(super) const MAX_CERT_EXTENSIONS: usize = super::limits::VERIFY_LIMITS.certificate_extensions;
-
 /// A parsed/owned X.509 certificate, stored as its DER encoding.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Certificate {
@@ -106,6 +92,15 @@ impl CaRole {
 }
 
 impl CaStatus {
+    /// What a certificate of this version says by having no basicConstraints.
+    fn unstated(version: u8) -> Self {
+        if version < 3 {
+            Self::LegacyUnstated
+        } else {
+            Self::EndEntity
+        }
+    }
+
     pub(crate) fn permits(self, usage: KeyUsage, role: CaRole) -> bool {
         use super::KeyUsageBit::KeyCertSign;
 

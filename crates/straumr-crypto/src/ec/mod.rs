@@ -36,8 +36,13 @@ pub enum Error {
     InvalidInput,
     /// A signature failed verification.
     Verification,
-    /// An encoded point or signature was malformed.
+    /// An encoded point, key or signature was malformed.
     Malformed,
+    /// The parameters of a key are of a curve that this crate does not have, or do not say
+    /// which one it is.
+    UnsupportedCurve,
+    /// The PKCS#8 structure holds a key of another algorithm.
+    NotAnEcKey,
     /// An encrypted PKCS#8 key was not decrypted, for the reason given.
     Decryption(crate::der::pkcs8::pbes2::Error),
 }
@@ -48,6 +53,8 @@ impl core::fmt::Display for Error {
             Error::InvalidInput => f.write_str("invalid elliptic-curve input"),
             Error::Verification => f.write_str("ECDSA signature verification failed"),
             Error::Malformed => f.write_str("malformed elliptic-curve encoding"),
+            Error::UnsupportedCurve => f.write_str("elliptic curve not supported"),
+            Error::NotAnEcKey => f.write_str("the private key is not an elliptic-curve key"),
             Error::Decryption(_) => f.write_str("the encrypted EC key was not decrypted"),
         }
     }
@@ -57,7 +64,11 @@ impl core::error::Error for Error {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Decryption(cause) => Some(cause),
-            Self::InvalidInput | Self::Verification | Self::Malformed => None,
+            Self::InvalidInput
+            | Self::Verification
+            | Self::Malformed
+            | Self::UnsupportedCurve
+            | Self::NotAnEcKey => None,
         }
     }
 }

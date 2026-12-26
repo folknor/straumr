@@ -1,0 +1,166 @@
+//! `AlgorithmIdentifier`, read in one place whatever it stands in, and written in one.
+
+use super::{Error, Oid, Reader, encode_null, encode_oid, encode_sequence};
+use alloc::vec::Vec;
+
+/// A borrowed `AlgorithmIdentifier`: `SEQUENCE { algorithm OID, parameters ANY OPTIONAL }`.
+///
+/// Its framing has been checked: an identifier, then at most one element, then nothing. What
+/// the parameters have to be depends on the algorithm and on where it stands, so whoever
+/// knows both says so, with [`no_parameters`](Self::no_parameters), [`null`](Self::null),
+/// [`null_or_nothing`](Self::null_or_nothing) or [`parameters`](Self::parameters).
+///
+/// DER has one encoding of each, so two are equal exactly if their encodings are. Absent
+/// parameters and `NULL` are not the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AlgorithmIdentifier<'a> {
+    oid: Oid<'a>,
+    /// One element with its tag and length.
+    parameters: Option<&'a [u8]>,
+}
+
+impl<'a> AlgorithmIdentifier<'a> {
+    /// The identifier without parameters.
+    pub const fn new(oid: Oid<'a>) -> Self {
+        Self {
+            oid,
+            parameters: None,
+        }
+    }
+
+    /// Reads the one that comes next.
+    pub fn read(reader: &mut Reader<'a>) -> Result<Self, Error> {
+        let mut fields = reader.read_sequence()?;
+        let oid = fields.read_oid()?;
+        // Nobody knows their type yet, so any tag will do.
+        let parameters = (!fields.is_empty())
+            .then(|| fields.read_unknown())
+            .transpose()?;
+        fields.finish()?;
+        Ok(Self { oid, parameters })
+    }
+
+    /// Reads one that is all there is in `der`.
+    pub fn from_der(der: &'a [u8]) -> Result<Self, Error> {
+        let mut reader = Reader::new(der);
+        let algorithm = Self::read(&mut reader)?;
+        reader.finish()?;
+        Ok(algorithm)
+    }
+
+    /// Which algorithm it is.
+    pub const fn oid(&self) -> Oid<'a> {
+        self.oid
+    }
+
+    /// The element that its parameters are, with tag and length.
+    pub const fn raw_parameters(&self) -> Option<&'a [u8]> {
+        self.parameters
+    }
+
+    /// A reader over its parameters, which is empty if there are none. One element is all
+    /// that can be in it.
+    pub fn parameters(&self) -> Reader<'a> {
+        Reader::new(self.parameters.unwrap_or_default())
+    }
+
+    /// Fails with [`Error::TrailingData`] if there are parameters, `NULL` included.
+    pub fn no_parameters(&self) -> Result<(), Error> {
+        self.parameters().finish()
+    }
+
+    /// Fails unless the parameters are `NULL`.
+    pub fn null(&self) -> Result<(), Error> {
+        self.parameters().read_null()
+    }
+
+    /// Fails unless the parameters are `NULL` or absent.
+    pub fn null_or_nothing(&self) -> Result<(), Error> {
+        match self.parameters {
+            Some(_) => self.null(),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Encodes an `AlgorithmIdentifier` with `NULL` for its parameters if `null_params` is set, as
+/// for RSA, and without any if not. For others there is [`algorithm_identifier_with`].
+pub fn algorithm_identifier(algorithm: Oid<'_>, null_params: bool) -> Vec<u8> {
+    let null = if null_params {
+        encode_null()
+    } else {
+        Vec::new()
+    };
+    algorithm_identifier_with(algorithm, &null)
+}
+
+/// Encodes an `AlgorithmIdentifier` with `parameters`, which are an encoded element.
+pub fn algorithm_identifier_with(algorithm: Oid<'_>, parameters: &[u8]) -> Vec<u8> {
+    let mut body = encode_oid(algorithm);
+    body.extend_from_slice(parameters);
+    encode_sequence(&body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::algorithm_oid::{RSA_ENCRYPTION, SHA256_WITH_RSA};
+
+    /// The three rules for parameters, over all that can stand there.
+    #[test]
+    fn parameters_are_one_element_or_none() {
+        for (parameters, none, null, either) in [
+            (&[][..], true, false, true),
+            (&[5, 0], false, true, true),
+            (&[5, 1, 0], false, false, false),
+            (&[0x30, 0], false, false, false),
+            (&[4, 1, 7], false, false, false),
+            // A tag number of 31 and more takes further octets.
+            (&[0x9f, 0x1f, 0], false, false, false),
+            (&[0xbf, 0x81, 0x00, 2, 5, 0], false, false, false),
+        ] {
+            let der = algorithm_identifier_with(RSA_ENCRYPTION, parameters);
+            let read = AlgorithmIdentifier::from_der(&der).unwrap();
+            assert_eq!(read.oid(), RSA_ENCRYPTION);
+            assert_eq!(read.raw_parameters().unwrap_or_default(), parameters);
+            assert_eq!(read.no_parameters().is_ok(), none, "{parameters:02x?}");
+            assert_eq!(read.null().is_ok(), null, "{parameters:02x?}");
+            assert_eq!(read.null_or_nothing().is_ok(), either, "{parameters:02x?}");
+        }
+        for parameters in [
+            &[5, 0, 5, 0][..],
+            &[5],
+            &[4, 2, 7],
+            &[0, 0],
+            &[0x9f, 0x1e, 0],
+        ] {
+            let der = algorithm_identifier_with(RSA_ENCRYPTION, parameters);
+            assert!(
+                AlgorithmIdentifier::from_der(&der).is_err(),
+                "{parameters:02x?}"
+            );
+        }
+        for der in [
+            &[][..],
+            &[0x30, 0],
+            &[5, 0],
+            &[0x31, 4, 6, 2, 0x2a, 3],
+            &[0x30, 4, 6, 2, 0x80, 3],
+            &[0x30, 4, 6, 2, 0x2a, 3, 0],
+        ] {
+            assert!(AlgorithmIdentifier::from_der(der).is_err(), "{der:02x?}");
+        }
+    }
+
+    #[test]
+    fn absent_and_null_parameters_are_not_the_same() {
+        let [plain, null, again] =
+            [false, true, true].map(|null| algorithm_identifier(SHA256_WITH_RSA, null));
+        let read = |der| AlgorithmIdentifier::from_der(der).unwrap();
+        assert_eq!(read(&plain), AlgorithmIdentifier::new(SHA256_WITH_RSA));
+        assert_eq!(read(&null), read(&again));
+        assert_ne!(read(&plain), read(&null));
+        let other = algorithm_identifier(RSA_ENCRYPTION, true);
+        assert_ne!(read(&null), read(&other));
+    }
+}

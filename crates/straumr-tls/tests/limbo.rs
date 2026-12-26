@@ -77,7 +77,7 @@ const REFUSED: &[(&str, &str, &str)] = &[
     (
         "webpki::explicit-curve",
         "root 0",
-        "Certificate(Der(UnexpectedTag { expected: 6, found: 48 }))",
+        "Certificate(UnsupportedAlgorithm)",
     ),
     (
         "webpki::forbidden-p192-root",

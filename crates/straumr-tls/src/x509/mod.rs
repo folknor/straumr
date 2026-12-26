@@ -44,6 +44,7 @@ pub mod oid;
 pub mod sct;
 mod serial;
 mod sigalg;
+mod signed;
 mod signer;
 mod time;
 
@@ -111,8 +112,8 @@ pub enum Error {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ParseLimit {
-    /// Extensions: 64 in a certificate or a request, 32 in a CRL and in each of
-    /// its entries.
+    /// Extensions in one list, 64: of a certificate or a request, of a CRL or one of its
+    /// entries, of an OCSP response or one of its rows.
     Extensions,
     /// Entries of `certificatePolicies`, 256.
     CertificatePolicies,
@@ -188,31 +189,11 @@ impl core::error::Error for Error {
     }
 }
 
-/// Reads a `BOOLEAN DEFAULT FALSE` field at the reader's current position
-/// - an `Extension`'s `critical`, `BasicConstraints`' `cA` and the like.
-///
-/// Absent yields `false`, `TRUE` yields `true`. An explicit `FALSE` is
-/// [`Error::Malformed`]: DER (X.690 §11.5) forbids encoding a value equal
-/// to its DEFAULT, and a decoder that tolerates it accepts an encoding a
-/// strict peer rejects - the kind of disagreement that lets two parsers
-/// read different policy from the same bytes. The embedded root bundle
-/// and the fixtures all omit the default, so there is nothing to grandfather.
-pub(crate) fn read_default_false_boolean(
-    r: &mut straumr_crypto::der::Reader<'_>,
-) -> Result<bool, Error> {
-    if r.peek_tag() != Some(straumr_crypto::der::tag::BOOLEAN) {
-        return Ok(false);
-    }
-    if r.read_boolean()? {
-        Ok(true)
-    } else {
-        Err(Error::Malformed)
-    }
-}
-
 mod identity;
 #[cfg(test)]
 mod mldsa_tests;
+#[cfg(test)]
+mod structure_tests;
 
 /// The extension a certificate or a CRL was refused for. In a certificate it
 /// is always a critical one; [`CrlError`] says which others a CRL is refused

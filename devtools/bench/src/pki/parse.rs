@@ -86,7 +86,7 @@ fn read(der: &[u8]) -> Result<usize, Failure> {
 /// Counts the entries.
 fn crl(der: &[u8]) -> Result<usize, Failure> {
     let list = CertificateRevocationList::from_der(der.to_vec()).map_err(failed)?;
-    Ok(black_box(list.entries().map_err(failed)?).len())
+    Ok(black_box(list.entries()).len())
 }
 
 /// Counts the single responses.

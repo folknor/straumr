@@ -460,10 +460,6 @@ pub enum StoreError {
     ForbiddenKeyUsage(KeyUsageBit),
     /// The CRL cannot be read or used.
     Crl(crate::x509::CrlError),
-    /// The CRL's signature algorithm is unreadable or stated in two ways.
-    CrlAlgorithm(crate::x509::Error),
-    /// The CRL's issuer is unreadable.
-    CrlIssuer(crate::x509::Error),
 }
 
 impl core::fmt::Display for StoreError {
@@ -475,8 +471,6 @@ impl core::fmt::Display for StoreError {
             }
             Self::ForbiddenKeyUsage(_) => "the trust anchor asserts a forbidden key usage",
             Self::Crl(_) => "the CRL cannot be used",
-            Self::CrlAlgorithm(_) => "the signature algorithm of the CRL is invalid",
-            Self::CrlIssuer(_) => "the issuer of the CRL cannot be read",
         })
     }
 }
@@ -484,7 +478,7 @@ impl core::fmt::Display for StoreError {
 impl core::error::Error for StoreError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
-            Self::Certificate(e) | Self::CrlAlgorithm(e) | Self::CrlIssuer(e) => Some(e),
+            Self::Certificate(e) => Some(e),
             Self::Crl(e) => Some(e),
             Self::UnsupportedCritical(_) | Self::ForbiddenKeyUsage(_) => None,
         }

@@ -10,13 +10,14 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::cert::{check_extensions, names_from_strings, parse_general_names};
-use super::extension::{self, Extension, GeneralName};
+use super::extension::{self, Extension, Extensions, GeneralName};
+use super::signed::{Envelope, Signed};
 use super::{CertSigner, Error, Name, ToName, oid};
 use straumr_crypto::der::{
     Oid, Reader, encode_bit_string, encode_context, encode_integer, encode_oid, encode_sequence,
     encode_tlv, pem_decode, pem_encode, tag,
 };
-use straumr_crypto::keys::AnyPublicKey;
+use straumr_crypto::keys::{AnyPublicKey, SubjectPublicKeyInfo};
 
 const PEM_LABEL: &str = "CERTIFICATE REQUEST";
 
@@ -34,14 +35,72 @@ impl core::fmt::Debug for CertificationRequest {
     }
 }
 
-/// The three top-level fields of a `CertificationRequest`.
-struct CsrParts<'a> {
-    /// Raw `CertificationRequestInfo` element (TLV), used for signing.
-    cri: &'a [u8],
-    /// DER of the complete `signatureAlgorithm` AlgorithmIdentifier.
-    sig_algid: &'a [u8],
-    /// Signature bits.
-    signature: &'a [u8],
+/// All of a request, read in one pass. Every accessor goes through here, so nobody gets a
+/// name or a key out of a request that another of them refuses.
+struct Frame<'a> {
+    /// The `CertificationRequestInfo`, its algorithm and the signature. There is no RFC 5280
+    /// §4.1.1.2-style second algorithm inside, unlike in certificates and CRLs.
+    signed: Signed<'a>,
+    /// The `Name` element, which can be read.
+    subject: &'a [u8],
+    /// The `SubjectPublicKeyInfo` element, framed as one.
+    spki: &'a [u8],
+    /// What is asked for in the `extensionRequest`.
+    extensions: Extensions<'a>,
+}
+
+impl<'a> Frame<'a> {
+    fn read(der: &'a [u8]) -> Result<Self, Error> {
+        let signed = Envelope::from_der(der)?.signed()?;
+        let mut info = Reader::only_sequence(signed.tbs())?;
+        // RFC 2986 §4.1 defines `version INTEGER { v1(0) } (v1,...)` and no
+        // later revision has added a value.
+        if info.read_integer_bytes()? != [0] {
+            return Err(Error::Malformed);
+        }
+        let subject = info.read_element()?;
+        Name::skip(&mut Reader::new(subject))?;
+        let spki = info.read_element()?;
+        SubjectPublicKeyInfo::from_der(spki)?;
+        // RFC 2986 §4.1 requires the final [0] IMPLICIT SET OF even
+        // when there are no attributes. Both SET levels use DER ordering.
+        let attributes = info.read_tagged_set_of(tag::context(0))?;
+        info.finish()?;
+        Ok(Self {
+            signed,
+            subject,
+            spki,
+            extensions: requested_extensions(attributes)?,
+        })
+    }
+}
+
+/// The extensions in the `extensionRequest` among these attributes (RFC 2985 §5.4.2).
+///
+/// It is held to the same strictness as a certificate's extensions, and there is only one
+/// of it with one value: a CA that honours the first `subjectAltName` and a reviewer who
+/// reads the last would otherwise certify different names from the same CSR.
+fn requested_extensions(mut attributes: Reader<'_>) -> Result<Extensions<'_>, Error> {
+    let mut requested = Extensions::default();
+    while !attributes.is_empty() {
+        let mut attribute = attributes.read_sequence()?;
+        let id = attribute.read_oid()?;
+        let mut values = attribute.read_set_of()?;
+        attribute.finish()?;
+        if values.is_empty() {
+            return Err(Error::Malformed);
+        }
+        if id != oid::EXTENSION_REQUEST {
+            continue;
+        }
+        let extensions = Extensions::read(&mut values)?;
+        values.finish()?;
+        if !requested.is_empty() {
+            return Err(Error::Malformed);
+        }
+        requested = extensions;
+    }
+    Ok(requested)
 }
 
 /// Encodes the `[0] attributes` field of a `CertificationRequestInfo`: empty, or
@@ -85,7 +144,8 @@ impl CertificationRequest {
     /// Not signed is what a CA would have to refuse, by the rules of
     /// [`Certificate::issue_with_extensions`](super::Certificate::issue_with_extensions):
     /// a subject with a character that its attribute cannot hold or with nothing
-    /// but white space, an extension that is there twice, and a `subjectAltName`
+    /// but white space, an extension that is there twice, more than 64 extensions
+    /// ([`Error::LimitExceeded`]), and a `subjectAltName`
     /// with an entry that names nobody or that a reader has to refuse. The subject
     /// can be empty. The other extensions are the caller's own affair.
     pub fn create_with_extensions(
@@ -122,7 +182,9 @@ impl CertificationRequest {
     /// [`super::Certificate::from_der`] and
     /// [`super::CertificateRevocationList::from_der`]). Two implementations
     /// parsing the same blob then agree on what was signed. Nothing else is
-    /// checked: before [`verify_self_signed`](Self::verify_self_signed) nobody
+    /// checked here. Everything that gives something out of the request reads all of its
+    /// structure first and fails for a fault anywhere in it. Before
+    /// [`verify_self_signed`](Self::verify_self_signed) nobody
     /// has shown to hold the key, and what the accessors return is a claim.
     pub fn from_der(der: Vec<u8>) -> Result<Self, Error> {
         Reader::only_sequence(&der)?;
@@ -146,108 +208,19 @@ impl CertificationRequest {
         pem_encode(PEM_LABEL, &self.der)
     }
 
-    /// Splits the request into its three top-level fields.
-    fn parts(&self) -> Result<CsrParts<'_>, Error> {
-        let mut csr = Reader::only_sequence(&self.der)?;
-        let cri = csr.read_element()?;
-        let sig_algid = csr.read_element()?;
-        let signature = csr.read_bit_string()?;
-        // Strict DER (X.690 §11): no trailing bytes inside the outer
-        // SEQUENCE.
-        csr.finish()?;
-        Ok(CsrParts {
-            cri,
-            sig_algid,
-            signature,
-        })
-    }
-
-    /// A sub-reader over the `CertificationRequestInfo`, positioned at `subject`.
-    ///
-    /// RFC 2986 §4.1 defines `version INTEGER { v1(0) } (v1,...)` and no
-    /// later revision has added a value, so anything but the single octet
-    /// `0` is rejected as [`Error::Malformed`] - the same stance the
-    /// certificate and CRL parsers take on their version fields.
-    fn cri_after_version(&self) -> Result<Reader<'_>, Error> {
-        let cri = self.parts()?.cri;
-        let mut seq = Reader::only_sequence(cri)?;
-        if seq.read_integer_bytes()? != [0x00] {
-            return Err(Error::Malformed);
-        }
-        Ok(seq)
+    fn frame(&self) -> Result<Frame<'_>, Error> {
+        Frame::read(&self.der)
     }
 
     /// The requested subject. Issuance copies all of it, so whoever authorizes
     /// the request goes through every one of [`Name::attributes`].
     pub fn subject(&self) -> Result<Name, Error> {
-        Name::decode(&mut self.cri_after_version()?)
+        Name::from_der(self.frame()?.subject)
     }
 
     /// The requested public key.
     pub fn public_key(&self) -> Result<AnyPublicKey, Error> {
-        let mut seq = self.cri_after_version()?;
-        Name::skip(&mut seq)?; // subject
-        let spki = seq.read_element()?;
-        Ok(AnyPublicKey::from_spki_der(spki)?)
-    }
-
-    /// Walks every extension requested through `extensionRequest` PKCS#9
-    /// attributes (RFC 2985 §5.4.2), calling `f(oid, critical, extnValue)`
-    /// for each in order.
-    ///
-    /// The structure is held to the same strictness as a certificate's
-    /// extensions ([`Certificate::walk_extensions`](super::Certificate)):
-    /// every SEQUENCE and SET must be fully consumed, the attribute's
-    /// values SET holds exactly one `Extensions` SEQUENCE, and an OID may
-    /// appear only once across all requests - a CA that honours the first
-    /// `subjectAltName` and a reviewer who reads the last would otherwise
-    /// certify different names from the same CSR.
-    fn walk_extension_requests(
-        &self,
-        mut f: impl FnMut(Oid<'_>, bool, &[u8]) -> Result<(), Error>,
-    ) -> Result<(), Error> {
-        let mut seq = self.cri_after_version()?;
-        Name::skip(&mut seq)?; // subject
-        seq.read_element()?; // subjectPublicKeyInfo
-        // RFC 2986 §4.1 requires the final [0] IMPLICIT SET OF even
-        // when there are no attributes. Both SET levels use DER ordering.
-        let mut attrs = seq.read_tagged_set_of(tag::context(0))?;
-        seq.finish()?;
-        let mut seen: Vec<Oid<'_>> = Vec::new();
-        while !attrs.is_empty() {
-            let mut attr = attrs.read_sequence()?;
-            let id = attr.read_oid()?;
-            let mut values = attr.read_set_of()?;
-            attr.finish()?;
-            if values.is_empty() {
-                return Err(Error::Malformed);
-            }
-            if id != oid::EXTENSION_REQUEST {
-                continue;
-            }
-            // RFC 2985 §5.4.2 makes extensionRequest single-valued.
-            let mut exts = values.read_sequence()?;
-            values.finish()?;
-            if !seen.is_empty() || exts.is_empty() {
-                return Err(Error::Malformed);
-            }
-            while !exts.is_empty() {
-                let mut ext = exts.read_sequence()?;
-                let eid = ext.read_oid()?;
-                if seen.contains(&eid) {
-                    return Err(Error::Malformed);
-                }
-                if seen.len() >= super::cert::MAX_CERT_EXTENSIONS {
-                    return Err(Error::LimitExceeded(super::ParseLimit::Extensions));
-                }
-                seen.push(eid);
-                let critical = super::read_default_false_boolean(&mut ext)?;
-                let value = ext.read_octet_string()?;
-                ext.finish()?;
-                f(eid, critical, value)?;
-            }
-        }
-        Ok(())
+        Ok(AnyPublicKey::from_spki_der(self.frame()?.spki)?)
     }
 
     /// Every name requested as a `subjectAltName`, of whatever form and in order,
@@ -261,59 +234,41 @@ impl CertificationRequest {
     pub fn requested_alt_names(&self) -> Result<Vec<GeneralName>, Error> {
         // All of the request is read first, so that no error about a name hides a
         // second `subjectAltName` after this one.
-        let mut names = None;
-        self.walk_extension_requests(|eid, _critical, value| {
-            if eid == oid::SUBJECT_ALT_NAME {
-                names = Some(value.to_vec());
-            }
-            Ok(())
-        })?;
-        names.map_or(Ok(Vec::new()), |value| parse_general_names(&value))
+        let names = self.frame()?.extensions.get(oid::SUBJECT_ALT_NAME);
+        names.map_or(Ok(Vec::new()), |names| parse_general_names(names.value))
     }
 
     /// Returns every v3 extension this CSR requests via its
     /// `extensionRequest` PKCS#9 attribute, in order. An empty list if the
     /// CSR has no extension request.
     pub fn extension_requests(&self) -> Result<Vec<Extension>, Error> {
-        let mut out = Vec::new();
-        self.walk_extension_requests(|eid, critical, value| {
-            out.push(Extension {
-                oid: eid.into(),
-                critical,
-                value: value.to_vec(),
-            });
-            Ok(())
-        })?;
-        Ok(out)
+        let requested = self.frame()?.extensions;
+        Ok(requested.iter().map(Extension::from).collect())
     }
 
     /// The OID of the request's `signatureAlgorithm` field, parameters
     /// ignored; see [`signature_algorithm`](Self::signature_algorithm).
     pub fn signature_algorithm_oid(&self) -> Result<Oid<'_>, Error> {
-        super::sigalg::algid_oid(self.parts()?.sig_algid)
+        Ok(self.frame()?.signed.raw_algorithm().oid())
     }
 
     /// The request's `signatureAlgorithm` - OID plus the parameters that
     /// select the verifier (the `RSASSA-PSS-params` of an `id-RSASSA-PSS`
     /// signature, RFC 4055 §3.1).
     pub fn signature_algorithm(&self) -> Result<super::SignatureAlgorithmIdentifier<'_>, Error> {
-        super::SignatureAlgorithmIdentifier::from_der(self.parts()?.sig_algid)
+        self.frame()?.signed.algorithm()
     }
 
-    /// Verifies the request's self-signature against its own public key.
-    ///
-    /// A PKCS#10 `CertificationRequestInfo` carries no inner signature
-    /// AlgorithmIdentifier, so there is no RFC 5280 §4.1.1.2-style inner/outer
-    /// consistency check to perform here (unlike certificates and CRLs).
+    /// Verifies the request's self-signature against its own public key. One that is
+    /// malformed fails here as everywhere else, whatever its signature is worth.
     ///
     /// The public key parser applies its default RSA size limits. Verification
     /// imposes no further strength policy on the signature algorithm. A caller
     /// must separately decide which keys and algorithms to trust.
     pub fn verify_self_signed(&self) -> Result<(), Error> {
-        let parts = self.parts()?;
-        let key = self.public_key()?;
-        let alg = super::SignatureAlgorithmIdentifier::from_der(parts.sig_algid)?;
-        crate::signature_registry::verify(&key, &alg, parts.cri, parts.signature)
+        let request = self.frame()?;
+        let key = AnyPublicKey::from_spki_der(request.spki)?;
+        request.signed.verify(&key)
     }
 }
 
@@ -487,12 +442,11 @@ mod tests {
             let name = DistinguishedName::common_name("many").to_name().unwrap();
             let signer = CertSigner::Ecdsa(&key);
             let csr = CertificationRequest::sign(&signer, &name, &exts).unwrap();
-            // Whoever asks is held to the defect, not to the bound.
-            let created = CertificationRequest::create_with_extensions(&signer, &name, &exts);
-            let repeats = ids[1..].contains(&ids[0]);
-            assert_eq!(created.err(), repeats.then_some(Error::Malformed));
             let count = csr.extension_requests().map(|exts| exts.len());
             assert_eq!(csr.requested_alt_names().err(), count.err());
+            // Nobody signs what is refused, and for the same reason.
+            let created = CertificationRequest::create_with_extensions(&signer, &name, &exts);
+            assert_eq!(created.err(), count.err());
             count
         };
         let ids: Vec<u128> = (0..65).collect();
@@ -543,7 +497,9 @@ mod tests {
         for first in [subject_alt_name(&[dns("a.example")]), foreign] {
             let exts = [first, second.clone()];
             let csr = CertificationRequest::sign(&signer, &name, &exts).unwrap();
-            csr.verify_self_signed().unwrap();
+            // The signature is good, and no reason to go on.
+            assert_eq!(csr.verify_self_signed(), Err(Error::Malformed));
+            assert_eq!(csr.subject().err(), Some(Error::Malformed));
             assert_eq!(csr.extension_requests(), Err(Error::Malformed));
             assert_eq!(csr.requested_alt_names(), Err(Error::Malformed));
             assert_eq!(
@@ -686,8 +642,7 @@ mod tests {
         let san = subject_alt_name(&[GeneralName::Dns("strict.example".into())]);
         // Builds an unsigned CSR around a hand-made `Extension` (`critical`
         // slot and bytes after extnValue), `Extensions` tail and values-SET
-        // tail. The accessors do not verify the signature, so an empty BIT
-        // STRING will do.
+        // tail. The accessors do not verify the signature, so any will do.
         let build = |critical: &[u8], ext_tail: &[u8], exts_tail: &[u8], set_tail: &[u8]| {
             let mut ext_body = encode_oid(san.oid.as_oid());
             ext_body.extend_from_slice(critical);
@@ -707,7 +662,7 @@ mod tests {
                 .concat(),
             );
             let der = encode_sequence(
-                &[cri, signer.algorithm_identifier(), encode_bit_string(&[])].concat(),
+                &[cri, signer.algorithm_identifier(), encode_bit_string(&[1])].concat(),
             );
             CertificationRequest::from_der(der).unwrap()
         };
@@ -766,7 +721,7 @@ mod tests {
                 .concat(),
             );
             let csr = CertificationRequest::from_der(encode_sequence(
-                &[cri, signer.algorithm_identifier(), encode_bit_string(&[])].concat(),
+                &[cri, signer.algorithm_identifier(), encode_bit_string(&[1])].concat(),
             ))
             .unwrap();
             csr.extension_requests()

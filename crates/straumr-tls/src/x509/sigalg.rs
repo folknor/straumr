@@ -15,7 +15,7 @@
 use straumr_crypto::algorithm_oid;
 
 use super::{Error, oid};
-use straumr_crypto::der::{Oid, Reader, tag};
+use straumr_crypto::der::{AlgorithmIdentifier, Oid};
 use straumr_crypto::keys::PssParams;
 
 /// The parameters a signature `AlgorithmIdentifier` carries, as far as they
@@ -103,25 +103,29 @@ impl<'a> SignatureAlgorithmIdentifier<'a> {
     ///
     /// [`AnyPublicKey::from_spki_der`]: straumr_crypto::keys::AnyPublicKey::from_spki_der
     pub fn from_der(der: &'a [u8]) -> Result<Self, Error> {
-        let mut algid = Reader::only_sequence(der)?;
-        let oid = algid.read_oid()?;
+        Self::read(&AlgorithmIdentifier::from_der(der)?)
+    }
+
+    /// [`from_der`](Self::from_der) for whoever has read the structure around it.
+    pub(crate) fn read(algorithm: &AlgorithmIdentifier<'a>) -> Result<Self, Error> {
+        let oid = algorithm.oid();
         let params = if oid == algorithm_oid::ID_RSASSA_PSS {
             // RFC 4055 §3.1: a signature AlgorithmIdentifier MUST carry
             // RSASSA-PSS-params; absent ones would mean the SHA-1
             // defaults, which the crate does not implement.
-            if algid.is_empty() {
+            if algorithm.raw_parameters().is_none() {
                 return Err(Error::UnsupportedAlgorithm);
             }
-            SignatureParams::RsaPss(PssParams::decode(&mut algid)?)
+            SignatureParams::RsaPss(PssParams::from_algorithm(algorithm)?)
         } else {
             // All of pkcs-1 but RSASSA-PSS has a `NULL` or nothing, and only that has one.
-            if is_directly_below(oid, oid::PKCS1_ARC) && algid.peek_tag() == Some(tag::NULL) {
-                algid.read_null()?;
+            if is_directly_below(oid, oid::PKCS1_ARC) {
+                algorithm.null_or_nothing()?;
+            } else {
+                algorithm.no_parameters()?;
             }
             SignatureParams::None
         };
-        // Everything an identifier may carry has been consumed by now.
-        algid.finish()?;
         Ok(SignatureAlgorithmIdentifier { oid, params })
     }
 
@@ -152,60 +156,22 @@ fn is_directly_below(oid: Oid<'_>, parent: Oid<'_>) -> bool {
         .is_some_and(|(_, before)| before.iter().all(|octet| octet & 0x80 != 0))
 }
 
-/// The OID of a DER `AlgorithmIdentifier` TLV, parameters ignored.
-pub(crate) fn algid_oid(der: &[u8]) -> Result<Oid<'_>, Error> {
-    let mut algid = Reader::only_sequence(der)?;
-    Ok(algid.read_oid()?)
-}
-
-/// Whether the signature that this DER `AlgorithmIdentifier` names rests on MD2, MD4, MD5 or
+/// Whether the signature that `algorithm` names rests on MD2, MD4, MD5 or
 /// SHA-1, in RSASSA-PSS also as the mask. It does not have to be one that this crate can
 /// verify, and one that nobody here has heard of is not broken.
-pub(crate) fn uses_broken_hash(der: &[u8]) -> Result<bool, Error> {
-    let mut algid = Reader::only_sequence(der)?;
-    let oid = algid.read_oid()?;
+pub(crate) fn uses_broken_hash(algorithm: &AlgorithmIdentifier<'_>) -> Result<bool, Error> {
+    let oid = algorithm.oid();
     if oid == algorithm_oid::ID_RSASSA_PSS {
-        let mut params = algid.read_sequence()?;
-        algid.finish()?;
-        return pss_uses_broken_hash(&mut params);
+        let broken = |oid: Oid<'_>| {
+            oid == algorithm_oid::ID_SHA1 || matches!(oid.below(oid::DIGESTS), Some([2 | 4 | 5]))
+        };
+        let (message, mask) = PssParams::named_digests(algorithm)?;
+        return Ok(broken(message) || mask.is_some_and(broken));
     }
-    if !algid.is_empty() {
-        algid.read_element()?;
-    }
-    algid.finish()?;
     // One octet is one arc below 128.
     Ok(matches!(oid.below(oid::PKCS1_ARC), Some([2..=5]))
         || matches!(oid.below(oid::OIW), Some([2..=4 | 13 | 15 | 27 | 29]))
         || matches!(oid, oid::DSA_WITH_SHA1 | oid::ECDSA_WITH_SHA1))
-}
-
-/// A field that is left out stands for SHA-1 (RFC 4055 §3.1).
-fn pss_uses_broken_hash(params: &mut Reader<'_>) -> Result<bool, Error> {
-    let broken = |algid: &[u8]| -> Result<bool, Error> {
-        let oid = algid_oid(algid)?;
-        Ok(oid == algorithm_oid::ID_SHA1 || matches!(oid.below(oid::DIGESTS), Some([2 | 4 | 5])))
-    };
-    let mut field = |number| -> Result<Option<&[u8]>, Error> {
-        if params.peek_tag() == Some(tag::context(number)) {
-            Ok(Some(params.read_tlv(tag::context(number))?))
-        } else {
-            Ok(None)
-        }
-    };
-    let (message, mask) = (field(0)?, field(1)?);
-    for number in [2, 3] {
-        field(number)?;
-    }
-    if !params.is_empty() {
-        return Err(Error::Malformed);
-    }
-    let (Some(message), Some(mask)) = (message, mask) else {
-        return Ok(true);
-    };
-    let mut mask = Reader::only_sequence(mask)?;
-    // Another mask than MGF1 has no such digest.
-    let mgf1 = mask.read_oid()? == algorithm_oid::ID_MGF1;
-    Ok(broken(message)? || (mgf1 && broken(mask.read_element()?)?))
 }
 
 #[cfg(test)]
@@ -213,7 +179,7 @@ mod tests {
     use super::*;
     use alloc::vec::Vec;
     use straumr_crypto::der::{
-        encode_context, encode_integer, encode_null, encode_oid, encode_sequence,
+        encode_context, encode_integer, encode_null, encode_oid, encode_sequence, tag,
     };
     use straumr_crypto::hash::HashId;
     use straumr_crypto::keys::{AnyPublicKey, PssRestriction};
@@ -346,7 +312,7 @@ mod tests {
                 pss_params_with_trailer(algorithm_oid::ID_SHA256, algorithm_oid::ID_SHA256, 32, 2),
                 Err(Error::Malformed),
             ),
-            // What is in the structure is looked at before what follows it.
+            // What follows the structure is looked at before what is in it.
             (
                 [good, null.clone()].concat(),
                 Err(Error::Der(DerError::TrailingData)),
@@ -357,10 +323,13 @@ mod tests {
                     null,
                 ]
                 .concat(),
-                Err(Error::UnsupportedAlgorithm),
+                Err(Error::Der(DerError::TrailingData)),
             ),
-            // The tag before the length.
-            (alloc::vec![tag::SET, 0x05, 0x00], Err(wrong_tag(tag::SET))),
+            (alloc::vec![tag::SET, 0], Err(wrong_tag(tag::SET))),
+            (
+                alloc::vec![tag::SEQUENCE, 5, 0],
+                Err(Error::Der(DerError::Truncated)),
+            ),
         ] {
             assert_eq!(in_signature(&params), expected, "{params:02x?}");
             let restricted = expected.map(PssRestriction::Restricted);
@@ -371,7 +340,7 @@ mod tests {
     /// One salt length has one encoding: shortest, and none for the default.
     #[test]
     fn pss_salt_length_has_one_encoding() {
-        use straumr_crypto::der::{encode_tlv, tag};
+        use straumr_crypto::der::encode_tlv;
         let hash = encode_sequence(&encode_oid(algorithm_oid::ID_SHA256));
         let mgf = encode_sequence(&[encode_oid(algorithm_oid::ID_MGF1), hash.clone()].concat());
         let read = |salt: Option<&[u8]>| {
@@ -419,10 +388,6 @@ mod tests {
         let der = encode_sequence(&encode_oid(algorithm_oid::ECDSA_WITH_SHA256));
         let alg = SignatureAlgorithmIdentifier::from_der(&der).unwrap();
         assert_eq!(alg.oid(), algorithm_oid::ECDSA_WITH_SHA256);
-        assert_eq!(
-            algid_oid(&encode_sequence(&encode_oid(algorithm_oid::ID_ED25519))),
-            Ok(algorithm_oid::ID_ED25519)
-        );
     }
 
     /// The parameters of the non-PSS identifiers are validated, not

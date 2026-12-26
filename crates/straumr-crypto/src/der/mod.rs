@@ -4,13 +4,15 @@
 //! strings, object identifiers, sequences and sets. The [`Reader`] borrows
 //! its input. Encoding helpers return owned buffers.
 
+mod algorithm;
 mod oid;
 mod pem;
 pub mod pkcs8;
 mod writer;
 pub use writer::encode_unsigned;
 
-pub use oid::{InvalidOidArcs, Oid, OidBuf, algorithm_identifier};
+pub use algorithm::{AlgorithmIdentifier, algorithm_identifier, algorithm_identifier_with};
+pub use oid::{InvalidOidArcs, Oid, OidBuf};
 pub use pem::{base64_decode, base64_encode, pem_decode, pem_encode};
 pub use writer::{
     encode_bit_string, encode_boolean, encode_context, encode_enumerated, encode_integer,
@@ -200,7 +202,7 @@ impl<'a> Reader<'a> {
     /// parser would - and `read_element` hands those boundaries straight to
     /// signature verification. No ASN.1 structure this crate supports uses a
     /// tag number ≥ 31, so the form is rejected outright. Only
-    /// [`skip_unknown`](Self::skip_unknown) takes it.
+    /// [`read_unknown`](Self::read_unknown) takes it.
     fn read_tag(&mut self) -> Result<u8, Error> {
         let tag = self.read_u8()?;
         // DER has no end-of-contents marker. Universal tag 15 is reserved.
@@ -357,10 +359,16 @@ impl<'a> Reader<'a> {
         Ok(&start[..header + len])
     }
 
-    /// Reads past one element of a type that is not known here, such as the value
-    /// of an `otherName`. So its tag number can be 31 or more, in as many octets
-    /// as it takes and no more (X.690 §8.1.2.4).
-    pub fn skip_unknown(&mut self) -> Result<(), Error> {
+    /// What has not been read yet.
+    pub fn remaining(&self) -> &'a [u8] {
+        self.data
+    }
+
+    /// [`read_element`](Self::read_element) for a type that is not known here, such as the
+    /// value of an `otherName` or the parameters of an algorithm. So its tag number can be
+    /// 31 or more, in as many octets as it takes and no more (X.690 §8.1.2.4).
+    pub fn read_unknown(&mut self) -> Result<&'a [u8], Error> {
+        let start = self.data;
         if self.peek_tag().is_some_and(|tag| tag & 0x1f == 0x1f) {
             self.read_u8()?;
             let mut octet = self.read_u8()?;
@@ -376,7 +384,7 @@ impl<'a> Reader<'a> {
         }
         let len = self.read_length()?;
         self.take(len)?;
-        Ok(())
+        Ok(&start[..start.len() - self.data.len()])
     }
 
     /// Succeeds only if all input has been consumed.
@@ -423,8 +431,9 @@ pub(crate) fn unsigned_magnitude(bytes: &[u8]) -> (&[u8], usize) {
     (magnitude, bits)
 }
 
-/// Validate a nonnegative DER INTEGER body, retaining its sign octet.
-fn unsigned_integer(body: &[u8]) -> Result<&[u8], Error> {
+/// Checks the body of an INTEGER as [`Reader::read_unsigned_integer_bytes`] does, for whoever
+/// has read it already. Its sign octet stays.
+pub fn unsigned_integer(body: &[u8]) -> Result<&[u8], Error> {
     match body {
         [] | [0, 0..=127, ..] | [128..=255, ..] => Err(Error::Malformed),
         _ => Ok(body),
@@ -495,14 +504,14 @@ mod tests {
     /// Where the type is unknown a high tag number is one element like any other,
     /// in its one encoding.
     #[test]
-    fn skips_an_element_of_any_tag() {
+    fn reads_an_element_of_any_tag() {
         for good in [
             &[0x05u8, 0][..],
             &[0x9f, 0x1f, 0],
             &[0xbf, 0x81, 0x00, 2, 5, 0],
         ] {
             let mut r = Reader::new(good);
-            assert_eq!(r.skip_unknown(), Ok(()), "{good:02x?}");
+            assert_eq!(r.read_unknown(), Ok(good), "{good:02x?}");
             assert!(r.is_empty());
         }
         for bad in [
@@ -516,7 +525,7 @@ mod tests {
             &[0x9f, 0x1f, 1],
             &[0x9f, 0x1f, 0x80, 0, 0],
         ] {
-            assert!(Reader::new(bad).skip_unknown().is_err(), "{bad:02x?}");
+            assert!(Reader::new(bad).read_unknown().is_err(), "{bad:02x?}");
         }
     }
 

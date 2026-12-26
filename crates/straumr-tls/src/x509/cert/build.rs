@@ -6,8 +6,8 @@ use alloc::vec::Vec;
 use super::parse::check_tbs_for_signing;
 use super::{Certificate, SubjectAltNames};
 use crate::x509::{
-    CertSigner, CertificationRequest, Error, Extension, GeneralName, Name, SignatureAlgId, ToName,
-    Validity,
+    CertSigner, CertificationRequest, Error, Extension, GeneralName, Name, ParseLimit,
+    SignatureAlgId, ToName, Validity,
 };
 use crate::x509::{extension, oid};
 use straumr_crypto::der::{encode_bit_string, encode_context, encode_integer, encode_sequence};
@@ -114,12 +114,15 @@ pub(crate) fn build_tbs_raw(
 }
 
 /// Refuses to sign, in a certificate or a request, an extension that comes twice
-/// (RFC 5280 §4.2) and a `subjectAltName` with an entry that is malformed or
-/// names nobody (§4.2.1.6).
+/// (RFC 5280 §4.2), more of them than are read here, and a `subjectAltName` with an
+/// entry that is malformed or names nobody (§4.2.1.6).
 pub(in crate::x509) fn check_extensions(extensions: &[Extension]) -> Result<(), Error> {
     let mut seen = BTreeSet::new();
     if !extensions.iter().all(|e| seen.insert(e.oid.as_oid())) {
         return Err(Error::Malformed);
+    }
+    if extensions.len() > extension::MAX_EXTENSIONS {
+        return Err(Error::LimitExceeded(ParseLimit::Extensions));
     }
     match extensions.iter().find(|e| e.oid == oid::SUBJECT_ALT_NAME) {
         Some(names) => SubjectAltNames::check_for_signing(&names.value),
@@ -1156,9 +1159,9 @@ mod tests {
             let mut list = CrlBuilder::new(&name, from.clone(), until.clone()).unwrap();
             list.revoke(&[serial], from.clone(), None);
             let list = list.sign(&ca).unwrap();
-            assert_eq!(list.issuer().unwrap(), name);
+            assert_eq!(*list.issuer(), name);
             let mut lists = CrlStore::new();
-            lists.add(list).unwrap();
+            lists.add(list);
             let refused = policy
                 .clone()
                 .with_crls(lists)
