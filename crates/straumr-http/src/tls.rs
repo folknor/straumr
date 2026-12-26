@@ -109,8 +109,9 @@ impl TlsPolicy {
 
     /// Decide about peers as `trust` says: by roots of the caller's, by what this machine
     /// trusts (`Trust::system`), or by a verifier. A verifier that [blocks], and the system
-    /// of Windows and macOS does, can take its time, so there the handshake runs on the
-    /// blocking pool. A timeout ends the wait for it, not the decision.
+    /// of Windows and macOS does, can take its time, so there the bytes of the handshake are fed
+    /// on another thread. A timeout ends the wait for it, not the decision, and the process has a
+    /// [limit](straumr_tls::VerifierLimit) on decisions that nobody waits for.
     ///
     /// ```
     /// use straumr_http::tls::TlsPolicy;
@@ -144,7 +145,7 @@ impl TlsPolicy {
     /// [`ClientPolicy`] of its own, so [`with_client_policy`](Self::with_client_policy) does
     /// not go with this. The closure
     /// runs on the executor, where no timeout can interrupt it, so it must not
-    /// block. A verifier that says it [blocks] runs on the blocking pool,
+    /// block. A verifier that says it [blocks] runs on another thread,
     /// whichever constructor built the policy.
     ///
     /// [blocks]: straumr_tls::tls::CertificateVerifier::blocks

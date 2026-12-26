@@ -2,8 +2,9 @@
 //! written once against [`Wire`], and tokio's and futures-io's traits are
 //! thin shells over it, so a stream built over a tokio transport implements
 //! tokio's traits and one over a futures-io transport implements those.
+use super::crew::{Reserved, wait_ready};
 use super::failure::contain;
-use super::reactorless::{Worker, pause};
+use super::reactorless::pause;
 use super::*;
 use crate::tls::Readiness;
 use crate::tls::limits::SIGNER_WAIT_SLICE;
@@ -181,27 +182,15 @@ impl Turn {
     }
 }
 
-/// The waits a signer imposes on an asynchronous handshake: a pause when it
-/// gives nothing to wait on, its descriptor waited on a worker thread
-/// (started on first need) when it does.
-#[derive(Default)]
-struct SignerWaits {
-    backoff: SignerPause,
-    worker: Option<Worker>,
-}
-
-impl SignerWaits {
-    async fn wait(&mut self, readiness: Option<Readiness>) -> io::Result<()> {
-        match readiness {
-            None => pause(self.backoff.pause()).await,
-            Some(readiness) => {
-                let worker = match &mut self.worker {
-                    Some(worker) => worker,
-                    slot @ None => slot.insert(Worker::new()?),
-                };
-                worker.wait_ready(readiness, SIGNER_WAIT_SLICE).await
-            }
-        }
+/// Waits as a signer has it: a pause if it gives nothing to wait on, or for its
+/// descriptor, which takes a thread for as long.
+async fn wait_for_signer(
+    readiness: Option<Readiness>,
+    backoff: &mut SignerPause,
+) -> io::Result<()> {
+    match readiness {
+        None => pause(backoff.pause()).await,
+        Some(readiness) => wait_ready(readiness, SIGNER_WAIT_SLICE).await,
     }
 }
 
@@ -209,26 +198,20 @@ impl<S> TlsStream<S> {
     /// The one handshake loop, whether or not the verifier may run on the executor.
     ///
     /// Dropping the future drops the stream, and with it an operation of the signer. A
-    /// session that is on the verifier's thread goes once the check ends.
+    /// session that is on a thread for a verifier that blocks goes once the check ends.
     pub(super) async fn handshake<W: Wire<S>>(io: S, conn: Connection) -> io::Result<Self> {
         let mut stream = Self::start(io, conn);
-        let verifier = if stream.conn.verifier_blocks() {
-            Some(Worker::new()?)
-        } else {
-            None
-        };
-        let verifier = verifier.as_ref();
-        let mut signer = SignerWaits::default();
+        let mut backoff = SignerPause::default();
         let mut turn = Turn::default();
         let mut storage = Vec::new();
         loop {
             turn.step().await;
             let step = match stream.conn.drive() {
                 Ok(Step::WantSigner(readiness)) => {
-                    let wait = signer.wait(readiness);
+                    let wait = wait_for_signer(readiness, &mut backoff);
                     let signed;
                     (stream, signed) = stream
-                        .await_signer_async::<W>(wait, &mut turn, verifier, &mut storage)
+                        .await_signer_async::<W>(wait, &mut turn, &mut storage)
                         .await?;
                     match signed {
                         Ok(()) => continue,
@@ -246,7 +229,7 @@ impl<S> TlsStream<S> {
                 Ok(Next::Again) => {}
                 Ok(Next::Input) => {
                     stream.hear(storage.len())?;
-                    stream = stream.take_in_async::<W>(verifier, &mut storage).await?;
+                    stream = stream.take_in_async::<W>(&mut storage).await?;
                 }
                 Err(error) => return Err(stream.never_opened(error)),
             }
@@ -257,8 +240,8 @@ impl<S> TlsStream<S> {
     /// if the handshake is over first, since the peer is listened to meanwhile.
     ///
     /// Both get a turn: whatever was read is taken in before the signer goes on, and one that
-    /// can go on waits for no second read. The wait stays the same across any input. A
-    /// new one would have to queue behind it on the thread that watches the descriptor.
+    /// can go on waits for no second read. The wait stays the same across any input. The one
+    /// before would keep its thread for the rest of a slice beside a new one.
     ///
     /// Our output is left alone. A server's flight would otherwise go out in two parts,
     /// and Nagle's algorithm could hold back the second for the first one's delayed ACK.
@@ -266,7 +249,6 @@ impl<S> TlsStream<S> {
         mut self,
         wait: impl Future<Output = io::Result<()>>,
         turn: &mut Turn,
-        verifier: Option<&Worker>,
         storage: &mut Vec<u8>,
     ) -> io::Result<(Self, io::Result<()>)> {
         let mut wait = core::pin::pin!(wait);
@@ -302,7 +284,7 @@ impl<S> TlsStream<S> {
                     Ok(n) => storage.truncate(n),
                     Err(error) => return Err(self.never_opened(error)),
                 }
-                self = self.take_in_async::<W>(verifier, storage).await?;
+                self = self.take_in_async::<W>(storage).await?;
             }
             if let Some(signed) = signed.take() {
                 return Ok((self, signed));
@@ -310,26 +292,33 @@ impl<S> TlsStream<S> {
         }
     }
 
-    /// Gives the engine what was read, on the thread of a verifier that blocks. The
-    /// session goes there and comes back.
-    async fn take_in_async<W: Wire<S>>(
-        mut self,
-        verifier: Option<&Worker>,
-        storage: &mut Vec<u8>,
-    ) -> io::Result<Self> {
-        let taken = match verifier {
-            Some(worker) if !storage.is_empty() => {
-                let (mut conn, input) = (self.conn, core::mem::take(storage));
-                let result;
-                (self.conn, *storage, result) = worker
-                    .run(move || {
-                        let result = conn.feed(&input);
-                        (conn, input, result)
-                    })
-                    .await?;
-                self.fed(|_| result)
+    /// Gives the engine what was read, on a thread of its own if its verifier blocks. The
+    /// session goes there and comes back. Once it is complete nobody is verified any more.
+    ///
+    /// Without a thread, or a place among the checks, the peer cannot be verified, whoever
+    /// it is. The session is still here then, and tells it so.
+    async fn take_in_async<W: Wire<S>>(mut self, storage: &mut Vec<u8>) -> io::Result<Self> {
+        let may_block = self.conn.verifier_blocks() && !self.conn.is_handshake_complete();
+        let taken = if storage.is_empty() || !may_block {
+            self.take_in(storage)
+        } else {
+            match Reserved::for_a_check() {
+                Ok(thread) => {
+                    let (mut conn, input) = (self.conn, core::mem::take(storage));
+                    let result;
+                    (self.conn, *storage, result) = thread
+                        .run(move || {
+                            let result = conn.feed(&input);
+                            (conn, input, result)
+                        })
+                        .await;
+                    self.fed(|_| result)
+                }
+                Err(unavailable) => self.fed(|conn| {
+                    conn.abort_with_alert(crate::tls::AlertDescription::InternalError);
+                    Err::<(), _>(Error::VerifierUnavailable(unavailable))
+                }),
             }
-            _ => self.take_in(storage),
         };
         if let Err(error) = taken {
             if Self::tells_peer(&error) {
@@ -719,10 +708,17 @@ mod tokio_io {
         ///
         /// When the connection's verifier
         /// [blocks](crate::tls::Connection::verifier_blocks), as
-        /// `SystemTrust` does on Windows, received handshake bytes are fed on
-        /// a thread of their own so the executor keeps running. Cancelling
-        /// the future then ends the wait, not the check. If the verifier panics
+        /// `SystemTrust` does on Windows and macOS, received handshake bytes are fed on
+        /// another thread so the executor keeps running. Cancelling
+        /// the future then ends the wait, not the check, which keeps the thread and the
+        /// session until it returns. If the verifier panics
         /// there, the panic goes on in this future, as if it had run in place.
+        ///
+        /// The process has limits on that. While 64 of these threads work for handshakes that
+        /// were given up, or 1024 of them work at all, any handshake with such a verifier can fail
+        /// with [`Error::VerifierUnavailable`](crate::tls::Error::VerifierUnavailable), whose
+        /// source is a [`VerifierLimit`](crate::VerifierLimit). The threads are used again, so a
+        /// verifier has to put back whatever it changes for its thread.
         pub async fn new_async(io: S, conn: Connection) -> io::Result<Self> {
             Self::handshake::<Tokio>(io, conn).await
         }

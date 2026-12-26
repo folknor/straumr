@@ -878,6 +878,10 @@ impl<S: Read + Write> Read for TlsStream<S> {
 #[cfg(any(feature = "tokio", feature = "futures-io"))]
 mod asynchronous;
 #[cfg(any(feature = "tokio", feature = "futures-io"))]
+mod crew;
+#[cfg(any(feature = "tokio", feature = "futures-io"))]
+pub use crew::VerifierLimit;
+#[cfg(any(feature = "tokio", feature = "futures-io"))]
 mod reactorless;
 #[cfg(test)]
 mod tests;
