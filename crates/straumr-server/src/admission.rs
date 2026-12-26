@@ -1,4 +1,4 @@
-use crate::{Admission, time::Deadline};
+use crate::{Admission, InvalidSetting, time::Deadline};
 use std::{
     collections::{HashMap, VecDeque},
     time::{Duration, Instant},
@@ -8,30 +8,22 @@ impl Admission {
     /// Check listener settings before binding or serving. Zero time budgets
     /// expire immediately, and zero capacities refuse work. A retry pause
     /// must be positive so a persistent accept error cannot spin the listener.
-    pub fn validate(&self) -> std::io::Result<()> {
+    pub fn validate(&self) -> Result<(), InvalidSetting> {
         if self.accept_retry.is_zero() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "Admission::accept_retry must be positive",
-            ));
+            return Err(InvalidSetting::NoAcceptRetry);
         }
         Ok(())
     }
 
     #[cfg(feature = "web")]
-    pub(crate) fn validate_listeners(&self, first: usize, count: usize) -> std::io::Result<()> {
-        use std::io::{Error, ErrorKind};
-        let Some(last) = count.checked_sub(1) else {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                "the server needs at least one listener",
-            ));
-        };
+    pub(crate) fn validate_listeners(
+        &self,
+        first: usize,
+        count: usize,
+    ) -> Result<(), InvalidSetting> {
+        let last = count.checked_sub(1).ok_or(InvalidSetting::NoListener)?;
         if first.checked_add(last).is_none() {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                "Server::listener leaves too few listener numbers",
-            ));
+            return Err(InvalidSetting::ListenerNumbers);
         }
         self.validate()
     }

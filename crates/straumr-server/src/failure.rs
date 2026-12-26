@@ -10,8 +10,8 @@ use straumr_http_core::h2::conn::{ConnError, Rejection, ResetCause};
 use straumr_time::lasting;
 
 /// Why a request body could not be had. It is the direct payload of every
-/// [`io::Error`] that reading a [`web::Body`](crate::web::Body) gives, see
-/// [`of`](Self::of), and a body that has failed fails the same way again.
+/// [`io::Error`] that reading a `web::Body` gives, see [`of`](Self::of), and a body
+/// that has failed fails the same way again.
 ///
 /// As a reply it gives its [`status`](Self::status).
 #[derive(Clone)]
@@ -20,7 +20,7 @@ pub enum BodyError {
     /// The client was too slow.
     Timeout(UploadLimit),
     /// More than the application takes: the route's limit, that of
-    /// [`web::Body::collect`](crate::web::Body::collect) or
+    /// `web::Body::collect` or
     /// [`Config::collection_limit`](crate::blocking::Config::collection_limit),
     /// or one of a multipart reader's.
     TooLarge,
@@ -176,8 +176,8 @@ impl From<ContentError> for BodyError {
     }
 }
 
-/// What a client is told if this server is out of threads or places. It may try
-/// again.
+/// What a client is told if this server is out of threads, workers or places. It may try
+/// again. The web layer says so with `web::Reply::refused` alone, which keeps the reason.
 pub(crate) const NO_CAPACITY: FinalStatus = FinalStatus::SERVICE_UNAVAILABLE;
 
 impl BodyError {
@@ -660,6 +660,12 @@ impl From<Cancelled> for Failed {
         Self::new(FailureCause::Cancelled(reason), reason.into())
     }
 }
+/// Whoever gave the driver a connection has set it up so.
+impl From<crate::InvalidSetting> for Failed {
+    fn from(error: crate::InvalidSetting) -> Self {
+        Self::application(error.into())
+    }
+}
 impl From<BodyError> for Failed {
     fn from(error: BodyError) -> Self {
         Self::new(error.cause(), error.into())
@@ -854,6 +860,7 @@ impl fmt::Debug for Shown<'_> {
                 || payload.is::<PeerError>()
                 || payload.is::<crate::UsageError>()
                 || payload.is::<crate::HandoffRefused>()
+                || payload.is::<crate::InvalidSetting>()
                 || payload.is::<crate::blocking::BufferedFinalRequired>()
                 || crate::time::is_expired(self.0);
             #[cfg(feature = "web")]
@@ -864,7 +871,8 @@ impl fmt::Debug for Shown<'_> {
                 || payload.is::<Silent>()
                 || payload.is::<crate::web::NoPlace>()
                 || payload.is::<crate::web::NoValue>()
-                || payload.is::<crate::web::NoWorker>();
+                || payload.is::<crate::web::NoWorker>()
+                || payload.is::<crate::web::Refusal>();
             #[cfg(feature = "extract")]
             let ours = ours || payload.is::<crate::web::extract::PathError>();
             #[cfg(feature = "tls")]

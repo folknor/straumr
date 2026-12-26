@@ -106,7 +106,7 @@ fn main() -> io::Result<()> {
 
 - **Handlers and errors:** Handlers and middleware return `Response`, `Reply`, a
   bare `FinalStatus` or `RefusalStatus`, or a `Result` of these. Its error can be one of
-  these too, or an `io::Error`, `BodyError`, `NoValue` or `NoPlace`. So
+  these too, or an `io::Error`, `BodyError`, `NoValue`, `NoPlace` or `NoWorker`. So
   `.ok_or(FinalStatus::NOT_FOUND)?` works in a handler that returns
   `Result<Response, FinalStatus>`, and a check can return `Result<(), Reply>`.
   A `BodyError`, also inside the
@@ -116,8 +116,9 @@ fn main() -> io::Result<()> {
   had no thread to receive the upload. Ordinary application I/O errors give 500. If the upload has failed by
   the time a handler answers, its own answer is sent only if that is a buffered
   4xx or 5xx, and otherwise the one for the failure. Middleware can inspect
-  returned errors with `Reply::error()` and upload failures with
-  `Reply::upload_failure()`.
+  returned errors with `Reply::error()`, upload failures with
+  `Reply::upload_failure()`, and with `Reply::refusal()` why the server had no room for a
+  request, which tells its 503 from one of your own.
 - **JSON and forms:** `Request::json`, `Request::form` and `Request::multipart` look at
   the `content-type` and answer another one with 415. They take the body and leave the
   rest of the request, such as its captures. `Multipart::next` gives the parts of
@@ -157,8 +158,9 @@ fn main() -> io::Result<()> {
 
 ### Routes of a module, and layers for some of them
 
-`App::layer` covers every request, except for the preflights that `permissive_cors`
-answers. `Routes` are a set of routes with
+`App::layer` covers everything that the app answers, except for the preflights of
+`permissive_cors`. What the server answers without the app, such as a malformed head, meets no
+layer. The page of `App::layer` lists these answers and the events that tell of them. `Routes` are a set of routes with
 layers of its own, which a module makes and `App::mount` adds below a prefix. Sets
 can be mounted in sets, and `route` and its kin return the `Route`, for a layer around
 that one alone:
@@ -452,9 +454,11 @@ Server::new(app).tcp(listener, stop).await?;
 ## Events and errors
 
 Every listener accepts a bounded `SyncSender<ListenerEvent>` via `with_events`
-to report rejections, failures (with `Phase` and `FailureCause`), and panics
-without blocking the server. `dropped_events` on the shutdown handle, or on the
-Tokio server, counts those that found the channel full. Each error's
+to report rejected connections, failures (with `Phase` and `FailureCause`), panics, and
+requests that the web server had no worker, place or stream for, without blocking the server.
+The shutdown handle, or `admission_stats()` of the Tokio server, has the counters:
+`rejected`, `refused`, and `dropped_events` for those that found the channel full. Settings that
+cannot be used are found before anybody is served, and `InvalidSetting::of` has the reason. Each error's
 `Display` describes its own layer and its cause is in `std::error::Error::source()`:
 
 ```rust,no_run

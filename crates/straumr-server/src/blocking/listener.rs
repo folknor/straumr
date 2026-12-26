@@ -6,11 +6,12 @@ use super::*;
 use crate::{
     ListenerError, ListenerEvent, Peer,
     admission::{AdmissionQueue, Demand, Places, Stage},
+    events::Counts,
 };
 use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
 use std::sync::{
     Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, Ordering},
 };
 
 struct Registry {
@@ -115,8 +116,7 @@ struct Shared {
     state: Mutex<Registry>,
     clock: OnceLock<fn() -> Instant>,
     changed: Condvar,
-    rejected: AtomicU64,
-    dropped: Arc<AtomicU64>,
+    counts: Arc<Counts>,
     accept_wake: Mutex<Option<Arc<Bell>>>,
     /// Told of every stop, outside the registry lock.
     #[cfg(feature = "web")]
@@ -353,12 +353,18 @@ impl ShutdownHandle {
         self.lock().places.len()
     }
     pub fn rejected(&self) -> u64 {
-        self.0.rejected.load(Ordering::Relaxed)
+        self.0.counts.rejected.load(Ordering::Relaxed)
+    }
+    /// The requests that there was no room for, see [`ListenerEvent::Refused`]. They are
+    /// counted without a channel too.
+    #[cfg(feature = "web")]
+    pub fn refused(&self) -> u64 {
+        self.0.counts.refused.load(Ordering::Relaxed)
     }
     /// Events that the channel of
     /// [`Server::with_events`] had no room or no receiver for.
     pub fn dropped_events(&self) -> u64 {
-        self.0.dropped.load(Ordering::Relaxed)
+        self.0.counts.dropped.load(Ordering::Relaxed)
     }
 
     /// Wait without stopping. Returns remaining registered connections.
@@ -467,17 +473,16 @@ pub(crate) struct Events {
 }
 impl Default for Events {
     fn default() -> Self {
-        Self {
-            stop: ShutdownHandle(Arc::default()),
-            sink: EventSink::default(),
-        }
+        let stop = ShutdownHandle(Arc::default());
+        let sink = EventSink::counting(Arc::clone(&stop.0.counts));
+        Self { stop, sink }
     }
 }
 
 impl Events {
     /// The handle knows what is lost, and does not keep the channel open.
     pub fn with_channel(self, tx: mpsc::SyncSender<ListenerEvent>) -> Self {
-        let sink = EventSink::counting(tx, Arc::clone(&self.stop.0.dropped));
+        let sink = self.sink.with_channel(tx);
         Self { sink, ..self }
     }
 }
@@ -1105,14 +1110,8 @@ impl Listen {
     }
 
     fn reject(&self, id: u64, origin: &Origin) {
-        let rejected = &self.events.stop.0.rejected;
-        let total = rejected.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-        self.events.sink.emit(ListenerEvent::Rejected {
-            id,
-            peer: origin.peer,
-            listener: origin.source,
-            total,
-        });
+        let sink = &self.events.sink;
+        sink.reject(id, origin.peer, origin.source);
     }
 
     /// Start a connection. Hands the peer back while there is no slot.
@@ -1365,6 +1364,7 @@ fn a_listener_that_sleeps_hears_that_the_drain_time_has_ended() {
 #[cfg(all(test, feature = "web"))]
 #[test]
 fn nobody_is_cut_off_after_a_clean_drain() {
+    use std::sync::atomic::AtomicU64;
     let told = Arc::new(AtomicU64::new(0));
     let (stop, _peer) = draining();
     let count = Arc::clone(&told);

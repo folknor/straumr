@@ -163,6 +163,13 @@ pub enum Event {
         listener: usize,
         phase: ServerPhase,
     },
+    /// There was no room for a request, or a stream of HTTP/2, which was turned away for it.
+    /// Told once for each. What the client got can be another answer.
+    ServerRefused {
+        id: u64,
+        listener: usize,
+        cause: ServerRefusal,
+    },
     ServerRejected {
         id: u64,
     },
@@ -351,6 +358,24 @@ pub enum ServerCause {
     Internal,
 }
 
+/// What a server had too little of for a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ServerRefusal {
+    /// As many workers run as the application allows.
+    Workers,
+    /// The system gave no thread for a worker.
+    WorkerThread,
+    /// Every place under a concurrency limit is taken, and so is every place to wait.
+    Places,
+    /// No place under a concurrency limit was free in time.
+    PlaceTimeout,
+    /// The system gave no thread that would keep the time of such a wait.
+    PlaceThread,
+    /// The work on other requests of the same HTTP/2 connection.
+    Streams,
+}
+
 /// The stage of a server connection when its diagnostic occurred.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -460,6 +485,7 @@ impl Event {
             | Self::ServerFailed { .. }
             | Self::ServerEvicted { .. }
             | Self::ServerLingerLimit { .. }
+            | Self::ServerRefused { .. }
             | Self::ServerRejected { .. }
             | Self::ServerRequestTimeout
             | Self::ServerStopping { .. }

@@ -53,6 +53,7 @@ pub mod extract;
 mod filter;
 pub mod forwarded;
 mod params;
+mod refusal;
 mod reply;
 mod routes;
 pub use crate::Peer;
@@ -64,6 +65,7 @@ pub use build::RequestBuilder;
 pub use concurrency::{Concurrency, NoPlace, Place};
 pub use filter::BodyFilter;
 pub use params::{Params, RawPath};
+pub use refusal::Refusal;
 use reply::{Producer, Reader, ReplyBody, Source, SyncReader, Upgrade};
 pub use reply::{Reply, Trailers};
 pub use routes::{Route, Routes};
@@ -188,7 +190,8 @@ impl Request {
             whose: None,
         }
     }
-    /// A request that no driver has made reaches the diagnostics alone.
+    /// What goes wrong with a request that no driver has made reaches the diagnostics
+    /// alone. That it was refused is for its caller to see, in the reply.
     fn whose(&self) -> Whose {
         self.whose.clone().unwrap_or_else(|| self.info.whose())
     }

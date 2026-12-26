@@ -65,6 +65,31 @@ pub enum ListenerEvent {
     LingerLimit {
         id: u64,
     },
+    /// A request was turned away since there was no room for it: a handler or a layer has
+    /// come back with a [`Refusal`](crate::web::Refusal), its body has found no worker, or
+    /// its HTTP/2 stream was refused. `total` counts these for the server.
+    ///
+    /// This is told once for each request, for the first refusal that comes up. It does not
+    /// say what the client got: a layer can put another answer in its place, and so can the
+    /// time of the request. There is none for a [`NoPlace`](crate::web::NoPlace) or a
+    /// [`NoWorker`](crate::web::NoWorker) that the application has dealt with itself, nor
+    /// for one that got nowhere since whoever waited had given up. An upload that found no
+    /// thread is a [`Failure`](Self::Failure).
+    #[cfg(feature = "web")]
+    Refused {
+        id: u64,
+        peer: Peer,
+        listener: usize,
+        refusal: crate::web::Refusal,
+        total: u64,
+    },
+    /// The system gives this server no thread for its connections and its synchronous
+    /// work. Whoever needed it is refused, or waits and tries again. Once per streak,
+    /// until a thread has started again.
+    #[cfg(feature = "web")]
+    NoThread {
+        kind: io::ErrorKind,
+    },
 }
 impl fmt::Debug for ListenerEvent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -120,6 +145,23 @@ impl fmt::Debug for ListenerEvent {
                 .field("phase", phase)
                 .finish(),
             Self::LingerLimit { id } => f.debug_struct("LingerLimit").field("id", id).finish(),
+            #[cfg(feature = "web")]
+            Self::Refused {
+                id,
+                peer,
+                listener,
+                refusal,
+                total,
+            } => f
+                .debug_struct("Refused")
+                .field("id", id)
+                .field("peer", peer)
+                .field("listener", listener)
+                .field("refusal", refusal)
+                .field("total", total)
+                .finish(),
+            #[cfg(feature = "web")]
+            Self::NoThread { kind } => f.debug_struct("NoThread").field("kind", kind).finish(),
         }
     }
 }
@@ -158,70 +200,150 @@ impl ListenerEvent {
                 phase: *phase,
             },
             Self::LingerLimit { id } => Event::ServerLingerLimit { id: *id },
+            #[cfg(feature = "web")]
+            Self::Refused {
+                id,
+                listener,
+                refusal,
+                ..
+            } => Event::ServerRefused {
+                id: *id,
+                listener: *listener,
+                cause: refusal.diagnostic(),
+            },
+            // Reported by whatever has tried to start it, see `WeakSink::no_thread`.
+            #[cfg(feature = "web")]
+            Self::NoThread { kind } => Event::ThreadStartFailed {
+                name: "worker",
+                kind: *kind,
+            },
         }
     }
 }
 
-struct Channel {
-    tx: SyncSender<ListenerEvent>,
-    dropped: Arc<AtomicU64>,
+/// What a server counts whether anybody hears its events or not.
+#[derive(Default)]
+pub(crate) struct Counts {
+    pub rejected: AtomicU64,
+    #[cfg(feature = "web")]
+    pub refused: AtomicU64,
+    pub dropped: AtomicU64,
+}
+/// One more of them, and how many that makes.
+fn count(counter: &AtomicU64) -> u64 {
+    counter.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+}
+
+type Channel = SyncSender<ListenerEvent>;
+/// A receiver that is slow or gone loses it.
+fn send(channel: &Channel, counts: Option<&Counts>, event: ListenerEvent) {
+    if channel.try_send(event).is_err()
+        && let Some(counts) = counts
+    {
+        count(&counts.dropped);
+    }
 }
 /// Where a driver of a single connection, such as
 /// [`blocking::serve_connection`](crate::blocking::serve_connection), reports
 /// what it has dealt with itself. What ends the connection it returns instead,
 /// and never both. The default is nowhere.
 ///
-/// Clones share the channel and its count, one for each connection of an accept
+/// Clones share the channel and the counts, one for each connection of an accept
 /// loop. The channel closes with the last of them, and with the last work on
 /// another thread for one of these connections. Such work may still have a panic
 /// to report, until it is done and whoever waits for it has heard so or is gone.
-/// An application that has started some and keeps the future of a
-/// [`Next::run`](crate::web::Next::run) or the reader of a
-/// [`Reply::into_reader`](crate::web::Reply::into_reader) without polling it holds
-/// the channel open.
+/// An application that has started some and keeps the future of a `web::Next::run` or the
+/// reader of a `web::Reply::into_reader` without polling it holds the channel open.
 #[derive(Clone, Default)]
-pub struct EventSink(Option<Arc<Channel>>);
+pub struct EventSink {
+    channel: Option<Arc<Channel>>,
+    counts: Arc<Counts>,
+}
 impl EventSink {
     /// A receiver that is slow or gone loses events and holds up nothing.
     pub fn new(tx: SyncSender<ListenerEvent>) -> Self {
-        Self::counting(tx, Arc::default())
+        Self::default().with_channel(tx)
     }
-    /// With the count of what is lost in the hands of somebody else as well,
-    /// who does not keep the channel open.
-    pub(crate) fn counting(tx: SyncSender<ListenerEvent>, dropped: Arc<AtomicU64>) -> Self {
-        Self(Some(Arc::new(Channel { tx, dropped })))
+    /// Without a channel. Whoever else has the counts does not keep one open.
+    pub(crate) fn counting(counts: Arc<Counts>) -> Self {
+        Self {
+            channel: None,
+            counts,
+        }
+    }
+    pub(crate) fn with_channel(self, tx: SyncSender<ListenerEvent>) -> Self {
+        Self {
+            channel: Some(Arc::new(tx)),
+            ..self
+        }
     }
     /// The events that found no room or no receiver.
     pub fn dropped_events(&self) -> u64 {
-        self.0
-            .as_ref()
-            .map_or(0, |channel| channel.dropped.load(Ordering::Relaxed))
+        self.counts.dropped.load(Ordering::Relaxed)
+    }
+    /// The requests that there was no room for, see
+    /// [`ListenerEvent::Refused`]. They are counted without a channel too.
+    #[cfg(feature = "web")]
+    pub fn refused(&self) -> u64 {
+        self.counts.refused.load(Ordering::Relaxed)
     }
     pub(crate) fn emit(&self, event: ListenerEvent) {
         straumr_diagnostics::report!(event.diagnostic());
-        if let Some(channel) = &self.0
-            && channel.tx.try_send(event).is_err()
-        {
-            channel.dropped.fetch_add(1, Ordering::Relaxed);
+        if let Some(channel) = &self.channel {
+            send(channel, Some(&self.counts), event);
         }
     }
+    /// A peer that got no place on the server.
+    pub(crate) fn reject(&self, id: u64, peer: Peer, listener: usize) {
+        let total = count(&self.counts.rejected);
+        self.emit(ListenerEvent::Rejected {
+            id,
+            peer,
+            listener,
+            total,
+        });
+    }
     pub(crate) fn weak(&self) -> WeakSink {
-        WeakSink(self.0.as_ref().map(Arc::downgrade))
+        WeakSink {
+            channel: self.channel.as_ref().map(Arc::downgrade),
+            counts: Some(Arc::clone(&self.counts)),
+        }
     }
 }
 impl fmt::Debug for EventSink {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EventSink")
-            .field("open", &self.0.is_some())
+            .field("open", &self.channel.is_some())
             .finish_non_exhaustive()
     }
 }
 
+/// The default has neither, as for a request that no driver has made.
 #[derive(Clone, Default)]
-pub(crate) struct WeakSink(Option<Weak<Channel>>);
+pub(crate) struct WeakSink {
+    channel: Option<Weak<Channel>>,
+    /// These outlive the channel.
+    counts: Option<Arc<Counts>>,
+}
 impl WeakSink {
-    fn upgrade(&self) -> EventSink {
-        EventSink(self.0.as_ref().and_then(Weak::upgrade))
+    fn channel(&self) -> Option<Arc<Channel>> {
+        self.channel.as_ref().and_then(Weak::upgrade)
+    }
+    fn emit(&self, event: ListenerEvent) {
+        straumr_diagnostics::report!(event.diagnostic());
+        self.send(event);
+    }
+    fn send(&self, event: ListenerEvent) {
+        if let Some(channel) = self.channel() {
+            send(&channel, self.counts.as_deref(), event);
+        }
+    }
+    /// For the channel alone: the diagnostics hear of each thread that is refused, from
+    /// whatever has tried to start it. This runs nobody else's code, so it can be called
+    /// under a lock.
+    #[cfg(feature = "web")]
+    pub fn no_thread(&self, kind: io::ErrorKind) {
+        self.send(ListenerEvent::NoThread { kind });
     }
 }
 
@@ -242,7 +364,7 @@ pub(crate) struct Whose {
 }
 impl Whose {
     pub fn failure(&self, phase: Phase, failed: Failed) {
-        self.events.upgrade().emit(ListenerEvent::Failure {
+        self.events.emit(ListenerEvent::Failure {
             id: self.id,
             peer: self.peer,
             listener: self.listener,
@@ -264,6 +386,26 @@ impl Whose {
             self.upload_failure(error);
         }
     }
+    /// There was no room for this request, wherever that has come up. The first to say so
+    /// is heard, and nobody is for a request that no driver has made.
+    #[cfg(feature = "web")]
+    pub fn refused(&self, refusal: &crate::web::Refusal) {
+        if self.exchange.as_ref().is_some_and(|e| e.claim_refusal()) {
+            self.turned_away(refusal.clone());
+        }
+    }
+    /// The same before there is a request.
+    #[cfg(feature = "web")]
+    pub fn turned_away(&self, refusal: crate::web::Refusal) {
+        let counts = self.events.counts.as_ref();
+        self.events.emit(ListenerEvent::Refused {
+            id: self.id,
+            peer: self.peer,
+            listener: self.listener,
+            refusal,
+            total: counts.map_or(1, |counts| count(&counts.refused)),
+        });
+    }
     /// See [`UploadState::break_off`].
     #[cfg(feature = "web")]
     pub fn break_off(&self, failed: Failed) -> Failed {
@@ -273,7 +415,7 @@ impl Whose {
         }
     }
     pub fn panicked(&self, phase: Phase) {
-        self.events.upgrade().emit(ListenerEvent::Panicked {
+        self.events.emit(ListenerEvent::Panicked {
             id: self.id,
             peer: self.peer,
             listener: self.listener,
@@ -281,8 +423,7 @@ impl Whose {
         });
     }
     pub fn linger_limit(&self) {
-        let event = ListenerEvent::LingerLimit { id: self.id };
-        self.events.upgrade().emit(event);
+        self.events.emit(ListenerEvent::LingerLimit { id: self.id });
     }
     /// For work that may outlast the connection. Ask while that is there: a
     /// worker could find the channel closed.
@@ -292,7 +433,7 @@ impl Whose {
             busy.fetch_add(1, Ordering::AcqRel);
         }
         Owing {
-            _open: self.events.upgrade(),
+            _open: self.events.channel(),
             whose: self,
         }
     }
@@ -301,7 +442,7 @@ impl Whose {
 #[cfg(feature = "web")]
 pub(crate) struct Owing {
     whose: Whose,
-    _open: EventSink,
+    _open: Option<Arc<Channel>>,
 }
 #[cfg(feature = "web")]
 impl Owing {

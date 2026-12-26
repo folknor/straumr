@@ -68,6 +68,8 @@ pub use failure::{
     BodyError, Cancelled, ConnectionError, ContentError, FailureCause, Format, ListenerError,
     Phase, UploadLimit,
 };
+mod setting;
+pub use setting::InvalidSetting;
 /// The HTTP/2 engine, for the limits of [`web::Http2`] and the reasons in an
 /// [`Http2Error`].
 #[cfg(feature = "web")]
@@ -95,6 +97,7 @@ const _: () = {
     error::<ConnectionError>();
     error::<ContentError>();
     error::<HandoffRefused>();
+    error::<InvalidSetting>();
     error::<ListenerError>();
     error::<blocking::BufferedFinalRequired>();
     error::<router::MountError>();
@@ -109,6 +112,7 @@ const _: () = {
         error::<web::NoPlace>();
         error::<web::NoValue>();
         error::<web::NoWorker>();
+        error::<web::Refusal>();
         error::<web::forwarded::WalkError>();
         #[cfg(feature = "extract")]
         error::<web::extract::PathError>();

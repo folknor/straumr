@@ -1,7 +1,7 @@
 use super::{ahead::Ahead, *};
 use crate::{
-    BodyError, BodyPlan, BodyToken, Cancelled, ConnectionError, EventSink, FailureCause, Phase,
-    Progress, ServerConn,
+    BodyError, BodyPlan, BodyToken, Cancelled, ConnectionError, EventSink, FailureCause,
+    InvalidSetting, Phase, Progress, ServerConn,
     blocking::{
         Stream,
         transport::{Conn, Life, Socket},
@@ -297,13 +297,10 @@ pub(crate) trait Wire: Runs {
     fn resume(&mut self) {}
 }
 impl App {
-    pub(super) fn check_blocking(&self) -> std::io::Result<()> {
+    pub(super) fn check_blocking(&self) -> Result<(), InvalidSetting> {
         #[cfg(feature = "tokio")]
         if self.needs_tokio_time {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "App::request_timeout requires the Tokio server",
-            ));
+            return Err(InvalidSetting::RequestTimeoutWithoutTokio);
         }
         Ok(())
     }
@@ -319,7 +316,7 @@ impl App {
 /// If the application has answered with [`Reply::upgrade`], the connection comes back once
 /// that is sent, with the state that the reply had.
 ///
-/// An app with `App::request_timeout` fails at setup with `InvalidInput`
+/// An app with `App::request_timeout` fails at setup with an [`InvalidSetting`]
 /// before the first read.
 ///
 /// What went wrong and was answered goes to `events`, for the connection that
@@ -331,11 +328,8 @@ pub fn serve_connection<S: Stream>(
     mut info: ContextInfo,
     events: EventSink,
 ) -> Result<Option<Handoff<S>>, ConnectionError> {
-    app.check_blocking().map_err(|error| ConnectionError {
-        phase: Phase::Setup,
-        cause: FailureCause::Application,
-        error,
-    })?;
+    app.check_blocking()
+        .map_err(|refused| Failed::from(refused).ended(Phase::Setup))?;
     let whose = Whose {
         events: events.weak(),
         ..info.whose()
@@ -1124,9 +1118,8 @@ pub(super) async fn ended(w: &mut impl Runs, trailers: reply::Pending) -> Result
 
 /// Why a reply's head did not go out.
 pub(super) enum Unsent {
-    /// There is no worker for its body: all are taken, or the system has no
-    /// thread to give.
-    Busy,
+    /// There is no worker for its body.
+    Busy(NoWorker),
     /// It cannot be sent as it is. The client gets a 500 instead.
     Refused(Failed),
     /// There is nobody left to answer.
@@ -1141,7 +1134,11 @@ impl Unsent {
                 whose.failure(Phase::Response, whose.break_off(failed));
                 crate::invalid_response()
             }
-            Self::Busy => super::sync::unavailable_response(),
+            Self::Busy(none) => {
+                let refusal = none.into();
+                whose.refused(&refusal);
+                Reply::refused(refusal).response
+            }
         };
         // What the discarded reply had of these headers does not count: an
         // invalid one has lost every header that came after its error.
@@ -1188,7 +1185,7 @@ pub(super) async fn furnish(
             // The reply may come from another app, which was called with a
             // request of its own.
             offload.whose = whose.clone();
-            admitted = Some(offload.admit().map_err(|_| Unsent::Busy)?);
+            admitted = Some(offload.admit().map_err(Unsent::Busy)?);
         }
         if body.declared(&reply.response) == Some(0) {
             // For length zero the head itself completes the download.
@@ -1490,10 +1487,13 @@ pub(crate) async fn drive(
     let (encrypted, chosen) = (false, false);
     if chosen {
         let Some(http2) = http2 else {
-            // Whoever made the handshake should not have offered it.
-            let refused = "HTTP/2 was agreed on with the client, and is off";
-            let refused = io::Error::new(io::ErrorKind::InvalidInput, refused);
-            return Err(Failed::internal(refused));
+            // Whoever made the handshake should not have offered it. No listener here does.
+            let refused = if w.multiplexes() {
+                InvalidSetting::Http2Off
+            } else {
+                InvalidSetting::Http2Unsupported
+            };
+            return Err(refused.into());
         };
         let start = h2::Start {
             app,
@@ -1733,18 +1733,20 @@ pub(crate) async fn drive(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BodyLimit, FinalStatus, Method, Response};
+    use crate::{BodyLimit, FinalStatus, ListenerEvent, Method, Response};
 
     /// The head promises a body, so whoever writes that has to be there first.
     #[test]
     fn a_body_whose_thread_cannot_be_started_is_a_503() {
         let mut app = App::default();
         app.max_workers(1);
-        let threads = Threads::new(Duration::ZERO);
+        let (tx, events) = std::sync::mpsc::sync_channel(16);
+        let sink = EventSink::new(tx);
+        let threads = Threads::of_server(Duration::ZERO, sink.weak());
         threads.set_barren(true);
         let later = threads.clone();
         app.route(Method::GET, "/:nth", BodyLimit(0), move |req| {
-            // By the second request there is a thread again, and the only
+            // For the third request there is a thread again, and the only
             // place under the limit has to be free for it.
             later.set_barren(req.param("nth").unwrap().as_str() == "1");
             async {
@@ -1753,22 +1755,45 @@ mod tests {
                 })
             }
         });
-        let get = b"GET /1 HTTP/1.1\r\nHost: a\r\n\r\nGET /2 HTTP/1.1\r\nHost: a\r\n\r\n";
-        let mut wire = Memory(get, Vec::new(), Phase::Setup);
+        let get = |nth| format!("GET /{nth} HTTP/1.1\r\nHost: a\r\n\r\n");
+        let gets = [1, 1, 2, 1].map(get).concat();
+        let mut wire = Memory(gets.as_bytes(), Vec::new(), Phase::Setup);
         let mut info = ContextInfo::default();
         block_on(drive(
             &mut wire,
             &app,
             Config::default(),
             &mut info,
-            Whose::default(),
+            Whose {
+                events: sink.weak(),
+                ..Whose::default()
+            },
             &threads,
         ))
         .unwrap();
         let out = String::from_utf8(wire.1).unwrap();
-        assert!(out.starts_with("HTTP/1.1 503 "), "{out}");
-        assert_eq!(out.matches("HTTP/1.1 200 OK").count(), 1, "{out}");
-        assert!(out.ends_with("\r\n\r\nok"), "{out}");
+        let statuses: Vec<_> = out.split("HTTP/1.1 ").skip(1).map(|r| &r[..3]).collect();
+        assert_eq!(statuses, ["503", "503", "200", "503"], "{out}");
+        assert_eq!(out.matches("\r\n\r\nok").count(), 1, "{out}");
+        // That the system has none is told once for as long as that is so, and each of
+        // those that it has cost their answer.
+        let told: Vec<_> = events
+            .try_iter()
+            .map(|event| match event {
+                ListenerEvent::NoThread { kind } => {
+                    assert_eq!(kind, io::ErrorKind::OutOfMemory);
+                    0
+                }
+                ListenerEvent::Refused {
+                    refusal: Refusal::Worker(NoWorker::NoThread(_)),
+                    total,
+                    ..
+                } => total,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(told, [0, 1, 2, 0, 3]);
+        assert_eq!(sink.refused(), 3);
     }
 
     /// A driver can be dropped where it only lets others run as well.

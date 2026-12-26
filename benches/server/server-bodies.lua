@@ -50,8 +50,8 @@
 --
 -- The checks: every upload has come to one of the three, the handler ran for each
 -- answer, and no more of them had a place at once than there are places. How the
--- refusals are spread is not judged. server_events counts failures that the server
--- told of, which a refusal can cause.
+-- refusals are spread is not judged. server_events counts what the server told of:
+-- each refusal, and failures that one can cause.
 --
 --   brokkr bench server-bodies --protocol h2 --connections 4 --depth 1,25,100
 --   brokkr bench server-bodies --protocol h2 --connections 4 --queue 8

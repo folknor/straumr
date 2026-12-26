@@ -92,6 +92,11 @@ impl Next {
         async move {
             let mut reply = task.await;
             // Before any layer sees it, since one may start the body itself.
+            // And one that turns this into a page of its own must not hide that there was no
+            // room.
+            if let Some(refusal) = reply.refusal() {
+                offload.whose.refused(refusal);
+            }
             reply.attach(offload);
             let failure = upload.failure().cloned();
             match reply.settled(upload, failure) {
@@ -140,6 +145,26 @@ impl App {
     /// log, for metrics, or for a check that is to come before all of these answers. For
     /// some of the routes alone there are [`Routes::layer`] and [`Route::layer`], which
     /// see none of them.
+    ///
+    /// What the server answers without the app meets no layer. If a log or a metric is to
+    /// be complete, take these from the [`ListenerEvent`](crate::ListenerEvent)s:
+    ///
+    /// - The answer to a head that is malformed, too large or too late, or declares more
+    ///   content than [`Limits::max_body`](crate::Limits::max_body): a `Failure` in
+    ///   [`Phase::Head`](crate::Phase::Head).
+    /// - The 500 in place of a reply that cannot be sent, as with an invalid header: a
+    ///   `Failure` in [`Phase::Response`](crate::Phase::Response). The layers have seen the
+    ///   reply that it replaces.
+    /// - The 503 in place of a reply whose synchronous body finds no worker: `Refused`. The
+    ///   same goes for that one.
+    /// - An HTTP/2 stream that is refused since work goes on for too many others: `Refused`
+    ///   with [`Refusal::Streams`](super::Refusal::Streams). No event tells of one that is
+    ///   refused since the server stops or the connection has lost its place.
+    /// - The preflight has no event.
+    ///
+    /// A driver of a single connection returns what ends that, and tells its
+    /// [`EventSink`](crate::EventSink) the rest. A [`sync_layer`](Self::sync_layer) that
+    /// finds no worker does not run, and only the layers outside it see the 503.
     ///
     /// ```
     /// use straumr_server::web::App;

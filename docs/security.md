@@ -90,9 +90,10 @@ limits.
   request that matches one of these. An unknown path is answered with 404 and a
   known one without the method with 405, ahead of any check in such a layer, so a client
   without credentials can find out which paths there are. A check that is to come
-  before that belongs in `App::layer`. With `App::rewrite_path` the routes, all layers
-  and the handler go by the new path alone. An app that is called by another one rewrites
-  it again, after the checks of the first.
+  before that belongs in `App::layer`. The server gives a few answers without any
+  layer, such as that to a malformed head, and tells its listener of them. With
+  `App::rewrite_path` the routes, all layers and the handler go by the new path alone. An
+  app that is called by another one rewrites it again, after the checks of the first.
   CORS is off by default (`permissive_cors` is opt-in). No layer sees a preflight that
   it answers.
   Compression is too. Once an app has turned it on with `App::compress`, the
@@ -254,7 +255,8 @@ the request, the request counts again while that code runs. This can temporarily
 put the connection over its limit. `App::max_workers` (256 by default)
 separately limits the synchronous handlers, layers and body sources that run on
 worker threads, across the app. On HTTP/2 all of them do, and a request that
-finds no free worker gets a `503`.
+finds no free worker gets a `503`. The server tells its listener of each request that it
+has no room for, see [Timeouts and errors](timeouts-and-errors.md#requests-without-room).
 
 ## Testing and verification
 

@@ -74,7 +74,7 @@ use super::{
     park::{Interest, Poller, Reason, Times},
 };
 use crate::{
-    BodyError, Cancelled, ListenerEvent, Phase, ServerConn,
+    BodyError, Cancelled, InvalidSetting, ListenerEvent, Phase, ServerConn,
     blocking::{
         ShutdownHandle, StopToken, Stream as _,
         endpoint::{self, Security},
@@ -207,7 +207,7 @@ impl Server {
     /// Check this application, listener set and admission policy before serving.
     /// Zero workers can deliberately exclude synchronous work. Zero timeouts
     /// expire immediately, even when only one kind of reply needs the budget.
-    pub fn validate(&self) -> io::Result<()> {
+    pub fn validate(&self) -> Result<(), InvalidSetting> {
         self.app.check_blocking()?;
         self.admission.validate_listeners(0, self.places.len())
     }
@@ -228,7 +228,8 @@ impl Server {
         self.events
             .stop
             .configure(self.config.transport.clocks.monotonic, self.admission);
-        let threads = super::Threads::new(self.worker_idle_timeout);
+        let events = self.events.sink.weak();
+        let threads = super::Threads::of_server(self.worker_idle_timeout, events);
         // Dropped however this ends, once the listener has cut off whoever is left.
         let (poller, _watcher) = Poller::start(
             self.config.transport.clocks.monotonic,
@@ -1742,10 +1743,7 @@ mod tests {
         let mut app = App::default();
         app.max_workers(0);
         let mut server = Server::new(app);
-        assert_eq!(
-            server.validate().unwrap_err().kind(),
-            ErrorKind::InvalidInput
-        );
+        assert_eq!(server.validate(), Err(InvalidSetting::NoListener));
         server = server.tcp(TcpListener::bind("127.0.0.1:0").unwrap());
         server.session_output = 0;
         assert_eq!(server.effective_session_output(), crate::BLOCK);
@@ -1770,7 +1768,8 @@ mod tests {
         assert_eq!(server.config.effective_heartbeat(), None);
         server.admission.accept_retry = Duration::ZERO;
         server.shutdown_handle().shutdown();
-        assert_eq!(server.serve().unwrap_err().kind(), ErrorKind::InvalidInput);
+        let refused = InvalidSetting::of(&server.serve().unwrap_err());
+        assert_eq!(refused, Some(InvalidSetting::NoAcceptRetry));
     }
 
     #[test]
@@ -1795,7 +1794,8 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let server = Server::new(app).tcp(listener);
         server.shutdown_handle().shutdown();
-        assert_eq!(server.serve().unwrap_err().kind(), ErrorKind::InvalidInput);
+        let refused = InvalidSetting::of(&server.serve().unwrap_err());
+        assert_eq!(refused, Some(InvalidSetting::RequestTimeoutWithoutTokio));
     }
 
     #[cfg(feature = "tokio")]
@@ -1817,7 +1817,9 @@ mod tests {
             panic!("accepted a Tokio deadline");
         };
         assert_eq!(error.phase, crate::Phase::Setup);
-        assert_eq!(error.error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(error.cause, crate::FailureCause::Application);
+        let refused = InvalidSetting::of(&error.error);
+        assert_eq!(refused, Some(InvalidSetting::RequestTimeoutWithoutTokio));
     }
 
     fn lent() -> Arc<Lent> {

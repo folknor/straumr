@@ -15,7 +15,10 @@ use std::{
 };
 #[cfg(feature = "web")]
 use std::{
-    sync::{Arc, Mutex, OnceLock, PoisonError, Weak},
+    sync::{
+        Arc, Mutex, OnceLock, PoisonError, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll, Waker},
 };
 
@@ -150,17 +153,17 @@ pub(crate) use straumr_tls::ALPN_H2;
 /// always among it: not every driver has the other one, and the TLS crate keeps
 /// `h2` from a handshake of TLS 1.2.
 #[cfg(feature = "tls")]
-pub(crate) fn listener_alpn(configured: &[Vec<u8>]) -> io::Result<Vec<Vec<u8>>> {
+pub(crate) fn listener_alpn(configured: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, crate::InvalidSetting> {
+    use crate::InvalidSetting;
     use straumr_tls::ALPN_HTTP_11;
     if configured.is_empty() {
         return Ok(vec![ALPN_HTTP_11.to_vec()]);
     }
-    let refused = |why| Err(io::Error::new(io::ErrorKind::InvalidInput, why));
     if configured.iter().any(|p| p != ALPN_HTTP_11 && p != ALPN_H2) {
-        return refused("this server only speaks h2 and http/1.1");
+        return Err(InvalidSetting::UnknownProtocol);
     }
     if !configured.iter().any(|p| p == ALPN_HTTP_11) {
-        return refused("this server cannot leave out http/1.1");
+        return Err(InvalidSetting::Http11Missing);
     }
     Ok(configured.to_vec())
 }
@@ -410,6 +413,8 @@ pub(crate) struct UploadState {
     loss: OnceLock<Kept>,
     /// The workers that write for a reader of the reply. One that is done is gone.
     workers: Mutex<Vec<Weak<Fate>>>,
+    /// It has been told that there was no room for the request.
+    refused: AtomicBool,
 }
 /// What a worker is told once its reader has gone: why, or None if whoever had
 /// that did not want the rest.
@@ -511,6 +516,11 @@ struct UploadFlow {
 
 #[cfg(feature = "web")]
 impl UploadState {
+    /// Whether whoever asks is the first to have a refusal of this request to tell. A
+    /// layer can answer one refusal with a call that is refused as well.
+    pub fn claim_refusal(&self) -> bool {
+        !self.refused.swap(true, Ordering::Relaxed)
+    }
     pub fn wire(framing: BodyFraming, total: Deadline, now: fn() -> Instant) -> Self {
         Self {
             flow: std::sync::Mutex::new(UploadFlow {

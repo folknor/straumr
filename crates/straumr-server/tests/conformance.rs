@@ -28,7 +28,7 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime},
 };
-use straumr_diagnostics::Event;
+use straumr_diagnostics::{Event, ServerRefusal};
 use straumr_server::{
     Admission, BodyError, BodyLimit, Clocks, ConnectionError, EventSink, ExchangeConfig,
     FailureCause, FinalStatus, HeadErrors, HeadTimeouts, ListenerEvent, Method, Phase, RequestHead,
@@ -155,6 +155,8 @@ struct Row {
     calls: usize,
     /// Failures the driver answered.
     failures: &'static [Failure],
+    /// Why a request found no room.
+    refused: &'static [ServerRefusal],
     /// The upload fails by a limit of the application's, not of HTTP.
     over: bool,
     /// The error that ended the connection: returned by a standalone driver,
@@ -191,6 +193,7 @@ const fn row(
         want: Want::Wire(want),
         calls,
         failures: &[],
+        refused: &[],
         over: false,
         ends: None,
         panics: None,
@@ -413,7 +416,7 @@ const ROWS: &[Row] = &[
     Row { needs: Needs::WebBody, ends: Some((Phase::Response, ErrorKind::Other)),
         want: Want::Cut("HTTP/1.1 200 OK\ncontent-length: 6\nDATE\n\nabcdef"),
         ..row("a stream that falls short", &["GET /short HTTP/1.1\nHost: a\n\n"], "", 1) },
-    Row { needs: Needs::Worker, max_workers: 0, ..row("no worker for the body is a 503, not a broken 200",
+    Row { needs: Needs::Worker, max_workers: 0, refused: &[ServerRefusal::Workers], ..row("no worker for the body is a 503, not a broken 200",
         &["GET /packed HTTP/1.1\nHost: a\nAccept-Encoding: gzip\n\nHEAD /packed HTTP/1.1\nHost: a\nAccept-Encoding: gzip\n\n"],
         "HTTP/1.1 503 Service Unavailable\ncontent-length: 0\nDATE\n\nHTTP/1.1 200 OK\ntransfer-encoding: chunked\nDATE\nvary: Accept-Encoding\ncontent-encoding: gzip\n\n", 2) },
     Row { needs: Needs::WebBody, max_workers: 1, ..row("a finished body has given its worker back",
@@ -1250,6 +1253,7 @@ fn talk(addr: SocketAddr, segments: &[Vec<u8>], end: End, queued: bool) -> Vec<u
 
 static SEEN: Mutex<Vec<Failure>> = Mutex::new(Vec::new());
 static REJECTED: AtomicUsize = AtomicUsize::new(0);
+static REFUSED: Mutex<Vec<ServerRefusal>> = Mutex::new(Vec::new());
 static PANICS: Mutex<Vec<Phase>> = Mutex::new(Vec::new());
 
 struct Outcome {
@@ -1260,6 +1264,7 @@ struct Outcome {
     events: Option<Vec<(Failure, FailureCause)>>,
     /// Those from the same channel.
     panics: Vec<Phase>,
+    refused: usize,
     leftover: Option<Vec<u8>>,
     /// Whether the stub's expectations were met.
     verified: Option<bool>,
@@ -1268,6 +1273,7 @@ impl Outcome {
     /// Wherever the driver has no channel, or nobody else may keep it open.
     fn new(out: Vec<u8>, events: Option<mpsc::Receiver<ListenerEvent>>) -> Self {
         let mut panics = Vec::new();
+        let mut refused = 0;
         let events = events.map(|events| {
             events
                 .iter()
@@ -1282,6 +1288,11 @@ impl Outcome {
                         cause,
                         ..
                     } => Some(((phase, error.kind()), cause)),
+                    ListenerEvent::Refused { total, .. } => {
+                        refused += 1;
+                        assert_eq!(total, refused as u64);
+                        None
+                    }
                     _ => None,
                 })
                 .collect()
@@ -1291,6 +1302,7 @@ impl Outcome {
             result: Ok(()),
             events,
             panics,
+            refused,
             leftover: None,
             verified: None,
         }
@@ -1529,6 +1541,10 @@ fn every_driver_serves_the_same_exchange() {
                 PANICS.lock().unwrap().push(phase);
                 return;
             }
+            Event::ServerRefused { cause, .. } => {
+                REFUSED.lock().unwrap().push(cause);
+                return;
+            }
             Event::ServerRejected { .. } => {
                 REJECTED.fetch_add(1, Ordering::SeqCst);
                 return;
@@ -1577,6 +1593,8 @@ fn every_driver_serves_the_same_exchange() {
                 assert_eq!(ends, row.ends, "{at}");
             }
             assert_eq!(seen, failures, "{at}");
+            let refused = std::mem::take(&mut *REFUSED.lock().unwrap());
+            assert_eq!(refused, row.refused, "{at}");
             if let Some(ended) = &ended {
                 let failure = row.ends.unwrap();
                 assert!(blamed(failure, ended.cause, false), "{at}: {ended:?}");
@@ -1585,6 +1603,7 @@ fn every_driver_serves_the_same_exchange() {
                 let (events, mut why): (Vec<_>, Vec<_>) = events.into_iter().unzip();
                 assert_eq!(events, failures, "{at}: events");
                 assert_eq!(got.panics, expected, "{at}: panics");
+                assert_eq!(got.refused, refused.len(), "{at}: refused");
                 // All drivers blame the same side, and the right one.
                 why.extend(ended.map(|e| e.cause));
                 let all = row.failures.iter().chain(&row.ends);

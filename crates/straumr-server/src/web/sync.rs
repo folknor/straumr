@@ -10,10 +10,10 @@ use super::{
     routes::Layer,
 };
 use crate::{
-    BodyLimit, Phase, Response,
-    events::Owing,
+    BodyLimit, Phase,
+    events::{Owing, WeakSink},
     exchange::{Reading, Writing},
-    failure::Failed,
+    failure::Shown,
     time::Deadline,
 };
 use futures_lite::{
@@ -91,19 +91,10 @@ impl Workers {
             return job(req);
         }
         let Some(permit) = self.permit() else {
-            return unavailable();
+            return NoWorker::Full.into();
         };
         launch(permit, req, whose, job).await
     }
-}
-pub(super) fn unavailable() -> Reply {
-    unavailable_response().into()
-}
-
-// The driver decorates late replacements itself. Only deadline expiry
-// forces a close. Neither path knows when capacity will return.
-pub(super) fn unavailable_response() -> Response {
-    Response::new(crate::failure::NO_CAPACITY)
 }
 
 thread_local! {
@@ -189,6 +180,10 @@ struct Pool {
     /// listed belongs to a [`Reserved`].
     spare: Mutex<Vec<Spare>>,
     ids: AtomicU64,
+    /// Those of the server whose threads these are. The process-wide default has none.
+    events: WeakSink,
+    /// The last thread that was asked for did not start.
+    refusing: Mutex<bool>,
     /// No thread can be started, as on a system that has run out of them.
     #[cfg(test)]
     barren: std::sync::atomic::AtomicBool,
@@ -223,10 +218,16 @@ impl Default for Threads {
 }
 impl Threads {
     pub fn new(idle_timeout: Duration) -> Self {
+        Self::of_server(idle_timeout, WeakSink::default())
+    }
+    /// The server hears if the system gives it no threads.
+    pub(crate) fn of_server(idle_timeout: Duration, events: WeakSink) -> Self {
         Self(Arc::new(Pool {
             idle_timeout,
             spare: Mutex::default(),
             ids: AtomicU64::new(0),
+            events,
+            refusing: Mutex::default(),
             #[cfg(test)]
             barren: false.into(),
         }))
@@ -277,6 +278,20 @@ impl Threads {
         })
     }
     fn start(&self) -> io::Result<Worker> {
+        let started = self.spawn();
+        let mut refusing = self
+            .0
+            .refusing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let before = std::mem::replace(&mut *refusing, started.is_err());
+        if !before && let Err(error) = &started {
+            // Under the lock, so that the events are in the order of the streaks.
+            self.0.events.no_thread(error.kind());
+        }
+        started
+    }
+    fn spawn(&self) -> io::Result<Worker> {
         #[cfg(test)]
         if self.0.barren.load(Ordering::Relaxed) {
             return Err(io::ErrorKind::OutOfMemory.into());
@@ -408,11 +423,10 @@ pub(crate) struct Offload {
 impl Offload {
     /// Reserve the worker before the head is sent, its place under the limit
     /// and its thread. A 200 cannot be taken back once its body turns out to
-    /// have nobody to write it. The error's cause is a [`NoWorker`].
-    pub fn admit(self) -> io::Result<Admitted> {
-        let permit = self.workers.permit().ok_or(NoWorker(None))?;
-        let thread = self.threads.reserve();
-        let thread = thread.map_err(|error| no_thread(&self.whose, error))?;
+    /// have nobody to write it.
+    pub fn admit(self) -> Result<Admitted, NoWorker> {
+        let permit = self.workers.permit().ok_or(NoWorker::Full)?;
+        let thread = self.threads.reserve().map_err(NoWorker::thread)?;
         Ok(Admitted {
             thread,
             permit,
@@ -429,28 +443,10 @@ pub(crate) struct Admitted {
     whose: Whose,
     ambient: Ambient,
 }
-/// Report it, and pass it on to whoever answers for want of the worker.
-fn no_thread(whose: &Whose, error: io::Error) -> NoWorker {
-    let busy = NoWorker(Some(Arc::new(error)));
-    whose.failure(Phase::Spawn, Failed::internal(busy.clone().into()));
-    busy
-}
-/// Wait for a place, and report it if the system has no thread for that.
-async fn admitted(limit: &Concurrency, stake: Stake, whose: &Whose) -> Result<Held, NoPlace> {
-    limit.turn(stake).await.inspect_err(|busy| {
-        if matches!(busy, NoPlace::NoThread(_)) {
-            whose.failure(Phase::Spawn, Failed::internal(busy.clone().into()));
-        }
-    })
-}
-/// The same with an upload that nobody reads before there is a place. It is parked
+/// Wait for a place with an upload that nobody reads before there is one. It is parked
 /// for as long: whoever has the place may need the room that it takes up.
-async fn admitted_with(
-    limit: &Concurrency,
-    body: &mut Body,
-    whose: &Whose,
-) -> Result<Held, NoPlace> {
-    let mut turn = std::pin::pin!(admitted(limit, Stake::Unread, whose));
+async fn admitted_with(limit: &Concurrency, body: &mut Body) -> Result<Held, NoPlace> {
+    let mut turn = std::pin::pin!(limit.turn(Stake::Unread));
     if let Some(done) = poll_once(turn.as_mut()).await {
         return done;
     }
@@ -460,34 +456,60 @@ async fn admitted_with(
     done
 }
 
-/// There is no worker to run a synchronous body: as many run as
-/// [`App::max_workers`] allows, or the system has no thread to give, which is
-/// then the [`source`](std::error::Error::source). It is the cause of the
+/// There is no worker for synchronous code. It is the cause of the
 /// [`io::Error`] from [`Reply::into_reader`] and
 /// [`Reply::into_blocking_reader`], and a handler or layer that returns that
 /// error answers 503.
-#[derive(Clone, Debug)]
-pub struct NoWorker(Option<Arc<io::Error>>);
+#[derive(Clone)]
+#[non_exhaustive]
+pub enum NoWorker {
+    /// As many run as [`App::max_workers`] allows.
+    Full,
+    /// The system has no thread to give.
+    NoThread(Arc<io::Error>),
+}
+impl NoWorker {
+    fn thread(error: io::Error) -> Self {
+        Self::NoThread(Arc::new(error))
+    }
+}
+impl std::fmt::Debug for NoWorker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Full => f.write_str("Full"),
+            Self::NoThread(error) => f.debug_tuple("NoThread").field(&Shown(error)).finish(),
+        }
+    }
+}
 impl std::fmt::Display for NoWorker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match &self.0 {
-            None => "every worker of the application is taken",
-            Some(_) => "no thread could be started for a worker",
+        f.write_str(match self {
+            Self::Full => "every worker of the application is taken",
+            Self::NoThread(_) => "no thread could be started for a worker",
         })
     }
 }
 impl std::error::Error for NoWorker {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.0.as_ref().map(|error| &**error as _)
+        match self {
+            Self::Full => None,
+            Self::NoThread(error) => Some(&**error),
+        }
     }
 }
 impl From<NoWorker> for io::Error {
     fn from(error: NoWorker) -> Self {
-        let kind = match &error.0 {
-            None => io::ErrorKind::WouldBlock,
-            Some(error) => error.kind(),
+        let kind = match &error {
+            NoWorker::Full => io::ErrorKind::WouldBlock,
+            NoWorker::NoThread(error) => error.kind(),
         };
         Self::new(kind, error)
+    }
+}
+/// A 503 with this as its [`refusal`](Reply::refusal).
+impl From<NoWorker> for Reply {
+    fn from(error: NoWorker) -> Self {
+        Self::refused(error)
     }
 }
 
@@ -649,10 +671,7 @@ async fn launch(
     let threads = req.threads.clone().unwrap_or_else(Threads::shared);
     let thread = match threads.reserve() {
         Ok(thread) => thread,
-        Err(error) => {
-            no_thread(&whose, error);
-            return unavailable();
-        }
+        Err(error) => return NoWorker::thread(error).into(),
     };
     let owing = whose.owing();
     let (tx, rx) = async_channel::bounded(1);
@@ -664,8 +683,11 @@ async fn launch(
     match rx.recv().await {
         Ok(Ok(reply)) => reply,
         Ok(Err(panic)) => panic.resume(),
-        // No worker ever ran it.
-        Err(_) => unavailable(),
+        // The thread has ended before the job began.
+        Err(_) => {
+            let error = "the thread ended before its work began";
+            NoWorker::thread(io::Error::other(error)).into()
+        }
     }
 }
 
@@ -740,7 +762,7 @@ impl Routes {
             move |workers, mut req, leave, whose| {
                 let (parallel, handler) = (parallel.clone(), Arc::clone(&handler));
                 async move {
-                    let held = match admitted_with(&parallel, &mut req.body, &whose).await {
+                    let held = match admitted_with(&parallel, &mut req.body).await {
                         Ok(held) => held,
                         Err(busy) => return busy.into(),
                     };
@@ -775,13 +797,13 @@ impl Routes {
                 let (parallel, handler) = (parallel.clone(), Arc::clone(&handler));
                 async move {
                     let Some(seat) = parallel.seat() else {
-                        return unavailable();
+                        return NoPlace::Full.into();
                     };
                     let data = match req.body.receive(leave.holds()).await {
                         Ok(data) => data,
                         Err(error) => return error.into(),
                     };
-                    let held = match admitted(&parallel, Stake::Whole(seat), &whose).await {
+                    let held = match parallel.turn(Stake::Whole(seat)).await {
                         Ok(held) => held,
                         Err(busy) => return busy.into(),
                     };
@@ -815,7 +837,7 @@ impl Routes {
 }
 
 impl App {
-    /// A route with a plain, blocking handler. It returns a [`Response`], a
+    /// A route with a plain, blocking handler. It returns a [`Response`](crate::Response), a
     /// [`Reply`], or a [`Result`] of either with an [`io::Error`] or a
     /// [`BodyError`](crate::BodyError), so `?` works.
     ///
@@ -1336,7 +1358,7 @@ pub(super) fn pipe(
 #[cfg(test)]
 mod pipe_tests {
     use super::*;
-    use crate::FinalStatus;
+    use crate::{FinalStatus, Response};
     use futures_lite::{AsyncReadExt, future::or};
 
     const SOON: Duration = Duration::from_secs(5);
@@ -1537,7 +1559,7 @@ mod pipe_tests {
 #[cfg(all(test, feature = "tokio", feature = "compression"))]
 mod tests {
     use super::*;
-    use crate::{FinalStatus, Method, OwnedRequestHead};
+    use crate::{FinalStatus, Method, OwnedRequestHead, Response};
     use futures_lite::AsyncReadExt;
     use tokio::runtime::{Builder, Handle, Runtime};
 
@@ -1666,7 +1688,7 @@ mod tests {
     #[test]
     fn a_missing_worker_is_recognised_through_a_pipe() {
         for (error, status) in [
-            (io::Error::from(NoWorker(None)), 503),
+            (io::Error::from(NoWorker::Full), 503),
             (io::ErrorKind::WouldBlock.into(), 500),
             (io::Error::new(io::ErrorKind::Interrupted, "x"), 500),
         ] {

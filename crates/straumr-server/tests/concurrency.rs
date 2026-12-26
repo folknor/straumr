@@ -11,7 +11,7 @@ use std::{
 use straumr_server::{
     BodyLimit, Cancelled, FailureCause, FinalStatus, ListenerEvent, Method, Phase, Response,
     blocking::ShutdownHandle,
-    web::{App, Concurrency, Request, blocking::Server},
+    web::{App, Concurrency, NoPlace, Refusal, Request, blocking::Server},
 };
 use straumr_test_support::Peer;
 
@@ -147,7 +147,7 @@ fn routes_share_a_limit_and_wait_without_a_thread() {
     loop {
         let refused = limit.acquire();
         let refused = futures_lite::future::block_on(futures_lite::future::poll_once(refused));
-        if matches!(refused, Some(Err(straumr_server::web::NoPlace::Full))) {
+        if matches!(refused, Some(Err(NoPlace::Full))) {
             break;
         }
         assert!(start.elapsed() < TIME, "they do not wait");
@@ -275,7 +275,7 @@ fn whoever_waits_on_tokio_takes_no_worker_and_may_leave() {
         }
         // Both are in the queue, and that is all it takes.
         let full = limit.acquire().await.unwrap_err();
-        assert!(matches!(full, straumr_server::web::NoPlace::Full));
+        assert!(matches!(full, NoPlace::Full));
         assert_eq!(ask(Method::GET, "").await.response().status(), 204);
         drop(leaves);
         drop(place);
@@ -289,7 +289,7 @@ fn whoever_waits_on_tokio_takes_no_worker_and_may_leave() {
 /// nothing is done for it.
 #[test]
 fn a_client_that_leaves_gives_up_its_place_in_the_queue() {
-    use straumr_server::web::{NoPlace, OnDisconnect};
+    use straumr_server::web::OnDisconnect;
     let limit = Concurrency::with_queue(1, 1, Duration::MAX);
     let place = limit.acquire_blocking().unwrap();
     let (ran, seen) = mpsc::channel();
@@ -497,4 +497,6 @@ fn a_handler_without_a_place_answers_503() {
     let reply = app.call_blocking(request.body("").unwrap());
     assert_eq!(reply.response().status(), 503);
     assert_eq!(reply.error().map(std::io::Error::kind), None::<ErrorKind>);
+    let refusal = reply.refusal().unwrap();
+    assert!(matches!(refusal, Refusal::Place(NoPlace::Full)));
 }

@@ -40,8 +40,9 @@ use super::{
     h2,
 };
 use crate::{
-    Cancelled, ConnectionError, EventSink, ListenerEvent, Phase,
+    Cancelled, ConnectionError, EventSink, InvalidSetting, ListenerEvent, Phase,
     admission::{AcceptBackoff, AdmissionQueue, Demand, Places, Stage},
+    events::Counts,
     failure::{CutShort, Failed, departed, silent},
     time::{Deadline, expired, left},
 };
@@ -52,7 +53,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         mpsc::SyncSender,
     },
     task::{Context, Poll},
@@ -944,9 +945,7 @@ impl App {
                 return reply;
             }
             straumr_diagnostics::report!(straumr_diagnostics::Event::ServerRequestTimeout);
-            let mut reply = super::Reply::from(super::sync::unavailable_response().close());
-            reply.trouble().timed_out = true;
-            reply
+            super::Reply::late()
         });
     }
 }
@@ -989,21 +988,23 @@ impl<S> Drop for StopOnDrop<'_, S> {
 /// Counts what a server has turned away or could not tell. Clones can outlive
 /// the server, and do not keep its event channel open.
 #[derive(Clone, Default)]
-pub struct AdmissionStats {
-    rejected: Arc<AtomicU64>,
-    dropped: Arc<AtomicU64>,
-}
+pub struct AdmissionStats(Arc<Counts>);
 
 impl AdmissionStats {
     /// Accepted sockets refused during admission, including queued ones
     /// discarded on shutdown.
     pub fn rejected(&self) -> u64 {
-        self.rejected.load(Ordering::Relaxed)
+        self.0.rejected.load(Ordering::Relaxed)
+    }
+    /// The requests that there was no room for, see [`ListenerEvent::Refused`]. They are
+    /// counted without a channel too.
+    pub fn refused(&self) -> u64 {
+        self.0.refused.load(Ordering::Relaxed)
     }
     /// Events that the channel of [`Server::with_events`] had no room or no
     /// receiver for.
     pub fn dropped_events(&self) -> u64 {
-        self.dropped.load(Ordering::Relaxed)
+        self.0.dropped.load(Ordering::Relaxed)
     }
 }
 
@@ -1032,20 +1033,21 @@ pub struct Server {
 }
 impl Server {
     pub fn new(app: App) -> Self {
+        let admission_stats = AdmissionStats::default();
         Self {
             app: Arc::new(app),
             config: Config::default(),
             admission: crate::Admission::default(),
             listener: 0,
             worker_idle_timeout: crate::DEFAULT_WORKER_IDLE_TIMEOUT,
-            admission_stats: AdmissionStats::default(),
-            events: EventSink::default(),
+            events: EventSink::counting(Arc::clone(&admission_stats.0)),
+            admission_stats,
         }
     }
     /// Check admission and the range of listener numbers for this many
     /// listeners. Zero workers can deliberately exclude synchronous work.
     /// A zero timeout expires immediately.
-    pub fn validate(&self, count: usize) -> io::Result<()> {
+    pub fn validate(&self, count: usize) -> Result<(), InvalidSetting> {
         self.admission.validate_listeners(self.listener, count)
     }
 
@@ -1058,18 +1060,11 @@ impl Server {
     /// [`EventSink`].
     #[must_use]
     pub fn with_events(mut self, tx: SyncSender<ListenerEvent>) -> Self {
-        self.events = EventSink::counting(tx, Arc::clone(&self.admission_stats.dropped));
+        self.events = self.events.with_channel(tx);
         self
     }
     fn reject(&self, id: u64, peer: Peer, listener: usize) {
-        let rejected = &self.admission_stats.rejected;
-        let total = rejected.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-        self.events.emit(ListenerEvent::Rejected {
-            id,
-            peer,
-            listener,
-            total,
-        });
+        self.events.reject(id, peer, listener);
     }
     /// Obtain a live counter before transferring the server to its driver.
     pub fn admission_stats(&self) -> AdmissionStats {
@@ -1192,7 +1187,7 @@ impl Server {
         // This loop alone gives places away. Others only make room.
         let free = || pressure.lock().free(limit);
         let accept = Arc::new(accept);
-        let threads = Threads::new(self.worker_idle_timeout);
+        let threads = Threads::of_server(self.worker_idle_timeout, self.events.weak());
         let mut id = 0u64;
         tokio::pin!(shutdown);
         let mut signal = StopOnDrop {
@@ -1997,15 +1992,9 @@ async fn idle_buffers_expire_even_with_empty_lines_ready() {
 fn listener_settings_use_the_last_number() {
     let mut server = Server::new(App::default());
     server.listener = usize::MAX;
-    for (count, field) in [(0, "at least one listener"), (2, "Server::listener")] {
-        let error = server.validate(count).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        assert!(error.to_string().contains(field));
-    }
+    assert_eq!(server.validate(0), Err(InvalidSetting::NoListener));
+    assert_eq!(server.validate(2), Err(InvalidSetting::ListenerNumbers));
     server.validate(1).unwrap();
     server.admission.accept_retry = Duration::ZERO;
-    assert_eq!(
-        server.validate(1).unwrap_err().kind(),
-        io::ErrorKind::InvalidInput
-    );
+    assert_eq!(server.validate(1), Err(InvalidSetting::NoAcceptRetry));
 }

@@ -66,6 +66,7 @@ fn every_public_error_can_be_sent_and_shared() {
     error::<straumr_server::ConnectionError>();
     error::<straumr_server::ContentError>();
     error::<straumr_server::HandoffRefused>();
+    error::<straumr_server::InvalidSetting>();
     error::<straumr_server::ListenerError>();
     error::<straumr_server::Http2Error>();
     error::<straumr_server::blocking::BufferedFinalRequired>();
@@ -75,6 +76,7 @@ fn every_public_error_can_be_sent_and_shared() {
     error::<straumr_server::web::NoPlace>();
     error::<straumr_server::web::NoValue>();
     error::<straumr_server::web::NoWorker>();
+    error::<straumr_server::web::Refusal>();
     error::<straumr_server::web::extract::PathError>();
     error::<straumr_server::web::forwarded::WalkError>();
 

@@ -88,8 +88,8 @@ impl std::fmt::Display for BufferedFinalRequired {
 impl std::error::Error for BufferedFinalRequired {}
 
 use crate::{
-    BodyError, BodyFraming, BodyLimit, Cancelled, ConnectionError, EventSink, Phase, RequestHead,
-    Response, ServerConn, UploadLimit,
+    BodyError, BodyFraming, BodyLimit, Cancelled, ConnectionError, EventSink, InvalidSetting,
+    Phase, RequestHead, Response, ServerConn, UploadLimit,
     events::Whose,
     exchange::{
         BLOCK, BodyBudget, Exchange, Head, HeadFailure, UploadPump, UploadStep, declared_length,
@@ -188,23 +188,17 @@ impl Config {
     /// also requires [Server::serve_with_context], which receives cancellation.
     /// A zero timeout is an immediate deadline, including for writes and
     /// collection. A request without a body needs no collection time.
-    pub fn validate(&self) -> io::Result<()> {
+    pub fn validate(&self) -> Result<(), InvalidSetting> {
         self.admission.validate()?;
         if self.cancel_on_disconnect && self.exchange.keep_alive {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "cancel_on_disconnect requires exchange.keep_alive to be false",
-            ));
+            return Err(InvalidSetting::CancelWithKeepAlive);
         }
         Ok(())
     }
 
-    pub(crate) fn validate_simple(self) -> io::Result<()> {
+    pub(crate) fn validate_simple(self) -> Result<(), InvalidSetting> {
         if self.cancel_on_disconnect {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "cancel_on_disconnect requires Server::serve_with_context",
-            ));
+            return Err(InvalidSetting::CancelWithoutContext);
         }
         Ok(())
     }
@@ -264,7 +258,7 @@ where
     let driver = Driver::new(config, start, None, whose);
     let served = config
         .validate_simple()
-        .map_err(Failed::application)
+        .map_err(Failed::from)
         .and_then(|()| driver.drive(&mut stream, &|head, _| simple(handler(head))));
     // There is nothing to report any more.
     drop(events);

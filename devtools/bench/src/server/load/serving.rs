@@ -88,8 +88,9 @@ impl Serving {
         })
     }
 
-    /// Stop, and see that the server had nothing to tell of but what may be. The
-    /// number of its events.
+    /// Stop, and see that the server had nothing to tell of but what may be: refusals and
+    /// what they cause, if there may be `failures`. The number of its events, as far as the
+    /// channel had room.
     fn finish(self, failures: bool) -> Result<usize, Failure> {
         (self.stop)();
         let left = self
@@ -101,8 +102,10 @@ impl Serving {
             return Err(format!("the server gave up on {left} connections"));
         }
         let events: Vec<_> = self.events.try_iter().collect();
-        let allowed =
-            |event: &ListenerEvent| failures && matches!(event, ListenerEvent::Failure { .. });
+        let allowed = |event: &ListenerEvent| {
+            use ListenerEvent::{Failure, Refused};
+            failures && matches!(event, Failure { .. } | Refused { .. })
+        };
         if let Some(event) = events.iter().find(|event| !allowed(event)) {
             return Err(format!(
                 "the server told of {} events, such as {event:?}",

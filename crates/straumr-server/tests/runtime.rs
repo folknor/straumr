@@ -1,7 +1,7 @@
 #![cfg(all(feature = "web", feature = "tokio"))]
 use std::{io, time::Duration};
 use straumr_server::{
-    BodyLimit, EventSink, Response,
+    BodyLimit, EventSink, InvalidSetting, Response,
     web::{
         runtime::{self, Server},
         *,
@@ -1737,6 +1737,8 @@ async fn invalid_listener_ranges_fail_before_serving() {
         .await
         .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    let refused = InvalidSetting::of(&error);
+    assert_eq!(refused, Some(InvalidSetting::NoListener));
     let mut server = Server::new(App::default());
     server.listener = usize::MAX;
     let a = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1746,6 +1748,8 @@ async fn invalid_listener_ranges_fail_before_serving() {
         .await
         .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    let refused = InvalidSetting::of(&error);
+    assert_eq!(refused, Some(InvalidSetting::ListenerNumbers));
 }
 
 #[tokio::test(flavor = "current_thread")]

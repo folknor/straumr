@@ -819,8 +819,18 @@ fn listener_configuration_precedes_address_resolution() {
     for (monitor, persistent, retry, fault) in [
         (false, true, Duration::MAX, None),
         (true, false, Duration::from_nanos(1), None),
-        (false, false, Duration::ZERO, Some("accept_retry")),
-        (true, true, Duration::MAX, Some("cancel_on_disconnect")),
+        (
+            false,
+            false,
+            Duration::ZERO,
+            Some(InvalidSetting::NoAcceptRetry),
+        ),
+        (
+            true,
+            true,
+            Duration::MAX,
+            Some(InvalidSetting::CancelWithKeepAlive),
+        ),
     ] {
         let mut config = Config {
             cancel_on_disconnect: monitor,
@@ -833,19 +843,23 @@ fn listener_configuration_precedes_address_resolution() {
         config.transport.connection_timeout = Some(Duration::ZERO);
         config.exchange.head_timeouts.head = Duration::ZERO;
         config.admission.handshake_timeout = Duration::ZERO;
-        assert_eq!(config.validate_simple().is_err(), monitor);
-        let Some(field) = fault else {
+        let simple = config.validate_simple().err();
+        assert_eq!(
+            simple,
+            monitor.then_some(InvalidSetting::CancelWithoutContext)
+        );
+        let Some(fault) = fault else {
             config.validate().unwrap();
             continue;
         };
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         for error in [
-            config.validate().unwrap_err(),
+            config.validate().unwrap_err().into(),
             Server::bind(Unreachable, config).err().unwrap(),
             Server::from_listener(listener, config).err().unwrap(),
         ] {
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-            assert!(error.to_string().contains(field));
+            assert_eq!(InvalidSetting::of(&error), Some(fault));
         }
     }
 }

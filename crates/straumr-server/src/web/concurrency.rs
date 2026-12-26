@@ -1,7 +1,10 @@
 //! A limit on how much of an application runs at once, whose callers can wait
 //! their turn.
 use super::{Reply, Threads, sync};
-use crate::time::{Deadline, MAX_WAIT};
+use crate::{
+    failure::Shown,
+    time::{Deadline, MAX_WAIT},
+};
 use futures_lite::future::block_on;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -431,7 +434,7 @@ impl Drop for Turn<'_> {
 
 /// There is no place under a [`Concurrency`] limit. A handler or layer that
 /// returns this, or an [`io::Error`] with it as its cause, answers 503.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub enum NoPlace {
     /// All are taken, and as many wait as may.
@@ -440,6 +443,15 @@ pub enum NoPlace {
     TimedOut,
     /// The system has no thread to give that would keep the time of the wait.
     NoThread(Arc<io::Error>),
+}
+impl fmt::Debug for NoPlace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Full => f.write_str("Full"),
+            Self::TimedOut => f.write_str("TimedOut"),
+            Self::NoThread(error) => f.debug_tuple("NoThread").field(&Shown(error)).finish(),
+        }
+    }
 }
 impl fmt::Display for NoPlace {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -468,10 +480,10 @@ impl From<NoPlace> for io::Error {
         Self::new(kind, error)
     }
 }
-/// A 503, without the error in it: nothing has failed.
+/// A 503 with this as its [`refusal`](Reply::refusal).
 impl From<NoPlace> for Reply {
-    fn from(_: NoPlace) -> Self {
-        sync::unavailable()
+    fn from(error: NoPlace) -> Self {
+        Self::refused(error)
     }
 }
 
@@ -754,6 +766,11 @@ mod tests {
         let reply = Reply::from(io::Error::from(error));
         assert_eq!(reply.response().status(), 503);
         assert!(reply.error().is_none());
+        let refusal = reply.refusal().unwrap();
+        assert!(matches!(
+            refusal,
+            super::super::Refusal::Place(NoPlace::NoThread(_))
+        ));
         assert_eq!(counts(&limit), (1, 0, 0));
         // The next one finds a keeper again.
         threads.set_barren(false);

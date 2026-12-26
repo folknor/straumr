@@ -5,7 +5,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use straumr_server::blocking::{Config, Decision, Server, Stream, serve_connection};
-use straumr_server::{BodyError, BodyLimit, ListenerEvent, Phase, RequestHead, Response};
+use straumr_server::{
+    BodyError, BodyLimit, FailureCause, InvalidSetting, ListenerEvent, Phase, RequestHead, Response,
+};
 use straumr_test_support::Peer;
 
 type Answer = Decision<fn(Result<Vec<u8>, BodyError>) -> Response>;
@@ -346,6 +348,42 @@ fn test_unaccepted_expectation_and_oversize_never_send_continue() {
     }
     stop.shutdown();
     join.join().unwrap();
+}
+
+/// Whichever way a setting comes in, the reason is found in the same way.
+#[test]
+fn a_setting_that_cannot_be_used_is_found_in_the_error() {
+    let handler = |_: &RequestHead<'_>| -> Answer { panic!("nothing is served") };
+    let config = Config {
+        cancel_on_disconnect: true,
+        ..Config::default()
+    };
+    let listening = Server::bind("127.0.0.1:0", config).unwrap();
+    let served = listening.serve(handler).unwrap_err();
+    let driven = serve_connection(
+        SlowWriter { request: GET },
+        config,
+        straumr_server::blocking::ConnectionInfo::default(),
+        straumr_server::EventSink::default(),
+        handler,
+    )
+    .unwrap_err();
+    assert_eq!(driven.cause, FailureCause::Application);
+    for error in [served, driven.error] {
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        let setting = InvalidSetting::of(&error);
+        assert_eq!(setting, Some(InvalidSetting::CancelWithoutContext));
+    }
+    #[cfg(feature = "stub")]
+    {
+        let error = straumr_server::stub::Stub::start_with_config(vec![], config).err();
+        let setting = InvalidSetting::of(&error.unwrap());
+        assert_eq!(setting, Some(InvalidSetting::CancelWithoutContext));
+    }
+    assert_eq!(
+        InvalidSetting::of(&io::ErrorKind::InvalidInput.into()),
+        None
+    );
 }
 
 #[test]

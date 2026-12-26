@@ -123,6 +123,19 @@ breaking: raise the requirements on all straumr crates together.
   path than the one that was sent, before the routes and all layers and without a redirect.
   `app.rewrite_path(|path| path.trim_end_matches('/').into())` makes `/news/` the same as
   `/news`. Added `OwnedRequestHead::set_path`.
+- **straumr-server** and **straumr-diagnostics**: The web servers tell of each request that they have
+  no worker, no place under a `Concurrency` or no HTTP/2 stream for, as `ListenerEvent::Refused` with a
+  `web::Refusal`, and count them in `refused()`. A layer has the reason in `Reply::refusal()`.
+  `ListenerEvent::NoThread` says that the system gives the server no more threads, which nobody
+  heard of from a `Concurrency` that a handler asked itself. **Breaking changes**: `web::NoWorker` is an
+  enum, `Full` or `NoThread` with the error of the system, and turns into a `Reply`. A
+  request that finds no thread is no longer a `Failure` in `Phase::Spawn`, but `Refused`.
+  Diagnostics have the event `ServerRefused`.
+- **straumr-server**: **Breaking change**: every `validate` returns an `InvalidSetting`, one variant
+  for each reason, in place of an `io::Error`. `InvalidSetting::of` finds it in what
+  binding, serving, a driver of one connection or `tls::Acceptor` fails with. A handshake that
+  has settled on HTTP/2 for a driver without it is `FailureCause::Application`, in place of
+  `Internal`.
 - **straumr-server**: `Body::watch` shows a `BodyWatch` the bytes of a request body as they are
   read, for a layer that counts or hashes them. It is told of a good end, and dropped without that if
   the body breaks off.

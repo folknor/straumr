@@ -71,9 +71,12 @@ a zero body budget still lets a request through if it has no body.
 Check listener settings with `blocking::Config::validate()`,
 `web::blocking::Server::validate()` or `web::runtime::Server::validate(count)`.
 The last takes the number of listeners. The servers also check automatically.
-`blocking::Server` checks before binding. Its `cancel_on_disconnect` needs
-`exchange.keep_alive` off and a handler passed to `serve_with_context`.
-Listener setup errors for these settings have kind `InvalidInput`.
+`blocking::Server` checks its `Config` before binding. Its `cancel_on_disconnect` needs
+`exchange.keep_alive` off and a handler passed to `serve_with_context`, which only
+serving can tell. `validate` returns an `InvalidSetting`, whose variants are the reasons.
+A server that fails to bind or to serve because of one, a `tls::Acceptor` that cannot be made of its
+ALPN list, and a driver of a single connection give an `io::Error` of the kind
+`InvalidInput`, and `InvalidSetting::of(&error)` finds the same reason in it.
 
 | Setting | Default | What it counts |
 | --- | --- | --- |
@@ -90,7 +93,7 @@ Listener setup errors for these settings have kind `InvalidInput`.
 | `blocking::Config::body_timeout` | 30 s | Total time to collect an admitted request body, including interim responses. |
 | `web::Config::upload_timeout` | 30 s | Wait for each `straumr_server::BLOCK` bytes (16 KiB) of decoded request body progress. It runs from a read that finds nothing until the next bytes or the end of the body come, also if that read was given up, for example by a `select`. It is checked when something comes or the body is read again. On HTTP/2 it no longer counts once the handler has answered. |
 | `web::Config::upload_total` | `None` | Total time to read a request body. |
-| `web::Concurrency::with_queue` (`timeout`) | set by the caller | Wait for a place under the limit, until one is given to this caller. If none is in time, the answer is 503. `connection_timeout` and `drain_timeout` count this wait as well. |
+| `web::Concurrency::with_queue` (`timeout`) | set by the caller | Wait for a place under the limit, until one is given to this caller. If none is in time, the answer is 503, and the server reports [`Refused`](#requests-without-room). `connection_timeout` and `drain_timeout` count this wait as well. |
 | `web::Config::silence` | 60 s | Per-read silence limit for async response body sources (including filters). |
 | `web::Config::heartbeat` | 15 s | Interval for automatic SSE heartbeats on quiet async event streams (shortened to half of `silence` if smaller; `Duration::MAX` disables heartbeats). |
 | `web::Config::idle_buffer_timeout` | 1 s | Time to retain connection buffers while idle between keep-alive requests before shrinking them. |
@@ -347,7 +350,9 @@ fn report(error: &dyn std::error::Error) -> String {
   - `straumr-proxy`: `ConnectError` carries the terminal `error`, `route`
     (`RouteTaken`), and `earlier` `FailedRoute`s.
   - `straumr-server`: `FailureCause` and `Phase` on `ConnectionError` and
-    `ListenerEvent::Failure`; `BodyError::of(&io_err)` on request body reads.
+    `ListenerEvent::Failure`; `BodyError::of(&io_err)` on request body reads;
+    `InvalidSetting::of(&io_err)` on what fails before anybody is served;
+    `Reply::refusal()` for why a request found no room.
 
 On HTTP/2 a failure of one request is reported like that of a connection, with the
 `id` of the connection, which goes on. A client that cancels a request is
@@ -596,7 +601,8 @@ Some events say what no error does:
   refused it.
 - `ThreadStartFailed`: the system refused a thread. `name` says which, without the
   `straumr-` that the names of all threads here begin with. Whatever needed it reports its
-  own failure, or goes on without it.
+  own failure, or goes on without it. This comes for each thread. A web server tells its own
+  listener of it as well, as `NoThread`, once until a thread has started again.
 - `RsaFault`, at `Error`: a private RSA operation gave a wrong result, which was not
   released. The key is damaged in memory, or the machine miscomputed.
 - `TlsInstalledRootsSkipped`: so many files or entries of the system's trust store could
@@ -617,7 +623,7 @@ Every server listener accepts a bounded `mpsc::SyncSender<ListenerEvent>` via
 and returns the connection-ending `ConnectionError` directly, never both).
 Sending is non-blocking (`try_send`): a slow or dropped receiver loses events
 without blocking the server, and `dropped_events()` (on `ShutdownHandle`,
-`web::runtime::Server`, or `EventSink`) counts overflows.
+`web::runtime::AdmissionStats`, or `EventSink`) counts overflows.
 
 ```rust,no_run
 use std::{net::TcpListener, sync::mpsc};
@@ -651,9 +657,10 @@ its own. A client that leaves in the middle of its upload, and takes the request
 is one event.
 
 Every `ListenerEvent` emitted by `straumr-server` (`Rejected`, `AcceptFailed`, `AcceptRetry`,
-`Failure`, `Panicked`, `LingerLimit`) is also reported in redacted form to
+`Failure`, `Panicked`, `LingerLimit`, `Refused`) is also reported in redacted form to
 `straumr-diagnostics` (`ServerRejected`, `ServerAcceptFailed`, `ServerAcceptRetry`, `ServerFailed`,
-`ServerPanicked`, `ServerLingerLimit`). Use `straumr-diagnostics` for unified
+`ServerPanicked`, `ServerLingerLimit`, `ServerRefused`). The one exception is `NoThread`, since
+`ThreadStartFailed` has said so there already. Use `straumr-diagnostics` for unified
 stack-wide metrics and logs, and `with_events` when you need the server's
 `Peer`, `FailureCause`, or full `io::Error` cause chain.
 
@@ -668,3 +675,31 @@ error, as a `ListenerError`.
 a recoverable wait failure. Both poll events go directly to diagnostics.
 `ServerFailed.cause` preserves the failure category without payloads.
 Application and internal failures log at Warn, other connection failures at Debug.
+
+#### Requests without room
+
+`Rejected` is about a connection that got no place on the server. A request can find no
+room as well: no worker under `App::max_workers`, no thread to make one, no place under a
+`Concurrency` limit, or, on HTTP/2, no stream, because work goes on for others that the client
+has cancelled. It gets a 503, or its stream is refused before the application sees it. That is
+no failure of anybody's code, so there is no `Failure` for it but a `Refused`, with a
+`web::Refusal` that says which of these it was. `refused()` counts them, on
+`ShutdownHandle`, `web::runtime::AdmissionStats` or `EventSink`, with or without a channel.
+
+Each request counts once, for the first reason that comes up. A layer finds that reason in
+`Reply::refusal()`, by which it knows this 503 from one of the application's own, and may answer
+with something else: the request still counts. So the count is that of requests that the server
+or its limits had no room for, and not that of the 503s that were sent. These do not count:
+
+- a `NoPlace` or `NoWorker` that the application deals with itself, and a call of another `App`
+  within a handler whose reply it does not use
+- a wait that is given up, because the client has left or the time for the request is over. If
+  that comes at the same moment as the refusal, either can be first
+- a stream that is refused since the server stops or the connection has lost its place
+- an upload that found no thread to be received on. That is a `Failure` in `Phase::Body`, with
+  `BodyError::NoThread`
+
+`NoThread` says that the system gives a web server no more threads. The server goes on: what
+needs one is refused or tried again after `poll_retry`. It comes once, and again only
+after a thread has started in between. It is about the threads of this server alone, and not about
+those that `Threads::default` or `Request::set_threads` gives to work outside of it.

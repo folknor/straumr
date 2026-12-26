@@ -1,5 +1,5 @@
 use super::{
-    NoValue, Threads, Upgraded, Values, blocking,
+    NoPlace, NoValue, NoWorker, Refusal, Threads, Upgraded, Values, blocking,
     chunks::Chunks,
     filter::{Awaited, BodyFilter, BodyReader, Chain, Destination, Filtered, Work, broken_off},
     sse, sync,
@@ -335,8 +335,10 @@ pub(super) struct Trouble {
     /// The first filter that failed ahead of the head, while the answer to a
     /// failed upload was completed.
     pub(super) spoiled: Option<io::Error>,
+    /// There was no room for the request, or this is what came of one within it.
+    refusal: Option<Refusal>,
     /// The time for the request was over, and this is what came of it.
-    pub(super) timed_out: bool,
+    timed_out: bool,
     /// How the upload failed of the request that this answers, as seen by
     /// whoever has the reply now.
     upload: Option<BodyError>,
@@ -480,21 +482,21 @@ impl From<crate::RefusalStatus> for Reply {
 /// A 500, or the [`status`](BodyError::status) of a [`BodyError`] if the error
 /// is that of a request body, see [`BodyError::of`]. No other error is taken for
 /// the client's fault, whatever its kind. Logging layers find it in
-/// [`Reply::error`]. A [`NoWorker`](super::NoWorker) or
-/// [`NoPlace`](super::NoPlace) is no failure of the handler: it gives the 503
-/// without a cause that every other part of a request gives that finds no worker
-/// or no place.
+/// [`Reply::error`]. A [`NoWorker`] or [`NoPlace`] is no failure of the handler: it gives
+/// the 503 that every other part of a request gives that finds no worker or no place, and
+/// is the [`refusal`](Reply::refusal) then.
 impl From<io::Error> for Reply {
     fn from(error: io::Error) -> Self {
         if let Some(body) = BodyError::of(&error) {
             let status = body.status();
             return Self::failed(status, error);
         }
-        if error
-            .get_ref()
-            .is_some_and(|e| e.is::<sync::NoWorker>() || e.is::<super::NoPlace>())
-        {
-            return sync::unavailable();
+        let payload = error.get_ref();
+        if let Some(none) = payload.and_then(|e| e.downcast_ref::<NoWorker>()) {
+            return none.clone().into();
+        }
+        if let Some(none) = payload.and_then(|e| e.downcast_ref::<NoPlace>()) {
+            return none.clone().into();
         }
         Self::failed(crate::FinalStatus::INTERNAL_SERVER_ERROR, error)
     }
@@ -595,6 +597,21 @@ impl Reply {
         reply.trouble().error = Some(error);
         reply
     }
+    /// The one answer of the web layer to whoever finds no room.
+    pub(super) fn refused(refusal: impl Into<Refusal>) -> Self {
+        let mut reply = Self::from(Response::new(crate::failure::NO_CAPACITY));
+        reply.trouble().refusal = Some(refusal.into());
+        reply
+    }
+    /// The answer to a request whose time is over. What still runs for it must not hold
+    /// up another one, so this closes.
+    #[cfg(feature = "tokio")]
+    pub(super) fn late() -> Self {
+        let status = crate::FinalStatus::SERVICE_UNAVAILABLE;
+        let mut reply = Self::from(Response::new(status).close());
+        reply.trouble().timed_out = true;
+        reply
+    }
     /// The answer to an `upload` that is over the limit of its route. That is no
     /// failure of the upload, but this does not answer for another one either.
     pub(super) fn too_large(upload: Weak<UploadState>) -> Self {
@@ -649,11 +666,22 @@ impl Reply {
     pub fn timed_out(&self) -> bool {
         self.beside.as_ref().is_some_and(|b| b.trouble.timed_out)
     }
+    /// Why there was no room for the request, if this is the 503 for that. It tells it
+    /// from a 503 of the application's own. Nothing has failed then, so
+    /// [`error`](Self::error) is silent. [`ListenerEvent::Refused`](crate::ListenerEvent::Refused)
+    /// has the same.
+    ///
+    /// Like the [values](Self::with_value) it tells of what was decided here: it stays if
+    /// the answer to a failed upload takes the place of the response. A reply that the
+    /// server puts in the place of this one is seen by no layer.
+    pub fn refusal(&self) -> Option<&Refusal> {
+        self.beside.as_ref()?.trouble.refusal.as_ref()
+    }
     /// Attach a value for the layers around this reply, in place of one of the same
     /// type. The client never sees it.
     ///
     /// It tells of what was decided here and not of what is sent: it stays if the
-    /// answer to a failed upload or a 406 of [`App::compress`](super::App::compress)
+    /// answer to a failed upload or a 406 of `App::compress`
     /// takes the place of the response. A layer that makes another reply moves the
     /// [`values_mut`](Self::values_mut) over.
     ///

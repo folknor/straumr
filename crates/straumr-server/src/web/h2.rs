@@ -8,7 +8,7 @@ mod mail;
 mod tests;
 
 use super::{
-    App, Body, Config, ContextInfo, OnDisconnect, Request, Threads, Whose,
+    App, Body, Config, ContextInfo, OnDisconnect, Refusal, Request, Threads, Whose,
     drive::{Cut, Runs, Wire},
     sync::contained,
 };
@@ -880,8 +880,13 @@ impl<'a> Conn<'a> {
     ) {
         // Before the application has seen it, so the client can try again
         // elsewhere.
-        if self.draining || self.places() >= self.max_streams {
+        if self.draining {
             self.engine.reset(stream, ErrorCode::REFUSED_STREAM);
+            return;
+        }
+        if self.places() >= self.max_streams {
+            self.engine.reset(stream, ErrorCode::REFUSED_STREAM);
+            self.whose.turned_away(Refusal::Streams);
             return;
         }
         if !self.busy(link, Phase::Handler) {

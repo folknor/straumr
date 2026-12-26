@@ -466,21 +466,6 @@ public `Duration` fields of the config types and requires each name on the page.
 
 Bench: N/A
 
-## HTTP-070 - Give server setup errors a typed setting and reason
-
-*From `server-core` and `server-web`, paths relative to `crates/straumr-server/src/`.*
-
-A caller still has to parse the text of `InvalidInput` to distinguish a bad
-`Admission::accept_retry`, incompatible `cancel_on_disconnect` and keep-alive,
-a handler without cancellation context, a blocking app with `request_timeout`,
-an empty listener set and a listener number overflow. Give these refusals a
-public error payload with a setting accessor and matchable reasons. Preserve it
-through the listener, stub and single-stream setup paths, including
-`web/drive.rs`. Cover the public error lists in `lib.rs`, `failure.rs` and
-`straumr-family-tests/tests/errors.rs` and test recovery through the public APIs.
-
-Bench: N/A
-
 ## HTTP-075 - Two channels with different contents
 
 *From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
@@ -488,8 +473,8 @@ Bench: N/A
 `docs/timeouts-and-errors.md` promises
 that every `ListenerEvent` is also a diagnostic. The reverse does not hold and is not said:
 an application that uses `with_events` never hears of `ServerPollWaitFailed`,
-`ServerPollRegistrationFailed`, `ServerPollWorkerSpawnFailed`, `ServerEvicted`,
-`ServerStopping` or `ServerDrained`. The first three are failures of its server. They
+`ServerPollRegistrationFailed`, `ServerEvicted`, `ServerStopping` or `ServerDrained`. The first two
+are failures of its server. They
 bypass `EventSink` and call `report!` themselves (`blocking/listener.rs`, `web/park.rs`).
 Fix: everything goes through `EventSink::emit`. Enforce: textlint, `report!` in
 `crates/straumr-server/src` only in `events.rs` and `stub.rs`.
@@ -525,7 +510,7 @@ Bench: N/A
 | Payload | `Shown` (full `Debug`) | `Kept::told` (survives sharing) |
 |---|---|---|
 | `BodyError`, `Cancelled`, `UsageError`, `Http2Error`, `ResetCause`, `NoPlace`, `NoWorker`, `tls::Error`, `Expired` | yes | yes |
-| `PeerError`, `HandoffRefused`, `BufferedFinalRequired`, `Silent`, `IdentityError` | yes | no |
+| `PeerError`, `HandoffRefused`, `BufferedFinalRequired`, `InvalidSetting`, `Refusal`, `Silent`, `IdentityError` | yes | no |
 | `CutShort`, `WireTimeout` | no | no |
 | TLS's `TransportError`, `straumr_time`'s `Over`, an `io::Error` in an `io::Error` (from `time::of_stream`) | no | no |
 
@@ -637,75 +622,6 @@ Direction: `tests/support/` in this crate (as `straumr-ws` has one), or `Running
 
 Enforcement: a textlint against `const TIME: Duration` and `struct Running` in
 `crates/straumr-server/tests/*.rs`.
-
-Bench: N/A
-
-## HTTP-102 - Running out of capacity is silent on every path
-
-*From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
-
-These all answer 503, or refuse a stream, and report nothing to the `EventSink` or
-to `straumr-diagnostics`:
-
-- `Workers::run` in `sync.rs`: no permit under `App::max_workers`, so
-  `return unavailable()`.
-- `Offload::admit` in `sync.rs`: `NoWorker(None)`. `drive::furnish` maps that to
-  `Unsent::Busy` with `map_err(|_| ...)`, and `stand_in` makes the 503.
-- `sync::admitted`: reports only `NoPlace::NoThread`. `NoPlace::Full` and
-  `NoPlace::TimedOut` pass without a word.
-- `collected_route`: `let Some(seat) = parallel.seat() else { return unavailable(); }`.
-- `launch` in `sync.rs`: the `Err(_) => unavailable()` arm ("No worker ever ran it").
-- `h2::Conn::request`: `self.places() >= self.max_streams` resets with
-  `REFUSED_STREAM`. The neighbouring `Event::Rejected` arm does report its refusals.
-
-Admission has `ListenerEvent::Rejected` and a counter (`AdmissionStats::rejected`)
-for the same class of event one layer down. Here there is no event and no counter,
-so an operator who sees 503s cannot tell `max_workers` from a `Concurrency` queue
-from the application's own 503. `Reply::error()` is `None` too, on purpose, so a
-logging layer cannot tell either.
-
-Direction: one `ListenerEvent::Refused { id, peer, listener, limit }`, with an enum for
-the limit (workers, concurrency full, concurrency timed out, streams), and a counter
-beside `rejected`. Give `Reply` an accessor like `timed_out()` for it.
-
-Enforcement: yes, by type. Make `unavailable()` take the reason and the `Whose`, and
-make it the only constructor of a 503 in the crate. A textlint on
-`SERVICE_UNAVAILABLE` in `src/web/**`, with one owner file, keeps it so. The status is
-spelled once, as `NO_CAPACITY` in `src/failure.rs`, so the lint would have to cover that
-name too.
-
-Bench: PARTLY - `brokkr bench server-bodies --route collected`: refused_503 beside server_events shows refusals by a full Concurrency queue without an event for each. A new kind of event fails the run until the instrument allows it (it takes ListenerEvent::Failure alone). Missed: max_workers, collected bodies over the limit, a queue timeout and refused streams.
-
-## HTTP-103 - "The system has no thread to give" has six policies
-
-*From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
-
-| Where | Report | What happens |
-|---|---|---|
-| `Listen::admit` (`blocking/listener.rs`) | `Failure`, `Phase::Spawn`, `Internal` | drops the peer, stalls the accept loop for `accept_retry` |
-| `Poller::submit` (`park.rs`) | diagnostic only, `ServerPollWorkerSpawnFailed` | backlog, tried again after `poll_retry` |
-| `Poller::call` (`park.rs`) | the same | hands it to the watcher, which tries at once |
-| `sync::launch`, `Offload::admit` | `Failure`, `Phase::Spawn` | 503 |
-| `Borrowed::poll_feed` (`web/blocking.rs`) | `BodyError::NoThread`, so `Failure` in `Phase::Body` | 503 |
-| `Shared::keep` (`concurrency.rs`) | only if it came through `sync::admitted` | 503 |
-
-The last row loses a failure. A handler that uses `limit.acquire().await?` goes through
-`From<NoPlace> for Reply`, or through `From<io::Error> for Reply`, and both call
-`sync::unavailable()` and drop the error. The comment on that impl says "nothing has
-failed", which is untrue for `NoThread`. The host is out of threads, and nobody is
-told. The rustdoc example of `Concurrency::acquire` is exactly this shape. `Kept::told`
-keeps the payload only for it to be thrown away here.
-
-The first event is in the bounded channel, the second only in the process-wide
-diagnostics, so a consumer of `with_events` never hears that the poller cannot get a
-thread.
-
-Direction: report in `Threads::reserve`, which is where all but the first ask. Give
-it a `Whose` (or a "none") and let it emit one event. The response policy can stay
-different per caller; the report should not.
-
-Enforcement: partly. If `reserve` reports, no caller can forget. That it stays the only
-way to a thread can be held by a textlint on `spawn_named` with its three owners.
 
 Bench: N/A
 
@@ -1007,20 +923,5 @@ One move takes most of the list with it: **one settings object, checked once.** 
 opening's deadline and head budget and the clock are given at several places in three forms, and their relations (frame and
 message, idle and ping, message and output) are prose. A `Settings` with private fields and a `build` that refuses
 contradictions, taken by `AcceptPolicy`, `ClientHandshake` and `Dialer` alike, answers HTTP-133 and HTTP-145.
-
-Bench: N/A
-
-## HTTP-158 - `App::layer` promises more than the layers of an app see
-
-*Met while adding per-route upgrades; paths relative to `crates/straumr-server/src/web/`.*
-
-The page of `App::layer` in `app.rs` says that a layer is around everything that the app answers, except for a preflight of
-`permissive_cors`, and recommends it for logs and metrics. Answers that the server makes itself meet no layer: those to a
-request head that it refuses (400, 408, 431 and the like), the 413 of HTTP/2 for a declared length over
-`ExchangeConfig::limits`, and the 500 or 503 that takes the place of a reply that cannot be sent (`Unsent::stand_in` in
-`drive.rs`, which only decorates). So a layer that counts requests or bytes does not see them. The CORS headers of an
-HTTP/2 431 are a ticket of their own (straumr#81). From reading, not run.
-
-Move: name these answers on the page of `layer`, with where they can be observed instead.
 
 Bench: N/A

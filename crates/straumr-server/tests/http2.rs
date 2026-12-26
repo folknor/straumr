@@ -26,7 +26,10 @@ use straumr_server::{
     Admission, BodyError, BodyLimit, Cancelled, FailureCause, FinalStatus, HeadErrors, Http2Error,
     ListenerEvent, Method, Phase, Response, UploadLimit,
     tls::{Acceptor, Identity},
-    web::{App, Body, BodyFilter, Config, Http2, OnDisconnect, Reply, Trailers, blocking, runtime},
+    web::{
+        App, Body, BodyFilter, Config, Http2, OnDisconnect, Refusal, Reply, Trailers, blocking,
+        runtime,
+    },
 };
 use straumr_test_support::Peer;
 use straumr_tls::{
@@ -419,6 +422,19 @@ fn app() -> App {
         ok().body(vec![7; LARGE])
     });
     app
+}
+/// How many streams were refused since work goes on for others.
+fn out_of_streams(events: &[ListenerEvent]) -> usize {
+    let told = events.iter().filter(|event| {
+        matches!(
+            event,
+            ListenerEvent::Refused {
+                refusal: Refusal::Streams,
+                ..
+            }
+        )
+    });
+    told.count()
 }
 const LARGE: usize = 1 << 20;
 /// The least that there is without a change of the settings.
@@ -1743,7 +1759,7 @@ fn work_that_outlives_its_stream_keeps_its_place() {
         assert!(matches!(cause, ResetCause::Peer(ErrorCode::REFUSED_STREAM)));
         assert_eq!(begun.load(Ordering::SeqCst), 3);
         assert_eq!(dropped.load(Ordering::SeqCst), 0);
-        server.finish();
+        assert_eq!(out_of_streams(&server.finish()), 1);
         assert_eq!(dropped.load(Ordering::SeqCst), 3);
     });
 }
@@ -2410,10 +2426,11 @@ fn a_synchronous_handler_keeps_its_place_until_it_returns() {
         reaches(&begun, 1);
         client.conn.reset(busy, ErrorCode::CANCEL);
         client.flush().unwrap();
-        let refused = client.get("/busy");
-        let cause = client.wait(refused).reset.unwrap();
+        let stream = client.get("/busy");
+        let cause = client.wait(stream).reset.unwrap();
         assert!(matches!(cause, ResetCause::Peer(ErrorCode::REFUSED_STREAM)));
         assert_eq!(begun.load(Ordering::SeqCst), 1);
+        let mut refused = 1;
         gate.wait();
         let start = Instant::now();
         loop {
@@ -2421,11 +2438,12 @@ fn a_synchronous_handler_keeps_its_place_until_it_returns() {
             if client.wait(next).status == 200 {
                 break;
             }
+            refused += 1;
             assert!(start.elapsed() < TIME, "it never gets the place back");
             thread::sleep(Duration::from_millis(2));
         }
         drop(client);
-        server.finish();
+        assert_eq!(out_of_streams(&server.finish()), refused);
     });
 }
 
@@ -3063,7 +3081,7 @@ fn uploads_that_wait_for_a_place_leave_room_for_the_one_that_has_it() {
 /// room for are refused at their heads, however many come together.
 #[test]
 fn uploads_beyond_the_queue_are_refused_before_they_are_sent() {
-    use straumr_server::web::Concurrency;
+    use straumr_server::web::{Concurrency, NoPlace};
     const ROOM: usize = 1 + 2;
     everywhere(|at| {
         let limit = Concurrency::with_queue(1, ROOM - 1, Duration::MAX);
@@ -3084,6 +3102,7 @@ fn uploads_beyond_the_queue_are_refused_before_they_are_sent() {
         for upload in &uploads[ROOM..] {
             assert_eq!(client.wait(*upload).status, 503);
         }
+        let mut turned_away = 8 - ROOM;
         for upload in &uploads[..ROOM] {
             assert!(!client.on(*upload).over());
             client.send(*upload, b" and more", true);
@@ -3095,6 +3114,7 @@ fn uploads_beyond_the_queue_are_refused_before_they_are_sent() {
         let begun: Vec<_> = (0..ROOM).map(|_| client.post("/")).collect();
         let refused = client.post("/");
         assert_eq!(client.wait(refused).status, 503);
+        turned_away += 1;
         client.conn.reset(begun[0], ErrorCode::CANCEL);
         client.flush().unwrap();
         let start = Instant::now();
@@ -3108,10 +3128,22 @@ fn uploads_beyond_the_queue_are_refused_before_they_are_sent() {
                 assert_eq!(client.wait(next).body, b"4");
                 break;
             }
+            turned_away += 1;
             assert!(start.elapsed() < TIME, "its room is not given back");
         }
         drop(client);
-        server.finish();
+        // One for each stream, whatever else goes on beside it.
+        let events = server.finish();
+        let told = events.iter().filter(|event| {
+            matches!(
+                event,
+                ListenerEvent::Refused {
+                    refusal: Refusal::Place(NoPlace::Full),
+                    ..
+                }
+            )
+        });
+        assert_eq!(told.count(), turned_away, "{events:?}");
     });
 }
 

@@ -287,6 +287,21 @@ could not be made ready, does that end the server, as a `ListenerError`: it name
 could not do, and has the system's own error, with its code, as its source. A failure of the
 wait for all listeners is nobody's in particular and stays the system's error.
 
+A setting that cannot be used is an `InvalidSetting`, with one variant for each reason, whether
+it is found by a `validate`, before binding, when serving or in a driver of one connection. It is
+the direct payload of the `io::Error` there, and the cause is the application.
+
+That there is no room for a request is no failure, so it is never a `FailureCause`. Whoever
+finds that out, the workers, a `Concurrency` or the HTTP/2 connection, only says so in its result.
+In the web layer the 503 for it is made in one place (`Reply::refused`), which keeps the reason on
+the reply. `Next::run` tells the listener, before a layer can put something else in its place, and
+the driver does where a body has no worker by the time its head should go out. Both go by the state
+of the request that the driver has made (`UploadState::claim_refusal`), so that a request is told
+once and with the first reason, whatever layers do about it, and one that no driver has made not
+at all. A refused stream never becomes a request, and is told by its connection. That the
+system gives no thread is told by the pool that wanted it, once for each time that this begins, and
+apart from the requests that it costs an answer.
+
 A 408 is only for a budget of the driver itself that is marked as such. Any other `TimedOut`
 can be that of a dead connection. Errors with the mark reach the application, which may pass
 one on through a stream of its own, so the driver takes the mark off what a stream

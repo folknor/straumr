@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 use straumr_server::{
-    BodyError, BodyLimit, ListenerEvent, Phase, Response,
+    BodyError, BodyLimit, EventSink, FailureCause, InvalidSetting, ListenerEvent, Phase, Response,
     blocking::{self, Decision},
     tls::{Acceptor, Identity, Info},
     web::{self, App, ContextInfo, Reply, runtime},
@@ -1436,15 +1436,74 @@ fn identities_and_configuration() {
         }
         assert!(Identity::from_pem(&cert, &cert).is_err());
     }
-    let accepts = |alpn: &[&[u8]]| {
+    let refused = |alpn: &[&[u8]]| {
         let config = ServerConfig::builder(ServerPolicy::public(), identity().into())
             .alpn(alpn.iter().map(|name| name.to_vec()).collect());
-        Acceptor::with_config(&config.build().unwrap()).is_ok()
+        let made = Acceptor::with_config(&config.build().unwrap());
+        made.err().map(|error| InvalidSetting::of(&error).unwrap())
     };
-    assert!(accepts(&[b"http/1.1"]) && accepts(&[b"http/1.1", b"h2"]));
+    assert_eq!(refused(&[b"http/1.1"]), None);
+    assert_eq!(refused(&[b"http/1.1", b"h2"]), None);
     // A client of TLS 1.2 would be left without any.
-    assert!(!accepts(&[b"h2"]) && !accepts(&[b"http/1.1", b"other"]));
+    assert_eq!(refused(&[b"h2"]), Some(InvalidSetting::Http11Missing));
+    let other = refused(&[b"http/1.1", b"other"]);
+    assert_eq!(other, Some(InvalidSetting::UnknownProtocol));
     assert!(Identity::self_signed(&["not a name"]).is_err());
+}
+
+/// Nothing gets as far as this stream.
+struct Untouched;
+impl blocking::Stream for Untouched {
+    fn read_within(&mut self, _: &mut [u8], _: Duration, _: Duration) -> io::Result<usize> {
+        unreachable!()
+    }
+    fn write_within(&mut self, _: &[u8], _: Duration) -> io::Result<usize> {
+        unreachable!()
+    }
+    fn flush_within(&mut self, _: Duration) -> io::Result<()> {
+        unreachable!()
+    }
+    fn finish_writing(&mut self, _: Duration) -> io::Result<()> {
+        unreachable!()
+    }
+}
+
+/// The caller has made the handshake, and the client keeps to what came of it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_driver_without_http2_refuses_a_client_that_has_chosen_it() {
+    let id = identity();
+    let acceptor = Acceptor::new(id.clone()).unwrap();
+    let offer = trust(&id).alpn(vec![b"h2".to_vec()]).build().unwrap();
+    let (near, far) = tokio::io::duplex(1 << 16);
+    let client = TlsStream::new_async(near, Connection::client(&offer).unwrap());
+    let (client, accepted) = tokio::join!(client, acceptor.accept_http2(far));
+    let (_client, (stream, tls)) = (client.unwrap(), accepted.unwrap());
+    let info = ContextInfo {
+        tls: Some(tls),
+        ..ContextInfo::default()
+    };
+    let config = web::Config {
+        http2: None,
+        ..web::Config::default()
+    };
+    let (app, events) = (app(), EventSink::default());
+    let served = runtime::serve_connection(stream, &app, config, info.clone(), events.clone());
+    let off = served.await.err().unwrap();
+    // One without it has nothing to turn on.
+    let config = web::Config::default();
+    let served = web::serve_connection(Untouched, &app, config, info, events);
+    let unsupported = served.err().unwrap();
+    for (ended, reason) in [
+        (off, InvalidSetting::Http2Off),
+        (unsupported, InvalidSetting::Http2Unsupported),
+    ] {
+        assert_eq!(InvalidSetting::of(&ended.error), Some(reason));
+        assert_eq!(ended.cause, FailureCause::Application);
+        assert_eq!(ended.phase, Phase::Setup);
+        // It is not hidden from whoever prints it.
+        let printed = format!("{ended:?}");
+        assert!(printed.contains(&format!("{reason:?}")), "{printed}");
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
