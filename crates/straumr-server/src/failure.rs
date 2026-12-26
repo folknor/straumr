@@ -880,8 +880,9 @@ pub(crate) fn shown<'a>(error: &'a (dyn Error + 'static)) -> Shown<'a> {
 
 /// The errors of this crate and of those below it, for [`shown`].
 ///
-/// [`RouteError`](crate::RouteError) and [`MountError`](crate::MountError) are not in it. They
-/// hold and print the pattern of a route, which the application can have made of anything.
+/// [`RouteError`](crate::router::RouteError) and [`MountError`](crate::router::MountError)
+/// identify a failed registration by printing the application's pattern or prefix.
+/// Keep both out of `known` since even an invalid input is printed in full.
 fn known<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
     #[cfg(any(windows, test))]
     if let Some(crate::blocking::endpoint::WakeError(source)) = error.downcast_ref() {
@@ -955,6 +956,35 @@ mod tests {
     impl Error for Foreign {}
     fn foreign() -> io::Error {
         io::Error::new(io::ErrorKind::NotFound, Foreign)
+    }
+
+    #[test]
+    fn registration_errors_quote_the_input_only_when_printed_directly() {
+        use crate::{Method, router::Router};
+
+        let mut router = Router::default();
+        let input = "/private\n";
+        let route = router.try_insert(Method::GET, input, ()).unwrap_err();
+        let prefix = router.try_mount(input, Router::default()).unwrap_err();
+        let mut child = Router::default();
+        child.insert(Method::GET, "/:id", ());
+        let mounted = router.try_mount("/private/:id", child).unwrap_err();
+
+        for error in [&route as &dyn Error, &prefix, &mounted] {
+            for text in [error.to_string(), format!("{error:?}")] {
+                assert!(text.contains("private"), "{text}");
+                assert!(!text.contains('\n'), "{text}");
+            }
+        }
+        for error in [
+            io::Error::other(route),
+            io::Error::other(prefix),
+            io::Error::other(mounted),
+        ] {
+            let ended = Failed::application(error).ended(Phase::Response);
+            let text = format!("{ended:?}");
+            assert!(!text.contains("private"), "{text}");
+        }
     }
 
     #[test]

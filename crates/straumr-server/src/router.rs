@@ -134,6 +134,9 @@ pub struct Matched<'a, T> {
 }
 
 /// A rejected route registration.
+///
+/// To identify the failed registration, this error keeps and prints the pattern,
+/// even when invalid. Keep secrets out of route patterns.
 #[derive(Debug, PartialEq, Eq)]
 pub struct RouteError {
     pub method: Method,
@@ -150,6 +153,9 @@ impl std::fmt::Display for RouteError {
 impl std::error::Error for RouteError {}
 
 /// Why a table of routes was not added to another.
+///
+/// This error keeps and prints the rejected prefix or the full pattern of the
+/// failed registration. Keep secrets out of prefixes and route patterns.
 #[derive(Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum MountError {
