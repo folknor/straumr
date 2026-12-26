@@ -136,25 +136,25 @@ fn gone() -> Cancelled {
 }
 impl Runs for Page<'_> {
     async fn source(&mut self, source: &mut Source, out: &mut [u8]) -> Result<usize, Failed> {
-        let clock = self.cfg.transport.clocks.monotonic;
-        let end = Deadline::after(clock(), self.cfg.silence);
+        let clock = self.cfg.transport.clocks.clock();
+        let end = Deadline::after(clock.now(), self.cfg.silence);
         let reader = source.reader();
         let beat = self.cfg.beat().filter(|_| reader.beats());
-        let next = || beat.map_or(Deadline::NEVER, |every| Deadline::after(clock(), every));
+        let next = || beat.map_or(Deadline::NEVER, |every| Deadline::after(clock.now(), every));
         let mut tick = next();
         poll_fn(|cx: &mut Context<'_>| {
             loop {
-                if end.passed(clock()) {
+                if end.passed(clock.now()) {
                     return Poll::Ready(Err(silent()));
                 }
                 if let Poll::Ready(read) = Pin::new(&mut *reader).poll_read(cx, out) {
                     let read = read.map_err(Failed::application);
-                    if read.is_ok() && end.passed(clock()) {
+                    if read.is_ok() && end.passed(clock.now()) {
                         return Poll::Ready(Err(silent()));
                     }
                     return Poll::Ready(read);
                 }
-                if !tick.passed(clock()) {
+                if !tick.passed(clock.now()) {
                     self.mail.wake_at(cx, end.min(tick));
                     return Poll::Pending;
                 }
@@ -182,8 +182,9 @@ async fn answer(
     method: &Method,
     reply: &mut Reply,
 ) -> Result<(), Failed> {
-    let clocks = page.cfg.transport.clocks;
-    let head = |reply: &Reply| ResponseHead::new(method, &reply.response, &clocks.date());
+    let clocks = &page.cfg.transport.clocks;
+    let date = || clocks.date();
+    let head = |reply: &Reply| ResponseHead::new(method, &reply.response, date().as_ref());
     let usage = |error: UsageError| io::Error::new(io::ErrorKind::InvalidInput, error);
     // A stream is not a connection that anybody could take over.
     let switches = reply.response.status().as_status().hands_off(method);
@@ -316,7 +317,7 @@ mod tests {
             let state = UploadState::duplex(
                 BodyFraming::Chunked,
                 Deadline::NEVER,
-                std::time::Instant::now,
+                &crate::clock::system(),
             );
             if failed_first {
                 let _first = state.fail(BodyError::TooLarge);
@@ -334,8 +335,8 @@ mod tests {
 
     /// What the connection gets of a reply that never has to wait for anything else.
     fn sent(mut reply: Reply) -> (Result<(), Failed>, Vec<Part>) {
-        let clock = std::time::Instant::now;
-        let state = UploadState::duplex(BodyFraming::None, Deadline::NEVER, clock);
+        let clock = crate::clock::system();
+        let state = UploadState::duplex(BodyFraming::None, Deadline::NEVER, &clock);
         let pace = std::time::Duration::MAX;
         let mail = Mail::new(1, Arc::default(), Arc::new(state), clock, pace);
         let mut page = Page {
@@ -394,8 +395,8 @@ mod tests {
         });
         let mut reply = Reply::chunks(Response::new(FinalStatus::OK), None, pieces)
             .trailers(async { Ok(Trailers::new().field("grpc-status", "0")) });
-        let clock = std::time::Instant::now;
-        let state = UploadState::duplex(BodyFraming::None, Deadline::NEVER, clock);
+        let clock = crate::clock::system();
+        let state = UploadState::duplex(BodyFraming::None, Deadline::NEVER, &clock);
         let mail = Mail::new(
             1,
             Arc::default(),
@@ -438,8 +439,8 @@ mod tests {
             count.fetch_add(1, Ordering::Relaxed);
             Ok(Trailers::new().field("grpc-status", "0"))
         });
-        let clock = std::time::Instant::now;
-        let state = UploadState::duplex(BodyFraming::None, Deadline::NEVER, clock);
+        let clock = crate::clock::system();
+        let state = UploadState::duplex(BodyFraming::None, Deadline::NEVER, &clock);
         let mail = Mail::new(
             1,
             Arc::default(),

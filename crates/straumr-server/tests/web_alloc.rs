@@ -104,7 +104,6 @@ mod drive {
             Reply::stream(Response::new(FinalStatus::OK), Some(2), Cursor::new(b"ok"))
         });
         let mut cfg = Config::default();
-        cfg.transport.clocks.monotonic = || tokio::time::Instant::now().into_std();
         cfg.exchange.head_timeouts.idle = None;
         cfg.idle_buffer_timeout = Duration::from_secs(1);
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -117,7 +116,7 @@ mod drive {
             let mut serving = std::pin::pin!(serve_connection(
                 server,
                 &app,
-                cfg,
+                cfg.clone(),
                 Default::default(),
                 Default::default()
             ));

@@ -208,7 +208,7 @@ fn test_connection_cap_and_shutdown_drain_deadline_under_load() {
         },
         ..Config::default()
     };
-    let server = Server::bind("127.0.0.1:0", config).unwrap();
+    let server = Server::bind("127.0.0.1:0", config.clone()).unwrap();
     let addr = server.local_addr().unwrap();
     let stop = server.shutdown_handle();
     let (entered, waiting) = mpsc::channel();
@@ -358,11 +358,11 @@ fn a_setting_that_cannot_be_used_is_found_in_the_error() {
         cancel_on_disconnect: true,
         ..Config::default()
     };
-    let listening = Server::bind("127.0.0.1:0", config).unwrap();
+    let listening = Server::bind("127.0.0.1:0", config.clone()).unwrap();
     let served = listening.serve(handler).unwrap_err();
     let driven = serve_connection(
         SlowWriter { request: GET },
-        config,
+        config.clone(),
         straumr_server::blocking::ConnectionInfo::default(),
         straumr_server::EventSink::default(),
         handler,
@@ -906,4 +906,48 @@ fn listener_classifies_head_failures_even_with_empty_responses() {
     }
     stop.shutdown();
     join.join().unwrap();
+}
+
+/// The system waits for the peer, and no clock can end that. So the driver looks at it.
+#[test]
+fn a_write_ends_by_a_clock_that_is_moved_by_hand() {
+    use straumr_server::blocking::{ConnectionInfo, Socket};
+    use straumr_test_support::{HandClock, patience, watched};
+    const HOUR: Duration = Duration::from_secs(3600);
+    watched(patience(), || {
+        let clock = HandClock::new();
+        let mut config = Config::default();
+        config.transport.write_timeout = HOUR;
+        config.transport.connection_timeout = None;
+        config.transport.clocks.monotonic = Some(clock.handle());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+            .unwrap();
+        let socket = Socket::new(listener.accept().unwrap().0).unwrap();
+        let (called, calls) = std::sync::mpsc::channel();
+        let serving = std::thread::spawn(move || {
+            serve_connection(
+                socket,
+                config,
+                ConnectionInfo::default(),
+                straumr_server::EventSink::default(),
+                |_| {
+                    called.send(()).unwrap();
+                    // More than the system keeps for a peer.
+                    let page = Response::new(straumr_server::FinalStatus::OK);
+                    Answer::Respond(page.body(vec![1; 32 << 20]))
+                },
+            )
+        });
+        calls.recv().unwrap();
+        while !serving.is_finished() {
+            std::thread::sleep(Duration::from_millis(20));
+            clock.advance(HOUR);
+        }
+        let error = serving.join().unwrap().unwrap_err();
+        assert_eq!(error.phase, straumr_server::Phase::Response);
+        assert_eq!(error.cause, straumr_server::FailureCause::Timeout);
+        drop(peer);
+    });
 }

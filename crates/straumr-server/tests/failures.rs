@@ -29,7 +29,7 @@ use straumr_server::{
     blocking::{self, Decision, Stream},
     web::{self, App, BodyFilter, Config, ContextInfo, Reply, Request, multipart::Limits, runtime},
 };
-use straumr_test_support::Peer;
+use straumr_test_support::{AskedClock, Peer};
 
 const TIME: Duration = Duration::from_secs(10);
 const SHORT: Duration = Duration::from_millis(150);
@@ -2065,12 +2065,11 @@ fn a_blocking_server_says_why_it_has_cut_off_what_is_left() {
         static LISTENS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
     static PANIC: AtomicBool = AtomicBool::new(false);
-    fn clock() -> Instant {
+    let clock = AskedClock::new(|| {
         if LISTENS.get() && PANIC.swap(false, Ordering::SeqCst) {
             panic!("test clock panic");
         }
-        Instant::now()
-    }
+    });
     for (cut, web) in [Cut::Expired, Cut::Aborted, Cut::Unwound]
         .into_iter()
         .flat_map(|cut| [(cut, false), (cut, true)])
@@ -2100,7 +2099,7 @@ fn a_blocking_server_says_why_it_has_cut_off_what_is_left() {
                 .tcp(listener)
                 .with_events(tx);
             server.admission.drain_timeout = drain;
-            server.config.transport.clocks.monotonic = clock;
+            server.config.transport.clocks.monotonic = Some(clock.handle());
             let stop = server.shutdown_handle();
             let serving = thread::spawn(move || {
                 LISTENS.set(true);
@@ -2110,7 +2109,7 @@ fn a_blocking_server_says_why_it_has_cut_off_what_is_left() {
         } else {
             let mut config = blocking::Config::default();
             config.admission.drain_timeout = drain;
-            config.transport.clocks.monotonic = clock;
+            config.transport.clocks.monotonic = Some(clock.handle());
             let server = blocking::Server::from_listener(listener, config).unwrap();
             let server = server.with_events(tx);
             let stop = server.shutdown_handle();
@@ -2169,11 +2168,10 @@ fn a_listener_that_panics_takes_no_parked_session_along() {
         static LISTENS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
     static PANIC: AtomicBool = AtomicBool::new(false);
-    fn clock() -> Instant {
+    let clock = AskedClock::new(|| {
         let panics = LISTENS.get() && PANIC.load(Ordering::SeqCst);
         assert!(!panics, "test clock panic");
-        Instant::now()
-    }
+    });
     struct Gone(mpsc::Sender<bool>);
     impl Drop for Gone {
         fn drop(&mut self) {
@@ -2202,7 +2200,7 @@ fn a_listener_that_panics_takes_no_parked_session_along() {
     let mut server = web::blocking::Server::new(app)
         .tcp(listener)
         .with_events(tx);
-    server.config.transport.clocks.monotonic = clock;
+    server.config.transport.clocks.monotonic = Some(clock);
     let stop = server.shutdown_handle();
     let serving = thread::spawn(move || {
         LISTENS.set(true);

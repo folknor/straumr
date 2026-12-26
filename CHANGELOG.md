@@ -32,6 +32,26 @@ breaking: raise the requirements on all straumr crates together.
   `straumr_sftp::Error::RandomUnavailable` hold the `RngError` and give it as their source. The event
   `EntropyUnavailable` is reported for your source as for the system's. straumr-ws and straumr-sftp
   export straumr-crypto at their root, and straumr-sftp depends on it now.
+- **All crates** go by the clocks of straumr-time. `SystemClock` has moved there from straumr-http,
+  which still exports it, and one timer thread serves all of its sleeps in the process, also the
+  pauses of a TLS signer. `WallClock` is new, for the time by the calendar. `SystemClock` is one, and
+  `unix()` gives the time since 1970 or `None`. `Clock::keeps_system_time`, `Timer` and `Wait` are new, for a
+  driver that blocks a thread.
+  - **straumr-server**: **Breaking changes**: `Clocks` holds an `Option<Arc<dyn Clock>>` and an
+    `Arc<dyn WallClock>` in place of two functions, so a clock can have state and wakes whoever waits
+    by it. `Clocks`, `TransportConfig` and the `Config` of `blocking` and `web` are `Clone` and no longer `Copy`.
+    Without a monotonic clock of yours the Tokio drivers go by that of their runtime, paused or not.
+    `Clocks::time` gives an `Option`, and so do `conditional::plan` and `Directory::serve`
+    take one. A server whose clock knows no time adds no `Date`. `Acceptor::accept_with_clock` takes an
+    `Arc<dyn Clock>`, and `Identity::self_signed_with_sources` a `&dyn WallClock`.
+  - **straumr-tls**: **Breaking change**: `tls::WallClock` replaces `tls::Clock`. Return
+    `Some(Duration::from_secs(seconds))` from `unix` where `unix_seconds` had `Some(seconds)`.
+    `tls::SystemClock` is that of straumr-time. `TlsPolicy::with_clock` of straumr-http takes the same.
+  - **straumr-proxy**: **Breaking change**: `Ntlm::with_sources` takes an `Arc<dyn WallClock>` in place of
+    a function.
+  - **straumr-http-core**: **Breaking changes**: `ResponseHead::new` and `without_content` of HTTP/2 take
+    the date as an `Option`. `parse_unix_seconds` takes the time now as one, and without it a year
+    of two digits is no date.
 - **straumr-crypto**: `OsRng` asks the system through the crate `getrandom`, as the other crates did.
   So it is there on every target that this crate compiles for, and an Android or BSD whose `/dev`
   cannot be reached has one that works. **Breaking changes**: on `wasm32-unknown-unknown` the import

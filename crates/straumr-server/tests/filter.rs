@@ -18,7 +18,7 @@ use straumr_server::{
     BodyError, BodyLimit, EventSink, FinalStatus, Method, Response, UsageError,
     web::{self, App, BodyFilter, Config, ContextInfo, NoWorker, Reply, Request, blocking::Server},
 };
-use straumr_test_support::Peer;
+use straumr_test_support::{AskedClock, Peer};
 
 const TIME: Duration = Duration::from_secs(10);
 
@@ -369,10 +369,9 @@ fn a_panic_below_the_filters_fails_the_body() {
             }
         });
         let mut config = Config::default();
-        config.transport.clocks.monotonic = || {
+        config.transport.clocks.monotonic = Some(AskedClock::new(|| {
             assert!(!ARMED.replace(false), "test clock panic");
-            Instant::now()
-        };
+        }));
         let (mut peer, finish) = serve(app, true, config);
         peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
             .unwrap();

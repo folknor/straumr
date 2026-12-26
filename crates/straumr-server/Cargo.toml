@@ -30,7 +30,7 @@ default = []
 # Client authentication checks the certificate path and client purpose.
 # The DNS wildcard policy applies when a TLS client verifies a server name.
 web = ["dep:futures-lite", "dep:async-channel", "dep:base64"]
-tokio = ["dep:tokio", "dep:tokio-util", "straumr-tls?/tokio"]
+tokio = ["dep:tokio", "dep:tokio-util", "straumr-tls?/tokio", "straumr-time/tokio"]
 tls = ["dep:straumr-crypto", "dep:straumr-tls"]
 json = ["web", "dep:serde", "dep:serde_json"]
 form = ["web", "dep:serde", "dep:serde_urlencoded"]

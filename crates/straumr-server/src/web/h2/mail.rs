@@ -17,6 +17,7 @@ use std::{
 };
 use straumr_base::{Lock, panics::wake_all};
 use straumr_http_core::h2::conn::ResponseHead;
+use straumr_time::Clock;
 
 /// Rung by the mail of each stream that has something for the connection.
 #[derive(Default)]
@@ -88,7 +89,7 @@ pub(super) struct Mail {
     stream: u32,
     bell: Arc<Bell>,
     pub state: Arc<UploadState>,
-    clock: fn() -> Instant,
+    clock: Arc<dyn Clock>,
     /// Time for each [`crate::BLOCK`] bytes of the body.
     pace: Duration,
     inner: Lock<Inner>,
@@ -154,7 +155,7 @@ impl Mail {
         stream: u32,
         bell: Arc<Bell>,
         state: Arc<UploadState>,
-        clock: fn() -> Instant,
+        clock: Arc<dyn Clock>,
         pace: Duration,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -228,7 +229,7 @@ impl Mail {
             self.stir();
             return false;
         }
-        let now = (self.clock)();
+        let now = self.clock.now();
         let mut inner = self.inner.lock();
         // A wake at the deadline does not guarantee a poll before the
         // next delivery. Settle the wait before a block or EOF erases it.
@@ -470,7 +471,7 @@ impl Mail {
 
     fn poll_data(&self, cx: &Context<'_>, out: &mut [u8]) -> Poll<Result<usize, BodyError>> {
         let waker = cx.waker().clone();
-        let now = (self.clock)();
+        let now = self.clock.now();
         let mut inner = self.inner.lock();
         if inner.unwanted {
             return Poll::Ready(Err(BodyError::Unavailable));
@@ -587,13 +588,13 @@ mod tests {
     #[test]
     fn a_failed_read_returns_unread_credit_before_the_body_is_dropped() {
         for expired in [false, true] {
-            let clock = Instant::now;
+            let clock = crate::clock::system();
             let total = if expired {
-                Deadline::at(clock())
+                Deadline::at(clock.now())
             } else {
                 Deadline::NEVER
             };
-            let state = Arc::new(UploadState::duplex(BodyFraming::Chunked, total, clock));
+            let state = Arc::new(UploadState::duplex(BodyFraming::Chunked, total, &clock));
             let mail = Mail::new(1, Arc::default(), Arc::clone(&state), clock, Duration::MAX);
             let mut body = Body::new(Box::new(Incoming(Arc::clone(&mail))), state);
             body.enter(BodyLimit(0)).unwrap();

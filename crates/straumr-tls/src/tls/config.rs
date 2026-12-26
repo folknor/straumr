@@ -22,30 +22,12 @@ use crate::tls::SupportedCipherSuite;
 use crate::x509::Time;
 use straumr_crypto::rng::{EntropySource, OsRng};
 use straumr_diagnostics::TlsRole;
-
-/// Supplies the time certificates are checked at.
-pub trait Clock: Send + Sync {
-    /// Seconds since the Unix epoch, or `None` if wall time is unavailable.
-    fn unix_seconds(&self) -> Option<u64>;
-}
-
-/// The operating system's wall clock.
-#[derive(Default)]
-pub struct SystemClock;
-
-impl Clock for SystemClock {
-    fn unix_seconds(&self) -> Option<u64> {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()
-            .map(|duration| duration.as_secs())
-    }
-}
+use straumr_time::{SystemClock, WallClock};
 
 /// What a client and a server can both be told.
 #[derive(Clone)]
 pub(crate) struct Common {
-    pub(crate) clock: Arc<dyn Clock>,
+    pub(crate) clock: Arc<dyn WallClock>,
     pub(crate) rng: Arc<dyn EntropySource>,
     pub(crate) crls: CrlStore,
     pub(crate) verification_time: Option<Time>,
@@ -1008,7 +990,7 @@ macro_rules! common_settings {
         impl $(<$trust>)? $builder $(<$trust>)? {
             /// Supplies the clock certificates are checked by. A platform verifier may
             /// apply a time policy of its own.
-            pub fn clock(mut self, clock: Arc<dyn Clock>) -> Self {
+            pub fn clock(mut self, clock: Arc<dyn WallClock>) -> Self {
                 self.settings.common.clock = clock;
                 self
             }

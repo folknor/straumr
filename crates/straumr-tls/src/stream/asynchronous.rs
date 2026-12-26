@@ -3,7 +3,6 @@
 //! thin shells over it, so a stream built over a tokio transport implements
 //! tokio's traits and one over a futures-io transport implements those.
 use super::crew::{Reserved, wait_ready};
-use super::reactorless::pause;
 use super::*;
 use crate::tls::Readiness;
 use crate::tls::limits::SIGNER_WAIT_SLICE;
@@ -17,6 +16,7 @@ use std::{
     task::Wake,
 };
 use straumr_base::panics::{contain, discard, run_both};
+use straumr_time::{Clock, SystemClock};
 
 /// How the driver reaches a transport of type `S`.
 pub(super) trait Wire<S> {
@@ -179,7 +179,12 @@ async fn wait_for_signer(
     backoff: &mut SignerPause,
 ) -> io::Result<()> {
     match readiness {
-        None => pause(backoff.pause()).await,
+        None => {
+            // real-time: the signer is a device, and this is how often to ask it.
+            let next = SystemClock.now() + backoff.pause();
+            SystemClock.sleep_until(next).await;
+            Ok(())
+        }
         Some(readiness) => wait_ready(readiness, SIGNER_WAIT_SLICE).await,
     }
 }

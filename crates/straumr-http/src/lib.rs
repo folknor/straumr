@@ -105,7 +105,7 @@ driver_items! {
     pub use socks::{Socks4Reply, Socks5Reply, SocksReply};
     pub use tls::{TlsPeer, TlsPolicy, TlsSession, TlsStream};
     #[cfg(feature = "blocking")]
-    pub use clock::SystemClock;
+    pub use straumr_time::SystemClock;
     pub use straumr_time::{Clock, Cutoff, Deadline, NonZeroDuration, Sleep};
 }
 

@@ -108,8 +108,9 @@ pub use listener::{Server, ShutdownHandle, StopToken};
 use std::cell::Cell;
 use std::io;
 use std::net::{Shutdown, TcpStream};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
+use straumr_time::Clock;
 use transport::{Conn, Transport};
 
 /// A stream whose operations can be bounded in time. [`Socket`] makes one of a
@@ -137,13 +138,24 @@ pub trait Stream {
     /// Half-close the write side. Called once, so this one waits for all of
     /// `left` if it has to. Reads must remain usable for lingering close.
     fn finish_writing(&mut self, left: Duration) -> io::Result<()>;
+    /// When the next operation has to end, by this clock of the driver's. A stream of this
+    /// crate that asks a clock goes on by that one, or an operation could wait for one that
+    /// stands still while the driver's runs out.
+    #[doc(hidden)]
+    fn end_at(&mut self, _clock: &Arc<dyn Clock>, _end: Deadline) {}
+    /// Whether the driver may give a write less time than there is, to look at a clock that
+    /// cannot wake it. A stream that is broken after a write that ran out of time says no.
+    #[doc(hidden)]
+    fn steps(&self) -> bool {
+        false
+    }
 }
 
 /// Settings for the collect-then-call server.
 ///
 /// With the defaults, 256 connections can each collect 1 MiB at once,
 /// for 256 MiB of body data alone, in addition to one thread per connection.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Config {
     pub transport: crate::TransportConfig,
     pub exchange: crate::ExchangeConfig,
@@ -196,7 +208,7 @@ impl Config {
         Ok(())
     }
 
-    pub(crate) fn validate_simple(self) -> Result<(), InvalidSetting> {
+    pub(crate) fn validate_simple(&self) -> Result<(), InvalidSetting> {
         if self.cancel_on_disconnect {
             return Err(InvalidSetting::CancelWithoutContext);
         }
@@ -259,10 +271,10 @@ where
         #[cfg(feature = "web")]
         exchange: None,
     };
-    let start = (config.transport.clocks.monotonic)();
+    let simple_only = config.validate_simple();
+    let start = config.transport.clocks.now();
     let driver = Driver::new(config, start, None, whose);
-    let served = config
-        .validate_simple()
+    let served = simple_only
         .map_err(Failed::from)
         .and_then(|()| driver.drive(&mut stream, &|head, _| simple(handler(head))));
     // There is nothing to report any more.
@@ -308,8 +320,8 @@ impl Driver {
         whose: Whose,
     ) -> Self {
         Self {
+            io: Conn::new(config.transport.clone(), start, slot, whose),
             config,
-            io: Conn::new(config.transport, start, slot, whose),
             transport: None,
         }
     }
@@ -416,7 +428,7 @@ impl Driver {
         } else {
             Ok(response)
         };
-        let (plan, response) = head_out(conn, candidate, &date, &mut out, |failed| {
+        let (plan, response) = head_out(conn, candidate, date.as_ref(), &mut out, |failed| {
             self.io.failure(Phase::Response, failed);
         })?;
         let mut body = if plan == crate::BodyPlan::Raw {
@@ -485,7 +497,7 @@ impl Driver {
     where
         F: FnOnce(Collected, &Context<'_>) -> Result<R, Cancelled>,
     {
-        let config = self.config;
+        let config = &self.config;
         let start = self.io.now();
         let deadline = Deadline::after(start, config.body_timeout);
         self.io.phase(Phase::Body);
@@ -518,9 +530,9 @@ impl Driver {
         F: FnOnce(Collected, &Context<'_>) -> Result<R, Cancelled>,
         R: Final<S>,
     {
-        let config = self.config;
+        let config = &self.config;
         let (mut exchange, mut conn) =
-            Exchange::new(config.exchange, config.transport.clocks.monotonic);
+            Exchange::new(config.exchange, config.transport.clocks.clock());
         loop {
             self.io.phase(Phase::Head);
             let (decision, expect, framing) = loop {

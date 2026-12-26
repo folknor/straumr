@@ -52,7 +52,7 @@ use straumr_http_core::{
 };
 #[cfg(feature = "web")]
 use straumr_http_core::{BodyToken, OutgoingBody};
-pub use straumr_time::{Deadline, NonZeroDuration};
+pub use straumr_time::{Clock, Deadline, NonZeroDuration, SystemClock, WallClock};
 
 #[cfg(not(any(unix, windows)))]
 compile_error!("straumr-server requires Unix or Windows sockets");
@@ -161,7 +161,7 @@ const DEFAULT_LINGER_BYTES: usize = 1024 * 1024;
 /// Here and in every other configuration of this crate, a timeout of
 /// [`Duration::MAX`] is off. A pause before another try, such as
 /// [`Admission::accept_retry`], always ends, after a day at most.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct TransportConfig {
     pub clocks: Clocks,
     /// Time for everything a connection does, from its acceptance on: waiting
@@ -274,7 +274,7 @@ pub struct Admission {
     /// [`admission_timeout`](Self::admission_timeout) of zero) nobody waits,
     /// and so nobody makes room. `Duration::MAX` lets only idle connections go.
     pub head_grace: Duration,
-    /// Backoff after a recoverable accept failure.
+    /// Backoff after a recoverable accept failure, by the time of the system.
     pub accept_retry: Duration,
     /// Time for admitted exchanges to finish after the listener stops.
     pub drain_timeout: Duration,

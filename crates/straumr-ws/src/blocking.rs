@@ -187,6 +187,7 @@ impl<'a, S> By<'a, S> {
     }
 
     fn in_time(&self) -> io::Result<()> {
+        // real-time: see the type.
         if self.end.passed(Instant::now()) {
             return Err(io::ErrorKind::TimedOut.into());
         }
@@ -203,6 +204,7 @@ impl<'a, S> By<'a, S> {
             self.in_time()?;
             let bound = Bound {
                 end: self.end,
+                // real-time: see the type.
                 clock: Arc::new(Instant::now),
                 last_look: false,
                 alone: self.alone,
@@ -381,6 +383,7 @@ pub fn accept_with<S: Punctual>(
 }
 
 fn by_default() -> Deadline {
+    // real-time: see `By`.
     Deadline::after(Instant::now(), crate::OPENING_TIMEOUT)
 }
 
@@ -438,6 +441,7 @@ fn accept_by<S: Punctual>(
         Err(Unopened::Refused(refused, response)) => {
             let sent = complete(opening::send(&mut opening, &response));
             if opening::told(&sent.and_then(|()| opening.in_time())) {
+                // real-time: see `By`.
                 opening.end = end.min(Deadline::after(Instant::now(), crate::tuning::GOODBYE_TIME));
                 complete(opening::goodbye(&mut opening));
             }
@@ -627,6 +631,7 @@ impl<S: Read + Write> WebSocket<S> {
     /// # Ok::<(), straumr_ws::Error>(())
     /// ```
     pub fn from_upgraded(stream: S, leftover: &[u8], connection: Connection) -> Self {
+        // real-time: the default, beside the way to give another.
         Self::from_upgraded_with_clock(stream, leftover, connection, Instant::now)
     }
 

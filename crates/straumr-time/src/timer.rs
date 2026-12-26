@@ -1,0 +1,218 @@
+//! How a thread that sleeps on something of its own hears that a time is up.
+use crate::{Alarm, Clock, Cutoff, Deadline, wait_step};
+use std::{
+    fmt,
+    sync::Arc,
+    task::{Context, Waker},
+    time::{Duration, Instant},
+};
+
+/// Bounds the wait of a thread on a condition variable, a poll of the system's or the like by
+/// a [`Clock`].
+///
+/// A clock that [keeps the system's time](Clock::keeps_system_time) costs no timer: the thread
+/// waits with a timeout. For any other one a sleep is armed whose waker has to end the wait.
+/// It can do so before the wait begins, so it leaves a mark that the thread looks at under
+/// the lock of whatever it waits on, or rings something that stays rung.
+///
+/// Use, move and drop it with no lock held that the waker takes: a clock can wake under a lock
+/// of its own.
+///
+/// ```
+/// use std::{sync::Arc, task::Waker, time::Duration};
+/// use straumr_time::{Clock, Deadline, SystemClock, Timer};
+///
+/// let clock = Arc::new(SystemClock);
+/// let end = Deadline::after(clock.now(), Duration::from_millis(1));
+/// // It has nothing to wake on this clock.
+/// let mut timer = Timer::new(clock, Waker::noop().clone());
+/// while let Some(left) = timer.wait(end).left(None) {
+///     std::thread::sleep(left);
+/// }
+/// ```
+pub struct Timer {
+    alarm: Alarm,
+    waker: Waker,
+}
+
+/// What ends the wait of a thread, apart from what it waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum Wait {
+    /// Nothing is to be waited for: the time is up.
+    Expired,
+    /// The thread itself, at this time of the system's. There can be more left then.
+    Until(Instant),
+    /// The waker, or nothing if there is no end.
+    Signalled,
+}
+
+impl Wait {
+    /// How long to wait now, a day at most, and no longer than until `cap` by the time of
+    /// the system. `None` once the time is up. Ask again after a wait that ended for nothing.
+    #[must_use]
+    pub fn left(self, cap: Option<Instant>) -> Option<Duration> {
+        let end = match self {
+            Self::Expired => return None,
+            Self::Until(end) => Some(end),
+            Self::Signalled => None,
+        };
+        let left = end.into_iter().chain(cap).min().map(|end| {
+            // real-time: both are.
+            end.saturating_duration_since(Instant::now())
+        });
+        Some(wait_step(left.unwrap_or(Duration::MAX)))
+    }
+}
+
+impl Timer {
+    #[must_use]
+    pub fn new(clock: Arc<dyn Clock>, waker: Waker) -> Self {
+        Self {
+            alarm: Cutoff::after(clock, Duration::MAX).alarm(),
+            waker,
+        }
+    }
+
+    #[must_use]
+    pub fn now(&self) -> Instant {
+        self.alarm.cutoff().clock().now()
+    }
+
+    /// Get ready for a wait until `end`, on the clock of this timer. Once it is over, ask
+    /// again.
+    pub fn wait(&mut self, end: Deadline) -> Wait {
+        let clock = self.alarm.cutoff().clock();
+        if clock.keeps_system_time() {
+            if end == Deadline::NEVER {
+                return Wait::Signalled;
+            }
+            let now = clock.now();
+            if end.passed(now) {
+                return Wait::Expired;
+            }
+            return end.wake(now).map_or(Wait::Signalled, Wait::Until);
+        }
+        self.alarm.set(end);
+        let polled = self.alarm.poll(&mut Context::from_waker(&self.waker));
+        if polled.is_ready() {
+            Wait::Expired
+        } else {
+            Wait::Signalled
+        }
+    }
+
+    /// Nothing is waited for any more.
+    pub fn disarm(&mut self) {
+        self.alarm.set(Deadline::NEVER);
+    }
+}
+
+impl fmt::Debug for Timer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Timer")
+            .field("alarm", &self.alarm)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{MAX_WAIT, Sleep, SystemClock};
+    use std::{
+        sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+        task::Wake,
+    };
+
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    #[derive(Default)]
+    struct Woken(AtomicUsize);
+    impl Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The system's time, and no sleep may be asked of it.
+    struct Unarmed;
+    impl Clock for Unarmed {
+        fn now(&self) -> Instant {
+            Instant::now()
+        }
+        fn sleep_until(&self, _: Instant) -> Sleep {
+            panic!("the thread can wait by itself")
+        }
+        fn keeps_system_time(&self) -> bool {
+            true
+        }
+    }
+
+    /// Its sleeps are over once polled with the time that was set.
+    struct Hand(Arc<Mutex<Instant>>);
+    impl Clock for Hand {
+        fn now(&self) -> Instant {
+            *self.0.lock().unwrap()
+        }
+        fn sleep_until(&self, at: Instant) -> Sleep {
+            let time = Arc::clone(&self.0);
+            Box::pin(std::future::poll_fn(move |cx| {
+                if *time.lock().unwrap() >= at {
+                    return std::task::Poll::Ready(());
+                }
+                // Whoever wakes too often is right.
+                cx.waker().wake_by_ref();
+                std::task::Poll::Pending
+            }))
+        }
+    }
+
+    #[test]
+    fn the_time_of_the_system_arms_nothing() {
+        let mut timer = Timer::new(Arc::new(Unarmed), Waker::noop().clone());
+        let now = Instant::now();
+        assert_eq!(timer.wait(Deadline::NEVER), Wait::Signalled);
+        assert_eq!(timer.wait(Deadline::at(now)), Wait::Expired);
+        let end = now + HOUR;
+        let wait = timer.wait(Deadline::at(end));
+        assert_eq!(wait, Wait::Until(end));
+        let left = wait.left(None).unwrap();
+        assert!(left <= HOUR && left > HOUR / 2);
+        let far = timer.wait(Deadline::after(now, MAX_WAIT * 3));
+        assert!(matches!(far, Wait::Until(at) if at <= Instant::now() + MAX_WAIT));
+        assert!(SystemClock.keeps_system_time());
+    }
+
+    #[test]
+    fn another_clock_wakes_the_thread() {
+        let time = Arc::new(Mutex::new(Instant::now()));
+        let start = *time.lock().unwrap();
+        let woken = Arc::new(Woken::default());
+        let clock = Arc::new(Hand(Arc::clone(&time)));
+        let mut timer = Timer::new(clock, Arc::clone(&woken).into());
+        assert_eq!(timer.wait(Deadline::NEVER), Wait::Signalled);
+        assert_eq!(woken.0.load(Ordering::Relaxed), 0);
+        let end = Deadline::after(start, HOUR);
+        assert_eq!(timer.wait(end), Wait::Signalled);
+        assert_eq!(woken.0.load(Ordering::Relaxed), 1);
+        *time.lock().unwrap() += HOUR;
+        assert_eq!(timer.wait(end), Wait::Expired);
+        assert_eq!(timer.now(), start + HOUR);
+    }
+
+    #[test]
+    fn a_cap_of_the_systems_counts_beside_the_clock() {
+        let now = Instant::now();
+        let soon = Some(now + HOUR);
+        assert_eq!(Wait::Expired.left(soon), None);
+        assert_eq!(Wait::Signalled.left(None), Some(MAX_WAIT));
+        assert_eq!(Wait::Signalled.left(Some(now)), Some(Duration::ZERO));
+        assert!(Wait::Signalled.left(soon).unwrap() <= HOUR);
+        assert!(Wait::Until(now + HOUR * 2).left(soon).unwrap() <= HOUR);
+        assert_eq!(Wait::Until(now).left(soon), Some(Duration::ZERO));
+    }
+}

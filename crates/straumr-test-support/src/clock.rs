@@ -5,35 +5,127 @@ use std::{
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll, Waker},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
-use straumr_time::{Clock, Sleep};
+use straumr_time::{Clock, Sleep, SystemClock, WallClock};
 
-/// A clock that is moved by hand. It wakes under its own lock, as a clock may.
-pub struct HandClock(Mutex<Hand>);
+/// The time of the system, from a clock that does something each time it is asked: it stops a
+/// server, panics, or looks who asks.
+pub struct AskedClock<F>(F);
+
+impl<F: Fn() + Send + Sync + 'static> AskedClock<F> {
+    pub fn new(asked: F) -> Arc<Self> {
+        Arc::new(Self(asked))
+    }
+
+    /// For whoever takes a clock.
+    pub fn handle(self: &Arc<Self>) -> Arc<dyn Clock> {
+        Arc::<Self>::clone(self)
+    }
+}
+
+impl<F: Fn() + Send + Sync> Clock for AskedClock<F> {
+    fn now(&self) -> Instant {
+        (self.0)();
+        Instant::now()
+    }
+
+    fn sleep_until(&self, at: Instant) -> Sleep {
+        SystemClock.sleep_until(at)
+    }
+
+    fn keeps_system_time(&self) -> bool {
+        true
+    }
+}
+
+/// The time of the system and what a function adds to that, which can grow at any time. Nobody
+/// hears of that, so its sleeps look at it every few milliseconds.
+pub struct SkewedClock<F>(Arc<F>);
+
+impl<F: Fn() -> Duration + Send + Sync + 'static> SkewedClock<F> {
+    pub fn new(skew: F) -> Arc<Self> {
+        Arc::new(Self(Arc::new(skew)))
+    }
+
+    /// For whoever takes a clock.
+    pub fn handle(self: &Arc<Self>) -> Arc<dyn Clock> {
+        Arc::<Self>::clone(self)
+    }
+}
+
+impl<F: Fn() -> Duration + Send + Sync + 'static> Clock for SkewedClock<F> {
+    fn now(&self) -> Instant {
+        Instant::now() + (self.0)()
+    }
+
+    fn sleep_until(&self, at: Instant) -> Sleep {
+        const LOOK: Duration = Duration::from_millis(5);
+        let clock = Self(Arc::clone(&self.0));
+        Box::pin(async move {
+            loop {
+                let left = at.saturating_duration_since(clock.now());
+                if left.is_zero() {
+                    return;
+                }
+                SystemClock
+                    .sleep_until(Instant::now() + left.min(LOOK))
+                    .await;
+            }
+        })
+    }
+}
+
+/// A clock that is moved by hand, and its calendar with it. It wakes under its own lock, as a
+/// clock may.
+pub struct HandClock(Arc<Mutex<Hand>>);
 
 struct Hand {
     now: Instant,
+    /// The time since 1970, if it knows.
+    unix: Option<Duration>,
     sleeps: HashMap<u64, (Instant, Waker)>,
     next: u64,
 }
 
 impl HandClock {
     pub fn at(now: Instant) -> Arc<Self> {
-        Arc::new(Self(Mutex::new(Hand {
+        Arc::new(Self(Arc::new(Mutex::new(Hand {
             now,
+            unix: SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .ok(),
             sleeps: HashMap::new(),
             next: 0,
-        })))
+        }))))
     }
 
     pub fn new() -> Arc<Self> {
         Self::at(Instant::now())
     }
 
+    /// Its calendar begins at this time since 1970.
+    pub fn dated(unix: Duration) -> Arc<Self> {
+        let clock = Self::new();
+        clock.date(Some(unix));
+        clock
+    }
+
     /// For whoever takes a clock.
     pub fn handle(self: &Arc<Self>) -> Arc<dyn Clock> {
-        Arc::new(Handed(Arc::clone(self)))
+        Arc::<Self>::clone(self)
+    }
+
+    /// Set the calendar, or take it away.
+    pub fn date(&self, unix: Option<Duration>) {
+        self.0.lock().unwrap().unix = unix;
+    }
+
+    /// Set the time, back as well, and wake whoever waits for one that has come.
+    pub fn set(&self, now: Instant) {
+        let mut hand = self.0.lock().unwrap();
+        hand.now = now;
+        hand.advance(Duration::ZERO);
     }
 
     /// Move the time, and wake whoever waits for one that has come.
@@ -43,7 +135,7 @@ impl HandClock {
 
     /// Advance without waking anybody.
     pub fn slip(&self, by: Duration) {
-        self.0.lock().unwrap().now += by;
+        self.0.lock().unwrap().pass(by);
     }
 
     pub fn time(&self) -> Instant {
@@ -118,8 +210,13 @@ impl Hand {
             .any(|(end, _)| end.checked_duration_since(self.now) == Some(left))
     }
 
-    fn advance(&mut self, by: Duration) {
+    fn pass(&mut self, by: Duration) {
         self.now += by;
+        self.unix = self.unix.map(|unix| unix + by);
+    }
+
+    fn advance(&mut self, by: Duration) {
+        self.pass(by);
         for (end, waker) in self.sleeps.values() {
             if *end <= self.now {
                 waker.wake_by_ref();
@@ -128,16 +225,13 @@ impl Hand {
     }
 }
 
-/// A sleep has to find its clock again.
-struct Handed(Arc<HandClock>);
-
-impl Clock for Handed {
+impl Clock for HandClock {
     fn now(&self) -> Instant {
-        self.0.0.lock().unwrap().now
+        self.time()
     }
 
     fn sleep_until(&self, at: Instant) -> Sleep {
-        let mut hand = self.0.0.lock().unwrap();
+        let mut hand = self.0.lock().unwrap();
         hand.next += 1;
         Box::pin(HandSleep {
             clock: Arc::clone(&self.0),
@@ -147,8 +241,14 @@ impl Clock for Handed {
     }
 }
 
+impl WallClock for HandClock {
+    fn unix(&self) -> Option<Duration> {
+        self.0.lock().unwrap().unix
+    }
+}
+
 struct HandSleep {
-    clock: Arc<HandClock>,
+    clock: Arc<Mutex<Hand>>,
     id: u64,
     at: Instant,
 }
@@ -157,7 +257,7 @@ impl Future for HandSleep {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        let mut hand = self.clock.0.lock().unwrap();
+        let mut hand = self.clock.lock().unwrap();
         if hand.now >= self.at {
             return Poll::Ready(());
         }
@@ -168,6 +268,6 @@ impl Future for HandSleep {
 
 impl Drop for HandSleep {
     fn drop(&mut self) {
-        self.clock.0.lock().unwrap().sleeps.remove(&self.id);
+        self.clock.lock().unwrap().sleeps.remove(&self.id);
     }
 }

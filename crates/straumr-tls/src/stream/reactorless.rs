@@ -1,23 +1,16 @@
-//! How the asynchronous driver waits for other threads, without assuming any runtime: for
-//! the [crew](super::crew) that does its blocking work, and for a timer thread that keeps
-//! the pauses of a signer for the whole process.
+//! How the asynchronous driver waits for the [crew](super::crew) that does its blocking work,
+//! without assuming any runtime.
 //!
-//! Both answer a task through a [`Promise`]. A waker is the executor's
+//! The crew answers a task through a [`Promise`]. A waker is the executor's
 //! code and what a job leaves behind is the caller's, so neither is touched with
 //! a lock held, nor where its panic would take one of the threads along.
 use super::crew::Place;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::future::poll_fn;
 use core::task::{Poll, Waker};
-use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::MutexGuard;
-use std::time::Instant;
-use straumr_base::{
-    Lock, Signal,
-    panics::{contain, discard},
-};
+use straumr_base::{Lock, panics::discard};
 
 /// What a thread has for a task, or a panic on its way there.
 type Outcome<T> = std::thread::Result<T>;
@@ -131,68 +124,6 @@ impl<T> Drop for Awaited<T> {
     }
 }
 
-/// Deadlines of tasks waiting out a signer pause, served by one thread for
-/// the whole process: a pause costs an entry here, not a thread of its own.
-struct Timers {
-    due: Lock<Vec<(Instant, Promise<()>)>>,
-    changed: Signal,
-}
-
-static TIMERS: Timers = Timers {
-    due: Lock::new(Vec::new()),
-    changed: Signal::new(),
-};
-
-/// The timer thread: wakes every task whose deadline has passed, then sleeps
-/// until the next deadline or a new entry.
-fn run_timers() {
-    let mut due = TIMERS.due.lock();
-    loop {
-        let now = Instant::now();
-        let (expired, waiting): (Vec<_>, Vec<_>) = due.drain(..).partition(|(at, _)| *at <= now);
-        *due = waiting;
-        if !expired.is_empty() {
-            drop(due);
-            // The tasks have nothing to do with each other but this thread,
-            // which nobody would start again.
-            for (_, pause) in expired {
-                contain(|| pause.keep(Ok(())));
-            }
-            due = TIMERS.due.lock();
-            continue;
-        }
-        due = match due.iter().map(|(at, _)| *at).min() {
-            Some(next) => TIMERS.changed.wait_timeout(due, next - now).0,
-            None => TIMERS.changed.wait(due),
-        };
-    }
-}
-
-/// Have the timer thread keep `pause` at `at`, or soon if that has passed.
-fn schedule(at: Instant, pause: Promise<()>) -> io::Result<()> {
-    static STARTED: Lock<bool> = Lock::new(false);
-    {
-        // A thread that could not be started now may start for the next pause.
-        let mut started = STARTED.lock();
-        if !*started {
-            drop(straumr_diagnostics::NamedThread::new("timer").spawn(run_timers)?);
-            *started = true;
-        }
-    }
-    TIMERS.due.lock().push((at, pause));
-    TIMERS.changed.notify_one();
-    Ok(())
-}
-
-/// Wait out `length` without a runtime timer, so the executor runs other
-/// work meanwhile.
-pub(super) async fn pause(length: core::time::Duration) -> io::Result<()> {
-    let (pause, over) = promise(None);
-    schedule(Instant::now() + length, pause)?;
-    over.wait().await;
-    Ok(())
-}
-
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
@@ -202,7 +133,6 @@ pub(super) mod tests {
     use std::sync::mpsc;
     use std::task::Wake;
     use std::time::Duration;
-    use straumr_test_support::{patience, watched};
 
     struct Unpark(std::thread::Thread);
     impl Wake for Unpark {
@@ -250,31 +180,6 @@ pub(super) mod tests {
             self.0.send(()).unwrap();
             std::panic::panic_any(Bomb(self.0.clone()));
         }
-    }
-
-    #[test]
-    fn pause_lasts_at_least_its_length() {
-        let start = Instant::now();
-        block_on(pause(Duration::from_millis(5))).unwrap();
-        assert!(start.elapsed() >= Duration::from_millis(5));
-    }
-
-    /// The one timer thread is everybody's.
-    #[test]
-    fn a_waker_that_panics_does_not_stop_the_timer() {
-        watched(patience(), || {
-            let (called, calls) = mpsc::channel();
-            let waker = Arc::new(Panics(called)).into();
-            let mut cx = Context::from_waker(&waker);
-            let (paused, over) = promise(None);
-            let mut over = pin!(over.wait());
-            assert!(over.as_mut().poll(&mut cx).is_pending());
-            schedule(Instant::now(), paused).unwrap();
-            // The wake, and the end of its panic.
-            calls.recv().unwrap();
-            calls.recv().unwrap();
-            block_on(pause(Duration::from_millis(1))).unwrap();
-        });
     }
 
     /// Only the waker of the last poll is kept, and none once nobody waits, though the promise

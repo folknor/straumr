@@ -12,6 +12,7 @@ use straumr_crypto::{
     },
     rng::{EntropySource, OsRng},
 };
+use straumr_time::{SystemClock, WallClock};
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -29,18 +30,19 @@ fn hmac_md5(key: &[u8], parts: &[&[u8]]) -> [u8; 16] {
 #[derive(Clone)]
 pub struct Ntlm {
     entropy: std::sync::Arc<dyn EntropySource>,
-    time: fn() -> std::time::SystemTime,
+    clock: std::sync::Arc<dyn WallClock>,
     policy: LoginPolicy,
 }
 impl Ntlm {
-    /// Supplies the client challenge entropy and fallback timestamp.
+    /// The random numbers of the client challenge, and the time that the answer bears if the
+    /// proxy has sent none. A clock that has no time makes that 1970, which a proxy may refuse.
     pub fn with_sources(
         mut self,
         entropy: std::sync::Arc<dyn EntropySource>,
-        time: fn() -> std::time::SystemTime,
+        clock: std::sync::Arc<dyn WallClock>,
     ) -> Self {
         self.entropy = entropy;
-        self.time = time;
+        self.clock = clock;
         self
     }
 
@@ -48,7 +50,7 @@ impl Ntlm {
         Self {
             policy,
             entropy: std::sync::Arc::new(OsRng),
-            time: crate::tuning::wall_now,
+            clock: std::sync::Arc::new(SystemClock),
         }
     }
 }
@@ -75,7 +77,7 @@ impl LoginProvider for Ntlm {
             (LoginScheme::Ntlm, Some(login)) => Ok(Box::new(Client::with_sources(
                 login,
                 std::sync::Arc::clone(&self.entropy),
-                self.time,
+                std::sync::Arc::clone(&self.clock),
             )?)),
             (LoginScheme::Ntlm, None) => Err(Error::AuthenticationRequired),
             // Direct LoginProvider callers can request an unsupported scheme.
@@ -118,7 +120,7 @@ fn utf16(text: &str) -> Zeroizing<Vec<u8>> {
 /// What the client keeps between its two messages.
 struct Client {
     entropy: std::sync::Arc<dyn EntropySource>,
-    time: fn() -> std::time::SystemTime,
+    clock: std::sync::Arc<dyn WallClock>,
     user: Zeroizing<Vec<u8>>,
     domain: Zeroizing<Vec<u8>>,
     /// NTOWFv2, the only thing kept that is derived from the password.
@@ -129,13 +131,17 @@ struct Client {
 impl Client {
     #[cfg(test)]
     fn new(login: &Credentials) -> Result<Self> {
-        Self::with_sources(login, std::sync::Arc::new(OsRng), crate::tuning::wall_now)
+        Self::with_sources(
+            login,
+            std::sync::Arc::new(OsRng),
+            std::sync::Arc::new(SystemClock),
+        )
     }
 
     fn with_sources(
         login: &Credentials,
         entropy: std::sync::Arc<dyn EntropySource>,
-        time: fn() -> std::time::SystemTime,
+        clock: std::sync::Arc<dyn WallClock>,
     ) -> Result<Self> {
         fn text(b: &[u8]) -> Result<&str> {
             std::str::from_utf8(b).map_err(|_| Error::Invalid(crate::InvalidInput::NtlmCredentials))
@@ -145,7 +151,7 @@ impl Client {
         let password = Zeroizing::new(text(&login.password)?.to_owned());
         Ok(Self {
             entropy,
-            time,
+            clock,
             key: Zeroizing::new(ntowf_v2(user, domain, &password)),
             user: utf16(user),
             domain: utf16(domain),
@@ -178,7 +184,7 @@ impl Exchange for Client {
             })
             .map_err(Error::Entropy)?;
         self.done = true;
-        authenticate(self, challenge, client, filetime((self.time)())).map(Some)
+        authenticate(self, challenge, client, filetime(self.clock.unix())).map(Some)
     }
 }
 
@@ -212,10 +218,8 @@ fn negotiate() -> Vec<u8> {
     m
 }
 
-fn filetime(now: std::time::SystemTime) -> u64 {
-    let since = now
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
+fn filetime(unix: Option<std::time::Duration>) -> u64 {
+    let since = unix.unwrap_or_default();
     // 100 ns ticks since 1601.
     since
         .as_secs()

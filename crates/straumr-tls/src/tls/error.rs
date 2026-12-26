@@ -295,7 +295,7 @@ pub enum Error {
     CertificateRequired,
     /// There is no time to check the peer's certificate validity at: no
     /// [`verification_time`](crate::tls::ClientConfigBuilder::verification_time)
-    /// is pinned and the [`Clock`](crate::tls::Clock) has no reading.
+    /// is pinned and the [`WallClock`](crate::tls::WallClock) has no reading.
     /// Says nothing about the certificate.
     /// Maps to `internal_error`.
     NoVerificationTime,

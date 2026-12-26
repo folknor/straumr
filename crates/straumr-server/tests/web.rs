@@ -783,7 +783,7 @@ fn validators_before_ranges() {
 }
 /// Only dates with a year of two digits depend on it.
 #[cfg(all(feature = "files", any(unix, windows)))]
-const NOW: std::time::SystemTime = std::time::SystemTime::UNIX_EPOCH;
+const NOW: Option<std::time::SystemTime> = Some(std::time::SystemTime::UNIX_EPOCH);
 
 #[cfg(all(feature = "files", any(unix, windows)))]
 #[test]
@@ -1351,7 +1351,7 @@ fn head_policy_precedes_cors_and_silent_failures_stay_silent() {
             ..Config::default()
         };
         let call = |input: &[u8]| {
-            String::from_utf8(block_on(app.exchange(input, config)).unwrap()).unwrap()
+            String::from_utf8(block_on(app.exchange(input, config.clone())).unwrap()).unwrap()
         };
         let malformed = call(b"GET / HTTP/1.1\r\n\r\n");
         assert!(malformed.starts_with("HTTP/1.1 400"));
@@ -1907,7 +1907,7 @@ fn web_contract_conditional_fields_are_one_list() {
             EntityTag::parse(b"\"v,1\""),
             None,
             None,
-            std::time::SystemTime::UNIX_EPOCH,
+            Some(std::time::SystemTime::UNIX_EPOCH),
         )
     };
     for invalid in [

@@ -33,13 +33,7 @@
 //! reported as [`std::io::ErrorKind::UnexpectedEof`], and a response this side
 //! had to abandon is never followed by the alert, so the client can tell. One of TLS 1.2
 //! that has said goodbye itself may get it all the same, as the answer to that.
-use std::{
-    error::Error,
-    io,
-    net::TcpStream,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{error::Error, io, net::TcpStream, sync::Arc, time::Duration};
 use straumr_base::Lock;
 /// The cryptography, for the source of randomness that [`Identity::self_signed_with_sources`]
 /// takes, and for keys.
@@ -264,18 +258,19 @@ impl Identity {
     /// and for a year, so a process that lives longer has to renew it with
     /// [`Acceptor::set_identity`].
     pub fn self_signed(names: &[&str]) -> io::Result<Self> {
-        Self::self_signed_with_sources(names, &tls::SystemClock, &mut OsRng)
+        Self::self_signed_with_sources(names, &straumr_time::SystemClock, &mut OsRng)
     }
 
     /// Generates a self-signed identity using caller-supplied time and entropy.
     pub fn self_signed_with_sources(
         names: &[&str],
-        clock: &dyn tls::Clock,
+        clock: &dyn straumr_time::WallClock,
         rng: &mut (impl RngCore + CryptoRng),
     ) -> io::Result<Self> {
         let now = clock
-            .unix_seconds()
-            .ok_or_else(|| io::Error::other("certificate clock unavailable"))?;
+            .unix()
+            .ok_or_else(|| io::Error::other("certificate clock unavailable"))?
+            .as_secs();
         let expires = now
             .checked_add(365 * DAY)
             .ok_or_else(|| io::Error::other("certificate expiry is out of range"))?;
@@ -437,17 +432,21 @@ impl Acceptor {
     /// is not offered here. Call it on the connection's
     /// thread, not in the accept loop.
     pub fn accept(&self, socket: TcpStream, budget: Duration) -> io::Result<Stream> {
-        self.accept_with_clock(socket, budget, Instant::now)
+        self.accept_with_clock(socket, budget, Arc::new(straumr_time::SystemClock))
     }
 
-    /// Performs a blocking handshake using the caller's monotonic clock.
+    /// Performs a blocking handshake using the caller's monotonic clock. The stream keeps to
+    /// it as well, until a driver such as `web::serve_connection` serves it: from then on it
+    /// goes by that of the driver, also if the driver gives it back. On one that does not
+    /// [keep the system's time](straumr_time::Clock::keeps_system_time), whatever waits for the
+    /// socket looks at it every tenth of a second.
     pub fn accept_with_clock(
         &self,
         socket: TcpStream,
         budget: Duration,
-        clock: fn() -> Instant,
+        clock: Arc<dyn straumr_time::Clock>,
     ) -> io::Result<Stream> {
-        let end = crate::time::Deadline::after(clock(), budget);
+        let end = crate::time::Deadline::after(clock.now(), budget);
         let socket = crate::blocking::Socket::new(socket)?.release();
         Stream::accept(self.connection(false), Arc::new(socket), None, end, clock)
     }

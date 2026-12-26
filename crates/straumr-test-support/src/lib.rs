@@ -14,7 +14,7 @@ mod net;
 mod peer;
 pub mod random;
 mod wait;
-pub use clock::HandClock;
+pub use clock::{AskedClock, HandClock, SkewedClock};
 pub use hex::{from_hex, from_hex_vec};
 pub use machine::{is_test_machine, on_test_machine};
 pub use net::ClosedPort;

@@ -34,9 +34,8 @@ mod version;
 pub use crate::ident::{DnsName, ReferenceName};
 pub(crate) use config::Versions;
 pub use config::{
-    CertificateVerification, CertificateVerifier, ClientConfig, ClientConfigBuilder, Clock,
-    ConfigError, NoTrustYet, PeerCertificates, RecordSizeLimit, ServerConfig, ServerConfigBuilder,
-    SystemClock,
+    CertificateVerification, CertificateVerifier, ClientConfig, ClientConfigBuilder, ConfigError,
+    NoTrustYet, PeerCertificates, RecordSizeLimit, ServerConfig, ServerConfigBuilder,
 };
 pub use connection::{Connection, HandshakeInfo, SignatureRequest, Step};
 pub use crypto::SupportedCipherSuite;
@@ -57,6 +56,7 @@ pub use policy::{ClientPolicy, Offer, PolicySetting, PrivateAuthentication, Serv
 pub use refusal::{CertificateError, VerifierError, VerifierUnavailable};
 pub use signer::LocalSigner;
 pub use signer::{HandshakeSigner, Readiness, SignOp, SignProgress, SignerFailure};
+pub use straumr_time::{SystemClock, WallClock};
 pub use trust::{ClientAuth, Trust};
 pub(crate) use version::ContentType;
 pub use version::ProtocolVersion;

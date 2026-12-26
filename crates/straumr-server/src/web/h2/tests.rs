@@ -1,4 +1,5 @@
 use super::*;
+use crate::clock::{hand, system};
 use crate::{BodyLimit, FinalStatus, Method, Response, h2::conn::ClientConn, web::body::Feed};
 use futures_lite::future::block_on;
 use straumr_http_core::{
@@ -38,10 +39,10 @@ fn a_stall_counts_the_wait_alone_and_until_the_next_block() {
 /// every byte is told as taken once.
 #[test]
 fn a_body_is_read_in_other_parts_than_it_comes() {
-    let clock = Instant::now;
+    let clock = system();
     let framing = BodyFraming::Length(1 << 20);
-    let state = Arc::new(UploadState::duplex(framing, Deadline::NEVER, clock));
-    let mail = Mail::new(1, Arc::default(), state, clock, Duration::MAX);
+    let state = Arc::new(UploadState::duplex(framing, Deadline::NEVER, &clock));
+    let mail = Mail::new(1, Arc::default(), state, Arc::clone(&clock), Duration::MAX);
     let mut body = Incoming(Arc::clone(&mail));
     let mut cx = Context::from_waker(Waker::noop());
     let (mut sent, mut got, mut taken) = (Vec::new(), Vec::new(), 0);
@@ -93,12 +94,12 @@ fn a_body_is_read_in_other_parts_than_it_comes() {
 /// buffer still has what was read. The end of the stream leaves nothing to tell.
 #[test]
 fn a_body_that_is_let_go_of_gives_back_the_rest() {
-    let clock = Instant::now;
+    let clock = system();
     let framing = BodyFraming::Length(100);
     let mut cx = Context::from_waker(Waker::noop());
     for over in [false, true] {
-        let state = Arc::new(UploadState::duplex(framing, Deadline::NEVER, clock));
-        let mail = Mail::new(1, Arc::default(), state, clock, Duration::MAX);
+        let state = Arc::new(UploadState::duplex(framing, Deadline::NEVER, &clock));
+        let mail = Mail::new(1, Arc::default(), state, Arc::clone(&clock), Duration::MAX);
         let mut body = Incoming(Arc::clone(&mail));
         let mut out = [0; 10];
         assert!(body.poll_feed(&mut cx, &mut out, false).is_pending());
@@ -189,13 +190,13 @@ fn an_exchange_in_memory_speaks_what_the_input_does() {
 /// feed registering its reader. The wake has already happened in that case.
 #[test]
 fn a_failed_upload_cannot_park_a_new_reader() {
-    let clock = Instant::now;
+    let clock = system();
     let state = Arc::new(UploadState::duplex(
         BodyFraming::Chunked,
         Deadline::NEVER,
-        clock,
+        &clock,
     ));
-    let mail = Mail::new(1, Arc::default(), state, clock, Duration::MAX);
+    let mail = Mail::new(1, Arc::default(), state, Arc::clone(&clock), Duration::MAX);
     let mut body = Incoming(Arc::clone(&mail));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(mail.state.open(true).unwrap());
@@ -212,26 +213,23 @@ fn a_failed_upload_cannot_park_a_new_reader() {
 /// A late final block can arrive before the task woken by tick runs.
 #[test]
 fn an_upload_must_make_progress_before_its_deadline() {
-    thread_local! {
-        static NOW: std::cell::Cell<Instant> = std::cell::Cell::new(Instant::now());
-    }
-    let clock = || NOW.get();
+    let clock = hand::clock();
     let pace = Duration::from_secs(2);
     for (delay, answered) in [(1, false), (2, true), (2, false)] {
         let state = Arc::new(UploadState::duplex(
             BodyFraming::Chunked,
             Deadline::NEVER,
-            clock,
+            &clock,
         ));
-        let mail = Mail::new(1, Arc::default(), state, clock, pace);
+        let mail = Mail::new(1, Arc::default(), state, Arc::clone(&clock), pace);
         let mut body = Incoming(Arc::clone(&mail));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(body.poll_feed(&mut cx, &mut [0], false).is_pending());
         if answered {
             assert!(mail.state.answer().is_none());
         }
-        NOW.set(clock() + Duration::from_secs(delay));
-        mail.tick(clock());
+        hand::pass(Duration::from_secs(delay));
+        mail.tick(hand::now());
         mail.deliver(&[1; BLOCK], true);
         let read = body.poll_feed(&mut cx, &mut [0], false);
         if answered || delay < 2 {
@@ -266,13 +264,19 @@ fn short_reads_return_shared_credit_without_another_poll() {
     let mut bodies = Vec::new();
     let mut buf = vec![0; 65_535 / 5];
     for number in [1, 3, 5, 7, 9] {
-        let clock = Instant::now;
+        let clock = system();
         let state = Arc::new(UploadState::duplex(
             BodyFraming::Chunked,
             Deadline::NEVER,
-            clock,
+            &clock,
         ));
-        let mail = Mail::new(number, Arc::clone(&bell), state, clock, Duration::MAX);
+        let mail = Mail::new(
+            number,
+            Arc::clone(&bell),
+            state,
+            Arc::clone(&clock),
+            Duration::MAX,
+        );
         assert!(mail.deliver(&buf, false));
         let mut body = Incoming(mail);
         assert!(
@@ -297,7 +301,7 @@ fn a_partial_head_has_its_own_deadline_across_other_replies() {
     let since = Instant::now();
     let mut conn = Conn::new(Start {
         app: &app,
-        cfg,
+        cfg: cfg.clone(),
         http2: Http2::default(),
         info: &info,
         whose: Whose::default(),
@@ -415,13 +419,13 @@ fn parts(method: Method) -> RequestParts<'static> {
 /// Nobody can read it any more, whoever still keeps it.
 #[test]
 fn a_body_that_has_failed_holds_no_shared_credit() {
-    let clock = Instant::now;
+    let clock = system();
     let state = Arc::new(UploadState::duplex(
         BodyFraming::Chunked,
         Deadline::NEVER,
-        clock,
+        &clock,
     ));
-    let mail = Mail::new(1, Arc::default(), state, clock, Duration::MAX);
+    let mail = Mail::new(1, Arc::default(), state, Arc::clone(&clock), Duration::MAX);
     let _kept = Incoming(Arc::clone(&mail));
     assert!(mail.deliver(&[0; 10], false));
     let error = BodyError::Malformed(PeerError::BodyTooLarge);
@@ -439,7 +443,7 @@ fn refused_trailers_leave_the_next_head_its_time() {
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     let cfg = Config::default();
     let since = Instant::now();
-    let mut conn = conn(&app, cfg, &info, &threads, since);
+    let mut conn = conn(&app, cfg.clone(), &info, &threads, since);
     let mut link = crate::web::drive::memory_link();
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
     let stream = client.send_request(&parts(Method::POST), false).unwrap();
@@ -478,7 +482,7 @@ fn late_trailers_of_a_reset_request_leave_the_next_head_its_time() {
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     let cfg = Config::default();
     let since = Instant::now();
-    let mut conn = conn(&app, cfg, &info, &threads, since);
+    let mut conn = conn(&app, cfg.clone(), &info, &threads, since);
     let mut link = crate::web::drive::memory_link();
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
     let stream = client.send_request(&parts(Method::POST), false).unwrap();
@@ -510,18 +514,15 @@ fn late_trailers_of_a_reset_request_leave_the_next_head_its_time() {
 /// opens one for as long as no stream can use it, or for a byte, is no progress.
 #[test]
 fn a_window_opened_for_a_moment_does_not_renew_the_time() {
-    thread_local! {
-        static NOW: std::cell::Cell<Instant> = std::cell::Cell::new(Instant::now());
-    }
     let mut app = App::default();
     app.route(Method::GET, "/", BodyLimit(0), |_| async {
         Response::new(FinalStatus::OK).body(vec![7; 200_000])
     });
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     let mut cfg = Config::default();
-    cfg.transport.clocks.monotonic = || NOW.get();
+    cfg.transport.clocks = hand::clocks();
     cfg.transport.write_timeout = Duration::from_secs(10);
-    let mut conn = conn(&app, cfg, &info, &threads, NOW.get());
+    let mut conn = conn(&app, cfg.clone(), &info, &threads, hand::now());
     let mut link = crate::web::drive::memory_link();
     let mut client = ClientConn::new(
         crate::h2::conn::Config::default()
@@ -553,7 +554,7 @@ fn a_window_opened_for_a_moment_does_not_renew_the_time() {
     assert!(matches!(step(&mut conn, client.output()), Turn::Wait));
     assert_eq!(conn.engine.connection_send_window(), 0);
 
-    NOW.set(NOW.get() + Duration::from_secs(6));
+    hand::pass(Duration::from_secs(6));
     let mut opened = window(0);
     let update = Frame::WindowUpdate {
         stream: StreamId::ZERO,
@@ -565,7 +566,7 @@ fn a_window_opened_for_a_moment_does_not_renew_the_time() {
     assert!(matches!(step(&mut conn, &window(65_535)), Turn::Wait));
     assert_eq!(conn.engine.connection_send_window(), 0);
 
-    NOW.set(NOW.get() + Duration::from_secs(6));
+    hand::pass(Duration::from_secs(6));
     assert!(matches!(
         step(&mut conn, &[]),
         Turn::Over(Over { result: Err(_), .. })
@@ -641,7 +642,7 @@ fn h2_head_budget_includes_idle_time_without_a_separate_idle_timeout() {
     cfg.exchange.head_timeouts.idle = None;
     cfg.idle_buffer_timeout = Duration::MAX;
     let since = Instant::now();
-    let mut conn = conn(&app, cfg, &info, &threads, since);
+    let mut conn = conn(&app, cfg.clone(), &info, &threads, since);
     let mut link = crate::web::drive::memory_link();
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
     client.send_request(&parts(Method::GET), true).unwrap();
@@ -666,14 +667,11 @@ fn h2_head_budget_includes_idle_time_without_a_separate_idle_timeout() {
 
 #[test]
 fn h2_head_budget_expires_before_a_late_completion_is_dispatched() {
-    thread_local! {
-        static NOW: std::cell::Cell<Instant> = std::cell::Cell::new(Instant::now());
-    }
     let app = App::default();
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     let mut cfg = Config::default();
-    cfg.transport.clocks.monotonic = || NOW.get();
-    let mut conn = conn(&app, cfg, &info, &threads, NOW.get());
+    cfg.transport.clocks = hand::clocks();
+    let mut conn = conn(&app, cfg.clone(), &info, &threads, hand::now());
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
     client.send_request(&parts(Method::GET), true).unwrap();
     conn.input = client.output().to_vec();
@@ -684,7 +682,7 @@ fn h2_head_budget_expires_before_a_late_completion_is_dispatched() {
         conn.poll(&mut cx, |c, cx| c.turn(&mut link, cx))
             .is_pending()
     );
-    NOW.set(NOW.get() + cfg.exchange.head_timeouts.head);
+    hand::pass(cfg.exchange.head_timeouts.head);
     conn.input.push(last);
     conn.turn(&mut link, &mut cx);
     assert!(!conn.served);
@@ -739,7 +737,7 @@ impl<L: Link> Link for Quiet<L> {
         self.0.poll_flush(cx)
     }
     fn poll_wait(&mut self, _: &mut Context<'_>, end: Deadline) -> Poll<()> {
-        if end.passed(CLOCK.get()) {
+        if end.passed(hand::now()) {
             return Poll::Ready(());
         }
         Poll::Pending
@@ -793,7 +791,7 @@ fn h2_reply_remains_busy_until_flushed() {
     for oversized in [false, true] {
         let mut cfg = Config::default();
         cfg.transport.write_timeout = Duration::ZERO;
-        let mut conn = conn(&app, cfg, &info, &threads, Instant::now());
+        let mut conn = conn(&app, cfg.clone(), &info, &threads, Instant::now());
         if oversized {
             conn.engine =
                 ServerConn::new(crate::h2::conn::Config::default().max_header_list_size(64));
@@ -828,15 +826,12 @@ fn h2_reply_remains_busy_until_flushed() {
 
 #[test]
 fn h2_farewell_deadline_survives_a_blocked_control_frame() {
-    thread_local! {
-        static NOW: std::cell::Cell<Instant> = std::cell::Cell::new(Instant::now());
-    }
     let app = App::default();
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     let mut cfg = Config::default();
-    cfg.transport.clocks.monotonic = || NOW.get();
+    cfg.transport.clocks = hand::clocks();
     cfg.transport.write_timeout = Duration::MAX;
-    let mut conn = conn(&app, cfg, &info, &threads, NOW.get());
+    let mut conn = conn(&app, cfg.clone(), &info, &threads, hand::now());
     let mut cx = Context::from_waker(Waker::noop());
     let mut link = crate::web::drive::memory_link();
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
@@ -857,24 +852,21 @@ fn h2_farewell_deadline_survives_a_blocked_control_frame() {
             .is_pending()
     );
     assert!(!conn.engine.output().is_empty());
-    NOW.set(NOW.get() + cfg.transport.linger_timeout);
+    hand::pass(cfg.transport.linger_timeout);
     assert!(matches!(
         conn.poll(&mut cx, |c, cx| c.turn(&mut stuck, cx)),
         Poll::Ready(Over { result: Ok(()), .. })
     ));
 }
 
-thread_local! {
-    static CLOCK: std::cell::Cell<Instant> = std::cell::Cell::new(Instant::now());
-}
 fn clocked() -> Config {
     let mut cfg = Config::default();
-    cfg.transport.clocks.monotonic = || CLOCK.get();
+    cfg.transport.clocks = hand::clocks();
     cfg
 }
 fn later(time: Duration) -> Instant {
-    CLOCK.set(CLOCK.get() + time);
-    CLOCK.get()
+    hand::pass(time);
+    hand::now()
 }
 /// Take `input`, and answer all there is of it.
 fn answer(conn: &mut Conn<'_>, link: &mut impl Link, input: &[u8]) {
@@ -895,7 +887,7 @@ fn h2_a_late_head_leaves_the_last_reply_its_time() {
     let app = App::default();
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     let cfg = clocked();
-    let mut conn = conn(&app, cfg, &info, &threads, CLOCK.get());
+    let mut conn = conn(&app, cfg.clone(), &info, &threads, hand::now());
     let (tx, events) = std::sync::mpsc::sync_channel(4);
     let sink = crate::EventSink::new(tx);
     conn.whose.events = sink.weak();
@@ -935,7 +927,7 @@ fn h2_a_goodbye_that_finds_no_room_has_no_more_time() {
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     let mut cfg = clocked();
     cfg.transport.write_timeout = Duration::MAX;
-    let mut conn = conn(&app, cfg, &info, &threads, CLOCK.get());
+    let mut conn = conn(&app, cfg.clone(), &info, &threads, hand::now());
     let mut stuck = Stuck(crate::web::drive::memory_link(), false);
     let mut cx = Context::from_waker(Waker::noop());
     conn.drain();
@@ -954,7 +946,7 @@ fn h2_a_client_that_said_goodbye_may_leave_at_once() {
     let app = App::default();
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     for says_so in [false, true] {
-        let mut conn = conn(&app, clocked(), &info, &threads, CLOCK.get());
+        let mut conn = conn(&app, clocked(), &info, &threads, hand::now());
         let mut link = crate::web::drive::memory_link();
         let mut client = ClientConn::new(crate::h2::conn::Config::default());
         client.send_request(&parts(Method::GET), true).unwrap();
@@ -986,7 +978,7 @@ fn h2_a_client_that_has_ended_its_input_may_be_gone() {
         // The end has just been read, or the connection has closed over it.
         for finished in [false, true] {
             for owed in [false, true] {
-                let mut conn = conn(&app, clocked(), &info, &threads, CLOCK.get());
+                let mut conn = conn(&app, clocked(), &info, &threads, hand::now());
                 let mut link = crate::web::drive::memory_link();
                 let mut client = ClientConn::new(crate::h2::conn::Config::default());
                 client.send_request(&parts(Method::GET), true).unwrap();
@@ -1013,7 +1005,7 @@ fn h2_a_client_that_has_ended_its_input_may_be_gone() {
     let mut app = App::default();
     let endless = |_| std::future::pending::<Response>();
     app.route(Method::GET, "/", BodyLimit(0), endless);
-    let mut conn = conn(&app, clocked(), &info, &threads, CLOCK.get());
+    let mut conn = conn(&app, clocked(), &info, &threads, hand::now());
     let mut link = crate::web::drive::memory_link();
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
     client.send_request(&parts(Method::GET), true).unwrap();
@@ -1032,7 +1024,7 @@ fn h2_a_reader_hears_of_a_failure_of_tls() {
     use straumr_tls::tls;
     let app = App::default();
     let (info, threads) = (ContextInfo::default(), Threads::shared());
-    let mut conn = conn(&app, clocked(), &info, &threads, CLOCK.get());
+    let mut conn = conn(&app, clocked(), &info, &threads, hand::now());
     let mut link = crate::web::drive::memory_link();
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
     client.send_request(&parts(Method::POST), false).unwrap();
@@ -1059,7 +1051,7 @@ fn h2_an_unread_upload_is_lost_with_its_connection() {
     let app = App::default();
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     for (whole, cancelled) in [(false, false), (true, false), (true, true)] {
-        let mut conn = conn(&app, clocked(), &info, &threads, CLOCK.get());
+        let mut conn = conn(&app, clocked(), &info, &threads, hand::now());
         let mut link = crate::web::drive::memory_link();
         let mut client = ClientConn::new(crate::h2::conn::Config::default());
         let stream = client.send_request(&parts(Method::POST), false).unwrap();
@@ -1086,7 +1078,7 @@ fn h2_an_unread_upload_is_lost_with_its_connection() {
 /// An upload that has come in whole outlives its stream, but not without limit.
 #[test]
 fn h2_what_is_left_of_a_whole_upload_stays_if_there_is_room() {
-    let clock = Instant::now;
+    let clock = system();
     let lost = BodyError::Io(Arc::new(io::ErrorKind::ConnectionReset.into()));
     let mut cx = Context::from_waker(Waker::noop());
     // What there is room for, what is read before, and whether the rest is lost.
@@ -1098,8 +1090,14 @@ fn h2_what_is_left_of_a_whole_upload_stays_if_there_is_room() {
         (Some(0), 100, false),
     ] {
         let framing = BodyFraming::Length(100);
-        let state = Arc::new(UploadState::duplex(framing, Deadline::NEVER, clock));
-        let mail = Mail::new(1, Arc::default(), Arc::clone(&state), clock, Duration::MAX);
+        let state = Arc::new(UploadState::duplex(framing, Deadline::NEVER, &clock));
+        let mail = Mail::new(
+            1,
+            Arc::default(),
+            Arc::clone(&state),
+            Arc::clone(&clock),
+            Duration::MAX,
+        );
         let mut body = Incoming(Arc::clone(&mail));
         let mut out = [0; 200];
         let data: Vec<u8> = (0..100).collect();
@@ -1146,7 +1144,7 @@ fn h2_a_late_head_lets_an_open_request_finish() {
         });
         let (info, threads) = (ContextInfo::default(), Threads::shared());
         let cfg = clocked();
-        let mut conn = conn(&app, cfg, &info, &threads, CLOCK.get());
+        let mut conn = conn(&app, cfg.clone(), &info, &threads, hand::now());
         let mut cx = Context::from_waker(Waker::noop());
         let mut client = ClientConn::new(crate::h2::conn::Config::default());
         let first = client.send_request(&parts(Method::GET), true).unwrap();
@@ -1171,7 +1169,7 @@ fn h2_a_late_head_lets_an_open_request_finish() {
         assert!(conn.farewell.is_none());
         answer.try_send(()).unwrap();
         assert!(turn(&mut conn).is_pending());
-        let end = Deadline::after(CLOCK.get(), cfg.transport.linger_timeout);
+        let end = Deadline::after(hand::now(), cfg.transport.linger_timeout);
         assert_eq!(conn.farewell, Some(end));
         assert!(conn.streams.is_empty());
         later(cfg.transport.linger_timeout);
@@ -1238,14 +1236,14 @@ fn h2_a_431_before_a_stop_has_the_time_of_a_reply() {
     let app = App::default();
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     let cfg = clocked();
-    let mut conn = conn(&app, cfg, &info, &threads, CLOCK.get());
+    let mut conn = conn(&app, cfg.clone(), &info, &threads, hand::now());
     conn.engine = low_list_limit();
     let mut link = crate::web::drive::memory_link();
     let mut cx = Context::from_waker(Waker::noop());
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
     client.send_request(&parts(Method::GET), true).unwrap();
     answer(&mut conn, &mut link, client.output());
-    let now = CLOCK.get();
+    let now = hand::now();
     assert!(matches!(conn.settle(&mut link, &mut cx), Turn::Wait));
     conn.drain();
     conn.write(&mut link, &mut cx).unwrap();
@@ -1260,7 +1258,7 @@ fn h2_a_431_before_a_stop_has_the_time_of_a_reply() {
 fn h2_the_end_of_reset_credit_needs_confirmation() {
     let app = App::default();
     let (info, threads) = (ContextInfo::default(), Threads::shared());
-    let mut conn = conn(&app, clocked(), &info, &threads, CLOCK.get());
+    let mut conn = conn(&app, clocked(), &info, &threads, hand::now());
     conn.engine = ServerConn::new(crate::h2::conn::Config::default().reset_budget(0, 4));
     let mut link = Quiet(crate::web::drive::memory_link(), Vec::new());
     let mut cx = Context::from_waker(Waker::noop());
@@ -1291,7 +1289,7 @@ fn h2_an_oversized_request_that_comes_late_is_refused() {
     for keep_alive in [true, false] {
         let mut cfg = clocked();
         cfg.exchange.keep_alive = keep_alive;
-        let mut conn = conn(&app, cfg, &info, &threads, CLOCK.get());
+        let mut conn = conn(&app, cfg.clone(), &info, &threads, hand::now());
         conn.engine = low_list_limit();
         let (tx, events) = std::sync::mpsc::sync_channel(4);
         let sink = crate::EventSink::new(tx);
@@ -1303,7 +1301,7 @@ fn h2_an_oversized_request_that_comes_late_is_refused() {
             conn.drain();
             conn.write(&mut link, &mut cx).unwrap();
             assert!(matches!(conn.settle(&mut link, &mut cx), Turn::Wait));
-            let linger = Deadline::after(CLOCK.get(), cfg.transport.linger_timeout);
+            let linger = Deadline::after(hand::now(), cfg.transport.linger_timeout);
             assert_eq!(conn.farewell, Some(linger));
             later(cfg.transport.linger_timeout / 2);
         } else {
@@ -1393,7 +1391,7 @@ fn h2_an_oversized_request_without_a_place_is_refused() {
     let app = App::default();
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     for full in [true, false] {
-        let mut conn = conn(&app, clocked(), &info, &threads, CLOCK.get());
+        let mut conn = conn(&app, clocked(), &info, &threads, hand::now());
         conn.engine = low_list_limit();
         let (tx, events) = std::sync::mpsc::sync_channel(4);
         let sink = crate::EventSink::new(tx);
@@ -1440,7 +1438,7 @@ fn h2_an_oversized_request_of_an_unknown_method_gets_a_head_alone() {
     let mut app = App::default();
     app.permissive_cors();
     let (info, threads) = (ContextInfo::default(), Threads::shared());
-    let mut conn = conn(&app, clocked(), &info, &threads, CLOCK.get());
+    let mut conn = conn(&app, clocked(), &info, &threads, hand::now());
     conn.engine = ServerConn::new(crate::h2::conn::Config::default().max_header_list_size(200));
     let mut link = Quiet(crate::web::drive::memory_link(), Vec::new());
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
@@ -1493,7 +1491,7 @@ fn h2_a_refused_upload_takes_no_room_while_the_answer_waits() {
         for leaves in [false, true] {
             let mut cfg = clocked();
             cfg.exchange.limits = cfg.exchange.limits.with_max_body(BodyLimit(100_000));
-            let mut conn = conn(&app, cfg, &info, &threads, CLOCK.get());
+            let mut conn = conn(&app, cfg.clone(), &info, &threads, hand::now());
             let shared = Http2::default().connection_window(ROOM);
             conn.engine = ServerConn::new(shared.limits(cfg.exchange.limits));
             let (tx, events) = std::sync::mpsc::sync_channel(4);
@@ -1590,7 +1588,7 @@ fn h2_an_idle_head_timeout_does_not_wait_for_room_for_goaway() {
     cfg.transport.write_timeout = Duration::MAX;
     // The work on a request that its client has cancelled may still go on.
     for works in [false, true] {
-        let mut conn = conn(&app, cfg, &info, &threads, CLOCK.get());
+        let mut conn = conn(&app, cfg.clone(), &info, &threads, hand::now());
         let mut cx = Context::from_waker(Waker::noop());
         let mut link = crate::web::drive::memory_link();
         let mut client = ClientConn::new(crate::h2::conn::Config::default());

@@ -316,7 +316,7 @@ fn stub_uses_driver_expectation_policy_and_date() {
                 },
                 transport: straumr_server::TransportConfig {
                     clocks: Clocks {
-                        wall: || std::time::SystemTime::UNIX_EPOCH,
+                        wall: straumr_test_support::HandClock::dated(std::time::Duration::ZERO),
                         ..Clocks::default()
                     },
                     ..Default::default()
@@ -453,4 +453,77 @@ fn web_contract_zero_cut_off_closes_even_without_a_payload() {
     let mut wire = String::new();
     client.read_to_string(&mut wire).unwrap();
     assert!(wire.starts_with("HTTP/1.1 200"));
+}
+
+/// Neither the clock of the server, which nobody moves, nor the delay keeps the stub.
+#[test]
+fn a_stub_is_dropped_during_a_scripted_delay() {
+    use std::time::Duration;
+    use straumr_server::{Clocks, blocking::Config};
+    use straumr_test_support::{HandClock, eventually, patience, watched};
+    const HOUR: Duration = Duration::from_secs(3600);
+    for stands_still in [false, true] {
+        watched(patience(), move || {
+            let clock = HandClock::new();
+            let mut config = Config::default();
+            config.transport.write_timeout = Duration::MAX;
+            config.transport.connection_timeout = None;
+            if stands_still {
+                config.transport.clocks = Clocks {
+                    monotonic: Some(clock.handle()),
+                    ..Clocks::default()
+                };
+            }
+            let rule = Rule::scripted(
+                1,
+                |_| true,
+                |_| {
+                    let reply = Response::new(straumr_server::FinalStatus::NO_CONTENT);
+                    Reply::new(reply).head_delay(HOUR)
+                },
+            );
+            let stub = Stub::start_with_config(vec![rule], config).unwrap();
+            let mut client = std::net::TcpStream::connect(stub.addr).unwrap();
+            client
+                .write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+                .unwrap();
+            eventually("the delay", || {
+                stub.verified() && (!stands_still || clock.waits(HOUR))
+            });
+            drop(stub);
+            let mut wire = String::new();
+            client.read_to_string(&mut wire).unwrap();
+            assert!(
+                wire.starts_with("HTTP/1.1 204"),
+                "stands_still={stands_still}: {wire}"
+            );
+        });
+    }
+}
+
+/// RFC 9110, section 6.6.1.
+#[test]
+fn a_server_that_knows_no_time_sends_no_date() {
+    use straumr_server::blocking::Config;
+    use straumr_test_support::HandClock;
+    for unix in [None, Some(std::time::Duration::ZERO)] {
+        let clock = HandClock::new();
+        clock.date(unix);
+        let mut config = Config::default();
+        config.transport.clocks.wall = clock;
+        let rule = Rule::new(
+            1,
+            |_| true,
+            |_| Response::new(straumr_server::FinalStatus::NO_CONTENT),
+        );
+        let stub = Stub::start_with_config(vec![rule], config).unwrap();
+        let mut client = std::net::TcpStream::connect(stub.addr).unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut wire = String::new();
+        client.read_to_string(&mut wire).unwrap();
+        let dated = wire.to_ascii_lowercase().contains("\r\ndate:");
+        assert_eq!(dated, unix.is_some(), "{wire}");
+    }
 }

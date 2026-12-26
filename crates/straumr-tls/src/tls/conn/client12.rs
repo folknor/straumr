@@ -1880,8 +1880,8 @@ mod tests {
     #[test]
     fn client12_chain_verification_without_a_clock_fails_closed() {
         struct Stopped;
-        impl crate::tls::Clock for Stopped {
-            fn unix_seconds(&self) -> Option<u64> {
+        impl crate::tls::WallClock for Stopped {
+            fn unix(&self) -> Option<core::time::Duration> {
                 None
             }
         }

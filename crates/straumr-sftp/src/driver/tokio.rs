@@ -23,15 +23,14 @@ use std::pin::Pin;
 use std::process::Command;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use straumr_base::Lock;
 
 use ::tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use ::tokio::process::{ChildStdin, ChildStdout};
-use straumr_time::Deadline;
 pub use straumr_time::TokioClock;
+use straumr_time::{Alarm, Clock, Cutoff, Deadline};
 
-use super::Timer;
 use crate::api::shared_methods;
 use crate::client::Client;
 use crate::error::{Failure, PipeFailure, PipeOp, Result};
@@ -44,6 +43,30 @@ use crate::transport::{Sink, Source, StepError, Transport, TransportEnd};
 use crate::types::{
     DownloadCheckpoint, DownloadOptions, SessionOptions, UploadCheckpoint, UploadOptions,
 };
+
+/// A clock, and the one wait on it that is going on.
+struct Timer(Alarm);
+
+impl Timer {
+    fn new(clock: Arc<dyn Clock>) -> Self {
+        Self(Cutoff::after(clock, Duration::MAX).alarm())
+    }
+
+    fn now(&self) -> Instant {
+        self.0.cutoff().clock().now()
+    }
+
+    /// Ready once `deadline` has passed. Otherwise `cx` is woken then, or
+    /// earlier for a distant one.
+    fn poll(&mut self, cx: &mut Context<'_>, deadline: Deadline) -> Poll<()> {
+        self.0.set(deadline);
+        self.0.poll(cx)
+    }
+
+    fn disarm(&mut self) {
+        self.0.set(Deadline::NEVER);
+    }
+}
 
 struct Process {
     /// Killed when this is dropped.

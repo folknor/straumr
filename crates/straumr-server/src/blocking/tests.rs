@@ -11,20 +11,7 @@ fn ms(n: u64) -> Duration {
 }
 
 // The script advances the same monotonic source the driver receives in Config.
-thread_local! {
-    static CLOCK: Cell<Instant> = Cell::new(Instant::now());
-}
-
-fn clock() -> Instant {
-    CLOCK.get()
-}
-
-fn clocks() -> crate::Clocks {
-    crate::Clocks {
-        monotonic: clock,
-        ..Default::default()
-    }
-}
+use crate::clock::hand::{self, clocks, now as clock};
 
 struct Script<'a> {
     input: &'a [u8],
@@ -53,7 +40,7 @@ impl<'a> Script<'a> {
 
     fn tick(&mut self, op: usize, budget: Duration) -> io::Result<()> {
         self.attempts.push(budget);
-        CLOCK.set(clock() + self.delay[op].min(budget));
+        hand::pass(self.delay[op].min(budget));
         if self.delay[op] > budget {
             return Err(io::ErrorKind::WouldBlock.into());
         }
@@ -78,7 +65,7 @@ impl Stream for Script<'_> {
         self.tick(2, left)
     }
     fn finish_writing(&mut self, _: Duration) -> io::Result<()> {
-        CLOCK.set(clock() + self.finish_delay);
+        hand::pass(self.finish_delay);
         self.finished = true;
         Ok(())
     }
@@ -94,7 +81,7 @@ fn only_disconnect_monitoring_uses_the_short_poll_interval() {
         cancel_on_disconnect: true,
         ..Config::default()
     };
-    let driver = driver(config, Instant::now());
+    let driver = driver(config.clone(), Instant::now());
     assert_eq!(
         Context::new(&driver, false).wait_slice(),
         config.transport.read_slice.get()
@@ -112,7 +99,7 @@ fn reject(_: &RequestHead<'_>, _: &Context<'_>) -> Answer {
 #[test]
 fn partial_output_and_flush_share_one_deadline() {
     for (size, delay) in [(1, [ms(0), ms(3), ms(0)]), (999, [ms(0), ms(6), ms(5)])] {
-        CLOCK.set(Instant::now());
+        hand::set(Instant::now());
         let mut stream = Script::new(GET);
         stream.write_size = size;
         stream.delay = delay;
@@ -141,7 +128,7 @@ fn partial_output_and_flush_share_one_deadline() {
 fn absolute_head_budget_includes_drips_and_starts_at_dispatch() {
     for (elapsed, total) in [(0, None), (10, None), (10, Some(ms(10)))] {
         let start = Instant::now();
-        CLOCK.set(start + ms(elapsed));
+        hand::set(start + ms(elapsed));
         let mut stream = Script::new(GET);
         stream.delay[0] = ms(3);
         stream.read_size = 1;
@@ -182,7 +169,7 @@ fn a_transport_timeout_is_not_the_drivers() {
     impl Stream for Dead<'_> {
         fn read_within(&mut self, buf: &mut [u8], _: Duration, _: Duration) -> io::Result<usize> {
             if self.0.is_empty() {
-                CLOCK.set(clock() + self.1);
+                hand::pass(self.1);
                 return Err(io::ErrorKind::TimedOut.into());
             }
             self.0.read(buf)
@@ -200,7 +187,7 @@ fn a_transport_timeout_is_not_the_drivers() {
     let upload = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\na";
     for input in [&b"GET /"[..], upload] {
         for late in [ms(0), ms(10)] {
-            CLOCK.set(Instant::now());
+            hand::set(Instant::now());
             let config = Config {
                 exchange: crate::ExchangeConfig {
                     head_timeouts: crate::HeadTimeouts {
@@ -271,7 +258,7 @@ fn a_stream_that_failed_a_read_is_not_read_again() {
 #[test]
 fn a_budget_that_is_off_stays_off() {
     use crate::exchange::{Exchange, Head, UploadPump, UploadStep};
-    CLOCK.set(Instant::now());
+    hand::set(Instant::now());
     let mut conn = ServerConn::new();
     let head = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\n";
     assert_eq!(conn.feed(head), head.len());
@@ -293,7 +280,7 @@ fn a_budget_that_is_off_stays_off() {
             keep_alive: true,
             ..Default::default()
         };
-        let (mut exchange, mut conn) = Exchange::new(config, clock);
+        let (mut exchange, mut conn) = Exchange::new(config, &hand::clock());
         assert_eq!(conn.feed(GET), GET.len());
         assert!(matches!(exchange.poll(&mut conn), Ok(Head::Call(_))));
         let response = Response::new(crate::FinalStatus::NO_CONTENT);
@@ -319,7 +306,7 @@ fn a_budget_that_is_off_stays_off() {
 #[test]
 fn a_request_that_a_driver_still_holds_has_the_time_of_a_head() {
     use crate::exchange::{Exchange, Head};
-    CLOCK.set(Instant::now());
+    hand::set(Instant::now());
     let config = crate::ExchangeConfig {
         head_timeouts: crate::HeadTimeouts {
             head: ms(10),
@@ -329,7 +316,7 @@ fn a_request_that_a_driver_still_holds_has_the_time_of_a_head() {
         ..Default::default()
     };
     for begun in [true, false] {
-        let (mut exchange, mut conn) = Exchange::new(config, clock);
+        let (mut exchange, mut conn) = Exchange::new(config, &hand::clock());
         assert_eq!(conn.feed(GET), GET.len());
         assert!(matches!(exchange.poll(&mut conn), Ok(Head::Call(_))));
         let response = Response::new(crate::FinalStatus::NO_CONTENT);
@@ -354,13 +341,13 @@ fn empty_lines_do_not_extend_the_time_between_requests() {
         (None, "\r\n"),
         (None, "G"),
     ] {
-        CLOCK.set(Instant::now());
+        hand::set(Instant::now());
         let config = crate::ExchangeConfig {
             head_timeouts: crate::HeadTimeouts { head: ms(10), idle },
             keep_alive: true,
             ..Default::default()
         };
-        let (mut exchange, mut conn) = Exchange::new(config, clock);
+        let (mut exchange, mut conn) = Exchange::new(config, &hand::clock());
         assert_eq!(exchange.idle_since(&conn), None);
         let wire = [GET, along.as_bytes()].concat();
         assert_eq!(conn.feed(&wire), wire.len());
@@ -373,7 +360,7 @@ fn empty_lines_do_not_extend_the_time_between_requests() {
         let end = clock();
         assert_eq!(exchange.finish(&conn, false, false, || true), None);
         // The time until it is polled again is the peer's as well.
-        CLOCK.set(end + ms(1));
+        hand::set(end + ms(1));
         let mut read = |more: &[u8]| {
             assert_eq!(conn.feed(more), more.len());
             loop {
@@ -394,7 +381,7 @@ fn empty_lines_do_not_extend_the_time_between_requests() {
             continue;
         }
         for more in [&b"\r"[..], b"\n", b"\r\n\r"] {
-            CLOCK.set(clock() + ms(1));
+            hand::pass(ms(1));
             assert_eq!(read(more), first, "{idle:?} {along:?} {more:?}");
         }
         let start = if idle.is_some() { clock() } else { end };
@@ -405,7 +392,7 @@ fn empty_lines_do_not_extend_the_time_between_requests() {
 #[test]
 fn interim_uses_body_budget_and_failed_interim_never_starts_final() {
     for slow in [false, true] {
-        CLOCK.set(Instant::now());
+        hand::set(Instant::now());
         let mut stream = Script::new(EXPECT);
         stream.delay = [ms(5), ms(4), ms(3)];
         if slow {
@@ -444,7 +431,7 @@ fn interim_uses_body_budget_and_failed_interim_never_starts_final() {
 #[test]
 fn outer_expiry_suppresses_completion_or_output() {
     for during_body in [false, true] {
-        CLOCK.set(Instant::now());
+        hand::set(Instant::now());
         let mut stream = Script::new(EXPECT);
         stream.delay[0] = ms(6);
         let config = Config {
@@ -457,7 +444,7 @@ fn outer_expiry_suppresses_completion_or_output() {
         };
         let result = driver(config, clock()).drive(&mut stream, &|_, _| -> Answer {
             if !during_body {
-                CLOCK.set(clock() + ms(5));
+                hand::pass(ms(5));
             }
             Decision::ReadBody(|_, _| panic!("late completion"))
         });
@@ -476,7 +463,7 @@ fn only_unread_input_lingers_within_both_caps_even_at_zero() {
         (EXPECT, 10, 3, 3),
     ] {
         let input = [head, b"abcdefghijkl"].concat();
-        CLOCK.set(Instant::now());
+        hand::set(Instant::now());
         let mut stream = Script::new(&input);
         stream.read_size = head.len();
         stream.delay[0] = ms(1);
@@ -507,7 +494,7 @@ fn independent_collection_cap_and_bare_errors() {
         EXPECT,
         b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n1\r\nc\r\n0\r\n\r\n",
     ] {
-        CLOCK.set(Instant::now());
+        hand::set(Instant::now());
         let mut stream = Script::new(input);
         let config = Config {
             transport: crate::TransportConfig {
@@ -528,7 +515,7 @@ fn independent_collection_cap_and_bare_errors() {
         assert!(stream.output.starts_with(b"HTTP/1.1 413 "));
     }
     for input in [&b"GET / HTTP/1.1\r\n\r\n"[..], b"GET /"] {
-        CLOCK.set(Instant::now());
+        hand::set(Instant::now());
         let mut stream = Script::new(input);
         let config = Config {
             exchange: crate::ExchangeConfig {
@@ -557,7 +544,7 @@ fn empty_policy_closes_on_partial_timeout_and_tiny_heads_still_detect_h2() {
         b"GET /".as_slice(),
         straumr_http_core::H2_PREFACE.as_slice(),
     ] {
-        CLOCK.set(Instant::now());
+        hand::set(Instant::now());
         let mut stream = Script::new(input);
         stream.read_size = 1;
         stream.delay[0] = ms(1);
@@ -679,7 +666,7 @@ impl Stream for Leaver<'_> {
         match self.then {
             Some(kind) if self.input.is_empty() => {
                 if kind == io::ErrorKind::WouldBlock {
-                    CLOCK.set(clock() + left);
+                    hand::pass(left);
                 }
                 Err(kind.into())
             }
@@ -763,7 +750,7 @@ fn a_stop_excuses_what_goes_wrong_behind_the_goodbye() {
         let mut slot = Slot::register(endpoint, true);
         slot.whose.events = sink.weak();
         let slot = Arc::new(slot);
-        CLOCK.set(Instant::now());
+        hand::set(Instant::now());
         let config = Config {
             transport: crate::TransportConfig {
                 clocks: clocks(),
@@ -771,7 +758,7 @@ fn a_stop_excuses_what_goes_wrong_behind_the_goodbye() {
             },
             ..Config::default()
         };
-        let driver = Driver::new(config, clock(), Some(&slot), Whose::default());
+        let driver = Driver::new(config.clone(), clock(), Some(&slot), Whose::default());
         let finish = |_| {
             if stop {
                 slot.meet(listener::Fate::Stopped);
@@ -824,9 +811,9 @@ fn an_end_that_a_reply_needs_fails_as_the_reply_does() {
                 .then_some(io::ErrorKind::WouldBlock),
             finish,
         };
-        CLOCK.set(Instant::now());
+        hand::set(Instant::now());
         let (info, sink) = (ContextInfo::default(), EventSink::default());
-        crate::web::serve_connection(stream, &app, config, info, sink).err()
+        crate::web::serve_connection(stream, &app, config.clone(), info, sink).err()
     };
     let old = b"GET / HTTP/1.0\r\n\r\n";
     for kind in GONE {
@@ -839,7 +826,7 @@ fn an_end_that_a_reply_needs_fails_as_the_reply_does() {
     let (given, done) = (Cell::new(Duration::ZERO), Cell::new(Instant::now()));
     let slow = |left| {
         given.set(left);
-        CLOCK.set(clock() + ms(2000));
+        hand::pass(ms(2000));
         done.set(clock());
         Ok(())
     };
@@ -848,7 +835,7 @@ fn an_end_that_a_reply_needs_fails_as_the_reply_does() {
     assert!(serve(old, &slow).is_none());
     assert_eq!(given.get(), config.transport.write_timeout);
     let endless = |left| {
-        CLOCK.set(clock() + left);
+        hand::pass(left);
         Ok(())
     };
     let ended = serve(old, &endless).unwrap();
@@ -896,7 +883,7 @@ fn a_head_that_the_server_gave_up_has_not_failed() {
             if let Some(fate) = self.1.take() {
                 self.0.meet(fate);
             }
-            CLOCK.set(clock() + Duration::from_secs(3600));
+            hand::pass(Duration::from_secs(3600));
             (self.2)(buf)
         }
         fn write_within(&mut self, _: &[u8], _: Duration) -> io::Result<usize> {
@@ -948,19 +935,19 @@ fn a_head_that_the_server_gave_up_has_not_failed() {
             |_| Err(io::ErrorKind::WouldBlock.into()),
         ];
         for (at, read) in own.into_iter().enumerate() {
-            CLOCK.set(Instant::now());
+            hand::set(Instant::now());
             let (tx, failures) = sync_channel(4);
             let events = EventSink::new(tx);
             let slot = register(&events);
-            let driver = Driver::new(config, clock(), Some(&slot), Whose::default());
+            let driver = Driver::new(config.clone(), clock(), Some(&slot), Whose::default());
             let ended = driver.drive(&mut Called(slot, Some(fate), read), &reject);
             assert!(ended.is_ok(), "{fate:?} {at}: {ended:?}");
             assert!(failures.try_recv().is_err(), "{fate:?} {at}");
         }
         // The system says this of a peer that is gone, and of nothing else.
-        CLOCK.set(Instant::now());
+        hand::set(Instant::now());
         let slot = register(&EventSink::default());
-        let driver = Driver::new(config, clock(), Some(&slot), Whose::default());
+        let driver = Driver::new(config.clone(), clock(), Some(&slot), Whose::default());
         let ended = driver.drive(&mut Called(slot, Some(fate), dead), &reject);
         assert!(ended.unwrap_err().error.raw_os_error().is_some());
 
@@ -969,11 +956,11 @@ fn a_head_that_the_server_gave_up_has_not_failed() {
             (HeadFailure::Parse(crate::PeerError::ObsFold), true),
             (HeadFailure::Timeout, false),
         ] {
-            CLOCK.set(Instant::now());
+            hand::set(Instant::now());
             let (tx, failures) = sync_channel(4);
             let events = EventSink::new(tx);
             let slot = register(&events);
-            let driver = Driver::new(config, clock(), Some(&slot), Whose::default());
+            let driver = Driver::new(config.clone(), clock(), Some(&slot), Whose::default());
             slot.meet(fate);
             let mut stream = Called(slot, None, part);
             let ended = driver.head_error(&mut stream, &mut ServerConn::new(), failure);
@@ -982,9 +969,9 @@ fn a_head_that_the_server_gave_up_has_not_failed() {
         }
     }
     // Without a call it is late, and that is told of the connection.
-    CLOCK.set(Instant::now());
+    hand::set(Instant::now());
     let slot = register(&EventSink::default());
-    let driver = Driver::new(config, clock(), Some(&slot), Whose::default());
+    let driver = Driver::new(config.clone(), clock(), Some(&slot), Whose::default());
     let ended = driver.drive(&mut Called(slot, None, |_| Ok(0)), &reject);
     let over = crate::FailureCause::Cancelled(Cancelled::ConnectionDeadline);
     assert_eq!(ended.unwrap_err().cause, over);
@@ -993,10 +980,10 @@ fn a_head_that_the_server_gave_up_has_not_failed() {
 #[test]
 fn a_malformed_head_is_malformed_however_late_it_is_found() {
     use crate::exchange::{Exchange, Head};
-    CLOCK.set(Instant::now());
-    let (mut exchange, mut conn) = Exchange::new(crate::ExchangeConfig::default(), clock);
+    hand::set(Instant::now());
+    let (mut exchange, mut conn) = Exchange::new(crate::ExchangeConfig::default(), &hand::clock());
     let _fed = conn.feed(b"GET / HTTP/1.1\r\n\r\n");
-    CLOCK.set(clock() + Duration::from_secs(3600));
+    hand::pass(Duration::from_secs(3600));
     let polled = exchange.poll(&mut conn).unwrap();
     assert!(matches!(polled, Head::Failed(HeadFailure::Parse(_))));
 }
@@ -1049,7 +1036,7 @@ fn listener_configuration_precedes_address_resolution() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         for error in [
             config.validate().unwrap_err().into(),
-            Server::bind(Unreachable, config).err().unwrap(),
+            Server::bind(Unreachable, config.clone()).err().unwrap(),
             Server::from_listener(listener, config).err().unwrap(),
         ] {
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);

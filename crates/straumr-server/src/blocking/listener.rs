@@ -13,7 +13,9 @@ use std::sync::{
     Arc, MutexGuard, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
+use std::task::Wake;
 use straumr_base::{Lock, Signal};
+use straumr_time::{Clock, Timer};
 
 struct Registry {
     places: Places<Entry>,
@@ -115,7 +117,7 @@ impl Entry {
 #[derive(Default)]
 struct Shared {
     state: Lock<Registry>,
-    clock: OnceLock<fn() -> Instant>,
+    clock: OnceLock<Arc<dyn Clock>>,
     changed: Signal,
     counts: Arc<Counts>,
     accept_wake: Lock<Option<Arc<Bell>>>,
@@ -137,24 +139,38 @@ type EvictHook = Arc<dyn Fn(u64) + Send + Sync>;
 pub struct ShutdownHandle(Arc<Shared>);
 
 impl ShutdownHandle {
+    /// Of no server. Nothing stops it.
+    #[cfg(feature = "web")]
+    pub(crate) fn idle() -> Self {
+        Self(Arc::default())
+    }
+
     #[cfg(test)]
     pub(crate) fn detached() -> Self {
         let stop = Self(Arc::default());
-        stop.configure(Instant::now, crate::Admission::default());
+        stop.configure(
+            Arc::new(straumr_time::SystemClock),
+            crate::Admission::default(),
+        );
         stop
     }
 
     /// Publish the clock and both budgets before admitting anyone. The web
     /// server can hand out handles while all three are still mutable.
-    pub(crate) fn configure(&self, clock: fn() -> Instant, admission: crate::Admission) {
+    pub(crate) fn configure(&self, clock: Arc<dyn Clock>, admission: crate::Admission) {
         let mut state = self.lock();
         state.drain = admission.drain_timeout;
         state.places.grace = admission.head_grace;
-        self.0.clock.set(clock).expect("listener configured twice");
+        let set = self.0.clock.set(clock).is_ok();
+        assert!(set, "listener configured twice");
+    }
+
+    fn clock(&self) -> &Arc<dyn Clock> {
+        self.0.clock.get().expect("configured before admission")
     }
 
     pub(crate) fn now(&self) -> Instant {
-        self.0.clock.get().expect("configured before admission")()
+        self.clock().now()
     }
 
     /// An untimed stop holds the lock continuously from the clock lookup
@@ -166,7 +182,7 @@ impl ShutdownHandle {
             return (state, None);
         };
         drop(state);
-        let now = clock();
+        let now = clock.now();
         (self.lock(), Some(now))
     }
 
@@ -352,49 +368,127 @@ impl ShutdownHandle {
             // Registration cannot begin until the clock is published.
             return 0;
         };
-        let deadline = Deadline::after(clock(), timeout);
+        self.wait_on(clock, timeout)
+    }
+
+    /// The same by the system's time, whatever that of the server says.
+    #[cfg(feature = "stub")]
+    pub(crate) fn wait_really(&self, timeout: Duration) -> usize {
+        let clock: Arc<dyn Clock> = Arc::new(straumr_time::SystemClock);
+        self.wait_on(&clock, timeout)
+    }
+
+    fn wait_on(&self, clock: &Arc<dyn Clock>, timeout: Duration) -> usize {
+        let deadline = Deadline::after(clock.now(), timeout);
+        let mut sleeper = Sleeper::new(self, clock);
         loop {
-            let left = deadline.left(self.now());
-            let state = self.lock();
-            if state.places.len() == 0 || left.is_zero() {
-                return state.places.len();
+            sleeper.begin();
+            let count = self.active();
+            if count == 0 || !sleeper.sleep(deadline, None, |state| state.places.len() > 0) {
+                return self.active();
             }
-            self.sleep(state, left);
         }
     }
 
     /// Wait for the connections after a stop. How many are left once they are
     /// to be cut off.
     fn drained(&self) -> usize {
+        let mut sleeper = Sleeper::new(self, self.clock());
         loop {
+            sleeper.begin();
             let now = self.now();
-            let mut state = self.lock();
-            let count = state.places.len();
-            match state.check(now) {
-                Ok(end) if count > 0 => self.sleep(state, end.left(now)),
+            let (count, end) = {
+                let mut state = self.lock();
+                (state.places.len(), state.check(now))
+            };
+            match end {
+                Ok(end) if count > 0 => {
+                    // Whoever finds that the time has ended says so there.
+                    let same = |state: &Registry| {
+                        state.places.len() == count && state.deadline() == Ok(end)
+                    };
+                    let _late = sleeper.sleep(end, None, same);
+                }
                 _ => return count,
             }
         }
     }
 
-    /// Until something changes. Test and sleep under one lock, which is
-    /// released before anybody samples the clock again.
-    fn sleep(&self, state: MutexGuard<'_, Registry>, left: Duration) {
-        drop(
-            self.0
-                .changed
-                .wait_timeout(state, straumr_time::wait_step(left)),
-        );
+    /// Sleep until a stop, until `end`, or until `cap` by the time of the system.
+    fn pause(&self, end: Deadline, cap: Instant) {
+        let mut sleeper = Sleeper::new(self, self.clock());
+        sleeper.begin();
+        let _late = sleeper.sleep(end, Some(cap), |state| !state.stopped());
     }
+}
 
-    /// Sleep until a stop, `delay` or a day at most.
-    fn pause(&self, delay: Duration) {
-        let _wait =
-            self.0
-                .changed
-                .wait_timeout_while(self.lock(), straumr_time::wait_step(delay), |s| {
-                    !s.stopped()
-                });
+/// A thread that sleeps until something happens to the registry, a time comes, or its waker is
+/// woken. Each has a mark of its own, so none takes the wake of another.
+pub(crate) struct Sleeper<'a> {
+    stop: &'a ShutdownHandle,
+    woken: Arc<Woken>,
+    timer: Timer,
+}
+struct Woken {
+    stop: ShutdownHandle,
+    mark: AtomicBool,
+}
+impl Wake for Woken {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.mark.store(true, Ordering::Release);
+        // A thread that has just looked holds the lock until it sleeps.
+        drop(self.stop.lock());
+        self.stop.0.changed.notify_all();
+    }
+}
+impl<'a> Sleeper<'a> {
+    pub fn new(stop: &'a ShutdownHandle, clock: &Arc<dyn Clock>) -> Self {
+        let woken = Arc::new(Woken {
+            stop: stop.clone(),
+            mark: AtomicBool::new(false),
+        });
+        let timer = Timer::new(Arc::clone(clock), Arc::clone(&woken).into());
+        Self { stop, woken, timer }
+    }
+    /// Ends the sleep that has begun, or begins next.
+    #[cfg(all(feature = "web", feature = "tokio"))]
+    pub fn waker(&self) -> std::task::Waker {
+        Arc::clone(&self.woken).into()
+    }
+    /// Before a look at whatever may end the sleep. A wake from here on counts.
+    pub fn begin(&self) {
+        self.woken.mark.store(false, Ordering::Release);
+    }
+    /// Sleep for as long as `stays` holds, until `end` on the clock or until `cap` by the time
+    /// of the system. It can end early. False if the time is up. No clock is asked, and no
+    /// sleep of one touched, with the registry locked.
+    fn sleep(
+        &mut self,
+        end: Deadline,
+        cap: Option<Instant>,
+        stays: impl Fn(&Registry) -> bool,
+    ) -> bool {
+        let wait = self.timer.wait(end);
+        let state = self.stop.lock();
+        // Asked behind the lock, which may have taken its time.
+        let Some(left) = wait.left(cap) else {
+            return false;
+        };
+        let _wait = self
+            .stop
+            .0
+            .changed
+            .wait_timeout_while(state, left, |state| {
+                !self.woken.mark.load(Ordering::Acquire) && stays(state)
+            });
+        true
+    }
+    /// The same until the server stops.
+    pub fn until_stop(&mut self, end: Deadline) -> bool {
+        self.sleep(end, None, |state| !state.stopped())
     }
 }
 
@@ -413,30 +507,18 @@ impl StopToken {
     /// Sleep for `timeout`, or less when the server stops. True once it does.
     pub fn wait(&self, timeout: Duration) -> bool {
         let end = Deadline::after(self.0.now(), timeout);
+        let mut sleeper = Sleeper::new(&self.0, self.0.clock());
         loop {
-            let left = end.left(self.0.now());
-            if left.is_zero() || self.stopping() {
+            sleeper.begin();
+            if self.stopping() || !sleeper.until_stop(end) {
                 return self.stopping();
             }
-            self.0.pause(left);
         }
     }
-    /// Sleep for `timeout`, or less when the server stops or `woken` is set.
-    /// Whoever sets it calls [`nudge`](Self::nudge) afterwards. It can end early.
-    #[cfg(all(feature = "web", feature = "tokio"))]
-    pub(crate) fn wait_or(&self, timeout: Duration, woken: &AtomicBool) {
-        let ShutdownHandle(shared) = &self.0;
-        let _wait = shared.changed.wait_timeout_while(
-            self.0.lock(),
-            straumr_time::wait_step(timeout),
-            |state| !state.stopped() && !woken.load(Ordering::Acquire),
-        );
-    }
-    #[cfg(all(feature = "web", feature = "tokio"))]
-    pub(crate) fn nudge(&self) {
-        // A waiter that has just looked holds the lock until it sleeps.
-        drop(self.0.lock());
-        self.0.0.changed.notify_all();
+    /// To wait for the stop by a clock of one's own.
+    #[cfg(feature = "web")]
+    pub(crate) fn handle(&self) -> &ShutdownHandle {
+        &self.0
     }
 }
 
@@ -476,7 +558,7 @@ pub(crate) struct Slot {
 }
 
 impl Slot {
-    fn stop(&self) -> &ShutdownHandle {
+    pub(super) fn stop(&self) -> &ShutdownHandle {
         &self.events.stop
     }
 
@@ -763,9 +845,10 @@ impl Server {
     fn open(listener: TcpListener, config: Config) -> io::Result<Self> {
         listener.set_nonblocking(true)?;
         let events = Events::default();
-        events
-            .stop
-            .configure(config.transport.clocks.monotonic, config.admission);
+        events.stop.configure(
+            Arc::clone(config.transport.clocks.clock()),
+            config.admission,
+        );
         Ok(Self {
             listener,
             config,
@@ -822,7 +905,8 @@ impl Server {
         // Both constructors validated the immutable listener configuration.
         let (listen, config) = self.into_listener();
         listen.serve(move |slot, origin| {
-            let mut driver = Driver::new(config, origin.start, Some(slot), Whose::default());
+            let mut driver =
+                Driver::new(config.clone(), origin.start, Some(slot), Whose::default());
             match Transport::open(&driver.io, slot, config.admission.handshake_timeout, false) {
                 Ok(stream) => {
                     driver.transport = Some(stream);
@@ -842,7 +926,7 @@ impl Server {
         let listen = Listen {
             sources: vec![Source::Tcp(self.listener, self.security)],
             events: self.events,
-            transport: config.transport,
+            transport: config.transport.clone(),
             admission: config.admission,
             behind: Box::new(()),
         };
@@ -941,6 +1025,10 @@ impl Listen {
             *stop.0.accept_wake.lock() = Some(Arc::clone(&wake));
             wake
         };
+        let mut timer = Timer::new(
+            Arc::clone(stop.clock()),
+            Arc::new(Rings(Arc::clone(&wake))).into(),
+        );
         while !stop.lock().stopped() {
             loop {
                 // Counted first: that may wait for a lock, and nobody whose
@@ -970,14 +1058,16 @@ impl Listen {
                 let Some((bound, retry)) = state else {
                     continue;
                 };
-                if retry.remaining(stop.now()).is_some() {
+                // real-time: what the system had run out of comes back by its own.
+                if retry.until(Instant::now()).is_some() {
                     continue;
                 }
                 let (socket, peer) = match bound.accept() {
                     Ok(pair) => pair,
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                     Err(error) if retryable_accept(&error) => {
-                        if retry.fail(stop.now(), self.admission.accept_retry) {
+                        // real-time: as above.
+                        if retry.fail(Instant::now(), self.admission.accept_retry) {
                             let listener = source;
                             let event = ListenerEvent::AcceptRetry { listener, error };
                             self.events.sink.emit(event);
@@ -1022,27 +1112,30 @@ impl Listen {
                 }
             }
             if quiet {
-                let now = stop.now();
-                let wait = waiting.next_deadline(now);
-                // It may have passed since, which is no wait at all.
-                let next = next.step(now);
+                let end = waiting.next_deadline().min(next);
+                // real-time: as above.
+                let now = Instant::now();
                 let backoff = sources
                     .iter()
                     .flatten()
-                    .filter_map(|(_, retry)| retry.remaining(now))
+                    .filter_map(|(_, retry)| retry.until(now))
                     .min();
-                let timeout = wait.into_iter().chain(next).chain(backoff).min();
+                let wait = timer.wait(end);
                 let ready_sources = sources
                     .iter()
                     .flatten()
-                    .filter(|(_, retry)| retry.remaining(now).is_none())
+                    .filter(|(_, retry)| retry.until(now).is_none())
                     .map(|(bound, _)| bound);
                 use rustix::event::{PollFd, PollFlags, poll};
                 let mut fds = Vec::with_capacity(live + 1);
                 fds.push(PollFd::new(&wake.0, PollFlags::IN));
                 fds.extend(ready_sources.map(Source::poll_fd));
-                let limit = timeout.map(super::endpoint::timespec);
-                match poll(&mut fds, limit.as_ref()) {
+                // It may have passed since, which is no wait at all.
+                let Some(timeout) = wait.left(backoff) else {
+                    continue;
+                };
+                let limit = super::endpoint::timespec(timeout);
+                match poll(&mut fds, Some(&limit)) {
                     Ok(_) | Err(rustix::io::Errno::INTR) => {}
                     Err(error) => {
                         let error = io::Error::from(error);
@@ -1053,8 +1146,7 @@ impl Listen {
                             return Err(error);
                         }
                         report!(Event::ServerPollWaitFailed { kind });
-                        let delay = self.admission.accept_retry;
-                        stop.pause(timeout.map_or(delay, |limit| limit.min(delay)));
+                        stop.pause(end, self.retry_at());
                         continue;
                     }
                 }
@@ -1064,13 +1156,10 @@ impl Listen {
         Ok(())
     }
 
-    /// Pause the accept loop, but not past the end of anybody's wait.
-    fn pause(&self, delay: Duration, waiting: &AdmissionQueue<Waiting>) {
-        let stop = &self.events.stop;
-        let delay = waiting
-            .next_deadline(stop.now())
-            .map_or(delay, |left| left.min(delay));
-        stop.pause(delay);
+    /// When to try again what the system has refused, by its own time.
+    fn retry_at(&self) -> Instant {
+        // real-time: a clock that stands still must not keep the server from it.
+        Instant::now() + straumr_time::wait_step(self.admission.accept_retry)
     }
 
     fn reject(&self, id: u64, origin: &Origin) {
@@ -1153,9 +1242,22 @@ impl Listen {
         });
         if let Err(error) = spawned {
             whose.failure(Phase::Spawn, Failed::internal(error));
-            self.pause(self.admission.accept_retry, waiting);
+            // Not past the end of anybody's wait.
+            let stop = &self.events.stop;
+            stop.pause(waiting.next_deadline(), self.retry_at());
         }
         None
+    }
+}
+
+/// Has the accept loop look at its clock again.
+struct Rings(Arc<Bell>);
+impl Wake for Rings {
+    fn wake(self: Arc<Self>) {
+        self.0.ring();
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.ring();
     }
 }
 
@@ -1230,15 +1332,17 @@ fn linux_retries_pending_errors_and_resource_pressure() {
 }
 
 #[cfg(test)]
+use straumr_test_support::{AskedClock, HandClock};
+
+#[cfg(test)]
 #[test]
 fn the_listener_never_calls_the_clock_under_the_registry_lock() {
     thread_local! {
         static HANDLE: std::cell::OnceCell<ShutdownHandle> = const { std::cell::OnceCell::new() };
     }
-    fn clock() -> Instant {
+    let clock = AskedClock::new(|| {
         HANDLE.with(|handle| assert!(handle.get().unwrap().0.state.try_lock().is_some()));
-        Instant::now()
-    }
+    });
     let stop = Events::default().stop;
     stop.configure(clock, crate::Admission::default());
     HANDLE.with(|handle| assert!(handle.set(stop.clone()).is_ok()));
@@ -1312,10 +1416,16 @@ fn a_listener_that_sleeps_hears_that_the_drain_time_has_ended() {
     let listener = stop.clone();
     let (tx, told) = mpsc::channel();
     let _listens = std::thread::spawn(move || {
-        let state = listener.lock();
-        tx.send(None).unwrap();
+        let mut sleeper = Sleeper::new(&listener, listener.clock());
+        let first = std::cell::Cell::new(true);
         // The lock is free again only once it sleeps.
-        listener.sleep(state, straumr_time::MAX_WAIT);
+        sleeper.sleep(Deadline::NEVER, None, |_| {
+            if first.take() {
+                tx.send(None).unwrap();
+                return true;
+            }
+            false
+        });
         tx.send(Some(listener.drained())).unwrap();
     });
     let within = Duration::from_secs(5);
@@ -1345,9 +1455,8 @@ fn nobody_is_cut_off_after_a_clean_drain() {
 #[cfg(test)]
 #[test]
 fn configuration_and_stop_have_a_single_order() {
-    fn ahead() -> Instant {
-        Instant::now() + Duration::from_secs(3600)
-    }
+    let clock = HandClock::at(Instant::now() + Duration::from_secs(3600));
+    let ahead = || clock.time();
     let admission = crate::Admission {
         drain_timeout: Duration::from_secs(7),
         head_grace: Duration::from_secs(3),
@@ -1361,7 +1470,7 @@ fn configuration_and_stop_have_a_single_order() {
         } else {
             stop.shutdown();
         }
-        stop.configure(ahead, admission);
+        stop.configure(clock.handle(), admission);
         if forced {
             assert_eq!(stop.check(ahead), Err(Cancelled::Forced));
         } else {
@@ -1369,7 +1478,7 @@ fn configuration_and_stop_have_a_single_order() {
         }
     }
     let stop = Events::default().stop;
-    stop.configure(ahead, admission);
+    stop.configure(clock.handle(), admission);
     let before = ahead();
     stop.shutdown();
     let state = stop.lock();
@@ -1384,15 +1493,14 @@ fn abort_during_clock_sampling_wins() {
     thread_local! {
         static HANDLE: std::cell::Cell<Option<ShutdownHandle>> = const { std::cell::Cell::new(None) };
     }
-    fn clock() -> Instant {
+    let clock = AskedClock::new(|| {
         if let Some(stop) = HANDLE.with(std::cell::Cell::take) {
             stop.abort();
         }
-        Instant::now()
-    }
+    });
     let stop = Events::default().stop;
-    stop.configure(clock, crate::Admission::default());
+    stop.configure(clock.handle(), crate::Admission::default());
     HANDLE.with(|handle| handle.set(Some(stop.clone())));
     stop.shutdown();
-    assert_eq!(stop.check(clock), Err(Cancelled::Forced));
+    assert_eq!(stop.check(|| clock.now()), Err(Cancelled::Forced));
 }

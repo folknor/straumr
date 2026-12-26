@@ -41,6 +41,11 @@ impl<'a> Context<'a> {
         self.driver.transport.as_ref()?.info().map(AsRef::as_ref)
     }
 
+    /// The time by the clock of the server, for the deadline of a [`wait`](Self::wait).
+    pub fn now(&self) -> Instant {
+        self.driver.io.now()
+    }
+
     /// Remaining connection and shutdown budget, or MAX when unbounded.
     pub fn remaining(&self) -> Duration {
         self.driver.io.remaining().unwrap_or_default()
@@ -79,7 +84,8 @@ impl<'a> Context<'a> {
     /// Wait for a worker until an absolute application deadline. Keep the
     /// withdrawal guard alive around this call so that `?` drops it on
     /// cancellation. Ready replies win ties with the job deadline. The
-    /// connection deadline and forced shutdown take priority over both.
+    /// connection deadline and forced shutdown take priority over both. The deadline is one
+    /// of the server's clock, see [`now`](Self::now).
     pub fn wait<T>(
         &self,
         rx: &mpsc::Receiver<T>,

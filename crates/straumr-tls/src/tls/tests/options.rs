@@ -1398,16 +1398,17 @@ impl OneReading {
     }
 }
 
-impl crate::tls::Clock for OneReading {
-    fn unix_seconds(&self) -> Option<u64> {
+impl crate::tls::WallClock for OneReading {
+    fn unix(&self) -> Option<core::time::Duration> {
         let mut readings = self.0.lock().unwrap();
         if let Some(count) = readings.as_mut() {
             *count += 1;
             if *count > 1 {
-                return Some(Time::utc(2040, 1, 1, 0, 0, 0).to_unix());
+                let late = Time::utc(2040, 1, 1, 0, 0, 0).to_unix();
+                return Some(core::time::Duration::from_secs(late));
             }
         }
-        Some(now().to_unix())
+        Some(core::time::Duration::from_secs(now().to_unix()))
     }
 }
 

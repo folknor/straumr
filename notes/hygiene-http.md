@@ -599,7 +599,8 @@ Bench: N/A
 `start` or `serve` with a `Running` that stops a server, a `head` that reads to the empty line,
 and their own `TIME` (3 s, 5 s, 8 s, 10 s for the same "it should have happened by now") and
 `SHORT` (75, 100, 150, 200 ms). A slow host needs these changed one by one. Many of the
-sleeps wait to show that something does *not* happen, which SHR-014 would replace. Move
+sleeps wait to show that something does *not* happen, which a clock that is moved by hand can
+replace now that the server takes one. Move
 `Running`, the reader and the two times to one `tests/support` module. A textlint for
 `const TIME: Duration` in `tests/*.rs` holds it.
 

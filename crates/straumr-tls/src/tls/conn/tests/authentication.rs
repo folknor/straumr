@@ -523,12 +523,12 @@ impl ScriptedClock {
     }
 }
 
-impl crate::tls::Clock for ScriptedClock {
-    fn unix_seconds(&self) -> Option<u64> {
+impl crate::tls::WallClock for ScriptedClock {
+    fn unix(&self) -> Option<core::time::Duration> {
         let mut script = self.0.lock().unwrap();
         let at = script.1.min(script.0.len() - 1);
         script.1 += 1;
-        script.0[at]
+        script.0[at].map(core::time::Duration::from_secs)
     }
 }
 

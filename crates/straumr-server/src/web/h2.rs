@@ -608,7 +608,7 @@ impl<'a> Conn<'a> {
         }
     }
     fn now(&self) -> Instant {
-        (self.cfg.transport.clocks.monotonic)()
+        self.cfg.transport.clocks.now()
     }
     /// Go on for as long as anything moves, but not for ever.
     fn poll<T>(
@@ -976,15 +976,15 @@ impl<'a> Conn<'a> {
         priority: PriorityParams,
         complete: bool,
     ) -> Stream<'a> {
-        let cfg = self.cfg;
-        let clock = cfg.transport.clocks.monotonic;
+        let cfg = &self.cfg;
+        let clock = cfg.transport.clocks.clock();
         let total = cfg.budget(cfg.upload_total.unwrap_or(Duration::MAX));
         let state = Arc::new(UploadState::duplex(framing, total, clock));
         let mail = Mail::new(
             stream.value(),
             Arc::clone(&self.bell),
             Arc::clone(&state),
-            clock,
+            Arc::clone(clock),
             cfg.upload_timeout,
         );
         let busy = Arc::default();
@@ -1014,7 +1014,7 @@ impl<'a> Conn<'a> {
         }
     }
     fn start(&self, req: Request, mail: Arc<Mail>, whose: Whose) -> Running<'a> {
-        let cfg = self.cfg;
+        let cfg = self.cfg.clone();
         #[cfg(feature = "tokio")]
         if let Some(Shared { app, alive }) = self.shared.clone() {
             let job = Job {
@@ -1058,8 +1058,8 @@ impl<'a> Conn<'a> {
         response = self.app.decorate(response.into()).response;
         let date = self.cfg.transport.clocks.date();
         let head = match method {
-            Some(method) => ResponseHead::new(method, &response, &date),
-            None => ResponseHead::without_content(&response, &date),
+            Some(method) => ResponseHead::new(method, &response, date.as_ref()),
+            None => ResponseHead::without_content(&response, date.as_ref()),
         };
         match head {
             Ok(head) => {
@@ -1341,7 +1341,7 @@ impl<'a> Conn<'a> {
     /// How long to wait for that. One that has just been given a reply has the time
     /// that it has for any block of one.
     fn farewell(&mut self, now: Instant) -> Deadline {
-        let transport = self.cfg.transport;
+        let transport = &self.cfg.transport;
         let unread = !self.confirmed();
         let since = self.idle.unwrap_or(now);
         let dismissed = self.dismissed;

@@ -31,7 +31,7 @@ use straumr_server::{
         runtime,
     },
 };
-use straumr_test_support::Peer;
+use straumr_test_support::{AskedClock, HandClock, Peer};
 use straumr_tls::{
     TlsStream,
     tls::{ClientConfig, ClientPolicy, Connection, RootCertStore, Trust},
@@ -2083,10 +2083,9 @@ static ASKED: AtomicUsize = AtomicUsize::new(0);
 /// Whatever it waits for, it is left alone until that comes.
 #[test]
 fn a_connection_that_waits_does_nothing() {
-    fn clock() -> Instant {
+    let clock = AskedClock::new(|| {
         ASKED.fetch_add(1, Ordering::Relaxed);
-        Instant::now()
-    }
+    });
     for at in [
         (Kind::Threads, false),
         (Kind::Threads, true),
@@ -2095,7 +2094,7 @@ fn a_connection_that_waits_does_nothing() {
     ] {
         let (app, begun, dropped) = endless();
         let server = start_with(at, app, |setup| {
-            setup.config.transport.clocks.monotonic = clock;
+            setup.config.transport.clocks.monotonic = Some(clock.handle());
             setup.config.on_disconnect = OnDisconnect::Ignore;
             setup.admission.drain_timeout = MOMENT * 3;
             setup.left = 1;
@@ -2166,14 +2165,13 @@ fn a_slow_client_gets_all_of_it() {
 #[test]
 fn a_stop_leaves_a_connection_alone_that_takes_no_more() {
     static ASKED: AtomicUsize = AtomicUsize::new(0);
-    fn clock() -> Instant {
+    let clock = AskedClock::new(|| {
         ASKED.fetch_add(1, Ordering::Relaxed);
-        Instant::now()
-    }
+    });
     for at in [(Kind::Threads, false), (Kind::Tokio, false)] {
         let (app, begun, _) = endless();
         let server = start_with(at, app, |setup| {
-            setup.config.transport.clocks.monotonic = clock;
+            setup.config.transport.clocks.monotonic = Some(clock.handle());
             setup.config.exchange.keep_alive = false;
             setup.admission.drain_timeout = MOMENT * 4;
             setup.left = 1;
@@ -3099,7 +3097,7 @@ fn both_versions_refuse_a_head_with_the_same_answer() {
                     exchange.head_errors = errors;
                     exchange.limits = exchange.limits.with_max_body(BodyLimit(1000));
                     setup.config.transport.clocks.wall =
-                        || std::time::UNIX_EPOCH + Duration::from_secs(WALL);
+                        HandClock::dated(Duration::from_secs(WALL));
                 });
                 let mut client = server.client();
                 let mut refused = 0;

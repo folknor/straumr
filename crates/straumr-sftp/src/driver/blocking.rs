@@ -26,9 +26,8 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 use straumr_base::{Lock, Signal};
 
-use straumr_time::Deadline;
+use straumr_time::{Clock, Deadline, SystemClock, Timer};
 
-use super::Timer;
 use crate::api::shared_methods;
 use crate::client::Client;
 use crate::error::{Error, Failure, PipeFailure, PipeOp, Res, Result};
@@ -100,18 +99,9 @@ impl Shared {
         self.changed.wait(guard)
     }
 
-    /// Wait for a change, or until `end` in real time.
-    fn wait_until<'a>(
-        &self,
-        guard: MutexGuard<'a, State>,
-        end: Option<Instant>,
-    ) -> MutexGuard<'a, State> {
-        let Some(end) = end else {
-            return self.wait(guard);
-        };
-        self.changed
-            .wait_timeout(guard, end.saturating_duration_since(Instant::now()))
-            .0
+    /// Wait for a change, or for `limit`.
+    fn wait_for<'a>(&self, guard: MutexGuard<'a, State>, limit: Duration) -> MutexGuard<'a, State> {
+        self.changed.wait_timeout(guard, limit).0
     }
 
     /// Change something that the caller waits for. What the caller itself does
@@ -311,7 +301,7 @@ impl Shared {
                 if state.stop {
                     return;
                 }
-                drop(self.wait_until(state, Some(Instant::now() + backoff.next())));
+                drop(self.wait_for(state, backoff.next()));
                 continue;
             }
             backoff = crate::process::Backoff::default();
@@ -441,9 +431,8 @@ impl Process {
 }
 
 struct Pipes {
-    /// The clock the session was given, and what it wakes. Without one, time is
-    /// the system's, which the condition variable waits on by itself.
-    timer: Option<(Timer, Waker)>,
+    /// On the clock of the session. It wakes `shared`.
+    timer: Timer,
     shared: Arc<Shared>,
     process: Option<Process>,
     /// Tells the thread that has the caller's interrupt to call it.
@@ -458,10 +447,10 @@ struct Pipes {
 
 impl Pipes {
     /// Without threads or a process yet. Dropping it stops what was started.
-    fn new(timer: Option<Timer>) -> Self {
+    fn new(clock: Arc<dyn Clock>) -> Self {
         let shared = Arc::new(Shared::default());
         Self {
-            timer: timer.map(|timer| (timer, Waker::from(Arc::clone(&shared)))),
+            timer: Timer::new(clock, Waker::from(Arc::clone(&shared))),
             shared,
             process: None,
             interrupt: None,
@@ -518,31 +507,16 @@ impl Pipes {
     /// The caller clears `news` and looks at the state under one lock, so
     /// whatever changes after that look ends this wait.
     fn wait(&mut self, deadline: Deadline, cap: Option<Duration>) {
+        // real-time: a pause between two looks at a process, which knows no other.
         let cap = cap.map(|cap| Instant::now() + cap);
-        let end = match &mut self.timer {
-            // The condition variable waits on the same clock.
-            None => {
-                let end = deadline.wake(Instant::now());
-                match (end, cap) {
-                    (Some(end), Some(cap)) => Some(end.min(cap)),
-                    (end, cap) => end.or(cap),
-                }
-            }
-            // Not under the lock: it can wake us before it returns, and the
-            // clock can hold a lock of its own while it wakes.
-            Some((timer, waker)) => {
-                if timer
-                    .poll(&mut Context::from_waker(waker), deadline)
-                    .is_ready()
-                {
-                    return;
-                }
-                cap
-            }
-        };
+        // Not under the lock: it can wake us before it returns, and the
+        // clock can hold a lock of its own while it wakes.
+        let end = self.timer.wait(deadline);
         let mut state = self.shared.lock();
-        while !state.news && end.is_none_or(|end| Instant::now() < end) {
-            state = self.shared.wait_until(state, end);
+        while !state.news
+            && let Some(left) = end.left(cap).filter(|left| !left.is_zero())
+        {
+            state = self.shared.wait_for(state, left);
         }
     }
 
@@ -658,15 +632,11 @@ impl Drop for Pipes {
 
 impl Transport for Pipes {
     fn now(&self) -> Instant {
-        self.timer
-            .as_ref()
-            .map_or_else(Instant::now, |(timer, _)| timer.now())
+        self.timer.now()
     }
 
     fn disarm(&mut self) {
-        if let Some((timer, _)) = &mut self.timer {
-            timer.disarm();
-        }
+        self.timer.disarm();
     }
 
     fn poll_step(
@@ -761,12 +731,13 @@ impl Transport for Pipes {
     }
 }
 
-/// The clock of a new session, if it was given one, and the end of its connect
-/// timeout, from before anything else is done.
-fn begin(options: &SessionOptions) -> (Option<Timer>, Deadline) {
-    let timer = options.clock.clone().map(Timer::new);
-    let now = timer.as_ref().map_or_else(Instant::now, Timer::now);
-    (timer, Deadline::after(now, options.connect_timeout.get()))
+/// The clock of a new session and the end of its connect timeout, from before
+/// anything else is done.
+fn begin(options: &SessionOptions) -> (Arc<dyn Clock>, Deadline) {
+    let clock = options.clock.clone();
+    let clock = clock.unwrap_or_else(|| Arc::new(SystemClock));
+    let deadline = Deadline::after(clock.now(), options.connect_timeout.get());
+    (clock, deadline)
 }
 
 /// Start a thread that waits for what it works on. It ends without calling `body`
@@ -864,13 +835,13 @@ impl Sftp {
 
     /// Connect with `ssh`.
     pub fn connect_with(config: &SshConfig, options: SessionOptions) -> Result<Self> {
-        let (timer, deadline) = begin(&options);
+        let (clock, deadline) = begin(&options);
         let launch = config.command(options.connect_timeout)?.launch();
         Self::from_process(
             launch.command,
             None,
             options,
-            timer,
+            clock,
             deadline,
             launch.login,
             launch.default_program,
@@ -879,13 +850,13 @@ impl Sftp {
 
     /// Connect using settings resolved by [`SshConfig::validate`].
     pub fn connect_validated(config: &ValidatedSshConfig, options: SessionOptions) -> Result<Self> {
-        let (timer, deadline) = begin(&options);
+        let (clock, deadline) = begin(&options);
         let launch = config.command(options.connect_timeout).launch();
         Self::from_process(
             launch.command,
             None,
             options,
-            timer,
+            clock,
             deadline,
             launch.login,
             launch.default_program,
@@ -899,8 +870,8 @@ impl Sftp {
     /// On Windows one of those that holds its standard input or output can also
     /// keep a thread of this session for as long as it runs.
     pub fn from_command(command: Command, options: SessionOptions) -> Result<Self> {
-        let (timer, deadline) = begin(&options);
-        Self::from_process(command, None, options, timer, deadline, None, false)
+        let (clock, deadline) = begin(&options);
+        Self::from_process(command, None, options, clock, deadline, None, false)
     }
 
     /// As [`Sftp::from_command`], with the standard error of the process going to
@@ -919,22 +890,22 @@ impl Sftp {
         stderr: File,
         options: SessionOptions,
     ) -> Result<Self> {
-        let (timer, deadline) = begin(&options);
-        Self::from_process(command, Some(stderr), options, timer, deadline, None, false)
+        let (clock, deadline) = begin(&options);
+        Self::from_process(command, Some(stderr), options, clock, deadline, None, false)
     }
 
     fn from_process(
         mut command: Command,
         stderr: Option<File>,
         options: SessionOptions,
-        timer: Option<Timer>,
+        clock: Arc<dyn Clock>,
         deadline: Deadline,
         login: Option<Login>,
         default_program: bool,
     ) -> Result<Self> {
         let collects = stderr.is_none();
         let tail = Arc::new(Lock::new(ProcessFailure::new(collects, login)));
-        let mut pipes = Pipes::new(timer);
+        let mut pipes = Pipes::new(clock);
         let keeper = pipes.start_keeper(&tail)?;
         let (reader, writer) = pipes.start_io()?;
         crate::process::prepare_process(&mut command, stderr);
@@ -1018,8 +989,8 @@ impl Sftp {
         interrupt: Option<Interrupt>,
         options: SessionOptions,
     ) -> Result<Self> {
-        let (timer, deadline) = begin(&options);
-        let mut pipes = Pipes::new(timer);
+        let (clock, deadline) = begin(&options);
+        let mut pipes = Pipes::new(clock);
         if let Some(interrupt) = interrupt {
             pipes.interrupt = Some(worker(INTERRUPT_THREAD, move |()| interrupt())?);
         }
@@ -1361,7 +1332,7 @@ mod tests {
         // Collected, left to a file, and stopped before the pipe was handed over.
         for (piped, given) in [(true, true), (false, false), (true, false)] {
             let tail = Arc::new(Lock::new(ProcessFailure::new(piped, None)));
-            let mut pipes = Pipes::new(None);
+            let mut pipes = Pipes::new(Arc::new(SystemClock));
             let keeper = pipes.start_keeper(&tail).unwrap();
             let file = (!piped).then(|| File::create(scratch.path().join("log")).unwrap());
             let mut command = straumr_test_support::require_peer("sleep");

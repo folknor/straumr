@@ -406,8 +406,8 @@ fn a_verifier_that_cannot_check_is_told_from_one_that_refuses() {
 
 /// A clock that does not know the time.
 struct Stopped;
-impl crate::tls::Clock for Stopped {
-    fn unix_seconds(&self) -> Option<u64> {
+impl crate::tls::WallClock for Stopped {
+    fn unix(&self) -> Option<core::time::Duration> {
         None
     }
 }

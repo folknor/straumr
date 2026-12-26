@@ -26,7 +26,7 @@ use std::{
     },
     task::{Context, Poll, ready},
     thread,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 use straumr_diagnostics::{Event, ServerRefusal};
 use straumr_server::{
@@ -38,7 +38,7 @@ use straumr_server::{
     stub::{self, Rule, Stub},
     web::{self, App, ContextInfo, Reply, runtime},
 };
-use straumr_test_support::Peer;
+use straumr_test_support::{HandClock, Peer, SkewedClock};
 
 const WATCHDOG: Duration = Duration::from_secs(10);
 /// The budget that runs out in a row about running out.
@@ -669,8 +669,10 @@ impl Row {
 fn transport(row: &Row) -> TransportConfig {
     TransportConfig {
         clocks: Clocks {
-            wall: || SystemTime::UNIX_EPOCH,
-            monotonic: || Instant::now() + Duration::from_secs(SKEW.load(Ordering::SeqCst)),
+            wall: HandClock::dated(Duration::ZERO),
+            monotonic: Some(SkewedClock::new(|| {
+                Duration::from_secs(SKEW.load(Ordering::SeqCst))
+            })),
         },
         write_timeout: row.budgets.unwrap_or(row.write_timeout),
         connection_timeout: row.budgets,

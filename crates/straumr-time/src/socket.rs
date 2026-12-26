@@ -203,6 +203,7 @@ impl<S: Socket> TimedSocket<S> {
         if buf.is_empty() {
             return Ok(0);
         }
+        // real-time: the system does the waiting.
         let until = self.waits.until(Way::Read, end, Instant::now);
         let read = self.call(READABLE, until.end(), true, |socket| socket.read(buf));
         read.map_err(|error| match error.kind() {
@@ -235,6 +236,7 @@ impl<S: Socket> TimedSocket<S> {
                 _ => error,
             });
         }
+        // real-time: the system does the waiting.
         let until = self.waits.until(Way::Write, end, Instant::now);
         let look_again = look_again && until.last_look();
         let written = self.call(PollFlags::OUT, until.end(), look_again, |socket| {
@@ -285,6 +287,7 @@ impl<S: Socket> Watch for BothWays<S> {
 
 fn end(timeout: Option<Duration>) -> Deadline {
     timeout.map_or(Deadline::NEVER, |timeout| {
+        // real-time: the system does the waiting.
         Deadline::after(Instant::now(), timeout)
     })
 }
@@ -380,6 +383,7 @@ struct OnSocket<'a, S, F> {
 
 impl<T, S: Socket, F: FnMut(&S) -> io::Result<T>> Steps<T> for OnSocket<'_, S, F> {
     fn now(&self) -> Instant {
+        // real-time: the system does the waiting.
         Instant::now()
     }
     fn attempt(&mut self) -> io::Result<T> {

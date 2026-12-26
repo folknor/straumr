@@ -23,13 +23,14 @@ tcp = ["dep:rustix", "dep:socket2"]
 
 [dependencies]
 straumr-base.workspace = true
+straumr-diagnostics.workspace = true
 socket2 = { workspace = true, optional = true }
 rustix = { workspace = true, optional = true, features = ["event", "net"] }
 tokio = { workspace = true, optional = true, features = ["rt", "time"] }
 
 [dev-dependencies]
 futures-lite.workspace = true
-tokio = { workspace = true, features = ["rt", "test-util", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util", "time"] }
 
 [lints]
 workspace = true

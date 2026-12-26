@@ -70,6 +70,7 @@ impl Sys {
         // Those that cannot be waited for. They are left out of one more
         // poll, a short one that ends when this one would have at most.
         let mut held = HashSet::new();
+        // real-time: the timeout is that of a poll of the system's.
         let start = std::time::Instant::now();
         let (before, mut timeout) = (keys.len(), timeout);
         loop {
@@ -109,6 +110,7 @@ impl Sys {
             }
             drop(fds);
             held.extend(waiting);
+            // real-time: as above.
             timeout = timeout.saturating_sub(start.elapsed()).min(PACE);
         }
     }

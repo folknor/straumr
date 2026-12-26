@@ -11,12 +11,13 @@ use crate::{
 };
 use std::{
     io,
+    sync::Arc,
     time::{Duration, Instant},
 };
 #[cfg(feature = "web")]
 use std::{
     sync::{
-        Arc, OnceLock, Weak,
+        OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll, Waker},
@@ -24,6 +25,7 @@ use std::{
 #[cfg(feature = "web")]
 use straumr_base::{Lock, panics::wake_all};
 use straumr_http_core::{CloseReason, Persistence};
+use straumr_time::Clock;
 
 /// A connection cancellation must escape the exchange, and so must a
 /// connection that timed out by itself. Only a budget of the driver's is
@@ -213,12 +215,12 @@ pub(crate) fn prepare<'a>(
 pub(crate) fn instead(
     conn: &mut ServerConn,
     response: Response,
-    date: &HttpDate,
+    date: Option<&HttpDate>,
     out: &mut Vec<u8>,
 ) -> Result<(BodyPlan, Response), Failed> {
     out.clear();
     let prepared = prepare(conn, &response).map_err(|failed| Failed::internal(failed.error))?;
-    let plan = prepared.commit(Some(date), out);
+    let plan = prepared.commit(date, out);
     Ok((plan, response))
 }
 
@@ -228,13 +230,13 @@ pub(crate) fn instead(
 pub(crate) fn head_out(
     conn: &mut ServerConn,
     candidate: Result<Response, Failed>,
-    date: &HttpDate,
+    date: Option<&HttpDate>,
     out: &mut Vec<u8>,
     report: impl FnOnce(Failed),
 ) -> Result<(BodyPlan, Response), Failed> {
     out.clear();
     let sent = candidate.and_then(|response| {
-        let plan = prepare(conn, &response)?.commit(Some(date), out);
+        let plan = prepare(conn, &response)?.commit(date, out);
         Ok((plan, response))
     });
     sent.or_else(|error| {
@@ -249,7 +251,7 @@ pub(crate) struct Exchange {
     cfg: ExchangeConfig,
     /// Read here alone, so that no driver has its own idea of when the time
     /// for a head starts.
-    now: fn() -> Instant,
+    clock: Arc<dyn Clock>,
     deadline: Deadline,
     /// The deadline is that of the wait between requests, and gives way to
     /// one for the head as soon as a request begins.
@@ -289,14 +291,14 @@ pub(crate) enum Head<'a> {
 impl Exchange {
     /// Call it when the connection is ready to be served: the time for its
     /// first head starts here.
-    pub fn new(cfg: ExchangeConfig, now: fn() -> Instant) -> (Self, ServerConn) {
+    pub fn new(cfg: ExchangeConfig, clock: &Arc<dyn Clock>) -> (Self, ServerConn) {
         let mut conn = ServerConn::with_limits(cfg.limits);
         conn.set_keep_alive(cfg.keep_alive);
         (
             Self {
                 cfg,
-                now,
-                deadline: Deadline::after(now(), cfg.head_timeouts.head),
+                clock: Arc::clone(clock),
+                deadline: Deadline::after(clock.now(), cfg.head_timeouts.head),
                 idle: false,
                 since: None,
             },
@@ -309,11 +311,11 @@ impl Exchange {
         // nothing.
         if self.idle && conn.progress() != Progress::Idle {
             self.idle = false;
-            self.deadline = Deadline::after((self.now)(), self.cfg.head_timeouts.head);
+            self.deadline = Deadline::after(self.clock.now(), self.cfg.head_timeouts.head);
         }
         let event = conn.poll();
         // What is malformed is that however late it is found.
-        if event.is_ok() && self.deadline.passed((self.now)()) {
+        if event.is_ok() && self.deadline.passed(self.clock.now()) {
             return Ok(Head::Failed(HeadFailure::Timeout));
         }
         Ok(match event {
@@ -380,7 +382,7 @@ impl Exchange {
         begun: bool,
         transition: impl FnOnce() -> bool,
     ) -> Option<Goodbye> {
-        let now = (self.now)();
+        let now = self.clock.now();
         let buffered = !conn.remaining_input().is_empty();
         let persistence = conn.persistence();
         if !persistence.is_keep_alive() || conn.is_upgraded() || !transition() {
@@ -432,7 +434,7 @@ pub(crate) struct UploadState {
     flow: Lock<UploadFlow>,
     /// The upload's total deadline, for bytes and an end the driver had
     /// already read when it passed.
-    total: Option<(Deadline, fn() -> Instant)>,
+    total: Option<(Deadline, Arc<dyn Clock>)>,
     /// The peer can go on sending it while the answer is under way.
     duplex: bool,
     /// The first loss of the connection or stream, whatever the upload was at.
@@ -547,14 +549,14 @@ impl UploadState {
     pub fn claim_refusal(&self) -> bool {
         !self.refused.swap(true, Ordering::Relaxed)
     }
-    pub fn wire(framing: BodyFraming, total: Deadline, now: fn() -> Instant) -> Self {
+    pub fn wire(framing: BodyFraming, total: Deadline, clock: &Arc<dyn Clock>) -> Self {
         Self {
             flow: Lock::new(UploadFlow {
                 left: declared_length(framing),
                 read: framing == BodyFraming::None,
                 ..UploadFlow::default()
             }),
-            total: Some((total, now)),
+            total: Some((total, Arc::clone(clock))),
             ..Self::default()
         }
     }
@@ -572,10 +574,10 @@ impl UploadState {
     }
     /// For an exchange whose two directions have nothing to do with each other:
     /// whoever has the body can go on reading while the answer is sent.
-    pub fn duplex(framing: BodyFraming, total: Deadline, now: fn() -> Instant) -> Self {
+    pub fn duplex(framing: BodyFraming, total: Deadline, clock: &Arc<dyn Clock>) -> Self {
         Self {
             duplex: true,
-            ..Self::wire(framing, total, now)
+            ..Self::wire(framing, total, clock)
         }
     }
     /// The declared bytes that are still to be delivered. Before the first
@@ -584,7 +586,12 @@ impl UploadState {
         self.flow().left
     }
     pub fn total(&self) -> Deadline {
-        self.total.map_or(Deadline::NEVER, |(end, _)| end)
+        self.total.as_ref().map_or(Deadline::NEVER, |(end, _)| *end)
+    }
+    /// Without a limit the clock is not asked.
+    fn is_late(&self) -> bool {
+        let total = self.total.as_ref();
+        total.is_some_and(|(end, clock)| *end != Deadline::NEVER && end.passed(clock.now()))
     }
     fn flow(&self) -> std::sync::MutexGuard<'_, UploadFlow> {
         self.flow.lock()
@@ -698,9 +705,7 @@ impl UploadState {
             return Ok(false);
         }
         drop(flow);
-        if let Some((total, now)) = self.total
-            && total.passed(now())
-        {
+        if self.is_late() {
             return Err(self.fail(BodyError::Timeout(UploadLimit::Total)));
         }
         Ok(true)
@@ -712,7 +717,7 @@ impl UploadState {
         // The source can block after open(), including on the final read.
         // Sample the caller's clock outside the lock, then settle delivery,
         // failure and close under the same lock.
-        let expired = self.total.is_some_and(|(end, now)| end.passed(now()));
+        let expired = self.is_late();
         let mut flow = self.flow();
         if flow.closed || self.failure().is_some() {
             return Err(self.gone());
@@ -934,7 +939,11 @@ mod tests {
     #[test]
     fn an_upload_never_delivers_after_its_budget_or_first_failure() {
         for n in [0, 1] {
-            let state = UploadState::wire(BodyFraming::Chunked, Deadline::NEVER, Instant::now);
+            let state = UploadState::wire(
+                BodyFraming::Chunked,
+                Deadline::NEVER,
+                &crate::clock::system(),
+            );
             assert!(state.open(true).unwrap());
             drop(state.fail(BodyError::TooLarge));
             assert!(matches!(state.delivered(n), Err(BodyError::TooLarge)));
@@ -942,7 +951,7 @@ mod tests {
             let state = UploadState::wire(
                 BodyFraming::Chunked,
                 Deadline::at(Instant::now()),
-                Instant::now,
+                &crate::clock::system(),
             );
             assert!(matches!(
                 state.delivered(n),
@@ -966,7 +975,7 @@ mod tests {
             Arc::new(UploadState::wire(
                 BodyFraming::None,
                 Deadline::NEVER,
-                Instant::now,
+                &crate::clock::system(),
             ))
         };
         let lost = || BodyError::Io(Arc::new(Cancelled::DrainExpired.into()));
@@ -1023,7 +1032,11 @@ mod tests {
     #[test]
     fn an_upload_that_was_read_does_not_fail_with_its_connection() {
         for whole in [false, true] {
-            let state = UploadState::wire(BodyFraming::Length(2), Deadline::NEVER, Instant::now);
+            let state = UploadState::wire(
+                BodyFraming::Length(2),
+                Deadline::NEVER,
+                &crate::clock::system(),
+            );
             state.delivered(if whole { 2 } else { 1 }).unwrap();
             state.lose(BodyError::Invariant);
             assert!(state.lost());
@@ -1044,7 +1057,7 @@ mod tests {
             }),
         ];
         for (total, end) in ends {
-            let state = UploadState::wire(BodyFraming::Length(1), total, Instant::now);
+            let state = UploadState::wire(BodyFraming::Length(1), total, &crate::clock::system());
             let task = Arc::new(Count::default());
             let waker = Waker::from(Arc::clone(&task));
             let cx = Context::from_waker(&waker);
@@ -1067,7 +1080,13 @@ mod tests {
     /// last. Whoever stopped waiting is let go of.
     #[test]
     fn closing_an_upload_wakes_both_sides() {
-        let state = || UploadState::wire(BodyFraming::Chunked, Deadline::NEVER, Instant::now);
+        let state = || {
+            UploadState::wire(
+                BodyFraming::Chunked,
+                Deadline::NEVER,
+                &crate::clock::system(),
+            )
+        };
         let poll = |state: &UploadState, who, task: &Arc<Count>| {
             let waker = Waker::from(Arc::clone(task));
             state.poll_closed(who, &Context::from_waker(&waker))
@@ -1105,7 +1124,11 @@ mod tests {
                 panic!("a waker that panics");
             }
         }
-        let state = UploadState::wire(BodyFraming::Chunked, Deadline::NEVER, Instant::now);
+        let state = UploadState::wire(
+            BodyFraming::Chunked,
+            Deadline::NEVER,
+            &crate::clock::system(),
+        );
         let driver = Arc::new(Count::default());
         for (who, waker) in [
             (Waiting::Reader, Arc::new(Bad).into()),

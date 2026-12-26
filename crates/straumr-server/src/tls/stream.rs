@@ -12,6 +12,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use straumr_time::Clock;
 use straumr_tls::{Awaited, SignerWait, TlsStream, tls::Connection};
 
 /// One TLS operation can take many socket operations, and a read can write.
@@ -21,12 +22,15 @@ use straumr_tls::{Awaited, SignerWait, TlsStream, tls::Connection};
 /// TLS stream goes on from. So output has a deadline of its own, and nothing
 /// that merely wants to look up ends it.
 struct Wire {
-    clock: fn() -> Instant,
+    clock: Arc<dyn Clock>,
     socket: Arc<TcpStream>,
     /// The connection's registration.
     slot: Option<Arc<Slot>>,
     read_end: Deadline,
     write_end: Deadline,
+    /// When a read comes back to its driver, by the time of the system: that wants to look at
+    /// something else, on a clock that stands still too.
+    slice: Option<Instant>,
     /// Reads left in a probe, none of which waits.
     probe: Option<usize>,
     /// Nothing waits, output included. What does not go now stays in the TLS
@@ -106,7 +110,7 @@ impl Wire {
         if self.called_back() {
             return Err(CutShort.into());
         }
-        let left = left(self.read_end, (self.clock)());
+        let left = left(self.read_end, self.clock.now());
         let left = left.map_err(|_| io::Error::new(ErrorKind::WouldBlock, WireTimeout))?;
         Ok(left.min(drain))
     }
@@ -115,10 +119,7 @@ impl Wire {
     /// signer's descriptor for a stop or an eviction, so there is a look for them now and
     /// then. Neither the signer nor the peer goes on once the time is up.
     fn await_signer(&self, signer: &SignerWait<'_>, buf: &mut [u8]) -> io::Result<Awaited> {
-        let mut step = straumr_time::wait_step(self.may_wait()?);
-        if self.slot.is_some() {
-            step = step.min(endpoint::SAMPLE);
-        }
+        let mut step = straumr_time::wait_step(self.may_wait()?).min(self.step());
         if let SignerWait::Pause(length) = signer {
             step = step.min(*length);
         }
@@ -140,6 +141,7 @@ impl Wire {
         }
         // Winsock refuses to wait for nothing.
         if fds.is_empty() {
+            // real-time: it is a look at the clock now and then.
             std::thread::sleep(step);
         } else {
             match poll(&mut fds, Some(&endpoint::timespec(step))) {
@@ -166,19 +168,31 @@ impl Wire {
         Ok(awaited)
     }
 
+    /// How long to wait for the socket alone. The registry can shut its read side, but wakes
+    /// nobody who waits for anything else, and neither does a clock of another time.
+    fn step(&self) -> Duration {
+        if self.slot.is_some() {
+            endpoint::SAMPLE
+        } else {
+            crate::clock::look(&*self.clock)
+        }
+    }
+
     /// Do `op` until `end`, which gives `over`. Before each wait, of `step` at
     /// most, ask whether to `stop`: what needs no wait is done in any case.
     fn attempt<T>(
         &self,
         flags: PollFlags,
         (end, over): (Deadline, ErrorKind),
+        slice: Option<Instant>,
         step: Duration,
         stop: impl Fn(&Self) -> bool,
         mut op: impl FnMut() -> io::Result<T>,
     ) -> io::Result<T> {
         let budget = || {
             let drain = self.remaining()?;
-            let left = left(end, (self.clock)()).map_err(|_| io::Error::new(over, WireTimeout))?;
+            let left =
+                left(end, self.clock.now()).map_err(|_| io::Error::new(over, WireTimeout))?;
             Ok(left.min(drain))
         };
         retry(budget, |left| match op() {
@@ -186,15 +200,26 @@ impl Wire {
                 if stop(self) {
                     return Err(CutShort.into());
                 }
-                if endpoint::wait(&*self.socket, flags, left.min(step))? {
+                let mut step = left.min(step);
+                if let Some(end) = slice {
+                    // real-time: so is the slice.
+                    let left = end.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Ok(None);
+                    }
+                    step = step.min(left);
+                }
+                if endpoint::wait(&*self.socket, flags, step)? {
                     budget()?;
-                    op()
+                    op().map(Some)
                 } else {
                     Err(error)
                 }
             }
-            result => result,
-        })
+            result => result.map(Some),
+        })?
+        // Nothing was wrong, so the stream goes on from there.
+        .ok_or_else(|| io::Error::new(ErrorKind::WouldBlock, WireTimeout))
     }
 }
 
@@ -210,7 +235,8 @@ impl Read for Wire {
             None => self.attempt(
                 endpoint::READABLE,
                 (self.read_end, ErrorKind::WouldBlock),
-                MAX_WAIT,
+                self.slice,
+                crate::clock::look(&*self.clock),
                 Self::called_back,
                 || (&*self.socket).read(buf),
             )?,
@@ -242,24 +268,18 @@ impl Write for Wire {
         #[cfg(feature = "web")]
         if let Some(outbox) = &self.outbox {
             self.remaining()?;
-            let left = self.write_end.left((self.clock)());
-            if let Some(n) = outbox.push(buf, left)? {
+            if let Some(n) = outbox.push(buf, self.write_end)? {
                 return Ok(n);
             }
         }
         // Half a record is of no use to the peer, and ends the stream.
-        // A shut read side ends no wait for output, on any system.
-        let step = if self.slot.is_some() {
-            endpoint::SAMPLE
-        } else {
-            MAX_WAIT
-        };
         // `TimedOut` is not the driver's own error for a budget: after this
         // one there is no stream left to answer on.
         let result = self.attempt(
             PollFlags::OUT,
             (self.write_end, ErrorKind::TimedOut),
-            step,
+            None,
+            self.step(),
             Self::given_up,
             || (&*self.socket).write(endpoint::first(buf)),
         );
@@ -297,6 +317,8 @@ pub struct Stream {
     info: Arc<Info>,
     read: Duration,
     write: Duration,
+    /// That of the next operation of a driver, whose durations it bounds.
+    end: Deadline,
     finished: bool,
 }
 
@@ -306,7 +328,7 @@ impl Stream {
         socket: Arc<TcpStream>,
         slot: Option<Arc<Slot>>,
         end: Deadline,
-        clock: fn() -> Instant,
+        clock: Arc<dyn Clock>,
     ) -> io::Result<Self> {
         let wire = Wire {
             clock,
@@ -314,6 +336,7 @@ impl Stream {
             slot,
             read_end: end,
             write_end: end,
+            slice: None,
             probe: None,
             restless: false,
             closing: false,
@@ -325,7 +348,7 @@ impl Stream {
         });
         let tls = tls.map_err(handshake_error)?;
         // The last flight can be done just too late.
-        left(end, clock())?;
+        left(end, tls.get_ref().clock.now())?;
         let info = Info::new(tls.connection())?;
         Ok(Self {
             tls,
@@ -333,6 +356,7 @@ impl Stream {
             info,
             read: crate::time::TAKEN_OVER_TIMEOUT,
             write: crate::time::TAKEN_OVER_TIMEOUT,
+            end: Deadline::NEVER,
             finished: false,
         })
     }
@@ -433,9 +457,11 @@ impl Stream {
 
     fn start(&mut self, read: Duration, write: Duration) {
         let wire = self.tls.get_mut();
-        let now = (wire.clock)();
-        wire.read_end = Deadline::after(now, read);
-        wire.write_end = Deadline::after(now, write);
+        let now = wire.clock.now();
+        let end = std::mem::replace(&mut self.end, Deadline::NEVER);
+        wire.read_end = Deadline::after(now, read).min(end);
+        wire.write_end = Deadline::after(now, write).min(end);
+        wire.slice = None;
     }
 
     /// Read decrypted bytes that are there without waiting. `None` when the
@@ -496,7 +522,11 @@ impl Write for Stream {
 
 impl blocking::Stream for Stream {
     fn read_within(&mut self, buf: &mut [u8], wait: Duration, left: Duration) -> io::Result<usize> {
-        self.start(wait, left);
+        self.start(left, left);
+        if wait < MAX_WAIT {
+            // real-time: it bounds the wait, and no budget.
+            self.tls.get_mut().slice = Some(Instant::now() + wait);
+        }
         self.tls.read(buf)
     }
     fn write_within(&mut self, data: &[u8], left: Duration) -> io::Result<usize> {
@@ -510,14 +540,24 @@ impl blocking::Stream for Stream {
     fn finish_writing(&mut self, left: Duration) -> io::Result<()> {
         self.finish(left)
     }
+    fn end_at(&mut self, clock: &Arc<dyn Clock>, end: Deadline) {
+        let own = &mut self.tls.get_mut().clock;
+        if !crate::clock::same(clock, own) {
+            *own = Arc::clone(clock);
+        }
+        self.end = end;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blocking::{
-        endpoint::{Endpoint, Security},
-        listener::Fate,
+    use crate::{
+        blocking::{
+            endpoint::{Endpoint, Security},
+            listener::Fate,
+        },
+        clock::system,
     };
     use std::net::TcpListener;
 
@@ -533,11 +573,12 @@ mod tests {
         let security = Security::Tls(crate::tls::Acceptor::new(identity).unwrap());
         let endpoint = Endpoint::Tcp(Arc::clone(&socket), security);
         let wire = Wire {
-            clock: Instant::now,
+            clock: system(),
             socket,
             slot: Some(Arc::new(Slot::register(endpoint, reading_head))),
             read_end: Deadline::NEVER,
             write_end: Deadline::NEVER,
+            slice: None,
             probe: None,
             restless: false,
             closing: false,
@@ -616,6 +657,33 @@ mod tests {
         assert!(!crate::exchange::phase_timeout(&error));
     }
 
+    /// The slice of a read ends by the system's time, and the read itself by that of a clock
+    /// that tells nobody of it.
+    #[test]
+    fn a_read_on_a_clock_that_stands_still_comes_back() {
+        const HOUR: Duration = Duration::from_secs(3600);
+        straumr_test_support::watched(straumr_test_support::patience(), || {
+            let (_peer, mut wire) = wire(false);
+            let clock = straumr_test_support::HandClock::new();
+            wire.clock = clock.handle();
+            wire.slot = None;
+            wire.read_end = Deadline::after(clock.time(), HOUR);
+            wire.slice = Some(Instant::now() + Duration::from_millis(20));
+            let read = wire.read(&mut [0]).unwrap_err();
+            assert_eq!(read.kind(), ErrorKind::WouldBlock);
+            assert!(!wire.read_end.passed(clock.time()));
+
+            wire.slice = None;
+            let read = std::thread::scope(|scope| {
+                let reading = scope.spawn(|| wire.read(&mut [0]).unwrap_err());
+                std::thread::sleep(Duration::from_millis(20));
+                clock.slip(HOUR);
+                reading.join().unwrap()
+            });
+            assert_eq!(read.kind(), ErrorKind::WouldBlock);
+        });
+    }
+
     /// The peer takes nothing and there is no limit to that, or one that ends
     /// after everything that is to be noticed.
     #[test]
@@ -683,7 +751,7 @@ mod tests {
                 Arc::new(socket.release()),
                 None,
                 Deadline::after(Instant::now(), LONG),
-                Instant::now,
+                system(),
             )
             .unwrap();
             let mut peer = connecting.join().unwrap();
@@ -720,6 +788,66 @@ mod tests {
                 let _read = tcp.read(&mut [0; 1 << 16]);
             }
         }
+    }
+
+    /// Whichever of the two clocks stands still, or is far from the other.
+    #[test]
+    fn a_stream_goes_by_the_clock_of_whoever_drives_it() {
+        use straumr_test_support::{HandClock, patience, watched};
+        use straumr_tls::tls::{ClientConfig, ClientPolicy, RootCertStore, Trust};
+        const HOUR: Duration = Duration::from_secs(3600);
+        const SHORT: Duration = Duration::from_millis(20);
+        watched(patience(), || {
+            let identity = crate::tls::Identity::self_signed(&["localhost"]).unwrap();
+            let mut roots = RootCertStore::new();
+            roots.add_pem(&identity.certificate_pem()).unwrap();
+            let client =
+                ClientConfig::builder(ClientPolicy::public(), Trust::roots(roots).unwrap())
+                    .server_name("localhost")
+                    .build()
+                    .unwrap();
+            let acceptor = crate::tls::Acceptor::new(identity).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hand = HandClock::at(Instant::now() + HOUR);
+            for (own, drivers, end) in [
+                (
+                    hand.handle(),
+                    system(),
+                    Deadline::after(Instant::now(), SHORT),
+                ),
+                (system(), hand.handle(), Deadline::after(hand.time(), HOUR)),
+            ] {
+                let client = client.clone();
+                let connecting = std::thread::spawn(move || {
+                    let tcp = TcpStream::connect(addr).unwrap();
+                    TlsStream::new(tcp, Connection::client(&client).unwrap()).unwrap()
+                });
+                let socket = blocking::Socket::new(listener.accept().unwrap().0).unwrap();
+                let mut stream = Stream::accept(
+                    acceptor.connection(false),
+                    Arc::new(socket.release()),
+                    None,
+                    Deadline::NEVER,
+                    own,
+                )
+                .unwrap();
+                let _peer = connecting.join().unwrap();
+                blocking::Stream::end_at(&mut stream, &drivers, end);
+                let read = std::thread::scope(|scope| {
+                    let reading = scope.spawn(|| {
+                        blocking::Stream::read_within(&mut stream, &mut [0], MAX_WAIT, HOUR * 9)
+                    });
+                    std::thread::sleep(SHORT);
+                    if !drivers.keeps_system_time() {
+                        assert!(!reading.is_finished(), "by the system's time");
+                        hand.slip(HOUR);
+                    }
+                    reading.join().unwrap()
+                });
+                assert_eq!(read.unwrap_err().kind(), ErrorKind::WouldBlock);
+            }
+        });
     }
 
     /// What has room goes out after an eviction, and nothing is waited for: a
@@ -770,13 +898,13 @@ mod tests {
         use crate::web::{Threads, outbox::Outbox, park::Poller};
         let (_peer, mut wire) = wire(false);
         let (poller, watcher) =
-            Poller::start(Instant::now, Threads::default(), crate::DEFAULT_POLL_RETRY).unwrap();
+            Poller::start(system(), Threads::default(), crate::DEFAULT_POLL_RETRY).unwrap();
         let outbox = Outbox::new(
             (Endpoint::Tcp(Arc::clone(&wire.socket), Security::Plain), 1),
             &poller,
             blocking::ShutdownHandle::detached(),
             Deadline::NEVER,
-            Instant::now,
+            system(),
             (1, DRAIN),
         );
         wire.outbox = Some(Arc::clone(&outbox));
@@ -799,14 +927,14 @@ mod tests {
         use crate::web::{Threads, outbox::Outbox, park::Poller};
         let (_peer, mut wire) = wire(false);
         let (poller, watcher) =
-            Poller::start(Instant::now, Threads::default(), crate::DEFAULT_POLL_RETRY).unwrap();
+            Poller::start(system(), Threads::default(), crate::DEFAULT_POLL_RETRY).unwrap();
         let security = Security::Plain;
         let outbox = Outbox::new(
             (Endpoint::Tcp(Arc::clone(&wire.socket), security), 1),
             &poller,
             blocking::ShutdownHandle::detached(),
             Deadline::NEVER,
-            Instant::now,
+            system(),
             (1, DRAIN),
         );
         wire.outbox = Some(Arc::clone(&outbox));

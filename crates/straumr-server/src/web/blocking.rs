@@ -103,6 +103,7 @@ use std::{
     time::{Duration, Instant},
 };
 use straumr_base::Lock;
+use straumr_time::Clock;
 
 /// Serves an [`App`] on any number of listeners, which share its limits and
 /// its shutdown.
@@ -226,14 +227,15 @@ impl Server {
     /// an upgraded session.
     pub fn serve(self) -> io::Result<usize> {
         self.validate()?;
-        self.events
-            .stop
-            .configure(self.config.transport.clocks.monotonic, self.admission);
+        self.events.stop.configure(
+            Arc::clone(self.config.transport.clocks.clock()),
+            self.admission,
+        );
         let events = self.events.sink.weak();
         let threads = super::Threads::of_server(self.worker_idle_timeout, events);
         // Dropped however this ends, once the listener has cut off whoever is left.
         let (poller, _watcher) = Poller::start(
-            self.config.transport.clocks.monotonic,
+            Arc::clone(self.config.transport.clocks.clock()),
             super::Threads::clone(&threads),
             self.poll_retry.get(),
         )?;
@@ -251,6 +253,7 @@ impl Server {
                 poller.notify(id);
             }
         });
+        let transport = self.config.transport.clone();
         let worker = Arc::new(Worker {
             poller: std::sync::Arc::<_>::clone(&poller),
             threads,
@@ -270,7 +273,7 @@ impl Server {
             behind,
             sources: self.places,
             events: self.events,
-            transport: self.config.transport,
+            transport,
             admission: self.admission,
         }
         .serve(move |slot, origin| {
@@ -353,7 +356,7 @@ impl Worker {
         let done = drive(
             &mut wire,
             &self.app,
-            self.config,
+            &self.config,
             &mut info,
             whose,
             &self.threads,
@@ -385,13 +388,13 @@ impl Worker {
                 session(up(stream)).map_err(|error| upgraded(Failed::callback(error)))
             }
             Upgrade::Session(open) => {
-                let clock = self.config.transport.clocks.monotonic;
+                let clock = self.config.transport.clocks.clock();
                 let outbox = Outbox::new(
                     (slot.socket().clone(), slot.whose.id),
                     &self.poller,
                     slot.handle(),
                     total,
-                    clock,
+                    Arc::clone(clock),
                     (self.session_output, stream.write),
                 );
                 stream.link.stream = stream.link.stream.queue(Arc::clone(&outbox));
@@ -403,7 +406,7 @@ impl Worker {
                     poller: Arc::downgrade(&self.poller),
                 };
                 let open = || open(up(stream), notify);
-                let times = (total, clock);
+                let times = (total, &**clock);
                 let ended = parked(slot, open, rung, cell, Owner(outbox), times).await;
                 ended.map_err(upgraded)
             }
@@ -466,7 +469,7 @@ async fn parked(
     rung: Arc<AtomicBool>,
     cell: &ParkCell,
     owner: Owner,
-    (end, clock): (Deadline, fn() -> Instant),
+    (end, clock): (Deadline, &dyn Clock),
 ) -> Result<(), Failed> {
     let outbox = &owner.0;
     let mut told = false;
@@ -482,7 +485,7 @@ async fn parked(
     };
     let in_time = || {
         slot.remaining()?;
-        if end.passed(clock()) {
+        if end.passed(clock.now()) {
             return Err(Cancelled::ConnectionDeadline);
         }
         Ok(())
@@ -495,8 +498,8 @@ async fn parked(
             Rest::Queued => {
                 // If the connection has to wait for a thread after that.
                 let times = Times {
-                    wake: None,
                     end: end.instant(),
+                    ..Times::default()
                 };
                 let ask = Ask::Sent(times, Arc::clone(outbox));
                 Parking(cell, Some(ask)).await;
@@ -547,8 +550,8 @@ async fn parked(
             resumed = false;
             let ask = Ask::Input {
                 times: Times {
-                    wake: None,
                     end: end.instant(),
+                    ..Times::default()
                 },
                 session: Some((Arc::clone(&rung), Arc::clone(outbox))),
                 told,
@@ -797,18 +800,18 @@ impl Exec {
     }
     /// What to wait for, and until when at most, if the socket may be one that
     /// only says it has room.
-    fn pace(&mut self, interest: Interest, wake: Option<Instant>) -> (Interest, Option<Instant>) {
+    fn pace(&mut self, interest: Interest, times: &mut Times) -> Interest {
         let Interest::Duplex { input, room: true } = interest else {
             self.crowd = Crowd::default();
-            return (interest, wake);
+            return interest;
         };
-        if self.crowd.waits(Instant::now()) {
-            return (interest, wake);
+        // real-time: it is about a system without memory, and a thread that would spin.
+        let now = Instant::now();
+        if self.crowd.waits(now) {
+            return interest;
         }
-        let pause = Deadline::after(self.slot.handle().now(), endpoint::PACE);
-        let room = false;
-        let wake = wake.into_iter().chain(pause.instant()).min();
-        (Interest::Duplex { input, room }, wake)
+        times.look_at(Some(now + endpoint::PACE));
+        Interest::Duplex { input, room: false }
     }
     fn advance(mut self, last: bool) {
         let waker = Waker::from(Arc::clone(&self.call));
@@ -852,8 +855,7 @@ impl Exec {
                 } else {
                     Interest::Input
                 };
-                let (interest, wake) = self.pace(interest, times.wake);
-                times.wake = wake;
+                let interest = self.pace(interest, &mut times);
                 let poller = std::sync::Arc::<_>::clone(&self.poller);
                 let (id, handle) = (self.slot.whose.id, self.slot.handle());
                 poller.park(
@@ -886,12 +888,13 @@ impl Exec {
                 }) => (interest, wake, Some(told)),
                 _ => (Interest::Called, None, None),
             };
-            let (interest, wake) = self.pace(interest, wake);
-            let (poller, call) = (Arc::clone(&self.poller), Arc::clone(&self.call));
-            let times = Times {
+            let mut times = Times {
                 wake,
                 end: self.end.instant(),
+                look: None,
             };
+            let interest = self.pace(interest, &mut times);
+            let (poller, call) = (Arc::clone(&self.poller), Arc::clone(&self.call));
             let handle = self.slot.handle();
             poller.park(
                 call.key,
@@ -917,19 +920,15 @@ impl Exec {
 fn arrived(
     link: &mut Socket<Transport>,
     buf: &mut [u8],
-    left: Duration,
+    (left, end): (Duration, Deadline),
     reads: &mut usize,
 ) -> io::Result<Option<usize>> {
-    link.arrived(buf, left.min(link.write_timeout()), reads)
+    link.arrived(buf, (left.min(link.write_timeout()), end), reads)
 }
 /// Look whether the peer is still there, which `owes` so much of a request body,
 /// and what to wait for before the next look. None if that is to come at once.
 fn look(link: &mut Socket<Transport>, owes: Option<u64>) -> Result<Option<Interest>, Failed> {
-    let found = link.look(
-        owes,
-        |io| io.remaining().map_err(Failed::from),
-        &mut arrived,
-    )?;
+    let found = link.look(owes, |io| io.rest().map_err(Failed::from), &mut arrived)?;
     // Also if there is no room for input. The peer may wait for it.
     let room = link.offer().map_err(departed)?;
     Ok(match found {
@@ -1049,6 +1048,7 @@ impl Wire for Direct<'_> {
                 times: Times {
                     wake: shrink_at.instant(),
                     end: d.min(link.total()).instant(),
+                    look: None,
                 },
                 session: None,
                 told: false,
@@ -1083,7 +1083,7 @@ impl Wire for Direct<'_> {
         &mut self,
         c: &mut ServerConn,
         app: &App,
-        cfg: Config,
+        cfg: &Config,
         mut req: Request,
         state: Arc<UploadState>,
     ) -> Result<Reply, Failed> {
@@ -1647,9 +1647,17 @@ impl Stream {
         mut op: impl FnMut(&mut &Transport, Duration) -> io::Result<T>,
     ) -> io::Result<T> {
         let end = Deadline::after(self.link.now(), self.write);
-        let left = || self.link.io.left(end);
+        let io = &self.link.io;
+        let until = std::cell::Cell::new(end);
+        let left = || {
+            let (left, end) = io.until(end)?;
+            until.set(end);
+            Ok(left)
+        };
         crate::time::retry(left, |left| {
-            op(&mut &self.link.stream, left).map_err(|error| self.link.io.blame(error))
+            let mut stream = &self.link.stream;
+            stream.end_at(io.clock(), until.get());
+            op(&mut stream, left).map_err(|error| io.blame(error))
         })
         .map_err(|error| {
             if let Some(outbox) = &self.outbox {
@@ -1694,23 +1702,30 @@ impl Read for Stream {
         }
         let (link, told) = (&self.link, &mut self.told);
         let end = Deadline::after(link.now(), self.read);
+        let until = std::cell::Cell::new(end);
         crate::time::retry(
             || {
                 // Asked first: an abort is a stop too, and must not pass for
                 // one that leaves time to say goodbye.
                 let stopping = !*told && link.slot().stopping();
-                let outer = link.remaining()?;
+                let outer = link.io.end()?;
                 if stopping {
                     *told = true;
                     return Err(crate::time::expired());
                 }
-                Ok(crate::time::left(end, link.now())?.min(outer))
+                until.set(end.min(outer));
+                let now = link.now();
+                Ok(crate::time::left(end, now)?.min(outer.left(now)))
             },
-            |left| match (&mut &link.stream).read_within(buf, left.min(self.read_slice), left) {
-                // The server may have cut it off itself.
-                Ok(0) => link.remaining().map(|_| 0).map_err(Into::into),
-                Ok(n) => Ok(n),
-                Err(error) => Err(link.io.blame(error)),
+            |left| {
+                let mut stream = &link.stream;
+                stream.end_at(link.io.clock(), until.get());
+                match stream.read_within(buf, left.min(self.read_slice), left) {
+                    // The server may have cut it off itself.
+                    Ok(0) => link.remaining().map(|_| 0).map_err(Into::into),
+                    Ok(n) => Ok(n),
+                    Err(error) => Err(link.io.blame(error)),
+                }
             },
         )
         .map_err(crate::time::for_application)
@@ -1723,7 +1738,7 @@ impl Write for Stream {
                 Some(outbox) if !data.is_empty() => &data[..data.len().min(outbox.room()?)],
                 _ => data,
             };
-            stream.write_within(data, left)
+            self.link.io.write_once(stream, data, left)
         })
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -1734,6 +1749,9 @@ impl Write for Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "tls")]
+    use crate::clock::system;
+    use straumr_test_support::HandClock;
 
     #[test]
     fn listener_settings_and_effective_intervals() {
@@ -1776,7 +1794,8 @@ mod tests {
         let mut server = Server::new(App::default()).tcp(listener);
         let stop = server.shutdown_handle();
         stop.shutdown();
-        server.config.transport.clocks.monotonic = || Instant::now() + Duration::from_secs(3600);
+        server.config.transport.clocks.monotonic =
+            Some(HandClock::at(Instant::now() + Duration::from_secs(3600)));
         server.admission.drain_timeout = Duration::ZERO;
         assert_eq!(server.serve().unwrap(), 0);
         assert_eq!(stop.active(), 0);
@@ -1881,7 +1900,7 @@ mod tests {
             slot.phase(Phase::Upgrade);
             let threads = crate::web::Threads::default();
             let (poller, watcher) =
-                Poller::start(Instant::now, threads.clone(), crate::DEFAULT_POLL_RETRY).unwrap();
+                Poller::start(system(), threads.clone(), crate::DEFAULT_POLL_RETRY).unwrap();
             let cell = Arc::new(ParkCell::default());
             let life = Life::new(&Config::default().transport, Instant::now(), Some(&slot));
             let outbox = Outbox::new(
@@ -1889,7 +1908,7 @@ mod tests {
                 &poller,
                 slot.handle(),
                 Deadline::NEVER,
-                Instant::now,
+                system(),
                 (usize::MAX, Duration::MAX),
             );
             let (owned, inner) = (Arc::clone(&slot), Arc::clone(&cell));
@@ -1948,7 +1967,7 @@ mod tests {
         use crate::{FailureCause, blocking::listener::Fate};
         let (slot, _events, _peer) = admitted();
         let (poller, watcher) = Poller::start(
-            Instant::now,
+            system(),
             crate::web::Threads::default(),
             crate::DEFAULT_POLL_RETRY,
         )
@@ -1958,17 +1977,18 @@ mod tests {
             &poller,
             slot.handle(),
             Deadline::NEVER,
-            Instant::now,
+            system(),
             (usize::MAX, Duration::MAX),
         );
         let output = Arc::clone(&outbox);
         let open = move || {
             // More than the system keeps for a peer.
-            output.push(&vec![1; 16 << 20], Duration::MAX)?;
+            output.push(&vec![1; 16 << 20], Deadline::NEVER)?;
             Err(io::Error::other("the session's own"))
         };
         let cell = ParkCell::default();
-        let times: (_, fn() -> Instant) = (Deadline::NEVER, Instant::now);
+        let clock = system();
+        let times = (Deadline::NEVER, &*clock);
         let session = parked(
             &slot,
             open,

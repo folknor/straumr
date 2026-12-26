@@ -1,8 +1,11 @@
 use std::{
     cell::RefCell,
+    fmt,
+    sync::{Arc, LazyLock},
     time::{Instant, SystemTime},
 };
 use straumr_http_core::{DateCache, HttpDate};
+use straumr_time::{Clock, SystemClock, WallClock};
 
 /// Time sources shared by the connection and its handlers.
 ///
@@ -12,19 +15,44 @@ use straumr_http_core::{DateCache, HttpDate};
 /// a request. It may call [`shutdown`](crate::blocking::ShutdownHandle::shutdown) or
 /// [`abort`](crate::blocking::ShutdownHandle::abort), which wait for nobody.
 /// Both ask for the time themselves, so it must not do that again from in there.
-#[derive(Clone, Copy, Debug)]
+///
+/// They govern the budgets of a server: of connections, requests, replies, the queue and the
+/// drain. What it does for the sake of the system it runs on goes by the time of that, such as
+/// another try after it has run out of threads or descriptors, or the end of an idle thread.
+#[derive(Clone)]
 pub struct Clocks {
-    /// Monotonic time for elapsed time and deadlines.
-    pub monotonic: fn() -> Instant,
-    /// Wall time for the HTTP Date field.
-    pub wall: fn() -> SystemTime,
+    /// Monotonic time for elapsed time and deadlines. `None`, the default, is the driver's
+    /// own: that of the Tokio runtime a `web::runtime` driver is started in, and the system's
+    /// everywhere else.
+    ///
+    /// The blocking servers need a clock whose sleeps end while their threads wait, which that
+    /// of a Tokio runtime does only if another thread runs the runtime. No clock can wake a
+    /// thread that waits for a socket. On one that does not
+    /// [keep the system's time](Clock::keeps_system_time) such a thread looks up now and then:
+    /// one that reads every [`read_slice`](crate::TransportConfig::read_slice), and one that
+    /// writes at least every tenth of a second. A [`Stream`](crate::blocking::Stream) of your
+    /// own is given all the time that is left for a write.
+    pub monotonic: Option<Arc<dyn Clock>>,
+    /// Wall time for the HTTP Date field. A server whose clock knows no time adds none, as
+    /// RFC 9110 has it (section 6.6.1), and one of the application's goes out as it is. The certificates of TLS clients are judged by the
+    /// clock of the TLS configuration, so give the same one to both.
+    pub wall: Arc<dyn WallClock>,
 }
 impl Default for Clocks {
     fn default() -> Self {
+        // Every request has one of these before its driver gives it its own.
+        static WALL: LazyLock<Arc<dyn WallClock>> = LazyLock::new(|| Arc::new(SystemClock));
         Self {
-            monotonic: Instant::now,
-            wall: SystemTime::now,
+            monotonic: None,
+            wall: Arc::clone(&WALL),
         }
+    }
+}
+impl fmt::Debug for Clocks {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Clocks")
+            .field("given", &self.monotonic.is_some())
+            .finish_non_exhaustive()
     }
 }
 
@@ -33,11 +61,83 @@ thread_local! {
 }
 
 impl Clocks {
-    pub(crate) fn date(self) -> HttpDate {
-        let seconds = (self.wall)()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        DATE.with(|cache| *cache.borrow_mut().update(seconds))
+    /// The monotonic clock, or the system's if there is none.
+    #[must_use]
+    pub fn clock(&self) -> &Arc<dyn Clock> {
+        static SYSTEM: LazyLock<Arc<dyn Clock>> = LazyLock::new(|| Arc::new(SystemClock));
+        self.monotonic.as_ref().unwrap_or(&SYSTEM)
+    }
+
+    /// The monotonic time.
+    #[must_use]
+    pub fn now(&self) -> Instant {
+        self.clock().now()
+    }
+
+    /// The wall time, if it is known.
+    #[must_use]
+    pub fn time(&self) -> Option<SystemTime> {
+        SystemTime::UNIX_EPOCH.checked_add(self.wall.unix()?)
+    }
+
+    pub(crate) fn date(&self) -> Option<HttpDate> {
+        let seconds = self.wall.unix()?.as_secs();
+        Some(DATE.with(|cache| *cache.borrow_mut().update(seconds)))
+    }
+
+    /// How long a wait for a socket may take before the clock is asked again, for one that
+    /// does not end such a wait by itself.
+    pub(crate) fn look(&self) -> std::time::Duration {
+        look(&**self.clock())
+    }
+}
+
+/// Whether an instant of one is the same time on the other, as far as anybody can tell.
+#[cfg(any(feature = "web", feature = "tls"))]
+pub(crate) fn same(one: &Arc<dyn Clock>, other: &Arc<dyn Clock>) -> bool {
+    Arc::ptr_eq(one, other) || (one.keeps_system_time() && other.keeps_system_time())
+}
+
+/// See [`Clocks::look`].
+pub(crate) fn look(clock: &dyn Clock) -> std::time::Duration {
+    if clock.keeps_system_time() {
+        straumr_time::MAX_WAIT
+    } else {
+        straumr_time::sockets::SAMPLE
+    }
+}
+
+#[cfg(all(test, any(feature = "web", feature = "tls")))]
+pub(crate) fn system() -> Arc<dyn Clock> {
+    Arc::new(SystemClock)
+}
+
+/// A clock for each thread that runs a test. What the test has made for that moves it.
+#[cfg(test)]
+pub(crate) mod hand {
+    use super::{Arc, Clock, Clocks, Instant};
+    use std::time::Duration;
+    use straumr_test_support::HandClock;
+
+    thread_local! {
+        static HAND: Arc<HandClock> = HandClock::new();
+    }
+    pub fn now() -> Instant {
+        HAND.with(|hand| hand.time())
+    }
+    pub fn set(now: Instant) {
+        HAND.with(|hand| hand.set(now));
+    }
+    pub fn pass(by: Duration) {
+        HAND.with(|hand| hand.advance(by));
+    }
+    pub fn clock() -> Arc<dyn Clock> {
+        HAND.with(HandClock::handle)
+    }
+    pub fn clocks() -> Clocks {
+        Clocks {
+            monotonic: Some(clock()),
+            ..Clocks::default()
+        }
     }
 }

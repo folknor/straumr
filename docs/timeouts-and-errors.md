@@ -259,10 +259,14 @@ top of `idle_timeout`. Calling it again replaces the previous deadline; passing
   so `Deadline::NEVER` stays unlimited.
 - **`Clock`** supplies monotonic timestamps (`now`) and wakeups (`sleep_until`,
   called at most `MAX_WAIT` ahead). Drivers provide defaults:
-  `straumr_http::SystemClock` (OS clock backed by a timer thread) for blocking
-  code, and `straumr_time::TokioClock` (with the `tokio` feature) for Tokio. A
+  `straumr_time::SystemClock` (OS clock, with one timer thread for the process) for
+  blocking code, and `straumr_time::TokioClock` (with the `tokio` feature) for Tokio. A
   blocking driver needs a clock whose timers advance while its thread is
   blocked; do not pass a Tokio runtime's clock to a blocking client or session.
+- **`WallClock`** tells the time by the calendar (`unix`, the time since 1970), or that it
+  has none. `SystemClock` is one too. Without a time a certificate is refused, a server
+  adds no `Date` to a response that has none, and the NTLM login of a proxy that sends no
+  time of its own bears 1970.
 - **`Cutoff`** pairs a `Deadline` with its `Arc<dyn Clock>` so deadlines cross
   between crates and tasks without mixing clocks (`Cutoff::after`, `within`,
   `share`, `race`). Both HTTP `send_within` methods require a `Cutoff` built on
@@ -280,8 +284,18 @@ waits by the system's clock alone, so the blocking openings over one take no oth
 `straumr-sftp` via `SessionOptions::clock` (`ssh`'s own connect timeout and
 blocking local readers/writers still keep to real time), and `straumr-server`
 via `TransportConfig::clocks` (`Clocks { monotonic, wall }`, where `wall`
-supplies the HTTP `Date` header). A `web::Concurrency` limit can be shared by
-several servers, so its timeout goes by the system's clock whatever theirs is.
+supplies the HTTP `Date` header) and `Acceptor::accept_with_clock`. Certificates are judged by
+the `WallClock` of the TLS configuration (`clock` of its builders, and
+`TlsPolicy::with_clock` in `straumr-http`). A server does not pass its own on to its
+acceptor, so give both the same one.
+
+Some waits go by the system's clock whatever is configured, since they are about the
+system: a pause before another try for a thread, a descriptor or a socket, the pauses between
+questions to a signer, and the end of an idle worker thread. A `web::Concurrency` limit can be
+shared by several servers, so its timeout does as well. A thread that waits for a socket
+cannot be woken by a clock, so on one that does not keep the system's time the blocking
+servers look up now and then: every `read_slice` in a read, and at least every tenth of a second in a write.
+
 A server asks its clocks from any thread and in the middle of its work, so they must
 not panic, wait for anything, or use a connection or a request's body. They may call
 `ShutdownHandle::shutdown` or `abort`, but not again from the call those make to it.

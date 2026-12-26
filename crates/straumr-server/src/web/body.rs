@@ -468,8 +468,9 @@ impl BlockingBody {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock::system;
     use crate::{BodyFraming, time::Deadline};
-    use std::{sync::Mutex, time::Instant};
+    use std::sync::Mutex;
 
     /// The driver of HTTP/1 asks the state whether anybody wants the rest once
     /// the feed is gone, and reads on from the peer if that does not say no.
@@ -495,7 +496,7 @@ mod tests {
         let state = Arc::new(UploadState::wire(
             BodyFraming::Chunked,
             Deadline::NEVER,
-            Instant::now,
+            &system(),
         ));
         let gone = Arc::default();
         let source = Source(Arc::clone(&state), Arc::clone(&gone));

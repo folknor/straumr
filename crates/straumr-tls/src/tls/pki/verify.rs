@@ -62,11 +62,11 @@ impl VerifiedChain<'_> {
 /// fails closed.
 pub(crate) fn verification_time(
     pinned: Option<&Time>,
-    clock: &dyn crate::tls::Clock,
+    clock: &dyn crate::tls::WallClock,
 ) -> Result<Time, Error> {
     pinned
         .cloned()
-        .or_else(|| clock.unix_seconds().map(Time::from_unix))
+        .or_else(|| clock.unix().map(|now| Time::from_unix(now.as_secs())))
         .ok_or(Error::NoVerificationTime)
 }
 

@@ -123,6 +123,9 @@ impl<S: Family> Stream for Socket<S> {
     fn finish_writing(&mut self, _: Duration) -> io::Result<()> {
         self.0.end_writing()
     }
+    fn steps(&self) -> bool {
+        true
+    }
 }
 
 /// The listener policy follows each accepted transport into the registry.
@@ -316,6 +319,9 @@ impl Stream for &Endpoint {
     }
     fn finish_writing(&mut self, _: Duration) -> io::Result<()> {
         self.shutdown(Shutdown::Write)
+    }
+    fn steps(&self) -> bool {
+        true
     }
 }
 

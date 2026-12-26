@@ -8,8 +8,8 @@ use super::SigningKey;
 use super::codec::SignatureScheme;
 use super::config::{CertificateVerification, ChainStatus, Common, NameCheck};
 use super::{
-    CertificateVerifier, ClientAuth, Clock, CrlStore, Error, Identity, IssuerPolicy, KeyLog,
-    RecordSizeLimit, RootCertStore,
+    CertificateVerifier, ClientAuth, CrlStore, Error, Identity, IssuerPolicy, KeyLog,
+    RecordSizeLimit, RootCertStore, WallClock,
 };
 use crate::signature_registry::{SignaturePolicy, Use, find_by_tls_scheme, operation};
 use crate::x509::Time;
@@ -21,7 +21,7 @@ use straumr_crypto::{ec::BoxedEcdsaPrivateKey, rsa::BoxedRsaPrivateKey};
 /// What the engines of both roles have.
 #[derive(Clone)]
 pub(crate) struct EngineCommon {
-    pub clock: Arc<dyn Clock>,
+    pub clock: Arc<dyn WallClock>,
     pub crls: CrlStore,
     pub signature_policy: SignaturePolicy,
     pub issuer_policy: IssuerPolicy,

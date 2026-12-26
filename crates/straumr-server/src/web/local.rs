@@ -50,6 +50,7 @@ impl PathLock {
         name.push(socket.file_name().ok_or(io::ErrorKind::InvalidInput)?);
         name.push(".straumr-lock");
         let name = socket.with_file_name(name);
+        // real-time: it waits for other processes.
         let start = Instant::now();
         loop {
             let file = std::fs::OpenOptions::new()
@@ -71,6 +72,7 @@ impl PathLock {
                     return Err(error);
                 }
             }
+            // real-time: as above.
             if start.elapsed() >= patience {
                 return Err(io::ErrorKind::WouldBlock.into());
             }

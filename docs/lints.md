@@ -75,13 +75,22 @@ What to do instead:
   says why a peer that has gone does no harm there, in a test for instance that it holds
   the other end itself.
 
-Clippy reads only the nearest `clippy.toml`. Those of `straumr-proxy` and `straumr-sftp`
-repeat the list beside bans of their own, and the `workspace` script compares them with
-the root's. `straumr-proxy` bans the system's clocks, and `straumr-sftp` every open of a
+Clippy reads only the nearest `clippy.toml`. That of `straumr-sftp`
+repeats the list beside bans of its own, and the `workspace` script compares it with
+the root's. It bans every open of a
 local file but the one in `local::open_regular`, since opening a named pipe can wait for
 ever. In `straumr-sftp` the process environment is read at SSH preparation.
 The working directory is read there for relative paths and separately when
 binding a local transfer path.
+
+## Clocks
+
+Code that is given a clock goes by it alone: one read of the system's beside it, and a test
+that moves the time by hand waits for ever. The text rule `real-clock-read` finds `Instant::now`,
+`SystemTime::now` and `elapsed()` outside tests. A read that has to be the system's, as beside a wait
+that the system does itself, says why in a comment `// real-time:` on the line above. The rule
+`clock-owner` keeps the clocks themselves in `straumr-time`: `SystemClock`, whose one timer thread
+serves the whole process, and `TokioClock`.
 
 ## unsafe
 

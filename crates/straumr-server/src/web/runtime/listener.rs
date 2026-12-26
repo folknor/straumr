@@ -119,7 +119,8 @@ impl Accepted {
 
 /// Poll in rotation. This task is the sole acceptor, so no socket can sit
 /// outside the admission queue in a listener task or channel. Empty slots
-/// keep the indices of retired listeners.
+/// keep the indices of retired listeners. `now` is the time of the system, which is what a
+/// listener that has run out of something waits for.
 pub(super) async fn next_accept<L: Listen>(
     listeners: &[Option<(L, AcceptBackoff)>],
     cursor: &mut usize,
@@ -130,7 +131,7 @@ pub(super) async fn next_accept<L: Listen>(
             let index = *cursor;
             *cursor = (index + 1) % listeners.len();
             if let Some((listener, retry)) = &listeners[index]
-                && retry.remaining(now).is_none()
+                && retry.until(now).is_none()
                 && let Poll::Ready(result) = listener.poll(cx)
             {
                 return Poll::Ready((index, result));

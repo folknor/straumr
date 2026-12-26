@@ -91,10 +91,12 @@ pub(crate) fn retry<T>(
     const PAUSE: Duration = Duration::from_millis(1);
     loop {
         let budget = left()?;
+        // real-time: it is about a thread that would spin, whatever the clock says.
         let start = Instant::now();
         match op(budget) {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                // real-time: as above.
                 if start.elapsed() < PAUSE {
                     thread::sleep(PAUSE.min(budget));
                 }

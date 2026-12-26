@@ -32,6 +32,7 @@ use std::{
     num::NonZeroUsize,
     time::{Duration, Instant},
 };
+use straumr_time::Timer;
 
 /// What a client that leaves before it has its answer takes along.
 ///
@@ -86,7 +87,7 @@ impl OnDisconnect {
         self != Self::Ignore
     }
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Config {
     /// By default with a TCP keepalive after 60 seconds, and a floor of 90 seconds
     /// for the TCP user timeout. `TransportConfig::default()` has neither.
@@ -244,7 +245,7 @@ pub(crate) trait Wire: Runs {
         &mut self,
         c: &mut ServerConn,
         app: &App,
-        cfg: Config,
+        cfg: &Config,
         mut req: Request,
         state: Arc<UploadState>,
     ) -> Result<Reply, Failed>
@@ -253,7 +254,7 @@ pub(crate) trait Wire: Runs {
     {
         let (upload, body) = Upload::new(cfg, req.head.view().expects_continue(), state);
         req.body = body;
-        Box::pin(upload.run(self, c, &cfg, Box::pin(app.call(req)))).await
+        Box::pin(upload.run(self, c, cfg, Box::pin(app.call(req)))).await
     }
     /// Whether the application's synchronous code may block as well, see
     /// [`inline`](Runs::inline). Ask for every request:
@@ -303,7 +304,7 @@ pub(crate) trait Wire: Runs {
 impl App {
     pub(super) fn check_blocking(&self) -> Result<(), InvalidSetting> {
         #[cfg(feature = "tokio")]
-        if self.needs_tokio_time {
+        if self.has_deadline {
             return Err(InvalidSetting::RequestTimeoutWithoutTokio);
         }
         Ok(())
@@ -329,6 +330,10 @@ impl App {
 /// [`blocking::serve_connection`](crate::blocking::serve_connection). Only a streamed
 /// reply without a length to an HTTP/1.0 client needs that end, and has failed then in
 /// [`Phase::Response`].
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "every driver of a connection takes its settings so"
+)]
 pub fn serve_connection<S: Stream>(
     stream: S,
     app: &App,
@@ -344,7 +349,7 @@ pub fn serve_connection<S: Stream>(
     };
     let mut wire = Socket::new(stream, &cfg, whose.clone());
     let threads = Threads::shared();
-    let served = block_on(drive(&mut wire, app, cfg, &mut info, whose, &threads));
+    let served = block_on(drive(&mut wire, app, &cfg, &mut info, whose, &threads));
     // Only a worker that is still busy may have something to report.
     drop(events);
     let upgrade = served.map_err(|failed| failed.ended(wire.io.current()))?;
@@ -362,8 +367,8 @@ impl<S: Stream> Socket<S> {
         Self {
             stream,
             io: Conn::new(
-                cfg.transport,
-                (cfg.transport.clocks.monotonic)(),
+                cfg.transport.clone(),
+                cfg.transport.clocks.now(),
                 None,
                 whose,
             ),
@@ -386,7 +391,7 @@ impl<S> Socket<S> {
     ) -> Result<usize, Failed> {
         let deadline = Deadline::after(self.io.now(), self.silence);
         let left = |io: &Conn| {
-            io.left(deadline).map_err(|error| {
+            io.until(deadline).map_err(|error| {
                 if crate::exchange::phase_timeout(&error) {
                     silent()
                 } else {
@@ -396,6 +401,7 @@ impl<S> Socket<S> {
         };
         let signal = blocking::Signal::here();
         let waker = Waker::from(Arc::clone(&signal));
+        let mut timer = Timer::new(Arc::clone(self.io.clock()), waker.clone());
         let mut cx = task::Context::from_waker(&waker);
         let reader = source.reader();
         let beat = self.heartbeat.filter(|_| reader.beats());
@@ -418,11 +424,24 @@ impl<S> Socket<S> {
             if tick.passed(now) {
                 reader.beat();
                 tick = next(&self.io);
-            } else if !more && !signal.take() {
-                let left = left(&self.io)?.min(tick.left(now));
-                thread::park_timeout(left.min(self.io.read_slice()));
+            } else if !more {
+                left(&self.io)?;
+                let end = self.io.end()?.min(deadline).min(tick);
+                // The mark comes last. A clock in between may have used up its unpark.
+                if let Some(left) = timer.wait(end).left(Some(self.glance_at()))
+                    && !signal.take()
+                {
+                    thread::park_timeout(left);
+                }
             }
         }
+    }
+}
+impl<S> Socket<S> {
+    /// When a thread that waits for something else looks at the peer, or for a stop.
+    fn glance_at(&self) -> Instant {
+        // real-time: nothing tells of either, and a clock may stand still.
+        Instant::now() + self.io.read_slice()
     }
 }
 /// What a look has found of a peer that is still there.
@@ -441,7 +460,7 @@ impl<S> Socket<S> {
     pub(super) fn look(
         &mut self,
         owes: Option<u64>,
-        left: impl Fn(&Conn) -> Result<Duration, Failed>,
+        left: impl Fn(&Conn) -> Result<(Duration, Deadline), Failed>,
         arrived: &mut impl Glance<S>,
     ) -> Result<Found, Failed> {
         // A read of the request body may have found that before.
@@ -478,13 +497,18 @@ impl<S> Socket<S> {
     }
 }
 /// Reads a stream with no wait worth mentioning, past what is [`Ahead`]. It gets
-/// the time that is left, and how many reads of the socket.
+/// the time that is left and when that ends, and how many reads of the socket.
 pub(super) trait Glance<S>:
-    FnMut(&mut Socket<S>, &mut [u8], Duration, &mut usize) -> io::Result<Option<usize>>
+    FnMut(&mut Socket<S>, &mut [u8], (Duration, Deadline), &mut usize) -> io::Result<Option<usize>>
 {
 }
 impl<S, F> Glance<S> for F where
-    F: FnMut(&mut Socket<S>, &mut [u8], Duration, &mut usize) -> io::Result<Option<usize>>
+    F: FnMut(
+        &mut Socket<S>,
+        &mut [u8],
+        (Duration, Deadline),
+        &mut usize,
+    ) -> io::Result<Option<usize>>
 {
 }
 /// The peer has ended its input.
@@ -495,12 +519,13 @@ pub(super) fn gone() -> Failed {
 fn glance<S: Stream>(
     socket: &mut Socket<S>,
     buf: &mut [u8],
-    left: Duration,
+    (left, end): (Duration, Deadline),
     _: &mut usize,
 ) -> io::Result<Option<usize>> {
     // Not every stream looks at its input if it may not wait at all.
     const GLANCE: Duration = Duration::from_millis(1);
     let write = left.min(socket.io.write_timeout());
+    socket.stream.end_at(socket.io.clock(), end);
     match socket.stream.read_within(buf, left.min(GLANCE), write) {
         Ok(n) => Ok(Some(n)),
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
@@ -520,23 +545,25 @@ impl<S: Stream> Wire for Socket<S> {
     ) -> Result<T, Failed> {
         let signal = blocking::Signal::here();
         let waker = Waker::from(Arc::clone(&signal));
+        let mut timer = Timer::new(Arc::clone(self.io.clock()), waker.clone());
         let mut cx = task::Context::from_waker(&waker);
         let mut work = std::pin::pin!(work);
         let ends = self.on_disconnect == OnDisconnect::EndRequest;
-        let left = |io: &Conn| io.remaining().map_err(Failed::from);
+        let left = |io: &Conn| io.rest().map_err(Failed::from);
         loop {
             left(&self.io)?;
             if let Poll::Ready(done) = work.as_mut().poll(&mut cx) {
                 return Ok(done);
             }
             let more = ends && self.look(owes(&cx), left, &mut glance)? == Found::More;
-            if !more && !signal.take() {
-                let most = if ends {
-                    self.io.read_slice()
-                } else {
-                    crate::time::MAX_WAIT
-                };
-                thread::park_timeout(left(&self.io)?.min(most));
+            if !more {
+                let look = ends.then(|| self.glance_at());
+                // As in `pull`.
+                if let Some(left) = timer.wait(self.io.end()?).left(look)
+                    && !signal.take()
+                {
+                    thread::park_timeout(left);
+                }
             }
         }
     }
@@ -653,7 +680,7 @@ impl App {
         let threads = Threads::shared();
         let mut info = ContextInfo::default();
         let whose = Whose::default();
-        let served = drive(&mut wire, self, config, &mut info, whose, &threads).await;
+        let served = drive(&mut wire, self, &config, &mut info, whose, &threads).await;
         served.map_err(|failed| failed.ended(wire.2))?;
         Ok(wire.1)
     }
@@ -667,7 +694,7 @@ impl Config {
         (every != Duration::MAX).then(|| every.min(self.silence / 2))
     }
     pub(super) fn budget(&self, duration: Duration) -> Deadline {
-        Deadline::after((self.transport.clocks.monotonic)(), duration)
+        Deadline::after(self.transport.clocks.now(), duration)
     }
 }
 /// Give the engine what the driver has read ahead, as far as there is room and
@@ -735,7 +762,7 @@ struct Upload {
     left: Option<u64>,
 }
 impl Config {
-    pub(super) fn pump(self, state: &UploadState, expect: bool) -> UploadPump {
+    pub(super) fn pump(&self, state: &UploadState, expect: bool) -> UploadPump {
         UploadPump::new(
             state.total(),
             self.upload_timeout,
@@ -745,7 +772,7 @@ impl Config {
     }
 }
 impl Upload {
-    fn new(cfg: Config, expect: bool, state: Arc<UploadState>) -> (Self, Body) {
+    fn new(cfg: &Config, expect: bool, state: Arc<UploadState>) -> (Self, Body) {
         let (tx, demand) = async_channel::bounded(1);
         let (send, rx) = async_channel::bounded(1);
         let body = Body::new(
@@ -869,7 +896,7 @@ impl Upload {
                     }
                     return self.attend(w, c, true, task.as_mut()).await;
                 }
-                let start = (cfg.transport.clocks.monotonic)();
+                let start = cfg.transport.clocks.now();
                 match self.pump.poll(c, start) {
                     Err(error) => {
                         terminal = Some(Err(error));
@@ -939,7 +966,7 @@ impl Upload {
                             }
                             Waited::Closed => return self.attend(w, c, false, task.as_mut()).await,
                             Waited::Received(Ok(())) => {
-                                let now = (cfg.transport.clocks.monotonic)();
+                                let now = cfg.transport.clocks.now();
                                 self.pump.waited(now.saturating_duration_since(start));
                             }
                             Waited::Received(Err(e)) => {
@@ -971,7 +998,7 @@ struct Sink<'a, W> {
     w: &'a mut W,
     c: &'a mut ServerConn,
     token: BodyToken,
-    cfg: Config,
+    cfg: &'a Config,
     /// Behind what the producer has written, sent or not.
     owed: Owed,
     buf: Vec<u8>,
@@ -1204,7 +1231,7 @@ async fn commit(
     if w.stopping() || lost(w) {
         prepared.close();
     }
-    Ok((prepared.commit(Some(&date), out), admitted))
+    Ok((prepared.commit(date.as_ref(), out), admitted))
 }
 
 /// Report what went wrong before the reply was there.
@@ -1321,7 +1348,7 @@ async fn answer(
         ReplyBody::Upgrade(upgrade) => tunnel && !unread && w.takes(upgrade),
         _ => !tunnel,
     };
-    let clocks = cfg.transport.clocks;
+    let clocks = &cfg.transport.clocks;
     let out = &mut bufs.wire;
     let sent = if taken {
         commit(w, c, site, reply, out).await
@@ -1336,7 +1363,7 @@ async fn answer(
             let date = clocks.date();
             let last = w.stopping() || lost(w);
             let response = if last { response.close() } else { response };
-            let (plan, response) = instead(c, response, &date, out)?;
+            let (plan, response) = instead(c, response, date.as_ref(), out)?;
             *reply = Reply::from(response);
             (plan, None)
         }
@@ -1377,7 +1404,7 @@ async fn answer(
                     w: &mut *w,
                     c: &mut *c,
                     token,
-                    cfg: *cfg,
+                    cfg,
                     owed: Owed::of(&reply.response),
                     buf: Vec::new(),
                     out: Vec::new(),
@@ -1434,14 +1461,14 @@ fn engine(error: crate::UsageError) -> Failed {
 pub(crate) async fn drive(
     w: &mut impl Wire,
     app: &App,
-    cfg: Config,
+    cfg: &Config,
     info: &mut ContextInfo,
     whose: Whose,
     threads: &Threads,
 ) -> Result<Option<(Vec<u8>, Upgrade)>, Failed> {
-    info.clocks = cfg.transport.clocks;
-    let now = cfg.transport.clocks.monotonic;
-    let since = now();
+    info.clocks = cfg.transport.clocks.clone();
+    let clock = cfg.transport.clocks.clock();
+    let since = clock.now();
     let http2 = cfg.http2.filter(|_| w.multiplexes());
     #[cfg(feature = "tls")]
     let (encrypted, chosen) = {
@@ -1463,7 +1490,7 @@ pub(crate) async fn drive(
         };
         let start = h2::Start {
             app,
-            cfg,
+            cfg: cfg.clone(),
             http2,
             info,
             whose,
@@ -1476,11 +1503,11 @@ pub(crate) async fn drive(
     // A client that agreed on something else has to keep to it. The engine only
     // looks for a preface where the connection begins.
     let prior = http2.filter(|http2| http2.prior_knowledge && !encrypted);
-    let (mut exchange, mut c) = Exchange::new(cfg.exchange, now);
+    let (mut exchange, mut c) = Exchange::new(cfg.exchange, clock);
     let mut bufs = Out::default();
     let site = Site {
         app,
-        cfg: &cfg,
+        cfg,
         whose: &whose,
     };
     // The connection has waited for this head since it got its place, which is
@@ -1571,7 +1598,7 @@ pub(crate) async fn drive(
                     }
                     let start = h2::Start {
                         app,
-                        cfg,
+                        cfg: cfg.clone(),
                         http2,
                         info,
                         whose,
@@ -1628,7 +1655,7 @@ pub(crate) async fn drive(
         let state = Arc::new(UploadState::wire(
             framing,
             cfg.budget(cfg.upload_total.unwrap_or(Duration::MAX)),
-            now,
+            clock,
         ));
         let whose = Whose {
             exchange: Some(Arc::clone(&state)),
@@ -1699,14 +1726,18 @@ pub(crate) async fn drive(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock::hand;
     use crate::{BodyLimit, FinalStatus, ListenerEvent, Method, Response};
 
     #[test]
     fn parser_failure_reaches_the_body_and_stays_internal() {
         for phase in [Phase::Continue, Phase::Body] {
-            let state =
-                UploadState::wire(crate::BodyFraming::Length(1), Deadline::NEVER, Instant::now);
-            let (mut upload, mut body) = Upload::new(Config::default(), true, Arc::new(state));
+            let state = UploadState::wire(
+                crate::BodyFraming::Length(1),
+                Deadline::NEVER,
+                &crate::clock::system(),
+            );
+            let (mut upload, mut body) = Upload::new(&Config::default(), true, Arc::new(state));
             let mut wire = Memory(&[], Vec::new(), Phase::Setup);
             let mut conn = ServerConn::new();
             let failed = if phase == Phase::Continue {
@@ -1753,7 +1784,7 @@ mod tests {
         block_on(drive(
             &mut wire,
             &app,
-            Config::default(),
+            &Config::default(),
             &mut info,
             Whose {
                 events: sink.weak(),
@@ -1809,7 +1840,7 @@ mod tests {
             let mut info = ContextInfo::default();
             let threads = Threads::shared();
             let whose = Whose::default();
-            let served = Box::pin(drive(&mut wire, &app, cfg, &mut info, whose, &threads));
+            let served = Box::pin(drive(&mut wire, &app, &cfg, &mut info, whose, &threads));
             assert!(block_on(futures_lite::future::poll_once(served)).is_none());
             assert_eq!(wire.2, phase);
         }
@@ -1817,9 +1848,6 @@ mod tests {
 
     #[test]
     fn web_driver_a_late_success_is_still_silence() {
-        thread_local! {
-            static NOW: std::cell::Cell<Instant> = std::cell::Cell::new(Instant::now());
-        }
         struct Late;
         impl futures_lite::AsyncRead for Late {
             fn poll_read(
@@ -1827,7 +1855,7 @@ mod tests {
                 _: &mut task::Context<'_>,
                 _: &mut [u8],
             ) -> Poll<io::Result<usize>> {
-                NOW.set(NOW.get() + Duration::from_secs(1));
+                hand::pass(Duration::from_secs(1));
                 Poll::Ready(Ok(0))
             }
         }
@@ -1835,11 +1863,11 @@ mod tests {
             silence: Duration::from_secs(1),
             ..Config::default()
         };
-        let mut transport = cfg.transport;
-        transport.clocks.monotonic = || NOW.get();
+        let mut transport = cfg.transport.clone();
+        transport.clocks = hand::clocks();
         let mut socket = Socket {
             stream: (),
-            io: Conn::new(transport, NOW.get(), None, Whose::default()),
+            io: Conn::new(transport, hand::now(), None, Whose::default()),
             silence: cfg.silence,
             heartbeat: None,
             on_disconnect: OnDisconnect::Ignore,
@@ -1859,9 +1887,6 @@ mod tests {
     /// gives the heartbeat.
     #[test]
     fn web_driver_a_late_heartbeat_is_still_silence() {
-        thread_local! {
-            static NOW: std::cell::Cell<Instant> = std::cell::Cell::new(Instant::now());
-        }
         const SECOND: Duration = Duration::from_secs(1);
         /// Has nothing, and takes so long to say so.
         struct Slow(std::vec::IntoIter<u32>);
@@ -1871,16 +1896,16 @@ mod tests {
                 _: &mut task::Context<'_>,
                 _: &mut [u8],
             ) -> Poll<io::Result<usize>> {
-                NOW.set(NOW.get() + SECOND * self.0.next().unwrap());
+                hand::pass(SECOND * self.0.next().unwrap());
                 Poll::Pending
             }
         }
         for (takes, beats) in [(vec![1, 0], true), (vec![1, 4], false), (vec![5], false)] {
             let mut transport = Config::default().transport;
-            transport.clocks.monotonic = || NOW.get();
+            transport.clocks = hand::clocks();
             let mut socket = Socket {
                 stream: (),
-                io: Conn::new(transport, NOW.get(), None, Whose::default()),
+                io: Conn::new(transport, hand::now(), None, Whose::default()),
                 silence: SECOND * 5,
                 heartbeat: Some(SECOND),
                 on_disconnect: OnDisconnect::Ignore,

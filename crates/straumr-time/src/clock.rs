@@ -28,6 +28,35 @@ pub trait Clock: Send + Sync {
     /// For a whole deadline use [`Cutoff::wait`], [`Cutoff::race`] or an
     /// [`Alarm`]. They split distant waits into steps the timer can handle.
     fn sleep_until(&self, at: Instant) -> Sleep;
+
+    /// Whether [`now`](Self::now) is always [`Instant::now`], so that a wait with a timeout
+    /// of the system's ends on time by itself. A thread that waits then needs no sleep, see
+    /// [`Timer`](crate::Timer). To say no is right for every clock, and only costs that.
+    fn keeps_system_time(&self) -> bool {
+        false
+    }
+}
+
+/// The time by the calendar, for certificates, dates in messages and the like. It can
+/// be set, so nothing is measured by it.
+///
+/// ```
+/// use std::time::Duration;
+/// use straumr_time::WallClock;
+///
+/// struct Fixed;
+/// impl WallClock for Fixed {
+///     fn unix(&self) -> Option<Duration> {
+///         Some(Duration::from_secs(784_111_777))
+///     }
+/// }
+/// assert_eq!(Fixed.unix().unwrap().as_secs(), 784_111_777);
+/// ```
+pub trait WallClock: Send + Sync {
+    /// The time since 1970 began, in UTC. `None` if there is no time to be had, or one
+    /// before that. What this means is for whoever asks: a certificate is refused, and a
+    /// server adds no date to its responses.
+    fn unix(&self) -> Option<Duration>;
 }
 
 /// A deadline and the clock it is judged by. It is made from a timeout and not
@@ -274,7 +303,11 @@ impl fmt::Debug for Alarm {
 /// clock that can wake it while the calling thread is blocked.
 #[cfg(feature = "tokio")]
 #[derive(Clone, Debug)]
-pub struct TokioClock(tokio::runtime::Handle);
+pub struct TokioClock {
+    runtime: tokio::runtime::Handle,
+    /// Only the time of a current-thread runtime can be paused.
+    pausable: bool,
+}
 
 #[cfg(feature = "tokio")]
 impl TokioClock {
@@ -284,14 +317,17 @@ impl TokioClock {
     #[must_use]
     #[track_caller]
     pub fn current() -> Self {
-        Self(tokio::runtime::Handle::current())
+        tokio::runtime::Handle::current().into()
     }
 }
 
 #[cfg(feature = "tokio")]
 impl From<tokio::runtime::Handle> for TokioClock {
     fn from(runtime: tokio::runtime::Handle) -> Self {
-        Self(runtime)
+        Self {
+            pausable: runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread,
+            runtime,
+        }
     }
 }
 
@@ -300,12 +336,21 @@ impl From<tokio::runtime::Handle> for TokioClock {
 #[cfg(feature = "tokio")]
 impl Clock for TokioClock {
     fn now(&self) -> Instant {
-        let _entered = self.0.enter();
+        if !self.pausable {
+            // real-time: this is the clock. It saves entering the runtime at every reading.
+            return Instant::now();
+        }
+        let _entered = self.runtime.enter();
+        // real-time: Tokio's, which can be paused. This is the clock.
         tokio::time::Instant::now().into_std()
     }
 
+    fn keeps_system_time(&self) -> bool {
+        !self.pausable
+    }
+
     fn sleep_until(&self, at: Instant) -> Sleep {
-        let _entered = self.0.enter();
+        let _entered = self.runtime.enter();
         Box::pin(tokio::time::sleep_until(at.into()))
     }
 }
@@ -566,6 +611,32 @@ mod tests {
             // Paused time goes on to the next timer when all are idle.
             wait.await;
             assert_eq!(tokio::time::Instant::now().into_std(), begun + HOUR);
+        });
+    }
+
+    /// It says so of itself only where Tokio lets nobody pause it, and keeps its own time also
+    /// in a runtime that is paused.
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn a_runtime_with_many_threads_keeps_the_time_of_the_system() {
+        let many = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_time()
+            .build()
+            .unwrap();
+        let many = TokioClock::from(many.handle().clone());
+        assert!(many.keeps_system_time());
+        let one = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        one.block_on(async {
+            assert!(!TokioClock::current().keeps_system_time());
+            tokio::time::advance(HOUR).await;
+            let before = Instant::now();
+            let now = many.now();
+            assert!(before <= now && now <= Instant::now());
         });
     }
 

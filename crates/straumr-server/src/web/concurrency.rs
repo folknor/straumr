@@ -89,6 +89,7 @@ impl Line {
     /// clock, so this comes first in everything, with the time as it is now that
     /// the line is locked.
     fn expire(&mut self, wakes: &mut Vec<Waker>) -> Instant {
+        // real-time: one limit can be that of several servers, each with a clock of its own.
         let now = Instant::now();
         while let Some(first) = self.waiting.first_entry()
             && first.get().end.passed(now)

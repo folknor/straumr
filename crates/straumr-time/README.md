@@ -34,9 +34,15 @@ A deadline means something only on the clock that created it. `Cutoff` pairs a
 `Alarm` drives waits for a `Cutoff`. A bare `Deadline` is for state machines
 that are fed timestamps from a single known clock.
 
-`Clock` is implemented by drivers and by applications that want custom or
-virtual time. `Cutoff::cap` returns the earlier cutoff and a `Limit` telling
+`SystemClock` is the time of the operating system. One thread of the process keeps the
+time for all its sleeps, and starts with the first. `Clock` is also implemented by drivers
+and by applications that want custom or virtual time. A thread that waits on something of
+its own bounds that with a `Timer`, which arms a sleep only on another clock than the
+system's. `Cutoff::cap` returns the earlier cutoff and a `Limit` telling
 which deadline won. A tie goes to `Limit::Added`.
+
+`WallClock` tells the time by the calendar, for certificates and dates. `SystemClock` is
+one too.
 
 ## Stream timeouts
 
@@ -61,8 +67,8 @@ kept for the next call. A transport takes part by asking `Waits::until` before i
 
 ## Features
 
-With no features enabled, `straumr-time` depends on `straumr-base` alone, which has no
-dependencies.
+With no features enabled, `straumr-time` depends on `straumr-base` and
+`straumr-diagnostics` alone, which have no dependencies.
 
 - `tokio` -- adds `TokioClock`, a `Clock` backed by a Tokio runtime.
 - `socket` -- adds `TimedSocket`, a `TcpStream` (or `UnixStream` on Unix) for

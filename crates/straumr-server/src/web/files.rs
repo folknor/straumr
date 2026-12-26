@@ -35,7 +35,7 @@ struct Meta<'a> {
     mime: &'a str,
 }
 impl Meta<'_> {
-    fn plan(&self, h: &RequestHead<'_>, now: SystemTime) -> (Response, Option<ByteRange>) {
+    fn plan(&self, h: &RequestHead<'_>, now: Option<SystemTime>) -> (Response, Option<ByteRange>) {
         use straumr_http_core::HttpDate;
         let m = self
             .modified
@@ -117,7 +117,7 @@ pub fn embedded(h: &RequestHead<'_>, mime: &str, variants: &[Asset]) -> Reply {
         mime,
     };
     // An asset has no modification time, so no date is compared with one.
-    let (r, span) = meta.plan(h, UNIX_EPOCH);
+    let (r, span) = meta.plan(h, Some(UNIX_EPOCH));
     match span {
         None => r.into(),
         Some(ByteRange { start: s, count: n }) => {
@@ -390,14 +390,14 @@ mod disk {
         /// the device names of Windows, and those of the form it gives its
         /// short ones, such as `REPORT~1.PDF`.
         ///
-        /// `now` is the wall time of the driver, `(req.info.clocks.wall)()`, as for
+        /// `now` is the wall time of the driver, `req.info.clocks.time()`, as for
         /// [`conditional::plan`].
         pub fn serve(
             &self,
             h: &RequestHead<'_>,
             raw: crate::web::RawPath<'_>,
             mime: &str,
-            now: SystemTime,
+            now: Option<SystemTime>,
         ) -> Reply {
             let mut representation = ContentCoding::Identity;
             match self.find(h, raw, mime, now, &mut representation) {
@@ -413,7 +413,7 @@ mod disk {
             h: &RequestHead<'_>,
             raw: crate::web::RawPath<'_>,
             mime: &str,
-            now: SystemTime,
+            now: Option<SystemTime>,
             representation: &mut ContentCoding,
         ) -> io::Result<Reply> {
             let mut parent = self.root.try_clone()?;

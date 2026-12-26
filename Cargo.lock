@@ -1687,6 +1687,7 @@ dependencies = [
  "rustix",
  "socket2",
  "straumr-base",
+ "straumr-diagnostics",
  "tokio",
 ]
 

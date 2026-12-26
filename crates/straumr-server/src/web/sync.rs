@@ -240,6 +240,7 @@ impl Threads {
     /// List a thread that is idle from now on.
     fn rest(&self, worker: Worker, notify: bool) -> Deadline {
         let mut spare = self.spare();
+        // real-time: servers with clocks of their own can share the threads.
         let until = Deadline::after(Instant::now(), self.0.idle_timeout);
         // Send before listing it so the timer cannot arrive after its next job.
         if !self.0.idle_timeout.is_zero()
@@ -256,6 +257,7 @@ impl Threads {
             let mut spare = self.spare();
             // A worker can still be waiting for this lock when its time is up.
             // The newest entry has the latest deadline.
+            // real-time: see `rest`.
             if spare.last().is_some_and(|s| s.until.passed(Instant::now())) {
                 spare.clear();
             }
@@ -310,6 +312,7 @@ impl Threads {
         // A reservation lasts until its owner sends a job or gives it back.
         let mut until = Deadline::NEVER;
         loop {
+            // real-time: see `rest`.
             let next = match until.step(Instant::now()) {
                 None => jobs.recv().map_err(Into::into),
                 Some(step) => jobs.recv_timeout(step),
@@ -335,6 +338,7 @@ impl Threads {
                         continue;
                     };
                     until = spare[at].until;
+                    // real-time: see `rest`.
                     if until.passed(Instant::now()) {
                         spare.remove(at);
                         return;
@@ -1004,84 +1008,42 @@ impl ContextInfo {
     /// [`stopping`](Self::stopping). For synchronous code only. Async code
     /// awaits `shutdown`.
     pub fn wait_stop(&self, timeout: Duration) -> bool {
+        let clock = self.clocks.clock();
+        let end = Deadline::after(clock.now(), timeout);
+        // The thread sleeps on the signal of the blocking servers in any case, so that
+        // whatever comes first ends the wait: a stop of either kind, or the clock.
+        let none;
+        let stop = match &self.stop {
+            Some(stop) => stop.handle(),
+            None => {
+                none = crate::blocking::ShutdownHandle::idle();
+                &none
+            }
+        };
+        let mut sleeper = crate::blocking::listener::Sleeper::new(stop, clock);
         #[cfg(feature = "tokio")]
-        if let Some(mut shutdown) = self.shutdown.clone() {
-            use std::{
-                sync::atomic::AtomicBool,
-                task::{Wake, Waker},
-            };
-
-            /// The thread sleeps on the blocking signal if there is one, so
-            /// that a change of either ends the wait.
-            struct Waiting {
-                thread: std::thread::Thread,
-                stop: Option<super::StopToken>,
-                woken: AtomicBool,
-            }
-            impl Wake for Waiting {
-                fn wake(self: Arc<Self>) {
-                    self.wake_by_ref();
-                }
-                fn wake_by_ref(self: &Arc<Self>) {
-                    self.woken.store(true, Ordering::Release);
-                    match &self.stop {
-                        Some(stop) => stop.nudge(),
-                        None => self.thread.unpark(),
-                    }
-                }
-            }
-
-            let clock = self.clocks.monotonic;
-            let end = Deadline::after(clock(), timeout);
-            let waiting = Arc::new(Waiting {
-                thread: std::thread::current(),
-                stop: self.stop.clone(),
-                woken: AtomicBool::new(false),
-            });
-            let waker = Waker::from(Arc::clone(&waiting));
-            let mut cx = Context::from_waker(&waker);
-            let mut stopped = std::pin::pin!(shutdown.wait_for(|flag| *flag));
-            loop {
-                let left = end.step(clock()).unwrap_or(crate::time::MAX_WAIT);
-                if left.is_zero() || self.stopping() {
-                    return self.stopping();
-                }
-                waiting.woken.store(false, Ordering::Release);
+        let (mut shutdown, waker) = (self.shutdown.clone(), sleeper.waker());
+        #[cfg(feature = "tokio")]
+        let mut stopped = shutdown
+            .as_mut()
+            .map(|shutdown| Box::pin(shutdown.wait_for(|flag| *flag)));
+        loop {
+            sleeper.begin();
+            #[cfg(feature = "tokio")]
+            if let Some(change) = &mut stopped {
                 // What it gives has the channel locked, so it goes at once.
-                let change = stopped.as_mut().poll(&mut cx);
+                let change = change.as_mut().poll(&mut Context::from_waker(&waker));
                 match change.map(|seen| seen.is_ok()) {
                     Poll::Ready(true) => return true,
                     // A closed sender leaves the blocking signal in charge.
-                    Poll::Ready(false) => break,
+                    Poll::Ready(false) => stopped = None,
                     Poll::Pending => {}
                 }
-                match &self.stop {
-                    Some(stop) => stop.wait_or(left, &waiting.woken),
-                    None => std::thread::park_timeout(left),
-                }
             }
-            return self.wait_blocking(end);
-        }
-        if let Some(stop) = &self.stop {
-            return stop.wait(timeout);
-        }
-        let clock = self.clocks.monotonic;
-        self.wait_blocking(Deadline::after(clock(), timeout))
-    }
-
-    fn wait_blocking(&self, end: Deadline) -> bool {
-        let clock = self.clocks.monotonic;
-        if let Some(stop) = &self.stop {
-            return stop.wait(end.left(clock()));
-        }
-        loop {
-            let left = end.step(clock()).unwrap_or(crate::time::MAX_WAIT);
-            if left.is_zero() {
-                break;
+            if self.stopping() || !sleeper.until_stop(end) {
+                return self.stopping();
             }
-            std::thread::sleep(left);
         }
-        false
     }
 }
 
@@ -1120,6 +1082,20 @@ fn web_driver_wait_stop_observes_both_signals() {
     tx.send_replace(false);
     stop.shutdown();
     assert!(info.stopping() && info.wait_stop(Duration::ZERO));
+}
+
+/// Also without a server, on whose clock nobody waits otherwise.
+#[cfg(test)]
+#[test]
+fn a_wait_for_the_stop_ends_by_the_clock_of_the_request() {
+    const HOUR: Duration = Duration::from_secs(3600);
+    straumr_test_support::watched(straumr_test_support::patience(), || {
+        let clock = straumr_test_support::HandClock::new();
+        let mut info = ContextInfo::default();
+        info.clocks.monotonic = Some(clock.handle());
+        clock.run_out(HOUR, || true);
+        assert!(!info.wait_stop(HOUR));
+    });
 }
 
 /// With both signals the thread sleeps until one of them changes.

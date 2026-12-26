@@ -30,11 +30,11 @@ use crate::{HttpDate, InvalidState, Method, Response, Status, UsageError};
 ///
 /// let date = HttpDate::from_unix_seconds(784_111_777);
 /// let page = Response::text(FinalStatus::OK, "hello");
-/// assert!(ResponseHead::new(&Method::GET, &page, &date)?.has_body());
-/// assert!(!ResponseHead::new(&Method::HEAD, &page, &date)?.has_body());
+/// assert!(ResponseHead::new(&Method::GET, &page, Some(&date))?.has_body());
+/// assert!(!ResponseHead::new(&Method::HEAD, &page, Some(&date))?.has_body());
 ///
 /// let bad = Response::new(FinalStatus::NO_CONTENT).chunked();
-/// let refused = ResponseHead::new(&Method::GET, &bad, &date).unwrap_err();
+/// let refused = ResponseHead::new(&Method::GET, &bad, Some(&date)).unwrap_err();
 /// assert_eq!(refused, UsageError::BodyNotAllowed);
 /// # Ok::<(), UsageError>(())
 /// ```
@@ -48,7 +48,8 @@ pub struct ResponseHead {
 
 impl ResponseHead {
     /// The head that answers a request with this `method`. The `date` is added
-    /// unless the response has its own.
+    /// unless the response has its own. Without one there is none, as is right for a server
+    /// that does not know the time (RFC 9110, section 6.6.1).
     ///
     /// # Errors
     ///
@@ -56,7 +57,11 @@ impl ResponseHead {
     /// [`UsageError::InvalidState`] for a `101`, which HTTP/2 does not have, and
     /// for a `2xx` to `CONNECT`. The tunnel that one opens is no response to
     /// send a body with: see [`ServerConn::send_headers`].
-    pub fn new(method: &Method, response: &Response, date: &HttpDate) -> Result<Self, UsageError> {
+    pub fn new(
+        method: &Method,
+        response: &Response,
+        date: Option<&HttpDate>,
+    ) -> Result<Self, UsageError> {
         Self::make(Some(method), response, date)
     }
 
@@ -69,14 +74,17 @@ impl ResponseHead {
     /// # Errors
     ///
     /// See [`new`](Self::new).
-    pub fn without_content(response: &Response, date: &HttpDate) -> Result<Self, UsageError> {
+    pub fn without_content(
+        response: &Response,
+        date: Option<&HttpDate>,
+    ) -> Result<Self, UsageError> {
         Self::make(None, response, date)
     }
 
     fn make(
         method: Option<&Method>,
         response: &Response,
-        date: &HttpDate,
+        date: Option<&HttpDate>,
     ) -> Result<Self, UsageError> {
         if let Some(error) = response.error() {
             return Err(error);
@@ -97,7 +105,7 @@ impl ResponseHead {
             let digits = length.to_string();
             fields.push("content-length", digits.as_bytes(), usize::MAX)?;
         }
-        if !response.has_date {
+        if let Some(date) = date.filter(|_| !response.has_date) {
             fields.push("date", date.as_bytes(), usize::MAX)?;
         }
         for (name, value) in response.header_fields() {
@@ -194,7 +202,7 @@ mod tests {
                 for body in bodies {
                     let response = body(Response::new(FinalStatus::new(code).unwrap()));
                     let undeclared = Response::new(FinalStatus::new(code).unwrap());
-                    let head = ResponseHead::new(&method, &response, &date());
+                    let head = ResponseHead::new(&method, &response, Some(&date()));
                     let mut one = crate::ServerConn::new();
                     let request = format!("{method} / HTTP/1.1\r\nHost: a\r\n\r\n");
                     assert_eq!(one.feed(request.as_bytes()), request.len());
@@ -281,12 +289,12 @@ mod tests {
             Response::new(FinalStatus::OK).chunked(),
             Response::text(FinalStatus::OK, "page"),
         ] {
-            let head = ResponseHead::new(&method, &response, &date()).unwrap();
+            let head = ResponseHead::new(&method, &response, Some(&date())).unwrap();
             assert_eq!(head.send(&mut conn, stream), Err(SendError::Status));
             assert_eq!(conn.output(), before);
         }
         let refusal = Response::text(FinalStatus::new(403).unwrap(), "no");
-        let head = ResponseHead::new(&method, &refusal, &date()).unwrap();
+        let head = ResponseHead::new(&method, &refusal, Some(&date())).unwrap();
         assert_eq!(head.send(&mut conn, stream), Ok(ResponsePlan::Body));
     }
 
@@ -301,7 +309,7 @@ mod tests {
             Response::new(too_large).chunked(),
         ] {
             let response = response.header("X-A", "1");
-            let head = ResponseHead::without_content(&response, &date()).unwrap();
+            let head = ResponseHead::without_content(&response, Some(&date())).unwrap();
             assert!(!head.has_body() && !head.takes_body());
             let names: Vec<_> = fields(&head).into_iter().map(|(name, _)| name).collect();
             assert!(
@@ -312,15 +320,15 @@ mod tests {
             assert!(names.iter().any(|name| name == "x-a"));
         }
         let bad = Response::new(too_large).header("a b", "1");
-        assert!(ResponseHead::without_content(&bad, &date()).is_err());
+        assert!(ResponseHead::without_content(&bad, Some(&date())).is_err());
         let switch = Response::switching_protocols("websocket");
-        assert!(ResponseHead::without_content(&switch, &date()).is_err());
+        assert!(ResponseHead::without_content(&switch, Some(&date())).is_err());
     }
 
     #[test]
     fn test_what_http_2_does_not_have_is_left_out_or_refused() {
         let head = Response::upgrade_required("websocket").header("X-A", "1");
-        let head = ResponseHead::new(&Method::GET, &head.close(), &date()).unwrap();
+        let head = ResponseHead::new(&Method::GET, &head.close(), Some(&date())).unwrap();
         let names: Vec<_> = fields(&head).into_iter().map(|(name, _)| name).collect();
         assert_eq!(names, ["content-length", "date", "x-a"]);
         for (method, response) in [
@@ -328,20 +336,35 @@ mod tests {
             (Method::GET, Response::new(FinalStatus::SWITCHING_PROTOCOLS)),
             (Method::CONNECT, Response::new(FinalStatus::OK)),
         ] {
-            let refused = ResponseHead::new(&method, &response, &date()).unwrap_err();
+            let refused = ResponseHead::new(&method, &response, Some(&date())).unwrap_err();
             assert_eq!(
                 refused,
                 UsageError::InvalidState(InvalidState::Http2HandOff)
             );
         }
         let own = Response::new(FinalStatus::OK).header("Date", "x");
-        let own = ResponseHead::new(&Method::GET, &own, &date()).unwrap();
-        assert_eq!(
-            fields(&own),
-            [
-                ("content-length".into(), "0".into()),
-                ("date".into(), "x".into())
-            ]
-        );
+        for known in [Some(date()), None] {
+            let own = ResponseHead::new(&Method::GET, &own, known.as_ref()).unwrap();
+            assert_eq!(
+                fields(&own),
+                [
+                    ("content-length".into(), "0".into()),
+                    ("date".into(), "x".into())
+                ]
+            );
+        }
+    }
+
+    /// RFC 9110, section 6.6.1.
+    #[test]
+    fn a_response_without_a_time_has_no_date() {
+        let response = Response::new(FinalStatus::OK);
+        for head in [
+            ResponseHead::new(&Method::GET, &response, None),
+            ResponseHead::without_content(&response, None),
+        ] {
+            let fields = fields(&head.unwrap());
+            assert!(fields.iter().all(|(name, _)| name != "date"), "{fields:?}");
+        }
     }
 }

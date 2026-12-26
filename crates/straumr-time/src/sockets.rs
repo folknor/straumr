@@ -78,9 +78,11 @@ pub fn wait<S: Socket>(socket: &S, flags: PollFlags, limit: Duration) -> io::Res
         STEP
     };
     let mut fds = [PollFd::new(socket, flags)];
+    // real-time: the system does the waiting.
     let start = Instant::now();
     let ready = poll(&mut fds, Some(&timespec(limit.min(step))))? != 0;
     if ready && flags == PollFlags::OUT && no_room_yet(fds[0].revents()) {
+        // real-time: as above.
         std::thread::sleep(limit.saturating_sub(start.elapsed()).min(PACE));
         return Ok(false);
     }

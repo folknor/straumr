@@ -34,7 +34,6 @@ use crate::{
     events::Whose,
     exchange::Exchange,
     failure::Failed,
-    time::Deadline,
 };
 use std::{io, net::SocketAddr, ops::ControlFlow, sync::Arc, thread, time::Duration};
 use straumr_base::{Lock, panics::discard};
@@ -167,18 +166,7 @@ impl Reply {
         conn: &mut ServerConn,
     ) -> Result<ControlFlow<()>, Failed> {
         let deadline = driver.io.write_deadline();
-        let pause = |delay: Duration| -> Result<(), Failed> {
-            // Nothing wakes this, so it looks up for a forced stop.
-            const STEP: Duration = Duration::from_millis(50);
-            let until = Deadline::after(driver.io.now(), delay);
-            while !until.passed(driver.io.now()) {
-                let left = until.left(driver.io.now());
-                let budget = driver.io.left(deadline).map_err(Failed::wire)?;
-                thread::sleep(left.min(budget).min(STEP));
-                driver.io.left(deadline).map_err(Failed::wire)?;
-            }
-            Ok(())
-        };
+        let pause = |delay| driver.io.pause(delay, deadline).map_err(Failed::wire);
         pause(self.head_delay)?;
         let Some(response) = self.response else {
             return Ok(ControlFlow::Break(()));
@@ -191,7 +179,7 @@ impl Reply {
         let date = driver.io.date();
         let mut out = Vec::new();
         let (plan, response) =
-            crate::exchange::head_out(conn, candidate, &date, &mut out, |failed| {
+            crate::exchange::head_out(conn, candidate, date.as_ref(), &mut out, |failed| {
                 straumr_diagnostics::report!(straumr_diagnostics::Event::ServerStubFailed {
                     kind: failed.error.kind(),
                 });
@@ -291,6 +279,7 @@ struct CallLog {
 pub struct Stub {
     pub addr: SocketAddr,
     stop: ShutdownHandle,
+    drain: Duration,
     worker: Option<thread::JoinHandle<io::Result<()>>>,
     calls: Arc<CallLog>,
     counts: Arc<Lock<Counts>>,
@@ -301,7 +290,9 @@ impl Stub {
     }
 
     /// Use the blocking server's admission, clocks, deadlines and request policy.
-    /// Scripted delays count against the final write and connection budgets.
+    /// Scripted delays go by those clocks and count against the final write and connection
+    /// budgets. To drop the stub cuts them short, and gives what is under way its drain time
+    /// by the system's clock, whatever that of the server says.
     /// Disconnect, reset and cut-off faults bypass the normal lingering close.
     pub fn start_with_config(rules: Vec<Rule>, config: Config) -> io::Result<Self> {
         Self::start_with_retention(rules, config, DEFAULT_RETAINED_CALLS)
@@ -319,6 +310,7 @@ impl Stub {
         let addr = server.local_addr()?;
         let stop = server.shutdown_handle();
         let (listener, config) = server.into_listener();
+        let drain = config.admission.drain_timeout;
         let calls = Arc::new(CallLog {
             limit,
             calls: Lock::new(Vec::new()),
@@ -335,7 +327,8 @@ impl Stub {
         let worker = straumr_diagnostics::NamedThread::new("stub").spawn(move || {
             listener
                 .serve(move |slot, origin| {
-                    let driver = Driver::new(config, origin.start, Some(slot), Whose::default());
+                    let driver =
+                        Driver::new(config.clone(), origin.start, Some(slot), Whose::default());
                     let result = driver.drive(&mut slot.socket(), &|head, _| {
                         let head = head.to_owned();
                         let mut pending = Incomplete::start(&tracker);
@@ -358,6 +351,7 @@ impl Stub {
         Ok(Self {
             addr,
             stop,
+            drain,
             worker: Some(worker),
             calls,
             counts,
@@ -378,14 +372,18 @@ impl Stub {
 impl Drop for Stub {
     fn drop(&mut self) {
         self.stop.shutdown();
+        // A clock that nobody moves any more ends no drain.
+        if self.stop.wait_really(self.drain) != 0 {
+            self.stop.abort();
+        }
         let worker = self.worker.take().unwrap().join().map_err(discard);
         // Even a fixture that outlasted drain must finish before verification.
-        let active = self.stop.wait(Duration::from_secs(10));
+        let active = self.stop.wait_really(Duration::from_secs(10));
         if active != 0 {
             eprintln!(
                 "HTTP stub still waiting for {active} connections. Check for blocked fixture callbacks."
             );
-            self.stop.wait(Duration::MAX);
+            self.stop.wait_really(Duration::MAX);
         }
         if !thread::panicking() {
             match worker {

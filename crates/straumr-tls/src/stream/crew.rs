@@ -210,6 +210,7 @@ impl Checks {
                 abandoned: false,
             });
         };
+        // real-time: for how often a warning is repeated.
         let tell = refusals.add(Instant::now());
         // Whoever hears of it can be a logger that has a handshake of its own.
         drop(load);
@@ -342,7 +343,7 @@ async fn in_slices(mut wait: impl FnMut() -> io::Result<bool> + Send + 'static) 
 
 #[cfg(test)]
 mod tests {
-    use super::super::reactorless::{pause, tests::*};
+    use super::super::reactorless::tests::*;
     use super::*;
     use crate::observed::observed;
     use alloc::sync::Weak;
@@ -355,6 +356,7 @@ mod tests {
     use std::task::Wake;
     use std::thread;
     use straumr_test_support::{eventually, patience, watched};
+    use straumr_time::{Clock, SystemClock};
 
     type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
 
@@ -662,7 +664,8 @@ mod tests {
                     };
                     let second = run(checks, second).await;
                     let after = here();
-                    pause(Duration::from_millis(1)).await.unwrap();
+                    let soon = SystemClock.now() + Duration::from_millis(1);
+                    SystemClock.sleep_until(soon).await;
                     done.send([first, inside, second, after]).unwrap();
                 };
                 Inline(std::sync::Mutex::new(Some(Box::pin(task))))

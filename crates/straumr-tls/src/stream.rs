@@ -608,12 +608,14 @@ impl<S: Read + Write> TlsStream<S> {
         // Input ends a wait early, and is no reason to ask the signer again.
         let until = match readiness {
             Some(_) => None,
+            // real-time: the signer is a device, and this is how often to ask it.
             None => Some(Instant::now() + backoff.pause()),
         };
         loop {
             let signer = match (readiness, until) {
                 (Some(readiness), _) => SignerWait::Descriptor(readiness),
                 (None, until) => SignerWait::Pause(until.map_or(Duration::ZERO, |until| {
+                    // real-time: as above.
                     until.saturating_duration_since(Instant::now())
                 })),
             };
@@ -636,6 +638,7 @@ impl<S: Read + Write> TlsStream<S> {
             if let Some(signer) = awaited.signer {
                 return Ok(signer);
             }
+            // real-time: as above.
             if until.is_some_and(|until| until <= Instant::now()) {
                 return Ok(Ok(()));
             }

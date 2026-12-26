@@ -1,7 +1,6 @@
 //! Hostile and reference PAC cases, ported from rama-pac's
 //! `tests/suites/{hostile,env}.rs` and `tests/fixtures/representative.pac`
 //! under MIT. See NOTICE.
-#![allow(clippy::disallowed_methods, reason = "tests measure elapsed real time")]
 #![cfg(feature = "pac")]
 use std::time::{Duration, Instant};
 use straumr_proxy::{PacScript, Route, Target, parse_pac_result};

@@ -32,18 +32,19 @@ impl Admission {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct AcceptBackoff {
     /// Kept once it is over, until the next successful accept.
-    retry: Option<Deadline>,
+    /// By the time of the system: it is what has run out of something.
+    retry: Option<Instant>,
 }
 
 impl AcceptBackoff {
-    pub(crate) fn remaining(self, now: Instant) -> Option<Duration> {
-        Some(self.retry?.left(now)).filter(|left| !left.is_zero())
+    pub(crate) fn until(self, now: Instant) -> Option<Instant> {
+        self.retry.filter(|until| *until > now)
     }
 
     /// Return whether this is the first failure since a successful accept.
     /// The delay is a pause and no timeout, so there is always another try.
     pub(crate) fn fail(&mut self, now: Instant, delay: Duration) -> bool {
-        let until = Deadline::after(now, straumr_time::wait_step(delay));
+        let until = now + straumr_time::wait_step(delay);
         self.retry.replace(until).is_none()
     }
 }
@@ -90,11 +91,11 @@ impl<T> AdmissionQueue<T> {
         self.waiting.is_empty()
     }
 
-    /// Time until the oldest waiter expires, zero if it has, for a wait of a
-    /// day at most. None if nobody waits or there is no limit.
-    pub(crate) fn next_deadline(&self, now: Instant) -> Option<Duration> {
-        let end = self.waiting.front()?.0;
-        end.step(now)
+    /// When the oldest waiter expires. Never if nobody waits or there is no limit.
+    pub(crate) fn next_deadline(&self) -> Deadline {
+        self.waiting
+            .front()
+            .map_or(Deadline::NEVER, |(end, _)| *end)
     }
 
     /// Releasing a socket and reporting its rejection can take time. Check
@@ -341,7 +342,7 @@ mod tests {
             assert_eq!(queue.push(now + step, 2), Ok(()));
             assert_eq!(queue.push(now + step, 3), Err(3));
             assert_eq!(queue.admit(0, || now, |_| panic!()), None);
-            assert_eq!(queue.next_deadline(now + step), Some(step));
+            assert_eq!(queue.next_deadline(), Deadline::at(now + step * 2));
             let mut rejected = Vec::new();
             let next = queue.admit(1, || now + step * 2, |peer| rejected.push(peer));
             assert_eq!(rejected, [1]);
@@ -383,20 +384,20 @@ mod tests {
     fn a_wait_without_a_limit_is_not_timed_but_a_pause_ends() {
         let now = Instant::now();
         let almost = Duration::MAX - Duration::from_nanos(1);
-        for (timeout, step) in [(Duration::MAX, None), (almost, Some(MAX_WAIT))] {
+        for (timeout, ends) in [(Duration::MAX, false), (almost, true)] {
             let config = Admission {
                 admission_timeout: timeout,
                 ..Admission::default()
             };
             let mut queue = AdmissionQueue::new(config, Some(Duration::MAX));
             assert_eq!(queue.push(now, 1), Ok(()));
-            assert_eq!(queue.next_deadline(now), step);
+            assert_eq!(queue.next_deadline() != Deadline::NEVER, ends);
             queue.expire(|| now + MAX_WAIT * 9, |_| panic!("expired early"));
         }
         let mut backoff = AcceptBackoff::default();
         assert!(backoff.fail(now, Duration::MAX));
-        assert_eq!(backoff.remaining(now), Some(MAX_WAIT));
-        assert_eq!(backoff.remaining(now + MAX_WAIT), None);
+        assert_eq!(backoff.until(now), Some(now + MAX_WAIT));
+        assert_eq!(backoff.until(now + MAX_WAIT), None);
         assert!(!backoff.fail(now + MAX_WAIT, Duration::ZERO));
     }
 

@@ -156,11 +156,6 @@ pub(crate) fn monotonic_now() -> Instant {
     straumr_http::Clock::now(&straumr_http::SystemClock)
 }
 
-#[allow(clippy::disallowed_methods, reason = "default NTLM wall-clock source")]
-pub(crate) fn wall_now() -> std::time::SystemTime {
-    std::time::SystemTime::now()
-}
-
 /// Why a thread got no answer.
 #[cfg(any(unix, windows, feature = "pac"))]
 #[derive(Debug, PartialEq, Eq)]

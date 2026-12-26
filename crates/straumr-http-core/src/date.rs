@@ -19,7 +19,7 @@ impl RetryAfter {
         if let Some(delay) = parse_decimal(s) {
             Some(Self::DelaySeconds(delay))
         } else {
-            HttpDate::parse_date(s, now).map(Self::UnixSeconds)
+            HttpDate::parse_date(s, Some(now)).map(Self::UnixSeconds)
         }
     }
 }
@@ -57,13 +57,14 @@ impl HttpDate {
 
     /// Parses IMF-fixdate, RFC 850 or asctime into seconds after the Unix epoch.
     /// RFC 850 years resolve to the latest matching year at most 50 years
-    /// ahead of `now` (Unix seconds), per RFC 9110 section 5.6.7.
+    /// ahead of `now` (Unix seconds), per RFC 9110 section 5.6.7. Without the time now, such
+    /// a year says no century, and the value is no date.
     #[must_use]
-    pub fn parse_unix_seconds(value: &str, now: u64) -> Option<u64> {
-        Self::parse_date(trim_ows(value.as_bytes()), now)
+    pub fn parse_unix_seconds(value: &str, now: impl Into<Option<u64>>) -> Option<u64> {
+        Self::parse_date(trim_ows(value.as_bytes()), now.into())
     }
 
-    fn parse_date(value: &[u8], now: u64) -> Option<u64> {
+    fn parse_date(value: &[u8], now: Option<u64>) -> Option<u64> {
         let (weekday, day, month, year, time) = match value {
             [
                 _,
@@ -122,7 +123,7 @@ impl HttpDate {
                         return None;
                     };
                     let short = decimal(&[*y1, *y2])?;
-                    let days = i64::try_from(now.min(Self::MAX_SECONDS) / 86400).ok()?;
+                    let days = i64::try_from(now?.min(Self::MAX_SECONDS) / 86400).ok()?;
                     let (current, _, _) = civil_from_days(days);
                     let latest = current + 50;
                     let year = latest - (latest - short).rem_euclid(100);

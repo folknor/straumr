@@ -41,6 +41,9 @@ pub struct Next {
     /// to the request, which a layer may replace, or give to another app with
     /// a limit of its own.
     pub(super) leave: sync::Leave,
+    /// That of the driver, whatever a layer has made of the request's.
+    #[cfg(feature = "tokio")]
+    pub(super) clock: Arc<dyn straumr_time::Clock>,
     /// Where a synchronous body of the reply runs if somebody has to start it
     /// on a worker. It belongs to the chain for the same reason.
     pub(super) offload: sync::Offload,
@@ -115,7 +118,7 @@ pub struct App {
     rewrites: Vec<Rewrite>,
     cors: bool,
     #[cfg(feature = "tokio")]
-    pub(super) needs_tokio_time: bool,
+    pub(super) has_deadline: bool,
     #[cfg(feature = "compression")]
     pub(super) compression: Option<super::Compression>,
     pub(super) workers: Arc<sync::Workers>,
@@ -411,6 +414,8 @@ impl App {
             handler,
             limit,
             leave,
+            #[cfg(feature = "tokio")]
+            clock: Arc::clone(req.info.clocks.clock()),
             offload: sync::Offload {
                 workers: Arc::clone(&self.workers),
                 threads: req.threads.clone().unwrap_or_else(Threads::shared),

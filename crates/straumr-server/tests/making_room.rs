@@ -14,7 +14,7 @@ use straumr_server::{
     tls::{Acceptor, Identity},
     web::{self, App, runtime},
 };
-use straumr_test_support::Peer;
+use straumr_test_support::{Peer, SkewedClock};
 use straumr_tls::{
     TlsStream,
     tls::{ClientConfig, ClientPolicy, Connection, RootCertStore, Trust},
@@ -491,13 +491,13 @@ fn making_room_can_be_turned_off() {
 /// stopped, so its clock goes on as usual.
 #[test]
 fn a_stop_that_is_noticed_late_is_no_failure() {
-    /// An hour later from the stop on, and not a moment before.
-    fn clock() -> Instant {
+    // An hour later from the stop on, and not a moment before.
+    let clock = SkewedClock::new(|| {
         let watched = WATCHED.lock().unwrap().clone();
         let stopped = watched.is_some_and(|info| info.stopping());
         let hour = Duration::from_secs(3600);
-        Instant::now() + if stopped { hour } else { Duration::ZERO }
-    }
+        if stopped { hour } else { Duration::ZERO }
+    });
     for kind in ALL {
         for tls in [false, true] {
             for total in [None, Some(TIME * 4)] {
@@ -506,7 +506,7 @@ fn a_stop_that_is_noticed_late_is_no_failure() {
                 // The server has yet to see them go.
                 admission.drain_timeout = Duration::from_secs(2 * 3600);
                 let server = start_with(kind, tls, admission, |transport| {
-                    transport.clocks.monotonic = clock;
+                    transport.clocks.monotonic = Some(clock.handle());
                     transport.connection_timeout = total;
                 });
                 let mut watch = server.client();

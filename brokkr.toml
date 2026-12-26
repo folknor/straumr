@@ -936,6 +936,35 @@ allow_marker = "// real-time:"
 allow_marker_above = 1
 message = "move a clock by hand and wait for the event, or say why with // real-time: on the line above"
 
+# Whoever is given a clock keeps to it, or a test that moves the time by hand waits for the
+# system's as well. What has to go by the system's time says why.
+[[textlint]]
+name = "real-clock-read"
+pattern = '\b(?:Instant|SystemTime)\s*::\s*now\b|\.elapsed\(\)'
+# Those of a WebSocket ask its clock.
+except = ['\b(?:self|core)\.elapsed\(\)']
+require_live_paths = true
+paths = ["crates/*/src/**/*.rs"]
+exclude = ["crates/straumr-family-tests/src/**", "crates/straumr-test-support/src/**"]
+region = "code"
+test_code = "skip"
+allow_marker = "// real-time:"
+allow_marker_above = 1
+message = "ask the clock that was injected, or say with // real-time: on the line above why it has to be the system's"
+
+# One clock of the system for the family, with one timer thread. A clock of Boa is not one of
+# ours, and is only a face of the one it is given.
+[[textlint]]
+name = "clock-owner"
+pattern = '\bimpl\b[^{;]*\b(?:Clock|WallClock)\s+for\b'
+except = ['\bboa_engine::context::Clock for\b']
+require_live_paths = true
+paths = ["crates/*/src/**/*.rs"]
+exclude = ["crates/straumr-family-tests/src/**", "crates/straumr-test-support/src/**", "crates/straumr-time/src/**"]
+region = "code"
+test_code = "skip"
+message = "use SystemClock or TokioClock of straumr_time"
+
 # Not adopted: a rule that a `cfg` with `target_os` in crates/straumr-proxy/src/pac/ stands
 # only on `mod` lines, enum variants and match arms. pac/mod.rs is where the engine of the
 # system and our own part ways, so its fields, its functions and the statements that choose

@@ -259,6 +259,7 @@ impl Readiness {
     pub fn wait_timeout(&self, limit: Duration) -> std::io::Result<bool> {
         #[cfg(unix)]
         {
+            // real-time: the system does the waiting.
             poll_until_ready(limit, std::time::Instant::now, |timeout| {
                 use rustix::event::poll;
 

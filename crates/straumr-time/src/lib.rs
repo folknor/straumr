@@ -10,18 +10,22 @@ mod socket;
 #[cfg(feature = "socket")]
 #[doc(hidden)]
 pub mod sockets;
+mod system;
 #[cfg(feature = "tcp")]
 #[doc(hidden)]
 pub mod tcp;
+mod timer;
 mod waits;
 #[cfg(feature = "tokio")]
 pub use clock::TokioClock;
-pub use clock::{Alarm, Clock, Cutoff, Limit, Sleep};
+pub use clock::{Alarm, Clock, Cutoff, Limit, Sleep, WallClock};
 #[doc(hidden)]
 pub use over::known;
 pub use over::{ended_by, lasting, over, poll_stream};
 #[cfg(feature = "socket")]
 pub use socket::{Socket, TimedSocket};
+pub use system::SystemClock;
+pub use timer::{Timer, Wait};
 pub use waits::{
     Bound, Exchanged, Operation, Step, Until, Waits, Watch, Way, exchange, without_waiting,
 };

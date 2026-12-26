@@ -52,7 +52,7 @@ pub struct TlsPolicy {
     /// Overrides what the configuration says about Extended Master Secret.
     ems: Option<bool>,
     entropy: Option<Arc<dyn straumr_crypto::rng::EntropySource>>,
-    clock: Option<Arc<dyn straumr_tls::tls::Clock>>,
+    clock: Option<Arc<dyn straumr_time::WallClock>>,
     issuers: Option<IssuerPolicy>,
 }
 impl fmt::Debug for TlsPolicy {
@@ -180,8 +180,8 @@ impl TlsPolicy {
         self
     }
 
-    /// Overrides the TLS certificate clock for any trust policy.
-    pub fn with_clock(mut self, clock: Arc<dyn straumr_tls::tls::Clock>) -> Self {
+    /// The time by the calendar that certificates are judged by, for any trust policy.
+    pub fn with_clock(mut self, clock: Arc<dyn straumr_time::WallClock>) -> Self {
         self.clock = Some(clock);
         self
     }

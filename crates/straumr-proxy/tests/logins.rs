@@ -401,10 +401,10 @@ fn ntlm_without_random_numbers_sends_no_answer() {
         }
     });
     let source = Arc::new(Halting::default());
-    let ntlm = Ntlm::new(LoginPolicy::new(["127.0.0.1"]).unwrap())
-        .with_sources(Arc::clone(&source) as Arc<dyn EntropySource>, || {
-            std::time::UNIX_EPOCH
-        });
+    let ntlm = Ntlm::new(LoginPolicy::new(["127.0.0.1"]).unwrap()).with_sources(
+        Arc::clone(&source) as Arc<dyn EntropySource>,
+        straumr_test_support::HandClock::dated(Duration::ZERO),
+    );
     let c = through(&format!("http://Domain%5CUser:Password@{addr}")).with_login(Arc::new(ntlm));
     halts(&c);
     let first = heads.recv_timeout(LIMIT).unwrap();

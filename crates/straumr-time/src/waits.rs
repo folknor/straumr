@@ -245,6 +245,7 @@ pub trait Watch {
     /// Time on the transport clock. Override this and [`Self::pause`] together
     /// for virtual time, including waits without a deadline.
     fn now(&self) -> Instant {
+        // real-time: for a transport that waits in the system. Any other says its own.
         Instant::now()
     }
 

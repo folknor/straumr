@@ -1517,14 +1517,13 @@ fn a_refused_body_ends_the_wait(routed: bool) {
 fn a_connection_does_not_outlive_a_panic_in_a_read() {
     use std::sync::atomic::{AtomicBool, Ordering};
     static ARMED: AtomicBool = AtomicBool::new(false);
-    fn clock() -> std::time::Instant {
+    let clock = straumr_test_support::AskedClock::new(|| {
         if std::thread::current().name() == Some("straumr-worker")
             && ARMED.swap(false, Ordering::SeqCst)
         {
             panic!("test clock panic");
         }
-        std::time::Instant::now()
-    }
+    });
     let (tx, reads) = std::sync::mpsc::channel();
     let mut app = App::default();
     app.route(
@@ -1543,7 +1542,7 @@ fn a_connection_does_not_outlive_a_panic_in_a_read() {
     let mut peer = Client::connect(listener.local_addr().unwrap(), LONG);
     let (events, failures) = std::sync::mpsc::sync_channel(8);
     let mut server = blocking::Server::new(app).tcp(listener).with_events(events);
-    server.config.transport.clocks.monotonic = clock;
+    server.config.transport.clocks.monotonic = Some(clock);
     let stop = server.shutdown_handle();
     let serving = std::thread::spawn(move || server.serve());
     std::io::Write::write_all(&mut peer, UPLOAD).unwrap();
@@ -1844,6 +1843,62 @@ async fn total_deadline_preempts_the_first_read() {
     .await
     .unwrap();
     assert!(matches!(result,Err(e) if e.error.kind()==io::ErrorKind::TimedOut));
+}
+
+/// Nobody else moves the time of a paused runtime, so an hour on it is over at once, and one of
+/// the system's never within this test.
+#[test]
+fn both_entries_go_by_the_clock_of_their_runtime() {
+    const HOUR: Duration = Duration::from_secs(3600);
+    let config = || {
+        let mut config = Config::default();
+        config.transport.connection_timeout = Some(HOUR);
+        config.exchange.head_timeouts = straumr_server::HeadTimeouts {
+            head: Duration::MAX,
+            idle: None,
+        };
+        config
+    };
+    for listens in [false, true] {
+        straumr_test_support::watched(straumr_test_support::patience(), move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let start = tokio::time::Instant::now();
+                if listens {
+                    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let mut peer = TcpStream::connect(listener.local_addr().unwrap())
+                        .await
+                        .unwrap();
+                    let mut server = Server::new(App::default());
+                    server.config = config();
+                    let (stop, stopped) = oneshot::channel::<()>();
+                    let serving = tokio::spawn(server.tcp(listener, async {
+                        let _stopped = stopped.await;
+                    }));
+                    assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+                    stop.send(()).unwrap();
+                    serving.await.unwrap().unwrap();
+                } else {
+                    let (stream, _peer) = tokio::io::duplex(256);
+                    let app = App::default();
+                    let served = runtime::serve_connection(
+                        stream,
+                        &app,
+                        config(),
+                        ContextInfo::default(),
+                        EventSink::default(),
+                    );
+                    let error = served.await.err().unwrap();
+                    assert_eq!(error.error.kind(), io::ErrorKind::TimedOut);
+                }
+                assert!(start.elapsed() >= HOUR, "listens={listens}");
+            });
+        });
+    }
 }
 
 /// A synchronous layer runs on a worker, which may block. An asynchronous one
