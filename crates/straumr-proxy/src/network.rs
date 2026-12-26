@@ -62,7 +62,7 @@ pub type Dialling = Pin<Box<dyn Future<Output = Result<NetworkStream, DialError>
 /// way has ended, and then drops it. Nothing else may begin in that poll: ask [`Lookup::asking`] or
 /// [`Dial::trying`] before each try. What becomes of the route depends on what was waited
 /// for, which only the implementation knows. Until it says otherwise, with these two, it is
-/// something on this side, and then no other route is tried. A dial that is to look like
+/// something on this side, and then no route behind it is tried. A dial that is to look like
 /// that of a silent proxy has to say `trying`.
 pub trait Network: Send + Sync {
     /// Find the addresses of a name. Not asked about an address, nor about `localhost`

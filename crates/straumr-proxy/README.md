@@ -172,9 +172,9 @@ evaluation errors and TLS failures always error.
 
 `connect`, `connect_tokio`, `connect_blocking`, `check`, and `on_failure`
 report `ConnectError`, which carries the terminal `Error`, the `RouteTaken`
-(without credentials), and `earlier` `FailedRoute`s. `Display` describes one
-layer; `WithCauses` prints it with every cause behind it, though not with the
-`earlier` routes:
+(without credentials), and as `others` the `FailedRoute`s that were tried beside it.
+`Display` describes one layer; `WithCauses` prints it with every cause behind it, though
+not with the `others`:
 
 ```rust
 # fn show(error: &straumr_proxy::ConnectError) {
@@ -189,7 +189,8 @@ says more about that.
 Failover tries the next route only when a proxy never sends a byte (unreachable,
 dial failure, or silent before answering). Refusals, malformed replies, failed
 proxy TLS after a reply, and local errors are final. Clones of `ProxyConnector`
-share down-proxy state (`with_down_ttl`) and refused logins.
+share what is known of refused logins and of proxies that did not answer. Such a proxy goes
+behind the others for a while (`with_down_ttl`), and is still asked if one of those refuses.
 
 For in-memory tests or custom transports, pass a `Network` to
 `ProxyConnector::with_network`, or drive the sans-IO `Handshake` directly (with

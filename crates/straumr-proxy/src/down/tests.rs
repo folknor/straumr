@@ -1,0 +1,372 @@
+use super::*;
+use straumr_test_support::HandClock;
+
+const TTL: Duration = Duration::from_secs(300);
+const SECOND: Duration = Duration::from_secs(1);
+const MOMENT: Duration = Duration::from_millis(1);
+
+struct Fixture {
+    clock: Arc<HandClock>,
+    list: DownList,
+}
+fn fixture() -> Fixture {
+    let clock = HandClock::new();
+    let list = DownList::new(clock.handle());
+    Fixture { clock, list }
+}
+fn with(share: Duration) -> Reader {
+    Reader { ttl: TTL, share }
+}
+fn proxy(host: &str) -> Proxy {
+    Proxy::parse(host).unwrap()
+}
+fn target(host: &str) -> Target {
+    Target::new("x", host, 25).unwrap()
+}
+/// `direct`, or a proxy.
+fn routes(hosts: &str) -> Vec<Route> {
+    let route = |host| match host {
+        "direct" => Route::Direct,
+        host => Route::Proxy(proxy(host)),
+    };
+    hosts.split(' ').map(route).collect()
+}
+impl Fixture {
+    /// The order for a request, by name.
+    fn order(&self, hosts: &str, to: Option<&str>, reader: Reader) -> String {
+        let routes = routes(hosts);
+        // Without a target every proxy would forward the request.
+        let tunnels = Tunnels {
+            to: &target(to.unwrap_or("o")),
+            through: &vec![to.is_some(); routes.len()],
+        };
+        let order = self.list.order(&routes, &tunnels, reader);
+        let names: Vec<_> = hosts.split(' ').collect();
+        let names: Vec<_> = order.iter().map(|i| names[*i]).collect();
+        names.join(" ")
+    }
+    fn is_behind(&self, reader: Reader) -> bool {
+        self.order("p q", None, reader) == "q p"
+    }
+    fn before(&self, share: Duration) -> Option<Before> {
+        self.list.before(&proxy("p"), share)
+    }
+    fn silent(&self, reader: Reader, before: Option<Before>, waited: Duration) -> bool {
+        self.list.silent(&proxy("p"), reader, before, waited)
+    }
+    /// All of the share, after whatever was before.
+    fn waits(&self, share: Duration) -> bool {
+        self.silent(with(share), self.before(share), share)
+    }
+    fn opens(&self, to: &str, winner: &str, beaten: &str) {
+        let beaten: Vec<_> = beaten.split(' ').map(proxy).collect();
+        self.list.opened(&target(to), &proxy(winner), beaten.iter());
+    }
+}
+
+#[test]
+fn one_connectors_ttl_does_not_erase_anothers_history() {
+    let f = fixture();
+    let mut reader = with(SECOND);
+    assert!(f.list.failed(&proxy("p"), reader));
+    reader.ttl = Duration::ZERO;
+    assert!(!f.is_behind(reader));
+    f.clock.advance(TTL * 2);
+    assert!(!f.is_behind(with(SECOND)));
+    reader.ttl = Duration::MAX;
+    assert!(f.is_behind(reader));
+}
+
+/// Each wait that is too short by itself makes the silence longer, until that is as long
+/// as a single one has to be. A proxy that was heard of starts over.
+#[test]
+fn short_waits_add_up_until_the_proxy_answers() {
+    for (share, needed) in [
+        (FAIR_WAIT, 1),
+        (FAIR_WAIT - MOMENT, 2),
+        (SECOND, 2),
+        (SECOND / 2, 3),
+        (SECOND / 10, 15),
+    ] {
+        let f = fixture();
+        for _ in 0..2 {
+            for n in 1..=needed {
+                assert!(!f.is_behind(with(share)));
+                // Said once, when it changes something.
+                assert_eq!(f.waits(share), n == needed, "{share:?} {n}");
+            }
+            assert!(f.is_behind(with(share)));
+            assert!(!f.waits(share));
+            f.list.answered(&proxy("p"));
+            assert!(!f.is_behind(with(share)));
+        }
+    }
+}
+
+/// What a request with little time has found out says nothing to one with more, and the
+/// other way round it does.
+#[test]
+fn short_waits_count_for_requests_with_as_little_time() {
+    let f = fixture();
+    while !f.waits(SECOND) {}
+    for (share, behind) in [
+        (MOMENT, true),
+        (SECOND / 2, true),
+        (SECOND - MOMENT, true),
+        // A little more, as the next request of the same client can have.
+        (SECOND + MOMENT, true),
+        (SECOND * 5 / 4, false),
+        (FAIR_WAIT, false),
+        (Duration::MAX, false),
+    ] {
+        assert_eq!(f.is_behind(with(share)), behind, "{share:?}");
+    }
+    // One wait that is long enough is for all.
+    assert!(f.waits(FAIR_WAIT));
+    assert!(f.is_behind(with(Duration::MAX)));
+
+    // The time that a request had and what was left of it for the proxy are two things.
+    // Little is left of a lot after a wait for a login: then it takes as much silence as
+    // ever.
+    let f = fixture();
+    let (much, rest) = (with(SECOND * 9), SECOND / 10);
+    for n in 1..=15 {
+        let behind = f.silent(much, f.before(much.share), rest);
+        assert_eq!(behind, n == 15);
+    }
+}
+
+/// However many requests wait at the same time, it is one silence.
+#[test]
+fn waits_side_by_side_are_not_added() {
+    let f = fixture();
+    let reader = with(SECOND);
+    let wave = || {
+        let begun = [(); 20].map(|()| f.before(SECOND));
+        let ended = begun.map(|before| f.silent(reader, before, SECOND));
+        ended.iter().filter(|behind| **behind).count()
+    };
+    assert_eq!(wave(), 0);
+    assert!(!f.is_behind(reader));
+    // The next wave goes on from the first, and only one of it says so.
+    assert_eq!(wave(), 1);
+
+    // Many short waits during a long one take nothing from it.
+    let f = fixture();
+    f.waits(SECOND);
+    let long = f.before(SECOND);
+    for _ in 0..4 {
+        f.silent(reader, f.before(SECOND), MOMENT);
+    }
+    assert!(f.silent(reader, long, SECOND / 2));
+
+    // One that ends later and adds up to less leaves the longer row as it is.
+    let f = fixture();
+    f.waits(SECOND);
+    f.silent(reader, None, MOMENT);
+    assert!(f.silent(reader, f.before(SECOND), SECOND / 2));
+}
+
+/// A wait that went on from a silence which somebody's answer has ended adds nothing, and
+/// not to the next one either.
+#[test]
+fn an_answer_ends_the_silence_for_those_who_still_wait() {
+    let f = fixture();
+    let reader = with(SECOND);
+    f.waits(SECOND);
+    let waiting = f.before(SECOND);
+    f.list.answered(&proxy("p"));
+    assert!(!f.silent(reader, waiting, SECOND));
+    assert!(f.before(SECOND).is_none());
+    f.waits(SECOND);
+    assert!(!f.silent(reader, waiting, SECOND));
+    assert!(f.waits(SECOND));
+
+    // However long the wait, and whatever it was that ended with the answer.
+    for waited in [SECOND, FAIR_WAIT * 2] {
+        let f = fixture();
+        f.waits(SECOND / 2);
+        let waiting = f.before(SECOND);
+        f.list.answered(&proxy("p"));
+        assert!(!f.silent(reader, waiting, waited));
+        assert!(!f.is_behind(reader) && !f.waits(SECOND));
+        let f = fixture();
+        f.list.failed(&proxy("p"), reader);
+        let waiting = f.before(SECOND);
+        f.list.answered(&proxy("p"));
+        assert!(!f.silent(reader, waiting, waited));
+        assert!(!f.is_behind(reader) && !f.waits(SECOND));
+    }
+}
+
+/// Silence that nobody has asked about for long does not go on. One that was long enough
+/// is confirmed by the next wait, and counts for as long as a reader wants it to.
+#[test]
+fn silence_gets_old() {
+    let f = fixture();
+    f.waits(SECOND);
+    // Under way while it gets old, with and without somebody who begins anew meanwhile.
+    for anew in [true, false] {
+        let waiting = f.before(SECOND);
+        assert!(waiting.is_some());
+        f.clock.advance(DOWN_TTL);
+        assert!(f.before(SECOND).is_some_and(|b| b.chain.is_none()));
+        if anew {
+            assert!(!f.silent(with(SECOND), None, SECOND / 2));
+            assert!(!f.silent(with(SECOND), waiting, SECOND));
+            f.list.answered(&proxy("p"));
+            f.waits(SECOND);
+        } else {
+            assert!(!f.silent(with(SECOND), waiting, SECOND));
+        }
+    }
+    assert!(f.waits(SECOND));
+    let forever = Reader {
+        ttl: Duration::MAX,
+        share: SECOND,
+    };
+    f.clock.advance(TTL * 10);
+    assert!(!f.is_behind(with(SECOND)) && f.is_behind(forever));
+    assert!(f.waits(SECOND));
+    assert!(f.is_behind(with(SECOND)));
+}
+
+#[test]
+fn the_memory_is_bounded() {
+    let f = fixture();
+    let reader = with(SECOND);
+    let name = |n: usize| format!("p{n}");
+    for n in 0..=DOWN_CAPACITY {
+        f.list.failed(&proxy(&name(n)), reader);
+        f.opens(&name(n), "q", "p");
+        f.clock.advance(MOMENT);
+    }
+    let known = f.list.known.lock();
+    assert_eq!(known.proxies.len(), DOWN_CAPACITY);
+    let rivals: usize = known.rivals.values().map(Vec::len).sum();
+    assert_eq!(rivals, DOWN_CAPACITY);
+    drop(known);
+    // The oldest made room.
+    assert!(!f.list.holds(&proxy(&name(0))) && f.list.holds(&proxy(&name(1))));
+    assert_eq!(f.order("p q", Some("p0"), reader), "p q");
+    assert_eq!(f.order("p q", Some("p1"), reader), "q p");
+
+    // What is there already needs no room, and one more needs that of one.
+    let f = fixture();
+    let all: Vec<_> = (0..DOWN_CAPACITY).map(name).collect();
+    f.opens("o", "q", &all.join(" "));
+    let count = || f.list.known.lock().rivals[&place(&target("o"))].len();
+    assert_eq!(count(), DOWN_CAPACITY);
+    f.opens("o", "q", &all[3]);
+    assert_eq!(count(), DOWN_CAPACITY);
+    f.opens("o", "q", "p");
+    assert_eq!(count(), DOWN_CAPACITY);
+}
+
+/// Who opened a target goes before those that were silent for it, for that target alone
+/// and never past a direct route.
+#[test]
+fn a_winner_goes_first_for_its_target() {
+    let f = fixture();
+    let reader = with(SECOND);
+    f.opens("o", "q", "p r");
+    for (hosts, order) in [
+        ("p q", "q p"),
+        ("p r q", "q p r"),
+        ("p s q", "q p s"),
+        // It moves no further than it has to, and never back.
+        ("s p q", "s q p"),
+        ("q s p", "q s p"),
+        ("p direct q", "p direct q"),
+        ("direct p q direct p", "direct q p direct p"),
+        ("p s", "p s"),
+    ] {
+        assert_eq!(f.order(hosts, Some("o"), reader), order);
+        assert_eq!(f.order(hosts, Some("other"), reader), hosts);
+        assert_eq!(f.order(hosts, None, reader), hosts);
+    }
+    // One that could not be reached goes last whatever it has won.
+    f.list.failed(&proxy("q"), reader);
+    assert_eq!(f.order("p q", Some("o"), reader), "p q");
+    f.list.answered(&proxy("q"));
+    // And one that goes last anyway is no reason to put anybody first.
+    f.list.failed(&proxy("p"), reader);
+    assert_eq!(f.order("p s q", Some("o"), reader), "s q p");
+    f.list.answered(&proxy("p"));
+    // The same host on another port is another target.
+    let tunnels = Tunnels {
+        to: &Target::new("x", "o", 26).unwrap(),
+        through: &[true; 2],
+    };
+    assert_eq!(f.list.order(&routes("p q"), &tunnels, reader), [0, 1]);
+    // Neither one that would forward the request has won or lost anything.
+    for through in [[true, false], [false, true]] {
+        let to = &target("o");
+        let through = &through;
+        let order = f
+            .list
+            .order(&routes("p q"), &Tunnels { to, through }, reader);
+        assert_eq!(order, [0, 1]);
+    }
+
+    // An answer of one of the beaten is about that one, and a failure of the winner
+    // about all.
+    f.list.answered_for(&target("o"), &proxy("p"));
+    assert_eq!(f.order("p r q", Some("o"), reader), "p q r");
+    f.opens("o", "q", "p");
+    f.opens("o", "s", "p");
+    f.list.failed_for(&target("o"), &proxy("q"));
+    assert_eq!(f.order("p r q", Some("o"), reader), "p r q");
+    assert_eq!(f.order("p q s", Some("o"), reader), "s p q");
+}
+
+/// What was learned later about the same two holds, and with two winners the resolver's
+/// order does.
+#[test]
+fn winners_among_themselves() {
+    let reader = with(SECOND);
+    let f = fixture();
+    f.opens("o", "p", "q");
+    f.opens("o", "q", "p");
+    assert_eq!(f.order("p q", Some("o"), reader), "q p");
+    assert_eq!(f.order("q p", Some("o"), reader), "q p");
+    for first in ["q", "r"] {
+        let f = fixture();
+        f.opens("o", first, "p");
+        f.opens("o", if first == "q" { "r" } else { "q" }, "p");
+        assert_eq!(f.order("p q r", Some("o"), reader), "q r p");
+        // Both hold, although they were learned from different lists of routes.
+        assert_eq!(f.order("p r", Some("o"), reader), "r p");
+    }
+    // All that can hold does.
+    let f = fixture();
+    f.opens("o", "q", "r");
+    f.opens("o", "r", "p");
+    assert_eq!(f.order("p q r", Some("o"), reader), "q r p");
+    assert_eq!(f.order("r p q", Some("o"), reader), "q r p");
+    // A circle.
+    f.opens("o", "p", "q");
+    assert_eq!(f.order("p q r", Some("o"), reader), "q r p");
+    assert_eq!(f.order("s q r p", Some("o"), reader), "s r p q");
+    // The same proxy twice in a list.
+    let f = fixture();
+    f.opens("o", "p", "p");
+    assert!(f.list.known.lock().rivals.is_empty());
+}
+
+/// What is learned of others does not keep an older observation alive.
+#[test]
+fn every_win_has_its_own_age() {
+    let f = fixture();
+    let reader = with(SECOND);
+    f.opens("o", "q", "p");
+    f.clock.advance(TTL / 2);
+    f.opens("o", "q", "r");
+    assert_eq!(f.order("p r q", Some("o"), reader), "q p r");
+    f.clock.advance(TTL / 2);
+    assert_eq!(f.order("p r q", Some("o"), reader), "p q r");
+    assert!(f.list.has_winners(&target("o"), reader));
+    assert!(!f.list.has_winners(&target("other"), reader));
+    f.clock.advance(TTL / 2);
+    assert!(!f.list.has_winners(&target("o"), reader));
+}

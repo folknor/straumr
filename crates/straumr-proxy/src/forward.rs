@@ -44,17 +44,21 @@ impl Mode {
         }
     }
 
+    /// Whether this proxy is asked for a tunnel. `has_provider`: a login provider logs in.
+    pub fn tunnels(self, proxy: &Proxy, has_provider: impl FnOnce() -> bool) -> bool {
+        self != Self::Forward
+            || proxy.scheme.is_socks()
+            || !proxy.connect_headers.is_empty()
+            || has_provider()
+    }
+
     pub async fn prepare(
         self,
         routes: &ProxyConnector,
         proxy: &Proxy,
         provider: Option<&crate::auth::Selected>,
     ) -> Result<Option<Forward>> {
-        if self != Self::Forward
-            || proxy.scheme.is_socks()
-            || provider.is_some()
-            || !proxy.connect_headers.is_empty()
-        {
+        if self.tunnels(proxy, || provider.is_some()) {
             return Ok(None);
         }
         let permit = routes.admit(proxy).await?;
@@ -273,6 +277,8 @@ mod tests {
             .with_header("Proxy-Authorization", "Other abc")
             .unwrap();
         block_on(async {
+            assert!(Mode::Forward.tunnels(&plain, || true));
+            assert!(Mode::Tunnel.tunnels(&plain, || false));
             for proxy in [custom, Proxy::parse("socks5h://p").unwrap()] {
                 assert!(
                     Mode::Forward

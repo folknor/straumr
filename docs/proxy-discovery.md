@@ -567,7 +567,7 @@ of `straumr-http`, or `with_resolver`, `with_dns_pool`, `with_attempt_delay` and
   looks it up.
 - No resolver is asked about an address, `localhost` or a name below it.
 - A resolver's error decides about failover as that of the system does.
-  `DialError::Local` tries no other route and marks no proxy as down. Return it
+  `DialError::Local` ends the search for the routes after this one and marks no proxy as down. Return it
   also for a name that nobody may connect to.
 - PAC scripts, and the fetch of one, use the system's resolver.
 - A `Network` of your own gets these settings with each request
@@ -606,14 +606,21 @@ attempted only if the route list contains `Route::Direct`.
 Clones of `ProxyConnector` share a bounded memory of down proxies (up to 1,024
 entries). Each clone applies its own `with_down_ttl` (default 300 seconds) to
 move down proxies behind other proxies **within the same contiguous group of
-proxies**-never past a `Route::Direct`. A successful connection clears the
-proxy from the down list.
+proxies**-never past a `Route::Direct`. As soon as a proxy answers, whatever it says,
+it is no longer down.
+
+What is remembered is a preference and no verdict. It can be wrong: a proxy can be back, or slow
+for a while. If a proxy that was put first fails for good, for instance with a refusal, those that
+the resolver has before it and that were passed over are still asked. The first of
+them that opens the connection or fails for good decides. If none does, the refusal is the error. It never leads to a route that the
+resolver has after it. A [forwarded](#tunnels-http-forwarding-and-failover) request has none of
+this, since it gets its refusal as an answer to the request.
 
 - **Failover tries the next route** only when the proxy never sent a byte:
   unreachable dial, silent dial, no route, connection closed or I/O error
   before the first byte, a proxy-TLS transport error before the proxy sent a
   byte, or a network timeout before the proxy answered.
-- **Failures that are final (no failover)**:
+- **Failures that are final (no failover to a later route)**:
   - Any proxy refusal (`407`, non-2xx `CONNECT`, SOCKS refusal), malformed
     reply, or proxy TLS handshake/certificate failure (or any TLS failure after
     the proxy sent a byte).
@@ -622,18 +629,35 @@ proxy from the down list.
     before dialing), or a timeout while waiting on local work (a login slot, a
     `LoginProvider`, or certificate verification).
 - **When a proxy is marked down**:
-  - Only on an unreachable failure while dialing or during proxy TLS before the
-    handshake completes.
+  - Only on an unreachable failure while dialing, during proxy TLS before the
+    handshake completes, or before a `socks5` or `socks5h` proxy has answered the greeting.
   - **Not** marked down for `DialError::NoRoute` (local host has no route),
     when a dial timed out before trying all addresses, or after TCP already
-    connected to a non-TLS proxy.
-  - A silent proxy is marked down when its share of the connector's own timeout
-    (`TimeLimit::Connector`) has run out. Under a shorter deadline of the caller
-    (`TimeLimit::Caller`), such as an HTTP connect timeout of 5 seconds, it is
-    marked down if at least 1.5 seconds were left when the connector began to
-    wait for it, and for the last of its addresses if it has several. A deadline
-    that was nearly over by then, after a wait for a place in the pool for
-    instance, says nothing about the proxy.
+    connected to an `http`, `socks4` or `socks4a` proxy.
+  - A silent proxy is marked down after 1.5 seconds of silence, whoever's limit ended
+    the wait: the connector's (`TimeLimit::Connector`) or a shorter one of the caller
+    (`TimeLimit::Caller`), such as an HTTP connect timeout. What counts is the time
+    that was left when the connector began to wait for the proxy, and for the last of
+    its addresses if it has several. Time that went on a lookup of the routes or on the
+    turn with a login is not the proxy's. A resolver or a `Network` of your own that gives up
+    by itself, with `DialError::Silent`, marks the proxy down at once.
+  - Shorter waits add up to 1.5 seconds, if they came one after the other and the proxy
+    has not answered since. Two routes under a connect timeout of 2 seconds have a second
+    each, so a dead proxy is waited for twice. The sum is kept apart for requests with about
+    the same time for each route, and holds for those with less, so that a proxy that is too
+    slow for one client is not passed over for another with clearly more time. The next wait
+    has to come within 300 seconds. Once they have come to 1.5 seconds, a single one is
+    enough to mark the proxy down again.
+- **A proxy that connects and never answers for a target** is not marked down. It
+  is silent too while it waits for an origin that does not answer, and that would then
+  make every proxy look down. If a later proxy of the same attempt opens the tunnel, in less
+  time than the first one had been silent, then that one goes before it **for this target**
+  (host and port), again within the group and for `with_down_ttl`. It is over as soon as the
+  proxy that was silent answers for this target, or the other one fails for it. So a proxy that
+  answers nobody still costs a wait for each new target. This is about `CONNECT`, `socks4` and
+  `socks4a`, and it neither comes from forwarded requests nor counts for them, as a forwarding
+  proxy has done its part once it is connected. After TLS with an `https` proxy or the
+  greeting of SOCKS 5, silence ends the attempt, and no later route is tried.
 - **SOCKS local-DNS retries**: for `socks4://` and `socks5://` (which resolve
   the origin locally), up to `with_socks_addresses` (default 4) origin
   addresses are tried. On SOCKS 5, origin-unreachable replies
@@ -642,7 +666,7 @@ proxy from the down list.
   is returned.
 
 See [timeouts and errors](timeouts-and-errors.md) for how deadlines are split
-across routes and how `ConnectError` reports earlier failed routes.
+across routes and how `ConnectError` reports the other routes that failed.
 
 ## Logins
 
@@ -740,10 +764,15 @@ connector lives, so [share one](#one-connector-for-the-program).
   old entry keep it and cannot change its replacement.
 - `Error::AuthenticationRejected { remembered }` distinguishes a fresh refusal
   from the proxy (`false`) from a recalled one (`true`). Count fresh refusals
-  in `ProxyConnector::on_failure`.
-- `ProxyConnector::check(&target)` fails early without sending anything if the
-  first route's credentials are remembered as refused (unless a `LoginProvider`
-  logs in as someone else).
+  in `ProxyConnector::on_failure`, which hears what a connection failed with. If a proxy
+  that had been [passed over](#failover-between-routes) makes up for a refusal, the
+  connection has not failed: the refusal is in `Tunnel::earlier`, and the diagnostic event
+  `ProxyPasswordRefused` comes for every password that is remembered as refused.
+- `ProxyConnector::check(&target)` fails early without sending anything if
+  `connect` would end with a proxy whose credentials are remembered as refused (unless a
+  `LoginProvider` logs in as someone else). It looks up the routes and nothing else, and goes
+  by the connector's own timeout. An HTTP client can have less time, and then other proxies
+  count as down.
 - Up to 1,024 logins are tracked (swept starting at 64 entries). Idle entries
   are evicted to make room, keeping Digest-preferring proxies longer; refused
   logins, logins in backoff, active logins, and logins with an exhausted Digest

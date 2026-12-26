@@ -679,7 +679,10 @@ fn guide_proxy_limits() {
         include_str!("../../straumr-proxy/src/error.rs"),
         "The server has more than 1 MiB.",
     );
-    contains_once(CONNECTOR, "waited for with 1.5 seconds or more to go.");
+    contains_once(
+        CONNECTOR,
+        "silent counts as that after 1.5 seconds, whoever's limit",
+    );
     let logins = include_str!("../../straumr-proxy/src/logins.rs");
     contains_once(logins, "login.doubts = login.doubts.saturating_add(1);");
     contains_once(
@@ -693,7 +696,8 @@ fn guide_proxy_limits() {
         "loop iterations (20,000,000), recursion depth (400)",
         "DNS lookups per call (32)",
         "memory of down proxies (up to 1,024 entries)",
-        "marked down if at least 1.5 seconds were left",
+        "after 1.5 seconds of silence, whoever's limit ended the wait",
+        "Shorter waits add up to 1.5 seconds",
         "up to `with_socks_addresses` (default 4) origin addresses",
         "Up to 1,024 logins are tracked (swept starting at 64 entries)",
         "If all 1,024 slots are pinned",

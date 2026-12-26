@@ -11,7 +11,7 @@ use straumr_http_core::{InvalidLimit, PeerError, UsageError};
 /// function of it. The variant names whose fault it was: the origin, the
 /// proxy (`ProxyTls`, `Io`, `Closed`, `Protocol`, refusals), local settings,
 /// the caller (`Misuse`) or a PAC script. For a failed dial its source does.
-/// Which proxy it was, and what went wrong on earlier routes, is in the
+/// Which proxy it was, and what went wrong on other routes, is in the
 /// [`ConnectError`](crate::ConnectError) around it.
 #[non_exhaustive]
 pub enum Error {
@@ -25,8 +25,8 @@ pub enum Error {
     /// that was.
     ///
     /// After [`DialError::Local`], such as an option that cannot be set, a local
-    /// policy or a resource that ran out, no other route is tried. After the others
-    /// one can be, if no proxy has answered yet. [`DialError::NoRoute`] says nothing
+    /// policy or a resource that ran out, no route behind this one is tried. After the
+    /// others one can be, if no proxy has answered yet. [`DialError::NoRoute`] says nothing
     /// about a proxy, which is not marked down for it. A dial that the time cut short is [`Error::Timeout`].
     Dial {
         target: DialTarget,
@@ -69,11 +69,11 @@ pub enum Error {
     /// The TLS policy for an `https://` proxy could not build a session: its
     /// roots failed to load, or its factory or the session setup failed. A
     /// setting that cannot be used, so the dial it was for is not made and
-    /// no other route is tried.
+    /// no route behind this one is tried.
     ProxyTlsSetup(io::Error),
     /// TLS to an `https://` proxy failed, for the reason in `fault`: in the
     /// handshake, or while the tunnel was asked for. Only a
-    /// [`ProxyTlsFault::Transport`] failure can fall through to another route.
+    /// [`ProxyTlsFault::Transport`] failure can fall through to the next route.
     ProxyTls {
         source: io::Error,
         fault: ProxyTlsFault,
@@ -89,11 +89,13 @@ pub enum Error {
     Entropy(straumr_crypto::rng::RngError),
     /// The login was refused.
     ///
-    /// Fresh, it was the proxy that refused, and no other route is tried. Each fresh
-    /// refusal is heard once by
+    /// Fresh, it was the proxy that refused, and no route behind this one is tried. A
+    /// fresh refusal that ends a connection is heard once by
     /// [`ProxyConnector::on_failure`](crate::ProxyConnector::on_failure), so that is
     /// where to count them: an HTTP client gives one failure to every request that
-    /// waited for the connection.
+    /// waited for the connection. One that a proxy which had been passed over made up
+    /// for is in [`Tunnel::earlier`](crate::Tunnel::earlier), and one that did not decide
+    /// in [`ConnectError::others`](crate::ConnectError::others).
     AuthenticationRejected {
         /// This connector decided it, because these credentials were refused before,
         /// by the proxy or as [`Error::LoginDenied`], and they are not sent again.

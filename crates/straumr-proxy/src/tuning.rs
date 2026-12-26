@@ -23,12 +23,27 @@ pub(crate) mod helper {
 pub(crate) const LOGIN_SWEEP: usize = 64;
 pub(crate) const LOGIN_CAPACITY: usize = 1024;
 pub(crate) const LOGIN_BACKOFF: Duration = Duration::from_secs(64);
-/// A proxy that is silent for this long is down, also where the time that ended was the
-/// caller's. A lost SYN is sent again after a second, so less than that would not tell a
-/// proxy that is gone from one lost packet. It is well below what each of two or three
-/// proxies gets of a connect timeout of 5 seconds. To be wrong costs little: the proxy goes
-/// behind the others of its group for a while, and is back with the first success.
+/// A proxy that is silent for this long is down, whoever's limit ended the wait. A lost SYN
+/// is sent again after a second, so less than that would not tell a proxy that is gone from
+/// one lost packet. It is well below what each of two or three proxies gets of a connect
+/// timeout of 5 seconds. Shorter waits add up to it, see `BUDGETS`.
 pub(crate) const FAIR_WAIT: Duration = Duration::from_millis(1500);
+/// Upper bounds of the classes of requests for which waits below `FAIR_WAIT` add up, by the
+/// time that a request has for each of its routes. Finer means that who has a little more
+/// time is less often bound by what others found out with less. Coarser means that the
+/// requests of one client, which differ by what came before the proxy, learn together.
+pub(crate) const BUDGETS: [Duration; 9] = [
+    Duration::from_millis(125),
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_millis(750),
+    Duration::from_millis(1000),
+    Duration::from_millis(1250),
+    Duration::from_millis(1500),
+    Duration::from_millis(2000),
+    Duration::from_millis(3000),
+];
+/// Of proxies, and again of what is known of them for single targets.
 pub(crate) const DOWN_CAPACITY: usize = 1024;
 pub(crate) const LOOKUP_CAPACITY: usize = 16;
 // Each independent reader pool can lose a full wave to abandoned reads

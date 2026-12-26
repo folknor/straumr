@@ -12,10 +12,12 @@
 -- that did, or 0.
 --
 -- --silence connect: nobody answers the connection request, as with a host that
--- is gone. The proxy is remembered as down if it had 1.5 s, so with 3000 or less
--- it is not. --silence reply: the proxy takes the connection and never answers
--- the CONNECT. When this was written the connector did not remember that one, so
--- each request paid for it, and --following is best kept small.
+-- is gone. Such a proxy is down after 1.5 s of silence, so with less than that for
+-- each some of the requests after the first pay as well: one with 2000. --silence
+-- reply: the proxy takes the connection and never answers the CONNECT. The other
+-- one then goes before it for this origin, and only the first request pays. When
+-- this was written neither was so: short waits did not add up, and every request
+-- paid for a proxy that did not answer.
 --
 -- Both are asked with CONNECT. A forwarding proxy that says nothing is up to the
 -- response timeout, which is not measured.

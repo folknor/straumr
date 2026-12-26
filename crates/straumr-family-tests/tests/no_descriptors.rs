@@ -111,7 +111,7 @@ fn a_host_without_descriptors_blames_itself() {
         for _ in 0..2 {
             let error = connector.connect_blocking(&target).err().unwrap();
             assert!(is_local(error.error()), "{:?}", error.error());
-            assert!(error.earlier().is_empty());
+            assert!(error.others().is_empty());
         }
 
         let url = format!("ws://{NOBODY}/");

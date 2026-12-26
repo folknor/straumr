@@ -19,7 +19,7 @@ impl From<&Route> for RouteTaken {
     }
 }
 
-/// A route that was given up for the next.
+/// A route that was tried and did not lead to a connection.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct FailedRoute {
@@ -27,15 +27,15 @@ pub struct FailedRoute {
     pub error: Error,
 }
 
-/// The route that a connection has, or was tried, and those before it.
+/// The route that a connection has, and those that were tried before it.
 #[derive(Clone)]
 pub(crate) struct Way {
     pub route: RouteTaken,
-    pub earlier: Arc<Vec<FailedRoute>>,
+    pub others: Arc<Vec<FailedRoute>>,
 }
 impl Way {
     pub fn failed(self, error: Error) -> ConnectError {
-        ConnectError::new(error, Some(self.route), self.earlier)
+        ConnectError::new(error, Some(self.route), self.others)
     }
 }
 
@@ -49,19 +49,19 @@ pub struct ConnectError(Box<Inner>);
 struct Inner {
     error: Error,
     route: Option<RouteTaken>,
-    earlier: Arc<Vec<FailedRoute>>,
+    others: Arc<Vec<FailedRoute>>,
 }
 
 impl ConnectError {
     pub(crate) fn new(
         error: Error,
         route: Option<RouteTaken>,
-        earlier: Arc<Vec<FailedRoute>>,
+        others: Arc<Vec<FailedRoute>>,
     ) -> Self {
         Self(Box::new(Inner {
             error,
             route,
-            earlier,
+            others,
         }))
     }
     /// Before any route was chosen.
@@ -73,7 +73,7 @@ impl ConnectError {
     pub fn error(&self) -> &Error {
         &self.0.error
     }
-    /// The same without the route and the earlier ones.
+    /// The same without the route and the other ones.
     pub fn into_error(self) -> Error {
         self.0.error
     }
@@ -83,9 +83,13 @@ impl ConnectError {
     pub fn route(&self) -> Option<&RouteTaken> {
         self.0.route.as_ref()
     }
-    /// The routes that were tried and given up before, the first one first.
-    pub fn earlier(&self) -> &[FailedRoute] {
-        &self.0.earlier
+    /// The other routes that were tried, in the order in which they were. Most often all
+    /// came before the one that [`Self::error`] is about. One that comes after it failed
+    /// to make up for that error: a proxy that was asked later than the
+    /// [`Resolver`](crate::Resolver) has it, because of what is remembered of proxies that
+    /// did not answer.
+    pub fn others(&self) -> &[FailedRoute] {
+        &self.0.others
     }
     /// As [`Error::tls`] of [`Self::error`].
     pub fn tls(&self) -> Option<(TlsPeer, &straumr_tls::tls::Error)> {
@@ -97,23 +101,23 @@ impl fmt::Debug for ConnectError {
         f.debug_struct("ConnectError")
             .field("error", &self.0.error)
             .field("route", &self.0.route)
-            .field("earlier", &self.0.earlier)
+            .field("others", &self.0.others)
             .finish()
     }
 }
 impl fmt::Display for ConnectError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let earlier = self.0.earlier.len();
+        let others = self.0.others.len();
         f.write_str(match self.0.route {
-            None if earlier == 0 => "no route to the target could be tried",
+            None if others == 0 => "no route to the target could be tried",
             None => "no further route to the target could be tried",
             Some(RouteTaken::Direct) => "the direct connection failed",
             Some(RouteTaken::Proxy(_)) => "the connection through the proxy failed",
         })?;
-        match earlier {
+        match others {
             0 => Ok(()),
-            1 => f.write_str(", and another one had failed before"),
-            n => write!(f, ", and {n} others had failed before"),
+            1 => f.write_str(", and so did another one"),
+            n => write!(f, ", and so did {n} others"),
         }
     }
 }

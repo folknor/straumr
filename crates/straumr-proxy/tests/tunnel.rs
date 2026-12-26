@@ -1011,7 +1011,7 @@ fn a_failure_names_its_route_and_those_before_it() {
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let log = Arc::clone(&seen);
     let c = through(&[&first, "direct"]).on_failure(move |_, e| {
-        let tried = (e.route().cloned(), e.earlier().len());
+        let tried = (e.route().cloned(), e.others().len());
         log.lock().unwrap().push(tried);
     });
     let e = c.connect_blocking(&target).unwrap_err();
@@ -1024,13 +1024,11 @@ fn a_failure_names_its_route_and_those_before_it() {
             source: DialError::Unreachable(_),
         }
     ));
-    let [earlier] = e.earlier() else {
-        panic!("{e:?}")
-    };
+    let [other] = e.others() else { panic!("{e:?}") };
     let address = Proxy::parse(&first).unwrap().address();
-    assert_eq!(earlier.route, RouteTaken::Proxy(address));
+    assert_eq!(other.route, RouteTaken::Proxy(address));
     assert!(matches!(
-        earlier.error,
+        other.error,
         Error::Dial {
             target: DialTarget::Proxy,
             ..
@@ -1040,7 +1038,7 @@ fn a_failure_names_its_route_and_those_before_it() {
     // The sentence names nobody, and nothing has the login.
     assert_eq!(
         e.to_string(),
-        "the direct connection failed, and another one had failed before"
+        "the direct connection failed, and so did another one"
     );
     assert!(!format!("{e:?}").contains("hunter2"));
     let own = std::error::Error::source(&e).unwrap();
@@ -1054,7 +1052,7 @@ fn a_failure_names_its_route_and_those_before_it() {
     let e = c.connect_blocking(&target).unwrap_err();
     assert!(matches!(e.error(), Error::Refused { .. }));
     assert!(matches!(e.route(), Some(RouteTaken::Proxy(p)) if p.port() == refusing.port()));
-    assert_eq!(e.earlier().len(), 1);
+    assert_eq!(e.others().len(), 1);
 
     // Nothing was chosen.
     let c = ProxyConnector::new(
@@ -1065,7 +1063,7 @@ fn a_failure_names_its_route_and_those_before_it() {
     let e = c
         .connect_blocking(&Target::parse("https://a.x/").unwrap())
         .unwrap_err();
-    assert!(e.route().is_none() && e.earlier().is_empty(), "{e:?}");
+    assert!(e.route().is_none() && e.others().is_empty(), "{e:?}");
 }
 
 /// The same byte is a reason to go on only where it means that the proxy could not

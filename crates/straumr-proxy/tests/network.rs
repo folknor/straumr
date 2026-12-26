@@ -35,6 +35,10 @@ struct Peer {
     takes: usize,
     /// It takes nothing and says nothing.
     full: bool,
+    /// It takes everything and says nothing.
+    mute: bool,
+    /// It has hung up.
+    gone: bool,
     reply: io::Cursor<Vec<u8>>,
     /// What reads fail with first.
     trouble: Vec<io::ErrorKind>,
@@ -46,6 +50,8 @@ impl Peer {
             heard: Heard::default(),
             takes: usize::MAX,
             full: false,
+            mute: false,
+            gone: false,
             reply: io::Cursor::new(reply.to_vec()),
             trouble: Vec::new(),
             reader: None,
@@ -59,7 +65,8 @@ impl AsyncRead for Peer {
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>> {
         let heard = self.heard.lock().unwrap();
-        let ready = !self.full && (heard.len() == self.takes || heard.ends_with(b"\r\n\r\n"));
+        let ready =
+            !self.full && !self.mute && (heard.len() == self.takes || heard.ends_with(b"\r\n\r\n"));
         drop(heard);
         if !ready {
             self.reader = Some(cx.waker().clone());
@@ -79,6 +86,9 @@ impl AsyncWrite for Peer {
     ) -> Poll<io::Result<usize>> {
         if self.full {
             return Poll::Pending;
+        }
+        if self.gone {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         let mut heard = self.heard.lock().unwrap();
         let n = buf.len().min(self.takes - heard.len());
@@ -545,14 +555,18 @@ fn a_local_socks_lookup_goes_through_the_network() {
 }
 /// Answers each message of an open SOCKS 5 proxy.
 fn open_socks(heard: &Heard) -> Dialling {
-    struct Socks(Heard, usize);
+    socks_that_says(heard, 0)
+}
+/// The same with this code for the target.
+fn socks_that_says(heard: &Heard, code: u8) -> Dialling {
+    struct Socks(Heard, usize, u8);
     impl AsyncRead for Socks {
         fn poll_read(
             mut self: Pin<&mut Self>,
             _: &mut Context<'_>,
             buf: &mut [u8],
         ) -> Poll<io::Result<usize>> {
-            let all = [5, 0, 5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+            let all = [5, 0, 5, self.2, 0, 1, 0, 0, 0, 0, 0, 0];
             let ready = if self.0.lock().unwrap().len() > 3 {
                 12
             } else {
@@ -580,8 +594,63 @@ fn open_socks(heard: &Heard) -> Dialling {
             Poll::Ready(Ok(()))
         }
     }
-    let stream = Socks(Arc::clone(heard), 0);
+    let stream = Socks(Arc::clone(heard), 0, code);
     Box::pin(async { Ok(NetworkStream::new(stream)) })
+}
+
+/// A proxy is asked for the second address of an origin on a new connection. Somebody else
+/// finds it down before that is there. It answers on it, which is news to all.
+#[test]
+fn an_answer_is_news_on_every_connection() {
+    let there = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (count, open_now) = (AtomicUsize::new(0), Arc::clone(&there));
+    let fake = Fake::with(
+        |ask| {
+            let addresses = ["192.0.2.7:9", "192.0.2.8:9"].map(|a| a.parse().unwrap());
+            let found = match ask.needs_address() {
+                true => Found::Addresses(addresses.to_vec()),
+                false => Found::ByName,
+            };
+            Box::pin(async { Ok(found) })
+        },
+        move |ask| {
+            if ask.host() == "b.test" {
+                return open(Peer::new(OPEN));
+            }
+            let heard = Heard::default();
+            match count.fetch_add(1, SeqCst) {
+                // The host is unreachable.
+                0 => socks_that_says(&heard, 4),
+                1 => {
+                    let there = Arc::clone(&open_now);
+                    Box::pin(async move {
+                        ask.trying(true)?;
+                        std::future::poll_fn(|_| match there.load(SeqCst) {
+                            true => Poll::Ready(()),
+                            false => Poll::Pending,
+                        })
+                        .await;
+                        open_socks(&heard).await
+                    })
+                }
+                2 => fails(DialError::Unreachable(
+                    io::ErrorKind::ConnectionRefused.into(),
+                )),
+                _ => open_socks(&heard),
+            }
+        },
+    );
+    let c = through(&["socks5://a.test", "http://b.test"], &fake);
+    let (target, other) = (origin(), Target::new("x", "192.0.2.9", 25).unwrap());
+    let mut first = Box::pin(c.connect(&target));
+    assert!(block_on(poll_once(&mut first)).is_none());
+    assert_eq!(fake.dialled(), ["a.test:1080", "a.test:1080"]);
+    block_on(c.connect(&other)).unwrap();
+    assert_eq!(fake.dialled(), ["a.test:1080", "b.test:80"]);
+    there.store(true, SeqCst);
+    assert!(block_on(poll_once(&mut first)).unwrap().is_ok());
+    block_on(c.connect(&other)).unwrap();
+    assert_eq!(fake.dialled(), ["a.test:1080"]);
 }
 
 /// This host is not looked up anywhere else, and an address not at all.
@@ -737,12 +806,13 @@ fn time_that_runs_out_is_judged_by_what_the_network_said() {
     assert_eq!(REFUSALS.load(SeqCst), 1);
 }
 
-/// The client gives less time than the connector would take. A proxy that is silent for a
-/// fair share of it goes behind the other one, and one that had too little of it does not.
+/// The client gives less time than the connector would take. A proxy that is silent for
+/// half of it goes behind the other one, after as many requests as it takes to be sure.
+/// Since that one refuses, it is still asked.
 #[test]
-fn silence_until_the_clients_deadline_counts_if_it_was_long_enough() {
+fn silence_until_the_clients_deadline_counts() {
     const BOTH: [&str; 2] = ["a.test:80", "b.test:80"];
-    for (seconds, next) in [(5, &BOTH[1..]), (2, &BOTH[..])] {
+    for (seconds, waits_for_it) in [(5, 1), (2, 2), (1, 3)] {
         let clock = HandClock::new();
         let share = Duration::from_secs(seconds) / 2;
         let (asked, waits) = std::sync::mpsc::channel();
@@ -774,11 +844,374 @@ fn silence_until_the_clients_deadline_counts_if_it_was_long_enough() {
             connect_timeout: share * 2,
             ..Config::default()
         });
-        for order in [&BOTH[..], next] {
+        for n in 0..=waits_for_it {
+            let mut order = BOTH;
+            if n == waits_for_it {
+                order.reverse();
+            }
             let error = c.send(get("http://o.test/")).err().unwrap();
             assert_eq!(error.kind(), ErrorKind::ProxyAuthenticationRequired);
             assert_eq!(fake.dialled(), order);
         }
+    }
+}
+
+/// `a.test` and `b.test` with ten seconds on a clock of the test's, and what each does.
+struct Two {
+    clock: Arc<HandClock>,
+    fake: Arc<Fake>,
+    connector: ProxyConnector,
+    peers: Arc<Mutex<[Does; 2]>>,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Does {
+    Open,
+    Refuse,
+    /// Connects and says nothing.
+    Mute,
+    /// The same, and all but a second of its time goes by before it has connected.
+    MuteTooLate,
+    /// Takes so many seconds.
+    OpenLater(u64),
+    /// Nobody answers its address.
+    Silent,
+    /// Connects and hangs up at once.
+    Close,
+    /// Hears a whole head first.
+    CloseLater,
+    /// Is not there.
+    Fail,
+    /// All of the time goes by, for the others as well.
+    Hang,
+}
+impl Two {
+    fn new(routes: &[&str], a: Does, b: Does) -> Self {
+        let clock = HandClock::new();
+        let peers = Arc::new(Mutex::new([a, b]));
+        let (does, hand) = (Arc::clone(&peers), Arc::clone(&clock));
+        let fake = Fake::new(move |ask| {
+            let does = does.lock().unwrap()[usize::from(ask.host() == "b.test")];
+            let until = |ask: Dial, left: Duration, peer: Peer| -> Dialling {
+                Box::pin(async move {
+                    ask.trying(true)?;
+                    std::future::poll_fn(|_| match ask.cutoff().left() > left {
+                        true => Poll::Pending,
+                        false => Poll::Ready(()),
+                    })
+                    .await;
+                    Ok(NetworkStream::new(peer))
+                })
+            };
+            let mute = || Peer {
+                mute: true,
+                ..Peer::new(b"")
+            };
+            match does {
+                Does::Open => open(Peer::new(OPEN)),
+                Does::Refuse => open(Peer::new(b"HTTP/1.1 403 No\r\n\r\n")),
+                Does::Mute => open(mute()),
+                Does::MuteTooLate => until(ask, Duration::from_secs(1), mute()),
+                Does::Silent => Box::pin(async move {
+                    ask.trying(true)?;
+                    std::future::pending().await
+                }),
+                Does::OpenLater(seconds) => {
+                    let left = ask.cutoff().left() - Duration::from_secs(seconds);
+                    until(ask, left, Peer::new(OPEN))
+                }
+                Does::Close => open(Peer {
+                    gone: true,
+                    ..Peer::new(b"")
+                }),
+                Does::CloseLater => open(Peer::new(b"")),
+                Does::Fail => fails(DialError::Unreachable(
+                    io::ErrorKind::ConnectionRefused.into(),
+                )),
+                Does::Hang => {
+                    let hand = Arc::clone(&hand);
+                    Box::pin(async move {
+                        ask.trying(true)?;
+                        hand.slip(Duration::from_secs(60));
+                        Err(DialError::Expired)
+                    })
+                }
+            }
+        });
+        let routes = routes.iter().map(|p| match *p {
+            "direct" => Route::Direct,
+            p => Route::Proxy(Proxy::parse(p).unwrap()),
+        });
+        let connector =
+            ProxyConnector::new_with_clock(Resolver::routes(routes.collect()), clock.handle())
+                .with_timeout(Duration::from_secs(10))
+                .with_network(Arc::<Fake>::clone(&fake) as Arc<dyn Network>);
+        Self {
+            clock,
+            fake,
+            connector,
+            peers,
+        }
+    }
+    fn now(&self, a: Does, b: Does) {
+        *self.peers.lock().unwrap() = [a, b];
+    }
+    /// A connection, with time that goes by where it waits. Then whom it has asked.
+    fn connect(
+        &self,
+        host: &str,
+        waits: &[u64],
+    ) -> (
+        Result<straumr_proxy::Tunnel, straumr_proxy::ConnectError>,
+        String,
+    ) {
+        let target = Target::new("x", host, 25).unwrap();
+        let mut connect = Box::pin(self.connector.connect(&target));
+        for millis in waits {
+            assert!(block_on(poll_once(&mut connect)).is_none(), "{host}");
+            self.clock.advance(Duration::from_millis(*millis));
+        }
+        let done = block_on(poll_once(&mut connect)).expect("it still waits");
+        let asked = self.fake.dialled().join(" ");
+        (done, asked.replace(".test:80", "").replace(":25", ""))
+    }
+    /// The same if it opens.
+    fn asked(&self, host: &str, waits: &[u64]) -> String {
+        let (done, asked) = self.connect(host, waits);
+        done.unwrap();
+        asked
+    }
+}
+const HTTP: [&str; 2] = ["http://a.test", "http://b.test"];
+const HALF: &[u64] = &[5000];
+
+/// The proxy takes connections and does not answer for a target that the other one opens.
+/// For that one alone the other goes first, until the proxy has answered for it or the
+/// time is up.
+#[test]
+fn a_proxy_that_does_not_answer_for_a_target_goes_behind_for_it() {
+    use Does::*;
+    let two = Two::new(&HTTP, Mute, Open);
+    assert_eq!(two.asked("o", HALF), "a b");
+    assert_eq!(two.asked("o", &[]), "b");
+    // Nobody knows whether it was the proxy.
+    assert_eq!(two.asked("other", HALF), "a b");
+    two.now(Open, Open);
+    assert_eq!(two.asked("third", &[]), "a");
+    assert_eq!(two.asked("o", &[]), "b");
+    // The one that goes first fails, and so the other is asked and answers.
+    two.now(Open, Fail);
+    assert_eq!(two.asked("o", &[]), "b a");
+    two.clock.advance(Duration::from_secs(300));
+    two.now(Open, Open);
+    assert_eq!(two.asked("other", &[]), "a");
+
+    // An answer to somebody who asks it first is enough, and so is a failure of the other
+    // one, although it does not answer then either.
+    for answers in [true, false] {
+        let two = Two::new(&HTTP, Mute, Open);
+        assert_eq!(two.asked("o", HALF), "a b");
+        if answers {
+            two.now(Refuse, Open);
+            let first = two.connector.clone().with_down_ttl(Duration::ZERO);
+            let target = Target::new("x", "o", 25).unwrap();
+            why(block_on(first.connect(&target)));
+            assert_eq!(two.fake.dialled(), ["a.test:80"]);
+        } else {
+            two.now(Mute, Refuse);
+            let (failed, asked) = two.connect("o", HALF);
+            assert!(failed.is_err());
+            assert_eq!(asked, "b a");
+        }
+        two.now(Open, Open);
+        assert_eq!(two.asked("o", &[]), "a", "{answers}");
+    }
+}
+
+/// Where a request could be forwarded, the proxies that do not forward are asked for a
+/// tunnel all the same, and what they do is remembered. One that forwards has opened
+/// nothing by being there.
+#[test]
+fn a_tunnel_is_one_also_where_others_forward() {
+    use straumr_http::{Connector, Cutoff, Driver, OriginHost, Protocol};
+    let tunnels = |url: &str| {
+        let proxy = Proxy::parse(url).unwrap();
+        Route::Proxy(proxy.with_header("X-Only", "connect").unwrap())
+    };
+    let forwards = |url: &str| Route::Proxy(Proxy::parse(url).unwrap());
+    for (second, then) in [
+        (tunnels(HTTP[1]), "b.test:80"),
+        (forwards(HTTP[1]), "a.test:80"),
+    ] {
+        let two = Two::new(&HTTP, Does::Mute, Does::Open);
+        let network = Arc::<Fake>::clone(&two.fake) as Arc<dyn Network>;
+        let routes = Resolver::routes(vec![tunnels(HTTP[0]), second]);
+        let connector = ProxyConnector::new_with_clock(routes, two.clock.handle());
+        let connector = HttpConnector::new(connector.with_network(network)).forward_http();
+        let connect = || {
+            connector.connect(straumr_http::Target {
+                origin: OriginHost::from_url("http://o.test/".parse().unwrap()).unwrap(),
+                address: None,
+                preferred_protocol: Protocol::Http1,
+                options: straumr_http::DialOptions::default(),
+                driver: Driver::Blocking,
+                deadline: Cutoff::after(two.clock.handle(), Duration::from_secs(8)),
+                requirement: straumr_http::RouteRequirement::Any,
+            })
+        };
+        let mut first = connect();
+        assert!(block_on(poll_once(&mut first)).is_none());
+        two.clock.advance(Duration::from_secs(4));
+        assert!(block_on(poll_once(&mut first)).unwrap().is_ok());
+        assert_eq!(two.fake.dialled(), ["a.test:80", "b.test:80"]);
+        two.now(Does::Open, Does::Open);
+        assert!(block_on(poll_once(connect())).unwrap().is_ok());
+        assert_eq!(two.fake.dialled(), [then]);
+    }
+}
+
+/// Two attempts begin at almost the same time, and one waits for the other's turn with
+/// the password. Then they were silent one after the other.
+#[test]
+fn a_turn_with_a_login_comes_before_the_wait_for_the_proxy() {
+    use Does::*;
+    let mut two = Two::new(&["http://u:p@a.test", HTTP[1]], Silent, Open);
+    two.connector = two.connector.with_timeout(Duration::from_secs(2));
+    let target = origin();
+    let mut first = Box::pin(two.connector.connect(&target));
+    assert!(block_on(poll_once(&mut first)).is_none());
+    two.clock.advance(Duration::from_millis(500));
+    let mut second = Box::pin(two.connector.connect(&target));
+    assert!(block_on(poll_once(&mut second)).is_none());
+    assert_eq!(two.fake.dialled(), ["a.test:80"]);
+    two.clock.advance(Duration::from_millis(500));
+    assert!(block_on(poll_once(&mut first)).unwrap().is_ok());
+    assert_eq!(two.fake.dialled(), ["b.test:80"]);
+    assert!(block_on(poll_once(&mut second)).is_none());
+    assert_eq!(two.fake.dialled(), ["a.test:80"]);
+    two.clock.advance(Duration::from_millis(500));
+    assert!(block_on(poll_once(&mut second)).unwrap().is_ok());
+    assert_eq!(two.fake.dialled(), ["b.test:80"]);
+    assert_eq!(two.asked("o", &[]), "b");
+}
+
+/// Then it can be the origin that is silent, or there was no time to answer in, or the
+/// proxy has said something in its way.
+#[test]
+fn silence_for_a_target_needs_another_proxy_that_does_better() {
+    use Does::*;
+    let http = &HTTP[..];
+    for (routes, a, b, waits) in [
+        (http, Mute, Mute, &[5000, 5000][..]),
+        (http, Mute, Refuse, HALF),
+        (http, Mute, Close, HALF),
+        // It was not silent for longer than the other one took.
+        (http, MuteTooLate, OpenLater(1), &[4000, 1000, 1000]),
+        (http, MuteTooLate, OpenLater(2), &[4000, 1000, 2000]),
+        (http, Close, Open, &[]),
+        (http, CloseLater, Open, &[]),
+        (&["http://a.test", "direct"], Mute, Open, HALF),
+    ] {
+        let two = Two::new(routes, a, b);
+        drop(two.connect("o", waits));
+        two.now(Open, Open);
+        assert_eq!(two.asked("o", &[]), "a", "{routes:?} {waits:?}");
+    }
+    // The same with enough time for it.
+    let two = Two::new(http, Mute, OpenLater(1));
+    assert_eq!(two.asked("o", &[5000, 1000]), "a b");
+    two.now(Open, Open);
+    assert_eq!(two.asked("o", &[]), "b");
+}
+
+/// The greeting of SOCKS 5 is the same for every target, so silence is about the proxy, and
+/// so is a connection that it closes.
+#[test]
+fn a_socks_proxy_that_does_not_greet_is_down() {
+    use Does::*;
+    // Addresses, since the schemes without a letter look a name up here.
+    let targets = ["192.0.2.1", "192.0.2.2"];
+    let new = |scheme, does| Two::new(&[&format!("{scheme}://a.test"), HTTP[1]], does, Open);
+    for scheme in ["socks5", "socks5h", "socks4", "socks4a"] {
+        for (does, waits) in [(Mute, HALF), (Close, &[][..])] {
+            let two = new(scheme, does);
+            assert_eq!(two.asked(targets[0], waits), "a.test:1080 b");
+            let (waits, asked) = if scheme.starts_with("socks5") {
+                (&[][..], "b")
+            } else {
+                // It was asked for a target at once.
+                (waits, "a.test:1080 b")
+            };
+            assert_eq!(two.asked(targets[1], waits), asked, "{scheme}");
+        }
+    }
+    // Under a short limit of the connector's own it takes two of them, although the proxy
+    // has accepted a connection in between. For whoever has more time it is not down.
+    let mut two = new("socks5h", Mute);
+    let ten = two.connector.clone();
+    two.connector = ten.clone().with_timeout(Duration::from_secs(2));
+    assert_eq!(two.asked("o", &[1000]), "a.test:1080 b");
+    assert_eq!(two.asked("other", &[1000]), "a.test:1080 b");
+    assert_eq!(two.asked("third", &[]), "b");
+    two.connector = ten;
+    assert_eq!(two.asked("third", HALF), "a.test:1080 b");
+}
+
+/// A proxy that was put behind another one, for what is remembered of it, still has its
+/// turn if that one refuses. Whoever comes after the refusal has none, as ever.
+#[test]
+fn a_refusal_leaves_the_proxies_that_were_passed_over() {
+    use Does::*;
+    const ROUTES: [&str; 3] = [HTTP[0], HTTP[1], "direct"];
+    let two = Two::new(&ROUTES, Fail, Open);
+    assert_eq!(two.asked("o", &[]), "a b");
+    two.now(Open, Refuse);
+    let (tunnel, asked) = two.connect("o", &[]);
+    let tunnel = tunnel.unwrap();
+    assert_eq!(asked, "b a");
+    let is = |route: &RouteTaken, url: &str| {
+        *route == RouteTaken::Proxy(Proxy::parse(url).unwrap().address())
+    };
+    assert!(is(tunnel.route(), HTTP[0]));
+    let [refused] = tunnel.earlier() else {
+        panic!("{:?}", tunnel.earlier());
+    };
+    assert!(is(&refused.route, HTTP[1]));
+    assert!(matches!(refused.error, Error::Refused { .. }));
+    // It has answered, and is the first again. Then its own refusal ends the search.
+    two.now(Refuse, Open);
+    let (refused, asked) = two.connect("o", &[]);
+    assert!(refused.is_err());
+    assert_eq!(asked, "a");
+
+    // It does not make up for the refusal, which is what is told then, also if all of the
+    // time is gone.
+    for (does, waits) in [(Fail, &[][..]), (Mute, &[3334]), (Hang, &[])] {
+        let two = Two::new(&ROUTES, Fail, Open);
+        two.asked("o", &[]);
+        two.now(does, Refuse);
+        let (error, asked) = two.connect("o", waits);
+        let error = error.unwrap_err();
+        assert_eq!(asked, "b a");
+        assert!(matches!(error.error(), Error::Refused { .. }), "{error:?}");
+        assert!(is(error.route().unwrap(), HTTP[1]));
+        let [other] = error.others() else {
+            panic!("{error:?}");
+        };
+        assert!(is(&other.route, HTTP[0]));
+    }
+
+    // Two were passed over. The first of them to answer decides, or the lack of time.
+    let three = [HTTP[0], "http://a.test:81", HTTP[1], "direct"];
+    for (does, asked_then) in [(Refuse, "b a"), (Fail, "b a a.test:81"), (Hang, "b a")] {
+        let two = Two::new(&three, Fail, Open);
+        assert_eq!(two.asked("o", &[]), "a a.test:81 b");
+        two.now(does, Refuse);
+        let (error, asked) = two.connect("o", &[]);
+        assert_eq!(asked, asked_then);
+        let error = error.unwrap_err();
+        assert!(matches!(error.error(), Error::Refused { .. }), "{error:?}");
+        let decided = if does == Refuse { HTTP[0] } else { HTTP[1] };
+        assert!(is(error.route().unwrap(), decided), "{error:?}");
     }
 }
 
@@ -867,14 +1300,20 @@ fn another_network_begins_with_no_memory() {
         c.clone().with_network(network)
     };
     // The first is down and the second refuses the login. A clone knows it too: it has the
-    // second in front now, whose login it does not send.
+    // second in front now, whose login it does not send. That leaves the first, which can
+    // be there again.
     let learn = |c: &ProxyConnector| {
         assert!(matches!(
             why(block_on(c.connect(&origin()))),
             Error::AuthenticationRejected { remembered: false }
         ));
         assert_eq!(fake.dialled(), ["a.test:80", "b.test:80"]);
-        assert!(block_on(c.clone().check(&origin())).is_err());
+        assert!(block_on(c.clone().check(&origin())).is_ok());
+        assert!(matches!(
+            why(block_on(c.clone().connect(&origin()))),
+            Error::AuthenticationRejected { remembered: true }
+        ));
+        assert_eq!(fake.dialled(), ["a.test:80"]);
     };
     let before = anew();
     learn(&c);
@@ -956,6 +1395,7 @@ fn the_clients_resolver_says_whose_failure_a_lookup_is() {
         }
     }
     let (both, first) = (&["a.test", "b.test"][..], &["a.test"][..]);
+    let turned = &["b.test", "a.test"][..];
     for (answer, asked, again) in [
         (
             (|| Err(DialError::Local(io::ErrorKind::Other.into()))) as Answer,
@@ -967,13 +1407,13 @@ fn the_clients_resolver_says_whose_failure_a_lookup_is() {
             both,
             both,
         ),
-        // The proxy is down, and so the other one comes first.
-        (|| Ok(Vec::new()), both, &["b.test"]),
-        (|| Err(DialError::Expired), both, &["b.test"]),
+        // The proxy is down, and so the other one comes first, and fails on this side.
+        (|| Ok(Vec::new()), both, turned),
+        (|| Err(DialError::Expired), both, turned),
         (
             || Err(DialError::Silent(io::ErrorKind::TimedOut.into())),
             both,
-            &["b.test"],
+            turned,
         ),
     ] {
         let routes = ["http://a.test", "http://b.test"].map(|p| Proxy::parse(p).unwrap());
