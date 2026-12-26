@@ -89,6 +89,32 @@ struct Endpoint {
 }
 
 impl OriginHost {
+    /// Build the connector's URL from an HTTP scheme, a host with optional
+    /// port and a path with optional query. Returns `None` for invalid parts
+    /// or if URL normalization changes the host's identity. The connector
+    /// sees a normalized path, so keep the original target for the wire.
+    pub fn from_parts(scheme: Scheme, authority: &str, target: &str) -> Option<Self> {
+        let endpoint = straumr_http_core::Authority::parse(authority)?.endpoint();
+        if endpoint.empty_port || !target.starts_with('/') {
+            return None;
+        }
+        let target = straumr_http_core::OriginForm::parse(target)?;
+        // A leading // in the path must never replace the authority.
+        // budget: caller: the supplied authority and request target
+        let url = Url::parse(&format!(
+            "{}://{authority}{}",
+            scheme.as_str(),
+            target.as_str()
+        ))
+        .ok()?;
+        let origin = Self::from_url(url)?;
+        (endpoint
+            .host
+            .eq_ignore_ascii_case(&origin.authority().endpoint().host)
+            && origin.port() == endpoint.port.unwrap_or(scheme.transport().default_port()))
+        .then_some(origin)
+    }
+
     /// Bind the authority to this immutable URL before routing. All sessions
     /// and connector attempts for this hop share the same parsed endpoint.
     /// Returns `None` for schemes other than HTTP and HTTPS or invalid hosts.
@@ -548,6 +574,24 @@ mod tests {
     use crate::*;
     use futures_lite::future;
     use std::{sync::Arc, task::Poll};
+    #[test]
+    fn origin_parts_keep_the_authority_separate_from_the_target() {
+        use straumr_http_core::h2::conn::Scheme;
+        for (authority, target) in [
+            ("user@host", "/"),
+            ("host:", "/"),
+            ("host/path", "/"),
+            ("host", "*"),
+            ("host", "/#fragment"),
+            ("host", "/%xy"),
+            ("xn--a", "/"),
+        ] {
+            assert!(OriginHost::from_parts(Scheme::Https, authority, target).is_none());
+        }
+        let origin = OriginHost::from_parts(Scheme::Https, "A.test:8443", "//b.test/?q").unwrap();
+        assert_eq!(origin.url().as_str(), "https://a.test:8443//b.test/?q");
+    }
+
     #[test]
     fn origin_views_keep_wire_and_dial_identity() {
         for url in [

@@ -68,13 +68,34 @@ impl Scheme {
 /// assert_eq!((local.authority(), local.target()), ("[::1]:9222", "/"));
 /// # Ok::<(), straumr_ws::UrlError>(())
 /// ```
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone)]
 pub struct WsUrl {
     scheme: Scheme,
     host_len: usize,
     port: u16,
     authority: String,
     target: String,
+    #[cfg(feature = "dial")]
+    pub(crate) origin: straumr_http::OriginHost,
+}
+
+// Identity follows the wire spelling, including path segments that the
+// connector's URL normalizes away. The authority already includes the
+// port whenever the scheme does not imply it.
+impl PartialEq for WsUrl {
+    fn eq(&self, other: &Self) -> bool {
+        self.scheme == other.scheme
+            && self.authority == other.authority
+            && self.target == other.target
+    }
+}
+
+impl Eq for WsUrl {}
+
+impl std::hash::Hash for WsUrl {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (self.scheme, &self.authority, &self.target).hash(state);
+    }
 }
 
 /// Shows how long the target is: its path and its query can carry a token.
@@ -103,7 +124,9 @@ impl WsUrl {
     /// # Errors
     ///
     /// [`UrlError::InvalidScheme`] for an unsupported scheme and
-    /// a field-specific error for other malformed URLs.
+    /// a field-specific error for other malformed URLs. With `dial`, parsing
+    /// also builds the HTTP connector origin and returns [`UrlError::Connector`]
+    /// if the HTTP URL parser rejects a name such as `xn--a`.
     ///
     /// # Examples
     ///
@@ -191,47 +214,32 @@ impl WsUrl {
         if name == "." || name.ends_with("..") {
             return Err(UrlError::InvalidAuthority);
         }
+        let host_len = name.len();
+        // RFC 6455 section 4.1: the port only when it is not the default.
+        let authority = if port == default {
+            name
+        } else {
+            format!("{name}:{port}")
+        };
+        let target = if target.starts_with('/') {
+            target.to_owned()
+        } else {
+            format!("/{target}")
+        };
         Ok(Self {
             scheme,
-            host_len: name.len(),
+            host_len,
             port,
-            // RFC 6455 section 4.1: the port only when it is not the default.
-            authority: if port == default {
-                name
-            } else {
-                format!("{name}:{port}")
-            },
-            target: if target.starts_with('/') {
-                target.to_owned()
-            } else {
-                format!("/{target}")
-            },
+            #[cfg(feature = "dial")]
+            origin: straumr_http::OriginHost::from_parts(
+                scheme.transport().into(),
+                &authority,
+                &target,
+            )
+            .ok_or(UrlError::Connector)?,
+            authority,
+            target,
         })
-    }
-
-    /// Project the validated components into the connector's HTTP URL.
-    /// HostPort excludes escaped names and noncanonical numeric hosts.
-    /// Parse only the validated authority and explicit port. Set the path
-    /// and query separately to keep the routing and wire views distinct.
-    #[cfg(feature = "dial")]
-    pub(crate) fn connector_url(&self) -> Result<straumr_http::Url, UrlError> {
-        let scheme = match self.scheme {
-            Scheme::Ws => "http",
-            Scheme::Wss => "https",
-        };
-        let host = &self.authority[..self.host_len];
-        // budget: caller: the validated host and a fixed scheme and port
-        let base = format!("{scheme}://{host}:{}/", self.port);
-        let mut url = straumr_http::Url::parse(&base).map_err(|_| UrlError::Connector)?;
-        let (path, query) = self
-            .target
-            .split_once('?')
-            .map_or((self.target.as_str(), None), |(path, query)| {
-                (path, Some(query))
-            });
-        url.set_path(path);
-        url.set_query(query);
-        Ok(url)
     }
 
     /// The WebSocket scheme.

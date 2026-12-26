@@ -328,10 +328,7 @@ impl Dialer {
         let client = ClientOpening::with_entropy(handshake, url.authority(), url.target(), source)
             .map_err(opening_error)?;
         let target = Target {
-            origin: straumr_http::OriginHost::from_url(
-                url.connector_url().map_err(DialError::Url)?,
-            )
-            .ok_or(DialError::Url(crate::UrlError::Connector))?,
+            origin: url.origin,
             address: self.address,
             preferred_protocol: Protocol::Http1,
             options: self.options.clone(),
@@ -1589,6 +1586,11 @@ mod tests {
     use super::*;
 
     #[test]
+    fn connector_rejection_is_a_parse_error() {
+        assert_eq!(WsUrl::parse("ws://xn--a/"), Err(crate::UrlError::Connector));
+    }
+
+    #[test]
     fn connector_receives_normalized_http_components() {
         for (ws, http) in [
             ("ws://A.example/x?y", "http://a.example/x?y"),
@@ -1606,8 +1608,8 @@ mod tests {
             ),
             ("wss://[::1]:80?next=//b", "https://[::1]:80/?next=//b"),
         ] {
-            let mapped = WsUrl::parse(ws).unwrap().connector_url();
-            assert_eq!(mapped.unwrap().as_str(), http);
+            let mapped = WsUrl::parse(ws).unwrap().origin;
+            assert_eq!(mapped.url().as_str(), http);
         }
     }
 
@@ -1621,14 +1623,8 @@ mod tests {
             ("ws://127.0.0.1:8888//x", "//x"),
         ] {
             let ws = WsUrl::parse(input).unwrap();
-            let mapped = ws.connector_url().unwrap();
-            assert_eq!(mapped.port_or_known_default(), Some(ws.port()));
-            assert!(
-                straumr_http::OriginHost::from_url(mapped)
-                    .unwrap()
-                    .dial_host()
-                    .eq_ignore_ascii_case(ws.host())
-            );
+            assert_eq!(ws.origin.url().port_or_known_default(), Some(ws.port()));
+            assert!(ws.origin.dial_host().eq_ignore_ascii_case(ws.host()));
             let mut request = Vec::new();
             ClientHandshake::with_nonce([0; 16])
                 .write_request(ws.authority(), ws.target(), &mut request)
