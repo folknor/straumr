@@ -7,7 +7,7 @@ mod drivers;
 #[path = "../../../crates/straumr-ws/tests/common/masks.rs"]
 mod masks;
 
-use straumr_fuzz_engine::Target;
+use straumr_fuzz_engine::{Marks, Seed, Target};
 
 use std::{
     io::{self, Read, Write},
@@ -22,7 +22,7 @@ use straumr_ws::{
 
 /// Every header that decodes encodes to the same bytes, and every prefix of it
 /// asks for more.
-fn frame_header(data: &[u8]) {
+fn frame_header(data: &[u8], marks: &mut Marks) {
     if let Ok(Some((header, len))) = FrameHeader::decode(data) {
         let mut out = Vec::new();
         header.encode(&mut out).expect("an accepted header encodes");
@@ -31,6 +31,7 @@ fn frame_header(data: &[u8]) {
         for cut in 0..len {
             assert!(matches!(FrameHeader::decode(&data[..cut]), Ok(None)));
         }
+        marks.reached("header");
     }
 }
 
@@ -42,6 +43,12 @@ enum Seen {
     Pong(Vec<u8>),
     Close(Option<(u16, String)>),
     Error(WsError),
+}
+
+impl Seen {
+    fn is_message(&self) -> bool {
+        matches!(self, Self::Text(_) | Self::Binary(_))
+    }
 }
 
 /// Feeds `pieces`, polling between, with the output drained after each event.
@@ -86,7 +93,7 @@ fn run(conn: &mut Connection, pieces: &[&[u8]], all: bool) -> (Vec<Seen>, Vec<u8
 
 /// The same events and output however the input is cut, whole frames out, and
 /// memory within the budgets.
-fn connection(data: &[u8], make: fn(u8) -> Connection) {
+fn connection(data: &[u8], marks: &mut Marks, make: fn(u8) -> Connection) {
     let Some((&select, data)) = data.split_first() else {
         return;
     };
@@ -122,27 +129,31 @@ fn connection(data: &[u8], make: fn(u8) -> Connection) {
     assert_eq!(whole, run(&mut make(), &pieces, false), "in pieces");
     assert_eq!(whole, run(&mut make(), &[data], true), "feed_all");
     assert_eq!(whole, run(&mut make(), &pieces, true), "feed_all in pieces");
+    if whole.0.iter().any(Seen::is_message) {
+        marks.reached("message");
+    }
     let mut out = &whole.1[..];
     while !out.is_empty() {
         let (h, n) = FrameHeader::decode(out).unwrap().expect("whole frames");
         out = &out[n + usize::try_from(h.payload_len).unwrap()..];
+        marks.reached("answer");
     }
     if select % 3 == 0 {
         assert!(conn.memory_in_use() as u64 <= 256 + 500 + 300 + Limits::CONTROL_HEADROOM + 4096);
     }
 }
 
-fn connection_server(data: &[u8]) {
-    connection(data, |_| Connection::server());
+fn connection_server(data: &[u8], marks: &mut Marks) {
+    connection(data, marks, |_| Connection::server());
 }
 
-fn connection_client(data: &[u8]) {
-    connection(data, |select| masks::client([select; 32]));
+fn connection_client(data: &[u8], marks: &mut Marks) {
+    connection(data, marks, |select| masks::client([select; 32]));
 }
 
 /// A sequence of calls, input, and ticks: a refused call changes nothing, the
 /// state only moves forward, and the output stays within its budget.
-fn connection_api(data: &[u8]) {
+fn connection_api(data: &[u8], marks: &mut Marks) {
     let Some((&first, mut rest)) = data.split_first() else {
         return;
     };
@@ -215,6 +226,9 @@ fn connection_api(data: &[u8]) {
                 Ok(())
             }
         };
+        if result.is_ok() && conn.output().len() > before_out.len() {
+            marks.reached("sent");
+        }
         if result.is_err_and(|e| e.close_code().is_none()) {
             assert_eq!(conn.output(), &before_out[..], "a refused call wrote");
             assert_eq!(conn.state(), before_state);
@@ -232,7 +246,7 @@ fn connection_api(data: &[u8]) {
 }
 
 /// The resumable reader agrees with the one-shot one.
-fn server_head(data: &[u8]) {
+fn server_head(data: &[u8], marks: &mut Marks) {
     let Some((&step, bytes)) = data.split_first() else {
         return;
     };
@@ -252,14 +266,16 @@ fn server_head(data: &[u8]) {
     );
     if let Ok(Some((h, len))) = got {
         assert!(len <= end && !h.host().is_empty());
+        marks.reached("request");
         let mut out = Vec::new();
         if let Ok(decision) = AcceptPolicy::new().check(&h) {
             decision.write_response(&mut out);
+            marks.reached("accepted");
         }
     }
 }
 
-fn client_head(data: &[u8]) {
+fn client_head(data: &[u8], marks: &mut Marks) {
     let client = ClientHandshake::with_nonce(*b"the sample nonce")
         .with_protocols(&["chat", "v2"])
         .unwrap();
@@ -278,12 +294,13 @@ fn client_head(data: &[u8]) {
                 .to_ascii_lowercase()
                 .contains("\r\nsec-websocket-extensions:")
         );
+        marks.reached("opened");
     }
 }
 
 /// Only web origins are let in, and an entry of the list always is, unless the
 /// Host is one that no policy accepts.
-fn origin_policy(data: &[u8]) {
+fn origin_policy(data: &[u8], marks: &mut Marks) {
     let text = String::from_utf8_lossy(data);
     let mut parts = text.splitn(3, '\n');
     let entry = parts.next().unwrap_or("");
@@ -304,6 +321,10 @@ fn origin_policy(data: &[u8]) {
     if let Ok(list) = OriginPolicy::allow(&[entry]) {
         let permitted = list.permits(origin, host);
         assert!((web && valid_host) || !permitted);
+        // Whoever says nothing about the origin is no browser.
+        if permitted && origin.is_some() {
+            marks.reached("permitted");
+        }
         assert!(
             permitted || !valid_host || origin != Some(entry),
             "{entry:?}"
@@ -312,7 +333,7 @@ fn origin_policy(data: &[u8]) {
 }
 
 /// A key is accepted exactly when it is the base64 of 16 bytes.
-fn handshake_key(data: &[u8]) {
+fn handshake_key(data: &[u8], marks: &mut Marks) {
     let fields = [
         ("Host", &b"a"[..]),
         ("Upgrade", b"websocket"),
@@ -346,10 +367,13 @@ fn handshake_key(data: &[u8]) {
         ServerHandshake::from_request(&straumr_ws::Method::GET, "/", fields).map(|_| ()),
         expected
     );
+    if canonical {
+        marks.reached("key");
+    }
 }
 
 /// What a URL gives back parses to the same URL, and can be asked for.
-fn url(data: &[u8]) {
+fn url(data: &[u8], marks: &mut Marks) {
     let Ok(u) = WsUrl::parse(&String::from_utf8_lossy(data)) else {
         return;
     };
@@ -370,6 +394,7 @@ fn url(data: &[u8]) {
         Ok(Some((h, _))) => assert_eq!((h.host(), h.target()), (u.authority(), u.target())),
         other => assert!(u.target().starts_with("//"), "{other:?}"),
     }
+    marks.reached("url");
 }
 
 struct Memory<'a>(&'a [u8]);
@@ -396,7 +421,7 @@ impl Write for Memory<'_> {
 /// Against tungstenite. One sequence is a prefix of the other: ws-net's engine
 /// stops at the first bad byte of a text and at a length that is not minimal,
 /// tungstenite later or not at all.
-fn differential(data: &[u8]) {
+fn differential(data: &[u8], marks: &mut Marks) {
     use tungstenite::{
         Message as Theirs,
         protocol::{Role, WebSocket, WebSocketConfig},
@@ -424,6 +449,9 @@ fn differential(data: &[u8]) {
     }
     let common = ours.len().min(theirs.len());
     assert_eq!(ours[..common], theirs[..common]);
+    if ours[..common].iter().any(Seen::is_message) {
+        marks.reached("message");
+    }
 }
 
 const REQUEST: &[u8] = b"\x07GET /chat HTTP/1.1\r\nHost: a.example:80\r\nUpgrade: websocket\r\n\
@@ -477,58 +505,103 @@ const URL_WORDS: &[&[u8]] = &[
 ];
 
 const TARGETS: &[Target] = &[
-    ("frame_header", frame_header, FRAME_WORDS, b"\x81\x05"),
-    (
-        "connection_server",
-        connection_server,
-        FRAME_WORDS,
-        b"\x00\x81\x81\0\0\0\0a",
-    ),
-    (
-        "connection_client",
-        connection_client,
-        FRAME_WORDS,
-        b"\x00\x81\x01a",
-    ),
-    (
-        "connection_api",
-        connection_api,
-        FRAME_WORDS,
-        b"\x20\x00\x03abc",
-    ),
-    ("server_head", server_head, HEAD_WORDS, REQUEST),
-    ("client_head", client_head, HEAD_WORDS, RESPONSE),
-    (
-        "origin_policy",
-        origin_policy,
-        URL_WORDS,
-        b"https://a.example\nhttps://a.example\na.example",
-    ),
-    (
-        "handshake_key",
-        handshake_key,
-        &[b"==", b"="],
-        b"dGhlIHNhbXBsZSBub25jZQ==",
-    ),
-    ("url", url, URL_WORDS, b"wss://a.example:8443/x?y=%20"),
-    (
-        "differential",
-        differential,
-        FRAME_WORDS,
-        b"\x81\x81\0\0\0\0a",
-    ),
-    (
-        "blocking_driver",
-        drivers::blocking,
-        FRAME_WORDS,
-        b"\x03\x10\x80\x30\xff\x81\x81\0\0\0\0a",
-    ),
-    (
-        "async_driver",
-        drivers::async_driver,
-        FRAME_WORDS,
-        b"\x03\x10\x80\x30\xff\x81\x81\0\0\0\0a",
-    ),
+    Target {
+        name: "frame_header",
+        run: frame_header,
+        words: FRAME_WORDS,
+        seeds: || vec![Seed::new("text", b"\x81\x05", &["header"])],
+        mutate: None,
+    },
+    Target {
+        name: "connection_server",
+        run: connection_server,
+        words: FRAME_WORDS,
+        seeds: || {
+            vec![
+                Seed::new("text", b"\x00\x81\x81\0\0\0\0a", &["message"]),
+                Seed::new("ping", b"\x00\x89\x81\0\0\0\0a", &["answer"]),
+            ]
+        },
+        mutate: None,
+    },
+    Target {
+        name: "connection_client",
+        run: connection_client,
+        words: FRAME_WORDS,
+        seeds: || {
+            vec![
+                Seed::new("text", b"\x00\x81\x01a", &["message"]),
+                Seed::new("ping", b"\x00\x89\x01a", &["answer"]),
+            ]
+        },
+        mutate: None,
+    },
+    Target {
+        name: "connection_api",
+        run: connection_api,
+        words: FRAME_WORDS,
+        seeds: || vec![Seed::new("a text", b"\x20\x00\x03abc", &["sent"])],
+        mutate: None,
+    },
+    Target {
+        name: "server_head",
+        run: server_head,
+        words: HEAD_WORDS,
+        seeds: || vec![Seed::new("request", REQUEST, &["request", "accepted"])],
+        mutate: None,
+    },
+    Target {
+        name: "client_head",
+        run: client_head,
+        words: HEAD_WORDS,
+        seeds: || vec![Seed::new("response", RESPONSE, &["opened"])],
+        mutate: None,
+    },
+    Target {
+        name: "origin_policy",
+        run: origin_policy,
+        words: URL_WORDS,
+        seeds: || {
+            let listed = b"https://a.example\nhttps://a.example\na.example";
+            vec![Seed::new("listed", listed, &["permitted"])]
+        },
+        mutate: None,
+    },
+    Target {
+        name: "handshake_key",
+        run: handshake_key,
+        words: &[b"==", b"="],
+        seeds: || vec![Seed::new("RFC 6455", b"dGhlIHNhbXBsZSBub25jZQ==", &["key"])],
+        mutate: None,
+    },
+    Target {
+        name: "url",
+        run: url,
+        words: URL_WORDS,
+        seeds: || vec![Seed::new("wss", b"wss://a.example:8443/x?y=%20", &["url"])],
+        mutate: None,
+    },
+    Target {
+        name: "differential",
+        run: differential,
+        words: FRAME_WORDS,
+        seeds: || vec![Seed::new("text", b"\x81\x81\0\0\0\0a", &["message"])],
+        mutate: None,
+    },
+    Target {
+        name: "blocking_driver",
+        run: drivers::blocking,
+        words: FRAME_WORDS,
+        seeds: drivers::seeds,
+        mutate: None,
+    },
+    Target {
+        name: "async_driver",
+        run: drivers::async_driver,
+        words: FRAME_WORDS,
+        seeds: drivers::seeds,
+        mutate: None,
+    },
 ];
 
 fn main() -> io::Result<()> {

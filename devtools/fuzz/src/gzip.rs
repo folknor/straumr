@@ -6,7 +6,7 @@
 //! An input of the engine is far shorter than a block or the window, so it is a
 //! script that says how to make the bodies, and how to cut them.
 use std::{io, panic::resume_unwind, thread};
-use straumr_fuzz_engine::Target;
+use straumr_fuzz_engine::{Marks, Seed, Target};
 use straumr_http_core::{RequestHead, ServerConn, ServerEvent};
 use straumr_server::{
     FinalStatus, Response,
@@ -203,12 +203,13 @@ fn alone<T: Send>(run: impl FnOnce(&RequestHead<'_>) -> T + Send) -> T {
 /// them broken off. Each that ends has to come back from another implementation,
 /// may not be longer than stored blocks are, and is the same as from a new
 /// encoder that got it in even pieces.
-fn gzip(data: &[u8]) {
+fn gzip(data: &[u8], marks: &mut Marks) {
     let script = Script {
         rest: data,
         noise: Noise(0x2545_F491),
     };
     let bodies = script.bodies();
+    let broken = bodies.iter().any(|body| body.abandoned);
     let used = alone(|head| {
         let mut done = Vec::new();
         for body in bodies {
@@ -239,6 +240,9 @@ fn gzip(data: &[u8]) {
         }
         done
     });
+    if broken {
+        marks.reached("abandoned");
+    }
     for (bytes, out) in used {
         assert_eq!(out[..10], [31, 139, 8, 0, 0, 0, 0, 0, 4, 255]);
         let blocks = bytes.len().div_ceil(BLOCK).max(1);
@@ -253,17 +257,21 @@ fn gzip(data: &[u8]) {
         assert_eq!(dec.total_out(), bytes.len() as u64);
         plain.truncate(bytes.len());
         assert!(plain == bytes, "another body");
+        let some = !bytes.is_empty();
 
         let whole = Response::new(FinalStatus::OK).body(bytes);
         let new = alone(|head| packed(whole.into(), head)).expect("a whole body");
         assert!(out == new, "cuts or reuse show");
+        if some {
+            marks.reached("body");
+        }
     }
 }
 
 /// The lengths and codes for each alphabet and limit that the encoder has. A
 /// decoder gives out codes by length and then by symbol, each the next number,
 /// and they have to use up all there are.
-fn huffman(data: &[u8]) {
+fn huffman(data: &[u8], marks: &mut Marks) {
     let (&shape, input) = data.split_first().unwrap_or((&0, &[]));
     let (symbols, limit) = [(286, 14), (30, 15), (19, 7)][usize::from(shape % 3)];
     let mut freq = vec![0; symbols];
@@ -297,6 +305,9 @@ fn huffman(data: &[u8]) {
         _ => 1 << limit,
     };
     assert_eq!(next, all);
+    if all == 1 << limit {
+        marks.reached("code");
+    }
 }
 
 /// Steps of a script, lengths less one and the low byte first.
@@ -326,20 +337,28 @@ const STEPS: &[&[u8]] = &[
 ];
 
 pub(super) const TARGETS: &[Target] = &[
-    (
-        "gzip",
-        gzip,
-        STEPS,
-        b"\x02\xff\x7f\xff\x04\xff\x7f\xff\xff\x07\x01\x06\x10\x02\x01\x00\x04hello\x04\x04\x00\x40\x00",
-    ),
-    (
-        "huffman",
-        huffman,
-        &[
+    Target {
+        name: "gzip",
+        run: gzip,
+        words: STEPS,
+        seeds: || {
+            let script = b"\x02\xff\x7f\xff\x04\xff\x7f\xff\xff\x07\x01\x06\x10\x02\x01\x00\x04hello\x04\x04\x00\x40\x00";
+            vec![Seed::new("two bodies", script, &["body", "abandoned"])]
+        },
+        mutate: None,
+    },
+    Target {
+        name: "huffman",
+        run: huffman,
+        words: &[
             b"\x01\x11\x21\x31\x41\x51\x61\x71\x81\x91\xa1\xb1\xc1\xd1\xe1\xf1",
             b"\x01\x01\x02\x03\x05\x08\x0d\x1a\x28\x36\x46\x56",
             b"\x00\x00\x00\x00\x00\x00\x00\x00",
         ],
-        b"\x00\x01\x11\x21\x31\x41\x51\x61\x71\x81\x91\xa1\xb1\xc1\xd1\xe1\xf1",
-    ),
+        seeds: || {
+            let steep = b"\x00\x01\x11\x21\x31\x41\x51\x61\x71\x81\x91\xa1\xb1\xc1\xd1\xe1\xf1";
+            vec![Seed::new("steep", steep, &["code"])]
+        },
+        mutate: None,
+    },
 ];

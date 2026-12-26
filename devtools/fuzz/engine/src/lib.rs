@@ -10,17 +10,20 @@
 //! the same instrumented binary to prune redundant files in corpus/TARGET.
 //! Leave that directory idle during the pass. Only the observed edge buckets
 //! of disk inputs count, and all files are replayed before deletion starts.
+//!
+//! A target that refuses every input at the door passes as well as one that reads them, and
+//! edges do not tell the two apart. So a target says by [`Marks`] how far an input got, and
+//! each [`Seed`] states the marks that it reaches. They are checked before every run and,
+//! by [`smoke`], in the tests.
 
 use std::{
-    collections::hash_map::RandomState,
+    collections::{BTreeMap, BTreeSet, hash_map::RandomState},
     fs,
     hash::BuildHasher,
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
-    sync::{
-        Mutex,
-        atomic::{AtomicU8, Ordering},
-    },
+    ptr,
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
@@ -31,6 +34,65 @@ pub const INPUT_LIMIT: Duration = Duration::from_secs(5);
 /// Longest CLI run per target, in seconds.
 pub const MAX_SECONDS: u64 = 120;
 const REPORT_INTERVAL: Duration = Duration::from_secs(60);
+
+/// What one input arrived at. A target reports a mark after it has checked what the mark
+/// stands for, and only for something that a target reading nothing could not say.
+#[derive(Debug, Default)]
+pub struct Marks(BTreeSet<&'static str>);
+
+impl Marks {
+    /// The input got as far as `mark`. Twice is the same as once.
+    pub fn reached(&mut self, mark: &'static str) {
+        let _new = self.0.insert(mark);
+    }
+}
+
+/// An input that a target is known to read, built in and the same in every run.
+pub struct Seed {
+    name: &'static str,
+    input: Vec<u8>,
+    reaches: &'static [&'static str],
+}
+
+impl Seed {
+    /// `input` reaches the marks in `reaches`, all of them and no others. There can be none,
+    /// for an input that is refused on purpose.
+    pub fn new(
+        name: &'static str,
+        input: impl Into<Vec<u8>>,
+        reaches: &'static [&'static str],
+    ) -> Self {
+        Self {
+            name,
+            input: input.into(),
+            reaches,
+        }
+    }
+
+    /// The marks it states.
+    pub fn reaches(&self) -> &'static [&'static str] {
+        self.reaches
+    }
+}
+
+/// Changes an input in place. The second one is from the same corpus, to take pieces from.
+pub type Mutate = fn(&mut Vec<u8>, &[u8], &mut Rng);
+
+/// One property to run inputs against.
+#[derive(Clone, Copy)]
+pub struct Target {
+    pub name: &'static str,
+    /// Must not panic, whatever the input.
+    pub run: fn(&[u8], &mut Marks),
+    /// What mutation splices in.
+    pub words: &'static [&'static [u8]],
+    /// Every mark of the target is one that a seed states. An input that reaches another
+    /// fails the run, so nobody adds a mark without an input that shows it.
+    pub seeds: fn() -> Vec<Seed>,
+    /// Makes about half of the inputs, for a format that changes to single bytes hardly ever
+    /// leave readable.
+    pub mutate: Option<Mutate>,
+}
 
 /// The counters of each module, as start and length.
 static MODULES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
@@ -44,19 +106,40 @@ extern "C" fn __sanitizer_cov_8bit_counters_init(start: *mut u8, end: *mut u8) {
     }
 }
 
-/// Every module's counters. Targets must join all instrumented
-/// workers before returning. LLVM increments these bytes non-atomically, so
-/// even atomic reads cannot race safely with a worker's increments.
-fn counters(modules: &[(usize, usize)], mut each: impl FnMut(usize, &AtomicU8)) {
-    let mut index = 0;
+fn clear(modules: &[(usize, usize)]) {
     for &(start, len) in modules {
-        for offset in 0..len {
-            // SAFETY: LLVM gave this range of writable, static counters, and
-            // nothing else refers to it while this runs.
-            each(index, unsafe {
-                AtomicU8::from_ptr((start + offset) as *mut u8)
-            });
-            index += 1;
+        // SAFETY: LLVM gave this range of writable, static counters. Its increments in this
+        // thread come before or after the call, and there are none in others: targets
+        // join their threads before they return.
+        unsafe { ptr::write_bytes(start as *mut u8, 0, len) };
+    }
+}
+
+/// Copies the counters of all modules into `copy`, one after the other. They are only ever
+/// read from there, since this crate is instrumented too and counts while it reads.
+fn snapshot(modules: &[(usize, usize)], copy: &mut [u8]) {
+    let mut rest = copy;
+    for &(start, len) in modules {
+        let (part, after) = rest.split_at_mut(len);
+        // SAFETY: as in `clear`, and `part` is `len` bytes of another allocation.
+        unsafe { ptr::copy_nonoverlapping(start as *const u8, part.as_mut_ptr(), len) };
+        rest = after;
+    }
+}
+
+/// Every edge that was visited, and how often in orders of magnitude. Nearly all counters
+/// are zero, so they are passed over eight at a time.
+fn hits(counts: &[u8], mut each: impl FnMut(usize, u8)) {
+    for (chunk, eight) in counts.chunks(8).enumerate() {
+        if let Ok(eight) = eight.try_into()
+            && u64::from_ne_bytes(eight) == 0
+        {
+            continue;
+        }
+        for (i, &count) in eight.iter().enumerate() {
+            if count != 0 {
+                each(chunk * 8 + i, bucket(count));
+            }
         }
     }
 }
@@ -77,10 +160,10 @@ fn bucket(count: u8) -> u8 {
 }
 
 /// xorshift64*.
-struct Rng(u64);
+pub struct Rng(u64);
 
 impl Rng {
-    fn from_seed(seed: u64) -> Self {
+    pub fn from_seed(seed: u64) -> Self {
         // Xorshift has one fewer usable state than there are seeds.
         Self(if seed == 0 { u64::MAX } else { seed })
     }
@@ -92,8 +175,13 @@ impl Rng {
         self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
 
+    /// A number under `n`, or 0 if there is none.
     pub fn below(&mut self, n: usize) -> usize {
         ((self.next_word() >> 33) as usize) % n.max(1)
+    }
+
+    pub fn byte(&mut self) -> u8 {
+        self.next_word().to_le_bytes()[0]
     }
 }
 
@@ -101,14 +189,15 @@ const BYTES: [u8; 16] = [
     0, 1, 2, 8, 9, 10, 125, 126, 127, 128, 0x81, 0x82, 0x88, 0x89, 0xFE, 0xFF,
 ];
 
-fn mutate(input: &mut Vec<u8>, other: &[u8], words: &[&[u8]], rng: &mut Rng) {
+/// Changes `input` byte by byte, without a notion of what it is.
+pub fn edit(input: &mut Vec<u8>, other: &[u8], words: &[&[u8]], rng: &mut Rng) {
     for _ in 0..1 + rng.below(6) {
         let at = rng.below(input.len() + 1);
         let here = input.get(at).copied();
         match (rng.below(9), here) {
             (0, Some(b)) => input[at] = b ^ (1 << rng.below(8)),
             (1, Some(_)) => input[at] = BYTES[rng.below(BYTES.len())],
-            (2, Some(_)) => input[at] = rng.next_word().to_le_bytes()[0],
+            (2, Some(_)) => input[at] = rng.byte(),
             (3, Some(b)) => {
                 // `below(9)` is under 9, so the byte is the whole value.
                 input[at] = b
@@ -135,12 +224,39 @@ fn mutate(input: &mut Vec<u8>, other: &[u8], words: &[&[u8]], rng: &mut Rng) {
                 drop(input.splice(at..at, other[from..from + n].iter().copied()));
             }
             _ => {
-                let byte = rng.next_word().to_le_bytes()[0];
+                let byte = rng.byte();
                 input.insert(at, byte);
             }
         }
     }
     input.truncate(MAX_INPUT);
+}
+
+/// One of the corpus, which is not empty. The newer half gets more of the turns.
+fn pick<'a>(corpus: &'a [Vec<u8>], rng: &mut Rng) -> &'a [u8] {
+    let from = if rng.below(2) == 0 {
+        corpus.len() / 2
+    } else {
+        0
+    };
+    &corpus[from + rng.below(corpus.len() - from)]
+}
+
+/// A new input for `target` out of `input`.
+fn mutated(target: &Target, input: &[u8], other: &[u8], rng: &mut Rng) -> Vec<u8> {
+    let mut new = input.to_vec();
+    if let Some(mutate) = target.mutate
+        && rng.below(2) == 0
+    {
+        mutate(&mut new, other, rng);
+        // Cut off it would be no better than what comes below.
+        if new.len() <= MAX_INPUT {
+            return new;
+        }
+        new = input.to_vec();
+    }
+    edit(&mut new, other, target.words, rng);
+    new
 }
 
 fn save(directory: &Path, input: &[u8]) -> std::io::Result<String> {
@@ -165,6 +281,54 @@ fn coverage() -> Vec<(usize, usize)> {
     modules
 }
 
+fn marks_of(target: &Target, input: &[u8]) -> BTreeSet<&'static str> {
+    let mut marks = Marks::default();
+    (target.run)(input, &mut marks);
+    marks.0
+}
+
+/// Runs an input that is not a seed. Every mark of the target is one that a seed states, or
+/// the target reports something that nobody has seen it do.
+fn run_other(
+    target: &Target,
+    stated: &BTreeSet<&'static str>,
+    input: &[u8],
+) -> Result<BTreeSet<&'static str>, String> {
+    let marks = marks_of(target, input);
+    match marks.difference(stated).next() {
+        Some(mark) => Err(format!("reached {mark:?}, which no seed states")),
+        None => Ok(marks),
+    }
+}
+
+/// Runs every seed of `target`, which has to reach what it states, and returns all the marks
+/// that they state together.
+fn check_seeds(target: &Target, seeds: &[Seed]) -> std::io::Result<BTreeSet<&'static str>> {
+    let mut stated = BTreeSet::new();
+    for seed in seeds {
+        eprintln!("{}: seed {}", target.name, seed.name);
+        let expected: BTreeSet<_> = seed.reaches.iter().copied().collect();
+        let reached = marks_of(target, &seed.input);
+        if reached != expected {
+            return Err(std::io::Error::other(format!(
+                "{}: seed {} misses {:?} and reaches {:?} unexpectedly",
+                target.name,
+                seed.name,
+                expected.difference(&reached).collect::<Vec<_>>(),
+                reached.difference(&expected).collect::<Vec<_>>(),
+            )));
+        }
+        stated.extend(expected);
+    }
+    if stated.is_empty() {
+        return Err(std::io::Error::other(format!(
+            "{}: no seed reaches anything",
+            target.name
+        )));
+    }
+    Ok(stated)
+}
+
 // Drop larger files first when all their edge buckets still have witnesses.
 // This yields an inclusion-minimal cover. Finding a minimum cover is exponential.
 fn redundant(features: &[Vec<(usize, u8)>], edges: usize) -> Vec<usize> {
@@ -187,33 +351,37 @@ fn redundant(features: &[Vec<(usize, u8)>], edges: usize) -> Vec<usize> {
     remove
 }
 
-fn minimise(root: &Path, name: &str, target: fn(&[u8])) -> std::io::Result<()> {
+fn minimise(root: &Path, target: &Target) -> std::io::Result<()> {
+    let name = target.name;
     let modules = coverage();
+    let edges = modules.iter().map(|m| m.1).sum();
+    let mut counts = vec![0; edges];
+    let stated = check_seeds(target, &(target.seeds)())?;
     let files = inputs(&root.join("corpus").join(name))?;
     let mut features = Vec::new();
     let mut sizes = Vec::new();
     for file in &files {
         let input = fs::read(file.path())?;
         sizes.push(input.len());
-        counters(&modules, |_, c| c.store(0, Ordering::Relaxed));
+        clear(&modules);
         let start = Instant::now();
-        target(&input);
-        if start.elapsed() > INPUT_LIMIT {
+        let result = run_other(target, &stated, &input);
+        let took = start.elapsed();
+        snapshot(&modules, &mut counts);
+        if took > INPUT_LIMIT {
             return Err(std::io::Error::other(format!(
                 "slow input: {:?}",
                 file.path()
             )));
         }
-        let mut hits = Vec::new();
-        counters(&modules, |edge, c| {
-            let bit = bucket(c.load(Ordering::Relaxed));
-            if bit != 0 {
-                hits.push((edge, bit));
-            }
-        });
-        features.push(hits);
+        if let Err(failure) = result {
+            let input = file.path();
+            return Err(std::io::Error::other(format!("{input:?} {failure}")));
+        }
+        let mut seen = Vec::new();
+        hits(&counts, |edge, bit| seen.push((edge, bit)));
+        features.push(seen);
     }
-    let edges = modules.iter().map(|m| m.1).sum();
     let mut order: Vec<_> = (0..files.len()).collect();
     order.sort_by_key(|&i| std::cmp::Reverse(sizes[i]));
     let sorted: Vec<_> = order
@@ -228,23 +396,18 @@ fn minimise(root: &Path, name: &str, target: fn(&[u8])) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Runs `target` for `time`. The corpus is read from and added to
+/// Runs `target` for `time`, after its seeds. The corpus is read from and added to
 /// `corpus/NAME`; an input that panics goes to `artifacts/NAME`. Returns
 /// whether none did.
-fn fuzz(
-    root: &Path,
-    name: &str,
-    target: fn(&[u8]),
-    seeds: &[Vec<u8>],
-    words: &[&[u8]],
-    time: Duration,
-    seed: u64,
-) -> std::io::Result<bool> {
+fn fuzz(root: &Path, target: &Target, time: Duration, seed: u64) -> std::io::Result<bool> {
+    let name = target.name;
     let modules = coverage();
     let edges: usize = modules.iter().map(|m| m.1).sum();
+    let seeds = (target.seeds)();
+    let stated = check_seeds(target, &seeds)?;
     let corpus_dir = root.join("corpus").join(name);
     let mut queue: Vec<Vec<u8>> = vec![Vec::new()];
-    queue.extend(seeds.iter().cloned());
+    queue.extend(seeds.iter().map(|seed| seed.input.clone()));
     for entry in inputs(&corpus_dir)? {
         queue.push(fs::read(entry.path())?);
     }
@@ -252,6 +415,9 @@ fn fuzz(
     let mut rng = Rng::from_seed(seed);
     let mut corpus: Vec<Vec<u8>> = Vec::new();
     let mut seen = vec![0u8; edges];
+    let mut counts = vec![0u8; edges];
+    // How many inputs that were made here, other than the seeds, reached each mark.
+    let mut made: BTreeMap<&str, u64> = stated.iter().map(|&mark| (mark, 0)).collect();
     let start = Instant::now();
     let mut report = start;
     let mut runs = 0u64;
@@ -259,37 +425,43 @@ fn fuzz(
         let fresh = queue.pop();
         let given = fresh.is_some();
         let input = fresh.unwrap_or_else(|| {
-            // The newer half gets more of the turns.
-            let pick = |rng: &mut Rng| {
-                let from = if rng.below(2) == 0 {
-                    corpus.len() / 2
-                } else {
-                    0
-                };
-                from + rng.below(corpus.len() - from)
+            // Every fourth one is made from a seed. What the corpus collects is new to the
+            // counters and mostly broken in some way, and gets away from what is read whole.
+            let seed = (!seeds.is_empty() && rng.below(4) == 0).then(|| rng.below(seeds.len()));
+            let input = match seed {
+                Some(seed) => &seeds[seed].input[..],
+                None => pick(&corpus, &mut rng),
             };
-            let mut input = corpus[pick(&mut rng)].clone();
-            let other = pick(&mut rng);
-            mutate(&mut input, &corpus[other], words, &mut rng);
-            input
+            let other = pick(&corpus, &mut rng);
+            mutated(target, input, other, &mut rng)
         });
-        counters(&modules, |_, c| c.store(0, Ordering::Relaxed));
+        clear(&modules);
         let began = Instant::now();
-        let result = catch_unwind(AssertUnwindSafe(|| target(&input)));
+        let result = catch_unwind(AssertUnwindSafe(|| run_other(target, &stated, &input)));
         let took = began.elapsed();
+        snapshot(&modules, &mut counts);
         runs += 1;
-        if result.is_err() || took > INPUT_LIMIT {
+        let failure = match &result {
+            Err(_) => Some("panicked".to_owned()),
+            Ok(_) if took > INPUT_LIMIT => Some("was too slow".to_owned()),
+            Ok(result) => result.as_ref().err().cloned(),
+        };
+        if let Some(failure) = failure {
             let path = save(&root.join("artifacts").join(name), &input)?;
-            println!("{name}: FAILED after {runs} runs ({took:?}), input in {path}");
+            println!(
+                "{name}: FAILED after {runs} runs, the last {failure} ({took:?}), input in {path}"
+            );
             return Ok(false);
         }
-        let mut new = false;
-        counters(&modules, |i, c| {
-            let b = bucket(c.load(Ordering::Relaxed));
-            if b & !seen[i] != 0 {
-                seen[i] |= b;
-                new = true;
+        if !given && !seeds.iter().any(|seed| seed.input == input) {
+            for mark in result.into_iter().flatten().flatten() {
+                *made.entry(mark).or_default() += 1;
             }
+        }
+        let mut new = false;
+        hits(&counts, |edge, bit| {
+            new |= bit & !seen[edge] != 0;
+            seen[edge] |= bit;
         });
         if new {
             if !given {
@@ -315,6 +487,11 @@ fn fuzz(
         start.elapsed(),
         corpus.len()
     );
+    let made: Vec<_> = made
+        .iter()
+        .map(|(mark, count)| format!("{mark} {count}"))
+        .collect();
+    println!("{name}: new inputs that reached {}", made.join(", "));
     Ok(true)
 }
 
@@ -327,15 +504,6 @@ fn run_status(initial: usize, left: usize, runs: u64) -> String {
     }
 }
 
-/// A target: its name, the function that must not panic on any input, the
-/// words mutation splices in, and one seed input.
-pub type Target = (
-    &'static str,
-    fn(&[u8]),
-    &'static [&'static [u8]],
-    &'static [u8],
-);
-
 fn inputs(directory: &Path) -> std::io::Result<Vec<fs::DirEntry>> {
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
@@ -347,22 +515,24 @@ fn inputs(directory: &Path) -> std::io::Result<Vec<fs::DirEntry>> {
     Ok(files)
 }
 
-/// Replay each built-in seed and committed regression without coverage or mutation.
-/// Save a reproducer as raw bytes in the package's `regressions/TARGET/`.
+/// Run the seeds of every target and replay each committed regression, without coverage or
+/// mutation. Save a reproducer as raw bytes in the package's `regressions/TARGET/`. It states
+/// no marks: what an object has to give is for a test of the crate that reads it.
 pub fn smoke(targets: &[Target], root: &Path) -> std::io::Result<()> {
-    for &(name, target, _, seed) in targets {
-        eprintln!("{name}: built-in seed");
-        target(seed);
+    let mut stated = BTreeMap::new();
+    for target in targets {
+        let _other = stated.insert(target.name, check_seeds(target, &(target.seeds)())?);
     }
     for directory in inputs(&root.join("regressions"))? {
         let name = directory.file_name();
-        let Some(&(_, target, _, _)) = targets.iter().find(|entry| name == entry.0) else {
+        let Some(target) = targets.iter().find(|target| name == target.name) else {
             return Err(std::io::Error::other(format!("unknown target {name:?}")));
         };
         for file in inputs(&directory.path())? {
             let path = file.path();
             eprintln!("replaying {}", path.display());
-            target(&fs::read(path)?);
+            let _marks = run_other(target, &stated[target.name], &fs::read(path)?)
+                .map_err(std::io::Error::other)?;
         }
     }
     Ok(())
@@ -378,25 +548,27 @@ pub fn main(targets: &[Target], root: &Path) -> std::io::Result<()> {
     let find = |name: &str| {
         targets
             .iter()
-            .find(|t| t.0 == name)
+            .find(|t| t.name == name)
             .ok_or_else(|| io::Error::other(format!("no target {name}")))
     };
     let number = |s: &str| s.parse::<u64>().map_err(io::Error::other);
     match args[..] {
         ["--list"] => {
             for target in targets {
-                println!("target:{}", target.0);
+                println!("target:{}", target.name);
             }
             Ok(())
         }
-        ["minimise", name] => minimise(root, name, find(name)?.1),
+        ["minimise", name] => minimise(root, find(name)?),
         ["replay", name, file] => {
-            find(name)?.1(&fs::read(file)?);
-            println!("{name}: passed");
+            let target = find(name)?;
+            let stated = check_seeds(target, &(target.seeds)())?;
+            let marks = run_other(target, &stated, &fs::read(file)?).map_err(io::Error::other)?;
+            println!("{name}: passed, reached {marks:?}");
             Ok(())
         }
         [name, seconds] | [name, seconds, _] => {
-            let &(name, target, words, seed) = find(name)?;
+            let target = find(name)?;
             let seconds = number(seconds)?;
             if !(1..=MAX_SECONDS).contains(&seconds) {
                 return Err(io::Error::other(format!(
@@ -409,7 +581,7 @@ pub fn main(targets: &[Target], root: &Path) -> std::io::Result<()> {
                 None => RandomState::new().hash_one(name),
             };
             eprintln!("{name}: seed={random}");
-            if !fuzz(root, name, target, &[seed.to_vec()], words, time, random)? {
+            if !fuzz(root, target, time, random)? {
                 std::process::exit(1);
             }
             Ok(())
@@ -417,7 +589,7 @@ pub fn main(targets: &[Target], root: &Path) -> std::io::Result<()> {
         _ => {
             println!("targets:");
             for t in targets {
-                println!("  {}", t.0);
+                println!("  {}", t.name);
             }
             Err(io::Error::other(
                 "usage: TARGET SECONDS [SEED] | minimise TARGET | replay TARGET FILE | --list",
@@ -428,7 +600,7 @@ pub fn main(targets: &[Target], root: &Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Rng, redundant, run_status};
+    use super::*;
     use std::collections::HashSet;
 
     #[test]
@@ -464,6 +636,102 @@ mod tests {
             let word = Rng::from_seed(seed).next_word();
             assert_ne!(word, 0);
             assert!(words.insert(word), "duplicate at seed {seed}");
+        }
+    }
+
+    /// Modules of any length, at any address, keep their edges in order, and those that are
+    /// passed over eight at a time are the ones that nothing visited.
+    #[test]
+    fn a_snapshot_has_every_counter_of_every_module() {
+        let mut memory: Vec<u8> = (0..=255).chain([0; 40]).chain([1, 0, 255]).collect();
+        let start = memory.as_mut_ptr() as usize;
+        let len = memory.len();
+        for cut in [1, 3, 8, 13, 200, len - 1] {
+            let modules = [(start, cut), (start + cut, len - cut)];
+            let mut copy = vec![9; len];
+            snapshot(&modules, &mut copy);
+            assert_eq!(copy, memory, "{cut}");
+            for from in 0..9 {
+                let mut found = Vec::new();
+                hits(&copy[from..], |edge, bit| found.push((edge, bit)));
+                let one_by_one: Vec<_> = copy[from..]
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &count)| count != 0)
+                    .map(|(edge, &count)| (edge, bucket(count)))
+                    .collect();
+                assert_eq!(found, one_by_one, "{from}");
+            }
+        }
+        clear(&[(start, 5), (start + 5, len - 6)]);
+        assert_eq!(memory.iter().filter(|&&count| count != 0).count(), 1);
+        assert_eq!(memory.last(), Some(&255));
+    }
+
+    /// A target that turns its input away does not pass for one that reads it, and
+    /// neither does a mark that no seed stands for.
+    #[test]
+    fn a_seed_reaches_what_it_states_and_nothing_else() {
+        const fn target(seeds: fn() -> Vec<Seed>) -> Target {
+            Target {
+                name: "t",
+                run: |input, marks| {
+                    if let [first, rest @ ..] = input {
+                        marks.reached("read");
+                        if *first == 1 && rest.is_empty() {
+                            marks.reached("one");
+                        }
+                    }
+                },
+                words: &[],
+                seeds,
+                mutate: None,
+            }
+        }
+        let check = |seeds| {
+            let target = target(seeds);
+            check_seeds(&target, &seeds()).map_err(|error| error.to_string())
+        };
+        let good = check(|| {
+            vec![
+                Seed::new("a", [1], &["one", "read"]),
+                Seed::new("b", [], &[]),
+            ]
+        });
+        assert_eq!(good.unwrap(), BTreeSet::from(["one", "read"]));
+        for (seeds, said) in [
+            (
+                (|| vec![Seed::new("a", [], &["read"])]) as fn() -> Vec<Seed>,
+                "t: seed a misses [\"read\"] and reaches [] unexpectedly",
+            ),
+            (
+                || vec![Seed::new("a", [1], &["read"])],
+                "t: seed a misses [] and reaches [\"one\"] unexpectedly",
+            ),
+            (
+                || vec![Seed::new("a", [], &[])],
+                "t: no seed reaches anything",
+            ),
+            (Vec::new, "t: no seed reaches anything"),
+        ] {
+            assert_eq!(check(seeds).unwrap_err(), said);
+        }
+    }
+
+    /// What a mutator of a target makes too long is made by bytes instead, never cut off.
+    #[test]
+    fn a_mutator_does_not_get_past_the_length_limit() {
+        let target = Target {
+            name: "t",
+            run: |_, _| {},
+            words: &[],
+            seeds: Vec::new,
+            mutate: Some(|input, _, _| input.resize(MAX_INPUT + 1, 7)),
+        };
+        let mut rng = Rng::from_seed(1);
+        for _ in 0..100 {
+            let new = mutated(&target, b"input", b"", &mut rng);
+            assert!(new.len() < 1000, "{}", new.len());
         }
     }
 }

@@ -1,0 +1,555 @@
+//! Keys, and the other small objects that go with them: public ones as a peer sends them,
+//! private ones as a file has them, and those in an envelope with a password.
+
+use std::sync::LazyLock;
+
+use straumr_crypto::{
+    algorithm_oid as id,
+    cipher::{Aead, AeadAlgorithm, AeadKey, Nonce96},
+    der::{
+        AlgorithmIdentifier, algorithm_identifier, algorithm_identifier_with, encode_integer,
+        encode_octet_string, encode_sequence, pem_encode,
+        pkcs8::pbes2::{self, Pbes2Limits},
+    },
+    ec::{BoxedEcPublicKey, BoxedEcdsaPrivateKey, BoxedEcdsaSignature, CurveId, X25519PrivateKey},
+    hash::{HashId, Sha256, Sha512, sha256},
+    jose::Ps256Signer,
+    kdf::pbkdf2,
+    keys::{AnyPrivateKey, AnyPublicKey, Pkcs8ReadOptions, PssParams, PssRestriction},
+    mldsa::{self, ParameterSet},
+    rsa::{BoxedRsaPrivateKey, BoxedRsaPublicKey, RsaPolicy},
+};
+use straumr_fuzz_engine::{Marks, Rng, Seed, Target};
+use straumr_tls::x509::{CtLog, SignatureAlgorithmIdentifier};
+
+use crate::{
+    DER_WORDS,
+    fixtures::{self, KEYS, PASSWORD},
+    tree,
+};
+
+pub const TARGETS: &[Target] = &[
+    Target {
+        name: "keys",
+        run: public_keys,
+        words: DER_WORDS,
+        seeds: public_seeds,
+        mutate: Some(|input, other, rng| tree::mutate(input, other, DER_WORDS, rng)),
+    },
+    Target {
+        name: "private_keys",
+        run: private_keys,
+        words: DER_WORDS,
+        seeds: private_seeds,
+        mutate: Some(|input, other, rng| tree::mutate(input, other, DER_WORDS, rng)),
+    },
+    Target {
+        name: "pbes2",
+        run: encrypted_keys,
+        words: DER_WORDS,
+        seeds: envelopes,
+        mutate: Some(mutate_envelope),
+    },
+];
+
+/// It takes keys of any size, and whether one is good enough is not asked here.
+const ANY_SIZE: &RsaPolicy = &RsaPolicy::LEGACY;
+
+fn mldsa_key() -> mldsa::PrivateKey {
+    mldsa::PrivateKey::from_seed(ParameterSet::MlDsa44, &[9; 32])
+}
+
+fn public_seeds() -> Vec<Seed> {
+    let keys = &*KEYS;
+    let small = keys.rsa512.public_key();
+    let large = keys.rsa2048.public_key();
+    let restricted = PssRestriction::Restricted(PssParams::for_hash(HashId::Sha256));
+    let point = keys.leaf.public_key();
+    let signature = keys.leaf.sign_natural(b"m").unwrap();
+    let mut seeds = vec![
+        Seed::new(
+            "explicit P-256",
+            fixtures::EXPLICIT_P256,
+            &["curve", "explicit"],
+        ),
+        Seed::new(
+            "named P-384",
+            CurveId::P384.to_ec_parameters_der(),
+            &["curve"],
+        ),
+        Seed::new("point", point.to_sec1(), &["point"]),
+        Seed::new("signature", signature.to_der(), &["signature"]),
+        Seed::new(
+            "algorithm",
+            algorithm_identifier(id::ECDSA_WITH_SHA256, false),
+            &["algorithm"],
+        ),
+        Seed::new(
+            "compressed",
+            point.compressed_spki_der(),
+            &["ec", "default"],
+        ),
+        Seed::new("PKCS#1 RSA-512", small.to_pkcs1_der(), &["pkcs1"]),
+        Seed::new(
+            "PKCS#1 RSA-2048",
+            large.to_pkcs1_der(),
+            &["pkcs1", "pkcs1 default"],
+        ),
+    ];
+    let spkis: [(_, _, &[&str]); 6] = [
+        ("RSA-512", AnyPublicKey::Rsa(small.clone()), &["rsa"]),
+        (
+            "RSA-2048",
+            AnyPublicKey::Rsa(large.clone()),
+            &["rsa", "default", "log"],
+        ),
+        (
+            "RSA-PSS",
+            AnyPublicKey::RsaPss(large.clone(), restricted),
+            &["pss", "default"],
+        ),
+        (
+            "P-256",
+            fixtures::public(&keys.leaf),
+            &["ec", "default", "log"],
+        ),
+        (
+            "X25519",
+            AnyPublicKey::X25519(X25519PrivateKey::from_bytes([42; 32]).public_key()),
+            &["x25519", "default"],
+        ),
+        (
+            "ML-DSA-44",
+            AnyPublicKey::MlDsa(mldsa_key().public_key().clone()),
+            &["mldsa", "default"],
+        ),
+    ];
+    seeds.extend(
+        spkis
+            .into_iter()
+            .map(|(name, key, reaches)| Seed::new(name, key.to_spki_der(), reaches)),
+    );
+    seeds
+}
+
+/// Everything about keys that comes from somebody else in the open.
+pub fn public_keys(data: &[u8], marks: &mut Marks) {
+    let read = AnyPublicKey::from_spki_der_with_rsa_policy(data, ANY_SIZE);
+    let mldsa = mldsa::PublicKey::from_spki_der(data);
+    assert_eq!(mldsa.is_ok(), matches!(read, Ok(AnyPublicKey::MlDsa(_))));
+    let default = AnyPublicKey::from_spki_der(data);
+    if let Ok(key) = &read {
+        let der = key.to_spki_der();
+        let pem = AnyPublicKey::from_spki_pem_with_rsa_policy(&key.to_spki_pem(), ANY_SIZE);
+        for again in [
+            AnyPublicKey::from_spki_der_with_rsa_policy(&der, ANY_SIZE),
+            pem,
+        ] {
+            assert_eq!(again.map(|key| key.to_spki_der()), Ok(der.clone()));
+        }
+        marks.reached(match key {
+            AnyPublicKey::Rsa(_) => "rsa",
+            AnyPublicKey::RsaPss(..) => "pss",
+            AnyPublicKey::Ecdsa(_) => "ec",
+            AnyPublicKey::X25519(_) => "x25519",
+            AnyPublicKey::MlDsa(_) => "mldsa",
+        });
+    }
+    if let Ok(key) = &default {
+        // It asks for more.
+        let der = key.to_spki_der();
+        assert_eq!(read.map(|key| key.to_spki_der()), Ok(der.clone()));
+        let pem = AnyPublicKey::from_spki_pem(&key.to_spki_pem());
+        assert_eq!(pem.map(|key| key.to_spki_der()), Ok(der));
+        marks.reached("default");
+    }
+    if let Ok(log) = CtLog::from_spki_der(data) {
+        // It goes by a hash of the encoding, so there may only be one.
+        assert_eq!(default.map(|key| key.to_spki_der()).as_deref(), Ok(data));
+        assert_eq!(*log.log_id(), sha256(data));
+        marks.reached("log");
+    }
+
+    if let Ok(key) = BoxedRsaPublicKey::from_pkcs1_der_with_policy(data, ANY_SIZE) {
+        assert_eq!(key.to_pkcs1_der(), data);
+        let pem = key.to_pkcs1_pem();
+        let again = BoxedRsaPublicKey::from_pkcs1_pem_with_policy(&pem, ANY_SIZE);
+        assert_eq!(again.map(|key| key.to_pkcs1_der()).as_deref(), Ok(data));
+        marks.reached("pkcs1");
+        let default = BoxedRsaPublicKey::from_pkcs1_der(data);
+        let again = BoxedRsaPublicKey::from_pkcs1_pem(&pem);
+        assert_eq!(default.is_ok(), again.is_ok());
+        if let (Ok(key), Ok(again)) = (default, again) {
+            assert_eq!(key.to_pkcs1_der(), data);
+            assert_eq!(again.to_pkcs1_der(), data);
+            marks.reached("pkcs1 default");
+        }
+    } else {
+        assert!(BoxedRsaPublicKey::from_pkcs1_der(data).is_err());
+    }
+
+    if let Ok(algorithm) = SignatureAlgorithmIdentifier::from_der(data) {
+        let frame = AlgorithmIdentifier::from_der(data).expect("it checks less");
+        assert_eq!(algorithm.oid(), frame.oid());
+        marks.reached("algorithm");
+    }
+    if let Ok(signature) = BoxedEcdsaSignature::from_der(data, CurveId::P256) {
+        assert_eq!(signature.to_der(), data);
+        marks.reached("signature");
+    }
+    if let Ok(curve) = CurveId::from_ec_parameters_der(data) {
+        let named = curve.to_ec_parameters_der();
+        assert_eq!(CurveId::from_ec_parameters_der(&named), Ok(curve));
+        marks.reached("curve");
+        if named != data {
+            marks.reached("explicit");
+        }
+    }
+    if let Ok(point) = BoxedEcPublicKey::from_sec1(CurveId::P256, data) {
+        let whole = point.to_sec1();
+        assert_eq!(whole[1..data.len().min(33)], data[1..data.len().min(33)]);
+        assert!(data == whole || data.len() == 33);
+        let again = BoxedEcPublicKey::from_sec1(CurveId::P256, &whole);
+        assert_eq!(again.map(|point| point.to_sec1()), Ok(whole));
+        marks.reached("point");
+    }
+}
+
+fn private_seeds() -> Vec<Seed> {
+    let keys = &*KEYS;
+    vec![
+        Seed::new("P-256", keys.leaf.to_pkcs8_der(), &["ec"]),
+        Seed::new(
+            "X25519",
+            X25519PrivateKey::from_bytes([42; 32]).to_pkcs8_der(),
+            &["x25519"],
+        ),
+        Seed::new("ML-DSA-44", mldsa_key().to_pkcs8_der().to_vec(), &["mldsa"]),
+        Seed::new("RSA-512", keys.rsa512.to_pkcs8_der(), &["rsa"]),
+        Seed::new(
+            "RSA-2048",
+            keys.rsa2048.to_pkcs8_der(),
+            &["rsa", "rsa default", "jose"],
+        ),
+        Seed::new("SEC 1", keys.leaf.to_sec1_der(), &["sec1"]),
+        Seed::new("PKCS#1 RSA-512", keys.rsa512.to_pkcs1_der(), &["pkcs1"]),
+        Seed::new(
+            "PKCS#1 RSA-2048",
+            keys.rsa2048.to_pkcs1_der(),
+            &["pkcs1", "pkcs1 default", "jose"],
+        ),
+    ]
+}
+
+fn pkcs8(key: &AnyPrivateKey) -> Vec<u8> {
+    match key {
+        AnyPrivateKey::Rsa(key) => key.to_pkcs8_der(),
+        AnyPrivateKey::Ecdsa(key) => key.to_pkcs8_der(),
+        AnyPrivateKey::X25519(key) => key.to_pkcs8_der(),
+        AnyPrivateKey::MlDsa(key) => key.to_pkcs8_der().to_vec(),
+    }
+}
+
+/// Without a password.
+fn any_key(der: &[u8]) -> Option<Vec<u8>> {
+    let options = Pkcs8ReadOptions::new().rsa_policy(*ANY_SIZE);
+    let key = AnyPrivateKey::from_pkcs8_der(der, options).ok()?;
+    Some(pkcs8(&key))
+}
+
+/// Keys as they are in a file. The reader that finds out the kind takes what the reader of
+/// that kind takes, and nothing else.
+fn private_keys(data: &[u8], marks: &mut Marks) {
+    let options = Pkcs8ReadOptions::new().rsa_policy(*ANY_SIZE);
+    let any = AnyPrivateKey::from_pkcs8_der(data, options.clone()).ok();
+    let is = |kind: fn(&AnyPrivateKey) -> bool| any.as_ref().is_some_and(kind);
+    let rsa = BoxedRsaPrivateKey::from_pkcs8_der_with_policy(data, ANY_SIZE);
+    assert_eq!(rsa.is_ok(), is(|key| matches!(key, AnyPrivateKey::Rsa(_))));
+    let ec = BoxedEcdsaPrivateKey::from_pkcs8_der(data);
+    assert_eq!(ec.is_ok(), is(|key| matches!(key, AnyPrivateKey::Ecdsa(_))));
+    let x25519 = X25519PrivateKey::from_pkcs8_der(data);
+    assert_eq!(
+        x25519.is_ok(),
+        is(|key| matches!(key, AnyPrivateKey::X25519(_)))
+    );
+    let mldsa = mldsa::PrivateKey::from_pkcs8_der(data);
+    assert_eq!(
+        mldsa.is_ok(),
+        is(|key| matches!(key, AnyPrivateKey::MlDsa(_)))
+    );
+
+    if let Some(any) = any {
+        let der = pkcs8(&any);
+        assert_eq!(any_key(&der).as_ref(), Some(&der));
+        let pem = pem_encode("PRIVATE KEY", data);
+        let again = AnyPrivateKey::from_pkcs8_pem(&pem, options).unwrap();
+        assert_eq!(pkcs8(&again), der);
+        let (typed, again, mark) = match any {
+            AnyPrivateKey::Rsa(_) => (
+                rsa.unwrap().to_pkcs8_der(),
+                BoxedRsaPrivateKey::from_pkcs8_pem_with_policy(&pem, ANY_SIZE)
+                    .unwrap()
+                    .to_pkcs8_der(),
+                "rsa",
+            ),
+            AnyPrivateKey::Ecdsa(_) => (
+                ec.unwrap().to_pkcs8_der(),
+                BoxedEcdsaPrivateKey::from_pkcs8_pem(&pem)
+                    .unwrap()
+                    .to_pkcs8_der(),
+                "ec",
+            ),
+            AnyPrivateKey::X25519(_) => (
+                x25519.unwrap().to_pkcs8_der(),
+                X25519PrivateKey::from_pkcs8_pem(&pem)
+                    .unwrap()
+                    .to_pkcs8_der(),
+                "x25519",
+            ),
+            // It has no PEM of its own.
+            AnyPrivateKey::MlDsa(_) => {
+                (mldsa.unwrap().to_pkcs8_der().to_vec(), der.clone(), "mldsa")
+            }
+        };
+        assert!(typed == der && again == der);
+        marks.reached(mark);
+
+        let default = BoxedRsaPrivateKey::from_pkcs8_der(data);
+        let again = BoxedRsaPrivateKey::from_pkcs8_pem(&pem);
+        assert_eq!(default.is_ok(), again.is_ok());
+        if let (Ok(key), Ok(again)) = (default, again) {
+            assert!(key.to_pkcs8_der() == der && again.to_pkcs8_der() == der);
+            marks.reached("rsa default");
+        }
+        signer(Ps256Signer::from_pkcs8_der(data).ok(), &pem, marks);
+    }
+
+    if let Ok(key) = BoxedEcdsaPrivateKey::from_sec1_der(data) {
+        let der = key.to_sec1_der();
+        let again = BoxedEcdsaPrivateKey::from_sec1_pem(&key.to_sec1_pem());
+        assert_eq!(again.unwrap().to_sec1_der(), der);
+        marks.reached("sec1");
+    }
+
+    let default = BoxedRsaPrivateKey::from_pkcs1_der(data);
+    if let Ok(key) = BoxedRsaPrivateKey::from_pkcs1_der_with_policy(data, ANY_SIZE) {
+        let der = key.to_pkcs1_der();
+        let pem = key.to_pkcs1_pem();
+        let again = BoxedRsaPrivateKey::from_pkcs1_pem_with_policy(&pem, ANY_SIZE);
+        assert_eq!(again.unwrap().to_pkcs1_der(), der);
+        marks.reached("pkcs1");
+        let again = BoxedRsaPrivateKey::from_pkcs1_pem(&pem);
+        assert_eq!(default.is_ok(), again.is_ok());
+        if let (Ok(key), Ok(again)) = (default, again) {
+            assert!(key.to_pkcs1_der() == der && again.to_pkcs1_der() == der);
+            marks.reached("pkcs1 default");
+        }
+        let pkcs8 = key.to_pkcs8_der();
+        signer(Ps256Signer::from_pkcs8_der(&pkcs8).ok(), &pem, marks);
+    } else {
+        assert!(default.is_err());
+    }
+}
+
+/// The signer of tokens takes a key from DER if and only if it does from PEM.
+fn signer(der: Option<Ps256Signer>, pem: &str, marks: &mut Marks) {
+    let public = |signer: Ps256Signer| signer.public_key().to_pkcs1_der();
+    let pem = Ps256Signer::from_pem(pem).ok().map(public);
+    assert_eq!(der.map(public), pem);
+    if pem.is_some() {
+        marks.reached("jose");
+    }
+}
+
+/// Envelopes here ask for next to no work, or there would be a handful of runs in a second.
+const LIMITS: Pbes2Limits = Pbes2Limits {
+    min_salt_len: 1,
+    min_iterations: 1,
+    max_iterations: 4096,
+    allow_cbc: true,
+};
+
+/// What is in the envelope, if this password opens it.
+fn unsealed(der: &[u8], password: &[u8]) -> Option<Vec<u8>> {
+    let plain = pbes2::decrypt_with_limits(der, password, &LIMITS).ok()?;
+    Some(plain.to_vec())
+}
+
+/// Each envelope with what is in it.
+struct Known {
+    name: &'static str,
+    envelope: Vec<u8>,
+    plain: Vec<u8>,
+    reaches: &'static [&'static str],
+}
+
+static KNOWN: LazyLock<Vec<Known>> = LazyLock::new(|| {
+    let mut rng = Rng::from_seed(1);
+    let mut own = |name, plain: Vec<u8>, iterations, reaches| Known {
+        name,
+        envelope: seal(&plain, iterations, &mut rng),
+        plain,
+        reaches,
+    };
+    let keys = &*KEYS;
+    let mut known = vec![
+        own(
+            "P-256, a single iteration",
+            keys.leaf.to_pkcs8_der(),
+            1,
+            &["opened", "key", "known"],
+        ),
+        own(
+            "RSA-512",
+            keys.rsa512.to_pkcs8_der(),
+            1000,
+            &["opened", "key", "known", "default", "rsa"],
+        ),
+        own(
+            "RSA-2048",
+            keys.rsa2048.to_pkcs8_der(),
+            1000,
+            &["opened", "key", "known", "default", "rsa", "rsa default"],
+        ),
+        own(
+            "no key",
+            b"something else".to_vec(),
+            2,
+            &["opened", "known"],
+        ),
+    ];
+    let (envelope, plain) = fixtures::openssl_envelope();
+    known.push(Known {
+        name: "OpenSSL's P-256",
+        envelope,
+        plain,
+        reaches: &["opened", "key", "known", "default", "ec"],
+    });
+    known
+});
+
+fn envelopes() -> Vec<Seed> {
+    KNOWN
+        .iter()
+        .map(|known| Seed::new(known.name, &known.envelope[..], known.reaches))
+        .collect()
+}
+
+/// An encrypted key, with the password. What comes out of the envelope is a key if and only if
+/// it is one without the envelope, and then the same one.
+fn encrypted_keys(data: &[u8], marks: &mut Marks) {
+    let options = Pkcs8ReadOptions::new()
+        .password(PASSWORD)
+        .limits(LIMITS)
+        .rsa_policy(*ANY_SIZE);
+    let key = AnyPrivateKey::from_pkcs8_der(data, options.clone()).ok();
+    let key = key.as_ref().map(pkcs8);
+    let Some(plain) = unsealed(data, PASSWORD) else {
+        // It can be a key in the open, for which nobody needs a password.
+        assert_eq!(key, any_key(data));
+        return;
+    };
+    assert_ne!(unsealed(data, b"haddock").as_ref(), Some(&plain));
+    marks.reached("opened");
+    if let Some(known) = KNOWN.iter().find(|known| known.envelope == data) {
+        assert_eq!(plain, known.plain);
+        marks.reached("known");
+    }
+    let expected = any_key(&plain);
+    assert_eq!(key, expected);
+    if key.is_some() {
+        marks.reached("key");
+    }
+
+    // These have limits of their own, by which many of the envelopes ask for too little. One
+    // that asks for too much for a run of the fuzzer has not come this far.
+    let Ok(by_default) = pbes2::decrypt(data, PASSWORD) else {
+        return;
+    };
+    assert_eq!(*by_default, plain);
+    let pem = pem_encode("ENCRYPTED PRIVATE KEY", data);
+    let by_pem = pbes2::decrypt_pem(&pem, PASSWORD).unwrap();
+    assert_eq!(*by_pem, plain);
+    let again = AnyPrivateKey::from_pkcs8_pem(&pem, options).ok();
+    assert_eq!(again.as_ref().map(pkcs8), expected);
+    marks.reached("default");
+
+    let ec = BoxedEcdsaPrivateKey::from_pkcs8_der_encrypted(data, PASSWORD);
+    assert_eq!(
+        ec.is_ok(),
+        BoxedEcdsaPrivateKey::from_pkcs8_der(&plain).is_ok()
+    );
+    if let Ok(ec) = ec {
+        assert_eq!(Some(ec.to_pkcs8_der()), expected);
+        marks.reached("ec");
+    }
+    let rsa =
+        BoxedRsaPrivateKey::from_pkcs8_der_encrypted_with_policy(data, PASSWORD, ANY_SIZE).ok();
+    let open = BoxedRsaPrivateKey::from_pkcs8_der_with_policy(&plain, ANY_SIZE);
+    assert_eq!(rsa.is_some(), open.is_ok());
+    let default = BoxedRsaPrivateKey::from_pkcs8_der_encrypted(data, PASSWORD).ok();
+    let open = BoxedRsaPrivateKey::from_pkcs8_der(&plain);
+    assert_eq!(default.is_some(), open.is_ok());
+    for (key, mark) in [(rsa, "rsa"), (default, "rsa default")] {
+        if let Some(key) = key {
+            assert_eq!(Some(key.to_pkcs8_der()), expected);
+            marks.reached(mark);
+        }
+    }
+}
+
+/// An envelope with next to no protection, which [`pbes2::encrypt`] refuses to write. It has
+/// GCM and either hash, and says how long the key is or not.
+fn seal(plain: &[u8], iterations: u32, rng: &mut Rng) -> Vec<u8> {
+    let salt: Vec<u8> = (0..8 + rng.below(9)).map(|_| rng.byte()).collect();
+    let nonce = [(); 12].map(|()| rng.byte());
+    let mut key = AeadKey::zeroed(AeadAlgorithm::Aes256Gcm);
+    let hash = if rng.below(2) == 0 {
+        pbkdf2::<Sha256>(PASSWORD, &salt, iterations, key.bytes_mut()).expect("some iterations");
+        id::HMAC_WITH_SHA256
+    } else {
+        pbkdf2::<Sha512>(PASSWORD, &salt, iterations, key.bytes_mut()).expect("some iterations");
+        id::HMAC_WITH_SHA512
+    };
+    let mut sealed = plain.to_vec();
+    let tag = Aead::new(&key)
+        .seal(Nonce96(nonce), &[], &mut sealed)
+        .expect("a short key");
+    sealed.extend(tag.0);
+
+    let mut kdf = [
+        encode_octet_string(&salt),
+        encode_integer(&iterations.to_be_bytes()),
+    ]
+    .concat();
+    if rng.below(2) == 0 {
+        kdf.extend(encode_integer(&[32]));
+    }
+    kdf.extend(algorithm_identifier(hash, true));
+    let kdf = algorithm_identifier_with(id::PBKDF2, &encode_sequence(&kdf));
+    let cipher = [encode_octet_string(&nonce), encode_integer(&[16])].concat();
+    let cipher = algorithm_identifier_with(id::AES256_GCM, &encode_sequence(&cipher));
+    let scheme = encode_sequence(&[kdf, cipher].concat());
+    let scheme = algorithm_identifier_with(id::PBES2, &scheme);
+    encode_sequence(&[scheme, encode_octet_string(&sealed)].concat())
+}
+
+/// Mostly changes what is inside, which nothing else gets to: a change from outside only
+/// makes an envelope that does not open.
+fn mutate_envelope(input: &mut Vec<u8>, other: &[u8], rng: &mut Rng) {
+    if rng.below(4) != 0
+        && let Some(mut plain) = unsealed(input, PASSWORD)
+    {
+        let other = unsealed(other, PASSWORD).unwrap_or_default();
+        tree::mutate(&mut plain, &other, DER_WORDS, rng);
+        // Seldom enough for the readers with limits of their own.
+        let iterations = if rng.below(8) == 0 {
+            1000
+        } else {
+            1 + u32::from(rng.byte() % 16)
+        };
+        *input = seal(&plain, iterations, rng);
+        return;
+    }
+    tree::mutate(input, other, DER_WORDS, rng);
+}

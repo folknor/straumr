@@ -4,32 +4,31 @@
 //! package): the parsers, and the encoder of replies. The list of parsers to
 //! cover follows rama's `fuzz/fuzz_targets` (MIT OR Apache-2.0), mapped onto
 //! straumr's; DER and X.509 have no rama target and are designed here. Every target must
-//! not panic on any input, and some check a property besides. The HTTP/1.1
-//! ones are in [`http1`], and the encoder's in [`gzip`].
+//! not panic on any input, and most check a property besides. The HTTP/1.1
+//! ones are in [`http1`], the encoder's in [`gzip`], those for certificates and what is signed
+//! like one in [`x509`] and for keys in [`keys`]. `readers.rs` has the list of the public
+//! readers of DER and of SCTs, with what shows that a target gets something into each.
 
+mod fixtures;
 mod gzip;
 mod http1;
+mod keys;
 mod pq;
+#[cfg(test)]
+mod readers;
+mod tree;
+mod x509;
 
 use std::time::Instant;
 
-use straumr_crypto::{
-    der::{self, Oid, OidBuf, Reader},
-    keys::{AnyPrivateKey, AnyPublicKey, Pkcs8ReadOptions},
-};
-use straumr_fuzz_engine::Target;
+use straumr_crypto::der::{self, Oid, OidBuf, Reader};
+use straumr_fuzz_engine::{Marks, Seed, Target};
 use straumr_http_core::h2::{
     conn::{self, ClientConn, Event, RequestMarks, RequestParts, Scheme, ServerConn},
     hpack::{Decoder, HeaderList},
 };
-use straumr_proxy::{Bypass, Dialect, Handshake, Proxy, Step, parse_pac_result};
-use straumr_tls::{
-    tls::peek_client_hello,
-    x509::{
-        Certificate, CertificateRevocationList, CertificationRequest, Name, OcspResponse,
-        SignatureAlgorithmIdentifier,
-    },
-};
+use straumr_proxy::{Bypass, Dialect, Handshake, Proxy, Route, Step, parse_pac_result};
+use straumr_tls::tls::peek_client_hello;
 
 fn text(data: &[u8]) -> &str {
     let end = std::str::from_utf8(data).map_or_else(|e| e.valid_up_to(), str::len);
@@ -37,19 +36,20 @@ fn text(data: &[u8]) -> &str {
 }
 
 /// Numbers and contents are two views of one identifier.
-fn identifier(body: &[u8]) {
+fn identifier(body: &[u8], marks: &mut Marks) {
     let Ok(oid) = Oid::from_body(body) else {
         return;
     };
     drop(oid.to_string());
     if let Some(arcs) = oid.arcs() {
         assert_eq!(OidBuf::from_arcs(&arcs).expect("they were read"), oid);
+        marks.reached("identifier");
     }
 }
 
 /// Walks every element, into constructed ones, as deep as DER nests.
-fn der_walk(data: &[u8]) {
-    fn walk(mut r: Reader<'_>, depth: u32) {
+fn der_walk(data: &[u8], marks: &mut Marks) {
+    fn walk(mut r: Reader<'_>, depth: u32, marks: &mut Marks) {
         while !r.is_empty() {
             let Ok((tag, body)) = r.read_any() else {
                 return;
@@ -58,114 +58,41 @@ fn der_walk(data: &[u8]) {
             match tag {
                 der::tag::INTEGER => drop(inner.read_integer_bytes()),
                 der::tag::BOOLEAN => drop(inner.read_boolean()),
-                der::tag::OID => identifier(body),
-                _ if tag & 0x20 != 0 && depth < 64 => walk(inner, depth + 1),
+                der::tag::OID => identifier(body, marks),
+                _ if tag & 0x20 != 0 && depth < 64 => walk(inner, depth + 1, marks),
                 _ => {}
             }
         }
     }
-    walk(Reader::new(data), 0);
-    let mut r = Reader::new(data);
-    let _outcome = r.read_sequence().map(Reader::finish);
-}
-
-fn x509(data: &[u8]) {
-    let Ok(c) = Certificate::parse_der(data) else {
-        return;
-    };
-    // It checks less, by the same rules.
-    assert_eq!(c.check_well_formed(), Ok(()));
-    drop((c.validity(), c.spki_der()));
-    // What reads as a certificate has names that can be listed and read again.
-    for name in [c.issuer(), c.subject()] {
-        let name = name.expect("checked when parsed");
-        for attribute in name.attributes() {
-            drop((attribute.value(), attribute.oid().to_string()));
-        }
-        assert_eq!(Name::from_der(name.to_der()), Ok(name));
+    walk(Reader::new(data), 0, marks);
+    if let Ok(contents) = Reader::only_sequence(data) {
+        assert_eq!(der::encode_sequence(contents.remaining()), data);
+        marks.reached("whole");
     }
-    drop((
-        c.subject_alt_names(),
-        c.subject_alt_ips(),
-        c.subject_alt_emails(),
-    ));
-    drop((c.subject_alt_uris(), c.subject_alt_directory_names()));
-    drop((c.ca_status(), c.name_constraints(), c.key_usage()));
-    drop((
-        c.certificate_policies(),
-        c.policy_mappings(),
-        c.policy_constraints(),
-    ));
-    drop((
-        c.inhibit_any_policy(),
-        c.extended_key_usages(),
-        c.extensions(),
-    ));
-    drop((c.sct_list_extension(), c.signature_algorithm()));
-    drop(c.subject_public_key_with_rsa_policy(&straumr_crypto::rsa::RsaPolicy::LEGACY));
-    // What parsed re-parses from its own encoding.
-    assert!(Certificate::parse_der(c.to_der()).is_ok());
-}
-
-fn crl(data: &[u8]) {
-    if let Ok(l) = CertificateRevocationList::from_der(data.to_vec()) {
-        drop((l.issuer(), l.this_update(), l.next_update(), l.crl_number()));
-        let one = straumr_tls::x509::SerialNumber::from_magnitude(&[1]);
-        let _answers = (l.contains_serial(&one), l.signature_algorithm());
-        // A CRL that was made has readable entries, and the lookup index
-        // answers for exactly them.
-        let entries = l.entries();
-        for entry in &entries {
-            assert!(l.contains_serial(&entry.serial));
-        }
-        if entries.is_empty() {
-            assert!(!l.contains_serial(&one));
-        }
-    }
-}
-
-fn ocsp(data: &[u8]) {
-    if let Ok(o) = OcspResponse::from_der(data.to_vec()) {
-        drop((
-            o.response_status(),
-            o.responses(),
-            o.nonce(),
-            o.produced_at(),
-        ));
-        drop((o.delegated_responder_cert(), o.signature_algorithm()));
-    }
-}
-
-/// Keys and the other DER objects a peer or a file hands over.
-fn keys(data: &[u8]) {
-    drop(AnyPublicKey::from_spki_der_with_rsa_policy(
-        data,
-        &straumr_crypto::rsa::RsaPolicy::LEGACY,
-    ));
-    drop(AnyPublicKey::from_spki_der(data));
-    drop(AnyPrivateKey::from_pkcs8_der(
-        data,
-        Pkcs8ReadOptions::default(),
-    ));
-    let _algorithm = SignatureAlgorithmIdentifier::from_der(data);
-    drop(CertificationRequest::from_der(data.to_vec()));
 }
 
 /// Base64 that decodes encodes back to something that decodes the same.
-fn pem(data: &[u8]) {
+fn pem(data: &[u8], marks: &mut Marks) {
     let s = text(data);
-    drop(der::pem_decode(s, "CERTIFICATE"));
-    if let Ok(bytes) = der::base64_decode(s) {
+    if let Ok(body) = der::pem_decode(s, "CERTIFICATE") {
+        let again = der::pem_encode("CERTIFICATE", &body);
+        assert_eq!(der::pem_decode(&again, "CERTIFICATE"), Ok(body));
+        marks.reached("document");
+    }
+    if let Ok(bytes) = der::base64_decode(s)
+        && !bytes.is_empty()
+    {
         assert_eq!(
             der::base64_decode(&der::base64_encode(&bytes)).ok(),
             Some(bytes)
         );
+        marks.reached("base64");
     }
 }
 
 /// A ClientHello that is complete stays complete with more bytes behind it,
 /// and no prefix of it is an error: a split never changes the verdict.
-fn client_hello(data: &[u8]) {
+fn client_hello(data: &[u8], marks: &mut Marks) {
     let Ok(Some(_)) = peek_client_hello(data) else {
         return;
     };
@@ -175,23 +102,31 @@ fn client_hello(data: &[u8]) {
     for cut in 0..data.len() {
         assert!(peek_client_hello(&data[..cut]).is_ok(), "prefix {cut}");
     }
+    marks.reached("hello");
 }
 
 /// One table across blocks, so a block can poison the next one's state. A
 /// decoded list stays within its budget in RFC 9113 terms. (An empty name is
-/// HPACK-legal; the connection's field checks refuse it.)
-fn hpack(data: &[u8]) {
+/// HPACK-legal; the connection's field checks refuse it.) The first byte says where to
+/// cut and is in neither block.
+fn hpack(data: &[u8], marks: &mut Marks) {
     const BUDGET: usize = 16 * 1024;
     let mut decoder = Decoder::new(4096);
     let mut list = HeaderList::new(BUDGET);
-    let split = usize::from(data.first().copied().unwrap_or(0)).min(data.len());
-    for block in [&data[..split], &data[split..]] {
+    let Some((&split, data)) = data.split_first() else {
+        return;
+    };
+    let (first, second) = data.split_at(usize::from(split).min(data.len()));
+    for block in [first, second] {
         list.clear();
         if decoder.decode(block, &mut list).is_err() {
             return;
         }
         let size: usize = list.iter().map(|f| f.name.len() + f.value.len() + 32).sum();
         assert!(size <= BUDGET, "{size}");
+        if !list.is_empty() {
+            marks.reached("fields");
+        }
     }
 }
 
@@ -225,16 +160,20 @@ fn pieces(mut rest: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
     })
 }
 
-fn drive(c: &mut ClientConn, data: &[u8]) {
+fn drive(c: &mut ClientConn, data: &[u8], marks: &mut Marks) {
     for (action, mut piece) in pieces(data) {
         while !piece.is_empty() {
             let n = c.feed(piece);
             piece = &piece[n..];
             loop {
                 match c.poll() {
+                    Ok(Some(Event::Response { .. })) => marks.reached("response"),
                     Ok(Some(Event::Data { stream, data, .. })) => {
                         let n = data.len();
                         c.release(stream, n);
+                        if n > 0 {
+                            marks.reached("data");
+                        }
                     }
                     Ok(Some(_)) => {}
                     Ok(None) => break,
@@ -250,7 +189,7 @@ fn drive(c: &mut ClientConn, data: &[u8]) {
     }
 }
 
-fn h2_client(data: &[u8]) {
+fn h2_client(data: &[u8], marks: &mut Marks) {
     let mut c = ClientConn::new(conn::Config::new().adaptive_window(true));
     c.set_time(Instant::now());
     let get = RequestParts {
@@ -263,10 +202,10 @@ fn h2_client(data: &[u8]) {
     };
     let _outcome = c.send_request(&get, true);
     let _outcome = c.send_request(&get, false);
-    drive(&mut c, data);
+    drive(&mut c, data, marks);
 }
 
-fn h2_server(data: &[u8]) {
+fn h2_server(data: &[u8], marks: &mut Marks) {
     let mut s = ServerConn::new(conn::Config::new().connect_protocol(true));
     let preface = straumr_http_core::H2_PREFACE;
     assert_eq!(s.feed(preface), preface.len());
@@ -290,6 +229,7 @@ fn h2_server(data: &[u8]) {
                         assert_eq!(refused, Err(conn::SendError::Status));
                         assert!(s.send_headers(stream, status, &[], false).is_ok());
                         let _outcome = s.send_data(stream, b"no", true);
+                        marks.reached("oversized");
                     }
                     Ok(Some(Event::Request {
                         stream,
@@ -314,6 +254,7 @@ fn h2_server(data: &[u8]) {
                             .map(|(name, value)| (name.as_bytes(), value))
                             .filter(|f| !rendered(f.0));
                         assert!(lent.eq(read));
+                        marks.reached("request");
                         let plan =
                             s.send_headers(stream, straumr_http_core::status::OK, &[], false);
                         let sent = s.send_data(stream, b"hello", true);
@@ -328,6 +269,9 @@ fn h2_server(data: &[u8]) {
                         let n = data.len();
                         stream_to_reset = stream;
                         s.release(stream, n);
+                        if n > 0 {
+                            marks.reached("data");
+                        }
                     }
                     Ok(Some(_)) => {}
                     Ok(None) => break,
@@ -344,7 +288,7 @@ fn h2_server(data: &[u8]) {
 
 /// A proxy's replies, for each scheme, read as the driver would: never more
 /// than the handshake asks for.
-fn proxy_reply(data: &[u8]) {
+fn proxy_reply(data: &[u8], marks: &mut Marks) {
     let Some((&which, mut reply)) = data.split_first() else {
         return;
     };
@@ -387,25 +331,34 @@ fn proxy_reply(data: &[u8]) {
                 reply = &reply[n..];
             }
             Step::Reconnect => h.reconnected(),
-            Step::Open | Step::Failed => return,
+            Step::Open => {
+                marks.reached("open");
+                return;
+            }
+            Step::Failed => return,
         }
     }
 }
 
 /// A proxy URL that parses prints as one that parses to the same proxy.
-fn proxy_url(data: &[u8]) {
+fn proxy_url(data: &[u8], marks: &mut Marks) {
     let s = text(data);
     if let Ok(p) = Proxy::parse(s) {
         let shown = p.to_string();
         let again = Proxy::parse(&shown).expect("a printed proxy parses");
         assert_eq!(again.to_string(), shown);
+        marks.reached("proxy");
     }
-    drop(parse_pac_result(s));
+    // Nothing at all is an answer too.
+    let proxy = |route: &Route| !matches!(route, Route::Direct);
+    if parse_pac_result(s).is_ok_and(|routes| routes.iter().any(proxy)) {
+        marks.reached("pac");
+    }
 }
 
 /// Bypass lists from the environment and the OS settings, matched against a
 /// target named by the same bytes.
-fn bypass(data: &[u8]) {
+fn bypass(data: &[u8], marks: &mut Marks) {
     let s = text(data);
     let (list, host) = s.split_once('\n').unwrap_or((s, "a.example"));
     let Ok(target) = straumr_proxy::Target::new("https", host, 443) else {
@@ -417,7 +370,9 @@ fn bypass(data: &[u8]) {
         Dialect::MacOs,
         Dialect::GSettings,
     ] {
-        let _ = Bypass::parse(list, dialect).matches(&target);
+        if Bypass::parse(list, dialect).matches(&target) {
+            marks.reached("bypassed");
+        }
     }
 }
 
@@ -508,69 +463,170 @@ const URL_WORDS: &[&[u8]] = &[
     b"\n",
 ];
 
+/// A frame of HTTP/2.
+fn frame(kind: u8, flags: u8, stream: u8, payload: &[u8]) -> Vec<u8> {
+    let [_, len @ ..] = u32::try_from(payload.len())
+        .expect("a short frame")
+        .to_be_bytes();
+    [&len[..], &[kind, flags, 0, 0, 0, stream], payload].concat()
+}
+
+/// All of the frames at once, or as much of them as a script can say, with the output drained
+/// after each part.
+fn h2_script(frames: &[Vec<u8>]) -> Vec<u8> {
+    let settings = frame(4, 0, 0, &[]);
+    let wire = [settings, frames.concat()].concat();
+    wire.chunks(1 + 255 * 7)
+        .flat_map(|part| [&[255, 0][..], part].concat())
+        .collect()
+}
+
+fn h2_responses() -> Vec<Seed> {
+    let empty = frame(1, 5, 1, &[0x88]);
+    let whole = [frame(1, 4, 3, &[0x88]), frame(0, 1, 3, b"hello")];
+    vec![
+        Seed::new("without a body", h2_script(&[empty]), &["response"]),
+        Seed::new("with a body", h2_script(&whole), &["response", "data"]),
+    ]
+}
+
+fn h2_requests() -> Vec<Seed> {
+    let get = b"\x82\x87\x84\x41\x0bexample.com";
+    let post = b"\x83\x87\x84\x41\x0bexample.com";
+    // A field of 3000 bytes that goes into the table, and then six more of it.
+    let mut large = get.to_vec();
+    large.extend(b"\x40\x01x\x7f\xb9\x16");
+    large.extend([b'v'; 3000]);
+    large.extend([0xbe; 6]);
+    vec![
+        Seed::new("get", h2_script(&[frame(1, 5, 1, get)]), &["request"]),
+        Seed::new(
+            "post",
+            h2_script(&[frame(1, 4, 1, post), frame(0, 1, 1, b"hello")]),
+            &["request", "data"],
+        ),
+        Seed::new(
+            "large fields",
+            h2_script(&[frame(1, 5, 1, &large)]),
+            &["oversized"],
+        ),
+    ]
+}
+
+/// One reply that opens the tunnel for each of the ways to ask.
+fn proxy_replies() -> Vec<Seed> {
+    let replies: [(_, &[u8]); 5] = [
+        ("HTTP", b"\x00HTTP/1.1 200 OK\r\n\r\n"),
+        ("HTTP with a password", b"\x01HTTP/1.1 200 OK\r\n\r\n"),
+        ("SOCKS4", b"\x02\x00\x5a\0\0\0\0\0\0"),
+        ("SOCKS5", b"\x03\x05\x00\x05\x00\x00\x01\0\0\0\0\0\0"),
+        (
+            "SOCKS5 with a password",
+            b"\x04\x05\x02\x01\x00\x05\x00\x00\x03\x01a\0\0",
+        ),
+    ];
+    replies
+        .into_iter()
+        .map(|(name, reply)| Seed::new(name, reply, &["open"]))
+        .collect()
+}
+
 const TARGETS: &[Target] = &[
-    (
-        "der",
-        der_walk,
-        DER_WORDS,
-        b"\x30\x06\x02\x01\x05\x01\x01\xff",
-    ),
-    ("x509", x509, DER_WORDS, b"\x30\x03\x30\x01\x00"),
-    ("crl", crl, DER_WORDS, b"\x30\x03\x30\x01\x00"),
-    ("ocsp", ocsp, DER_WORDS, b"\x30\x03\x0a\x01\x00"),
-    ("keys", keys, DER_WORDS, b"\x30\x05\x30\x03\x06\x01\x00"),
-    (
-        "pem",
-        pem,
-        B64_WORDS,
-        b"-----BEGIN CERTIFICATE-----\nMAA=\n-----END CERTIFICATE-----\n",
-    ),
-    (
-        "client_hello",
-        client_hello,
-        TLS_WORDS,
-        b"\x16\x03\x01\x00\x04\x01\x00\x00\x00",
-    ),
-    (
-        "hpack",
-        hpack,
-        H2_WORDS,
-        b"\x02\x82\x86\x84\x41\x0bexample.com",
-    ),
-    (
-        "h2_client",
-        h2_client,
-        H2_WORDS,
-        b"\x01\x00\x00\x00\x04\x00\x00\x00\x00\x00",
-    ),
-    (
-        "h2_server",
-        h2_server,
-        H2_WORDS,
-        b"\x00\x00\x00\x04\x00\x00\x00\x00\x00",
-    ),
-    (
-        "proxy_reply",
-        proxy_reply,
-        PROXY_WORDS,
-        b"\x00HTTP/1.1 200 OK\r\n\r\n",
-    ),
-    (
-        "proxy_url",
-        proxy_url,
-        URL_WORDS,
-        b"socks5h://u:p@[::1]:1080",
-    ),
-    (
-        "bypass",
-        bypass,
-        URL_WORDS,
-        b".example.com, 10.0.0.0/8, *.corp\na.corp",
-    ),
+    Target {
+        name: "der",
+        run: der_walk,
+        words: DER_WORDS,
+        seeds: || {
+            let der = b"\x30\x0b\x02\x01\x05\x01\x01\xff\x06\x03\x55\x1d\x11";
+            vec![Seed::new("sequence", der, &["whole", "identifier"])]
+        },
+        mutate: None,
+    },
+    Target {
+        name: "pem",
+        run: pem,
+        words: B64_WORDS,
+        seeds: || {
+            let document = b"-----BEGIN CERTIFICATE-----\nMAA=\n-----END CERTIFICATE-----\n";
+            vec![
+                Seed::new("document", document, &["document"]),
+                Seed::new("base64", b"MAA=", &["base64"]),
+            ]
+        },
+        mutate: None,
+    },
+    Target {
+        name: "client_hello",
+        run: client_hello,
+        words: TLS_WORDS,
+        seeds: || vec![Seed::new("RFC 8448", fixtures::client_hello(), &["hello"])],
+        mutate: None,
+    },
+    Target {
+        name: "hpack",
+        run: hpack,
+        words: H2_WORDS,
+        seeds: || {
+            let blocks = b"\x02\x82\x86\x84\x41\x0bexample.com";
+            vec![Seed::new("request", blocks, &["fields"])]
+        },
+        mutate: None,
+    },
+    Target {
+        name: "h2_client",
+        run: h2_client,
+        words: H2_WORDS,
+        seeds: h2_responses,
+        mutate: None,
+    },
+    Target {
+        name: "h2_server",
+        run: h2_server,
+        words: H2_WORDS,
+        seeds: h2_requests,
+        mutate: None,
+    },
+    Target {
+        name: "proxy_reply",
+        run: proxy_reply,
+        words: PROXY_WORDS,
+        seeds: proxy_replies,
+        mutate: None,
+    },
+    Target {
+        name: "proxy_url",
+        run: proxy_url,
+        words: URL_WORDS,
+        seeds: || {
+            vec![
+                Seed::new("URL", b"socks5h://u:p@[::1]:1080", &["proxy"]),
+                Seed::new("PAC", b"PROXY p.example:8080; DIRECT", &["pac"]),
+            ]
+        },
+        mutate: None,
+    },
+    Target {
+        name: "bypass",
+        run: bypass,
+        words: URL_WORDS,
+        seeds: || {
+            let list = b".example.com, 10.0.0.0/8, *.corp\na.corp";
+            vec![Seed::new("list", list, &["bypassed"])]
+        },
+        mutate: None,
+    },
 ];
 
 fn targets() -> Vec<Target> {
-    [TARGETS, http1::TARGETS, pq::TARGETS, gzip::TARGETS].concat()
+    [
+        TARGETS,
+        x509::TARGETS,
+        keys::TARGETS,
+        http1::TARGETS,
+        pq::TARGETS,
+        gzip::TARGETS,
+    ]
+    .concat()
 }
 
 fn main() -> std::io::Result<()> {

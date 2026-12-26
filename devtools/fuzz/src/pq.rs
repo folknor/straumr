@@ -6,10 +6,11 @@ use std::sync::{Arc, LazyLock};
 use straumr_crypto::{
     der::{Reader, encode_integer, encode_octet_string, encode_sequence, encode_tlv},
     hash::Sha256,
+    keys::AnyPublicKey,
     mldsa::{ParameterSet, PrivateKey, PublicKey},
     rng::{EntropySource, HmacDrbg, RngError},
 };
-use straumr_fuzz_engine::Target;
+use straumr_fuzz_engine::{Marks, Seed, Target};
 use straumr_tls::{
     tls::{
         ClientConfig, ClientPolicy, Connection, Identity, PrivateAuthentication, PrivateExchange,
@@ -19,21 +20,71 @@ use straumr_tls::{
 };
 
 pub(super) const TARGETS: &[Target] = &[
-    ("mldsa_keys", keys, super::DER_WORDS, &[1, 0, 0, 1]),
-    ("mldsa_signature", signature, &[], &[2, 0, 0, 1]),
-    ("mldsa_der", der, super::DER_WORDS, &[0, 0, 0, 1]),
-    (
-        "p384_mlkem1024_client_share",
-        client_share,
-        super::TLS_WORDS,
-        &[0, 0, 1],
-    ),
-    (
-        "p384_mlkem1024_server_share",
-        server_share,
-        super::TLS_WORDS,
-        &[0, 0, 1],
-    ),
+    Target {
+        name: "mldsa_keys",
+        run: keys,
+        words: super::DER_WORDS,
+        seeds: || {
+            vec![
+                Seed::new("whole", [1], &["expanded", "public"]),
+                // It leaves a public key that is as good as any.
+                Seed::new("another byte", [1, 0, 0, 1], &["public"]),
+            ]
+        },
+        mutate: None,
+    },
+    Target {
+        name: "mldsa_signature",
+        run: signature,
+        words: &[],
+        seeds: || {
+            vec![
+                Seed::new("whole", [2], &["verified"]),
+                Seed::new("another byte", [2, 0, 0, 1], &[]),
+            ]
+        },
+        mutate: None,
+    },
+    Target {
+        name: "mldsa_der",
+        run: der,
+        words: super::DER_WORDS,
+        seeds: || {
+            // The first is ML-DSA-44, and the next form of it is three further on.
+            vec![
+                Seed::new("public", [0], &["public"]),
+                Seed::new("seed", [3], &["private"]),
+                Seed::new("expanded", [6], &["private"]),
+                Seed::new("both", [9], &["private"]),
+                Seed::new("certificate", [12], &["identity"]),
+            ]
+        },
+        mutate: None,
+    },
+    Target {
+        name: "p384_mlkem1024_client_share",
+        run: client_share,
+        words: super::TLS_WORDS,
+        seeds: || {
+            vec![
+                Seed::new("whole", [], &["accepted"]),
+                Seed::new("another byte", [0, 0, 1], &[]),
+            ]
+        },
+        mutate: None,
+    },
+    Target {
+        name: "p384_mlkem1024_server_share",
+        run: server_share,
+        words: super::TLS_WORDS,
+        seeds: || {
+            vec![
+                Seed::new("whole", [], &["accepted"]),
+                Seed::new("another byte", [0, 0, 1], &[]),
+            ]
+        },
+        mutate: None,
+    },
 ];
 
 fn edited(original: &[u8], edits: &[u8]) -> Vec<u8> {
@@ -117,50 +168,58 @@ fn select(data: &[u8]) -> (&Fixture, usize, &[u8]) {
     (&SETS[i % 3], i / 3, edits)
 }
 
-fn keys(data: &[u8]) {
+fn keys(data: &[u8], marks: &mut Marks) {
     let (fixture, _, edits) = select(data);
     let key = &fixture.key;
     let set = key.parameter_set();
     for input in [data, &edited(key.expanded_bytes(), edits)] {
         if let Ok(read) = PrivateKey::from_expanded_bytes(set, input) {
             assert_eq!(read.expanded_bytes(), input);
+            marks.reached("expanded");
         }
     }
     for input in [data, &edited(key.public_key().as_bytes(), edits)] {
         if let Ok(read) = PublicKey::from_bytes(set, input) {
             assert_eq!(read.as_bytes(), input);
+            marks.reached("public");
         }
     }
 }
 
-fn signature(data: &[u8]) {
+fn signature(data: &[u8], marks: &mut Marks) {
     let (fixture, _, edits) = select(data);
     let key = fixture.key.public_key();
     for input in [data, &edited(&fixture.signature, edits)] {
         if key.verify(b"m", input).is_ok() {
             assert_eq!(input.len(), key.parameter_set().signature_len());
+            marks.reached("verified");
         }
     }
 }
 
-fn der(data: &[u8]) {
+fn der(data: &[u8], marks: &mut Marks) {
     let (fixture, form, edits) = select(data);
     let original = &fixture.containers[form % fixture.containers.len()];
     for input in [data, &edited(original, edits)] {
-        super::keys(input);
-        super::x509(input);
+        // For what they check. How far this gets in them is for their own targets.
+        super::keys::public_keys(input, &mut Marks::default());
+        super::x509::certificate(input, &mut Marks::default());
         if let Ok(key) = PrivateKey::from_pkcs8_der(input) {
             let read = PrivateKey::from_pkcs8_der(&key.to_pkcs8_der()).unwrap();
             assert_eq!(read.expanded_bytes(), key.expanded_bytes());
+            marks.reached("private");
         }
         if let Ok(key) = PublicKey::from_spki_der(input) {
             assert_eq!(input, key.to_spki_der());
+            marks.reached("public");
         }
         if let Ok(cert) = Certificate::parse_der(input) {
-            drop(Identity::new(
-                vec![cert.to_der().to_vec()],
-                SigningKey::MlDsa(fixture.key.clone()),
-            ));
+            let key = SigningKey::MlDsa(fixture.key.clone());
+            if Identity::new(vec![cert.to_der().to_vec()], key).is_ok() {
+                let own = AnyPublicKey::MlDsa(fixture.key.public_key().clone());
+                assert_eq!(cert.subject_public_key_matches(&own), Ok(true));
+                marks.reached("identity");
+            }
         }
     }
 }
@@ -237,21 +296,21 @@ fn mutate_share(mut wire: Vec<u8>, edits: &[u8], client: bool) -> Vec<u8> {
     wire
 }
 
-fn client_share(data: &[u8]) {
+fn client_share(data: &[u8], marks: &mut Marks) {
     let hello = Connection::client(&PEERS.0).unwrap().pop();
     let mut server = Connection::server(&PEERS.1);
     let result = server.feed(&mutate_share(hello, data, true));
-    if data.is_empty() {
-        result.unwrap();
+    if result.is_ok() {
+        marks.reached("accepted");
     }
 }
 
-fn server_share(data: &[u8]) {
+fn server_share(data: &[u8], marks: &mut Marks) {
     let mut client = Connection::client(&PEERS.0).unwrap();
     let mut server = Connection::server(&PEERS.1);
     server.feed(&client.pop()).unwrap();
     let result = client.feed(&mutate_share(server.pop(), data, false));
-    if data.is_empty() {
-        result.unwrap();
+    if result.is_ok() {
+        marks.reached("accepted");
     }
 }

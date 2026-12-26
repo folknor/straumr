@@ -9,6 +9,7 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
+use straumr_fuzz_engine::{Marks, Seed};
 use straumr_ws::{
     Connection, Error, Message, WsError, blocking,
     frame::{FrameHeader, Opcode},
@@ -168,14 +169,24 @@ fn stream(data: &[u8]) -> Option<Stream> {
     })
 }
 
-fn check(input: &[u8], messages: &[Message], end: End, output: &[u8]) {
+fn check(input: &[u8], messages: &[Message], end: End, output: &[u8], marks: &mut Marks) {
     let (want, want_end, want_frames) = reference(input);
     assert_eq!(messages, want);
     assert_eq!(end, want_end);
     assert_eq!(frames(output), want_frames);
+    let content = |message: &Message| matches!(message, Message::Text(_) | Message::Binary(_));
+    if messages.iter().any(content) {
+        marks.reached("message");
+    }
 }
 
-pub fn blocking(data: &[u8]) {
+/// A message, with all the kinds of answers before it.
+pub fn seeds() -> Vec<Seed> {
+    let input = b"\x03\x10\x80\x30\xff\x81\x81\0\0\0\0a";
+    vec![Seed::new("text", input, &["message"])]
+}
+
+pub fn blocking(data: &[u8], marks: &mut Marks) {
     let Some(stream) = stream(data) else { return };
     dialled(stream.clone());
     let input = stream.input.clone();
@@ -188,7 +199,7 @@ pub fn blocking(data: &[u8]) {
             Err(e) if e.is_timeout() => {}
             Err(Error::Closed) => {
                 drop(ws.flush());
-                return check(&input, &messages, end, &ws.into_inner().output);
+                return check(&input, &messages, end, &ws.into_inner().output, marks);
             }
             Err(Error::Protocol(e)) => assert_eq!(end.replace(e), None),
             Err(e) => panic!("{e}"),
@@ -197,7 +208,7 @@ pub fn blocking(data: &[u8]) {
     panic!("no end");
 }
 
-pub fn async_driver(data: &[u8]) {
+pub fn async_driver(data: &[u8], marks: &mut Marks) {
     thread_local! {
         static RUNTIME: tokio::runtime::Runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -221,7 +232,7 @@ pub fn async_driver(data: &[u8]) {
                 Poll::Ready(Some(Err(Error::Protocol(e)))) => assert_eq!(end.replace(e), None),
                 Poll::Ready(Some(Err(e))) => panic!("{e}"),
                 Poll::Ready(None) => {
-                    return check(&input, &messages, end, &ws.into_inner().output);
+                    return check(&input, &messages, end, &ws.into_inner().output, marks);
                 }
             }
         }

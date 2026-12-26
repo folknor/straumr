@@ -1,0 +1,378 @@
+//! Real objects to start from, and the keys that signed them. All of it is made from fixed
+//! numbers, and ECDSA here has no randomness of its own, so it is the same in every run.
+
+use std::sync::LazyLock;
+
+use straumr_crypto::{
+    der::{OidBuf, pem_decode},
+    ec::{BoxedEcdsaPrivateKey, CurveId},
+    keys::{AnyPrivateKey, AnyPublicKey, Pkcs8ReadOptions},
+    rsa::{BoxedRsaPrivateKey, RsaPolicy},
+};
+use straumr_tls::x509::{
+    CertSigner, Certificate, CertificateRevocationList, CertificationRequest, CrlBuilder,
+    CrlReason, CtLog, DistinguishedName, Extension, GeneralName, KeyUsageBits, ListedSct, OcspHash,
+    OcspResponseBuilder, PolicyOid, Sct, Time, Validity,
+    extension::{
+        authority_key_identifier, basic_constraints, certificate_policies, crl_distribution_points,
+        ct_poison, extended_key_usage, inhibit_any_policy, key_usage, name_constraints,
+        policy_constraints, policy_mappings, sct_list, subject_alt_name, subject_key_identifier,
+    },
+    oid,
+    sct::{parse_sct_list, reconstruct_precert_tbs},
+};
+
+/// Of every encrypted key.
+pub const PASSWORD: &[u8] = b"swordfish";
+/// In the OCSP response that has one.
+pub const NONCE: &[u8] = &[7; 32];
+
+macro_rules! crypto_data {
+    ($name:literal) => {
+        concat!("../../../crates/straumr-crypto/testdata/", $name)
+    };
+}
+
+/// Explicit parameters of P-256.
+pub const EXPLICIT_P256: &[u8] = include_bytes!(crypto_data!("ec-explicit/params-prime256v1.der"));
+/// What `openssl pkcs8 -topk8` writes: CBC and 2048 iterations.
+const OPENSSL_ENVELOPE: &str = include_str!(crypto_data!("p256_pkcs8_openssl_default.pem"));
+/// What `openssl pkcs8` reads out of it.
+const OPENSSL_PLAIN: &str = "-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgPWfLPOd/TFwWJTCr
+E5f4wo4KaaIPIAZWZMFAqEMjTfKhRANCAAQ2q5yE2IGZsOoMACF7A+349UNU4/bo
+HCwXnzad7AT3M3i/cpHzz4hQ5SamPVsiQHh79RPMIhptanrHl+IqHnZW
+-----END PRIVATE KEY-----
+";
+/// The first message of the example handshake in RFC 8448 section 3, in hexadecimal.
+const CLIENT_HELLO: &str =
+    include_str!("../../../crates/straumr-tls/testdata/rfc8448_client_hello.hex");
+/// Signed by its own RSA key of 512 bits.
+const SMALL_CERTIFICATE: &str =
+    include_str!("../../../crates/straumr-tls/testdata/rsa512_selfsigned_cert.pem");
+
+pub fn now() -> Time {
+    Time::utc(2030, 1, 1, 0, 0, 0)
+}
+
+pub fn validity() -> Validity {
+    Validity::new(
+        Time::utc(2024, 1, 1, 0, 0, 0),
+        Time::utc(2044, 1, 1, 0, 0, 0),
+    )
+}
+
+pub struct Keys {
+    pub ca: BoxedEcdsaPrivateKey,
+    /// Of the server certificate, and of the requests.
+    pub leaf: BoxedEcdsaPrivateKey,
+    pub log: BoxedEcdsaPrivateKey,
+    pub responder: BoxedEcdsaPrivateKey,
+    pub rsa512: BoxedRsaPrivateKey,
+    pub rsa2048: BoxedRsaPrivateKey,
+}
+
+pub static KEYS: LazyLock<Keys> = LazyLock::new(|| {
+    let [ca, leaf, log, responder] =
+        [2, 3, 5, 7].map(|d| BoxedEcdsaPrivateKey::from_bytes(CurveId::P256, &[d]).unwrap());
+    let AnyPrivateKey::Rsa(rsa512) = AnyPrivateKey::from_pkcs8_pem(
+        include_str!(crypto_data!("rsa512_selfsigned_key.pem")),
+        Pkcs8ReadOptions::new().rsa_policy(RsaPolicy::LEGACY),
+    )
+    .unwrap() else {
+        panic!("an RSA key");
+    };
+    Keys {
+        ca,
+        leaf,
+        log,
+        responder,
+        rsa512,
+        rsa2048: BoxedRsaPrivateKey::from_pkcs1_pem(include_str!(crypto_data!(
+            "rsa2048_test_a.pem"
+        )))
+        .unwrap(),
+    }
+});
+
+pub fn public(key: &BoxedEcdsaPrivateKey) -> AnyPublicKey {
+    AnyPublicKey::Ecdsa(key.public_key())
+}
+
+/// The certificates. All but the last are signed by the first.
+pub struct Certificates {
+    pub ca: Certificate,
+    /// It has every kind of name and an SCT by [`LOG`].
+    pub leaf: Certificate,
+    /// The same before the log signed for it.
+    pub precertificate: Certificate,
+    /// It has whatever limits the path below it.
+    pub authority: Certificate,
+    /// Known by its `subjectAltName` alone.
+    pub nameless: Certificate,
+    pub responder: Certificate,
+    pub small: Certificate,
+}
+
+pub static CERTIFICATES: LazyLock<Certificates> = LazyLock::new(|| {
+    let name = DistinguishedName::common_name;
+    let keys = &*KEYS;
+    let signer = CertSigner::Ecdsa(&keys.ca);
+    let ca = name("Fuzz CA").with_country("SE").with_organization("Fuzz");
+    let issue = |subject: &DistinguishedName, key, serial, extensions: &[Extension]| {
+        Certificate::issue_with_extensions(
+            &signer,
+            &ca,
+            subject,
+            &public(key),
+            &validity(),
+            serial,
+            extensions,
+        )
+        .unwrap()
+    };
+    let identifier = |key| subject_key_identifier(&public(key)).unwrap();
+    let ca_key = identifier(&keys.ca);
+    // What is in the extension is an OCTET STRING, and its contents identify the key.
+    let ca_identifier = ca_key.value[2..].to_vec();
+    let dns = |name: &str| GeneralName::Dns(name.into());
+
+    let signs = KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN;
+    let ca_certificate = issue(
+        &ca,
+        &keys.ca,
+        1,
+        &[basic_constraints(true, None), key_usage(signs), ca_key],
+    );
+
+    let names = subject_alt_name(&[
+        dns("fuzz.example"),
+        dns("*.fuzz.example"),
+        GeneralName::IpV4([192, 0, 2, 1]),
+        GeneralName::IpV6([0x20; 16]),
+        GeneralName::Email("a@fuzz.example".into()),
+        GeneralName::Uri("https://fuzz.example/".into()),
+        GeneralName::DirectoryName(ca_certificate.subject().unwrap()),
+    ]);
+    let own = PolicyOid::from(OidBuf::from_arcs(&[2, 999, 1]).unwrap());
+    let other = PolicyOid::from(OidBuf::from_arcs(&[2, 999, 2]).unwrap());
+    let server = |transparency| {
+        issue(
+            &name("fuzz.example"),
+            &keys.leaf,
+            2,
+            &[
+                basic_constraints(false, None),
+                key_usage(KeyUsageBits::DIGITAL_SIGNATURE),
+                extended_key_usage(&[oid::ID_KP_SERVER_AUTH, oid::ID_KP_CLIENT_AUTH]),
+                names.clone(),
+                identifier(&keys.leaf),
+                authority_key_identifier(&ca_identifier),
+                certificate_policies(&[&own]),
+                crl_distribution_points(&["http://fuzz.example/crl"]),
+                transparency,
+            ],
+        )
+    };
+    let precertificate = server(ct_poison());
+    let data = reconstruct_precert_tbs(&precertificate).unwrap();
+    let issuer = ca_certificate.spki_der().unwrap();
+    let vouched = sct(|sct| sct.signed_data_for_precert(issuer, &data).unwrap());
+    let leaf = server(sct_list(&framed(&framed(&vouched))));
+
+    let limits = [
+        basic_constraints(true, Some(1)),
+        key_usage(signs),
+        name_constraints(
+            &[
+                dns("fuzz.example"),
+                GeneralName::Email("fuzz.example".into()),
+            ],
+            &[
+                dns("no.fuzz.example"),
+                GeneralName::Uri(".fuzz.example".into()),
+                GeneralName::DirectoryName(ca_certificate.subject().unwrap()),
+            ],
+        ),
+        certificate_policies(&[&own, &other]),
+        policy_mappings(&[(&own, &other)]),
+        policy_constraints(Some(0), Some(2)),
+        inhibit_any_policy(1),
+    ];
+    let authority = issue(&name("Fuzz authority"), &keys.leaf, 3, &limits);
+
+    let mut names = subject_alt_name(&[dns("fuzz.example")]);
+    names.critical = true;
+    let nameless = issue(&DistinguishedName::new(), &keys.leaf, 4, &[names]);
+
+    let responder = issue(
+        &name("Fuzz responder"),
+        &keys.responder,
+        5,
+        &[
+            key_usage(KeyUsageBits::DIGITAL_SIGNATURE),
+            extended_key_usage(&[oid::ID_KP_OCSP_SIGNING]),
+        ],
+    );
+    Certificates {
+        ca: ca_certificate,
+        leaf,
+        precertificate,
+        authority,
+        nameless,
+        responder,
+        small: Certificate::from_pem(SMALL_CERTIFICATE).unwrap(),
+    }
+});
+
+/// The one log of certificate transparency that is trusted here.
+pub static LOG: LazyLock<CtLog> =
+    LazyLock::new(|| CtLog::from_spki_der(&public(&KEYS.log).to_spki_der()).unwrap());
+
+/// `bytes` with their length before them, as everything in a list of SCTs has it.
+pub fn framed(bytes: &[u8]) -> Vec<u8> {
+    let len = u16::try_from(bytes.len()).expect("a short input");
+    [&len.to_be_bytes()[..], bytes].concat()
+}
+
+/// A timestamp by [`LOG`] over what `data` makes of it.
+fn sct(data: impl Fn(&Sct) -> Vec<u8>) -> Vec<u8> {
+    let timestamp = 1_700_000_000_000u64.to_be_bytes();
+    // Without extensions, by ECDSA with SHA-256, and still without a signature.
+    let rest = [0, 0, 4, 3, 0, 0];
+    let unsigned = [&[0][..], LOG.log_id(), &timestamp, &rest].concat();
+    signed_sct(&unsigned, data).expect("one of version 1")
+}
+
+/// The timestamp in `entry` with a new signature by [`LOG`], if it can be read.
+pub fn signed_sct(entry: &[u8], data: impl Fn(&Sct) -> Vec<u8>) -> Option<Vec<u8>> {
+    let mut list = parse_sct_list(&framed(&framed(entry))).ok()?;
+    let ListedSct::V1(mut sct) = list.pop()? else {
+        return None;
+    };
+    sct.signature = KEYS.log.sign_natural(&data(&sct)).ok()?.to_der();
+    sct.to_bytes().ok()
+}
+
+/// A timestamp for all of the server certificate, as it comes beside it.
+pub fn standalone_sct() -> Vec<u8> {
+    let leaf = CERTIFICATES.leaf.to_der();
+    sct(|sct| sct.signed_data_for_x509(leaf).unwrap())
+}
+
+/// Requests of the leaf's key: one with nothing but a name, one for several names and more,
+/// and one that is known by those alone.
+pub fn requests() -> [CertificationRequest; 3] {
+    let signer = CertSigner::Ecdsa(&KEYS.leaf);
+    let name = DistinguishedName::common_name("fuzz.example").with_email_address("a@fuzz.example");
+    let nobody = DistinguishedName::new();
+    let names = ["fuzz.example", "192.0.2.1", "2001:db8::1"];
+    let all = [
+        subject_alt_name(&[
+            GeneralName::Dns("fuzz.example".into()),
+            GeneralName::IpV4([192, 0, 2, 1]),
+            GeneralName::Email("a@fuzz.example".into()),
+            GeneralName::Uri("https://fuzz.example/".into()),
+            GeneralName::DirectoryName(CERTIFICATES.ca.subject().unwrap()),
+        ]),
+        // The CA does not go by these.
+        basic_constraints(true, None),
+        key_usage(KeyUsageBits::KEY_CERT_SIGN),
+    ];
+    [
+        CertificationRequest::create(&signer, &name, &[]).unwrap(),
+        CertificationRequest::create_with_extensions(&signer, &name, &all).unwrap(),
+        CertificationRequest::create(&signer, &nobody, &names).unwrap(),
+    ]
+}
+
+/// A list of the CA with nobody on it, and one with several.
+pub fn crls() -> [CertificateRevocationList; 2] {
+    let issuer = CERTIFICATES.ca.subject().unwrap();
+    let builder = || {
+        CrlBuilder::new(
+            &issuer,
+            Time::utc(2029, 12, 1, 0, 0, 0),
+            Time::utc(2030, 2, 1, 0, 0, 0),
+        )
+        .unwrap()
+    };
+    let then = || Time::utc(2028, 1, 1, 0, 0, 0);
+    let signer = CertSigner::Ecdsa(&KEYS.ca);
+    let mut full = builder();
+    full.crl_number(300)
+        .revoke(&[2], then(), Some(CrlReason::KeyCompromise))
+        .revoke(&[1; 20], then(), None)
+        .revoke(&[0x80], then(), Some(CrlReason::CertificateHold));
+    [
+        builder().sign(&signer).unwrap(),
+        full.sign(&signer).unwrap(),
+    ]
+}
+
+/// A name for each OCSP response about the server certificate, and its DER.
+pub fn staples() -> [(&'static str, Vec<u8>); 4] {
+    let Certificates {
+        ca,
+        leaf,
+        responder,
+        ..
+    } = &*CERTIFICATES;
+    let from = Time::utc(2029, 12, 31, 0, 0, 0);
+    let until = Some(Time::utc(2030, 1, 7, 0, 0, 0));
+    let good = || OcspResponseBuilder::good(leaf, ca, from.clone(), until.clone()).unwrap();
+    let revoked = OcspResponseBuilder::revoked(
+        leaf,
+        ca,
+        from.clone(),
+        None,
+        Time::utc(2028, 1, 1, 0, 0, 0),
+        Some(CrlReason::Superseded),
+    )
+    .unwrap()
+    // Without an end it counts for a day.
+    .responder_id_by_name();
+    let issuer = CertSigner::Ecdsa(&KEYS.ca);
+    let delegate = CertSigner::Ecdsa(&KEYS.responder);
+    let der =
+        |builder: OcspResponseBuilder, signer| builder.sign(signer).unwrap().to_der().to_vec();
+    [
+        ("good", der(good(), &issuer)),
+        ("revoked", der(revoked, &issuer)),
+        (
+            "nonce",
+            der(
+                good()
+                    .hash_algorithm(OcspHash::Sha256)
+                    .nonce(NONCE)
+                    .unwrap(),
+                &issuer,
+            ),
+        ),
+        (
+            "delegated",
+            der(
+                good().delegated_responder_cert(responder.to_der().to_vec()),
+                &delegate,
+            ),
+        ),
+    ]
+}
+
+/// The envelope that OpenSSL wrote, and what OpenSSL reads out of it.
+pub fn openssl_envelope() -> (Vec<u8>, Vec<u8>) {
+    (
+        pem_decode(OPENSSL_ENVELOPE, "ENCRYPTED PRIVATE KEY").unwrap(),
+        pem_decode(OPENSSL_PLAIN, "PRIVATE KEY").unwrap(),
+    )
+}
+
+/// One record with the whole ClientHello.
+pub fn client_hello() -> Vec<u8> {
+    let (digits, _) = CLIENT_HELLO.trim().as_bytes().as_chunks::<2>();
+    let hello: Vec<u8> = digits
+        .iter()
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect();
+    [&[0x16, 3, 1][..], &framed(&hello)].concat()
+}
