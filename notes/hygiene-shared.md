@@ -324,8 +324,9 @@ The divergence is visible to an operator:
 - The `Debug` of `straumr_ws::Error` changes with a Cargo feature. With `dial`
   the timeout behind an ended stream is shown, without it is not.
 
-Move: the rule belongs in `straumr-time` beside `over`, since every crate already
-depends on that (or in `straumr-diagnostics`, for the same reason). A wrapper that
+Move: the rule belongs in `straumr-time` beside `over`, since every crate that has
+a copy of its own depends on that, straumr-http only with its drivers (or in
+`straumr-diagnostics`, which each of them but `straumr-time` depends on). A wrapper that
 prints an `io::Error` without a payload, looks through `ended_by` and nested
 `io::Error`s, and asks a caller-supplied `fn(&dyn Error) -> Option<&dyn Debug>` for
 the types that crate vouches for. Each crate keeps only its list.
@@ -364,7 +365,7 @@ No copy leaks. The loss is in the other direction: straumr-server wraps a `Confi
 error is shown through its `Shown` the reason is gone, though the type quotes nothing.
 
 Move: one marker instead of lists. A small public trait or registry in straumr-time (which all of them
-depend on, and which has `Over` already) that says "`Debug` of this type quotes nobody", and one `SafeDebug` there. A downcast from
+depend on, straumr-http only with its drivers, and which has `Over` already) that says "`Debug` of this type quotes nobody", and one `SafeDebug` there. A downcast from
 `dyn Error` needs a list of types somewhere, so the clean form is a function
 `shown(error, &[known::<T>()...])` whose base list each crate extends. That takes away the copies of the rule, and
 leaves only the lists. Enforced by: a textlint against `get_ref().is_none()` and `field("kind", &..kind())` outside

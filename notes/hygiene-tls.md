@@ -927,3 +927,21 @@ mapping `WouldBlock` to `Pending` with the error kept beside it, and have the bl
 real rewrite of the most delicate file here, and `stream/tests.rs` is a good net for it. Enforced by: there being one loop.
 
 Bench: COVERED - `brokkr bench tls-stream --driver blocking,tokio,futures-io --transport memory,choppy`, wall, and kv.writes_per_record, flushes_per_record and reads_per_record; per call `--read-bytes 1` or `--write-bytes 1` with kv.ns_per_read and kv.ns_per_write. Constructors: `brokkr bench tls-connect --driver blocking,tokio,futures-io`. The alerts and the order of failures are for the tests.
+
+## TLS-108 - Path validation and OCSP drop why a signature was refused
+
+*Paths relative to `crates/straumr-tls/src/`. From reading, not reproduced.*
+
+`verify_cert_against_issuer` in `tls/pki/verify.rs` turns whatever `signature_registry::verify` returned into the unit
+`SignatureFault::Invalid`, which `tls/pki/search.rs` reports as `CertificateReason::InvalidSignature` and
+`tls/pki/revocation.rs` as `OcspCheckError::ResponderSignature`. `OcspResponse::verify_signature_with_policy` in
+`x509/ocsp.rs` turns it into the unit `OcspCheckError::InvalidSignature`. So a signature that is malformed (a wrong length,
+broken DER) looks like one of another key, although the RSA, EC and ML-DSA errors tell the two apart. A handshake
+signature keeps that cause as the source of `tls::Error::PeerSignatureInvalid`. Rule 7 of `reference/error-model.md` says
+that a cause survives until the caller has it. The verdict is right in every case; only whoever looks for the fault, say a
+CA whose signer writes a bad encoding, learns less than we knew.
+
+Move: the reasons carry the `x509::Error` as their source, as `CertificateReason::Malformed` carries its own. Enforced by:
+a test with a malformed signature in a chain and in a response.
+
+Bench: N/A
