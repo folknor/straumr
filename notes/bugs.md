@@ -44,27 +44,6 @@ Enforce: a test that counts, as `SignatureWork::spent` allows for the built-in p
 
 Bench: NONE - needs Windows or macOS, and a server that sends one certificate many times with staples; web-verify has only the built-in path.
 
-## BUG-010 - A caller's identifier can abort the process
-
-*From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-
-`der::encode_oid_arcs` panics for fewer than two arcs, a first arc above 2, or a second arc of 40 or more under 0 or 1. Its
-rustdoc says it is "for OIDs the caller owns". But these public ways lead there with values the application may have from
-a configuration file or a form:
-
-- `Extension { oid, .. }`, a struct with public fields, through `Extension::to_der` in
-  `Certificate::issue_with_extensions`, `prepare`, `self_signed_with_extensions` and
-  `CertificationRequest::create_with_extensions`;
-- `PolicyOid::from(Vec<u64>)` through `extension::certificate_policies` and `policy_mappings`;
-- `extension::extended_key_usage(&[&[u64]])`.
-
-All of the issuing functions return `Result<_, x509::Error>` and give `Malformed` for a blank name, a doubled extension or a serial of
-zero, so a caller has every reason to think bad input comes back as an error. None of the public functions documents the panic.
-Only `encode_oid_arcs` does. Move: the rewrite in TLS-001, or `check_extensions` refuses an inexpressible identifier and the two builders
-become fallible. Enforce: by the type; otherwise a test that feeds `vec![]`, `vec![1]` and `vec![3, 1]` to each public path.
-
-Bench: PARTLY - `brokkr bench cert-issue --work prepare` (wall) is what a check of the identifiers costs. The panic does not show.
-
 ## BUG-011 - Certificates are signed that this crate's own reader refuses
 
 *From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
@@ -88,25 +67,6 @@ meets every check a received one does"; `PreparedCertificate::finish` and `Prepa
 wrong is signed. Enforce: a property test that whatever `issue_with_extensions` returns, `parse_der` accepts.
 
 Bench: PARTLY - `brokkr bench cert-issue --work issue,prepare` (wall) is what reading every issued certificate once more costs. That unreadable ones are signed does not show, and CRLs and OCSP responses are not issued in any bench.
-
-## BUG-012 - A sound certificate is refused for a long arc in an identifier
-
-*From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-
-`parse_oid` refuses an arc beyond `u64`, and `is_canonical_oid` exists because of that: "such as a UUID under 2.25". But it
-is only used for `registeredID` and the type of an `otherName`. Everywhere else `parse_oid` decides, so one of these makes the
-whole certificate unreadable:
-
-- a **non-critical** extension with such an identifier (`Certificate::read_extensions`), which everybody else ignores;
-- such a purpose in `extKeyUsage`, a policy in `certificatePolicies` or `policyMappings`, or a policy qualifier;
-- such an attribute type in a name (`name.rs::walk`), in an issuer or subject or a `directoryName`;
-- the same in a CRL, an OCSP response, a CSR, and in the attributes of a PKCS#8 key.
-
-The error is `Error::Der(der::Error::Malformed)`, "the X.509 structure is not valid DER", which is false. `2.25.<UUID>` is
-open to anybody without registration, so private CAs are where it will turn up. It fails closed. Move: the rewrite in TLS-001. Enforce: by
-the type, and a test with a 128-bit arc in each position.
-
-Bench: PARTLY - `brokkr bench x509-parse --case all` (wall, or allocations with `--build allocations`) is what another reader of identifiers costs. No fixture has an arc beyond `u64`, so the refusal does not show.
 
 ## BUG-015 - Certificate Transparency: one new entry fails the list, and a wrong setting is blamed on the certificate
 

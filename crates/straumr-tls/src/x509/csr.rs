@@ -13,8 +13,8 @@ use super::cert::{check_extensions, names_from_strings, parse_general_names};
 use super::extension::{self, Extension, GeneralName};
 use super::{CertSigner, Error, Name, ToName, oid};
 use straumr_crypto::der::{
-    Reader, encode_bit_string, encode_context, encode_integer, encode_sequence, encode_tlv,
-    oid_tlv, parse_oid, pem_decode, pem_encode, tag,
+    Oid, Reader, encode_bit_string, encode_context, encode_integer, encode_oid, encode_sequence,
+    encode_tlv, pem_decode, pem_encode, tag,
 };
 use straumr_crypto::keys::AnyPublicKey;
 
@@ -53,7 +53,7 @@ fn attributes(exts: &[Extension]) -> Vec<u8> {
     // extensionRequest ::= Extensions ::= SEQUENCE OF Extension.
     let exts_seq = extension::encode_extensions(exts);
     let values = encode_tlv(tag::SET, &exts_seq); // values SET OF { Extensions }
-    let attr = encode_sequence(&[oid_tlv(oid::EXTENSION_REQUEST), values].concat());
+    let attr = encode_sequence(&[encode_oid(oid::EXTENSION_REQUEST), values].concat());
     encode_context(0, &attr) // [0] IMPLICIT SET OF Attribute
 }
 
@@ -204,7 +204,7 @@ impl CertificationRequest {
     /// certify different names from the same CSR.
     fn walk_extension_requests(
         &self,
-        mut f: impl FnMut(&[u64], bool, &[u8]) -> Result<(), Error>,
+        mut f: impl FnMut(Oid<'_>, bool, &[u8]) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let mut seq = self.cri_after_version()?;
         Name::skip(&mut seq)?; // subject
@@ -213,17 +213,16 @@ impl CertificationRequest {
         // when there are no attributes. Both SET levels use DER ordering.
         let mut attrs = seq.read_tagged_set_of(tag::context(0))?;
         seq.finish()?;
-        // OIDs compared as their canonical DER bodies, as in the cert walker.
-        let mut seen: Vec<&[u8]> = Vec::new();
+        let mut seen: Vec<Oid<'_>> = Vec::new();
         while !attrs.is_empty() {
             let mut attr = attrs.read_sequence()?;
-            let id = parse_oid(attr.read_oid()?)?;
+            let id = attr.read_oid()?;
             let mut values = attr.read_set_of()?;
             attr.finish()?;
             if values.is_empty() {
                 return Err(Error::Malformed);
             }
-            if id.as_slice() != oid::EXTENSION_REQUEST {
+            if id != oid::EXTENSION_REQUEST {
                 continue;
             }
             // RFC 2985 §5.4.2 makes extensionRequest single-valued.
@@ -234,19 +233,18 @@ impl CertificationRequest {
             }
             while !exts.is_empty() {
                 let mut ext = exts.read_sequence()?;
-                let eid_der = ext.read_oid()?;
-                let eid = parse_oid(eid_der)?;
-                if seen.contains(&eid_der) {
+                let eid = ext.read_oid()?;
+                if seen.contains(&eid) {
                     return Err(Error::Malformed);
                 }
                 if seen.len() >= super::cert::MAX_CERT_EXTENSIONS {
                     return Err(Error::LimitExceeded(super::ParseLimit::Extensions));
                 }
-                seen.push(eid_der);
+                seen.push(eid);
                 let critical = super::read_default_false_boolean(&mut ext)?;
                 let value = ext.read_octet_string()?;
                 ext.finish()?;
-                f(&eid, critical, value)?;
+                f(eid, critical, value)?;
             }
         }
         Ok(())
@@ -280,7 +278,7 @@ impl CertificationRequest {
         let mut out = Vec::new();
         self.walk_extension_requests(|eid, critical, value| {
             out.push(Extension {
-                oid: eid.to_vec(),
+                oid: eid.into(),
                 critical,
                 value: value.to_vec(),
             });
@@ -289,16 +287,16 @@ impl CertificationRequest {
         Ok(out)
     }
 
-    /// The OID arcs of the request's `signatureAlgorithm` field, parameters
+    /// The OID of the request's `signatureAlgorithm` field, parameters
     /// ignored; see [`signature_algorithm`](Self::signature_algorithm).
-    pub fn signature_algorithm_oid(&self) -> Result<Vec<u64>, Error> {
+    pub fn signature_algorithm_oid(&self) -> Result<Oid<'_>, Error> {
         super::sigalg::algid_oid(self.parts()?.sig_algid)
     }
 
     /// The request's `signatureAlgorithm` - OID plus the parameters that
     /// select the verifier (the `RSASSA-PSS-params` of an `id-RSASSA-PSS`
     /// signature, RFC 4055 §3.1).
-    pub fn signature_algorithm(&self) -> Result<super::SignatureAlgorithmIdentifier, Error> {
+    pub fn signature_algorithm(&self) -> Result<super::SignatureAlgorithmIdentifier<'_>, Error> {
         super::SignatureAlgorithmIdentifier::from_der(self.parts()?.sig_algid)
     }
 
@@ -323,6 +321,7 @@ impl CertificationRequest {
 mod tests {
     use super::*;
     use crate::x509::{Certificate, DistinguishedName, Time, Validity};
+    use straumr_crypto::der::OidBuf;
     use straumr_crypto::ec::BoxedEcdsaPrivateKey;
 
     fn dns(name: &str) -> GeneralName {
@@ -476,11 +475,11 @@ mod tests {
     fn csr_requested_extensions_are_capped() {
         use crate::x509::ParseLimit;
         let key = ec_signer_key();
-        let request = |ids: &[u64]| {
+        let request = |ids: &[u128]| {
             let exts: Vec<Extension> = ids
                 .iter()
                 .map(|&id| Extension {
-                    oid: alloc::vec![1, 3, 6, 1, 4, 1, 99_999, id],
+                    oid: OidBuf::from_arcs(&[1, 3, 6, 1, 4, 1, 99_999, id]).unwrap(),
                     critical: false,
                     value: alloc::vec![5, 0],
                 })
@@ -496,7 +495,7 @@ mod tests {
             assert_eq!(csr.requested_alt_names().err(), count.err());
             count
         };
-        let ids: Vec<u64> = (0..65).collect();
+        let ids: Vec<u128> = (0..65).collect();
         assert_eq!(request(&ids[..64]), Ok(64));
         assert_eq!(
             request(&ids),
@@ -504,6 +503,25 @@ mod tests {
         );
         let repeated = [&ids[..64], &[0]].concat();
         assert_eq!(request(&repeated), Err(Error::Malformed));
+    }
+
+    #[test]
+    fn requested_identifiers_can_be_of_any_size() {
+        let key = ec_signer_key();
+        let signer = CertSigner::Ecdsa(&key);
+        let name = DistinguishedName::common_name("x").to_name().unwrap();
+        let mut exts = oid::of_any_size().map(|oid| Extension {
+            oid,
+            critical: true,
+            value: alloc::vec![5, 0],
+        });
+        let csr = CertificationRequest::create_with_extensions(&signer, &name, &exts).unwrap();
+        assert_eq!(csr.extension_requests().unwrap(), exts);
+        exts[0] = exts[3].clone();
+        assert_eq!(
+            CertificationRequest::create_with_extensions(&signer, &name, &exts),
+            Err(Error::Malformed)
+        );
     }
 
     /// A CSR requesting the same extension twice is rejected, as a
@@ -550,9 +568,13 @@ mod tests {
     fn a_certificate_has_the_names_of_the_request() {
         let key = ec_signer_key();
         let signer = CertSigner::Ecdsa(&key);
-        let atv = |arcs: &[u64], text: &str| {
+        let atv = |id: Oid<'_>, text: &str| {
             encode_sequence(
-                &[oid_tlv(arcs), encode_tlv(tag::UTF8_STRING, text.as_bytes())].concat(),
+                &[
+                    encode_oid(id),
+                    encode_tlv(tag::UTF8_STRING, text.as_bytes()),
+                ]
+                .concat(),
             )
         };
         let rdn = [atv(oid::COMMON_NAME, "x"), atv(oid::ORGANIZATION, "Corp")].concat();
@@ -604,13 +626,13 @@ mod tests {
             assert_eq!(refused, Err(Error::Malformed), "{bad:?}");
         }
         let san = |entries: &[Vec<u8>]| Extension {
-            oid: oid::SUBJECT_ALT_NAME.to_vec(),
+            oid: oid::SUBJECT_ALT_NAME.into(),
             critical: false,
             value: encode_sequence(&entries.concat()),
         };
         let blank = encode_sequence(&encode_tlv(
             tag::SET,
-            &encode_sequence(&[oid_tlv(oid::COMMON_NAME), encode_tlv(0x0c, &[])].concat()),
+            &encode_sequence(&[encode_oid(oid::COMMON_NAME), encode_tlv(0x0c, &[])].concat()),
         ));
         let foreign = encode_tlv(0x88, &[0x2b, 6, 1]);
         for (ext, signed, read) in [
@@ -667,14 +689,14 @@ mod tests {
         // tail. The accessors do not verify the signature, so an empty BIT
         // STRING will do.
         let build = |critical: &[u8], ext_tail: &[u8], exts_tail: &[u8], set_tail: &[u8]| {
-            let mut ext_body = oid_tlv(&san.oid);
+            let mut ext_body = encode_oid(san.oid.as_oid());
             ext_body.extend_from_slice(critical);
             ext_body.extend_from_slice(&encode_octet_string(&san.value));
             ext_body.extend_from_slice(ext_tail);
             let ext = encode_sequence(&ext_body);
             let exts = encode_sequence(&[ext, exts_tail.to_vec()].concat());
             let values = encode_tlv(tag::SET, &[exts, set_tail.to_vec()].concat());
-            let attr = encode_sequence(&[oid_tlv(oid::EXTENSION_REQUEST), values].concat());
+            let attr = encode_sequence(&[encode_oid(oid::EXTENSION_REQUEST), values].concat());
             let cri = encode_sequence(
                 &[
                     encode_integer(&[0]),
@@ -750,8 +772,14 @@ mod tests {
             csr.extension_requests()
         };
         let attr = |id, values: &[u8]| {
-            encode_sequence(&[oid_tlv(&[1, 2, id]), encode_tlv(tag::SET, values)].concat())
+            let id = OidBuf::from_arcs(&[1, 2, id]).unwrap();
+            encode_sequence(&[encode_oid(id.as_oid()), encode_tlv(tag::SET, values)].concat())
         };
+        for id in oid::of_any_size() {
+            let values = encode_tlv(tag::SET, &encode_integer(&[1]));
+            let unknown = encode_sequence(&[encode_oid(id.as_oid()), values].concat());
+            assert!(read(&encode_context(0, &unknown)).unwrap().is_empty());
+        }
         let a = attr(1, &encode_integer(&[1]));
         let b = attr(2, &encode_integer(&[2]));
         let ordered = encode_context(0, &[&a[..], &b[..]].concat());
@@ -766,7 +794,7 @@ mod tests {
         let request = |extensions: &[u8]| {
             encode_sequence(
                 &[
-                    oid_tlv(oid::EXTENSION_REQUEST),
+                    encode_oid(oid::EXTENSION_REQUEST),
                     encode_tlv(tag::SET, &encode_sequence(extensions)),
                 ]
                 .concat(),
@@ -878,16 +906,20 @@ mod tests {
     fn issuance_keeps_the_signed_rdn_sequence() {
         let key = ec_signer_key();
         let signer = CertSigner::Ecdsa(&key);
-        let rdn = |oid: &[u64], text: &str| {
+        let rdn = |oid: Oid<'_>, text: &str| {
             let atv = encode_sequence(
-                &[oid_tlv(oid), encode_tlv(tag::UTF8_STRING, text.as_bytes())].concat(),
+                &[
+                    encode_oid(oid),
+                    encode_tlv(tag::UTF8_STRING, text.as_bytes()),
+                ]
+                .concat(),
             );
             encode_tlv(tag::SET, &atv)
         };
         let subject = encode_sequence(
             &[
                 rdn(oid::ORGANIZATIONAL_UNIT, "North"),
-                rdn(&[2, 5, 4, 7], "Oslo"),
+                rdn(straumr_crypto::oid!(2, 5, 4, 7), "Oslo"),
                 rdn(oid::ORGANIZATIONAL_UNIT, "Operations"),
             ]
             .concat(),

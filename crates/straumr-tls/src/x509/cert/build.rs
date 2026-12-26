@@ -10,7 +10,9 @@ use crate::x509::{
     SignatureAlgId, ToName, Validity,
 };
 use crate::x509::{extension, oid};
-use straumr_crypto::der::{encode_bit_string, encode_context, encode_integer, encode_sequence};
+use straumr_crypto::der::{
+    Oid, encode_bit_string, encode_context, encode_integer, encode_sequence,
+};
 use straumr_crypto::keys::{AnyPrivateKey, AnyPublicKey};
 use straumr_crypto::rsa::{BoxedRsaPrivateKey, BoxedRsaPublicKey};
 
@@ -120,7 +122,7 @@ pub(in crate::x509) fn check_extensions(
     extensions: &[Extension],
 ) -> Result<Option<&Extension>, Error> {
     let mut seen = BTreeSet::new();
-    if !extensions.iter().all(|e| seen.insert(e.oid.as_slice())) {
+    if !extensions.iter().all(|e| seen.insert(e.oid.as_oid())) {
         return Err(Error::Malformed);
     }
     let names = extensions.iter().find(|e| e.oid == oid::SUBJECT_ALT_NAME);
@@ -154,7 +156,7 @@ fn check_identity(
     if !subject.is_empty() {
         return Ok(());
     }
-    let find = |oid: &[u64]| extensions.iter().find(|e| e.oid == oid);
+    let find = |oid: Oid<'_>| extensions.iter().find(|e| e.oid == oid);
     if !names.is_some_and(|names| names.critical) {
         return Err(Error::Malformed);
     }
@@ -579,7 +581,7 @@ mod tests {
         // as the answer does not matter.
         for oid in [oid::BASIC_CONSTRAINTS, oid::KEY_USAGE] {
             let unreadable = Extension {
-                oid: oid.to_vec(),
+                oid: oid.into(),
                 critical: true,
                 value: straumr_crypto::der::encode_null(),
             };
@@ -608,7 +610,7 @@ mod tests {
     fn a_san_names_somebody() {
         use GeneralName::{Dns, Email, IpV6, Uri};
         use alloc::string::String;
-        use straumr_crypto::der::{encode_oid, encode_string, encode_tlv, oid_tlv, tag};
+        use straumr_crypto::der::{encode_oid, encode_string, encode_tlv, tag};
         let key = crate::test_util::p384_key(b"san");
         let signer = CertSigner::Ecdsa(&key);
         let public = signer.public_key();
@@ -629,7 +631,7 @@ mod tests {
             )
         };
         let raw = |critical, entries: &[Vec<u8>]| Extension {
-            oid: oid::SUBJECT_ALT_NAME.to_vec(),
+            oid: oid::SUBJECT_ALT_NAME.into(),
             critical,
             value: encode_sequence(&entries.concat()),
         };
@@ -673,11 +675,14 @@ mod tests {
         assert!(issue(&[raw(false, &[])]).is_err());
 
         // A form or an attribute that only this crate cannot read.
-        let rdn = |arcs: &[u64], value: Vec<u8>| {
-            encode_tlv(tag::SET, &encode_sequence(&[oid_tlv(arcs), value].concat()))
+        let rdn = |id: Oid<'_>, value: Vec<u8>| {
+            encode_tlv(
+                tag::SET,
+                &encode_sequence(&[encode_oid(id), value].concat()),
+            )
         };
         let line = encode_string(tag::UTF8_STRING, "1 Street");
-        let postal_address = rdn(&[2, 5, 4, 16], encode_sequence(&line));
+        let postal_address = rdn(straumr_crypto::oid!(2, 5, 4, 16), encode_sequence(&line));
         let directory = |rdns: &[u8]| encode_tlv(0xa4, &encode_sequence(rdns));
         let id = [&[0x69, 0x83][..], &[0xff; 17], &[0x7f]].concat();
         // Forms by their type, with a value beside an `otherName`'s OID.
@@ -693,7 +698,10 @@ mod tests {
             other(&[0xa0, 3, tag::UTF8_STRING, 1, b'x']),
             // Its type can have a tag number that nothing here uses.
             other(&[0xa0, 3, 0x9f, 0x1f, 0]),
-            encode_tlv(0xa0, &[&encode_oid(&id)[..], &[0xa0, 2, 5, 0]].concat()),
+            encode_tlv(
+                0xa0,
+                &[&encode_tlv(tag::OID, &id)[..], &[0xa0, 2, 5, 0]].concat(),
+            ),
             encode_tlv(0xa3, &[0x30, 0]),
             encode_tlv(0xa3, &[&[0x30, 0][..], &domain_defined, &extended].concat()),
             party(&[0xa1, 3, tag::UTF8_STRING, 1, b'x']),
@@ -754,6 +762,15 @@ mod tests {
                 assert_ne!(refused, Error::UnsupportedName, "{bad:02x?}");
                 assert_eq!(issue(&[san]).err(), Some(refused), "{bad:02x?}");
             }
+        }
+        // An identifier that is none is the same defect as anywhere else.
+        for bad in [
+            encode_tlv(0x88, &[0x2b, 0x80, 1]),
+            encode_tlv(0xa0, &[6, 2, 0x2b, 0x80, 0xa0, 2, 5, 0]),
+        ] {
+            let san = raw(false, &[bad]);
+            let expected = Error::Der(straumr_crypto::der::Error::Malformed);
+            assert_eq!(read(&san), Err(expected));
         }
         for form in [0xa0, 0x81, 0x82, 0xa3, 0xa5, 0x86, 0x87, 0x88] {
             for is_critical in [false, true] {
@@ -890,11 +907,11 @@ mod tests {
     fn what_a_ca_issues_has_its_exact_name() {
         use crate::tls::{CertificatePolicy, CertificateReason, CrlStore, RootCertStore};
         use crate::x509::{CrlBuilder, KeyUsageBits};
-        use straumr_crypto::der::{encode_string, encode_tlv, oid_tlv, tag};
-        const LOCALITY: &[u64] = &[2, 5, 4, 7];
-        const SERIAL_NUMBER: &[u64] = &[2, 5, 4, 5];
-        let atv = |arcs: &[u64], tag, text: &str| {
-            encode_sequence(&[oid_tlv(arcs), encode_string(tag, text)].concat())
+        use straumr_crypto::der::{encode_oid, encode_string, encode_tlv, tag};
+        const LOCALITY: Oid<'static> = straumr_crypto::oid!(2, 5, 4, 7);
+        const SERIAL_NUMBER: Oid<'static> = straumr_crypto::oid!(2, 5, 4, 5);
+        let atv = |id: Oid<'_>, tag, text: &str| {
+            encode_sequence(&[encode_oid(id), encode_string(tag, text)].concat())
         };
         let rdn = |atvs: &[Vec<u8>]| encode_tlv(tag::SET, &atvs.concat());
         let der = encode_sequence(

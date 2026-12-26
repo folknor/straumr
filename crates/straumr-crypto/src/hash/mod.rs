@@ -1,4 +1,6 @@
 //! Digest algorithms, SHAKE and HMAC.
+use crate::der::Oid;
+
 mod block;
 mod hmac;
 pub(crate) mod keccak;
@@ -74,8 +76,8 @@ pub enum HashId {
 }
 
 impl HashId {
-    /// The digest's `AlgorithmIdentifier` OID arcs.
-    pub const fn oid(self) -> &'static [u64] {
+    /// The digest's object identifier.
+    pub const fn oid(self) -> Oid<'static> {
         use crate::algorithm_oid;
         match self {
             HashId::Sha256 => algorithm_oid::ID_SHA256,
@@ -84,11 +86,11 @@ impl HashId {
         }
     }
 
-    /// The digest that these arcs name, if it is one of them.
-    pub(crate) fn from_oid(arcs: &[u64]) -> Option<Self> {
+    /// The digest that this identifier names, if it is one of them.
+    pub(crate) fn from_oid(oid: Oid<'_>) -> Option<Self> {
         [Self::Sha256, Self::Sha384, Self::Sha512]
             .into_iter()
-            .find(|hash| hash.oid() == arcs)
+            .find(|hash| hash.oid() == oid)
     }
 }
 

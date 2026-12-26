@@ -1,6 +1,6 @@
 //! FIPS 204 bit strings and the RFC 9881 containers.
 use super::*;
-use crate::der::{self, Reader, tag};
+use crate::der::{self, Oid, Reader, tag};
 
 impl Poly {
     // Every encoded polynomial has 256 fields and no partial final byte.
@@ -39,7 +39,7 @@ impl Poly {
 
 impl ParameterSet {
     /// The identifier of the set, which names its keys and its signatures alike (RFC 9881).
-    pub const fn oid(self) -> &'static [u64] {
+    pub const fn oid(self) -> Oid<'static> {
         match self {
             Self::MlDsa44 => crate::algorithm_oid::ID_ML_DSA_44,
             Self::MlDsa65 => crate::algorithm_oid::ID_ML_DSA_65,
@@ -47,22 +47,22 @@ impl ParameterSet {
         }
     }
 
-    /// The set that these arcs name, if it is one of them.
-    pub fn from_oid(oid: &[u64]) -> Option<Self> {
+    /// The set that this identifier names, if it is one of them.
+    pub fn from_oid(oid: Oid<'_>) -> Option<Self> {
         [Self::MlDsa44, Self::MlDsa65, Self::MlDsa87]
             .into_iter()
             .find(|set| set.oid() == oid)
     }
 
     pub(super) fn algorithm(self) -> Vec<u8> {
-        der::encode_sequence(&der::oid_tlv(self.oid()))
+        der::encode_sequence(&der::encode_oid(self.oid()))
     }
 
     fn read(seq: &mut Reader<'_>) -> Result<Self, der::Error> {
         let mut alg = seq.read_sequence()?;
-        let oid = der::parse_oid(alg.read_oid()?)?;
+        let oid = alg.read_oid()?;
         alg.finish()?;
-        Self::from_oid(&oid).ok_or(der::Error::Malformed)
+        Self::from_oid(oid).ok_or(der::Error::Malformed)
     }
 }
 

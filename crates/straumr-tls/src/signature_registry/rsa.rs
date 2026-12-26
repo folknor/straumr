@@ -18,6 +18,7 @@
 use super::SignatureAlgorithm;
 use crate::x509::{Error, SignatureParams};
 use straumr_crypto::algorithm_oid;
+use straumr_crypto::der::Oid;
 use straumr_crypto::hash::{HashId, IdentifiedDigest};
 use straumr_crypto::hash::{Sha1, Sha256, Sha384, Sha512, Shake128, Shake256};
 use straumr_crypto::keys::{AnyPublicKey, PssParams, PssRestriction};
@@ -129,7 +130,7 @@ macro_rules! rsa_pkcs1_entry {
 
         impl SignatureAlgorithm for $name {
             fn id(&self) -> super::AlgorithmId { super::AlgorithmId::$name }
-            fn x509_oids(&self) -> &'static [&'static [u64]] { &[$oid] }
+            fn x509_oids(&self) -> &'static [Oid<'static>] { &[$oid] }
             fn verify(&self, key: &AnyPublicKey, message: &[u8], signature: &[u8]) -> Result<(), Error> {
                 let key = rsa_key(key, KeyUse::Pkcs1)?;
                 key.verify_pkcs1v15::<$digest>(message, signature).map_err(Error::Rsa)
@@ -150,7 +151,7 @@ macro_rules! rsa_pss_entry {
 
         impl SignatureAlgorithm for $name {
             fn id(&self) -> super::AlgorithmId { super::AlgorithmId::$name }
-            fn x509_oids(&self) -> &'static [&'static [u64]] { &[] }
+            fn x509_oids(&self) -> &'static [Oid<'static>] { &[] }
             fn verify(&self, key: &AnyPublicKey, message: &[u8], signature: &[u8]) -> Result<(), Error> {
                 verify_pss::<$digest, $digest>(key, $rsae, PssSalt::Digest, message, signature)
             }
@@ -298,7 +299,7 @@ macro_rules! rsa_pss_shake_entry {
 
         impl SignatureAlgorithm for $name {
             fn id(&self) -> super::AlgorithmId { super::AlgorithmId::$name }
-            fn x509_oids(&self) -> &'static [&'static [u64]] { &[$oid] }
+            fn x509_oids(&self) -> &'static [Oid<'static>] { &[$oid] }
             fn verify(&self, key: &AnyPublicKey, message: &[u8], signature: &[u8]) -> Result<(), Error> {
                 let key = rsa_key(key, KeyUse::PssShake)?;
                 PssSpec::<ShakeScheme<$xof>>::new(PssSalt::Digest).verify(key, message, signature).map_err(Error::Rsa)
@@ -492,14 +493,14 @@ mod tests {
             // OID (RFC 8702 §3.1), and it resolves to this entry - for an
             // `rsaEncryption` key and an unrestricted PSS key, never for a
             // restricted one.
-            use straumr_crypto::der::{encode_null, encode_sequence, oid_tlv};
-            let algid =
-                SignatureAlgorithmIdentifier::from_der(&encode_sequence(&oid_tlv(o))).unwrap();
+            use straumr_crypto::der::{encode_null, encode_oid, encode_sequence};
+            let der = encode_sequence(&encode_oid(o));
+            let algid = SignatureAlgorithmIdentifier::from_der(&der).unwrap();
             assert_eq!(algid.oid(), o);
             assert!(algid.pss_params().is_none());
             assert_eq!(
                 SignatureAlgorithmIdentifier::from_der(&encode_sequence(
-                    &[oid_tlv(o), encode_null()].concat()
+                    &[encode_oid(o), encode_null()].concat()
                 ))
                 .err(),
                 Some(Error::Der(straumr_crypto::der::Error::TrailingData))
@@ -545,9 +546,9 @@ mod tests {
     }
 
     fn pss_spki_der(params: Option<alloc::vec::Vec<u8>>) -> alloc::vec::Vec<u8> {
-        use straumr_crypto::der::{encode_bit_string, encode_sequence, oid_tlv};
+        use straumr_crypto::der::{encode_bit_string, encode_oid, encode_sequence};
         let pkcs1 = boxed_pk_from_rsa_test_key().to_pkcs1_der();
-        let mut algid = oid_tlv(algorithm_oid::ID_RSASSA_PSS);
+        let mut algid = encode_oid(algorithm_oid::ID_RSASSA_PSS);
         if let Some(p) = params {
             algid.extend_from_slice(&p);
         }
@@ -556,14 +557,14 @@ mod tests {
 
     /// Encodes an `RSASSA-PSS-params` SEQUENCE with the given hash OID, MGF1
     /// hash OID, and salt length (trailerField left absent = DEFAULT 1).
-    fn pss_params(hash: &[u64], mgf1_hash: &[u64], salt_len: u8) -> alloc::vec::Vec<u8> {
+    fn pss_params(hash: Oid<'_>, mgf1_hash: Oid<'_>, salt_len: u8) -> alloc::vec::Vec<u8> {
         use straumr_crypto::der::{
-            encode_context, encode_integer, encode_null, encode_sequence, oid_tlv,
+            encode_context, encode_integer, encode_null, encode_oid, encode_sequence,
         };
-        let hash_algid = encode_sequence(&[oid_tlv(hash), encode_null()].concat());
-        let mgf1_hash_algid = encode_sequence(&[oid_tlv(mgf1_hash), encode_null()].concat());
+        let hash_algid = encode_sequence(&[encode_oid(hash), encode_null()].concat());
+        let mgf1_hash_algid = encode_sequence(&[encode_oid(mgf1_hash), encode_null()].concat());
         let mgf_algid =
-            encode_sequence(&[oid_tlv(algorithm_oid::ID_MGF1), mgf1_hash_algid].concat());
+            encode_sequence(&[encode_oid(algorithm_oid::ID_MGF1), mgf1_hash_algid].concat());
         // DER leaves the default out.
         let salt = if salt_len == 20 {
             alloc::vec::Vec::new()

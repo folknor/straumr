@@ -34,7 +34,7 @@ use alloc::vec::Vec;
 use straumr_crypto::algorithm_oid;
 
 use super::{Certificate, Error, oid};
-use straumr_crypto::der::Reader;
+use straumr_crypto::der::{Oid, Reader};
 use straumr_crypto::hash::{Digest, Sha256};
 
 /// Upper bound on the number of SCTs accepted in one
@@ -325,7 +325,7 @@ impl Sct {
             return false;
         }
         // TLS SignatureAlgorithm: rsa = 1, ecdsa = 3.
-        let sig_alg_oid: &[u64] = match self.sig_alg {
+        let sig_alg_oid = match self.sig_alg {
             1 => algorithm_oid::SHA256_WITH_RSA,
             3 => algorithm_oid::ECDSA_WITH_SHA256,
             _ => return false,
@@ -417,8 +417,8 @@ pub fn reconstruct_precert_tbs(cert: &Certificate) -> Result<Vec<u8>, Error> {
 /// (RFC 5280 §4.1.2.9 - an empty extensions SEQUENCE is not allowed, and a
 /// precert always has at least the poison so post-removal emptiness is
 /// possible only for degenerate inputs).
-fn rebuild_tbs_without(tbs_der: &[u8], remove_oids: &[&[u64]]) -> Result<Vec<u8>, Error> {
-    use straumr_crypto::der::{encode_context, encode_sequence, parse_oid, tag};
+fn rebuild_tbs_without(tbs_der: &[u8], remove_oids: &[Oid<'_>]) -> Result<Vec<u8>, Error> {
+    use straumr_crypto::der::{encode_context, encode_sequence, tag};
 
     let mut seq = Reader::only_sequence(tbs_der)?;
 
@@ -460,8 +460,8 @@ fn rebuild_tbs_without(tbs_der: &[u8], remove_oids: &[&[u64]]) -> Result<Vec<u8>
         let ext_tlv = exts.read_element()?;
         // Peek the extension's OID without consuming the whole TLV body.
         let mut es = Reader::only_sequence(ext_tlv)?;
-        let id = parse_oid(es.read_oid()?)?;
-        let remove = remove_oids.contains(&id.as_slice());
+        let id = es.read_oid()?;
+        let remove = remove_oids.contains(&id);
         if !remove {
             kept.extend_from_slice(ext_tlv);
         }
@@ -599,7 +599,9 @@ mod tests {
     use super::*;
     use crate::test_util::rsa_test_key_a;
     use crate::x509::extension;
-    use crate::x509::{CertSigner, Certificate, DistinguishedName, GeneralName, Time, Validity};
+    use crate::x509::{
+        CertSigner, Certificate, DistinguishedName, Extension, GeneralName, Time, Validity,
+    };
     use alloc::vec;
     use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
     use straumr_crypto::keys::AnyPublicKey;
@@ -747,6 +749,39 @@ mod tests {
             verify_standalone_sct(&sct, b"cert", &[log.log], 1),
             SctVerification::Malformed
         );
+    }
+
+    /// An identifier that begins with that of the list is another one, and the log
+    /// signed what has it.
+    #[test]
+    fn only_the_extensions_of_the_protocol_are_taken_out() {
+        let below = Oid::from_body(&[oid::SCT_LIST.body(), &[0x84], &[0x80; 17], &[1]].concat())
+            .unwrap()
+            .into();
+        let mut kept: Vec<Extension> = [below]
+            .into_iter()
+            .chain(oid::of_any_size())
+            .map(|oid| Extension {
+                oid,
+                critical: false,
+                value: vec![5, 0],
+            })
+            .collect();
+        let issue = |extensions: &[Extension]| {
+            Certificate::self_signed_with_extensions(
+                &CertSigner::Rsa(&rsa_test_key_a()),
+                &DistinguishedName::common_name("x"),
+                &validity(),
+                1,
+                extensions,
+            )
+            .unwrap()
+        };
+        let without = issue(&kept);
+        kept.insert(2, extension::sct_list(&[0, 0]));
+        kept.insert(0, extension::ct_poison());
+        let rebuilt = reconstruct_precert_tbs(&issue(&kept)).unwrap();
+        assert_eq!(rebuilt, without.tbs_der().unwrap());
     }
 
     #[test]

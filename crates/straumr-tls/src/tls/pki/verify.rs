@@ -288,6 +288,7 @@ mod tests {
     use crate::x509::{Certificate, DistinguishedName, Time};
     use crate::x509::{Validity, oid};
     use straumr_crypto::algorithm_oid;
+    use straumr_crypto::der::Oid;
     use straumr_test_support::from_hex_vec;
     #[test]
     fn rfc8448_self_signed_anchor() {
@@ -451,8 +452,8 @@ mod tests {
             ),
             (
                 policy_mappings(&[(
-                    &PolicyOid::from_static(&[1, 2, 3]),
-                    &PolicyOid::from_static(&[1, 2, 4]),
+                    &PolicyOid::from_static(straumr_crypto::oid!(1, 2, 3)),
+                    &PolicyOid::from_static(straumr_crypto::oid!(1, 2, 4)),
                 )]),
                 false,
             ),
@@ -944,7 +945,7 @@ mod tests {
     #[test]
     fn excluded_curves_are_no_keys_for_any_use() {
         use crate::x509::oid;
-        use straumr_crypto::der::{encode_bit_string, encode_sequence, oid_tlv};
+        use straumr_crypto::der::{encode_bit_string, encode_oid, encode_sequence};
         for curve in [
             oid::SECP256K1,
             oid::SM2_P256V1,
@@ -955,8 +956,9 @@ mod tests {
             oid::BRAINPOOL_P384R1,
             oid::BRAINPOOL_P512R1,
         ] {
-            let alg =
-                encode_sequence(&[oid_tlv(algorithm_oid::EC_PUBLIC_KEY), oid_tlv(curve)].concat());
+            let alg = encode_sequence(
+                &[encode_oid(algorithm_oid::EC_PUBLIC_KEY), encode_oid(curve)].concat(),
+            );
             let spki = encode_sequence(&[alg, encode_bit_string(&[4; 65])].concat());
             // Reject the algorithm identifier before attempting point decoding.
             for usage in [Use::Handshake, Use::Chain] {
@@ -1796,7 +1798,7 @@ mod tests {
     /// intermediate carries the given EKU OIDs (none ⇒ no EKU extension). The
     /// leaf always has serverAuth. Returns `(store, chain_der)`.
     fn build_chain_with_int_eku(
-        int_ekus: &[&[u64]],
+        int_ekus: &[Oid<'_>],
     ) -> (RootCertStore, alloc::vec::Vec<alloc::vec::Vec<u8>>) {
         use crate::x509::GeneralName;
         use crate::x509::{
@@ -2345,7 +2347,7 @@ mod tests {
             AnyPublicKey::RsaPss(_, r) if r == PssRestriction::for_hash(straumr_crypto::hash::HashId::Sha256)
         ));
         assert_eq!(
-            root.signature_algorithm_oid().unwrap().as_slice(),
+            root.signature_algorithm_oid().unwrap(),
             algorithm_oid::ID_RSASSA_PSS
         );
         let int = Certificate::issue_general(

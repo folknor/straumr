@@ -7,8 +7,7 @@ use straumr_crypto::rng::RngCore;
 use straumr_crypto::rsa::{Mgf1Scheme, PssSpec};
 
 use super::Error;
-use straumr_crypto::der::algorithm_identifier;
-use straumr_crypto::der::{encode_sequence, oid_tlv};
+use straumr_crypto::der::{Oid, algorithm_identifier, encode_oid, encode_sequence};
 use straumr_crypto::ec::BoxedEcdsaPrivateKey;
 use straumr_crypto::hash::{Digest, HashId, Sha256};
 use straumr_crypto::keys::{AnyPrivateKey, AnyPublicKey, PssParams, PssRestriction};
@@ -98,8 +97,8 @@ pub enum SignatureAlgId {
 }
 
 impl SignatureAlgId {
-    /// The `signatureAlgorithm` OID arcs for this algorithm.
-    pub(crate) fn sig_alg_oid(self) -> &'static [u64] {
+    /// The `signatureAlgorithm` OID for this algorithm.
+    pub(crate) fn sig_alg_oid(self) -> Oid<'static> {
         match self {
             SignatureAlgId::RsaPkcs1Sha256 => algorithm_oid::SHA256_WITH_RSA,
             SignatureAlgId::RsaPkcs1Sha384 => algorithm_oid::SHA384_WITH_RSA,
@@ -145,7 +144,7 @@ impl SignatureAlgId {
 
 fn rsassa_pss_algid(hash: HashId) -> Vec<u8> {
     let params = PssParams::for_hash(hash).encode();
-    encode_sequence(&[oid_tlv(algorithm_oid::ID_RSASSA_PSS), params].concat())
+    encode_sequence(&[encode_oid(algorithm_oid::ID_RSASSA_PSS), params].concat())
 }
 
 /// Signs `tbs` with RSASSA-PSS over `D` and a deterministic salt as long as
@@ -285,8 +284,8 @@ mod tests {
         ] {
             let key = BoxedEcdsaPrivateKey::from_bytes(curve, &[1]).unwrap();
             let signer = CertSigner::Ecdsa(&key);
-            let alg =
-                SignatureAlgorithmIdentifier::from_der(&signer.algorithm_identifier()).unwrap();
+            let der = signer.algorithm_identifier();
+            let alg = SignatureAlgorithmIdentifier::from_der(&der).unwrap();
             assert_eq!(alg.oid(), oid);
             let signature = signer.sign(b"certificate").unwrap();
             let public = signer.public_key();

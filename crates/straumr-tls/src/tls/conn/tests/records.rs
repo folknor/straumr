@@ -1017,7 +1017,7 @@ fn oversized_rsa_server12() -> (ServerConfig12, Vec<u8>) {
         extension::basic_constraints(false, None),
         extension::subject_alt_name(&[GeneralName::Dns("loopback.example".into())]),
         Extension {
-            oid: alloc::vec![1, 3, 6, 1, 4, 1, 99999, 1],
+            oid: straumr_crypto::oid!(1, 3, 6, 1, 4, 1, 99999, 1).into(),
             critical: false,
             value,
         },

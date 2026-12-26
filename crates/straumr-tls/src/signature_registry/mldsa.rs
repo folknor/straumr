@@ -1,5 +1,6 @@
 //! Pure ML-DSA over the exact signed bytes, with the empty context (RFC 9881 §3).
 use super::{AlgorithmId, AnyPublicKey, Error, SignatureAlgorithm};
+use straumr_crypto::der::Oid;
 use straumr_crypto::mldsa::ParameterSet;
 
 macro_rules! entries {
@@ -18,8 +19,8 @@ macro_rules! entries {
                     AlgorithmId::$set
                 }
 
-                fn x509_oids(&self) -> &'static [&'static [u64]] {
-                    const OIDS: &[&[u64]] = &[ParameterSet::$set.oid()];
+                fn x509_oids(&self) -> &'static [Oid<'static>] {
+                    const OIDS: &[Oid<'_>] = &[ParameterSet::$set.oid()];
                     OIDS
                 }
 

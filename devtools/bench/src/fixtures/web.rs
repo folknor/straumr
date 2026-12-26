@@ -35,7 +35,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use straumr_crypto::der::pkcs8::pbes2::{self, CipherChoice, KdfChoice, Pbes2Params};
 use straumr_crypto::der::{
-    encode_integer, encode_null, encode_sequence, encode_string, encode_tlv, oid_tlv, tag,
+    Oid, encode_integer, encode_null, encode_oid, encode_sequence, encode_string, encode_tlv, tag,
 };
 use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
 use straumr_crypto::hash::Sha256;
@@ -54,15 +54,16 @@ const WEB_HOST: &str = "api.eu.shop.example";
 const WEB_WILDCARD: &str = "*.eu.shop.example";
 
 /// `id-pe-authorityInfoAccess` and its two access methods.
-const AUTHORITY_INFO_ACCESS: &[u64] = &[1, 3, 6, 1, 5, 5, 7, 1, 1];
-const ACCESS_OCSP: &[u64] = &[1, 3, 6, 1, 5, 5, 7, 48, 1];
-const ACCESS_CA_ISSUERS: &[u64] = &[1, 3, 6, 1, 5, 5, 7, 48, 2];
+const AUTHORITY_INFO_ACCESS: Oid<'static> = straumr_crypto::oid!(1, 3, 6, 1, 5, 5, 7, 1, 1);
+const ACCESS_OCSP: Oid<'static> = straumr_crypto::oid!(1, 3, 6, 1, 5, 5, 7, 48, 1);
+const ACCESS_CA_ISSUERS: Oid<'static> = straumr_crypto::oid!(1, 3, 6, 1, 5, 5, 7, 48, 2);
 
 /// "Organization validated" of the CA/Browser Forum, and one of the long
 /// identifiers that authorities have for their own policies.
-const POLICY_OV: PolicyOid = PolicyOid::from_static(&[2, 23, 140, 1, 2, 2]);
-const POLICY_OWN: PolicyOid =
-    PolicyOid::from_static(&[1, 3, 6, 1, 4, 1, 99_999, 131_072, 20, 2, 1, 31]);
+const POLICY_OV: PolicyOid = PolicyOid::from_static(straumr_crypto::oid!(2, 23, 140, 1, 2, 2));
+const POLICY_OWN: PolicyOid = PolicyOid::from_static(straumr_crypto::oid!(
+    1, 3, 6, 1, 4, 1, 99_999, 131_072, 20, 2, 1, 31
+));
 
 /// The number of entries of the CRLs.
 const CRL_ENTRIES: usize = 5_000;
@@ -216,7 +217,7 @@ impl Authority {
             extension::subject_key_identifier(&public).map_err(failed("key identifier"))?,
             self.key_identifier()?,
             Extension {
-                oid: oid::ID_PKIX_OCSP_NOCHECK.to_vec(),
+                oid: oid::ID_PKIX_OCSP_NOCHECK.into(),
                 critical: false,
                 value: encode_null(),
             },
@@ -238,11 +239,11 @@ fn uri(uri: &str) -> Vec<u8> {
 
 /// `authorityInfoAccess`, for which the crate has no writer.
 fn information_access(ocsp: Option<&str>, issuers: &str) -> Extension {
-    let access = |method, at| encode_sequence(&[oid_tlv(method), uri(at)].concat());
+    let access = |method, at| encode_sequence(&[encode_oid(method), uri(at)].concat());
     let mut body = ocsp.map_or_else(Vec::new, |at| access(ACCESS_OCSP, at));
     body.extend(access(ACCESS_CA_ISSUERS, issuers));
     Extension {
-        oid: AUTHORITY_INFO_ACCESS.to_vec(),
+        oid: AUTHORITY_INFO_ACCESS.into(),
         critical: false,
         value: encode_sequence(&body),
     }
@@ -252,12 +253,12 @@ fn information_access(ocsp: Option<&str>, issuers: &str) -> Extension {
 /// which the crate's writer leaves out.
 fn policies() -> Extension {
     let statement = encode_string(tag::IA5_STRING, "https://pki.bench.example/repository");
-    let qualifier = encode_sequence(&[oid_tlv(oid::CPS_URI), statement].concat());
-    let own = [oid_tlv(POLICY_OWN.arcs()), encode_sequence(&qualifier)].concat();
+    let qualifier = encode_sequence(&[encode_oid(oid::CPS_URI), statement].concat());
+    let own = [encode_oid(POLICY_OWN.oid()), encode_sequence(&qualifier)].concat();
     Extension {
         value: encode_sequence(
             &[
-                encode_sequence(&oid_tlv(POLICY_OV.arcs())),
+                encode_sequence(&encode_oid(POLICY_OV.oid())),
                 encode_sequence(&own),
             ]
             .concat(),

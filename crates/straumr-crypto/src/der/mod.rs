@@ -8,11 +8,9 @@ mod oid;
 mod pem;
 pub mod pkcs8;
 mod writer;
-pub use oid::algorithm_identifier;
 pub use writer::encode_unsigned;
 
-pub use oid::is_canonical_oid;
-pub use oid::{encode_oid_arcs, oid_tlv, parse_oid};
+pub use oid::{InvalidOidArcs, Oid, OidBuf, algorithm_identifier};
 pub use pem::{base64_decode, base64_encode, pem_decode, pem_encode};
 pub use writer::{
     encode_bit_string, encode_boolean, encode_context, encode_enumerated, encode_integer,
@@ -291,9 +289,9 @@ impl<'a> Reader<'a> {
         self.read_tlv(tag::OCTET_STRING)
     }
 
-    /// Reads an `OBJECT IDENTIFIER`, returning its encoded body.
-    pub fn read_oid(&mut self) -> Result<&'a [u8], Error> {
-        self.read_tlv(tag::OID)
+    /// Reads an `OBJECT IDENTIFIER`, whatever the size of its arcs.
+    pub fn read_oid(&mut self) -> Result<Oid<'a>, Error> {
+        Oid::from_body(self.read_tlv(tag::OID)?)
     }
 
     /// Reads a `NULL`.
@@ -663,21 +661,18 @@ mod tests {
         );
     }
 
-    /// `parse_oid` must refuse a sub-identifier that does not fit `u64`
-    /// rather than wrapping, and still accept `u64::MAX` itself.
+    /// Nobody gets an identifier from here that is not in its one encoding.
     #[test]
-    fn oid_arc_overflow_is_rejected() {
-        // 2^64 in base-128 is `2` followed by nine zero groups: 10 octets.
-        let two_pow_64 = [
-            0x2a, 0x82, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00,
-        ];
-        assert_eq!(parse_oid(&two_pow_64), Err(Error::Malformed));
-        // 2^64 − 1 is `1` followed by nine all-ones groups: exactly u64::MAX.
-        let max = [
-            0x2a, 0x81, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
-        ];
-        assert_eq!(parse_oid(&max).unwrap(), vec![1, 2, u64::MAX]);
-        assert_eq!(encode_oid_arcs(&[1, 2, u64::MAX]), max);
+    fn an_identifier_is_checked_as_it_is_read() {
+        let read = |body: &[u8]| {
+            Reader::new(&encode_tlv(tag::OID, body))
+                .read_oid()
+                .map(drop)
+        };
+        assert_eq!(read(&[0x2a, 3]), Ok(()));
+        for body in [&[][..], &[0x2a, 0x80, 1], &[0x2a, 0x86]] {
+            assert_eq!(read(body), Err(Error::Malformed), "{body:02x?}");
+        }
     }
 
     #[test]

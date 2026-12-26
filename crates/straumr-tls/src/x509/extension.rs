@@ -6,14 +6,13 @@
 //! or
 //! [`CertificationRequest::create_with_extensions`](super::CertificationRequest::create_with_extensions).
 
-use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::{GeneralNameForm, Name, oid};
 use straumr_crypto::der::{
-    encode_boolean, encode_context, encode_integer, encode_octet_string, encode_sequence,
-    encode_tlv, oid_tlv, tag,
+    Oid, OidBuf, encode_boolean, encode_context, encode_integer, encode_octet_string, encode_oid,
+    encode_sequence, encode_tlv, tag,
 };
 use straumr_crypto::hash::{Digest, Sha1};
 use straumr_crypto::keys::AnyPublicKey;
@@ -25,8 +24,8 @@ use straumr_crypto::keys::AnyPublicKey;
 /// framing produced when the extension is serialised into a `TBSCertificate`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Extension {
-    /// The extension's OID arcs (e.g. `2.5.29.19` for `basicConstraints`).
-    pub oid: Vec<u64>,
+    /// The extension's identifier (e.g. `2.5.29.19` for `basicConstraints`).
+    pub oid: OidBuf,
     /// Whether the extension is marked critical (RFC 5280 §4.2).
     pub critical: bool,
     /// The inner DER bytes of the extension value (no `OCTET STRING` wrapper).
@@ -37,7 +36,7 @@ impl Extension {
     /// Serialises this extension as one `Extension ::= SEQUENCE { OID,
     /// critical BOOLEAN DEFAULT FALSE, extnValue OCTET STRING }` element.
     pub(crate) fn to_der(&self) -> Vec<u8> {
-        let mut body = oid_tlv(&self.oid);
+        let mut body = encode_oid(self.oid.as_oid());
         if self.critical {
             body.extend_from_slice(&encode_boolean(true));
         }
@@ -172,45 +171,56 @@ impl KeyUsage {
 }
 
 /// A purpose in the extendedKeyUsage extension. Standard purposes borrow
-/// their static arcs, so checking a purpose never allocates.
+/// their constant, so checking a purpose never allocates.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct KeyPurpose(Cow<'static, [u64]>);
+pub struct KeyPurpose(OidBuf);
 
 impl KeyPurpose {
-    pub const SERVER_AUTH: Self = Self(Cow::Borrowed(oid::ID_KP_SERVER_AUTH));
-    pub const CLIENT_AUTH: Self = Self(Cow::Borrowed(oid::ID_KP_CLIENT_AUTH));
-    pub const OCSP_SIGNING: Self = Self(Cow::Borrowed(oid::ID_KP_OCSP_SIGNING));
-    pub const ANY: Self = Self(Cow::Borrowed(oid::ANY_EXTENDED_KEY_USAGE));
+    pub const SERVER_AUTH: Self = Self::from_static(oid::ID_KP_SERVER_AUTH);
+    pub const CLIENT_AUTH: Self = Self::from_static(oid::ID_KP_CLIENT_AUTH);
+    pub const OCSP_SIGNING: Self = Self::from_static(oid::ID_KP_OCSP_SIGNING);
+    pub const ANY: Self = Self::from_static(oid::ANY_EXTENDED_KEY_USAGE);
 
-    pub fn arcs(&self) -> &[u64] {
-        &self.0
+    /// The purpose that a constant names.
+    pub const fn from_static(oid: Oid<'static>) -> Self {
+        Self(OidBuf::from_static(oid))
+    }
+
+    /// Its object identifier.
+    pub fn oid(&self) -> Oid<'_> {
+        self.0.as_oid()
     }
 }
 
-impl From<Vec<u64>> for KeyPurpose {
-    fn from(arcs: Vec<u64>) -> Self {
-        Self(Cow::Owned(arcs))
+impl From<OidBuf> for KeyPurpose {
+    fn from(oid: OidBuf) -> Self {
+        Self(oid)
     }
 }
 
-/// A policy identifier in certificatePolicies or policyMappings.
+/// A policy identifier in certificatePolicies or policyMappings. The order is that of
+/// [`Oid`], which is not one of numbers.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct PolicyOid(Cow<'static, [u64]>);
+pub struct PolicyOid(OidBuf);
 
 impl PolicyOid {
-    pub const ANY: Self = Self(Cow::Borrowed(oid::ANY_POLICY));
+    pub const ANY: Self = Self::from_static(oid::ANY_POLICY);
 
-    pub const fn from_static(arcs: &'static [u64]) -> Self {
-        Self(Cow::Borrowed(arcs))
+    /// The policy that a constant names. One from a configuration is made from
+    /// [`OidBuf::from_arcs`].
+    pub const fn from_static(oid: Oid<'static>) -> Self {
+        Self(OidBuf::from_static(oid))
     }
-    pub fn arcs(&self) -> &[u64] {
-        &self.0
+
+    /// Its object identifier.
+    pub fn oid(&self) -> Oid<'_> {
+        self.0.as_oid()
     }
 }
 
-impl From<Vec<u64>> for PolicyOid {
-    fn from(arcs: Vec<u64>) -> Self {
-        Self(Cow::Owned(arcs))
+impl From<OidBuf> for PolicyOid {
+    fn from(oid: OidBuf) -> Self {
+        Self(oid)
     }
 }
 
@@ -311,7 +321,7 @@ pub fn basic_constraints(is_ca: bool, path_len: Option<u32>) -> Extension {
         }
     }
     Extension {
-        oid: oid::BASIC_CONSTRAINTS.to_vec(),
+        oid: OidBuf::from_static(oid::BASIC_CONSTRAINTS),
         critical: true,
         value: encode_sequence(&body),
     }
@@ -355,7 +365,7 @@ pub fn key_usage(bits: KeyUsageBits) -> Extension {
     value.extend_from_slice(&bytes);
     let bs = encode_tlv(tag::BIT_STRING, &value);
     Extension {
-        oid: oid::KEY_USAGE.to_vec(),
+        oid: OidBuf::from_static(oid::KEY_USAGE),
         critical: true,
         value: bs,
     }
@@ -363,13 +373,13 @@ pub fn key_usage(bits: KeyUsageBits) -> Extension {
 
 /// `extendedKeyUsage` (RFC 5280 §4.2.1.12). Non-critical by default per
 /// the RFC's recommendation. Each entry is one purpose OID.
-pub fn extended_key_usage(oids: &[&[u64]]) -> Extension {
+pub fn extended_key_usage(oids: &[Oid<'_>]) -> Extension {
     let mut body = Vec::new();
-    for o in oids {
-        body.extend_from_slice(&oid_tlv(o));
+    for &o in oids {
+        body.extend_from_slice(&encode_oid(o));
     }
     Extension {
-        oid: oid::EXT_KEY_USAGE.to_vec(),
+        oid: OidBuf::from_static(oid::EXT_KEY_USAGE),
         critical: false,
         value: encode_sequence(&body),
     }
@@ -386,7 +396,7 @@ pub fn subject_alt_name(names: &[GeneralName]) -> Extension {
         body.extend_from_slice(&n.to_der());
     }
     Extension {
-        oid: oid::SUBJECT_ALT_NAME.to_vec(),
+        oid: OidBuf::from_static(oid::SUBJECT_ALT_NAME),
         critical: false,
         value: encode_sequence(&body),
     }
@@ -415,7 +425,7 @@ fn identifier_from_bits(bits: &[u8]) -> Extension {
 /// Wraps an existing identifier such as one read by [`super::Certificate::subject_key_identifier`].
 pub fn subject_key_identifier_raw(ski: &[u8]) -> Extension {
     Extension {
-        oid: oid::SUBJECT_KEY_IDENTIFIER.to_vec(),
+        oid: OidBuf::from_static(oid::SUBJECT_KEY_IDENTIFIER),
         critical: false,
         value: encode_octet_string(ski),
     }
@@ -428,7 +438,7 @@ pub fn authority_key_identifier(issuer_ski: &[u8]) -> Extension {
     // [0] IMPLICIT OCTET STRING is a primitive context-specific tag 0x80.
     let ki = encode_tlv(tag::context_primitive(0), issuer_ski);
     Extension {
-        oid: oid::AUTHORITY_KEY_IDENTIFIER.to_vec(),
+        oid: OidBuf::from_static(oid::AUTHORITY_KEY_IDENTIFIER),
         critical: false,
         value: encode_sequence(&ki),
     }
@@ -448,7 +458,7 @@ pub fn name_constraints(permitted: &[GeneralName], excluded: &[GeneralName]) -> 
         body.extend_from_slice(&encode_tlv(tag::context(1), &subtrees));
     }
     Extension {
-        oid: oid::NAME_CONSTRAINTS.to_vec(),
+        oid: OidBuf::from_static(oid::NAME_CONSTRAINTS),
         critical: true,
         value: encode_sequence(&body),
     }
@@ -475,28 +485,28 @@ pub fn certificate_policies(policy_oids: &[&PolicyOid]) -> Extension {
     let mut body = Vec::new();
     for o in policy_oids {
         // PolicyInformation ::= SEQUENCE { policyIdentifier OID, policyQualifiers? ... }
-        body.extend_from_slice(&encode_sequence(&oid_tlv(o.arcs())));
+        body.extend_from_slice(&encode_sequence(&encode_oid(o.oid())));
     }
     Extension {
-        oid: oid::CERTIFICATE_POLICIES.to_vec(),
+        oid: OidBuf::from_static(oid::CERTIFICATE_POLICIES),
         critical: false,
         value: encode_sequence(&body),
     }
 }
 
 /// `policyMappings` (RFC 5280 §4.2.1.5). Each pair is
-/// `(issuerDomainPolicy, subjectDomainPolicy)` OID arcs. The RFC marks this
+/// `(issuerDomainPolicy, subjectDomainPolicy)`. The RFC marks this
 /// SHOULD-critical; emitted critical here.
 pub fn policy_mappings(pairs: &[(&PolicyOid, &PolicyOid)]) -> Extension {
     let mut body = Vec::new();
     for (issuer, subject) in pairs {
         // PolicyMapping ::= SEQUENCE { issuerDomainPolicy OID,
         //                              subjectDomainPolicy OID }
-        let pair = [oid_tlv(issuer.arcs()), oid_tlv(subject.arcs())].concat();
+        let pair = [encode_oid(issuer.oid()), encode_oid(subject.oid())].concat();
         body.extend_from_slice(&encode_sequence(&pair));
     }
     Extension {
-        oid: oid::POLICY_MAPPINGS.to_vec(),
+        oid: OidBuf::from_static(oid::POLICY_MAPPINGS),
         critical: true,
         value: encode_sequence(&body),
     }
@@ -525,7 +535,7 @@ pub fn policy_constraints(
         ));
     }
     Extension {
-        oid: oid::POLICY_CONSTRAINTS.to_vec(),
+        oid: OidBuf::from_static(oid::POLICY_CONSTRAINTS),
         critical: true,
         value: encode_sequence(&body),
     }
@@ -535,7 +545,7 @@ pub fn policy_constraints(
 /// INTEGER. Always critical (the RFC mandates it).
 pub fn inhibit_any_policy(skip_certs: u32) -> Extension {
     Extension {
-        oid: oid::INHIBIT_ANY_POLICY.to_vec(),
+        oid: OidBuf::from_static(oid::INHIBIT_ANY_POLICY),
         critical: true,
         value: encode_integer(&skip_certs.to_be_bytes()),
     }
@@ -564,7 +574,7 @@ pub fn crl_distribution_points(urls: &[&str]) -> Extension {
         body.extend_from_slice(&encode_sequence(&dp_inner));
     }
     Extension {
-        oid: oid::CRL_DISTRIBUTION_POINTS.to_vec(),
+        oid: OidBuf::from_static(oid::CRL_DISTRIBUTION_POINTS),
         critical: false,
         value: encode_sequence(&body),
     }
@@ -578,7 +588,7 @@ pub fn crl_distribution_points(urls: &[&str]) -> Extension {
 /// test / tooling helper - CAs normally obtain this list from the logs.
 pub fn sct_list(tls_sct_list: &[u8]) -> Extension {
     Extension {
-        oid: oid::SCT_LIST.to_vec(),
+        oid: OidBuf::from_static(oid::SCT_LIST),
         critical: false,
         value: encode_octet_string(tls_sct_list),
     }
@@ -588,7 +598,7 @@ pub fn sct_list(tls_sct_list: &[u8]) -> Extension {
 /// §3.1). Critical, value is `DER NULL`. Marks a precertificate.
 pub fn ct_poison() -> Extension {
     Extension {
-        oid: oid::CT_POISON.to_vec(),
+        oid: OidBuf::from_static(oid::CT_POISON),
         critical: true,
         value: straumr_crypto::der::encode_null(),
     }
@@ -613,7 +623,7 @@ pub(crate) fn encode_extensions(exts: &[Extension]) -> Vec<u8> {
 mod tests {
     use super::*;
     use alloc::vec;
-    use straumr_crypto::der::{Reader, parse_oid};
+    use straumr_crypto::der::Reader;
 
     #[test]
     fn absent_empty_and_asserted_key_usage() {
@@ -714,8 +724,8 @@ mod tests {
         // Parse two OIDs from inside the SEQUENCE.
         let mut r = Reader::new(&ext.value);
         let mut seq = r.read_sequence().unwrap();
-        let a = parse_oid(seq.read_oid().unwrap()).unwrap();
-        let b = parse_oid(seq.read_oid().unwrap()).unwrap();
+        let a = seq.read_oid().unwrap();
+        let b = seq.read_oid().unwrap();
         assert_eq!(a, oid::ID_KP_SERVER_AUTH);
         assert_eq!(b, oid::ID_KP_CLIENT_AUTH);
     }
@@ -825,16 +835,22 @@ mod tests {
     #[test]
     fn certificate_policies_emits_one_per_oid() {
         let p = certificate_policies(&[
-            &PolicyOid::from_static(&[2, 23, 140, 1, 2, 1]),
-            &PolicyOid::from_static(&[2, 23, 140, 1, 2, 2]),
+            &PolicyOid::from_static(straumr_crypto::oid!(2, 23, 140, 1, 2, 1)),
+            &PolicyOid::from_static(straumr_crypto::oid!(2, 23, 140, 1, 2, 2)),
         ]);
         assert!(!p.critical);
         let mut r = Reader::new(&p.value);
         let mut seq = r.read_sequence().unwrap();
         let mut p1 = seq.read_sequence().unwrap();
-        let _ = parse_oid(p1.read_oid().unwrap()).unwrap();
+        assert_eq!(
+            p1.read_oid().unwrap(),
+            straumr_crypto::oid!(2, 23, 140, 1, 2, 1)
+        );
         let mut p2 = seq.read_sequence().unwrap();
-        let _ = parse_oid(p2.read_oid().unwrap()).unwrap();
+        assert_eq!(
+            p2.read_oid().unwrap(),
+            straumr_crypto::oid!(2, 23, 140, 1, 2, 2)
+        );
         assert!(seq.is_empty());
     }
 

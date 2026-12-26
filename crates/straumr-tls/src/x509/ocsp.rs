@@ -79,8 +79,8 @@ use super::{
 };
 use crate::signature_registry::{self, SignaturePolicy};
 use straumr_crypto::der::{
-    Reader, encode_bit_string, encode_context, encode_integer, encode_null, encode_octet_string,
-    encode_sequence, encode_tlv, oid_tlv, parse_oid, pem_decode, pem_encode, tag,
+    Oid, OidBuf, Reader, encode_bit_string, encode_context, encode_integer, encode_null,
+    encode_octet_string, encode_oid, encode_sequence, encode_tlv, pem_decode, pem_encode, tag,
 };
 use straumr_crypto::hash::{sha1, sha256, sha384, sha512};
 use straumr_crypto::keys::AnyPublicKey;
@@ -139,8 +139,8 @@ pub enum OcspCertStatus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct OcspSingleResponse {
-    /// OID arcs of the `CertID.hashAlgorithm` (typically `id-sha1`).
-    pub hash_alg_oid: Vec<u64>,
+    /// OID of the `CertID.hashAlgorithm` (typically `id-sha1`).
+    pub hash_alg_oid: OidBuf,
     /// Hash of the certificate's `issuer` **`Name` TLV** - tag and length octets
     /// included (RFC 6960 §4.1.1).
     ///
@@ -466,8 +466,8 @@ impl OcspResponse {
         // parity with Certificate / CRL strictness.
         seq.finish()?;
         let mut rb_seq = Reader::only_sequence(rb_tlv)?;
-        let resp_type = parse_oid(rb_seq.read_oid()?)?;
-        if resp_type.as_slice() != oid::ID_PKIX_OCSP_BASIC {
+        let resp_type = rb_seq.read_oid()?;
+        if resp_type != oid::ID_PKIX_OCSP_BASIC {
             return Err(Error::UnsupportedAlgorithm);
         }
         // `response OCTET STRING` whose content is the BasicOCSPResponse DER.
@@ -507,16 +507,16 @@ impl OcspResponse {
         })
     }
 
-    /// The OID arcs of the inner BasicOCSPResponse `signatureAlgorithm`,
+    /// The OID of the inner BasicOCSPResponse `signatureAlgorithm`,
     /// parameters ignored; see [`signature_algorithm`](Self::signature_algorithm).
-    pub fn signature_algorithm_oid(&self) -> Result<Vec<u64>, Error> {
+    pub fn signature_algorithm_oid(&self) -> Result<Oid<'_>, Error> {
         super::sigalg::algid_oid(self.basic_parts()?.sig_algid)
     }
 
     /// The inner BasicOCSPResponse `signatureAlgorithm` - OID plus the
     /// parameters that select the verifier (the `RSASSA-PSS-params` of an
     /// `id-RSASSA-PSS` signature, RFC 4055 §3.1).
-    pub fn signature_algorithm(&self) -> Result<SignatureAlgorithmIdentifier, Error> {
+    pub fn signature_algorithm(&self) -> Result<SignatureAlgorithmIdentifier<'_>, Error> {
         SignatureAlgorithmIdentifier::from_der(self.basic_parts()?.sig_algid)
     }
 
@@ -720,11 +720,11 @@ impl OcspResponse {
         let mut exts = Reader::only_sequence(wrapper)?;
         while !exts.is_empty() {
             let mut ext = exts.read_sequence()?;
-            let id = parse_oid(ext.read_oid()?)?;
+            let id = ext.read_oid()?;
             // critical BOOLEAN DEFAULT FALSE - the value is not needed here.
             super::read_default_false_boolean(&mut ext)?;
             let value = ext.read_octet_string()?;
-            if id.as_slice() == oid::ID_PKIX_OCSP_NONCE {
+            if id == oid::ID_PKIX_OCSP_NONCE {
                 // RFC 9654 §2.1: the extnValue OCTET STRING wraps an inner
                 // DER OCTET STRING that holds the actual nonce bytes. Parse
                 // the inner OCTET STRING; reject any other shape so a
@@ -833,19 +833,17 @@ impl OcspResponse {
         let mut hashed = alloc::collections::BTreeMap::new();
         let mut rows = self.responses()?;
         rows.retain(|row| {
-            row.serial == *serial
-                && hashed
-                    .entry(row.hash_alg_oid.clone())
-                    .or_insert_with_key(|alg| {
-                        // Unknown wire algorithms cannot match this certificate.
-                        OcspHash::from_oid(alg).map(|hash| {
-                            (hash.digest(issuer_name_tlv), hash.digest(issuer_key_bits))
-                        })
-                    })
-                    .as_ref()
-                    .is_some_and(|(name, key)| {
-                        row.issuer_name_hash == *name && row.issuer_key_hash == *key
-                    })
+            if row.serial != *serial {
+                return false;
+            }
+            // Unknown wire algorithms cannot match this certificate.
+            let Some(hash) = OcspHash::from_oid(row.hash_alg_oid.as_oid()) else {
+                return false;
+            };
+            let (name, key) = hashed
+                .entry(hash)
+                .or_insert_with(|| (hash.digest(issuer_name_tlv), hash.digest(issuer_key_bits)));
+            row.issuer_name_hash == *name && row.issuer_key_hash == *key
         });
         Ok(rows)
     }
@@ -892,7 +890,7 @@ fn read_single_response(reader: &mut Reader<'_>) -> Result<OcspSingleResponse, E
     // CertID ::= SEQUENCE { hashAlgorithm, issuerNameHash, issuerKeyHash, serialNumber }
     let mut cert_id = s.read_sequence()?;
     let mut hash_alg = cert_id.read_sequence()?;
-    let hash_alg_oid = parse_oid(hash_alg.read_oid()?)?;
+    let hash_alg_oid = hash_alg.read_oid()?.into();
     // Tolerate either no parameters or a NULL parameter - RFC 6960 §4.3 picks
     // SHA-1 by default and RFC 5754 §2 says the parameters field MUST be
     // absent for SHA-2 family OIDs but historical responders emit NULL. We
@@ -995,11 +993,11 @@ fn reject_unknown_critical_exts(wrapper: &[u8]) -> Result<(), Error> {
     let mut exts = Reader::only_sequence(wrapper)?;
     while !exts.is_empty() {
         let mut ext = exts.read_sequence()?;
-        let id = parse_oid(ext.read_oid()?)?;
+        let id = ext.read_oid()?;
         let critical = super::read_default_false_boolean(&mut ext)?;
         let _value = ext.read_octet_string()?;
         ext.finish()?;
-        if critical && id.as_slice() != oid::ID_PKIX_OCSP_NONCE {
+        if critical && id != oid::ID_PKIX_OCSP_NONCE {
             return Err(Error::UnsupportedAlgorithm);
         }
     }
@@ -1007,7 +1005,7 @@ fn reject_unknown_critical_exts(wrapper: &[u8]) -> Result<(), Error> {
 }
 
 /// Digest for the two issuer hashes in an OCSP CertID.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum OcspHash {
     /// The default for interoperability: RFC 6960 §4.3 has every client support it, whatever
     /// newer responders prefer.
@@ -1021,7 +1019,7 @@ pub enum OcspHash {
 }
 
 impl OcspHash {
-    fn oid(self) -> &'static [u64] {
+    fn oid(self) -> Oid<'static> {
         match self {
             Self::Sha1 => algorithm_oid::ID_SHA1,
             Self::Sha256 => algorithm_oid::ID_SHA256,
@@ -1030,10 +1028,10 @@ impl OcspHash {
         }
     }
 
-    fn from_oid(arcs: &[u64]) -> Option<Self> {
+    fn from_oid(oid: Oid<'_>) -> Option<Self> {
         [Self::Sha1, Self::Sha256, Self::Sha384, Self::Sha512]
             .into_iter()
-            .find(|hash| hash.oid() == arcs)
+            .find(|hash| hash.oid() == oid)
     }
 
     fn digest(self, bytes: &[u8]) -> Vec<u8> {
@@ -1087,7 +1085,7 @@ fn checked_nonce(bytes: &[u8], minimum: usize) -> Result<Vec<u8>, Error> {
 
 fn nonce_extension(bytes: &[u8]) -> Extension {
     Extension {
-        oid: oid::ID_PKIX_OCSP_NONCE.to_vec(),
+        oid: OidBuf::from_static(oid::ID_PKIX_OCSP_NONCE),
         critical: false,
         value: encode_octet_string(bytes),
     }
@@ -1096,8 +1094,8 @@ fn nonce_extension(bytes: &[u8]) -> Extension {
 /// Encodes a bare `AlgorithmIdentifier` for an OCSP `CertID.hashAlgorithm`
 /// field, with NULL parameters (the form historical responders emit and the
 /// parser tolerates). Defaults to SHA-1 - the RFC 6960 §4.3 baseline.
-fn ocsp_hash_algid(arcs: &[u64]) -> Vec<u8> {
-    let mut body = oid_tlv(arcs);
+fn ocsp_hash_algid(oid: Oid<'_>) -> Vec<u8> {
+    let mut body = encode_oid(oid);
     body.extend_from_slice(&encode_null());
     encode_sequence(&body)
 }
@@ -1371,7 +1369,7 @@ impl PreparedOcsp {
 
         // ResponseBytes ::= SEQUENCE { responseType OID, response OCTET STRING }.
         let mut rb = Vec::new();
-        rb.extend_from_slice(&oid_tlv(oid::ID_PKIX_OCSP_BASIC));
+        rb.extend_from_slice(&encode_oid(oid::ID_PKIX_OCSP_BASIC));
         rb.extend_from_slice(&encode_octet_string(&basic));
         let response_bytes = encode_sequence(&rb);
 
@@ -1823,12 +1821,12 @@ mod tests {
         let responder_dn = DistinguishedName::common_name("OCSP delegated responder");
         let mut responder_extensions = vec![extension::basic_constraints(false, None)];
         responder_extensions.push(Extension {
-            oid: oid::EXT_KEY_USAGE.to_vec(),
+            oid: oid::EXT_KEY_USAGE.into(),
             critical: false,
-            value: encode_sequence(&oid_tlv(oid::ID_KP_OCSP_SIGNING)),
+            value: encode_sequence(&encode_oid(oid::ID_KP_OCSP_SIGNING)),
         });
         responder_extensions.push(Extension {
-            oid: oid::ID_PKIX_OCSP_NOCHECK.to_vec(),
+            oid: oid::ID_PKIX_OCSP_NOCHECK.into(),
             critical: false,
             value: encode_null(),
         });
@@ -1906,9 +1904,9 @@ mod tests {
         let responder_extensions = vec![
             extension::basic_constraints(false, None),
             Extension {
-                oid: oid::EXT_KEY_USAGE.to_vec(),
+                oid: oid::EXT_KEY_USAGE.into(),
                 critical: false,
-                value: encode_sequence(&oid_tlv(oid::ID_KP_OCSP_SIGNING)),
+                value: encode_sequence(&encode_oid(oid::ID_KP_OCSP_SIGNING)),
             },
         ];
         let responder_cert = Certificate::issue_with_extensions(
@@ -2014,9 +2012,9 @@ mod tests {
         let responder_extensions = vec![
             extension::basic_constraints(true, None),
             Extension {
-                oid: oid::EXT_KEY_USAGE.to_vec(),
+                oid: oid::EXT_KEY_USAGE.into(),
                 critical: false,
-                value: encode_sequence(&oid_tlv(oid::ID_KP_OCSP_SIGNING)),
+                value: encode_sequence(&encode_oid(oid::ID_KP_OCSP_SIGNING)),
             },
         ];
         let responder_cert = Certificate::issue_with_extensions(
@@ -2078,12 +2076,12 @@ mod tests {
         let responder_extensions = vec![
             extension::basic_constraints(false, None),
             Extension {
-                oid: oid::EXT_KEY_USAGE.to_vec(),
+                oid: oid::EXT_KEY_USAGE.into(),
                 critical: false,
-                value: encode_sequence(&oid_tlv(oid::ID_KP_OCSP_SIGNING)),
+                value: encode_sequence(&encode_oid(oid::ID_KP_OCSP_SIGNING)),
             },
             Extension {
-                oid: alloc::vec![1, 3, 6, 1, 4, 1, 99999, 1],
+                oid: straumr_crypto::oid!(1, 3, 6, 1, 4, 1, 99999, 1).into(),
                 critical: true,
                 value: encode_null(),
             },
@@ -2111,7 +2109,7 @@ mod tests {
         let now = Time::utc(2026, 6, 1, 0, 0, 0);
         assert!(matches!(
             resp.check_for_cert(&leaf, &issuer, &now),
-            Err(OcspCheckError::ResponderCriticalExtension(oid)) if oid.arcs() == [1,3,6,1,4,1,99999,1]
+            Err(OcspCheckError::ResponderCriticalExtension(oid)) if oid.oid() == straumr_crypto::oid!(1,3,6,1,4,1,99999,1)
         ));
 
         // Sanity: the same extension marked non-critical is tolerated (RFC
@@ -2120,12 +2118,12 @@ mod tests {
         let responder_extensions = vec![
             extension::basic_constraints(false, None),
             Extension {
-                oid: oid::EXT_KEY_USAGE.to_vec(),
+                oid: oid::EXT_KEY_USAGE.into(),
                 critical: false,
-                value: encode_sequence(&oid_tlv(oid::ID_KP_OCSP_SIGNING)),
+                value: encode_sequence(&encode_oid(oid::ID_KP_OCSP_SIGNING)),
             },
             Extension {
-                oid: alloc::vec![1, 3, 6, 1, 4, 1, 99999, 1],
+                oid: straumr_crypto::oid!(1, 3, 6, 1, 4, 1, 99999, 1).into(),
                 critical: false,
                 value: encode_null(),
             },
@@ -2443,7 +2441,7 @@ mod tests {
 
     /// `id-pkix-ocsp-archive-cutoff` (RFC 6960 §4.4.4) - one of the
     /// status-qualifying extensions that must not be silently dropped.
-    const OID_ARCHIVE_CUTOFF: &[u64] = &[1, 3, 6, 1, 5, 5, 7, 48, 1, 6];
+    const OID_ARCHIVE_CUTOFF: Oid<'static> = straumr_crypto::oid!(1, 3, 6, 1, 5, 5, 7, 48, 1, 6);
 
     /// Assembles a syntactically complete `OCSPResponse` carrying exactly one
     /// `SingleResponse` (status `good`), optionally with `singleExtensions`
@@ -2452,6 +2450,15 @@ mod tests {
     /// signature verification, so `responses()` is the exact surface to
     /// exercise.
     fn handmade_response(single_exts: &[Extension], response_exts: &[Extension]) -> OcspResponse {
+        handmade_response_for(algorithm_oid::ID_SHA1, single_exts, response_exts)
+    }
+
+    /// [`handmade_response`] whose `CertID` has the hash algorithm `hash`.
+    fn handmade_response_for(
+        hash: Oid<'_>,
+        single_exts: &[Extension],
+        response_exts: &[Extension],
+    ) -> OcspResponse {
         fn ext_block(exts: &[Extension]) -> Vec<u8> {
             let mut body = Vec::new();
             for e in exts {
@@ -2460,7 +2467,7 @@ mod tests {
             encode_sequence(&body)
         }
 
-        let mut cert_id_body = ocsp_hash_algid(algorithm_oid::ID_SHA1);
+        let mut cert_id_body = ocsp_hash_algid(hash);
         cert_id_body.extend_from_slice(&encode_octet_string(&[0x11u8; 20]));
         cert_id_body.extend_from_slice(&encode_octet_string(&[0x22u8; 20]));
         cert_id_body.extend_from_slice(&encode_integer(&[0x2a]));
@@ -2489,7 +2496,7 @@ mod tests {
         bocsp.extend_from_slice(&encode_bit_string(&[0u8; 64]));
         let basic = encode_sequence(&bocsp);
 
-        let mut rb = oid_tlv(oid::ID_PKIX_OCSP_BASIC);
+        let mut rb = encode_oid(oid::ID_PKIX_OCSP_BASIC);
         rb.extend_from_slice(&encode_octet_string(&basic));
         let response_bytes = encode_sequence(&rb);
 
@@ -2498,9 +2505,9 @@ mod tests {
         OcspResponse::from_der(encode_sequence(&out)).expect("well-formed OCSPResponse")
     }
 
-    fn ext(arcs: &[u64], critical: bool) -> Extension {
+    fn ext(id: Oid<'_>, critical: bool) -> Extension {
         Extension {
-            oid: arcs.to_vec(),
+            oid: id.into(),
             critical,
             // extnValue content - any DER; only criticality is under test.
             value: encode_octet_string(&[0u8; 4]),
@@ -2543,6 +2550,23 @@ mod tests {
 
         let nonce_ok = handmade_response(&[], &[ext(oid::ID_PKIX_OCSP_NONCE, true)]);
         assert_eq!(nonce_ok.responses().unwrap().len(), 1);
+    }
+
+    /// What nobody here knows is passed over or refused by what it is, not by how large
+    /// an arc of it is.
+    #[test]
+    fn identifiers_can_be_of_any_size() {
+        for id in oid::of_any_size() {
+            let of = |critical| [ext(id.as_oid(), critical)];
+            let response = handmade_response_for(id.as_oid(), &of(false), &of(false));
+            assert_eq!(response.responses().unwrap()[0].hash_alg_oid, id);
+            for (single, whole) in [(&of(true)[..], &[][..]), (&[], &of(true))] {
+                assert_eq!(
+                    handmade_response(single, whole).responses().err(),
+                    Some(crate::x509::Error::UnsupportedAlgorithm)
+                );
+            }
+        }
     }
 
     /// The default ceiling applies only when nextUpdate is absent.
@@ -2645,7 +2669,7 @@ mod tests {
             .sign(&signer)
             .unwrap();
         let single = resp.find_response_for(&leaf, &issuer).unwrap().unwrap();
-        assert_eq!(single.hash_alg_oid.as_slice(), algorithm_oid::ID_SHA256);
+        assert_eq!(single.hash_alg_oid, algorithm_oid::ID_SHA256);
         // 32-byte SHA-256 outputs.
         assert_eq!(single.issuer_name_hash.len(), 32);
         assert_eq!(single.issuer_key_hash.len(), 32);
@@ -2771,8 +2795,8 @@ mod tests {
         let mut exts_outer = Reader::new(exts_wrapper);
         let mut exts = exts_outer.read_sequence().unwrap();
         let mut ext = exts.read_sequence().unwrap();
-        let id = parse_oid(ext.read_oid().unwrap()).unwrap();
-        assert_eq!(id.as_slice(), oid::ID_PKIX_OCSP_NONCE);
+        let id = ext.read_oid().unwrap();
+        assert_eq!(id, oid::ID_PKIX_OCSP_NONCE);
         let value = ext.read_octet_string().unwrap();
         // RFC 9654 §2.1: extnValue OCTET STRING wraps an inner OCTET STRING.
         let mut nr = Reader::new(value);

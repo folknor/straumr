@@ -419,7 +419,7 @@ mod tests {
 
     #[test]
     fn pkcs8_v2_with_public_key_parses() {
-        use crate::der::{encode_integer, encode_octet_string, encode_sequence, oid_tlv};
+        use crate::der::{encode_integer, encode_octet_string, encode_oid, encode_sequence};
         let scalar = hex32("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
         let sk = X25519PrivateKey::from_bytes(scalar);
         let pub_enc = sk.public_key();
@@ -427,7 +427,7 @@ mod tests {
         // PKCS#8 v2 (RFC 5958) with the OPTIONAL `[1]` publicKey present as a
         // primitive IMPLICIT BIT STRING (tag 0x81), the OpenSSL spelling.
         let version = encode_integer(&[1]);
-        let algid = encode_sequence(&oid_tlv(algorithm_oid::ID_X25519));
+        let algid = encode_sequence(&encode_oid(algorithm_oid::ID_X25519));
         let privkey = encode_octet_string(&encode_octet_string(&scalar));
         let mut pub_bitstring = alloc::vec![0u8]; // 0 unused bits
         pub_bitstring.extend_from_slice(pub_enc.as_bytes());
@@ -453,7 +453,7 @@ mod tests {
         let der = encode_sequence(
             &[
                 encode_integer(&[0]),
-                encode_sequence(&oid_tlv(algorithm_oid::ID_X25519)),
+                encode_sequence(&encode_oid(algorithm_oid::ID_X25519)),
                 privkey,
             ]
             .concat(),

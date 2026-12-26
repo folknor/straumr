@@ -14,7 +14,7 @@ mod pq;
 use std::time::Instant;
 
 use straumr_crypto::{
-    der::{self, Reader},
+    der::{self, Oid, OidBuf, Reader},
     keys::{AnyPrivateKey, AnyPublicKey, Pkcs8ReadOptions},
 };
 use straumr_fuzz_engine::Target;
@@ -36,6 +36,17 @@ fn text(data: &[u8]) -> &str {
     std::str::from_utf8(&data[..end]).unwrap_or_default()
 }
 
+/// Numbers and contents are two views of one identifier.
+fn identifier(body: &[u8]) {
+    let Ok(oid) = Oid::from_body(body) else {
+        return;
+    };
+    drop(oid.to_string());
+    if let Some(arcs) = oid.arcs() {
+        assert_eq!(OidBuf::from_arcs(&arcs).expect("they were read"), oid);
+    }
+}
+
 /// Walks every element, into constructed ones, as deep as DER nests.
 fn der_walk(data: &[u8]) {
     fn walk(mut r: Reader<'_>, depth: u32) {
@@ -47,7 +58,7 @@ fn der_walk(data: &[u8]) {
             match tag {
                 der::tag::INTEGER => drop(inner.read_integer_bytes()),
                 der::tag::BOOLEAN => drop(inner.read_boolean()),
-                der::tag::OID => drop(der::parse_oid(body)),
+                der::tag::OID => identifier(body),
                 _ if tag & 0x20 != 0 && depth < 64 => walk(inner, depth + 1),
                 _ => {}
             }
@@ -69,7 +80,7 @@ fn x509(data: &[u8]) {
     for name in [c.issuer(), c.subject()] {
         let name = name.expect("checked when parsed");
         for attribute in name.attributes() {
-            drop((attribute.value(), attribute.arcs().len()));
+            drop((attribute.value(), attribute.oid().to_string()));
         }
         assert_eq!(Name::from_der(name.to_der()), Ok(name));
     }
@@ -100,7 +111,7 @@ fn crl(data: &[u8]) {
     if let Ok(l) = CertificateRevocationList::from_der(data.to_vec()) {
         drop((l.issuer(), l.this_update(), l.next_update(), l.crl_number()));
         let one = straumr_tls::x509::SerialNumber::from_magnitude(&[1]);
-        drop((l.contains_serial(&one), l.signature_algorithm()));
+        let _answers = (l.contains_serial(&one), l.signature_algorithm());
         // A CRL that was made has readable entries, and the lookup index
         // answers for exactly them.
         let entries = l.entries().expect("checked when made");
@@ -136,7 +147,7 @@ fn keys(data: &[u8]) {
         data,
         Pkcs8ReadOptions::default(),
     ));
-    drop(SignatureAlgorithmIdentifier::from_der(data));
+    let _algorithm = SignatureAlgorithmIdentifier::from_der(data);
     drop(CertificationRequest::from_der(data.to_vec()));
 }
 

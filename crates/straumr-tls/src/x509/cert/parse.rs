@@ -13,7 +13,7 @@ use crate::x509::{
 };
 use crate::x509::{GeneralNameForm as Form, GeneralNameForms};
 use straumr_crypto::der::{
-    Reader, is_canonical_bit_string, is_canonical_oid, parse_oid, pem_decode, pem_encode, tag,
+    Oid, OidBuf, Reader, is_canonical_bit_string, pem_decode, pem_encode, tag,
 };
 
 mod checked;
@@ -404,11 +404,11 @@ impl Certificate {
         self.verify_signature_with(issuer)
     }
 
-    /// The OID arcs of the certificate's outer `signatureAlgorithm` field,
+    /// The OID of the certificate's outer `signatureAlgorithm` field,
     /// parameters ignored. For inspection only. Verification through the registry
     /// takes [`signature_algorithm`](Self::signature_algorithm), which
     /// carries the parameters an `id-RSASSA-PSS` signature needs.
-    pub fn signature_algorithm_oid(&self) -> Result<Vec<u64>, Error> {
+    pub fn signature_algorithm_oid(&self) -> Result<Oid<'_>, Error> {
         crate::x509::sigalg::algid_oid(self.parts()?.sig_algid)
     }
 
@@ -418,7 +418,9 @@ impl Certificate {
     /// [`SignatureAlgorithmIdentifier::from_der`] for what is rejected.
     ///
     /// [`SignatureAlgorithmIdentifier::from_der`]: crate::x509::SignatureAlgorithmIdentifier::from_der
-    pub fn signature_algorithm(&self) -> Result<crate::x509::SignatureAlgorithmIdentifier, Error> {
+    pub fn signature_algorithm(
+        &self,
+    ) -> Result<crate::x509::SignatureAlgorithmIdentifier<'_>, Error> {
         crate::x509::SignatureAlgorithmIdentifier::from_der(self.parts()?.sig_algid)
     }
 
@@ -719,7 +721,7 @@ impl Certificate {
         let mut out = Vec::new();
         self.walk_extensions(|id, critical, value| {
             out.push(Extension {
-                oid: id.to_vec(),
+                oid: id.into(),
                 critical,
                 value: value.to_vec(),
             });
@@ -733,11 +735,11 @@ impl Certificate {
     /// marked `critical = true`. Used by chain validation to enforce RFC 5280
     /// §4.2: any critical extension the verifier doesn't understand must
     /// cause the certificate to be rejected.
-    pub(crate) fn critical_extension_oids(&self) -> Result<Vec<Vec<u64>>, Error> {
+    pub(crate) fn critical_extension_oids(&self) -> Result<Vec<Oid<'_>>, Error> {
         let mut out = Vec::new();
         self.walk_extensions(|id, critical, _value| {
             if critical {
-                out.push(id.to_vec());
+                out.push(id);
             }
             Ok(())
         })?;
@@ -776,7 +778,7 @@ impl Certificate {
     /// extensions block at all.
     fn walk_extensions<'a>(
         &'a self,
-        f: impl FnMut(&[u64], bool, &'a [u8]) -> Result<(), Error>,
+        f: impl FnMut(Oid<'a>, bool, &'a [u8]) -> Result<(), Error>,
     ) -> Result<(), Error> {
         // RFC 5280 §4.1.2.1: the extensions field MUST only be present when
         // version is v3 (`INTEGER 2`). Re-parse the version field from the
@@ -799,7 +801,7 @@ impl Certificate {
     fn read_extensions<'a>(
         mut seq: Reader<'a>,
         version: u8,
-        mut f: impl FnMut(&[u64], bool, &'a [u8]) -> Result<(), Error>,
+        mut f: impl FnMut(Oid<'a>, bool, &'a [u8]) -> Result<(), Error>,
     ) -> Result<(), Error> {
         // Skip the optional issuerUniqueID [1] and subjectUniqueID [2]
         // (IMPLICIT primitive context tags 0x81 / 0x82), each at most once
@@ -851,16 +853,11 @@ impl Certificate {
         // parsers that disagree on which copy wins (the first or the last)
         // can be steered to opposite policy decisions on the same cert -
         // the classic CVE-2014-1568 / CVE-2020-0601 shape.
-        //
-        // The OIDs are compared as their DER bodies: `parse_oid` accepts
-        // only the canonical encoding, so two bodies name the same OID
-        // exactly when they are byte-equal.
-        let mut seen: Vec<&[u8]> = Vec::new();
+        let mut seen: Vec<Oid<'_>> = Vec::new();
         while !exts.is_empty() {
             let mut ext = exts.read_sequence()?;
-            let id_der = ext.read_oid()?;
-            let id = parse_oid(id_der)?;
-            if seen.contains(&id_der) {
+            let id = ext.read_oid()?;
+            if seen.contains(&id) {
                 return Err(Error::Malformed);
             }
             // Bound the quadratic duplicate scan (see `MAX_CERT_EXTENSIONS`)
@@ -868,12 +865,12 @@ impl Certificate {
             if seen.len() >= MAX_CERT_EXTENSIONS {
                 return Err(Error::LimitExceeded(ParseLimit::Extensions));
             }
-            seen.push(id_der);
+            seen.push(id);
             let critical = crate::x509::read_default_false_boolean(&mut ext)?;
             let value = ext.read_octet_string()?;
             // No trailing bytes inside the Extension SEQUENCE after extnValue.
             ext.finish()?;
-            f(&id, critical, value)?;
+            f(id, critical, value)?;
         }
         Ok(())
     }
@@ -950,7 +947,7 @@ pub(super) fn parse_ca_status(value: &[u8]) -> Result<CaStatus, Error> {
 /// statement and a notice to display. Any other is refused then.
 fn parse_certificate_policies(value: &[u8], critical: bool) -> Result<Vec<PolicyOid>, Error> {
     // id-qt-cps and id-qt-unotice.
-    const QUALIFIERS: [&[u64]; 2] = [oid::CPS_URI, oid::USER_NOTICE];
+    const QUALIFIERS: [Oid<'static>; 2] = [oid::CPS_URI, oid::USER_NOTICE];
     let mut oids = Vec::new();
     let mut seq = Reader::only_sequence(value)?;
     // RFC 5280 §4.2.1.4: `certificatePolicies ::= SEQUENCE SIZE
@@ -962,7 +959,7 @@ fn parse_certificate_policies(value: &[u8], critical: bool) -> Result<Vec<Policy
     //   policyQualifiers SEQUENCE OF .. OPTIONAL }
     while !seq.is_empty() {
         let mut pi = seq.read_sequence()?;
-        let pid = PolicyOid::from(parse_oid(pi.read_oid()?)?);
+        let pid = PolicyOid::from(OidBuf::from(pi.read_oid()?));
         // RFC 5280 §4.2.1.4: at most one PolicyInformation per
         // policyIdentifier. A duplicate is a parser-confusion
         // vector (two validators disagreeing on which entry wins),
@@ -983,8 +980,8 @@ fn parse_certificate_policies(value: &[u8], critical: bool) -> Result<Vec<Policy
             }
             while !qualifiers.is_empty() {
                 let mut qualifier = qualifiers.read_sequence()?;
-                let id = parse_oid(qualifier.read_oid()?)?;
-                if critical && !QUALIFIERS.contains(&id.as_slice()) {
+                let id = qualifier.read_oid()?;
+                if critical && !QUALIFIERS.contains(&id) {
                     return Err(Error::Malformed);
                 }
                 qualifier.read_element()?;
@@ -1006,17 +1003,17 @@ fn parse_policy_mappings(value: &[u8]) -> Result<Vec<(PolicyOid, PolicyOid)>, Er
     }
     while !seq.is_empty() {
         let mut m = seq.read_sequence()?;
-        let issuer = parse_oid(m.read_oid()?)?;
-        let subject = parse_oid(m.read_oid()?)?;
+        let issuer = m.read_oid()?;
+        let subject = m.read_oid()?;
         m.finish()?;
         // RFC 5280 §4.2.1.5: neither domain policy may be anyPolicy.
-        if issuer.as_slice() == oid::ANY_POLICY || subject.as_slice() == oid::ANY_POLICY {
+        if issuer == oid::ANY_POLICY || subject == oid::ANY_POLICY {
             return Err(Error::Malformed);
         }
         if pairs.len() >= crate::x509::limits::VERIFY_LIMITS.policy_entries {
             return Err(Error::LimitExceeded(ParseLimit::PolicyMappings));
         }
-        pairs.push((issuer.into(), subject.into()));
+        pairs.push((OidBuf::from(issuer).into(), OidBuf::from(subject).into()));
     }
 
     Ok(pairs)
@@ -1107,8 +1104,7 @@ fn parse_extended_key_usages(value: &[u8]) -> Result<ExtendedKeyUsage, Error> {
         return Err(Error::Malformed);
     }
     while !seq.is_empty() {
-        let raw = seq.read_oid()?;
-        out.push(KeyPurpose::from(parse_oid(raw)?));
+        out.push(KeyPurpose::from(OidBuf::from(seq.read_oid()?)));
     }
     Ok(ExtendedKeyUsage::Present(out))
 }
@@ -1217,19 +1213,14 @@ fn check_unread_name(form: Form, value: &[u8]) -> Result<(), Error> {
         return Err(Error::Malformed);
     }
     if form == Form::RegisteredId {
-        return if is_canonical_oid(value) {
-            Ok(())
-        } else {
-            Err(Error::Malformed)
-        };
+        Oid::from_body(value)?;
+        return Ok(());
     }
     let mut r = Reader::new(value);
     match form {
         // SEQUENCE { type-id OID, value [0] EXPLICIT ANY }
         Form::Other => {
-            if !is_canonical_oid(r.read_oid()?) {
-                return Err(Error::Malformed);
-            }
+            r.read_oid()?;
             let mut value = Reader::new(r.read_tlv(tag::context(0))?);
             value.skip_unknown()?;
             value.finish()?;
@@ -1369,7 +1360,7 @@ mod tests {
     use alloc::vec;
     use straumr_crypto::algorithm_oid;
     use straumr_crypto::der::algorithm_identifier;
-    use straumr_crypto::der::oid_tlv;
+    use straumr_crypto::der::encode_oid;
     use straumr_crypto::der::{encode_bit_string, encode_sequence};
     use straumr_crypto::hash::Sha256;
     use straumr_crypto::keys::{AnyPrivateKey, AnyPublicKey};
@@ -1732,7 +1723,13 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
             Certificate::from_der(der).unwrap()
         }
         let algorithm = |parameters: &[u8]| {
-            encode_sequence(&[oid_tlv(&[1, 2, 3, 5]), parameters.to_vec()].concat())
+            encode_sequence(
+                &[
+                    encode_oid(straumr_crypto::oid!(1, 2, 3, 5)),
+                    parameters.to_vec(),
+                ]
+                .concat(),
+            )
         };
         let (null, bits) = (encode_null(), encode_bit_string(&[4, 5]));
         let name = DistinguishedName::common_name("framing").to_der();
@@ -1851,7 +1848,8 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
         }
         // The two refusals over what this crate reads.
         let foreign = |value: Vec<u8>| {
-            let atv = encode_sequence(&[oid_tlv(&[1, 2, 3, 6]), value].concat());
+            let atv =
+                encode_sequence(&[encode_oid(straumr_crypto::oid!(1, 2, 3, 6)), value].concat());
             encode_sequence(&encode_tlv(tag::SET, &atv))
         };
         let foreign = foreign(null);
@@ -1869,7 +1867,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
     /// against the certificate, unless something else is wrong with it.
     #[test]
     fn well_formed_does_not_ask_who_can_verify_it() {
-        let algorithm = encode_sequence(&oid_tlv(algorithm_oid::ID_RSASSA_PSS));
+        let algorithm = encode_sequence(&encode_oid(algorithm_oid::ID_RSASSA_PSS));
         let build = |validity: &Validity| {
             let key = rsa_test_key_a();
             let name = DistinguishedName::common_name("pss");
@@ -1933,7 +1931,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
     /// The `id-RSASSA-PSS` `AlgorithmIdentifier` naming `params`.
     fn pss_algid(params: straumr_crypto::keys::PssParams) -> Vec<u8> {
         let params = params.encode();
-        encode_sequence(&[oid_tlv(algorithm_oid::ID_RSASSA_PSS), params].concat())
+        encode_sequence(&[encode_oid(algorithm_oid::ID_RSASSA_PSS), params].concat())
     }
 
     /// RFC 4055 §3.1: the digest of an `id-RSASSA-PSS` certificate signature
@@ -2176,9 +2174,13 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
     fn pss_signature_without_params_is_unsupported() {
         let key = rsa_test_key_a();
         let mut rng = crate::test_util::drbg(b"cert-pss-noparams", b"n");
-        let bare = encode_sequence(&oid_tlv(algorithm_oid::ID_RSASSA_PSS));
+        let bare = encode_sequence(&encode_oid(algorithm_oid::ID_RSASSA_PSS));
         let empty = encode_sequence(
-            &[oid_tlv(algorithm_oid::ID_RSASSA_PSS), encode_sequence(&[])].concat(),
+            &[
+                encode_oid(algorithm_oid::ID_RSASSA_PSS),
+                encode_sequence(&[]),
+            ]
+            .concat(),
         );
         for algid in [bare, empty] {
             let cert = assemble_rsa_cert(&algid, &algid, |tbs| {
@@ -2488,7 +2490,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         // (the parser reads the TLV), but `unused > 7` is illegal.
         let bad_bs = encode_tlv(tag::BIT_STRING, &[0xff, 0x80]);
         let ext = Extension {
-            oid: oid::KEY_USAGE.to_vec(),
+            oid: oid::KEY_USAGE.into(),
             critical: true,
             value: bad_bs,
         };
@@ -2516,7 +2518,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         // but that bit (the LSB) is set - illegal per DER.
         let bad_bs = encode_tlv(tag::BIT_STRING, &[0x01, 0x81]);
         let ext = Extension {
-            oid: oid::KEY_USAGE.to_vec(),
+            oid: oid::KEY_USAGE.into(),
             critical: true,
             value: bad_bs,
         };
@@ -2527,7 +2529,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         // A named bit list must omit all seven trailing zeros.
         let good_bs = encode_tlv(tag::BIT_STRING, &[0x07, 0x80]);
         let ext = Extension {
-            oid: oid::KEY_USAGE.to_vec(),
+            oid: oid::KEY_USAGE.into(),
             critical: true,
             value: good_bs,
         };
@@ -2889,8 +2891,8 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
     fn empty_size_constrained_extension_bodies_are_rejected() {
         use straumr_crypto::der::encode_sequence;
         let empty_seq = encode_sequence(&[]);
-        let ext = |o: &[u64]| Extension {
-            oid: o.to_vec(),
+        let ext = |o: Oid<'_>| Extension {
+            oid: o.into(),
             critical: false,
             value: empty_seq.clone(),
         };
@@ -3234,13 +3236,75 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         assert_eq!(cert.extensions().unwrap().len(), 2);
     }
 
+    /// No arc is too large to be read, passed over, or refused by name.
+    #[test]
+    fn an_identifier_of_any_size_is_like_any_other() {
+        use crate::x509::cert::CaRole;
+        use crate::x509::{CertSigner, DistinguishedName, KeyPurpose, Time, UnsupportedExtension};
+        let key = crate::test_util::rsa_test_key_a();
+        let validity = super::Validity::new(
+            Time::utc(2024, 1, 1, 0, 0, 0),
+            Time::utc(2034, 1, 1, 0, 0, 0),
+        );
+        let ids = oid::of_any_size();
+        for id in &ids {
+            let certificate = |critical| {
+                let odd = Extension {
+                    oid: id.clone(),
+                    critical,
+                    value: alloc::vec![0x05, 0x00],
+                };
+                let usage = extension::extended_key_usage(&[id.as_oid()]);
+                Certificate::self_signed_with_extensions(
+                    &CertSigner::Rsa(&key),
+                    &DistinguishedName::common_name("x"),
+                    &validity,
+                    1,
+                    &[usage, odd],
+                )
+                .unwrap()
+            };
+            let cert = certificate(false);
+            assert_eq!(cert.extensions().unwrap()[1].oid, *id);
+            let usages = cert.extended_key_usages().unwrap();
+            for other in &ids {
+                assert_eq!(
+                    usages.contains(&KeyPurpose::from(other.clone())),
+                    other == id
+                );
+            }
+            for (critical, expected) in [(false, None), (true, Some(id))] {
+                let cert = certificate(critical);
+                let checked = Certificate::decode_checked(cert.to_der()).unwrap();
+                let refusal = CaRole::Leaf
+                    .check_critical_extensions(&checked.fields)
+                    .err();
+                assert_eq!(
+                    refusal.as_ref().map(UnsupportedExtension::oid),
+                    expected.map(OidBuf::as_oid)
+                );
+            }
+        }
+        let exts = ids.map(|oid| Extension {
+            oid,
+            critical: false,
+            value: alloc::vec![0x05, 0x00],
+        });
+        let cert = forge_cert_with_version_and_exts(2, &exts);
+        assert_eq!(cert.extensions().unwrap(), exts);
+        for ext in exts {
+            let twice = forge_cert_with_version_and_exts(2, &[ext.clone(), ext]);
+            assert_eq!(twice.check_well_formed(), Err(Error::Malformed));
+        }
+    }
+
     /// One distinct, non-critical private-arc extension per index, so a
     /// forged certificate can carry an arbitrary number of entries without
     /// tripping the duplicate-OID guard.
     fn distinct_private_extensions(n: usize) -> Vec<Extension> {
         (0..n)
             .map(|i| Extension {
-                oid: alloc::vec![1, 3, 6, 1, 4, 1, 99_999, i as u64],
+                oid: OidBuf::from_arcs(&[1, 3, 6, 1, 4, 1, 99_999, i as u128]).unwrap(),
                 critical: false,
                 value: alloc::vec![0x05, 0x00], // NULL
             })
@@ -3329,8 +3393,13 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
     /// A raw DER `Name` with a single `O=` attribute of the given string tag.
     fn org_name(tag_byte: u8, value: &str) -> alloc::vec::Vec<u8> {
         use straumr_crypto::der::{encode_sequence, encode_string, encode_tlv, tag};
-        let atv =
-            encode_sequence(&[oid_tlv(oid::ORGANIZATION), encode_string(tag_byte, value)].concat());
+        let atv = encode_sequence(
+            &[
+                encode_oid(oid::ORGANIZATION),
+                encode_string(tag_byte, value),
+            ]
+            .concat(),
+        );
         encode_sequence(&encode_tlv(tag::SET, &atv))
     }
 
@@ -3343,7 +3412,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         let other_name = encode_context(
             0,
             &[
-                oid_tlv(&[1, 3, 6, 1, 4, 1, 311, 20, 2, 3]),
+                encode_oid(straumr_crypto::oid!(1, 3, 6, 1, 4, 1, 311, 20, 2, 3)),
                 encode_context(0, &encode_tlv(tag::UTF8_STRING, b"u@corp")),
             ]
             .concat(),
@@ -3475,7 +3544,9 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
             // A value with an unsupported string tag (BOOLEAN).
             encode_sequence(&encode_tlv(
                 tag::SET,
-                &encode_sequence(&[oid_tlv(oid::ORGANIZATION), encode_tlv(0x01, &[0xff])].concat()),
+                &encode_sequence(
+                    &[encode_oid(oid::ORGANIZATION), encode_tlv(0x01, &[0xff])].concat(),
+                ),
             )),
             // A control character in the value.
             org_name(tag::UTF8_STRING, "Co\u{0}rp"),
@@ -3590,7 +3661,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         );
         // Malformed entries of each form make the accessor fail.
         let raw_san = |entries: &[alloc::vec::Vec<u8>]| Extension {
-            oid: oid::SUBJECT_ALT_NAME.to_vec(),
+            oid: oid::SUBJECT_ALT_NAME.into(),
             critical: false,
             value: encode_sequence(&entries.concat()),
         };
@@ -3658,7 +3729,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         let signer = crate::x509::CertSigner::Ecdsa(&key);
         let name = DistinguishedName::common_name("bc-false");
         let ext = Extension {
-            oid: oid::BASIC_CONSTRAINTS.to_vec(),
+            oid: oid::BASIC_CONSTRAINTS.into(),
             critical: true,
             value: encode_sequence(&encode_boolean(false)),
         };
@@ -3688,7 +3759,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         let raw_ext = |critical: &[u8]| {
             encode_sequence(
                 &[
-                    oid_tlv(oid::BASIC_CONSTRAINTS),
+                    encode_oid(oid::BASIC_CONSTRAINTS),
                     critical.to_vec(),
                     encode_octet_string(&encode_sequence(&[])),
                 ]
@@ -3721,7 +3792,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         let name = DistinguishedName::common_name("ku-minimal");
         let with = |content: &[u8]| {
             let ext = Extension {
-                oid: oid::KEY_USAGE.to_vec(),
+                oid: oid::KEY_USAGE.into(),
                 critical: true,
                 value: encode_tlv(tag::BIT_STRING, content),
             };

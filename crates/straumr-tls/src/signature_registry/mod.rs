@@ -49,6 +49,7 @@ use crate::tls::ProtocolVersion;
 pub use crate::tls::codec::SignatureScheme;
 use crate::x509::{Error, SignatureParams};
 use alloc::vec::Vec;
+use straumr_crypto::der::Oid;
 use straumr_crypto::ec::CurveId;
 use straumr_crypto::hash::HashId;
 use straumr_crypto::keys::{AnyPublicKey, PssRestriction};
@@ -69,7 +70,7 @@ pub trait SignatureAlgorithm: Sync + 'static {
     /// single algorithm may match multiple OIDs (legacy aliases); the slice
     /// is empty when the OID alone cannot select an entry, as for PSS
     /// with a parameterized hash.
-    fn x509_oids(&self) -> &'static [&'static [u64]];
+    fn x509_oids(&self) -> &'static [Oid<'static>];
 
     /// Verifies `signature` over `message` under `key`, with the entry's
     /// default parameters - for the RSA-PSS entries, the TLS 1.3 profile
@@ -179,8 +180,8 @@ registry! {
     mldsa::MlDsa87 => "ml-dsa-87",
 }
 
-/// Looks up a registry entry by X.509 `AlgorithmIdentifier` OID arcs.
-pub fn find_by_oid(oid: &[u64]) -> Option<&'static dyn SignatureAlgorithm> {
+/// Looks up a registry entry by the OID of an X.509 `AlgorithmIdentifier`.
+pub fn find_by_oid(oid: Oid<'_>) -> Option<&'static dyn SignatureAlgorithm> {
     for algo in ALGORITHMS {
         for entry in algo.x509_oids() {
             if *entry == oid {
@@ -265,7 +266,7 @@ pub fn find_by_tls_scheme(
 /// a certificate, or `None` if the wire has no name for it. For PSS that depends on
 /// the kind of key that made it, so if `issuer` is not known both have to be there.
 pub(crate) fn tls12_names(
-    algorithm: &crate::x509::SignatureAlgorithmIdentifier,
+    algorithm: &crate::x509::SignatureAlgorithmIdentifier<'_>,
     issuer: Option<&AnyPublicKey>,
 ) -> Option<Vec<SignatureScheme>> {
     const RSA_PKCS1_SHA1: SignatureScheme = SignatureScheme(0x0201);
@@ -459,7 +460,7 @@ impl SignaturePolicy {
     pub(crate) fn check_chain_signature(
         &self,
         key: &AnyPublicKey,
-        algorithm: &crate::x509::SignatureAlgorithmIdentifier,
+        algorithm: &crate::x509::SignatureAlgorithmIdentifier<'_>,
     ) -> Result<(), SignatureRefusal> {
         let algo = resolve(key, algorithm).ok_or(SignatureRefusal::UnsupportedAlgorithm)?;
         match operation(Use::Chain, algo.id(), key) {
@@ -782,7 +783,7 @@ mod tests {
     #[test]
     fn registry_keys_are_unique_and_round_trip() {
         let mut ids: Vec<AlgorithmId> = Vec::new();
-        let mut oids: Vec<&[u64]> = Vec::new();
+        let mut oids: Vec<Oid<'_>> = Vec::new();
         for algo in ALGORITHMS {
             let id = algo.id();
             assert!(!id.as_str().is_empty(), "empty id");
@@ -790,23 +791,23 @@ mod tests {
             ids.push(id);
             assert_eq!(id.as_str().parse::<AlgorithmId>(), Ok(id));
             assert_eq!(find_by_id(id).id(), id);
-            for oid in algo.x509_oids() {
-                assert!(!oids.contains(oid), "{id}: duplicate OID {oid:?}");
+            for &oid in algo.x509_oids() {
+                assert!(!oids.contains(&oid), "{id}: duplicate OID {oid:?}");
                 oids.push(oid);
                 assert_eq!(find_by_oid(oid).unwrap().id(), id, "OID {oid:?}");
             }
         }
         // Unknown keys resolve to nothing rather than to a neighbour.
         assert!("".parse::<AlgorithmId>().is_err());
-        assert!(find_by_oid(&[]).is_none());
-        assert!(find_by_oid(&[1, 2, 840, 113549, 1, 1]).is_none());
+        assert!(find_by_oid(straumr_crypto::oid!(1, 2, 840, 113549, 1, 1)).is_none());
     }
 
     #[test]
     fn lookup_by_oid_and_scheme() {
         // X.509 OID for ecdsa-with-SHA256 dispatches through the OID-keyed
         // any-curve entry (the strict pair entries have no X.509 OIDs).
-        let algo = find_by_oid(&[1, 2, 840, 10045, 4, 3, 2]).expect("ecdsa-with-SHA256");
+        let algo = find_by_oid(straumr_crypto::oid!(1, 2, 840, 10045, 4, 3, 2))
+            .expect("ecdsa-with-SHA256");
         assert_eq!(algo.id(), AlgorithmId::EcdsaSha256AnyCurve);
     }
 
@@ -971,9 +972,9 @@ mod tests {
             let names = tls12_names(algorithm, issuer);
             names.map(|names| names.iter().map(|s| s.0).collect::<Vec<_>>())
         };
-        let by_oid = |oid: &[u64]| names(&Algorithm::from_oid(oid), None);
-        assert_eq!(by_oid(&[1, 2, 840, 113_549, 1, 1, 5]).unwrap(), [0x0201]);
-        assert_eq!(by_oid(&[1, 2, 840, 113_549, 1, 1, 11]).unwrap(), [0x0401]);
+        let by_oid = |oid: Oid<'_>| names(&Algorithm::from_oid(oid), None);
+        assert_eq!(by_oid(algorithm_oid::SHA1_WITH_RSA).unwrap(), [0x0201]);
+        assert_eq!(by_oid(algorithm_oid::SHA256_WITH_RSA).unwrap(), [0x0401]);
         assert_eq!(by_oid(algorithm_oid::ECDSA_WITH_SHA256).unwrap(), [0x0403]);
         assert_eq!(by_oid(algorithm_oid::ECDSA_WITH_SHA512).unwrap(), [0x0603]);
         assert_eq!(by_oid(algorithm_oid::ID_ED25519), None);
@@ -1363,7 +1364,7 @@ mod tests {
         // An Ed25519 SubjectPublicKeyInfo names no key this crate has.
         let ed25519 = straumr_crypto::der::encode_sequence(
             &[
-                straumr_crypto::der::encode_sequence(&straumr_crypto::der::oid_tlv(
+                straumr_crypto::der::encode_sequence(&straumr_crypto::der::encode_oid(
                     straumr_crypto::algorithm_oid::ID_ED25519,
                 )),
                 straumr_crypto::der::encode_bit_string(&[9; 32]),

@@ -4,9 +4,7 @@
 use super::AnyPublicKey;
 use super::PublicKeyError;
 use crate::algorithm_oid;
-use crate::der::{
-    Reader, encode_context, encode_integer, encode_sequence, oid_tlv, parse_oid, tag,
-};
+use crate::der::{Reader, encode_context, encode_integer, encode_oid, encode_sequence, tag};
 use crate::hash::HashId;
 use alloc::vec::Vec;
 
@@ -68,7 +66,7 @@ impl PssParams {
         }
         let body = params.read_tlv(tag::context(1))?;
         let mut mgf = Reader::only_sequence(body)?;
-        if parse_oid(mgf.read_oid()?)?.as_slice() != algorithm_oid::ID_MGF1 {
+        if mgf.read_oid()? != algorithm_oid::ID_MGF1 {
             return Err(PublicKeyError::UnsupportedAlgorithm);
         }
         let mgf1_hash = decode_hash_algid(mgf.read_element()?)?;
@@ -113,10 +111,10 @@ impl PssParams {
     pub fn encode(&self) -> Vec<u8> {
         let mut body = Vec::new();
         // hashAlgorithm: a `HashId` is never the SHA-1 default.
-        let hash = encode_sequence(&oid_tlv(self.hash.oid()));
+        let hash = encode_sequence(&encode_oid(self.hash.oid()));
         body.extend_from_slice(&encode_context(0, &hash));
-        let mgf1_hash = encode_sequence(&oid_tlv(self.mgf1_hash.oid()));
-        let mgf = encode_sequence(&[oid_tlv(algorithm_oid::ID_MGF1), mgf1_hash].concat());
+        let mgf1_hash = encode_sequence(&encode_oid(self.mgf1_hash.oid()));
+        let mgf = encode_sequence(&[encode_oid(algorithm_oid::ID_MGF1), mgf1_hash].concat());
         body.extend_from_slice(&encode_context(1, &mgf));
         if self.salt_len != 20 {
             let salt = encode_integer(&self.salt_len.to_be_bytes());
@@ -186,12 +184,12 @@ impl PssRestriction {
 /// [`HashId`], refusing any other digest as unsupported.
 fn decode_hash_algid(der: &[u8]) -> Result<HashId, PublicKeyError> {
     let mut h = Reader::only_sequence(der)?;
-    let arcs = parse_oid(h.read_oid()?)?;
+    let oid = h.read_oid()?;
     if !h.is_empty() {
         h.read_null()?;
     }
     h.finish()?;
-    HashId::from_oid(arcs.as_slice()).ok_or(PublicKeyError::UnsupportedAlgorithm)
+    HashId::from_oid(oid).ok_or(PublicKeyError::UnsupportedAlgorithm)
 }
 
 #[cfg(test)]
@@ -203,8 +201,8 @@ mod tests {
     /// is not written.
     #[test]
     fn a_salt_length_is_read_in_its_only_encoding() {
-        let hash = encode_sequence(&oid_tlv(algorithm_oid::ID_SHA256));
-        let mgf = encode_sequence(&[oid_tlv(algorithm_oid::ID_MGF1), hash.clone()].concat());
+        let hash = encode_sequence(&encode_oid(algorithm_oid::ID_SHA256));
+        let mgf = encode_sequence(&[encode_oid(algorithm_oid::ID_MGF1), hash.clone()].concat());
         let read = |salt: Option<&[u8]>| {
             let salt = salt.map_or_else(Vec::new, |body| {
                 encode_context(2, &encode_tlv(tag::INTEGER, body))

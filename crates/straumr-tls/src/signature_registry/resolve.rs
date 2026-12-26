@@ -24,7 +24,7 @@ use straumr_crypto::mldsa::ParameterSet;
 /// their own rules for algorithms and key sizes.
 pub fn verify(
     key: &AnyPublicKey,
-    algorithm: &SignatureAlgorithmIdentifier,
+    algorithm: &SignatureAlgorithmIdentifier<'_>,
     message: &[u8],
     signature: &[u8],
 ) -> Result<(), Error> {
@@ -60,7 +60,7 @@ pub fn verify(
 /// one names SHA-2 and MGF1.
 pub fn resolve(
     key: &AnyPublicKey,
-    algorithm: &SignatureAlgorithmIdentifier,
+    algorithm: &SignatureAlgorithmIdentifier<'_>,
 ) -> Option<&'static dyn SignatureAlgorithm> {
     match (key, ParameterSet::from_oid(algorithm.oid())) {
         (AnyPublicKey::MlDsa(key), Some(set)) if key.parameter_set() == set => {
@@ -125,6 +125,7 @@ mod tests {
     use crate::x509::{Error, oid};
     use alloc::vec::Vec;
     use straumr_crypto::algorithm_oid;
+    use straumr_crypto::der::Oid;
     use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId, X25519PublicKey};
     use straumr_crypto::hash::{HashId, Sha256, Sha384, Sha512};
     use straumr_crypto::keys::{AnyPublicKey, PssParams, PssRestriction};
@@ -157,7 +158,7 @@ mod tests {
     }
 
     /// `id-RSASSA-PSS` over SHA-256.
-    fn pss_sha256(mgf1_hash: HashId, salt_len: u32, trailer_field: u8) -> Algorithm {
+    fn pss_sha256(mgf1_hash: HashId, salt_len: u32, trailer_field: u8) -> Algorithm<'static> {
         Algorithm::rsa_pss(PssParams {
             hash: HashId::Sha256,
             mgf1_hash,
@@ -333,7 +334,7 @@ mod tests {
             (by_oid(algorithm_oid::ID_RSASSA_PSS), [NONE; 4], nobody),
             (by_oid(oid::ECDSA_WITH_SHA1), [NONE; 4], nobody),
             (by_oid(algorithm_oid::ID_ED25519), [NONE; 4], nobody),
-            (by_oid(&[1, 2, 3]), [NONE; 4], nobody),
+            (by_oid(straumr_crypto::oid!(1, 2, 3)), [NONE; 4], nobody),
         ];
 
         let check =
@@ -384,7 +385,7 @@ mod tests {
             }
         }
         // An entry with a new identifier belongs into the table.
-        let known: Vec<&[u64]> = rows
+        let known: Vec<Oid<'_>> = rows
             .iter()
             .map(|(algorithm, ..)| algorithm.oid())
             .chain(sets.iter().map(|(set, _)| set.oid()))

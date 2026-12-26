@@ -7,8 +7,8 @@ use alloc::vec::Vec;
 use super::{PssParams, PssRestriction};
 use crate::algorithm_oid;
 use crate::der::{
-    Reader, algorithm_identifier, encode_bit_string, encode_sequence, oid_tlv, parse_oid,
-    pem_decode, pem_encode,
+    Reader, algorithm_identifier, encode_bit_string, encode_oid, encode_sequence, pem_decode,
+    pem_encode,
 };
 use crate::ec::{BoxedEcPublicKey, CurveId, X25519PublicKey};
 use crate::rsa::{BoxedRsaPublicKey, RsaPolicy};
@@ -103,7 +103,7 @@ impl AnyPublicKey {
             // to - never re-encoded as `rsaEncryption`, which would drop the
             // restriction.
             AnyPublicKey::RsaPss(k, restriction) => {
-                let mut algid = oid_tlv(algorithm_oid::ID_RSASSA_PSS);
+                let mut algid = encode_oid(algorithm_oid::ID_RSASSA_PSS);
                 match restriction {
                     PssRestriction::Unrestricted => {}
                     PssRestriction::Restricted(params) => algid.extend(params.encode()),
@@ -115,7 +115,7 @@ impl AnyPublicKey {
             Self::MlDsa(k) => k.to_spki_der(),
             AnyPublicKey::X25519(k) => {
                 // RFC 8410: AlgorithmIdentifier is the bare OID (no parameters).
-                let algid = encode_sequence(&oid_tlv(algorithm_oid::ID_X25519));
+                let algid = encode_sequence(&encode_oid(algorithm_oid::ID_X25519));
                 encode_sequence(&[algid, encode_bit_string(k.as_bytes())].concat())
             }
         }
@@ -164,16 +164,16 @@ impl AnyPublicKey {
         // well-formed SPKI is not DER (Wycheproof `InvalidAsn`).
         let mut spki = Reader::only_sequence(der)?;
         let mut algid = spki.read_sequence()?;
-        let alg = parse_oid(algid.read_oid()?)?;
+        let alg = algid.read_oid()?;
 
-        if alg.as_slice() == algorithm_oid::RSA_ENCRYPTION {
+        if alg == algorithm_oid::RSA_ENCRYPTION {
             // RFC 3279 §2.3.1: parameters MUST be NULL for rsaEncryption.
             algid.read_null()?;
             algid.finish()?;
             let key_bits = spki.read_bit_string()?;
             spki.finish()?;
             Ok(AnyPublicKey::Rsa(rsa(key_bits)?))
-        } else if alg.as_slice() == algorithm_oid::ID_RSASSA_PSS {
+        } else if alg == algorithm_oid::ID_RSASSA_PSS {
             // RFC 4055 §1.2: a key without parameters goes with any.
             let restriction = if algid.is_empty() {
                 PssRestriction::Unrestricted
@@ -184,23 +184,23 @@ impl AnyPublicKey {
             let key_bits = spki.read_bit_string()?;
             spki.finish()?;
             Ok(AnyPublicKey::RsaPss(rsa(key_bits)?, restriction))
-        } else if alg.as_slice() == algorithm_oid::EC_PUBLIC_KEY {
-            let curve_arcs = parse_oid(algid.read_oid()?)?;
+        } else if alg == algorithm_oid::EC_PUBLIC_KEY {
+            let curve_oid = algid.read_oid()?;
             // RFC 5480 §2.1.1: the only parameters we accept after the OID
             // are the namedCurve. Reject ECParameters trailers, implicitCA,
             // or any junk.
             algid.finish()?;
 
-            let curve = CurveId::from_named_curve_oid(curve_arcs.as_slice())
+            let curve = CurveId::from_named_curve_oid(curve_oid)
                 .ok_or(PublicKeyError::UnsupportedAlgorithm)?;
             let key_bits = spki.read_bit_string()?;
             spki.finish()?;
             Ok(AnyPublicKey::Ecdsa(
                 BoxedEcPublicKey::from_sec1(curve, key_bits).map_err(PublicKeyError::Ec)?,
             ))
-        } else if crate::mldsa::ParameterSet::from_oid(&alg).is_some() {
+        } else if crate::mldsa::ParameterSet::from_oid(alg).is_some() {
             Ok(Self::MlDsa(crate::mldsa::PublicKey::from_spki_der(der)?))
-        } else if alg.as_slice() == algorithm_oid::ID_X25519 {
+        } else if alg == algorithm_oid::ID_X25519 {
             // RFC 8410 §3: AlgorithmIdentifier MUST be the bare OID - no
             // parameters at all.
             algid.finish()?;
@@ -231,19 +231,19 @@ impl AnyPublicKey {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::der::encode_integer;
+    use crate::der::{Oid, encode_integer};
     use crate::ec::BoxedEcdsaPrivateKey;
     use crate::hash::HashId;
     use crate::test_util::rsa_test_key_a;
 
     #[test]
     fn public_named_curve_oids_match_curve_registry() {
-        for (curve, arcs) in [
+        for (curve, oid) in [
             (CurveId::P256, algorithm_oid::PRIME256V1),
             (CurveId::P384, algorithm_oid::SECP384R1),
             (CurveId::P521, algorithm_oid::SECP521R1),
         ] {
-            assert_eq!(curve.named_curve_oid(), arcs);
+            assert_eq!(curve.named_curve_oid(), oid);
         }
     }
 
@@ -274,8 +274,8 @@ mod tests {
             AnyPublicKey::from_spki_der(&spki(
                 encode_sequence(
                     &[
-                        oid_tlv(algorithm_oid::EC_PUBLIC_KEY),
-                        oid_tlv(algorithm_oid::PRIME256V1),
+                        encode_oid(algorithm_oid::EC_PUBLIC_KEY),
+                        encode_oid(algorithm_oid::PRIME256V1),
                     ]
                     .concat(),
                 ),
@@ -339,7 +339,7 @@ mod tests {
     // requires exactly the namedCurve OID and nothing trailing.
     #[test]
     fn spki_rsa_requires_null_params() {
-        use crate::der::{encode_bit_string, encode_sequence, oid_tlv};
+        use crate::der::{encode_bit_string, encode_oid, encode_sequence};
 
         // Build a real RSA public-key BIT STRING from the test key.
         let pk = rsa_test_key_a().public_key().clone();
@@ -358,7 +358,7 @@ mod tests {
         // (a) rsaEncryption with NULL params - sanity: parses fine.
         let algid_ok = encode_sequence(
             &[
-                oid_tlv(algorithm_oid::RSA_ENCRYPTION),
+                encode_oid(algorithm_oid::RSA_ENCRYPTION),
                 crate::der::encode_null(),
             ]
             .concat(),
@@ -370,8 +370,8 @@ mod tests {
         //     NULL belongs). Must be rejected.
         let algid_bad = encode_sequence(
             &[
-                oid_tlv(algorithm_oid::RSA_ENCRYPTION),
-                oid_tlv(algorithm_oid::PRIME256V1),
+                encode_oid(algorithm_oid::RSA_ENCRYPTION),
+                encode_oid(algorithm_oid::PRIME256V1),
             ]
             .concat(),
         );
@@ -380,7 +380,7 @@ mod tests {
 
         // (c) rsaEncryption with NO parameter at all (bare OID). Must be
         //     rejected - the NULL is mandatory.
-        let algid_missing = encode_sequence(&oid_tlv(algorithm_oid::RSA_ENCRYPTION));
+        let algid_missing = encode_sequence(&encode_oid(algorithm_oid::RSA_ENCRYPTION));
         let spki_missing = encode_sequence(&[algid_missing, key_bits.clone()].concat());
         assert!(AnyPublicKey::from_spki_der(&spki_missing).is_err());
 
@@ -388,7 +388,7 @@ mod tests {
         //     inside the AlgorithmIdentifier SEQUENCE. Must be rejected.
         let algid_trailing = encode_sequence(
             &[
-                oid_tlv(algorithm_oid::RSA_ENCRYPTION),
+                encode_oid(algorithm_oid::RSA_ENCRYPTION),
                 crate::der::encode_null(),
                 crate::der::encode_tlv(0x01, &[0x00]), // BOOLEAN false
             ]
@@ -452,10 +452,7 @@ mod tests {
             let mut r = Reader::new(&der);
             let mut spki = r.read_sequence().unwrap();
             let mut algid = spki.read_sequence().unwrap();
-            assert_eq!(
-                parse_oid(algid.read_oid().unwrap()).unwrap().as_slice(),
-                algorithm_oid::ID_RSASSA_PSS
-            );
+            assert_eq!(algid.read_oid().unwrap(), algorithm_oid::ID_RSASSA_PSS);
             // PEM round-trips the same way.
             let pem = any.to_spki_pem();
             assert!(matches!(
@@ -465,15 +462,16 @@ mod tests {
         }
 
         // Hand-built parameter blocks the parser must reject.
-        let hash_algid = |h: &[u64]| encode_sequence(&[oid_tlv(h), encode_null()].concat());
-        let mgf = |h: &[u64]| {
+        let hash_algid = |h: Oid<'_>| encode_sequence(&[encode_oid(h), encode_null()].concat());
+        let mgf = |h: Oid<'_>| {
             encode_context(
                 1,
-                &encode_sequence(&[oid_tlv(algorithm_oid::ID_MGF1), hash_algid(h)].concat()),
+                &encode_sequence(&[encode_oid(algorithm_oid::ID_MGF1), hash_algid(h)].concat()),
             )
         };
         let spki_with = |params: Vec<u8>| {
-            let algid = encode_sequence(&[oid_tlv(algorithm_oid::ID_RSASSA_PSS), params].concat());
+            let algid =
+                encode_sequence(&[encode_oid(algorithm_oid::ID_RSASSA_PSS), params].concat());
             encode_sequence(&[algid, encode_bit_string(&key.to_pkcs1_der())].concat())
         };
         // Empty params = every DEFAULT = SHA-1: unsupported.

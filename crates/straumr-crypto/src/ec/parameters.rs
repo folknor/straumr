@@ -13,7 +13,7 @@ type Parameter = crate::bignum::Uint<MAX_LIMBS>;
 impl CurveId {
     /// Encodes ECParameters using the named curve OID.
     pub fn to_ec_parameters_der(self) -> Vec<u8> {
-        crate::der::oid_tlv(self.named_curve_oid())
+        crate::der::encode_oid(self.named_curve_oid())
     }
 
     /// Parses a DER `ECParameters`: a `namedCurve` OID this crate knows, or
@@ -29,13 +29,13 @@ impl CurveId {
     /// or `implicitCurve`, and [`Error::InvalidInput`] for parameters that
     /// fail validation or do not match a named curve.
     pub fn from_ec_parameters_der(der: &[u8]) -> Result<Self, Error> {
-        use crate::der::{Reader, parse_oid, tag};
+        use crate::der::{Reader, tag};
         let mal = |_| Error::Malformed;
         let mut r = Reader::new(der);
         if r.peek_tag() == Some(tag::OID) {
-            let arcs = parse_oid(r.read_oid().map_err(mal)?).map_err(mal)?;
+            let oid = r.read_oid().map_err(mal)?;
             r.finish().map_err(mal)?;
-            return CurveId::from_named_curve_oid(&arcs).ok_or(Error::Malformed);
+            return CurveId::from_named_curve_oid(oid).ok_or(Error::Malformed);
         }
         let mut seq = r.read_sequence().map_err(mal)?;
         r.finish().map_err(mal)?;
@@ -44,8 +44,8 @@ impl CurveId {
             return Err(Error::Malformed);
         }
         let mut field = seq.read_sequence().map_err(mal)?;
-        let field_type = parse_oid(field.read_oid().map_err(mal)?).map_err(mal)?;
-        if field_type.as_slice() != algorithm_oid::PRIME_FIELD {
+        let field_type = field.read_oid().map_err(mal)?;
+        if field_type != algorithm_oid::PRIME_FIELD {
             return Err(Error::Malformed);
         }
         // Bound all input widths before constructing bignums.
@@ -215,13 +215,13 @@ mod tests {
 
     fn explicit_p521(version: u8, b: &[u8], seed: Option<&[u8]>) -> Vec<u8> {
         use crate::der::{
-            encode_integer, encode_octet_string, encode_sequence, encode_tlv, oid_tlv, tag,
+            encode_integer, encode_octet_string, encode_oid, encode_sequence, encode_tlv, tag,
         };
         use straumr_test_support::from_hex_vec as hex;
         let c = CurveId::P521.params();
         let field = encode_sequence(
             &[
-                oid_tlv(algorithm_oid::PRIME_FIELD),
+                encode_oid(algorithm_oid::PRIME_FIELD),
                 encode_integer(&hex(c.p)),
             ]
             .concat(),
@@ -287,13 +287,13 @@ mod tests {
     /// INTEGER body `h`, if any. Structurally valid, so only the size
     /// checks can refuse it early.
     fn specified_curve_raw(p: &[u8], n: &[u8], h: Option<&[u8]>) -> Vec<u8> {
-        use crate::der::{encode_integer, encode_octet_string, encode_sequence, oid_tlv};
+        use crate::der::{encode_integer, encode_octet_string, encode_oid, encode_sequence};
         let flen = p.len();
         let mut base = alloc::vec![0x04];
         base.resize(1 + 2 * flen, 0);
         let mut body = [
             encode_integer(&[1]),
-            encode_sequence(&[oid_tlv(algorithm_oid::PRIME_FIELD), encode_integer(p)].concat()),
+            encode_sequence(&[encode_oid(algorithm_oid::PRIME_FIELD), encode_integer(p)].concat()),
             encode_sequence(
                 &[
                     encode_octet_string(&alloc::vec![0; flen]),

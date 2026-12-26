@@ -303,7 +303,7 @@ fn an_unreadable_key_usage_is_a_fault_of_mldsa_issuers_only() {
     let policy = SignaturePolicy::private().permit(AlgorithmId::MlDsa44);
     // More unused bits than an octet has.
     let unreadable = Extension {
-        oid: oid::KEY_USAGE.to_vec(),
+        oid: oid::KEY_USAGE.into(),
         critical: true,
         value: straumr_crypto::der::encode_tlv(straumr_crypto::der::tag::BIT_STRING, &[0xff, 0x80]),
     };

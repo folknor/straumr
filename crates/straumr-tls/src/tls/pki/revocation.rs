@@ -1145,7 +1145,7 @@ mod ocsp_tests {
             ];
             if nocheck {
                 exts.push(Extension {
-                    oid: crate::x509::oid::ID_PKIX_OCSP_NOCHECK.to_vec(),
+                    oid: crate::x509::oid::ID_PKIX_OCSP_NOCHECK.into(),
                     critical: false,
                     value: vec![0x05, 0x00],
                 });

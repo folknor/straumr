@@ -26,6 +26,7 @@ use super::SignatureAlgorithm;
 use crate::tls::codec::SignatureScheme;
 use crate::x509::Error;
 use straumr_crypto::algorithm_oid;
+use straumr_crypto::der::Oid;
 use straumr_crypto::ec::{BoxedEcPublicKey, BoxedEcdsaSignature, CurveId};
 use straumr_crypto::hash::{Sha256, Sha384, Sha512};
 use straumr_crypto::keys::AnyPublicKey;
@@ -72,7 +73,7 @@ macro_rules! any_curve_ecdsa_entry {
 
         impl SignatureAlgorithm for $name {
             fn id(&self) -> super::AlgorithmId { super::AlgorithmId::$name }
-            fn x509_oids(&self) -> &'static [&'static [u64]] { &[$oid] }
+            fn x509_oids(&self) -> &'static [Oid<'static>] { &[$oid] }
             fn verify(&self, key: &AnyPublicKey, message: &[u8], signature: &[u8]) -> Result<(), Error> {
                 verify_ecdsa_key::<$digest>(ecdsa_key(key, None)?, message, signature)
             }
@@ -115,7 +116,7 @@ macro_rules! strict_ecdsa_entry {
 
         impl SignatureAlgorithm for $name {
             fn id(&self) -> super::AlgorithmId { super::AlgorithmId::$name }
-            fn x509_oids(&self) -> &'static [&'static [u64]] { &[] }
+            fn x509_oids(&self) -> &'static [Oid<'static>] { &[] }
             fn verify(&self, key: &AnyPublicKey, message: &[u8], signature: &[u8]) -> Result<(), Error> {
                 verify_ecdsa_key::<$digest>(ecdsa_key(key, Some($curve))?, message, signature)
             }

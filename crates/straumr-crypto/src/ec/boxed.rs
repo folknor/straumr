@@ -104,11 +104,11 @@ impl BoxedEcPublicKey {
     }
 
     fn spki_with_point(&self, point: &[u8]) -> Vec<u8> {
-        use crate::der::{encode_bit_string, encode_sequence, oid_tlv};
+        use crate::der::{encode_bit_string, encode_oid, encode_sequence};
         let algid = encode_sequence(
             &[
-                oid_tlv(algorithm_oid::EC_PUBLIC_KEY),
-                oid_tlv(self.curve().named_curve_oid()),
+                encode_oid(algorithm_oid::EC_PUBLIC_KEY),
+                encode_oid(self.curve().named_curve_oid()),
             ]
             .concat(),
         );
@@ -465,10 +465,10 @@ impl BoxedEcdsaPrivateKey {
     /// `id-ecPublicKey` + the curve parameters, wrapping the SEC1
     /// `ECPrivateKey` ([`Self::to_sec1_der`]) in the `privateKey` OCTET STRING.
     pub fn to_pkcs8_der(&self) -> Vec<u8> {
-        use crate::der::{encode_integer, encode_octet_string, encode_sequence, oid_tlv};
+        use crate::der::{encode_integer, encode_octet_string, encode_oid, encode_sequence};
         let algid = encode_sequence(
             &[
-                oid_tlv(algorithm_oid::EC_PUBLIC_KEY),
+                encode_oid(algorithm_oid::EC_PUBLIC_KEY),
                 self.curve.to_ec_parameters_der(),
             ]
             .concat(),
@@ -874,13 +874,14 @@ mod tests {
     #[test]
     fn ec_private_key_of_any_width_is_read_in_both_containers() {
         use crate::der::{
-            encode_bit_string, encode_context, encode_integer, encode_octet_string,
-            encode_sequence, oid_tlv,
+            encode_bit_string, encode_context, encode_integer, encode_octet_string, encode_oid,
+            encode_sequence,
         };
         for &curve in CurveId::ALL {
             let params = curve.to_ec_parameters_der();
-            let alg =
-                encode_sequence(&[oid_tlv(algorithm_oid::EC_PUBLIC_KEY), params.clone()].concat());
+            let alg = encode_sequence(
+                &[encode_oid(algorithm_oid::EC_PUBLIC_KEY), params.clone()].concat(),
+            );
             let width = curve.order_len();
             let public = |scalar: u8| {
                 BoxedEcdsaPrivateKey::from_bytes(curve, &[scalar])
@@ -942,8 +943,8 @@ mod tests {
     #[test]
     fn ec_private_key_optional_fields_are_validated() {
         use crate::der::{
-            encode_bit_string, encode_context, encode_integer, encode_octet_string,
-            encode_sequence, oid_tlv,
+            encode_bit_string, encode_context, encode_integer, encode_octet_string, encode_oid,
+            encode_sequence,
         };
         let mut rng = crate::test_util::drbg(b"pkcs8-strict", b"n");
         let sk = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
@@ -956,7 +957,7 @@ mod tests {
                 &sk.d.to_be_bytes(CurveId::P256.order_len()),
             ));
             if let Some(c) = params {
-                body.extend_from_slice(&encode_context(0, &oid_tlv(c.named_curve_oid())));
+                body.extend_from_slice(&encode_context(0, &encode_oid(c.named_curve_oid())));
             }
             if let Some(k) = pubkey {
                 body.extend_from_slice(&encode_context(
@@ -969,8 +970,8 @@ mod tests {
         let pkcs8 = |inner: Vec<u8>| {
             let algid = encode_sequence(
                 &[
-                    oid_tlv(algorithm_oid::EC_PUBLIC_KEY),
-                    oid_tlv(CurveId::P256.named_curve_oid()),
+                    encode_oid(algorithm_oid::EC_PUBLIC_KEY),
+                    encode_oid(CurveId::P256.named_curve_oid()),
                 ]
                 .concat(),
             );

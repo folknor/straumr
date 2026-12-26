@@ -280,7 +280,7 @@ mod tests {
     /// other name.
     #[test]
     fn lookup_does_not_depend_on_the_spelling_of_a_name() {
-        use straumr_crypto::der::{encode_sequence, encode_string, encode_tlv, oid_tlv, tag};
+        use straumr_crypto::der::{encode_oid, encode_sequence, encode_string, encode_tlv, tag};
         let key = rsa_a();
         let dn = DistinguishedName::common_name("crl-store-test");
         let crl = CrlBuilder::new(
@@ -300,7 +300,7 @@ mod tests {
             (tag::UTF8_STRING, "crl-store-tests", false),
         ] {
             let attribute = [
-                oid_tlv(crate::x509::oid::COMMON_NAME),
+                encode_oid(crate::x509::oid::COMMON_NAME),
                 encode_string(string, cn),
             ];
             let rdn = encode_tlv(tag::SET, &encode_sequence(&attribute.concat()));

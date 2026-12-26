@@ -281,8 +281,8 @@ impl BoxedRsaPrivateKey {
     ///
     /// Use [Self::to_pkcs8_der_encrypted] for password-based encryption.
     pub fn to_pkcs8_der(&self) -> Vec<u8> {
-        use crate::der::{encode_integer, encode_null, encode_sequence, oid_tlv, tag};
-        let algid = encode_sequence(&[oid_tlv(RSA_ENCRYPTION), encode_null()].concat());
+        use crate::der::{encode_integer, encode_null, encode_oid, encode_sequence, tag};
+        let algid = encode_sequence(&[encode_oid(RSA_ENCRYPTION), encode_null()].concat());
         let pkcs1 = Zeroizing::new(self.to_pkcs1_der());
         let key = Zeroizing::der_tlv(tag::OCTET_STRING, &pkcs1);
         let body = Zeroizing::der_concat(&[&encode_integer(&[0]), &algid, &key]);

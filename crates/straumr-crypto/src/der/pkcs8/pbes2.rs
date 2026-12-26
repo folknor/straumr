@@ -36,7 +36,7 @@ use alloc::vec::Vec;
 
 use crate::cipher::{AeadTag, Aes256, Cbc, Gcm, Nonce96};
 use crate::der::{
-    Reader, encode_integer, encode_octet_string, encode_sequence, oid_tlv, parse_oid, pem_decode,
+    Reader, encode_integer, encode_octet_string, encode_oid, encode_sequence, pem_decode,
     pem_encode,
 };
 use crate::hash::{Sha256, Sha512};
@@ -309,7 +309,7 @@ pub fn encrypt(
         encode_sequence(&[encode_pbkdf2_algid(&salt, &params.kdf), cipher_algid].concat());
 
     // 5. Outer AlgorithmIdentifier.
-    let outer_algid = encode_sequence(&[oid_tlv(algorithm_oid::PBES2), pbes2_params].concat());
+    let outer_algid = encode_sequence(&[encode_oid(algorithm_oid::PBES2), pbes2_params].concat());
 
     // 6. Final EncryptedPrivateKeyInfo.
     Ok(encode_sequence(
@@ -337,9 +337,8 @@ pub fn decrypt_with_limits(
     let mut algid = outer.read_sequence().map_err(|_| Error::BadEncoding)?;
 
     // ---- encryptionAlgorithm OID ----
-    let oid = parse_oid(algid.read_oid().map_err(|_| Error::BadEncoding)?)
-        .map_err(|_| Error::BadEncoding)?;
-    if oid.as_slice() != algorithm_oid::PBES2 {
+    let oid = algid.read_oid().map_err(|_| Error::BadEncoding)?;
+    if oid != algorithm_oid::PBES2 {
         return Err(Error::UnsupportedAlgorithm);
     }
 
@@ -439,9 +438,8 @@ fn parse_kdf_algid(
     limits: &Pbes2Limits,
 ) -> Result<(KdfChoice, Vec<u8>), Error> {
     let mut kdf_seq = r.read_sequence().map_err(|_| Error::BadEncoding)?;
-    let oid = parse_oid(kdf_seq.read_oid().map_err(|_| Error::BadEncoding)?)
-        .map_err(|_| Error::BadEncoding)?;
-    if oid.as_slice() != algorithm_oid::PBKDF2 {
+    let oid = kdf_seq.read_oid().map_err(|_| Error::BadEncoding)?;
+    if oid != algorithm_oid::PBKDF2 {
         return Err(Error::UnsupportedAlgorithm);
     }
 
@@ -472,17 +470,16 @@ fn parse_kdf_algid(
     // PRF: SEQUENCE; if absent, default is hmacWithSHA1 (which we reject).
     let prf_kdf = if p.peek_tag().is_some() {
         let mut prf = p.read_sequence().map_err(|_| Error::BadEncoding)?;
-        let prf_oid = parse_oid(prf.read_oid().map_err(|_| Error::BadEncoding)?)
-            .map_err(|_| Error::BadEncoding)?;
+        let prf_oid = prf.read_oid().map_err(|_| Error::BadEncoding)?;
         // PRF parameters are NULL per RFC 8018 §B.1.2; accept absent too for
         // lenient parsing.
         if !prf.is_empty() {
             prf.read_null().map_err(|_| Error::BadEncoding)?;
         }
         prf.finish().map_err(|_| Error::BadEncoding)?;
-        if prf_oid.as_slice() == algorithm_oid::HMAC_WITH_SHA256 {
+        if prf_oid == algorithm_oid::HMAC_WITH_SHA256 {
             KdfChoice::Pbkdf2HmacSha256 { iterations }
-        } else if prf_oid.as_slice() == algorithm_oid::HMAC_WITH_SHA512 {
+        } else if prf_oid == algorithm_oid::HMAC_WITH_SHA512 {
             KdfChoice::Pbkdf2HmacSha512 { iterations }
         } else {
             return Err(Error::UnsupportedAlgorithm);
@@ -504,17 +501,16 @@ enum CipherParams {
 /// Decodes the cipher `AlgorithmIdentifier` and validates its parameters.
 fn parse_cipher_algid(r: &mut Reader<'_>) -> Result<CipherParams, Error> {
     let mut cipher_seq = r.read_sequence().map_err(|_| Error::BadEncoding)?;
-    let oid = parse_oid(cipher_seq.read_oid().map_err(|_| Error::BadEncoding)?)
-        .map_err(|_| Error::BadEncoding)?;
+    let oid = cipher_seq.read_oid().map_err(|_| Error::BadEncoding)?;
 
-    if oid.as_slice() == algorithm_oid::AES256_CBC_PAD {
+    if oid == algorithm_oid::AES256_CBC_PAD {
         let iv = cipher_seq
             .read_octet_string()
             .map_err(|_| Error::BadEncoding)?;
         cipher_seq.finish().map_err(|_| Error::BadEncoding)?;
         let iv = iv.try_into().map_err(|_| Error::BadEncoding)?;
         Ok(CipherParams::Aes256Cbc { iv })
-    } else if oid.as_slice() == algorithm_oid::AES256_GCM {
+    } else if oid == algorithm_oid::AES256_GCM {
         // GCMParameters ::= SEQUENCE { aes-nonce OCTET STRING,
         //                              aes-ICVlen INTEGER DEFAULT 12 }
         let mut gcm = cipher_seq.read_sequence().map_err(|_| Error::BadEncoding)?;
@@ -600,18 +596,18 @@ fn encode_pbkdf2_algid(salt: &[u8], kdf: &KdfChoice) -> Vec<u8> {
         KdfChoice::Pbkdf2HmacSha512 { iterations } => (iterations, algorithm_oid::HMAC_WITH_SHA512),
     };
     // PRF: SEQUENCE { OID hmacWithSHAxxx, NULL parameters }.
-    let prf = encode_sequence(&[oid_tlv(prf_oid), crate::der::encode_null()].concat());
+    let prf = encode_sequence(&[encode_oid(prf_oid), crate::der::encode_null()].concat());
     let iter_be = iterations.to_be_bytes();
     let params =
         encode_sequence(&[encode_octet_string(salt), encode_integer(&iter_be), prf].concat());
-    encode_sequence(&[oid_tlv(algorithm_oid::PBKDF2), params].concat())
+    encode_sequence(&[encode_oid(algorithm_oid::PBKDF2), params].concat())
 }
 
 /// Encodes the AES-256-CBC-PAD cipher AlgorithmIdentifier.
 fn encode_aes256_cbc_algid(iv: &[u8; 16]) -> Vec<u8> {
     encode_sequence(
         &[
-            oid_tlv(algorithm_oid::AES256_CBC_PAD),
+            encode_oid(algorithm_oid::AES256_CBC_PAD),
             encode_octet_string(iv),
         ]
         .concat(),
@@ -626,14 +622,14 @@ fn encode_aes256_gcm_algid(nonce: &[u8; 12]) -> Vec<u8> {
     let icvlen_be = 16u32.to_be_bytes();
     let params =
         encode_sequence(&[encode_octet_string(nonce), encode_integer(&icvlen_be)].concat());
-    encode_sequence(&[oid_tlv(algorithm_oid::AES256_GCM), params].concat())
+    encode_sequence(&[encode_oid(algorithm_oid::AES256_GCM), params].concat())
 }
 
 #[cfg(test)]
 fn envelope(kdf_params: Vec<u8>, cipher_algid: Vec<u8>, ciphertext: &[u8]) -> Vec<u8> {
-    let kdf = encode_sequence(&[oid_tlv(algorithm_oid::PBKDF2), kdf_params].concat());
+    let kdf = encode_sequence(&[encode_oid(algorithm_oid::PBKDF2), kdf_params].concat());
     let params = encode_sequence(&[kdf, cipher_algid].concat());
-    let algorithm = encode_sequence(&[oid_tlv(algorithm_oid::PBES2), params].concat());
+    let algorithm = encode_sequence(&[encode_oid(algorithm_oid::PBES2), params].concat());
     encode_sequence(&[algorithm, encode_octet_string(ciphertext)].concat())
 }
 
@@ -641,7 +637,7 @@ fn envelope(kdf_params: Vec<u8>, cipher_algid: Vec<u8>, ciphertext: &[u8]) -> Ve
 pub(crate) fn weak_iteration_envelope() -> Vec<u8> {
     let prf = encode_sequence(
         &[
-            oid_tlv(algorithm_oid::HMAC_WITH_SHA256),
+            encode_oid(algorithm_oid::HMAC_WITH_SHA256),
             crate::der::encode_null(),
         ]
         .concat(),
@@ -907,7 +903,7 @@ mod tests {
         let build = |iterations: u32| {
             let prf = encode_sequence(
                 &[
-                    oid_tlv(algorithm_oid::HMAC_WITH_SHA256),
+                    encode_oid(algorithm_oid::HMAC_WITH_SHA256),
                     crate::der::encode_null(),
                 ]
                 .concat(),
@@ -964,7 +960,7 @@ mod tests {
         let build = |salt: &[u8]| {
             let prf = encode_sequence(
                 &[
-                    oid_tlv(algorithm_oid::HMAC_WITH_SHA256),
+                    encode_oid(algorithm_oid::HMAC_WITH_SHA256),
                     crate::der::encode_null(),
                 ]
                 .concat(),
@@ -1014,7 +1010,7 @@ mod tests {
         let salt = [0u8; 16];
         let prf = encode_sequence(
             &[
-                oid_tlv(algorithm_oid::HMAC_WITH_SHA256),
+                encode_oid(algorithm_oid::HMAC_WITH_SHA256),
                 crate::der::encode_null(),
             ]
             .concat(),
@@ -1048,7 +1044,7 @@ mod tests {
                 encode_integer(&(Pbes2Limits::DEFAULT.max_iterations + 1).to_be_bytes()),
                 encode_sequence(
                     &[
-                        oid_tlv(algorithm_oid::HMAC_WITH_SHA256),
+                        encode_oid(algorithm_oid::HMAC_WITH_SHA256),
                         crate::der::encode_null(),
                     ]
                     .concat(),
@@ -1076,7 +1072,7 @@ mod tests {
             let salt = [0u8; 16];
             let prf = encode_sequence(
                 &[
-                    oid_tlv(algorithm_oid::HMAC_WITH_SHA256),
+                    encode_oid(algorithm_oid::HMAC_WITH_SHA256),
                     crate::der::encode_null(),
                 ]
                 .concat(),
@@ -1096,7 +1092,7 @@ mod tests {
             }
             let cipher_algid = encode_sequence(
                 &[
-                    oid_tlv(algorithm_oid::AES256_GCM),
+                    encode_oid(algorithm_oid::AES256_GCM),
                     encode_sequence(&gcm_params),
                 ]
                 .concat(),
@@ -1127,8 +1123,8 @@ mod tests {
     fn reject_unsupported_prf() {
         let salt = [0u8; 16];
         // hmacWithSHA1 OID: 1.2.840.113549.2.7
-        let hmac_sha1: &[u64] = &[1, 2, 840, 113549, 2, 7];
-        let prf = encode_sequence(&[oid_tlv(hmac_sha1), crate::der::encode_null()].concat());
+        let hmac_sha1 = crate::oid!(1, 2, 840, 113549, 2, 7);
+        let prf = encode_sequence(&[encode_oid(hmac_sha1), crate::der::encode_null()].concat());
         let kdf_params = encode_sequence(
             &[
                 encode_octet_string(&salt),
@@ -1149,8 +1145,8 @@ mod tests {
     #[test]
     fn reject_pbes1_outer_oid() {
         // pbeWithMD5AndDES-CBC -> 1.2.840.113549.1.5.3 (PBES1)
-        let pbes1: &[u64] = &[1, 2, 840, 113549, 1, 5, 3];
-        let outer_algid = encode_sequence(&[oid_tlv(pbes1), crate::der::encode_null()].concat());
+        let pbes1 = crate::oid!(1, 2, 840, 113549, 1, 5, 3);
+        let outer_algid = encode_sequence(&[encode_oid(pbes1), crate::der::encode_null()].concat());
         let ct = alloc::vec![0u8; 16];
         let blob = encode_sequence(&[outer_algid, encode_octet_string(&ct)].concat());
         assert_eq!(
@@ -1162,11 +1158,11 @@ mod tests {
     /// Inner cipher AES-128-CBC -> UnsupportedAlgorithm.
     #[test]
     fn reject_unsupported_cipher() {
-        let aes128_cbc: &[u64] = &[2, 16, 840, 1, 101, 3, 4, 1, 2];
+        let aes128_cbc = crate::oid!(2, 16, 840, 1, 101, 3, 4, 1, 2);
         let salt = [0u8; 16];
         let prf = encode_sequence(
             &[
-                oid_tlv(algorithm_oid::HMAC_WITH_SHA256),
+                encode_oid(algorithm_oid::HMAC_WITH_SHA256),
                 crate::der::encode_null(),
             ]
             .concat(),
@@ -1181,7 +1177,7 @@ mod tests {
         );
         let iv = [0u8; 16];
         let cipher_algid =
-            encode_sequence(&[oid_tlv(aes128_cbc), encode_octet_string(&iv)].concat());
+            encode_sequence(&[encode_oid(aes128_cbc), encode_octet_string(&iv)].concat());
         let blob = envelope(kdf_params, cipher_algid, &[0; 16]);
         assert_eq!(
             decrypt(&blob, b"x").map(|_| ()),
@@ -1291,7 +1287,7 @@ mod tests {
         let salt = [0u8; 16];
         let prf = encode_sequence(
             &[
-                oid_tlv(algorithm_oid::HMAC_WITH_SHA256),
+                encode_oid(algorithm_oid::HMAC_WITH_SHA256),
                 crate::der::encode_null(),
             ]
             .concat(),

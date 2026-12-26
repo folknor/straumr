@@ -221,11 +221,13 @@ fn pbes2_case<D: Digest, const N: usize>(new: fn(&[u8; N]) -> AesKey, case: &Fie
 /// The OIDs here (PBKDF2, aes256-CBC-PAD, PBES2 and the PRFs passed in) are
 /// spelled out on purpose rather than taken from `der::pkcs8::pbes2`: an oracle
 /// that read the decoder's own constants would agree with a wrong one.
-fn pbes2_pkcs8_check(prf_oid: &[u64], case: &Fields) {
+fn pbes2_pkcs8_check(prf_oid: crate::der::Oid<'_>, case: &Fields) {
     use crate::der::pkcs8::pbes2;
-    use crate::der::{encode_integer, encode_null, encode_octet_string, encode_sequence, oid_tlv};
+    use crate::der::{
+        encode_integer, encode_null, encode_octet_string, encode_oid, encode_sequence,
+    };
     let iterations = case.int("iterationCount");
-    let prf = encode_sequence(&[oid_tlv(prf_oid), encode_null()].concat());
+    let prf = encode_sequence(&[encode_oid(prf_oid), encode_null()].concat());
     let pbkdf2_params = encode_sequence(
         &[
             encode_octet_string(&case.hex("salt")),
@@ -234,17 +236,23 @@ fn pbes2_pkcs8_check(prf_oid: &[u64], case: &Fields) {
         ]
         .concat(),
     );
-    let kdf = encode_sequence(&[oid_tlv(&[1, 2, 840, 113549, 1, 5, 12]), pbkdf2_params].concat());
+    let kdf = encode_sequence(
+        &[
+            encode_oid(crate::oid!(1, 2, 840, 113549, 1, 5, 12)),
+            pbkdf2_params,
+        ]
+        .concat(),
+    );
     let cipher = encode_sequence(
         &[
-            oid_tlv(&[2, 16, 840, 1, 101, 3, 4, 1, 42]),
+            encode_oid(crate::oid!(2, 16, 840, 1, 101, 3, 4, 1, 42)),
             encode_octet_string(&case.hex("iv")),
         ]
         .concat(),
     );
     let algid = encode_sequence(
         &[
-            oid_tlv(&[1, 2, 840, 113549, 1, 5, 13]),
+            encode_oid(crate::oid!(1, 2, 840, 113549, 1, 5, 13)),
             encode_sequence(&[kdf, cipher].concat()),
         ]
         .concat(),
@@ -277,12 +285,12 @@ pbes2_tests! {
     pbes2_hmacsha1_aes_256 => Sha1, Aes256, 32;
     pbes2_hmacsha256_aes_128 => Sha256, Aes128, 16;
     // hmacWithSHA256 (RFC 8018 §B.1.2)
-    pbes2_hmacsha256_aes_256 => Sha256, Aes256, 32, pkcs8 &[1, 2, 840, 113549, 2, 9];
+    pbes2_hmacsha256_aes_256 => Sha256, Aes256, 32, pkcs8 crate::oid!(1, 2, 840, 113549, 2, 9);
     pbes2_hmacsha384_aes_128 => Sha384, Aes128, 16;
     pbes2_hmacsha384_aes_256 => Sha384, Aes256, 32;
     pbes2_hmacsha512_aes_128 => Sha512, Aes128, 16;
     // hmacWithSHA512 (RFC 8018 §B.1.2)
-    pbes2_hmacsha512_aes_256 => Sha512, Aes256, 32, pkcs8 &[1, 2, 840, 113549, 2, 11];
+    pbes2_hmacsha512_aes_256 => Sha512, Aes256, 32, pkcs8 crate::oid!(1, 2, 840, 113549, 2, 11);
 }
 
 fn cbc_case(cipher: AesKey, _: &Fields, case: &Fields) -> Outcome {

@@ -194,7 +194,7 @@ impl AnyPrivateKey {
         };
 
         let info = PrivateKeyInfo::parse(plain)?;
-        let alg = info.alg_oid.as_slice();
+        let alg = info.alg_oid;
         if alg == algorithm_oid::RSA_ENCRYPTION {
             Ok(AnyPrivateKey::Rsa(BoxedRsaPrivateKey::from_pkcs8_info(
                 &info,
@@ -312,8 +312,8 @@ mod tests {
 
     #[test]
     fn unsupported_encryption_algorithm_is_reported() {
-        use crate::der::{encode_octet_string, encode_sequence, oid_tlv};
-        let alg = encode_sequence(&oid_tlv(&[1, 2, 840, 113549, 1, 5, 3]));
+        use crate::der::{encode_octet_string, encode_oid, encode_sequence};
+        let alg = encode_sequence(&encode_oid(crate::oid!(1, 2, 840, 113549, 1, 5, 3)));
         let envelope = encode_sequence(&[alg, encode_octet_string(&[0; 16])].concat());
         assert!(matches!(
             AnyPrivateKey::from_pkcs8_der(&envelope, Pkcs8ReadOptions::new().password(b"pw")),
@@ -324,11 +324,12 @@ mod tests {
     #[test]
     fn dispatch_x25519_checks_embedded_key_and_parameters() {
         use crate::der::{
-            encode_integer, encode_null, encode_octet_string, encode_sequence, encode_tlv, oid_tlv,
+            encode_integer, encode_null, encode_octet_string, encode_oid, encode_sequence,
+            encode_tlv,
         };
         let key = X25519PrivateKey::from_bytes([42; 32]);
         let check = |params: Vec<u8>, public: [u8; 32]| {
-            let alg = encode_sequence(&[oid_tlv(algorithm_oid::ID_X25519), params].concat());
+            let alg = encode_sequence(&[encode_oid(algorithm_oid::ID_X25519), params].concat());
             let private = encode_octet_string(&encode_octet_string(&key.to_bytes()));
             let bits = encode_tlv(0x81, &[&[0][..], &public].concat());
             let der = encode_sequence(&[encode_integer(&[1]), alg, private, bits].concat());
@@ -424,7 +425,7 @@ mod tests {
     #[test]
     fn a_refused_envelope_says_why() {
         use crate::der::pkcs8::pbes2::{self, CipherChoice, KdfChoice, Pbes2Params};
-        use crate::der::{encode_octet_string, encode_sequence, oid_tlv};
+        use crate::der::{encode_octet_string, encode_oid, encode_sequence};
         let mut r = rng(b"refused-envelope");
         let read =
             |der: &[u8]| AnyPrivateKey::from_pkcs8_der(der, Pkcs8ReadOptions::new().password(b"p"));
@@ -465,7 +466,7 @@ mod tests {
             ))
         ));
         let truncated = sequence(&[
-            sequence(&[oid_tlv(&[1, 2, 840, 113549, 1, 5, 13])]),
+            sequence(&[encode_oid(crate::oid!(1, 2, 840, 113549, 1, 5, 13))]),
             encode_octet_string(&[]),
         ]);
         assert!(matches!(

@@ -7,6 +7,7 @@ use crate::x509::{
     DnsSubtree, EmailSubtree, HostSubtree, IpSubtree, NameValue, SanIp, cert::CertFields,
 };
 use alloc::{string::String, vec::Vec};
+use straumr_crypto::der::Oid;
 
 /// Charge all comparisons on this edge to the shared search budget.
 pub(super) fn check_names(
@@ -445,7 +446,7 @@ fn uri_excluded_hit(uri: &str, base: &HostSubtree) -> bool {
 
 /// A prepared attribute. An undefined comparison still requires equal OIDs.
 struct Attribute<'a> {
-    oid: &'a [u8],
+    oid: Oid<'a>,
     /// The value as encoded, the whole element.
     der: &'a [u8],
     value: Option<NameValue<'a>>,
@@ -611,7 +612,7 @@ const MAX_RDN_ATTRS: usize = super::VERIFY_LIMITS.rdn_attributes;
 /// order: whoever takes one of them takes nothing from the others. So there
 /// is nothing to try out, which a CA could make expensive.
 fn rdn_matches(name: &[Attribute<'_>], base: &[Attribute<'_>], fail_closed: bool) -> bool {
-    fn count(attributes: &[&Attribute<'_>], oid: &[u8], known: bool) -> usize {
+    fn count(attributes: &[&Attribute<'_>], oid: Oid<'_>, known: bool) -> usize {
         let of_type = attributes.iter().filter(|a| a.oid == oid);
         of_type.filter(|a| a.value.is_some() == known).count()
     }
@@ -1758,7 +1759,7 @@ mod tests {
     #[test]
     fn add_der_rejects_anchor_with_malformed_constraints() {
         let garbage_nc = crate::x509::Extension {
-            oid: oid::NAME_CONSTRAINTS.to_vec(),
+            oid: oid::NAME_CONSTRAINTS.into(),
             critical: true,
             value: alloc::vec![0xff, 0x00],
         };
@@ -1772,7 +1773,7 @@ mod tests {
         assert!(store.is_empty());
 
         let unknown = crate::x509::Extension {
-            oid: alloc::vec![1, 2, 3, 4],
+            oid: straumr_crypto::oid!(1, 2, 3, 4).into(),
             critical: true,
             value: alloc::vec![5, 0],
         };
@@ -1784,7 +1785,7 @@ mod tests {
             "UnsupportedCritical(UnsupportedExtension)"
         );
         assert!(
-            matches!(err, crate::tls::StoreError::UnsupportedCritical(oid) if oid.arcs() == [1,2,3,4])
+            matches!(err, crate::tls::StoreError::UnsupportedCritical(oid) if oid.oid() == straumr_crypto::oid!(1,2,3,4))
         );
         assert!(store.is_empty());
     }
@@ -1940,7 +1941,7 @@ mod tests {
             body.extend_from_slice(&encode_context(1, &subtrees(excluded)));
         }
         crate::x509::Extension {
-            oid: oid::NAME_CONSTRAINTS.to_vec(),
+            oid: oid::NAME_CONSTRAINTS.into(),
             critical,
             value: encode_sequence(&body),
         }
@@ -1948,12 +1949,12 @@ mod tests {
 
     /// A raw DER `Name` from `(attribute OID, string tag, value)` RDNs, in
     /// the order given.
-    fn raw_name(rdns: &[(&[u64], u8, &str)]) -> Vec<u8> {
-        use straumr_crypto::der::{encode_sequence, encode_string, encode_tlv, oid_tlv, tag};
+    fn raw_name(rdns: &[(Oid<'_>, u8, &str)]) -> Vec<u8> {
+        use straumr_crypto::der::{encode_oid, encode_sequence, encode_string, encode_tlv, tag};
         let body: Vec<u8> = rdns
             .iter()
-            .flat_map(|(o, t, v)| {
-                let atv = encode_sequence(&[oid_tlv(o), encode_string(*t, v)].concat());
+            .flat_map(|&(o, t, v)| {
+                let atv = encode_sequence(&[encode_oid(o), encode_string(t, v)].concat());
                 encode_tlv(tag::SET, &atv)
             })
             .collect();
@@ -2467,10 +2468,10 @@ mod tests {
     /// doubt, and they are not the text of the same bytes.
     #[test]
     fn unique_identifiers_are_compared_by_their_bits() {
-        use straumr_crypto::der::{encode_sequence, encode_tlv, oid_tlv, tag};
+        use straumr_crypto::der::{encode_oid, encode_sequence, encode_tlv, tag};
         let name = |tag_byte, value: &[u8]| {
             let atv = [
-                oid_tlv(oid::X500_UNIQUE_IDENTIFIER),
+                encode_oid(oid::X500_UNIQUE_IDENTIFIER),
                 encode_tlv(tag_byte, value),
             ];
             encode_sequence(&encode_tlv(tag::SET, &encode_sequence(&atv.concat())))
@@ -2753,7 +2754,7 @@ mod tests {
     /// a value that nobody can compare is only ever itself.
     #[test]
     fn one_name_has_one_key() {
-        use straumr_crypto::der::{encode_sequence, encode_string, encode_tlv, oid_tlv, tag};
+        use straumr_crypto::der::{encode_oid, encode_sequence, encode_string, encode_tlv, tag};
         let name = |country: &str, t: u8, org: &str| {
             raw_name(&[
                 (oid::COUNTRY, tag::PRINTABLE_STRING, country),
@@ -2785,9 +2786,9 @@ mod tests {
         }
 
         // The order within an RDN is not, and follows the encoding.
-        let pair = |values: [(&[u64], &str); 2]| {
+        let pair = |values: [(Oid<'_>, &str); 2]| {
             let set = values.map(|(o, v)| {
-                encode_sequence(&[oid_tlv(o), encode_string(tag::UTF8_STRING, v)].concat())
+                encode_sequence(&[encode_oid(o), encode_string(tag::UTF8_STRING, v)].concat())
             });
             encode_sequence(&encode_tlv(tag::SET, &set.concat()))
         };
@@ -2795,6 +2796,21 @@ mod tests {
         assert_eq!(name_key(&pair([cn, org])), name_key(&pair([org, cn])));
         let swapped = [(oid::COMMON_NAME, "CA"), (oid::ORGANIZATION, "Corp")];
         assert_ne!(name_key(&pair([cn, org])), name_key(&pair(swapped)));
+
+        // A type that nobody knows, whatever the size of its arcs.
+        let ids = oid::of_any_size();
+        for id in &ids {
+            let key = |text, t| name_key(&raw_name(&[(id.as_oid(), t, text)]));
+            assert_eq!(
+                key("Corp CA", tag::UTF8_STRING),
+                key(" corp   ca ", tag::PRINTABLE_STRING)
+            );
+            let keys = ids
+                .each_ref()
+                .map(|other| name_key(&raw_name(&[(other.as_oid(), tag::UTF8_STRING, "Corp CA")])));
+            let mine = key("Corp CA", tag::UTF8_STRING);
+            assert_eq!(keys.iter().filter(|key| **key == mine).count(), 1);
+        }
 
         let lost = |s| name("US", tag::UTF8_STRING, s);
         assert_eq!(name_key(&lost("\u{e000}")), name_key(&lost("\u{e000}")));
@@ -2811,7 +2827,7 @@ mod tests {
             let attribute = |v: &&'static str| {
                 let (oid, value) = v.split_at(1);
                 Attribute {
-                    oid: oid.as_bytes(),
+                    oid: Oid::from_body(oid.as_bytes()).unwrap(),
                     der: &[],
                     value: (value != "?").then(|| NameValue::Text(value.into())),
                 }
@@ -3101,10 +3117,10 @@ mod tests {
     /// A raw `otherName` GeneralName (`[0]`, constructed): a UPN-style
     /// `IMPLICIT SEQUENCE { type-id OID, value [0] EXPLICIT UTF8String }`.
     fn other_name_tlv(value: &str) -> Vec<u8> {
-        use straumr_crypto::der::{encode_context, encode_string, oid_tlv, tag};
+        use straumr_crypto::der::{encode_context, encode_oid, encode_string, tag};
         // Microsoft UPN 1.3.6.1.4.1.311.20.2.3.
         let body = [
-            oid_tlv(&[1, 3, 6, 1, 4, 1, 311, 20, 2, 3]),
+            encode_oid(straumr_crypto::oid!(1, 3, 6, 1, 4, 1, 311, 20, 2, 3)),
             encode_context(0, &encode_string(tag::UTF8_STRING, value)),
         ]
         .concat();
@@ -3114,7 +3130,7 @@ mod tests {
     /// A raw `subjectAltName` extension from pre-encoded GeneralName TLVs.
     fn raw_san(entries: &[Vec<u8>]) -> crate::x509::Extension {
         crate::x509::Extension {
-            oid: oid::SUBJECT_ALT_NAME.to_vec(),
+            oid: oid::SUBJECT_ALT_NAME.into(),
             critical: false,
             value: straumr_crypto::der::encode_sequence(&entries.concat()),
         }
@@ -3753,12 +3769,12 @@ mod tests {
         // A value that does not decode as a directory string (invalid
         // UTF-8 here) under the constrained attribute type.
         let bad = {
-            use straumr_crypto::der::{encode_sequence, encode_tlv, oid_tlv};
+            use straumr_crypto::der::{encode_oid, encode_sequence, encode_tlv};
             let c_rdn = encode_tlv(
                 tag::SET,
                 &encode_sequence(
                     &[
-                        oid_tlv(oid::COUNTRY),
+                        encode_oid(oid::COUNTRY),
                         encode_tlv(tag::PRINTABLE_STRING, b"US"),
                     ]
                     .concat(),
@@ -3768,7 +3784,7 @@ mod tests {
                 tag::SET,
                 &encode_sequence(
                     &[
-                        oid_tlv(oid::ORGANIZATION),
+                        encode_oid(oid::ORGANIZATION),
                         encode_tlv(tag::UTF8_STRING, &[0xff, 0xfe]),
                     ]
                     .concat(),

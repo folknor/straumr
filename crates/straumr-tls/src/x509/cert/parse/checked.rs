@@ -14,7 +14,7 @@ pub(crate) struct ParsedCert<'a> {
 pub(crate) struct CertFields<'a> {
     pub der: &'a [u8],
     pub tbs: &'a [u8],
-    pub algorithm: SignatureAlgorithmIdentifier,
+    pub algorithm: SignatureAlgorithmIdentifier<'a>,
     pub signature: &'a [u8],
     pub serial: SerialNumber,
     pub issuer: &'a [u8],
@@ -28,7 +28,7 @@ pub(crate) struct CertFields<'a> {
     pub constraints: CaConstraints,
     pub policies: Policies,
     pub san: SubjectAltNames<'a>,
-    pub critical: Vec<Vec<u64>>,
+    pub critical: Vec<Oid<'a>>,
     pub ocsp_nocheck: bool,
 }
 
@@ -60,7 +60,7 @@ impl<'a> Frame<'a> {
     /// value of each extension to `extension`.
     pub(super) fn read(
         der: &'a [u8],
-        mut extension: impl FnMut(&[u64], bool, &'a [u8]) -> Result<(), Error>,
+        mut extension: impl FnMut(Oid<'a>, bool, &'a [u8]) -> Result<(), Error>,
     ) -> Result<Self, Error> {
         let Parts {
             tbs,
@@ -119,7 +119,7 @@ impl<'a> Frame<'a> {
 /// one element that nobody looks into.
 fn read_opaque_algorithm(reader: &mut Reader<'_>) -> Result<(), Error> {
     let mut algorithm = reader.read_sequence()?;
-    parse_oid(algorithm.read_oid()?)?;
+    algorithm.read_oid()?;
     if !algorithm.is_empty() {
         algorithm.read_element()?;
     }
@@ -136,7 +136,7 @@ struct Contents<'a> {
     names: Option<NameConstraints>,
     policies: Policies,
     san: SubjectAltNames<'a>,
-    critical: Vec<Vec<u64>>,
+    critical: Vec<Oid<'a>>,
     ocsp_nocheck: bool,
 }
 
@@ -240,9 +240,9 @@ impl<'a> CertFields<'a> {
 }
 
 impl<'a> Contents<'a> {
-    fn extension(&mut self, id: &[u64], critical: bool, value: &'a [u8]) -> Result<(), Error> {
+    fn extension(&mut self, id: Oid<'a>, critical: bool, value: &'a [u8]) -> Result<(), Error> {
         if critical {
-            self.critical.push(id.to_vec());
+            self.critical.push(id);
         }
         match id {
             oid::BASIC_CONSTRAINTS => self.status = Some(parse_ca_status(value)?),

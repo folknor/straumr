@@ -607,9 +607,11 @@ fn rsa_encrypted_pkcs8_der_roundtrip_cbc() {
 /// RFC 5958 §2 requires the public key for v2.
 #[test]
 fn rsa_private_key_from_pkcs8_rejects_v2_without_public_key() {
-    use crate::der::{encode_integer, encode_null, encode_octet_string, encode_sequence, oid_tlv};
+    use crate::der::{
+        encode_integer, encode_null, encode_octet_string, encode_oid, encode_sequence,
+    };
     let sk = gen_small_key(b"rsa-pkcs8-v1");
-    let algid = encode_sequence(&[oid_tlv(RSA_ENCRYPTION), encode_null()].concat());
+    let algid = encode_sequence(&[encode_oid(RSA_ENCRYPTION), encode_null()].concat());
     let der = encode_sequence(
         &[
             encode_integer(&[1]), // version = 1, not 0
@@ -652,9 +654,9 @@ fn from_pkcs1_der_rejects_nonzero_version() {
 /// PKCS#8 carrying a non-RSA private-key algorithm OID is rejected.
 #[test]
 fn rsa_private_key_from_pkcs8_rejects_non_rsa_oid() {
-    use crate::der::{encode_integer, encode_octet_string, encode_sequence, oid_tlv};
+    use crate::der::{encode_integer, encode_octet_string, encode_oid, encode_sequence};
     // Ed25519 PrivateKey OID `1.3.101.112`, no NULL (RFC 8410).
-    let algid = encode_sequence(&oid_tlv(&[1, 3, 101, 112]));
+    let algid = encode_sequence(&encode_oid(crate::oid!(1, 3, 101, 112)));
     let dummy = [0u8; 34];
     let der = encode_sequence(&[encode_integer(&[0]), algid, encode_octet_string(&dummy)].concat());
     assert!(BoxedRsaPrivateKey::from_pkcs8_der(&der).is_err());
@@ -664,10 +666,10 @@ fn rsa_private_key_from_pkcs8_rejects_non_rsa_oid() {
 /// policy).
 #[test]
 fn rsa_private_key_from_pkcs8_rejects_missing_null_params() {
-    use crate::der::{encode_integer, encode_octet_string, encode_sequence, oid_tlv};
+    use crate::der::{encode_integer, encode_octet_string, encode_oid, encode_sequence};
     let sk = gen_small_key(b"rsa-pkcs8-no-null");
     // AlgorithmIdentifier with no parameters at all.
-    let algid = encode_sequence(&oid_tlv(RSA_ENCRYPTION));
+    let algid = encode_sequence(&encode_oid(RSA_ENCRYPTION));
     let der = encode_sequence(
         &[
             encode_integer(&[0]),

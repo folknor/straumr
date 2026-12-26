@@ -5,13 +5,13 @@ use crate::Zeroizing;
 use crate::algorithm_oid::RSA_ENCRYPTION;
 use crate::bignum::{BoxedUint, Uint};
 use crate::der::{
-    Reader, encode_integer, encode_null, encode_octet_string, encode_sequence, oid_tlv,
+    Reader, encode_integer, encode_null, encode_octet_string, encode_oid, encode_sequence,
 };
 use crate::rsa::{BoxedRsaPrivateKey, BoxedRsaPublicKey, Error};
 use alloc::vec::Vec;
 
 fn rsa_encryption_algid() -> Vec<u8> {
-    encode_sequence(&[oid_tlv(RSA_ENCRYPTION), encode_null()].concat())
+    encode_sequence(&[encode_oid(RSA_ENCRYPTION), encode_null()].concat())
 }
 
 fn uint_be<const N: usize>(n: &Uint<N>) -> Vec<u8> {

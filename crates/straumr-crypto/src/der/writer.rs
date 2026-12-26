@@ -1,6 +1,6 @@
 //! DER encoding helpers (allocation-based).
 
-use super::tag;
+use super::{Oid, tag};
 use alloc::vec::Vec;
 
 /// Encodes a definite-form DER length.
@@ -69,9 +69,9 @@ pub fn encode_bit_string(bits: &[u8]) -> Vec<u8> {
     encode_tlv(tag::BIT_STRING, &content)
 }
 
-/// Encodes an `OBJECT IDENTIFIER` from its already-encoded body bytes.
-pub fn encode_oid(body: &[u8]) -> Vec<u8> {
-    encode_tlv(tag::OID, body)
+/// Encodes an `OBJECT IDENTIFIER`.
+pub fn encode_oid(oid: Oid<'_>) -> Vec<u8> {
+    encode_tlv(tag::OID, oid.body())
 }
 
 /// Encodes a `NULL`.

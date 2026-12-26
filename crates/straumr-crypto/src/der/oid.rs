@@ -1,137 +1,307 @@
-//! OBJECT IDENTIFIER arc encoding/decoding.
+//! OBJECT IDENTIFIER, held as its DER contents.
 
 use super::{Error, encode_null, encode_oid, encode_sequence};
+use alloc::borrow::Cow;
 use alloc::vec::Vec;
 
-/// Appends `value` to `out` in base-128, high bit set on all but the final
-/// (least-significant) group.
-fn push_base128(out: &mut Vec<u8>, value: u64) {
-    let mut groups = [0u8; 10];
-    let mut n = 0;
-    let mut v = value;
-    loop {
-        groups[n] = (v & 0x7f) as u8;
-        v >>= 7;
-        n += 1;
-        if v == 0 {
-            break;
-        }
-    }
-    for i in (0..n).rev() {
-        out.push(if i > 0 { groups[i] | 0x80 } else { groups[i] });
-    }
-}
+/// An object identifier: the contents of its DER encoding, borrowed.
+///
+/// Whatever its arcs are, DER has one encoding of them, and there is no value of this type
+/// that is not one. So two identifiers are the same exactly if they are equal here, however
+/// large their arcs are. The order is that of the bytes and says nothing about the numbers.
+///
+/// [`oid!`](crate::oid!) writes a constant, which can be a pattern in a `match`,
+/// [`Reader::read_oid`](super::Reader::read_oid) reads one, and [`OidBuf`] owns one.
+/// It is shown as numbers with dots, or as `0x` and its contents if an arc is beyond [`u128`].
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Oid<'a>(&'a [u8]);
 
-/// Encodes OID arcs (e.g. `[1, 2, 840, 113549, 1, 1, 1]`) into the DER OID
-/// body. Requires at least two arcs.
-///
-/// The first sub-identifier carries `arc0` and `arc1` jointly: for
-/// `arc0 ∈ {0, 1}`, X.690 §8.19.4 mandates `arc1 < 40`, and the encoded
-/// value is `40·arc0 + arc1`. For `arc0 = 2`, `arc1` is unbounded, and the
-/// encoded value is `80 + arc1`. The decoder in [`parse_oid`] mirrors this.
-///
-/// # Panics
-/// This is an encoder for OIDs the caller owns, so an inexpressible OID is a
-/// programming error and panics rather than encoding something that would not
-/// round-trip. It panics if:
-///
-/// * fewer than two arcs are given;
-/// * `arcs[0] > 2` (X.690 §8.19.4 defines only the three top-level arcs);
-/// * `arcs[0] < 2` and `arcs[1] >= 40` - the joint value would collide with a
-///   different OID (`[1, 40]` would encode as `0x50`, which decodes back as
-///   `[2, 0]`);
-/// * the joint first sub-identifier overflows `u64`.
-pub fn encode_oid_arcs(arcs: &[u64]) -> Vec<u8> {
-    assert!(arcs.len() >= 2, "OID needs at least two arcs");
-    assert!(arcs[0] <= 2, "OID arc 0 must be 0, 1 or 2");
-    let mut body = Vec::new();
-    let first = if arcs[0] < 2 {
-        assert!(arcs[1] < 40, "OID arc 1 must be < 40 when arc 0 is 0 or 1");
-        40 * arcs[0] + arcs[1]
-    } else {
-        80u64
-            .checked_add(arcs[1])
-            .expect("OID first sub-identifier overflows u64")
-    };
-    push_base128(&mut body, first);
-    for &arc in &arcs[2..] {
-        push_base128(&mut body, arc);
-    }
-    body
-}
-
-/// Parses a DER OID body into its arcs. Enforces X.690 §8.19 canonical
-/// encoding: no leading 0x80 (would be a redundant continuation byte), and
-/// rejects arcs that don't fit in `u64`.
-pub fn parse_oid(body: &[u8]) -> Result<Vec<u64>, Error> {
-    if body.is_empty() {
-        return Err(Error::Malformed);
-    }
-    let mut arcs = Vec::new();
-    let mut acc: u64 = 0;
-    let mut started = false;
-    for &b in body {
-        // Canonical encoding: the first byte of a multi-byte arc must not
-        // be 0x80 (that would be a redundant leading-zero continuation).
-        if !started && b == 0x80 {
-            return Err(Error::Malformed);
-        }
-        // Detect arc overflow: shifting `acc` left by 7 must not lose bits.
-        // `acc` is at most `(2^64 − 1) >> 7` before the shift, so any high
-        // 7 bits indicate a value too wide for `u64`.
-        if (acc >> 57) != 0 {
-            return Err(Error::Malformed);
-        }
-        if !started {
-            started = true;
-        }
-        acc = (acc << 7) | (b & 0x7f) as u64;
-        if b & 0x80 == 0 {
-            if arcs.is_empty() {
-                // Per X.690 §8.19.4 the first sub-identifier encodes the
-                // joint value `40·arc0 + arc1` for `arc0 ∈ {0, 1}` (with
-                // `arc1 < 40`). For `arc0 = 2`, `arc1` may be ≥ 40, and the
-                // encoded value is `80 + arc1`.
-                if acc < 80 {
-                    arcs.push(acc / 40);
-                    arcs.push(acc % 40);
-                } else {
-                    arcs.push(2);
-                    arcs.push(acc - 80);
-                }
-            } else {
-                arcs.push(acc);
+impl<'a> Oid<'a> {
+    /// The identifier with these contents, without tag and length.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Malformed`] if they are empty, end within an arc, or have an arc with a
+    /// leading zero (X.690 §8.19).
+    pub const fn from_body(body: &'a [u8]) -> Result<Self, Error> {
+        let mut within = false;
+        let mut at = 0;
+        while at < body.len() {
+            if !within && body[at] == 0x80 {
+                return Err(Error::Malformed);
             }
-            acc = 0;
-            started = false;
+            within = body[at] & 0x80 != 0;
+            at += 1;
         }
+        if within || body.is_empty() {
+            return Err(Error::Malformed);
+        }
+        Ok(Self(body))
     }
-    if started {
-        return Err(Error::Malformed); // truncated multi-byte arc
+
+    /// The contents of its encoding, without tag and length.
+    pub const fn body(self) -> &'a [u8] {
+        self.0
     }
-    Ok(arcs)
+
+    /// Its arcs as numbers, or `None` if one of them is beyond [`u128`]. A UUID under 2.25 is
+    /// not. To compare identifiers, compare them as they are.
+    pub fn arcs(self) -> Option<Vec<u128>> {
+        let mut arcs = Vec::new();
+        // A value apart from its last seven bits, since the first one can take 129.
+        let mut high: u128 = 0;
+        for &octet in self.0 {
+            let low = octet & 0x7f;
+            if octet & 0x80 != 0 {
+                if high >> 121 != 0 {
+                    return None;
+                }
+                high = high << 7 | u128::from(low);
+                continue;
+            }
+            // The first two arcs share one value (§8.19.4).
+            let low = match (arcs.is_empty(), high, low) {
+                (false, ..) => low,
+                (true, 0, 0..80) => {
+                    arcs.push(u128::from(low / 40));
+                    low % 40
+                }
+                (true, _, 80..) => {
+                    arcs.push(2);
+                    low - 80
+                }
+                (true, ..) => {
+                    arcs.push(2);
+                    high -= 1;
+                    low + 128 - 80
+                }
+            };
+            if high >> 121 != 0 {
+                return None;
+            }
+            arcs.push(high << 7 | u128::from(low));
+            high = 0;
+        }
+        Some(arcs)
+    }
+
+    /// The encoding of the arcs that come after those of `ancestor`, or `None` if this is
+    /// not below it. It is empty for `ancestor` itself. An arc below 128 is one octet of that
+    /// value, and of the octets of a larger one all but the last have the top bit set.
+    pub fn below(self, ancestor: Oid<'_>) -> Option<&'a [u8]> {
+        // Both end where an arc does, so what is left begins with one.
+        self.0.strip_prefix(ancestor.0)
+    }
+
+    /// How long the contents for these arcs are, or `None` if no identifier has them.
+    /// It is for [`oid!`](crate::oid!).
+    #[doc(hidden)]
+    pub const fn body_len(arcs: &[u128]) -> Option<usize> {
+        if arcs.len() < 2 || arcs[0] > 2 || (arcs[0] < 2 && arcs[1] >= 40) {
+            return None;
+        }
+        let mut len = 0;
+        let mut index = 0;
+        while index + 1 < arcs.len() {
+            len += octets_before_last(encoded_value(arcs, index).0) + 1;
+            index += 1;
+        }
+        Some(len)
+    }
+
+    /// The contents for arcs that have the [length](Self::body_len) `N`.
+    /// It is for [`oid!`](crate::oid!).
+    #[doc(hidden)]
+    pub const fn body_of<const N: usize>(arcs: &[u128]) -> [u8; N] {
+        let mut out = [0; N];
+        write_body(arcs, &mut out);
+        out
+    }
 }
 
-/// Whether `body` is an OID in its one DER encoding, however large its arcs are.
-/// For whoever does not need the numbers: [`parse_oid`] refuses an arc beyond
-/// `u64`, such as a UUID under 2.25.
-pub fn is_canonical_oid(body: &[u8]) -> bool {
-    let ends = |b: u8| b & 0x80 == 0;
-    body.first().is_some_and(|&b| b != 0x80)
-        && body.last().is_some_and(|&b| ends(b))
-        && !body.windows(2).any(|w| ends(w[0]) && w[1] == 0x80)
+/// The value at `index` that is encoded for `arcs`, as its last seven bits and what is before
+/// them. The first value is `40 * arcs[0] + arcs[1]` and the others are the arcs after that.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the first arc is at most 2, and the other casts are of seven bits"
+)]
+const fn encoded_value(arcs: &[u128], index: usize) -> (u128, u8) {
+    let arc = arcs[index + 1];
+    let first = if index == 0 { 40 * arcs[0] as u8 } else { 0 };
+    let low = (arc & 0x7f) as u8 + first;
+    ((arc >> 7) + (low >> 7) as u128, low & 0x7f)
 }
 
-/// Convenience: a full DER `OBJECT IDENTIFIER` TLV from arcs.
-pub fn oid_tlv(arcs: &[u64]) -> Vec<u8> {
-    encode_oid(&encode_oid_arcs(arcs))
+/// How many groups of seven bits `high` takes, none for zero.
+const fn octets_before_last(high: u128) -> usize {
+    (u128::BITS - high.leading_zeros()).div_ceil(7) as usize
+}
+
+/// Writes the contents for `arcs`, which have the length of `out`.
+const fn write_body(arcs: &[u128], out: &mut [u8]) {
+    let (mut index, mut at) = (0, 0);
+    while index + 1 < arcs.len() {
+        let (high, low) = encoded_value(arcs, index);
+        let mut left = octets_before_last(high);
+        while left > 0 {
+            left -= 1;
+            out[at] = 0x80 | (high >> (7 * left) & 0x7f) as u8;
+            at += 1;
+        }
+        out[at] = low;
+        at += 1;
+        index += 1;
+    }
+}
+
+impl core::fmt::Display for Oid<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let Some(arcs) = self.arcs() else {
+            f.write_str("0x")?;
+            return self.0.iter().try_for_each(|octet| write!(f, "{octet:02x}"));
+        };
+        for (index, arc) in arcs.iter().enumerate() {
+            write!(f, "{}{arc}", if index == 0 { "" } else { "." })?;
+        }
+        Ok(())
+    }
+}
+
+/// As it is displayed.
+impl core::fmt::Debug for Oid<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(self, f)
+    }
+}
+
+/// An [`Oid`] that is owned, or borrowed for good.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct OidBuf(Cow<'static, [u8]>);
+
+impl OidBuf {
+    /// A constant, without a copy.
+    pub const fn from_static(oid: Oid<'static>) -> Self {
+        Self(Cow::Borrowed(oid.0))
+    }
+
+    /// The identifier with these arcs, such as from a configuration file. For arcs that are
+    /// known when the program is compiled there is [`oid!`](crate::oid!).
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidOidArcs`] if there is none: with fewer than two arcs, a first one above 2, or
+    /// a second one of 40 or more under 0 or 1 (X.690 §8.19.4).
+    pub fn from_arcs(arcs: &[u128]) -> Result<Self, InvalidOidArcs> {
+        let mut body = alloc::vec![0; Oid::body_len(arcs).ok_or(InvalidOidArcs)?];
+        write_body(arcs, &mut body);
+        Ok(Self(Cow::Owned(body)))
+    }
+
+    /// The identifier.
+    pub fn as_oid(&self) -> Oid<'_> {
+        Oid(&self.0)
+    }
+}
+
+impl From<Oid<'_>> for OidBuf {
+    fn from(oid: Oid<'_>) -> Self {
+        Self(Cow::Owned(oid.0.to_vec()))
+    }
+}
+
+impl PartialEq<Oid<'_>> for OidBuf {
+    fn eq(&self, other: &Oid<'_>) -> bool {
+        self.as_oid() == *other
+    }
+}
+
+impl PartialEq<OidBuf> for Oid<'_> {
+    fn eq(&self, other: &OidBuf) -> bool {
+        *self == other.as_oid()
+    }
+}
+
+/// As the [`Oid`] is.
+impl core::fmt::Display for OidBuf {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&self.as_oid(), f)
+    }
+}
+
+/// As the [`Oid`] is.
+impl core::fmt::Debug for OidBuf {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&self.as_oid(), f)
+    }
+}
+
+/// No object identifier has the arcs that were given ([`OidBuf::from_arcs`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidOidArcs;
+
+impl core::fmt::Display for InvalidOidArcs {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("no object identifier has these arcs")
+    }
+}
+
+impl core::error::Error for InvalidOidArcs {}
+
+/// The [`Oid`](crate::der::Oid) with these arcs, as a constant.
+///
+/// ```
+/// use straumr_crypto::{der::Oid, oid};
+///
+/// const COMMON_NAME: Oid<'static> = oid!(2, 5, 4, 3);
+///
+/// fn is_common_name(oid: Oid<'_>) -> bool {
+///     matches!(oid, COMMON_NAME)
+/// }
+/// assert!(is_common_name(Oid::from_body(&[0x55, 4, 3]).unwrap()));
+/// assert_eq!(COMMON_NAME.to_string(), "2.5.4.3");
+/// ```
+///
+/// Arcs that no identifier has do not compile, nor do numbers that are known only at run
+/// time:
+///
+/// ```compile_fail
+/// straumr_crypto::oid!(1);
+/// ```
+/// ```compile_fail
+/// straumr_crypto::oid!(3, 1);
+/// ```
+/// ```compile_fail
+/// straumr_crypto::oid!(1, 40);
+/// ```
+/// ```compile_fail
+/// straumr_crypto::oid!(1, 2, -3);
+/// ```
+/// ```compile_fail
+/// let arc = 3;
+/// straumr_crypto::oid!(1, 2, arc);
+/// ```
+#[macro_export]
+macro_rules! oid {
+    ($($arc:expr),* $(,)?) => {{
+        const ARCS: &[u128] = &[$($arc),*];
+        const LEN: usize = match $crate::der::Oid::body_len(ARCS) {
+            Some(len) => len,
+            None => ::core::panic!("no object identifier has these arcs"),
+        };
+        const BODY: [u8; LEN] = $crate::der::Oid::body_of(ARCS);
+        const OID: $crate::der::Oid<'static> = match $crate::der::Oid::from_body(&BODY) {
+            Ok(oid) => oid,
+            Err(_) => ::core::panic!("no object identifier has these arcs"),
+        };
+        OID
+    }};
 }
 
 /// Encodes an `AlgorithmIdentifier`: `SEQUENCE { algorithm OID, parameters }`.
 /// `parameters` is `NULL` if `null_params` is set, as for RSA, and absent if not. For
-/// others put the sequence together. Panics on arcs that [`encode_oid_arcs`] refuses.
-pub fn algorithm_identifier(algorithm: &[u64], null_params: bool) -> Vec<u8> {
-    let mut body = oid_tlv(algorithm);
+/// others put the sequence together.
+pub fn algorithm_identifier(algorithm: Oid<'_>, null_params: bool) -> Vec<u8> {
+    let mut body = encode_oid(algorithm);
     if null_params {
         body.extend_from_slice(&encode_null());
     }
@@ -141,115 +311,139 @@ pub fn algorithm_identifier(algorithm: &[u64], null_params: bool) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::string::ToString;
 
+    /// The numbers, the encoding and the text say the same, whichever one begins with.
     #[test]
-    fn rsa_encryption_oid() {
-        // 1.2.840.113549.1.1.1 -> 2a 86 48 86 f7 0d 01 01 01
-        let arcs = [1, 2, 840, 113549, 1, 1, 1];
-        let body = encode_oid_arcs(&arcs);
-        assert_eq!(body, [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01]);
-        assert_eq!(parse_oid(&body).unwrap(), arcs);
-    }
-
-    #[test]
-    fn common_name_oid() {
-        // 2.5.4.3 -> 55 04 03
-        let arcs = [2, 5, 4, 3];
-        let body = encode_oid_arcs(&arcs);
-        assert_eq!(body, [0x55, 0x04, 0x03]);
-        assert_eq!(parse_oid(&body).unwrap(), arcs);
-    }
-
-    #[test]
-    fn rejects_truncated_arc() {
-        // Trailing high-bit byte with no terminator.
-        assert_eq!(parse_oid(&[0x2a, 0x86]), Err(Error::Malformed));
-        assert_eq!(parse_oid(&[]), Err(Error::Malformed));
-    }
-
-    #[test]
-    fn joint_iso_itu_t_arc1_at_or_above_40() {
-        // X.690 §8.19.4: for arc0 = 2, arc1 may be ≥ 40, encoded as
-        // `80 + arc1`. The classic "arcs[0] = X/40; arcs[1] = X%40" split
-        // mis-decodes `2.40` (joint value 120) as `3.0`.
-        for arcs in [
-            alloc::vec![2u64, 40, 5],
-            alloc::vec![2, 100, 7],
-            alloc::vec![2, 999],
-            alloc::vec![2, 48, 1, 7],
+    fn arcs_and_contents_are_one_identifier() {
+        const MAX: u128 = u128::MAX;
+        let all_ones = |first: &[u8], last: u8| [first, &[0xff; 17], &[last]].concat();
+        for (arcs, body) in [
+            (
+                &[1, 2, 840, 113549, 1, 1, 1][..],
+                alloc::vec![0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 1],
+            ),
+            (&[2, 5, 4, 3], alloc::vec![0x55, 4, 3]),
+            (&[0, 0], alloc::vec![0]),
+            (&[1, 39], alloc::vec![79]),
+            (&[2, 0], alloc::vec![80]),
+            (&[2, 47], alloc::vec![127]),
+            // Not 3.0, as by a division by 40.
+            (&[2, 40, 5], alloc::vec![120, 5]),
+            (&[2, 48], alloc::vec![0x81, 0]),
+            (&[2, 175], alloc::vec![0x81, 0x7f]),
+            (&[2, 176], alloc::vec![0x82, 0]),
+            (&[2, 999, 3], alloc::vec![0x88, 0x37, 3]),
+            (
+                &[1, 2, u64::MAX as u128],
+                [&[0x2a, 0x81][..], &[0xff; 8], &[0x7f]].concat(),
+            ),
+            (
+                &[1, 2, u64::MAX as u128 + 1],
+                [&[0x2a, 0x82][..], &[0x80; 8], &[0]].concat(),
+            ),
+            (&[2, 25, MAX], all_ones(&[0x69, 0x83], 0x7f)),
+            // The first value has 129 bits from here on.
+            (&[2, MAX - 80], all_ones(&[0x83], 0x7f)),
+            (&[2, MAX - 79], [&[0x84][..], &[0x80; 17], &[0]].concat()),
+            (&[2, MAX], [&[0x84][..], &[0x80; 17], &[0x4f]].concat()),
         ] {
-            let body = encode_oid_arcs(&arcs);
-            assert_eq!(parse_oid(&body).unwrap(), arcs);
+            let owned = OidBuf::from_arcs(arcs).unwrap();
+            let read = Oid::from_body(&body).unwrap();
+            assert_eq!(owned, read, "{arcs:?}");
+            assert_eq!(read.body(), body);
+            assert_eq!(read.arcs().as_deref(), Some(arcs));
+            let text: Vec<_> = arcs.iter().map(ToString::to_string).collect();
+            assert_eq!(read.to_string(), text.join("."));
+            assert_eq!(alloc::format!("{owned:?}"), text.join("."));
         }
+        assert_eq!(
+            crate::oid!(2, 25, MAX),
+            OidBuf::from_arcs(&[2, 25, MAX]).unwrap()
+        );
+    }
 
-        // Sanity-check a couple of PKIX OIDs that fall in the standard
-        // `arc0 < 2` or `arc0 = 2, arc1 < 40` range - they're unaffected.
-        for arcs in [
-            alloc::vec![1u64, 2, 840, 113549, 1, 1, 1],
-            alloc::vec![2, 5, 29, 17],
-        ] {
-            let body = encode_oid_arcs(&arcs);
-            assert_eq!(parse_oid(&body).unwrap(), arcs);
+    /// Every first value of one and two octets and some of three.
+    #[test]
+    fn every_first_value_is_two_arcs() {
+        for value in 0..20_000u128 {
+            let arcs = match value {
+                0..80 => [value / 40, value % 40, 7],
+                _ => [2, value - 80, 7],
+            };
+            let oid = OidBuf::from_arcs(&arcs).unwrap();
+            assert_eq!(oid.as_oid().arcs().as_deref(), Some(&arcs[..]));
         }
     }
 
-    /// It agrees with the parser wherever the arcs fit, and takes larger ones.
     #[test]
-    fn canonical_whatever_the_size_of_an_arc() {
+    fn arcs_without_an_identifier_are_refused() {
+        for arcs in [
+            &[][..],
+            &[1],
+            &[2],
+            &[3, 1],
+            &[u128::MAX, 1],
+            &[0, 40],
+            &[1, 40],
+            &[1, u128::MAX, 1],
+        ] {
+            assert_eq!(OidBuf::from_arcs(arcs), Err(InvalidOidArcs), "{arcs:?}");
+        }
+    }
+
+    /// One encoding is taken of each, whatever the size of an arc.
+    #[test]
+    fn other_encodings_are_refused() {
         for body in [
             &[][..],
             &[0x80],
-            &[0x2a],
+            &[0x80, 1],
             &[0x2a, 0x86],
             &[0x2a, 0x80, 1],
-            &[0x2a, 0x81, 0x80, 1],
-            &[0x80, 1],
-            &[0x88, 0x37, 3],
+            &[0x2a, 1, 0x80],
+            &[0xff; 40],
         ] {
-            assert_eq!(
-                is_canonical_oid(body),
-                parse_oid(body).is_ok(),
-                "{body:02x?}"
-            );
+            assert_eq!(Oid::from_body(body), Err(Error::Malformed), "{body:02x?}");
         }
-        let mut uuid = [0xff; 20];
-        uuid[0] = 0x69;
-        uuid[1] = 0x83;
-        assert!(!is_canonical_oid(&uuid));
-        uuid[19] = 0x7f;
-        assert!(is_canonical_oid(&uuid));
-        assert!(parse_oid(&uuid).is_err());
+        assert!(Oid::from_body(&[0x2a, 0x81, 0x80, 1]).is_ok());
     }
 
-    /// `40 * arcs[0] + arcs[1]` used to be unchecked: a huge `arcs[1]` panicked
-    /// on overflow in debug and wrapped in release, and `[1, 40]` encoded as
-    /// `0x50` - which decodes back as `[2, 0]`, a silent round-trip failure.
-    /// The encoder now rejects both up front, explicitly.
+    /// An arc beyond what numbers can say is still an identifier like any other.
     #[test]
-    #[should_panic(expected = "OID arc 1 must be < 40")]
-    fn rejects_arc1_at_or_above_40_under_arc0_below_2() {
-        encode_oid_arcs(&[1, 40]);
-    }
-
-    #[test]
-    #[should_panic(expected = "OID arc 0 must be 0, 1 or 2")]
-    fn rejects_arc0_above_2() {
-        encode_oid_arcs(&[3, 1]);
+    fn an_arc_can_be_of_any_size() {
+        let two_to_the_128 = [&[0x2a, 0x84][..], &[0x80; 17], &[0]].concat();
+        // The first one that is too large in the place of two arcs.
+        let joint = [&[0x84][..], &[0x80; 17], &[0x50]].concat();
+        let long = [&[0x69, 0x81][..], &[0xff; 300], &[0x7f]].concat();
+        for body in [&two_to_the_128, &joint, &long] {
+            let oid = Oid::from_body(body).unwrap();
+            assert_eq!(oid.arcs(), None);
+            let hex: Vec<_> = body.iter().map(|b| alloc::format!("{b:02x}")).collect();
+            assert_eq!(oid.to_string(), alloc::format!("0x{}", hex.concat()));
+            assert_eq!(encode_oid(oid)[0], super::super::tag::OID);
+            let mut other = body.clone();
+            *other.last_mut().unwrap() ^= 1;
+            assert_ne!(oid, Oid::from_body(&other).unwrap());
+        }
     }
 
     #[test]
-    #[should_panic(expected = "overflows u64")]
-    fn rejects_first_subidentifier_overflow() {
-        encode_oid_arcs(&[2, u64::MAX]);
-    }
-
-    #[test]
-    fn every_encodable_first_subidentifier_round_trips() {
-        for arc0 in 0u64..=1 {
-            for arc1 in 0u64..40 {
-                let arcs = alloc::vec![arc0, arc1, 7];
-                assert_eq!(parse_oid(&encode_oid_arcs(&arcs)).unwrap(), arcs);
-            }
+    fn what_is_below_an_identifier() {
+        let parent = crate::oid!(1, 3, 14, 3, 2);
+        assert_eq!(parent.below(parent), Some(&[][..]));
+        assert_eq!(
+            crate::oid!(1, 3, 14, 3, 2, 26).below(parent),
+            Some(&[26][..])
+        );
+        let far = crate::oid!(1, 3, 14, 3, 2, 300, 1);
+        assert_eq!(far.below(parent), Some(&[0x82, 0x2c, 1][..]));
+        for other in [
+            crate::oid!(1, 3, 14, 3),
+            crate::oid!(1, 3, 14, 3, 300),
+            crate::oid!(1, 3, 14, 4, 2),
+        ] {
+            assert_eq!(other.below(parent), None, "{other}");
         }
     }
 }

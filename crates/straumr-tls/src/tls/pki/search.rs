@@ -1175,7 +1175,7 @@ mod tests {
             &validity(),
             1,
             &[Extension {
-                oid: alloc::vec![1, 2, 3, 4],
+                oid: straumr_crypto::oid!(1, 2, 3, 4).into(),
                 critical: true,
                 value: alloc::vec![5, 0],
             }],
@@ -1191,7 +1191,7 @@ mod tests {
         .build_path(&[cert.to_der().to_vec()])
         .unwrap_err();
         assert!(
-            matches!(&refusal.reason, CertificateReason::UnsupportedCritical(oid) if oid.arcs() == [1,2,3,4])
+            matches!(&refusal.reason, CertificateReason::UnsupportedCritical(oid) if oid.oid() == straumr_crypto::oid!(1,2,3,4))
         );
         assert_eq!(
             refusal.reason.diagnostic(),

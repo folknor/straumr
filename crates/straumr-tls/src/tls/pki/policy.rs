@@ -502,14 +502,17 @@ mod tests {
     use crate::x509::{CertSigner, Certificate, DistinguishedName, Extension, Time};
     use alloc::vec;
     use alloc::vec::Vec;
+    use straumr_crypto::der::{Oid, OidBuf};
     use straumr_crypto::rsa::BoxedRsaPrivateKey;
 
     // Two example policy OIDs and the CA/B-forum DV policy.
-    static P_A: PolicyOid = PolicyOid::from_static(&[2, 23, 140, 1, 2, 1]);
+    static P_A: PolicyOid = PolicyOid::from_static(straumr_crypto::oid!(2, 23, 140, 1, 2, 1));
     const POLICY_A: &PolicyOid = &P_A; // domain-validated
-    static P_B: PolicyOid = PolicyOid::from_static(&[1, 3, 6, 1, 4, 1, 99999, 1]);
+    static P_B: PolicyOid =
+        PolicyOid::from_static(straumr_crypto::oid!(1, 3, 6, 1, 4, 1, 99999, 1));
     const POLICY_B: &PolicyOid = &P_B;
-    static P_C: PolicyOid = PolicyOid::from_static(&[1, 3, 6, 1, 4, 1, 99999, 2]);
+    static P_C: PolicyOid =
+        PolicyOid::from_static(straumr_crypto::oid!(1, 3, 6, 1, 4, 1, 99999, 2));
     const POLICY_C: &PolicyOid = &P_C;
 
     /// Builds a 2-cert chain `[leaf, intermediate]` + a trust anchor, with the
@@ -729,23 +732,26 @@ mod tests {
     /// interpreted MUST be rejected, on an issuer as on the leaf.
     #[test]
     fn an_unknown_qualifier_is_refused_only_in_a_critical_extension() {
-        use straumr_crypto::der::{encode_sequence, encode_string, oid_tlv, tag};
-        let policies = |qualifier: &[u64], critical| {
+        use straumr_crypto::der::{encode_oid, encode_sequence, encode_string, tag};
+        let policies = |qualifier: Oid<'_>, critical| {
             let value = encode_string(tag::IA5_STRING, "https://cps.example/");
-            let qualifier = encode_sequence(&[oid_tlv(qualifier), value].concat());
-            let policy = [oid_tlv(POLICY_A.arcs()), encode_sequence(&qualifier)].concat();
+            let qualifier = encode_sequence(&[encode_oid(qualifier), value].concat());
+            let policy = [encode_oid(POLICY_A.oid()), encode_sequence(&qualifier)].concat();
             Extension {
-                oid: crate::x509::oid::CERTIFICATE_POLICIES.to_vec(),
+                oid: crate::x509::oid::CERTIFICATE_POLICIES.into(),
                 critical,
                 value: encode_sequence(&encode_sequence(&policy)),
             }
         };
         let plain = extension::certificate_policies(&[POLICY_A]);
-        let cps: &[u64] = &[1, 3, 6, 1, 5, 5, 7, 2, 1];
-        let unknown: &[u64] = &[1, 2, 3, 4];
+        let cps = straumr_crypto::oid!(1, 3, 6, 1, 5, 5, 7, 2, 1);
+        let unknown = straumr_crypto::oid!(1, 2, 3, 4);
         let malformed = || Reason::Malformed(Some(crate::x509::Error::Malformed));
+        let [.., long] = crate::x509::oid::of_any_size();
         for (qualifier, critical, accepted) in [
             (cps, true, true),
+            (long.as_oid(), false, true),
+            (long.as_oid(), true, false),
             (unknown, false, true),
             (unknown, true, false),
         ] {
@@ -919,6 +925,38 @@ mod tests {
             &[extension::certificate_policies(&[POLICY_C])],
         );
         assert!(verify(&store2, &chain2, &PolicyOptions::require(&[POLICY_C])).is_err());
+    }
+
+    /// Policies are told apart by all of their identifiers, on the way down as well.
+    #[test]
+    fn policies_with_identifiers_of_any_size() {
+        let policies = of_any_size();
+        for asserted in &policies {
+            let named = extension::certificate_policies(&[asserted]);
+            let (store, plain) =
+                build_chain(core::slice::from_ref(&named), core::slice::from_ref(&named));
+            for wanted in &policies {
+                let options = PolicyOptions::require(&[wanted]);
+                assert_eq!(verify(&store, &plain, &options).is_ok(), wanted == asserted);
+                // The leaf has what the issuer's own policy is mapped to, or another.
+                let (store, mapped) = build_chain(
+                    &[
+                        extension::certificate_policies(&[POLICY_A]),
+                        extension::policy_mappings(&[(POLICY_A, asserted)]),
+                    ],
+                    &[extension::certificate_policies(&[wanted])],
+                );
+                let options = PolicyOptions::require(&[POLICY_A]);
+                assert_eq!(
+                    verify(&store, &mapped, &options).is_ok(),
+                    wanted == asserted
+                );
+            }
+        }
+    }
+
+    fn of_any_size() -> [PolicyOid; 4] {
+        crate::x509::oid::of_any_size().map(PolicyOid::from)
     }
 
     #[test]
@@ -1194,9 +1232,13 @@ mod tests {
     }
 
     /// `m` distinct test policy OIDs.
-    fn policy_set(m: u64) -> Vec<PolicyOid> {
+    fn policy_set(m: u128) -> Vec<PolicyOid> {
         (0..m)
-            .map(|i| vec![1, 3, 6, 1, 4, 1, 99999, 100 + i].into())
+            .map(|i| {
+                OidBuf::from_arcs(&[1, 3, 6, 1, 4, 1, 99999, 100 + i])
+                    .unwrap()
+                    .into()
+            })
             .collect()
     }
 

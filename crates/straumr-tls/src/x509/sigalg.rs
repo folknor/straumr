@@ -12,11 +12,10 @@
 //! can pick the registry entry for the *signature's* digest and hand its
 //! salt length to the verifier.
 
-use alloc::vec::Vec;
 use straumr_crypto::algorithm_oid;
 
 use super::{Error, oid};
-use straumr_crypto::der::{Reader, parse_oid, tag};
+use straumr_crypto::der::{Oid, Reader, tag};
 use straumr_crypto::keys::PssParams;
 
 /// The parameters a signature `AlgorithmIdentifier` carries, as far as they
@@ -53,28 +52,30 @@ pub enum SignatureParams {
 /// [`CertificationRequest::signature_algorithm`]: super::CertificationRequest::signature_algorithm
 /// [`signature_registry::verify`]: crate::signature_registry::verify()
 /// [`signature_registry::resolve`]: crate::signature_registry::resolve()
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SignatureAlgorithmIdentifier {
-    oid: Vec<u64>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SignatureAlgorithmIdentifier<'a> {
+    oid: Oid<'a>,
     params: SignatureParams,
 }
 
-impl SignatureAlgorithmIdentifier {
+impl<'a> SignatureAlgorithmIdentifier<'a> {
     /// An identifier with no verification-relevant parameters - every
     /// algorithm but RSASSA-PSS. Building one for `id-RSASSA-PSS` is
     /// permitted but names the unsupported SHA-1 default profile, so no
     /// registry entry ever verifies under it.
-    pub fn from_oid(oid: &[u64]) -> Self {
-        SignatureAlgorithmIdentifier {
-            oid: oid.to_vec(),
-            params: SignatureParams::None,
-        }
+    pub fn from_oid(oid: Oid<'a>) -> Self {
+        Self::from_parts(oid, SignatureParams::None)
+    }
+
+    /// What [`from_der`](Self::from_der) gave before, for whoever keeps the parts.
+    pub(crate) fn from_parts(oid: Oid<'a>, params: SignatureParams) -> Self {
+        SignatureAlgorithmIdentifier { oid, params }
     }
 
     /// `id-RSASSA-PSS` with explicit `RSASSA-PSS-params`.
     pub fn rsa_pss(params: PssParams) -> Self {
         SignatureAlgorithmIdentifier {
-            oid: algorithm_oid::ID_RSASSA_PSS.to_vec(),
+            oid: algorithm_oid::ID_RSASSA_PSS,
             params: SignatureParams::RsaPss(params),
         }
     }
@@ -101,10 +102,10 @@ impl SignatureAlgorithmIdentifier {
     /// parameters from the same bytes.
     ///
     /// [`AnyPublicKey::from_spki_der`]: straumr_crypto::keys::AnyPublicKey::from_spki_der
-    pub fn from_der(der: &[u8]) -> Result<Self, Error> {
+    pub fn from_der(der: &'a [u8]) -> Result<Self, Error> {
         let mut algid = Reader::only_sequence(der)?;
-        let oid = parse_oid(algid.read_oid()?)?;
-        let params = if oid.as_slice() == algorithm_oid::ID_RSASSA_PSS {
+        let oid = algid.read_oid()?;
+        let params = if oid == algorithm_oid::ID_RSASSA_PSS {
             // RFC 4055 §3.1: a signature AlgorithmIdentifier MUST carry
             // RSASSA-PSS-params; absent ones would mean the SHA-1
             // defaults, which the crate does not implement.
@@ -113,19 +114,20 @@ impl SignatureAlgorithmIdentifier {
             }
             SignatureParams::RsaPss(PssParams::decode(&mut algid)?)
         } else {
+            // All of pkcs-1 but RSASSA-PSS has a `NULL` or nothing, and only that has one.
+            if is_directly_below(oid, oid::PKCS1_ARC) && algid.peek_tag() == Some(tag::NULL) {
+                algid.read_null()?;
+            }
             SignatureParams::None
         };
-        if is_pkcs1_v15_oid(&oid) && algid.peek_tag() == Some(tag::NULL) {
-            algid.read_null()?;
-        }
         // Everything an identifier may carry has been consumed by now.
         algid.finish()?;
         Ok(SignatureAlgorithmIdentifier { oid, params })
     }
 
-    /// The algorithm OID arcs.
-    pub fn oid(&self) -> &[u64] {
-        &self.oid
+    /// The algorithm OID.
+    pub fn oid(&self) -> Oid<'a> {
+        self.oid
     }
 
     /// The parameters.
@@ -143,19 +145,17 @@ impl SignatureAlgorithmIdentifier {
     }
 }
 
-/// Whether `oid` is a PKCS#1 v1.5 signature identifier: a leaf of the
-/// pkcs-1 arc (1.2.840.113549.1.1) other than `id-RSASSA-PSS`. These are
-/// the only signature identifiers whose parameters are a `NULL`.
-fn is_pkcs1_v15_oid(oid: &[u64]) -> bool {
-    oid.len() == oid::PKCS1_ARC.len() + 1
-        && oid[..oid::PKCS1_ARC.len()] == *oid::PKCS1_ARC
-        && oid != algorithm_oid::ID_RSASSA_PSS
+/// Whether `oid` has one arc more than `parent`, of whatever size.
+fn is_directly_below(oid: Oid<'_>, parent: Oid<'_>) -> bool {
+    oid.below(parent)
+        .and_then(<[u8]>::split_last)
+        .is_some_and(|(_, before)| before.iter().all(|octet| octet & 0x80 != 0))
 }
 
-/// The OID arcs of a DER `AlgorithmIdentifier` TLV, parameters ignored.
-pub(crate) fn algid_oid(der: &[u8]) -> Result<Vec<u64>, Error> {
+/// The OID of a DER `AlgorithmIdentifier` TLV, parameters ignored.
+pub(crate) fn algid_oid(der: &[u8]) -> Result<Oid<'_>, Error> {
     let mut algid = Reader::only_sequence(der)?;
-    Ok(parse_oid(algid.read_oid()?)?)
+    Ok(algid.read_oid()?)
 }
 
 /// Whether the signature that this DER `AlgorithmIdentifier` names rests on MD2, MD4, MD5 or
@@ -163,7 +163,7 @@ pub(crate) fn algid_oid(der: &[u8]) -> Result<Vec<u64>, Error> {
 /// verify, and one that nobody here has heard of is not broken.
 pub(crate) fn uses_broken_hash(der: &[u8]) -> Result<bool, Error> {
     let mut algid = Reader::only_sequence(der)?;
-    let oid = parse_oid(algid.read_oid()?)?;
+    let oid = algid.read_oid()?;
     if oid == algorithm_oid::ID_RSASSA_PSS {
         let mut params = algid.read_sequence()?;
         algid.finish()?;
@@ -173,19 +173,17 @@ pub(crate) fn uses_broken_hash(der: &[u8]) -> Result<bool, Error> {
         algid.read_element()?;
     }
     algid.finish()?;
-    Ok(match oid.split_last() {
-        Some((last, arc)) if arc == oid::PKCS1_ARC => matches!(last, 2..=5),
-        Some((last, arc)) if arc == oid::OIW => matches!(last, 2..=4 | 13 | 15 | 27 | 29),
-        _ => oid == oid::DSA_WITH_SHA1 || oid == oid::ECDSA_WITH_SHA1,
-    })
+    // One octet is one arc below 128.
+    Ok(matches!(oid.below(oid::PKCS1_ARC), Some([2..=5]))
+        || matches!(oid.below(oid::OIW), Some([2..=4 | 13 | 15 | 27 | 29]))
+        || matches!(oid, oid::DSA_WITH_SHA1 | oid::ECDSA_WITH_SHA1))
 }
 
 /// A field that is left out stands for SHA-1 (RFC 4055 §3.1).
 fn pss_uses_broken_hash(params: &mut Reader<'_>) -> Result<bool, Error> {
     let broken = |algid: &[u8]| -> Result<bool, Error> {
         let oid = algid_oid(algid)?;
-        Ok(oid == algorithm_oid::ID_SHA1
-            || matches!(oid.split_last(), Some((2 | 4 | 5, arc)) if arc == oid::DIGESTS))
+        Ok(oid == algorithm_oid::ID_SHA1 || matches!(oid.below(oid::DIGESTS), Some([2 | 4 | 5])))
     };
     let mut field = |number| -> Result<Option<&[u8]>, Error> {
         if params.peek_tag() == Some(tag::context(number)) {
@@ -206,37 +204,38 @@ fn pss_uses_broken_hash(params: &mut Reader<'_>) -> Result<bool, Error> {
     };
     let mut mask = Reader::only_sequence(mask)?;
     // Another mask than MGF1 has no such digest.
-    let mgf1 = parse_oid(mask.read_oid()?)? == algorithm_oid::ID_MGF1;
+    let mgf1 = mask.read_oid()? == algorithm_oid::ID_MGF1;
     Ok(broken(message)? || (mgf1 && broken(mask.read_element()?)?))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec::Vec;
     use straumr_crypto::der::{
-        encode_context, encode_integer, encode_null, encode_sequence, oid_tlv,
+        encode_context, encode_integer, encode_null, encode_oid, encode_sequence,
     };
     use straumr_crypto::hash::HashId;
     use straumr_crypto::keys::{AnyPublicKey, PssRestriction};
 
     fn pss_algid(params: &[u8]) -> Vec<u8> {
-        encode_sequence(&[oid_tlv(algorithm_oid::ID_RSASSA_PSS), params.to_vec()].concat())
+        encode_sequence(&[encode_oid(algorithm_oid::ID_RSASSA_PSS), params.to_vec()].concat())
     }
 
-    fn pss_params(hash: &[u64], mgf1_hash: &[u64], salt_len: u8) -> Vec<u8> {
+    fn pss_params(hash: Oid<'_>, mgf1_hash: Oid<'_>, salt_len: u8) -> Vec<u8> {
         pss_params_with_trailer(hash, mgf1_hash, salt_len, 1)
     }
 
     fn pss_params_with_trailer(
-        hash: &[u64],
-        mgf1_hash: &[u64],
+        hash: Oid<'_>,
+        mgf1_hash: Oid<'_>,
         salt_len: u8,
         trailer: u8,
     ) -> Vec<u8> {
-        let hash_algid = encode_sequence(&[oid_tlv(hash), encode_null()].concat());
-        let mgf1_hash_algid = encode_sequence(&[oid_tlv(mgf1_hash), encode_null()].concat());
+        let hash_algid = encode_sequence(&[encode_oid(hash), encode_null()].concat());
+        let mgf1_hash_algid = encode_sequence(&[encode_oid(mgf1_hash), encode_null()].concat());
         let mgf_algid =
-            encode_sequence(&[oid_tlv(algorithm_oid::ID_MGF1), mgf1_hash_algid].concat());
+            encode_sequence(&[encode_oid(algorithm_oid::ID_MGF1), mgf1_hash_algid].concat());
         encode_sequence(
             &[
                 encode_context(0, &hash_algid),
@@ -250,12 +249,12 @@ mod tests {
 
     #[test]
     fn decodes_pss_params_and_rejects_defaults() {
-        let alg = SignatureAlgorithmIdentifier::from_der(&pss_algid(&pss_params(
+        let der = pss_algid(&pss_params(
             algorithm_oid::ID_SHA384,
             algorithm_oid::ID_SHA384,
             48,
-        )))
-        .unwrap();
+        ));
+        let alg = SignatureAlgorithmIdentifier::from_der(&der).unwrap();
         assert_eq!(alg.oid(), algorithm_oid::ID_RSASSA_PSS);
         assert_eq!(
             alg.pss_params(),
@@ -313,7 +312,7 @@ mod tests {
         assert_eq!(in_signature(&[]), Err(Error::UnsupportedAlgorithm));
 
         let good = pss_params(algorithm_oid::ID_SHA256, algorithm_oid::ID_SHA384, 32);
-        let hash = encode_sequence(&oid_tlv(algorithm_oid::ID_SHA256));
+        let hash = encode_sequence(&encode_oid(algorithm_oid::ID_SHA256));
         let salt = encode_context(2, &encode_integer(&[32]));
         let null = encode_null();
         let wrong_tag = |found| {
@@ -373,8 +372,8 @@ mod tests {
     #[test]
     fn pss_salt_length_has_one_encoding() {
         use straumr_crypto::der::{encode_tlv, tag};
-        let hash = encode_sequence(&oid_tlv(algorithm_oid::ID_SHA256));
-        let mgf = encode_sequence(&[oid_tlv(algorithm_oid::ID_MGF1), hash.clone()].concat());
+        let hash = encode_sequence(&encode_oid(algorithm_oid::ID_SHA256));
+        let mgf = encode_sequence(&[encode_oid(algorithm_oid::ID_MGF1), hash.clone()].concat());
         let read = |salt: Option<&[u8]>| {
             let salt = salt.map_or_else(Vec::new, |body| {
                 encode_context(2, &encode_tlv(tag::INTEGER, body))
@@ -407,10 +406,9 @@ mod tests {
 
     #[test]
     fn other_oids_carry_no_params() {
-        let alg = SignatureAlgorithmIdentifier::from_der(&encode_sequence(
-            &[oid_tlv(algorithm_oid::SHA256_WITH_RSA), encode_null()].concat(),
-        ))
-        .unwrap();
+        let der =
+            encode_sequence(&[encode_oid(algorithm_oid::SHA256_WITH_RSA), encode_null()].concat());
+        let alg = SignatureAlgorithmIdentifier::from_der(&der).unwrap();
         assert_eq!(alg.oid(), algorithm_oid::SHA256_WITH_RSA);
         assert_eq!(alg.params(), SignatureParams::None);
         assert!(alg.pss_params().is_none());
@@ -418,14 +416,12 @@ mod tests {
             alg,
             SignatureAlgorithmIdentifier::from_oid(algorithm_oid::SHA256_WITH_RSA)
         );
-        let alg = SignatureAlgorithmIdentifier::from_der(&encode_sequence(&oid_tlv(
-            algorithm_oid::ECDSA_WITH_SHA256,
-        )))
-        .unwrap();
+        let der = encode_sequence(&encode_oid(algorithm_oid::ECDSA_WITH_SHA256));
+        let alg = SignatureAlgorithmIdentifier::from_der(&der).unwrap();
         assert_eq!(alg.oid(), algorithm_oid::ECDSA_WITH_SHA256);
         assert_eq!(
-            algid_oid(&encode_sequence(&oid_tlv(algorithm_oid::ID_ED25519))).unwrap(),
-            algorithm_oid::ID_ED25519
+            algid_oid(&encode_sequence(&encode_oid(algorithm_oid::ID_ED25519))),
+            Ok(algorithm_oid::ID_ED25519)
         );
     }
 
@@ -434,10 +430,11 @@ mod tests {
     /// other, and never anything beyond that.
     #[test]
     fn non_pss_parameters_are_validated() {
-        let with = |o: &[u64], params: &[u8]| {
+        let with = |o: Oid<'_>, params: &[u8]| {
             SignatureAlgorithmIdentifier::from_der(&encode_sequence(
-                &[oid_tlv(o), params.to_vec()].concat(),
+                &[encode_oid(o), params.to_vec()].concat(),
             ))
+            .map(|alg| assert_eq!((alg.oid(), alg.params()), (o, SignatureParams::None)))
         };
         // PKCS#1 v1.5: absent or NULL, nothing more.
         assert!(with(algorithm_oid::SHA256_WITH_RSA, &[]).is_ok());

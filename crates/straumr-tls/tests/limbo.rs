@@ -17,11 +17,7 @@ use straumr_tls::{
 /// pass for a verifier that rejects well. Pinned in both directions, like the
 /// verdicts in `limbo-policy.txt`.
 const REFUSED: &[(&str, &str, &str)] = &[
-    (
-        "rfc5280::aki::critical-aki",
-        "root 0",
-        "critical [2, 5, 29, 35]",
-    ),
+    ("rfc5280::aki::critical-aki", "root 0", "critical 2.5.29.35"),
     (
         "rfc5280::crl::crlnumber-critical",
         "crl 0",
@@ -30,12 +26,12 @@ const REFUSED: &[(&str, &str, &str)] = &[
     (
         "rfc5280::crl::crl-unknown-critical-extension",
         "crl 0",
-        "list extension [1, 3, 6, 1, 4, 1, 55738, 666, 1]",
+        "list extension 1.3.6.1.4.1.55738.666.1",
     ),
     (
         "rfc5280::crl::entry-unknown-critical-extension",
         "crl 0",
-        "entry extension [1, 3, 6, 1, 4, 1, 55738, 666, 1]",
+        "entry extension 1.3.6.1.4.1.55738.666.1",
     ),
     (
         "rfc5280::nc::invalid-ipv4-address",
@@ -52,11 +48,7 @@ const REFUSED: &[(&str, &str, &str)] = &[
         "root 0",
         "Certificate(Der(Malformed))",
     ),
-    (
-        "rfc5280::ski::critical-ski",
-        "root 0",
-        "critical [2, 5, 29, 14]",
-    ),
+    ("rfc5280::ski::critical-ski", "root 0", "critical 2.5.29.14"),
     (
         "rfc5280::ca-empty-subject",
         "root 0",
@@ -65,12 +57,12 @@ const REFUSED: &[(&str, &str, &str)] = &[
     (
         "rfc5280::unknown-critical-extension-root",
         "root 0",
-        "critical [1, 3, 6, 1, 4, 1, 55738, 666, 1]",
+        "critical 1.3.6.1.4.1.55738.666.1",
     ),
     (
         "rfc5280::unknown-critical-extension-unrelated-root",
         "root 1",
-        "critical [1, 3, 6, 1, 4, 1, 55738, 666, 1]",
+        "critical 1.3.6.1.4.1.55738.666.1",
     ),
     (
         "rfc5280::root-inconsistent-ca-extensions",
@@ -102,12 +94,12 @@ const REFUSED: &[(&str, &str, &str)] = &[
 fn refusal(error: &StoreError) -> String {
     match error {
         // Its `Debug` leaves the identifier out.
-        StoreError::UnsupportedCritical(extension) => format!("critical {:?}", extension.arcs()),
+        StoreError::UnsupportedCritical(extension) => format!("critical {}", extension.oid()),
         StoreError::Crl(CrlError::UnsupportedExtension(extension)) => {
-            format!("list extension {:?}", extension.arcs())
+            format!("list extension {}", extension.oid())
         }
         StoreError::Crl(CrlError::UnsupportedEntryExtension(extension)) => {
-            format!("entry extension {:?}", extension.arcs())
+            format!("entry extension {}", extension.oid())
         }
         error => format!("{error:?}"),
     }

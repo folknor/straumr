@@ -73,7 +73,7 @@ pub use sigalg::{SignatureAlgorithmIdentifier, SignatureParams};
 pub use signer::{CertSigner, SignatureAlgId};
 pub use time::{Time, Validity};
 
-use alloc::vec::Vec;
+use straumr_crypto::der::{Oid, OidBuf};
 
 /// Errors from X.509 encoding, parsing, and verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,15 +212,15 @@ mod mldsa_tests;
 
 /// The extension a certificate or a CRL was refused for. In a certificate it
 /// is always a critical one; [`CrlError`] says which others a CRL is refused
-/// for. Inspect its arcs explicitly: peer-supplied identifiers are excluded
+/// for. Inspect its identifier explicitly: peer-supplied identifiers are excluded
 /// from diagnostic formatting.
 #[derive(Clone, PartialEq, Eq)]
-pub struct UnsupportedExtension(Vec<u64>);
+pub struct UnsupportedExtension(OidBuf);
 
 impl UnsupportedExtension {
-    /// The arcs of its object identifier.
-    pub fn arcs(&self) -> &[u64] {
-        &self.0
+    /// Its object identifier.
+    pub fn oid(&self) -> Oid<'_> {
+        self.0.as_oid()
     }
 }
 
@@ -231,8 +231,8 @@ impl core::fmt::Debug for UnsupportedExtension {
 }
 
 impl cert::CaRole {
-    fn recognizes_critical(self, arcs: &[u64]) -> bool {
-        match arcs {
+    fn recognizes_critical(self, id: Oid<'_>) -> bool {
+        match id {
             oid::BASIC_CONSTRAINTS
             | oid::KEY_USAGE
             | oid::EXT_KEY_USAGE
@@ -252,9 +252,9 @@ impl cert::CaRole {
         self,
         cert: &cert::CertFields<'_>,
     ) -> Result<(), UnsupportedExtension> {
-        for arcs in &cert.critical {
-            if !self.recognizes_critical(arcs) {
-                return Err(UnsupportedExtension(arcs.clone()));
+        for &id in &cert.critical {
+            if !self.recognizes_critical(id) {
+                return Err(UnsupportedExtension(id.into()));
             }
         }
         Ok(())
@@ -268,7 +268,7 @@ mod profile_tests {
     #[test]
     fn critical_certificate_extensions_by_role() {
         let profiles = [Anchor, Intermediate, Leaf, OcspResponder];
-        for (arcs, expected) in [
+        for (id, expected) in [
             (oid::BASIC_CONSTRAINTS, [true; 4]),
             (oid::KEY_USAGE, [true; 4]),
             (oid::EXT_KEY_USAGE, [true; 4]),
@@ -287,9 +287,9 @@ mod profile_tests {
             (oid::CT_POISON, [false; 4]),
         ] {
             assert_eq!(
-                profiles.map(|profile| profile.recognizes_critical(arcs)),
+                profiles.map(|profile| profile.recognizes_critical(id)),
                 expected,
-                "{arcs:?}"
+                "{id:?}"
             );
         }
     }

@@ -149,13 +149,20 @@ fn ec_prime_order_curves() {
         let flen = p.len();
         let (gx, gy) = (pad(&case.hex("gx"), flen), pad(&case.hex("gy"), flen));
         let g = sec1(&gx, &gy);
-        use crate::der::{encode_bit_string, encode_sequence, oid_tlv};
-        let arcs: Vec<u64> = case
+        use crate::der::{encode_bit_string, encode_oid, encode_sequence};
+        let arcs: Vec<u128> = case
             .str("oid")
             .split('.')
             .map(|a| a.parse().unwrap())
             .collect();
-        let algid = encode_sequence(&[oid_tlv(&[1, 2, 840, 10045, 2, 1]), oid_tlv(&arcs)].concat());
+        let named = crate::der::OidBuf::from_arcs(&arcs).unwrap();
+        let algid = encode_sequence(
+            &[
+                encode_oid(crate::oid!(1, 2, 840, 10045, 2, 1)),
+                encode_oid(named.as_oid()),
+            ]
+            .concat(),
+        );
         let spki = encode_sequence(&[algid, encode_bit_string(&g)].concat());
         let Some(curve) = curve_id(case.str("name")) else {
             return match AnyPublicKey::from_spki_der(&spki) {

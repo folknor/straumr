@@ -5,8 +5,8 @@ use alloc::vec::Vec;
 
 use super::{Error, oid};
 use straumr_crypto::der::{
-    Reader, encode_sequence, encode_string, encode_tlv, is_canonical_bit_string, oid_tlv,
-    parse_oid, tag,
+    Oid, Reader, encode_oid, encode_sequence, encode_string, encode_tlv, is_canonical_bit_string,
+    tag,
 };
 
 /// The name of a subject or an issuer, exactly as it is encoded.
@@ -108,7 +108,7 @@ pub(crate) const EMPTY_NAME: [u8; 2] = [0x30, 0];
 /// One attribute of a [`Name`].
 #[derive(Clone, PartialEq, Eq)]
 pub struct NameAttribute<'a> {
-    arcs: Vec<u64>,
+    oid: Oid<'a>,
     kind: ValueKind,
     tag: u8,
     contents: &'a [u8],
@@ -118,8 +118,8 @@ pub struct NameAttribute<'a> {
 impl<'a> NameAttribute<'a> {
     /// The object identifier of its type, such as
     /// [`oid::COMMON_NAME`](super::oid::COMMON_NAME).
-    pub fn arcs(&self) -> &[u64] {
-        &self.arcs
+    pub fn oid(&self) -> Oid<'a> {
+        self.oid
     }
 
     /// The ASN.1 tag of its value, which says what string type it is.
@@ -141,10 +141,7 @@ impl<'a> NameAttribute<'a> {
 
 impl core::fmt::Debug for NameAttribute<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        for (i, arc) in self.arcs.iter().enumerate() {
-            write!(f, "{}{arc}", if i == 0 { "" } else { "." })?;
-        }
-        Ok(())
+        core::fmt::Debug::fmt(&self.oid, f)
     }
 }
 
@@ -296,7 +293,7 @@ pub(crate) fn read_subject(
     let mut common_name = None;
     let mut emails = Vec::new();
     walk(reader, |_, attribute| {
-        match attribute.arcs() {
+        match attribute.oid {
             oid::COMMON_NAME => {
                 common_name = Some(decode_directory_string(attribute.tag, attribute.contents)?);
             }
@@ -340,12 +337,12 @@ fn walk<'a>(
         }
         while !set.is_empty() {
             let mut atv = set.read_sequence()?;
-            let arcs = parse_oid(atv.read_oid()?)?;
+            let oid = atv.read_oid()?;
             let value_der = atv.read_element()?;
             // Strict DER: exactly `SEQUENCE { type, value }`.
             atv.finish()?;
             let (tag, contents) = Reader::new(value_der).read_any()?;
-            let kind = match ValueKind::of(&arcs, tag) {
+            let kind = match ValueKind::of(oid, tag) {
                 Err(Error::UnsupportedName) => {
                     unsupported = true;
                     continue;
@@ -360,7 +357,7 @@ fn walk<'a>(
             f(
                 rdn,
                 NameAttribute {
-                    arcs,
+                    oid,
                     kind,
                     tag,
                     contents,
@@ -413,7 +410,7 @@ enum ValueKind {
 }
 
 impl ValueKind {
-    fn of(oid: &[u64], tag: u8) -> Result<Self, Error> {
+    fn of(oid: Oid<'_>, tag: u8) -> Result<Self, Error> {
         match (oid, tag) {
             (
                 _,
@@ -461,8 +458,8 @@ impl core::fmt::Debug for NameValue<'_> {
 }
 
 impl<'a> NameValue<'a> {
-    pub(crate) fn decode(oid: &[u8], tag: u8, value: &'a [u8]) -> Result<Self, Error> {
-        Self::read(ValueKind::of(&parse_oid(oid)?, tag)?, tag, value)
+    pub(crate) fn decode(oid: Oid<'_>, tag: u8, value: &'a [u8]) -> Result<Self, Error> {
+        Self::read(ValueKind::of(oid, tag)?, tag, value)
     }
 
     fn read(kind: ValueKind, tag: u8, value: &'a [u8]) -> Result<Self, Error> {
@@ -558,8 +555,8 @@ fn for_each_directory_char(tag: u8, value: &[u8], mut f: impl FnMut(char)) -> Re
 }
 
 /// Encodes a single-attribute RDN: `SET { SEQUENCE { type OID, value } }`.
-fn rdn(attr_oid: &[u64], value_tag: u8, value: &str) -> Vec<u8> {
-    let atv = encode_sequence(&[oid_tlv(attr_oid), encode_string(value_tag, value)].concat());
+fn rdn(attr_oid: Oid<'_>, value_tag: u8, value: &str) -> Vec<u8> {
+    let atv = encode_sequence(&[encode_oid(attr_oid), encode_string(value_tag, value)].concat());
     encode_tlv(tag::SET, &atv)
 }
 
@@ -572,8 +569,8 @@ mod tests {
     }
 
     /// The text of the last attribute of this type.
-    fn last(name: &Name, arcs: &[u64]) -> Option<String> {
-        let of_type = |a: &NameAttribute<'_>| a.arcs() == arcs;
+    fn last(name: &Name, id: Oid<'_>) -> Option<String> {
+        let of_type = |a: &NameAttribute<'_>| a.oid() == id;
         match name.attributes().filter(of_type).last()?.value() {
             NameValue::Text(text) => Some(text),
             NameValue::Bits(_) => None,
@@ -587,8 +584,9 @@ mod tests {
     #[test]
     fn the_readers_agree() {
         fn atv(tag_byte: u8, value: &[u8]) -> Vec<u8> {
-            let a =
-                encode_sequence(&[oid_tlv(oid::COMMON_NAME), encode_tlv(tag_byte, value)].concat());
+            let a = encode_sequence(
+                &[encode_oid(oid::COMMON_NAME), encode_tlv(tag_byte, value)].concat(),
+            );
             encode_sequence(&encode_tlv(tag::SET, &a))
         }
         let mut names = alloc::vec![
@@ -660,17 +658,17 @@ mod tests {
     }
 
     /// A name of one attribute.
-    fn name_with(arcs: &[u64], tag_byte: u8, value: &[u8]) -> Vec<u8> {
-        let atv = encode_sequence(&[oid_tlv(arcs), encode_tlv(tag_byte, value)].concat());
+    fn name_with(id: Oid<'_>, tag_byte: u8, value: &[u8]) -> Vec<u8> {
+        let atv = encode_sequence(&[encode_oid(id), encode_tlv(tag_byte, value)].concat());
         encode_sequence(&encode_tlv(tag::SET, &atv))
     }
 
     /// Which values are read, and whose fault it is if one is not.
     #[test]
     fn values_that_are_no_strings() {
-        const UID: &[u64] = &[2, 5, 4, 45];
-        const PRIVATE: &[u64] = &[1, 3, 6, 1, 4, 1, 99_999, 1];
-        for (arcs, tag_byte, value, expected) in [
+        const UID: Oid<'static> = straumr_crypto::oid!(2, 5, 4, 45);
+        const PRIVATE: Oid<'static> = straumr_crypto::oid!(1, 3, 6, 1, 4, 1, 99_999, 1);
+        for (id, tag_byte, value, expected) in [
             (UID, tag::BIT_STRING, &[0, 0x80][..], Ok(())),
             (UID, tag::BIT_STRING, &[7, 0x80], Ok(())),
             (UID, tag::BIT_STRING, &[0], Ok(())),
@@ -703,8 +701,8 @@ mod tests {
                 Err(Error::Malformed),
             ),
         ] {
-            let der = name_with(arcs, tag_byte, value);
-            let case = alloc::format!("{arcs:?} {tag_byte:#x} {value:02x?}");
+            let der = name_with(id, tag_byte, value);
+            let case = alloc::format!("{id:?} {tag_byte:#x} {value:02x?}");
             let name = match Name::from_der(&der) {
                 Ok(name) => name,
                 Err(e) => {
@@ -714,7 +712,7 @@ mod tests {
             };
             assert_eq!(expected, Ok(()), "{case}");
             let attribute = name.attributes().next().unwrap();
-            assert_eq!((attribute.arcs(), attribute.tag()), (arcs, tag_byte));
+            assert_eq!((attribute.oid(), attribute.tag()), (id, tag_byte));
             assert_eq!(attribute.value_der(), encode_tlv(tag_byte, value));
             let shown = match tag_byte {
                 tag::BIT_STRING => NameValue::Bits(value),
@@ -724,12 +722,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn types_can_be_of_any_size() {
+        for id in oid::of_any_size() {
+            let name = Name::from_der(&name_with(id.as_oid(), tag::UTF8_STRING, b"x")).unwrap();
+            assert_eq!(name.attributes().next().unwrap().oid(), id);
+            let other = Name::from_der(&name_with(id.as_oid(), tag::INTEGER, &[1]));
+            assert_eq!(other, Err(Error::UnsupportedName));
+        }
+    }
+
     /// What cannot be read hides nothing that is wrong, on either side of it.
     #[test]
     fn a_malformed_name_is_never_just_unsupported() {
-        const POSTAL_ADDRESS: &[u64] = &[2, 5, 4, 16];
-        let one = |arcs: &[u64], tag_byte, value: &[u8]| {
-            let atv = encode_sequence(&[oid_tlv(arcs), encode_tlv(tag_byte, value)].concat());
+        const POSTAL_ADDRESS: Oid<'static> = straumr_crypto::oid!(2, 5, 4, 16);
+        let one = |id: Oid<'_>, tag_byte, value: &[u8]| {
+            let atv = encode_sequence(&[encode_oid(id), encode_tlv(tag_byte, value)].concat());
             encode_tlv(tag::SET, &atv)
         };
         let line = encode_string(tag::UTF8_STRING, "1 Street");
@@ -753,10 +761,10 @@ mod tests {
     /// the encoding of each value.
     #[test]
     fn a_name_lists_all_of_it() {
-        const LOCALITY: &[u64] = &[2, 5, 4, 7];
-        const PRIVATE: &[u64] = &[1, 3, 6, 1, 4, 1, 99_999, 1];
-        let atv = |arcs: &[u64], tag, value: &[u8]| {
-            encode_sequence(&[oid_tlv(arcs), encode_tlv(tag, value)].concat())
+        const LOCALITY: Oid<'static> = straumr_crypto::oid!(2, 5, 4, 7);
+        const PRIVATE: Oid<'static> = straumr_crypto::oid!(1, 3, 6, 1, 4, 1, 99_999, 1);
+        let atv = |id: Oid<'_>, tag, value: &[u8]| {
+            encode_sequence(&[encode_oid(id), encode_tlv(tag, value)].concat())
         };
         let ou = |tag, value| atv(oid::ORGANIZATIONAL_UNIT, tag, value);
         let der = encode_sequence(
@@ -783,29 +791,21 @@ mod tests {
         let text = |s: &str| NameValue::Text(s.into());
         let listed: Vec<Vec<_>> = name
             .rdns()
-            .map(|rdn| {
-                rdn.iter()
-                    .map(|a| (a.arcs().to_vec(), a.tag(), a.value()))
-                    .collect()
-            })
+            .map(|rdn| rdn.iter().map(|a| (a.oid(), a.tag(), a.value())).collect())
             .collect();
         let expected = [
             alloc::vec![(
-                oid::ORGANIZATIONAL_UNIT.to_vec(),
+                oid::ORGANIZATIONAL_UNIT,
                 tag::PRINTABLE_STRING,
                 text("North")
             )],
             alloc::vec![
-                (LOCALITY.to_vec(), tag::BMP_STRING, text("O")),
-                (PRIVATE.to_vec(), tag::UTF8_STRING, text("n")),
+                (LOCALITY, tag::BMP_STRING, text("O")),
+                (PRIVATE, tag::UTF8_STRING, text("n")),
             ],
+            alloc::vec![(oid::ORGANIZATIONAL_UNIT, tag::UTF8_STRING, text("North"))],
             alloc::vec![(
-                oid::ORGANIZATIONAL_UNIT.to_vec(),
-                tag::UTF8_STRING,
-                text("North")
-            )],
-            alloc::vec![(
-                oid::X500_UNIQUE_IDENTIFIER.to_vec(),
+                oid::X500_UNIQUE_IDENTIFIER,
                 tag::BIT_STRING,
                 NameValue::Bits(&[4, 0xa0]),
             )],
@@ -831,7 +831,7 @@ mod tests {
             .with_country("NO")
             .with_organizational_unit("Unit");
         let name = dn.to_name().unwrap();
-        let types: Vec<Vec<u64>> = name.attributes().map(|a| a.arcs().to_vec()).collect();
+        let types: Vec<Oid<'_>> = name.attributes().map(|a| a.oid()).collect();
         assert_eq!(
             types,
             [
@@ -866,9 +866,9 @@ mod tests {
     /// somebody a blank attribute is let through as it was read.
     #[test]
     fn a_blank_name_is_not_signed() {
-        const UID: &[u64] = oid::X500_UNIQUE_IDENTIFIER;
-        let one = |arcs: &[u64], tag_byte, value: &[u8]| {
-            let atv = encode_sequence(&[oid_tlv(arcs), encode_tlv(tag_byte, value)].concat());
+        const UID: Oid<'_> = oid::X500_UNIQUE_IDENTIFIER;
+        let one = |id: Oid<'_>, tag_byte, value: &[u8]| {
+            let atv = encode_sequence(&[encode_oid(id), encode_tlv(tag_byte, value)].concat());
             encode_tlv(tag::SET, &atv)
         };
         let cn = |tag_byte, value: &[u8]| one(oid::COMMON_NAME, tag_byte, value);
@@ -938,10 +938,10 @@ mod tests {
         assert_eq!(last(&dn, oid::COMMON_NAME).as_deref(), Some("example.com"));
     }
 
-    /// Encodes one AttributeTypeAndValue SEQUENCE with `arcs` as the type and
+    /// Encodes one AttributeTypeAndValue SEQUENCE with `id` as the type and
     /// a UTF8String `value`.
-    fn atv(arcs: &[u64], value: &str) -> Vec<u8> {
-        encode_sequence(&[oid_tlv(arcs), encode_string(tag::UTF8_STRING, value)].concat())
+    fn atv(id: Oid<'_>, value: &str) -> Vec<u8> {
+        encode_sequence(&[encode_oid(id), encode_string(tag::UTF8_STRING, value)].concat())
     }
 
     #[test]
@@ -980,7 +980,7 @@ mod tests {
     fn decode_rejects_trailing_bytes_inside_atv() {
         // An AttributeTypeAndValue with trailing garbage after the value must
         // be rejected, not silently accepted.
-        let mut inner = [oid_tlv(oid::COMMON_NAME), encode_string(0x0c, "x")].concat();
+        let mut inner = [encode_oid(oid::COMMON_NAME), encode_string(0x0c, "x")].concat();
         inner.push(0x00); // trailing junk inside the ATV SEQUENCE
         let set = encode_tlv(tag::SET, &encode_sequence(&inner));
         let der = encode_sequence(&set);

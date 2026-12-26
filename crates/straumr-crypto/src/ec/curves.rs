@@ -116,9 +116,9 @@ impl CurveId {
     /// Every supported curve, in declaration order.
     pub const ALL: &'static [CurveId] = &[CurveId::P256, CurveId::P384, CurveId::P521];
 
-    /// The arcs of its `namedCurve` identifier (RFC 5480 §2.1.1), from
+    /// Its `namedCurve` identifier (RFC 5480 §2.1.1), from
     /// [`crate::algorithm_oid`].
-    pub(crate) fn named_curve_oid(self) -> &'static [u64] {
+    pub(crate) fn named_curve_oid(self) -> crate::der::Oid<'static> {
         use crate::algorithm_oid;
         match self {
             CurveId::P256 => algorithm_oid::PRIME256V1,
@@ -128,11 +128,11 @@ impl CurveId {
     }
 
     /// Maps a named-curve OID to a [`CurveId`], if supported.
-    pub(crate) fn from_named_curve_oid(arcs: &[u64]) -> Option<CurveId> {
+    pub(crate) fn from_named_curve_oid(oid: crate::der::Oid<'_>) -> Option<CurveId> {
         Self::ALL
             .iter()
             .copied()
-            .find(|id| id.named_curve_oid() == arcs)
+            .find(|id| id.named_curve_oid() == oid)
     }
 }
 
@@ -278,11 +278,17 @@ mod tests {
         }
 
         assert_eq!(
-            CurveId::from_named_curve_oid(&[1, 2, 840, 10045, 3, 1, 1]),
+            CurveId::from_named_curve_oid(crate::oid!(1, 2, 840, 10045, 3, 1, 1)),
             None
         );
-        assert_eq!(CurveId::from_named_curve_oid(&[1, 3, 132, 0, 33]), None);
-        assert_eq!(CurveId::from_named_curve_oid(&[1, 3, 132, 0, 1]), None);
+        assert_eq!(
+            CurveId::from_named_curve_oid(crate::oid!(1, 3, 132, 0, 33)),
+            None
+        );
+        assert_eq!(
+            CurveId::from_named_curve_oid(crate::oid!(1, 3, 132, 0, 1)),
+            None
+        );
     }
     #[test]
     fn p256_known_multiples() {
