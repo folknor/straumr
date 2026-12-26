@@ -58,23 +58,6 @@ such a payload.
 
 Bench: N/A
 
-## BUG-072 - A request that was given up with its HEADERS still queued stays `MaybeSent` when nothing of it went out
-
-*Met while reviewing; paths relative to `crates/straumr-http/src/`.*
-
-`Session::end` in `session.rs` records `Dispatch::NotSent` for a request that has not begun only if the whole output queue
-is empty. When a caller gives up an HTTP/2 request, or it runs out of time, while its HEADERS still wait behind other bytes,
-the span goes to `departed`, or nowhere if the upload was not read to its end. If the connection then fails before those
-bytes go out, nobody looks again: the end of the pump records `NotSent` for the active exchanges alone. The answer is safe,
-but whoever looks at the evidence after the failure is told not to retry although a retry was harmless. It takes a queue
-that does not drain, a request given up at that moment, a failure after it, and a caller that reads the evidence late; most
-callers have their error before the connection fails. From reading, not reproduced.
-
-Move: what ends a connection settles the departed spans and the given-up requests that had not begun, as it does the active
-ones. Enforce: a test beside those of `session.rs` that cancels behind a stuck write and then breaks it.
-
-Bench: N/A
-
 ## BUG-076 - A TLS stream that never becomes a transport is dropped without `close_notify`
 
 *Met while working on how pooled connections end; paths relative to `crates/`.*

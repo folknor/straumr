@@ -445,6 +445,10 @@ breaking: raise the requirements on all straumr crates together.
   `IdlePool::timeout` is never used again. An HTTP/2 connection whose server takes no
   more output stops taking requests after `idle_timeout` or `head_timeout`. Those that
   wait on it fail as unprocessed.
+- **straumr-http**: More errors say for certain that nothing of a request went out, with
+  `unprocessed()` and `Dispatch::NotSent`: also when the runtime goes away under it, and when an
+  HTTP/2 connection ends with the request still queued after its time was up, if the error is
+  made after that.
 - **straumr-http-core**: HTTP/2 announces freed window credit as soon as the peer runs
   out, so bodies that nobody reads no longer stop other uploads. Cancelling many
   requests at once no longer ends the connection, and neither does a client that reads a

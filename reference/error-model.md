@@ -229,7 +229,11 @@ login before it, of what reading its body did, or of whether that can be read ag
 
 The record behind it is written before a failure is told and before code of others runs that
 can fail, under one lock, so that no two moments mix. What is uncertain counts as
-`MaybeSent`. After a redirect `dispatch()` is the furthest that any request of the call came,
+`MaybeSent`. That includes an HTTP/2 request that is over for its caller while its head waits
+behind other bytes, since the head can still go out. The record says `NotSent` once the
+connection has ended without it, however it ended. A failed write is the exception: the
+transport may have taken what it was given. An error that was made before keeps what it says.
+After a redirect `dispatch()` is the furthest that any request of the call came,
 and at least `MaybeSent`. A dial that failed for several requests says nothing of any of them.
 
 Under `Replay::StaleConnection` the client makes a request again, once, whose pooled connection

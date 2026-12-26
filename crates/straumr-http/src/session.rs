@@ -1029,7 +1029,8 @@ mod pipe {
         /// A bodyless request has no upload even before its head is dispatched.
         upload_complete: bool,
         /// Set as soon as it is certain. That nothing was sent is recorded
-        /// wherever a request is refused or withdrawn from the queue.
+        /// wherever a request is refused or withdrawn from the queue, and when
+        /// the connection ends for all that wait in the output until then.
         dispatch: Option<Dispatch>,
         begun: Option<Begun>,
         /// A response head came, an interim one included.
@@ -1248,26 +1249,32 @@ mod pipe {
     }
 }
 
-// Byte positions relative to the shared output queue. Bytes preceding
-// this request (including HTTP/2 control frames) never count for it.
+/// How much of one request the transport took, and the record that hears of it.
+///
+/// Byte positions relative to the shared output queue. Bytes preceding
+/// this request (including HTTP/2 control frames) never count for it.
 struct WriteSpan {
     ahead: usize,
     end: Option<usize>,
     started: bool,
+    progress: Arc<Progress>,
 }
 
 impl WriteSpan {
-    fn advance(&mut self, n: usize) -> bool {
+    fn advance(&mut self, n: usize) {
         self.started |= n > self.ahead;
         self.ahead = self.ahead.saturating_sub(n);
         if let Some(end) = &mut self.end {
             *end = end.saturating_sub(n);
             if *end == 0 {
                 self.end = None;
-                return true;
+                self.progress.complete();
             }
         }
-        false
+    }
+    /// Whether the next bytes to go out can tell more of the request.
+    fn open(&self) -> bool {
+        !self.started || self.end.is_some()
     }
 }
 
@@ -1317,6 +1324,7 @@ impl<Upload: Copy> Exchange<Upload> {
             ahead: head.start,
             end: upload.is_none().then_some(head.end),
             started: false,
+            progress: Arc::clone(&job.pipe().progress),
         };
         // With no upload the body is already complete, even while the head
         // waits to be written. Otherwise only the write that reaches the
@@ -1437,9 +1445,7 @@ impl<Upload: Copy> Exchange<Upload> {
     }
 
     fn written(&mut self, n: usize, idle_end: Deadline) {
-        if self.span.advance(n) {
-            self.job.pipe().progress.complete();
-        }
+        self.span.advance(n);
         // Other streams may have bytes before that last one. Only this upload
         // moves it back, so their traffic cannot hide a stall for long.
         if self.tail > 0 {
@@ -1657,9 +1663,13 @@ struct Session<E: Engine> {
     turn: Option<E::Key>,
     /// A request has begun here before.
     served: bool,
-    /// Requests whose exchange is over while their last bytes still wait in the
-    /// output queue.
-    departed: Vec<(WriteSpan, Arc<Progress>)>,
+    /// Requests whose exchange is over while their first or last bytes still wait in
+    /// the output queue.
+    departed: Vec<WriteSpan>,
+    /// The transport has been given the output queue and has not said what it took.
+    /// That stays so after a write that failed: a layered transport can accept
+    /// plaintext and then fail flushing the record within the same call.
+    offered: bool,
     /// Since requests cannot go out. It ends in [`Self::written`].
     backlog: Option<Backlog>,
     /// Why the connection takes no more bytes. An answer can have arrived
@@ -1686,6 +1696,7 @@ impl<E: Engine> Session<E> {
             turn: None,
             served: false,
             departed: Vec::new(),
+            offered: false,
             backlog: None,
             dead: None,
             broken: false,
@@ -1789,19 +1800,31 @@ impl<E: Engine> Session<E> {
                     self.cap.drain(reason);
                 }
             }
+            // What is in the queue still goes out, also the HEADERS of a stream that
+            // was reset here: that only appends to it.
+            if self.wire.output().is_empty() {
+                self.unsent(&x.span);
+            } else if x.span.open() {
+                self.departed.push(x.span);
+            }
+            // This wakes callers, which can panic, so the span is in its place.
             self.update_capacity();
-            // A local HTTP/2 reset appends to the queue. Its HEADERS can
-            // still go out, even when no byte of this stream has gone yet.
-            if !x.span.started && self.wire.output().is_empty() {
-                x.job.pipe().progress.finish(Dispatch::NotSent);
-            }
-            // The next exchange shares the queue, so these bytes still go out.
-            let shared = self.wire.exclusive().is_none();
-            if shared && x.span.end.is_some() && !self.wire.output().is_empty() {
-                let progress = Arc::clone(&x.job.pipe().progress);
-                self.departed.push((x.span, progress));
-            }
             x.job.delivery.finish(head, x.answered, result);
+        }
+    }
+    /// No more of this request goes out.
+    fn unsent(&self, span: &WriteSpan) {
+        if !span.started && !self.offered {
+            span.progress.finish(Dispatch::NotSent);
+        }
+    }
+    /// The output queue is not written any more, or only what has begun to go out.
+    fn settle(&mut self) {
+        for span in std::mem::take(&mut self.departed) {
+            self.unsent(&span);
+        }
+        for x in self.active.values() {
+            self.unsent(&x.span);
         }
     }
     fn received(&mut self, mut bytes: &[u8], now: Instant) -> Result<()> {
@@ -2050,18 +2073,47 @@ impl<E: Engine> Session<E> {
         changed
     }
 
+    /// Offers the output queue to the transport. False if that takes no more bytes from
+    /// now on.
+    fn write(
+        &mut self,
+        cx: &mut Context<'_>,
+        io: &mut Box<dyn Duplex>,
+        time: &dyn Fn() -> Instant,
+    ) -> Poll<bool> {
+        self.offered = true;
+        match Pin::new(io).poll_write(cx, self.wire.output()) {
+            Poll::Pending => {
+                self.offered = false;
+                Poll::Pending
+            }
+            Poll::Ready(Ok(0)) => {
+                self.offered = false;
+                self.die(io::ErrorKind::WriteZero.into());
+                Poll::Ready(false)
+            }
+            Poll::Ready(Ok(n)) => {
+                self.written(n, time());
+                self.offered = false;
+                Poll::Ready(true)
+            }
+            Poll::Ready(Err(e)) => {
+                self.wire.write_failed();
+                self.die(e);
+                Poll::Ready(false)
+            }
+        }
+    }
+
     /// The transport took `n` bytes of the output queue.
     fn written(&mut self, n: usize, now: Instant) {
         let idle_end = Deadline::after(now, self.cfg.idle_timeout);
         for x in self.active.values_mut() {
             x.written(n, idle_end);
         }
-        self.departed.retain_mut(|(span, progress)| {
-            let complete = span.advance(n);
-            if complete {
-                progress.complete();
-            }
-            !complete
+        self.departed.retain_mut(|span| {
+            span.advance(n);
+            span.open()
         });
         self.wire.consume(n, now);
         if self.wire.output().len() < OUTPUT_HIGH_WATER {
@@ -2153,6 +2205,13 @@ impl<E: Engine> Session<E> {
         }
     }
 }
+/// Also if the task goes away in the middle. The exchanges under way go after this,
+/// and with them their callers are told.
+impl<E: Engine> Drop for Session<E> {
+    fn drop(&mut self) {
+        self.settle();
+    }
+}
 
 /// `slot` comes first, to be dropped last: it counts the socket, also of a
 /// connection that cannot be used.
@@ -2222,8 +2281,9 @@ fn launch<E: Engine>(
 /// Dropped as one when the task goes away: the line closes the connection to
 /// new requests before the session gives up the exchanges under way. The socket
 /// goes before the session, whose [`ForwardExchange`] lets another connection try
-/// the same password: nothing of the head may go out after that. The slot goes
-/// back once the socket is gone. What others made comes after that.
+/// the same password: nothing of the head may go out after that. Nor may anything of
+/// a request that the session then says was not sent. The slot goes back once the
+/// socket is gone. What others made comes after that.
 struct Pump<E: Engine> {
     line: Line,
     io: Box<dyn Duplex>,
@@ -2342,26 +2402,9 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
                     if s.withdrawn(clock.now()) {
                         continue;
                     }
-                    match Pin::new(&mut *io).poll_write(cx, s.wire.output()) {
-                        Poll::Ready(Ok(0)) => {
-                            s.die(io::ErrorKind::WriteZero.into());
-                            continue;
-                        }
-                        Poll::Ready(Err(e)) => {
-                            // A layered transport can accept plaintext and then
-                            // fail flushing the record within this same call.
-                            s.wire.write_failed();
-                            let offered = s.wire.output().len();
-                            for x in s.active.values() {
-                                if x.span.ahead < offered {
-                                    x.job.pipe().progress.finish(Dispatch::MaybeSent);
-                                }
-                            }
-                            s.die(e);
-                            continue;
-                        }
-                        Poll::Ready(Ok(n)) => {
-                            s.written(n, clock.now());
+                    match s.write(cx, io, &|| clock.now()) {
+                        Poll::Ready(false) => continue,
+                        Poll::Ready(true) => {
                             flush = true;
                             progress = true;
                         }
@@ -2417,10 +2460,9 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
         }
     };
     line.close(reason, ending);
+    // `farewell` still writes, but nothing of a request that had not begun.
+    s.settle();
     for x in std::mem::take(&mut s.active).into_values() {
-        if !x.span.started {
-            x.job.pipe().progress.finish(Dispatch::NotSent);
-        }
         // One reader that panics as it goes must not cost the next its answer.
         x.job.delivery.finish(None, x.answered, result.clone());
         bin.keep((x.upload, x.job.req));
@@ -4390,6 +4432,199 @@ mod tests {
         let (stream, behind) = Progress::evidence(None, &earlier);
         assert_eq!((stream, behind.dispatch), (None, Dispatch::Sent));
         assert!(behind.redirected && !behind.unprocessed);
+    }
+
+    /// Gives up the request as its caller does who drops it.
+    fn give_up(call: &mut Call) {
+        call.sending = Box::pin(std::future::pending());
+    }
+    fn endless() -> Body {
+        Body::stream(Gated(Arc::default(), b""), None)
+    }
+
+    /// Its HEADERS wait in the queue, and what is still to become of them is not known
+    /// before the transport has taken them or the connection is over.
+    #[test]
+    fn a_request_given_up_before_it_began_learns_what_became_of_it() {
+        /// The same is so of a request that waits behind it, which is still under way.
+        fn wide(cfg: &Settings, now: Instant) -> http2::H2Engine {
+            let mut cfg = Config::clone(cfg);
+            cfg.limits.h2_streams = 2;
+            h2(&Settings::new(cfg).unwrap(), now)
+        }
+        fn write(p: &Pumped) {
+            p.script.0.lock().unwrap().writes = true;
+        }
+        fn fail_a_write(p: &Pumped) {
+            write(p);
+            p.script.0.lock().unwrap().breaks = Some(Vec::new());
+        }
+        fn drop_the_task(p: &mut Pumped) {
+            p.pump = Box::pin(std::future::pending());
+        }
+        type End = fn(&mut Pumped, &mut Call);
+        let ends: [(&str, Dispatch, End); 8] = [
+            ("a failed read", Dispatch::NotSent, |p, _| {
+                p.script.0.lock().unwrap().ends = Some(TlsError::BadRecordMac);
+            }),
+            ("the peer closes", Dispatch::NotSent, |p, _| p.push(b"")),
+            // The core has cleared the output by the time that it says so.
+            ("a fault of the peer", Dispatch::NotSent, |p, _| {
+                p.push(&BAD);
+                p.run();
+                write(p);
+            }),
+            // Here `farewell` clears it.
+            ("no answer to a ping", Dispatch::NotSent, |p, _| {
+                for wait in [IDLE, PING] {
+                    p.pass(wait);
+                    p.run();
+                }
+                write(p);
+            }),
+            ("no failure at all", Dispatch::NotSent, |p, other| {
+                give_up(other);
+                p.entry.capacity().drain(Retirement::PoolDropped);
+            }),
+            ("the task is dropped", Dispatch::NotSent, |p, _| {
+                drop_the_task(p);
+            }),
+            ("a failed write", Dispatch::MaybeSent, |p, _| {
+                fail_a_write(p);
+            }),
+            // The pump still looks whether the peer has said something.
+            ("both", Dispatch::MaybeSent, |p, _| {
+                fail_a_write(p);
+                assert!(p.turn());
+                assert!(p.script.0.lock().unwrap().broke && !p.done);
+                drop_the_task(p);
+            }),
+        ];
+        for (how, dispatch, end) in ends {
+            for (body, timeout) in [
+                (Body::bytes(b"abc"), false),
+                (endless(), false),
+                (endless(), true),
+            ] {
+                let (mut p, mut call) = pumped(wide, Duration::from_secs(5), body);
+                p.script.0.lock().unwrap().writes = false;
+                p.push(&SETTINGS);
+                p.run();
+                assert_eq!(evidence(&call).reused, Some(false), "it has begun");
+                if timeout {
+                    p.pass(5);
+                    p.run();
+                    assert_eq!(call.refusal(), ErrorKind::TotalTimeout);
+                } else {
+                    give_up(&mut call);
+                }
+                let place = p.entry.reserve().unwrap();
+                let mut other = queued(place, Deadline::NEVER, Body::empty());
+                p.run();
+                assert_eq!(evidence(&other).reused, Some(true));
+                for call in [&call, &other] {
+                    assert_eq!(evidence(call).dispatch, Dispatch::MaybeSent, "{how}");
+                    assert!(!evidence(call).unprocessed, "{how}");
+                }
+
+                end(&mut p, &mut other);
+                p.run();
+                for call in [&call, &other] {
+                    assert_eq!(evidence(call).dispatch, dispatch, "{how}");
+                    let unsent = dispatch == Dispatch::NotSent;
+                    assert_eq!(evidence(call).unprocessed, unsent, "{how}");
+                }
+                let output = p.output();
+                let told = matches!(how, "a fault of the peer" | "no answer to a ping");
+                assert_eq!(output.is_empty(), !told, "{how}");
+                if told {
+                    let kinds = frames(&output).into_iter().map(|frame| frame.0);
+                    let kinds: Vec<u8> = kinds.collect();
+                    assert_eq!(kinds.last(), Some(&7), "{how}");
+                    assert!(!kinds.contains(&1), "{how}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_request_begins_with_the_first_byte_of_its_own() {
+        for (body, whole) in [(Body::bytes(b"abc"), true), (endless(), false)] {
+            let (mut w, call, ahead) = departed(body);
+            let s = &mut w.work.session;
+            s.written(ahead, w.now);
+            assert_eq!(s.departed.len(), 1);
+            s.written(1, w.now);
+            // There is nothing more to learn of a request that is not whole.
+            assert_eq!(s.departed.len(), usize::from(whole));
+            s.written(s.wire.output().len(), w.now);
+            assert!(s.departed.is_empty());
+            let sent = if whole {
+                Dispatch::Sent
+            } else {
+                Dispatch::MaybeSent
+            };
+            assert_eq!(evidence(&call).dispatch, sent);
+            drop(w);
+            assert_eq!(evidence(&call).dispatch, sent);
+        }
+        for (more, dispatch) in [(0, Dispatch::NotSent), (1, Dispatch::MaybeSent)] {
+            let (mut w, call, ahead) = departed(endless());
+            w.work.session.written(ahead + more, w.now);
+            assert_eq!(evidence(&call).dispatch, Dispatch::MaybeSent);
+            drop(w);
+            assert_eq!(evidence(&call).dispatch, dispatch);
+        }
+        // A transport that takes nothing has none of it.
+        let (mut w, call, _) = departed(endless());
+        let mut io: Box<dyn Duplex> = Box::new(futures_lite::io::Cursor::new(&mut [][..]));
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let now = w.now;
+        let wrote = w.work.session.write(&mut cx, &mut io, &|| now);
+        assert_eq!(wrote, Poll::Ready(false));
+        drop(w);
+        assert_eq!(evidence(&call).dispatch, Dispatch::NotSent);
+    }
+    /// A request that was given up with all of it in the queue, and how many bytes are
+    /// before it.
+    fn departed(body: Body) -> (Wired<http2::H2Engine>, Call, usize) {
+        let (mut w, first) = wired(h2);
+        let mut call = w.queue(first, Deadline::NEVER, body);
+        let (s, now) = (&mut w.work.session, w.now);
+        let ahead = s.wire.output().len();
+        assert!(s.take(now));
+        s.uploads(&mut Context::from_waker(std::task::Waker::noop()), &|| now);
+        give_up(&mut call);
+        s.tick(now).unwrap();
+        assert!(s.active.is_empty() && s.departed.len() == 1);
+        (w, call, ahead)
+    }
+
+    /// Giving it up empties the queue of an HTTP/1 connection. That says nothing of
+    /// what the write took that failed.
+    #[test]
+    fn a_failed_write_is_remembered_when_the_request_is_given_up() {
+        for failed in [false, true] {
+            let (mut p, mut call) = pumped(h1, Duration::MAX, Body::bytes(b"abc"));
+            {
+                let mut script = p.script.0.lock().unwrap();
+                script.writes = failed;
+                script.breaks = failed.then(Vec::new);
+            }
+            assert_eq!(p.turn(), failed);
+            assert_eq!(p.script.0.lock().unwrap().broke, failed);
+            assert_eq!(call.place.stage(), Stage::Admitted);
+            give_up(&mut call);
+            p.run();
+            assert!(p.done);
+            let dispatch = if failed {
+                Dispatch::MaybeSent
+            } else {
+                Dispatch::NotSent
+            };
+            assert_eq!(evidence(&call).dispatch, dispatch);
+            assert_eq!(evidence(&call).unprocessed, !failed);
+        }
     }
 
     /// Whoever gave up on the answer still learns that the peer refused, or
