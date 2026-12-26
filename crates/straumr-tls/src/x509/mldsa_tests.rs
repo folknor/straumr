@@ -204,8 +204,15 @@ fn mixed_issuance_and_revocation() {
             let root =
                 Certificate::self_signed_general(issuer, &ca, &validity(), 1, true, &[]).unwrap();
             let csr = CertificationRequest::create(subject, &ee, &["host.test"]).unwrap();
-            let leaf =
-                Certificate::issue_from_csr(issuer, &ca, &csr, &validity(), 2, false).unwrap();
+            let leaf = Certificate::issue_from_csr(
+                issuer,
+                &ca,
+                &csr.verify_self_signed().unwrap(),
+                &validity(),
+                2,
+                false,
+            )
+            .unwrap();
             let mut roots = RootCertStore::new();
             roots.add_der(root.to_der().to_vec()).unwrap();
             let chain = [leaf.to_der().to_vec()];
@@ -213,9 +220,8 @@ fn mixed_issuance_and_revocation() {
             assert!(verifier.verify_server_path(&chain, &now).is_err());
             let verifier = verifier.with_signature_policy(policy.clone());
             verifier.verify_server_path(&chain, &now).unwrap();
-            let mut builder =
-                CrlBuilder::new(&ca, now.clone(), Time::utc(2099, 1, 1, 0, 0, 0)).unwrap();
-            builder.revoke(&[2], now.clone(), None);
+            let mut builder = CrlBuilder::new(&ca, now, Time::utc(2099, 1, 1, 0, 0, 0)).unwrap();
+            builder.revoke(crate::x509::SerialNumber::from_magnitude(&[2]), now, None);
             let crl = builder.sign(issuer).unwrap();
             crl.verify_signature_with(&issuer.public_key()).unwrap();
             let mut lists = CrlStore::new();
@@ -229,7 +235,7 @@ fn mixed_issuance_and_revocation() {
                 &CertificateReason::Revoked
             );
             let options = OcspCheckOptions::new(&policy, &now);
-            let response = || OcspResponseBuilder::good(&leaf, &root, now.clone(), None).unwrap();
+            let response = || OcspResponseBuilder::good(&leaf, &root, now, None).unwrap();
             let good = response().sign(issuer).unwrap();
             assert_eq!(
                 good.check_for_cert_with_options(&leaf, &root, &options),
@@ -351,7 +357,7 @@ fn an_unreadable_key_usage_is_a_fault_of_mldsa_issuers_only() {
             Certificate::issue_with_extensions(&issuer, &ca, &ee, &public, &validity(), 2, &[])
                 .unwrap();
 
-        let response = OcspResponseBuilder::good(&leaf, &root, now.clone(), None).unwrap();
+        let response = OcspResponseBuilder::good(&leaf, &root, now, None).unwrap();
         let response = response.sign(&issuer).unwrap();
         let status = response.check_for_cert_with_options(
             &leaf,
@@ -421,7 +427,7 @@ fn external_issuance_binds_the_algorithm_and_the_exact_signed_bytes() {
             reason
         );
 
-        let list = CrlBuilder::new(&ca, now.clone(), Time::utc(2099, 1, 1, 0, 0, 0))
+        let list = CrlBuilder::new(&ca, now, Time::utc(2099, 1, 1, 0, 0, 0))
             .unwrap()
             .prepare(alg)
             .unwrap();
@@ -429,7 +435,7 @@ fn external_issuance_binds_the_algorithm_and_the_exact_signed_bytes() {
         let crl = list.finish(&sig).unwrap();
         assert_eq!(crl.verify_signature_with(&public).is_ok(), reason.is_none());
 
-        let response = OcspResponseBuilder::good(&leaf, &root, now.clone(), None)
+        let response = OcspResponseBuilder::good(&leaf, &root, now, None)
             .unwrap()
             .prepare(alg)
             .unwrap();

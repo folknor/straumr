@@ -180,7 +180,7 @@ pub(crate) struct SubjectAltNames<'a> {
     pub count: usize,
     pub forms: GeneralNameForms,
     pub dns: Vec<&'a str>,
-    pub ips: Vec<SanIp>,
+    pub ips: Vec<IpAddr>,
     pub emails: Vec<&'a str>,
     pub uris: Vec<&'a str>,
     pub directory: Vec<&'a [u8]>,
@@ -244,9 +244,7 @@ impl<'a> CertFields<'a> {
     }
 
     pub(crate) fn into_certificate(self) -> Certificate {
-        Certificate {
-            der: self.der.to_vec(),
-        }
+        Certificate::owned(self.der.to_vec())
     }
 }
 

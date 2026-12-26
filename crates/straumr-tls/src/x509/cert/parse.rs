@@ -2,6 +2,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::net::IpAddr;
 
 use super::{CaStatus, Certificate};
 use crate::ident::{has_empty_dns_label, looks_like_ip_literal};
@@ -22,11 +23,14 @@ use straumr_crypto::der::{
 use straumr_crypto::keys::SubjectPublicKeyInfo;
 
 mod checked;
+mod inspection;
 use checked::Frame;
 pub(super) use checked::check_tbs_for_signing;
 pub(crate) use checked::{
     CaConstraints, CertFields, ParsedCert, Policies, PolicyLimits, SubjectAltNames,
 };
+use inspection::IndexedExtensions;
+pub(super) use inspection::Inspection;
 
 const PEM_LABEL: &str = "CERTIFICATE";
 
@@ -82,11 +86,12 @@ impl<'a> Tbs<'a> {
 
     /// A serial number is not negative and has a magnitude of at most 20 octets.
     fn serial(&self) -> Result<SerialNumber, Error> {
-        let serial = SerialNumber::from_integer(self.serial)?;
-        if serial.magnitude().len() > 20 {
+        let body = straumr_crypto::der::unsigned_integer(self.serial)?;
+        let magnitude = SerialNumber::without_sign_pad(body);
+        if magnitude.len() > 20 {
             return Err(Error::Malformed);
         }
-        Ok(serial)
+        Ok(SerialNumber::from_magnitude(magnitude))
     }
 
     fn validity(&self) -> Result<Validity, Error> {
@@ -94,27 +99,23 @@ impl<'a> Tbs<'a> {
         Validity::decode(&mut Reader::new(self.validity))
     }
 
-    /// Refuses a certificate with a malformed name or validity. Whoever goes by a field
-    /// after them asks for this, so that one that is damaged gives nobody a key or a name.
-    fn check_names_and_validity(&self) -> Result<(), Error> {
-        self.validity()?;
-        Name::skip(&mut Reader::new(self.subject))
-    }
-
     /// The bytes before the extensions, and the extensions.
-    fn split_at_extensions(&self) -> Result<(&'a [u8], Extensions<'a>), Error> {
-        let mut rest = self.rest.clone();
+    fn split_at_extensions(
+        version: u8,
+        fields: &'a [u8],
+        mut rest: Reader<'a>,
+    ) -> Result<(&'a [u8], Extensions<'a>), Error> {
         // issuerUniqueID [1] and subjectUniqueID [2] are IMPLICIT BIT STRINGs, each at
         // most once and in that order, and RFC 5280 §4.1.2.8 has none in v1.
         for tag in [tag::context_primitive(1), tag::context_primitive(2)] {
             if rest.peek_tag() == Some(tag) {
                 let raw = rest.read_tlv(tag)?;
-                if self.version == 1 || !is_canonical_bit_string(raw) {
+                if version == 1 || !is_canonical_bit_string(raw) {
                     return Err(Error::Malformed);
                 }
             }
         }
-        let before = &self.fields[..self.fields.len() - rest.remaining().len()];
+        let before = &fields[..fields.len() - rest.remaining().len()];
         let extensions = Extensions::read_last_field(rest, 3)?;
         // RFC 5280 §4.1.2.1: extensions MUST only appear in v3 certificates.
         // Reject any v1 / v2 certificate that carries an `[3] extensions`
@@ -122,14 +123,14 @@ impl<'a> Tbs<'a> {
         // lulled into reading critical extensions (basicConstraints,
         // keyUsage, ...) from a cert it then treated as pre-v3 and so
         // exempted from extension-driven policy.
-        if self.version < 3 && !extensions.is_empty() {
+        if version < 3 && !extensions.is_empty() {
             return Err(Error::Malformed);
         }
         Ok((before, extensions))
     }
 
     fn extensions(&self) -> Result<Extensions<'a>, Error> {
-        Ok(self.split_at_extensions()?.1)
+        Ok(Self::split_at_extensions(self.version, self.fields, self.rest.clone())?.1)
     }
 }
 
@@ -143,7 +144,7 @@ impl Certificate {
     /// still.
     pub fn from_der(der: Vec<u8>) -> Result<Certificate, Error> {
         Reader::only_sequence(&der)?;
-        Ok(Certificate { der })
+        Ok(Certificate::owned(der))
     }
 
     /// Reads the whole certificate before returning: what
@@ -156,7 +157,7 @@ impl Certificate {
     /// This does not establish trust, check dates against a clock or verify a signature.
     pub fn parse_der(der: &[u8]) -> Result<Self, Error> {
         Self::decode_checked(der)?;
-        Ok(Self { der: der.to_vec() })
+        Ok(Self::owned(der.to_vec()))
     }
 
     /// SHA-256 fingerprint over the original DER.
@@ -186,41 +187,31 @@ impl Certificate {
         pem_encode(PEM_LABEL, &self.der)
     }
 
-    /// Its data, algorithm and signature. [`from_der`](Self::from_der) checks less than
-    /// this, and one without a signature can be inspected too.
-    fn envelope(&self) -> Result<Envelope<'_>, Error> {
-        Envelope::from_der(&self.der)
-    }
-
-    fn tbs(&self) -> Result<Tbs<'_>, Error> {
-        Tbs::read(self.envelope()?.tbs)
-    }
-
     /// The non-negative serial number, of at most 20 octets.
     pub fn serial_number(&self) -> Result<SerialNumber, Error> {
-        self.tbs()?.serial()
+        self.tbs()?.serial.clone()
     }
 
     /// Its envelope, once the two signature algorithms are found to be the same (RFC 5280
     /// §4.1.1.2). The parameters count too, so this catches a difference in either.
     /// Whoever let them differ would leave it to an attacker which of them is weak.
-    fn consistent(&self) -> Result<Envelope<'_>, Error> {
-        let envelope = self.envelope()?;
-        if Tbs::read(envelope.tbs)?.algorithm != envelope.algorithm {
+    fn consistent(&self) -> Result<&Inspection, Error> {
+        let inspection = self.inspection()?;
+        if !self.tbs()?.consistent {
             return Err(Error::Malformed);
         }
-        Ok(envelope)
+        Ok(inspection)
     }
 
     /// Whether its signature rests on SHA-1 or something older. It fails for one whose
     /// algorithm cannot be told, and asks for nothing else of the certificate.
     pub(crate) fn signed_with_broken_hash(&self) -> Result<bool, Error> {
-        crate::x509::sigalg::uses_broken_hash(&self.consistent()?.algorithm)
+        self.consistent()?.broken_hash
     }
 
     /// The certificate issuer.
     pub fn issuer(&self) -> Result<Name, Error> {
-        Name::from_der(self.issuer_der()?)
+        self.tbs()?.issuer_name(&self.der)
     }
 
     /// The raw DER bytes of the certificate's `issuer` field - the full
@@ -228,28 +219,25 @@ impl Certificate {
     /// (RFC 5280 §7.1 requires byte equality for issuer/subject linking).
     // Consumed by the path validator (`tls::pki`).
     pub(crate) fn issuer_der(&self) -> Result<&[u8], Error> {
-        Ok(self.tbs()?.issuer)
+        Ok(&self.der[self.tbs()?.issuer.clone()])
     }
 
     /// Uses the same exact Name comparison as chain building. A rollover
     /// can be self-issued without being signed by its new subject key.
     // Envelope-only certificates have no parsed frame to query.
     pub(crate) fn is_self_issued(&self) -> Result<bool, Error> {
-        let tbs = self.tbs()?;
-        Ok(tbs.subject == tbs.issuer)
+        Ok(self.subject_der()? == self.issuer_der()?)
     }
 
     /// The certificate subject.
     pub fn subject(&self) -> Result<Name, Error> {
-        let tbs = self.tbs()?;
-        tbs.validity()?;
-        Name::from_der(tbs.subject)
+        self.tbs()?.subject_name(&self.der)
     }
 
     /// The raw DER bytes of the certificate's `subject` field - the full
     /// `Name` TLV. Used for byte-exact chain-building matches.
     pub(crate) fn subject_der(&self) -> Result<&[u8], Error> {
-        Ok(self.tbs()?.subject)
+        Ok(&self.der[self.tbs()?.subject.clone()])
     }
 
     /// The subject's public key as an algorithm-agnostic [`AnyPublicKey`]
@@ -302,7 +290,7 @@ impl Certificate {
     /// restrictions too) - the key does belong to that certificate; the
     /// PSS restriction governs how it may be *used*, which is
     /// [`subject_public_key`](Self::subject_public_key)'s job to report.
-    /// Errors only when the certificate's SPKI cannot be parsed.
+    /// Requires readable names and validity before decoding the SPKI.
     ///
     /// This is the check behind "does this private key belong to this
     /// certificate": derive the public key from the private key and pass it
@@ -345,8 +333,8 @@ impl Certificate {
     /// `--pinnedpubkey sha256//...`, which pins `SHA-256(SPKI)`).
     pub fn spki_der(&self) -> Result<&[u8], Error> {
         let tbs = self.tbs()?;
-        tbs.check_names_and_validity()?;
-        Ok(tbs.spki)
+        tbs.check_names_and_validity(&self.der)?;
+        Ok(&self.der[tbs.spki.clone()])
     }
 
     /// The raw value of the `subjectPublicKey` BIT STRING (the key bits,
@@ -389,7 +377,10 @@ impl Certificate {
         &self,
         issuer: &straumr_crypto::keys::AnyPublicKey,
     ) -> Result<(), Error> {
-        self.consistent()?.signed()?.evidence().verify(issuer)
+        self.consistent()?
+            .envelope
+            .signed_within(&self.der)?
+            .verify(issuer)
     }
 
     /// [`verify_signature_with`](Self::verify_signature_with) behind a
@@ -413,7 +404,7 @@ impl Certificate {
         issuer: &straumr_crypto::keys::AnyPublicKey,
         policy: &crate::signature_registry::SignaturePolicy,
     ) -> Result<(), Error> {
-        let signature = self.consistent()?.signed()?.evidence();
+        let signature = self.consistent()?.envelope.signed_within(&self.der)?;
         Ok(signature.verify_with_policy(issuer, policy)?)
     }
 
@@ -422,7 +413,7 @@ impl Certificate {
     /// takes [`signature_algorithm`](Self::signature_algorithm), which
     /// carries the parameters an `id-RSASSA-PSS` signature needs.
     pub fn signature_algorithm_oid(&self) -> Result<Oid<'_>, Error> {
-        Ok(self.envelope()?.algorithm.oid())
+        Ok(self.inspection()?.envelope.algorithm_oid())
     }
 
     /// The certificate's outer `signatureAlgorithm` - OID plus the
@@ -432,12 +423,12 @@ impl Certificate {
     ///
     /// [`SignatureAlgorithmIdentifier::from_der`]: crate::x509::SignatureAlgorithmIdentifier::from_der
     pub fn signature_algorithm(&self) -> Result<SignatureAlgorithmIdentifier<'_>, Error> {
-        SignatureAlgorithmIdentifier::read(&self.envelope()?.algorithm)
+        self.inspection()?.envelope.algorithm()
     }
 
     /// The certificate's validity period (`notBefore` / `notAfter`).
     pub fn validity(&self) -> Result<Validity, Error> {
-        self.tbs()?.validity()
+        self.tbs()?.validity(&self.der)
     }
 
     /// The dNSName entries of the `subjectAltName` extension, or an empty list
@@ -480,7 +471,7 @@ impl Certificate {
     }
 
     /// The iPAddress entries of the `subjectAltName` extension, returned as
-    /// the canonical 4-byte (IPv4) or 16-byte (IPv6) octet strings per
+    /// IPv4 or IPv6 addresses per
     /// RFC 5280 §4.2.1.6.
     ///
     /// IPv4-mapped-IPv6 addresses (`::ffff:0.0.0.0/96` - 16-byte entries
@@ -491,7 +482,7 @@ impl Certificate {
     /// refuses to surface them at all; senders that genuinely mean to
     /// bind the IPv4 address should put it in a 4-byte iPAddress entry
     /// instead.
-    pub fn subject_alt_ips(&self) -> Result<Vec<SanIp>, Error> {
+    pub fn subject_alt_ips(&self) -> Result<Vec<IpAddr>, Error> {
         self.alt_names(|form, value| {
             let ip = (form == Form::Ip).then(|| ip_san_name(value));
             ip.transpose()
@@ -622,7 +613,7 @@ impl Certificate {
     /// bytes the certificate signature commits to.
     #[cfg(test)]
     pub(crate) fn tbs_der(&self) -> Result<&[u8], Error> {
-        Ok(self.envelope()?.tbs)
+        Ok(self.inspection()?.envelope.tbs(&self.der))
     }
 
     /// The number that people use: 1, 2 or 3.
@@ -633,10 +624,8 @@ impl Certificate {
 
     /// The parts of the `TBSCertificate` that a precertificate has in common with it: the
     /// contents before the extensions, and the extensions. For [`crate::x509::sct`].
-    pub(crate) fn split_at_extensions(&self) -> Result<(&[u8], Extensions<'_>), Error> {
-        let tbs = self.tbs()?;
-        tbs.check_names_and_validity()?;
-        tbs.split_at_extensions()
+    pub(crate) fn split_at_extensions(&self) -> Result<(&[u8], IndexedExtensions<'_>), Error> {
+        self.tbs()?.extensions(&self.der)
     }
 
     /// Returns the certificate's declared key usages, if the extension is present.
@@ -673,7 +662,7 @@ impl Certificate {
 
     /// The certificate's extensions, whose own structure is in order. None of the names has
     /// a fault then either, and nor does the validity.
-    fn checked_extensions(&self) -> Result<Extensions<'_>, Error> {
+    fn checked_extensions(&self) -> Result<IndexedExtensions<'_>, Error> {
         Ok(self.split_at_extensions()?.1)
     }
 
@@ -692,7 +681,7 @@ impl Certificate {
     /// passed [`check_tbs_for_signing`] before.
     pub(super) fn assembled(der: Vec<u8>) -> Result<Self, Error> {
         Frame::read(&der)?;
-        Ok(Self { der })
+        Ok(Self::owned(der))
     }
 
     /// Checks all of the certificate that can be judged whatever algorithms it
@@ -719,6 +708,12 @@ impl Certificate {
     /// extensions that path validation goes by. So only that one refuses an authority whose
     /// empty subject has a critical `subjectAltName` in its place. Neither verifies the signature.
     pub fn check_well_formed(&self) -> Result<(), Error> {
+        // Structural checks have their own refusal order and also walk DNS
+        // names. An inspection result never stands in for those checks.
+        *self.well_formed.get_or_init(|| self.check_structure())
+    }
+
+    fn check_structure(&self) -> Result<(), Error> {
         let (frame, _) = Frame::read(&self.der)?;
         if let Some(names) = frame.extensions.get(oid::SUBJECT_ALT_NAME) {
             walk_general_names(names.value, |form, name| {
@@ -935,10 +930,7 @@ pub(in crate::x509) fn parse_general_names(der: &[u8]) -> Result<Vec<GeneralName
     walk_general_names(der, |form, value| {
         out.push(match form {
             Form::Dns => GeneralName::Dns(dns_san_name(value)?.into()),
-            Form::Ip => match ip_san_name(value)? {
-                SanIp::V4(ip) => GeneralName::IpV4(ip),
-                SanIp::V6(ip) => GeneralName::IpV6(ip),
-            },
+            Form::Ip => GeneralName::Ip(ip_san_name(value)?),
             Form::Email => GeneralName::Email(ia5_san_name(value)?.into()),
             Form::Uri => GeneralName::Uri(ia5_san_name(value)?.into()),
             Form::Directory => {
@@ -1067,41 +1059,14 @@ fn directory_san_name(value: &[u8]) -> Result<&[u8], Error> {
     Ok(name)
 }
 
-/// An iPAddress SAN entry surfaced from a parsed cert.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SanIp {
-    /// 4-byte IPv4 address as stored in the SAN.
-    V4([u8; 4]),
-    /// 16-byte IPv6 address (an IPv4-mapped form is rejected at parse
-    /// time and never appears here).
-    V6([u8; 16]),
-}
-
-/// Reads an iPAddress (`[7] OCTET STRING`, tag 0x87) entry of a SAN. One of 4 bytes is
-/// `V4` and one of 16 is `V6`, with IPv4-mapped-IPv6 (`::ffff:0.0.0.0/96`) rejected as
-/// Malformed.
-fn ip_san_name(value: &[u8]) -> Result<SanIp, Error> {
-    match value.len() {
-        4 => {
-            let mut v = [0u8; 4];
-            v.copy_from_slice(value);
-            Ok(SanIp::V4(v))
-        }
-        16 => {
-            // RFC 4291 §2.5.5.2 IPv4-mapped-IPv6 form
-            // `::ffff:0.0.0.0/96`: first 10 bytes zero, bytes
-            // 10..12 = 0xff 0xff. The host stack treats it as
-            // the IPv4 in bytes 12..16, but a 16-byte
-            // comparator does not - so we refuse to surface it.
-            if value[..10].iter().all(|&b| b == 0) && value[10] == 0xff && value[11] == 0xff {
-                return Err(Error::Malformed);
-            }
-            let mut v = [0u8; 16];
-            v.copy_from_slice(value);
-            Ok(SanIp::V6(v))
-        }
-        _ => Err(Error::Malformed),
+/// A mapped IPv6 SAN can match an IPv4 endpoint while escaping an
+/// IPv4 constraint. Refuse it in every SAN reader, including issuance.
+fn ip_san_name(value: &[u8]) -> Result<IpAddr, Error> {
+    let ip = crate::x509::name_constraints::ip_address(value)?;
+    if matches!(ip,IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some()) {
+        return Err(Error::Malformed);
     }
+    Ok(ip)
 }
 
 #[cfg(test)]
@@ -1538,7 +1503,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
         }
         // One moment of validity is one.
         assert_eq!(
-            check(&|f| f.validity.not_before = f.validity.not_after.clone()),
+            check(&|f| f.validity.not_before = f.validity.not_after),
             Ok(())
         );
 
@@ -2142,27 +2107,21 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
 
         let names = name_constraints(
             &[
-                GeneralName::IpV4([1, 2, 3, 4]),
+                GeneralName::Ip([1, 2, 3, 4].into()),
                 GeneralName::Dns(String::new()),
             ],
-            &[GeneralName::IpV6([1; 16])],
+            &[GeneralName::Ip([1; 16].into())],
         )
         .unwrap();
         let read = parse_name_constraints(&names.value).unwrap();
         assert_eq!(read.permitted.dns, [DnsSubtree::Any]);
         assert_eq!(
             read.permitted.ip,
-            [IpSubtree::V4 {
-                address: [1, 2, 3, 4],
-                mask: [255; 4]
-            }]
+            [IpSubtree::new([1, 2, 3, 4].into(), 32).unwrap()]
         );
         assert_eq!(
             read.excluded.ip,
-            [IpSubtree::V6 {
-                address: [1; 16],
-                mask: [255; 16]
-            }]
+            [IpSubtree::new([1; 16].into(), 128).unwrap()]
         );
     }
 
@@ -2546,7 +2505,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
     #[test]
     fn san_ip_parser_accepts_v4_and_v6() {
         let v4_der = san_with_ip(&[10, 0, 0, 1]);
-        let v4 = GeneralName::IpV4([10, 0, 0, 1]);
+        let v4 = GeneralName::Ip([10, 0, 0, 1].into());
         assert_eq!(parse_general_names(&v4_der), Ok(vec![v4]));
 
         let mut v6 = [0u8; 16];
@@ -2556,7 +2515,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         let v6_der = san_with_ip(&v6);
         assert_eq!(
             parse_general_names(&v6_der),
-            Ok(vec![GeneralName::IpV6(v6)])
+            Ok(vec![GeneralName::Ip(v6.into())])
         );
     }
 
@@ -2735,7 +2694,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         let tbs = encode_sequence(&body);
         let sig = key.sign_pkcs1v15::<Sha256>(&tbs).unwrap();
         let der = encode_sequence(&[tbs, algid, encode_bit_string(&sig)].concat());
-        Certificate { der }
+        Certificate::owned(der)
     }
 
     // X509-1: RFC 5280 §4.1.2.1 forbids the `[3] extensions` field on v1
@@ -2804,7 +2763,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         let tbs = encode_sequence(&body);
         let sig = key.sign_pkcs1v15::<Sha256>(&tbs).unwrap();
         let der = encode_sequence(&[tbs, algid, encode_bit_string(&sig)].concat());
-        Certificate { der }
+        Certificate::owned(der)
     }
 
     /// Regression: the accessors treated any tag other than `[3]` after
@@ -2917,7 +2876,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         let tbs = encode_sequence(&body);
         let sig = key.sign_pkcs1v15::<Sha256>(&tbs).unwrap();
         let der = encode_sequence(&[tbs, algid, encode_bit_string(&sig)].concat());
-        let cert = Certificate { der };
+        let cert = Certificate::owned(der);
         assert!(matches!(cert.serial_number(), Err(Error::Malformed)));
     }
 
@@ -2951,7 +2910,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         let tbs = encode_sequence(&body);
         let sig = key.sign_pkcs1v15::<Sha256>(&tbs).unwrap();
         let der = encode_sequence(&[tbs, algid, encode_bit_string(&sig)].concat());
-        let cert = Certificate { der };
+        let cert = Certificate::owned(der);
         let serial = cert.serial_number().unwrap();
         assert_eq!(serial.magnitude(), serial_body);
     }
@@ -2988,8 +2947,54 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         let tbs = encode_sequence(&body);
         let sig = key.sign_pkcs1v15::<Sha256>(&tbs).unwrap();
         let der = encode_sequence(&[tbs, algid, encode_bit_string(&sig)].concat());
-        let cert = Certificate { der };
+        let cert = Certificate::owned(der);
         assert!(cert.serial_number().is_err());
+    }
+
+    #[test]
+    fn inspection_order_does_not_hide_readable_fields() {
+        use straumr_crypto::der::{encode_bit_string, encode_sequence};
+        let algorithm = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
+        let der =
+            encode_sequence(&[encode_sequence(&[]), algorithm, encode_bit_string(&[1])].concat());
+        let broken = Certificate::from_der(der.clone()).unwrap();
+        assert!(broken.subject().is_err());
+        assert!(broken.check_well_formed().is_err());
+        let fresh = Certificate::from_der(der).unwrap();
+        assert_eq!(broken, fresh);
+        assert_eq!(
+            broken.signature_algorithm_oid(),
+            Ok(algorithm_oid::SHA256_WITH_RSA)
+        );
+        assert_eq!(
+            fresh.signature_algorithm_oid(),
+            broken.signature_algorithm_oid()
+        );
+        assert_eq!(fresh.subject(), broken.subject());
+
+        let ext = extension::basic_constraints(false, None).unwrap();
+        for entries in [vec![ext.clone()], vec![ext.clone(), ext]] {
+            let cert = forge_cert_with_version_and_exts(2, &entries);
+            let other = Certificate::from_der(cert.to_der().to_vec()).unwrap();
+            assert!(cert.inspection.get().is_none());
+            let result = cert.extensions();
+            assert_eq!(result.is_ok(), entries.len() == 1);
+            let cloned = cert.clone();
+            assert!(core::ptr::eq(
+                cert.inspection().unwrap(),
+                cloned.inspection().unwrap()
+            ));
+            assert_eq!(other.subject().unwrap(), cloned.subject().unwrap());
+            assert_eq!(
+                other.serial_number().unwrap(),
+                cert.serial_number().unwrap()
+            );
+            assert_eq!(other.spki_der().unwrap(), cert.spki_der().unwrap());
+            assert_eq!(other.check_well_formed(), cert.check_well_formed());
+            assert_eq!(other.extensions(), result);
+            assert_eq!(cloned.extensions(), result);
+            assert_eq!(other, cert);
+        }
     }
 
     // X509-3: RFC 5280 §4.2 - at most one occurrence of any extension OID.
@@ -3226,10 +3231,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         );
         assert_eq!(
             out.ip,
-            alloc::vec![IpSubtree::V4 {
-                address: [10, 0, 0, 0],
-                mask: [255, 0, 0, 0]
-            }]
+            alloc::vec![IpSubtree::new([10, 0, 0, 0].into(), 8).unwrap()]
         );
         assert_eq!(
             out.unsupported_forms,
@@ -3385,7 +3387,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
                 GeneralName::Email("a@example.com".into()),
                 GeneralName::Uri("https://example.com/".into()),
                 GeneralName::DirectoryName(dn.to_name().unwrap()),
-                GeneralName::IpV4([10, 0, 0, 1]),
+                GeneralName::Ip([10, 0, 0, 1].into()),
             ])
             .unwrap()],
         );

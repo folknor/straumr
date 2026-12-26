@@ -1750,7 +1750,7 @@ mod tests {
         let verify_with = |time, clock| verify_body(time, clock, &misfit);
         let verify = |time| verify_with(time, true);
         let pinned = Some(crate::x509::Time::utc(2025, 6, 1, 0, 0, 0));
-        let with_time = verify(pinned.clone());
+        let with_time = verify(pinned);
         assert!(matches!(with_time, Err(Error::PeerMisbehaved)));
 
         let no_time = verify(None);
@@ -1764,7 +1764,7 @@ mod tests {
             Some(Error::NoVerificationTime)
         );
         assert!(matches!(
-            verify_with(pinned.clone(), false),
+            verify_with(pinned, false),
             Err(Error::PeerMisbehaved)
         ));
 
@@ -1778,7 +1778,7 @@ mod tests {
             (&[0, 0, 1], Error::Decode, 50),
         ] {
             let body = [&[8, 4], vector].concat();
-            let error = verify_body(pinned.clone(), true, &body).unwrap_err();
+            let error = verify_body(pinned, true, &body).unwrap_err();
             assert_eq!(error, expected, "{vector:?}");
             assert_eq!(error.alert().as_u8(), alert);
         }

@@ -3,9 +3,7 @@ use super::error::{CertificateReason, NameForm, PathLimit};
 use crate::ident::{ReferenceName, is_plain_host, looks_like_ip_literal, strip_trailing_dot};
 #[cfg(test)]
 use crate::tls::Error;
-use crate::x509::{
-    DnsSubtree, EmailSubtree, HostSubtree, IpSubtree, NameValue, SanIp, cert::CertFields,
-};
+use crate::x509::{DnsSubtree, EmailSubtree, HostSubtree, NameValue, cert::CertFields};
 use alloc::{string::String, vec::Vec};
 use straumr_crypto::der::Oid;
 
@@ -207,7 +205,7 @@ fn enforce_constraints_on_cert(
         }
         if ips
             .iter()
-            .any(|ip| ex.ip.iter().any(|base| ip_in_subtree(ip, base)))
+            .any(|ip| ex.ip.iter().any(|base| base.contains(*ip)))
         {
             return Err(CertificateReason::NameConstraint(NameForm::Ip));
         }
@@ -246,7 +244,7 @@ fn enforce_constraints_on_cert(
         if !pm.ip.is_empty()
             && !ips
                 .iter()
-                .all(|ip| pm.ip.iter().any(|base| ip_in_subtree(ip, base)))
+                .all(|ip| pm.ip.iter().any(|base| base.contains(*ip)))
         {
             return Err(CertificateReason::NameConstraint(NameForm::Ip));
         }
@@ -306,17 +304,6 @@ fn ends_with_ascii(name: &str, suffix: &str) -> bool {
 fn domain_or_below(name: &str, domain: &str) -> bool {
     ends_with_ascii(name, domain)
         && (name.len() == domain.len() || name.as_bytes()[name.len() - domain.len() - 1] == b'.')
-}
-
-fn ip_in_subtree(host: &SanIp, base: &IpSubtree) -> bool {
-    fn in_network<const N: usize>(host: &[u8; N], address: &[u8; N], mask: &[u8; N]) -> bool {
-        (0..N).all(|i| host[i] & mask[i] == address[i] & mask[i])
-    }
-    match (host, base) {
-        (SanIp::V4(host), IpSubtree::V4 { address, mask }) => in_network(host, address, mask),
-        (SanIp::V6(host), IpSubtree::V6 { address, mask }) => in_network(host, address, mask),
-        _ => false,
-    }
 }
 
 /// True if `host` (the domain part of a mailbox, or the host component of a
@@ -782,7 +769,7 @@ mod tests {
             &[GeneralName::Dns(".bad.example".into())],
         )
         .unwrap();
-        let leaf_sans = [GeneralName::IpV4([10, 0, 0, 1])];
+        let leaf_sans = [GeneralName::Ip([10, 0, 0, 1].into())];
         let (root, int, leaf) = build_chain_with_nc(nc, "host.bad.example", &leaf_sans);
 
         let mut store = RootCertStore::new();
@@ -950,21 +937,18 @@ mod tests {
     #[test]
     fn ip_in_subtree_cidr() {
         // 10.0.0.0/8 matches 10.x.y.z, not 11.x.y.z.
-        let network = IpSubtree::V4 {
-            address: [10, 0, 0, 0],
-            mask: [255, 0, 0, 0],
-        };
-        assert!(super::ip_in_subtree(&SanIp::V4([10, 1, 2, 3]), &network));
-        assert!(super::ip_in_subtree(&SanIp::V4([10, 0, 0, 0]), &network));
-        assert!(!super::ip_in_subtree(&SanIp::V4([11, 0, 0, 1]), &network));
-        // v4 host against a v6 constraint never matches.
-        assert!(!super::ip_in_subtree(
-            &SanIp::V4([10, 0, 0, 1]),
-            &IpSubtree::V6 {
-                address: [0; 16],
-                mask: [0; 16]
-            }
-        ));
+        use crate::x509::IpSubtree;
+        let network = IpSubtree::new([10, 0, 0, 9].into(), 8).unwrap();
+        assert!(network.contains([10, 1, 2, 3].into()));
+        assert!(network.contains([10, 0, 0, 0].into()));
+        assert!(!network.contains([11, 0, 0, 1].into()));
+        let all_v6 = IpSubtree::new([0; 16].into(), 0).unwrap();
+        assert!(!all_v6.contains([10, 0, 0, 1].into()));
+        assert!(all_v6.contains([255; 16].into()));
+        let exact = IpSubtree::new([1; 16].into(), 128).unwrap();
+        assert!(exact.contains([1; 16].into()));
+        assert!(!exact.contains([0; 16].into()));
+        assert!(IpSubtree::new([0; 4].into(), 33).is_err());
     }
 
     /// Builds a 2-CA chain (root → intermediate → leaf) with the intermediate
@@ -3046,7 +3030,7 @@ mod tests {
     /// iPAddress `0.0.0.0/0` + `::/0` excluded.
     #[test]
     fn nc_cab_forum_technically_constrained_sub_ca() {
-        use crate::x509::GeneralName::{Dns, IpV4};
+        use crate::x509::GeneralName::{Dns, Ip};
         use straumr_crypto::der::encode_tlv;
         let tcsc = || {
             let corp = DistinguishedName::new()
@@ -3092,7 +3076,7 @@ mod tests {
             why(leaf_under(
                 tcsc(),
                 &corp_dn("www.corp.example"),
-                &[Dns("www.corp.example".into()), IpV4([10, 1, 2, 3])]
+                &[Dns("www.corp.example".into()), Ip([10, 1, 2, 3].into())]
             )),
             Fault::at(Reason::NameConstraint(NameForm::Ip), 0)
         );

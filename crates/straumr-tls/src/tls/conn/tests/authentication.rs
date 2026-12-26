@@ -152,7 +152,11 @@ fn stapled_crl_revokes_leaf() {
         Time::utc(2099, 1, 1, 0, 0, 0),
     )
     .unwrap();
-    b.revoke(&[7], Time::utc(2026, 1, 2, 0, 0, 0), None);
+    b.revoke(
+        crate::x509::SerialNumber::from_magnitude(&[7]),
+        Time::utc(2026, 1, 2, 0, 0, 0),
+        None,
+    );
     let crl = b.sign(&signer).unwrap();
     server_config = server_config.with_stapled_crl(crl.to_der().to_vec());
 
@@ -207,7 +211,11 @@ fn stapled_crl_skipped_when_verification_disabled() {
         Time::utc(2099, 1, 1, 0, 0, 0),
     )
     .unwrap();
-    b.revoke(&[7], Time::utc(2026, 1, 2, 0, 0, 0), None);
+    b.revoke(
+        crate::x509::SerialNumber::from_magnitude(&[7]),
+        Time::utc(2026, 1, 2, 0, 0, 0),
+        None,
+    );
     let crl = b.sign(&signer).unwrap();
     server_config = server_config.with_stapled_crl(crl.to_der().to_vec());
 
@@ -545,7 +553,7 @@ impl crate::tls::CertificateVerifier for SeenTimes {
         &self,
         peer: &crate::tls::PeerCertificates<'_>,
     ) -> Result<(), crate::tls::VerifierError> {
-        self.0.lock().unwrap().push(peer.verification_time.cloned());
+        self.0.lock().unwrap().push(peer.verification_time.copied());
         Ok(())
     }
 }
@@ -611,7 +619,7 @@ fn client12_before_the_flight(
 /// there is a moment at which all of them hold.
 #[test]
 fn tls12_chain_staple_and_verifier_share_one_reading() {
-    let valid = fixture_time().to_unix();
+    let valid = fixture_time().to_unix_checked().unwrap();
     for staple in [Staple12::Unannounced, Staple12::LeftOut, Staple12::Sent] {
         let clock = ScriptedClock::new(&[Some(valid)]);
         let verifier = alloc::sync::Arc::new(SeenTimes::default());
@@ -636,12 +644,14 @@ fn tls12_chain_staple_and_verifier_share_one_reading() {
 #[test]
 fn tls12_chain_that_expires_before_the_judgement_is_refused() {
     for staple in [Staple12::Unannounced, Staple12::LeftOut, Staple12::Sent] {
-        let clock = ScriptedClock::new(&[Some(fixture_time().to_unix())]);
+        let clock = ScriptedClock::new(&[Some(fixture_time().to_unix_checked().unwrap())]);
         let verifier = alloc::sync::Arc::new(SeenTimes::default());
         let (mut client, records) = client12_before_the_flight(staple, &clock, &verifier);
         client.read_tls(&records[..2].concat());
         client.process_new_packets().unwrap();
-        clock.script(&[Some(Time::utc(2035, 1, 1, 0, 0, 0).to_unix())]);
+        clock.script(&[Some(
+            Time::utc(2035, 1, 1, 0, 0, 0).to_unix_checked().unwrap(),
+        )]);
         client.read_tls(&records[2..].concat());
         assert_eq!(
             why(client.process_new_packets()),
@@ -658,10 +668,10 @@ fn tls12_chain_that_expires_before_the_judgement_is_refused() {
 #[test]
 fn tls12_server_is_judged_with_its_key_exchange() {
     for staple in [Staple12::Unannounced, Staple12::LeftOut, Staple12::Sent] {
-        let clock = ScriptedClock::new(&[Some(fixture_time().to_unix())]);
+        let clock = ScriptedClock::new(&[Some(fixture_time().to_unix_checked().unwrap())]);
         let verifier = alloc::sync::Arc::new(SeenTimes::default());
         let (mut client, records) = client12_before_the_flight(staple, &clock, &verifier);
-        clock.script(&[Some(fixture_time().to_unix())]);
+        clock.script(&[Some(fixture_time().to_unix_checked().unwrap())]);
         let key_exchange = records.len() - 2;
         for (at, record) in records.iter().enumerate() {
             client.read_tls(record);
@@ -684,7 +694,7 @@ fn tls12_server_is_judged_with_its_key_exchange() {
 /// before the verifier is asked about it.
 #[test]
 fn tls12_key_that_does_not_fit_the_suite_never_reaches_the_verifier() {
-    let clock = ScriptedClock::new(&[Some(fixture_time().to_unix())]);
+    let clock = ScriptedClock::new(&[Some(fixture_time().to_unix_checked().unwrap())]);
     let verifier = alloc::sync::Arc::new(SeenTimes::default());
     let (mut client, mut records) =
         client12_before_the_flight(Staple12::Unannounced, &clock, &verifier);

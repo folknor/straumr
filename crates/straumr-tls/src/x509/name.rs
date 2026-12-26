@@ -32,7 +32,12 @@ impl Name {
         let mut reader = Reader::new(der);
         Self::skip(&mut reader)?;
         reader.finish()?;
-        Ok(Self { der: der.to_vec() })
+        Ok(Self::from_checked_der(der))
+    }
+
+    /// An entire Name TLV already checked by `skip`.
+    pub(super) fn from_checked_der(der: &[u8]) -> Self {
+        Self { der: der.to_vec() }
     }
 
     /// Reads the `Name` that comes next in `reader`.

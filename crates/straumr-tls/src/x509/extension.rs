@@ -8,6 +8,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::net::IpAddr;
 
 use super::name_constraints::ia5_name;
 use super::{CaStatus, Error, GeneralNameForm, Name, ParseLimit, oid};
@@ -52,10 +53,8 @@ impl Extension {
 pub enum GeneralName {
     /// `dNSName` (`[2] IA5String`). Encoded as ASCII.
     Dns(String),
-    /// `iPAddress` (`[7] OCTET STRING`) - 4-byte IPv4 form.
-    IpV4([u8; 4]),
-    /// `iPAddress` (`[7] OCTET STRING`) - 16-byte IPv6 form.
-    IpV6([u8; 16]),
+    /// An IPv4 or IPv6 address.
+    Ip(IpAddr),
     /// `rfc822Name` (`[1] IA5String`).
     Email(String),
     /// `uniformResourceIdentifier` (`[6] IA5String`).
@@ -71,8 +70,7 @@ impl core::fmt::Debug for GeneralName {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
             Self::Dns(_) => "Dns(..)",
-            Self::IpV4(_) => "IpV4(..)",
-            Self::IpV6(_) => "IpV6(..)",
+            Self::Ip(_) => "Ip(..)",
             Self::Email(_) => "Email(..)",
             Self::Uri(_) => "Uri(..)",
             Self::DirectoryName(_) => "DirectoryName(..)",
@@ -97,8 +95,8 @@ impl GeneralName {
             // [6] IMPLICIT IA5String → primitive context tag 0x86.
             GeneralName::Uri(s) => encode_tlv(GeneralNameForm::Uri as u8, s.as_bytes()),
             // [7] IMPLICIT OCTET STRING → primitive context tag 0x87.
-            GeneralName::IpV4(ip) => encode_tlv(GeneralNameForm::Ip as u8, ip),
-            GeneralName::IpV6(ip) => encode_tlv(GeneralNameForm::Ip as u8, ip),
+            GeneralName::Ip(IpAddr::V4(ip)) => encode_tlv(GeneralNameForm::Ip as u8, &ip.octets()),
+            GeneralName::Ip(IpAddr::V6(ip)) => encode_tlv(GeneralNameForm::Ip as u8, &ip.octets()),
         }
     }
 }
@@ -485,8 +483,8 @@ fn encode_subtrees(names: &[GeneralName]) -> Result<Vec<u8>, Error> {
     for n in names {
         // A constraint carries address || mask, whereas a SAN carries just the address.
         let base = match n {
-            GeneralName::IpV4(ip) => host_subtree(ip),
-            GeneralName::IpV6(ip) => host_subtree(ip),
+            GeneralName::Ip(IpAddr::V4(ip)) => host_subtree(&ip.octets()),
+            GeneralName::Ip(IpAddr::V6(ip)) => host_subtree(&ip.octets()),
             GeneralName::Dns(s) | GeneralName::Email(s) | GeneralName::Uri(s) => {
                 ia5_name(s.as_bytes())?;
                 n.to_der()
@@ -1044,7 +1042,7 @@ mod tests {
     fn subject_alt_name_round_trip() {
         let names = [
             GeneralName::Dns("example.com".into()),
-            GeneralName::IpV4([10, 0, 0, 1]),
+            GeneralName::Ip([10, 0, 0, 1].into()),
             GeneralName::Email("admin@example.com".into()),
             GeneralName::Uri("https://example.com/x".into()),
         ];

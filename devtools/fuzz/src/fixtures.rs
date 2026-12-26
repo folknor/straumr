@@ -152,8 +152,8 @@ pub static CERTIFICATES: LazyLock<Certificates> = LazyLock::new(|| {
     let names = subject_alt_name(&[
         dns("fuzz.example"),
         dns("*.fuzz.example"),
-        GeneralName::IpV4([192, 0, 2, 1]),
-        GeneralName::IpV6([0x20; 16]),
+        GeneralName::Ip([192, 0, 2, 1].into()),
+        GeneralName::Ip([0x20; 16].into()),
         GeneralName::Email("a@fuzz.example".into()),
         GeneralName::Uri("https://fuzz.example/".into()),
         GeneralName::DirectoryName(ca_certificate.subject().unwrap()),
@@ -276,7 +276,7 @@ pub fn requests() -> [CertificationRequest; 3] {
     let all = [
         subject_alt_name(&[
             GeneralName::Dns("fuzz.example".into()),
-            GeneralName::IpV4([192, 0, 2, 1]),
+            GeneralName::Ip([192, 0, 2, 1].into()),
             GeneralName::Email("a@fuzz.example".into()),
             GeneralName::Uri("https://fuzz.example/".into()),
             GeneralName::DirectoryName(CERTIFICATES.ca.subject().unwrap()),
@@ -307,10 +307,22 @@ pub fn crls() -> [CertificateRevocationList; 2] {
     let then = || Time::utc(2028, 1, 1, 0, 0, 0);
     let signer = CertSigner::Ecdsa(&KEYS.ca);
     let mut full = builder();
-    full.crl_number(300)
-        .revoke(&[2], then(), Some(CrlReason::KeyCompromise))
-        .revoke(&[1; 20], then(), None)
-        .revoke(&[0x80], then(), Some(CrlReason::CertificateHold));
+    full.crl_number(300.into())
+        .revoke(
+            straumr_tls::x509::SerialNumber::from_magnitude(&[2]),
+            then(),
+            Some(CrlReason::KeyCompromise),
+        )
+        .revoke(
+            straumr_tls::x509::SerialNumber::from_magnitude(&[1; 20]),
+            then(),
+            None,
+        )
+        .revoke(
+            straumr_tls::x509::SerialNumber::from_magnitude(&[0x80]),
+            then(),
+            Some(CrlReason::CertificateHold),
+        );
     [
         builder().sign(&signer).unwrap(),
         full.sign(&signer).unwrap(),
@@ -327,11 +339,11 @@ pub fn staples() -> [(&'static str, Vec<u8>); 4] {
     } = &*CERTIFICATES;
     let from = Time::utc(2029, 12, 31, 0, 0, 0);
     let until = Some(Time::utc(2030, 1, 7, 0, 0, 0));
-    let good = || OcspResponseBuilder::good(leaf, ca, from.clone(), until.clone()).unwrap();
+    let good = || OcspResponseBuilder::good(leaf, ca, from, until).unwrap();
     let revoked = OcspResponseBuilder::revoked(
         leaf,
         ca,
-        from.clone(),
+        from,
         None,
         Time::utc(2028, 1, 1, 0, 0, 0),
         Some(CrlReason::Superseded),

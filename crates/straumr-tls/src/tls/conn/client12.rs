@@ -1923,7 +1923,7 @@ mod tests {
             c.process_new_packets()
         };
         let pinned = Some(crate::x509::Time::utc(2025, 6, 1, 0, 0, 0));
-        verify_with(pinned.clone(), true).unwrap();
+        verify_with(pinned, true).unwrap();
         verify_with(None, true).unwrap();
         verify_with(pinned, false).unwrap();
         assert_eq!(verify_with(None, false), Err(Error::NoVerificationTime));

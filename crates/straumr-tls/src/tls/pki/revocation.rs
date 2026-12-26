@@ -1088,9 +1088,9 @@ mod ocsp_tests {
             .sign(&root)
             .unwrap();
         // Identical lists count once, so each needs a number of its own.
-        let clean = |number| {
+        let clean = |number: u64| {
             let mut list = CrlBuilder::new(&name, now(), Time::utc(2099, 1, 1, 0, 0, 0)).unwrap();
-            list.crl_number(number);
+            list.crl_number(number.into());
             list.sign(&root).unwrap()
         };
         let limit = Err(refused(Reason::Limit(PathLimit::Signatures)));
@@ -1120,14 +1120,14 @@ mod ocsp_tests {
     fn a_response_without_a_status_costs_nothing() {
         let p = pki();
         // Identical lists count once, so each needs a number of its own.
-        let clean = |number| {
+        let clean = |number: u64| {
             let mut list = crate::x509::CrlBuilder::new(
                 &DistinguishedName::common_name("Stapling Root"),
                 now(),
                 Time::utc(2099, 1, 1, 0, 0, 0),
             )
             .unwrap();
-            list.crl_number(number);
+            list.crl_number(number.into());
             list.sign(&CertSigner::Rsa(&p.root_key)).unwrap()
         };
         let try_later = [0x30, 3, 0x0a, 1, 3];
@@ -1213,7 +1213,11 @@ mod ocsp_tests {
         let crl = |revoked: &[u8], signer: &CertSigner<'_>, next: Time| {
             let mut b = CrlBuilder::new(&root_name, Time::utc(2026, 1, 1, 0, 0, 0), next).unwrap();
             if !revoked.is_empty() {
-                b.revoke(revoked, Time::utc(2026, 2, 1, 0, 0, 0), None);
+                b.revoke(
+                    crate::x509::SerialNumber::from_magnitude(revoked),
+                    Time::utc(2026, 2, 1, 0, 0, 0),
+                    None,
+                );
             }
             let mut store = CrlStore::new();
             store
@@ -1223,8 +1227,8 @@ mod ocsp_tests {
         };
         let root = CertSigner::Rsa(&p.root_key);
         let later = Time::utc(2027, 1, 1, 0, 0, 0);
-        let revokes_21 = crl(&[21], &root, later.clone());
-        let clean = crl(&[], &root, later.clone());
+        let revokes_21 = crl(&[21], &root, later);
+        let clean = crl(&[], &root, later);
         let stale = crl(&[], &root, Time::utc(2026, 2, 1, 0, 0, 0));
         let forged = crl(&[], &CertSigner::Ecdsa(&responder_key), later);
         let run = |crls: &CrlStore, ocsp: &[u8]| {
@@ -1315,7 +1319,11 @@ mod tests {
             Time::utc(2099, 1, 1, 0, 0, 0),
         )
         .unwrap();
-        b.revoke(&[42], Time::utc(2026, 1, 2, 0, 0, 0), None);
+        b.revoke(
+            crate::x509::SerialNumber::from_magnitude(&[42]),
+            Time::utc(2026, 1, 2, 0, 0, 0),
+            None,
+        );
         let crl = b.sign(&signer).unwrap();
         let mut crls = CrlStore::new();
         crls.add_der(crl.to_der().to_vec()).unwrap();
@@ -1396,8 +1404,12 @@ mod tests {
         ] {
             let issuer_name = DistinguishedName::common_name(issuer);
             let mut list =
-                CrlBuilder::new(&issuer_name, now.clone(), Time::utc(2099, 1, 1, 0, 0, 0)).unwrap();
-            list.revoke(&[serial], now.clone(), None);
+                CrlBuilder::new(&issuer_name, now, Time::utc(2099, 1, 1, 0, 0, 0)).unwrap();
+            list.revoke(
+                crate::x509::SerialNumber::from_magnitude(&[serial]),
+                now,
+                None,
+            );
             let mut crls = CrlStore::new();
             crls.add(list.sign(signer).unwrap());
             let verdict = Verifier::new(
@@ -1440,8 +1452,12 @@ mod tests {
         let (ca, other) = (CertSigner::Rsa(&ca_key), CertSigner::Rsa(&other_key));
         let build = |serial: u8, from: &Time| {
             let mut list =
-                CrlBuilder::new(&ca_name, from.clone(), Time::utc(2099, 1, 1, 0, 0, 0)).unwrap();
-            list.revoke(&[serial], now.clone(), None);
+                CrlBuilder::new(&ca_name, *from, Time::utc(2099, 1, 1, 0, 0, 0)).unwrap();
+            list.revoke(
+                crate::x509::SerialNumber::from_magnitude(&[serial]),
+                now,
+                None,
+            );
             list
         };
         let clean = || build(43, &now).sign(&ca).unwrap();
@@ -1523,7 +1539,11 @@ mod tests {
             Time::utc(2024, 12, 31, 0, 0, 0),
         )
         .unwrap();
-        b.revoke(&[7], Time::utc(2024, 6, 1, 0, 0, 0), None);
+        b.revoke(
+            crate::x509::SerialNumber::from_magnitude(&[7]),
+            Time::utc(2024, 6, 1, 0, 0, 0),
+            None,
+        );
         let crl = b.sign(&signer).unwrap();
         let mut crls = CrlStore::new();
         crls.add_der(crl.to_der().to_vec()).unwrap();
@@ -1602,7 +1622,11 @@ mod tests {
             Time::utc(2099, 1, 1, 0, 0, 0),
         )
         .unwrap();
-        b.revoke(&[55], Time::utc(2026, 1, 2, 0, 0, 0), None);
+        b.revoke(
+            crate::x509::SerialNumber::from_magnitude(&[55]),
+            Time::utc(2026, 1, 2, 0, 0, 0),
+            None,
+        );
         let crl = b.sign(&bogus_signer).unwrap();
         let mut crls = CrlStore::new();
         crls.add_der(crl.to_der().to_vec()).unwrap();
@@ -1819,7 +1843,11 @@ mod tests {
             Time::utc(2099, 1, 1, 0, 0, 0),
         )
         .unwrap();
-        b.revoke(&[77], Time::utc(2026, 1, 2, 0, 0, 0), None);
+        b.revoke(
+            crate::x509::SerialNumber::from_magnitude(&[77]),
+            Time::utc(2026, 1, 2, 0, 0, 0),
+            None,
+        );
         let crl = b.sign(&int_signer).unwrap();
         let mut crls = CrlStore::new();
         crls.add_der(crl.to_der().to_vec()).unwrap();
@@ -1899,7 +1927,11 @@ mod tests {
                 Time::utc(2099, 1, 1, 0, 0, 0),
             )
             .unwrap();
-            b.revoke(&[serial], Time::utc(2026, 1, 2, 0, 0, 0), None);
+            b.revoke(
+                crate::x509::SerialNumber::from_magnitude(&[serial]),
+                Time::utc(2026, 1, 2, 0, 0, 0),
+                None,
+            );
             b.sign(&junk_signer).unwrap().to_der().to_vec()
         };
         // The genuine one, revoking the leaf.
@@ -1909,7 +1941,11 @@ mod tests {
             Time::utc(2099, 1, 1, 0, 0, 0),
         )
         .unwrap();
-        real.revoke(&[77], Time::utc(2026, 1, 2, 0, 0, 0), None);
+        real.revoke(
+            crate::x509::SerialNumber::from_magnitude(&[77]),
+            Time::utc(2026, 1, 2, 0, 0, 0),
+            None,
+        );
         let real = real.sign(&root_signer).unwrap().to_der().to_vec();
 
         // Filler up to one below the former per-issuer cap, genuine CRL last: still revoked.
@@ -2038,8 +2074,12 @@ mod tests {
             };
             for revoked in [false, true] {
                 let mut list =
-                    CrlBuilder::new(&name, since.clone(), Time::utc(2099, 1, 1, 0, 0, 0)).unwrap();
-                list.revoke(&[if revoked { 7 } else { 8 }], since.clone(), None);
+                    CrlBuilder::new(&name, since, Time::utc(2099, 1, 1, 0, 0, 0)).unwrap();
+                list.revoke(
+                    crate::x509::SerialNumber::from_magnitude(&[if revoked { 7 } else { 8 }]),
+                    since,
+                    None,
+                );
                 let mut crls = CrlStore::new();
                 crls.add(list.sign(&signer).unwrap());
                 for (policy, counts) in [

@@ -270,7 +270,11 @@ mod tests {
             Time::utc(2099, 1, 1, 0, 0, 0),
         )
         .unwrap();
-        b.revoke(&[0x42], Time::utc(2026, 1, 2, 0, 0, 0), None);
+        b.revoke(
+            crate::x509::SerialNumber::from_magnitude(&[0x42]),
+            Time::utc(2026, 1, 2, 0, 0, 0),
+            None,
+        );
         let crl = b.sign(&CertSigner::Rsa(&key)).unwrap();
 
         let mut store = CrlStore::new();

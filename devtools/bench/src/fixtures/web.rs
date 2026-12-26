@@ -359,14 +359,14 @@ fn web_fixture(dir: &Path, kind: Web) -> Result<u64, Failure> {
         n += write(dir, &format!("leaf-{names}.der"), leaf.to_der())?;
         let (since, until) = (time(2026, 5, 30), time(2026, 6, 6));
         let good = || {
-            OcspResponseBuilder::good(&leaf, &issuing.cert, since.clone(), Some(until.clone()))
+            OcspResponseBuilder::good(&leaf, &issuing.cert, since, Some(until))
                 .map_err(failed("OCSP response"))
         };
         let revoked = OcspResponseBuilder::revoked(
             &leaf,
             &issuing.cert,
-            since.clone(),
-            Some(until.clone()),
+            since,
+            Some(until),
             time(2026, 5, 25),
             Some(CrlReason::Superseded),
         )
@@ -411,13 +411,17 @@ fn crl_fixture(dir: &Path, reasons: bool) -> Result<u64, Failure> {
 
     let mut list = CrlBuilder::new(&issuing.name, time(2026, 5, 31), time(2026, 6, 10))
         .map_err(failed("CRL"))?;
-    list.crl_number(4711);
+    list.crl_number(4711.into());
     let mut seen = BTreeSet::new();
     for i in 0..CRL_ENTRIES {
         let reason = reasons.then(|| REASONS[i % REASONS.len()]);
         if i + 1 == CRL_ENTRIES {
             // The one that a leaf has, which a scan would find last.
-            list.revoke(&magnitude(REVOKED_SERIAL), revoked_at(i), reason);
+            list.revoke(
+                straumr_tls::x509::SerialNumber::from_magnitude(&magnitude(REVOKED_SERIAL)),
+                revoked_at(i),
+                reason,
+            );
             break;
         }
         let mut serial = [0; 16];
@@ -428,7 +432,11 @@ fn crl_fixture(dir: &Path, reasons: bool) -> Result<u64, Failure> {
         if !seen.insert(serial) {
             return Err("a random serial came twice".to_owned());
         }
-        list.revoke(&serial, revoked_at(i), reason);
+        list.revoke(
+            straumr_tls::x509::SerialNumber::from_magnitude(&serial),
+            revoked_at(i),
+            reason,
+        );
     }
     let list = list.sign(&issuing.key.signer()).map_err(failed("CRL"))?;
 

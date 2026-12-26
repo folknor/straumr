@@ -2,6 +2,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::net::IpAddr;
 
 use super::{Error, Name};
 use straumr_crypto::der::{Reader, tag};
@@ -139,11 +140,54 @@ impl From<&str> for EmailSubtree {
     }
 }
 
-/// A decoded address and its contiguous mask have the same IP version.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum IpSubtree {
-    V4 { address: [u8; 4], mask: [u8; 4] },
-    V6 { address: [u8; 16], mask: [u8; 16] },
+/// A network with a contiguous mask. The address retains any host bits
+/// present in the encoding. Only the prefix participates in matching.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IpSubtree {
+    address: IpAddr,
+    prefix: u8,
+}
+
+impl IpSubtree {
+    /// Refuses prefixes longer than the address.
+    pub fn new(address: IpAddr, prefix: u8) -> Result<Self, Error> {
+        if prefix > if address.is_ipv4() { 32 } else { 128 } {
+            return Err(Error::Malformed);
+        }
+        Ok(Self { address, prefix })
+    }
+
+    /// The original address.
+    pub fn address(self) -> IpAddr {
+        self.address
+    }
+
+    /// The number of high bits covered by the mask.
+    pub fn prefix_len(self) -> u8 {
+        self.prefix
+    }
+
+    /// Matches only addresses of the same family.
+    pub fn contains(self, host: IpAddr) -> bool {
+        let common = match (self.address, host) {
+            (IpAddr::V4(a), IpAddr::V4(b)) => (a.to_bits() ^ b.to_bits()).leading_zeros(),
+            (IpAddr::V6(a), IpAddr::V6(b)) => (a.to_bits() ^ b.to_bits()).leading_zeros(),
+            _ => return false,
+        };
+        common >= u32::from(self.prefix)
+    }
+}
+
+pub(super) fn ip_address(bytes: &[u8]) -> Result<IpAddr, Error> {
+    match bytes.len() {
+        4 => Ok(IpAddr::from(
+            <[u8; 4]>::try_from(bytes).map_err(|_| Error::Malformed)?,
+        )),
+        16 => Ok(IpAddr::from(
+            <[u8; 16]>::try_from(bytes).map_err(|_| Error::Malformed)?,
+        )),
+        _ => Err(Error::Malformed),
+    }
 }
 
 /// Parsed `nameConstraints` extension (RFC 5280 §4.2.1.10).
@@ -333,20 +377,15 @@ pub(super) fn parse_subtrees(body: &[u8], out: &mut NameSubtrees) -> Result<(), 
             // versa).
             Form::Ip => {
                 let (address, mask) = value.split_at(value.len() / 2);
-                if !is_contiguous_cidr_mask(mask) {
+                if address.len() != mask.len() || !is_contiguous_cidr_mask(mask) {
                     return Err(Error::Malformed);
                 }
-                out.ip.push(match value.len() {
-                    8 => IpSubtree::V4 {
-                        address: address.try_into().map_err(|_| Error::Malformed)?,
-                        mask: mask.try_into().map_err(|_| Error::Malformed)?,
-                    },
-                    32 => IpSubtree::V6 {
-                        address: address.try_into().map_err(|_| Error::Malformed)?,
-                        mask: mask.try_into().map_err(|_| Error::Malformed)?,
-                    },
-                    _ => return Err(Error::Malformed),
-                });
+                let address = ip_address(address)?;
+                let prefix = mask.iter().map(|byte| byte.count_ones()).sum::<u32>();
+                out.ip.push(IpSubtree::new(
+                    address,
+                    u8::try_from(prefix).map_err(|_| Error::Malformed)?,
+                )?);
             }
             // otherName [0], x400Address [3], ediPartyName [5] (all
             // constructed) and registeredID [8] (primitive OID): forms this

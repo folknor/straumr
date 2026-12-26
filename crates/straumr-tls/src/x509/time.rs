@@ -1,18 +1,17 @@
 //! X.509 time values and the validity period.
 
-use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt;
 use core::ops::Bound;
 
 use super::Error;
-use straumr_crypto::der::{Reader, encode_sequence, encode_string, tag};
+use straumr_crypto::der::{Reader, encode_sequence, tag};
 
 /// A validated UTC instant with one-second precision. The signed offset
 /// preserves pre-epoch dates and the full range of an unsigned clock.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Time {
     seconds: i128,
-    repr: String,
 }
 
 impl Time {
@@ -52,76 +51,27 @@ impl Time {
             + i128::from(hour) * 3600
             + i128::from(minute) * 60
             + i128::from(second);
-        Ok(Self::dated(
-            seconds,
-            i64::from(year),
-            month,
-            day,
-            hour,
-            minute,
-            second,
-        ))
+        Ok(Self { seconds })
     }
 
     /// Seconds since 1970-01-01 UTC. Clock readings beyond year 9999
     /// compare after all wire dates and cannot be issued in DER.
     pub fn from_unix(secs: u64) -> Self {
-        let days = i64::try_from(secs / 86400).expect("u64 seconds divided into days fit i64");
+        Self {
+            seconds: i128::from(secs),
+        }
+    }
+
+    fn calendar(self) -> (i64, u8, u8, i128) {
+        let days =
+            i64::try_from(self.seconds.div_euclid(86400)).expect("days of a clock reading fit i64");
         let (year, month, day) = civil_from_days(days);
-        let tod = secs % 86400;
-        Self::dated(
-            i128::from(secs),
-            year,
-            month,
-            day,
-            (tod / 3600) as u8,
-            ((tod % 3600) / 60) as u8,
-            (tod % 60) as u8,
-        )
-    }
-
-    fn dated(
-        seconds: i128,
-        year: i64,
-        month: u8,
-        day: u8,
-        hour: u8,
-        minute: u8,
-        second: u8,
-    ) -> Self {
-        let mut repr = String::with_capacity(15);
-        if (1950..=2049).contains(&year) {
-            push2(&mut repr, u8::try_from(year % 100).expect("two-digit year"));
-        } else if year <= 9999 {
-            push2(
-                &mut repr,
-                u8::try_from(year / 100).expect("two-digit century"),
-            );
-            push2(&mut repr, u8::try_from(year % 100).expect("two-digit year"));
-        } else {
-            use core::fmt::Write;
-            write!(repr, "{year}").expect("writing a string cannot fail");
-        }
-        for part in [month, day, hour, minute, second] {
-            push2(&mut repr, part);
-        }
-        repr.push('Z');
-        Self { seconds, repr }
-    }
-
-    /// Unsigned Unix seconds, saturating at zero for pre-epoch dates.
-    pub fn to_unix(&self) -> u64 {
-        self.to_unix_checked().unwrap_or_default()
+        (year, month, day, self.seconds.rem_euclid(86400))
     }
 
     /// Unsigned Unix seconds, or None for a date before 1970.
     pub fn to_unix_checked(&self) -> Option<u64> {
         u64::try_from(self.seconds).ok()
-    }
-
-    /// Canonical UTC text, with two-digit years for 1950 through 2049.
-    pub fn as_str(&self) -> &str {
-        &self.repr
     }
 
     pub(super) fn from_repr(s: &str) -> Result<Self, Error> {
@@ -149,31 +99,54 @@ impl Time {
     }
 
     /// OCSP always requires a four-digit year.
-    pub(super) fn to_generalized_time(&self) -> Result<Vec<u8>, Error> {
-        match self.repr.len() {
-            13 => {
-                let century = if self.repr.as_bytes()[0] < b'5' {
-                    "20"
-                } else {
-                    "19"
-                };
-                Ok(encode_string(
-                    tag::GENERALIZED_TIME,
-                    &[century, self.as_str()].concat(),
-                ))
-            }
-            15 => Ok(encode_string(tag::GENERALIZED_TIME, &self.repr)),
-            _ => Err(Error::Malformed),
-        }
+    pub(super) fn to_generalized_time(self) -> Result<Vec<u8>, Error> {
+        self.encode(false)
     }
 
-    /// RFC 5280 uses UTCTime in 1950..=2049 and GeneralizedTime otherwise.
-    pub(crate) fn to_der_choice(&self) -> Result<Vec<u8>, Error> {
-        if self.repr.len() == 13 {
-            Ok(encode_string(tag::UTC_TIME, &self.repr))
-        } else {
-            self.to_generalized_time()
+    pub(crate) fn to_der_choice(self) -> Result<Vec<u8>, Error> {
+        self.encode(true)
+    }
+
+    fn encode(self, allow_short: bool) -> Result<Vec<u8>, Error> {
+        let (year, month, day, tod) = self.calendar();
+        if year > 9999 {
+            return Err(Error::Malformed);
         }
+        let mut text = [b'0'; 15];
+        text[14] = b'Z';
+        for (pair, n) in text[..14].as_chunks_mut::<2>().0.iter_mut().zip([
+            i128::from(year / 100),
+            i128::from(year % 100),
+            i128::from(month),
+            i128::from(day),
+            tod / 3600,
+            tod / 60 % 60,
+            tod % 60,
+        ]) {
+            let n = u8::try_from(n).map_err(|_| Error::Malformed)?;
+            pair[0] += n / 10;
+            pair[1] += n % 10;
+        }
+        let (kind, start) = if allow_short && (1950..=2049).contains(&year) {
+            (tag::UTC_TIME, 2)
+        } else {
+            (tag::GENERALIZED_TIME, 0)
+        };
+        Ok(straumr_crypto::der::encode_tlv(kind, &text[start..]))
+    }
+}
+
+/// UTC with a full year, including for instants written as UTCTime on the wire.
+impl fmt::Display for Time {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (year, month, day, tod) = self.calendar();
+        write!(
+            f,
+            "{year:04}{month:02}{day:02}{:02}{:02}{:02}Z",
+            tod / 3600,
+            tod / 60 % 60,
+            tod % 60
+        )
     }
 }
 
@@ -208,11 +181,6 @@ fn digit(b: &[u8], i: usize) -> Option<u8> {
 
 fn two(b: &[u8], i: usize) -> Option<u8> {
     Some(digit(b, i)? * 10 + digit(b, i + 1)?)
-}
-
-fn push2(s: &mut String, v: u8) {
-    s.push((b'0' + (v / 10) % 10) as char);
-    s.push((b'0' + v % 10) as char);
 }
 
 /// Converts `(year, month, day)` to a day count since 1970-01-01 using Howard
@@ -354,6 +322,8 @@ pub(super) fn read_time_as(reader: &mut Reader, t: u8) -> Result<Time, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::string::ToString;
+    use straumr_crypto::der::encode_string;
 
     #[test]
     fn window_respects_each_upper_bound() {
@@ -382,18 +352,56 @@ mod tests {
     }
 
     #[test]
+    fn wire_years_and_negative_days() {
+        for (year, kind) in [
+            (1, tag::GENERALIZED_TIME),
+            (1949, tag::GENERALIZED_TIME),
+            (1950, tag::UTC_TIME),
+            (1969, tag::UTC_TIME),
+            (2049, tag::UTC_TIME),
+            (2050, tag::GENERALIZED_TIME),
+            (9999, tag::GENERALIZED_TIME),
+        ] {
+            let time = Time::utc(year, 12, 31, 23, 59, 59);
+            let encoded = time.to_der_choice().unwrap();
+            assert_eq!(encoded[0], kind);
+            assert_eq!(read_time(&mut Reader::new(&encoded)), Ok(time));
+            let full = time.to_generalized_time().unwrap();
+            assert_eq!(full[0], tag::GENERALIZED_TIME);
+            assert_eq!(&full[2..], time.to_string().as_bytes());
+            assert_eq!(read_time(&mut Reader::new(&full)), Ok(time));
+        }
+        assert_eq!(
+            Time::utc(1969, 12, 31, 23, 59, 59).to_string(),
+            "19691231235959Z"
+        );
+    }
+
+    #[test]
     fn utc_formatting() {
-        assert_eq!(Time::utc(2024, 1, 31, 12, 0, 0).as_str(), "240131120000Z");
-        assert_eq!(Time::utc(2005, 3, 9, 8, 7, 6).as_str(), "050309080706Z");
+        assert_eq!(
+            Time::utc(2024, 1, 31, 12, 0, 0).to_string(),
+            "20240131120000Z"
+        );
+        assert_eq!(
+            Time::utc(2005, 3, 9, 8, 7, 6).to_string(),
+            "20050309080706Z"
+        );
     }
 
     #[test]
     fn from_unix_epoch_and_known_dates() {
-        assert_eq!(Time::from_unix(0).as_str(), "700101000000Z");
+        assert_eq!(Time::from_unix(0).to_string(), "19700101000000Z");
         // 2021-01-01 00:00:00 UTC = 1609459200.
-        assert_eq!(Time::from_unix(1_609_459_200).as_str(), "210101000000Z");
+        assert_eq!(
+            Time::from_unix(1_609_459_200).to_string(),
+            "20210101000000Z"
+        );
         // 2024-02-29 (leap day) 23:59:59 UTC = 1709251199.
-        assert_eq!(Time::from_unix(1_709_251_199).as_str(), "240229235959Z");
+        assert_eq!(
+            Time::from_unix(1_709_251_199).to_string(),
+            "20240229235959Z"
+        );
     }
 
     #[test]
@@ -414,11 +422,17 @@ mod tests {
         // GeneralizedTime path: 4-digit year reaches beyond the UTCTime
         // window.
         assert_eq!(
-            Time::from_repr("20210101000000Z").unwrap().to_unix(),
+            Time::from_repr("20210101000000Z")
+                .unwrap()
+                .to_unix_checked()
+                .unwrap(),
             1_609_459_200
         );
         assert_eq!(
-            Time::from_repr("20500101000000Z").unwrap().to_unix(),
+            Time::from_repr("20500101000000Z")
+                .unwrap()
+                .to_unix_checked()
+                .unwrap(),
             2_524_608_000
         );
     }
@@ -465,15 +479,18 @@ mod tests {
         // GeneralizedTime. The old behavior stored "80...Z" (UTCTime form),
         // which re-parses as 1980.
         let t = Time::utc(2080, 1, 31, 12, 0, 0);
-        assert_eq!(t.as_str(), "20800131120000Z");
+        assert_eq!(t.to_string(), "20800131120000Z");
         let der = t.to_der_choice().unwrap();
         assert_eq!(der[0], tag::GENERALIZED_TIME);
         assert_eq!(der[1] as usize, 15);
         let parsed = read_time(&mut Reader::new(&der)).unwrap();
         assert_eq!(parsed.to_unix_checked(), t.to_unix_checked());
-        assert_eq!(parsed.as_str(), "20800131120000Z");
+        assert_eq!(parsed.to_string(), "20800131120000Z");
         // 1900 (below the UTCTime window) also takes the GeneralizedTime form.
-        assert_eq!(Time::utc(1900, 1, 1, 0, 0, 0).as_str(), "19000101000000Z");
+        assert_eq!(
+            Time::utc(1900, 1, 1, 0, 0, 0).to_string(),
+            "19000101000000Z"
+        );
         // A full Validity round-trips through DER with a 2050+ notAfter.
         let v = Validity::new(
             Time::utc(2024, 1, 1, 0, 0, 0),
@@ -481,8 +498,8 @@ mod tests {
         );
         let der = v.to_der().unwrap();
         let parsed = Validity::decode(&mut Reader::new(&der)).unwrap();
-        assert_eq!(parsed.not_before.as_str(), "240101000000Z");
-        assert_eq!(parsed.not_after.as_str(), "20800101000000Z");
+        assert_eq!(parsed.not_before.to_string(), "20240101000000Z");
+        assert_eq!(parsed.not_after.to_string(), "20800101000000Z");
         // ...and accepts a 2060 instant, which the century-shifted encoding
         // would have rejected.
         assert!(parsed.accepts(&Time::utc(2060, 6, 1, 0, 0, 0)));
@@ -515,7 +532,7 @@ mod tests {
             Time::utc_checked(1950, 1, 1, 0, 0, 0).unwrap(),
             Time::utc_checked(1900, 1, 1, 0, 0, 0).unwrap(),
         ] {
-            assert_eq!(Time::from_repr(t.as_str()).unwrap(), t);
+            assert_eq!(Time::from_repr(&t.to_string()).unwrap(), t);
         }
     }
 

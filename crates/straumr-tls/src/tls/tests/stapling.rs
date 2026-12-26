@@ -96,7 +96,7 @@ impl Ca {
                 OcspResponseBuilder::good(cert, &self.cert, from, until)
             }
             Says::Revoked => {
-                OcspResponseBuilder::revoked(cert, &self.cert, from.clone(), until, from, None)
+                OcspResponseBuilder::revoked(cert, &self.cert, from, until, from, None)
             }
             Says::Unknown => {
                 let unknown = crate::x509::OcspCertStatus::Unknown;
@@ -573,7 +573,11 @@ fn a_response_is_judged_by_whoever_it_names() {
     let mut crls = crate::tls::CrlStore::new();
     let mut list =
         crate::x509::CrlBuilder::new(&ca.name, now(), Time::utc(2099, 1, 1, 0, 0, 0)).unwrap();
-    list.revoke(&[11], now(), None);
+    list.revoke(
+        crate::x509::SerialNumber::from_magnitude(&[11]),
+        now(),
+        None,
+    );
     crls.add(list.sign(&CertSigner::Ecdsa(&ca.key)).unwrap());
     let roots = roots_of(&ca.der());
     let refused = |check| Err(unreliable(check, 0, 0));
@@ -664,9 +668,8 @@ fn a_response_without_an_end_counts_for_a_day() {
     let aged = || Err(unreliable(OcspCheckError::MaxAgeExceeded, 0, 0));
     let day = Time::utc(2030, 6, 2, 0, 0, 0);
     let later = Time::utc(2030, 6, 2, 0, 0, 1);
-    let good = OcspResponseBuilder::good(&leaf, &ca.cert, from.clone(), None);
-    let revoked =
-        OcspResponseBuilder::revoked(&leaf, &ca.cert, from.clone(), None, from.clone(), None);
+    let good = OcspResponseBuilder::good(&leaf, &ca.cert, from, None);
+    let revoked = OcspResponseBuilder::revoked(&leaf, &ca.cert, from, None, from, None);
     for (response, fresh) in [
         (good, Ok(())),
         (revoked, Err(stapled(Reason::Revoked, 0, 0))),
@@ -675,7 +678,7 @@ fn a_response_without_an_end_counts_for_a_day() {
         let staples = vec![Some(signed.to_der().to_vec())];
         let server = server(vec![leaf.to_der().to_vec()], &key, staples);
         for (time, expected) in [(&from, &fresh), (&day, &fresh), (&later, &aged())] {
-            let client = client(&roots).verification_time(time.clone());
+            let client = client(&roots).verification_time(*time);
             assert_eq!(connect(client, &server).0, *expected, "{time:?}");
         }
     }
@@ -766,11 +769,11 @@ fn a_staple_finds_the_issuer_whose_key_is_spelled_its_way() {
     // Three certificates and the response, and lists for all the rest. By name the
     // response is about both spellings, and its signature is checked once.
     // Identical lists count once, so each needs a number of its own.
-    let clean = |number| {
+    let clean = |number: u64| {
         let mut list =
             crate::x509::CrlBuilder::new(&root.name, now(), Time::utc(2099, 1, 1, 0, 0, 0))
                 .unwrap();
-        list.crl_number(number);
+        list.crl_number(number.into());
         list.sign(&CertSigner::Ecdsa(&root.key)).unwrap()
     };
     let chain = vec![der, short.der(), plain.der()];

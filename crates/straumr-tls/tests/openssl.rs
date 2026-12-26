@@ -701,7 +701,7 @@ fn openssl_staples_for_the_whole_chain() {
     let middle_name = DistinguishedName::common_name("stapling middle");
     let leaf_name = DistinguishedName::common_name("localhost");
     let until = Time::utc(2045, 1, 1, 0, 0, 0);
-    let validity = Validity::new(Time::utc(2024, 1, 1, 0, 0, 0), until.clone());
+    let validity = Validity::new(Time::utc(2024, 1, 1, 0, 0, 0), until);
     let root = Certificate::self_signed_general(&root_signer, &root_name, &validity, 1, true, &[])
         .unwrap();
     let issue = |signer: &CertSigner<'_>,
@@ -736,9 +736,9 @@ fn openssl_staples_for_the_whole_chain() {
     );
     let response = |cert: &Certificate, issuer: &Certificate, signer: &CertSigner<'_>, revoked| {
         let from = Time::utc(2025, 1, 1, 0, 0, 0);
-        let until = Some(until.clone());
+        let until = Some(until);
         let builder = if revoked {
-            OcspResponseBuilder::revoked(cert, issuer, from.clone(), until, from, None)
+            OcspResponseBuilder::revoked(cert, issuer, from, until, from, None)
         } else {
             OcspResponseBuilder::good(cert, issuer, from, until)
         };

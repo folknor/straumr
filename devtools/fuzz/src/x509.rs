@@ -349,14 +349,16 @@ fn request(data: &[u8], marks: &mut Marks) {
     assert_eq!(Name::from_der(subject.to_der()).as_ref(), Ok(subject));
     let (key, names) = (request.public_key(), request.requested_alt_names());
     let verified = request.verify_self_signed();
-    let issued = Certificate::issue_from_csr(
-        &CertSigner::Ecdsa(&KEYS.ca),
-        &CERTIFICATES.ca.subject().unwrap(),
-        &request,
-        &fixtures::validity(),
-        6,
-        false,
-    );
+    let issued = verified.as_ref().map_err(|e| *e).and_then(|proof| {
+        Certificate::issue_from_csr(
+            &CertSigner::Ecdsa(&KEYS.ca),
+            &CERTIFICATES.ca.subject().unwrap(),
+            proof,
+            &fixtures::validity(),
+            6,
+            false,
+        )
+    });
     if verified.is_ok() {
         assert!(key.is_ok() && request.signature_algorithm().is_ok());
         marks.reached("verified");
@@ -431,7 +433,7 @@ fn crl(data: &[u8], marks: &mut Marks) {
         Name::from_der(list.issuer().to_der()).as_ref(),
         Ok(list.issuer())
     );
-    drop((list.this_update(), list.next_update()));
+    let _ = (list.this_update(), list.next_update());
     marks.reached("read");
     let entries = list.entries();
     for entry in &entries {

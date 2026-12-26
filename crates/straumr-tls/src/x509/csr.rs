@@ -141,6 +141,26 @@ fn sign(signer: &CertSigner, subject: &Name, extensions: &[Extension]) -> Result
     ))
 }
 
+/// Proof of possession for this exact request. The issuer still decides
+/// whether the key, names, requested extensions and role are authorised.
+#[derive(Debug)]
+pub struct VerifiedRequest<'a> {
+    request: &'a CertificationRequest,
+    key: AnyPublicKey,
+}
+
+impl<'a> VerifiedRequest<'a> {
+    /// The request whose signature was verified.
+    pub fn request(&self) -> &'a CertificationRequest {
+        self.request
+    }
+
+    /// The key that verified the request.
+    pub fn public_key(&self) -> &AnyPublicKey {
+        &self.key
+    }
+}
+
 impl CertificationRequest {
     /// Creates a CSR for `subject`, signed by `signer`. The request's public key
     /// is the signer's; `dns_names`, when non-empty, are requested as a
@@ -225,7 +245,8 @@ impl CertificationRequest {
         pem_encode(PEM_LABEL, &self.der)
     }
 
-    /// The requested subject. Issuance copies all of it, so whoever authorizes
+    /// The subject is a claim even when the key or signature algorithm is unknown.
+    /// Only a [`VerifiedRequest`] can be used for issuance. Whoever authorizes
     /// the request goes through every one of [`Name::attributes`].
     pub fn subject(&self) -> &Name {
         &self.subject
@@ -280,8 +301,10 @@ impl CertificationRequest {
     /// The public key parser applies its default RSA size limits. Verification
     /// imposes no further strength policy on the signature algorithm. A caller
     /// must separately decide which keys and algorithms to trust.
-    pub fn verify_self_signed(&self) -> Result<(), Error> {
-        self.signed.within(&self.der).verify(&self.public_key()?)
+    pub fn verify_self_signed(&self) -> Result<VerifiedRequest<'_>, Error> {
+        let key = self.public_key()?;
+        self.signed.within(&self.der).verify(&key)?;
+        Ok(VerifiedRequest { request: self, key })
     }
 }
 
@@ -521,7 +544,14 @@ mod tests {
             Time::utc(2034, 1, 1, 0, 0, 0),
         );
         let issuer = DistinguishedName::common_name("Issuing CA");
-        Certificate::issue_from_csr(signer, &issuer, csr, &validity, 7, false)
+        Certificate::issue_from_csr(
+            signer,
+            &issuer,
+            &csr.verify_self_signed()?,
+            &validity,
+            7,
+            false,
+        )
     }
 
     /// What the CA is shown is what it certifies, down to the bytes: names of
@@ -543,12 +573,12 @@ mod tests {
         let directory = Name::from_der(&encode_sequence(&encode_tlv(tag::SET, &rdn))).unwrap();
         let names = [
             dns("Host.Example."),
-            GeneralName::IpV6(core::net::Ipv6Addr::LOCALHOST.octets()),
+            GeneralName::Ip(core::net::Ipv6Addr::LOCALHOST.into()),
             GeneralName::Email("a@host.example".into()),
             dns("host.example"),
             GeneralName::DirectoryName(directory),
             GeneralName::Uri("https://host.example/".into()),
-            GeneralName::IpV4([10, 0, 0, 1]),
+            GeneralName::Ip([10, 0, 0, 1].into()),
             dns("host.example"),
         ];
         let mut san = extension::subject_alt_name(&names).unwrap();
@@ -571,7 +601,7 @@ mod tests {
         let csr = CertificationRequest::create(&signer, &DistinguishedName::new(), &hosts).unwrap();
         assert_eq!(
             csr.requested_alt_names().unwrap(),
-            [GeneralName::IpV4([10, 0, 0, 1]), dns("host.example")]
+            [GeneralName::Ip([10, 0, 0, 1].into()), dns("host.example")]
         );
         issue(&signer, &csr).unwrap();
     }
@@ -805,7 +835,10 @@ mod tests {
         assert_eq!(*csr.subject(), name);
         assert_eq!(csr.signature_algorithm_oid(), unknown);
         assert_eq!(csr.public_key().err(), Some(Error::UnsupportedAlgorithm));
-        assert_eq!(csr.verify_self_signed(), Err(Error::UnsupportedAlgorithm));
+        assert_eq!(
+            csr.verify_self_signed().unwrap_err(),
+            Error::UnsupportedAlgorithm
+        );
     }
 
     #[test]
@@ -869,8 +902,15 @@ mod tests {
                 Time::utc(2024, 1, 1, 0, 0, 0),
                 Time::utc(2034, 1, 1, 0, 0, 0),
             );
-            let cert = Certificate::issue_from_csr(&ca_signer, &ca_name, &csr, &validity, 7, false)
-                .unwrap();
+            let cert = Certificate::issue_from_csr(
+                &ca_signer,
+                &ca_name,
+                &csr.verify_self_signed().unwrap(),
+                &validity,
+                7,
+                false,
+            )
+            .unwrap();
             cert.verify_signature_with(&ca_signer.public_key()).unwrap();
             assert!(matches!(
                 cert.subject_public_key().unwrap(),
@@ -925,8 +965,15 @@ mod tests {
             Time::utc(2034, 1, 1, 0, 0, 0),
         );
         let issuer = DistinguishedName::common_name("Issuing CA");
-        let cert =
-            Certificate::issue_from_csr(&signer, &issuer, &request, &validity, 7, false).unwrap();
+        let cert = Certificate::issue_from_csr(
+            &signer,
+            &issuer,
+            &request.verify_self_signed().unwrap(),
+            &validity,
+            7,
+            false,
+        )
+        .unwrap();
         assert_eq!(cert.subject_der().unwrap(), subject);
         // Whoever authorizes the request sees all three.
         let requested = request.subject();
@@ -958,8 +1005,15 @@ mod tests {
             Time::utc(2034, 1, 1, 0, 0, 0),
         );
 
-        let cert =
-            Certificate::issue_from_csr(&ca_signer, &ca_name, &csr, &validity, 7, false).unwrap();
+        let cert = Certificate::issue_from_csr(
+            &ca_signer,
+            &ca_name,
+            &csr.verify_self_signed().unwrap(),
+            &validity,
+            7,
+            false,
+        )
+        .unwrap();
 
         assert_eq!(
             cert.subject().unwrap(),

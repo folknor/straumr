@@ -104,7 +104,7 @@ impl EngineCommon {
             crls: crls.clone(),
             signature_policy: signatures,
             issuer_policy: issuers,
-            verification_time: verification_time.clone(),
+            verification_time: *verification_time,
             alpn_protocols: alpn_protocols.clone(),
             record_size_limit: *record_size_limit,
             key_log: key_log.clone(),

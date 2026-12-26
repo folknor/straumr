@@ -369,9 +369,13 @@ fn magnitude(serial: u64) -> Vec<u8> {
 fn crl(issuer: &Ca, number: u64, serials: impl Iterator<Item = u64>) -> Result<Vec<u8>, Failure> {
     let mut builder =
         CrlBuilder::new(&issuer.name, time(2026, 1, 1), time(2099, 1, 1)).map_err(failed("CRL"))?;
-    builder.crl_number(number);
+    builder.crl_number(number.into());
     for serial in serials {
-        builder.revoke(&magnitude(serial), time(2026, 1, 1), None);
+        builder.revoke(
+            straumr_tls::x509::SerialNumber::from_magnitude(&magnitude(serial)),
+            time(2026, 1, 1),
+            None,
+        );
     }
     let crl = builder.sign(&issuer.key.signer()).map_err(failed("CRL"))?;
     Ok(crl.to_der().to_vec())

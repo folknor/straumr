@@ -65,7 +65,7 @@ pub(crate) fn verification_time(
     clock: &dyn crate::tls::WallClock,
 ) -> Result<Time, Error> {
     pinned
-        .cloned()
+        .copied()
         .or_else(|| clock.unix().map(|now| Time::from_unix(now.as_secs())))
         .ok_or(Error::NoVerificationTime)
 }
@@ -398,7 +398,7 @@ mod tests {
             unsupported
         );
         let now = Time::utc(2026, 1, 1, 0, 0, 0);
-        let crl = CrlBuilder::new(&name, now.clone(), Time::utc(2099, 1, 1, 0, 0, 0))
+        let crl = CrlBuilder::new(&name, now, Time::utc(2099, 1, 1, 0, 0, 0))
             .unwrap()
             .sign(&signer)
             .unwrap();

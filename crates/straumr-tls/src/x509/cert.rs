@@ -11,7 +11,6 @@ pub use build::PreparedCertificate;
 #[cfg(test)]
 pub(crate) use build::{build_tbs_raw, legacy_extensions};
 pub(super) use build::{check_extensions, names_from_strings};
-pub use parse::SanIp;
 pub(super) use parse::parse_general_names;
 #[cfg(feature = "system-trust")]
 pub(crate) use parse::parse_key_usage;
@@ -19,11 +18,31 @@ pub(crate) use parse::{
     CaConstraints, CertFields, ParsedCert, Policies, PolicyLimits, SubjectAltNames, dns_san_name,
 };
 
-/// A parsed/owned X.509 certificate, stored as its DER encoding.
-#[derive(Clone, PartialEq, Eq)]
+/// Owned certificate DER. Inspection is lazy so even an unsigned certificate
+/// can be inspected as far as its fields are readable.
+#[derive(Clone)]
 pub struct Certificate {
     der: Vec<u8>,
+    inspection: std::sync::OnceLock<Result<alloc::sync::Arc<parse::Inspection>, super::Error>>,
+    well_formed: std::sync::OnceLock<Result<(), super::Error>>,
 }
+
+impl Certificate {
+    fn owned(der: Vec<u8>) -> Self {
+        Self {
+            der,
+            inspection: Default::default(),
+            well_formed: Default::default(),
+        }
+    }
+}
+
+impl PartialEq for Certificate {
+    fn eq(&self, other: &Self) -> bool {
+        self.der == other.der
+    }
+}
+impl Eq for Certificate {}
 
 impl core::fmt::Debug for Certificate {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {

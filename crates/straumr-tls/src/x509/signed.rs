@@ -80,20 +80,35 @@ impl<'a> Signed<'a> {
     pub(crate) fn signature(self) -> &'a [u8] {
         self.0.signature
     }
-
-    pub(crate) fn evidence(self) -> Evidence<'a> {
-        Evidence {
-            algorithm: self.algorithm(),
-            tbs: self.0.tbs,
-            signature: self.0.signature,
-        }
-    }
 }
 
 /// A [`Signed`] for whoever keeps the DER it was read out of: where the parts lie in that,
 /// and the algorithm, read once.
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct KeptSignature {
+pub(crate) struct KeptSignature(KeptEnvelope);
+
+impl KeptSignature {
+    pub(crate) fn of(whole: &[u8], signed: Signed<'_>) -> Self {
+        Self(KeptEnvelope::of(whole, signed.0))
+    }
+
+    pub(crate) fn algorithm_oid(&self) -> Oid<'_> {
+        self.0.algorithm_oid()
+    }
+
+    pub(crate) fn algorithm(&self) -> Result<SignatureAlgorithmIdentifier<'_>, Error> {
+        self.0.algorithm()
+    }
+
+    pub(crate) fn within<'a>(&'a self, whole: &'a [u8]) -> Evidence<'a> {
+        self.0.evidence(whole)
+    }
+}
+
+/// Inspection also admits an empty signature. Only a signed envelope
+/// can yield evidence for verification.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct KeptEnvelope {
     tbs: Range<usize>,
     signature: Range<usize>,
     algorithm_oid: OidBuf,
@@ -102,15 +117,20 @@ pub(crate) struct KeptSignature {
     params: Result<SignatureParams, Error>,
 }
 
-impl KeptSignature {
-    /// `signed` was read out of `whole`.
-    pub(crate) fn of(whole: &[u8], signed: Signed<'_>) -> Self {
+impl KeptEnvelope {
+    pub(super) fn of(whole: &[u8], envelope: Envelope<'_>) -> Self {
         Self {
-            tbs: place(whole, signed.tbs()),
-            signature: place(whole, signed.signature()),
-            algorithm_oid: signed.raw_algorithm().oid().into(),
-            params: signed.algorithm().map(|algorithm| algorithm.params()),
+            tbs: place(whole, envelope.tbs),
+            signature: place(whole, envelope.signature),
+            algorithm_oid: envelope.algorithm.oid().into(),
+            params: SignatureAlgorithmIdentifier::read(&envelope.algorithm)
+                .map(|algorithm| algorithm.params()),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn tbs<'a>(&self, whole: &'a [u8]) -> &'a [u8] {
+        &whole[self.tbs.clone()]
     }
 
     pub(crate) fn algorithm_oid(&self) -> Oid<'_> {
@@ -125,8 +145,14 @@ impl KeptSignature {
         ))
     }
 
-    /// What there is to verify, in the same `whole` as [`of`](Self::of) had.
-    pub(crate) fn within<'a>(&'a self, whole: &'a [u8]) -> Evidence<'a> {
+    pub(super) fn signed_within<'a>(&'a self, whole: &'a [u8]) -> Result<Evidence<'a>, Error> {
+        if self.signature.is_empty() {
+            return Err(Error::Malformed);
+        }
+        Ok(self.evidence(whole))
+    }
+
+    fn evidence<'a>(&'a self, whole: &'a [u8]) -> Evidence<'a> {
         Evidence {
             algorithm: self.algorithm(),
             tbs: &whole[self.tbs.clone()],

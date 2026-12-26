@@ -743,7 +743,7 @@ impl OcspResponse {
 
     /// `producedAt` - when the responder generated the response.
     pub fn produced_at(&self) -> Time {
-        self.produced_at.clone()
+        self.produced_at
     }
 
     /// The first certificate that came with the response and that it names as its
@@ -1754,15 +1754,15 @@ mod tests {
         // `Time::utc` builds the 13-byte UTCTime repr. Same instant, different
         // string - compare on the underlying Unix epoch.
         assert_eq!(
-            single.this_update.to_unix(),
-            Time::utc(2026, 1, 1, 0, 0, 0).to_unix()
+            single.this_update.to_unix_checked().unwrap(),
+            Time::utc(2026, 1, 1, 0, 0, 0).to_unix_checked().unwrap()
         );
         assert_eq!(
             single
                 .next_update
                 .as_ref()
-                .map(super::super::time::Time::to_unix),
-            Some(Time::utc(2026, 1, 8, 0, 0, 0).to_unix())
+                .map(|time| time.to_unix_checked().unwrap()),
+            Some(Time::utc(2026, 1, 8, 0, 0, 0).to_unix_checked().unwrap())
         );
 
         // Signature verifies under the issuer key.
@@ -1825,8 +1825,8 @@ mod tests {
             } => {
                 // GeneralizedTime round-trip - compare on the instant.
                 assert_eq!(
-                    revocation_time.to_unix(),
-                    Time::utc(2026, 5, 1, 0, 0, 0).to_unix()
+                    revocation_time.to_unix_checked().unwrap(),
+                    Time::utc(2026, 5, 1, 0, 0, 0).to_unix_checked().unwrap()
                 );
                 assert_eq!(*reason, Some(CrlReason::KeyCompromise));
             }
@@ -1999,7 +1999,7 @@ mod tests {
         let (issuer, leaf, ca) = issuer_and_leaf();
         let now = Time::utc(2026, 1, 1, 0, 0, 0);
         let key = rsa_b();
-        let good = || OcspResponseBuilder::good(&leaf, &issuer, now.clone(), None).unwrap();
+        let good = || OcspResponseBuilder::good(&leaf, &issuer, now, None).unwrap();
         let direct = good()
             .embed(vec![0x30, 0])
             .sign(&CertSigner::Rsa(&ca))
@@ -2206,7 +2206,7 @@ mod tests {
             &responder_extensions,
         )
         .expect("issue responder");
-        let resp = OcspResponseBuilder::good(&leaf, &issuer, now.clone(), None)
+        let resp = OcspResponseBuilder::good(&leaf, &issuer, now, None)
             .unwrap()
             .delegated_responder_cert(responder_cert.to_der().to_vec())
             .sign(&CertSigner::Ecdsa(&responder_key))
@@ -2343,7 +2343,7 @@ mod tests {
             Certificate::self_signed_general(&signer, &renamed, &validity(), 1, true, &[]).unwrap();
         let from = Time::utc(2026, 1, 1, 0, 0, 0);
         for by in [&issuer, &renamed] {
-            let response = OcspResponseBuilder::good(&leaf, by, from.clone(), None)
+            let response = OcspResponseBuilder::good(&leaf, by, from, None)
                 .unwrap()
                 .responder_id_by_name();
             let tbs = response.build_tbs_response_data().unwrap();
@@ -2381,11 +2381,9 @@ mod tests {
         let until = Some(Time::utc(2026, 6, 1, 0, 0, 0));
         let old = Some(Time::utc(2026, 2, 1, 0, 0, 0));
         let now = Time::utc(2026, 3, 1, 0, 0, 0);
-        let good = |until| OcspResponseBuilder::good(&leaf, &issuer, from.clone(), until).unwrap();
-        let revoked = |until| {
-            OcspResponseBuilder::revoked(&leaf, &issuer, from.clone(), until, from.clone(), None)
-                .unwrap()
-        };
+        let good = |until| OcspResponseBuilder::good(&leaf, &issuer, from, until).unwrap();
+        let revoked =
+            |until| OcspResponseBuilder::revoked(&leaf, &issuer, from, until, from, None).unwrap();
         let row = |builder: OcspResponseBuilder| {
             let tbs = builder.build_tbs_response_data().unwrap();
             let mut data = Reader::new(&tbs);
@@ -2414,27 +2412,20 @@ mod tests {
             .finish(&signature)
             .unwrap()
         };
-        let fine = row(good(until.clone()));
-        let bad = row(revoked(until.clone()).hash_algorithm(OcspHash::Sha256));
-        let stale = row(good(old.clone()));
+        let fine = row(good(until));
+        let bad = row(revoked(until).hash_algorithm(OcspHash::Sha256));
+        let stale = row(good(old));
         let was_bad = row(revoked(old));
-        let mut inverted = good(until.clone());
+        let mut inverted = good(until);
         inverted.next_update = Some(Time::utc(2025, 1, 1, 0, 0, 0));
         let inverted = row(inverted);
-        let other = row(OcspResponseBuilder::revoked(
-            &issuer,
-            &issuer,
-            from.clone(),
-            until.clone(),
-            from.clone(),
-            None,
-        )
-        .unwrap());
+        let other =
+            row(OcspResponseBuilder::revoked(&issuer, &issuer, from, until, from, None).unwrap());
         let mut unknown = good(until);
         unknown.status = OcspCertStatus::Unknown;
         let unknown = row(unknown);
         let taken_back = OcspCertStatus::Revoked {
-            revocation_time: from.clone(),
+            revocation_time: from,
             reason: None,
         };
         let policy = SignaturePolicy::modern();
@@ -2488,10 +2479,16 @@ mod tests {
             (&ancient, None, false),
             (&ancient, Some(&after), false),
         ] {
-            let (this, next) = (|| this_update.clone(), || next_update.cloned());
-            let good = OcspResponseBuilder::good(&leaf, &issuer, this(), next());
-            let revoked =
-                OcspResponseBuilder::revoked(&leaf, &issuer, this(), next(), from.clone(), None);
+            let good =
+                OcspResponseBuilder::good(&leaf, &issuer, *this_update, next_update.copied());
+            let revoked = OcspResponseBuilder::revoked(
+                &leaf,
+                &issuer,
+                *this_update,
+                next_update.copied(),
+                from,
+                None,
+            );
             for builder in [good, revoked] {
                 let expected = (!fine).then_some(Error::Malformed);
                 assert_eq!(builder.as_ref().err(), expected.as_ref());
@@ -2509,7 +2506,7 @@ mod tests {
     fn only_version_1_of_a_response_is_read() {
         let (issuer, leaf, key) = issuer_and_leaf();
         let at = Time::utc(2026, 1, 1, 0, 0, 0);
-        let plain = OcspResponseBuilder::good(&leaf, &issuer, at.clone(), None)
+        let plain = OcspResponseBuilder::good(&leaf, &issuer, at, None)
             .unwrap()
             .build_tbs_response_data()
             .unwrap();
@@ -2737,7 +2734,7 @@ mod tests {
         let (issuer, leaf, issuer_key) = issuer_and_leaf();
         let signer = CertSigner::Rsa(&issuer_key);
         let this_update = Time::utc(2026, 1, 1, 0, 0, 0);
-        let resp = OcspResponseBuilder::good(&leaf, &issuer, this_update.clone(), None)
+        let resp = OcspResponseBuilder::good(&leaf, &issuer, this_update, None)
             .unwrap()
             .sign(&signer)
             .unwrap();
@@ -2880,7 +2877,7 @@ mod tests {
         let (issuer, leaf, key) = issuer_and_leaf();
         let at = Time::utc(2026, 1, 1, 0, 0, 0);
         let signer = CertSigner::Rsa(&key);
-        let good = OcspResponseBuilder::good(&leaf, &issuer, at.clone(), None).unwrap();
+        let good = OcspResponseBuilder::good(&leaf, &issuer, at, None).unwrap();
         let data = good.build_tbs_response_data().unwrap();
         let mut fields = Reader::only_sequence(&data).unwrap();
         let responder = fields.read_element().unwrap();
@@ -2927,7 +2924,7 @@ mod tests {
     fn who_cannot_check_a_signature_says_why() {
         let (issuer, leaf, key) = issuer_and_leaf();
         let at = Time::utc(2026, 1, 1, 0, 0, 0);
-        let good = || OcspResponseBuilder::good(&leaf, &issuer, at.clone(), None).unwrap();
+        let good = || OcspResponseBuilder::good(&leaf, &issuer, at, None).unwrap();
         let response = good().sign(&CertSigner::Rsa(&key)).unwrap();
         let large = SignaturePolicy::modern().with_min_rsa_bits(4096);
         assert_eq!(
@@ -3218,7 +3215,7 @@ mod tests {
         let (issuer, leaf, issuer_key) = issuer_and_leaf();
         let start = Time::utc(2026, 1, 1, 0, 0, 0);
         let end = Time::utc(2026, 1, 8, 0, 0, 0);
-        let resp = OcspResponseBuilder::good(&leaf, &issuer, start.clone(), Some(end.clone()))
+        let resp = OcspResponseBuilder::good(&leaf, &issuer, start, Some(end))
             .unwrap()
             .sign(&CertSigner::Rsa(&issuer_key))
             .unwrap();
@@ -3263,7 +3260,7 @@ mod tests {
                 Some(Time::utc(2026, 1, 8, 0, 0, 0)),
             )
             .unwrap()
-            .produced_at(now.clone())
+            .produced_at(now)
             .prepare(SignatureAlgId::RsaPkcs1Sha256)
             .unwrap();
             // Sign an impossible month so refusal cannot be due to a bad signature.

@@ -171,9 +171,13 @@ mod tests {
         fn crl(&self, revoked: Option<u8>) -> Vec<u8> {
             let since = Time::utc(2025, 1, 1, 0, 0, 0);
             let mut list =
-                CrlBuilder::new(&self.name, since.clone(), Time::utc(2099, 1, 1, 0, 0, 0)).unwrap();
+                CrlBuilder::new(&self.name, since, Time::utc(2099, 1, 1, 0, 0, 0)).unwrap();
             if let Some(serial) = revoked {
-                list.revoke(&[serial], since, None);
+                list.revoke(
+                    crate::x509::SerialNumber::from_magnitude(&[serial]),
+                    since,
+                    None,
+                );
             }
             let signed = list.sign(&CertSigner::Ecdsa(&self.key)).unwrap();
             signed.to_der().to_vec()
@@ -384,7 +388,7 @@ mod tests {
         let revoked = OcspResponseBuilder::revoked(
             &of(&sent[0]),
             &of(&weak.root()),
-            since.clone(),
+            since,
             Some(Time::utc(2027, 1, 1, 0, 0, 0)),
             since,
             None,

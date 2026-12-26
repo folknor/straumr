@@ -318,7 +318,7 @@ fn pki_openssl_differential() {
                 "verify",
                 "-x509_strict",
                 "-attime",
-                &time.to_unix().to_string(),
+                &time.to_unix_checked().unwrap().to_string(),
                 "-purpose",
                 "sslserver",
                 "-verify_hostname",
@@ -434,7 +434,7 @@ fn pki_public_hosts() {
             assert_eq!(peer.verify_server_with(&self.0), Ok(()));
             // A time that is not kept fails the count below.
             if let Ok(mut times) = self.1.lock() {
-                times.push(peer.verification_time().cloned());
+                times.push(peer.verification_time().copied());
             }
             Ok(())
         }
@@ -513,7 +513,13 @@ fn pki_public_hosts() {
         // The same chain on its own, at the time the handshake judged it.
         let chain = tls.connection().peer_certificates().unwrap();
         let leaf = Certificate::parse_der(chain.leaf()).unwrap();
-        let past = leaf.validity().unwrap().not_after.to_unix() + 1;
+        let past = leaf
+            .validity()
+            .unwrap()
+            .not_after
+            .to_unix_checked()
+            .unwrap()
+            + 1;
         let check = |policy: &CertificatePolicy, name, time: &Time| {
             let name = ReferenceName::parse(name).unwrap();
             policy

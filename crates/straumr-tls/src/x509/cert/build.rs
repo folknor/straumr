@@ -6,8 +6,8 @@ use alloc::vec::Vec;
 use super::parse::check_tbs_for_signing;
 use super::{Certificate, SubjectAltNames};
 use crate::x509::{
-    CertSigner, CertificationRequest, Error, Extension, GeneralName, Name, ParseLimit,
-    SignatureAlgId, ToName, Validity,
+    CertSigner, Error, Extension, GeneralName, Name, ParseLimit, SerialNumber, SignatureAlgId,
+    ToName, Validity, VerifiedRequest,
 };
 use crate::x509::{extension, oid};
 use straumr_crypto::der::{encode_bit_string, encode_context, encode_integer, encode_sequence};
@@ -24,7 +24,6 @@ pub(in crate::x509) fn names_from_strings(
     allow_wildcards: bool,
 ) -> Result<Vec<GeneralName>, Error> {
     use crate::ident::ReferenceName;
-    use core::net::IpAddr;
 
     let mut result = Vec::new();
     for &host in names {
@@ -36,8 +35,7 @@ pub(in crate::x509) fn names_from_strings(
             }
             ReferenceName::Dns(dns) => GeneralName::Dns(dns.into()),
             ReferenceName::Ip(_) if wildcard => return Err(Error::Malformed),
-            ReferenceName::Ip(IpAddr::V4(ip)) => GeneralName::IpV4(ip.octets()),
-            ReferenceName::Ip(IpAddr::V6(ip)) => GeneralName::IpV6(ip.octets()),
+            ReferenceName::Ip(ip) => GeneralName::Ip(ip),
         };
         if !result.contains(&san) {
             result.push(san);
@@ -58,7 +56,7 @@ fn normalized_certificate_names() {
         names_from_strings(&hosts, true).unwrap(),
         [
             GeneralName::Dns("xn--bcher-kva.example".into()),
-            GeneralName::IpV6(core::net::Ipv6Addr::LOCALHOST.octets()),
+            GeneralName::Ip(core::net::Ipv6Addr::LOCALHOST.into()),
             GeneralName::Dns("*.example.org".into()),
         ]
     );
@@ -87,7 +85,7 @@ pub(crate) fn legacy_extensions(is_ca: bool, sans: &[&str]) -> Vec<Extension> {
 /// arbitrary slice of v3 extensions.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_tbs_raw(
-    serial: u64,
+    serial: impl Into<SerialNumber>,
     issuer_der: &[u8],
     subject_der: &[u8],
     validity: &Validity,
@@ -97,7 +95,7 @@ pub(crate) fn build_tbs_raw(
 ) -> Result<Vec<u8>, Error> {
     let mut body = Vec::new();
     body.extend_from_slice(&encode_context(0, &encode_integer(&[2]))); // version v3
-    body.extend_from_slice(&encode_integer(&serial.to_be_bytes()));
+    body.extend_from_slice(&encode_integer(serial.into().magnitude()));
     body.extend_from_slice(sig_algid);
     body.extend_from_slice(issuer_der);
     body.extend_from_slice(&validity.to_der()?);
@@ -160,7 +158,7 @@ impl PreparedCertificate {
     /// Every certificate that is issued is made here. Nobody gets to sign what this
     /// crate and other strict readers refuse: the assembled `TBSCertificate` goes
     /// through the rules of the reader ([`check_tbs_for_signing`]). A reader lets
-    /// some things pass that are not signed all the same: the serial number zero
+    /// some things pass that are not signed all the same: a zero or overlong serial
     /// (RFC 5280 §4.1.2.2), a name that is blank or has a character that it cannot
     /// hold, and what [`check_extensions`] finds in a `subjectAltName`.
     fn new(
@@ -169,10 +167,10 @@ impl PreparedCertificate {
         subject: &Name,
         subject_key: &AnyPublicKey,
         validity: &Validity,
-        serial: u64,
+        serial: SerialNumber,
         extensions: &[Extension],
     ) -> Result<Self, Error> {
-        if serial == 0 {
+        if !serial.issuable() {
             return Err(Error::Malformed);
         }
         issuer.check_for_signing()?;
@@ -223,7 +221,7 @@ impl Certificate {
         subject: &dyn ToName,
         subject_key: &BoxedRsaPublicKey,
         validity: &Validity,
-        serial: u64,
+        serial: impl Into<SerialNumber>,
         is_ca: bool,
     ) -> Result<Certificate, Error> {
         Self::issue_with_sans(
@@ -248,7 +246,7 @@ impl Certificate {
         subject: &dyn ToName,
         subject_key: &BoxedRsaPublicKey,
         validity: &Validity,
-        serial: u64,
+        serial: impl Into<SerialNumber>,
         is_ca: bool,
         dns_names: &[&str],
     ) -> Result<Certificate, Error> {
@@ -269,7 +267,7 @@ impl Certificate {
         key: &BoxedRsaPrivateKey,
         subject: &dyn ToName,
         validity: &Validity,
-        serial: u64,
+        serial: impl Into<SerialNumber>,
         is_ca: bool,
     ) -> Result<Certificate, Error> {
         let name = subject.to_name()?;
@@ -283,7 +281,7 @@ impl Certificate {
         key: &AnyPrivateKey,
         subject: &dyn ToName,
         validity: &Validity,
-        serial: u64,
+        serial: impl Into<SerialNumber>,
         is_ca: bool,
         dns_names: &[&str],
     ) -> Result<Certificate, Error> {
@@ -313,7 +311,7 @@ impl Certificate {
         subject: &dyn ToName,
         subject_key: &AnyPublicKey,
         validity: &Validity,
-        serial: u64,
+        serial: impl Into<SerialNumber>,
         is_ca: bool,
         dns_names: &[&str],
     ) -> Result<Certificate, Error> {
@@ -325,7 +323,7 @@ impl Certificate {
             &subject,
             subject_key,
             validity,
-            serial,
+            serial.into(),
             &exts,
         )
     }
@@ -347,7 +345,7 @@ impl Certificate {
     /// - There are more than 64 extensions.
     /// - The subject's key is an RSA key of a size, or with a public exponent, that
     ///   [`RsaPolicy::LEGACY`](straumr_crypto::rsa::RsaPolicy::LEGACY) does not allow.
-    /// - The serial number is zero, the issuer is empty, or a name has a
+    /// - The serial number is zero or exceeds 159 bits, the issuer is empty, or a name has a
     ///   character that it cannot hold.
     /// - The issuer, the subject or a `directoryName` has attributes and nothing
     ///   but white space in them, or a
@@ -372,7 +370,7 @@ impl Certificate {
         subject: &dyn ToName,
         subject_key: &AnyPublicKey,
         validity: &Validity,
-        serial: u64,
+        serial: impl Into<SerialNumber>,
         extensions: &[Extension],
     ) -> Result<Certificate, Error> {
         Self::issue_under(
@@ -381,7 +379,7 @@ impl Certificate {
             &subject.to_name()?,
             subject_key,
             validity,
-            serial,
+            serial.into(),
             extensions,
         )
     }
@@ -393,7 +391,7 @@ impl Certificate {
         subject: &Name,
         subject_key: &AnyPublicKey,
         validity: &Validity,
-        serial: u64,
+        serial: SerialNumber,
         extensions: &[Extension],
     ) -> Result<Certificate, Error> {
         let algid = signer.algorithm_identifier();
@@ -428,7 +426,7 @@ impl Certificate {
         subject: &dyn ToName,
         subject_key: &AnyPublicKey,
         validity: &Validity,
-        serial: u64,
+        serial: impl Into<SerialNumber>,
         extensions: &[Extension],
     ) -> Result<PreparedCertificate, Error> {
         PreparedCertificate::new(
@@ -437,7 +435,7 @@ impl Certificate {
             &subject.to_name()?,
             subject_key,
             validity,
-            serial,
+            serial.into(),
             extensions,
         )
     }
@@ -448,11 +446,19 @@ impl Certificate {
         signer: &CertSigner,
         subject: &dyn ToName,
         validity: &Validity,
-        serial: u64,
+        serial: impl Into<SerialNumber>,
         extensions: &[Extension],
     ) -> Result<Certificate, Error> {
         let (key, name) = (signer.public_key(), subject.to_name()?);
-        Self::issue_under(signer, &name, &name, &key, validity, serial, extensions)
+        Self::issue_under(
+            signer,
+            &name,
+            &name,
+            &key,
+            validity,
+            serial.into(),
+            extensions,
+        )
     }
 
     /// Issues a self-signed certificate using `signer` for both the key and the
@@ -461,7 +467,7 @@ impl Certificate {
         signer: &CertSigner,
         subject: &dyn ToName,
         validity: &Validity,
-        serial: u64,
+        serial: impl Into<SerialNumber>,
         is_ca: bool,
         dns_names: &[&str],
     ) -> Result<Certificate, Error> {
@@ -471,13 +477,13 @@ impl Certificate {
         )
     }
 
-    /// Issues a certificate from a verified PKCS#10 [`CertificationRequest`].
+    /// Issues a certificate from a verified PKCS#10 [`CertificationRequest`](crate::x509::CertificationRequest).
     ///
-    /// The CSR's self-signature is checked first; the new certificate takes its
+    /// The proof establishes possession of the key. The new certificate takes its
     /// complete subject, public key, and every entry of the `subjectAltName` from
     /// the request. The caller must authorize all of that: every one of the
-    /// [`Name::attributes`] of [`CertificationRequest::subject`] and of the
-    /// [`requested_alt_names`](CertificationRequest::requested_alt_names). It fails
+    /// [`Name::attributes`] of [`CertificationRequest::subject`](crate::x509::CertificationRequest::subject) and of the
+    /// [`requested_alt_names`](crate::x509::CertificationRequest::requested_alt_names). It fails
     /// if that list cannot be given, as for an `otherName`.
     ///
     /// The other extensions are not the requester's: `basicConstraints` says what
@@ -488,22 +494,21 @@ impl Certificate {
     pub fn issue_from_csr(
         signer: &CertSigner,
         issuer: &dyn ToName,
-        csr: &CertificationRequest,
+        proof: &VerifiedRequest<'_>,
         validity: &Validity,
-        serial: u64,
+        serial: impl Into<SerialNumber>,
         is_ca: bool,
     ) -> Result<Certificate, Error> {
-        csr.verify_self_signed()?;
+        let csr = proof.request();
         let subject = csr.subject();
-        let subject_key = csr.public_key()?;
         let extensions = default_extensions(subject, is_ca, &csr.requested_alt_names()?)?;
         Self::issue_under(
             signer,
             &issuer.to_name()?,
             subject,
-            &subject_key,
+            proof.public_key(),
             validity,
-            serial,
+            serial.into(),
             &extensions,
         )
     }
@@ -512,8 +517,40 @@ impl Certificate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::x509::{DistinguishedName, Time};
+    use crate::x509::{CertificationRequest, DistinguishedName, Time};
     use straumr_crypto::der::Oid;
+
+    #[test]
+    fn issuance_counts_the_sign_pad_and_keeps_wide_serials() {
+        let key = crate::test_util::p384_key(b"serial");
+        let signer = CertSigner::Ecdsa(&key);
+        let name = DistinguishedName::common_name("issuer");
+        let dates = Validity::new(Time::from_unix(0), Time::from_unix(1000));
+        let issue =
+            |serial| Certificate::self_signed_general(&signer, &name, &dates, serial, false, &[]);
+        for bytes in [&[0x80; 16][..], &[0xff; 19], &[0x7f; 20]] {
+            let number = SerialNumber::from_magnitude(bytes);
+            let cert = issue(number.clone()).unwrap();
+            assert_eq!(cert.serial_number(), Ok(number));
+            cert.verify_signature_with(&signer.public_key()).unwrap();
+        }
+        for bytes in [&[0][..], &[0x80; 20], &[1; 21]] {
+            let number = SerialNumber::from_magnitude(bytes);
+            assert_eq!(issue(number.clone()), Err(Error::Malformed));
+            assert!(matches!(
+                Certificate::prepare(
+                    SignatureAlgId::EcdsaSha384,
+                    &name,
+                    &name,
+                    &signer.public_key(),
+                    &dates,
+                    number,
+                    &[]
+                ),
+                Err(Error::Malformed)
+            ));
+        }
+    }
 
     /// Whoever signs certificates or CRLs is found by its subject, so a
     /// `subjectAltName` does not stand in for it.
@@ -599,7 +636,14 @@ mod tests {
                 Certificate::issue_general(
                     &signer, &ca, &empty, &public, &validity, 1, is_ca, &hosts,
                 ),
-                Certificate::issue_from_csr(&signer, &ca, &request, &validity, 1, is_ca),
+                Certificate::issue_from_csr(
+                    &signer,
+                    &ca,
+                    &request.verify_self_signed().unwrap(),
+                    &validity,
+                    1,
+                    is_ca,
+                ),
             ] {
                 assert_eq!(issued.err(), is_ca.then_some(Error::Malformed));
             }
@@ -610,7 +654,7 @@ mod tests {
     /// either. Beyond that the names are the caller's.
     #[test]
     fn a_san_names_somebody() {
-        use GeneralName::{Dns, Email, IpV6, Uri};
+        use GeneralName::{Dns, Email, Ip, Uri};
         use alloc::string::String;
         use straumr_crypto::der::{encode_oid, encode_string, encode_tlv, tag};
         let key = crate::test_util::p384_key(b"san");
@@ -663,7 +707,7 @@ mod tests {
             Email("  ".into()),
             Uri(String::new()),
             Uri(" ".into()),
-            IpV6(mapped),
+            Ip(mapped.into()),
             GeneralName::DirectoryName(empty),
         ] {
             assert_eq!(
@@ -1117,7 +1161,7 @@ mod tests {
         let public = holder.public_key();
         let from = Time::utc(2024, 1, 1, 0, 0, 0);
         let until = Time::utc(2034, 1, 1, 0, 0, 0);
-        let validity = Validity::new(from.clone(), until.clone());
+        let validity = Validity::new(from, until);
         let written = Name::from_der(&der).unwrap();
         let root =
             Certificate::self_signed_general(&ca, &written, &validity, 1, true, &[]).unwrap();
@@ -1153,7 +1197,15 @@ mod tests {
         let issued = [
             Certificate::issue_general(&ca, &name, &host, &public, &validity, 2, false, &sans)
                 .unwrap(),
-            Certificate::issue_from_csr(&ca, &name, &request, &validity, 3, false).unwrap(),
+            Certificate::issue_from_csr(
+                &ca,
+                &name,
+                &request.verify_self_signed().unwrap(),
+                &validity,
+                3,
+                false,
+            )
+            .unwrap(),
             prepared.finish(&signature).unwrap(),
         ];
         let mut roots = RootCertStore::new();
@@ -1165,8 +1217,12 @@ mod tests {
             let chain = [cert.to_der().to_vec()];
             policy.verify_server_path(&chain, &now).unwrap();
 
-            let mut list = CrlBuilder::new(&name, from.clone(), until.clone()).unwrap();
-            list.revoke(&[serial], from.clone(), None);
+            let mut list = CrlBuilder::new(&name, from, until).unwrap();
+            list.revoke(
+                crate::x509::SerialNumber::from_magnitude(&[serial]),
+                from,
+                None,
+            );
             let list = list.sign(&ca).unwrap();
             assert_eq!(*list.issuer(), name);
             let mut lists = CrlStore::new();
@@ -1225,7 +1281,15 @@ mod tests {
                 CertificationRequest::create(&signer, &subject, &["host.example"]).unwrap();
             let public = signer.public_key();
             for cert in [
-                Certificate::issue_from_csr(&signer, &ca, &request, &validity, 1, false).unwrap(),
+                Certificate::issue_from_csr(
+                    &signer,
+                    &ca,
+                    &request.verify_self_signed().unwrap(),
+                    &validity,
+                    1,
+                    false,
+                )
+                .unwrap(),
                 Certificate::issue_general(
                     &signer,
                     &ca,
@@ -1247,7 +1311,15 @@ mod tests {
         }
         let bare = CertificationRequest::create(&signer, &DistinguishedName::new(), &[]).unwrap();
         assert_eq!(
-            Certificate::issue_from_csr(&signer, &ca, &bare, &validity, 1, false).err(),
+            Certificate::issue_from_csr(
+                &signer,
+                &ca,
+                &bare.verify_self_signed().unwrap(),
+                &validity,
+                1,
+                false
+            )
+            .err(),
             Some(Error::Malformed)
         );
     }

@@ -41,7 +41,8 @@ use super::extension::{ExtensionRef, Extensions};
 use super::signed::{Envelope, KeptSignature, Signed, place};
 use super::time::read_time;
 use super::{
-    CertSigner, Error, Name, SerialNumber, SignatureAlgId, Time, ToName, UnsupportedExtension, oid,
+    CertSigner, CrlNumber, Error, Name, SerialNumber, SignatureAlgId, Time, ToName,
+    UnsupportedExtension, oid,
 };
 use crate::signature_registry::SignaturePolicy;
 use straumr_crypto::der::{
@@ -189,7 +190,7 @@ struct Listed {
     this_update: Time,
     next_update: Option<Time>,
     signed: KeptSignature,
-    number: Result<Option<Vec<u8>>, Error>,
+    number: Result<Option<CrlNumber>, Error>,
     der: Vec<u8>,
     /// Where in `der` the contents of `revokedCertificates` lie.
     entries: Range<usize>,
@@ -205,7 +206,7 @@ pub struct CrlBuilder {
     next_update: Option<Time>,
     entries: Vec<RevokedCertificate>,
     /// `cRLNumber` as an unsigned big-endian magnitude, when set.
-    crl_number: Option<Vec<u8>>,
+    crl_number: Option<CrlNumber>,
 }
 
 impl CrlBuilder {
@@ -234,7 +235,7 @@ impl CrlBuilder {
             this_update,
             next_update: Some(next_update),
             entries: Vec::new(),
-            crl_number: Some(alloc::vec![1]),
+            crl_number: Some(1.into()),
         })
     }
 
@@ -249,23 +250,23 @@ impl CrlBuilder {
     /// increasing sequence number for CRLs issued by this CA, emitted
     /// non-critical as the RFC mandates. Call it with the issuer's persisted
     /// counter; calling again replaces the earlier value.
-    pub fn crl_number(&mut self, number: u64) -> &mut Self {
-        self.crl_number = Some(number.to_be_bytes().to_vec());
+    /// Signing and preparation refuse numbers wider than 159 bits.
+    pub fn crl_number(&mut self, number: CrlNumber) -> &mut Self {
+        self.crl_number = Some(number);
         self
     }
 
-    /// Adds a revoked entry. `serial_be` is the raw big-endian serial number
-    /// (the integer magnitude); it is canonicalized into a strict-DER INTEGER
-    /// body at sign time. Signing and preparation reject [`CrlReason::RemoveFromCRL`]
+    /// Lists an existing serial, even one too wide to issue here.
+    /// Signing and preparation reject [`CrlReason::RemoveFromCRL`]
     /// because the builder produces complete CRLs.
     pub fn revoke(
         &mut self,
-        serial_be: &[u8],
+        serial: SerialNumber,
         revocation_date: Time,
         reason: Option<CrlReason>,
     ) -> &mut Self {
         self.entries.push(RevokedCertificate {
-            serial: SerialNumber::from_magnitude(serial_be),
+            serial,
             revocation_date,
             reason,
         });
@@ -281,7 +282,7 @@ impl CrlBuilder {
             &self.this_update,
             self.next_update.as_ref(),
             &self.entries,
-            self.crl_number.as_deref(),
+            self.crl_number.as_ref(),
             &algid,
         )?;
         let sig = signer.sign(&tbs)?;
@@ -304,7 +305,7 @@ impl CrlBuilder {
             &self.this_update,
             self.next_update.as_ref(),
             &self.entries,
-            self.crl_number.as_deref(),
+            self.crl_number.as_ref(),
             &algid,
         )?;
         Ok(PreparedCrl { tbs, algid })
@@ -396,7 +397,7 @@ fn encode_tbs_cert_list(
     this_update: &Time,
     next_update: Option<&Time>,
     entries: &[RevokedCertificate],
-    crl_number: Option<&[u8]>,
+    crl_number: Option<&CrlNumber>,
     algid: &[u8],
 ) -> Result<Vec<u8>, Error> {
     // A serial listed twice makes a CRL no parser here accepts: refused
@@ -424,7 +425,10 @@ fn encode_tbs_cert_list(
     }
     // `crlExtensions [0] EXPLICIT Extensions OPTIONAL`.
     if let Some(number) = crl_number {
-        let exts = super::extension::encode_extensions(&[crl_number_extension(number)]);
+        if !number.issuable() {
+            return Err(Error::Malformed);
+        }
+        let exts = super::extension::encode_extensions(&[crl_number_extension(number.magnitude())]);
         body.extend_from_slice(&encode_context(0, &exts));
     }
     Ok(encode_sequence(&body))
@@ -440,7 +444,7 @@ struct Frame<'a> {
     entries: &'a [u8],
     /// The magnitudes of the serial numbers in the entries, in their order.
     serials: Vec<&'a [u8]>,
-    number: Result<Option<Vec<u8>>, Error>,
+    number: Result<Option<CrlNumber>, Error>,
 }
 
 impl<'a> Frame<'a> {
@@ -587,7 +591,7 @@ impl<'a> Entry<'a> {
 ///   instance is rejected.
 fn read_crl_extensions(
     extensions: Extensions<'_>,
-) -> Result<Result<Option<Vec<u8>>, Error>, CrlError> {
+) -> Result<Result<Option<CrlNumber>, Error>, CrlError> {
     let mut number = Ok(None);
     for ExtensionRef {
         id,
@@ -630,11 +634,11 @@ fn read_crl_extensions(
     Ok(number)
 }
 
-fn read_number(value: &[u8]) -> Result<Vec<u8>, Error> {
+fn read_number(value: &[u8]) -> Result<CrlNumber, Error> {
     let mut r = Reader::new(value);
     let n = r.read_unsigned_integer_bytes()?;
     r.finish()?;
-    Ok(SerialNumber::without_sign_pad(n).to_vec())
+    Ok(CrlNumber::from_magnitude(n))
 }
 
 impl CertificateRevocationList {
@@ -708,14 +712,14 @@ impl CertificateRevocationList {
 
     /// `thisUpdate`.
     pub fn this_update(&self) -> Time {
-        self.0.this_update.clone()
+        self.0.this_update
     }
 
     /// `nextUpdate`, if present. RFC 5280 §5.1.2.5 requires it. To the chain
     /// validator a list without one can revoke a certificate, and never says
     /// that one is not revoked.
     pub fn next_update(&self) -> Option<Time> {
-        self.0.next_update.clone()
+        self.0.next_update
     }
 
     /// The OID of the CRL's outer `signatureAlgorithm` field,
@@ -757,12 +761,10 @@ impl CertificateRevocationList {
         Ok(signature.verify_with_policy(issuer_key, policy)?)
     }
 
-    /// The `cRLNumber` extension value (RFC 5280 §5.2.3) as an unsigned
-    /// big-endian magnitude (no sign pad; up to 20 octets per the RFC), or
-    /// `None` when the CRL carries no such extension. The value is the one
-    /// [`CrlBuilder::crl_number`] set.
-    pub fn crl_number(&self) -> Result<Option<Vec<u8>>, Error> {
-        self.0.number.clone()
+    /// The unsigned list number, including values wider than this crate issues.
+    /// An absent extension gives `None` and a malformed number gives an error.
+    pub fn crl_number(&self) -> Result<Option<&CrlNumber>, Error> {
+        self.0.number.as_ref().map(Option::as_ref).map_err(|e| *e)
     }
 
     /// The `revokedCertificates` entries, in the order the CRL lists them;
@@ -864,12 +866,12 @@ mod tests {
         )
         .unwrap();
         b.revoke(
-            &[0x01],
+            SerialNumber::from_magnitude(&[0x01]),
             Time::utc(2026, 2, 1, 0, 0, 0),
             Some(CrlReason::KeyCompromise),
         );
         b.revoke(
-            &[0x02, 0x03],
+            SerialNumber::from_magnitude(&[0x02, 0x03]),
             Time::utc(2026, 2, 2, 0, 0, 0),
             Some(CrlReason::Superseded),
         );
@@ -932,7 +934,11 @@ mod tests {
                 Time::utc(2026, 12, 31, 0, 0, 0),
             )
             .unwrap();
-            b.revoke(&[0x01], Time::utc(2026, 2, 1, 0, 0, 0), None);
+            b.revoke(
+                SerialNumber::from_magnitude(&[0x01]),
+                Time::utc(2026, 2, 1, 0, 0, 0),
+                None,
+            );
             b
         };
         let rsa_form = AnyPublicKey::Rsa(key.public_key().clone());
@@ -1007,7 +1013,7 @@ mod tests {
             )
             .unwrap();
             b.revoke(
-                &[0x01],
+                SerialNumber::from_magnitude(&[0x01]),
                 Time::utc(2026, 2, 1, 0, 0, 0),
                 Some(CrlReason::KeyCompromise),
             );
@@ -1094,7 +1100,11 @@ mod tests {
             Time::utc(2099, 1, 1, 0, 0, 0),
         )
         .unwrap();
-        b.revoke(&[0x05], Time::utc(2026, 1, 2, 0, 0, 0), None);
+        b.revoke(
+            SerialNumber::from_magnitude(&[0x05]),
+            Time::utc(2026, 1, 2, 0, 0, 0),
+            None,
+        );
         let crl = b.sign(&signer).unwrap();
 
         let mut der = crl.to_der().to_vec();
@@ -1160,8 +1170,8 @@ mod tests {
                 Time::utc(2099, 1, 1, 0, 0, 0),
             )
             .unwrap();
-            b.revoke(&[0x05], at.clone(), None)
-                .revoke(second, at.clone(), None);
+            b.revoke(SerialNumber::from_magnitude(&[0x05]), at, None)
+                .revoke(SerialNumber::from_magnitude(second), at, None);
             assert!(matches!(
                 b.sign(&CertSigner::Rsa(&key)),
                 Err(CrlError::Invalid(Error::Malformed))
@@ -1173,8 +1183,8 @@ mod tests {
             Time::utc(2099, 1, 1, 0, 0, 0),
         )
         .unwrap();
-        b.revoke(&[0x05], at.clone(), None)
-            .revoke(&[0x00, 0x05], at, None);
+        b.revoke(SerialNumber::from_magnitude(&[0x05]), at, None)
+            .revoke(SerialNumber::from_magnitude(&[0x00, 0x05]), at, None);
         assert!(matches!(
             b.prepare(SignatureAlgId::RsaPkcs1Sha256).map(drop),
             Err(Error::Malformed)
@@ -1563,8 +1573,8 @@ mod tests {
 
         let at = Time::utc(2026, 1, 1, 0, 0, 0);
         let mut builder =
-            CrlBuilder::new(&issuer_dn(), at.clone(), Time::utc(2099, 1, 1, 0, 0, 0)).unwrap();
-        builder.revoke(&[7], at, Some(removal));
+            CrlBuilder::new(&issuer_dn(), at, Time::utc(2099, 1, 1, 0, 0, 0)).unwrap();
+        builder.revoke(SerialNumber::from_magnitude(&[7]), at, Some(removal));
         assert!(matches!(
             builder.prepare(SignatureAlgId::RsaPkcs1Sha256),
             Err(Error::Malformed)
@@ -1654,7 +1664,42 @@ mod tests {
         let crl = CertificateRevocationList::from_der(der).expect("known exts accepted");
         // And the parsed CRL still behaves normally.
         assert!(crl.entries().is_empty());
-        assert_eq!(crl.crl_number().unwrap(), Some(alloc::vec![0x2a]));
+        assert_eq!(crl.crl_number().unwrap(), Some(&CrlNumber::from(0x2a)));
+    }
+
+    #[test]
+    fn wide_numbers_and_external_serials() {
+        let key = rsa_a();
+        let signer = CertSigner::Rsa(&key);
+        let make =
+            || CrlBuilder::new(&issuer_dn(), Time::from_unix(1), Time::from_unix(100)).unwrap();
+        let number = CrlNumber::from_magnitude(&[0xff; 19]);
+        let next = number.successor();
+        assert!(next > number);
+        assert_eq!(next.magnitude(), &[&[1][..], &[0; 19]].concat());
+        let serial = SerialNumber::from_magnitude(&[0xff; 21]);
+        let mut builder = make();
+        builder
+            .crl_number(next.clone())
+            .revoke(serial.clone(), Time::from_unix(1), None);
+        let list = builder.sign(&signer).unwrap();
+        assert_eq!(list.crl_number(), Ok(Some(&next)));
+        assert!(list.contains_serial(&serial));
+        assert_eq!(list.entries()[0].serial, serial);
+        let wide = CrlNumber::from_magnitude(&[0xff; 20]).successor();
+        assert_eq!(wide.magnitude(), &[&[1][..], &[0; 20]].concat());
+        assert_eq!(
+            read_number(&encode_integer(wide.magnitude())),
+            Ok(wide.clone())
+        );
+        for n in [CrlNumber::from_magnitude(&[0x80; 20]), wide] {
+            let mut b = make();
+            b.crl_number(n);
+            assert!(matches!(
+                b.prepare(SignatureAlgId::RsaPkcs1Sha256),
+                Err(Error::Malformed)
+            ));
+        }
     }
 
     /// `CrlBuilder::crl_number` emits a non-critical `cRLNumber`
@@ -1678,13 +1723,17 @@ mod tests {
                 Time::utc(2026, 12, 31, 0, 0, 0),
             )
             .unwrap();
-            b.crl_number(number);
-            b.revoke(&[0x07], Time::utc(2026, 2, 1, 0, 0, 0), None);
+            b.crl_number(number.into());
+            b.revoke(
+                SerialNumber::from_magnitude(&[0x07]),
+                Time::utc(2026, 2, 1, 0, 0, 0),
+                None,
+            );
             let crl = b.sign(&signer).unwrap();
             // Re-parse from DER and verify.
             let parsed = CertificateRevocationList::from_der(crl.to_der().to_vec()).unwrap();
             parsed.verify_signature_with(&signer.public_key()).unwrap();
-            assert_eq!(parsed.crl_number().unwrap(), Some(magnitude));
+            assert_eq!(parsed.crl_number().unwrap().unwrap().magnitude(), magnitude);
             assert!(parsed.contains_serial(&SerialNumber::from_magnitude(&[0x07])));
             assert_eq!(parsed.entries().len(), 1);
         }
@@ -1697,12 +1746,12 @@ mod tests {
             Time::utc(2099, 1, 1, 0, 0, 0),
         )
         .unwrap();
-        b.crl_number(1).crl_number(5);
+        b.crl_number(1.into()).crl_number(5.into());
         let prepared = b.prepare(SignatureAlgId::RsaPkcs1Sha256).unwrap();
         let sig = signer.sign(prepared.tbs()).unwrap();
         let crl = prepared.finish(&sig).unwrap();
         let parsed = CertificateRevocationList::from_der(crl.to_der().to_vec()).unwrap();
-        assert_eq!(parsed.crl_number().unwrap(), Some(alloc::vec![0x05]));
+        assert_eq!(parsed.crl_number().unwrap(), Some(&CrlNumber::from(0x05)));
 
         // No number set → the builder's conformant default of 1.
         let crl = CrlBuilder::new(
@@ -1713,7 +1762,7 @@ mod tests {
         .unwrap()
         .sign(&signer)
         .unwrap();
-        assert_eq!(crl.crl_number().unwrap(), Some(alloc::vec![0x01]));
+        assert_eq!(crl.crl_number().unwrap(), Some(&CrlNumber::from(0x01)));
     }
 
     #[test]
@@ -1737,8 +1786,8 @@ mod tests {
         let signer = CertSigner::Rsa(&key);
         let dn = issuer_dn();
         let until = Time::utc(2099, 1, 1, 0, 0, 0);
-        let b = || CrlBuilder::new(&dn, Time::utc(2026, 1, 1, 0, 0, 0), until.clone()).unwrap();
-        for (b, next) in [(b(), Some(until.clone())), (b().undated(), None)] {
+        let b = || CrlBuilder::new(&dn, Time::utc(2026, 1, 1, 0, 0, 0), until).unwrap();
+        for (b, next) in [(b(), Some(until)), (b().undated(), None)] {
             let crl = b.sign(&signer).unwrap();
             assert!(crl.entries().is_empty());
             assert!(!crl.contains_serial(&SerialNumber::from_magnitude(&[0x42])));
@@ -1753,9 +1802,9 @@ mod tests {
         let begins = Time::utc(2026, 1, 1, 0, 0, 0);
         for (ends, expected) in [
             (Time::utc(2025, 12, 31, 23, 59, 59), Err(Error::Malformed)),
-            (begins.clone(), Ok(())),
+            (begins, Ok(())),
         ] {
-            let built = CrlBuilder::new(&issuer_dn(), begins.clone(), ends.clone());
+            let built = CrlBuilder::new(&issuer_dn(), begins, ends);
             assert_eq!(built.map(drop), expected);
             let next = ends.to_der_choice().unwrap();
             let read = CertificateRevocationList::from_der(crl_der_with_splices(&next, &[], &[]));
@@ -1766,7 +1815,7 @@ mod tests {
     #[test]
     fn a_crl_is_signed() {
         let from = Time::utc(2026, 1, 1, 0, 0, 0);
-        let prepared = CrlBuilder::new(&issuer_dn(), from.clone(), from)
+        let prepared = CrlBuilder::new(&issuer_dn(), from, from)
             .unwrap()
             .prepare(SignatureAlgId::RsaPkcs1Sha256)
             .unwrap();

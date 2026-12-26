@@ -204,50 +204,6 @@ borrow on import.
 
 Bench: N/A
 
-## TLS-024 - Representations of the same thing at the boundary of the module
-
-*From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-
-- Serial numbers: `SerialNumber` when read, `u64` in every function that issues, `&[u8]` in `revoke`. A certificate with an
-  ordinary 16 or 20 octet serial cannot be issued again with the same one, and a CA that wants more than 64 bits cannot have them.
-- `cRLNumber`: `u64` in, `Vec<u8>` out. An issuer cannot take its last list's number and add one if it came from another CA
-  tool with a longer one.
-- Addresses: `core::net::IpAddr` in `ReferenceName`, `SanIp`, `GeneralName::IpV4` and `IpV6`, and `IpSubtree`, with conversions
-  written out in `identity.rs`, `cert/parse.rs` and `tls/pki/identity.rs`.
-- Time: `Time` keeps the seconds and a string beside them, and three functions tell the string's form by its length (13 or 15).
-  `as_str()` gives a two-digit or a four-digit year depending on the year.
-- `Time::to_unix` turns every date before 1970 into 0. `to_unix_checked` exists, all production callers use it, and I found
-  the other only in tests. It is public and has the shorter name.
-
-Move: `SerialNumber` and a number type everywhere, `IpAddr` everywhere, `Time` as seconds with the text made when written, and
-only the checked conversion. Enforce: signatures.
-
-Reading a CRL makes that string for the revocation date of every entry and drops it (`Entry::read` in `x509/crl.rs`):
-measured, 5,054 allocations for 5,000 entries in `brokkr bench crl-ingest --size 5k-random --build allocations`. A
-`Time` of seconds alone would leave none.
-
-Bench: PARTLY - `brokkr bench --iterations 1 x509-parse --case cert-leaf-read,cert-leaf --build allocations --count 100`, kv.allocations_per_op, for the string in `Time` and the Vec in `SerialNumber`; `brokkr bench cert-issue --work prepare` for the writing. Missed: addresses, cRLNumber and `to_unix`, which are API shape.
-
-## TLS-027 - `Certificate` is a byte string that is parsed again for each question
-
-*From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-
-`Certificate::from_der` checks one SEQUENCE header. Some thirty accessors then walk the DER from the start, through
-`Tbs::read` in `x509/cert/parse.rs`, each with its own idea of which fields it validates beyond that: `issuer()` and
-`subject_der()` look at no other field, `spki_der()` checks both names and the dates. So which faults a caller hears of depends on the question. Fifteen or so accessors are the same
-twelve lines around a different parser, beside `Contents::extension`, which has the same parsers in one match.
-The certificates of the TLS path take the other road (`CertFields`), so there are two readers of a certificate that have to
-agree, and the fuzzer's `assert_eq!(c.check_well_formed(), Ok(()))` is what holds them together.
-
-The CRL has shown the better shape: "a CRL whose entries cannot be read ... never exists". Move: `Certificate` is always
-well-formed (`Frame::read` in every constructor) and keeps the ranges of its fields, as `Listed::serials` does. Accessors become
-infallible slices, or parse one extension. What needs a certificate of any kind (`from_der` for a pin, a store that lists what it skips)
-gets a type of its own with little on it. The same for the CSR: today `subject()` works on one whose signature nobody has checked, and only
-rustdoc says so. A `VerifiedRequest` from `verify_self_signed` would let `issue_from_csr` ask for the proof. Enforce: by the type.
-This is a big rewrite and I think it is the right one, after or together with TLS-002.
-
-Bench: COVERED - `brokkr bench x509-parse --case cert-leaf-read,cert-leaf-many-read,cert-leaf,cert-leaf-many`, wall, and kv.allocations_per_op with `--build allocations`: in the -read cases each accessor walks the certificate anew, the others are the strict decode. Requests are in no bench.
-
 ## TLS-038 - Two refusals before the judgement of a certificate give no event
 
 *Paths relative to `crates/straumr-tls/src/tls/`. From reading, not run.*

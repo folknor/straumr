@@ -655,8 +655,11 @@ impl Pki {
                 basic_constraints(false, None).unwrap(),
                 key_usage(Ku::DIGITAL_SIGNATURE).unwrap(),
                 extended_key_usage(&[purpose]).unwrap(),
-                subject_alt_name(&[San::Dns("server.example".into()), San::IpV4([127, 0, 0, 1])])
-                    .unwrap(),
+                subject_alt_name(&[
+                    San::Dns("server.example".into()),
+                    San::Ip([127, 0, 0, 1].into()),
+                ])
+                .unwrap(),
             ],
         )
         .unwrap()
@@ -1002,11 +1005,11 @@ fn response(
     good: bool,
 ) -> Vec<u8> {
     use crate::x509::OcspResponseBuilder;
-    let (now, until) = (now.clone(), Some(Time::utc(2044, 1, 1, 0, 0, 0)));
+    let (now, until) = (*now, Some(Time::utc(2044, 1, 1, 0, 0, 0)));
     let builder = if good {
         OcspResponseBuilder::good(cert, ca, now, until)
     } else {
-        OcspResponseBuilder::revoked(cert, ca, now.clone(), until, now, None)
+        OcspResponseBuilder::revoked(cert, ca, now, until, now, None)
     };
     let signed = builder.unwrap().sign(&CertSigner::Ecdsa(key)).unwrap();
     signed.to_der().to_vec()
@@ -1082,25 +1085,15 @@ fn system_staples_veto_a_revoked_path() {
     );
     // Without a nextUpdate it counts for a day, since a hold can be lifted.
     let endless = |from: Time| {
-        crate::x509::OcspResponseBuilder::revoked(
-            &leaf,
-            &pki.middle,
-            from.clone(),
-            None,
-            from,
-            None,
-        )
-        .unwrap()
-        .sign(&CertSigner::Ecdsa(&pki.issuer))
-        .unwrap()
-        .to_der()
-        .to_vec()
+        crate::x509::OcspResponseBuilder::revoked(&leaf, &pki.middle, from, None, from, None)
+            .unwrap()
+            .sign(&CertSigner::Ecdsa(&pki.issuer))
+            .unwrap()
+            .to_der()
+            .to_vec()
     };
     let long_ago = Time::utc(2026, 1, 1, 0, 0, 0);
-    assert_eq!(
-        revoked(sent, &[Some(endless(now.clone()))], &path),
-        Some((0, 0))
-    );
+    assert_eq!(revoked(sent, &[Some(endless(now))], &path), Some((0, 0)));
     assert_eq!(revoked(sent, &[Some(endless(long_ago))], &path), None);
     // By somebody else, or unreadable.
     let forged = Some(response(&now, &pki.middle, &pki.root, &pki.issuer, false));
@@ -1188,7 +1181,7 @@ fn the_staples_of_a_path_share_one_allowance() {
     );
     let now = wall();
     let theirs = key();
-    let good = || OcspResponseBuilder::good(&leaf, &pki.middle, now.clone(), None).unwrap();
+    let good = || OcspResponseBuilder::good(&leaf, &pki.middle, now, None).unwrap();
     let signed = |builder: OcspResponseBuilder| {
         let signed = builder.sign(&CertSigner::Ecdsa(&theirs)).unwrap();
         signed.to_der().to_vec()
@@ -1317,11 +1310,10 @@ fn a_revocation_counts_below_an_issuer_that_only_the_platform_reads() {
             &[],
         )
         .unwrap();
-        let response =
-            OcspResponseBuilder::revoked(&leaf, &ca, now.clone(), None, now.clone(), None)
-                .unwrap()
-                .sign(&signer)
-                .unwrap();
+        let response = OcspResponseBuilder::revoked(&leaf, &ca, now, None, now, None)
+            .unwrap()
+            .sign(&signer)
+            .unwrap();
         let path = [leaf.to_der().to_vec(), change(&ca)];
         vet_under(
             &policy,
@@ -1362,18 +1354,17 @@ fn a_staple_that_is_passed_over_is_told() {
     let path = [der(&leaf), der(&pki.middle), der(&pki.root)];
     let now = wall();
     let revoked = |cert: &Certificate, from: Time, until: Option<Time>| {
-        OcspResponseBuilder::revoked(cert, &pki.middle, from.clone(), until, from, None).unwrap()
+        OcspResponseBuilder::revoked(cert, &pki.middle, from, until, from, None).unwrap()
     };
     let sign = |builder: OcspResponseBuilder, key: &BoxedEcdsaPrivateKey| {
         let signed = builder.sign(&CertSigner::Ecdsa(key)).unwrap();
         signed.to_der().to_vec()
     };
-    let current = || revoked(&leaf, now.clone(), None);
+    let current = || revoked(&leaf, now, None);
     let expired = responder(&pki, &pki.ca, &years(2020, 2021));
     let month = |month| Time::utc(2026, month, 1, 0, 0, 0);
     let unknown = OcspCertStatus::Unknown;
-    let unknown =
-        OcspResponseBuilder::with_status(&leaf, &pki.middle, now.clone(), None, unknown).unwrap();
+    let unknown = OcspResponseBuilder::with_status(&leaf, &pki.middle, now, None, unknown).unwrap();
     let cases = [
         (vec![0x30, 0], Cause::Unreadable),
         (vec![0x30, 3, 0x0a, 1, 3], Cause::Unsuccessful),
@@ -1383,7 +1374,7 @@ fn a_staple_that_is_passed_over_is_told() {
         ),
         (sign(current(), &pki.ca), Cause::Signature),
         (
-            sign(revoked(&other, now.clone(), None), &pki.issuer),
+            sign(revoked(&other, now, None), &pki.issuer),
             Cause::NoMatchingEntry,
         ),
         (
@@ -1443,7 +1434,7 @@ fn a_malformed_revocation_does_not_count_and_junk_beside_the_signer_does_no_harm
     let path = [der(&leaf), der(&pki.middle)];
     let now = wall();
     let revoked = || {
-        let (from, at) = (now.clone(), now.clone());
+        let (from, at) = (now, now);
         OcspResponseBuilder::revoked(&leaf, &pki.middle, from, None, at, None).unwrap()
     };
     let ask = |response: Vec<u8>| vet(&path[..1], &[Some(response)], &[&path]);

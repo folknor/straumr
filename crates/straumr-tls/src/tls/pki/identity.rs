@@ -7,7 +7,6 @@ use crate::tls::Error;
 #[cfg(test)]
 use crate::x509::Certificate;
 use crate::x509::cert::SubjectAltNames;
-use core::net::IpAddr;
 
 use super::error::{CertificateReason, Fault};
 
@@ -29,11 +28,7 @@ impl SubjectAltNames<'_> {
     /// These are the names of the peer's own certificate.
     pub(crate) fn verify_hostname(&self, host: &ReferenceName) -> Result<(), Fault> {
         let matched = match host {
-            ReferenceName::Ip(ip) => self.ips.iter().any(|san| match (san, ip) {
-                (crate::x509::SanIp::V4(a), IpAddr::V4(b)) => *a == b.octets(),
-                (crate::x509::SanIp::V6(a), IpAddr::V6(b)) => *a == b.octets(),
-                _ => false,
-            }),
+            ReferenceName::Ip(ip) => self.ips.contains(ip),
             ReferenceName::Dns(name) => self
                 .dns
                 .iter()
@@ -157,7 +152,7 @@ mod tests {
             basic_constraints(false, None).unwrap(),
             key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
             // SAN present, but with no dNSName at all.
-            subject_alt_name(&[GeneralName::IpV4([203, 0, 113, 5])]).unwrap(),
+            subject_alt_name(&[GeneralName::Ip([203, 0, 113, 5].into())]).unwrap(),
         ];
         let cert = Certificate::self_signed_with_extensions(
             &signer,
@@ -244,8 +239,8 @@ mod tests {
                 basic_constraints(false, None).unwrap(),
                 key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
                 subject_alt_name(&[
-                    GeneralName::IpV4([10, 0, 0, 1]),
-                    GeneralName::IpV4([8, 0, 0, 1]),
+                    GeneralName::Ip([10, 0, 0, 1].into()),
+                    GeneralName::Ip([8, 0, 0, 1].into()),
                 ])
                 .unwrap(),
             ],

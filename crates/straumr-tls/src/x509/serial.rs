@@ -1,19 +1,64 @@
-use alloc::vec::Vec;
+use alloc::boxed::Box;
+use core::cmp::Ordering;
 
 use super::Error;
 use straumr_crypto::der::Reader;
 
-/// An unsigned X.509 serial number stored as a big-endian magnitude.
-/// Zero is represented by one zero octet. The DER sign pad is omitted.
+// Certificates bound the magnitude. External CRLs, OCSP and platform paths
+// can carry wider values, so the common representation must not truncate them.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SerialNumber(Vec<u8>);
+enum Magnitude {
+    Inline { bytes: [u8; 20], len: u8 },
+    Wide(Box<[u8]>),
+}
+
+impl Magnitude {
+    fn new(input: &[u8]) -> Self {
+        let value = straumr_crypto::der::integer_magnitude(input);
+        let mut bytes = [0; 20];
+        let Some(dest) = bytes.get_mut(..value.len()) else {
+            return Self::Wide(value.into());
+        };
+        dest.copy_from_slice(value);
+        Self::Inline {
+            bytes,
+            len: u8::try_from(value.len()).expect("at most 20 bytes"),
+        }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Inline { bytes, len } => &bytes[..usize::from(*len)],
+            Self::Wide(bytes) => bytes,
+        }
+    }
+
+    // Count the INTEGER sign pad when issuing (RFC 5280 §§4.1.2.2, 5.2.3
+    // and Appendix B). Reading and listing an existing serial are separate.
+    fn fits_integer(&self) -> bool {
+        let bytes = self.bytes();
+        bytes.len() < 20 || (bytes.len() == 20 && bytes[0] < 128)
+    }
+}
+
+/// An unsigned X.509 serial number. Issuance requires a positive value of at most 159 bits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SerialNumber(Magnitude);
+
+impl From<u64> for SerialNumber {
+    fn from(value: u64) -> Self {
+        Self::from_magnitude(&value.to_be_bytes())
+    }
+}
 
 impl SerialNumber {
-    /// Constructs a serial from an unsigned big-endian magnitude.
-    /// Leading zeros are ignored, and an empty magnitude represents zero.
+    /// Unsigned big-endian magnitude. Leading zeros are ignored and empty means zero.
     pub fn from_magnitude(bytes: &[u8]) -> Self {
-        let magnitude = straumr_crypto::der::integer_magnitude(bytes);
-        Self(magnitude.to_vec())
+        Self(Magnitude::new(bytes))
+    }
+
+    pub(super) fn issuable(&self) -> bool {
+        self.is_positive() && self.0.fits_integer()
     }
 
     pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self, Error> {
@@ -24,7 +69,7 @@ impl SerialNumber {
     /// and not negative.
     pub(super) fn from_integer(body: &[u8]) -> Result<Self, Error> {
         let body = straumr_crypto::der::unsigned_integer(body)?;
-        Ok(Self(Self::without_sign_pad(body).to_vec()))
+        Ok(Self::from_magnitude(body))
     }
 
     pub(super) fn without_sign_pad(bytes: &[u8]) -> &[u8] {
@@ -36,12 +81,64 @@ impl SerialNumber {
 
     /// Returns the unsigned big-endian magnitude.
     pub fn magnitude(&self) -> &[u8] {
-        &self.0
+        self.0.bytes()
     }
 
     /// Returns whether the serial is greater than zero.
     pub fn is_positive(&self) -> bool {
-        self.0 != [0]
+        self.magnitude() != [0]
+    }
+}
+
+/// An unsigned CRL sequence number. Zero is allowed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CrlNumber(Magnitude);
+
+impl From<u64> for CrlNumber {
+    fn from(value: u64) -> Self {
+        Self::from_magnitude(&value.to_be_bytes())
+    }
+}
+
+impl CrlNumber {
+    /// Unsigned big-endian magnitude. Leading zeros are ignored and empty means zero.
+    pub fn from_magnitude(bytes: &[u8]) -> Self {
+        Self(Magnitude::new(bytes))
+    }
+
+    /// The unsigned big-endian magnitude, with one zero octet for zero.
+    pub fn magnitude(&self) -> &[u8] {
+        self.0.bytes()
+    }
+
+    /// The following number, even if too large to issue.
+    pub fn successor(&self) -> Self {
+        let mut bytes = self.magnitude().to_vec();
+        for byte in bytes.iter_mut().rev() {
+            *byte = byte.wrapping_add(1);
+            if *byte != 0 {
+                return Self::from_magnitude(&bytes);
+            }
+        }
+        bytes.insert(0, 1);
+        Self::from_magnitude(&bytes)
+    }
+
+    pub(super) fn issuable(&self) -> bool {
+        self.0.fits_integer()
+    }
+}
+
+impl Ord for CrlNumber {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let (a, b) = (self.magnitude(), other.magnitude());
+        a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+    }
+}
+
+impl PartialOrd for CrlNumber {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
     }
 }
 

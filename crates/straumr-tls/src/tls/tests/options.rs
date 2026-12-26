@@ -504,7 +504,11 @@ impl CaFixture {
             Time::utc(2099, 1, 1, 0, 0, 0),
         )
         .unwrap();
-        b.revoke(&[serial], Time::utc(2030, 1, 2, 0, 0, 0), None);
+        b.revoke(
+            crate::x509::SerialNumber::from_magnitude(&[serial]),
+            Time::utc(2030, 1, 2, 0, 0, 0),
+            None,
+        );
         let crl = b.sign(&CertSigner::Ecdsa(&self.ca_key)).unwrap();
         crl.to_der().to_vec()
     }
@@ -517,7 +521,7 @@ impl CaFixture {
         let from = Time::utc(2030, 1, 1, 0, 0, 0);
         let until = Some(Time::utc(2033, 1, 1, 0, 0, 0));
         let builder = if revoked {
-            OcspResponseBuilder::revoked(&cert, &issuer, from.clone(), until, from, None)
+            OcspResponseBuilder::revoked(&cert, &issuer, from, until, from, None)
         } else {
             OcspResponseBuilder::good(&cert, &issuer, from, until)
         };
@@ -1404,11 +1408,11 @@ impl crate::tls::WallClock for OneReading {
         if let Some(count) = readings.as_mut() {
             *count += 1;
             if *count > 1 {
-                let late = Time::utc(2040, 1, 1, 0, 0, 0).to_unix();
+                let late = Time::utc(2040, 1, 1, 0, 0, 0).to_unix_checked()?;
                 return Some(core::time::Duration::from_secs(late));
             }
         }
-        Some(core::time::Duration::from_secs(now().to_unix()))
+        Some(core::time::Duration::from_secs(now().to_unix_checked()?))
     }
 }
 
@@ -1723,8 +1727,12 @@ impl Stapling {
     fn list(&self, serial: u8) -> crate::x509::CrlBuilder {
         let from = Time::utc(2030, 1, 1, 0, 0, 0);
         let until = Time::utc(2099, 1, 1, 0, 0, 0);
-        let mut list = crate::x509::CrlBuilder::new(&self.ca.ca_name, from.clone(), until).unwrap();
-        list.revoke(&[serial], from, None);
+        let mut list = crate::x509::CrlBuilder::new(&self.ca.ca_name, from, until).unwrap();
+        list.revoke(
+            crate::x509::SerialNumber::from_magnitude(&[serial]),
+            from,
+            None,
+        );
         list
     }
     fn signed(&self, list: crate::x509::CrlBuilder) -> Vec<u8> {
