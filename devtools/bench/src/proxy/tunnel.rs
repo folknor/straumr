@@ -19,7 +19,7 @@
 
 use super::isolate;
 use super::peer::Peer;
-use super::support::{through, told};
+use super::support::through;
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report};
 use futures_lite::{AsyncRead, AsyncWrite, future::block_on};
 use std::future::poll_fn;
@@ -33,7 +33,7 @@ use std::time::Duration;
 use straumr_http::socket::{DialOptions, Waits};
 use straumr_proxy::{
     Cutoff, Dial, Dialling, Driver, Found, Looking, Lookup, Network, NetworkStream, ProxyConnector,
-    Resolver, Route, SystemClock, Target, TimedSocket,
+    Resolver, Route, SystemClock, Target, TimedSocket, WithCauses,
 };
 
 const MAX_CHUNK: u64 = 1 << 20;
@@ -167,7 +167,7 @@ struct Counts {
 
 #[expect(clippy::needless_pass_by_value, reason = "map_err passes it by value")]
 fn failed(e: io::Error) -> Failure {
-    format!("the connection: {}", told(&e))
+    format!("the connection: {}", WithCauses(&e))
 }
 
 async fn put_all(io: &mut impl Calls, mut bytes: &[u8]) -> Outcome {
@@ -271,11 +271,11 @@ impl Way {
             let list = vec![self.address];
             let waits = Waits::default();
             let socket = options.dial(list, Driver::Blocking, &end, &waits).await;
-            let socket = socket.map_err(|e| told(&e))?;
+            let socket = socket.map_err(|e| WithCauses(&e).to_string())?;
             return measure(&mut Futures(socket), work, phases).await;
         }
         let tunnel = self.connector.connect(&self.target).await;
-        let tunnel = tunnel.map_err(|e| told(&e))?;
+        let tunnel = tunnel.map_err(|e| WithCauses(&e).to_string())?;
         measure(&mut Futures(tunnel), work, phases).await
     }
 
@@ -295,7 +295,7 @@ impl Way {
             return measure(&mut Tokio(socket), work, phases).await;
         }
         let tunnel = self.connector.connect_tokio(&self.target).await;
-        let tunnel = tunnel.map_err(|e| told(&e))?;
+        let tunnel = tunnel.map_err(|e| WithCauses(&e).to_string())?;
         measure(&mut Tokio(tunnel), work, phases).await
     }
 
@@ -312,7 +312,7 @@ impl Way {
             return block_on(measure(&mut Blocking(socket), work, phases));
         }
         let tunnel = self.connector.connect_blocking(&self.target);
-        let tunnel = tunnel.map_err(|e| told(&e))?;
+        let tunnel = tunnel.map_err(|e| WithCauses(&e).to_string())?;
         block_on(measure(&mut Blocking(tunnel), work, phases))
     }
 }

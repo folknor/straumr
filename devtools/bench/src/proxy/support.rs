@@ -6,7 +6,9 @@ use std::collections::BTreeMap;
 use std::io::Read as _;
 use std::sync::{Arc, Mutex, PoisonError};
 use straumr_http::{BlockingClient, Config, Connector, Request, StatusCode};
-use straumr_proxy::{Dial, Dialling, Looking, Lookup, Network, Proxy, Route, SystemNetwork};
+use straumr_proxy::{
+    Dial, Dialling, Looking, Lookup, Network, Proxy, Route, SystemNetwork, WithCauses,
+};
 
 /// The network of this host, with every connection counted by the port it is
 /// asked for. It changes nothing else.
@@ -60,24 +62,12 @@ pub fn client(config: Config) -> Result<BlockingClient, Failure> {
     BlockingClient::try_new(config).map_err(|e| format!("client: {e}"))
 }
 
-/// An error with everything behind it: the proxy crate says why in its sources.
-pub fn told(error: &dyn std::error::Error) -> String {
-    let mut text = error.to_string();
-    let mut next = error.source();
-    while let Some(error) = next {
-        text.push_str(": ");
-        text.push_str(&error.to_string());
-        next = error.source();
-    }
-    text
-}
-
 /// One request, its answer checked and read to the end.
 pub fn exchange(client: &BlockingClient, url: &str) -> Outcome {
     let request = Request::get(url).map_err(|e| format!("{url}: {e}"))?;
     let mut response = client
         .send(request)
-        .map_err(|e| format!("{url}: {}", told(&e)))?;
+        .map_err(|e| format!("{url}: {}", WithCauses(&e)))?;
     if response.status != StatusCode::OK {
         return Err(format!("{url}: the peer answered {}", response.status));
     }
@@ -86,7 +76,7 @@ pub fn exchange(client: &BlockingClient, url: &str) -> Outcome {
     loop {
         let n = response
             .read(&mut body[got..])
-            .map_err(|e| format!("{url}: {}", told(&e)))?;
+            .map_err(|e| format!("{url}: {}", WithCauses(&e)))?;
         if n == 0 {
             break;
         }

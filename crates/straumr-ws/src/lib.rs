@@ -159,6 +159,7 @@ pub use limits::{InvalidLimit, Limits};
 pub use message::{Message, MessageKind, Received, Stats};
 pub use opening::OPENING_TIMEOUT;
 pub use prepared::PreparedMessage;
+pub use straumr_diagnostics::WithCauses;
 pub use straumr_time::NonZeroDuration;
 pub use straumr_time::{Clock, Cutoff, Sleep};
 

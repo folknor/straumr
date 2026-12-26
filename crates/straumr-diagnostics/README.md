@@ -43,6 +43,21 @@ let _ = straumr_diagnostics::set_observer(|event| {
 [Timeouts and errors](https://github.com/folknor/straumr/blob/main/docs/timeouts-and-errors.md)
 says how these events relate to those of `straumr-server`.
 
+## Printing an error with its causes
+
+An error of straumr describes one layer and has its cause in `source()`. `WithCauses` prints
+the whole chain, separated by `: `, for any error, with no feature enabled:
+
+```rust
+fn report(error: &dyn std::error::Error) {
+    eprintln!("{}", straumr_diagnostics::WithCauses(error));
+}
+```
+
+The straumr crates export it at their root, except `straumr-http-core` and `straumr-time`.
+Unlike an event, a chain can hold text of others: any error in it that is not straumr's prints
+whatever its author wrote.
+
 ## An error that the peer explains
 
 `SaidByPeer` is no event. An error type returns it from `source()` to say that the other end of

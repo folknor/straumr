@@ -23,13 +23,12 @@
 //! listed in, fails the run.
 
 use super::isolate;
-use super::support::told;
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report};
 use std::fmt::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
-use straumr_proxy::{Origin, PacSource, Resolver, Route, SystemSettings, Target};
+use straumr_proxy::{Origin, PacSource, Resolver, Route, SystemSettings, Target, WithCauses};
 
 const MAX_PROFILES: u64 = 256;
 /// Four helpers one after another have to be done within a lookup's 3 s.
@@ -237,7 +236,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let read = || -> Outcome {
         let settings = resolver
             .settings()
-            .map_err(|e| format!("reading the settings: {}", told(&e)))?
+            .map_err(|e| format!("reading the settings: {}", WithCauses(&e)))?
             .ok_or("there are no settings")?;
         if !is_expected(&answer, profiles, &target, &settings) {
             return Err(format!("other settings than arranged: {settings:?}"));

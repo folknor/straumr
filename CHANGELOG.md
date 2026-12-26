@@ -23,6 +23,11 @@ breaking: raise the requirements on all straumr crates together.
   given salt (`PssSpec::sign_with_salt`), and the questions whether a signature fits an RSA key
   (`PssSpec::fits`, `BoxedRsaPublicKey::fits_pkcs1v15`).
 
+- **All crates**: `WithCauses` prints an error with every cause behind it, as
+  `eprintln!("{}", WithCauses(&error))`. It takes any error. All crates with errors have it at
+  their root, except straumr-http-core, for which it is `straumr_diagnostics::WithCauses`. An
+  error of somebody else in the chain prints whatever its author wrote.
+
 - **straumr-sftp** now resolves the SSH program and snapshots the environment
   when preparing a command. Missing programs give `InvalidConfig` even on a
   direct connection. Bare names use only `PATH`. Use `SshConfig::environment`

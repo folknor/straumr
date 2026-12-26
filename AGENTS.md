@@ -55,7 +55,7 @@ So do not be timid:
 | `crates/straumr-http-core` | Shared HTTP/1.1 and HTTP/2 grammar and sans-IO engines |
 | `crates/straumr-proxy` | proxy discovery and tunnels |
 | `crates/straumr-sftp` | SFTP client over the system `ssh` |
-| `crates/straumr-diagnostics` | Structured events shared across crates, delivered to an observer or the application logger, and the one way to start a thread |
+| `crates/straumr-diagnostics` | Structured events shared across crates, delivered to an observer or the application logger, the printing of an error with its causes, and the one way to start a thread |
 | `crates/straumr-test-support` | Unpublished helpers for isolated filesystems, host dependencies, socket peers, closed ports, a manual clock, hang guards, allocation counts, hex and fixed streams of numbers in workspace tests |
 | `crates/straumr-time` | What a timeout means: `Duration::MAX` is off, and how far ahead a driver arms. Also the TCP keepalive of dialled and accepted sockets |
 | `devtools/` | Unpublished workspace members for working on the crates: the fuzzers, each run from its own directory with `run_all.py`, and `bench`, the instruments behind the script benches (`brokkr bench`; `brokkr.d/benches.toml` says how they measure) |

@@ -27,6 +27,7 @@ pub mod cipher;
 mod cpu;
 pub mod ct;
 pub use ct::Choice;
+pub use straumr_diagnostics::WithCauses;
 pub mod der;
 pub mod ec;
 pub mod hash;

@@ -37,6 +37,7 @@ pub use ssh::{
     Auth, HostKeyPolicy, ISOLATED_ENVIRONMENT, RejectedOption, Secret, SshCommand, SshConfig,
     SshConfigFile, ValidatedSshConfig,
 };
+pub use straumr_diagnostics::WithCauses;
 pub use straumr_time::{Clock, Sleep};
 pub use text::ForeignText;
 pub use types::{

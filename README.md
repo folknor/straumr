@@ -141,6 +141,11 @@ or call back into straumr. Events carry typed fields (connection IDs, stages,
 counts, error kinds) and no peer-provided text, credentials, URLs, paths, or
 bodies.
 
+**Errors.** An error describes one layer, and what caused it is in its `source()`. Log it
+as `WithCauses(&error)`, which every crate with errors exports, except `straumr-http-core`,
+and which prints the whole chain. See
+[Reading errors](docs/timeouts-and-errors.md#reading-errors).
+
 ## Platforms and Rust version
 
 Requires Rust 1.95.

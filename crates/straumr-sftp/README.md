@@ -130,19 +130,12 @@ categories for messages, not for security decisions. Invalid settings fail befor
 setting values. The first session-ending error is returned once; subsequent
 calls return `Error::Disconnected`.
 
-Each error's `Display` describes its own layer; walk `source()` for the full
-cause chain:
+Each error's `Display` describes its own layer; `WithCauses` prints it with every
+cause behind it. No error names the host, so add that yourself:
 
 ```rust
-fn describe(error: &dyn std::error::Error) -> String {
-    let mut text = error.to_string();
-    let mut cause = error.source();
-    while let Some(error) = cause {
-        text.push_str(": ");
-        text.push_str(&error.to_string());
-        cause = error.source();
-    }
-    text
+fn report(host: &str, error: &straumr_sftp::Error) {
+    eprintln!("{host}: {}", straumr_sftp::WithCauses(error));
 }
 ```
 

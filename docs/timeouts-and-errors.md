@@ -316,26 +316,37 @@ not wrap two clones of the same socket in separate `TimedSocket`s.
 All crates follow [the error model](../reference/error-model.md):
 
 - **`Display` describes one layer only.** The underlying cause lives in
-  `std::error::Error::source()`, with no repeated text. Walk `source()` when
-  logging or displaying an error:
+  `std::error::Error::source()`, with no repeated text. So `{error}` or
+  `error.to_string()` alone leaves the reason out. To log or display an error, print it
+  with its causes:
 
 ```rust
-fn report(error: &dyn std::error::Error) -> String {
-    let mut text = error.to_string();
-    let mut next = error.source();
-    while let Some(cause) = next {
-        text.push_str(&format!(": {cause}"));
-        next = cause.source();
-    }
-    text
+use straumr_http::WithCauses;
+
+fn report(error: &straumr_http::Error) {
+    eprintln!("sending the report: {}", WithCauses(error));
 }
 ```
 
-- **`Debug` stays safe for logs.** Straumr errors omit URLs, header values,
-  credentials, and bodies (with `straumr-sftp` keeping operation paths and
-  escaped server/`ssh` messages). Foreign error payloads inside `io::Error` are
-  shown in `Debug` as their `io::ErrorKind` only; `source()` keeps the original
-  error.
+`WithCauses` takes any error and writes `{}` of it and of each `source()`, separated by
+`: `. For a `Box<dyn Error>`, write `WithCauses(&*boxed)`. Every straumr crate has the same
+type at its root except `straumr-http-core` and `straumr-time`; with one of those alone, use
+`straumr_diagnostics::WithCauses`. What is not a cause is not in the text: the origin of an
+HTTP request (`origin()`), attempts and routes before the last one (`lost_attempts()`,
+`earlier`), and the host of an SFTP session, which no error has.
+
+- **A chain can hold text that is not straumr's.** Messages of straumr omit URLs, header
+  values, credentials, and bodies. Those of `straumr-sftp` have operation paths and escaped
+  messages of the server or `ssh`. But any error in the chain, the first one included, can be
+  one of your application or of a library: of a request handler, a body reader, a TLS
+  factory, a login provider, or a certificate verifier that could not do its check. Such an
+  error prints whatever its author wrote, line breaks included, and an `io::Error` around it
+  prints the same. Print the chain only where all of that may go. The outer straumr
+  error alone, as `{error}`, quotes nobody else.
+- **`Debug` of a straumr error stays safe for logs.** It omits the same, and shows a foreign
+  payload inside an `io::Error` as its `io::ErrorKind` only, unless you have vouched for it
+  with `straumr_http::Error::with_plain_source`. `source()` keeps the original error. The
+  `Debug` of an `io::Error` itself shows its payload.
 - **Branch on types and accessors, not strings.**
   - `straumr-http`: `error.kind()`, `origin()`, `connect_stage()`, `stream()`,
     `tls()`, `peer_goaway()`, `lost_attempts()`. `peer_goaway()` has the latest HTTP/2
@@ -630,7 +641,7 @@ without blocking the server, and `dropped_events()` (on `ShutdownHandle`,
 
 ```rust,no_run
 use std::{net::TcpListener, sync::mpsc};
-use straumr_server::{FailureCause, ListenerEvent, web::{App, blocking::Server}};
+use straumr_server::{FailureCause, ListenerEvent, WithCauses, web::{App, blocking::Server}};
 
 # fn main() -> std::io::Result<()> {
 let (tx, events) = mpsc::sync_channel(64);
@@ -640,12 +651,7 @@ let server = Server::new(App::default())
 std::thread::spawn(move || {
     for event in events {
         if let ListenerEvent::Failure { id, phase, cause: FailureCause::Application, error, .. } = event {
-            eprintln!("connection {id}, {phase:?}: {error}");
-            let mut cause = std::error::Error::source(&error);
-            while let Some(next) = cause {
-                eprintln!("  because {next}");
-                cause = next.source();
-            }
+            eprintln!("connection {id}, {phase:?}: {}", WithCauses(&error));
         }
     }
 });

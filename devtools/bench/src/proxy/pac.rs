@@ -24,12 +24,11 @@
 //! `evaluate`.
 
 use super::isolate;
-use super::support::told;
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, read_fixture, resident_kib};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
-use straumr_proxy::{Clock, PacScript, PacScriptTuning, Sleep, SystemClock, Target};
+use straumr_proxy::{Clock, PacScript, PacScriptTuning, Sleep, SystemClock, Target, WithCauses};
 
 /// For a load, for an answer and for a thread to end.
 const LIMIT: Duration = Duration::from_secs(30);
@@ -64,7 +63,7 @@ impl Loaded {
             Arc::new(Watched(tx)),
             PacScriptTuning::default(),
         )
-        .map_err(|e| format!("loading the script: {}", told(&e)))?;
+        .map_err(|e| format!("loading the script: {}", WithCauses(&e)))?;
         Ok(Self { script, over })
     }
 
@@ -79,7 +78,7 @@ impl Loaded {
         let answer = self
             .script
             .find_proxy(&question.target)
-            .map_err(|e| format!("asking the script: {}", told(&e)))?;
+            .map_err(|e| format!("asking the script: {}", WithCauses(&e)))?;
         if answer != question.answer {
             return Err(format!(
                 "for {:?} the script said {answer:?}, not {:?}",

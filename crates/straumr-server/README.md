@@ -459,11 +459,11 @@ requests that the web server had no worker, place or stream for, without blockin
 The shutdown handle, or `admission_stats()` of the Tokio server, has the counters:
 `rejected`, `refused`, and `dropped_events` for those that found the channel full. Settings that
 cannot be used are found before anybody is served, and `InvalidSetting::of` has the reason. Each error's
-`Display` describes its own layer and its cause is in `std::error::Error::source()`:
+`Display` describes its own layer, and `WithCauses` prints it with every cause behind it:
 
 ```rust,no_run
 use std::{net::TcpListener, sync::mpsc};
-use straumr_server::{FailureCause, ListenerEvent, web::{App, blocking::Server}};
+use straumr_server::{FailureCause, ListenerEvent, WithCauses, web::{App, blocking::Server}};
 
 # fn main() -> std::io::Result<()> {
 let (tx, events) = mpsc::sync_channel(64);
@@ -471,16 +471,11 @@ let server = Server::new(App::default())
     .tcp(TcpListener::bind("127.0.0.1:8080")?)
     .with_events(tx);
 std::thread::spawn(move || {
-    // Ends with the server. Printing an error is up to you: its text is
-    // whatever the application or a library of its put there.
+    // Ends with the server. Printing such an error is up to you: its text is
+    // whatever the application or a library of its put there, line breaks included.
     for event in events {
         if let ListenerEvent::Failure { id, phase, cause: FailureCause::Application, error, .. } = event {
-            eprintln!("connection {id}, {phase:?}: {error}");
-            let mut cause = std::error::Error::source(&error);
-            while let Some(next) = cause {
-                eprintln!("  because {next}");
-                cause = next.source();
-            }
+            eprintln!("connection {id}, {phase:?}: {}", WithCauses(&error));
         }
     }
 });

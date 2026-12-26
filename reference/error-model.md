@@ -27,8 +27,10 @@ knows both. Most faults this model was made for were in such conversions.
 5. **`Display` is a sentence about this layer. The cause is in `source()` and nowhere
    else.** Whoever prints a chain of our errors reads no sentence twice. A number that is
    part of a kind, such as the proxy's status or the code of a reset, is in the sentence of
-   that kind, and can be in the one of its cause as well. The READMEs show the
-   loop, and no crate has a printer. An outer type that only passes an inner one on, as
+   that kind, and can be in the one of its cause as well. The one printer of a chain is
+   `straumr_diagnostics::WithCauses`, which the crates with errors export at their root. It adds
+   nothing and leaves nothing out. straumr-http-core does not, since it does not depend on
+   straumr-diagnostics. An outer type that only passes an inner one on, as
    `tls::Error::Certificate` does, takes its sentence and its source, and is no link of
    its own.
 6. **Our errors neither print nor hold a rejected text, URL, credential or parser's
@@ -38,7 +40,9 @@ knows both. Most faults this model was made for were in such conversions.
    is no other explanation. The caller's paths are whole. What the other side said, names of
    files included, loses its middle if it is long. A path given as a setting is no exception: the name of the
    setting says which it is. This is about what we write. An error of somebody else, such as
-   a TLS factory's, is kept as a cause, and `source()` gives it with whatever it says.
+   a TLS factory's, is kept as a cause, and `source()` gives it with whatever it says. So a
+   printed chain is no safer than the foreign errors in it, and `WithCauses` says so. It has
+   no `Debug`, since it cannot answer for that of the error it is given.
    The address of a PAC script can hold a token, or name a host inside a network that the
    application never asked for, so the HTTP error of its fetch is kept
    without its `origin()`.
@@ -428,6 +432,6 @@ The identifier of an unsupported extension is not printed either:
 `tests/errors.rs` in straumr-family-tests sends the same failures through the direct
 connector, the proxy adapter and the WebSocket dialler, and pins kind, stage, evidence and
 cause. It reads every chain for text that is repeated or that quotes the URL, and has a TLS
-factory whose own words may be nowhere but in its error. It also lists the public error types
+factory whose own words may be nowhere but in its error, and in a chain that is printed whole. It also lists the public error types
 of the family and requires `Send` and `Sync` of them: add new ones there. The network
 crates and straumr-sftp test that errors of others stay out of the `Debug` of theirs.

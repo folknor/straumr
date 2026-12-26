@@ -42,6 +42,7 @@ extern crate alloc;
 // straumr-http-core's, shared with the client; this crate adds the drivers.
 pub use clock::Clocks;
 use std::time::Duration;
+pub use straumr_diagnostics::WithCauses;
 pub use straumr_http_core::{
     BodyFraming, BodyLimit, Bytes, FinalStatus, Limits, Method, OwnedRequestHead, PeerError,
     RefusalStatus, RequestHead, Response, UsageError, Version,

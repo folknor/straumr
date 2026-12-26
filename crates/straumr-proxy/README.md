@@ -42,7 +42,7 @@ for each attempt, a wrong password goes out every time, which can lock the accou
 use straumr_proxy::{ProxyConnector, Resolver};
 
 let proxies = ProxyConnector::new(Resolver::default())
-    .on_failure(|target, error| eprintln!("{target:?}: {error}"));
+    .on_failure(|target, error| eprintln!("{target:?}: {}", straumr_proxy::WithCauses(error)));
 let for_downloads = proxies.clone();
 // Once the user has dealt with a refused password, for all clones:
 proxies.clear_refusals();
@@ -173,17 +173,18 @@ evaluation errors and TLS failures always error.
 `connect`, `connect_tokio`, `connect_blocking`, `check`, and `on_failure`
 report `ConnectError`, which carries the terminal `Error`, the `RouteTaken`
 (without credentials), and `earlier` `FailedRoute`s. `Display` describes one
-layer; walk `source()` for the full chain:
+layer; `WithCauses` prints it with every cause behind it, though not with the
+`earlier` routes:
 
 ```rust
 # fn show(error: &straumr_proxy::ConnectError) {
-let mut next: Option<&dyn std::error::Error> = Some(error);
-while let Some(error) = next {
-    eprintln!("{error}");
-    next = error.source();
-}
+eprintln!("{}", straumr_proxy::WithCauses(error));
 # }
 ```
+
+An error of somebody else in the chain, such as that of a login provider, prints whatever its
+author wrote. [Reading errors](https://github.com/folknor/straumr/blob/main/docs/timeouts-and-errors.md#reading-errors)
+says more about that.
 
 Failover tries the next route only when a proxy never sends a byte (unreachable,
 dial failure, or silent before answering). Refusals, malformed replies, failed

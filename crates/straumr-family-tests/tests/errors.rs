@@ -273,6 +273,51 @@ fn an_alert_reads_well() {
     reads_well(&ws::Error::from(stream));
 }
 
+/// Every crate has the one printer, and what it prints is every link and nothing else.
+#[test]
+fn a_printed_chain_has_every_cause() {
+    let secret = || io::Error::other(SECRET);
+    let policy = TlsPolicy::custom(move |_, _| Err(secret()));
+    let client = BlockingClient::new(Config {
+        connector: Arc::new(Direct(policy)),
+        ..Config::default()
+    });
+    let request = Request::get("https://origin.test/").unwrap();
+    let error = client.send(request).err().unwrap();
+    let mut links = Vec::new();
+    let mut next: Option<&(dyn StdError + 'static)> = Some(&error);
+    while let Some(link) = next {
+        links.push(link.to_string());
+        next = link.source();
+    }
+    let text = straumr_http::WithCauses(&error).to_string();
+    assert_eq!(text, links.join(": "));
+    // The last word is the factory's, and only the chain has it.
+    assert!(links.len() > 1 && text.ends_with(SECRET), "{text}");
+    assert!(!error.to_string().contains(SECRET));
+
+    let printer: straumr_http::WithCauses<&Error> = straumr_diagnostics::WithCauses(&error);
+    let printer: straumr_crypto::WithCauses<&Error> = printer;
+    let printer: straumr_tls::WithCauses<&Error> = printer;
+    let printer: straumr_proxy::WithCauses<&Error> = printer;
+    let printer: straumr_server::WithCauses<&Error> = printer;
+    let printer: straumr_sftp::WithCauses<&Error> = printer;
+    let printer: ws::WithCauses<&Error> = printer;
+    assert_eq!(printer.to_string(), text);
+
+    // The payload of an `io::Error` is no link of its own.
+    let ended = straumr_time::over(io::Error::new(io::ErrorKind::TimedOut, "silence"));
+    let text = straumr_diagnostics::WithCauses(&ended).to_string();
+    assert_eq!(text.matches("silence").count(), 1, "{text}");
+
+    let entropy = ws::WsError::RandomUnavailable(ws::EntropyError::Unavailable);
+    let text = ws::WithCauses(&entropy).to_string();
+    assert_eq!(
+        text,
+        format!("{entropy}: {}", ws::EntropyError::Unavailable)
+    );
+}
+
 fn cause<'a, T: StdError + 'static>(error: &'a (dyn StdError + 'static)) -> Option<&'a T> {
     let mut next = Some(error);
     while let Some(cause) = next {

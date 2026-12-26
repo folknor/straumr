@@ -50,10 +50,10 @@ impl HttpConnector {
     /// can do without TLS goes on with [`Self::shared_without_roots`]:
     ///
     /// ```no_run
-    /// use straumr_proxy::HttpConnector;
+    /// use straumr_proxy::{HttpConnector, WithCauses};
     ///
     /// let connector = HttpConnector::shared_system().unwrap_or_else(|error| {
-    ///     eprintln!("no certificates, so only http:// will work: {error}");
+    ///     eprintln!("no certificates, so only http:// will work: {}", WithCauses(&error));
     ///     HttpConnector::shared_without_roots()
     /// });
     /// # let _ = connector;

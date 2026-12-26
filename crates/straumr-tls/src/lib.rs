@@ -16,6 +16,7 @@ pub mod signature_registry;
 /// The cryptography, for the keys, digests and sources of randomness that this crate takes
 /// and returns.
 pub use straumr_crypto;
+pub use straumr_diagnostics::WithCauses;
 // The two roles share the connection state machine.
 pub mod tls;
 

@@ -150,18 +150,17 @@ TLS error and `transport_error(&e)` extracts an underlying transport error.
 `position()`, while `Error::VerifierUnavailable` reports that verification
 could not run rather than that the certificate was refused.
 
-To print the full chain, walk the sources.
+`WithCauses` prints an error with every cause behind it:
 
 ```rust
 fn report(error: &dyn std::error::Error) {
-    eprintln!("{error}");
-    let mut next = error.source();
-    while let Some(cause) = next {
-        eprintln!("caused by {cause}");
-        next = cause.source();
-    }
+    eprintln!("{}", straumr_tls::WithCauses(error));
 }
 ```
+
+An error of somebody else in the chain, such as that of your signer or verifier, prints whatever its
+author wrote. [Reading errors](https://github.com/folknor/straumr/blob/main/docs/timeouts-and-errors.md#reading-errors)
+says more about that.
 
 ## Using with `ureq`
 

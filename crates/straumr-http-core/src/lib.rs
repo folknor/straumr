@@ -13,7 +13,8 @@
 //! Nothing here is reported to `straumr-diagnostics`. An engine or a check returns
 //! its error and cannot know what that means: the same rules hold for what a peer
 //! sent and for what the application is about to send. Whoever drives an engine
-//! knows, and decides what to report.
+//! knows, and decides what to report. An error has its cause in `source()`:
+//! `straumr_diagnostics::WithCauses` prints both, as it does for any error.
 //!
 //! ```
 //! use straumr_http_core::{Response, ServerConn, ServerEvent};

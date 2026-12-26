@@ -113,18 +113,18 @@ stream and any leftover bytes to `WebSocket::from_upgraded`.
 
 ## Errors
 
-Each error describes one layer. Walk its sources to print the full chain.
+Each error describes one layer, so `error.to_string()` leaves out what caused it.
+`WithCauses` prints it with every cause behind it:
 
 ```rust
-fn report(error: &dyn std::error::Error) {
-    eprintln!("{error}");
-    let mut next = error.source();
-    while let Some(cause) = next {
-        eprintln!("caused by {cause}");
-        next = cause.source();
-    }
+fn report(error: &straumr_ws::Error) {
+    eprintln!("{}", straumr_ws::WithCauses(error));
 }
 ```
+
+An error of somebody else in the chain, such as that of a stream of yours, prints whatever its
+author wrote. [Reading errors](https://github.com/folknor/straumr/blob/main/docs/timeouts-and-errors.md#reading-errors)
+says more about that.
 
 ## Limits
 

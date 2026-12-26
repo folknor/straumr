@@ -186,19 +186,17 @@ itself went on.
 
 Errors produced by this crate omit URLs, header values, and bodies, and `Debug`
 on `Request` and `Response` prints header names only. `Display` describes one
-layer; walk `source()` for the full cause chain:
+layer; `WithCauses` prints it with every cause behind it:
 
 ```rust
-fn report(error: &straumr_http::Error) -> String {
-    let mut text = error.to_string();
-    let mut next = std::error::Error::source(error);
-    while let Some(cause) = next {
-        text.push_str(&format!(": {cause}"));
-        next = cause.source();
-    }
-    text
+fn report(error: &straumr_http::Error) {
+    eprintln!("{}", straumr_http::WithCauses(error));
 }
 ```
+
+An error of somebody else in the chain, such as that of a TLS factory, prints whatever its
+author wrote. [Reading errors](https://github.com/folknor/straumr/blob/main/docs/timeouts-and-errors.md#reading-errors)
+says more about that.
 
 ## Guides
 
