@@ -1,10 +1,12 @@
 use crate::fields;
+use crate::limits::Budget;
 use core::{fmt, time::Duration};
 use std::sync::Arc;
 use straumr_crypto::rng::{EntropySource, OsRng};
 
 use crate::{
-    AcceptKey, ConfigError, Connection, Keepalive, Limits, WsError, accept_key,
+    AcceptKey, ConfigError, Connection, InvalidLimit, Keepalive, Limits, WsError, accept_key,
+    conn::settings::ConnectionSettings,
     grammar::{self, Subprotocol, check_extra},
     keys::{encode_base64, opening_nonce},
 };
@@ -40,10 +42,10 @@ pub struct ClientHandshake {
     pub(super) protocols: Vec<Subprotocol>,
     origin: Option<ClientOrigin>,
     headers: Vec<ExtraHeader>,
+    max_request_head: usize,
+    max_response_head: usize,
     /// What the resulting connection starts with.
-    limits: Limits,
-    keepalive: Keepalive,
-    write_timeout: Duration,
+    settings: ConnectionSettings,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,6 +64,11 @@ impl Drop for ExtraHeader {
 }
 
 impl ClientHandshake {
+    /// The most bytes of a request by default: 16 KiB, which a server of this crate reads.
+    pub const DEFAULT_MAX_REQUEST_HEAD: usize = crate::tuning::REQUEST_HEAD;
+    /// The most bytes of all response heads together by default: 64 KiB.
+    pub const DEFAULT_MAX_RESPONSE_HEAD: usize = crate::tuning::RESPONSE_HEADS;
+
     /// A handshake with a fresh nonce from the operating system's
     /// cryptographic random source, or an error when that source fails.
     ///
@@ -100,9 +107,9 @@ impl ClientHandshake {
             protocols: Vec::new(),
             origin: None,
             headers: Vec::new(),
-            limits: Limits::new(),
-            keepalive: Keepalive::new(),
-            write_timeout: Duration::MAX,
+            max_request_head: Self::DEFAULT_MAX_REQUEST_HEAD,
+            max_response_head: Self::DEFAULT_MAX_RESPONSE_HEAD,
+            settings: ConnectionSettings::new(),
         }
     }
 
@@ -130,6 +137,70 @@ impl ClientHandshake {
         })
     }
 
+    /// Sets how large the request may be. A larger one is not sent, but
+    /// [`ConfigError::RequestTooLarge`]. Raise it for long credentials or cookies, if the server
+    /// takes them: what is too large for it, it answers with a `431` at best.
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidLimit`] outside 256 bytes through 16 MiB.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let cookie = [b'c'; 20 * 1024];
+    /// let request = straumr_ws::ClientHandshake::try_new()?.with_header("cookie", &cookie)?;
+    /// let mut out = Vec::new();
+    /// assert!(request.write_request("a.example", "/", &mut out).is_err());
+    /// request.try_with_max_request_head(32 * 1024)?.write_request("a.example", "/", &mut out)?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn try_with_max_request_head(mut self, bytes: usize) -> Result<Self, InvalidLimit> {
+        self.max_request_head = Budget::MaxRequestHead.head(bytes)?;
+        Ok(self)
+    }
+
+    /// The most bytes of the request.
+    #[must_use]
+    pub const fn max_request_head(&self) -> usize {
+        self.max_request_head
+    }
+
+    /// Sets how many bytes the answer to the request may have, status line and fields, with all
+    /// informational responses before it. More is
+    /// [`ResponseRejected::HeadTooLarge`](crate::ResponseRejected::HeadTooLarge), whatever the
+    /// status. The body of a refusal does not count.
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidLimit`] outside 256 bytes through 16 MiB.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use straumr_ws::{ClientHandshake, OpeningResponse};
+    ///
+    /// let mut response = b"HTTP/1.1 403 Forbidden\r\nX-Policy: ".to_vec();
+    /// response.resize(100 * 1024, b'p');
+    /// response.extend_from_slice(b"\r\n\r\n");
+    /// let client = ClientHandshake::with_nonce([0; 16]);
+    /// assert!(client.verify_head(&response).is_err());
+    /// let client = client.try_with_max_response_head(128 * 1024)?;
+    /// let (answer, _) = client.verify_head(&response)?.expect("complete");
+    /// assert!(matches!(answer, OpeningResponse::Refused(refusal) if refusal.status() == 403));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn try_with_max_response_head(mut self, bytes: usize) -> Result<Self, InvalidLimit> {
+        self.max_response_head = Budget::MaxResponseHead.head(bytes)?;
+        Ok(self)
+    }
+
+    /// The most bytes of all response heads together.
+    #[must_use]
+    pub const fn max_response_head(&self) -> usize {
+        self.max_response_head
+    }
+
     /// Sets the limits of the resulting connection, in force from the first
     /// byte after the server's response head.
     ///
@@ -143,7 +214,7 @@ impl ClientHandshake {
     /// ```
     #[must_use]
     pub fn with_limits(mut self, limits: Limits) -> Self {
-        self.limits = limits;
+        self.settings.limits = limits;
         self
     }
 
@@ -161,7 +232,7 @@ impl ClientHandshake {
     /// ```
     #[must_use]
     pub fn with_keepalive(mut self, keepalive: Keepalive) -> Self {
-        self.keepalive = keepalive;
+        self.settings.keepalive = keepalive;
         self
     }
 
@@ -178,7 +249,7 @@ impl ClientHandshake {
     /// ```
     #[must_use]
     pub fn with_write_timeout(mut self, timeout: Duration) -> Self {
-        self.write_timeout = timeout;
+        self.settings.write_timeout = straumr_time::limit(timeout);
         self
     }
 
@@ -286,7 +357,7 @@ impl ClientHandshake {
     ///
     /// [`ConfigError::MissingNonce`] for a template, or a [`ConfigError`]
     /// naming the invalid host or request target. [`ConfigError::RequestTooLarge`]
-    /// if the request exceeds [`crate::ServerHandshake::MAX_HEAD`]. On error
+    /// if the request exceeds [`max_request_head`](Self::max_request_head). On error
     /// the original contents of the destination are preserved.
     ///
     /// # Examples
@@ -311,7 +382,7 @@ impl ClientHandshake {
 
         let mut size = Size(0);
         self.emit_request(host, path, key, &mut size)?;
-        if size.0 > crate::ServerHandshake::MAX_HEAD {
+        if size.0 > self.max_request_head {
             return Err(ConfigError::RequestTooLarge);
         }
         // budget: max_head: size checked before copying any credentials
@@ -382,7 +453,7 @@ impl ClientHandshake {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn connection(&self) -> Result<Connection, crate::WsError> {
-        Ok(self.configure(Connection::try_client()?))
+        Ok(self.settings.apply(Connection::try_client()?))
     }
 
     /// Makes a client connection using the caller's cryptographic source
@@ -391,14 +462,9 @@ impl ClientHandshake {
         &self,
         source: Arc<dyn EntropySource>,
     ) -> Result<Connection, crate::WsError> {
-        Ok(self.configure(Connection::try_client_with_entropy(source)?))
-    }
-
-    fn configure(&self, connection: Connection) -> Connection {
-        connection
-            .with_limits(self.limits)
-            .with_keepalive(self.keepalive)
-            .with_write_timeout(self.write_timeout)
+        Ok(self
+            .settings
+            .apply(Connection::try_client_with_entropy(source)?))
     }
 }
 /// Header names only: extra headers carry credentials (`Authorization`,

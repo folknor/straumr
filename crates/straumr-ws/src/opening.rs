@@ -122,7 +122,7 @@ pub(crate) async fn accept(
         let needed = bytes.len() + chunk.len();
         if needed > bytes.capacity() {
             let cap = (bytes.capacity() * 2)
-                .min(crate::ServerHandshake::MAX_HEAD + crate::tuning::STACK_READ)
+                .min(policy.max_request_head() + crate::tuning::STACK_READ)
                 .max(needed);
             bytes.move_to(Vec::with_capacity(cap));
         }

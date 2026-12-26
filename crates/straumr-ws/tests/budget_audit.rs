@@ -9,7 +9,8 @@
 //! - `max_output`: `Limits::max_output`, plus the headroom for automatic
 //!   frames and the Close.
 //! - `input_buffer`: `Limits::input_buffer`.
-//! - `max_head`: `ServerHandshake::MAX_HEAD`, the opening handshake's head.
+//! - `max_head`: the head budgets of `AcceptPolicy` and `ClientHandshake`, or a head that the
+//!   HTTP layer in front has limited.
 //! - `fixed`: a constant size.
 //! - `capacity`: writes within capacity already allocated; never grows.
 //! - `caller`: sized by the caller's own arguments or configuration, never

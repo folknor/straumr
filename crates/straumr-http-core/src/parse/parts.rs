@@ -8,7 +8,7 @@ use crate::{Method, ParsedResponse};
 
 /// Scratch storage for interpreting HTTP/1.1 heads supplied as parts.
 /// Field values must already have surrounding HTTP whitespace removed.
-/// Reconstructed heads have the same 32 MiB ceiling as wire heads.
+/// Reconstructed heads have the same ceilings as wire heads, 32 MiB and 65,536 fields.
 /// Use a parsed head directly when one is available.
 #[derive(Default)]
 pub struct HeadBuffer {
@@ -90,6 +90,10 @@ impl HeadBuffer {
         self.block.bytes.extend_from_slice(b"\r\n");
         for (name, value) in headers {
             check_field_parts(name, value)?;
+            // The index of the fields can take more room than they do.
+            if self.block.fields.len() >= crate::limits::MAX_FIELDS {
+                return Err(PeerError::TooManyHeaders);
+            }
             self.block
                 .push(name, value, limit - 2)
                 .map_err(|_| PeerError::HeadersTooLarge)?;

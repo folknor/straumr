@@ -24,14 +24,14 @@
 //! ```no_run
 //! use std::net::TcpStream;
 //! use std::time::{Duration, Instant};
-//! use straumr_ws::{ClientHandshake, Limits, WsUrl, blocking::{self, TimedSocket}};
+//! use straumr_ws::{ClientHandshake, Deadline, Limits, WsUrl, blocking::{self, TimedSocket}};
 //!
 //! let url = WsUrl::parse("ws://127.0.0.1:9222/devtools/page/1")?;
 //! let stream = TimedSocket::new(TcpStream::connect((url.host(), url.port()))?)?;
 //! let handshake = ClientHandshake::try_new()?
 //!     .with_limits(Limits::new().with_max_message(1 << 30))
 //!     .with_write_timeout(Duration::from_secs(30));
-//! let deadline = Instant::now() + Duration::from_secs(10);
+//! let deadline = Deadline::after(Instant::now(), Duration::from_secs(10));
 //! let (mut ws, _protocol) =
 //!     blocking::connect_until(stream, url.authority(), url.target(), &handshake, deadline)?;
 //! ws.send_text(r#"{"id":1,"method":"Page.enable"}"#)?;
@@ -163,7 +163,7 @@ pub use straumr_base::WithCauses;
 /// For `rng::EntropySource`, which the functions that take a source of randomness take.
 pub use straumr_crypto;
 pub use straumr_time::NonZeroDuration;
-pub use straumr_time::{Clock, Cutoff, Sleep};
+pub use straumr_time::{Clock, Cutoff, Deadline, Sleep};
 
 pub use server::ServerHandshake;
 pub use server::{

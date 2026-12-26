@@ -11,7 +11,7 @@ use std::{
 };
 use straumr_test_support::{Peer, patience};
 use straumr_ws::{
-    AcceptPolicy, Error, RequestRefusal,
+    AcceptPolicy, Deadline, Error, RequestRefusal,
     blocking::{self, TimedSocket},
 };
 
@@ -57,7 +57,7 @@ fn a_blocking_refusal_arrives_in_front_of_unread_input() {
         // While there is this one, the client reads an end only after a shutdown.
         let _held = stream.get_ref().try_clone().unwrap();
         let server = thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(60);
+            let deadline = Deadline::after(Instant::now(), Duration::from_secs(60));
             blocking::accept_until(stream, &AcceptPolicy::new(), deadline).map(drop)
         });
         read_refusal(&mut client, status);
@@ -117,7 +117,7 @@ fn a_refusal_over_tls_arrives_in_front_of_unread_input() {
     }
 }
 
-/// It can have the refusal, but keeps the connection.
+/// It can have the refusal, but keeps the connection. No limit on the opening changes that.
 #[test]
 fn a_client_that_never_closes_is_let_go() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -125,8 +125,7 @@ fn a_client_that_never_closes_is_let_go() {
     client.write_all(&requests()[0].0).unwrap();
     let stream = TimedSocket::new(listener.accept().unwrap().0).unwrap();
     let begun = Instant::now();
-    let deadline = begun + Duration::from_secs(3600);
-    let error = blocking::accept_until(stream, &AcceptPolicy::new(), deadline).unwrap_err();
+    let error = blocking::accept_until(stream, &AcceptPolicy::new(), Deadline::NEVER).unwrap_err();
     assert!(matches!(error, Error::Request(_)), "{error:?}");
     assert!(begun.elapsed() >= Duration::from_secs(1));
 }

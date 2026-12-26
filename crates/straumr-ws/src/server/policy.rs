@@ -11,8 +11,11 @@
 
 use crate::fields;
 use crate::{
-    AcceptKey, ConfigError, Connection, Keepalive, Limits, RequestRefusal, ServerHandshake,
+    AcceptKey, ConfigError, Connection, InvalidLimit, Keepalive, Limits, RequestRefusal,
+    ServerHandshake,
+    conn::settings::ConnectionSettings,
     grammar::{Host, HostPort, Origin, Subprotocol, check_extra, trim_ows},
+    limits::Budget,
     url::{Endpoint, Transport},
 };
 
@@ -257,16 +260,14 @@ impl OriginPolicy {
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AcceptPolicy {
     origins: OriginPolicy,
     // Opening a connection clones the policy. Share all validated lists.
     protocols: std::sync::Arc<[Subprotocol]>,
     require_protocol: bool,
-    limits: Limits,
-    keepalive: Keepalive,
-    /// None is off.
-    write_timeout: Option<std::time::Duration>,
+    max_request_head: usize,
+    settings: ConnectionSettings,
     /// Allowed `Host` authorities, validated; empty means any.
     hosts: std::sync::Arc<[straumr_http_core::grammar::OwnedAuthority]>,
     /// Whether the endpoint is reached over TLS, when known.
@@ -471,7 +472,16 @@ impl<'s> Iterator for ResponseFields<'s> {
     }
 }
 
+impl Default for AcceptPolicy {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl AcceptPolicy {
+    /// The most bytes of a request by default: 16 KiB.
+    pub const DEFAULT_MAX_REQUEST_HEAD: usize = crate::tuning::REQUEST_HEAD;
+
     /// The default policy.
     ///
     /// # Examples
@@ -481,7 +491,45 @@ impl AcceptPolicy {
     /// ```
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            origins: OriginPolicy::same_origin(),
+            protocols: Default::default(),
+            require_protocol: false,
+            max_request_head: Self::DEFAULT_MAX_REQUEST_HEAD,
+            settings: ConnectionSettings::new(),
+            hosts: Default::default(),
+            endpoint: Endpoint::default(),
+        }
+    }
+
+    /// Sets how large the request may be that an [`Acceptor`](crate::Acceptor) or a driver
+    /// reads, request line and fields, with the empty lines that may precede them. More is
+    /// [`RequestRefusal::HeadTooLarge`]. A client that nobody knows yet can make the server
+    /// hold that much, and an index of its fields that can be several times as large.
+    ///
+    /// Behind an HTTP server this counts for nothing: [`upgrade`](Self::upgrade) takes
+    /// whatever head that server has let through.
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidLimit`] outside 256 bytes through 16 MiB.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let policy = straumr_ws::AcceptPolicy::new().try_with_max_request_head(32 * 1024)?;
+    /// assert_eq!(policy.max_request_head(), 32 * 1024);
+    /// # Ok::<(), straumr_ws::InvalidLimit>(())
+    /// ```
+    pub fn try_with_max_request_head(mut self, bytes: usize) -> Result<Self, InvalidLimit> {
+        self.max_request_head = Budget::MaxRequestHead.head(bytes)?;
+        Ok(self)
+    }
+
+    /// The most bytes of a request that is read under this policy.
+    #[must_use]
+    pub const fn max_request_head(&self) -> usize {
+        self.max_request_head
     }
 
     /// Sets the Origin rule.
@@ -546,7 +594,7 @@ impl AcceptPolicy {
     /// See [`AcceptPolicy`].
     #[must_use]
     pub fn with_limits(mut self, limits: Limits) -> Self {
-        self.limits = limits;
+        self.settings.limits = limits;
         self
     }
 
@@ -563,7 +611,7 @@ impl AcceptPolicy {
     /// ```
     #[must_use]
     pub fn with_keepalive(mut self, keepalive: Keepalive) -> Self {
-        self.keepalive = keepalive;
+        self.settings.keepalive = keepalive;
         self
     }
 
@@ -580,7 +628,7 @@ impl AcceptPolicy {
     /// ```
     #[must_use]
     pub fn with_write_timeout(mut self, timeout: std::time::Duration) -> Self {
-        self.write_timeout = straumr_time::limit(timeout);
+        self.settings.write_timeout = straumr_time::limit(timeout);
         self
     }
 
@@ -674,7 +722,7 @@ impl AcceptPolicy {
     /// See [`with_keepalive`](Self::with_keepalive).
     #[must_use]
     pub fn keepalive(&self) -> &Keepalive {
-        &self.keepalive
+        &self.settings.keepalive
     }
 
     /// The `Host` allowlist (empty: any).
@@ -724,7 +772,7 @@ impl AcceptPolicy {
     /// See [`AcceptPolicy`].
     #[must_use]
     pub fn limits(&self) -> &Limits {
-        &self.limits
+        &self.settings.limits
     }
 
     /// A server [`Connection`] with this policy's limits and timeouts: for
@@ -741,10 +789,7 @@ impl AcceptPolicy {
     /// ```
     #[must_use]
     pub fn connection(&self) -> Connection {
-        Connection::server()
-            .with_limits(self.limits)
-            .with_keepalive(self.keepalive)
-            .with_write_timeout(self.write_timeout.unwrap_or(std::time::Duration::MAX))
+        self.settings.apply(Connection::server())
     }
 
     /// Decides on a validated request without writing anything: for an

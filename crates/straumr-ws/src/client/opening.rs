@@ -10,7 +10,9 @@ impl HeadReader<ResponseRejected> {
     /// Reads a server's response head from `bytes` (the same buffer as on
     /// the previous call, grown at the end) and verifies it against
     /// `handshake`: `Ok(None)` until the head is complete, then what was
-    /// verified and the total length including informational responses.
+    /// verified and the total length including informational responses. Pass the same
+    /// handshake each time. Its
+    /// [`max_response_head`](ClientHandshake::max_response_head) is the budget.
     ///
     /// # Errors
     ///
@@ -50,7 +52,8 @@ impl HeadReader<ResponseRejected> {
             // The public reader checks length before scanning. Drivers
             // own the buffer and only append between calls.
             let remaining = &bytes[self.interim..];
-            let budget = head::MAX_HEAD - self.interim;
+            // Another handshake may allow less than this has read. Nothing left is refused.
+            let budget = handshake.max_response_head().saturating_sub(self.interim);
             let Parsed::Complete { head, len } = self
                 .scan
                 .response(remaining, budget, Method::GET)
@@ -176,7 +179,8 @@ impl ClientOpening {
     }
 
     /// Supply only new bytes. Returns `Ok(None)` while more input is needed.
-    /// Informational responses share the final head's 16 KiB allowance.
+    /// Informational responses share the allowance of the final head,
+    /// [`ClientHandshake::max_response_head`].
     ///
     /// # Errors
     ///
@@ -220,7 +224,9 @@ impl ResponseBuffer {
     ) -> Result<Option<(OpeningResponse<'c>, &'a [u8])>, ResponseRejected> {
         let before = self.bytes.len();
         // budget: max_head: never copy an unbounded tail of frames or refusal body.
-        let take = chunk.len().min(head::MAX_HEAD - before);
+        let take = chunk
+            .len()
+            .min(handshake.max_response_head().saturating_sub(before));
         self.bytes.extend_from_slice(&chunk[..take]);
         let Some((answer, len)) = self.reader.read_client(handshake, &self.bytes)? else {
             return Ok(None);

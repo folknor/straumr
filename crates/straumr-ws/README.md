@@ -88,7 +88,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // The timers cannot interrupt a bare `TcpStream`.
         let (stream, policy) = (TimedSocket::new(stream?)?, policy.clone());
         thread::spawn(move || -> Result<(), straumr_ws::Error> {
-            // It has 10 seconds. `accept_until` takes any other deadline.
+            // It has 10 seconds. `accept_until` takes any other `Deadline`, or none.
             let (mut ws, _request) = blocking::accept_with(stream, &policy)?;
             while let Ok(message) = ws.read() {
                 if message.is_data() {
@@ -136,6 +136,10 @@ the message limit unless you set it with `try_with_max_frame`.
 still incomplete after 60 s times out (`Keepalive::DEFAULT_MESSAGE_TIMEOUT`), so raise
 `Keepalive::with_message_timeout` as well for large messages on slow
 connections. WebSocket extensions (including compression) are not supported.
+
+The heads of the opening handshake are limited by `AcceptPolicy::try_with_max_request_head`
+(16 KiB) on a server and `ClientHandshake::try_with_max_response_head` (64 KiB) on a client.
+Raise the second if a server refuses with a very large page of headers.
 
 ## Guides
 

@@ -294,8 +294,11 @@ pub enum RequestRefusal {
     MalformedHead,
     /// HTTP parsing failed before the WebSocket rules could be checked.
     HttpHead(straumr_http_core::PeerError),
-    /// The raw head, retained text or reconstructed fields exceeded the
-    /// opening budget. Answered with 431.
+    /// The head has more bytes than whoever read it here allows: the
+    /// [`AcceptPolicy::max_request_head`](crate::AcceptPolicy::max_request_head) of a raw one, or
+    /// the ceiling of straumr-http-core for one that
+    /// [`ServerHandshake::from_request`](crate::ServerHandshake::from_request) puts together.
+    /// Answered with 431.
     HeadTooLarge,
     /// Missing, repeated or invalid `Host` authority.
     InvalidHost,
@@ -443,7 +446,10 @@ pub enum ResponseRejected {
     MalformedHead,
     /// HTTP parsing failed before the WebSocket rules could be checked.
     HttpHead(straumr_http_core::PeerError),
-    /// Response heads exceeded the opening byte budget.
+    /// The response heads have more bytes than
+    /// [`ClientHandshake::max_response_head`](crate::ClientHandshake::max_response_head), or one that
+    /// [`ClientHandshake::verify`](crate::ClientHandshake::verify) puts together has more than
+    /// straumr-http-core allows. Too many fields are an [`HttpHead`](Self::HttpHead).
     HeadTooLarge,
     /// The combined `Upgrade` value is not exactly `websocket` (ignoring case).
     MissingUpgrade,
@@ -494,7 +500,8 @@ pub enum ConfigError {
     InvalidOrigin,
     /// The request target is not a path and optional query.
     InvalidTarget,
-    /// The serialized opening request exceeds the server head budget.
+    /// The serialized opening request is more than
+    /// [`ClientHandshake::max_request_head`](crate::ClientHandshake::max_request_head).
     RequestTooLarge,
     /// Invalid, duplicate or excessive protocols, or an empty required list.
     InvalidProtocol,
@@ -745,7 +752,18 @@ pub(crate) fn is_timeout(e: &io::Error) -> bool {
     )
 }
 
-pub(crate) const INVALID_ANSWER: &str = "the server's answer breaks the rules";
+/// What a client says of an answer that it could not verify. The peer is not to blame for a limit
+/// of this end or a call without a nonce.
+pub(crate) fn unverified(why: &ResponseRejected) -> &'static str {
+    match why {
+        ResponseRejected::HeadTooLarge => TOO_LARGE,
+        ResponseRejected::HttpHead(error) if crate::head::exceeds_budget(*error) => TOO_LARGE,
+        ResponseRejected::MissingNonce => "the server's answer cannot be checked",
+        _ => "the server's answer breaks the rules",
+    }
+}
+
+const TOO_LARGE: &str = "the server's answer is larger than this client reads";
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -756,7 +774,7 @@ impl fmt::Display for Error {
             }
             Self::Protocol(_) => f.write_str("the WebSocket connection failed"),
             Self::Request(_) => f.write_str("the opening request was refused"),
-            Self::Response(_) => f.write_str(crate::error::INVALID_ANSWER),
+            Self::Response(e) => f.write_str(unverified(e)),
             Self::Config(_) => f.write_str("the handshake cannot be sent as configured"),
             Self::Refused(r) => core::fmt::Display::fmt(r, f),
             Self::Closed => f.write_str("the connection is closed"),
@@ -855,11 +873,28 @@ mod tests {
             Error::from(WsError::OutputFull),
             Error::from(RequestRefusal::NotGet),
             Error::from(ResponseRejected::AcceptMismatch),
+            Error::from(ResponseRejected::HeadTooLarge),
+            Error::from(ResponseRejected::MissingNonce),
             Error::from(ConfigError::InvalidHost),
         ] {
             let source = std::error::Error::source(&error).unwrap().to_string();
             assert!(!error.to_string().contains(&source), "{error} / {source}");
         }
+    }
+
+    #[test]
+    fn a_limit_of_this_end_is_no_fault_of_the_server() {
+        use straumr_http_core::PeerError;
+        let says = |why| Error::from(why).to_string();
+        assert_eq!(says(ResponseRejected::HeadTooLarge), TOO_LARGE);
+        assert_eq!(
+            says(ResponseRejected::HttpHead(PeerError::TooManyHeaders)),
+            TOO_LARGE
+        );
+        let broken = says(ResponseRejected::HttpHead(PeerError::InvalidStatus));
+        assert_eq!(broken, says(ResponseRejected::AcceptMismatch));
+        assert_ne!(broken, TOO_LARGE);
+        assert_ne!(broken, says(ResponseRejected::MissingNonce));
     }
 
     #[test]

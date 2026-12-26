@@ -386,7 +386,7 @@ fn guide_websocket() {
     contains_once(tuning, "const GOODBYE_BYTES: usize = 1024 * 1024;");
     contains_once(
         include_str!("../../straumr-ws/src/blocking.rs"),
-        "end.min(Instant::now() + crate::tuning::GOODBYE_TIME)",
+        "end.min(Deadline::after(Instant::now(), crate::tuning::GOODBYE_TIME))",
     );
     contains_once(
         include_str!("../../straumr-ws/src/tokio.rs"),
@@ -411,12 +411,30 @@ fn guide_websocket() {
         AcceptPolicy::new().with_write_timeout(Duration::MAX)
     );
     contains_once(
-        include_str!("../../straumr-ws/src/client/request.rs"),
-        "write_timeout: Duration::MAX,",
+        include_str!("../../straumr-ws/src/conn/settings.rs"),
+        "write_timeout: None,",
     );
     contains_once(
         include_str!("../../straumr-ws/src/conn/timers.rs"),
         "write: Timeout::Off,",
+    );
+    let (policy, client) = (AcceptPolicy::new(), ClientHandshake::template());
+    assert_eq!(policy.max_request_head(), client.max_request_head());
+    contains_once(
+        GUIDE,
+        &format!(
+            "A server reads a request of {} (`AcceptPolicy::try_with_max_request_head`), and so much does a client send (`ClientHandshake::try_with_max_request_head`). For the answer a client has {}, with all informational responses in front of it (`ClientHandshake::try_with_max_response_head`)",
+            bytes(policy.max_request_head()),
+            bytes(client.max_response_head())
+        ),
+    );
+    contains_once(
+        SECURITY,
+        &format!(
+            "A server that reads the opening request itself takes {} of it, and a client {} of response heads",
+            bytes(policy.max_request_head()),
+            bytes(client.max_response_head())
+        ),
     );
     let l = Limits::default();
     macro_rules! limit {

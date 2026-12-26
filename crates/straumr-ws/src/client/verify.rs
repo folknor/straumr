@@ -9,13 +9,15 @@ impl ClientHandshake {
     /// Checks the server's response (RFC 6455 section 4.1, the client's
     /// side) from its status and header fields, as an HTTP layer parsed
     /// them. Returns `None` for an informational response other than 101.
-    /// Supply trimmed HTTP/1.1 fields. The reconstructed head is capped at
-    /// 32 KiB. Prefer [`Self::verify_http`] with a parsed response.
+    /// Supply trimmed HTTP/1.1 fields. How large a head may be is for that layer to say:
+    /// this only has the ceilings of straumr-http-core, 32 MiB and 65,536 fields. Prefer
+    /// [`Self::verify_http`] with a parsed response.
     ///
     /// # Errors
     ///
     /// [`ResponseRejected::HttpHead`] for invalid HTTP,
-    /// [`ResponseRejected::HeadTooLarge`] for an oversized head,
+    /// [`ResponseRejected::HeadTooLarge`] for one with too many bytes, though too many fields are
+    /// invalid HTTP,
     /// [`ResponseRejected::MissingNonce`] for a template,
     /// [`MissingUpgrade`](ResponseRejected::MissingUpgrade),
     /// [`MissingConnectionUpgrade`](ResponseRejected::MissingConnectionUpgrade),
@@ -72,7 +74,7 @@ impl ClientHandshake {
         });
         let mut buffer = HeadBuffer::default();
         let parsed = buffer
-            .response(Method::GET, status, headers, crate::head::MAX_PARTS)
+            .response(Method::GET, status, headers, usize::MAX)
             .map_err(crate::head::response_error)?;
         self.verify_http(&parsed.view())
     }
@@ -159,7 +161,7 @@ impl ClientHandshake {
 
     /// Scans the raw HTTP/1.1 response, skipping informational heads until
     /// a 101 or a final refusal. Returns `None` while incomplete. The length
-    /// consumed and [`crate::ServerHandshake::MAX_HEAD`] include all interim
+    /// consumed and [`max_response_head`](Self::max_response_head) include all interim
     /// heads and exclude subsequent frames or a refusal body.
     ///
     /// # Errors

@@ -161,7 +161,8 @@ impl Keepalive {
     /// allow for the time that a Ping waits behind output that is slow to leave.
     /// On the blocking driver this takes a stream that keeps to the timers, or a read
     /// timeout to add to it: see [Timers](crate::blocking#timers). An idle timeout
-    /// at or below the interval can drop a quiet peer before a Ping is sent.
+    /// at or below the interval can drop a quiet peer before a Ping is sent. That is not
+    /// refused, since the peer may be the one that sends Pings.
     /// Idle detection also works with pings disabled.
     ///
     /// It measures what was received, not whether a Ping was answered. The

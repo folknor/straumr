@@ -159,10 +159,9 @@ impl Acceptor {
     /// See [`Acceptor`].
     #[must_use]
     pub fn with_policy(policy: AcceptPolicy) -> Self {
-        Self {
-            reader: HeadReader::new(),
-            policy,
-        }
+        let mut reader = HeadReader::new();
+        reader.max_request = policy.max_request_head();
+        Self { reader, policy }
     }
 
     pub(crate) fn reply(

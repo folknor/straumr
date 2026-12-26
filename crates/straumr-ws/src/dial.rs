@@ -666,7 +666,8 @@ pub enum DialError {
     /// The server answered with something other than `101`. Redirects are not
     /// followed.
     Refused(Refusal),
-    /// The server's answer is not HTTP/1.1, or a `101` that breaks the rules.
+    /// The server's answer is not HTTP/1.1, or a `101` that breaks the rules, or its head is larger than
+    /// [`ClientHandshake::max_response_head`] or has too many fields.
     Response(ResponseRejected),
     /// The stream broke during the upgrade, or ended.
     Io(HttpError),
@@ -738,7 +739,7 @@ impl fmt::Display for DialError {
             Self::TlsSetup(_) => f.write_str("no TLS session could be prepared"),
             Self::Connector(_) => f.write_str("the connector failed"),
             Self::Refused(r) => core::fmt::Display::fmt(r, f),
-            Self::Response(_) => f.write_str(crate::error::INVALID_ANSWER),
+            Self::Response(e) => f.write_str(crate::error::unverified(e)),
             Self::Io(_) => f.write_str("the stream broke during the upgrade"),
             Self::Timeout { stage, .. } => f.write_str(match stage {
                 Stage::Resolve => "timed out looking up the host",

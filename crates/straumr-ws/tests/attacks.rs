@@ -163,7 +163,7 @@ fn test_attack_slow_head_bytewise_matches_one_shot() {
 fn test_attack_slow_head_oversized_refused_431() {
     // 16 KiB with no blank line, one byte per read.
     let mut wire = b"GET / HTTP/1.1\r\n".to_vec();
-    while wire.len() < ServerHandshake::MAX_HEAD {
+    while wire.len() < AcceptPolicy::DEFAULT_MAX_REQUEST_HEAD {
         wire.extend_from_slice(b"X-Pad: aaaaaaaaaaaaaaaaaaaaaaaaaa\r\n");
     }
     let mut acceptor = Acceptor::new();
@@ -320,7 +320,10 @@ fn test_attack_header_flood_refused() {
         accept(&request(&offers)).unwrap_err(),
         RequestRefusal::HeadTooLarge
     );
-    let huge = format!("X-Pad: {}\r\n", "a".repeat(ServerHandshake::MAX_HEAD));
+    let huge = format!(
+        "X-Pad: {}\r\n",
+        "a".repeat(AcceptPolicy::DEFAULT_MAX_REQUEST_HEAD)
+    );
     assert_eq!(
         accept(&request(&huge)).unwrap_err(),
         RequestRefusal::HeadTooLarge

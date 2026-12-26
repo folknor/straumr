@@ -27,7 +27,7 @@ impl core::fmt::Display for InvalidLimit {
 
 impl std::error::Error for InvalidLimit {}
 
-/// A byte budget that has bounds. It is written as the name of its getter in [`Limits`].
+/// A byte budget that has bounds. It is written as the name of its getter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Budget {
@@ -37,6 +37,27 @@ pub enum Budget {
     SendFrame,
     /// [`Limits::input_buffer`].
     InputBuffer,
+    /// [`AcceptPolicy::max_request_head`](crate::AcceptPolicy::max_request_head), and
+    /// [`ClientHandshake::max_request_head`](crate::ClientHandshake::max_request_head).
+    MaxRequestHead,
+    /// [`ClientHandshake::max_response_head`](crate::ClientHandshake::max_response_head).
+    MaxResponseHead,
+}
+
+impl Budget {
+    /// `bytes`, if it can be one of the two for the heads of an opening.
+    pub(crate) const fn head(self, bytes: usize) -> Result<usize, InvalidLimit> {
+        use crate::tuning::{HEAD_MIN, HEAD_MOST};
+        if bytes < HEAD_MIN || bytes > HEAD_MOST {
+            return Err(InvalidLimit {
+                budget: self,
+                value: bytes as u64,
+                min: HEAD_MIN as u64,
+                max: HEAD_MOST as u64,
+            });
+        }
+        Ok(bytes)
+    }
 }
 
 impl core::fmt::Display for Budget {
@@ -45,11 +66,15 @@ impl core::fmt::Display for Budget {
             Self::MaxFrame => "max_frame",
             Self::SendFrame => "send_frame",
             Self::InputBuffer => "input_buffer",
+            Self::MaxRequestHead => "max_request_head",
+            Self::MaxResponseHead => "max_response_head",
         })
     }
 }
 
-/// The size budgets of a connection.
+/// The size budgets of a connection. Those of the HTTP heads that open it are not here: see
+/// [`AcceptPolicy::try_with_max_request_head`](crate::AcceptPolicy::try_with_max_request_head) and
+/// [`ClientHandshake::try_with_max_response_head`](crate::ClientHandshake::try_with_max_response_head).
 ///
 /// | Budget | Default | Bounds |
 /// |---|---|---|

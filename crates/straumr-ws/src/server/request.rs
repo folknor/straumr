@@ -3,10 +3,12 @@ use std::{fmt, ops::Range};
 use straumr_http_core::{BodyFraming, HeadBuffer, Method, Parsed, RequestHead, TargetForm};
 
 use crate::{
-    AcceptKey, AcceptPolicy, Connection, HeadReadError, HeadReader, RequestRefusal, accept_key,
+    AcceptKey, AcceptPolicy, Connection, HeadReadError, HeadReader, InvalidLimit, RequestRefusal,
+    accept_key,
     grammar::{self, HostPort, Listed, is_token},
     head::{self, is_visible},
     keys::is_opening_key,
+    limits::Budget,
 };
 
 /// A validated opening request, ready to be accepted.
@@ -73,16 +75,6 @@ impl fmt::Debug for ServerHandshake {
 }
 
 impl ServerHandshake {
-    /// The 16 KiB budget for a raw request or the entire sequence of response heads.
-    /// [`Self::from_request`] also bounds the text retained from an HTTP layer.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// assert_eq!(straumr_ws::ServerHandshake::MAX_HEAD, 16 * 1024);
-    /// ```
-    pub const MAX_HEAD: usize = head::MAX_HEAD;
-
     /// The most subprotocols accepted from one request, over all its
     /// `Sec-WebSocket-Protocol` fields; one more is
     /// [`RequestRefusal::InvalidProtocol`].
@@ -108,12 +100,14 @@ impl ServerHandshake {
     /// `Transfer-Encoding`, no nonzero or duplicate `Content-Length`,
     /// no `100-continue` expectation).
     /// Supply HTTP/1.1 fields with surrounding whitespace already removed.
-    /// The reconstructed head may occupy up to 32 KiB. Prefer
+    /// How large a head may be is for that layer to say: this only has the ceilings of
+    /// straumr-http-core, 32 MiB and 65,536 fields. Prefer
     /// [`Self::from_http`] when the HTTP layer already has a parsed head.
     ///
     /// # Errors
     ///
-    /// [`RequestRefusal::HeadTooLarge`] if the reconstructed head or retained text exceeds its budget,
+    /// [`RequestRefusal::HeadTooLarge`] if the reconstructed head has too many bytes, an
+    /// [`HttpHead`](RequestRefusal::HttpHead) if it has too many fields,
     /// [`RequestRefusal::NotGet`], [`MalformedHead`](RequestRefusal::MalformedHead)
     /// (unsupported target form), [`HttpHead`](RequestRefusal::HttpHead) for HTTP syntax,
     /// [`InvalidHost`](RequestRefusal::InvalidHost),
@@ -155,13 +149,14 @@ impl ServerHandshake {
     {
         let mut buffer = HeadBuffer::default();
         let parsed = buffer
-            .request(method, target, headers, head::MAX_PARTS)
+            .request(method, target, headers, usize::MAX)
             .map_err(head::request_error)?;
         Self::from_http(&parsed.view())
     }
 
     /// Check a parsed request using the HTTP layer's Host and body framing.
-    /// Pass through the original head, before rewriting or filtering fields.
+    /// Pass through the original head, before rewriting or filtering fields. It may be as
+    /// large as that layer has allowed.
     ///
     /// # Errors
     ///
@@ -274,9 +269,7 @@ impl ServerHandshake {
             + host.len()
             + origin.len()
             + protocols.iter().map(|p| p.len()).sum::<usize>();
-        if len > Self::MAX_HEAD {
-            return Err(RequestRefusal::HeadTooLarge);
-        }
+        // It is a part of a head that whoever read it has held to a limit already.
         // budget: max_head: one allocation for all the retained text and a comma per protocol.
         let mut buf = String::with_capacity(len + protocol_count);
         let mut push = |bytes: &[u8]| -> Result<Range<usize>, RequestRefusal> {
@@ -312,11 +305,13 @@ impl ServerHandshake {
     ///
     /// Empty lines before the request are skipped, as an HTTP server does
     /// (RFC 9112 section 2.2). They are among the bytes taken. Together with
-    /// them the head may have [`MAX_HEAD`](Self::MAX_HEAD) bytes. It must be
+    /// them the head may have [`AcceptPolicy::DEFAULT_MAX_REQUEST_HEAD`] bytes. For any other
+    /// budget there are [`Acceptor`](crate::Acceptor) and
+    /// [`HeadReader::try_with_max_request_head`]. It must be
     /// strict HTTP/1.1: CRLF line endings (a bare LF is
     /// refused as soon as it arrives, a bare CR with the byte after it), `METHOD SP target SP HTTP/1.1`,
     /// token field names with no space before the colon, no line folding,
-    /// no control bytes in values. Each call scans at most `MAX_HEAD`
+    /// no control bytes but tabs in values. Each call scans at most that many
     /// bytes, so calling it again after every read costs bounded work per
     /// read.
     ///
@@ -466,6 +461,18 @@ impl ServerHandshake {
 }
 
 impl HeadReader<RequestRefusal> {
+    /// Sets how large a request may be, as
+    /// [`AcceptPolicy::try_with_max_request_head`] does for an
+    /// [`Acceptor`](crate::Acceptor).
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidLimit`] outside 256 bytes through 16 MiB.
+    pub fn try_with_max_request_head(mut self, bytes: usize) -> Result<Self, InvalidLimit> {
+        self.max_request = Budget::MaxRequestHead.head(bytes)?;
+        Ok(self)
+    }
+
     /// Reads a client's request head from `bytes` (the same buffer as on
     /// the previous call, grown at the end): `Ok(None)` until the head is
     /// complete, then the handshake and how many bytes were taken, as
@@ -493,7 +500,7 @@ impl HeadReader<RequestRefusal> {
     ) -> Result<Option<(ServerHandshake, usize)>, RequestRefusal> {
         let Parsed::Complete { head, len } = self
             .scan
-            .request(bytes, head::MAX_HEAD)
+            .request(bytes, self.max_request)
             .map_err(head::request_error)?
         else {
             return Ok(None);

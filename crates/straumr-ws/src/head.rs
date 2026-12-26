@@ -4,8 +4,6 @@
 use crate::{HeadReadError, RequestRefusal, ResponseRejected};
 use straumr_http_core::{PeerError, UpgradeHeadScan as Scan};
 
-pub(crate) use crate::tuning::{MAX_HEAD, MAX_PARTS};
-
 /// A resumable reader for the raw handshake head, for a server or a client
 /// reading from a socket in pieces.
 ///
@@ -45,6 +43,8 @@ pub(crate) use crate::tuning::{MAX_HEAD, MAX_PARTS};
 pub struct HeadReader<E> {
     pub(crate) scan: Scan,
     pub(crate) interim: usize,
+    /// Of a request. That of a response is in the handshake it is checked against.
+    pub(crate) max_request: usize,
     last_len: usize,
     failed: Option<HeadReadError<E>>,
 }
@@ -54,6 +54,7 @@ impl<E> Default for HeadReader<E> {
         Self {
             scan: Scan::default(),
             interim: 0,
+            max_request: crate::tuning::REQUEST_HEAD,
             last_len: 0,
             failed: None,
         }
@@ -89,7 +90,7 @@ impl<E> HeadReader<E> {
         result
     }
 
-    /// Starts over, for the next head.
+    /// Starts over, for the next head, with the same budget.
     ///
     /// # Examples
     ///
@@ -101,7 +102,10 @@ impl<E> HeadReader<E> {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn reset(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            max_request: self.max_request,
+            ..Self::default()
+        };
     }
 }
 
@@ -186,7 +190,7 @@ impl Refusal {
         let mut names = String::new();
         let mut values = Vec::new();
         let mut fields = Vec::new();
-        // budget: max_head: final head only, or fields supplied by the caller's HTTP layer.
+        // budget: max_head: final head only, or fields that HTTP core has held to its ceilings.
         for (name, value) in headers {
             let start_name = names.len();
             let start_value = values.len();

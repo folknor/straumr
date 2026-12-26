@@ -53,22 +53,86 @@ fn configured_protocol_lists_match_wire_constraints() {
 
 #[test]
 fn request_budget_excludes_prefix_and_rolls_back_on_overflow() {
-    let client = ClientHandshake::with_nonce([0; 16]);
-    let mut out = vec![42];
-    client.write_request("a", "/", &mut out).unwrap();
-    let path = format!(
-        "/{}",
-        "x".repeat(ServerHandshake::MAX_HEAD - (out.len() - 1))
+    let plain = ClientHandshake::with_nonce([0; 16]);
+    let raised = plain.clone().try_with_max_request_head(20_000).unwrap();
+    for (client, most) in [
+        (plain, ClientHandshake::DEFAULT_MAX_REQUEST_HEAD),
+        (raised, 20_000),
+    ] {
+        assert_eq!(client.max_request_head(), most);
+        let mut out = vec![42];
+        client.write_request("a", "/", &mut out).unwrap();
+        let path = format!("/{}", "x".repeat(most - (out.len() - 1)));
+        out.truncate(1);
+        client.write_request("a", &path, &mut out).unwrap();
+        assert_eq!(out.len(), most + 1);
+        // A server with the same budget reads it.
+        let mut reader = HeadReader::new().try_with_max_request_head(most).unwrap();
+        assert_eq!(reader.server(&out[1..]).unwrap().unwrap().1, most);
+        out.truncate(1);
+        assert_eq!(
+            client.write_request("a", &(path + "x"), &mut out),
+            Err(ConfigError::RequestTooLarge)
+        );
+        assert_eq!(out, [42]);
+    }
+}
+
+/// Every reader of a raw request goes by the budget it was given, also after a reset, and the
+/// bounds are inclusive.
+#[test]
+fn the_request_budget_can_be_set() {
+    use straumr_ws::{Acceptor, HeadReadError};
+    let mut wire = REQUEST.as_bytes().to_vec();
+    wire.extend_from_slice(b"X-Pad: ");
+    wire.resize(40_000 - 4, b'p');
+    wire.extend_from_slice(b"\r\n\r\n");
+    let policy = |most| AcceptPolicy::new().try_with_max_request_head(most).unwrap();
+    let too_large = HeadReadError::Rejected(RequestRefusal::HeadTooLarge);
+    assert!(
+        Acceptor::with_policy(policy(40_000))
+            .accept(&wire)
+            .unwrap()
+            .is_some()
     );
-    out.truncate(1);
-    client.write_request("a", &path, &mut out).unwrap();
-    assert_eq!(out.len(), ServerHandshake::MAX_HEAD + 1);
-    out.truncate(1);
-    assert_eq!(
-        client.write_request("a", &(path + "x"), &mut out),
-        Err(ConfigError::RequestTooLarge)
-    );
-    assert_eq!(out, [42]);
+    for small in [policy(39_999), AcceptPolicy::new()] {
+        let refused = Acceptor::with_policy(small).accept(&wire).unwrap_err();
+        assert_eq!(refused, too_large);
+    }
+    let mut reader = HeadReader::new().try_with_max_request_head(40_000).unwrap();
+    for _ in 0..2 {
+        assert_eq!(reader.server(&wire).unwrap().unwrap().1, wire.len());
+        reader.reset();
+    }
+
+    let client = ClientHandshake::template();
+    let largest = 16 * 1024 * 1024;
+    for bytes in [256, largest] {
+        assert_eq!(policy(bytes).max_request_head(), bytes);
+        let client = client.clone().try_with_max_response_head(bytes).unwrap();
+        assert_eq!(client.max_response_head(), bytes);
+    }
+    for bytes in [0, 255, largest + 1, usize::MAX] {
+        let request = AcceptPolicy::new()
+            .try_with_max_request_head(bytes)
+            .unwrap_err();
+        assert_eq!(
+            client.clone().try_with_max_request_head(bytes),
+            Err(request)
+        );
+        let response = client
+            .clone()
+            .try_with_max_response_head(bytes)
+            .unwrap_err();
+        assert_eq!(request.budget.to_string(), "max_request_head");
+        assert_eq!(response.budget.to_string(), "max_response_head");
+        for error in [request, response] {
+            assert_eq!(
+                (error.value, error.min, error.max),
+                (bytes as u64, 256, largest as u64)
+            );
+        }
+    }
 }
 
 /// RFC 6455 section 1.2's request.
@@ -239,7 +303,7 @@ fn test_from_head_malformed_heads_refused() {
 #[test]
 fn test_empty_lines_before_the_opening_are_skipped_and_counted() {
     let plain = ServerHandshake::from_head(RFC_REQUEST).unwrap().unwrap().0;
-    let room = (ServerHandshake::MAX_HEAD - RFC_REQUEST.len()) / 2;
+    let room = (AcceptPolicy::DEFAULT_MAX_REQUEST_HEAD - RFC_REQUEST.len()) / 2;
     for lines in [1, 2, room] {
         let wire = [&b"\r\n".repeat(lines), RFC_REQUEST, b"\x89\x80\0\0\0\0"].concat();
         let head = 2 * lines + RFC_REQUEST.len();
@@ -269,7 +333,7 @@ fn test_empty_lines_before_the_opening_are_skipped_and_counted() {
         Err(RequestRefusal::HeadTooLarge)
     );
     // A peer that sends nothing else is not waited for without end.
-    let lines = b"\r\n".repeat(ServerHandshake::MAX_HEAD / 2);
+    let lines = b"\r\n".repeat(AcceptPolicy::DEFAULT_MAX_REQUEST_HEAD / 2);
     assert_eq!(
         ServerHandshake::from_head(&lines),
         Err(RequestRefusal::HeadTooLarge)
@@ -289,7 +353,7 @@ fn test_empty_lines_before_the_opening_are_skipped_and_counted() {
 #[test]
 fn test_head_over_budget_refused_431() {
     let mut big = b"GET / HTTP/1.1\r\nHost: a\r\nX-Pad: ".to_vec();
-    big.resize(ServerHandshake::MAX_HEAD, b'p');
+    big.resize(AcceptPolicy::DEFAULT_MAX_REQUEST_HEAD, b'p');
     assert_eq!(
         ServerHandshake::from_head(&big),
         Err(RequestRefusal::HeadTooLarge)
@@ -298,7 +362,7 @@ fn test_head_over_budget_refused_431() {
     let fields = RequestRefusal::HttpHead(PeerError::TooManyHeaders);
     assert_eq!(fields.status(), 431);
     assert_eq!(fields.to_string(), PeerError::TooManyHeaders.to_string());
-    big.truncate(ServerHandshake::MAX_HEAD - 1);
+    big.truncate(AcceptPolicy::DEFAULT_MAX_REQUEST_HEAD - 1);
     assert_eq!(ServerHandshake::from_head(&big), Ok(None));
 }
 
@@ -476,16 +540,16 @@ proptest! {
     }
 }
 
+/// Whoever has read the head from the wire has limited it, and this adds nothing to that.
 #[test]
-fn retained_request_text_and_protocol_ranges_at_the_limit() {
+fn a_head_from_an_http_layer_has_the_limits_of_that_layer() {
     let mut fields = base_fields();
     let tokens: Vec<_> = (0..ServerHandshake::MAX_PROTOCOLS)
         .map(|i| format!("v{i}"))
         .collect();
     let offered = tokens.join(", ");
     fields.push(("Sec-WebSocket-Protocol", offered.as_bytes()));
-    let other = b"a.example".len() + tokens.iter().map(String::len).sum::<usize>();
-    let mut target = format!("/{}", "x".repeat(ServerHandshake::MAX_HEAD - other - 1));
+    let target = format!("/{}", "x".repeat(100_000));
     let hs =
         ServerHandshake::from_request(&straumr_ws::Method::GET, &target, fields.iter().copied())
             .unwrap();
@@ -493,10 +557,23 @@ fn retained_request_text_and_protocol_ranges_at_the_limit() {
     assert_eq!(hs.host(), "a.example");
     assert_eq!(hs.origin(), None);
     assert!(hs.protocols().eq(tokens.iter().map(String::as_str)));
-    target.push('x');
+
+    let page = [("Content-Security-Policy", &[b'p'; 100_000][..])];
+    let client = ClientHandshake::with_nonce([0; 16]);
+    assert!(matches!(
+        client.verify(straumr_http_core::status::FORBIDDEN, page),
+        Ok(Some(straumr_ws::OpeningResponse::Refused(refusal))) if refusal.status() == 403
+    ));
+
+    // What yields fields without end is stopped all the same.
+    let endless = || std::iter::repeat(("a", &b""[..]));
     assert_eq!(
-        ServerHandshake::from_request(&straumr_ws::Method::GET, &target, fields),
-        Err(RequestRefusal::HeadTooLarge)
+        ServerHandshake::from_request(&straumr_ws::Method::GET, "/", endless()),
+        Err(RequestRefusal::HttpHead(PeerError::TooManyHeaders))
+    );
+    assert_eq!(
+        client.verify(straumr_http_core::status::FORBIDDEN, endless()),
+        Err(ResponseRejected::HttpHead(PeerError::TooManyHeaders))
     );
 }
 

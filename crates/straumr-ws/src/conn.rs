@@ -5,6 +5,7 @@ mod lifecycle;
 pub(crate) mod memory;
 mod recv;
 mod send;
+pub(crate) mod settings;
 mod timers;
 
 use crate::frame::ControlPayload;

@@ -62,8 +62,9 @@ pub enum Way {
 /// own.
 #[derive(Clone)]
 pub struct Bound {
-    /// The end, on `clock`.
-    pub end: Instant,
+    /// The end, on `clock`. With [`Deadline::NEVER`] no call is ended, and only `alone`
+    /// means something.
+    pub end: Deadline,
     /// The clock of the driver. What is left is worked out when the transport is about to
     /// wait, and then counted on the transport's own clock.
     pub clock: Arc<dyn Fn() -> Instant + Send + Sync>,
@@ -114,14 +115,14 @@ struct Active {
 /// # #[cfg(feature = "socket")]
 /// # fn main() -> std::io::Result<()> {
 /// use std::{io::Read, net::{TcpListener, TcpStream}, sync::Arc, time::{Duration, Instant}};
-/// use straumr_time::{Bound, Operation, TimedSocket};
+/// use straumr_time::{Bound, Deadline, Operation, TimedSocket};
 ///
 /// let listener = TcpListener::bind("127.0.0.1:0")?;
 /// // No timeout is set, and the peer says nothing.
 /// let mut socket = TimedSocket::new(TcpStream::connect(listener.local_addr()?)?)?;
 /// let mut read = Operation::default();
 /// let bound = Bound {
-///     end: Instant::now() + Duration::from_millis(10),
+///     end: Deadline::after(Instant::now(), Duration::from_millis(10)),
 ///     clock: Arc::new(Instant::now),
 ///     last_look: true,
 ///     alone: false,
@@ -341,7 +342,6 @@ impl Waits {
             all.len()
         });
         let mut first: Option<(Deadline, bool, Mark)> = None;
-        let mut alone = false;
         for at in 0..bounds.unwrap_or(0) {
             // The clock is somebody else's, and is read outside of the borrow.
             let active = BOUNDS.try_with(|all| {
@@ -352,16 +352,22 @@ impl Waits {
             let Ok(Some((bound, mark))) = active else {
                 continue;
             };
+            if bound.alone {
+                until.end = Deadline::NEVER;
+            }
+            // One without an end leaves no mark, since nothing can have ended by it.
+            if bound.end == Deadline::NEVER {
+                continue;
+            }
             // In this order, so that the wait does not end before the bound does.
-            let left = bound.end.saturating_duration_since((bound.clock)());
+            let left = bound.end.left((bound.clock)());
             let end = Deadline::after(now(), left);
-            alone |= bound.alone;
             if first.is_none_or(|(first, ..)| end < first) {
                 first = Some((end, bound.last_look, mark));
             }
         }
         if let Some((end, last_look, mark)) = first
-            && (alone || end < until.end)
+            && end < until.end
         {
             (until.end, until.last_look, until.mark) = (end, last_look, Some(mark));
         }
@@ -972,7 +978,7 @@ mod tests {
     fn bound(end: Instant) -> Bound {
         let begun = Instant::now();
         Bound {
-            end: begun + end.saturating_duration_since(begun),
+            end: Deadline::at(end),
             clock: Arc::new(move || begun),
             last_look: true,
             alone: false,
@@ -1035,6 +1041,54 @@ mod tests {
         });
         assert!(outer.cut(&error));
         assert_eq!(timed.now.get(), begun);
+    }
+
+    /// It leaves the timeout of the transport out and ends nothing itself, so its driver is
+    /// told of no end, whatever bound is around it or in it.
+    #[test]
+    fn a_bound_without_an_end_has_no_mark() {
+        let (waits, start) = (Waits::default(), Instant::now());
+        let own = Deadline::at(start + PACE * 5);
+        let finite = |length: u32| Bound {
+            end: Deadline::at(start + PACE * length),
+            clock: Arc::new(move || start),
+            last_look: true,
+            alone: false,
+        };
+        let never = |alone| Bound {
+            end: Deadline::NEVER,
+            clock: Arc::new(|| panic!("there is nothing to ask it for")),
+            last_look: false,
+            alone,
+        };
+        let until = || waits.until(Way::Read, own, || start);
+        let (mut outer, mut inner) = (Operation::default(), Operation::default());
+
+        let alone = inner.within(Some(never(true)), until);
+        assert_eq!(alone.end(), Deadline::NEVER);
+        assert!(!alone.bounded() && alone.last_look());
+        let ordinary = inner.within(Some(never(false)), until);
+        assert_eq!(ordinary.end(), own);
+        assert!(!ordinary.bounded());
+
+        // One that ends counts, though the transport would have ended before it.
+        let (around, error) = outer.within(Some(finite(9)), || {
+            inner.within(Some(never(true)), || {
+                let until = until();
+                (until, waits.nothing_by(&until))
+            })
+        });
+        assert!(around.bounded() && around.end() > own);
+        assert!(outer.cut(&error) && !inner.cut(&error));
+        let (mut outer, mut inner) = (Operation::default(), Operation::default());
+        let (inside, error) = outer.within(Some(never(true)), || {
+            inner.within(Some(finite(9)), || {
+                let until = until();
+                (until, waits.nothing_by(&until))
+            })
+        });
+        assert!(inside.bounded() && inside.end() > own);
+        assert!(!outer.cut(&error) && inner.cut(&error));
     }
 
     /// The driver of the inner one has a later end than the outer one's, and hears of a

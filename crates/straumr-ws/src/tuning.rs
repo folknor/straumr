@@ -10,11 +10,16 @@ pub(crate) const GOODBYE_TIME: core::time::Duration = core::time::Duration::from
 pub(crate) const GOODBYE_BYTES: usize = 1024 * 1024;
 /// Offered names across all subprotocol fields.
 pub(crate) const MAX_PROTOCOLS: usize = 64;
-/// The largest head accepted, request line and fields together.
-pub(crate) const MAX_HEAD: usize = 16 * 1024;
-// A parts adapter may need both the full retained-text allowance and
-// a separate allowance for field names, separators and unretained fields.
-pub(crate) const MAX_PARTS: usize = 2 * MAX_HEAD;
+/// The largest opening request, request line and fields together, that a server reads and
+/// a client writes unless it is told otherwise.
+pub(crate) const REQUEST_HEAD: usize = 16 * 1024;
+/// All response heads of one opening together, by default. A refusal can come from a whole website, with
+/// its cookies and policies.
+pub(crate) const RESPONSE_HEADS: usize = 64 * 1024;
+/// The bounds of both settings. A head of the most is still within the limits that HTTP core
+/// has for each of its parts.
+pub(crate) const HEAD_MIN: usize = 256;
+pub(crate) const HEAD_MOST: usize = 16 * 1024 * 1024;
 /// What one read counts for at least, whatever it brought, so that a stream
 /// that gives a byte at a time, or none, ends the search as well.
 pub(crate) const SEARCH_READ: usize = 1024;

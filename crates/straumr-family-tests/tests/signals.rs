@@ -21,7 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 use straumr_server::tls::{Acceptor, Identity};
-use straumr_time::TimedSocket;
+use straumr_time::{Deadline, TimedSocket};
 use straumr_tls::{
     TlsStream,
     tls::{ClientConfig, ClientPolicy, Connection, RootCertStore, Trust},
@@ -149,7 +149,7 @@ fn every_blocking_handshake_gets_its_timeout() {
             "localhost",
             "/",
             &handshake,
-            Instant::now() + TIMEOUT,
+            Deadline::after(Instant::now(), TIMEOUT),
         )
         .unwrap_err()
     });
@@ -401,8 +401,13 @@ fn an_opening_over_tls_gets_its_deadline() {
         let (error, took) = under_signals(move || {
             let begun = Instant::now();
             let handshake = ClientHandshake::try_new().unwrap();
-            let opened =
-                blocking::connect_until(tls, "localhost", "/", &handshake, begun + TIMEOUT);
+            let opened = blocking::connect_until(
+                tls,
+                "localhost",
+                "/",
+                &handshake,
+                Deadline::at(begun + TIMEOUT),
+            );
             (opened.unwrap_err(), begun.elapsed())
         });
         assert!(error.is_timeout(), "{error:?}");

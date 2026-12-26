@@ -161,9 +161,14 @@ use crate::{
 pub use crate::dial::blocking::{Stream, dial};
 
 /// A stream that has until `end` for everything together.
+///
+/// That is on the clock of the system, and nobody can give another. A [`TimedSocket`] waits in the
+/// system: a [`Clock`](crate::Clock) that somebody moves could tell the time, and its
+/// sleeps could not end the wait. So the functions that take a time take a [`Deadline`], where those of
+/// the Tokio driver take a [`Cutoff`](crate::Cutoff).
 struct By<'a, S> {
     stream: &'a mut S,
-    end: Instant,
+    end: Deadline,
     /// Its own timeouts are left out.
     alone: bool,
     read: Operation,
@@ -171,7 +176,7 @@ struct By<'a, S> {
 }
 
 impl<'a, S> By<'a, S> {
-    fn new(stream: &'a mut S, end: Instant, alone: bool) -> Self {
+    fn new(stream: &'a mut S, end: Deadline, alone: bool) -> Self {
         Self {
             stream,
             end,
@@ -182,7 +187,7 @@ impl<'a, S> By<'a, S> {
     }
 
     fn in_time(&self) -> io::Result<()> {
-        if Instant::now() >= self.end {
+        if self.end.passed(Instant::now()) {
             return Err(io::ErrorKind::TimedOut.into());
         }
         Ok(())
@@ -375,11 +380,14 @@ pub fn accept_with<S: Punctual>(
     accept_by(stream, policy, by_default(), false)
 }
 
-fn by_default() -> Instant {
-    Instant::now() + crate::OPENING_TIMEOUT
+fn by_default() -> Deadline {
+    Deadline::after(Instant::now(), crate::OPENING_TIMEOUT)
 }
 
-/// As [`accept_with`], with one absolute deadline for all of it. The timeouts of the
+/// As [`accept_with`], with one absolute deadline for all of it, on the clock of
+/// `Instant::now`. [`Deadline::after`] makes one of a timeout, also of [`Duration::MAX`], which is
+/// no limit at all. Over the stream of `dial`, which waits by the clock of its
+/// `Dialer`, that clock has to go on together with the system's. The timeouts of the
 /// stream play no part and are as they were afterwards. Once this has seen that `deadline`
 /// has passed it sends nothing more. What it was sending then can still arrive, also if
 /// the opening fails for that. If it fails, the stream is dropped, and clones of its socket
@@ -395,12 +403,12 @@ fn by_default() -> Instant {
 ///
 /// ```
 /// use std::{net::{TcpListener, TcpStream}, time::{Duration, Instant}};
-/// use straumr_ws::{AcceptPolicy, blocking::{self, TimedSocket}};
+/// use straumr_ws::{AcceptPolicy, Deadline, blocking::{self, TimedSocket}};
 ///
 /// let listener = TcpListener::bind("127.0.0.1:0")?;
 /// let _silent = TcpStream::connect(listener.local_addr()?)?;
 /// let socket = TimedSocket::new(listener.accept()?.0)?;
-/// let deadline = Instant::now() + Duration::from_millis(10);
+/// let deadline = Deadline::after(Instant::now(), Duration::from_millis(10));
 /// let accepted = blocking::accept_until(socket, &AcceptPolicy::new(), deadline);
 /// assert!(accepted.unwrap_err().is_timeout());
 /// # Ok::<(), std::io::Error>(())
@@ -408,7 +416,7 @@ fn by_default() -> Instant {
 pub fn accept_until<S: Punctual>(
     stream: S,
     policy: &AcceptPolicy,
-    deadline: Instant,
+    deadline: Deadline,
 ) -> Result<(WebSocket<S>, ServerHandshake), Error> {
     accept_by(stream, policy, deadline, true)
 }
@@ -416,7 +424,7 @@ pub fn accept_until<S: Punctual>(
 fn accept_by<S: Punctual>(
     mut stream: S,
     policy: &AcceptPolicy,
-    end: Instant,
+    end: Deadline,
     alone: bool,
 ) -> Result<(WebSocket<S>, ServerHandshake), Error> {
     let mut opening = By::new(&mut stream, end, alone);
@@ -430,7 +438,7 @@ fn accept_by<S: Punctual>(
         Err(Unopened::Refused(refused, response)) => {
             let sent = complete(opening::send(&mut opening, &response));
             if opening::told(&sent.and_then(|()| opening.in_time())) {
-                opening.end = end.min(Instant::now() + crate::tuning::GOODBYE_TIME);
+                opening.end = end.min(Deadline::after(Instant::now(), crate::tuning::GOODBYE_TIME));
                 complete(opening::goodbye(&mut opening));
             }
             return Err(Error::Request(refused));
@@ -442,7 +450,7 @@ fn accept_by<S: Punctual>(
 
 fn by<S, T>(
     stream: &mut S,
-    end: Instant,
+    end: Deadline,
     alone: bool,
     handshake: impl FnOnce(&mut By<'_, S>) -> Result<T, Error>,
 ) -> Result<T, Error> {
@@ -548,7 +556,7 @@ pub fn connect_until<S: Punctual>(
     host: &str,
     path: &str,
     handshake: &ClientHandshake,
-    deadline: Instant,
+    deadline: Deadline,
 ) -> Result<(WebSocket<S>, Option<String>), Error> {
     connect_by(stream, host, path, handshake, deadline, true)
 }
@@ -558,7 +566,7 @@ fn connect_by<S: Read + Write>(
     host: &str,
     path: &str,
     handshake: &ClientHandshake,
-    end: Instant,
+    end: Deadline,
     alone: bool,
 ) -> Result<(WebSocket<S>, Option<String>), Error> {
     let (connection, protocol) = by(&mut stream, end, alone, |opening| {
@@ -622,7 +630,9 @@ impl<S: Read + Write> WebSocket<S> {
         Self::from_upgraded_with_clock(stream, leftover, connection, Instant::now)
     }
 
-    /// Continues an upgraded stream using a caller-supplied monotonic clock.
+    /// Continues an upgraded stream using a caller-supplied monotonic clock, that of the
+    /// stream if it has one. It is only read, since the stream is what waits here: that is
+    /// why this takes no [`Clock`](crate::Clock).
     pub fn from_upgraded_with_clock(
         stream: S,
         leftover: &[u8],
@@ -730,7 +740,7 @@ impl<S: Read + Write> WebSocket<S> {
             at = at.max(now.saturating_add(PACE));
         }
         Some(Bound {
-            end: Deadline::after(self.start, at).instant()?,
+            end: Deadline::after(self.start, at),
             clock: Arc::clone(&self.clock),
             last_look: !close,
             alone: false,
@@ -1283,7 +1293,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let mut socket = TimedSocket::new(stream).unwrap();
-        let deadline = Instant::now() + Duration::from_millis(5);
+        let deadline = Deadline::after(Instant::now(), Duration::from_millis(5));
         let late = |opening: &mut By<'_, TimedSocket>| {
             while opening.in_time().is_ok() {
                 std::thread::sleep(Duration::from_millis(1));
@@ -1303,11 +1313,11 @@ mod tests {
             Err(Error::Closed)
         });
         assert!(matches!(error, Err(Error::Closed)));
-        let hour = Instant::now() + Duration::from_secs(3600);
+        let hour = Deadline::after(Instant::now(), Duration::from_secs(3600));
         assert_eq!(by(&mut socket, hour, true, |_| Ok(1)).unwrap(), 1);
         // Nothing comes, and the socket itself would wait for ever.
         let soon = Instant::now() + Duration::from_millis(20);
-        let error = accept_by(socket, &AcceptPolicy::new(), soon, false);
+        let error = accept_by(socket, &AcceptPolicy::new(), Deadline::at(soon), false);
         assert!(error.unwrap_err().is_timeout());
         assert!(Instant::now() >= soon);
     }

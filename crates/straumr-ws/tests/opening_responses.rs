@@ -3,7 +3,7 @@
 use std::io::{Cursor, Read, Write};
 
 use straumr_ws::{
-    ClientHandshake, Error, HeadReader, Message, OpeningResponse,
+    ClientHandshake, Deadline, Error, HeadReader, Message, OpeningResponse,
     blocking::{self, TimedSocket},
 };
 
@@ -230,7 +230,7 @@ fn test_tcp_opening_deadline() {
     let error = blocking::accept_until(
         TimedSocket::new(stream).unwrap(),
         &straumr_ws::AcceptPolicy::new(),
-        Instant::now(),
+        Deadline::at(Instant::now()),
     )
     .err()
     .unwrap();
@@ -329,13 +329,13 @@ fn within(limit: std::time::Duration) -> straumr_ws::Cutoff {
     straumr_ws::Cutoff::after(clock, limit)
 }
 
-/// Only the deadline counts, and what the socket had is back after it.
+/// Only the deadline counts, also one that never comes, and what the socket had is back after it.
 #[test]
 fn an_opening_by_a_deadline_passes_over_the_timeouts() {
     use std::{
         net::{TcpListener, TcpStream},
         thread,
-        time::{Duration, Instant},
+        time::Duration,
     };
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -348,9 +348,8 @@ fn an_opening_by_a_deadline_passes_over_the_timeouts() {
     client.set_read_timeout(Some(Duration::ZERO));
     client.set_write_timeout(Some(Duration::ZERO));
     let handshake = ClientHandshake::try_new().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
     let (mut ws, _) =
-        blocking::connect_until(client, "localhost", "/", &handshake, deadline).unwrap();
+        blocking::connect_until(client, "localhost", "/", &handshake, Deadline::NEVER).unwrap();
     assert!(ws.read().unwrap_err().is_timeout());
     assert_eq!(ws.get_ref().write_timeout(), Some(Duration::ZERO));
     drop(server.join().unwrap());
@@ -368,9 +367,7 @@ fn test_opening_deadline_can_be_the_last_instant() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let addr = listener.local_addr().unwrap();
     let huge = Duration::MAX - Duration::from_nanos(1);
-    let last = straumr_time::Deadline::after(Instant::now(), huge)
-        .instant()
-        .unwrap();
+    let last = Deadline::after(Instant::now(), huge);
     let peer = thread::spawn(move || {
         for _ in 0..2 {
             let stream = TcpStream::connect(addr).unwrap();
@@ -422,7 +419,8 @@ async fn test_tokio_opening_survives_the_steps_of_its_wait() {
 
 #[test]
 fn test_opening_response_budget_is_cumulative() {
-    use straumr_ws::{HeadReadError, ResponseRejected, ServerHandshake};
+    use straumr_ws::{HeadReadError, ResponseRejected};
+    const MOST: usize = ClientHandshake::DEFAULT_MAX_RESPONSE_HEAD;
     let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
     let mut reader = HeadReader::new();
     let ordinary = [INTERIM, SWITCH].concat();
@@ -440,7 +438,7 @@ fn test_opening_response_budget_is_cumulative() {
     reader.reset();
     let filler = b"HTTP/1.1 100 Continue\r\nX-Pad: ";
     let mut large = filler.to_vec();
-    large.resize(ServerHandshake::MAX_HEAD - 10, b'x');
+    large.resize(MOST - 10, b'x');
     large.extend_from_slice(b"\r\n\r\n");
     assert!(reader.client(&handshake, &large).unwrap().is_none());
     large.extend_from_slice(SWITCH);
@@ -452,6 +450,87 @@ fn test_opening_response_budget_is_cumulative() {
         reader.client(&handshake, &large),
         Err(HeadReadError::Rejected(ResponseRejected::HeadTooLarge))
     );
+    let raised = handshake
+        .clone()
+        .try_with_max_response_head(large.len())
+        .unwrap();
+    assert!(raised.verify_head(&large).unwrap().is_some());
+
+    // A reader that is given another handshake goes by what that one allows.
+    reader.reset();
+    let interim = &large[..large.len() - SWITCH.len()];
+    assert!(reader.client(&raised, interim).unwrap().is_none());
+    let small = handshake.try_with_max_response_head(1000).unwrap();
+    assert_eq!(
+        reader.client(&small, &large),
+        Err(HeadReadError::Rejected(ResponseRejected::HeadTooLarge))
+    );
+}
+
+/// The refusal of a website, with its policy and cookies, is a refusal.
+#[test]
+fn a_large_refusal_is_read_up_to_the_budget() {
+    use straumr_ws::ResponseRejected;
+    let refusal = |len: usize| {
+        let mut wire = b"HTTP/1.1 403 Forbidden\r\nContent-Security-Policy: ".to_vec();
+        wire.resize(len - 4, b'p');
+        wire.extend_from_slice(b"\r\n\r\n");
+        wire
+    };
+    let default = ClientHandshake::with_nonce(*b"the sample nonce");
+    let raised = default.clone().try_with_max_response_head(100_000).unwrap();
+    for (handshake, most) in [(default, 64 * 1024), (raised, 100_000)] {
+        let connect = |wire| {
+            let stream = Scripted(Cursor::new(wire));
+            blocking::connect_with(stream, "example.com", "/", &handshake).unwrap_err()
+        };
+        assert!(matches!(connect(refusal(most)), Error::Refused(r) if r.status() == 403));
+        let error = connect(refusal(most + 1));
+        assert!(matches!(
+            error,
+            Error::Response(ResponseRejected::HeadTooLarge)
+        ));
+        assert_eq!(
+            error.to_string(),
+            "the server's answer is larger than this client reads"
+        );
+    }
+}
+
+/// The drivers go by the budget of the policy, however the request is cut.
+#[test]
+fn a_server_reads_a_large_request_if_it_is_told_to() {
+    use straumr_ws::{AcceptPolicy, RequestRefusal};
+    let accept = |policy: AcceptPolicy| {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let client = std::thread::spawn(move || {
+            let cookie = [b'c'; 40_000];
+            let handshake = ClientHandshake::try_new()
+                .unwrap()
+                .with_header("cookie", &cookie)
+                .unwrap()
+                .try_with_max_request_head(50_000)
+                .unwrap();
+            let stream = TimedSocket::new(stream).unwrap();
+            blocking::connect_with(stream, "localhost", "/", &handshake).map(drop)
+        });
+        let stream = TimedSocket::new(listener.accept().unwrap().0).unwrap();
+        let accepted = blocking::accept_with(stream, &policy).map(drop);
+        (accepted, client.join().unwrap())
+    };
+    let raised = AcceptPolicy::new()
+        .try_with_max_request_head(50_000)
+        .unwrap();
+    let (server, client) = accept(raised);
+    server.unwrap();
+    client.unwrap();
+    let (server, client) = accept(AcceptPolicy::new());
+    assert!(matches!(
+        server,
+        Err(Error::Request(RequestRefusal::HeadTooLarge))
+    ));
+    assert!(matches!(client, Err(Error::Refused(r)) if r.status() == 431));
 }
 
 #[test]
@@ -481,7 +560,7 @@ fn an_opening_by_a_deadline_leaves_the_options_of_the_socket_alone() {
                 .unwrap();
             (observer, peer)
         });
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Deadline::after(Instant::now(), Duration::from_secs(60));
         if accepting {
             let error = blocking::accept_until(
                 TimedSocket::new(stream).unwrap(),
@@ -560,7 +639,8 @@ fn client_opening_consumes_deltas_and_transfers_the_connection_once() {
 
 #[test]
 fn client_opening_terminal_results_and_budget() {
-    use straumr_ws::{ClientOpening, ResponseRejected, ServerHandshake, WsError};
+    use straumr_ws::{ClientOpening, ResponseRejected, WsError};
+    const MOST: usize = ClientHandshake::DEFAULT_MAX_RESPONSE_HEAD;
 
     let new =
         || ClientOpening::new(ClientHandshake::with_nonce(*b"the sample nonce"), "x", "/").unwrap();
@@ -579,14 +659,14 @@ fn client_opening_terminal_results_and_budget() {
     let mut large = new();
     assert!(large.feed(INTERIM).unwrap().is_none());
     let mut wire = b"HTTP/1.1 403\r\nX: ".to_vec();
-    wire.resize(ServerHandshake::MAX_HEAD - INTERIM.len(), b'a');
+    wire.resize(MOST - INTERIM.len(), b'a');
     assert!(matches!(
         large.feed(&wire),
         Err(Error::Response(ResponseRejected::HeadTooLarge))
     ));
     let mut valid = new();
     let mut wire = SWITCH.to_vec();
-    wire.resize(4 * ServerHandshake::MAX_HEAD, 0);
+    wire.resize(4 * MOST, 0);
     let opened = valid.feed(&wire).unwrap().unwrap();
     assert!(std::ptr::eq(opened.leftover, &wire[SWITCH.len() - 4..]));
 
