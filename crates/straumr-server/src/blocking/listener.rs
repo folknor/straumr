@@ -10,9 +10,10 @@ use crate::{
 };
 use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
 use std::sync::{
-    Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
+    Arc, MutexGuard, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
+use straumr_base::{Lock, Signal};
 
 struct Registry {
     places: Places<Entry>,
@@ -113,19 +114,19 @@ impl Entry {
 
 #[derive(Default)]
 struct Shared {
-    state: Mutex<Registry>,
+    state: Lock<Registry>,
     clock: OnceLock<fn() -> Instant>,
-    changed: Condvar,
+    changed: Signal,
     counts: Arc<Counts>,
-    accept_wake: Mutex<Option<Arc<Bell>>>,
+    accept_wake: Lock<Option<Arc<Bell>>>,
     /// Told of every stop, outside the registry lock.
     #[cfg(feature = "web")]
-    on_stop: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    on_stop: Lock<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Told of every eviction by connection id, outside the registry lock.
     /// A shut socket wakes no readiness wait on Windows, so a connection
     /// parked there has to be handed back by the one who parked it.
     #[cfg(feature = "web")]
-    on_evict: Mutex<Option<EvictHook>>,
+    on_evict: Lock<Option<EvictHook>>,
 }
 
 #[cfg(feature = "web")]
@@ -170,19 +171,13 @@ impl ShutdownHandle {
     }
 
     fn wake_accept(&self) {
-        if let Some(socket) = self
-            .0
-            .accept_wake
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-        {
+        if let Some(socket) = self.0.accept_wake.lock().as_ref() {
             socket.ring();
         }
     }
 
     fn lock(&self) -> MutexGuard<'_, Registry> {
-        self.0.state.lock().unwrap_or_else(PoisonError::into_inner)
+        self.0.state.lock()
     }
 
     /// Stop admission and wake idle and partial head readers. Admitted
@@ -241,12 +236,7 @@ impl ShutdownHandle {
         straumr_diagnostics::report!(straumr_diagnostics::Event::ServerStopping { forced });
         #[cfg(feature = "web")]
         {
-            let hook = self
-                .0
-                .on_stop
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone();
+            let hook = self.0.on_stop.lock().clone();
             if let Some(hook) = hook {
                 hook();
             }
@@ -256,22 +246,14 @@ impl ShutdownHandle {
     /// Run `hook` on every stop, after the sockets have been woken.
     #[cfg(feature = "web")]
     pub(crate) fn on_stop(&self, hook: impl Fn() + Send + Sync + 'static) {
-        *self
-            .0
-            .on_stop
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(hook));
+        *self.0.on_stop.lock() = Some(Arc::new(hook));
     }
 
     /// Run `hook` with the id of every evicted connection, after its socket
     /// has been woken.
     #[cfg(feature = "web")]
     pub(crate) fn on_evict(&self, hook: impl Fn(u64) + Send + Sync + 'static) {
-        *self
-            .0
-            .on_evict
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(hook));
+        *self.0.on_evict.lock() = Some(Arc::new(hook));
     }
 
     /// Have connections make room for whoever waits at `now`. How many, and
@@ -289,12 +271,7 @@ impl ShutdownHandle {
         drop(state);
         #[cfg(feature = "web")]
         {
-            let hook = self
-                .0
-                .on_evict
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone();
+            let hook = self.0.on_evict.lock().clone();
             if let Some(hook) = hook {
                 for &id in &evicted {
                     hook(id);
@@ -406,20 +383,18 @@ impl ShutdownHandle {
         drop(
             self.0
                 .changed
-                .wait_timeout(state, straumr_time::wait_step(left))
-                .unwrap_or_else(PoisonError::into_inner),
+                .wait_timeout(state, straumr_time::wait_step(left)),
         );
     }
 
     /// Sleep until a stop, `delay` or a day at most.
     fn pause(&self, delay: Duration) {
-        let _wait = self
-            .0
-            .changed
-            .wait_timeout_while(self.lock(), straumr_time::wait_step(delay), |s| {
-                !s.stopped()
-            })
-            .unwrap_or_else(PoisonError::into_inner);
+        let _wait =
+            self.0
+                .changed
+                .wait_timeout_while(self.lock(), straumr_time::wait_step(delay), |s| {
+                    !s.stopped()
+                });
     }
 }
 
@@ -451,12 +426,11 @@ impl StopToken {
     #[cfg(all(feature = "web", feature = "tokio"))]
     pub(crate) fn wait_or(&self, timeout: Duration, woken: &AtomicBool) {
         let ShutdownHandle(shared) = &self.0;
-        let _wait = shared
-            .changed
-            .wait_timeout_while(self.0.lock(), straumr_time::wait_step(timeout), |state| {
-                !state.stopped() && !woken.load(Ordering::Acquire)
-            })
-            .unwrap_or_else(PoisonError::into_inner);
+        let _wait = shared.changed.wait_timeout_while(
+            self.0.lock(),
+            straumr_time::wait_step(timeout),
+            |state| !state.stopped() && !woken.load(Ordering::Acquire),
+        );
     }
     #[cfg(all(feature = "web", feature = "tokio"))]
     pub(crate) fn nudge(&self) {
@@ -496,7 +470,7 @@ pub(crate) struct Slot {
     // Fields drop in declaration order. Release admission after dropping the
     // worker's socket reference.
     _registration: Registration,
-    phase: Mutex<Phase>,
+    phase: Lock<Phase>,
     /// A panic of this connection has been reported, or none can come.
     panicked: AtomicBool,
 }
@@ -518,10 +492,10 @@ impl Slot {
         }
     }
     pub fn phase(&self, phase: Phase) {
-        *self.phase.lock().unwrap_or_else(PoisonError::into_inner) = phase;
+        *self.phase.lock() = phase;
     }
     pub fn current(&self) -> Phase {
-        *self.phase.lock().unwrap_or_else(PoisonError::into_inner)
+        *self.phase.lock()
     }
     /// Report what ended the connection.
     pub fn failure(&self, failed: Failed) {
@@ -711,7 +685,7 @@ impl Slot {
                 stop: events.stop.clone(),
             },
             events,
-            phase: Mutex::new(Phase::Setup),
+            phase: Lock::new(Phase::Setup),
         }
     }
     pub fn set_drain(&self, drain: Duration) {
@@ -914,13 +888,7 @@ impl Listen {
         let stop = self.events.stop.clone();
         let _guard = Guard(stop.clone());
         let result = self.accept(run);
-        drop(
-            stop.0
-                .accept_wake
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take(),
-        );
+        drop(stop.0.accept_wake.lock().take());
         stop.shutdown();
         let Self {
             sources,
@@ -970,11 +938,7 @@ impl Listen {
         let mut live = sources.len();
         let wake = {
             let wake = Arc::new(Bell::new()?);
-            *stop
-                .0
-                .accept_wake
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&wake));
+            *stop.0.accept_wake.lock() = Some(Arc::clone(&wake));
             wake
         };
         while !stop.lock().stopped() {
@@ -1165,7 +1129,7 @@ impl Listen {
                 stop: self.events.stop.clone(),
             },
             events: self.events.clone(),
-            phase: Mutex::new(Phase::Setup),
+            phase: Lock::new(Phase::Setup),
         };
         let transport = &self.transport;
         if let Err(error) = slot.socket().setup(transport.tcp, transport.write_timeout) {
@@ -1272,7 +1236,7 @@ fn the_listener_never_calls_the_clock_under_the_registry_lock() {
         static HANDLE: std::cell::OnceCell<ShutdownHandle> = const { std::cell::OnceCell::new() };
     }
     fn clock() -> Instant {
-        HANDLE.with(|handle| assert!(handle.get().unwrap().0.state.try_lock().is_ok()));
+        HANDLE.with(|handle| assert!(handle.get().unwrap().0.state.try_lock().is_some()));
         Instant::now()
     }
     let stop = Events::default().stop;

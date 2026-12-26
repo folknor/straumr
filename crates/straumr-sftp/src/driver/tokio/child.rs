@@ -13,9 +13,10 @@ use std::future::{Future, poll_fn};
 use std::io;
 use std::pin::pin;
 use std::process::{ChildStdin, ChildStdout, Command, ExitStatus};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 #[cfg(unix)]
 use std::task::Poll;
+use straumr_base::Lock;
 
 use ::tokio::runtime::Handle;
 use ::tokio::task::JoinHandle;
@@ -24,7 +25,7 @@ use crate::error::PipeFailure;
 use crate::process::{Backoff, ProcessFailure};
 
 /// Shared with the tasks that wait for its end.
-type Process = Arc<Mutex<std::process::Child>>;
+type Process = Arc<Lock<std::process::Child>>;
 
 /// Kills the process when it is dropped.
 pub(super) struct Child {
@@ -61,7 +62,7 @@ impl Child {
             stderr: process.stderr.take(),
         };
         let child = Self {
-            process: Arc::new(Mutex::new(process)),
+            process: Arc::new(Lock::new(process)),
             runtime,
             watch: None,
             stopped: false,
@@ -83,7 +84,7 @@ impl Child {
     /// From now on the end of the process is recorded in `state`, and wakes who waits
     /// there. Only a session that is ending asks for this: an idle one is to cost no
     /// wake-ups.
-    pub(super) fn watch(&mut self, state: &Arc<Mutex<ProcessFailure>>) {
+    pub(super) fn watch(&mut self, state: &Arc<Lock<ProcessFailure>>) {
         if self.watch.is_none() {
             let (process, state) = (Arc::clone(&self.process), Arc::clone(state));
             self.watch = Some(self.runtime.spawn(async move {
@@ -125,13 +126,13 @@ impl Drop for Child {
 }
 
 fn with<T>(
-    process: &Mutex<std::process::Child>,
+    process: &Lock<std::process::Child>,
     ask: impl FnOnce(&mut std::process::Child) -> T,
 ) -> T {
-    ask(&mut process.lock().unwrap_or_else(PoisonError::into_inner))
+    ask(&mut process.lock())
 }
 
-fn look(process: &Mutex<std::process::Child>) -> io::Result<Option<ExitStatus>> {
+fn look(process: &Lock<std::process::Child>) -> io::Result<Option<ExitStatus>> {
     with(process, std::process::Child::try_wait)
 }
 
@@ -140,7 +141,7 @@ fn look(process: &Mutex<std::process::Child>) -> io::Result<Option<ExitStatus>> 
 /// On Unix the signal that a child has ended says when to ask, at once and even while
 /// the time of the runtime is paused. The pauses are for when it does not come: it
 /// cannot be registered, or somebody else has replaced its handler.
-async fn ended(process: &Mutex<std::process::Child>) -> io::Result<ExitStatus> {
+async fn ended(process: &Lock<std::process::Child>) -> io::Result<ExitStatus> {
     // Before the first look, so that no end falls between the two.
     #[cfg(unix)]
     let mut children = {
@@ -191,8 +192,9 @@ impl Drop for Killed {
 /// The killed processes that no runtime waits for any more.
 #[cfg(unix)]
 mod orphans {
-    use std::sync::{Mutex, MutexGuard, PoisonError};
+    use std::sync::MutexGuard;
     use std::thread;
+    use straumr_base::Lock;
 
     use straumr_diagnostics::NamedThread;
     use straumr_time::Backoff;
@@ -206,13 +208,13 @@ mod orphans {
         reaper: bool,
     }
 
-    static ORPHANS: Mutex<Orphans> = Mutex::new(Orphans {
+    static ORPHANS: Lock<Orphans> = Lock::new(Orphans {
         waiting: Vec::new(),
         reaper: false,
     });
 
     fn lock() -> MutexGuard<'static, Orphans> {
-        ORPHANS.lock().unwrap_or_else(PoisonError::into_inner)
+        ORPHANS.lock()
     }
 
     pub(super) fn adopt(process: Process) {
@@ -385,7 +387,7 @@ mod tests {
                     .spawn()
                     .unwrap();
                 let input = process.stdin.take();
-                let process = Mutex::new(process);
+                let process = Lock::new(process);
                 let mut end = pin!(ended(&process));
                 let early = poll_fn(|cx| Poll::Ready(end.as_mut().poll(cx))).await;
                 assert!(early.is_pending());

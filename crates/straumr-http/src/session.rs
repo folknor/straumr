@@ -18,6 +18,7 @@ use std::{
     },
     task::{Context, Poll},
 };
+use straumr_base::panics::{contain, to_each};
 use straumr_diagnostics::{HttpFailure, HttpRetirement as Retirement};
 use straumr_http_core::h2::{conn::PeerGoAway, frame::StreamId};
 
@@ -35,26 +36,6 @@ pub(crate) use slots::{Slot, Slots};
 use waiting::Calls;
 pub(crate) use waiting::{Waiter, Waiting};
 
-/// Calls `act` with all of them, one by one, even if it panics for some. The first
-/// of those panics goes on at the end. Two at a time would end the process.
-fn to_each<T>(all: Vec<T>, act: impl Fn(T)) {
-    let mut first = None;
-    for one in all {
-        let act = std::panic::AssertUnwindSafe(|| act(one));
-        if let Err(panic) = std::panic::catch_unwind(act) {
-            if first.is_none() && !std::thread::panicking() {
-                first = Some(panic);
-            } else {
-                // What it panicked with can panic as well when it is dropped.
-                std::mem::forget(panic);
-            }
-        }
-    }
-    if let Some(panic) = first {
-        std::panic::resume_unwind(panic);
-    }
-}
-
 mod pipe {
     //! Admission to a connection, and a single-producer, single-reader
     //! response pipe.
@@ -65,10 +46,11 @@ mod pipe {
     use std::{
         collections::VecDeque,
         sync::{
-            Mutex, PoisonError, Weak,
+            Weak,
             atomic::{AtomicU64, AtomicUsize},
         },
     };
+    use straumr_base::Lock;
 
     #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
     enum ConnState {
@@ -191,7 +173,7 @@ mod pipe {
         /// Returns what stage the place was at. Unless the connection is retired,
         /// one that comes free takes [`Capacity::release`] before the lock goes.
         fn settle(&mut self, place: &Place, to: Stage) -> Stage {
-            let mut stage = place.stage.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut stage = place.stage.lock();
             let from = std::mem::replace(&mut *stage, to);
             if from != Stage::Free && to == Stage::Free {
                 if from == Stage::Admitted
@@ -206,6 +188,15 @@ mod pipe {
                 place.pipe.progress.over(self.goaway, self.retired);
             }
             from
+        }
+        /// The pump has no more to do for the place. Whether the wire is free now, and was
+        /// not before this.
+        fn leave_wire(&mut self, place: &Place) -> bool {
+            let on_wire = place.stage.lock().on_wire();
+            on_wire && {
+                self.settle(place, Stage::Read);
+                self.leases == 0
+            }
         }
         /// Settled here and not when the pump gets to answer it, so that a
         /// caller giving up in between cannot cost the connection.
@@ -276,14 +267,14 @@ mod pipe {
     /// requests that have not begun own it. The capacity, which the pool has too,
     /// knows of it while one of those is there.
     #[derive(Default)]
-    struct LastWord(Mutex<Option<Error>>);
+    struct LastWord(Lock<Option<Error>>);
     impl LastWord {
         fn set(&self, error: Error) -> Option<Error> {
-            let mut word = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut word = self.0.lock();
             word.replace(error)
         }
         fn get(&self) -> Error {
-            let word = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let word = self.0.lock();
             word.clone()
                 .unwrap_or_else(|| Error::new(ErrorKind::ConnectionClosed))
         }
@@ -335,13 +326,13 @@ mod pipe {
 
     #[derive(Default)]
     pub(super) struct Capacity {
-        shared: Mutex<Shared>,
+        shared: Lock<Shared>,
         pub(super) wake: AtomicWaker,
         last_word: Weak<LastWord>,
     }
     impl Capacity {
         fn lock(&self) -> std::sync::MutexGuard<'_, Shared> {
-            self.shared.lock().unwrap_or_else(PoisonError::into_inner)
+            self.shared.lock()
         }
         #[cfg(test)]
         pub(super) fn retired(&self) -> Option<u64> {
@@ -574,16 +565,16 @@ mod pipe {
     /// the pool. So it comes last, when everybody has an answer and the
     /// connection's own place is free.
     #[derive(Default)]
-    pub(super) struct Bin(Mutex<Vec<Box<dyn Send>>>);
+    pub(super) struct Bin(Lock<Vec<Box<dyn Send>>>);
     impl Bin {
         pub(super) fn keep(&self, spent: impl Send + 'static) {
-            let mut bin = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut bin = self.0.lock();
             bin.push(Box::new(spent));
         }
     }
     impl Drop for Bin {
         fn drop(&mut self) {
-            let bin = self.0.get_mut().unwrap_or_else(PoisonError::into_inner);
+            let bin = self.0.get_mut();
             to_each(std::mem::take(bin), drop);
         }
     }
@@ -630,12 +621,12 @@ mod pipe {
         cap: Arc<Capacity>,
         pipe: Arc<Pipe>,
         /// Changed only by [`Shared::settle`], under the capacity's lock.
-        stage: Mutex<Stage>,
+        stage: Lock<Stage>,
     }
     #[cfg(test)]
     impl Place {
         pub(super) fn stage(&self) -> Stage {
-            *self.stage.lock().unwrap()
+            *self.stage.lock()
         }
     }
     /// The pump's side of a place: the claim on the wire.
@@ -645,11 +636,7 @@ mod pipe {
             let cap = &self.0.cap;
             let last = {
                 let mut shared = cap.lock();
-                let on_wire = self.0.stage.lock().is_ok_and(|stage| stage.on_wire());
-                on_wire && {
-                    shared.settle(&self.0, Stage::Read);
-                    shared.leases == 0
-                }
+                shared.leave_wire(&self.0)
             };
             if last {
                 cap.wake.wake();
@@ -819,7 +806,7 @@ mod pipe {
                 hold: Hold(Arc::new(Place {
                     cap: self.capacity(),
                     pipe: Arc::default(),
-                    stage: Mutex::new(Stage::Waiting),
+                    stage: Lock::new(Stage::Waiting),
                 })),
                 // The line is there: the connection still takes requests.
                 last_word: self.cap.last_word(),
@@ -998,14 +985,11 @@ mod pipe {
         fn drop(&mut self) {
             // Nobody finished this exchange, or it was rejected, in which case
             // the caller has its answer and never gets a body to read.
-            let Ok(mut data) = self.pipe.data.lock() else {
-                self.pipe.reader.wake();
-                return;
-            };
+            let mut data = self.pipe.data.lock();
             if data.done.is_none() {
                 data.done = Some(Err(Error::new(ErrorKind::Local(LocalKind::Task))));
                 drop(data);
-                self.pipe.reader.wake();
+                contain(|| self.pipe.reader.wake());
             }
         }
     }
@@ -1022,7 +1006,7 @@ mod pipe {
     pub(crate) struct Progress {
         /// One lock: facts from two moments could together say something that
         /// never was so.
-        record: Mutex<Record>,
+        record: Lock<Record>,
     }
     #[derive(Clone, Copy, Default)]
     struct Record {
@@ -1073,7 +1057,7 @@ mod pipe {
     impl Progress {
         fn lock(&self) -> std::sync::MutexGuard<'_, Record> {
             // Nothing under the lock can panic halfway.
-            self.record.lock().unwrap_or_else(PoisonError::into_inner)
+            self.record.lock()
         }
         /// The first answer stays.
         pub(crate) fn finish(&self, dispatch: Dispatch) {
@@ -1165,15 +1149,25 @@ mod pipe {
         // Updated under data's lock. The pump only reads this as a snapshot.
         pub(super) buffered: AtomicUsize,
         pub(super) released: AtomicUsize,
-        // A poisoned buffer fails the exchange instead of returning partial data.
-        data: Mutex<Buffer>,
+        /// Partial data never passes for a whole body: only [`Delivery::finish`] says that all
+        /// is there, and a pump that panics drops the [`Reply`], which says that it is not. No
+        /// code of the caller's runs under this lock.
+        data: Lock<Buffer>,
         pub(super) cancel: AtomicBool,
         reader: AtomicWaker,
     }
     #[cfg(test)]
     impl Pipe {
         pub(super) fn finished(&self) -> bool {
-            self.data.lock().unwrap().done.is_some()
+            self.data.lock().done.is_some()
+        }
+        /// Somebody has panicked with the data of this one.
+        pub(super) fn poison(&self) {
+            let panics = std::panic::AssertUnwindSafe(|| {
+                let _data = self.data.lock();
+                panic!("with the lock");
+            });
+            assert!(std::panic::catch_unwind(panics).is_err());
         }
     }
     impl AsyncRead for Hold {
@@ -1187,7 +1181,7 @@ mod pipe {
             }
             let Place { cap, pipe: p, .. } = &*self.0;
             p.reader.register(cx.waker());
-            let mut b = p.data.lock().map_err(|_| Error::invariant())?;
+            let mut b = p.data.lock();
             if b.bytes.is_empty() {
                 return match b.done.clone() {
                     Some(r) => Poll::Ready(r.map(|()| 0).map_err(io::Error::from)),
@@ -1225,26 +1219,23 @@ mod pipe {
                     .cloned()
                     .unwrap_or_else(|| Error::invariant()))),
             };
-            if let Ok(mut data) = reply.pipe.data.lock() {
-                data.done = Some(result);
-            }
+            reply.pipe.data.lock().done = Some(result);
             if let Some(answer) = answer {
                 drop(reply.tx.try_send(answer));
             }
-            reply.pipe.reader.wake();
+            contain(|| reply.pipe.reader.wake());
         }
         /// The head of a response that goes on.
         pub(super) fn head(&self, head: Head) {
             drop(self.reply.tx.try_send(Ok(head)));
         }
-        pub(super) fn data(&self, bytes: &[u8]) -> Result<()> {
+        pub(super) fn data(&self, bytes: &[u8]) {
             let pipe = &self.reply.pipe;
-            let mut data = pipe.data.lock().map_err(|_| Error::invariant())?;
+            let mut data = pipe.data.lock();
             data.bytes.extend(bytes);
             pipe.buffered.store(data.bytes.len(), SeqCst);
             drop(data);
-            pipe.reader.wake();
-            Ok(())
+            contain(|| pipe.reader.wake());
         }
     }
 }
@@ -1900,7 +1891,7 @@ impl<E: Engine> Session<E> {
                     Some(head)
                 }
                 ExchangeEvent::Data { bytes, end } => {
-                    x.job.delivery.data(bytes)?;
+                    x.job.delivery.data(bytes);
                     if !end {
                         continue;
                     }
@@ -2708,7 +2699,14 @@ mod tests {
         }
         impl Drop for Bomb {
             fn drop(&mut self) {
-                panic!("a reader that panics when it is dropped");
+                std::panic::panic_any(Again);
+            }
+        }
+        /// What it was thrown with does the same.
+        struct Again;
+        impl Drop for Again {
+            fn drop(&mut self) {
+                panic!("a payload that panics when it is dropped");
             }
         }
         Body::stream(Bomb, None)
@@ -2968,6 +2966,29 @@ mod tests {
         assert!(w.work.session.wire.output().is_empty());
         assert!(!call.pipe.progress.upload_complete());
         assert_eq!(call.pipe.progress.dispatch(), Dispatch::MaybeSent);
+    }
+
+    /// Neither for its own request nor for the one beside it.
+    #[test]
+    fn a_panic_with_the_data_of_a_stream_costs_nobody_the_connection() {
+        let (mut w, first) = wired(h2);
+        w.entry.capacity().set_max(2);
+        let second = w.entry.reserve().unwrap();
+        let mut calls = [first, second].map(|r| w.sent(r, Body::empty()));
+        w.received(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).unwrap();
+        for stream in [1, 3] {
+            w.received(&[0, 0, 1, 1, 4, 0, 0, 0, stream, 0x88]).unwrap();
+        }
+        calls[0].pipe.poison();
+        for stream in [1, 3] {
+            w.received(&[0, 0, 1, 0, 1, 0, 0, 0, stream, b'a']).unwrap();
+        }
+        for call in &mut calls {
+            let (_, reader) = call.answer().unwrap();
+            let (body, end) = read(reader);
+            assert_eq!((&body[..], end.unwrap()), (&b"a"[..], 1));
+        }
+        assert!(w.entry.reserve().is_some());
     }
 
     #[test]

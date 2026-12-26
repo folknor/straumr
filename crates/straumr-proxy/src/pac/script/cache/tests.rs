@@ -4,6 +4,7 @@ use super::*;
 use crate::pac::script::names::lookup_broke;
 use crate::{FileFailure, PacFetchFailure as Fetch, pac::wpad::Candidate};
 use futures_lite::future::{block_on, poll_once};
+use std::sync::Mutex;
 use std::thread;
 use std::time::Instant;
 
@@ -91,7 +92,7 @@ fn discovery_clock_is_called_outside_the_script_cache_lock() {
     impl straumr_http::Clock for Checking {
         fn now(&self) -> Instant {
             if let Some(cache) = self.0.get().and_then(std::sync::Weak::upgrade) {
-                assert!(cache.entries.try_lock().is_ok());
+                assert!(cache.entries.try_lock().is_some());
             }
             crate::tuning::monotonic_now()
         }
@@ -126,7 +127,7 @@ fn script_cache_distinguishes_sources_and_bounds_entries() {
                 if matches!(*cause, Cause::Fetch(Fetch::Location))
         ));
     }
-    assert_eq!(cache.entries.lock().unwrap().len(), limits::CACHED_SCRIPTS);
+    assert_eq!(cache.entries.lock().len(), limits::CACHED_SCRIPTS);
     let text = Source::Text(format!("invalid URL {}", 2 * limits::CACHED_SCRIPTS - 1));
     assert!(matches!(
         ask(&text),
@@ -761,7 +762,7 @@ fn a_failure_in_a_hurry_is_not_kept() {
         assert!(time.is_whole());
         let ask = cache.evaluate(&source, &target, &Runner::Caller, &mut time);
         assert_eq!(block_on(ask).is_err(), kept);
-        cache.entries.lock().unwrap().clear();
+        cache.entries.lock().clear();
     }
     use crate::{SettingsProgramFailure as Program, WpadFailure};
     use std::io::{Error as Io, ErrorKind as Kind};
@@ -847,13 +848,7 @@ fn a_shared_load_is_judged_by_the_time_of_who_began_it() {
         };
         let first = ask(first_whole);
         asked.recv().unwrap();
-        let entry = cache
-            .entries
-            .lock()
-            .unwrap()
-            .values()
-            .next()
-            .map(Arc::clone);
+        let entry = cache.entries.lock().values().next().map(Arc::clone);
         let entry = entry.unwrap();
         let before = Arc::strong_count(&entry);
         let second = ask(!first_whole);

@@ -64,8 +64,8 @@ pub use crate::route::{ConnectError, FailedRoute, RouteTaken};
 pub use crate::system::{Origin, PacSource, SystemSettings};
 pub use crate::target::{Target, TargetScheme};
 pub use crate::tls::{TlsPeer, TlsPolicy, TlsStream};
+pub use straumr_base::WithCauses;
 pub use straumr_crypto;
-pub use straumr_diagnostics::WithCauses;
 /// Which sockets a [`Dial`] is for.
 pub use straumr_http::Driver;
 /// Whose failure an [`Error::Dial`] is.

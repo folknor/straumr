@@ -29,6 +29,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::time::Duration;
+use straumr_base::Shown;
 use straumr_crypto::rng::EntropySource;
 
 use super::SigningKey;
@@ -165,19 +166,9 @@ impl Eq for SignerFailure {}
 
 impl core::fmt::Debug for SignerFailure {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let mut out = f.debug_struct("SignerFailure");
-        if let Some(cause) = self.0.downcast_ref::<Error>() {
-            out.field("cause", cause);
-        } else if let Some(cause) = self.0.downcast_ref::<std::io::Error>() {
-            // The system's own text, or the kind of somebody else's error.
-            match cause.get_ref() {
-                None => out.field("cause", cause),
-                Some(_) => out.field("kind", &cause.kind()),
-            };
-        } else {
-            return out.finish_non_exhaustive();
-        }
-        out.finish()
+        f.debug_struct("SignerFailure")
+            .field("cause", &Shown::new(&*self.0, crate::known))
+            .finish()
     }
 }
 

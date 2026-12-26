@@ -2,39 +2,40 @@
 use crate::{Proxy, Route, proxy::ProxyAddress};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
+use straumr_base::Lock;
 use straumr_http::Clock;
 
 /// Proxies that could not be reached, and when, on the list's own clock: the
 /// attempts that report and ask need not be on the same one.
 pub(crate) struct DownList {
     clock: Arc<dyn Clock>,
-    since: Mutex<HashMap<ProxyAddress, Instant>>,
+    since: Lock<HashMap<ProxyAddress, Instant>>,
 }
 
 impl DownList {
     pub fn new(clock: Arc<dyn Clock>) -> Self {
         Self {
             clock,
-            since: Mutex::default(),
+            since: Lock::default(),
         }
     }
 
     pub fn recovered(&self, proxy: &Proxy) {
-        crate::util::lock(&self.since).remove(&proxy.address());
+        self.since.lock().remove(&proxy.address());
     }
 
     #[cfg(test)]
     pub fn holds(&self, proxy: &Proxy) -> bool {
-        crate::util::lock(&self.since).contains_key(&proxy.address())
+        self.since.lock().contains_key(&proxy.address())
     }
 
     pub fn mark(&self, proxy: &Proxy) {
         let key = proxy.address();
         let now = self.clock.now();
-        let mut down = crate::util::lock(&self.since);
+        let mut down = self.since.lock();
         if down.len() >= crate::tuning::DOWN_CAPACITY
             && !down.contains_key(&key)
             && let Some(oldest) = down
@@ -54,7 +55,7 @@ impl DownList {
         let now = self.clock.now();
         // Clones share observations but can have different lifetimes. Expiry
         // only affects this ordering. The capacity bound evicts old entries.
-        let down = crate::util::lock(&self.since);
+        let down = self.since.lock();
         if down.is_empty() || ttl.is_zero() {
             return;
         }

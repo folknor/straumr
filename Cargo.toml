@@ -43,6 +43,7 @@ serde = "1.0.230"
 serde_json = "1.0.157"
 serde_urlencoded = "0.7.1"
 socket2 = "0.6.7"
+straumr-base = { version = "0.0.1", path = "crates/straumr-base" }
 straumr-crypto = { version = "0.0.1", path = "crates/straumr-crypto" }
 straumr-diagnostics = { version = "0.0.1", path = "crates/straumr-diagnostics" }
 straumr-fuzz-engine = { path = "devtools/fuzz/engine" }

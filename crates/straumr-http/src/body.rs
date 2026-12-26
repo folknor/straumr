@@ -6,6 +6,7 @@ use std::{
     sync::Arc,
     task::{Context, Poll},
 };
+use straumr_base::panics::Contained;
 use straumr_crypto::rng::{EntropySource, OsRng};
 
 pub(crate) type Reader = Box<dyn AsyncRead + Unpin + Send>;
@@ -38,13 +39,16 @@ impl Body {
     /// `Self::reader` for one that blocks as it reads.
     pub fn stream(reader: impl AsyncRead + Unpin + Send + 'static, length: Option<u64>) -> Self {
         Self {
-            source: Source::Stream(Box::new(Guarded(Some(reader)))),
+            source: Source::Stream(Box::new(Guarded(Contained::new(reader)))),
             length,
         }
     }
     #[cfg(feature = "blocking")]
     /// Isolate potentially blocking reads from every socket pump.
     pub fn reader(reader: impl io::Read + Send + 'static, length: Option<u64>) -> Self {
+        // A read that is under way has the reader itself, and drops it where it ends if nobody
+        // waits for it any more. A panic there would end the process.
+        let reader = Guarded(Contained::new(reader));
         Self::stream(
             blocking::Unblock::with_capacity(crate::limits::BLOCKING_READER_BUFFER, reader),
             length,
@@ -84,13 +88,11 @@ impl Body {
 /// The caller's reader. It goes wherever its request is dropped: with an answer
 /// under way, beside other readers, in a task that is being taken down. A panic
 /// there would cost other requests their answers, and a second one the process.
-/// The panic hook has told of it by the time it is stopped here.
-struct Guarded<R>(Option<R>);
-impl<R> Drop for Guarded<R> {
-    fn drop(&mut self) {
-        let reader = self.0.take();
-        let go = std::panic::AssertUnwindSafe(|| drop(reader));
-        drop(std::panic::catch_unwind(go));
+struct Guarded<R>(Contained<R>);
+#[cfg(feature = "blocking")]
+impl<R: io::Read> io::Read for Guarded<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
     }
 }
 impl<R: AsyncRead + Unpin> AsyncRead for Guarded<R> {
@@ -99,10 +101,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for Guarded<R> {
         cx: &mut Context<'_>,
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>> {
-        match &mut self.0 {
-            Some(reader) => Pin::new(reader).poll_read(cx, buf),
-            None => Poll::Ready(Ok(0)),
-        }
+        Pin::new(&mut *self.0).poll_read(cx, buf)
     }
 }
 
@@ -301,5 +300,58 @@ impl Body {
     {
         use futures_util::TryStreamExt;
         Self::stream(Box::pin(stream).into_async_read(), length)
+    }
+}
+
+#[cfg(all(test, feature = "blocking"))]
+mod tests {
+    use super::*;
+    use futures_lite::future::{block_on, poll_once};
+    use std::{sync::mpsc, time::Duration};
+
+    /// The request is given up while a thread reads for it, and that drops the reader.
+    #[test]
+    fn a_blocking_reader_that_panics_when_a_read_drops_it_stays_there() {
+        /// What the reader panics with. It is only dropped where the panic is stopped.
+        struct Stopped(mpsc::Sender<()>);
+        impl Drop for Stopped {
+            fn drop(&mut self) {
+                self.0.send(()).unwrap();
+                panic!("a payload that panics when it is dropped");
+            }
+        }
+        struct Bomb {
+            reads: mpsc::Sender<()>,
+            go_on: mpsc::Receiver<()>,
+            stopped: mpsc::Sender<()>,
+        }
+        impl io::Read for Bomb {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                let _told = self.reads.send(());
+                let _released = self.go_on.recv();
+                Ok(0)
+            }
+        }
+        impl Drop for Bomb {
+            fn drop(&mut self) {
+                std::panic::panic_any(Stopped(self.stopped.clone()));
+            }
+        }
+        const PATIENCE: Duration = Duration::from_secs(20);
+        let (reads, reading) = mpsc::channel();
+        let (release, go_on) = mpsc::channel();
+        let (stopped, stops) = mpsc::channel();
+        let bomb = Bomb {
+            reads,
+            go_on,
+            stopped,
+        };
+        let mut reader = Body::reader(bomb, None).open();
+        let first = block_on(poll_once(reader.read(&mut [0])));
+        assert!(first.is_none());
+        reading.recv_timeout(PATIENCE).unwrap();
+        drop(reader);
+        release.send(()).unwrap();
+        stops.recv_timeout(PATIENCE).unwrap();
     }
 }

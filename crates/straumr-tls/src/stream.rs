@@ -9,6 +9,7 @@ use std::{
 use straumr_time::without_waiting;
 
 mod failure;
+pub(crate) use failure::known;
 pub use failure::transport_error;
 use failure::{Failure, Latch, unmistaken};
 mod signing;

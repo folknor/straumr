@@ -11,19 +11,16 @@ use crate::{
     web::{Trailers, body::Feed},
 };
 use std::{
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, MutexGuard},
     task::{Context, Poll, Wake, Waker},
     time::{Duration, Instant},
 };
+use straumr_base::{Lock, panics::wake_all};
 use straumr_http_core::h2::conn::ResponseHead;
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 /// Rung by the mail of each stream that has something for the connection.
 #[derive(Default)]
-pub(super) struct Bell(Mutex<Rung>);
+pub(super) struct Bell(Lock<Rung>);
 #[derive(Default)]
 struct Rung {
     /// Each at most once, which its mail sees to.
@@ -32,19 +29,17 @@ struct Rung {
 }
 impl Bell {
     fn ring(&self, stream: u32) {
-        let mut rung = lock(&self.0);
+        let mut rung = self.0.lock();
         rung.streams.push(stream);
         let owner = rung.owner.take();
         drop(rung);
-        if let Some(owner) = owner {
-            owner.wake();
-        }
+        wake_all(owner);
     }
     /// The streams that have rung since. If there are none, `cx` is woken by
     /// the next.
     pub fn answer(&self, cx: &Context<'_>) -> Vec<u32> {
         let waker = cx.waker().clone();
-        let mut rung = lock(&self.0);
+        let mut rung = self.0.lock();
         let old = if rung.streams.is_empty() {
             rung.owner.replace(waker)
         } else {
@@ -96,7 +91,7 @@ pub(super) struct Mail {
     clock: fn() -> Instant,
     /// Time for each [`crate::BLOCK`] bytes of the body.
     pace: Duration,
-    inner: Mutex<Inner>,
+    inner: Lock<Inner>,
 }
 struct Inner {
     listed: bool,
@@ -168,7 +163,7 @@ impl Mail {
             state,
             clock,
             pace,
-            inner: Mutex::new(Inner {
+            inner: Lock::new(Inner {
                 listed: false,
                 due: false,
                 done: false,
@@ -211,7 +206,7 @@ impl Mail {
     /// What there is to tell since the last look. The mark goes under the same
     /// lock, so whatever comes after this rings again.
     pub fn look(&self) -> Look {
-        let mut inner = lock(&self.inner);
+        let mut inner = self.inner.lock();
         inner.listed = false;
         inner.armed = inner.until();
         Look {
@@ -234,7 +229,7 @@ impl Mail {
             return false;
         }
         let now = (self.clock)();
-        let mut inner = lock(&self.inner);
+        let mut inner = self.inner.lock();
         // A wake at the deadline does not guarantee a poll before the
         // next delivery. Settle the wait before a block or EOF erases it.
         if let Some(since) = inner.waits.take() {
@@ -264,13 +259,13 @@ impl Mail {
         }
         let reader = inner.stop_waiting();
         drop(inner);
-        reader.into_iter().for_each(Waker::wake);
+        wake_all(reader);
         wanted
     }
     /// The body has failed, and its state knows of that, unless nobody has the
     /// body any more.
     pub fn stir(&self) {
-        let mut inner = lock(&self.inner);
+        let mut inner = self.inner.lock();
         let data = inner.discard();
         let reader = inner.stop_waiting();
         if inner.dropped > 0 {
@@ -279,11 +274,11 @@ impl Mail {
             drop(inner);
         }
         drop(data);
-        reader.into_iter().for_each(Waker::wake);
+        wake_all(reader);
     }
     /// The next part of the response. There is room for another one then.
     pub fn collect(&self) -> Option<Part> {
-        let mut inner = lock(&self.inner);
+        let mut inner = self.inner.lock();
         // Stream::refill only calls again when the engine has accepted the
         // entire block, even if that took several window updates.
         let part = inner.part.take();
@@ -293,20 +288,20 @@ impl Mail {
         inner.sending = part.as_ref().is_some_and(|part| !part.block.is_empty());
         let writer = inner.writer.take();
         drop(inner);
-        writer.into_iter().for_each(Waker::wake);
+        wake_all(writer);
         part
     }
     /// Give the buffer of a part back.
     pub fn recycle(&self, mut block: Vec<u8>) {
         block.clear();
-        let mut inner = lock(&self.inner);
+        let mut inner = self.inner.lock();
         if inner.spare.capacity() == 0 && !inner.over {
             std::mem::swap(&mut inner.spare, &mut block);
         }
     }
     /// Wake whoever has waited for long enough. When to come back.
     pub fn tick(&self, now: Instant) -> Deadline {
-        let mut inner = lock(&self.inner);
+        let mut inner = self.inner.lock();
         let reader = if inner.give_up.passed(now) {
             inner.stop_waiting()
         } else {
@@ -321,7 +316,7 @@ impl Mail {
         inner.armed = inner.until();
         let until = inner.armed;
         drop(inner);
-        reader.into_iter().chain(writer).for_each(Waker::wake);
+        wake_all(reader.into_iter().chain(writer));
         until
     }
     /// The stream has ended before its reply, and the work on the request goes on.
@@ -329,7 +324,7 @@ impl Mail {
     /// is `room` for. Then only a read of the rest finds that it is `lost`: whoever
     /// does not ask for it has no failed upload.
     pub fn leave(&self, room: Option<usize>, lost: &BodyError) {
-        let mut inner = lock(&self.inner);
+        let mut inner = self.inner.lock();
         inner.over = true;
         let at = std::mem::take(&mut inner.at);
         inner.data.drain(..at);
@@ -343,17 +338,17 @@ impl Mail {
         let buffers = (data, std::mem::take(&mut inner.spare), inner.part.take());
         drop(inner);
         drop(buffers);
-        writer.into_iter().for_each(Waker::wake);
+        wake_all(writer);
     }
     /// What the body takes up.
     pub fn held(&self) -> usize {
-        lock(&self.inner).data.capacity()
+        self.inner.lock().data.capacity()
     }
     /// The stream has ended, and so has the body. Everybody who
     /// waits for something is told. Again once the request is gone as well, whose
     /// waker is not to stay here.
     pub fn over(&self) {
-        let mut inner = lock(&self.inner);
+        let mut inner = self.inner.lock();
         inner.over = true;
         inner.unwanted = true;
         let wakers = [inner.stop_waiting(), inner.writer.take()];
@@ -368,23 +363,23 @@ impl Mail {
         drop(buffers);
         // This wakes a reader too, whose request looks here for the reason.
         self.state.close();
-        wakers.into_iter().flatten().for_each(Waker::wake);
+        wake_all(wakers.into_iter().flatten());
     }
     pub fn phase(&self) -> Phase {
-        lock(&self.inner).phase
+        self.inner.lock().phase
     }
 
     // The request's side.
 
     pub fn set_phase(&self, phase: Phase) {
-        lock(&self.inner).phase = phase;
+        self.inner.lock().phase = phase;
     }
     pub fn is_over(&self) -> bool {
-        lock(&self.inner).over
+        self.inner.lock().over
     }
     /// A buffer to fill.
     pub fn buffer(&self) -> Vec<u8> {
-        std::mem::take(&mut lock(&self.inner).spare)
+        std::mem::take(&mut self.inner.lock().spare)
     }
     /// Hand over the next part, once the connection has taken the last one. An
     /// error means that nobody will.
@@ -392,7 +387,7 @@ impl Mail {
         let mut part = Some(part);
         std::future::poll_fn(move |cx| {
             let waker = cx.waker().clone();
-            let mut inner = lock(&self.inner);
+            let mut inner = self.inner.lock();
             if inner.over {
                 return Poll::Ready(Err(Over));
             }
@@ -413,7 +408,7 @@ impl Mail {
     pub async fn flushed(&self) -> Result<(), Over> {
         std::future::poll_fn(|cx| {
             let waker = cx.waker().clone();
-            let mut inner = lock(&self.inner);
+            let mut inner = self.inner.lock();
             if inner.over {
                 return Poll::Ready(Err(Over));
             }
@@ -430,7 +425,7 @@ impl Mail {
     /// Have the task of `cx` woken at `end` at the latest.
     pub fn wake_at(&self, cx: &Context<'_>, end: Deadline) {
         let waker = cx.waker().clone();
-        let mut inner = lock(&self.inner);
+        let mut inner = self.inner.lock();
         let old = inner.writer.replace(waker);
         inner.alarm = end;
         let sooner = inner.until() < inner.armed;
@@ -443,13 +438,13 @@ impl Mail {
     }
     /// There is nothing more to come from here.
     pub fn done(&self) {
-        let mut inner = lock(&self.inner);
+        let mut inner = self.inner.lock();
         inner.done = true;
         self.ring(inner);
     }
     /// Have the connection poll the request.
     pub fn call(&self) {
-        let mut inner = lock(&self.inner);
+        let mut inner = self.inner.lock();
         inner.due = true;
         self.ring(inner);
     }
@@ -476,7 +471,7 @@ impl Mail {
     fn poll_data(&self, cx: &Context<'_>, out: &mut [u8]) -> Poll<Result<usize, BodyError>> {
         let waker = cx.waker().clone();
         let now = (self.clock)();
-        let mut inner = lock(&self.inner);
+        let mut inner = self.inner.lock();
         if inner.unwanted {
             return Poll::Ready(Err(BodyError::Unavailable));
         }
@@ -529,13 +524,13 @@ impl Mail {
         Poll::Pending
     }
     fn park(&self, on: bool) {
-        let mut inner = lock(&self.inner);
+        let mut inner = self.inner.lock();
         inner.parks = Some(on);
         self.ring(inner);
     }
     /// Nobody reads the body, now or later.
     pub fn let_go(&self) {
-        let mut inner = lock(&self.inner);
+        let mut inner = self.inner.lock();
         inner.unwanted = true;
         let data = (inner.discard(), inner.lost.take());
         let reader = inner.stop_waiting();

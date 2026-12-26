@@ -45,8 +45,23 @@ breaking: raise the requirements on all straumr crates together.
 
 - **All crates**: `WithCauses` prints an error with every cause behind it, as
   `eprintln!("{}", WithCauses(&error))`. It takes any error. All crates with errors have it at
-  their root, except straumr-http-core, for which it is `straumr_diagnostics::WithCauses`. An
-  error of somebody else in the chain prints whatever its author wrote.
+  their root. An error of somebody else in the chain prints whatever its author wrote.
+- **All crates**: `Debug` follows one rule for what an error passes on from others, at any depth. New: that
+  of `RootsError` and `SkipReason` of straumr-tls, and of `IdentityError` of straumr-server, no longer
+  shows the payload of an I/O error that is not known to quote nobody. In return the errors of the
+  crates below are shown where only their kind was before, such as a TLS error in the `Debug` of a
+  WebSocket's.
+- **straumr-base** is a new crate with what the others share. An application needs it by itself only
+  for `SaidByPeer`, which the errors of a TLS of its own can have.
+- **straumr-http**, **straumr-server**, **straumr-ws** and **straumr-tls**: A panic of your code that they stop, as in
+  the destructor of a body's reader or in a waker, no longer ends the process or a connection of
+  others if what it was thrown with panics as well when it is dropped.
+- **straumr-http**: After a panic with the pool of a client locked, later requests of that client no
+  longer all fail. The connection whose own task has panicked is over, as before.
+- **straumr-ws**: **Breaking change**: `InvalidLimit::budget`, a `Budget`, replaces `name`. It is
+  written as the name was.
+- **straumr-server**: **Breaking change**: `PathError::Route` has a `TypeName` in place of a
+  `&'static str`. `as_str` gives the text.
 
 - **straumr-sftp** now resolves the SSH program and snapshots the environment
   when preparing a command. Missing programs give `InvalidConfig` even on a
@@ -385,7 +400,7 @@ breaking: raise the requirements on all straumr crates together.
   the icu crates either. **Breaking change**: to pass a blocking `straumr_tls::TlsStream` to
   `blocking::accept`, `accept_with`, `accept_until`, `connect_until` or `WebSocket::shutdown` turn
   on the new feature `tls`, which `dial` includes. Everything else takes such a stream without it.
-- **straumr-diagnostics** and **straumr-tls**: Added `SaidByPeer`, by which an error says that the
+- **straumr-base** and **straumr-tls**: Added `SaidByPeer`, by which an error says that the
   peer gave its reason to code that does not know its type. It is the `source()` of the
   `tls::Error`s that have a `peer_alert()`, so a printed chain has one more line. If the request
   of a WebSocket cannot be written, straumr-ws reports what an error with it says, also from a TLS

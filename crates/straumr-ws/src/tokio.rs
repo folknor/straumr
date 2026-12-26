@@ -111,9 +111,13 @@ use std::{
     ops::DerefMut,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     pin::{Pin, pin},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, MutexGuard},
     task::{Context, Poll, Wake, Waker, ready},
     time::{Duration, Instant},
+};
+use straumr_base::{
+    Lock,
+    panics::{contain, discard, run_both},
 };
 
 use ::tokio::{
@@ -176,7 +180,7 @@ impl Side {
 /// caller's code, and it may come straight back.
 #[derive(Default)]
 struct Wakers {
-    slots: Mutex<Slots>,
+    slots: Lock<Slots>,
 }
 
 #[derive(Default)]
@@ -199,7 +203,7 @@ impl Slots {
 
 impl Wakers {
     fn lock(&self) -> MutexGuard<'_, Slots> {
-        self.slots.lock().unwrap_or_else(PoisonError::into_inner)
+        self.slots.lock()
     }
 
     /// The other half's next poll then lets this one's timer go. The
@@ -218,6 +222,8 @@ impl Wakers {
         }
         let (recv, send) = (slots.recv.take(), slots.send.take());
         drop(slots);
+        // The second is the other half's only wake, while the first can be that of a task that
+        // is long gone.
         run_both(|| wake(recv), || wake(send));
     }
 }
@@ -235,27 +241,6 @@ impl Wake for Wakers {
 fn wake(waker: Option<Waker>) {
     if let Some(waker) = waker {
         waker.wake();
-    }
-}
-
-/// Runs both, whatever the first does: the second is the other half's only wake,
-/// while the first can be that of a task that is long gone. The first panic goes on.
-fn run_both(first: impl FnOnce(), second: impl FnOnce()) {
-    match catch_unwind(AssertUnwindSafe(first)) {
-        Ok(()) => second(),
-        Err(panic) => {
-            contain(second);
-            resume_unwind(panic);
-        }
-    }
-}
-
-/// Runs what may panic where another panic is already on its way.
-fn contain(work: impl FnOnce()) {
-    if let Err(panic) = catch_unwind(AssertUnwindSafe(work))
-        && let Err(again) = catch_unwind(AssertUnwindSafe(|| drop(panic)))
-    {
-        std::mem::forget(again);
     }
 }
 
@@ -370,6 +355,7 @@ where
     let state = core.driver.conn.state();
     // Out here, so that a panic after it does not drop it under the lock.
     let mut result = Poll::Pending;
+    // panic: goes on, once both halves can go on without it.
     let caught = catch_unwind(AssertUnwindSafe(|| {
         result = run(&mut core, &mut turn);
         if core.wanted == [None, None] {
@@ -391,10 +377,11 @@ where
         // Whatever else goes wrong, this panic is the one to tell.
         contain(|| reports.finish());
         contain(|| wake(other));
-        contain(|| drop(own));
-        contain(|| drop(replaced));
-        contain(|| drop(timer));
-        contain(|| drop(result));
+        discard(own);
+        discard(replaced);
+        discard(timer);
+        discard(result);
+        // panic: goes on.
         resume_unwind(panic);
     }
     turn.tell_other |= state != core.driver.conn.state();
@@ -1145,7 +1132,7 @@ pub struct RecvHalf<S>(Arc<Shared<S>>);
 pub struct SendHalf<S>(Arc<Shared<S>>);
 
 struct Shared<S> {
-    core: Mutex<Core<S>>,
+    core: Lock<Core<S>>,
     wakers: Arc<Wakers>,
     /// Those of the connection, to read the time without the lock.
     clock: Arc<dyn Clock>,
@@ -1155,7 +1142,7 @@ struct Shared<S> {
 impl<S> Shared<S> {
     fn lock(&self) -> MutexGuard<'_, Core<S>> {
         // `drive` lets no panic pass while it holds this.
-        self.core.lock().unwrap_or_else(PoisonError::into_inner)
+        self.core.lock()
     }
 
     fn set_keepalive(&self, keepalive: Keepalive) {
@@ -1294,7 +1281,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
         let shared = Arc::new(Shared {
             clock: Arc::clone(&self.core.clock),
             start: self.core.start,
-            core: Mutex::new(*self.core),
+            core: Lock::new(*self.core),
             wakers: self.wakers,
         });
         (RecvHalf(Arc::clone(&shared)), SendHalf(shared))
@@ -1709,7 +1696,7 @@ fn observer_can_access_the_other_half_after_a_turn() {
         if event == Diagnostic::WsPongSuppressed {
             OTHER.with(|slot| {
                 if let Some(half) = slot.borrow_mut().take() {
-                    assert!(half.0.core.try_lock().is_ok());
+                    assert!(half.0.core.try_lock().is_some());
                 }
             });
         }

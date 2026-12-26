@@ -155,13 +155,13 @@ pub use error::{
 pub use head::{HeadReader, Refusal};
 pub use keepalive::{Keepalive, Millis, Tick};
 pub use keys::{AcceptKey, accept_key};
-pub use limits::{InvalidLimit, Limits};
+pub use limits::{Budget, InvalidLimit, Limits};
 pub use message::{Message, MessageKind, Received, Stats};
 pub use opening::OPENING_TIMEOUT;
 pub use prepared::PreparedMessage;
+pub use straumr_base::WithCauses;
 /// For `rng::EntropySource`, which the functions that take a source of randomness take.
 pub use straumr_crypto;
-pub use straumr_diagnostics::WithCauses;
 pub use straumr_time::NonZeroDuration;
 pub use straumr_time::{Clock, Cutoff, Sleep};
 

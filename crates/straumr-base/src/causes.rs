@@ -7,8 +7,7 @@ use std::{error::Error, fmt};
 /// It takes any [`Error`], and writes into the formatter without a string of its own.
 /// `to_string()` gives the text as a `String`.
 ///
-/// Every straumr crate with errors has this type at its root, except `straumr-http-core`, which
-/// does not depend on this crate.
+/// Every straumr crate with errors has this type at its root.
 ///
 /// Hand it a reference, since it takes what it gets by value. Neither a `Box<dyn Error>` nor a
 /// reference to one is an `Error`: give it what is in the box, as `WithCauses(&*boxed)`.
@@ -34,7 +33,7 @@ use std::{error::Error, fmt};
 ///
 /// ```
 /// use std::{error::Error, fmt, io};
-/// use straumr_diagnostics::WithCauses;
+/// use straumr_base::WithCauses;
 ///
 /// #[derive(Debug)]
 /// struct Upload(io::Error);

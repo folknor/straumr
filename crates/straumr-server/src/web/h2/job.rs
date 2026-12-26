@@ -23,6 +23,7 @@ use std::{
     sync::Arc,
     task::{Context, Poll},
 };
+use straumr_base::panics::discard;
 use straumr_http_core::{UsageError, h2::conn::ResponseHead};
 
 /// `A` is however the app is held where this runs.
@@ -37,13 +38,14 @@ impl<A: Deref<Target = App>> Job<A> {
     /// A panic belongs to the one request. The others on the connection go on.
     pub async fn run(self) {
         let (mail, whose) = (Arc::clone(&self.mail), self.whose.clone());
+        // panic: reported, and dropped here.
         let done = AssertUnwindSafe(self.work()).catch_unwind().await;
         let failed = match done {
             Ok(done) => done,
             Err(payload) => {
                 whose.upload_over();
                 whose.panicked(mail.phase());
-                sync::contained(|| drop(payload));
+                discard(payload);
                 Err(None)
             }
         };

@@ -60,7 +60,26 @@ pub enum PathError {
     /// The route does not have the captures that the type with this name asks for, or no
     /// capture can be one of its parts. That is a fault of the application, so it is a 500, with
     /// this error in [`Reply::error`].
-    Route(&'static str),
+    Route(TypeName),
+}
+/// The name of a type that [`Path`] was asked for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct TypeName(&'static str);
+impl TypeName {
+    /// As [`type_name`] gives it.
+    pub fn as_str(&self) -> &'static str {
+        self.0
+    }
+}
+impl fmt::Display for TypeName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl fmt::Debug for TypeName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
 }
 impl fmt::Display for PathError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -94,7 +113,7 @@ fn read<T: DeserializeOwned>(params: &Params) -> Result<T, PathError> {
     let captures =
         captures.ok_or_else(|| PathError::Content(ContentError::malformed(Format::Path)))?;
     T::deserialize(Captures(captures)).map_err(|error| match error {
-        Error::Route => PathError::Route(type_name::<T>()),
+        Error::Route => PathError::Route(TypeName(type_name::<T>())),
         // By now it is about what was made of the captures.
         Error::Captures | Error::Content => PathError::Content(ContentError::other(Format::Path)),
     })

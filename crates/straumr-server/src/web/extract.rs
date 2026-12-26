@@ -132,7 +132,7 @@ use futures_lite::future::block_on;
 use std::{any::Any, convert::Infallible, sync::Arc};
 
 mod path;
-pub use path::{Path, PathError};
+pub use path::{Path, PathError, TypeName};
 
 /// A request without its body, from [`Request::parts`].
 ///

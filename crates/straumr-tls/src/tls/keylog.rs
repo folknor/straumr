@@ -85,7 +85,7 @@ impl dyn KeyLog {
 /// `Send + Sync`. Writes and flushes are best effort. Failures produce
 /// one `TlsKeyLogFailed` diagnostic per writer until a full line succeeds.
 pub struct WriterKeyLog<W: std::io::Write + Send> {
-    writer: std::sync::Mutex<W>,
+    writer: straumr_base::Lock<W>,
     failing: core::sync::atomic::AtomicBool,
 }
 
@@ -94,7 +94,7 @@ impl<W: std::io::Write + Send> WriterKeyLog<W> {
     /// per call.
     pub fn new(w: W) -> Self {
         Self {
-            writer: std::sync::Mutex::new(w),
+            writer: straumr_base::Lock::new(w),
             failing: core::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -103,7 +103,7 @@ impl<W: std::io::Write + Send> WriterKeyLog<W> {
     /// inspect captured key material.
     #[cfg(test)]
     pub(crate) fn writer_lock_for_test(&self) -> std::sync::MutexGuard<'_, W> {
-        self.writer.lock().expect("keylog mutex")
+        self.writer.lock()
     }
 }
 
@@ -114,10 +114,7 @@ impl<W: std::io::Write + Send> KeyLog for WriterKeyLog<W> {
         // Key logging stays best effort. Report only local I/O kinds after
         // releasing the writer lock, without the line, label or destination.
         let failure = {
-            let mut writer = self
-                .writer
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut writer = self.writer.lock();
             let write = writer.write_all(line.as_bytes());
             let result = write.and(writer.flush());
             // The mutex orders updates. Report outside it so observers can reenter.

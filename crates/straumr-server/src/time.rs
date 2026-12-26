@@ -23,7 +23,7 @@ pub(crate) const TAKEN_OVER_TIMEOUT: Duration = MAX_WAIT;
 /// The system says [`TimedOut`](io::ErrorKind::TimedOut) too, of a connection
 /// that is dead, and nobody is left there to answer.
 #[derive(Debug)]
-struct Expired;
+pub(crate) struct Expired;
 impl fmt::Display for Expired {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("the time for it is up")

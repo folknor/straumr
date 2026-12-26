@@ -48,7 +48,7 @@ use crate::{
         endpoint::{Endpoint, SAMPLE},
     },
     exchange::BLOCK,
-    failure::Shown,
+    failure::shown,
     time::{Deadline, cancelled, expired},
 };
 use std::{
@@ -57,10 +57,11 @@ use std::{
     fmt,
     io::{self, ErrorKind},
     net::Shutdown,
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak},
+    sync::{Arc, MutexGuard, Weak},
     thread::{self, ThreadId},
     time::{Duration, Instant},
 };
+use straumr_base::{Lock, Signal};
 
 pub(crate) struct Outbox {
     socket: Endpoint,
@@ -72,9 +73,9 @@ pub(crate) struct Outbox {
     total: Deadline,
     clock: fn() -> Instant,
     limit: usize,
-    state: Mutex<State>,
+    state: Lock<State>,
     /// The queue is empty, or never will be.
-    settled: Condvar,
+    settled: Signal,
 }
 
 struct State {
@@ -146,7 +147,7 @@ impl Outbox {
             total,
             clock,
             limit: Self::capacity(limit),
-            state: Mutex::new(State {
+            state: Lock::new(State {
                 queue: VecDeque::new(),
                 pumping: false,
                 caller: None,
@@ -163,12 +164,12 @@ impl Outbox {
                 failed: None,
                 after: None,
             }),
-            settled: Condvar::new(),
+            settled: Signal::new(),
         })
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        self.state.lock()
     }
 
     /// For what is queued once the queue has been empty.
@@ -384,11 +385,7 @@ impl Outbox {
             if !state.pumping {
                 return Ok(None);
             }
-            drop(
-                self.settled
-                    .wait_timeout(state, left.min(SAMPLE))
-                    .unwrap_or_else(PoisonError::into_inner),
-            );
+            drop(self.settled.wait_timeout(state, left.min(SAMPLE)));
             now = self.now();
         };
         let mut sent = 0;
@@ -538,11 +535,11 @@ impl State {
 /// Why the output of a session was not sent. It is the payload of the error
 /// that everybody gets, and is known again behind whatever wraps that.
 #[derive(Clone)]
-struct Failure(Arc<io::Error>);
+pub(crate) struct Failure(pub(crate) Arc<io::Error>);
 
 impl fmt::Debug for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("Failure").field(&Shown(&self.0)).finish()
+        shown(self).fmt(f)
     }
 }
 impl fmt::Display for Failure {
@@ -1398,9 +1395,9 @@ mod tests {
     /// with the session.
     #[test]
     fn the_outbox_never_calls_the_clock_under_its_lock() {
-        static OUTBOX: Mutex<Option<Weak<Outbox>>> = Mutex::new(None);
+        static OUTBOX: Lock<Option<Weak<Outbox>>> = Lock::new(None);
         fn clock() -> Instant {
-            let outbox = OUTBOX.lock().unwrap().clone();
+            let outbox = OUTBOX.lock().clone();
             if let Some(outbox) = outbox.and_then(|outbox| outbox.upgrade()) {
                 outbox.set_timeout(SHORT * 2);
             }
@@ -1417,7 +1414,7 @@ mod tests {
                 clock,
                 (BLOCK, SHORT * 2),
             );
-            *OUTBOX.lock().unwrap() = Some(Arc::downgrade(&outbox));
+            *OUTBOX.lock() = Some(Arc::downgrade(&outbox));
             let rig = Rig { outbox, ..rig };
             rig.outbox.begin().unwrap();
             rig.push(LOTS);

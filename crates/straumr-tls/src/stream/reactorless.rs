@@ -6,26 +6,23 @@
 //! code and what a job leaves behind is the caller's, so neither is touched with
 //! a lock held, nor where its panic would take one of the threads along.
 use super::crew::Place;
-use super::failure::contain;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::poll_fn;
 use core::task::{Poll, Waker};
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::MutexGuard;
 use std::time::Instant;
-
-/// Drop something of somebody else's, perhaps in the middle of a panic, where a
-/// second one would end the process.
-fn discard<T>(spent: T) {
-    contain(|| drop(spent));
-}
+use straumr_base::{
+    Lock, Signal,
+    panics::{contain, discard},
+};
 
 /// What a thread has for a task, or a panic on its way there.
 type Outcome<T> = std::thread::Result<T>;
 
-struct Slot<T>(Mutex<Held<T>>);
+struct Slot<T>(Lock<Held<T>>);
 struct Held<T> {
     outcome: Option<Outcome<T>>,
     /// Of the last poll.
@@ -38,7 +35,7 @@ struct Held<T> {
 
 impl<T> Slot<T> {
     fn lock(&self) -> MutexGuard<'_, Held<T>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.0.lock()
     }
 }
 
@@ -51,7 +48,7 @@ pub(super) struct Promise<T>(Arc<Slot<T>>);
 pub(super) struct Awaited<T>(Arc<Slot<T>>);
 
 pub(super) fn promise<T>(place: Option<Place>) -> (Promise<T>, Awaited<T>) {
-    let slot = Arc::new(Slot(Mutex::new(Held {
+    let slot = Arc::new(Slot(Lock::new(Held {
         outcome: None,
         waker: None,
         gone: false,
@@ -66,6 +63,7 @@ impl<T> Promise<T> {
         if self.0.lock().gone {
             return self.let_go(work);
         }
+        // panic: is the outcome.
         self.keep(catch_unwind(AssertUnwindSafe(work)));
     }
 
@@ -113,6 +111,7 @@ impl<T> Awaited<T> {
             outcome.map_or(Poll::Pending, Poll::Ready)
         })
         .await;
+        // panic: goes on in the task.
         outcome.unwrap_or_else(|panic| resume_unwind(panic))
     }
 }
@@ -135,19 +134,19 @@ impl<T> Drop for Awaited<T> {
 /// Deadlines of tasks waiting out a signer pause, served by one thread for
 /// the whole process: a pause costs an entry here, not a thread of its own.
 struct Timers {
-    due: Mutex<Vec<(Instant, Promise<()>)>>,
-    changed: std::sync::Condvar,
+    due: Lock<Vec<(Instant, Promise<()>)>>,
+    changed: Signal,
 }
 
 static TIMERS: Timers = Timers {
-    due: Mutex::new(Vec::new()),
-    changed: std::sync::Condvar::new(),
+    due: Lock::new(Vec::new()),
+    changed: Signal::new(),
 };
 
 /// The timer thread: wakes every task whose deadline has passed, then sleeps
 /// until the next deadline or a new entry.
 fn run_timers() {
-    let mut due = TIMERS.due.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut due = TIMERS.due.lock();
     loop {
         let now = Instant::now();
         let (expired, waiting): (Vec<_>, Vec<_>) = due.drain(..).partition(|(at, _)| *at <= now);
@@ -159,41 +158,28 @@ fn run_timers() {
             for (_, pause) in expired {
                 contain(|| pause.keep(Ok(())));
             }
-            due = TIMERS.due.lock().unwrap_or_else(PoisonError::into_inner);
+            due = TIMERS.due.lock();
             continue;
         }
         due = match due.iter().map(|(at, _)| *at).min() {
-            Some(next) => {
-                TIMERS
-                    .changed
-                    .wait_timeout(due, next - now)
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .0
-            }
-            None => TIMERS
-                .changed
-                .wait(due)
-                .unwrap_or_else(PoisonError::into_inner),
+            Some(next) => TIMERS.changed.wait_timeout(due, next - now).0,
+            None => TIMERS.changed.wait(due),
         };
     }
 }
 
 /// Have the timer thread keep `pause` at `at`, or soon if that has passed.
 fn schedule(at: Instant, pause: Promise<()>) -> io::Result<()> {
-    static STARTED: Mutex<bool> = Mutex::new(false);
+    static STARTED: Lock<bool> = Lock::new(false);
     {
         // A thread that could not be started now may start for the next pause.
-        let mut started = STARTED.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut started = STARTED.lock();
         if !*started {
             drop(straumr_diagnostics::NamedThread::new("timer").spawn(run_timers)?);
             *started = true;
         }
     }
-    TIMERS
-        .due
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .push((at, pause));
+    TIMERS.due.lock().push((at, pause));
     TIMERS.changed.notify_one();
     Ok(())
 }

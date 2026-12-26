@@ -29,6 +29,7 @@ native-roots = ["straumr-tls/native-roots"]
 system-trust = ["straumr-http/system-trust"]
 
 [dependencies]
+straumr-base.workspace = true
 straumr-crypto = { workspace = true, features = ["legacy-digests"] }
 straumr-diagnostics.workspace = true
 straumr-time = { workspace = true, features = ["socket"] }

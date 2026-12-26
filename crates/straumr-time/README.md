@@ -61,7 +61,8 @@ kept for the next call. A transport takes part by asking `Waits::until` before i
 
 ## Features
 
-With no features enabled, `straumr-time` has no dependencies.
+With no features enabled, `straumr-time` depends on `straumr-base` alone, which has no
+dependencies.
 
 - `tokio` -- adds `TokioClock`, a `Clock` backed by a Tokio runtime.
 - `socket` -- adds `TimedSocket`, a `TcpStream` (or `UnixStream` on Unix) for

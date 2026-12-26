@@ -9,8 +9,8 @@ use alloc::{boxed::Box, sync::Arc, vec};
 use std::{
     fmt,
     io::{self, Read, Write},
-    sync::Mutex,
 };
+use straumr_base::Lock;
 use ureq::{
     Agent, Error, Timeout,
     unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver},
@@ -266,7 +266,7 @@ impl<T: Transport> Connector<T> for TlsConnector {
             });
         }
         Ok(Some(Box::new(Secure {
-            stream: Mutex::new(stream),
+            stream: Lock::new(stream),
             buffers: LazyBuffers::new(d.config.input_buffer_size(), d.config.output_buffer_size()),
         })))
     }
@@ -329,7 +329,7 @@ fn reported(error: io::Error) -> Error {
 // An outstanding external signing operation is Send but need not be Sync.
 // Transport requires Sync, and all access here is exclusive.
 struct Secure {
-    stream: Mutex<TlsStream<Wire>>,
+    stream: Lock<TlsStream<Wire>>,
     buffers: LazyBuffers,
 }
 impl fmt::Debug for Secure {
@@ -342,10 +342,7 @@ impl Transport for Secure {
         &mut self.buffers
     }
     fn transmit_output(&mut self, n: usize, timeout: NextTimeout) -> Result<(), Error> {
-        let s = self
-            .stream
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let s = self.stream.get_mut();
         s.get_mut().0.set_timeout(timeout);
         s.write_all(
             self.buffers
@@ -359,20 +356,14 @@ impl Transport for Secure {
         s.flush().map_err(reported)
     }
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, Error> {
-        let s = self
-            .stream
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let s = self.stream.get_mut();
         s.get_mut().0.set_timeout(timeout);
         let n = s.read(self.buffers.input_append_buf()).map_err(reported)?;
         self.buffers.input_appended(n);
         Ok(n > 0)
     }
     fn is_open(&mut self) -> bool {
-        let s = self
-            .stream
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let s = self.stream.get_mut();
         // ureq probes the socket and checks its HTTP buffer. Account for
         // read-ahead between those two, including the transport under TLS.
         if !self.buffers.input().is_empty() || !s.reusable_client() {

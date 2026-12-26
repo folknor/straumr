@@ -7,16 +7,9 @@
 //! text, credentials, URLs, paths, message bodies, or raw errors. The one file
 //! they name is a source file of straumr's own, in [`Event::HttpInvariant`].
 //!
-//! Beside the events there is what every crate here shares about errors: [`WithCauses`]
-//! prints one with everything behind it, and by [`SaidByPeer`] an error says that the peer
-//! gave its reason to a crate that does not know its type. Neither has to do with events or
-//! needs a feature.
+//! What the crates here share about errors is in `straumr-base`.
 #![forbid(unsafe_code)]
 
-mod causes;
-pub use causes::WithCauses;
-mod peer;
-pub use peer::SaidByPeer;
 mod thread;
 #[doc(hidden)]
 pub use thread::NamedThread;

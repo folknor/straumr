@@ -28,9 +28,8 @@ knows both. Most faults this model was made for were in such conversions.
    else.** Whoever prints a chain of our errors reads no sentence twice. A number that is
    part of a kind, such as the proxy's status or the code of a reset, is in the sentence of
    that kind, and can be in the one of its cause as well. The one printer of a chain is
-   `straumr_diagnostics::WithCauses`, which the crates with errors export at their root. It adds
-   nothing and leaves nothing out. straumr-http-core does not, since it does not depend on
-   straumr-diagnostics. An outer type that only passes an inner one on, as
+   `straumr_base::WithCauses`, which the crates with errors export at their root. It adds
+   nothing and leaves nothing out. An outer type that only passes an inner one on, as
    `tls::Error::Certificate` does, takes its sentence and its source, and is no link of
    its own.
 6. **Our errors neither print nor hold a rejected text, URL, credential or parser's
@@ -190,7 +189,7 @@ authenticated.
 A driver over a stream of the caller's may have to ask that too without knowing whose TLS it is.
 If the request of a WebSocket cannot be written, an alert that can still be read counts and not the
 broken pipe, and straumr-ws does not depend on straumr-tls for that. So these two errors have a
-`straumr_diagnostics::SaidByPeer` as their source, which names the type that it speaks for. It
+`straumr_base::SaidByPeer` as their source, which names the type that it speaks for. It
 counts only on an error of that very type, and only if that is the payload of the `io::Error`.
 A type names itself and no other, so whatever passes the source of such an error on, as an
 `io::Error` around one does, is of another type and does not count. An application that has a signer or a verifier fail with it can only hand in a reference.
@@ -405,9 +404,18 @@ the connection has ended, since no cause has it.
 `Debug` ends up in the panic messages of people who never saw the URL in it. It prints a
 source in full only if its type is known to follow rule 6 all the way down: our own types,
 and an `io::Error` without a payload. Of any other it shows at most the `io::ErrorKind`.
-`source()` always has the original. `straumr_http::SafeDebug` is this rule for an
-`io::Error`, and `Error::with_plain_source` vouches for a source that straumr-http cannot
-know. Requests, responses and heads show no header values, targets with their queries or
+`source()` always has the original.
+
+One type is this rule for all crates, `straumr_base::Shown`, and no `Debug` prints a source
+past it. It looks into an `io::Error` at any depth, and asks a function which other errors are
+known. Each crate has one, `known`, which lists the error types of its own that follow the rule and
+then asks those of the crates below it. So a new error type belongs in that list, and one that
+prints what somebody else wrote stays out of it, with the reason there: the errors of straumr-sftp,
+which quote paths and servers, and those that name the pattern of a route. An error that wraps an I/O error of
+anybody's is not listed but looked into, since its own `Debug` knows only what is below its
+crate. `straumr_http::SafeDebug` is `Shown` for a connector of somebody else's, and
+`Error::with_plain_source` vouches for a source that straumr-http cannot
+know, as straumr-proxy does for the errors of its routes. Requests, responses and heads show no header values, targets with their queries or
 bodies, only names or lengths of them. An authority of straumr-http-core shows no host.
 
 Certificates, requests for one, CRLs and OCSP responses of straumr-tls show the length of
@@ -437,5 +445,6 @@ The identifier of an unsupported extension is not printed either:
 connector, the proxy adapter and the WebSocket dialler, and pins kind, stage, evidence and
 cause. It reads every chain for text that is repeated or that quotes the URL, and has a TLS
 factory whose own words may be nowhere but in its error, and in a chain that is printed whole. It also lists the public error types
-of the family and requires `Send` and `Sync` of them: add new ones there. The network
-crates and straumr-sftp test that errors of others stay out of the `Debug` of theirs.
+of the family and requires `Send` and `Sync` of them: add new ones there. And it puts an error that panics
+when it is asked for its text into the errors that a caller can make around an I/O error, at several
+depths, and prints them.

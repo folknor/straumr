@@ -66,6 +66,8 @@ limits.
   and opt-in structured event reporting. Diagnostic events carry typed fields
   only (connection IDs, stages, counts, error kinds) and omit peer-provided
   text, credentials, URLs, paths, bodies, and raw errors.
+- **`straumr-base`:** the rule for what `Debug` shows of an error that somebody else
+  made, and other code that every crate shares. It depends on nothing.
 
 ## Secure defaults and policies
 
@@ -336,7 +338,7 @@ Every published crate sets either `#![forbid(unsafe_code)]` or
 `#[allow(unsafe_code)]` exceptions.
 
 - **No `unsafe` (`#![forbid(unsafe_code)]`):** `straumr-http-core`,
-  `straumr-http`, `straumr-ws`, `straumr-time`, `straumr-diagnostics`.
+  `straumr-http`, `straumr-ws`, `straumr-time`, `straumr-diagnostics`, `straumr-base`.
 - **`straumr-crypto` (`#![deny(unsafe_code)]`):** runtime CPU feature dispatch and
   wide x86 AES/GCM/GHASH vector loads/stores (`src/cpu.rs` and
   `src/cipher/`), volatile memory wiping (`src/zeroize.rs`,

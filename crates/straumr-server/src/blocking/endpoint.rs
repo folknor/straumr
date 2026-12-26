@@ -52,15 +52,12 @@ pub(crate) fn write<S: straumr_time::Socket>(
     once_ready(socket, PollFlags::OUT, limit, || socket.write(first(data)))
 }
 
-/// One that macOS refuses because the connection is over is no failure: nothing is
-/// left to wait for or to reset, and the next read says how it ended.
+/// If the connection is over nothing is left to wait for or to reset.
 #[cfg(any(feature = "stub", all(test, unix)))]
 fn linger(socket: &socket2::SockRef<'_>, time: Option<Duration>) -> io::Result<()> {
     #[expect(clippy::disallowed_methods, reason = "a refusal is dealt with here")]
-    match socket.set_linger(time) {
-        Err(error) if crate::refused_as_over(&error) => Ok(()),
-        result => result,
-    }
+    let set = socket.set_linger(time);
+    straumr_time::sockets::unless_over(set)
 }
 
 /// A connected socket for [`serve_connection`](super::serve_connection), here
@@ -434,8 +431,14 @@ fn web_driver_interrupted_wakeup_is_retried_until_sent_or_full() {
 }
 
 #[cfg(any(windows, test))]
-#[derive(Debug)]
-struct WakeError(io::Error);
+pub(crate) struct WakeError(pub(crate) io::Error);
+
+#[cfg(any(windows, test))]
+impl std::fmt::Debug for WakeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        crate::failure::shown(self).fmt(f)
+    }
+}
 
 #[cfg(any(windows, test))]
 impl WakeError {

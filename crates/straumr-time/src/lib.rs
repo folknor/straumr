@@ -17,6 +17,8 @@ mod waits;
 #[cfg(feature = "tokio")]
 pub use clock::TokioClock;
 pub use clock::{Alarm, Clock, Cutoff, Limit, Sleep};
+#[doc(hidden)]
+pub use over::known;
 pub use over::{ended_by, lasting, over, poll_stream};
 #[cfg(feature = "socket")]
 pub use socket::{Socket, TimedSocket};

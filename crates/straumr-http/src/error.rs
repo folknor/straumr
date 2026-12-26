@@ -1,5 +1,6 @@
-use crate::{SocksReply, StatusCode, shown::Known, socket::DialError, tls::TlsPeer};
+use crate::{SocksReply, StatusCode, socket::DialError, tls::TlsPeer};
 use std::{error::Error as StdError, fmt, io, sync::Arc};
+use straumr_base::{Shown, panics::Contained};
 use straumr_http_core::h2::{self, conn::PeerGoAway, frame::StreamId};
 use straumr_time::Deadline;
 use straumr_tls::tls;
@@ -294,26 +295,20 @@ enum Spent {
     Deadline(Deadline),
 }
 
+/// What an error of ours holds of somebody else's. The last copy can go in the task of a
+/// connection, because a caller gave up, for one. If it panics there, that must not cost the
+/// others on the connection their answers.
+type Held<T> = Contained<Arc<T>>;
+
 #[derive(Clone)]
 struct Cause {
-    /// Taken only by the drop.
-    error: Option<Arc<dyn StdError + Send + Sync>>,
+    error: Held<dyn StdError + Send + Sync>,
     /// Whoever attached it says that its `Debug` quotes nobody.
     plain: bool,
 }
 impl Cause {
-    fn error(&self) -> Option<&(dyn StdError + Send + Sync + 'static)> {
-        self.error.as_deref()
-    }
-}
-impl Drop for Cause {
-    /// The last copy can go in the task of a connection, because a caller gave up,
-    /// for one. If somebody else's error panics there, that must not cost the
-    /// others on the connection their answers.
-    fn drop(&mut self) {
-        let error = self.error.take();
-        let go = std::panic::AssertUnwindSafe(|| drop(error));
-        drop(std::panic::catch_unwind(go));
+    fn error(&self) -> &(dyn StdError + Send + Sync + 'static) {
+        &**self.error
     }
 }
 
@@ -328,7 +323,8 @@ impl Drop for Cause {
 pub struct Error {
     kind: ErrorKind,
     source: Option<Cause>,
-    tls: Option<Arc<(TlsPeer, tls::Error)>>,
+    /// It can have a cause that a signer or a verifier of the caller's gave.
+    tls: Option<Held<(TlsPeer, tls::Error)>>,
     origin: Option<Arc<url::Origin>>,
     stream: Option<StreamId>,
     connect_stage: Option<ConnectStage>,
@@ -378,7 +374,7 @@ impl Error {
     fn caused(kind: ErrorKind, error: Arc<dyn StdError + Send + Sync>, plain: bool) -> Self {
         Self {
             source: Some(Cause {
-                error: Some(error),
+                error: Contained::new(error),
                 plain,
             }),
             ..Self::new(kind)
@@ -413,7 +409,7 @@ impl Error {
     /// Records the TLS error behind this one, and whose TLS it is. For an error
     /// with another source than the TLS stream's own, see [`Self::from_tls`].
     pub fn with_tls(mut self, peer: TlsPeer, error: tls::Error) -> Self {
-        self.tls = Some(Arc::new((peer, error)));
+        self.tls = Some(Contained::new(Arc::new((peer, error))));
         self
     }
 
@@ -625,7 +621,7 @@ impl Error {
     /// `source()` to [`transport_error`](straumr_tls::transport_error) and what
     /// comes out to [`tls::Error::of`].
     pub fn tls(&self) -> Option<(TlsPeer, &tls::Error)> {
-        self.tls.as_deref().map(|(peer, error)| (*peer, error))
+        self.tls.as_ref().map(|tls| (tls.0, &tls.1))
     }
 
     /// The failing hop's origin, excluding credentials, path and query. `None` for
@@ -642,9 +638,9 @@ impl Error {
     pub fn without_origin(mut self) -> Self {
         self.origin = None;
         if let Some(cause) = &mut self.source
-            && let Some(inner) = cause.error().and_then(|error| error.downcast_ref::<Self>())
+            && let Some(inner) = cause.error().downcast_ref::<Self>()
         {
-            cause.error = Some(Arc::new(inner.clone().without_origin()));
+            cause.error = Contained::new(Arc::new(inner.clone().without_origin()));
         }
         if let Some(lost) = &mut self.lost {
             *lost = Arc::new(lost.iter().cloned().map(Self::without_origin).collect());
@@ -768,7 +764,7 @@ impl fmt::Debug for Error {
             out.field("connect_stage", stage);
         }
         if let Some(tls) = &self.tls {
-            out.field("tls", tls);
+            out.field("tls", &***tls);
         }
         if let Some(stream) = &self.stream {
             out.field("stream", stream);
@@ -779,15 +775,12 @@ impl fmt::Debug for Error {
         if let Some(lost) = &self.lost {
             out.field("lost_attempts", lost);
         }
-        if let Some(cause) = &self.source
-            && let Some(error) = cause.error()
-        {
+        if let Some(cause) = &self.source {
+            let error = cause.error();
             if cause.plain {
                 out.field("source", &error);
-            } else if let Some(known) = Known::find(error) {
-                out.field("source", &known);
             } else {
-                out.field("source", &format_args!("(not shown)"));
+                out.field("source", &Shown::new(error, crate::known));
             }
         }
         out.finish_non_exhaustive()
@@ -920,7 +913,7 @@ impl fmt::Display for Error {
 
 /// Where an invariant was found broken.
 #[derive(Debug)]
-struct InvariantSite(&'static std::panic::Location<'static>);
+pub(crate) struct InvariantSite(&'static std::panic::Location<'static>);
 
 impl InvariantSite {
     fn report(&self) {
@@ -941,7 +934,7 @@ impl StdError for InvariantSite {}
 
 impl StdError for Error {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
-        self.source.as_ref()?.error().map(|error| error as _)
+        Some(self.source.as_ref()?.error())
     }
 }
 
@@ -957,7 +950,7 @@ impl From<Error> for io::Error {
         use io::ErrorKind as Io;
         error.read = false;
         let below = || {
-            let source = error.source.as_ref()?.error()?;
+            let source = error.source.as_ref()?.error();
             let dial = source.downcast_ref::<DialError>().and_then(DialError::io);
             Some(dial.or_else(|| source.downcast_ref())?.kind())
         };
@@ -1051,6 +1044,36 @@ mod tests {
         AlertDescription as Alert, CertificateReason as Reason, Error as TlsError,
         VerifierUnavailable,
     };
+
+    /// The payload of its panic can do the same, and stays here too.
+    #[test]
+    fn a_cause_that_panics_when_it_is_dropped_costs_nobody_anything() {
+        #[derive(Debug)]
+        struct Bomb(usize);
+        impl fmt::Display for Bomb {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("bomb")
+            }
+        }
+        impl StdError for Bomb {}
+        impl Drop for Bomb {
+            fn drop(&mut self) {
+                if let Some(left) = self.0.checked_sub(1) {
+                    std::panic::panic_any(Self(left));
+                }
+            }
+        }
+        for panics in 0..4 {
+            drop(Error::with_source(ErrorKind::Connect, Bomb(panics)));
+            // The TLS error is there twice, or only beside the source.
+            let failed = || TlsError::from(tls::SignerFailure::new(Bomb(panics)));
+            drop(Error::from_tls(
+                crate::TlsPeer::Origin,
+                io::Error::other(failed()),
+            ));
+            drop(Error::new(ErrorKind::OriginTls).with_tls(crate::TlsPeer::Origin, failed()));
+        }
+    }
 
     #[test]
     fn a_foreign_error_says_nothing_about_a_request() {

@@ -1,12 +1,13 @@
 //! What of a cause may be printed. An error made by somebody else can quote a
 //! URL, a header or a credential, and `Debug` ends up in panic messages of
 //! people who never saw them.
-use std::{error::Error as StdError, fmt, io, sync::Arc};
-use straumr_tls::tls;
+use std::{error::Error as StdError, fmt, io};
+use straumr_base::{Known, Shown};
 
 /// An [`io::Error`] whose `Debug` quotes nobody. One without a payload is shown
 /// as it is, and so is a payload known to do the same, such as a
-/// [`tls::Error`]. Of any other only the [`io::ErrorKind`] is shown.
+/// [`tls::Error`](straumr_tls::tls::Error) or another such `io::Error`. Of any other only
+/// the [`io::ErrorKind`] is shown.
 ///
 /// For the `Debug` of an error type that keeps an `io::Error`. The error itself
 /// is not changed: `get_ref()` still has the payload.
@@ -15,91 +16,50 @@ pub struct SafeDebug<'a>(pub &'a io::Error);
 
 impl fmt::Debug for SafeDebug<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Some(payload) = self.0.get_ref() else {
-            return self.0.fmt(f);
-        };
-        let mut out = f.debug_struct("Custom");
-        out.field("kind", &self.0.kind());
-        if straumr_tls::transport_error(self.0).is_some()
-            || straumr_time::ended_by(self.0).is_some()
-        {
-            // Their own `Debug` follows this rule.
-            return out.field("error", &payload).finish();
-        }
-        match Known::find(payload) {
-            Some(known) => out.field("error", &known).finish(),
-            None => out.finish_non_exhaustive(),
-        }
+        Shown::new(self.0, known).fmt(f)
     }
 }
 
-/// An error whose `Debug` is known to quote nobody, all the way down.
-pub(crate) enum Known<'a> {
-    Plain(&'a dyn fmt::Debug),
-    Io(SafeDebug<'a>),
-}
-
-impl fmt::Debug for Known<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Plain(error) => error.fmt(f),
-            Self::Io(error) => error.fmt(f),
-        }
-    }
-}
-
-impl<'a> Known<'a> {
-    pub(crate) fn find(error: &'a (dyn StdError + 'static)) -> Option<Self> {
-        macro_rules! plain {
-            ($($name:ty),* $(,)?) => {
-                $(if let Some(known) = error.downcast_ref::<$name>() {
-                    return Some(Self::Plain(known));
-                })*
-            };
-        }
-        if let Some(io) = error.downcast_ref::<io::Error>() {
-            return Some(Self::Io(SafeDebug(io)));
-        }
-        if let Some(io) = error.downcast_ref::<Arc<io::Error>>() {
-            return Some(Self::Io(SafeDebug(io)));
-        }
-        plain!(
-            tls::Error,
-            tls::ConfigError,
-            crate::socket::DialError,
-            crate::tls::PolicyBesideFactory,
-            crate::tls::UnofferedProtocol,
-            crate::tls::WrongServerName,
-        );
-        #[cfg(any(feature = "native-roots", feature = "system-trust"))]
-        plain!(straumr_tls::RootsError);
-        #[cfg(feature = "high-level-client")]
-        plain!(
-            crate::Error,
-            crate::InvalidSetting,
-            crate::InvalidRequest,
-            crate::ReservedHeader,
-            crate::BodyMismatch,
-            crate::DecodeError,
-            crate::InvalidJson,
-            crate::ResumeError,
-            straumr_http_core::PeerError,
-            straumr_http_core::UsageError,
-            straumr_http_core::h2::conn::ConnError,
-            straumr_http_core::h2::conn::Rejection,
-            straumr_http_core::h2::conn::ResetCause,
-            straumr_http_core::h2::conn::SendError,
-            http::header::InvalidHeaderName,
-            http::header::InvalidHeaderValue,
-            straumr_crypto::rng::RngError,
-        );
-        None
-    }
+/// The errors of this crate and of those below it, for the [`Shown`] of those above it.
+///
+/// Our own error passes on what a connector has vouched for with `Error::with_plain_source`.
+/// That of straumr-proxy, for one, names the proxies that it has tried.
+#[doc(hidden)]
+pub fn known<'a>(error: &'a (dyn StdError + 'static)) -> Option<Known<'a>> {
+    let known = straumr_base::plain!(error;
+        crate::socket::DialError,
+        crate::tls::PolicyBesideFactory,
+        crate::tls::TlsDisabled,
+        crate::tls::UnofferedProtocol,
+        crate::tls::WrongServerName,
+    )
+    .or_else(|| straumr_tls::known(error));
+    #[cfg(feature = "high-level-client")]
+    let known = known
+        .or_else(|| {
+            straumr_base::plain!(error;
+                crate::Error,
+                crate::InvalidSetting,
+                crate::InvalidRequest,
+                crate::BodyMismatch,
+                crate::DecodeError,
+                crate::InvalidJson,
+                crate::ResumeError,
+                crate::body::Missed,
+                crate::error::InvariantSite,
+                http::header::InvalidHeaderName,
+                http::header::InvalidHeaderValue,
+            )
+        })
+        .or_else(|| straumr_http_core::known(error));
+    known
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use straumr_tls::tls;
 
     const MARKER: &str = "hunter2";
 

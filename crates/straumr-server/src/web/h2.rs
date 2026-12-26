@@ -10,7 +10,6 @@ mod tests;
 use super::{
     App, Body, Config, ContextInfo, OnDisconnect, Refusal, Request, Threads, Whose,
     drive::{Cut, Runs, Wire},
-    sync::contained,
 };
 use crate::{
     BodyError, BodyFraming, Cancelled, FailureCause, HeadErrors, Http2Error, Method, PeerError,
@@ -33,6 +32,7 @@ use std::{
     task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
+use straumr_base::panics::discard;
 use straumr_http_core::{
     OwnedRequestHead,
     h2::{
@@ -371,7 +371,7 @@ impl Drop for Running<'_> {
             // What it holds is the application's, and may panic.
             Self::Here(work) => {
                 let work = std::mem::replace(work, Box::pin(async {}));
-                contained(|| drop(work));
+                discard(work);
             }
             #[cfg(feature = "tokio")]
             Self::Task(task) => task.abort(),

@@ -13,9 +13,10 @@ use crate::{
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     io,
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc},
+    sync::{Arc, MutexGuard, mpsc},
     time::{Duration, Instant},
 };
+use straumr_base::{Lock, Signal, panics::contain};
 
 /// Why a parked connection runs again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,7 +167,7 @@ pub(crate) struct Poller {
     threads: Threads,
     retry: Duration,
     sys: sys::Sys,
-    table: Mutex<Table>,
+    table: Lock<Table>,
     rung: Rung,
 }
 
@@ -174,10 +175,10 @@ pub(crate) struct Poller {
 /// the bell does from the wait. It stays rung too until somebody has seen it. Its lock
 /// is the innermost, and is held for nothing else.
 #[derive(Default)]
-struct Rung(Mutex<bool>, Condvar);
+struct Rung(Lock<bool>, Signal);
 impl Rung {
     fn lock(&self) -> MutexGuard<'_, bool> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.0.lock()
     }
     fn ring(&self) {
         *self.lock() = true;
@@ -189,8 +190,7 @@ impl Rung {
     fn wait(&self, timeout: Duration) {
         let _rung = self
             .1
-            .wait_timeout_while(self.lock(), timeout, |rung| !*rung)
-            .unwrap_or_else(PoisonError::into_inner);
+            .wait_timeout_while(self.lock(), timeout, |rung| !*rung);
     }
 }
 
@@ -206,7 +206,7 @@ impl Poller {
             threads,
             retry: straumr_time::wait_step(retry),
             sys: sys::Sys::new()?,
-            table: Mutex::default(),
+            table: Lock::default(),
             rung: Rung::default(),
         });
         let watching = std::sync::Arc::<_>::clone(&poller);
@@ -222,7 +222,7 @@ impl Poller {
     /// Do not ask the clock under this: it is the application's, and may stop
     /// the server right there, which comes back here to say so.
     fn table(&self) -> MutexGuard<'_, Table> {
-        self.table.lock().unwrap_or_else(PoisonError::into_inner)
+        self.table.lock()
     }
 
     /// Have the poller look at the table again, after a change to it.
@@ -492,7 +492,7 @@ impl Poller {
     fn run(&self, closed: mpsc::Sender<()>) {
         let mut keys = Vec::new();
         while !self.table().done {
-            super::sync::contained(|| self.watch(&mut keys));
+            contain(|| self.watch(&mut keys));
             self.pause();
         }
         self.close(closed);
@@ -545,7 +545,7 @@ impl Poller {
             .collect();
         for job in left {
             // What panics takes nobody else along: its connection reports it.
-            super::sync::contained(job);
+            contain(job);
         }
     }
 
@@ -923,7 +923,7 @@ mod tests {
             threads: Threads::default(),
             retry: Duration::from_secs(60),
             sys: sys::Sys::new().unwrap(),
-            table: Mutex::default(),
+            table: Lock::default(),
             rung: Rung::default(),
         });
         let (_peer, socket) = pair();
@@ -951,7 +951,7 @@ mod tests {
             threads: Threads::default(),
             retry: Duration::from_secs(60),
             sys: sys::Sys::new().unwrap(),
-            table: Mutex::default(),
+            table: Lock::default(),
             rung: Rung::default(),
         });
         let (near, _far) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -998,7 +998,7 @@ mod tests {
             threads: Threads::default(),
             retry: Duration::from_secs(60),
             sys: sys::Sys::new().unwrap(),
-            table: Mutex::default(),
+            table: Lock::default(),
             rung: Rung::default(),
         });
         let (mut peer, socket) = pair();
@@ -1199,7 +1199,7 @@ mod tests {
             threads: Threads::default(),
             retry: Duration::from_secs(60),
             sys: sys::Sys::new().unwrap(),
-            table: Mutex::default(),
+            table: Lock::default(),
             rung: Rung::default(),
         });
         let (_peer, socket) = pair();
@@ -1277,7 +1277,7 @@ mod tests {
             threads: Threads::default(),
             retry: Duration::from_millis(1),
             sys: sys::Sys::new().unwrap(),
-            table: Mutex::default(),
+            table: Lock::default(),
             rung: Rung::default(),
         });
         assert!(POLLER.set(Arc::clone(&poller)).is_ok());
@@ -1505,7 +1505,7 @@ mod tests {
             threads: Threads::default(),
             retry: Duration::from_secs(10),
             sys: sys::Sys::new().unwrap(),
-            table: Mutex::default(),
+            table: Lock::default(),
             rung: Rung::default(),
         });
         let start = NOW.get();
@@ -1550,7 +1550,7 @@ mod tests {
             threads,
             retry: HOUR * 2,
             sys: sys::Sys::new().unwrap(),
-            table: Mutex::default(),
+            table: Lock::default(),
             rung: Rung::default(),
         });
         let now = NOW.get();

@@ -4,6 +4,7 @@
 //! of the application's.
 use crate::{FinalStatus, PeerError};
 use std::{error::Error, fmt, io, sync::Arc};
+use straumr_base::{Known, Shown};
 pub use straumr_diagnostics::ServerPhase as Phase;
 #[cfg(feature = "web")]
 use straumr_http_core::h2::conn::{ConnError, Rejection, ResetCause};
@@ -248,9 +249,9 @@ impl fmt::Debug for BodyError {
                 f.debug_tuple("UnsupportedType").field(format).finish()
             }
             Self::Content(error) => f.debug_tuple("Content").field(error).finish(),
-            Self::Io(error) => f.debug_tuple("Io").field(&Shown(error)).finish(),
+            Self::Io(error) => f.debug_tuple("Io").field(&shown(error)).finish(),
             Self::Unavailable => f.write_str("Unavailable"),
-            Self::NoThread(error) => f.debug_tuple("NoThread").field(&Shown(error)).finish(),
+            Self::NoThread(error) => f.debug_tuple("NoThread").field(&shown(error)).finish(),
             Self::Invariant => f.write_str("Invariant"),
         }
     }
@@ -469,7 +470,7 @@ impl fmt::Debug for ConnectionError {
         f.debug_struct("ConnectionError")
             .field("phase", &self.phase)
             .field("cause", &self.cause)
-            .field("error", &Shown(&self.error))
+            .field("error", &shown(&self.error))
             .finish()
     }
 }
@@ -539,7 +540,7 @@ impl fmt::Debug for ListenerError {
         f.debug_struct("ListenerError")
             .field("listener", &self.listener)
             .field("operation", &self.operation)
-            .field("error", &Shown(&self.error))
+            .field("error", &shown(&self.error))
             .finish()
     }
 }
@@ -832,7 +833,7 @@ impl Kept {
 #[cfg(feature = "web")]
 impl fmt::Debug for Kept {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("Kept").field(&Shown(&self.0)).finish()
+        shown(self).fmt(f)
     }
 }
 #[cfg(feature = "web")]
@@ -848,46 +849,67 @@ impl Error for Kept {
     }
 }
 
-/// `Debug` of an error that may be anybody's. One of the system's or of ours is
-/// shown in full. Any other may quote what nobody is to see in a log, and gives
-/// its kind alone. `source` still has it.
-pub(crate) struct Shown<'a>(pub &'a io::Error);
-impl fmt::Debug for Shown<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let ours = self.0.get_ref().is_none_or(|payload| {
-            let ours = payload.is::<BodyError>()
-                || payload.is::<Cancelled>()
-                || payload.is::<PeerError>()
-                || payload.is::<crate::UsageError>()
-                || payload.is::<crate::HandoffRefused>()
-                || payload.is::<crate::InvalidSetting>()
-                || payload.is::<crate::blocking::BufferedFinalRequired>()
-                || crate::time::is_expired(self.0);
-            #[cfg(feature = "web")]
-            let ours = ours
-                || payload.is::<Http2Error>()
-                || payload.is::<ResetCause>()
-                || payload.is::<Kept>()
-                || payload.is::<Silent>()
-                || payload.is::<crate::web::NoPlace>()
-                || payload.is::<crate::web::NoValue>()
-                || payload.is::<crate::web::NoWorker>()
-                || payload.is::<crate::web::Refusal>();
-            #[cfg(feature = "extract")]
-            let ours = ours || payload.is::<crate::web::extract::PathError>();
-            #[cfg(feature = "tls")]
-            let ours = ours
-                || payload.is::<crate::tls::IdentityError>()
-                || payload.is::<straumr_tls::tls::Error>();
-            ours
-        });
-        if ours {
-            return fmt::Debug::fmt(self.0, f);
-        }
-        f.debug_struct("Error")
-            .field("kind", &self.0.kind())
-            .finish_non_exhaustive()
+/// `Debug` of an error that may be anybody's.
+pub(crate) fn shown<'a>(error: &'a (dyn Error + 'static)) -> Shown<'a> {
+    Shown::new(error, known)
+}
+
+/// The errors of this crate and of those below it, for [`shown`].
+///
+/// [`RouteError`](crate::RouteError) and [`MountError`](crate::MountError) are not in it. They
+/// hold and print the pattern of a route, which the application can have made of anything.
+fn known<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
+    #[cfg(any(windows, test))]
+    if let Some(crate::blocking::endpoint::WakeError(source)) = error.downcast_ref() {
+        return Some(Known::Around("WakeError", source));
     }
+    #[cfg(feature = "web")]
+    if let Some(Kept(source)) = error.downcast_ref() {
+        return Some(Known::Around("Kept", source));
+    }
+    #[cfg(feature = "web")]
+    if let Some(crate::web::outbox::Failure(source)) = error.downcast_ref() {
+        return Some(Known::Around("Failure", source));
+    }
+    let known = straumr_base::plain!(error;
+        BodyError,
+        ContentError,
+        Cancelled,
+        ConnectionError,
+        ListenerError,
+        CutShort,
+        crate::HandoffRefused,
+        crate::InvalidSetting,
+        crate::blocking::BufferedFinalRequired,
+        crate::time::Expired,
+        #[cfg(feature = "web")]
+        Http2Error,
+        #[cfg(feature = "web")]
+        Silent,
+        #[cfg(feature = "web")]
+        crate::web::NoPlace,
+        #[cfg(feature = "web")]
+        crate::web::NoValue,
+        #[cfg(feature = "web")]
+        crate::web::NoWorker,
+        #[cfg(feature = "web")]
+        crate::web::Refusal,
+        #[cfg(feature = "web")]
+        crate::web::forwarded::WalkError,
+        #[cfg(feature = "extract")]
+        crate::web::extract::PathError,
+        #[cfg(feature = "tls")]
+        crate::tls::IdentityError,
+        #[cfg(feature = "tls")]
+        crate::tls::Wrong,
+        #[cfg(feature = "tls")]
+        crate::tls::stream::WireTimeout,
+    )
+    .or_else(|| straumr_http_core::known(error))
+    .or_else(|| straumr_time::known(error));
+    #[cfg(feature = "tls")]
+    let known = known.or_else(|| straumr_tls::known(error));
+    known
 }
 
 #[cfg(test)]
@@ -1066,8 +1088,8 @@ mod tests {
                 );
                 assert_eq!(FailureCause::wire(&error), FailureCause::wire(&make()));
                 assert_eq!(
-                    format!("{:?}", Shown(&error)),
-                    format!("{:?}", Shown(&make()))
+                    format!("{:?}", shown(&error)),
+                    format!("{:?}", shown(&make()))
                 );
                 assert_eq!(
                     BodyError::of(&error).is_some(),
@@ -1084,7 +1106,7 @@ mod tests {
         let cancelled = FailureCause::wire(&io::Error::other(cancel));
         let left = Cancelled::PeerDisconnected(io::ErrorKind::ConnectionReset);
         assert_eq!(cancelled, FailureCause::Cancelled(left));
-        assert!(format!("{:?}", Shown(&io::Error::other(cancel))).contains("CANCEL"));
+        assert!(format!("{:?}", shown(&io::Error::other(cancel))).contains("CANCEL"));
 
         let kept = Kept::new(io::Error::new(io::ErrorKind::WouldBlock, Foreign));
         let told = kept.told();

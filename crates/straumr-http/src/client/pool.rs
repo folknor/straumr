@@ -2,15 +2,16 @@
 use super::*;
 use async_lock::MutexGuardArc;
 use std::sync::{
-    Mutex, MutexGuard, Weak,
+    MutexGuard, Weak,
     atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst},
 };
+use straumr_base::Lock;
 use straumr_diagnostics::HttpRetirement as Retirement;
 
 type Origins = HashMap<Arc<url::Origin>, Origin>;
 
 pub(super) struct Pool {
-    origins: Mutex<Origins>,
+    origins: Lock<Origins>,
     /// Numbers checkouts and the connections that come in, under the lock, and
     /// those that are lost, all in the order in which it happened. A clock could
     /// not tell: it may stand still between two of them, and requests from two
@@ -209,7 +210,7 @@ impl DialTicket<'_> {
         let protocol = transport.route.protocol();
         let (entry, reservation) =
             session::spawn(slot, transport, Arc::clone(cfg), home, Arc::clone(clock))?;
-        let mut origins = pool.lock()?;
+        let mut origins = pool.lock();
         let origin = origins.get_mut(key).ok_or_else(|| Error::invariant())?;
         let waiting = origin.waiting(&route);
         let opened = entry.join(Arc::clone(&origin.idle_room), waiting, &pool.count);
@@ -230,7 +231,7 @@ impl DialTicket<'_> {
 
     /// Whoever waits for this dial is given its failure too, unless that is only
     /// the end of the time that this request had, or may be: they have their own,
-    /// and go on to dial one after the other. A broken pool tells them itself.
+    /// and go on to dial one after the other.
     pub fn failed(mut self, error: Error) {
         straumr_diagnostics::report!(straumr_diagnostics::Event::HttpDialFailed);
         // Detach the failed gate before releasing it. Its waiters all
@@ -238,8 +239,8 @@ impl DialTicket<'_> {
         // they run. A later checkout gets a fresh gate.
         if error.is_shared()
             && let Some(guard) = &mut self.gate
-            && let Ok(mut origins) = self.pool.lock()
         {
+            let mut origins = self.pool.lock();
             if let Some(origin) = origins.get_mut(self.key) {
                 origin.gates.remove(&self.route);
             }
@@ -253,7 +254,7 @@ impl DialTicket<'_> {
 impl Pool {
     pub fn new(cfg: &Config) -> Self {
         Self {
-            origins: Mutex::default(),
+            origins: Lock::default(),
             count: Arc::default(),
             slots: Slots::new(cfg.limits.connections),
             max_origins: cfg.limits.origins,
@@ -263,9 +264,12 @@ impl Pool {
         }
     }
 
-    // A poisoned topology cannot safely admit more work.
-    fn lock(&self) -> Result<MutexGuard<'_, Origins>> {
-        self.origins.lock().map_err(|_| Error::invariant())
+    /// The topology is whole after each statement under this, so a panic with it costs the
+    /// one who panics and nobody else. A place, a slot and the count of a dial go back when
+    /// the value is dropped that stands for them. No code of the caller's runs under it: the
+    /// only wakes are those of a pump, which the executor of this client runs.
+    fn lock(&self) -> MutexGuard<'_, Origins> {
+        self.origins.lock()
     }
 
     /// The lock is held, so the order of the numbers is that of the events.
@@ -293,7 +297,7 @@ impl Pool {
     ) -> Result<Entered<'a>> {
         // Declared first, to be dropped without the lock.
         let waiter;
-        let mut origins = self.lock()?;
+        let mut origins = self.lock();
         let number = self.number(&mut origins);
         if origins.len() >= self.max_origins && !origins.contains_key(key) {
             let victim = origins
@@ -349,7 +353,7 @@ impl Pool {
         route: &Wanted,
         waiter: &Waiter,
         clock: &dyn Clock,
-    ) -> Result<Reservation> {
+    ) -> Reservation {
         std::future::poll_fn(|cx| {
             loop {
                 waiter.watch(cx.waker());
@@ -357,11 +361,11 @@ impl Pool {
                 // Only a detached, failed gate can outlive its origin. If there is
                 // another by now, its connections do not wake us, but that gate will.
                 let place = self
-                    .lock()?
+                    .lock()
                     .get(key)
                     .and_then(|o| o.reserve(route, now, Some(waiter)));
                 if let Some(place) = place {
-                    return Poll::Ready(Ok(place));
+                    return Poll::Ready(place);
                 }
                 if !waiter.offered() {
                     return Poll::Pending;
@@ -391,7 +395,7 @@ impl Pool {
                 waiter.lead();
                 waiter.watch(cx.waker());
                 let now = clock.now();
-                let origins = self.lock()?;
+                let origins = self.lock();
                 let origin = origins.get(key).ok_or_else(|| Error::invariant())?;
                 if let Some(place) = origin.reserve(route, now, Some(waiter)) {
                     return Poll::Ready(Ok(Checkout::Reused(place)));
@@ -462,9 +466,9 @@ impl Pool {
                 let wait = futures_lite::future::or(
                     async { Ok(Ready::Dial(gate.lock_arc().await)) },
                     async {
-                        self.available(key, &route, &waiter, deadline.clock().as_ref())
-                            .await
-                            .map(Ready::Place)
+                        let clock = deadline.clock().as_ref();
+                        let place = self.available(key, &route, &waiter, clock).await;
+                        Ok(Ready::Place(place))
                     },
                 );
                 let ready = match guard {
@@ -481,7 +485,7 @@ impl Pool {
                     // As in `enter`: that dial may not be needed any more. Nothing
                     // pins the origin behind a failed gate, so it can be gone.
                     let reused = self
-                        .lock()?
+                        .lock()
                         .get(key)
                         .and_then(|o| o.reserve(&route, now, None));
                     if let Some(reservation) = reused {
@@ -768,7 +772,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let origins = pool.lock().unwrap();
+        let origins = pool.lock();
         assert!(origins.contains_key(&a) && origins.contains_key(&c));
         assert!(!origins.contains_key(&b));
     }
@@ -1175,7 +1179,7 @@ mod tests {
             let mut waiter = checkout("/b");
             assert!(poll_once(&mut waiter).await.is_none());
             let open = || {
-                let origins = pool.lock().unwrap();
+                let origins = pool.lock();
                 let connections = &origins.values().next().unwrap().connections;
                 connections.iter().filter(|c| !c.entry.leaving()).count()
             };
@@ -1493,6 +1497,26 @@ mod tests {
         assert!(matches!(second.await, Ok(Checkout::Dial(..))));
     }
 
+    #[tokio::test]
+    async fn a_panic_with_the_pool_costs_nobody_else_a_connection() {
+        let mut cfg = Config::default();
+        cfg.limits.connections = 1;
+        let pool = Pool::new(&cfg);
+        let (a, home, end) = (key("a.test"), home(), deadline());
+        let checkout = || pool.checkout(&a, Protocol::Http1, Shared, &home, 0, &end);
+        let Checkout::Dial(ticket) = checkout().await.unwrap() else {
+            panic!()
+        };
+        let panics = std::panic::AssertUnwindSafe(|| {
+            let _origins = pool.lock();
+            panic!("with the lock");
+        });
+        assert!(std::panic::catch_unwind(panics).is_err());
+        // It cleans up after itself, and its place is there for the next.
+        ticket.failed(Error::new(ErrorKind::Connect));
+        assert!(matches!(checkout().await, Ok(Checkout::Dial(_))));
+    }
+
     /// A connector's error can hold anything, also something that sends a
     /// request to the same origin when it is dropped.
     #[tokio::test]
@@ -1518,7 +1542,7 @@ mod tests {
                 // The topology lock, the gate and the only slot must
                 // all be free before the connector's error is dropped.
                 self.open.get_or_init(|| {
-                    if self.pool.origins.try_lock().is_err() {
+                    if self.pool.origins.try_lock().is_none() {
                         return false;
                     }
                     let home = home();

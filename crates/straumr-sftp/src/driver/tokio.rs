@@ -21,9 +21,10 @@ use std::io;
 use std::path::Path;
 use std::pin::Pin;
 use std::process::Command;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::Instant;
+use straumr_base::Lock;
 
 use ::tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use ::tokio::process::{ChildStdin, ChildStdout};
@@ -47,7 +48,7 @@ use crate::types::{
 struct Process {
     /// Killed when this is dropped.
     child: child::Child,
-    stderr: Arc<Mutex<ProcessFailure>>,
+    stderr: Arc<Lock<ProcessFailure>>,
     /// Reads standard error, unless that goes to a file of the caller.
     stderr_task: Option<::tokio::task::JoinHandle<()>>,
 }
@@ -75,7 +76,7 @@ impl Process {
         // A waker is somebody else's code. It is cloned and dropped outside
         // the lock.
         let waker = cx.waker().clone();
-        let mut state = self.stderr.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.stderr.lock();
         state.observe_wait(exit);
         if enough(&state) {
             return Poll::Ready(());
@@ -270,10 +271,7 @@ impl Transport for Pipes {
         let mut failure = Failure::default();
         if let Some(process) = &mut self.process {
             let exit = process.child.try_wait();
-            let mut state = process
-                .stderr
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut state = process.stderr.lock();
             state.observe_wait(exit);
             failure = state.last_words();
         }
@@ -419,10 +417,7 @@ impl Sftp {
         let Some(process) = &self.client.transport.process else {
             return crate::ForeignText::default();
         };
-        let state = process
-            .stderr
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = process.stderr.lock();
         state.failure().message
     }
 
@@ -544,7 +539,7 @@ impl Sftp {
         }
         let mut state = ProcessFailure::new(collects, login);
         state.started(Some(child.id()));
-        let tail = Arc::new(Mutex::new(state));
+        let tail = Arc::new(Lock::new(state));
         let stderr_task =
             stderr.map(|stderr| ::tokio::spawn(stderr::collect(stderr, Arc::clone(&tail))));
         Self::start(
@@ -590,7 +585,7 @@ impl Sftp {
         options: SessionOptions,
         timer: Timer,
         deadline: Deadline,
-        ssh: Option<&Mutex<ProcessFailure>>,
+        ssh: Option<&Lock<ProcessFailure>>,
     ) -> Result<Self> {
         let pipes = Pipes {
             timer,

@@ -1,14 +1,15 @@
 //! What the connector asks of the network, and who answers.
-use crate::{DialError, DialTarget, util::lock};
+use crate::{DialError, DialTarget};
 use futures_lite::{AsyncRead, AsyncWrite};
 use std::{
     fmt, io,
     net::{SocketAddr, TcpStream},
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
+use straumr_base::Lock;
 use straumr_http::{
     Cutoff, DialOptions, Driver,
     socket::{Socket, Wait, Waits},
@@ -280,13 +281,13 @@ pub(crate) enum News {
 /// thread can outlive the future that it works for.
 #[derive(Clone)]
 pub(crate) struct Report {
-    live: Arc<Mutex<bool>>,
+    live: Arc<Lock<bool>>,
     hear: Arc<dyn Fn(News) + Send + Sync>,
 }
 impl Report {
     fn say(&self, news: News) {
         // Held while it is heard, so that nothing is after the end of the term.
-        let live = lock(&self.live);
+        let live = self.live.lock();
         if *live {
             (self.hear)(news);
         }
@@ -314,7 +315,7 @@ pub(crate) struct Term(Report);
 impl Term {
     pub fn new(hear: impl Fn(News) + Send + Sync + 'static) -> Self {
         Self(Report {
-            live: Arc::new(Mutex::new(true)),
+            live: Arc::new(Lock::new(true)),
             hear: Arc::new(hear),
         })
     }
@@ -328,7 +329,7 @@ impl Term {
 }
 impl Drop for Term {
     fn drop(&mut self) {
-        *lock(&self.0.live) = false;
+        *self.0.live.lock() = false;
     }
 }
 
@@ -438,6 +439,7 @@ impl AsyncWrite for NetworkStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
     /// Whoever is left behind by the work it was for says nothing about what comes after,
     /// in the same lookup or in the next.

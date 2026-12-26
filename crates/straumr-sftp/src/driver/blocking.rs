@@ -21,9 +21,10 @@ use std::path::Path;
 use std::pin::pin;
 use std::process::{Child, Command};
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, MutexGuard};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
+use straumr_base::{Lock, Signal};
 
 use straumr_time::Deadline;
 
@@ -75,8 +76,8 @@ struct State {
 
 #[derive(Default)]
 struct Shared {
-    state: Mutex<State>,
-    changed: Condvar,
+    state: Lock<State>,
+    changed: Signal,
 }
 
 /// How the clock of a session wakes the caller.
@@ -92,13 +93,11 @@ impl Wake for Shared {
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        self.state.lock()
     }
 
     fn wait<'a>(&self, guard: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
-        self.changed
-            .wait(guard)
-            .unwrap_or_else(PoisonError::into_inner)
+        self.changed.wait(guard)
     }
 
     /// Wait for a change, or until `end` in real time.
@@ -112,7 +111,6 @@ impl Shared {
         };
         self.changed
             .wait_timeout(guard, end.saturating_duration_since(Instant::now()))
-            .unwrap_or_else(PoisonError::into_inner)
             .0
     }
 
@@ -286,7 +284,7 @@ impl Shared {
     /// A quiet session costs no wake-ups, however long a `ProxyCommand` descendant
     /// keeps stderr open, and one that goes on writing does not hold up the stop.
     #[cfg(unix)]
-    fn collect(&self, mut stderr: Stderr, tail: &Mutex<ProcessFailure>) {
+    fn collect(&self, mut stderr: Stderr, tail: &Lock<ProcessFailure>) {
         let mut buf = [0; crate::limits::STDERR_BUFFER];
         while let Some(read) = self.attempt(|state| state.stop, || stderr.read(&mut buf)) {
             if crate::process::record(tail, &buf, read) {
@@ -301,7 +299,7 @@ impl Shared {
     /// and a blocking read cannot be cancelled without a race, so this peeks and
     /// waits a while between tries.
     #[cfg(windows)]
-    fn collect(&self, mut stderr: Stderr, tail: &Mutex<ProcessFailure>) {
+    fn collect(&self, mut stderr: Stderr, tail: &Lock<ProcessFailure>) {
         let mut buf = [0; crate::limits::STDERR_BUFFER];
         let mut backoff = crate::process::Backoff::default();
         while let Some(read) = self.attempt(|state| state.stop, || stderr.read(&mut buf)) {
@@ -428,7 +426,7 @@ enum Chore {
 
 struct Process {
     child: Child,
-    stderr: Arc<Mutex<ProcessFailure>>,
+    stderr: Arc<Lock<ProcessFailure>>,
     keeper: SyncSender<Chore>,
 }
 
@@ -436,7 +434,7 @@ impl Process {
     /// Look at the process and at what is known of it.
     fn observe(&mut self) -> MutexGuard<'_, ProcessFailure> {
         let result = self.child.try_wait();
-        let mut state = self.stderr.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.stderr.lock();
         state.observe_wait(result);
         state
     }
@@ -486,7 +484,7 @@ impl Pipes {
     }
 
     /// Start the thread that looks after a process, before there is one.
-    fn start_keeper(&self, tail: &Arc<Mutex<ProcessFailure>>) -> Result<SyncSender<Chore>> {
+    fn start_keeper(&self, tail: &Arc<Lock<ProcessFailure>>) -> Result<SyncSender<Chore>> {
         let mut collector = Some((Arc::clone(&self.shared), Arc::clone(tail)));
         // Room for all it is ever given, so nobody waits to give it.
         let (keeper, chores) = mpsc::sync_channel(2);
@@ -855,10 +853,7 @@ impl Sftp {
         let Some(process) = &self.client.transport.process else {
             return crate::ForeignText::default();
         };
-        let state = process
-            .stderr
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = process.stderr.lock();
         state.failure().message
     }
 
@@ -938,7 +933,7 @@ impl Sftp {
         default_program: bool,
     ) -> Result<Self> {
         let collects = stderr.is_none();
-        let tail = Arc::new(Mutex::new(ProcessFailure::new(collects, login)));
+        let tail = Arc::new(Lock::new(ProcessFailure::new(collects, login)));
         let mut pipes = Pipes::new(timer);
         let keeper = pipes.start_keeper(&tail)?;
         let (reader, writer) = pipes.start_io()?;
@@ -946,9 +941,7 @@ impl Sftp {
         let child = command
             .spawn()
             .map_err(|source| crate::process::spawn_error(source, default_program))?;
-        tail.lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .started(Some(child.id()));
+        tail.lock().started(Some(child.id()));
         // From here `pipes` owns the child: an error below stops it.
         let child = &mut pipes
             .process
@@ -1044,7 +1037,7 @@ impl Sftp {
         pipes: Pipes,
         options: SessionOptions,
         deadline: Deadline,
-        ssh: Option<&Mutex<ProcessFailure>>,
+        ssh: Option<&Lock<ProcessFailure>>,
     ) -> Result<Self> {
         run(Client::start(pipes, options, deadline, ssh))?.map(|client| Self { client })
     }
@@ -1367,7 +1360,7 @@ mod tests {
         faults::slow();
         // Collected, left to a file, and stopped before the pipe was handed over.
         for (piped, given) in [(true, true), (false, false), (true, false)] {
-            let tail = Arc::new(Mutex::new(ProcessFailure::new(piped, None)));
+            let tail = Arc::new(Lock::new(ProcessFailure::new(piped, None)));
             let mut pipes = Pipes::new(None);
             let keeper = pipes.start_keeper(&tail).unwrap();
             let file = (!piped).then(|| File::create(scratch.path().join("log")).unwrap());

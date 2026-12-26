@@ -21,10 +21,11 @@ use std::{
     fmt, io,
     net::SocketAddr,
     pin::Pin,
-    sync::{Arc, LazyLock, Mutex},
+    sync::{Arc, LazyLock},
     task::{Context, Poll},
     time::Duration,
 };
+use straumr_base::Lock;
 use straumr_http::{Clock, Cutoff, DialOptions, Socks5Reply, SocksReply, socket::known_host};
 use straumr_time::TimedSocket;
 
@@ -162,15 +163,15 @@ enum Reach {
 }
 
 #[derive(Default)]
-struct ProgressMark(Mutex<Reach>);
+struct ProgressMark(Lock<Reach>);
 
 impl ProgressMark {
     fn advance(&self, next: Reach) {
-        let mut reach = crate::util::lock(&self.0);
+        let mut reach = self.0.lock();
         *reach = (*reach).max(next);
     }
     fn get(&self) -> Reach {
-        *crate::util::lock(&self.0)
+        *self.0.lock()
     }
 }
 
@@ -198,7 +199,7 @@ enum Phase {
 /// decides nothing.
 struct Attempt {
     plan: Plan,
-    waiting: Mutex<Waiting>,
+    waiting: Lock<Waiting>,
 }
 
 /// A late start is terminal. Keep the previous step for its timeout.
@@ -213,7 +214,7 @@ impl Attempt {
     fn new(plan: Plan) -> Self {
         Self {
             plan,
-            waiting: Mutex::new(Waiting {
+            waiting: Lock::new(Waiting {
                 phase: Some(Phase::Local),
                 step: ConnectStep::Routes,
                 fair: false,
@@ -221,7 +222,7 @@ impl Attempt {
         }
     }
     fn step(&self) -> ConnectStep {
-        crate::util::lock(&self.waiting).step
+        self.waiting.lock().step
     }
     fn timeout(&self) -> Error {
         self.plan.timeout(self.step())
@@ -242,7 +243,7 @@ impl Attempt {
     }
     fn admit(&self, phase: Phase, step: ConnectStep) -> Result<()> {
         let left = self.plan.end.left();
-        let mut wait = crate::util::lock(&self.waiting);
+        let mut wait = self.waiting.lock();
         if left.is_zero() || wait.phase.is_none() {
             wait.phase = None;
             return Err(self.plan.timeout(wait.step));
@@ -280,7 +281,7 @@ impl Attempt {
         Ok(())
     }
     fn local(&self) {
-        let mut wait = crate::util::lock(&self.waiting);
+        let mut wait = self.waiting.lock();
         if wait.phase.is_some() {
             wait.phase = Some(Phase::Local);
             wait.fair = false;
@@ -288,12 +289,12 @@ impl Attempt {
     }
     fn network(&self) {
         // The clock can call application code. Check again after it returns.
-        if crate::util::lock(&self.waiting).phase == Some(Phase::Local) {
+        if self.waiting.lock().phase == Some(Phase::Local) {
             self.begun(self.plan.end.left());
         }
     }
     fn begun(&self, left: Duration) {
-        let mut wait = crate::util::lock(&self.waiting);
+        let mut wait = self.waiting.lock();
         if wait.phase == Some(Phase::Local) {
             wait.phase = (!left.is_zero()).then_some(Phase::Network);
             wait.fair = left >= crate::tuning::FAIR_WAIT;
@@ -307,7 +308,7 @@ impl Attempt {
         } else {
             Phase::PartialDial
         };
-        let mut wait = crate::util::lock(&self.waiting);
+        let mut wait = self.waiting.lock();
         if wait.phase.is_some() && wait.phase != Some(next) {
             wait.phase = Some(next);
             wait.fair = left >= crate::tuning::FAIR_WAIT;
@@ -390,7 +391,7 @@ impl Attempt {
     fn judge(&self, error: Option<Error>) -> (Error, Phase, bool) {
         // A Term can still report until cancellation drops it. Freeze all
         // evidence together, before dropping any application error.
-        let wait = *crate::util::lock(&self.waiting);
+        let wait = *self.waiting.lock();
         let timeout = || self.plan.timeout(wait.step);
         let Some(phase) = wait.phase else {
             return (timeout(), Phase::Local, false);

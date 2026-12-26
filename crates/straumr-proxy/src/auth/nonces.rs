@@ -7,11 +7,12 @@
 //! challenge has changed.
 use super::digest::Session;
 use crate::{Credentials, Result};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, MutexGuard};
+use straumr_base::Lock;
 use straumr_crypto::rng::EntropySource;
 
 #[derive(Default)]
-pub(crate) struct Nonces(Mutex<Known>);
+pub(crate) struct Nonces(Lock<Known>);
 
 #[derive(Default)]
 struct Known {
@@ -89,7 +90,7 @@ pub(crate) enum Stale {
 
 impl Nonces {
     fn lock(&self) -> MutexGuard<'_, Known> {
-        crate::util::lock(&self.0)
+        self.0.lock()
     }
     /// Whether the proxy has asked for Digest. Basic is not sent to it any more.
     pub fn wants_digest(&self) -> bool {

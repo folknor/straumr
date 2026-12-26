@@ -22,7 +22,7 @@ use std::{error::Error, fmt};
 ///
 /// ```
 /// use std::{error::Error, fmt};
-/// use straumr_diagnostics::SaidByPeer;
+/// use straumr_base::SaidByPeer;
 ///
 /// #[derive(Debug)]
 /// enum MyTls { Alert(u8), BadRecord }

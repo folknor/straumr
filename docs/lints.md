@@ -9,7 +9,7 @@ why each rule is there, and how to write an exception.
 crate inherits it with `[lints] workspace = true`. The
 `[manifest]` check `lints_workspace_required = true` in `brokkr.toml`
 enforces workspace lint inheritance for every member. Run
-`brokkr clippy -p <crate> --all-features` to inspect a crate's diagnostics.
+`brokkr clippy --sweep all` to see the diagnostics of every crate with all features.
 
 The clippy list has groups for style, error handling, async safety, type
 safety and placeholders. The cast lints
@@ -70,7 +70,7 @@ What to do instead:
   clock of its own that waits with `straumr_time::sockets`. An option is set
   before the connect if there is one. On an accepted socket the refusal is no failure:
   the code goes on, reads what has come before that, and hears then how the connection
-  ended.
+  ended. `straumr_time::sockets::unless_over` tells that refusal from any other.
 - Whatever is left has an `#[expect(clippy::disallowed_methods, reason = "...")]` that
   says why a peer that has gone does no harm there, in a test for instance that it holds
   the other end itself.

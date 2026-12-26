@@ -2,8 +2,8 @@
 
 use std::io;
 use std::process::ExitStatus;
-use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
+use straumr_base::Lock;
 
 use crate::ForeignText;
 use crate::error::{Failure, PipeFailure, PipeOp};
@@ -70,8 +70,8 @@ impl Tail {
 ///
 /// The observer and the waker are somebody else's code, which can ask here again.
 /// They are called without the lock.
-pub(crate) fn record(state: &Mutex<ProcessFailure>, buf: &[u8], result: io::Result<usize>) -> bool {
-    let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+pub(crate) fn record(state: &Lock<ProcessFailure>, buf: &[u8], result: io::Result<usize>) -> bool {
+    let mut state = state.lock();
     let ended = state.record_read(buf, result);
     let new_host_key = state.login.as_mut().is_some_and(Login::take_new_host_key);
     #[cfg(feature = "tokio")]
@@ -89,8 +89,8 @@ pub(crate) fn record(state: &Mutex<ProcessFailure>, buf: &[u8], result: io::Resu
 
 /// Record the end of the process, and wake whoever waits for it.
 #[cfg(feature = "tokio")]
-pub(crate) fn record_end(state: &Mutex<ProcessFailure>, end: io::Result<ExitStatus>) {
-    let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+pub(crate) fn record_end(state: &Lock<ProcessFailure>, end: io::Result<ExitStatus>) {
+    let mut state = state.lock();
     state.observe_wait(end.map(Some));
     let waker = state.waker.take();
     // As in `record`.

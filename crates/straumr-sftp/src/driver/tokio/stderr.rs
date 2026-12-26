@@ -1,7 +1,8 @@
 //! Collecting the standard error of a process.
 
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use straumr_base::Lock;
 
 use ::tokio::io::{AsyncRead, AsyncReadExt};
 
@@ -13,7 +14,7 @@ use crate::process::ProcessFailure;
 /// read is followed by a turn for the others, for the limits of the session and for an
 /// abort of this task. Tokio's own budget would let many reads pass before that, and
 /// what is read can hold thousands of lines to look at.
-pub(super) async fn collect(mut stderr: impl AsyncRead + Unpin, tail: Arc<Mutex<ProcessFailure>>) {
+pub(super) async fn collect(mut stderr: impl AsyncRead + Unpin, tail: Arc<Lock<ProcessFailure>>) {
     let mut buf = [0; crate::limits::STDERR_BUFFER];
     loop {
         let read = stderr.read(&mut buf).await;
@@ -132,9 +133,9 @@ mod tests {
 
     const LINES: &[u8] = b"\n\n\n\nmore\n\n\n\n";
 
-    fn state() -> Arc<Mutex<ProcessFailure>> {
+    fn state() -> Arc<Lock<ProcessFailure>> {
         let login = Some(Login::new(true, true, false));
-        Arc::new(Mutex::new(ProcessFailure::new(true, login)))
+        Arc::new(Lock::new(ProcessFailure::new(true, login)))
     }
 
     #[test]
@@ -153,7 +154,7 @@ mod tests {
                     .poll(&mut Context::from_waker(Waker::noop()));
                 assert!(polled.is_pending());
                 assert_eq!(reads.load(Ordering::Relaxed), turn);
-                let failure = tail.lock().unwrap().failure();
+                let failure = tail.lock().failure();
                 assert!(failure.io.is_none());
                 if turn == 1 {
                     assert_eq!(failure.message, message);

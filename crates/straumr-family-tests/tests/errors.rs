@@ -26,7 +26,7 @@ const SECRET: &str = "hunter2";
 #[test]
 fn every_public_error_can_be_sent_and_shared() {
     const fn error<T: StdError + Send + Sync + 'static>() {}
-    error::<straumr_diagnostics::SaidByPeer>();
+    error::<straumr_base::SaidByPeer>();
 
     error::<straumr_http_core::HeaderMapError>();
     error::<straumr_http_core::InvalidLimit>();
@@ -216,6 +216,147 @@ fn reads_well(error: &(dyn StdError + 'static)) {
     assert!(!all.contains(SECRET), "{all}");
 }
 
+/// Somebody else's error, which nobody asks for its text.
+struct Foreign;
+impl std::fmt::Debug for Foreign {
+    fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        panic!("a foreign Debug was asked");
+    }
+}
+impl std::fmt::Display for Foreign {
+    fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        panic!("a foreign Display was asked");
+    }
+}
+impl StdError for Foreign {}
+
+/// The `Debug` of the errors that anybody can put an I/O error into, in both forms, for one that
+/// holds this.
+fn debugs(make: &dyn Fn() -> io::Error) -> Vec<(&'static str, String)> {
+    use straumr_tls::{RootSetting, RootsError, SkipReason};
+    let shared = || Arc::new(make());
+    let errors: Vec<(&str, Box<dyn std::fmt::Debug>)> = vec![
+        (
+            "time",
+            Box::new(straumr_time::over(io::Error::new(
+                io::ErrorKind::TimedOut,
+                make(),
+            ))),
+        ),
+        ("skipped", Box::new(SkipReason::Io(shared()))),
+        (
+            "unreadable",
+            Box::new(RootsError::Unreadable {
+                setting: RootSetting::File,
+                source: shared(),
+            }),
+        ),
+        (
+            "unusable",
+            Box::new(RootsError::Unusable(Some(SkipReason::Io(shared())))),
+        ),
+        ("dial", Box::new(DialError::Unreachable(make()))),
+        (
+            "http",
+            Box::new(Error::with_source(ErrorKind::Connect, make())),
+        ),
+        (
+            "http dial",
+            Box::new(Error::with_source(
+                ErrorKind::Connect,
+                DialError::Unreachable(make()),
+            )),
+        ),
+        ("proxy", Box::new(straumr_proxy::Error::Io(make()))),
+        ("ws", Box::new(ws::Error::from(make()))),
+        ("server", Box::new(straumr_server::BodyError::Io(shared()))),
+        (
+            "server worker",
+            Box::new(straumr_server::web::NoWorker::NoThread(shared())),
+        ),
+        (
+            "server place",
+            Box::new(straumr_server::web::NoPlace::NoThread(shared())),
+        ),
+        (
+            "signer",
+            Box::new(straumr_tls::tls::SignerFailure::new(make())),
+        ),
+        (
+            "verifier",
+            Box::new(straumr_tls::tls::VerifierUnavailable::new(make())),
+        ),
+        (
+            "sftp",
+            Box::new(straumr_sftp::Error::Spawn {
+                default_program: true,
+                source: make().into(),
+            }),
+        ),
+    ];
+    let both = |(name, error): (_, Box<dyn std::fmt::Debug>)| {
+        [(name, format!("{error:?}")), (name, format!("{error:#?}"))]
+    };
+    errors.into_iter().flat_map(both).collect()
+}
+
+/// One rule for all: what somebody else wrote is not there, at any depth, and that it is there
+/// can be seen. What the system said is shown, and so is what a crate below has said itself.
+#[test]
+fn no_debug_asks_a_foreign_error_and_every_one_shows_our_own() {
+    let foreign = || io::Error::new(io::ErrorKind::NotFound, Foreign);
+    let layers: [&dyn Fn() -> io::Error; 5] = [
+        &foreign,
+        &|| io::Error::other(foreign()),
+        &|| io::Error::other(Arc::new(foreign())),
+        &|| io::Error::other(straumr_time::over(foreign())),
+        &|| straumr_time::over(io::Error::new(io::ErrorKind::TimedOut, foreign())),
+    ];
+    for make in layers {
+        for (name, shown) in debugs(make) {
+            assert!(shown.contains("NotFound"), "{name}: {shown}");
+        }
+    }
+    let system = io::Error::from_raw_os_error(2);
+    let (code, text) = (format!("{system:?}"), "code: 2");
+    assert!(code.contains(text));
+    for (name, shown) in debugs(&|| io::Error::from_raw_os_error(2)) {
+        assert!(shown.contains(text), "{name}: {shown}");
+    }
+    // Of the crates that these are made on top of, every one knows the errors.
+    for (name, shown) in debugs(&|| straumr_time::over(io::ErrorKind::TimedOut.into())) {
+        assert!(shown.contains("Over"), "{name}: {shown}");
+    }
+    for (name, shown) in debugs(&|| io::Error::other(TlsError::BadRecordMac)) {
+        // These two are not made on top of TLS.
+        let without = ["time", "sftp"].contains(&name);
+        assert_eq!(shown.contains("BadRecordMac"), !without, "{name}: {shown}");
+    }
+}
+
+/// What a connector attached is only shown if it says that it can be.
+#[test]
+fn a_foreign_cause_is_shown_if_somebody_vouches_for_it() {
+    #[derive(Debug)]
+    struct Mine;
+    impl std::fmt::Display for Mine {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("mine")
+        }
+    }
+    impl StdError for Mine {}
+    let shown = |error: Error| format!("{:?}", ws::Error::from(io::Error::other(error)));
+    assert!(!shown(Error::with_source(ErrorKind::Connect, Mine)).contains("Mine"));
+    assert!(shown(Error::with_plain_source(ErrorKind::Connect, Mine)).contains("Mine"));
+    assert!(shown(Error::with_source(ErrorKind::Connect, Foreign)).contains("Connect"));
+
+    // The errors of a route quote its pattern, which can come from anywhere.
+    let mut routes = straumr_server::router::Router::default();
+    let refused = routes.try_insert(straumr_http::Method::GET, SECRET, ());
+    let body = straumr_server::BodyError::Io(Arc::new(io::Error::other(refused.unwrap_err())));
+    assert!(!format!("{body:?}").contains(SECRET));
+}
+
 #[test]
 fn process_and_identity_errors_read_well() {
     for default_program in [false, true] {
@@ -298,7 +439,8 @@ fn a_printed_chain_has_every_cause() {
     assert!(links.len() > 1 && text.ends_with(SECRET), "{text}");
     assert!(!error.to_string().contains(SECRET));
 
-    let printer: straumr_http::WithCauses<&Error> = straumr_diagnostics::WithCauses(&error);
+    let printer: straumr_http::WithCauses<&Error> = straumr_base::WithCauses(&error);
+    let printer: straumr_http_core::WithCauses<&Error> = printer;
     let printer: straumr_crypto::WithCauses<&Error> = printer;
     let printer: straumr_tls::WithCauses<&Error> = printer;
     let printer: straumr_proxy::WithCauses<&Error> = printer;
@@ -309,7 +451,7 @@ fn a_printed_chain_has_every_cause() {
 
     // The payload of an `io::Error` is no link of its own.
     let ended = straumr_time::over(io::Error::new(io::ErrorKind::TimedOut, "silence"));
-    let text = straumr_diagnostics::WithCauses(&ended).to_string();
+    let text = straumr_base::WithCauses(&ended).to_string();
     assert_eq!(text.matches("silence").count(), 1, "{text}");
 
     let entropy = ws::WsError::RandomUnavailable(straumr_crypto::rng::RngError::Unavailable);

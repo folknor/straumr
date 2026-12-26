@@ -16,11 +16,13 @@ use std::{
 #[cfg(feature = "web")]
 use std::{
     sync::{
-        Arc, Mutex, OnceLock, PoisonError, Weak,
+        Arc, OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll, Waker},
 };
+#[cfg(feature = "web")]
+use straumr_base::{Lock, panics::wake_all};
 
 /// A connection cancellation must escape the exchange, and so must a
 /// connection that timed out by itself. Only a budget of the driver's is
@@ -403,7 +405,7 @@ impl HeadFailure {
 #[derive(Default)]
 pub(crate) struct UploadState {
     failure: std::sync::OnceLock<UploadFailure>,
-    flow: std::sync::Mutex<UploadFlow>,
+    flow: Lock<UploadFlow>,
     /// The upload's total deadline, for bytes and an end the driver had
     /// already read when it passed.
     total: Option<(Deadline, fn() -> Instant)>,
@@ -412,7 +414,7 @@ pub(crate) struct UploadState {
     /// The first loss of the connection or stream, whatever the upload was at.
     loss: OnceLock<Kept>,
     /// The workers that write for a reader of the reply. One that is done is gone.
-    workers: Mutex<Vec<Weak<Fate>>>,
+    workers: Lock<Vec<Weak<Fate>>>,
     /// It has been told that there was no room for the request.
     refused: AtomicBool,
 }
@@ -523,7 +525,7 @@ impl UploadState {
     }
     pub fn wire(framing: BodyFraming, total: Deadline, now: fn() -> Instant) -> Self {
         Self {
-            flow: std::sync::Mutex::new(UploadFlow {
+            flow: Lock::new(UploadFlow {
                 left: declared_length(framing),
                 read: framing == BodyFraming::None,
                 ..UploadFlow::default()
@@ -536,7 +538,7 @@ impl UploadState {
     /// with its last byte, as one that comes over the wire with its length does.
     pub fn held(length: u64) -> Self {
         Self {
-            flow: std::sync::Mutex::new(UploadFlow {
+            flow: Lock::new(UploadFlow {
                 left: Some(length),
                 read: length == 0,
                 ..UploadFlow::default()
@@ -561,9 +563,7 @@ impl UploadState {
         self.total.map_or(Deadline::NEVER, |(end, _)| end)
     }
     fn flow(&self) -> std::sync::MutexGuard<'_, UploadFlow> {
-        self.flow
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.flow.lock()
     }
     pub fn failure(&self) -> Option<&BodyError> {
         self.first_failure().map(UploadFailure::error)
@@ -592,7 +592,7 @@ impl UploadState {
         (!std::mem::replace(&mut flow.told, true)).then_some(error)
     }
     fn workers(&self) -> std::sync::MutexGuard<'_, Vec<Weak<Fate>>> {
-        self.workers.lock().unwrap_or_else(PoisonError::into_inner)
+        self.workers.lock()
     }
     /// The exchange has lost its client, also if no upload fails with that. Tell
     /// this before a reader of the reply is dropped.
@@ -642,11 +642,8 @@ impl UploadState {
     /// input for as long as that is not so.
     fn unwanted(mut flow: std::sync::MutexGuard<'_, UploadFlow>) {
         let waker = flow.wakers[Waiting::Driver as usize].take();
-        // A waker is somebody else's code.
         drop(flow);
-        if let Some(waker) = waker {
-            waker.wake();
-        }
+        wake_all(waker);
     }
     /// The same for a failure that nobody is left to be told of over there.
     pub fn lose(&self, failure: BodyError) {
@@ -740,9 +737,8 @@ impl UploadState {
         let mut flow = self.flow();
         flow.closed = true;
         let wakers = std::mem::take(&mut flow.wakers);
-        // A waker is somebody else's code.
         drop(flow);
-        wakers.into_iter().flatten().for_each(Waker::wake);
+        wake_all(wakers.into_iter().flatten());
     }
     /// Wait until the state is closed. Each side has one task that does.
     pub fn poll_closed(&self, who: Waiting, cx: &Context<'_>) -> Poll<()> {
@@ -1074,5 +1070,27 @@ mod tests {
         assert_eq!(Arc::strong_count(reader), 1);
         two.close();
         assert_eq!(woken(), [0, 1, 2]);
+    }
+
+    /// A reader waits on whatever polls it, and the connection must hear of the end all the same.
+    #[test]
+    fn a_waker_that_panics_keeps_the_other_side_no_longer() {
+        struct Bad;
+        impl Wake for Bad {
+            fn wake(self: Arc<Self>) {
+                panic!("a waker that panics");
+            }
+        }
+        let state = UploadState::wire(BodyFraming::Chunked, Deadline::NEVER, Instant::now);
+        let driver = Arc::new(Count::default());
+        for (who, waker) in [
+            (Waiting::Reader, Arc::new(Bad).into()),
+            (Waiting::Driver, Waker::from(Arc::clone(&driver))),
+        ] {
+            let poll = state.poll_closed(who, &Context::from_waker(&waker));
+            assert!(poll.is_pending());
+        }
+        state.close();
+        assert_eq!(driver.0.load(Ordering::Relaxed), 1);
     }
 }

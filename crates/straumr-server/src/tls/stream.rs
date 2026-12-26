@@ -42,7 +42,7 @@ struct Wire {
 /// A wait on this socket ran out. A system timeout has a different cause
 /// even if the handshake deadline has passed by the time TLS returns it.
 #[derive(Debug)]
-struct WireTimeout;
+pub(crate) struct WireTimeout;
 
 impl std::fmt::Display for WireTimeout {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

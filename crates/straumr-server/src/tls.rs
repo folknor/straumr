@@ -37,9 +37,10 @@ use std::{
     error::Error,
     io,
     net::TcpStream,
-    sync::{Arc, Mutex, PoisonError, RwLock},
+    sync::Arc,
     time::{Duration, Instant},
 };
+use straumr_base::Lock;
 /// The cryptography, for the source of randomness that [`Identity::self_signed_with_sources`]
 /// takes, and for keys.
 pub use straumr_crypto;
@@ -57,7 +58,7 @@ use straumr_tls::{
     x509::{Certificate, Time, Validity},
 };
 
-mod stream;
+pub(crate) mod stream;
 pub use stream::Stream;
 
 /// The stream of the Tokio listener, as handed to an upgrade callback. Shut
@@ -74,7 +75,6 @@ fn invalid(error: impl Into<Box<dyn Error + Send + Sync>>) -> io::Error {
 /// Why an [`Identity`] cannot be used. It is the direct payload of the
 /// [`io::Error`] that says so, see [`of`](Self::of), and its source is the
 /// reason.
-#[derive(Debug)]
 pub struct IdentityError {
     field: IdentityField,
     source: Box<dyn Error + Send + Sync>,
@@ -101,6 +101,15 @@ impl IdentityError {
     }
 }
 
+impl std::fmt::Debug for IdentityError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IdentityError")
+            .field("field", &self.field)
+            .field("source", &crate::failure::shown(&*self.source))
+            .finish()
+    }
+}
+
 impl std::fmt::Display for IdentityError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.field {
@@ -120,6 +129,16 @@ impl Error for IdentityError {
         Some(self.source.as_ref())
     }
 }
+
+/// What is wrong with an [`Identity`] that no parser has judged.
+#[derive(Debug)]
+pub(crate) struct Wrong(&'static str);
+impl std::fmt::Display for Wrong {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl Error for Wrong {}
 
 fn identity_input(
     field: IdentityField,
@@ -168,7 +187,7 @@ impl Identity {
         if rest.contains("-----BEGIN CERTIFICATE-----") {
             return Err(identity_input(
                 IdentityField::Certificate(certs.len()),
-                "unterminated PEM block",
+                Wrong("unterminated PEM block"),
             ));
         }
         // Each decoder checks only its own label. Select the format once,
@@ -182,7 +201,7 @@ impl Identity {
         if labels.next().is_some() {
             return Err(identity_input(
                 IdentityField::PrivateKey,
-                "more than one private key in the PEM input",
+                Wrong("more than one private key in the PEM input"),
             ));
         }
         let key = match label {
@@ -213,7 +232,7 @@ impl Identity {
             AnyPrivateKey::Rsa(key) => SigningKey::Rsa(key),
             AnyPrivateKey::MlDsa(key) => SigningKey::MlDsa(key),
             AnyPrivateKey::X25519(_) => {
-                let error = "a key of this kind cannot sign";
+                let error = Wrong("a key of this kind cannot sign");
                 return Err(identity_input(IdentityField::PrivateKey, error));
             }
         };
@@ -331,8 +350,8 @@ impl Info {
 pub struct Acceptor(Arc<Shared>);
 
 struct Shared {
-    writers: Mutex<()>,
-    offers: RwLock<Arc<Offers>>,
+    writers: Lock<()>,
+    offers: Lock<Arc<Offers>>,
 }
 
 /// One configuration for drivers of either kind.
@@ -381,8 +400,8 @@ impl Acceptor {
     /// [`SigningKey::External`], so that is an error.
     pub fn with_config(config: &ServerConfig) -> io::Result<Self> {
         Ok(Self(Arc::new(Shared {
-            writers: Mutex::new(()),
-            offers: RwLock::new(prepare(config)?),
+            writers: Lock::new(()),
+            offers: Lock::new(prepare(config)?),
         })))
     }
 
@@ -392,24 +411,16 @@ impl Acceptor {
     /// identity sign is an error. On error nothing changes.
     pub fn set_identity(&self, identity: Identity) -> io::Result<()> {
         // Serialize rotations while handshakes keep using the current offers.
-        let _writer = self
-            .0
-            .writers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _writer = self.0.writers.lock();
         let current = self.offers();
         let config = current.all.to_builder().identity(identity.0).build();
         let next = prepare(&config.map_err(invalid)?)?;
-        *self
-            .0
-            .offers
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = next;
+        *self.0.offers.lock() = next;
         Ok(())
     }
 
     fn offers(&self) -> Arc<Offers> {
-        Arc::clone(&self.0.offers.read().unwrap_or_else(PoisonError::into_inner))
+        Arc::clone(&self.0.offers.lock())
     }
 
     /// For a driver that speaks HTTP/2 or does not.

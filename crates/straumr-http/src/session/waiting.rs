@@ -1,9 +1,10 @@
 //! The checkouts that would take a place on any connection of one route.
 use super::*;
 use std::{
-    sync::{Mutex, MutexGuard, PoisonError, Weak},
+    sync::{MutexGuard, Weak},
     task::Waker,
 };
+use straumr_base::Lock;
 
 /// Shared by the callers that wait and by the connections of the route, those
 /// that come later too, so no connection has to be told who waits for it.
@@ -31,7 +32,7 @@ use std::{
 ///
 /// This lock is the last in the order: pool, slots, capacity, waiting.
 #[derive(Default)]
-pub(crate) struct Waiting(Mutex<Table>);
+pub(crate) struct Waiting(Lock<Table>);
 
 #[derive(Default)]
 struct Table {
@@ -160,7 +161,7 @@ impl Drop for Calls {
 
 impl Waiting {
     fn lock(&self) -> MutexGuard<'_, Table> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.0.lock()
     }
 
     /// The caller can use connections that came into the pool after `after`. Zero is

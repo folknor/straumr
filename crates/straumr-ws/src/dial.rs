@@ -681,10 +681,10 @@ pub(crate) mod blocking {
     use super::*;
     use crate::blocking::{Punctual, Sealed, WebSocket};
     use std::{
-        sync::{Mutex, PoisonError},
         task::{Wake, Waker, ready},
         time::Instant,
     };
+    use straumr_base::Lock;
     use straumr_time::{Deadline, Until, Waits, Watch, Way};
 
     /// Opens a connection to a `ws://` or `wss://` URL and returns it ready
@@ -782,7 +782,7 @@ pub(crate) mod blocking {
     /// Counts what wakes the polls that are made while nothing may wait. Nobody
     /// polls or wakes anything with this locked.
     #[derive(Default)]
-    struct Wakes(Mutex<Count>);
+    struct Wakes(Lock<Count>);
     #[derive(Default)]
     struct Count {
         wakes: u64,
@@ -793,7 +793,7 @@ pub(crate) mod blocking {
 
     impl Wakes {
         fn with<T>(&self, look: impl FnOnce(&mut Count) -> T) -> T {
-            look(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner))
+            look(&mut self.0.lock())
         }
 
         fn count(&self) -> u64 {

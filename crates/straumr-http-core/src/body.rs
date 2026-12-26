@@ -34,9 +34,9 @@ impl BodyToken {
         }
         #[cfg(not(target_has_atomic = "64"))]
         {
-            use std::sync::{Mutex, PoisonError};
-            static NEXT: Mutex<u64> = Mutex::new(0);
-            let mut next = NEXT.lock().unwrap_or_else(PoisonError::into_inner);
+            use straumr_base::Lock;
+            static NEXT: Lock<u64> = Lock::new(0);
+            let mut next = NEXT.lock();
             let token = Self(*next);
             *next = next.checked_add(1).ok_or(EXHAUSTED)?;
             Ok(token)

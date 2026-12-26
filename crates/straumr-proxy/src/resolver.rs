@@ -9,12 +9,8 @@ use crate::{
     work::{Allowance, Flight, Runner},
 };
 use futures_lite::future::block_on;
-use std::{
-    ffi::OsString,
-    fmt,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{ffi::OsString, fmt, sync::Arc, time::Duration};
+use straumr_base::Lock;
 use straumr_http::Cutoff;
 
 /// An environment variable that selects a proxy, in the spelling that was found.
@@ -176,7 +172,7 @@ enum Settings {
     Fixed(Box<SystemSettings>),
     Live {
         reader: Arc<SettingsReader>,
-        read: Mutex<Arc<SettingsRead>>,
+        read: Lock<Arc<SettingsRead>>,
     },
 }
 impl System {
@@ -433,7 +429,7 @@ impl Resolver {
         let mut expired = None;
         let entry = {
             let now = self.0.clock.now();
-            let mut read = crate::util::lock(read);
+            let mut read = read.lock();
             if read.done().is_some_and(|(at, reading)| {
                 reading
                     .ttl
@@ -791,7 +787,7 @@ impl ResolverBuilder {
         } else {
             let live = |reader| Settings::Live {
                 reader,
-                read: Mutex::default(),
+                read: Lock::default(),
             };
             let source = match self.source {
                 SettingsSource::Disabled => unreachable!("handled with the environment"),
@@ -902,7 +898,7 @@ fn environment(vars: &EnvironmentSnapshot, ignore_case: bool) -> Table {
 mod tests {
     use super::*;
     use crate::Origin;
-    use std::time::Instant;
+    use std::{sync::Mutex, time::Instant};
 
     fn show(result: Result<Vec<Route>>) -> String {
         match result {

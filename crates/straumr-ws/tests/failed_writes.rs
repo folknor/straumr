@@ -11,7 +11,7 @@ use std::{
     },
     thread,
 };
-use straumr_diagnostics::SaidByPeer;
+use straumr_base::SaidByPeer;
 use straumr_test_support::{Peer, patience};
 use straumr_tls::{
     TlsStream,

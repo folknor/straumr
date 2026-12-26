@@ -42,7 +42,7 @@ extern crate alloc;
 // straumr-http-core's, shared with the client; this crate adds the drivers.
 pub use clock::Clocks;
 use std::time::Duration;
-pub use straumr_diagnostics::WithCauses;
+pub use straumr_base::WithCauses;
 pub use straumr_http_core::{
     BodyFraming, BodyLimit, Bytes, FinalStatus, Limits, Method, OwnedRequestHead, PeerError,
     RefusalStatus, RequestHead, Response, UsageError, Version,
@@ -348,21 +348,9 @@ impl TcpOptions {
     /// warn of nothing anybody can change. The caps are hours or weeks long and
     /// harmless, and the options say so themselves.
     ///
-    /// A connection that is over takes no option on macOS, see [`refused_as_over`]. There
-    /// it goes on without them, and the next call on it says what has become of it,
-    /// as on the other systems.
+    /// A connection that is over takes no option on macOS. There it goes on without them.
     fn apply(self, socket: &socket2::SockRef<'_>, write_timeout: Duration) -> std::io::Result<()> {
-        match self.set(socket, write_timeout) {
-            Err(error)
-                if refused_as_over(&error)
-                    // From TCP itself, which has let go of the connection.
-                    || cfg!(target_vendor = "apple")
-                        && error.kind() == std::io::ErrorKind::ConnectionReset =>
-            {
-                Ok(())
-            }
-            result => result,
-        }
+        straumr_time::sockets::unless_over(self.set(socket, write_timeout))
     }
 
     /// macOS takes every value that can be set here.
@@ -388,14 +376,6 @@ impl TcpOptions {
         let _ = write_timeout;
         Ok(())
     }
-}
-
-/// Whether a valid socket option was refused because the connection is over. macOS
-/// says `EINVAL` to every option of a socket that is shut in both directions, which
-/// a reset by the peer does too. Input that came before that can still be read. It is
-/// taken for granted that no filter of the network says the same to a valid one.
-fn refused_as_over(error: &std::io::Error) -> bool {
-    cfg!(target_vendor = "apple") && error.kind() == std::io::ErrorKind::InvalidInput
 }
 
 /// Bias the value so socket2's truncation to whole ticks rounds up.

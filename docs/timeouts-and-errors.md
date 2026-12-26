@@ -329,9 +329,8 @@ fn report(error: &straumr_http::Error) {
 ```
 
 `WithCauses` takes any error and writes `{}` of it and of each `source()`, separated by
-`: `. For a `Box<dyn Error>`, write `WithCauses(&*boxed)`. Every straumr crate has the same
-type at its root except `straumr-http-core` and `straumr-time`; with one of those alone, use
-`straumr_diagnostics::WithCauses`. What is not a cause is not in the text: the origin of an
+`: `. For a `Box<dyn Error>`, write `WithCauses(&*boxed)`. Every straumr crate with
+errors of its own has the same type at its root. It is `straumr_base::WithCauses`. What is not a cause is not in the text: the origin of an
 HTTP request (`origin()`), attempts and routes before the last one (`lost_attempts()`,
 `earlier`), and the host of an SFTP session, which no error has.
 
@@ -344,7 +343,7 @@ HTTP request (`origin()`), attempts and routes before the last one (`lost_attemp
   prints the same. Print the chain only where all of that may go. The outer straumr
   error alone, as `{error}`, quotes nobody else.
 - **`Debug` of a straumr error stays safe for logs.** It omits the same, and shows a foreign
-  payload inside an `io::Error` as its `io::ErrorKind` only, unless you have vouched for it
+  payload inside an `io::Error`, however deep, as its `io::ErrorKind` only, unless you have vouched for it
   with `straumr_http::Error::with_plain_source`. `source()` keeps the original error. The
   `Debug` of an `io::Error` itself shows its payload.
 - **Branch on types and accessors, not strings.**
@@ -360,7 +359,7 @@ HTTP request (`origin()`), attempts and routes before the last one (`lost_attemp
     transport failure beneath TLS (for example, proxy TLS beneath origin TLS).
     `peer_alert()` on the TLS error gives the alert, if one of the peer ended the connection.
     Code that does not depend on `straumr-tls` can ask the payload with
-    `straumr_diagnostics::SaidByPeer::marks`.
+    `straumr_base::SaidByPeer::marks`.
   - `straumr-proxy`: `ConnectError` carries the terminal `error`, `route`
     (`RouteTaken`), and `earlier` `FailedRoute`s.
   - `straumr-server`: `FailureCause` and `Phase` on `ConnectionError` and

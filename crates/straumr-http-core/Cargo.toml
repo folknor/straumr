@@ -21,6 +21,7 @@ client = []
 [dependencies]
 bytes.workspace = true
 http.workspace = true
+straumr-base.workspace = true
 
 [dev-dependencies]
 httparse.workspace = true

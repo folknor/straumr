@@ -1,11 +1,7 @@
 //! The client's connection slots: who holds each one, and who waits for one.
 use super::*;
-use std::{
-    collections::VecDeque,
-    future::poll_fn,
-    sync::{Mutex, MutexGuard, PoisonError},
-    task::Waker,
-};
+use std::{collections::VecDeque, future::poll_fn, sync::MutexGuard, task::Waker};
+use straumr_base::{Lock, panics::wake_all};
 
 /// Every connection holds a slot from its dial until its pump and its socket
 /// are gone, which is some time after it stopped taking requests.
@@ -19,7 +15,7 @@ use std::{
 /// Locks are taken in the order pool, slots, capacity, waiting.
 pub(crate) struct Slots {
     max: usize,
-    table: Mutex<Table>,
+    table: Lock<Table>,
 }
 
 #[derive(Default)]
@@ -41,12 +37,12 @@ impl Slots {
     pub(crate) fn new(max: usize) -> Arc<Self> {
         Arc::new(Self {
             max,
-            table: Mutex::default(),
+            table: Lock::default(),
         })
     }
 
     fn lock(&self) -> MutexGuard<'_, Table> {
-        self.table.lock().unwrap_or_else(PoisonError::into_inner)
+        self.table.lock()
     }
 
     /// A free slot, or a wait for one that is on its way back and that nobody
@@ -144,9 +140,7 @@ impl Drop for Slot {
         }
         drop(table);
         drop(served);
-        if let Some((_, Some(waker))) = next {
-            waker.wake();
-        }
+        wake_all(next.and_then(|(_, waker)| waker));
     }
 }
 
@@ -165,6 +159,32 @@ mod tests {
         fn wake(self: Arc<Self>) {
             self.0.store(true, SeqCst);
         }
+    }
+
+    /// This can run while a connection unwinds, where another panic would end the process.
+    #[test]
+    fn a_waker_that_panics_is_not_heard_of_where_the_slot_goes() {
+        struct Bad;
+        impl std::task::Wake for Bad {
+            fn wake(self: Arc<Self>) {
+                panic!("a waker that panics");
+            }
+        }
+        let slots = Slots::new(1);
+        let held = slots.claim().unwrap();
+        // Its connection takes no more requests.
+        let (entry, _, _line) = Entry::open(1, None, None);
+        held.serve(entry.capacity());
+        drop(entry);
+        let next = slots.claim().unwrap();
+        {
+            let mut wait = std::pin::pin!(next.wait());
+            let waker = Arc::new(Bad).into();
+            let first = wait.as_mut().poll(&mut Context::from_waker(&waker));
+            assert!(first.is_pending());
+        }
+        drop(held);
+        assert!(next.granted());
     }
 
     #[test]

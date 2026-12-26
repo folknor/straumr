@@ -9,7 +9,6 @@
 //! Work that begins cannot be stopped. A handshake that is given up leaves it behind, and a
 //! check that hangs keeps its thread and its session until it returns. So [`Checks`] counts
 //! the checks, and refuses one more before it could be the next to hang.
-use super::failure::contain;
 use super::reactorless::promise;
 use crate::tls::{Readiness, VerifierUnavailable};
 use alloc::boxed::Box;
@@ -18,8 +17,9 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::time::Duration;
 use std::io;
-use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::{MutexGuard, mpsc};
 use std::thread::ThreadId;
+use straumr_base::{Lock, panics::contain};
 
 type Job = Box<dyn FnOnce() + Send>;
 
@@ -32,7 +32,7 @@ static CREW: Crew = Crew::new(IDLE);
 /// soon after its handshake.
 struct Crew {
     /// Threads without work, newest last.
-    idle: Mutex<Vec<Hand>>,
+    idle: Lock<Vec<Hand>>,
     patience: Duration,
 }
 
@@ -46,13 +46,13 @@ struct Hand {
 impl Crew {
     const fn new(patience: Duration) -> Self {
         Self {
-            idle: Mutex::new(Vec::new()),
+            idle: Lock::new(Vec::new()),
             patience,
         }
     }
 
     fn idle(&self) -> MutexGuard<'_, Vec<Hand>> {
-        self.idle.lock().unwrap_or_else(PoisonError::into_inner)
+        self.idle.lock()
     }
 
     /// Takes a thread, or starts one. Only that can fail, and there is no job yet that
@@ -111,7 +111,7 @@ impl Hand {
 /// can tell which part leads to the verifier. It is held until the engine has returned, and
 /// what it left behind is gone or somebody's.
 struct Checks {
-    load: Mutex<Load>,
+    load: Lock<Load>,
     /// Waited for or not.
     at_once: usize,
     /// With this many that nobody waits for, no other gets a place. More can come of those
@@ -139,14 +139,14 @@ impl Checks {
             abandoned: 0,
         };
         Self {
-            load: Mutex::new(load),
+            load: Lock::new(load),
             at_once,
             abandoned,
         }
     }
 
     fn load(&self) -> MutexGuard<'_, Load> {
-        self.load.lock().unwrap_or_else(PoisonError::into_inner)
+        self.load.lock()
     }
 
     fn take(&'static self) -> Result<Place, VerifierLimit> {
@@ -514,7 +514,7 @@ mod tests {
     }
 
     /// An executor that polls its only task right inside `wake`.
-    struct Inline(Mutex<Option<Task>>);
+    struct Inline(std::sync::Mutex<Option<Task>>);
     impl Wake for Inline {
         fn wake(self: Arc<Self>) {
             let mut task = self.0.lock().unwrap();
@@ -552,7 +552,7 @@ mod tests {
                     pause(Duration::from_millis(1)).await.unwrap();
                     done.send([first, inside, second, after]).unwrap();
                 };
-                Inline(Mutex::new(Some(Box::pin(task))))
+                Inline(std::sync::Mutex::new(Some(Box::pin(task))))
             });
             executor.wake();
             go.send(()).unwrap();

@@ -438,7 +438,7 @@ impl Waits {
     }
 }
 
-struct NoRoom(Arc<()>, Option<Mark>);
+pub(crate) struct NoRoom(Arc<()>, Option<Mark>);
 
 impl fmt::Display for NoRoom {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -456,7 +456,7 @@ impl std::error::Error for NoRoom {}
 
 /// The payload of a read that a bound has ended.
 #[derive(Debug)]
-struct Nothing(Mark);
+pub(crate) struct Nothing(Mark);
 
 impl fmt::Display for Nothing {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

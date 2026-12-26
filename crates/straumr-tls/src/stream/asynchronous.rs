@@ -3,7 +3,6 @@
 //! thin shells over it, so a stream built over a tokio transport implements
 //! tokio's traits and one over a futures-io transport implements those.
 use super::crew::{Reserved, wait_ready};
-use super::failure::contain;
 use super::reactorless::pause;
 use super::*;
 use crate::tls::Readiness;
@@ -17,6 +16,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     task::Wake,
 };
+use straumr_base::panics::{contain, discard, run_both};
 
 /// How the driver reaches a transport of type `S`.
 pub(super) trait Wire<S> {
@@ -133,19 +133,9 @@ impl Wake for Both {
     }
     fn wake_by_ref(self: &alloc::sync::Arc<Self>) {
         let [first, second] = &self.0;
+        // The second is somebody else's only wake, while the first can be that of a task
+        // that is long gone.
         run_both(|| first.wake_by_ref(), || second.wake_by_ref());
-    }
-}
-
-/// Runs both, whatever the first does: the second is somebody else's only wake,
-/// while the first can be that of a task that is long gone. The first panic goes on.
-fn run_both(first: impl FnOnce(), second: impl FnOnce()) {
-    match catch_unwind(AssertUnwindSafe(first)) {
-        Ok(()) => second(),
-        Err(panic) => {
-            contain(second);
-            resume_unwind(panic);
-        }
     }
 }
 
@@ -443,6 +433,7 @@ impl<S> TlsStream<S> {
         let standing = |s: &Self| (s.input.is_set(), s.output.is_set(), s.writes_open());
         let before = standing(self);
         self.waiting.moved = false;
+        // panic: goes on, once the stream has ended and both sides know.
         let result = match catch_unwind(AssertUnwindSafe(|| poll(self, cx))) {
             Ok(result) => result,
             Err(panic) => {
@@ -457,7 +448,8 @@ impl<S> TlsStream<S> {
                         other.waker.wake();
                     }
                 });
-                contain(|| drop(own));
+                discard(own);
+                // panic: goes on.
                 resume_unwind(panic);
             }
         };

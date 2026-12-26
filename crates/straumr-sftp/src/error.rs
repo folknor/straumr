@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::{fmt, io};
 
+use straumr_base::{Known, Shown};
 use straumr_crypto::rng::RngError;
 
 use crate::RemotePath;
@@ -180,8 +181,8 @@ impl fmt::Display for LocalOp {
 /// An I/O error that is the cause of another. It is the original one, and can be
 /// shared.
 ///
-/// `Debug` shows only the kind of one that was made around some other error,
-/// since what that quotes is not known here. The payload is there for who asks
+/// `Debug` shows only the kind of one that was made around some other error, unless
+/// that is known to quote nobody. The payload is there for who asks
 /// with `get_ref()`.
 #[derive(Clone)]
 pub struct IoCause(Arc<io::Error>);
@@ -208,13 +209,17 @@ impl std::ops::Deref for IoCause {
 
 impl fmt::Debug for IoCause {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.0.get_ref().is_none() {
-            return self.0.fmt(f);
-        }
-        f.debug_struct("Custom")
-            .field("kind", &self.0.kind())
-            .finish_non_exhaustive()
+        Shown::new(&*self.0, known).fmt(f)
     }
+}
+
+/// The errors that a cause can hold and that quote nobody, for [`Shown`].
+///
+/// [`Error`] is not among them: it holds paths, and what the server and `ssh` said.
+fn known<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<Known<'a>> {
+    Known::plain::<InvalidConfig>(error)
+        .or_else(|| straumr_crypto::known(error))
+        .or_else(|| straumr_time::known(error))
 }
 
 /// How the server broke the protocol.
@@ -552,7 +557,7 @@ impl fmt::Display for RequiredBy {
 ///
 /// It never holds the value, a path included: a password or a whole URL can
 /// end up in any setting by mistake.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct InvalidConfig {
     setting: Setting,
     fault: SettingFault,
@@ -570,16 +575,6 @@ impl InvalidConfig {
     /// around it, is what the system said.
     pub fn fault(&self) -> SettingFault {
         self.fault
-    }
-}
-
-impl fmt::Debug for InvalidConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("InvalidConfig")
-            .field("setting", &self.setting)
-            .field("fault", &self.fault)
-            .field("source", &self.source.as_ref().map(|source| source.kind()))
-            .finish()
     }
 }
 

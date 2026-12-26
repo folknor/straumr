@@ -14,7 +14,7 @@ use crate::{
     BodyLimit, Phase,
     events::{Owing, WeakSink},
     exchange::{Reading, Writing},
-    failure::Shown,
+    failure::shown,
     time::Deadline,
 };
 use futures_lite::{
@@ -31,13 +31,14 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     pin::Pin,
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError, Weak,
+        Arc, MutexGuard, Weak,
         atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     task::{Context, Poll, ready},
     time::{Duration, Instant},
 };
+use straumr_base::{Lock, panics::discard};
 
 /// Counts running synchronous calls against a limit, without a queue. The
 /// limit is the app's, not a server's: every server sharing the app shares
@@ -146,15 +147,6 @@ pub(crate) fn lend<T>(leave: Leave, call: impl FnOnce() -> T) -> T {
     call()
 }
 
-/// Run somebody else's code where its panic would hit the wrong one. The panic
-/// hook has told of it. What it was thrown with is not dropped: that is the
-/// same code, and may panic again.
-pub(super) fn contained(call: impl FnOnce()) {
-    if let Err(payload) = catch_unwind(AssertUnwindSafe(call)) {
-        std::mem::forget(payload);
-    }
-}
-
 pub(crate) type Job = Box<dyn FnOnce() + Send>;
 
 /// The threads a server runs its work on: connections handed over by the
@@ -179,12 +171,12 @@ struct Pool {
     idle_timeout: Duration,
     /// Threads waiting for work, newest last. One that waits and is not
     /// listed belongs to a [`Reserved`].
-    spare: Mutex<Vec<Spare>>,
+    spare: Lock<Vec<Spare>>,
     ids: AtomicU64,
     /// Those of the server whose threads these are. The process-wide default has none.
     events: WeakSink,
     /// The last thread that was asked for did not start.
-    refusing: Mutex<bool>,
+    refusing: Lock<bool>,
     /// No thread can be started, as on a system that has run out of them.
     #[cfg(test)]
     barren: std::sync::atomic::AtomicBool,
@@ -225,10 +217,10 @@ impl Threads {
     pub(crate) fn of_server(idle_timeout: Duration, events: WeakSink) -> Self {
         Self(Arc::new(Pool {
             idle_timeout,
-            spare: Mutex::default(),
+            spare: Lock::default(),
             ids: AtomicU64::new(0),
             events,
-            refusing: Mutex::default(),
+            refusing: Lock::default(),
             #[cfg(test)]
             barren: false.into(),
         }))
@@ -243,7 +235,7 @@ impl Threads {
         SHARED.clone()
     }
     fn spare(&self) -> MutexGuard<'_, Vec<Spare>> {
-        self.0.spare.lock().unwrap_or_else(PoisonError::into_inner)
+        self.0.spare.lock()
     }
     /// List a thread that is idle from now on.
     fn rest(&self, worker: Worker, notify: bool) -> Deadline {
@@ -280,11 +272,7 @@ impl Threads {
     }
     fn start(&self) -> io::Result<Worker> {
         let started = self.spawn();
-        let mut refusing = self
-            .0
-            .refusing
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut refusing = self.0.refusing.lock();
         let before = std::mem::replace(&mut *refusing, started.is_err());
         if !before && let Err(error) = &started {
             // Under the lock, so that the events are in the order of the streaks.
@@ -478,7 +466,7 @@ impl std::fmt::Debug for NoWorker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Full => f.write_str("Full"),
-            Self::NoThread(error) => f.debug_tuple("NoThread").field(&Shown(error)).finish(),
+            Self::NoThread(error) => f.debug_tuple("NoThread").field(&shown(error)).finish(),
         }
     }
 }
@@ -527,6 +515,7 @@ impl Panicked {
     /// As if the work had run in place. Whoever catches it from here on has
     /// heard of it.
     fn resume(mut self) -> ! {
+        // panic: goes on.
         resume_unwind(self.payload.take().expect("taken only here"))
     }
 }
@@ -538,7 +527,7 @@ impl Drop for Panicked {
         self.owing.panicked(self.phase);
         // It is the application's, and this may run in the middle of another
         // panic, where a second one would end the process.
-        contained(|| drop(payload));
+        discard(payload);
     }
 }
 /// Do a job on a worker for whoever has the other end of `tx`, unless nobody
@@ -554,6 +543,7 @@ fn perform<T, W>(
     job: impl FnOnce(&mut W) -> T,
 ) {
     // A job that is not done is dropped in here, which may panic as well.
+    // panic: goes to whoever waits, or is dropped by `Panicked`.
     let done = catch_unwind(AssertUnwindSafe(|| {
         let job = job;
         (!tx.is_closed()).then(|| job(&mut with))
@@ -573,6 +563,7 @@ fn perform<T, W>(
     drop(with);
     if panicked {
         // Whatever the job left in this thread's locals goes with the thread.
+        // panic: has been handed on, and this one only ends the thread.
         resume_unwind(Box::new(()));
     }
 }
@@ -1166,7 +1157,7 @@ fn either_signal_ends_a_wait_for_both() {
 /// from `free` giving its message until the reader gives that back. `ready`
 /// lets the reader take the block, and the lock decides what is in it by then.
 struct PipeWriter {
-    block: Arc<Mutex<Vec<u8>>>,
+    block: Arc<Lock<Vec<u8>>>,
     ready: async_channel::Sender<()>,
     free: async_channel::Receiver<()>,
     buf: Vec<u8>,
@@ -1189,7 +1180,7 @@ impl PipeWriter {
         if n == BLOCK || self.joins.is_none_or(|owed| owed.ends_within(n)) {
             return false;
         }
-        let mut block = lock(&self.block);
+        let mut block = self.block.lock();
         if block.is_empty() || block.len() + n > BLOCK {
             return false;
         }
@@ -1200,16 +1191,13 @@ impl PipeWriter {
     fn publish(&mut self) -> io::Result<()> {
         let free = self.free.recv_blocking();
         free.map_err(|_| self.writing.error())?;
-        std::mem::swap(&mut *lock(&self.block), &mut self.buf);
+        std::mem::swap(&mut *self.block.lock(), &mut self.buf);
         // The message that there is room outlives the reader that sent it.
         self.ready.try_send(()).map_err(|refused| {
             debug_assert!(refused.is_closed(), "two blocks under way");
             self.writing.error()
         })
     }
-}
-fn lock(block: &Mutex<Vec<u8>>) -> MutexGuard<'_, Vec<u8>> {
-    block.lock().unwrap_or_else(PoisonError::into_inner)
 }
 impl Write for PipeWriter {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
@@ -1255,7 +1243,7 @@ impl BodySink for PipeWriter {
 struct Piped {
     /// First, see there.
     _reading: Reading,
-    block: Arc<Mutex<Vec<u8>>>,
+    block: Arc<Lock<Vec<u8>>>,
     ready: Pin<Box<async_channel::Receiver<()>>>,
     free: async_channel::Sender<()>,
     current: Cursor<Vec<u8>>,
@@ -1281,7 +1269,7 @@ impl AsyncRead for Piped {
             // The spent block goes back to be filled again.
             let mut spent = std::mem::take(self.current.get_mut());
             spent.clear();
-            std::mem::swap(&mut *lock(&self.block), &mut spent);
+            std::mem::swap(&mut *self.block.lock(), &mut spent);
             self.current = Cursor::new(spent);
             // A worker that is done wants no answer to its last block.
             let told = self.free.try_send(());
@@ -1295,7 +1283,7 @@ fn ends(
     (reading, writing): (Reading, Writing),
     end: async_channel::Receiver<Checking>,
 ) -> (PipeWriter, Piped) {
-    let block = Arc::<Mutex<_>>::default();
+    let block = Arc::<Lock<_>>::default();
     let (ready_tx, ready_rx) = async_channel::bounded(1);
     let (free_tx, free_rx) = async_channel::bounded(1);
     free_tx.try_send(()).expect("a new channel has room");

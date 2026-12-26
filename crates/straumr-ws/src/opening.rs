@@ -248,7 +248,7 @@ pub(crate) async fn drive_client(
 fn ended_by_peer(error: &io::Error) -> bool {
     error
         .get_ref()
-        .is_some_and(|payload| straumr_diagnostics::SaidByPeer::marks(payload))
+        .is_some_and(|payload| straumr_base::SaidByPeer::marks(payload))
 }
 
 pub(crate) async fn send(io: &mut impl OpeningIo, mut bytes: &[u8]) -> io::Result<()> {

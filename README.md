@@ -118,6 +118,7 @@ verification on Windows and macOS via `SystemTrust` /
 | [straumr-http-core](crates/straumr-http-core) | HTTP/1.1 and HTTP/2 grammar and sans-IO engines shared by the client and server |
 | [straumr-time](crates/straumr-time) | Timeout and deadline rules shared by the stack, plus a blocking timed socket |
 | [straumr-diagnostics](crates/straumr-diagnostics) | Structured events from the networking crates, for an observer or the `log` crate |
+| [straumr-base](crates/straumr-base) | The printing of an error with its causes, and what else the other crates share |
 
 ## Guides
 
@@ -142,8 +143,8 @@ counts, error kinds) and no peer-provided text, credentials, URLs, paths, or
 bodies.
 
 **Errors.** An error describes one layer, and what caused it is in its `source()`. Log it
-as `WithCauses(&error)`, which every crate with errors exports, except `straumr-http-core`,
-and which prints the whole chain. See
+as `WithCauses(&error)`, which every crate with errors exports, and which prints the whole
+chain. See
 [Reading errors](docs/timeouts-and-errors.md#reading-errors).
 
 ## Platforms and Rust version

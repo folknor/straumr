@@ -807,6 +807,9 @@ async fn zero_linger_still_finishes_the_response() {
     assert!(response.starts_with(b"HTTP/1.1 403 "));
 }
 
+/// The tasks of connections that ended with a panic themselves. One test here has any.
+static TASKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// The connections that panicked, by the listener number of each test. Call it
 /// before the panic as well, so that somebody listens.
 fn panics(listener: usize) -> Vec<(u64, straumr_diagnostics::ServerPhase)> {
@@ -823,6 +826,9 @@ fn panics(listener: usize) -> Vec<(u64, straumr_diagnostics::ServerPhase)> {
             } = event
             {
                 SEEN.lock().unwrap().push((listener, id, phase));
+            }
+            if event == Event::ServerTaskPanicked {
+                TASKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
         })
         .expect("test observer is the only observer in this binary");
@@ -928,6 +934,74 @@ fn a_panic_is_reported_once_whenever_its_waiter_leaves() {
         }
         assert_eq!(panics(LISTENER), expected);
     }
+}
+
+/// What something panicked with panics as well when it is dropped, and is not heard of outside
+/// of the connection: a handler, and an error that a session returned and that nobody listens
+/// for, which goes in the connection's task when all else is done.
+#[tokio::test(flavor = "current_thread")]
+async fn a_panic_whose_payload_panics_ends_only_its_connection() {
+    use std::sync::atomic::Ordering::SeqCst;
+    const LISTENER: usize = 0;
+    const SWITCH: &[u8] =
+        b"GET /up HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: demo\r\n\r\n";
+    struct Bomb;
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            panic!("test payload panic");
+        }
+    }
+    #[derive(Debug)]
+    struct Failed;
+    impl std::fmt::Display for Failed {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("test session")
+        }
+    }
+    impl std::error::Error for Failed {}
+    impl Drop for Failed {
+        fn drop(&mut self) {
+            std::panic::panic_any(Bomb);
+        }
+    }
+    let mut app = App::default();
+    app.route(straumr_server::Method::GET, "/", BodyLimit(0), |_| async {
+        std::panic::panic_any(Bomb) as Response
+    });
+    app.route(
+        straumr_server::Method::GET,
+        "/up",
+        BodyLimit(0),
+        |_| async {
+            Reply::takeover_tokio(Response::switching_protocols("demo"), |_| async {
+                Err(io::Error::other(Failed))
+            })
+        },
+    );
+    let before = panics(LISTENER).len();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, rx) = oneshot::channel();
+    let task = tokio::spawn(Server::new(app).tcp(listener, async { rx.await.unwrap() }));
+    for (request, tasks) in [(GET, 0), (SWITCH, 1), (GET, 1)] {
+        let mut peer = TcpStream::connect(addr).await.unwrap();
+        peer.write_all(request).await.unwrap();
+        let mut out = Vec::new();
+        // Closed with nothing said, or reset.
+        let read = timeout(LONG, peer.read_to_end(&mut out)).await.unwrap();
+        assert!(read.is_err() || out.is_empty() || request == SWITCH);
+        timeout(LONG, async {
+            while TASKS.load(SeqCst) < tasks {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the task of the connection is told of");
+        assert_eq!(TASKS.load(SeqCst), tasks);
+    }
+    assert!(panics(LISTENER).len() >= before + 2);
+    stop.send(()).unwrap();
+    timeout(LONG, task).await.unwrap().unwrap().unwrap();
 }
 
 /// The connection ends while a worker runs a body, one that should be empty or

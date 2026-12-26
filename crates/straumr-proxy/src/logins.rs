@@ -7,12 +7,13 @@ use crate::{
 use async_lock::{Mutex as Gate, MutexGuardArc};
 use std::{
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, MutexGuard,
         atomic::{AtomicBool, Ordering::SeqCst},
     },
     task::Poll,
     time::Duration,
 };
+use straumr_base::Lock;
 use straumr_http::{Clock, Cutoff};
 
 #[derive(PartialEq, Eq)]
@@ -38,7 +39,7 @@ struct Login {
     not_before: Option<Cutoff>,
 }
 struct Entry {
-    login: Mutex<Login>,
+    login: Lock<Login>,
     /// Has its own lock, under which one reply is judged as a whole. Whether the
     /// renewals are exhausted is there and nowhere else.
     nonces: Arc<Nonces>,
@@ -46,7 +47,7 @@ struct Entry {
 }
 impl Entry {
     fn lock(&self) -> MutexGuard<'_, Login> {
-        crate::util::lock(&self.login)
+        self.login.lock()
     }
     /// The login, unless its credentials are not to be sent.
     fn usable(&self) -> Result<MutexGuard<'_, Login>> {
@@ -88,13 +89,13 @@ pub(crate) struct Logins {
     /// Times every backoff. Each is made by one attempt and waited for by
     /// another, whose own clocks may differ.
     clock: Arc<dyn Clock>,
-    list: Mutex<Vec<(Key, Arc<Entry>)>>,
+    list: Lock<Vec<(Key, Arc<Entry>)>>,
 }
 impl Logins {
     pub fn new(clock: Arc<dyn Clock>) -> Self {
         Self {
             clock,
-            list: Mutex::default(),
+            list: Lock::default(),
         }
     }
     fn entry(&self, proxy: &Proxy) -> Result<Option<Arc<Entry>>> {
@@ -106,7 +107,7 @@ impl Logins {
             login: login.clone(),
         };
         let now = self.clock.now();
-        let mut list = crate::util::lock(&self.list);
+        let mut list = self.list.lock();
         if let Some((_, entry)) = list.iter().find(|(k, _)| *k == key) {
             return Ok(Some(std::sync::Arc::<_>::clone(entry)));
         }
@@ -122,7 +123,7 @@ impl Logins {
             return Err(Error::LoginCapacity);
         }
         let entry = Arc::new(Entry {
-            login: Mutex::new(Login {
+            login: Lock::new(Login {
                 state: State::Unknown,
                 doubts: 0,
                 not_before: None,
@@ -137,13 +138,15 @@ impl Logins {
         let Some(credentials) = remembered(proxy) else {
             return false;
         };
-        crate::util::lock(&self.list)
+        self.list
+            .lock()
             .iter()
             .find(|(key, _)| key.address.matches(proxy) && &key.login == credentials)
             .is_some_and(|(_, entry)| entry.usable().is_err())
     }
     pub fn refusal_count(&self) -> usize {
-        crate::util::lock(&self.list)
+        self.list
+            .lock()
             .iter()
             .filter(|(_, entry)| entry.usable().is_err())
             .count()
@@ -152,7 +155,7 @@ impl Logins {
         let Some(login) = remembered(proxy) else {
             return false;
         };
-        let mut list = crate::util::lock(&self.list);
+        let mut list = self.list.lock();
         let Some(index) = list.iter().position(|(key, entry)| {
             key.address.matches(proxy) && &key.login == login && entry.usable().is_err()
         }) else {
@@ -173,7 +176,7 @@ impl Logins {
     /// An attempt that began before this keeps its old entry, so a refusal it
     /// still receives cannot undo the clearing.
     pub fn clear(&self) {
-        crate::util::lock(&self.list).clear();
+        self.list.lock().clear();
     }
     /// Wait for permission to send the credentials of a proxy. None when it
     /// has none that need one.
@@ -348,6 +351,7 @@ mod tests {
     use super::*;
     use crate::tuning::{LOGIN_BACKOFF, LOGIN_CAPACITY, LOGIN_SWEEP};
     use futures_lite::future::{block_on, poll_once};
+    use std::sync::Mutex;
     use straumr_http::Deadline;
 
     fn system() -> Logins {
@@ -710,7 +714,7 @@ mod tests {
         for i in 2..4 * LOGIN_SWEEP {
             logins.nonces(&proxy(i));
         }
-        assert!(crate::util::lock(&logins.list).len() <= LOGIN_SWEEP);
+        assert!(logins.list.lock().len() <= LOGIN_SWEEP);
         assert!(logins.nonces(&wants).wants_digest());
         assert!(logins.nonces(&spent).is_spent());
         for i in 4 * LOGIN_SWEEP..4 * LOGIN_SWEEP + LOGIN_CAPACITY {

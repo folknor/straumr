@@ -11,11 +11,8 @@ use crate::{
     tuning::pac as limits,
     work::{Allowance, Flight, Runner},
 };
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{collections::HashMap, sync::Arc, time::Duration};
+use straumr_base::Lock;
 use straumr_http::Cutoff;
 
 /// What became of a source, and at which candidate if it was searched for.
@@ -112,7 +109,7 @@ impl Loaded {
 }
 type CachedScript = Arc<Flight<Judged>>;
 pub(in crate::pac) struct Cache {
-    entries: Mutex<HashMap<Source, CachedScript>>,
+    entries: Lock<HashMap<Source, CachedScript>>,
     /// Of each script.
     runtime: Runtime,
     script_ttl: Duration,
@@ -132,7 +129,7 @@ impl Cache {
             failure_ttl,
         } = tuning;
         Self {
-            entries: Mutex::default(),
+            entries: Lock::default(),
             runtime: Runtime {
                 clock,
                 tuning: script,
@@ -147,7 +144,7 @@ impl Cache {
     fn entry(&self, source: &Source) -> Result<CachedScript> {
         // The application supplies the clock and can re-enter the resolver.
         let now = self.runtime.clock.now();
-        let mut cache = crate::util::lock(&self.entries);
+        let mut cache = self.entries.lock();
         cache.retain(|_, entry| {
             // Asked first: a load can end, and let go, in between.
             let held = Arc::get_mut(entry).is_none();

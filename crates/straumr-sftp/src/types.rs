@@ -535,14 +535,11 @@ impl Drop for RemoteFile {
             .as_ref()
             .and_then(std::sync::Weak::upgrade)
         {
-            queue
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(DroppedFile {
-                    handle: self.handle.clone(),
-                    path: self.path.clone(),
-                    writes: self.options.writes(),
-                });
+            queue.lock().push(DroppedFile {
+                handle: self.handle.clone(),
+                path: self.path.clone(),
+                writes: self.options.writes(),
+            });
         }
     }
 }

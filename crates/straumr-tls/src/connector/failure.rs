@@ -6,6 +6,7 @@ use crate::{
 use alloc::boxed::Box;
 use core::fmt;
 use std::io;
+use straumr_base::Shown;
 
 /// The payload of every `ureq::Error::Other` that comes from this module.
 ///
@@ -221,24 +222,18 @@ impl<'a> UreqFailure<'a> {
 /// An error that somebody else made may quote anything, so only its kind is shown.
 impl fmt::Debug for UreqFailure<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        struct Shown<'a>(&'a io::Error);
-        impl fmt::Debug for Shown<'_> {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                if self.0.get_ref().is_none() || Error::of(self.0).is_some() {
-                    self.0.fmt(f)
-                } else {
-                    self.0.kind().fmt(f)
-                }
-            }
-        }
+        let shown = |error| Shown::new(error, crate::known);
         match self {
             Self::Timeout(reason) => f.debug_tuple("Timeout").field(reason).finish(),
             Self::ServerName => f.write_str("ServerName"),
-            Self::Lookup(error) => f.debug_tuple("Lookup").field(&error.map(Shown)).finish(),
-            Self::Connection(error) => f.debug_tuple("Connection").field(&Shown(error)).finish(),
+            Self::Lookup(error) => f
+                .debug_tuple("Lookup")
+                .field(&error.map(|error| shown(error)))
+                .finish(),
+            Self::Connection(error) => f.debug_tuple("Connection").field(&shown(*error)).finish(),
             Self::Peer(error) => f.debug_tuple("Peer").field(error).finish(),
             Self::Local(error) => f.debug_tuple("Local").field(error).finish(),
-            Self::Io(error) => f.debug_tuple("Io").field(&Shown(error)).finish(),
+            Self::Io(error) => f.debug_tuple("Io").field(&shown(*error)).finish(),
         }
     }
 }
@@ -325,8 +320,11 @@ mod tests {
             "Peer(BadRecordMac)"
         );
         // One of others knows, and cannot tell us.
-        assert_eq!(kind(whole).unwrap_err(), "Io(Other)");
-        assert_eq!(kind(ureq::Error::Tls("t")).unwrap_err(), "Io(Other)");
+        assert_eq!(kind(whole).unwrap_err(), "Io(Custom { kind: Other, .. })");
+        assert_eq!(
+            kind(ureq::Error::Tls("t")).unwrap_err(),
+            "Io(Custom { kind: Other, .. })"
+        );
         assert!(kind(mac().into()).unwrap_err().starts_with("Io("));
         let late = kind(ureq::Error::Timeout(Timeout::Await100));
         assert_eq!(late.unwrap_err(), "Timeout(Await100)");

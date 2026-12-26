@@ -2,6 +2,7 @@
 use super::error::{AlertDescription, Error};
 use super::pki::{CertificateReason, Fault};
 use alloc::{boxed::Box, sync::Arc};
+use straumr_base::Shown;
 
 /// The peer's certificate was refused.
 ///
@@ -272,27 +273,10 @@ impl Eq for VerifierUnavailable {}
 impl core::fmt::Debug for VerifierUnavailable {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let mut out = f.debug_struct("VerifierUnavailable");
-        let cause = match &self.0 {
-            Why::Failed(cause) => cause,
-            Why::Answered(refusal) => return out.field("answer", refusal).finish(),
+        match &self.0 {
+            Why::Failed(cause) => out.field("cause", &Shown::new(&**cause, crate::known)),
+            Why::Answered(refusal) => out.field("answer", refusal),
         };
-        if let Some(cause) = cause.downcast_ref::<Error>() {
-            out.field("cause", cause);
-        } else if let Some(cause) = cause.downcast_ref::<CertificateError>() {
-            out.field("cause", cause);
-        } else if let Some(cause) = cause.downcast_ref::<std::io::Error>() {
-            // The system's own text, or the kind of somebody else's error.
-            match cause.get_ref() {
-                None => out.field("cause", cause),
-                Some(_) => out.field("kind", &cause.kind()),
-            };
-        } else {
-            #[cfg(feature = "system-trust")]
-            if let Some(cause) = cause.downcast_ref::<crate::PlatformError>() {
-                return out.field("cause", cause).finish();
-            }
-            return out.finish_non_exhaustive();
-        }
         out.finish()
     }
 }

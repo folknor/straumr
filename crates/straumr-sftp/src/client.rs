@@ -17,9 +17,10 @@ mod atomic;
 mod transfer;
 use atomic::Atomic;
 use std::future::poll_fn;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
+use straumr_base::Lock;
 
 use straumr_time::Deadline;
 
@@ -109,7 +110,7 @@ impl<T: Transport> Client<T> {
         transport: T,
         options: SessionOptions,
         deadline: Deadline,
-        ssh: Option<&Mutex<ProcessFailure>>,
+        ssh: Option<&Lock<ProcessFailure>>,
     ) -> Result<Self> {
         let mut client = Self {
             session: Session::new(),
@@ -152,8 +153,7 @@ impl<T: Transport> Client<T> {
                 Err(Error::Connect(failure))
             }
             Err(Error::Closed(failure)) => {
-                let verdict = ssh
-                    .and_then(|ssh| ssh.lock().unwrap_or_else(PoisonError::into_inner).verdict());
+                let verdict = ssh.and_then(|ssh| ssh.lock().verdict());
                 Err(match verdict {
                     Some(Verdict::HostKey) => Error::HostKey(failure),
                     Some(Verdict::Denied) => Error::Authentication(failure),
@@ -480,12 +480,7 @@ impl<T: Transport> Client<T> {
 
     /// Enter the closes of files that were dropped since this was last done.
     fn adopt_dropped_files(&mut self) {
-        let dropped = std::mem::take(
-            &mut *self
-                .dropped_files
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
-        );
+        let dropped = std::mem::take(&mut *self.dropped_files.lock());
         let usable = self.is_usable();
         for file in dropped {
             self.changes.file_dropped(file, usable);

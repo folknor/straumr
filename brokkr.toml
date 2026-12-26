@@ -31,6 +31,7 @@ include = [
 [[check]]
 name = "all"
 packages = [
+    "straumr-base",
     "straumr-bench",
     "straumr-crypto",
     "straumr-diagnostics",
@@ -86,6 +87,7 @@ env = { STRAUMR_NATIVE_BUILD = "1" }
 name = "doctests"
 doc_only = true
 packages = [
+    "straumr-base",
     "straumr-bench",
     "straumr-crypto",
     "straumr-diagnostics",
@@ -551,6 +553,7 @@ kinds = ["normal", "build"]
 name = "alone"
 feature_unification = "package"
 packages = [
+    "straumr-base",
     "straumr-crypto",
     "straumr-diagnostics",
     "straumr-http",
@@ -597,6 +600,7 @@ name = "windows-all"
 target = "x86_64-pc-windows-msvc"
 when = "off"
 packages = [
+    "straumr-base",
     "straumr-bench",
     "straumr-crypto",
     "straumr-diagnostics",
@@ -659,6 +663,7 @@ target = "aarch64-apple-darwin"
 when = "off"
 env = { CARGO_UNSTABLE_BUILD_STD = "std,panic_abort,test" }
 packages = [
+    "straumr-base",
     "straumr-bench",
     "straumr-crypto",
     "straumr-diagnostics",
@@ -720,7 +725,7 @@ when = "off"
 name = "wasm"
 target = "wasm32-unknown-unknown"
 when = "off"
-packages = ["straumr-crypto", "straumr-http-core", "straumr-tls"]
+packages = ["straumr-base", "straumr-crypto", "straumr-http-core", "straumr-tls"]
 no_default_features = true
 rustflags = ["--cfg", 'getrandom_backend="unsupported"']
 
@@ -862,6 +867,50 @@ exclude = ["crates/straumr-diagnostics/src/thread.rs", "crates/straumr-family-te
 region = "code"
 test_code = "skip"
 message = "start it with straumr_diagnostics::NamedThread, under a name that no other thread has"
+
+# What a panic was thrown with can panic too when it is dropped, and a catch that forgets
+# that ends the process or a connection of others. The four functions there have it right.
+# The few places that need the panic itself say in the marker what becomes of it: it goes on,
+# goes to somebody, or is dropped with `discard`.
+[[textlint]]
+name = "panic-stop-owner"
+pattern = '\b(?:catch|resume)_unwind\s*\('
+require_live_paths = true
+paths = ["crates/*/src/**/*.rs"]
+exclude = ["crates/straumr-base/src/panics.rs", "crates/straumr-family-tests/src/**", "crates/straumr-test-support/src/**"]
+region = "code"
+test_code = "skip"
+allow_marker = "// panic:"
+allow_marker_above = 1
+message = "use contain, discard, run_both or to_each of straumr_base::panics, or say with // panic: on the line above what becomes of the panic"
+
+# A lock that is poisoned turns one panic into one of everybody who comes after it. `Lock`
+# takes no notice, which is right for what these crates keep in one. The one place where
+# poison means something says so. Those of async-lock know no poison.
+[[textlint]]
+name = "lock-owner"
+pattern = '(?:^|[^:\w])(?:Mutex|RwLock|Condvar|PoisonError)\b|\bsync::(?:Mutex|RwLock|Condvar|PoisonError)\b'
+except = ['\bMutex as Gate\b']
+require_live_paths = true
+paths = ["crates/*/src/**/*.rs"]
+exclude = ["crates/straumr-base/src/lock.rs", "crates/straumr-family-tests/src/**", "crates/straumr-test-support/src/**"]
+region = "code"
+test_code = "skip"
+allow_marker = "// poison:"
+allow_marker_above = 1
+message = "use Lock and Signal of straumr_base, or say with // poison: on the line above what the poison is for"
+
+# What `Debug` shows of an error of somebody else is one rule, `Shown` of straumr-base. This is
+# how most of its copies began: the name that the standard library shows.
+[[textlint]]
+name = "foreign-error-debug-owner"
+pattern = 'debug_struct\(\s*"Custom"\s*\)'
+require_live_paths = true
+paths = ["crates/*/src/**/*.rs"]
+exclude = ["crates/straumr-base/src/shown.rs"]
+multiline = true
+test_code = "skip"
+message = "show it with straumr_base::Shown and the crate's known"
 
 # The client takes its clock from its configuration, so a test moves one by hand and waits
 # for what it needs to have happened. A sleep makes it slow, and wrong on a machine that is

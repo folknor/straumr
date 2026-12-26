@@ -423,7 +423,7 @@ impl core::error::Error for Error {
             Self::Entropy(cause) => Some(cause),
             Self::PeerSignatureInvalid(cause) => Some(cause),
             // For those who do not know this type, such as straumr-ws.
-            _ if self.peer_alert().is_some() => Some(straumr_diagnostics::SaidByPeer::by::<Self>()),
+            _ if self.peer_alert().is_some() => Some(straumr_base::SaidByPeer::by::<Self>()),
             _ => None,
         }
     }
@@ -463,7 +463,7 @@ impl Error {
     /// Early in a handshake it is not authenticated: see
     /// [`AlertReceived`](Self::AlertReceived).
     ///
-    /// The `source()` of these two is a [`SaidByPeer`](straumr_diagnostics::SaidByPeer), so that code
+    /// The `source()` of these two is a [`SaidByPeer`](straumr_base::SaidByPeer), so that code
     /// without this type can ask as well.
     pub fn peer_alert(&self) -> Option<AlertDescription> {
         match self {
@@ -610,7 +610,7 @@ mod tests {
     #[test]
     fn an_alert_of_the_peer_is_marked_and_nothing_else_is() {
         use crate::tls::{Offer, OfferRefused, SignerFailure, VerifierUnavailable};
-        use straumr_diagnostics::SaidByPeer;
+        use straumr_base::SaidByPeer;
 
         let refused = || {
             let offer = alloc::sync::Arc::new(Offer {

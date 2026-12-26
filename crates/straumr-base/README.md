@@ -1,0 +1,43 @@
+# straumr-base
+
+What every crate of the straumr networking stack does with errors, panics and locks, with no
+`unsafe` code and no dependencies. It opens nothing, reports nothing and starts nothing.
+
+An application needs this crate itself for one thing only: to give the errors of a TLS of its own
+the mark that is described below. `WithCauses` is at the root of every straumr crate with errors.
+
+## Printing an error with its causes
+
+An error of straumr describes one layer and has its cause in `source()`. `WithCauses` prints
+the whole chain, separated by `: `, for any error:
+
+```rust
+fn report(error: &dyn std::error::Error) {
+    eprintln!("{}", straumr_base::WithCauses(error));
+}
+```
+
+Any error in a chain that is not straumr's prints whatever its author wrote.
+
+## An error that the peer explains
+
+An error type returns `SaidByPeer` from `source()` to say that the other end of the connection
+gave the reason, as `straumr_tls::tls::Error` does for an alert. Then a driver over any stream,
+such as `straumr-ws`, can prefer that to a broken pipe without knowing the type. Give it to the
+errors of a TLS of your own to have the same.
+
+## For the straumr crates
+
+The rest is shared between the crates and hidden from the documentation. It can change in any
+release:
+
+- `Shown` is the `Debug` of an error that may be anybody's. It quotes only what a crate has
+  vouched for, and shows the kind of anything else.
+- `panics` runs what may panic where nobody waits for the panic, and sees to it that of several
+  things none is left out because another one panicked.
+- `Lock` and `Signal` are a mutex and a condition variable that a panic elsewhere does not turn
+  into a panic here.
+
+## License
+
+Dual-licensed under MIT or Apache-2.0, at your option.

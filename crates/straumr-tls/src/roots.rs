@@ -70,6 +70,8 @@ fn fingerprint_hex() {
 }
 
 use crate::tls::RootCertStore;
+#[cfg(any(feature = "native-roots", feature = "system-trust"))]
+use straumr_base::Shown;
 
 /// The names that Mozilla trusts a root for, where that is not all of them. NSS has this in
 /// its code, and neither the certificate nor a file of roots says it. So it goes by the
@@ -333,7 +335,7 @@ pub struct Skipped {
 
 /// Why something was left out of [`NativeRoots`]. Quotes nothing from the file.
 #[cfg(any(feature = "native-roots", feature = "system-trust"))]
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub enum SkipReason {
     /// It cannot be read.
@@ -357,6 +359,37 @@ pub enum SkipReason {
     MalformedPem(straumr_crypto::der::Error),
     /// The certificate cannot be a trust anchor.
     Refused(crate::tls::StoreError),
+}
+
+#[cfg(any(feature = "native-roots", feature = "system-trust"))]
+impl core::fmt::Debug for SkipReason {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let cause: &dyn core::fmt::Debug = match self {
+            Self::Io(cause) => &Shown::new(&**cause, crate::known),
+            Self::MalformedPem(cause) => cause,
+            Self::Refused(cause) => cause,
+            _ => return f.write_str(self.name()),
+        };
+        f.debug_tuple(self.name()).field(cause).finish()
+    }
+}
+
+#[cfg(any(feature = "native-roots", feature = "system-trust"))]
+impl SkipReason {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Io(_) => "Io",
+            Self::NotAFile => "NotAFile",
+            Self::NoHashedFiles => "NoHashedFiles",
+            Self::TooLarge => "TooLarge",
+            Self::UnknownFormat => "UnknownFormat",
+            Self::NoCertificate => "NoCertificate",
+            Self::UnterminatedPem => "UnterminatedPem",
+            Self::UnsupportedLabel => "UnsupportedLabel",
+            Self::MalformedPem(_) => "MalformedPem",
+            Self::Refused(_) => "Refused",
+        }
+    }
 }
 
 #[cfg(any(feature = "native-roots", feature = "system-trust"))]
@@ -412,7 +445,7 @@ pub enum RootSetting {
 /// and in no case what a setting is or where anything lies.
 /// [`RootCertStore::add_native_roots_reporting`] gives the paths too.
 #[cfg(any(feature = "native-roots", feature = "system-trust"))]
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub enum RootsError {
     /// A source that was named explicitly cannot be read.
@@ -438,6 +471,21 @@ impl RootsError {
             Self::NotInstalled => std::io::ErrorKind::NotFound,
             Self::Unusable(Some(SkipReason::Io(cause))) => cause.kind(),
             Self::Unusable(_) => std::io::ErrorKind::InvalidData,
+        }
+    }
+}
+
+#[cfg(any(feature = "native-roots", feature = "system-trust"))]
+impl core::fmt::Debug for RootsError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Unreadable { setting, source } => f
+                .debug_struct("Unreadable")
+                .field("setting", setting)
+                .field("source", &Shown::new(&**source, crate::known))
+                .finish(),
+            Self::NotInstalled => f.write_str("NotInstalled"),
+            Self::Unusable(reason) => f.debug_tuple("Unusable").field(reason).finish(),
         }
     }
 }

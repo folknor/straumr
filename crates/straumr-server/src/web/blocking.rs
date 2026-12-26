@@ -94,7 +94,7 @@ use std::{
     net::TcpListener,
     pin::Pin,
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak,
+        Arc, MutexGuard, TryLockError, Weak,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::SyncSender,
     },
@@ -102,6 +102,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use straumr_base::Lock;
 
 /// Serves an [`App`] on any number of listeners, which share its limits and
 /// its shutdown.
@@ -667,13 +668,7 @@ enum Ask {
         moved: bool,
     },
 }
-#[derive(Default)]
-struct ParkCell(Mutex<Option<Ask>>);
-impl ParkCell {
-    fn lock(&self) -> MutexGuard<'_, Option<Ask>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
+type ParkCell = Lock<Option<Ask>>;
 /// Pending once, while the connection waits on the poller, which then hands
 /// it to a thread again.
 struct Parking<'a>(&'a ParkCell, Option<Ask>);
@@ -1108,7 +1103,7 @@ impl Wire for Direct<'_> {
             broken: None,
         };
         let lease = Lease(Arc::new(Lent {
-            upload: Mutex::new(Some(upload)),
+            upload: TellingMutex::new(Some(upload)),
             state: Arc::clone(&state),
             begun: AtomicUsize::new(0),
             done: AtomicUsize::new(0),
@@ -1409,8 +1404,10 @@ impl Upload {
     }
 }
 
+// poison: is what tells `Lent::recover` of a read that has panicked.
+use std::sync::Mutex as TellingMutex;
 struct Lent {
-    upload: Mutex<Option<Upload>>,
+    upload: TellingMutex<Option<Upload>>,
     state: Arc<UploadState>,
     /// How many [`Fetching`] there have been, and how many of them are done.
     begun: AtomicUsize,
@@ -1420,13 +1417,13 @@ type Held<'a> = MutexGuard<'a, Option<Upload>>;
 impl Lent {
     fn lock(&self) -> Held<'_> {
         let locked = self.upload.lock();
-        locked.unwrap_or_else(|poisoned| self.recover(poisoned))
+        locked.unwrap_or_else(|poisoned| self.recover(poisoned.into_inner()))
     }
-    fn recover<'a>(&'a self, poisoned: PoisonError<Held<'a>>) -> Held<'a> {
+    /// Of a lock whose holder has panicked.
+    fn recover<'a>(&'a self, mut upload: Held<'a>) -> Held<'a> {
         // Bytes may be gone from the socket that never got to the parser,
         // so nothing that follows them can be trusted.
         self.upload.clear_poison();
-        let mut upload = poisoned.into_inner();
         if let Some(upload) = &mut *upload {
             upload.astray("a read of the upload panicked");
         }
@@ -1467,7 +1464,7 @@ impl Lent {
         }
         let mut upload = match self.upload.try_lock() {
             Ok(upload) => upload,
-            Err(TryLockError::Poisoned(poisoned)) => self.recover(poisoned),
+            Err(TryLockError::Poisoned(poisoned)) => self.recover(poisoned.into_inner()),
             Err(TryLockError::WouldBlock) => return Ok(Some(Interest::Called)),
         };
         upload
@@ -1824,7 +1821,7 @@ mod tests {
 
     fn lent() -> Arc<Lent> {
         Arc::new(Lent {
-            upload: Mutex::default(),
+            upload: TellingMutex::default(),
             state: Arc::default(),
             begun: AtomicUsize::new(0),
             done: AtomicUsize::new(0),

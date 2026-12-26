@@ -318,6 +318,14 @@ fn a_path_that_does_not_fit_says_whose_fault_that_is() {
         panic!("no such capture");
     };
     assert!(error.to_string().contains("Fields"));
+    let PathError::Route(name) = error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(name.as_str(), std::any::type_name::<Fields>());
+    assert_eq!(
+        format!("{name} {name:?}"),
+        format!("{0} {0}", name.as_str())
+    );
     let reply = Reply::from(error);
     let kept = reply.error().unwrap().get_ref().unwrap();
     assert_eq!(kept.downcast_ref(), Some(&error));

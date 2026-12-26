@@ -24,7 +24,6 @@ use std::{
     io,
     panic::{AssertUnwindSafe, resume_unwind},
     pin::Pin,
-    sync::PoisonError,
     task::{self, Poll, Waker},
     thread,
 };
@@ -903,6 +902,7 @@ impl Upload {
                         }
                         // The handler is polled in there as well, and a panic
                         // of its own is not the body's.
+                        // panic: goes on below, once the connection is out of the body.
                         let handler = AssertUnwindSafe(task.as_mut()).catch_unwind();
                         w.phase(Phase::Body);
                         let waited = or(async { Waited::Reply(handler.await) }, async {
@@ -928,6 +928,7 @@ impl Upload {
                         // take for ever.
                         match waited {
                             Waited::Reply(done) => {
+                                // panic: the one of the handler.
                                 return Ok(done.unwrap_or_else(|panic| resume_unwind(panic)));
                             }
                             Waited::Closed => return self.attend(w, c, false, task.as_mut()).await,
@@ -1075,7 +1076,7 @@ impl<W: Wire> filter::BodySink for Sink<'_, W> {
 pub(super) async fn ended(w: &mut impl Runs, trailers: reply::Pending) -> Result<Trailers, Failed> {
     let (mut source, done) = reply::Closing::watch(trailers);
     w.source(&mut source, &mut [0]).await?;
-    let done = done.lock().unwrap_or_else(PoisonError::into_inner).take();
+    let done = done.lock().take();
     Ok(done.unwrap_or_default())
 }
 

@@ -95,11 +95,48 @@ pub fn no_linger(socket: &impl AsFd) -> io::Result<()> {
         return Ok(());
     }
     #[expect(clippy::disallowed_methods, reason = "a refusal is dealt with here")]
-    match set_socket_linger(socket.as_fd(), None) {
-        // macOS says this to every option of a socket that is shut in both directions,
-        // which a reset by the peer does too. What came before that can still be read,
-        // and the next call says how the connection ended.
-        Err(Errno::INVAL) if cfg!(target_vendor = "apple") => Ok(()),
-        result => Ok(result?),
+    let set = set_socket_linger(socket.as_fd(), None);
+    unless_over(set.map_err(io::Error::from))
+}
+
+/// What setting an option of a connected socket came to, where a connection that is over is no
+/// failure. What came before its end can still be read, and the next call on it says how it
+/// ended. The value has to be one that the system takes.
+///
+/// Other systems take the option all the same. macOS says `EINVAL` to every one if the socket
+/// is shut in both directions, which a reset by the peer does too. If TCP has let go of the
+/// connection, it says `ECONNRESET` to an option of TCP. By the sources of the system it does not
+/// for one of the socket itself, such as the linger time, where it drops what TCP says. That
+/// can change, and the code would mean the same there.
+///
+/// It is taken for granted that no filter of the network says either to a valid option.
+pub fn unless_over(set: io::Result<()>) -> io::Result<()> {
+    const OVER: [Errno; 2] = [Errno::INVAL, Errno::CONNRESET];
+    match set {
+        Err(error)
+            if cfg!(target_vendor = "apple")
+                && OVER
+                    .map(|code| Some(code.raw_os_error()))
+                    .contains(&error.raw_os_error()) =>
+        {
+            Ok(())
+        }
+        set => set,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn only_macos_refuses_an_option_for_the_end_of_a_connection() {
+    let system = |code: Errno| unless_over(Err(code.into()));
+    assert!(unless_over(Ok(())).is_ok());
+    for code in [Errno::INVAL, Errno::CONNRESET] {
+        assert_eq!(system(code).is_ok(), cfg!(target_vendor = "apple"));
+    }
+    // Neither another code nor a mere kind says so.
+    let error = system(Errno::NOPROTOOPT).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(Errno::NOPROTOOPT.raw_os_error()));
+    for kind in [io::ErrorKind::InvalidInput, io::ErrorKind::ConnectionReset] {
+        assert_eq!(unless_over(Err(kind.into())).unwrap_err().kind(), kind);
     }
 }

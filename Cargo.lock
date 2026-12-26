@@ -1474,6 +1474,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
+name = "straumr-base"
+version = "0.0.1"
+
+[[package]]
 name = "straumr-bench"
 version = "0.0.0"
 dependencies = [
@@ -1500,6 +1504,7 @@ name = "straumr-crypto"
 version = "0.0.1"
 dependencies = [
  "getrandom",
+ "straumr-base",
  "straumr-diagnostics",
  "straumr-test-support",
 ]
@@ -1516,6 +1521,7 @@ name = "straumr-family-tests"
 version = "0.0.1"
 dependencies = [
  "rustix",
+ "straumr-base",
  "straumr-crypto",
  "straumr-diagnostics",
  "straumr-http",
@@ -1570,6 +1576,7 @@ dependencies = [
  "serde_json",
  "serde_urlencoded",
  "socket2",
+ "straumr-base",
  "straumr-crypto",
  "straumr-diagnostics",
  "straumr-http-core",
@@ -1590,6 +1597,7 @@ dependencies = [
  "http",
  "httparse",
  "proptest",
+ "straumr-base",
  "straumr-test-support",
 ]
 
@@ -1606,6 +1614,7 @@ dependencies = [
  "http",
  "percent-encoding",
  "proptest",
+ "straumr-base",
  "straumr-crypto",
  "straumr-diagnostics",
  "straumr-http",
@@ -1633,6 +1642,7 @@ dependencies = [
  "serde_json",
  "serde_urlencoded",
  "socket2",
+ "straumr-base",
  "straumr-crypto",
  "straumr-diagnostics",
  "straumr-http-core",
@@ -1652,6 +1662,7 @@ version = "0.0.1"
 dependencies = [
  "proptest",
  "rustix",
+ "straumr-base",
  "straumr-crypto",
  "straumr-diagnostics",
  "straumr-test-support",
@@ -1675,6 +1686,7 @@ dependencies = [
  "futures-lite",
  "rustix",
  "socket2",
+ "straumr-base",
  "tokio",
 ]
 
@@ -1688,6 +1700,7 @@ dependencies = [
  "idna",
  "rustix",
  "serde_json",
+ "straumr-base",
  "straumr-crypto",
  "straumr-diagnostics",
  "straumr-test-support",
@@ -1708,6 +1721,7 @@ dependencies = [
  "futures-sink",
  "futures-util",
  "proptest",
+ "straumr-base",
  "straumr-crypto",
  "straumr-diagnostics",
  "straumr-http",

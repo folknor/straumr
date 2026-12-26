@@ -36,14 +36,8 @@ use crate::{
     failure::Failed,
     time::Deadline,
 };
-use std::{
-    io,
-    net::SocketAddr,
-    ops::ControlFlow,
-    sync::{Arc, Mutex},
-    thread,
-    time::Duration,
-};
+use std::{io, net::SocketAddr, ops::ControlFlow, sync::Arc, thread, time::Duration};
+use straumr_base::{Lock, panics::discard};
 /// A complete request, including its decoded body.
 #[derive(Clone)]
 pub struct Call {
@@ -291,7 +285,7 @@ pub const DEFAULT_RETAINED_CALLS: usize = 64;
 
 struct CallLog {
     limit: usize,
-    calls: Mutex<Vec<Arc<Call>>>,
+    calls: Lock<Vec<Arc<Call>>>,
 }
 
 pub struct Stub {
@@ -299,7 +293,7 @@ pub struct Stub {
     stop: ShutdownHandle,
     worker: Option<thread::JoinHandle<io::Result<()>>>,
     calls: Arc<CallLog>,
-    counts: Arc<Mutex<Counts>>,
+    counts: Arc<Lock<Counts>>,
 }
 impl Stub {
     pub fn start(rules: Vec<Rule>) -> io::Result<Self> {
@@ -327,10 +321,10 @@ impl Stub {
         let (listener, config) = server.into_listener();
         let calls = Arc::new(CallLog {
             limit,
-            calls: Mutex::new(Vec::new()),
+            calls: Lock::new(Vec::new()),
         });
         let log = std::sync::Arc::<_>::clone(&calls);
-        let counts = Arc::new(Mutex::new(Counts {
+        let counts = Arc::new(Lock::new(Counts {
             remaining: rules.iter().map(|r| r.times).collect(),
             incomplete: 0,
             incomplete_cause: None,
@@ -375,16 +369,16 @@ impl Stub {
     /// Snapshot the first complete requests, up to the configured retention limit.
     /// Holding the snapshot leaves the stub free to record further calls.
     pub fn calls(&self) -> Vec<Arc<Call>> {
-        self.calls.calls.lock().unwrap().clone()
+        self.calls.calls.lock().clone()
     }
     pub fn verified(&self) -> bool {
-        self.counts.lock().unwrap().verified()
+        self.counts.lock().verified()
     }
 }
 impl Drop for Stub {
     fn drop(&mut self) {
         self.stop.shutdown();
-        let worker = self.worker.take().unwrap().join();
+        let worker = self.worker.take().unwrap().join().map_err(discard);
         // Even a fixture that outlasted drain must finish before verification.
         let active = self.stop.wait(Duration::from_secs(10));
         if active != 0 {
@@ -397,9 +391,9 @@ impl Drop for Stub {
             match worker {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => panic!("HTTP stub listener failed: {error}"),
-                Err(_) => panic!("HTTP stub listener panicked"),
+                Err(()) => panic!("HTTP stub listener panicked"),
             }
-            let counts = self.counts.lock().unwrap();
+            let counts = self.counts.lock();
             assert!(
                 counts.verified(),
                 "HTTP stub has {} incomplete calls (first cause {:?}), {} unmatched calls (first method {:?}, targets omitted for privacy, inspect Stub::calls() before drop), and remaining calls (one-based rule, count) {:?}",
@@ -421,7 +415,7 @@ impl Drop for Stub {
 }
 
 struct Incomplete<'a> {
-    counts: &'a Mutex<Counts>,
+    counts: &'a Lock<Counts>,
     active: bool,
     cause: io::ErrorKind,
 }
@@ -429,10 +423,7 @@ struct Incomplete<'a> {
 impl Drop for Incomplete<'_> {
     fn drop(&mut self) {
         if self.active {
-            let mut counts = self
-                .counts
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut counts = self.counts.lock();
             counts
                 .incomplete_cause
                 .get_or_insert(if thread::panicking() {
@@ -445,8 +436,8 @@ impl Drop for Incomplete<'_> {
 }
 
 impl<'a> Incomplete<'a> {
-    fn start(counts: &'a Mutex<Counts>) -> Self {
-        counts.lock().unwrap().incomplete += 1;
+    fn start(counts: &'a Lock<Counts>) -> Self {
+        counts.lock().incomplete += 1;
         Self {
             counts,
             active: true,
@@ -471,16 +462,16 @@ impl<'a> Incomplete<'a> {
         };
         let call = Arc::new(Call { head, body });
         {
-            let mut calls = log.calls.lock().unwrap();
+            let mut calls = log.calls.lock();
             if calls.len() < log.limit {
                 calls.push(Arc::clone(&call));
             }
         }
         let chosen = rules.iter().enumerate().find(|(i, rule)| {
-            if counts.lock().unwrap().remaining[*i] == 0 || !(rule.matches)(&call) {
+            if counts.lock().remaining[*i] == 0 || !(rule.matches)(&call) {
                 return false;
             }
-            let mut counts = counts.lock().unwrap();
+            let mut counts = counts.lock();
             let left = &mut counts.remaining[*i];
             if *left == 0 {
                 return false;
@@ -493,7 +484,7 @@ impl<'a> Incomplete<'a> {
             |(_, rule)| (rule.reply)(&call),
         );
         {
-            let mut counts = counts.lock().unwrap();
+            let mut counts = counts.lock();
             counts.incomplete -= 1;
             self.active = false;
             if chosen.is_none() {

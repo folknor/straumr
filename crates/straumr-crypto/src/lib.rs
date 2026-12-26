@@ -27,13 +27,16 @@ pub mod cipher;
 mod cpu;
 pub mod ct;
 pub use ct::Choice;
-pub use straumr_diagnostics::WithCauses;
+pub use straumr_base::WithCauses;
 pub mod der;
 pub mod ec;
 pub mod hash;
 pub mod jose;
 pub mod kdf;
 pub mod keys;
+mod known;
+#[doc(hidden)]
+pub use known::known;
 pub mod mldsa;
 pub mod mlkem;
 // The way in for the tests of straumr-tls (its tests/probe.rs), compiled only when

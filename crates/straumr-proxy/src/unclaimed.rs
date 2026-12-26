@@ -1,5 +1,5 @@
 //! Who sees to the end of a stream that is on its way to its user.
-use crate::{network::NetworkStream, util::contain};
+use crate::network::NetworkStream;
 use futures_lite::AsyncWrite;
 use std::{
     pin::Pin,
@@ -9,6 +9,7 @@ use std::{
     },
     task::{Context, Poll, Waker},
 };
+use straumr_base::panics::contain;
 #[cfg(feature = "http-connector")]
 use {futures_lite::AsyncRead, std::io};
 

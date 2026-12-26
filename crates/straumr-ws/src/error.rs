@@ -3,6 +3,7 @@
 
 use std::{fmt, io, sync::Arc};
 
+use straumr_base::{Known, Shown};
 use straumr_crypto::rng::RngError;
 
 use crate::{close::CloseCode, message::MessageKind};
@@ -694,28 +695,37 @@ impl Error {
     }
 }
 
-/// An I/O error without anything that somebody else wrote into it.
-pub(crate) struct Shown<'a>(pub(crate) &'a io::Error);
-
-impl fmt::Debug for Shown<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+/// The errors of this crate and of those below it, for [`Shown`].
+///
+/// A [`HeadReadError`] can hold anything. Those of the two handshakes here hold a rule.
+fn known<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<Known<'a>> {
+    let known = straumr_base::plain!(error;
+        Error,
+        WsError,
+        RequestRefusal,
+        ResponseRejected,
+        ConfigError,
+        UrlError,
+        HeadReadError<RequestRefusal>,
+        HeadReadError<ResponseRejected>,
+        crate::InvalidLimit,
         #[cfg(feature = "dial")]
-        return straumr_http::SafeDebug(self.0).fmt(f);
-        #[cfg(not(feature = "dial"))]
-        if self.0.get_ref().is_none() {
-            self.0.fmt(f)
-        } else {
-            f.debug_struct("Custom")
-                .field("kind", &self.0.kind())
-                .finish_non_exhaustive()
-        }
-    }
+        crate::DialError,
+    )
+    .or_else(|| straumr_crypto::known(error))
+    .or_else(|| straumr_http_core::known(error))
+    .or_else(|| straumr_time::known(error));
+    #[cfg(feature = "tls")]
+    let known = known.or_else(|| straumr_tls::known(error));
+    #[cfg(feature = "dial")]
+    let known = known.or_else(|| straumr_http::known(error));
+    known
 }
 
 impl fmt::Debug for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(e) => f.debug_tuple("Io").field(&Shown(e)).finish(),
+            Self::Io(e) => f.debug_tuple("Io").field(&Shown::new(&**e, known)).finish(),
             Self::Protocol(e) => f.debug_tuple("Protocol").field(e).finish(),
             Self::Request(e) => f.debug_tuple("Request").field(e).finish(),
             Self::Response(e) => f.debug_tuple("Response").field(e).finish(),

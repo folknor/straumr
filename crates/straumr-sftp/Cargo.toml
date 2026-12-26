@@ -18,6 +18,7 @@ default = []
 tokio = ["dep:tokio", "straumr-time/tokio"]
 
 [dependencies]
+straumr-base.workspace = true
 straumr-crypto.workspace = true
 straumr-diagnostics.workspace = true
 straumr-time.workspace = true

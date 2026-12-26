@@ -5,8 +5,8 @@ use crate::frame::MAX_CONTROL_PAYLOAD;
 /// A rejected byte budget and its inclusive bounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InvalidLimit {
-    /// Name of the budget.
-    pub name: &'static str,
+    /// Which budget.
+    pub budget: Budget,
     /// Requested number of bytes.
     pub value: u64,
     /// Smallest accepted number of bytes.
@@ -20,12 +20,34 @@ impl core::fmt::Display for InvalidLimit {
         write!(
             f,
             "{} = {} bytes, expected {}..={}",
-            self.name, self.value, self.min, self.max
+            self.budget, self.value, self.min, self.max
         )
     }
 }
 
 impl std::error::Error for InvalidLimit {}
+
+/// A byte budget that has bounds. It is written as the name of its getter in [`Limits`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Budget {
+    /// [`Limits::max_frame`].
+    MaxFrame,
+    /// [`Limits::send_frame`].
+    SendFrame,
+    /// [`Limits::input_buffer`].
+    InputBuffer,
+}
+
+impl core::fmt::Display for Budget {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::MaxFrame => "max_frame",
+            Self::SendFrame => "send_frame",
+            Self::InputBuffer => "input_buffer",
+        })
+    }
+}
 
 /// The size budgets of a connection.
 ///
@@ -151,7 +173,7 @@ impl Limits {
     pub const fn try_with_max_frame(mut self, bytes: u64) -> Result<Self, InvalidLimit> {
         if bytes < MAX_CONTROL_PAYLOAD as u64 {
             return Err(InvalidLimit {
-                name: "max_frame",
+                budget: Budget::MaxFrame,
                 value: bytes,
                 min: MAX_CONTROL_PAYLOAD as u64,
                 max: u64::MAX,
@@ -224,7 +246,7 @@ impl Limits {
     pub const fn try_with_send_frame(mut self, bytes: u64) -> Result<Self, InvalidLimit> {
         if bytes < MAX_CONTROL_PAYLOAD as u64 {
             return Err(InvalidLimit {
-                name: "send_frame",
+                budget: Budget::SendFrame,
                 value: bytes,
                 min: MAX_CONTROL_PAYLOAD as u64,
                 max: u64::MAX,
@@ -307,7 +329,7 @@ impl Limits {
     pub const fn try_with_input_buffer(mut self, bytes: usize) -> Result<Self, InvalidLimit> {
         if bytes < Self::MIN_INPUT_BUFFER || bytes > Self::MAX_INPUT_BUFFER {
             return Err(InvalidLimit {
-                name: "input_buffer",
+                budget: Budget::InputBuffer,
                 value: bytes as u64,
                 min: Self::MIN_INPUT_BUFFER as u64,
                 max: Self::MAX_INPUT_BUFFER as u64,
@@ -415,7 +437,7 @@ impl Limits {
 
 #[cfg(test)]
 mod tests {
-    use super::Limits;
+    use super::{Budget, Limits};
 
     #[test]
     fn restricted_budgets_report_the_value_and_bounds() {
@@ -426,10 +448,13 @@ mod tests {
         ] {
             assert_eq!((err.value, err.min, err.max), (124, 125, u64::MAX));
         }
-        assert_eq!(limits.try_with_max_frame(0).unwrap_err().name, "max_frame");
         assert_eq!(
-            limits.try_with_send_frame(0).unwrap_err().name,
-            "send_frame"
+            limits.try_with_max_frame(0).unwrap_err().budget,
+            Budget::MaxFrame
+        );
+        assert_eq!(
+            limits.try_with_send_frame(0).unwrap_err().budget,
+            Budget::SendFrame
         );
         assert_eq!(limits.try_with_max_frame(125).unwrap().max_frame(), 125);
         assert_eq!(limits.try_with_send_frame(125).unwrap().send_frame(), 125);
@@ -440,7 +465,7 @@ mod tests {
             usize::MAX,
         ] {
             let err = limits.try_with_input_buffer(bytes).unwrap_err();
-            assert_eq!(err.name, "input_buffer");
+            assert_eq!(err.budget, Budget::InputBuffer);
             assert_eq!(err.value, bytes as u64);
             assert_eq!(err.min, Limits::MIN_INPUT_BUFFER as u64);
             assert_eq!(err.max, Limits::MAX_INPUT_BUFFER as u64);

@@ -10,6 +10,7 @@ use alloc::sync::Arc;
 use core::fmt;
 use std::io::{self, ErrorKind};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use straumr_base::{Known, Shown, panics::contain};
 
 /// The payload of an error that is about the transport under TLS. Its source
 /// is what the transport said.
@@ -24,15 +25,9 @@ impl fmt::Display for TransportError {
     }
 }
 
-/// A payload the transport made may quote anything, so only its kind is shown.
 impl fmt::Debug for TransportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut shown = f.debug_struct("TransportError");
-        if self.0.get_ref().is_none() {
-            shown.field("source", &self.0).finish()
-        } else {
-            shown.field("kind", &self.0.kind()).finish_non_exhaustive()
-        }
+        Shown::new(self, crate::known).fmt(f)
     }
 }
 
@@ -54,6 +49,14 @@ impl fmt::Display for Panicked {
 }
 
 impl core::error::Error for Panicked {}
+
+/// The payloads of this module, for [`crate::known`].
+pub(crate) fn known<'a>(error: &'a (dyn core::error::Error + 'static)) -> Option<Known<'a>> {
+    if let Some(TransportError(source)) = error.downcast_ref() {
+        return Some(Known::Around("TransportError", source));
+    }
+    Known::plain::<Panicked>(error)
+}
 
 /// What the transport under a [`TlsStream`](crate::TlsStream) said, if the
 /// stream passed that on as its own error. `None` for an error that is the
@@ -184,10 +187,12 @@ impl<S> TlsStream<S> {
     /// It goes around the whole call. The end drops things of the caller's, whose own
     /// panics can only be contained once the first one has been caught.
     pub(super) fn unless_it_panics<T>(&mut self, call: impl FnOnce(&mut Self) -> T) -> T {
+        // panic: goes on, once the stream has ended.
         match catch_unwind(AssertUnwindSafe(|| call(self))) {
             Ok(result) => result,
             Err(panic) => {
                 self.end_after_panic();
+                // panic: goes on.
                 resume_unwind(panic)
             }
         }
@@ -210,16 +215,6 @@ impl<S> TlsStream<S> {
         if failed && no_input && no_output {
             contain(|| self.conn.forget());
         }
-    }
-}
-
-/// Run what may panic where nobody waits for the panic. If a hook tells of it, it
-/// has by the time it is stopped here.
-pub(super) fn contain(work: impl FnOnce()) {
-    if let Err(panic) = catch_unwind(AssertUnwindSafe(work))
-        && let Err(again) = catch_unwind(AssertUnwindSafe(|| drop(panic)))
-    {
-        core::mem::forget(again);
     }
 }
 
@@ -249,6 +244,32 @@ mod tests {
         }
         let failure = latch.into_failure().unwrap();
         assert_eq!(failure.into_original().kind(), ErrorKind::TimedOut);
+    }
+
+    /// A stream that timed out below the transport, and a transport that did below a stream.
+    #[test]
+    fn either_wrapper_is_shown_inside_of_the_other() {
+        let known = || io::Error::new(ErrorKind::TimedOut, Error::BadRecordMac);
+        let secret = || io::Error::new(ErrorKind::TimedOut, "secret");
+        for (below, ours) in [(known(), true), (secret(), false)] {
+            let error = Failure::input(straumr_time::over(below)).error();
+            let shown = std::format!("{error:?}");
+            let (outer, inner) = shown.split_once("TransportError").unwrap();
+            assert!(!outer.contains("Over") && inner.contains("Over"), "{shown}");
+            assert_eq!(shown.contains("BadRecordMac"), ours, "{shown}");
+            assert!(shown.contains("TimedOut") && !shown.contains("secret"));
+        }
+        for (below, ours) in [(known(), true), (secret(), false)] {
+            let error = straumr_time::over(Failure::input(below).error());
+            // Its own `Debug` knows no error of TLS. That is for whoever asks from above.
+            assert!(!std::format!("{error:?}").contains("secret"));
+            let shown = std::format!("{:?}", Shown::new(&error, crate::known));
+            let (outer, inner) = shown.split_once("Over").unwrap();
+            assert!(!outer.contains("TransportError"), "{shown}");
+            assert!(inner.contains("TransportError"), "{shown}");
+            assert_eq!(shown.contains("BadRecordMac"), ours, "{shown}");
+            assert!(shown.contains("TimedOut") && !shown.contains("secret"));
+        }
     }
 
     #[test]

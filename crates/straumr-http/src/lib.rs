@@ -6,8 +6,8 @@
     doc = include_str!("../README.md")
 )]
 #![forbid(unsafe_code)]
+pub use straumr_base::WithCauses;
 pub use straumr_crypto;
-pub use straumr_diagnostics::WithCauses;
 pub use straumr_tls;
 
 #[cfg(all(
@@ -100,6 +100,8 @@ mod transport;
 driver_items! {
     pub use socket::{DialOptions, Driver, Resolve, Resolver};
     pub use shown::SafeDebug;
+    #[doc(hidden)]
+    pub use shown::known;
     pub use socks::{Socks4Reply, Socks5Reply, SocksReply};
     pub use tls::{TlsPeer, TlsPolicy, TlsSession, TlsStream};
     #[cfg(feature = "blocking")]

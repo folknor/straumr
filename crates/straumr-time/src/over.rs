@@ -1,8 +1,11 @@
+use crate::waits::{NoRoom, Nothing};
 use std::{
+    error::Error,
     fmt,
     io::{self, ErrorKind},
     task::{Context, Poll},
 };
+use straumr_base::{Known, Shown};
 
 /// Report a failure of an operation that cannot be repeated. Preserve
 /// TimedOut so callers can diagnose the timeout. Use [`over`] when even a
@@ -24,22 +27,25 @@ impl fmt::Display for Over {
     }
 }
 
-/// A payload may quote anything, so only the kind of such an error is shown.
 impl fmt::Debug for Over {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut shown = f.debug_struct("Over");
-        if self.0.get_ref().is_none() {
-            shown.field("source", &self.0).finish()
-        } else {
-            shown.field("kind", &self.0.kind()).finish_non_exhaustive()
-        }
+        Shown::new(self, known).fmt(f)
     }
 }
 
-impl std::error::Error for Over {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl Error for Over {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
         Some(&self.0)
     }
+}
+
+/// The errors of this crate, for the [`Shown`] of those above it.
+#[doc(hidden)]
+pub fn known<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
+    if let Some(Over(source)) = error.downcast_ref() {
+        return Some(Known::Around("Over", source));
+    }
+    straumr_base::plain!(error; NoRoom, Nothing)
 }
 
 /// The error of a stream that is over. To whoever reads or writes, `TimedOut`
@@ -101,13 +107,34 @@ pub fn poll_stream<T>(result: Poll<io::Result<T>>, cx: &Context<'_>) -> Poll<io:
 mod tests {
     use super::*;
     use std::{
-        error::Error,
         sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
         },
         task::{Wake, Waker},
     };
+
+    #[test]
+    fn a_payload_of_the_timeout_is_not_shown() {
+        let shown = |error| {
+            let over = over(error);
+            (
+                format!("{:?}", Shown::new(&over, known)),
+                format!("{over:?}"),
+            )
+        };
+        let (rule, own) = shown(ErrorKind::TimedOut.into());
+        assert_eq!(rule, own);
+        assert!(
+            own.ends_with("error: Over { source: Kind(TimedOut) } }"),
+            "{own}"
+        );
+        let quotes = io::Error::new(ErrorKind::TimedOut, "hunter2");
+        let (rule, own) = shown(quotes);
+        assert_eq!(rule, own);
+        let source = "Over { source: Custom { kind: TimedOut, .. } }";
+        assert!(own.contains(source), "{own}");
+    }
 
     #[test]
     fn lasting_preserves_a_timeout() {

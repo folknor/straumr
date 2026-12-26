@@ -9,13 +9,8 @@ use crate::{
     Error, Proxy, Result, Route, Scheme, Target,
     pac::{Pac, Source},
 };
-use std::{
-    collections::HashMap,
-    ffi::c_void,
-    ptr,
-    sync::{Mutex, MutexGuard},
-    time::Duration,
-};
+use std::{collections::HashMap, ffi::c_void, ptr, sync::MutexGuard, time::Duration};
+use straumr_base::Lock;
 use windows_sys::Win32::{
     Foundation::{GetLastError, GlobalFree},
     Networking::WinHttp::*,
@@ -101,12 +96,12 @@ struct Waiting {
     last: usize,
     senders: Option<HashMap<usize, async_channel::Sender<u32>>>,
 }
-static WAITING: Mutex<Waiting> = Mutex::new(Waiting {
+static WAITING: Lock<Waiting> = Lock::new(Waiting {
     last: 0,
     senders: None,
 });
 fn waiting() -> MutexGuard<'static, Waiting> {
-    crate::util::lock(&WAITING)
+    WAITING.lock()
 }
 /// WinHTTP calls this on a thread of its own with 0 or an error code.
 ///

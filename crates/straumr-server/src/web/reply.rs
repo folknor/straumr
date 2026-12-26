@@ -15,9 +15,10 @@ use std::{
     any::Any,
     io::{self, Write as _},
     pin::Pin,
-    sync::{Arc, Mutex, PoisonError, Weak},
+    sync::{Arc, Weak},
     task::{Context, Poll},
 };
+use straumr_base::Lock;
 use straumr_http_core::fields::{is_trailer_forbidden, validate_field};
 
 /// An asynchronous body, or a synchronous one that runs on a worker.
@@ -405,10 +406,10 @@ impl std::fmt::Debug for Trailers {
 /// does so over them.
 pub(super) struct Closing {
     trailers: Pending,
-    done: Arc<Mutex<Option<Trailers>>>,
+    done: Arc<Lock<Option<Trailers>>>,
 }
 impl Closing {
-    pub fn watch(trailers: Pending) -> (Source, Arc<Mutex<Option<Trailers>>>) {
+    pub fn watch(trailers: Pending) -> (Source, Arc<Lock<Option<Trailers>>>) {
         let done = Arc::default();
         let closing = Self {
             trailers,
@@ -424,7 +425,7 @@ impl AsyncRead for Closing {
         _: &mut [u8],
     ) -> Poll<io::Result<usize>> {
         let trailers = std::task::ready!(self.trailers.as_mut().poll(cx))?;
-        *self.done.lock().unwrap_or_else(PoisonError::into_inner) = Some(trailers);
+        *self.done.lock() = Some(trailers);
         Poll::Ready(Ok(0))
     }
 }

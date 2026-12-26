@@ -12,7 +12,8 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
+use straumr_base::Lock;
 
 use crate::error::{Op, Result};
 use crate::limits::MOST_KEPT;
@@ -296,7 +297,7 @@ pub(crate) struct DroppedFile {
 }
 
 /// Where the files of a session go when they are dropped, on any thread.
-pub(crate) type DroppedFiles = Mutex<Vec<DroppedFile>>;
+pub(crate) type DroppedFiles = Lock<Vec<DroppedFile>>;
 
 /// Who asked for a change, and so whether anybody is told of it.
 #[derive(Debug, Clone, Copy)]

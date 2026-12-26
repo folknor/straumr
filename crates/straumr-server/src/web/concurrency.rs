@@ -1,8 +1,8 @@
 //! A limit on how much of an application runs at once, whose callers can wait
 //! their turn.
-use super::{Reply, Threads, sync};
+use super::{Reply, Threads};
 use crate::{
-    failure::Shown,
+    failure::shown,
     time::{Deadline, MAX_WAIT},
 };
 use futures_lite::future::block_on;
@@ -12,10 +12,11 @@ use std::{
     future::Future,
     io,
     pin::Pin,
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, MutexGuard},
     task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
+use straumr_base::{Lock, Signal, panics::wake_all};
 
 /// So many at once, and the others wait or are turned away. A clone is the same
 /// limit, so it can be shared: by several routes, see
@@ -49,9 +50,9 @@ struct Shared {
     timeout: Duration,
     /// Where the keeper runs. It has no place under any limit.
     threads: Threads,
-    line: Mutex<Line>,
+    line: Lock<Line>,
     /// For the keeper: nobody waits any more.
-    empty: Condvar,
+    empty: Signal,
 }
 /// Whoever has a place and whoever waits. Each place that is taken belongs to
 /// one [`Place`], or to a grant that its caller has not collected yet. While
@@ -119,18 +120,15 @@ impl Shared {
         line.taken + line.waiting.len() + line.arriving < self.capacity()
     }
     fn line(&self) -> MutexGuard<'_, Line> {
-        self.line.lock().unwrap_or_else(PoisonError::into_inner)
+        self.line.lock()
     }
-    /// Unlock the line and wake whom that concerns. A waker is somebody else's
-    /// code, and its panic is not for whoever happens to wake it.
+    /// Unlock the line and wake whom that concerns.
     fn tell(&self, line: MutexGuard<'_, Line>, wakes: Vec<Waker>) {
         if line.kept && line.waiting.is_empty() {
             self.empty.notify_one();
         }
         drop(line);
-        for waker in wakes {
-            sync::contained(|| waker.wake());
-        }
+        wake_all(wakes);
     }
     fn watch(&self) {
         loop {
@@ -147,7 +145,7 @@ impl Shared {
                 };
                 let left = first.end.step(now).unwrap_or(MAX_WAIT);
                 let woken = self.empty.wait_timeout(line, left);
-                line = woken.unwrap_or_else(PoisonError::into_inner).0;
+                line = woken.0;
             }
             self.tell(line, wakes);
         }
@@ -175,8 +173,8 @@ impl Concurrency {
             queue: if none { 0 } else { waiting },
             timeout,
             threads,
-            line: Mutex::default(),
-            empty: Condvar::new(),
+            line: Lock::default(),
+            empty: Signal::new(),
         }))
     }
     /// Take a place, or wait for one. It needs no particular executor. Dropped
@@ -449,7 +447,7 @@ impl fmt::Debug for NoPlace {
         match self {
             Self::Full => f.write_str("Full"),
             Self::TimedOut => f.write_str("TimedOut"),
-            Self::NoThread(error) => f.debug_tuple("NoThread").field(&Shown(error)).finish(),
+            Self::NoThread(error) => f.debug_tuple("NoThread").field(&shown(error)).finish(),
         }
     }
 }

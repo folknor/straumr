@@ -14,7 +14,7 @@
 //! its error and cannot know what that means: the same rules hold for what a peer
 //! sent and for what the application is about to send. Whoever drives an engine
 //! knows, and decides what to report. An error has its cause in `source()`:
-//! `straumr_diagnostics::WithCauses` prints both, as it does for any error.
+//! [`WithCauses`] prints both, as it does for any error.
 //!
 //! ```
 //! use straumr_http_core::{Response, ServerConn, ServerEvent};
@@ -77,12 +77,15 @@ mod write;
 
 /// Bytes that several owners share, see [`Response::body`].
 pub use bytes::Bytes;
+pub use straumr_base::WithCauses;
 
 pub use body::{BodyLength, BodyToken};
 pub use chunked::{ChunkStep, ChunkedDecoder};
 #[cfg(feature = "client")]
 pub use client::{ClientConn, ClientEvent, ClientLeniency};
 pub use date::{DateCache, HttpDate, RetryAfter};
+#[doc(hidden)]
+pub use error::known;
 pub use error::{InvalidHead, InvalidState, PeerError, UsageError};
 pub use grammar::{Authority, OriginForm};
 mod scheme;

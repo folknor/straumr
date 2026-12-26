@@ -9,7 +9,7 @@
 use crate::exchange::UploadState;
 use crate::{
     BodyError, Peer, Phase,
-    failure::{Failed, FailureCause, Shown},
+    failure::{Failed, FailureCause, shown},
 };
 #[cfg(feature = "web")]
 use std::sync::atomic::AtomicUsize;
@@ -114,7 +114,7 @@ impl fmt::Debug for ListenerEvent {
             Self::AcceptRetry { listener, error } => f
                 .debug_struct("AcceptRetry")
                 .field("listener", listener)
-                .field("error", &Shown(error))
+                .field("error", &shown(error))
                 .finish(),
             Self::Failure {
                 id,
@@ -130,7 +130,7 @@ impl fmt::Debug for ListenerEvent {
                 .field("listener", listener)
                 .field("phase", phase)
                 .field("cause", cause)
-                .field("error", &Shown(error))
+                .field("error", &shown(error))
                 .finish(),
             Self::Panicked {
                 id,

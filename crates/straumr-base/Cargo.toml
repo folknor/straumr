@@ -1,0 +1,16 @@
+[package]
+name = "straumr-base"
+description = "What every crate of the straumr networking stack does with errors, panics and locks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["error", "panic", "mutex", "network"]
+categories = ["rust-patterns", "network-programming"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true

@@ -190,9 +190,10 @@ mod gate {
     use std::path::{Path, PathBuf};
     use std::pin::pin;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
+    use std::sync::{Arc, LazyLock, Weak};
     use std::task::{Context, Wake, Waker};
     use std::thread::Thread;
+    use straumr_base::Lock;
 
     use ::tokio::sync::Notify;
 
@@ -215,7 +216,7 @@ mod gate {
         /// The gate of an absolute path. More than one spelling may share it.
         pub(super) fn of(path: &Path) -> io::Result<Arc<Self>> {
             let name = std::path::absolute(path)?;
-            let mut gates = GATES.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut gates = GATES.lock();
             gates.retain(|_, gate| gate.strong_count() != 0);
             let known = gates.get(&name).and_then(Weak::upgrade);
             Ok(known.unwrap_or_else(|| {
@@ -272,7 +273,7 @@ mod gate {
 
     /// Gates that somebody has. Two of them for one path cannot be: they are only
     /// looked up and made under this lock.
-    static GATES: LazyLock<Mutex<HashMap<PathBuf, Weak<Gate>>>> = LazyLock::new(Mutex::default);
+    static GATES: LazyLock<Lock<HashMap<PathBuf, Weak<Gate>>>> = LazyLock::new(Lock::default);
 }
 
 #[cfg(feature = "tokio")]

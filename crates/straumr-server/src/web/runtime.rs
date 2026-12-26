@@ -52,13 +52,14 @@ use std::{
     io,
     pin::Pin,
     sync::{
-        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
+        Arc, MutexGuard, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc::SyncSender,
     },
     task::{Context, Poll},
     time::{Duration, Instant},
 };
+use straumr_base::{Lock, panics::discard};
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpListener, TcpStream},
@@ -70,13 +71,13 @@ use tokio::{
 /// The places of a server, and what tells its accept loop of changes.
 #[derive(Default)]
 struct Pressure {
-    places: Mutex<Places<Arc<Notify>>>,
+    places: Lock<Places<Arc<Notify>>>,
     changed: Notify,
 }
 
 impl Pressure {
     fn lock(&self) -> MutexGuard<'_, Places<Arc<Notify>>> {
-        self.places.lock().unwrap_or_else(PoisonError::into_inner)
+        self.places.lock()
     }
 
     /// Have connections make room for whoever waits. When to ask again, if
@@ -1205,6 +1206,13 @@ impl Server {
         let mut cursor = 0;
         let clock = self.config.transport.clocks.monotonic;
         let reject = |(_, peer, listener, id, _)| self.reject(id, peer, listener);
+        let ended = |result: Result<(), tokio::task::JoinError>| {
+            if let Err(error) = result {
+                report!(Diagnostic::ServerTaskPanicked);
+                // With what it panicked with.
+                discard(error);
+            }
+        };
         let result = loop {
             let now = pending.expire(clock, reject);
             let next = pressure.evict(pending.demand(), limit, now);
@@ -1219,9 +1227,7 @@ impl Server {
                 biased;
                 _ = &mut shutdown => break Ok(()),
                 joined = tasks.join_next(), if !tasks.is_empty() => {
-                    if joined.is_some_and(|result| result.is_err()) {
-                        report!(Diagnostic::ServerTaskPanicked);
-                    }
+                    joined.into_iter().for_each(ended);
                     continue;
                 },
                 _ = tokio::time::sleep(wait.unwrap_or_default()), if wait.is_some() => continue,
@@ -1383,6 +1389,7 @@ impl Server {
                         Ok(Ended::Served)
                     },
                 ))
+                // panic: reported, and dropped below.
                 .catch_unwind()
                 .await;
                 running.done = true;
@@ -1395,7 +1402,10 @@ impl Server {
                             running.whose.failure(running.phase, failed);
                         }
                     }
-                    Err(_) => running.whose.panicked(running.phase),
+                    Err(payload) => {
+                        running.whose.panicked(running.phase);
+                        discard(payload);
+                    }
                 }
             });
         };
@@ -1406,11 +1416,6 @@ impl Server {
         drop(signal);
         report!(Diagnostic::ServerStopping { forced: false });
         let drained = Deadline::after(clock(), self.admission.drain_timeout);
-        let ended = |result: Result<(), tokio::task::JoinError>| {
-            if result.is_err() {
-                report!(Diagnostic::ServerTaskPanicked);
-            }
-        };
         within(clock, drained, async {
             while let Some(result) = tasks.join_next().await {
                 ended(result);
@@ -1427,7 +1432,10 @@ impl Server {
                 survivors: tasks.len()
             });
             let _first = cut.set(Cancelled::DrainExpired);
-            tasks.shutdown().await;
+            tasks.abort_all();
+            while let Some(result) = tasks.join_next().await {
+                discard(result);
+            }
         } else {
             report!(Diagnostic::ServerDrained { survivors: 0 });
         }

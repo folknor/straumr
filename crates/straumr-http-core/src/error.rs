@@ -1,5 +1,26 @@
 //! HTTP/1 errors, separated by the direction of the operation.
-use std::fmt;
+use crate::{
+    HeaderMapError, InvalidLimit,
+    fields::ReservedHeader,
+    h2::{
+        FrameError,
+        conn::{ConnError, Malformed, PeerGoAway, Rejection, ResetCause, SendError, StreamError},
+        hpack::HpackError,
+    },
+};
+use std::{error::Error, fmt};
+use straumr_base::Known;
+
+/// The errors of this crate, for the [`Shown`](straumr_base::Shown) of those above it. All that
+/// is in them is numbers and names of our own.
+#[doc(hidden)]
+pub fn known<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
+    straumr_base::plain!(error;
+        PeerError, UsageError, ReservedHeader, HeaderMapError, InvalidLimit,
+        ConnError, Malformed, PeerGoAway, Rejection, ResetCause, SendError, StreamError,
+        FrameError, HpackError,
+    )
+}
 
 /// A failure parsing peer input. Close the connection after a parse
 /// failure. A server can first send one [`crate::Response::from_error`].
