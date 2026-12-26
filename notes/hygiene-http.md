@@ -112,8 +112,7 @@ Bench: PARTLY - `brokkr bench http-body --protocol h2`: client_window_first agai
 Rapid reset, continuation flood, control flood and unread answers end a connection
 as abuse (`is_abuse`). The core says it only in the returned error, which is right
 for a sans-IO core as long as the drivers report it. The client maps all but one of
-them to `ErrorKind::Protocol`. If BUG-023 is resolved by moving the event to the
-engines, these belong to it.
+them to `ErrorKind::Protocol`.
 
 Bench: N/A
 
@@ -347,8 +346,7 @@ Bench: PARTLY - `brokkr bench http-connect --lookup system --callers 1,64 --driv
 
 For one pair of settings: `ping_interval` is `Option<NonZeroDuration>`, where `None` and `MAX` both mean off.
 `tcp_keepalive` is `Option<Duration>` with the same double, `ping_timeout` a bare `Duration`, and
-`IdlePool::timeout` a `NonZeroDuration`. The rule for `MAX` is applied to the keepalive in `Client::acquire`,
-in the WebSocket dialer, and once more in `socket::connect::prepare`.
+`IdlePool::timeout` a `NonZeroDuration`.
 
 Byte limits have three spellings as well: `WireBytes` for `wire_limit`, `DecodedBytes` for
 `Request::decoded_limit`, `BufferedBytes` for `buffered_body`, but a bare `u64` for `Config::body_limit`,
@@ -870,7 +868,10 @@ The keepalive, message, close and write timeouts of `straumr_ws::blocking` run w
 - the blocking `Stream` of an upgrade in `straumr-server/src/web/blocking.rs`, whose reads and writes keep their time by
   `Deadline` and `left` and do not ask. Its default read timeout is a day, so a keepalive set there does as good as nothing.
   Move: a `Waits` in it, `until` in `read` and `output`, and `nothing_by` and `no_room_by` for the errors. A parked session
-  waits for nothing and is not concerned. Enforced by: a test in which the only thing set is the keepalive;
+  waits for nothing and is not concerned. Enforced by: a test in which the only thing set is the keepalive. The stream
+  is not `straumr_ws::blocking::Punctual` either, a sealed trait of a crate that straumr-server does not depend on, so
+  there is no `WebSocket::shutdown` over it: a session has to follow `finish` with `Stream::close`, or no `close_notify`
+  goes out over TLS, and a wait for the client's end is up to it;
 - a bare `TcpStream`, and any stream of a caller. `WebSocket<S: Read + Write>` cannot tell them apart. A trait in place of
   `Read + Write` would say at compile time which streams keep to the timers, at the price of a wrapper for every foreign
   type.
@@ -916,8 +917,8 @@ Bench: N/A
 - A request refused by policy. `HostRefused` and `OriginRefused` are what an attack by DNS rebinding or across
   sites looks like, and what a forgotten name in `with_hosts` looks like on the first day. With
   `AcceptPolicy::upgrade` behind an HTTP server not even an error of a driver call is left, only the 403.
-- A connection that failed by a violation of the peer. straumr-http reports the same as `HttpHeadRejected`,
-  `HttpGoAway` and `HttpConnectionRetired`.
+- A connection that failed by a violation of the peer. straumr-http reports the same as `HttpGoAway` and
+  `HttpConnectionRetired`.
 
 The caller gets all of these as errors, so nothing is lost to a program that logs them. The events exist for the
 operator of one that does not. Move: `WsFailed { role, cause }` and `WsRefused { cause }`, with the
@@ -1006,5 +1007,20 @@ One move takes most of the list with it: **one settings object, checked once.** 
 opening's deadline and head budget and the clock are given at several places in three forms, and their relations (frame and
 message, idle and ping, message and output) are prose. A `Settings` with private fields and a `build` that refuses
 contradictions, taken by `AcceptPolicy`, `ClientHandshake` and `Dialer` alike, answers HTTP-133 and HTTP-145.
+
+Bench: N/A
+
+## HTTP-158 - `App::layer` promises more than the layers of an app see
+
+*Met while adding per-route upgrades; paths relative to `crates/straumr-server/src/web/`.*
+
+The page of `App::layer` in `app.rs` says that a layer is around everything that the app answers, except for a preflight of
+`permissive_cors`, and recommends it for logs and metrics. Answers that the server makes itself meet no layer: those to a
+request head that it refuses (400, 408, 431 and the like), the 413 of HTTP/2 for a declared length over
+`ExchangeConfig::limits`, and the 500 or 503 that takes the place of a reply that cannot be sent (`Unsent::stand_in` in
+`drive.rs`, which only decorates). So a layer that counts requests or bytes does not see them. The CORS headers of an
+HTTP/2 431 are a ticket of their own (straumr#81). From reading, not run.
+
+Move: name these answers on the page of `layer`, with where they can be observed instead.
 
 Bench: N/A

@@ -28,11 +28,10 @@ square brackets is a question of the hunt's brief.
 
 *From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
 
-Identifiers travel as `Vec<u64>`, `&[u64]` and `&'static [u64]` everywhere. That one choice causes findings BUG-010, BUG-012 and TLS-010:
+Identifiers travel as `Vec<u64>`, `&[u64]` and `&'static [u64]` everywhere. That one choice causes findings BUG-010 and BUG-012, and costs:
 
 - a caller's list of numbers can be one that has no encoding, so encoding it panics (BUG-010);
 - an identifier with an arc beyond `u64` cannot be represented, so a sound certificate is refused (BUG-012);
-- constants are arc lists that anybody can spell inline, and a dozen are (TLS-010);
 - every extension, name attribute and algorithm that is read allocates a `Vec<u64>` only to be compared.
 
 Move: `Oid(Cow<'static, [u8]>)` or similar, compared by bytes, made by a `const fn` from arcs (so a bad constant is a

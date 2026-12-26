@@ -16,6 +16,9 @@ or a slow test in a library's unit tests.
   `[member_check]` builds the library and binaries of every member with its
   defaults and without its tests. Both are slow only after a change of
   dependencies. The gate checks the host target.
+- **The documentation is linted in every one of those shapes.** The `[rustdoc]` phase only
+  reports and writes no pages. After a change it costs about what clippy does, and a few
+  seconds on a warm tree. A new sweep adds to both.
 - **What a missing feature does has its own filtered sweep.** The sweep with
   every feature cannot run a test of a build without one. `proxy-without-pac`
   runs the few about proxy scripts without an engine.

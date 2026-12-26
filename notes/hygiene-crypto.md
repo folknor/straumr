@@ -67,8 +67,8 @@ Bench: NONE - Linux with getrandom never takes the fallback. A bench of `OsRng` 
 
 *From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
 
-`rng/mod.rs` has a second `try_os_entropy` for targets such as `wasm32-wasip1`, and
-`tls/config.rs` a `rng: None`. But `x509/signer.rs`, `x509/identity.rs` and
+`rng/mod.rs` has a second `mod platform` for targets such as `wasm32-wasip1`, which gives no entropy source.
+But `x509/signer.rs`, `x509/identity.rs` and
 `jose.rs` name `crate::rng::OsRng` without a `cfg`. On such a target the name
 does not exist, so by reading the crate does not compile there. The branches,
 their documentation and the promise that RSA degrades there describe a build that
@@ -78,8 +78,8 @@ The wasm backend that does exist (`rng/wasm.rs`, and `host_fill.rs` with about 4
 lines) is also in no check: no `[[lint_sweep]]` names a wasm target, and
 `docs/security.md` says only that some other targets are type-checked by hand.
 
-Move: decide which targets are meant. Either an unconditional `OsRng` as in
-finding CRY-002 with a sweep for `wasm32-unknown-unknown` and `wasm32-wasip1`, or remove
+Move: decide which targets are meant. Either an `OsRng` on every target, which fails where there is no source,
+with a sweep for `wasm32-unknown-unknown` and `wasm32-wasip1`, or remove
 the branches.
 
 Enforceable: yes, by a `[[lint_sweep]]` for each target claimed.
@@ -98,7 +98,7 @@ These still reach for the system's:
 - `CertSigner::sign` in `x509/signer.rs` (ML-DSA), with no variant that takes a
   source.
 - `ambient_salt` in `rsa/private_op.rs`, through `rng::try_os_entropy`, for
-  `sign_pkcs1v15` and `sign_with_public_salt`.
+  `sign_pkcs1v15` and `PssSpec::sign_with_salt`.
 
 The second degrades instead of failing: with no entropy the blinding salt is zero.
 It does report `EntropyUnavailable`, so it is not silent. But the reason written at
@@ -116,7 +116,7 @@ Enforceable: a textlint that lists the files which may name `OsRng`.
 *From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
 *RSA signing reaches for the operating system by itself.*
 
-`sign_pkcs1v15` and `PssSpec::sign_with_public_salt` draw the blinding salt with
+`sign_pkcs1v15` and `PssSpec::sign_with_salt` draw the blinding salt with
 `ambient_salt()`, which calls the OS and falls back to zero. `CertSigner::sign`
 uses them, and calls ML-DSA with a hard-wired `OsRng`. `Ps256Signer::sign` does the
 same but has `sign_with_rng` beside it.
@@ -502,3 +502,16 @@ validation in the type. A larger change; I note it because three findings come f
 it.
 
 Bench: COVERED - `brokkr bench signature --key ecdsa-p256,ecdsa-p384 --op sign,verify,keygen`, kv.us_per_op, and kv.allocations_per_op with `--build allocations`; `brokkr bench key-load --key ecdsa-p256,ecdsa-p384`, wall and the same allocations, for the import.
+
+## CRY-082 - `CPU.md` says nothing about the padding scan among its secret-dependent work
+
+*Met while moving the scan into `ct`; paths relative to `crates/straumr-tls/`.*
+
+The section "Secret-dependent work" of `CPU.md` lists what the crate claims about control flow and memory access on
+secrets, tag comparisons among them. The search that strips the zero padding of a TLS 1.3 record, `ct::last_nonzero`, is
+not there, although its doc comment promises that the time does not show how much of the buffer is padding and asks
+for the machine code to be looked at before a change.
+
+Move: a sentence in that section.
+
+Bench: N/A

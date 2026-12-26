@@ -24,11 +24,24 @@ Left out, on purpose:
 - `unwrap_used`, `expect_used`, `panic`, `too_many_lines` and
   `cognitive_complexity` suit a binary. A library's tests and its
   proven-infallible internals are written with what they forbid.
-- The rustdoc link lints do nothing without a rustdoc phase in the check, which
-  costs check time (`check-time.md`). They are not adopted until that is measured.
-  `brokkr check --script release` builds the documentation with warnings denied.
 - `print_stdout` and `print_stderr`: event logging goes through the optional
   adapter in `straumr-diagnostics`, which `diagnostic-facade-owner` guards.
+
+## The documentation
+
+The `[rustdoc]` table in `brokkr.toml` has the gate run rustdoc over every build shape that
+clippy sees, and any warning fails it: a link that leads nowhere, or one that names a target
+which its text already finds. docs.rs builds with every feature on, but a user who builds
+the pages does not have to, so a link has to hold in each shape. Three things to know:
+
+- An item behind a feature that the page itself does not need is named as code, without a link.
+- A macro that expands in several modules gives its links by their full path. The text is then
+  the last name alone, as in ``[`PartialWrite`](crate::Error::PartialWrite)``: a text that
+  finds the item by itself makes the target redundant where the item is imported.
+- `[lints] allow_exact` in `brokkr.toml` names the pages that do not hold to this yet.
+
+`brokkr check --script release` builds the pages of the published crates once more, with
+every feature, and takes no exceptions.
 
 ## Options of connected sockets
 

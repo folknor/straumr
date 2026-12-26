@@ -89,7 +89,7 @@ Bench: N/A
 
 *From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
 
-`fetch` in `pac/script.rs` builds its own `ProxyConnector` with `TlsPolicy::default()`,
+`fetch` in `pac/script/cache/fetch.rs` builds its own `ProxyConnector` with `TlsPolicy::default()`,
 no user agent, 3 redirects. A PAC server with a certificate of the company's own CA
 fails on Linux, whatever `with_proxy_tls` and `with_origin_tls` say, and the only ways
 out are a `settings_reader` that fetches the text itself, or a build with
@@ -250,7 +250,7 @@ Bench: N/A
 
 *From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
 
-`connector::Heard` and `pac::script::Heard` both wrap a stream to learn whether the peer
+`Heard` in `connector.rs` and `Heard` in `pac/script/cache/fetch.rs` both wrap a stream to learn whether the peer
 ever said a word, with different rules about what counts as hanging up
 (`Line::note` lists kinds, `fault` goes by a marker and `Truncated`). The second exists
 since "the errors of HTTP do not say it". If `ConnectError` or the HTTP error told "no byte of a

@@ -378,6 +378,24 @@ other is lost, and a read of it fails with the reset, unless something else such
 `upload_total` has ended the body by then. If the work is dropped as well, synchronous code that still
 reads gets the error that ended the request.
 
+### How the client ends a connection
+
+When a connection of `straumr-http` is over and its transport still works, the client tries to
+close that before it drops it. Over TLS this sends a `close_notify`, by which the peer can tell
+that the end was meant. That is so at the end of the idle time, for a connection that makes room
+for another one, for a dropped client, for a request that was given up, and also if the peer
+broke the protocol or ended first. The requests have their answers before that. The client
+does not wait for the peer to close as well, unless it has a reason to give on HTTP/2, which the
+next section describes. It sends nothing more of a request, but what the transport had already
+taken can still go out.
+
+Usually the first attempt is enough. If it is not, for instance because the peer does not
+read what was sent before, the client goes on for at most a second. The connection counts towards
+`ClientLimits::connections` until then. It is dropped at once if a request waits for that place,
+or if another one may wait for the outcome of a proxy login on it. Then, and if the process
+exits or the Tokio runtime ends first, the `close_notify` may not get out. The stream of a
+connector of yours is closed with its `poll_close`.
+
 ### The end of an HTTP/2 connection
 
 When the client ends a connection because the server broke the protocol, went over a limit
@@ -525,7 +543,7 @@ setting that asks.
 
 ### Process-wide diagnostics (`straumr-diagnostics`)
 
-Every networking crate depends on `straumr-diagnostics` with no features
+The networking crates depend on `straumr-diagnostics` with no features
 enabled, so event dispatch compiles away by default. Enable a feature in your
 application's `Cargo.toml`:
 
@@ -557,6 +575,13 @@ names the place in straumr's source where the HTTP client broke an invariant of 
 own. That is a bug here. The error of the request, `LocalKind::Invariant`, has the
 place as its source, or what the protocol engine said.
 
+The parsers and engines of `straumr-http-core` report nothing. They return their errors, and
+whoever drives them decides about that. A server reports what a client got wrong as
+`ServerFailed`, with the phase and a `cause` such as `Malformed` or `Http2`, and has the exact
+rule in [its own events](#server-events-straumr-server). An HTTP client reports the end of a
+connection as `HttpConnectionRetired`, with the kind of failure. A response that it refuses
+while an HTTP/2 connection goes on is only in the error of its request.
+
 Some events say what no error does:
 
 - `HttpConnectionRetired` has the `reason` that first kept a connection from taking more
@@ -572,7 +597,7 @@ Some events say what no error does:
 - `ThreadStartFailed`: the system refused a thread. `name` says which, without the
   `straumr-` that the names of all threads here begin with. Whatever needed it reports its
   own failure, or goes on without it.
-- `TlsRsaFault`, at `Error`: a private RSA operation gave a wrong result, which was not
+- `RsaFault`, at `Error`: a private RSA operation gave a wrong result, which was not
   released. The key is damaged in memory, or the machine miscomputed.
 - `TlsInstalledRootsSkipped`: so many files or entries of the system's trust store could
   not be used. See [TLS trust](tls-trust.md#native-roots).

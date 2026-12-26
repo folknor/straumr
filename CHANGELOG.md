@@ -73,6 +73,11 @@ breaking: raise the requirements on all straumr crates together.
   digests are in `algorithm_oid` in place of `x509::oid`, under the same names, and so are those
   of encrypted keys. The identifiers of names, extensions, policies and revocation stay in
   `x509::oid`. The trait `EntropySource` is in `rng` in place of `tls`.
+- **straumr-tls**: **Breaking change**: `BoxedRsaPrivateKey::public_key` returns a reference, as
+  that of an ML-DSA key does. Clone it where you need to own it. The output of a `hash::Digest` can
+  be held in `Zeroizing` in generic code too.
+- **straumr-diagnostics**: **Breaking change**: `TlsBlindingCacheBusy` is `RsaBlindingCacheBusy`,
+  and `TlsRsaFault` is `RsaFault`, since signing for JOSE reports them as well.
 - **straumr-server**: **Breaking change**: the source of an `IdentityError` over a PKCS#8 key is a
   `straumr_tls::keys::PrivateKeyError`. It was an `x509::Error` with the same causes.
 - **straumr-tls**: A peer's bad key share is always answered with `illegal_parameter`, and
@@ -102,6 +107,18 @@ breaking: raise the requirements on all straumr crates together.
   `Multipart::new(request, limits)` and answers another type than `multipart/form-data` with 415
   in place of 400. `Multipart::next` gives a `Part`, with its name, file name and type,
   in place of an `Event`. `Part::data` gives its pieces, and a part that is dropped is passed over.
+- **straumr-server**: The new feature `extract` gives handlers typed arguments, much as axum has
+  them: `app.route(method, path, limit, typed(&state, handler))` takes an async function of
+  `State`, `Path`, `Query`, `Extension` and, for the body, `Json`, `Form`, `Multipart`, `Body` or
+  `Request`, and `typed_blocking` a plain one. Write your own with `FromRequestParts` and
+  `FromRequest`. A `Result` as an argument leaves the answer to a failure to the handler.
+- **straumr-server**: `ContentError::is_malformed` tells content that is no JSON at all from JSON
+  that is not what the application asked for. A `ContentError` turns into a `Reply`, so `?` works
+  behind `Request::query`. `Request::json` refuses invalid UTF-8 also in fields that the
+  application does not read.
+- **straumr-server**: A multipart form is no longer refused for parameters of a
+  `content-disposition` other than `name` and `filename`, such as the `filename*` that some
+  clients send. They are passed over, and nothing is taken from them.
 - **straumr-server** and **straumr-http-core**: `App::rewrite_path` has requests go by another
   path than the one that was sent, before the routes and all layers and without a redirect.
   `app.rewrite_path(|path| path.trim_end_matches('/').into())` makes `/news/` the same as
@@ -155,6 +172,13 @@ breaking: raise the requirements on all straumr crates together.
   connection over an error, such as a violation of the protocol or a `PING` without an answer.
   The `GOAWAY` was made and never sent. Nothing goes out any more of the requests that had not
   begun to. Added `h2::conn::Connection::close_with`, which takes debug data.
+- **straumr-http**: The client closes a connection that it is done with, and does not just drop
+  it. Over TLS that sends a `close_notify` when a pooled connection expires, makes room for
+  another or goes with its client. A request that waits for its place is not held up.
+- **straumr-http-core** and **straumr-diagnostics**: **Breaking change**: Removed the event
+  `HttpHeadRejected`. It came for a forbidden byte in any field value, also one of your own that
+  was only checked, and for no other fault of a head. Look at `ServerFailed` and
+  `HttpConnectionRetired` instead. `straumr-http-core` no longer depends on `straumr-diagnostics`.
 - **straumr-proxy**: `HttpConnector::shared_system` is one call for the proxy settings and
   the trust of the machine, with the `system-trust` feature. `shared` trusts the compiled-in
   roots and `shared_without_roots` nobody. All three, and `shared` and `shared_system` of
@@ -185,6 +209,12 @@ breaking: raise the requirements on all straumr crates together.
 - **straumr-proxy**: **Breaking change**: `PacScript::with_runtime` and `with_date_sources` take a
   `PacScriptTuning`, without the cache lifetimes that only a resolver has. It is
   `PacTuning::script`, so set `tuning.script.dns_timeout` in place of `tuning.dns_timeout`.
+- **straumr-ws**: On Tokio `finish` ends the stream also after a failure it finds itself, and returns
+  the error at last. A peer that breaks the protocol while this end closes can be sending still,
+  and `ws.finish().await?` could cost it the Close. So such an error can take up to the close
+  timeout. If the call is dropped before that, `recv` has the error. A shutdown of the stream that
+  failed for good is reported once and not tried again. The blocking `finish` and `shutdown` leave
+  an error they have not returned yet to `read` as well.
 - **straumr-ws**: Added `blocking::WebSocket::shutdown`, which ends the stream too: the closing
   handshake, a `close_notify` over TLS, the end of the socket's output, and a wait for the peer's,
   all within the close timeout. Without it a client that dropped its WebSocket said no
@@ -631,7 +661,7 @@ breaking: raise the requirements on all straumr crates together.
   could look every 50 milliseconds. A Unix socket that is bound without its lock, or whose file
   is left behind, is reported.
 - **straumr-tls**: An RSA signature that fails its check is still computed again without the
-  CRT, and every such fault is now reported as `Event::TlsRsaFault` at `Level::Error`. The key
+  CRT, and every such fault is now reported as `Event::RsaFault` at `Level::Error`. The key
   is damaged in memory or the machine miscomputes, so suspect the hardware.
 - **straumr-tls**: **Breaking changes**: `pop`, `pop_into`, `recv`, `recv_into` and
   `abort_with_alert` of `Connection` could not fail and no longer return a `Result`. An empty

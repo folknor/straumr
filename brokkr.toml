@@ -59,7 +59,7 @@ features = [
     "straumr-proxy/system-trust", "straumr-proxy/public-suffix",
     "straumr-server/web", "straumr-server/tokio", "straumr-server/tls",
     "straumr-server/json", "straumr-server/form", "straumr-server/multipart",
-    "straumr-server/files", "straumr-server/compression",
+    "straumr-server/files", "straumr-server/compression", "straumr-server/extract",
     "straumr-server/stub",
     "straumr-sftp/tokio",
     "straumr-time/socket", "straumr-time/tcp", "straumr-time/tokio",
@@ -112,7 +112,7 @@ features = [
     "straumr-proxy/system-trust", "straumr-proxy/public-suffix",
     "straumr-server/web", "straumr-server/tokio", "straumr-server/tls",
     "straumr-server/json", "straumr-server/form", "straumr-server/multipart",
-    "straumr-server/files", "straumr-server/compression",
+    "straumr-server/files", "straumr-server/compression", "straumr-server/extract",
     "straumr-server/stub",
     "straumr-sftp/tokio",
     "straumr-time/socket", "straumr-time/tcp", "straumr-time/tokio",
@@ -434,6 +434,30 @@ region = "code"
 allow_marker = "// machine trust"
 message = "take the trust from test_trust in crates/straumr-tls/tests/support/trust.rs, within straumr_test_support::on_test_machine"
 
+# The documentation of every build shape, private items left out. The release script builds
+# that of the published crates once more, with all features.
+[rustdoc]
+
+# Pages that link to what a missing feature takes away. An entry hides every broken link of
+# its file, in every shape. So it goes when the links named here are fixed, and not only when
+# brokkr calls it stale. Name an item behind a feature as code, without a link.
+[lints]
+allow_exact = [
+    # `SystemClock`, without `blocking`.
+    "rustdoc::broken_intra_doc_links@crates/straumr-http/src/clock.rs",
+    # `Self::reader`, without `blocking`.
+    "rustdoc::broken_intra_doc_links@crates/straumr-http/src/body.rs",
+    # `web::Next::run` and `web::Reply::into_reader`, without `web`.
+    "rustdoc::broken_intra_doc_links@crates/straumr-server/src/events.rs",
+    # `web::Body` and `web::Body::collect`, without `web`.
+    "rustdoc::broken_intra_doc_links@crates/straumr-server/src/failure.rs",
+    # `App::compress`, without `compression`.
+    "rustdoc::broken_intra_doc_links@crates/straumr-server/src/web/reply.rs",
+    # `TlsStream::new_async`, with `futures-io` and without `tokio`. The full gate has no such
+    # shape and calls this stale, but `-p straumr-http -p straumr-tls` and the like do.
+    "rustdoc::broken_intra_doc_links@crates/straumr-tls/src/stream/asynchronous.rs",
+]
+
 [manifest]
 lints_workspace_required = true
 
@@ -486,7 +510,7 @@ packages = [
     "straumr-ws",
 ]
 features = [
-    "blocking", "client", "compression", "dial", "files", "form", "futures-io",
+    "blocking", "client", "compression", "dial", "extract", "files", "form", "futures-io",
     "high-level-client", "http-connector", "json", "legacy-digests", "log",
     "multipart", "native-roots", "observer", "pac", "public-suffix", "socket", "stub",
     "system-trust", "tcp", "tls", "tokio", "ureq", "web", "webpki-roots",
@@ -548,7 +572,7 @@ features = [
     "straumr-proxy/system-trust", "straumr-proxy/public-suffix",
     "straumr-server/web", "straumr-server/tokio", "straumr-server/tls",
     "straumr-server/json", "straumr-server/form", "straumr-server/multipart",
-    "straumr-server/files", "straumr-server/compression",
+    "straumr-server/files", "straumr-server/compression", "straumr-server/extract",
     "straumr-server/stub",
     "straumr-sftp/tokio",
     "straumr-time/socket", "straumr-time/tcp", "straumr-time/tokio",
@@ -608,7 +632,7 @@ features = [
     "straumr-proxy/system-trust", "straumr-proxy/public-suffix",
     "straumr-server/web", "straumr-server/tokio", "straumr-server/tls",
     "straumr-server/json", "straumr-server/form", "straumr-server/multipart",
-    "straumr-server/files", "straumr-server/compression",
+    "straumr-server/files", "straumr-server/compression", "straumr-server/extract",
     "straumr-server/stub",
     "straumr-sftp/tokio",
     "straumr-time/socket", "straumr-time/tcp", "straumr-time/tokio",
@@ -749,6 +773,14 @@ require_live_paths = true
 paths = ["crates/*/src/**/*.rs"]
 exclude = ["crates/straumr-diagnostics/src/lib.rs"]
 message = "route library diagnostics through straumr-diagnostics"
+
+# The engines return their errors, and only the driver knows whether one is about a peer.
+[[textlint]]
+name = "http-core-reports-nothing"
+pattern = '\bstraumr-diagnostics\b'
+require_live_paths = true
+paths = ["crates/straumr-http-core/Cargo.toml"]
+message = "return the error, and let the driver of the engine report it"
 
 # Whoever looks at a process sees by the name which threads are ours and what each is for, and
 # a thread that the system refuses is one event, whichever crate asked for it. The threads of

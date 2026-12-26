@@ -170,44 +170,6 @@ such a payload.
 
 Bench: N/A
 
-## BUG-023 - `HttpHeadRejected` is reported for the wrong things and not for the right ones
-
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-`grammar::field_value_error` is the only `report!` in the crate, with
-`HttpHeadRejected`. It is called when a *field value* has a forbidden byte.
-
-Not reported: every other reason a head is refused. Bare LF, bad names, folding,
-over-long lines and sections, too many fields, missing or doubled `Host`,
-conflicting framing, bad targets and versions. Those are the ones an operator
-looks for, the smuggling shapes first of all. HTTP/2 heads are never reported at
-all, for a bad value either: `check_value` goes past this function.
-
-Reported although no head was rejected:
-
-- outgoing fields of our own caller, through `check_field_parts`: any
-  `Response::header`, `Request::header`, `validate_field`. So `Proxy` configuration
-  (`straumr-proxy/src/proxy.rs`), a trailer in `straumr-server/src/web/reply.rs`
-  and an extra header in `straumr-ws/src/grammar.rs` report a rejected head when the
-  application passed a bad value;
-- the public predicate `is_field_value`, which only asks;
-- trailers, and `OwnedRequestHead::from_parts`.
-
-It has probably followed the one function that was easy to instrument.
-
-Move: report where a peer's message is refused, in `ServerConn::fail`,
-`ClientConn::fail`, the stateless parsers' callers and `Connection::fail` /
-`reset_for_peer`, and nowhere in `grammar`. Give the event the reason, a number or
-a small enum as `ServerFailed` and the TLS events have; `Event` may carry protocol
-codes. Or remove the event: a sans-IO core that returns the error has told its
-driver, and `straumr-server` reports `ServerFailed` with the phase. As it is, the
-two overlap for a few kinds of fault out of many.
-Enforce: a textlint that forbids `straumr_diagnostics` in `src/grammar*` and
-`src/fields.rs`; a test with an observer that feeds one input per `PeerError` and
-expects one event each, and none for a refused `Response::header`.
-
-Bench: N/A
-
 ## BUG-072 - A request that was given up with its HEADERS still queued stays `MaybeSent` when nothing of it went out
 
 *Met while reviewing; paths relative to `crates/straumr-http/src/`.*
@@ -222,40 +184,5 @@ callers have their error before the connection fails. From reading, not reproduc
 
 Move: what ends a connection settles the departed spans and the given-up requests that had not begun, as it does the active
 ones. Enforce: a test beside those of `session.rs` that cancels behind a stuck write and then breaks it.
-
-Bench: N/A
-
-## BUG-073 - The HTTP client closes TLS connections without `close_notify`
-
-*Met while reviewing; paths relative to `crates/straumr-http/src/`.*
-
-The pump in `session.rs` closes its side of the transport (`poll_close`) only in `farewell`, which runs after a connection
-error that the engine has a `GOAWAY` or the like for. At every ordinary end (idle expiry, the idle limit and eviction, the
-pool dropped) and at other failures the transport is dropped, and dropping a `straumr-tls` stream sends nothing. So a peer
-of an `https` connection, HTTP/1.1 or HTTP/2, sees the TCP end with no `close_notify`, which RFC 8446 section 6.1 asks of each side
-before it closes its write side. It happens to every pooled TLS connection that idles out. No request is harmed, since all
-have their answers. A peer that insists on the alert sees a cut stream, which is what `docs/security.md` says straumr
-itself reports for an end without one. From reading, not run.
-
-No `GOAWAY` is wanted at these ends: the client takes no streams, and one without an error would say no more than the close.
-
-Move: at an end without a failure, close the transport with a bound on the time, as `farewell` does, without holding up
-whoever waits for the connection slot. Enforce: a test with a TLS peer that lets a pooled connection expire and asserts that
-it received `close_notify`.
-
-Bench: N/A
-
-## BUG-074 - A multipart form is refused whole for a `filename*` beside `filename`
-
-*Met while accounting; paths relative to `crates/straumr-server/src/web/`.*
-
-`headers` in `multipart.rs` takes `name` and `filename` in `Content-Disposition` and answers any other parameter with
-`BodyError::Content`, a 400 for the whole form. RFC 7578 section 4.2 says that a sender must not use `filename*` in
-`multipart/form-data`, so the refusal is within the standard. Some clients send it all the same beside `filename`; .NET's
-`HttpClient` is said to do so for every file, which was not checked. From reading, not run.
-
-Move: decide. Either pass over parameters that are not known, keeping the refusal of a second `name` or `filename` and
-never taking the name from `filename*`, or keep the refusal and say so in the module's documentation. Enforce: a test with
-both parameters.
 
 Bench: N/A
