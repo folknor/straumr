@@ -58,6 +58,8 @@ pub use store::RootCertStore;
 #[cfg(any(feature = "system-trust", all(test, feature = "webpki-roots")))]
 pub(crate) use store::TrustAnchor;
 pub use verify::CertificatePolicy;
+#[cfg(feature = "system-trust")]
+pub(crate) use verify::supplied_path;
 pub(crate) use verify::{decode_peer, is_self_signed, platform_leaf, verification_time};
 
 /// Bounds on the unordered peer pool, shared by both verifiers.

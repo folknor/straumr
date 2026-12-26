@@ -1,5 +1,6 @@
 //! Pure decisions for Security.framework. OSStatus values from Apple's SecBase.h.
 use super::{Extra, PlatformError, PlatformOperation};
+use crate::tls::trust::AcceptedPath;
 use crate::tls::{AlertDescription, CertificateError, CertificateReason, VerifierError};
 use crate::x509::Time;
 use alloc::vec::Vec;
@@ -15,19 +16,21 @@ fn may_supply_anchor(mut settings: impl FnMut(u32) -> i32) -> bool {
         .all(|domain| matches!(settings(domain), ITEM_NOT_FOUND | NO_TRUST_SETTINGS))
 }
 
+/// The extra roots that macOS is to take as anchors, each with what it is given for it.
+///
 /// Query only eligible anchors. An exact pin still needs a valid leaf,
 /// but a CA used solely to issue other certificates is outside the path.
-pub(super) fn anchors<T>(
-    extras: &[Extra],
+pub(super) fn anchors<'a, T>(
+    extras: &'a [Extra],
     leaf: &[u8],
     time: &Time,
     mut certificate: impl FnMut(&[u8]) -> Result<T, VerifierError>,
     mut settings: impl FnMut(&T, u32) -> i32,
-) -> Result<Vec<T>, VerifierError> {
+) -> Result<Vec<(&'a Extra, T)>, VerifierError> {
     let mut anchors = Vec::new();
     for extra in extras {
         let exact = extra.der == leaf;
-        if !crate::x509::cert::anchor_allows_path(extra.issues, exact) {
+        if !crate::x509::cert::anchor_allows_path(extra.anchor.issues(), exact) {
             continue;
         }
         let anchor = certificate(&extra.der)?;
@@ -39,9 +42,25 @@ pub(super) fn anchors<T>(
                 .at(0)
                 .into());
         }
-        anchors.push(anchor);
+        anchors.push((extra, anchor));
     }
     Ok(anchors)
+}
+
+/// By whose trust macOS accepted `path`. It asks the anchors it was `given` before its own
+/// settings and roots, so a path that ends at one of them counts because of it. An extra
+/// root that was left to macOS is not among them.
+pub(super) fn accepted<'a>(path: Vec<Vec<u8>>, given: &[&'a Extra]) -> AcceptedPath<'a> {
+    let supplied = given
+        .iter()
+        .find(|extra| path.last().is_some_and(|last| *last == extra.der));
+    match supplied {
+        Some(extra) => AcceptedPath::Supplied {
+            path,
+            anchor: &extra.anchor,
+        },
+        None => AcceptedPath::Machine(alloc::vec![path]),
+    }
 }
 
 const CERTIFICATE_EXPIRED: isize = -67818;
@@ -216,6 +235,7 @@ fn refusal(code: Option<isize>) -> CertificateError {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::stand_in;
     use super::*;
     use alloc::vec;
 
@@ -237,17 +257,26 @@ mod tests {
     fn pins_apply_only_to_the_exact_leaf_within_its_validity() {
         use crate::x509::Validity;
         let extras = [true, false].map(|issues| Extra {
-            der: alloc::vec![u8::from(issues)],
-            issues,
             validity: Validity::new(Time::from_unix(10), Time::from_unix(20)),
+            ..stand_in(u8::from(issues), issues)
         });
         let select = |leaf, now, status| {
-            anchors(
+            let given = anchors(
                 &extras,
                 &[leaf],
                 &Time::from_unix(now),
                 |der| Ok(der[0]),
                 |_, _| status,
+            )?;
+            // Each beside what it was made into.
+            Ok::<Vec<u8>, VerifierError>(
+                given
+                    .into_iter()
+                    .map(|(extra, cert)| {
+                        assert_eq!(extra.der, [cert]);
+                        cert
+                    })
+                    .collect(),
             )
         };
         assert_eq!(select(2, 21, ITEM_NOT_FOUND).unwrap(), [1]);
@@ -261,6 +290,41 @@ mod tests {
                 assert!(select(leaf, now, 0).unwrap().is_empty());
             }
         }
+    }
+
+    /// Only what macOS was given in this evaluation can have been trusted because of us, and
+    /// only as the end of the path.
+    #[test]
+    fn a_path_rests_on_a_given_root_only_where_it_ends_there() {
+        let extras = [stand_in(1, true), stand_in(2, true)];
+        let supplier = |path: &[u8], given: &[&Extra]| {
+            let path: Vec<Vec<u8>> = path.iter().map(|&cert| vec![cert]).collect();
+            match accepted(path.clone(), given) {
+                AcceptedPath::Machine(chains) => {
+                    assert_eq!(chains, [path]);
+                    None
+                }
+                AcceptedPath::Supplied {
+                    path: same,
+                    anchor: by,
+                } => {
+                    assert_eq!(same, path);
+                    let by = extras
+                        .iter()
+                        .find(|e| core::ptr::eq(&raw const e.anchor, by));
+                    Some(by.unwrap().der[0])
+                }
+            }
+        };
+        let [first, second] = &extras;
+        assert_eq!(supplier(&[9, 8, 1], &[first, second]), Some(1));
+        assert_eq!(supplier(&[9, 8, 2], &[first, second]), Some(2));
+        assert_eq!(supplier(&[1], &[first]), Some(1));
+        // One that was left to macOS, one of its own, and one further down.
+        assert_eq!(supplier(&[9, 8, 2], &[first]), None);
+        assert_eq!(supplier(&[9, 8, 7], &[first, second]), None);
+        assert_eq!(supplier(&[9, 1, 7], &[first, second]), None);
+        assert_eq!(supplier(&[], &[first]), None);
     }
 
     #[test]

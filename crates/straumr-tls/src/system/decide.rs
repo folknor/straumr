@@ -93,28 +93,32 @@ impl Allowed {
 /// acceptance. Each is allowed at most once and any other answer is final. It
 /// is returned as Windows gave it: several codes share one meaning, and only the
 /// code itself decides what may be forgiven.
-pub(super) fn verdict(
+///
+/// An accept comes with the supplied root it took, and with none if Windows trusts the
+/// path by itself.
+pub(super) fn verdict<'a>(
     report: &Report,
-    extras: &[Extra],
+    extras: &'a [Extra],
     name_exempt: bool,
     mut again: impl FnMut(Allowed) -> Result<Answer, VerifierError>,
-) -> Result<Result<(), Answer>, VerifierError> {
+) -> Result<Result<Option<&'a Extra>, Answer>, VerifierError> {
     let forgivable = trust::UNTRUSTED_ROOT | trust::REVOCATION_UNKNOWN | trust::REVOCATION_OFFLINE;
     // Relax unknown-root policy only for one simple chain. The last
     // certificate cannot authorize a second chain in the same report.
-    let supplied = report.status & trust::UNTRUSTED_ROOT != 0
+    let single = report.status & trust::UNTRUSTED_ROOT != 0
         && report.status & !forgivable == 0
-        && report.chains == 1
-        && extras.iter().any(|e| {
-            e.der == report.last
-                && crate::x509::cert::anchor_allows_path(e.issues, report.length == 1)
-        });
+        && report.chains == 1;
+    let supplied = extras.iter().find(|e| {
+        single
+            && e.der == report.last
+            && crate::x509::cert::anchor_allows_path(e.anchor.issues(), report.length == 1)
+    });
     let mut allowed = Allowed::default();
     let mut answer = report.policy;
     loop {
         match answer.code {
-            0 => return Ok(Ok(())),
-            code::UNTRUSTED_ROOT if supplied && !allowed.root => allowed.root = true,
+            0 => return Ok(Ok(supplied.filter(|_| allowed.root))),
+            code::UNTRUSTED_ROOT if supplied.is_some() && !allowed.root => allowed.root = true,
             code::NAME_MISMATCH if name_exempt && !allowed.name => allowed.name = true,
             _ => return Ok(Err(answer)),
         }

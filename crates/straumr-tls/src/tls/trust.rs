@@ -69,17 +69,38 @@ impl PlatformVerifier {
     }
 }
 
+/// The path on which a platform accepted a server, and by whose trust. It goes from the
+/// server's certificate up to a trust anchor, each followed by its issuer.
+#[cfg(feature = "system-trust")]
+#[cfg_attr(
+    not(any(windows, target_os = "macos", test)),
+    expect(
+        dead_code,
+        reason = "Only native verifier targets have a platform that accepts a path"
+    )
+)]
+pub(crate) enum AcceptedPath<'a> {
+    /// The machine trusts the anchor, by its own rules and with whatever these make of the
+    /// limits in it. More chains follow the first if the anchor is trusted because of
+    /// another one, see `CERT_CHAIN_CONTEXT` of Windows.
+    Machine(Vec<Vec<Vec<u8>>>),
+    /// The platform took the caller's word for the anchor. So that is not the machine's
+    /// trust, and the path has to hold by the rules of this crate too.
+    Supplied {
+        /// With the certificate of `anchor` as the last one.
+        path: Vec<Vec<u8>>,
+        anchor: &'a super::pki::TrustAnchor,
+    },
+}
+
 /// A verifier that tells what its acceptance rests on.
 #[cfg(feature = "system-trust")]
 pub(crate) trait PathVerifier: Send + Sync {
-    /// The path of a server that is accepted. It is one chain of certificates from
-    /// the server's up to a trust anchor, each followed by its issuer. More chains
-    /// follow if the anchor is trusted because of another one, see
-    /// `CERT_CHAIN_CONTEXT` of Windows.
+    /// The path of a server that is accepted.
     fn accepted_path(
         &self,
         peer: &super::PeerCertificates<'_>,
-    ) -> Result<Vec<Vec<Vec<u8>>>, super::VerifierError>;
+    ) -> Result<AcceptedPath<'_>, super::VerifierError>;
 
     /// Whether the caller supplied this very certificate as a root. Only then may a
     /// server show one that says CA: it is trusted as itself.

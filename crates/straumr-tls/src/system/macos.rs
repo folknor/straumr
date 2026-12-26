@@ -6,7 +6,7 @@ use super::{
 };
 use crate::tls::{
     CertificateError, CertificateReason, Error, PeerCertificates, VerifierError,
-    trust::PathVerifier,
+    trust::{AcceptedPath, PathVerifier},
 };
 use alloc::string::ToString;
 use alloc::vec::Vec;
@@ -350,7 +350,7 @@ impl PathVerifier for Verifier {
     fn accepted_path(
         &self,
         peer: &PeerCertificates<'_>,
-    ) -> Result<Vec<Vec<Vec<u8>>>, VerifierError> {
+    ) -> Result<AcceptedPath<'_>, VerifierError> {
         crate::tls::pki::check_chain_size(peer.chain.as_slice()).map_err(CertificateError::from)?;
         if !peer.peer_is_server {
             return Err(Error::InappropriateState.into());
@@ -378,8 +378,10 @@ impl PathVerifier for Verifier {
             certs.extend(certificate(der)?);
         }
         let certs = Owned::array(&certs)?;
-        let anchors =
-            macos_decide::anchors(&self.0, leaf, time, extra_certificate, settings_status)?;
+        let (given, anchors): (Vec<_>, Vec<_>) =
+            macos_decide::anchors(&self.0, leaf, time, extra_certificate, settings_status)?
+                .into_iter()
+                .unzip();
         let hostname = Owned::string(&name)?;
         // SAFETY: every call receives live objects of the indicated types.
         unsafe {
@@ -426,7 +428,7 @@ impl PathVerifier for Verifier {
                 || without_the_name(&trust, leaf),
                 || recorded(&trust),
             )?;
-            Ok(alloc::vec![evaluated(&trust)?])
+            Ok(macos_decide::accepted(evaluated(&trust)?, &given))
         }
     }
 

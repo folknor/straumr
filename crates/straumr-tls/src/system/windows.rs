@@ -11,7 +11,7 @@ use super::{
 };
 use crate::tls::{
     CertificateError, CertificateReason, Error, PeerCertificates, VerifierError,
-    trust::PathVerifier,
+    trust::{AcceptedPath, PathVerifier},
 };
 use alloc::string::ToString;
 use alloc::vec::Vec;
@@ -78,7 +78,7 @@ impl PathVerifier for Verifier {
     fn accepted_path(
         &self,
         peer: &PeerCertificates<'_>,
-    ) -> Result<Vec<Vec<Vec<u8>>>, VerifierError> {
+    ) -> Result<AcceptedPath<'_>, VerifierError> {
         check(peer, &self.0)
     }
 
@@ -89,10 +89,10 @@ impl PathVerifier for Verifier {
 
 /// Ask Windows about the chain a server sent, for its name and time. An
 /// exemption drops the comparison with the name, which Windows is still told.
-pub(super) fn check(
+fn check<'a>(
     peer: &PeerCertificates<'_>,
-    extras: &[Extra],
-) -> Result<Vec<Vec<Vec<u8>>>, VerifierError> {
+    extras: &'a [Extra],
+) -> Result<AcceptedPath<'a>, VerifierError> {
     if !peer.peer_is_server {
         return Err(Error::InappropriateState.into());
     }
@@ -133,20 +133,28 @@ pub(super) fn check(
     let verdict = decide::verdict(&report, extras, peer.name_exempt, |allowed| {
         path.policy(&mut name, allowed)
     })?;
-    if let Err(answer) = verdict {
+    let supplied = verdict.map_err(|answer| {
         // The answer that decided, which need not be the first one.
         straumr_diagnostics::report!(straumr_diagnostics::Event::TlsWindowsTrustRejected {
             policy: answer.code,
             status: report.status,
         });
         let refusal = decide::refusal(answer.code);
-        return Err(match path.position(answer, chain) {
+        match path.position(answer, chain) {
             Some(position) => refusal.at(position),
             None => refusal,
         }
-        .into());
-    }
-    path.certificates()
+    })?;
+    let chains = path.certificates()?;
+    let Some(extra) = supplied else {
+        return Ok(AcceptedPath::Machine(chains));
+    };
+    // The verdict takes a supplied root for a single chain only.
+    let [path] = <[_; 1]>::try_from(chains).map_err(|_| unread())?;
+    Ok(AcceptedPath::Supplied {
+        path,
+        anchor: &extra.anchor,
+    })
 }
 
 fn size_u32<T>() -> u32 {

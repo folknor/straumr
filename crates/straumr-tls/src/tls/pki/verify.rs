@@ -161,6 +161,35 @@ pub(crate) fn platform_leaf(
     }
 }
 
+/// Checks a server on the path on which a platform accepted it for a root that the caller
+/// supplied, and for no trust of its own. Everything counts that would if the root were in
+/// a [`RootCertStore`] and the server were judged here, but for the name, which
+/// [`platform_leaf`] checks.
+///
+/// `path` goes from the server's own certificate up to that of `anchor`, both included,
+/// with none on it twice.
+#[cfg(feature = "system-trust")]
+pub(crate) fn supplied_path(
+    peer: &crate::tls::PeerCertificates<'_>,
+    path: &[Vec<u8>],
+    anchor: &super::TrustAnchor,
+    issuers: &IssuerPolicy,
+    policy: &SignaturePolicy,
+    time: &Time,
+) -> Result<(), CertificateError> {
+    // The anchor comes with the path. A configuration with this trust has no lists.
+    let trust = Trust {
+        roots: &RootCertStore::new(),
+        crls: &CrlStore::new(),
+        policy,
+        issuers,
+    };
+    Verifier::of(&trust, CheckTime::At(time), ChainPurpose::Server)
+        .with_staples(peer.stapled.ocsp)
+        .verify_chosen(peer.chain().as_slice(), path, anchor)
+        .map_err(CertificateError::from)
+}
+
 /// Decodes a certificate the peer sent, and says whether its fields or its key
 /// are at fault: only the fields have to do with a signature algorithm.
 pub(crate) fn decode_peer(der: &[u8]) -> Result<ParsedCert<'_>, CertificateReason> {

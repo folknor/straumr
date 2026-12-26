@@ -1,11 +1,11 @@
 use super::{
     Extra, SystemTrust,
-    decide::{self, Allowed, Answer, Report, code, trust, verdict},
+    decide::{self, Allowed, Answer, Report, code, trust},
 };
 use crate::{
     tls::{
         AlertDescription as Alert, CertificateError, Error, IssuerPolicy, VerifierError,
-        refusal::expect::*,
+        refusal::expect::*, trust::AcceptedPath,
     },
     x509::{
         CertSigner, Certificate, DistinguishedName as Name, GeneralName as San, KeyUsageBits as Ku,
@@ -37,14 +37,12 @@ fn current() -> Validity {
 }
 /// A root that calls itself `name`.
 fn root(name: &str, key: &BoxedEcdsaPrivateKey, ca: bool, usage: Ku) -> Certificate {
-    Certificate::self_signed_with_extensions(
-        &CertSigner::Ecdsa(key),
-        &Name::common_name(name),
-        &years(2024, 2044),
-        1,
-        &[basic_constraints(ca, None), key_usage(usage)],
-    )
-    .unwrap()
+    root_with(name, key, &[basic_constraints(ca, None), key_usage(usage)])
+}
+fn root_with(name: &str, key: &BoxedEcdsaPrivateKey, extensions: &[Extension]) -> Certificate {
+    let (signer, name) = (CertSigner::Ecdsa(key), Name::common_name(name));
+    Certificate::self_signed_with_extensions(&signer, &name, &years(2024, 2044), 1, extensions)
+        .unwrap()
 }
 
 #[test]
@@ -54,7 +52,7 @@ fn platform_backend_reports_blocking_without_skipped_files() {
         fn accepted_path(
             &self,
             _: &crate::tls::PeerCertificates<'_>,
-        ) -> Result<Vec<Vec<Vec<u8>>>, VerifierError> {
+        ) -> Result<AcceptedPath<'_>, VerifierError> {
             Err(Alert::UnknownCa.into())
         }
     }
@@ -67,21 +65,14 @@ fn platform_backend_reports_blocking_without_skipped_files() {
 fn system_extra_roots_are_checked() {
     let k = key();
     let parse = |c: &Certificate| Extra::parse(c.to_der().to_vec());
-    assert!(
-        parse(&root("ca", &k, true, Ku::KEY_CERT_SIGN))
-            .unwrap()
-            .issues
-    );
-    assert!(
-        !parse(&root("ca", &k, true, Ku::DIGITAL_SIGNATURE))
-            .unwrap()
-            .issues
-    );
-    assert!(
-        !parse(&root("leaf", &k, false, Ku::DIGITAL_SIGNATURE))
-            .unwrap()
-            .issues
-    );
+    for (ca, usage, issues) in [
+        (true, Ku::KEY_CERT_SIGN, true),
+        (true, Ku::DIGITAL_SIGNATURE, false),
+        (false, Ku::DIGITAL_SIGNATURE, false),
+    ] {
+        let extra = parse(&root("extra", &k, ca, usage)).unwrap();
+        assert_eq!(extra.anchor.issues(), issues);
+    }
     let issued = Certificate::issue_with_extensions(
         &CertSigner::Ecdsa(&k),
         &Name::common_name("ca"),
@@ -134,7 +125,7 @@ fn system_extra_roots_are_what_a_store_takes() {
                 .to_vec()
         };
         for fine in [make(&ec, usage, None), make(&ml, usage, None)] {
-            assert_eq!(Extra::parse(fine).unwrap().issues, ca);
+            assert_eq!(Extra::parse(fine).unwrap().anchor.issues(), ca);
         }
         for (der, unsupported) in [
             (make(&ec, usage, Some(unknown.clone())), Some(&unknown.oid)),
@@ -183,20 +174,35 @@ fn report(policy: u32, status: u32, length: usize, last: &[u8]) -> Report {
     }
 }
 
+/// A supplied root that calls itself `der`, for decisions that look at no more than
+/// that and whether it may issue.
+pub(super) fn stand_in(der: u8, issues: bool) -> Extra {
+    let usage = if issues {
+        Ku::KEY_CERT_SIGN
+    } else {
+        Ku::DIGITAL_SIGNATURE
+    };
+    let real = root("stand-in", &key(), issues, usage);
+    Extra {
+        der: vec![der],
+        ..Extra::parse(real.to_der().to_vec()).unwrap()
+    }
+}
+
+/// An accept with the supplied root that it rests on.
+fn verdict(
+    report: &Report,
+    extras: &[Extra],
+    exempt: bool,
+    again: impl FnMut(Allowed) -> Result<Answer, VerifierError>,
+) -> Result<Result<Option<u8>, Answer>, VerifierError> {
+    let verdict = decide::verdict(report, extras, exempt, again)?;
+    Ok(verdict.map(|extra| extra.map(|extra| extra.der[0])))
+}
+
 #[test]
 fn system_verdict_forgives_only_a_supplied_root() {
-    let extras = [
-        Extra {
-            der: vec![1],
-            validity: years(2024, 2044),
-            issues: true,
-        },
-        Extra {
-            der: vec![2],
-            validity: years(2024, 2044),
-            issues: false,
-        },
-    ];
+    let extras = [stand_in(1, true), stand_in(2, false)];
     // Without an exemption, which `system_verdict_forgives_the_name_only_if_exempt`
     // covers.
     let verdict = |report: &Report, extras: &[Extra], again: &dyn Fn(Allowed) -> _| {
@@ -207,7 +213,10 @@ fn system_verdict_forgives_only_a_supplied_root() {
     let ur = code::UNTRUSTED_ROOT;
 
     // Windows is content.
-    assert_eq!(verdict(&report(0, 0, 3, &[9]), &extras, never), Ok(Ok(())));
+    for last in [9, 1] {
+        let content = report(0, 0, 3, &[last]);
+        assert_eq!(verdict(&content, &extras, never), Ok(Ok(None)));
+    }
     // A supplied root, with or without revocation data, and exact pins.
     for (status, length, last) in [
         (unknown, 3, 1),
@@ -226,7 +235,7 @@ fn system_verdict_forgives_only_a_supplied_root() {
                 assert!(allowed.root && !allowed.name);
                 Ok(says(0))
             }),
-            Ok(Ok(()))
+            Ok(Ok(Some(last)))
         );
         // The second answer is final, and so is a failure to give one.
         // It is the one reported, with its place in the path.
@@ -281,11 +290,7 @@ fn system_verdict_forgives_only_a_supplied_root() {
 #[test]
 fn system_verdict_forgives_the_name_only_if_exempt() {
     use core::cell::Cell;
-    let extras = [Extra {
-        der: vec![1],
-        validity: years(2024, 2044),
-        issues: true,
-    }];
+    let extras = [stand_in(1, true)];
     let (name, root) = (code::NAME_MISMATCH, code::UNTRUSTED_ROOT);
     // What Windows answers: the first fault in this order not yet allowed.
     let ask = |faults: &[u32], status, last, exempt| {
@@ -307,11 +312,14 @@ fn system_verdict_forgives_the_name_only_if_exempt() {
         (result.unwrap().map_err(|a| a.code), questions.get())
     };
     let unknown = trust::UNTRUSTED_ROOT;
-    assert_eq!(ask(&[], 0, 9, true), (Ok(()), 0));
-    assert_eq!(ask(&[name], 0, 9, true), (Ok(()), 1));
+    assert_eq!(ask(&[], 0, 9, true), (Ok(None), 0));
+    // The name alone is no reason to look for a supplied root.
+    for last in [9, 1] {
+        assert_eq!(ask(&[name], 0, last, true), (Ok(None), 1));
+    }
     assert_eq!(ask(&[name], 0, 9, false), (Err(name), 0));
     for faults in [[name, root], [root, name]] {
-        assert_eq!(ask(&faults, unknown, 1, true), (Ok(()), 2));
+        assert_eq!(ask(&faults, unknown, 1, true), (Ok(Some(1)), 2));
         assert_eq!(ask(&faults, unknown, 1, false).0, Err(name));
         // A root nobody supplied, and a supplied one below another fault.
         for (status, last) in [(unknown, 9), (unknown | 1, 1)] {
@@ -553,9 +561,16 @@ struct Pki {
 
 impl Pki {
     fn new() -> Self {
+        Self::limited(None, None)
+    }
+    /// Below a root that sets itself a path length or some other limit.
+    fn limited(path_len: Option<u32>, limit: Option<Extension>) -> Self {
         let (ca, issuer) = (key(), key());
         let (ca_name, issuer_name) = names();
-        let root = root(&ca_name, &ca, true, Ku::KEY_CERT_SIGN | Ku::CRL_SIGN);
+        let usage = key_usage(Ku::KEY_CERT_SIGN | Ku::CRL_SIGN);
+        let mut extensions = vec![basic_constraints(true, path_len), usage];
+        extensions.extend(limit);
+        let root = root_with(&ca_name, &ca, &extensions);
         let middle = Certificate::issue_with_extensions(
             &CertSigner::Ecdsa(&ca),
             &Name::common_name(&ca_name),
@@ -632,12 +647,10 @@ fn platform(
         .map(|c| Extra::parse(c.to_der().to_vec()).unwrap())
         .collect::<Vec<_>>();
     #[cfg(windows)]
-    let path = super::windows::check(peer, &extras)?;
+    let verifier = super::windows::Verifier::new(extras);
     #[cfg(target_os = "macos")]
-    let path = {
-        use crate::tls::trust::PathVerifier;
-        super::macos::Verifier(extras).accepted_path(peer)?
-    };
+    let verifier = super::macos::Verifier(extras);
+    let path = crate::tls::trust::PathVerifier::accepted_path(&verifier, peer)?;
     super::judge(
         peer,
         &path,
@@ -646,8 +659,8 @@ fn platform(
     )
 }
 
-/// What the machine says about a chain below a private root, through the same
-/// `check` a handshake uses on Windows and the built-in verifier elsewhere.
+/// What the machine says about a chain below a private root, as in a handshake: through
+/// its verifier on Windows and macOS, and the built-in one elsewhere.
 fn ask(chain: &[Vec<u8>], name: &str, extras: &[&Certificate]) -> Result<(), Option<Alert>> {
     ask_exempting(chain, name, false, extras)
 }
@@ -876,18 +889,21 @@ fn a_leaf_that_says_ca_has_to_be_a_supplied_root() {
         Trust,
     };
     struct Accepts {
-        leaf: Vec<u8>,
+        leaf: Extra,
         supplied: bool,
     }
     impl crate::tls::trust::PathVerifier for Accepts {
         fn accepted_path(
             &self,
             _: &crate::tls::PeerCertificates<'_>,
-        ) -> Result<Vec<Vec<Vec<u8>>>, VerifierError> {
-            Ok(vec![vec![self.leaf.clone()]])
+        ) -> Result<AcceptedPath<'_>, VerifierError> {
+            Ok(AcceptedPath::Supplied {
+                path: vec![self.leaf.der.clone()],
+                anchor: &self.leaf.anchor,
+            })
         }
         fn supplied(&self, cert: &[u8]) -> bool {
-            self.supplied && cert == self.leaf
+            self.supplied && cert == self.leaf.der
         }
     }
     let key = key();
@@ -906,7 +922,7 @@ fn a_leaf_that_says_ca_has_to_be_a_supplied_root() {
         ),
     ] {
         let verifier = Accepts {
-            leaf: leaf.clone(),
+            leaf: Extra::parse(leaf.clone()).unwrap(),
             supplied,
         };
         let trust = SystemTrust(super::Backend::Platform(alloc::sync::Arc::new(verifier)));
@@ -1064,7 +1080,7 @@ fn system_judges_the_issuers_of_the_path() {
             .collect();
         super::judge(
             &peer(&sent, &name, false, &[], Some(&now)),
-            &path,
+            &AcceptedPath::Machine(path),
             issuers,
             &crate::signature_registry::SignaturePolicy::modern(),
         )
@@ -1085,7 +1101,7 @@ fn system_judges_the_issuers_of_the_path() {
     assert_eq!(judge(&[&[&leaf, &strong_root]], &strict), Ok(()));
     let denied = super::judge(
         &peer(&sent, &name, false, &[], Some(&now)),
-        &[vec![leaf.clone(), strong_root.clone()]],
+        &AcceptedPath::Machine(vec![vec![leaf.clone(), strong_root.clone()]]),
         &strict,
         &crate::signature_registry::SignaturePolicy::empty(),
     );
@@ -1163,10 +1179,10 @@ fn system_reports_a_revocation_before_an_issuer() {
         Some(response(&now, &pki.middle, &pki.root, &pki.ca, false)),
     ];
     let name = crate::tls::ReferenceName::parse("server.example").unwrap();
-    let path = [
+    let path = AcceptedPath::Machine(vec![
         vec![der(&leaf), der(&pki.middle)],
         vec![der(&pki.middle), der(&pki.root)],
-    ];
+    ]);
     let strict = IssuerPolicy::refuse_p256();
     let said = super::judge(
         &peer(&sent, &name, false, &ocsp, Some(&now)),
@@ -1201,6 +1217,423 @@ fn system_applies_the_issuer_policy() {
     assert_eq!(unknown.alert(), Alert::UnknownCa);
 }
 
+/// A limit that a root sets itself, and what a server for `server.example` below an
+/// intermediate is refused for, if it is.
+type Limit = (Option<u32>, Option<Extension>, Option<Reason>);
+
+fn limits() -> Vec<Limit> {
+    let dns = |name: &str| [San::Dns(name.into())];
+    let name = || Some(Reason::NameConstraint(crate::tls::NameForm::Dns));
+    let purpose = |id| Some(extended_key_usage(&[id]));
+    vec![
+        (Some(1), None, None),
+        (Some(0), None, Some(Reason::PathLen)),
+        (None, purpose(oid::ID_KP_SERVER_AUTH), None),
+        (None, purpose(oid::ID_KP_CLIENT_AUTH), Some(Reason::Purpose)),
+        (
+            None,
+            Some(name_constraints(&[], &dns("other.example"))),
+            None,
+        ),
+        (
+            None,
+            Some(name_constraints(&[], &dns("server.example"))),
+            name(),
+        ),
+        (
+            None,
+            Some(name_constraints(&dns("other.example"), &[])),
+            name(),
+        ),
+        (
+            None,
+            Some(policy_constraints(Some(0), None)),
+            Some(Reason::Policy),
+        ),
+    ]
+}
+
+/// An extra root is held to its own limits by whatever `SystemTrust` is here.
+#[test]
+fn system_extra_root_limits() {
+    for (path_len, limit, refusal) in limits() {
+        let pki = Pki::limited(path_len, limit);
+        let chain = pki.chain(&pki.leaf(&current(), oid::ID_KP_SERVER_AUTH));
+        let said = ask_exempting(&chain, "server.example", false, &[&pki.root]);
+        assert_eq!(said.is_ok(), refusal.is_none(), "{refusal:?}: {said:?}");
+        // Without the comparison of the name too.
+        let said = ask_exempting(&chain, "elsewhere.example", true, &[&pki.root]);
+        assert_eq!(said.is_ok(), refusal.is_none(), "{refusal:?}: {said:?}");
+    }
+}
+
+/// What this crate says to a server that sent `sent` and that a platform accepted on
+/// `path`, for the root it was given and for one of its own.
+struct Judged {
+    supplied: Result<(), VerifierError>,
+    machine: Result<(), VerifierError>,
+}
+
+fn judge_both(
+    sent: &[&Certificate],
+    ocsp: &[Option<Vec<u8>>],
+    path: &[&Certificate],
+    issuers: &IssuerPolicy,
+) -> Judged {
+    let ders = |certs: &[&Certificate]| -> Vec<Vec<u8>> {
+        certs.iter().map(|c| c.to_der().to_vec()).collect()
+    };
+    let sent = crate::tls::CertChain::new(ders(sent)).unwrap();
+    let name = crate::tls::ReferenceName::parse("server.example").unwrap();
+    let now = wall();
+    // The name is not checked here, exempt or not.
+    let peer = peer(&sent, &name, true, ocsp, Some(&now));
+    let policy = crate::signature_registry::SignaturePolicy::modern();
+    let judge = |accepted| super::judge(&peer, &accepted, issuers, &policy);
+    let extra = Extra::parse(ders(&path[path.len() - 1..]).remove(0)).unwrap();
+    Judged {
+        supplied: judge(AcceptedPath::Supplied {
+            path: ders(path),
+            anchor: &extra.anchor,
+        }),
+        machine: judge(AcceptedPath::Machine(vec![ders(path)])),
+    }
+}
+
+fn refused_at(reason: Reason, position: impl Into<Option<usize>>) -> Result<(), VerifierError> {
+    Err(VerifierError::Refused(Fault::at(reason, position).into()))
+}
+
+/// The platform is told to take a supplied root, so what it grants is ours to say, and the
+/// platform need not have read its limits. One that the machine trusts is the machine's.
+#[test]
+fn a_supplied_root_is_held_to_its_own_limits() {
+    let any = IssuerPolicy::accept_p256();
+    let within = name_constraints(&[San::Dns("server.example".into())], &[]);
+    let mut limits = limits();
+    limits.push((None, Some(within), None));
+    limits.push((None, Some(inhibit_any_policy(0)), None));
+    for (path_len, limit, refusal) in limits {
+        let pki = Pki::limited(path_len, limit);
+        let leaf = pki.leaf(&current(), oid::ID_KP_SERVER_AUTH);
+        let path = [&leaf, &pki.middle, &pki.root];
+        let judged = judge_both(&path[..2], &[], &path, &any);
+        assert_eq!(judged.machine, Ok(()));
+        match (judged.supplied, refusal) {
+            (Ok(()), None) => {}
+            (Err(VerifierError::Refused(said)), Some(reason)) => {
+                assert_eq!(said.reason(), &reason);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// The path that the platform chose is the one that has to hold, with every certificate on
+/// it. A search among the same certificates finds a shorter one here.
+#[test]
+fn a_supplied_root_vouches_for_the_whole_path() {
+    let any = IssuerPolicy::accept_p256();
+    let pki = Pki::new();
+    let leaf = pki.leaf(&current(), oid::ID_KP_SERVER_AUTH);
+    let issuer = pki.middle.subject().unwrap();
+    // The intermediate once more, by its own key.
+    let detour = |serial, more: Extension| {
+        Certificate::self_signed_with_extensions(
+            &CertSigner::Ecdsa(&pki.issuer),
+            &issuer,
+            &years(2024, 2044),
+            serial,
+            &[
+                basic_constraints(true, None),
+                key_usage(Ku::KEY_CERT_SIGN),
+                more,
+            ],
+        )
+        .unwrap()
+    };
+    let purpose = |id| extended_key_usage(&[id]);
+    let fine = detour(4, purpose(oid::ID_KP_SERVER_AUTH));
+    let path = [&leaf, &fine, &pki.middle, &pki.root];
+    assert_eq!(judge_both(&path[..3], &[], &path, &any).supplied, Ok(()));
+
+    let narrow = detour(4, purpose(oid::ID_KP_CLIENT_AUTH));
+    let path = [&leaf, &narrow, &pki.middle, &pki.root];
+    let ders: Vec<_> = path[..3].iter().map(|c| c.to_der().to_vec()).collect();
+    let mut roots = crate::tls::RootCertStore::new();
+    roots.add_der(pki.root.to_der().to_vec()).unwrap();
+    let search = crate::tls::CertificatePolicy::new(roots);
+    assert_eq!(search.verify_server_path(&ders, &wall()), Ok(()));
+    let judged = judge_both(&path[..3], &[], &path, &any);
+    assert_eq!(judged.supplied, refused_at(Reason::Purpose, 1));
+    assert_eq!(judged.machine, Ok(()));
+
+    // Those that the server did not send count as well, and have no place to name.
+    let judged = judge_both(&[&leaf], &[], &path, &any);
+    assert_eq!(judged.supplied, refused_at(Reason::Purpose, None));
+    let path = [&leaf, &pki.middle, &pki.root];
+    assert_eq!(judge_both(&[&leaf], &[], &path, &any).supplied, Ok(()));
+    let mut forged = leaf.to_der().to_vec();
+    *forged.last_mut().unwrap() ^= 1;
+    let forged = Certificate::from_der(forged).unwrap();
+    let judged = judge_both(&[&forged], &[], &[&forged, &pki.middle, &pki.root], &any);
+    assert_eq!(judged.supplied, refused_at(Reason::InvalidSignature, 0));
+    // One that is not the issuer by its name.
+    let judged = judge_both(&[&leaf], &[], &[&leaf, &pki.root], &any);
+    assert_eq!(judged.supplied, refused_at(Reason::UnknownIssuer, 0));
+
+    // The bounds of the search hold too, also for what the server did not send.
+    let bulk = Extension {
+        oid: straumr_crypto::oid!(1, 2, 3, 4).into(),
+        critical: false,
+        value: vec![0; 128 * 1024],
+    };
+    let bulky = detour(4, bulk);
+    let long = [&leaf, &bulky, &pki.middle, &pki.root];
+    let too_big = Reason::Limit(crate::tls::PathLimit::CertificateBytes);
+    for (sent, position) in [(&long[..1], None), (&long[..2], Some(1))] {
+        let judged = judge_both(sent, &[], &long, &any);
+        assert_eq!(judged.supplied, refused_at(too_big.clone(), position));
+    }
+    let more: Vec<_> = (10..19)
+        .map(|serial| detour(serial, purpose(oid::ID_KP_SERVER_AUTH)))
+        .collect();
+    for (count, expected) in [(8, Ok(())), (9, refused_at(Reason::PathDepth, None))] {
+        let mut deep = vec![&leaf];
+        deep.extend(&more[..count]);
+        deep.extend([&pki.middle, &pki.root]);
+        assert_eq!(judge_both(&[&leaf], &[], &deep, &any).supplied, expected);
+    }
+
+    // The rule for issuers is part of it.
+    let strict = IssuerPolicy::refuse_p256();
+    for (sent, position) in [(&path[..2], Some(1)), (&path[..1], None)] {
+        let judged = judge_both(sent, &[], &path, &strict);
+        assert_eq!(judged.supplied, refused_at(Reason::P256Issuer, position));
+    }
+}
+
+/// Something that is no path from the server to the root is a fault of the platform.
+#[test]
+fn a_supplied_root_needs_a_path() {
+    let pki = Pki::new();
+    let leaf = pki.leaf(&current(), oid::ID_KP_SERVER_AUTH);
+    let sent = crate::tls::CertChain::new(pki.chain(&leaf)).unwrap();
+    let name = crate::tls::ReferenceName::parse("server.example").unwrap();
+    let extra = Extra::parse(pki.root.to_der().to_vec()).unwrap();
+    let now = wall();
+    let (leaf, middle, root) = (&leaf, &pki.middle, &pki.root);
+    let judge = |path: &[&Certificate], time| {
+        super::judge(
+            &peer(&sent, &name, false, &[], time),
+            &AcceptedPath::Supplied {
+                path: path.iter().map(|c| c.to_der().to_vec()).collect(),
+                anchor: &extra.anchor,
+            },
+            &IssuerPolicy::accept_p256(),
+            &crate::signature_registry::SignaturePolicy::modern(),
+        )
+    };
+    let good = [leaf, middle, root];
+    assert_eq!(judge(&good, Some(&now)), Ok(()));
+    assert!(matches!(
+        judge(&good, None),
+        Err(VerifierError::Unavailable(_))
+    ));
+    for path in [
+        &[][..],
+        &[leaf],
+        &[root],
+        &[leaf, middle],
+        &[middle, root],
+        &[leaf, middle, middle, root],
+        &[leaf, middle, leaf, root],
+        &[leaf, middle, root, root],
+    ] {
+        let said = judge(path, Some(&now));
+        assert!(
+            matches!(said, Err(VerifierError::Unavailable(_))),
+            "{said:?}"
+        );
+    }
+}
+
+/// Every response that the server stapled to a certificate of the path has to vouch for it,
+/// as in a handshake that the built-in verifier decides. The machine's own trust leaves
+/// what cannot be verified to the platform.
+#[test]
+fn a_supplied_root_asks_for_good_staples() {
+    let pki = Pki::new();
+    let leaf = pki.leaf(&current(), oid::ID_KP_SERVER_AUTH);
+    let now = wall();
+    let path = [&leaf, &pki.middle, &pki.root];
+    let judge = |sent: &[&Certificate], ocsp: &[_]| {
+        judge_both(sent, ocsp, &path, &IssuerPolicy::accept_p256())
+    };
+    let of_middle = |good| Some(response(&now, &pki.middle, &pki.root, &pki.ca, good));
+    let of_leaf = Some(response(&now, &leaf, &pki.middle, &pki.issuer, true));
+    let judged = judge(&path[..2], &[of_leaf, of_middle(true)]);
+    assert_eq!((judged.supplied, judged.machine), (Ok(()), Ok(())));
+
+    // By somebody else, out of date, and unreadable.
+    let forged = response(&now, &leaf, &pki.middle, &pki.ca, true);
+    let month = |month| Time::utc(2026, month, 1, 0, 0, 0);
+    let stale =
+        crate::x509::OcspResponseBuilder::good(&leaf, &pki.middle, month(1), Some(month(2)))
+            .unwrap()
+            .sign(&CertSigner::Ecdsa(&pki.issuer))
+            .unwrap();
+    for (response, is_stale) in [
+        (forged, false),
+        (stale.to_der().to_vec(), true),
+        (vec![0x30, 0], false),
+    ] {
+        let judged = judge(&path[..2], &[Some(response)]);
+        assert_eq!(judged.machine, Ok(()));
+        let Err(VerifierError::Refused(refusal)) = judged.supplied else {
+            panic!("{:?}", judged.supplied);
+        };
+        let Reason::OcspResponse(crate::tls::OcspRefusal::Check(cause)) = refusal.reason() else {
+            panic!("{refusal:?}");
+        };
+        assert_eq!(*cause == crate::x509::ocsp::OcspCheckError::Stale, is_stale);
+        assert_eq!(
+            (refusal.position(), refusal.ocsp_position()),
+            (Some(0), Some(0))
+        );
+    }
+
+    // The intermediate sent twice: all responses count, each by its own place.
+    let twice = [&leaf, &pki.middle, &pki.middle];
+    let judged = judge(&twice, &[None, of_middle(true), of_middle(false)]);
+    for said in [judged.supplied, judged.machine] {
+        let Err(VerifierError::Refused(refusal)) = said else {
+            panic!("{said:?}");
+        };
+        assert_eq!(refusal.reason(), &Reason::Revoked);
+        assert_eq!(
+            (refusal.position(), refusal.ocsp_position()),
+            (Some(1), Some(2))
+        );
+    }
+}
+
+/// A pinned server is its own issuer, and its responses are judged by its own key.
+#[test]
+fn a_supplied_pin_asks_for_good_staples() {
+    let (now, key) = (wall(), key());
+    let pin = root("pin", &key, false, Ku::DIGITAL_SIGNATURE);
+    let stranger = self::key();
+    for (staple, reason) in [
+        (None, None),
+        (Some(response(&now, &pin, &pin, &key, true)), None),
+        (
+            Some(response(&now, &pin, &pin, &key, false)),
+            Some("revoked"),
+        ),
+        (
+            Some(response(&now, &pin, &pin, &stranger, true)),
+            Some("forged"),
+        ),
+    ] {
+        let any = IssuerPolicy::accept_p256();
+        let said = match judge_both(&[&pin], &[staple], &[&pin], &any).supplied {
+            Ok(()) => None,
+            Err(VerifierError::Refused(refusal)) => Some(match refusal.reason() {
+                Reason::Revoked => "revoked",
+                Reason::OcspResponse(_) => "forged",
+                other => panic!("{other:?}"),
+            }),
+            Err(other) => panic!("{other:?}"),
+        };
+        assert_eq!(said, reason);
+    }
+}
+
+/// What this crate finds on a path is said as it is. Only the platform's own "unknown issuer"
+/// is looked into for a server that signed itself.
+#[test]
+fn a_fault_of_the_path_is_not_taken_for_a_self_signed_server() {
+    use crate::tls::{
+        ClientConfig, ClientPolicy, Connection, Identity, ServerConfig, ServerPolicy, SigningKey,
+        Trust,
+    };
+    /// Accepts the server below a root that did not issue it, or knows no issuer.
+    struct Says(Option<Extra>);
+    impl crate::tls::trust::PathVerifier for Says {
+        fn accepted_path(
+            &self,
+            peer: &crate::tls::PeerCertificates<'_>,
+        ) -> Result<AcceptedPath<'_>, VerifierError> {
+            let Some(extra) = &self.0 else {
+                return Err(CertificateError::new(Reason::UnknownIssuer).into());
+            };
+            Ok(AcceptedPath::Supplied {
+                path: vec![peer.chain().leaf().to_vec(), extra.der.clone()],
+                anchor: &extra.anchor,
+            })
+        }
+    }
+    let (cert, key) = Certificate::loopback_server(&current(), &["localhost"]).unwrap();
+    let identity = Identity::new(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key)).unwrap();
+    let server = ServerConfig::builder(ServerPolicy::public(), identity)
+        .build()
+        .unwrap();
+    let above = root("above", &self::key(), true, Ku::KEY_CERT_SIGN);
+    let above = Extra::parse(above.to_der().to_vec()).unwrap();
+    for (says, reason) in [
+        (Says(None), Reason::SelfSigned),
+        (Says(Some(above)), Reason::UnknownIssuer),
+    ] {
+        let trust = SystemTrust(super::Backend::Platform(alloc::sync::Arc::new(says)));
+        let client = ClientConfig::builder(ClientPolicy::public(), Trust::system(&trust))
+            .server_name("localhost")
+            .build()
+            .unwrap();
+        let mut client = Connection::client(&client).unwrap();
+        let mut server = Connection::server(&server);
+        let out = crate::tls::pair::run(&mut client, &mut server);
+        assert_eq!(out.client, Err(Fault::at(reason, 0).into()));
+    }
+}
+
+/// A root whose name is that of its issuer, but which another key signed. As an issuer it is
+/// trusted for its key. Shown by a server it does not hold, as in a `RootCertStore`.
+#[test]
+fn a_supplied_root_that_did_not_sign_itself() {
+    let any = IssuerPolicy::accept_p256();
+    let pki = Pki::new();
+    let name = pki.root.subject().unwrap();
+    let by_another_key = |more: &[Extension]| {
+        let usage = Ku::KEY_CERT_SIGN | Ku::DIGITAL_SIGNATURE;
+        let mut extensions = vec![basic_constraints(true, None), key_usage(usage)];
+        extensions.extend_from_slice(more);
+        Certificate::issue_with_extensions(
+            &CertSigner::Ecdsa(&key()),
+            &name,
+            &name,
+            &CertSigner::Ecdsa(&pki.ca).public_key(),
+            &current(),
+            5,
+            &extensions,
+        )
+        .unwrap()
+    };
+    let root = by_another_key(&[]);
+    let leaf = pki.leaf(&current(), oid::ID_KP_SERVER_AUTH);
+    let path = [&leaf, &pki.middle, &root];
+    assert_eq!(judge_both(&path[..2], &[], &path, &any).supplied, Ok(()));
+
+    let server = by_another_key(&[subject_alt_name(&[San::Dns("server.example".into())])]);
+    let judged = judge_both(&[&server], &[], &[&server], &any);
+    assert_eq!(judged.supplied, refused_at(Reason::InvalidSignature, 0));
+    let server = own_ca(&key());
+    assert_eq!(
+        judge_both(&[&server], &[], &[&server], &any).supplied,
+        Ok(())
+    );
+}
+
 /// `SystemTrust` can be combined with the rule, whose verdict the handshake gets.
 #[test]
 fn system_trust_applies_the_rule_in_a_handshake() {
@@ -1214,8 +1647,8 @@ fn system_trust_applies_the_rule_in_a_handshake() {
         fn accepted_path(
             &self,
             _: &crate::tls::PeerCertificates<'_>,
-        ) -> Result<Vec<Vec<Vec<u8>>>, VerifierError> {
-            Ok(self.0.clone())
+        ) -> Result<AcceptedPath<'_>, VerifierError> {
+            Ok(AcceptedPath::Machine(self.0.clone()))
         }
     }
     let (cert, key) = Certificate::loopback_server(&years(2024, 2044), &["localhost"]).unwrap();

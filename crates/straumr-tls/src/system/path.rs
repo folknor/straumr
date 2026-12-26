@@ -3,7 +3,8 @@
 //! that all of it is tested on any host.
 use super::{PlatformError, PlatformOperation, staples};
 use crate::signature_registry::{SignaturePolicy, SignatureRefusal, Use, operation, resolve};
-use crate::tls::pki::is_p256;
+use crate::tls::pki::{TrustAnchor, is_p256, supplied_path};
+use crate::tls::trust::AcceptedPath;
 use crate::tls::{
     CertificateError, CertificateReason, Error, IssuerPolicy, PeerCertificates, VerifierError,
 };
@@ -13,9 +14,45 @@ use straumr_crypto::der::Reader;
 use straumr_crypto::keys::AnyPublicKey;
 
 /// Judges the path a platform accepted `peer` on, as
-/// [`PathVerifier`](crate::tls::trust::PathVerifier) gives it. A revocation comes
-/// first, wherever in it, since it says more, and the rule for issuers last.
+/// [`PathVerifier`](crate::tls::trust::PathVerifier) gives it.
+///
+/// Below an anchor that the machine trusts by itself, only what this crate adds is checked.
+/// Below one that the caller supplied it is all that the built-in verifier checks, on this
+/// very path. A supplied root vouches for no more here than in a
+/// [`RootCertStore`](crate::tls::RootCertStore), and what limits it sets itself is not left
+/// to the platform. Of an anchor that issues, trustd reads neither the extended key usage
+/// nor the limits on policies, going by the source that Apple published as
+/// Security-61901.120.67. What Windows reads is not documented.
 pub(crate) fn judge(
+    peer: &PeerCertificates<'_>,
+    accepted: &AcceptedPath<'_>,
+    issuers: &IssuerPolicy,
+    policy: &SignaturePolicy,
+) -> Result<(), VerifierError> {
+    match accepted {
+        AcceptedPath::Machine(path) => judge_machine(peer, path, issuers, policy),
+        AcceptedPath::Supplied { path, anchor } => {
+            if !leads_to(path, peer.chain().leaf(), anchor) {
+                return Err(PlatformError::failed(PlatformOperation::ReadPath, None));
+            }
+            let time = peer.verification_time.ok_or(Error::NoVerificationTime)?;
+            Ok(supplied_path(peer, path, anchor, issuers, policy, time)?)
+        }
+    }
+}
+
+/// Whether `path` is one from `leaf` to `anchor` at all, with no certificate on it twice.
+/// If not, the platform has given something else than it says, and the server is not to blame.
+fn leads_to(path: &[Vec<u8>], leaf: &[u8], anchor: &TrustAnchor) -> bool {
+    let is_anchor = |cert: &Vec<u8>| straumr_crypto::hash::sha256(cert) == anchor.cert_sha256;
+    path.first().is_some_and(|first| first == leaf)
+        && path.last().is_some_and(is_anchor)
+        && (1..path.len()).all(|i| !path[..i].contains(&path[i]))
+}
+
+/// A revocation comes first, wherever in the path, since it says more, and the rule for
+/// issuers last.
+fn judge_machine(
     peer: &PeerCertificates<'_>,
     path: &[Vec<Vec<u8>>],
     issuers: &IssuerPolicy,
@@ -117,10 +154,10 @@ fn about(peer: &PeerCertificates<'_>, reason: CertificateReason, cert: &[u8]) ->
     }
 }
 
-/// What decides about algorithms in a certificate. The rest is not read: whether this
-/// crate would take it is no question here, since the platform did. These parts are read
-/// as strictly as everywhere in this crate, so an RSA key without its NULL parameters or
-/// a curve spelled out in full is refused.
+/// What decides about algorithms in a certificate below an anchor of the machine. The rest
+/// is not read: whether this crate would take it is no question here, since the platform
+/// did. These parts are read as strictly as everywhere in this crate, so an RSA key without
+/// its NULL parameters or a curve spelled out in full is refused.
 struct Parts<'a> {
     /// As the signed part names it, and as the signature does.
     algorithms: [&'a [u8]; 2],

@@ -40,21 +40,6 @@ decoded certificates has to be gone through first. From reading, not run.
 
 Bench: N/A
 
-## STR-913 - On Windows and macOS the limits that an extra root sets itself are left to the system
-
-A root given to `SystemTrust::with_extra_roots` can limit the certificates below it, by name constraints, an extended
-key usage, a path length or limits on policies. Where a `RootCertStore` holds it, the built-in search enforces them
-(`PathState::anchor` in `straumr-tls/src/tls/pki/search.rs`). On the platform paths, `Extra` in `system/mod.rs` does not
-keep them, and `system::judge` (`system/path.rs`) reads none of them. They rest on CryptoAPI and Security.framework, and
-whether each applies the limits of a root that the caller supplied has not been checked. If one does not, a server
-outside the names that a private root allows itself is accepted there and refused on Linux. It takes a caller who installs
-such a root and an issuer below it that breaks its limits. Move: first a test with a constrained extra root on Windows and
-macOS (CI). A check of our own, if one is needed, cannot go by the last certificate of the path being an extra root: the
-system may trust that root by itself, and macOS leaves out an extra root that has keychain settings. It has to know that
-the extra root is what supplied the trust. From reading, not run.
-
-Bench: NONE - needs Windows and macOS, and is a question of right or wrong for a test there.
-
 ## STR-914 - An extra root that the system cannot read fails handshakes and not the constructor
 
 `SystemTrust::with_extra_roots` reads a root with this crate's parser only. On Windows, `check` in

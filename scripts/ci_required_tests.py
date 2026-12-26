@@ -45,6 +45,7 @@ EVERYWHERE = [
 # The certificate checks of CryptoAPI and Security.framework. The fixtures give
 # SystemTrust their own roots.
 VERIFIERS = [
+    "straumr-tls system::tests::system_extra_root_limits",
     "straumr-tls system::tests::system_hostname_exemption",
     "straumr-tls system::tests::system_private_root",
     "straumr-tls system::tests::system_self_signed_server",

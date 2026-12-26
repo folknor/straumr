@@ -121,6 +121,11 @@ impl SystemTrust {
     /// what a [`RootCertStore`](crate::tls::RootCertStore) would not take, such as a root with a critical extension that
     /// is unknown here. That holds on every platform, also where the system knows more.
     ///
+    /// A server that is accepted because of an extra root has passed the built-in verifier
+    /// too, by the same rules as below a root in a `RootCertStore`. The limits that the root
+    /// sets itself are among them. On Windows and macOS it checks the path that the system
+    /// chose, and a refusal is final, even if another path would have done.
+    ///
     /// What the machine distrusts or knows to be revoked stays refused on
     /// Windows, below an extra root too. macOS applies the keychain settings.
     pub fn with_extra_roots(roots: impl IntoIterator<Item = Vec<u8>>) -> io::Result<Self> {
@@ -190,8 +195,8 @@ impl Trust {
 #[cfg(any(windows, target_os = "macos", test))]
 struct Extra {
     der: Vec<u8>,
-    /// May sign other certificates, as its [`TrustAnchor`] says.
-    issues: bool,
+    /// Whether it may issue, and the limits it sets for what is below it.
+    anchor: TrustAnchor,
     #[cfg(any(target_os = "macos", test))]
     validity: Validity,
 }
@@ -433,7 +438,7 @@ impl Extra {
             #[cfg(any(target_os = "macos", test))]
             validity,
             der,
-            issues: anchor.issues(),
+            anchor,
         })
     }
 }
