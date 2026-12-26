@@ -616,23 +616,20 @@ pub(crate) fn parse_signature_algorithms(body: &[u8]) -> Result<Vec<SignatureSch
     Ok(out)
 }
 
-/// Parses a ClientHello `supported_versions` list, returning whether TLS 1.3 is
-/// offered.
-pub(crate) fn client_offers_tls13(body: &[u8]) -> Result<bool, Error> {
+/// Keep unknown versions and check the entire list even after a match.
+pub(super) fn parse_client_versions(body: &[u8]) -> Result<Vec<ProtocolVersion>, Error> {
     let mut outer = ReadCursor::new(body);
     let list = outer.vec_u8()?;
-    if list.is_empty() {
+    outer.expect_empty()?;
+    if list.is_empty() || !list.len().is_multiple_of(2) {
         return Err(Error::Decode);
     }
-    outer.expect_empty()?;
-    let mut c = ReadCursor::new(list);
-    let mut found = false;
-    while !c.is_empty() {
-        if c.u16()? == ProtocolVersion::TLSv1_3.as_u16() {
-            found = true;
-        }
-    }
-    Ok(found)
+    Ok(list
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|v| ProtocolVersion::from_u16(u16::from_be_bytes(*v)))
+        .collect())
 }
 
 /// `psk_key_exchange_modes` (RFC 8446 §4.2.9), which no client here sends: a
@@ -783,14 +780,16 @@ mod tests {
         }
     }
 
-    /// `supported_versions` is exactly one length-prefixed
-    /// list; trailing bytes are a malformed extension, not padding.
     #[test]
-    fn client_offers_tls13_rejects_trailing_bytes() {
-        // len=2, [0x0304]
-        assert!(client_offers_tls13(&[2, 0x03, 0x04]).unwrap());
-        assert!(client_offers_tls13(&[2, 0x03, 0x04, 0x00]).is_err());
-        assert!(!client_offers_tls13(&[2, 0x03, 0x03]).unwrap());
+    fn client_versions_preserve_unknowns_and_check_the_entire_vector() {
+        use ProtocolVersion::{TLSv1_2, TLSv1_3, Unknown};
+        assert_eq!(
+            parse_client_versions(&[6, 3, 4, 0xaa, 0xaa, 3, 3]).unwrap(),
+            [TLSv1_3, Unknown(0xaaaa), TLSv1_2]
+        );
+        for body in [&[0][..], &[2, 3, 4, 0], &[3, 3, 4, 0], &[4, 3, 4]] {
+            assert_eq!(parse_client_versions(body), Err(Error::Decode));
+        }
     }
 
     /// RFC 8449 §4: both parsers refuse a limit below 64; above the protocol

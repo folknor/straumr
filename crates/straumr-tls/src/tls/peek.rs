@@ -15,7 +15,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::tls::Error;
-use crate::tls::codec::{ClientHello, ExtensionType, could_start_tls, extension as ext};
+use crate::tls::codec::{
+    could_start_tls,
+    offer::{DecodedHello, OfferedHello},
+};
 use crate::tls::conn::Opening;
 
 /// SNI and offered ALPN extracted from a ClientHello by [`peek_client_hello`].
@@ -66,26 +69,12 @@ pub fn peek_client_hello(buf: &[u8]) -> Result<Option<ClientHelloInfo>, Error> {
 }
 
 /// Pulls the SNI host name and offered ALPN list out of a decoded ClientHello.
-fn extract_client_hello_info(ch: &ClientHello) -> Result<ClientHelloInfo, Error> {
-    let mut info = ClientHelloInfo::default();
-    for (ty, body) in &ch.extensions {
-        if *ty == ExtensionType::SERVER_NAME {
-            info.server_name = ext::parse_server_name(body)?;
-        } else if *ty == ExtensionType::ALPN {
-            info.alpn_protocols = ext::parse_alpn(body)?;
-        }
-    }
-    Ok(info)
-}
-
-/// Whether a decoded ClientHello offers TLS 1.3 in `supported_versions`
-/// (RFC 8446 §4.1.1 / Appendix D.1). Otherwise the selector hands the
-/// hello to the TLS 1.2 engine, which checks that it can negotiate TLS 1.2.
-pub(crate) fn client_hello_offers_tls13(ch: &ClientHello) -> Result<bool, Error> {
-    match ext::find(&ch.extensions, ExtensionType::SUPPORTED_VERSIONS) {
-        Some(sv) => ext::client_offers_tls13(sv),
-        None => Ok(false),
-    }
+fn extract_client_hello_info(offer: &DecodedHello) -> Result<ClientHelloInfo, Error> {
+    let fields = OfferedHello::parse(&offer.hello);
+    Ok(ClientHelloInfo {
+        server_name: fields.server_name()?,
+        alpn_protocols: fields.alpn()?.unwrap_or_default(),
+    })
 }
 
 /// Incremental, non-consuming reassembly of the first ClientHello out of a
@@ -127,7 +116,7 @@ impl ClientHelloPeeker {
 mod tests {
     use super::*;
     use crate::tls::ContentType;
-    use crate::tls::codec::{CipherSuite, hs_type};
+    use crate::tls::codec::{CipherSuite, ClientHello, ExtensionType, extension as ext, hs_type};
 
     /// Wraps an encoded handshake message in one or more TLS handshake records
     /// of at most `chunk` fragment bytes each.
@@ -154,6 +143,24 @@ mod tests {
             ],
         }
         .encode()
+    }
+
+    #[test]
+    fn peeking_leaves_version_and_key_exchange_checks_to_the_engine() {
+        let mut hello = ClientHello::decode(&sample_client_hello()[4..]).unwrap();
+        let expected = peek_client_hello(&records(&hello.encode(), 4096))
+            .unwrap()
+            .unwrap();
+        hello
+            .extensions
+            .push((ExtensionType::SUPPORTED_VERSIONS, alloc::vec![0]));
+        hello
+            .extensions
+            .push((ExtensionType::KEY_SHARE, Vec::new()));
+        assert_eq!(
+            peek_client_hello(&records(&hello.encode(), 4096)),
+            Ok(Some(expected))
+        );
     }
 
     #[test]

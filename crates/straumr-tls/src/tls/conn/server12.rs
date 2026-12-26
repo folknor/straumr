@@ -32,6 +32,7 @@ use crate::tls::limits::MAX_HANDSHAKE_REASSEMBLY;
 use straumr_crypto::ec::BoxedEcdsaPrivateKey;
 
 use crate::tls::codec::extension as ext;
+use crate::tls::codec::offer::{DecodedHello, OfferedHello};
 use straumr_crypto::rng::RngCore;
 #[cfg(test)]
 use straumr_crypto::rsa::BoxedRsaPrivateKey;
@@ -40,9 +41,8 @@ use crate::tls::codec::handshake12::{
     CertificateRequest12, ClientKeyExchange, ServerHelloDone, ServerKeyExchange, signed_message,
 };
 use crate::tls::codec::{
-    CertificateFormat, CertificateList, CertificateVerify, CipherSuite, ClientHello, ExtensionType,
-    Finished, NamedGroup, Random, ReadCursor, ServerHello, SignatureScheme, hs_type,
-    read_handshake,
+    CertificateFormat, CertificateList, CertificateVerify, CipherSuite, ExtensionType, Finished,
+    NamedGroup, Random, ReadCursor, ServerHello, SignatureScheme, hs_type, read_handshake,
 };
 use crate::tls::crypto::Transcript;
 use crate::tls::crypto::aead12::RecordCrypter12;
@@ -181,6 +181,7 @@ pub struct ServerConnection12<R: RngCore + straumr_crypto::rng::CryptoRng> {
     config: alloc::sync::Arc<ServerConfig12>,
     rng: R,
     state: State,
+    opening: Option<alloc::boxed::Box<DecodedHello>>,
     /// The record layer: buffers, both directions' keys, the CCS window and
     /// our close_notify flag.
     rec: Records12,
@@ -254,6 +255,7 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection12<R> {
             config: config.into(),
             rng,
             state: State::WaitClientHello,
+            opening: None,
             rec: Records12::new(),
             declined_hello: false,
             transcript: Transcript::new(),
@@ -281,10 +283,11 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection12<R> {
     pub(crate) fn opened(
         config: alloc::sync::Arc<ServerConfig12>,
         rng: R,
-        io: super::records::RecordBuffers,
+        opened: super::Opened,
     ) -> Self {
         let mut server = Self::new(config, rng);
-        server.rec.io = io;
+        server.rec.io = opened.io;
+        server.opening = Some(alloc::boxed::Box::new(opened.offer));
         server
     }
 
@@ -569,7 +572,12 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection12<R> {
         }
         // RFC 5246 §7.4.1.2: `SessionID<0..32>`. The shared codec rejects a
         // longer one with `decode_error`.
-        let ch = ClientHello::decode(body)?;
+        let offer = match self.opening.take() {
+            Some(offer) => *offer,
+            None => DecodedHello::decode(body)?,
+        };
+        let ch = &offer.hello;
+        let fields = OfferedHello::parse(ch);
 
         // A version-spanning server can also negotiate TLS 1.3. Its
         // dispatcher chose this engine because the client did not offer it.
@@ -577,44 +585,15 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection12<R> {
         {
             return Err(Error::InappropriateFallback);
         }
-        if ch.legacy_version < ProtocolVersion::TLSv1_2.as_u16() {
-            return Err(Error::UnsupportedVersion);
-        }
+        offer.check_version12()?;
+        let offered = fields.signatures()?;
+        // RFC 8422 §§5.1, 5.3. Both extensions are optional.
+        let groups = fields.groups()?;
+        self.peer_formats = fields.point_formats()?;
 
-        if !ClientHello::legacy_compression_methods(body)?.contains(&0) {
-            return Err(Error::IllegalParameter);
-        }
-        if let Some(body) = ext::find(&ch.extensions, ExtensionType::SUPPORTED_VERSIONS) {
-            ext::client_offers_tls13(body)?;
-            let tls12 = ProtocolVersion::TLSv1_2.as_u16().to_be_bytes();
-            if !body[1..].as_chunks::<2>().0.contains(&tls12) {
-                return Err(Error::UnsupportedVersion);
-            }
-        }
-        let offered = ext::find(&ch.extensions, ExtensionType::SIGNATURE_ALGORITHMS)
-            .map(ext::parse_signature_algorithms)
-            .transpose()?;
-        // RFC 8422 §§5.1, 5.3. The two extensions are optional. When
-        // present they constrain both key exchange and the server identity.
-        let groups = ext::find(&ch.extensions, ExtensionType::SUPPORTED_GROUPS)
-            .map(ext::parse_supported_groups)
-            .transpose()?;
-        if let Some(epf) = ext::find(&ch.extensions, ExtensionType::EC_POINT_FORMATS) {
-            if !ext::parse_ec_point_formats(epf)?.contains(&0) {
-                return Err(Error::IllegalParameter);
-            }
-            self.peer_formats = true;
-        }
-
-        // SNI: stash the host_name the client offered (RFC 6066 §3) so multi-
-        // tenant servers can route on it. Mirrors the TLS 1.3 path in
-        // server.rs::on_client_hello.
-        if let Some(sni_body) = ext::find(&ch.extensions, ExtensionType::SERVER_NAME) {
-            self.peer_server_name = ext::parse_server_name(sni_body)?;
-        }
-
+        self.peer_server_name = fields.server_name()?;
         let alpn = super::common::select_alpn(
-            &ch,
+            fields.alpn()?.as_deref(),
             &self.config.common.alpn_protocols,
             ProtocolVersion::TLSv1_2,
         )?;
@@ -626,8 +605,7 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection12<R> {
         // (it may be enabled by an extension or version we do not
         // understand), so it is clamped rather than rejected; only a value
         // below 64 is `illegal_parameter`.
-        if let Some(rsl_body) = ext::find(&ch.extensions, ExtensionType::RECORD_SIZE_LIMIT) {
-            let limit = ext::parse_record_size_limit_server(rsl_body)?;
+        if let Some(limit) = fields.record_limit()? {
             self.peer_offered_record_size_limit = true;
             self.rec.peer_record_size_limit = Some(limit);
             self.rec.inbound_record_size_limit = self.config.common.record_size_limit;
@@ -637,9 +615,7 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection12<R> {
         // shape unconditionally and remember the offer; the SH echo and the
         // `CertificateStatus` emission below are both gated on this flag and
         // on `config.common.stapled_ocsp_response` being set.
-        if let Some(sr_body) = ext::find(&ch.extensions, ExtensionType::STATUS_REQUEST) {
-            self.peer_offered_ocsp_staple = ext::parse_status_request(sr_body)?;
-        }
+        self.peer_offered_ocsp_staple = fields.ocsp()?;
 
         // RFC 5746 §3.6: echo `renegotiation_info` iff the peer signalled
         // secure renegotiation - through the extension, or through the
@@ -648,21 +624,10 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection12<R> {
         // instead of the extension. A strict client that signalled either
         // way and gets no echo aborts with "unsafe legacy renegotiation
         // disabled".
-        let reneg_info = ext::find(&ch.extensions, ExtensionType::RENEGOTIATION_INFO)
-            .map(ext::parse_renegotiation_info)
-            .transpose()?;
-        if let Some(inner) = reneg_info {
-            if !inner.is_empty() {
-                return Err(Error::HandshakeFailure);
-            }
-            self.peer_offered_reneg_info = true;
-        }
-        if ch
-            .cipher_suites
-            .contains(&crate::tls::codec::CipherSuite::EMPTY_RENEGOTIATION_INFO_SCSV)
-        {
-            self.peer_offered_reneg_info = true;
-        }
+        self.peer_offered_reneg_info = fields.renegotiation()?
+            || ch
+                .cipher_suites
+                .contains(&CipherSuite::EMPTY_RENEGOTIATION_INFO_SCSV);
 
         // RFC 7627 §5.1: client may offer `extended_master_secret`
         // (empty body). When present and well-formed we elect to echo it,
@@ -672,17 +637,8 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection12<R> {
         let echo_ems = !self.test_force_no_ems;
         #[cfg(not(test))]
         let echo_ems = true;
-        let client_offered_ems = if let Some(ems_body) =
-            ext::find(&ch.extensions, ExtensionType::EXTENDED_MASTER_SECRET)
-        {
-            ext::parse_extended_master_secret(ems_body)?;
-            if echo_ems {
-                self.ems_negotiated = true;
-            }
-            true
-        } else {
-            false
-        };
+        let client_offered_ems = fields.extended_master_secret()?;
+        self.ems_negotiated = client_offered_ems && echo_ems;
         if self.config.common.require_extended_master_secret && !client_offered_ems {
             return Err(Error::ExtendedMasterSecretRequired);
         }
@@ -1338,6 +1294,22 @@ mod tests {
             Ok::<_, Error>(server.peer_formats)
         };
         assert_eq!(hello(None), Ok(false));
+        assert_eq!(
+            hello(Some(ext::client_supported_versions_with_tls12())),
+            Ok(false)
+        );
+        assert_eq!(
+            hello(Some((
+                ExtensionType::SUPPORTED_VERSIONS,
+                alloc::vec![3, 3, 3, 0]
+            ))),
+            Err(Error::Decode)
+        );
+        // TLS 1.2 has no key_share and ignores its contents.
+        assert_eq!(
+            hello(Some((ExtensionType::KEY_SHARE, Vec::new()))),
+            Ok(false)
+        );
         assert_eq!(hello(Some(ext::ec_point_formats())), Ok(true));
         assert_eq!(
             hello(Some((ExtensionType::EC_POINT_FORMATS, alloc::vec![1, 1]))),

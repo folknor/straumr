@@ -10,9 +10,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use super::super::conn::{
-    ClientConnection, Opening, RecordBuffers, ServerConnection, ServerConnection12,
-};
+use super::super::conn::{ClientConnection, Opened, Opening, ServerConnection, ServerConnection12};
 use super::super::error::{AlertDescription, Error};
 use super::super::limits::MAX_HS_PEEK;
 use super::super::version::ProtocolVersion;
@@ -73,17 +71,17 @@ impl ServerSelector {
     /// What is behind the hello in its last record is looked at last of all. An
     /// engine that reads the records itself comes to it after the record
     /// version, and nothing may depend on it before the hello decodes.
-    fn decide(&mut self) -> Result<Option<(bool, RecordBuffers)>, Error> {
+    fn decide(&mut self) -> Result<Option<(bool, Opened)>, Error> {
         let Some(hello) = self.opening.read(&self.unread)? else {
             self.opening.compact(&mut self.unread);
             return Ok(None);
         };
-        let offers13 = super::super::peek::client_hello_offers_tls13(&hello)?;
+        let offers13 = hello.offers_tls13()?;
         if !offers13 {
             self.opening.check_tls12_records()?;
         }
         let opening = core::mem::take(&mut self.opening);
-        let io = opening.into_buffers(core::mem::take(&mut self.unread))?;
+        let io = opening.into_buffers(core::mem::take(&mut self.unread), hello)?;
         Ok(Some((offers13, io)))
     }
 
@@ -94,7 +92,7 @@ impl ServerSelector {
         &mut self,
         pending: PendingServer,
         offers13: bool,
-        io: RecordBuffers,
+        io: Opened,
     ) -> Result<(), Error> {
         let PendingServer { tls13, tls12, rng } = pending;
         let mut engine: Box<dyn SessionEngine> = if offers13 {

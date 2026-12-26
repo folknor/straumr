@@ -272,21 +272,12 @@ impl ClientHello {
         Ok(self.encode())
     }
 
-    /// Returns the `legacy_compression_methods` list of an encoded ClientHello
-    /// body. `decode` deliberately drops it (TLS 1.2 tolerates any list that
-    /// contains null); the TLS 1.3 server uses this to enforce RFC 8446
-    /// §4.1.2, which requires the list to be exactly `[0]`.
-    pub(crate) fn legacy_compression_methods(body: &[u8]) -> Result<Vec<u8>, Error> {
-        let mut c = ReadCursor::new(body);
-        let _legacy_version = c.u16()?;
-        let _random = read_random(&mut c)?;
-        let _session_id = c.vec_u8()?;
-        let _cipher_suites = c.vec_u16()?;
-        Ok(c.vec_u8()?.to_vec())
+    #[cfg(test)]
+    pub(crate) fn decode(body: &[u8]) -> Result<Self, Error> {
+        Self::decode_with_compression(body).map(|(hello, _)| hello)
     }
 
-    /// Decodes a `ClientHello` from a handshake message body.
-    pub(crate) fn decode(body: &[u8]) -> Result<Self, Error> {
+    pub(super) fn decode_with_compression(body: &[u8]) -> Result<(Self, &[u8]), Error> {
         let mut c = ReadCursor::new(body);
         let legacy_version = c.u16()?;
         let random = read_random(&mut c)?;
@@ -300,7 +291,7 @@ impl ClientHello {
         while !cs.is_empty() {
             cipher_suites.push(CipherSuite(cs.u16()?));
         }
-        let _compression = c.vec_u8()?;
+        let compression = c.vec_u8()?;
         // SSL 3.0 (and the earliest TLS 1.0 clients) predate the extensions
         // block: when nothing follows the compression list, there are simply no
         // extensions. TLS 1.x ClientHellos always carry it.
@@ -310,13 +301,16 @@ impl ClientHello {
             parse_extensions(c.vec_u16()?)?
         };
         c.expect_empty()?;
-        Ok(ClientHello {
-            legacy_version,
-            random,
-            session_id,
-            cipher_suites,
-            extensions,
-        })
+        Ok((
+            ClientHello {
+                legacy_version,
+                random,
+                session_id,
+                cipher_suites,
+                extensions,
+            },
+            compression,
+        ))
     }
 }
 

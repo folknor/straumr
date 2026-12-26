@@ -1,6 +1,6 @@
 //! Handshake dispatch, SNI, ALPN and terminal states.
 use super::record13::{ConnectionCore, Incoming};
-use crate::tls::codec::{ClientHello, ExtensionType, extension as ext};
+use crate::tls::codec::extension as ext;
 use crate::tls::{AlertDescription, Error, ProtocolVersion};
 use alloc::vec::Vec;
 
@@ -20,14 +20,13 @@ pub(crate) fn sni_host_name(server_name: Option<&crate::tls::ReferenceName>) -> 
 /// Choose the server's preferred common protocol. The choice stays local
 /// until the server can send its answer, including across a TLS 1.3 retry.
 pub(super) fn select_alpn(
-    hello: &ClientHello,
+    offered: Option<&[Vec<u8>]>,
     protocols: &[Vec<u8>],
     version: ProtocolVersion,
 ) -> Result<Option<Vec<u8>>, Error> {
-    let Some(body) = ext::find(&hello.extensions, ExtensionType::ALPN) else {
+    let Some(offered) = offered else {
         return Ok(None);
     };
-    let offered = ext::parse_alpn(body)?;
     if protocols.is_empty() {
         return Ok(None);
     }

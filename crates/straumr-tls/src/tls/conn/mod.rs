@@ -15,9 +15,9 @@ pub(crate) use client::ClientConfig;
 pub(crate) use client::{ClientConnection, SentHello};
 pub(crate) use client12::ClientConfig12;
 pub(crate) use client12::ClientConnection12;
-pub(crate) use opening::Opening;
+pub(crate) use opening::{Opened, Opening};
 // The buffer hand-over behind `Connection::pop_into` and `recv_into`.
-pub(crate) use records::{RecordBuffers, drain_into};
+pub(crate) use records::drain_into;
 pub(crate) use server::ServerConfig;
 pub(crate) use server::ServerConnection;
 pub(crate) use server12::ServerConfig12;

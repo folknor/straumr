@@ -2,11 +2,18 @@
 //! far as the end of the first ClientHello.
 use super::records::{HandshakeReassembly, ReceiveBudget, RecordBuffers};
 use crate::tls::codec::{
-    ClientHello, InboundAlertPolicy, MAX_PLAINTEXT_FRAGMENT, ReadCursor, read_handshake,
+    InboundAlertPolicy, MAX_PLAINTEXT_FRAGMENT, ReadCursor, offer::DecodedHello, read_handshake,
     read_record_with_max,
 };
 use crate::tls::{Alert, ContentType, Error};
 use alloc::vec::Vec;
+
+/// Keep the decoded offer paired with the exact message the engine will
+/// charge, check for a handshake boundary and add to its transcript.
+pub(crate) struct Opened {
+    pub(super) offer: DecodedHello,
+    pub(super) io: RecordBuffers,
+}
 
 /// Reads the records in front of a buffer that grows by appending, each once.
 ///
@@ -40,11 +47,11 @@ impl Opening {
     /// What cannot open a connection is an error: a record of another kind, a zero-length
     /// fragment, a message that is not a ClientHello, or an alert that ends the connection.
     /// Bytes behind the hello are not judged.
-    pub(crate) fn read(&mut self, wire: &[u8]) -> Result<Option<ClientHello>, Error> {
+    pub(crate) fn read(&mut self, wire: &[u8]) -> Result<Option<DecodedHello>, Error> {
         loop {
             if let Some(message) = self.hello.first() {
                 let (_, body) = read_handshake(&mut ReadCursor::new(message))?;
-                return ClientHello::decode(body).map(Some);
+                return DecodedHello::decode(body).map(Some);
             }
             // Nothing is encrypted yet, so no record has room for a tag.
             let rest = wire.get(self.at..).ok_or(Error::InappropriateState)?;
@@ -97,15 +104,18 @@ impl Opening {
 
     /// The buffers of an engine that has read the records of the hello and not looked at the
     /// message yet. `wire` is what [`read`](Self::read) found it in, unchanged.
-    pub(crate) fn into_buffers(self, wire: Vec<u8>) -> Result<RecordBuffers, Error> {
+    pub(crate) fn into_buffers(self, wire: Vec<u8>, offer: DecodedHello) -> Result<Opened, Error> {
         let mut hs_pending = self.hello;
         hs_pending.push(&wire[self.at - self.behind..self.at])?;
-        Ok(RecordBuffers {
-            inbuf: wire,
-            in_off: self.at,
-            hs_pending,
-            budget: self.budget,
-            ..RecordBuffers::default()
+        Ok(Opened {
+            offer,
+            io: RecordBuffers {
+                inbuf: wire,
+                in_off: self.at,
+                hs_pending,
+                budget: self.budget,
+                ..RecordBuffers::default()
+            },
         })
     }
 }
