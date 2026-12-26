@@ -1,5 +1,6 @@
 use super::{
     NoPlace, NoValue, NoWorker, Refusal, Threads, Upgraded, Values, blocking,
+    blocks::Owed,
     chunks::Chunks,
     filter::{Awaited, BodyFilter, BodyReader, Chain, Destination, Filtered, Work, broken_off},
     sse, sync,
@@ -17,10 +18,7 @@ use std::{
     sync::{Arc, Mutex, PoisonError, Weak},
     task::{Context, Poll},
 };
-use straumr_http_core::{
-    BodyLength,
-    fields::{is_trailer_forbidden, validate_field},
-};
+use straumr_http_core::fields::{is_trailer_forbidden, validate_field};
 
 /// An asynchronous body, or a synchronous one that runs on a worker.
 pub(crate) enum Reader {
@@ -211,7 +209,7 @@ impl Streamed {
                     match reader.read(&mut [0]) {
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                         read => {
-                            return BodyLength::new(0).consume(read?).map_err(io::Error::other);
+                            return Owed::NOTHING.check(read?);
                         }
                     }
                 }
@@ -270,8 +268,8 @@ pub(super) fn run_empty(
     impl io::Write for Nothing<'_> {
         fn write(&mut self, data: &[u8]) -> io::Result<usize> {
             self.check(|_| {
-                let length = BodyLength::new(0).consume(data.len());
-                length.map_err(|e| Failed::application(io::Error::other(e)))
+                let nothing = Owed::NOTHING.check(data.len());
+                nothing.map_err(Failed::application)
             })?;
             Ok(0)
         }

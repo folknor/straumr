@@ -1,4 +1,8 @@
-use super::{ahead::Ahead, *};
+use super::{
+    ahead::Ahead,
+    blocks::{Block, Blocks, Owed, expect_eof},
+    *,
+};
 use crate::{
     BodyError, BodyPlan, BodyToken, Cancelled, ConnectionError, EventSink, FailureCause,
     InvalidSetting, Phase, Progress, ServerConn,
@@ -28,7 +32,6 @@ use std::{
     num::NonZeroUsize,
     time::{Duration, Instant},
 };
-use straumr_http_core::BodyLength;
 
 /// What a client that leaves before it has its answer takes along.
 ///
@@ -955,12 +958,15 @@ impl Upload {
 }
 type TaskOrBorrow<'a> = Pin<Box<dyn Future<Output = Reply> + Send + 'a>>;
 /// Writes a producer's bytes as body blocks. The last block of a known length
-/// waits until the producer has succeeded, like for a reader.
+/// waits until the producer has succeeded, like for a reader: see
+/// [`blocks`](super::blocks).
 struct Sink<'a, W> {
     w: &'a mut W,
     c: &'a mut ServerConn,
     token: BodyToken,
     cfg: Config,
+    /// Behind what the producer has written, sent or not.
+    owed: Owed,
     buf: Vec<u8>,
     out: Vec<u8>,
     /// The first failure counts, whatever the producer makes of it.
@@ -995,8 +1001,7 @@ impl<W: Wire> Sink<'_, W> {
         self.out.clear();
         let framed = self.c.send_body(self.token, &self.buf, &mut self.out);
         let sent = match framed {
-            // The length was checked before.
-            Err(error) => Err(Failed::internal(io::Error::other(error))),
+            Err(error) => Err(engine(error)),
             Ok(()) => {
                 let end = self.cfg.budget(self.cfg.transport.write_timeout);
                 block_on(self.w.write(&self.out, end)).map_err(Failed::wire)
@@ -1009,27 +1014,11 @@ impl<W: Wire> Sink<'_, W> {
         self.buf.clear();
         Ok(())
     }
-
-    // Only send_body spends bytes. Preview both pending blocks on a copy
-    // before allowing even a partial write to flush the previous block.
-    fn check(&mut self, more: usize) -> io::Result<Option<BodyLength>> {
-        self.open()?;
-        let mut length = self.c.response_body_length();
-        if let Some(left) = &mut length {
-            let fits = left
-                .consume(self.buf.len())
-                .and_then(|()| left.consume(more));
-            fits.map_err(|error| self.wrong_length(error))?;
-        }
-        Ok(length)
-    }
-    fn wrong_length(&mut self, error: crate::UsageError) -> io::Error {
-        self.latch(Failed::application(io::Error::other(error)))
+    fn counted(&mut self, counted: io::Result<()>) -> io::Result<()> {
+        counted.map_err(|wrong| self.latch(Failed::application(wrong)))
     }
     fn finish(&mut self) -> io::Result<()> {
-        if let Some(left) = self.check(0)? {
-            left.finish().map_err(|error| self.wrong_length(error))?;
-        }
+        self.counted(self.owed.finish())?;
         self.send()
     }
     /// The end of a body whose producer has returned `done`.
@@ -1051,7 +1040,10 @@ impl<W: Wire> Sink<'_, W> {
 }
 impl<W: Wire> io::Write for Sink<'_, W> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        self.check(data.len())?;
+        self.open()?;
+        // All of it, before anything that waits is sent: once a producer has said
+        // too much, nothing more of it goes out.
+        self.counted(self.owed.check(data.len()))?;
         if data.is_empty() {
             return Ok(0);
         }
@@ -1059,11 +1051,14 @@ impl<W: Wire> io::Write for Sink<'_, W> {
             self.send()?;
         }
         let n = data.len().min(BLOCK - self.buf.len());
+        let counted = self.owed.take(n);
+        self.counted(counted)?;
         self.buf.extend_from_slice(&data[..n]);
         Ok(n)
     }
     fn flush(&mut self) -> io::Result<()> {
-        if self.check(0)?.is_some_and(|left| left.remaining() == 0) {
+        self.open()?;
+        if self.owed.is_done() {
             return Ok(());
         }
         self.send()
@@ -1074,42 +1069,6 @@ impl<W: Wire> filter::BodySink for Sink<'_, W> {
         self.open()?;
         self.w.alive().map_err(|gone| self.latch(gone.into()))
     }
-}
-/// Read a source that has been joined or launched, or a synchronous one on a
-/// driver that may block. One that was `held` in memory is never silent, but
-/// its filters may take longer than the connection has.
-pub(super) async fn pull(
-    w: &mut impl Runs,
-    source: &mut Source,
-    held: bool,
-    buf: &mut [u8],
-) -> Result<usize, Failed> {
-    if held {
-        let reader = source.reader();
-        poll_fn(move |cx| {
-            w.alive()?;
-            let read = Pin::new(&mut *reader).poll_read(cx, buf);
-            read.map_err(Failed::application)
-        })
-        .await
-    } else {
-        w.source(source, buf).await
-    }
-}
-pub(super) async fn expect_eof(
-    w: &mut impl Runs,
-    source: &mut Source,
-    held: bool,
-) -> Result<(), Failed> {
-    if w.inline()
-        && let Source::Push(producer) = source
-    {
-        let producer = std::mem::replace(producer, Box::new(|_| Ok(())));
-        return reply::run_empty(producer, &|| Ok(w.alive()?));
-    }
-    let extra = pull(w, source, held, &mut [0]).await?;
-    let length = BodyLength::new(0).consume(extra);
-    length.map_err(|error| Failed::application(io::Error::other(error)))
 }
 
 /// Wait for the trailers of a body that has ended, under the terms of its source.
@@ -1162,7 +1121,13 @@ async fn check_empty(
         body.launch_empty(admitted);
     }
     if !matches!(body.source, Source::Held(_)) {
-        expect_eof(w, &mut body.source, false).await?;
+        if let Source::Push(producer) = &mut body.source {
+            // It was not launched, so it runs right here.
+            let producer = std::mem::replace(producer, Box::new(|_| Ok(())));
+            reply::run_empty(producer, &|| Ok(w.alive()?))?;
+        } else {
+            expect_eof(w, &mut body.source, false).await?;
+        }
         body.source = Source::Held(Default::default());
     }
     if whole {
@@ -1193,7 +1158,7 @@ pub(super) async fn furnish(
         }
         if body.declared(&reply.response) == Some(0) {
             // For length zero the head itself completes the download.
-            let whole = reply.response.outgoing_body() == crate::OutgoingBody::Length(0);
+            let whole = Owed::of(&reply.response).is_done();
             let checked = check_empty(w, body, admitted.take(), whole).await;
             checked.map_err(|failed| match failed.cause {
                 FailureCause::Application | FailureCause::Internal => Unsent::Refused(failed),
@@ -1324,6 +1289,12 @@ fn with_head<'a>(out: &mut Vec<u8>, body: &'a [u8]) -> &'a [u8] {
 /// Send a reply. `unread` says that part of the request was not read, which
 /// rules out a handoff. The source of the body stays in the reply, so that the
 /// caller can say why this has failed before its reader goes.
+///
+/// HTTP/2 has an `answer` of its own. What a reply needs before its head, what
+/// stands in for it, its [`Blocks`] and the wait for its trailers are the same
+/// for both. The rest is each protocol's own: how a head is checked and
+/// committed, where a buffered body and trailers go, which bodies may have
+/// trailers, and what waits for the client.
 async fn answer(
     w: &mut impl Wire,
     c: &mut ServerConn,
@@ -1392,8 +1363,7 @@ async fn answer(
             if let Some(admitted) = admitted.take() {
                 body.launch(admitted, &reply.response);
             }
-            if !c.length_reached()
-                && w.inline()
+            if w.inline()
                 && let Some((work, chain)) = body.work()
             {
                 let mut sink = Sink {
@@ -1401,33 +1371,27 @@ async fn answer(
                     c: &mut *c,
                     token,
                     cfg: *cfg,
+                    owed: Owed::of(&reply.response),
                     buf: Vec::new(),
                     out: Vec::new(),
                     failed: None,
                 };
                 let done = work.run(chain, &mut sink);
                 sink.end(done)?;
-            } else if !c.length_reached() {
+            } else {
                 let buf = &mut bufs.block;
                 buf.resize(BLOCK, 0);
-                let held = matches!(body.source, Source::Held(_));
-                body.join();
-                let source = &mut body.source;
+                let mut blocks = Blocks::new(body, &reply.response);
                 loop {
-                    let n = pull(w, source, held, buf).await?;
-                    if n == 0 {
-                        break;
+                    let (n, last) = match blocks.next(w, buf).await? {
+                        Block::More(n) => (n.get(), false),
+                        Block::End(n) => (n, true),
+                    };
+                    if n > 0 {
+                        out.clear();
+                        c.send_body(token, &buf[..n], out).map_err(engine)?;
+                        send(w, cfg, out).await?;
                     }
-                    out.clear();
-                    c.send_body(token, &buf[..n], out)
-                        .map_err(|error| engine(&error))?;
-                    // Once Content-Length bytes are on the wire there is no
-                    // way to signal a late source error. Hold the final block.
-                    let last = c.length_reached();
-                    if last {
-                        expect_eof(w, source, held).await?;
-                    }
-                    send(w, cfg, out).await?;
                     if last {
                         break;
                     }
@@ -1440,7 +1404,7 @@ async fn answer(
             let trailers = trailers.checked().map_err(Failed::application)?;
             out.clear();
             c.end_body_with_trailers(token, &trailers, out)
-                .map_err(|error| engine(&error))?;
+                .map_err(engine)?;
             if !out.is_empty() {
                 send(w, cfg, out).await?;
             }
@@ -1454,15 +1418,10 @@ async fn send(w: &mut impl Wire, cfg: &Config, bytes: &[u8]) -> Result<(), Faile
     w.write(bytes, end).await.map_err(Failed::wire)
 }
 
-/// What the engine says of a body's bytes: they are more or less than declared,
-/// or it is not in the state for any.
-fn engine(error: &crate::UsageError) -> Failed {
-    let failed = io::Error::other(*error);
-    if *error == crate::UsageError::BodyLengthMismatch {
-        Failed::application(failed)
-    } else {
-        Failed::internal(failed)
-    }
+/// The engine refuses a body that has been held to its length, and trailers that
+/// have been checked.
+fn engine(error: crate::UsageError) -> Failed {
+    Failed::internal(io::Error::other(error))
 }
 
 async fn close(w: &mut impl Wire, unread: bool) -> Result<(), Failed> {

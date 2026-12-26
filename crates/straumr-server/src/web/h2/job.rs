@@ -8,6 +8,7 @@ use crate::{
     time::Deadline,
     web::{
         App, Config, Reply, ReplyBody, Request, Source, Trailers, Whose,
+        blocks::{Block, Blocks},
         drive::{self, Runs, Unsent},
         sync,
     },
@@ -22,7 +23,7 @@ use std::{
     sync::Arc,
     task::{Context, Poll},
 };
-use straumr_http_core::{BodyLength, UsageError, h2::conn::ResponseHead};
+use straumr_http_core::{UsageError, h2::conn::ResponseHead};
 
 /// `A` is however the app is held where this runs.
 pub(super) struct Job<A> {
@@ -170,7 +171,8 @@ impl Runs for Page<'_> {
 }
 
 /// The source of the body stays in the reply, so that the caller can say why this
-/// has failed before its reader goes.
+/// has failed before its reader goes. `drive::answer` says what it shares with
+/// this.
 async fn answer(
     page: &mut Page<'_>,
     app: &App,
@@ -217,10 +219,6 @@ async fn answer(
         let bytes = reply.response.take_body().unwrap_or_default();
         return buffered(page, head, &bytes, trailers).await;
     };
-    let mut length = match reply.response.outgoing_body() {
-        crate::OutgoingBody::Length(n) => Some(BodyLength::new(n)),
-        _ => None,
-    };
     if let Some(admitted) = admitted {
         body.launch(admitted, &reply.response);
     }
@@ -229,44 +227,33 @@ async fn answer(
         ..Part::default()
     })
     .await?;
-    let mismatch = |error: UsageError| Failed::application(io::Error::other(error));
-    let held = matches!(body.source, Source::Held(_));
-    body.join();
-    let source = &mut body.source;
+    let mut blocks = Blocks::new(body, &reply.response);
     loop {
         let mut block = page.mail.buffer();
         block.resize(BLOCK, 0);
-        let n = drive::pull(page, source, held, &mut block).await?;
-        block.truncate(n);
-        if let Some(left) = &mut length {
-            if n == 0 {
-                left.finish().map_err(mismatch)?;
+        match blocks.next(page, &mut block).await? {
+            Block::More(n) => {
+                block.truncate(n.get());
+                page.publish(Part {
+                    block,
+                    ..Part::default()
+                })
+                .await?;
+                page.mail.flushed().await.map_err(|Over| gone())?;
             }
-            left.consume(n).map_err(mismatch)?;
+            // The trailers may still fail, so these bytes wait for them too.
+            Block::End(n) => {
+                block.truncate(n);
+                let trailers = trailing(page, trailers).await?;
+                return page
+                    .publish(Part {
+                        block,
+                        end: Some(End::Whole(trailers)),
+                        ..Part::default()
+                    })
+                    .await;
+            }
         }
-        // Once all that was announced is on the wire there is no way to signal
-        // a late source error. Hold the final block.
-        let last = n > 0 && length.is_some_and(|left| left.remaining() == 0);
-        if last {
-            drive::expect_eof(page, source, held).await?;
-        }
-        if n > 0 && !last {
-            page.publish(Part {
-                block,
-                ..Part::default()
-            })
-            .await?;
-            page.mail.flushed().await.map_err(|Over| gone())?;
-            continue;
-        }
-        let trailers = trailing(page, trailers).await?;
-        return page
-            .publish(Part {
-                block,
-                end: Some(End::Whole(trailers)),
-                ..Part::default()
-            })
-            .await;
     }
 }
 
@@ -340,6 +327,58 @@ mod tests {
                 assert!(matches!(state.untold(), Some(BodyError::TooLarge)));
             }
             assert!(state.untold().is_none());
+        }
+    }
+
+    /// What the connection gets of a reply that never has to wait for anything else.
+    fn sent(mut reply: Reply) -> (Result<(), Failed>, Vec<Part>) {
+        let clock = std::time::Instant::now;
+        let state = UploadState::duplex(BodyFraming::None, Deadline::NEVER, clock);
+        let pace = std::time::Duration::MAX;
+        let mail = Mail::new(1, Arc::default(), Arc::new(state), clock, pace);
+        let mut page = Page {
+            mail: &mail,
+            cfg: &Config::default(),
+        };
+        let (app, whose) = (App::default(), Whose::default());
+        let mut send = std::pin::pin!(answer(&mut page, &app, &whose, &Method::GET, &mut reply));
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut parts = Vec::new();
+        loop {
+            let done = send.as_mut().poll(&mut cx);
+            parts.extend(mail.collect());
+            if let Poll::Ready(done) = done {
+                return (done, parts);
+            }
+        }
+    }
+
+    /// The client could not be told of what comes later.
+    #[test]
+    fn the_last_block_waits_for_the_source_and_the_trailers() {
+        let late = || io::Error::from(io::ErrorKind::InvalidData);
+        for (after, trailers, whole) in [
+            (None, Ok("0"), true),
+            (Some(Err(late())), Ok("0"), false),
+            (Some(Ok(&b"d"[..])), Ok("0"), false),
+            (None, Err(late()), false),
+        ] {
+            let pieces = [Ok(&b"ab"[..]), Ok(b"c")].into_iter().chain(after);
+            let pieces = futures_lite::stream::iter(pieces);
+            let reply = Reply::chunks(Response::new(FinalStatus::OK), Some(3), pieces)
+                .trailers(async { Ok(Trailers::new().field("grpc-status", trailers?)) });
+            let (done, mut parts) = sent(reply);
+            assert_eq!(done.is_ok(), whole);
+            if whole {
+                let last = parts.pop().unwrap();
+                assert_eq!(last.block, b"c");
+                assert!(matches!(last.end, Some(End::Whole(Some(_)))));
+            }
+            let [head, first] = &parts[..] else {
+                panic!("{} parts", parts.len());
+            };
+            assert!(head.head.is_some() && head.block.is_empty() && head.end.is_none());
+            assert!(first.block == b"ab" && first.end.is_none());
         }
     }
 

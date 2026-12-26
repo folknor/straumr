@@ -43,6 +43,7 @@ use crate::{OwnedRequestHead, events::Whose};
 use std::sync::Arc;
 pub(crate) mod ahead;
 mod app;
+mod blocks;
 mod body;
 mod build;
 mod chunks;

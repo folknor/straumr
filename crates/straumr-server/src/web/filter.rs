@@ -2,7 +2,7 @@
 //! list beside its source and start with it. A synchronous source feeds them
 //! where it runs, on its worker or on the connection's thread, and any other
 //! is read through them.
-use super::{Producer, Reader, SyncReader, drive::BLOCK, sync::terminal};
+use super::{Producer, Reader, SyncReader, blocks::Owed, drive::BLOCK, sync::terminal};
 use crate::failure::Kept;
 use futures_lite::{AsyncRead, AsyncReadExt, future::block_on, io::Cursor};
 use std::{
@@ -10,7 +10,6 @@ use std::{
     pin::Pin,
     task::{Context, Poll, ready},
 };
-use straumr_http_core::BodyLength;
 
 /// Changes, or only watches, the bytes of a reply's body on their way out. A
 /// layer adds one with [`Reply::filter_body`](super::Reply::filter_body).
@@ -54,9 +53,6 @@ pub trait BodyFilter: Send + 'static {
     }
 }
 
-fn mismatch(error: crate::UsageError) -> io::Error {
-    io::Error::other(error)
-}
 /// Somebody has caught a panic, and what it left out is missing.
 pub(super) fn broken_off() -> io::Error {
     io::Error::other("a panic has broken off the body")
@@ -64,20 +60,16 @@ pub(super) fn broken_off() -> io::Error {
 
 struct Stage {
     filter: Box<dyn BodyFilter>,
-    /// What it is still owed of the length announced to it.
-    left: Option<BodyLength>,
+    /// To this filter, of the length announced to it.
+    owed: Owed,
 }
 impl Stage {
     fn push(&mut self, data: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
-        if let Some(left) = &mut self.left {
-            left.consume(data.len()).map_err(mismatch)?;
-        }
+        self.owed.take(data.len())?;
         self.filter.push(data, out).map_err(terminal)
     }
     fn finish(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
-        if let Some(left) = self.left {
-            left.finish().map_err(mismatch)?;
-        }
+        self.owed.finish()?;
         self.filter.finish(out).map_err(terminal)
     }
 }
@@ -91,7 +83,7 @@ pub(super) struct Chain {
     /// What the last filter announced. The head may say less, see
     /// [`Reply::filter_body`](super::Reply::filter_body).
     output: Option<u64>,
-    left: Option<BodyLength>,
+    owed: Owed,
     /// Set while a filter runs, so that a panic somebody catches counts too.
     /// It never becomes an end.
     failed: Option<io::ErrorKind>,
@@ -103,7 +95,7 @@ impl Chain {
             stages: Vec::new(),
             source,
             output: source,
-            left: None,
+            owed: Owed::new(source),
             failed: None,
             scratch: Vec::new(),
         }
@@ -125,10 +117,10 @@ impl Chain {
         chain
     }
     pub fn add(&mut self, filter: Box<dyn BodyFilter>) {
-        let left = self.output.map(BodyLength::new);
+        let owed = Owed::new(self.output);
         self.output = filter.length(self.output);
-        self.left = self.output.map(BodyLength::new);
-        self.stages.push(Stage { filter, left });
+        self.owed = Owed::new(self.output);
+        self.stages.push(Stage { filter, owed });
     }
     /// The length declared for the source itself.
     pub fn source(&self) -> Option<u64> {
@@ -140,16 +132,13 @@ impl Chain {
     /// Whether anybody has announced a length on the way, also one that a
     /// later filter has hidden again.
     fn measured(&self) -> bool {
-        self.left.is_some() || self.stages.iter().any(|stage| stage.left.is_some())
+        self.owed.is_known() || self.stages.iter().any(|stage| stage.owed.is_known())
     }
     /// Whether the source may give `more` after what is `pending`.
     fn check(&self, pending: usize, more: usize) -> io::Result<()> {
-        if let Some(mut left) = self.stages[0].left {
-            left.consume(pending)
-                .and_then(|()| left.consume(more))
-                .map_err(mismatch)?;
-        }
-        Ok(())
+        let mut owed = self.stages[0].owed;
+        owed.take(pending)?;
+        owed.check(more)
     }
     fn fail(&mut self, kind: io::ErrorKind) {
         self.failed = Some(straumr_time::lasting(kind));
@@ -182,10 +171,7 @@ impl Chain {
             stage.push(out, &mut self.scratch)?;
             std::mem::swap(out, &mut self.scratch);
         }
-        if let Some(left) = &mut self.left {
-            left.consume(out.len()).map_err(mismatch)?;
-        }
-        Ok(())
+        self.owed.take(out.len())
     }
     /// Replace `out` with what comes of `data`.
     pub fn push(&mut self, data: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
@@ -204,10 +190,7 @@ impl Chain {
                 chain.pass(at + 1, &mut last)?;
                 out.append(&mut last);
             }
-            if let Some(left) = chain.left {
-                left.finish().map_err(mismatch)?;
-            }
-            Ok(())
+            chain.owed.finish()
         })
     }
 }
@@ -465,17 +448,18 @@ impl<R: AsyncRead + Unpin> io::Read for Awaited<R> {
 }
 
 /// The application sees one terminal outcome, even if the source would
-/// resume after an error or EOF. Check any declared length on the way.
+/// resume after an error or EOF. Check any declared length on the way. Its last
+/// bytes do not wait for the end: whoever reads them here can still be told.
 pub(super) struct BodyReader {
     source: Option<Reader>,
-    left: Option<BodyLength>,
+    owed: Owed,
     ended: bool,
 }
 impl BodyReader {
     pub fn new(source: Reader, length: Option<u64>) -> Self {
         Self {
             source: Some(source),
-            left: length.map(BodyLength::new),
+            owed: Owed::new(length),
             ended: false,
         }
     }
@@ -499,16 +483,11 @@ impl AsyncRead for BodyReader {
             return Poll::Pending;
         };
         let n = read.map_err(terminal)?;
-        if let Some(left) = &mut this.left {
-            if n == 0 {
-                left.finish().map_err(mismatch)?;
-            } else {
-                left.consume(n).map_err(mismatch)?;
-            }
-        }
         if n == 0 {
+            this.owed.finish()?;
             this.ended = true;
         } else {
+            this.owed.take(n)?;
             this.source = Some(source);
         }
         Poll::Ready(Ok(n))

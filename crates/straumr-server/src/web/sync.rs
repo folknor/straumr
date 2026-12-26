@@ -4,6 +4,7 @@
 use super::{
     App, Body, Concurrency, ContextInfo, Next, NoPlace, Reader, Reply, Request, Route, Routes,
     Task, Whose,
+    blocks::Owed,
     concurrency::{Held, Stake},
     drive::BLOCK,
     filter::{self, BodySink, Chain},
@@ -1169,23 +1170,23 @@ struct PipeWriter {
     ready: async_channel::Sender<()>,
     free: async_channel::Receiver<()>,
     buf: Vec<u8>,
-    /// Pieces may join a block the reader has not taken. So a reader's do, which
-    /// come as they please and must all be there for the taking before it is
-    /// asked again. What a writer flushes stays a block of its own.
-    joins: bool,
-    /// What is still to come of a body whose length is known.
-    left: Option<u64>,
+    /// Set if pieces may join a block the reader has not taken: what is still to
+    /// come of them. So a reader's do, which come as they please and must all be
+    /// there for the taking before it is asked again. What a writer flushes stays
+    /// a block of its own.
+    joins: Option<Owed>,
     /// Why the reader has gone, once it has.
     writing: Writing,
 }
 impl PipeWriter {
     /// Whether all of `buf` could go into the block that waits. The piece that
-    /// completes the body, or is too much for it, never does: the driver holds
-    /// it back until the source has ended, which may be waiting for somebody to
-    /// see what came before.
+    /// completes the body never does: the driver holds it back until the source
+    /// has ended, which may be waiting for somebody to see what came before. Nor
+    /// does one that is too much, which the driver refuses. See
+    /// [`blocks`](super::blocks).
     fn join(&mut self) -> bool {
         let n = self.buf.len();
-        if !self.joins || n == BLOCK || self.left.is_some_and(|left| left <= n as u64) {
+        if n == BLOCK || self.joins.is_none_or(|owed| owed.ends_within(n)) {
             return false;
         }
         let mut block = lock(&self.block);
@@ -1223,7 +1224,7 @@ impl Write for PipeWriter {
         Ok(n)
     }
     fn flush(&mut self) -> io::Result<()> {
-        let n = self.buf.len() as u64;
+        let n = self.buf.len();
         if n == 0 {
             return self.alive();
         }
@@ -1232,8 +1233,12 @@ impl Write for PipeWriter {
         } else {
             self.publish()
         };
-        if let Some(left) = &mut self.left {
-            *left = left.saturating_sub(n);
+        // The driver is the one to refuse too much. Until it does, every later
+        // piece stays apart: a failed count has left what is owed as it was.
+        if let Some(owed) = &mut self.joins
+            && owed.take(n).is_err()
+        {
+            self.joins = None;
         }
         sent
     }
@@ -1284,10 +1289,9 @@ impl AsyncRead for Piped {
         }
     }
 }
-/// The two ends of a pipe for a body of `length`, if that is known.
+/// The two ends of a pipe.
 fn ends(
-    joins: bool,
-    length: Option<u64>,
+    joins: Option<Owed>,
     (reading, writing): (Reading, Writing),
     end: async_channel::Receiver<Checking>,
 ) -> (PipeWriter, Piped) {
@@ -1301,7 +1305,6 @@ fn ends(
         free: free_rx,
         buf: Vec::new(),
         joins,
-        left: length,
         writing,
     };
     let reader = Piped {
@@ -1331,9 +1334,9 @@ pub(super) fn pipe(
     } = admitted;
     let two = Reading::new(whose.exchange.clone());
     let owing = whose.owing();
-    let joins = matches!(source, filter::Work::Read(_));
+    let joins = matches!(source, filter::Work::Read(_)).then(|| Owed::new(length));
     let (ended, end) = async_channel::bounded(1);
-    let (out, reader) = ends(joins, length, two, end);
+    let (out, reader) = ends(joins, two, end);
     let job = move || {
         // The outcome is there before the writer goes, so whoever has read
         // the last block finds it.
@@ -1364,9 +1367,9 @@ mod pipe_tests {
     const SOON: Duration = Duration::from_secs(5);
 
     /// The ends of a pipe that nobody runs a job for.
-    fn bare(joins: bool, length: Option<u64>) -> (PipeWriter, Piped) {
+    fn bare(joins: Option<Owed>) -> (PipeWriter, Piped) {
         let (_, end) = async_channel::bounded(1);
-        ends(joins, length, Reading::new(None), end)
+        ends(joins, Reading::new(None), end)
     }
     fn next(reader: &mut Piped) -> Vec<u8> {
         let mut out = vec![0; 2 * BLOCK];
@@ -1387,7 +1390,7 @@ mod pipe_tests {
             (true, Some(0), false),
             (false, None, false),
         ] {
-            let (mut writer, mut reader) = bare(joins, length);
+            let (mut writer, mut reader) = bare(joins.then(|| Owed::new(length)));
             writer.write_all(b"ab").unwrap();
             writer.flush().unwrap();
             writer.write_all(b"cd").unwrap();
@@ -1401,15 +1404,22 @@ mod pipe_tests {
             }
         }
         // Those that have joined count as well.
-        let (mut writer, mut reader) = bare(true, Some(3));
+        let (mut writer, mut reader) = bare(Some(Owed::new(Some(3))));
         for (piece, left) in [(b"A", 2), (b"B", 1)] {
             writer.write_all(piece).unwrap();
             writer.flush().unwrap();
-            assert_eq!(writer.left, Some(left));
+            assert_eq!(writer.joins, Some(Owed::new(Some(left))));
         }
         writer.write_all(b"C").unwrap();
         assert!(!writer.join());
         assert_eq!(next(&mut reader), b"AB");
+        // Nor does anything join a piece that was too much.
+        let (mut writer, mut reader) = bare(Some(Owed::new(Some(3))));
+        writer.write_all(b"ABCD").unwrap();
+        writer.flush().unwrap();
+        writer.write_all(b"E").unwrap();
+        assert!(!writer.join());
+        assert_eq!(next(&mut reader), b"ABCD");
     }
 
     /// A worker is ahead by a block and what does not fit into it, and what
@@ -1445,7 +1455,7 @@ mod pipe_tests {
     fn a_worker_that_is_done_waits_for_nobody() {
         for case in 0..3 {
             let (tx, end) = async_channel::bounded(1);
-            let (out, mut reader) = ends(false, None, Reading::new(None), end);
+            let (out, mut reader) = ends(None, Reading::new(None), end);
             let permit = Arc::new(Workers::new(1)).permit().unwrap();
             let worker = std::thread::spawn(move || {
                 let owing = Whose::default().owing();
@@ -1478,7 +1488,7 @@ mod pipe_tests {
     #[test]
     fn a_worker_that_waits_for_room_hears_that_its_reader_is_gone() {
         for pause in [0, 20] {
-            let (mut writer, reader) = bare(false, None);
+            let (mut writer, reader) = bare(None);
             let (tx, ended) = mpsc::channel();
             let (full, seen) = mpsc::channel();
             std::thread::spawn(move || {
@@ -1500,7 +1510,7 @@ mod pipe_tests {
     #[test]
     fn room_is_no_sign_of_a_reader() {
         for before in [0, 1] {
-            let (mut writer, reader) = bare(true, None);
+            let (mut writer, reader) = bare(Some(Owed::new(None)));
             for _ in 0..before {
                 writer.write_all(b"x").unwrap();
                 writer.flush().unwrap();

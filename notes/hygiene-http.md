@@ -657,25 +657,6 @@ constructor of `Quiet`. A textlint on `\.silence\b` outside of it would do.
 
 Bench: PARTLY - `brokkr bench server-upload --driver blocking,tokio --protocol h1,h2 --size 1048576` for the pace of uploads, `brokkr bench server-reply --driver blocking,tokio --protocol h1,h2 --reply stream --size 1048576` for silence and the pace of output: wall and server_cpu_us_per_request must not rise. Missed: heartbeats, and any of the times running out.
 
-## HTTP-109 - The held-back last block is written five times
-
-*From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
-
-"Once the declared length is on the wire a late error cannot be told, so hold the last
-block": `Sink` and the loop in `drive::answer`, `h2::job::answer`, `PipeWriter::join`
-with its `left`, and `Chain`/`BodyReader` for the count. `drive::answer` and
-`h2::job::answer` as a whole are two versions of one algorithm (hand-off check, head,
-`furnish`, `stand_in`, body loop, trailers) over two sinks. They share `furnish`, `pull`,
-`expect_eof`, `ended` and `stand_in` already.
-
-They also differ in what they do with trailers on a buffered reply (HTTP/1.1 drops them,
-HTTP/2 sends them), which is documented and must stay.
-
-Direction: a body source that yields `Block { bytes, last }` with the length already
-checked, consumed by both.
-
-Bench: PARTLY - `brokkr bench server-reply --driver blocking,tokio --protocol h1,h2 --reply stream,reader,writer --size 65536` (wall, server_cpu_us_per_request) and `brokkr bench http-reply --driver blocking,tokio --reply async,async-pieces` (us_per_request) for an async source with a length. Missed: trailers, and an error after the last block.
-
 ## HTTP-110 - Two goodbyes
 
 *From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*

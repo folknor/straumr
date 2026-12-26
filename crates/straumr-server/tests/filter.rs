@@ -408,6 +408,71 @@ fn a_filter_sees_nothing_past_the_declared_length() {
     assert!(out.is_empty());
 }
 
+/// Nor does a client get a full block that was to go out with it.
+#[test]
+fn a_writer_in_place_sends_nothing_once_it_says_too_much() {
+    use straumr_server::BLOCK;
+    let (tx, told) = mpsc::channel();
+    let mut app = App::default();
+    app.route(Method::GET, "/", BodyLimit(0), move |_| {
+        let tx = tx.clone();
+        let reply = Reply::writer(ok(), Some(BLOCK as u64 + 1), move |out| {
+            out.write_all(&[b'x'; BLOCK])?;
+            // It stays with that, whatever the writer makes of it.
+            let failed = [
+                out.write(b"yz").err(),
+                out.write(b"y").err(),
+                out.flush().err(),
+            ];
+            tx.send(failed).unwrap();
+            Ok(())
+        });
+        async { reply }
+    });
+    let (mut peer, finish) = serve(app, true, Config::default());
+    peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut out = Vec::new();
+    peer.read_to_end(&mut out).unwrap();
+    assert!(out.starts_with(b"HTTP/1.1 200 ") && out.ends_with(b"\r\n\r\n"));
+    for error in told.recv_timeout(TIME).unwrap() {
+        assert!(mismatched(&error.unwrap()));
+    }
+    finish();
+}
+
+/// A worker that goes on after that hears why nobody takes the rest.
+#[test]
+fn a_writer_on_a_worker_hears_that_it_has_said_too_much() {
+    let (tx, told) = mpsc::channel();
+    let mut app = App::default();
+    app.route(Method::GET, "/", BodyLimit(0), move |_| {
+        let tx = tx.clone();
+        let reply = Reply::writer(ok(), Some(1), move |out| {
+            out.write_all(b"ab")?;
+            // The driver finds out, and not the worker.
+            out.flush()?;
+            let error = loop {
+                if let Err(error) = out.flush() {
+                    break error;
+                }
+                thread::sleep(Duration::from_millis(1));
+            };
+            tx.send(mismatched(&error)).unwrap();
+            Err(error)
+        });
+        async { reply }
+    });
+    let (mut peer, finish) = serve(app, false, Config::default());
+    peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    assert!(told.recv_timeout(TIME).unwrap());
+    let mut out = Vec::new();
+    peer.read_to_end(&mut out).unwrap();
+    assert!(out.starts_with(b"HTTP/1.1 200 ") && out.ends_with(b"\r\n\r\n"));
+    finish();
+}
+
 /// The worker of a body nobody reads any more is free again, though what its
 /// source gives never gets as far as the reader.
 #[test]
@@ -500,10 +565,10 @@ fn a_silent_empty_body_does_not_keep_a_worker() {
 }
 
 /// The head of a body that a filter takes away is there before its source has
-/// ended.
+/// ended, and the body does not end before that.
 #[test]
 fn a_head_does_not_wait_for_what_a_filter_takes_away() {
-    for server in [false, true] {
+    for (server, fails) in [(false, false), (false, true), (true, false), (true, true)] {
         let (seen, turn) = mpsc::channel::<()>();
         let turn = Mutex::new(Some(turn));
         let mut app = App::default();
@@ -513,7 +578,11 @@ fn a_head_does_not_wait_for_what_a_filter_takes_away() {
                 out.write_all(b"abc")?;
                 out.flush()?;
                 turn.recv_timeout(TIME)
-                    .map_err(|_| io::Error::other("nobody saw the head"))
+                    .map_err(|_| io::Error::other("nobody saw the head"))?;
+                if fails {
+                    return Err(io::Error::other("test failure"));
+                }
+                Ok(())
             });
             async { reply.filter_body(filter(nothing, done, |_| Some(0)).0) }
         });
@@ -529,7 +598,7 @@ fn a_head_does_not_wait_for_what_a_filter_takes_away() {
         seen.send(()).unwrap();
         out.clear();
         peer.read_to_end(&mut out).unwrap();
-        assert_eq!(out, b"0\r\n\r\n");
+        assert_eq!(out, if fails { &b""[..] } else { b"0\r\n\r\n" });
         finish();
     }
 }
