@@ -228,7 +228,7 @@ impl OutputQueue {
         self.out.truncate(start);
         self.pong_at = None;
         if self.deferred.is_some() {
-            crate::report_engine(straumr_diagnostics::Event::WsPongSuppressed);
+            crate::reports::Report::PongSuppressed.send();
         }
         if self.pong_fits(payload.len()) {
             self.deferred = None;
@@ -517,6 +517,11 @@ impl Writer {
     /// Fails the connection (RFC 6455 section 7.1.7): queue a Close with the
     /// error's code unless one was sent or the transport is already gone.
     pub(super) fn fail(&mut self, e: WsError) -> WsError {
+        // advance_output can fail here and latch that same error for poll.
+        // Deliver it again without changing or reporting the outcome twice.
+        if matches!(self.phase, Phase::Closed { .. }) {
+            return e;
+        }
         if let Some(code) = e.close_code()
             && code != CloseCode::ABNORMAL
             && matches!(self.phase, Phase::Open(_))
@@ -527,6 +532,7 @@ impl Writer {
             let _queued = self.queue_close(Some(code), "");
         }
         self.end(ClosedBy::Failed);
+        crate::reports::Report::failed(self.role(), &e);
         e
     }
 

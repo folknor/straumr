@@ -205,6 +205,21 @@ fn test_memory_per_connection_matches_formula() {
 
     // 7. Allocation failure fails the connection with 1011 instead of
     //    aborting the process (try_reserve on every reassembly growth).
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use straumr_diagnostics::{Event as Diagnostic, Level, WsFailure, WsRole};
+    static FAILURES: AtomicUsize = AtomicUsize::new(0);
+    straumr_diagnostics::set_observer(|event| {
+        assert_eq!(
+            event,
+            Diagnostic::WsFailed {
+                role: WsRole::Server,
+                cause: WsFailure::AllocationFailed,
+            }
+        );
+        assert_eq!(event.level(), Level::Warn);
+        FAILURES.fetch_add(1, Relaxed);
+    })
+    .unwrap();
     let limits = Limits::new()
         .try_with_max_frame(64 << 20)
         .unwrap()
@@ -217,6 +232,7 @@ fn test_memory_per_connection_matches_formula() {
     let previous = sender.output().to_vec();
     GLOBAL.fail_above(512 * 1024);
     let refused = sender.send_binary(&big);
+    assert_eq!(FAILURES.load(Relaxed), 0);
     let mut buffered = Connection::server();
     buffered.feed_all(&big);
     let input_error = buffered.poll().err();
@@ -237,4 +253,20 @@ fn test_memory_per_connection_matches_formula() {
         Some(CloseCode::INTERNAL_ERROR)
     );
     assert_eq!(conn.output(), [0x88, 0x02, 0x03, 0xF3]);
+    assert_eq!(FAILURES.load(Relaxed), 2);
+
+    // Lowering the budget behind queued data defers a Pong. Making room
+    // for it fails in advance_output. Poll only delivers the latched error.
+    let mut conn = Connection::server();
+    conn.send_binary(&[0; 300]).unwrap();
+    let mut conn = conn.with_limits(Limits::new().with_max_output(2));
+    conn.feed_all(&common::client_frame(9, true, &[1; 125]));
+    assert!(matches!(conn.poll(), Ok(Event::Ping(_))));
+    GLOBAL.fail_above(400);
+    conn.advance_output(200);
+    GLOBAL.fail_above(usize::MAX);
+    assert_eq!(FAILURES.load(Relaxed), 3);
+    assert_eq!(conn.poll().unwrap_err(), WsError::AllocationFailed);
+    assert!(matches!(conn.poll(), Ok(Event::Closed)));
+    assert_eq!(FAILURES.load(Relaxed), 3);
 }

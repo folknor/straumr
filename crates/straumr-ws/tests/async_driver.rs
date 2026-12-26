@@ -133,7 +133,7 @@ async fn test_async_refusals_reach_both_ends() {
     let (s, c) = tokio::join!(ws::accept(a), ws::connect_with(b, "a.example", "/", &hs));
     assert!(matches!(
         s.unwrap_err(),
-        Error::Request(RequestRefusal::OriginRefused)
+        Error::Request(RequestRefusal::Policy(straumr_ws::PolicyRefusal::Origin))
     ));
     assert!(matches!(
         c.unwrap_err(),

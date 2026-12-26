@@ -1194,6 +1194,8 @@ mod tests {
 
     #[test]
     fn first_write_failure_wins_over_later_input_failure() {
+        #[cfg(feature = "tokio")]
+        let reports = crate::reports::Reports::begin();
         for eof in [false, true] {
             let mut d = Driver::new(Connection::server(), &[]);
             d.conn.send_text("data").unwrap();
@@ -1212,6 +1214,15 @@ mod tests {
                 Ok(Err(Error::Io(e))) if e.kind() == io::ErrorKind::BrokenPipe
             ));
             assert!(matches!(receive(&mut d, NOW, t), Ok(Err(Error::Closed))));
+        }
+        #[cfg(feature = "tokio")]
+        {
+            use crate::{Role, reports::Report};
+            use straumr_diagnostics::WsFailure;
+            reports.expect(&[
+                Report::Failed(Role::Server, WsFailure::Protocol),
+                Report::Failed(Role::Server, WsFailure::UnexpectedEof),
+            ]);
         }
     }
 

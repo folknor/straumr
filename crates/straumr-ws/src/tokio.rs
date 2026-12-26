@@ -129,6 +129,7 @@ pub use straumr_time::TokioClock;
 use straumr_time::{Clock, Cutoff, Deadline, Sleep, over};
 use sync_wrapper::SyncWrapper;
 
+use crate::reports::Reports;
 use crate::{
     AcceptPolicy, ClientHandshake, ServerHandshake,
     close::CloseCode,
@@ -241,66 +242,6 @@ impl Wake for Wakers {
 fn wake(waker: Option<Waker>) {
     if let Some(waker) = waker {
         waker.wake();
-    }
-}
-
-// A synchronous turn can be nested by a transport. Restore the enclosing
-// turn before calling user code. Count repeated Pings without allocating
-// an event per frame while the connection is locked.
-use straumr_diagnostics::Event as Diagnostic;
-
-const EVENTS: [Diagnostic; 5] = [
-    Diagnostic::WsPongSuppressed,
-    Diagnostic::WsCloseTimeout,
-    Diagnostic::WsIdleTimeout,
-    Diagnostic::EntropyUnavailable,
-    Diagnostic::WsWriteTimeout,
-];
-
-thread_local! {
-    static PENDING: std::cell::Cell<Option<[usize; EVENTS.len()]>> = const {
-        std::cell::Cell::new(None)
-    };
-}
-
-pub(super) fn defer(event: Diagnostic) -> bool {
-    PENDING.with(|slot| {
-        let Some(mut counts) = slot.get() else {
-            return false;
-        };
-        let Some(index) = EVENTS.iter().position(|&item| item == event) else {
-            return false;
-        };
-        if let Some(count) = counts.get_mut(index) {
-            *count = count.saturating_add(1);
-        }
-        slot.set(Some(counts));
-        true
-    })
-}
-
-struct Reports(Option<[usize; EVENTS.len()]>);
-
-impl Reports {
-    fn begin() -> Self {
-        Self(PENDING.replace(Some([0; EVENTS.len()])))
-    }
-
-    fn finish(self) {
-        let counts = PENDING.get().unwrap_or_default();
-        drop(self);
-        for (event, count) in EVENTS.into_iter().zip(counts) {
-            for _ in 0..count {
-                // To the enclosing turn, if there is one: it holds a lock still.
-                crate::report_engine(event);
-            }
-        }
-    }
-}
-
-impl Drop for Reports {
-    fn drop(&mut self) {
-        PENDING.set(self.0);
     }
 }
 
@@ -1672,34 +1613,21 @@ impl<S> Unpin for WebSocket<S> {}
 
 #[cfg(test)]
 #[test]
-fn nested_turns_restore_the_outer_diagnostics() {
-    let outer = Reports::begin();
-    assert!(defer(Diagnostic::WsPongSuppressed));
-    let inner = Reports::begin();
-    assert_eq!(PENDING.get(), Some([0; EVENTS.len()]));
-    drop(inner);
-    assert_eq!(PENDING.get(), Some([1, 0, 0, 0, 0]));
-    drop(outer);
-    assert!(PENDING.get().is_none());
-}
-
-#[cfg(test)]
-#[test]
 fn observer_can_access_the_other_half_after_a_turn() {
     use std::cell::RefCell;
 
     thread_local! {
         static OTHER: RefCell<Option<SendHalf<::tokio::io::DuplexStream>>> =
             const { RefCell::new(None) };
+        static SEEN: RefCell<Vec<straumr_diagnostics::Event>> = const { RefCell::new(Vec::new()) };
     }
-    fn observe(event: Diagnostic) {
-        if event == Diagnostic::WsPongSuppressed {
-            OTHER.with(|slot| {
-                if let Some(half) = slot.borrow_mut().take() {
-                    assert!(half.0.core.try_lock().is_some());
-                }
-            });
-        }
+    fn observe(event: straumr_diagnostics::Event) {
+        OTHER.with_borrow(|slot| {
+            if let Some(half) = slot {
+                assert!(half.0.core.try_lock().is_some());
+                SEEN.with_borrow_mut(|seen| seen.push(event));
+            }
+        });
     }
 
     straumr_diagnostics::set_observer(observe).unwrap();
@@ -1713,10 +1641,21 @@ fn observer_can_access_the_other_half_after_a_turn() {
     OTHER.with(|slot| *slot.borrow_mut() = Some(send));
     let mut cx = Context::from_waker(Waker::noop());
     let ready = recv.drive(Side::Recv, &mut cx, |_, _| {
-        crate::report_engine(Diagnostic::WsPongSuppressed);
+        for &report in Reports::ALL {
+            report.send();
+            let inner = Reports::begin();
+            report.send();
+            inner.finish();
+        }
+        SEEN.with_borrow(|seen| assert!(seen.is_empty()));
         OTHER.with(|slot| assert!(slot.borrow().is_some()));
         Poll::Ready(())
     });
     assert!(ready.is_ready());
-    OTHER.with(|slot| assert!(slot.borrow().is_none()));
+    OTHER.take();
+    let seen = SEEN.take();
+    assert_eq!(seen.len(), Reports::ALL.len() * 2);
+    for &report in Reports::ALL {
+        assert_eq!(seen.iter().filter(|&&e| e == report.event()).count(), 2);
+    }
 }

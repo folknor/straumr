@@ -96,7 +96,9 @@ fn test_blocking_foreign_origin_refused_403() {
     );
     assert!(matches!(
         server.join().unwrap(),
-        Err(Error::Request(RequestRefusal::OriginRefused))
+        Err(Error::Request(RequestRefusal::Policy(
+            straumr_ws::PolicyRefusal::Origin
+        )))
     ));
 }
 

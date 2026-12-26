@@ -13,7 +13,7 @@ use std::sync::Arc;
 use straumr_crypto::rng::{EntropySource, OsRng};
 use straumr_http_core::Hidden;
 
-use crate::{CloseFrame, Limits, Message, Stats, WsError, keys::MaskGen};
+use crate::{CloseFrame, Limits, Message, Role, Stats, WsError, keys::MaskGen};
 use core::fmt;
 pub(crate) use lifecycle::{Drain, GiveUp};
 use recv::Reader;
@@ -21,22 +21,6 @@ pub use send::Sender;
 use send::Writer;
 pub(crate) use send::{AUTOMATIC, CONTROL_HEADROOM};
 use timers::Clock;
-
-/// Which end of the connection this is. Clients mask every frame they send
-/// and refuse masked frames; servers do the opposite.
-///
-/// # Examples
-///
-/// ```
-/// assert_eq!(straumr_ws::Connection::server().role(), straumr_ws::Role::Server);
-/// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Role {
-    /// The accepting end.
-    Server,
-    /// The connecting end.
-    Client,
-}
 
 /// The closing-handshake state.
 ///
@@ -330,6 +314,7 @@ impl Connection {
     /// # Examples
     ///
     /// ```
+    /// assert_eq!(straumr_ws::Connection::server().role(), straumr_ws::Role::Server);
     /// assert_eq!(straumr_ws::Connection::try_client().unwrap().role(), straumr_ws::Role::Client);
     /// ```
     #[must_use]

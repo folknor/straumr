@@ -274,6 +274,8 @@ fn test_reassembly_large_buffer_released_after_delivery() {
 
 #[test]
 fn protocol_contract_complete_buffered_frames_do_not_time_out() {
+    #[cfg(feature = "tokio")]
+    let reports = crate::reports::Reports::begin();
     let mut conn =
         Connection::server().with_keepalive(Keepalive::new().with_message_timeout(Duration::ZERO));
     conn.feed_all(&[masked(1, true, b"a"), masked(1, true, b"b")].concat());
@@ -287,6 +289,12 @@ fn protocol_contract_complete_buffered_frames_do_not_time_out() {
         conn.check_progress(Duration::ZERO),
         Err(WsError::MessageTimeout)
     );
+    #[cfg(feature = "tokio")]
+    {
+        use crate::reports::Report;
+        use straumr_diagnostics::WsFailure;
+        reports.expect(&[Report::Failed(Role::Server, WsFailure::MessageTimeout)]);
+    }
 }
 
 #[test]
@@ -492,6 +500,8 @@ fn a_deferred_pong_never_follows_the_last_close() {
 #[test]
 fn protocol_contract_automatic_mask_failure_is_terminal() {
     for opcode in [0x89, 0x88] {
+        #[cfg(feature = "tokio")]
+        let reports = crate::reports::Reports::begin();
         let mut conn = client_with_one_batch();
         conn.release_memory();
         conn.feed_all(&[opcode, 0]);
@@ -501,6 +511,15 @@ fn protocol_contract_automatic_mask_failure_is_terminal() {
         assert!(conn.output().is_empty());
         assert!(conn.should_close_transport());
         assert!(matches!(conn.poll(), Ok(Event::Closed)));
+        #[cfg(feature = "tokio")]
+        {
+            use crate::reports::Report;
+            use straumr_diagnostics::WsFailure;
+            reports.expect(&[
+                Report::EntropyUnavailable,
+                Report::Failed(Role::Client, WsFailure::ReplyMaskUnavailable),
+            ]);
+        }
     }
 }
 

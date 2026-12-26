@@ -6,7 +6,7 @@ use std::{fmt, io, sync::Arc};
 use straumr_base::{Known, Shown};
 use straumr_crypto::rng::RngError;
 
-use crate::{close::CloseCode, message::MessageKind};
+use crate::{PolicyRefusal, close::CloseCode, message::MessageKind};
 
 /// Why a WebSocket operation was refused without changing the connection.
 #[non_exhaustive]
@@ -321,16 +321,8 @@ pub enum RequestRefusal {
     /// disagree with this end about where the frames start (request
     /// smuggling). Answer `400`.
     UnexpectedBody,
-    /// The server's policy refused the `Origin` (or its absence): the page
-    /// is not one allowed to connect (cross-site WebSocket hijacking).
-    /// Answer `403`.
-    OriginRefused,
-    /// The server's policy requires a subprotocol and the client offered
-    /// none of the server's. Answer `400`.
-    ProtocolRequired,
-    /// The server's policy refused the `Host`: it is not one of this
-    /// server's names (DNS rebinding). Answer `403`.
-    HostRefused,
+    /// The request was valid but the server policy refused it.
+    Policy(PolicyRefusal),
 }
 
 impl fmt::Display for RequestRefusal {
@@ -364,9 +356,15 @@ impl fmt::Display for RequestRefusal {
             Self::UnexpectedBody => {
                 f.write_str("the upgrade request declares a body or has invalid framing")
             }
-            Self::OriginRefused => f.write_str("the Origin is not allowed to connect"),
-            Self::ProtocolRequired => f.write_str("none of the server's subprotocols was offered"),
-            Self::HostRefused => f.write_str("the Host is not one of this server's names"),
+            Self::Policy(PolicyRefusal::Origin) => {
+                f.write_str("the Origin is not allowed to connect")
+            }
+            Self::Policy(PolicyRefusal::ProtocolRequired) => {
+                f.write_str("none of the server's subprotocols was offered")
+            }
+            Self::Policy(PolicyRefusal::Host) => {
+                f.write_str("the Host is not one of this server's names")
+            }
         }
     }
 }
@@ -385,7 +383,7 @@ impl RequestRefusal {
     /// ```
     /// assert_eq!(straumr_ws::RequestRefusal::InvalidKey.status(), 400);
     /// assert_eq!(straumr_ws::RequestRefusal::UnsupportedVersion.status(), 426);
-    /// assert_eq!(straumr_ws::RequestRefusal::OriginRefused.status(), 403);
+    /// assert_eq!(straumr_ws::RequestRefusal::Policy(straumr_ws::PolicyRefusal::Origin).status(), 403);
     /// ```
     #[must_use]
     pub const fn status(&self) -> straumr_http_core::RefusalStatus {
@@ -395,7 +393,9 @@ impl RequestRefusal {
                 straumr_http_core::RefusalStatus::REQUEST_HEADER_FIELDS_TOO_LARGE
             }
             Self::HeadTooLarge => straumr_http_core::RefusalStatus::REQUEST_HEADER_FIELDS_TOO_LARGE,
-            Self::OriginRefused | Self::HostRefused => straumr_http_core::RefusalStatus::FORBIDDEN,
+            Self::Policy(PolicyRefusal::Origin | PolicyRefusal::Host) => {
+                straumr_http_core::RefusalStatus::FORBIDDEN
+            }
             Self::NotGet
             | Self::HttpHead(_)
             | Self::MalformedHead
@@ -407,7 +407,9 @@ impl RequestRefusal {
             | Self::InvalidKey
             | Self::InvalidProtocol
             | Self::UnexpectedBody
-            | Self::ProtocolRequired => straumr_http_core::RefusalStatus::BAD_REQUEST,
+            | Self::Policy(PolicyRefusal::ProtocolRequired) => {
+                straumr_http_core::RefusalStatus::BAD_REQUEST
+            }
         }
     }
 
@@ -621,7 +623,7 @@ impl<E: core::error::Error + 'static> core::error::Error for HeadReadError<E> {
 /// let e = Error::from(WsError::InvalidUtf8);
 /// assert_eq!(e.to_string(), "the WebSocket connection failed");
 /// assert_eq!(e.source().unwrap().to_string(), "text is not valid UTF-8");
-/// assert!(matches!(Error::from(RequestRefusal::OriginRefused), Error::Request(_)));
+/// assert!(matches!(Error::from(RequestRefusal::Policy(straumr_ws::PolicyRefusal::Origin)), Error::Request(_)));
 /// assert!(Error::from(std::io::Error::from(std::io::ErrorKind::TimedOut)).is_timeout());
 /// ```
 ///

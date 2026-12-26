@@ -146,7 +146,7 @@ impl Connection {
         };
         let transport = match why {
             GiveUp::CloseTimeout => {
-                crate::report_engine(straumr_diagnostics::Event::WsCloseTimeout);
+                crate::reports::Report::CloseTimeout.send();
                 TransportEnd::TimedOut
             }
             GiveUp::Transport => TransportEnd::Broken,

@@ -784,25 +784,6 @@ the thread, which the page of `accept` says. The trait of HTTP-129 would refuse 
 
 Bench: PARTLY - `brokkr bench ws-handshake --driver blocking,tokio --side server,client`: us_per_handshake, what the limit on every opening adds.
 
-## HTTP-141 - Significant WebSocket events that are silent
-
-*From `ws`; paths relative to `crates/straumr-ws/`.*
-
-- `MessageTimeout`. Its two siblings are reported. It is the one that says that a peer held memory.
-- `AllocationFailed`: the system is out of memory and the connection is ended for it.
-- A request refused by policy. `HostRefused` and `OriginRefused` are what an attack by DNS rebinding or across
-  sites looks like, and what a forgotten name in `with_hosts` looks like on the first day. With
-  `AcceptPolicy::upgrade` behind an HTTP server not even an error of a driver call is left, only the 403.
-- A connection that failed by a violation of the peer. straumr-http reports the same as `HttpGoAway` and
-  `HttpConnectionRetired`.
-
-The caller gets all of these as errors, so nothing is lost to a program that logs them. The events exist for the
-operator of one that does not. Move: `WsFailed { role, cause }` and `WsRefused { cause }`, with the
-cause as an enum of the diagnostics crate. Both are single places: `Writer::fail` and `AcceptPolicy::check`.
-Enforced by: an exhaustive match from `WsError` and `RequestRefusal` to that enum, so that a new variant has to choose.
-
-Bench: N/A
-
 ## HTTP-147 - The clock and the stream are called with the WebSocket connection locked
 
 *From `ws`; paths relative to `crates/straumr-ws/`.*

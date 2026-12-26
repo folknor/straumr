@@ -33,7 +33,11 @@ fn requests() -> [(Vec<u8>, &'static [u8], RequestRefusal); 2] {
     foreign.resize(20 * 1024, 0);
     [
         (large, TOO_LARGE, RequestRefusal::HeadTooLarge),
-        (foreign, FORBIDDEN, RequestRefusal::OriginRefused),
+        (
+            foreign,
+            FORBIDDEN,
+            RequestRefusal::Policy(straumr_ws::PolicyRefusal::Origin),
+        ),
     ]
 }
 
@@ -261,7 +265,9 @@ mod polled {
         let result = ws::accept(Stuck(near)).await;
         assert!(matches!(
             result,
-            Err(Error::Request(RequestRefusal::OriginRefused))
+            Err(Error::Request(RequestRefusal::Policy(
+                straumr_ws::PolicyRefusal::Origin
+            )))
         ));
     }
 }

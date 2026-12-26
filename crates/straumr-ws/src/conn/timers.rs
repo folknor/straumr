@@ -356,7 +356,7 @@ impl Connection {
         }
         if self.write_overdue(begun) {
             self.output_moved();
-            crate::report_engine(straumr_diagnostics::Event::WsWriteTimeout);
+            crate::reports::Report::WriteTimeout.send();
             return true;
         }
         let begun = ClockMillis::new(ceil_millis(begun));
@@ -480,7 +480,6 @@ impl Connection {
         let is_due = |at, after| due(at, after).is_some_and(|d| d <= now);
         if is_due(clock.last_rx, clock.idle) {
             clock.start_ending(elapsed);
-            crate::report_engine(straumr_diagnostics::Event::WsIdleTimeout);
             return Err(writer.fail(WsError::IdleTimeout));
         }
         if progress_overdue(clock, reader, now) {

@@ -125,7 +125,7 @@ pub(crate) fn encode_base64<const N: usize>(input: &[u8]) -> [u8; N] {
 
 fn fill_entropy(source: &dyn EntropySource, dest: &mut [u8]) -> Result<(), RngError> {
     source.try_fill(dest).inspect_err(|_| {
-        crate::report_engine(straumr_diagnostics::Event::EntropyUnavailable);
+        crate::reports::Report::EntropyUnavailable.send();
     })
 }
 

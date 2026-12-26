@@ -444,7 +444,7 @@ impl ServerHandshake {
     /// let (h, _) = ServerHandshake::from_head(request)?.expect("complete");
     /// let mut out = Vec::new();
     /// let refused = h.accept(&AcceptPolicy::new(), &mut out).unwrap_err();
-    /// assert_eq!(refused, RequestRefusal::OriginRefused);
+    /// assert_eq!(refused, RequestRefusal::Policy(straumr_ws::PolicyRefusal::Origin));
     /// refused.write_response(&mut out);
     /// assert!(out.starts_with(b"HTTP/1.1 403 Forbidden\r\n"));
     /// # Ok::<(), Box<dyn std::error::Error>>(())

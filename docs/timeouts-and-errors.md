@@ -692,6 +692,19 @@ yours can have the same peer checked against several policies, each with its own
 `CertificatePolicy` directly, its details have a number of their own, and only the error
 says how it ended.
 
+A WebSocket server also reports a policy judgement. Each call to `AcceptPolicy::check` that
+refuses a valid request reports `WsRefused`, including checks made by `accept` and `upgrade`.
+Its `cause` is the same `PolicyRefusal` as in `RequestRefusal::Policy`. Checking the same request
+twice can give two events. Parsing a malformed request or writing a refusal gives none of these.
+The event says nothing about whether a reply reached the client.
+
+`WsFailed` reports once when the WebSocket engine fails a live connection, even if a driver
+returns an earlier write error. It gives the local `role` and the `cause`. A buffer allocation
+that ends the connection is a warning. A refused send that leaves the connection usable gives
+no such event. `WsCloseTimeout` and `WsWriteTimeout` report separate deadlines, so a connection
+can have both a failure and a timeout while draining. The Tokio driver counts engine and policy
+events during a poll and delivers them after the outermost poll unlocks, in no guaranteed order.
+
 Some events say what no error does:
 
 - `HttpConnectionRetired` has the `reason` that first kept a connection from taking more

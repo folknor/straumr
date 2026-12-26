@@ -39,7 +39,10 @@ fn request(extra: &str) -> Vec<u8> {
 fn test_attack_cswsh_foreign_origin_refused_403() {
     let wire = request("Origin: https://evil.example\r\n");
     let refused = accept(&wire).unwrap_err();
-    assert_eq!(refused, RequestRefusal::OriginRefused);
+    assert_eq!(
+        refused,
+        RequestRefusal::Policy(straumr_ws::PolicyRefusal::Origin)
+    );
     assert_eq!(refused.status(), 403);
     let mut out = Vec::new();
     refused.write_response(&mut out);
@@ -61,7 +64,7 @@ fn test_attack_cswsh_lookalike_origins_refused() {
         let wire = request(&format!("Origin: {origin}\r\n"));
         assert_eq!(
             accept(&wire).unwrap_err(),
-            RequestRefusal::OriginRefused,
+            RequestRefusal::Policy(straumr_ws::PolicyRefusal::Origin),
             "{origin}"
         );
     }
@@ -85,7 +88,9 @@ fn test_attack_cswsh_same_origin_forms_accepted() {
         Acceptor::with_policy(strict)
             .accept(&request(""))
             .unwrap_err(),
-        straumr_ws::HeadReadError::Rejected(RequestRefusal::OriginRefused)
+        straumr_ws::HeadReadError::Rejected(RequestRefusal::Policy(
+            straumr_ws::PolicyRefusal::Origin
+        ))
     );
 }
 
@@ -299,7 +304,7 @@ fn test_attack_dns_rebinding_foreign_host_refused_403() {
     assert_eq!(
         (e, e.status()),
         (
-            RequestRefusal::HostRefused,
+            RequestRefusal::Policy(straumr_ws::PolicyRefusal::Host),
             straumr_http_core::RefusalStatus::FORBIDDEN
         )
     );

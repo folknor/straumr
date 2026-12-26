@@ -81,7 +81,7 @@ impl core::fmt::Debug for Accepted {
 /// # Errors
 ///
 /// Every [`RequestRefusal`] of [`ServerHandshake::from_head`], plus
-/// [`RequestRefusal::OriginRefused`]. Answer with
+/// [`RequestRefusal::Policy`] for [`crate::PolicyRefusal::Origin`]. Answer with
 /// [`RequestRefusal::write_response`] and [end the connection](RequestRefusal#ending-the-connection).
 ///
 /// # Examples

@@ -11,8 +11,8 @@
 
 use crate::fields;
 use crate::{
-    AcceptKey, ConfigError, Connection, InvalidLimit, Keepalive, Limits, RequestRefusal,
-    ServerHandshake,
+    AcceptKey, ConfigError, Connection, InvalidLimit, Keepalive, Limits, PolicyRefusal,
+    RequestRefusal, ServerHandshake,
     conn::settings::ConnectionSettings,
     grammar::{Host, HostPort, Origin, Subprotocol, check_extra, trim_ows},
     limits::Budget,
@@ -568,7 +568,7 @@ impl AcceptPolicy {
 
     /// As [`with_protocols`](Self::with_protocols), but refuses a client that
     /// offers none of these subprotocols
-    /// ([`RequestRefusal::ProtocolRequired`]), instead of accepting it with
+    /// ([`crate::PolicyRefusal::ProtocolRequired`]), instead of accepting it with
     /// no subprotocol.
     ///
     /// # Examples
@@ -699,7 +699,7 @@ impl AcceptPolicy {
     /// ])?;
     /// assert!(AcceptPolicy::new().check(&h).is_ok()); // scheme not compared
     /// let wss = AcceptPolicy::new().with_endpoint(Endpoint::Known(Transport::Tls));
-    /// assert_eq!(wss.check(&h), Err(RequestRefusal::OriginRefused)); // an http page
+    /// assert_eq!(wss.check(&h), Err(RequestRefusal::Policy(straumr_ws::PolicyRefusal::Origin))); // an http page
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     #[must_use]
@@ -793,12 +793,13 @@ impl AcceptPolicy {
     }
 
     /// Decides on a validated request without writing anything: for an
-    /// HTTP layer that writes its own `101`.
+    /// HTTP layer that writes its own `101`. Each negative check reports
+    /// `WsRefused`, even when checking the same request again.
     ///
     /// # Errors
     ///
-    /// [`RequestRefusal::HostRefused`] or [`RequestRefusal::OriginRefused`] (answer 403),
-    /// [`RequestRefusal::ProtocolRequired`] (answer 400).
+    /// [`RequestRefusal::Policy`] with [`crate::PolicyRefusal::Host`] or [`crate::PolicyRefusal::Origin`] (answer 403),
+    /// [`crate::PolicyRefusal::ProtocolRequired`] (answer 400).
     ///
     /// # Examples
     ///
@@ -814,26 +815,33 @@ impl AcceptPolicy {
     /// assert_eq!(policy.check(&h)?.protocol(), Some("v2"));
     ///
     /// let strict = AcceptPolicy::new().with_required_protocols(&["v3"])?;
-    /// assert_eq!(strict.check(&h), Err(RequestRefusal::ProtocolRequired));
+    /// assert_eq!(strict.check(&h), Err(RequestRefusal::Policy(straumr_ws::PolicyRefusal::ProtocolRequired)));
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn check<'h>(
         &self,
         handshake: &'h ServerHandshake,
     ) -> Result<Decision<'h>, RequestRefusal> {
+        self.judge(handshake).map_err(|cause| {
+            crate::reports::Report::Refused(cause).send();
+            RequestRefusal::Policy(cause)
+        })
+    }
+
+    fn judge<'h>(&self, handshake: &'h ServerHandshake) -> Result<Decision<'h>, PolicyRefusal> {
         let authority = handshake.authority();
         if !self.host_allowed(authority) {
-            return Err(RequestRefusal::HostRefused);
+            return Err(PolicyRefusal::Host);
         }
         if !self
             .origins
             .permits_on_transport(handshake.origin(), Some(authority), self.endpoint)
         {
-            return Err(RequestRefusal::OriginRefused);
+            return Err(PolicyRefusal::Origin);
         }
         let protocol = handshake.select_protocol(self.protocols.iter().map(Subprotocol::as_str));
         if protocol.is_none() && self.require_protocol {
-            return Err(RequestRefusal::ProtocolRequired);
+            return Err(PolicyRefusal::ProtocolRequired);
         }
         Ok(Decision {
             accept: handshake.accept_key(),
@@ -955,11 +963,11 @@ mod tests {
         ] {
             assert_eq!(
                 p.check(&handshake(bad, None)),
-                Err(RequestRefusal::HostRefused),
+                Err(RequestRefusal::Policy(PolicyRefusal::Host)),
                 "{bad}"
             );
         }
-        assert_eq!(RequestRefusal::HostRefused.status(), 403);
+        assert_eq!(RequestRefusal::Policy(PolicyRefusal::Host).status(), 403);
         // With the endpoint's scheme known, a port-less entry means its default.
         let tls = p.clone().with_endpoint(Endpoint::Known(Transport::Tls));
         assert!(tls.check(&handshake("chat.example:443", None)).is_ok());
@@ -990,7 +998,7 @@ mod tests {
         );
         assert_eq!(
             wss.check(&handshake("a.example", Some("http://a.example"))),
-            Err(RequestRefusal::OriginRefused)
+            Err(RequestRefusal::Policy(PolicyRefusal::Origin))
         );
         let proxy = wss.clone().with_endpoint(Endpoint::BehindProxy);
         assert_eq!(proxy.endpoint(), Endpoint::BehindProxy);
@@ -1020,7 +1028,7 @@ mod tests {
         );
         assert_eq!(
             policy.check(&handshake("a.example", Some("https://a.example"))),
-            Err(RequestRefusal::OriginRefused)
+            Err(RequestRefusal::Policy(PolicyRefusal::Origin))
         );
     }
 
@@ -1042,7 +1050,7 @@ mod tests {
         assert!(out.starts_with(b"HTTP/1.1 499 \r\n"));
         for error in [
             RequestRefusal::MissingUpgrade,
-            RequestRefusal::OriginRefused,
+            RequestRefusal::Policy(PolicyRefusal::Origin),
             RequestRefusal::UnsupportedVersion,
             RequestRefusal::HeadTooLarge,
             RequestRefusal::InvalidKey,

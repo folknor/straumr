@@ -120,6 +120,7 @@ mod limits;
 mod message;
 mod opening;
 mod prepared;
+mod reports;
 mod server;
 #[cfg(feature = "tokio")]
 pub mod tokio;
@@ -132,20 +133,14 @@ mod url;
 #[doc = include_str!("../README.md")]
 struct Readme;
 
-fn report_engine(event: straumr_diagnostics::Event) {
-    #[cfg(feature = "tokio")]
-    if tokio::defer(event) {
-        return;
-    }
-    straumr_diagnostics::report!(event);
-}
+pub use straumr_diagnostics::{WsRefusal as PolicyRefusal, WsRole as Role};
 
 /// HTTP types used by the handshake adapters.
 pub use straumr_http_core::{Method, PeerError, RefusalStatus, Status};
 
 pub use client::{ClientHandshake, ClientOpening, Opened, OpeningResponse};
 pub use close::{CloseCode, CloseFrame, OwnedCloseFrame};
-pub use conn::{Connection, Event, Role, Sender, State};
+pub use conn::{Connection, Event, Sender, State};
 #[cfg(feature = "dial")]
 pub use dial::{DialError, Dialer, Stage};
 pub use error::{

@@ -827,7 +827,7 @@ fn http_upgrade_pairs_the_negotiated_fields_with_policy_limits() {
     let request = head.view();
     assert_eq!(
         AcceptPolicy::new().upgrade(&request).unwrap_err(),
-        RequestRefusal::OriginRefused
+        RequestRefusal::Policy(straumr_ws::PolicyRefusal::Origin)
     );
     let policy = AcceptPolicy::new()
         .with_origins(OriginPolicy::allow(&["http://example.com"]).unwrap())
