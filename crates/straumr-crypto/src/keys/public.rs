@@ -27,6 +27,8 @@ pub enum PublicKeyError {
     Rsa(crate::rsa::Error),
     /// The point of the elliptic curve key is malformed or not on the curve.
     Ec(crate::ec::Error),
+    /// The ML-DSA public key is invalid for the named parameter set.
+    MlDsa(crate::mldsa::Error),
     /// A key of a kind, on a curve or with PSS parameters that are not supported, or one
     /// that cannot be used for what was asked.
     UnsupportedAlgorithm,
@@ -52,6 +54,7 @@ impl core::fmt::Display for PublicKeyError {
             Self::Der(_) => "the encoding of the public key is invalid",
             Self::Rsa(_) => "the RSA public key cannot be used",
             Self::Ec(_) => "the elliptic curve public key cannot be used",
+            Self::MlDsa(_) => "the ML-DSA public key cannot be used",
             Self::UnsupportedAlgorithm => "public key algorithm or parameters not supported",
             Self::Malformed => "malformed public key",
         })
@@ -64,6 +67,7 @@ impl core::error::Error for PublicKeyError {
             Self::Der(cause) => Some(cause),
             Self::Rsa(cause) => Some(cause),
             Self::Ec(cause) => Some(cause),
+            Self::MlDsa(cause) => Some(cause),
             Self::UnsupportedAlgorithm | Self::Malformed => None,
         }
     }
@@ -198,7 +202,7 @@ impl AnyPublicKey {
                 Error::InvalidKey
                 | Error::UnexpectedAlgorithm
                 | Error::MalformedSignature
-                | Error::Verification => PublicKeyError::Malformed,
+                | Error::Verification => PublicKeyError::MlDsa(error),
             })?;
             Ok(Self::MlDsa(key))
         } else if alg == algorithm_oid::ID_X25519 {

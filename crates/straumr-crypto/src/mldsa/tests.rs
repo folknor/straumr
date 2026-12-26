@@ -152,6 +152,7 @@ fn a_public_key_says_what_is_wrong_with_it() {
         Error as DerError, algorithm_identifier, algorithm_identifier_with, encode_bit_string,
     };
     use crate::keys::{AnyPublicKey, PublicKeyError};
+    use core::error::Error as _;
     let key = PrivateKey::from_seed(SETS[0], &[42; 32]);
     let key = key.public_key().as_bytes();
     let oid = SETS[0].oid();
@@ -184,21 +185,38 @@ fn a_public_key_says_what_is_wrong_with_it() {
             algorithm_identifier(oid, false),
             &key[1..],
             Error::InvalidKey,
-            Some(PublicKeyError::Malformed),
+            Some(PublicKeyError::MlDsa(Error::InvalidKey)),
         ),
         (
             algorithm_identifier(SETS[1].oid(), false),
             key,
             Error::InvalidKey,
-            Some(PublicKeyError::Malformed),
+            Some(PublicKeyError::MlDsa(Error::InvalidKey)),
         ),
     ] {
         let spki = encode_sequence(&[algorithm, encode_bit_string(key)].concat());
         assert_eq!(PublicKey::from_spki_der(&spki).err(), Some(expected));
-        if any.is_some() {
-            assert_eq!(AnyPublicKey::from_spki_der(&spki).err(), any);
+        if let Some(any) = any {
+            let error = AnyPublicKey::from_spki_der(&spki).unwrap_err();
+            assert_eq!(error, any);
+            let cause = error.source().unwrap();
+            if let Error::Der(der) = expected {
+                assert_eq!(cause.downcast_ref::<DerError>(), Some(&der));
+            } else {
+                assert_eq!(cause.downcast_ref::<Error>(), Some(&expected));
+            }
         }
     }
+
+    let mut truncated =
+        encode_sequence(&[algorithm_identifier(oid, false), encode_bit_string(key)].concat());
+    truncated.pop();
+    let error = AnyPublicKey::from_spki_der(&truncated).unwrap_err();
+    assert_eq!(error, PublicKeyError::Der(DerError::Truncated));
+    assert_eq!(
+        error.source().unwrap().downcast_ref::<DerError>(),
+        Some(&DerError::Truncated)
+    );
 }
 
 #[test]

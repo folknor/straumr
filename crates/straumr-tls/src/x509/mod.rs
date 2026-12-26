@@ -48,11 +48,11 @@ mod signed;
 mod signer;
 mod time;
 
-pub use cert::{CaStatus, Certificate, PreparedCertificate, SanIp};
+pub use cert::{CaStatus, Certificate, PreparedCertificate};
 pub use crl::{
     CertificateRevocationList, CrlBuilder, CrlError, CrlReason, PreparedCrl, RevokedCertificate,
 };
-pub use csr::CertificationRequest;
+pub use csr::{CertificationRequest, VerifiedRequest};
 pub use extension::{
     ExtendedKeyUsage, Extension, GeneralName, KeyPurpose, KeyUsage, KeyUsageBit, KeyUsageBits,
     PolicyOid,
@@ -69,7 +69,7 @@ pub use ocsp::{
     OcspSingleResponse, PreparedOcsp, VerifiedStaple,
 };
 pub use sct::{CheckedScts, CtLog, CtLogError, ListedSct, MAX_SCTS, Sct, SctVerification};
-pub use serial::SerialNumber;
+pub use serial::{CrlNumber, SerialNumber};
 pub use sigalg::{SignatureAlgorithmIdentifier, SignatureParams};
 pub use signer::{CertSigner, SignatureAlgId};
 pub use time::{Time, Validity};
@@ -150,6 +150,7 @@ impl From<straumr_crypto::keys::PublicKeyError> for Error {
             PublicKeyError::Der(cause) => Error::Der(cause),
             PublicKeyError::Rsa(cause) => Error::Rsa(cause),
             PublicKeyError::Ec(cause) => Error::Ec(cause),
+            PublicKeyError::MlDsa(cause) => Error::MlDsa(cause),
             PublicKeyError::UnsupportedAlgorithm => Error::UnsupportedAlgorithm,
             PublicKeyError::Malformed => Error::Malformed,
         }
