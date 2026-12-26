@@ -1,8 +1,5 @@
 //! PKCS#1 and PKCS#8 for runtime-sized RSA keys.
-use super::key::{
-    validate_crt_consistency, validate_private_components, validate_private_exponent,
-    validate_public_params,
-};
+use super::key::validate_public_params;
 use super::{BoxedRsaPrivateKey, BoxedRsaPublicKey, RsaPolicy};
 use crate::bignum::BoxedUint;
 use alloc::vec::Vec;
@@ -162,21 +159,7 @@ impl BoxedRsaPrivateKey {
         seq.finish()?;
         reader.finish()?;
         validate_public_params(&n, &e, policy)?;
-        validate_private_exponent(&n, &d)?;
-        {
-            let mut all: Vec<&BoxedUint> = alloc::vec![&p, &q];
-            all.extend(other_primes.iter());
-            validate_private_components(&n, &all)?;
-            validate_crt_consistency(&e, &d, &all)?;
-        }
-        Ok(Self::from_components_with_other_primes(
-            n,
-            e,
-            d,
-            p,
-            q,
-            other_primes,
-        ))
+        Self::from_factors(n, e, d, p, q, other_primes)
     }
 
     /// Decodes a PKCS#1 PEM private key (`-----BEGIN RSA PRIVATE KEY-----`).
@@ -199,27 +182,9 @@ impl BoxedRsaPrivateKey {
     /// parameters `dP`, `dQ`, `qInv`: `version = 0` for a two-prime key,
     /// `version = 1` with `otherPrimeInfos` (`prime`, `exponent`,
     /// `coefficient` per extra prime) for a multi-prime one.
-    ///
-    /// All public constructors retain the factors required by PKCS#1.
     pub fn to_pkcs1_der(&self) -> Vec<u8> {
         use crate::der::{encode_integer, tag};
-        assert!(
-            !self.p.is_zero() && !self.q.is_zero(),
-            "to_pkcs1_der requires the prime factors"
-        );
-        let one = BoxedUint::from_u64(1);
-        let dp = self.d.reduce(&self.p.sub(&one));
-        let dq = self.d.reduce(&self.q.sub(&one));
-        // Reuse the CRT precomputation's `qInv` (and the multi-prime `tᵢ`),
-        // which are `q^(p−2) mod p` etc. through the constant-time
-        // Montgomery ladder. A key whose primes are degenerate enough that
-        // `derive_crt_boxed` refused them (even, tiny or equal) has no
-        // meaningful coefficients; emit zero rather than run a
-        // variable-time Euclid on the secret primes.
-        let qinv = match self.crt.as_deref() {
-            Some(crt) => crt.qinv.clone(),
-            None => BoxedUint::zero(1),
-        };
+        let crt = &self.crt;
         // Every intermediate holding secret bytes (the big-endian limbs, the
         // encoded INTEGERs, the concatenated body) is allocated at its final
         // size and wiped on drop; only the returned encoding outlives this
@@ -237,19 +202,14 @@ impl BoxedRsaPrivateKey {
             int(&self.d),
             int(&self.p),
             int(&self.q),
-            int(&dp),
-            int(&dq),
-            int(&qinv),
+            int(&crt.dp),
+            int(&crt.dq),
+            int(&crt.qinv),
         ];
         if multi {
             let mut infos: Vec<Zeroizing<Vec<u8>>> = Vec::with_capacity(self.other_primes.len());
-            for (i, r) in self.other_primes.iter().enumerate() {
-                let d_i = self.d.reduce(&r.sub(&one));
-                let t_i = match self.crt.as_deref() {
-                    Some(crt) => crt.others[i].t.clone(),
-                    None => BoxedUint::zero(1),
-                };
-                let fields = [int(r), int(&d_i), int(&t_i)];
+            for (r, other) in self.other_primes.iter().zip(&crt.others) {
+                let fields = [int(r), int(&other.d), int(&other.t)];
                 let body = Zeroizing::der_concat(&[&fields[0], &fields[1], &fields[2]]);
                 infos.push(Zeroizing::der_tlv(tag::SEQUENCE, &body));
             }

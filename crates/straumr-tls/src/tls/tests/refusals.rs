@@ -84,17 +84,20 @@ impl Ends {
 fn a_peer_without_the_key_of_its_certificate_is_no_bad_certificate() {
     let ends = Ends::new();
     let stolen = SigningKey::Ecdsa(ecdsa_key(b"refusal-other"));
+    let wrong = Error::PeerSignatureInvalid(crate::x509::Error::Ec(
+        straumr_crypto::ec::Error::Verification,
+    ));
     for v in VERSIONS {
         let client = verifying_client(v, v, ends.ca.roots());
         let server = impostor(v, vec![ends.server.0.clone()], stolen.clone());
-        let expected = (Err(Error::DecryptError), hears(51));
+        let expected = (Err(wrong.clone()), hears(51));
         assert_eq!(connect(client, server), expected, "{v:?}");
 
         let client = unverifying_client(v, v).identity(Identity::unchecked(
             vec![ends.client.0.clone()],
             stolen.clone(),
         ));
-        let expected = (hears(51), Err(Error::DecryptError));
+        let expected = (hears(51), Err(wrong.clone()));
         assert_eq!(connect(client, ends.asking(v)), expected, "{v:?}");
     }
 }

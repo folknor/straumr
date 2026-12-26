@@ -404,7 +404,7 @@ pub(crate) fn verify_finished(
     if expected.as_slice().ct_eq(presented).declassify() {
         Ok(())
     } else {
-        Err(Error::DecryptError)
+        Err(Error::FinishedInvalid)
     }
 }
 
@@ -431,13 +431,13 @@ mod tests {
                     transcript,
                     &expected[..expected.len() - 1]
                 ),
-                Err(Error::DecryptError)
+                Err(Error::FinishedInvalid)
             ));
             let mut altered = expected.to_vec();
             altered[0] ^= 1;
             assert!(matches!(
                 verify_finished(alg, &traffic_secret, transcript, &altered),
-                Err(Error::DecryptError)
+                Err(Error::FinishedInvalid)
             ));
         }
     }

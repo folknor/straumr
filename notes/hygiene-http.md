@@ -284,7 +284,7 @@ compaction and drop.
   from outside.
 - Two methods do it: `buffer::zero` fills and passes the slice to `black_box`;
   `HeaderList::wipe` passes each byte. `straumr-ws` has a third (`wipe_vec` in
-  `conn/memory.rs`), `straumr-tls` a fourth with volatile writes. The TLS
+  `conn/memory.rs`), `straumr-crypto` a fourth with volatile writes. The TLS
   crate calls `black_box` best effort (`ct/barrier.rs`).
 - `OwnedRequestHead::wipe` zeroes the bytes on request only, so a head dropped on an
   error path, or cloned, is not wiped. The docs say it. A type that wipes on drop

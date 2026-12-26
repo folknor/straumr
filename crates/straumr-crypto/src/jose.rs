@@ -29,9 +29,9 @@ pub struct Ps256Signer(BoxedRsaPrivateKey);
 impl Ps256Signer {
     /// Signs with `key`, however it was read or made.
     ///
-    /// Checks the size of the modulus and the public exponent, and not the private
-    /// parts, which the component constructors of [`BoxedRsaPrivateKey`] do not check
-    /// either. A signature that comes out wrong because of them is not returned:
+    /// Checks the size of the modulus and the public exponent. The private parts fit
+    /// together in any [`BoxedRsaPrivateKey`], but nobody tests its factors for being
+    /// prime. A signature that comes out wrong because of that is not returned:
     /// signing fails with [`Error::InvalidKey`].
     pub fn new(key: BoxedRsaPrivateKey) -> Result<Self, Error> {
         key.check_public_policy(&POLICY)?;
@@ -115,10 +115,11 @@ impl Ps256Verifier {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bignum::BoxedUint;
     use crate::hash::Sha384;
     use crate::keys::{PssParams, PssRestriction};
-    use crate::test_util::{p384_key, rsa_test_key_a, rsa_test_key_b};
+    use crate::test_util::{
+        p384_key, rsa_key_with_a_composite_factor, rsa_test_key_a, rsa_test_key_b,
+    };
 
     fn small() -> BoxedRsaPrivateKey {
         let pem = include_str!("../testdata/rsa512_selfsigned_key.pem");
@@ -134,18 +135,11 @@ mod tests {
         };
         assert_eq!(Ps256Signer::new(small()).err(), Some(expected));
         // Anybody can sign for e = 1.
-        let one = BoxedUint::from_u64(1);
-        let open =
-            BoxedRsaPrivateKey::from_components(good.modulus().clone(), one.clone(), one.clone());
+        let open = crate::rsa::fixtures::with_exponent_one(&good);
         assert_eq!(Ps256Signer::new(open).err(), Some(Error::Exponent));
-        // The private half of another key is found out by signing.
-        let mixed = BoxedRsaPrivateKey::from_components(
-            good.modulus().clone(),
-            good.exponent().clone(),
-            rsa_test_key_b().private_exponent().clone(),
-        );
-        let mixed = Ps256Signer::new(mixed).unwrap();
-        assert_eq!(mixed.sign(b"m"), Err(Error::InvalidKey));
+        // That a factor is not prime is found out by signing.
+        let composite = Ps256Signer::new(rsa_key_with_a_composite_factor()).unwrap();
+        assert_eq!(composite.sign(b"m"), Err(Error::InvalidKey));
         assert_eq!(
             Ps256Signer::new(good.clone())
                 .unwrap()

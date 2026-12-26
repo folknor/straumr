@@ -27,7 +27,7 @@ square brackets is a question of the hunt's brief.
 
 *From `tls-pubkey` and `tooling`; paths relative to the repository.*
 
-The timing tests inside `straumr-tls` are gone, since `brokkr bench` replaced them. Two of them measured what no bench
+The timing tests of the cryptography are gone, since `brokkr bench` replaced them. Two of them measured what no bench
 does: the field and the group operations of P-256. ECDSA, ECDH and RSA signing have benches of their own now,
 `signature` and `key-agreement`. If somebody works on that code, `devtools/bench/src/crypto.rs` is the place for one.
 

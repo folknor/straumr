@@ -39,12 +39,11 @@ impl core::fmt::Debug for CertFields<'_> {
 }
 
 /// What a certificate says whatever algorithms it uses. [`Frame::read`] is the one
-/// place for the rules about that, for [`Certificate::check_well_formed`] and for
-/// strict decoding.
+/// place for the rules about that, for [`Certificate::check_well_formed`], for
+/// strict decoding, and by its half [`Frame::read_tbs`] for what is to be signed.
 pub(super) struct Frame<'a> {
     tbs: &'a [u8],
     sig_algid: &'a [u8],
-    signature: &'a [u8],
     version: u8,
     serial: SerialNumber,
     issuer: &'a [u8],
@@ -57,20 +56,33 @@ pub(super) struct Frame<'a> {
 
 impl<'a> Frame<'a> {
     /// Reads the whole certificate and hands the identifier, critical flag and
-    /// value of each extension to `extension`.
+    /// value of each extension to `extension`. The signature comes beside it.
     pub(super) fn read(
         der: &'a [u8],
-        mut extension: impl FnMut(Oid<'a>, bool, &'a [u8]) -> Result<(), Error>,
-    ) -> Result<Self, Error> {
+        extension: impl FnMut(Oid<'a>, bool, &'a [u8]) -> Result<(), Error>,
+    ) -> Result<(Self, &'a [u8]), Error> {
         let Parts {
             tbs,
             sig_algid,
             signature,
         } = Certificate::read_parts(der)?;
+        if signature.is_empty() {
+            return Err(Error::Malformed);
+        }
+        Ok((Self::read_tbs(tbs, sig_algid, extension)?, signature))
+    }
+
+    /// Reads a `TBSCertificate` that is signed, or is to be, under the
+    /// `AlgorithmIdentifier` `sig_algid`.
+    fn read_tbs(
+        tbs: &'a [u8],
+        sig_algid: &'a [u8],
+        mut extension: impl FnMut(Oid<'a>, bool, &'a [u8]) -> Result<(), Error>,
+    ) -> Result<Self, Error> {
         let mut seq = Reader::only_sequence(tbs)?;
         let version = Certificate::read_version(&mut seq)?;
         let serial = Certificate::read_serial(&mut seq)?;
-        if seq.read_element()? != sig_algid || signature.is_empty() {
+        if seq.read_element()? != sig_algid {
             return Err(Error::Malformed);
         }
         let mut algorithm = Reader::new(sig_algid);
@@ -102,7 +114,6 @@ impl<'a> Frame<'a> {
         Ok(Self {
             tbs,
             sig_algid,
-            signature,
             version,
             serial,
             issuer,
@@ -113,6 +124,52 @@ impl<'a> Frame<'a> {
             spki,
         })
     }
+}
+
+/// Refuses, for whoever signs, a `TBSCertificate` that [`Certificate::parse_der`] would
+/// refuse in a certificate. What an extension holds is left out, except that beside an
+/// empty subject `basicConstraints` and `keyUsage` say whether it can be empty.
+pub(in crate::x509::cert) fn check_tbs_for_signing(
+    tbs: &[u8],
+    sig_algid: &[u8],
+) -> Result<(), Error> {
+    let (mut constraints, mut usage) = (None, None);
+    let frame = Frame::read_tbs(tbs, sig_algid, |id, _, value| {
+        match id {
+            oid::BASIC_CONSTRAINTS => constraints = Some(value),
+            oid::KEY_USAGE => usage = Some(value),
+            _ => {}
+        }
+        Ok(())
+    })?;
+    SignatureAlgorithmIdentifier::from_der(sig_algid)?;
+    read_subject_key(frame.spki)?;
+    if frame.subject == EMPTY_NAME {
+        let status = constraints
+            .map(parse_ca_status)
+            .transpose()?
+            .unwrap_or(CaStatus::EndEntity);
+        let usage = usage.map(parse_key_usage).transpose()?.unwrap_or_default();
+        check_empty_subject(status, usage)?;
+    }
+    Ok(())
+}
+
+/// Whoever signs certificates or CRLs is found by its subject, whatever stands in for
+/// it. Not a rule of [`Frame::read_tbs`], since it goes by what extensions say.
+fn check_empty_subject(status: CaStatus, usage: KeyUsage) -> Result<(), Error> {
+    if status.needs_subject(usage) {
+        return Err(Error::Malformed);
+    }
+    Ok(())
+}
+
+/// The caller applies its active key policy after structural decoding.
+fn read_subject_key(spki: &[u8]) -> Result<AnyPublicKey, Error> {
+    Ok(AnyPublicKey::from_spki_der_with_rsa_policy(
+        spki,
+        &straumr_crypto::rsa::RsaPolicy::LEGACY,
+    )?)
 }
 
 /// Reads past an `AlgorithmIdentifier`, whatever it names. Its parameters are
@@ -226,10 +283,7 @@ impl<'a> SubjectAltNames<'a> {
 impl<'a> CertFields<'a> {
     /// The caller applies its active key policy after structural decoding.
     pub(crate) fn subject_key(&self) -> Result<AnyPublicKey, Error> {
-        Ok(AnyPublicKey::from_spki_der_with_rsa_policy(
-            self.spki,
-            &straumr_crypto::rsa::RsaPolicy::LEGACY,
-        )?)
+        read_subject_key(self.spki)
     }
 
     pub(crate) fn into_certificate(self) -> Certificate {
@@ -291,25 +345,24 @@ impl Certificate {
     /// Everything but the subject's key, which can fail for other reasons.
     pub(crate) fn decode_fields(der: &[u8]) -> Result<CertFields<'_>, Error> {
         let mut contents = Contents::default();
-        let frame = Frame::read(der, |id, critical, value| {
+        let (frame, signature) = Frame::read(der, |id, critical, value| {
             contents.extension(id, critical, value)
         })?;
-        // Not a rule of `Frame::read`, since it goes by what extensions say.
         let unstated = if frame.version < 3 {
             CaStatus::LegacyUnstated
         } else {
             CaStatus::EndEntity
         };
         let status = contents.status.unwrap_or(unstated);
-        if frame.subject == EMPTY_NAME && status.needs_subject(contents.usage) {
-            return Err(Error::Malformed);
+        if frame.subject == EMPTY_NAME {
+            check_empty_subject(status, contents.usage)?;
         }
         let algorithm = SignatureAlgorithmIdentifier::from_der(frame.sig_algid)?;
         Ok(CertFields {
             der,
             tbs: frame.tbs,
             algorithm,
-            signature: frame.signature,
+            signature,
             serial: frame.serial,
             self_issued: frame.subject == frame.issuer,
             issuer: frame.issuer,

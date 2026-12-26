@@ -3,16 +3,14 @@
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
-use super::parse::{parse_ca_status, parse_key_usage};
-use super::{CaStatus, Certificate, SubjectAltNames};
+use super::parse::check_tbs_for_signing;
+use super::{Certificate, SubjectAltNames};
 use crate::x509::{
-    CertSigner, CertificationRequest, Error, Extension, GeneralName, KeyUsage, Name,
-    SignatureAlgId, ToName, Validity,
+    CertSigner, CertificationRequest, Error, Extension, GeneralName, Name, SignatureAlgId, ToName,
+    Validity,
 };
 use crate::x509::{extension, oid};
-use straumr_crypto::der::{
-    Oid, encode_bit_string, encode_context, encode_integer, encode_sequence,
-};
+use straumr_crypto::der::{encode_bit_string, encode_context, encode_integer, encode_sequence};
 use straumr_crypto::keys::{AnyPrivateKey, AnyPublicKey};
 use straumr_crypto::rsa::{BoxedRsaPrivateKey, BoxedRsaPublicKey};
 
@@ -117,61 +115,16 @@ pub(crate) fn build_tbs_raw(
 
 /// Refuses to sign, in a certificate or a request, an extension that comes twice
 /// (RFC 5280 §4.2) and a `subjectAltName` with an entry that is malformed or
-/// names nobody (§4.2.1.6). It gives the `subjectAltName` if there is one.
-pub(in crate::x509) fn check_extensions(
-    extensions: &[Extension],
-) -> Result<Option<&Extension>, Error> {
+/// names nobody (§4.2.1.6).
+pub(in crate::x509) fn check_extensions(extensions: &[Extension]) -> Result<(), Error> {
     let mut seen = BTreeSet::new();
     if !extensions.iter().all(|e| seen.insert(e.oid.as_oid())) {
         return Err(Error::Malformed);
     }
-    let names = extensions.iter().find(|e| e.oid == oid::SUBJECT_ALT_NAME);
-    if let Some(names) = names {
-        SubjectAltNames::check_for_signing(&names.value)?;
+    match extensions.iter().find(|e| e.oid == oid::SUBJECT_ALT_NAME) {
+        Some(names) => SubjectAltNames::check_for_signing(&names.value),
+        None => Ok(()),
     }
-    Ok(names)
-}
-
-/// What this crate and other strict readers refuse a certificate for is not
-/// signed: no issuer, no positive serial number (RFC 5280 §4.1.2.2 and
-/// §4.1.2.4), what [`check_extensions`] refuses, and an empty subject
-/// unless a critical `subjectAltName` is in its place and it is of nobody who
-/// signs certificates or CRLs (§4.1.2.6). Neither is a name that is blank,
-/// although it can be read.
-///
-/// Extensions are read no further than that. Beside an empty subject those that
-/// say what the key may sign have to be readable, since the answer hangs on them.
-fn check_identity(
-    issuer: &Name,
-    subject: &Name,
-    serial: u64,
-    extensions: &[Extension],
-) -> Result<(), Error> {
-    if serial == 0 || issuer.is_empty() {
-        return Err(Error::Malformed);
-    }
-    issuer.check_for_signing()?;
-    subject.check_for_signing()?;
-    let names = check_extensions(extensions)?;
-    if !subject.is_empty() {
-        return Ok(());
-    }
-    let find = |oid: Oid<'_>| extensions.iter().find(|e| e.oid == oid);
-    if !names.is_some_and(|names| names.critical) {
-        return Err(Error::Malformed);
-    }
-    let status = match find(oid::BASIC_CONSTRAINTS) {
-        Some(extension) => parse_ca_status(&extension.value)?,
-        None => CaStatus::EndEntity,
-    };
-    let usage = match find(oid::KEY_USAGE) {
-        Some(extension) => parse_key_usage(&extension.value)?,
-        None => KeyUsage::Absent,
-    };
-    if status.needs_subject(usage) {
-        return Err(Error::Malformed);
-    }
-    Ok(())
 }
 
 /// [`basic_extensions`] for this subject: `subjectAltName` is critical if
@@ -197,6 +150,40 @@ pub struct PreparedCertificate {
 }
 
 impl PreparedCertificate {
+    /// Every certificate that is issued is made here. Nobody gets to sign what this
+    /// crate and other strict readers refuse: the assembled `TBSCertificate` goes
+    /// through the rules of the reader ([`check_tbs_for_signing`]). A reader lets
+    /// some things pass that are not signed all the same: the serial number zero
+    /// (RFC 5280 §4.1.2.2), a name that is blank or has a character that it cannot
+    /// hold, and what [`check_extensions`] finds in a `subjectAltName`.
+    fn new(
+        algid: Vec<u8>,
+        issuer: &Name,
+        subject: &Name,
+        subject_key: &AnyPublicKey,
+        validity: &Validity,
+        serial: u64,
+        extensions: &[Extension],
+    ) -> Result<Self, Error> {
+        if serial == 0 {
+            return Err(Error::Malformed);
+        }
+        issuer.check_for_signing()?;
+        subject.check_for_signing()?;
+        check_extensions(extensions)?;
+        let tbs = build_tbs_raw(
+            serial,
+            issuer.to_der(),
+            subject.to_der(),
+            validity,
+            &subject_key.to_spki_der(),
+            &algid,
+            extensions,
+        )?;
+        check_tbs_for_signing(&tbs, &algid)?;
+        Ok(Self { tbs, algid })
+    }
+
     /// The DER `TBSCertificate` bytes the external signer must sign. The signer
     /// applies the hash/padding of the algorithm passed to
     /// [`Certificate::prepare`]; these bytes are unhashed.
@@ -207,9 +194,12 @@ impl PreparedCertificate {
     /// Assembles the final `Certificate` from the externally produced
     /// `signature` (the raw `signatureValue` bytes, encoded as documented on
     /// the [`SignatureAlgId`] variant).
-    pub fn finish(self, signature: &[u8]) -> Certificate {
+    ///
+    /// An empty one is [`Error::Malformed`]. Whether it is a signature by the CA's
+    /// key is not checked: [`Certificate::verify_signature_with`] does.
+    pub fn finish(self, signature: &[u8]) -> Result<Certificate, Error> {
         let der = encode_sequence(&[self.tbs, self.algid, encode_bit_string(signature)].concat());
-        Certificate { der }
+        Certificate::assembled(der)
     }
 }
 
@@ -339,15 +329,23 @@ impl Certificate {
     /// the same with default extensions ([`issue_general`](Self::issue_general)
     /// makes them from `is_ca` and `dns_names`) or a thin RSA-only convenience.
     ///
-    /// Issuing is [`Error::Malformed`] or a DER error, here as in the others
-    /// and in [`prepare`](Self::prepare), if the certificate does not say who it
-    /// is about as it has to. Verifiers would refuse nearly all of these:
+    /// Nothing is signed, here as in the others and in [`prepare`](Self::prepare),
+    /// that [`parse_der`](Self::parse_der) refuses for anything but what an
+    /// extension holds. That is the error of the reader: [`Error::Malformed`] in most
+    /// cases, [`Error::LimitExceeded`] for too many extensions, or one of DER or of the
+    /// subject's key. Nor is a certificate that does not say who it is about as it
+    /// has to. Verifiers would refuse nearly all of these:
     ///
+    /// - The validity ends before it begins.
+    /// - There are more than 64 extensions.
+    /// - The subject's key is an RSA key of a size, or with a public exponent, that
+    ///   [`RsaPolicy::LEGACY`](straumr_crypto::rsa::RsaPolicy::LEGACY) does not allow.
     /// - The serial number is zero, the issuer is empty, or a name has a
     ///   character that it cannot hold.
     /// - The issuer, the subject or a `directoryName` has attributes and nothing
     ///   but white space in them, or a
-    ///   [`DistinguishedName`](crate::x509::DistinguishedName) has one such part. Verifiers may let that pass.
+    ///   [`DistinguishedName`](crate::x509::DistinguishedName) has one such part.
+    ///   Verifiers may let that pass.
     /// - The subject is empty and no critical `subjectAltName` takes its place.
     ///   For a CA, or whoever may sign certificates or CRLs by the `keyUsage`,
     ///   nothing takes its place.
@@ -391,19 +389,18 @@ impl Certificate {
         serial: u64,
         extensions: &[Extension],
     ) -> Result<Certificate, Error> {
-        check_identity(issuer, subject, serial, extensions)?;
         let algid = signer.algorithm_identifier();
-        let tbs = build_tbs_raw(
-            serial,
-            issuer.to_der(),
-            subject.to_der(),
+        let prepared = PreparedCertificate::new(
+            algid,
+            issuer,
+            subject,
+            subject_key,
             validity,
-            &subject_key.to_spki_der(),
-            &algid,
+            serial,
             extensions,
         )?;
-        let sig = signer.sign(&tbs)?;
-        Ok(PreparedCertificate { tbs, algid }.finish(&sig))
+        let signature = signer.sign(prepared.tbs())?;
+        prepared.finish(&signature)
     }
 
     /// Begins two-phase issuance for a CA key held outside the process
@@ -427,19 +424,15 @@ impl Certificate {
         serial: u64,
         extensions: &[Extension],
     ) -> Result<PreparedCertificate, Error> {
-        let (issuer, subject) = (issuer.to_name()?, subject.to_name()?);
-        check_identity(&issuer, &subject, serial, extensions)?;
-        let algid = sig_alg.algorithm_identifier();
-        let tbs = build_tbs_raw(
-            serial,
-            issuer.to_der(),
-            subject.to_der(),
+        PreparedCertificate::new(
+            sig_alg.algorithm_identifier(),
+            &issuer.to_name()?,
+            &subject.to_name()?,
+            subject_key,
             validity,
-            &subject_key.to_spki_der(),
-            &algid,
+            serial,
             extensions,
-        )?;
-        Ok(PreparedCertificate { tbs, algid })
+        )
     }
 
     /// Issues a self-signed certificate (issuer == subject, signed by `signer`)
@@ -513,6 +506,7 @@ impl Certificate {
 mod tests {
     use super::*;
     use crate::x509::{DistinguishedName, Time};
+    use straumr_crypto::der::Oid;
 
     /// Whoever signs certificates or CRLs is found by its subject, so a
     /// `subjectAltName` does not stand in for it.
@@ -900,6 +894,185 @@ mod tests {
         assert_eq!(read.subject().unwrap(), blank);
     }
 
+    /// What an extension holds is the caller's affair, and nothing else becomes it over an
+    /// extension that this crate cannot read: whoever signs elsewhere is not handed a
+    /// certificate that no reader takes either.
+    #[test]
+    fn an_unreadable_extension_hides_nothing() {
+        use crate::x509::ParseLimit;
+        use straumr_crypto::der::encode_null;
+        use straumr_crypto::rsa::{BoxedRsaPublicKey, Error as RsaError, RsaPolicy};
+
+        #[derive(Clone)]
+        struct Order {
+            issuer: DistinguishedName,
+            validity: Validity,
+            public: AnyPublicKey,
+            serial: u64,
+            extensions: Vec<Extension>,
+        }
+        let key = crate::test_util::p384_key(b"hiding");
+        let signer = CertSigner::Ecdsa(&key);
+        let subject = DistinguishedName::common_name("leaf");
+        let issue = |order: &Order| {
+            let prepared = Certificate::prepare(
+                SignatureAlgId::EcdsaSha384,
+                &order.issuer,
+                &subject,
+                &order.public,
+                &order.validity,
+                order.serial,
+                &order.extensions,
+            );
+            let issued = Certificate::issue_with_extensions(
+                &signer,
+                &order.issuer,
+                &subject,
+                &order.public,
+                &order.validity,
+                order.serial,
+                &order.extensions,
+            );
+            assert_eq!(prepared.err(), issued.as_ref().err().copied());
+            issued
+        };
+        let rsa = |bits: usize| {
+            let mut modulus = alloc::vec![0xff; bits.div_ceil(8)];
+            modulus[0] >>= modulus.len() * 8 - bits;
+            let der = encode_sequence(&[encode_integer(&modulus), encode_integer(&[3])].concat());
+            let any = RsaPolicy {
+                min_bits: 1,
+                ..RsaPolicy::LEGACY
+            };
+            AnyPublicKey::Rsa(BoxedRsaPublicKey::from_pkcs1_der_with_policy(&der, &any).unwrap())
+        };
+        let at = |year| Time::utc(year, 1, 1, 0, 0, 0);
+        // There are enough of them that nobody knows.
+        let filled = |mut extensions: Vec<Extension>, count: usize| {
+            for last in 0..100 {
+                if extensions.len() < count {
+                    extensions.push(Extension {
+                        oid: Oid::from_body(&[0x2a, 3, last]).unwrap().into(),
+                        critical: false,
+                        value: encode_null(),
+                    });
+                }
+            }
+            extensions
+        };
+
+        let san = |critical, entry: &[u8]| Extension {
+            oid: oid::SUBJECT_ALT_NAME.into(),
+            critical,
+            value: encode_sequence(entry),
+        };
+        let unreadable = Extension {
+            oid: oid::BASIC_CONSTRAINTS.into(),
+            critical: true,
+            value: encode_null(),
+        };
+        let host = GeneralName::Dns("host.example".into()).to_der();
+        for (extension, readable) in [
+            (san(false, &host), true),
+            // A `registeredID` that would have to be acted on.
+            (san(true, &[0x88, 3, 0x2b, 6, 1]), false),
+            (unreadable, false),
+        ] {
+            let sound = Order {
+                issuer: DistinguishedName::common_name("ca"),
+                validity: Validity::new(at(2024), at(2034)),
+                public: signer.public_key(),
+                serial: 1,
+                extensions: alloc::vec![extension],
+            };
+            let instant = Validity::new(at(2024), at(2024));
+            let most = filled(sound.extensions.clone(), 64);
+            for order in [
+                sound.clone(),
+                Order {
+                    validity: instant,
+                    ..sound.clone()
+                },
+                Order {
+                    extensions: most,
+                    ..sound.clone()
+                },
+                Order {
+                    public: rsa(256),
+                    ..sound.clone()
+                },
+            ] {
+                let issued = issue(&order).unwrap();
+                assert_eq!(issued.check_well_formed(), Ok(()));
+                assert_eq!(Certificate::parse_der(issued.to_der()).is_ok(), readable);
+            }
+
+            let twice = [&sound.extensions[..], &sound.extensions].concat();
+            let too_many = filled(sound.extensions.clone(), 65);
+            for (order, expected) in [
+                (
+                    Order {
+                        validity: Validity::new(at(2034), at(2024)),
+                        ..sound.clone()
+                    },
+                    Error::Malformed,
+                ),
+                (
+                    Order {
+                        extensions: too_many,
+                        ..sound.clone()
+                    },
+                    Error::LimitExceeded(ParseLimit::Extensions),
+                ),
+                (
+                    Order {
+                        extensions: twice,
+                        ..sound.clone()
+                    },
+                    Error::Malformed,
+                ),
+                (
+                    Order {
+                        public: rsa(255),
+                        ..sound.clone()
+                    },
+                    Error::Rsa(RsaError::ModulusBits {
+                        bits: 255,
+                        policy: RsaPolicy::LEGACY,
+                    }),
+                ),
+                (
+                    Order {
+                        issuer: DistinguishedName::new(),
+                        ..sound.clone()
+                    },
+                    Error::Malformed,
+                ),
+                (
+                    Order {
+                        serial: 0,
+                        ..sound.clone()
+                    },
+                    Error::Malformed,
+                ),
+            ] {
+                assert_eq!(issue(&order).err(), Some(expected));
+            }
+
+            // One that never got a signature is none.
+            let prepared = Certificate::prepare(
+                SignatureAlgId::EcdsaSha384,
+                &sound.issuer,
+                &subject,
+                &sound.public,
+                &sound.validity,
+                sound.serial,
+                &sound.extensions,
+            );
+            assert_eq!(prepared.unwrap().finish(&[]).err(), Some(Error::Malformed));
+        }
+    }
+
     /// A CA whose name this crate would not write itself keeps it in all that is
     /// issued under what its certificate says, and verifiers find the CA and its
     /// CRL by it.
@@ -969,7 +1142,7 @@ mod tests {
             Certificate::issue_general(&ca, &name, &host, &public, &validity, 2, false, &sans)
                 .unwrap(),
             Certificate::issue_from_csr(&ca, &name, &request, &validity, 3, false).unwrap(),
-            prepared.finish(&signature),
+            prepared.finish(&signature).unwrap(),
         ];
         let mut roots = RootCertStore::new();
         roots.add_der(root.to_der().to_vec()).unwrap();

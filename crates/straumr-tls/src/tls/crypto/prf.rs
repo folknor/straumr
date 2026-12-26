@@ -255,7 +255,7 @@ pub(crate) fn verify_finished(
         Ok(())
     } else {
         // RFC 5246 §7.2.2.
-        Err(Error::DecryptError)
+        Err(Error::FinishedInvalid)
     }
 }
 
@@ -340,7 +340,7 @@ mod tests {
             ] {
                 assert_eq!(
                     verify_finished(hash, &master, label, transcript, &body),
-                    Err(Error::DecryptError)
+                    Err(Error::FinishedInvalid)
                 );
             }
         }

@@ -262,17 +262,6 @@ fn a_client_whose_own_key_fails_shows_no_certificate() {
     )));
 }
 
-/// Without primes the private operation takes another way, with a check of its
-/// own at the end.
-#[cfg(straumr_probe)]
-#[test]
-fn a_client_with_a_wrong_key_without_primes_sends_the_alert_alone() {
-    let good = rsa_key(include_str!(
-        "../../straumr-crypto/testdata/rsa2048_test_b.pem"
-    ));
-    no_certificate_is_shown(&probe::rsa_key_without_primes(good.public_key()));
-}
-
 /// The suites a client offers if nobody chose any, best first.
 fn suites_offered() -> Vec<Suite> {
     let config = client(ClientPolicy::public(), &Party::p256("order-ca").roots())

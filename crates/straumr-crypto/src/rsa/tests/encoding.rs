@@ -279,7 +279,7 @@ fn from_pkcs1_der_rejects_unit_exponent() {
 #[test]
 fn from_pkcs1_der_rejects_mismatched_modulus() {
     let key_a = rsa_test_key_a();
-    let (p, q) = key_a.primes().unwrap();
+    let (p, q) = key_a.primes();
     // Modulus from key A's public key, then perturb the low byte to
     // ensure `p · q != n` while keeping the length identical.
     let mut n_bytes = boxed_be(key_a.modulus());
@@ -313,7 +313,7 @@ fn from_pkcs1_der_rejects_mismatched_modulus() {
 #[test]
 fn from_pkcs1_der_rejects_equal_primes() {
     let key = rsa_test_key_a();
-    let (p, _q) = key.primes().unwrap();
+    let (p, _q) = key.primes();
     let n_sq_lo = p.mul(p);
     let der = encode_sequence(
         &[
@@ -340,7 +340,7 @@ fn from_pkcs1_der_rejects_equal_primes() {
 #[test]
 fn from_pkcs1_der_rejects_unit_prime() {
     let key = rsa_test_key_a();
-    let (_p, q) = key.primes().unwrap();
+    let (_p, q) = key.primes();
     let der = encode_sequence(
         &[
             encode_integer(&[0]),
@@ -505,7 +505,7 @@ fn private_parser_enforces_min_bits() {
 #[test]
 fn from_pkcs1_der_rejects_private_exponent_out_of_range() {
     let key = rsa_test_key_a();
-    let (p, q) = key.primes().unwrap();
+    let (p, q) = key.primes();
     let blob = |d: &[u8]| {
         encode_sequence(
             &[
@@ -562,7 +562,7 @@ fn from_pkcs1_der_rejects_oversized_exponent() {
 #[test]
 fn from_pkcs8_der_rejects_mismatched_modulus() {
     let key_a = rsa_test_key_a();
-    let (p, q) = key_a.primes().unwrap();
+    let (p, q) = key_a.primes();
     let mut n_bytes = boxed_be(key_a.modulus());
     let last = n_bytes.len() - 1;
     n_bytes[last] ^= 2;

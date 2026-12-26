@@ -210,7 +210,8 @@ impl CrlBuilder {
     /// Starts a new CRL of `issuer`: the subject of the CA's certificate, as
     /// [`Certificate::subject`](super::Certificate::subject) gives it. It is
     /// [`Error::Malformed`] if that is empty (RFC 5280 §5.1.2.3) or has nothing
-    /// but white space in its attributes.
+    /// but white space in its attributes, or if `next_update` is before
+    /// `this_update`.
     ///
     /// RFC 5280 §5.2.3 requires conforming CRL issuers to include a
     /// `cRLNumber` extension, and the chain validator refuses a CRL without
@@ -218,13 +219,14 @@ impl CrlBuilder {
     /// persisted counter to [`crl_number`](Self::crl_number) instead.
     ///
     /// §5.1.2.5 requires a `nextUpdate` as well: by then there is a newer
-    /// list, and this one counts for nothing any more.
+    /// list, and after it this one counts for nothing any more.
     pub fn new(issuer: &dyn ToName, this_update: Time, next_update: Time) -> Result<Self, Error> {
         let issuer = issuer.to_name()?;
         if issuer.is_empty() {
             return Err(Error::Malformed);
         }
         issuer.check_for_signing()?;
+        check_window(&this_update, Some(&next_update))?;
         Ok(CrlBuilder {
             issuer,
             this_update,
@@ -336,6 +338,16 @@ impl PreparedCrl {
     }
 }
 
+/// A list that ends before it begins is never current, so it could neither revoke
+/// anything nor say that something is not revoked.
+fn check_window(this_update: &Time, next_update: Option<&Time>) -> Result<(), Error> {
+    if this_update.current_through(next_update, this_update) {
+        Ok(())
+    } else {
+        Err(Error::Malformed)
+    }
+}
+
 /// Encodes a `cRLReason` per-entry extension carrying an ENUMERATED.
 fn crl_reason_extension(reason: CrlReason) -> super::Extension {
     // ENUMERATED ::= a single-byte body for the reason code.
@@ -433,7 +445,8 @@ impl CertificateRevocationList {
     /// **unrecognized critical** top-level extension causes rejection
     /// (RFC 5280 §5.2), and a delta CRL (which we do not implement) is
     /// refused. Every `revokedCertificates` entry is parsed with the checks
-    /// of [`entries`](Self::entries), and a serial listed twice is refused.
+    /// of [`entries`](Self::entries), and a serial listed twice is refused. So are
+    /// an empty signature and a `nextUpdate` before `thisUpdate`.
     /// This fails closed, mirroring the certificate parser.
     pub fn from_der(der: Vec<u8>) -> Result<Self, CrlError> {
         let parts = Self::parts_of(&der)?;
@@ -442,6 +455,7 @@ impl CertificateRevocationList {
             .map(|algorithm| algorithm.params());
         let seq = Self::tbs_after_algid(parts.tbs)?;
         let (seq, this_update, next_update) = Self::tbs_at_crl_extensions(seq)?;
+        check_window(&this_update, next_update.as_ref())?;
         let number = Self::validate_extensions(seq)?;
         let mut serials = Vec::new();
         Self::each_entry(&der, |magnitude, _, _| serials.push(magnitude))?;
@@ -495,6 +509,9 @@ impl CertificateRevocationList {
         // Strict DER (X.690 §11): no trailing bytes inside the outer
         // SEQUENCE.
         crl.finish()?;
+        if signature.is_empty() {
+            return Err(Error::Malformed);
+        }
         Ok(CrlParts {
             tbs,
             sig_algid,
@@ -1815,6 +1832,39 @@ mod tests {
             assert!(!crl.contains_serial(&SerialNumber::from_magnitude(&[0x42])));
             assert_eq!(crl.next_update(), next);
         }
+    }
+
+    /// A list that ends before it begins is never current, so it says nothing. One that
+    /// ends as it begins is, once.
+    #[test]
+    fn a_crl_does_not_end_before_it_begins() {
+        let begins = Time::utc(2026, 1, 1, 0, 0, 0);
+        for (ends, expected) in [
+            (Time::utc(2025, 12, 31, 23, 59, 59), Err(Error::Malformed)),
+            (begins.clone(), Ok(())),
+        ] {
+            let built = CrlBuilder::new(&issuer_dn(), begins.clone(), ends.clone());
+            assert_eq!(built.map(drop), expected);
+            let next = ends.to_der_choice().unwrap();
+            let read = CertificateRevocationList::from_der(crl_der_with_splices(&next, &[], &[]));
+            assert_eq!(read.map(drop), expected.map_err(CrlError::Invalid));
+        }
+    }
+
+    #[test]
+    fn a_crl_is_signed() {
+        let from = Time::utc(2026, 1, 1, 0, 0, 0);
+        let prepared = CrlBuilder::new(&issuer_dn(), from.clone(), from)
+            .unwrap()
+            .prepare(SignatureAlgId::RsaPkcs1Sha256)
+            .unwrap();
+        let (tbs, algorithm) = (prepared.tbs.clone(), prepared.algid.clone());
+        assert!(prepared.finish(&[]).is_err());
+        let unsigned = encode_sequence(&[tbs, algorithm, encode_bit_string(&[])].concat());
+        assert_eq!(
+            CertificateRevocationList::from_der(unsigned),
+            Err(CrlError::Invalid(Error::Malformed))
+        );
     }
 
     /// A list that nobody could read, or that is nobody's, is not begun.

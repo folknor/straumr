@@ -282,9 +282,13 @@ pub enum Error {
     /// mandatory for it (RFC 8446 §9.2 - e.g. a `CertificateRequest`
     /// without `signature_algorithms`, §4.3.2). Maps to `missing_extension`.
     MissingExtension,
-    /// A `Finished` or the peer's handshake signature failed to
-    /// verify. Maps to `decrypt_error` (RFC 8446 §6).
-    DecryptError,
+    /// The peer's `Finished` is not the one of this handshake. Maps to
+    /// `decrypt_error` (RFC 8446 §4.4.4).
+    FinishedInvalid,
+    /// What the peer signed the handshake with is no signature by the key of its
+    /// certificate. The cause says whether it is malformed or another one, which is the
+    /// same to the protocol: either maps to `decrypt_error` (RFC 8446 §4.4.3).
+    PeerSignatureInvalid(crate::x509::Error),
     /// Server required a client certificate but the client did not present
     /// one. Maps to `certificate_required`, which TLS 1.2 does not have:
     /// there it is `handshake_failure` (RFC 5246 §7.4.6).
@@ -372,7 +376,10 @@ impl core::fmt::Display for Error {
             Error::NoApplicationProtocol => f.write_str("no ALPN overlap with peer"),
             Error::UnsupportedExtension => f.write_str("peer sent an extension we did not offer"),
             Error::MissingExtension => f.write_str("peer omitted a mandatory extension"),
-            Error::DecryptError => f.write_str("TLS handshake signature or MAC is wrong"),
+            Error::FinishedInvalid => f.write_str("the peer's Finished is wrong"),
+            Error::PeerSignatureInvalid(_) => {
+                f.write_str("the peer's handshake signature is not by the key of its certificate")
+            }
             Error::InappropriateFallback => {
                 f.write_str("TLS_FALLBACK_SCSV offered below our maximum version")
             }
@@ -414,6 +421,7 @@ impl core::error::Error for Error {
             Self::VerifierUnavailable(cause) => cause.source(),
             Self::SignerFailed(failure) => failure.source(),
             Self::Entropy(cause) => Some(cause),
+            Self::PeerSignatureInvalid(cause) => Some(cause),
             // For those who do not know this type, such as straumr-ws.
             _ if self.peer_alert().is_some() => Some(straumr_diagnostics::SaidByPeer::by::<Self>()),
             _ => None,
@@ -506,7 +514,9 @@ impl Error {
             Self::NoApplicationProtocol => A::NoApplicationProtocol,
             Self::UnsupportedExtension => A::UnsupportedExtension,
             Self::MissingExtension => A::MissingExtension,
-            Self::DecryptError | Self::DisallowedSignature { .. } => A::DecryptError,
+            Self::FinishedInvalid
+            | Self::PeerSignatureInvalid(_)
+            | Self::DisallowedSignature { .. } => A::DecryptError,
             Self::CertificateRequired => A::CertificateRequired,
             Self::QuietLimit
             | Self::Truncated
@@ -556,7 +566,8 @@ impl Error {
             | Self::NoApplicationProtocol
             | Self::UnsupportedExtension
             | Self::MissingExtension
-            | Self::DecryptError
+            | Self::FinishedInvalid
+            | Self::PeerSignatureInvalid(_)
             | Self::CertificateRequired
             | Self::ExtendedMasterSecretRequired
             | Self::NotTls => ClientFault::Peer,
@@ -629,6 +640,8 @@ mod tests {
             Error::Certificate(Reason::Expired.into()),
             Error::Truncated,
             Error::BadRecordMac,
+            Error::FinishedInvalid,
+            Error::PeerSignatureInvalid(crate::x509::Error::Verification),
         ] {
             assert_eq!(error.peer_alert(), None);
             assert!(!SaidByPeer::marks(&error), "{error:?}");
@@ -650,7 +663,11 @@ mod tests {
         for (error, code) in [
             (Error::NotTls, 10),
             (Error::ExtendedMasterSecretRequired, 40),
-            (Error::DecryptError, 51),
+            (Error::FinishedInvalid, 51),
+            (
+                Error::PeerSignatureInvalid(crate::x509::Error::Verification),
+                51,
+            ),
             (Error::NoVerificationTime, 80),
             (Error::OutputBufferFull, 80),
             (Error::UnsupportedKeyType, 80),

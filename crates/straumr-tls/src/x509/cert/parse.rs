@@ -18,6 +18,7 @@ use straumr_crypto::der::{
 
 mod checked;
 use checked::Frame;
+pub(super) use checked::check_tbs_for_signing;
 pub(crate) use checked::{
     CaConstraints, CertFields, ParsedCert, Policies, PolicyLimits, SubjectAltNames,
 };
@@ -873,6 +874,13 @@ impl Certificate {
             f(id, critical, value)?;
         }
         Ok(())
+    }
+
+    /// Reads what was just assembled for its frame alone. Its `TBSCertificate` has
+    /// passed [`check_tbs_for_signing`] before.
+    pub(super) fn assembled(der: Vec<u8>) -> Result<Self, Error> {
+        Frame::read(&der, |_, _, _| Ok(()))?;
+        Ok(Self { der })
     }
 
     /// Checks all of the certificate that can be judged whatever algorithms it
@@ -2049,7 +2057,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
                 .sign(&ca_key, prepared.tbs(), &mut rng),
             }
             .unwrap();
-            let external = prepared.finish(&sig);
+            let external = prepared.finish(&sig).unwrap();
             assert_eq!(external.signature_algorithm().unwrap(), alg);
             external.verify_signature_with(&ca_rsa).unwrap();
         }
@@ -2464,7 +2472,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         )
         .unwrap();
         let sig = signer.sign(prepared.tbs()).unwrap();
-        let two_phase = prepared.finish(&sig);
+        let two_phase = prepared.finish(&sig).unwrap();
 
         // ECDSA here is RFC 6979 deterministic → byte-identical to the one-shot.
         assert_eq!(one_shot.to_der(), two_phase.to_der());

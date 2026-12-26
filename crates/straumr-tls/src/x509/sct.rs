@@ -13,13 +13,15 @@
 //!     List` (RFC 6962 §3.3), as carried in the cert's embedded-SCT extension
 //!     (OID 1.3.6.1.4.1.11129.2.4.2), in a TLS `signed_certificate_timestamp`
 //!     extension, or in an OCSP response.
-//!   * [`Sct`] - one parsed SCT (version, log id, timestamp, extensions,
-//!     and the TLS `digitally-signed` blob).
-//!   * [`CtLog`] - a trusted log: its `LogID` (SHA-256 of the log's SPKI) and
-//!     the SPKI DER itself (used to verify SCT signatures).
-//!   * [`verify_embedded_scts`] - verify the embedded SCTs of a certificate against a
-//!     set of trusted logs at a given time, returning per-SCT validity and the
-//!     number of **distinct logs** that produced a valid SCT (duplicated
+//!   * [`Sct`] - one parsed SCT of version 1 (log id, timestamp, extensions,
+//!     and the TLS `digitally-signed` blob), and [`ListedSct`], which can also be
+//!     of a version that nobody here knows.
+//!   * [`CtLog`] - a trusted log: its key and its `LogID` (SHA-256 of the log's
+//!     SPKI).
+//!   * [`verify_embedded_scts`] and [`verify_standalone_scts`] - verify the SCTs
+//!     embedded in a certificate, or delivered beside it, against a
+//!     set of trusted logs at a given time. [`CheckedScts`] has the result for each
+//!     and the **distinct logs** that produced a valid SCT (duplicated
 //!     SCTs from one log count once). The trust policy ("≥ N distinct
 //!     logs") is the caller's decision.
 //!
@@ -33,32 +35,50 @@
 use alloc::vec::Vec;
 use straumr_crypto::algorithm_oid;
 
-use super::{Certificate, Error, oid};
+use super::{Certificate, Error, ParseLimit, Time, oid};
+use crate::tls::codec::ReadCursor;
 use straumr_crypto::der::{Oid, Reader};
+use straumr_crypto::ec::CurveId;
 use straumr_crypto::hash::{Digest, Sha256};
+use straumr_crypto::keys::{AnyPublicKey, PublicKeyError, spki_key_bits};
+use straumr_crypto::rsa::RsaPolicy;
 
 /// Upper bound on the number of SCTs accepted in one
 /// `SignedCertificateTimestampList`. Every entry naming a trusted log
 /// costs a signature verification, so the count is a work factor the
 /// certificate controls; real certificates carry two to five SCTs.
+/// A longer list is [`Error::LimitExceeded`].
 pub const MAX_SCTS: usize = 32;
 
-/// SCT protocol version. RFC 6962 defines only `v1` (0).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The keys of a log: RFC 6962 §2.1.4 asks for at least 2048 bits. The ceiling is
+/// that of the parsers. What a peer of a connection may have for a key is decided
+/// elsewhere and does not govern logs.
+const LOG_KEYS: RsaPolicy = RsaPolicy {
+    min_bits: 2048,
+    ..RsaPolicy::DEFAULT
+};
+
+/// An entry of a `SignedCertificateTimestampList`. RFC 6962 §3.3 wraps each one by
+/// itself, so that a client can pass over those that are newer than it is.
+#[derive(Clone, Debug)]
 #[non_exhaustive]
-pub enum SctVersion {
-    /// `v1` (the only version RFC 6962 defines).
-    V1,
+pub enum ListedSct {
+    /// One of version 1.
+    V1(Sct),
+    /// One of a version that this crate does not know. What else is in it cannot be
+    /// told.
+    Unsupported {
+        /// The version on the wire.
+        version: u8,
+    },
 }
 
-/// One parsed Signed Certificate Timestamp (RFC 6962 §3.2). The
+/// One parsed Signed Certificate Timestamp of version 1 (RFC 6962 §3.2). The
 /// `digitally-signed` blob is kept in its TLS-serialized parts so verification
 /// can reconstruct the exact bytes the log signed.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Sct {
-    /// Protocol version.
-    pub version: SctVersion,
     /// `LogID`: the SHA-256 of the issuing log's `SubjectPublicKeyInfo`.
     pub log_id: [u8; 32],
     /// `timestamp`: milliseconds since the Unix epoch (RFC 6962 §3.2).
@@ -77,27 +97,74 @@ pub struct Sct {
 /// A trusted Certificate-Transparency log, as supplied by the relying party.
 #[derive(Clone, Debug)]
 pub struct CtLog {
-    /// `LogID`: SHA-256 of `spki_der`. An SCT names its issuing log by this
-    /// 32-byte id.
-    ///
-    /// The two fields are not independent: verification re-derives
-    /// `SHA-256(spki_der)` and ignores any entry whose `log_id` disagrees, so
-    /// a hand-assembled list cannot pair one log's id with another's key.
-    /// Prefer [`CtLog::from_spki_der`], which cannot get this wrong.
-    pub log_id: [u8; 32],
-    /// The log's `SubjectPublicKeyInfo` (DER) - used to verify SCT signatures.
-    pub spki_der: Vec<u8>,
+    id: [u8; 32],
+    key: AnyPublicKey,
+}
+
+/// Why a key is not that of a [`CtLog`]. This is about the list of logs that the
+/// application trusts, and never about a certificate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CtLogError {
+    /// The key cannot be read, or is an RSA key with fewer than 2048 bits.
+    Key(PublicKeyError),
+    /// The key can be read and is not one that a log signs with: neither
+    /// `rsaEncryption` nor an ECDSA key on P-256 with its point uncompressed.
+    Unfit,
+}
+
+impl core::fmt::Display for CtLogError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Key(_) => "the key of the transparency log cannot be used",
+            Self::Unfit => {
+                "a transparency log has an RSA key, or one on P-256 with its point uncompressed"
+            }
+        })
+    }
+}
+
+impl core::error::Error for CtLogError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Key(cause) => Some(cause),
+            Self::Unfit => None,
+        }
+    }
 }
 
 impl CtLog {
-    /// Builds a [`CtLog`] from the log's SPKI DER, computing the `LogID` as
-    /// `SHA-256(spki_der)` (RFC 6962 §3.2).
-    pub fn from_spki_der(spki_der: &[u8]) -> CtLog {
-        let log_id = Sha256::digest(spki_der);
-        CtLog {
-            log_id,
-            spki_der: spki_der.to_vec(),
+    /// Reads the key of a log from its `SubjectPublicKeyInfo` in DER, as lists of logs
+    /// have it.
+    ///
+    /// Every key that is taken has a single encoding. So two logs with different
+    /// [`log_id`](Self::log_id)s have different keys, and none can count twice.
+    pub fn from_spki_der(spki_der: &[u8]) -> Result<Self, CtLogError> {
+        let key = AnyPublicKey::from_spki_der_with_rsa_policy(spki_der, &LOG_KEYS)
+            .map_err(CtLogError::Key)?;
+        let fit = match &key {
+            AnyPublicKey::Rsa(_) => true,
+            // A compressed point is the same key under another `LogID`.
+            AnyPublicKey::Ecdsa(ec) => {
+                let bits = spki_key_bits(spki_der)
+                    .map_err(|error| CtLogError::Key(PublicKeyError::Der(error)))?;
+                ec.curve() == CurveId::P256 && bits.first() == Some(&4)
+            }
+            AnyPublicKey::RsaPss(..) | AnyPublicKey::X25519(_) | AnyPublicKey::MlDsa(_) => false,
+        };
+        if !fit {
+            return Err(CtLogError::Unfit);
         }
+        Ok(CtLog {
+            id: Sha256::digest(spki_der),
+            key,
+        })
+    }
+
+    /// The `LogID`: the SHA-256 of the key's DER (RFC 6962 §3.2). An SCT names its log
+    /// by it, and lists of logs state it beside the key.
+    pub fn log_id(&self) -> &[u8; 32] {
+        &self.id
     }
 }
 
@@ -109,13 +176,17 @@ pub enum SctVerification {
     Valid,
     /// No trusted log matched the SCT's `LogID`.
     UnknownLog,
-    /// A trusted log matched but the signature did not verify (or used an
-    /// algorithm we don't support).
+    /// A trusted log matched, and it is not a signature of that log as this crate
+    /// takes them for version 1: ECDSA or RSA PKCS#1 v1.5, as its key is, with
+    /// SHA-256.
     BadSignature,
     /// The SCT's `timestamp` is in the future relative to the supplied
-    /// verification time (a log must not issue an SCT dated after the moment
-    /// it was created; a future timestamp is rejected, RFC 6962 §5.2).
+    /// verification time (RFC 6962 §5.2). That has whole seconds and the timestamp
+    /// milliseconds, so an SCT from within the running second is one too.
     FutureTimestamp,
+    /// It is of a version that this crate does not know. That says nothing about the
+    /// certificate or the other SCTs.
+    UnsupportedVersion,
     /// The signed entry or its extensions cannot be encoded at their wire lengths.
     Malformed,
     /// An earlier SCT in the same list already verified for this `LogID`.
@@ -125,57 +196,21 @@ pub enum SctVerification {
     DuplicateLog,
 }
 
-/// A small cursor over a TLS-style big-endian length-prefixed byte stream.
-struct TlsReader<'a> {
-    buf: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> TlsReader<'a> {
-    fn new(buf: &'a [u8]) -> Self {
-        TlsReader { buf, pos: 0 }
-    }
-
-    fn remaining(&self) -> usize {
-        self.buf.len() - self.pos
-    }
-
-    fn is_empty(&self) -> bool {
-        self.pos >= self.buf.len()
-    }
-
-    fn take(&mut self, n: usize) -> Result<&'a [u8], Error> {
-        if self.remaining() < n {
-            return Err(Error::Malformed);
-        }
-        let s = &self.buf[self.pos..self.pos + n];
-        self.pos += n;
-        Ok(s)
-    }
-
-    fn u8(&mut self) -> Result<u8, Error> {
-        Ok(self.take(1)?[0])
-    }
-
-    fn u16(&mut self) -> Result<u16, Error> {
-        let b = self.take(2)?;
-        Ok(((b[0] as u16) << 8) | b[1] as u16)
-    }
-
-    fn u64(&mut self) -> Result<u64, Error> {
-        let b = self.take(8)?;
-        let mut v = 0u64;
-        for &x in b {
-            v = (v << 8) | x as u64;
-        }
-        Ok(v)
-    }
-
-    /// Reads a `<.. ; len-prefix = 2 bytes>` opaque vector.
-    fn opaque_u16(&mut self) -> Result<&'a [u8], Error> {
-        let n = self.u16()? as usize;
-        self.take(n)
-    }
+/// What was found out about a list of SCTs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CheckedScts {
+    /// The result for each SCT, in the order of the list.
+    pub results: Vec<SctVerification>,
+    /// The [`CtLog::log_id`] of every log with a [`Valid`](SctVerification::Valid) SCT,
+    /// once each.
+    ///
+    /// The logs and not the SCTs are what a policy counts: nothing de-duplicates a
+    /// list, so a CA colluding with (or an attacker who compromised) a single
+    /// log could have two SCTs of that log in it and satisfy
+    /// "≥ 2 logs" with one, which is exactly what such a policy is to
+    /// prevent. For a certificate whose SCTs came in several ways, unite these.
+    pub logs: Vec<[u8; 32]>,
 }
 
 /// Parses a TLS-serialized `SignedCertificateTimestampList` (RFC 6962 §3.3).
@@ -184,21 +219,25 @@ impl<'a> TlsReader<'a> {
 /// STRING` wrapper has been stripped - see [`sct_list_from_extension`] for the
 /// embedded-cert case). The list is `opaque SerializedSCT<1..2^16-1>` repeated
 /// under a single 2-byte total-length prefix. A list must have one to
-/// [`MAX_SCTS`] entries.
-pub fn parse_sct_list(body: &[u8]) -> Result<Vec<Sct>, Error> {
-    let mut r = TlsReader::new(body);
-    let total = r.u16()? as usize;
-    if total == 0 || r.remaining() != total {
-        // The declared list length must consume the whole body exactly.
-        return Err(Error::Malformed);
-    }
+/// [`MAX_SCTS`] entries, of whatever version. One of version 1 that cannot be read
+/// is [`Error::Malformed`], and so is the list.
+pub fn parse_sct_list(body: &[u8]) -> Result<Vec<ListedSct>, Error> {
+    // Its reader says no more than that it cannot be decoded.
+    let malformed = |_| Error::Malformed;
+    let mut r = ReadCursor::new(body);
+    let mut entries = ReadCursor::new(r.vec_u16().map_err(malformed)?);
+    // The declared list length must consume the whole body exactly.
+    r.expect_empty().map_err(malformed)?;
     let mut out = Vec::new();
-    while !r.is_empty() {
+    while !entries.is_empty() {
         if out.len() == MAX_SCTS {
-            return Err(Error::Malformed);
+            return Err(Error::LimitExceeded(ParseLimit::Scts));
         }
-        let one = r.opaque_u16()?;
-        out.push(parse_one_sct(one)?);
+        let entry = entries.vec_u16().map_err(malformed)?;
+        out.push(parse_listed_sct(entry).map_err(malformed)?);
+    }
+    if out.is_empty() {
+        return Err(Error::Malformed);
     }
     Ok(out)
 }
@@ -207,41 +246,40 @@ pub fn parse_sct_list(body: &[u8]) -> Result<Vec<Sct>, Error> {
 /// and parses the inner `SignedCertificateTimestampList`. The
 /// `SignedCertificateTimestampList` extension's `extnValue` is itself a DER
 /// `OCTET STRING` whose content is the TLS-serialized list (RFC 6962 §3.3).
-pub fn sct_list_from_extension(ext_value: &[u8]) -> Result<Vec<Sct>, Error> {
+pub fn sct_list_from_extension(ext_value: &[u8]) -> Result<Vec<ListedSct>, Error> {
     let mut r = Reader::new(ext_value);
     let inner = r.read_octet_string()?;
     r.finish()?;
     parse_sct_list(inner)
 }
 
-/// Parses one `SignedCertificateTimestamp` (RFC 6962 §3.2).
-fn parse_one_sct(bytes: &[u8]) -> Result<Sct, Error> {
-    let mut r = TlsReader::new(bytes);
-    let version = match r.u8()? {
-        0 => SctVersion::V1,
-        _ => return Err(Error::UnsupportedAlgorithm),
-    };
-    let log_id: [u8; 32] = r.take(32)?.try_into().map_err(|_| Error::Malformed)?;
-    let timestamp = r.u64()?;
-    let extensions = r.opaque_u16()?.to_vec();
+/// Parses one `SerializedSCT` (RFC 6962 §3.2).
+fn parse_listed_sct(entry: &[u8]) -> Result<ListedSct, crate::tls::Error> {
+    let mut r = ReadCursor::new(entry);
+    let version = r.u8()?;
+    if version != 0 {
+        return Ok(ListedSct::Unsupported { version });
+    }
+    let mut log_id = [0; 32];
+    log_id.copy_from_slice(r.take(32)?);
+    let mut timestamp = [0; 8];
+    timestamp.copy_from_slice(r.take(8)?);
+    let extensions = r.vec_u16()?.to_vec();
     // digitally-signed: SignatureAndHashAlgorithm { hash, signature } then
     // opaque signature<0..2^16-1>.
     let sig_hash = r.u8()?;
     let sig_alg = r.u8()?;
-    let signature = r.opaque_u16()?.to_vec();
+    let signature = r.vec_u16()?.to_vec();
     // RFC 6962 §3.2: nothing follows the signature inside one SerializedSCT.
-    if !r.is_empty() {
-        return Err(Error::Malformed);
-    }
-    Ok(Sct {
-        version,
+    r.expect_empty()?;
+    Ok(ListedSct::V1(Sct {
         log_id,
-        timestamp,
+        timestamp: u64::from_be_bytes(timestamp),
         extensions,
         sig_hash,
         sig_alg,
         signature,
-    })
+    }))
 }
 
 impl Sct {
@@ -316,9 +354,8 @@ impl Sct {
     /// key, mapping the TLS `SignatureAndHashAlgorithm` to the corresponding
     /// X.509 signature-algorithm OID.
     ///
-    /// RFC 6962 §2.1.4 / §3.2 specify ECDSA-P256-with-SHA256 and
-    /// RSA-PKCS#1-v1.5-with-SHA256 (≥ 2048-bit). Both use SHA-256, the only
-    /// `hash` value (4) we accept.
+    /// Whether that goes with the key is for the registry to say. SHA-256 is the only
+    /// `hash` that is taken. RFC 6962 §2.1.4 names it for RSA, and for ECDSA no other.
     fn verify_signature(&self, log: &CtLog, signed_data: &[u8]) -> bool {
         // TLS HashAlgorithm.sha256 = 4 (RFC 5246 §7.4.1.4.1).
         if self.sig_hash != 4 {
@@ -330,11 +367,35 @@ impl Sct {
             3 => algorithm_oid::ECDSA_WITH_SHA256,
             _ => return false,
         };
-        let Ok(key) = straumr_crypto::keys::AnyPublicKey::from_spki_der(&log.spki_der) else {
-            return false;
-        };
         let sig_alg = super::SignatureAlgorithmIdentifier::from_oid(sig_alg_oid);
-        crate::signature_registry::verify(&key, &sig_alg, signed_data, &self.signature).is_ok()
+        crate::signature_registry::verify(&log.key, &sig_alg, signed_data, &self.signature).is_ok()
+    }
+
+    /// Whether a log of `logs` had signed this by `now`, for `entry`: a certificate, or
+    /// with the key of its issuer the `TBSCertificate` of its precertificate.
+    fn verify(
+        &self,
+        issuer_spki: Option<&[u8]>,
+        entry: &[u8],
+        logs: &[CtLog],
+        now: &Time,
+    ) -> SctVerification {
+        // No timestamp is before 1970, so to such a clock all of them are to come.
+        let past = |now: u64| u128::from(self.timestamp) <= u128::from(now) * 1000;
+        if !now.to_unix_checked().is_some_and(past) {
+            return SctVerification::FutureTimestamp;
+        }
+        let Some(log) = logs.iter().find(|log| log.id == self.log_id) else {
+            return SctVerification::UnknownLog;
+        };
+        let Ok(signed) = self.signed_data(issuer_spki, entry) else {
+            return SctVerification::Malformed;
+        };
+        if self.verify_signature(log, &signed) {
+            SctVerification::Valid
+        } else {
+            SctVerification::BadSignature
+        }
     }
 }
 
@@ -355,9 +416,7 @@ impl Sct {
         let start = out.len();
         let extensions_len = wire_len(self.extensions.len())?;
         let signature_len = wire_len(self.signature.len())?;
-        out.push(match self.version {
-            SctVersion::V1 => 0,
-        });
+        out.push(0); // version v1
         out.extend_from_slice(&self.log_id);
         out.extend_from_slice(&self.timestamp.to_be_bytes());
         out.extend_from_slice(&extensions_len);
@@ -370,12 +429,16 @@ impl Sct {
     }
 }
 
-/// Serializes one to [`MAX_SCTS`] entries into a `SignedCertificateTimestampList`
-/// (RFC 6962 §3.3). Returns [`Error::Malformed`] for other counts or if the
-/// framed entries together exceed 65535 bytes.
+/// Serializes one to [`MAX_SCTS`] SCTs of version 1 into a
+/// `SignedCertificateTimestampList` (RFC 6962 §3.3). None at all is
+/// [`Error::Malformed`], as are framed entries that together exceed 65535 bytes. More
+/// than are read is [`Error::LimitExceeded`].
 pub fn serialize_sct_list(scts: &[Sct]) -> Result<Vec<u8>, Error> {
-    if !(1..=MAX_SCTS).contains(&scts.len()) {
+    if scts.is_empty() {
         return Err(Error::Malformed);
+    }
+    if scts.len() > MAX_SCTS {
+        return Err(Error::LimitExceeded(ParseLimit::Scts));
     }
     let mut out = alloc::vec![0, 0];
     for sct in scts {
@@ -474,124 +537,67 @@ fn rebuild_tbs_without(tbs_der: &[u8], remove_oids: &[Oid<'_>]) -> Result<Vec<u8
     Ok(encode_sequence(&rebuilt))
 }
 
-/// Verifies the **embedded** SCTs of `cert` (the leaf) against `logs`, using
-/// `issuer` to compute the precert `issuer_key_hash`. Returns a vector of
-/// per-SCT [`SctVerification`] results in list order, plus the number of
-/// **distinct logs** that produced a valid SCT.
+/// Verifies the **embedded** SCTs of `cert` (the leaf) against `logs` at the time
+/// `now`, using `issuer` to compute the precert `issuer_key_hash`.
 ///
-/// The second element is deliberately a distinct-log count, not a count of
-/// valid list elements: nothing de-duplicates the
-/// `SignedCertificateTimestampList`, so a CA colluding with (or an attacker
-/// who compromised) a single log could embed that log's SCT twice and satisfy
-/// a caller's "≥ 2 logs" policy with one log - exactly the
-/// single-log-compromise case a multi-SCT policy exists to prevent. Repeated
-/// SCTs from the same `log_id` therefore contribute 1. The per-SCT `results`
-/// vector still reports every element individually, in list order.
+/// The relying party decides whether the [`logs`](CheckedScts::logs) that vouch for the
+/// certificate meet its policy (e.g. ≥ 2 distinct logs).
 ///
-/// `now_ms` is the verification time in milliseconds since the Unix epoch; an
-/// SCT whose `timestamp` is after `now_ms` is reported [`SctVerification::
-/// FutureTimestamp`] and not counted as valid. The relying party decides
-/// whether the distinct-log count meets its policy (e.g. ≥ 2 distinct
-/// logs).
-///
-/// Returns `Ok((vec![], 0))` when the certificate carries no embedded-SCT
-/// extension.
+/// Nothing is found if the certificate carries no embedded-SCT extension. One
+/// whose list cannot be read is an error.
 pub fn verify_embedded_scts(
     cert: &Certificate,
     issuer: &Certificate,
     logs: &[CtLog],
-    now_ms: u64,
-) -> Result<(Vec<SctVerification>, usize), Error> {
+    now: &Time,
+) -> Result<CheckedScts, Error> {
     let Some(ext_value) = cert.sct_list_extension()? else {
-        return Ok((Vec::new(), 0));
+        return Ok(CheckedScts {
+            results: Vec::new(),
+            logs: Vec::new(),
+        });
     };
     let scts = sct_list_from_extension(&ext_value)?;
     let issuer_spki = issuer.spki_der()?;
     let tbs = reconstruct_precert_tbs(cert)?;
-
-    let mut results = Vec::with_capacity(scts.len());
-    // Count distinct logs, not list elements - see the doc comment.
-    let mut valid_logs: Vec<[u8; 32]> = Vec::new();
-    for sct in &scts {
-        if valid_logs.contains(&sct.log_id) {
-            results.push(SctVerification::DuplicateLog);
-            continue;
-        }
-        let res = verify_one(sct, issuer_spki, &tbs, logs, now_ms);
-        if res == SctVerification::Valid {
-            valid_logs.push(sct.log_id);
-        }
-        results.push(res);
-    }
-    Ok((results, valid_logs.len()))
+    Ok(check_all(&scts, |sct| {
+        sct.verify(Some(issuer_spki), &tbs, logs, now)
+    }))
 }
 
-/// Finds the trusted log whose `LogID` is `id`, rejecting an entry whose
-/// `log_id` does not actually equal `SHA-256(spki_der)`.
-///
-/// RFC 6962 §3.2 defines `LogID` as the SHA-256 of the log's SPKI, so a
-/// [`CtLog`]'s two fields are not independent. [`CtLog::from_spki_der`]
-/// derives one from the other, but the fields are public, so a caller
-/// assembling the log list by hand (or transcribing a log-list JSON) can pair
-/// log A's id with log B's key. Trusting such an entry would let a signature
-/// from B satisfy an SCT that names A, so a mislabelled entry is treated as
-/// no match at all.
-fn find_trusted_log<'a>(logs: &'a [CtLog], id: &[u8; 32]) -> Option<&'a CtLog> {
-    logs.iter()
-        .find(|l| &l.log_id == id && Sha256::digest(&l.spki_der) == l.log_id)
-}
-
-/// Verifies a single embedded SCT and classifies the result.
-fn verify_one(
-    sct: &Sct,
-    issuer_spki: &[u8],
-    tbs: &[u8],
-    logs: &[CtLog],
-    now_ms: u64,
-) -> SctVerification {
-    if sct.timestamp > now_ms {
-        return SctVerification::FutureTimestamp;
-    }
-    let Some(log) = find_trusted_log(logs, &sct.log_id) else {
-        return SctVerification::UnknownLog;
-    };
-    let Ok(signed) = sct.signed_data_for_precert(issuer_spki, tbs) else {
-        return SctVerification::Malformed;
-    };
-    if sct.verify_signature(log, &signed) {
-        SctVerification::Valid
-    } else {
-        SctVerification::BadSignature
-    }
-}
-
-/// Verifies a standalone SCT (delivered via the TLS `signed_certificate_
+/// Verifies standalone SCTs (delivered via the TLS `signed_certificate_
 /// timestamp` extension or an OCSP response, RFC 6962 §3.3) over the **full
-/// leaf certificate** (the `x509_entry` form), against `logs` at `now_ms`.
+/// leaf certificate** (the `x509_entry` form), against `logs` at the time `now`.
 ///
 /// Unlike [`verify_embedded_scts`] this needs no precert reconstruction - the
-/// signed entry is the leaf's complete DER - so it is the fully-validated,
-/// simplest CT verification path.
-pub fn verify_standalone_sct(
-    sct: &Sct,
+/// signed entry is the leaf's complete DER. Each SCT of a trusted log can cost a
+/// signature verification: [`parse_sct_list`] bounds how many there are.
+pub fn verify_standalone_scts(
+    scts: &[ListedSct],
     leaf_cert_der: &[u8],
     logs: &[CtLog],
-    now_ms: u64,
-) -> SctVerification {
-    if sct.timestamp > now_ms {
-        return SctVerification::FutureTimestamp;
+    now: &Time,
+) -> CheckedScts {
+    check_all(scts, |sct| sct.verify(None, leaf_cert_der, logs, now))
+}
+
+fn check_all(scts: &[ListedSct], verify: impl Fn(&Sct) -> SctVerification) -> CheckedScts {
+    let mut results = Vec::with_capacity(scts.len());
+    let mut logs: Vec<[u8; 32]> = Vec::new();
+    for sct in scts {
+        results.push(match sct {
+            ListedSct::Unsupported { .. } => SctVerification::UnsupportedVersion,
+            ListedSct::V1(sct) if logs.contains(&sct.log_id) => SctVerification::DuplicateLog,
+            ListedSct::V1(sct) => {
+                let result = verify(sct);
+                if result == SctVerification::Valid {
+                    logs.push(sct.log_id);
+                }
+                result
+            }
+        });
     }
-    let Some(log) = find_trusted_log(logs, &sct.log_id) else {
-        return SctVerification::UnknownLog;
-    };
-    let Ok(signed) = sct.signed_data_for_x509(leaf_cert_der) else {
-        return SctVerification::Malformed;
-    };
-    if sct.verify_signature(log, &signed) {
-        SctVerification::Valid
-    } else {
-        SctVerification::BadSignature
-    }
+    CheckedScts { results, logs }
 }
 
 #[cfg(test)]
@@ -600,11 +606,10 @@ mod tests {
     use crate::test_util::rsa_test_key_a;
     use crate::x509::extension;
     use crate::x509::{
-        CertSigner, Certificate, DistinguishedName, Extension, GeneralName, Time, Validity,
+        CertSigner, Certificate, DistinguishedName, Extension, GeneralName, Validity,
     };
     use alloc::vec;
-    use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
-    use straumr_crypto::keys::AnyPublicKey;
+    use straumr_crypto::ec::BoxedEcdsaPrivateKey;
 
     fn validity() -> Validity {
         Validity::new(
@@ -624,7 +629,7 @@ mod tests {
         let mut rng = crate::test_util::drbg(b"ct-log", seed);
         let sk = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let spki = AnyPublicKey::Ecdsa(sk.public_key()).to_spki_der();
-        let log = CtLog::from_spki_der(&spki);
+        let log = CtLog::from_spki_der(&spki).unwrap();
         TestLog { sk, log }
     }
 
@@ -633,14 +638,44 @@ mod tests {
     fn sign_sct(log: &TestLog, timestamp: u64, signed_data: &[u8]) -> Sct {
         let sig = log.sk.sign::<Sha256>(signed_data).unwrap();
         Sct {
-            version: SctVersion::V1,
-            log_id: log.log.log_id,
+            signature: sig.to_der(),
+            ..unsigned(log, timestamp)
+        }
+    }
+
+    fn unsigned(log: &TestLog, timestamp: u64) -> Sct {
+        Sct {
+            log_id: *log.log.log_id(),
             timestamp,
             extensions: Vec::new(),
             sig_hash: 4, // sha256
             sig_alg: 3,  // ecdsa
-            signature: sig.to_der(),
+            signature: Vec::new(),
         }
+    }
+
+    /// When the logs of these tests sign, in seconds and in milliseconds.
+    const SIGNED: u64 = 1_700_000_000;
+    const SIGNED_MS: u64 = SIGNED * 1000;
+
+    /// The entries that this crate knows.
+    fn v1(entries: &[ListedSct]) -> Vec<&Sct> {
+        let mut known = Vec::new();
+        for entry in entries {
+            match entry {
+                ListedSct::V1(sct) => known.push(sct),
+                ListedSct::Unsupported { version } => panic!("version {version}"),
+            }
+        }
+        known
+    }
+
+    /// What becomes of a single SCT over the whole certificate.
+    fn standalone(sct: &Sct, leaf: &[u8], logs: &[CtLog], now: &Time) -> SctVerification {
+        let checked = verify_standalone_scts(&[ListedSct::V1(sct.clone())], leaf, logs, now);
+        let valid = checked.results == [SctVerification::Valid];
+        assert_eq!(checked.logs, if valid { vec![sct.log_id] } else { vec![] });
+        checked.results[0].clone()
     }
 
     /// Issues an RSA-signed issuer (CA) + a leaf (no SCT extension), returning
@@ -675,6 +710,7 @@ mod tests {
         let sct = sign_sct(&log, 1_700_000_000_000, b"data");
         let list = serialize_sct_list(core::slice::from_ref(&sct)).unwrap();
         let parsed = parse_sct_list(&list).unwrap();
+        let parsed = v1(&parsed);
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].log_id, sct.log_id);
         assert_eq!(parsed[0].timestamp, sct.timestamp);
@@ -682,6 +718,7 @@ mod tests {
         // And through the DER OCTET STRING extension wrapper.
         let ext = extension::sct_list(&list);
         let via_ext = sct_list_from_extension(&ext.value).unwrap();
+        let via_ext = v1(&via_ext);
         assert_eq!(via_ext.len(), 1);
         assert_eq!(via_ext[0].timestamp, sct.timestamp);
     }
@@ -695,16 +732,131 @@ mod tests {
         assert_eq!(parse_sct_list(&encoded).unwrap().len(), MAX_SCTS);
         assert_eq!(
             serialize_sct_list(&vec![sct.clone(); MAX_SCTS + 1]),
-            Err(Error::Malformed)
+            Err(Error::LimitExceeded(ParseLimit::Scts))
         );
         // Append a framed entry independently of the encoder's count limit.
         let extra = serialize_sct_list(&[sct]).unwrap();
         encoded.extend_from_slice(&extra[2..]);
         let len = u16::try_from(encoded.len() - 2).unwrap();
         encoded[..2].copy_from_slice(&len.to_be_bytes());
-        assert_eq!(parse_sct_list(&encoded).unwrap_err(), Error::Malformed);
+        let too_many = Error::LimitExceeded(ParseLimit::Scts);
+        assert_eq!(parse_sct_list(&encoded).unwrap_err(), too_many);
+        // One that is passed over takes its place too.
+        let unknown = [[0, 1, 9]; MAX_SCTS + 1].concat();
+        let of = |n: usize| list_of(&unknown[..3 * n]);
+        assert_eq!(parse_sct_list(&of(MAX_SCTS)).unwrap().len(), MAX_SCTS);
+        assert_eq!(parse_sct_list(&of(MAX_SCTS + 1)).unwrap_err(), too_many);
         assert_eq!(serialize_sct_list(&[]), Err(Error::Malformed));
         assert_eq!(parse_sct_list(&[0, 0]).unwrap_err(), Error::Malformed);
+    }
+
+    /// The framing of a list around `entries` with theirs.
+    fn list_of(entries: &[u8]) -> Vec<u8> {
+        [&wire_len(entries.len()).unwrap()[..], entries].concat()
+    }
+
+    /// Each entry stands by itself, so a newer one takes nothing from those beside it
+    /// (RFC 6962 section 3.3). One that is broken does.
+    #[test]
+    fn an_entry_of_an_unknown_version_is_passed_over() {
+        let log = make_test_log(b"versions");
+        let leaf = b"certificate";
+        let signed = unsigned(&log, 1).signed_data_for_x509(leaf).unwrap();
+        let known = serialize_sct_list(&[sign_sct(&log, 1, &signed)]).unwrap();
+        let known = &known[2..];
+        // Its version alone, or something behind it that only looks like version 1.
+        let mut later = known.to_vec();
+        later[2] = 1;
+        let list = list_of(&[&[0, 1, 0xff][..], known, &later].concat());
+        let parsed = parse_sct_list(&list).unwrap();
+        assert!(matches!(
+            parsed[..],
+            [
+                ListedSct::Unsupported { version: 0xff },
+                ListedSct::V1(_),
+                ListedSct::Unsupported { version: 1 },
+            ]
+        ));
+        let now = Time::from_unix(1);
+        let checked = verify_standalone_scts(&parsed, leaf, core::slice::from_ref(&log.log), &now);
+        let unsupported = SctVerification::UnsupportedVersion;
+        let results = [unsupported.clone(), SctVerification::Valid, unsupported];
+        assert_eq!(checked.results, results);
+        assert_eq!(checked.logs, [*log.log.log_id()]);
+
+        let mut cut_off = known[..known.len() - 1].to_vec();
+        cut_off[..2].copy_from_slice(&wire_len(known.len() - 3).unwrap());
+        for broken in [&[0, 0][..], &cut_off, &[0, 2, 9]] {
+            let list = list_of(&[known, broken].concat());
+            assert_eq!(parse_sct_list(&list).unwrap_err(), Error::Malformed);
+        }
+    }
+
+    /// What cannot be the key of a log is refused where the list of logs is loaded, and
+    /// a certificate is not blamed for it later.
+    #[test]
+    fn a_log_has_a_key_that_can_be_used() {
+        use straumr_crypto::der::{
+            algorithm_identifier, encode_bit_string, encode_integer, encode_sequence,
+        };
+        use straumr_crypto::keys::PssRestriction;
+        let p256 = make_test_log(b"key").sk.public_key();
+        let plain = AnyPublicKey::Ecdsa(p256.clone()).to_spki_der();
+        let log = CtLog::from_spki_der(&plain).unwrap();
+        assert_eq!(log.log_id(), &Sha256::digest(&plain));
+        let rsa = rsa_test_key_a().public_key().clone();
+        CtLog::from_spki_der(&AnyPublicKey::Rsa(rsa.clone()).to_spki_der()).unwrap();
+
+        let refused = |spki: &[u8]| CtLog::from_spki_der(spki).unwrap_err();
+        // It would be the same log under a second id, and count twice.
+        assert_eq!(refused(&p256.compressed_spki_der()), CtLogError::Unfit);
+        let p384 = crate::test_util::p384_key(b"log").public_key();
+        assert_eq!(
+            refused(&AnyPublicKey::Ecdsa(p384).to_spki_der()),
+            CtLogError::Unfit
+        );
+        let pss = AnyPublicKey::RsaPss(rsa, PssRestriction::Unrestricted);
+        assert_eq!(refused(&pss.to_spki_der()), CtLogError::Unfit);
+
+        let weak = encode_sequence(&[encode_integer(&[0xff; 128]), encode_integer(&[3])].concat());
+        let rsa = algorithm_identifier(algorithm_oid::RSA_ENCRYPTION, true);
+        let weak = encode_sequence(&[rsa, encode_bit_string(&weak)].concat());
+        let read = AnyPublicKey::from_spki_der_with_rsa_policy(&weak, &RsaPolicy::LEGACY);
+        assert!(matches!(read, Ok(AnyPublicKey::Rsa(_))));
+        assert!(matches!(
+            refused(&weak),
+            CtLogError::Key(PublicKeyError::Rsa(_))
+        ));
+        assert!(matches!(
+            refused(b""),
+            CtLogError::Key(PublicKeyError::Der(_))
+        ));
+        let trailing = [&plain[..], &[0]].concat();
+        assert!(matches!(refused(&trailing), CtLogError::Key(_)));
+    }
+
+    /// The time of the check has whole seconds. Whatever is after the beginning of
+    /// that second may be to come.
+    #[test]
+    fn a_timestamp_is_compared_in_milliseconds() {
+        let log = make_test_log(b"time");
+        let leaf = b"certificate";
+        let at = |timestamp, now: Time| {
+            let signed = unsigned(&log, timestamp).signed_data_for_x509(leaf);
+            let sct = sign_sct(&log, timestamp, &signed.unwrap());
+            standalone(&sct, leaf, core::slice::from_ref(&log.log), &now)
+        };
+        let (valid, future) = (SctVerification::Valid, SctVerification::FutureTimestamp);
+        let now = || Time::from_unix(SIGNED);
+        assert_eq!(at(SIGNED_MS - 1, now()), valid);
+        assert_eq!(at(SIGNED_MS, now()), valid);
+        assert_eq!(at(SIGNED_MS + 1, now()), future);
+        assert_eq!(at(SIGNED_MS + 999, now()), future);
+        assert_eq!(at(SIGNED_MS + 999, Time::from_unix(SIGNED + 1)), valid);
+        assert_eq!(at(0, Time::from_unix(0)), valid);
+        assert_eq!(at(0, Time::utc(1969, 12, 31, 23, 59, 59)), future);
+        assert_eq!(at(u64::MAX, now()), future);
+        assert_eq!(at(u64::MAX, Time::from_unix(u64::MAX)), valid);
     }
 
     #[test]
@@ -717,7 +869,8 @@ mod tests {
         let list = serialize_sct_list(core::slice::from_ref(&sct)).unwrap();
         assert_eq!(list.len(), max + 2);
         assert_eq!(&list[..4], &[0xff, 0xff, 0xff, 0xfd]);
-        assert_eq!(parse_sct_list(&list).unwrap()[0].extensions, sct.extensions);
+        let parsed = parse_sct_list(&list).unwrap();
+        assert_eq!(v1(&parsed)[0].extensions, sct.extensions);
         sct.extensions.push(42);
         assert_eq!(
             serialize_sct_list(core::slice::from_ref(&sct)),
@@ -746,7 +899,7 @@ mod tests {
         sct.extensions.resize(1 << 16, 0);
         assert_eq!(sct.signed_data_for_x509(b"cert"), Err(Error::Malformed));
         assert_eq!(
-            verify_standalone_sct(&sct, b"cert", &[log.log], 1),
+            standalone(&sct, b"cert", &[log.log], &Time::from_unix(1)),
             SctVerification::Malformed
         );
     }
@@ -789,31 +942,23 @@ mod tests {
         let (_issuer, leaf) = issue_issuer_and_leaf();
         let leaf_der = leaf.to_der().to_vec();
         let log = make_test_log(b"x509");
-        let ts = 1_700_000_000_000u64;
-        let now = ts + 1000;
+        let ts = SIGNED_MS;
+        let now = &Time::from_unix(SIGNED + 1);
 
         // Build a valid x509-entry SCT over the full leaf cert.
-        let proto = Sct {
-            version: SctVersion::V1,
-            log_id: log.log.log_id,
-            timestamp: ts,
-            extensions: Vec::new(),
-            sig_hash: 4,
-            sig_alg: 3,
-            signature: Vec::new(),
-        };
+        let proto = unsigned(&log, ts);
         let signed = proto.signed_data_for_x509(&leaf_der).unwrap();
         let sct = sign_sct(&log, ts, &signed);
 
         // Accepts against the right log.
         assert_eq!(
-            verify_standalone_sct(&sct, &leaf_der, core::slice::from_ref(&log.log), now),
+            standalone(&sct, &leaf_der, core::slice::from_ref(&log.log), now),
             SctVerification::Valid
         );
         // Unknown log → UnknownLog.
         let other = make_test_log(b"other");
         assert_eq!(
-            verify_standalone_sct(&sct, &leaf_der, core::slice::from_ref(&other.log), now),
+            standalone(&sct, &leaf_der, core::slice::from_ref(&other.log), now),
             SctVerification::UnknownLog
         );
         // Tampered timestamp → signature no longer matches (BadSignature),
@@ -821,7 +966,7 @@ mod tests {
         let mut tampered = sct.clone();
         tampered.timestamp = ts + 5;
         assert_eq!(
-            verify_standalone_sct(&tampered, &leaf_der, core::slice::from_ref(&log.log), now),
+            standalone(&tampered, &leaf_der, core::slice::from_ref(&log.log), now),
             SctVerification::BadSignature
         );
         // Tampered signature bytes → BadSignature.
@@ -829,12 +974,17 @@ mod tests {
         let n = badsig.signature.len();
         badsig.signature[n - 1] ^= 0x01;
         assert_eq!(
-            verify_standalone_sct(&badsig, &leaf_der, core::slice::from_ref(&log.log), now),
+            standalone(&badsig, &leaf_der, core::slice::from_ref(&log.log), now),
             SctVerification::BadSignature
         );
         // Future timestamp (now before the SCT) → FutureTimestamp.
         assert_eq!(
-            verify_standalone_sct(&sct, &leaf_der, core::slice::from_ref(&log.log), ts - 1),
+            standalone(
+                &sct,
+                &leaf_der,
+                core::slice::from_ref(&log.log),
+                &Time::from_unix(SIGNED - 1)
+            ),
             SctVerification::FutureTimestamp
         );
     }
@@ -850,8 +1000,8 @@ mod tests {
         let issuer_spki = issuer.spki_der().unwrap().to_vec();
         let ca_key = rsa_test_key_a();
         let ca_b = BoxedRsaPrivateKey::from_pkcs1_der(&ca_key.to_pkcs1_der()).unwrap();
-        let ts = 1_700_000_000_000u64;
-        let now = ts + 1000;
+        let ts = SIGNED_MS;
+        let now = &Time::from_unix(SIGNED + 1);
 
         // Build the precert TBS the log will sign: the SCT-bearing leaf's TBS
         // with the SCT extension stripped, which equals the SCT-free leaf's.
@@ -874,16 +1024,9 @@ mod tests {
         let log_a = make_test_log(b"dup-a");
         let log_b = make_test_log(b"dup-b");
         let sign_for = |log: &TestLog, timestamp: u64| {
-            let proto = Sct {
-                version: SctVersion::V1,
-                log_id: log.log.log_id,
-                timestamp,
-                extensions: Vec::new(),
-                sig_hash: 4,
-                sig_alg: 3,
-                signature: Vec::new(),
-            };
-            let signed = proto.signed_data_for_precert(&issuer_spki, &tbs).unwrap();
+            let signed = unsigned(log, timestamp)
+                .signed_data_for_precert(&issuer_spki, &tbs)
+                .unwrap();
             sign_sct(log, timestamp, &signed)
         };
 
@@ -910,110 +1053,76 @@ mod tests {
         // byte-identical - de-duplication must key on `log_id`).
         let dup = embed(&[sign_for(&log_a, ts), sign_for(&log_a, ts + 1)]);
         let logs = vec![log_a.log.clone(), log_b.log.clone()];
-        let (results, distinct) = verify_embedded_scts(&dup, &issuer, &logs, now).unwrap();
+        let checked = verify_embedded_scts(&dup, &issuer, &logs, now).unwrap();
+        let (a, b) = (*log_a.log.log_id(), *log_b.log.log_id());
         // The first verifies; the second speaks for a log already counted
         // and is not verified again (it would verify, but cannot add a log).
         assert_eq!(
-            results,
-            vec![SctVerification::Valid, SctVerification::DuplicateLog]
+            checked.results,
+            [SctVerification::Valid, SctVerification::DuplicateLog]
         );
-        assert_eq!(distinct, 1);
+        assert_eq!(checked.logs, [a]);
         // A bad-signature duplicate of a counted log is likewise skipped,
         // while a bad signature from a log not yet counted is reported.
         let mut bad_a = sign_for(&log_a, ts + 1);
         bad_a.signature[0] ^= 0x80;
         let mut bad_b = sign_for(&log_b, ts);
         bad_b.signature[0] ^= 0x80;
-        let mixed = embed(&[sign_for(&log_a, ts), bad_a, bad_b]);
-        let (results, distinct) = verify_embedded_scts(&mixed, &issuer, &logs, now).unwrap();
+        let mixed = embed(&[sign_for(&log_a, ts), bad_a.clone(), bad_b]);
+        let checked = verify_embedded_scts(&mixed, &issuer, &logs, now).unwrap();
         assert_eq!(
-            results,
-            vec![
+            checked.results,
+            [
                 SctVerification::Valid,
                 SctVerification::DuplicateLog,
                 SctVerification::BadSignature
             ]
         );
-        assert_eq!(distinct, 1);
+        assert_eq!(checked.logs, [a]);
+        // A log is not given up over a first SCT that is wrong.
+        let later = embed(&[bad_a, sign_for(&log_a, ts)]);
+        let checked = verify_embedded_scts(&later, &issuer, &logs, now).unwrap();
+        assert_eq!(
+            checked.results,
+            [SctVerification::BadSignature, SctVerification::Valid]
+        );
+        assert_eq!(checked.logs, [a]);
 
         // Two genuinely different logs do reach 2.
         let two = embed(&[sign_for(&log_a, ts), sign_for(&log_b, ts)]);
-        let (results2, distinct2) = verify_embedded_scts(&two, &issuer, &logs, now).unwrap();
+        let embedded = verify_embedded_scts(&two, &issuer, &logs, now).unwrap();
         assert_eq!(
-            results2,
-            vec![SctVerification::Valid, SctVerification::Valid]
+            embedded.results,
+            [SctVerification::Valid, SctVerification::Valid]
         );
-        assert_eq!(distinct2, 2);
-    }
+        assert_eq!(embedded.logs, [a, b]);
 
-    /// A [`CtLog`] whose `log_id` is not `SHA-256(spki_der)` is
-    /// mislabelled and must not verify anything - otherwise a signature from
-    /// the key actually present would satisfy an SCT naming a different log.
-    #[test]
-    fn mislabelled_log_id_does_not_verify() {
-        let (_issuer, leaf) = issue_issuer_and_leaf();
-        let leaf_der = leaf.to_der().to_vec();
-        let real = make_test_log(b"real");
-        let other = make_test_log(b"other-key");
-        let ts = 1_700_000_000_000u64;
-        let now = ts + 1000;
-
-        let proto = Sct {
-            version: SctVersion::V1,
-            log_id: real.log.log_id,
-            timestamp: ts,
-            extensions: Vec::new(),
-            sig_hash: 4,
-            sig_alg: 3,
-            signature: Vec::new(),
-        };
-        let signed = proto.signed_data_for_x509(&leaf_der).unwrap();
-        let sct = sign_sct(&real, ts, &signed);
-
-        // The honest entry verifies.
-        assert_eq!(
-            verify_standalone_sct(&sct, &leaf_der, core::slice::from_ref(&real.log), now),
-            SctVerification::Valid
-        );
-
-        // A hand-assembled entry pairing the real log's id with a different
-        // log's key is ignored, not consulted.
-        let mislabelled = CtLog {
-            log_id: real.log.log_id,
-            spki_der: other.log.spki_der.clone(),
-        };
-        assert_eq!(
-            verify_standalone_sct(&sct, &leaf_der, &[mislabelled], now),
-            SctVerification::UnknownLog
-        );
+        // With one beside the certificate it is a union, by the names of the logs.
+        let whole = unsigned(&log_a, ts).signed_data_for_x509(two.to_der());
+        let beside = [ListedSct::V1(sign_sct(&log_a, ts, &whole.unwrap()))];
+        let beside = verify_standalone_scts(&beside, two.to_der(), &logs, now);
+        assert_eq!(beside.logs, [a]);
+        let union: alloc::collections::BTreeSet<_> =
+            embedded.logs.iter().chain(&beside.logs).collect();
+        assert_eq!(union.len(), 2);
     }
 
     #[test]
     fn embedded_precert_sct_accepts_and_rejects() {
         let (issuer, leaf) = issue_issuer_and_leaf();
-        assert_eq!(
-            verify_embedded_scts(&leaf, &issuer, &[], 0),
-            Ok((vec![], 0))
-        );
+        let nothing = verify_embedded_scts(&leaf, &issuer, &[], &Time::from_unix(0)).unwrap();
+        assert!(nothing.results.is_empty() && nothing.logs.is_empty());
         let issuer_spki = issuer.spki_der().unwrap().to_vec();
         // The reconstructed precert TBS is the leaf's TBS with poison + SCT
         // removed. The leaf has neither yet, so reconstruction returns its TBS.
         let tbs = reconstruct_precert_tbs(&leaf).unwrap();
 
         let log = make_test_log(b"embed");
-        let ts = 1_700_000_000_000u64;
-        let now = ts + 1000;
+        let ts = SIGNED_MS;
+        let now = &Time::from_unix(SIGNED + 1);
 
         // Sign over the precert entry.
-        let proto = Sct {
-            version: SctVersion::V1,
-            log_id: log.log.log_id,
-            timestamp: ts,
-            extensions: Vec::new(),
-            sig_hash: 4,
-            sig_alg: 3,
-            signature: Vec::new(),
-        };
+        let proto = unsigned(&log, ts);
         let signed = proto.signed_data_for_precert(&issuer_spki, &tbs).unwrap();
         let sct = sign_sct(&log, ts, &signed);
 
@@ -1041,15 +1150,13 @@ mod tests {
         assert_eq!(reconstruct_precert_tbs(&leaf_with_sct).unwrap(), tbs);
 
         // Verify the embedded SCT.
-        let (results, valid) = verify_embedded_scts(
-            &leaf_with_sct,
-            &issuer,
-            core::slice::from_ref(&log.log),
-            now,
-        )
-        .unwrap();
-        assert_eq!(results, vec![SctVerification::Valid]);
-        assert_eq!(valid, 1);
+        let check = |issuer: &Certificate, log: &TestLog, now: &Time| {
+            let logs = core::slice::from_ref(&log.log);
+            verify_embedded_scts(&leaf_with_sct, issuer, logs, now).unwrap()
+        };
+        let checked = check(&issuer, &log, now);
+        assert_eq!(checked.results, [SctVerification::Valid]);
+        assert_eq!(checked.logs, [*log.log.log_id()]);
 
         // Wrong issuer (different SPKI) → issuer_key_hash differs → BadSignature.
         let wrong_issuer = {
@@ -1063,37 +1170,23 @@ mod tests {
             )
             .unwrap()
         };
-        let (r2, v2) = verify_embedded_scts(
-            &leaf_with_sct,
-            &wrong_issuer,
-            core::slice::from_ref(&log.log),
-            now,
-        )
-        .unwrap();
-        assert_eq!(r2, vec![SctVerification::BadSignature]);
-        assert_eq!(v2, 0);
-
-        // Unknown log.
-        let other = make_test_log(b"nope");
-        let (r3, v3) = verify_embedded_scts(
-            &leaf_with_sct,
-            &issuer,
-            core::slice::from_ref(&other.log),
-            now,
-        )
-        .unwrap();
-        assert_eq!(r3, vec![SctVerification::UnknownLog]);
-        assert_eq!(v3, 0);
-
-        // Future timestamp.
-        let (r4, _) = verify_embedded_scts(
-            &leaf_with_sct,
-            &issuer,
-            core::slice::from_ref(&log.log),
-            ts - 1,
-        )
-        .unwrap();
-        assert_eq!(r4, vec![SctVerification::FutureTimestamp]);
+        for (checked, expected) in [
+            (
+                check(&wrong_issuer, &log, now),
+                SctVerification::BadSignature,
+            ),
+            (
+                check(&issuer, &make_test_log(b"nope"), now),
+                SctVerification::UnknownLog,
+            ),
+            (
+                check(&issuer, &log, &Time::from_unix(SIGNED - 1)),
+                SctVerification::FutureTimestamp,
+            ),
+        ] {
+            assert_eq!(checked.results, [expected]);
+            assert!(checked.logs.is_empty());
+        }
     }
 
     #[test]

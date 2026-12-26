@@ -67,14 +67,16 @@ fn tls12_p384_identities_both_ends() {
 /// not verify is `decrypt_error`.
 #[test]
 fn tls12_server_polices_the_certificate_verify_scheme() {
-    use crate::tls::Error;
     use crate::tls::opts::EngineIdentity;
 
+    let wrong = Error::PeerSignatureInvalid(crate::x509::Error::Ec(
+        straumr_crypto::ec::Error::Verification,
+    ));
     let cases: [(u16, bool, Error); 4] = [
         (0x0905, false, Error::IllegalParameter),
         (0x0807, false, Error::IllegalParameter),
         (0x0804, false, Error::PeerMisbehaved),
-        (0x0503, true, Error::DecryptError),
+        (0x0503, true, wrong),
     ];
     for (scheme, tamper, expected) in cases {
         let (server_config, server_cert_der) = ecdsa_server12();
@@ -196,4 +198,56 @@ fn ecdsa_server(curve: straumr_crypto::ec::CurveId) -> (ServerConfig, Vec<u8>) {
     .unwrap();
     let der = cert.to_der().to_vec();
     (ServerConfig::with_ecdsa(alloc::vec![der.clone()], key), der)
+}
+
+/// The vector that the signature is in belongs to the message, and one that is cut off or
+/// followed by something is a `decode_error`. What is in it belongs to the signature: an
+/// empty one was read, and is not the peer's.
+#[test]
+fn tls12_tells_a_broken_message_from_a_broken_signature() {
+    use crate::tls::opts::EngineIdentity;
+    use crate::x509::Error as X509Error;
+
+    let invalid = Error::PeerSignatureInvalid(X509Error::Ec(straumr_crypto::ec::Error::Malformed));
+    let cases: [(&[u8], Error, u8); 4] = [
+        (&[0, 0], invalid.clone(), 51),
+        (&[0, 1, 0x30], invalid, 51),
+        (&[0, 1], Error::Decode, 50),
+        (&[0, 0, 1], Error::Decode, 50),
+    ];
+    for by_server in [true, false] {
+        for (vector, expected, alert) in &cases {
+            let (server_config, server_cert_der) = ecdsa_server12();
+            let (client_cert_der, client_key) = p384_client_cert(b"vectors");
+            let (mut roots, mut server_roots) = (RootCertStore::new(), RootCertStore::new());
+            roots.add_der(server_cert_der).unwrap();
+            server_roots.add_der(client_cert_der.clone()).unwrap();
+            let server_config = server_config.configure(|opts| {
+                opts.client_auth = Some(crate::tls::ClientAuth::new(server_roots, true).unwrap());
+                opts.verification_time = Some(fixture_time());
+            });
+            let identity = EngineIdentity::with_ecdsa(alloc::vec![client_cert_der], client_key);
+            let client_config = client_config12(roots)
+                .configure(|opts| opts.identity = Some(alloc::sync::Arc::new(identity)));
+            let mut crng = crate::test_util::drbg(b"vectors-c", b"nonce");
+            let srng = crate::test_util::drbg(b"vectors-s", b"nonce");
+            let mut client = ClientConnection12::new(client_config, loopback(), &mut crng).unwrap();
+            let mut server = ServerConnection12::new(server_config, srng);
+            let mut replaced = false;
+            let result = pump12_with(&mut client, &mut server, |from_server, flight| {
+                if from_server == by_server && !replaced {
+                    let message = if by_server { 12 } else { 15 };
+                    replaced = replace_signature(flight, message, vector);
+                }
+            });
+            assert!(replaced);
+            assert_eq!(result, Err((by_server, expected.clone())), "{vector:?}");
+            let sent = if by_server {
+                client.write_tls()
+            } else {
+                server.write_tls()
+            };
+            assert_eq!(sent, [21, 3, 3, 0, 2, 2, *alert]);
+        }
+    }
 }

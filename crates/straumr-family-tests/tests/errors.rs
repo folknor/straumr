@@ -113,6 +113,7 @@ fn every_public_error_can_be_sent_and_shared() {
     error::<straumr_tls::tls::VerifierUnavailable>();
     error::<straumr_tls::tls::SignerFailure>();
     error::<straumr_tls::x509::CrlError>();
+    error::<straumr_tls::x509::CtLogError>();
     error::<straumr_tls::x509::Error>();
     error::<straumr_tls::x509::ocsp::OcspCheckError>();
 

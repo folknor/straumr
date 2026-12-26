@@ -163,6 +163,32 @@ fn loopback_draws_signing_randomness_from_the_supplied_rng() {
     }
 }
 
+/// A certificate that would be refused costs no key, whatever the RNG would say.
+#[test]
+fn loopback_identities_are_for_a_time_that_comes() {
+    struct Untouched;
+    impl CryptoRng for Untouched {}
+    impl RngCore for Untouched {
+        fn try_fill_bytes(&mut self, _: &mut [u8]) -> Result<(), RngError> {
+            panic!("nothing is drawn");
+        }
+    }
+    let never = Validity::new(Time::from_unix(2), Time::from_unix(1));
+    let set = ParameterSet::MlDsa44;
+    let refused = Certificate::loopback_server_with_rng(&never, &[], &mut Untouched);
+    assert!(matches!(refused, Err(Error::Malformed)));
+    let refused = Certificate::loopback_mldsa_with_rng(set, &never, &[], &mut Untouched);
+    assert!(matches!(refused, Err(Error::Malformed)));
+
+    let names = ["host.test", "::1"];
+    let (ec, _) = Certificate::loopback_server_with_rng(&validity(), &names, &mut rng()).unwrap();
+    let (ml, _) =
+        Certificate::loopback_mldsa_with_rng(set, &validity(), &names, &mut rng()).unwrap();
+    for cert in [ec, ml] {
+        Certificate::parse_der(cert.to_der()).unwrap();
+    }
+}
+
 #[test]
 fn mixed_issuance_and_revocation() {
     let ca = DistinguishedName::common_name("authority");
@@ -386,7 +412,7 @@ fn external_issuance_binds_the_algorithm_and_the_exact_signed_bytes() {
         let alg = SignatureAlgId::MlDsa(set);
         let cert = Certificate::prepare(alg, &ca, &ee, &public, &validity(), 2, &[]).unwrap();
         let sig = sign(cert.tbs(), change);
-        let leaf = cert.finish(&sig);
+        let leaf = cert.finish(&sig).unwrap();
         let result = verifier.verify_server_path(&[leaf.to_der().to_vec()], &now);
         assert_eq!(
             result
@@ -408,7 +434,7 @@ fn external_issuance_binds_the_algorithm_and_the_exact_signed_bytes() {
             .prepare(alg)
             .unwrap();
         let sig = sign(response.tbs(), change);
-        let response = response.finish(&sig);
+        let response = response.finish(&sig).unwrap();
         assert_eq!(
             response
                 .verify_signature_with_policy(&public, &policy)

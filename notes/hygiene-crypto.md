@@ -31,13 +31,13 @@ The entries were written while this was part of `straumr-tls`. Paths under `tls/
 
 *From `tls-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
 
-`linux_getrandom.rs` holds 414 lines of assembly for four architectures. `rustix`
-is already an unconditional dependency of this crate on Unix, for `event`, and has
-`rustix::rand::getrandom` behind its `rand` feature, for every Linux architecture
-and for Android. The file's own comment on `r7` says that it repeats the
-workaround of `rustix` and `linux-raw-sys`. `notes/todo.md` lists this as an idea.
-It is listed here because the existing dependency removes the usual reason
-against it.
+`linux_getrandom.rs` holds the system call in assembly for four architectures. `rustix`
+has `rustix::rand::getrandom` behind its `rand` feature, for every Linux architecture
+and for Android, and the workspace already depends on it: `straumr-tls` takes it
+unconditionally on Unix. `straumr-crypto`, where this file is, does not depend on it,
+so for that crate it would be a new dependency. The file's own comment on `r7` says
+that it repeats the workaround of `rustix` and `linux-raw-sys`. `notes/todo.md` lists
+this as an idea.
 
 The same file states ENOSYS, EINTR and the syscall numbers itself, and
 `urandom_fd_is_cloexec` in `rng/mod.rs` declares `fcntl` by hand with the comment
@@ -293,7 +293,7 @@ Bench: N/A
 `rsa`, `ec` and `mldsa` have an `Error` enum each, `ec::x25519` has
 `X25519Error`, a one-variant enum outside `ec::Error`, and `mlkem` a unit struct.
 Display texts of `ec::Error` say "ECDSA" for a type that ECDH returns as well. No
-harm, but BUG-016, TLS-005 and TLS-008 come from each module deciding alone.
+harm, but TLS-005 and TLS-008 come from each module deciding alone.
 
 Bench: N/A
 
@@ -380,8 +380,9 @@ which does not exist), `Uint::reduce`, `BoxedUint::divrem` and
 `BoxedMontModulus::sub_mod`.
 
 The compiler cannot say so, because `bignum` is a `pub mod`. No crate in the
-workspace uses `straumr_tls::bignum`. The brief is right that public items are not
-dead for lack of a caller here. But a TLS crate that publishes a general big
+workspace outside `straumr-crypto` uses `straumr_crypto::bignum` but tests, for
+`BoxedUint`. The brief is right that public items are not
+dead for lack of a caller here. But a cryptography crate that publishes a general big
 integer library is a decision someone should make, and it costs: this code is
 maintained, documented at length and audited as if signatures ran on it.
 

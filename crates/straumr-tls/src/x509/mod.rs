@@ -67,7 +67,7 @@ pub use ocsp::{
     OcspResponseBuilder, OcspResponseStatus, OcspSigner, OcspSingleResponse, PreparedOcsp,
     VerifiedStaple,
 };
-pub use sct::{CtLog, MAX_SCTS, Sct, SctVerification, SctVersion};
+pub use sct::{CheckedScts, CtLog, CtLogError, ListedSct, MAX_SCTS, Sct, SctVerification};
 pub use serial::SerialNumber;
 pub use sigalg::{SignatureAlgorithmIdentifier, SignatureParams};
 pub use signer::{CertSigner, SignatureAlgId};
@@ -85,6 +85,8 @@ pub enum Error {
     Rsa(straumr_crypto::rsa::Error),
     /// Elliptic curve encoding or key validation failed.
     Ec(straumr_crypto::ec::Error),
+    /// An ML-DSA signature is malformed or failed verification.
+    MlDsa(straumr_crypto::mldsa::Error),
     /// Key generation, nonce generation or signing failed to obtain randomness
     /// or exhausted its retries.
     Entropy(straumr_crypto::rng::RngError),
@@ -103,11 +105,9 @@ pub enum Error {
     UnsupportedName,
     /// A signature failed verification.
     Verification,
-    /// The certificate is outside its validity period (`notBefore`/`notAfter`).
-    Expired,
 }
 
-/// A bound on what this crate reads of one certificate, request or CRL.
+/// A bound on what this crate reads of one certificate, request, CRL or list of SCTs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ParseLimit {
@@ -118,6 +118,8 @@ pub enum ParseLimit {
     CertificatePolicies,
     /// Pairs of `policyMappings`, 256.
     PolicyMappings,
+    /// Entries of a list of signed certificate timestamps, [`MAX_SCTS`].
+    Scts,
 }
 
 impl From<straumr_crypto::der::Error> for Error {
@@ -156,18 +158,19 @@ impl core::fmt::Display for Error {
             }
             Error::Ec(_) => f.write_str("an elliptic curve key or signature cannot be used"),
             Error::Rsa(_) => f.write_str("an RSA key or signature cannot be used"),
+            Error::MlDsa(_) => f.write_str("an ML-DSA signature cannot be used"),
             Error::UnsupportedAlgorithm => f.write_str("unsupported X.509 algorithm"),
             Error::Malformed => f.write_str("malformed X.509 structure"),
             Error::LimitExceeded(limit) => f.write_str(match limit {
                 ParseLimit::Extensions => "more X.509 extensions than are read",
                 ParseLimit::CertificatePolicies => "more certificate policies than are read",
                 ParseLimit::PolicyMappings => "more policy mappings than are read",
+                ParseLimit::Scts => "more signed certificate timestamps than are read",
             }),
             Error::UnsupportedName => {
                 f.write_str("a name is of a form, or has a type of value, that is not supported")
             }
             Error::Verification => f.write_str("X.509 signature verification failed"),
-            Error::Expired => f.write_str("X.509 certificate outside its validity period"),
         }
     }
 }
@@ -178,6 +181,7 @@ impl core::error::Error for Error {
             Self::Der(cause) => Some(cause),
             Self::Rsa(cause) => Some(cause),
             Self::Ec(cause) => Some(cause),
+            Self::MlDsa(cause) => Some(cause),
             Self::Entropy(cause) => Some(cause),
             _ => None,
         }

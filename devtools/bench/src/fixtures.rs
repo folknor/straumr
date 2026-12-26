@@ -203,7 +203,7 @@ impl Key {
                     prepared.tbs(),
                 )
                 .map_err(failed("ML-DSA signature"))?;
-            return Ok(prepared.finish(&signature));
+            return prepared.finish(&signature).map_err(failed("certificate"));
         }
         Certificate::issue_with_extensions(
             &self.signer(),

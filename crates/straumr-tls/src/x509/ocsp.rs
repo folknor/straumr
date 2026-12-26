@@ -499,6 +499,9 @@ impl OcspResponse {
             None
         };
         bocsp.finish()?;
+        if signature.is_empty() {
+            return Err(Error::Malformed);
+        }
         Ok(BasicParts {
             tbs,
             sig_algid,
@@ -769,7 +772,10 @@ impl OcspResponse {
                 straumr_crypto::keys::spki_key_bits(issuer_spki_der).map_err(Error::Der)?,
             )?
             .into_iter()
-            .map(|row| check_current(&row, opts).map(|()| row.status))
+            .map(|row| {
+                let window = (&row.this_update, row.next_update.as_ref());
+                check_current(window, opts.max_age, opts.now).map(|()| row.status)
+            })
             .reduce(|kept, next| {
                 if weight(&next) > weight(&kept) {
                     next
@@ -849,20 +855,22 @@ impl OcspResponse {
     }
 }
 
-/// Whether a row speaks about the time of the check.
+/// Whether a row speaks about the time of the check, by its `thisUpdate` and
+/// `nextUpdate`.
 ///
 /// RFC 6960 §3.2 requires a stated nextUpdate to be later than now. The
 /// caller's max_age supplies an inclusive ceiling only when the response omits
 /// nextUpdate. Dates are validated during decoding. Pre-epoch dates are refused
 /// here since the age policy uses unsigned seconds.
 fn check_current(
-    row: &OcspSingleResponse,
-    opts: &OcspCheckOptions<'_>,
+    (this_update, next_update): (&Time, Option<&Time>),
+    max_age: Option<u64>,
+    now: &Time,
 ) -> Result<(), OcspCheckError> {
     let seconds = |time: &Time| time.to_unix_checked().ok_or(OcspCheckError::InvalidTime);
-    let now = seconds(opts.now)?;
-    let start = seconds(&row.this_update)?;
-    let end = match (&row.next_update, opts.max_age) {
+    let now = seconds(now)?;
+    let start = seconds(this_update)?;
+    let end = match (next_update, max_age) {
         (Some(next), _) => Bound::Excluded(seconds(next)?),
         (None, Some(max_age)) => Bound::Included(start.saturating_add(max_age)),
         (None, None) => Bound::Unbounded,
@@ -871,7 +879,7 @@ fn check_current(
         Ok(())
     } else if now < start {
         Err(OcspCheckError::FutureThisUpdate)
-    } else if row.next_update.is_some() {
+    } else if next_update.is_some() {
         Err(OcspCheckError::Stale)
     } else {
         Err(OcspCheckError::MaxAgeExceeded)
@@ -1124,6 +1132,10 @@ impl OcspResponseBuilder {
     /// Starts a builder for a `(leaf, issuer)` pair with status `Good`.
     /// Defaults: SHA-1 CertID hashes, byKey responderID, `producedAt =
     /// this_update`.
+    ///
+    /// It is [`Error::Malformed`], here as in [`revoked`](Self::revoked), if
+    /// `next_update` is not after `this_update` or that is before 1970: no check
+    /// at any time would take such a status.
     pub fn good(
         leaf: &Certificate,
         issuer: &Certificate,
@@ -1161,6 +1173,8 @@ impl OcspResponseBuilder {
         next_update: Option<Time>,
         status: OcspCertStatus,
     ) -> Result<Self, Error> {
+        check_current((&this_update, next_update.as_ref()), None, &this_update)
+            .map_err(|_| Error::Malformed)?;
         Ok(OcspResponseBuilder {
             id: CertId::new(leaf, issuer)?,
             status,
@@ -1234,12 +1248,12 @@ impl OcspResponseBuilder {
         let tbs = self.build_tbs_response_data()?;
         let algid = signer.algorithm_identifier();
         let signature = signer.sign(&tbs)?;
-        Ok(PreparedOcsp {
+        PreparedOcsp {
             tbs,
             algid,
             certs: self.certs,
         }
-        .finish(&signature))
+        .finish(&signature)
     }
 
     /// Begins two-phase signing for a responder key held outside the process
@@ -1353,8 +1367,8 @@ impl PreparedOcsp {
 
     /// Assembles the final `OCSPResponse` from the externally produced
     /// `signature` (the raw `signatureValue` bytes, encoded as documented on
-    /// the [`SignatureAlgId`] variant).
-    pub fn finish(self, signature: &[u8]) -> OcspResponse {
+    /// the [`SignatureAlgId`] variant). An empty one is [`Error::Malformed`].
+    pub fn finish(self, signature: &[u8]) -> Result<OcspResponse, Error> {
         // BasicOCSPResponse SEQUENCE { tbs, sigAlg, signature, [0] certs OPTIONAL }.
         let mut bocsp = Vec::new();
         bocsp.extend_from_slice(&self.tbs);
@@ -1378,9 +1392,11 @@ impl PreparedOcsp {
         let mut out = Vec::new();
         out.extend_from_slice(&status);
         out.extend_from_slice(&encode_context(0, &response_bytes));
-        OcspResponse {
+        let response = OcspResponse {
             der: encode_sequence(&out),
-        }
+        };
+        response.basic_parts()?;
+        Ok(response)
     }
 }
 
@@ -1976,13 +1992,13 @@ mod tests {
             )
             .unwrap();
             let signature = ca.sign_pkcs1v15::<Sha512>(prepared.tbs()).unwrap();
-            let cert = prepared.finish(&signature);
+            let cert = prepared.finish(&signature).unwrap();
             let response = good()
                 .delegated_responder_cert(cert.to_der().to_vec())
                 .prepare(SignatureAlgId::RsaPkcs1Sha512)
                 .unwrap();
             let signature = key.sign_pkcs1v15::<Sha512>(response.tbs()).unwrap();
-            let response = response.finish(&signature);
+            let response = response.finish(&signature).unwrap();
             assert_eq!(
                 response.check_for_cert(&leaf, &issuer, &now).is_ok(),
                 accepted
@@ -2239,7 +2255,7 @@ mod tests {
                 .prepare(SignatureAlgId::RsaPkcs1Sha256)
                 .unwrap();
         let sig = signer.sign(prepared.tbs()).unwrap();
-        let two_phase = prepared.finish(&sig);
+        let two_phase = prepared.finish(&sig).unwrap();
 
         // RSA PKCS#1 v1.5 is deterministic → byte-identical to the one-shot path.
         assert_eq!(one_shot.to_der(), two_phase.to_der());
@@ -2346,11 +2362,15 @@ mod tests {
                 certs: Vec::new(),
             }
             .finish(&signature)
+            .unwrap()
         };
         let fine = row(good(until.clone()));
         let bad = row(revoked(until.clone()).hash_algorithm(OcspHash::Sha256));
         let stale = row(good(old.clone()));
         let was_bad = row(revoked(old));
+        let mut inverted = good(until.clone());
+        inverted.next_update = Some(Time::utc(2025, 1, 1, 0, 0, 0));
+        let inverted = row(inverted);
         let other = row(OcspResponseBuilder::revoked(
             &issuer,
             &issuer,
@@ -2377,6 +2397,7 @@ mod tests {
             (vec![&fine, &bad], Ok(taken_back.clone())),
             (vec![&stale, &bad], Ok(taken_back)),
             (vec![&fine, &stale], Err(OcspCheckError::Stale)),
+            (vec![&fine, &inverted], Err(OcspCheckError::Stale)),
             (vec![&fine, &was_bad], Err(OcspCheckError::Stale)),
             (vec![&other], Err(OcspCheckError::NoMatchingResponse)),
         ] {
@@ -2395,6 +2416,39 @@ mod tests {
                     .err()
                     .unwrap_or(OcspCheckError::NonceMissing);
                 assert_eq!(bound.err(), Some(expected));
+            }
+        }
+    }
+
+    /// A status that no check would take at any time is not begun, and none is finished
+    /// without a signature.
+    #[test]
+    fn a_response_is_signed_and_has_its_time() {
+        let (issuer, leaf, _) = issuer_and_leaf();
+        let from = Time::utc(2026, 1, 1, 0, 0, 0);
+        let before = Time::utc(2025, 12, 31, 23, 59, 59);
+        let after = Time::utc(2026, 1, 1, 0, 0, 1);
+        let (ancient, first) = (Time::utc(1969, 12, 31, 23, 59, 59), Time::from_unix(0));
+        for (this_update, next_update, fine) in [
+            (&from, None, true),
+            (&from, Some(&after), true),
+            (&from, Some(&from), false),
+            (&from, Some(&before), false),
+            (&first, None, true),
+            (&ancient, None, false),
+            (&ancient, Some(&after), false),
+        ] {
+            let (this, next) = (|| this_update.clone(), || next_update.cloned());
+            let good = OcspResponseBuilder::good(&leaf, &issuer, this(), next());
+            let revoked =
+                OcspResponseBuilder::revoked(&leaf, &issuer, this(), next(), from.clone(), None);
+            for builder in [good, revoked] {
+                let expected = (!fine).then_some(Error::Malformed);
+                assert_eq!(builder.as_ref().err(), expected.as_ref());
+                if let Ok(builder) = builder {
+                    let prepared = builder.prepare(SignatureAlgId::RsaPkcs1Sha256).unwrap();
+                    assert_eq!(prepared.finish(&[]).err(), Some(Error::Malformed));
+                }
             }
         }
     }
@@ -2420,6 +2474,7 @@ mod tests {
                 certs: Vec::new(),
             }
             .finish(&signature)
+            .unwrap()
         };
         let v1 = encode_integer(&[0]);
         assert_eq!(
@@ -2963,7 +3018,7 @@ mod tests {
                 .unwrap();
             prepared.tbs[offset + 4..offset + 6].copy_from_slice(b"13");
             let signature = signer.sign(prepared.tbs()).unwrap();
-            let resp = prepared.finish(&signature);
+            let resp = prepared.finish(&signature).unwrap();
             assert_eq!(
                 resp.check_for_cert(&leaf, &issuer, &now),
                 Err(OcspCheckError::X509(Error::Malformed))

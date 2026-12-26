@@ -86,7 +86,6 @@ REQUIRED = {
 
 # The tests that exist only with `straumr_probe`.
 PROBE = [
-    "straumr-tls::probe a_client_with_a_wrong_key_without_primes_sends_the_alert_alone",
     "straumr-tls::probe a_level_ends_with_what_ran_under_it",
     "straumr-tls::probe deterministic_pss_issuance_does_not_repeat_the_blinding",
 ]

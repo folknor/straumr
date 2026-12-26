@@ -173,8 +173,9 @@ fn tls12_application_data_both_directions() {
 /// `decrypt_error` - before any key exchange is done.
 #[test]
 fn tls12_client_polices_the_server_key_exchange_scheme() {
-    use crate::tls::Error;
-
+    let wrong = Error::PeerSignatureInvalid(crate::x509::Error::Ec(
+        straumr_crypto::ec::Error::Verification,
+    ));
     let cases: [(bool, u16, bool, Error); 7] = [
         // (server key is P-384 and not P-256, scheme, tamper signature, expected)
         // rsa_pkcs1_sha512: a TLS 1.2 pair, but not one we offer.
@@ -183,8 +184,8 @@ fn tls12_client_polices_the_server_key_exchange_scheme() {
         (true, 0x081a, false, Error::IllegalParameter),
         (true, 0x0804, false, Error::PeerMisbehaved),
         (false, 0x0807, false, Error::IllegalParameter),
-        (true, 0x0503, true, Error::DecryptError),
-        (false, 0x0403, true, Error::DecryptError),
+        (true, 0x0503, true, wrong.clone()),
+        (false, 0x0403, true, wrong),
     ];
     for (p384, scheme, tamper, expected) in cases {
         let (server_config, server_cert_der) = if p384 {
@@ -314,7 +315,7 @@ fn finished_mismatch_is_decrypt_error() {
     forged.extend_from_slice(&[0u8; 32]);
     let err = server.handle_handshake_for_test(&forged).unwrap_err();
     assert!(
-        matches!(err, Error::DecryptError),
+        matches!(err, Error::FinishedInvalid),
         "a bad Finished must be decrypt_error, got {err:?}"
     );
 }
@@ -348,7 +349,7 @@ fn tls12_finished_mismatch_is_decrypt_error() {
         }
     });
     assert!(renamed);
-    assert_eq!(result, Err((false, Error::DecryptError)));
+    assert_eq!(result, Err((false, Error::FinishedInvalid)));
     assert_eq!(server.write_tls(), [21, 3, 3, 0, 2, 2, 51]);
     assert!(!client.is_handshake_complete() && !server.is_handshake_complete());
 }

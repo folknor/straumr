@@ -3,6 +3,8 @@ use super::key::public_exponent_shape;
 use super::private_op::raw_private_checked_boxed;
 use super::{BoxedRsaPrivateKey, Error, RsaPolicy, emsa};
 use crate::bignum::BoxedUint;
+use crate::bignum::prime::TrialDivision;
+use crate::bignum::test_support::inverse_oracle::inv_mod_boxed;
 use crate::rng::{CryptoRng, RngCore};
 use alloc::{vec, vec::Vec};
 
@@ -40,15 +42,69 @@ pub(super) fn raw_input_be(k: usize, n: &BoxedUint, input: &[u8]) -> Result<Vec<
 
 /// The CRT parameters `(dP, dQ, qInv)` of RFC 8017 §3.2 -
 /// `d mod (p − 1)`, `d mod (q − 1)` and `q⁻¹ mod p` (OpenSSL's `dmp1`,
-/// `dmq1`, `iqmp`) - as the private operation uses them. `None` for a
-/// key without (usable) primes: one built with
-/// [`from_components`](BoxedRsaPrivateKey::from_components), or whose primes are
-/// degenerate (even, below 3 bits, or equal). A multi-prime key's
+/// `dmq1`, `iqmp`) - as the private operation uses them. A multi-prime key's
 /// per-prime `(dᵢ, tᵢ)` are not included.
-///
-/// These are as secret as `d`, `p` and `q`.
-pub(super) fn crt_params(key: &BoxedRsaPrivateKey) -> Option<(&BoxedUint, &BoxedUint, &BoxedUint)> {
-    key.crt.as_deref().map(|c| (&c.dp, &c.dq, &c.qinv))
+pub(super) fn crt_params(key: &BoxedRsaPrivateKey) -> (&BoxedUint, &BoxedUint, &BoxedUint) {
+    (&key.crt.dp, &key.crt.dq, &key.crt.qinv)
+}
+
+/// The modulus of `key` and its factors with the exponents `e = d = 1`. The private
+/// parts are consistent, and no parser and no policy takes the public exponent.
+pub(crate) fn with_exponent_one(key: &BoxedRsaPrivateKey) -> BoxedRsaPrivateKey {
+    let one = BoxedUint::from_u64(1);
+    let (p, q) = (key.p.clone(), key.q.clone());
+    BoxedRsaPrivateKey::from_factors(key.public.n.clone(), one.clone(), one, p, q, Vec::new())
+        .unwrap()
+}
+
+/// The components of a three-prime key: `n = p · q · r`, `e = 65537`,
+/// `d = e⁻¹ mod φ(n)`.
+pub(super) struct ThreePrime {
+    pub(super) n: BoxedUint,
+    pub(super) e: BoxedUint,
+    pub(super) d: BoxedUint,
+    pub(super) p: BoxedUint,
+    pub(super) q: BoxedUint,
+    pub(super) r: BoxedUint,
+}
+
+/// Draws three 384-bit primes from a seeded DRBG (a 1152-bit modulus,
+/// above the default parse floor so the DER parsers accept it) and
+/// derives `d`.
+pub(super) fn three_prime_components(seed: &[u8]) -> ThreePrime {
+    let mut rng = crate::test_util::drbg(seed, b"three-prime");
+    let e = BoxedUint::from_u64(65537);
+    let one = BoxedUint::from_u64(1);
+    let table = TrialDivision::new();
+    let mut draw = || super::keygen::random_prime(&mut rng, 384, &table).unwrap();
+    loop {
+        let p = draw();
+        let q = draw();
+        let r = draw();
+        let n = p.mul(&q).mul(&r);
+        let phi = p.sub(&one).mul(&q.sub(&one)).mul(&r.sub(&one));
+        if let Some(d) = inv_mod_boxed(&e, &phi) {
+            return ThreePrime { n, e, d, p, q, r };
+        }
+    }
+}
+
+impl ThreePrime {
+    pub(super) fn key(&self) -> BoxedRsaPrivateKey {
+        BoxedRsaPrivateKey::from_factors(
+            self.n.clone(),
+            self.e.clone(),
+            self.d.clone(),
+            self.p.clone(),
+            self.q.clone(),
+            vec![self.r.clone()],
+        )
+        .unwrap()
+    }
+}
+
+pub(super) fn three_prime_key(seed: &[u8]) -> BoxedRsaPrivateKey {
+    three_prime_components(seed).key()
 }
 
 /// The raw RSA private operation `c^d mod n` (RFC 8017 §5.1.2 RSADP /
@@ -60,13 +116,11 @@ pub(super) fn crt_params(key: &BoxedRsaPrivateKey) -> Option<(&BoxedUint, &Boxed
 /// is always exactly `k` octets.
 ///
 /// This is the same private operation every padded scheme on this key
-/// runs: with the primes known, Coron base blinding (`c · r^e`, the
+/// runs: Coron base blinding (`c · r^e`, the
 /// blinder derived as described in the [type docs](BoxedRsaPrivateKey), so no RNG is
 /// needed) over the CRT, with the result fault-checked by re-applying
 /// the public exponent (`m^e ≡ c mod n`) and recomputed on the
-/// full-width path if that fails. A key built with
-/// [`from_components`](BoxedRsaPrivateKey::from_components) (no primes) runs the
-/// unblinded constant-time ladder with the same public result check.
+/// full-width path if that fails.
 ///
 /// Unpadded RSA is malleable and deterministic, and decrypting
 /// attacker-chosen inputs turns this key into a signing oracle - use it

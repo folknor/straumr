@@ -85,9 +85,9 @@ re-encryption and masked selection on decapsulation.
 
 Secret EC multiplications use ladders or full table scans. Scalar sampling
 uses the constant-time range check. RSA private powers use width-bounded
-loops, masked window selection and a public-key result check. Keys with
-prime factors also use base blinding. Keys built from the modulus and
-exponents alone lack the factors needed by this blinding implementation.
+loops, masked window selection and a public-key result check, all under
+base blinding. A private key always has the factors that the blinding needs.
+Nobody tests them for being prime, and with one that is not the result check fails.
 Variable-time public verification, parsing, public lengths, sampling retries
 and final success/failure are outside that claim. These claims describe
 source-level control flow and memory access. Compiler transformations can affect timing.

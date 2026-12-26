@@ -167,7 +167,6 @@ packages = ["straumr-tls"]
 tests = ["probe"]
 rustflags = ["--cfg", "straumr_probe"]
 only = [
-    "a_client_with_a_wrong_key_without_primes_sends_the_alert_alone",
     "a_level_ends_with_what_ran_under_it",
     "deterministic_pss_issuance_does_not_repeat_the_blinding",
     "mldsa_on_baseline_and_avx2_without_aes",
@@ -180,7 +179,6 @@ packages = ["straumr-tls"]
 tests = ["probe"]
 rustflags = ["--cfg", "straumr_probe"]
 only = [
-    "a_client_with_a_wrong_key_without_primes_sends_the_alert_alone",
     "a_level_ends_with_what_ran_under_it",
     "deterministic_pss_issuance_does_not_repeat_the_blinding",
     "mldsa_on_baseline_and_avx2_without_aes",
@@ -194,7 +192,6 @@ packages = ["straumr-tls"]
 tests = ["probe"]
 rustflags = ["--cfg", "straumr_probe"]
 only = [
-    "a_client_with_a_wrong_key_without_primes_sends_the_alert_alone",
     "a_level_ends_with_what_ran_under_it",
     "deterministic_pss_issuance_does_not_repeat_the_blinding",
     "mldsa_on_baseline_and_avx2_without_aes",

@@ -49,14 +49,14 @@ Bench: N/A
 *From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
 *The workspace has two entropy providers, and they already differ.*
 
-`rng/` implements the operating system's generator by hand. `straumr-ws`
+`straumr-crypto/src/rng/` implements the operating system's generator by hand. `straumr-ws`
 (`src/keys.rs`), `straumr-http` (`src/body.rs`) and `straumr-sftp`
 (`src/client.rs`) use the `getrandom` crate (0.4.4 in the root `Cargo.toml`).
 `straumr-ws` depends on `straumr-crypto` as well and takes its SHA-1 from there, so
 one WebSocket connection draws its TLS keys from one provider and its masking keys
 from the other.
 
-They have diverged. From `getrandom` 0.4.4's `src/backends.rs` against `rng/mod.rs`:
+They have diverged. From `getrandom` 0.4.4's `src/backends.rs` against `straumr-crypto/src/rng/mod.rs`:
 
 | Target | `straumr_crypto::rng::OsRng` | `getrandom` |
 |---|---|---|
@@ -89,7 +89,7 @@ ban of the losing crate in `deny.toml`.
 
 - straumr-crypto: trait `EntropySource`, `rng::OsRng` with its own system calls. The
   proxy uses it.
-- straumr-ws (`keys.rs`): `Fn(&mut [u8]) -> Result<(), WsError>` over `getrandom`.
+- straumr-ws (`keys.rs`): `Fn(&mut [u8]) -> Result<(), EntropyError>` over `getrandom`.
 - straumr-sftp (`client.rs`): `Fn(&mut [u8]) -> Result<()>` over `getrandom`.
 - straumr-http (`body.rs`, `Multipart::finish`): `getrandom` directly. Its
   injection point is a salt, not a source.
@@ -105,11 +105,11 @@ dependency rule in `scripts/check_workspace.py` (no `getrandom` outside
 straumr-sftp).
 
 *From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-*Entropy: the same eight lines in three crates, and here the cause is lost.*
+*Entropy: the same few lines in three crates, and here the cause is lost.*
 
 The default source in `Client::start`, `fill_entropy` in straumr-ws and `finish` in
 straumr-http's `body.rs` are each `getrandom::fill`, an event, and an error.
-straumr-http keeps the cause (`Unbuilt::Random`). This crate and straumr-ws drop it with
+straumr-http keeps the cause (`Unbuilt::Random`), and straumr-ws keeps it too. This crate drops it with
 `|_|`, so `source()` of `Error::RandomUnavailable` is empty. Rule 7 of the error model says
 that a cause survives.
 
@@ -212,9 +212,6 @@ match.
   length.
 - `ServerTaskPanicked` has no fields. The two sites in `Server::run` get a `JoinError`
   from a `JoinSet`, whose task id could be mapped to a connection.
-- `ServerPollWorkerSpawnFailed { kind }` means two things. In `Poller::start` it is the
-  poller's own thread, and `serve()` fails. In `spawn_failed` it is a worker for one
-  connection, and is retried. Same name, same level.
 - `ServerAcceptRetry { kind }` and `ServerRejected { id }` drop the `listener` that the
   `ListenerEvent` beside them has (`ListenerEvent::diagnostic` in `events.rs`, which is
   another hunter's).
@@ -745,7 +742,7 @@ Bench: PARTLY - `brokkr bench server-idle --server callback --state idle,sync`, 
 *From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
 *Two calendars and two Base64 encoders in the family.*
 
-`x509/time.rs` and `straumr-http-core/src/date.rs` both have Hinnant's `days_from_civil` and `civil_from_days`, for `i64` and `i32` years. `der/pem.rs`
+`x509/time.rs` and `straumr-http-core/src/date.rs` both have Hinnant's `days_from_civil` and `civil_from_days`, for `i64` and `i32` years. `straumr-crypto/src/der/pem.rs`
 has Base64, `straumr-ws/src/keys.rs` its own encoder, and straumr-http, straumr-proxy and straumr-server depend on the `base64` crate.
 straumr-tls and straumr-http-core do not depend on each other, and should not for this. straumr-tls does depend on
 straumr-time, whose job is "what a timeout means". So for the calendar there is either a small home in straumr-time, or two copies with a reason.
@@ -899,8 +896,8 @@ Bench: N/A
 *From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
 *Labels of PEM, and five scanners for its markers.*
 
-`"PRIVATE KEY"` is spelled in `ec/boxed.rs`, `ec/x25519.rs`, `rsa/codec.rs`, `keys/private.rs` (with the full header line again beside it),
-and `straumr-server/src/tls.rs`; `"ENCRYPTED PRIVATE KEY"` in `pbes2.rs` and `keys/private.rs`; `"EC PRIVATE KEY"`, `"RSA PRIVATE KEY"`
+`"PRIVATE KEY"` is spelled in `straumr-crypto/src/ec/boxed.rs`, `straumr-crypto/src/ec/x25519.rs`, `straumr-crypto/src/rsa/codec.rs`, `straumr-crypto/src/keys/private.rs` (with the full header line again beside it),
+and `straumr-server/src/tls.rs`; `"ENCRYPTED PRIVATE KEY"` in `pbes2.rs` and `straumr-crypto/src/keys/private.rs`; `"EC PRIVATE KEY"`, `"RSA PRIVATE KEY"`
 and `"CERTIFICATE"` in both crates.
 
 Worse is the finding of blocks, since `pem_decode` handles one block of one label:
@@ -916,7 +913,7 @@ The rule that `roots.rs` thought through for trust anchors does not hold for cer
 "whatever private key is in this PEM" (PKCS#8, SEC1, PKCS#1) exists only in straumr-server, although `AnyPrivateKey` calls itself
 the way to "load whatever key is in this file". Move: a sans-IO `pem::blocks(&str)` iterator of `(Label, Result<body>)` with the
 rule of `roots.rs`, an `enum Label`, and `AnyPrivateKey::from_pem`. Enforce: yes, a text rule for `-----BEGIN` outside
-`der/pem.rs`, tests skipped, over `crates/*/src`.
+`straumr-crypto/src/der/pem.rs`, tests skipped, over `crates/*/src`.
 
 *From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
 *PEM is split in `roots.rs`, beside the decoder.*
@@ -933,17 +930,17 @@ The `tls-x509` reading lists the scanners of markers. From this side the wish is
 a public `add_pem_bundle(&str) -> report`, on the one iterator over blocks that `add_file` would
 use as well.
 
-Enforce: a textlint on `-----BEGIN ` outside `der/pem.rs`.
+Enforce: a textlint on `-----BEGIN ` outside `straumr-crypto/src/der/pem.rs`.
 
 *From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
 *PEM labels are literals at every use.*
 
-`"PRIVATE KEY"` is spelled in `rsa/codec.rs` (three times), `ec/boxed.rs` (twice),
-`ec/x25519.rs` (twice) and `keys/private.rs`. `"RSA PRIVATE KEY"` is in
-`rsa/codec.rs` three times, `"EC PRIVATE KEY"` in `ec/boxed.rs` twice.
-`"ENCRYPTED PRIVATE KEY"` is a constant in `der/pkcs8/pbes2.rs` and a literal in
-`keys/private.rs`. Some labels are constants already (`PUBLIC_LABEL` in
-`rsa/codec.rs`, `SPKI_LABEL` in `keys/public.rs`).
+`"PRIVATE KEY"` is spelled in `straumr-crypto/src/rsa/codec.rs` (three times), `straumr-crypto/src/ec/boxed.rs` (twice),
+`straumr-crypto/src/ec/x25519.rs` (twice) and `straumr-crypto/src/keys/private.rs`. `"RSA PRIVATE KEY"` is in
+`straumr-crypto/src/rsa/codec.rs` three times, `"EC PRIVATE KEY"` in `straumr-crypto/src/ec/boxed.rs` twice.
+`"ENCRYPTED PRIVATE KEY"` is a constant in `straumr-crypto/src/der/pkcs8/pbes2.rs` and a literal in
+`straumr-crypto/src/keys/private.rs`. Some labels are constants already (`PUBLIC_LABEL` in
+`straumr-crypto/src/rsa/codec.rs`, `SPKI_LABEL` in `straumr-crypto/src/keys/public.rs`).
 
 The rule for recognising a document has already diverged:
 
@@ -958,14 +955,14 @@ which takes it for PKCS#8 and reports a bare PEM error.
 
 An enum `PemLabel` taken by `pem_encode` and `pem_decode`, and one `pem_kind(text)`
 in `der`, would fix both. Enforceable by the signature, or by a text rule on
-`"[A-Z ]*PRIVATE KEY"` outside `der/pem.rs`.
+`"[A-Z ]*PRIVATE KEY"` outside `straumr-crypto/src/der/pem.rs`.
 
 *From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
 *The PEM grammar of a chain is parsed here.*
 
 `Identity::from_pem` splits on
 `-----END CERTIFICATE-----` and selects key labels itself, since `pem_decode` in
-`straumr-tls` takes one block. `RootCertStore::add_pem` there takes one certificate as well, so
+`straumr-crypto` takes one block. `RootCertStore::add_pem` of `straumr-tls` takes one certificate as well, so
 whoever has a bundle of roots has to write the same split again. An iterator over blocks belongs
 in `der/pem.rs`, for both.
 
@@ -1070,10 +1067,11 @@ function. Enforced by: a textlint for `Time::utc(2024, 1, 1` outside the two hel
 *From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
 *Test keys and dates are set up again in each file.*
 
-`test_util::rsa_test_key_a` and `rsa_test_key_b` in `lib.rs` load the two RSA test keys. `crl.rs` and `ocsp.rs` each have `rsa_a` and `rsa_b`
+`test_util::rsa_test_key_a` and `rsa_test_key_b` in `straumr-crypto/src/test_util.rs`, which the unit tests of straumr-tls
+compile in by path, load the two RSA test keys. `crl.rs` and `ocsp.rs` each have `rsa_a` and `rsa_b`
 with their own `include_str!`, `tls/pki/crls.rs` one more, and `tls/pki/revocation.rs` three inline. (`sct.rs` calls the shared one, then encodes and decodes the
 key to get a copy, though the type is `Clone`.) `fn validity()` from 2024 to 2034 is written eight times. Nobody compares it with the real clock as far as I saw, so
-2034 is no deadline. Move: `test_util`. Enforce: yes, a text rule that `testdata/rsa2048_test_` occurs in `src/lib.rs` only.
+2034 is no deadline. Move: `test_util`. Enforce: yes, a text rule that, in the unit tests, `testdata/rsa2048_test_` occurs in `test_util.rs` only.
 
 *From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
 *The limit of 825 days on macOS is known to three test files.*

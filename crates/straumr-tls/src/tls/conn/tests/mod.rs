@@ -242,31 +242,52 @@ fn pump12_with(
 /// Rewrites the `SignatureAndHashAlgorithm` of the first handshake
 /// message of type `msg_type` in a plaintext flight - `ServerKeyExchange`
 /// (12) or `CertificateVerify` (15) - to `scheme`, and flips a bit in
-/// the middle of the signature when `tamper_sig`. One handshake message
-/// per record, as the engines write them. `false` when no such message
+/// the middle of the signature when `tamper_sig`. `false` when no such message
 /// is in the flight.
 fn patch_signature(flight: &mut [u8], msg_type: u8, scheme: u16, tamper_sig: bool) -> bool {
+    let Some((_, at, _)) = find_signature(flight, msg_type) else {
+        return false;
+    };
+    flight[at..at + 2].copy_from_slice(&scheme.to_be_bytes());
+    if tamper_sig {
+        flight[at + 4 + 40] ^= 1;
+    }
+    true
+}
+
+/// Puts `vector` where such a message has its signature with the length in front of it,
+/// which is the last thing in it.
+fn replace_signature(flight: &mut Vec<u8>, msg_type: u8, vector: &[u8]) -> bool {
+    let Some((record, at, end)) = find_signature(flight, msg_type) else {
+        return false;
+    };
+    flight.splice(at + 2..end, vector.iter().copied());
+    let len = u16::try_from(at + 2 + vector.len() - record - 5).unwrap();
+    flight[record + 3..record + 5].copy_from_slice(&len.to_be_bytes());
+    flight[record + 7..record + 9].copy_from_slice(&(len - 4).to_be_bytes());
+    true
+}
+
+/// Where the record with that message begins, its scheme, and the end of the record. The
+/// engines write one handshake message per record.
+fn find_signature(flight: &[u8], msg_type: u8) -> Option<(usize, usize, usize)> {
     let mut i = 0;
     while i + 5 <= flight.len() {
         let len = usize::from(u16::from_be_bytes([flight[i + 3], flight[i + 4]]));
         let rec = i + 5;
         if flight[i] == 22 && flight[rec] == msg_type {
             let body = rec + 4;
-            let off = if msg_type == 12 {
+            let scheme = if msg_type == 12 {
                 // ECParameters (3) + point<1..2^8-1>, then the scheme.
                 body + 4 + usize::from(flight[body + 3])
             } else {
                 body
             };
-            flight[off..off + 2].copy_from_slice(&scheme.to_be_bytes());
-            if tamper_sig {
-                flight[off + 4 + 40] ^= 1;
-            }
-            return true;
+            return Some((i, scheme, rec + len));
         }
         i = rec + len;
     }
-    false
+    None
 }
 
 // ----- RFC 7627 Extended Master Secret -----

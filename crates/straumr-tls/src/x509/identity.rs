@@ -56,7 +56,7 @@ impl Certificate {
             serial(rng)?,
             &extensions,
         )?;
-        Ok((Self::parse_der(cert.to_der())?, key))
+        Ok((cert, key))
     }
 
     /// Creates an ML-DSA loopback certificate and key with the same SANs and
@@ -89,8 +89,7 @@ impl Certificate {
             &extensions,
         )?;
         let signature = key.try_sign(rng, prepared.tbs()).map_err(Error::Entropy)?;
-        let cert = prepared.finish(&signature);
-        Ok((Self::parse_der(cert.to_der())?, key))
+        Ok((prepared.finish(&signature)?, key))
     }
 }
 
@@ -104,8 +103,9 @@ fn loopback_extensions(
     validity: &Validity,
     extra_names: &[&str],
 ) -> Result<Vec<super::Extension>, Error> {
-    if !validity.accepts(&validity.not_before) {
-        return Err(Error::Expired);
+    // Before anything is drawn for it. It is refused on issuing in any case.
+    if !validity.is_ordered() {
+        return Err(Error::Malformed);
     }
     let mut hosts = vec!["127.0.0.1"];
     hosts.extend_from_slice(extra_names);

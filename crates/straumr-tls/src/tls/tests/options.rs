@@ -1789,16 +1789,42 @@ fn an_unreadable_stapled_crl_is_refused() {
         )
     };
 
-    let reasons: [&dyn Fn(&StoreError) -> bool; 4] = [
+    // The nextUpdate goes from after the thisUpdate, of 2030, to before it.
+    let mut inverted = {
+        let from = Time::utc(2030, 1, 1, 0, 0, 0);
+        let until = Time::utc(2031, 1, 1, 0, 0, 0);
+        s.signed(crate::x509::CrlBuilder::new(&s.ca.ca_name, from, until).unwrap())
+    };
+    let next = inverted.windows(13).position(|w| w == b"310101000000Z");
+    inverted[next.unwrap()..][..2].copy_from_slice(b"29");
+    let unsigned = {
+        use straumr_crypto::der::{Reader, encode_bit_string, encode_sequence};
+        let crl = s.crl(9);
+        let mut parts = Reader::only_sequence(&crl).unwrap();
+        let mut body = parts.read_element().unwrap().to_vec();
+        body.extend_from_slice(parts.read_element().unwrap());
+        body.extend_from_slice(&encode_bit_string(&[]));
+        encode_sequence(&body)
+    };
+    let malformed = StoreError::Crl(CrlError::Invalid(crate::x509::Error::Malformed));
+
+    let reasons: [&dyn Fn(&StoreError) -> bool; 6] = [
         &|refusal| matches!(refusal, StoreError::Crl(CrlError::Invalid(_))),
+        &|refusal| *refusal == malformed,
+        &|refusal| *refusal == malformed,
         &|refusal| matches!(refusal, StoreError::CrlAlgorithm(_)),
         &|refusal| extension(refusal, 28),
         &|refusal| extension(refusal, 99),
     ];
-    for (crl, reason) in [garbage.clone(), mismatched, scoped, critical]
-        .into_iter()
-        .zip(reasons)
-    {
+    let crls = [
+        garbage.clone(),
+        inverted,
+        unsigned,
+        mismatched,
+        scoped,
+        critical,
+    ];
+    for (crl, reason) in crls.into_iter().zip(reasons) {
         let refusal = crate::tls::CrlStore::from_staple(&crl).err().unwrap();
         assert!(reason(&refusal), "{refusal:?}");
         let expected = Error::from(Fault::from(Reason::StapledCrl(refusal.clone())));

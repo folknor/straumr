@@ -201,7 +201,7 @@ The hygiene entries whose code moves are not solved by this, and are easier in t
 randomness (CRY-001, CRY-004 to CRY-006, SHR-002), kernels (CRY-015, CRY-025, CRY-030, PERF-001), constant time and
 wiping (CRY-027, CRY-057), big integers (CRY-065, where `bignum` can become mostly private), RSA
 (CRY-047, CRY-060, CRY-066), curves (CRY-068 to CRY-072), shape (CRY-056, CRY-059, CRY-067). `hygiene-crypto.md`
-gives their paths in the new crate. Entries that meet the border: BUG-016, CRY-033, TLS-001, TLS-002, TLS-005, TLS-008, TLS-022, TLS-023.
+gives their paths in the new crate. Entries that meet the border: CRY-033, TLS-001, TLS-002, TLS-005, TLS-008, TLS-022, TLS-023.
 SHR-001 (a base crate) and wiping in `straumr-http-core` and `straumr-sftp` (SHR-024) are questions
 of their own: neither crate should depend on all of the cryptography only to wipe a buffer.
 

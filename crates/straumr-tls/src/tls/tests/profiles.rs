@@ -885,7 +885,9 @@ fn a_handshake_signature_is_one_that_was_offered() {
                 misfit.clone()
             };
             let (own, fine) = (leaf.key.as_ref(), Ok(Some(0x0503)));
-            let wrong = Err(Error::DecryptError);
+            let wrong = Err(Error::PeerSignatureInvalid(crate::x509::Error::Ec(
+                straumr_crypto::ec::Error::Verification,
+            )));
             let nothing = Err(ILLEGAL);
             let by_client = client(policy.client(versions), &roots).build().unwrap();
             let by_server = judging(policy.server(versions), &roots);
@@ -949,7 +951,9 @@ fn a_client_that_has_only_rsa_left_is_as_strict_with_it() {
         } else {
             Err(ILLEGAL)
         };
-        let wrong = Err(Error::DecryptError);
+        let wrong = Err(Error::PeerSignatureInvalid(crate::x509::Error::Rsa(
+            straumr_crypto::rsa::Error::Verification,
+        )));
         for (scheme, key, client, server) in [
             (0x0804, own, Ok(Some(0x0804)), Ok(Some(0x0804))),
             (0x0401, own, Ok(Some(0x0401)), Ok(Some(0x0401))),
@@ -1035,7 +1039,12 @@ fn a_client_that_checks_no_chain_still_checks_the_signature() {
             let judge = judge.build().unwrap();
             for (key, expected) in [
                 (&leaf.key, Ok(Some(0x0503))),
-                (&stranger.key, Err(Error::DecryptError)),
+                (
+                    &stranger.key,
+                    Err(Error::PeerSignatureInvalid(crate::x509::Error::Ec(
+                        straumr_crypto::ec::Error::Verification,
+                    ))),
+                ),
             ] {
                 let shown = Shown {
                     key: key.as_ref(),
@@ -1264,7 +1273,11 @@ fn a_signature_counts_by_scheme_key_and_version() {
                         assert_eq!(result, Ok(()), "{what}");
                         let mut broken = signed.clone();
                         *broken.last_mut().unwrap() ^= 1;
-                        assert_eq!(judge(&broken), Err(Error::DecryptError), "{what}");
+                        let result = judge(&broken);
+                        assert!(
+                            matches!(result, Err(Error::PeerSignatureInvalid(_))),
+                            "{what}: {result:?}"
+                        );
                     } else {
                         let named = matches!(
                             result,
@@ -1504,7 +1517,7 @@ fn an_ocsp_responder_has_a_key_of_the_profile() {
         };
         let prepared = good().prepare(SignatureAlgId::EcdsaSha256).unwrap();
         let signed = key.sign::<Sha256>(prepared.tbs()).unwrap().to_der();
-        let response = prepared.finish(&signed).to_der().to_vec();
+        let response = prepared.finish(&signed).unwrap().to_der().to_vec();
         cases.push((String::from("the issuer, SHA-256"), response, Ok(())));
 
         for (who, response, expected) in cases {

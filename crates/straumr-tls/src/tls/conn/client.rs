@@ -1704,7 +1704,7 @@ mod tests {
                 None
             }
         }
-        let verify_with = |time: Option<crate::x509::Time>, clock: bool| {
+        let verify_body = |time: Option<crate::x509::Time>, clock: bool, body: &[u8]| {
             let mut config = ClientConfig::trusting(roots());
             config.options().verification_time = time;
             if !clock {
@@ -1715,18 +1715,16 @@ mod tests {
             client.core.transcript.set_alg(HashAlg::Sha256);
             client.cert_chain = crate::tls::CertChain::new(alloc::vec![der.clone()]);
             client.state = State::WaitCertificateVerify;
-            // CertificateVerify { ecdsa_secp256r1_sha256, 256 zero bytes }:
-            // a scheme that cannot match the RSA leaf, so a chain that
-            // passes surfaces as `PeerMisbehaved` (a merely wrong RSA
-            // signature would itself be `DecryptError`).
-            let mut body = 0x0403u16.to_be_bytes().to_vec();
-            body.extend_from_slice(&256u16.to_be_bytes());
-            body.extend_from_slice(&[0u8; 256]);
             let mut raw = alloc::vec![hs_type::CERTIFICATE_VERIFY, 0];
             raw.extend_from_slice(&u16::try_from(body.len()).unwrap().to_be_bytes());
-            raw.extend_from_slice(&body);
-            client.on_certificate_verify(hs_type::CERTIFICATE_VERIFY, &body, &raw)
+            raw.extend_from_slice(body);
+            client.on_certificate_verify(hs_type::CERTIFICATE_VERIFY, body, &raw)
         };
+        // CertificateVerify { ecdsa_secp256r1_sha256, 256 zero bytes }:
+        // a scheme that cannot match the RSA leaf, so a chain that
+        // passes surfaces as `PeerMisbehaved`.
+        let misfit = [&[4, 3, 1, 0][..], &[0; 256]].concat();
+        let verify_with = |time, clock| verify_body(time, clock, &misfit);
         let verify = |time| verify_with(time, true);
         let pinned = Some(crate::x509::Time::utc(2025, 6, 1, 0, 0, 0));
         let with_time = verify(pinned.clone());
@@ -1743,9 +1741,24 @@ mod tests {
             Some(Error::NoVerificationTime)
         );
         assert!(matches!(
-            verify_with(pinned, false),
+            verify_with(pinned.clone(), false),
             Err(Error::PeerMisbehaved)
         ));
+
+        // The vector of the signature belongs to the message, and what is in it does not.
+        let length = straumr_crypto::rsa::Error::InvalidLength;
+        let invalid = Error::PeerSignatureInvalid(crate::x509::Error::Rsa(length));
+        for (vector, expected, alert) in [
+            (&[0, 0][..], invalid.clone(), 51),
+            (&[0, 1, 0], invalid, 51),
+            (&[0, 1], Error::Decode, 50),
+            (&[0, 0, 1], Error::Decode, 50),
+        ] {
+            let body = [&[8, 4], vector].concat();
+            let error = verify_body(pinned.clone(), true, &body).unwrap_err();
+            assert_eq!(error, expected, "{vector:?}");
+            assert_eq!(error.alert().as_u8(), alert);
+        }
     }
 
     /// The manual EncryptedExtensions walk caps the extension count at

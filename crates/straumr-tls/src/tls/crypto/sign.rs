@@ -360,9 +360,10 @@ pub(crate) fn sign_client_certificate_verify(
 ///   `rsaEncryption`, `rsa_pss_pss_*` for one certified as `id-RSASSA-PSS`.
 /// * [`Error::DisallowedSignature`]: `policy` permits this algorithm not at all, or
 ///   not with this key. It names what would have to be permitted.
-/// * [`Error::Decode`]: the signature is malformed.
-/// * [`Error::DecryptError`]: it is not the signature (RFC 5246 §7.2.2, RFC 8446
-///   §4.4.3).
+/// * [`Error::PeerSignatureInvalid`] (`decrypt_error`): it is not the signature, whether
+///   it is malformed or another one (RFC 5246 §7.2.2, RFC 8446 §4.4.3). To the
+///   message it is an opaque vector, and that has been decoded when it gets here, so
+///   nothing is a `decode_error` any more. The source tells the two apart.
 pub(crate) fn verify_signature(
     version: ProtocolVersion,
     scheme: SignatureScheme,
@@ -380,10 +381,7 @@ pub(crate) fn verify_signature(
     match find_by_id(algorithm).verify(key, message, signature) {
         Ok(()) => Ok(()),
         Err(X509Error::UnsupportedAlgorithm) => Err(Error::PeerMisbehaved),
-        Err(X509Error::Malformed | X509Error::Ec(straumr_crypto::ec::Error::Malformed)) => {
-            Err(Error::Decode)
-        }
-        Err(_) => Err(Error::DecryptError),
+        Err(cause) => Err(Error::PeerSignatureInvalid(cause)),
     }
 }
 
@@ -569,7 +567,7 @@ mod tests {
             let other = certificate_verify_content(false, &[0x5a; 32]);
             assert!(matches!(
                 verify_signature(TLS13, scheme, pk, &other, &sig, &policy),
-                Err(Error::DecryptError)
+                Err(Error::PeerSignatureInvalid(_))
             ));
             // Every other case's key must be rejected as a key/scheme
             // mismatch, not verified. The one legitimate cross-match: the
@@ -970,7 +968,9 @@ mod tests {
         *bad.last_mut().unwrap() ^= 0x01;
         assert!(matches!(
             verify_signature(TLS13, scheme, &key, &bad, sig, &policy),
-            Err(Error::DecryptError)
+            Err(Error::PeerSignatureInvalid(X509Error::Rsa(
+                straumr_crypto::rsa::Error::Verification
+            )))
         ));
 
         // Wrong scheme for an RSA key (ECDSA) is a misbehavior, not a bad sig.
@@ -1150,20 +1150,29 @@ mod tests {
 
     /// What the verifiers refuse, and how: a scheme that does not fit the key,
     /// that TLS 1.2 does not define or that has no verifier here (EdDSA) is
-    /// `PeerMisbehaved` (`illegal_parameter`); a malformed signature is
-    /// `Decode`; one that does not verify is `DecryptError` (RFC 5246 §7.2.2,
-    /// RFC 8446 §4.4.3); one the policy strikes off is `DisallowedSignature`.
+    /// `PeerMisbehaved` (`illegal_parameter`); one that does not verify is
+    /// `PeerSignatureInvalid` (RFC 5246 §7.2.2, RFC 8446 §4.4.3), of whatever kind the key
+    /// is and also if it is malformed; one the policy strikes off is
+    /// `DisallowedSignature`.
     #[test]
     fn verifiers_refuse_by_cause() {
+        use straumr_crypto::{ec, mldsa, rsa};
         let policy = SignaturePolicy::modern();
         let msg = b"client_random || server_random || ServerECDHParams";
         let p384 = crate::test_util::p384_key(b"verifier-refusals");
         let key = AnyPublicKey::Ecdsa(p384.public_key());
         let good = SignatureScheme::ECDSA_SECP384R1_SHA384;
         let sig = p384.sign::<Sha384>(msg).unwrap().to_der();
-        let rsa = crate::test_util::rsa_test_key_a();
-        let rsa = BoxedRsaPrivateKey::from_pkcs1_der(&rsa.to_pkcs1_der()).unwrap();
-        let rsa = AnyPublicKey::Rsa(rsa.public_key().clone());
+        let rsa_key = crate::test_util::rsa_test_key_a();
+        let rsa = AnyPublicKey::Rsa(rsa_key.public_key().clone());
+        let mut rng = crate::test_util::drbg(b"verifier-refusals", b"nonce");
+        let pss = SignatureScheme::RSA_PSS_RSAE_SHA256;
+        let pss_sig = sign_rsa_pss(&rsa_key, pss, msg, &mut rng).unwrap();
+        let ml = mldsa::PrivateKey::from_seed(mldsa::ParameterSet::MlDsa44, &[7; 32]);
+        let ml_sig = ml.try_sign(&mut rng, msg).unwrap();
+        let ml = AnyPublicKey::MlDsa(ml.public_key().clone());
+        let with_ml =
+            SignaturePolicy::modern().permit(crate::signature_registry::AlgorithmId::MlDsa44);
 
         for (what, version) in [("1.2", TLS12), ("1.3", TLS13)] {
             let verify =
@@ -1189,16 +1198,51 @@ mod tests {
                     "{what}: {scheme:?}"
                 );
             }
-            assert_eq!(
-                verify(good, &key, msg, &sig[..sig.len() - 1], &policy),
-                Err(Error::Decode),
-                "{what}"
-            );
-            assert_eq!(
-                verify(good, &key, b"other", &sig, &policy),
-                Err(Error::DecryptError),
-                "{what}"
-            );
+            // Of each kind: one that is cut off, none at all, and that of another message.
+            let mut kinds = Vec::from([
+                (
+                    good,
+                    &key,
+                    &sig[..],
+                    X509Error::Ec(ec::Error::Malformed),
+                    X509Error::Ec(ec::Error::Verification),
+                ),
+                (
+                    pss,
+                    &rsa,
+                    &pss_sig,
+                    X509Error::Rsa(rsa::Error::InvalidLength),
+                    X509Error::Rsa(rsa::Error::Verification),
+                ),
+            ]);
+            if version == TLS13 {
+                kinds.push((
+                    SignatureScheme::MLDSA44,
+                    &ml,
+                    &ml_sig,
+                    X509Error::MlDsa(mldsa::Error::MalformedSignature),
+                    X509Error::MlDsa(mldsa::Error::Verification),
+                ));
+            }
+            for (scheme, key, signature, malformed, wrong) in kinds {
+                let judge = |message: &[u8], signature: &[u8]| {
+                    verify(scheme, key, message, signature, &with_ml)
+                };
+                judge(msg, signature).unwrap();
+                for (message, signature, cause) in [
+                    (&msg[..], &signature[..signature.len() - 1], &malformed),
+                    (msg, &[], &malformed),
+                    (b"other", signature, &wrong),
+                ] {
+                    let error = judge(message, signature).unwrap_err();
+                    assert_eq!(error, Error::PeerSignatureInvalid(*cause), "{what}");
+                    assert_eq!(error.alert(), crate::tls::AlertDescription::DecryptError);
+                    let source = core::error::Error::source(&error).unwrap();
+                    let source = source.downcast_ref::<X509Error>().unwrap();
+                    assert_eq!(source, cause);
+                    assert!(core::error::Error::source(source).is_some());
+                }
+            }
             assert!(
                 matches!(
                     verify(good, &key, msg, &sig, &SignaturePolicy::empty()),

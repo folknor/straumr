@@ -10,9 +10,6 @@
 //! that is used up is [`RngError::RetryLimitExceeded`]. That is no test of the
 //! source: a predictable one gives a key like any other.
 
-use super::key::{
-    validate_crt_consistency, validate_private_components, validate_private_exponent,
-};
 use super::private_op::{raw_private_crt_blinded, salt_from};
 use super::{BoxedRsaPrivateKey, Error, RsaPolicy};
 use crate::bignum::inverse::inv_mod_ct_boxed;
@@ -121,7 +118,7 @@ pub(super) fn generate<R: RngCore + CryptoRng>(
         // primes it was about are gone.
         let (d, invertible) = inv_mod_ct_boxed(e, &phi);
         if invertible.declassify() {
-            let key = BoxedRsaPrivateKey::from_components_with_primes(n, e.clone(), d, p, q);
+            let key = BoxedRsaPrivateKey::from_factors(n, e.clone(), d, p, q, Vec::new())?;
             check(&key, rng)?;
             return Ok(key);
         }
@@ -129,18 +126,12 @@ pub(super) fn generate<R: RngCore + CryptoRng>(
     Err(Error::Entropy(RngError::RetryLimitExceeded))
 }
 
-/// What a parser asks of the private parts, and one private operation on the CRT path alone.
-/// Signing goes on without that path if its result is wrong, so a signature would
-/// not tell that it does not work.
+/// One private operation on the CRT path alone. Signing goes on without that path if
+/// its result is wrong, so a signature would not tell that it does not work.
 fn check(key: &BoxedRsaPrivateKey, rng: &mut impl RngCore) -> Result<(), Error> {
-    let primes = [&key.p, &key.q];
-    validate_private_exponent(&key.public.n, &key.d)?;
-    validate_private_components(&key.public.n, &primes)?;
-    validate_crt_consistency(&key.public.e, &key.d, &primes)?;
-    let crt = key.crt.as_deref().ok_or(Error::InvalidKey)?;
     let salt = salt_from(rng).map_err(Error::Entropy)?;
     let c = BoxedUint::from_u64(2);
-    let m = raw_private_crt_blinded(key, crt, 0, &salt, &c)?;
+    let m = raw_private_crt_blinded(key, 0, &salt, &c)?;
     let back = key
         .public
         .mont
@@ -268,7 +259,7 @@ mod tests {
         let key = BoxedRsaPrivateKey::try_generate(2048, &mut OsRng).unwrap();
         assert_eq!(key.modulus().bit_len(), 2048);
         assert_eq!(key.exponent(), &BoxedUint::from_u64(65537));
-        let (p, q) = key.primes().unwrap();
+        let (p, q) = key.primes();
         for prime in [p, q] {
             assert_eq!(prime.bit_len(), 1024);
             assert!(is_prime_boxed(prime, &mut OsRng, 8));
@@ -336,9 +327,7 @@ mod tests {
     fn a_key_whose_crt_path_is_wrong_is_not_handed_out() {
         let mut key = crate::test_util::rsa_test_key_a();
         check(&key, &mut OsRng).unwrap();
-        key.crt.as_deref_mut().unwrap().dp = BoxedUint::from_u64(0x1337);
-        assert_eq!(check(&key, &mut OsRng), Err(Error::InvalidKey));
-        key.crt = None;
+        key.crt.dp = BoxedUint::from_u64(0x1337);
         assert_eq!(check(&key, &mut OsRng), Err(Error::InvalidKey));
     }
 

@@ -31,7 +31,7 @@ macro_rules! entries {
                     if key.parameter_set() != ParameterSet::$set {
                         return Err(Error::UnsupportedAlgorithm);
                     }
-                    key.verify(message, signature).map_err(|_| Error::Verification)
+                    key.verify(message, signature).map_err(Error::MlDsa)
                 }
             }
         )+

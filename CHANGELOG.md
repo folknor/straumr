@@ -131,6 +131,31 @@ breaking: raise the requirements on all straumr crates together.
   `NameAttribute`, `PolicyOid` and `KeyPurpose` is `oid()`. It is shown with dots, and its `arcs()`
   gives the numbers. A `SignatureAlgorithmIdentifier` borrows its identifier from what it was read from.
   In `der`, `encode_oid` takes an `Oid`, and `Oid::from_body` replaces `parse_oid`.
+- **straumr-crypto**: **Breaking changes**: every `BoxedRsaPrivateKey` has its prime factors, so
+  `primes` returns the first two without an `Option`. Nothing published could make a key without them.
+- **straumr-tls**: **Breaking changes**: nothing is signed that this crate refuses to read. Issuing a
+  certificate, `Certificate::prepare` included, fails for a validity that ends before it begins, for
+  more than 64 extensions and for an RSA key that no reader takes, also if an extension cannot be read
+  that you made yourself. `CrlBuilder::new` and `OcspResponseBuilder` refuse a `next_update` before
+  `this_update`, the latter also one that is equal and a time before 1970. `finish` of
+  `PreparedCertificate` and `PreparedOcsp` returns a `Result`, as that of `PreparedCrl` does, and an empty
+  signature is refused. `x509::Error::Expired`, which only loopback certificates gave, is `Malformed`.
+- **straumr-tls**: A CRL whose `nextUpdate` is before its `thisUpdate`, or with an empty signature, is
+  refused when it is read, also if a server staples it. Neither could ever count.
+- **straumr-tls**: **Breaking changes**: a peer whose handshake signature does not verify is
+  `tls::Error::PeerSignatureInvalid`, with the reason as its source, and one whose Finished is wrong
+  is `FinishedInvalid`. Both were `DecryptError`. The alert is `decrypt_error` for either, now also for a
+  malformed ECDSA signature, which was `Error::Decode`. `x509::Error::MlDsa` says why an ML-DSA signature is
+  refused, where `Verification` stood for everything.
+- **straumr-tls**: **Breaking changes** for Certificate Transparency. An SCT of an unknown version no
+  longer spoils the list it is in: `parse_sct_list` returns `ListedSct`s, and verifying one gives
+  `SctVerification::UnsupportedVersion`. `Sct` is one of version 1 and has no `version`. More than 32 is
+  `Error::LimitExceeded` with `ParseLimit::Scts`. `CtLog::from_spki_der` fails with a `CtLogError` for a
+  key that no log can have, which looked like a bad signature in the certificate, and `log_id()` replaces the
+  fields. An RSA key has to have 2048 bits. The time is a `&Time`, where it was milliseconds. In place of a
+  count, `verify_embedded_scts` returns `CheckedScts` with the names of the logs that vouch for the
+  certificate, and `verify_standalone_scts` does so for a list from the TLS extension or an OCSP response.
+  Unite the two for a certificate that has both, so that no log counts twice.
 - **straumr-tls**: A certificate, CRL, OCSP response, request or PKCS#8 key with a number beyond 64 bits in
   an object identifier, such as a UUID under 2.25, is read like any other. It was refused as
   malformed, even over an extension that is not critical.

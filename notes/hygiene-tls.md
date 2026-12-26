@@ -60,8 +60,8 @@ Bench: PARTLY - `brokkr bench x509-parse --case all` and `brokkr bench crl-inges
 The comments in the first four explain at length why a duplicate must be refused ("two parsers that disagree on which copy
 wins"). The two of OCSP, also a signed object, do not do it: a response with two nonces is accepted, and `nonce()` returns
 the first. `nonce()` calls neither `ext.finish()` nor `outer_ext.finish()`. `checked_status` calls `responses()` first,
-which covers the trailing bytes but not the duplicates; a direct caller of the public `nonce()` gets neither. The CRL walkers
-compare allocated `Vec<Vec<u64>>`, the other two borrowed bytes. Move: the rewrite in TLS-002. Enforce: see TLS-002.
+which covers the trailing bytes but not the duplicates; a direct caller of the public `nonce()` gets neither.
+Move: the rewrite in TLS-002. Enforce: see TLS-002.
 
 Bench: PARTLY - `brokkr bench crl-ingest --size 5k-random,5k-reasons` (the two differ only by an extension on each entry) and `brokkr bench x509-parse --case crl,ocsp,cert-leaf-read`, wall, and kv.allocations_per_op with `--build allocations`. Missed: `nonce()`, `crl_number()`, `rebuild_tbs_without` and requests; no input has a duplicate or an empty list.
 
@@ -91,8 +91,8 @@ Bench: N/A
 *From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
 
 Read separately in `SignatureAlgorithmIdentifier::from_der`, `sigalg::algid_oid`, `uses_broken_hash`,
-`checked.rs::read_opaque_algorithm`, `keys/pss.rs::decode_hash_algid`, `from_spki_der_with_rsa_policy`, inline in
-`ocsp.rs::read_single_response`, `PrivateKeyInfo::parse`, `ParameterSet::read` in `mldsa/encoding.rs`, and three places in
+`checked.rs::read_opaque_algorithm`, `straumr-crypto/src/keys/pss.rs::decode_hash_algid`, `from_spki_der_with_rsa_policy`, inline in
+`ocsp.rs::read_single_response`, `PrivateKeyInfo::parse`, `ParameterSet::read` in `straumr-crypto/src/mldsa/encoding.rs`, and three places in
 `pbes2.rs`. `algid_oid` does not call `finish` on anything, so it accepts bytes behind the element.
 `PssParams::decode` and `sigalg::pss_uses_broken_hash` read the same `RSASSA-PSS-params` twice; there the second copy has
 a reason (it has to understand what the first refuses), and nothing but the comment keeps the two in step.
@@ -121,7 +121,7 @@ curve is written with explicit parameters, the answer is a third one,
 
 Add `ec::Error::UnsupportedCurve`, return it from all three, and map it to
 `UnsupportedAlgorithm` in `x509`. A table test over the curves in
-`testdata/ec-explicit` and their OIDs, for both parsers, would hold it.
+`straumr-crypto/testdata/ec-explicit` and their OIDs, for both parsers, would hold it.
 
 `BoxedEcdsaPrivateKey::from_pkcs8_der` has the same fault for a key of another
 type: an RSA key gives `Malformed`.
@@ -156,19 +156,13 @@ Bench: N/A
   `UnsupportedExtension` with the arcs for that, a CRL `CrlError::UnsupportedExtension`, and `OcspCheckError` has
   `ResponderCriticalExtension` for the responder's certificate. A test for CRLs even pins that "the reason never speaks of an
   algorithm". For OCSP it does;
-- an unknown `responseType` in `basic_response_der`;
-- an unknown SCT version in `sct::parse_one_sct`.
-
-`Error::NameMismatch` ("X.509 certificate host name mismatch") and `Error::Expired` ("outside its validity period") are, in this
-crate's sources, only made in `identity.rs`: the first for a string that is no host name, the second for a validity that ends before
-it begins. Nothing was matched and nothing has expired. (`tls::pki` has reasons of its own for the real events.) So both variants
-have lost their event. `straumr_server::tls::Identity::self_signed` passes them on to whoever types a wrong name.
+- an unknown `responseType` in `basic_response_der`.
 
 `Certificate::verify_signature_with_policy` turns a refusal by the policy into `Error::Verification`, "signature verification
 failed", although no signature was checked. `OcspResponse::verify_signature_with_policy` tells the two apart. The CRL has
 no such method and its rustdoc sends callers off to write their own rules. Rule 4 of the error model: "could not check" is not "refused".
 
-Move: variants for the real events, and drop the two. Enforce: not mechanically, but finding TLS-006's enum removes most of the
+Move: variants for the real events. Enforce: not mechanically, but finding TLS-006's enum removes most of the
 temptation.
 
 Bench: N/A
@@ -180,13 +174,13 @@ Bench: N/A
 PKCS#8, X25519 and RSA imports keep the DER error, and an unreadable certificate in an OCSP response is told. Without a
 cause are still:
 
-- `ec/boxed.rs` and `ec/parameters.rs`: the DER or PEM error at nearly every step, so a wrong label, trailing data and
+- `straumr-crypto/src/ec/boxed.rs` and `straumr-crypto/src/ec/parameters.rs`: the DER or PEM error at nearly every step, so a wrong label, trailing data and
   a bad tag look alike. `ec::Error::InvalidInput` also covers an off-curve point, a scalar out of range, peers on
   different curves, a public key of another private key, and an explicit curve that is not supported;
-- `ec/ecdsa.rs`: a failure of the nonce generator is `InvalidInput`;
-- `mldsa/encoding.rs`: `mldsa::Error::InvalidKey` becomes `der::Error::Malformed`;
+- `straumr-crypto/src/ec/ecdsa.rs`: a failure of the nonce generator is `InvalidInput`;
+- `straumr-crypto/src/mldsa/encoding.rs`: `mldsa::Error::InvalidKey` becomes `der::Error::Malformed`;
 - `tls/crypto/sign.rs`: whatever ECDSA signing said becomes `HandshakeFailure`;
-- `der/pkcs8/pbes2.rs`: every DER and PEM error is `BadEncoding`. That a wrong password and bad padding look alike is on
+- `straumr-crypto/src/der/pkcs8/pbes2.rs`: every DER and PEM error is `BadEncoding`. That a wrong password and bad padding look alike is on
   purpose and has to stay.
 
 Move: `Der(der::Error)` and `Entropy(RngError)` in `ec::Error` and for ML-DSA, as RSA has. Then
@@ -299,7 +293,7 @@ The numbers are copied into text that nothing keeps in step: `ParseLimit` ("64 i
 ("32 is far above"). `ParseLimit` is the public answer to "how much?", and it has the number only in prose. Move: public
 associated constants, or `ParseLimit::max(self) -> usize`, which `Display` can then print (rule 6 allows numbers), and rustdoc
 that links them. Enforce: `tls-limits-owner` in `brokkr.toml` does this for the engines; its `paths` do not include `x509/`
-or `der/`. Inline numbers escape it.
+or `straumr-crypto/src/der/`. Inline numbers escape it.
 
 *From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
 *The answer to "what does this module limit or tune" is spread.*
@@ -349,7 +343,7 @@ table-driven test over all key types.
 *From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
 *There is a second PKCS#8 parser, for a reason, and with different rules.*
 
-`mldsa/encoding.rs::from_pkcs8_der` walks the envelope itself, because
+`straumr-crypto/src/mldsa/encoding.rs::from_pkcs8_der` walks the envelope itself, because
 `PrivateKeyInfo::parse` accepts attributes and forms of the public key that RFC
 9881 does not. `AnyPrivateKey::load` parses once, sees the OID, and gives the raw
 bytes to the second parser. What a v2 envelope may look like is then decided per
@@ -362,7 +356,7 @@ key type in four places:
 
 If `PrivateKeyInfo` recorded whether attributes were present and which tag the
 public key had, each type could state its rule in one line and the second walk
-would go. The duplicate has a real reason today, and the comment in `keys/private.rs`
+would go. The duplicate has a real reason today, and the comment in `straumr-crypto/src/keys/private.rs`
 gives it. What keeps the two in step is only the tests of each.
 
 Bench: PARTLY - `brokkr bench key-load --key all`, wall, and kv.allocations_per_op with `--build allocations`; mldsa65 is the key that is parsed twice, though the expansion of its seed is most of the time. Missed: which v2 envelopes are taken.
@@ -380,7 +374,7 @@ memory. All `*_pem` functions return a `String`. Reading is alike: `base64_decod
 
 Inside, two spellings of the same care exist: `Zeroizing::der_tlv` and `der_concat` (RSA, ML-DSA), whose comment says why, and the older
 `Zeroizing::new(encode_octet_string(..))` with a hand-sized `Vec` and a loop (`encode_curve_private_key`, `to_sec1_der` and
-`to_pkcs8_der` in `ec/boxed.rs`). The older one ends in a plain `encode_sequence`.
+`to_pkcs8_der` in `straumr-crypto/src/ec/boxed.rs`). The older one ends in a plain `encode_sequence`.
 
 RSA and EC keys also have `to_pkcs8_*_encrypted`; X25519 and ML-DSA do not, and their owners have to go through `pbes2::encrypt`. `AnyPrivateKey` can read
 all four and write none. Move: a `Secret` return type for all of them, the `der_*` helpers everywhere, and the writers on
@@ -390,12 +384,12 @@ all four and write none. Move: a `Secret` return type for all of them, the `der_
 *Five ways to build a PKCS#8 key, and two promises about wiping it.*
 
 The envelope (version, algorithm, OCTET STRING) is assembled in
-`rsa/codec.rs::to_pkcs8_der`, `ec/boxed.rs::to_pkcs8_der`,
+`straumr-crypto/src/rsa/codec.rs::to_pkcs8_der`, `straumr-crypto/src/ec/boxed.rs::to_pkcs8_der`,
 `der::pkcs8::encode_curve_private_key` (X25519) and
-`mldsa/encoding.rs::to_pkcs8_der`; the SEC1 form in `ec/boxed.rs` is a fifth of the
+`straumr-crypto/src/mldsa/encoding.rs::to_pkcs8_der`; the SEC1 form in `straumr-crypto/src/ec/boxed.rs` is a fifth of the
 same shape. RSA and ML-DSA use `Zeroizing::der_tlv` and `der_concat`. EC and X25519
 size a `Vec` by hand and `extend_from_slice`. All four need the same care, and the
-helpers that give it exist in `der/writer.rs`.
+helpers that give it exist in `straumr-crypto/src/der/writer.rs`.
 
 The results differ as well: ML-DSA returns `Zeroizing<Vec<u8>>`, and RSA, EC and
 X25519 return a plain `Vec<u8>` with the private key in it. Every in-crate caller

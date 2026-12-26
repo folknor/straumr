@@ -389,9 +389,6 @@ Third-party Rust dependencies (such as `rustix`, `socket2`, `tokio`,
   `ClientPolicy::public()` prefers `X25519MLKEM768` and `P-384`, but still
   allows 256-bit key exchange (`X25519`, `P-256`) unless narrowed with
   `no_256_bit_key_exchange()` or `hybrid_only()`.
-- **RSA blinding without prime factors (`straumr-crypto`):** RSA private keys
-  built from modulus and exponents alone (without prime factors) do not use
-  base blinding; see [CPU.md](../crates/straumr-crypto/CPU.md).
 - **Cleartext HTTP by default (`straumr-http`):** `Config::scheme_policy`
   defaults to `SchemePolicy::Any`. Set `SchemePolicy::HttpsOnly` or
   `SchemePolicy::HttpsOrLoopback` if cleartext HTTP should be refused.
