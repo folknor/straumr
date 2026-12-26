@@ -115,14 +115,8 @@ impl Origin {
             .filter(|c| c.route == route.key && c.opened > route.after)
     }
 
-    /// A `waiter` leaves the places alone that are offered to others.
-    fn reserve(
-        &self,
-        route: &Wanted,
-        now: Instant,
-        waiter: Option<&Waiter>,
-    ) -> Option<Reservation> {
-        self.of(route).find_map(|c| c.entry.reserve_at(now, waiter))
+    fn reserve(&self, route: &Wanted, now: Instant, claim: Claim<'_>) -> Option<Reservation> {
+        self.of(route).find_map(|c| c.entry.reserve_at(now, claim))
     }
 
     /// Whether a caller that has just found no place should not dial for one yet:
@@ -296,7 +290,7 @@ impl Pool {
         evicted: &mut bool,
     ) -> Result<Entered<'a>> {
         // Declared first, to be dropped without the lock.
-        let waiter;
+        let mut waiter = None;
         let mut origins = self.lock();
         let number = self.number(&mut origins);
         if origins.len() >= self.max_origins && !origins.contains_key(key) {
@@ -319,15 +313,22 @@ impl Pool {
         origin.last_checkout = number;
         let fell_back = origin.fell_back(&route);
         origin.prune();
-        // Before the look for a place: one that comes free right after it, on a
-        // connection over the idle limit, is then kept for us.
         // Only a dial for HTTP/2 is worth waiting for: its connection can take the
         // requests of several callers.
         let shares = self.reuses && preferred == Protocol::Http2 && !fell_back;
-        waiter = shares.then(|| origin.waiting(&route.key).join(route.after));
+        let claim = if shares { Claim::Newcomer } else { Claim::Any };
         // A place can have come free since somebody had to dial for want of one.
         // Whoever can have it neither waits for that dial nor shares its failure.
-        if let Some(reservation) = origin.reserve(&route, now, waiter.as_ref()) {
+        let mut place = origin.reserve(&route, now, claim);
+        if shares && place.is_none() {
+            // Only now, or a pump would offer places to a caller that waits for nothing,
+            // and arm a timer for each. Until here nothing is kept for us: a connection
+            // over the idle limit that comes free during the first look is gone, as if
+            // we had come a moment later. From here on it is kept.
+            let joined = waiter.insert(origin.waiting(&route.key).join(route.after));
+            place = origin.reserve(&route, now, Claim::Waiter(joined));
+        }
+        if let Some(reservation) = place {
             return Ok(Entered::Ahead(Checkout::Reused(reservation)));
         }
         let gate = shares.then(|| origin.gate(&route.key));
@@ -363,7 +364,7 @@ impl Pool {
                 let place = self
                     .lock()
                     .get(key)
-                    .and_then(|o| o.reserve(route, now, Some(waiter)));
+                    .and_then(|o| o.reserve(route, now, Claim::Waiter(waiter)));
                 if let Some(place) = place {
                     return Poll::Ready(place);
                 }
@@ -397,7 +398,7 @@ impl Pool {
                 let now = clock.now();
                 let origins = self.lock();
                 let origin = origins.get(key).ok_or_else(|| Error::invariant())?;
-                if let Some(place) = origin.reserve(route, now, Some(waiter)) {
+                if let Some(place) = origin.reserve(route, now, Claim::Waiter(waiter)) {
                     return Poll::Ready(Ok(Checkout::Reused(place)));
                 }
                 // After a fallback nobody waits for anybody.
@@ -487,7 +488,7 @@ impl Pool {
                     let reused = self
                         .lock()
                         .get(key)
-                        .and_then(|o| o.reserve(&route, now, None));
+                        .and_then(|o| o.reserve(&route, now, Claim::Any));
                     if let Some(reservation) = reused {
                         return Ok(Checkout::Reused(reservation));
                     }
@@ -527,7 +528,7 @@ impl Pool {
         let origin = origins.get_mut(key).ok_or_else(|| Error::invariant())?;
         let fell_back = origin.fell_back(&route);
         origin.prune();
-        if let Some(reservation) = origin.reserve(&route, now, None) {
+        if let Some(reservation) = origin.reserve(&route, now, Claim::Any) {
             return Ok(Checkout::Reused(reservation));
         }
         if origin.connections.len() + origin.dialing() >= self.max_connections_per_host
@@ -900,6 +901,31 @@ mod tests {
             dials.push(dial);
         }
         drop((dials, held));
+    }
+
+    /// It is offered nothing then, and no pump arms a timer for an offer that nobody
+    /// needs. The pump can run on another thread, during the checkout.
+    #[tokio::test]
+    async fn who_finds_a_place_at_once_never_waits() {
+        let cfg = Config::default();
+        let pool = Pool::new(&cfg);
+        let a = key("a.test");
+        let home = home();
+        let end = deadline();
+        let checkout = || pool.checkout(&a, Protocol::Http2, Shared, &home, 0, &end);
+        let Checkout::Dial(first) = checkout().await.unwrap() else {
+            panic!()
+        };
+        let transport =
+            Transport::origin(futures_lite::io::Cursor::new(Vec::new()), Protocol::Http2);
+        let _held = first
+            .connected(transport, &settings(&cfg), end.clock())
+            .unwrap();
+        let route = RouteKey(Shared, home.id());
+        let waiting = pool.lock().get_mut(&a).unwrap().waiting(&route);
+        let before = waiting.joined();
+        assert!(matches!(checkout().await, Ok(Checkout::Reused(_))));
+        assert_eq!(waiting.joined(), before);
     }
 
     /// Somebody has to dial for want of a place. One that comes free then is

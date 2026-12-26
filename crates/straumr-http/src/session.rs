@@ -34,7 +34,7 @@ use pipe::{Bin, Capacity, Ending, Expiry, Job, Line, Next};
 pub(crate) use pipe::{Entry, Head, Loss, Progress, Reservation, failure};
 pub(crate) use slots::{Slot, Slots};
 use waiting::Calls;
-pub(crate) use waiting::{Waiter, Waiting};
+pub(crate) use waiting::{Claim, Waiter, Waiting};
 
 mod pipe {
     //! Admission to a connection, and a single-producer, single-reader
@@ -764,14 +764,13 @@ mod pipe {
         }
         #[cfg(test)]
         pub fn reserve(&self) -> Option<Reservation> {
-            self.reserve_at(Instant::now(), None)
+            self.reserve_at(Instant::now(), Claim::Any)
         }
         /// Whether a place is free, for whomever.
         pub fn has_room(&self) -> bool {
             self.cap.lock().free() > 0
         }
-        /// A `waiter` leaves the places alone that are offered to others.
-        pub fn reserve_at(&self, now: Instant, waiter: Option<&Waiter>) -> Option<Reservation> {
+        pub fn reserve_at(&self, now: Instant, claim: Claim<'_>) -> Option<Reservation> {
             let mut shared = self.cap.lock();
             if shared.state != ConnState::Open {
                 return None;
@@ -786,16 +785,12 @@ mod pipe {
             if free == 0 {
                 return None;
             }
-            if let (Some(waiter), Some(site)) = (waiter, &shared.site)
-                && !site.waiting.take(&site.cap, free, waiter)
+            if let Some(site) = &shared.site
+                && !site.waiting.take(&site.cap, free, claim)
             {
                 return None;
             }
-            let place = self.place(&mut shared);
-            if waiter.is_none() {
-                shared.trim();
-            }
-            Some(place)
+            Some(self.place(&mut shared))
         }
         fn place(&self, shared: &mut Shared) -> Reservation {
             shared.leave_idle();
@@ -3597,7 +3592,7 @@ mod tests {
         assert_eq!(s.tick(idle).unwrap(), until(idle + timeout));
 
         // Reserved and dropped between two looks: a new idle period.
-        drop(entry.reserve_at(idle + step, None).unwrap());
+        drop(entry.reserve_at(idle + step, Claim::Any).unwrap());
         let idle = idle + step;
         assert_eq!(s.tick(idle).unwrap(), until(idle + timeout));
         assert_eq!(s.tick(idle + step).unwrap(), until(idle + timeout));
@@ -3606,7 +3601,7 @@ mod tests {
         // its request is queued. The request is served.
         let late = idle + timeout;
         let just = late - Duration::from_nanos(1);
-        let reservation = entry.reserve_at(just, None).unwrap();
+        let reservation = entry.reserve_at(just, Claim::Any).unwrap();
         assert_eq!(s.tick(late).unwrap(), never);
         let mut send = std::pin::pin!(reservation.start(
             Request::get("http://example.test/").unwrap(),

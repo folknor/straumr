@@ -134,12 +134,25 @@ impl Table {
     }
 }
 
-/// A caller that waits. What comes free from here on is kept for it, or for
+/// A caller that waits. Only one that has found no place is to become this: whoever is
+/// in the table is offered places, and the pump arms a timer for each offer, also if the
+/// caller is gone a moment later. What comes free from here on is kept for it, or for
 /// whoever is before it, until this is dropped. So keep it until the last look for
 /// a place, and drop it without the lock of the pool.
 pub(crate) struct Waiter {
     waiting: Arc<Waiting>,
     id: u64,
+}
+
+/// Who asks for a place, and so which of the free ones are there for it.
+#[derive(Clone, Copy)]
+pub(crate) enum Claim<'a> {
+    /// It cannot wait, and takes any, also one that is offered to somebody.
+    Any,
+    /// It has just come and does not wait yet. What is offered is for others.
+    Newcomer,
+    /// It takes its own offer, and leaves those to others alone.
+    Waiter(&'a Waiter),
 }
 
 /// Callers to wake, which dropping this does. That can run any code, so no lock
@@ -191,20 +204,36 @@ impl Waiting {
         self.lock().trim(cap, free);
     }
 
-    /// Whether one of the `free` places is there for `waiter`, who then takes it.
-    pub(super) fn take(&self, cap: &Weak<Capacity>, free: usize, waiter: &Waiter) -> bool {
+    /// Whether one of the `free` places, of which there is one at least, is there for
+    /// `claim`, which then takes it.
+    pub(super) fn take(&self, cap: &Weak<Capacity>, free: usize, claim: Claim<'_>) -> bool {
         let mut table = self.lock();
+        let own = match claim {
+            Claim::Any => {
+                table.trim(cap, free - 1);
+                return true;
+            }
+            Claim::Newcomer => None,
+            Claim::Waiter(waiter) => Some(waiter.id),
+        };
+        let here = |offer: &Offer| offer.cap.ptr_eq(cap);
         let others = table
             .offers
             .iter()
-            .filter(|offer| offer.cap.ptr_eq(cap) && offer.waiter != waiter.id);
+            .filter(|offer| here(offer) && Some(offer.waiter) != own);
         let there = others.count() < free;
-        if there {
+        if there && own.is_some() {
             table
                 .offers
-                .retain(|offer| offer.waiter != waiter.id || !offer.cap.ptr_eq(cap));
+                .retain(|offer| Some(offer.waiter) != own || !here(offer));
         }
         there
+    }
+
+    /// How many callers have waited so far.
+    #[cfg(test)]
+    pub(crate) fn joined(&self) -> u64 {
+        self.lock().last
     }
 
     /// The caller does not use its offer, which goes on to the next.
@@ -498,9 +527,9 @@ mod tests {
         // One that takes no part any more panics as well, and is gone.
         waiters[1].watch(&Arc::new(Bad).into());
         let [first, second, third] = waiters;
-        let taken = [&second, &third].map(|w| entry.reserve_at(Instant::now(), Some(w)));
+        let taken = [&second, &third].map(|w| look(&entry, w));
         assert!(taken.iter().all(Option::is_some));
-        let last = entry.reserve_at(Instant::now(), Some(&second));
+        let last = look(&entry, &second);
         assert!(last.is_none(), "it is offered to the first");
         let dropped = std::panic::AssertUnwindSafe(|| drop(first));
         assert!(std::panic::catch_unwind(dropped).is_err());
@@ -514,7 +543,7 @@ mod tests {
         }
     }
     fn look(entry: &Entry, waiter: &Waiter) -> Option<Reservation> {
-        entry.reserve_at(Instant::now(), Some(waiter))
+        entry.reserve_at(Instant::now(), Claim::Waiter(waiter))
     }
 
     #[test]
@@ -576,6 +605,22 @@ mod tests {
         drop(held);
         assert!(older.leaving());
         drop(late);
+    }
+
+    #[test]
+    fn a_newcomer_takes_what_is_not_offered() {
+        let route = Route::new(1);
+        let (entry, held, _line) = route.open();
+        let waiter = route.join();
+        drop(held);
+        entry.capacity().set_max(2);
+        assert_eq!(route.offers(), [waiter.id]);
+        let come = || entry.reserve_at(Instant::now(), Claim::Newcomer);
+        let _one = come().expect("one of the two is offered to nobody");
+        assert!(come().is_none());
+        assert_eq!(route.offers(), [waiter.id]);
+        assert!(look(&entry, &waiter).is_some());
+        assert_eq!(route.waiting.joined(), 1);
     }
 
     /// The one that goes has its offer from the one connection. That lowers its

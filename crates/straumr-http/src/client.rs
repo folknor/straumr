@@ -8,7 +8,7 @@ use super::*;
 use crate::limits::{BodyBudget, BodyFailure, CHUNK, DEFAULT_REPRESENTATION_LIMIT, OFFER_TIME};
 use crate::{
     body::Reader,
-    session::{self, Entry, Home, Reservation, Slot, Slots, Waiter, Waiting},
+    session::{self, Claim, Entry, Home, Reservation, Slot, Slots, Waiter, Waiting},
 };
 #[cfg(feature = "blocking")]
 use futures_lite::future::block_on;
