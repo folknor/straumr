@@ -1569,7 +1569,7 @@ mod tests {
             &signer,
             &issuer_dn,
             &leaf_dn,
-            &AnyPublicKey::Rsa(leaf_key.public_key()),
+            &AnyPublicKey::Rsa(leaf_key.public_key().clone()),
             &validity(),
             42,
             &leaf_extensions,
@@ -1964,7 +1964,7 @@ mod tests {
                 SignatureAlgId::RsaPkcs1Sha512,
                 &name,
                 &DistinguishedName::common_name("responder"),
-                &AnyPublicKey::Rsa(key.public_key()),
+                &AnyPublicKey::Rsa(key.public_key().clone()),
                 &validity(),
                 12,
                 &[
@@ -2202,7 +2202,7 @@ mod tests {
             .unwrap();
 
         // Wrong key (rsa_b vs issuer's rsa_a).
-        let wrong = AnyPublicKey::Rsa(rsa_b().public_key());
+        let wrong = AnyPublicKey::Rsa(rsa_b().public_key().clone());
         assert!(resp.verify_signature_with(&wrong).is_err());
 
         // Tamper a TBS byte → signature no longer covers it.

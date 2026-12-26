@@ -274,15 +274,7 @@ impl Certificate {
         is_ca: bool,
     ) -> Result<Certificate, Error> {
         let name = subject.to_name()?;
-        Self::issue(
-            key,
-            &name,
-            &name,
-            &key.public_key(),
-            validity,
-            serial,
-            is_ca,
-        )
+        Self::issue(key, &name, &name, key.public_key(), validity, serial, is_ca)
     }
 
     /// Issues a self-signed certificate carrying a `subjectAltName` with the

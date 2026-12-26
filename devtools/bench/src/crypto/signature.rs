@@ -180,7 +180,7 @@ static BUSY: AtomicU64 = AtomicU64::new(0);
 #[cfg(target_os = "linux")]
 fn count_busy() -> Outcome {
     straumr_diagnostics::set_observer(|event| {
-        if matches!(event, straumr_diagnostics::Event::TlsBlindingCacheBusy) {
+        if matches!(event, straumr_diagnostics::Event::RsaBlindingCacheBusy) {
             BUSY.fetch_add(1, Ordering::Relaxed);
         }
     })

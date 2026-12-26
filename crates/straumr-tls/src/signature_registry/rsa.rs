@@ -372,7 +372,7 @@ mod tests {
     }
 
     fn boxed_pk_from_rsa_test_key() -> BoxedRsaPublicKey {
-        let pk = rsa_test_key_a().public_key();
+        let pk = rsa_test_key_a().public_key().clone();
         let mut n = [0u8; 256];
         pk.modulus().write_be_bytes(&mut n);
         let mut e = [0u8; 256];

@@ -138,11 +138,10 @@ impl HashAlg {
 
     /// Computes a handshake MAC with the negotiated digest.
     pub(crate) fn hmac(self, key: &[u8], message: &[u8]) -> Secret {
-        with_suite_hash!(self, |D| Secret::new(
-            crate::Zeroizing::digest(Hmac::<D>::mac(crate::hash::HmacKey::new(key), message))
-                .bytes
-                .as_ref()
-        ))
+        with_suite_hash!(self, |D| {
+            let tag = Hmac::<D>::mac(crate::hash::HmacKey::new(key), message);
+            Secret::new(&*crate::Zeroizing::new(tag))
+        })
     }
 }
 

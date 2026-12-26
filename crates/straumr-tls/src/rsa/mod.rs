@@ -10,7 +10,6 @@ mod keygen;
 mod private_op;
 // Allocation-free: works entirely in caller-supplied buffers.
 mod emsa;
-pub(crate) use emsa::{pkcs1_fits, pss_fits};
 #[cfg(test)]
 #[path = "tests/encoding.rs"]
 mod encoding_tests;
@@ -56,7 +55,9 @@ pub struct RsaPolicy {
 // all RSA keys, and max_primes < 2 denies private key parsing but allows
 // public verification. Preserve these fail-closed policy intersections.
 impl RsaPolicy {
-    /// Modulus range supported by key generation.
+    /// The sizes that [`BoxedRsaPrivateKey::try_generate`] makes, 2048 to 8192 bits.
+    /// `max_exponent_bits` and `max_primes` are those of [`DEFAULT`](Self::DEFAULT) and
+    /// say nothing of a generated key, which has two primes.
     pub(crate) const GENERATION: Self = Self {
         min_bits: 2048,
         max_bits: 8192,

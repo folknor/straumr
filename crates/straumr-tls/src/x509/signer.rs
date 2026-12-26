@@ -2,7 +2,8 @@
 //! (PKCS#1 v1.5 or PSS), ECDSA or pure ML-DSA.
 
 use crate::algorithm_oid;
-use crate::rsa::{Mgf1Scheme, PssSalt, PssSpec};
+use crate::rng::RngCore;
+use crate::rsa::{Mgf1Scheme, PssSpec};
 use alloc::vec::Vec;
 
 use super::Error;
@@ -148,18 +149,15 @@ fn rsassa_pss_algid(hash: HashId) -> Vec<u8> {
 }
 
 /// Signs `tbs` with RSASSA-PSS over `D` and a deterministic salt as long as
-/// the digest. The salt is derived (HMAC-DRBG) from the public modulus and
+/// the digest. The salt is derived (HMAC-DRBG) from the public key and
 /// the message: PSS's security does not rest on salt secrecy or
 /// unpredictability - a verifier recovers the salt from the signature - so
-/// a public, message-bound derivation keeps PSS issuance deterministic. The
-/// blinding of the private operation has to be unpredictable, so its salt is
-/// not derived here.
+/// a public, message-bound derivation keeps PSS issuance deterministic.
 fn sign_pss_deterministic<D: Digest>(
     key: &BoxedRsaPrivateKey,
     tbs: &[u8],
 ) -> Result<Vec<u8>, Error> {
-    let modulus = key.public_key().to_pkcs1_der();
-    let seed = Sha256::digest(&modulus);
+    let seed = Sha256::digest(&key.public_key().to_pkcs1_der());
     let nonce = Sha256::digest(tbs);
     let mut drbg = crate::rng::HmacDrbg::<Sha256>::new(
         seed.as_ref(),
@@ -167,8 +165,14 @@ fn sign_pss_deterministic<D: Digest>(
         b"straumr x509 RSASSA-PSS salt",
     )
     .map_err(Error::Entropy)?;
-    let spec = PssSpec::<Mgf1Scheme<D>>::new(PssSalt::Digest);
-    Ok(spec.sign_with_public_salt(key, tbs, &mut drbg)?)
+    let mut salt = D::zeroed_output();
+    drbg.try_fill_bytes(salt.as_mut())
+        .map_err(crate::rsa::Error::Entropy)?;
+    Ok(PssSpec::<Mgf1Scheme<D>>::sign_with_salt(
+        key,
+        tbs,
+        salt.as_ref(),
+    )?)
 }
 
 /// Borrows a key to issue certificates, CRLs and OCSP responses with, e.g. via
@@ -222,9 +226,9 @@ impl CertSigner<'_> {
     /// The signer's own public key - the subject key when self-signing.
     pub fn public_key(&self) -> AnyPublicKey {
         match self {
-            CertSigner::Rsa(k) => AnyPublicKey::Rsa(k.public_key()),
+            CertSigner::Rsa(k) => AnyPublicKey::Rsa(k.public_key().clone()),
             CertSigner::RsaPss(k, hash) => {
-                AnyPublicKey::RsaPss(k.public_key(), PssRestriction::for_hash(*hash))
+                AnyPublicKey::RsaPss(k.public_key().clone(), PssRestriction::for_hash(*hash))
             }
             Self::MlDsa(k) => AnyPublicKey::MlDsa(k.public_key().clone()),
             CertSigner::Ecdsa(k) => AnyPublicKey::Ecdsa(k.public_key()),
@@ -237,6 +241,40 @@ mod tests {
     use super::*;
     use crate::ec::CurveId;
     use crate::x509::SignatureAlgorithmIdentifier;
+
+    /// Whoever issues the same certificate twice gets the same bytes, also from
+    /// another version of this crate. So the signatures are held to their digests.
+    #[test]
+    fn pss_issuance_gives_the_signatures_it_always_gave() {
+        let key = crate::test_util::rsa_test_key_a();
+        let digests = [HashId::Sha256, HashId::Sha384, HashId::Sha512].map(|hash| {
+            let signature = CertSigner::RsaPss(&key, hash).sign(b"certificate").unwrap();
+            let digest = Sha256::digest(&signature);
+            let hex = digest.iter().map(|byte| alloc::format!("{byte:02x}"));
+            hex.collect::<alloc::string::String>()
+        });
+        assert_eq!(
+            digests,
+            [
+                "a24765154c3d52d0b1b1f7e0e2f89b165aec589a292c0220be600299ad81933b",
+                "28497748a95a9567fdfb57a907bc01abb7c845ef65d2e013b03b98c9bef3a45f",
+                "9e44f9143109c3112a88e9c0799e4ca46fc65a99d198c03c04c97654da03b7a9",
+            ]
+        );
+    }
+
+    #[test]
+    fn pss_issuance_says_that_a_key_is_too_small() {
+        let key = BoxedRsaPrivateKey::from_pkcs8_pem_with_policy(
+            include_str!("../../testdata/rsa512_selfsigned_key.pem"),
+            &crate::rsa::RsaPolicy::LEGACY,
+        )
+        .unwrap();
+        assert_eq!(
+            CertSigner::RsaPss(&key, HashId::Sha256).sign(b"certificate"),
+            Err(Error::Rsa(crate::rsa::Error::MessageTooLong))
+        );
+    }
 
     #[test]
     fn ecdsa_signing_and_identifier_agree_on_every_curve() {

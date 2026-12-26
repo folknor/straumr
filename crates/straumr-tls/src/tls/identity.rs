@@ -65,7 +65,7 @@ impl SigningKey {
     /// `None` for [`SigningKey::External`], which holds no key material in-process.
     pub fn public_key(&self) -> Option<AnyPublicKey> {
         Some(match self {
-            SigningKey::Rsa(k) => AnyPublicKey::Rsa(k.public_key()),
+            SigningKey::Rsa(k) => AnyPublicKey::Rsa(k.public_key().clone()),
             SigningKey::Ecdsa(k) => AnyPublicKey::Ecdsa(k.public_key()),
             SigningKey::MlDsa(k) => AnyPublicKey::MlDsa(k.public_key().clone()),
             SigningKey::External { .. } => return None,

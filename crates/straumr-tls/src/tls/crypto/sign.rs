@@ -230,7 +230,6 @@ impl SigningKey {
         }
         match self {
             Self::Rsa(key) => {
-                let bits = key.modulus().bit_len();
                 let form = match leaf {
                     Some(LeafRsaForm::Other) => LeafRsaForm::RsaEncryption,
                     other => other.unwrap_or(LeafRsaForm::Other),
@@ -239,8 +238,9 @@ impl SigningKey {
                     .into_iter()
                     .filter(|&scheme| {
                         leaf_permits_scheme(form, scheme)
-                            && find_by_tls_scheme(version, Use::Handshake, scheme)
-                                .is_some_and(|algo| rsa_fits(Use::Handshake, algo.id(), bits, 0))
+                            && find_by_tls_scheme(version, Use::Handshake, scheme).is_some_and(
+                                |algo| rsa_fits(Use::Handshake, algo.id(), key.public_key(), 0),
+                            )
                     })
                     .collect()
             }
@@ -299,9 +299,9 @@ impl SigningKey {
                 // Check the complete encoded signature and scheme as well
                 // as the representative checked by the private operation.
                 let public = if scheme.is_rsa_pss_pss() {
-                    AnyPublicKey::RsaPss(key.public_key(), PssRestriction::Unrestricted)
+                    AnyPublicKey::RsaPss(key.public_key().clone(), PssRestriction::Unrestricted)
                 } else {
-                    AnyPublicKey::Rsa(key.public_key())
+                    AnyPublicKey::Rsa(key.public_key().clone())
                 };
                 find_by_tls_scheme(version, Use::Handshake, scheme)
                     .ok_or(Error::UnsupportedSignatureScheme(scheme))?
@@ -501,7 +501,7 @@ mod tests {
         let cases: Vec<(SigningKey, AnyPublicKey, SignatureScheme)> = alloc::vec![
             (
                 SigningKey::Rsa(rsa.clone()),
-                AnyPublicKey::Rsa(rsa.public_key()),
+                AnyPublicKey::Rsa(rsa.public_key().clone()),
                 SignatureScheme::RSA_PSS_RSAE_SHA256,
             ),
             // The same RSA key certified as `id-RSASSA-PSS` signs the
@@ -509,13 +509,16 @@ mod tests {
             // SHA-384 / SHA-512 by the SPKI's RSASSA-PSS-params.
             (
                 SigningKey::Rsa(rsa.clone()),
-                AnyPublicKey::RsaPss(rsa.public_key(), crate::keys::PssRestriction::Unrestricted),
+                AnyPublicKey::RsaPss(
+                    rsa.public_key().clone(),
+                    crate::keys::PssRestriction::Unrestricted
+                ),
                 SignatureScheme::RSA_PSS_PSS_SHA256,
             ),
             (
                 SigningKey::Rsa(rsa.clone()),
                 AnyPublicKey::RsaPss(
-                    rsa.public_key(),
+                    rsa.public_key().clone(),
                     crate::keys::PssRestriction::for_hash(HashId::Sha384),
                 ),
                 SignatureScheme::RSA_PSS_PSS_SHA384,
@@ -523,7 +526,7 @@ mod tests {
             (
                 SigningKey::Rsa(rsa.clone()),
                 AnyPublicKey::RsaPss(
-                    rsa.public_key(),
+                    rsa.public_key().clone(),
                     crate::keys::PssRestriction::for_hash(HashId::Sha512),
                 ),
                 SignatureScheme::RSA_PSS_PSS_SHA512,
@@ -613,9 +616,10 @@ mod tests {
         let rsa = crate::test_util::rsa_test_key_a();
         let rsa = BoxedRsaPrivateKey::from_pkcs1_der(&rsa.to_pkcs1_der()).unwrap();
         let policy = SignaturePolicy::modern();
-        let rsae_key = AnyPublicKey::Rsa(rsa.public_key());
-        let pss_any = AnyPublicKey::RsaPss(rsa.public_key(), PssRestriction::Unrestricted);
-        let pss_for = |hash| AnyPublicKey::RsaPss(rsa.public_key(), PssRestriction::for_hash(hash));
+        let rsae_key = AnyPublicKey::Rsa(rsa.public_key().clone());
+        let pss_any = AnyPublicKey::RsaPss(rsa.public_key().clone(), PssRestriction::Unrestricted);
+        let pss_for =
+            |hash| AnyPublicKey::RsaPss(rsa.public_key().clone(), PssRestriction::for_hash(hash));
 
         for (rsae, pss, hash) in [
             (
@@ -760,7 +764,7 @@ mod tests {
             &CertSigner::RsaPss(&rsa, HashId::Sha256),
             &name,
             &name,
-            &AnyPublicKey::RsaPss(rsa.public_key(), PssRestriction::Unrestricted),
+            &AnyPublicKey::RsaPss(rsa.public_key().clone(), PssRestriction::Unrestricted),
             &validity,
             3,
             false,
@@ -1084,7 +1088,7 @@ mod tests {
         assert_eq!(choose(&s(&[0x0403, 0x0807, 0x0809])), None);
         assert_eq!(choose(&[]), None);
 
-        let key = AnyPublicKey::Rsa(rsa.public_key());
+        let key = AnyPublicKey::Rsa(rsa.public_key().clone());
         let mut rng = HmacDrbg::<Sha256>::fixed(b"tls12-pkcs1", b"nonce", &[]);
         let msg = b"client_random || server_random || ServerECDHParams";
         let policy = SignaturePolicy::modern();
@@ -1167,7 +1171,7 @@ mod tests {
         let sig = p384.sign::<Sha384>(msg).unwrap().to_der();
         let rsa = crate::test_util::rsa_test_key_a();
         let rsa = BoxedRsaPrivateKey::from_pkcs1_der(&rsa.to_pkcs1_der()).unwrap();
-        let rsa = AnyPublicKey::Rsa(rsa.public_key());
+        let rsa = AnyPublicKey::Rsa(rsa.public_key().clone());
 
         for (what, version) in [("1.2", TLS12), ("1.3", TLS13)] {
             let verify =

@@ -60,7 +60,7 @@ impl Ps256Signer {
     /// The public half. As an [`AnyPublicKey::Rsa`] it can be compared with the key of a
     /// certificate.
     pub fn public_key(&self) -> BoxedRsaPublicKey {
-        self.0.public_key()
+        self.0.public_key().clone()
     }
 
     /// Sign the original message bytes, e.g. the ASCII JWT signing input.
@@ -157,14 +157,14 @@ mod tests {
 
     #[test]
     fn a_key_that_is_unfit_makes_no_verifier() {
-        let key = rsa_test_key_a().public_key();
+        let key = rsa_test_key_a().public_key().clone();
         let refused = |key| Ps256Verifier::new(key).err();
         let size = Error::ModulusBits {
             bits: 512,
             policy: POLICY,
         };
         assert_eq!(
-            refused(AnyPublicKey::Rsa(small().public_key())),
+            refused(AnyPublicKey::Rsa(small().public_key().clone())),
             Some(PublicKeyError::Rsa(size))
         );
         let ec = p384_key(b"ps256").public_key();
@@ -191,14 +191,14 @@ mod tests {
         assert_eq!(refused(any), None);
         // What the key is for comes before how large it is.
         let other_use = PssRestriction::for_hash(sha384);
-        let both = AnyPublicKey::RsaPss(small().public_key(), other_use);
+        let both = AnyPublicKey::RsaPss(small().public_key().clone(), other_use);
         assert_eq!(refused(both), unsupported);
     }
 
     #[test]
     fn only_ps256_verifies() {
         let key = rsa_test_key_a();
-        let verifier = Ps256Verifier::new(AnyPublicKey::Rsa(key.public_key())).unwrap();
+        let verifier = Ps256Verifier::new(AnyPublicKey::Rsa(key.public_key().clone())).unwrap();
         let good = Ps256Signer::new(key.clone()).unwrap().sign(b"m").unwrap();
         assert_eq!(verifier.verify(b"m", &good), Ok(()));
         assert_eq!(verifier.verify(b"n", &good), Err(Error::Verification));

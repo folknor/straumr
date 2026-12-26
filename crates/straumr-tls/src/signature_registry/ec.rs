@@ -257,7 +257,7 @@ mod tests {
             algo.verify(&pk, b"hi", &sig).err(),
             Some(Error::UnsupportedAlgorithm)
         );
-        let rsa = AnyPublicKey::Rsa(crate::test_util::rsa_test_key_a().public_key());
+        let rsa = AnyPublicKey::Rsa(crate::test_util::rsa_test_key_a().public_key().clone());
         for id in [
             crate::signature_registry::AlgorithmId::EcdsaSha256AnyCurve,
             crate::signature_registry::AlgorithmId::EcdsaP256Sha256,

@@ -1,7 +1,6 @@
--- rsa-public-key calls BoxedRsaPrivateKey::public_key() repeatedly on one
--- committed key. Setup loads the PKCS#1 PEM and checks its modulus size.
--- Each call clones the stored public key, including its precomputed
--- Montgomery context. The loop passes each clone through black_box and
+-- rsa-public-key clones the public half of one committed key repeatedly.
+-- Setup loads the PKCS#1 PEM and checks its modulus size.
+-- Each clone takes along the precomputed Montgomery context. The loop passes each clone through black_box and
 -- drops it, so the window includes both the copy and the drop.
 --
 -- --bits picks the modulus size. --count overrides DEFAULT_COUNT for that
@@ -28,7 +27,7 @@ function bench(params, keys)
     }):ok()
     local child = result.parse(r, { "window_ms", "count", "modulus_bits" }, keys)
     if child.count ~= tonumber(count) then
-        fail("the instrument ran " .. tostring(child.count) .. " calls, not " .. tostring(count))
+        fail("the instrument ran " .. tostring(child.count) .. " clones, not " .. tostring(count))
     end
     if child.modulus_bits ~= tonumber(keys.bits) then
         fail("the key has " .. tostring(child.modulus_bits) .. " bits, not " .. keys.bits)

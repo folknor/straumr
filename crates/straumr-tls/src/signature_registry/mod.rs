@@ -48,6 +48,7 @@ mod rsa;
 use crate::ec::CurveId;
 use crate::hash::HashId;
 use crate::keys::{AnyPublicKey, PssRestriction};
+use crate::rsa::BoxedRsaPublicKey;
 use crate::tls::ProtocolVersion;
 pub use crate::tls::codec::SignatureScheme;
 use crate::x509::{Error, SignatureParams};
@@ -391,48 +392,53 @@ pub(crate) fn operation(usage: Use, id: AlgorithmId, key: &AnyPublicKey) -> Opti
     fits.then_some(id)
 }
 
-/// RFC 8017 §§9.1.1 and 9.2. TLS and the SHAKE profiles require a
-/// digest-length salt. Parameterized X.509 PSS can use the shortest salt
-/// the issuer allows. Its exact length is checked during verification.
-pub(crate) fn rsa_fits(usage: Use, id: AlgorithmId, bits: usize, min_salt: u32) -> bool {
-    use crate::hash::{Sha1, Sha256, Sha384, Sha512};
-    use crate::rsa::{Mgf1Scheme, Pkcs1Digest, PssHasher, ShakeScheme, pkcs1_fits, pss_fits};
+/// Whether the modulus has room for a signature of the entry `id`, in the shortest form
+/// that is possible with a salt of at least `min_salt` octets. TLS and the SHAKE
+/// profiles require a digest-length salt. Parameterized X.509 PSS can use the shortest
+/// salt the issuer allows. Its exact length is checked during verification.
+pub(crate) fn rsa_fits(
+    usage: Use,
+    id: AlgorithmId,
+    key: &BoxedRsaPublicKey,
+    min_salt: u32,
+) -> bool {
+    use crate::hash::{Sha1, Sha256, Sha384, Sha512, Shake128, Shake256};
+    use crate::rsa::{Mgf1Scheme, PssHasher, PssSalt, PssSpec, ShakeScheme};
     use AlgorithmId as Id;
 
-    fn pkcs1<D: Pkcs1Digest>(bits: usize) -> bool {
-        pkcs1_fits(
-            D::DIGEST_INFO_PREFIX.len() + D::OUTPUT_LEN,
-            bits.div_ceil(8),
-        )
+    fn pss<S: PssHasher>(key: &BoxedRsaPublicKey, salt: PssSalt, min_salt: usize) -> bool {
+        let spec = PssSpec::<S>::new(salt);
+        spec.salt_len() >= min_salt && spec.fits(key)
     }
 
-    let hash = match id {
-        Id::Pkcs1Sha1 => return pkcs1::<Sha1>(bits),
-        Id::Pkcs1Sha256 => return pkcs1::<Sha256>(bits),
-        Id::Pkcs1Sha384 => return pkcs1::<Sha384>(bits),
-        Id::Pkcs1Sha512 => return pkcs1::<Sha512>(bits),
-        Id::PssRsaeSha256 | Id::PssPssSha256 => Mgf1Scheme::<Sha256>::H_LEN,
-        Id::PssRsaeSha384 | Id::PssPssSha384 => Mgf1Scheme::<Sha384>::H_LEN,
-        Id::PssRsaeSha512 | Id::PssPssSha512 => Mgf1Scheme::<Sha512>::H_LEN,
-        Id::PssShake128 => ShakeScheme::<crate::hash::Shake128>::H_LEN,
-        Id::PssShake256 => ShakeScheme::<crate::hash::Shake256>::H_LEN,
-        _ => return false,
-    };
-    let fixed = usage == Use::Handshake || matches!(id, Id::PssShake128 | Id::PssShake256);
     let Ok(min_salt) = usize::try_from(min_salt) else {
         return false;
     };
-    let salt = if fixed { hash } else { min_salt };
-    salt >= min_salt && pss_fits(hash, salt, bits.saturating_sub(1).div_ceil(8))
+    let salt = match usage {
+        Use::Handshake => PssSalt::Digest,
+        Use::Chain => PssSalt::Exact(min_salt),
+    };
+    match id {
+        Id::Pkcs1Sha1 => key.fits_pkcs1v15::<Sha1>(),
+        Id::Pkcs1Sha256 => key.fits_pkcs1v15::<Sha256>(),
+        Id::Pkcs1Sha384 => key.fits_pkcs1v15::<Sha384>(),
+        Id::Pkcs1Sha512 => key.fits_pkcs1v15::<Sha512>(),
+        Id::PssRsaeSha256 | Id::PssPssSha256 => pss::<Mgf1Scheme<Sha256>>(key, salt, min_salt),
+        Id::PssRsaeSha384 | Id::PssPssSha384 => pss::<Mgf1Scheme<Sha384>>(key, salt, min_salt),
+        Id::PssRsaeSha512 | Id::PssPssSha512 => pss::<Mgf1Scheme<Sha512>>(key, salt, min_salt),
+        Id::PssShake128 => pss::<ShakeScheme<Shake128>>(key, PssSalt::Digest, min_salt),
+        Id::PssShake256 => pss::<ShakeScheme<Shake256>>(key, PssSalt::Digest, min_salt),
+        _ => false,
+    }
 }
 
 fn has_room(usage: Use, id: AlgorithmId, key: &AnyPublicKey) -> bool {
     match key {
         AnyPublicKey::Rsa(k) | AnyPublicKey::RsaPss(k, PssRestriction::Unrestricted) => {
-            rsa_fits(usage, id, k.modulus().bit_len(), 0)
+            rsa_fits(usage, id, k, 0)
         }
         AnyPublicKey::RsaPss(k, PssRestriction::Restricted(params)) => {
-            rsa_fits(usage, id, k.modulus().bit_len(), params.salt_len)
+            rsa_fits(usage, id, k, params.salt_len)
         }
         // Only a modulus can be too short. What else such a key cannot do is asked elsewhere.
         AnyPublicKey::Ecdsa(_) | AnyPublicKey::X25519(_) | AnyPublicKey::MlDsa(_) => true,

@@ -389,7 +389,7 @@ mod tests {
             &ca_key,
             &ca_name,
             &leaf_name,
-            &leaf_key.public_key(),
+            leaf_key.public_key(),
             &validity(),
             2,
             false,
@@ -461,7 +461,7 @@ mod tests {
                 &signer,
                 &issuer,
                 &subject,
-                &AnyPublicKey::Rsa(key.public_key()),
+                &AnyPublicKey::Rsa(key.public_key().clone()),
                 &validity(),
                 2,
                 &[
@@ -612,7 +612,7 @@ mod tests {
             &leaf_key,
             &ca_name,
             &leaf_name,
-            &leaf_key.public_key(),
+            leaf_key.public_key(),
             &validity(),
             3,
             false,
@@ -650,7 +650,7 @@ mod tests {
             &ca_key,
             &ca_name,
             &DistinguishedName::common_name("fake-intermediate"),
-            &leaf_key.public_key(),
+            leaf_key.public_key(),
             &validity(),
             2,
             false,
@@ -660,7 +660,7 @@ mod tests {
             &leaf_key,
             &DistinguishedName::common_name("fake-intermediate"),
             &leaf_name,
-            &leaf_key.public_key(),
+            leaf_key.public_key(),
             &validity(),
             3,
             false,
@@ -703,7 +703,7 @@ mod tests {
             &root_key,
             &root_name,
             &transit_name,
-            &other_key.public_key(),
+            other_key.public_key(),
             &validity(),
             2,
             true,
@@ -715,7 +715,7 @@ mod tests {
             &other_key,
             &transit_name,
             &leaf_name,
-            &other_key.public_key(),
+            other_key.public_key(),
             &validity(),
             3,
             false,
@@ -728,7 +728,7 @@ mod tests {
             &other_key,
             &other_ca_name,
             &root_name,
-            &root_key.public_key(),
+            root_key.public_key(),
             &validity(),
             4,
             true,
@@ -779,7 +779,7 @@ mod tests {
             &root_key,
             &root_name,
             &int_name,
-            &int_key.public_key(),
+            int_key.public_key(),
             &validity(),
             2,
             true,
@@ -789,7 +789,7 @@ mod tests {
             &int_key,
             &int_name,
             &leaf_name,
-            &int_key.public_key(),
+            int_key.public_key(),
             &validity(),
             3,
             false,
@@ -857,7 +857,7 @@ mod tests {
             &root_key,
             &root_name,
             &int_name,
-            &int_key.public_key(),
+            int_key.public_key(),
             &validity(),
             2,
             true,
@@ -867,7 +867,7 @@ mod tests {
             &int_key,
             &int_name,
             &leaf_name,
-            &int_key.public_key(),
+            int_key.public_key(),
             &validity(),
             3,
             false,
@@ -2245,7 +2245,7 @@ mod tests {
             &CertSigner::RsaPss(&ca_key, crate::hash::HashId::Sha384),
             &ca_name,
             &int_name,
-            &AnyPublicKey::Rsa(int_key.public_key()),
+            &AnyPublicKey::Rsa(int_key.public_key().clone()),
             &validity(),
             2,
             true,
@@ -2438,13 +2438,13 @@ mod tests {
         // ... whereas the same certificate under the CA's `rsaEncryption`
         // form would verify - the refusal is the restriction, not the math.
         leaf_v15
-            .verify_signature_with(&AnyPublicKey::Rsa(ca_key.public_key()))
+            .verify_signature_with(&AnyPublicKey::Rsa(ca_key.public_key().clone()))
             .unwrap();
 
         // Mismatched restriction: a trust anchor certifying the same CA key
         // pinned to SHA-384 refuses the SHA-256 PSS signature on the leaf.
         let ca_sha384 = AnyPublicKey::RsaPss(
-            ca_key.public_key(),
+            ca_key.public_key().clone(),
             PssRestriction::for_hash(crate::hash::HashId::Sha384),
         );
         let leaf_direct = Certificate::issue_general(

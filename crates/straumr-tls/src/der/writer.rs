@@ -44,6 +44,7 @@ pub fn encode_integer(unsigned_be: &[u8]) -> Vec<u8> {
     encode_unsigned(tag::INTEGER, unsigned_be)
 }
 
+/// [`encode_integer`] under another `tag`, for an `INTEGER` with an IMPLICIT one.
 pub(crate) fn encode_unsigned(tag: u8, unsigned_be: &[u8]) -> Vec<u8> {
     let trimmed = super::integer_magnitude(unsigned_be);
 

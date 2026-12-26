@@ -7,7 +7,7 @@
 #
 # Measure building the serial index separately from verifying against it.
 # The alternate chain revisits a signature check with a cached issuer key
-# digest. Public key extraction copies the RSA modulus context.
+# digest. Copying the RSA public key copies its modulus context.
 #
 # The instruments in devtools/bench/src/pki.rs use committed inputs from
 # devtools/bench/fixtures. See devtools/bench/src/fixtures.rs for the
@@ -330,7 +330,7 @@ params.count = { integer = "u64", min = 1, help = "verifications in the window (
 
 [bench.rsa-public-key]
 script_file = "../benches/pki/rsa-public-key.lua"
-description = "Clone the stored public key and Montgomery context with BoxedRsaPrivateKey::public_key and drop each clone"
+description = "Clone the stored public key and Montgomery context with BoxedRsaPublicKey::clone and drop each clone"
 version = 1
 date = 2026-12-21
 changelog = [
@@ -342,7 +342,7 @@ uses = ["build"]
 rustflags = [{ from_param = "build" }]
 params.bits = { from = "data.fixtures.rsa", default = "2048", help = "the key's modulus bits" }
 params.key = { from = "data.fixtures.rsa.{bits}", default_only = true, help = "the PKCS#1 PEM key (bound from bits)" }
-params.count = { integer = "u64", min = 1, help = "public_key calls in the window (defaults by modulus size)" }
+params.count = { integer = "u64", min = 1, help = "clones in the window (defaults by modulus size)" }
 
 [bench.web-verify]
 script_file = "../benches/pki/web-verify.lua"

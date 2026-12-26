@@ -78,16 +78,16 @@ Why this line and not a simpler one:
 
 ### The interface
 
-Operations, and not the present `pub(crate)` items made public:
+Operations, and not the present `pub(crate)` items made public. The full list is in the handoff of slice 5:
 
 - An AEAD with its key types: key, 96-bit nonce, detached tag, seal, open. It gives the
   input back unchanged if the tag is wrong. Which kernel runs, CBC and nonces of other lengths stay private.
   TLS keeps nonces, sequence numbers, record limits, framing and alerts.
 - A constant-time search for the last byte that is not zero, for the padding of TLS 1.3. The
   compiler barriers stay private.
-- A digest result that wipes itself and lets its bytes be read, and a MAC over several parts.
+- A digest result that can be held in `Zeroizing`, and a MAC over several parts.
 - A question to an RSA key whether a given signature fits.
-- Deterministic PSS for issuing certificates, whose blinding still takes fresh randomness.
+- PSS with a given salt, for issuing certificates, whose blinding still takes fresh randomness.
 - Both encodings of an EC key as SPKI, plain and compressed. The distrust list of
   `RootCertStore` compares both, in shipped code.
 
@@ -175,14 +175,7 @@ Done, see "Handoff".
 
 ### Slice 5: the rest of the interface
 
-- **Covers:** the wiped digest result, the MAC over parts, whether a signature fits a
-  modulus, deterministic PSS; readers of `der` that `x509` needs, reviewed one by one. The two events
-  `TlsBlindingCacheBusy` and `TlsRsaFault` of `straumr-diagnostics` get names that say RSA, since
-  JOSE reports them too.
-- **Not:** mix what fits a modulus with what a policy permits. The blinding of
-  deterministic PSS must not come from the generator that makes its salt.
-- **Done when:** this file has a list of every item that crosses the border in shipped code, each with a
-  reason, and slice 7 needs nothing else. Note the last commit of slices 1 to 5.
+Done, see "Handoff".
 
 ### Slice 6: tests on their side, and the probe
 
@@ -469,3 +462,98 @@ head of the schedule.
 - Slice 5: these are on the list of what crosses: the six types above, `aes_gcm_accelerated` and `ct::last_nonzero`.
 - Slice 6: `tls_records_use_the_fused_kernel` still stands below and makes records.
 - Slice 7: `pub mod cipher`, and `pub use` for `last_nonzero` in `ct/mod.rs`.
+
+### Slice 5
+
+**Commit:** one, the one that adds this section. It is the last of slices 1 to 5.
+
+**How the list was made.** `crypto-split-border.py` beside this file adds an example that is compiled from the modules above
+alone, against the library. To an example the library is another crate, so the compiler names whatever
+crosses the border and is not public. With `--closed` it finds the items below and no others. With the items made public, which
+the script does for the time of the run, the upper half compiles against the lower one without an error or a warning. That covers Linux on
+x86-64 with all features. The files that only Windows and macOS compile were read: they name `hash::sha1`,
+`hash::sha256`, `der::Reader`, `der::Error` and `keys::AnyPublicKey`, all public. Tests are not covered.
+
+**What crosses and is not public yet.** All of it stays `pub(crate)` until slice 7, with documentation meant for the public.
+
+| Item | Who needs it, and why it is this |
+|---|---|
+| `cipher`: `Aead`, `AeadAlgorithm`, `AeadKey`, `Nonce96`, `AeadTag`, `AeadError` | The record layers and the key schedule. The operation, with no cipher in it |
+| `cipher::aes_gcm_accelerated` | The order of the suites if none is configured |
+| `ct::last_nonzero` | The padding of a TLS 1.3 record |
+| `Hmac::mac_parts` | The PRF of TLS 1.2, which keys once and computes many MACs over several parts |
+| `hash::with_digest!` | The registry, the handshake signatures and `CertSigner` get from a `HashId` to a function that is generic over the digest. A function cannot do that, since it would take a generic closure |
+| `BoxedRsaPublicKey::fits_pkcs1v15`, `PssSpec::fits` | The registry and the choice of a scheme leave out what a short modulus has no room for |
+| `PssSpec::sign_with_salt` | `CertSigner`, whose signatures come out the same every time |
+| `RsaPolicy::GENERATION` | An assertion at compile time that holds `SignaturePolicy::MAX_RSA_BITS` to what key generation makes |
+| `PssParams::decode`, `encode` | The parameters stand in the `AlgorithmIdentifier` of a signature as in that of a key |
+| `keys::spki_key_bits` | Key identifiers, and the issuer's key hash of OCSP, are digests of these bytes |
+| `rng::platform_source` | The configuration has to know whether there is a source, to ask for one if not |
+| `ParameterSet::oid` (`const`), `from_oid` | The registry, the handshake signatures and `CertSigner`: ML-DSA has one identifier for keys and signatures |
+| `BoxedEcPublicKey::compressed_spki_der` | The distrust list of `RootCertStore` |
+| `BoxedEcdhPrivateKey::curve` | The key exchange has to know the group of its own share. The other two key types have it in public |
+| `der::algorithm_identifier` | `CertSigner`: the identifiers with `NULL` or without parameters |
+| `der::encode_unsigned` | The two counts of `policyConstraints`, each an `INTEGER` under an IMPLICIT tag |
+| `der::is_canonical_oid` | The identifiers in a `registeredID` and an `otherName`, which may have an arc beyond 64 bits. `parse_oid` refuses those |
+| `der::is_canonical_bit_string` | A `BIT STRING` whose last bits are unused, which the readers of keys refuse |
+| `der::integer_magnitude` | A serial number, of which equal ones have to compare equal |
+| `der::unsigned_u32` | `pathLenConstraint` and the counts of policies: one that is too large counts as the largest, one that is no DER is refused |
+| `Reader::only_sequence` | Nearly every structure of X.509: one `SEQUENCE` and nothing behind it |
+| `Reader::read_set_of`, `read_tagged_set_of` | Names, and the attributes of a request, which are under an IMPLICIT tag. They hold the order that DER prescribes |
+| `Reader::skip_unknown` | The value of an `otherName`, which may have a high tag number. It is passed over with its form checked |
+
+The ten of `der` were looked at one by one. Each asks a question about DER and none knows of X.509, and a second reading of DER
+above would be worse. `parse.rs` and its neighbours keep what is about certificates.
+
+**What crosses and is public already:**
+
+- `algorithm_oid`, all of it.
+- `der`: `Reader`, `Error`, `tag`, `parse_oid`, `oid_tlv`, `pem_decode`, `pem_encode`, and the writers `encode_bit_string`, `encode_boolean`, `encode_context`,
+  `encode_enumerated`, `encode_integer`, `encode_null`, `encode_octet_string`, `encode_oid`, `encode_sequence`, `encode_string` and `encode_tlv`: certificates are DER.
+- `keys`: `AnyPublicKey`, `AnyPrivateKey`, `PssParams`, `PssRestriction`, `PublicKeyError`: the keys of certificates.
+- `ec`: `BoxedEcPublicKey`, `BoxedEcdsaPrivateKey`, `BoxedEcdsaSignature`, `BoxedEcdhPrivateKey`, `CurveId`, `Error`, `x25519`; `mlkem`, both sizes
+  of the three types; `mldsa`: `ParameterSet` and `PrivateKey`: signatures and key exchange.
+- `rsa`: both keys, `PssSpec`, `PssSalt`, `PssHasher`, `Mgf1Scheme`, `ShakeScheme`, `RsaPolicy`, `Error`: the entries of the registry, and which sizes a use allows.
+- `hash`: `Digest`, `IdentifiedDigest`, `HashId`, `Hmac`, `HmacKey`, the hashers and the functions `sha1` to `sha512`; `kdf`: `Prk`, `hkdf_extract`, `hkdf_expand`:
+  transcripts, the key schedule, fingerprints.
+- `rng`: `EntropySource`, `RngCore`, `CryptoRng`, `RngError`, `OsRng`, and `HmacDrbg` for the salt of `CertSigner` and the nonces of handshake signatures.
+- `ct::ConstantTimeEq`, and at the root `Choice`, `SharedSecret`, `Zeroize`, `ZeroizeOnDrop` and `Zeroizing`.
+
+**Contracts:**
+
+- There is no type for a wiped digest. `Digest::Output` and `Digest::Block` are `Zeroize`, so `Zeroizing<D::Output>` is one.
+  `DigestBuffer` and `Zeroizing::digest` are gone. `mac_parts` returns the bare output, as `mac` and `finalize` do: a tag is
+  public in many uses.
+- `PssSpec::fits` and `fits_pkcs1v15` say what the modulus has room for and nothing of safety. `rsa_fits` in the
+  registry says which salt a use demands and what a restriction asks. Verification does not call either, so no
+  refusal comes earlier than it did.
+- `PssSpec::sign_with_salt` takes the salt and not a generator, so there is none that could blind. It blinds as `sign_pkcs1v15`
+  does. `x509/signer.rs` derives the salt as before, and the signatures are the same bytes.
+- `BoxedRsaPrivateKey::public_key` returns a reference, since the question whether a signature fits is one to the public half.
+- The events are `RsaBlindingCacheBusy` and `RsaFault`, with the same levels.
+- `PssParams::encode` writes a trailer other than 1, which `decode` refuses. That was so and is documented now.
+
+**Tests:** none moved, was renamed or got another `cfg`. Many take `.clone()` behind `public_key()`, or lose a `&` before it. New, of which the
+first three ran on the old code before anything changed: it gave the digests that the first one expects, and passed the other two:
+
+- `x509::signer::tests::pss_issuance_gives_the_signatures_it_always_gave`
+- `x509::signer::tests::pss_issuance_says_that_a_key_is_too_small`
+- `rsa::pss::tests::signing_asks_its_source_in_order`
+- `rsa::pss::tests::a_given_salt_is_signed_with_if_it_fits`
+- `rsa::pss::tests::the_shortest_modulus_for_a_signature`
+
+That makes 1927 in `all`.
+
+**Checks:** `brokkr check -p straumr-tls` passed on the finished code with 1955 tests: the 1927, the doctests and the two lanes with a
+CPU mask. The clippy sweeps `windows-all`, `macos-all`, `aarch64` and `riscv64` are clean. The commit waited for a full `brokkr check` that passed.
+No bench was run.
+
+**Left for others:**
+
+- Slice 6: `sign_with_salt` lets `deterministic_pss_issuance_does_not_repeat_the_blinding` be asked below, without a `CertSigner`.
+- Slice 7: open what the first table names, which is `OPEN` in the script, in the module and in the `pub(crate) use` that hands it on.
+  `with_digest!` needs `#[macro_export]`, which also puts it at the root of the crate. The modules above that write
+  `crate::zeroize::` (`tls/crypto/sign.rs`, `tls/secret.rs`, `tls/keylog.rs`) take the names from the root, so
+  `zeroize` stays private. The table has 32 names, and the plan had foreseen all kinds of them but `RsaPolicy::GENERATION` and
+  `BoxedEcdhPrivateKey::curve`. Measure "much larger" against that.
+- `crypto-split-border.py` and this list go once the compiler does the work.

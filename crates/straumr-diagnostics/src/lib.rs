@@ -37,7 +37,6 @@ pub enum Event {
     HttpDialFailed,
     HttpDialFailureReused,
     HttpGoAway,
-    HttpHeadRejected,
     /// The HTTP client broke an invariant of its own, at this place in its source.
     /// The file is as the compiler was given it, as in the message of a panic.
     /// This is a bug in straumr. Please report it.
@@ -100,6 +99,16 @@ pub enum Event {
     },
     ProxySystemSettingsSelected(ProxySettingsOrigin),
     ProxyWpadCandidateFailed,
+    /// Another thread was at work with the same RSA key, so this operation made a blinding
+    /// pair of its own. That is slower and as safe.
+    RsaBlindingCacheBusy,
+    /// A private operation with an RSA key gave a wrong result: the key is damaged
+    /// in memory, or this machine miscomputed. Nothing of it was released. If
+    /// `recovered`, a second computation without the CRT was right, which takes
+    /// about four times as long. Reported for every such operation.
+    RsaFault {
+        recovered: bool,
+    },
     /// This listener accepts nobody any more. The others go on, and the server
     /// ends with the last one.
     ServerAcceptFailed {
@@ -197,7 +206,6 @@ pub enum Event {
         name: &'static str,
         kind: std::io::ErrorKind,
     },
-    TlsBlindingCacheBusy,
     /// So many of the compiled-in roots cannot be used and are not trusted.
     TlsBundledRootsSkipped {
         count: usize,
@@ -232,13 +240,6 @@ pub enum Event {
         index: usize,
         anchor: bool,
         cause: CertificateRejection,
-    },
-    /// A private operation with an RSA key gave a wrong result: the key is damaged
-    /// in memory, or this machine miscomputed. Nothing of it was released. If
-    /// `recovered`, a second computation without the CRT was right, which takes
-    /// about four times as long. Reported for every such operation.
-    TlsRsaFault {
-        recovered: bool,
     },
     TlsServerSelected12,
     TlsWindowsTrustRejected {
@@ -393,12 +394,12 @@ impl Event {
     #[deny(clippy::wildcard_enum_match_arm)]
     pub const fn level(self) -> Level {
         match self {
-            Self::ServerAcceptFailed { .. }
+            Self::RsaFault { .. }
+            | Self::ServerAcceptFailed { .. }
             | Self::ServerPollWaitFatal { .. }
             | Self::HttpInvariant { .. }
             | Self::ServerPanicked { .. }
-            | Self::ServerTaskPanicked
-            | Self::TlsRsaFault { .. } => Level::Error,
+            | Self::ServerTaskPanicked => Level::Error,
             Self::ProxySettingsRefreshed { succeeded: false }
             | Self::ServerDrained { survivors: 1.. }
             | Self::ServerStopping { forced: true }
@@ -437,7 +438,6 @@ impl Event {
             | Self::HttpDialFailed
             | Self::HttpDialFailureReused
             | Self::HttpGoAway
-            | Self::HttpHeadRejected
             | Self::HttpLookupQueued
             | Self::HttpOriginEvicted
             | Self::HttpPingTimeout
@@ -454,6 +454,7 @@ impl Event {
             | Self::ProxySettingsRefreshed { .. }
             | Self::ProxySystemSettingsSelected(_)
             | Self::ProxyWpadCandidateFailed
+            | Self::RsaBlindingCacheBusy
             | Self::ServerAccepted { .. }
             | Self::ServerDrained { .. }
             | Self::ServerFailed { .. }
@@ -465,7 +466,6 @@ impl Event {
             | Self::ServerStubFailed { .. }
             | Self::ServerStubUnmatched
             | Self::SftpProcessStopRequested
-            | Self::TlsBlindingCacheBusy
             | Self::TlsCertificateRejected { .. }
             | Self::TlsPathVerificationFailed(_)
             | Self::TlsCrlSkipped(_)

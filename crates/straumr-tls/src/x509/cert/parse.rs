@@ -1409,12 +1409,12 @@ mod tests {
             &[],
         )
         .unwrap();
-        let a_rsa = AnyPublicKey::Rsa(key_a.public_key());
+        let a_rsa = AnyPublicKey::Rsa(key_a.public_key().clone());
         let a_pss = AnyPublicKey::RsaPss(
-            key_a.public_key(),
+            key_a.public_key().clone(),
             PssRestriction::for_hash(crate::hash::HashId::Sha384),
         );
-        let b_rsa = AnyPublicKey::Rsa(key_b.public_key());
+        let b_rsa = AnyPublicKey::Rsa(key_b.public_key().clone());
         for cert in [&pss_cert, &rsa_cert] {
             assert!(cert.subject_public_key_matches(&a_rsa).unwrap());
             assert!(!cert.subject_public_key_matches(&b_rsa).unwrap());
@@ -1424,7 +1424,7 @@ mod tests {
         // Two PSS forms of the same key with different restrictions are
         // compared as canonical SPKIs and differ.
         let a_pss256 = AnyPublicKey::RsaPss(
-            key_a.public_key(),
+            key_a.public_key().clone(),
             PssRestriction::for_hash(crate::hash::HashId::Sha256),
         );
         assert!(pss_cert.subject_public_key_matches(&a_pss256).unwrap());
@@ -1545,7 +1545,7 @@ tvee2FY=\n\
     }
 
     fn rsa_any(key: &BoxedRsaPrivateKey) -> AnyPublicKey {
-        AnyPublicKey::Rsa(key.public_key())
+        AnyPublicKey::Rsa(key.public_key().clone())
     }
 
     #[test]
@@ -1559,7 +1559,7 @@ tvee2FY=\n\
             &ca_key,
             &ca_name,
             &leaf_name,
-            &leaf_key.public_key(),
+            leaf_key.public_key(),
             &validity(),
             2,
             false,
@@ -1656,7 +1656,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
 
         let key = rsa_test_key_a();
         let name = DistinguishedName::common_name("algid mismatch");
-        let spki = AnyPublicKey::Rsa(key.public_key()).to_spki_der();
+        let spki = AnyPublicKey::Rsa(key.public_key().clone()).to_spki_der();
 
         // Inner algid = sha256WithRSAEncryption (what we actually sign with).
         let inner_algid = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
@@ -1741,7 +1741,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
             signature: encode_bit_string(&[1]),
         };
         // The same with algorithms that strict decoding reads.
-        let rsa = AnyPublicKey::Rsa(rsa_test_key_a().public_key()).to_spki_der();
+        let rsa = AnyPublicKey::Rsa(rsa_test_key_a().public_key().clone()).to_spki_der();
         let mut rsa = Reader::new(&rsa).read_sequence().unwrap();
         let known = Fields {
             algorithm: algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true),
@@ -1866,7 +1866,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
         let build = |validity: &Validity| {
             let key = rsa_test_key_a();
             let name = DistinguishedName::common_name("pss");
-            let spki = AnyPublicKey::Rsa(key.public_key()).to_spki_der();
+            let spki = AnyPublicKey::Rsa(key.public_key().clone()).to_spki_der();
             let tbs = build_tbs_raw(
                 1,
                 &name.to_der(),
@@ -1905,7 +1905,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
     ) -> Certificate {
         let key = rsa_test_key_a();
         let name = DistinguishedName::common_name("pss params");
-        let spki = AnyPublicKey::Rsa(key.public_key()).to_spki_der();
+        let spki = AnyPublicKey::Rsa(key.public_key().clone()).to_spki_der();
         let tbs = build_tbs_raw(
             1,
             &name.to_der(),
@@ -1947,8 +1947,8 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
         let leaf_key = rsa_test_key_b();
         let ca_name = DistinguishedName::common_name("pss issuer");
         let leaf_name = DistinguishedName::common_name("pss leaf");
-        let leaf_pub = AnyPublicKey::Rsa(leaf_key.public_key());
-        let ca_rsa = AnyPublicKey::Rsa(ca_key.public_key());
+        let leaf_pub = AnyPublicKey::Rsa(leaf_key.public_key().clone());
+        let ca_rsa = AnyPublicKey::Rsa(ca_key.public_key().clone());
         let policy = SignaturePolicy::modern();
         for (hash, id, alg_id) in [
             (
@@ -1995,12 +1995,12 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
             // The PSS forms of the issuer key: unrestricted and pinned to
             // the signature's parameter set accept, pinned elsewhere refuses.
             leaf.verify_signature_with(&AnyPublicKey::RsaPss(
-                ca_key.public_key(),
+                ca_key.public_key().clone(),
                 PssRestriction::Unrestricted,
             ))
             .unwrap();
             leaf.verify_signature_with(&AnyPublicKey::RsaPss(
-                ca_key.public_key(),
+                ca_key.public_key().clone(),
                 PssRestriction::for_hash(hash),
             ))
             .unwrap();
@@ -2011,7 +2011,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
             };
             assert_eq!(
                 leaf.verify_signature_with(&AnyPublicKey::RsaPss(
-                    ca_key.public_key(),
+                    ca_key.public_key().clone(),
                     PssRestriction::for_hash(other),
                 ))
                 .err(),
@@ -2924,7 +2924,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         let key = rsa_test_key_a();
         let name = DistinguishedName::common_name("forged");
         let algid = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
-        let spki = AnyPublicKey::Rsa(key.public_key()).to_spki_der();
+        let spki = AnyPublicKey::Rsa(key.public_key().clone()).to_spki_der();
         let mut body = alloc::vec::Vec::new();
         // version [0] EXPLICIT INTEGER. Only emit when caller asks for a non-default
         // version; a missing version tag means v1 per RFC 5280.
@@ -2993,7 +2993,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         let key = rsa_test_key_a();
         let name = DistinguishedName::common_name("spliced");
         let algid = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
-        let spki = AnyPublicKey::Rsa(key.public_key()).to_spki_der();
+        let spki = AnyPublicKey::Rsa(key.public_key().clone()).to_spki_der();
         let mut body = alloc::vec::Vec::new();
         body.extend_from_slice(&encode_context(0, &encode_integer(&[2])));
         body.extend_from_slice(&encode_integer(&1u64.to_be_bytes()));
@@ -3102,7 +3102,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         let key = rsa_test_key_a();
         let name = DistinguishedName::common_name("serial-test");
         let algid = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
-        let spki = AnyPublicKey::Rsa(key.public_key()).to_spki_der();
+        let spki = AnyPublicKey::Rsa(key.public_key().clone()).to_spki_der();
 
         // 21 magnitude bytes all = 0x01: high bit clear so no sign-byte pad
         // is added by encode_integer; the INTEGER body itself is 21 bytes.
@@ -3132,7 +3132,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         let key = rsa_test_key_a();
         let name = DistinguishedName::common_name("serial-test");
         let algid = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
-        let spki = AnyPublicKey::Rsa(key.public_key()).to_spki_der();
+        let spki = AnyPublicKey::Rsa(key.public_key().clone()).to_spki_der();
 
         // 20 magnitude bytes with the high bit set on the first; encode_integer
         // will prepend a 0x00 sign byte → 21-byte INTEGER body, of which 20 are
@@ -3165,7 +3165,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         let key = rsa_test_key_a();
         let name = DistinguishedName::common_name("neg-serial");
         let algid = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
-        let spki = AnyPublicKey::Rsa(key.public_key()).to_spki_der();
+        let spki = AnyPublicKey::Rsa(key.public_key().clone()).to_spki_der();
 
         // Forge a negative INTEGER serial (high bit set, no leading 0x00).
         // `Reader::read_unsigned_integer_bytes` (called from `serial_number`)

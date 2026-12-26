@@ -210,6 +210,8 @@ pub(crate) fn try_os_entropy(dest: &mut [u8]) -> bool {
     platform::fill(dest)
 }
 
+/// [`OsRng`] as a source to share, or `None` where this crate knows of none and the
+/// application has to bring one. That there is one does not mean that it will answer.
 pub(crate) fn platform_source() -> Option<std::sync::Arc<dyn EntropySource>> {
     platform::source()
 }

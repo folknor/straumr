@@ -1,8 +1,8 @@
 //! Parameterized RSA-PSS signatures.
+use super::emsa::{self, RawPrivate, RawPublic};
 use super::private_op::{ambient_salt, salt_from};
-use super::{BoxedRsaPrivateKey, BoxedRsaPublicKey, Error, PssHasher, emsa};
+use super::{BoxedRsaPrivateKey, BoxedRsaPublicKey, Error, PssHasher};
 use crate::rng::{CryptoRng, RngCore};
-use crate::zeroize::Zeroizing;
 use alloc::{vec, vec::Vec};
 use core::marker::PhantomData;
 
@@ -38,6 +38,14 @@ impl<S: PssHasher> PssSpec<S> {
         }
     }
 
+    /// Whether the modulus is long enough for a signature with this hash and salt.
+    /// Signing with a shorter one is [`Error::MessageTooLong`]. Whether that length
+    /// is safe is another question.
+    pub(crate) fn fits(&self, key: &BoxedRsaPublicKey) -> bool {
+        let em_len = (key.modulus_bits() - 1).div_ceil(8);
+        emsa::pss_fits(S::H_LEN, self.salt_len(), em_len)
+    }
+
     /// Sign with a fresh salt. Any-length recovery is verification-only.
     ///
     /// `rng` also blinds the private operation, so it has to be unpredictable:
@@ -54,31 +62,50 @@ impl<S: PssHasher> PssSpec<S> {
         msg: &[u8],
         rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<Vec<u8>, Error> {
-        self.sign_blinded(key, msg, rng, |rng| salt_from(rng).map_err(Error::Entropy))
+        let mut out = Self::encode(&key.public, msg, self.salt_len(), |salt| {
+            rng.try_fill_bytes(salt).map_err(Error::Entropy)
+        })?;
+        let blinding = salt_from(rng).map_err(Error::Entropy)?;
+        key.raw_private_in_place(&mut out, &blinding)?;
+        Ok(out)
     }
 
-    /// [`sign`](Self::sign) with a source that anybody can compute, for signatures
-    /// that have to come out the same every time. It makes the PSS salt alone. The
-    /// private operation is blinded from the OS, as for `sign_pkcs1v15`.
-    pub(crate) fn sign_with_public_salt(
-        &self,
+    /// Sign with this very salt, for signatures that have to come out the same every
+    /// time. The salt is no secret, since whoever verifies the signature reads it there,
+    /// and `verify` needs its length.
+    ///
+    /// The salt that blinds the private operation is another one and not up to the caller.
+    /// It is made as for [`sign_pkcs1v15`](BoxedRsaPrivateKey::sign_pkcs1v15).
+    ///
+    /// # Errors
+    /// [`Error::MessageTooLong`] if the modulus has no room for a salt of this length.
+    pub(crate) fn sign_with_salt(
         key: &BoxedRsaPrivateKey,
         msg: &[u8],
-        rng: &mut impl RngCore,
+        salt: &[u8],
     ) -> Result<Vec<u8>, Error> {
-        self.sign_blinded(key, msg, rng, |_| Ok(ambient_salt()))
+        let mut out = Self::encode(&key.public, msg, salt.len(), |place| {
+            place.copy_from_slice(salt);
+            Ok(())
+        })?;
+        key.raw_private_in_place(&mut out, &ambient_salt())?;
+        Ok(out)
     }
 
-    fn sign_blinded<R: RngCore>(
-        &self,
-        key: &BoxedRsaPrivateKey,
+    /// The representative of `msg` that the private operation takes, as wide as the
+    /// modulus. `fill_salt` gets the place of the salt once there is known to be room.
+    fn encode(
+        key: &BoxedRsaPublicKey,
         msg: &[u8],
-        rng: &mut R,
-        blind: impl FnOnce(&mut R) -> Result<Zeroizing<[u8; 16]>, Error>,
+        salt_len: usize,
+        fill_salt: impl FnOnce(&mut [u8]) -> Result<(), Error>,
     ) -> Result<Vec<u8>, Error> {
-        let len = self.salt_len();
-        let mut out = vec![0; key.public.k];
-        emsa::sign_pss_scheme::<S, _, _>(key, msg, len, rng, blind, &mut out)?;
+        let em_bits = key.modulus_bits() - 1;
+        // EM is right-aligned. When modBits ≡ 1 mod 8, it is one octet shorter than
+        // the modulus and the leading octet stays zero.
+        let start = key.k - em_bits.div_ceil(8);
+        let mut out = vec![0; key.k];
+        emsa::emsa_pss_encode::<S>(msg, em_bits, salt_len, fill_salt, &mut out[start..])?;
         Ok(out)
     }
 
@@ -124,36 +151,36 @@ mod tests {
             .unwrap();
         assert_eq!(sig.len(), 256);
         PssSpec::<ShakeScheme<Shake128>>::new(PssSalt::Digest)
-            .verify(&pk, b"m", &sig)
+            .verify(pk, b"m", &sig)
             .unwrap();
         PssSpec::<ShakeScheme<Shake128>>::new(PssSalt::Exact(32))
-            .verify(&pk, b"m", &sig)
+            .verify(pk, b"m", &sig)
             .unwrap();
-        PssSpec::<ShakeScheme<Shake128>>::verify_any_salt(&pk, b"m", &sig).unwrap();
+        PssSpec::<ShakeScheme<Shake128>>::verify_any_salt(pk, b"m", &sig).unwrap();
         assert_eq!(
-            PssSpec::<ShakeScheme<Shake128>>::new(PssSalt::Digest).verify(&pk, b"other", &sig),
+            PssSpec::<ShakeScheme<Shake128>>::new(PssSalt::Digest).verify(pk, b"other", &sig),
             Err(Error::Verification)
         );
         assert_eq!(
-            PssSpec::<ShakeScheme<Shake256>>::new(PssSalt::Digest).verify(&pk, b"m", &sig),
+            PssSpec::<ShakeScheme<Shake256>>::new(PssSalt::Digest).verify(pk, b"m", &sig),
             Err(Error::Verification)
         );
         assert_eq!(
-            PssSpec::<ShakeScheme<Shake256>>::verify_any_salt(&pk, b"m", &sig),
+            PssSpec::<ShakeScheme<Shake256>>::verify_any_salt(pk, b"m", &sig),
             Err(Error::Verification)
         );
         assert_eq!(
-            PssSpec::<ShakeScheme<Shake128>>::new(PssSalt::Exact(20)).verify(&pk, b"m", &sig),
+            PssSpec::<ShakeScheme<Shake128>>::new(PssSalt::Exact(20)).verify(pk, b"m", &sig),
             Err(Error::Verification)
         );
         // SHAKE128-as-XOF is not SHA3-256 + MGF1-SHA3-256.
         assert_eq!(
             PssSpec::<Mgf1Scheme<crate::hash::Sha3_256>>::new(PssSalt::Digest)
-                .verify(&pk, b"m", &sig),
+                .verify(pk, b"m", &sig),
             Err(Error::Verification)
         );
         assert_eq!(
-            PssSpec::<Mgf1Scheme<crate::hash::Sha3_256>>::verify_any_salt(&pk, b"m", &sig),
+            PssSpec::<Mgf1Scheme<crate::hash::Sha3_256>>::verify_any_salt(pk, b"m", &sig),
             Err(Error::Verification)
         );
 
@@ -161,19 +188,19 @@ mod tests {
             .sign(&key, b"m", &mut r)
             .unwrap();
         PssSpec::<ShakeScheme<Shake256>>::new(PssSalt::Digest)
-            .verify(&pk, b"m", &sig)
+            .verify(pk, b"m", &sig)
             .unwrap();
         PssSpec::<ShakeScheme<Shake256>>::new(PssSalt::Exact(64))
-            .verify(&pk, b"m", &sig)
+            .verify(pk, b"m", &sig)
             .unwrap();
-        PssSpec::<ShakeScheme<Shake256>>::verify_any_salt(&pk, b"m", &sig).unwrap();
+        PssSpec::<ShakeScheme<Shake256>>::verify_any_salt(pk, b"m", &sig).unwrap();
         assert_eq!(
-            PssSpec::<ShakeScheme<Shake128>>::new(PssSalt::Digest).verify(&pk, b"m", &sig),
+            PssSpec::<ShakeScheme<Shake128>>::new(PssSalt::Digest).verify(pk, b"m", &sig),
             Err(Error::Verification)
         );
         assert_eq!(
             PssSpec::<Mgf1Scheme<crate::hash::Sha3_512>>::new(PssSalt::Digest)
-                .verify(&pk, b"m", &sig),
+                .verify(pk, b"m", &sig),
             Err(Error::Verification)
         );
 
@@ -182,17 +209,17 @@ mod tests {
                 .sign(&key, b"m", &mut r)
                 .unwrap();
             PssSpec::<ShakeScheme<Shake128>>::new(PssSalt::Exact(slen))
-                .verify(&pk, b"m", &sig)
+                .verify(pk, b"m", &sig)
                 .unwrap();
-            PssSpec::<ShakeScheme<Shake128>>::verify_any_salt(&pk, b"m", &sig).unwrap();
+            PssSpec::<ShakeScheme<Shake128>>::verify_any_salt(pk, b"m", &sig).unwrap();
             assert_eq!(
                 PssSpec::<ShakeScheme<Shake128>>::new(PssSalt::Exact(slen + 1))
-                    .verify(&pk, b"m", &sig),
+                    .verify(pk, b"m", &sig),
                 Err(Error::Verification)
             );
             if slen != 32 {
                 assert_eq!(
-                    PssSpec::<ShakeScheme<Shake128>>::new(PssSalt::Digest).verify(&pk, b"m", &sig),
+                    PssSpec::<ShakeScheme<Shake128>>::new(PssSalt::Digest).verify(pk, b"m", &sig),
                     Err(Error::Verification)
                 );
             }
@@ -205,7 +232,7 @@ mod tests {
         );
         assert_eq!(
             PssSpec::<ShakeScheme<Shake256>>::new(PssSalt::Exact(usize::MAX))
-                .verify(&pk, b"m", &sig),
+                .verify(pk, b"m", &sig),
             Err(Error::Verification)
         );
     }
@@ -231,21 +258,21 @@ mod tests {
             .unwrap();
         assert_eq!(a, b);
         PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Exact(20))
-            .verify(&pk, b"m", &a)
+            .verify(pk, b"m", &a)
             .unwrap();
         PssSpec::<Mgf1Scheme<Sha256, Sha256>>::new(PssSalt::Exact(20))
-            .verify(&pk, b"m", &a)
+            .verify(pk, b"m", &a)
             .unwrap();
-        PssSpec::<Mgf1Scheme<Sha256>>::verify_any_salt(&pk, b"m", &a).unwrap();
-        PssSpec::<Mgf1Scheme<Sha256, Sha256>>::verify_any_salt(&pk, b"m", &a).unwrap();
+        PssSpec::<Mgf1Scheme<Sha256>>::verify_any_salt(pk, b"m", &a).unwrap();
+        PssSpec::<Mgf1Scheme<Sha256, Sha256>>::verify_any_salt(pk, b"m", &a).unwrap();
         let std = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
             .sign(&key, b"m", &mut drbg())
             .unwrap();
         PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
-            .verify(&pk, b"m", &std)
+            .verify(pk, b"m", &std)
             .unwrap();
         PssSpec::<Mgf1Scheme<Sha256, Sha256>>::new(PssSalt::Digest)
-            .verify(&pk, b"m", &std)
+            .verify(pk, b"m", &std)
             .unwrap();
     }
 
@@ -261,39 +288,39 @@ mod tests {
             .sign(&key, b"m", &mut r)
             .unwrap();
         PssSpec::<Mgf1Scheme<Sha256, Sha1>>::new(PssSalt::Digest)
-            .verify(&pk, b"m", &sig)
+            .verify(pk, b"m", &sig)
             .unwrap();
         PssSpec::<Mgf1Scheme<Sha256, Sha1>>::new(PssSalt::Exact(32))
-            .verify(&pk, b"m", &sig)
+            .verify(pk, b"m", &sig)
             .unwrap();
-        PssSpec::<Mgf1Scheme<Sha256, Sha1>>::verify_any_salt(&pk, b"m", &sig).unwrap();
+        PssSpec::<Mgf1Scheme<Sha256, Sha1>>::verify_any_salt(pk, b"m", &sig).unwrap();
         assert_eq!(
-            PssSpec::<Mgf1Scheme<Sha256, Sha1>>::new(PssSalt::Digest).verify(&pk, b"other", &sig),
+            PssSpec::<Mgf1Scheme<Sha256, Sha1>>::new(PssSalt::Digest).verify(pk, b"other", &sig),
             Err(Error::Verification)
         );
         assert_eq!(
-            PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest).verify(&pk, b"m", &sig),
+            PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest).verify(pk, b"m", &sig),
             Err(Error::Verification)
         );
         assert_eq!(
-            PssSpec::<Mgf1Scheme<Sha1>>::new(PssSalt::Digest).verify(&pk, b"m", &sig),
+            PssSpec::<Mgf1Scheme<Sha1>>::new(PssSalt::Digest).verify(pk, b"m", &sig),
             Err(Error::Verification)
         );
         assert_eq!(
-            PssSpec::<Mgf1Scheme<Sha256, Sha384>>::new(PssSalt::Digest).verify(&pk, b"m", &sig),
+            PssSpec::<Mgf1Scheme<Sha256, Sha384>>::new(PssSalt::Digest).verify(pk, b"m", &sig),
             Err(Error::Verification)
         );
         assert_eq!(
-            PssSpec::<Mgf1Scheme<Sha1, Sha256>>::new(PssSalt::Digest).verify(&pk, b"m", &sig),
+            PssSpec::<Mgf1Scheme<Sha1, Sha256>>::new(PssSalt::Digest).verify(pk, b"m", &sig),
             Err(Error::Verification)
         );
         assert_eq!(
-            PssSpec::<Mgf1Scheme<Sha256, Sha256>>::verify_any_salt(&pk, b"m", &sig),
+            PssSpec::<Mgf1Scheme<Sha256, Sha256>>::verify_any_salt(pk, b"m", &sig),
             Err(Error::Verification)
         );
         // The salt length still follows the message hash `D`, not `M`.
         assert_eq!(
-            PssSpec::<Mgf1Scheme<Sha256, Sha1>>::new(PssSalt::Exact(20)).verify(&pk, b"m", &sig),
+            PssSpec::<Mgf1Scheme<Sha256, Sha1>>::new(PssSalt::Exact(20)).verify(pk, b"m", &sig),
             Err(Error::Verification)
         );
     }
@@ -308,19 +335,19 @@ mod tests {
             .sign(&key, b"pss message", &mut r)
             .unwrap();
         PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
-            .verify(&pk, b"pss message", &sig)
+            .verify(pk, b"pss message", &sig)
             .unwrap();
 
         // Wrong message fails.
         assert_eq!(
-            PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest).verify(&pk, b"other", &sig),
+            PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest).verify(pk, b"other", &sig),
             Err(Error::Verification)
         );
         // Tampered signature fails.
         let mut bad = sig.clone();
         bad[20] ^= 1;
         assert_eq!(
-            PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest).verify(&pk, b"pss message", &bad),
+            PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest).verify(pk, b"pss message", &bad),
             Err(Error::Verification)
         );
     }
@@ -339,11 +366,134 @@ mod tests {
             .unwrap();
         assert_ne!(a, b);
         PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
-            .verify(&pk, b"m", &a)
+            .verify(pk, b"m", &a)
             .unwrap();
         PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
-            .verify(&pk, b"m", &b)
+            .verify(pk, b"m", &b)
             .unwrap();
+    }
+
+    /// The source is asked for the salt of the signature and then for that of the
+    /// blinding, and for neither if the modulus has no room. An empty salt is asked for
+    /// too, since the source may fail at that.
+    #[test]
+    fn signing_asks_its_source_in_order() {
+        use crate::rng::{CryptoRng, RngCore, RngError};
+        struct Source {
+            asked: alloc::vec::Vec<usize>,
+            fails_at: usize,
+        }
+        impl RngCore for Source {
+            fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
+                self.asked.push(dest.len());
+                if self.asked.len() == self.fails_at {
+                    return Err(RngError::Os(5));
+                }
+                dest.fill(7);
+                Ok(())
+            }
+        }
+        impl CryptoRng for Source {}
+
+        let key = rsa_test_key_a();
+        let failed = Err(Error::Entropy(RngError::Os(5)));
+        for (salt, fails_at, asked, expected) in [
+            (223, 0, &[][..], Err(Error::MessageTooLong)),
+            (222, 1, &[222], failed),
+            (222, 2, &[222, 16], failed),
+            (222, 0, &[222, 16], Ok(256)),
+            (0, 1, &[0], failed),
+            (0, 0, &[0, 16], Ok(256)),
+        ] {
+            let mut source = Source {
+                asked: alloc::vec::Vec::new(),
+                fails_at,
+            };
+            let signed = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Exact(salt))
+                .sign(&key, b"m", &mut source)
+                .map(|signature| signature.len());
+            assert_eq!(signed, expected, "{salt} {fails_at}");
+            assert_eq!(source.asked, asked, "{salt} {fails_at}");
+        }
+    }
+
+    /// The question and the signature agree, at the last salt that fits and the next one.
+    #[test]
+    fn a_given_salt_is_signed_with_if_it_fits() {
+        type Scheme = PssSpec<Mgf1Scheme<Sha256>>;
+        let key = rsa_test_key_a();
+        for len in [0, 20, 32, 222, 223, 300] {
+            let spec = Scheme::new(PssSalt::Exact(len));
+            assert_eq!(spec.fits(key.public_key()), len <= 222, "{len}");
+            let salt: alloc::vec::Vec<u8> = (0..=255).cycle().take(len).collect();
+            let signed = Scheme::sign_with_salt(&key, b"m", &salt);
+            if len > 222 {
+                assert_eq!(signed, Err(Error::MessageTooLong));
+                continue;
+            }
+            let signature = signed.unwrap();
+            assert_eq!(
+                Scheme::sign_with_salt(&key, b"m", &salt),
+                Ok(signature.clone())
+            );
+            assert_eq!(spec.verify(key.public_key(), b"m", &signature), Ok(()));
+            // It is what `sign` makes of the same salt.
+            let mut source = Given(&salt);
+            assert_eq!(spec.sign(&key, b"m", &mut source), Ok(signature));
+        }
+        assert!(!Scheme::new(PssSalt::Exact(usize::MAX)).fits(key.public_key()));
+
+        /// Gives the salt first and anything after it.
+        struct Given<'a>(&'a [u8]);
+        impl crate::rng::RngCore for Given<'_> {
+            fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), crate::rng::RngError> {
+                match core::mem::take(&mut self.0) {
+                    [] => dest.fill(7),
+                    salt => dest.copy_from_slice(salt),
+                }
+                Ok(())
+            }
+        }
+        impl crate::rng::CryptoRng for Given<'_> {}
+    }
+
+    /// A PSS encoding is one bit shorter than the modulus, which can cost it an octet.
+    /// One of PKCS#1 v1.5 is as wide as the modulus.
+    #[test]
+    fn the_shortest_modulus_for_a_signature() {
+        use crate::bignum::BoxedUint;
+        use crate::hash::Sha512;
+        use crate::rsa::{BoxedRsaPublicKey, RsaPolicy};
+        let key = |bits: usize| {
+            let mut n = alloc::vec![0u8; bits.div_ceil(8)];
+            n[0] = 1 << ((bits - 1) % 8);
+            *n.last_mut().unwrap() |= 1;
+            let (n, e) = (BoxedUint::from_be_bytes(&n), BoxedUint::from_u64(65537));
+            BoxedRsaPublicKey::try_new_with_policy(n, e, &RsaPolicy::LEGACY).unwrap()
+        };
+        type Fits = fn(&BoxedRsaPublicKey) -> bool;
+        let cases: [(&str, usize, Fits); 6] = [
+            ("PKCS#1 v1.5, SHA-1", 361, |key| key.fits_pkcs1v15::<Sha1>()),
+            ("PKCS#1 v1.5, SHA-256", 489, |key| {
+                key.fits_pkcs1v15::<Sha256>()
+            }),
+            ("PKCS#1 v1.5, SHA-512", 745, |key| {
+                key.fits_pkcs1v15::<Sha512>()
+            }),
+            ("PSS, SHA-256", 522, |key| {
+                PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest).fits(key)
+            }),
+            ("PSS, SHA-256, no salt", 266, |key| {
+                PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Exact(0)).fits(key)
+            }),
+            ("PSS, SHAKE256", 1034, |key| {
+                PssSpec::<ShakeScheme<Shake256>>::new(PssSalt::Digest).fits(key)
+            }),
+        ];
+        for (name, shortest, fits) in cases {
+            assert!(!fits(&key(shortest - 1)), "{name}");
+            assert!(fits(&key(shortest)), "{name}");
+        }
     }
 
     #[test]
@@ -357,14 +507,13 @@ mod tests {
                 .sign(&key, b"m", &mut r)
                 .unwrap();
             // Auto-recovery accepts any salt length.
-            PssSpec::<Mgf1Scheme<Sha256>>::verify_any_salt(&pk, b"m", &sig).unwrap();
+            PssSpec::<Mgf1Scheme<Sha256>>::verify_any_salt(pk, b"m", &sig).unwrap();
             // Exact-length verify accepts only the matching length.
             PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Exact(slen))
-                .verify(&pk, b"m", &sig)
+                .verify(pk, b"m", &sig)
                 .unwrap();
             assert_eq!(
-                PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Exact(slen + 1))
-                    .verify(&pk, b"m", &sig),
+                PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Exact(slen + 1)).verify(pk, b"m", &sig),
                 Err(Error::Verification),
                 "sLen={slen}: verify with wrong length must fail"
             );
@@ -393,7 +542,7 @@ mod tests {
                 "sign with sLen={slen}"
             );
             assert_eq!(
-                PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Exact(slen)).verify(&pk, b"m", &sig),
+                PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Exact(slen)).verify(pk, b"m", &sig),
                 Err(Error::Verification),
                 "verify with sLen={slen}"
             );
@@ -412,11 +561,11 @@ mod tests {
             .sign(&key, b"m", &mut r)
             .unwrap();
         assert_eq!(
-            PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest).verify(&pk, b"m", &sig),
+            PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest).verify(pk, b"m", &sig),
             Err(Error::Verification),
             "strict verify must reject sLen=16 (!= 32)"
         );
-        PssSpec::<Mgf1Scheme<Sha256>>::verify_any_salt(&pk, b"m", &sig).unwrap();
+        PssSpec::<Mgf1Scheme<Sha256>>::verify_any_salt(pk, b"m", &sig).unwrap();
 
         // Conversely, the strict default still accepts a default (sLen=hLen)
         // signature, and any_salt agrees.
@@ -424,8 +573,8 @@ mod tests {
             .sign(&key, b"m", &mut r)
             .unwrap();
         PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
-            .verify(&pk, b"m", &sig_std)
+            .verify(pk, b"m", &sig_std)
             .unwrap();
-        PssSpec::<Mgf1Scheme<Sha256>>::verify_any_salt(&pk, b"m", &sig_std).unwrap();
+        PssSpec::<Mgf1Scheme<Sha256>>::verify_any_salt(pk, b"m", &sig_std).unwrap();
     }
 }

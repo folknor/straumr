@@ -10,6 +10,7 @@
     reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
 )]
 use super::Digest;
+use crate::Zeroizing;
 use crate::ct::{Choice, ConstantTimeEq};
 
 const IPAD: u8 = 0x36;
@@ -17,18 +18,18 @@ const OPAD: u8 = 0x5c;
 
 /// An HMAC key normalized to the block size of digest D. Its storage
 /// stays guarded while both keyed digest states are initialized.
-pub struct HmacKey<D: Digest>(crate::Zeroizing<crate::zeroize::DigestBuffer<D::Block>>);
+pub struct HmacKey<D: Digest>(Zeroizing<D::Block>);
 
 impl<D: Digest> crate::ZeroizeOnDrop for HmacKey<D> {}
 
 impl<D: Digest> HmacKey<D> {
     /// Reduce a long key with D and zero-pad to a full block.
     pub fn new(key: &[u8]) -> Self {
-        let mut block = crate::Zeroizing::digest(D::zeroed_block());
-        let buf = block.bytes.as_mut();
+        let mut block = Zeroizing::new(D::zeroed_block());
+        let buf = (*block).as_mut();
         if key.len() > buf.len() {
-            let hashed = crate::Zeroizing::digest(D::digest(key));
-            let h = hashed.bytes.as_ref();
+            let hashed = Zeroizing::new(D::digest(key));
+            let h = (*hashed).as_ref();
             buf[..h.len()].copy_from_slice(h);
         } else {
             buf[..key.len()].copy_from_slice(key);
@@ -64,7 +65,7 @@ impl<D: Digest> Hmac<D> {
             outer: D::new(),
         };
         // Both pads are key-equivalent. Reuse the guarded block in place.
-        let pad = key.0.bytes.as_mut();
+        let pad = (*key.0).as_mut();
         for b in &mut *pad {
             *b ^= IPAD;
         }
@@ -99,8 +100,8 @@ impl<D: Digest> Hmac<D> {
         if let Some(tag) = D::hmac_short(&self.inner, &self.outer, &[]) {
             return tag;
         }
-        let inner = crate::Zeroizing::digest(self.inner.finalize());
-        self.outer.update(inner.bytes.as_ref());
+        let inner = Zeroizing::new(self.inner.finalize());
+        self.outer.update((*inner).as_ref());
         self.outer.finalize()
     }
 
@@ -111,8 +112,8 @@ impl<D: Digest> Hmac<D> {
     /// `==`.
     #[inline]
     pub fn verify(self, expected: &[u8]) -> Choice {
-        let tag = crate::Zeroizing::digest(self.finalize());
-        tag.bytes.as_ref().ct_eq(expected)
+        let tag = Zeroizing::new(self.finalize());
+        (*tag).as_ref().ct_eq(expected)
     }
 
     /// Computes the tag for `data` under `key` in one call.
@@ -123,13 +124,13 @@ impl<D: Digest> Hmac<D> {
         h.finalize()
     }
 
-    /// The tag over the concatenation of `parts` under this keyed state,
-    /// leaving `self` untouched (the keyed-once, MAC-many shape of HKDF
-    /// and HMAC-DRBG). Takes the digest's raw-compression short-message
-    /// path (`hmac_short`) when the message fits one padded block,
-    /// which also skips cloning and wiping a second pair of hashers; else
-    /// clones the keyed state and streams.
+    /// The tag over whatever this MAC was fed already and then `parts`, one after
+    /// the other. The MAC stays as it is, so one that is keyed once serves for any
+    /// number of messages. Where the tag is a secret, as in a key derivation, hold it
+    /// in [`Zeroizing`].
     pub(crate) fn mac_parts(&self, parts: &[&[u8]]) -> D::Output {
+        // A message that fits one padded block takes the digest's bare compressions,
+        // which also saves cloning and wiping a second pair of hashers.
         if let Some(tag) = D::hmac_short(&self.inner, &self.outer, parts) {
             return tag;
         }
@@ -181,11 +182,11 @@ pub(super) fn hmac_iterate_with<H, const B: usize>(
     H: Copy + crate::zeroize::Zeroize,
 {
     let n = u.len();
-    let mut block = crate::Zeroizing::new([0u8; B]);
+    let mut block = Zeroizing::new([0u8; B]);
     block[..n].copy_from_slice(u);
     block[n] = 0x80;
     block[B - len_field.len()..].copy_from_slice(len_field);
-    let mut h = crate::Zeroizing::new(*inner_h);
+    let mut h = Zeroizing::new(*inner_h);
     for _ in 0..rounds {
         *h = *inner_h;
         compress(&mut h, &block);
@@ -240,7 +241,7 @@ where
     if N > max_msg {
         return None;
     }
-    let mut block = crate::Zeroizing::new([0u8; B]);
+    let mut block = Zeroizing::new([0u8; B]);
     block[..buffered.len()].copy_from_slice(buffered);
     let mut off = buffered.len();
     for part in parts {
@@ -249,7 +250,7 @@ where
     }
     block[total] = 0x80;
     put_len(((B + total) * 8) as u64, &mut block);
-    let mut h = crate::Zeroizing::new(*inner_h);
+    let mut h = Zeroizing::new(*inner_h);
     compress(&mut h, &block);
 
     // The inner digest over its own padding, under the outer state.

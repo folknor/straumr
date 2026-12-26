@@ -18,8 +18,6 @@
 use super::{Error, Pkcs1Digest};
 use crate::ct::{ConstantTimeEq, ConstantTimeLess};
 use crate::hash::{Digest, ExtendableOutput, Shake128, Shake256, XofReader};
-use crate::rng::RngCore;
-use crate::zeroize::Zeroizing;
 use core::marker::PhantomData;
 
 /// The raw RSA public operation (`m^e mod n`) plus modulus metadata.
@@ -73,8 +71,6 @@ pub(crate) fn ct_lt_be(a: &[u8], b: &[u8]) -> bool {
 pub(crate) trait RawPrivate {
     /// Modulus length in octets (`k`).
     fn key_size(&self) -> usize;
-    /// Modulus bit length.
-    fn modulus_bits(&self) -> usize;
     /// `c^d mod n` computed in place, with the same buffer contract as
     /// [`RawPublic::raw_public_in_place`]. `salt` is this operation's
     /// blinding salt (see `rsa::private_op`).
@@ -135,11 +131,15 @@ pub(crate) fn verify_pkcs1v15<D: Pkcs1Digest, K: RawPublic + PublicModulus>(
     }
 }
 
-pub(crate) fn pkcs1_fits(t_len: usize, k: usize) -> bool {
-    k >= t_len + 11
+/// Whether `k` octets have room for the encoding: the DigestInfo, eight octets of
+/// padding at least and three fixed ones (RFC 8017 §9.2).
+pub(super) fn pkcs1_fits<D: Pkcs1Digest>(k: usize) -> bool {
+    k >= D::DIGEST_INFO_PREFIX.len() + D::OUTPUT_LEN + 11
 }
 
-pub(crate) fn pss_fits(h_len: usize, salt_len: usize, em_len: usize) -> bool {
+/// Whether `em_len` octets have room for a digest, a salt and two fixed octets
+/// (RFC 8017 §9.1.1).
+pub(super) fn pss_fits(h_len: usize, salt_len: usize, em_len: usize) -> bool {
     h_len
         .checked_add(salt_len)
         .and_then(|len| len.checked_add(2))
@@ -152,7 +152,7 @@ fn encode_pkcs1v15<D: Pkcs1Digest>(msg: &[u8], em: &mut [u8]) -> Result<(), Erro
     let digest = D::digest(msg);
     let prefix = D::DIGEST_INFO_PREFIX;
     let t_len = prefix.len() + digest.as_ref().len();
-    if !pkcs1_fits(t_len, k) {
+    if !pkcs1_fits::<D>(k) {
         return Err(Error::MessageTooLong);
     }
     let ps_len = k - t_len - 3;
@@ -291,31 +291,6 @@ impl<X: PssShake> PssHasher for ShakeScheme<X> {
     }
 }
 
-/// `rng` makes the PSS salt and `blind` then the blinding salt. Every verifier
-/// recovers the first from the signature, so it can come from a public source.
-/// The second must not.
-pub(super) fn sign_pss_scheme<S: PssHasher, K: RawPrivate, R: RngCore>(
-    key: &K,
-    msg: &[u8],
-    salt_len: usize,
-    rng: &mut R,
-    blind: impl FnOnce(&mut R) -> Result<Zeroizing<[u8; 16]>, Error>,
-    out: &mut [u8],
-) -> Result<(), Error> {
-    let k = key.key_size();
-    if out.len() != k {
-        return Err(Error::InvalidLength);
-    }
-    let em_bits = key.modulus_bits() - 1;
-    let em_len = em_bits.div_ceil(8);
-    // EM is right-aligned. When modBits ≡ 1 mod 8, em_len == k - 1
-    // and the leading octet stays zero.
-    out.fill(0);
-    emsa_pss_encode::<S, R>(msg, em_bits, salt_len, rng, &mut out[k - em_len..])?;
-    let blind = blind(rng)?;
-    key.raw_private_in_place(out, &blind)
-}
-
 /// `em` and `db` are both `key_size()`-octet scratch buffers: `em` holds the
 /// modulus for the RSAVP1 range check and then the recovered encoded message,
 /// `db` the unmasked data block (which is shorter than `k`, so only a prefix is
@@ -378,15 +353,15 @@ fn mgf1_xor<D: Digest>(seed: &[u8], dst: &mut [u8]) {
 /// Writes the PSS encoded message into `em`, which must be exactly `em_len`
 /// (`em_bits.div_ceil(8)`) octets. `S` supplies the message hash and the MGF.
 ///
-/// Everything is built in place. The salt is drawn straight into its final
+/// Everything is built in place. The salt goes straight into its final
 /// position inside DB, so `m' = 0x00⁸ ‖ mHash ‖ salt` can be streamed into the
 /// digest instead of assembled in a buffer, and the DB masking reads `H` out of
 /// `em` through a `split_at_mut` so no copy of it is needed either.
-fn emsa_pss_encode<S: PssHasher, R: RngCore>(
+pub(super) fn emsa_pss_encode<S: PssHasher>(
     msg: &[u8],
     em_bits: usize,
     salt_len: usize,
-    rng: &mut R,
+    fill_salt: impl FnOnce(&mut [u8]) -> Result<(), Error>,
     em: &mut [u8],
 ) -> Result<(), Error> {
     let h_len = S::H_LEN;
@@ -402,10 +377,9 @@ fn emsa_pss_encode<S: PssHasher, R: RngCore>(
     let m_hash = S::digest(msg);
     let db_len = em_len - h_len - 1;
 
-    // DB = PS(0x00...) ‖ 0x01 ‖ salt, with the salt drawn in place.
+    // DB = PS(0x00...) ‖ 0x01 ‖ salt, with the salt filled in place.
     em[..db_len].fill(0);
-    rng.try_fill_bytes(&mut em[db_len - s_len..db_len])
-        .map_err(Error::Entropy)?;
+    fill_salt(&mut em[db_len - s_len..db_len])?;
 
     // H = Hash(0x00⁸ ‖ mHash ‖ salt), streamed rather than buffered.
     let h = {
@@ -544,7 +518,7 @@ mod tests {
         // Deliberately overprovision the test buffers by one limb so
         // both s + n and a leading octet before EM fit.
         let mut sk = rsa_test_key_a();
-        let mut pk = sk.public_key();
+        let mut pk = sk.public_key().clone();
         sk.public.k += 8;
         pk.k += 8;
 
@@ -728,8 +702,8 @@ mod tests {
 
             // Through the encoder.
             let mut em = alloc::vec![0u8; em_len];
-            super::emsa_pss_encode::<ShakeScheme<X>, _>(msg, em_bits, s_len, &mut drbg(), &mut em)
-                .unwrap();
+            let fill = |salt: &mut [u8]| drbg().try_fill_bytes(salt).map_err(Error::Entropy);
+            super::emsa_pss_encode::<ShakeScheme<X>>(msg, em_bits, s_len, fill, &mut em).unwrap();
             assert_eq!(em, expect, "hLen={h_len} emBits={em_bits}");
 
             let mut scratch = alloc::vec![0u8; em_len];

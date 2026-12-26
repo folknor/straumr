@@ -654,7 +654,7 @@ mod tests {
             &CertSigner::Rsa(&ca_b),
             &ca_name,
             &leaf_name,
-            &AnyPublicKey::Rsa(ca_b.public_key()),
+            &AnyPublicKey::Rsa(ca_b.public_key().clone()),
             &validity(),
             2,
             &[
@@ -829,7 +829,7 @@ mod tests {
             &CertSigner::Rsa(&ca_b),
             &DistinguishedName::common_name("CT Issuer"),
             &DistinguishedName::common_name("ct.example"),
-            &AnyPublicKey::Rsa(ca_b.public_key()),
+            &AnyPublicKey::Rsa(ca_b.public_key().clone()),
             &validity(),
             2,
             &base_exts,
@@ -864,7 +864,7 @@ mod tests {
                 &CertSigner::Rsa(&ca_b),
                 &DistinguishedName::common_name("CT Issuer"),
                 &DistinguishedName::common_name("ct.example"),
-                &AnyPublicKey::Rsa(ca_b.public_key()),
+                &AnyPublicKey::Rsa(ca_b.public_key().clone()),
                 &validity(),
                 2,
                 &exts,
@@ -992,7 +992,7 @@ mod tests {
             &CertSigner::Rsa(&ca_b),
             &DistinguishedName::common_name("CT Issuer"),
             &DistinguishedName::common_name("ct.example"),
-            &AnyPublicKey::Rsa(ca_b.public_key()),
+            &AnyPublicKey::Rsa(ca_b.public_key().clone()),
             &validity(),
             2,
             &[
@@ -1073,7 +1073,7 @@ mod tests {
             &CertSigner::Rsa(&ca_b),
             &DistinguishedName::common_name("CA"),
             &DistinguishedName::common_name("leaf"),
-            &AnyPublicKey::Rsa(ca_b.public_key()),
+            &AnyPublicKey::Rsa(ca_b.public_key().clone()),
             &validity(),
             2,
             &[
@@ -1089,7 +1089,7 @@ mod tests {
             &CertSigner::Rsa(&ca_b),
             &DistinguishedName::common_name("CA"),
             &DistinguishedName::common_name("leaf"),
-            &AnyPublicKey::Rsa(ca_b.public_key()),
+            &AnyPublicKey::Rsa(ca_b.public_key().clone()),
             &validity(),
             2,
             &[

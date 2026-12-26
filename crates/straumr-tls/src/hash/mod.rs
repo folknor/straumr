@@ -94,7 +94,11 @@ impl HashId {
     }
 }
 
-/// Bind the concrete SHA-2 type for a runtime digest identity.
+/// Evaluates an expression with the type of the digest that a [`HashId`] stands for, which
+/// is how a digest known only at run time gets to a function that is generic over it. The
+/// expression is compiled for each of them and has the same type for all.
+///
+/// `with_digest!(hash, D => key.verify_pkcs1v15::<D>(message, signature))`
 macro_rules! with_digest {
     ($hash:expr, $digest:ident => $body:expr) => {
         match $hash {
@@ -185,13 +189,14 @@ mod sealed {
 ///
 /// Sealed to hashers that wipe their state on drop.
 pub trait Digest: Clone + sealed::FastPaths<<Self as Digest>::Output> {
-    /// The fixed-size output type, e.g. `[u8; 32]` for SHA-256.
-    type Output: AsRef<[u8]> + AsMut<[u8]> + Copy;
+    /// The fixed-size output type, e.g. `[u8; 32]` for SHA-256. Hold one that is
+    /// secret, such as a derived key, in [`Zeroizing`](crate::Zeroizing), which wipes it.
+    type Output: AsRef<[u8]> + AsMut<[u8]> + Copy + crate::Zeroize;
 
     /// A block-sized byte buffer (`[u8; BLOCK_LEN]`), used by block-oriented
     /// constructions such as HMAC that cannot name `[u8; BLOCK_LEN]` directly
     /// in generic code on stable Rust.
-    type Block: AsRef<[u8]> + AsMut<[u8]> + Copy;
+    type Block: AsRef<[u8]> + AsMut<[u8]> + Copy + crate::Zeroize;
 
     /// Digest output length, in bytes.
     const OUTPUT_LEN: usize;

@@ -212,11 +212,14 @@ impl<'a> Reader<'a> {
         Ok(tag)
     }
 
-    /// X.690 §11.6 orders SET OF members by complete DER encoding.
+    /// Reads a `SET OF`, returning a sub-reader over its elements, which have to be in
+    /// the order of their complete encodings (X.690 §11.6). Equal ones may repeat.
     pub(crate) fn read_set_of(&mut self) -> Result<Self, Error> {
         self.read_tagged_set_of(tag::SET)
     }
 
+    /// [`read_set_of`](Self::read_set_of) under another `tag`, for a set with an
+    /// IMPLICIT one.
     pub(crate) fn read_tagged_set_of(&mut self, tag: u8) -> Result<Self, Error> {
         let bytes = self.read_tlv(tag)?;
         let mut elements = Self::new(bytes);
@@ -398,7 +401,8 @@ pub(crate) fn is_canonical_bit_string(body: &[u8]) -> bool {
     }
 }
 
-/// INTEGER zero needs one content octet even for an empty input.
+/// An unsigned big-endian value without its leading zeros. Zero keeps one octet, and an
+/// empty input is zero. This makes a value canonical and checks nothing.
 pub(crate) fn integer_magnitude(bytes: &[u8]) -> &[u8] {
     match unsigned_magnitude(bytes).0 {
         [] => &[0],
@@ -429,8 +433,9 @@ fn unsigned_integer(body: &[u8]) -> Result<&[u8], Error> {
     }
 }
 
-/// A malformed INTEGER is an encoding error. A valid value beyond u32
-/// returns None so the caller can report a policy limit separately.
+/// The value of `body`, the contents of a nonnegative INTEGER, or `None` if it does not
+/// fit. What is no DER is an error, so a caller can take a large value for a limit or for
+/// a fault of its own.
 pub(crate) fn unsigned_u32(body: &[u8]) -> Result<Option<u32>, Error> {
     let bytes = unsigned_integer(body)?;
     let bytes = bytes.strip_prefix(&[0]).unwrap_or(bytes);

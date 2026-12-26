@@ -77,7 +77,7 @@ pub(super) fn salt_from<R: crate::rng::RngCore + ?Sized>(
 }
 
 /// The salt of a private operation whose caller supplied no entropy source
-/// (`sign_pkcs1v15`, `PssSpec::sign_with_public_salt`): fresh OS entropy, or all-zero
+/// (`sign_pkcs1v15`, `PssSpec::sign_with_salt`): fresh OS entropy, or all-zero
 /// when the target has no OS source or it fails. The blinder then rests on
 /// the key-derived seed and the per-key operation counter alone, which still
 /// changes on every operation but is shared by clones and forked copies.
@@ -222,7 +222,7 @@ impl BlindingCache {
         self.lock
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .inspect_err(|_| {
-                straumr_diagnostics::report!(straumr_diagnostics::Event::TlsBlindingCacheBusy);
+                straumr_diagnostics::report!(straumr_diagnostics::Event::RsaBlindingCacheBusy);
             })
             .ok()?;
         Some(BlindingLock { cache: self })
@@ -526,8 +526,8 @@ pub(super) fn derive_blinder_boxed(
         // does not make the blinder sequence unpredictable.
         m.update(salt);
         m.update(&c_bytes);
-        let tag = Zeroizing::digest(m.finalize());
-        blinder_bytes.extend_from_slice(tag.bytes.as_ref());
+        let tag = Zeroizing::new(m.finalize());
+        blinder_bytes.extend_from_slice(&tag[..]);
         counter += 1;
     }
     debug_assert_eq!(
@@ -747,8 +747,8 @@ fn blind_walk_index(blinding_seed: &[u8; 32], nonce: u32, salt: &[u8; 16]) -> us
     m.update(b"t");
     m.update(&nonce.to_be_bytes());
     m.update(salt);
-    let tag = Zeroizing::digest(m.finalize());
-    (tag.bytes.as_ref()[0] & 0x0f) as usize
+    let tag = Zeroizing::new(m.finalize());
+    (tag[0] & 0x0f) as usize
 }
 
 /// A fresh blinding base for the cache: `(xᵉ, x⁻¹) mod n` for an
@@ -928,7 +928,7 @@ pub(super) fn raw_private_checked_boxed(
         }
     });
     if key.crt.is_some() {
-        straumr_diagnostics::report!(straumr_diagnostics::Event::TlsRsaFault {
+        straumr_diagnostics::report!(straumr_diagnostics::Event::RsaFault {
             recovered: result.is_ok(),
         });
     }

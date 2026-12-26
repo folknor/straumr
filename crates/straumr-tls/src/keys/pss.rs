@@ -108,7 +108,8 @@ impl PssParams {
 
     /// Encodes the DER `RSASSA-PSS-params` SEQUENCE (fields equal to their
     /// `DEFAULT` omitted, as DER requires; the digest `AlgorithmIdentifier`s
-    /// carry absent parameters per RFC 4055 §2.1).
+    /// carry absent parameters per RFC 4055 §2.1). A `trailer_field` other than 1 is
+    /// written as it is, and [`decode`](Self::decode) refuses it.
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut body = Vec::new();
         // hashAlgorithm: a `HashId` is never the SHA-1 default.

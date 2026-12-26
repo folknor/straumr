@@ -249,7 +249,7 @@ mod tests {
         let policy = SignaturePolicy::modern()
             .permit(AlgorithmId::PssShake128)
             .permit(AlgorithmId::PssShake256);
-        let key = crate::test_util::rsa_test_key_a().public_key();
+        let key = crate::test_util::rsa_test_key_a().public_key().clone();
         let plain = AnyPublicKey::Rsa(key.clone());
         let pss = AnyPublicKey::RsaPss(key, PssRestriction::Unrestricted);
         for shake in [

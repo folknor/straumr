@@ -729,7 +729,7 @@ fn rsa_pss_server(hash: Option<crate::hash::HashId>) -> (ServerConfig, Vec<u8>) 
             &CertSigner::RsaPss(&boxed, crate::hash::HashId::Sha256),
             &name,
             &name,
-            &AnyPublicKey::RsaPss(boxed.public_key(), PssRestriction::Unrestricted),
+            &AnyPublicKey::RsaPss(boxed.public_key().clone(), PssRestriction::Unrestricted),
             &validity,
             1,
             false,

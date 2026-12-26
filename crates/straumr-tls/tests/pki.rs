@@ -95,11 +95,11 @@ fn pki_ps256_and_thumbprints() {
     ] {
         let sig = signer.unwrap().sign(b"header.assertion").unwrap();
         PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
-            .verify(&rsa.public_key(), b"header.assertion", &sig)
+            .verify(rsa.public_key(), b"header.assertion", &sig)
             .unwrap();
         assert!(
             PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
-                .verify(&rsa.public_key(), b"other", &sig)
+                .verify(rsa.public_key(), b"other", &sig)
                 .is_err()
         );
     }

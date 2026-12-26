@@ -38,6 +38,7 @@ impl Poly {
 }
 
 impl ParameterSet {
+    /// The identifier of the set, which names its keys and its signatures alike (RFC 9881).
     pub(crate) const fn oid(self) -> &'static [u64] {
         match self {
             Self::MlDsa44 => crate::algorithm_oid::ID_ML_DSA_44,
@@ -46,6 +47,7 @@ impl ParameterSet {
         }
     }
 
+    /// The set that these arcs name, if it is one of them.
     pub(crate) fn from_oid(oid: &[u64]) -> Option<Self> {
         [Self::MlDsa44, Self::MlDsa65, Self::MlDsa87]
             .into_iter()

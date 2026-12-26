@@ -999,7 +999,7 @@ mod tests {
             b.revoke(&[0x01], Time::utc(2026, 2, 1, 0, 0, 0), None);
             b
         };
-        let rsa_form = AnyPublicKey::Rsa(key.public_key());
+        let rsa_form = AnyPublicKey::Rsa(key.public_key().clone());
         for (hash, alg_id) in [
             (crate::hash::HashId::Sha256, SignatureAlgId::RsaPssSha256),
             (crate::hash::HashId::Sha384, SignatureAlgId::RsaPssSha384),
@@ -1019,7 +1019,7 @@ mod tests {
             crl.verify_signature_with(&signer.public_key()).unwrap();
             crl.verify_signature_with(&rsa_form).unwrap();
             crl.verify_signature_with(&AnyPublicKey::RsaPss(
-                key.public_key(),
+                key.public_key().clone(),
                 PssRestriction::Unrestricted,
             ))
             .unwrap();
@@ -1031,7 +1031,7 @@ mod tests {
             };
             assert_eq!(
                 crl.verify_signature_with(&AnyPublicKey::RsaPss(
-                    key.public_key(),
+                    key.public_key().clone(),
                     PssRestriction::for_hash(other),
                 ))
                 .err(),

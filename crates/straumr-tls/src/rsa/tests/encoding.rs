@@ -58,7 +58,7 @@ fn secret_der_helpers_match_generic_encoders() {
 
 #[test]
 fn public_key_der_pem_roundtrip() {
-    let pk = rsa_test_key_a().public_key();
+    let pk = rsa_test_key_a().public_key().clone();
 
     let der = pk.to_pkcs1_der();
     assert_eq!(der[0], 0x30); // SEQUENCE
@@ -224,7 +224,7 @@ fn two_prime_key_respects_prime_count_limit() {
 /// rejected (the `is_odd` gate of `validate_public_exponent`).
 #[test]
 fn from_pkcs1_der_rejects_even_exponent() {
-    let pk = rsa_test_key_a().public_key();
+    let pk = rsa_test_key_a().public_key().clone();
     let n_bytes = boxed_be(pk.modulus());
     let der = encode_sequence(&[encode_integer(&n_bytes), encode_integer(&[4])].concat());
     assert!(BoxedRsaPublicKey::from_pkcs1_der(&der).is_err());
@@ -235,7 +235,7 @@ fn from_pkcs1_der_rejects_even_exponent() {
 /// verify path).
 #[test]
 fn from_pkcs1_der_rejects_even_modulus() {
-    let pk = rsa_test_key_a().public_key();
+    let pk = rsa_test_key_a().public_key().clone();
     // Clear bit 0 of the real 2048-bit modulus to make it even while keeping
     // its bit length above the size floor, so the odd-modulus gate is what
     // fires (not the size floor).
@@ -267,7 +267,7 @@ fn from_pkcs1_der_rejects_undersized_modulus() {
 /// identity); rejected at parse time.
 #[test]
 fn from_pkcs1_der_rejects_unit_exponent() {
-    let pk = rsa_test_key_a().public_key();
+    let pk = rsa_test_key_a().public_key().clone();
     let n_bytes = boxed_be(pk.modulus());
     let der = encode_sequence(&[encode_integer(&n_bytes), encode_integer(&[1])].concat());
     assert!(BoxedRsaPublicKey::from_pkcs1_der(&der).is_err());
@@ -537,7 +537,7 @@ fn from_pkcs1_der_rejects_private_exponent_out_of_range() {
 /// public parser.
 #[test]
 fn from_pkcs1_der_rejects_oversized_exponent() {
-    let pk = rsa_test_key_a().public_key();
+    let pk = rsa_test_key_a().public_key().clone();
     let mut e_raw = [0u8; 250];
     e_raw[0] = 0x80;
     e_raw[249] = 0x01;

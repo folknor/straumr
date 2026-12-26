@@ -57,7 +57,7 @@ pub struct BoxedRsaPublicKey {
 ///
 /// Every result is checked with the public exponent before it is released. If
 /// one that was computed with the primes fails, it is computed again without
-/// the CRT, and `TlsRsaFault` is reported to diagnostics. Signing returns
+/// the CRT, and `RsaFault` is reported to diagnostics. Signing returns
 /// [`Error::InvalidKey`] if that fails too.
 pub struct BoxedRsaPrivateKey {
     /// The public half, `n`, `e`, `k` and the Montgomery context of `n`,
@@ -345,6 +345,13 @@ impl BoxedRsaPublicKey {
         validate_public_params(&self.n, &self.e, policy)
     }
 
+    /// Whether the modulus is long enough for a PKCS#1 v1.5 signature with `D`. Signing
+    /// with a shorter one is [`Error::MessageTooLong`]. Whether that length is safe is
+    /// another question.
+    pub(crate) fn fits_pkcs1v15<D: Pkcs1Digest>(&self) -> bool {
+        emsa::pkcs1_fits::<D>(self.k)
+    }
+
     /// Verifies a PKCS#1 v1.5 signature over `msg`, hashing with `D`.
     pub fn verify_pkcs1v15<D: Pkcs1Digest>(&self, msg: &[u8], sig: &[u8]) -> Result<(), Error> {
         let (mut em, mut expected) = (vec![0u8; self.k], vec![0u8; self.k]);
@@ -527,11 +534,10 @@ impl BoxedRsaPrivateKey {
         }
     }
 
-    /// The corresponding public key: a copy of the half the private key
-    /// holds, Montgomery context included, so nothing is recomputed. It has
-    /// had the checks of the constructor that built this key, no more.
-    pub fn public_key(&self) -> BoxedRsaPublicKey {
-        self.public.clone()
+    /// The public half. It has had the checks of the constructor that built this
+    /// key, no more.
+    pub fn public_key(&self) -> &BoxedRsaPublicKey {
+        &self.public
     }
 
     /// The modulus.
@@ -621,9 +627,6 @@ impl emsa::PublicModulus for BoxedRsaPublicKey {
 impl RawPrivate for BoxedRsaPrivateKey {
     fn key_size(&self) -> usize {
         self.public.k
-    }
-    fn modulus_bits(&self) -> usize {
-        self.public.n.bit_len()
     }
     fn raw_private_in_place(&self, buf: &mut [u8], salt: &[u8; 16]) -> Result<(), Error> {
         let c_uint = BoxedUint::from_be_bytes(buf);

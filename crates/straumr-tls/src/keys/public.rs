@@ -299,7 +299,7 @@ mod tests {
 
     #[test]
     fn rsa_spki_roundtrip() {
-        let pk = rsa_test_key_a().public_key();
+        let pk = rsa_test_key_a().public_key().clone();
         let mut n = [0u8; 256];
         pk.modulus().write_be_bytes(&mut n);
         let mut e = [0u8; 256];
@@ -344,7 +344,7 @@ mod tests {
         use crate::der::{encode_bit_string, encode_sequence, oid_tlv};
 
         // Build a real RSA public-key BIT STRING from the test key.
-        let pk = rsa_test_key_a().public_key();
+        let pk = rsa_test_key_a().public_key().clone();
         let mut n_bytes = [0u8; 256];
         pk.modulus().write_be_bytes(&mut n_bytes);
         let mut e_bytes = [0u8; 256];
@@ -406,7 +406,7 @@ mod tests {
     }
 
     fn boxed_rsa_a() -> BoxedRsaPublicKey {
-        let pk = rsa_test_key_a().public_key();
+        let pk = rsa_test_key_a().public_key().clone();
         let mut n = [0u8; 256];
         pk.modulus().write_be_bytes(&mut n);
         let mut e = [0u8; 256];

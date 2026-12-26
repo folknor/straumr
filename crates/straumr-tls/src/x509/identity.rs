@@ -23,7 +23,7 @@ impl Certificate {
             key,
             name,
             name,
-            &key.public_key(),
+            key.public_key(),
             validity,
             1,
             false,

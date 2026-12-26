@@ -527,7 +527,8 @@ fn a_client_whose_own_key_fails_shows_no_certificate() {
     let leaf = Certificate::self_signed(&good, &name, &validity, 1, false).unwrap();
     let public = BoxedRsaPrivateKey::from_pkcs1_der(&good.to_pkcs1_der())
         .unwrap()
-        .public_key();
+        .public_key()
+        .clone();
     let broken = BoxedRsaPrivateKey::from_components(
         public.modulus().clone(),
         BoxedUint::from_u64(65537),

@@ -2,8 +2,8 @@
 //!
 //! CRL ingestion builds the serial index that verification searches.
 //! The alternate path exercises signature memo lookups that reuse the
-//! issuer key digest. RSA public key extraction clones the public half
-//! with its precomputed Montgomery context.
+//! issuer key digest. A clone of an RSA public key takes along
+//! its precomputed Montgomery context.
 //!
 //! * `crl-ingest`: `--crl PATH --count N`. N fresh `CrlStore`s, each
 //!   loading the CRL with `add_der` and dropped inside the loop. The DER is
@@ -20,9 +20,9 @@
 //! * `web-verify` ([`web`]), `x509-parse` ([`parse`]), `roots-load`,
 //!   `key-load` and `cert-issue` ([`load`]): the same subjects with inputs that
 //!   are shaped as on the public web.
-//! * `rsa-public-key`: `--key PATH --bits B --count N`. N calls of
-//!   `BoxedRsaPrivateKey::public_key` on a key loaded before the window,
-//!   each result passed through `black_box` and dropped inside the loop.
+//! * `rsa-public-key`: `--key PATH --bits B --count N`. N clones of
+//!   the public half of a key loaded before the window,
+//!   each passed through `black_box` and dropped inside the loop.
 //!
 //! CRL loads and chain verifications must give the expected result once
 //! before the window and on every call inside it. The RSA instrument
@@ -330,7 +330,7 @@ fn rsa_public_key(args: &mut Args, report: &mut Report, markers: &Markers) -> Ou
 
     phases.open_window();
     for _ in 0..count {
-        drop(black_box(black_box(&key).public_key()));
+        drop(black_box(black_box(&key).public_key().clone()));
     }
     phases.close_window();
     phases.finish(report);

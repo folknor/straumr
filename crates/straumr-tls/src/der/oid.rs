@@ -128,8 +128,8 @@ pub fn oid_tlv(arcs: &[u64]) -> Vec<u8> {
 }
 
 /// Encodes an `AlgorithmIdentifier`: `SEQUENCE { algorithm OID, parameters }`.
-/// For the algorithms here, `parameters` is `NULL` when `null_params` is set
-/// (RSA), else absent.
+/// `parameters` is `NULL` if `null_params` is set, as for RSA, and absent if not. For
+/// others put the sequence together. Panics on arcs that [`encode_oid_arcs`] refuses.
 pub(crate) fn algorithm_identifier(algorithm: &[u64], null_params: bool) -> Vec<u8> {
     let mut body = oid_tlv(algorithm);
     if null_params {

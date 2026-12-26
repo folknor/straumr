@@ -24,6 +24,7 @@
 //! signature scheme. This personalizes the SHA-256 HMAC-DRBG for signing.
 
 use super::schedule::{HashAlg, with_suite_hash};
+use crate::Zeroizing;
 use crate::hash::{Digest, Hmac};
 use crate::tls::Error;
 use crate::tls::secret::MasterSecret;
@@ -34,13 +35,13 @@ use crate::tls::secret::MasterSecret;
 /// A(2) || seed) || ...` where `A(0) = seed`, `A(i) = HMAC(secret, A(i-1))`.
 fn p_hash_impl<D: Digest>(secret: &[u8], seed: &[u8], out: &mut [u8]) {
     let mac = Hmac::<D>::new(crate::hash::HmacKey::new(secret));
-    let mut a = crate::Zeroizing::digest(mac.mac_parts(&[seed]));
+    let mut a = Zeroizing::new(mac.mac_parts(&[seed]));
     let mut chunks = out.chunks_mut(D::OUTPUT_LEN).peekable();
     while let Some(chunk) = chunks.next() {
-        let block = crate::Zeroizing::digest(mac.mac_parts(&[a.bytes.as_ref(), seed]));
-        chunk.copy_from_slice(&block.bytes.as_ref()[..chunk.len()]);
+        let block = Zeroizing::new(mac.mac_parts(&[(*a).as_ref(), seed]));
+        chunk.copy_from_slice(&(*block).as_ref()[..chunk.len()]);
         if chunks.peek().is_some() {
-            a = crate::Zeroizing::digest(mac.mac_parts(&[a.bytes.as_ref()]));
+            a = Zeroizing::new(mac.mac_parts(&[(*a).as_ref()]));
         }
     }
 }

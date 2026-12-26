@@ -133,11 +133,11 @@ mod tests {
     use alloc::vec::Vec;
 
     fn rsa() -> AnyPublicKey {
-        AnyPublicKey::Rsa(rsa_test_key_a().public_key())
+        AnyPublicKey::Rsa(rsa_test_key_a().public_key().clone())
     }
 
     fn pss(restriction: PssRestriction) -> AnyPublicKey {
-        AnyPublicKey::RsaPss(rsa_test_key_a().public_key(), restriction)
+        AnyPublicKey::RsaPss(rsa_test_key_a().public_key().clone(), restriction)
     }
 
     fn ecdsa(curve: CurveId) -> AnyPublicKey {
