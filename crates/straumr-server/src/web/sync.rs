@@ -43,9 +43,10 @@ use straumr_base::{Lock, panics::discard};
 /// Counts running synchronous calls against a limit, without a queue. The
 /// limit is the app's, not a server's: every server sharing the app shares
 /// it, so its default is deliberately not derived from any one server's
-/// `Admission::max_connections`. Connections the blocking server runs on its
-/// threads take no permit (admission bounds them), so an offload never waits
-/// on a connection for one.
+/// `Admission::max_connections`. On the blocking server, HTTP/1.1 work
+/// running on the connection's own thread takes no permit. An HTTP/2
+/// connection must keep driving all its streams, including uploads a
+/// handler may be waiting for, so synchronous work there needs a worker.
 pub(crate) struct Workers {
     used: AtomicUsize,
     // Work that outlives its call holds this Arc, also while max_workers sets it.

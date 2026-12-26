@@ -486,6 +486,102 @@ fn many_requests_share_a_connection() {
     });
 }
 
+/// Negotiating HTTP/2 on the blocking TLS listener can bring a request under
+/// the worker limit even when the same request over HTTP/1.1 still succeeds.
+#[test]
+fn only_http2_needs_a_worker_on_the_blocking_connection_thread() {
+    use straumr_server::web::NoWorker;
+
+    fn check(got: &Got, status: u16) {
+        assert!(got.ended && got.reset.is_none(), "{got:?}");
+        assert_eq!(got.status, status);
+        if status == 200 {
+            assert_eq!(got.body, b"ok");
+        }
+    }
+
+    let mut app = App::default();
+    app.max_workers(1);
+    let (entered, busy) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    app.blocking_route(Method::GET, "/hold", BodyLimit(0), move |_| {
+        entered.send(()).unwrap();
+        let result = wait.lock().unwrap().recv_timeout(TIME);
+        assert_ne!(result, Err(mpsc::RecvTimeoutError::Timeout));
+        ok().body(&b"ok"[..])
+    });
+    let (called, calls) = mpsc::channel();
+    let handled = called.clone();
+    app.blocking_route(Method::GET, "/handler", BodyLimit(0), move |_| {
+        handled.send("handler").unwrap();
+        ok().body(&b"ok"[..])
+    });
+    app.route(Method::GET, "/writer", BodyLimit(0), move |_| {
+        let written = called.clone();
+        async move {
+            Reply::writer(ok(), Some(2), move |out| {
+                written.send("writer").unwrap();
+                out.write_all(b"ok")
+            })
+        }
+    });
+    app.route(Method::GET, "/async", BodyLimit(0), |_| async {
+        ok().body(&b"ok"[..])
+    });
+
+    let server = start_with((Kind::Threads, true), app, |s| s.config = Config::default());
+    let mut client = server.client();
+    let held = client.get("/hold");
+    busy.recv_timeout(TIME).unwrap();
+    for path in ["/handler", "/writer"] {
+        let mut one = server.stream(&[b"http/1.1"]);
+        write!(
+            one,
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut answer = String::new();
+        one.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        assert!(answer.ends_with("\r\n\r\nok"), "{answer}");
+
+        let stream = client.get(path);
+        check(client.wait(stream), 503);
+    }
+    let buffered = client.get("/async");
+    check(client.wait(buffered), 200);
+    let mut other = server.client();
+    let stream = other.get("/handler");
+    check(other.wait(stream), 503);
+    assert_eq!(calls.try_iter().collect::<Vec<_>>(), ["handler", "writer"]);
+
+    release.send(()).unwrap();
+    check(client.wait(held), 200);
+    for path in ["/handler", "/writer"] {
+        let stream = client.get(path);
+        check(client.wait(stream), 200);
+    }
+    (server.stop)();
+    client.dismissed();
+    other.dismissed();
+    let events = server.finish();
+    assert_eq!(calls.try_iter().collect::<Vec<_>>(), ["handler", "writer"]);
+    assert_eq!(events.len(), 3, "{events:?}");
+    for event in events {
+        assert!(
+            matches!(
+                event,
+                ListenerEvent::Refused {
+                    refusal: Refusal::Worker(NoWorker::Full),
+                    ..
+                }
+            ),
+            "{event:?}"
+        );
+    }
+}
+
 /// What gRPC asks of a server: both directions at once, each under its window,
 /// and the status behind the last message, or in the place of all of them.
 #[test]
@@ -2738,6 +2834,9 @@ fn a_hook_that_shakes_hands_itself_speaks_http1() {
 /// A client that shares no code with this server.
 #[test]
 fn node_speaks_with_both_servers() {
+    let Some(node) = straumr_test_support::test_peer("node") else {
+        return;
+    };
     const SCRIPT: &str = r#"
 const http2 = require('http2');
 const [url, ca] = process.argv.slice(1);
@@ -2780,10 +2879,7 @@ setTimeout(() => fail('too slow'), 8000).unref();
         } else {
             args.push(format!("http://{}", server.addr));
         }
-        let out = straumr_test_support::require_peer("node")
-            .args(args)
-            .output()
-            .unwrap();
+        let out = node.command().args(args).output().unwrap();
         assert!(out.status.success(), "{at:?} {out:?}");
         // Node names the port as well, which has as many digits.
         let host = server.addr.to_string().len();
