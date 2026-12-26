@@ -49,6 +49,7 @@ fn authenticated() {
             }
         })
         .expect("westmere", "fused_x86::xmm::gcm")
+        .expect("westmere", "aes::x86::encrypt_blocks")
         .expect("westmere", "xmm::apply_ssse3")
         .expect("sandybridge", "xmm::apply_avx")
         .expect("haswell", "simd::apply_keystream")
@@ -77,6 +78,7 @@ fn chained_blocks() {
                 assert_eq!(crate::ct::pkcs7_unpad(&data), end);
             }
         })
-        .expect("westmere", "x86_wide::xmm::cbc_decrypt");
+        .expect("westmere", "aes::x86::encrypt_block")
+        .expect("westmere", "aes::x86::decrypt_blocks");
     });
 }

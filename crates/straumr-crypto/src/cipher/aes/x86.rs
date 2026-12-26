@@ -1,7 +1,6 @@
-//! AES-NI hardware backend (x86_64): single blocks and narrow batches, which
-//! need AES-NI and SSE2 only. [`super::x86_wide`] holds the wide paths. Both
-//! read the forward schedule directly and derive inverse round keys with
-//! AESIMC as needed.
+//! AES-NI single blocks and batches on x86_64 require AES-NI and SSE2.
+//! They read the forward schedule directly and derive inverse round keys
+//! with AESIMC as needed.
 
 use super::Schedule;
 use crate::cpu;
@@ -182,4 +181,119 @@ fn decrypt_many<S: Schedule>(round_keys: &S, blocks: &mut [u8]) {
     // spill slots are the only place it could survive.
     cpu::wipe(&mut ks);
     cpu::wipe(&mut b);
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::cipher::aes::AesKey;
+    use crate::cipher::{Aes128, Aes256, Cbc};
+    use crate::cpu::levels::at_every_level;
+    use std::vec::Vec;
+    use straumr_test_support::random::fill;
+
+    /// Every remainder of the eight-block pipeline and the CBC window, plus large buffers.
+    fn block_counts() -> Vec<usize> {
+        let mut v: Vec<usize> = (0..=80).collect();
+        v.extend([
+            95,
+            96,
+            97,
+            127,
+            128,
+            129,
+            255,
+            256,
+            257,
+            1024 + 7,
+            4096 + 13,
+        ]);
+        v
+    }
+
+    macro_rules! per_key {
+        ($body:ident) => {{
+            let mut k16 = [0u8; 16];
+            let mut k32 = [0u8; 32];
+            fill(16, &mut k16);
+            fill(32, &mut k32);
+            $body(
+                &AesKey::from(Aes128::new(&crate::Zeroizing::new(k16))),
+                &AesKey::from(Aes128::new_software(&crate::Zeroizing::new(k16))),
+                "AES-128",
+            );
+            $body(
+                &AesKey::from(Aes256::new(&crate::Zeroizing::new(k32))),
+                &AesKey::from(Aes256::new_software(&crate::Zeroizing::new(k32))),
+                "AES-256",
+            );
+        }};
+    }
+
+    #[test]
+    fn batches_match_portable() {
+        fn run(hw: &AesKey, sw: &AesKey, name: &str) {
+            for n in block_counts() {
+                // Offset 3: unaligned for every vector width.
+                let mut buf = std::vec![0u8; 16 * n + 3];
+                fill(n as u64, &mut buf);
+                let data = buf[3..].to_vec();
+                let mut a = data.clone();
+                sw.encrypt_blocks(&mut a);
+                hw.encrypt_blocks(&mut buf[3..]);
+                assert_eq!(&buf[3..], &a[..], "{name} enc n={n}");
+                hw.decrypt_blocks(&mut buf[3..]);
+                assert_eq!(&buf[3..], &data[..], "{name} dec n={n}");
+            }
+        }
+        let ran = at_every_level("aes ecb", || per_key!(run));
+        for level in ["aes-only", "westmere", "alderlake", "icelake"] {
+            ran.expect(level, "aes::x86::encrypt_blocks")
+                .expect(level, "aes::x86::decrypt_blocks");
+        }
+    }
+
+    #[test]
+    fn cbc_matches_portable() {
+        fn run(hw: &AesKey, sw: &AesKey, name: &str) {
+            let mut iv = [0u8; 16];
+            fill(3, &mut iv);
+            for n in block_counts() {
+                let mut buf = std::vec![0u8; 16 * n + 1];
+                fill(n as u64 ^ 0xc0, &mut buf);
+                let pt = buf[1..].to_vec();
+                // Reference: the generic serial encryptor of the portable AES.
+                let mut want = pt.clone();
+                Cbc::new(sw.clone(), &iv).encrypt(&mut want).unwrap();
+                Cbc::new(hw.clone(), &iv).encrypt(&mut buf[1..]).unwrap();
+                assert_eq!(&buf[1..], &want[..], "{name} enc n={n}");
+                Cbc::new(hw.clone(), &iv).decrypt(&mut buf[1..]).unwrap();
+                assert_eq!(&buf[1..], &pt[..], "{name} dec n={n}");
+            }
+            // The chain continues across calls of uneven block counts, and
+            // agrees with the portable decryptor.
+            let mut data = std::vec![0u8; 16 * 300];
+            fill(77, &mut data);
+            let pt = data.clone();
+            let mut enc = Cbc::new(hw.clone(), &iv);
+            let mut dec = Cbc::new(hw.clone(), &iv);
+            let mut sw_dec = Cbc::new(sw.clone(), &iv);
+            let mut off = 0;
+            for blocks in [1usize, 7, 33, 2, 64, 17, 100, 76] {
+                let part = &mut data[off..off + 16 * blocks];
+                enc.encrypt(part).unwrap();
+                let mut ct = part.to_vec();
+                sw_dec.decrypt(&mut ct).unwrap();
+                assert_eq!(ct, &pt[off..off + 16 * blocks], "{name} sw dec {blocks}");
+                dec.decrypt(part).unwrap();
+                assert_eq!(part, &pt[off..off + 16 * blocks], "{name} chained {blocks}");
+                off += 16 * blocks;
+            }
+            assert_eq!(off, data.len());
+        }
+        let ran = at_every_level("aes cbc", || per_key!(run));
+        for level in ["aes-only", "westmere", "alderlake", "icelake"] {
+            ran.expect(level, "aes::x86::encrypt_block")
+                .expect(level, "aes::x86::decrypt_blocks");
+        }
+    }
 }

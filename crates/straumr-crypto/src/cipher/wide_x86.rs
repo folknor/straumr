@@ -7,10 +7,9 @@
 //! | `Ymm` | 256-bit  | 2               | + AVX2, VAES, VPCLMULQDQ (YMM OS state) |
 //! | `Zmm` | 512-bit  | 4               | + AVX-512F/BW (opmask/ZMM OS state)     |
 //!
-//! The kernels (ECB, CBC, GHASH and the
-//! stitched AES-CTR + GHASH loop of GCM) are generic `#[inline(always)]`
-//! functions over the [`Lanes`] trait, whose methods are thin wrappers around
-//! one intrinsic each. Every operation takes the token of its own tier, so a
+//! GHASH and the stitched AES-CTR + GHASH loop of GCM are generic
+//! `#[inline(always)]` functions over [`Lanes`]. Its methods wrap individual
+//! intrinsics. Every operation takes the token of its own tier, so a
 //! kernel can run an instruction only by holding the proof for it: the
 //! 128-bit remainder of a wider kernel narrows its token with
 //! [`WideCpu::xmm`], and nothing widens one. Each tier has an entry point per
@@ -155,8 +154,6 @@ pub(super) trait Lanes: Vector + sealed::Sealed {
     fn first(self, isa: Self::Cpu) -> __m128i;
     /// XOR of all lanes.
     fn fold(self, isa: Self::Cpu) -> __m128i;
-    /// `[prev, cur₀, ..., cur_{L-2}]`: the vector one block behind `cur`.
-    fn shift_in(isa: Self::Cpu, prev: __m128i, cur: Self) -> Self;
     fn xor(self, isa: Self::Cpu, o: Self) -> Self;
     fn add32(self, isa: Self::Cpu, o: Self) -> Self;
     /// Byte reversal within each 128-bit lane.
@@ -165,8 +162,6 @@ pub(super) trait Lanes: Vector + sealed::Sealed {
     fn swap64(self, isa: Self::Cpu) -> Self;
     fn enc(self, isa: Self::Cpu, k: Self) -> Self;
     fn enc_last(self, isa: Self::Cpu, k: Self) -> Self;
-    fn dec(self, isa: Self::Cpu, k: Self) -> Self;
-    fn dec_last(self, isa: Self::Cpu, k: Self) -> Self;
     /// Carry-less product of the low halves of each lane.
     fn clmul00(self, isa: Self::Cpu, o: Self) -> Self;
     /// Carry-less product of the high halves of each lane.
@@ -210,10 +205,6 @@ impl Lanes for Xmm {
         self.0
     }
     #[inline(always)]
-    fn shift_in(_: Self::Cpu, prev: __m128i, _cur: Self) -> Self {
-        Xmm(prev)
-    }
-    #[inline(always)]
     fn xor(self, isa: Self::Cpu, o: Self) -> Self {
         Xmm(isa._mm_xor_si128(self.0, o.0))
     }
@@ -236,14 +227,6 @@ impl Lanes for Xmm {
     #[inline(always)]
     fn enc_last(self, isa: Self::Cpu, k: Self) -> Self {
         Xmm(isa._mm_aesenclast_si128(self.0, k.0))
-    }
-    #[inline(always)]
-    fn dec(self, isa: Self::Cpu, k: Self) -> Self {
-        Xmm(isa._mm_aesdec_si128(self.0, k.0))
-    }
-    #[inline(always)]
-    fn dec_last(self, isa: Self::Cpu, k: Self) -> Self {
-        Xmm(isa._mm_aesdeclast_si128(self.0, k.0))
     }
     #[inline(always)]
     fn clmul00(self, isa: Self::Cpu, o: Self) -> Self {
@@ -289,11 +272,6 @@ impl Lanes for Ymm {
         )
     }
     #[inline(always)]
-    fn shift_in(isa: Self::Cpu, prev: __m128i, cur: Self) -> Self {
-        // Low lane from `prev`, high lane from `cur`'s low lane.
-        Ymm(isa._mm256_permute2x128_si256::<0x20>(isa._mm256_castsi128_si256(prev), cur.0))
-    }
-    #[inline(always)]
     fn xor(self, isa: Self::Cpu, o: Self) -> Self {
         Ymm(isa._mm256_xor_si256(self.0, o.0))
     }
@@ -316,14 +294,6 @@ impl Lanes for Ymm {
     #[inline(always)]
     fn enc_last(self, isa: Self::Cpu, k: Self) -> Self {
         Ymm(isa._mm256_aesenclast_epi128(self.0, k.0))
-    }
-    #[inline(always)]
-    fn dec(self, isa: Self::Cpu, k: Self) -> Self {
-        Ymm(isa._mm256_aesdec_epi128(self.0, k.0))
-    }
-    #[inline(always)]
-    fn dec_last(self, isa: Self::Cpu, k: Self) -> Self {
-        Ymm(isa._mm256_aesdeclast_epi128(self.0, k.0))
     }
     #[inline(always)]
     fn clmul00(self, isa: Self::Cpu, o: Self) -> Self {
@@ -373,11 +343,6 @@ impl Lanes for Zmm {
         )
     }
     #[inline(always)]
-    fn shift_in(isa: Self::Cpu, prev: __m128i, cur: Self) -> Self {
-        // (cur : splat(prev)) >> 6 qwords = [prev, cur₀, cur₁, cur₂].
-        Zmm(isa._mm512_alignr_epi64::<6>(cur.0, isa._mm512_broadcast_i32x4(prev)))
-    }
-    #[inline(always)]
     fn xor(self, isa: Self::Cpu, o: Self) -> Self {
         Zmm(isa._mm512_xor_si512(self.0, o.0))
     }
@@ -400,14 +365,6 @@ impl Lanes for Zmm {
     #[inline(always)]
     fn enc_last(self, isa: Self::Cpu, k: Self) -> Self {
         Zmm(isa._mm512_aesenclast_epi128(self.0, k.0))
-    }
-    #[inline(always)]
-    fn dec(self, isa: Self::Cpu, k: Self) -> Self {
-        Zmm(isa._mm512_aesdec_epi128(self.0, k.0))
-    }
-    #[inline(always)]
-    fn dec_last(self, isa: Self::Cpu, k: Self) -> Self {
-        Zmm(isa._mm512_aesdeclast_epi128(self.0, k.0))
     }
     #[inline(always)]
     fn clmul00(self, isa: Self::Cpu, o: Self) -> Self {

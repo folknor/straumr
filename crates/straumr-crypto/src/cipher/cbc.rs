@@ -5,8 +5,6 @@
 //! multiple of 16. It provides confidentiality only - it is unauthenticated.
 //! A (key, IV) pair must never be reused, and the IV must be unpredictable.
 
-#[cfg(target_arch = "x86_64")]
-use super::aes::{with_schedule, x86_wide};
 use super::{InvalidLength, aes::AesKey};
 use crate::zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -38,16 +36,6 @@ impl Cbc {
         if !data.len().is_multiple_of(16) {
             return Err(InvalidLength);
         }
-        #[cfg(target_arch = "x86_64")]
-        if let Some(t) = self.cipher.wide_tier() {
-            with_schedule!(&self.cipher, |s| x86_wide::cbc_encrypt(
-                t.xmm(),
-                s,
-                &mut self.chain,
-                data
-            ));
-            return Ok(());
-        }
         let (blocks, _) = data.as_chunks_mut::<16>();
         for block in blocks {
             for (b, c) in block.iter_mut().zip(self.chain.iter()) {
@@ -68,16 +56,6 @@ impl Cbc {
     pub fn decrypt(&mut self, data: &mut [u8]) -> Result<(), InvalidLength> {
         if !data.len().is_multiple_of(16) {
             return Err(InvalidLength);
-        }
-        #[cfg(target_arch = "x86_64")]
-        if let Some(t) = self.cipher.wide_tier() {
-            with_schedule!(&self.cipher, |s| x86_wide::cbc_decrypt(
-                t,
-                s,
-                &mut self.chain,
-                data
-            ));
-            return Ok(());
         }
         // Unlike encryption, CBC decryption is parallel: every block's
         // inverse permutation is independent, so a window of blocks goes

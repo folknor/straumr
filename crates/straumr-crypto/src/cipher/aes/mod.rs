@@ -40,7 +40,7 @@ enum Backend {
     },
 }
 
-// Pins the wide tier here for all modes using this key.
+// Pins the wide tier here for GHASH and fused GCM.
 fn detect_backend() -> Backend {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if let Some(isa) = AesIsa::get() {
@@ -67,7 +67,7 @@ pub(super) fn gcm_accelerated() -> bool {
     }
 }
 
-/// The AES, GHASH and GCM kernels a key expanded now would get, as
+/// The standalone AES, GHASH and GCM kernels a key expanded now would get, as
 /// (primitive, kernel) pairs. GHASH and the fused GCM loop take their tier
 /// from the AES key's backend, so all three follow from `detect_backend`.
 #[cfg(straumr_bench)]
@@ -80,17 +80,17 @@ pub(super) fn bench_kernels() -> [(&'static str, &'static str); 3] {
         Backend::Hardware {
             wide: Some(Tier::Xmm(_)),
             ..
-        } => ("aesni-xmm", "clmul-xmm", "fused-xmm"),
+        } => ("aesni", "clmul-xmm", "fused-xmm"),
         #[cfg(target_arch = "x86_64")]
         Backend::Hardware {
             wide: Some(Tier::Ymm(_)),
             ..
-        } => ("vaes-ymm", "vpclmul-ymm", "fused-ymm"),
+        } => ("aesni", "vpclmul-ymm", "fused-ymm"),
         #[cfg(target_arch = "x86_64")]
         Backend::Hardware {
             wide: Some(Tier::Zmm(_)),
             ..
-        } => ("vaes-zmm", "vpclmul-zmm", "fused-zmm"),
+        } => ("aesni", "vpclmul-zmm", "fused-zmm"),
         #[cfg(target_arch = "aarch64")]
         Backend::Hardware { .. } => ("armv8-aes", "pmull", "fused-pmull"),
     };
@@ -244,8 +244,6 @@ fn crypt_block<S: Schedule, const DEC: bool>(backend: Backend, s: &S, block: &mu
 fn crypt_blocks<S: Schedule, const DEC: bool>(backend: Backend, s: &S, blocks: &mut [u8]) {
     match backend {
         Backend::Software => soft::crypt_blocks::<S, DEC>(s, blocks),
-        #[cfg(target_arch = "x86_64")]
-        Backend::Hardware { wide: Some(t), .. } => x86_wide::ecb::<S, DEC>(t, s, blocks),
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         Backend::Hardware { isa, .. } => {
             if DEC {
@@ -455,7 +453,7 @@ mod tests {
     /// On a host with a hardware AES extension, the default backend must agree
     /// byte-for-byte with the constant-time software path - for single blocks
     /// and for the batched `encrypt_blocks`/`decrypt_blocks` (which exercise the
-    /// wide pipeline plus the sub-8/sub-4-block remainder), across all key
+    /// hardware pipeline and its remainder), across all key
     /// sizes. On a host without the extension both sides are software and this
     /// still holds trivially. CI's aarch64 runner exercises the ARM path here.
     #[test]
@@ -477,8 +475,7 @@ mod tests {
                 hw.decrypt_block(&mut h1);
                 assert_eq!(h1, a, "{} dec_block roundtrip", stringify!($ty));
 
-                // Batched: 23 blocks, two 8-wide groups, the 4-block
-                // remainder group and a single-block tail.
+                // Batched: 23 blocks, two groups of eight and seven left over.
                 let mut data = [0u8; 16 * 23];
                 fill(0xDEAD_BEEF, &mut data);
                 let (mut hb, mut sb) = (data, data);

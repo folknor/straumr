@@ -106,9 +106,6 @@ isa_ops! { WideXmm:
     fn _mm_set_epi8(e0: i8, e1: i8, e2: i8, e3: i8, e4: i8, e5: i8, e6: i8, e7: i8, e8: i8, e9: i8, e10: i8, e11: i8, e12: i8, e13: i8, e14: i8, e15: i8) -> __m128i;
     fn _mm_aesenc_si128(a: __m128i, b: __m128i) -> __m128i;
     fn _mm_aesenclast_si128(a: __m128i, b: __m128i) -> __m128i;
-    fn _mm_aesdec_si128(a: __m128i, b: __m128i) -> __m128i;
-    fn _mm_aesdeclast_si128(a: __m128i, b: __m128i) -> __m128i;
-    fn _mm_aesimc_si128(a: __m128i) -> __m128i;
     fn _mm_clmulepi64_si128<const N: i32>(a: __m128i, b: __m128i) -> __m128i;
 }
 
@@ -116,18 +113,14 @@ isa_ops! { WideYmm:
     fn _mm256_setzero_si256() -> __m256i;
     fn _mm256_broadcastsi128_si256(a: __m128i) -> __m256i;
     fn _mm256_zextsi128_si256(a: __m128i) -> __m256i;
-    fn _mm256_castsi128_si256(a: __m128i) -> __m256i;
     fn _mm256_castsi256_si128(a: __m256i) -> __m128i;
     fn _mm256_extracti128_si256<const N: i32>(a: __m256i) -> __m128i;
-    fn _mm256_permute2x128_si256<const N: i32>(a: __m256i, b: __m256i) -> __m256i;
     fn _mm256_xor_si256(a: __m256i, b: __m256i) -> __m256i;
     fn _mm256_add_epi32(a: __m256i, b: __m256i) -> __m256i;
     fn _mm256_shuffle_epi8(a: __m256i, b: __m256i) -> __m256i;
     fn _mm256_shuffle_epi32<const N: i32>(a: __m256i) -> __m256i;
     fn _mm256_aesenc_epi128(a: __m256i, b: __m256i) -> __m256i;
     fn _mm256_aesenclast_epi128(a: __m256i, b: __m256i) -> __m256i;
-    fn _mm256_aesdec_epi128(a: __m256i, b: __m256i) -> __m256i;
-    fn _mm256_aesdeclast_epi128(a: __m256i, b: __m256i) -> __m256i;
     fn _mm256_clmulepi64_epi128<const N: i32>(a: __m256i, b: __m256i) -> __m256i;
 }
 
@@ -138,14 +131,11 @@ isa_ops! { WideZmm:
     fn _mm512_castsi512_si128(a: __m512i) -> __m128i;
     fn _mm512_castsi512_si256(a: __m512i) -> __m256i;
     fn _mm512_extracti64x4_epi64<const N: i32>(a: __m512i) -> __m256i;
-    fn _mm512_alignr_epi64<const N: i32>(a: __m512i, b: __m512i) -> __m512i;
     fn _mm512_xor_si512(a: __m512i, b: __m512i) -> __m512i;
     fn _mm512_add_epi32(a: __m512i, b: __m512i) -> __m512i;
     fn _mm512_shuffle_epi8(a: __m512i, b: __m512i) -> __m512i;
     fn _mm512_shuffle_epi32<const N: i32>(a: __m512i) -> __m512i;
     fn _mm512_aesenc_epi128(a: __m512i, b: __m512i) -> __m512i;
     fn _mm512_aesenclast_epi128(a: __m512i, b: __m512i) -> __m512i;
-    fn _mm512_aesdec_epi128(a: __m512i, b: __m512i) -> __m512i;
-    fn _mm512_aesdeclast_epi128(a: __m512i, b: __m512i) -> __m512i;
     fn _mm512_clmulepi64_epi128<const N: i32>(a: __m512i, b: __m512i) -> __m512i;
 }
