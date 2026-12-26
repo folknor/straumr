@@ -231,7 +231,7 @@ Bench: N/A
 `rsa`, `ec` and `mldsa` have an `Error` enum each, `ec::x25519` has
 `X25519Error`, a one-variant enum outside `ec::Error`, and `mlkem` a unit struct.
 Display texts of `ec::Error` say "ECDSA" for a type that ECDH returns as well. No
-harm, but TLS-005 and TLS-008 come from each module deciding alone.
+harm, but TLS-008 comes from each module deciding alone.
 
 Bench: N/A
 
@@ -390,14 +390,43 @@ it.
 
 Bench: COVERED - `brokkr bench signature --key ecdsa-p256,ecdsa-p384 --op sign,verify,keygen`, kv.us_per_op, and kv.allocations_per_op with `--build allocations`; `brokkr bench key-load --key ecdsa-p256,ecdsa-p384`, wall and the same allocations, for the import.
 
-## CRY-083 - Comments of RSA tests name the wrong check and carry labels of an old review
+## CRY-083 - Comments of key tests name the wrong check, the wrong tracker or an old review
 
-*Paths relative to `crates/straumr-crypto/src/rsa/tests/`.*
+*Paths relative to `crates/straumr-crypto/src/`.*
 
-- The test of an even public modulus in `encoding.rs` says that such a value must never reach `MontModulus::new`,
+- The doc comment of the test `ec_pkcs8_openssl_interop` in `ec/boxed.rs` cites a use case "from issue #24".
+  straumr#24 is another matter, so the number is that of some other tracker.
+- The test of an even public modulus in `rsa/tests/encoding.rs` says that such a value must never reach `MontModulus::new`,
   whose assertion would panic in the verify path. RSA never uses `MontModulus`, which is for the curves. The assertion
   that matters is that of `BoxedMontModulus::new`.
-- `boxed.rs` still has "I-2:" on `rsa_rejects_modulus_above_16384_bits` and "HIGH-severity" on the test of an even
-  modulus through the parser. The text rule `no-audit-labels` in `brokkr.toml` matches neither form.
+- `rsa/tests/boxed.rs` still has "I-2:" on `rsa_rejects_modulus_above_16384_bits` and "HIGH-severity" on the test of
+  an even modulus through the parser. The text rule `no-audit-labels` in `brokkr.toml` matches neither form.
+
+Bench: N/A
+
+## CRY-084 - A set whose element has a high tag number is refused, also where nobody looks at it
+
+*Paths relative to `crates/`. From reading, not run.*
+
+`Reader::read_tagged_set_of` in `straumr-crypto/src/der/mod.rs`, under `read_set_of`, goes over the elements with
+`read_element`, which refuses a tag number of 31 or more. The values of an attribute can be of any type, and
+`read_unknown` is there for such places. So a PKCS#8 private key with a sound attribute whose value is, say,
+`9f 1f 00` is refused as malformed, although attributes are neither enforced nor kept. The same reader is under the
+attributes of a certificate request (`straumr-tls/src/x509/csr.rs`), the names (`x509/name.rs`) and a check in
+`x509/cert/parse.rs`, so each has to be looked at before it changes. It takes a file with such an attribute, and
+nobody is known to write one.
+
+Bench: N/A
+
+## CRY-085 - The public PBES2 decrypt accepts some wrong passwords of a CBC file, and the doc says otherwise
+
+*Paths relative to `crates/straumr-crypto/src/`. From reading, not run.*
+
+The doc of `CipherChoice::Aes256Cbc` in `der/pkcs8/pbes2.rs` says that "the PKCS#8 structural parse on decrypt is the
+integrity gate". That holds for the readers of private keys, which go through `decrypt_private_key`. The public
+`decrypt`, `decrypt_with_limits` and `decrypt_pem` check the padding alone, so a wrong password or a damaged file
+returns other bytes as a success whenever the padding happens to be sound. Their docs do not say it, and the helper
+`synthetic_pkcs8` of the tests relies on it. Move: say it on the three functions and on the variant, or parse there
+too. It takes a caller of these functions itself; the key readers are not affected.
 
 Bench: N/A

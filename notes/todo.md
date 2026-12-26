@@ -168,6 +168,15 @@ code of their own, which is not listed here.
   reach for as long as the system's resolver tries. See `lookup_broke` in
   `crates/straumr-proxy/src/pac/script/names.rs`.
   Bench: N/A
+- **Passing over an `https` or SOCKS 5 proxy that is silent after its first answer.** One that opens TLS, or answers
+  the greeting, and then never answers the request for the target fails every request, with a working proxy behind it
+  in the list, and nothing is remembered. A plain `http` proxy that does the same is passed over. The rule is that a
+  later route is tried only if the proxy never sent a byte, and `docs/proxy-discovery.md` says so ("Failover between
+  routes"), so this changes the contract.
+  Bench: PARTLY - `brokkr bench proxy-down --silence reply` is the plain case.
+- **A sweep for a target without 64-bit atomics**, run by hand. `crates/straumr-http-core/src/body.rs` has a counter
+  under `cfg(not(target_has_atomic = "64"))` that no sweep in `brokkr.toml` and no CI run compiles.
+  Bench: N/A
 - **A certificate check that the TLS engine hands out, as it hands out a signature** (`Step::WantSigner`): it would
   pause at the verifier, hand over an owned check and go on with the verdict. Today the asynchronous driver cannot
   tell which input leads to the verifier, so `take_in_async` in `crates/straumr-tls/src/stream/asynchronous.rs` moves

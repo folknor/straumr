@@ -33,8 +33,13 @@ knows both. Most faults this model was made for were in such conversions.
    `tls::Error::Certificate` does, takes its sentence and its source, and is no link of
    its own.
 6. **Our errors neither print nor hold a rejected text, URL, credential or parser's
-   message.** They say which field broke which rule. The exceptions are numbers; the head
-   of a refusal, held for deliberate access and not printed; and in straumr-sftp the paths
+   message.** They say which field broke which rule. Numbers are an exception, as is the head
+   of a refusal, held for deliberate access and never printed. In straumr-server,
+   `RouteError` and `MountError` keep and print the application's route pattern or mount
+   prefix, quoted and escaped. The method and reason alone cannot identify which of a
+   table of routes failed to register. This exception covers registration only. It does
+   not cover request targets, and both errors stay out of `known`.
+   In straumr-sftp the exceptions are the paths
    an operation works on and what a server or `ssh` said, on one line and escaped, since there
    is no other explanation. The caller's paths are whole. What the other side said, names of
    files included, loses its middle if it is long. A path given as a setting is no exception: the name of the
@@ -125,6 +130,8 @@ that set the bound knows the mark, by `Operation::cut`. It does its work and mak
 which has what was left of the transport's own timeout. So a timeout without the mark is the
 transport's, and is the caller's to hear of. A write that a deadline has ended for good is not
 tried once more at its end, and any other is. A transport that does not ask cannot be interrupted.
+A bound can leave the transport's own timeout out, also one that has no end itself. A bound without
+an end marks nothing, since nothing can have ended by it.
 
 A stream that is polled waits with `Pending`, so a timeout that it returns itself, as the
 system does of a connection that is dead, has ended it, for a read too. The sockets of

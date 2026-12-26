@@ -777,23 +777,6 @@ the thread, which the page of `accept` says. The trait of HTTP-129 would refuse 
 
 Bench: PARTLY - `brokkr bench ws-handshake --driver blocking,tokio --side server,client`: us_per_handshake, what the limit on every opening adds.
 
-## HTTP-133 - A refusal that straumr-http can read is a protocol error here
-
-*From `ws`; paths relative to `crates/straumr-ws/`.*
-
-`straumr-http` reads HTTP/1.1 response heads of 64 KiB, and this client 16 KiB for all heads of the opening together,
-with no setting. A server or CDN that answers the upgrade with a 401 or 403 and a large
-`Content-Security-Policy` or many cookies gives `Error::Refused` with its status below that size and
-`ResponseRejected::HeadTooLarge` above it, which is reported as "the server's answer breaks the rules". The number
-of interim responses differs as well: the HTTP client counts them, this one only their bytes.
-
-On the server side, `ServerHandshake::from_http` holds the retained text to `MAX_HEAD` whatever head the HTTP
-server in front was configured to take. Move: a `max_head` in `Limits`, read by both sides, and passed to
-`UpgradeHeadScan`. Enforced by: nothing mechanical for the relation between the two crates. A family test could
-send one head of 20 KiB through both clients.
-
-Bench: N/A
-
 ## HTTP-141 - Significant WebSocket events that are silent
 
 *From `ws`; paths relative to `crates/straumr-ws/`.*
@@ -810,27 +793,6 @@ The caller gets all of these as errors, so nothing is lost to a program that log
 operator of one that does not. Move: `WsFailed { role, cause }` and `WsRefused { cause }`, with the
 cause as an enum of the diagnostics crate. Both are single places: `Writer::fail` and `AcceptPolicy::check`.
 Enforced by: an exhaustive match from `WsError` and `RequestRefusal` to that enum, so that a new variant has to choose.
-
-Bench: N/A
-
-## HTTP-145 - Three ways to give a time to `straumr-ws`, by driver
-
-*From `ws`; paths relative to `crates/straumr-ws/`.*
-
-| | Opening | Connection |
-|---|---|---|
-| Blocking | `Instant`, and `Instant::now` inside (`By::in_time`, `TimedSocket`) | `impl Fn() -> Instant` |
-| Tokio | `&Cutoff`, with its clock | `Arc<dyn Clock>` |
-| Dialer | `Arc<dyn Clock>` and a `Duration` | the same clock |
-
-`blocking::accept_until` and `connect_until` cannot be given a clock at all, and `accept_with` drops to
-`Instant::now` for the life of the connection. Only `from_upgraded_with_clock` can change that, after an opening done
-by somebody else. So `tests/opening_responses.rs` and `tests/blocking_driver.rs` sleep 50 and wait 150 ms of real
-time, while the Tokio tests of the same rules run on a clock moved by hand.
-
-Move: `Cutoff` in both drivers. `TimedSocket` in straumr-time has to take a clock for that, which is that crate's
-business and would help the HTTP server as well. Enforced by: `disallowed_methods` for `std::time::Instant::now`
-in this crate, as `clippy.toml` does for socket options, with an `expect` on the one default.
 
 Bench: N/A
 
@@ -900,13 +862,18 @@ state of the HTTP/1.1 connection that `response` makes.
 
 Bench: N/A
 
-## HTTP-154 - A move that would settle most of the WebSocket findings
+## HTTP-162 - A panic of the caller's own code can still reach others in straumr-http
 
-*From `ws`; paths relative to `crates/straumr-ws/`.*
+*Paths relative to `crates/straumr-http/src/`. From reading this crate and its dependencies, not reproduced.*
 
-One move takes most of the list with it: **one settings object, checked once.** `Limits`, `Keepalive`, the write timeout, the
-opening's deadline and head budget and the clock are given at several places in three forms, and their relations (frame and
-message, idle and ping, message and output) are prose. A `Settings` with private fields and a `build` that refuses
-contradictions, taken by `AcceptPolicy`, `ClientHandshake` and `Dialer` alike, answers HTTP-133 and HTTP-145.
+- The answer to a request goes through a channel of `async-channel`, in which the waker of the caller is registered
+  (`Reservation::start` in `session.rs`). `try_send`, and the drop of the last sender, wake it from the task of the
+  connection, where nothing contains a panic. On HTTP/2 that ends the connection for its other requests. `contain`
+  around `try_send` is no answer, since `event-listener` wakes between two steps of its own count. Either the waker
+  is wrapped where it is registered, or the head is delivered as the body is, under a `Lock` with an `AtomicWaker`.
+- The error that a blocking reader returned to a read that nobody waits for any more is dropped by `async-task`
+  within its `abort_on_panic`, so one whose drop panics ends the process.
+
+It takes a waker or an error type of the application's that panics.
 
 Bench: N/A

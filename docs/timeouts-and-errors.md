@@ -139,12 +139,25 @@ The WebSocket `Limits` setters use bytes. Pass the result to `with_limits` on
 | `with_send_ahead` | 64 KiB | Tokio queued message allowance |
 | `with_close_search` | 1 MiB | Late Close search, charging at least 1 KiB per read |
 
+The HTTP heads of the opening have budgets of their own, from 256 B to 16 MiB. A server reads a
+request of 16 KiB (`AcceptPolicy::try_with_max_request_head`), and so much does a client send
+(`ClientHandshake::try_with_max_request_head`). For the answer a client has 64 KiB, with all
+informational responses in front of it (`ClientHandshake::try_with_max_response_head`). A larger
+one is rejected with `ResponseRejected::HeadTooLarge` whatever its status, also a refusal that
+would be `Error::Refused` otherwise. A parsed head of an HTTP server or client, as for
+`AcceptPolicy::upgrade`, has only the limits of whoever read it. One that is put together from
+single fields (`ServerHandshake::from_request`, `ClientHandshake::verify`) may have 32 MiB and
+65,536 fields.
+
 `Dialer` also accepts `with_address`, `with_resolver`, `with_dns_pool`, `with_clock`,
 `with_entropy`, `with_connector` and `with_tls`.
 
 `Dialer::with_timeout` covers only the opening handshake. On the blocking driver
-`accept_until` and `connect_until` take an `Instant`, and a `TimedSocket` or a blocking
-`TlsStream` over one, as `accept` and `accept_with` do. After opening:
+`accept_until` and `connect_until` take a `Deadline` on the clock of `Instant::now`, and a
+`TimedSocket`, a blocking `TlsStream` over one or the stream of `blocking::dial`, as `accept` and
+`accept_with` do. The clock of that last one has to go on together with the system's. On Tokio they
+take a `Cutoff`. `Deadline::after(Instant::now(), timeout)` is no limit for a `Duration::MAX`. After
+opening:
 
 - `set_keepalive` replaces the `Keepalive` of an open connection, in both drivers. On
   Tokio both halves have it after `split`, and a receive that waits goes by the new one at
@@ -261,7 +274,9 @@ Each crate plugs into clocks at its configuration boundary: `straumr-http` via
 `Config::clock`, `straumr-proxy` via `ResolverBuilder::clock` and
 `ProxyConnector::new_with_clock` (through `HttpConnector`, connections run on
 the HTTP client's or WebSocket dialer's clock), `straumr-ws` via
-`Dialer::with_clock` (and `Millis` for sans-IO `Connection::on_time`),
+`Dialer::with_clock`, `WebSocket::from_upgraded_with_clock` and the `Cutoff` of the Tokio
+`accept_until` and `connect_until` (and `Millis` for sans-IO `Connection::on_time`; a `TimedSocket`
+waits by the system's clock alone, so the blocking openings over one take no other),
 `straumr-sftp` via `SessionOptions::clock` (`ssh`'s own connect timeout and
 blocking local readers/writers still keep to real time), and `straumr-server`
 via `TransportConfig::clocks` (`Clocks { monotonic, wall }`, where `wall`
@@ -654,6 +669,13 @@ Some events say what no error does:
   second attempt fails too, has that failure in `lost_attempts()`.
 - `HttpLookupQueued`: a host lookup waits because as many as `limits.dns` permits are
   under way.
+- `ProxyMarkedDown`, `ProxyAnsweredAgain`, `ProxySilentForTarget` and `ProxyFailedOver`: what
+  [failover](proxy-discovery.md#failover-between-routes) does. An HTTP client that got through does
+  not say otherwise that a proxy had failed before.
+- `ProxySettingsRead` and `ProxyBypassEntrySkipped`: which kind of settings the system has, and what
+  cannot be read of a [bypass list](proxy-discovery.md#checking-startup-settings).
+- `ProxyPasswordBackoff` and `ProxyPacWorkerQuarantined`: a password or a PAC script is not used
+  again for so long (`wait`).
 - `ProxyLoginExhausted`: a login can make no further answer for its proxy, which has not
   refused it.
 - `ProxyHelperMissing` and `ProxyHelperFailed`: `gsettings` or `nmcli` was not found, or ended

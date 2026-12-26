@@ -67,44 +67,23 @@ instead of "is malformed", which today passes for the wrong cause as well. Enfor
 
 Bench: N/A
 
-## TLS-007 - Variants that name another event than the one that happened
-
-*From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-
-`Error::UnsupportedAlgorithm` ("unsupported X.509 algorithm") also stands for:
-
-- an unknown critical extension in an OCSP response or one of its rows (`x509/ocsp.rs`). A certificate gives
-  `UnsupportedExtension` with the arcs for that, a CRL `CrlError::UnsupportedExtension`, and `OcspCheckError` has
-  `ResponderCriticalExtension` for the responder's certificate. A test for CRLs even pins that "the reason never speaks of an
-  algorithm". For OCSP it does;
-- an unknown `responseType` in `OcspResponse::basic`.
-
-`Certificate::verify_signature_with_policy` turns a refusal by the policy into `Error::Verification`, "signature verification
-failed", although no signature was checked. `OcspResponse::verify_signature_with_policy` tells the two apart. The CRL has
-no such method and its rustdoc sends callers off to write their own rules. Rule 4 of the error model: "could not check" is not "refused".
-
-Move: variants for the real events. Enforce: not mechanically, but finding TLS-006's enum removes most of the
-temptation.
-
-Bench: N/A
-
 ## TLS-008 - Readers of EC and ML-DSA keys drop the cause of a failure
 
 *From `tls-x509` and `tls-pubkey`; paths relative to `crates/straumr-tls/src/`.*
 
-PKCS#8, X25519 and RSA imports keep the DER error, and an unreadable certificate in an OCSP response is told. Without a
-cause are still:
+PKCS#8, X25519, RSA and ML-DSA imports keep the DER error, and an unreadable certificate in an OCSP response is told.
+Without a cause are still:
 
 - `straumr-crypto/src/ec/boxed.rs` and `straumr-crypto/src/ec/parameters.rs`: the DER or PEM error at nearly every step, so a wrong label, trailing data and
   a bad tag look alike. `ec::Error::InvalidInput` also covers an off-curve point, a scalar out of range, peers on
-  different curves, a public key of another private key, and an explicit curve that is not supported;
+  different curves, a public key of another private key (`InvalidKey` for the other key types), and an explicit curve
+  that is not supported;
 - `straumr-crypto/src/ec/ecdsa.rs`: a failure of the nonce generator is `InvalidInput`;
-- `straumr-crypto/src/mldsa/encoding.rs`: `mldsa::Error::InvalidKey` becomes `der::Error::Malformed`;
 - `tls/crypto/sign.rs`: whatever ECDSA signing said becomes `HandshakeFailure`;
 - `straumr-crypto/src/der/pkcs8/pbes2.rs`: every DER and PEM error is `BadEncoding`. That a wrong password and bad padding look alike is on
   purpose and has to stay.
 
-Move: `Der(der::Error)` and `Entropy(RngError)` in `ec::Error` and for ML-DSA, as RSA has. Then
+Move: `Der(der::Error)` and `Entropy(RngError)` in `ec::Error`, as RSA has. Then
 `clippy::map_err_ignore` for these modules, with an exception where the cause is withheld on purpose.
 
 Bench: N/A
@@ -516,8 +495,7 @@ Bench: N/A
 nearly all refusals of the engines. "TLS illegal parameter" can be any of dozens of checks: the
 sentinel, a session id, an unoffered suite, a second share, a cookie, an ALPN list, a CCS, a PSK
 binder. The code knows exactly which, usually with an RFC section in the comment above the `return`,
-and drops it. There is no diagnostic event either: from the engines come only
-`TlsEntropyUnavailable`, `TlsServerSelected12` and `TlsPlatformNameMissing`. A handshake that fails
+and drops it. No diagnostic event tells it either. A handshake that fails over one of these
 between two parties leaves its operator with a debugger or a capture.
 
 `NothingInCommon`, `OfferRefused` and `Certificate` show that the crate can do better, and they are
@@ -801,16 +779,3 @@ response that says "revoked" and has, beside the certificate of its signer, anot
 Neither has a test in `tests.rs`. It takes a responder that signs a malformed response.
 
 Bench: N/A
-
-## TLS-113 - `OcspResponse` reads all of itself again for each public accessor
-
-*Paths relative to `crates/straumr-tls/src/x509/`.*
-
-Each public accessor of `OcspResponse` in `ocsp.rs` reads the whole response. `brokkr bench x509-parse --case ocsp`
-asks four accessors and took 28.9 s where it had taken 12.4 s for the same count (`ocsp-delegated` 19.8 against
-13.6 s). The check of a response in a handshake reads it once. `CertificateRevocationList` reads everything when it is
-made and keeps it. `OcspResponse`, and `CertificationRequest` in `csr.rs`, could do the same, so that a malformed one
-never exists and no accessor fails. A stapled response that cannot be read then has to be told where it is made and no
-longer where it is judged.
-
-Bench: COVERED - `brokkr bench x509-parse --case ocsp,ocsp-delegated`, wall.

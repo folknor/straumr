@@ -167,7 +167,7 @@ is emitted at all needs a test per driver.
 
 Bench: N/A
 
-## SHR-008 - The observer cannot be handed in, so each test of an event needs a process
+## SHR-008 - The observer cannot be handed in, so tests of events need workarounds
 
 *From `foundations`; paths relative to `crates/`.*
 
@@ -176,6 +176,11 @@ second test in the same binary cannot install one, and the state has to be a
 `static`. The tests say so: "the only observer in this binary" in
 straumr-server, a separate `tests/diagnostics.rs` in http, proxy, sftp and tls, and the crate's
 own `tests/log.rs`, "separate from tests that install an observer".
+
+For events told on the thread of the test a process of its own is not needed: `straumr-tls/src/observed.rs`
+installs one observer for the unit tests of that crate, which keeps the events of each thread apart and gives a
+test those of one closure. The same helper in straumr-test-support would serve the other crates without a change
+of straumr-diagnostics. It cannot hear events of other threads.
 
 The contract "must not panic, must not call back into straumr" is on the caller's
 word alone. `straumr-sftp/src/process.rs` goes to some length to call it without
@@ -848,5 +853,23 @@ Bench: N/A
 time for its own. A new type has two places to be forgotten in. A search of the sources is not enough, since it does not
 see re-exports and features. Move: an `error!` macro that defines the assertion with the type, or a comparison with the
 output of rustdoc.
+
+Bench: N/A
+
+## SHR-041 - A detached thread ends the process if its panic payload panics when dropped
+
+*Paths relative to `crates/`. From reading, not run.*
+
+Nobody joins a thread whose handle is let go, so the standard library drops what it returned or panicked with, and
+aborts if that drop panics. It concerns each caller of `NamedThread::spawn` that keeps no handle: the threads `conn`
+of `straumr-server/src/blocking/listener.rs`, under which handlers of the application run, `http` in
+`straumr-http/src/session/home.rs`, `aside` and `pac` of straumr-proxy, `orphans` and the drivers of straumr-sftp.
+The Tokio driver of the server and whatever catches a panic itself are right. It takes a panic whose payload is the
+application's own and panics when dropped.
+
+Move: `NamedThread::spawn_detached` for work that returns nothing, which runs it within
+`straumr_base::panics::contain`, and `spawn` only for threads that are joined. `thread-start-owner` in `brokkr.toml`
+has one owner already. straumr-diagnostics does not depend on straumr-base today. The test has to be a process of its
+own, whose survival is what it asserts.
 
 Bench: N/A

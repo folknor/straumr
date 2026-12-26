@@ -43,3 +43,19 @@ Repair: one `SignatureWork` for the whole judgement, as in the search.
 Enforce: a test that counts, as `SignatureWork::spent` allows for the built-in path.
 
 Bench: NONE - needs Windows or macOS, and a server that sends one certificate many times with staples; web-verify has only the built-in path.
+
+## BUG-078 - A proxy that is known to be down still takes a part of the time from the one that works
+
+*Paths relative to `crates/straumr-proxy/src/`. From reading, not run.*
+
+In `ProxyConnector::open` (`connector.rs`) each attempt gets the time left divided by the routes still to be tried,
+whatever is known of them. Two proxies and a deadline of 2 s: the first refuses connections at once, the second takes
+1.2 s to open a tunnel. The first request succeeds, since the first proxy uses up nothing. From then on the first is
+down and goes last, the second gets 1 s, and requests fail until the mark is over. It takes a proxy that fails fast
+and another that needs more than its share of the deadline.
+
+Repair: a route behind which only routes known to be down are left gets more than its even share.
+
+Enforce: a test on a hand-moved clock with these two proxies, asking twice.
+
+Bench: PARTLY - `brokkr bench proxy-down` has a proxy that does not answer, none that is slow and works.

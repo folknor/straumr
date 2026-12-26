@@ -58,6 +58,24 @@ breaking: raise the requirements on all straumr crates together.
   others if what it was thrown with panics as well when it is dropped.
 - **straumr-http**: After a panic with the pool of a client locked, later requests of that client no
   longer all fail. The connection whose own task has panicked is over, as before.
+- **straumr-ws**: A client reads response heads of 64 KiB in an opening, in place of 16 KiB, so a
+  refusal with a large policy or many cookies is `Error::Refused` with its status.
+  `ClientHandshake::try_with_max_response_head` sets another limit. An answer beyond it is no longer
+  said to break the rules, but to be larger than this client reads.
+- **straumr-ws**: The largest request can be set too, for a server that reads it itself with
+  `AcceptPolicy::try_with_max_request_head`, or `HeadReader::try_with_max_request_head`, and for a client with
+  `ClientHandshake::try_with_max_request_head`. All stay at 16 KiB otherwise. A head that an HTTP
+  layer has read, as for `AcceptPolicy::upgrade`, `ServerHandshake::from_http`, `from_request` and
+  `ClientHandshake::verify`, only has the limits of that layer and the ceilings of straumr-http-core.
+  **Breaking change**: `ServerHandshake::MAX_HEAD` is gone. The defaults are
+  `DEFAULT_MAX_REQUEST_HEAD` of `AcceptPolicy` and `ClientHandshake`, and `DEFAULT_MAX_RESPONSE_HEAD`.
+- **straumr-ws**: **Breaking change**: `blocking::accept_until` and `connect_until` take a
+  `Deadline` in place of an `Instant`. `Deadline::after(Instant::now(), timeout)` makes one, and
+  there a `Duration::MAX` is no limit. Added to an `Instant` it panics.
+- **straumr-time**: **Breaking change**: `Bound::end` is a `Deadline`. One that never ends can still
+  leave the timeouts of the transport out.
+- **straumr-http-core**: `HeadBuffer` refuses more than 65,536 fields with
+  `PeerError::TooManyHeaders`, as the readers of raw heads do.
 - **straumr-ws**: **Breaking change**: `InvalidLimit::budget`, a `Budget`, replaces `name`. It is
   written as the name was.
 - **straumr-server**: **Breaking change**: `PathError::Route` has a `TypeName` in place of a
@@ -92,6 +110,21 @@ breaking: raise the requirements on all straumr crates together.
   and has the `query`. `ScriptFailure::Threw` and `DoesNotLoad` have a field `at` with the line and
   column. An exception of a host function that ends a call is `ScriptFailure::Limit`, or `NoAnswer` if
   it came of the deadline, and a limit of the engine is `ExecutionLimit`. All were `Threw`.
+
+- **straumr-proxy** and **straumr-diagnostics**: The events about proxies say which route they are
+  about, by its place in the resolver's list and the scheme (`ProxyRoute`). New are `ProxyAnsweredAgain`,
+  after a `ProxyMarkedDown`, `ProxyFailedOver`, when a route opens after others have failed, and
+  `ProxySilentForTarget`, when another proxy opened a target that one was silent for.
+  **Breaking changes**: `ProxyRouteFailed` has a `route` in place of `proxied`, `ProxyForward407` has one too,
+  and `ProxyOriginTlsFailed` has one in place of `setup`, which is `None` where that was true.
+  `ProxyMarkedDown` has the `route`, the `cause` and whether short waits added up.
+  `ProxyPasswordBackoff` and `ProxyPacWorkerQuarantined` have the `wait`. `ProxySettingsRead` and
+  `ProxySettingsReadFailed` replace `ProxySystemSettingsSelected` and `ProxySettingsRefreshed`, and come
+  only with something new and not for each connection or read. `ProxyBypassEntrySkipped` has the
+  `list` and the `index`. It comes when a resolver takes a list into use, and `Bypass::parse` no
+  longer sends it.
+- **straumr-proxy**: If a SOCKS 5 proxy refuses several addresses of an origin and is silent then, the error
+  is its latest refusal. It was the first.
 
 - **straumr-proxy** now takes one settings source. Replace `system(false)` with
   `settings(SettingsSource::Disabled)` and `settings_reader(read)` with
@@ -216,10 +249,24 @@ breaking: raise the requirements on all straumr crates together.
   algorithms or without an issuer that can be read is `CrlError::AlgorithmMismatch` or `CrlError::Issuer` there,
   and no longer a `StoreError` of its own. `CertificateRevocationList::issuer`, `signature_algorithm_oid`
   and `entries` and `CrlStore::add` cannot fail any more, so drop the `?` behind them. `issuer` returns a
-  reference. `check_signature_algid_consistent` is gone. Every accessor of `CertificationRequest` and
-  `OcspResponse` reads the structure of all of it first and fails for a fault anywhere in it, except
-  `response_status`, which does not look into what a successful one holds. A successful one that holds
-  nothing is malformed for it too. `CertificationRequest::create_with_extensions` gives `LimitExceeded` for too many extensions.
+  reference. `check_signature_algid_consistent` is gone. `CertificationRequest::create_with_extensions` gives `LimitExceeded` for too many extensions.
+- **straumr-tls**: **Breaking changes**: a `CertificationRequest` and an `OcspResponse` are read once, when they
+  are made, as a CRL is, so `from_der` and `from_pem` refuse one with a fault in its structure. A key, an
+  algorithm or a value that is not supported still shows when it is asked for. `subject`,
+  `extension_requests` and `signature_algorithm_oid` of a request and `produced_at`, `responses` and
+  `signature_algorithm_oid` of a response cannot fail any more, so drop the `?` behind them. `subject`,
+  `extension_requests`, `responses`, `nonce` and `find_response_for` return references.
+- **straumr-tls**: **Breaking changes**: an `OcspResponse` is always a successful one. If the responder gave an
+  error, `from_der` fails with `OcspError::Unsuccessful` and an `OcspErrorStatus`, and `response_status` and
+  `OcspResponseStatus` are gone. `OcspError` also tells of a critical extension that is not supported, in the
+  response or beside one status, and of an unknown type of response, which were all an unsupported algorithm. A stapled
+  response that is refused for any of these is `OcspRefusal::Response`, where it was `OcspRefusal::Check`.
+  `OcspCheckError::Unsuccessful` is gone, and a check that asks for a nonce says `InvalidNonce` if the one that is there cannot be read.
+- **straumr-tls**: **Breaking changes**: a signature algorithm or a key that a `SignaturePolicy` does not permit is
+  `x509::Error::DisallowedAlgorithm` or `DisallowedKey`. `Certificate::verify_signature_with_policy` said
+  `Verification`, which is gone, and `SignaturePolicy::admit_key` and `key_from_spki` said
+  `UnsupportedAlgorithm`. A check of an OCSP response says `SignaturePolicy` for the key of the issuer too, and an
+  unknown algorithm is `X509(UnsupportedAlgorithm)` there. New: `CertificateRevocationList::verify_signature_with_policy`.
 - **straumr-crypto**: A private key on an elliptic curve that is not here, such as secp256k1, is
   `PrivateKeyError::UnsupportedAlgorithm`, as a public one is, also if the curve is spelled out. It was called
   malformed. `ec::Error` has `UnsupportedCurve` for it.

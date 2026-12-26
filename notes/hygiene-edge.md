@@ -102,34 +102,6 @@ that list.
 
 Bench: N/A
 
-## EDGE-013 - Proxy events omit what one would need
-
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
-
-No event of this crate says which proxy, which entry or which source.
-Host names are ruled out by the crate's promise ("no URLs"), but typed fields are not:
-
-- `ProxyBypassEntrySkipped`: which list (variable or system) and the index of the
-  entry. `TlsExtraRootRejected` has an index.
-- `ProxySettingsRefreshed { succeeded: false }`: no cause and no origin.
-- `ProxyPasswordBackoff`: not for how long; the quarantine neither.
-- `ProxyMarkedDown` and `ProxyRouteFailed`: the scheme, and the route's index and
-  count. With two proxies the log cannot tell a dead one from two.
-
-Bench: N/A
-
-## EDGE-015 - `ProxySystemSettingsSelected` is sent for each lookup and not for each change
-
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
-
-`ProxySystemSettingsSelected` goes out in `select` for each connection, also when the
-settings say direct and when nothing changed. The news is a change of origin, or of
-"has a script". There is no event when a proxy that was down answers again
-(`DownList::recovered`), although every success calls it, nor when a connection was made
-by a later route.
-
-Bench: N/A
-
 ## EDGE-019 - Some failures of a proxy reader still lose their cause
 
 *From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
@@ -214,12 +186,12 @@ Bench: N/A
 
 *From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
 
-The route loop and its evidence (`Attempt`, `Reach`, `Phase`, `marks_down`,
-`fallback`), the observed stream (`Heard`, `Wire`, `fault`), the stream types (`Tunnel`,
+The route loop and its evidence (`Attempt`, `Reach`, `Phase`, `Error::evidence`,
+`Error::fallback`), the observed stream (`Heard`, `Wire`, `fault`), the stream types (`Tunnel`,
 `BlockingTunnel`, six trait impls), and the diagnostic mapping. The first is the
 security-relevant part (may traffic go to the next route?) and would profit from
-standing alone: `marks_down` and `fallback` are two boolean functions over (error, reach,
-phase, limit) whose whole table could be one `match` in one file, with the doc's lists
+standing alone: `evidence` and `fallback` are two functions over the error, how far the proxy
+had answered and what was waited for, whose whole table could be one file, with the doc's lists
 "Failover tries the next route" and "When a proxy is marked down" next to it.
 
 Bench: N/A
