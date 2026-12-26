@@ -198,11 +198,14 @@ defaults for the others.
   `stream_window` in a `sync_route` and up to the `BodyLimit` of the route in a
   `collected_route`, and there are never more of them, across all connections,
   than the limit has places and lets wait. There is no such bound for an async
-  handler that collects its upload (`Body::collect`): that can take the
+  handler that collects its upload (`Body::collect`, `Request::json` or an argument
+  such as `extract::Json`): that can take the
   `BodyLimit` for every request, so for `max_concurrent_streams` on each of
   `Admission::max_connections`. Take a place with `Concurrency::acquire` before
   you collect, from a limit where nobody waits (`Concurrency::new`): a handler
   that waits with an unread body holds up the other uploads of its connection.
+  With typed arguments a layer of the route takes it, or an argument of your own in
+  front of the body.
 - **Uploads that outlive their requests**: with `OnDisconnect::Ignore` a handler can
   still read an upload that had arrived in full when its client cancelled, which gives
   the client that part of the connection's window back. The server keeps up

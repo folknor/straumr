@@ -15,7 +15,8 @@
 //! [`App::route`], or as plain ones with [`App::blocking_route`]. Both kinds
 //! work on every server. [`Routes`] are the part of an application that a module
 //! makes, with layers of its own, and [`Values`] go from a layer to a handler and
-//! back.
+//! back. With the `extract` feature a handler can also be a function of what it needs of
+//! the request, in place of all of it: see the module `extract`.
 //!
 //! ```
 //! use straumr_server::{BodyLimit, Response, web::{App, Config}};
@@ -47,6 +48,8 @@ mod build;
 mod chunks;
 mod concurrency;
 mod cors;
+#[cfg(feature = "extract")]
+pub mod extract;
 mod filter;
 pub mod forwarded;
 mod params;
@@ -152,6 +155,13 @@ pub struct Request {
     /// The connection to report for, set by its driver.
     whose: Option<Whose>,
 }
+#[cfg(feature = "form")]
+fn query<T: serde::de::DeserializeOwned>(
+    head: &OwnedRequestHead,
+) -> Result<T, crate::ContentError> {
+    serde_urlencoded::from_str(head.view().query().unwrap_or(""))
+        .map_err(|_| crate::ContentError::other(crate::Format::Query))
+}
 impl std::fmt::Debug for Request {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Request")
@@ -202,8 +212,7 @@ impl Request {
     /// [`head`](Self::head).
     #[cfg(feature = "form")]
     pub fn query<T: serde::de::DeserializeOwned>(&self) -> Result<T, crate::ContentError> {
-        serde_urlencoded::from_str(self.head.view().query().unwrap_or(""))
-            .map_err(|_| crate::ContentError::new(crate::Format::Query))
+        query(&self.head)
     }
     /// Read the body as JSON, up to the limit of the route and this cap.
     ///
@@ -215,7 +224,8 @@ impl Request {
     /// are. For senders that get the type wrong there is [`Body::json_any_type`].
     ///
     /// Content that is no JSON, or none for a `T`, is a
-    /// [`BodyError::Content`](crate::BodyError::Content). This takes the body, also if it
+    /// [`BodyError::Content`](crate::BodyError::Content), which says [which of the
+    /// two](crate::ContentError::is_malformed). This takes the body, also if it
     /// fails or is cancelled, and [`body`](Self::body) then says that it is
     /// [`Unavailable`](crate::BodyError::Unavailable). The rest of the request stays. So
     /// a layer can pass on what it has read in [`values`](Self::values), and only its own

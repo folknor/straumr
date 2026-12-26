@@ -32,7 +32,9 @@ pub enum BodyError {
     /// handler can still ask for another format.
     UnsupportedType(Format),
     /// It is not what the handler asked for. JSON and forms are judged once
-    /// all of it is there, and a multipart form as it comes.
+    /// all of it is there, and a multipart form as it comes. The error says whether it was
+    /// [malformed](ContentError::is_malformed). A query or a path that is not what the
+    /// handler asked for turns into this as well, on its way to a reply.
     Content(ContentError),
     /// The connection failed, or on HTTP/2 the stream of this request did, while
     /// the connection can go on. The source says which.
@@ -65,10 +67,11 @@ pub enum UploadLimit {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ContentError {
     format: Format,
+    malformed: bool,
     position: Option<(usize, usize)>,
 }
 
-/// What a body was read as, or that it was the query.
+/// What a body was read as, or which other part of the request it was.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Format {
@@ -79,27 +82,69 @@ pub enum Format {
     Multipart,
     /// The query of the request's target, which is written as a form is.
     Query,
+    /// What the captures of the route have taken from the path.
+    Path,
 }
 
 impl ContentError {
-    #[cfg(any(feature = "form", feature = "multipart"))]
-    pub(crate) fn new(format: Format) -> Self {
+    /// It is well-formed, and not what the application asked for.
+    #[cfg(any(feature = "form", feature = "extract"))]
+    pub(crate) fn other(format: Format) -> Self {
         Self {
             format,
+            malformed: false,
             position: None,
         }
     }
-    #[cfg(feature = "json")]
-    pub(crate) fn json(error: &serde_json::Error) -> Self {
+    #[cfg(any(feature = "multipart", feature = "extract"))]
+    pub(crate) fn malformed(format: Format) -> Self {
         Self {
-            format: Format::Json,
-            position: Some((error.line(), error.column())),
+            format,
+            malformed: true,
+            position: None,
         }
+    }
+    /// Read JSON as a `T`. Bytes that are no UTF-8 are no JSON, also in a part that `T`
+    /// has no use for and the parser would pass over.
+    #[cfg(feature = "json")]
+    pub(crate) fn read_json<T: serde::de::DeserializeOwned>(data: &[u8]) -> Result<T, Self> {
+        let refused = |malformed, line, column| Self {
+            format: Format::Json,
+            malformed,
+            position: Some((line, column)),
+        };
+        let text = std::str::from_utf8(data).map_err(|error| {
+            let before = &data[..error.valid_up_to()];
+            let lines = before.split(|&b| b == b'\n');
+            let last = lines.clone().next_back().unwrap_or_default();
+            refused(true, lines.count(), last.len() + 1)
+        })?;
+        serde_json::from_str(text).map_err(|error| {
+            // The parser stops at the first thing that does not fit, and has seen
+            // nothing of the rest by then. Nor does the category of its error tell: it
+            // calls a number that is too large a mistake in the syntax.
+            match serde_json::from_str::<serde::de::IgnoredAny>(text) {
+                Ok(_) => refused(false, error.line(), error.column()),
+                Err(error) => refused(true, error.line(), error.column()),
+            }
+        })
     }
     pub fn format(&self) -> Format {
         self.format
     }
-    /// Where a JSON parser stopped, counted from one.
+    /// Whether it does not even follow the rules of its format. Otherwise it does, and is not
+    /// what the application asked for: a field is missing or has another type, a number is
+    /// out of range, or a check of the application's own type has refused it.
+    ///
+    /// JSON goes by the grammar of RFC 8259 for the whole text, in UTF-8, wherever in it the
+    /// first mistake was. A form or a query that anything can be read from is never malformed,
+    /// and a multipart form is only refused for that. A path is if a capture
+    /// is no UTF-8 behind its percent-encoding.
+    pub fn is_malformed(&self) -> bool {
+        self.malformed
+    }
+    /// Where the JSON is [malformed](Self::is_malformed), or else where it was refused,
+    /// counted from one.
     pub fn line(&self) -> Option<usize> {
         self.position.map(|(line, _)| line)
     }
@@ -111,10 +156,12 @@ impl ContentError {
 impl fmt::Display for ContentError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self.format {
+            Format::Json if self.malformed => "the content is not valid JSON",
             Format::Json => "the content is not the expected JSON",
             Format::Form => "the content is not the expected form",
             Format::Multipart => "the content is not a valid multipart form",
             Format::Query => "the query is not the expected one",
+            Format::Path => "the path is not the expected one",
         })?;
         match self.position {
             Some((line, column)) => write!(f, ", at line {line}, column {column}"),
@@ -218,7 +265,7 @@ impl fmt::Display for BodyError {
             Self::UnsupportedType(_) => {
                 "the request does not declare its body as the type that the application takes"
             }
-            Self::Content(_) => "the request body has the wrong content",
+            Self::Content(_) => "the request does not have the content that the application takes",
             Self::Io(_) => "the request body was cut off before its end",
             Self::Unavailable => "the request body is not available any more",
             Self::NoThread(_) => "there is no thread to wait for the request body",
@@ -816,7 +863,10 @@ impl fmt::Debug for Shown<'_> {
                 || payload.is::<Kept>()
                 || payload.is::<Silent>()
                 || payload.is::<crate::web::NoPlace>()
+                || payload.is::<crate::web::NoValue>()
                 || payload.is::<crate::web::NoWorker>();
+            #[cfg(feature = "extract")]
+            let ours = ours || payload.is::<crate::web::extract::PathError>();
             #[cfg(feature = "tls")]
             let ours = ours
                 || payload.is::<crate::tls::IdentityError>()

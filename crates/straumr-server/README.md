@@ -9,8 +9,8 @@ formats, static files, compression, and a loopback test stub.
 
 ## Features
 
-All features are off by default. `json`, `form`, `multipart`, `files`, and
-`compression` each enable `web`.
+All features are off by default. `json`, `form`, `multipart`, `extract`,
+`files`, and `compression` each enable `web`.
 
 | Feature | Adds |
 |---|---|
@@ -18,6 +18,7 @@ All features are off by default. `json`, `form`, `multipart`, `files`, and
 | `tokio` | Tokio driver support; enable `web` as well for `web::runtime::Server` |
 | `tls` | HTTPS over `straumr-tls` on any listener given a `tls::Acceptor` |
 | `json`, `form`, `multipart` | Request and response formats for `web` |
+| `extract` | Typed arguments for the handlers of `web` |
 | `files` | Static files with byte ranges and precompressed variants |
 | `compression` | gzip and zstd responses |
 | `stub` | Loopback test server with expectations and transport faults (delays, cut-offs, resets) |
@@ -124,7 +125,8 @@ fn main() -> io::Result<()> {
   its own, a large one piece by piece with `Part::data`, and one that is dropped is
   passed over. Synchronous handlers have the same with `_blocking` behind the name. For
   senders that get the type wrong there are `Body::json_any_type` and
-  `Body::form_any_type`.
+  `Body::form_any_type`. `ContentError::is_malformed` tells content that breaks its format,
+  such as a missing brace, from content that is something else than was asked for.
 - **Listeners:** Add as many listeners as needed with `tcp`, `tls`, `unix`, and
   `bind_unix`. They share admission and shutdown (`shutdown()` drains within
   `drain_timeout`; `abort()` stops immediately). `request.info.listener`
@@ -215,6 +217,50 @@ assert_eq!(app.call_blocking(request.body("")?).response().status(), 401);
   the routes and all layers, and they and the handler see the new path. There is no redirect.
 - **Bytes of an upload:** `req.body.watch(watcher)` in a layer has a `BodyWatch` see them as
   they are read, to count or to hash them. `Reply::filter_body` does it for replies.
+
+### Handlers with typed arguments
+
+With the `extract` feature, `typed` makes a handler out of an async function whose arguments
+say what it needs, and `typed_blocking` one out of a plain function. Both go wherever a
+handler goes, on `App` and `Routes`:
+
+```rust
+# #[cfg(all(feature = "extract", feature = "json", feature = "form"))] {
+use std::sync::Arc;
+use straumr_server::{BodyError, BodyLimit, FinalStatus, Method, web::App};
+use straumr_server::web::extract::{Json, Path, Query, State, typed};
+
+struct Names(Vec<String>);
+type Page = Query<std::collections::HashMap<String, usize>>;
+
+async fn list(State(names): State<Arc<Names>>, Query(page): Page) -> Json<Vec<String>> {
+    let from = page.get("from").copied().unwrap_or(0);
+    Json(names.0.iter().skip(from).cloned().collect())
+}
+async fn rename(Path(id): Path<u64>, name: Result<Json<String>, BodyError>) -> FinalStatus {
+    match name {
+        Ok(Json(name)) if id > 0 && !name.is_empty() => FinalStatus::NO_CONTENT,
+        // Its own answer to JSON that is none, or that is something else.
+        _ => FinalStatus::CONFLICT,
+    }
+}
+let names = Arc::new(Names(vec!["Kari".into()]));
+let mut app = App::default();
+app.route(Method::GET, "/names", BodyLimit(0), typed(&names, list));
+app.route(Method::PUT, "/names/:id", BodyLimit(4096), typed(&(), rename));
+# }
+```
+
+- **Arguments:** `State`, `Path`, `Query`, `Extension` for a value of a layer, the head,
+  `ContextInfo` and `Peer`, and as the last one `Json`, `Form`, `Multipart`, `Body` or the
+  whole `Request`. For your own implement `FromRequestParts`, or `FromRequest` for one that
+  takes the body. (The names are those of axum. `FromRequestParts` gets a `Parts`, whose
+  `values` are the extensions.)
+- **Failures:** the arguments are made from left to right, and the first that fails answers
+  with its `Rejection`. `Result<Json<T>, BodyError>` as an argument hands the failure to the
+  handler. A body that is declared to be longer than the limit of the route never gets
+  there: that 413 is for a layer to change.
+- **`Json` as a reply** is a 200 with this content.
 
 ### Without a connection
 

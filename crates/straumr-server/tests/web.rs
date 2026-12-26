@@ -679,6 +679,50 @@ fn multipart_limits() {
         assert!(matches!(error, straumr_server::BodyError::Content(_)));
     }
     assert_eq!(parse("--abc--\r\n", limits).unwrap(), b"");
+    // Behind `form-data`: what the reader makes of it, or that it refuses it.
+    for (params, names) in [
+        (
+            "name=a; filename=b; filename*=UTF-8''c",
+            Some(("a", Some("b"))),
+        ),
+        (
+            "filename*=UTF-8''c; name=a; filename=b",
+            Some(("a", Some("b"))),
+        ),
+        ("name=a; filename*=UTF-8''c", Some(("a", None))),
+        ("name=a; name*=UTF-8''b; NAME*=c", Some(("a", None))),
+        (
+            "name=a; x=\"b; filename=c\"; filename=d; x=e",
+            Some(("a", Some("d"))),
+        ),
+        ("Name=a; FileName=\"\"", Some(("a", Some("")))),
+        ("name*=UTF-8''b", None),
+        ("name=a; NAME=b", None),
+        ("name=a; name=\"\"", None),
+        ("name=\"\"; name=a", None),
+        ("name=a; filename=b; FILENAME=c", None),
+        ("name=a; filename=\"\"; filename=c", None),
+        ("name=a; x=\"b", None),
+        ("name=a; x = b", None),
+        ("name=a; x", None),
+    ] {
+        let data = format!("--abc\r\nContent-Disposition: form-data; {params}\r\n\r\n\r\n--abc--");
+        let mut form = form(&data, limits);
+        let made = match form.next_blocking() {
+            Ok(part) => {
+                let part = part.unwrap();
+                Some((part.name.clone(), part.filename.clone()))
+            }
+            Err(error) => {
+                assert!(
+                    matches!(error, straumr_server::BodyError::Content(of) if of.is_malformed())
+                );
+                None
+            }
+        };
+        let names = names.map(|(name, file)| (name.to_owned(), file.map(str::to_owned)));
+        assert_eq!(made, names, "{params}");
+    }
     assert!(
         parse(
             &sample.replace("name=b", "name=b\r\nContent-Transfer-Encoding: base64"),

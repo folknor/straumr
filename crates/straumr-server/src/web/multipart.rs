@@ -38,6 +38,11 @@
 //! Only the `None` of [`Multipart::next`] says that the whole form was good. Before
 //! that the end can still be missing, or a limit be passed, so publish nothing.
 //!
+//! The names come from `name` and `filename` in the `content-disposition` of a part, and
+//! each of these can be there once. Any other parameter is passed over if it is well-formed.
+//! That includes `filename*`, which RFC 7578 forbids: nothing is ever taken from it, and a
+//! part that has it alone has no file name here.
+//!
 //! A form that is none is a [`BodyError::Content`], and one that is over a
 //! limit [`BodyError::TooLarge`]. A reader that has failed says so again, whether that
 //! was in a part or between two, and has let go of the body.
@@ -149,7 +154,7 @@ pub struct Multipart {
     eof: bool,
 }
 fn invalid() -> BodyError {
-    ContentError::new(Format::Multipart).into()
+    ContentError::malformed(Format::Multipart).into()
 }
 fn headers(data: &[u8]) -> Result<Head, BodyError> {
     let mut name = None;
@@ -172,13 +177,16 @@ fn headers(data: &[u8]) -> Result<Head, BodyError> {
                 return Err(invalid());
             }
             for (k, v) in media::params(rest).ok_or_else(invalid)? {
-                if k.eq_ignore_ascii_case("name") && !v.is_empty() && name.is_none() {
-                    name = Some(v);
-                } else if k.eq_ignore_ascii_case("filename") && filename.is_none() {
-                    filename = Some(v);
-                } else {
+                if k.eq_ignore_ascii_case("name") {
+                    if v.is_empty() || name.replace(v).is_some() {
+                        return Err(invalid());
+                    }
+                } else if k.eq_ignore_ascii_case("filename") && filename.replace(v).is_some() {
                     return Err(invalid());
                 }
+                // RFC 7578 section 4.2 forbids `filename*`, which some clients send beside
+                // the other. It is passed over as any parameter that is not known, and
+                // never read, since other readers of the form may go by the other name.
             }
             if name.is_none() {
                 return Err(invalid());

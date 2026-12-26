@@ -31,7 +31,7 @@
 //! upgrades on `web::blocking::Server`, which runs on plain threads.
 //! Add `tokio` for async listeners. The `files`,
 //! `compression`, `multipart`, `json` and `form` features extend the application
-//! layer independently. With `tls`, each listener that is given a `tls::Acceptor`
+//! layer independently, and `extract` gives handlers typed arguments. With `tls`, each listener that is given a `tls::Acceptor`
 //! serves HTTPS, and the others stay plain. The loopback test server requires only `stub`.
 // Denied rather than forbidden for kqueue alone, whose `kevent` binding is
 // unsafe; nothing else may use it.
@@ -110,6 +110,8 @@ const _: () = {
         error::<web::NoValue>();
         error::<web::NoWorker>();
         error::<web::forwarded::WalkError>();
+        #[cfg(feature = "extract")]
+        error::<web::extract::PathError>();
     }
     #[cfg(feature = "tls")]
     error::<tls::IdentityError>();

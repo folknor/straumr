@@ -411,7 +411,8 @@ impl Body {
     /// [`Request::json`](super::Request::json) looks at the type.
     ///
     /// Content that is no JSON, or none for a `T`, is a
-    /// [`BodyError::Content`]. The connection stays, since all of it was read.
+    /// [`BodyError::Content`], which says [which of the
+    /// two](crate::ContentError::is_malformed). The connection stays, since all of it was read.
     /// What the parser said may quote the client. To see it, parse what
     /// [`collect`](Self::collect) gives.
     #[cfg(feature = "json")]
@@ -419,8 +420,7 @@ impl Body {
         self,
         cap: BodyLimit,
     ) -> Result<T, BodyError> {
-        serde_json::from_slice(&self.collect(cap).await?)
-            .map_err(|error| crate::ContentError::json(&error).into())
+        Ok(crate::ContentError::read_json(&self.collect(cap).await?)?)
     }
     /// Read a form in the encoding of a query, whatever the request says of its type.
     /// [`Request::form`](super::Request::form) looks at that. Any other content is a
@@ -431,7 +431,7 @@ impl Body {
         cap: BodyLimit,
     ) -> Result<T, BodyError> {
         serde_urlencoded::from_bytes(&self.collect(cap).await?)
-            .map_err(|_| crate::ContentError::new(crate::Format::Form).into())
+            .map_err(|_| crate::ContentError::other(crate::Format::Form).into())
     }
 }
 

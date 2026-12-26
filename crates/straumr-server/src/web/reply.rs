@@ -505,6 +505,17 @@ impl From<BodyError> for Reply {
         Self::failed(error.status(), error.into())
     }
 }
+/// As a [`BodyError::Content`], also for a query or a path.
+impl From<crate::ContentError> for Reply {
+    fn from(error: crate::ContentError) -> Self {
+        BodyError::from(error).into()
+    }
+}
+impl From<std::convert::Infallible> for Reply {
+    fn from(never: std::convert::Infallible) -> Self {
+        match never {}
+    }
+}
 impl<T: Into<Reply>, E: Into<Reply>> From<Result<T, E>> for Reply {
     fn from(result: Result<T, E>) -> Self {
         result.map_or_else(E::into, T::into)

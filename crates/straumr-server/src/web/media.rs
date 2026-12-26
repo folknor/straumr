@@ -26,7 +26,7 @@ pub(super) fn declared<'a>(
             }
             Format::Form => is("application", "x-www-form-urlencoded"),
             Format::Multipart => is("multipart", "form-data"),
-            Format::Query => false,
+            Format::Query | Format::Path => false,
         };
         fits.then(|| params(rest)).flatten()
     });

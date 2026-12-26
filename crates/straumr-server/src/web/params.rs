@@ -1,9 +1,9 @@
-use std::{collections::HashMap, fmt};
+use std::fmt;
 use straumr_http_core::{Hidden, grammar::hex_value};
 
-/// Raw path captures keyed by their route parameter names.
+/// Raw path captures by their route parameter names, in the order of the path.
 #[derive(Default)]
-pub struct Params(HashMap<String, String>);
+pub struct Params(Vec<(String, String)>);
 
 /// Shows the names and the lengths of the captures.
 impl fmt::Debug for Params {
@@ -17,17 +17,18 @@ impl Params {
     pub(super) fn from_captures<'a>(
         captures: impl IntoIterator<Item = (&'a str, &'a str)>,
     ) -> Self {
-        let mut params = HashMap::new();
-        for (key, value) in captures {
-            params
-                .entry(key.to_owned())
-                .or_insert_with(|| value.to_owned());
-        }
-        Self(params)
+        // No route has a name twice.
+        let owned = |(key, value): (&str, &str)| (key.to_owned(), value.to_owned());
+        Self(captures.into_iter().map(owned).collect())
+    }
+    #[cfg(feature = "extract")]
+    pub(super) fn iter(&self) -> impl Iterator<Item = (&str, RawPath<'_>)> {
+        self.0.iter().map(|(name, value)| (&**name, RawPath(value)))
     }
 
     pub fn get(&self, key: &str) -> Option<RawPath<'_>> {
-        self.0.get(key).map(|value| RawPath::new(value))
+        let mut captures = self.0.iter();
+        captures.find_map(|(name, value)| (name == key).then_some(RawPath(value)))
     }
 }
 

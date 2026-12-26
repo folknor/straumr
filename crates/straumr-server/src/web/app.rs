@@ -258,8 +258,9 @@ impl App {
     ///
     /// The handler returns whatever turns into a [`Reply`]: that itself, a
     /// [`Response`], a bare [`FinalStatus`](crate::FinalStatus), or a [`Result`] of one
-    /// with one of these, an [`io::Error`](std::io::Error) or a
-    /// [`BodyError`](crate::BodyError) as its error, so `?` works.
+    /// with one of these, an [`io::Error`](std::io::Error), a
+    /// [`BodyError`](crate::BodyError) or a [`ContentError`](crate::ContentError) as its
+    /// error, so `?` works.
     ///
     /// # Panics
     /// Panics on an invalid pattern, repeated capture name or duplicate method and path shape.
