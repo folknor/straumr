@@ -281,12 +281,9 @@ Bench: N/A
 
 `OBSERVER` is a process-wide `OnceLock<fn(Event)>`. Being a `fn` and set once, a
 second test in the same binary cannot install one, and the state has to be a
-`static`. The tests say so: "the only observer in this binary" twice in
-straumr-server, a separate `tests/diagnostics.rs` in sftp and tls, and the crate's
-own `tests/log.rs`, "separate from tests that install an observer". `straumr-http`, `straumr-proxy`,
-`straumr-ws` and `straumr-http-core`, which report about half of all events, do not enable `observer` for their
-tests, and no test looks at one of their events. A wrong or missing `report!` there is
-invisible.
+`static`. The tests say so: "the only observer in this binary" in
+straumr-server, a separate `tests/diagnostics.rs` in http, proxy, sftp and tls, and the crate's
+own `tests/log.rs`, "separate from tests that install an observer".
 
 The contract "must not panic, must not call back into straumr" is on the caller's
 word alone. `straumr-sftp/src/process.rs` goes to some length to call it without

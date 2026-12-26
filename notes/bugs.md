@@ -186,3 +186,19 @@ Move: what ends a connection settles the departed spans and the given-up request
 ones. Enforce: a test beside those of `session.rs` that cancels behind a stuck write and then breaks it.
 
 Bench: N/A
+
+## BUG-076 - A TLS stream that never becomes a transport is dropped without `close_notify`
+
+*Met while working on how pooled connections end; paths relative to `crates/`.*
+
+`ProxyConnector::via_proxy` in `straumr-proxy/src/connector.rs` drops the stream to an https proxy when the proxy refuses
+the CONNECT and when a login asks for a new connection. A dropped straumr-tls stream sends nothing, and RFC 8446 section
+6.1 asks for the alert before an end. The only place in that crate that closes a stream of its own is the PAC fetch.
+`OriginSession::open` in `straumr-http/src/transport.rs` likewise drops a finished handshake if `negotiated` refuses the
+ALPN answer, which takes an answer outside the offer. Little harm: the peer has answered already and sees a cut stream.
+From reading, not run.
+
+Move: one close attempt, with a bound, before the drop, as `straumr-http` does for its pooled connections; it must not
+hold up the next attempt or a login turn. Enforce: a test with an https proxy that refuses a CONNECT and sees the alert.
+
+Bench: N/A

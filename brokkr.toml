@@ -135,19 +135,67 @@ lib_tests = true
 only = ["without_an_engine", "engine_is_missing", "depend_on_the_path", "pooled_by_path"]
 env = { STRAUMR_NATIVE_BUILD = "1" }
 
-# Exercise dispatch and record round trips under both runtime masks on the host.
+# Exercise dispatch and the cryptography under both runtime masks on the host.
 [[check]]
 name = "tls-portable-cpu"
 packages = ["straumr-tls"]
 lib_tests = true
-only = ["cpu_profile_tier", "tls_gcm_dispatch"]
+only = ["cpu_profile_tier", "a_long_message_takes_the_stitched_kernel_of_each_level"]
 env = { STRAUMR_TEST_CPU = "portable" }
 
 [[check]]
 name = "tls-sandybridge-cpu"
 packages = ["straumr-tls"]
 lib_tests = true
-only = ["cpu_profile_tier", "tls_gcm_dispatch"]
+only = ["cpu_profile_tier", "a_long_message_takes_the_stitched_kernel_of_each_level"]
+env = { STRAUMR_TEST_CPU = "sandybridge" }
+
+# The protocol and the certificates over a cryptography that shows what it did, with
+# the CPU as it is and under both masks. Each entry of `only` is the name of one test that
+# exists only with the cfg, so a lane fails if the cfg or a test is lost: brokkr wants
+# every filter to match. scripts/ci_required_tests.py holds the three lists to its own.
+# One of the tests exists on x86-64 alone, like the machines this runs on, and so does
+# most of another. The rustflags take the place of the owner's, so these are builds
+# for the baseline CPU.
+[[check]]
+name = "tls-probe"
+packages = ["straumr-tls"]
+tests = ["probe"]
+rustflags = ["--cfg", "straumr_probe"]
+only = [
+    "a_client_with_a_wrong_key_without_primes_sends_the_alert_alone",
+    "a_level_ends_with_what_ran_under_it",
+    "deterministic_pss_issuance_does_not_repeat_the_blinding",
+    "mldsa_on_baseline_and_avx2_without_aes",
+    "tls_gcm_dispatch",
+]
+
+[[check]]
+name = "tls-probe-portable-cpu"
+packages = ["straumr-tls"]
+tests = ["probe"]
+rustflags = ["--cfg", "straumr_probe"]
+only = [
+    "a_client_with_a_wrong_key_without_primes_sends_the_alert_alone",
+    "a_level_ends_with_what_ran_under_it",
+    "deterministic_pss_issuance_does_not_repeat_the_blinding",
+    "mldsa_on_baseline_and_avx2_without_aes",
+    "tls_gcm_dispatch",
+]
+env = { STRAUMR_TEST_CPU = "portable" }
+
+[[check]]
+name = "tls-probe-sandybridge-cpu"
+packages = ["straumr-tls"]
+tests = ["probe"]
+rustflags = ["--cfg", "straumr_probe"]
+only = [
+    "a_client_with_a_wrong_key_without_primes_sends_the_alert_alone",
+    "a_level_ends_with_what_ran_under_it",
+    "deterministic_pss_issuance_does_not_repeat_the_blinding",
+    "mldsa_on_baseline_and_avx2_without_aes",
+    "tls_gcm_dispatch",
+]
 env = { STRAUMR_TEST_CPU = "sandybridge" }
 
 [test]
@@ -336,7 +384,6 @@ exclude = ["crates/straumr-tls/src/lib.rs", "crates/straumr-tls/src/tls/**", "cr
 must_scan = ["crates/straumr-tls/src/algorithm_oid.rs", "crates/straumr-tls/src/bench.rs", "crates/straumr-tls/src/cipher/gcm/fused_x86.rs", "crates/straumr-tls/src/cpu.rs", "crates/straumr-tls/src/keys/public.rs", "crates/straumr-tls/src/rng/host_fill.rs", "crates/straumr-tls/src/rng/mod.rs"]
 region = "code"
 multiline = true
-test_code = "skip"
 message = "the cryptography names nothing above it: move what both need below, or this code above"
 
 [[textlint]]
@@ -345,7 +392,6 @@ pattern = '\b(?:tls|x509|signature_registry|system|connector|stream|roots|ident)
 require_live_paths = true
 paths = ["crates/straumr-tls/src/**/*.rs"]
 exclude = ["crates/straumr-tls/src/lib.rs", "crates/straumr-tls/src/tls/**", "crates/straumr-tls/src/x509/**", "crates/straumr-tls/src/signature_registry/**", "crates/straumr-tls/src/system/**", "crates/straumr-tls/src/connector.rs", "crates/straumr-tls/src/connector/**", "crates/straumr-tls/src/stream.rs", "crates/straumr-tls/src/stream/**", "crates/straumr-tls/src/roots.rs", "crates/straumr-tls/src/ident.rs"]
-test_code = "skip"
 message = "say what this does by itself: the cryptography does not point at the modules above it"
 
 # Every object identifier is in one of two tables, those of algorithms and keys below and those
@@ -437,22 +483,6 @@ message = "take the trust from test_trust in crates/straumr-tls/tests/support/tr
 # The documentation of every build shape, private items left out. The release script builds
 # that of the published crates once more, with all features.
 [rustdoc]
-
-# Pages that link to what a missing feature takes away. An entry hides every broken link of
-# its file, in every shape. So it goes when the links named here are fixed, and not only when
-# brokkr calls it stale. Name an item behind a feature as code, without a link.
-[lints]
-allow_exact = [
-    # `web::Next::run` and `web::Reply::into_reader`, without `web`.
-    "rustdoc::broken_intra_doc_links@crates/straumr-server/src/events.rs",
-    # `web::Body` and `web::Body::collect`, without `web`.
-    "rustdoc::broken_intra_doc_links@crates/straumr-server/src/failure.rs",
-    # `App::compress`, without `compression`.
-    "rustdoc::broken_intra_doc_links@crates/straumr-server/src/web/reply.rs",
-    # `TlsStream::new_async`, with `futures-io` and without `tokio`. The full gate has no such
-    # shape and calls this stale, but `-p straumr-http -p straumr-tls` and the like do.
-    "rustdoc::broken_intra_doc_links@crates/straumr-tls/src/stream/asynchronous.rs",
-]
 
 [manifest]
 lints_workspace_required = true
@@ -856,6 +886,18 @@ paths = ["crates/straumr-http-core/src/**/*.rs", "crates/straumr-ws/src/**/*.rs"
 exclude = ["crates/straumr-http-core/src/wire.rs"]
 test_code = "skip"
 message = "use write_request_line, write_field or write_field_parts of crate::wire in the core, and upgrade_get, upgrade_field or upgrade_tokens of straumr_http_core::wire elsewhere"
+
+# A 503 for want of a worker or a place has to say so to the listener and to layers.
+# `Reply::refused` keeps the reason, and `Reply::late` is about time.
+[[textlint]]
+name = "server-capacity-answer-owner"
+pattern = '\b(?:SERVICE_UNAVAILABLE|NO_CAPACITY)\b'
+require_live_paths = true
+paths = ["crates/straumr-server/src/web/**/*.rs"]
+exclude = ["crates/straumr-server/src/web/reply.rs"]
+region = "code"
+test_code = "skip"
+message = "answer with Reply::refused, which keeps the reason, or return the NoWorker or NoPlace"
 
 # The values that HTTP/2 gives a connection before any SETTINGS. In these files
 # either number is nearly always one of them.

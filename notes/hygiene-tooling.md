@@ -46,23 +46,3 @@ Move: add the two names to the pattern for code under `tests/` and test modules,
 to call them.
 
 Bench: N/A
-
-## TOOL-044 - Four pages are excused from the documentation step of the gate
-
-*Paths relative to `crates/`.*
-
-The gate runs rustdoc over every build shape and refuses a broken link (`docs/lints.md`). Six files link to items that a
-missing feature takes away, and `[lints] allow_exact` in `brokkr.toml` excuses them, since others were editing those crates
-when the step came in. An entry hides every broken link of its file, also a new one that breaks with all features on, until
-the release script finds it. The links, all fine with every feature:
-
-- `straumr-server/src/events.rs`, `crate::web::Next::run` and `crate::web::Reply::into_reader`, and
-  `straumr-server/src/failure.rs`, `crate::web::Body` and `crate::web::Body::collect`, in `default`, `minimal` and `server-stub`.
-- `straumr-server/src/web/reply.rs`, `super::App::compress`, in `server-web`.
-- `straumr-tls/src/stream/asynchronous.rs`, `Self::new_async`, in `default` and `minimal` when `-p` selects the
-  published crates alone. In the full gate another member turns `tokio` on, and brokkr calls the entry stale each time.
-
-Move: name them as code without a link, and take the entry of each file out in the same change. That brokkr calls an entry
-stale is not enough to go by, and another broken link can keep it alive.
-
-Bench: N/A
