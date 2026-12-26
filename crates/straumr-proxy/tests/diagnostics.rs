@@ -284,6 +284,9 @@ fn proxies_that_come_and_go(events: impl Fn() -> Vec<Event>) {
     const GONE: u8 = 1;
     const MUTE: u8 = 2;
     const UNREACHED: u8 = 3;
+    /// Is there when all but a second has gone by.
+    const SLOW: u8 = 4;
+    const SECOND: Duration = Duration::from_secs(1);
     struct Peer {
         mute: bool,
         reply: futures_lite::io::Cursor<&'static [u8]>,
@@ -321,13 +324,15 @@ fn proxies_that_come_and_go(events: impl Fn() -> Vec<Event>) {
             std::task::Poll::Ready(Ok(()))
         }
     }
-    struct Net(Arc<[AtomicU8; 2]>);
+    /// What each does, and how often one was dialled.
+    struct Net(Arc<[AtomicU8; 3]>);
     impl Network for Net {
         fn lookup(&self, _: Lookup) -> Looking {
             Box::pin(async { Ok(Found::ByName) })
         }
         fn connect(&self, ask: Dial) -> Dialling {
             let does = self.0[usize::from(ask.host() == "b.test")].load(SeqCst);
+            self.0[2].fetch_add(1, SeqCst);
             Box::pin(async move {
                 ask.trying(true)?;
                 match does {
@@ -335,6 +340,17 @@ fn proxies_that_come_and_go(events: impl Fn() -> Vec<Event>) {
                         std::io::ErrorKind::ConnectionRefused.into(),
                     )),
                     UNREACHED => std::future::pending().await,
+                    SLOW => {
+                        std::future::poll_fn(|_| match ask.cutoff().left() > SECOND {
+                            true => std::task::Poll::Pending,
+                            false => std::task::Poll::Ready(()),
+                        })
+                        .await;
+                        Ok(NetworkStream::new(Peer {
+                            mute: false,
+                            reply: futures_lite::io::Cursor::new(b"HTTP/1.1 200 OK\r\n\r\n"),
+                        }))
+                    }
                     does => Ok(NetworkStream::new(Peer {
                         mute: does == MUTE,
                         reply: futures_lite::io::Cursor::new(b"HTTP/1.1 200 OK\r\n\r\n"),
@@ -343,7 +359,7 @@ fn proxies_that_come_and_go(events: impl Fn() -> Vec<Event>) {
             })
         }
     }
-    let does = Arc::new([AtomicU8::new(GONE), AtomicU8::new(OPEN)]);
+    let does = Arc::new([GONE, OPEN, 0].map(AtomicU8::new));
     let clock = HandClock::new();
     let routes = ["http://a.test", "http://b.test"].map(|p| Route::Proxy(Proxy::parse(p).unwrap()));
     let ten = ProxyConnector::new_with_clock(Resolver::routes(routes.to_vec()), clock.handle())
@@ -431,6 +447,20 @@ fn proxies_that_come_and_go(events: impl Fn() -> Vec<Event>) {
             },
         ]
     );
+    // It needs more than its part of the time, and gets there while the other one is asked.
+    does[0].store(SLOW, SeqCst);
+    does[1].store(UNREACHED, SeqCst);
+    let target = Target::new("x", "o.test", 25).unwrap();
+    let mut slow = Box::pin(ten.connect(&target));
+    let dialled = does[2].load(SeqCst);
+    for wait in [5, 4] {
+        assert!(block_on(poll_once(&mut slow)).is_none());
+        clock.advance(SECOND * wait);
+    }
+    let tunnel = block_on(poll_once(&mut slow)).unwrap().unwrap();
+    assert!(tunnel.earlier().is_empty());
+    assert_eq!(does[2].load(SeqCst), dialled + 2);
+    assert_eq!(events(), []);
 }
 
 /// A script that catches what it is refused gives routes, and one that does not fails. Both

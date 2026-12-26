@@ -63,7 +63,8 @@ pub enum Error {
         /// Whose limit it was.
         limit: TimeLimit,
         /// Only the part of that time was over that this route had, since there
-        /// were others to try after it.
+        /// were others to try. It can have been waited for beside them until one opened or
+        /// failed for good.
         shared_out: bool,
     },
     /// The TLS policy for an `https://` proxy could not build a session: its

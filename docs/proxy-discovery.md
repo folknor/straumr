@@ -373,7 +373,7 @@ Scripts never receive userinfo, query strings, or fragments. For secure schemes
 `FindProxyForURL` returns a semicolon-separated list of `DIRECT`, `PROXY`,
 `HTTP`, `HTTPS`, `SOCKS` / `SOCKS4` (`socks4`), and `SOCKS5` (`socks5h`)
 entries. At most 32 routes of an answer are used, the first ones that can be, whichever
-engine ran the script. They share the time for the connection. The resolver skips unusable
+engine ran the script. They [share the time](#failover-between-routes) for the connection. The resolver skips unusable
 entries. It reports `ScriptFailure::UnusableAnswer` if none remain or skipping an earlier
 entry would put `DIRECT` first.
 
@@ -629,9 +629,21 @@ it is no longer down.
 What is remembered is a preference and no verdict. It can be wrong: a proxy can be back, or slow
 for a while. If a proxy that was put first fails for good, for instance with a refusal, those that
 the resolver has before it and that were passed over are still asked. The first of
-them that opens the connection or fails for good decides. If none does, the refusal is the error. It never leads to a route that the
+them that opens the connection or fails for good decides. One that runs out of time while
+it is this side that is waited for, or after it has answered, ends the search too, but the refusal
+stays the error. If none decides, the refusal is the error. It never leads to a route that the
 resolver has after it. A [forwarded](#tunnels-http-forwarding-and-failover) request has none of
 this, since it gets its refusal as an answer to the request.
+
+Routes share the time that is left. When a route begins, its part is an equal one among those that
+have not begun, itself included. If it has only been silent when its part is over, the next one begins
+**beside** it: the first of them that opens is used and the others are dropped. So a proxy that needs
+more than its part is not cut short, and a silent one holds up the next by its part and no more. What the first one says from then on does not hold up the others,
+except that a final failure ends the search for those behind it, also for one that has begun. If the
+part went on something else than the network, or the proxy has answered, no other route begins and
+this one has the rest of the time, beside those that had begun before it. A proxy is never asked for two routes of one connection at the
+same time: the second route through it takes the place of the first. Without a limit there are no
+parts, and nothing begins beside a silent route.
 
 - **Failover tries the next route** only when the proxy never sent a byte:
   unreachable dial, silent dial, no route, connection closed or I/O error
@@ -650,17 +662,18 @@ this, since it gets its refusal as an answer to the request.
     handshake completes, or before a `socks5` or `socks5h` proxy has answered the greeting.
   - **Not** marked down for `DialError::NoRoute` (local host has no route),
     when a dial timed out before trying all addresses, or after TCP already
-    connected to an `http`, `socks4` or `socks4a` proxy.
+    connected to an `http`, `socks4` or `socks4a` proxy, or because another route opened
+    before its part of the time was over.
   - A silent proxy is marked down after 1.5 seconds of silence, whoever's limit ended
     the wait: the connector's (`TimeLimit::Connector`) or a shorter one of the caller
     (`TimeLimit::Caller`), such as an HTTP connect timeout. What counts is the time
-    that was left when the connector began to wait for the proxy, and for the last of
+    that it was waited for until the connection opened or failed, and for the last of
     its addresses if it has several. Time that went on a lookup of the routes or on the
     turn with a login is not the proxy's. A resolver or a `Network` of your own that gives up
     by itself, with `DialError::Silent`, marks the proxy down at once.
   - Shorter waits add up to 1.5 seconds, if they came one after the other and the proxy
     has not answered since. Two routes under a connect timeout of 2 seconds have a second
-    each, so a dead proxy is waited for twice. The sum is kept apart for requests with about
+    each, so a dead proxy is waited for twice if the other one opens at once. The sum is kept apart for requests with about
     the same time for each route, and holds for those with less, so that a proxy that is too
     slow for one client is not passed over for another with clearly more time. The next wait
     has to come within 300 seconds. Once they have come to 1.5 seconds, a single one is
@@ -674,7 +687,7 @@ this, since it gets its refusal as an answer to the request.
   answers nobody still costs a wait for each new target. This is about `CONNECT`, `socks4` and
   `socks4a`, and it neither comes from forwarded requests nor counts for them, as a forwarding
   proxy has done its part once it is connected. After TLS with an `https` proxy or the
-  greeting of SOCKS 5, silence ends the attempt, and no later route is tried.
+  greeting of SOCKS 5, silence is the end of the search, unless a later route had begun before that.
 - **SOCKS local-DNS retries**: a `socks5://` proxy, for which the origin is resolved
   locally, is asked for
   up to `with_socks_addresses` (default 4) origin addresses. The replies

@@ -40,6 +40,8 @@ struct Peer {
     /// It has hung up.
     gone: bool,
     reply: io::Cursor<Vec<u8>>,
+    /// Nothing follows the reply, not even the end.
+    stalls: bool,
     /// What reads fail with first.
     trouble: Vec<io::ErrorKind>,
     reader: Option<Waker>,
@@ -53,6 +55,7 @@ impl Peer {
             mute: false,
             gone: false,
             reply: io::Cursor::new(reply.to_vec()),
+            stalls: false,
             trouble: Vec::new(),
             reader: None,
         }
@@ -75,7 +78,10 @@ impl AsyncRead for Peer {
         if let Some(kind) = self.trouble.pop() {
             return Poll::Ready(Err(kind.into()));
         }
-        Poll::Ready(io::Read::read(&mut self.reply, buf))
+        match io::Read::read(&mut self.reply, buf) {
+            Ok(0) if self.stalls => Poll::Pending,
+            read => Poll::Ready(read),
+        }
     }
 }
 impl AsyncWrite for Peer {
@@ -723,7 +729,8 @@ fn what_is_known_is_not_looked_up() {
 }
 
 /// What the first of two proxies was waited on when its share of the time ran out.
-/// Whether the second is tried, and whether the first one goes behind it afterwards.
+/// Whether the second is tried, and whether the first one goes behind it afterwards. If it
+/// is not tried, the first one has all of the time.
 #[test]
 fn time_that_runs_out_is_judged_by_what_the_network_said() {
     fn never<T>() -> std::future::Pending<T> {
@@ -737,7 +744,6 @@ fn time_that_runs_out_is_judged_by_what_the_network_said() {
         })
         .await;
     }
-    static REFUSALS: AtomicUsize = AtomicUsize::new(0);
     type Wait = fn(Dial) -> Dialling;
     let looking: fn(Lookup) -> Looking = |ask| {
         Box::pin(async move {
@@ -763,15 +769,6 @@ fn time_that_runs_out_is_judged_by_what_the_network_said() {
         Box::pin(async move {
             ask.trying(false)?;
             never().await
-        })
-    };
-    let refused_the_next: Wait = |ask| {
-        Box::pin(async move {
-            ask.trying(false)?;
-            late(&ask).await;
-            assert!(matches!(ask.trying(true), Err(DialError::Expired)));
-            REFUSALS.fetch_add(1, SeqCst);
-            Err(DialError::Expired)
         })
     };
     let began_late: Wait = |ask| {
@@ -803,7 +800,6 @@ fn time_that_runs_out_is_judged_by_what_the_network_said() {
         ("silent", None, silent, true, true),
         ("unreported", None, unreported, false, false),
         ("partial", None, partial, true, false),
-        ("refused the next", None, refused_the_next, true, false),
         ("began late", None, began_late, false, false),
         ("queued before", None, queued_before, true, false),
         ("queued after", None, queued_after, false, false),
@@ -829,7 +825,18 @@ fn time_that_runs_out_is_judged_by_what_the_network_said() {
         let mut connect = Box::pin(c.connect(&target));
         assert!(block_on(poll_once(&mut connect)).is_none(), "{case}");
         clock.advance(Duration::from_secs(5));
-        let done = block_on(poll_once(&mut connect)).expect(case);
+        let mut done = block_on(poll_once(&mut connect));
+        assert_eq!(done.is_some(), next, "{case}");
+        if done.is_none() {
+            assert_eq!(
+                fake.dialled().len(),
+                usize::from(case != "queued"),
+                "{case}"
+            );
+            clock.advance(Duration::from_secs(5));
+            done = block_on(poll_once(&mut connect));
+        }
+        let done = done.expect(case);
         drop(connect);
         match done {
             Ok(tunnel) => {
@@ -849,7 +856,6 @@ fn time_that_runs_out_is_judged_by_what_the_network_said() {
         let again = block_on(poll_once(Box::pin(c.connect(&target))));
         assert_eq!(again.is_some(), down, "{case}");
     }
-    assert_eq!(REFUSALS.load(SeqCst), 1);
 }
 
 /// The client gives less time than the connector would take. A proxy that is silent for
@@ -908,6 +914,7 @@ struct Two {
     fake: Arc<Fake>,
     connector: ProxyConnector,
     peers: Arc<Mutex<[Does; 2]>>,
+    queued: Arc<Mutex<Vec<Dial>>>,
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Does {
@@ -915,10 +922,13 @@ enum Does {
     Refuse,
     /// Connects and says nothing.
     Mute,
-    /// The same, and all but a second of its time goes by before it has connected.
-    MuteTooLate,
-    /// Takes so many seconds.
+    /// The same after so many milliseconds.
+    MuteLater(u64),
+    /// Takes so many milliseconds to connect, and then does it.
     OpenLater(u64),
+    RefuseLater(u64),
+    /// Begins to answer after so many, and never ends.
+    StallLater(u64),
     /// Nobody answers its address.
     Silent,
     /// Connects and hangs up at once.
@@ -929,15 +939,28 @@ enum Does {
     Fail,
     /// All of the time goes by, for the others as well.
     Hang,
+    /// Opens after so many milliseconds, but 20 more go by just then.
+    OpenSlipping(u64),
+    /// Waits for so many, and then 1100 more go by at once.
+    HangLater(u64),
+    /// Waits here for a place to dial from.
+    Queued,
 }
 impl Two {
     fn new(routes: &[&str], a: Does, b: Does) -> Self {
         let clock = HandClock::new();
         let peers = Arc::new(Mutex::new([a, b]));
         let (does, hand) = (Arc::clone(&peers), Arc::clone(&clock));
+        let queued = Arc::default();
+        let queue: Arc<Mutex<Vec<Dial>>> = Arc::clone(&queued);
         let fake = Fake::new(move |ask| {
-            let does = does.lock().unwrap()[usize::from(ask.host() == "b.test")];
-            let until = |ask: Dial, left: Duration, peer: Peer| -> Dialling {
+            let does = match ask.host() {
+                "c.test" => Does::RefuseLater(2100),
+                host => does.lock().unwrap()[usize::from(host == "b.test")],
+            };
+            let later = |ask: Dial, millis: u64, peer: Peer| -> Dialling {
+                let left = ask.cutoff().left();
+                let left = left.saturating_sub(Duration::from_millis(millis));
                 Box::pin(async move {
                     ask.trying(true)?;
                     std::future::poll_fn(|_| match ask.cutoff().left() > left {
@@ -956,15 +979,21 @@ impl Two {
                 Does::Open => open(Peer::new(OPEN)),
                 Does::Refuse => open(Peer::new(b"HTTP/1.1 403 No\r\n\r\n")),
                 Does::Mute => open(mute()),
-                Does::MuteTooLate => until(ask, Duration::from_secs(1), mute()),
+                Does::MuteLater(millis) => later(ask, millis, mute()),
                 Does::Silent => Box::pin(async move {
                     ask.trying(true)?;
                     std::future::pending().await
                 }),
-                Does::OpenLater(seconds) => {
-                    let left = ask.cutoff().left() - Duration::from_secs(seconds);
-                    until(ask, left, Peer::new(OPEN))
-                }
+                Does::OpenLater(millis) => later(ask, millis, Peer::new(OPEN)),
+                Does::RefuseLater(millis) => later(ask, millis, Peer::new(REFUSED)),
+                Does::StallLater(millis) => later(
+                    ask,
+                    millis,
+                    Peer {
+                        stalls: true,
+                        ..Peer::new(b"HTTP/1.1 200")
+                    },
+                ),
                 Does::Close => open(Peer {
                     gone: true,
                     ..Peer::new(b"")
@@ -973,6 +1002,29 @@ impl Two {
                 Does::Fail => fails(DialError::Unreachable(
                     io::ErrorKind::ConnectionRefused.into(),
                 )),
+                Does::Queued => {
+                    ask.waiting_here();
+                    queue.lock().unwrap().push(ask);
+                    Box::pin(std::future::pending())
+                }
+                Does::HangLater(millis) => {
+                    let hand = Arc::clone(&hand);
+                    let waits = later(ask, millis, mute());
+                    Box::pin(async move {
+                        drop(waits.await);
+                        hand.slip(Duration::from_millis(1100));
+                        Err(DialError::Expired)
+                    })
+                }
+                Does::OpenSlipping(millis) => {
+                    let hand = Arc::clone(&hand);
+                    let opens = later(ask, millis, Peer::new(OPEN));
+                    Box::pin(async move {
+                        let stream = opens.await;
+                        hand.slip(Duration::from_millis(20));
+                        stream
+                    })
+                }
                 Does::Hang => {
                     let hand = Arc::clone(&hand);
                     Box::pin(async move {
@@ -996,6 +1048,7 @@ impl Two {
             fake,
             connector,
             peers,
+            queued,
         }
     }
     fn now(&self, a: Does, b: Does) {
@@ -1149,10 +1202,12 @@ fn silence_for_a_target_needs_another_proxy_that_does_better() {
     for (routes, a, b, waits) in [
         (http, Mute, Mute, &[5000, 5000][..]),
         (http, Mute, Refuse, HALF),
-        (http, Mute, Close, HALF),
-        // It was not silent for longer than the other one took.
-        (http, MuteTooLate, OpenLater(1), &[4000, 1000, 1000]),
-        (http, MuteTooLate, OpenLater(2), &[4000, 1000, 2000]),
+        // The one that hangs up leaves the rest of the time to the first.
+        (http, Mute, Close, &[5000, 5000]),
+        // It was asked for the target later than the other one, and was not silent for
+        // longer than that one took.
+        (http, MuteLater(5500), OpenLater(1000), &[5000, 500, 500]),
+        (http, MuteLater(6000), OpenLater(2000), &[5000, 1000, 1000]),
         (http, Close, Open, &[]),
         (http, CloseLater, Open, &[]),
         (&["http://a.test", "direct"], Mute, Open, HALF),
@@ -1162,11 +1217,318 @@ fn silence_for_a_target_needs_another_proxy_that_does_better() {
         two.now(Open, Open);
         assert_eq!(two.asked("o", &[]), "a", "{routes:?} {waits:?}");
     }
-    // The same with enough time for it.
-    let two = Two::new(http, Mute, OpenLater(1));
-    assert_eq!(two.asked("o", &[5000, 1000]), "a b");
+    // The same if it was. The time that the other one took is a part of its silence.
+    for (a, waits) in [
+        (Mute, &[5000, 1000][..]),
+        (MuteLater(4500), &[4500, 500, 1000]),
+    ] {
+        let two = Two::new(http, a, OpenLater(1000));
+        assert_eq!(two.asked("o", waits), "a b");
+        two.now(Open, Open);
+        assert_eq!(two.asked("o", &[]), "b");
+    }
+}
+
+/// So many milliseconds for all of the routes.
+fn limited(routes: &[&str], a: Does, b: Does, millis: u64) -> Two {
+    let mut two = Two::new(routes, a, b);
+    two.connector = (two.connector).with_timeout(Duration::from_millis(millis));
+    two
+}
+fn is_proxy(route: &RouteTaken, url: &str) -> bool {
+    *route == RouteTaken::Proxy(Proxy::parse(url).unwrap().address())
+}
+
+/// A proxy that needs more than its part of the time gets there, whether or not something is
+/// known of the other one. That one is asked meanwhile, as it can be back.
+#[test]
+fn a_slow_proxy_is_not_cut_short_for_another() {
+    use Does::*;
+    let two = limited(&HTTP, Fail, OpenLater(1200), 2000);
+    assert_eq!(two.asked("o", &[1200]), "a b");
+    // The first is down now, and comes second.
+    for a in [Fail, Silent, Hang, Mute] {
+        two.now(a, OpenLater(1200));
+        let (done, asked) = two.connect("o", if a == Hang { &[1000] } else { &[1000, 200] });
+        assert_eq!(asked, "b a");
+        if a == Hang {
+            // It has used up all of the time, also for the slow one.
+            assert!(done.is_err());
+            continue;
+        }
+        let tunnel = done.unwrap();
+        assert!(is_proxy(tunnel.route(), HTTP[1]));
+        // One that was still asked has not failed.
+        assert_eq!(tunnel.earlier().len(), usize::from(a == Fail));
+    }
+    let two = limited(&HTTP, Fail, OpenLater(1200), 2000);
+    two.asked("o", &[1200]);
+    two.now(OpenLater(100), Silent);
+    let (done, asked) = two.connect("o", &[1000, 100]);
+    let tunnel = done.unwrap();
+    assert!(is_proxy(tunnel.route(), HTTP[0]) && asked == "b a");
+    assert!(matches!(
+        tunnel.earlier()[0].error,
+        Error::Timeout {
+            shared_out: true,
+            ..
+        }
+    ));
+
+    // Nothing is known of either, and both are slow.
+    let two = limited(&HTTP, OpenLater(1200), OpenLater(1200), 2000);
+    for _ in 0..3 {
+        let (done, asked) = two.connect("o", &[1000, 200]);
+        let tunnel = done.unwrap();
+        assert!(is_proxy(tunnel.route(), HTTP[0]) && tunnel.earlier().is_empty());
+        assert_eq!(asked, "a b");
+    }
+}
+
+/// A proxy that was passed over has its turn, whether or not that had begun when the one
+/// before it refused. The refusal is what is told if it does not open.
+#[test]
+fn a_refusal_does_not_stop_a_proxy_that_was_passed_over() {
+    use Does::*;
+    for (refusal, waits) in [(990, &[990, 100][..]), (1010, &[1000, 10, 90])] {
+        let two = limited(&HTTP, Fail, Open, 2000);
+        two.asked("o", &[]);
+        two.now(OpenLater(100), RefuseLater(refusal));
+        let (done, asked) = two.connect("o", waits);
+        assert_eq!(asked, "b a", "{refusal}");
+        let tunnel = done.unwrap();
+        assert!(is_proxy(tunnel.route(), HTTP[0]));
+        let [refused] = tunnel.earlier() else {
+            panic!("{:?}", tunnel.earlier());
+        };
+        assert!(matches!(refused.error, Error::AuthenticationRequired));
+    }
+    // Half of the 990 that are left when it is refused.
+    // It can be over in the poll in which the other one opens.
+    for (a, last) in [
+        (OpenLater(500), 495),
+        (OpenLater(500), 600),
+        (OpenSlipping(500), 490),
+    ] {
+        let two = limited(&HTTP, Fail, Open, 2000);
+        two.asked("o", &[]);
+        two.now(a, RefuseLater(1010));
+        let (done, asked) = two.connect("o", &[1000, 10, last]);
+        assert_eq!(asked, "b a");
+        let error = done.unwrap_err();
+        assert!(matches!(error.error(), Error::AuthenticationRequired));
+        let [other] = error.others() else {
+            panic!("{error:?}");
+        };
+        assert!(is_proxy(&other.route, HTTP[0]));
+        assert!(matches!(
+            other.error,
+            Error::Timeout {
+                shared_out: true,
+                ..
+            }
+        ));
+    }
+}
+
+/// A proxy that is given up because of a refusal was silent for as long as it had, and not
+/// until somebody came to see.
+#[test]
+fn silence_after_a_refusal_ends_with_the_time_for_it() {
+    use Does::*;
+    for (a, last) in [(Silent, 1590), (HangLater(1000), 990)] {
+        let two = limited(&HTTP, Fail, Open, 4000);
+        two.asked("o", &[]);
+        // What is held against it is over before this ends.
+        two.clock.advance(Duration::from_secs(297));
+        two.now(a, RefuseLater(2010));
+        let (done, asked) = two.connect("o", &[2000, 10, last]);
+        let error = done.unwrap_err();
+        assert!(matches!(error.error(), Error::AuthenticationRequired) && asked == "b a");
+        assert!(matches!(
+            error.others()[0].error,
+            Error::Timeout {
+                shared_out: true,
+                ..
+            }
+        ));
+        two.now(Open, Open);
+        assert_eq!(two.asked("o", &[]), "a");
+    }
+}
+
+/// The time for a proxy that was passed over runs out on this side. Then the next one is not
+/// asked, and the refusal is what is told, whatever becomes of that wait after the time.
+#[test]
+fn a_wait_here_after_a_refusal_ends_the_search() {
+    use Does::*;
+    const C: &str = "http://c.test";
+    for dialled_late in [false, true] {
+        let two = limited(&[HTTP[0], HTTP[1], C], Fail, Fail, 6000);
+        assert!(two.connect("o", &[2100]).0.is_err());
+        two.now(Queued, Open);
+        let target = Target::new("x", "o", 25).unwrap();
+        two.fake.dialled();
+        let mut connect = Box::pin(two.connector.connect(&target));
+        // The refusal comes after 2100, and leaves a third of the 3900 after that.
+        for wait in [2000, 100] {
+            assert!(block_on(poll_once(&mut connect)).is_none());
+            two.clock.advance(Duration::from_millis(wait));
+        }
+        assert!(block_on(poll_once(&mut connect)).is_none());
+        two.clock.slip(Duration::from_millis(1400));
+        if dialled_late {
+            two.queued.lock().unwrap()[0].trying(true).unwrap();
+        }
+        two.clock.advance(Duration::from_millis(100));
+        let error = block_on(poll_once(&mut connect)).unwrap().unwrap_err();
+        assert!(matches!(error.error(), Error::AuthenticationRequired));
+        assert!(is_proxy(error.route().unwrap(), C) && error.others().len() == 1);
+        assert_eq!(two.fake.dialled(), ["c.test:80", "a.test:80"]);
+    }
+}
+
+/// A refusal also ends the wait for a proxy behind it. One that had its turn was silent, and
+/// one that had not is left alone.
+#[test]
+fn a_late_refusal_settles_the_proxies_behind_it() {
+    use Does::*;
+    let two = limited(
+        &[HTTP[0], HTTP[1], "http://c.test"],
+        RefuseLater(4100),
+        Silent,
+        6000,
+    );
+    let (done, asked) = two.connect("o", &[2000, 2000, 100]);
+    let error = done.unwrap_err();
+    assert_eq!(asked, "a b c");
+    assert!(is_proxy(error.route().unwrap(), HTTP[0]));
+    let [other] = error.others() else {
+        panic!("{error:?}");
+    };
+    assert!(is_proxy(&other.route, HTTP[1]));
+    two.now(Fail, Open);
+    assert_eq!(two.asked("o", &[2100]), "a c b");
+}
+
+/// A proxy whose turn is over can still answer. The beginning of an answer stops nobody. A
+/// refusal ends the search for those behind it, unless one of them has opened.
+#[test]
+fn what_a_proxy_says_after_its_turn() {
+    use Does::*;
+    let two = limited(&HTTP, StallLater(2050), OpenLater(100), 4000);
+    let (done, asked) = two.connect("o", &[2000, 50, 50]);
+    assert!(is_proxy(done.unwrap().route(), HTTP[1]) && asked == "a b");
+    // It has answered, so nothing is held against it.
     two.now(Open, Open);
-    assert_eq!(two.asked("o", &[]), "b");
+    assert_eq!(two.asked("o", &[]), "a");
+    assert_eq!(two.asked("other", &[]), "a");
+    // Not what the same one did not say for the route before, either.
+    let routes = [HTTP[0], HTTP[0], HTTP[1]];
+    let two = limited(&routes, Mute, OpenLater(100), 3000);
+    let target = Target::new("x", "o", 25).unwrap();
+    let mut connect = Box::pin(two.connector.connect(&target));
+    for wait in [1000, 1000, 50, 50] {
+        assert!(block_on(poll_once(&mut connect)).is_none());
+        two.clock.advance(Duration::from_millis(wait));
+        two.now(StallLater(1050), OpenLater(100));
+    }
+    let tunnel = block_on(poll_once(&mut connect)).unwrap().unwrap();
+    assert!(is_proxy(tunnel.route(), HTTP[1]) && tunnel.earlier().len() == 2);
+    assert_eq!(two.fake.dialled(), ["a.test:80", "a.test:80", "b.test:80"]);
+    two.now(Open, Open);
+    assert_eq!(two.asked("o", &[]), "a");
+
+    let two = limited(&HTTP, RefuseLater(1050), OpenLater(100), 2000);
+    let (done, asked) = two.connect("o", &[1000, 50]);
+    let error = done.unwrap_err();
+    assert_eq!(asked, "a b");
+    assert!(matches!(error.error(), Error::AuthenticationRequired));
+    // The other one had not failed.
+    assert!(is_proxy(error.route().unwrap(), HTTP[0]) && error.others().is_empty());
+
+    // It answers in its turn, and then it has all of the time and nobody else begins.
+    let two = limited(&HTTP, StallLater(900), Open, 2000);
+    let (done, asked) = two.connect("o", &[900, 100, 1000]);
+    assert!(matches!(
+        why(done),
+        Error::Timeout {
+            shared_out: false,
+            ..
+        }
+    ));
+    assert_eq!(asked, "a");
+}
+
+/// Two routes through one proxy with the same login, and the second does not wait for the
+/// first to let go of it.
+#[test]
+fn a_proxy_is_not_asked_twice_at_once() {
+    use Does::*;
+    const P: &str = "http://u:p@a.test";
+    // While nobody answers its address no password goes out.
+    let two = limited(&[P, P, HTTP[1]], Silent, Open, 3000);
+    let (done, asked) = two.connect("o", &[1000, 1000]);
+    assert_eq!(asked, "a a b");
+    let tunnel = done.unwrap();
+    assert!(is_proxy(tunnel.route(), HTTP[1]));
+    assert_eq!(tunnel.earlier().len(), 2);
+    // It has had the password, and owes a verdict. The wait before that goes out again is
+    // on this side, so nobody comes after it.
+    let two = limited(&[P, P, HTTP[1]], Mute, Open, 3000);
+    let (done, asked) = two.connect("o", &[1000, 1000, 1000]);
+    assert!(matches!(why(done), Error::Timeout { .. }));
+    assert_eq!(asked, "a");
+}
+
+/// Failures are told in the order in which the routes were asked, whichever ended first.
+/// The clock can also pass by the end of a turn, or that of everything.
+#[test]
+fn the_order_and_the_time_of_failures() {
+    use Does::*;
+    let two = limited(&HTTP, Silent, Fail, 2000);
+    let (done, asked) = two.connect("o", &[1000, 1000]);
+    assert_eq!(asked, "a b");
+    let error = done.unwrap_err();
+    assert!(is_proxy(error.route().unwrap(), HTTP[1]));
+    assert!(matches!(error.error(), Error::Dial { .. }));
+    let [first] = error.others() else {
+        panic!("{error:?}");
+    };
+    assert!(is_proxy(&first.route, HTTP[0]));
+    // All of the time was over, and not its part alone.
+    assert!(matches!(
+        first.error,
+        Error::Timeout {
+            shared_out: false,
+            ..
+        }
+    ));
+
+    // They end as b, c, a.
+    let routes = [HTTP[0], HTTP[1], "http://b.test:81"];
+    let two = limited(&routes, Silent, Fail, 3000);
+    let (done, asked) = two.connect("o", &[1000, 2000]);
+    assert_eq!(asked, "a b b.test:81");
+    let error = done.unwrap_err();
+    assert!(is_proxy(error.route().unwrap(), routes[2]));
+    let others: Vec<_> = error.others().iter().map(|other| &other.route).collect();
+    assert!(others.len() == 2 && is_proxy(others[0], HTTP[0]) && is_proxy(others[1], HTTP[1]));
+
+    let two = limited(&HTTP, Silent, Open, 2000);
+    assert_eq!(two.asked("o", &[1900]), "a b");
+    let two = limited(&HTTP, Silent, Open, 2000);
+    let (done, asked) = two.connect("o", &[60_000]);
+    let error = done.unwrap_err();
+    assert!(asked == "a" && error.route().is_none() && error.others().len() == 1);
+    assert!(matches!(
+        error.error(),
+        Error::Timeout {
+            step: straumr_proxy::ConnectStep::Routes,
+            shared_out: false,
+            ..
+        }
+    ));
 }
 
 /// The greeting of SOCKS 5 is the same for every target, so silence is about the proxy, and
@@ -1259,6 +1621,45 @@ fn a_refusal_leaves_the_proxies_that_were_passed_over() {
         let decided = if does == Refuse { HTTP[0] } else { HTTP[1] };
         assert!(is(error.route().unwrap(), decided), "{error:?}");
     }
+}
+
+/// An address that it is too late for is not tried, and what was waited for before is what
+/// the time ran out on: one of several addresses, which says nothing about the proxy.
+#[test]
+fn no_address_is_tried_too_late() {
+    let clock = HandClock::new();
+    let refused = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&refused);
+    let fake = Fake::new(move |ask| {
+        let count = Arc::clone(&count);
+        Box::pin(async move {
+            ask.trying(false)?;
+            std::future::poll_fn(|_| match ask.cutoff().expired() {
+                true => Poll::Ready(()),
+                false => Poll::Pending,
+            })
+            .await;
+            assert!(matches!(ask.trying(true), Err(DialError::Expired)));
+            count.fetch_add(1, SeqCst);
+            Err(DialError::Expired)
+        })
+    });
+    let routes = HTTP.map(|p| Route::Proxy(Proxy::parse(p).unwrap()));
+    let c = ProxyConnector::new_with_clock(Resolver::routes(routes.to_vec()), clock.handle())
+        .with_timeout(Duration::from_secs(10))
+        .with_network(Arc::<Fake>::clone(&fake) as Arc<dyn Network>);
+    let target = origin();
+    for _ in 0..2 {
+        let mut connect = Box::pin(c.connect(&target));
+        for seconds in [5, 5] {
+            assert!(block_on(poll_once(&mut connect)).is_none());
+            clock.advance(Duration::from_secs(seconds));
+        }
+        let error = why(block_on(poll_once(&mut connect)).unwrap());
+        assert!(matches!(error, Error::Timeout { .. }), "{error:?}");
+        assert_eq!(fake.dialled(), ["a.test:80", "b.test:80"]);
+    }
+    assert_eq!(refused.load(SeqCst), 4);
 }
 
 /// A network that says the time is up while there is some has failed in a way of its own.

@@ -114,7 +114,7 @@ macro_rules! peer {
         /// From now on this waits for something on this side, such as a place in a queue.
         /// So it is from the start. After the cutoff that is final for the attempt.
         pub fn waiting_here(&self) {
-            self.peer.report.say(News::Here);
+            self.peer.report.pass_on(Wait::Local, &self.peer.end);
         }
     };
 }
@@ -261,20 +261,14 @@ pub(crate) struct Means {
 /// What a lookup or a dial has come to wait on, and how much time was `left` then.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum News {
-    Here,
+    /// Something on this side.
+    Here { left: Duration },
     /// A worker thread is about to ask the resolver. Too late if nothing is left.
-    Resolver {
-        left: Duration,
-    },
+    Resolver { left: Duration },
     /// A resolver is asked, in time.
-    Asked {
-        left: Duration,
-    },
+    Asked { left: Duration },
     /// An address is tried, in time.
-    Peer {
-        all_tried: bool,
-        left: Duration,
-    },
+    Peer { all_tried: bool, left: Duration },
 }
 
 /// Tells the attempt what is waited on, for as long as the [`Term`] lasts. A worker
@@ -296,7 +290,7 @@ impl Report {
         // The clock is asked first. It is the code of others, and must not run under
         // the lock that the end of the term waits for.
         self.say(match wait {
-            Wait::Local => News::Here,
+            Wait::Local => News::Here { left: end.left() },
             Wait::Resolver => News::Resolver { left: end.left() },
             Wait::Peer { all_tried } => News::Peer {
                 all_tried,
@@ -452,8 +446,9 @@ mod tests {
         let left_over = Duration::from_secs(1);
         let resolver = News::Resolver { left: left_over };
         let asked = News::Asked { left: left_over };
+        let here = News::Here { left: left_over };
         let (left, ask) = (part.report(), whole.report());
-        left.say(News::Here);
+        left.say(here);
         drop(part);
         left.say(resolver);
         ask.say(asked);
@@ -461,9 +456,9 @@ mod tests {
         later.say(resolver);
         let nested = whole.report().part();
         drop(whole);
-        ask.say(News::Here);
+        ask.say(here);
         nested.report().say(resolver);
-        assert_eq!(*heard.lock().unwrap(), [News::Here, asked]);
+        assert_eq!(*heard.lock().unwrap(), [here, asked]);
     }
 
     /// A clock can wait for whoever is about to drop the lookup.
@@ -480,13 +475,15 @@ mod tests {
                 Box::pin(std::future::pending())
             }
         }
-        let clock = Arc::new(Ending(Mutex::default()));
-        let end = Cutoff::after(Arc::<Ending>::clone(&clock), Duration::from_secs(60));
-        let term = Term::new(|news| panic!("{news:?} after the end"));
-        let report = term.report();
-        *clock.0.lock().unwrap() = Some(term);
-        report.pass_on(Wait::Resolver, &end);
-        assert!(clock.0.lock().unwrap().is_none());
+        for wait in [Wait::Resolver, Wait::Local] {
+            let clock = Arc::new(Ending(Mutex::default()));
+            let end = Cutoff::after(Arc::<Ending>::clone(&clock), Duration::from_secs(60));
+            let term = Term::new(|news| panic!("{news:?} after the end"));
+            let report = term.report();
+            *clock.0.lock().unwrap() = Some(term);
+            report.pass_on(wait, &end);
+            assert!(clock.0.lock().unwrap().is_none());
+        }
     }
 
     #[test]

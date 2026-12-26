@@ -12,7 +12,6 @@ use crate::{
     route::Way,
     socket::{DialError, Driver},
     tls::TlsStream,
-    tuning::FAIR_WAIT,
     unclaimed::{Leave, Unclaimed, last_words},
 };
 use futures_lite::{AsyncRead, AsyncWrite, future};
@@ -33,6 +32,9 @@ use straumr_base::Lock;
 use straumr_diagnostics::{Event, ProxyRoute, report};
 use straumr_http::{Clock, Cutoff, DialOptions, Socks5Reply, SocksReply, socket::known_host};
 use straumr_time::TimedSocket;
+
+mod search;
+use search::Search;
 
 type Observer = dyn Fn(&Target, &ConnectError) + Send + Sync;
 type Connected<T> = std::result::Result<T, ConnectError>;
@@ -65,10 +67,11 @@ impl Shared {
 /// [`Self::new`] has a memory of its own. There is no `Default`, which would not say
 /// which of the two it is.
 ///
-/// The next route is tried only when a proxy never answered: no connection or
-/// not a byte, TLS included. A refusal, a broken reply and a proxy that fails
-/// to authenticate itself are final. Only a proxy that was passed over for that one,
-/// because it had not answered before, still gets its turn then.
+/// The next route is tried only when a proxy has not answered: no connection or
+/// not a byte, TLS included. One that is only silent when its part of the time is over is
+/// still waited for beside the next, and the first to open is used. A refusal, a broken
+/// reply and a proxy that fails to authenticate itself are final. Only a proxy that was
+/// passed over for that one, because it had not answered before, still gets its turn then.
 #[derive(Clone)]
 pub struct ProxyConnector {
     pub(crate) entropy: Arc<dyn straumr_crypto::rng::EntropySource>,
@@ -127,12 +130,19 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
-    /// For the next of `remaining` routes.
+    /// The first of so many equal parts.
     fn share(&self, remaining: usize) -> Self {
         let count = u32::try_from(remaining).unwrap_or(u32::MAX);
         Self {
             end: self.end.share(count),
             shared_out: self.shared_out || remaining > 1,
+            ..*self
+        }
+    }
+    /// For a route that is not cut short for the others.
+    fn whole(&self) -> Self {
+        Self {
+            end: self.end.clone(),
             ..*self
         }
     }
@@ -163,15 +173,8 @@ enum Evidence {
     Unanswered(Duration),
 }
 
-/// How one route failed.
-struct Failed {
-    failure: Failure,
-    /// The proxy was asked for a tunnel.
-    tunnel: bool,
-    /// See [`Evidence::Unanswered`].
-    unanswered: Option<Duration>,
-}
-
+/// An error with what it interrupted, and how long that had been waited for.
+type Judged = (Error, Phase, Duration);
 type Opened = (Tunnel, Option<Forward>);
 /// The stream comes first, so that it is dropped before the login is let go of: another
 /// connection can try the password from then on.
@@ -217,7 +220,7 @@ enum Phase {
     Network,
 }
 
-/// One route's share of the time, and what the attempt is waiting on. An
+/// The time of one route, and what the attempt is waiting on. An
 /// executor that was held up polls the attempt once more after the time is
 /// up. That poll may see how the operation in flight ended, but it must not
 /// start another one, and whatever begins that late is no evidence about the
@@ -238,6 +241,8 @@ struct Waiting {
     /// How much time there was for the peer when it began to be what is waited for. If
     /// the time runs out on this, the peer was silent for that long.
     given: Duration,
+    /// See [`Attempt::end_early`].
+    beyond: Duration,
 }
 
 impl Attempt {
@@ -248,6 +253,7 @@ impl Attempt {
                 phase: Some(Phase::Local),
                 step: ConnectStep::Routes,
                 given: Duration::ZERO,
+                beyond: Duration::ZERO,
             }),
         }
     }
@@ -262,6 +268,11 @@ impl Attempt {
     fn expired(&self) -> bool {
         self.plan.end.expired()
     }
+    /// The same, or that it is about to be given up: see [`Self::end_early`].
+    fn is_late(&self) -> bool {
+        let left = self.plan.end.left();
+        left <= self.waiting.lock().beyond
+    }
     /// Asked before each operation of the attempt. If it is too late for this one,
     /// the one before is what took the time.
     fn start(&self, step: ConnectStep) -> Result<()> {
@@ -274,7 +285,7 @@ impl Attempt {
     fn admit(&self, phase: Phase, step: ConnectStep) -> Result<()> {
         let left = self.plan.end.left();
         let mut wait = self.waiting.lock();
-        if left.is_zero() || wait.phase.is_none() {
+        if left <= wait.beyond || wait.phase.is_none() {
             wait.phase = None;
             return Err(self.plan.timeout(wait.step));
         }
@@ -286,6 +297,7 @@ impl Attempt {
             } else {
                 Duration::ZERO
             },
+            beyond: wait.beyond,
         };
         Ok(())
     }
@@ -309,14 +321,19 @@ impl Attempt {
     /// Asked before more of a message is offered. What it waited on until now
     /// is still what the time ran out on.
     fn go_on(&self) -> Result<()> {
-        if self.expired() {
+        if self.is_late() {
             return Err(self.timeout());
         }
         Ok(())
     }
     fn local(&self) {
+        // As in `network`, the clock is not asked under a lock.
+        self.here(self.plan.end.left());
+    }
+    fn here(&self, left: Duration) {
         let mut wait = self.waiting.lock();
-        if wait.phase.is_some() {
+        let late = !wait.beyond.is_zero() && left <= wait.beyond;
+        if !late && wait.phase.is_some() {
             wait.phase = Some(Phase::Local);
             wait.given = Duration::ZERO;
         }
@@ -330,7 +347,7 @@ impl Attempt {
     fn begun(&self, left: Duration) {
         let mut wait = self.waiting.lock();
         if wait.phase == Some(Phase::Local) {
-            wait.phase = (!left.is_zero()).then_some(Phase::Network);
+            wait.phase = (left > wait.beyond).then_some(Phase::Network);
             wait.given = left;
         }
     }
@@ -343,7 +360,8 @@ impl Attempt {
             Phase::PartialDial
         };
         let mut wait = self.waiting.lock();
-        if wait.phase.is_some() && wait.phase != Some(next) {
+        let late = !wait.beyond.is_zero() && left <= wait.beyond;
+        if !late && wait.phase.is_some() && wait.phase != Some(next) {
             wait.phase = Some(next);
             wait.given = left;
         }
@@ -352,7 +370,7 @@ impl Attempt {
     fn term(self: &Arc<Self>) -> Term {
         let this = Arc::clone(self);
         Term::new(move |news| match news {
-            News::Here => this.local(),
+            News::Here { left } => this.here(left),
             News::Resolver { left } => this.begun(left),
             News::Asked { left } => this.peer(true, left),
             News::Peer { all_tried, left } => this.peer(all_tried, left),
@@ -423,7 +441,7 @@ impl Attempt {
     /// An error with what it interrupted, and how long that would have been waited
     /// for: whose limit ended it is no evidence. The result of an operation that
     /// began too late is not used, whatever it was.
-    fn judge(&self, error: Option<Error>) -> (Error, Phase, Duration) {
+    fn judge(&self, error: Option<Error>) -> Judged {
         // A Term can still report until cancellation drops it. Freeze all
         // evidence together, before dropping any application error.
         let wait = *self.waiting.lock();
@@ -433,12 +451,39 @@ impl Attempt {
         };
         (error.unwrap_or_else(timeout), phase, wait.given)
     }
+    /// It is given up when so much time is left, of which the network was not told. What
+    /// comes after that changes nothing about what was waited for then.
+    fn end_early(&self, beyond: Duration) {
+        self.waiting.lock().beyond = beyond;
+    }
+    /// The turn of this route is over and its time is not: `beyond` of it was to be left
+    /// then. A wait counts only if it began before that, however late this is asked.
+    fn turn_over(&self, beyond: Duration) -> (Error, Phase) {
+        let wait = *self.waiting.lock();
+        let phase = wait.phase.filter(|_| wait.given > beyond);
+        (self.part_over(wait.step), phase.unwrap_or(Phase::Local))
+    }
+    /// The same if nobody waits for it any more at `now`.
+    fn given_up(&self, now: std::time::Instant) -> Judged {
+        let wait = *self.waiting.lock();
+        let left = self.plan.end.end().left(now);
+        let waited = wait.given.saturating_sub(left);
+        let phase = wait.phase.unwrap_or(Phase::Local);
+        (self.part_over(wait.step), phase, waited)
+    }
+    fn part_over(&self, step: ConnectStep) -> Error {
+        Error::Timeout {
+            step,
+            limit: self.plan.limit,
+            shared_out: true,
+        }
+    }
     /// Run the attempt until its end. The work is polled before the timer,
     /// so an operation that ended in time is not taken for a silent one.
     async fn run<T>(
         &self,
         work: impl Future<Output = Result<T>>,
-    ) -> std::result::Result<T, (Error, Phase, Duration)> {
+    ) -> std::result::Result<T, Judged> {
         let result = future::or(
             async {
                 let work = async {
@@ -465,22 +510,48 @@ struct AttemptProgress<'a> {
     attempt: Arc<Attempt>,
     reach: Arc<ProgressMark>,
     /// The latest refusal, while other addresses of the origin are tried.
-    refusal: Option<Error>,
+    refusal: Lock<Option<Error>>,
     down: &'a DownList,
     proxy: &'a Proxy,
     /// The proxy for an event.
     place: ProxyRoute,
-    /// What the proxy is asked for, once it is known that this is not to forward.
-    tunnel: Option<&'a Target>,
+    target: &'a Target,
+    /// The proxy is asked for a tunnel to `target`, and not to forward.
+    tunnel: AtomicBool,
     reader: Reader,
     /// What was held against the proxy when it was dialled.
-    before: Option<Before>,
+    before: Lock<Option<Before>>,
     /// Whether it has answered since then. That is news for others on every connection,
     /// where `reach` is about all of the attempt.
     heard: AtomicBool,
 }
 
-impl AttemptProgress<'_> {
+impl<'a> AttemptProgress<'a> {
+    fn new(
+        attempt: Arc<Attempt>,
+        down: &'a DownList,
+        proxy: &'a Proxy,
+        place: ProxyRoute,
+        target: &'a Target,
+        reader: Reader,
+    ) -> Self {
+        Self {
+            attempt,
+            reach: Arc::default(),
+            refusal: Lock::default(),
+            down,
+            proxy,
+            place,
+            target,
+            tunnel: AtomicBool::new(false),
+            reader,
+            before: Lock::default(),
+            heard: AtomicBool::new(false),
+        }
+    }
+    fn asked_for_tunnel(&self) -> bool {
+        self.tunnel.load(Relaxed)
+    }
     /// Bytes came from the proxy, or its TLS is there.
     fn answered(&self) {
         self.reach.advance(Reach::Answered);
@@ -488,8 +559,8 @@ impl AttemptProgress<'_> {
             return;
         }
         self.no_longer_down();
-        if let Some(target) = self.tunnel {
-            self.down.answered_for(target, self.proxy);
+        if self.asked_for_tunnel() {
+            self.down.answered_for(self.target, self.proxy);
         }
     }
     /// The proxy itself is there. That alone does not say that it answers for the target.
@@ -531,18 +602,21 @@ impl Error {
         }
     }
 
+    /// Whether the next route may be tried after this. `refused` if the proxy has refused
+    /// another address of the origin.
+    fn leaves_next(&self, reach: Reach, refused: bool, phase: Phase) -> bool {
+        self.unreachable()
+            && !refused
+            && !self.local_timeout(phase)
+            && !matches!(reach, Reach::TlsAnswered | Reach::Answered)
+    }
     fn fallback(self, reach: Reach, refusal: Option<Error>, phase: Phase) -> Failure {
-        if !self.unreachable() {
-            Failure::Final(self)
-        } else if let Some(refusal) = refusal {
-            // A refusal is worth more than the silence after it.
-            Failure::Final(refusal)
-        } else if self.local_timeout(phase) || matches!(reach, Reach::TlsAnswered | Reach::Answered)
-        {
-            Failure::Final(self)
-        } else {
-            Failure::Retry(self)
+        if self.leaves_next(reach, refusal.is_some(), phase) {
+            return Failure::Retry(self);
         }
+        // A refusal is worth more than the silence after it.
+        let refusal = refusal.filter(|_| self.unreachable());
+        Failure::Final(refusal.unwrap_or(self))
     }
 }
 
@@ -657,7 +731,8 @@ impl ProxyConnector {
     }
 
     /// For everything from the lookup to the open stream, 9 seconds by
-    /// default. Routes share the time remaining under this and the HTTP deadline.
+    /// default. Routes share the time remaining under this and the HTTP deadline: each has
+    /// an equal part of it before the next begins, and goes on beside that one.
     /// `Duration::MAX` turns it off. If nothing else limits the attempt either,
     /// a route that never answers and never fails is waited for without end,
     /// and the routes after it are not tried.
@@ -918,8 +993,8 @@ impl ProxyConnector {
     /// before it there and was not asked still is. Otherwise a proxy that was silent once
     /// would leave its targets to another one that refuses them, until it is forgotten.
     ///
-    /// The time that is left is shared out in the order of the attempts, and a login that
-    /// one of them has spent stays spent. Neither is made up for.
+    /// The time that is left is shared out in the order of the attempts, see [`Search`], and
+    /// a login that one of them has spent stays spent. Neither is made up for.
     pub(crate) async fn open(
         &self,
         target: &Target,
@@ -955,184 +1030,35 @@ impl ProxyConnector {
             to: &asked,
             through: &through.collect::<Vec<_>>(),
         };
-        let mut waiting = down.order(&routes, &tunnels, reader);
-        let mut tried: Vec<FailedRoute> = Vec::new();
-        // Of those, the one that failed for good and comes first in the resolver's order.
-        let mut decided = None;
-        let mut unanswered: Vec<(&Proxy, ProxyRoute, Duration)> = Vec::new();
-        while !waiting.is_empty() {
-            let count = waiting.len();
-            let i = waiting.remove(0);
-            let route = &routes[i];
-            let place = place(&routes, i);
-            // After a verdict no more than a part of the time, so that there is some left
-            // to return it in.
-            let share = plan.share(match decided {
-                Some(_) => routes.len(),
-                None => count,
-            });
-            // Without time a route is not tried, so it has not failed either.
-            let begun = plan.end.clock().now();
-            if share.end.end().passed(begun) {
-                if decided.is_some() {
-                    break;
-                }
-                // It can be over for all of them, whatever this one's part was.
-                let whole = plan.end.end().passed(begun);
-                let error = if whole { &plan } else { &share }.timeout(ConnectStep::Routes);
-                return Err(selection_failure(error, Some(tried)));
-            }
-            let attempt = self.attempt(route, place, &asked, &means, share, reader);
-            let Failed {
-                failure,
-                tunnel,
-                unanswered: silence,
-            } = match attempt.await {
-                Ok((inner, forward)) => {
-                    // The origin can be reached, so it is worth to go this way first.
-                    if let (None, Route::Proxy(proxy)) = (&forward, route) {
-                        let now = plan.end.clock().now();
-                        let took = now.saturating_duration_since(begun);
-                        let slower = unanswered.iter().filter(|(.., waited)| *waited > took);
-                        let slower = slower.map(|(proxy, place, _)| (*proxy, *place));
-                        for silent in down.opened(&asked, proxy, slower, reader) {
-                            report!(Event::ProxySilentForTarget {
-                                route: silent,
-                                opened_by: place,
-                            });
-                        }
-                    }
-                    if !tried.is_empty() {
-                        report!(Event::ProxyFailedOver {
-                            route: place,
-                            failed: tried.len(),
-                        });
-                    }
-                    let way = Way {
-                        route: route.into(),
-                        #[cfg(feature = "http-connector")]
-                        place,
-                        others: Arc::new(tried),
-                    };
-                    let inner = inner.into_inner();
-                    return Ok((Tunnel { inner, way }, forward));
-                }
-                Err(failed) => failed,
-            };
-            let last = matches!(failure, Failure::Final(_));
-            let (Failure::Retry(error) | Failure::Final(error)) = failure;
-            // It never came to anything of this route.
-            let step = ConnectStep::Routes;
-            if matches!(error, Error::Timeout { step: s, .. } if s == step) {
-                if decided.is_some() {
-                    break;
-                }
-                return Err(selection_failure(error, Some(tried)));
-            }
-            if let Some(cause) = route_failure(&error) {
-                report!(Event::ProxyRouteFailed {
-                    route: place,
-                    cause
-                });
-            }
-            if let (true, Route::Proxy(proxy)) = (tunnel, route) {
-                down.failed_for(&asked, proxy);
-                unanswered.extend(silence.map(|waited| (proxy, place, waited)));
-            }
-            if last {
-                decided = Some(tried.len());
-                waiting.retain(|other| *other < i);
-            }
-            tried.push(FailedRoute {
-                route: route.into(),
-                error,
-            });
-        }
-        if tried.is_empty() {
-            let error = Error::Internal(crate::Invariant::EmptyPlan);
-            return Err(selection_failure(error, None));
-        }
-        let failed = tried.remove(decided.unwrap_or(tried.len() - 1));
-        let route = Some(failed.route);
-        Err(ConnectError::new(failed.error, route, Arc::new(tried)))
+        let order = down.order(&routes, &tunnels, reader);
+        let routes = (&*routes, order);
+        let search = Search::new(self, &asked, &means, &plan, reader, routes);
+        search.run().await
     }
 
-    async fn attempt(
+    async fn direct(
         &self,
-        route: &Route,
-        place: ProxyRoute,
+        attempt: &Arc<Attempt>,
         target: &Target,
         means: &Means,
-        plan: Plan,
-        reader: Reader,
-    ) -> std::result::Result<Reached, Failed> {
-        let mode = plan.mode;
-        let current = Arc::new(Attempt::new(plan));
-        let Route::Proxy(proxy) = route else {
-            let work = async {
-                let peer = (&*target.host(), target.port);
-                let network = self.network.as_ref();
-                let stream = current.dial(network, DialTarget::Origin, peer, means);
-                Ok((Unclaimed::new(Inner::Plain(stream.await?)), None))
-            };
-            return current.run(work).await.map_err(|(error, phase, _)| Failed {
-                failure: error.fallback(Reach::Dialing, None, phase),
-                tunnel: false,
-                unanswered: None,
-            });
-        };
-
-        let down = &self.shared.down;
-        let mut seen = AttemptProgress {
-            attempt: Arc::clone(&current),
-            reach: Arc::default(),
-            refusal: None,
-            down,
-            proxy,
-            place,
-            tunnel: None,
-            reader,
-            before: None,
-            heard: AtomicBool::new(false),
-        };
-        let work = self.via_proxy(proxy, target, means, mode, &mut seen);
-        current.run(work).await.map_err(|(error, phase, waited)| {
-            let reach = seen.reach.get();
-            let evidence = error.evidence(reach, phase, waited);
-            let is_down = match evidence {
-                Evidence::Failed => down.failed(proxy, reader),
-                Evidence::Silent(waited) => down.silent(proxy, reader, seen.before, waited),
-                Evidence::Nothing | Evidence::Unanswered(_) => false,
-            };
-            if is_down && let Some(cause) = route_failure(&error) {
-                report!(Event::ProxyMarkedDown {
-                    route: place,
-                    cause,
-                    added_up: matches!(evidence, Evidence::Silent(waited) if waited < FAIR_WAIT),
-                });
-            }
-            Failed {
-                failure: error.fallback(reach, seen.refusal, phase),
-                tunnel: seen.tunnel.is_some(),
-                unanswered: match evidence {
-                    Evidence::Unanswered(waited) => Some(waited),
-                    _ => None,
-                },
-            }
-        })
+    ) -> Result<Reached> {
+        let peer = (&*target.host(), target.port);
+        let network = self.network.as_ref();
+        let stream = attempt.dial(network, DialTarget::Origin, peer, means);
+        Ok((Unclaimed::new(Inner::Plain(stream.await?)), None))
     }
 
     pub(crate) async fn admit(&self, proxy: &Proxy) -> Result<Option<Permit>> {
         self.shared.logins.admit(proxy, self.login_backoff).await
     }
 
-    async fn via_proxy<'a>(
+    async fn via_proxy(
         &self,
         proxy: &Proxy,
-        target: &'a Target,
+        target: &Target,
         means: &Means,
         mode: Mode,
-        seen: &mut AttemptProgress<'a>,
+        seen: &AttemptProgress<'_>,
     ) -> Result<Reached> {
         let attempt = Arc::clone(&seen.attempt);
         attempt.start(ConnectStep::Login)?;
@@ -1141,7 +1067,7 @@ impl ProxyConnector {
             let io = self.reach(proxy, means, seen).await?;
             return Ok((io, Some(forward)));
         }
-        seen.tunnel = Some(target);
+        seen.tunnel.store(true, Relaxed);
         let targets = if proxy.scheme.resolves_locally() && target.ip().is_none() {
             let v4 = proxy.scheme == crate::Scheme::Socks4;
             let peer = (&*bare(&target.host), target.port);
@@ -1222,7 +1148,7 @@ impl ProxyConnector {
                     first = false;
                     target = next;
                     remaining = rest;
-                    seen.refusal = Some(Error::Socks(reply));
+                    *seen.refusal.lock() = Some(Error::Socks(reply));
                 }
                 (result, _) => return result.map(|io| (io, None)),
             }
@@ -1233,7 +1159,7 @@ impl ProxyConnector {
         &self,
         proxy: &Proxy,
         means: &Means,
-        seen: &mut AttemptProgress<'_>,
+        seen: &AttemptProgress<'_>,
     ) -> Result<Unclaimed<Inner>> {
         let host = bare(&proxy.host);
         let offer: &[&[u8]] = &[straumr_tls::ALPN_HTTP_11];
@@ -1251,8 +1177,9 @@ impl ProxyConnector {
         attempt.start(ConnectStep::Dial(DialTarget::Proxy, DialStep::Lookup))?;
         // Not when the attempt began: many can have waited one after the other for a turn
         // with the login, and what one found out counts for the next.
-        seen.before = seen.down.before(proxy, seen.reader.share);
-        seen.heard = AtomicBool::new(false);
+        let before = seen.down.before(proxy, seen.reader.share);
+        *seen.before.lock() = before;
+        seen.heard.store(false, Relaxed);
         seen.reach.advance(Reach::Dialing);
         let (network, peer) = (self.network.as_ref(), (&*host, proxy.port));
         let socket = attempt
@@ -1478,7 +1405,7 @@ impl Heard {
     /// proxy has answered, but sends nothing more. The timer that ended it is
     /// polled next, so nobody has to be woken.
     fn is_late(&self) -> bool {
-        self.handshake.as_ref().is_some_and(|a| a.expired())
+        self.handshake.as_ref().is_some_and(|a| a.is_late())
     }
     fn observe<T>(&self, poll: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
         let Some(attempt) = &self.handshake else {
@@ -1617,7 +1544,8 @@ impl Tunnel {
     pub fn route(&self) -> &RouteTaken {
         &self.way.route
     }
-    /// The routes that were given up before that one worked.
+    /// The routes that had failed when that one opened, in the order in which they were
+    /// tried. One that was silent for its part of the time is among them.
     pub fn earlier(&self) -> &[FailedRoute] {
         &self.way.others
     }
@@ -1758,7 +1686,8 @@ impl BlockingTunnel {
     pub fn route(&self) -> &RouteTaken {
         &self.way.route
     }
-    /// The routes that were given up before that one worked.
+    /// The routes that had failed when that one opened, in the order in which they were
+    /// tried. One that was silent for its part of the time is among them.
     pub fn earlier(&self) -> &[FailedRoute] {
         &self.way.others
     }
@@ -2440,9 +2369,9 @@ mod tests {
         }
     }
 
-    /// The proxy listens on the second address of its name only. Its share of
-    /// the time ends behind each reading of the clock in turn, until the
-    /// direct route is used and the second address was never tried.
+    /// The proxy listens on the second address of its name only. The time ends
+    /// behind each reading of the clock in turn, until it was the network that was
+    /// waited for and the second address was never tried.
     #[test]
     fn a_proxy_with_an_untried_address_stays_up() {
         use std::{net::TcpListener, sync::Mutex, time::Instant};
@@ -2455,7 +2384,7 @@ mod tests {
             fn now(&self) -> Instant {
                 let mut reads = self.reads.lock().unwrap();
                 *reads += 1;
-                let passed = if *reads > self.at { 6 } else { 0 };
+                let passed = if *reads > self.at { 11 } else { 0 };
                 self.start + Duration::from_secs(passed)
             }
             fn sleep_until(&self, end: Instant) -> straumr_http::Sleep {
@@ -2501,7 +2430,9 @@ mod tests {
             let tried = std::iter::from_fn(|| seen.recv().ok())
                 .take_while(|from| *from != own)
                 .count();
-            let untried = opened.is_ok() && tried == 0;
+            // The next route would have been tried if there was time for it.
+            let retried = |e: ConnectError| e.route().is_none() && e.others().len() == 1;
+            let untried = opened.err().is_some_and(retried) && tried == 0;
             assert!(!untried || !c.shared.down.holds(&proxy), "{at}");
             untried
         });

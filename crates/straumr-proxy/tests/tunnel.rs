@@ -367,11 +367,21 @@ fn a_deadline_is_judged_by_what_it_interrupted() {
     let target = at(origin);
     let mut attempt = Attempt::new(c.connect(&target));
     attempt.waits_after(|| asked.load(SeqCst) == 1);
-    // The proxy's part of the time. The direct route would still have its own.
+    // The proxy's part of the time. The direct route could begin now if it was the proxy
+    // that is waited for.
+    clock.advance(TEN / 2);
+    attempt.waits();
     clock.advance(TEN / 2);
     let e = why(attempt.end());
     drop(let_go);
-    assert!(matches!(e, Error::Timeout { .. }), "{e:?}");
+    let whole = matches!(
+        e,
+        Error::Timeout {
+            shared_out: false,
+            ..
+        }
+    );
+    assert!(whole, "{e:?}");
 
     let (silent, asked) = silent_after(client_hello);
     let (_, policy) = identity(&[]);
@@ -536,6 +546,9 @@ fn socks_tries_the_other_addresses() {
     let mut attempt = Attempt::new(c.connect(&target));
     attempt.waits_after(|| asked.load(SeqCst) == 2);
     clock.advance(TEN / 2);
+    // It has answered, so it has the time of the direct route too.
+    attempt.waits();
+    clock.advance(TEN / 2);
     let e = why(attempt.end());
     let tried = tried.lock().unwrap();
     assert!(tried.len() == 2 && tried[0] != tried[1], "{tried:?}");
@@ -699,10 +712,10 @@ fn a_proxy_reached_too_late_is_not_blamed() {
     assert!(passed_over.lock().unwrap().is_empty());
     assert!(seen.lock().unwrap().iter().any(|l| !l.is_empty()));
 }
-/// The same with time left for the direct route: the share of the proxy ran
-/// out on this side, which is final. Nobody is dialled.
+/// The same with time left: the share of the proxy ran out on this side. So it is not
+/// silent, and has the rest of the time. The direct route is not dialled.
 #[test]
-fn a_share_spent_before_the_dial_dials_nobody() {
+fn a_share_spent_before_the_dial_leaves_the_rest() {
     let clock = HandClock::new();
     let jump = Arc::clone(&clock);
     let policy = TlsPolicy::custom(move |name, _| {
@@ -722,12 +735,22 @@ fn a_share_spent_before_the_dial_dials_nobody() {
     });
     let [proxy, origin] = quiet.each_ref().map(|l| l.local_addr().unwrap());
     let c = through_on(&clock, &[&format!("https://{proxy}"), "direct"]).with_proxy_tls(policy);
-    let e = why(c.connect_blocking(&at(origin)));
+    let target = at(origin);
+    let mut attempt = Attempt::new(c.connect(&target));
+    let [proxy, origin] = quiet;
+    let asked = std::cell::RefCell::new(None);
+    attempt.waits_after(|| {
+        let mut asked = asked.borrow_mut();
+        if asked.is_none() {
+            *asked = proxy.accept().ok();
+        }
+        asked.is_some()
+    });
+    clock.advance(TEN);
+    let e = why(attempt.end());
     assert!(matches!(e, Error::Timeout { .. }), "{e:?}");
-    for listener in quiet {
-        let dialled = listener.accept().map(|(_, from)| from);
-        assert!(dialled.is_err(), "{dialled:?}");
-    }
+    let dialled = origin.accept().map(|(_, from)| from);
+    assert!(dialled.is_err(), "{dialled:?}");
 }
 /// The proxy's answer is read after the time is up. The next message, which
 /// can hold a password, is not sent.

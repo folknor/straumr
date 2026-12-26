@@ -86,11 +86,11 @@ impl ConnectError {
     pub fn route(&self) -> Option<&RouteTaken> {
         self.0.route.as_ref()
     }
-    /// The other routes that were tried, in the order in which they were. Most often all
-    /// came before the one that [`Self::error`] is about. One that comes after it failed
-    /// to make up for that error: a proxy that was asked later than the
-    /// [`Resolver`](crate::Resolver) has it, because of what is remembered of proxies that
-    /// did not answer.
+    /// The other routes that failed, in the order in which they were tried. Most often all
+    /// came before the one that [`Self::error`] is about. One that comes after it either
+    /// began while that one was still waited for, or failed to make up for that error: a
+    /// proxy that was asked later than the [`Resolver`](crate::Resolver) has it, because of
+    /// what is remembered of proxies that did not answer.
     pub fn others(&self) -> &[FailedRoute] {
         &self.0.others
     }
