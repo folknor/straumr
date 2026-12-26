@@ -69,19 +69,51 @@ pub fn require_path(tool: &str) -> PathBuf {
 /// The oldest OpenSSL that every test can use: docs/test-environment.md says why.
 const OPENSSL: (u32, u32) = (3, 6);
 
-/// The program, ready for arguments. An `openssl` that is too old, or another
-/// project's under that name, fails here, and not later with a message that
-/// reads like a fault of ours.
+/// The SFTP benchmarks can also take an explicit path instead of the installed server.
+pub fn sftp_server_path() -> Option<PathBuf> {
+    find("sftp-server")
+}
+
+/// An executable resolved once, even when a test starts several processes.
+pub struct HostProgram(PathBuf);
+
+impl HostProgram {
+    pub fn command(&self) -> Command {
+        Command::new(&self.0)
+    }
+}
+
+/// Cross-platform tests skip a missing program on Windows alone. A program
+/// that is present but unusable still fails the test on every platform.
+#[track_caller]
+pub fn test_peer(tool: &str) -> Option<HostProgram> {
+    let path = if cfg!(windows) {
+        let Some(path) = find(tool) else {
+            skipped(format_args!("host program {tool} is missing"));
+            return None;
+        };
+        path
+    } else {
+        require_path(tool)
+    };
+    Some(checked_program(tool, path))
+}
+
+/// For platform-specific tests and benchmarks that require the program.
 #[track_caller]
 pub fn require_peer(tool: &str) -> Command {
-    let path = require_path(tool);
+    checked_program(tool, require_path(tool)).command()
+}
+
+#[track_caller]
+fn checked_program(tool: &str, path: PathBuf) -> HostProgram {
     if tool == "openssl" {
         static REFUSED: OnceLock<Option<String>> = OnceLock::new();
         if let Some(why) = REFUSED.get_or_init(|| refuse_openssl(&path)) {
             panic!("{why}");
         }
     }
-    Command::new(path)
+    HostProgram(path)
 }
 
 fn refuse_openssl(path: &Path) -> Option<String> {
@@ -124,15 +156,16 @@ fn an_openssl_is_judged_by_its_version_line() {
     assert!((3, 5) < OPENSSL && (3, 10) > OPENSSL && (4, 0) > OPENSSL);
 }
 
-pub fn has_peer(tool: &str) -> bool {
-    if find(tool).is_some() {
-        return true;
-    }
-    skipped(format_args!("host program {tool} is missing"));
-    false
+#[test]
+#[cfg_attr(
+    not(windows),
+    should_panic(expected = "required host program straumr-absent-peer is missing")
+)]
+fn a_missing_test_peer_is_optional_only_on_windows() {
+    assert!(test_peer("straumr-absent-peer").is_none());
 }
 
-/// Direct stderr writes stay visible under libtest's default capture and in CI.
+/// Direct stderr bypasses libtest capture. Nextest can hide passing tests' output.
 pub fn skipped(reason: impl std::fmt::Display) {
     use std::io::Write;
     drop(writeln!(std::io::stderr(), "SKIPPED: {reason}"));

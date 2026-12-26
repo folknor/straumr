@@ -1462,10 +1462,14 @@ fn node_forward_and_curl_through_local_routes() {
         io::{BufRead, BufReader},
         process::Stdio,
     };
-    if !straumr_test_support::has_peer("node") || !straumr_test_support::has_peer("curl") {
+    let Some(node) = straumr_test_support::test_peer("node") else {
         return;
-    }
-    let mut node = straumr_test_support::require_peer("node")
+    };
+    let Some(curl) = straumr_test_support::test_peer("curl") else {
+        return;
+    };
+    let mut node = node
+        .command()
         .args([
             "-e",
             r#"
@@ -1512,7 +1516,7 @@ process.stdin.on('end',()=>process.exit(0))
         };
         let r = c.send(Request::get(&url).unwrap()).unwrap();
         assert_eq!(r.text().unwrap(), "/test?q=1");
-        let mut curl = straumr_test_support::require_peer("curl");
+        let mut curl = curl.command();
         curl.args(["-q", "-fsS", "--noproxy", "", "--proxy", &route]);
         if tunnel && route.starts_with("http:") {
             curl.arg("--proxytunnel");

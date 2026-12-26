@@ -71,26 +71,29 @@ fn test_expect_keep_alive_and_curl() {
     assert!(head(&mut stream).starts_with(b"HTTP/1.1 200 "));
     stream.shutdown(Shutdown::Both).unwrap();
 
-    let output = straumr_test_support::require_peer("curl")
-        .args([
-            "--silent",
-            "--show-error",
-            "--fail",
-            "--noproxy",
-            "*",
-            "--http1.1",
-            "--max-time",
-            "3",
-            "-H",
-            "Expect: 100-continue",
-            "--data-binary",
-            "curl-body",
-            &format!("http://{addr}/"),
-        ])
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(&output.stdout, b"curl-body");
+    if let Some(curl) = straumr_test_support::test_peer("curl") {
+        let output = curl
+            .command()
+            .args([
+                "--silent",
+                "--show-error",
+                "--fail",
+                "--noproxy",
+                "*",
+                "--http1.1",
+                "--max-time",
+                "3",
+                "-H",
+                "Expect: 100-continue",
+                "--data-binary",
+                "curl-body",
+                &format!("http://{addr}/"),
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(&output.stdout, b"curl-body");
+    }
     stop.shutdown();
     join.join().unwrap();
 }

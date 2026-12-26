@@ -142,13 +142,17 @@ fn pki_ps256_and_thumbprints() {
 /// values included, which our own reader computes anew.
 #[test]
 fn pki_openssl_accepts_generated_rsa_keys() {
+    let Some(openssl) = straumr_test_support::test_peer("openssl") else {
+        return;
+    };
     use straumr_crypto::rsa::BoxedRsaPrivateKey;
     let scratch = straumr_test_support::Scratch::new("rsa-keygen");
     for bits in [2048, 2049, 3072] {
         let key = BoxedRsaPrivateKey::try_generate(bits, &mut OsRng).unwrap();
         assert_eq!(key.modulus().bit_len(), bits);
         fs::write(scratch.path().join("key.pem"), key.to_pkcs8_pem()).unwrap();
-        let output = straumr_test_support::require_peer("openssl")
+        let output = openssl
+            .command()
             .current_dir(scratch.path())
             .args(["rsa", "-in", "key.pem", "-check", "-noout"])
             .output()
@@ -235,6 +239,9 @@ impl Graph {
 
 #[test]
 fn pki_openssl_differential() {
+    let Some(openssl) = straumr_test_support::test_peer("openssl") else {
+        return;
+    };
     let g = Graph::new();
     let scratch = straumr_test_support::Scratch::new("verify");
     let dir = scratch.path();
@@ -304,7 +311,8 @@ fn pki_openssl_differential() {
     ] {
         fs::write(dir.join("issuer.pem"), inter.to_pem()).unwrap();
         fs::write(dir.join("leaf.pem"), leaf.to_pem()).unwrap();
-        let output = straumr_test_support::require_peer("openssl")
+        let output = openssl
+            .command()
             .current_dir(dir)
             .args([
                 "verify",

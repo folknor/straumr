@@ -3,8 +3,8 @@ use crate::der::{encode_integer, encode_octet_string, encode_sequence, encode_tl
 use crate::hash::sha256;
 use crate::rng::OsRng;
 use std::fs;
+use straumr_test_support::Scratch;
 use straumr_test_support::from_hex;
-use straumr_test_support::{Scratch, require_peer};
 const SETS: [ParameterSet; 3] = [
     ParameterSet::MlDsa44,
     ParameterSet::MlDsa65,
@@ -266,6 +266,9 @@ fn rfc9881_encodings() {
 
 #[test]
 fn openssl() {
+    let Some(openssl) = straumr_test_support::test_peer("openssl") else {
+        return;
+    };
     struct OneDraw(Option<[u8; 32]>);
     impl CryptoRng for OneDraw {}
     impl RngCore for OneDraw {
@@ -276,7 +279,8 @@ fn openssl() {
     }
     let dir = Scratch::new("mldsa");
     let run = |args: &[&str]| {
-        let output = require_peer("openssl")
+        let output = openssl
+            .command()
             .args(args)
             .current_dir(dir.path())
             .output()

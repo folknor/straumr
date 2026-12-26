@@ -19,8 +19,9 @@ impl Drop for Peer {
     }
 }
 impl Peer {
-    fn new(protocol: Protocol) -> Self {
-        let mut child = straumr_test_support::require_peer("node")
+    fn new(node: &straumr_test_support::HostProgram, protocol: Protocol) -> Self {
+        let mut child = node
+            .command()
             .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/peer.js"))
             .arg(if protocol == Protocol::Http2 {
                 "h2"
@@ -60,11 +61,11 @@ impl Peer {
     }
 }
 fn both(f: impl Fn(&Peer)) {
-    if !straumr_test_support::has_peer("node") {
+    let Some(node) = straumr_test_support::test_peer("node") else {
         return;
-    }
+    };
     for p in [Protocol::Http1, Protocol::Http2] {
-        f(&Peer::new(p));
+        f(&Peer::new(&node, p));
     }
 }
 #[test]
@@ -166,10 +167,10 @@ fn interop_compression() {
 }
 #[test]
 fn interop_pool_race_keepalive() {
-    if !straumr_test_support::has_peer("node") {
+    let Some(node) = straumr_test_support::test_peer("node") else {
         return;
-    }
-    let p = Peer::new(Protocol::Http2);
+    };
+    let p = Peer::new(&node, Protocol::Http2);
     let c = BlockingClient::new(Config {
         ping_interval: straumr_http::NonZeroDuration::new(Duration::from_millis(30)),
         ..p.config()
@@ -303,15 +304,15 @@ fn interop_public_https() {
 
 #[test]
 fn interop_curl_and_node() {
-    if !straumr_test_support::has_peer("node") || !straumr_test_support::has_peer("curl") {
+    let Some(node) = straumr_test_support::test_peer("node") else {
         return;
-    }
+    };
+    let Some(curl) = straumr_test_support::test_peer("curl") else {
+        return;
+    };
     // A curl without nghttp2 (the one Windows ships, for one) refuses
     // `--http2-prior-knowledge`; its `Features:` line says so up front.
-    let version = straumr_test_support::require_peer("curl")
-        .arg("--version")
-        .output()
-        .unwrap();
+    let version = curl.command().arg("--version").output().unwrap();
     let curl_h2 = String::from_utf8_lossy(&version.stdout)
         .lines()
         .any(|line| line.starts_with("Features:") && line.split_whitespace().any(|f| f == "HTTP2"));
@@ -323,8 +324,9 @@ fn interop_curl_and_node() {
             straumr_test_support::skipped("curl has no HTTP/2 support");
             continue;
         }
-        let peer = Peer::new(protocol);
-        let output = straumr_test_support::require_peer("curl")
+        let peer = Peer::new(&node, protocol);
+        let output = curl
+            .command()
             .args([
                 "-q",
                 "--noproxy",
@@ -356,9 +358,9 @@ fn interop_node_https() {
         tls::{AlertDescription, RootCertStore},
         x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
     };
-    if !straumr_test_support::has_peer("node") {
+    let Some(node) = straumr_test_support::test_peer("node") else {
         return;
-    }
+    };
     let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
     let cert = Certificate::self_signed_general(
         &CertSigner::Ecdsa(&key),
@@ -375,7 +377,8 @@ fn interop_node_https() {
     let mut roots = RootCertStore::new();
     roots.add_der(cert.to_der().to_vec()).unwrap();
     for protocol in [Protocol::Http1, Protocol::Http2] {
-        let mut child = straumr_test_support::require_peer("node")
+        let mut child = node
+            .command()
             .args([
                 "-e",
                 r#"

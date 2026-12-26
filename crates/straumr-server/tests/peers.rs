@@ -55,6 +55,12 @@ fn app() -> App {
 }
 #[test]
 fn curl_node() {
+    let Some(curl) = straumr_test_support::test_peer("curl") else {
+        return;
+    };
+    let Some(node) = straumr_test_support::test_peer("node") else {
+        return;
+    };
     let (listener, addr) = socket();
     let server = thread::spawn(move || {
         for _ in 0..2 {
@@ -70,7 +76,8 @@ fn curl_node() {
         }
     });
     let url = format!("http://{addr}/echo");
-    let curl = straumr_test_support::require_peer("curl")
+    let curl = curl
+        .command()
         .args([
             "--noproxy",
             "*",
@@ -89,7 +96,8 @@ fn curl_node() {
         .unwrap();
     assert!(curl.status.success(), "{curl:?}");
     assert_eq!(curl.stdout, b"abc");
-    let node = straumr_test_support::require_peer("node")
+    let node = node
+        .command()
         .args([
             "-e",
             r#"const http=require('http');

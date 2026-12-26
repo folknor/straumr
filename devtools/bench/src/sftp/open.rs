@@ -63,12 +63,9 @@ pub(super) fn sftp_server(args: &mut Args) -> Result<PathBuf, Failure> {
     if let Some(path) = args.optional("sftp-server") {
         return Ok(PathBuf::from(path));
     }
-    if !straumr_test_support::has_peer("sftp-server") {
-        return Err(
-            "no sftp-server found; install OpenSSH's sftp-server or pass --sftp-server".to_owned(),
-        );
-    }
-    Ok(straumr_test_support::require_path("sftp-server"))
+    straumr_test_support::sftp_server_path().ok_or_else(|| {
+        "no sftp-server found; install OpenSSH's sftp-server or pass --sftp-server".to_owned()
+    })
 }
 
 /// A process whose stderr goes to the session, and which cannot write markers.

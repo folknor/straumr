@@ -432,11 +432,15 @@ fn mlkem1024_openssl_answers() {
 
 #[test]
 fn mlkem1024_openssl_both_directions() {
+    let Some(openssl) = straumr_test_support::test_peer("openssl") else {
+        return;
+    };
     use std::fs;
     let scratch = straumr_test_support::Scratch::new("mlkem");
     let dir = scratch.path();
     let run = |args: &[&str]| {
-        let output = straumr_test_support::require_peer("openssl")
+        let output = openssl
+            .command()
             .current_dir(dir)
             .args(args)
             .output()

@@ -922,18 +922,21 @@ fn independent_codecs() {
         );
         block_on(reply.into_reader().unwrap().read_to_end(&mut out)).unwrap();
         assert!(out.len() < data.len() / 10);
-        let mut cmd = straumr_test_support::require_peer(tool)
-            .arg("-dc")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut stdin = cmd.stdin.take().unwrap();
-        let sender = std::thread::spawn(move || stdin.write_all(&out).unwrap());
-        let got = cmd.wait_with_output().unwrap();
-        sender.join().unwrap();
-        assert!(got.status.success());
-        assert!(got.stdout == data);
+        if let Some(decoder) = straumr_test_support::test_peer(tool) {
+            let mut cmd = decoder
+                .command()
+                .arg("-dc")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut stdin = cmd.stdin.take().unwrap();
+            let sender = std::thread::spawn(move || stdin.write_all(&out).unwrap());
+            let got = cmd.wait_with_output().unwrap();
+            sender.join().unwrap();
+            assert!(got.status.success());
+            assert!(got.stdout == data);
+        }
         for r in [
             Response::new(straumr_server::FinalStatus::PARTIAL_CONTENT),
             Response::new(straumr_server::FinalStatus::OK)

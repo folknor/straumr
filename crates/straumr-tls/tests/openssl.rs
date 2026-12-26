@@ -203,6 +203,9 @@ fn openssl_mldsa() {
 }
 
 fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case: Case) {
+    let Some(openssl) = straumr_test_support::test_peer("openssl") else {
+        return;
+    };
     use straumr_tls::tls::{AlertDescription, ClientAuth, Error, NamedGroup, Negotiated};
     eprintln!("{suite} {group} {scheme} {case:?}");
     let (key, cert, pem, roots) = support::identity(kind);
@@ -330,7 +333,7 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
             listener.set_nonblocking(true).unwrap();
             listener
         });
-        let mut cmd = straumr_test_support::require_peer("openssl");
+        let mut cmd = openssl.command();
         cmd.current_dir(dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
@@ -679,6 +682,9 @@ fn openssl_extended() {
 /// intermediate, and each is judged against its own certificate.
 #[test]
 fn openssl_staples_for_the_whole_chain() {
+    let Some(openssl) = straumr_test_support::test_peer("openssl") else {
+        return;
+    };
     use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
     use straumr_crypto::keys::AnyPublicKey;
     use straumr_crypto::rng::OsRng;
@@ -755,7 +761,7 @@ fn openssl_staples_for_the_whole_chain() {
         for (name, staple) in ["leaf.ocsp", "middle.ocsp"].iter().zip(&staples) {
             fs::write(dir.join(name), staple).unwrap();
         }
-        let mut cmd = straumr_test_support::require_peer("openssl");
+        let mut cmd = openssl.command();
         cmd.current_dir(dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -856,6 +862,9 @@ fn wait_for_early_data(socket: &Socket) {
 /// early data is dropped, and what follows it arrives.
 #[test]
 fn openssl_clients_with_a_psk_get_a_full_handshake() {
+    let Some(openssl) = straumr_test_support::test_peer("openssl") else {
+        return;
+    };
     use straumr_tls::tls::NamedGroup;
     const PRE_SHARED_KEY: u16 = 41;
     const EARLY_DATA: u16 = 42;
@@ -868,7 +877,7 @@ fn openssl_clients_with_a_psk_get_a_full_handshake() {
     fs::write(dir.join("early.txt"), vec![b'e'; 12_000]).unwrap();
 
     let client = |addr: std::net::SocketAddr, more: &[&str]| {
-        let mut cmd = straumr_test_support::require_peer("openssl");
+        let mut cmd = openssl.command();
         cmd.current_dir(dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -889,7 +898,7 @@ fn openssl_clients_with_a_psk_get_a_full_handshake() {
 
     // A session of an OpenSSL server that allows early data.
     {
-        let mut cmd = straumr_test_support::require_peer("openssl");
+        let mut cmd = openssl.command();
         cmd.current_dir(dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -947,6 +956,9 @@ fn openssl_clients_with_a_psk_get_a_full_handshake() {
 /// alert in plaintext.
 #[test]
 fn openssl_clients_that_refuse_the_certificate_are_understood() {
+    let Some(openssl) = straumr_test_support::test_peer("openssl") else {
+        return;
+    };
     use straumr_tls::tls::{AlertDescription, Error};
     let (key, cert, _, _) = support::identity("p384");
     let (_, other, _, _) = support::identity("p256");
@@ -959,7 +971,7 @@ fn openssl_clients_that_refuse_the_certificate_are_understood() {
         &["-tls1_3", "-no_middlebox"],
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut cmd = straumr_test_support::require_peer("openssl");
+        let mut cmd = openssl.command();
         cmd.current_dir(dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -986,12 +998,16 @@ fn openssl_clients_that_refuse_the_certificate_are_understood() {
 /// certificate to send.
 #[test]
 fn openssl_ed25519_identities_find_no_scheme() {
+    let Some(openssl) = straumr_test_support::test_peer("openssl") else {
+        return;
+    };
     use straumr_tls::tls::{AlertDescription, ClientAuth, Error};
     let (key, cert, _, roots) = support::identity("p384");
     let scratch = straumr_test_support::Scratch::new("ed25519-peer");
     let dir = scratch.path();
     fs::write(dir.join("trusted.pem"), cert.to_pem()).unwrap();
-    let made = straumr_test_support::require_peer("openssl")
+    let made = openssl
+        .command()
         .current_dir(dir)
         .args(["req", "-x509", "-nodes", "-newkey", "ed25519"])
         .args(["-subj", "/CN=localhost", "-keyout", "key.pem"])
@@ -1001,7 +1017,7 @@ fn openssl_ed25519_identities_find_no_scheme() {
     assert!(made.status.success(), "{made:?}");
     for (version, flag) in [(TLSv1_2, "-tls1_2"), (TLSv1_3, "-tls1_3")] {
         let peer = |args: &[&str]| {
-            let mut cmd = straumr_test_support::require_peer("openssl");
+            let mut cmd = openssl.command();
             cmd.current_dir(dir)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())

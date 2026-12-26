@@ -2,8 +2,8 @@
 
 The all-feature gate on Unix requires OpenSSL 3.6 or later, curl, Node.js,
 gzip, zstd, and OpenSSH's ssh, sshd, ssh-keygen and sftp-server. OpenSSL 3.6 is
-the first whose `s_server` staples for a whole chain (`-status_all`). `require_peer`
-of the test support crate refuses an older one, or another project's `openssl`. Node.js has to
+the first whose `s_server` staples for a whole chain (`-status_all`). The test support
+crate refuses an older one, or another project's `openssl`. Node.js has to
 be 22.15 or later: `crates/straumr-ws/tests/node.rs` runs its built-in `WebSocket`, which
 is on by default since 22.0, and the HTTP tests its zstd. The CI workflows use the Node.js
 of the runner image and print its version with those of the other peers. The OpenSSH
@@ -15,9 +15,11 @@ The `test-peer-resolution` lint checks bare program literals in these trees. On 
 sweep, and the Linux and macOS workflows require that test. Its resolver searches PATH and the customary OpenSSH
 server directories. The SFTP tests need an ssh that marks messages with its
 process ID for login failure classification. See the version requirements in
-[straumr-sftp](../crates/straumr-sftp/README.md). Tests
-that support standalone skips print a missing-peer message. Required peers fail
-with the program name. The proxy tests need `::1` as well as `127.0.0.1` on the
+[straumr-sftp](../crates/straumr-sftp/README.md). Use `straumr_test_support::test_peer` for cross-platform
+interop tests. A missing program fails even an individual test on Unix. On Windows
+the helper prints `SKIPPED` and returns `None`. Nextest can hide that output for
+passing tests. Windows CI checks the programs separately before testing.
+The proxy tests need `::1` as well as `127.0.0.1` on the
 loopback interface, and on Linux a TLS test needs `127.0.0.2`.
 
 Where trust comes from files, no test of the gate needs installed roots: those that take

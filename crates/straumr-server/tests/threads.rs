@@ -1457,16 +1457,19 @@ fn compressed_writer_runs_on_the_thread_of_its_connection() {
         member.extend_from_slice(&rest[line + 2..][..size]);
         rest = &rest[line + 2 + size + 2..];
     }
-    let mut gzip = straumr_test_support::require_peer("gzip")
-        .arg("-dc")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    gzip.stdin.take().unwrap().write_all(&member).unwrap();
-    let plain = gzip.wait_with_output().unwrap();
-    assert!(plain.status.success());
-    assert_eq!(plain.stdout, b"in place");
+    if let Some(decoder) = straumr_test_support::test_peer("gzip") {
+        let mut gzip = decoder
+            .command()
+            .arg("-dc")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        gzip.stdin.take().unwrap().write_all(&member).unwrap();
+        let plain = gzip.wait_with_output().unwrap();
+        assert!(plain.status.success());
+        assert_eq!(plain.stdout, b"in place");
+    }
     assert!(rx.recv().unwrap());
     assert!(rx.try_recv().is_err(), "HEAD ran the body");
     server.finish();

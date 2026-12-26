@@ -1390,13 +1390,17 @@ fn pem_file(scratch: &straumr_test_support::Scratch, name: &str, id: &Identity) 
 
 #[test]
 fn openssl_s_client() {
+    let Some(openssl) = straumr_test_support::test_peer("openssl") else {
+        return;
+    };
     for kind in ALL {
         let id = identity();
         let scratch = straumr_test_support::Scratch::new("server-ca");
         let ca = pem_file(&scratch, &format!("s-client-{kind:?}"), &id);
         let server = start(kind, Acceptor::new(id).unwrap(), TIME, 8);
         let run = |version: &str, alpn: &str, input: &[u8]| {
-            let mut child = straumr_test_support::require_peer("openssl")
+            let mut child = openssl
+                .command()
                 .args(["s_client", "-connect", &server.addr.to_string()])
                 .args(["-CAfile", &ca, "-verify_return_error"])
                 .args(["-servername", "localhost", "-verify_hostname", "localhost"])
@@ -1438,6 +1442,9 @@ fn openssl_s_client() {
 
 #[test]
 fn node_https() {
+    let Some(node) = straumr_test_support::test_peer("node") else {
+        return;
+    };
     for kind in ALL {
         let id = identity();
         let scratch = straumr_test_support::Scratch::new("server-ca");
@@ -1457,7 +1464,8 @@ const get = () => new Promise((ok, fail) => https.get(
   process.stdout.write(b[0]);
   agent.destroy();
 })().catch(e => { console.error(e); process.exit(1); });"#;
-        let out = straumr_test_support::require_peer("node")
+        let out = node
+            .command()
             .args(["-e", script, &server.addr.port().to_string(), &ca])
             .output()
             .unwrap();
@@ -1469,12 +1477,12 @@ const get = () => new Promise((ok, fail) => https.get(
 }
 
 #[test]
-fn identities_and_configuration() {
+fn identities_from_openssl() {
+    let Some(openssl) = straumr_test_support::test_peer("openssl") else {
+        return;
+    };
     let openssl = |args: &[&str]| {
-        let out = straumr_test_support::require_peer("openssl")
-            .args(args)
-            .output()
-            .unwrap();
+        let out = openssl.command().args(args).output().unwrap();
         assert!(out.status.success(), "{out:?}");
         String::from_utf8(out.stdout).unwrap()
     };
@@ -1512,6 +1520,10 @@ fn identities_and_configuration() {
         }
         assert!(Identity::from_pem(&cert, &cert).is_err());
     }
+}
+
+#[test]
+fn identities_and_configuration() {
     let refused = |alpn: &[&[u8]]| {
         let config = ServerConfig::builder(ServerPolicy::public(), identity())
             .alpn(alpn.iter().map(|name| name.to_vec()).collect());
