@@ -50,9 +50,6 @@ Since then the cryptography has become `straumr-crypto`. Where an entry gives pa
   `ServerPollWaitFailed` comes from two pollers and does not say which.
 - `ServerRequestTimeout` has no id and no listener, and it is a 503 that the server
   gave.
-- `ProxyMarkedDown`, which changes the routes for five minutes, says nothing of how
-  many proxies are left or why. The rule against URLs is right; an index into
-  the configured list, or the cause as in `ProxyRouteFailed`, would not break it.
 - `HttpRetirement::PoolDropped` stands for three different reasons: HTTP-057.
 
 Enforceable: that an event has an id, by construction: give the connection types a
@@ -150,7 +147,8 @@ The crates above fill the gap separately, and lose what matters:
   It also does not say whether the origin or the proxy was meant (`TlsPeer` exists beside it), and the
   same event is used for a setting that could not be used before any dial (`TlsPolicy::client`).
 - straumr-server: `ServerFailed { phase: Handshake, kind }`, with the same `kind`.
-- straumr-proxy: `ProxyRouteFailure::OriginTls` with no detail, `ProxyTls { certificate }`.
+- straumr-proxy: `ProxyOriginTlsFailed`, with the route and whether it timed out and nothing else of the
+  failure, and `ProxyRouteFailure::ProxyTls { certificate }`.
 
 The facade says that events may have "numeric protocol codes", so an alert code is
 allowed. `OwnSignatureInvalid`, which means that a signing device is faulty or has another key, is the

@@ -72,6 +72,8 @@ breaking: raise the requirements on all straumr crates together.
 - **straumr-ws**: **Breaking change**: `blocking::accept_until` and `connect_until` take a
   `Deadline` in place of an `Instant`. `Deadline::after(Instant::now(), timeout)` makes one, and
   there a `Duration::MAX` is no limit. Added to an `Instant` it panics.
+- **straumr-ws**: With the feature `dial`, a URL whose host name the HTTP connector cannot take, such as `xn--a`,
+  is refused with `UrlError::Connector` when the `WsUrl` is parsed, and no longer when it is dialled.
 - **straumr-time**: **Breaking change**: `Bound::end` is a `Deadline`. One that never ends can still
   leave the timeouts of the transport out.
 - **straumr-http-core**: `HeadBuffer` refuses more than 65,536 fields with
@@ -173,8 +175,9 @@ breaking: raise the requirements on all straumr crates together.
 - **straumr-tls**: **Breaking changes**: what a server staples goes with its identity.
   `ServerIdentity::new(identity)` has `stapled_ocsp_response(der)?` and `stapled_crl(der)?` in place of
   the setters on `ServerConfigBuilder`, and `ServerConfig::builder` and `identity` take one, or an
-  `Identity` as before. `ServerConfig::identity()` returns it. An empty response and a CRL that cannot be
-  used are refused there, the CRL also if the server turns out to be for TLS 1.2 alone.
+  `Identity` as before. `ServerConfig::identity()` returns it. The OCSP setter refuses responder errors and malformed
+  responses, including empty input, with `ConfigError::StapledOcsp` carrying the `OcspError`.
+  The CRL setter refuses an unusable CRL even if the server turns out to be for TLS 1.2 alone.
 - **straumr-server**: The `Identity` of the listener converts into a `tls::ServerIdentity` too, so
   write `ServerConfig::builder(policy, identity)` without `.into()`.
 - **straumr-http**: **Breaking changes**: `TlsPolicy::with_trust(trust)` takes the same `Trust` and
@@ -284,6 +287,12 @@ breaking: raise the requirements on all straumr crates together.
   public key beside a private one that is not its own is `InvalidKey` for RSA, X25519 and ML-DSA.
   `PrivateKeyError` has `X25519` and `MlDsa`, and an ML-DSA public key of the wrong
   length is `PublicKeyError::Malformed`, as an X25519 one is.
+- **straumr-crypto**: **Breaking changes**: `ec::Error` tells apart what was `InvalidInput` or `Malformed`.
+  A key file that is not valid DER or PEM is `Der`, with the cause as its source. A private scalar out of
+  range, and a public key beside a private one that is not its own, whatever is in its place, are
+  `InvalidKey`. ECDH with a key on another curve is `CurveMismatch`, and a signature for which the
+  generator gives no nonce is `Entropy`. `InvalidInput` is only a point that is not on its curve, and explicit
+  parameters that contradict each other are `Malformed`. The same keys are read as before.
 - **straumr-crypto**: Added `der::AlgorithmIdentifier` and `keys::SubjectPublicKeyInfo`, which read these
   structures for a key or an algorithm of any kind.
 - **straumr-crypto**: **Breaking change**: `BoxedRsaPrivateKey::public_key` returns a reference, as
@@ -604,13 +613,19 @@ breaking: raise the requirements on all straumr crates together.
   HTTP/2 connection ends with the request still queued after its time was up, if the error is
   made after that.
 - **straumr-http-core**: HTTP/2 announces freed window credit as soon as the peer runs
-  out, so bodies that nobody reads no longer stop other uploads. Cancelling many
-  requests at once no longer ends the connection, and neither does a client that reads a
-  large response in small steps after all of it was sent. Window updates count against
+  out, so bodies that nobody reads no longer stop other uploads. Late frames of many
+  requests that were cancelled at once no longer end the connection, and neither does a client
+  that reads a large response in small steps after all of it was sent. Window updates count against
   `max_unread_answers`. `reset_budget` and `control_budget` of `h2::conn::Config` take the
   most frames in a row and what each response or piece of work adds, never beyond that.
+  A connection whose `reset_budget` is used up no longer ends with the requests that are open
+  on it: it takes no more, finishes those, and tells the peer with a `GOAWAY` of `NO_ERROR`
+  which it has not looked at. The new `Event::ResetsSpent` replaces `ConnErrorKind::RapidReset`,
+  and the listener of `straumr-server` hears `Http2Error::ResetsSpent`. The client of
+  `straumr-http` sends its next requests on another connection.
   Their defaults and that of `max_unread_answers` grow with `max_concurrent_streams`.
-  Added `Connection::field_blocks`. `ResponseHead::send` refuses a 2xx to a CONNECT, and
+  Added `Connection::field_blocks`, and `output_end` and `acknowledged`, which say how much of
+  the output the peer has read by its `PING` ACKs. `ResponseHead::send` refuses a 2xx to a CONNECT, and
   `send_trailers` refuses a CONNECT without a final response.
   **Breaking change**: `h2::conn::ResetCause::Local` carries a `StreamError` with the
   reason instead of the wire code, which `StreamError::code` gives. Added
@@ -676,6 +691,24 @@ breaking: raise the requirements on all straumr crates together.
   `TlsExtraRootRejected`, which said the same as the error of `SystemTrust::with_extra_roots`.
   `TlsCertificateRejected`, `TlsPathRejected` and `TlsCrlSkipped` have other fields. New is
   `enabled_for`, whether somebody hears of events of a level.
+- **straumr-tls**: The stapled OCSP responses that are checked after Windows or macOS has trusted a server
+  share one allowance of 64 signature verifications. Each had its own, so a server could ask for thousands.
+  One that needs more is refused with `PathLimit::Signatures`. A stapled revocation now also counts if the
+  issuer's certificate has something that only the system tolerates, such as an odd date.
+- **straumr-diagnostics** and **straumr-tls**: The event `TlsStapleSkipped` tells which of these responses
+  could not say whether a certificate is revoked, and why, as a `StapleRejection`. The system still decides then.
+- **straumr-tls**: `OcspResponse::check_for_cert` and its variants give `OcspCheckError::SignatureLimit`
+  whenever the verifications run out. Another certificate for the same responder could hide that.
+- **straumr-tls**: **Breaking change**: `PlatformOperation::VerificationTime` replaces `DateRange` and
+  `FileTime`. Windows is no longer asked about a time after the year 9999, as macOS was not. On both, a
+  missing time is told before a chain that is too large and a name that does not match.
+- **straumr-tls**: **Breaking changes**: `basic_constraints`, `key_usage`, `extended_key_usage`,
+  `subject_alt_name`, `name_constraints`, `certificate_policies`, `policy_mappings`, `policy_constraints` and
+  `crl_distribution_points` of `x509::extension` return a `Result`. They refuse what our own readers do, such as
+  an empty list, a path length without a CA or text that is not printable ASCII.
+- **straumr-tls**: `name_constraints` wrote an IP address without its mask, and `crl_distribution_points` a
+  `SEQUENCE` too many around each URL, so certificates issued with either had a malformed extension. An address
+  now constrains that one host.
 - **straumr-diagnostics** and **straumr-tls**: The warning `TlsVerifierLimitReached` says that
   handshakes get no thread for their verifier since too many of them are at work, as when one
   hangs. It comes at most once a minute for each limit, with the number of handshakes refused.
@@ -1025,6 +1058,11 @@ breaking: raise the requirements on all straumr crates together.
   such a one, the latter is still asked. Before, a proxy that had been silent once left its targets
   for five minutes to another that might refuse them. **Breaking change**: `ConnectError::earlier` is
   `ConnectError::others`, since such a proxy is tried after the one whose refusal is the error.
+- **straumr-proxy**: A proxy that needs more than its part of the time is no longer cut short for the
+  next route. That one begins beside it, and the first to open is used. Before, a proxy that was slow
+  and worked failed every request for as long as another one was remembered as down. A `Network` sees
+  the end of the whole attempt in `Dial::cutoff` and `Lookup::cutoff`, unless another route has failed for
+  good before, and can be asked for two routes at once.
 - **straumr-proxy**: `HttpConnector` checks the TLS policies for origins and for an `https://`
   proxy it was given when the HTTP client is made.
 - **straumr-proxy**: NetworkManager is asked for the proxy settings of all active connections at

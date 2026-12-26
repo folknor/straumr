@@ -227,10 +227,16 @@ nearly over before the proxy is asked, whoever's it is. After a target was asked
 be the origin's. It counts only if another proxy then opens that target in less time, and for that
 target alone.
 
+The end of a route's share is no failure. It lets the next route begin beside one that was only
+silent, for which it is judged as a timeout would be. What decides is how an attempt ends: the first to
+open is used, and a proxy that begins to answer after its share stops nobody by that alone. A route
+that was given up then has failed with a timeout of its share. One that still had its share is in no
+list of failures.
+
 What is remembered of a proxy orders the routes. It never decides about one, since it can be wrong.
 A final failure ends the search for the routes behind it in the resolver's order. A route before
-it that was passed over is still tried, and the failure is what is told if that one neither opens
-the connection nor fails for good itself.
+it that was passed over is still tried, or goes on if its share is not over, and the failure is what is told if that one neither opens
+the connection nor fails for good itself, for which a timeout does not count.
 
 ## What may be repeated
 
@@ -373,7 +379,9 @@ stream has ended, so it alone tells, and the work on the request, which learns o
 too, keeps silent. What the protocol calls the client's fault is an `Http2Error`: of a request
 the application never saw, of one that it has, or of the whole connection. A client may
 cancel a request, so that is `Cancelled`, and the error beside it is the `ResetCause::Peer`
-with the client's code.
+with the client's code. Too many of either for the responses completed are no fault of the
+connection: it takes no more requests, finishes those it has and says so once
+(`Http2Error::ResetsSpent`), beside what is told of each request.
 
 Whatever ends a connection or a stream under a body that is still read is told to the
 reader as well, and it is the same error (`Failed::shared`). An HTTP/2 upload that had

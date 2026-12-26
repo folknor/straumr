@@ -106,57 +106,6 @@ Enforceable: not needed beyond the function being there.
 
 Bench: PARTLY - `brokkr bench tls-bulk --suite tls13-aes128-gcm --mask sandybridge,portable --bytes 67108864`, wall and record.child.kernel_aes and kernel_gcm: what the silent fallback costs, and which kernels ran. Missed: that a program outside the bench build can ask.
 
-## CRY-025 - The wide x86 kernels for ECB and CBC serve one private key file
-
-*From `tls-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-`cipher/aes/x86_wide.rs` holds ECB and CBC in three widths on raw pointers, with
-most of the file's `unsafe`. Who calls them:
-
-- CBC: only `der/pkcs8/pbes2.rs`, to read or write one encrypted private key of a few
-  KiB, after hundreds of thousands of PBKDF2 iterations. TLS has no CBC suites.
-- ECB, inverse: `AesKey::decrypt_blocks` is called only by the generic loop of
-  `Cbc::decrypt`, which is not reached when there is a wide tier. So
-  `ecb::<_, true>` runs in tests only.
-- ECB, forward: `Gcm::gctr` on a wide tier gets the tail of less than one block, and
-  the whole buffer only when a tag did not match and the rollback runs.
-
-So several hundred lines of unsafe vector code speed up nothing that anyone waits
-for. `enc_keys`, `encrypt_n` and `round_fence` in the same file are needed by the
-fused GCM kernel. The rest can go: CBC over `encrypt_block` and the narrow
-`decrypt_blocks`, `gctr` over the narrow `encrypt_blocks`. AES-128 in CBC is used by
-tests only, since PBES2 here is AES-256.
-
-What tells that it is dead: `cipher` is private, and the calls above are all that
-`grep` finds in the workspace.
-
-Enforceable: `cpu::levels` records which kernels were entered. A test that runs the
-TLS and PBES2 paths and lists the entries never reached would find this kind again.
-
-Bench: PARTLY - `brokkr bench key-load --form encrypted`, wall, for CBC decryption, which PBKDF2 hides: no change is the expected result. `brokkr bench tls-bulk --suite tls13-aes128-gcm --mask none --record-bytes 200,16384`, wall, for the tail that `gctr` takes. Missed: CBC encryption (no bench writes an encrypted key) and the rollback after a wrong tag.
-
-## CRY-027 - No-op markers beside a checker that exists
-
-*From `tls-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-`ct/mod.rs` has `declassify`, `declassify_val` and `declassify_value`, all empty,
-and says that "no taint checker consumes them". One does exist now:
-`mldsa/memcheck.rs` marks memory for Valgrind, and `mldsa/mod.rs` has its own
-`release` and `release_bit`, which mark and then call the empty ones. A comment in
-`bignum/montgomery.rs` still speaks of declassifying "for the taint" run. So there
-are two sets for one idea, and the instrumented one covers ML-DSA alone, while
-`docs/security.md` lists as missing a taint study across the primitives.
-
-Move: put the Memcheck request into `ct::declassify*` under the same `cfg` and drop
-`release`. Then each place in EC, RSA, ML-KEM, HMAC and the AEAD opens that is
-already annotated becomes checkable by the same ignored test with more secrets
-marked. This turns documentation into a check, and is the largest gain in this
-report for its size.
-
-Enforceable: by the Valgrind test, by hand, and by removing the second pair.
-
-Bench: N/A
-
 ## CRY-030 - Where two kernels of purecrypto came from is not known
 
 *From `tls-symmetric`; paths relative to `crates/straumr-crypto/`.*
@@ -210,17 +159,6 @@ become lookups in it. `SignatureAlgId` could be `AlgorithmId` plus PSS parameter
 Enforceable: yes, by type. With the fields in the row, a missing fact does not
 compile. As a first step, remove the `_` arms on `AlgorithmId`;
 `clippy::wildcard_enum_match_arm` on this module would hold that.
-
-Bench: N/A
-
-## CRY-047 - `MAX_RSA_BITS` cannot be changed
-
-*From `tls-pubkey`; paths relative to `crates/straumr-crypto/`, or its `src/`.*
-
-`min_rsa_bits` is a field that callers can set. The maximum is a constant with no
-way in. A caller with an RSA-16384 root cannot admit it, and one who wants to cap
-verification cost at 4096 cannot either. The minimum can also be set above the
-maximum. Then no RSA is left, which is documented and not refused where it is set.
 
 Bench: N/A
 
@@ -389,20 +327,6 @@ validation in the type. A larger change; I note it because three findings come f
 it.
 
 Bench: COVERED - `brokkr bench signature --key ecdsa-p256,ecdsa-p384 --op sign,verify,keygen`, kv.us_per_op, and kv.allocations_per_op with `--build allocations`; `brokkr bench key-load --key ecdsa-p256,ecdsa-p384`, wall and the same allocations, for the import.
-
-## CRY-083 - Comments of key tests name the wrong check, the wrong tracker or an old review
-
-*Paths relative to `crates/straumr-crypto/src/`.*
-
-- The doc comment of the test `ec_pkcs8_openssl_interop` in `ec/boxed.rs` cites a use case "from issue #24".
-  straumr#24 is another matter, so the number is that of some other tracker.
-- The test of an even public modulus in `rsa/tests/encoding.rs` says that such a value must never reach `MontModulus::new`,
-  whose assertion would panic in the verify path. RSA never uses `MontModulus`, which is for the curves. The assertion
-  that matters is that of `BoxedMontModulus::new`.
-- `rsa/tests/boxed.rs` still has "I-2:" on `rsa_rejects_modulus_above_16384_bits` and "HIGH-severity" on the test of
-  an even modulus through the parser. The text rule `no-audit-labels` in `brokkr.toml` matches neither form.
-
-Bench: N/A
 
 ## CRY-084 - A set whose element has a high tag number is refused, also where nobody looks at it
 

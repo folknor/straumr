@@ -57,8 +57,6 @@ straumr-crypto, CPU instructions and constant time:
   Bench: PARTLY - `brokkr bench tls-bulk --suite tls13-aes128-gcm,tls13-chacha20 --mask none,haswell,sandybridge`, `brokkr bench digest --algo sha256,sha512 --mask none,sandybridge` and `brokkr bench mlkem --mask none,sandybridge`, the wall and the kernel_NAME lines. Kernels for AVX-512 need a host that has it.
 - [ ] `src/cipher/wide_x86.rs`: loads and stores of 1, 2 or 4 blocks for each vector.
   Bench: PARTLY - `brokkr bench tls-bulk --suite tls13-aes128-gcm --mask none,alderlake,sandybridge --record-bytes 256,16384`, the wall and kernel_gcm. The form with 4 blocks for each vector needs AVX-512.
-- [ ] `src/cipher/aes/x86_wide.rs`: AES in ECB and CBC on raw pointers.
-  Bench: PARTLY - `brokkr bench tls-bulk --suite tls13-aes128-gcm --mask none,alderlake,sandybridge --record-bytes 256,16384` (wall) runs its rounds inside the GCM kernel. ECB and CBC over long input are in no bench: key-load with `--form encrypted` decrypts a few blocks of CBC behind PBKDF2.
 - [ ] `src/cipher/gcm/fused_x86.rs`: AES-CTR and GHASH in one pass, on raw pointers.
   Bench: PARTLY - `brokkr bench tls-bulk --suite tls13-aes128-gcm --mask none,alderlake,sandybridge --record-bytes 256,16384`, the wall and kernel_gcm. The form with 4 blocks for each vector needs AVX-512.
 - [ ] `src/cipher/ghash/clmul_x86.rs`: GHASH with carryless multiplication, on raw
@@ -119,7 +117,7 @@ straumr-sftp:
 
 Tests and tools, which are not in the published packages except for the first:
 
-- [ ] `straumr-crypto/src/mldsa/memcheck.rs`: requests to Valgrind in assembly, for a test.
+- [ ] `straumr-crypto/src/memcheck.rs`: requests to Valgrind in assembly, for a test.
   Bench: N/A
 - [ ] Allocators that count or inspect allocations: `tests/alloc.rs` in straumr-tls,
   straumr-http-core and straumr-sftp, `tests/web_alloc.rs` in straumr-server, and
@@ -176,6 +174,15 @@ code of their own, which is not listed here.
   Bench: PARTLY - `brokkr bench proxy-down --silence reply` is the plain case.
 - **A sweep for a target without 64-bit atomics**, run by hand. `crates/straumr-http-core/src/body.rs` has a counter
   under `cfg(not(target_has_atomic = "64"))` that no sweep in `brokkr.toml` and no CI run compiles.
+  Bench: N/A
+- **A setting for the time that revocation may take on a system's own verifier.** On Windows it is five seconds,
+  `REVOCATION_MILLIS` in `crates/straumr-tls/src/system/`, for `CertGetCertificateChain`, which cannot be interrupted.
+  A caller with a shorter handshake limit cannot lower it, and one behind a slow proxy cannot raise it. macOS has no
+  such bound: `SecTrustEvaluateWithError` may fetch for as long as it likes.
+  Bench: NONE - needs Windows with a slow or dead revocation server, and macOS; no bench runs `SystemTrust`.
+- **A largest RSA key that callers choose**, beside `min_rsa_bits`. `MAX_RSA_BITS` in `crates/straumr-crypto` is a
+  constant, so a root with RSA-16384 cannot be admitted and the cost of verification cannot be capped at 4096 bits.
+  The minimum can be set above it, which leaves no RSA at all; that is documented and not refused.
   Bench: N/A
 - **A certificate check that the TLS engine hands out, as it hands out a signature** (`Step::WantSigner`): it would
   pause at the verifier, hand over an owned check and go on with the verdict. Today the asynchronous driver cannot

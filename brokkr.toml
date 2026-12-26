@@ -372,7 +372,6 @@ test_code = "skip"
 message = "agree on the secret with EcdheKey in crates/straumr-tls/src/tls/crypto/kex/ecdhe.rs"
 
 # The codec owns handshake framing. Tests also forge malformed messages.
-# Only the downgrade path still reads back the header of its own ClientHello.
 [[textlint]]
 name = "tls-engine-handshake-framing"
 pattern = '(?:\.push\s*\(|\bvec\s*!\s*[\[({])\s*(?:\w+::)*hs_type::|<<\s*16\b'
@@ -381,7 +380,6 @@ paths = ["crates/straumr-tls/src/tls/conn/**/*.rs"]
 region = "code"
 multiline = true
 test_code = "skip"
-allow_marker = "((sent_ch[1] as usize) << 16)"
 message = "read and write handshake messages through tls::codec"
 
 # Handshake state the engines derive in one step is held in one type
@@ -431,9 +429,9 @@ message = "read the list as crate::x509::extension::Extensions and go through it
 # length or a text that does not convert says no more than the error in its place, and an
 # encrypted key must not tell a wrong password from damaged data. The rest mostly turns a
 # DER error into the `Malformed` or `BadEncoding` of an error type that has no place for
-# it, so today those sites would get the marker too, and it would say nothing. Give the
+# it, so those sites would get the marker too, and it would say nothing. Give the
 # types a cause first. A module that is done can then turn on `clippy::map_err_ignore`,
-# which knows a dropped error from text.
+# which knows a dropped error from text, as `ec` of straumr-crypto does.
 
 # A plain store and `black_box` promise nothing, so secrets are wiped with
 # volatile stores. The one exception is measured: `wipe_block` in
@@ -461,7 +459,7 @@ message = "use a per-item, cfg-scoped expect(dead_code, reason = ...)"
 # These are the forms that were found in the code.
 [[textlint]]
 name = "no-audit-labels"
-pattern = '\b(?:HIGH|MEDIUM|LOW|CRITICAL)(?: #?[0-9]|:|\))|\b(?:BN|FR|H|PKI|RSADH|T12|TLS-CORE)-[0-9]|\bTLS-[0-9]+(?:[^.0-9]|$)|\bF[0-9]+(?::| regression| companion)|\bFinding(?: [0-9]|:)|\(finding:|\b[Aa]udit (?:addition|finding)'
+pattern = '\b(?:HIGH|MEDIUM|LOW|CRITICAL)(?: #?[0-9]|:|\))|\bHIGH-severity\b|\b(?:BN|FR|H|I|PKI|RSADH|T12|TLS-CORE)-[0-9]|\bTLS-[0-9]+(?:[^.0-9]|$)|\bF[0-9]+(?::| regression| companion)|\bFinding(?: [0-9]|:)|\(finding:|\b[Aa]udit (?:addition|finding)'
 require_live_paths = true
 paths = ["crates/**/*.rs", "devtools/**/*.rs"]
 region = "comment"

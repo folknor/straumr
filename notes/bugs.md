@@ -26,36 +26,20 @@ Since then the cryptography has become `straumr-crypto`. Where an entry gives pa
 
 ---
 
-## BUG-008 - The allowance for signatures is not shared where a platform decides
+## BUG-079 - A server test of a drained or expired HTTP/1.1 connection failed once
 
-*From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
+*Paths relative to `crates/straumr-server/`. Seen once in a full gate, cause not known.*
 
-`docs/tls-trust.md` lists "64 signature verifications, including CRLs and OCSP responses". On
-Windows and macOS `system/staples.rs` calls `check_for_cert_with_options` for each pair of the
-path and each entry the peer sent with that certificate, and each call starts a fresh count of
-64. A server can send one certificate many times, each with a response that names many
-responders. The size of the `Certificate` message bounds it, not the budget.
+`whoever_reads_a_body_over_http1_hears_that_the_time_is_up` in `tests/http2.rs` failed for `(Threads, false)` alone, the
+blocking server without TLS, with `called Result::unwrap() on an Err value: Any { .. }`: a joined thread had panicked.
+It had passed in the full gate just before. The likely thread is the serving one, joined in `Running::finish`, which
+checks only that `serve()` succeeds and returns the number of connections expected to be left (1 for `Ends::Drain`, 0
+for `Ends::Time`). Its panic text was not kept, so which end it was is not known. The tree held uncommitted changes to
+the server, the HTTP core and `straumr-time` at that time, so they can be the cause.
 
-It also parses the two certificates again for each response (`says_revoked`).
+A guess from reading, not verified: with `Ends::Drain` the reader is told that the drain has expired and its connection
+can be gone before `serve()` counts what is left, which then is 0.
 
-Repair: one `SignatureWork` for the whole judgement, as in the search.
+Repair: run the test repeatedly under load and read the panic of the serving thread.
 
-Enforce: a test that counts, as `SignatureWork::spent` allows for the built-in path.
-
-Bench: NONE - needs Windows or macOS, and a server that sends one certificate many times with staples; web-verify has only the built-in path.
-
-## BUG-078 - A proxy that is known to be down still takes a part of the time from the one that works
-
-*Paths relative to `crates/straumr-proxy/src/`. From reading, not run.*
-
-In `ProxyConnector::open` (`connector.rs`) each attempt gets the time left divided by the routes still to be tried,
-whatever is known of them. Two proxies and a deadline of 2 s: the first refuses connections at once, the second takes
-1.2 s to open a tunnel. The first request succeeds, since the first proxy uses up nothing. From then on the first is
-down and goes last, the second gets 1 s, and requests fail until the mark is over. It takes a proxy that fails fast
-and another that needs more than its share of the deadline.
-
-Repair: a route behind which only routes known to be down are left gets more than its even share.
-
-Enforce: a test on a hand-moved clock with these two proxies, asking twice.
-
-Bench: PARTLY - `brokkr bench proxy-down` has a proxy that does not answer, none that is slow and works.
+Bench: N/A

@@ -179,7 +179,7 @@ opening:
 
 | Setting | Default | What it counts |
 | --- | --- | --- |
-| `ProxyConnector::with_timeout` | 9 s | Whole connection attempt from route lookup to open stream. Remaining time is split across candidate routes (`Cutoff::share`), bounded by any shorter HTTP/caller deadline. Default is 1 s under `straumr-http`'s 10 s `connect_timeout` so proxy timeouts report themselves first. |
+| `ProxyConnector::with_timeout` | 9 s | Whole connection attempt from route lookup to open stream. Bounded by any shorter HTTP/caller deadline. Each candidate route has an equal part of the remaining time before [the next begins beside it](proxy-discovery.md#failover-between-routes). Default is 1 s under `straumr-http`'s 10 s `connect_timeout` so proxy timeouts report themselves first. |
 | `ProxyConnector::with_down_ttl` | 300 s | How long a proxy that did not answer goes behind the other proxies of its group, for all targets or for one. [Proxy discovery](proxy-discovery.md#failover-between-routes) says when, and that it is still asked if another one refuses. |
 | `ProxyConnector::with_login_backoff` | 64 s | Maximum wait after password attempts that received no clear verdict. |
 | `ProxyConnector::with_keepalive` | `Some(60 s)` | OS TCP keepalive idle time (overridden by `straumr-http`'s `tcp_keepalive` when used through `HttpConnector`). |
@@ -388,6 +388,9 @@ On HTTP/2 a failure of one request is reported like that of a connection, with t
 beside that is the `h2::conn::ResetCause::Peer` with the code the client gave. A client
 that breaks the protocol is `FailureCause::Http2`: `Http2Error::Connection` ends the
 connection, `Http2Error::Request` and `Http2Error::Stream` end one request.
+`Http2Error::ResetsSpent` says that the connection takes no more requests since the client has
+cancelled too many, or had too many refused, for the responses that were completed. Those that are
+open go on. See `reset_budget` in [Security](security.md#http2-negotiation-and-limits).
 
 If the connection or the request ends while a handler still reads the body, the
 `BodyError::Io` it gets has that same error as its source: the reset, the failure of TLS,
@@ -523,7 +526,8 @@ How each crate separates its own time limits from a broken connection:
   request in time gets a `GOAWAY` instead.
 - **`straumr-proxy`:** `Error::Timeout { step, limit, shared_out }` reports a
   time limit (distinguishing `TimeLimit::Connector` from `TimeLimit::Caller` and
-  whether only one route's share expired), separate from `Error::Closed`,
+  whether only one route's share expired, after which another one was used or the
+  search was over), separate from `Error::Closed`,
   `Error::Io`, and `Error::Dial`.
 - **`straumr-sftp`:** `Error::TimedOut { limit, duration, failure }` names
   `Timeout::Connect`, `Timeout::Deadline`, or `Timeout::Idle`, separate from
@@ -651,6 +655,10 @@ one, since the handshake that finds it is often many layers below whoever would 
   which can still succeed. A list is named by its place in `CrlStore::iter`, or as the
   one that the server stapled. A search tells each different detail once, and then
   `TlsDetailOmitted` if there are more than 32, since the peer decides how many there are.
+- `TlsStapleSkipped` is a detail of the checks after Windows or macOS has trusted a server by itself. A
+  stapled OCSP response, named by its place in the chain, could not say whether a certificate is revoked,
+  and `cause` says why. The built-in verification would have refused the server for it. Here the system
+  decides, so it mostly comes for servers that are accepted. The number of these checks is their `search`.
 
 All of these have a number, `judgement`. A handshake judges its peer once, so the number holds together what
 is said about one peer. `CertificateError::judgement()` has it too, which is the way from a

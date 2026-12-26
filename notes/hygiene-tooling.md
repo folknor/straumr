@@ -23,6 +23,19 @@ square brackets is a question of the hunt's brief.
 
 ---
 
+## TOOL-046 - No bench has a client that cancels against the server
+
+*Paths relative to the repository.*
+
+`http-cancel` measures the straumr client against an origin, and the load generator in
+`devtools/bench/src/server/load/h2.rs` only reads `RST_STREAM`, it never cancels a request. So nothing measures what
+a straumr server spends on cancelled requests, on the requests that it refuses beyond its places, or on the
+connections that follow once a connection's reset credit is used up (`Event::ResetsSpent`).
+
+Move: a load generator that resets a share of its streams before the response, and a server bench over it.
+
+Bench: NONE - that bench is what is missing.
+
 ## TOOL-033 - Nothing measures the arithmetic of P-256
 
 *From `tls-pubkey` and `tooling`; paths relative to the repository.*

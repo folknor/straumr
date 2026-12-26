@@ -35,7 +35,7 @@ bytes, field line and field count one by one:
 |---|---|---|
 | `UpgradeHeadScan::scan_lines` | `max_bytes.min(65_536)` | clamped to 24..=16 MiB |
 | `Connection::with_config` | list size / 32 + 2 | clamped, then unwrapped |
-| `HeadBuffer::request` / `response` | not at all, `Limits::new()` as it is | the size is capped at 32 MiB |
+| `HeadBuffer::request` / `response` | refused beyond 65,536 fields, `Limits::new()` as it is | the size is capped at 32 MiB |
 | `straumr-proxy/src/handshake.rs` `Limits::new` | 65,536 | `Error::InvalidLimit` |
 
 The proxy needs four more calls. It pins `max_chunk_line`,
@@ -109,10 +109,16 @@ Bench: PARTLY - `brokkr bench http-body --protocol h2`: client_window_first agai
 
 *From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
 
-Rapid reset, continuation flood, control flood and unread answers end a connection
+Continuation flood, control flood and unread answers end a connection
 as abuse (`is_abuse`). The core says it only in the returned error, which is right
 for a sans-IO core as long as the drivers report it. The client maps all but one of
 them to `ErrorKind::Protocol`.
+
+A connection whose reset budget is used up is no such error: `Event::ResetsSpent`
+tells of it, and the web server tells its listener. The client retires the
+connection with `HttpRetirement::Failure` and no `HttpFailure`, although its other
+requests can still end well. A reason of its own in `straumr-diagnostics` would say
+what happened.
 
 Bench: N/A
 
@@ -837,15 +843,6 @@ in the engine for control frames and empty fragments, as the HTTP/2 engine has w
 peer that sends whole empty fragments is stopped by the message timeout alone, and `Duration::MAX` lifts that.
 
 Bench: PARTLY - `brokkr bench ws-messages --content ping --size 8 --driver tokio,tokio-split`: us_per_message, what a budget for control frames would add. Missed: a flood without waiting and empty fragments (--frame is 125 or more); access to the counters is API.
-
-## HTTP-153 - A WebSocket URL that was found valid can still fail on its way to a connector
-
-*From `ws`; paths relative to `crates/`.*
-
-`WsUrl::connector_url` goes through a URL to get an `OriginHost`, and can fail after the WebSocket URL was found
-valid. A constructor of `OriginHost` in straumr-http from scheme, host and port would not.
-
-Bench: N/A
 
 ## HTTP-159 - The answer to a refused request head is chosen twice
 

@@ -28,27 +28,6 @@ Since then the cryptography has become `straumr-crypto`. Where an entry gives pa
 
 ---
 
-## TLS-004 - The builders of extensions silently make values that no reader takes, or drop what they were given
-
-*From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-
-All functions in `extension.rs` are infallible, so they have nowhere to say no:
-
-- `basic_constraints(false, Some(n))` drops the path length without a word;
-- `extended_key_usage(&[])`, `certificate_policies(&[])`, `policy_mappings(&[])`, `name_constraints(&[], &[])` and
-  `policy_constraints(None, None)` encode what `parse_extended_key_usages`, `parse_certificate_policies`,
-  `parse_policy_mappings`, `parse_name_constraints` and `parse_policy_constraints` call malformed.
-  Of the family only `key_usage` documents its case;
-- `crl_distribution_points` and the constraints of `name_constraints` write any `&str` under an IA5String tag. A `subjectAltName` is
-  checked before signing, these are not;
-- `policy_mappings` takes `anyPolicy`, which the reader refuses.
-
-"The extensions are the caller's own affair" is said on `issue_with_extensions`, but these are our own typed builders, not
-raw bytes. Move: return `Result`, or take types that cannot be empty (`CaStatus` instead of `(bool, Option<u32>)` already
-exists and rules out the first). Enforce: signatures, plus one round-trip test per builder.
-
-Bench: N/A
-
 ## TLS-006 - `Error::Malformed` says nothing, some two hundred times
 
 *From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
@@ -67,38 +46,26 @@ instead of "is malformed", which today passes for the wrong cause as well. Enfor
 
 Bench: N/A
 
-## TLS-008 - Readers of EC and ML-DSA keys drop the cause of a failure
+## TLS-008 - A bad ECDSA signature, a failed ECDSA signing and PBES2 still drop their cause
 
-*From `tls-x509` and `tls-pubkey`; paths relative to `crates/straumr-tls/src/`.*
+*Paths relative to `crates/`.*
 
-PKCS#8, X25519, RSA and ML-DSA imports keep the DER error, and an unreadable certificate in an OCSP response is told.
-Without a cause are still:
+The readers of EC keys and curve parameters keep their cause, and `ec::Error` has `Der` and `Entropy`. Open is what
+touches `straumr-tls` or `pbes2.rs`:
 
-- `straumr-crypto/src/ec/boxed.rs` and `straumr-crypto/src/ec/parameters.rs`: the DER or PEM error at nearly every step, so a wrong label, trailing data and
-  a bad tag look alike. `ec::Error::InvalidInput` also covers an off-curve point, a scalar out of range, peers on
-  different curves, a public key of another private key (`InvalidKey` for the other key types), and an explicit curve
-  that is not supported;
-- `straumr-crypto/src/ec/ecdsa.rs`: a failure of the nonce generator is `InvalidInput`;
-- `tls/crypto/sign.rs`: whatever ECDSA signing said becomes `HandshakeFailure`;
-- `straumr-crypto/src/der/pkcs8/pbes2.rs`: every DER and PEM error is `BadEncoding`. That a wrong password and bad padding look alike is on
-  purpose and has to stay.
-
-Move: `Der(der::Error)` and `Entropy(RngError)` in `ec::Error`, as RSA has. Then
-`clippy::map_err_ignore` for these modules, with an exception where the cause is withheld on purpose.
-
-Bench: N/A
-
-## TLS-009 - The parsers that read the most foreign input are not fuzzed
-
-*From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-
-Seen on the way. In `devtools/fuzz/src/main.rs`, `keys` calls `CertificationRequest::from_der` and drops the result. That
-function checks one SEQUENCE header, so none of the CSR parser (`subject`, `extension_requests`, `requested_alt_names`,
-`verify_self_signed`) is ever reached, and a CSR is what a CA service takes from strangers. No target calls `parse_sct_list`
-or `reconstruct_precert_tbs`: only the raw extension value is fetched. `from_pkcs8_der` is called without a password, so
-`pbes2` stops at `PasswordRequired`. Move: call the accessors as `x509` and `crl` do; a target for SCT lists; `pbes2` with
-`max_iterations: 1` or so. Enforce: hard. A list of public `from_der`-like functions that the fuzzer must name would do, as a
-script check.
+- `BoxedEcdsaSignature::from_der` (`straumr-crypto/src/ec/boxed.rs`) makes each DER error `Malformed`, under the one
+  `expect(clippy::map_err_ignore)` in `ec`. With `?` in its place it is `Der`, and three tests of `straumr-tls` have to
+  expect that: `ecdsa_p256_sha256_verify_via_registry` (`signature_registry/ec.rs`), `verifiers_refuse_by_cause`
+  (`tls/crypto/sign.rs`) and `tls12_tells_a_broken_message_from_a_broken_signature` (`tls/conn/tests/signing.rs`).
+- Signing with ECDSA can only fail for want of a nonce. So `sign`, `sign_prehash` and `sign_natural` can return an
+  `RngError`, as `try_sign` of ML-DSA does, and `ec::Error::Entropy` goes. The ECDSA arm of `SigningKey::sign`
+  (`tls/crypto/sign.rs`), which says `HandshakeFailure` (see TLS-070), and `CertSigner::sign` (`x509/signer.rs`), which
+  says `Ec`, then say `Entropy`.
+- `ec::Error::InvalidInput` is only a point off its curve now and should be called `InvalidPoint`. One test names it:
+  `a_leaf_with_a_key_that_is_no_use_is_refused_for_the_key` (`tls/tests/refusals.rs`).
+- `straumr-crypto/src/der/pkcs8/pbes2.rs`: every DER and PEM error is `BadEncoding`. That a wrong password, bad padding
+  and a broken structure inside look alike is on purpose and has to stay. Then `clippy::map_err_ignore` there as well,
+  with an exception for these.
 
 Bench: N/A
 
@@ -304,24 +271,6 @@ This is a big rewrite and I think it is the right one, after or together with TL
 
 Bench: COVERED - `brokkr bench x509-parse --case cert-leaf-read,cert-leaf-many-read,cert-leaf,cert-leaf-many`, wall, and kv.allocations_per_op with `--build allocations`: in the -read cases each accessor walks the certificate anew, the others are the strict decode. Requests are in no bench.
 
-## TLS-035 - The five seconds for revocation on Windows cannot be changed or seen
-
-*From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
-
-`REVOCATION_MILLIS` is a private constant. A caller with a handshake limit of two seconds
-cannot lower it, and one behind a slow proxy cannot raise it. `CertGetCertificateChain` cannot be
-interrupted, so this is the only bound on that wait. The rustdoc of `SystemTrust` says
-"an accumulated timeout" without the value. Only the guide gives it, as a second copy.
-
-macOS has no such bound at all: `SecTrustEvaluateWithError` may fetch intermediates for as long
-as it likes. The rustdoc says it "can block" and gives no duration.
-
-Repair: a setting on `SystemTrust` with this default.
-
-Enforce: no, beyond having one constant that the docs link to.
-
-Bench: NONE - needs Windows with a slow or dead revocation server, and macOS; no bench runs `SystemTrust`.
-
 ## TLS-038 - Two refusals before the judgement of a certificate give no event
 
 *Paths relative to `crates/straumr-tls/src/tls/`. From reading, not run.*
@@ -339,50 +288,6 @@ decoder says that there are too many without calling that a refused certificate,
 the end of a connection would have both.
 
 Bench: N/A
-
-## TLS-041 - Both platform verifiers begin with the same checks, already in another order
-
-*From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
-
-`windows::check` and `macos::Verifier::accepted_path` each check the size of the chain, that
-the peer is a server, that there is a name, and that there is a time. `Platform::verify` in
-`translate.rs` has checked the name before either.
-
-They differ by now:
-
-- Windows checks role, name, size, time. macOS checks size, role, name, time. So a chain that
-  is too large on the wrong role gives different errors.
-- Windows reports `TlsPlatformNameMissing`, macOS does not. `translate.rs` reports it as well,
-  under a comment that says it cannot be reached.
-- The bounds of the time differ: macOS takes years up to 9999, Windows what fits an `i64` of
-  ticks.
-- `supplied` is written out twice, word for word. The trait has a default that says `false`.
-
-Repair: `Platform` builds a value with the chain, name, time and staples already checked, and
-hands that to `PathVerifier`. The extras can live beside it, and `supplied` with them.
-
-Enforce: by that type. A verifier that gets a `&ReferenceName` and a `&Time` cannot forget them.
-The event can then be deleted.
-
-Bench: N/A
-
-## TLS-047 - What a stapled response could not tell is lost on a platform path
-
-*From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
-
-`staples::says_revoked` gives `false` if the certificate, the issuer or the response cannot be
-parsed, if the signature fails and if the response is stale. The module says that "whatever
-cannot be verified is left to the platform", which is a decision. But the built-in verifier
-refuses a peer for the same response, and nobody can see that ours was skipped. One case is
-ours alone: an issuer that Windows accepts and `Certificate::from_der` does not, for some
-detail of encoding, switches off the check that this module exists for.
-
-`path.rs` avoids this by reading only the parts it needs. `staples.rs` could use
-`check_for_cert_with_issuer_info`, which needs only the name and the key of the issuer.
-
-Enforce: return `Checked | Unverifiable(reason)` in place of `bool`, and report the second.
-
-Bench: NONE - `staples::says_revoked` runs only behind the verifiers of Windows and macOS. web-verify checks a staple on the path of the built-in verifier.
 
 ## TLS-050 - Production never has a policy requirement, and tests run another verifier
 
@@ -416,30 +321,6 @@ operational codes there have no such check. Neither have the keys that `SecTrust
 starts to refuse and an unknown issuer loses its reason. Both fail closed, and only the workflow for macOS would show it.
 
 Bench: N/A
-
-## TLS-057 - The handshake header and its 24-bit length are decoded in several places
-
-*From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`ReadCursor::u24`, and by hand with shifts in `handshake_len` (`codec/handshake.rs`) and
-`adopt_sent_client_hello` (`conn/client12.rs`). The literal `4` goes with it: `raw.get(4..)` in
-`on_encrypted_extensions`, `message[4..]` in `conn/opening.rs`.
-
-The encoders are as scattered. A `Finished` message is built by `build_finished` in `client.rs`,
-`client12.rs` and `server12.rs`, and inline by `send_finished` in `server.rs`. Three of the four
-write the 24-bit length by hand beside `with_len_u24`. A `Certificate` message is built four times
-and a `CertificateVerify` three times, and `CertificateVerify` is also decoded three times
-(`c.u16()`, `c.vec_u16()`, `c.expect_empty()`), while every other message of the handshake has a
-struct with `encode` and `decode` in the codec.
-
-Move: `Finished`, `CertificateVerify`, `CertificateList::encode` and `EncryptedExtensions` in the
-codec, over `RawExtension` lists. `server.rs` also has five hand-written copies of "type, then
-length-prefixed body" where `encode_extensions` exists and is private.
-
-Enforceable: a text rule that `hs_type::` constants are pushed or put into a `vec!` only in `codec/`,
-and `<< 16` nowhere else in the engines.
-
-Bench: COVERED - `brokkr bench tls-negotiation --versions tls12,tls13,server-tls12 --client-auth yes`, kv.us_per_handshake, and kv.allocations_per_op with `--build allocations`. The keys and signatures are most of the time, so the allocations show a change of the codec better.
 
 ## TLS-065 - No limit can be changed, by an operator or by a test
 
@@ -586,22 +467,6 @@ Move: a shell `Engine<V: Version, R: Role>` that owns the record core, `Closed` 
 with the role's handlers as the only thing that differs. `Observed` is then implemented once.
 
 Bench: COVERED - `brokkr bench tls-bulk --suite tls13-aes128-gcm,tls12-ecdhe-ecdsa-aes128-gcm --record-bytes 256`, wall, for the record paths of both versions (`feed` and `compact`); `brokkr bench tls-negotiation --versions tls12,tls13`, kv.us_per_handshake; `brokkr bench tls-idle --build allocations --side client,server --protocol tls12,tls13`, kv.inline_bytes_per_connection.
-
-## TLS-080 - A downgraded client reads its own hello back from bytes
-
-*From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`adopt_sent_client_hello` parses the ClientHello that this process built a moment ago to find the
-suites, groups, schemes, random and OCSP request that the 1.3 engine still has as values. It can fail
-with `Decode`, which would blame a message that nobody else wrote. The bytes themselves are kept three
-times: in the transcript, in `sent_client_hello` (cloned for every client, also one that offers TLS
-1.3 alone, and held for its life) and in `ClientSelector::sent_ch`.
-
-Move: the 1.3 engine hands over a `SentHello { bytes, random, suites, groups, schemes, extensions }`
-by value. The transcript bytes move with it. `ClientHello::find` of extensions is then not needed, nor
-the hand-written header parse of finding TLS-057.
-
-Bench: COVERED - `brokkr bench tls-idle --build allocations --side client --protocol tls12,tls13`, kv.heap_bytes_per_connection, for the hello that is held for life; `brokkr bench --iterations 1 tls-negotiation --versions server-tls12 --build allocations --count 1000`, kv.bytes_per_op and kv.peak_bytes, for the downgraded client that reads its own back.
 
 ## TLS-081 - What a server supports is parsed several times from one hello
 
@@ -765,17 +630,5 @@ take the same lock again on the same thread, and wait for ever. An observer may 
 but nothing says it of a logger. It takes a system without threads at the first pause of a signer, and such a logger.
 
 Move: either the text about the `log` feature says the same as `set_observer`, or the thread is started without the lock.
-
-Bench: N/A
-
-## TLS-111 - Nothing tests what a malformed stapled response does behind the platform verifiers
-
-*Paths relative to `crates/straumr-tls/src/system/`.*
-
-All of a stapled OCSP response is read before any status in it counts. So a response that says "revoked" and whose list
-of extensions is malformed (an extension twice, say) does not make our own check after the verdict of Windows or macOS
-refuse the path, and it is left to the platform. That is intended, since nobody can tell what such a response says. A
-response that says "revoked" and has, beside the certificate of its signer, another that cannot be read still refuses.
-Neither has a test in `tests.rs`. It takes a responder that signs a malformed response.
 
 Bench: N/A
