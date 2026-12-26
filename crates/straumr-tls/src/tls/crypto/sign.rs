@@ -309,9 +309,7 @@ impl SigningKey {
                 Ok(signature)
             }
             Self::Ecdsa(key) => {
-                let sig = key
-                    .sign_natural(content)
-                    .map_err(|_| Error::HandshakeFailure)?;
+                let sig = key.sign_natural(content).map_err(Error::Entropy)?;
                 Ok(sig.to_der())
             }
             // The TLS context string is already in content. FIPS 204 ctx is empty.
@@ -1204,7 +1202,7 @@ mod tests {
                     good,
                     &key,
                     &sig[..],
-                    X509Error::Ec(ec::Error::Malformed),
+                    X509Error::Ec(ec::Error::Der(straumr_crypto::der::Error::Truncated)),
                     X509Error::Ec(ec::Error::Verification),
                 ),
                 (

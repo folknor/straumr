@@ -508,7 +508,12 @@ fn rsa_encrypted_pkcs8_der_roundtrip_cbc() {
     );
     assert_eq!(
         BoxedRsaPrivateKey::from_pkcs8_der_encrypted(&sk.to_pkcs8_der(), b"pass").err(),
-        Some(Error::Decryption(pbes2::Error::BadEncoding))
+        Some(Error::Decryption(pbes2::Error::Der(
+            crate::der::Error::UnexpectedTag {
+                expected: crate::der::tag::SEQUENCE,
+                found: crate::der::tag::INTEGER
+            }
+        )))
     );
 }
 

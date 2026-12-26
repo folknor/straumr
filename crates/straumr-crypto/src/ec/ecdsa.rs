@@ -97,12 +97,12 @@ pub(super) fn decode<const L: usize, C: CurveArith<L>>(
     let (x, y) = match bytes {
         [tag @ (2 | 3), x @ ..] if x.len() == len => engine
             .decompress(&Uint::from_be_bytes(x), *tag == 3)
-            .ok_or(Error::InvalidInput)?,
+            .ok_or(Error::InvalidPoint)?,
         [4, xy @ ..] if xy.len() == 2 * len => {
             let x = Uint::from_be_bytes(&xy[..len]);
             let y = Uint::from_be_bytes(&xy[len..]);
             if !engine.is_on_curve(&x, &y) {
-                return Err(Error::InvalidInput);
+                return Err(Error::InvalidPoint);
             }
             (x, y)
         }
@@ -169,7 +169,7 @@ pub(super) fn sign<D: Digest, const L: usize, C: CurveArith<L>>(
     c: &C,
     d: &BoxedUint,
     hash: &[u8],
-) -> Result<(BoxedUint, BoxedUint), Error> {
+) -> Result<(BoxedUint, BoxedUint), crate::rng::RngError> {
     let n = C::Params::N;
     let bits = C::Params::N_BITS;
     let d = Zeroizing::new(narrow(d));
@@ -206,7 +206,6 @@ pub(super) fn sign<D: Digest, const L: usize, C: CurveArith<L>>(
             Some(public_pair(&r, &s))
         },
     )
-    .map_err(Error::Entropy)
 }
 
 /// Inputs have been checked at import and are bound to the same curve.
@@ -467,7 +466,7 @@ mod tests {
         sec1[64] ^= 1; // perturb Y
         assert_eq!(
             BoxedEcPublicKey::from_sec1(CURVE, &sec1).unwrap_err(),
-            Error::InvalidInput
+            Error::InvalidPoint
         );
     }
 

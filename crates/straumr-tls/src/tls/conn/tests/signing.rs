@@ -208,7 +208,9 @@ fn tls12_tells_a_broken_message_from_a_broken_signature() {
     use crate::tls::opts::EngineIdentity;
     use crate::x509::Error as X509Error;
 
-    let invalid = Error::PeerSignatureInvalid(X509Error::Ec(straumr_crypto::ec::Error::Malformed));
+    let invalid = Error::PeerSignatureInvalid(X509Error::Ec(straumr_crypto::ec::Error::Der(
+        straumr_crypto::der::Error::Truncated,
+    )));
     let cases: [(&[u8], Error, u8); 4] = [
         (&[0, 0], invalid.clone(), 51),
         (&[0, 1, 0x30], invalid, 51),

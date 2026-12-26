@@ -473,7 +473,9 @@ mod tests {
         ]);
         assert!(matches!(
             read(&truncated),
-            Err(PrivateKeyError::Decryption(pbes2::Error::BadEncoding))
+            Err(PrivateKeyError::Decryption(pbes2::Error::Der(
+                crate::der::Error::Truncated
+            )))
         ));
     }
 

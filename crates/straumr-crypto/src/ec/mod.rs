@@ -36,7 +36,7 @@ pub use x25519::{X25519PrivateKey, X25519PublicKey};
 #[non_exhaustive]
 pub enum Error {
     /// The coordinates of a public key are no point of its curve.
-    InvalidInput,
+    InvalidPoint,
     /// The scalar of a private key is zero or not below the order of the curve, or a
     /// public key beside it in the file is not its own.
     InvalidKey,
@@ -44,14 +44,12 @@ pub enum Error {
     CurveMismatch,
     /// A signature failed verification.
     Verification,
-    /// The encoding of a key is not valid DER or PEM, or not a PKCS#8 structure (see
+    /// A signature or key has invalid DER, or a key has invalid PEM or PKCS#8 (see
     /// [`der::pkcs8`](crate::der::pkcs8)).
     Der(crate::der::Error),
-    /// The structure of a key is valid DER and breaks another rule, a point has the wrong
-    /// length or an unknown form, or a signature is not valid DER.
+    /// The structure of a key is valid DER and breaks another rule, or a point has the wrong
+    /// length or an unknown form.
     Malformed,
-    /// The deterministic generator (RFC 6979) gave no nonce for a signature.
-    Entropy(crate::rng::RngError),
     /// The parameters of a key are of a curve that this crate does not have, or do not say
     /// which one it is.
     UnsupportedCurve,
@@ -65,11 +63,10 @@ pub enum Error {
 impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Error::InvalidInput => f.write_str("the point is not on the elliptic curve"),
+            Error::InvalidPoint => f.write_str("the point is not on the elliptic curve"),
             Error::InvalidKey => f.write_str("invalid elliptic-curve private key"),
             Error::CurveMismatch => f.write_str("the keys are on different elliptic curves"),
-            Error::Der(_) => f.write_str("the encoding of the elliptic-curve key is invalid"),
-            Error::Entropy(_) => f.write_str("no nonce for the ECDSA signature"),
+            Error::Der(_) => f.write_str("invalid elliptic-curve key or signature encoding"),
             Error::Verification => f.write_str("ECDSA signature verification failed"),
             Error::Malformed => f.write_str("malformed elliptic-curve encoding"),
             Error::UnsupportedCurve => f.write_str("elliptic curve not supported"),
@@ -85,9 +82,8 @@ impl core::error::Error for Error {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Der(cause) => Some(cause),
-            Self::Entropy(cause) => Some(cause),
             Self::Decryption(cause) => Some(cause),
-            Self::InvalidInput
+            Self::InvalidPoint
             | Self::InvalidKey
             | Self::CurveMismatch
             | Self::Verification

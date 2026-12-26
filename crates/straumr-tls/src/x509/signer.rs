@@ -218,7 +218,7 @@ impl CertSigner<'_> {
             Self::MlDsa(k) => k
                 .try_sign(&mut straumr_crypto::rng::OsRng, tbs)
                 .map_err(Error::Entropy),
-            CertSigner::Ecdsa(k) => Ok(k.sign_natural(tbs).map_err(Error::Ec)?.to_der()),
+            CertSigner::Ecdsa(k) => Ok(k.sign_natural(tbs).map_err(Error::Entropy)?.to_der()),
         }
     }
 

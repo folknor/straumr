@@ -199,12 +199,12 @@ impl BoxedEcdsaPrivateKey {
     }
 
     /// Sign with the digest selected by this curve.
-    pub fn sign_natural(&self, msg: &[u8]) -> Result<BoxedEcdsaSignature, Error> {
+    pub fn sign_natural(&self, msg: &[u8]) -> Result<BoxedEcdsaSignature, RngError> {
         crate::with_digest!(self.curve.natural_hash(), D => self.sign::<D>(msg))
     }
 
     /// Signs `msg`, hashing with `D` and deriving the nonce per RFC 6979.
-    pub fn sign<D: Digest>(&self, msg: &[u8]) -> Result<BoxedEcdsaSignature, Error> {
+    pub fn sign<D: Digest>(&self, msg: &[u8]) -> Result<BoxedEcdsaSignature, RngError> {
         self.sign_prehash::<D>(D::digest(msg).as_ref())
     }
 
@@ -225,7 +225,7 @@ impl BoxedEcdsaPrivateKey {
     /// attacker-influenced bytes that are not such a digest can enable forgery
     /// at the application layer. Prefer [`sign`](Self::sign) whenever the full
     /// message is available.
-    pub fn sign_prehash<D: Digest>(&self, prehash: &[u8]) -> Result<BoxedEcdsaSignature, Error> {
+    pub fn sign_prehash<D: Digest>(&self, prehash: &[u8]) -> Result<BoxedEcdsaSignature, RngError> {
         let (r, s) = with_curve!(self.curve, |c| ecdsa::sign::<D, _, _>(c, &self.d, prehash))?;
         Ok(BoxedEcdsaSignature {
             curve: self.curve,
@@ -314,24 +314,16 @@ impl BoxedEcdsaSignature {
 
     /// Decodes a strict DER signature with both components in `[1, n-1]`,
     /// where `n` is the order of the given curve. What is not valid DER is
-    /// [`Error::Malformed`].
-    #[expect(
-        clippy::map_err_ignore,
-        reason = "the tests of straumr-tls know a signature that is no DER by `Malformed`, which has no cause"
-    )]
+    /// [`Error::Der`].
     pub fn from_der(der: &[u8], curve: CurveId) -> Result<Self, Error> {
         let max_len = curve.order_len();
         use crate::der::Reader;
         let mut reader = Reader::new(der);
-        let mut seq = reader.read_sequence().map_err(|_| Error::Malformed)?;
-        let r = seq
-            .read_unsigned_integer_bytes()
-            .map_err(|_| Error::Malformed)?;
-        let s = seq
-            .read_unsigned_integer_bytes()
-            .map_err(|_| Error::Malformed)?;
-        seq.finish().map_err(|_| Error::Malformed)?;
-        reader.finish().map_err(|_| Error::Malformed)?;
+        let mut seq = reader.read_sequence()?;
+        let r = seq.read_unsigned_integer_bytes()?;
+        let s = seq.read_unsigned_integer_bytes()?;
+        seq.finish()?;
+        reader.finish()?;
         // Bound allocation using the DER magnitude before decoding either integer.
         let (r, _) = crate::der::unsigned_magnitude(r);
         let (s, _) = crate::der::unsigned_magnitude(s);
@@ -1219,7 +1211,7 @@ x2dqVh/sT12MnE=\n\
     fn generic_sign<D: crate::hash::Digest>(
         sk: &BoxedEcdsaPrivateKey,
         h: &[u8],
-    ) -> Result<(BoxedUint, BoxedUint), Error> {
+    ) -> Result<(BoxedUint, BoxedUint), RngError> {
         ecdsa::sign::<D, _, _>(&P256_ENGINE, &sk.d, h)
     }
 

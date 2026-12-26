@@ -202,7 +202,9 @@ mod tests {
         );
         assert_eq!(
             algo.verify(&pk, b"hi", &sig[..1]),
-            Err(Error::Ec(straumr_crypto::ec::Error::Malformed))
+            Err(Error::Ec(straumr_crypto::ec::Error::Der(
+                straumr_crypto::der::Error::Truncated
+            )))
         );
 
         // The X.509 OID resolves to the any-curve entry.

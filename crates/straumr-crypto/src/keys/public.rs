@@ -286,7 +286,7 @@ mod tests {
         point[0] = 4;
         assert_eq!(
             ec(&point),
-            Some(PublicKeyError::Ec(crate::ec::Error::InvalidInput))
+            Some(PublicKeyError::Ec(crate::ec::Error::InvalidPoint))
         );
         assert_eq!(
             ec(&point[..64]),

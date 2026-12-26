@@ -30,6 +30,8 @@
 //! service that must open envelopes it did not produce should accept only
 //! GCM: [`Pbes2Limits::allow_cbc`] set to `false` refuses CBC envelopes as
 //! [`Error::UnsupportedAlgorithm`] before any key is derived.
+#![deny(clippy::map_err_ignore)]
+
 use crate::algorithm_oid;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -177,8 +179,13 @@ impl Default for Pbes2Limits {
 pub enum Error {
     /// The generator could not supply the salt or initialization vector.
     Entropy(RngError),
-    /// Outer DER didn't parse as `EncryptedPrivateKeyInfo`, or the PEM
-    /// label / Base64 body was malformed.
+    /// The outer envelope or its parameters failed DER or PEM decoding.
+    Der(crate::der::Error),
+    /// GCM could not encrypt the supplied plaintext.
+    Encryption(crate::cipher::AeadError),
+    /// PBKDF2 could not derive the encryption key.
+    Kdf(crate::kdf::Pbkdf2Error),
+    /// A field has the wrong size or a value outside its supported range.
     BadEncoding,
     /// Algorithm OID we don't recognize (e.g. PBES1, scrypt, AES-128-CBC,
     /// HMAC-SHA-1).
@@ -205,10 +212,19 @@ pub enum Error {
     },
 }
 
+impl From<crate::der::Error> for Error {
+    fn from(cause: crate::der::Error) -> Self {
+        Self::Der(cause)
+    }
+}
+
 impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Error::Entropy(_) => f.write_str("PBES2 could not obtain randomness"),
+            Error::Der(_) => f.write_str("invalid EncryptedPrivateKeyInfo encoding"),
+            Error::Encryption(_) => f.write_str("PBES2 encryption failed"),
+            Error::Kdf(_) => f.write_str("PBES2 key derivation failed"),
             Error::BadEncoding => f.write_str("malformed EncryptedPrivateKeyInfo"),
             Error::UnsupportedAlgorithm => f.write_str("unsupported PBES2 algorithm"),
             Error::Decryption => f.write_str("PBES2 decryption failed"),
@@ -231,6 +247,9 @@ impl core::fmt::Display for Error {
 impl core::error::Error for Error {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
+            Self::Der(cause) => Some(cause),
+            Self::Encryption(cause) => Some(cause),
+            Self::Kdf(cause) => Some(cause),
             Self::Entropy(cause) => Some(cause),
             _ => None,
         }
@@ -283,7 +302,7 @@ pub fn encrypt(
             let mut buf = Zeroizing::new(pkcs8_der.to_vec());
             let tag = gcm
                 .try_encrypt(Nonce96(iv), &[], &mut buf)
-                .map_err(|_| Error::BadEncoding)?;
+                .map_err(Error::Encryption)?;
             buf.extend_from_slice(&tag.0);
             (encode_aes256_gcm_algid(&iv), buf)
         }
@@ -294,11 +313,13 @@ pub fn encrypt(
             let mut buf = Zeroizing::new(Vec::with_capacity(pkcs8_der.len() + pad_len));
             buf.extend_from_slice(pkcs8_der);
             // Between 1 and 16, so this does not fail.
-            let pad = u8::try_from(pad_len).map_err(|_| Error::BadEncoding)?;
+            let Ok(pad) = u8::try_from(pad_len) else {
+                return Err(Error::BadEncoding);
+            };
             buf.extend(core::iter::repeat_n(pad, pad_len));
             Cbc::new(Aes256::new(&key), &iv)
                 .encrypt(&mut buf)
-                .map_err(|_| Error::BadEncoding)?;
+                .map_err(|crate::cipher::InvalidLength| Error::BadEncoding)?;
             (encode_aes256_cbc_algid(&iv), buf)
         }
     };
@@ -333,19 +354,19 @@ pub fn decrypt_with_limits(
     limits: &Pbes2Limits,
 ) -> Result<Zeroizing<Vec<u8>>, Error> {
     // ---- EncryptedPrivateKeyInfo ----
-    let mut outer = Reader::only_sequence(encrypted_pkcs8_der).map_err(|_| Error::BadEncoding)?;
-    let scheme = AlgorithmIdentifier::read(&mut outer).map_err(|_| Error::BadEncoding)?;
-    let ciphertext = outer.read_octet_string().map_err(|_| Error::BadEncoding)?;
-    outer.finish().map_err(|_| Error::BadEncoding)?;
+    let mut outer = Reader::only_sequence(encrypted_pkcs8_der)?;
+    let scheme = AlgorithmIdentifier::read(&mut outer)?;
+    let ciphertext = outer.read_octet_string()?;
+    outer.finish()?;
     if scheme.oid() != algorithm_oid::PBES2 {
         return Err(Error::UnsupportedAlgorithm);
     }
 
     // ---- PBES2-params: SEQUENCE { kdf, cipher } ----
     let mut params = parameter_sequence(&scheme)?;
-    let kdf = AlgorithmIdentifier::read(&mut params).map_err(|_| Error::BadEncoding)?;
-    let cipher = AlgorithmIdentifier::read(&mut params).map_err(|_| Error::BadEncoding)?;
-    params.finish().map_err(|_| Error::BadEncoding)?;
+    let kdf = AlgorithmIdentifier::read(&mut params)?;
+    let cipher = AlgorithmIdentifier::read(&mut params)?;
+    params.finish()?;
 
     let (kdf, salt) = parse_kdf(&kdf, limits)?;
     let cipher = parse_cipher(&cipher)?;
@@ -355,6 +376,10 @@ pub fn decrypt_with_limits(
 
     // ---- Cipher: decrypt ----
     // Check the envelope before paying for PBKDF2.
+    #[expect(
+        clippy::map_err_ignore,
+        reason = "a wrong password and damaged ciphertext must look alike"
+    )]
     match cipher {
         CipherParams::Aes256Gcm { nonce } => {
             if ciphertext.len() < AeadTag::LEN {
@@ -394,6 +419,10 @@ pub fn decrypt_with_limits(
 /// [`decrypt_with_limits`] for a reader of private keys. What comes out has to
 /// be a `PrivateKeyInfo`: CBC has no tag, and to tell a wrong structure from
 /// wrong padding would say whether the padding was right.
+#[expect(
+    clippy::map_err_ignore,
+    reason = "a wrong password and damaged ciphertext or plaintext must look alike"
+)]
 pub(crate) fn decrypt_private_key(
     encrypted_pkcs8_der: &[u8],
     password: &[u8],
@@ -420,7 +449,7 @@ pub fn encrypt_pem(
 
 /// PEM-wrapped variant of [`decrypt`].
 pub fn decrypt_pem(pem: &str, password: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
-    let der = pem_decode(pem, PEM_LABEL).map_err(|_| Error::BadEncoding)?;
+    let der = pem_decode(pem, PEM_LABEL)?;
     decrypt(&der, password)
 }
 
@@ -428,10 +457,7 @@ pub fn decrypt_pem(pem: &str, password: &[u8]) -> Result<Zeroizing<Vec<u8>>, Err
 
 /// The parameters of an algorithm that has a SEQUENCE of them.
 fn parameter_sequence<'a>(algorithm: &AlgorithmIdentifier<'a>) -> Result<Reader<'a>, Error> {
-    algorithm
-        .parameters()
-        .read_sequence()
-        .map_err(|_| Error::BadEncoding)
+    Ok(algorithm.parameters().read_sequence()?)
 }
 
 /// Decodes the key derivation, returning the chosen KDF + its salt. Enforces
@@ -448,9 +474,9 @@ fn parse_kdf<'a>(
     //                         keyLength INTEGER OPTIONAL,
     //                         prf AlgorithmIdentifier DEFAULT hmacWithSHA1 }
     let mut p = parameter_sequence(algorithm)?;
-    let salt = p.read_octet_string().map_err(|_| Error::BadEncoding)?;
+    let salt = p.read_octet_string()?;
     limits.validate_salt_len(salt.len())?;
-    let iter_bytes = p.read_integer_bytes().map_err(|_| Error::BadEncoding)?;
+    let iter_bytes = p.read_integer_bytes()?;
     let iterations = iteration_count_to_u32(iter_bytes)?;
     limits.validate_iterations(iterations)?;
 
@@ -459,7 +485,7 @@ fn parse_kdf<'a>(
     if let Some(tag) = p.peek_tag()
         && tag == crate::der::tag::INTEGER
     {
-        let kl_bytes = p.read_integer_bytes().map_err(|_| Error::BadEncoding)?;
+        let kl_bytes = p.read_integer_bytes()?;
         let kl = integer_to_u32(kl_bytes)?;
         if kl != 32 {
             return Err(Error::UnsupportedAlgorithm);
@@ -470,11 +496,11 @@ fn parse_kdf<'a>(
         // DEFAULT hmacWithSHA1 - too weak for us.
         return Err(Error::UnsupportedAlgorithm);
     }
-    let prf = AlgorithmIdentifier::read(&mut p).map_err(|_| Error::BadEncoding)?;
-    p.finish().map_err(|_| Error::BadEncoding)?;
+    let prf = AlgorithmIdentifier::read(&mut p)?;
+    p.finish()?;
     // PRF parameters are NULL per RFC 8018 §B.1.2; accept absent too for
     // lenient parsing.
-    prf.null_or_nothing().map_err(|_| Error::BadEncoding)?;
+    prf.null_or_nothing()?;
     let kdf = if prf.oid() == algorithm_oid::HMAC_WITH_SHA256 {
         KdfChoice::Pbkdf2HmacSha256 { iterations }
     } else if prf.oid() == algorithm_oid::HMAC_WITH_SHA512 {
@@ -494,17 +520,16 @@ enum CipherParams {
 fn parse_cipher(algorithm: &AlgorithmIdentifier<'_>) -> Result<CipherParams, Error> {
     let oid = algorithm.oid();
     if oid == algorithm_oid::AES256_CBC_PAD {
-        let iv = algorithm
-            .parameters()
-            .read_octet_string()
-            .map_err(|_| Error::BadEncoding)?;
-        let iv = iv.try_into().map_err(|_| Error::BadEncoding)?;
+        let iv = algorithm.parameters().read_octet_string()?;
+        let Ok(iv) = iv.try_into() else {
+            return Err(Error::BadEncoding);
+        };
         Ok(CipherParams::Aes256Cbc { iv })
     } else if oid == algorithm_oid::AES256_GCM {
         // GCMParameters ::= SEQUENCE { aes-nonce OCTET STRING,
         //                              aes-ICVlen INTEGER DEFAULT 12 }
         let mut gcm = parameter_sequence(algorithm)?;
-        let nonce = gcm.read_octet_string().map_err(|_| Error::BadEncoding)?;
+        let nonce = gcm.read_octet_string()?;
         // RFC 5084 §3.2: an absent aes-ICVlen means the DEFAULT of 12, not
         // the 16 we require. Treating absence as "fine" would split a
         // 12-byte-tag envelope at the wrong offset and misreport a mere
@@ -512,7 +537,7 @@ fn parse_cipher(algorithm: &AlgorithmIdentifier<'_>) -> Result<CipherParams, Err
         let icv = if let Some(tag) = gcm.peek_tag()
             && tag == crate::der::tag::INTEGER
         {
-            integer_to_u32(gcm.read_integer_bytes().map_err(|_| Error::BadEncoding)?)?
+            integer_to_u32(gcm.read_integer_bytes()?)?
         } else {
             12
         };
@@ -521,16 +546,19 @@ fn parse_cipher(algorithm: &AlgorithmIdentifier<'_>) -> Result<CipherParams, Err
         if icv != 16 {
             return Err(Error::UnsupportedAlgorithm);
         }
-        gcm.finish().map_err(|_| Error::BadEncoding)?;
-        let nonce = Nonce96(nonce.try_into().map_err(|_| Error::BadEncoding)?);
+        gcm.finish()?;
+        let Ok(nonce) = nonce.try_into() else {
+            return Err(Error::BadEncoding);
+        };
+        let nonce = Nonce96(nonce);
         Ok(CipherParams::Aes256Gcm { nonce })
     } else {
         Err(Error::UnsupportedAlgorithm)
     }
 }
 
-/// Converts a DER `INTEGER` body to `u32`, rejecting negatives, non-minimal
-/// encodings, and values that don't fit (all as [`Error::BadEncoding`]).
+/// Reads an unsigned DER `INTEGER` body. A value too wide for `u32`
+/// gives [`Error::BadEncoding`].
 ///
 /// Used for the fields whose out-of-range value is simply a malformed
 /// envelope (keyLength, GCM ICV length); the iteration count goes through
@@ -548,9 +576,7 @@ fn iteration_count_to_u32(bytes: &[u8]) -> Result<u32, Error> {
 }
 
 fn integer_to_u32_or(bytes: &[u8], too_big: Error) -> Result<u32, Error> {
-    crate::der::unsigned_u32(bytes)
-        .map_err(|_| Error::BadEncoding)?
-        .ok_or(too_big)
+    crate::der::unsigned_u32(bytes)?.ok_or(too_big)
 }
 
 /// Derives the 32-byte AES-256 key from the password + salt using the
@@ -565,8 +591,6 @@ fn derive_key(
     kdf: &KdfChoice,
     out: &mut [u8; 32],
 ) -> Result<(), Error> {
-    // Both callers have refused a zero count already; the mapping keeps the
-    // PBKDF2 error typed rather than unwrapped.
     match *kdf {
         KdfChoice::Pbkdf2HmacSha256 { iterations } => {
             pbkdf2::<Sha256>(password, salt, iterations, out)
@@ -575,7 +599,7 @@ fn derive_key(
             pbkdf2::<Sha512>(password, salt, iterations, out)
         }
     }
-    .map_err(|_| Error::WeakKdfParameters)
+    .map_err(Error::Kdf)
 }
 
 /// Encodes the PBKDF2 `AlgorithmIdentifier` over the chosen PRF + salt.
@@ -1140,15 +1164,30 @@ mod tests {
     }
 
     #[test]
+    fn only_outer_decoding_errors_have_a_der_source() {
+        use core::error::Error as _;
+        let error = decrypt(&[0x30], b"x").err().unwrap();
+        assert_eq!(
+            error.source().unwrap().downcast_ref(),
+            Some(&crate::der::Error::Truncated)
+        );
+        assert!(Error::BadEncoding.source().is_none());
+        assert!(Error::Decryption.source().is_none());
+    }
+
+    #[test]
     fn rejects_bad_pem() {
         // Not a PEM at all.
         assert_eq!(
             decrypt_pem("not pem", b"x").map(|_| ()),
-            Err(Error::BadEncoding)
+            Err(Error::Der(crate::der::Error::Pem))
         );
         // Wrong label.
         let pem = "-----BEGIN PRIVATE KEY-----\nZm9v\n-----END PRIVATE KEY-----\n";
-        assert_eq!(decrypt_pem(pem, b"x").map(|_| ()), Err(Error::BadEncoding));
+        assert_eq!(
+            decrypt_pem(pem, b"x").map(|_| ()),
+            Err(Error::Der(crate::der::Error::Pem))
+        );
     }
 
     /// `integer_to_u32` accepts every valid DER non-negative INTEGER body
@@ -1192,14 +1231,32 @@ mod tests {
         );
 
         // Negatives are rejected (high bit of the FIRST byte set).
-        assert_eq!(integer_to_u32(&[0x80]), Err(Error::BadEncoding));
-        assert_eq!(integer_to_u32(&[0xFF, 0x7F]), Err(Error::BadEncoding));
+        assert_eq!(
+            integer_to_u32(&[0x80]),
+            Err(Error::Der(crate::der::Error::Malformed))
+        );
+        assert_eq!(
+            integer_to_u32(&[0xFF, 0x7F]),
+            Err(Error::Der(crate::der::Error::Malformed))
+        );
         // Non-minimal zero padding is rejected.
-        assert_eq!(integer_to_u32(&[0x00, 0x00]), Err(Error::BadEncoding));
-        assert_eq!(integer_to_u32(&[0x00, 0x7F]), Err(Error::BadEncoding));
-        assert_eq!(integer_to_u32(&[0x00, 0x01, 0x00]), Err(Error::BadEncoding));
+        assert_eq!(
+            integer_to_u32(&[0x00, 0x00]),
+            Err(Error::Der(crate::der::Error::Malformed))
+        );
+        assert_eq!(
+            integer_to_u32(&[0x00, 0x7F]),
+            Err(Error::Der(crate::der::Error::Malformed))
+        );
+        assert_eq!(
+            integer_to_u32(&[0x00, 0x01, 0x00]),
+            Err(Error::Der(crate::der::Error::Malformed))
+        );
         // Empty body is rejected.
-        assert_eq!(integer_to_u32(&[]), Err(Error::BadEncoding));
+        assert_eq!(
+            integer_to_u32(&[]),
+            Err(Error::Der(crate::der::Error::Malformed))
+        );
         // Beyond u32::MAX: a malformed field for keyLength/ICV, but an
         // iteration count is then too high, and not too low.
         assert_eq!(
@@ -1211,7 +1268,10 @@ mod tests {
             Err(Error::ExcessiveKdfParameters)
         );
         assert_eq!(iteration_count_to_u32(&[0x00, 0x9C, 0x40]), Ok(40_000));
-        assert_eq!(iteration_count_to_u32(&[0x80]), Err(Error::BadEncoding));
+        assert_eq!(
+            iteration_count_to_u32(&[0x80]),
+            Err(Error::Der(crate::der::Error::Malformed))
+        );
     }
 
     /// An over-wide keyLength INTEGER is a malformed envelope, not a weak
