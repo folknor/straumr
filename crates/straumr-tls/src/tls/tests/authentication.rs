@@ -10,17 +10,17 @@ use crate::tls::refusal::expect::*;
 /// family - so a completed handshake pins the choice.
 #[test]
 fn local_signer_rsa_follows_the_leaf_spki_form() {
-    use crate::rsa::BoxedRsaPrivateKey;
     use crate::tls::signer::{HandshakeSigner, LocalSigner};
     use crate::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
     use alloc::sync::Arc;
     use core::sync::atomic::{AtomicUsize, Ordering};
+    use straumr_crypto::rsa::BoxedRsaPrivateKey;
 
     struct CountingEntropy(AtomicUsize);
     impl EntropySource for CountingEntropy {
-        fn try_fill(&self, dest: &mut [u8]) -> Result<(), crate::rng::RngError> {
+        fn try_fill(&self, dest: &mut [u8]) -> Result<(), straumr_crypto::rng::RngError> {
             self.0.fetch_add(1, Ordering::Relaxed);
-            crate::rng::OsRng.try_fill_bytes(dest)
+            straumr_crypto::rng::OsRng.try_fill_bytes(dest)
         }
     }
 
@@ -32,7 +32,7 @@ fn local_signer_rsa_follows_the_leaf_spki_form() {
         Time::utc(2034, 1, 1, 0, 0, 0),
     );
     let pss_leaf = Certificate::self_signed_general(
-        &CertSigner::RsaPss(&boxed, crate::hash::HashId::Sha384),
+        &CertSigner::RsaPss(&boxed, straumr_crypto::hash::HashId::Sha384),
         &name,
         &validity,
         1,

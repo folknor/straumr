@@ -2,8 +2,6 @@
 //! can only turn an accept into a refusal, which is final. No system calls, so
 //! that all of it is tested on any host.
 use super::{PlatformError, PlatformOperation, staples};
-use crate::der::Reader;
-use crate::keys::AnyPublicKey;
 use crate::signature_registry::{SignaturePolicy, SignatureRefusal, Use, operation, resolve};
 use crate::tls::pki::is_p256;
 use crate::tls::{
@@ -11,6 +9,8 @@ use crate::tls::{
 };
 use crate::x509::SignatureAlgorithmIdentifier;
 use alloc::vec::Vec;
+use straumr_crypto::der::Reader;
+use straumr_crypto::keys::AnyPublicKey;
 
 /// Judges the path a platform accepted `peer` on, as
 /// [`PathVerifier`](crate::tls::config::PathVerifier) gives it. A revocation comes
@@ -57,7 +57,7 @@ fn refused_path(
                 };
                 if issuer.is_none()
                     && is_p256(&key)
-                    && !issuers.permits_p256_below(&crate::hash::sha256(anchor))
+                    && !issuers.permits_p256_below(&straumr_crypto::hash::sha256(anchor))
                 {
                     issuer = Some(about(peer, CertificateReason::P256Issuer, cert));
                 }
@@ -129,7 +129,7 @@ struct Parts<'a> {
 
 impl<'a> Parts<'a> {
     fn of(cert: &'a [u8]) -> Option<Self> {
-        let read = || -> Result<Self, crate::der::Error> {
+        let read = || -> Result<Self, straumr_crypto::der::Error> {
             let mut outer = Reader::new(cert).read_sequence()?;
             let mut fields = outer.read_sequence()?;
             // The version is left out in the first one, and then it is the serial.
@@ -168,9 +168,9 @@ const VERSION: u8 = 0xa0;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::algorithm_oid;
-    use crate::der::{encode_bit_string, encode_sequence, oid_tlv};
     use crate::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity, oid};
+    use straumr_crypto::algorithm_oid;
+    use straumr_crypto::der::{encode_bit_string, encode_sequence, oid_tlv};
 
     fn cert(signer: &CertSigner<'_>) -> Vec<u8> {
         let name = DistinguishedName::common_name("path");
@@ -192,11 +192,12 @@ mod tests {
     /// Only what decides about the algorithms is read, whatever is around it.
     #[test]
     fn the_operation_is_worked_out_from_the_real_key() {
-        use crate::hash::HashId;
+        use straumr_crypto::hash::HashId;
         let policy = SignaturePolicy::modern();
         let p384 = crate::test_util::p384_key(b"path");
         let rsa = crate::test_util::rsa_test_key_a();
-        let rsa = crate::rsa::BoxedRsaPrivateKey::from_pkcs1_der(&rsa.to_pkcs1_der()).unwrap();
+        let rsa =
+            straumr_crypto::rsa::BoxedRsaPrivateKey::from_pkcs1_der(&rsa.to_pkcs1_der()).unwrap();
         let certs = [
             CertSigner::Ecdsa(&p384),
             CertSigner::Rsa(&rsa),
@@ -217,7 +218,7 @@ mod tests {
         assert_eq!(judged(&certs[1], &certs[0]), unknown);
         assert_eq!(judged(&certs[1], &certs[2]), unknown);
 
-        let named = |kind: &[u64]| crate::der::algorithm_identifier(kind, false);
+        let named = |kind: &[u64]| straumr_crypto::der::algorithm_identifier(kind, false);
         let spki = Parts::of(&certs[0]).unwrap().spki;
         let good = named(algorithm_oid::ECDSA_WITH_SHA256);
         for versioned in [false, true] {
@@ -225,7 +226,7 @@ mod tests {
             assert_eq!(judged(&old, &old), None);
         }
         // SHA-1, one that nothing here knows, and two that contradict each other.
-        let sha1 = crate::der::algorithm_identifier(&[1, 2, 840, 113_549, 1, 1, 5], true);
+        let sha1 = straumr_crypto::der::algorithm_identifier(&[1, 2, 840, 113_549, 1, 1, 5], true);
         let child = bare(true, &sha1, &sha1, spki);
         let refused = Some(CertificateReason::DisallowedAlgorithm);
         assert_eq!(judged(&child, &certs[1]), refused);
@@ -244,8 +245,8 @@ mod tests {
     /// identifiers have none. The verifier of this crate takes them under such a key.
     #[test]
     fn shake_signatures_count_under_a_plain_rsa_key_alone() {
-        use crate::keys::PssRestriction;
         use crate::signature_registry::AlgorithmId;
+        use straumr_crypto::keys::PssRestriction;
         let policy = SignaturePolicy::modern()
             .permit(AlgorithmId::PssShake128)
             .permit(AlgorithmId::PssShake256);
@@ -277,7 +278,8 @@ mod tests {
         let mut fields = Reader::new(&spki).read_sequence().unwrap();
         fields.read_element().unwrap();
         let point = fields.read_element().unwrap();
-        let signature = crate::der::algorithm_identifier(algorithm_oid::ECDSA_WITH_SHA256, false);
+        let signature =
+            straumr_crypto::der::algorithm_identifier(algorithm_oid::ECDSA_WITH_SHA256, false);
         let has_key = |algorithm: &[u8]| {
             let spki = encode_sequence(&[algorithm, point].concat());
             let cert = bare(true, &signature, &signature, &spki);

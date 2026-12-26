@@ -23,16 +23,16 @@ or a slow test in a library's unit tests.
   every feature cannot run a test of a build without one. `proxy-without-pac`
   runs the few about proxy scripts without an engine.
 - **CPU levels.**
-  The TLS unit tests run their known answers at every CPU capability level
+  The unit tests of `straumr-crypto` run their known answers at every CPU capability level
   themselves, once per distinct dispatch. Two filtered lanes check that the
   process-wide mask reaches the detector.
-- **What the TLS layers get from the cryptography below them** can only be seen in a
+- **What the TLS layers get from `straumr-crypto`** can only be seen in a
   build with `--cfg straumr_probe`. Three lanes run the few tests of it, one with the
   CPU as it is and two masked. They share one build, with a target directory of its own.
 - **Local test defaults.** An unqualified `brokkr test` selects
   `straumr-server`. The dev profile optimizes dependencies at level 2, and
-  `straumr-tls` at level 1, to reduce test execution time. Its tests run
-  whole suites of cryptographic vectors. Overflow checks and debug
+  `straumr-crypto` and `straumr-tls` at level 1, to reduce test execution time. Their tests
+  run whole suites of cryptographic vectors and many handshakes. Overflow checks and debug
   assertions stay on.
 - **A test stays far below the limit.** brokkr ends a test after 20 seconds on
   every host, however old, so one that computes should take about 5 on a
@@ -51,7 +51,7 @@ or a slow test in a library's unit tests.
 - **Instruments are `#[ignore]`d at the source.** Benchmarks, CPU
   measurements, table generators, soaks and million-iteration vectors carry
   `#[ignore = "..."]` with the reason and stay runnable by name, e.g.
-  `brokkr test -p straumr-tls rfc7748_iterated_million`. Plain `brokkr check`
+  `brokkr test -p straumr-crypto rfc7748_iterated_million`. Plain `brokkr check`
   runs no ignored test. There is no `include_ignored` gate profile, so no
   skip list is needed; one that adds it must skip these by full name.
 - **The gate needs no internet.** Every test against a public host

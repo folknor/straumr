@@ -1,15 +1,15 @@
 //! RFC 9881 through the algorithm-independent X.509 interfaces.
 use super::*;
-use crate::der::{
-    encode_bit_string, encode_context, encode_integer, encode_octet_string, encode_sequence,
-    pem_encode, pkcs8::pbes2,
-};
-use crate::keys::{AnyPrivateKey, AnyPublicKey, Pkcs8ReadOptions};
-use crate::mldsa::{ParameterSet, PrivateKey};
-use crate::rng::{CryptoRng, HmacDrbg, RngCore, RngError};
 use crate::signature_registry::{self, AlgorithmId, SignaturePolicy, Use, find_by_id, find_by_oid};
 use crate::tls::{CertificatePolicy, CertificateReason, CrlStore, RootCertStore, StoreError};
 use ocsp::OcspCheckError;
+use straumr_crypto::der::{
+    encode_bit_string, encode_context, encode_integer, encode_octet_string, encode_sequence,
+    pem_encode, pkcs8::pbes2,
+};
+use straumr_crypto::keys::{AnyPrivateKey, AnyPublicKey, Pkcs8ReadOptions};
+use straumr_crypto::mldsa::{ParameterSet, PrivateKey};
+use straumr_crypto::rng::{CryptoRng, HmacDrbg, RngCore, RngError};
 
 const SETS: [(ParameterSet, AlgorithmId); 3] = [
     (ParameterSet::MlDsa44, AlgorithmId::MlDsa44),
@@ -21,7 +21,7 @@ fn validity() -> Validity {
     Validity::new(Time::from_unix(1), Time::from_unix(1000))
 }
 
-fn rng() -> HmacDrbg<crate::hash::Sha256> {
+fn rng() -> HmacDrbg<straumr_crypto::hash::Sha256> {
     crate::test_util::drbg(b"RFC 9881", b"keys")
 }
 
@@ -79,7 +79,7 @@ fn containers_preserve_the_set_and_the_strict_public_field() {
             .unwrap()
         };
         let bits = key.public_key().as_bytes();
-        let implicit = crate::der::encode_tlv(0x81, &[&[0][..], bits].concat());
+        let implicit = straumr_crypto::der::encode_tlv(0x81, &[&[0][..], bits].concat());
         let explicit = encode_context(1, &encode_bit_string(bits));
         let AnyPrivateKey::MlDsa(read) = load(&encrypt(&container(implicit))).unwrap() else {
             panic!()
@@ -118,7 +118,7 @@ fn registry_checks_the_set_even_without_policy() {
             assert_eq!(policy.permits(Use::Chain, entry, &public), set == other);
             assert!(entry.verify(&public, b"changed", &sig).is_err());
             assert!(
-                SignatureAlgorithmIdentifier::from_der(&crate::der::algorithm_identifier(
+                SignatureAlgorithmIdentifier::from_der(&straumr_crypto::der::algorithm_identifier(
                     other.oid(),
                     true
                 ))
@@ -305,7 +305,7 @@ fn an_unreadable_key_usage_is_a_fault_of_mldsa_issuers_only() {
     let unreadable = Extension {
         oid: oid::KEY_USAGE.to_vec(),
         critical: true,
-        value: crate::der::encode_tlv(crate::der::tag::BIT_STRING, &[0xff, 0x80]),
+        value: straumr_crypto::der::encode_tlv(straumr_crypto::der::tag::BIT_STRING, &[0xff, 0x80]),
     };
     for (issuer, judged) in [
         (CertSigner::Ecdsa(&ec), false),

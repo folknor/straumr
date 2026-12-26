@@ -2,19 +2,19 @@
 use super::{
     CertSigner, Certificate, DistinguishedName, Error, KeyUsageBits, Validity, extension, oid,
 };
-use crate::mldsa::{ParameterSet, PrivateKey};
-use crate::{
+use alloc::{string::ToString, vec, vec::Vec};
+use core::net::Ipv4Addr;
+use straumr_crypto::mldsa::{ParameterSet, PrivateKey};
+use straumr_crypto::{
     ec::{BoxedEcdsaPrivateKey, CurveId},
     rng::{CryptoRng, OsRng, RngCore},
 };
-use alloc::{string::ToString, vec, vec::Vec};
-use core::net::Ipv4Addr;
 
 impl Certificate {
     #[cfg(test)]
     /// SAN-bearing server fixture. The CN alone is never a TLS identity.
     pub(crate) fn rsa_server_cert(
-        key: &crate::rsa::BoxedRsaPrivateKey,
+        key: &straumr_crypto::rsa::BoxedRsaPrivateKey,
         name: &crate::x509::DistinguishedName,
         validity: &crate::x509::Validity,
         host: &str,

@@ -16,8 +16,8 @@ use std::{
 };
 
 use super::HelperEnvironment;
+use straumr_crypto::Zeroizing;
 use straumr_http::Cutoff;
-use straumr_tls::Zeroizing;
 
 static READERS: async_lock::Semaphore = async_lock::Semaphore::new(helper::READERS);
 

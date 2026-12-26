@@ -78,7 +78,7 @@ Why this line and not a simpler one:
 
 ### The interface
 
-Operations, and not the present `pub(crate)` items made public. The full list is in the handoff of slice 5:
+Operations, and not the `pub(crate)` items of before made public:
 
 - An AEAD with its key types: key, 96-bit nonce, detached tag, seal, open. It gives the
   input back unchanged if the tag is wrong. Which kernel runs, CBC and nonces of other lengths stay private.
@@ -183,23 +183,7 @@ Done, see "Handoff".
 
 ### Slice 7: the move
 
-- **Covers, in one commit:** `crates/straumr-crypto` with its sources, vectors and tools; callers in all
-  crates and `devtools`; `straumr-proxy` takes the digests from it, and the feature
-  `legacy-digests` goes along; `pub use straumr_crypto;` in `straumr-tls`, as the family does
-  for whole crates that are in its signatures.
-- **And what goes by path or name:** `NOTICE` and `LICENSES/` divided by what each crate holds; `CPU.md`; README and doctests;
-  text rules, sweeps and package lists in `brokkr.toml`; `[profile.dev.package]`, which needs an entry
-  for the new crate, as `"*"` leaves out members of the workspace; `scripts/check_vectors.py`,
-  `check_tls_evidence.py`, `ci_required_tests.py`, which name `straumr-tls`; the workflows; the bench
-  report of kernels; the fuzz targets; the tables in `AGENTS.md` and `README.md`; `docs/`,
-  `reference/releasing.md` and `CHANGELOG.md`. The import that a wasm host provides is called
-  `straumr_tls.random_get` and gets the name of the new crate.
-- **Not:** make an item public because the compiler asks for it. It is either on the list of slice 5, or
-  belongs to the other side. `#[doc(hidden)]` is no way out. If the list grows by more than a few
-  items, stop, take back your own uncommitted changes and report: that is evidence against the split.
-- **Done when:** the gate and `brokkr check --script release` pass (the second on the clean tree after the commit);
-  the clippy sweeps `windows-all`, `macos-all`, `aarch64` and `riscv64` pass or their absence is reported;
-  the crypto suite runs by itself; no test is missing against slice 6.
+Done, see "Handoff".
 
 ### Slice 8: left out
 
@@ -234,8 +218,8 @@ Nothing depends on it. Leave it out if the time or the answer is lacking.
 The hygiene entries whose code moves are not solved by this, and are easier in the new crate:
 randomness (CRY-001, CRY-004 to CRY-006, SHR-002), kernels (CRY-015, CRY-025, CRY-030, PERF-001), constant time and
 wiping (CRY-027, CRY-057), big integers (CRY-065, where `bignum` can become mostly private), RSA
-(CRY-047, CRY-060, CRY-066), curves (CRY-068 to CRY-072), shape (CRY-056, CRY-059, CRY-067). Their paths
-change with slice 7. Entries that meet the border: BUG-016, CRY-033, TLS-001, TLS-002, TLS-005, TLS-008, TLS-022, TLS-023.
+(CRY-047, CRY-060, CRY-066), curves (CRY-068 to CRY-072), shape (CRY-056, CRY-059, CRY-067). `hygiene-crypto.md`
+gives their paths in the new crate. Entries that meet the border: BUG-016, CRY-033, TLS-001, TLS-002, TLS-005, TLS-008, TLS-022, TLS-023.
 SHR-001 (a base crate) and wiping in `straumr-http-core` and `straumr-sftp` (SHR-024) are questions
 of their own: neither crate should depend on all of the cryptography only to wipe a buffer.
 
@@ -439,57 +423,11 @@ head of the schedule.
 
 **Commit:** one, the one that adds this section. It is the last of slices 1 to 5.
 
-**How the list was made.** `crypto-split-border.py` beside this file adds an example that is compiled from the modules above
-alone, against the library. To an example the library is another crate, so the compiler names whatever
-crosses the border and is not public. With `--closed` it finds the items below and no others. With the items made public, which
-the script does for the time of the run, the upper half compiles against the lower one without an error or a warning. That covers Linux on
-x86-64 with all features. The files that only Windows and macOS compile were read: they name `hash::sha1`,
-`hash::sha256`, `der::Reader`, `der::Error` and `keys::AnyPublicKey`, all public. Tests were not covered then, and are since slice 6.
-
-**What crosses and is not public yet.** All of it stays `pub(crate)` until slice 7, with documentation meant for the public.
-
-| Item | Who needs it, and why it is this |
-|---|---|
-| `cipher`: `Aead`, `AeadAlgorithm`, `AeadKey`, `Nonce96`, `AeadTag`, `AeadError` | The record layers and the key schedule. The operation, with no cipher in it |
-| `cipher::aes_gcm_accelerated` | The order of the suites if none is configured |
-| `ct::last_nonzero` | The padding of a TLS 1.3 record |
-| `Hmac::mac_parts` | The PRF of TLS 1.2, which keys once and computes many MACs over several parts |
-| `hash::with_digest!` | The registry, the handshake signatures and `CertSigner` get from a `HashId` to a function that is generic over the digest. A function cannot do that, since it would take a generic closure |
-| `BoxedRsaPublicKey::fits_pkcs1v15`, `PssSpec::fits` | The registry and the choice of a scheme leave out what a short modulus has no room for |
-| `PssSpec::sign_with_salt` | `CertSigner`, whose signatures come out the same every time |
-| `RsaPolicy::GENERATION` | An assertion at compile time that holds `SignaturePolicy::MAX_RSA_BITS` to what key generation makes |
-| `PssParams::decode`, `encode` | The parameters stand in the `AlgorithmIdentifier` of a signature as in that of a key |
-| `keys::spki_key_bits` | Key identifiers, and the issuer's key hash of OCSP, are digests of these bytes |
-| `rng::platform_source` | The configuration has to know whether there is a source, to ask for one if not |
-| `ParameterSet::oid` (`const`), `from_oid` | The registry, the handshake signatures and `CertSigner`: ML-DSA has one identifier for keys and signatures |
-| `BoxedEcPublicKey::compressed_spki_der` | The distrust list of `RootCertStore` |
-| `BoxedEcdhPrivateKey::curve` | The key exchange has to know the group of its own share. The other two key types have it in public |
-| `der::algorithm_identifier` | `CertSigner`: the identifiers with `NULL` or without parameters |
-| `der::encode_unsigned` | The two counts of `policyConstraints`, each an `INTEGER` under an IMPLICIT tag |
-| `der::is_canonical_oid` | The identifiers in a `registeredID` and an `otherName`, which may have an arc beyond 64 bits. `parse_oid` refuses those |
-| `der::is_canonical_bit_string` | A `BIT STRING` whose last bits are unused, which the readers of keys refuse |
-| `der::integer_magnitude` | A serial number, of which equal ones have to compare equal |
-| `der::unsigned_u32` | `pathLenConstraint` and the counts of policies: one that is too large counts as the largest, one that is no DER is refused |
-| `Reader::only_sequence` | Nearly every structure of X.509: one `SEQUENCE` and nothing behind it |
-| `Reader::read_set_of`, `read_tagged_set_of` | Names, and the attributes of a request, which are under an IMPLICIT tag. They hold the order that DER prescribes |
-| `Reader::skip_unknown` | The value of an `otherName`, which may have a high tag number. It is passed over with its form checked |
-
-The ten of `der` were looked at one by one. Each asks a question about DER and none knows of X.509, and a second reading of DER
-above would be worse. `parse.rs` and its neighbours keep what is about certificates.
-
-**What crosses and is public already:**
-
-- `algorithm_oid`, all of it.
-- `der`: `Reader`, `Error`, `tag`, `parse_oid`, `oid_tlv`, `pem_decode`, `pem_encode`, and the writers `encode_bit_string`, `encode_boolean`, `encode_context`,
-  `encode_enumerated`, `encode_integer`, `encode_null`, `encode_octet_string`, `encode_oid`, `encode_sequence`, `encode_string` and `encode_tlv`: certificates are DER.
-- `keys`: `AnyPublicKey`, `AnyPrivateKey`, `PssParams`, `PssRestriction`, `PublicKeyError`: the keys of certificates.
-- `ec`: `BoxedEcPublicKey`, `BoxedEcdsaPrivateKey`, `BoxedEcdsaSignature`, `BoxedEcdhPrivateKey`, `CurveId`, `Error`, `x25519`; `mlkem`, both sizes
-  of the three types; `mldsa`: `ParameterSet` and `PrivateKey`: signatures and key exchange.
-- `rsa`: both keys, `PssSpec`, `PssSalt`, `PssHasher`, `Mgf1Scheme`, `ShakeScheme`, `RsaPolicy`, `Error`: the entries of the registry, and which sizes a use allows.
-- `hash`: `Digest`, `IdentifiedDigest`, `HashId`, `Hmac`, `HmacKey`, the hashers and the functions `sha1` to `sha512`; `kdf`: `Prk`, `hkdf_extract`, `hkdf_expand`:
-  transcripts, the key schedule, fingerprints.
-- `rng`: `EntropySource`, `RngCore`, `CryptoRng`, `RngError`, `OsRng`, and `HmacDrbg` for the salt of `CertSigner` and the nonces of handshake signatures.
-- `ct::ConstantTimeEq`, and at the root `Choice`, `SharedSecret`, `Zeroize`, `ZeroizeOnDrop` and `Zeroizing`.
+**What crosses.** Two tables stood here: 32 names that crossed the border and were not public yet, each with the reason, and those that
+were public already. A script made them, `crypto-split-border.py`, which compiled the modules above against the library as another crate would.
+Slice 7 made the 32 public, and since then the compiler does this work. What each is for stands in its documentation in
+`straumr-crypto`. The ten of `der` were looked at one by one. Each asks a question about DER and none knows of X.509, and a second
+reading of DER above would be worse.
 
 **Contracts:**
 
@@ -523,12 +461,11 @@ No bench was run.
 **Left for others:**
 
 - Slice 6: `sign_with_salt` lets `deterministic_pss_issuance_does_not_repeat_the_blinding` be asked below, without a `CertSigner`.
-- Slice 7: open what the first table names, which is `OPEN` in the script, in the module and in the `pub(crate) use` that hands it on.
+- Slice 7: open the 32 names, in the module and in the `pub(crate) use` that hands each on.
   `with_digest!` needs `#[macro_export]`, which also puts it at the root of the crate. The modules above that write
   `crate::zeroize::` (`tls/crypto/sign.rs`, `tls/secret.rs`, `tls/keylog.rs`) take the names from the root, so
-  `zeroize` stays private. The table has 32 names, and the plan had foreseen all kinds of them but `RsaPolicy::GENERATION` and
+  `zeroize` stays private. The plan had foreseen all kinds of them but `RsaPolicy::GENERATION` and
   `BoxedEcdhPrivateKey::curve`. Measure "much larger" against that.
-- `crypto-split-border.py` and this list go once the compiler does the work.
 
 ### Slice 6
 
@@ -603,3 +540,39 @@ was run on another platform. No bench was run.
 - Slice 7: `scripts/ci_required_tests.py`, the three `tls-probe` lanes and the workflows name `straumr-tls`, whose target `probe` stays. `rustflags`
   reach every crate, so the cfg reaches `straumr-crypto` as a dependency. The testdata of RSA is read by both halves. `crypto-split-tests.py` counts every
   other `tls-` lane as the library of straumr-tls.
+
+### Slice 7
+
+**Commit:** one, the one that adds this section.
+
+**Shape.** `crates/straumr-crypto` has the sources, vectors, converters and `CPU.md`. Its public interface is what was public before, the
+32 names of slice 5 and no others, and under their cfgs `bench` and `probe`. The compiler asked for nothing else, on Linux, Windows, macOS, AArch64 and RISC-V, tests
+included. `with_digest!` is at the root alone. Whoever names an item of the crate depends on it, and `straumr-http`, `straumr-proxy` and
+`straumr_server::tls` hand it on beside `straumr_tls`, since each has a trait or an error of it in a signature. `straumr-ws` does not.
+
+**One copy of what both halves test with.** `src/test_util.rs` of straumr-crypto is compiled into the unit tests of straumr-tls by `#[path]`. It writes
+`straumr_crypto::`, which in its own crate is an `extern crate self` under `cfg(test)`. The four RSA keys that both read are in the test data of straumr-crypto. A
+crate of helpers was turned down: the unit tests of straumr-crypto are another compilation of it, whose types such a crate would not have.
+
+**Contracts:**
+
+- `legacy-digests` is a feature of `straumr-crypto`, and `straumr-tls` has none that leads to it. The import of a wasm host is `straumr_crypto.random_get`.
+- `STRAUMR_TEST_CPU` no longer reaches the unit tests of straumr-tls, which link the cryptography as anybody does. No lane relied on that. The probe does what it did.
+- Under `straumr_probe` its functions can be reached through `cipher` and `rsa` too. That was left, since hiding them would change the visibility of modules in every build.
+- The two text rules on the direction are gone. The compiler holds the direction and rustdoc the links; prose is nobody's.
+  The rules on kernels are called `crypto-*`. Those on asking the CPU, on barriers, on attributed kernels and on empty predicates cover both crates.
+- `scripts/check_vectors.py` checks each crate's test data against its own sources, so a file here that only TLS reads is reported. The script check is called `fixtures`.
+- The limits of RSA in the signature policy are in `HANDSHAKE.md`, those of the parsers in `CPU.md`.
+
+**Tests:** none is missing, renamed or given another `cfg`. In `all` it is 1933 as after slice 6, 697 in straumr-crypto and 1236 in straumr-tls, with their names.
+The masked lanes are `crypto-portable-cpu` and `crypto-sandybridge-cpu` now, with the same two tests. The doctests are those of before
+and three more: `with_digest!` and two of the new README.
+
+**Checks:** a full `brokkr check` passed, 5498 tests, and `brokkr check -p straumr-crypto` by itself. The clippy sweeps `windows-all`, `macos-all`, `aarch64` and
+`riscv64` are clean, and `windows` and `macos` with `--env "RUSTFLAGS=--cfg straumr_probe"`. `brokkr check --script release` runs on the clean tree
+after the commit. No workflow was started and no bench was run. Nothing was published, and whether the name is free on crates.io was not looked up.
+
+**Left for others:**
+
+- Slice 9: `straumr-ws` depends on both crates. What it still needs of `straumr-tls` without `dial` is `tls::Error::of` in `src/opening.rs`.
+- `crypto-split-tests.py` and `crypto-split-tests-A.txt` have done their work and can go with this file.

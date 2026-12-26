@@ -7,12 +7,6 @@
 //! whose `verify(key, message, signature)` uses the parsed key and delegates
 //! to the underlying primitive.
 
-#[cfg(test)]
-use crate::ec::CurveId;
-use crate::hash::{HashId, Sha256};
-use crate::keys::{AnyPublicKey, PssRestriction};
-use crate::rng::{CryptoRng, RngCore};
-use crate::rsa::{BoxedRsaPrivateKey, Mgf1Scheme, PssSalt, PssSpec};
 use crate::signature_registry::{
     SignaturePolicy, Use, find_by_id, find_by_tls_scheme, operation, rsa_fits,
 };
@@ -20,9 +14,15 @@ use crate::tls::Error;
 use crate::tls::codec::SignatureScheme;
 use crate::tls::{ProtocolVersion, SigningKey};
 use crate::x509::{Certificate, Error as X509Error};
-use crate::zeroize::Zeroizing;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use straumr_crypto::Zeroizing;
+#[cfg(test)]
+use straumr_crypto::ec::CurveId;
+use straumr_crypto::hash::{HashId, Sha256};
+use straumr_crypto::keys::{AnyPublicKey, PssRestriction};
+use straumr_crypto::rng::{CryptoRng, RngCore};
+use straumr_crypto::rsa::{BoxedRsaPrivateKey, Mgf1Scheme, PssSalt, PssSpec};
 
 /// The 64 `0x20` (space) octets that prefix the signed content (RFC 8446
 /// §4.4.3), guarding against cross-protocol signature reuse.
@@ -76,12 +76,12 @@ fn sign_rsa_pss<R: RngCore + CryptoRng>(
     rng: &mut R,
 ) -> Result<Vec<u8>, Error> {
     let hash = rsa_pss_digest(scheme).ok_or(Error::UnsupportedKeyType)?;
-    crate::hash::with_digest!(hash, D => {
+    straumr_crypto::with_digest!(hash, D => {
         PssSpec::<Mgf1Scheme<D>>::new(PssSalt::Digest).sign(key, content, rng)
     })
     .map_err(|error| match error {
-        crate::rsa::Error::Entropy(error) => Error::Entropy(error),
-        crate::rsa::Error::InvalidKey => Error::OwnSignatureInvalid,
+        straumr_crypto::rsa::Error::Entropy(error) => Error::Entropy(error),
+        straumr_crypto::rsa::Error::InvalidKey => Error::OwnSignatureInvalid,
         _ => Error::HandshakeFailure,
     })
 }
@@ -118,13 +118,12 @@ fn sign_rsa_tls12<R: RngCore + CryptoRng>(
         SignatureScheme::RSA_PKCS1_SHA512 => HashId::Sha512,
         _ => return sign_rsa_pss(key, scheme, content, rng),
     };
-    crate::hash::with_digest!(hash, D => key.sign_pkcs1v15_with_rng::<D, _>(content, rng)).map_err(
-        |error| match error {
-            crate::rsa::Error::Entropy(error) => Error::Entropy(error),
-            crate::rsa::Error::InvalidKey => Error::OwnSignatureInvalid,
+    straumr_crypto::with_digest!(hash, D => key.sign_pkcs1v15_with_rng::<D, _>(content, rng))
+        .map_err(|error| match error {
+            straumr_crypto::rsa::Error::Entropy(error) => Error::Entropy(error),
+            straumr_crypto::rsa::Error::InvalidKey => Error::OwnSignatureInvalid,
             _ => Error::HandshakeFailure,
-        },
-    )
+        })
 }
 
 /// The client borrows the configured entropy source only while creating
@@ -157,7 +156,7 @@ pub(crate) enum LeafRsaForm {
     /// `rsaEncryption`.
     RsaEncryption,
     /// `id-RSASSA-PSS`, including any RFC 4055 parameter restrictions.
-    RsaPss(crate::keys::PssRestriction),
+    RsaPss(straumr_crypto::keys::PssRestriction),
     /// Not an RSA key, or no parseable leaf: nothing to bind (a chain that
     /// does not parse fails the handshake for its own reasons).
     Other,
@@ -173,7 +172,7 @@ fn leaf_rsa_form(chain: &[Vec<u8>]) -> LeafRsaForm {
     };
     // Only the key's form is read, so a small (legacy) RSA key is classified
     // too; whether it may sign is the signature policy's call.
-    match cert.subject_public_key_with_rsa_policy(&crate::rsa::RsaPolicy::LEGACY) {
+    match cert.subject_public_key_with_rsa_policy(&straumr_crypto::rsa::RsaPolicy::LEGACY) {
         Ok(AnyPublicKey::Rsa(_)) => LeafRsaForm::RsaEncryption,
         Ok(AnyPublicKey::RsaPss(_, restriction)) => LeafRsaForm::RsaPss(restriction),
         Ok(AnyPublicKey::Ecdsa(_) | AnyPublicKey::X25519(_) | AnyPublicKey::MlDsa(_)) | Err(_) => {
@@ -246,7 +245,7 @@ impl SigningKey {
             }
             Self::Ecdsa(key) => alloc::vec![crate::signature_registry::ecdsa_scheme(key.curve())],
             Self::MlDsa(key) => {
-                use crate::mldsa::ParameterSet;
+                use straumr_crypto::mldsa::ParameterSet;
                 alloc::vec![match key.parameter_set() {
                     ParameterSet::MlDsa44 => SignatureScheme::MLDSA44,
                     ParameterSet::MlDsa65 => SignatureScheme::MLDSA65,
@@ -344,7 +343,7 @@ pub(crate) fn sign_client_certificate_verify(
             let mut context = b"TLS client CertificateVerify".to_vec();
             context.extend_from_slice(&version.as_u16().to_be_bytes());
             context.extend_from_slice(&scheme.0.to_be_bytes());
-            crate::rng::HmacDrbg::<Sha256>::new(&seed.0[..], &[], &context)
+            straumr_crypto::rng::HmacDrbg::<Sha256>::new(&seed.0[..], &[], &context)
         })
         .transpose()
         .map_err(Error::Entropy)?;
@@ -381,7 +380,7 @@ pub(crate) fn verify_signature(
     match find_by_id(algorithm).verify(key, message, signature) {
         Ok(()) => Ok(()),
         Err(X509Error::UnsupportedAlgorithm) => Err(Error::PeerMisbehaved),
-        Err(X509Error::Malformed | X509Error::Ec(crate::ec::Error::Malformed)) => {
+        Err(X509Error::Malformed | X509Error::Ec(straumr_crypto::ec::Error::Malformed)) => {
             Err(Error::Decode)
         }
         Err(_) => Err(Error::DecryptError),
@@ -398,8 +397,8 @@ pub(crate) fn key_fits_ecdhe_ecdsa(key: &AnyPublicKey) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hash::{Digest, Sha256, Sha384};
     use crate::x509::Certificate;
+    use straumr_crypto::hash::{Digest, Sha256, Sha384};
     use straumr_test_support::from_hex_vec;
 
     const TLS12: ProtocolVersion = ProtocolVersion::TLSv1_2;
@@ -435,9 +434,9 @@ mod tests {
     /// algorithm.
     #[test]
     fn every_server_key_type_round_trips_certificate_verify() {
-        use crate::ec::BoxedEcdsaPrivateKey;
-        use crate::keys::AnyPublicKey;
-        use crate::rsa::BoxedRsaPrivateKey;
+        use straumr_crypto::ec::BoxedEcdsaPrivateKey;
+        use straumr_crypto::keys::AnyPublicKey;
+        use straumr_crypto::rsa::BoxedRsaPrivateKey;
 
         let mut rng = crate::test_util::drbg(b"cv-all-keys", b"nonce");
         let content = certificate_verify_content(true, &[0x5a; 32]);
@@ -505,7 +504,7 @@ mod tests {
                 SigningKey::Rsa(rsa.clone()),
                 AnyPublicKey::RsaPss(
                     rsa.public_key().clone(),
-                    crate::keys::PssRestriction::Unrestricted
+                    straumr_crypto::keys::PssRestriction::Unrestricted
                 ),
                 SignatureScheme::RSA_PSS_PSS_SHA256,
             ),
@@ -513,7 +512,7 @@ mod tests {
                 SigningKey::Rsa(rsa.clone()),
                 AnyPublicKey::RsaPss(
                     rsa.public_key().clone(),
-                    crate::keys::PssRestriction::for_hash(HashId::Sha384),
+                    straumr_crypto::keys::PssRestriction::for_hash(HashId::Sha384),
                 ),
                 SignatureScheme::RSA_PSS_PSS_SHA384,
             ),
@@ -521,7 +520,7 @@ mod tests {
                 SigningKey::Rsa(rsa.clone()),
                 AnyPublicKey::RsaPss(
                     rsa.public_key().clone(),
-                    crate::keys::PssRestriction::for_hash(HashId::Sha512),
+                    straumr_crypto::keys::PssRestriction::for_hash(HashId::Sha512),
                 ),
                 SignatureScheme::RSA_PSS_PSS_SHA512,
             ),
@@ -579,7 +578,7 @@ mod tests {
             for (_, other_pk, other_scheme) in &cases {
                 let unrestricted_pss = matches!(
                     other_pk,
-                    AnyPublicKey::RsaPss(_, crate::keys::PssRestriction::Unrestricted)
+                    AnyPublicKey::RsaPss(_, straumr_crypto::keys::PssRestriction::Unrestricted)
                 );
                 if other_scheme != want_scheme && !(unrestricted_pss && scheme.is_rsa_pss_pss()) {
                     assert!(
@@ -601,8 +600,8 @@ mod tests {
     /// check is what separates them, as `PeerMisbehaved`.
     #[test]
     fn rsa_pss_scheme_families_are_tied_to_the_spki_form() {
-        use crate::keys::PssRestriction;
-        use crate::rsa::BoxedRsaPrivateKey;
+        use straumr_crypto::keys::PssRestriction;
+        use straumr_crypto::rsa::BoxedRsaPrivateKey;
 
         let mut rng = crate::test_util::drbg(b"cv-pss-forms", b"nonce");
         let content = certificate_verify_content(true, &[0x5a; 32]);
@@ -718,9 +717,9 @@ mod tests {
     /// restriction's digest.
     #[test]
     fn leaf_spki_form_binds_the_rsa_pss_family() {
-        use crate::keys::PssRestriction;
-        use crate::rsa::BoxedRsaPrivateKey;
         use crate::x509::{CertSigner, DistinguishedName, Time, Validity};
+        use straumr_crypto::keys::PssRestriction;
+        use straumr_crypto::rsa::BoxedRsaPrivateKey;
 
         let rsa = crate::test_util::rsa_test_key_a();
         let rsa = BoxedRsaPrivateKey::from_pkcs1_der(&rsa.to_pkcs1_der()).unwrap();
@@ -767,7 +766,8 @@ mod tests {
         .to_der()
         .to_vec();
         let mut rng = crate::test_util::drbg(b"leaf-form-ec", b"nonce");
-        let ec = crate::ec::BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+        let ec = straumr_crypto::ec::BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng)
+            .unwrap();
         let ec_leaf = Certificate::self_signed_general(
             &CertSigner::Ecdsa(&ec),
             &name,
@@ -844,7 +844,7 @@ mod tests {
         );
         assert_eq!(permitted(LeafRsaForm::Other), all);
 
-        let mut params = crate::keys::PssParams::for_hash(HashId::Sha256);
+        let mut params = straumr_crypto::keys::PssParams::for_hash(HashId::Sha256);
         let accepts = |params| {
             leaf_permits_scheme(
                 LeafRsaForm::RsaPss(PssRestriction::Restricted(params)),
@@ -1012,8 +1012,8 @@ mod tests {
         // 512 bits: too small for any PSS digest-length salt and for the
         // SHA-384/512 DigestInfo, but `rsa_pkcs1_sha256` fits (64 ≥ 62).
         let small = BoxedRsaPrivateKey::from_pkcs8_pem_with_policy(
-            include_str!("../../../testdata/rsa512_selfsigned_key.pem"),
-            &crate::rsa::RsaPolicy::LEGACY,
+            include_str!("../../../../straumr-crypto/testdata/rsa512_selfsigned_key.pem"),
+            &straumr_crypto::rsa::RsaPolicy::LEGACY,
         )
         .unwrap();
         assert_eq!(
@@ -1021,7 +1021,7 @@ mod tests {
             Some(SignatureScheme::RSA_PKCS1_SHA256)
         );
         assert_eq!(choose(&small, &s(&[0x0804, 0x0601])), None);
-        let small_cert = crate::der::pem_decode(
+        let small_cert = straumr_crypto::der::pem_decode(
             include_str!("../../../testdata/rsa512_selfsigned_cert.pem"),
             "CERTIFICATE",
         )
@@ -1045,7 +1045,7 @@ mod tests {
 
     #[test]
     fn tls12_rsa_scheme_prefers_pss_then_pkcs1() {
-        use crate::keys::AnyPublicKey;
+        use straumr_crypto::keys::AnyPublicKey;
         let s = |v: &[u16]| v.iter().map(|&c| SignatureScheme(c)).collect::<Vec<_>>();
         let rsa = crate::test_util::rsa_test_key_a();
         let rsa = BoxedRsaPrivateKey::from_pkcs1_der(&rsa.to_pkcs1_der()).unwrap();

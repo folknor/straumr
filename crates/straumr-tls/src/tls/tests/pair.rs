@@ -2,8 +2,8 @@
 //! Failure tests may inspect both the local error and the delivered alert.
 use super::conn::{ClientConnection, ClientConnection12, ServerConnection, ServerConnection12};
 use super::{Connection, Error};
-use crate::{hash::Sha256, rng::HmacDrbg};
 use alloc::vec::Vec;
+use straumr_crypto::{hash::Sha256, rng::HmacDrbg};
 
 pub(super) trait Endpoint {
     const ROUNDS: usize = 16;

@@ -4,7 +4,7 @@ use crate::{
     Credentials, Proxy,
     auth::{Exchange, LoginError as Error, LoginPolicy, LoginProvider, LoginScheme, Proof},
 };
-use straumr_tls::{
+use straumr_crypto::{
     Zeroizing,
     hash::{
         Digest, Hmac, HmacKey,

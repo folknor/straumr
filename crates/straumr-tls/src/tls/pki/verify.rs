@@ -30,7 +30,6 @@ use super::{
     CrlStore, IssuerPolicy,
     search::{ChainPurpose, CheckTime, Verifier},
 };
-use crate::keys::AnyPublicKey;
 use crate::signature_registry::{self, SignaturePolicy, Use};
 use crate::tls::config::NameCheck;
 use crate::tls::conn::peer::{Trust, verify_client};
@@ -38,6 +37,7 @@ use crate::tls::{CertificateError, Error, ReferenceName};
 use crate::x509::cert::{CertFields, ParsedCert};
 use crate::x509::{CaStatus, Certificate, KeyUsageBit, Time, cert::CaRole};
 use alloc::vec::Vec;
+use straumr_crypto::keys::AnyPublicKey;
 
 /// The result of a successful chain verification.
 #[derive(Debug)]
@@ -281,13 +281,13 @@ impl CertificatePolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::algorithm_oid;
     use crate::test_util::{rsa_test_key_a, rsa_test_key_b};
     use crate::tls::pki::test_support::*;
     use crate::tls::pki::verify_hostname;
     use crate::tls::refusal::expect::*;
     use crate::x509::{Certificate, DistinguishedName, Time};
     use crate::x509::{Validity, oid};
+    use straumr_crypto::algorithm_oid;
     use straumr_test_support::from_hex_vec;
     #[test]
     fn rfc8448_self_signed_anchor() {
@@ -329,7 +329,7 @@ mod tests {
         let name = DistinguishedName::common_name("namesake");
         let cert = Certificate::self_signed(&rsa, &name, &validity(), 1, true).unwrap();
         let other = AnyPublicKey::Ecdsa(crate::test_util::p384_key(b"namesake").public_key());
-        let x25519 = crate::ec::X25519PublicKey::from_bytes([9; 32]);
+        let x25519 = straumr_crypto::ec::X25519PublicKey::from_bytes([9; 32]);
         let modern = SignaturePolicy::modern();
 
         let fields = Certificate::decode_checked(cert.to_der()).unwrap().fields;
@@ -943,8 +943,8 @@ mod tests {
 
     #[test]
     fn excluded_curves_are_no_keys_for_any_use() {
-        use crate::der::{encode_bit_string, encode_sequence, oid_tlv};
         use crate::x509::oid;
+        use straumr_crypto::der::{encode_bit_string, encode_sequence, oid_tlv};
         for curve in [
             oid::SECP256K1,
             oid::SM2_P256V1,
@@ -973,14 +973,14 @@ mod tests {
     /// policy refuses (SHA-1 is in the registry, not on the whitelist).
     #[test]
     fn legacy_sha1_chain_only_under_opt_in() {
-        use crate::der::algorithm_identifier;
-        use crate::der::{encode_bit_string, encode_sequence};
-        use crate::hash::Sha1;
-        use crate::keys::AnyPublicKey;
-        use crate::rsa::Pkcs1Digest;
         use crate::test_util::rsa_test_key_a;
         use crate::x509::Certificate;
         use crate::x509::cert::build_tbs_raw;
+        use straumr_crypto::der::algorithm_identifier;
+        use straumr_crypto::der::{encode_bit_string, encode_sequence};
+        use straumr_crypto::hash::Sha1;
+        use straumr_crypto::keys::AnyPublicKey;
+        use straumr_crypto::rsa::Pkcs1Digest;
 
         // Build a fully-consistent SHA-1-RSA self-signed cert: inner and
         // outer signature AlgorithmIdentifiers are BOTH `sha1WithRSAEncryption`
@@ -997,9 +997,9 @@ mod tests {
         key.public_key().modulus().write_be_bytes(&mut n_bytes);
         let mut e_bytes = alloc::vec![0u8; 256];
         key.public_key().exponent().write_be_bytes(&mut e_bytes);
-        let boxed_pub = crate::rsa::BoxedRsaPublicKey::try_new(
-            crate::bignum::BoxedUint::from_be_bytes(&n_bytes),
-            crate::bignum::BoxedUint::from_be_bytes(&e_bytes),
+        let boxed_pub = straumr_crypto::rsa::BoxedRsaPublicKey::try_new(
+            straumr_crypto::bignum::BoxedUint::from_be_bytes(&n_bytes),
+            straumr_crypto::bignum::BoxedUint::from_be_bytes(&e_bytes),
         )
         .unwrap();
         let spki = AnyPublicKey::Rsa(boxed_pub).to_spki_der();
@@ -1054,14 +1054,14 @@ mod tests {
     /// §4.1.2.3).
     #[test]
     fn rejects_inner_outer_algid_mismatch() {
-        use crate::der::algorithm_identifier;
-        use crate::der::{encode_bit_string, encode_sequence};
-        use crate::hash::Sha1;
-        use crate::keys::AnyPublicKey;
-        use crate::rsa::Pkcs1Digest;
         use crate::test_util::rsa_test_key_a;
         use crate::x509::Certificate;
         use crate::x509::cert::build_tbs_raw;
+        use straumr_crypto::der::algorithm_identifier;
+        use straumr_crypto::der::{encode_bit_string, encode_sequence};
+        use straumr_crypto::hash::Sha1;
+        use straumr_crypto::keys::AnyPublicKey;
+        use straumr_crypto::rsa::Pkcs1Digest;
         assert_eq!(Sha1::DIGEST_INFO_PREFIX.len(), 15);
         let key = rsa_test_key_a();
         let subj = DistinguishedName::common_name("mismatch.example");
@@ -1071,9 +1071,9 @@ mod tests {
         key.public_key().modulus().write_be_bytes(&mut n_bytes);
         let mut e_bytes = alloc::vec![0u8; 256];
         key.public_key().exponent().write_be_bytes(&mut e_bytes);
-        let boxed_pub = crate::rsa::BoxedRsaPublicKey::try_new(
-            crate::bignum::BoxedUint::from_be_bytes(&n_bytes),
-            crate::bignum::BoxedUint::from_be_bytes(&e_bytes),
+        let boxed_pub = straumr_crypto::rsa::BoxedRsaPublicKey::try_new(
+            straumr_crypto::bignum::BoxedUint::from_be_bytes(&n_bytes),
+            straumr_crypto::bignum::BoxedUint::from_be_bytes(&e_bytes),
         )
         .unwrap();
         let spki = AnyPublicKey::Rsa(boxed_pub).to_spki_der();
@@ -1162,11 +1162,11 @@ mod tests {
     /// a root declaring neither is unconstrained exactly as before.
     #[test]
     fn anchor_self_constraints_are_honoured() {
-        use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
         use crate::x509::{
             CertSigner, DistinguishedName, Extension, GeneralName, KeyUsageBits,
             extension::{basic_constraints, extended_key_usage, key_usage, subject_alt_name},
         };
+        use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
 
         // `root_exts` varies per case; everything below the root is fixed:
         // root -> intermediate -> leaf, plus a leaf issued directly by the root.
@@ -1191,7 +1191,7 @@ mod tests {
                 &root_signer,
                 &root_name,
                 &int_name,
-                &crate::keys::AnyPublicKey::Ecdsa(int_key.public_key()),
+                &straumr_crypto::keys::AnyPublicKey::Ecdsa(int_key.public_key()),
                 &validity(),
                 2,
                 &[
@@ -1206,7 +1206,7 @@ mod tests {
                 extended_key_usage(&[oid::ID_KP_SERVER_AUTH]),
                 subject_alt_name(&[GeneralName::Dns("leaf.example".into())]),
             ];
-            let leaf_pub = crate::keys::AnyPublicKey::Ecdsa(leaf_key.public_key());
+            let leaf_pub = straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf_key.public_key());
             let deep = Certificate::issue_with_extensions(
                 &int_signer,
                 &int_name,
@@ -1312,19 +1312,19 @@ mod tests {
     /// key could sign a certificate for any other name and it validated.
     #[test]
     fn non_ca_anchor_cannot_issue_other_certificates() {
-        use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
         use crate::x509::{
             CertSigner, DistinguishedName, Extension, GeneralName, KeyUsageBits,
             extension::{basic_constraints, extended_key_usage, key_usage, subject_alt_name},
         };
+        use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
 
         let mut rng = crate::test_util::drbg(b"non-ca-anchor", b"n");
         let pinned_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let other_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let pinned_signer = CertSigner::Ecdsa(&pinned_key);
         let pinned_name = DistinguishedName::common_name("pinned.example");
-        let pinned_pub = crate::keys::AnyPublicKey::Ecdsa(pinned_key.public_key());
-        let other_pub = crate::keys::AnyPublicKey::Ecdsa(other_key.public_key());
+        let pinned_pub = straumr_crypto::keys::AnyPublicKey::Ecdsa(pinned_key.public_key());
+        let other_pub = straumr_crypto::keys::AnyPublicKey::Ecdsa(other_key.public_key());
         let leaf_exts = |host: &str| {
             [
                 basic_constraints(false, None),
@@ -1350,18 +1350,19 @@ mod tests {
         // Certificates the pinned key signs for someone else: a different
         // name with a different key (the attack), the pinned name re-keyed,
         // and a CA:TRUE "intermediate" that then issues a leaf.
-        let issue = |subject: &str, key: &crate::keys::AnyPublicKey, exts: &[Extension]| {
-            Certificate::issue_with_extensions(
-                &pinned_signer,
-                &pinned_name,
-                &DistinguishedName::common_name(subject),
-                key,
-                &validity(),
-                7,
-                exts,
-            )
-            .unwrap()
-        };
+        let issue =
+            |subject: &str, key: &straumr_crypto::keys::AnyPublicKey, exts: &[Extension]| {
+                Certificate::issue_with_extensions(
+                    &pinned_signer,
+                    &pinned_name,
+                    &DistinguishedName::common_name(subject),
+                    key,
+                    &validity(),
+                    7,
+                    exts,
+                )
+                .unwrap()
+            };
         let victim = issue("victim.example", &other_pub, &leaf_exts("victim.example"));
         let rekeyed = issue("pinned.example", &other_pub, &leaf_exts("pinned.example"));
         let sub_ca = issue(
@@ -1661,13 +1662,13 @@ mod tests {
             };
             let body = &tbs[hdr..];
             assert_eq!(&body[..5], &[0xa0, 0x03, 0x02, 0x01, 0x02]);
-            let tbs = crate::der::encode_sequence(&body[5..]);
+            let tbs = straumr_crypto::der::encode_sequence(&body[5..]);
             let sig = pinned_signer.sign(&tbs).unwrap();
-            let der = crate::der::encode_sequence(
+            let der = straumr_crypto::der::encode_sequence(
                 &[
                     tbs,
                     pinned_signer.algorithm_identifier(),
-                    crate::der::encode_bit_string(&sig),
+                    straumr_crypto::der::encode_bit_string(&sig),
                 ]
                 .concat(),
             );
@@ -1705,18 +1706,18 @@ mod tests {
     /// retain that allowance.
     #[test]
     fn v3_anchor_without_basic_constraints_is_a_pin() {
-        use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
         use crate::x509::{
             CertSigner, DistinguishedName, GeneralName, KeyUsageBits,
             extension::{key_usage, subject_alt_name},
         };
+        use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
 
         let mut rng = crate::test_util::drbg(b"v3-no-bc-anchor", b"n");
         let pinned_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let other_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let pinned_signer = CertSigner::Ecdsa(&pinned_key);
         let pinned_name = DistinguishedName::common_name("pinned.example");
-        let other_pub = crate::keys::AnyPublicKey::Ecdsa(other_key.public_key());
+        let other_pub = straumr_crypto::keys::AnyPublicKey::Ecdsa(other_key.public_key());
         let now = Time::utc(2026, 1, 1, 0, 0, 0);
         let check = |anchor: &Certificate, leaf: &Certificate| {
             let mut store = RootCertStore::new();
@@ -1797,12 +1798,12 @@ mod tests {
     fn build_chain_with_int_eku(
         int_ekus: &[&[u64]],
     ) -> (RootCertStore, alloc::vec::Vec<alloc::vec::Vec<u8>>) {
-        use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
         use crate::x509::GeneralName;
         use crate::x509::{
             CertSigner, DistinguishedName, Extension, KeyUsageBits,
             extension::{basic_constraints, extended_key_usage, key_usage, subject_alt_name},
         };
+        use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
 
         let mut rng = crate::test_util::drbg(b"eku-chain", b"n");
         let root_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
@@ -1834,7 +1835,7 @@ mod tests {
         if !int_ekus.is_empty() {
             int_exts.push(extended_key_usage(int_ekus));
         }
-        let int_pub = crate::keys::AnyPublicKey::Ecdsa(int_key.public_key());
+        let int_pub = straumr_crypto::keys::AnyPublicKey::Ecdsa(int_key.public_key());
         let int = Certificate::issue_with_extensions(
             &root_signer,
             &root_name,
@@ -1850,7 +1851,7 @@ mod tests {
             &int_signer,
             &int_name,
             &leaf_name,
-            &crate::keys::AnyPublicKey::Ecdsa(leaf_key.public_key()),
+            &straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf_key.public_key()),
             &validity(),
             3,
             &[
@@ -1895,7 +1896,7 @@ mod tests {
     /// in the path leave verification untouched.
     #[test]
     fn distrust_list_refuses_listed_keys_and_certificates() {
-        use crate::hash::sha256;
+        use straumr_crypto::hash::sha256;
         let (store, chain) = build_chain_with_int_eku(&[]);
         verify_chain_now(&store, &chain).unwrap();
         let leaf = Certificate::from_der(chain[0].clone()).unwrap();
@@ -1963,8 +1964,8 @@ mod tests {
 
     #[test]
     fn distrust_ec_key_in_either_point_encoding() {
-        use crate::der::{Reader, encode_bit_string, encode_sequence};
-        use crate::hash::sha256;
+        use straumr_crypto::der::{Reader, encode_bit_string, encode_sequence};
+        use straumr_crypto::hash::sha256;
         let (store, chain) = build_chain_with_int_eku(&[]);
         let leaf = Certificate::parse_der(&chain[0]).unwrap();
         let int = Certificate::parse_der(&chain[1]).unwrap();
@@ -2002,11 +2003,11 @@ mod tests {
             );
         }
         // The reverse direction, with a valid compressed self-signed leaf.
-        use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
         use crate::x509::{
             CertSigner,
             cert::{build_tbs_raw, legacy_extensions},
         };
+        use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
         let mut rng = crate::test_util::drbg(b"compressed", b"n");
         let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let signer = CertSigner::Ecdsa(&key);
@@ -2060,12 +2061,12 @@ mod tests {
     /// certificate), so it has to be honoured at anchor selection.
     #[test]
     fn distrust_cert_fingerprint_applies_to_a_root_in_the_store() {
-        use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
-        use crate::hash::sha256;
         use crate::x509::{
             CertSigner, DistinguishedName, KeyUsageBits,
             extension::{basic_constraints, key_usage},
         };
+        use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
+        use straumr_crypto::hash::sha256;
 
         let mut rng = crate::test_util::drbg(b"distrust-root", b"n");
         let root_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
@@ -2100,7 +2101,7 @@ mod tests {
             &root_signer,
             &root_name,
             &int_name,
-            &crate::keys::AnyPublicKey::Ecdsa(int_key.public_key()),
+            &straumr_crypto::keys::AnyPublicKey::Ecdsa(int_key.public_key()),
             &validity(),
             2,
             &ca_exts,
@@ -2110,7 +2111,7 @@ mod tests {
             &int_signer,
             &int_name,
             &DistinguishedName::common_name("distrust-leaf"),
-            &crate::keys::AnyPublicKey::Ecdsa(leaf_key.public_key()),
+            &straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf_key.public_key()),
             &validity(),
             3,
             &[
@@ -2207,16 +2208,18 @@ mod tests {
     /// SHA-256 and fail), and a policy without those entries refuses it.
     #[test]
     fn rsa_encryption_ca_issuing_pss_sha384_chain_validates() {
-        use crate::keys::AnyPublicKey;
-        use crate::rsa::BoxedRsaPrivateKey;
         use crate::x509::CertSigner;
+        use straumr_crypto::keys::AnyPublicKey;
+        use straumr_crypto::rsa::BoxedRsaPrivateKey;
 
         let ca_key = BoxedRsaPrivateKey::from_pkcs1_der(&rsa_test_key_a().to_pkcs1_der()).unwrap();
         let int_key = BoxedRsaPrivateKey::from_pkcs1_der(&rsa_test_key_b().to_pkcs1_der()).unwrap();
         let mut rng = crate::test_util::drbg(b"pss-rsae-chain", b"n");
-        let leaf_key =
-            crate::ec::BoxedEcdsaPrivateKey::try_generate(crate::ec::CurveId::P256, &mut rng)
-                .unwrap();
+        let leaf_key = straumr_crypto::ec::BoxedEcdsaPrivateKey::try_generate(
+            straumr_crypto::ec::CurveId::P256,
+            &mut rng,
+        )
+        .unwrap();
         let ca_name = DistinguishedName::common_name("rsae-root");
         let int_name = DistinguishedName::common_name("rsae-int");
         let leaf_name = DistinguishedName::common_name("rsae-leaf");
@@ -2236,7 +2239,7 @@ mod tests {
             AnyPublicKey::Rsa(_)
         ));
         let int = Certificate::issue_general(
-            &CertSigner::RsaPss(&ca_key, crate::hash::HashId::Sha384),
+            &CertSigner::RsaPss(&ca_key, straumr_crypto::hash::HashId::Sha384),
             &ca_name,
             &int_name,
             &AnyPublicKey::Rsa(int_key.public_key().clone()),
@@ -2247,7 +2250,7 @@ mod tests {
         )
         .unwrap();
         let leaf = Certificate::issue_general(
-            &CertSigner::RsaPss(&int_key, crate::hash::HashId::Sha512),
+            &CertSigner::RsaPss(&int_key, straumr_crypto::hash::HashId::Sha512),
             &int_name,
             &leaf_name,
             &AnyPublicKey::Ecdsa(leaf_key.public_key()),
@@ -2314,18 +2317,20 @@ mod tests {
     /// is refused when the CA's SPKI pins the key to SHA-384 instead.
     #[test]
     fn pss_restricted_ca_chain_validates_under_modern_policy() {
-        use crate::keys::{AnyPublicKey, PssRestriction};
-        use crate::rsa::BoxedRsaPrivateKey;
         use crate::x509::CertSigner;
+        use straumr_crypto::keys::{AnyPublicKey, PssRestriction};
+        use straumr_crypto::rsa::BoxedRsaPrivateKey;
 
         let ca_key = BoxedRsaPrivateKey::from_pkcs1_der(&rsa_test_key_a().to_pkcs1_der()).unwrap();
         let int_key = BoxedRsaPrivateKey::from_pkcs1_der(&rsa_test_key_b().to_pkcs1_der()).unwrap();
         let mut rng = crate::test_util::drbg(b"pss-ca-chain", b"n");
-        let leaf_key =
-            crate::ec::BoxedEcdsaPrivateKey::try_generate(crate::ec::CurveId::P256, &mut rng)
-                .unwrap();
-        let ca_signer = CertSigner::RsaPss(&ca_key, crate::hash::HashId::Sha256);
-        let int_signer = CertSigner::RsaPss(&int_key, crate::hash::HashId::Sha256);
+        let leaf_key = straumr_crypto::ec::BoxedEcdsaPrivateKey::try_generate(
+            straumr_crypto::ec::CurveId::P256,
+            &mut rng,
+        )
+        .unwrap();
+        let ca_signer = CertSigner::RsaPss(&ca_key, straumr_crypto::hash::HashId::Sha256);
+        let int_signer = CertSigner::RsaPss(&int_key, straumr_crypto::hash::HashId::Sha256);
         let ca_name = DistinguishedName::common_name("pss-root");
         let int_name = DistinguishedName::common_name("pss-int");
         let leaf_name = DistinguishedName::common_name("pss-leaf");
@@ -2337,7 +2342,7 @@ mod tests {
         // certificate's own signature is `id-RSASSA-PSS`.
         assert!(matches!(
             root.subject_public_key().unwrap(),
-            AnyPublicKey::RsaPss(_, r) if r == PssRestriction::for_hash(crate::hash::HashId::Sha256)
+            AnyPublicKey::RsaPss(_, r) if r == PssRestriction::for_hash(straumr_crypto::hash::HashId::Sha256)
         ));
         assert_eq!(
             root.signature_algorithm_oid().unwrap().as_slice(),
@@ -2438,7 +2443,7 @@ mod tests {
         // pinned to SHA-384 refuses the SHA-256 PSS signature on the leaf.
         let ca_sha384 = AnyPublicKey::RsaPss(
             ca_key.public_key().clone(),
-            PssRestriction::for_hash(crate::hash::HashId::Sha384),
+            PssRestriction::for_hash(straumr_crypto::hash::HashId::Sha384),
         );
         let leaf_direct = Certificate::issue_general(
             &ca_signer,

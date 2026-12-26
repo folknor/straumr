@@ -53,7 +53,6 @@ and a `tls::SigningKey`, pass it to `ServerConfig::builder` with a
 | `tokio` | no | `TlsStream::new_async` implementing `tokio::io::AsyncRead` and `AsyncWrite`. |
 | `futures-io` | no | `TlsStream::new_futures` implementing `futures_io::AsyncRead` and `AsyncWrite` (for `async-io`, `smol`, etc.). |
 | `ureq` | no | `TlsConnector` and `UreqFailure` for `ureq` 3.6. |
-| `legacy-digests` | no | MD4 and MD5 for legacy protocol interoperability. |
 
 ## Certificate trust
 
@@ -197,23 +196,22 @@ body readers) to classify failures across DNS, TCP, TLS, and certificate checks.
 
 ## X.509 and keys
 
-The crate also exposes the `x509`, `keys` and `jose` helpers around the TLS stack:
+The keys that this crate takes are those of `straumr-crypto`, which it exports whole as
+`straumr_tls::straumr_crypto`. There `keys::AnyPrivateKey` reads plaintext and
+PBES2-encrypted PKCS#8 keys (RSA, ECDSA, ML-DSA, X25519), `keys::AnyPublicKey` reads and
+writes `SubjectPublicKeyInfo`, and `rng::EntropySource` is the trait for randomness of your
+own. The module `x509` has the certificates:
 
-- `keys::AnyPrivateKey` reads plaintext and PBES2-encrypted PKCS#8 keys (RSA,
-  ECDSA, ML-DSA, X25519), and `keys::AnyPublicKey` reads and writes
-  `SubjectPublicKeyInfo`. `x509::CertSigner::try_from` takes a private key to issue with.
 - `x509::Certificate` supports DER/PEM parsing (`parse_der`, `from_der`,
   `from_pem`), CSR issuance (`issue_from_csr`), and loopback test pairs.
-- `jose::Ps256Signer` and `jose::Ps256Verifier` sign and verify RSASSA-PSS with
-  SHA-256. Generating RSA keys (`BoxedRsaPrivateKey::try_generate`) is slow in
-  unoptimized builds; if your tests generate keys, set `opt-level = 2` under
-  `[profile.dev.package.straumr-tls]`.
+- `x509::CertSigner::try_from` takes an `AnyPrivateKey` to issue with.
 
 ## Further reading
 
 - [HANDSHAKE.md](HANDSHAKE.md) - negotiation, key exchange, private profiles,
   limits, and conformance evidence.
-- [CPU.md](CPU.md) - runtime CPU dispatch and baseline target notes.
+- [straumr-crypto](https://github.com/folknor/straumr/blob/main/crates/straumr-crypto/README.md) -
+  keys, digests, JOSE signatures, and the runtime choice of kernels for the CPU.
 - [TLS trust](https://github.com/folknor/straumr/blob/main/docs/tls-trust.md) -
   roots on each platform, path limits, OCSP, CRLs, pins, and name constraints.
 - [Timeouts and errors](https://github.com/folknor/straumr/blob/main/docs/timeouts-and-errors.md)
@@ -229,6 +227,5 @@ under MIT OR Apache-2.0; the embedded ICANN Public Suffix List data
 package even when the `public-suffix` feature is disabled.
 
 See [NOTICE](NOTICE) and `LICENSES/` for provenance and upstream licences
-(including code and test vectors adapted from `purecrypto`, PuTTY, `ureq`,
-`rustls-platform-verifier`, Wycheproof, NIST ACVP, `x509-limbo`, and the Public
-Suffix List).
+(including code and test data adapted from `purecrypto`, `ureq`,
+`rustls-platform-verifier`, `x509-limbo`, and the Public Suffix List).

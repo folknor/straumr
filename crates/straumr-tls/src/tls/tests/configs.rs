@@ -1,8 +1,6 @@
 //! What `build` makes of a policy, an identity and a choice of trust, and what it refuses.
 
 use super::options::*;
-use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
-use crate::rsa::BoxedRsaPrivateKey;
 use crate::signature_registry::SignatureScheme;
 use crate::tls::NamedGroup::{Secp256r1, Secp384r1, X25519, X25519MlKem768};
 use crate::tls::ProtocolVersion::{TLSv1_2, TLSv1_3};
@@ -16,6 +14,8 @@ use crate::tls::{
 use crate::x509::CertSigner;
 use alloc::sync::Arc;
 use alloc::{format, vec, vec::Vec};
+use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
+use straumr_crypto::rsa::BoxedRsaPrivateKey;
 
 fn ecdsa(curve: CurveId) -> Identity {
     ecdsa_from(b"configs", curve)

@@ -95,7 +95,7 @@ mod tests {
                 .trim()
         };
         let (_, data) = table.split_once("\n\n").unwrap();
-        let actual: alloc::string::String = crate::hash::sha256(data.as_bytes())
+        let actual: alloc::string::String = straumr_crypto::hash::sha256(data.as_bytes())
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();

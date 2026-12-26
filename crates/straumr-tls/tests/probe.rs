@@ -13,11 +13,9 @@ mod party;
 
 use party::{HOST, Party, asking, client, connect, server, validity};
 #[cfg(straumr_probe)]
-use straumr_tls::probe;
+use straumr_crypto::probe;
+use straumr_crypto::{hash::HashId, keys::AnyPublicKey, rsa::BoxedRsaPrivateKey};
 use straumr_tls::{
-    hash::HashId,
-    keys::AnyPublicKey,
-    rsa::BoxedRsaPrivateKey,
     signature_registry::SignatureScheme,
     tls::{
         AlertDescription, ClientPolicy, Connection, Error, Identity, LocalSigner, NamedGroup,
@@ -188,7 +186,9 @@ fn issue_with_pss(key: &BoxedRsaPrivateKey) -> Vec<u8> {
 
 #[test]
 fn issuing_with_pss_is_repeatable() {
-    let key = rsa_key(include_str!("../testdata/rsa2048_test_a.pem"));
+    let key = rsa_key(include_str!(
+        "../../straumr-crypto/testdata/rsa2048_test_a.pem"
+    ));
     assert_eq!(issue_with_pss(&key), issue_with_pss(&key.clone()));
 }
 
@@ -197,7 +197,9 @@ fn issuing_with_pss_is_repeatable() {
 #[cfg(straumr_probe)]
 #[test]
 fn deterministic_pss_issuance_does_not_repeat_the_blinding() {
-    let key = rsa_key(include_str!("../testdata/rsa2048_test_a.pem"));
+    let key = rsa_key(include_str!(
+        "../../straumr-crypto/testdata/rsa2048_test_a.pem"
+    ));
     let [first, second] = probe::assert_fresh_blinding(&key, issue_with_pss);
     assert_eq!(first, second);
 }
@@ -256,7 +258,7 @@ fn no_certificate_is_shown(broken: &BoxedRsaPrivateKey) {
 #[test]
 fn a_client_whose_own_key_fails_shows_no_certificate() {
     no_certificate_is_shown(&rsa_key(include_str!(
-        "../testdata/rsa2048_composite_factor.pem"
+        "../../straumr-crypto/testdata/rsa2048_composite_factor.pem"
     )));
 }
 
@@ -265,7 +267,9 @@ fn a_client_whose_own_key_fails_shows_no_certificate() {
 #[cfg(straumr_probe)]
 #[test]
 fn a_client_with_a_wrong_key_without_primes_sends_the_alert_alone() {
-    let good = rsa_key(include_str!("../testdata/rsa2048_test_b.pem"));
+    let good = rsa_key(include_str!(
+        "../../straumr-crypto/testdata/rsa2048_test_b.pem"
+    ));
     no_certificate_is_shown(&probe::rsa_key_without_primes(good.public_key()));
 }
 

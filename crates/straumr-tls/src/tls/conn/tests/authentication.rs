@@ -16,15 +16,15 @@ fn rsa_pss_spki_server_negotiates_rsa_pss_pss_schemes() {
         (rsa_server(), SignatureScheme::RSA_PSS_RSAE_SHA256),
         (rsa_pss_server(None), SignatureScheme::RSA_PSS_PSS_SHA256),
         (
-            rsa_pss_server(Some(crate::hash::HashId::Sha256)),
+            rsa_pss_server(Some(straumr_crypto::hash::HashId::Sha256)),
             SignatureScheme::RSA_PSS_PSS_SHA256,
         ),
         (
-            rsa_pss_server(Some(crate::hash::HashId::Sha384)),
+            rsa_pss_server(Some(straumr_crypto::hash::HashId::Sha384)),
             SignatureScheme::RSA_PSS_PSS_SHA384,
         ),
         (
-            rsa_pss_server(Some(crate::hash::HashId::Sha512)),
+            rsa_pss_server(Some(straumr_crypto::hash::HashId::Sha512)),
             SignatureScheme::RSA_PSS_PSS_SHA512,
         ),
     ];
@@ -404,7 +404,7 @@ fn rsa_pss_spki_server12_signs_rsa_pss_pss() {
         Time::utc(2034, 1, 1, 0, 0, 0),
     );
     let cert = Certificate::self_signed_general(
-        &CertSigner::RsaPss(&boxed, crate::hash::HashId::Sha384),
+        &CertSigner::RsaPss(&boxed, straumr_crypto::hash::HashId::Sha384),
         &name,
         &validity,
         1,
@@ -704,8 +704,8 @@ fn tls12_key_that_does_not_fit_the_suite_never_reaches_the_verifier() {
 /// An RSA server config whose leaf certifies the key as `id-RSASSA-PSS`
 /// (RFC 4055): pinned to `hash` when `Some`, unrestricted when `None`.
 /// Plus the certificate DER.
-fn rsa_pss_server(hash: Option<crate::hash::HashId>) -> (ServerConfig, Vec<u8>) {
-    use crate::keys::{AnyPublicKey, PssRestriction};
+fn rsa_pss_server(hash: Option<straumr_crypto::hash::HashId>) -> (ServerConfig, Vec<u8>) {
+    use straumr_crypto::keys::{AnyPublicKey, PssRestriction};
     let key = rsa_test_key_a();
     let boxed = BoxedRsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
     let name = DistinguishedName::common_name("loopback.example");
@@ -726,7 +726,7 @@ fn rsa_pss_server(hash: Option<crate::hash::HashId>) -> (ServerConfig, Vec<u8>) 
         // PSS-form anchor key refuses PKCS#1 v1.5) over the unrestricted
         // PSS form of the key.
         None => Certificate::issue_general(
-            &CertSigner::RsaPss(&boxed, crate::hash::HashId::Sha256),
+            &CertSigner::RsaPss(&boxed, straumr_crypto::hash::HashId::Sha256),
             &name,
             &name,
             &AnyPublicKey::RsaPss(boxed.public_key().clone(), PssRestriction::Unrestricted),
@@ -762,7 +762,7 @@ fn ca_signed_p384_leaf() -> (ServerConfig, Vec<u8>, Vec<u8>) {
         &CertSigner::Rsa(&BoxedRsaPrivateKey::from_pkcs1_der(&ca_key.to_pkcs1_der()).unwrap()),
         &ca_name,
         &DistinguishedName::common_name("loopback.example"),
-        &crate::keys::AnyPublicKey::Ecdsa(leaf_key.public_key()),
+        &straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf_key.public_key()),
         &validity,
         7, // leaf serial = 7
         false,
@@ -796,7 +796,7 @@ fn ca_signed_ecdsa_leaf_12() -> (ServerConfig12, Vec<u8>, Vec<u8>) {
         &CertSigner::Rsa(&BoxedRsaPrivateKey::from_pkcs1_der(&ca_key.to_pkcs1_der()).unwrap()),
         &ca_name,
         &DistinguishedName::common_name("loopback.example"),
-        &crate::keys::AnyPublicKey::Ecdsa(leaf_key.public_key()),
+        &straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf_key.public_key()),
         &validity,
         7,
         false,
@@ -813,7 +813,7 @@ fn ca_signed_ecdsa_leaf_12() -> (ServerConfig12, Vec<u8>, Vec<u8>) {
 #[test]
 fn ed25519_is_refused_from_either_role() {
     use super::peer::{ServerEvidence, Stapled, judge_client, judge_server};
-    let der = |pem| crate::der::pem_decode(pem, "CERTIFICATE").unwrap();
+    let der = |pem| straumr_crypto::der::pem_decode(pem, "CERTIFICATE").unwrap();
     let root = der(include_str!(
         "../../../../testdata/ed25519_refusal_root.pem"
     ));

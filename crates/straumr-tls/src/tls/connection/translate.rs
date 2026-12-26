@@ -2,9 +2,9 @@
 //! configuration is built, plus the verifier a client engine runs. Nothing in here can
 //! fail for a peer.
 
-use crate::rng::EntropySource;
 use crate::tls::ReferenceName;
 use alloc::sync::Arc;
+use straumr_crypto::rng::EntropySource;
 
 use super::super::config::{
     ClientSettings, Common, NameCheck, PlatformVerifier, ServerAuth, ServerSettings, Versions,

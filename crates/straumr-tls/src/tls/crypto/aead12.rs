@@ -43,10 +43,10 @@
 use super::prf;
 use super::schedule::HashAlg;
 use super::suite::AeadAlg;
-use crate::cipher::{Aead, AeadKey, AeadTag, Nonce96};
 use crate::tls::codec::{RECORD_HEADER_LEN, RecordHeader, encode_header};
 use crate::tls::{Alert, AlertDescription, AlertLevel, ContentType, Error, ProtocolVersion};
 use alloc::vec::Vec;
+use straumr_crypto::cipher::{Aead, AeadKey, AeadTag, Nonce96};
 
 /// `SecurityParameters.fixed_iv_length`: the per-direction IV bytes the
 /// `key_block` yields - 4 (the GCM salt, RFC 5288 §3) or 12 (the ChaCha20
@@ -144,7 +144,7 @@ impl RecordCrypter12 {
         let mut server_key = AeadKey::zeroed(alg.algorithm());
         let key_len = client_key.bytes_mut().len();
         let iv_len = fixed_iv_len(alg);
-        let mut kb = crate::Zeroizing::new(alloc::vec![0u8; 2 * key_len + 2 * iv_len]);
+        let mut kb = straumr_crypto::Zeroizing::new(alloc::vec![0u8; 2 * key_len + 2 * iv_len]);
         prf::key_block(hash, master, server_random, client_random, &mut kb);
         let (c_key, rest) = kb.split_at(key_len);
         let (s_key, rest) = rest.split_at(key_len);
@@ -431,11 +431,11 @@ impl RecordCrypter12 {
 impl Drop for RecordCrypter12 {
     /// Wipes the write IV on teardown: the ChaCha20 IV is 12 bytes of key
     /// material, and even the GCM salt is a `key_block` secret. The AEAD's
-    /// expanded key schedule is owned by `crate::cipher` and wiped there.
+    /// expanded key schedule is owned by `straumr_crypto::cipher` and wiped there.
     fn drop(&mut self) {
         match &mut self.nonce {
-            NonceScheme::Explicit { salt } => crate::Zeroize::zeroize(salt),
-            NonceScheme::Xor { iv } => crate::Zeroize::zeroize(iv),
+            NonceScheme::Explicit { salt } => straumr_crypto::Zeroize::zeroize(salt),
+            NonceScheme::Xor { iv } => straumr_crypto::Zeroize::zeroize(iv),
         }
     }
 }
@@ -719,7 +719,7 @@ mod tests {
             (HashAlg::Sha256, AeadAlg::ChaCha20Poly1305, 32),
         ] {
             let iv_len = fixed_iv_len(alg);
-            let mut kb = crate::Zeroizing::new(alloc::vec![0u8; 2 * key_len + 2 * iv_len]);
+            let mut kb = straumr_crypto::Zeroizing::new(alloc::vec![0u8; 2 * key_len + 2 * iv_len]);
             prf::key_block(hash, &master, &sr, &cr, &mut kb);
             let (c_key, s_key) = (&kb[..key_len], &kb[key_len..2 * key_len]);
             let (c_iv, s_iv) = kb[2 * key_len..].split_at(iv_len);

@@ -680,9 +680,9 @@ fn openssl_extended() {
 /// intermediate, and each is judged against its own certificate.
 #[test]
 fn openssl_staples_for_the_whole_chain() {
-    use straumr_tls::ec::{BoxedEcdsaPrivateKey, CurveId};
-    use straumr_tls::keys::AnyPublicKey;
-    use straumr_tls::rng::OsRng;
+    use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
+    use straumr_crypto::keys::AnyPublicKey;
+    use straumr_crypto::rng::OsRng;
     use straumr_tls::tls::{Error, RootCertStore};
     use straumr_tls::x509::{
         CertSigner, Certificate, DistinguishedName, Extension, GeneralName, OcspResponseBuilder,

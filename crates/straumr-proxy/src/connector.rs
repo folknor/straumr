@@ -63,7 +63,7 @@ impl Shared {
 /// to authenticate itself are final.
 #[derive(Clone)]
 pub struct ProxyConnector {
-    pub(crate) entropy: Arc<dyn straumr_tls::rng::EntropySource>,
+    pub(crate) entropy: Arc<dyn straumr_crypto::rng::EntropySource>,
     /// Of the connections opened here. An HTTP client brings its own.
     clock: Option<Arc<dyn Clock>>,
     resolver: Resolver,
@@ -540,7 +540,7 @@ impl ProxyConnector {
         Self {
             clock,
             resolver,
-            entropy: Arc::new(straumr_tls::rng::OsRng),
+            entropy: Arc::new(straumr_crypto::rng::OsRng),
             // Let the proxy report its own timeout before the HTTP client does.
             timeout: straumr_http::socket::DEFAULT_CONNECT_TIMEOUT
                 .saturating_sub(crate::tuning::CONNECT_MARGIN),
@@ -571,7 +571,7 @@ impl ProxyConnector {
         self
     }
     /// Supplies entropy for tunnel and forwarding Digest authentication.
-    pub fn with_entropy(mut self, entropy: Arc<dyn straumr_tls::rng::EntropySource>) -> Self {
+    pub fn with_entropy(mut self, entropy: Arc<dyn straumr_crypto::rng::EntropySource>) -> Self {
         self.overrides.entropy = true;
         self.entropy = entropy;
         self

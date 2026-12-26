@@ -3,8 +3,6 @@ use super::{
     decide::{self, Allowed, Answer, Report, code, trust, verdict},
 };
 use crate::{
-    ec::{BoxedEcdsaPrivateKey, CurveId},
-    rng::OsRng,
     tls::{
         AlertDescription as Alert, CertificateError, Error, IssuerPolicy, VerifierError,
         refusal::expect::*,
@@ -15,6 +13,10 @@ use crate::{
     },
 };
 use alloc::{string::ToString, vec, vec::Vec};
+use straumr_crypto::{
+    ec::{BoxedEcdsaPrivateKey, CurveId},
+    rng::OsRng,
+};
 
 fn key() -> BoxedEcdsaPrivateKey {
     BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap()
@@ -100,7 +102,8 @@ fn system_extra_roots_are_checked() {
 /// reason, whether it could issue or stand for itself alone.
 #[test]
 fn system_extra_roots_are_what_a_store_takes() {
-    use crate::{mldsa, tls::StoreError, x509::KeyUsageBit};
+    use crate::{tls::StoreError, x509::KeyUsageBit};
+    use straumr_crypto::mldsa;
     let ec = key();
     let ml = mldsa::PrivateKey::from_seed(mldsa::ParameterSet::MlDsa44, &[4; 32]);
     let (ec, ml) = (CertSigner::Ecdsa(&ec), CertSigner::MlDsa(&ml));
@@ -474,7 +477,7 @@ fn system_failures_name_the_operation() {
 /// Names for a CA and its intermediate. Windows may remember what it has seen,
 /// so no two tests share one.
 fn names() -> (alloc::string::String, alloc::string::String) {
-    use crate::rng::RngCore;
+    use straumr_crypto::rng::RngCore;
     let mut id = [0; 8];
     OsRng.try_fill_bytes(&mut id).unwrap();
     let id = u64::from_le_bytes(id);
@@ -1036,7 +1039,7 @@ fn system_staples_veto_a_revoked_path() {
 /// of its chains below the anchor of that one.
 #[test]
 fn system_judges_the_issuers_of_the_path() {
-    let sha = |cert: &[u8]| crate::hash::sha256(cert);
+    let sha = |cert: &[u8]| straumr_crypto::hash::sha256(cert);
     let (weak, strong) = (key(), crate::test_util::p384_key(b"system issuer"));
     let der = |c: Certificate| c.to_der().to_vec();
     let usage = Ku::KEY_CERT_SIGN | Ku::CRL_SIGN;

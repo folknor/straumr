@@ -4,7 +4,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::{Error, Name};
-use crate::der::{Reader, tag};
+use straumr_crypto::der::{Reader, tag};
 
 byte_enum! {
     /// GeneralName alternatives, including their required DER constructed bit.

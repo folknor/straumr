@@ -1,6 +1,6 @@
 # Hygiene findings: certificates, trust and protocol of straumr-tls
 
-Everything whose fix lands in `straumr-tls` above the primitives: DER and X.509,
+Everything whose fix lands in `straumr-tls`, or in the DER of `straumr-crypto`: X.509,
 trust, the protocol engines, the configuration, the drivers and the ureq
 connector.
 
@@ -8,6 +8,10 @@ These are the readings of hunters, not verified, and may be wrong. Where several
 reported one mechanism, each account is kept, also where they disagree. Inside
 an account, "this scope" is what that hunter was given to read, and a number in
 square brackets is a question of the hunt's brief.
+
+Since then the cryptography has become `straumr-crypto`. Where an entry gives paths relative to
+`crates/straumr-tls/src/`, those of `algorithm_oid`, `bignum`, `cipher`, `cpu`, `ct`, `der`, `ec`, `hash`,
+`jose`, `kdf`, `keys`, `mldsa`, `mlkem`, `rng`, `rsa` and `zeroize` are in `crates/straumr-crypto/src/`.
 
 1. An entry is removed entirely when completely resolved. No historical record
    stays here.

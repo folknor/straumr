@@ -8,12 +8,6 @@
 
 use super::super::translate::{ClientEngines, ServerEngine, ServerEngines};
 use super::options::{HOST, now, roots_of, validity};
-use crate::algorithm_oid;
-use crate::der::algorithm_identifier;
-use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
-use crate::hash::{Sha256, Sha384, Sha512};
-use crate::keys::AnyPublicKey;
-use crate::mldsa::{ParameterSet, PrivateKey};
 use crate::signature_registry::{AlgorithmId, SignaturePolicy, SignatureScheme};
 use crate::tls::NamedGroup::{Secp256r1, Secp384r1, Secp384r1MlKem1024, X25519, X25519MlKem768};
 use crate::tls::ProtocolVersion::{TLSv1_2, TLSv1_3};
@@ -34,6 +28,12 @@ use crate::x509::{
     extension, oid,
 };
 use alloc::{boxed::Box, format, string::String, sync::Arc, vec, vec::Vec};
+use straumr_crypto::algorithm_oid;
+use straumr_crypto::der::algorithm_identifier;
+use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
+use straumr_crypto::hash::{Sha256, Sha384, Sha512};
+use straumr_crypto::keys::AnyPublicKey;
+use straumr_crypto::mldsa::{ParameterSet, PrivateKey};
 
 /// What a policy starts from and what was taken away.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,7 +163,7 @@ impl Party {
             key: match kind {
                 MlDsa(set) => Some(SigningKey::MlDsa(PrivateKey::from_seed(
                     set,
-                    &crate::hash::sha256(name.as_bytes()),
+                    &straumr_crypto::hash::sha256(name.as_bytes()),
                 ))),
                 P256 => ecdsa(CurveId::P256),
                 P384 => ecdsa(CurveId::P384),
@@ -191,7 +191,7 @@ impl Party {
     }
 
     fn spki(&self) -> Vec<u8> {
-        use crate::der::{encode_bit_string, encode_sequence, oid_tlv};
+        use straumr_crypto::der::{encode_bit_string, encode_sequence, oid_tlv};
         match (&self.signer(), self.kind) {
             (Some(signer), _) => signer.public_key().to_spki_der(),
             (None, Ed25519) => encode_sequence(
@@ -202,7 +202,7 @@ impl Party {
                 .concat(),
             ),
             (None, _) => {
-                let key = crate::ec::x25519::X25519PublicKey::from_bytes([9; 32]);
+                let key = straumr_crypto::ec::x25519::X25519PublicKey::from_bytes([9; 32]);
                 AnyPublicKey::X25519(key).to_spki_der()
             }
         }
@@ -231,7 +231,7 @@ impl Party {
         algorithm: Vec<u8>,
         sign: impl Fn(&[u8]) -> Vec<u8>,
     ) -> Vec<u8> {
-        use crate::der::{encode_bit_string, encode_sequence};
+        use straumr_crypto::der::{encode_bit_string, encode_sequence};
         let tbs = crate::x509::cert::build_tbs_raw(
             serial,
             &self.name.to_der(),
@@ -285,13 +285,13 @@ fn signature(key: Option<&SigningKey>, scheme: u16, message: &[u8]) -> Vec<u8> {
         (Some(key @ SigningKey::Rsa(_)), 0x0401 | 0x0501 | 0x0601 | 0x0804..=0x080b)
             if scheme != 0x0807 && scheme != 0x0808 =>
         {
-            let mut rng = crate::rng::OsRng;
+            let mut rng = straumr_crypto::rng::OsRng;
             let scheme = SignatureScheme(scheme);
             key.sign(TLSv1_2, scheme, message, Some(&mut rng)).unwrap()
         }
-        (Some(SigningKey::MlDsa(key)), 0x0904..=0x0906) => {
-            key.try_sign(&mut crate::rng::OsRng, message).unwrap()
-        }
+        (Some(SigningKey::MlDsa(key)), 0x0904..=0x0906) => key
+            .try_sign(&mut straumr_crypto::rng::OsRng, message)
+            .unwrap(),
         _ => vec![0x5a; 64],
     }
 }
@@ -307,7 +307,7 @@ impl HandshakeSigner for Forger {
         &self,
         scheme: SignatureScheme,
         message: &[u8],
-        _: &dyn crate::rng::EntropySource,
+        _: &dyn straumr_crypto::rng::EntropySource,
     ) -> Result<Box<dyn SignOp>, Error> {
         let signed = signature(self.0.as_ref(), scheme.0, message);
         Ok(Box::new(Forged(Some(signed))))
@@ -1134,9 +1134,9 @@ fn every_engine_holds_the_signature_to_its_own_policy() {
 /// A policy says no to a signature that is good, and nothing else gets as far as a policy.
 #[test]
 fn a_signature_counts_by_scheme_key_and_version() {
-    use crate::hash::HashId;
-    use crate::keys::PssRestriction;
     use crate::tls::crypto::verify_signature;
+    use straumr_crypto::hash::HashId;
+    use straumr_crypto::keys::PssRestriction;
     let party = |kind| Party::new("table", kind);
     let public = |party: &Party| party.signer().unwrap().public_key();
     let rsa = party(Rsa);
@@ -1341,7 +1341,7 @@ fn a_key_exchange_has_a_group_of_the_profile() {
 fn share(group: u16) -> Vec<u8> {
     let mut rng = crate::test_util::drbg(b"share", b"profiles");
     let mut on = |curve| {
-        let key = crate::ec::BoxedEcdhPrivateKey::try_generate(curve, &mut rng).unwrap();
+        let key = straumr_crypto::ec::BoxedEcdhPrivateKey::try_generate(curve, &mut rng).unwrap();
         key.public_key().to_sec1()
     };
     match group {
@@ -1349,7 +1349,7 @@ fn share(group: u16) -> Vec<u8> {
         0x18 => on(CurveId::P384),
         0x19 => on(CurveId::P521),
         0x1d => {
-            let key = crate::ec::x25519::X25519PrivateKey::try_generate(&mut rng).unwrap();
+            let key = straumr_crypto::ec::x25519::X25519PrivateKey::try_generate(&mut rng).unwrap();
             key.public_key().as_bytes().to_vec()
         }
         // Nothing here has X448, and the hybrids are too long for the message.
@@ -2092,7 +2092,7 @@ fn mldsa_manual_signers_receive_the_complete_input_and_must_sign_it() {
             assert_eq!(&request.message[64..hash_at], context);
             assert!(matches!(request.message.len() - hash_at, 32 | 48));
             let mut sig = key
-                .try_sign(&mut crate::rng::OsRng, &request.message)
+                .try_sign(&mut straumr_crypto::rng::OsRng, &request.message)
                 .unwrap();
             if bad == Some(is_server) {
                 sig[0] ^= 1;
@@ -2121,9 +2121,9 @@ fn mldsa_manual_signers_receive_the_complete_input_and_must_sign_it() {
 
 #[test]
 fn mldsa_signing_entropy_is_fallible_on_either_side() {
-    use crate::rng::EntropySource;
-    use crate::rng::RngError;
     use core::sync::atomic::{AtomicUsize, Ordering};
+    use straumr_crypto::rng::EntropySource;
+    use straumr_crypto::rng::RngError;
     struct FailOnSignature(AtomicUsize);
     impl EntropySource for FailOnSignature {
         fn try_fill(&self, dest: &mut [u8]) -> Result<(), RngError> {

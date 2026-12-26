@@ -29,7 +29,6 @@ use super::{
 pub(in crate::tls) use crate::x509::cert::ChainPurpose;
 use crate::x509::cert::{CaConstraints, CertFields, ParsedCert};
 use crate::{
-    keys::AnyPublicKey,
     signature_registry::{SignaturePolicy, SignatureRefusal, Use},
     tls::{Error, conn::peer::Trust},
     x509::{
@@ -39,6 +38,7 @@ use crate::{
     },
 };
 use alloc::{boxed::Box, vec::Vec};
+use straumr_crypto::keys::AnyPublicKey;
 use straumr_diagnostics::{Event, report};
 
 struct Candidate<'a> {
@@ -149,7 +149,7 @@ pub(crate) struct IssuerKey {
 
 impl IssuerKey {
     pub(crate) fn new(key: AnyPublicKey) -> Self {
-        let digest = crate::hash::sha256(&key.to_spki_der());
+        let digest = straumr_crypto::hash::sha256(&key.to_spki_der());
         Self { key, digest }
     }
     pub(crate) fn key(&self) -> &AnyPublicKey {
@@ -1319,7 +1319,7 @@ mod tests {
     /// A CA of these tests, or a leaf that signs nothing.
     struct Party {
         der: Vec<u8>,
-        key: crate::ec::BoxedEcdsaPrivateKey,
+        key: straumr_crypto::ec::BoxedEcdsaPrivateKey,
         name: DistinguishedName,
     }
 
@@ -1327,14 +1327,15 @@ mod tests {
         /// Issued by `issuer`, or by itself. The name gives the key.
         fn new(
             name: &str,
-            curve: crate::ec::CurveId,
+            curve: straumr_crypto::ec::CurveId,
             issuer: Option<&Self>,
             ca: bool,
             usage: Option<crate::x509::KeyUsageBits>,
         ) -> Self {
             use crate::x509::{CertSigner, extension::*};
             let mut rng = crate::test_util::drbg(name.as_bytes(), b"n");
-            let key = crate::ec::BoxedEcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
+            let key =
+                straumr_crypto::ec::BoxedEcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
             let name = DistinguishedName::common_name(name);
             let mut extensions = alloc::vec![basic_constraints(ca, None)];
             extensions.extend(usage.map(key_usage));
@@ -1381,8 +1382,9 @@ mod tests {
     /// none where that is not one the peer sent or cannot be told.
     #[test]
     fn a_fault_is_laid_to_the_certificate_it_is_about() {
-        use crate::{ec::CurveId::*, x509::KeyUsageBits as Bits};
+        use crate::x509::KeyUsageBits as Bits;
         use CertificateReason as Reason;
+        use straumr_crypto::ec::CurveId::*;
         let modern = SignaturePolicy::modern();
         let none = CrlStore::new();
         let root = Party::new("root", P256, None, true, None);

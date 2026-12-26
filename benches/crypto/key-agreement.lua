@@ -3,7 +3,7 @@
 -- key read and checked as it comes off the wire, and the secret. The peer's key is
 -- the same each time. Setup checks once that the peer gets the same secret.
 --
--- It goes to straumr_tls::ec, below the handshake. That is the only way to a P-256
+-- It goes to straumr_crypto::ec, below the handshake. That is the only way to a P-256
 -- exchange here, which a client offers but no server of the crate takes. For the
 -- others tls-negotiation has the whole handshake, and mlkem the other half of the
 -- hybrids.

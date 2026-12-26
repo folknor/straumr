@@ -1,12 +1,12 @@
 //! The TLS 1.2 master secret.
 
 #[cfg(test)]
-use crate::ct::ConstantTimeEq;
+use straumr_crypto::ct::ConstantTimeEq;
 
 /// TLS 1.2 master material, wiped on drop. Finished, exporters and key setup
 /// borrow it.
 #[derive(Clone, Debug)]
-pub(crate) struct MasterSecret(crate::zeroize::Zeroizing<[u8; 48]>);
+pub(crate) struct MasterSecret(straumr_crypto::Zeroizing<[u8; 48]>);
 
 impl From<[u8; 48]> for MasterSecret {
     fn from(bytes: [u8; 48]) -> Self {

@@ -1,0 +1,82 @@
+src/cipher/aes/gf.rs, sbox_planes: Boyar-Peralta circuit in the gate
+order of BearSSL src/symcipher/aes_ct.c, br_aes_ct_bitslice_Sbox.
+https://www.bearssl.org/git/BearSSL commit 7bea48e5e850ab4cafbe68d3765cdaba13a86d6f
+Copyright (c) 2016 Thomas Pornin <pornin@bolet.org>. MIT, see LICENSES/BearSSL-MIT.
+Rust bit planes and tuple assignments via purecrypto. The revision identifies
+the reference circuit. The original import revision is unknown.
+
+testdata/ and tools/, which this file names, are in the repository and not in the
+published package. Everything it names under src/ is in both, unit tests included.
+
+Crypto, ASN.1, key formats and associated tests and fixtures adapted from
+https://github.com/KarpelesLab/purecrypto commit 965061f748f8891731e45e747e82ee3830e65556
+Copyright (c) 2026 Karpelès Lab Inc. MIT, see LICENSES/purecrypto-MIT.
+Selected modules and feature branches, renamed crate references and added CPU
+test masks. Pruned algorithms, formats and vectors outside the TLS and key-loading
+paths, Ed25519 signatures among them. Reworked feature detection and kernel guards,
+and made the reading of DER stricter.
+Moved Wycheproof to unit tests and added dispatch and hardware checks.
+Extended the local ML-KEM core to cover 768 and 1024 with shared validation,
+re-encryption and noise sampling. The testdata/mlkem768_*.kat and
+testdata/mlkem1024_*.kat files are purecrypto's selection of ACVP FIPS 203
+records, copied unchanged.
+The National Institute of Standards and Technology provides the original
+vectors at https://github.com/usnistgov/ACVP-Server (gen-val/json-files).
+Of ML-KEM-1024 the operation records match
+15c0f3deeefbfa8cb6cd32a99e1ca3b738c66bf0 and the key checks match
+ad33b3d9504491767f1aa76382464f3b3fa2359e.
+See LICENSES/ML-KEM-NIST.txt for the NIST notice.
+
+SHA-512 with the AArch64 instructions, src/hash/sha512_arm.rs, is a port to Rust
+of crypto/sha512-neon.c in PuTTY, https://git.tartarus.org/simon/putty.git
+commit fca13a17b160da3b5069df3ceab19d4448c4f389, written by Simon Tatham.
+PuTTY is copyright 1997-2021 Simon Tatham. MIT, see LICENSES/PuTTY-MIT, which
+also names the holders of portions of PuTTY.
+Changed: two rounds return the rotated state, the later rounds are a loop over
+the constants, the state is loaded and stored once for all blocks of a call, loads
+and stores take fixed-size arrays, and a token proves the CPU feature. The model
+of the instructions for tests, in src/hash/sha512_arm/, is ours. The port
+replaces the function that came with purecrypto.
+
+Wycheproof vectors from https://github.com/C2SP/wycheproof
+Copyright Google Inc. and Wycheproof contributors, Apache-2.0
+(see LICENSES/Wycheproof-Apache-2.0). Converted by purecrypto to text.
+Filtered AES and RSA groups to retained key sizes and hashes.
+Each file header identifies its upstream JSON file and commit.
+The four ML-KEM-1024 suites at 3fa63dd0344abb611f1fb1d77e119938603ea230
+retain all cases in purecrypto's conversion.
+tools/wycheproof/convert.py is adapted from purecrypto's
+tools/wycheproof/convert.py at the commit above (MIT, see
+LICENSES/purecrypto-MIT): the include list is the retained files, and it
+drops AES-192 and SHA-224 groups and records the upstream test count.
+
+ML-DSA in src/mldsa adapted from Karpelès Lab Inc.'s purecrypto
+https://github.com/KarpelesLab/purecrypto commit 965061f748f8891731e45e747e82ee3830e65556
+Copyright (c) 2026 Karpelès Lab Inc. MIT, see LICENSES/purecrypto-MIT.
+Ported src/mldsa/{mod,field,reduce,encode,sample}.rs to runtime parameter
+sets, prepared keys, typed transforms, streaming verification, checked
+imports, guarded storage and fixed scans with one rejection decision.
+Adapted src/ct/valgrind.rs to test signing on Linux x86-64. The client
+request ABI comes from include/valgrind.h and memcheck/memcheck.h in
+https://sourceware.org/git/valgrind.git commit b50f9a09ca65cc983c934bd0f50059304f3e939f
+(3.27.1). Copyright (C) 2000-2017 Julian Seward.  All rights reserved.
+BSD-style terms for those headers in LICENSES/Valgrind-headers. The Rust
+transcription uses just the shadow-memory requests and running-state probe.
+
+ML-DSA vectors in testdata/mldsa, converted 2026-12-22 by the
+converter that is now tools/mldsa/convert.py.
+Inputs via https://github.com/loadingalias/rscrypto at
+3b17f007e27ca92d01eff0e17652ebe23d97e583, testdata/mldsa, data only.
+The National Institute of Standards and Technology (NIST) supplies the
+ACVP vectors from https://github.com/usnistgov/ACVP-Server commit
+975de31eb83d87039ec88934fdc47d8c312b892d, gen-val/json-files/ML-DSA-*-FIPS204.
+See the intact notice in LICENSES/ML-DSA-NIST.txt. Combined prompt and answer
+by group and case, decoded hex and formatted prehash inputs offline.
+The nine ML-DSA Wycheproof files come from https://github.com/C2SP/wycheproof
+commit 3fa63dd0344abb611f1fb1d77e119938603ea230, testvectors_v1.
+Copyright Google Inc. and Wycheproof contributors, Apache-2.0
+(see LICENSES/Wycheproof-Apache-2.0). Converted cases and flags to binary
+records with shared byte strings. full.bin holds both suites in the source
+checkout. sample.bin selects short examples from both for the CPU level tests.
+Only SHA-256 digests of RFC 9881 Appendix C key encodings are included
+(https://www.rfc-editor.org/rfc/rfc9881.html, IETF Trust, 2025).

@@ -17,9 +17,9 @@ use super::identity::Identity;
 use super::pki::IssuerPolicy;
 use super::plan::{ClientPlan, ServerPlan, Wanted};
 use super::{ProtocolVersion, SupportedCipherSuite};
-use crate::ec::CurveId;
 use crate::signature_registry::{SignaturePolicy, Use};
 use alloc::vec::Vec;
+use straumr_crypto::ec::CurveId;
 
 /// Authentication at both ends of a private connection, including issuers
 /// and revocation evidence. ML-DSA includes the 44, 65 and 87 parameter sets.

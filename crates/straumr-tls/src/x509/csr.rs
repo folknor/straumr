@@ -12,11 +12,11 @@ use alloc::vec::Vec;
 use super::cert::{check_extensions, names_from_strings, parse_general_names};
 use super::extension::{self, Extension, GeneralName};
 use super::{CertSigner, Error, Name, ToName, oid};
-use crate::der::{
+use straumr_crypto::der::{
     Reader, encode_bit_string, encode_context, encode_integer, encode_sequence, encode_tlv,
     oid_tlv, parse_oid, pem_decode, pem_encode, tag,
 };
-use crate::keys::AnyPublicKey;
+use straumr_crypto::keys::AnyPublicKey;
 
 const PEM_LABEL: &str = "CERTIFICATE REQUEST";
 
@@ -322,8 +322,8 @@ impl CertificationRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ec::BoxedEcdsaPrivateKey;
     use crate::x509::{Certificate, DistinguishedName, Time, Validity};
+    use straumr_crypto::ec::BoxedEcdsaPrivateKey;
 
     fn dns(name: &str) -> GeneralName {
         GeneralName::Dns(name.into())
@@ -331,7 +331,7 @@ mod tests {
 
     fn ec_signer_key() -> BoxedEcdsaPrivateKey {
         let mut rng = crate::test_util::drbg(b"csr-test", b"nonce");
-        BoxedEcdsaPrivateKey::try_generate(crate::ec::CurveId::P256, &mut rng).unwrap()
+        BoxedEcdsaPrivateKey::try_generate(straumr_crypto::ec::CurveId::P256, &mut rng).unwrap()
     }
 
     #[test]
@@ -656,8 +656,8 @@ mod tests {
     /// nothing after the last Extension, and no explicit `critical FALSE`.
     #[test]
     fn csr_extension_request_rejects_loose_structure() {
-        use crate::der::{encode_boolean, encode_null, encode_octet_string};
         use crate::x509::extension::{GeneralName, subject_alt_name};
+        use straumr_crypto::der::{encode_boolean, encode_null, encode_octet_string};
 
         let key = ec_signer_key();
         let signer = CertSigner::Ecdsa(&key);
@@ -757,7 +757,7 @@ mod tests {
         let ordered = encode_context(0, &[&a[..], &b[..]].concat());
         assert!(read(&ordered).unwrap().is_empty());
         assert!(read(&[]).is_err());
-        assert!(read(&[ordered, crate::der::encode_null()].concat()).is_err());
+        assert!(read(&[ordered, straumr_crypto::der::encode_null()].concat()).is_err());
         assert!(read(&encode_context(0, &[b, a].concat())).is_err());
         assert!(read(&encode_context(0, &attr(1, &[]))).is_err());
         let unordered = [encode_integer(&[2]), encode_integer(&[1])].concat();
@@ -821,15 +821,15 @@ mod tests {
     /// signer certifies), and a CA issues from it.
     #[test]
     fn pss_signed_csr_verifies_under_its_parameters() {
-        use crate::keys::{AnyPublicKey, PssParams, PssRestriction};
-        use crate::rsa::BoxedRsaPrivateKey;
+        use straumr_crypto::keys::{AnyPublicKey, PssParams, PssRestriction};
+        use straumr_crypto::rsa::BoxedRsaPrivateKey;
         let key =
             BoxedRsaPrivateKey::from_pkcs1_der(&crate::test_util::rsa_test_key_a().to_pkcs1_der())
                 .unwrap();
         for hash in [
-            crate::hash::HashId::Sha256,
-            crate::hash::HashId::Sha384,
-            crate::hash::HashId::Sha512,
+            straumr_crypto::hash::HashId::Sha256,
+            straumr_crypto::hash::HashId::Sha384,
+            straumr_crypto::hash::HashId::Sha512,
         ] {
             let signer = CertSigner::RsaPss(&key, hash);
             let csr = CertificationRequest::create(
@@ -840,7 +840,7 @@ mod tests {
             .unwrap();
             assert_eq!(
                 csr.signature_algorithm_oid().unwrap(),
-                crate::algorithm_oid::ID_RSASSA_PSS
+                straumr_crypto::algorithm_oid::ID_RSASSA_PSS
             );
             assert_eq!(
                 csr.signature_algorithm().unwrap().pss_params(),
@@ -940,7 +940,8 @@ mod tests {
 
         let mut rng = crate::test_util::drbg(b"ca-key", b"nonce");
         let ca_key =
-            BoxedEcdsaPrivateKey::try_generate(crate::ec::CurveId::P384, &mut rng).unwrap();
+            BoxedEcdsaPrivateKey::try_generate(straumr_crypto::ec::CurveId::P384, &mut rng)
+                .unwrap();
         let ca_signer = CertSigner::Ecdsa(&ca_key);
         let ca_name = DistinguishedName::common_name("Issuing CA");
         let validity = Validity::new(

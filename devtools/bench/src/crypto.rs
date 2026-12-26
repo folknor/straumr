@@ -7,7 +7,7 @@
 //! Every workload does a fixed amount of work through the public API inside
 //! the window and reports how much it did. Outside the window it reports the
 //! kernel each accelerated primitive dispatches to (`kernel_NAME=`, from
-//! `straumr_tls::bench`, so under the `STRAUMR_TEST_CPU` mask the bench
+//! `straumr_crypto::bench`, so under the `STRAUMR_TEST_CPU` mask the bench
 //! passes).
 //!
 //! - `tls-bulk`: application data one way through an in-memory
@@ -30,13 +30,13 @@ mod signature;
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, read_fixture};
 use std::hint::black_box;
 use std::path::Path;
-use straumr_tls::ct::ConstantTimeEq as _;
-use straumr_tls::ec::CurveId;
-use straumr_tls::hash::{
+use straumr_crypto::ct::ConstantTimeEq as _;
+use straumr_crypto::ec::CurveId;
+use straumr_crypto::hash::{
     Digest, ExtendableOutput as _, Sha1, Sha3_256, Sha256, Sha384, Sha512, Shake128, XofReader as _,
 };
-use straumr_tls::keys::{AnyPrivateKey, Pkcs8ReadOptions};
-use straumr_tls::mlkem::{MlKem768DecapsKey, MlKem1024DecapsKey};
+use straumr_crypto::keys::{AnyPrivateKey, Pkcs8ReadOptions};
+use straumr_crypto::mlkem::{MlKem768DecapsKey, MlKem1024DecapsKey};
 use straumr_tls::tls::{
     self, ClientConfig, ClientPolicy, Connection, IssuerPolicy, NamedGroup, ProtocolVersion,
     RootCertStore, ServerConfig, ServerPolicy, SigningKey, SupportedCipherSuite,
@@ -64,7 +64,7 @@ pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) 
 /// window. Absent from a build without `straumr_bench`.
 fn put_kernels(report: &mut Report) {
     #[cfg(straumr_bench)]
-    for (name, kernel) in straumr_tls::bench::kernels() {
+    for (name, kernel) in straumr_crypto::bench::kernels() {
         report.put(&format!("kernel_{name}"), kernel);
     }
     #[cfg(not(straumr_bench))]

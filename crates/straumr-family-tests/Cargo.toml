@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dev-dependencies]
+straumr-crypto.workspace = true
 straumr-diagnostics = { workspace = true, features = ["observer"] }
 straumr-http-core = { workspace = true, features = ["client"] }
 straumr-http = { workspace = true, features = ["high-level-client", "tokio"] }

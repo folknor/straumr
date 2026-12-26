@@ -4,7 +4,7 @@ use super::{Origin, PacSource, SystemSettings};
 use crate::target::RouteSlot;
 use crate::{Bypass, Dialect, Result, proxy::Vocabulary};
 use std::collections::BTreeMap;
-use straumr_tls::Zeroizing;
+use straumr_crypto::Zeroizing;
 
 type Values = BTreeMap<(String, String), Zeroizing<String>>;
 

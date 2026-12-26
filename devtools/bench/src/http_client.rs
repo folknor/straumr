@@ -45,11 +45,11 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
+use straumr_crypto::keys::{AnyPrivateKey, Pkcs8ReadOptions};
 use straumr_http::{
     BlockingClient, BlockingResponse, Client, Config, Connect, Connector, Direct, Duplex, Protocol,
     ProtocolPolicy, Request, Response, StatusCode, Target, TlsPolicy, Url,
 };
-use straumr_tls::keys::{AnyPrivateKey, Pkcs8ReadOptions};
 use straumr_tls::tls::{self, RootCertStore, SigningKey};
 use tokio::sync::{Semaphore, watch};
 

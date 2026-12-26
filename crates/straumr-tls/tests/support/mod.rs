@@ -1,12 +1,14 @@
-use straumr_tls::{
+use straumr_crypto::{
     ec::{BoxedEcdsaPrivateKey, CurveId},
     rng::OsRng,
     rsa::BoxedRsaPrivateKey,
+};
+use straumr_tls::{
     tls::{RootCertStore, SigningKey},
     x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
 };
 pub fn identity(kind: &str) -> (SigningKey, Certificate, String, RootCertStore) {
-    use straumr_tls::mldsa::{ParameterSet, PrivateKey};
+    use straumr_crypto::mldsa::{ParameterSet, PrivateKey};
     let key = match kind {
         "mldsa44" | "mldsa65" | "mldsa87" => {
             let set = match kind {
@@ -17,8 +19,10 @@ pub fn identity(kind: &str) -> (SigningKey, Certificate, String, RootCertStore) 
             SigningKey::MlDsa(PrivateKey::try_generate(set, &mut OsRng).unwrap())
         }
         "rsa" | "pss256" | "pss384" | "pss512" => SigningKey::Rsa(
-            BoxedRsaPrivateKey::from_pkcs1_pem(include_str!("../../testdata/rsa2048_test_a.pem"))
-                .unwrap(),
+            BoxedRsaPrivateKey::from_pkcs1_pem(include_str!(
+                "../../../straumr-crypto/testdata/rsa2048_test_a.pem"
+            ))
+            .unwrap(),
         ),
         curve => SigningKey::Ecdsa(
             BoxedEcdsaPrivateKey::try_generate(
@@ -35,7 +39,7 @@ pub fn identity(kind: &str) -> (SigningKey, Certificate, String, RootCertStore) 
     };
     let (signer, pem) = match &key {
         SigningKey::Rsa(k) if kind.starts_with("pss") => {
-            use straumr_tls::{der::*, hash::HashId};
+            use straumr_crypto::{der::*, hash::HashId};
             let signer = CertSigner::RsaPss(
                 k,
                 match kind {
@@ -61,7 +65,7 @@ pub fn identity(kind: &str) -> (SigningKey, Certificate, String, RootCertStore) 
         }
         SigningKey::MlDsa(k) => (
             CertSigner::MlDsa(k),
-            straumr_tls::der::pem_encode("PRIVATE KEY", &k.to_pkcs8_der()),
+            straumr_crypto::der::pem_encode("PRIVATE KEY", &k.to_pkcs8_der()),
         ),
         SigningKey::Rsa(k) => (CertSigner::Rsa(k), k.to_pkcs8_pem()),
         SigningKey::Ecdsa(k) => (CertSigner::Ecdsa(k), k.to_pkcs8_pem()),

@@ -13,10 +13,12 @@ use std::{
 };
 use straumr_proxy::{
     TlsPolicy,
-    straumr_tls::{
-        TlsStream,
+    straumr_crypto::{
         ec::{BoxedEcdsaPrivateKey, CurveId},
         rng::{EntropySource, OsRng, RngError},
+    },
+    straumr_tls::{
+        TlsStream,
         tls::{Connection, Identity, RootCertStore, ServerConfig, ServerPolicy, SigningKey},
         x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
     },

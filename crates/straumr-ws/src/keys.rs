@@ -8,7 +8,7 @@
 //! it has not seen; it is not encryption.
 use std::{fmt, sync::Arc, vec::Vec};
 
-use straumr_tls::hash::{Digest, Sha1};
+use straumr_crypto::hash::{Digest, Sha1};
 
 use crate::{EntropyError, WsError, tuning::OS_BATCH};
 

@@ -492,7 +492,6 @@ fn has_acceptable_policy(tree: &PolicyTree<'_>, user_set: Option<&[PolicyOid]>) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rsa::BoxedRsaPrivateKey;
     use crate::signature_registry::SignaturePolicy;
     use crate::test_util::{rsa_test_key_a, rsa_test_key_b};
     use crate::tls::pki::search::{ChainPurpose, CheckTime, Verifier};
@@ -503,6 +502,7 @@ mod tests {
     use crate::x509::{CertSigner, Certificate, DistinguishedName, Extension, Time};
     use alloc::vec;
     use alloc::vec::Vec;
+    use straumr_crypto::rsa::BoxedRsaPrivateKey;
 
     // Two example policy OIDs and the CA/B-forum DV policy.
     static P_A: PolicyOid = PolicyOid::from_static(&[2, 23, 140, 1, 2, 1]);
@@ -537,7 +537,7 @@ mod tests {
             &CertSigner::Rsa(&root_k),
             &root_name,
             &int_name,
-            &crate::keys::AnyPublicKey::Rsa(int_k.public_key().clone()),
+            &straumr_crypto::keys::AnyPublicKey::Rsa(int_k.public_key().clone()),
             &validity(),
             2,
             &int_all,
@@ -554,7 +554,7 @@ mod tests {
             &CertSigner::Rsa(&int_k),
             &int_name,
             &leaf_name,
-            &crate::keys::AnyPublicKey::Rsa(leaf_k.public_key().clone()),
+            &straumr_crypto::keys::AnyPublicKey::Rsa(leaf_k.public_key().clone()),
             &validity(),
             3,
             &leaf_all,
@@ -729,7 +729,7 @@ mod tests {
     /// interpreted MUST be rejected, on an issuer as on the leaf.
     #[test]
     fn an_unknown_qualifier_is_refused_only_in_a_critical_extension() {
-        use crate::der::{encode_sequence, encode_string, oid_tlv, tag};
+        use straumr_crypto::der::{encode_sequence, encode_string, oid_tlv, tag};
         let policies = |qualifier: &[u64], critical| {
             let value = encode_string(tag::IA5_STRING, "https://cps.example/");
             let qualifier = encode_sequence(&[oid_tlv(qualifier), value].concat());
@@ -1145,7 +1145,7 @@ mod tests {
                 &CertSigner::Rsa(signer),
                 &issuer_name,
                 &name,
-                &crate::keys::AnyPublicKey::Rsa(ca_b.public_key().clone()),
+                &straumr_crypto::keys::AnyPublicKey::Rsa(ca_b.public_key().clone()),
                 &validity(),
                 2 + i as u64,
                 &int_all,
@@ -1165,7 +1165,7 @@ mod tests {
             &CertSigner::Rsa(signer),
             &issuer_name,
             &DistinguishedName::common_name("leaf.example"),
-            &crate::keys::AnyPublicKey::Rsa(ca_b.public_key().clone()),
+            &straumr_crypto::keys::AnyPublicKey::Rsa(ca_b.public_key().clone()),
             &validity(),
             100,
             &leaf_all,

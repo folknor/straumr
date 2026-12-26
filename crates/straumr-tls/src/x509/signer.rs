@@ -1,19 +1,19 @@
 //! A signing key for issuing certificates and certification requests - RSA
 //! (PKCS#1 v1.5 or PSS), ECDSA or pure ML-DSA.
 
-use crate::algorithm_oid;
-use crate::rng::RngCore;
-use crate::rsa::{Mgf1Scheme, PssSpec};
 use alloc::vec::Vec;
+use straumr_crypto::algorithm_oid;
+use straumr_crypto::rng::RngCore;
+use straumr_crypto::rsa::{Mgf1Scheme, PssSpec};
 
 use super::Error;
-use crate::der::algorithm_identifier;
-use crate::der::{encode_sequence, oid_tlv};
-use crate::ec::BoxedEcdsaPrivateKey;
-use crate::hash::{Digest, HashId, Sha256};
-use crate::keys::{AnyPrivateKey, AnyPublicKey, PssParams, PssRestriction};
+use straumr_crypto::der::algorithm_identifier;
+use straumr_crypto::der::{encode_sequence, oid_tlv};
+use straumr_crypto::ec::BoxedEcdsaPrivateKey;
+use straumr_crypto::hash::{Digest, HashId, Sha256};
+use straumr_crypto::keys::{AnyPrivateKey, AnyPublicKey, PssParams, PssRestriction};
 
-use crate::rsa::BoxedRsaPrivateKey;
+use straumr_crypto::rsa::BoxedRsaPrivateKey;
 
 /// A certificate/CSR signing key.
 ///
@@ -25,7 +25,7 @@ use crate::rsa::BoxedRsaPrivateKey;
 ///
 /// RSA and ECDSA issuance is deterministic. ECDSA derives its nonce per
 /// RFC 6979 and PSS derives its public salt from the modulus and message.
-/// ML-DSA uses fresh randomness from [`crate::rng::OsRng`] for each signature.
+/// ML-DSA uses fresh randomness from [`straumr_crypto::rng::OsRng`] for each signature.
 /// A failed draw or exhausted retries return [`Error::Entropy`]. For an
 /// external RNG, use [`SignatureAlgId`] with the two-phase issuance APIs.
 #[non_exhaustive]
@@ -42,12 +42,12 @@ pub enum CertSigner<'a> {
     /// so a self-signed CA built from it carries an `id-RSASSA-PSS` SPKI
     /// that refuses PKCS#1 v1.5.
     ///
-    /// [`PssParams::for_hash`]: crate::keys::PssParams::for_hash
+    /// [`PssParams::for_hash`]: straumr_crypto::keys::PssParams::for_hash
     RsaPss(&'a BoxedRsaPrivateKey, HashId),
     /// An ECDSA signing key.
     Ecdsa(&'a BoxedEcdsaPrivateKey),
     /// An ML-DSA signing key with its own parameter set.
-    MlDsa(&'a crate::mldsa::PrivateKey),
+    MlDsa(&'a straumr_crypto::mldsa::PrivateKey),
 }
 
 /// The signature algorithm of an externally held (TPM/HSM) CA key.
@@ -94,7 +94,7 @@ pub enum SignatureAlgId {
     /// `ecdsa-with-SHA512`. Signature is the `Ecdsa-Sig-Value` DER SEQUENCE.
     EcdsaSha512,
     /// Pure ML-DSA over the TBS bytes with empty context. Supply the raw signature.
-    MlDsa(crate::mldsa::ParameterSet),
+    MlDsa(straumr_crypto::mldsa::ParameterSet),
 }
 
 impl SignatureAlgId {
@@ -159,7 +159,7 @@ fn sign_pss_deterministic<D: Digest>(
 ) -> Result<Vec<u8>, Error> {
     let seed = Sha256::digest(&key.public_key().to_pkcs1_der());
     let nonce = Sha256::digest(tbs);
-    let mut drbg = crate::rng::HmacDrbg::<Sha256>::new(
+    let mut drbg = straumr_crypto::rng::HmacDrbg::<Sha256>::new(
         seed.as_ref(),
         nonce.as_ref(),
         b"straumr x509 RSASSA-PSS salt",
@@ -167,7 +167,7 @@ fn sign_pss_deterministic<D: Digest>(
     .map_err(Error::Entropy)?;
     let mut salt = D::zeroed_output();
     drbg.try_fill_bytes(salt.as_mut())
-        .map_err(crate::rsa::Error::Entropy)?;
+        .map_err(straumr_crypto::rsa::Error::Entropy)?;
     Ok(PssSpec::<Mgf1Scheme<D>>::sign_with_salt(
         key,
         tbs,
@@ -214,10 +214,10 @@ impl CertSigner<'_> {
         match self {
             CertSigner::Rsa(k) => Ok(k.sign_pkcs1v15::<Sha256>(tbs)?),
             CertSigner::RsaPss(k, hash) => {
-                crate::hash::with_digest!(*hash, D => sign_pss_deterministic::<D>(k, tbs))
+                straumr_crypto::with_digest!(*hash, D => sign_pss_deterministic::<D>(k, tbs))
             }
             Self::MlDsa(k) => k
-                .try_sign(&mut crate::rng::OsRng, tbs)
+                .try_sign(&mut straumr_crypto::rng::OsRng, tbs)
                 .map_err(Error::Entropy),
             CertSigner::Ecdsa(k) => Ok(k.sign_natural(tbs).map_err(Error::Ec)?.to_der()),
         }
@@ -239,8 +239,8 @@ impl CertSigner<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ec::CurveId;
     use crate::x509::SignatureAlgorithmIdentifier;
+    use straumr_crypto::ec::CurveId;
 
     /// Whoever issues the same certificate twice gets the same bytes, also from
     /// another version of this crate. So the signatures are held to their digests.
@@ -266,13 +266,13 @@ mod tests {
     #[test]
     fn pss_issuance_says_that_a_key_is_too_small() {
         let key = BoxedRsaPrivateKey::from_pkcs8_pem_with_policy(
-            include_str!("../../testdata/rsa512_selfsigned_key.pem"),
-            &crate::rsa::RsaPolicy::LEGACY,
+            include_str!("../../../straumr-crypto/testdata/rsa512_selfsigned_key.pem"),
+            &straumr_crypto::rsa::RsaPolicy::LEGACY,
         )
         .unwrap();
         assert_eq!(
             CertSigner::RsaPss(&key, HashId::Sha256).sign(b"certificate"),
-            Err(Error::Rsa(crate::rsa::Error::MessageTooLong))
+            Err(Error::Rsa(straumr_crypto::rsa::Error::MessageTooLong))
         );
     }
 

@@ -2,7 +2,6 @@
 //! leaf (RFC 8446 section 4.4.2.1): which of them are judged, and how.
 
 use super::options::*;
-use crate::ec::BoxedEcdsaPrivateKey;
 use crate::tls::Identity;
 use crate::tls::refusal::expect::*;
 use crate::tls::{
@@ -14,6 +13,7 @@ use crate::x509::{
     extension,
 };
 use alloc::{sync::Arc, vec, vec::Vec};
+use straumr_crypto::ec::BoxedEcdsaPrivateKey;
 
 const V13: ProtocolVersion = ProtocolVersion::TLSv1_3;
 
@@ -171,7 +171,8 @@ fn a_staple_on_an_issuer_is_judged_like_one_on_the_leaf() {
     let chain = vec![leaf.to_der().to_vec(), middle.der()];
     let good = middle.says(&leaf, Says::Good);
     let invalid = |check| Err(unreliable(check, 1, 1));
-    let unreadable = |error: crate::der::Error| invalid(OcspCheckError::X509(error.into()));
+    let unreadable =
+        |error: straumr_crypto::der::Error| invalid(OcspCheckError::X509(error.into()));
     for (what, staple, expected) in [
         ("none", None, Ok(())),
         ("good", root.says(&middle.cert, Says::Good), Ok(())),
@@ -188,12 +189,12 @@ fn a_staple_on_an_issuer_is_judged_like_one_on_the_leaf() {
         (
             "garbage",
             Some(vec![0x30, 0]),
-            unreadable(crate::der::Error::Truncated),
+            unreadable(straumr_crypto::der::Error::Truncated),
         ),
         (
             "no DER at all",
             Some(vec![0]),
-            unreadable(crate::der::Error::Malformed),
+            unreadable(straumr_crypto::der::Error::Malformed),
         ),
         (
             "no status",
@@ -389,9 +390,9 @@ fn a_client_with_nothing_but_pins_asks_for_no_responses() {
     both.add_der(ca.der()).unwrap();
     // A CA that is distrusted signs nothing that counts.
     let mut by_cert = both.clone();
-    by_cert.distrust_cert_sha256(crate::CertSha256(crate::hash::sha256(&ca.der())));
+    by_cert.distrust_cert_sha256(crate::CertSha256(straumr_crypto::hash::sha256(&ca.der())));
     let mut by_key = both.clone();
-    by_key.distrust_spki_sha256(crate::SpkiSha256(crate::hash::sha256(
+    by_key.distrust_spki_sha256(crate::SpkiSha256(straumr_crypto::hash::sha256(
         ca.cert.spki_der().unwrap(),
     )));
     let staple = ca.says(&leaf, Says::Good).unwrap();
@@ -682,7 +683,7 @@ fn staples_on_issuers_are_kept_and_judged_below_the_anchor() {
 /// The certificate of `ca` with its key written as a compressed point, signed
 /// again by `issuer`.
 fn compressed(issuer: &Ca, ca: &Ca) -> Certificate {
-    use crate::der::{Reader, encode_bit_string, encode_sequence};
+    use straumr_crypto::der::{Reader, encode_bit_string, encode_sequence};
     let mut outer = Reader::new(ca.cert.to_der());
     let mut outer = outer.read_sequence().unwrap();
     let mut fields = outer.read_sequence().unwrap();

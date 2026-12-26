@@ -550,8 +550,8 @@ fn drain<E: Engine12>(engine: &mut E) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cipher::{AeadAlgorithm, AeadKey};
     use crate::tls::crypto::AeadAlg;
+    use straumr_crypto::cipher::{AeadAlgorithm, AeadKey};
 
     #[test]
     fn close_notify_at_write_cap_latches_error() {

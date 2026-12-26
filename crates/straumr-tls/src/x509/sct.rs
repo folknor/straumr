@@ -30,12 +30,12 @@
 //! by [`Sct::signed_data_for_precert`] / [`Sct::signed_data_for_x509`]; see
 //! those for the byte layout.
 
-use crate::algorithm_oid;
 use alloc::vec::Vec;
+use straumr_crypto::algorithm_oid;
 
 use super::{Certificate, Error, oid};
-use crate::der::Reader;
-use crate::hash::{Digest, Sha256};
+use straumr_crypto::der::Reader;
+use straumr_crypto::hash::{Digest, Sha256};
 
 /// Upper bound on the number of SCTs accepted in one
 /// `SignedCertificateTimestampList`. Every entry naming a trusted log
@@ -330,7 +330,7 @@ impl Sct {
             3 => algorithm_oid::ECDSA_WITH_SHA256,
             _ => return false,
         };
-        let Ok(key) = crate::keys::AnyPublicKey::from_spki_der(&log.spki_der) else {
+        let Ok(key) = straumr_crypto::keys::AnyPublicKey::from_spki_der(&log.spki_der) else {
             return false;
         };
         let sig_alg = super::SignatureAlgorithmIdentifier::from_oid(sig_alg_oid);
@@ -418,7 +418,7 @@ pub fn reconstruct_precert_tbs(cert: &Certificate) -> Result<Vec<u8>, Error> {
 /// precert always has at least the poison so post-removal emptiness is
 /// possible only for degenerate inputs).
 fn rebuild_tbs_without(tbs_der: &[u8], remove_oids: &[&[u64]]) -> Result<Vec<u8>, Error> {
-    use crate::der::{encode_context, encode_sequence, parse_oid, tag};
+    use straumr_crypto::der::{encode_context, encode_sequence, parse_oid, tag};
 
     let mut seq = Reader::only_sequence(tbs_der)?;
 
@@ -597,12 +597,12 @@ pub fn verify_standalone_sct(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
-    use crate::keys::AnyPublicKey;
     use crate::test_util::rsa_test_key_a;
     use crate::x509::extension;
     use crate::x509::{CertSigner, Certificate, DistinguishedName, GeneralName, Time, Validity};
     use alloc::vec;
+    use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
+    use straumr_crypto::keys::AnyPublicKey;
 
     fn validity() -> Validity {
         Validity::new(
@@ -665,7 +665,7 @@ mod tests {
         (issuer, leaf)
     }
 
-    use crate::rsa::BoxedRsaPrivateKey;
+    use straumr_crypto::rsa::BoxedRsaPrivateKey;
 
     #[test]
     fn sct_list_round_trip() {

@@ -1,6 +1,6 @@
 -- mlkem: --count deterministic ML-KEM-768 operations, or with --set 1024
 -- ML-KEM-1024 ones, of one --op through
--- the public straumr_tls::mlkem API: keygen (from_seeds, a fresh seed each
+-- the public straumr_crypto::mlkem API: keygen (from_seeds, a fresh seed each
 -- time), encapsulate (encapsulate_deterministic, a fresh message each time)
 -- or decapsulate (one ciphertext, checked outside the window to recover the
 -- encapsulated secret). ML-KEM is the public caller of the multi-lane

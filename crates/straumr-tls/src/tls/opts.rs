@@ -11,12 +11,12 @@ use super::{
     CertificateVerifier, ClientAuth, Clock, CrlStore, Error, Identity, IssuerPolicy, KeyLog,
     RecordSizeLimit, RootCertStore,
 };
-use crate::keys::AnyPublicKey;
 use crate::signature_registry::{SignaturePolicy, Use, find_by_tls_scheme, operation};
 use crate::x509::Time;
-#[cfg(test)]
-use crate::{ec::BoxedEcdsaPrivateKey, rsa::BoxedRsaPrivateKey};
 use alloc::{sync::Arc, vec::Vec};
+use straumr_crypto::keys::AnyPublicKey;
+#[cfg(test)]
+use straumr_crypto::{ec::BoxedEcdsaPrivateKey, rsa::BoxedRsaPrivateKey};
 
 /// What the engines of both roles have.
 #[derive(Clone)]

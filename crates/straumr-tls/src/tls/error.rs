@@ -299,7 +299,7 @@ pub enum Error {
     /// Neither a missing name nor an empty string identifies a peer.
     MissingServerName,
     /// The configured entropy source could not fulfill a request.
-    Entropy(crate::rng::RngError),
+    Entropy(straumr_crypto::rng::RngError),
     /// The [`HandshakeSigner`](super::HandshakeSigner) of this side did not sign. The cause
     /// is the `source()`, and what it says is about the signer: a TLS error in there is not
     /// this connection's. Maps to `internal_error`.

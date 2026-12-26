@@ -2,11 +2,11 @@
 //! configuration and connection that uses it.
 
 use super::codec::SignatureScheme;
-use crate::keys::AnyPublicKey;
 use crate::signature_registry::SignaturePolicy;
 use crate::x509::cert::CaRole;
 use crate::x509::{Certificate, SignatureAlgorithmIdentifier};
 use alloc::vec::Vec;
+use straumr_crypto::keys::AnyPublicKey;
 
 /// One certificate, as far as it can be read. What cannot is `None`: peers can know more
 /// than this crate does.
@@ -122,11 +122,6 @@ impl ShownChain {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::algorithm_oid;
-    use crate::der::{encode_bit_string, encode_context, encode_null, encode_sequence, oid_tlv};
-    use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
-    use crate::hash::Sha1;
-    use crate::rsa::BoxedRsaPrivateKey;
     use crate::tls::{ClientConfig, ClientPolicy, ConfigError, Identity, ServerConfig};
     use crate::tls::{ServerPolicy, SigningKey};
     use crate::x509::cert::{build_tbs_raw, legacy_extensions};
@@ -135,6 +130,13 @@ mod tests {
         CertSigner, DistinguishedName, Error, Extension, KeyUsageBits, Time, Validity,
     };
     use alloc::vec;
+    use straumr_crypto::algorithm_oid;
+    use straumr_crypto::der::{
+        encode_bit_string, encode_context, encode_null, encode_sequence, oid_tlv,
+    };
+    use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
+    use straumr_crypto::hash::Sha1;
+    use straumr_crypto::rsa::BoxedRsaPrivateKey;
 
     fn validity() -> Validity {
         Validity::new(

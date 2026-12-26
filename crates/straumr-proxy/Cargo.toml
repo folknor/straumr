@@ -29,10 +29,11 @@ native-roots = ["straumr-tls/native-roots"]
 system-trust = ["straumr-http/system-trust"]
 
 [dependencies]
+straumr-crypto = { workspace = true, features = ["legacy-digests"] }
 straumr-diagnostics.workspace = true
 straumr-time = { workspace = true, features = ["socket"] }
 straumr-http-core = { workspace = true, features = ["client"] }
-straumr-tls = { workspace = true, features = ["legacy-digests"] }
+straumr-tls.workspace = true
 straumr-http = { workspace = true, features = ["blocking"] }
 async-channel.workspace = true
 async-lock.workspace = true

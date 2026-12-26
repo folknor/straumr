@@ -1,10 +1,12 @@
 //! Somebody with a name and a key that are the same in every run, the
 //! certificates they give each other, and an in-memory handshake.
-use straumr_tls::{
+use straumr_crypto::{
     ec::{BoxedEcdsaPrivateKey, CurveId},
     hash::{Sha256, sha256},
     mldsa::{ParameterSet, PrivateKey},
     rng::HmacDrbg,
+};
+use straumr_tls::{
     tls::{ClientAuth, ClientConfig, ClientConfigBuilder, ClientPolicy, Connection, Error},
     tls::{Identity, RootCertStore, ServerConfig, ServerConfigBuilder, ServerPolicy, SigningKey},
     x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},

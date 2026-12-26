@@ -271,7 +271,10 @@ mod tests {
             (Error::NotTls, true),
             (Error::QuietLimit, true),
             (Error::ExtendedMasterSecretRequired, true),
-            (Error::Entropy(crate::rng::RngError::Unavailable), false),
+            (
+                Error::Entropy(straumr_crypto::rng::RngError::Unavailable),
+                false,
+            ),
             (Error::NoVerificationTime, false),
             (
                 Error::VerifierUnavailable(crate::tls::VerifierUnavailable::new("busy")),
@@ -368,7 +371,7 @@ mod tests {
             assert!(!shown.contains("secret"), "{shown}");
         }
         // One that only passes a TLS error on is no link of its own.
-        let tls = Error::Entropy(crate::rng::RngError::Unavailable);
+        let tls = Error::Entropy(straumr_crypto::rng::RngError::Unavailable);
         let failure = Failure::Stream(crate::stream::invalid(tls.clone()));
         assert_eq!(failure.to_string(), tls.to_string());
         assert_eq!(

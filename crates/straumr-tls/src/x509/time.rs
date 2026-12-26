@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use core::ops::Bound;
 
 use super::Error;
-use crate::der::{Reader, encode_sequence, encode_string, tag};
+use straumr_crypto::der::{Reader, encode_sequence, encode_string, tag};
 
 /// A validated UTC instant with one-second precision. The signed offset
 /// preserves pre-epoch dates and the full range of an unsigned clock.

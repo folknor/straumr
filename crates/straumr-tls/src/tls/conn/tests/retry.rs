@@ -276,7 +276,7 @@ fn a_retry_never_repeats_a_p384_key() {
 }
 
 fn independent_keys(both: [NamedGroup; 2]) {
-    use crate::mlkem::MlKem768EncapsKey;
+    use straumr_crypto::mlkem::MlKem768EncapsKey;
     let keys = |shares: &[(NamedGroup, Vec<u8>)]| {
         shares
             .iter()

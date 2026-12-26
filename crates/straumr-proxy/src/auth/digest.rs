@@ -8,7 +8,7 @@ use std::sync::{
     Arc, OnceLock,
     atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
 };
-use straumr_tls::{
+use straumr_crypto::{
     hash::{Digest, Sha256, legacy::Md5},
     rng::EntropySource,
 };
@@ -396,17 +396,17 @@ mod tests {
         let expected = Hash::Md5.hex(&[format!("{ha1}:n:0000000a:c:auth:{ha2}").as_bytes()]);
         let v = s.answer(&login, "CONNECT", "h:443", 10, "c").unwrap();
         assert_eq!(field(&v, "response"), expected);
-        s.authorization(&login, "GET", "/", &straumr_tls::rng::OsRng)
+        s.authorization(&login, "GET", "/", &straumr_crypto::rng::OsRng)
             .unwrap();
         let v = s
-            .authorization(&login, "GET", "/", &straumr_tls::rng::OsRng)
+            .authorization(&login, "GET", "/", &straumr_crypto::rng::OsRng)
             .unwrap();
         assert_eq!(field(&v, "nc"), "00000002");
     }
     struct UnexpectedDraw;
 
     impl EntropySource for UnexpectedDraw {
-        fn try_fill(&self, _: &mut [u8]) -> std::result::Result<(), straumr_tls::rng::RngError> {
+        fn try_fill(&self, _: &mut [u8]) -> std::result::Result<(), straumr_crypto::rng::RngError> {
             panic!("a session already has its client nonce")
         }
     }
@@ -421,12 +421,12 @@ mod tests {
             let first = pick();
             let again = pick().counting_with(&first);
             let a = first
-                .authorization(&login, "GET", "/", &straumr_tls::rng::OsRng)
+                .authorization(&login, "GET", "/", &straumr_crypto::rng::OsRng)
                 .unwrap();
             let entropy: &dyn EntropySource = if same {
                 &UnexpectedDraw
             } else {
-                &straumr_tls::rng::OsRng
+                &straumr_crypto::rng::OsRng
             };
             let b = again.authorization(&login, "GET", "/", entropy).unwrap();
             assert_eq!(field(&a, "cnonce") == field(&b, "cnonce"), same);
@@ -457,7 +457,7 @@ mod tests {
         let (session, _) = Session::pick(&offers).unwrap();
         session.shared.count.store(u32::MAX - 1, Relaxed);
         let login = Credentials::new("u", "p");
-        let header = || session.authorization(&login, "GET", "/", &straumr_tls::rng::OsRng);
+        let header = || session.authorization(&login, "GET", "/", &straumr_crypto::rng::OsRng);
         assert!(header().unwrap().to_str().unwrap().contains("nc=ffffffff"));
         for _ in 0..2 {
             assert!(matches!(header(), Err(Error::DigestCountExhausted)));

@@ -6,8 +6,8 @@ use crate::{
     handshake::{HANDSHAKE_READ_SIZE, Phase},
 };
 use std::sync::Arc;
+use straumr_crypto::rng::EntropySource;
 use straumr_http_core::{ClientConn, ClientEvent, PeerError, Request};
-use straumr_tls::rng::EntropySource;
 
 pub(super) struct Connect {
     proxy: Proxy,

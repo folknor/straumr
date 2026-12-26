@@ -6,6 +6,7 @@
     doc = include_str!("../README.md")
 )]
 #![forbid(unsafe_code)]
+pub use straumr_crypto;
 pub use straumr_tls;
 
 #[cfg(all(

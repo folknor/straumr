@@ -5,14 +5,14 @@ use alloc::vec::Vec;
 
 use super::parse::{parse_ca_status, parse_key_usage};
 use super::{CaStatus, Certificate, SubjectAltNames};
-use crate::der::{encode_bit_string, encode_context, encode_integer, encode_sequence};
-use crate::keys::{AnyPrivateKey, AnyPublicKey};
-use crate::rsa::{BoxedRsaPrivateKey, BoxedRsaPublicKey};
 use crate::x509::{
     CertSigner, CertificationRequest, Error, Extension, GeneralName, KeyUsage, Name,
     SignatureAlgId, ToName, Validity,
 };
 use crate::x509::{extension, oid};
+use straumr_crypto::der::{encode_bit_string, encode_context, encode_integer, encode_sequence};
+use straumr_crypto::keys::{AnyPrivateKey, AnyPublicKey};
+use straumr_crypto::rsa::{BoxedRsaPrivateKey, BoxedRsaPublicKey};
 
 /// The names of a certificate or request from strings: addresses, and DNS names
 /// as [`ReferenceName`](crate::ident::ReferenceName) maps them. What is neither
@@ -581,7 +581,7 @@ mod tests {
             let unreadable = Extension {
                 oid: oid.to_vec(),
                 critical: true,
-                value: crate::der::encode_null(),
+                value: straumr_crypto::der::encode_null(),
             };
             let extensions = [unreadable, san.clone()];
             assert!(issue(&empty, &extensions).is_err());
@@ -606,9 +606,9 @@ mod tests {
     /// either. Beyond that the names are the caller's.
     #[test]
     fn a_san_names_somebody() {
-        use crate::der::{encode_oid, encode_string, encode_tlv, oid_tlv, tag};
         use GeneralName::{Dns, Email, IpV6, Uri};
         use alloc::string::String;
+        use straumr_crypto::der::{encode_oid, encode_string, encode_tlv, oid_tlv, tag};
         let key = crate::test_util::p384_key(b"san");
         let signer = CertSigner::Ecdsa(&key);
         let public = signer.public_key();
@@ -715,7 +715,7 @@ mod tests {
                 }
                 let mut trailing = san;
                 trailing.value.extend([5, 0]);
-                let expected = Error::Der(crate::der::Error::TrailingData);
+                let expected = Error::Der(straumr_crypto::der::Error::TrailingData);
                 assert_eq!(read(&trailing), Err(expected));
                 assert_eq!(issue(&[trailing]).err(), Some(expected));
             }
@@ -769,9 +769,13 @@ mod tests {
         assert_eq!(read(&san), Ok(()));
         assert_eq!(issue(&[san]).err(), Some(Error::Malformed));
 
-        let trailing = [encode_sequence(&postal_address), crate::der::encode_null()].concat();
+        let trailing = [
+            encode_sequence(&postal_address),
+            straumr_crypto::der::encode_null(),
+        ]
+        .concat();
         let san = raw(false, &[encode_tlv(0xa4, &trailing)]);
-        let expected = Some(Error::Der(crate::der::Error::TrailingData));
+        let expected = Some(Error::Der(straumr_crypto::der::Error::TrailingData));
         assert_eq!(issue(core::slice::from_ref(&san)).err(), expected);
         assert_eq!(read(&san).err(), expected);
 
@@ -884,9 +888,9 @@ mod tests {
     /// CRL by it.
     #[test]
     fn what_a_ca_issues_has_its_exact_name() {
-        use crate::der::{encode_string, encode_tlv, oid_tlv, tag};
         use crate::tls::{CertificatePolicy, CertificateReason, CrlStore, RootCertStore};
         use crate::x509::{CrlBuilder, KeyUsageBits};
+        use straumr_crypto::der::{encode_string, encode_tlv, oid_tlv, tag};
         const LOCALITY: &[u64] = &[2, 5, 4, 7];
         const SERIAL_NUMBER: &[u64] = &[2, 5, 4, 5];
         let atv = |arcs: &[u64], tag, text: &str| {

@@ -1,42 +1,21 @@
 //! Pure-Rust TLS 1.2 and 1.3 with X.509 path validation and a sans-IO core.
-// `no_std` with an explicit `extern crate std`: the crate needs std (OS
-// entropy, CPU-feature probes, files, threads) and does not build without
-// it, but every std path is spelled out rather than taken from the prelude.
+//!
+//! The keys, the randomness and the DER that signatures here name are those of
+//! [`straumr_crypto`].
+// `no_std` with an explicit `extern crate std`: the crate needs std (files,
+// threads, sockets) and does not build without it, but every std path is
+// spelled out rather than taken from the prelude.
 #![no_std]
 #![deny(unsafe_code)]
 extern crate alloc;
 // Keep the built-in test attribute unambiguous for source scanners.
-#[cfg_attr(test, macro_use(vec, format, println))]
+#[cfg_attr(test, macro_use(vec, format))]
 extern crate std;
-pub mod algorithm_oid;
-// The benchmark instruments' way in (devtools/bench), compiled only when a
-// bench's rustflags pass the cfg: the CPU mask outside tests and the
-// selected-kernel report. No other build has this module.
-#[cfg(straumr_bench)]
-pub mod bench;
-pub mod bignum;
-mod cipher;
-mod cpu;
-pub mod ct;
-pub use ct::Choice;
-pub mod der;
-pub mod ec;
-pub mod hash;
 mod ident;
-pub mod jose;
-pub mod kdf;
-pub mod keys;
-pub mod mldsa;
-pub mod mlkem;
-// The way in for tests outside the crate (tests/probe.rs), compiled only when
-// their rustflags pass the cfg.
-#[cfg(straumr_probe)]
-pub mod probe;
-#[cfg(all(straumr_bench, straumr_probe))]
-compile_error!("the probe counts inside the kernels that a benchmark measures");
-pub mod rng;
-pub mod rsa;
 pub mod signature_registry;
+/// The cryptography, for the keys, digests and sources of randomness that this crate takes
+/// and returns.
+pub use straumr_crypto;
 // The two roles share the connection state machine.
 pub mod tls;
 
@@ -55,8 +34,6 @@ pub const ALPN_HTTP_11: &[u8] = b"http/1.1";
 /// HTTP/2 over TLS. This stack negotiates it only with TLS 1.3.
 pub const ALPN_H2: &[u8] = b"h2";
 pub mod x509;
-mod zeroize;
-pub use zeroize::{SharedSecret, Zeroize, ZeroizeOnDrop, Zeroizing};
 
 mod stream;
 pub use stream::{Awaited, SignerPause, SignerWait, TlsStream, transport_error};
@@ -75,7 +52,7 @@ mod system;
 #[cfg(feature = "system-trust")]
 pub use system::{ExtraRootError, ExtraRootFault, PlatformError, PlatformOperation, SystemTrust};
 
+// The same file as in straumr-crypto, over the public API alone.
 #[cfg(test)]
+#[path = "../../straumr-crypto/src/test_util.rs"]
 mod test_util;
-#[cfg(test)]
-mod wycheproof;

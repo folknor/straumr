@@ -4,7 +4,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::{Error, oid};
-use crate::der::{
+use straumr_crypto::der::{
     Reader, encode_sequence, encode_string, encode_tlv, is_canonical_bit_string, oid_tlv,
     parse_oid, tag,
 };
@@ -996,7 +996,7 @@ mod tests {
         atv.push(u8::try_from(body.len()).unwrap());
         atv.extend_from_slice(body);
         let atv = encode_sequence(&atv);
-        let set = encode_tlv(crate::der::tag::SET, &atv);
+        let set = encode_tlv(straumr_crypto::der::tag::SET, &atv);
         encode_sequence(&set)
     }
 

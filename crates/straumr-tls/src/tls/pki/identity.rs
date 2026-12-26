@@ -108,7 +108,7 @@ mod tests {
     #[test]
     fn hostname_san_and_cn() {
         let rsa_key = rsa_test_key_a();
-        let any_key = crate::keys::AnyPrivateKey::Rsa(rsa_key.clone());
+        let any_key = straumr_crypto::keys::AnyPrivateKey::Rsa(rsa_key.clone());
         // SAN cert: matches SAN entries (incl. wildcard), ignores CN.
         let san_cert = Certificate::self_signed_with_sans(
             &any_key,

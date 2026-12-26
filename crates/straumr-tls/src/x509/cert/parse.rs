@@ -4,9 +4,6 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::{CaStatus, Certificate, MAX_CERT_EXTENSIONS};
-use crate::der::{
-    Reader, is_canonical_bit_string, is_canonical_oid, parse_oid, pem_decode, pem_encode, tag,
-};
 use crate::ident::{has_empty_dns_label, looks_like_ip_literal};
 use crate::x509::extension::{ExtendedKeyUsage, Extension, KeyUsage, KeyUsageBits};
 use crate::x509::name_constraints::{ia5_name, parse_name_constraints};
@@ -15,6 +12,9 @@ use crate::x509::{
     Validity, check_directory_string, oid,
 };
 use crate::x509::{GeneralNameForm as Form, GeneralNameForms};
+use straumr_crypto::der::{
+    Reader, is_canonical_bit_string, is_canonical_oid, parse_oid, pem_decode, pem_encode, tag,
+};
 
 mod checked;
 use checked::Frame;
@@ -62,12 +62,12 @@ impl Certificate {
 
     /// SHA-256 fingerprint over the original DER.
     pub fn sha256_thumbprint(&self) -> [u8; 32] {
-        crate::hash::sha256(self.to_der())
+        straumr_crypto::hash::sha256(self.to_der())
     }
 
     /// Legacy SHA-1 identifier for JWT x5t. Use SHA-256 for trust decisions.
     pub fn sha1_thumbprint(&self) -> [u8; 20] {
-        crate::hash::sha1(self.to_der())
+        straumr_crypto::hash::sha1(self.to_der())
     }
 
     /// Parses a PEM `CERTIFICATE` document. The decoded body goes through the
@@ -231,29 +231,33 @@ impl Certificate {
     /// `id-RSASSA-PSS` key SPKI is [`AnyPublicKey::RsaPss`] with its RFC
     /// 4055 restriction preserved).
     ///
-    /// [`AnyPublicKey`]: crate::keys::AnyPublicKey
-    /// [`AnyPublicKey::from_spki_der`]: crate::keys::AnyPublicKey::from_spki_der
-    /// [`AnyPublicKey::RsaPss`]: crate::keys::AnyPublicKey::RsaPss
-    pub fn subject_public_key(&self) -> Result<crate::keys::AnyPublicKey, Error> {
-        Ok(crate::keys::AnyPublicKey::from_spki_der(self.spki_der()?)?)
+    /// [`AnyPublicKey`]: straumr_crypto::keys::AnyPublicKey
+    /// [`AnyPublicKey::from_spki_der`]: straumr_crypto::keys::AnyPublicKey::from_spki_der
+    /// [`AnyPublicKey::RsaPss`]: straumr_crypto::keys::AnyPublicKey::RsaPss
+    pub fn subject_public_key(&self) -> Result<straumr_crypto::keys::AnyPublicKey, Error> {
+        Ok(straumr_crypto::keys::AnyPublicKey::from_spki_der(
+            self.spki_der()?,
+        )?)
     }
 
     /// [`subject_public_key`](Self::subject_public_key) with an RSA key held
     /// to `rsa`, via [`AnyPublicKey::from_spki_der_with_rsa_policy`].
-    /// [`RsaPolicy::LEGACY`](crate::rsa::RsaPolicy::LEGACY) accepts keys
+    /// [`RsaPolicy::LEGACY`](straumr_crypto::rsa::RsaPolicy::LEGACY) accepts keys
     /// down to 256 bits: pair it with a policy gate such as
     /// [`verify_signature_with_policy`](Self::verify_signature_with_policy)
     /// so the key size is still decided explicitly.
     ///
-    /// [`AnyPublicKey::from_spki_der_with_rsa_policy`]: crate::keys::AnyPublicKey::from_spki_der_with_rsa_policy
+    /// [`AnyPublicKey::from_spki_der_with_rsa_policy`]: straumr_crypto::keys::AnyPublicKey::from_spki_der_with_rsa_policy
     pub fn subject_public_key_with_rsa_policy(
         &self,
-        rsa: &crate::rsa::RsaPolicy,
-    ) -> Result<crate::keys::AnyPublicKey, Error> {
-        Ok(crate::keys::AnyPublicKey::from_spki_der_with_rsa_policy(
-            self.spki_der()?,
-            rsa,
-        )?)
+        rsa: &straumr_crypto::rsa::RsaPolicy,
+    ) -> Result<straumr_crypto::keys::AnyPublicKey, Error> {
+        Ok(
+            straumr_crypto::keys::AnyPublicKey::from_spki_der_with_rsa_policy(
+                self.spki_der()?,
+                rsa,
+            )?,
+        )
     }
 
     /// `true` when `key` is the subject public key this certificate certifies.
@@ -278,17 +282,18 @@ impl Certificate {
     /// certificate": derive the public key from the private key and pass it
     /// here (e.g. before installing a TLS identity or signing with a CA key).
     ///
-    /// [`AnyPublicKey::to_spki_der`]: crate::keys::AnyPublicKey::to_spki_der
-    /// [`AnyPublicKey::Rsa`]: crate::keys::AnyPublicKey::Rsa
-    /// [`AnyPublicKey::RsaPss`]: crate::keys::AnyPublicKey::RsaPss
+    /// [`AnyPublicKey::to_spki_der`]: straumr_crypto::keys::AnyPublicKey::to_spki_der
+    /// [`AnyPublicKey::Rsa`]: straumr_crypto::keys::AnyPublicKey::Rsa
+    /// [`AnyPublicKey::RsaPss`]: straumr_crypto::keys::AnyPublicKey::RsaPss
     pub fn subject_public_key_matches(
         &self,
-        key: &crate::keys::AnyPublicKey,
+        key: &straumr_crypto::keys::AnyPublicKey,
     ) -> Result<bool, Error> {
-        use crate::keys::AnyPublicKey;
+        use straumr_crypto::keys::AnyPublicKey;
         // A pure comparison against a key the caller already holds, so the
         // small-RSA floor of the default parser protects nothing here.
-        let certified = self.subject_public_key_with_rsa_policy(&crate::rsa::RsaPolicy::LEGACY)?;
+        let certified =
+            self.subject_public_key_with_rsa_policy(&straumr_crypto::rsa::RsaPolicy::LEGACY)?;
         let same_encoding = || certified.to_spki_der() == key.to_spki_der();
         Ok(match (&certified, key) {
             (AnyPublicKey::Rsa(a) | AnyPublicKey::RsaPss(a, _), AnyPublicKey::Rsa(b))
@@ -327,7 +332,7 @@ impl Certificate {
     /// BIT STRING's value content excluding the tag, length, and number-of-
     /// unused-bits octets.
     pub(crate) fn subject_public_key_bits(&self) -> Result<&[u8], Error> {
-        Ok(crate::keys::spki_key_bits(self.spki_der()?)?)
+        Ok(straumr_crypto::keys::spki_key_bits(self.spki_der()?)?)
     }
 
     /// The identifier carried by the subjectKeyIdentifier extension, if present.
@@ -363,7 +368,10 @@ impl Certificate {
     /// This checks the signature against the supplied key without applying
     /// a strength policy. Use [`Self::verify_signature_with_policy`] to
     /// restrict algorithms and key sizes.
-    pub fn verify_signature_with(&self, issuer: &crate::keys::AnyPublicKey) -> Result<(), Error> {
+    pub fn verify_signature_with(
+        &self,
+        issuer: &straumr_crypto::keys::AnyPublicKey,
+    ) -> Result<(), Error> {
         self.check_signature_algid_consistent()?;
         let parts = self.parts()?;
         let alg = crate::x509::SignatureAlgorithmIdentifier::from_der(parts.sig_algid)?;
@@ -386,7 +394,7 @@ impl Certificate {
     /// under that same policy.
     pub fn verify_signature_with_policy(
         &self,
-        issuer: &crate::keys::AnyPublicKey,
+        issuer: &straumr_crypto::keys::AnyPublicKey,
         policy: &crate::signature_registry::SignaturePolicy,
     ) -> Result<(), Error> {
         let alg = self.signature_algorithm()?;
@@ -1061,7 +1069,7 @@ pub(super) fn parse_key_usage(value: &[u8]) -> Result<KeyUsage, Error> {
     // not for `keyUsage`).
     let mut r = Reader::new(value);
     let raw = r.read_tlv(tag::BIT_STRING)?;
-    if !crate::der::is_canonical_bit_string(raw) {
+    if !straumr_crypto::der::is_canonical_bit_string(raw) {
         return Err(Error::Malformed);
     }
     let unused = raw[0];
@@ -1337,7 +1345,7 @@ fn ip_san_name(value: &[u8]) -> Result<SanIp, Error> {
 // RFC 5280 pathLenConstraint and SkipCerts count certificates without an
 // upper bound. No supported path can exhaust a count larger than u32::MAX.
 fn certificate_count(body: &[u8]) -> Result<u32, Error> {
-    Ok(crate::der::unsigned_u32(body)?.unwrap_or(u32::MAX))
+    Ok(straumr_crypto::der::unsigned_u32(body)?.unwrap_or(u32::MAX))
 }
 
 #[cfg(test)]
@@ -1349,16 +1357,9 @@ mod tests {
         assert!(super::certificate_count(&[0xff, 0, 0, 0, 0]).is_err());
     }
 
-    use crate::rsa::{Mgf1Scheme, PssSalt, PssSpec};
+    use straumr_crypto::rsa::{Mgf1Scheme, PssSalt, PssSpec};
 
     use super::*;
-    use crate::algorithm_oid;
-    use crate::der::algorithm_identifier;
-    use crate::der::oid_tlv;
-    use crate::der::{encode_bit_string, encode_sequence};
-    use crate::hash::Sha256;
-    use crate::keys::{AnyPrivateKey, AnyPublicKey};
-    use crate::rsa::BoxedRsaPrivateKey;
     use crate::test_util::{rsa_test_key_a, rsa_test_key_b};
     use crate::x509::Time;
     use crate::x509::cert::build_tbs_raw;
@@ -1366,6 +1367,13 @@ mod tests {
     use crate::x509::{DistinguishedName, DnsSubtree, EmailSubtree, HostSubtree, IpSubtree};
     use crate::x509::{cert::CaRole, extension};
     use alloc::vec;
+    use straumr_crypto::algorithm_oid;
+    use straumr_crypto::der::algorithm_identifier;
+    use straumr_crypto::der::oid_tlv;
+    use straumr_crypto::der::{encode_bit_string, encode_sequence};
+    use straumr_crypto::hash::Sha256;
+    use straumr_crypto::keys::{AnyPrivateKey, AnyPublicKey};
+    use straumr_crypto::rsa::BoxedRsaPrivateKey;
 
     fn validity() -> Validity {
         Validity::new(
@@ -1382,8 +1390,8 @@ mod tests {
     /// key, and vice versa; a different RSA key never matches either form.
     #[test]
     fn subject_public_key_matches_across_rsa_forms() {
-        use crate::keys::{AnyPublicKey, PssRestriction};
         use crate::x509::{CertSigner, DistinguishedName};
+        use straumr_crypto::keys::{AnyPublicKey, PssRestriction};
         let key_a = rsa_test_key_a();
         let key_b = rsa_test_key_b();
         let name = DistinguishedName::common_name("forms.example");
@@ -1392,7 +1400,7 @@ mod tests {
             Time::utc(2034, 1, 1, 0, 0, 0),
         );
         let pss_cert = Certificate::self_signed_general(
-            &CertSigner::RsaPss(&key_a, crate::hash::HashId::Sha256),
+            &CertSigner::RsaPss(&key_a, straumr_crypto::hash::HashId::Sha256),
             &name,
             &validity,
             1,
@@ -1412,7 +1420,7 @@ mod tests {
         let a_rsa = AnyPublicKey::Rsa(key_a.public_key().clone());
         let a_pss = AnyPublicKey::RsaPss(
             key_a.public_key().clone(),
-            PssRestriction::for_hash(crate::hash::HashId::Sha384),
+            PssRestriction::for_hash(straumr_crypto::hash::HashId::Sha384),
         );
         let b_rsa = AnyPublicKey::Rsa(key_b.public_key().clone());
         for cert in [&pss_cert, &rsa_cert] {
@@ -1425,7 +1433,7 @@ mod tests {
         // compared as canonical SPKIs and differ.
         let a_pss256 = AnyPublicKey::RsaPss(
             key_a.public_key().clone(),
-            PssRestriction::for_hash(crate::hash::HashId::Sha256),
+            PssRestriction::for_hash(straumr_crypto::hash::HashId::Sha256),
         );
         assert!(pss_cert.subject_public_key_matches(&a_pss256).unwrap());
         assert!(!pss_cert.subject_public_key_matches(&a_pss).unwrap());
@@ -1433,9 +1441,9 @@ mod tests {
 
     #[test]
     fn subject_public_key_matches_distinguishes_keys() {
-        use crate::keys::AnyPublicKey;
         use crate::test_util::p384_key;
         use crate::x509::CertSigner;
+        use straumr_crypto::keys::AnyPublicKey;
         let key_a = p384_key(b"match-a");
         let key_b = p384_key(b"match-b");
         let cert = Certificate::self_signed_general(
@@ -1464,7 +1472,7 @@ mod tests {
     /// generated by OpenSSL 3.x.
     #[test]
     fn spki_der_matches_openssl_pin() {
-        use crate::hash::Digest;
+        use straumr_crypto::hash::Digest;
         const CERT_PEM: &str = "-----BEGIN CERTIFICATE-----\n\
 MIIBgTCCASegAwIBAgIUaMKOLEGL7hmOfuMyATVi+TgNxSIwCgYIKoZIzj0EAwIw\n\
 FjEUMBIGA1UEAwwLcGluLmV4YW1wbGUwHhcNMjYwNjA4MDk1MTMxWhcNMzYwNjA1\n\
@@ -1618,14 +1626,14 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
                 .unwrap()
         );
         let key = cert.subject_public_key().unwrap();
-        assert!(matches!(key, crate::keys::AnyPublicKey::Ecdsa(_)));
+        assert!(matches!(key, straumr_crypto::keys::AnyPublicKey::Ecdsa(_)));
         // Self-signed: verifies under its own embedded key.
         cert.verify_signature_with(&key).unwrap();
     }
 
     #[test]
     fn ec_self_signed_general() {
-        use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
+        use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
 
         let mut rng = crate::test_util::drbg(b"ec-ca", b"n");
         let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
@@ -1639,7 +1647,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
         assert_eq!(cert.issuer().unwrap(), name.to_name().unwrap());
         // The ecdsa-with-SHA256 self-signature verifies under the embedded key.
         let key = cert.subject_public_key().unwrap();
-        assert!(matches!(key, crate::keys::AnyPublicKey::Ecdsa(_)));
+        assert!(matches!(key, straumr_crypto::keys::AnyPublicKey::Ecdsa(_)));
         cert.verify_signature_with(&key).unwrap();
         cert.check_well_formed().unwrap();
     }
@@ -1651,7 +1659,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
     // orchestrator and tests; verify_signature_with now enforces it directly.
     #[test]
     fn verify_signature_with_rejects_inner_outer_algid_mismatch() {
-        use crate::der::{encode_bit_string, encode_integer, encode_sequence};
+        use straumr_crypto::der::{encode_bit_string, encode_integer, encode_sequence};
 
         let key = rsa_test_key_a();
         let name = DistinguishedName::common_name("algid mismatch");
@@ -1693,7 +1701,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
     /// case differs from a good certificate in one field.
     #[test]
     fn well_formed_covers_every_field_for_unknown_algorithms() {
-        use crate::der::{encode_context, encode_integer, encode_null, encode_tlv};
+        use straumr_crypto::der::{encode_context, encode_integer, encode_null, encode_tlv};
         #[derive(Clone)]
         struct Fields {
             serial: Vec<u8>,
@@ -1923,7 +1931,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
     }
 
     /// The `id-RSASSA-PSS` `AlgorithmIdentifier` naming `params`.
-    fn pss_algid(params: crate::keys::PssParams) -> Vec<u8> {
+    fn pss_algid(params: straumr_crypto::keys::PssParams) -> Vec<u8> {
         let params = params.encode();
         encode_sequence(&[oid_tlv(algorithm_oid::ID_RSASSA_PSS), params].concat())
     }
@@ -1937,10 +1945,10 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
     /// writes the identical identifier.
     #[test]
     fn pss_signature_params_select_the_verifier() {
-        use crate::hash::{Sha384, Sha512};
-        use crate::keys::{AnyPublicKey, PssParams, PssRestriction};
         use crate::signature_registry::SignaturePolicy;
         use crate::x509::{CertSigner, SignatureAlgId, SignatureAlgorithmIdentifier};
+        use straumr_crypto::hash::{Sha384, Sha512};
+        use straumr_crypto::keys::{AnyPublicKey, PssParams, PssRestriction};
         let ca_key = rsa_test_key_a();
         let leaf_key = rsa_test_key_b();
         let ca_name = DistinguishedName::common_name("pss issuer");
@@ -1950,17 +1958,17 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
         let policy = SignaturePolicy::modern();
         for (hash, id, alg_id) in [
             (
-                crate::hash::HashId::Sha256,
+                straumr_crypto::hash::HashId::Sha256,
                 crate::signature_registry::AlgorithmId::PssRsaeSha256,
                 SignatureAlgId::RsaPssSha256,
             ),
             (
-                crate::hash::HashId::Sha384,
+                straumr_crypto::hash::HashId::Sha384,
                 crate::signature_registry::AlgorithmId::PssRsaeSha384,
                 SignatureAlgId::RsaPssSha384,
             ),
             (
-                crate::hash::HashId::Sha512,
+                straumr_crypto::hash::HashId::Sha512,
                 crate::signature_registry::AlgorithmId::PssRsaeSha512,
                 SignatureAlgId::RsaPssSha512,
             ),
@@ -2002,10 +2010,10 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
                 PssRestriction::for_hash(hash),
             ))
             .unwrap();
-            let other = if hash == crate::hash::HashId::Sha256 {
-                crate::hash::HashId::Sha384
+            let other = if hash == straumr_crypto::hash::HashId::Sha256 {
+                straumr_crypto::hash::HashId::Sha384
             } else {
-                crate::hash::HashId::Sha256
+                straumr_crypto::hash::HashId::Sha256
             };
             assert_eq!(
                 leaf.verify_signature_with(&AnyPublicKey::RsaPss(
@@ -2029,12 +2037,18 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
                     .unwrap();
             let mut rng = crate::test_util::drbg(b"cert-pss-external", b"n");
             let sig = match hash {
-                crate::hash::HashId::Sha256 => PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
-                    .sign(&ca_key, prepared.tbs(), &mut rng),
-                crate::hash::HashId::Sha384 => PssSpec::<Mgf1Scheme<Sha384>>::new(PssSalt::Digest)
-                    .sign(&ca_key, prepared.tbs(), &mut rng),
-                crate::hash::HashId::Sha512 => PssSpec::<Mgf1Scheme<Sha512>>::new(PssSalt::Digest)
-                    .sign(&ca_key, prepared.tbs(), &mut rng),
+                straumr_crypto::hash::HashId::Sha256 => PssSpec::<Mgf1Scheme<Sha256>>::new(
+                    PssSalt::Digest,
+                )
+                .sign(&ca_key, prepared.tbs(), &mut rng),
+                straumr_crypto::hash::HashId::Sha384 => PssSpec::<Mgf1Scheme<Sha384>>::new(
+                    PssSalt::Digest,
+                )
+                .sign(&ca_key, prepared.tbs(), &mut rng),
+                straumr_crypto::hash::HashId::Sha512 => PssSpec::<Mgf1Scheme<Sha512>>::new(
+                    PssSalt::Digest,
+                )
+                .sign(&ca_key, prepared.tbs(), &mut rng),
             }
             .unwrap();
             let external = prepared.finish(&sig);
@@ -2049,12 +2063,12 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
     /// ones another, is malformed - an outer-only verifier would accept it.
     #[test]
     fn pss_params_must_match_between_tbs_and_outer_algid() {
-        use crate::hash::Sha384;
-        use crate::keys::PssParams;
+        use straumr_crypto::hash::Sha384;
+        use straumr_crypto::keys::PssParams;
         let key = rsa_test_key_a();
         let mut rng = crate::test_util::drbg(b"cert-pss-mismatch", b"n");
-        let inner = pss_algid(PssParams::for_hash(crate::hash::HashId::Sha256));
-        let outer = pss_algid(PssParams::for_hash(crate::hash::HashId::Sha384));
+        let inner = pss_algid(PssParams::for_hash(straumr_crypto::hash::HashId::Sha256));
+        let outer = pss_algid(PssParams::for_hash(straumr_crypto::hash::HashId::Sha384));
         let cert = assemble_rsa_cert(&inner, &outer, |tbs| {
             PssSpec::<Mgf1Scheme<Sha384>>::new(PssSalt::Digest)
                 .sign(&key, tbs, &mut rng)
@@ -2071,7 +2085,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
                 .pss_params()
                 .unwrap()
                 .hash,
-            crate::hash::HashId::Sha384
+            straumr_crypto::hash::HashId::Sha384
         );
         assert!(matches!(
             cert.check_signature_algid_consistent(),
@@ -2097,13 +2111,13 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
     /// of at most 20, and is refused under one restricted to 32.
     #[test]
     fn pss_salt_shorter_than_restricted_key_salt_is_refused() {
-        use crate::keys::{AnyPublicKey, PssParams, PssRestriction};
+        use straumr_crypto::keys::{AnyPublicKey, PssParams, PssRestriction};
         let key = rsa_test_key_a();
         let pk = key.public_key();
         let mut rng = crate::test_util::drbg(b"cert-pss-salt", b"n");
         let salt = |salt_len| PssParams {
-            hash: crate::hash::HashId::Sha256,
-            mgf1_hash: crate::hash::HashId::Sha256,
+            hash: straumr_crypto::hash::HashId::Sha256,
+            mgf1_hash: straumr_crypto::hash::HashId::Sha256,
             salt_len,
             trailer_field: 1,
         };
@@ -2129,7 +2143,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
                 .unwrap();
         }
         for restriction in [
-            PssRestriction::for_hash(crate::hash::HashId::Sha256),
+            PssRestriction::for_hash(straumr_crypto::hash::HashId::Sha256),
             PssRestriction::Restricted(salt(21)),
         ] {
             assert_eq!(
@@ -2204,10 +2218,11 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
     /// same parameters.
     #[test]
     fn openssl_pss_sha384_fixtures_verify() {
-        use crate::keys::{AnyPublicKey, PssParams, PssRestriction};
         use crate::x509::SignatureAlgorithmIdentifier;
-        let want =
-            SignatureAlgorithmIdentifier::rsa_pss(PssParams::for_hash(crate::hash::HashId::Sha384));
+        use straumr_crypto::keys::{AnyPublicKey, PssParams, PssRestriction};
+        let want = SignatureAlgorithmIdentifier::rsa_pss(PssParams::for_hash(
+            straumr_crypto::hash::HashId::Sha384,
+        ));
         let rsae =
             Certificate::from_pem(include_str!("../../../testdata/rsa_pss_sha384_openssl.pem"))
                 .unwrap();
@@ -2220,7 +2235,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
         let pss_key = pss.subject_public_key().unwrap();
         assert!(matches!(
             &pss_key,
-            AnyPublicKey::RsaPss(_, r) if *r == PssRestriction::for_hash(crate::hash::HashId::Sha384)
+            AnyPublicKey::RsaPss(_, r) if *r == PssRestriction::for_hash(straumr_crypto::hash::HashId::Sha384)
         ));
         use crate::signature_registry::AlgorithmId as Id;
         for (cert, key, id) in [
@@ -2289,7 +2304,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
     /// key (X25519) is rejected as it cannot sign.
     #[test]
     fn self_signed_with_sans_accepts_non_rsa_and_rejects_key_agreement() {
-        use crate::ec::X25519PrivateKey;
+        use straumr_crypto::ec::X25519PrivateKey;
         let mut rng = crate::test_util::drbg(b"cert-sans-nonrsa", b"nonce");
 
         let ec = AnyPrivateKey::Ecdsa(crate::test_util::p384_key(b"sans"));
@@ -2340,10 +2355,10 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
 
     #[test]
     fn issue_with_extensions_round_trip() {
-        use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
         use crate::x509::extension::{
             KeyUsageBits, basic_constraints, extended_key_usage, key_usage,
         };
+        use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
 
         let mut rng = crate::test_util::drbg(b"ext-test", b"n");
         let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
@@ -2408,9 +2423,9 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
 
     #[test]
     fn two_phase_external_signing_matches_one_shot() {
-        use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
         use crate::x509::SignatureAlgId;
         use crate::x509::extension::{KeyUsageBits, basic_constraints, key_usage};
+        use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
 
         let mut rng = crate::test_util::drbg(b"two-phase", b"n");
         let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
@@ -2460,9 +2475,9 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         // BIT STRING `unused_bits` is in 0..=7 (X.690 §8.6.2.2). Forge a
         // keyUsage extension with unused = 0xFF and confirm the accessor
         // refuses it.
-        use crate::der::{encode_tlv, tag};
-        use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
         use crate::x509::extension::Extension;
+        use straumr_crypto::der::{encode_tlv, tag};
+        use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
 
         let mut rng = crate::test_util::drbg(b"ku-bad", b"n");
         let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
@@ -2488,9 +2503,9 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         // content octet MUST be zero. A keyUsage BIT STRING with unused=1 but
         // bit 0 of the last byte set (0x81 → low bit is an "unused" bit yet
         // it's 1) is non-canonical and must be rejected - not silently masked.
-        use crate::der::{encode_tlv, tag};
-        use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
         use crate::x509::extension::Extension;
+        use straumr_crypto::der::{encode_tlv, tag};
+        use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
 
         let mut rng = crate::test_util::drbg(b"ku-trailing", b"n");
         let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
@@ -2530,8 +2545,8 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         cert.check_well_formed().unwrap();
         let key = cert.subject_public_key().unwrap();
         match &key {
-            crate::keys::AnyPublicKey::Ecdsa(k) => {
-                assert_eq!(k.curve(), crate::ec::CurveId::P384);
+            straumr_crypto::keys::AnyPublicKey::Ecdsa(k) => {
+                assert_eq!(k.curve(), straumr_crypto::ec::CurveId::P384);
             }
             _ => panic!("expected ECDSA P-384"),
         }
@@ -2546,7 +2561,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
     // which is what every accessor goes through, now rejects it.
     #[test]
     fn cert_rejects_intra_sequence_trailing_bytes() {
-        use crate::der::{encode_sequence, encode_tlv};
+        use straumr_crypto::der::{encode_sequence, encode_tlv};
 
         let key = rsa_test_key_a();
         let good = Certificate::self_signed(
@@ -2814,7 +2829,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
 
     #[test]
     fn name_constraints_rejects_non_contiguous_ip_mask() {
-        use crate::der::encode_sequence;
+        use straumr_crypto::der::encode_sequence;
         // Forge a permittedSubtrees containing a single GeneralSubtree whose
         // base is iPAddress [7] = addr (4) || mask (4), with the mask set to
         // a non-CIDR shape (0xff00ff00). The parser must reject this rather
@@ -2837,7 +2852,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
 
     #[test]
     fn name_constraints_rejects_empty_sequence() {
-        use crate::der::encode_sequence;
+        use straumr_crypto::der::encode_sequence;
         // RFC 5280 §4.2.1.10: at least one of permittedSubtrees /
         // excludedSubtrees MUST be present. An empty NameConstraints SEQUENCE
         // constrains nothing and must be rejected, not parsed as a vacuous
@@ -2872,7 +2887,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
     /// §4.2.1.10, §4.2.1.12).
     #[test]
     fn empty_size_constrained_extension_bodies_are_rejected() {
-        use crate::der::encode_sequence;
+        use straumr_crypto::der::encode_sequence;
         let empty_seq = encode_sequence(&[]);
         let ext = |o: &[u64]| Extension {
             oid: o.to_vec(),
@@ -2908,7 +2923,9 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
     /// returns the resulting [`Certificate`]. Used by the v1/v2-extensions
     /// regression tests below.
     fn forge_cert_with_version_and_exts(version: u8, exts: &[Extension]) -> Certificate {
-        use crate::der::{encode_bit_string, encode_context, encode_integer, encode_sequence};
+        use straumr_crypto::der::{
+            encode_bit_string, encode_context, encode_integer, encode_sequence,
+        };
 
         let key = rsa_test_key_a();
         let name = DistinguishedName::common_name("forged");
@@ -2977,7 +2994,9 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
     /// the `[3] extensions` block (omitted when `exts` is empty), then
     /// `after`.
     fn forge_v3_cert_with_splices(before: &[u8], exts: &[Extension], after: &[u8]) -> Certificate {
-        use crate::der::{encode_bit_string, encode_context, encode_integer, encode_sequence};
+        use straumr_crypto::der::{
+            encode_bit_string, encode_context, encode_integer, encode_sequence,
+        };
 
         let key = rsa_test_key_a();
         let name = DistinguishedName::common_name("spliced");
@@ -3022,7 +3041,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         fn structural<T>(r: &Result<T, Error>) -> bool {
             matches!(
                 r,
-                Err(Error::Malformed | Error::Der(crate::der::Error::TrailingData))
+                Err(Error::Malformed | Error::Der(straumr_crypto::der::Error::TrailingData))
             )
         }
         let assert_malformed = |cert: &Certificate, what: &str| {
@@ -3086,7 +3105,9 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
     // path here too so the check stays exercised.
     #[test]
     fn serial_with_21_octet_magnitude_is_rejected() {
-        use crate::der::{encode_bit_string, encode_context, encode_integer, encode_sequence};
+        use straumr_crypto::der::{
+            encode_bit_string, encode_context, encode_integer, encode_sequence,
+        };
 
         let key = rsa_test_key_a();
         let name = DistinguishedName::common_name("serial-test");
@@ -3116,7 +3137,9 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
 
     #[test]
     fn serial_with_20_octet_magnitude_and_leading_zero_is_accepted() {
-        use crate::der::{encode_bit_string, encode_context, encode_integer, encode_sequence};
+        use straumr_crypto::der::{
+            encode_bit_string, encode_context, encode_integer, encode_sequence,
+        };
 
         let key = rsa_test_key_a();
         let name = DistinguishedName::common_name("serial-test");
@@ -3149,7 +3172,9 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
 
     #[test]
     fn negative_serial_is_rejected() {
-        use crate::der::{encode_bit_string, encode_context, encode_sequence, encode_tlv, tag};
+        use straumr_crypto::der::{
+            encode_bit_string, encode_context, encode_sequence, encode_tlv, tag,
+        };
 
         let key = rsa_test_key_a();
         let name = DistinguishedName::common_name("neg-serial");
@@ -3161,7 +3186,10 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         // must reject this as malformed per X.690.
         let neg = encode_tlv(tag::INTEGER, &[0xFF, 0x42]);
         let mut body = alloc::vec::Vec::new();
-        body.extend_from_slice(&encode_context(0, &crate::der::encode_integer(&[2])));
+        body.extend_from_slice(&encode_context(
+            0,
+            &straumr_crypto::der::encode_integer(&[2]),
+        ));
         body.extend_from_slice(&neg);
         body.extend_from_slice(&algid);
         body.extend_from_slice(&name.to_der());
@@ -3294,13 +3322,13 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
     /// Wraps one raw `GeneralName` TLV into a `GeneralSubtree` SEQUENCE,
     /// optionally followed by raw trailing bytes (`minimum` / `maximum`).
     fn subtree_of(base: &[u8], trailing: &[u8]) -> alloc::vec::Vec<u8> {
-        use crate::der::encode_sequence;
+        use straumr_crypto::der::encode_sequence;
         encode_sequence(&[base, trailing].concat())
     }
 
     /// A raw DER `Name` with a single `O=` attribute of the given string tag.
     fn org_name(tag_byte: u8, value: &str) -> alloc::vec::Vec<u8> {
-        use crate::der::{encode_sequence, encode_string, encode_tlv, tag};
+        use straumr_crypto::der::{encode_sequence, encode_string, encode_tlv, tag};
         let atv =
             encode_sequence(&[oid_tlv(oid::ORGANIZATION), encode_string(tag_byte, value)].concat());
         encode_sequence(&encode_tlv(tag::SET, &atv))
@@ -3310,7 +3338,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
     /// crate cannot evaluate are recorded as a bitmask over the CHOICE index.
     #[test]
     fn name_constraint_subtrees_split_by_form() {
-        use crate::der::{encode_context, encode_sequence, encode_tlv, tag};
+        use straumr_crypto::der::{encode_context, encode_sequence, encode_tlv, tag};
         let name = org_name(tag::UTF8_STRING, "Corp");
         let other_name = encode_context(
             0,
@@ -3396,7 +3424,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
     /// RFC 5280 §4.2.1.10: `minimum` MUST be 0 and `maximum` MUST be absent.
     #[test]
     fn name_constraint_subtree_rejects_minimum_and_maximum() {
-        use crate::der::encode_tlv;
+        use straumr_crypto::der::encode_tlv;
         let base = encode_tlv(0x82, b"example.com");
         // minimum [0] = 1
         assert!(
@@ -3430,7 +3458,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
     /// A directoryName subtree must wrap exactly one well-formed `Name`.
     #[test]
     fn name_constraint_subtree_rejects_malformed_directory_name() {
-        use crate::der::{encode_sequence, encode_tlv, tag};
+        use straumr_crypto::der::{encode_sequence, encode_tlv, tag};
         let bad = [
             // Not a SEQUENCE at all.
             encode_tlv(0x04, b"x"),
@@ -3472,7 +3500,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
     /// is not a GeneralName alternative is malformed rather than "unsupported".
     #[test]
     fn name_constraint_subtree_rejects_bad_ia5_and_unknown_tags() {
-        use crate::der::encode_tlv;
+        use straumr_crypto::der::encode_tlv;
         for t in [0x81u8, 0x86] {
             for bad in [
                 b"a\x00@x".as_slice(),
@@ -3499,7 +3527,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
     /// the presence bitmask.
     #[test]
     fn subject_alt_name_accessors_by_form() {
-        use crate::der::{encode_sequence, encode_tlv, tag};
+        use straumr_crypto::der::{encode_sequence, encode_tlv, tag};
         let dn = DistinguishedName::common_name("alias").with_organization("Corp");
         let cert = forge_cert_with_version_and_exts(
             2,
@@ -3621,9 +3649,9 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
 
     #[test]
     fn basic_constraints_rejects_explicit_default_false() {
-        use crate::der::{encode_boolean, encode_sequence};
-        use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
         use crate::x509::extension::Extension;
+        use straumr_crypto::der::{encode_boolean, encode_sequence};
+        use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
 
         let mut rng = crate::test_util::drbg(b"bc-false", b"n");
         let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
@@ -3654,7 +3682,9 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
     /// extensions; the `TRUE` counterpart parses.
     #[test]
     fn extension_explicit_critical_false_is_rejected() {
-        use crate::der::{encode_boolean, encode_context, encode_octet_string, encode_sequence};
+        use straumr_crypto::der::{
+            encode_boolean, encode_context, encode_octet_string, encode_sequence,
+        };
         let raw_ext = |critical: &[u8]| {
             encode_sequence(
                 &[
@@ -3681,9 +3711,9 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
     /// instead of having the extra octets ignored.
     #[test]
     fn key_usage_rejects_non_minimal_bit_string() {
-        use crate::der::{encode_tlv, tag};
-        use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
         use crate::x509::extension::Extension;
+        use straumr_crypto::der::{encode_tlv, tag};
+        use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
 
         let mut rng = crate::test_util::drbg(b"ku-minimal", b"n");
         let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
@@ -3728,13 +3758,13 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
     /// (and under 1024) but accepts it once the floor is lowered to 512.
     #[test]
     fn rsa512_certificate_needs_explicit_policy_opt_in() {
-        use crate::keys::AnyPublicKey;
         use crate::signature_registry::SignaturePolicy;
+        use straumr_crypto::keys::AnyPublicKey;
         let cert =
             Certificate::from_pem(include_str!("../../../testdata/rsa512_selfsigned_cert.pem"))
                 .unwrap();
         assert!(cert.subject_public_key().is_err());
-        let legacy = &crate::rsa::RsaPolicy::LEGACY;
+        let legacy = &straumr_crypto::rsa::RsaPolicy::LEGACY;
         let key = cert.subject_public_key_with_rsa_policy(legacy).unwrap();
         match &key {
             AnyPublicKey::Rsa(k) => assert_eq!(k.modulus().bit_len(), 512),

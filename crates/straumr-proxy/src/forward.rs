@@ -156,7 +156,7 @@ impl Forward {
         mut self,
         method: &http::Method,
         uri: &str,
-        entropy: &dyn straumr_tls::rng::EntropySource,
+        entropy: &dyn straumr_crypto::rng::EntropySource,
     ) -> Result<(Option<http::HeaderValue>, Forwarded)> {
         let seen = self.nonces.look();
         let known = || self.proxy.credentials.as_ref().zip(self.nonces.unasked());
@@ -311,7 +311,7 @@ mod tests {
                 let (header, login) = turn
                     .unwrap()
                     .unwrap()
-                    .authorize(&http::Method::GET, "http://o/", &straumr_tls::rng::OsRng)
+                    .authorize(&http::Method::GET, "http://o/", &straumr_crypto::rng::OsRng)
                     .unwrap();
                 assert!(header.is_none());
                 login
@@ -345,7 +345,7 @@ mod tests {
             .unwrap();
         let nonces = Arc::clone(&forward.nonces);
         let (header, mut forward) = forward
-            .authorize(&http::Method::GET, "http://o/", &straumr_tls::rng::OsRng)
+            .authorize(&http::Method::GET, "http://o/", &straumr_crypto::rng::OsRng)
             .unwrap();
         assert!(header.unwrap().as_bytes().starts_with(b"Basic "));
         let [mut connect, mut begun] = [(); 2].map(|()| {
@@ -354,7 +354,7 @@ mod tests {
                 &Target::parse("http://o/").unwrap(),
                 Limits::default(),
                 None,
-                Arc::new(straumr_tls::rng::OsRng),
+                Arc::new(straumr_crypto::rng::OsRng),
                 Arc::clone(&nonces),
             )
             .unwrap()

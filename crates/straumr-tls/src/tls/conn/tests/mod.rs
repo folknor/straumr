@@ -1,9 +1,5 @@
 //! Engine loopbacks share deterministic identities and a bounded flight pump.
 use super::*;
-use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
-use crate::hash::Sha256;
-use crate::rng::{HmacDrbg, RngCore};
-use crate::rsa::BoxedRsaPrivateKey;
 use crate::test_util::rsa_test_key_a;
 use crate::tls::codec::{
     CipherSuite, ClientHello, NamedGroup, ReadCursor, ServerHello, extension as ext,
@@ -14,6 +10,10 @@ use crate::tls::{ContentType, Error, ProtocolVersion, RootCertStore};
 use crate::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
 use alloc::vec::Vec;
 use fixtures::{client_config, client_config12, fixture_time};
+use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
+use straumr_crypto::hash::Sha256;
+use straumr_crypto::rng::{HmacDrbg, RngCore};
+use straumr_crypto::rsa::BoxedRsaPrivateKey;
 
 /// An RSA self-signed server config plus its certificate DER (for the
 /// client's trust store).

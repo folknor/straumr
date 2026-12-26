@@ -8,7 +8,7 @@
 use super::digest::Session;
 use crate::{Credentials, Result};
 use std::sync::{Arc, Mutex, MutexGuard};
-use straumr_tls::rng::EntropySource;
+use straumr_crypto::rng::EntropySource;
 
 #[derive(Default)]
 pub(crate) struct Nonces(Mutex<Known>);
@@ -191,7 +191,7 @@ mod tests {
     }
     fn header(answer: &Answer) -> String {
         let login = Credentials::new("u", "p");
-        let value = answer.authorization(&login, "GET", "/", &straumr_tls::rng::OsRng);
+        let value = answer.authorization(&login, "GET", "/", &straumr_crypto::rng::OsRng);
         value.unwrap().to_str().unwrap().to_owned()
     }
     fn uses(answer: &Answer, nonce: &str, count: u32) {

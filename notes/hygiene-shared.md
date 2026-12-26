@@ -10,6 +10,10 @@ reported one mechanism, each account is kept, also where they disagree. Inside
 an account, "this scope" is what that hunter was given to read, and a number in
 square brackets is a question of the hunt's brief.
 
+Since then the cryptography has become `straumr-crypto`. Where an entry gives paths relative to
+`crates/straumr-tls/src/`, those of `algorithm_oid`, `bignum`, `cipher`, `cpu`, `ct`, `der`, `ec`, `hash`,
+`jose`, `kdf`, `keys`, `mldsa`, `mlkem`, `rng`, `rsa` and `zeroize` are in `crates/straumr-crypto/src/`.
+
 1. An entry is removed entirely when completely resolved. No historical record
    stays here.
 2. Stable IDs never change and are never reused; removal leaves a gap.
@@ -48,27 +52,27 @@ Bench: N/A
 `rng/` implements the operating system's generator by hand. `straumr-ws`
 (`src/keys.rs`), `straumr-http` (`src/body.rs`) and `straumr-sftp`
 (`src/client.rs`) use the `getrandom` crate (0.4.4 in the root `Cargo.toml`).
-`straumr-ws` depends on `straumr-tls` as well and takes its SHA-1 from there, so
+`straumr-ws` depends on `straumr-crypto` as well and takes its SHA-1 from there, so
 one WebSocket connection draws its TLS keys from one provider and its masking keys
 from the other.
 
 They have diverged. From `getrandom` 0.4.4's `src/backends.rs` against `rng/mod.rs`:
 
-| Target | `straumr_tls::rng::OsRng` | `getrandom` |
+| Target | `straumr_crypto::rng::OsRng` | `getrandom` |
 |---|---|---|
 | Apple | `getentropy` | `CCRandomGenerateBytes` |
 | Android | `/dev/urandom` after `/dev/random` | `getrandom(2)`, file as fallback |
 | Linux on x86, powerpc64, s390x and others | `/dev/urandom` after `/dev/random` | `getrandom(2)`, file as fallback |
 | FreeBSD, DragonFly, illumos | `/dev/urandom` | `getrandom` |
 | OpenBSD | `/dev/urandom` | `getentropy` |
-| wasm32-unknown-unknown | import `straumr_tls.random_get` | feature `wasm_js`, or a compile error |
+| wasm32-unknown-unknown | import `straumr_crypto.random_get` | feature `wasm_js`, or a compile error |
 | WASI | no `OsRng` | supported |
 
 So in a chroot or sandbox without `/dev` on Android, a BSD or 32-bit x86 Linux, SFTP
 and WebSocket keys work and TLS fails. On `wasm32-unknown-unknown` an embedder
 would have to satisfy two unrelated mechanisms.
 
-Move: one provider. Either `straumr-tls` uses `getrandom` (which removes
+Move: one provider. Either `straumr-crypto` uses `getrandom` (which removes
 `linux_getrandom.rs`, the Apple and Windows FFI, the urandom fallback and its
 tests, roughly 700 lines with most of the crate's non-kernel `unsafe`), or the
 other crates take `OsRng`. The first is the better one: `getrandom` is pure Rust,
@@ -76,25 +80,25 @@ already in the lockfile and in the closure of three published crates. `host_fill
 has checks that `getrandom` does not claim, and can stay as an `EntropySource` or a
 custom backend if the wasm target is wanted at all (finding CRY-005).
 
-Enforceable: yes. A textlint in the style of `tls-cpu-probe-owner` on
+Enforceable: yes. A textlint in the style of `crypto-cpu-probe-owner` on
 `getrandom::|getentropy|ProcessPrng|/dev/u?random` with the one owner excluded, or a
 ban of the losing crate in `deny.toml`.
 
 *From `foundations`; paths relative to `crates/`.*
 *Entropy: four shapes and two sources.*
 
-- straumr-tls: trait `EntropySource`, `rng::OsRng` with its own system calls. The
+- straumr-crypto: trait `EntropySource`, `rng::OsRng` with its own system calls. The
   proxy uses it.
 - straumr-ws (`keys.rs`): `Fn(&mut [u8]) -> Result<(), WsError>` over `getrandom`.
 - straumr-sftp (`client.rs`): `Fn(&mut [u8]) -> Result<()>` over `getrandom`.
 - straumr-http (`body.rs`, `Multipart::finish`): `getrandom` directly. Its
   injection point is a salt, not a source.
 
-straumr-ws depends on straumr-tls unconditionally (it takes SHA-1 from it), so it
+straumr-ws depends on straumr-crypto unconditionally (it takes SHA-1 from it), so it
 has two random sources in its closure for no reason, and one application setting
 "my entropy source" has to be written as a trait for TLS, a closure for ws and
 another closure for sftp. straumr-sftp is the only one with a reason to stay apart, since it does not
-depend on straumr-tls.
+depend on straumr-crypto.
 
 Move: ws takes `EntropySource` and `OsRng`. Http does too. Enforceable: a
 dependency rule in `scripts/check_workspace.py` (no `getrandom` outside
@@ -121,7 +125,7 @@ Enforce: `getrandom::fill` in `disallowed_methods` outside one function of the f
 
 *From `ws`; paths relative to `crates/straumr-ws/`.*
 
-- `keys::fill_entropy` calls the `getrandom` crate. The crate always depends on straumr-tls, whose `rng::OsRng` is
+- `keys::fill_entropy` calls the `getrandom` crate. The crate always depends on straumr-crypto, whose `rng::OsRng` is
   public, and takes SHA-1 from it. So the two layers of one `wss` connection draw from two implementations, and on
   a target where one of them does not work half of it does.
 
@@ -132,7 +136,7 @@ Enforce: `getrandom::fill` in `disallowed_methods` outside one function of the f
   a caller has to use for each form. A source in `Config` would serve both. Other crates of the family use
   `getrandom` the same way.
 
-Bench: PARTLY - `brokkr bench key-agreement --group x25519` for the generator of straumr-tls, `brokkr bench ws-messages --transport memory --flow send --side client --size 16 --send queued --depth 64` for the masking keys of straumr-ws, `brokkr bench sftp-files --transport io --local memory --publish atomic` for the temporary names of straumr-sftp; read the wall. No client multipart form is sent by any bench, and what differs by platform needs those systems.
+Bench: PARTLY - `brokkr bench key-agreement --group x25519` for the generator of straumr-crypto, `brokkr bench ws-messages --transport memory --flow send --side client --size 16 --send queued --depth 64` for the masking keys of straumr-ws, `brokkr bench sftp-files --transport io --local memory --publish atomic` for the temporary names of straumr-sftp; read the wall. No client multipart form is sent by any bench, and what differs by platform needs those systems.
 
 ## SHR-005 - Events leave out whose they are and what one would need
 
@@ -726,7 +730,7 @@ Bench: PARTLY - `brokkr bench server-idle --server callback --state idle,sync`, 
 *From `foundations`; paths relative to `crates/`.*
 *Base64 and `tchar` again.*
 
-- Base64: `straumr_tls::der::base64_encode`/`base64_decode` (public),
+- Base64: `straumr_crypto::der::base64_encode`/`base64_decode` (public),
   `straumr-ws/src/keys.rs` (`encode_base64`, with its own alphabet), and the
   `base64` crate in straumr-http, straumr-proxy and straumr-server. Two
   hand-written encoders and a dependency for one alphabet. ws can say that it
@@ -749,7 +753,7 @@ Neither is a wrong answer today: both have tests. If they stay, the family tests
 
 *From `ws`; paths relative to `crates/straumr-ws/`.*
 
-- `keys::encode_base64` with its own alphabet. straumr-tls has an encoder for PEM and exports it, and three other
+- `keys::encode_base64` with its own alphabet. straumr-crypto has an encoder for PEM and exports it, and three other
   crates use the `base64` crate. The check of the output size there is an `assert_eq!` at run time over a const
   generic, where a type for the two sizes that occur (16 to 24, 20 to 28) would need none.
 
@@ -761,38 +765,38 @@ Neither is a wrong answer today: both have tests. If they stay, the family tests
   `straumr-time` is under `straumr-tls` already, though its subject is timeouts.
   Nothing keeps the two in step; each has its own tests.
 
-Bench: PARTLY - `brokkr bench ws-handshake --side client --transport memory` (us_per_handshake) has the encoder of straumr-ws, and `brokkr bench roots-load --source pem` (wall) the PEM decoder of straumr-tls. Misses the users of the `base64` crate, both calendars by themselves, and `is_tchar` in `web/forwarded.rs`.
+Bench: PARTLY - `brokkr bench ws-handshake --side client --transport memory` (us_per_handshake) has the encoder of straumr-ws, and `brokkr bench roots-load --source pem` (wall) the PEM decoder of straumr-crypto. Misses the users of the `base64` crate, both calendars by themselves, and `is_tchar` in `web/forwarded.rs`.
 
 ## SHR-024 - Secrets are wiped with several strengths
 
 *From `foundations`; paths relative to `crates/`.*
 *Wiping secrets: three strengths.*
 
-`straumr_tls::Zeroizing` (volatile writes, a fence), `Secret` in
+`straumr_crypto::Zeroizing` (volatile writes, a fence), `Secret` in
 `straumr-sftp/src/ssh.rs` (the same by hand, with an `unsafe` block), and best
 effort through `black_box` in `straumr-http-core/src/buffer.rs` (`zero`),
 `h2/hpack/mod.rs`, `straumr-ws/src/conn/memory.rs` (`wipe_vec`), `conn/send.rs`,
 `keys.rs`. The last group explains itself: these crates forbid `unsafe`. But ws has
-straumr-tls in every build and could use its volatile version from safe code for
+straumr-crypto in every build and could use its volatile version from safe code for
 the mask keys. `MaskGen::release` shows what a second copy costs: it fills the pool
 with zeros and drops it without the `black_box` that `wipe`, ten lines above, uses for
 the same buffer, so nothing keeps the compiler from removing those stores. The
 same is true of the `pool.fill(0)` after a failed refill, though that one lives on.
 
-Move: ws uses `straumr_tls::Zeroizing`. For straumr-sftp the duplicate is forced as
-long as it does not depend on straumr-tls. Nothing keeps the copies in step.
+Move: ws uses `straumr_crypto::Zeroizing`. For straumr-sftp the duplicate is forced as
+long as it does not depend on straumr-crypto. Nothing keeps the copies in step.
 Enforceable: textlint on `write_volatile` and `black_box` outside the owners.
 
 *From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
 *Other crates wipe in their own ways.*
 
 `straumr-ws` has `black_box` wipes in `keys.rs`, `conn/memory.rs` and `conn/send.rs`,
-although it depends on `straumr-tls`, whose `Zeroizing` is public. In
+although it depends on `straumr-crypto`, whose `Zeroizing` is public. In
 `MaskGen::release` the bytes are filled with zeros and freed with no barrier at
 all, and on a failed refill filled with none, while `wipe` and `from_source` have one.
 `straumr-http-core` has two forms (`buffer.rs`, `h2/hpack/mod.rs`), and
 `straumr-sftp` its own volatile loop with its own `unsafe` (`ssh.rs`). The last two
-do not depend on the TLS crate, which is the reason for the copies.
+do not depend on the cryptography, which is the reason for the copies.
 
 Move: a small crate, or a module of an existing leaf crate, that holds the volatile
 wipe, used by all. That also takes `unsafe` out of `straumr-sftp`'s `Secret`.
@@ -809,7 +813,7 @@ owner.
   is the textbook store that an optimizer removes.
 
 The rustdoc of `Connection::wipe` gives the reason: "a guaranteed wipe needs volatile writes, which need
-`unsafe`, which this crate forbids". straumr-tls exports `Zeroize` and `Zeroizing` with volatile writes, for a `Vec` with
+`unsafe`, which this crate forbids". straumr-crypto exports `Zeroize` and `Zeroizing` with volatile writes, for a `Vec` with
 its spare capacity too, and straumr-proxy uses them. The crate can have the guarantee without a line of
 `unsafe`. The comment in `wipe_vec` is about speed, and a message buffer is wiped on every free, so measure:
 theirs writes a word at a time.
@@ -819,7 +823,7 @@ Enforced by: a text rule on `black_box` in `src/`, one on `getrandom::`, and one
 *From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
 *Volatile wiping, a second time, and only of the original.*
 
-`Drop for Secret` is a copy of what straumr-tls has in `zeroize.rs`, with `unsafe` of
+`Drop for Secret` is a copy of what straumr-crypto has in `zeroize.rs`, with `unsafe` of
 its own. The reason is good: this crate does no cryptography and does not depend on that
 one. `notes/todo.md` has it in its list of unsafe code.
 

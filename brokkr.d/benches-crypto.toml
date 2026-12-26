@@ -202,7 +202,7 @@ description = "One end of an X25519, P-256 or P-384 key exchange: a new key, its
 version = 1
 date = 2026-12-25
 changelog = [
-  { version = 1, date = 2026-12-25, note = "Added: straumr_tls::ec, the only way to a P-256 exchange, which no server of the crate takes" },
+  { version = 1, date = 2026-12-25, note = "Added: straumr_crypto::ec, the only way to a P-256 exchange, which no server of straumr-tls takes" },
 ]
 target = "straumr-bench"
 profile = "release"
@@ -213,7 +213,7 @@ params.count = { integer = "u64", min = 1, help = "key exchanges in the window; 
 
 [bench.digest]
 script_file = "../benches/crypto/digest.lua"
-description = "One streaming hash over a fixed byte count through straumr_tls::hash"
+description = "One streaming hash over a fixed byte count through straumr_crypto::hash"
 version = 1
 date = 2026-12-21
 changelog = [
@@ -229,7 +229,7 @@ params.bytes = { integer = "u64", min = 1, help = "bytes hashed in the window, a
 
 [bench.mlkem]
 script_file = "../benches/crypto/mlkem.lua"
-description = "A fixed count of ML-KEM-768 or -1024 keygen, encapsulate or decapsulate through straumr_tls::mlkem"
+description = "A fixed count of ML-KEM-768 or -1024 keygen, encapsulate or decapsulate through straumr_crypto::mlkem"
 version = 1
 date = 2026-12-21
 changelog = [

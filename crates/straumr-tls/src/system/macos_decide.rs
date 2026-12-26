@@ -119,7 +119,7 @@ pub(super) struct Faults {
 /// Apple's own and not documented, so anything unexpected is a no.
 pub(super) fn only_the_name(faults: &Faults, leaf: &[u8]) -> bool {
     faults.certificates == 1
-        && faults.digest.as_deref() == Some(crate::hash::sha1(leaf).as_slice())
+        && faults.digest.as_deref() == Some(straumr_crypto::hash::sha1(leaf).as_slice())
         && faults.hostname == Some(false)
         && faults.entries == 2 + usize::from(faults.reset_count)
 }
@@ -269,7 +269,7 @@ mod tests {
         let good = || Faults {
             certificates: 1,
             entries: 2,
-            digest: Some(crate::hash::sha1(leaf).to_vec()),
+            digest: Some(straumr_crypto::hash::sha1(leaf).to_vec()),
             hostname: Some(false),
             reset_count: false,
             anchor_untrusted: false,

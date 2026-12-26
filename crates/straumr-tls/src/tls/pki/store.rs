@@ -2,12 +2,12 @@
 
 use super::error::{CertificateReason, StoreError};
 use super::search::IssuerKey;
-use crate::keys::AnyPublicKey;
 use crate::x509::cert::{CaConstraints, ParsedCert, PolicyLimits};
 use crate::x509::{Certificate, KeyUsage, NameConstraints, cert::CaRole};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use straumr_crypto::keys::AnyPublicKey;
 
 /// A trust anchor: a root certificate's subject name (raw DER), its public
 /// key, and any `nameConstraints` the root declared. The name + key are the
@@ -65,7 +65,7 @@ impl TrustAnchor {
             subject_der: cert.subject.to_vec(),
             key: IssuerKey::new(key),
             spki_der: cert.spki.to_vec(),
-            cert_sha256: crate::hash::sha256(cert.der),
+            cert_sha256: straumr_crypto::hash::sha256(cert.der),
             key_usage: cert.usage,
             constraints: cert.constraints,
             policy_limits: cert.policies.limits,
@@ -305,7 +305,7 @@ impl RootCertStore {
         key: &IssuerKey,
     ) -> Result<[u8; 32], CertificateReason> {
         self.check_distrust_spki(spki, key)?;
-        let fp = crate::hash::sha256(der);
+        let fp = straumr_crypto::hash::sha256(der);
         if self.distrusted.cert_sha256.contains(&fp) {
             return Err(CertificateReason::Distrusted);
         }
@@ -326,13 +326,13 @@ impl RootCertStore {
         let refused = match key.key() {
             AnyPublicKey::Ecdsa(ec) => {
                 listed.contains(&key.digest())
-                    || listed.contains(&crate::hash::sha256(&ec.compressed_spki_der()))
+                    || listed.contains(&straumr_crypto::hash::sha256(&ec.compressed_spki_der()))
             }
             // Listed as they were encoded, the restrictions of a PSS key included.
             AnyPublicKey::Rsa(_)
             | AnyPublicKey::RsaPss(..)
             | AnyPublicKey::X25519(_)
-            | AnyPublicKey::MlDsa(_) => listed.contains(&crate::hash::sha256(spki_der)),
+            | AnyPublicKey::MlDsa(_) => listed.contains(&straumr_crypto::hash::sha256(spki_der)),
         };
         if refused {
             return Err(CertificateReason::Distrusted);

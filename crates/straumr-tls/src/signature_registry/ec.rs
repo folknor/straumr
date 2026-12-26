@@ -20,15 +20,15 @@
 //! X.509 chain signatures and TLS 1.3 `CertificateVerify`.
 //!
 //! Every entry verifies under an already-parsed [`AnyPublicKey`]: the SPKI
-//! is walked once, by [`keys`](crate::keys), and never again here.
+//! is walked once, by [`keys`](straumr_crypto::keys), and never again here.
 
 use super::SignatureAlgorithm;
-use crate::algorithm_oid;
-use crate::ec::{BoxedEcPublicKey, BoxedEcdsaSignature, CurveId};
-use crate::hash::{Sha256, Sha384, Sha512};
-use crate::keys::AnyPublicKey;
 use crate::tls::codec::SignatureScheme;
 use crate::x509::Error;
+use straumr_crypto::algorithm_oid;
+use straumr_crypto::ec::{BoxedEcPublicKey, BoxedEcdsaSignature, CurveId};
+use straumr_crypto::hash::{Sha256, Sha384, Sha512};
+use straumr_crypto::keys::AnyPublicKey;
 
 /// The ECDSA key inside `key` - on `curve` when one is named, on any
 /// supported curve otherwise.
@@ -45,7 +45,7 @@ fn ecdsa_key(key: &AnyPublicKey, curve: Option<CurveId>) -> Result<&BoxedEcPubli
 
 /// Verifies a DER `Ecdsa-Sig-Value` over `message` under `key`, hashing
 /// with `D`.
-fn verify_ecdsa_key<D: crate::hash::Digest>(
+fn verify_ecdsa_key<D: straumr_crypto::hash::Digest>(
     key: &BoxedEcPublicKey,
     message: &[u8],
     signature: &[u8],
@@ -57,7 +57,7 @@ fn verify_ecdsa_key<D: crate::hash::Digest>(
 /// TLS 1.3 binds each curve to its natural signing hash. Other pairs
 /// remain separate registry entries without a TLS scheme.
 pub(crate) const fn ecdsa_scheme(curve: CurveId) -> SignatureScheme {
-    use crate::hash::HashId;
+    use straumr_crypto::hash::HashId;
     match curve.natural_hash() {
         HashId::Sha256 => SignatureScheme::ECDSA_SECP256R1_SHA256,
         HashId::Sha384 => SignatureScheme::ECDSA_SECP384R1_SHA384,
@@ -183,8 +183,8 @@ strict_ecdsa_entry!(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ec::BoxedEcdsaPrivateKey;
     use crate::signature_registry::{SignaturePolicy, find_by_id, find_by_oid};
+    use straumr_crypto::ec::BoxedEcdsaPrivateKey;
 
     #[test]
     fn ecdsa_p256_sha256_verify_via_registry() {
@@ -197,11 +197,11 @@ mod tests {
         algo.verify(&pk, b"hi", &sig).unwrap();
         assert_eq!(
             algo.verify(&pk, b"other", &sig),
-            Err(Error::Ec(crate::ec::Error::Verification))
+            Err(Error::Ec(straumr_crypto::ec::Error::Verification))
         );
         assert_eq!(
             algo.verify(&pk, b"hi", &sig[..1]),
-            Err(Error::Ec(crate::ec::Error::Malformed))
+            Err(Error::Ec(straumr_crypto::ec::Error::Malformed))
         );
 
         // The X.509 OID resolves to the any-curve entry.

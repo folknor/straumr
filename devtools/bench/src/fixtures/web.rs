@@ -33,14 +33,14 @@ use super::{
 use crate::common::{Failure, read_fixture};
 use std::collections::BTreeSet;
 use std::path::Path;
-use straumr_tls::der::pkcs8::pbes2::{self, CipherChoice, KdfChoice, Pbes2Params};
-use straumr_tls::der::{
+use straumr_crypto::der::pkcs8::pbes2::{self, CipherChoice, KdfChoice, Pbes2Params};
+use straumr_crypto::der::{
     encode_integer, encode_null, encode_sequence, encode_string, encode_tlv, oid_tlv, tag,
 };
-use straumr_tls::ec::{BoxedEcdsaPrivateKey, CurveId};
-use straumr_tls::hash::Sha256;
-use straumr_tls::rng::HmacDrbg;
-use straumr_tls::rsa::BoxedRsaPrivateKey;
+use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
+use straumr_crypto::hash::Sha256;
+use straumr_crypto::rng::HmacDrbg;
+use straumr_crypto::rsa::BoxedRsaPrivateKey;
 use straumr_tls::x509::{
     Certificate, CrlBuilder, CrlReason, DistinguishedName, Extension, GeneralName, KeyUsageBits,
     OcspResponseBuilder, PolicyOid, Time, Validity, extension, oid,
@@ -496,7 +496,7 @@ fn bundled_fixture(dir: &Path) -> Result<u64, Failure> {
 /// How many roots are compiled in, and the SHA-256 over all of them, each after
 /// its length.
 pub fn bundled_roots() -> (usize, String) {
-    use straumr_tls::hash::Digest as _;
+    use straumr_crypto::hash::Digest as _;
     let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS;
     let mut all = Vec::new();
     for der in roots {

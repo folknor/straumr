@@ -86,7 +86,7 @@ pub enum Error {
     /// The proxy wants a login and none is configured that it accepts.
     AuthenticationRequired,
     /// Could not obtain entropy for proxy authentication.
-    Entropy(straumr_tls::rng::RngError),
+    Entropy(straumr_crypto::rng::RngError),
     /// The login was refused.
     ///
     /// Fresh, it was the proxy that refused, and no other route is tried. Each fresh
@@ -1389,7 +1389,7 @@ mod tests {
             Error::Protocol(ProxyViolation::HttpResponse(PeerError::InvalidStatus)),
             Error::SystemRead(std::sync::Arc::new(Error::WinHttpSettings(5))),
             Error::KdeSettings(FileFailure::Read(io::ErrorKind::TimedOut.into())),
-            Error::Entropy(straumr_tls::rng::RngError::Unavailable),
+            Error::Entropy(straumr_crypto::rng::RngError::Unavailable),
             lookup(PacFailureCause::Unreachable(PacUnreachable::Native(
                 NativePacFailure::WinHttp(12180),
             ))),

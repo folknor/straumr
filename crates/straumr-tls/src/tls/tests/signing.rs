@@ -250,8 +250,8 @@ fn drive_with_local_signer_completes_without_signer_step() {
 
 #[test]
 fn local_signer_rejects_wrong_schemes_and_uses_supplied_entropy() {
-    use crate::rng::RngError;
     use crate::tls::{HandshakeSigner, LocalSigner, SigningKey};
+    use straumr_crypto::rng::RngError;
     struct Unavailable;
     impl EntropySource for Unavailable {
         fn try_fill(&self, _: &mut [u8]) -> Result<(), RngError> {
@@ -260,7 +260,7 @@ fn local_signer_rejects_wrong_schemes_and_uses_supplied_entropy() {
     }
     let ec = LocalSigner::new(SigningKey::Ecdsa(ecdsa_p256_identity().0));
     let rsa = LocalSigner::new(SigningKey::Rsa(
-        crate::rsa::BoxedRsaPrivateKey::from_pkcs1_der(
+        straumr_crypto::rsa::BoxedRsaPrivateKey::from_pkcs1_der(
             &crate::test_util::rsa_test_key_a().to_pkcs1_der(),
         )
         .unwrap(),
@@ -358,7 +358,7 @@ fn drive_with_device_signer_round_trips() {
     // Retain a reactor token past the lifetime of the device operation.
     let device = DeviceKey { key: key.clone() };
     let op = device
-        .start_sign(ECDSA_SECP256R1_SHA256, b"test", &crate::rng::OsRng)
+        .start_sign(ECDSA_SECP256R1_SHA256, b"test", &straumr_crypto::rng::OsRng)
         .unwrap();
     let token = op.readiness().unwrap();
     drop(op);

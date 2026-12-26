@@ -1,5 +1,5 @@
-//! X.509 v3 certificates (RFC 5280), built on the [`der`](crate::der) and
-//! [`rsa`](crate::rsa) layers.
+//! X.509 v3 certificates (RFC 5280), built on the [`der`](straumr_crypto::der) and
+//! [`rsa`](straumr_crypto::rsa) layers.
 //!
 //! Supports generating self-signed certificates, issuing (signing)
 //! certificates from a CA key, and parsing + signature verification, using
@@ -80,14 +80,14 @@ use alloc::vec::Vec;
 #[non_exhaustive]
 pub enum Error {
     /// A DER/PEM decoding error.
-    Der(crate::der::Error),
+    Der(straumr_crypto::der::Error),
     /// An RSA error (e.g. signature verification failure).
-    Rsa(crate::rsa::Error),
+    Rsa(straumr_crypto::rsa::Error),
     /// Elliptic curve encoding or key validation failed.
-    Ec(crate::ec::Error),
+    Ec(straumr_crypto::ec::Error),
     /// Key generation, nonce generation or signing failed to obtain randomness
     /// or exhausted its retries.
-    Entropy(crate::rng::RngError),
+    Entropy(straumr_crypto::rng::RngError),
     /// The certificate uses an algorithm this implementation does not support.
     UnsupportedAlgorithm,
     /// A structural problem in the certificate.
@@ -120,23 +120,23 @@ pub enum ParseLimit {
     PolicyMappings,
 }
 
-impl From<crate::der::Error> for Error {
-    fn from(e: crate::der::Error) -> Self {
+impl From<straumr_crypto::der::Error> for Error {
+    fn from(e: straumr_crypto::der::Error) -> Self {
         Error::Der(e)
     }
 }
 
-impl From<crate::rsa::Error> for Error {
-    fn from(e: crate::rsa::Error) -> Self {
+impl From<straumr_crypto::rsa::Error> for Error {
+    fn from(e: straumr_crypto::rsa::Error) -> Self {
         Error::Rsa(e)
     }
 }
 
 /// The key of a certificate, a request or a CRL's issuer is part of the X.509 structure, so
 /// what is wrong with it keeps its category and its cause.
-impl From<crate::keys::PublicKeyError> for Error {
-    fn from(e: crate::keys::PublicKeyError) -> Self {
-        use crate::keys::PublicKeyError;
+impl From<straumr_crypto::keys::PublicKeyError> for Error {
+    fn from(e: straumr_crypto::keys::PublicKeyError) -> Self {
+        use straumr_crypto::keys::PublicKeyError;
         match e {
             PublicKeyError::Der(cause) => Error::Der(cause),
             PublicKeyError::Rsa(cause) => Error::Rsa(cause),
@@ -193,8 +193,10 @@ impl core::error::Error for Error {
 /// strict peer rejects - the kind of disagreement that lets two parsers
 /// read different policy from the same bytes. The embedded root bundle
 /// and the fixtures all omit the default, so there is nothing to grandfather.
-pub(crate) fn read_default_false_boolean(r: &mut crate::der::Reader<'_>) -> Result<bool, Error> {
-    if r.peek_tag() != Some(crate::der::tag::BOOLEAN) {
+pub(crate) fn read_default_false_boolean(
+    r: &mut straumr_crypto::der::Reader<'_>,
+) -> Result<bool, Error> {
+    if r.peek_tag() != Some(straumr_crypto::der::tag::BOOLEAN) {
         return Ok(false);
     }
     if r.read_boolean()? {

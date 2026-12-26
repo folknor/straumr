@@ -16,15 +16,15 @@ use std::hint::black_box;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
-use straumr_tls::ec::{
+use straumr_crypto::ec::{
     BoxedEcPublicKey, BoxedEcdhPrivateKey, BoxedEcdsaPrivateKey, CurveId, X25519PrivateKey,
     X25519PublicKey,
 };
-use straumr_tls::hash::Sha256;
-use straumr_tls::keys::AnyPublicKey;
-use straumr_tls::mldsa::{ParameterSet, PrivateKey as MlDsaPrivateKey};
-use straumr_tls::rng::{EntropySource, HmacDrbg, OsRng, RngError};
-use straumr_tls::rsa::BoxedRsaPrivateKey;
+use straumr_crypto::hash::Sha256;
+use straumr_crypto::keys::AnyPublicKey;
+use straumr_crypto::mldsa::{ParameterSet, PrivateKey as MlDsaPrivateKey};
+use straumr_crypto::rng::{EntropySource, HmacDrbg, OsRng, RngError};
+use straumr_crypto::rsa::BoxedRsaPrivateKey;
 use straumr_tls::signature_registry::{Use, find_by_tls_scheme};
 use straumr_tls::tls::{
     HandshakeSigner as _, LocalSigner, ProtocolVersion, SignProgress, SigningKey,

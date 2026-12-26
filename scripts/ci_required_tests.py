@@ -59,7 +59,7 @@ PEERS = ["straumr-test-support host_peers_are_installed"]
 REQUIRED = {
     "linux": EVERYWHERE + PEERS + [
         # The local gate builds for the CPU of its machine, which this leaves out.
-        "straumr-tls cpu::tests::build_stays_within_sandy_bridge",
+        "straumr-crypto cpu::tests::build_stays_within_sandy_bridge",
         "straumr-tls::system http::system_ureq_hostname_exemption",
         # epoll here.
         "straumr-server web::park::tests::native_backend",
@@ -72,9 +72,9 @@ REQUIRED = {
         "straumr-proxy system::cfnetwork::tests::a_script_in_the_settings_is_asked",
         "straumr-proxy system::cfnetwork::tests::a_text_script_without_an_end_runs_out_of_time",
         # The Arm instructions themselves. Elsewhere the kernel runs over a model.
-        "straumr-tls hash::sha512_arm::tests::instructions_match_the_model_and_the_standard",
-        "straumr-tls hash::sha512::tests::every_kernel_matches_the_textbook_loop",
-        "straumr-tls hash::sha512::tests::dispatched_digest_at_every_level",
+        "straumr-crypto hash::sha512_arm::tests::instructions_match_the_model_and_the_standard",
+        "straumr-crypto hash::sha512::tests::every_kernel_matches_the_textbook_loop",
+        "straumr-crypto hash::sha512::tests::dispatched_digest_at_every_level",
         "straumr-server web::park::tests::native_backend",
         "straumr-server web::park::tests::parks_expires_notifies_and_stops",
     ],

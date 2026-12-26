@@ -6,8 +6,8 @@ use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, read_fixtur
 use crate::fixtures::web::{PASSWORD, bundled_roots};
 use std::hint::black_box;
 use std::path::{Path, PathBuf};
-use straumr_tls::ec::CurveId;
-use straumr_tls::keys::{AnyPrivateKey, Pkcs8ReadOptions};
+use straumr_crypto::ec::CurveId;
+use straumr_crypto::keys::{AnyPrivateKey, Pkcs8ReadOptions};
 use straumr_tls::tls::RootCertStore;
 use straumr_tls::x509::{CertSigner, Certificate, SignatureAlgId};
 
@@ -147,7 +147,7 @@ pub fn key(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     Ok(())
 }
 
-fn public_key(key: &AnyPrivateKey) -> Result<straumr_tls::keys::AnyPublicKey, Failure> {
+fn public_key(key: &AnyPrivateKey) -> Result<straumr_crypto::keys::AnyPublicKey, Failure> {
     let signer = CertSigner::try_from(key).map_err(|e| format!("key: {e:?}"))?;
     Ok(signer.public_key())
 }

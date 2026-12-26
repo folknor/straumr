@@ -168,9 +168,11 @@ fn drivers_untrusted_peer_gets_fatal_alert() {
 /// 6.2 has for it.
 #[test]
 fn drivers_tell_certificate_failures_apart() {
-    use straumr_tls::{
+    use straumr_crypto::{
         ec::{BoxedEcdsaPrivateKey, CurveId},
         rng::OsRng,
+    };
+    use straumr_tls::{
         tls::{
             AlertDescription, CertificatePolicy, CertificateReason, Error, ReferenceName,
             SigningKey,

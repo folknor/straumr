@@ -6,13 +6,13 @@ use super::crypto::SigKind;
 use super::shown::ShownChain;
 use super::signer::HandshakeSigner;
 use super::{CertChain, ProtocolVersion};
-use crate::ec::BoxedEcdsaPrivateKey;
-use crate::keys::AnyPublicKey;
-use crate::rsa::BoxedRsaPrivateKey;
 use crate::signature_registry::{SignaturePolicy, Use, find_by_tls_scheme};
 use crate::x509::{Certificate, KeyUsageBit};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use straumr_crypto::ec::BoxedEcdsaPrivateKey;
+use straumr_crypto::keys::AnyPublicKey;
+use straumr_crypto::rsa::BoxedRsaPrivateKey;
 
 /// A signing key for the local endpoint (server certificate signing, or
 /// client mTLS signing).
@@ -33,7 +33,7 @@ pub enum SigningKey {
     /// ECDSA key; the scheme is chosen from the curve at sign time.
     Ecdsa(BoxedEcdsaPrivateKey),
     /// Pure ML-DSA in TLS 1.3, with the parameter set of the leaf.
-    MlDsa(crate::mldsa::PrivateKey),
+    MlDsa(straumr_crypto::mldsa::PrivateKey),
     /// An **external** signing key: no key material is held in-process. When the
     /// handshake needs the `CertificateVerify` signature it suspends; the caller fetches the bytes via
     /// [`Connection::signature_request`](crate::tls::Connection::signature_request),
@@ -100,10 +100,10 @@ const MAX_CHAIN: usize = (1 << 24) - (1 << 17);
 // Check the algorithm identifiers even for links that ShownChain cannot
 // verify. An omitted issuer does not hide the algorithm of its signature.
 fn chain_member_in_tls12(cert: &Certificate) -> Result<bool, crate::x509::Error> {
-    use crate::mldsa::ParameterSet;
+    use straumr_crypto::mldsa::ParameterSet;
     let signature = cert.signature_algorithm_oid()?;
-    let mut spki = crate::der::Reader::new(cert.spki_der()?).read_sequence()?;
-    let subject = crate::der::parse_oid(spki.read_sequence()?.read_oid()?)?;
+    let mut spki = straumr_crypto::der::Reader::new(cert.spki_der()?).read_sequence()?;
+    let subject = straumr_crypto::der::parse_oid(spki.read_sequence()?.read_oid()?)?;
     Ok(ParameterSet::from_oid(&signature).is_none() && ParameterSet::from_oid(&subject).is_none())
 }
 
@@ -156,7 +156,10 @@ impl Identity {
     ) -> Result<Self, ConfigError> {
         // Our own key: it is only compared, so its size does not matter here.
         let declared = signer.public_key_spki().map(|spki| {
-            AnyPublicKey::from_spki_der_with_rsa_policy(&spki, &crate::rsa::RsaPolicy::LEGACY)
+            AnyPublicKey::from_spki_der_with_rsa_policy(
+                &spki,
+                &straumr_crypto::rsa::RsaPolicy::LEGACY,
+            )
         });
         let declared = declared
             .transpose()
@@ -177,7 +180,7 @@ impl Identity {
         if let Some(index) = chain.iter().position(Vec::is_empty) {
             return Err(ConfigError::IdentityCertificate {
                 index,
-                cause: crate::der::Error::Truncated.into(),
+                cause: straumr_crypto::der::Error::Truncated.into(),
             });
         }
         // Each has three bytes of length, and two for its extensions in TLS 1.3.
@@ -223,7 +226,7 @@ impl Identity {
             return Err(ConfigError::IdentityKeyUsage);
         }
         let leaf = certificate
-            .subject_public_key_with_rsa_policy(&crate::rsa::RsaPolicy::LEGACY)
+            .subject_public_key_with_rsa_policy(&straumr_crypto::rsa::RsaPolicy::LEGACY)
             .map_err(unreadable(0))?;
         if let Some(public) = public
             && !certificate
@@ -385,13 +388,13 @@ impl Identity {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ec::CurveId;
-    use crate::rng::EntropySource;
     use crate::test_util::p384_key;
     use crate::tls::{Error, LocalSigner, SignOp};
     use crate::x509::{CertSigner, DistinguishedName, Time, Validity};
     use ProtocolVersion::{TLSv1_2, TLSv1_3};
     use alloc::vec;
+    use straumr_crypto::ec::CurveId;
+    use straumr_crypto::rng::EntropySource;
 
     fn leaf_of(signer: &CertSigner<'_>) -> Vec<u8> {
         let validity = Validity::new(
@@ -407,8 +410,8 @@ mod tests {
 
     #[test]
     fn an_external_device_cannot_enable_mldsa() {
-        use crate::mldsa::{ParameterSet, PrivateKey};
         use crate::tls::{ServerConfig, ServerPolicy};
+        use straumr_crypto::mldsa::{ParameterSet, PrivateKey};
         let key = PrivateKey::from_seed(ParameterSet::MlDsa44, &[6; 32]);
         let leaf = leaf_of(&CertSigner::MlDsa(&key));
         let device = Identity::new(
@@ -541,7 +544,7 @@ mod tests {
         let rsa = crate::test_util::rsa_test_key_a().to_pkcs1_der();
         let rsa = BoxedRsaPrivateKey::from_pkcs1_der(&rsa).unwrap();
         let of_rsa = |leaf| Identity::new(vec![leaf], SigningKey::Rsa(rsa.clone())).unwrap();
-        let sha384 = CertSigner::RsaPss(&rsa, crate::hash::HashId::Sha384);
+        let sha384 = CertSigner::RsaPss(&rsa, straumr_crypto::hash::HashId::Sha384);
 
         const PSS: [u16; 3] = [0x0804, 0x0805, 0x0806];
         // PKCS#1 with SHA-512 is none that PUBLIC permits.

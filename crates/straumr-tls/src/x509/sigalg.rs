@@ -12,12 +12,12 @@
 //! can pick the registry entry for the *signature's* digest and hand its
 //! salt length to the verifier.
 
-use crate::algorithm_oid;
 use alloc::vec::Vec;
+use straumr_crypto::algorithm_oid;
 
 use super::{Error, oid};
-use crate::der::{Reader, parse_oid, tag};
-use crate::keys::PssParams;
+use straumr_crypto::der::{Reader, parse_oid, tag};
+use straumr_crypto::keys::PssParams;
 
 /// The parameters a signature `AlgorithmIdentifier` carries, as far as they
 /// affect verification.
@@ -100,7 +100,7 @@ impl SignatureAlgorithmIdentifier {
     /// OID is a DER error. Two verifiers can then never read different
     /// parameters from the same bytes.
     ///
-    /// [`AnyPublicKey::from_spki_der`]: crate::keys::AnyPublicKey::from_spki_der
+    /// [`AnyPublicKey::from_spki_der`]: straumr_crypto::keys::AnyPublicKey::from_spki_der
     pub fn from_der(der: &[u8]) -> Result<Self, Error> {
         let mut algid = Reader::only_sequence(der)?;
         let oid = parse_oid(algid.read_oid()?)?;
@@ -213,9 +213,11 @@ fn pss_uses_broken_hash(params: &mut Reader<'_>) -> Result<bool, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::der::{encode_context, encode_integer, encode_null, encode_sequence, oid_tlv};
-    use crate::hash::HashId;
-    use crate::keys::{AnyPublicKey, PssRestriction};
+    use straumr_crypto::der::{
+        encode_context, encode_integer, encode_null, encode_sequence, oid_tlv,
+    };
+    use straumr_crypto::hash::HashId;
+    use straumr_crypto::keys::{AnyPublicKey, PssRestriction};
 
     fn pss_algid(params: &[u8]) -> Vec<u8> {
         encode_sequence(&[oid_tlv(algorithm_oid::ID_RSASSA_PSS), params.to_vec()].concat())
@@ -257,11 +259,13 @@ mod tests {
         assert_eq!(alg.oid(), algorithm_oid::ID_RSASSA_PSS);
         assert_eq!(
             alg.pss_params(),
-            Some(&PssParams::for_hash(crate::hash::HashId::Sha384))
+            Some(&PssParams::for_hash(straumr_crypto::hash::HashId::Sha384))
         );
         assert_eq!(
             alg,
-            SignatureAlgorithmIdentifier::rsa_pss(PssParams::for_hash(crate::hash::HashId::Sha384))
+            SignatureAlgorithmIdentifier::rsa_pss(PssParams::for_hash(
+                straumr_crypto::hash::HashId::Sha384
+            ))
         );
         // Absent parameters and an empty SEQUENCE both mean the SHA-1
         // defaults: unsupported, not silently SHA-256.
@@ -290,7 +294,7 @@ mod tests {
     /// that are absent mean something different in each.
     #[test]
     fn keys_and_signatures_read_pss_parameters_alike_unless_they_are_absent() {
-        use crate::der::{Error as DerError, encode_bit_string};
+        use straumr_crypto::der::{Error as DerError, encode_bit_string};
         let modulus = crate::test_util::rsa_test_key_a()
             .public_key()
             .to_pkcs1_der();
@@ -368,7 +372,7 @@ mod tests {
     /// One salt length has one encoding: shortest, and none for the default.
     #[test]
     fn pss_salt_length_has_one_encoding() {
-        use crate::der::{encode_tlv, tag};
+        use straumr_crypto::der::{encode_tlv, tag};
         let hash = encode_sequence(&oid_tlv(algorithm_oid::ID_SHA256));
         let mgf = encode_sequence(&[oid_tlv(algorithm_oid::ID_MGF1), hash.clone()].concat());
         let read = |salt: Option<&[u8]>| {

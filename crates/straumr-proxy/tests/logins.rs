@@ -12,7 +12,7 @@ use std::{
 };
 use straumr_proxy::{
     Error, LoginPolicy, Ntlm, Proxy, ProxyConnector, Resolver, Route, Target,
-    straumr_tls::{
+    straumr_crypto::{
         hash::{Digest, Sha256},
         rng::{EntropySource, RngError},
     },

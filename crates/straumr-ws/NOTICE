@@ -6,7 +6,7 @@ Apache-2.0: Copyright 2025 James Gober.
 The sans-IO engine (connection, frames, handshake, policy, limits, keepalive,
 prepared messages), the shape of the blocking driver, and their
 tests. Changed:
-SHA-1 replaced with that of straumr-tls and base64 with code of our own in
+SHA-1 replaced with that of straumr-crypto and base64 with code of our own in
 src/keys.rs; permessage-deflate,
 the extension parser, and no_std support removed; the
 client refuses any Sec-WebSocket-Extensions field; the message timeout also

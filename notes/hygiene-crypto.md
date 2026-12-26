@@ -1,6 +1,6 @@
-# Hygiene findings: the cryptography of straumr-tls
+# Hygiene findings: straumr-crypto
 
-Everything whose fix lands in the primitives of `straumr-tls`: ciphers, hashes,
+Everything whose fix lands in `straumr-crypto`: ciphers, hashes,
 randomness, constant time, wiping, CPU dispatch, big integers, curves, RSA and
 the lattice schemes, with their vectors.
 
@@ -8,6 +8,9 @@ These are the readings of hunters, not verified, and may be wrong. Where several
 reported one mechanism, each account is kept, also where they disagree. Inside
 an account, "this scope" is what that hunter was given to read, and a number in
 square brackets is a question of the hunt's brief.
+
+The entries were written while this was part of `straumr-tls`. Paths under `tls/`, `x509/` and
+`signature_registry/` are in `crates/straumr-tls/src/`.
 
 1. An entry is removed entirely when completely resolved. No historical record
    stays here.
@@ -26,7 +29,7 @@ square brackets is a question of the hunt's brief.
 
 ## CRY-001 - Even without `getrandom`, the Linux system call is a copy of a dependency
 
-*From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
+*From `tls-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
 
 `linux_getrandom.rs` holds 414 lines of assembly for four architectures. `rustix`
 is already an unconditional dependency of this crate on Unix, for `event`, and has
@@ -46,7 +49,7 @@ Bench: PARTLY - `brokkr bench key-agreement --group x25519` and `brokkr bench tl
 
 ## CRY-004 - The cached `/dev/urandom` descriptor trusts the rest of the process
 
-*From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
+*From `tls-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
 
 `URANDOM` in `rng/mod.rs` keeps one open file for the life of the process. A host
 program that closes all descriptors, as daemonizing code does, and then opens
@@ -65,7 +68,7 @@ Bench: NONE - Linux with getrandom never takes the fallback. A bench of `OsRng` 
 
 ## CRY-005 - The branches for targets without an entropy source cannot be reached
 
-*From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
+*From `tls-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
 
 `rng/mod.rs` has a second `mod platform` for targets such as `wasm32-wasip1`, which gives no entropy source.
 But `x509/signer.rs`, `x509/identity.rs` and
@@ -88,7 +91,7 @@ Bench: N/A
 
 ## CRY-006 - Signing reaches for the operating system's randomness by itself
 
-*From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
+*From `tls-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
 *Ambient `OsRng` in signing code that has no failure path of its own.*
 
 The configuration of a connection injects entropy (`EntropySource`), and
@@ -113,7 +116,7 @@ entropy fails.
 
 Enforceable: a textlint that lists the files which may name `OsRng`.
 
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
+*From `tls-pubkey`; paths relative to `crates/straumr-crypto/`, or its `src/`.*
 *RSA signing reaches for the operating system by itself.*
 
 `sign_pkcs1v15` and `PssSpec::sign_with_salt` draw the blinding salt with
@@ -135,7 +138,7 @@ outside tests and `jose.rs`.
 The doc of `rng::try_os_entropy` says its callers "sit inside infallible key
 constructors". Keys hold no salt any more, and both callers return `Result`.
 
-*From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
+*From `tls-x509`; paths relative to `crates/straumr-crypto/src/`.*
 *One draw of randomness cannot be handed in.*
 
 `CertSigner::sign` with ML-DSA uses `crate::rng::OsRng`. `loopback_mldsa_with_rng` therefore cannot use `self_signed_with_extensions` and goes
@@ -148,7 +151,7 @@ Bench: PARTLY - `brokkr bench cert-issue --key rsa2048,mldsa65`, wall: `CertSign
 
 ## CRY-015 - No operator can find out which kernel runs
 
-*From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
+*From `tls-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
 
 Whether AES runs on instructions or on the bitsliced circuit is a difference of
 orders of magnitude, and `aes_gcm_accelerated` also changes the order of suites in
@@ -167,7 +170,7 @@ Bench: PARTLY - `brokkr bench tls-bulk --suite tls13-aes128-gcm --mask sandybrid
 
 ## CRY-025 - The wide x86 kernels for ECB and CBC serve one private key file
 
-*From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
+*From `tls-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
 
 `cipher/aes/x86_wide.rs` holds ECB and CBC in three widths on raw pointers, with
 most of the file's `unsafe`. Who calls them:
@@ -196,7 +199,7 @@ Bench: PARTLY - `brokkr bench key-load --form encrypted`, wall, for CBC decrypti
 
 ## CRY-027 - No-op markers beside a checker that exists
 
-*From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
+*From `tls-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
 
 `ct/mod.rs` has `declassify`, `declassify_val` and `declassify_value`, all empty,
 and says that "no taint checker consumes them". One does exist now:
@@ -218,7 +221,7 @@ Bench: N/A
 
 ## CRY-030 - Where two kernels of purecrypto came from is not known
 
-*From `tls-symmetric`; paths relative to `crates/straumr-tls/`.*
+*From `tls-symmetric`; paths relative to `crates/straumr-crypto/`.*
 
 `NOTICE` credits purecrypto, and BearSSL for the AES circuit whose gate order it follows. The Poly1305 arithmetic and the
 AVX2 SHA-512 kernel came with purecrypto as well. Their comments named poly1305-donna and OpenSSL before, and now
@@ -232,7 +235,7 @@ Bench: PARTLY - if other code has to replace them: `brokkr bench digest --algo s
 
 ## CRY-033 - What a signature algorithm is, is spread over about ten matches
 
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
+*From `tls-pubkey`; paths relative to `crates/straumr-crypto/`, or its `src/`.*
 
 `signature_registry/mod.rs` opens by saying that a single static table replaced
 the hand-rolled switches. The `registry!` table holds the entry and its name.
@@ -274,7 +277,7 @@ Bench: N/A
 
 ## CRY-047 - `MAX_RSA_BITS` cannot be changed
 
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
+*From `tls-pubkey`; paths relative to `crates/straumr-crypto/`, or its `src/`.*
 
 `min_rsa_bits` is a field that callers can set. The maximum is a constant with no
 way in. A caller with an RSA-16384 root cannot admit it, and one who wants to cap
@@ -285,7 +288,7 @@ Bench: N/A
 
 ## CRY-056 - Four shapes for "it did not verify"
 
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
+*From `tls-pubkey`; paths relative to `crates/straumr-crypto/`, or its `src/`.*
 
 `rsa`, `ec` and `mldsa` have an `Error` enum each, `ec::x25519` has
 `X25519Error`, a one-variant enum outside `ec::Error`, and `mlkem` a unit struct.
@@ -296,7 +299,7 @@ Bench: N/A
 
 ## CRY-057 - Wiping is done by the type and again by hand
 
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
+*From `tls-pubkey`; paths relative to `crates/straumr-crypto/`, or its `src/`.*
 
 `BoxedUint` implements `Drop` and wipes itself. On top of that:
 
@@ -327,7 +330,7 @@ Bench: COVERED - `brokkr bench signature --key rsa2048,rsa4096`, kv.us_per_op, f
 
 ## CRY-059 - What a signature does about faults and randomness depends on the algorithm
 
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
+*From `tls-pubkey`; paths relative to `crates/straumr-crypto/`, or its `src/`.*
 
 RSA checks each result with the public key, twice in TLS. ML-DSA always mixes in
 fresh randomness. ECDSA is deterministic (RFC 6979), unchecked, and has no way to
@@ -341,7 +344,7 @@ Bench: COVERED - `brokkr bench signature --key ecdsa-p256,ecdsa-p384`, kv.us_per
 
 ## CRY-060 - The blinding cache is guarded by convention
 
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
+*From `tls-pubkey`; paths relative to `crates/straumr-crypto/`, or its `src/`.*
 
 `BlindingCache` (`rsa/private_op.rs`) keeps a try-lock in one atomic and the
 protected words in a `Vec<AtomicU32>` that anybody with `&self` can read or write.
@@ -361,7 +364,7 @@ Bench: COVERED - `brokkr bench --rounds 3 --versus threads signature --key rsa20
 
 ## CRY-065 - Modular exponentiation on fixed-width integers has no production caller
 
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
+*From `tls-pubkey`; paths relative to `crates/straumr-crypto/`, or its `src/`.*
 
 `impl MontModulus` in `bignum/modpow.rs`: `pow`, `pow_bits`, `pow2`, `pow2_bits`,
 `reduce`, `reduce_mont`, `pow_public`, `inv_prime`. I searched the crate, the other
@@ -393,7 +396,7 @@ Bench: N/A
 
 ## CRY-066 - The RSA padding layer is generic over one key type and avoids allocations that happen anyway
 
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
+*From `tls-pubkey`; paths relative to `crates/straumr-crypto/`, or its `src/`.*
 
 `rsa/emsa.rs` has three traits, `RawPublic`, `RawPrivate` and `PublicModulus`. Each
 has exactly one implementor, in `rsa/key.rs`. They were for a key of fixed size
@@ -415,7 +418,7 @@ Bench: COVERED - `brokkr bench signature --key rsa2048,rsa4096 --op sign,verify`
 
 ## CRY-067 - "Boxed" no longer distinguishes anything
 
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
+*From `tls-pubkey`; paths relative to `crates/straumr-crypto/`, or its `src/`.*
 
 `BoxedRsaPublicKey`, `BoxedRsaPrivateKey`, `BoxedEcPublicKey`,
 `BoxedEcdsaPrivateKey`, `BoxedEcdhPrivateKey`, `BoxedEcdsaSignature`,
@@ -432,7 +435,7 @@ Bench: N/A
 
 ## CRY-068 - The generic P-256 engine, and point formulas written twice
 
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
+*From `tls-pubkey`; paths relative to `crates/straumr-crypto/`, or its `src/`.*
 
 `curve_params!` builds `P256_ENGINE`, a complete generic engine. Production uses it
 for decoding a point (`is_on_curve`, `decompress`) and for its constants. All its
@@ -450,7 +453,7 @@ Bench: COVERED - `brokkr bench signature --key ecdsa-p256,ecdsa-p384 --op sign,v
 
 ## CRY-069 - `safegcd` supports sizes that only its tests use
 
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
+*From `tls-pubkey`; paths relative to `crates/straumr-crypto/`, or its `src/`.*
 
 `SafegcdModulus` is instantiated three times in production: the prime and order of
 P-256 and the prime of curve25519, all of four limbs. P-384 and P-521 invert with
@@ -469,7 +472,7 @@ Bench: COVERED - `brokkr bench signature --key ecdsa-p384 --op sign,keygen` and 
 
 ## CRY-070 - Constants of a curve are stored in a struct that already has them as a type
 
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
+*From `tls-pubkey`; paths relative to `crates/straumr-crypto/`, or its `src/`.*
 
 `Engine<C, L>` copies sixteen constants of `C: CurveParams` into fields, in a
 `static`, while `mul` uses `C::P` directly for speed. Whether `add` uses `self.p`
@@ -480,7 +483,7 @@ Bench: COVERED - `brokkr bench signature --key ecdsa-p384 --op sign,verify,keyge
 
 ## CRY-071 - The type-erased oracle
 
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
+*From `tls-pubkey`; paths relative to `crates/straumr-crypto/`, or its `src/`.*
 
 `weierstrass::oracle` (`Curve`, `AnyPoint`, about 230 lines under `cfg(test)`)
 describes itself as what "the runtime-curve layers see". It was that; now only
@@ -491,7 +494,7 @@ Bench: N/A
 
 ## CRY-072 - Keys on the heap, arithmetic on the stack
 
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
+*From `tls-pubkey`; paths relative to `crates/straumr-crypto/`, or its `src/`.*
 
 EC keys and signatures are `BoxedUint`, and every operation converts with `narrow`
 and `widen`. `narrow` cuts off high limbs silently and its doc says why that is

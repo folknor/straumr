@@ -16,9 +16,13 @@ build, and no crate wraps a C library (`deny.toml` and `scripts/check_deps.py`
 enforce this against every lockfile, permitting only pure-Rust OS bindings such
 as `windows-sys` and `linux-raw-sys`).
 
-### `straumr-tls`
+### `straumr-crypto` and `straumr-tls`
 
-Implements TLS 1.2 and TLS 1.3 for both clients and servers, X.509 path
+`straumr-crypto` has the primitives and the formats of keys, and says what a key
+can do. It decides nothing about what is allowed: it computes SHA-1, for one, and
+takes smaller RSA keys than TLS does. `straumr-tls` stands on it and holds the policy.
+
+`straumr-tls` implements TLS 1.2 and TLS 1.3 for both clients and servers, X.509 path
 validation, and a sans-IO core with blocking, `tokio`, and `futures-io`
 drivers.
 
@@ -262,10 +266,10 @@ has no room for, see [Timeouts and errors](timeouts-and-errors.md#requests-witho
 
 ### What exists today
 
-- **Cryptographic test vectors (`straumr-tls`):** Wycheproof vectors (AES-GCM,
+- **Cryptographic test vectors (`straumr-crypto`):** Wycheproof vectors (AES-GCM,
   AES-CBC, ChaCha20-Poly1305, ECDH, ECDSA, X25519, RSA PKCS#1/PSS, HKDF, HMAC,
   PBKDF2, PBES2, ML-KEM-768 and ML-KEM-1024), NIST ACVP vectors for ML-KEM and
-  ML-DSA, and RFC 8448 TLS 1.3 handshake vectors.
+  ML-DSA. `straumr-tls` has the RFC 8448 TLS 1.3 handshake vectors.
 - **Certificate verification comparisons:** comparison tests against OpenSSL
   and against the pinned `x509-limbo` corpus, with every intentional divergence
   recorded in `crates/straumr-tls/tests/limbo-policy.txt` (see
@@ -286,11 +290,11 @@ has no room for, see [Timeouts and errors](timeouts-and-errors.md#requests-witho
   `devtools/fuzz-ws` (WebSocket framing, handshakes, drivers, and differential
   fuzzing against `tungstenite`). They are run manually on demand. The tests
   replay the seed of each target and the inputs saved under `regressions/`.
-- **CPU dispatch and constant-time checks:** `straumr-tls` tests each primitive
+- **CPU dispatch and constant-time checks:** `straumr-crypto` tests each primitive
   across all CPU capability levels the host can emulate, checks that release
   builds stay within the baseline x86-64 target, and includes an ignored
   Valgrind Memcheck test for ML-DSA signing on Linux x86-64. See
-  [CPU.md](../crates/straumr-tls/CPU.md).
+  [CPU.md](../crates/straumr-crypto/CPU.md).
 - **Static checks:** strict workspace lints (including integer-cast lints in
   protocol parsers) and offline dependency/license checks (see
   [lints.md](lints.md)).
@@ -328,13 +332,14 @@ Every published crate sets either `#![forbid(unsafe_code)]` or
 
 - **No `unsafe` (`#![forbid(unsafe_code)]`):** `straumr-http-core`,
   `straumr-http`, `straumr-ws`, `straumr-time`, `straumr-diagnostics`.
-- **`straumr-tls` (`#![deny(unsafe_code)]`):** runtime CPU feature dispatch and
+- **`straumr-crypto` (`#![deny(unsafe_code)]`):** runtime CPU feature dispatch and
   wide x86 AES/GCM/GHASH vector loads/stores (`src/cpu.rs` and
   `src/cipher/`), volatile memory wiping (`src/zeroize.rs`,
   `src/bignum/uint.rs`), inline-assembly constant-time barrier
-  (`src/ct/barrier.rs`), OS entropy calls (`src/rng/`), Windows CryptoAPI and
-  macOS Security.framework bindings (`src/system/`), and test-only Valgrind Memcheck requests
-  (`src/mldsa/memcheck.rs`). See [CPU.md](../crates/straumr-tls/CPU.md).
+  (`src/ct/barrier.rs`), OS entropy calls (`src/rng/`), and test-only Valgrind Memcheck requests
+  (`src/mldsa/memcheck.rs`). See [CPU.md](../crates/straumr-crypto/CPU.md).
+- **`straumr-tls` (`#![deny(unsafe_code)]`):** Windows CryptoAPI and
+  macOS Security.framework bindings (`src/system/`).
 - **`straumr-proxy` (`#![deny(unsafe_code)]`):** Windows WinHTTP
   (`src/system/winhttp.rs`), Windows SSPI (`src/auth/sspi.rs`), and macOS
   CFNetwork and System Configuration (`src/system/cfnetwork.rs`).
@@ -375,7 +380,7 @@ Third-party Rust dependencies (such as `rustix`, `socket2`, `tokio`,
   auto-discovery disabled on untrusted networks.
 - **Plaintext proxy logins and legacy digests (`straumr-proxy`):** HTTP Basic
   and SOCKS4/5 credentials cross the network in the clear on plain `http://`
-  and SOCKS proxies. `straumr-proxy` enables `straumr-tls`'s `legacy-digests`
+  and SOCKS proxies. `straumr-proxy` enables `straumr-crypto`'s `legacy-digests`
   feature (MD4 and MD5) for HTTP Digest fallback and NTLMv2; TLS itself never
   uses MD4 or MD5.
 - **TLS offer fingerprinting and 256-bit key exchange (`straumr-tls`):**
@@ -384,9 +389,9 @@ Third-party Rust dependencies (such as `rustix`, `socket2`, `tokio`,
   `ClientPolicy::public()` prefers `X25519MLKEM768` and `P-384`, but still
   allows 256-bit key exchange (`X25519`, `P-256`) unless narrowed with
   `no_256_bit_key_exchange()` or `hybrid_only()`.
-- **RSA blinding without prime factors (`straumr-tls`):** RSA private keys
+- **RSA blinding without prime factors (`straumr-crypto`):** RSA private keys
   built from modulus and exponents alone (without prime factors) do not use
-  base blinding; see [CPU.md](../crates/straumr-tls/CPU.md).
+  base blinding; see [CPU.md](../crates/straumr-crypto/CPU.md).
 - **Cleartext HTTP by default (`straumr-http`):** `Config::scheme_policy`
   defaults to `SchemePolicy::Any`. Set `SchemePolicy::HttpsOnly` or
   `SchemePolicy::HttpsOrLoopback` if cleartext HTTP should be refused.

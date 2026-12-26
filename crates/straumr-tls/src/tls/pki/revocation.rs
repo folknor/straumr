@@ -18,13 +18,13 @@ use super::crls::{Coverage, CrlStore};
 use super::error::{CertificateReason, Fault, OcspRefusal, SignatureFault};
 use super::search::CheckTime;
 use super::store::RootCertStore;
-use crate::keys::AnyPublicKey;
 use crate::x509::{
     KeyPurpose, KeyUsage, VerifiedStaple,
     cert::{CaRole, CertFields, ParsedCert},
     limits::VERIFY_LIMITS,
     ocsp::{Embedded, OcspCheckError},
 };
+use straumr_crypto::keys::AnyPublicKey;
 
 use crate::signature_registry::{SignaturePolicy, Use};
 use crate::x509::{Certificate, OcspCertStatus, OcspCheckOptions, OcspResponse, OcspSigner, Time};
@@ -516,8 +516,6 @@ pub(super) fn check_revocation(
 #[cfg(test)]
 mod ocsp_tests {
     use super::*;
-    use crate::keys::AnyPublicKey;
-    use crate::rsa::BoxedRsaPrivateKey;
     use crate::test_util::{rsa_test_key_a, rsa_test_key_b};
     use crate::tls::Error;
     use crate::tls::pki::{
@@ -527,6 +525,8 @@ mod ocsp_tests {
     use crate::tls::refusal::expect::*;
     use crate::x509::{CertSigner, DistinguishedName, OcspResponseBuilder, extension};
     use alloc::{vec, vec::Vec};
+    use straumr_crypto::keys::AnyPublicKey;
+    use straumr_crypto::rsa::BoxedRsaPrivateKey;
 
     fn now() -> Time {
         Time::utc(2026, 5, 1, 0, 0, 0)
@@ -602,9 +602,9 @@ mod ocsp_tests {
 
     #[test]
     fn mldsa_direct_ocsp_authority_belongs_to_the_certificate() {
-        use crate::mldsa::{ParameterSet, PrivateKey};
         use crate::signature_registry::AlgorithmId;
         use crate::x509::KeyUsageBits as Ku;
+        use straumr_crypto::mldsa::{ParameterSet, PrivateKey};
         let key = PrivateKey::from_seed(ParameterSet::MlDsa44, &[5; 32]);
         let signer = CertSigner::MlDsa(&key);
         let name = DistinguishedName::common_name("authority");
@@ -692,9 +692,9 @@ mod ocsp_tests {
 
     #[test]
     fn mldsa_delegation_checks_both_certificates() {
-        use crate::mldsa::{ParameterSet, PrivateKey};
         use crate::signature_registry::AlgorithmId;
         use crate::x509::{KeyUsageBits as Ku, oid};
+        use straumr_crypto::mldsa::{ParameterSet, PrivateKey};
         let ca = PrivateKey::from_seed(ParameterSet::MlDsa44, &[1; 32]);
         let delegate = PrivateKey::from_seed(ParameterSet::MlDsa65, &[2; 32]);
         let signer = CertSigner::MlDsa(&ca);
@@ -943,7 +943,7 @@ mod ocsp_tests {
     /// distrusted certificate merely embedded in it.
     #[test]
     fn distrusted_delegated_responder_is_refused() {
-        use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
+        use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
         let p = pki();
         let policy = SignaturePolicy::modern();
         let mut rng = crate::test_util::drbg(b"ocsp-responder", b"n");
@@ -989,7 +989,9 @@ mod ocsp_tests {
         run(&p.store, &direct).unwrap();
 
         let mut by_cert = p.store.clone();
-        by_cert.distrust_cert_sha256(crate::CertSha256(crate::hash::sha256(responder.to_der())));
+        by_cert.distrust_cert_sha256(crate::CertSha256(straumr_crypto::hash::sha256(
+            responder.to_der(),
+        )));
         assert_eq!(
             why(run(&by_cert, &delegated)),
             why_err(stapled(
@@ -1001,7 +1003,7 @@ mod ocsp_tests {
         run(&by_cert, &direct).unwrap();
 
         let mut by_key = p.store.clone();
-        by_key.distrust_spki_sha256(crate::SpkiSha256(crate::hash::sha256(
+        by_key.distrust_spki_sha256(crate::SpkiSha256(straumr_crypto::hash::sha256(
             responder.spki_der().unwrap(),
         )));
         assert_eq!(
@@ -1015,7 +1017,7 @@ mod ocsp_tests {
         run(&by_key, &direct).unwrap();
 
         let mut compressed = p.store.clone();
-        compressed.distrust_spki_sha256(crate::SpkiSha256(crate::hash::sha256(
+        compressed.distrust_spki_sha256(crate::SpkiSha256(straumr_crypto::hash::sha256(
             &responder_key.public_key().compressed_spki_der(),
         )));
         assert_eq!(
@@ -1129,8 +1131,8 @@ mod ocsp_tests {
     /// leaf undetermined already, whatever is stapled.
     #[test]
     fn delegated_responder_revocation_follows_crls_unless_nocheck() {
-        use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
         use crate::x509::{CrlBuilder, Extension};
+        use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
         let p = pki();
         let policy = SignaturePolicy::modern();
         let mut rng = crate::test_util::drbg(b"ocsp-nocheck", b"n");
@@ -1227,13 +1229,13 @@ mod ocsp_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::algorithm_oid;
     use crate::test_util::{rsa_test_key_a, rsa_test_key_b};
     use crate::tls::pki::search::{ChainPurpose, Verifier};
     use crate::tls::pki::test_support::*;
     use crate::tls::refusal::expect::*;
     use crate::x509::oid;
     use crate::x509::{Certificate, DistinguishedName, Time};
+    use straumr_crypto::algorithm_oid;
     /// A CRL signed by the CA that revokes the leaf serial → chain
     /// validation refuses the leaf; a sibling leaf with a different serial
     /// validates normally.
@@ -1271,8 +1273,8 @@ mod tests {
         store.add_der(root.to_der().to_vec()).unwrap();
 
         // Build a CRL that revokes serial 42.
-        let signer_key = crate::rsa::BoxedRsaPrivateKey::from_pkcs1_pem(include_str!(
-            "../../../testdata/rsa2048_test_a.pem"
+        let signer_key = straumr_crypto::rsa::BoxedRsaPrivateKey::from_pkcs1_pem(include_str!(
+            "../../../../straumr-crypto/testdata/rsa2048_test_a.pem"
         ))
         .unwrap();
         let signer = CertSigner::Rsa(&signer_key);
@@ -1476,8 +1478,8 @@ mod tests {
         let mut store = RootCertStore::new();
         store.add_der(root.to_der().to_vec()).unwrap();
 
-        let signer_key = crate::rsa::BoxedRsaPrivateKey::from_pkcs1_pem(include_str!(
-            "../../../testdata/rsa2048_test_a.pem"
+        let signer_key = straumr_crypto::rsa::BoxedRsaPrivateKey::from_pkcs1_pem(include_str!(
+            "../../../../straumr-crypto/testdata/rsa2048_test_a.pem"
         ))
         .unwrap();
         let signer = CertSigner::Rsa(&signer_key);
@@ -1558,9 +1560,9 @@ mod tests {
 
         // CRL signed by the OTHER key, not the CA. contains_serial would say
         // true, but the signature won't verify under the CA.
-        let bogus_signer_key = crate::rsa::BoxedRsaPrivateKey::from_pkcs1_pem(include_str!(
-            "../../../testdata/rsa2048_test_b.pem"
-        ))
+        let bogus_signer_key = straumr_crypto::rsa::BoxedRsaPrivateKey::from_pkcs1_pem(
+            include_str!("../../../../straumr-crypto/testdata/rsa2048_test_b.pem"),
+        )
         .unwrap();
         let bogus_signer = CertSigner::Rsa(&bogus_signer_key);
         let mut b = CrlBuilder::new(
@@ -1600,12 +1602,12 @@ mod tests {
     /// assert `cRLSign` revokes as expected.
     #[test]
     fn crl_issuer_without_crlsign_fails_closed() {
-        use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
         use crate::tls::pki::CrlStore;
         use crate::x509::{
             CertSigner, CrlBuilder, KeyUsageBits,
             extension::{basic_constraints, extended_key_usage, key_usage},
         };
+        use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
 
         let mut rng = crate::test_util::drbg(b"crlsign-ku", b"n");
         let root_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
@@ -1632,7 +1634,7 @@ mod tests {
 
         // Intermediate CA: keyCertSign is set (so it may sign the leaf) but
         // cRLSign is deliberately omitted.
-        let int_pub = crate::keys::AnyPublicKey::Ecdsa(int_key.public_key());
+        let int_pub = straumr_crypto::keys::AnyPublicKey::Ecdsa(int_key.public_key());
         let int = Certificate::issue_with_extensions(
             &root_signer,
             &root_name,
@@ -1647,7 +1649,7 @@ mod tests {
         )
         .unwrap();
 
-        let leaf_pub = crate::keys::AnyPublicKey::Ecdsa(leaf_key.public_key());
+        let leaf_pub = straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf_key.public_key());
         let leaf = Certificate::issue_with_extensions(
             &int_signer,
             &int_name,
@@ -1716,12 +1718,12 @@ mod tests {
     /// honored and the leaf is revoked.
     #[test]
     fn crl_with_crlsign_issuer_revokes() {
-        use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
         use crate::tls::pki::CrlStore;
         use crate::x509::{
             CertSigner, CrlBuilder, KeyUsageBits,
             extension::{basic_constraints, extended_key_usage, key_usage},
         };
+        use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
 
         let mut rng = crate::test_util::drbg(b"crlsign-ok", b"n");
         let root_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
@@ -1746,7 +1748,7 @@ mod tests {
         )
         .unwrap();
 
-        let int_pub = crate::keys::AnyPublicKey::Ecdsa(int_key.public_key());
+        let int_pub = straumr_crypto::keys::AnyPublicKey::Ecdsa(int_key.public_key());
         let int = Certificate::issue_with_extensions(
             &root_signer,
             &root_name,
@@ -1761,7 +1763,7 @@ mod tests {
         )
         .unwrap();
 
-        let leaf_pub = crate::keys::AnyPublicKey::Ecdsa(leaf_key.public_key());
+        let leaf_pub = straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf_key.public_key());
         let leaf = Certificate::issue_with_extensions(
             &int_signer,
             &int_name,
@@ -1810,12 +1812,12 @@ mod tests {
     /// Exhaustion of the shared signature budget must fail the path.
     #[test]
     fn crl_verification_budget_is_bounded_but_not_tight() {
-        use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
         use crate::tls::pki::CrlStore;
         use crate::x509::{
             CertSigner, CrlBuilder, KeyUsageBits,
             extension::{basic_constraints, extended_key_usage, key_usage},
         };
+        use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
 
         let mut rng = crate::test_util::drbg(b"crl-budget", b"n");
         let root_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
@@ -1841,7 +1843,7 @@ mod tests {
             &root_signer,
             &root_name,
             &leaf_name,
-            &crate::keys::AnyPublicKey::Ecdsa(leaf_key.public_key()),
+            &straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf_key.public_key()),
             &validity(),
             77,
             &[
@@ -1951,8 +1953,8 @@ mod tests {
     #[test]
     fn a_crl_is_signed_with_what_the_policy_permits() {
         use super::super::search::{IssuerKey, SignatureWork};
-        use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
         use crate::x509::{CertSigner, CrlBuilder};
+        use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
         let mut rng = crate::test_util::drbg(b"crl-policy", b"n");
         let mut on = |curve| BoxedEcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
         let (p256, p384, p521) = (on(CurveId::P256), on(CurveId::P384), on(CurveId::P521));
@@ -1962,8 +1964,8 @@ mod tests {
         let now = Time::utc(2026, 6, 1, 0, 0, 0);
         let public = SignaturePolicy::modern;
         let without = || public().without_curve(CurveId::P256);
-        use crate::mldsa::{ParameterSet, PrivateKey};
         use crate::tls::PrivateAuthentication;
+        use straumr_crypto::mldsa::{ParameterSet, PrivateKey};
         let keys = [
             ParameterSet::MlDsa44,
             ParameterSet::MlDsa65,
@@ -2051,11 +2053,11 @@ mod tests {
     /// revokes the leaf.
     #[test]
     fn crl_signed_with_sha1_rejected_under_modern_policy() {
-        use crate::der::algorithm_identifier;
-        use crate::der::{encode_bit_string, encode_sequence};
-        use crate::hash::Sha1;
         use crate::tls::pki::CrlStore;
         use crate::x509::CertificateRevocationList;
+        use straumr_crypto::der::algorithm_identifier;
+        use straumr_crypto::der::{encode_bit_string, encode_sequence};
+        use straumr_crypto::hash::Sha1;
 
         let ca_key = rsa_test_key_a();
         let leaf_key = rsa_test_key_b();
@@ -2083,7 +2085,7 @@ mod tests {
         // refuses SHA-1, so the CRL is silently dropped.
         let algid_sha1 = algorithm_identifier(algorithm_oid::SHA1_WITH_RSA, true);
         // Revoked-certificates SEQUENCE: one entry { serial=99, revoked_at }.
-        let serial = crate::der::encode_integer(&[99]);
+        let serial = straumr_crypto::der::encode_integer(&[99]);
         let revoked_at = Time::utc(2026, 1, 2, 0, 0, 0).to_der_choice().unwrap();
         let entry = encode_sequence(&[serial, revoked_at].concat());
         // Build the TBS body manually so we can splice in a revoked entry
@@ -2091,7 +2093,7 @@ mod tests {
         // which for `BoxedRsaPrivateKey` is SHA-256-RSA - we need SHA-1
         // here).
         let mut body = alloc::vec::Vec::new();
-        body.extend_from_slice(&crate::der::encode_integer(&[1])); // version v2
+        body.extend_from_slice(&straumr_crypto::der::encode_integer(&[1])); // version v2
         body.extend_from_slice(&algid_sha1);
         body.extend_from_slice(&ca_name.to_der());
         body.extend_from_slice(&Time::utc(2026, 1, 1, 0, 0, 0).to_der_choice().unwrap());

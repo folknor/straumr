@@ -1,5 +1,5 @@
 -- digest: one streaming hash of --algo over --bytes, fed in --chunk-byte
--- update calls through the public straumr_tls::hash API, the digest consumed
+-- update calls through the public straumr_crypto::hash API, the digest consumed
 -- through black_box. The wall is the compression function's cost for that
 -- algorithm under the dispatch the mask allows. The sandybridge mask
 -- exercises the SHA-2 message schedules available without SHA-NI or AVX2.

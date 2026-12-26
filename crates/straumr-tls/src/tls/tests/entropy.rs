@@ -3,7 +3,7 @@ use crate::tls::{PrivateAuthentication, PrivateExchange};
 
 #[test]
 fn client_reports_entropy_failure_during_key_generation() {
-    use crate::rng::RngError;
+    use straumr_crypto::rng::RngError;
 
     struct Unavailable;
     impl EntropySource for Unavailable {
@@ -37,10 +37,10 @@ fn client_reports_entropy_failure_during_key_generation() {
 #[test]
 fn a_p384_hybrid_retry_needs_no_more_entropy() {
     use super::options::{HOST, now, roots_of, self_signed, validity};
-    use crate::rng::RngError;
     use crate::tls::pair::run;
     use alloc::vec;
     use core::sync::atomic::{AtomicUsize, Ordering};
+    use straumr_crypto::rng::RngError;
 
     struct Script {
         draws: AtomicUsize,
@@ -126,7 +126,7 @@ fn server_drives_handshake_from_injected_entropy_source() {
             clippy::unwrap_in_result,
             reason = "a poisoned lock is a bug of the test"
         )]
-        fn try_fill(&self, dest: &mut [u8]) -> Result<(), crate::rng::RngError> {
+        fn try_fill(&self, dest: &mut [u8]) -> Result<(), straumr_crypto::rng::RngError> {
             self.0.lock().unwrap().try_fill_bytes(dest)
         }
     }

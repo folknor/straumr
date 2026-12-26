@@ -8,7 +8,7 @@
 //! `id-RSASSA-PSS-SHAKE128` / `-SHAKE256`, X.509 only) entries - each
 //! implementing [`SignatureAlgorithm`].
 //! Each `verify` takes the already-parsed key (the SPKI is walked once, by
-//! [`keys`](crate::keys)), checks that its form - `rsaEncryption`, or
+//! [`keys`](straumr_crypto::keys)), checks that its form - `rsaEncryption`, or
 //! `id-RSASSA-PSS` and its restriction - permits the entry's use, then
 //! delegates to `BoxedRsaPublicKey::verify_pkcs1v15` or `PssSpec`. A PSS
 //! entry's digest is the *message* digest; under `verify_with_params` the
@@ -16,12 +16,12 @@
 //! §8.1 lets it differ).
 
 use super::SignatureAlgorithm;
-use crate::algorithm_oid;
-use crate::hash::{HashId, IdentifiedDigest};
-use crate::hash::{Sha1, Sha256, Sha384, Sha512, Shake128, Shake256};
-use crate::keys::{AnyPublicKey, PssParams, PssRestriction};
-use crate::rsa::{BoxedRsaPublicKey, Mgf1Scheme, PssSalt, PssSpec, ShakeScheme};
 use crate::x509::{Error, SignatureParams};
+use straumr_crypto::algorithm_oid;
+use straumr_crypto::hash::{HashId, IdentifiedDigest};
+use straumr_crypto::hash::{Sha1, Sha256, Sha384, Sha512, Shake128, Shake256};
+use straumr_crypto::keys::{AnyPublicKey, PssParams, PssRestriction};
+use straumr_crypto::rsa::{BoxedRsaPublicKey, Mgf1Scheme, PssSalt, PssSpec, ShakeScheme};
 
 /// Which RSA key forms an entry accepts, and how it checks an
 /// `id-RSASSA-PSS` key's restriction.
@@ -172,7 +172,7 @@ macro_rules! rsa_pss_entry {
                     return Err(Error::UnsupportedAlgorithm);
                 }
                 let salt = PssSalt::Exact(usize::try_from(p.salt_len).map_err(|_| Error::Malformed)?);
-                crate::hash::with_digest!(p.mgf1_hash, M => {
+                straumr_crypto::with_digest!(p.mgf1_hash, M => {
                     verify_pss::<$digest, M>(key, $rsae, salt, message, signature)
                 })
             }
@@ -325,10 +325,10 @@ rsa_pss_shake_entry!(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keys::AnyPublicKey;
     use crate::signature_registry::{find_by_id, find_by_oid, resolve, verify};
     use crate::test_util::rsa_test_key_a;
     use crate::x509::SignatureAlgorithmIdentifier;
+    use straumr_crypto::keys::AnyPublicKey;
 
     #[test]
     fn pkcs1_oids_resolve_to_pkcs1_entries_only() {
@@ -378,8 +378,8 @@ mod tests {
         let mut e = [0u8; 256];
         pk.exponent().write_be_bytes(&mut e);
         BoxedRsaPublicKey::try_new(
-            crate::bignum::BoxedUint::from_be_bytes(&n),
-            crate::bignum::BoxedUint::from_be_bytes(&e),
+            straumr_crypto::bignum::BoxedUint::from_be_bytes(&n),
+            straumr_crypto::bignum::BoxedUint::from_be_bytes(&e),
         )
         .unwrap()
     }
@@ -390,7 +390,9 @@ mod tests {
         // round-trips a freshly minted SHA-1 RSA signature.
         let key = rsa_test_key_a();
         let spki = AnyPublicKey::Rsa(boxed_pk_from_rsa_test_key());
-        let sig = key.sign_pkcs1v15::<crate::hash::Sha1>(b"hi").unwrap();
+        let sig = key
+            .sign_pkcs1v15::<straumr_crypto::hash::Sha1>(b"hi")
+            .unwrap();
         let algo = find_by_id(crate::signature_registry::AlgorithmId::Pkcs1Sha1);
         algo.verify(&spki, b"hi", &sig).unwrap();
         assert!(algo.verify(&spki, b"other", &sig).is_err());
@@ -434,7 +436,7 @@ mod tests {
     /// other SHAKE's signature, and take only parameterless identifiers.
     #[test]
     fn pss_shake_entries_verify_via_registry() {
-        use crate::hash::{Shake128, Shake256};
+        use straumr_crypto::hash::{Shake128, Shake256};
         let key = rsa_test_key_a();
         let mut rng = crate::test_util::drbg(b"reg-pss-shake", b"n");
         let sig128 = PssSpec::<ShakeScheme<Shake128>>::new(PssSalt::Digest)
@@ -490,7 +492,7 @@ mod tests {
             // OID (RFC 8702 §3.1), and it resolves to this entry - for an
             // `rsaEncryption` key and an unrestricted PSS key, never for a
             // restricted one.
-            use crate::der::{encode_null, encode_sequence, oid_tlv};
+            use straumr_crypto::der::{encode_null, encode_sequence, oid_tlv};
             let algid =
                 SignatureAlgorithmIdentifier::from_der(&encode_sequence(&oid_tlv(o))).unwrap();
             assert_eq!(algid.oid(), o);
@@ -500,7 +502,7 @@ mod tests {
                     &[oid_tlv(o), encode_null()].concat()
                 ))
                 .err(),
-                Some(Error::Der(crate::der::Error::TrailingData))
+                Some(Error::Der(straumr_crypto::der::Error::TrailingData))
             );
             for pk in [&rsae_spki, &unrestricted] {
                 assert_eq!(
@@ -543,7 +545,7 @@ mod tests {
     }
 
     fn pss_spki_der(params: Option<alloc::vec::Vec<u8>>) -> alloc::vec::Vec<u8> {
-        use crate::der::{encode_bit_string, encode_sequence, oid_tlv};
+        use straumr_crypto::der::{encode_bit_string, encode_sequence, oid_tlv};
         let pkcs1 = boxed_pk_from_rsa_test_key().to_pkcs1_der();
         let mut algid = oid_tlv(algorithm_oid::ID_RSASSA_PSS);
         if let Some(p) = params {
@@ -555,7 +557,9 @@ mod tests {
     /// Encodes an `RSASSA-PSS-params` SEQUENCE with the given hash OID, MGF1
     /// hash OID, and salt length (trailerField left absent = DEFAULT 1).
     fn pss_params(hash: &[u64], mgf1_hash: &[u64], salt_len: u8) -> alloc::vec::Vec<u8> {
-        use crate::der::{encode_context, encode_integer, encode_null, encode_sequence, oid_tlv};
+        use straumr_crypto::der::{
+            encode_context, encode_integer, encode_null, encode_sequence, oid_tlv,
+        };
         let hash_algid = encode_sequence(&[oid_tlv(hash), encode_null()].concat());
         let mgf1_hash_algid = encode_sequence(&[oid_tlv(mgf1_hash), encode_null()].concat());
         let mgf_algid =
@@ -578,7 +582,7 @@ mod tests {
 
     #[test]
     fn pss_pss_sha256_validates_rsassa_pss_params() {
-        use crate::der::encode_sequence;
+        use straumr_crypto::der::encode_sequence;
         let key = rsa_test_key_a();
         let mut rng = crate::test_util::drbg(b"reg-pss-params", b"n");
         let sig = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
@@ -597,7 +601,7 @@ mod tests {
         let empty = encode_sequence(&[]);
         assert_eq!(
             AnyPublicKey::from_spki_der(&pss_spki_der(Some(empty))).err(),
-            Some(crate::keys::PublicKeyError::UnsupportedAlgorithm)
+            Some(straumr_crypto::keys::PublicKeyError::UnsupportedAlgorithm)
         );
         // Mismatched hash or MGF1 hash must each reject.
         let bad_hash = pss_params(algorithm_oid::ID_SHA384, algorithm_oid::ID_SHA256, 32);
@@ -694,7 +698,7 @@ mod tests {
                 })
             )
             .err(),
-            Some(Error::Rsa(crate::rsa::Error::Verification))
+            Some(Error::Rsa(straumr_crypto::rsa::Error::Verification))
         );
         assert_eq!(
             algo.verify_with_params(
@@ -798,7 +802,7 @@ mod tests {
         assert_eq!(
             algo.verify_with_params(&unrestricted, b"hi", &mixed, params(HashId::Sha512))
                 .err(),
-            Some(Error::Rsa(crate::rsa::Error::Verification))
+            Some(Error::Rsa(straumr_crypto::rsa::Error::Verification))
         );
         // The plain-profile signature does not verify under the mixed
         // parameters, nor the mixed one under the plain parameters or the
@@ -806,12 +810,12 @@ mod tests {
         assert_eq!(
             algo.verify_with_params(&unrestricted, b"hi", &plain, params(HashId::Sha384))
                 .err(),
-            Some(Error::Rsa(crate::rsa::Error::Verification))
+            Some(Error::Rsa(straumr_crypto::rsa::Error::Verification))
         );
         assert_eq!(
             algo.verify_with_params(&unrestricted, b"hi", &mixed, params(HashId::Sha256))
                 .err(),
-            Some(Error::Rsa(crate::rsa::Error::Verification))
+            Some(Error::Rsa(straumr_crypto::rsa::Error::Verification))
         );
         assert!(
             algo.verify_with_params(&unrestricted, b"hi", &mixed, SignatureParams::None)

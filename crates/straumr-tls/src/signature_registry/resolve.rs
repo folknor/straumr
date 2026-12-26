@@ -2,11 +2,11 @@
 //! to the entry that verifies it.
 
 use super::{AlgorithmId, SignatureAlgorithm, find_by_id, find_by_oid};
-use crate::algorithm_oid;
-use crate::hash::HashId;
-use crate::keys::{AnyPublicKey, PssRestriction};
-use crate::mldsa::ParameterSet;
 use crate::x509::{Error, SignatureAlgorithmIdentifier};
+use straumr_crypto::algorithm_oid;
+use straumr_crypto::hash::HashId;
+use straumr_crypto::keys::{AnyPublicKey, PssRestriction};
+use straumr_crypto::mldsa::ParameterSet;
 
 /// Verifies `signature` over `message` by `key`, as `algorithm` says that it was made: the
 /// entry that they [resolve](resolve()) to, with the parameters of `algorithm`
@@ -120,16 +120,16 @@ mod tests {
     use super::super::{ALGORITHMS, AlgorithmId as Id, SignatureRefusal, operation};
     use super::super::{SignatureAlgorithm, SignaturePolicy, Use, find_by_id};
     use super::{resolve, verify};
-    use crate::algorithm_oid;
-    use crate::ec::{BoxedEcdsaPrivateKey, CurveId, X25519PublicKey};
-    use crate::hash::{HashId, Sha256, Sha384, Sha512};
-    use crate::keys::{AnyPublicKey, PssParams, PssRestriction};
-    use crate::mldsa::{ParameterSet, PrivateKey};
-    use crate::rsa::{Mgf1Scheme, PssSalt, PssSpec};
     use crate::test_util::rsa_test_key_a;
     use crate::x509::SignatureAlgorithmIdentifier as Algorithm;
     use crate::x509::{Error, oid};
     use alloc::vec::Vec;
+    use straumr_crypto::algorithm_oid;
+    use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId, X25519PublicKey};
+    use straumr_crypto::hash::{HashId, Sha256, Sha384, Sha512};
+    use straumr_crypto::keys::{AnyPublicKey, PssParams, PssRestriction};
+    use straumr_crypto::mldsa::{ParameterSet, PrivateKey};
+    use straumr_crypto::rsa::{Mgf1Scheme, PssSalt, PssSpec};
 
     fn rsa() -> AnyPublicKey {
         AnyPublicKey::Rsa(rsa_test_key_a().public_key().clone())
@@ -497,7 +497,7 @@ mod tests {
         verify(&rsa, &sha256, b"hi", &signature).unwrap();
         assert_eq!(
             verify(&rsa, &long, b"hi", &signature),
-            Err(Error::Rsa(crate::rsa::Error::Verification))
+            Err(Error::Rsa(straumr_crypto::rsa::Error::Verification))
         );
     }
 

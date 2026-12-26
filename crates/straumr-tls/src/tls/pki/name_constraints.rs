@@ -457,19 +457,20 @@ type Directory<'a> = Option<Vec<Vec<Attribute<'a>>>>;
 /// `AttributeTypeAndValue`s, or `None` if the bytes are not a well-formed
 /// `SEQUENCE OF SET OF SEQUENCE { OID, ANY }`.
 fn dn_rdns(name_der: &[u8]) -> Directory<'_> {
-    let mut reader = crate::der::Reader::new(name_der);
+    let mut reader = straumr_crypto::der::Reader::new(name_der);
     let mut seq = reader.read_sequence().ok()?;
     reader.finish().ok()?;
     let mut out = Vec::new();
     while !seq.is_empty() {
-        let mut set = crate::der::Reader::new(seq.read_tlv(crate::der::tag::SET).ok()?);
+        let mut set =
+            straumr_crypto::der::Reader::new(seq.read_tlv(straumr_crypto::der::tag::SET).ok()?);
         let mut atvs = Vec::new();
         while !set.is_empty() {
             let mut atv = set.read_sequence().ok()?;
             let ty = atv.read_oid().ok()?;
             let der = atv.read_element().ok()?;
             atv.finish().ok()?;
-            let (t, v) = crate::der::Reader::new(der).read_any().ok()?;
+            let (t, v) = straumr_crypto::der::Reader::new(der).read_any().ok()?;
             atvs.push(Attribute {
                 oid: ty,
                 der,
@@ -493,7 +494,7 @@ fn dn_rdns(name_der: &[u8]) -> Directory<'_> {
 /// A value that cannot be compared stands for its own encoding alone, and so do
 /// bytes that are no `Name`.
 pub(super) fn name_key(name_der: &[u8]) -> Vec<u8> {
-    use crate::der::{encode_oid, encode_sequence, encode_string, encode_tlv, tag};
+    use straumr_crypto::der::{encode_oid, encode_sequence, encode_string, encode_tlv, tag};
     let Some(rdns) = dn_rdns(name_der) else {
         return name_der.to_vec();
     };
@@ -969,11 +970,11 @@ mod tests {
         leaf_cn: &str,
         leaf_sans: &[crate::x509::GeneralName],
     ) -> (Certificate, Certificate, Certificate) {
-        use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
         use crate::x509::{
             CertSigner, DistinguishedName, Extension, GeneralName, KeyUsageBits,
             extension::{basic_constraints, extended_key_usage, key_usage, subject_alt_name},
         };
+        use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
 
         let _ = GeneralName::Dns; // silence unused-import warning if no DNS SAN
         let mut rng = crate::test_util::drbg(b"nc-chain", b"n");
@@ -1005,7 +1006,7 @@ mod tests {
             key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN),
             nc_ext,
         ];
-        let int_pub = crate::keys::AnyPublicKey::Ecdsa(int_key.public_key());
+        let int_pub = straumr_crypto::keys::AnyPublicKey::Ecdsa(int_key.public_key());
         let int = Certificate::issue_with_extensions(
             &root_signer,
             &root_name,
@@ -1031,7 +1032,7 @@ mod tests {
             san.critical = leaf_name == DistinguishedName::new();
             leaf_exts.push(san);
         }
-        let leaf_pub = crate::keys::AnyPublicKey::Ecdsa(leaf_key.public_key());
+        let leaf_pub = straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf_key.public_key());
         let leaf = Certificate::issue_with_extensions(
             &int_signer,
             &int_name,
@@ -1335,7 +1336,6 @@ mod tests {
         sub2_san: &str,
         leaf_san: &str,
     ) -> (Certificate, Certificate, Certificate, Certificate) {
-        use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
         use crate::x509::{
             CertSigner, GeneralName, KeyUsageBits,
             extension::{
@@ -1343,6 +1343,7 @@ mod tests {
                 subject_alt_name,
             },
         };
+        use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
 
         let mut rng = crate::test_util::drbg(b"nc-propagate", b"n");
         let root_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
@@ -1375,7 +1376,7 @@ mod tests {
         // Topmost in-chain intermediate constrains the subtree below it to
         // `.example.com`. It declares no SAN of its own (the constraint it
         // declares governs its subordinates, not itself).
-        let sub1_pub = crate::keys::AnyPublicKey::Ecdsa(sub1_key.public_key());
+        let sub1_pub = straumr_crypto::keys::AnyPublicKey::Ecdsa(sub1_key.public_key());
         let sub1 = Certificate::issue_with_extensions(
             &root_signer,
             &root_name,
@@ -1393,7 +1394,7 @@ mod tests {
 
         // Sub-CA-2: a subordinate CA governed by sub1's constraint. Its own
         // SAN is `sub2_san`.
-        let sub2_pub = crate::keys::AnyPublicKey::Ecdsa(sub2_key.public_key());
+        let sub2_pub = straumr_crypto::keys::AnyPublicKey::Ecdsa(sub2_key.public_key());
         let sub2 = Certificate::issue_with_extensions(
             &sub1_signer,
             &sub1_name,
@@ -1410,7 +1411,7 @@ mod tests {
         .unwrap();
 
         // Leaf signed by sub2, with SAN `leaf_san`.
-        let leaf_pub = crate::keys::AnyPublicKey::Ecdsa(leaf_key.public_key());
+        let leaf_pub = straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf_key.public_key());
         let leaf = Certificate::issue_with_extensions(
             &sub2_signer,
             &sub2_name,
@@ -1529,11 +1530,11 @@ mod tests {
         int_san: &str,
         leaf_san: &str,
     ) -> (Certificate, Certificate, Certificate) {
-        use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
         use crate::x509::{
             CertSigner, Extension, GeneralName, KeyUsageBits,
             extension::{basic_constraints, extended_key_usage, key_usage, subject_alt_name},
         };
+        use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
 
         let mut rng = crate::test_util::drbg(b"anchor-nc", b"n");
         let root_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
@@ -1562,7 +1563,7 @@ mod tests {
         )
         .unwrap();
 
-        let int_pub = crate::keys::AnyPublicKey::Ecdsa(int_key.public_key());
+        let int_pub = straumr_crypto::keys::AnyPublicKey::Ecdsa(int_key.public_key());
         let int = Certificate::issue_with_extensions(
             &root_signer,
             &root_name,
@@ -1578,7 +1579,7 @@ mod tests {
         )
         .unwrap();
 
-        let leaf_pub = crate::keys::AnyPublicKey::Ecdsa(leaf_key.public_key());
+        let leaf_pub = straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf_key.public_key());
         let leaf = Certificate::issue_with_extensions(
             &int_signer,
             &int_name,
@@ -1812,11 +1813,11 @@ mod tests {
         leaf_sans: &[crate::x509::GeneralName],
         leaf_extra: &[crate::x509::Extension],
     ) -> (Certificate, Certificate, Certificate) {
-        use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
         use crate::x509::{
             CertSigner, Extension, KeyUsageBits,
             extension::{basic_constraints, extended_key_usage, key_usage, subject_alt_name},
         };
+        use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
 
         let mut rng = crate::test_util::drbg(b"nc-forms", b"n");
         let root_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
@@ -1848,7 +1849,7 @@ mod tests {
         if !int_sans.is_empty() {
             int_exts.push(subject_alt_name(int_sans));
         }
-        let int_pub = crate::keys::AnyPublicKey::Ecdsa(int_key.public_key());
+        let int_pub = straumr_crypto::keys::AnyPublicKey::Ecdsa(int_key.public_key());
         let int = Certificate::issue_with_extensions(
             &root_signer,
             &root_name,
@@ -1871,7 +1872,7 @@ mod tests {
             leaf_exts.push(san);
         }
         leaf_exts.extend_from_slice(leaf_extra);
-        let leaf_pub = crate::keys::AnyPublicKey::Ecdsa(leaf_key.public_key());
+        let leaf_pub = straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf_key.public_key());
         let leaf = Certificate::issue_with_extensions(
             &int_signer,
             int_subject,
@@ -1927,7 +1928,7 @@ mod tests {
         excluded: &[Vec<u8>],
         critical: bool,
     ) -> crate::x509::Extension {
-        use crate::der::{encode_context, encode_sequence};
+        use straumr_crypto::der::{encode_context, encode_sequence};
         let subtrees = |bases: &[Vec<u8>]| -> Vec<u8> {
             bases.iter().flat_map(|b| encode_sequence(b)).collect()
         };
@@ -1948,7 +1949,7 @@ mod tests {
     /// A raw DER `Name` from `(attribute OID, string tag, value)` RDNs, in
     /// the order given.
     fn raw_name(rdns: &[(&[u64], u8, &str)]) -> Vec<u8> {
-        use crate::der::{encode_sequence, encode_string, encode_tlv, oid_tlv, tag};
+        use straumr_crypto::der::{encode_sequence, encode_string, encode_tlv, oid_tlv, tag};
         let body: Vec<u8> = rdns
             .iter()
             .flat_map(|(o, t, v)| {
@@ -2349,10 +2350,10 @@ mod tests {
     /// host escaped an excluded subtree.
     #[test]
     fn nc_non_ascii_mail_host_cannot_escape_excluded_subtree() {
-        use crate::der::{encode_bit_string, encode_sequence, tag::UTF8_STRING};
-        use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
         use crate::x509::GeneralName::{Dns, Email};
         use crate::x509::{CertSigner, cert::build_tbs_raw};
+        use straumr_crypto::der::{encode_bit_string, encode_sequence, tag::UTF8_STRING};
+        use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
         // The key of the intermediate, the second that `build_nc_chain` draws.
         let mut rng = crate::test_util::drbg(b"nc-forms", b"n");
         let mut draw = || BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
@@ -2466,7 +2467,7 @@ mod tests {
     /// doubt, and they are not the text of the same bytes.
     #[test]
     fn unique_identifiers_are_compared_by_their_bits() {
-        use crate::der::{encode_sequence, encode_tlv, oid_tlv, tag};
+        use straumr_crypto::der::{encode_sequence, encode_tlv, oid_tlv, tag};
         let name = |tag_byte, value: &[u8]| {
             let atv = [
                 oid_tlv(oid::X500_UNIQUE_IDENTIFIER),
@@ -2572,8 +2573,8 @@ mod tests {
     /// `C=US, O=Corp, CN=...`.
     #[test]
     fn nc_directory_name_rdn_order_matters() {
-        use crate::der::{encode_tlv, tag};
         use crate::x509::GeneralName::Dns;
+        use straumr_crypto::der::{encode_tlv, tag};
         let swapped = raw_name(&[
             (oid::ORGANIZATION, tag::UTF8_STRING, "Corp"),
             (oid::COUNTRY, tag::PRINTABLE_STRING, "US"),
@@ -2603,8 +2604,8 @@ mod tests {
     /// re-encoding or re-casing the leaf's attribute.
     #[test]
     fn nc_directory_name_rdn_comparison_is_normalized() {
-        use crate::der::{encode_tlv, tag};
         use crate::x509::GeneralName::Dns;
+        use straumr_crypto::der::{encode_tlv, tag};
         let san = [Dns("host.example".into())];
         let printable = raw_name(&[
             (oid::COUNTRY, tag::PRINTABLE_STRING, "US"),
@@ -2659,8 +2660,8 @@ mod tests {
 
     #[test]
     fn nc_directory_name_unicode_preparation() {
-        use crate::der::{encode_tlv, tag};
         use crate::x509::GeneralName::Dns;
+        use straumr_crypto::der::{encode_tlv, tag};
         let san = [Dns("host.example".into())];
         let org = raw_name(&[(oid::ORGANIZATION, tag::UTF8_STRING, "Café Straße")]);
         let subtree = [encode_tlv(0xa4, &org)];
@@ -2682,7 +2683,7 @@ mod tests {
 
     #[test]
     fn nc_directory_name_preparation_failure_is_indeterminate() {
-        use crate::der::tag;
+        use straumr_crypto::der::tag;
         let org = |s| raw_name(&[(oid::ORGANIZATION, tag::UTF8_STRING, s)]);
         // Private, lost, never to be assigned, not assigned so far, and a
         // letter that nobody sees.
@@ -2752,7 +2753,7 @@ mod tests {
     /// a value that nobody can compare is only ever itself.
     #[test]
     fn one_name_has_one_key() {
-        use crate::der::{encode_sequence, encode_string, encode_tlv, oid_tlv, tag};
+        use straumr_crypto::der::{encode_sequence, encode_string, encode_tlv, oid_tlv, tag};
         let name = |country: &str, t: u8, org: &str| {
             raw_name(&[
                 (oid::COUNTRY, tag::PRINTABLE_STRING, country),
@@ -3009,8 +3010,8 @@ mod tests {
     /// iPAddress `0.0.0.0/0` + `::/0` excluded.
     #[test]
     fn nc_cab_forum_technically_constrained_sub_ca() {
-        use crate::der::encode_tlv;
         use crate::x509::GeneralName::{Dns, IpV4};
+        use straumr_crypto::der::encode_tlv;
         let tcsc = || {
             let corp = DistinguishedName::new()
                 .with_country("US")
@@ -3100,7 +3101,7 @@ mod tests {
     /// A raw `otherName` GeneralName (`[0]`, constructed): a UPN-style
     /// `IMPLICIT SEQUENCE { type-id OID, value [0] EXPLICIT UTF8String }`.
     fn other_name_tlv(value: &str) -> Vec<u8> {
-        use crate::der::{encode_context, encode_string, oid_tlv, tag};
+        use straumr_crypto::der::{encode_context, encode_string, oid_tlv, tag};
         // Microsoft UPN 1.3.6.1.4.1.311.20.2.3.
         let body = [
             oid_tlv(&[1, 3, 6, 1, 4, 1, 311, 20, 2, 3]),
@@ -3115,7 +3116,7 @@ mod tests {
         crate::x509::Extension {
             oid: oid::SUBJECT_ALT_NAME.to_vec(),
             critical: false,
-            value: crate::der::encode_sequence(&entries.concat()),
+            value: straumr_crypto::der::encode_sequence(&entries.concat()),
         }
     }
 
@@ -3156,7 +3157,7 @@ mod tests {
         }
         // A different unsupported form in the SAN (registeredID) is not
         // what an otherName subtree constrains.
-        let registered_id = crate::der::encode_tlv(0x88, &[0x2b, 0x06, 0x01]);
+        let registered_id = straumr_crypto::der::encode_tlv(0x88, &[0x2b, 0x06, 0x01]);
         let (root, int, leaf) = build_nc_chain(
             None,
             Some(nc_ext_raw(&[other_name_tlv("ca@corp")], &[], true)),
@@ -3269,7 +3270,6 @@ mod tests {
     /// (subject = issuer = int's name, new key, out-of-range SAN) → leaf`.
     #[test]
     fn nc_self_issued_intermediate_is_skipped() {
-        use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
         use crate::x509::GeneralName::Dns;
         use crate::x509::{
             CertSigner, KeyUsageBits,
@@ -3278,6 +3278,7 @@ mod tests {
                 subject_alt_name,
             },
         };
+        use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
         let mut rng = crate::test_util::drbg(b"nc-self-issued", b"n");
         let root_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let int_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
@@ -3308,7 +3309,7 @@ mod tests {
             &root_signer,
             &root_name,
             &int_name,
-            &crate::keys::AnyPublicKey::Ecdsa(int_key.public_key()),
+            &straumr_crypto::keys::AnyPublicKey::Ecdsa(int_key.public_key()),
             &validity(),
             2,
             &ca_exts(&[]),
@@ -3320,7 +3321,7 @@ mod tests {
             &int_signer,
             &int_name,
             &int_name,
-            &crate::keys::AnyPublicKey::Ecdsa(int2_key.public_key()),
+            &straumr_crypto::keys::AnyPublicKey::Ecdsa(int2_key.public_key()),
             &validity(),
             3,
             &ca_exts(&[subject_alt_name(&[Dns("rekey.other.example".into())])]),
@@ -3330,7 +3331,7 @@ mod tests {
             &int2_signer,
             &int_name,
             &DistinguishedName::common_name("host.corp.example"),
-            &crate::keys::AnyPublicKey::Ecdsa(leaf_key.public_key()),
+            &straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf_key.public_key()),
             &validity(),
             4,
             &[
@@ -3363,7 +3364,7 @@ mod tests {
             &int2_signer,
             &int_name,
             &DistinguishedName::common_name("host.other.example"),
-            &crate::keys::AnyPublicKey::Ecdsa(leaf_key.public_key()),
+            &straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf_key.public_key()),
             &validity(),
             5,
             &[
@@ -3394,8 +3395,8 @@ mod tests {
 
     #[test]
     fn rollover_and_alternate_issuers_keep_independent_path_state() {
-        use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
         use crate::x509::{CertSigner, extension::*};
+        use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
         let mut rng = crate::test_util::drbg(b"policy-rollover", b"n");
         let mut key = || BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let root = key();
@@ -3716,7 +3717,7 @@ mod tests {
 
     #[test]
     fn dn_in_subtree_semantics() {
-        use crate::der::tag;
+        use straumr_crypto::der::tag;
         let c = (oid::COUNTRY, tag::PRINTABLE_STRING, "US");
         let o = (oid::ORGANIZATION, tag::UTF8_STRING, "Corp");
         let cn = (oid::COMMON_NAME, tag::UTF8_STRING, "x");
@@ -3752,7 +3753,7 @@ mod tests {
         // A value that does not decode as a directory string (invalid
         // UTF-8 here) under the constrained attribute type.
         let bad = {
-            use crate::der::{encode_sequence, encode_tlv, oid_tlv};
+            use straumr_crypto::der::{encode_sequence, encode_tlv, oid_tlv};
             let c_rdn = encode_tlv(
                 tag::SET,
                 &encode_sequence(
@@ -3773,7 +3774,7 @@ mod tests {
                     .concat(),
                 ),
             );
-            crate::der::encode_sequence(&[c_rdn, o_rdn].concat())
+            straumr_crypto::der::encode_sequence(&[c_rdn, o_rdn].concat())
         };
         assert!(!super::dn_in_subtree(&bad, &raw_name(&[c, o]), false));
         assert!(super::dn_in_subtree(&bad, &raw_name(&[c, o]), true));

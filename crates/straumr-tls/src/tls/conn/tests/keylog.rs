@@ -96,8 +96,11 @@ fn keylog_tls12_loopback_agrees() {
 
     // Generate an ECDSA P-256 server cert.
     let mut keyrng = crate::test_util::drbg(b"kl12-key", b"nonce");
-    let key = crate::ec::BoxedEcdsaPrivateKey::try_generate(crate::ec::CurveId::P256, &mut keyrng)
-        .unwrap();
+    let key = straumr_crypto::ec::BoxedEcdsaPrivateKey::try_generate(
+        straumr_crypto::ec::CurveId::P256,
+        &mut keyrng,
+    )
+    .unwrap();
     let validity = Validity::new(
         Time::utc(2024, 1, 1, 0, 0, 0),
         Time::utc(2034, 1, 1, 0, 0, 0),

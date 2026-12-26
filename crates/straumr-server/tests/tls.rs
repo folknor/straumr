@@ -550,7 +550,7 @@ impl straumr_tls::tls::HandshakeSigner for Device {
         &self,
         scheme: straumr_tls::signature_registry::SignatureScheme,
         message: &[u8],
-        entropy: &dyn straumr_tls::rng::EntropySource,
+        entropy: &dyn straumr_crypto::rng::EntropySource,
     ) -> Result<Box<dyn straumr_tls::tls::SignOp>, straumr_tls::tls::Error> {
         let signature = Some(self.key.start_sign(scheme, message, entropy)?);
         let wait = Duration::from_millis(120);
@@ -1190,11 +1190,11 @@ fn truncated_upload_and_disconnects() {
 
 #[test]
 fn client_certificates_reach_the_handler() {
-    use straumr_tls::{
+    use straumr_crypto::{
         ec::{BoxedEcdsaPrivateKey, CurveId},
         rng::OsRng,
-        x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
     };
+    use straumr_tls::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
     let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
     let cert = Certificate::self_signed_general(
         &CertSigner::Ecdsa(&key),

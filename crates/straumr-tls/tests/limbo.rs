@@ -1,8 +1,8 @@
 //! Offline x509-limbo comparison. Supply a local copy of limbo.json.
 use serde_json::Value;
 use std::collections::BTreeMap;
+use straumr_crypto::der::pem_decode;
 use straumr_tls::{
-    der::pem_decode,
     signature_registry::{AlgorithmId, SignaturePolicy},
     tls::{
         CertificatePolicy, CertificateReason, CrlStore, Error, ReferenceName, RootCertStore,

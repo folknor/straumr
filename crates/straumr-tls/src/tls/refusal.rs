@@ -413,7 +413,7 @@ mod tests {
             }
             said
         };
-        let malformed = || crate::x509::Error::Der(crate::der::Error::Truncated);
+        let malformed = || crate::x509::Error::Der(straumr_crypto::der::Error::Truncated);
         let stale = CertificateReason::OcspResponse(OcspRefusal::Check(OcspCheckError::Stale));
         for (reason, length) in [
             (CertificateReason::Expired, 1),

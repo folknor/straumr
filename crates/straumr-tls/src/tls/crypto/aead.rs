@@ -17,10 +17,10 @@
 
 use super::schedule::{HashAlg, Secret, traffic_key_iv};
 use super::suite::AeadAlg;
-use crate::cipher::{Aead, AeadTag, Nonce96};
 use crate::tls::codec::{RECORD_HEADER_LEN, RecordHeader, encode_header};
 use crate::tls::{ContentType, Error};
 use alloc::vec::Vec;
+use straumr_crypto::cipher::{Aead, AeadTag, Nonce96};
 
 /// Read-side ceiling on the record sequence number. RFC 8446 §5.5 bounds
 /// what a *sender* may protect under one key (it is the sender's plaintext
@@ -231,7 +231,7 @@ impl RecordCrypter {
         // constant time.
         // RFC 8446 §5.4 names the alert for a record without a type.
         let (content_type_byte, end) =
-            crate::ct::last_nonzero(buf).ok_or(Error::UnexpectedMessage)?;
+            straumr_crypto::ct::last_nonzero(buf).ok_or(Error::UnexpectedMessage)?;
         let content_type = ContentType::from_u8(content_type_byte);
         Ok((content_type, end))
     }
@@ -240,9 +240,9 @@ impl RecordCrypter {
 impl Drop for RecordCrypter {
     /// Wipes the static per-direction IV on teardown (and on every
     /// `KeyUpdate`, which drops the superseded crypter). The AEAD's own
-    /// expanded key schedule is owned by `crate::cipher` and wiped there.
+    /// expanded key schedule is owned by `straumr_crypto::cipher` and wiped there.
     fn drop(&mut self) {
-        crate::Zeroize::zeroize(&mut self.iv);
+        straumr_crypto::Zeroize::zeroize(&mut self.iv);
     }
 }
 

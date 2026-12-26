@@ -15,13 +15,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+use straumr_crypto::{
+    ec::{BoxedEcdsaPrivateKey, CurveId},
+    rng::OsRng,
+};
 use straumr_http::{Clock, Connect, Protocol, Sleep, Target, TlsPeer, Transport};
 use straumr_proxy::{HttpConnector, ProxyConfig, ProxyConnector, Resolver};
 use straumr_test_support::{ClosedPort, HandClock, Peer};
 use straumr_tls::{
     TlsStream,
-    ec::{BoxedEcdsaPrivateKey, CurveId},
-    rng::OsRng,
     tls::{
         ClientConfig, ClientPolicy, Connection, Identity, RootCertStore, ServerConfig,
         ServerPolicy, SigningKey,

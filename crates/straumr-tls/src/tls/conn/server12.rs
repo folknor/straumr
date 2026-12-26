@@ -29,12 +29,12 @@ use crate::tls::crypto::{SigKind, SuiteParams};
 use crate::tls::limits::MAX_HANDSHAKE_REASSEMBLY;
 
 #[cfg(test)]
-use crate::ec::BoxedEcdsaPrivateKey;
+use straumr_crypto::ec::BoxedEcdsaPrivateKey;
 
-use crate::rng::RngCore;
-#[cfg(test)]
-use crate::rsa::BoxedRsaPrivateKey;
 use crate::tls::codec::extension as ext;
+use straumr_crypto::rng::RngCore;
+#[cfg(test)]
+use straumr_crypto::rsa::BoxedRsaPrivateKey;
 
 use crate::tls::codec::handshake12::{
     CertificateRequest12, ClientKeyExchange, ServerHelloDone, ServerKeyExchange, build_finished,
@@ -54,12 +54,12 @@ use crate::tls::crypto::prf::{
 
 use super::record12::{self, Engine12, Hello12, Inbound, Records12, Session12, VersionRule};
 
-use crate::keys::AnyPublicKey;
 use crate::tls::crypto::verify_signature;
 use crate::tls::plan::{CertificateRequestPlan, ServerPlan};
 use crate::tls::{Alert, AlertDescription, ContentType, Error, Negotiated, ProtocolVersion};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use straumr_crypto::keys::AnyPublicKey;
 
 /// Configuration for a TLS 1.2 server connection.
 ///
@@ -177,7 +177,7 @@ enum State {
 }
 
 /// A TLS 1.2 server connection.
-pub struct ServerConnection12<R: RngCore + crate::rng::CryptoRng> {
+pub struct ServerConnection12<R: RngCore + straumr_crypto::rng::CryptoRng> {
     config: alloc::sync::Arc<ServerConfig12>,
     rng: R,
     state: State,
@@ -244,7 +244,7 @@ pub struct ServerConnection12<R: RngCore + crate::rng::CryptoRng> {
 
 // The master secret lives in `session`, which scrubs it on drop.
 
-impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
+impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection12<R> {
     /// Creates a server awaiting a `ClientHello`. `rng` supplies the server
     /// random, the ephemeral key share, and (for RSA-PSS) the salt.
     /// The configuration is shared, unchanged, by every connection built
@@ -1128,7 +1128,7 @@ fn apply_downgrade_sentinel(sr: &mut [u8; 32]) {
     sr[24..].copy_from_slice(&crate::tls::codec::DOWNGRADE_SENTINEL_TLS12);
 }
 
-impl<R: RngCore + crate::rng::CryptoRng> Engine12 for ServerConnection12<R> {
+impl<R: RngCore + straumr_crypto::rng::CryptoRng> Engine12 for ServerConnection12<R> {
     fn records(&mut self) -> &mut Records12 {
         &mut self.rec
     }
@@ -1206,8 +1206,8 @@ mod tests {
         ));
         let mut pss = cfg;
         let identity = Arc::make_mut(&mut pss.identity);
-        let form = LeafRsaForm::RsaPss(crate::keys::PssRestriction::for_hash(
-            crate::hash::HashId::Sha256,
+        let form = LeafRsaForm::RsaPss(straumr_crypto::keys::PssRestriction::for_hash(
+            straumr_crypto::hash::HashId::Sha256,
         ));
         identity.schemes12 = identity.key.schemes(ProtocolVersion::TLSv1_2, Some(form));
         assert!(matches!(

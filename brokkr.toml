@@ -32,6 +32,7 @@ include = [
 name = "all"
 packages = [
     "straumr-bench",
+    "straumr-crypto",
     "straumr-diagnostics",
     "straumr-family-tests",
     "straumr-fuzz",
@@ -49,6 +50,7 @@ packages = [
 ]
 features = [
     "straumr-bench/pac",
+    "straumr-crypto/legacy-digests",
     "straumr-diagnostics/observer", "straumr-diagnostics/log",
     "straumr-http/blocking", "straumr-http/high-level-client", "straumr-http/webpki-roots",
     "straumr-http/native-roots", "straumr-http/system-trust",
@@ -66,7 +68,7 @@ features = [
     "straumr-tls/ureq",
     "straumr-tls/webpki-roots", "straumr-tls/native-roots",
     "straumr-tls/system-trust", "straumr-tls/tokio",
-    "straumr-tls/futures-io", "straumr-tls/public-suffix", "straumr-tls/legacy-digests",
+    "straumr-tls/futures-io", "straumr-tls/public-suffix",
     "straumr-ws/tokio", "straumr-ws/dial", "straumr-ws/webpki-roots",
     "straumr-ws/native-roots", "straumr-ws/system-trust",
     "straumr-ws/public-suffix",
@@ -74,7 +76,7 @@ features = [
 parallel = { budget = "cores" }
 # The owner's cargo config builds with `-Ctarget-cpu=native`, so this run is
 # declared native; the CI workflows build for the baseline CPU, where
-# straumr-tls's `build_stays_within_sandy_bridge` holds them to it.
+# straumr-crypto's `build_stays_within_sandy_bridge` holds them to it.
 env = { STRAUMR_NATIVE_BUILD = "1" }
 
 # The parallel lane above cannot run doctests (they live in cargo's `--doc`
@@ -85,6 +87,7 @@ name = "doctests"
 doc_only = true
 packages = [
     "straumr-bench",
+    "straumr-crypto",
     "straumr-diagnostics",
     "straumr-family-tests",
     "straumr-fuzz",
@@ -102,6 +105,7 @@ packages = [
 ]
 features = [
     "straumr-bench/pac",
+    "straumr-crypto/legacy-digests",
     "straumr-diagnostics/observer", "straumr-diagnostics/log",
     "straumr-http/blocking", "straumr-http/high-level-client", "straumr-http/webpki-roots",
     "straumr-http/native-roots", "straumr-http/system-trust",
@@ -119,7 +123,7 @@ features = [
     "straumr-tls/ureq",
     "straumr-tls/webpki-roots", "straumr-tls/native-roots",
     "straumr-tls/system-trust", "straumr-tls/tokio",
-    "straumr-tls/futures-io", "straumr-tls/public-suffix", "straumr-tls/legacy-digests",
+    "straumr-tls/futures-io", "straumr-tls/public-suffix",
     "straumr-ws/tokio", "straumr-ws/dial", "straumr-ws/webpki-roots",
     "straumr-ws/native-roots", "straumr-ws/system-trust",
     "straumr-ws/public-suffix",
@@ -137,15 +141,15 @@ env = { STRAUMR_NATIVE_BUILD = "1" }
 
 # Exercise dispatch and the cryptography under both runtime masks on the host.
 [[check]]
-name = "tls-portable-cpu"
-packages = ["straumr-tls"]
+name = "crypto-portable-cpu"
+packages = ["straumr-crypto"]
 lib_tests = true
 only = ["cpu_profile_tier", "a_long_message_takes_the_stitched_kernel_of_each_level"]
 env = { STRAUMR_TEST_CPU = "portable" }
 
 [[check]]
-name = "tls-sandybridge-cpu"
-packages = ["straumr-tls"]
+name = "crypto-sandybridge-cpu"
+packages = ["straumr-crypto"]
 lib_tests = true
 only = ["cpu_profile_tier", "a_long_message_takes_the_stitched_kernel_of_each_level"]
 env = { STRAUMR_TEST_CPU = "sandybridge" }
@@ -255,38 +259,38 @@ stage = "pre-test"
 name = "no-constant-cfg-predicates"
 pattern = '\b(?:all|any)\(\s*\)'
 require_live_paths = true
-paths = ["crates/straumr-tls/src/**/*.rs"]
+paths = ["crates/straumr-crypto/src/**/*.rs", "crates/straumr-tls/src/**/*.rs"]
 message = "simplify empty cfg predicates and their enclosing conditions"
 
 # Differential tests report the kernels they ran through one helper, so a
 # test log reads the same for every backend.
 [[textlint]]
-name = "tls-kernel-report-owner"
+name = "crypto-kernel-report-owner"
 pattern = 'eprintln!\(\s*"[^"]*\b(?:RUNNING|SKIPPED)\b'
 require_live_paths = true
-paths = ["crates/straumr-tls/src/**/*.rs"]
-exclude = ["crates/straumr-tls/src/cpu.rs"]
+paths = ["crates/straumr-crypto/src/**/*.rs"]
+exclude = ["crates/straumr-crypto/src/cpu.rs"]
 message = "report kernel coverage with crate::cpu::report_kernel"
 
 # The CPU is asked in one place, so a kernel can only run on the proof its
-# token is (`src/cpu.rs`).
+# token is (`src/cpu.rs` of straumr-crypto). TLS asks nothing of it.
 [[textlint]]
-name = "tls-cpu-probe-owner"
+name = "crypto-cpu-probe-owner"
 pattern = '\bis_(?:x86|aarch64)_feature_detected\b'
 require_live_paths = true
-paths = ["crates/straumr-tls/src/**/*.rs"]
-exclude = ["crates/straumr-tls/src/cpu.rs"]
+paths = ["crates/straumr-crypto/src/**/*.rs", "crates/straumr-tls/src/**/*.rs"]
+exclude = ["crates/straumr-crypto/src/cpu.rs"]
 region = "code"
-message = "take the kernel's token from crate::cpu"
+message = "take the kernel's token from crate::cpu of straumr-crypto"
 
 # An intrinsic inside `unsafe` escapes the compiler's check that the kernel is
 # compiled with the features it needs. An attributed kernel is a safe function,
 # and `unsafe` is for memory.
 [[textlint]]
-name = "tls-attributed-kernels-are-safe"
+name = "crypto-attributed-kernels-are-safe"
 pattern = '#\[target_feature\([^\]]*\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?unsafe\s+fn|allow\([^)]*unused_unsafe'
 require_live_paths = true
-paths = ["crates/straumr-tls/src/**/*.rs"]
+paths = ["crates/straumr-crypto/src/**/*.rs", "crates/straumr-tls/src/**/*.rs"]
 region = "code"
 multiline = true
 message = "make the kernel a safe fn and keep unsafe to the memory access"
@@ -295,11 +299,11 @@ message = "make the kernel a safe fn and keep unsafe to the memory access"
 # calling an intrinsic it is not compiled for. These walk their buffers with raw
 # pointers, so they need `unsafe`, and may name vector types and nothing else.
 [[textlint]]
-name = "tls-token-kernels-import-no-intrinsics"
+name = "crypto-token-kernels-import-no-intrinsics"
 pattern = '\b(?:core|std)\s*::\s*arch\b'
 except = ['^use core::arch::x86_64::(?:__m\w+|\{(?:__m\w+(?:, )?)+\});$']
 require_live_paths = true
-paths = ["crates/straumr-tls/src/cipher/aes/x86_wide.rs", "crates/straumr-tls/src/cipher/gcm/fused_x86.rs", "crates/straumr-tls/src/cipher/ghash/clmul_x86.rs", "crates/straumr-tls/src/cipher/wide_x86.rs"]
+paths = ["crates/straumr-crypto/src/cipher/aes/x86_wide.rs", "crates/straumr-crypto/src/cipher/gcm/fused_x86.rs", "crates/straumr-crypto/src/cipher/ghash/clmul_x86.rs", "crates/straumr-crypto/src/cipher/wide_x86.rs"]
 region = "code"
 message = "list the intrinsic in src/cpu/ops_*.rs and call it on the token"
 
@@ -309,9 +313,9 @@ message = "list the intrinsic in src/cpu/ops_*.rs and call it on the token"
 name = "ct-barrier-owner"
 pattern = '"/\* \{0\} \*/"|\bblack_box\(.*\bwrapping_neg\b'
 require_live_paths = true
-paths = ["crates/straumr-tls/src/**/*.rs"]
-exclude = ["crates/straumr-tls/src/ct/barrier.rs"]
-message = "use crate::ct::barrier::{opaque, mask_from_bit}, or const_mask_from_bit in a const fn"
+paths = ["crates/straumr-crypto/src/**/*.rs", "crates/straumr-tls/src/**/*.rs"]
+exclude = ["crates/straumr-crypto/src/ct/barrier.rs"]
+message = "in straumr-crypto use crate::ct::barrier::{opaque, mask_from_bit}, or const_mask_from_bit in a const fn; TLS makes no masks"
 
 # The TLS engines' bounds on what a peer may send live in one file, beside the
 # assertions that keep the overlapping ones consistent.
@@ -368,50 +372,24 @@ paths = ["crates/straumr-tls/src/tls/conn/**/*.rs"]
 test_code = "skip"
 message = "keep state derived together in one type and fail with an Error, not a panic on call order"
 
-# The cryptography of straumr-tls does not know who uses it. Its modules name nothing of the
-# certificates, of the protocol or of what stands on those, neither in code nor in a link of
-# their documentation. Whatever is not excluded here counts as cryptography, so a new module
-# is held to this until it is listed, here and in the patterns. So are the names that lib.rs
-# hands on from the modules above: nothing notices one that is missing from the patterns.
-# The first rule sees a path, a module taken by itself and one in a group, also under another
-# name. The second also reads strings, since documentation can be an attribute.
-[[textlint]]
-name = "tls-crypto-names-nothing-above"
-pattern = '\b(?:tls|x509|signature_registry|system|connector|stream|roots|ident)\s*::|::\s*(?:r#)?(?:tls|x509|signature_registry|system|connector|stream|roots|ident)\b|\b(?:crate|super)\s*::\s*\{[^;]*\b(?:tls|x509|signature_registry|system|connector|stream|roots|ident)\b|\b(?:Awaited|SignerPause|SignerWait|TlsStream|transport_error|Secured|TlsConnector|UreqFailure|CertSha256|InvalidFingerprint|SpkiSha256|NativeRoots|RootSetting|RootsError|SkipReason|Skipped|SkippedRoot|WebpkiRoots|ExtraRootError|ExtraRootFault|PlatformError|PlatformOperation|SystemTrust|ALPN_\w+)\b'
-require_live_paths = true
-paths = ["crates/straumr-tls/src/**/*.rs"]
-exclude = ["crates/straumr-tls/src/lib.rs", "crates/straumr-tls/src/tls/**", "crates/straumr-tls/src/x509/**", "crates/straumr-tls/src/signature_registry/**", "crates/straumr-tls/src/system/**", "crates/straumr-tls/src/connector.rs", "crates/straumr-tls/src/connector/**", "crates/straumr-tls/src/stream.rs", "crates/straumr-tls/src/stream/**", "crates/straumr-tls/src/roots.rs", "crates/straumr-tls/src/ident.rs"]
-must_scan = ["crates/straumr-tls/src/algorithm_oid.rs", "crates/straumr-tls/src/bench.rs", "crates/straumr-tls/src/cipher/gcm/fused_x86.rs", "crates/straumr-tls/src/cpu.rs", "crates/straumr-tls/src/keys/public.rs", "crates/straumr-tls/src/rng/host_fill.rs", "crates/straumr-tls/src/rng/mod.rs"]
-region = "code"
-multiline = true
-message = "the cryptography names nothing above it: move what both need below, or this code above"
-
-[[textlint]]
-name = "tls-crypto-docs-point-at-nothing-above"
-pattern = '\b(?:tls|x509|signature_registry|system|connector|stream|roots|ident)::|::(?:r#)?(?:tls|x509|signature_registry|system|connector|stream|roots|ident)\b|::(?:Awaited|SignerPause|SignerWait|TlsStream|transport_error|Secured|TlsConnector|UreqFailure|CertSha256|InvalidFingerprint|SpkiSha256|NativeRoots|RootSetting|RootsError|SkipReason|Skipped|SkippedRoot|WebpkiRoots|ExtraRootError|ExtraRootFault|PlatformError|PlatformOperation|SystemTrust|ALPN_\w+)\b'
-require_live_paths = true
-paths = ["crates/straumr-tls/src/**/*.rs"]
-exclude = ["crates/straumr-tls/src/lib.rs", "crates/straumr-tls/src/tls/**", "crates/straumr-tls/src/x509/**", "crates/straumr-tls/src/signature_registry/**", "crates/straumr-tls/src/system/**", "crates/straumr-tls/src/connector.rs", "crates/straumr-tls/src/connector/**", "crates/straumr-tls/src/stream.rs", "crates/straumr-tls/src/stream/**", "crates/straumr-tls/src/roots.rs", "crates/straumr-tls/src/ident.rs"]
-message = "say what this does by itself: the cryptography does not point at the modules above it"
-
-# Every object identifier is in one of two tables, those of algorithms and keys below and those
-# that only certificates know above, so that a wrong arc has one place to be and a
+# Every object identifier is in one of two tables, those of algorithms and keys in straumr-crypto
+# and those that only certificates know in straumr-tls, so that a wrong arc has one place to be and a
 # reader one place to look. This goes by the forms in which one is declared or encoded.
 # An array of numbers anywhere else is none of its business, and tests write arcs out,
 # since they check the table too.
 [[textlint]]
-name = "tls-oid-owner"
+name = "oid-owner"
 pattern = '&(?:.static )?\[u64\]\s*=\s*&?\[\s*[0-2]\s*,\s*[0-9]|\[u64;[^\]]*\]\s*=\s*\[\s*[12]\s*,\s*[0-9]|\[&(?:.static )?\[u64\];[^\]]*\]\s*=\s*\[\s*&\[|\b(?:oid_tlv|encode_oid_arcs|algorithm_identifier|from_static)\(\s*&\[\s*[0-2]\s*,'
 require_live_paths = true
-paths = ["crates/straumr-tls/src/**/*.rs"]
-exclude = ["crates/straumr-tls/src/algorithm_oid.rs", "crates/straumr-tls/src/x509/oid.rs"]
+paths = ["crates/straumr-crypto/src/**/*.rs", "crates/straumr-tls/src/**/*.rs"]
+exclude = ["crates/straumr-crypto/src/algorithm_oid.rs", "crates/straumr-tls/src/x509/oid.rs"]
 region = "code"
 multiline = true
 test_code = "skip"
-message = "add the identifier to crate::algorithm_oid, or to crate::x509::oid if only certificates know it, and use its name"
+message = "add the identifier to straumr_crypto::algorithm_oid, or to straumr_tls::x509::oid if only certificates know it, and use its name"
 
 # Not adopted: a rule against `map_err(|_|` in the readers of keys and certificates of
-# straumr-tls, with a marker for the deliberate ones. Most of what it finds is right. A
+# straumr-crypto and straumr-tls, with a marker for the deliberate ones. Most of what it finds is right. A
 # length or a text that does not convert says no more than the error in its place, and an
 # encrypted key must not tell a wrong password from damaged data. The rest mostly turns a
 # DER error into the `Malformed` or `BadEncoding` of an error type that has no place for
@@ -423,10 +401,10 @@ message = "add the identifier to crate::algorithm_oid, or to crate::x509::oid if
 # volatile stores. The one exception is measured: `wipe_block` in
 # cipher/chacha20.rs, which runs for each block of the scalar path.
 [[textlint]]
-name = "tls-wipe-owner"
+name = "crypto-wipe-owner"
 pattern = '\bblack_box\('
 require_live_paths = true
-paths = ["crates/straumr-tls/src/cipher/**/*.rs", "crates/straumr-tls/src/hash/**/*.rs", "crates/straumr-tls/src/kdf/**/*.rs", "crates/straumr-tls/src/rng/**/*.rs"]
+paths = ["crates/straumr-crypto/src/cipher/**/*.rs", "crates/straumr-crypto/src/hash/**/*.rs", "crates/straumr-crypto/src/kdf/**/*.rs", "crates/straumr-crypto/src/rng/**/*.rs"]
 region = "code"
 test_code = "skip"
 allow_marker = "// measured: per-block wipe"
@@ -456,7 +434,7 @@ message = "say what the code has to do and why, without the label of an old revi
 name = "no-module-wide-casts"
 pattern = '#!\[\s*(?:cfg_attr\([^\]]*)?(?:allow|expect)\([^\]]*\bclippy::(?:cast_|pedantic\b)'
 require_live_paths = true
-paths = ["crates/straumr-tls/src/der/**/*.rs", "crates/straumr-tls/src/keys/**/*.rs", "crates/straumr-tls/src/x509/**/*.rs", "crates/straumr-tls/src/tls/**/*.rs", "crates/straumr-sftp/src/**/*.rs"]
+paths = ["crates/straumr-crypto/src/der/**/*.rs", "crates/straumr-crypto/src/keys/**/*.rs", "crates/straumr-tls/src/x509/**/*.rs", "crates/straumr-tls/src/tls/**/*.rs", "crates/straumr-sftp/src/**/*.rs"]
 region = "code"
 multiline = true
 message = "use try_from, or an expect with its proof on the one statement or function"
@@ -525,6 +503,7 @@ no_default_features = true
 name = "alone"
 feature_unification = "package"
 packages = [
+    "straumr-crypto",
     "straumr-diagnostics",
     "straumr-http",
     "straumr-http-core",
@@ -571,6 +550,7 @@ target = "x86_64-pc-windows-msvc"
 when = "off"
 packages = [
     "straumr-bench",
+    "straumr-crypto",
     "straumr-diagnostics",
     "straumr-family-tests",
     "straumr-fuzz",
@@ -588,6 +568,7 @@ packages = [
 ]
 features = [
     "straumr-bench/pac",
+    "straumr-crypto/legacy-digests",
     "straumr-diagnostics/observer", "straumr-diagnostics/log",
     "straumr-http/blocking", "straumr-http/high-level-client", "straumr-http/webpki-roots",
     "straumr-http/native-roots", "straumr-http/system-trust",
@@ -605,7 +586,7 @@ features = [
     "straumr-tls/ureq",
     "straumr-tls/webpki-roots", "straumr-tls/native-roots",
     "straumr-tls/system-trust", "straumr-tls/tokio",
-    "straumr-tls/futures-io", "straumr-tls/public-suffix", "straumr-tls/legacy-digests",
+    "straumr-tls/futures-io", "straumr-tls/public-suffix",
     "straumr-ws/tokio", "straumr-ws/dial", "straumr-ws/webpki-roots",
     "straumr-ws/native-roots", "straumr-ws/system-trust",
     "straumr-ws/public-suffix",
@@ -631,6 +612,7 @@ when = "off"
 env = { CARGO_UNSTABLE_BUILD_STD = "std,panic_abort,test" }
 packages = [
     "straumr-bench",
+    "straumr-crypto",
     "straumr-diagnostics",
     "straumr-family-tests",
     "straumr-fuzz",
@@ -648,6 +630,7 @@ packages = [
 ]
 features = [
     "straumr-bench/pac",
+    "straumr-crypto/legacy-digests",
     "straumr-diagnostics/observer", "straumr-diagnostics/log",
     "straumr-http/blocking", "straumr-http/high-level-client", "straumr-http/webpki-roots",
     "straumr-http/native-roots", "straumr-http/system-trust",
@@ -665,7 +648,7 @@ features = [
     "straumr-tls/ureq",
     "straumr-tls/webpki-roots", "straumr-tls/native-roots",
     "straumr-tls/system-trust", "straumr-tls/tokio",
-    "straumr-tls/futures-io", "straumr-tls/public-suffix", "straumr-tls/legacy-digests",
+    "straumr-tls/futures-io", "straumr-tls/public-suffix",
     "straumr-ws/tokio", "straumr-ws/dial", "straumr-ws/webpki-roots",
     "straumr-ws/native-roots", "straumr-ws/system-trust",
     "straumr-ws/public-suffix",
@@ -704,9 +687,9 @@ match = "last-line"
 stage = "pre-test"
 
 [[script_check]]
-name = "tls-fixtures"
+name = "fixtures"
 command = "python3 -IB scripts/check_vectors.py"
-expect = "tls fixtures ok"
+expect = "fixtures ok"
 match = "last-line"
 stage = "pre-test"
 
@@ -778,7 +761,7 @@ name = "test-environment-owners"
 pattern = '"STRAUMR_[A-Z_]+"'
 require_live_paths = true
 paths = ["crates/**/*.rs"]
-exclude = ["crates/straumr-test-support/src/lib.rs", "crates/straumr-test-support/src/machine.rs", "crates/straumr-test-support/src/wait.rs", "crates/straumr-tls/src/cpu.rs", "crates/straumr-ws/tests/support/test_env.rs"]
+exclude = ["crates/straumr-crypto/src/cpu.rs", "crates/straumr-test-support/src/lib.rs", "crates/straumr-test-support/src/machine.rs", "crates/straumr-test-support/src/wait.rs", "crates/straumr-ws/tests/support/test_env.rs"]
 message = "declare the variable in its test environment owner and document it in docs/test-environment.md"
 
 # CI lists what a run has skipped, and goes by how such a line begins. One helper writes

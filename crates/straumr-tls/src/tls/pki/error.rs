@@ -306,7 +306,8 @@ impl CertificateReason {
     /// of a kind or a size that is refused is one thing, and a key that no policy
     /// could make work another, such as a point that is not on its curve.
     pub(crate) fn of_key(error: crate::x509::Error) -> Self {
-        use crate::{rsa, x509::Error};
+        use crate::x509::Error;
+        use straumr_crypto::rsa;
         match error {
             Error::Rsa(rsa::Error::ModulusBits { .. }) | Error::UnsupportedAlgorithm => {
                 Self::DisallowedKey

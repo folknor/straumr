@@ -1,13 +1,15 @@
 use std::fs;
-use straumr_tls::rsa::{Mgf1Scheme, PssSalt, PssSpec};
-#[cfg(feature = "webpki-roots")]
-use straumr_tls::tls::{ClientConfig, ClientPolicy};
-use straumr_tls::{
+use straumr_crypto::rsa::{Mgf1Scheme, PssSalt, PssSpec};
+use straumr_crypto::{
     ec::{BoxedEcdsaPrivateKey, CurveId},
     hash::HashId,
     jose::{Ps256Signer, Ps256Verifier},
     keys::AnyPublicKey,
     rng::{OsRng, RngCore},
+};
+#[cfg(feature = "webpki-roots")]
+use straumr_tls::tls::{ClientConfig, ClientPolicy};
+use straumr_tls::{
     tls::{CertificatePolicy, Identity, ReferenceName, RootCertStore, ServerConfig, ServerPolicy},
     x509::{
         CertSigner, Certificate, DistinguishedName as Name, Extension, GeneralName as San,
@@ -82,11 +84,11 @@ fn pki_names_and_loopback() {
 
 #[test]
 fn pki_ps256_and_thumbprints() {
-    use straumr_tls::{
+    use straumr_crypto::{
         hash::{Sha256, sha1, sha256},
         rsa::BoxedRsaPrivateKey,
     };
-    let pem = include_str!("../testdata/rsa2048_test_a.pem");
+    let pem = include_str!("../../straumr-crypto/testdata/rsa2048_test_a.pem");
     let rsa = BoxedRsaPrivateKey::from_pkcs1_pem(pem).unwrap();
     for signer in [
         Ps256Signer::from_pem(pem),
@@ -140,7 +142,7 @@ fn pki_ps256_and_thumbprints() {
 /// values included, which our own reader computes anew.
 #[test]
 fn pki_openssl_accepts_generated_rsa_keys() {
-    use straumr_tls::rsa::BoxedRsaPrivateKey;
+    use straumr_crypto::rsa::BoxedRsaPrivateKey;
     let scratch = straumr_test_support::Scratch::new("rsa-keygen");
     for bits in [2048, 2049, 3072] {
         let key = BoxedRsaPrivateKey::try_generate(bits, &mut OsRng).unwrap();

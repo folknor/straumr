@@ -5,7 +5,7 @@ use std::fmt;
 #[derive(Clone)]
 pub struct Credentials {
     pub(crate) user: Vec<u8>,
-    pub(crate) password: straumr_tls::Zeroizing<Vec<u8>>,
+    pub(crate) password: straumr_crypto::Zeroizing<Vec<u8>>,
 }
 impl PartialEq for Credentials {
     fn eq(&self, other: &Self) -> bool {
@@ -18,7 +18,7 @@ impl Credentials {
     pub fn new(user: impl Into<Vec<u8>>, password: impl Into<Vec<u8>>) -> Self {
         Self {
             user: user.into(),
-            password: straumr_tls::Zeroizing::new(password.into()),
+            password: straumr_crypto::Zeroizing::new(password.into()),
         }
     }
 

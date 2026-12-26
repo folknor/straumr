@@ -20,8 +20,8 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
+use straumr_crypto::rng::EntropySource;
 use straumr_tls::TlsStream;
-use straumr_tls::rng::EntropySource;
 use straumr_tls::signature_registry::SignatureScheme;
 use straumr_tls::tls::{
     self, CertificateVerifier, ClientConfig, Connection, HandshakeSigner, LocalSigner, NamedGroup,

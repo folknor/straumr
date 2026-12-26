@@ -100,7 +100,7 @@ A lint that does not fit code that is right as it is gets
 it: the statement or the function. `expect` rather than `allow`, so the
 exception fails once it stops matching anything. The one wider scope is a
 module whose whole job is what the lint objects to: the cast lints in the
-`straumr-tls` arithmetic modules (bignum, ec, mlkem, cipher, hash, ct, rng,
+`straumr-crypto` arithmetic modules (bignum, ec, mlkem, cipher, hash, ct, rng,
 rsa, kdf), where taking the low bits of a `u128` product or reinterpreting a
 mask is the algorithm. Those take a module-level `#![allow(..., reason = ...)]`
 naming only the cast lints that file fires; `allow`, because a module's casts
@@ -147,10 +147,10 @@ root's list, that the two fuzz packages build and run alike, that the table in
 feature (`all`, `doctests`, `windows-all`, `macos-all`, and any other that names all
 packages) list every package and feature.
 
-The `tls-fixtures` script compares the test data of `straumr-tls` with its list of SHA-256
-sums, and checks that some test names each file. Whether the vectors are those of the
+The `fixtures` script compares the test data of `straumr-crypto` and of `straumr-tls` with their
+lists of SHA-256 sums, and checks that some test of the same crate names each file. Whether the vectors are those of the
 upstream projects is checked by hand, with the converters that
-`crates/straumr-tls/testdata/README.md` describes. The `script-tests` script runs the tests
+`crates/straumr-crypto/testdata/README.md` describes. The `script-tests` script runs the tests
 of the scripts themselves.
 
 ## Other platforms

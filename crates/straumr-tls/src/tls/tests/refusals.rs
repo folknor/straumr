@@ -2,7 +2,6 @@
 //! the certificate it is about at the end that refuses, the alert at the other.
 
 use super::options::*;
-use crate::keys::AnyPublicKey;
 use crate::signature_registry::{AlgorithmId, SignaturePolicy, SignatureScheme};
 use crate::tls::pair::run;
 use crate::tls::refusal::expect::*;
@@ -15,6 +14,7 @@ use crate::tls::{
 use crate::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
 use alloc::{string::ToString, sync::Arc, vec, vec::Vec};
 use core::error::Error as _;
+use straumr_crypto::keys::AnyPublicKey;
 
 const VERSIONS: [ProtocolVersion; 2] = [ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3];
 
@@ -148,7 +148,7 @@ fn a_signature_outside_the_policy_names_the_algorithm() {
     let v = ProtocolVersion::TLSv1_2;
     // The server has an RSA key, so that it can sign under both policies.
     let rsa = crate::test_util::rsa_test_key_a().to_pkcs1_der();
-    let rsa = crate::rsa::BoxedRsaPrivateKey::from_pkcs1_der(&rsa).unwrap();
+    let rsa = straumr_crypto::rsa::BoxedRsaPrivateKey::from_pkcs1_der(&rsa).unwrap();
     let leaf = self_signed(&CertSigner::Rsa(&rsa), &validity());
     let server = || server_builder(v, v, vec![leaf.clone()], SigningKey::Rsa(rsa.clone()));
     let p384 = SignaturePolicy::empty()
@@ -189,7 +189,7 @@ fn a_client_sends_no_chain_that_the_server_cannot_take() {
     torn[outer + 7] = 0x03;
     // One whose algorithm is listed, and whose key cannot be read.
     let mut blurred = own.clone();
-    let on_curve = crate::der::oid_tlv(crate::algorithm_oid::SECP384R1);
+    let on_curve = straumr_crypto::der::oid_tlv(straumr_crypto::algorithm_oid::SECP384R1);
     let curve = blurred
         .windows(on_curve.len())
         .position(|w| w == on_curve)
@@ -528,9 +528,11 @@ fn an_unknown_issuer_of_a_platform_is_made_out_as_self_signed() {
 /// the leaf is in order, and whether the chain is verified makes no difference.
 #[test]
 fn a_leaf_with_a_key_that_is_no_use_is_refused_for_the_key() {
-    use crate::der::{encode_bit_string, encode_sequence, oid_tlv};
+    use straumr_crypto::der::{encode_bit_string, encode_sequence, oid_tlv};
     let ends = Ends::new();
-    let agreement = AnyPublicKey::X25519(crate::ec::x25519::X25519PublicKey::from_bytes([9; 32]));
+    let agreement = AnyPublicKey::X25519(straumr_crypto::ec::x25519::X25519PublicKey::from_bytes(
+        [9; 32],
+    ));
     let unknown = encode_sequence(
         &[
             encode_sequence(&oid_tlv(&[1, 2, 3, 4])),
@@ -541,13 +543,13 @@ fn a_leaf_with_a_key_that_is_no_use_is_refused_for_the_key() {
     let mut off_curve = vec![4];
     off_curve.resize(65, 0);
     let p256 = [
-        oid_tlv(crate::algorithm_oid::EC_PUBLIC_KEY),
-        oid_tlv(crate::algorithm_oid::PRIME256V1),
+        oid_tlv(straumr_crypto::algorithm_oid::EC_PUBLIC_KEY),
+        oid_tlv(straumr_crypto::algorithm_oid::PRIME256V1),
     ]
     .concat();
     let impossible =
         encode_sequence(&[encode_sequence(&p256), encode_bit_string(&off_curve)].concat());
-    let no_point = crate::x509::Error::Ec(crate::ec::Error::InvalidInput);
+    let no_point = crate::x509::Error::Ec(straumr_crypto::ec::Error::InvalidInput);
     let signer = CertSigner::Ecdsa(&ends.ca.ca_key);
     let algorithm = signer.algorithm_identifier();
     for (spki, reason) in [

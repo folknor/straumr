@@ -49,7 +49,7 @@ None has been tried or measured. straumr-http, straumr-http-core, straumr-ws,
 straumr-time and straumr-diagnostics forbid it in their sources. The other published
 crates deny it, with exceptions for the places below.
 
-straumr-tls, CPU instructions and constant time:
+straumr-crypto, CPU instructions and constant time:
 
 - [ ] `src/cpu.rs`: entry into functions for CPU features found at run time, some
   intrinsics, unaligned vector loads and stores, zeroed vectors, wiping. The base of
@@ -70,7 +70,7 @@ straumr-tls, CPU instructions and constant time:
   nothing.
   Bench: PARTLY - `brokkr bench ct-eq --len 16,48,47` and `brokkr bench signature --key ecdsa-p256` (wall) for the time it costs. Whether a branch comes out of a mask is not a matter of time. See straumr#191.
 
-straumr-tls, wiping secrets:
+straumr-crypto, wiping secrets:
 
 - [ ] `src/zeroize.rs`: volatile writes, spare capacity of vectors, strings as bytes.
   Bench: PARTLY - `brokkr bench tls-bulk --suite tls13-chacha20 --record-bytes 200,16384` and `brokkr bench key-agreement --group x25519` (wall). The wipes of vectors and strings are not told apart in any bench. See straumr#181.
@@ -78,7 +78,7 @@ straumr-tls, wiping secrets:
   move both into a dependency.
   Bench: COVERED - `brokkr bench signature --key ecdsa-p256,ecdsa-p384` and `brokkr bench key-agreement --group p256,p384`, the wall or kv.us_per_op.
 
-straumr-tls, calls into the operating system:
+straumr-crypto, calls into the operating system:
 
 - [ ] `src/rng/linux_getrandom.rs`: the system call in assembly, for each architecture,
   and two writes in its tests. `rustix` or `getrandom` would move it into a dependency.
@@ -88,6 +88,9 @@ straumr-tls, calls into the operating system:
   Bench: NONE - needs macOS, a BSD or Windows; key-agreement there would do.
 - [ ] `src/rng/wasm.rs`: `random_get` of the host.
   Bench: NONE - needs a wasm host.
+
+straumr-tls, calls into the operating system:
+
 - [ ] `src/system/windows.rs`: CryptoAPI, for certificates and the stores of Windows.
   Bench: NONE - needs Windows, and a bench of `SystemTrust`. Related: straumr#195.
 - [ ] `src/system/macos.rs`: Security.framework and CoreFoundation, for the same on
@@ -118,7 +121,7 @@ straumr-server:
 
 straumr-sftp:
 
-- [ ] `src/ssh.rs`: wipes a `Secret` when it is dropped. The code in straumr-tls does
+- [ ] `src/ssh.rs`: wipes a `Secret` when it is dropped. The code in straumr-crypto does
   the same, but straumr-sftp does not depend on that crate.
   Bench: N/A
 - [ ] `src/windows_pipe.rs`: `PeekNamedPipe`, to read what `ssh` says without waiting.
@@ -127,7 +130,7 @@ straumr-sftp:
 
 Tests and tools, which are not in the published packages except for the first:
 
-- [ ] `straumr-tls/src/mldsa/memcheck.rs`: requests to Valgrind in assembly, for a test.
+- [ ] `straumr-crypto/src/mldsa/memcheck.rs`: requests to Valgrind in assembly, for a test.
   Bench: N/A
 - [ ] Allocators that count or inspect allocations: `tests/alloc.rs` in straumr-tls,
   straumr-http-core and straumr-sftp, `tests/web_alloc.rs` in straumr-server, and

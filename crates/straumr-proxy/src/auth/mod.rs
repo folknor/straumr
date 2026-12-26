@@ -72,7 +72,7 @@ pub enum LoginError {
     Unsupported(UnsupportedFeature),
     /// What the proxy sent breaks the rules of the scheme.
     Protocol(ProxyViolation),
-    Entropy(straumr_tls::rng::RngError),
+    Entropy(straumr_crypto::rng::RngError),
     Other(Box<dyn std::error::Error + Send + Sync>),
 }
 impl fmt::Debug for LoginError {

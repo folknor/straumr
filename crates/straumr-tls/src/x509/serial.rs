@@ -1,7 +1,7 @@
 use alloc::vec::Vec;
 
 use super::Error;
-use crate::der::Reader;
+use straumr_crypto::der::Reader;
 
 /// An unsigned X.509 serial number stored as a big-endian magnitude.
 /// Zero is represented by one zero octet. The DER sign pad is omitted.
@@ -12,7 +12,7 @@ impl SerialNumber {
     /// Constructs a serial from an unsigned big-endian magnitude.
     /// Leading zeros are ignored, and an empty magnitude represents zero.
     pub fn from_magnitude(bytes: &[u8]) -> Self {
-        let magnitude = crate::der::integer_magnitude(bytes);
+        let magnitude = straumr_crypto::der::integer_magnitude(bytes);
         Self(magnitude.to_vec())
     }
 

@@ -13,6 +13,10 @@ mod pq;
 
 use std::time::Instant;
 
+use straumr_crypto::{
+    der::{self, Reader},
+    keys::{AnyPrivateKey, AnyPublicKey, Pkcs8ReadOptions},
+};
 use straumr_fuzz_engine::Target;
 use straumr_http_core::h2::{
     conn::{self, ClientConn, Event, RequestMarks, RequestParts, Scheme, ServerConn},
@@ -20,8 +24,6 @@ use straumr_http_core::h2::{
 };
 use straumr_proxy::{Bypass, Dialect, Handshake, Proxy, Step, parse_pac_result};
 use straumr_tls::{
-    der::{self, Reader},
-    keys::{AnyPrivateKey, AnyPublicKey, Pkcs8ReadOptions},
     tls::peek_client_hello,
     x509::{
         Certificate, CertificateRevocationList, CertificationRequest, Name, OcspResponse,
@@ -89,7 +91,7 @@ fn x509(data: &[u8]) {
         c.extensions(),
     ));
     drop((c.sct_list_extension(), c.signature_algorithm()));
-    drop(c.subject_public_key_with_rsa_policy(&straumr_tls::rsa::RsaPolicy::LEGACY));
+    drop(c.subject_public_key_with_rsa_policy(&straumr_crypto::rsa::RsaPolicy::LEGACY));
     // What parsed re-parses from its own encoding.
     assert!(Certificate::parse_der(c.to_der()).is_ok());
 }
@@ -127,7 +129,7 @@ fn ocsp(data: &[u8]) {
 fn keys(data: &[u8]) {
     drop(AnyPublicKey::from_spki_der_with_rsa_policy(
         data,
-        &straumr_tls::rsa::RsaPolicy::LEGACY,
+        &straumr_crypto::rsa::RsaPolicy::LEGACY,
     ));
     drop(AnyPublicKey::from_spki_der(data));
     drop(AnyPrivateKey::from_pkcs8_der(

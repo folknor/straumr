@@ -18,7 +18,7 @@ mod transport;
 use crate::common::{Args, Failure, Markers, Outcome, Report, read_fixture};
 use std::path::Path;
 use std::sync::Arc;
-use straumr_tls::keys::{AnyPrivateKey, Pkcs8ReadOptions};
+use straumr_crypto::keys::{AnyPrivateKey, Pkcs8ReadOptions};
 use straumr_tls::tls::{
     self, ClientAuth, ClientConfig, ClientConfigBuilder, ClientPolicy, Connection, HandshakeSigner,
     IssuerPolicy, NamedGroup, ProtocolVersion, RootCertStore, ServerConfig, ServerConfigBuilder,
@@ -44,7 +44,7 @@ pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) 
 /// The kernel for AES-GCM, which every payload here goes through.
 fn put_kernel(report: &mut Report) {
     #[cfg(straumr_bench)]
-    for (name, kernel) in straumr_tls::bench::kernels() {
+    for (name, kernel) in straumr_crypto::bench::kernels() {
         if name == "gcm" {
             report.put("kernel_gcm", kernel);
         }

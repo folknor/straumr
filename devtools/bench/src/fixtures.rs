@@ -56,12 +56,12 @@
 use crate::common::{Args, Failure, Markers, Outcome, Report};
 use std::fmt::Debug;
 use std::path::Path;
-use straumr_tls::ec::{BoxedEcdsaPrivateKey, CurveId};
-use straumr_tls::hash::Sha256;
-use straumr_tls::keys::AnyPublicKey;
-use straumr_tls::mldsa::{ParameterSet, PrivateKey as MlDsaPrivateKey};
-use straumr_tls::rng::HmacDrbg;
-use straumr_tls::rsa::BoxedRsaPrivateKey;
+use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
+use straumr_crypto::hash::Sha256;
+use straumr_crypto::keys::AnyPublicKey;
+use straumr_crypto::mldsa::{ParameterSet, PrivateKey as MlDsaPrivateKey};
+use straumr_crypto::rng::HmacDrbg;
+use straumr_crypto::rsa::BoxedRsaPrivateKey;
 use straumr_tls::x509::{
     CertSigner, Certificate, CrlBuilder, DistinguishedName, Extension, GeneralName, KeyUsageBits,
     SignatureAlgId, Time, Validity, extension, oid,
@@ -71,8 +71,8 @@ pub mod web;
 
 /// The crate's committed RSA test keys, the only RSA keys the fixtures use
 /// besides the `openssl`-made ones.
-const RSA_A: &str = include_str!("../../../crates/straumr-tls/testdata/rsa2048_test_a.pem");
-const RSA_B: &str = include_str!("../../../crates/straumr-tls/testdata/rsa2048_test_b.pem");
+const RSA_A: &str = include_str!("../../../crates/straumr-crypto/testdata/rsa2048_test_a.pem");
+const RSA_B: &str = include_str!("../../../crates/straumr-crypto/testdata/rsa2048_test_b.pem");
 
 /// The name every server leaf is for.
 const HOST: &str = "localhost";

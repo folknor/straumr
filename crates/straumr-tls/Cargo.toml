@@ -10,9 +10,9 @@ rust-version.workspace = true
 # so the licence names both.
 license = "(MIT OR Apache-2.0) AND MPL-2.0"
 repository.workspace = true
-keywords = ["tls", "ssl", "x509", "crypto", "sans-io"]
+keywords = ["tls", "ssl", "x509", "https", "sans-io"]
 categories = ["network-programming", "cryptography"]
-exclude = ["/tests", "/testdata", "/tools"]
+exclude = ["/tests", "/testdata"]
 
 [package.metadata.docs.rs]
 all-features = true
@@ -31,8 +31,6 @@ webpki-roots = ["dep:webpki-root-certs"]
 # Add the system's root bundle to RootCertStore::configured. Outside Unix only
 # what SSL_CERT_FILE or SSL_CERT_DIR names is added.
 native-roots = []
-# MD4 and MD5 for legacy protocol interoperability.
-legacy-digests = []
 # SystemTrust: CryptoAPI on Windows, Security.framework on macOS, the installed
 # root bundle elsewhere.
 system-trust = ["dep:windows-sys"]
@@ -41,6 +39,7 @@ tokio = ["dep:tokio"]
 futures-io = ["dep:futures-io"]
 
 [dependencies]
+straumr-crypto.workspace = true
 straumr-diagnostics.workspace = true
 straumr-time.workspace = true
 tokio = { workspace = true, optional = true, features = ["io-util", "rt"]}

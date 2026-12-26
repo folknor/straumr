@@ -90,18 +90,18 @@ fn every_public_error_can_be_sent_and_shared() {
     error::<straumr_tls::PlatformError>();
     error::<straumr_tls::RootsError>();
     error::<straumr_tls::SkipReason>();
-    error::<straumr_tls::der::Error>();
-    error::<straumr_tls::der::pkcs8::pbes2::Error>();
-    error::<straumr_tls::ec::Error>();
-    error::<straumr_tls::ec::x25519::X25519Error>();
-    error::<straumr_tls::kdf::HkdfError>();
-    error::<straumr_tls::kdf::Pbkdf2Error>();
-    error::<straumr_tls::keys::PrivateKeyError>();
-    error::<straumr_tls::keys::PublicKeyError>();
-    error::<straumr_tls::mldsa::Error>();
-    error::<straumr_tls::mlkem::KeyValidationError>();
-    error::<straumr_tls::rng::RngError>();
-    error::<straumr_tls::rsa::Error>();
+    error::<straumr_crypto::der::Error>();
+    error::<straumr_crypto::der::pkcs8::pbes2::Error>();
+    error::<straumr_crypto::ec::Error>();
+    error::<straumr_crypto::ec::x25519::X25519Error>();
+    error::<straumr_crypto::kdf::HkdfError>();
+    error::<straumr_crypto::kdf::Pbkdf2Error>();
+    error::<straumr_crypto::keys::PrivateKeyError>();
+    error::<straumr_crypto::keys::PublicKeyError>();
+    error::<straumr_crypto::mldsa::Error>();
+    error::<straumr_crypto::mlkem::KeyValidationError>();
+    error::<straumr_crypto::rng::RngError>();
+    error::<straumr_crypto::rsa::Error>();
     error::<straumr_tls::tls::CertificateError>();
     error::<straumr_tls::tls::ConfigError>();
     error::<straumr_tls::tls::OcspRefusal>();
@@ -228,9 +228,9 @@ fn process_and_identity_errors_read_well() {
 /// The server says which part of an identity is at fault, and the reader of the key why.
 #[test]
 fn an_unusable_private_key_keeps_its_cause() {
+    use straumr_crypto::{der, keys::PrivateKeyError as KeyError};
     use straumr_server::tls::{IdentityError, IdentityField};
-    use straumr_tls::{der, keys::PrivateKeyError as KeyError};
-    let encrypted = include_str!("../../straumr-tls/testdata/p256_pkcs8_openssl_default.pem");
+    let encrypted = include_str!("../../straumr-crypto/testdata/p256_pkcs8_openssl_default.pem");
     let damaged = der::pem_encode("PRIVATE KEY", &[0x30, 5, 2, 1, 0]);
     for (pem, expected) in [
         (encrypted, KeyError::PasswordRequired),

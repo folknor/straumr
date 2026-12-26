@@ -6,7 +6,6 @@
 //! [`judge_server`] with the message that proves possession of the leaf key,
 //! so both versions run one sequence of checks.
 
-use crate::keys::AnyPublicKey;
 use crate::signature_registry::{SignaturePolicy, Use};
 use crate::tls::config::{ChainStatus, NameCheck};
 use crate::tls::pki::search::{ChainPurpose, CheckTime, Verifier};
@@ -16,6 +15,7 @@ use crate::tls::pki::{
 use crate::tls::{Error, VerifierError, VerifierUnavailable};
 use crate::x509::Time;
 use alloc::vec::Vec;
+use straumr_crypto::keys::AnyPublicKey;
 
 /// What a chain is checked against.
 #[derive(Clone, Copy)]

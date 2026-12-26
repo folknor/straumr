@@ -295,7 +295,7 @@ impl core::fmt::Display for SkippedRoot {
         write!(
             f,
             "{}: {}",
-            CertSha256(crate::hash::sha256(self.der)),
+            CertSha256(straumr_crypto::hash::sha256(self.der)),
             self.reason
         )
     }
@@ -354,7 +354,7 @@ pub enum SkipReason {
     /// CERTIFICATE`, whose trust settings this crate cannot honour.
     UnsupportedLabel,
     /// The contents of a PEM block are malformed.
-    MalformedPem(crate::der::Error),
+    MalformedPem(straumr_crypto::der::Error),
     /// The certificate cannot be a trust anchor.
     Refused(crate::tls::StoreError),
 }
@@ -772,7 +772,7 @@ mod native {
         };
         // Parse a certificate once, but report a refusal at every occurrence.
         let mut add = |der: Vec<u8>| {
-            seen.entry(crate::hash::sha256(&der))
+            seen.entry(straumr_crypto::hash::sha256(&der))
                 .or_insert_with(|| {
                     let before = store.len();
                     store.add_imported(&der, super::imposed_names)?;
@@ -828,7 +828,7 @@ mod native {
             }
             let close = block[end..].find('\n').map_or(block.len(), |i| end + i);
             let pem = &block[..close];
-            let result = crate::der::pem_decode(pem, "CERTIFICATE")
+            let result = straumr_crypto::der::pem_decode(pem, "CERTIFICATE")
                 .map_err(SkipReason::MalformedPem)
                 .and_then(|der| add(der).map_err(SkipReason::Refused));
             if let Err(reason) = result {
@@ -858,7 +858,7 @@ mod native {
                 Time::utc(2044, 1, 1, 0, 0, 0),
             );
             let (cert, _) = Certificate::loopback_server(&valid, &[]).unwrap();
-            crate::der::pem_encode("CERTIFICATE", cert.to_der())
+            straumr_crypto::der::pem_encode("CERTIFICATE", cert.to_der())
         }
 
         #[test]
@@ -943,7 +943,7 @@ mod native {
             let bundle = scratch.path().join("bundle.pem");
             let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter();
             let pem: alloc::string::String = roots
-                .map(|der| crate::der::pem_encode("CERTIFICATE", der))
+                .map(|der| straumr_crypto::der::pem_encode("CERTIFICATE", der))
                 .collect();
             std::fs::write(&bundle, pem).unwrap();
             let mut store = RootCertStore::new();
@@ -1148,7 +1148,7 @@ mod native {
 
         #[test]
         fn each_refused_root_is_reported_where_it_was_found() {
-            let bad = crate::der::pem_encode("CERTIFICATE", &[0x30, 0]);
+            let bad = straumr_crypto::der::pem_encode("CERTIFICATE", &[0x30, 0]);
             let report = read_bundle(&bad.repeat(2));
             assert_eq!(report.loaded, 0);
             assert_eq!(report.skipped.len(), 2);
@@ -1214,7 +1214,7 @@ mod native {
             ] {
                 let mut store = RootCertStore::new();
                 store
-                    .add_der(crate::der::pem_decode(&pem(), "CERTIFICATE").unwrap())
+                    .add_der(straumr_crypto::der::pem_decode(&pem(), "CERTIFICATE").unwrap())
                     .unwrap();
                 let result = add_if_expected(&mut store, sources);
                 assert_eq!(
@@ -1264,7 +1264,11 @@ mod native {
             let (known, stranger) = (server(), server());
             let scratch = straumr_test_support::Scratch::new("named-alone");
             let file = scratch.path().join("roots.pem");
-            std::fs::write(&file, crate::der::pem_encode("CERTIFICATE", known.to_der())).unwrap();
+            std::fs::write(
+                &file,
+                straumr_crypto::der::pem_encode("CERTIFICATE", known.to_der()),
+            )
+            .unwrap();
             let mut roots = RootCertStore::new();
             let report = roots.add_native_roots_from(Some(&file), Some(&[]));
             assert_eq!((report.into_result().unwrap(), roots.len()), (1, 1));
@@ -1459,7 +1463,10 @@ mod tests {
         let mut expected = REFUSED.to_vec();
         for root in &report.skipped {
             let why = why(&root.reason);
-            let print = format!("{}", super::CertSha256(crate::hash::sha256(root.der)));
+            let print = format!(
+                "{}",
+                super::CertSha256(straumr_crypto::hash::sha256(root.der))
+            );
             let known = expected
                 .iter()
                 .position(|expected| *expected == (print.as_str(), why.as_str()));
@@ -1491,8 +1498,9 @@ mod tests {
     #[cfg(feature = "webpki-roots")]
     #[test]
     fn bundled_roots_have_the_constraints_of_mozilla() {
-        use crate::{der::encode_sequence, tls::pki::TrustAnchor, x509::NameConstraints};
+        use crate::{tls::pki::TrustAnchor, x509::NameConstraints};
         use alloc::{collections::BTreeMap, vec::Vec};
+        use straumr_crypto::der::encode_sequence;
         // By subject and key, as often as there are certificates for them.
         type Names = Vec<NameConstraints>;
         let mut expected: BTreeMap<_, Vec<Names>> = BTreeMap::new();

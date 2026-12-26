@@ -24,17 +24,17 @@
 //! signature scheme. This personalizes the SHA-256 HMAC-DRBG for signing.
 
 use super::schedule::{HashAlg, with_suite_hash};
-use crate::Zeroizing;
-use crate::hash::{Digest, Hmac};
 use crate::tls::Error;
 use crate::tls::secret::MasterSecret;
+use straumr_crypto::Zeroizing;
+use straumr_crypto::hash::{Digest, Hmac};
 
 /// Runs `P_hash` for one digest `D`, writing exactly `out.len()` bytes.
 ///
 /// `P_hash(secret, seed) = HMAC(secret, A(1) || seed) || HMAC(secret,
 /// A(2) || seed) || ...` where `A(0) = seed`, `A(i) = HMAC(secret, A(i-1))`.
 fn p_hash_impl<D: Digest>(secret: &[u8], seed: &[u8], out: &mut [u8]) {
-    let mac = Hmac::<D>::new(crate::hash::HmacKey::new(secret));
+    let mac = Hmac::<D>::new(straumr_crypto::hash::HmacKey::new(secret));
     let mut a = Zeroizing::new(mac.mac_parts(&[seed]));
     let mut chunks = out.chunks_mut(D::OUTPUT_LEN).peekable();
     while let Some(chunk) = chunks.next() {
@@ -249,7 +249,7 @@ pub(crate) fn verify_finished(
     transcript_hash: &[u8],
     body: &VerifyData,
 ) -> Result<(), Error> {
-    use crate::ct::ConstantTimeEq;
+    use straumr_crypto::ct::ConstantTimeEq;
     let expected = finished_verify_data(hash, master, label, transcript_hash);
     if expected.as_slice().ct_eq(body).declassify() {
         Ok(())

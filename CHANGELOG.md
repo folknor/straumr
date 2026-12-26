@@ -6,6 +6,23 @@ breaking: raise the requirements on all straumr crates together.
 
 ## Unreleased
 
+- **straumr-crypto** is a new crate with the cryptography that was part of straumr-tls.
+  **Breaking changes** for whoever names it: add `straumr-crypto` to your dependencies and write
+  `straumr_crypto::` for `straumr_tls::` in front of `bignum`, `ct`, `der`, `ec`, `hash`, `kdf`,
+  `mldsa`, `mlkem`, `rng`, `rsa`, `Choice`, `SharedSecret`, `Zeroize`, `ZeroizeOnDrop` and
+  `Zeroizing`, and of the modules `keys`, `jose` and `algorithm_oid` that entries below tell of.
+  The types are the same ones that straumr-tls takes and returns, and it exports the crate as
+  `straumr_tls::straumr_crypto`. So do straumr-http and straumr-proxy at their root, and
+  straumr-server in `tls`. The feature `legacy-digests` is one of straumr-crypto and no longer one
+  of straumr-tls. On `wasm32-unknown-unknown` the host supplies `random_get` in the import module
+  `straumr_crypto` in place of `straumr_tls`. A `[profile.dev.package.straumr-tls]` that is there
+  to generate RSA keys faster has to name `straumr-crypto`. Entries below that speak of one of
+  these modules under straumr-tls were written before the move.
+- **straumr-crypto**: New beside what moved: the module `cipher`, with an AEAD over AES-GCM and
+  ChaCha20-Poly1305, `ct::last_nonzero`, the macro `with_digest!`, `Hmac::mac_parts`, PSS with a
+  given salt (`PssSpec::sign_with_salt`), and the questions whether a signature fits an RSA key
+  (`PssSpec::fits`, `BoxedRsaPublicKey::fits_pkcs1v15`).
+
 - **straumr-sftp** now resolves the SSH program and snapshots the environment
   when preparing a command. Missing programs give `InvalidConfig` even on a
   direct connection. Bare names use only `PATH`. Use `SshConfig::environment`
@@ -60,26 +77,28 @@ breaking: raise the requirements on all straumr crates together.
 - **straumr-tls**: **Breaking change**: replaced `AnyPublicKey::verify` with
   `signature_registry::verify` and `AnyPublicKey::signature_algorithm` with
   `signature_registry::resolve`. The key is their first argument, and they answer as before.
-- **straumr-tls**: **Breaking changes**: the keys have a module of their own. `AnyPublicKey`,
-  `AnyPrivateKey`, `Pkcs8ReadOptions`, `PssParams` and `PssRestriction` are in `keys` in place of
-  `x509`, and `Ps256Signer` and `Ps256Verifier` in `jose` in place of `rsa`. Reading a public key,
+- **straumr-crypto**: **Breaking changes**: the keys have a module of their own. `AnyPublicKey`,
+  `AnyPrivateKey`, `Pkcs8ReadOptions`, `PssParams` and `PssRestriction` are in
+  `straumr_crypto::keys` in place of `straumr_tls::x509`, and `Ps256Signer` and `Ps256Verifier`
+  in `straumr_crypto::jose` in place of `straumr_tls::rsa`. Reading a public key,
   and `Ps256Verifier::new`, fail with `keys::PublicKeyError`, which converts into `x509::Error`,
   and reading a private key with `keys::PrivateKeyError`. `x509::Error` has lost
   `PasswordRequired` and `Decryption`. `CertSigner::try_from(&key)` replaces
   `AnyPrivateKey::cert_signer`. `AnyPublicKey`, `AnyPrivateKey`, `PssParams`, `PssRestriction`
   and `CurveId` are no longer `#[non_exhaustive]`, so a `match` can and should name every kind.
   No key is judged differently.
-- **straumr-tls**: **Breaking changes**: the identifiers of algorithms, kinds of key, curves and
-  digests are in `algorithm_oid` in place of `x509::oid`, under the same names, and so are those
+- **straumr-crypto**: **Breaking changes**: the identifiers of algorithms, kinds of key, curves and
+  digests are in `straumr_crypto::algorithm_oid` in place of `straumr_tls::x509::oid`, under the same names, and so are those
   of encrypted keys. The identifiers of names, extensions, policies and revocation stay in
-  `x509::oid`. The trait `EntropySource` is in `rng` in place of `tls`.
-- **straumr-tls**: **Breaking change**: `BoxedRsaPrivateKey::public_key` returns a reference, as
+  `x509::oid`. The trait `EntropySource` is in `straumr_crypto::rng` in place of
+  `straumr_tls::tls`.
+- **straumr-crypto**: **Breaking change**: `BoxedRsaPrivateKey::public_key` returns a reference, as
   that of an ML-DSA key does. Clone it where you need to own it. The output of a `hash::Digest` can
   be held in `Zeroizing` in generic code too.
 - **straumr-diagnostics**: **Breaking change**: `TlsBlindingCacheBusy` is `RsaBlindingCacheBusy`,
   and `TlsRsaFault` is `RsaFault`, since signing for JOSE reports them as well.
 - **straumr-server**: **Breaking change**: the source of an `IdentityError` over a PKCS#8 key is a
-  `straumr_tls::keys::PrivateKeyError`. It was an `x509::Error` with the same causes.
+  `straumr_crypto::keys::PrivateKeyError`. It was an `x509::Error` with the same causes.
 - **straumr-tls**: A peer's bad key share is always answered with `illegal_parameter`, and
   one that is empty with `decode_error`. In TLS 1.2 a point off the curve, and in both versions
   an X25519 key of the wrong length, was `decode_error`.

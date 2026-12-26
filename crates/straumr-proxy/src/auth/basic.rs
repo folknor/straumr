@@ -18,7 +18,7 @@ impl Proxy {
             return Err(Error::Invalid(crate::InvalidInput::BasicCredentials));
         }
         let mut pair =
-            straumr_tls::Zeroizing::new(Vec::with_capacity(c.user.len() + 1 + c.password.len()));
+            straumr_crypto::Zeroizing::new(Vec::with_capacity(c.user.len() + 1 + c.password.len()));
         pair.extend_from_slice(&c.user);
         pair.push(b':');
         pair.extend_from_slice(&c.password);

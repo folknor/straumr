@@ -1,13 +1,13 @@
 //! ECDHE over one curve, for both versions and both roles. Nobody else reads the share of
 //! a peer, so the same bad one is refused in the same way everywhere.
 
-use crate::Zeroizing;
-use crate::ec::x25519::{X25519PrivateKey, X25519PublicKey};
-use crate::ec::{BoxedEcPublicKey, BoxedEcdhPrivateKey, CurveId};
-use crate::rng::{CryptoRng, RngCore};
 use crate::tls::Error;
 use crate::tls::codec::NamedGroup;
 use alloc::{boxed::Box, vec::Vec};
+use straumr_crypto::Zeroizing;
+use straumr_crypto::ec::x25519::{X25519PrivateKey, X25519PublicKey};
+use straumr_crypto::ec::{BoxedEcPublicKey, BoxedEcdhPrivateKey, CurveId};
+use straumr_crypto::rng::{CryptoRng, RngCore};
 
 /// What an exchange, or the classical half of a hybrid, is done over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,7 +96,7 @@ impl EcdheKey {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{hash::Sha256, rng::HmacDrbg};
+    use straumr_crypto::{hash::Sha256, rng::HmacDrbg};
 
     /// P-521 as well, which no group has.
     const CURVES: [(Curve, usize, usize); 4] = [

@@ -10,9 +10,6 @@
 use super::common::{CloseReason, Closed};
 use super::common::{Engine13, drive13};
 use super::record13::{ConnectionCore, TrafficSecrets};
-#[cfg(test)]
-use crate::ec::CurveId;
-use crate::rng::RngCore;
 use crate::tls::ReferenceName;
 use crate::tls::SupportedCipherSuite;
 use crate::tls::codec::extension as ext;
@@ -35,6 +32,9 @@ use crate::tls::{
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+#[cfg(test)]
+use straumr_crypto::ec::CurveId;
+use straumr_crypto::rng::RngCore;
 
 use crate::tls::crypto::kex::tls13::ClientExchange;
 
@@ -323,7 +323,7 @@ struct HandshakeKeys {
 impl ClientConnection {
     /// Starts a client handshake to `server_name`, emitting the `ClientHello`.
     /// Reserve entropy for every group in the offer, including possible retries.
-    pub fn new<R: RngCore + crate::rng::CryptoRng>(
+    pub fn new<R: RngCore + straumr_crypto::rng::CryptoRng>(
         config: ClientConfig,
         server_name: Option<ReferenceName>,
         rng: &mut R,
@@ -336,7 +336,7 @@ impl ClientConnection {
 
     /// Offers `groups` and shares a key for each.
     #[cfg(test)]
-    pub(crate) fn new_with_offer<R: RngCore + crate::rng::CryptoRng>(
+    pub(crate) fn new_with_offer<R: RngCore + straumr_crypto::rng::CryptoRng>(
         config: ClientConfig,
         server_name: Option<ReferenceName>,
         rng: &mut R,
@@ -353,7 +353,7 @@ impl ClientConnection {
     /// `supported_groups` than it ships shares for - the configuration HRR
     /// exists to fix.
     #[cfg(test)]
-    pub(crate) fn new_with_offer_partial_shares<R: RngCore + crate::rng::CryptoRng>(
+    pub(crate) fn new_with_offer_partial_shares<R: RngCore + straumr_crypto::rng::CryptoRng>(
         config: ClientConfig,
         server_name: Option<ReferenceName>,
         rng: &mut R,
@@ -365,7 +365,7 @@ impl ClientConnection {
             .expect("ClientConnection::new_with_offer_partial_shares: could not build ClientHello")
     }
 
-    fn new_with_offer_inner<R: RngCore + crate::rng::CryptoRng>(
+    fn new_with_offer_inner<R: RngCore + straumr_crypto::rng::CryptoRng>(
         config: ClientConfig,
         server_name: Option<ReferenceName>,
         rng: &mut R,
@@ -2034,7 +2034,8 @@ mod tests {
         let client_with_p384 = |tag: &[u8]| {
             let mut rng = crate::test_util::drbg(tag, b"nonce");
             let key =
-                crate::ec::BoxedEcdsaPrivateKey::try_generate(CurveId::P384, &mut rng).unwrap();
+                straumr_crypto::ec::BoxedEcdsaPrivateKey::try_generate(CurveId::P384, &mut rng)
+                    .unwrap();
             let cc = EngineIdentity::with_ecdsa(alloc::vec![alloc::vec![0x30, 0x00]], key);
             let config = ClientConfig::trusting(RootCertStore::new())
                 .configure(|opts| opts.identity = Some(alloc::sync::Arc::new(cc)));

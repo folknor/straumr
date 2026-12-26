@@ -110,10 +110,10 @@ impl NamedGroup {
 
     /// The curve that a certificate can have if this group is in the list of a
     /// TLS 1.2 client (RFC 8422 section 5.3).
-    pub(crate) const fn signing_curve(self) -> Option<crate::ec::CurveId> {
+    pub(crate) const fn signing_curve(self) -> Option<straumr_crypto::ec::CurveId> {
         match self {
-            Self::Secp256r1 => Some(crate::ec::CurveId::P256),
-            Self::Secp384r1 => Some(crate::ec::CurveId::P384),
+            Self::Secp256r1 => Some(straumr_crypto::ec::CurveId::P256),
+            Self::Secp384r1 => Some(straumr_crypto::ec::CurveId::P384),
             Self::X25519 | Self::X25519MlKem768 | Self::Secp384r1MlKem1024 => None,
         }
     }

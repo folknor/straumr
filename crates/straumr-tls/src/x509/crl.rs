@@ -43,11 +43,11 @@ use super::time::read_time;
 use super::{
     CertSigner, Error, Name, ParseLimit, SignatureAlgId, Time, ToName, UnsupportedExtension, oid,
 };
-use crate::der::{
+use straumr_crypto::der::{
     Reader, encode_bit_string, encode_context, encode_integer, encode_sequence, parse_oid,
     pem_decode, pem_encode, tag,
 };
-use crate::keys::AnyPublicKey;
+use straumr_crypto::keys::AnyPublicKey;
 
 const PEM_LABEL: &str = "X509 CRL";
 
@@ -130,8 +130,8 @@ impl From<Error> for CrlError {
     }
 }
 
-impl From<crate::der::Error> for CrlError {
-    fn from(error: crate::der::Error) -> Self {
+impl From<straumr_crypto::der::Error> for CrlError {
+    fn from(error: straumr_crypto::der::Error) -> Self {
         Self::Invalid(error.into())
     }
 }
@@ -337,7 +337,7 @@ impl PreparedCrl {
 /// Encodes a `cRLReason` per-entry extension carrying an ENUMERATED.
 fn crl_reason_extension(reason: CrlReason) -> super::Extension {
     // ENUMERATED ::= a single-byte body for the reason code.
-    let enumerated = crate::der::encode_enumerated(reason as u8);
+    let enumerated = straumr_crypto::der::encode_enumerated(reason as u8);
     super::Extension {
         oid: oid::CRL_REASON_CODE.to_vec(),
         critical: false,
@@ -866,19 +866,23 @@ impl CertificateRevocationList {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::algorithm_oid;
-    use crate::der::algorithm_identifier;
-    use crate::der::{encode_octet_string, encode_tlv, oid_tlv};
-    use crate::rsa::BoxedRsaPrivateKey;
     use crate::x509::{CertSigner, DistinguishedName, Validity};
+    use straumr_crypto::algorithm_oid;
+    use straumr_crypto::der::algorithm_identifier;
+    use straumr_crypto::der::{encode_octet_string, encode_tlv, oid_tlv};
+    use straumr_crypto::rsa::BoxedRsaPrivateKey;
 
     fn rsa_a() -> BoxedRsaPrivateKey {
-        BoxedRsaPrivateKey::from_pkcs1_pem(include_str!("../../testdata/rsa2048_test_a.pem"))
-            .expect("rsa key A")
+        BoxedRsaPrivateKey::from_pkcs1_pem(include_str!(
+            "../../../straumr-crypto/testdata/rsa2048_test_a.pem"
+        ))
+        .expect("rsa key A")
     }
     fn rsa_b() -> BoxedRsaPrivateKey {
-        BoxedRsaPrivateKey::from_pkcs1_pem(include_str!("../../testdata/rsa2048_test_b.pem"))
-            .expect("rsa key B")
+        BoxedRsaPrivateKey::from_pkcs1_pem(include_str!(
+            "../../../straumr-crypto/testdata/rsa2048_test_b.pem"
+        ))
+        .expect("rsa key B")
     }
 
     fn validity() -> Validity {
@@ -985,8 +989,8 @@ mod tests {
     /// the same identifier.
     #[test]
     fn pss_signed_crl_verifies_under_its_parameters() {
-        use crate::keys::{PssParams, PssRestriction};
         use crate::x509::SignatureAlgorithmIdentifier;
+        use straumr_crypto::keys::{PssParams, PssRestriction};
         let key = rsa_a();
         let dn = issuer_dn();
         let build = || {
@@ -1001,9 +1005,18 @@ mod tests {
         };
         let rsa_form = AnyPublicKey::Rsa(key.public_key().clone());
         for (hash, alg_id) in [
-            (crate::hash::HashId::Sha256, SignatureAlgId::RsaPssSha256),
-            (crate::hash::HashId::Sha384, SignatureAlgId::RsaPssSha384),
-            (crate::hash::HashId::Sha512, SignatureAlgId::RsaPssSha512),
+            (
+                straumr_crypto::hash::HashId::Sha256,
+                SignatureAlgId::RsaPssSha256,
+            ),
+            (
+                straumr_crypto::hash::HashId::Sha384,
+                SignatureAlgId::RsaPssSha384,
+            ),
+            (
+                straumr_crypto::hash::HashId::Sha512,
+                SignatureAlgId::RsaPssSha512,
+            ),
         ] {
             let signer = CertSigner::RsaPss(&key, hash);
             let crl = build().sign(&signer).unwrap();
@@ -1024,10 +1037,10 @@ mod tests {
             ))
             .unwrap();
             // A key restricted to another digest refuses it.
-            let other = if hash == crate::hash::HashId::Sha512 {
-                crate::hash::HashId::Sha256
+            let other = if hash == straumr_crypto::hash::HashId::Sha512 {
+                straumr_crypto::hash::HashId::Sha256
             } else {
-                crate::hash::HashId::Sha512
+                straumr_crypto::hash::HashId::Sha512
             };
             assert_eq!(
                 crl.verify_signature_with(&AnyPublicKey::RsaPss(
@@ -1505,7 +1518,7 @@ mod tests {
                 matches!(
                     CertificateRevocationList::from_der(crl_der_with_splices(before, exts, after)),
                     Err(CrlError::Invalid(
-                        Error::Malformed | Error::Der(crate::der::Error::TrailingData)
+                        Error::Malformed | Error::Der(straumr_crypto::der::Error::TrailingData)
                     ))
                 ),
                 "{what}"

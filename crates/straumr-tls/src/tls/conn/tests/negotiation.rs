@@ -240,7 +240,7 @@ fn rejects_unoffered_key_share_group_in_server_hello() {
 /// `the_default_client_answers_a_retry_for_every_group_it_did_not_share`.)
 #[test]
 fn rejects_server_hello_key_share_for_a_group_without_a_client_share() {
-    use crate::ec::{BoxedEcdhPrivateKey, x25519::X25519PrivateKey};
+    use straumr_crypto::ec::{BoxedEcdhPrivateKey, x25519::X25519PrivateKey};
     let mut rng = crate::test_util::drbg(b"no-share-group", b"nonce");
     let p256 = BoxedEcdhPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let x25519 = X25519PrivateKey::try_generate(&mut rng).unwrap();
@@ -265,7 +265,7 @@ fn rejects_server_hello_key_share_for_a_group_without_a_client_share() {
 #[test]
 fn the_server_hello_after_a_retry_keeps_to_the_shares() {
     use super::retry::{synthetic_cookie_only_hrr_record, synthetic_hrr_record};
-    use crate::ec::{BoxedEcdhPrivateKey, x25519::X25519PrivateKey};
+    use straumr_crypto::ec::{BoxedEcdhPrivateKey, x25519::X25519PrivateKey};
     const P: NamedGroup = NamedGroup::SECP384R1;
     const X: NamedGroup = NamedGroup::X25519;
     let mut rng = crate::test_util::drbg(b"after-retry", b"nonce");

@@ -3,12 +3,14 @@
 //! reaches even the last
 //! hint of a 4627-byte signature and the end of an expanded private key.
 use std::sync::{Arc, LazyLock};
-use straumr_fuzz_engine::Target;
-use straumr_tls::{
+use straumr_crypto::{
     der::{Reader, encode_integer, encode_octet_string, encode_sequence, encode_tlv},
     hash::Sha256,
     mldsa::{ParameterSet, PrivateKey, PublicKey},
     rng::{EntropySource, HmacDrbg, RngError},
+};
+use straumr_fuzz_engine::Target;
+use straumr_tls::{
     tls::{
         ClientConfig, ClientPolicy, Connection, Identity, PrivateAuthentication, PrivateExchange,
         RootCertStore, ServerConfig, ServerPolicy, SigningKey,

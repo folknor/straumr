@@ -7,8 +7,8 @@ use crate::{
     auth::{LoginProvider, LoginVerdict, Nonces},
 };
 use std::{fmt, num::NonZeroUsize, sync::Arc};
+use straumr_crypto::rng::EntropySource;
 use straumr_http_core::{LimitKind, Limits as HttpLimits};
-use straumr_tls::rng::EntropySource;
 
 pub(crate) const HANDSHAKE_READ_SIZE: usize = 4096;
 
@@ -177,7 +177,7 @@ impl Handshake {
             target,
             limits,
             provider,
-            Arc::new(straumr_tls::rng::OsRng),
+            Arc::new(straumr_crypto::rng::OsRng),
             Arc::default(),
         )
     }

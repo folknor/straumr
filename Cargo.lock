@@ -1481,6 +1481,7 @@ dependencies = [
  "futures-lite",
  "rustix",
  "socket2",
+ "straumr-crypto",
  "straumr-diagnostics",
  "straumr-http",
  "straumr-http-core",
@@ -1495,6 +1496,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "straumr-crypto"
+version = "0.0.1"
+dependencies = [
+ "straumr-diagnostics",
+ "straumr-test-support",
+]
+
+[[package]]
 name = "straumr-diagnostics"
 version = "0.0.1"
 dependencies = [
@@ -1506,6 +1515,7 @@ name = "straumr-family-tests"
 version = "0.0.1"
 dependencies = [
  "rustix",
+ "straumr-crypto",
  "straumr-diagnostics",
  "straumr-http",
  "straumr-http-core",
@@ -1524,6 +1534,7 @@ dependencies = [
 name = "straumr-fuzz"
 version = "0.0.0"
 dependencies = [
+ "straumr-crypto",
  "straumr-fuzz-engine",
  "straumr-http-core",
  "straumr-proxy",
@@ -1559,6 +1570,7 @@ dependencies = [
  "serde_json",
  "serde_urlencoded",
  "socket2",
+ "straumr-crypto",
  "straumr-diagnostics",
  "straumr-http-core",
  "straumr-test-support",
@@ -1594,6 +1606,7 @@ dependencies = [
  "http",
  "percent-encoding",
  "proptest",
+ "straumr-crypto",
  "straumr-diagnostics",
  "straumr-http",
  "straumr-http-core",
@@ -1620,6 +1633,7 @@ dependencies = [
  "serde_json",
  "serde_urlencoded",
  "socket2",
+ "straumr-crypto",
  "straumr-diagnostics",
  "straumr-http-core",
  "straumr-test-support",
@@ -1674,6 +1688,7 @@ dependencies = [
  "idna",
  "rustix",
  "serde_json",
+ "straumr-crypto",
  "straumr-diagnostics",
  "straumr-test-support",
  "straumr-time",
@@ -1694,6 +1709,7 @@ dependencies = [
  "futures-util",
  "getrandom",
  "proptest",
+ "straumr-crypto",
  "straumr-diagnostics",
  "straumr-http",
  "straumr-http-core",

@@ -1,0 +1,302 @@
+//! Digest algorithms, SHAKE and HMAC.
+mod block;
+mod hmac;
+pub(crate) mod keccak;
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod keccak_x4;
+#[cfg(feature = "legacy-digests")]
+pub mod legacy;
+mod rounds;
+mod sha1;
+pub(crate) mod sha256;
+mod sha3;
+pub(crate) mod sha512;
+#[cfg(any(test, target_arch = "aarch64"))]
+mod sha512_arm;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod sha_hw;
+mod shake;
+
+pub use hmac::{Hmac, HmacKey, HmacSha256};
+pub use sha1::{Sha1, sha1};
+pub use sha3::{Sha3_256, Sha3_512, sha3_256, sha3_512};
+pub use sha256::{Sha256, sha256};
+pub use sha512::{Sha384, Sha512, sha384, sha512};
+pub use shake::{Shake128, Shake256, shake128, shake256};
+
+/// The digest and Keccak kernels this process dispatches to, as
+/// (primitive, kernel) pairs, under the active CPU profile (including any
+/// `STRAUMR_TEST_CPU` mask). Keccak reports the widest available ML-KEM lane set.
+#[cfg(straumr_bench)]
+pub(crate) fn bench_kernels() -> [(&'static str, &'static str); 5] {
+    #[cfg(target_arch = "x86_64")]
+    let sha1 = if sha1::backend().is_some() {
+        "sha-ni"
+    } else {
+        "scalar"
+    };
+    #[cfg(target_arch = "aarch64")]
+    let sha1 = if sha1::backend().is_some() {
+        "armv8-sha1"
+    } else {
+        "scalar"
+    };
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let sha1 = "scalar";
+    // The multi-lane sponges ML-KEM's matrix and noise sampling use: the
+    // widest first, as `mlkem::indcpa` tries them.
+    #[cfg(target_arch = "x86_64")]
+    let keccak = match keccak_x4::kernels() {
+        (Some(_), _) => "avx512-8way",
+        (None, Some(_)) => "avx2-4way",
+        (None, None) => "scalar",
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let keccak = "scalar";
+    [
+        ("sha1", sha1),
+        ("sha256", sha256::bench_kernel()),
+        ("sha512", sha512::bench_kernel(usize::MAX)),
+        ("sha512_one_block", sha512::bench_kernel(1)),
+        ("keccak_x4", keccak),
+    ]
+}
+
+/// Which SHA-2 digest: SHA-256, SHA-384 or SHA-512.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HashId {
+    /// SHA-256.
+    Sha256,
+    /// SHA-384.
+    Sha384,
+    /// SHA-512.
+    Sha512,
+}
+
+impl HashId {
+    /// The digest's `AlgorithmIdentifier` OID arcs.
+    pub const fn oid(self) -> &'static [u64] {
+        use crate::algorithm_oid;
+        match self {
+            HashId::Sha256 => algorithm_oid::ID_SHA256,
+            HashId::Sha384 => algorithm_oid::ID_SHA384,
+            HashId::Sha512 => algorithm_oid::ID_SHA512,
+        }
+    }
+
+    /// The digest that these arcs name, if it is one of them.
+    pub(crate) fn from_oid(arcs: &[u64]) -> Option<Self> {
+        [Self::Sha256, Self::Sha384, Self::Sha512]
+            .into_iter()
+            .find(|hash| hash.oid() == arcs)
+    }
+}
+
+/// Evaluates an expression with the type of the digest that a [`HashId`](crate::hash::HashId)
+/// stands for, which is how a digest known only at run time gets to a function that is generic
+/// over it. The expression is compiled for each of them and has the same type for all.
+///
+/// ```
+/// use straumr_crypto::{hash::{Digest, HashId}, with_digest};
+///
+/// let length = |hash: HashId| with_digest!(hash, D => D::digest(b"").as_ref().len());
+/// assert_eq!(length(HashId::Sha384), 48);
+/// ```
+#[macro_export]
+macro_rules! with_digest {
+    ($hash:expr, $digest:ident => $body:expr) => {
+        match $hash {
+            $crate::hash::HashId::Sha256 => {
+                type $digest = $crate::hash::Sha256;
+                $body
+            }
+            $crate::hash::HashId::Sha384 => {
+                type $digest = $crate::hash::Sha384;
+                $body
+            }
+            $crate::hash::HashId::Sha512 => {
+                type $digest = $crate::hash::Sha512;
+                $body
+            }
+        }
+    };
+}
+
+/// Associates a concrete digest with its registry identity.
+pub trait IdentifiedDigest: Digest {
+    /// The registry identity of this digest.
+    const ID: HashId;
+}
+
+macro_rules! sha2_identities {
+    ($($name:ident),+ $(,)?) => {
+        $(
+            impl IdentifiedDigest for $name {
+                const ID: HashId = HashId::$name;
+            }
+        )+
+
+        impl HashId {
+            /// Digest output length in bytes.
+            pub const fn output_len(self) -> usize {
+                match self {
+                    $(Self::$name => $name::OUTPUT_LEN,)+
+                }
+            }
+        }
+    };
+}
+
+sha2_identities!(Sha256, Sha384, Sha512);
+
+// Only digest implementations whose state wipes itself on drop may
+// supply the keyed compression paths.
+mod sealed {
+    pub trait FastPaths<O> {
+        /// Crate-internal fast path for iterated HMAC (the PBKDF2 inner loop);
+        /// not part of the stable API. Given the HMAC `inner`/`outer` hashers
+        /// right after their pad blocks, runs `rounds` times
+        /// `u = HMAC(K, u); acc ^= u` on bare compressions and returns `true`, or
+        /// returns `false` without touching anything when the digest has no such
+        /// path (the default) or the states are not in the expected shape.
+        #[inline]
+        fn hmac_iterate(inner: &Self, outer: &Self, u: &mut O, acc: &mut O, rounds: u32) -> bool {
+            let _ = (inner, outer, u, acc, rounds);
+            false
+        }
+
+        /// Crate-internal fast path for a short HMAC; not part of the stable
+        /// API. Given the HMAC `inner`/`outer` hashers (the inner one right after
+        /// its pad block or with a short message buffered behind it, the outer
+        /// one right after its pad block), returns the tag over the buffered
+        /// message followed by `parts`, computed as exactly two bare
+        /// compressions of one pre-padded block template - when the whole
+        /// message fits a single padded block (`BLOCK_LEN - 9` bytes for the
+        /// 64-byte-block hashes, `BLOCK_LEN - 17` for SHA-512). Returns `None`
+        /// without touching anything when the digest has no such path (the
+        /// default), the states are not in that shape, or the message is too
+        /// long; the caller then takes the streaming route.
+        #[inline]
+        fn hmac_short(inner: &Self, outer: &Self, parts: &[&[u8]]) -> Option<O> {
+            let _ = (inner, outer, parts);
+            None
+        }
+    }
+}
+
+/// A cryptographic hash function with an incremental (streaming) interface.
+///
+/// Feed data with repeated [`update`](Digest::update) calls, then consume the
+/// hasher with [`finalize`](Digest::finalize) to obtain the digest. The result
+/// is identical regardless of how the input is chunked across `update` calls.
+///
+/// Sealed to hashers that wipe their state on drop.
+pub trait Digest: Clone + sealed::FastPaths<<Self as Digest>::Output> {
+    /// The fixed-size output type, e.g. `[u8; 32]` for SHA-256. Hold one that is
+    /// secret, such as a derived key, in [`Zeroizing`](crate::Zeroizing), which wipes it.
+    type Output: AsRef<[u8]> + AsMut<[u8]> + Copy + crate::Zeroize;
+
+    /// A block-sized byte buffer (`[u8; BLOCK_LEN]`), used by block-oriented
+    /// constructions such as HMAC that cannot name `[u8; BLOCK_LEN]` directly
+    /// in generic code on stable Rust.
+    type Block: AsRef<[u8]> + AsMut<[u8]> + Copy + crate::Zeroize;
+
+    /// Digest output length, in bytes.
+    const OUTPUT_LEN: usize;
+
+    /// Internal block length, in bytes (the unit the compression function
+    /// consumes).
+    const BLOCK_LEN: usize;
+
+    /// Creates a hasher in its initial state.
+    fn new() -> Self;
+
+    /// Returns a zeroed [block buffer](Digest::Block).
+    fn zeroed_block() -> Self::Block;
+
+    /// Returns a zeroed [output buffer](Digest::Output). Useful to seed
+    /// fixed-size state generically (e.g. HMAC-DRBG's `K`/`V`).
+    fn zeroed_output() -> Self::Output;
+
+    /// Feeds `data` into the hasher. May be called any number of times.
+    fn update(&mut self, data: &[u8]);
+
+    /// Consumes the hasher and returns the final digest.
+    fn finalize(self) -> Self::Output;
+
+    /// Hashes `data` in a single call.
+    #[inline]
+    fn digest(data: &[u8]) -> Self::Output {
+        let mut hasher = Self::new();
+        hasher.update(data);
+        hasher.finalize()
+    }
+}
+
+/// An extendable-output function (XOF): like a hash, but it produces an output
+/// stream of arbitrary length.
+///
+/// Feed data with [`update`](ExtendableOutput::update), then call
+/// [`finalize_xof`](ExtendableOutput::finalize_xof) to obtain a
+/// [`XofReader`] from which any number of output bytes can be squeezed.
+pub trait ExtendableOutput: Clone {
+    /// The reader that squeezes output bytes after finalization.
+    type Reader: XofReader;
+
+    /// Internal block length (rate), in bytes - the unit HMAC-style
+    /// constructions key on.
+    const BLOCK_LEN: usize;
+
+    /// Creates an XOF in its initial state.
+    fn new() -> Self;
+
+    /// Feeds `data` into the XOF. May be called any number of times.
+    fn update(&mut self, data: &[u8]);
+
+    /// Finalizes absorption and returns a reader for the output stream.
+    fn finalize_xof(self) -> Self::Reader;
+
+    /// Convenience: finalize and squeeze exactly `out.len()` bytes.
+    #[inline]
+    fn finalize_into(self, out: &mut [u8]) {
+        self.finalize_xof().read(out);
+    }
+
+    /// One-shot: hash `data` and squeeze `out.len()` output bytes.
+    #[inline]
+    fn xof(data: &[u8], out: &mut [u8]) {
+        let mut x = Self::new();
+        x.update(data);
+        x.finalize_into(out);
+    }
+}
+
+/// A reader over an [`ExtendableOutput`] result. Successive [`read`](XofReader::read)
+/// calls yield consecutive bytes of the same output stream.
+pub trait XofReader {
+    /// Fills `out` with the next output bytes.
+    fn read(&mut self, out: &mut [u8]);
+}
+
+#[cfg(test)]
+mod drop_tests {
+    use super::*;
+
+    #[test]
+    fn unfinished_hashes_and_keyed_states_have_drop_glue() {
+        fn check<D: Digest>() {
+            assert!(core::mem::needs_drop::<D>());
+            assert!(core::mem::needs_drop::<Hmac<D>>());
+        }
+
+        check::<Sha1>();
+        check::<Sha256>();
+        check::<Sha384>();
+        check::<Sha512>();
+        check::<Sha3_256>();
+        check::<Sha3_512>();
+        assert!(core::mem::needs_drop::<Shake128>());
+        assert!(core::mem::needs_drop::<Shake256>());
+        assert!(core::mem::needs_drop::<keccak::KeccakReader>());
+    }
+}

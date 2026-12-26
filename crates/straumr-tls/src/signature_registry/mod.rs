@@ -31,7 +31,7 @@
 //!
 //! Which keys are acceptable at all has one owner:
 //! [`SignaturePolicy::admit_key`]. A key is parsed under the structural
-//! bounds of [`RsaPolicy::LEGACY`](crate::rsa::RsaPolicy::LEGACY) (sanity
+//! bounds of [`RsaPolicy::LEGACY`](straumr_crypto::rsa::RsaPolicy::LEGACY) (sanity
 //! only: 256 to 16384 bits) by [`SignaturePolicy::key_from_spki`], and then
 //! judged by the policy: some signature that is permitted for the use can be
 //! made with it, and an RSA modulus is within `min_rsa_bits` and
@@ -45,14 +45,14 @@ mod resolve;
 pub use resolve::{resolve, verify};
 mod rsa;
 
-use crate::ec::CurveId;
-use crate::hash::HashId;
-use crate::keys::{AnyPublicKey, PssRestriction};
-use crate::rsa::BoxedRsaPublicKey;
 use crate::tls::ProtocolVersion;
 pub use crate::tls::codec::SignatureScheme;
 use crate::x509::{Error, SignatureParams};
 use alloc::vec::Vec;
+use straumr_crypto::ec::CurveId;
+use straumr_crypto::hash::HashId;
+use straumr_crypto::keys::{AnyPublicKey, PssRestriction};
+use straumr_crypto::rsa::BoxedRsaPublicKey;
 
 const DEFAULT_MIN_RSA_BITS: u32 = 2048;
 
@@ -271,7 +271,7 @@ pub(crate) fn tls12_names(
     const RSA_PKCS1_SHA1: SignatureScheme = SignatureScheme(0x0201);
     if let Some(params) = algorithm.pss_params() {
         // The schemes are for one mask and one length of the salt.
-        if *params != crate::keys::PssParams::for_hash(params.hash) {
+        if *params != straumr_crypto::keys::PssParams::for_hash(params.hash) {
             return None;
         }
         let (rsae, pss) = match params.hash {
@@ -402,9 +402,9 @@ pub(crate) fn rsa_fits(
     key: &BoxedRsaPublicKey,
     min_salt: u32,
 ) -> bool {
-    use crate::hash::{Sha1, Sha256, Sha384, Sha512, Shake128, Shake256};
-    use crate::rsa::{Mgf1Scheme, PssHasher, PssSalt, PssSpec, ShakeScheme};
     use AlgorithmId as Id;
+    use straumr_crypto::hash::{Sha1, Sha256, Sha384, Sha512, Shake128, Shake256};
+    use straumr_crypto::rsa::{Mgf1Scheme, PssHasher, PssSalt, PssSpec, ShakeScheme};
 
     fn pss<S: PssHasher>(key: &BoxedRsaPublicKey, salt: PssSalt, min_salt: usize) -> bool {
         let spec = PssSpec::<S>::new(salt);
@@ -508,8 +508,8 @@ mod policy {
     use super::{
         AlgorithmId, AnyPublicKey, CurveId, DEFAULT_MIN_RSA_BITS, Error, SignatureAlgorithm,
     };
-    use crate::rsa::RsaPolicy;
     use alloc::vec::Vec;
+    use straumr_crypto::rsa::RsaPolicy;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
     /// The protocol operation for which permission is requested.
@@ -885,7 +885,8 @@ mod tests {
         );
         let mut rng = crate::test_util::drbg(b"pairs", b"n");
         let [p256, p384] = [CurveId::P256, CurveId::P384].map(|curve| {
-            let key = crate::ec::BoxedEcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
+            let key =
+                straumr_crypto::ec::BoxedEcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
             AnyPublicKey::Ecdsa(key.public_key())
         });
         let one = SignaturePolicy::empty().permit(Id::EcdsaP256Sha256);
@@ -912,7 +913,7 @@ mod tests {
     /// has, and a certificate can still use them.
     #[test]
     fn a_pss_key_with_other_parameters_signs_certificates_only() {
-        use crate::keys::{PssParams, PssRestriction};
+        use straumr_crypto::keys::{PssParams, PssRestriction};
         let mut params = PssParams::for_hash(HashId::Sha256);
         params.salt_len = 48;
         let demanding = AnyPublicKey::RsaPss(rsa_key_of(2048), PssRestriction::Restricted(params));
@@ -927,7 +928,7 @@ mod tests {
     /// A key is admitted only if some permitted signature is possible with it.
     #[test]
     fn a_pss_key_is_held_to_its_own_hash() {
-        use crate::keys::PssParams;
+        use straumr_crypto::keys::PssParams;
         let sha256 = SignaturePolicy::empty().permit(AlgorithmId::PssPssSha256);
         let shake = SignaturePolicy::empty().permit(AlgorithmId::PssShake128);
         let with = |restriction| AnyPublicKey::RsaPss(rsa_key_of(2048), restriction);
@@ -961,8 +962,9 @@ mod tests {
     /// What a server has to list for a certificate, for every kind of signature.
     #[test]
     fn a_certificate_needs_the_scheme_of_the_key_that_signed_it() {
-        use crate::keys::PssParams;
-        use crate::{algorithm_oid, x509::SignatureAlgorithmIdentifier as Algorithm};
+        use crate::x509::SignatureAlgorithmIdentifier as Algorithm;
+        use straumr_crypto::algorithm_oid;
+        use straumr_crypto::keys::PssParams;
         let rsa = AnyPublicKey::Rsa(rsa_key_of(2048));
         let pss = AnyPublicKey::RsaPss(rsa_key_of(2048), PssRestriction::Unrestricted);
         let names = |algorithm: &Algorithm, issuer: Option<&AnyPublicKey>| {
@@ -1119,7 +1121,7 @@ mod tests {
             SignaturePolicy::empty().try_permit("ed25519"),
             Err(Error::UnsupportedAlgorithm)
         ));
-        assert!(find_by_oid(crate::algorithm_oid::ID_ED25519).is_none());
+        assert!(find_by_oid(straumr_crypto::algorithm_oid::ID_ED25519).is_none());
         let policy = SignaturePolicy::empty()
             .try_permit("ecdsa-secp384r1-sha384")
             .unwrap()
@@ -1136,9 +1138,9 @@ mod tests {
     /// documented one for each built-in signer.
     #[test]
     fn every_cert_signer_verifies_through_registry_and_policy() {
-        use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
-        use crate::rsa::BoxedRsaPrivateKey;
         use crate::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
+        use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
+        use straumr_crypto::rsa::BoxedRsaPrivateKey;
 
         let mut rng = crate::test_util::drbg(b"registry-all-signers", b"nonce");
         let name = DistinguishedName::common_name("registry.example");
@@ -1161,17 +1163,17 @@ mod tests {
         let cases: alloc::vec::Vec<(CertSigner<'_>, AlgorithmId, bool)> = alloc::vec![
             (CertSigner::Rsa(&rsa), AlgorithmId::Pkcs1Sha256, true),
             (
-                CertSigner::RsaPss(&rsa, crate::hash::HashId::Sha256),
+                CertSigner::RsaPss(&rsa, straumr_crypto::hash::HashId::Sha256),
                 AlgorithmId::PssPssSha256,
                 true
             ),
             (
-                CertSigner::RsaPss(&rsa, crate::hash::HashId::Sha384),
+                CertSigner::RsaPss(&rsa, straumr_crypto::hash::HashId::Sha384),
                 AlgorithmId::PssPssSha384,
                 true
             ),
             (
-                CertSigner::RsaPss(&rsa, crate::hash::HashId::Sha512),
+                CertSigner::RsaPss(&rsa, straumr_crypto::hash::HashId::Sha512),
                 AlgorithmId::PssPssSha512,
                 true
             ),
@@ -1210,7 +1212,7 @@ mod tests {
             assert_eq!(algo.id(), *id);
             // Every OID but `id-RSASSA-PSS` (whose digest lives in the
             // parameters) also resolves by bare OID lookup.
-            if alg.oid() != crate::algorithm_oid::ID_RSASSA_PSS {
+            if alg.oid() != straumr_crypto::algorithm_oid::ID_RSASSA_PSS {
                 assert_eq!(find_by_oid(alg.oid()).unwrap().id(), *id);
             } else {
                 assert!(find_by_oid(alg.oid()).is_none());
@@ -1234,18 +1236,18 @@ mod tests {
     /// `e = 65537`, built under bounds wide enough for every size tested.
     /// Admission reads only the modulus width, so the value need not be a
     /// real RSA modulus.
-    fn rsa_key_of(bits: usize) -> crate::rsa::BoxedRsaPublicKey {
+    fn rsa_key_of(bits: usize) -> straumr_crypto::rsa::BoxedRsaPublicKey {
         let mut n = alloc::vec![0u8; bits.div_ceil(8)];
         n[0] = 1 << ((bits - 1) % 8);
         *n.last_mut().unwrap() |= 1;
-        let wide = crate::rsa::RsaPolicy {
+        let wide = straumr_crypto::rsa::RsaPolicy {
             min_bits: 16,
             max_bits: 20_000,
-            ..crate::rsa::RsaPolicy::DEFAULT
+            ..straumr_crypto::rsa::RsaPolicy::DEFAULT
         };
-        crate::rsa::BoxedRsaPublicKey::try_new_with_policy(
-            crate::bignum::BoxedUint::from_be_bytes(&n),
-            crate::bignum::BoxedUint::from_be_bytes(&[1, 0, 1]),
+        straumr_crypto::rsa::BoxedRsaPublicKey::try_new_with_policy(
+            straumr_crypto::bignum::BoxedUint::from_be_bytes(&n),
+            straumr_crypto::bignum::BoxedUint::from_be_bytes(&[1, 0, 1]),
             &wide,
         )
         .unwrap()
@@ -1287,7 +1289,7 @@ mod tests {
     /// `key_from_spki` agrees with it on every key it can parse.
     #[test]
     fn admit_key_owns_the_rsa_size_range() {
-        use crate::keys::PssRestriction;
+        use straumr_crypto::keys::PssRestriction;
         let modern = SignaturePolicy::modern();
         let lowered = SignaturePolicy::modern().with_min_rsa_bits(0);
         let ceiling = SignaturePolicy::MAX_RSA_BITS as usize;
@@ -1351,18 +1353,20 @@ mod tests {
     /// PKCS#1 SHA-512 allowance needs an admitted `rsaEncryption` key.
     #[test]
     fn admit_key_refuses_other_key_types_and_sha512_needs_plain_rsa() {
-        use crate::keys::PssRestriction;
+        use straumr_crypto::keys::PssRestriction;
         let policy = SignaturePolicy::modern();
-        let x25519 = AnyPublicKey::X25519(crate::ec::X25519PublicKey::from_bytes([9; 32]));
+        let x25519 = AnyPublicKey::X25519(straumr_crypto::ec::X25519PublicKey::from_bytes([9; 32]));
         assert_eq!(
             policy.admit_key(Use::Chain, &x25519),
             Err(Error::UnsupportedAlgorithm)
         );
         // An Ed25519 SubjectPublicKeyInfo names no key this crate has.
-        let ed25519 = crate::der::encode_sequence(
+        let ed25519 = straumr_crypto::der::encode_sequence(
             &[
-                crate::der::encode_sequence(&crate::der::oid_tlv(crate::algorithm_oid::ID_ED25519)),
-                crate::der::encode_bit_string(&[9; 32]),
+                straumr_crypto::der::encode_sequence(&straumr_crypto::der::oid_tlv(
+                    straumr_crypto::algorithm_oid::ID_ED25519,
+                )),
+                straumr_crypto::der::encode_bit_string(&[9; 32]),
             ]
             .concat(),
         );

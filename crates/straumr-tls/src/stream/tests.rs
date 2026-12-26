@@ -1,6 +1,5 @@
 use super::*;
 use crate::{
-    rng::EntropySource,
     signature_registry::SignatureScheme,
     tls::{
         AlertDescription, CertificateVerifier, ClientAuth, ClientConfig, ClientPolicy,
@@ -16,6 +15,7 @@ use core::{
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::{format, string::ToString, vec};
+use straumr_crypto::rng::EntropySource;
 use straumr_time::Waits;
 
 const TLS12: ProtocolVersion = ProtocolVersion::TLSv1_2;

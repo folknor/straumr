@@ -65,10 +65,10 @@
 //! See [`OcspResponse`] for the read API and [`OcspResponseBuilder`] for the
 //! builder for a single certificate status.
 
-use crate::algorithm_oid;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Bound;
+use straumr_crypto::algorithm_oid;
 
 use super::SerialNumber;
 use super::time::Window;
@@ -77,14 +77,14 @@ use super::{
     CertSigner, Certificate, CrlReason, Error, Extension, SignatureAlgId,
     SignatureAlgorithmIdentifier, Time, oid,
 };
-use crate::der::{
+use crate::signature_registry::{self, SignaturePolicy};
+use straumr_crypto::der::{
     Reader, encode_bit_string, encode_context, encode_integer, encode_null, encode_octet_string,
     encode_sequence, encode_tlv, oid_tlv, parse_oid, pem_decode, pem_encode, tag,
 };
-use crate::hash::{sha1, sha256, sha384, sha512};
-use crate::keys::AnyPublicKey;
-use crate::rng::{CryptoRng, RngCore};
-use crate::signature_registry::{self, SignaturePolicy};
+use straumr_crypto::hash::{sha1, sha256, sha384, sha512};
+use straumr_crypto::keys::AnyPublicKey;
+use straumr_crypto::rng::{CryptoRng, RngCore};
 
 const PEM_LABEL: &str = "OCSP RESPONSE";
 
@@ -657,7 +657,7 @@ impl OcspResponse {
             status => return Err(OcspCheckError::Unsuccessful(status)),
         }
         let id = self.responder_id()?;
-        let bits = crate::keys::spki_key_bits(issuer_spki_der).map_err(Error::Der)?;
+        let bits = straumr_crypto::keys::spki_key_bits(issuer_spki_der).map_err(Error::Der)?;
         let issuer = issuer_names.iter().any(|name| id.names(name, bits));
         let signers: Vec<_> = issuer
             .then_some(None)
@@ -766,7 +766,7 @@ impl OcspResponse {
             .matching_responses(
                 serial,
                 issuer_name_der,
-                crate::keys::spki_key_bits(issuer_spki_der).map_err(Error::Der)?,
+                straumr_crypto::keys::spki_key_bits(issuer_spki_der).map_err(Error::Der)?,
             )?
             .into_iter()
             .map(|row| check_current(&row, opts).map(|()| row.status))
@@ -1280,7 +1280,7 @@ impl OcspResponseBuilder {
                 let mut ri = Vec::new();
                 ri.extend_from_slice(&revocation_time.to_generalized_time()?);
                 if let Some(r) = reason {
-                    let enumerated = crate::der::encode_enumerated(*r as u8);
+                    let enumerated = straumr_crypto::der::encode_enumerated(*r as u8);
                     ri.extend_from_slice(&encode_context(0, &enumerated));
                 }
                 encode_tlv(tag::context(1), &ri)
@@ -1376,7 +1376,7 @@ impl PreparedOcsp {
         let response_bytes = encode_sequence(&rb);
 
         // OCSPResponse ::= SEQUENCE { responseStatus, [0] responseBytes }.
-        let status = crate::der::encode_enumerated(OcspResponseStatus::Successful as u8);
+        let status = straumr_crypto::der::encode_enumerated(OcspResponseStatus::Successful as u8);
         let mut out = Vec::new();
         out.extend_from_slice(&status);
         out.extend_from_slice(&encode_context(0, &response_bytes));
@@ -1517,21 +1517,25 @@ impl OcspRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ec::BoxedEcdsaPrivateKey;
-    use crate::rsa::BoxedRsaPrivateKey;
     use crate::x509::{
         CertSigner, Certificate, DistinguishedName, Extension, KeyPurpose, Time, Validity,
         extension,
     };
     use alloc::vec;
+    use straumr_crypto::ec::BoxedEcdsaPrivateKey;
+    use straumr_crypto::rsa::BoxedRsaPrivateKey;
 
     fn rsa_a() -> BoxedRsaPrivateKey {
-        BoxedRsaPrivateKey::from_pkcs1_pem(include_str!("../../testdata/rsa2048_test_a.pem"))
-            .expect("rsa key A")
+        BoxedRsaPrivateKey::from_pkcs1_pem(include_str!(
+            "../../../straumr-crypto/testdata/rsa2048_test_a.pem"
+        ))
+        .expect("rsa key A")
     }
     fn rsa_b() -> BoxedRsaPrivateKey {
-        BoxedRsaPrivateKey::from_pkcs1_pem(include_str!("../../testdata/rsa2048_test_b.pem"))
-            .expect("rsa key B")
+        BoxedRsaPrivateKey::from_pkcs1_pem(include_str!(
+            "../../../straumr-crypto/testdata/rsa2048_test_b.pem"
+        ))
+        .expect("rsa key B")
     }
 
     fn validity() -> Validity {
@@ -1601,13 +1605,13 @@ mod tests {
     /// and the full `check_for_cert` path accepts the response.
     #[test]
     fn pss_signed_response_verifies_under_its_parameters() {
-        use crate::keys::PssParams;
+        use straumr_crypto::keys::PssParams;
         let (issuer, leaf, issuer_key) = issuer_and_leaf();
         let now = Time::utc(2026, 1, 2, 0, 0, 0);
         for hash in [
-            crate::hash::HashId::Sha256,
-            crate::hash::HashId::Sha384,
-            crate::hash::HashId::Sha512,
+            straumr_crypto::hash::HashId::Sha256,
+            straumr_crypto::hash::HashId::Sha384,
+            straumr_crypto::hash::HashId::Sha512,
         ] {
             let signer = CertSigner::RsaPss(&issuer_key, hash);
             let resp = OcspResponseBuilder::good(
@@ -1927,8 +1931,8 @@ mod tests {
 
     #[test]
     fn pki_delegation_requires_issuer_and_signing_usage() {
-        use crate::hash::Sha512;
         use crate::x509::KeyUsageBits as Ku;
+        use straumr_crypto::hash::Sha512;
         let (issuer, leaf, ca) = issuer_and_leaf();
         let now = Time::utc(2026, 1, 1, 0, 0, 0);
         let key = rsa_b();
@@ -2489,7 +2493,7 @@ mod tests {
         rb.extend_from_slice(&encode_octet_string(&basic));
         let response_bytes = encode_sequence(&rb);
 
-        let mut out = crate::der::encode_enumerated(OcspResponseStatus::Successful as u8);
+        let mut out = straumr_crypto::der::encode_enumerated(OcspResponseStatus::Successful as u8);
         out.extend_from_slice(&encode_context(0, &response_bytes));
         OcspResponse::from_der(encode_sequence(&out)).expect("well-formed OCSPResponse")
     }
@@ -2833,7 +2837,7 @@ mod tests {
 
     #[test]
     fn random_nonce_reports_a_partial_draw() {
-        use crate::rng::RngError;
+        use straumr_crypto::rng::RngError;
 
         struct Interrupted;
         impl CryptoRng for Interrupted {}

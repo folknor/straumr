@@ -12,11 +12,11 @@ use super::crypto::{SigKind, SuiteParams, default_suites};
 use super::groups::{self, NamedGroup};
 use super::pki::IssuerPolicy;
 use super::{ProtocolVersion, SupportedCipherSuite};
-use crate::ec::CurveId;
 use crate::signature_registry::{
     SCHEMES, SignaturePolicy, Use, curve, find_by_tls_scheme, operations,
 };
 use alloc::vec::Vec;
+use straumr_crypto::ec::CurveId;
 
 /// What is asked for. The plan can be less, and never more.
 #[derive(Clone, Copy)]

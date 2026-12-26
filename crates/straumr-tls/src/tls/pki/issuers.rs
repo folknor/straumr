@@ -5,8 +5,8 @@
 //! the answer belongs to a whole path. It must not be remembered for a pair of
 //! certificates, as the verdict on a signature is.
 
-use crate::{ec::CurveId, keys::AnyPublicKey};
 use alloc::collections::BTreeSet;
+use straumr_crypto::{ec::CurveId, keys::AnyPublicKey};
 
 /// Whether certificate authorities may certify a peer with P-256 keys.
 ///
@@ -106,7 +106,6 @@ pub(crate) fn is_p256(key: &AnyPublicKey) -> bool {
 mod tests {
     use super::*;
     use crate::{
-        ec::{BoxedEcdsaPrivateKey, CurveId::*},
         tls::{
             CertificatePolicy, CrlStore, Error, RootCertStore, pki::test_support::validity,
             refusal::expect::*,
@@ -117,6 +116,7 @@ mod tests {
         },
     };
     use alloc::{format, vec, vec::Vec};
+    use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId::*};
 
     /// A name with a key. The name gives the key, unless another is asked for.
     #[derive(Clone)]
@@ -249,8 +249,9 @@ mod tests {
     fn a_private_authority_is_exempt_only_as_the_named_anchor() {
         let leaf = party("leaf", P256);
         let below = |anchor: &[u8], roots: &[Vec<u8>], sent: &[Vec<u8>]| {
-            let private =
-                IssuerPolicy::only_private_p256([crate::CertSha256(crate::hash::sha256(anchor))]);
+            let private = IssuerPolicy::only_private_p256([crate::CertSha256(
+                straumr_crypto::hash::sha256(anchor),
+            )]);
             judge(&policy(private, roots), sent)
         };
         let (weak, strong) = (party("weak root", P256), party("strong root", P384));
@@ -334,9 +335,9 @@ mod tests {
         let again: Vec<_> = (1..=257)
             .map(|serial| weak.issue(&weak, serial, &[basic_constraints(true, None)]))
             .collect();
-        let private = IssuerPolicy::only_private_p256([crate::CertSha256(crate::hash::sha256(
-            again.last().unwrap(),
-        ))]);
+        let private = IssuerPolicy::only_private_p256([crate::CertSha256(
+            straumr_crypto::hash::sha256(again.last().unwrap()),
+        )]);
         assert_eq!(judge(&policy(private, &again), &[weak.leaf(&leaf)]), Ok(()));
     }
 
@@ -362,7 +363,9 @@ mod tests {
             IssuerPolicy::refuse_p256(),
             // Nor if the good one is exempt: the refused certificate leads there
             // only below the other, which is not.
-            IssuerPolicy::only_private_p256([crate::CertSha256(crate::hash::sha256(&roots[1]))]),
+            IssuerPolicy::only_private_p256([crate::CertSha256(straumr_crypto::hash::sha256(
+                &roots[1],
+            ))]),
         ] {
             assert_eq!(judge(&policy(issuers, &roots), &sent), Ok(()));
         }
@@ -419,8 +422,9 @@ mod tests {
         );
         assert_eq!(strictly(&roots, &sent), Ok(()));
         for root in &roots {
-            let private =
-                IssuerPolicy::only_private_p256([crate::CertSha256(crate::hash::sha256(root))]);
+            let private = IssuerPolicy::only_private_p256([crate::CertSha256(
+                straumr_crypto::hash::sha256(root),
+            )]);
             assert_eq!(judge(&policy(private, &roots), &sent), Ok(()));
         }
     }

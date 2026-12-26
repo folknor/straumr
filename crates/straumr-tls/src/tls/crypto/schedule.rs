@@ -32,11 +32,11 @@
 //! signature scheme. This personalizes the SHA-256 HMAC-DRBG for signing.
 
 use super::suite::AeadAlg;
-use crate::cipher::AeadKey;
-use crate::hash::{Digest, HashId, Hmac, IdentifiedDigest};
-use crate::kdf::{Prk, hkdf_expand, hkdf_extract};
 use crate::tls::Error;
 use alloc::vec::Vec;
+use straumr_crypto::cipher::AeadKey;
+use straumr_crypto::hash::{Digest, HashId, Hmac, IdentifiedDigest};
+use straumr_crypto::kdf::{Prk, hkdf_expand, hkdf_extract};
 
 /// The largest secret the schedule holds: the 80-byte concatenated shared
 /// secret of the SecP384r1MLKEM1024 hybrid (48 + 32, RFC 10024 §4.3). The
@@ -51,8 +51,8 @@ const LABEL_PREFIX: &[u8] = b"tls13 ";
 /// or a (possibly hybrid) (EC)DHE shared secret (≤ 80 bytes). Avoids heap
 /// allocation.
 ///
-/// Deliberately NOT `Copy`: the buffer is wiped on drop (the crate's
-/// volatile [`zeroize`](crate::zeroize) stores), so
+/// Deliberately NOT `Copy`: the buffer is wiped on drop (the
+/// volatile stores of [`Zeroizing`](straumr_crypto::Zeroizing)), so
 /// long-lived holders - `KeySchedule.secret`, the `Option<Secret>`
 /// traffic/exporter fields on the TLS 1.3
 /// engines - do not retain key material after teardown. (Like every
@@ -60,7 +60,7 @@ const LABEL_PREFIX: &[u8] = b"tls13 ";
 /// still leave transient stack copies behind.)
 #[derive(Clone)]
 pub(crate) struct Secret {
-    buf: crate::Zeroizing<[u8; MAX_SECRET]>,
+    buf: straumr_crypto::Zeroizing<[u8; MAX_SECRET]>,
     len: u8,
 }
 
@@ -69,7 +69,7 @@ impl Secret {
     /// long).
     pub(crate) fn new(bytes: &[u8]) -> Self {
         debug_assert!(bytes.len() <= MAX_SECRET);
-        let mut buf = crate::Zeroizing::new([0u8; MAX_SECRET]);
+        let mut buf = straumr_crypto::Zeroizing::new([0u8; MAX_SECRET]);
         buf[..bytes.len()].copy_from_slice(bytes);
         Secret {
             buf,
@@ -97,11 +97,11 @@ macro_rules! with_suite_hash {
     ($alg:expr, |$digest:ident| $body:expr) => {
         match $alg {
             HashAlg::Sha256 => {
-                type $digest = $crate::hash::Sha256;
+                type $digest = straumr_crypto::hash::Sha256;
                 $body
             }
             HashAlg::Sha384 => {
-                type $digest = $crate::hash::Sha384;
+                type $digest = straumr_crypto::hash::Sha384;
                 $body
             }
         }
@@ -139,8 +139,8 @@ impl HashAlg {
     /// Computes a handshake MAC with the negotiated digest.
     pub(crate) fn hmac(self, key: &[u8], message: &[u8]) -> Secret {
         with_suite_hash!(self, |D| {
-            let tag = Hmac::<D>::mac(crate::hash::HmacKey::new(key), message);
-            Secret::new(&*crate::Zeroizing::new(tag))
+            let tag = Hmac::<D>::mac(straumr_crypto::hash::HmacKey::new(key), message);
+            Secret::new(&*straumr_crypto::Zeroizing::new(tag))
         })
     }
 }
@@ -193,7 +193,7 @@ pub(crate) fn derive_secret(
     label: &[u8],
     transcript_hash: &[u8],
 ) -> Secret {
-    let mut out = crate::Zeroizing::new([0u8; MAX_SECRET]);
+    let mut out = straumr_crypto::Zeroizing::new([0u8; MAX_SECRET]);
     let n = alg.output_len();
     expand_label_dyn(alg, secret, label, transcript_hash, &mut out[..n]);
     Secret::new(&out[..n])
@@ -220,7 +220,7 @@ impl KeySchedule {
     /// Starts the schedule at the Early Secret, `HKDF-Extract(0, 0)`: with no
     /// PSK, RFC 8446 §7.1 has a string of `Hash.length` zeros in its place.
     pub(crate) fn new(alg: HashAlg) -> Self {
-        let zeros = crate::Zeroizing::new([0u8; MAX_SECRET]);
+        let zeros = straumr_crypto::Zeroizing::new([0u8; MAX_SECRET]);
         let n = alg.output_len();
         let early = extract(alg, &[], &zeros[..n]);
         KeySchedule { alg, secret: early }
@@ -241,7 +241,7 @@ impl KeySchedule {
     /// Advances Handshake → Master Secret (extract with a zero IKM).
     pub(crate) fn enter_master(&mut self) {
         let derived = self.derive_for_next();
-        let zeros = crate::Zeroizing::new([0u8; MAX_SECRET]);
+        let zeros = straumr_crypto::Zeroizing::new([0u8; MAX_SECRET]);
         let n = self.alg.output_len();
         self.secret = extract(self.alg, derived.as_slice(), &zeros[..n]);
     }
@@ -338,7 +338,7 @@ pub(crate) fn tls_exporter(
     }
     let empty_hash = alg.hash(&[]);
     // Secret_export = HKDF-Expand-Label(EMS, label, Hash(""), Hash.length)
-    let mut export = crate::Zeroizing::new([0u8; MAX_SECRET]);
+    let mut export = straumr_crypto::Zeroizing::new([0u8; MAX_SECRET]);
     let n = alg.output_len();
     expand_label_dyn(
         alg,
@@ -357,7 +357,7 @@ pub(crate) fn tls_exporter(
 /// traffic secret (RFC 8446 §7.2): `HKDF-Expand-Label(prev, "traffic upd",
 /// "", Hash.length)`. Used by `KeyUpdate` re-keying.
 pub(crate) fn next_traffic_secret(alg: HashAlg, prev: &Secret) -> Secret {
-    let mut next = crate::Zeroizing::new([0u8; MAX_SECRET]);
+    let mut next = straumr_crypto::Zeroizing::new([0u8; MAX_SECRET]);
     let n = alg.output_len();
     expand_label_dyn(alg, prev.as_slice(), b"traffic upd", &[], &mut next[..n]);
     Secret::new(&next[..n])
@@ -374,7 +374,7 @@ pub(crate) fn traffic_key_iv(alg: HashAlg, secret: &Secret, aead: AeadAlg) -> (A
 
 /// The `finished_key` for a traffic secret (RFC 8446 §4.4.4).
 pub(crate) fn finished_key(alg: HashAlg, secret: &Secret) -> Secret {
-    let mut out = crate::Zeroizing::new([0u8; MAX_SECRET]);
+    let mut out = straumr_crypto::Zeroizing::new([0u8; MAX_SECRET]);
     let n = alg.output_len();
     expand_label_dyn(alg, secret.as_slice(), b"finished", &[], &mut out[..n]);
     Secret::new(&out[..n])
@@ -398,7 +398,7 @@ pub(crate) fn verify_finished(
     transcript_hash: &[u8],
     presented: &[u8],
 ) -> Result<(), Error> {
-    use crate::ct::ConstantTimeEq;
+    use straumr_crypto::ct::ConstantTimeEq;
 
     let expected = finished_verify_data(alg, traffic_secret, transcript_hash);
     if expected.as_slice().ct_eq(presented).declassify() {
@@ -411,7 +411,7 @@ pub(crate) fn verify_finished(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cipher::AeadAlgorithm;
+    use straumr_crypto::cipher::AeadAlgorithm;
     use straumr_test_support::from_hex;
 
     #[test]

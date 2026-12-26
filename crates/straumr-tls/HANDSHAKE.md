@@ -96,7 +96,9 @@ and `Connection::peer_signature_scheme` use
 The policy decides which signatures of the peer count, and which this side makes. A key
 with which it permits none for the use at hand is refused as a key. In the public profile
 handshakes are signed with RSA, P-256 or P-384, and not with ECDSA and SHA-512 or PKCS#1 and
-SHA-512. P-521 counts in certificate chains only. An identity that may sign in no version
+SHA-512. P-521 counts in certificate chains only. RSA keys have 2048 to 8192 bits. The
+maximum bounds the cost of verifying for a peer, also where a larger key could be read, and
+a minimum above it leaves no RSA at all. An identity that may sign in no version
 fails at `build` with `ConfigError::IdentityNotPermitted`.
 
 The offer follows from the policy, the groups and the suites together. A scheme can

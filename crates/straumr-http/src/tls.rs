@@ -51,7 +51,7 @@ pub struct TlsPolicy {
     configured: Arc<async_lock::Mutex<Option<RootCertStore>>>,
     /// Overrides what the configuration says about Extended Master Secret.
     ems: Option<bool>,
-    entropy: Option<Arc<dyn straumr_tls::rng::EntropySource>>,
+    entropy: Option<Arc<dyn straumr_crypto::rng::EntropySource>>,
     clock: Option<Arc<dyn straumr_tls::tls::Clock>>,
     issuers: Option<IssuerPolicy>,
 }
@@ -168,7 +168,7 @@ impl TlsPolicy {
         }
     }
     /// Overrides the TLS entropy source for any trust policy.
-    pub fn with_entropy(mut self, entropy: Arc<dyn straumr_tls::rng::EntropySource>) -> Self {
+    pub fn with_entropy(mut self, entropy: Arc<dyn straumr_crypto::rng::EntropySource>) -> Self {
         self.entropy = Some(entropy);
         self
     }
@@ -685,9 +685,11 @@ mod tests {
     /// a policy without one leaves alone what a factory chose.
     #[test]
     fn issuers_are_judged_by_the_override_or_else_the_configuration() {
-        use straumr_tls::{
+        use straumr_crypto::{
             ec::{BoxedEcdsaPrivateKey, CurveId},
             rng::OsRng,
+        };
+        use straumr_tls::{
             tls::CertificateReason,
             x509::{CertSigner, DistinguishedName},
         };
@@ -706,7 +708,7 @@ mod tests {
             &signer,
             &name("ca"),
             &name("a.test"),
-            &straumr_tls::keys::AnyPublicKey::Ecdsa(leaf.public_key()),
+            &straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf.public_key()),
             &valid,
             2,
             false,

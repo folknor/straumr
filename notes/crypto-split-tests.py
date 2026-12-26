@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lists the tests of straumr-tls (and of straumr-crypto, once it exists) that one full
+"""Lists the tests of straumr-tls and straumr-crypto that one full
 `brokkr check --timings` ran, by lane, binary and name, and counts them by module.
 
     python3 notes/crypto-split-tests.py LOG OUT
@@ -52,8 +52,8 @@ def main() -> None:
                 rows.append((lane, m[1], "doc:" + m[2], m[3]))
         elif lane.startswith("tls-probe"):
             rows.append((lane, "straumr-tls", "test:probe", name))
-        elif lane.startswith(("tls-", "crypto-")):
-            rows.append((lane, "straumr-tls", "lib:straumr_tls", name))
+        elif lane.startswith("crypto-"):
+            rows.append((lane, "straumr-crypto", "lib:straumr_crypto", name))
 
     rows.sort()
     out.write_text("".join("\t".join(row) + "\n" for row in rows))

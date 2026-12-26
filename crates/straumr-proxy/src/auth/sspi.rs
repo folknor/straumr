@@ -118,7 +118,7 @@ impl Client {
                 Ok::<_, Error>((
                     user.encode_utf16().collect::<Vec<_>>(),
                     domain.encode_utf16().collect::<Vec<_>>(),
-                    straumr_tls::Zeroizing::new(units(&c.password)?),
+                    straumr_crypto::Zeroizing::new(units(&c.password)?),
                 ))
             })
             .transpose()?;

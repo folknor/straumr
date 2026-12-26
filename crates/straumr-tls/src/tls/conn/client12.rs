@@ -34,8 +34,8 @@ use crate::tls::{CertificateError, CertificateReason, SupportedCipherSuite};
 
 use crate::tls::SigningKey;
 
-use crate::rng::RngCore;
 use crate::tls::codec::extension as ext;
+use straumr_crypto::rng::RngCore;
 
 use crate::tls::codec::handshake12::{
     CertificateRequest12, ClientKeyExchange, ServerHelloDone, ServerKeyExchange, build_finished,
@@ -60,7 +60,6 @@ use crate::tls::crypto::prf::{
 use super::record12::{self, Engine12, Hello12, Inbound, Records12, Session12, VersionRule};
 use crate::tls::crypto::sign::key_fits_ecdhe_ecdsa;
 
-use crate::keys::AnyPublicKey;
 use crate::tls::ReferenceName;
 use crate::tls::crypto::{Transcript, verify_signature};
 use crate::tls::plan::ClientPlan;
@@ -71,6 +70,7 @@ use crate::tls::{RootCertStore, Versions};
 use crate::x509::Time;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use straumr_crypto::keys::AnyPublicKey;
 
 /// Configuration for a TLS 1.2 client connection.
 ///
@@ -141,8 +141,11 @@ fn key_matches_sig_kind(key: &AnyPublicKey, kind: SigKind) -> bool {
 
 /// Whether a client with these groups can be shown a certificate on `curve`. RFC 8422
 /// §5.3 has them limit it, whatever the key exchange uses.
-pub(super) fn admits_signing_curve(groups: &[NamedGroup], curve: crate::ec::CurveId) -> bool {
-    use crate::ec::CurveId;
+pub(super) fn admits_signing_curve(
+    groups: &[NamedGroup],
+    curve: straumr_crypto::ec::CurveId,
+) -> bool {
+    use straumr_crypto::ec::CurveId;
     let named = match curve {
         CurveId::P256 => NamedGroup::SECP256R1,
         CurveId::P384 => NamedGroup::SECP384R1,
@@ -177,7 +180,7 @@ struct Ephemerals(Vec<(NamedGroup, EcdheKey)>);
 
 impl Ephemerals {
     /// Groups that TLS 1.2 does not have get none.
-    fn try_generate<R: RngCore + crate::rng::CryptoRng>(
+    fn try_generate<R: RngCore + straumr_crypto::rng::CryptoRng>(
         rng: &mut R,
         groups: &[NamedGroup],
     ) -> Result<Self, Error> {
@@ -196,7 +199,7 @@ impl Ephemerals {
     }
 }
 
-type Premaster = crate::Zeroizing<Vec<u8>>;
+type Premaster = straumr_crypto::Zeroizing<Vec<u8>>;
 
 /// A TLS 1.2 client connection.
 ///
@@ -282,7 +285,7 @@ impl ClientConnection12 {
     /// Starts a client handshake to `server_name`, emitting the `ClientHello`.
     /// The configuration plan supplies the suites and groups. Entropy
     /// for the client random and ephemeral keys comes from `rng`.
-    pub fn new<R: RngCore + crate::rng::CryptoRng>(
+    pub fn new<R: RngCore + straumr_crypto::rng::CryptoRng>(
         config: ClientConfig12,
         server_name: Option<ReferenceName>,
         rng: &mut R,
@@ -294,7 +297,7 @@ impl ClientConnection12 {
 
     /// Test shorthand for [`Self::try_new_with_offer`] that panics on error.
     #[cfg(test)]
-    pub(crate) fn new_with_offer<R: RngCore + crate::rng::CryptoRng>(
+    pub(crate) fn new_with_offer<R: RngCore + straumr_crypto::rng::CryptoRng>(
         config: ClientConfig12,
         server_name: Option<ReferenceName>,
         rng: &mut R,
@@ -309,7 +312,7 @@ impl ClientConnection12 {
     /// key-exchange-group offer. The given suites are filtered to those we
     /// recognise; unknown codepoints are silently dropped. Fails with
     /// `HandshakeFailure` when the ClientHello cannot be encoded.
-    pub(crate) fn try_new_with_offer<R: RngCore + crate::rng::CryptoRng>(
+    pub(crate) fn try_new_with_offer<R: RngCore + straumr_crypto::rng::CryptoRng>(
         config: ClientConfig12,
         server_name: Option<ReferenceName>,
         rng: &mut R,
@@ -380,7 +383,7 @@ impl ClientConnection12 {
     /// curves (the 1.2 ECDHE keys never appear in the ClientHello, so they need
     /// not match anything sent). Extended Master Secret is treated as offered -
     /// the hybrid ClientHello always carries it.
-    pub(crate) fn adopt_sent_client_hello<R: RngCore + crate::rng::CryptoRng>(
+    pub(crate) fn adopt_sent_client_hello<R: RngCore + straumr_crypto::rng::CryptoRng>(
         config: ClientConfig12,
         server_name: Option<ReferenceName>,
         sent_ch: &[u8],
@@ -1958,7 +1961,8 @@ mod tests {
             }
             let mut rng = crate::test_util::drbg(b"no-clock-12", b"nonce");
             let mut c = ClientConnection12::new(config, loopback(), &mut rng).unwrap();
-            let key = crate::rsa::BoxedRsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
+            let key = straumr_crypto::rsa::BoxedRsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der())
+                .unwrap();
             let mut server = crate::tls::conn::ServerConnection12::new(
                 crate::tls::conn::ServerConfig12::with_rsa(alloc::vec![der.clone()], key),
                 crate::test_util::drbg(b"no-clock-12-s", b"nonce"),
@@ -1980,9 +1984,9 @@ mod tests {
     /// message.
     #[test]
     fn client12_promised_staple_left_out_reaches_the_verifier() {
-        use crate::ec::BoxedEcdsaPrivateKey;
         use crate::tls::conn::{ServerConfig12, ServerConnection12};
         use crate::x509::{CertSigner, Certificate, DistinguishedName, Validity};
+        use straumr_crypto::ec::BoxedEcdsaPrivateKey;
         struct Refuses;
         impl crate::tls::CertificateVerifier for Refuses {
             fn verify(
@@ -1993,7 +1997,8 @@ mod tests {
             }
         }
         let mut rng = crate::test_util::drbg(b"c12-staple-left-out", b"nonce");
-        let key = BoxedEcdsaPrivateKey::try_generate(crate::ec::CurveId::P256, &mut rng).unwrap();
+        let key = BoxedEcdsaPrivateKey::try_generate(straumr_crypto::ec::CurveId::P256, &mut rng)
+            .unwrap();
         let cert = Certificate::self_signed_general(
             &CertSigner::Ecdsa(&key),
             &DistinguishedName::common_name("loopback.example"),

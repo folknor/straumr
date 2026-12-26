@@ -2,15 +2,15 @@
 //! the external-signer cases model a device over unix fds, so the suite as a
 //! whole needs `std`. The engine itself does not.
 use super::*;
-use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
-use crate::hash::Sha256;
-use crate::rng::HmacDrbg;
 use crate::signature_registry::SignatureScheme;
 use crate::tls::AlertDescription;
 use crate::tls::SupportedCipherSuite;
 use crate::tls::pair::{drive_pair, drive_until_error, try_drive_pair};
 use crate::tls::{ClientPolicy, ConfigError, Identity, Negotiated, ServerPolicy};
 use crate::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
+use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
+use straumr_crypto::hash::Sha256;
+use straumr_crypto::rng::HmacDrbg;
 
 /// Minimal TLS 1.3 server configuration (P-256 ECDSA self-signed leaf for
 /// `tls.example`).

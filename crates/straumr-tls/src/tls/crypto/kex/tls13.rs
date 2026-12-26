@@ -3,17 +3,17 @@
 //! order applies to both shares and the input to HKDF-Extract.
 
 use super::ecdhe::{Curve, EcdheKey};
-use crate::ec::CurveId;
-use crate::mlkem::{
-    MlKem768Ciphertext, MlKem768DecapsKey, MlKem768EncapsKey, MlKem1024Ciphertext,
-    MlKem1024DecapsKey, MlKem1024EncapsKey,
-};
-use crate::rng::{CryptoRng, RngCore};
 use crate::tls::Error;
 use crate::tls::codec::{NamedGroup as Group, RawExtension, extension};
 use crate::tls::crypto::Secret;
-use crate::{SharedSecret, Zeroizing};
 use alloc::{boxed::Box, vec::Vec};
+use straumr_crypto::ec::CurveId;
+use straumr_crypto::mlkem::{
+    MlKem768Ciphertext, MlKem768DecapsKey, MlKem768EncapsKey, MlKem1024Ciphertext,
+    MlKem1024DecapsKey, MlKem1024EncapsKey,
+};
+use straumr_crypto::rng::{CryptoRng, RngCore};
+use straumr_crypto::{SharedSecret, Zeroizing};
 
 /// One independent scalar per offered group, even when two use the
 /// same curve. Draw all entropy before CH1 so a retry needs no RNG.

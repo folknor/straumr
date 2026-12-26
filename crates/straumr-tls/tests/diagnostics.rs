@@ -4,10 +4,12 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
-use straumr_diagnostics::{Event, TlsRole};
-use straumr_tls::{
+use straumr_crypto::{
     rng::{EntropySource, OsRng, RngError},
     rsa::BoxedRsaPrivateKey,
+};
+use straumr_diagnostics::{Event, TlsRole};
+use straumr_tls::{
     signature_registry::SignatureScheme,
     tls::{
         ClientConfig, ClientPolicy, Connection, Error, HandshakeSigner, Identity, KeyLog,
@@ -80,7 +82,10 @@ fn the_observer_hears_of_failed_draws_key_logs_and_skipped_roots() {
     let reported = || events().len();
 
     let key = || {
-        BoxedRsaPrivateKey::from_pkcs1_pem(include_str!("../testdata/rsa2048_test_a.pem")).unwrap()
+        BoxedRsaPrivateKey::from_pkcs1_pem(include_str!(
+            "../../straumr-crypto/testdata/rsa2048_test_a.pem"
+        ))
+        .unwrap()
     };
     let valid = Validity::new(
         Time::utc(2024, 1, 1, 0, 0, 0),

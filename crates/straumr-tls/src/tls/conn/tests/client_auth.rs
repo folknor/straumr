@@ -21,7 +21,7 @@ fn rsa_client_certificates_under_mtls() {
     );
     let rsae_cert = Certificate::self_signed(&client_key, &name, &validity, 1, false).unwrap();
     let pss384_cert = Certificate::self_signed_general(
-        &CertSigner::RsaPss(&boxed, crate::hash::HashId::Sha384),
+        &CertSigner::RsaPss(&boxed, straumr_crypto::hash::HashId::Sha384),
         &name,
         &validity,
         2,
@@ -602,7 +602,7 @@ fn server_rejects_client_cert_verify_under_the_wrong_rsa_pss_family() {
         .to_der()
         .to_vec();
     let pss_cert = Certificate::self_signed_general(
-        &CertSigner::RsaPss(&boxed, crate::hash::HashId::Sha256),
+        &CertSigner::RsaPss(&boxed, straumr_crypto::hash::HashId::Sha256),
         &name,
         &validity,
         2,

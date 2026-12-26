@@ -14,7 +14,7 @@ import check_release as release
 import check_workspace as workspace
 import ci_doctest_runner as runner
 import ci_required_tests as required
-from check_vectors import tls
+from check_vectors import crypto
 import vectors
 
 
@@ -24,10 +24,10 @@ class Checks(unittest.TestCase):
             git.return_value.returncode = 0
             git.return_value.stdout = b"other"
             with self.assertRaisesRegex(SystemExit, vectors.PIN):
-                vectors.checkout(tls, "wycheproof")
+                vectors.checkout(crypto, "wycheproof")
             git.return_value.stdout = (vectors.PIN + "\n").encode()
             with self.assertRaisesRegex(SystemExit, "dirty"):
-                vectors.checkout(tls, "wycheproof")
+                vectors.checkout(crypto, "wycheproof")
 
     def test_compare_reports_stale_and_modified_without_writing(self):
         directory = MagicMock()

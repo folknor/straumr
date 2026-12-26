@@ -348,9 +348,11 @@ fn interop_curl_and_node() {
 #[test]
 fn interop_node_https() {
     use std::{io::Write, sync::Arc};
-    use straumr_tls::{
+    use straumr_crypto::{
         ec::{BoxedEcdsaPrivateKey, CurveId},
         rng::OsRng,
+    };
+    use straumr_tls::{
         tls::{AlertDescription, RootCertStore},
         x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
     };

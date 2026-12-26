@@ -1,7 +1,7 @@
 //! Object identifiers of certificates, as arc sequences: names, extensions, purposes,
 //! policies and revocation.
 //!
-//! Those of algorithms and keys are in [`algorithm_oid`](crate::algorithm_oid). Here are only
+//! Those of algorithms and keys are in [`algorithm_oid`](straumr_crypto::algorithm_oid). Here are only
 //! the ones that nothing but the reading of certificates knows, to check the grammar of an
 //! `AlgorithmIdentifier` or to refuse what it names.
 

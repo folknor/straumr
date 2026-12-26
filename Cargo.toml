@@ -43,6 +43,7 @@ serde = "1.0.230"
 serde_json = "1.0.157"
 serde_urlencoded = "0.7.1"
 socket2 = "0.6.7"
+straumr-crypto = { version = "0.0.1", path = "crates/straumr-crypto" }
 straumr-diagnostics = { version = "0.0.1", path = "crates/straumr-diagnostics" }
 straumr-fuzz-engine = { path = "devtools/fuzz/engine" }
 straumr-http = { version = "0.0.1", path = "crates/straumr-http", default-features = false }
@@ -88,8 +89,8 @@ repository = "https://github.com/folknor/straumr"
 unfulfilled_lint_expectations = "deny"
 # `straumr_bench` is passed only by the script benches' rustflags
 # (devtools/bench): the CPU mask and kernel report. `straumr_probe` is passed only
-# for one test target of straumr-tls, tests/probe.rs, which looks into the crate
-# from outside. The two exclude one another.
+# for one test target of straumr-tls, tests/probe.rs, which looks from there into
+# straumr-crypto. The two exclude one another.
 unexpected_cfgs = { level = "warn", check-cfg = [
     "cfg(straumr_bench)",
     "cfg(straumr_probe)",
@@ -137,8 +138,12 @@ todo = "deny"
 [profile.dev.package."*"]
 opt-level = 2
 
-# Its tests run whole suites of vectors, and every one has to be done in time on
-# old hardware as well. The checks of a dev build stay on.
+# Their tests run whole suites of vectors, and many handshakes and paths of certificates.
+# Every one has to be done in time on old hardware as well. The checks of a dev build
+# stay on.
+[profile.dev.package.straumr-crypto]
+opt-level = 1
+
 [profile.dev.package.straumr-tls]
 opt-level = 1
 

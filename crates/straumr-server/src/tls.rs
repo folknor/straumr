@@ -40,14 +40,19 @@ use std::{
     sync::{Arc, Mutex, PoisonError, RwLock},
     time::{Duration, Instant},
 };
-/// The TLS crate, for [`ServerConfig`] and its types.
-pub use straumr_tls;
-use straumr_tls::{
+/// The cryptography, for the source of randomness that [`Identity::self_signed_with_sources`]
+/// takes, and for keys.
+pub use straumr_crypto;
+use straumr_crypto::{
     der::{pem_decode, pem_encode},
     ec::BoxedEcdsaPrivateKey,
     keys::{AnyPrivateKey, Pkcs8ReadOptions},
     rng::{CryptoRng, OsRng, RngCore},
     rsa::BoxedRsaPrivateKey,
+};
+/// The TLS crate, for [`ServerConfig`] and its types.
+pub use straumr_tls;
+use straumr_tls::{
     tls::{self, Connection, HandshakeInfo, ServerConfig, ServerPolicy, SigningKey},
     x509::{Certificate, Time, Validity},
 };
@@ -517,7 +522,7 @@ mod tests {
 
     /// One with a P-256 key, which the public profile takes and the private one does not.
     fn p256() -> Identity {
-        use straumr_tls::ec::CurveId;
+        use straumr_crypto::ec::CurveId;
         use straumr_tls::x509::{CertSigner, DistinguishedName};
         let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
         let validity = Validity::new(
@@ -534,7 +539,7 @@ mod tests {
 
     #[test]
     fn mldsa_identities_load_and_rotate_under_the_chosen_policy() {
-        use straumr_tls::mldsa::ParameterSet;
+        use straumr_crypto::mldsa::ParameterSet;
         use tls::{PrivateAuthentication, PrivateExchange};
         let validity = Validity::new(
             Time::utc(2024, 1, 1, 0, 0, 0),
@@ -555,7 +560,7 @@ mod tests {
         let acceptor = Acceptor::with_config(&config).unwrap();
         let (leaf, key) =
             Certificate::loopback_mldsa(ParameterSet::MlDsa87, &validity, &[]).unwrap();
-        let pem = straumr_tls::der::pem_encode("PRIVATE KEY", &key.to_pkcs8_der());
+        let pem = straumr_crypto::der::pem_encode("PRIVATE KEY", &key.to_pkcs8_der());
         acceptor
             .set_identity(Identity::from_pem(&leaf.to_pem(), &pem).unwrap())
             .unwrap();
@@ -600,7 +605,7 @@ mod tests {
                 &self,
                 _: straumr_tls::signature_registry::SignatureScheme,
                 _: &[u8],
-                _: &dyn straumr_tls::rng::EntropySource,
+                _: &dyn straumr_crypto::rng::EntropySource,
             ) -> Result<Box<dyn tls::SignOp>, tls::Error> {
                 Err(tls::Error::InappropriateState)
             }

@@ -24,12 +24,12 @@
 //!
 //! On Unix, [`Readiness`] wraps an OS file descriptor.
 
-use crate::rng::EntropySource;
 use crate::signature_registry::SignatureScheme;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::time::Duration;
+use straumr_crypto::rng::EntropySource;
 
 use super::SigningKey;
 use super::error::Error;
@@ -372,9 +372,12 @@ impl HandshakeSigner for LocalSigner {
     ) -> Result<Box<dyn SignOp>, Error> {
         struct Source<'a>(&'a dyn EntropySource);
         // EntropySource requires a cryptographically secure source.
-        impl crate::rng::CryptoRng for Source<'_> {}
-        impl crate::rng::RngCore for Source<'_> {
-            fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), crate::rng::RngError> {
+        impl straumr_crypto::rng::CryptoRng for Source<'_> {}
+        impl straumr_crypto::rng::RngCore for Source<'_> {
+            fn try_fill_bytes(
+                &mut self,
+                dest: &mut [u8],
+            ) -> Result<(), straumr_crypto::rng::RngError> {
                 self.0.try_fill(dest)
             }
         }

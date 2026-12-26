@@ -2,9 +2,9 @@
 //! and AEAD.
 
 use super::schedule::HashAlg;
-use crate::cipher::AeadAlgorithm;
 use crate::tls::{ProtocolVersion, codec::CipherSuite};
 use alloc::vec::Vec;
+use straumr_crypto::cipher::AeadAlgorithm;
 
 /// The record-protection AEAD of a cipher suite. The key length alone does not
 /// identify it - AES-256-GCM and ChaCha20-Poly1305 both take a 32-byte key - so
@@ -51,7 +51,7 @@ impl AeadAlg {
     ///   wraps first (RFC 8446 §5.5).
     ///
     /// This is a TLS-layer fact (it is counted in TLS records), which is why
-    /// it lives here and not on the primitives in `crate::cipher`; their own
+    /// it lives here and not on the primitives in `straumr_crypto::cipher`; their own
     /// per-message caps sit orders of magnitude above a TLS record.
     pub(crate) const fn max_tls_write_records_per_key(self) -> u64 {
         match self {
@@ -206,7 +206,7 @@ pub(crate) fn lookup(suite: CipherSuite) -> Option<SuiteParams> {
 /// Every suite of a version, in the order an endpoint prefers them when no
 /// list is configured.
 pub(crate) fn default_suites(version: ProtocolVersion) -> Vec<SuiteParams> {
-    ranked(version, crate::cipher::aes_gcm_accelerated())
+    ranked(version, straumr_crypto::cipher::aes_gcm_accelerated())
 }
 
 /// Prefers AES-GCM at either key size when it runs on hardware instructions,

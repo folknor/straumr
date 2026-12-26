@@ -9,14 +9,14 @@ use crate::tls::refusal::expect::*;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
-use crate::rsa::BoxedRsaPrivateKey;
 use crate::tls::{
     AlertDescription, CertificateVerification, ClientConfig, ClientConfigBuilder, ClientPolicy,
     Connection, Error, Identity, Negotiated, ProtocolVersion, RootCertStore, ServerConfig,
     ServerConfigBuilder, ServerPolicy, SigningKey,
 };
 use crate::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
+use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
+use straumr_crypto::rsa::BoxedRsaPrivateKey;
 
 pub(super) const HOST: &str = "tls.example";
 
@@ -457,7 +457,7 @@ impl CaFixture {
         validity: &Validity,
     ) -> (Vec<u8>, SigningKey) {
         let key = ecdsa_key(seed);
-        let public = crate::keys::AnyPublicKey::Ecdsa(key.public_key());
+        let public = straumr_crypto::keys::AnyPublicKey::Ecdsa(key.public_key());
         let der = self.certify(&public, name, serial, validity);
         (der, SigningKey::Ecdsa(key))
     }
@@ -465,7 +465,7 @@ impl CaFixture {
     /// The same for a key of the caller's.
     pub(super) fn certify(
         &self,
-        key: &crate::keys::AnyPublicKey,
+        key: &straumr_crypto::keys::AnyPublicKey,
         name: &str,
         serial: u64,
         validity: &Validity,
@@ -1324,7 +1324,8 @@ fn certificate_alert_codes() {
 /// (`openssl req -x509 -newkey rsa:512 -sha256`, CA:FALSE, serverAuth +
 /// clientAuth, valid 2026-10-29..2046-10-24) and its PKCS#8 key.
 const RSA512_CERT_PEM: &str = include_str!("../../../testdata/rsa512_selfsigned_cert.pem");
-const RSA512_KEY_PEM: &str = include_str!("../../../testdata/rsa512_selfsigned_key.pem");
+const RSA512_KEY_PEM: &str =
+    include_str!("../../../../straumr-crypto/testdata/rsa512_selfsigned_key.pem");
 
 /// End to end over TLS 1.2 (`ECDHE-RSA` with an `rsa_pkcs1_sha256`
 /// `ServerKeyExchange`): a 512-bit RSA server certificate is refused by
@@ -1342,7 +1343,7 @@ fn min_rsa_key_bits_512_admits_openssl_512_bit_certificate() {
         .to_vec();
     let key = BoxedRsaPrivateKey::from_pkcs8_pem_with_policy(
         RSA512_KEY_PEM,
-        &crate::rsa::RsaPolicy::LEGACY,
+        &straumr_crypto::rsa::RsaPolicy::LEGACY,
     )
     .unwrap();
     assert!(BoxedRsaPrivateKey::from_pkcs8_pem(RSA512_KEY_PEM).is_err());
@@ -2006,7 +2007,7 @@ fn a_verifier_with_a_policy_judges_clients_too() {
         &CertSigner::Ecdsa(&ca.ca_key),
         &ca.ca_name,
         &DistinguishedName::common_name("client.example"),
-        &crate::keys::AnyPublicKey::Ecdsa(client_key.public_key()),
+        &straumr_crypto::keys::AnyPublicKey::Ecdsa(client_key.public_key()),
         &validity(),
         3,
         &[crate::x509::extension::extended_key_usage(&[
@@ -2182,8 +2183,9 @@ fn a_handshake_applies_the_issuer_policy() {
     use crate::tls::{ClientAuth, IssuerPolicy};
     let ca = CaFixture::new(b"issuer-policy-ca");
     let (leaf, key) = ca.issue(b"issuer-policy", HOST, 5, &validity());
-    let private =
-        IssuerPolicy::only_private_p256([crate::CertSha256(crate::hash::sha256(&ca.ca_der))]);
+    let private = IssuerPolicy::only_private_p256([crate::CertSha256(
+        straumr_crypto::hash::sha256(&ca.ca_der),
+    )]);
     let refusal = Error::from(Fault::from(Reason::P256Issuer));
     let told = Error::AlertReceived(AlertDescription::BadCertificate);
     for v in [ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_2] {
@@ -2212,7 +2214,9 @@ fn a_handshake_applies_the_issuer_policy() {
         // Somebody else being private helps nobody.
         for strict in [
             IssuerPolicy::refuse_p256(),
-            IssuerPolicy::only_private_p256([crate::CertSha256(crate::hash::sha256(&leaf))]),
+            IssuerPolicy::only_private_p256([crate::CertSha256(straumr_crypto::hash::sha256(
+                &leaf,
+            ))]),
         ] {
             for client in [
                 client(),

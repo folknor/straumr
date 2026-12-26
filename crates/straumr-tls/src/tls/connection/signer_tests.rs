@@ -1,8 +1,6 @@
 //! Signatures from outside: who asks for them, who fails, and what the peer hears.
 
 use super::*;
-use crate::ec::BoxedEcdsaPrivateKey;
-use crate::hash::Sha384;
 use crate::tls::pair::drive_pair;
 use crate::tls::{
     ClientAuth, ClientPolicy, HandshakeSigner, Identity, RootCertStore, ServerPolicy, SignOp,
@@ -11,6 +9,8 @@ use crate::tls::{
 use crate::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
 use alloc::{string::ToString, vec};
 use core::sync::atomic::{AtomicUsize, Ordering};
+use straumr_crypto::ec::BoxedEcdsaPrivateKey;
+use straumr_crypto::hash::Sha384;
 
 const SCHEME: SignatureScheme = SignatureScheme::ECDSA_SECP384R1_SHA384;
 

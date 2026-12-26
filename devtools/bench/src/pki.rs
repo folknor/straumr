@@ -36,10 +36,10 @@ use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, read_fixtur
 use std::collections::BTreeMap;
 use std::hint::black_box;
 use std::path::Path;
-use straumr_tls::ec::CurveId;
-use straumr_tls::keys::{AnyPrivateKey, AnyPublicKey, Pkcs8ReadOptions};
-use straumr_tls::mldsa::ParameterSet;
-use straumr_tls::rsa::BoxedRsaPrivateKey;
+use straumr_crypto::ec::CurveId;
+use straumr_crypto::keys::{AnyPrivateKey, AnyPublicKey, Pkcs8ReadOptions};
+use straumr_crypto::mldsa::ParameterSet;
+use straumr_crypto::rsa::BoxedRsaPrivateKey;
 use straumr_tls::tls::{
     CertificatePolicy, CertificateReason, CrlStore, Error, IssuerPolicy, ReferenceName,
     RootCertStore,

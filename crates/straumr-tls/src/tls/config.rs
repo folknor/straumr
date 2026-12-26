@@ -16,9 +16,9 @@ use super::pki::{CrlStore, IssuerPolicy, RootCertStore};
 use super::plan::{ClientPlan, ServerPlan};
 use super::policy::{ClientPolicy, Offer, PolicySetting, Resolved, ServerPolicy};
 use super::version::ProtocolVersion;
-use crate::rng::EntropySource;
 use crate::tls::SupportedCipherSuite;
 use crate::x509::Time;
+use straumr_crypto::rng::EntropySource;
 use straumr_diagnostics::TlsRole;
 
 /// Client-authentication policy for a server (mTLS).
@@ -177,7 +177,7 @@ impl Default for Common {
     fn default() -> Self {
         Self {
             clock: Arc::new(SystemClock),
-            rng: crate::rng::platform_source(),
+            rng: straumr_crypto::rng::platform_source(),
             crls: CrlStore::new(),
             verification_time: None,
             alpn_protocols: Vec::new(),
@@ -1116,7 +1116,7 @@ macro_rules! common_settings {
 
             /// Draws all randomness, for keys, randoms and signature salts, from `source`
             /// (e.g. a TPM/HSM RNG) instead of the platform's
-            /// [`OsRng`][crate::rng::OsRng]. See [`EntropySource`].
+            /// [`OsRng`][straumr_crypto::rng::OsRng]. See [`EntropySource`].
             pub fn rng(mut self, source: Arc<dyn EntropySource>) -> Self {
                 self.settings.common.rng = Some(source);
                 self

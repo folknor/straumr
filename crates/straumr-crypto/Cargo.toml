@@ -1,0 +1,27 @@
+[package]
+name = "straumr-crypto"
+description = "Pure-Rust cryptography for TLS and X.509: AEADs, digests, ECDH, ML-KEM, ECDSA, RSA, ML-DSA, randomness and key formats."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["crypto", "aead", "signature", "post-quantum", "der"]
+categories = ["cryptography"]
+exclude = ["/testdata", "/tools"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+# MD4 and MD5 for legacy protocol interoperability.
+legacy-digests = []
+
+[dependencies]
+straumr-diagnostics.workspace = true
+
+[dev-dependencies]
+straumr-test-support.workspace = true
+
+[lints]
+workspace = true

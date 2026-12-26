@@ -5,7 +5,7 @@ use super::{
     Sent,
 };
 use crate::{Error, Proxy, Result};
-use straumr_tls::rng::EntropySource;
+use straumr_crypto::rng::EntropySource;
 
 pub(crate) enum Attempt {
     Anonymous(Option<Selected>),

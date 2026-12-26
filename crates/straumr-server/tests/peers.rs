@@ -146,10 +146,12 @@ fn websocket() {
     peer.read_exact(&mut response).unwrap();
     assert_eq!(&response, b"HTTP/1.1 101");
 }
-use straumr_tls::{
-    TlsStream,
+use straumr_crypto::{
     ec::{BoxedEcdsaPrivateKey, CurveId},
     rng::OsRng,
+};
+use straumr_tls::{
+    TlsStream,
     tls::{
         ClientConfig, ClientPolicy, Connection, Identity, RootCertStore, ServerConfig,
         ServerPolicy, SigningKey,

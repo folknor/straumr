@@ -114,7 +114,7 @@ impl Transcript {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hash::{Digest, Sha256};
+    use straumr_crypto::hash::{Digest, Sha256};
 
     #[test]
     fn unselected_hash_is_a_state_error() {

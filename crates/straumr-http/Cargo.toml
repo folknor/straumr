@@ -24,6 +24,7 @@ blocking = ["dep:straumr-http-core", "dep:straumr-time", "dep:async-lock", "dep:
 tokio = ["dep:straumr-http-core", "dep:straumr-time", "straumr-time/tokio","dep:async-lock", "dep:futures-lite", "dep:socket2", "dep:rustix", "dep:tokio", "dep:tokio-util", "straumr-tls/tokio"]
 
 [dependencies]
+straumr-crypto.workspace = true
 straumr-diagnostics.workspace = true
 straumr-time = { workspace = true, optional = true, features = ["tcp"] }
 straumr-tls = { workspace = true, features = ["futures-io"] }

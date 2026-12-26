@@ -9,15 +9,6 @@
 use super::common::{CloseReason, Closed};
 use super::common::{Engine13, drive13};
 use super::record13::{ConnectionCore, TrafficSecrets};
-#[cfg(test)]
-use crate::ec::BoxedEcdsaPrivateKey;
-#[cfg(test)]
-use crate::ec::x25519::X25519PrivateKey;
-#[cfg(test)]
-use crate::ec::{BoxedEcdhPrivateKey, CurveId};
-use crate::rng::RngCore;
-#[cfg(test)]
-use crate::rsa::BoxedRsaPrivateKey;
 use crate::tls::SupportedCipherSuite;
 #[cfg(test)]
 use crate::tls::codec::CipherSuite;
@@ -34,6 +25,15 @@ use crate::tls::plan::{CertificateRequestPlan, ServerPlan};
 use crate::tls::{AlertDescription, Error, Negotiated, ProtocolVersion, SigningKey};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+#[cfg(test)]
+use straumr_crypto::ec::BoxedEcdsaPrivateKey;
+#[cfg(test)]
+use straumr_crypto::ec::x25519::X25519PrivateKey;
+#[cfg(test)]
+use straumr_crypto::ec::{BoxedEcdhPrivateKey, CurveId};
+use straumr_crypto::rng::RngCore;
+#[cfg(test)]
+use straumr_crypto::rsa::BoxedRsaPrivateKey;
 
 use std::sync::Arc;
 
@@ -334,7 +334,7 @@ struct PendingServerFlight {
 }
 
 /// A TLS 1.3 server connection.
-pub struct ServerConnection<R: RngCore + crate::rng::CryptoRng> {
+pub struct ServerConnection<R: RngCore + straumr_crypto::rng::CryptoRng> {
     core: ConnectionCore,
     config: alloc::sync::Arc<ServerConfig>,
     rng: R,
@@ -367,7 +367,7 @@ pub struct ServerConnection<R: RngCore + crate::rng::CryptoRng> {
     /// `Certificate` message. Empty if the client offered no cert.
     client_cert_chain: Option<crate::tls::CertChain>,
     /// mTLS: the client's leaf public key, recovered from the chain.
-    client_leaf_key: Option<crate::keys::AnyPublicKey>,
+    client_leaf_key: Option<straumr_crypto::keys::AnyPublicKey>,
     /// The `SignatureScheme` the peer's handshake signature carried and
     /// verified under (its `CertificateVerify`), for the negotiated-parameter
     /// report. `None` until then, and on a connection without client
@@ -391,7 +391,7 @@ pub struct ServerConnection<R: RngCore + crate::rng::CryptoRng> {
     negotiated_group: Option<NamedGroup>,
 }
 
-impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
+impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection<R> {
     /// Creates a server awaiting a `ClientHello`. `rng` supplies the server
     /// random, the ephemeral key share, and (for RSA) the PSS salt.
     /// The configuration is shared, unchanged, by every connection built
@@ -1504,7 +1504,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
     }
 }
 
-impl<R: RngCore + crate::rng::CryptoRng> Engine13 for ServerConnection<R> {
+impl<R: RngCore + straumr_crypto::rng::CryptoRng> Engine13 for ServerConnection<R> {
     fn core(&mut self) -> &mut ConnectionCore {
         &mut self.core
     }
@@ -1525,13 +1525,13 @@ impl<R: RngCore + crate::rng::CryptoRng> Engine13 for ServerConnection<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hash::Sha256;
-    use crate::rsa::BoxedRsaPrivateKey;
     use crate::test_util::rsa_test_key_a;
     use crate::tls::ContentType;
     use crate::tls::codec::read_record;
     use crate::tls::refusal::expect::*;
     use crate::x509::{Certificate, DistinguishedName, Time, Validity};
+    use straumr_crypto::hash::Sha256;
+    use straumr_crypto::rsa::BoxedRsaPrivateKey;
     use straumr_test_support::from_hex_vec;
 
     /// An RNG that returns a fixed script of bytes, then zeros - to reproduce
@@ -1540,9 +1540,9 @@ mod tests {
         data: Vec<u8>,
         pos: usize,
     }
-    impl crate::rng::CryptoRng for ScriptedRng {}
+    impl straumr_crypto::rng::CryptoRng for ScriptedRng {}
     impl RngCore for ScriptedRng {
-        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), crate::rng::RngError> {
+        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), straumr_crypto::rng::RngError> {
             for b in dest.iter_mut() {
                 *b = self.data.get(self.pos).copied().unwrap_or(0);
                 self.pos += 1;
@@ -1823,7 +1823,7 @@ mod tests {
         groups: &[NamedGroup],
         shares: &[(NamedGroup, Vec<u8>)],
     ) -> (
-        ServerConnection<crate::rng::HmacDrbg<Sha256>>,
+        ServerConnection<straumr_crypto::rng::HmacDrbg<Sha256>>,
         Result<(), Error>,
     ) {
         let rng = crate::test_util::drbg(b"default-server", b"nonce");
@@ -1902,7 +1902,8 @@ mod tests {
                 .as_bytes()
                 .to_vec(),
             _ => {
-                let (_, key) = crate::mlkem::MlKem768DecapsKey::from_seeds(&[1; 32], &[2; 32]);
+                let (_, key) =
+                    straumr_crypto::mlkem::MlKem768DecapsKey::from_seeds(&[1; 32], &[2; 32]);
                 let mut share = key.to_bytes().to_vec();
                 share.extend_from_slice(&valid_share(NamedGroup::X25519).1);
                 share

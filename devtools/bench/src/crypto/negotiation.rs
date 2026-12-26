@@ -4,7 +4,7 @@
 use super::signature::key_name;
 use super::{Identity, put_kernels};
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report};
-use straumr_tls::ec::CurveId;
+use straumr_crypto::ec::CurveId;
 use straumr_tls::tls::{
     AlertDescription, CertificateReason, ClientAuth, ClientConfig, ClientPolicy, Connection, Error,
     HandshakeInfo, IssuerPolicy, NamedGroup, Negotiated, PrivateAuthentication, PrivateExchange,

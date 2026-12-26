@@ -11,12 +11,12 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::{GeneralNameForm, Name, oid};
-use crate::der::{
+use straumr_crypto::der::{
     encode_boolean, encode_context, encode_integer, encode_octet_string, encode_sequence,
     encode_tlv, oid_tlv, tag,
 };
-use crate::hash::{Digest, Sha1};
-use crate::keys::AnyPublicKey;
+use straumr_crypto::hash::{Digest, Sha1};
+use straumr_crypto::keys::AnyPublicKey;
 
 /// One X.509 v3 extension: oid + critical bit + DER-encoded inner value.
 ///
@@ -402,7 +402,9 @@ pub fn subject_alt_name(names: &[GeneralName]) -> Extension {
 /// The error of reading those bits back out of the key's own encoding.
 pub fn subject_key_identifier(key: &AnyPublicKey) -> Result<Extension, super::Error> {
     let spki = key.to_spki_der();
-    Ok(identifier_from_bits(crate::keys::spki_key_bits(&spki)?))
+    Ok(identifier_from_bits(straumr_crypto::keys::spki_key_bits(
+        &spki,
+    )?))
 }
 
 fn identifier_from_bits(bits: &[u8]) -> Extension {
@@ -511,13 +513,13 @@ pub fn policy_constraints(
     // requireExplicitPolicy [0] IMPLICIT SkipCerts - IMPLICIT INTEGER, so the
     // INTEGER body is carried under the primitive context tag 0x80.
     if let Some(n) = require_explicit {
-        body.extend_from_slice(&crate::der::encode_unsigned(
+        body.extend_from_slice(&straumr_crypto::der::encode_unsigned(
             tag::context_primitive(0),
             &n.to_be_bytes(),
         ));
     }
     if let Some(n) = inhibit_mapping {
-        body.extend_from_slice(&crate::der::encode_unsigned(
+        body.extend_from_slice(&straumr_crypto::der::encode_unsigned(
             tag::context_primitive(1),
             &n.to_be_bytes(),
         ));
@@ -588,7 +590,7 @@ pub fn ct_poison() -> Extension {
     Extension {
         oid: oid::CT_POISON.to_vec(),
         critical: true,
-        value: crate::der::encode_null(),
+        value: straumr_crypto::der::encode_null(),
     }
 }
 
@@ -610,8 +612,8 @@ pub(crate) fn encode_extensions(exts: &[Extension]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::der::{Reader, parse_oid};
     use alloc::vec;
+    use straumr_crypto::der::{Reader, parse_oid};
 
     #[test]
     fn absent_empty_and_asserted_key_usage() {

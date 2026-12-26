@@ -1,6 +1,6 @@
 //! Pure ML-DSA over the exact signed bytes, with the empty context (RFC 9881 §3).
 use super::{AlgorithmId, AnyPublicKey, Error, SignatureAlgorithm};
-use crate::mldsa::ParameterSet;
+use straumr_crypto::mldsa::ParameterSet;
 
 macro_rules! entries {
     ($($set:ident),+) => {

@@ -1,4 +1,4 @@
--- ct-eq: --count calls of [u8]::ct_eq (straumr_tls::ct) on --len-byte
+-- ct-eq: --count calls of [u8]::ct_eq (straumr_crypto::ct) on --len-byte
 -- buffers, cycling through a batch of pairs made opaque with black_box,
 -- every result consumed and checked (all match for --equal yes, none for
 -- no, where the pairs differ in the last byte). Compare bytes= / window_ms

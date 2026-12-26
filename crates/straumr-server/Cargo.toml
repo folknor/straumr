@@ -21,6 +21,7 @@ tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 straumr-diagnostics = { workspace = true, features = ["observer"] }
 straumr-test-support.workspace = true
 straumr-ws = { workspace = true, features = ["tokio"] }
+straumr-crypto.workspace = true
 straumr-tls = { workspace = true }
 socket2.workspace = true
 
@@ -30,7 +31,7 @@ default = []
 # The DNS wildcard policy applies when a TLS client verifies a server name.
 web = ["dep:futures-lite", "dep:async-channel", "dep:base64"]
 tokio = ["dep:tokio", "dep:tokio-util", "straumr-tls?/tokio"]
-tls = ["dep:straumr-tls"]
+tls = ["dep:straumr-crypto", "dep:straumr-tls"]
 json = ["web", "dep:serde", "dep:serde_json"]
 form = ["web", "dep:serde", "dep:serde_urlencoded"]
 multipart = ["web"]
@@ -40,6 +41,7 @@ compression = ["web", "dep:mzstd", "dep:crc32fast"]
 stub = []
 
 [dependencies]
+straumr-crypto = { workspace = true, optional = true }
 straumr-diagnostics.workspace = true
 straumr-http-core.workspace = true
 straumr-time = { workspace = true, features = ["socket"] }

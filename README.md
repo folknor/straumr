@@ -109,6 +109,7 @@ verification on Windows and macOS via `SystemTrust` /
 | Crate | Purpose |
 | --- | --- |
 | [straumr-tls](crates/straumr-tls) | TLS 1.2 and 1.3, X.509 and trust roots, with hybrid post-quantum key exchange and opt-in ML-DSA authentication for private TLS 1.3 connections |
+| [straumr-crypto](crates/straumr-crypto) | The cryptography below TLS and X.509: ciphers, digests, key exchange, signatures, randomness and key formats |
 | [straumr-http](crates/straumr-http) | Pooled HTTP/1.1 and HTTP/2 client |
 | [straumr-server](crates/straumr-server) | HTTP/1.1 server, and a web layer that speaks HTTP/2 as well |
 | [straumr-ws](crates/straumr-ws) | WebSocket framing, handshakes, dialing, and drivers |
@@ -189,26 +190,27 @@ license texts are in its `LICENSES/`.
 
 | Project | License | Used in |
 | --- | --- | --- |
-| [purecrypto](https://github.com/KarpelesLab/purecrypto), Karpelès Lab Inc. | MIT | straumr-tls: crypto, TLS, X.509, and ML-DSA base |
-| [BearSSL](https://www.bearssl.org/), Thomas Pornin | MIT | straumr-tls: circuit of the constant-time AES S-box |
-| [PuTTY](https://www.chiark.greenend.org.uk/~sgtatham/putty/), Simon Tatham | MIT | straumr-tls: SHA-512 with AArch64 instructions |
+| [purecrypto](https://github.com/KarpelesLab/purecrypto), Karpelès Lab Inc. | MIT | straumr-crypto: base of all of it, straumr-tls: TLS and X.509 base |
+| [BearSSL](https://www.bearssl.org/), Thomas Pornin | MIT | straumr-crypto: circuit of the constant-time AES S-box |
+| [PuTTY](https://www.chiark.greenend.org.uk/~sgtatham/putty/), Simon Tatham | MIT | straumr-crypto: SHA-512 with AArch64 instructions |
 | [ureq](https://github.com/algesten/ureq), Martin Algesten | MIT | straumr-tls: ureq connector |
 | [rustls-platform-verifier](https://github.com/rustls/rustls-platform-verifier), 1Password | MIT | straumr-tls: Windows certificate verification |
-| [Valgrind](https://sourceware.org/git/valgrind.git) headers, Julian Seward | BSD-style | straumr-tls: constant-time test harness |
+| [Valgrind](https://sourceware.org/git/valgrind.git) headers, Julian Seward | BSD-style | straumr-crypto: constant-time test harness |
 | [http-net](https://github.com/jamesgober/http-net), [parse-net](https://github.com/jamesgober/parse-net), [h2-net](https://github.com/jamesgober/h2-net), [ws-net](https://github.com/jamesgober/ws-net), James Gober | MIT OR Apache-2.0 | straumr-http-core, straumr-ws |
 | [serve-net](https://github.com/jamesgober/serve-net), [web-net](https://github.com/jamesgober/web-net), [net-io](https://github.com/jamesgober/net-io), [compress-lib](https://github.com/jamesgober/compress-lib), James Gober | MIT | straumr-server |
 | [rama](https://github.com/plabayo/rama), Glen Henri J. De Cauwsemaecker (and hyper, Sean McArthur) | MIT | straumr-http-core, straumr-proxy, straumr-server |
 | [coqui-proxy](https://github.com/Boriken-Dev/coqui-proxy), jose-pr | MIT OR Apache-2.0 | straumr-proxy |
 | [plainwire](https://github.com/duh-vcs/plainwire), Dan Habot | MIT OR Apache-2.0 | straumr-sftp: wire protocol |
 
-Test data and embedded data, all in `straumr-tls`:
+Test data in `straumr-crypto`, and test data and embedded data in `straumr-tls`:
 
 - [Wycheproof](https://github.com/C2SP/wycheproof) test vectors, Google Inc. and
-  Wycheproof contributors (Apache-2.0).
+  Wycheproof contributors (Apache-2.0), in `straumr-crypto`.
 - ACVP vectors for ML-KEM and ML-DSA of the National Institute of Standards and
-  Technology ([ACVP-Server](https://github.com/usnistgov/ACVP-Server)).
+  Technology ([ACVP-Server](https://github.com/usnistgov/ACVP-Server)), in
+  `straumr-crypto`.
 - [x509-limbo](https://github.com/C2SP/x509-limbo) case identifiers, the
-  x509-limbo contributors (Apache-2.0).
+  x509-limbo contributors (Apache-2.0), in `straumr-tls`.
 - The [Public Suffix List](https://publicsuffix.org/), ICANN section, the
-  Public Suffix List contributors (MPL-2.0), behind the `public-suffix`
-  feature.
+  Public Suffix List contributors (MPL-2.0), in `straumr-tls` behind the
+  `public-suffix` feature.

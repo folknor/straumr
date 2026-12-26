@@ -7,7 +7,10 @@ use super::*;
 /// mapping end to end for P-256 and P-384.
 #[test]
 fn ecdsa_server_certificates_of_both_curves() {
-    for curve in [crate::ec::CurveId::P256, crate::ec::CurveId::P384] {
+    for curve in [
+        straumr_crypto::ec::CurveId::P256,
+        straumr_crypto::ec::CurveId::P384,
+    ] {
         run_with(
             ecdsa_server(curve),
             &[CipherSuite::AES_128_GCM_SHA256],
@@ -174,9 +177,9 @@ fn tls12_rsa_server_falls_back_to_pkcs1() {
 /// An ECDSA self-signed server config on `curve` plus its certificate
 /// DER. The certificate is signed with the curve's matched hash and
 /// the server signs `CertificateVerify` with the matching IANA scheme.
-fn ecdsa_server(curve: crate::ec::CurveId) -> (ServerConfig, Vec<u8>) {
+fn ecdsa_server(curve: straumr_crypto::ec::CurveId) -> (ServerConfig, Vec<u8>) {
     let mut rng = crate::test_util::drbg(b"loopback-ecdsa-key", b"nonce");
-    let key = crate::ec::BoxedEcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
+    let key = straumr_crypto::ec::BoxedEcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
     let name = DistinguishedName::common_name("loopback.example");
     let validity = Validity::new(
         Time::utc(2024, 1, 1, 0, 0, 0),

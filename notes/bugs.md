@@ -7,6 +7,10 @@ reported one mechanism, each account is kept, also where they disagree. Inside
 an account, "this scope" is what that hunter was given to read, and a number in
 square brackets is a question of the hunt's brief.
 
+Since then the cryptography has become `straumr-crypto`. Where an entry gives paths relative to
+`crates/straumr-tls/src/`, those of `algorithm_oid`, `bignum`, `cipher`, `cpu`, `ct`, `der`, `ec`, `hash`,
+`jose`, `kdf`, `keys`, `mldsa`, `mlkem`, `rng`, `rsa` and `zeroize` are in `crates/straumr-crypto/src/`.
+
 1. An entry is removed entirely when completely resolved. No historical record
    stays here.
 2. Stable IDs never change and are never reused; removal leaves a gap.
