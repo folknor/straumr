@@ -11,8 +11,9 @@
 --   reset   the origin resets the stream behind --size bytes of body
 --   fault   the origin sends a byte more than its content-length. The client
 --           resets the stream and charges the peer's reset budget: 200 in a
---           row, and 4 more for each whole answer. One too many ends the
---           connection
+--           row, and 4 more for each whole answer. With one too many the
+--           client asks for nothing more on the connection, and closes it once
+--           the other exchanges on it are over
 --
 -- What lies on the wire when the client resets a stream arrives afterwards. The
 -- client keeps a record of its last 256 resets for that and searches it for
@@ -23,10 +24,12 @@
 -- frames that were sent that late, peer_late_pending those never sent. A frame
 -- not counted as old may have been so by the time the client read it.
 --
--- Look at window_dials, which counts the connections that a budget ended, and at
--- exchanges_lost, what ended in another way than meant because of it.
--- peer_goaways_error counts those that the client explained with a GOAWAY. To compare the budgets take --callers 1, where the whole exchange of
--- --complete 1 is on the connection of the fault before it.
+-- Look at window_dials, which counts the connections that a budget has ended or
+-- kept from going on, and at exchanges_lost, what ended in another way than meant
+-- because of it. peer_goaways_error counts the connections that the client ended
+-- with an error in its GOAWAY, which the reset budget is not. To compare the budgets
+-- take --callers 1, where the whole exchange of --complete 1 is on the connection of
+-- the fault before it.
 --
 -- Over HTTP/1.1 keep --requests at 25000: the client can open some 28000
 -- connections a second to one port and no more.

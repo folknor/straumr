@@ -328,7 +328,7 @@ impl From<Cancelled> for io::Error {
     }
 }
 
-/// What a client did wrong on an HTTP/2 connection.
+/// What a client did wrong on an HTTP/2 connection, or too often.
 #[cfg(feature = "web")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
@@ -341,6 +341,13 @@ pub enum Http2Error {
     /// A request that the application has was reset for the client's fault. The
     /// connection goes on.
     Stream(ResetCause),
+    /// It has cancelled so many requests, or had so many turned down, for those
+    /// that were answered, that the connection takes no more of them
+    /// ([`reset_budget`](crate::h2::conn::Config::reset_budget)). Those that are open
+    /// go on, and the client can send the others on a new connection. That is a
+    /// limit of this server and no rule of HTTP/2: a client that does nothing wrong
+    /// can get there.
+    ResetsSpent,
 }
 #[cfg(feature = "web")]
 impl fmt::Display for Http2Error {
@@ -349,6 +356,9 @@ impl fmt::Display for Http2Error {
             Self::Connection(_) => "the client broke HTTP/2",
             Self::Request(_) => "a request was refused",
             Self::Stream(_) => "a request was reset",
+            Self::ResetsSpent => {
+                "too many requests were cancelled or refused, and the connection takes no more"
+            }
         })
     }
 }
@@ -359,6 +369,7 @@ impl Error for Http2Error {
             Self::Connection(error) => error,
             Self::Request(error) => error,
             Self::Stream(error) => error,
+            Self::ResetsSpent => return None,
         })
     }
 }

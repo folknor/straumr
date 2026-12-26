@@ -344,6 +344,10 @@ impl Engine for H2Engine {
                 straumr_diagnostics::report!(straumr_diagnostics::Event::HttpGoAway);
                 Step::Retire(Retirement::GoAway)
             }
+            // The server has got too many responses wrong. The requests that are
+            // open go on. If there are none, the connection closes at once, perhaps
+            // before the GOAWAY is out, which says nothing that a server needs.
+            Event::ResetsSpent => Step::Retire(Retirement::Failure),
             _ => Step::Control,
         })
     }
@@ -671,6 +675,70 @@ mod tests {
             let kept = HeaderValue::from_static("kept");
             assert_eq!(seen, [(1, None), (3, Some(kept))]);
         }
+    }
+
+    /// The word of it comes before that of the response that was one too many. The
+    /// other request goes on.
+    #[test]
+    fn too_many_bad_responses_retire_the_connection() {
+        let now = Instant::now();
+        let mut engine = H2Engine::new(&Config::default(), now);
+        let mut wire = Vec::new();
+        frame::settings_frame(&[], 16_384, &mut wire).unwrap();
+        let mut encoder = Encoder::new(4096);
+        let mut respond = |stream: StreamId, status: &[u8], wire: &mut Vec<u8>| {
+            let mut fragment = Vec::new();
+            encoder.encode([HeaderField::new(b":status", status)], &mut fragment);
+            let frame = Frame::Headers {
+                stream,
+                end_stream: true,
+                end_headers: true,
+                priority: None,
+                fragment: &fragment,
+                padding: None,
+            };
+            frame::encode(&frame, 16_384, wire).unwrap();
+        };
+        let begin = |engine: &mut H2Engine| {
+            let request = Request::get("https://example.com/").unwrap();
+            let host = OriginHost::from_url(request.url.clone()).unwrap();
+            engine.begin(&request, &host).unwrap().0
+        };
+        let other = begin(&mut engine);
+        let mut bad = 0;
+        let mut retired = false;
+        while !retired {
+            let key = begin(&mut engine);
+            respond(key, b"20", &mut wire);
+            assert_eq!(engine.feed(&wire, false, now).unwrap(), wire.len());
+            wire.clear();
+            let mut failed = false;
+            loop {
+                match engine.poll(false, &mut |_| {}).unwrap() {
+                    Step::NeedInput => break,
+                    Step::Retire(reason) => {
+                        assert_eq!(reason, Retirement::Failure);
+                        assert!(!failed && !engine.can_begin());
+                        retired = true;
+                    }
+                    Step::Exchange(of, ExchangeEvent::Failed { .. }) => {
+                        assert_eq!(of, key);
+                        failed = true;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(failed);
+            bad += 1;
+        }
+        assert_eq!(bad, 201);
+        respond(other, b"204", &mut wire);
+        assert_eq!(engine.feed(&wire, false, now).unwrap(), wire.len());
+        let step = engine.poll(false, &mut |_| {}).unwrap();
+        assert!(matches!(
+            step,
+            Step::Exchange(of, ExchangeEvent::Head { end: true, .. }) if of == other
+        ));
     }
 
     /// What the list size allows arrives, however many frames it takes.

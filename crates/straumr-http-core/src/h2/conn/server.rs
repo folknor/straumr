@@ -168,7 +168,7 @@ impl Connection<Server> {
 
     /// Resets a request that never became a stream here, for the client's fault.
     fn refuse(&mut self, stream: StreamId, code: ErrorCode, end_stream: bool) -> Handled {
-        let paid = self.ledger.reset()?;
+        let paid = self.pay_for_reset();
         self.answer(&Frame::RstStream { stream, code })?;
         let window = self.config.stream_window;
         self.remember_late(Late::unopened(stream, window, end_stream));
@@ -252,7 +252,7 @@ impl Connection<Server> {
                 (Ok((mapped.head, mapped.scheme)), self.ledger.work())
             }
             Err(Ok(head)) => {
-                let paid = self.ledger.reset()?;
+                let paid = self.pay_for_reset();
                 s.method = head.method.as_ref().map_or(Kind::Other, Kind::from);
                 s.role.oversized = true;
                 (Err(head), paid)

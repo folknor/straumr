@@ -41,6 +41,7 @@ enum C {
         reason: Rejection,
     },
     GoAway(ErrorCode),
+    ResetsSpent,
     Writable(u32),
     Error(ConnErrorKind),
 }
@@ -117,6 +118,7 @@ fn drain_client(c: &mut ClientConn) -> Vec<C> {
                     reason,
                 },
                 Event::GoAway { code } => C::GoAway(code),
+                Event::ResetsSpent => C::ResetsSpent,
                 Event::Writable { stream } => C::Writable(stream.value()),
                 other => panic!("a client reported {other:?}"),
             }),
@@ -1326,7 +1328,7 @@ fn probe_payloads_stay_clear_of_the_reserved_ones() {
     let (mut c, _) = pair(Config::new());
     c.probes = u64::MAX >> 8;
     assert_eq!(c.ping(), Probe::Queued);
-    assert_eq!(c.probe, Some([0; 8]));
+    assert_eq!(c.probe.map(|(payload, _)| payload), Some([0; 8]));
 }
 
 #[test]
@@ -2090,25 +2092,22 @@ fn headers_after_the_end_of_a_tunnel_are_on_a_closed_stream() {
 /// has served it well survives a bad one now and then.
 #[test]
 fn bad_responses_weigh_against_the_good_ones() {
-    let bad_until_an_error = |good: u32| {
+    let bad_until_the_end = |good: u32| {
         let mut c = client_with_stream("GET");
         let mut enc = Encoder::new(4096);
         for i in 0..1200u32 {
             let stream = c.send_request(&get("/"), true).unwrap().value();
             let status: &[u8] = if i % (good + 1) < good { b"204" } else { b"20" };
             let events = headers(&mut c, &mut enc, stream, &[(b":status", status)], true);
-            if let Some(C::Error(e)) = events.last() {
-                return Some((i, *e));
+            if events.contains(&C::ResetsSpent) {
+                return Some(i);
             }
             c.consume_output(c.output().len());
         }
         None
     };
-    assert_eq!(bad_until_an_error(3), None);
-    assert_eq!(
-        bad_until_an_error(0),
-        Some((200, ConnErrorKind::RapidReset))
-    );
+    assert_eq!(bad_until_the_end(3), None);
+    assert_eq!(bad_until_the_end(0), Some(200));
 }
 
 #[test]
@@ -2291,8 +2290,7 @@ fn a_cancelled_request_has_only_so_many_sections_to_come() {
     }
 }
 
-/// Like any other reset for a fault of the server, and before anything of it is
-/// written.
+/// Like any other reset for a fault of the server.
 #[test]
 fn too_many_interim_heads_are_charged_as_a_reset() {
     let mut c = client(Config::new().max_interim(0).reset_budget(1, 0));
@@ -2302,18 +2300,63 @@ fn too_many_interim_heads_are_charged_as_a_reset() {
         let id = c.send_request(&get("/"), true).unwrap().value();
         c.consume_output(usize::MAX);
         let events = headers(&mut c, &mut enc, id, &early, false);
-        let expected = if last {
-            C::Error(ConnErrorKind::RapidReset)
-        } else {
-            C::Rejected {
-                stream: id,
-                reason: Rejection::TooManyInterim,
-            }
+        let rejected = C::Rejected {
+            stream: id,
+            reason: Rejection::TooManyInterim,
         };
-        assert_eq!(events, [expected]);
+        if last {
+            assert_eq!(events, [C::ResetsSpent, rejected]);
+        } else {
+            assert_eq!(events, [rejected]);
+        }
         let kind = c.output()[3];
         assert_eq!(kind, if last { 7 } else { 3 }, "GOAWAY or RST_STREAM");
     }
+}
+
+/// The server has got one response too many wrong. That keeps the client from
+/// asking for more, and costs it nothing that it has asked for.
+#[test]
+fn a_client_without_reset_credit_finishes_what_it_has_begun() {
+    let mut c = client(Config::new().reset_budget(0, 4));
+    let mut enc = Encoder::new(4096);
+    let ids: Vec<u32> = (0..3)
+        .map(|_| c.send_request(&get("/"), true).unwrap().value())
+        .collect();
+    let bad = [(&b":status"[..], &b"20"[..])];
+    let events = headers(&mut c, &mut enc, ids[0], &bad, true);
+    assert!(
+        matches!(
+            events[..],
+            [
+                C::ResetsSpent,
+                C::Rejected { .. },
+                C::Reset { stream: 1, .. }
+            ]
+        ),
+        "{events:?}"
+    );
+    assert!(!c.can_open());
+    assert_eq!(c.send_request(&get("/"), true), Err(SendError::GoingAway));
+    // No other word of it, whatever else is wrong or right.
+    let events = headers(&mut c, &mut enc, ids[1], &bad, true);
+    assert!(
+        matches!(events[..], [C::Rejected { .. }, C::Reset { stream: 3, .. }]),
+        "{events:?}"
+    );
+    assert!(!c.is_done());
+    let good = [(&b":status"[..], &b"204"[..])];
+    let events = headers(&mut c, &mut enc, ids[2], &good, true);
+    assert_eq!(
+        events,
+        [C::Response {
+            stream: 5,
+            status: 204,
+            end: true
+        }]
+    );
+    assert!(c.is_done());
+    assert!(!c.can_open(), "a good response does not bring it back");
 }
 
 /// Every response received allows for the resets it is set to, up to the burst.
@@ -2325,7 +2368,7 @@ fn received_responses_pay_for_resets() {
         let id = c.send_request(&get("/"), true).unwrap().value();
         let events = headers(&mut c, &mut enc, id, &[(b":status", status)], true);
         c.consume_output(usize::MAX);
-        !matches!(events.last(), Some(C::Error(_)))
+        !events.contains(&C::ResetsSpent)
     };
     for (good, bad) in [(1, 3), (1, 2), (2, 3)] {
         assert!((0..good).all(|_| respond(b"204")));

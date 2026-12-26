@@ -10,7 +10,8 @@ use super::Config;
 use super::error::ConnErrorKind;
 
 /// Proof that what a frame costs was decided. Pay before the frame changes
-/// anything: a frame that is not paid for ends the connection.
+/// anything: a frame that is not paid for ends the connection, or for a reset
+/// keeps it from taking any more streams.
 #[derive(Debug)]
 #[must_use]
 pub struct Paid(());
@@ -94,13 +95,11 @@ impl Ledger {
         }
     }
 
-    /// A stream reset by the peer, or by this side for the peer's fault.
-    pub(super) fn reset(&mut self) -> Result<Paid, ConnErrorKind> {
-        if self.resets.spend() {
-            Ok(Paid(()))
-        } else {
-            Err(ConnErrorKind::RapidReset)
-        }
+    /// A stream reset by the peer, or by this side for the peer's fault. None if
+    /// there is no credit left for that, which is no error: see
+    /// [`Connection::pay_for_reset`](super::Connection::pay_for_reset).
+    pub(super) fn reset(&mut self) -> Option<Paid> {
+        self.resets.spend().then_some(Paid(()))
     }
 
     /// A frame that carries no request, response or body.

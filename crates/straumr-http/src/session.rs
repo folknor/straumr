@@ -3510,6 +3510,28 @@ mod tests {
         assert!(!s.cap.drained());
     }
 
+    /// Whoever hears that the response was bad can send again at once, and is not to
+    /// get this connection.
+    #[test]
+    fn a_connection_with_too_many_bad_responses_is_retired_before_the_caller_hears() {
+        let (mut w, first) = wired(h2);
+        w.received(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).unwrap();
+        let mut next = Some(first);
+        for n in 0..=200u16 {
+            let place = next.take().expect("the connection takes one more");
+            let mut call = w.sent(place, Body::empty());
+            let [high, low] = (2 * n + 1).to_be_bytes();
+            // A `:status` of two digits.
+            let bad = [0, 0, 4, 1, 5, 0, 0, high, low, 8, 2, b'2', b'0'];
+            let retired = w.released_first(&mut call, |w| w.received(&bad).unwrap());
+            assert_eq!(retired, n == 200, "{n}");
+            assert_eq!(call.refusal(), ErrorKind::Protocol);
+            drop(call);
+            next = w.entry.reserve();
+        }
+        assert!(next.is_none() && w.entry.leaving());
+    }
+
     #[test]
     fn a_connection_that_can_open_no_more_streams_is_retired() {
         // The request that finds out is not told before the pool can know.

@@ -12,11 +12,13 @@ use crate::h2::hpack::HpackError;
 /// [`code`](Self::code) has been written to the output; flush it and close the
 /// socket.
 ///
-/// [`is_abuse`](Self::is_abuse) says whether a budget was crossed (rapid
-/// reset, a `CONTINUATION` flood, a control frame flood, a peer that sends
+/// [`is_abuse`](Self::is_abuse) says whether a budget was crossed (a
+/// `CONTINUATION` flood, a control frame flood, a peer that sends
 /// but does not read): what a connection gate should count against the
 /// address. Every other refusal but `Closed` is a protocol violation, which no
-/// correct peer commits either; a gate may count those too.
+/// correct peer commits either; a gate may count those too. Too many resets are
+/// no error, since a correct peer can get there: see
+/// [`Event::ResetsSpent`](super::Event::ResetsSpent).
 ///
 /// # Examples
 ///
@@ -55,8 +57,7 @@ impl ConnError {
             ConnErrorKind::Hpack(e) => e.code(),
             ConnErrorKind::FlowControl => ErrorCode::FLOW_CONTROL_ERROR,
             ConnErrorKind::StreamClosed { .. } => ErrorCode::STREAM_CLOSED,
-            ConnErrorKind::RapidReset
-            | ConnErrorKind::ContinuationFlood
+            ConnErrorKind::ContinuationFlood
             | ConnErrorKind::HeaderBlockTooLarge
             | ConnErrorKind::ControlFlood
             | ConnErrorKind::OutputBacklog => ErrorCode::ENHANCE_YOUR_CALM,
@@ -70,8 +71,7 @@ impl ConnError {
     pub const fn is_abuse(&self) -> bool {
         matches!(
             self.kind,
-            ConnErrorKind::RapidReset
-                | ConnErrorKind::ContinuationFlood
+            ConnErrorKind::ContinuationFlood
                 | ConnErrorKind::HeaderBlockTooLarge
                 | ConnErrorKind::ControlFlood
                 | ConnErrorKind::OutputBacklog
@@ -92,7 +92,6 @@ impl fmt::Display for ConnError {
             ConnErrorKind::StreamClosed { stream } => {
                 write!(f, "a frame on closed stream {}", stream.value())
             }
-            ConnErrorKind::RapidReset => f.write_str("too many streams reset for the work done"),
             ConnErrorKind::ContinuationFlood => {
                 f.write_str("too many CONTINUATION frames in one block")
             }
@@ -136,10 +135,6 @@ pub enum ConnErrorKind {
         /// The stream.
         stream: StreamId,
     },
-    /// Budget: a stream was reset (by this side for the peer's error, or on a
-    /// server by the client) with no credit for resets left (CVE-2023-44487 and the resets a peer provokes with bad frames). See
-    /// [`Config::reset_budget`](super::Config::reset_budget).
-    RapidReset,
     /// Budget: more `CONTINUATION` frames in one field block than allowed.
     ContinuationFlood,
     /// Budget: a field block's bytes over the block budget.

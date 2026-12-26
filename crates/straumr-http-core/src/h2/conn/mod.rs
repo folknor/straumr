@@ -354,8 +354,18 @@ impl Config {
     /// default two for each of the
     /// [`max_concurrent_streams`](Self::max_concurrent_streams), and at least
     /// 200), and how many more each completed response allows (`per_response`,
-    /// default 4), never to more than `burst`. One reset more ends the
-    /// connection.
+    /// default 4), never to more than `burst`. With one reset more the connection
+    /// takes no more streams. Those that are open go on to their end, and then it
+    /// is [done](Connection::is_done). [`Event::ResetsSpent`] tells of it.
+    ///
+    /// One `GOAWAY` with `NO_ERROR` goes into the output. That of a server names the
+    /// last stream that was taken. What the client had sent on later ones by then is
+    /// not looked at, so that it can send those requests again on another connection.
+    /// There is no round
+    /// trip in which more streams are still taken, as in a
+    /// [`shutdown`](Connection::shutdown): that would go past the budget. So a
+    /// request that was on its way, and whose body the client cannot send a second
+    /// time, is lost to it.
     ///
     /// A server counts the streams that the client resets before the response
     /// is complete, and both roles count every stream they reset for a fault of
@@ -366,11 +376,13 @@ impl Config {
     /// counted, nor are the resets a client receives: each costs it a request of
     /// its own.
     ///
-    /// A browser that cancels a navigation now and then stays far below; a
-    /// rapid-reset client crosses it after `burst` streams. It is a policy and
-    /// no rule of the protocol: by default a correct client that cancels more
-    /// than 200 requests before any response is complete loses the connection
-    /// too.
+    /// This bounds what a client can start by opening streams and resetting them at
+    /// once (CVE-2023-44487), or by making the server reset them. It is a policy
+    /// and no rule of the protocol. A browser that cancels a navigation now and
+    /// then stays far below, but no time gives credit back: a correct client that
+    /// cancels one slow request after another gets there in the end. That does not
+    /// interrupt what the server has taken from it, and the next requests need a new
+    /// connection.
     #[must_use]
     pub const fn reset_budget(mut self, burst: u32, per_response: u32) -> Self {
         self.reset_burst = Some(burst);
@@ -687,6 +699,9 @@ pub enum Probe {
     Finished,
 }
 
+/// The debug data of the `GOAWAY` that comes of [`Event::ResetsSpent`].
+const RESETS_SPENT: &str = "too many streams were reset for the responses completed";
+
 /// Why a stream was reset. What it says about the request is apart from that:
 /// see `unprocessed` in [`Event::Reset`].
 #[non_exhaustive]
@@ -824,6 +839,18 @@ pub enum Event<'a> {
         /// The code it sent.
         code: ErrorCode,
     },
+    /// The [reset budget](Config::reset_budget) is used up, so the connection takes
+    /// no more streams, on a client none of its own. Those that are open go on, and
+    /// after them the connection is [done](Connection::is_done). The `GOAWAY` for the
+    /// peer has been put into the output. A server should not close the socket before
+    /// that was [acknowledged](Connection::acknowledged).
+    ///
+    /// It comes once, and not if the same frame has also ended the connection with
+    /// a [`ConnError`]. The reset that went over the budget has its own event behind
+    /// this one, but a request with an [`OversizedHead`] that did comes before.
+    /// Whoever counts what an address does can count this, though it proves no bad
+    /// intent.
+    ResetsSpent,
     /// Client: a final response head. `fields` holds every field,
     /// `:status` first. `end_stream` means no body follows.
     Response {
@@ -902,6 +929,7 @@ impl std::fmt::Debug for Event<'_> {
                 f.debug_struct("Writable").field("stream", stream).finish()
             }
             Self::GoAway { code } => f.debug_struct("GoAway").field("code", code).finish(),
+            Self::ResetsSpent => f.write_str("ResetsSpent"),
             Self::Response {
                 stream,
                 status,
@@ -1077,10 +1105,10 @@ enum Preface {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
     Open,
-    /// `GOAWAY` sent; `last` is the highest stream still served.
+    /// `GOAWAY` sent. `last` is the highest stream still served, which stays as
+    /// it is. Without one the shutdown is announced, and streams are still taken.
     Draining {
-        last: u32,
-        ping_acked: bool,
+        last: Option<u32>,
     },
     Closed,
 }
@@ -1239,7 +1267,15 @@ pub struct Connection<R: Role> {
     ledger: Ledger,
     /// The peer's latest `GOAWAY`.
     peer_goaway: Option<PeerGoAway>,
-    probe: Option<[u8; 8]>,
+    /// The payload of the probe that waits for its ACK, and where it ends in all
+    /// the bytes ever written.
+    probe: Option<([u8; 8], u64)>,
+    /// Where the `PING` of the shutdown ends, until it has its ACK.
+    shutdown_ping: Option<u64>,
+    /// Up to where the ACKs of the peer say that it has read.
+    acknowledged: u64,
+    /// The reset budget has run out, and no event has told of it.
+    resets_spent: bool,
     /// Probes sent so far, each one's payload.
     probes: u64,
     events: VecDeque<Queued>,
@@ -1378,6 +1414,9 @@ impl<R: Role> Connection<R> {
             ledger: Ledger::new(&config),
             peer_goaway: None,
             probe: None,
+            shutdown_ping: None,
+            acknowledged: 0,
+            resets_spent: false,
             probes: 0,
             events: VecDeque::new(),
             check_writable: false,
@@ -1617,13 +1656,16 @@ impl<R: Role> Connection<R> {
     }
 
     /// Whether the connection is finished: closed, or drained with nothing
-    /// left to serve. Write out what [`output`](Self::output) holds, then
-    /// close the socket.
+    /// left to serve. Call [`poll`](Self::poll) until it has nothing more, since
+    /// what became of the last streams can still wait there. Then write out what
+    /// [`output`](Self::output) holds, and close the socket. A server first makes
+    /// sure that the client has read it, with a [`ping`](Self::ping) and for as long as
+    /// it cares to wait: see there.
     #[must_use]
     pub fn is_done(&self) -> bool {
         match self.state {
             State::Closed => true,
-            State::Draining { ping_acked, .. } => ping_acked && self.streams.is_empty(),
+            State::Draining { last } => last.is_some() && self.streams.is_empty(),
             _ => self.peer_goaway.is_some() && self.streams.is_empty(),
         }
     }
@@ -1662,17 +1704,34 @@ impl<R: Role> Connection<R> {
         // pings has: an ACK always finds the ping it answers.
         self.probes = (self.probes + 1) & (u64::MAX >> 8);
         let payload = self.probes.to_be_bytes();
-        self.probe = Some(payload);
         self.write_frame(&Frame::Ping {
             ack: false,
             payload,
         });
+        self.probe = Some((payload, self.written()));
         Probe::Queued
     }
 
     /// Whether the outstanding probe still needs its matching ACK.
     pub fn awaiting_ping(&self) -> bool {
         self.probe.is_some()
+    }
+
+    /// Where the [`output`](Self::output) ends, counted in all the bytes that ever
+    /// were in it. See [`acknowledged`](Self::acknowledged). Only a client that fails
+    /// takes some of them back.
+    #[must_use]
+    pub fn output_end(&self) -> u64 {
+        self.written()
+    }
+
+    /// Up to where the peer has read the output, counted as in
+    /// [`output_end`](Self::output_end), going by the ACK of each
+    /// [`ping`](Self::ping) and that of the `PING` of a
+    /// [`shutdown`](Self::shutdown). It never goes back.
+    #[must_use]
+    pub const fn acknowledged(&self) -> u64 {
+        self.acknowledged
     }
 
     /// The number of open streams.
@@ -1694,6 +1753,11 @@ impl<R: Role> Connection<R> {
         }
         self.apply_consume();
         loop {
+            // Before what became of the stream: whoever hears of that can want to
+            // open another one.
+            if std::mem::take(&mut self.resets_spent) {
+                return Ok(Some(Event::ResetsSpent));
+            }
             if let Some(q) = self.events.pop_front() {
                 return Ok(Some(q.into_event()));
             }
@@ -1792,7 +1856,7 @@ impl<R: Role> Connection<R> {
             // out by it. The peer may have sent them again elsewhere, so no
             // later one takes them back (RFC 9113 section 6.8).
             let last = match self.state {
-                State::Draining { last, .. } => last.min(self.last_peer_stream),
+                State::Draining { last: Some(last) } => last,
                 _ => self.last_peer_stream,
             };
             self.write_frame(&Frame::GoAway {
@@ -1831,7 +1895,8 @@ impl<R: Role> Connection<R> {
     /// still admits every stream, and a `PING`; once the `PING` is
     /// answered, a second `GOAWAY` names the last stream served and later
     /// ones are ignored. [`is_done`](Self::is_done) turns true when the
-    /// streams in flight have finished.
+    /// streams in flight have finished. This does nothing if the connection takes no
+    /// more streams already, after [`Event::ResetsSpent`].
     pub fn shutdown(&mut self) {
         if matches!(self.state, State::Closed | State::Draining { .. }) {
             return;
@@ -1839,16 +1904,7 @@ impl<R: Role> Connection<R> {
         if R::CLIENT {
             // A client accepts no streams, so one GOAWAY says it all; its own
             // streams finish.
-            self.write_frame(&Frame::GoAway {
-                last_stream: StreamId::ZERO,
-                code: ErrorCode::NO_ERROR,
-                debug: b"",
-            });
-            self.state = State::Draining {
-                last: 0,
-                ping_acked: true,
-            };
-            return;
+            return self.cut_off("");
         }
         self.write_frame(&Frame::GoAway {
             last_stream: StreamId::MAX,
@@ -1859,16 +1915,47 @@ impl<R: Role> Connection<R> {
             ack: false,
             payload: SHUTDOWN_PING,
         });
-        self.state = State::Draining {
-            last: StreamId::MAX.value(),
-            ping_acked: false,
-        };
+        self.shutdown_ping = Some(self.written());
+        self.state = State::Draining { last: None };
+    }
+
+    /// Takes no stream after those there are, for good, and tells the peer which
+    /// was the last. Only once.
+    fn cut_off(&mut self, debug: &str) {
+        let last = if R::CLIENT { 0 } else { self.last_peer_stream };
+        self.excluded_window = self.recv_window;
+        self.state = State::Draining { last: Some(last) };
+        self.write_frame(&Frame::GoAway {
+            last_stream: StreamId::masked(last),
+            code: ErrorCode::NO_ERROR,
+            debug: debug.as_bytes(),
+        });
+    }
+
+    const fn is_cut_off(&self) -> bool {
+        matches!(self.state, State::Draining { last: Some(_) })
+    }
+
+    /// A stream that the peer resets, or this side for the peer's fault. The credit
+    /// is there for taking more streams, so without any left that is what ends, and
+    /// not those that others may wait for. Each of these can be reset once from
+    /// then on, and there will be no others.
+    fn pay_for_reset(&mut self) -> Paid {
+        if !self.is_cut_off() {
+            if let Some(paid) = self.ledger.reset() {
+                return paid;
+            }
+            self.cut_off(RESETS_SPENT);
+            self.resets_spent = true;
+        }
+        Paid::by(Bound::Stream)
     }
 
     /// RFC 9113 section 6.8. Still account for DATA and decode HPACK on
     /// streams beyond the server's final GOAWAY, including their trailers.
     fn excluded(&self, stream: StreamId) -> bool {
-        !R::CLIENT && matches!(self.state, State::Draining { last, .. } if stream.value() > last)
+        !R::CLIENT
+            && matches!(self.state, State::Draining { last: Some(last) } if stream.value() > last)
     }
 
     /// Whether `id` names a stream that was never opened. Only a server could
@@ -2031,12 +2118,12 @@ impl<R: Role> Connection<R> {
     }
 
     /// What a reset of an open stream costs the peer.
-    fn charge_reset(&mut self, stream: StreamId) -> Result<Paid, Fail> {
+    fn charge_reset(&mut self, stream: StreamId) -> Paid {
         let s = self.streams.get(&stream.value());
         if s.is_some_and(|s| R::charged(&s.role)) {
-            return Ok(Paid::by(Bound::Stream));
+            return Paid::by(Bound::Stream);
         }
-        self.ledger.reset()
+        self.pay_for_reset()
     }
 
     /// Resets an open stream for the peer's error. `ended` is whether the frame
@@ -2053,7 +2140,7 @@ impl<R: Role> Connection<R> {
         cause: Option<StreamError>,
         ended: bool,
     ) -> Handled {
-        let paid = self.charge_reset(stream)?;
+        let paid = self.charge_reset(stream);
         self.answer(&Frame::RstStream { stream, code })?;
         if let Some(mut s) = self.streams.remove(&stream.value()) {
             s.peer_ended |= ended;
@@ -2325,7 +2412,7 @@ impl<R: Role> Connection<R> {
                     // A client paid for the stream with a request of its own, and
                     // the server is done with a request that it has answered.
                     Some(s) if R::CLIENT || s.local_ended => Paid::by(Bound::Stream),
-                    Some(_) => self.charge_reset(stream)?,
+                    Some(_) => self.charge_reset(stream),
                 };
                 let Some(s) = self.streams.remove(&stream.value()) else {
                     return Ok((Step::Nothing, paid));
@@ -2411,8 +2498,8 @@ impl<R: Role> Connection<R> {
             Frame::PushPromise { .. } => Err(ConnErrorKind::Protocol(Violation::PushPromise)),
             Frame::Ping { ack, payload } => {
                 if ack {
-                    if self.probe == Some(payload) {
-                        self.probe = None;
+                    if let Some((_, at)) = self.probe.take_if(|(sent, _)| *sent == payload) {
+                        self.acknowledged = self.acknowledged.max(at);
                         return Ok((Step::Nothing, Paid::by(Bound::Once)));
                     }
                     // Our own sample's answer, at most one per one sent.
@@ -2427,21 +2514,13 @@ impl<R: Role> Connection<R> {
                         return Ok((Step::Nothing, Paid::by(Bound::Once)));
                     }
                     if payload == SHUTDOWN_PING
-                        && let State::Draining { ping_acked, .. } = &mut self.state
-                        && !*ping_acked
+                        && let Some(at) = self.shutdown_ping.take()
                     {
-                        *ping_acked = true;
-                        let last = self.last_peer_stream;
-                        self.excluded_window = self.recv_window;
-                        self.state = State::Draining {
-                            last,
-                            ping_acked: true,
-                        };
-                        self.write_frame(&Frame::GoAway {
-                            last_stream: StreamId::masked(last),
-                            code: ErrorCode::NO_ERROR,
-                            debug: b"",
-                        });
+                        self.acknowledged = self.acknowledged.max(at);
+                        // The reset budget can have run out in between.
+                        if !self.is_cut_off() {
+                            self.cut_off("");
+                        }
                         return Ok((Step::Nothing, Paid::by(Bound::Once)));
                     }
                     Ok((Step::Nothing, self.ledger.control()?))

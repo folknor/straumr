@@ -132,6 +132,7 @@ enum Ev {
     },
     Writable(u32),
     GoAway(ErrorCode),
+    ResetsSpent,
     Priority(u32, PriorityParams),
     Error(ConnErrorKind),
 }
@@ -236,6 +237,7 @@ fn own(e: Event<'_>) -> Ev {
         },
         Event::Writable { stream } => Ev::Writable(stream.value()),
         Event::GoAway { code } => Ev::GoAway(code),
+        Event::ResetsSpent => Ev::ResetsSpent,
         Event::Priority { stream, priority } => Ev::Priority(stream.value(), priority),
         Event::Response { .. } | Event::Informational { .. } => {
             panic!("a server reported a response")
@@ -1332,11 +1334,11 @@ fn test_padded_data_and_priority_frames() {
     let _ = reader.read(&mut conn);
 }
 
-// ---- Attacks: each one must end the connection with its budget, and must
-// get through when the budget is turned off.
+// ---- Attacks: each one must end the connection with its budget, or for resets
+// what the connection takes, and must get through when the budget is turned off.
 
 /// Rapid reset (CVE-2023-44487): open a stream and reset it at once,
-/// forever.
+/// forever. Returns what is told of the connection.
 fn rapid_reset(config: Config, streams: u32) -> Vec<Ev> {
     let (mut conn, _) = open(config);
     let mut c = Client::bare();
@@ -1348,16 +1350,17 @@ fn rapid_reset(config: Config, streams: u32) -> Vec<Ev> {
         });
     }
     let mut evs = run(&mut conn, &c.take());
-    evs.retain(|e| matches!(e, Ev::Error(_)));
+    evs.retain(|e| matches!(e, Ev::Error(_) | Ev::ResetsSpent));
     evs
 }
 
+/// Nothing is taken any more, and whoever goes on all the same runs out of
+/// credit for frames that do nothing.
+const NO_MORE: [Ev; 2] = [Ev::ResetsSpent, Ev::Error(ConnErrorKind::ControlFlood)];
+
 #[test]
 fn test_attack_rapid_reset() {
-    assert_eq!(
-        rapid_reset(Config::new(), 1000),
-        [Ev::Error(ConnErrorKind::RapidReset)]
-    );
+    assert_eq!(rapid_reset(Config::new(), 1000), NO_MORE);
     assert!(rapid_reset(Config::new().reset_budget(u32::MAX, u32::MAX), 1000).is_empty());
 }
 
@@ -1408,13 +1411,10 @@ fn test_attack_provoked_resets() {
             c.wire[at..at + 4].copy_from_slice(&id.to_be_bytes());
         }
         let mut evs = run(&mut conn, &c.take());
-        evs.retain(|e| matches!(e, Ev::Error(_)));
+        evs.retain(|e| matches!(e, Ev::Error(_) | Ev::ResetsSpent));
         evs
     };
-    assert_eq!(
-        attack(Config::new()),
-        [Ev::Error(ConnErrorKind::RapidReset)]
-    );
+    assert_eq!(attack(Config::new()), NO_MORE);
     assert!(attack(Config::new().reset_budget(u32::MAX, u32::MAX)).is_empty());
 }
 
@@ -1650,7 +1650,7 @@ fn test_attack_stream_exhaustion_is_refused_not_queued() {
 
 #[test]
 fn test_abuse_errors_are_marked() {
-    let e = ConnError::new(ConnErrorKind::RapidReset);
+    let e = ConnError::new(ConnErrorKind::ControlFlood);
     assert!(e.is_abuse());
     assert_eq!(e.code(), ErrorCode::ENHANCE_YOUR_CALM);
     assert!(!ConnError::new(ConnErrorKind::FlowControl).is_abuse());
@@ -2600,7 +2600,7 @@ fn test_attack_requests_without_reading() {
         panic!("the output grew to {}", conn.output().len())
     };
     let (error, out) = attack(false);
-    assert_eq!(error, ConnErrorKind::RapidReset);
+    assert_eq!(error, ConnErrorKind::ControlFlood);
     assert!(out < 20_000, "{out}");
     let (error, out) = attack(true);
     assert_eq!(error, ConnErrorKind::OutputBacklog);
@@ -2661,12 +2661,14 @@ fn test_attack_oversized_requests() {
     for i in 0..1000u32 {
         evs.extend(run_refusing(&mut conn, &c.get(2 * i + 1, "/").take()));
         conn.consume_output(conn.output().len());
-        if matches!(evs.last(), Some(Ev::Error(_))) {
+        if matches!(evs.last(), Some(Ev::ResetsSpent)) {
             break;
         }
     }
-    assert_eq!(evs.pop(), Some(Ev::Error(ConnErrorKind::RapidReset)));
-    assert_eq!(evs.len(), 200);
+    // The last one had its answer as well.
+    assert_eq!(evs.pop(), Some(Ev::ResetsSpent));
+    assert_eq!(evs.len(), 201);
+    assert!(conn.is_done());
 }
 
 /// The connection has them back, the stream does not.
@@ -3323,21 +3325,7 @@ fn a_reset_counts_unread_informational_responses() {
 }
 
 #[test]
-fn reset_ratio_counts_completed_responses() {
-    let (mut conn, _) = open(Config::new().reset_budget(0, 1));
-    let mut c = Client::bare();
-    c.get(1, "/").frame(&Frame::RstStream {
-        stream: sid(1),
-        code: ErrorCode::CANCEL,
-    });
-    assert_eq!(
-        run(&mut conn, &c.take()).last(),
-        Some(&Ev::Error(ConnErrorKind::RapidReset))
-    );
-}
-
-#[test]
-fn control_ratio_counts_actual_work() {
+fn a_request_pays_for_a_control_frame() {
     let (mut conn, _) = open(Config::new().control_budget(1, 1));
     let mut c = Client::bare();
     let ping = c
@@ -3597,8 +3585,7 @@ fn resets_in_a_row_are_allowed_up_to_the_burst() {
         (Config::new().reset_budget(7, 4), 7),
     ] {
         assert!(rapid_reset(config, burst).is_empty());
-        let error = [Ev::Error(ConnErrorKind::RapidReset)];
-        assert_eq!(rapid_reset(config, burst + 1), error);
+        assert_eq!(rapid_reset(config, burst + 1), [Ev::ResetsSpent]);
     }
 }
 
@@ -3613,7 +3600,7 @@ fn completed_responses_pay_for_resets_up_to_the_burst() {
             let mut wire = c.get(*id, "/").take();
             wire.extend(rst(*id));
             *id += 2;
-            !matches!(run(conn, &wire).last(), Some(Ev::Error(_)))
+            !run(conn, &wire).contains(&Ev::ResetsSpent)
         };
         assert!((0..5).all(|_| cancelled(&mut conn, &mut id)));
         for _ in 0..good {
@@ -3624,12 +3611,9 @@ fn completed_responses_pay_for_resets_up_to_the_burst() {
     }
 }
 
-/// All that goes out for a frame that is not paid for is the `GOAWAY`. It names a
-/// request that was refused, as it does when the refusal was paid for.
+/// All that goes out for a frame that is not paid for is the `GOAWAY`.
 #[test]
-fn a_frame_without_credit_has_no_effect() {
-    let base = Config::new().max_header_list_size(300);
-    let big = [b'a'; 400];
+fn a_control_frame_without_credit_has_no_effect() {
     let mut settings = vec![];
     frame::settings_frame(
         &[(SettingId::MAX_FRAME_SIZE, 20_000)],
@@ -3637,42 +3621,234 @@ fn a_frame_without_credit_has_no_effect() {
         &mut settings,
     )
     .unwrap();
-    let no_control = base.control_budget(0, 0);
-    let no_resets = base.reset_budget(0, 4);
-    let head = |fields: &[(&[u8], &[u8])], end| Client::bare().headers(3, fields, end).take();
-    for (config, wire, error) in [
-        (no_control, ping(), ConnErrorKind::ControlFlood),
-        (no_control, settings, ConnErrorKind::ControlFlood),
-        (no_resets, rst(1), ConnErrorKind::RapidReset),
-        (no_resets, zero_update(1), ConnErrorKind::RapidReset),
-        (no_resets, update(1, MAX_WINDOW), ConnErrorKind::RapidReset),
-        (
-            no_resets,
-            head(&[(b"x", &big)], true),
-            ConnErrorKind::RapidReset,
-        ),
-        (
-            no_resets,
-            head(&[(b"x", &big)], false),
-            ConnErrorKind::RapidReset,
-        ),
-        (
-            no_resets,
-            head(&[(b"x", b"1")], true),
-            ConnErrorKind::RapidReset,
-        ),
-    ] {
-        let (mut conn, mut reader) = open(config);
+    for wire in [ping(), settings] {
+        let (mut conn, mut reader) = open(Config::new().control_budget(0, 0));
         let mut c = Client::bare();
         run(&mut conn, &c.post(1, &[]).data(1, &[0; 10], false).take());
-        assert_eq!(run(&mut conn, &wire), [Ev::Error(error)]);
-        let out = reader.read(&mut conn);
-        // HEADERS open stream 3 here.
-        let last = if wire[3] == 1 { 3 } else { 1 };
+        let end = [Ev::Error(ConnErrorKind::ControlFlood)];
+        assert_eq!(run(&mut conn, &wire), end);
         let code = ErrorCode::ENHANCE_YOUR_CALM;
-        assert_eq!(out, [Out::GoAway { last, code }]);
+        assert_eq!(reader.read(&mut conn), [Out::GoAway { last: 1, code }]);
         assert_eq!(conn.peer.max_frame_size, 16_384);
     }
+}
+
+fn no_content(conn: &mut ServerConn, stream: u32) {
+    assert_eq!(
+        conn.send_headers(sid(stream), crate::status::NO_CONTENT, &[], true),
+        Ok(ResponsePlan::Ended)
+    );
+}
+
+const fn last_is(last: u32) -> Out {
+    let code = ErrorCode::NO_ERROR;
+    Out::GoAway { last, code }
+}
+
+/// Whatever the reset is for that finds no credit, it has the effect that it always
+/// has. The connection takes no more streams from there on, and says so once. The
+/// requests that it has go on, and it is done after the last of them.
+#[test]
+fn without_reset_credit_the_open_requests_go_on() {
+    let big = [b'a'; 400];
+    let oversized = |end| {
+        let reason = Rejection::HeadersTooLarge;
+        let stream = 7;
+        Ev::Oversized {
+            stream,
+            reason,
+            end,
+        }
+    };
+    let reset = |cause| Ev::Reset {
+        stream: 5,
+        cause,
+        unprocessed: false,
+    };
+    let zero = StreamError::Frame(FrameError::ZeroIncrement);
+    let malformed = Ev::Rejected {
+        stream: 7,
+        reason: Rejection::Malformed(Malformed::MissingPseudo),
+    };
+    let local = |error: StreamError| (reset(ResetCause::Local(error)), Some(error.code()));
+    let (zeroed, flooded) = (local(zero), local(StreamError::FlowControl));
+    let peer = reset(ResetCause::Peer(ErrorCode::CANCEL));
+    let protocol = Some(ErrorCode::PROTOCOL_ERROR);
+    for (wire, first, effect, code) in [
+        (Ok(rst(5)), true, peer, None),
+        (Ok(zero_update(5)), true, zeroed.0, zeroed.1),
+        (Ok(update(5, MAX_WINDOW)), true, flooded.0, flooded.1),
+        (Err((&b"1"[..], true)), true, malformed, protocol),
+        // It is there for the application, which answers it below.
+        (Err((&big[..], true)), false, oversized(true), None),
+        (Err((&big[..], false)), false, oversized(false), None),
+    ] {
+        let config = Config::new()
+            .max_header_list_size(300)
+            .reset_budget(0, 4)
+            .control_budget(3, 0);
+        let (mut conn, mut reader) = open(config);
+        let mut c = Client::bare();
+        let open = c.post(1, &[]).get(3, "/").get(5, "/").take();
+        assert_eq!(run(&mut conn, &open).len(), 3);
+
+        // Or else a request with this field alone.
+        let last = if wire.is_err() { 7 } else { 5 };
+        let wire = wire.unwrap_or_else(|(x, end)| c.headers(7, &[(b"x", x)], end).take());
+        let mut expected = vec![effect];
+        expected.insert(usize::from(!first), Ev::ResetsSpent);
+        assert_eq!(run(&mut conn, &wire), expected);
+        let mut out = vec![last_is(last)];
+        out.extend(code.map(|code| Out::Rst { stream: last, code }));
+        assert_eq!(reader.read(&mut conn), out);
+
+        // What comes for later streams is ignored, and costs what it does after any
+        // shutdown: here all the credit there is, and none for a body.
+        c.get(9, "/").post(11, &[]).data(11, b"x", true);
+        c.frame(&Frame::RstStream {
+            stream: sid(9),
+            code: ErrorCode::CANCEL,
+        });
+        assert!(run(&mut conn, &c.take()).is_empty());
+        // The others can be reset as before.
+        assert_eq!(run(&mut conn, &rst(3)).len(), 1);
+        for stream in [5, 7] {
+            if conn.streams.contains_key(&stream) {
+                assert!(!conn.is_done());
+                let oversized = stream == 7;
+                if oversized {
+                    refuse(&mut conn, stream, wire[4] & flags::END_STREAM != 0);
+                } else {
+                    no_content(&mut conn, stream);
+                }
+            }
+        }
+        // A shutdown has nothing to add.
+        conn.shutdown();
+        let goaway = |out: &Out| matches!(out, Out::GoAway { .. });
+        assert!(!reader.read(&mut conn).iter().any(goaway));
+        let body = Ev::Data {
+            stream: 1,
+            data: b"body".to_vec(),
+            end: true,
+        };
+        assert_eq!(run(&mut conn, &c.data(1, b"body", true).take()), [body]);
+        assert!(!conn.is_done());
+        no_content(&mut conn, 1);
+        assert!(conn.is_done() && conn.poll().unwrap().is_none());
+        assert!(!reader.read(&mut conn).iter().any(goaway));
+        assert_eq!(conn.ping(), Probe::Queued);
+    }
+}
+
+/// The word that streams end is out once, whichever comes first: the end of the
+/// credit, or the ACK of the shutdown's `PING`, which stays free.
+#[test]
+fn a_shutdown_and_the_end_of_reset_credit_agree_on_the_last_stream() {
+    let ack = Client::bare()
+        .frame(&Frame::Ping {
+            ack: true,
+            payload: SHUTDOWN_PING,
+        })
+        .take();
+    let config = Config::new().reset_budget(0, 4).control_budget(0, 0);
+    let begin = || {
+        let (mut conn, mut reader) = open(config);
+        let mut c = Client::bare();
+        run(&mut conn, &c.get(1, "/").get(3, "/").take());
+        conn.shutdown();
+        assert_eq!(reader.read(&mut conn).len(), 2);
+        (conn, reader)
+    };
+    let (mut conn, mut reader) = begin();
+    assert!(run(&mut conn, &rst(1)).contains(&Ev::ResetsSpent));
+    assert_eq!(reader.read(&mut conn), [last_is(3)]);
+    // DATA for a stream that was left out, under way since before.
+    // Enough of it that the connection gives credit back, but not to those.
+    let late = Client::bare().data(5, &[0; 16_384], false).take();
+    assert!(run(&mut conn, &late.repeat(32)).is_empty());
+    assert!(matches!(
+        reader.read(&mut conn)[..],
+        [Out::Window { stream: 0, .. }]
+    ));
+    let window = conn.excluded_window;
+    assert!(conn.recv_window > window);
+    // It is over with the last stream, whatever is still unanswered.
+    no_content(&mut conn, 3);
+    assert!(conn.is_done());
+    assert_eq!(conn.ping(), Probe::Queued);
+    assert_eq!(reader.read(&mut conn).len(), 2);
+    let end = conn.output_end();
+    let probe = Client::bare()
+        .frame(&Frame::Ping {
+            ack: true,
+            payload: 1u64.to_be_bytes(),
+        })
+        .take();
+    for ack in [&probe, &ack] {
+        assert!(run(&mut conn, ack).is_empty());
+        assert_eq!(conn.acknowledged(), end);
+        assert!(conn.is_done());
+        assert!(reader.read(&mut conn).is_empty());
+        assert_eq!(conn.excluded_window, window);
+    }
+
+    let (mut conn, mut reader) = begin();
+    assert!(run(&mut conn, &ack).is_empty());
+    assert_eq!(reader.read(&mut conn), [last_is(3)]);
+    let evs = run(&mut conn, &rst(1));
+    assert!(matches!(evs[..], [Ev::Reset { .. }]), "{evs:?}");
+    assert!(reader.read(&mut conn).is_empty());
+}
+
+/// Each ACK says that all before its own `PING` was read, and no more than that,
+/// in whatever order they come.
+#[test]
+fn an_ack_confirms_the_output_before_its_ping() {
+    for probe_first in [false, true] {
+        let (mut conn, _) = open(Config::new().control_budget(0, 0));
+        run(&mut conn, &Client::bare().get(1, "/").take());
+        assert_eq!(conn.acknowledged(), 0);
+        conn.shutdown();
+        let shutdown = conn.output_end();
+        no_content(&mut conn, 1);
+        assert_eq!(conn.ping(), Probe::Queued);
+        let probe = conn.output_end();
+        assert_eq!(conn.ping(), Probe::Outstanding);
+        assert_eq!(conn.output_end(), probe);
+        conn.consume_output(usize::MAX);
+        assert_eq!((conn.output_end(), conn.acknowledged()), (probe, 0));
+        let ack = |payload| {
+            Client::bare()
+                .frame(&Frame::Ping { ack: true, payload })
+                .take()
+        };
+        let mut acks = [(SHUTDOWN_PING, shutdown), (1u64.to_be_bytes(), probe)];
+        if probe_first {
+            acks.reverse();
+        }
+        let mut read = 0;
+        for (payload, at) in acks {
+            assert!(run(&mut conn, &ack(payload)).is_empty());
+            read = read.max(at);
+            assert_eq!(conn.acknowledged(), read);
+        }
+        assert!(conn.is_done());
+        assert!(conn.output_end() > probe, "the last GOAWAY is behind it");
+    }
+}
+
+/// What ends the connection goes before what only keeps it from going on.
+#[test]
+fn an_error_of_the_connection_is_all_that_is_told() {
+    let config = Config::new().reset_budget(0, 4).max_unread_answers(1);
+    let mut conn = ServerConn::new(config);
+    let mut c = Client::new();
+    // The acknowledgment of the settings is the one answer.
+    assert_eq!(run(&mut conn, &c.get(1, "/").take()).len(), 1);
+    let end = [Ev::Error(ConnErrorKind::OutputBacklog)];
+    assert_eq!(run(&mut conn, &zero_update(1)), end);
+    assert_eq!(run(&mut conn, b""), end);
 }
 
 /// One reset for each request, whatever becomes of it.
@@ -3720,7 +3896,7 @@ fn an_oversized_request_costs_one_reset() {
         let (mut conn, _) = open(Config::new().max_header_list_size(50).reset_budget(3, 4));
         let mut c = Client::bare();
         let mut n = 0;
-        let error = loop {
+        loop {
             let path = request("GET", "/");
             let fields: Vec<(&[u8], &[u8])> = path
                 .iter()
@@ -3728,19 +3904,20 @@ fn an_oversized_request_costs_one_reset() {
                 .collect();
             let id = 2 * n + 1;
             let wire = c.headers(id, &fields, end).take();
-            if let Some(Ev::Error(e)) = run(&mut conn, &wire).last() {
-                break *e;
+            if run(&mut conn, &wire).contains(&Ev::ResetsSpent) {
+                break;
             }
             let evs = over(&mut conn, id, too_large);
-            assert!(!matches!(evs.last(), Some(Ev::Error(_))), "{i}: {evs:?}");
+            let ended = |ev: &Ev| matches!(ev, Ev::Error(_) | Ev::ResetsSpent);
+            assert!(!evs.iter().any(ended), "{i}: {evs:?}");
             assert_eq!(conn.open_streams(), 0, "{i}");
             let unread = |conn: &ServerConn| (conn.closing.len(), conn.unread_answers.len());
             assert_eq!(unread(&conn), held, "{i}");
             conn.consume_output(usize::MAX);
             assert_eq!(unread(&conn), (0, 0), "{i}");
             n += 1;
-        };
-        assert_eq!((n, error), (3, ConnErrorKind::RapidReset), "{i}");
+        }
+        assert_eq!(n, 3, "{i}");
     }
 }
 

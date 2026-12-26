@@ -496,15 +496,12 @@ struct Conn<'a> {
     left: Vec<Arc<AtomicUsize>>,
     /// Read before this began, or not taken by the engine yet.
     input: Vec<u8>,
-    /// What the socket has taken. The others are places in the same count of all
-    /// that this side ever says: where the replies end, where the PING ends that
-    /// asks if the client has read them, where that of the shutdown does, and up to
-    /// where the client has read by its answers.
+    /// What the socket has taken. The other is a place in the same count of all
+    /// that this side ever says: up to where the client has to read before the
+    /// socket is closed. That is where the replies end, or the word that no more
+    /// requests are taken, if it came without a warning.
     written: u64,
     owed: u64,
-    asked: u64,
-    drained: u64,
-    heard: u64,
     flushed: bool,
     /// A write accepted reply bytes that the transport may still hold.
     buffered_reply: bool,
@@ -589,9 +586,6 @@ impl<'a> Conn<'a> {
             input,
             written: 0,
             owed: 0,
-            asked: 0,
-            drained: 0,
-            heard: 0,
             flushed: true,
             buffered_reply: false,
             stall: Stall::default(),
@@ -670,9 +664,6 @@ impl<'a> Conn<'a> {
             // Another read can follow without a call to settle.
             if moved {
                 self.track_head(self.now());
-            }
-            if self.asked > self.heard && !self.engine.awaiting_ping() {
-                self.heard = self.asked;
             }
             moved |= self.fill();
         }
@@ -838,6 +829,16 @@ impl<'a> Conn<'a> {
                         if let Some(known) = self.streams.get_mut(&stream.value()) {
                             known.urgency = priority.urgency;
                         }
+                    }
+                    Event::ResetsSpent => {
+                        // The client learns from the GOAWAY which requests it can
+                        // send again. It was not asked to stop before that, so there
+                        // can be more on their way, and a socket that is closed under
+                        // them can take the GOAWAY with it.
+                        self.draining = true;
+                        self.owed = self.engine.output_end();
+                        let spent = Http2Error::ResetsSpent;
+                        self.whose.failure(Phase::Head, spent.into());
                     }
                     // Room is looked at with every pass, and a client that goes
                     // away has nothing more to ask.
@@ -1146,7 +1147,7 @@ impl<'a> Conn<'a> {
             };
             self.turns[usize::from(urgency)] = number;
             self.send(number);
-            self.owed = self.written + self.engine.output().len() as u64;
+            self.owed = self.engine.output_end();
             any = true;
         }
         any
@@ -1302,8 +1303,7 @@ impl<'a> Conn<'a> {
                 self.finish(Ok(()));
                 return Turn::Again;
             }
-            if done && self.asked < self.owed && self.engine.ping() == Probe::Queued {
-                self.asked = self.said();
+            if done && self.engine.ping() == Probe::Queued {
                 return Turn::Again;
             }
             // The time runs although the goodbye itself finds no room.
@@ -1331,26 +1331,18 @@ impl<'a> Conn<'a> {
             // What a client has asked for and does not take is not its idleness.
             || self.reply_pending()
     }
-    /// Where the output ends, in all that this side ever says.
-    fn said(&self) -> u64 {
-        self.written + self.engine.output().len() as u64
-    }
-    /// Whether the client has read all replies, now that there will be no more.
+    /// Whether the client has read all that it has to, once there will be no more.
     /// Until it has, the socket must stay open: the client goes on sending, if only
     /// windows, and a system that gets anything for a closed socket answers with a
     /// reset and throws away what the client has not taken yet.
-    fn confirmed(&mut self) -> bool {
-        if self.draining {
-            // The engine is not done before the PING of the shutdown is answered.
-            self.heard = self.heard.max(self.drained);
-        }
-        self.owed <= self.heard
+    fn confirmed(&self) -> bool {
+        self.owed <= self.engine.acknowledged()
     }
     /// How long to wait for that. One that has just been given a reply has the time
     /// that it has for any block of one.
     fn farewell(&mut self, now: Instant) -> Deadline {
         let transport = self.cfg.transport;
-        let unread = self.owed > self.heard;
+        let unread = !self.confirmed();
         let since = self.idle.unwrap_or(now);
         let dismissed = self.dismissed;
         *self.farewell.get_or_insert_with(|| {
@@ -1480,7 +1472,6 @@ impl<'a> Conn<'a> {
         if !self.draining && !self.eof {
             self.draining = true;
             self.engine.shutdown();
-            self.drained = self.said();
         }
     }
     /// End a connection that asks for nothing. If its last reply is a moment old,
@@ -1494,11 +1485,11 @@ impl<'a> Conn<'a> {
         let linger = self.cfg.transport.linger_timeout;
         self.dismissed = true;
         let open = self.streams.values().any(|stream| stream.open);
-        if self.idle.is_none() && (open || self.owed > self.heard) {
+        if self.idle.is_none() && (open || !self.confirmed()) {
             return self.drain();
         }
         let until = self.idle.map(|since| Deadline::after(since, linger));
-        match until.filter(|until| self.owed > self.heard && !until.passed(now)) {
+        match until.filter(|until| !self.confirmed() && !until.passed(now)) {
             Some(until) => {
                 self.farewell = Some(self.farewell.map_or(until, |sooner| sooner.min(until)));
                 self.drain();

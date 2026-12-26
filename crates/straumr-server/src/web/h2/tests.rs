@@ -330,7 +330,7 @@ fn a_partial_head_has_its_own_deadline_across_other_replies() {
     // Finish the first reply while the second head is still incomplete.
     assert!(conn.hear(&Context::from_waker(Waker::noop())));
     assert!(conn.fill());
-    conn.written = conn.said();
+    conn.written = conn.engine.output_end();
     conn.engine.consume_output(conn.engine.output().len());
     let later = since + Duration::from_secs(1);
     assert_eq!(conn.heads(&mut link, later), deadline(since));
@@ -380,7 +380,7 @@ fn a_431_also_needs_confirmation() {
     }
     assert_eq!(reply, Some(431));
     assert!(!conn.confirmed());
-    assert_eq!(conn.owed, conn.said());
+    assert_eq!(conn.owed, conn.engine.output_end());
 }
 
 fn conn<'a>(
@@ -1252,6 +1252,33 @@ fn h2_a_431_before_a_stop_has_the_time_of_a_reply() {
     assert!(matches!(conn.settle(&mut link, &mut cx), Turn::Wait));
     let end = Deadline::after(now, cfg.transport.write_timeout);
     assert_eq!(conn.farewell, Some(end));
+}
+
+/// It says that no more requests are taken without any warning, so the socket stays
+/// until the client has read that, although it never got a reply.
+#[test]
+fn h2_the_end_of_reset_credit_needs_confirmation() {
+    let app = App::default();
+    let (info, threads) = (ContextInfo::default(), Threads::shared());
+    let mut conn = conn(&app, clocked(), &info, &threads, CLOCK.get());
+    conn.engine = ServerConn::new(crate::h2::conn::Config::default().reset_budget(0, 4));
+    let mut link = Quiet(crate::web::drive::memory_link(), Vec::new());
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut client = ClientConn::new(crate::h2::conn::Config::default());
+    let stream = client.send_request(&parts(Method::GET), true).unwrap();
+    client.reset(stream, ErrorCode::CANCEL);
+    conn.input = client.output().to_vec();
+    client.consume_output(usize::MAX);
+    let waits = conn.poll(&mut cx, |c, cx| c.turn(&mut link, cx));
+    assert!(waits.is_pending() && conn.last.is_none());
+    assert_eq!(read(&mut client, &link.1), []);
+    let goaway = client.peer_goaway().unwrap();
+    assert_eq!(goaway.code, ErrorCode::NO_ERROR);
+    assert_eq!(goaway.last_stream, stream);
+    // The ACK is in there.
+    conn.input = client.output().to_vec();
+    let over = conn.poll(&mut cx, |c, cx| c.turn(&mut link, cx));
+    assert!(matches!(over, Poll::Ready(Over { result: Ok(()), .. })));
 }
 
 /// It is refused like any other then, and does not keep the server. What was wrong

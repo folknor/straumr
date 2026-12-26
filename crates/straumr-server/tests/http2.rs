@@ -651,6 +651,58 @@ fn a_cancelled_request_ends_alone() {
     });
 }
 
+/// A client that does nothing wrong has cancelled more than the server puts up with.
+/// It needs a new connection for the next request, and loses none by that.
+#[test]
+fn a_client_that_cancels_too_much_loses_no_other_request() {
+    everywhere(|at| {
+        for (burst, others) in [(3, true), (0, false)] {
+            let (app, begun, _) = endless();
+            let server = start_with(at, app, |setup| {
+                let http2 = setup.config.http2.as_mut().unwrap();
+                *http2 = http2.reset_budget(burst, 4);
+            });
+            let mut client = server.client();
+            let call = others.then(|| {
+                let call = client.post("/echo");
+                client.send(call, b"one", false);
+                call
+            });
+            let cancels = usize::try_from(burst).unwrap() + 1;
+            for n in 0..cancels {
+                let gone = client.get("/forever");
+                reaches(&begun, n + 1);
+                client.conn.reset(gone, ErrorCode::CANCEL);
+                client.flush().unwrap();
+            }
+            // Under way before the client can know. It hears that nobody has seen it,
+            // also if there never was a reply that the server would wait for.
+            let late = client.get("/");
+            let Some(ResetCause::GoAway { code, last_stream }) = client.wait(late).reset else {
+                panic!("{:?}", client.on(late));
+            };
+            assert_eq!(code, ErrorCode::NO_ERROR);
+            assert!(last_stream < late);
+            if let Some(call) = call {
+                client.send(call, b"two", true);
+                assert_eq!(client.wait(call).body, b"onetwo");
+                assert!(client.on(call).trailers.is_some());
+            }
+            client.dismissed();
+            let mut next = server.client();
+            let get = next.get("/");
+            assert_eq!(next.wait(get).status, 200);
+            (server.stop)();
+            next.dismissed();
+            let told = failures(&server.finish());
+            let spent = FailureCause::Http2(Http2Error::ResetsSpent);
+            let of_them = told.iter().filter(|(_, cause)| *cause == spent);
+            assert_eq!(of_them.count(), 1, "{told:?}");
+            assert_eq!(told.len(), cancels + 1, "{told:?}");
+        }
+    });
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Ends {
     /// The client breaks a rule.
