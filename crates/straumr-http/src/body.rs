@@ -34,7 +34,7 @@ impl Body {
     /// that drives the connection, and so can the drop of a reader whose request
     /// is over. Neither may block: least of all may it wait for another request of
     /// the same client, which can need this very connection or its place. See
-    /// [`Self::reader`] for one that blocks as it reads.
+    /// `Self::reader` for one that blocks as it reads.
     pub fn stream(reader: impl AsyncRead + Unpin + Send + 'static, length: Option<u64>) -> Self {
         Self {
             source: Source::Stream(Box::new(Guarded(Some(reader)))),

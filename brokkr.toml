@@ -443,10 +443,6 @@ message = "take the trust from test_trust in crates/straumr-tls/tests/support/tr
 # brokkr calls it stale. Name an item behind a feature as code, without a link.
 [lints]
 allow_exact = [
-    # `SystemClock`, without `blocking`.
-    "rustdoc::broken_intra_doc_links@crates/straumr-http/src/clock.rs",
-    # `Self::reader`, without `blocking`.
-    "rustdoc::broken_intra_doc_links@crates/straumr-http/src/body.rs",
     # `web::Next::run` and `web::Reply::into_reader`, without `web`.
     "rustdoc::broken_intra_doc_links@crates/straumr-server/src/events.rs",
     # `web::Body` and `web::Body::collect`, without `web`.

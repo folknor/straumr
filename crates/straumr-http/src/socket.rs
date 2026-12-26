@@ -571,6 +571,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "high-level-client")]
     fn queued_lookup_timeout_has_a_local_cause() {
         use crate::{BlockingClient, Config, ErrorKind, Request};
         let pool = DnsPool::new(std::num::NonZeroUsize::MIN);

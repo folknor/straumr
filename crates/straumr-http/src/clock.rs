@@ -28,7 +28,7 @@ impl Clock for SystemClock {
 }
 
 impl Driver {
-    /// The driver's own clock: [`SystemClock`], or that of the Tokio runtime
+    /// The driver's own clock: `SystemClock`, or that of the Tokio runtime
     /// this is called in.
     ///
     /// # Panics

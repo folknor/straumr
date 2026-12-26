@@ -47,7 +47,7 @@ to call them.
 
 Bench: N/A
 
-## TOOL-044 - Six pages are excused from the documentation step of the gate
+## TOOL-044 - Four pages are excused from the documentation step of the gate
 
 *Paths relative to `crates/`.*
 
@@ -56,7 +56,6 @@ missing feature takes away, and `[lints] allow_exact` in `brokkr.toml` excuses t
 when the step came in. An entry hides every broken link of its file, also a new one that breaks with all features on, until
 the release script finds it. The links, all fine with every feature:
 
-- `straumr-http/src/clock.rs`, `SystemClock`, and `straumr-http/src/body.rs`, `Self::reader`, in the sweep `http-tokio`.
 - `straumr-server/src/events.rs`, `crate::web::Next::run` and `crate::web::Reply::into_reader`, and
   `straumr-server/src/failure.rs`, `crate::web::Body` and `crate::web::Body::collect`, in `default`, `minimal` and `server-stub`.
 - `straumr-server/src/web/reply.rs`, `super::App::compress`, in `server-web`.
@@ -65,19 +64,5 @@ the release script finds it. The links, all fine with every feature:
 
 Move: name them as code without a link, and take the entry of each file out in the same change. That brokkr calls an entry
 stale is not enough to go by, and another broken link can keep it alive.
-
-Bench: N/A
-
-## TOOL-045 - The tests of straumr-http do not compile with `blocking` and without `high-level-client`
-
-*Met while checking two packages alone; paths relative to `crates/straumr-http/src/`.*
-
-The test module of `socket.rs` is `#[cfg(all(test, feature = "blocking"))]`, and `queued_lookup_timeout_has_a_local_cause`
-in it imports `BlockingClient`, `Config`, `ErrorKind` and `Request` from the crate root, which exist only with
-`high-level-client`. `brokkr check -p straumr-proxy -p straumr-http` meets it: the sweep `minimal` turns the default
-features off and straumr-proxy asks for `straumr-http/blocking` alone. The full gate does not, since another member of the
-workspace turns the feature on.
-
-Move: put that test behind both features.
 
 Bench: N/A
