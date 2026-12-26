@@ -19,7 +19,7 @@ use crate::tls::codec::{
     SignatureScheme, hs_type, read_handshake, validate_new_session_ticket,
 };
 use crate::tls::crypto::{
-    KeySchedule, Secret, SuiteParams, certificate_verify_content, finished_verify_data,
+    KeySchedule, Secret, SuiteParams, Transcript, certificate_verify_content, finished_verify_data,
     lookup_suite, tls_exporter, verify_signature,
 };
 use crate::tls::plan::ClientPlan;
@@ -139,9 +139,21 @@ enum CertificateAnswer {
     Under(SignatureScheme),
 }
 
+/// The offer and signing reservation handed to TLS 1.2. Only the first
+/// ClientHello is in the transcript, with no hash selected yet.
+pub(crate) struct SentHello {
+    pub(super) transcript: Transcript,
+    pub(super) random: Random,
+    pub(super) suites: Vec<CipherSuite>,
+    pub(super) groups: Vec<NamedGroup>,
+    pub(super) schemes: Vec<SignatureScheme>,
+    pub(super) extensions: Vec<ExtensionType>,
+    pub(super) signing_seed: Option<crate::tls::crypto::sign::SigningSeed>,
+}
+
 /// A TLS 1.3 client connection.
 pub struct ClientConnection {
-    pub(crate) signing_seed: Option<crate::tls::crypto::sign::SigningSeed>,
+    signing_seed: Option<crate::tls::crypto::sign::SigningSeed>,
     core: ConnectionCore,
     config: ClientConfig,
     server_name: Option<ReferenceName>,
@@ -207,10 +219,6 @@ pub struct ClientConnection {
     /// already-sent ClientHello to a TLS 1.2 engine. No alert is emitted and no
     /// state advances.
     downgrade_to_tls12: bool,
-    /// The exact ClientHello handshake-message bytes we emitted (header
-    /// included), retained so a 1.2 downgrade can seed the TLS 1.2 engine's
-    /// transcript with them without re-encoding.
-    sent_client_hello: Vec<u8>,
 }
 
 impl ClientConnection {
@@ -420,14 +428,9 @@ impl ClientConnection {
             certificate_request: Vec::new(),
             offer_tls12,
             downgrade_to_tls12: false,
-            sent_client_hello: Vec::new(),
         };
         let (hello, offered) = conn.build_client_hello(&[])?;
         conn.offered_extensions = offered;
-        // Retain the exact emitted ClientHello bytes so a TLS 1.2 downgrade can
-        // seed the 1.2 engine's transcript with them (the 1.2 server hashed
-        // these same bytes).
-        conn.sent_client_hello = hello.clone();
         conn.core.emit_handshake(&hello);
         Ok(conn)
     }
@@ -571,18 +574,26 @@ impl ClientConnection {
         )
     }
 
-    /// True once a ServerHello selecting TLS 1.2 has flagged a downgrade (only
-    /// possible when this client offered 1.2). The version-spanning front-end
-    /// then hands [`sent_client_hello`](Self::sent_client_hello) to a TLS 1.2
-    /// engine. No alert is emitted and no state advances when this is set.
     pub(crate) fn downgrade_requested(&self) -> bool {
         self.downgrade_to_tls12
     }
 
-    /// The exact ClientHello handshake-message bytes this engine emitted -
-    /// used to seed a TLS 1.2 engine's transcript on downgrade.
-    pub(crate) fn sent_client_hello(&self) -> &[u8] {
-        &self.sent_client_hello
+    /// Take the original offer once, only after a TLS 1.2 selection. A retry
+    /// commits us to TLS 1.3 before it can rewrite the transcript.
+    pub(crate) fn take_downgrade(&mut self) -> Option<SentHello> {
+        if !self.downgrade_requested() {
+            return None;
+        }
+        self.downgrade_to_tls12 = false;
+        Some(SentHello {
+            transcript: core::mem::replace(&mut self.core.transcript, Transcript::new()),
+            random: self.client_random,
+            suites: core::mem::take(&mut self.offered_suites),
+            groups: core::mem::take(&mut self.offered_groups),
+            schemes: core::mem::take(&mut self.config.plan.schemes),
+            extensions: core::mem::take(&mut self.offered_extensions),
+            signing_seed: self.signing_seed.take(),
+        })
     }
 
     pub(crate) fn queued_close_notify(&self) -> bool {
@@ -1410,6 +1421,54 @@ mod tests {
             c.expect_empty()?;
             self.on_encrypted_extensions(kind, body, raw)
         }
+    }
+
+    #[test]
+    fn downgrade_moves_the_original_transcript_and_wire_offer_once() {
+        let mut rng = crate::test_util::drbg(b"handoff", b"nonce");
+        let config = ClientConfig::trusting(RootCertStore::new()).spanning();
+        let mut client = ClientConnection::new(config, host("example.com"), &mut rng).unwrap();
+        assert!(client.take_downgrade().is_none());
+        let original = client.core.transcript.buffered_bytes().as_ptr();
+        let out = client.write_tls();
+        let wire = read_record(&out).unwrap().unwrap().fragment;
+        let mut cursor = ReadCursor::new(wire);
+        let (kind, body) = read_handshake(&mut cursor).unwrap();
+        assert_eq!(kind, hs_type::CLIENT_HELLO);
+        cursor.expect_empty().unwrap();
+        let ch = ClientHello::decode(body).unwrap();
+
+        let raw = ServerHello {
+            random: [0x11; 32],
+            session_id: Vec::new(),
+            cipher_suite: CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+            extensions: Vec::new(),
+        }
+        .encode();
+        let (kind, body) = read_handshake(&mut ReadCursor::new(&raw)).unwrap();
+        client.on_server_hello(kind, body, &raw).unwrap();
+        let hello = client.take_downgrade().unwrap();
+        assert!(client.take_downgrade().is_none());
+        assert_eq!(hello.transcript.buffered_bytes().as_ptr(), original);
+        assert_eq!(hello.transcript.buffered_bytes(), wire);
+        assert_eq!(hello.random, ch.random);
+        assert_eq!(hello.suites, ch.cipher_suites);
+        let find = |ty| ext::find(&ch.extensions, ty).unwrap();
+        assert_eq!(
+            hello.groups,
+            ext::parse_supported_groups(find(ExtensionType::SUPPORTED_GROUPS)).unwrap()
+        );
+        assert_eq!(
+            hello.schemes,
+            ext::parse_signature_algorithms(find(ExtensionType::SIGNATURE_ALGORITHMS)).unwrap()
+        );
+        assert!(
+            hello
+                .extensions
+                .iter()
+                .copied()
+                .eq(ch.extensions.iter().map(|(ty, _)| *ty))
+        );
     }
 
     #[test]

@@ -228,9 +228,6 @@ pub(super) struct ClientSelector {
     committed_tls13: bool,
     /// The 1.2 engine's configuration, until a downgrade spends it.
     downgrade: Option<Downgrade>,
-    /// The exact ClientHello handshake-message bytes the 1.3 engine emitted -
-    /// used to seed the 1.2 engine's transcript on downgrade.
-    sent_ch: Vec<u8>,
     /// Server bytes received before the version is decided; replayed into the
     /// 1.2 engine on downgrade so it sees the full flight from offset 0.
     recv_buffer: Vec<u8>,
@@ -238,14 +235,10 @@ pub(super) struct ClientSelector {
 
 impl ClientSelector {
     pub(super) fn new(tls13: ClientConnection, downgrade: Downgrade) -> Self {
-        // The hybrid ClientHello was emitted at construction; capture it to
-        // seed the 1.2 engine on downgrade.
-        let sent_ch = tls13.sent_client_hello().to_vec();
         Self {
             engine: ClientEngine::Tls13(Box::new(tls13)),
             committed_tls13: false,
             downgrade: Some(downgrade),
-            sent_ch,
             recv_buffer: Vec::new(),
         }
     }
@@ -324,13 +317,13 @@ impl SessionEngine for ClientSelector {
             }
             return Err(error);
         }
-        if c.downgrade_requested() {
+        if let Some(hello) = c.take_downgrade() {
             straumr_diagnostics::report!(straumr_diagnostics::Event::TlsServerSelected12);
             // Server selected TLS 1.2: build a 1.2 engine adopting our sent
             // ClientHello, then replay the full buffered server flight into
             // it. It is installed even if the replay fails, with its alert.
             let downgrade = self.downgrade.take().ok_or(Error::InappropriateState)?;
-            let adopted = downgrade.adopt(&self.sent_ch, c.signing_seed.take());
+            let adopted = downgrade.adopt(hello);
             let mut t12 = Box::new(adopted.inspect_err(|error| self.abort(error.alert()))?);
             let mut buffered = core::mem::take(&mut self.recv_buffer);
             buffered.extend_from_slice(wire);

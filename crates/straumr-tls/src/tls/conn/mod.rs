@@ -12,7 +12,7 @@ mod server;
 mod server12;
 
 pub(crate) use client::ClientConfig;
-pub(crate) use client::ClientConnection;
+pub(crate) use client::{ClientConnection, SentHello};
 pub(crate) use client12::ClientConfig12;
 pub(crate) use client12::ClientConnection12;
 pub(crate) use opening::Opening;

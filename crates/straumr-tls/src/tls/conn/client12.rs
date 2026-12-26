@@ -370,74 +370,37 @@ impl ClientConnection12 {
         Ok(conn)
     }
 
-    /// Builds a TLS 1.2 client that ADOPTS a ClientHello already sent by a TLS
-    /// 1.3 client engine (version-spanning downgrade): the handshake resumes at
-    /// `WaitServerHello` with our transcript seeded by the exact `sent_ch`
-    /// bytes - no second ClientHello is built or sent. `sent_ch` is the full
-    /// ClientHello handshake message (`type ‖ u24 len ‖ body`).
-    ///
-    /// The offered cipher suites and `client_random` are recovered from
-    /// `sent_ch` (so the server's suite choice validates against what was
-    /// actually advertised); fresh ECDHE keypairs are generated for the classic
-    /// curves (the 1.2 ECDHE keys never appear in the ClientHello, so they need
-    /// not match anything sent). Extended Master Secret is treated as offered -
-    /// the hybrid ClientHello always carries it.
+    /// Resume at ServerHello with the hybrid offer and its exact transcript.
+    /// TLS 1.2 sends its ECDHE key only in ClientKeyExchange, so generate
+    /// fresh keys for the advertised curves this engine can complete.
     pub(crate) fn adopt_sent_client_hello<R: RngCore + straumr_crypto::rng::CryptoRng>(
         config: ClientConfig12,
         server_name: Option<ReferenceName>,
-        sent_ch: &[u8],
-        signing_seed: Option<crate::tls::crypto::sign::SigningSeed>,
+        hello: super::SentHello,
         rng: &mut R,
     ) -> Result<Self, Error> {
-        // Strip the 4-byte handshake header and decode the ClientHello body.
-        if sent_ch.len() < 4 || sent_ch[0] != hs_type::CLIENT_HELLO {
-            return Err(Error::Decode);
-        }
-        let body_len =
-            ((sent_ch[1] as usize) << 16) | ((sent_ch[2] as usize) << 8) | (sent_ch[3] as usize);
-        if sent_ch.len() < 4 + body_len {
-            return Err(Error::Decode);
-        }
-        let ch = ClientHello::decode(&sent_ch[4..4 + body_len])?;
-        // The dual-version builder must offer EMS just like our own builder.
-        if ext::find(&ch.extensions, ExtensionType::EXTENDED_MASTER_SECRET).is_none() {
+        let super::SentHello {
+            transcript,
+            random: client_random,
+            suites: mut offered_suites,
+            mut groups,
+            schemes: offered_sig_schemes,
+            extensions,
+            signing_seed,
+        } = hello;
+        if !extensions.contains(&ExtensionType::EXTENDED_MASTER_SECRET) {
             return Err(Error::IllegalParameter);
         }
-        let client_random = ch.random;
-        let offered_sig_schemes = ext::find(&ch.extensions, ExtensionType::SIGNATURE_ALGORITHMS)
-            .map(ext::parse_signature_algorithms)
-            .transpose()?
-            .unwrap_or_default();
-        let offered_ocsp = ext::find(&ch.extensions, ExtensionType::STATUS_REQUEST).is_some();
-        // Keep the offered suites the (hybrid) ClientHello actually carried,
-        // filtered to those this 1.2 engine recognises - so the server's pick
-        // validates against the real advertisement.
-        let offered_suites: Vec<CipherSuite> = ch
-            .cipher_suites
-            .iter()
-            .copied()
-            .filter(|s| lookup_tls12(*s).is_some())
-            .collect();
-        // The ECDHE curves the sent hello advertised that this engine can
-        // complete: the 1.2 server selects its group from the hello's
-        // `supported_groups` in ServerKeyExchange, and the pick is validated
-        // against that real advertisement (as the suite is), not against a
-        // list of this engine's own.
-        let groups: Vec<NamedGroup> =
-            match ext::find(&ch.extensions, ExtensionType::SUPPORTED_GROUPS) {
-                Some(body) => ext::parse_supported_groups(body)?
-                    .into_iter()
-                    .filter(|&g| {
-                        crate::tls::NamedGroup::from_wire(g)
-                            .is_some_and(crate::tls::NamedGroup::in_tls12)
-                    })
-                    .collect(),
-                None => Vec::new(),
-            };
-
+        let offered_ocsp = extensions.contains(&ExtensionType::STATUS_REQUEST);
+        // Validate the server's choices against the TLS 1.2 subset of the
+        // actual advertisement, which can differ from a pinned 1.2 offer.
+        offered_suites.retain(|s| lookup_tls12(*s).is_some());
+        groups.retain(|&g| {
+            crate::tls::NamedGroup::from_wire(g).is_some_and(crate::tls::NamedGroup::in_tls12)
+        });
         let ephemerals = Ephemerals::try_generate(rng, &groups)?;
 
-        let mut conn = ClientConnection12 {
+        Ok(ClientConnection12 {
             signing_seed,
             config,
             server_name,
@@ -445,7 +408,7 @@ impl ClientConnection12 {
             // Nothing queued: the 1.3 engine already sent the ClientHello.
             rec: Records12::new(),
             hello_request_warned: false,
-            transcript: Transcript::new(),
+            transcript,
             ephemerals: Some(ephemerals),
             client_random,
             offered_suites,
@@ -463,12 +426,7 @@ impl ClientConnection12 {
             ems_negotiated: false,
             server_echoed_ocsp_staple: false,
             peer_ocsp_response: None,
-        };
-        // Seed the transcript with the EXACT bytes the 1.3 engine sent (the
-        // 1.2 server hashed these same bytes). The hash alg stays unpinned
-        // until ServerHello selects the suite - `Transcript` buffers raw bytes.
-        conn.transcript.update(sent_ch);
-        Ok(conn)
+        })
     }
 
     /// Builds the ClientHello with all the TLS-1.2-required extensions.

@@ -195,24 +195,14 @@ pub(super) struct Downgrade {
 impl Downgrade {
     /// A TLS 1.2 client that adopts an already-sent (hybrid) ClientHello. No
     /// new ClientHello is emitted; the engine resumes at `WaitServerHello`
-    /// with the transcript seeded by `sent_ch`.
-    pub(super) fn adopt(
-        self,
-        sent_ch: &[u8],
-        signing_seed: Option<super::super::crypto::sign::SigningSeed>,
-    ) -> Result<conn::ClientConnection12, Error> {
+    /// with the original transcript.
+    pub(super) fn adopt(self, hello: conn::SentHello) -> Result<conn::ClientConnection12, Error> {
         let Downgrade {
             config,
             server_name,
             mut rng,
         } = self;
-        conn::ClientConnection12::adopt_sent_client_hello(
-            config,
-            server_name,
-            sent_ch,
-            signing_seed,
-            &mut rng,
-        )
+        conn::ClientConnection12::adopt_sent_client_hello(config, server_name, hello, &mut rng)
     }
 }
 
