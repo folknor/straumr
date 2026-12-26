@@ -109,12 +109,6 @@ pub(crate) const MAX_CLIENT_HELLO: usize = 64 * 1024;
 /// version and include the rest of the server flight.
 pub(crate) const MAX_HS_PEEK: usize = 64 * 1024;
 
-// Even one handshake byte per record, plus the permitted warning alerts
-// and the remainder of the final plaintext record, fits in the replay buffer.
-pub(crate) const MAX_CLIENT_HELLO_WIRE: usize = MAX_CLIENT_HELLO * (1 + RECORD_HEADER_LEN)
-    + MAX_QUIET_MESSAGES as usize * (2 + RECORD_HEADER_LEN)
-    + MAX_PLAINTEXT_FRAGMENT;
-
 /// Upper bound on a HelloRetryRequest `cookie` we are willing to echo in the
 /// retry ClientHello (RFC 8446 §4.2.2). The wire vector allows up to 2^16-1
 /// bytes, but the cookie has to fit *inside* CH2 alongside the key shares. A
@@ -240,7 +234,16 @@ fn published_limits_match_the_engines() {
     assert!(connection.contains(&format!("queue past {output}")));
     assert!(connection.contains(&format!("{} updates", MAX_CONSECUTIVE_KEY_UPDATES + 1)));
     let hello = MAX_CLIENT_HELLO / 1024;
-    assert!(include_str!("peek.rs").contains(&format!("{hello} KiB limit")));
+    let peek = include_str!("peek.rs");
+    assert!(peek.contains(&format!("{hello} KiB limit")));
+    // The longest buffer without a complete hello, by the rules of `Opening`: alerts, a byte
+    // of the hello in each record, and a last record without its end. It is just short of this.
+    let wire = usize::from(events) * (RECORD_HEADER_LEN + 2)
+        + MAX_CLIENT_HELLO * (RECORD_HEADER_LEN + 1)
+        + MAX_PLAINTEXT_FRAGMENT;
+    assert_eq!(wire % 1024, 0);
+    assert!(peek.contains(&format!("{} KiB or more", wire / 1024)));
+    assert!(handbook.contains(&format!("can approach {} KiB", wire / 1024)));
     let identity = include_str!("identity.rs");
     assert!(identity.contains(&format!("{certificates} certificates")));
     assert!(identity.contains(&format!("{} KiB", MAX_HANDSHAKE_REASSEMBLY / 1024)));

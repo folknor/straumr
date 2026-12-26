@@ -175,6 +175,183 @@ fn a_failure_behind_the_hello_has_one_answer() {
     assert_eq!(out[out.len() - 2..], [2, 10]);
 }
 
+/// A handshake message in records with at most `size` bytes of it.
+fn cut(message: &[u8], size: usize) -> Vec<u8> {
+    let records = message.chunks(size);
+    records
+        .flat_map(|part| record(ContentType::Handshake, part))
+        .collect()
+}
+
+/// The first hello of a client, without its record header.
+fn first_hello(client: &mut Connection) -> Vec<u8> {
+    let hello = client.pop();
+    assert_eq!(
+        hello.len(),
+        5 + usize::from(u16::from_be_bytes([hello[3], hello[4]]))
+    );
+    hello[5..].to_vec()
+}
+
+/// One that repeats an extension.
+fn repetitive_hello() -> Vec<u8> {
+    use crate::tls::codec::{CipherSuite, ClientHello, ExtensionType};
+    let hello = ClientHello {
+        legacy_version: 0x0303,
+        random: [7; 32],
+        session_id: Vec::new(),
+        cipher_suites: vec![CipherSuite(0x1301)],
+        extensions: vec![(ExtensionType::PADDING, Vec::new()); 2],
+    };
+    hello.encode()
+}
+
+/// The hello is judged before what its last record has behind it.
+#[test]
+fn what_is_behind_the_hello_is_judged_last() {
+    const TOO_LONG: [u8; 4] = [1, 0, 0xff, 0xfd];
+    let handshake = |message: &[u8]| record(ContentType::Handshake, message);
+    let old = first_hello(&mut client(&[TLSv1_2]));
+    let new = first_hello(&mut client(&[TLSv1_3]));
+    let mut foreign = handshake(&[&old[..], &TOO_LONG].concat());
+    foreign[1] = 4;
+    for (wire, readable, error, code) in [
+        (
+            handshake(&[&[2, 0, 0, 0][..], &TOO_LONG].concat()),
+            false,
+            Error::UnexpectedMessage,
+            10,
+        ),
+        (
+            handshake(&[&repetitive_hello()[..], &TOO_LONG].concat()),
+            false,
+            Error::IllegalParameter,
+            47,
+        ),
+        (foreign, true, Error::UnsupportedVersion, 70),
+        (
+            handshake(&[&old[..], &TOO_LONG].concat()),
+            true,
+            Error::Decode,
+            50,
+        ),
+        (
+            handshake(&[&new[..], &TOO_LONG].concat()),
+            true,
+            Error::Decode,
+            50,
+        ),
+        // RFC 8446 §5.1: a change of keys follows the hello, and not one byte comes between.
+        (
+            handshake(&[&new[..], &[1]].concat()),
+            true,
+            Error::UnexpectedMessage,
+            10,
+        ),
+    ] {
+        let peeked = ClientHelloPeeker::default().feed(&wire);
+        assert_eq!(peeked, crate::tls::peek_client_hello(&wire));
+        if readable {
+            assert!(matches!(peeked, Ok(Some(_))));
+        } else {
+            assert_eq!(peeked, Err(error.clone()));
+        }
+        assert_eq!(ends(BOTH, &wire), (error, vec![[2, code]]));
+    }
+
+    // In a record of its own the same byte comes after the change.
+    let mut server = server(BOTH);
+    server.feed(&handshake(&new)).unwrap();
+    assert_eq!(server.feed(&handshake(&[1])), Err(Error::UnexpectedMessage));
+    assert_eq!(server.negotiated_version(), Some(TLSv1_3));
+
+    // TLS 1.2 goes on in plaintext, and no byte is lost on the way there.
+    let mut server = self::server(BOTH);
+    server
+        .feed(&handshake(&[&old[..], &[2, 0]].concat()))
+        .unwrap();
+    assert_eq!(server.negotiated_version(), Some(TLSv1_2));
+    server.feed(&handshake(&[0])).unwrap();
+    assert_eq!(server.feed(&handshake(&[0])), Err(Error::UnexpectedMessage));
+}
+
+/// RFC 8446 §5.1 ignores the version of a record, and RFC 5246 appendix E.1 takes any that
+/// begins with 3. Which holds shows at the end of the hello, for all of its records.
+#[test]
+fn the_major_version_of_an_early_record_is_judged_by_the_version_chosen() {
+    for size in [1, 100] {
+        for (version, foreign_is_fine) in [(TLSv1_2, false), (TLSv1_3, true)] {
+            let message = first_hello(&mut client(&[version]));
+            let hello = cut(&message, size);
+            let last = hello.len() - (message.len() - 1) % size - 1 - 5;
+            let wire = [alert(CANCELED), hello].concat();
+            for at in [0, 7, 7 + 5 + size, 7 + last] {
+                let mut wire = wire.clone();
+                assert_eq!(wire[at + 1], 3);
+                wire[at + 1] = 4;
+                if foreign_is_fine {
+                    let mut server = server(BOTH);
+                    server.feed(&wire).unwrap();
+                    assert_eq!(server.negotiated_version(), Some(version));
+                } else {
+                    let expected = (Error::UnsupportedVersion, vec![[2, 70]]);
+                    assert_eq!(ends(BOTH, &wire), expected);
+                }
+            }
+        }
+    }
+    // The record behind it has the rule of an engine that has its hello.
+    let mut wire = first_hello(&mut client(&[TLSv1_2]));
+    wire = cut(&wire, usize::MAX);
+    wire.extend([22, 4, 3, 0, 1, 16]);
+    let mut server = server(BOTH);
+    assert_eq!(server.feed(&wire), Err(Error::IllegalParameter));
+    assert_eq!(server.negotiated_version(), Some(TLSv1_2));
+}
+
+/// The engine goes on with the count of what was passed over before it was there.
+#[test]
+fn alerts_ahead_of_the_hello_count_for_the_engine() {
+    let most = usize::from(MAX_QUIET_MESSAGES);
+    let flood = (Error::PeerFlood, vec![[2, 47]]);
+    for (version, next) in [
+        (TLSv1_2, record(ContentType::Handshake, &[16, 0, 0, 0])),
+        (TLSv1_3, record(ContentType::ChangeCipherSpec, &[1])),
+    ] {
+        let hello = cut(&first_hello(&mut client(&[version])), usize::MAX);
+        assert_eq!(
+            ends(
+                BOTH,
+                &[alert(CANCELED).repeat(most), hello.clone()].concat()
+            ),
+            flood
+        );
+        let mut server = server(BOTH);
+        server
+            .feed(&[alert(CANCELED).repeat(most - 1), hello].concat())
+            .unwrap();
+        assert_eq!(server.negotiated_version(), Some(version));
+        assert_eq!(server.feed(&next), Err(Error::PeerFlood));
+    }
+    // One that cannot be read is no message to count.
+    let hello = cut(&repetitive_hello(), usize::MAX);
+    let wire = [alert(CANCELED).repeat(most), hello].concat();
+    assert_eq!(ends(BOTH, &wire), (Error::IllegalParameter, vec![[2, 47]]));
+}
+
+/// The version stays known, and the flight for the hello is not sent any more.
+#[test]
+fn an_alert_in_the_read_of_the_hello_leaves_nothing_to_say() {
+    for version in [TLSv1_2, TLSv1_3] {
+        let hello = cut(&first_hello(&mut client(&[version])), 1);
+        let mut server = server(BOTH);
+        let error = server.feed(&[hello, alert([2, 40])].concat());
+        assert_eq!(error, Err(Error::AlertReceived(A::HandshakeFailure)));
+        assert_eq!(server.negotiated_version(), Some(version));
+        assert!(server.pop().is_empty());
+    }
+}
+
 #[test]
 fn a_partial_hello_has_no_negotiated_version() {
     for versions in [&[TLSv1_2][..], &[TLSv1_3], BOTH] {
@@ -197,8 +374,8 @@ fn a_partial_hello_has_no_negotiated_version() {
 
 #[test]
 fn a_closed_selector_only_drains_its_goodbye() {
-    let hello = client(BOTH).pop();
-    for prefix in [0, 5] {
+    let hello = cut(&first_hello(&mut client(BOTH)), 1);
+    for prefix in [0, 5, 1000, hello.len() - 1] {
         let mut server = server(BOTH);
         server.feed(&hello[..prefix]).unwrap();
         assert!(matches!(server.drive(), Ok(Step::WantRead)));
@@ -211,6 +388,13 @@ fn a_closed_selector_only_drains_its_goodbye() {
             Err(Error::InappropriateState)
         );
         assert_eq!(server.negotiated_version(), None);
+
+        let mut server = self::server(BOTH);
+        server.feed(&hello[..prefix]).unwrap();
+        server.abort_with_alert(A::InternalError);
+        assert_eq!(answers(&mut server), [[2, 80]]);
+        let more = server.feed(&hello[prefix..]);
+        assert_eq!(more, Err(Error::InappropriateState));
     }
 }
 

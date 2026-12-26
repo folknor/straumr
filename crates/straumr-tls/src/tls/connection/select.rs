@@ -1,15 +1,18 @@
 //! The two version selectors: what a version-spanning connection is before
 //! the peer's first hello decides between TLS 1.2 and 1.3. Each builds the
-//! one matching engine, replays what it buffered into it, and hands it to
-//! the facade through [`SessionEngine::resolve`]; from then on the facade
-//! drives that engine directly.
+//! one matching engine and hands it to the facade through
+//! [`SessionEngine::resolve`]; from then on the facade drives that engine
+//! directly. A server's engine takes over what was read of the hello, and a
+//! client's 1.2 engine has the server's bytes replayed into it.
 
 use crate::signature_registry::SignatureScheme;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use super::super::conn::{ClientConnection, ServerConnection, ServerConnection12};
+use super::super::conn::{
+    ClientConnection, Opening, RecordBuffers, ServerConnection, ServerConnection12,
+};
 use super::super::error::{AlertDescription, Error};
 use super::super::limits::MAX_HS_PEEK;
 use super::super::version::ProtocolVersion;
@@ -27,18 +30,19 @@ pub(super) struct PendingServer {
 
 /// Deferred server for a configuration whose version range spans TLS 1.2
 /// and 1.3. `Connection::server` runs before any ClientHello exists, so the
-/// engine cannot be chosen from the configuration alone. This buffers the
-/// opening bytes, peeks the first ClientHello's `supported_versions` (RFC
-/// 8446 §4.1.1 / Appendix D.1), then builds the ONE matching engine and
-/// replays the buffered bytes into it. Exactly one engine is ever built.
+/// engine cannot be chosen from the configuration alone. This reads the first
+/// ClientHello, looks at its `supported_versions` (RFC 8446 §4.1.1 / Appendix
+/// D.1), then builds the ONE matching engine, which goes on where this
+/// stopped. Exactly one engine is ever built.
+///
+/// Whoever connects can leave it waiting here, so it keeps what an engine
+/// would: the message, however many records that came in, and the bytes of a
+/// record that is not all there.
 pub(super) struct ServerSelector {
-    /// Raw wire bytes received before the version was resolved.
-    buffered: Vec<u8>,
-    /// Incremental ClientHello reassembly over `buffered`. Keeps a cursor so
-    /// each wire byte is parsed once regardless of how the transport segments
-    /// them (re-scanning from offset 0 on every `feed` is quadratic in the
-    /// record count).
-    peeker: super::super::peek::ClientHelloPeeker,
+    /// Received bytes that `opening` has not read: less than a record, once
+    /// `feed` is through.
+    unread: Vec<u8>,
+    opening: Opening,
     /// The shared engine configurations the selected engine is built from,
     /// and its entropy; taken on resolution, and dropped by a close or an
     /// abort that comes first.
@@ -54,8 +58,8 @@ pub(super) struct ServerSelector {
 impl ServerSelector {
     pub(super) fn new(pending: PendingServer) -> Self {
         Self {
-            buffered: Vec::new(),
-            peeker: super::super::peek::ClientHelloPeeker::default(),
+            unread: Vec::new(),
+            opening: Opening::default(),
             pending: Some(pending),
             resolved: None,
             early_out: Vec::new(),
@@ -63,29 +67,42 @@ impl ServerSelector {
         }
     }
 
-    /// Whether the client offers TLS 1.3, or `None` as long as its hello is incomplete.
+    /// Whether the client offers TLS 1.3, and the buffers for the engine that
+    /// it then has, or `None` as long as its hello is incomplete.
     ///
-    /// The peeker bounds the declared message and the records through its
-    /// last fragment. A read may also carry early data for the selected engine.
-    fn decide(&mut self) -> Result<Option<bool>, Error> {
-        match self.peeker.decode(&self.buffered)? {
-            Some(ch) => super::super::peek::client_hello_offers_tls13(&ch).map(Some),
-            None => Ok(None),
+    /// What is behind the hello in its last record is looked at last of all. An
+    /// engine that reads the records itself comes to it after the record
+    /// version, and nothing may depend on it before the hello decodes.
+    fn decide(&mut self) -> Result<Option<(bool, RecordBuffers)>, Error> {
+        let Some(hello) = self.opening.read(&self.unread)? else {
+            self.opening.compact(&mut self.unread);
+            return Ok(None);
+        };
+        let offers13 = super::super::peek::client_hello_offers_tls13(&hello)?;
+        if !offers13 {
+            self.opening.check_tls12_records()?;
         }
+        let opening = core::mem::take(&mut self.opening);
+        let io = opening.into_buffers(core::mem::take(&mut self.unread))?;
+        Ok(Some((offers13, io)))
     }
 
-    /// Builds the one matching engine and replays the buffered bytes into it.
-    /// The engine is installed even when the replay fails: from here on it owns
+    /// Builds the one matching engine over what was read and has it go on.
+    /// The engine is installed even when that fails: from here on it owns
     /// every failure and the alert it queued.
-    fn resolve_to(&mut self, pending: PendingServer, offers13: bool) -> Result<(), Error> {
+    fn resolve_to(
+        &mut self,
+        pending: PendingServer,
+        offers13: bool,
+        io: RecordBuffers,
+    ) -> Result<(), Error> {
         let PendingServer { tls13, tls12, rng } = pending;
-        let buffered = core::mem::take(&mut self.buffered);
         let mut engine: Box<dyn SessionEngine> = if offers13 {
-            Box::new(ServerConnection::new(tls13, rng))
+            Box::new(ServerConnection::opened(tls13, rng, io))
         } else {
-            Box::new(ServerConnection12::new(tls12, rng))
+            Box::new(ServerConnection12::opened(tls12, rng, io))
         };
-        let r = engine.feed(&buffered);
+        let r = engine.feed(&[]);
         self.resolved = Some(engine);
         r
     }
@@ -93,8 +110,8 @@ impl ServerSelector {
     /// Ends the selection: no engine is ever built and nothing further is processed.
     fn end(&mut self) {
         self.pending = None;
-        self.buffered = Vec::new();
-        self.peeker = super::super::peek::ClientHelloPeeker::default();
+        self.unread = Vec::new();
+        self.opening = Opening::default();
     }
 
     /// The same, with `alert` queued as a plaintext record.
@@ -142,12 +159,12 @@ impl SessionEngine for ServerSelector {
         if self.pending.is_none() {
             return Err(Error::InappropriateState);
         }
-        self.buffered.extend_from_slice(wire);
+        self.unread.extend_from_slice(wire);
         match self.decide() {
             Ok(None) => Ok(()),
-            Ok(Some(offers13)) => {
+            Ok(Some((offers13, io))) => {
                 let pending = self.pending.take().ok_or(Error::InappropriateState)?;
-                self.resolve_to(pending, offers13)
+                self.resolve_to(pending, offers13, io)
             }
             // The client has ended it, and an alert is not answered.
             Err(error @ Error::AlertReceived(_)) => {

@@ -1,0 +1,109 @@
+//! What a server reads before it knows which version is spoken: the plaintext records as
+//! far as the end of the first ClientHello.
+use super::records::{HandshakeReassembly, ReceiveBudget, RecordBuffers};
+use crate::tls::codec::{
+    ClientHello, InboundAlertPolicy, MAX_PLAINTEXT_FRAGMENT, read_record_with_max,
+};
+use crate::tls::{Alert, ContentType, Error};
+use alloc::vec::Vec;
+
+/// Reads the records in front of a buffer that grows by appending, each once.
+///
+/// It keeps the message and none of the records, so whoever owns the buffer may drop what
+/// was read ([`compact`](Self::compact)). A hello can be cut into records of a byte each and
+/// takes six times its length then. The engine of the version it chooses goes on where this
+/// stopped ([`into_buffers`](Self::into_buffers)), as if it had read it all itself.
+#[derive(Default)]
+pub(crate) struct Opening {
+    /// How much of the buffer was read, in whole records.
+    at: usize,
+    /// Nothing but the first message.
+    hello: HandshakeReassembly,
+    /// How many bytes the last record that was read has behind that message.
+    behind: usize,
+    /// Charged for the alerts passed over. The hello is charged by the engine that takes it.
+    budget: ReceiveBudget,
+    /// One of the records had another major version than 3. That is nothing to TLS 1.3 (RFC
+    /// 8446 §5.1), and TLS 1.2 refuses it (RFC 5246 appendix E.1).
+    foreign_major: bool,
+    /// Work counter.
+    #[cfg(test)]
+    pub(crate) records: usize,
+}
+
+impl Opening {
+    /// Goes on in `wire`, whose front is what the last call had. `Ok(None)` while the hello is
+    /// incomplete. An incomplete record is looked at again by the next call, which costs its
+    /// header alone.
+    ///
+    /// What cannot open a connection is an error: a record of another kind, a zero-length
+    /// fragment, a message that is not a ClientHello, or an alert that ends the connection.
+    /// Bytes behind the hello are not judged.
+    pub(crate) fn read(&mut self, wire: &[u8]) -> Result<Option<ClientHello>, Error> {
+        loop {
+            if let Some(message) = self.hello.first() {
+                return ClientHello::decode(&message[4..]).map(Some);
+            }
+            // Nothing is encrypted yet, so no record has room for a tag.
+            let rest = wire.get(self.at..).ok_or(Error::InappropriateState)?;
+            let Some(record) = read_record_with_max(rest, MAX_PLAINTEXT_FRAGMENT)? else {
+                return Ok(None);
+            };
+            match record.content_type {
+                // Inside of a handshake message no other record may come (RFC 8446 §5.1).
+                ContentType::Alert if self.hello.is_empty() => {
+                    let alert = Alert::decode(record.fragment)?;
+                    if let Some(description) = InboundAlertPolicy::ends_unversioned(alert) {
+                        return Err(Error::AlertReceived(description));
+                    }
+                    self.budget.control()?;
+                }
+                // RFC 8446 §5.1: implementations MUST NOT send zero-length handshake
+                // fragments. A peer could have us parse them forever.
+                ContentType::Handshake if !record.fragment.is_empty() => {
+                    self.behind = self.hello.push_client_hello(record.fragment)?.len();
+                    #[cfg(test)]
+                    {
+                        self.records += 1;
+                    }
+                }
+                _ => return Err(Error::UnexpectedMessage),
+            }
+            self.foreign_major |= record.version >> 8 != 3;
+            self.at += record.len;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn at(&self) -> usize {
+        self.at
+    }
+
+    /// Drops from `wire` what was read, while the hello is incomplete.
+    pub(crate) fn compact(&mut self, wire: &mut Vec<u8>) {
+        wire.drain(..self.at);
+        self.at = 0;
+    }
+
+    /// Whether TLS 1.2 takes the records of the hello.
+    pub(crate) fn check_tls12_records(&self) -> Result<(), Error> {
+        if self.foreign_major {
+            return Err(Error::UnsupportedVersion);
+        }
+        Ok(())
+    }
+
+    /// The buffers of an engine that has read the records of the hello and not looked at the
+    /// message yet. `wire` is what [`read`](Self::read) found it in, unchanged.
+    pub(crate) fn into_buffers(self, wire: Vec<u8>) -> Result<RecordBuffers, Error> {
+        let mut hs_pending = self.hello;
+        hs_pending.push(&wire[self.at - self.behind..self.at])?;
+        Ok(RecordBuffers {
+            inbuf: wire,
+            in_off: self.at,
+            hs_pending,
+            budget: self.budget,
+            ..RecordBuffers::default()
+        })
+    }
+}

@@ -277,6 +277,17 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection12<R> {
         }
     }
 
+    /// [`new`](Self::new), for a ClientHello that was read before its version was known.
+    pub(crate) fn opened(
+        config: alloc::sync::Arc<ServerConfig12>,
+        rng: R,
+        io: super::records::RecordBuffers,
+    ) -> Self {
+        let mut server = Self::new(config, rng);
+        server.rec.io = io;
+        server
+    }
+
     pub fn peer_certificates(&self) -> Option<&crate::tls::CertChain> {
         self.client_cert_chain.as_ref()
     }

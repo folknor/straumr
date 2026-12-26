@@ -11,7 +11,7 @@ use straumr_tls::tls::{
     ServerPolicy, Trust,
 };
 
-use straumr_test_support::{Counting, allocations};
+use straumr_test_support::{Counting, allocations, measure};
 
 #[global_allocator]
 static GLOBAL: Counting = Counting;
@@ -86,6 +86,42 @@ fn one_way(
     plain.clear();
     assert!(to.recv_into(plain) == data.len(), "short read");
     assert!(plain[..] == *data, "wrong plaintext");
+}
+
+/// What a client that authenticates nothing can make a server keep: the hello that takes the
+/// most of it on the wire and never ends, one byte to a record, behind all the alerts that
+/// may precede one, with all but the end of a last record.
+#[test]
+fn test_an_endless_hello_is_kept_without_its_records() {
+    const HELLO: usize = 64 * 1024;
+    let mut wire = [21, 3, 1, 0, 2, 1, 90].repeat(1024);
+    let mut hello = vec![0; HELLO - 1];
+    hello[..4].copy_from_slice(&[1, 0, 0xff, 0xfc]);
+    for byte in hello {
+        wire.extend([22, 3, 1, 0, 1, byte]);
+    }
+    wire.extend([22, 3, 1, 0x40, 0]);
+    wire.resize(wire.len() + 16383, 0);
+
+    let (key, cert, _, _) = support::identity("p256");
+    let identity = Identity::new(vec![cert.to_der().to_vec()], key).unwrap();
+    for versions in [&[TLSv1_2][..], &[TLSv1_3], &[TLSv1_2, TLSv1_3]] {
+        let policy = ServerPolicy::public().versions(versions);
+        let config = ServerConfig::builder(policy, identity.clone());
+        let config = config.build().unwrap();
+        // As a driver reads, and all of it at once.
+        for size in [16 * 1024, wire.len()] {
+            let (_, held) = measure(|| {
+                let mut server = Connection::server(&config);
+                for part in wire.chunks(size) {
+                    assert_eq!(server.feed(part), Ok(part.len()));
+                }
+                assert_eq!(server.pending_output(), 0);
+            });
+            let held = held.peak_bytes;
+            assert!(held < 3 * HELLO, "{versions:?} by {size}: {held}");
+        }
+    }
 }
 
 #[test]

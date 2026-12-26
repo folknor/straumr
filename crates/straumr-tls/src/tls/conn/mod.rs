@@ -3,6 +3,7 @@
 mod client;
 mod client12;
 mod common;
+mod opening;
 pub(crate) mod peer;
 mod record12;
 mod record13;
@@ -14,8 +15,9 @@ pub(crate) use client::ClientConfig;
 pub(crate) use client::ClientConnection;
 pub(crate) use client12::ClientConfig12;
 pub(crate) use client12::ClientConnection12;
+pub(crate) use opening::Opening;
 // The buffer hand-over behind `Connection::pop_into` and `recv_into`.
-pub(crate) use records::{ReceiveBudget, drain_into};
+pub(crate) use records::{RecordBuffers, drain_into};
 pub(crate) use server::ServerConfig;
 pub(crate) use server::ServerConnection;
 pub(crate) use server12::ServerConfig12;

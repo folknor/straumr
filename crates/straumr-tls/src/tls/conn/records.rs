@@ -1,7 +1,7 @@
 //! Shared record buffers, receive budgets and handshake framing.
 use crate::tls::{
     Error,
-    codec::handshake_len,
+    codec::{handshake_len, hs_type},
     limits::{
         MAX_EMPTY_RECORDS, MAX_HANDSHAKE_REASSEMBLY, MAX_PENDING_OUTPUT, MAX_PENDING_PLAINTEXT,
         MAX_QUIET_MESSAGES,
@@ -185,17 +185,42 @@ impl HandshakeReassembly {
         Ok(())
     }
 
-    /// Removes one complete handshake message (`4 + u24` length), if one is
-    /// buffered. A length-claim beyond the cap is still read here, but it
-    /// never completes: [`push`](Self::push) refuses the bytes first.
-    pub(crate) fn pop(&mut self) -> Option<Vec<u8>> {
-        // push already validated every available header.
-        let Ok(Some(total)) = handshake_len(&self.0) else {
-            return None;
-        };
-        if self.0.len() < total {
-            return None;
+    /// Appends as much of `bytes` as belongs to a ClientHello that is the first message, and
+    /// returns the rest, which nothing here has looked at. The message is refused once its
+    /// header is there, if it is too long or another one.
+    ///
+    /// Only for a buffer that has at most the front of that message.
+    pub(super) fn push_client_hello<'a>(&mut self, mut bytes: &'a [u8]) -> Result<&'a [u8], Error> {
+        loop {
+            let end = match handshake_len(&self.0)? {
+                None => 4,
+                Some(_) if self.0[0] != hs_type::CLIENT_HELLO => {
+                    return Err(Error::UnexpectedMessage);
+                }
+                Some(total) => total,
+            };
+            debug_assert!(self.0.len() <= end, "more than the first message");
+            let missing = end.saturating_sub(self.0.len()).min(bytes.len());
+            if missing == 0 {
+                return Ok(bytes);
+            }
+            let (part, rest) = bytes.split_at(missing);
+            self.0.extend_from_slice(part);
+            bytes = rest;
         }
+    }
+
+    /// The first handshake message (`4 + u24` length), if it is complete. A
+    /// length-claim beyond the cap is still read here, but it never
+    /// completes: [`push`](Self::push) refuses the bytes first.
+    pub(super) fn first(&self) -> Option<&[u8]> {
+        // Every available header was validated when it was appended.
+        self.0.get(..handshake_len(&self.0).ok()??)
+    }
+
+    /// Removes the [`first`](Self::first) message.
+    pub(crate) fn pop(&mut self) -> Option<Vec<u8>> {
+        let total = self.first()?.len();
         Some(self.0.drain(..total).collect())
     }
 

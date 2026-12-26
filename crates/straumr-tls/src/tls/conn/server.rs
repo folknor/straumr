@@ -425,6 +425,17 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection<R> {
         }
     }
 
+    /// [`new`](Self::new), for a ClientHello that was read before its version was known.
+    pub(crate) fn opened(
+        config: alloc::sync::Arc<ServerConfig>,
+        rng: R,
+        io: super::records::RecordBuffers,
+    ) -> Self {
+        let mut server = Self::new(config, rng);
+        server.core.io = io;
+        server
+    }
+
     /// Emit a HelloRetryRequest (RFC 8446 §4.1.4) asking the client to retry
     /// CH with a `key_share` for `selected_group`. The current transcript
     /// already contains CH1 (the caller appended it before invoking this
