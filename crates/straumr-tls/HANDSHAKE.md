@@ -333,7 +333,8 @@ They decline renegotiation.
   whichever versions it speaks, and no history of the records. The buffer that
   the peeker is shown is the caller's and can approach 407 KiB before there is
   an answer. Handshake reassembly is bounded at 128 KiB and a chain at 64 certificates within
-  that byte budget. At most 4 MiB of plaintext may await collection.
+  that byte budget. Once the complete messages are processed, a connection keeps a buffer for
+  reassembly only while part of another waits. At most 4 MiB of plaintext may await collection.
 * The receiver permits 32 consecutive empty application records. A separate
   1,024-event budget covers empty records, alerts that end nothing, change_cipher_spec
   and every complete handshake message between nonempty application records. 64 key

@@ -125,6 +125,20 @@ struct PendingClientFlight {
     certificate: Vec<u8>,
 }
 
+/// What the server's `CertificateRequest` has us do. Settled when that arrives, since its
+/// list of algorithms can take most of 64 KiB and serves nothing else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CertificateAnswer {
+    /// There was none.
+    NotAsked,
+    /// No certificate of ours is configured, or its key signs under nothing on the list. We
+    /// say so with an empty `Certificate`.
+    Without,
+    /// Our `CertificateVerify` is under this, which is on the list as RFC 8446 §4.4.3
+    /// requires.
+    Under(SignatureScheme),
+}
+
 /// A TLS 1.3 client connection.
 pub struct ClientConnection {
     pub(crate) signing_seed: Option<crate::tls::crypto::sign::SigningSeed>,
@@ -178,16 +192,11 @@ pub struct ClientConnection {
     /// Populated from the server's `EncryptedExtensions`.
     alpn_negotiated: Option<Vec<u8>>,
 
-    /// mTLS: set when the server sent a `CertificateRequest` between EE and
-    /// its `Certificate`. Drives client-cert emission after server Finished.
-    cert_request_received: bool,
-    /// The body of that request, of which only one list is of use here.
+    /// mTLS: what to answer behind the server's Finished.
+    certificate_answer: CertificateAnswer,
+    /// The body of the `CertificateRequest`, of which only one list is of use here.
     #[cfg(test)]
     pub(crate) certificate_request: Vec<u8>,
-    /// The `signature_algorithms` the server's `CertificateRequest` offered
-    /// (RFC 8446 §4.3.2). Our `CertificateVerify` MUST use one of them
-    /// (§4.4.3); a configured client key that cannot is not presented.
-    cr_signature_algorithms: Vec<SignatureScheme>,
 
     /// When `true`, our ClientHello offered TLS 1.2 alongside 1.3, so a 1.2
     /// ServerHello triggers a downgrade (see `downgrade_to_tls12`) rather than
@@ -406,10 +415,9 @@ impl ClientConnection {
             peer_ocsp_responses: Vec::new(),
             peer_signature_scheme: None,
             alpn_negotiated: None,
-            cert_request_received: false,
+            certificate_answer: CertificateAnswer::NotAsked,
             #[cfg(test)]
             certificate_request: Vec::new(),
-            cr_signature_algorithms: Vec::new(),
             offer_tls12,
             downgrade_to_tls12: false,
             sent_client_hello: Vec::new(),
@@ -1061,12 +1069,16 @@ impl ClientConnection {
             // server `Certificate` in the handshake flow. A second one here
             // is a protocol violation - reject it like any other unexpected
             // message rather than letting it grow the transcript.
-            if self.cert_request_received {
+            if self.certificate_answer != CertificateAnswer::NotAsked {
                 return Err(Error::UnexpectedMessage);
             }
             let cr = super::peer::parse_certificate_request_13(body)?;
-            self.cr_signature_algorithms = cr.signature_algorithms;
-            self.cert_request_received = true;
+            let identity = self.config.common.identity.as_deref();
+            self.certificate_answer = identity
+                .and_then(|identity| {
+                    identity.negotiate(ProtocolVersion::TLSv1_3, &cr.signature_algorithms)
+                })
+                .map_or(CertificateAnswer::Without, CertificateAnswer::Under);
             #[cfg(test)]
             self.certificate_request.extend_from_slice(body);
             self.core.transcript.update(raw);
@@ -1223,16 +1235,15 @@ impl ClientConnection {
         self.core
             .install_application(read, inbound_limit, traffic)?;
 
-        if !self.cert_request_received {
-            return self.finish_client_flight();
-        }
-        // RFC 8446 §4.4.3: the scheme MUST be one the CertificateRequest
-        // offered. Without a certificate, or with a key that can sign under
-        // none of them, we have "no appropriate certificate": the empty one goes
-        // out, without a CertificateVerify, and the server's policy decides.
-        let Some(scheme) = self.client_cert_scheme() else {
-            self.core.emit_handshake(&certificate_message(&[]));
-            return self.finish_client_flight();
+        let scheme = match self.certificate_answer {
+            CertificateAnswer::NotAsked => return self.finish_client_flight(),
+            // The empty one goes out without a CertificateVerify, and the
+            // server's policy decides (RFC 8446 §4.4.2).
+            CertificateAnswer::Without => {
+                self.core.emit_handshake(&certificate_message(&[]));
+                return self.finish_client_flight();
+            }
+            CertificateAnswer::Under(scheme) => scheme,
         };
         let identity = self.config.common.identity.as_deref();
         let identity = identity.ok_or(Error::InappropriateState)?;
@@ -1343,21 +1354,6 @@ impl ClientConnection {
         self.pending_flight
             .as_ref()
             .map(|pf| (pf.scheme, pf.content.clone()))
-    }
-}
-
-impl ClientConnection {
-    /// The scheme our `CertificateVerify` will use: the configured client
-    /// key's TLS 1.3 scheme (or, for an external key, its first acceptable
-    /// scheme) restricted to the server's `CertificateRequest`
-    /// `signature_algorithms` (RFC 8446 §4.4.3). `None` when no client cert
-    /// is configured or the key can sign under none of the offered schemes.
-    fn client_cert_scheme(&self) -> Option<SignatureScheme> {
-        self.config
-            .common
-            .identity
-            .as_deref()?
-            .negotiate(ProtocolVersion::TLSv1_3, &self.cr_signature_algorithms)
     }
 }
 
@@ -2067,8 +2063,8 @@ mod tests {
             .on_certificate(hs_type::CERTIFICATE_REQUEST, &raw[4..], &raw)
             .unwrap();
         assert_eq!(
-            client.client_cert_scheme(),
-            Some(SignatureScheme::ECDSA_SECP384R1_SHA384)
+            client.certificate_answer,
+            CertificateAnswer::Under(SignatureScheme::ECDSA_SECP384R1_SHA384)
         );
 
         // Not offered: no usable scheme, so the Certificate will be empty.
@@ -2077,7 +2073,17 @@ mod tests {
         client
             .on_certificate(hs_type::CERTIFICATE_REQUEST, &raw[4..], &raw)
             .unwrap();
-        assert_eq!(client.client_cert_scheme(), None);
+        assert_eq!(client.certificate_answer, CertificateAnswer::Without);
+
+        // Nor without a certificate, and there is one request at most all the same.
+        let mut rng = crate::test_util::drbg(b"cr-no-identity", b"nonce");
+        let config = ClientConfig::trusting(RootCertStore::new());
+        let mut client = ClientConnection::new(config, host("h"), &mut rng).unwrap();
+        client.state = State::WaitCertificate;
+        let mut request = || client.on_certificate(hs_type::CERTIFICATE_REQUEST, &raw[4..], &raw);
+        assert_eq!(request(), Ok(()));
+        assert_eq!(request(), Err(Error::UnexpectedMessage));
+        assert_eq!(client.certificate_answer, CertificateAnswer::Without);
 
         // An external key picks its first scheme the server also offered.
         let mut rng = crate::test_util::drbg(b"cr-external", b"nonce");
@@ -2101,8 +2107,8 @@ mod tests {
             .on_certificate(hs_type::CERTIFICATE_REQUEST, &raw[4..], &raw)
             .unwrap();
         assert_eq!(
-            client.client_cert_scheme(),
-            Some(SignatureScheme::ECDSA_SECP384R1_SHA384)
+            client.certificate_answer,
+            CertificateAnswer::Under(SignatureScheme::ECDSA_SECP384R1_SHA384)
         );
 
         // No signature_algorithms at all: missing_extension.

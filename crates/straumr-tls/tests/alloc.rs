@@ -7,11 +7,11 @@
 mod support;
 
 use straumr_tls::tls::{
-    ClientConfig, ClientPolicy, Connection, Identity, ProtocolVersion::*, ServerConfig,
-    ServerPolicy, Trust,
+    ClientConfig, ClientPolicy, Connection, Identity, ProtocolVersion, ProtocolVersion::*,
+    ServerConfig, ServerPolicy, Trust,
 };
 
-use straumr_test_support::{Counting, allocations, measure};
+use straumr_test_support::{Counting, allocations, live_bytes, measure};
 
 #[global_allocator]
 static GLOBAL: Counting = Counting;
@@ -122,6 +122,75 @@ fn test_an_endless_hello_is_kept_without_its_records() {
             assert!(held < 3 * HELLO, "{versions:?} by {size}: {held}");
         }
     }
+}
+
+/// A long hello leaves no buffer of its size with a server that is connected. The length comes
+/// from the ALPN names, of which a server without any of its own keeps none.
+#[test]
+fn test_a_long_hello_leaves_nothing_behind() {
+    let (key, cert, _, roots) = support::identity("p256");
+    let identity = Identity::new(vec![cert.to_der().to_vec()], key).unwrap();
+    let long: Vec<Vec<u8>> = (0..195)
+        .map(|n| format!("{n:0>250}").into_bytes())
+        .collect();
+    let held = |ours: &[ProtocolVersion], version, names: &[Vec<u8>]| {
+        let policy = ServerPolicy::public().versions(ours);
+        let server = ServerConfig::builder(policy, identity.clone());
+        let server = server.build().unwrap();
+        let policy = ClientPolicy::public().versions(&[version]);
+        let client = ClientConfig::builder(policy, Trust::roots(roots.clone()).unwrap())
+            .server_name("localhost")
+            .alpn(names.to_vec())
+            .build()
+            .unwrap();
+        let mut hello = 0;
+        let (held, _) = measure(|| {
+            let mut c = Connection::client(&client).unwrap();
+            let mut s = Connection::server(&server);
+            // In small records, so that the buffer for those stays small.
+            for record in small_records(&c.pop()) {
+                hello += record.len();
+                s.feed(&record).unwrap();
+            }
+            while !(c.is_handshake_complete() && s.is_handshake_complete()) {
+                let b = s.pop();
+                c.feed(&b).unwrap();
+                let a = c.pop();
+                s.feed(&a).unwrap();
+                assert!(!a.is_empty() || !b.is_empty(), "handshake stalled");
+            }
+            drop(s.pop());
+            let before = live_bytes();
+            drop(s);
+            before - live_bytes()
+        });
+        (hello, held)
+    };
+    for version in [TLSv1_2, TLSv1_3] {
+        for ours in [&[version][..], &[TLSv1_2, TLSv1_3]] {
+            let (short, usual) = held(ours, version, &[]);
+            let (long, after) = held(ours, version, &long);
+            assert!(short < 4096 && long > 48 * 1024, "{short}, {long}");
+            assert!(
+                after < usual + 1024,
+                "{version:?} of {ours:?}: {after} bytes instead of {usual}"
+            );
+        }
+    }
+}
+
+/// The plaintext records of `wire`, cut into some of at most 512 bytes.
+fn small_records(mut wire: &[u8]) -> Vec<Vec<u8>> {
+    let mut cut = Vec::new();
+    while let [kind, major, minor, high, low, rest @ ..] = wire {
+        let (body, next) = rest.split_at(usize::from(u16::from_be_bytes([*high, *low])));
+        for part in body.chunks(512) {
+            let [high, low] = u16::try_from(part.len()).unwrap().to_be_bytes();
+            cut.push([&[*kind, *major, *minor, high, low], part].concat());
+        }
+        wire = next;
+    }
+    cut
 }
 
 #[test]
