@@ -5,10 +5,12 @@ use crate::{
     forward::{Forward, Forwarded, Mode},
     network::Means,
     route::Way,
+    unclaimed::Unclaimed,
 };
 use straumr_http::{
-    Connect, ConnectStage, Connector, Cutoff, Deadline, Dispatch, Error as HttpError, ErrorKind,
-    ForwardExchange, ForwardProxy, LocalKind, PreparedForward, TlsPeer, Transport, TransportRoute,
+    Connect, ConnectStage, Connector, Cutoff, Deadline, Dispatch, Duplex, Error as HttpError,
+    ErrorKind, ForwardExchange, ForwardProxy, LocalKind, OriginSession, PreparedForward, TlsPeer,
+    Transport, TransportRoute,
 };
 
 /// A [`ProxyConnector`] for the HTTP client and the WebSocket dialer. CONNECT by default.
@@ -172,11 +174,18 @@ impl HttpConnector {
                 })),
             });
         }
-        let ready = async { session.open(tunnel).await.map_err(Error::OriginTls) };
         let transport = if secure {
-            end.race(ready, spent).await
+            // Outside of the race, which can end before it has begun, and which can turn a
+            // finished handshake down.
+            let mut tunnel = Unclaimed::new(tunnel);
+            let claim = tunnel.claim();
+            let opened = end.race(open(session, tunnel), spent).await;
+            if opened.is_ok() {
+                claim.settle();
+            }
+            opened
         } else {
-            ready.await
+            open(session, tunnel).await
         };
         let transport = transport
             .inspect_err(|e| origin_failure(false, e))
@@ -187,6 +196,9 @@ impl HttpConnector {
             ..transport
         })
     }
+}
+async fn open(session: OriginSession, io: impl Duplex + 'static) -> crate::Result<Transport> {
+    session.open(io).await.map_err(Error::OriginTls)
 }
 fn origin_failure(setup: bool, error: &Error) {
     straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyOriginTlsFailed {

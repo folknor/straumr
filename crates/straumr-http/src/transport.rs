@@ -531,6 +531,9 @@ impl OriginSession {
             return Ok(Transport::origin(io, self.protocol));
         };
         let tls = session.open(io).await?;
+        // This would drop an open stream without a `close_notify`, but it does not fail: the
+        // session offers nothing that was not asked for, whoever configured it, and TLS has
+        // refused a server that chose anything else.
         let protocol = self.protocol.negotiated(tls.protocol())?;
         Ok(Transport {
             tls_peer: Some(TlsPeer::Origin),

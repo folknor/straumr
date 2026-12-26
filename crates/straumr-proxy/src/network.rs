@@ -372,6 +372,12 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Duplex for T {}
 /// can let the next route be tried if a proxy has not answered. What its stream says with
 /// `ErrorKind::TimedOut` or `Interrupted` is dealt with as for a socket: the first ends the
 /// connection, and the second is tried again.
+///
+/// When the connector gives up a connection on which it has TLS with an `https` proxy, it can
+/// poll the stream once to write a `close_notify`, and once to flush if all of that was taken.
+/// It waits for neither, does not come back for the rest, and does not close the stream before
+/// it drops it. That can be where the connector's future is dropped, on any thread and outside
+/// of a task.
 pub struct NetworkStream(Kind);
 enum Kind {
     Socket(Socket),

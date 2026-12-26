@@ -12,6 +12,7 @@ use crate::{
     route::Way,
     socket::{DialError, Driver},
     tls::TlsStream,
+    unclaimed::{Leave, Unclaimed, last_words},
 };
 use futures_lite::{AsyncRead, AsyncWrite, future};
 #[cfg(feature = "system-trust")]
@@ -143,7 +144,9 @@ enum Failure {
 }
 
 type Opened = (Tunnel, Option<Forward>);
-type Reached = (Inner, Option<Forward>);
+/// The stream comes first, so that it is dropped before the login is let go of: another
+/// connection can try the password from then on.
+type Reached = (Unclaimed<Inner>, Option<Forward>);
 
 /// Progress survives cancellation, reconnects and retries of SOCKS addresses.
 /// TLS can send a byte before the proxy stream is ready. That forbids
@@ -836,6 +839,7 @@ impl ProxyConnector {
                         route: route.into(),
                         earlier: Arc::new(earlier),
                     };
+                    let inner = inner.into_inner();
                     return Ok((Tunnel { inner, way }, forward));
                 }
                 Err(failure) => failure,
@@ -881,7 +885,7 @@ impl ProxyConnector {
                 let peer = (&*target.host(), target.port);
                 let network = self.network.as_ref();
                 let stream = current.dial(network, DialTarget::Origin, peer, means);
-                Ok((Inner::Plain(stream.await?), None))
+                Ok((Unclaimed::new(Inner::Plain(stream.await?)), None))
             };
             return current
                 .run(work)
@@ -986,11 +990,9 @@ impl ProxyConnector {
             )?;
             let result = loop {
                 let mut tunnel = self.reach(proxy, means, seen).await?;
-                match negotiate(&mut tunnel, &mut handshake, seen, &mut permit, || {
-                    self.admit(proxy)
-                })
-                .await
-                {
+                let io = tunnel.get_mut();
+                let admit = || self.admit(proxy);
+                match negotiate(io, &mut handshake, seen, &mut permit, admit).await {
                     Ok(Progress::Open) => break Ok(tunnel),
                     Ok(Progress::Reconnect) => handshake.reconnected(),
                     Err(e) => break Err(e),
@@ -1019,7 +1021,12 @@ impl ProxyConnector {
         }
     }
     /// A stream to the proxy itself.
-    async fn reach(&self, proxy: &Proxy, means: &Means, seen: &AttemptProgress) -> Result<Inner> {
+    async fn reach(
+        &self,
+        proxy: &Proxy,
+        means: &Means,
+        seen: &AttemptProgress,
+    ) -> Result<Unclaimed<Inner>> {
         let host = bare(&proxy.host);
         let offer: &[&[u8]] = &[straumr_tls::ALPN_HTTP_11];
         // Built before the proxy is dialled, so a TLS setting that cannot be
@@ -1041,7 +1048,7 @@ impl ProxyConnector {
             .await?;
         let Some(session) = session else {
             seen.reach.advance(Reach::ProxyReady);
-            return Ok(Inner::Plain(socket));
+            return Ok(Unclaimed::new(Inner::Plain(socket)));
         };
         attempt.start(ConnectStep::ProxyTls)?;
         let socket = Heard {
@@ -1053,7 +1060,7 @@ impl ProxyConnector {
             Ok(mut tls) => {
                 tls.get_mut().handshake = None;
                 seen.reach.advance(Reach::Answered);
-                Ok(Inner::Tls(Box::new(tls)))
+                Ok(Unclaimed::new(Inner::Tls(Box::new(tls))))
             }
             Err(source) => Err(Error::ProxyTls {
                 fault: fault(&source),
@@ -1349,6 +1356,34 @@ impl Inner {
     /// Whether TLS with the proxy is what its errors come from.
     fn is_tls(&self) -> bool {
         matches!(self, Self::Tls(_))
+    }
+}
+/// TLS with the proxy sends its `close_notify`, for which RFC 8446 section 6.1 asks. Without
+/// TLS there is nothing to say that the end of the connection does not.
+impl Leave for Inner {
+    fn leave(self) {
+        let Self::Tls(tls) = self else { return };
+        // This leaves the driver behind, whose close would wake the task that last waited for
+        // the proxy. It fails after a failure in either direction, and while the transport has
+        // still to take or flush something. That can be a part of a request with a password,
+        // which nobody may send any more.
+        let Ok((mut heard, mut session, _)) = tls.into_parts() else {
+            return;
+        };
+        if session.close().is_err() {
+            return;
+        }
+        // Nothing, if the proxy had its answer to a `close_notify` before.
+        let goodbye = session.pop();
+        if !goodbye.is_empty() {
+            last_words(&mut heard.socket, &goodbye);
+        }
+    }
+}
+#[cfg(feature = "http-connector")]
+impl Leave for Tunnel {
+    fn leave(self) {
+        self.inner.leave();
     }
 }
 impl Tunnel {
