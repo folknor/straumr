@@ -103,6 +103,10 @@ breaking: raise the requirements on all straumr crates together.
 - **straumr-server**: **Breaking change**: `PathError::Route` has a `TypeName` in place of a
   `&'static str`. `as_str` gives the text.
 
+- **straumr-diagnostics** reports `SftpStarted` and `SftpEnded` with a session number and
+  the reason at the end. **Breaking change** for observers. Match `SftpPipeFailed { op, kind }`
+  in place of `SftpReadFailed` and `SftpProcessStopFailed`. The operation distinguishes
+  reads, writes, flushes, shutdown, waits, kills and reaping.
 - **straumr-sftp** now resolves the SSH program and snapshots the environment
   when preparing a command. Missing programs give `InvalidConfig` even on a
   direct connection. Bare names use only `PATH`. Use `SshConfig::environment`
@@ -310,9 +314,16 @@ breaking: raise the requirements on all straumr crates together.
 - **straumr-crypto**: **Breaking changes**: `ec::Error` tells apart what was `InvalidInput` or `Malformed`.
   A key file that is not valid DER or PEM is `Der`, with the cause as its source. A private scalar out of
   range, and a public key beside a private one that is not its own, whatever is in its place, are
-  `InvalidKey`. ECDH with a key on another curve is `CurveMismatch`, and a signature for which the
-  generator gives no nonce is `Entropy`. `InvalidInput` is only a point that is not on its curve, and explicit
-  parameters that contradict each other are `Malformed`. The same keys are read as before.
+  `InvalidKey`. ECDH with a key on another curve is `CurveMismatch`. A point off its curve is
+  `InvalidPoint`, and explicit parameters that contradict each other are `Malformed`. The same keys
+  are read as before. Invalid ECDSA signature DER now gives `Der` with the decoding error.
+- **straumr-crypto** and **straumr-tls** change how ECDSA signing failures are reported.
+  **Breaking change** for `BoxedEcdsaPrivateKey` callers. The error of `sign`, `sign_prehash` and
+  `sign_natural` is now `RngError` and `ec::Error::Entropy` is gone. TLS and X.509 report nonce
+  generation failures as `Entropy`.
+- **straumr-crypto** preserves outer DER and PEM errors in `der::pkcs8::pbes2::Error::Der`.
+  GCM encryption and PBKDF2 failures carry their causes in `Encryption` and `Kdf`.
+  A wrong password, damaged ciphertext and a failed inner PKCS#8 parse still give `Decryption`.
 - **straumr-crypto**: Added `der::AlgorithmIdentifier` and `keys::SubjectPublicKeyInfo`, which read these
   structures for a key or an algorithm of any kind.
 - **straumr-crypto**: **Breaking change**: `BoxedRsaPrivateKey::public_key` returns a reference, as
@@ -561,6 +572,11 @@ breaking: raise the requirements on all straumr crates together.
   HTTP/1.1 alone. For a custom Tokio stream, pass the information from
   `tls::Acceptor::accept_http2` in `ContextInfo::tls` to `web::runtime::serve_connection`
   with HTTP/2 enabled. Only HTTP/1.1 is offered by `accept` and `accept_async`.
+  On the blocking web server, negotiating HTTP/2 can now bring a `503` for work that
+  HTTP/1.1 normally runs on the connection's thread. Synchronous handlers, layers and
+  reply bodies on HTTP/2 need a free worker, even for a writer returned by an async
+  handler. Review `App::max_workers` when upgrading. It defaults to 256 across all
+  servers sharing the app. Tokio uses workers for both versions.
   `Reply::trailers` sends trailing fields over HTTP/2 and chunked HTTP/1.1. A handler can
   keep reading an HTTP/2 request while its reply goes out. The server re-exports `h2`
   and reports protocol failures through `Http2Error`.

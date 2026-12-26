@@ -258,38 +258,6 @@ Enforce: nothing beyond a test of the event.
 
 Bench: NONE - needs processes that outlive their kill, with the wake-ups of whoever asks after them. Those of sftp-close all die of it.
 
-## EDGE-060 - The moments that matter in an SFTP session have no event
-
-*From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-There are events for a failed read, and none for a failed write, flush or shutdown:
-`PipeFailure::new` reports only `ReadOutput` and `ReadStderr`, and a failed `try_wait` (`Wait`,
-`Reap`) is at most in the error. `SftpReadFailed` even has the flag `stderr` in place of the `PipeOp` that would fit
-all. Nothing is reported for a session that began, one that ended by itself, each of the three
-timeouts, a refused host key or login, or a breach of the protocol. straumr-ws has
-`WsIdleTimeout`, straumr-http `HttpPingTimeout`.
-
-On the other hand `SftpProcessStopRequested` comes with every session that is dropped and
-says nothing about why.
-
-Move: `SftpEnded { session, reason }`, from `Client::end_with`, which is the one place that
-every end goes through, and `SftpPipeFailed { op, kind }` from `PipeFailure::new` for all.
-Enforce: both are single places already. A test like `tests/diagnostics.rs` for each reason.
-
-Bench: N/A
-
-## EDGE-070 - Remaining SFTP diagnostics and lint coverage
-
-*From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-- Check whether the session end reason and the event in EDGE-060 can report
-  the same values from the client.
-- Review `thread::sleep` and `Instant::now` for the crate's existing
-  `clippy.toml` alongside the bans on environment access, local file opens
-  and `tokio::time::sleep`.
-
-Bench: N/A
-
 ## EDGE-074 - A PAC worker whose thread is gone is reported as one that was too slow
 
 *Paths relative to `crates/straumr-proxy/src/`. From reading, not run.*
@@ -333,3 +301,20 @@ local-DNS retries", lists the replies.
 Enforce: a test in `tests/tunnel.rs` with an IPv6 address first and a proxy that answers it with 8.
 
 Bench: N/A
+
+## EDGE-078 - A short wait after a login can count against a proxy given much longer next time
+
+From reading. In `straumr-proxy/src/connector.rs` the reader divides the initial budget by the route count.
+`DownList::silent` in `down.rs` adds the actual silence to the class of that initial share. The class stays
+the same when a login takes most of a turn or an earlier route gives up early.
+
+With two routes and two seconds, wait 900 ms for a login turn, then 150 ms for a proxy before the other
+route wins. Ten such attempts without an answer add up to 1.5 seconds in the one-second class. A proxy
+that answers in 200 ms can now go behind another even when it would have the full second. An answer
+clears the mark. This affects order only.
+
+The request budget is the intended basis for the classes. Clarify in "Failover between routes" in
+`docs/proxy-discovery.md` that the comparison of budgets gives no guarantee about the time actually
+available after local waits. Pin the distinction with a hand clock and check the order after recovery.
+
+Bench: PARTLY - `brokkr bench proxy-down` exercises silence but misses contention for the login.

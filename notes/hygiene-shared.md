@@ -395,6 +395,13 @@ Bench: PARTLY - `brokkr bench ws-messages --transport memory --size 1048576 --fl
 ## SHR-028 - PEM is split into blocks at many places, by different rules
 
 *From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
+*A sound block with another label is reported as malformed.*
+
+In `straumr-crypto/src/der/pem.rs`, `pem_decode` gives `der::Error::Pem` for a missing marker, an unexpected
+label and invalid Base64 alike. A PKCS#8 private key handed to the SEC1 reader is therefore called
+malformed PEM. Have the shared reader distinguish a complete block of another kind from broken framing
+or Base64, and test both directions with SEC1 and PKCS#8 files. Keep the refusal in each typed reader.
+
 *Labels of PEM, and five scanners for its markers.*
 
 `"PRIVATE KEY"` is spelled in `straumr-crypto/src/ec/boxed.rs`, `straumr-crypto/src/ec/x25519.rs`, `straumr-crypto/src/rsa/codec.rs`, `straumr-crypto/src/keys/private.rs` (with the full header line again beside it),
@@ -600,31 +607,6 @@ reason.
 
 Bench: N/A
 
-## SHR-037 - Host programs are required by some tests and optional in others
-
-*From `foundations`; paths relative to `crates/`.*
-
-`require_peer` fails, `has_peer` prints `SKIPPED` and passes. The choice is made
-per test: `node` and `curl` are optional in `straumr-http/tests/interop.rs` and
-`straumr-proxy/tests/http.rs` and required in
-`straumr-server/tests/{peers,http2,tls,web,blocking}.rs`. On Unix it does not
-matter, since `host_peers_are_installed` fails first, but only if that crate's
-tests run: `brokkr test -p straumr-http` skips on a host where `-p straumr-server`
-fails. Under nextest a passing test's output is not shown, so "stay visible" in
-the comment in `has_peer` is true of libtest only; `scripts/ci_required_tests.py`
-exists because of that, and names no interop test.
-
-Move: the platform decides, in one place: required on Unix, optional on Windows.
-Then `has_peer` can be private to test support.
-
-`find` in test support and `resolve_program` in `straumr-sftp/src/ssh.rs` are two
-PATH searches with the same rules (executable file, `.exe`, absolute). They agree
-today. The production one could be used by nobody else, so that duplicate is
-fine as it is, except that a difference would let a sftp test find an `ssh` that
-the crate would not.
-
-Bench: N/A
-
 ## SHR-039 - Nothing says when a public error type is missing from the family's lists
 
 *From `foundations`; paths relative to `crates/`.*
@@ -651,5 +633,18 @@ Move: `NamedThread::spawn_detached` for work that returns nothing, which runs it
 `straumr_base::panics::contain`, and `spawn` only for threads that are joined. `thread-start-owner` in `brokkr.toml`
 has one owner already. straumr-diagnostics does not depend on straumr-base today. The test has to be a process of its
 own, whose survival is what it asserts.
+
+Bench: N/A
+
+## SHR-042 - Test comments point to unrelated tickets and unexplained review numbers
+
+- In `straumr-tls/src/tls/`, `conn/tests/alerts.rs` cites "Issue #30" twice and `tests/options.rs`
+  cites #85, #89 and #84. Those numbers here concern a server upload, GOAWAY, error printing and
+  HTTP/2 body readers respectively. None identifies the TLS behavior under test.
+- In `straumr-http-core/tests/`, `alloc.rs` cites A-210, A-224 and A-220, and `head_only.rs` cites
+  A-224. The labels give no way to find the reason for the checks.
+
+Move: retain the behavior and rationale in each comment. Remove the labels and cover these forms in
+the `no-audit-labels` comment rule in `brokkr.toml`, keeping unrelated terms such as SHA-224 clear.
 
 Bench: N/A

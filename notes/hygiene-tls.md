@@ -46,29 +46,6 @@ instead of "is malformed", which today passes for the wrong cause as well. Enfor
 
 Bench: N/A
 
-## TLS-008 - A bad ECDSA signature, a failed ECDSA signing and PBES2 still drop their cause
-
-*Paths relative to `crates/`.*
-
-The readers of EC keys and curve parameters keep their cause, and `ec::Error` has `Der` and `Entropy`. Open is what
-touches `straumr-tls` or `pbes2.rs`:
-
-- `BoxedEcdsaSignature::from_der` (`straumr-crypto/src/ec/boxed.rs`) makes each DER error `Malformed`, under the one
-  `expect(clippy::map_err_ignore)` in `ec`. With `?` in its place it is `Der`, and three tests of `straumr-tls` have to
-  expect that: `ecdsa_p256_sha256_verify_via_registry` (`signature_registry/ec.rs`), `verifiers_refuse_by_cause`
-  (`tls/crypto/sign.rs`) and `tls12_tells_a_broken_message_from_a_broken_signature` (`tls/conn/tests/signing.rs`).
-- Signing with ECDSA can only fail for want of a nonce. So `sign`, `sign_prehash` and `sign_natural` can return an
-  `RngError`, as `try_sign` of ML-DSA does, and `ec::Error::Entropy` goes. The ECDSA arm of `SigningKey::sign`
-  (`tls/crypto/sign.rs`), which says `HandshakeFailure` (see TLS-070), and `CertSigner::sign` (`x509/signer.rs`), which
-  says `Ec`, then say `Entropy`.
-- `ec::Error::InvalidInput` is only a point off its curve now and should be called `InvalidPoint`. One test names it:
-  `a_leaf_with_a_key_that_is_no_use_is_refused_for_the_key` (`tls/tests/refusals.rs`).
-- `straumr-crypto/src/der/pkcs8/pbes2.rs`: every DER and PEM error is `BadEncoding`. That a wrong password, bad padding
-  and a broken structure inside look alike is on purpose and has to stay. Then `clippy::map_err_ignore` there as well,
-  with an exception for these.
-
-Bench: N/A
-
 ## TLS-012 - The limits of the TLS crate have several homes, and no page lists them
 
 *From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
@@ -468,23 +445,6 @@ with the role's handlers as the only thing that differs. `Observed` is then impl
 
 Bench: COVERED - `brokkr bench tls-bulk --suite tls13-aes128-gcm,tls12-ecdhe-ecdsa-aes128-gcm --record-bytes 256`, wall, for the record paths of both versions (`feed` and `compact`); `brokkr bench tls-negotiation --versions tls12,tls13`, kv.us_per_handshake; `brokkr bench tls-idle --build allocations --side client,server --protocol tls12,tls13`, kv.inline_bytes_per_connection.
 
-## TLS-081 - What a server supports is parsed several times from one hello
-
-*From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`process_client_hello` calls `parse_client_key_shares` and `parse_supported_groups` twice each,
-`check_client_pre_shared_key` up to three times (with `Ch1Immutable::from_ch`), and
-`ext::find(KEY_SHARE)` six times. `ServerConnection12::on_client_hello` asks `client_offers_tls13` only
-for its error, then walks `body[1..]` itself to look for `[3, 3]`. The function is 330 lines long
-and mixes form, policy and choice, so whether a check has run before a value is used depends on
-reading all of it.
-
-Move: `OfferedHello::parse(&ClientHello)` in the codec: every known extension once, typed, with the
-rules of form that do not depend on us (order of `pre_shared_key`, pairs of extensions, duplicates).
-Both servers and the peeker take that. `supported_versions` becomes a list with `contains`.
-
-Bench: COVERED - `brokkr bench tls-negotiation --outcome no-group`, kv.us_per_handshake: the server reads the hello and refuses before it makes a key (the client's hello is in it too). Also kv.allocations_per_op with `--build allocations`, there and with `--versions both,client-tls12`.
-
 ## TLS-082 - `TlsServerSelected12` cannot be acted on
 
 *From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
@@ -563,26 +523,6 @@ refuse on systems without a check unless called by a name that says so. Enforced
 
 Bench: N/A
 
-## TLS-100 - The waits for a signer use the ambient clock and cannot be tested without waiting
-
-*From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
-
-`docs/timeouts-and-errors.md` says that each crate takes its clock at its configuration boundary, and lists all but this one. In
-straumr-tls the monotonic clock is `Instant::now()` directly in `await_signer` (`stream.rs`) and in
-`schedule`, `pause` and `run_timers` (`stream/reactorless.rs`), with a `thread::sleep` in `TlsStream::new`. `Readiness::wait_timeout` shows how
-it can be done: `poll_until_ready` takes a clock and is tested by script.
-
-What follows: the server drives TLS under `Clocks::monotonic`, with its own wait through `new_awaiting`, but the driver
-inside still ends a `Pause` by `Instant::now()`. A server on a manual clock therefore mixes two clocks in one
-handshake. The async driver has no hook at all, so over `TokioClock` with paused time a signer that polls waits
-in real time.
-
-Move: `await_signer` should ask the `wait` callback whether the pause is over (`Awaited::signer` says so already), and the
-`Instant` in the loop goes. For async, let the pause come from a `straumr_time::Clock`, with the timer thread as the default.
-Enforced by: `disallowed_methods` for `Instant::now` in this crate, with an `#[expect]` at the default clock.
-
-Bench: PARTLY - `brokkr bench tls-connect --signer polled --driver blocking,tokio,futures-io`, record.child.signer_done_to_resume_p50_us and kv.resumes_per_handshake: that the pauses stay as they are when their clock changes. Missed: a manual or paused clock, which is for a test.
-
 ## TLS-104 - The blocking and the asynchronous driver each have the rules of the stream
 
 *From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
@@ -616,19 +556,5 @@ CA whose signer writes a bad encoding, learns less than we knew.
 
 Move: the reasons carry the `x509::Error` as their source, as `CertificateReason::Malformed` carries its own. Enforced by:
 a test with a malformed signature in a chain and in a response.
-
-Bench: N/A
-
-## TLS-109 - The timer thread is started with its lock held, and a logger can come back for it
-
-*Paths relative to `crates/straumr-tls/src/`. From reading, not run.*
-
-`schedule` in `stream/reactorless.rs` starts the timer thread with the lock `STARTED` held. If the system refuses the
-thread, `NamedThread::spawn` reports `ThreadStartFailed` right there, and with the feature `log` that calls the
-application's logger. A logger that sends over an asynchronous `TlsStream` of its own whose signer has to pause would
-take the same lock again on the same thread, and wait for ever. An observer may not do that (`set_observer` says so),
-but nothing says it of a logger. It takes a system without threads at the first pause of a signer, and such a logger.
-
-Move: either the text about the `log` feature says the same as `set_observer`, or the thread is started without the lock.
 
 Bench: N/A

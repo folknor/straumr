@@ -354,3 +354,34 @@ returns other bytes as a success whenever the padding happens to be sound. Their
 too. It takes a caller of these functions itself; the key readers are not affected.
 
 Bench: N/A
+
+## CRY-086 - The test of byte normalization exercises its own copy
+
+In `src/ct/mod.rs`, `choice_from_nonzero_normalization` checks all 256 bytes against a formula local to
+the test. It passes only zero and one to `Choice::from`, so it would still pass if the conversion lost
+the documented behavior for an even nonzero mask in builds without debug assertions.
+
+Move: keep the assertion that callers supply a clean bit. Test the production normalization on every byte
+through a private helper shared with the conversion, and check the conversion itself on both valid bits.
+
+Bench: N/A
+
+## CRY-087 - A PBES2 test describes a private cipher as public
+
+The Wycheproof comment in `src/wycheproof/mac_kdf.rs` says a caller can compose the public `pbkdf2` and
+`Cbc` APIs. The export in `src/cipher/mod.rs` is `pub(crate)`. Describe the composition as internal and
+say which part of the public PBES2 reader the vectors exercise.
+
+Bench: N/A
+
+## CRY-088 - An invalid ML-DSA public key loses its cause
+
+In `src/keys/public.rs`, `AnyPublicKey::from_spki_der_with_rsa_policy` keeps a DER error but reduces
+`mldsa::Error::InvalidKey` to `PublicKeyError::Malformed`, which has no source. A well-formed SPKI with
+a recognized ML-DSA algorithm and a key one byte short takes this path. RSA and EC keep their own causes.
+The refusal is right.
+
+Move: preserve the ML-DSA cause through the public error and its exhaustive matches. Check the source
+chain for the short key and separately for broken DER.
+
+Bench: N/A

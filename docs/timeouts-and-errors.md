@@ -652,6 +652,17 @@ rule in [its own events](#server-events-straumr-server). An HTTP client reports 
 connection as `HttpConnectionRetired`, with the kind of failure. A response that it refuses
 while an HTTP/2 connection goes on is only in the error of its request.
 
+An SFTP driver reports `SftpStarted` when the session is ready for use and `SftpEnded` once
+when it ends. The number `session` joins the two within the process. An opening that fails
+during the handshake has only the end, with the same SSH verdict or connect timeout as the
+error. A session that opened can end while a call still has a successful answer to return.
+The first end counts, even if somebody closes or drops the client later. A close that runs
+out of time also has `SftpShutdownTimedOut`.
+
+`SftpPipeFailed` gives the operation and the I/O error kind for each failed pipe or process
+operation, including cleanup after the session. The operation and the timeout in
+`SftpEnd::TimedOut` have the same types as `straumr_sftp::PipeOp` and `straumr_sftp::Timeout`.
+
 What a call returns to the code that made it is not an event as well. A refused certificate is
 one, since the handshake that finds it is often many layers below whoever would ask:
 
