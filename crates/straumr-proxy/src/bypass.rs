@@ -59,6 +59,8 @@ fn same_protocol(a: &TargetScheme, b: &TargetScheme) -> bool {
 pub struct Bypass {
     rules: Vec<Entry>,
     skipped: Vec<String>,
+    /// Where those are among the entries that are not empty.
+    places: Vec<usize>,
     reversed: bool,
     pub(crate) loopback: bool,
 }
@@ -95,14 +97,15 @@ impl Bypass {
             loopback: true,
             ..Self::default()
         };
-        for entry in entries.into_iter().map(str::trim).filter(|e| !e.is_empty()) {
+        let entries = entries.into_iter().map(str::trim).filter(|e| !e.is_empty());
+        for (index, entry) in entries.enumerate() {
             if entry.eq_ignore_ascii_case("<-loopback>") {
                 list.loopback = false;
             } else if let Some(rule) = parse(entry, dialect) {
                 list.rules.push(rule);
             } else {
                 list.skipped.push(entry.into());
-                straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyBypassEntrySkipped);
+                list.places.push(index);
             }
         }
         list
@@ -112,6 +115,21 @@ impl Bypass {
     /// them every host uses it.
     pub fn skipped(&self) -> &[String] {
         &self.skipped
+    }
+    /// For whoever takes the list into use. Whoever only reads one has [`Self::skipped`].
+    pub(crate) fn report_skipped(&self, list: straumr_diagnostics::ProxyBypassList) {
+        for index in &self.places {
+            straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyBypassEntrySkipped {
+                list,
+                reversed: self.reversed,
+                index: *index,
+            });
+        }
+    }
+    /// Whether the same is to be said of the entries of both that could not be read.
+    pub(crate) fn skips_as(&self, other: &Self) -> bool {
+        (&self.skipped, &self.places) == (&other.skipped, &other.places)
+            && (self.places.is_empty() || self.reversed == other.reversed)
     }
     pub fn matches(&self, target: &Target) -> bool {
         if self.loopback && loopback(&target.host).is_some() {
@@ -628,6 +646,11 @@ mod tests {
             list.skipped(),
             ["[bad", "10.0.0.0/99", "h:port", "<subnet>"]
         );
+        // Empty entries do not count, and those that are no rule do.
+        let list = Bypass::parse(",ok.x, <-loopback> ,, [bad;h:port", Dialect::NoProxy);
+        assert_eq!(list.places, [2]);
+        let list = Bypass::parse(";a.x;;[bad; b.x;h:port", Dialect::WinInet);
+        assert_eq!(list.places, [1, 3]);
     }
     /// A reversed list names the hosts that have to use the proxy. One that is
     /// lost must not take its host past it.

@@ -12,6 +12,7 @@ use crate::{
     route::Way,
     socket::{DialError, Driver},
     tls::TlsStream,
+    tuning::FAIR_WAIT,
     unclaimed::{Leave, Unclaimed, last_words},
 };
 use futures_lite::{AsyncRead, AsyncWrite, future};
@@ -29,6 +30,7 @@ use std::{
     time::Duration,
 };
 use straumr_base::Lock;
+use straumr_diagnostics::{Event, ProxyRoute, report};
 use straumr_http::{Clock, Cutoff, DialOptions, Socks5Reply, SocksReply, socket::known_host};
 use straumr_time::TimedSocket;
 
@@ -462,10 +464,12 @@ impl Attempt {
 struct AttemptProgress<'a> {
     attempt: Arc<Attempt>,
     reach: Arc<ProgressMark>,
-    /// The first refusal, while other addresses of the origin are tried.
+    /// The latest refusal, while other addresses of the origin are tried.
     refusal: Option<Error>,
     down: &'a DownList,
     proxy: &'a Proxy,
+    /// The proxy for an event.
+    place: ProxyRoute,
     /// What the proxy is asked for, once it is known that this is not to forward.
     tunnel: Option<&'a Target>,
     reader: Reader,
@@ -483,9 +487,15 @@ impl AttemptProgress<'_> {
         if self.heard.swap(true, Relaxed) {
             return;
         }
-        self.down.answered(self.proxy);
+        self.no_longer_down();
         if let Some(target) = self.tunnel {
             self.down.answered_for(target, self.proxy);
+        }
+    }
+    /// The proxy itself is there. That alone does not say that it answers for the target.
+    fn no_longer_down(&self) {
+        if self.down.answered(self.proxy) {
+            report!(Event::ProxyAnsweredAgain { route: self.place });
         }
     }
 }
@@ -670,12 +680,18 @@ impl ProxyConnector {
     /// How long a proxy that did not answer is moved behind other proxies. One that is
     /// silent counts as that after 1.5 seconds, whoever's limit ended the wait. Shorter
     /// waits add up to that, for requests with as little time.
+    ///
+    /// An `http`, `socks4` or `socks4a` proxy that was connected is there and is not moved
+    /// for being silent then. If another proxy opens a tunnel to the same target in less time,
+    /// that is remembered for as long, and that one is preferred for this target.
     pub fn with_down_ttl(mut self, ttl: Duration) -> Self {
         self.down_ttl = ttl;
         self
     }
 
-    /// Maximum local addresses tried for an origin through SOCKS.
+    /// How many addresses of an origin a `socks5` proxy is asked for, 4 by default. It is asked
+    /// for the next one after a reply that it could not get to the last. A `socks4` proxy is
+    /// asked for the first IPv4 address alone, since its reply does not say why it refused.
     pub fn with_socks_addresses(mut self, addresses: std::num::NonZeroUsize) -> Self {
         self.socks_addresses = addresses.get();
         self
@@ -943,11 +959,12 @@ impl ProxyConnector {
         let mut tried: Vec<FailedRoute> = Vec::new();
         // Of those, the one that failed for good and comes first in the resolver's order.
         let mut decided = None;
-        let mut unanswered = Vec::new();
+        let mut unanswered: Vec<(&Proxy, ProxyRoute, Duration)> = Vec::new();
         while !waiting.is_empty() {
             let count = waiting.len();
             let i = waiting.remove(0);
             let route = &routes[i];
+            let place = place(&routes, i);
             // After a verdict no more than a part of the time, so that there is some left
             // to return it in.
             let share = plan.share(match decided {
@@ -965,7 +982,7 @@ impl ProxyConnector {
                 let error = if whole { &plan } else { &share }.timeout(ConnectStep::Routes);
                 return Err(selection_failure(error, Some(tried)));
             }
-            let attempt = self.attempt(route, &asked, &means, share, reader);
+            let attempt = self.attempt(route, place, &asked, &means, share, reader);
             let Failed {
                 failure,
                 tunnel,
@@ -976,11 +993,25 @@ impl ProxyConnector {
                     if let (None, Route::Proxy(proxy)) = (&forward, route) {
                         let now = plan.end.clock().now();
                         let took = now.saturating_duration_since(begun);
-                        let slower = unanswered.iter().filter(|(_, waited)| *waited > took);
-                        down.opened(&asked, proxy, slower.map(|(proxy, _)| *proxy));
+                        let slower = unanswered.iter().filter(|(.., waited)| *waited > took);
+                        let slower = slower.map(|(proxy, place, _)| (*proxy, *place));
+                        for silent in down.opened(&asked, proxy, slower, reader) {
+                            report!(Event::ProxySilentForTarget {
+                                route: silent,
+                                opened_by: place,
+                            });
+                        }
+                    }
+                    if !tried.is_empty() {
+                        report!(Event::ProxyFailedOver {
+                            route: place,
+                            failed: tried.len(),
+                        });
                     }
                     let way = Way {
                         route: route.into(),
+                        #[cfg(feature = "http-connector")]
+                        place,
                         others: Arc::new(tried),
                     };
                     let inner = inner.into_inner();
@@ -998,12 +1029,15 @@ impl ProxyConnector {
                 }
                 return Err(selection_failure(error, Some(tried)));
             }
-            if let Some(event) = route_failure(matches!(route, Route::Proxy(_)), &error) {
-                straumr_diagnostics::report!(event);
+            if let Some(cause) = route_failure(&error) {
+                report!(Event::ProxyRouteFailed {
+                    route: place,
+                    cause
+                });
             }
             if let (true, Route::Proxy(proxy)) = (tunnel, route) {
                 down.failed_for(&asked, proxy);
-                unanswered.extend(silence.map(|waited| (proxy, waited)));
+                unanswered.extend(silence.map(|waited| (proxy, place, waited)));
             }
             if last {
                 decided = Some(tried.len());
@@ -1026,6 +1060,7 @@ impl ProxyConnector {
     async fn attempt(
         &self,
         route: &Route,
+        place: ProxyRoute,
         target: &Target,
         means: &Means,
         plan: Plan,
@@ -1054,6 +1089,7 @@ impl ProxyConnector {
             refusal: None,
             down,
             proxy,
+            place,
             tunnel: None,
             reader,
             before: None,
@@ -1068,8 +1104,12 @@ impl ProxyConnector {
                 Evidence::Silent(waited) => down.silent(proxy, reader, seen.before, waited),
                 Evidence::Nothing | Evidence::Unanswered(_) => false,
             };
-            if is_down {
-                straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyMarkedDown);
+            if is_down && let Some(cause) = route_failure(&error) {
+                report!(Event::ProxyMarkedDown {
+                    route: place,
+                    cause,
+                    added_up: matches!(evidence, Evidence::Silent(waited) if waited < FAIR_WAIT),
+                });
             }
             Failed {
                 failure: error.fallback(reach, seen.refusal, phase),
@@ -1182,7 +1222,7 @@ impl ProxyConnector {
                     first = false;
                     target = next;
                     remaining = rest;
-                    seen.refusal.get_or_insert(Error::Socks(reply));
+                    seen.refusal = Some(Error::Socks(reply));
                 }
                 (result, _) => return result.map(|io| (io, None)),
             }
@@ -1224,7 +1264,7 @@ impl ProxyConnector {
             // its connection and its answer for a target.
             if !matches!(proxy.scheme, crate::Scheme::Socks5 | crate::Scheme::Socks5h) {
                 seen.reach.advance(Reach::ProxyReady);
-                seen.down.answered(proxy);
+                seen.no_longer_down();
             }
             return Ok(Unclaimed::new(Inner::Plain(socket)));
         };
@@ -1780,8 +1820,8 @@ impl io::Write for BlockingTunnel {
 
 fn selection_failure(error: Error, earlier: Option<Vec<FailedRoute>>) -> ConnectError {
     use crate::PacFailureCause as Pac;
-    use straumr_diagnostics::{Event, ProxyLookupFailure as Cause};
-    straumr_diagnostics::report!(Event::ProxyLookupFailed {
+    use straumr_diagnostics::ProxyLookupFailure as Cause;
+    report!(Event::ProxyLookupFailed {
         cause: match &error {
             Error::Timeout {
                 limit, shared_out, ..
@@ -1813,9 +1853,21 @@ fn selection_failure(error: Error, earlier: Option<Vec<FailedRoute>>) -> Connect
     ConnectError::new(error, None, Arc::new(earlier.unwrap_or_default()))
 }
 
-fn route_failure(proxied: bool, error: &Error) -> Option<straumr_diagnostics::Event> {
-    use straumr_diagnostics::{Event, ProxyRouteFailure as Cause};
-    let cause = match error {
+/// How an event names the route at `index`.
+fn place(routes: &[Route], index: usize) -> ProxyRoute {
+    ProxyRoute {
+        index,
+        count: routes.len(),
+        proxy: match &routes[index] {
+            Route::Direct => None,
+            Route::Proxy(proxy) => Some(proxy.scheme.into()),
+        },
+    }
+}
+
+fn route_failure(error: &Error) -> Option<straumr_diagnostics::ProxyRouteFailure> {
+    use straumr_diagnostics::ProxyRouteFailure as Cause;
+    Some(match error {
         Error::Dial { target, source, .. } => match (source, target) {
             (DialError::Expired, _) => Cause::Timeout,
             (DialError::Local(e), _) => Cause::LocalSocket(e.kind()),
@@ -1871,8 +1923,7 @@ fn route_failure(proxied: bool, error: &Error) -> Option<straumr_diagnostics::Ev
         | Error::Script(_)
         | Error::PacLookup { .. }
         | Error::MissingEngine => return None,
-    };
-    Some(Event::ProxyRouteFailed { proxied, cause })
+    })
 }
 
 #[cfg(test)]
@@ -2149,14 +2200,11 @@ mod tests {
     /// Whose failure it was, for whom looks at the diagnostics.
     #[test]
     fn a_route_failure_is_reported_by_whose_it_is() {
-        use straumr_diagnostics::{Event, ProxyRouteFailure as Cause};
+        use straumr_diagnostics::ProxyRouteFailure as Cause;
         let kind = io::ErrorKind::Other;
-        let cause = |error: &Error| match route_failure(true, error) {
-            Some(Event::ProxyRouteFailed { cause, .. }) => cause,
-            event => panic!("{event:?}"),
-        };
-        assert!(route_failure(false, &Error::MissingEngine).is_none());
-        assert!(route_failure(false, &Error::OriginTls(io::Error::other("tls"))).is_none());
+        let cause = |error: &Error| route_failure(error).unwrap();
+        assert!(route_failure(&Error::MissingEngine).is_none());
+        assert!(route_failure(&Error::OriginTls(io::Error::other("tls"))).is_none());
         for (dialled, proxy, origin) in [
             (
                 DialError::Unreachable as fn(_) -> _,

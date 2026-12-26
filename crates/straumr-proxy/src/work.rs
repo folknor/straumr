@@ -146,6 +146,7 @@ impl<T: Send + 'static> Claim<T> {
     /// Once this has been polled the work runs to its end, and the claim is
     /// held till then, also when this is dropped. Work still queued on the
     /// pool by then is dropped instead, when a thread gets to it.
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) async fn run<R: Send + 'static>(
         self,
         time: &mut Allowance,
@@ -154,7 +155,7 @@ impl<T: Send + 'static> Claim<T> {
         self.run_then(time, work, |result| result).await
     }
 
-    /// The same, with `after` for what follows on the work and has to be done as
+    /// As `run`, with `after` for what follows on the work and has to be done as
     /// surely, such as to report it to the application. By then neither a place nor
     /// the turn is held any more, so whoever is told can start a lookup of its own.
     /// It is not charged for.
@@ -219,11 +220,25 @@ impl<T: Send + Sync + 'static> Flight<T> {
         self.done.get().map(|done| (done.at, &done.value))
     }
 
+    #[cfg(any(test, all(feature = "pac", not(target_os = "macos"))))]
     pub(crate) async fn join(
         self: &Arc<Self>,
         runner: &Runner,
         time: &mut Allowance,
         work: impl FnOnce(&Cutoff) -> T + Send + 'static,
+    ) -> &T {
+        let work = |budget: &Cutoff| (work(budget), ());
+        self.join_then(runner, time, work, |()| ()).await
+    }
+
+    /// As `join`, with `after` for what follows on the work once its result is there for
+    /// everybody, as in [`Claim::run_then`]. It gets what came with that.
+    pub(crate) async fn join_then<A: Send + 'static>(
+        self: &Arc<Self>,
+        runner: &Runner,
+        time: &mut Allowance,
+        work: impl FnOnce(&Cutoff) -> (T, A) + Send + 'static,
+        after: impl FnOnce(A) + Send + 'static,
     ) -> &T {
         if let Some(done) = self.done.get() {
             return &done.value;
@@ -241,13 +256,14 @@ impl<T: Send + Sync + 'static> Flight<T> {
             let (this, clock) = (Arc::clone(self), Arc::clone(&time.clock));
             let fill = move |_: &mut MutexGuardArc<()>, budget: &Cutoff| {
                 let started = clock.now();
-                let value = work(budget);
+                let (value, more) = work(budget);
                 let at = clock.now();
                 // Only the holder of the claim gets here, and only once.
                 drop(this.done.set_blocking(Done { started, at, value }));
+                more
             };
             // Charged below, as for everyone.
-            claim.run(&mut time.clone(), fill).await;
+            claim.run_then(&mut time.clone(), fill, after).await;
         }
         let done = self.done.wait().await;
         time.charge(done.at.saturating_duration_since(done.started.max(joined)));

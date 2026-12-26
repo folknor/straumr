@@ -1,0 +1,217 @@
+//! What there is to tell about the settings that a resolver reads again and again.
+use crate::{Error, FileFailure, MacOsSettingsFailure, SettingsHelper, SettingsProgramFailure};
+use crate::{Origin, SystemSettings};
+use async_lock::Mutex as Gate;
+use std::{collections::VecDeque, io};
+use straumr_base::Lock;
+use straumr_diagnostics::{
+    Event, ProxyBypassList, ProxySettingsFailure as Failure, ProxySettingsNews,
+    ProxySettingsOrigin, report,
+};
+
+#[derive(Default)]
+pub(super) struct News {
+    known: Lock<Known>,
+    /// Held by whoever reports. The others leave theirs in the queue for them, so that all
+    /// goes out in the order of the reads.
+    reporting: Gate<()>,
+}
+
+#[derive(Default)]
+struct Known {
+    /// What the last read gave that did not fail.
+    settings: Option<Read>,
+    /// The ways in which reading them has failed since then.
+    failures: Vec<(ProxySettingsOrigin, Failure)>,
+    reads: u64,
+    /// Up to this read the results are there for everybody.
+    published: u64,
+    /// Each with its read.
+    queue: VecDeque<(u64, Told)>,
+}
+/// There can be none.
+type Read = Option<SystemSettings>;
+
+enum Told {
+    Event(Event),
+    /// The entries of its list that cannot be read.
+    Skipped(crate::Bypass, ProxyBypassList),
+}
+
+impl News {
+    /// By whoever has the turn to read, before anybody else can read again. Nothing is
+    /// reported here: that can take long or ask for these settings, as when a logger uses
+    /// this resolver. The number is for [`Self::deliver`], once the result is there.
+    pub(super) fn read(&self, result: Result<Option<&SystemSettings>, &Error>) -> u64 {
+        let mut known = self.known.lock();
+        let known = &mut *known;
+        known.reads += 1;
+        let read = known.reads;
+        let settings = match result {
+            Ok(settings) => settings,
+            Err(error) => {
+                let failure = failure(error);
+                if !known.failures.contains(&failure) {
+                    known.failures.push(failure);
+                    let (origin, cause) = failure;
+                    let event = Event::ProxySettingsReadFailed { origin, cause };
+                    known.queue.push_back((read, Told::Event(event)));
+                }
+                return read;
+            }
+        };
+        let failed = !std::mem::take(&mut known.failures).is_empty();
+        let before = known.settings.as_ref();
+        let same = before.is_some_and(|before| before.as_ref() == settings);
+        let news = match before {
+            None => ProxySettingsNews::First,
+            Some(_) if !same => ProxySettingsNews::Changed,
+            Some(_) if failed => ProxySettingsNews::Recovered,
+            Some(_) => return read,
+        };
+        let event = Event::ProxySettingsRead {
+            news,
+            origin: settings.map(|s| s.origin.into()),
+            detect: settings.is_some_and(|s| s.auto_detect),
+            script: settings.is_some_and(|s| s.pac.is_some()),
+            proxies: settings.is_some_and(|s| !s.proxies.is_empty()),
+        };
+        known.queue.push_back((read, Told::Event(event)));
+        if same {
+            return read;
+        }
+        if let Some(new) = settings
+            && !new.bypass.skipped().is_empty()
+        {
+            let old = before.and_then(Option::as_ref);
+            if !old.is_some_and(|old| old.origin == new.origin && old.bypass.skips_as(&new.bypass))
+            {
+                let list = ProxyBypassList::System(new.origin.into());
+                let skipped = Told::Skipped(new.bypass.clone(), list);
+                known.queue.push_back((read, skipped));
+            }
+        }
+        known.settings = Some(settings.cloned());
+        read
+    }
+
+    /// The result of this read is there. Report what there is up to it, or leave that to
+    /// whoever is at it. Nobody reports what comes of a read that is not over: a logger that
+    /// asks for the settings would wait for that one.
+    pub(super) fn deliver(&self, read: u64) {
+        {
+            let mut known = self.known.lock();
+            known.published = known.published.max(read);
+        }
+        // Again, since something can have come between the last look and the end of the turn.
+        while self.known.lock().has_ready() {
+            let Some(_turn) = self.reporting.try_lock() else {
+                return;
+            };
+            while let Some(told) = self.next() {
+                match told {
+                    Told::Event(event) => report!(event),
+                    Told::Skipped(bypass, list) => bypass.report_skipped(list),
+                }
+            }
+        }
+    }
+    /// The lock is not held for what is done with it.
+    fn next(&self) -> Option<Told> {
+        let mut known = self.known.lock();
+        let ready = known.has_ready();
+        let (_, told) = ready.then(|| known.queue.pop_front())??;
+        Some(told)
+    }
+}
+impl Known {
+    fn has_ready(&self) -> bool {
+        let next = self.queue.front();
+        next.is_some_and(|(read, _)| *read <= self.published)
+    }
+}
+
+/// Whose settings could not be read, and why.
+fn failure(error: &Error) -> (ProxySettingsOrigin, Failure) {
+    let (origin, cause) = match error {
+        Error::SystemRead(inner) => return failure(inner),
+        Error::SettingsProgram { program, cause } => {
+            let origin = match program {
+                SettingsHelper::Gsettings => Origin::Gnome,
+                SettingsHelper::Nmcli => Origin::NetworkManager,
+            };
+            (origin, of_program(cause))
+        }
+        Error::KdeSettings(cause) => (Origin::Kde, of_file(cause)),
+        Error::MacOsSettings(cause) => (Origin::MacOs, of_macos(cause)),
+        Error::WinHttpSettings(code) => (Origin::Windows, Failure::System(i64::from(*code))),
+        _ => (Origin::Application, Failure::Other),
+    };
+    (origin.into(), cause)
+}
+fn of_program(cause: &SettingsProgramFailure) -> Failure {
+    use SettingsProgramFailure as Program;
+    match cause {
+        Program::Spawn(e) => Failure::Spawn(e.kind()),
+        Program::WorkerStart(e) => Failure::WorkerStart(e.kind()),
+        Program::Stopped | Program::ReadOutput(None) => Failure::Stopped,
+        Program::MissingOutput => Failure::Io(io::ErrorKind::BrokenPipe),
+        Program::ReaderCapacity => Failure::ReaderCapacity,
+        Program::ReadOutput(Some(e)) | Program::Wait(e) => Failure::Io(e.kind()),
+        Program::Deadline => Failure::Deadline,
+        Program::OutputLimit => Failure::TooLong,
+        Program::InvalidUtf8 => Failure::Unreadable,
+        Program::Exit(code) => Failure::Exit(*code),
+    }
+}
+fn of_file(cause: &FileFailure) -> Failure {
+    match cause {
+        FileFailure::Open(e) | FileFailure::Read(e) => Failure::Io(e.kind()),
+        FileFailure::WorkerStart(e) => Failure::WorkerStart(e.kind()),
+        FileFailure::Stopped => Failure::Stopped,
+        FileFailure::ReaderCapacity => Failure::ReaderCapacity,
+        FileFailure::Deadline => Failure::Deadline,
+        FileFailure::TooLong => Failure::TooLong,
+        FileFailure::InvalidUtf8 => Failure::Unreadable,
+    }
+}
+fn of_macos(cause: &MacOsSettingsFailure) -> Failure {
+    match cause {
+        MacOsSettingsFailure::Store(status) => Failure::System(i64::from(*status)),
+        MacOsSettingsFailure::Unreadable => Failure::Unreadable,
+        MacOsSettingsFailure::Deadline => Failure::Deadline,
+        MacOsSettingsFailure::WorkerStart(e) => Failure::WorkerStart(e.kind()),
+        MacOsSettingsFailure::Stopped => Failure::Stopped,
+        MacOsSettingsFailure::ReaderCapacity => Failure::ReaderCapacity,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whoever reports has nothing to do with a read whose result is not there yet.
+    #[test]
+    fn a_read_that_is_not_over_is_not_told_of() {
+        let news = News::default();
+        let waiting = || news.known.lock().queue.len();
+        let first = news.read(Ok(None));
+        assert_eq!(waiting(), 1);
+        let second = news.read(Err(&Error::Closed));
+        news.deliver(first);
+        assert_eq!(waiting(), 1);
+        // The one after it is over sooner, and takes it along.
+        let third = news.read(Ok(None));
+        news.deliver(third);
+        assert_eq!(waiting(), 0);
+        news.deliver(second);
+        // Somebody else is at it.
+        let reporting = news.reporting.try_lock();
+        let fourth = news.read(Err(&Error::Closed));
+        news.deliver(fourth);
+        assert_eq!(waiting(), 1);
+        drop(reporting);
+        news.deliver(fourth);
+        assert_eq!(waiting(), 0);
+    }
+}

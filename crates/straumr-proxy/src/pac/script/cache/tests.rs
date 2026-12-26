@@ -928,7 +928,7 @@ fn whoever_is_told_of_a_quarantine_can_ask_again() {
                 worker.ask(&asked, budget)
             },
             move |asked| {
-                assert!(asked.hung);
+                assert!(asked.hung.is_some());
                 let place = free.try_acquire().is_some();
                 told_tx.send((place, again.find_proxy(&target))).unwrap();
             },

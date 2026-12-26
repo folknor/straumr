@@ -31,6 +31,9 @@ pub struct FailedRoute {
 #[derive(Clone)]
 pub(crate) struct Way {
     pub route: RouteTaken,
+    /// The same for an event.
+    #[cfg(feature = "http-connector")]
+    pub place: straumr_diagnostics::ProxyRoute,
     pub others: Arc<Vec<FailedRoute>>,
 }
 impl Way {

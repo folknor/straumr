@@ -56,6 +56,9 @@ struct Known {
 struct Record {
     /// Another one after an answer of the proxy.
     id: u64,
+    /// Whether it has ever put the proxy behind for whoever found out, whatever became of
+    /// that with time.
+    marked: bool,
     /// It failed, or was silent for `FAIR_WAIT` at once.
     down: Option<Instant>,
     /// Waits too short for that, by the share that the request had for each route. Every
@@ -144,13 +147,16 @@ impl Known {
             *id += 1;
             Record {
                 id: *id,
+                marked: false,
                 down: None,
                 short: Default::default(),
             }
         });
         let before = record.is_behind(reader, now);
         change(record);
-        !before && record.is_behind(reader, now)
+        let news = !before && record.is_behind(reader, now);
+        record.marked |= news;
+        news
     }
 
     fn forget(&mut self, place: &Place, which: impl Fn(&Rival) -> bool) {
@@ -254,9 +260,12 @@ impl DownList {
     }
 
     /// The proxy itself has answered. Nothing is held against it any more, and a wait that
-    /// is still under way adds nothing to what was.
-    pub fn answered(&self, proxy: &Proxy) {
-        self.known.lock().proxies.remove(&proxy.address());
+    /// is still under way adds nothing to what was. Whether [`Self::failed`] or
+    /// [`Self::silent`] had said that it goes behind. Most often it is asked again only once
+    /// that is over with time, so this does not depend on it.
+    pub fn answered(&self, proxy: &Proxy) -> bool {
+        let record = self.known.lock().proxies.remove(&proxy.address());
+        record.is_some_and(|record| record.marked)
     }
 
     /// The proxy could not be reached. Whether that puts it behind for `reader`, for whom
@@ -331,16 +340,20 @@ impl DownList {
     /// One of these can have answered for that target since then, or the winner failed for
     /// another connection. That is not noticed: until this is known to be of use, nobody
     /// can tell. The price is a detour for one target, through a proxy that has opened it.
-    pub fn opened<'a>(
+    ///
+    /// The result is what came with those of `beaten` that `reader` did not know this of.
+    pub fn opened<'a, T>(
         &self,
         target: &Target,
         winner: &Proxy,
-        beaten: impl Iterator<Item = &'a Proxy>,
-    ) {
+        beaten: impl Iterator<Item = (&'a Proxy, T)>,
+        reader: Reader,
+    ) -> Vec<T> {
+        let mut news = Vec::new();
         let now = self.clock.now();
         let (place, winner) = (place(target), winner.address());
         let mut known = self.known.lock();
-        for beaten in beaten.map(Proxy::address) {
+        for (beaten, tag) in beaten.map(|(proxy, tag)| (proxy.address(), tag)) {
             if beaten == winner {
                 continue;
             }
@@ -348,8 +361,15 @@ impl DownList {
             let same = |r: &&mut Rival| r.winner == winner && r.beaten == beaten;
             let mut there = known.rivals.get_mut(&place).into_iter().flatten();
             if let Some(rival) = there.find(same) {
+                let known = reader.is_fresh(rival.at, now);
                 rival.at = rival.at.max(now);
+                if !known && reader.is_fresh(now, now) {
+                    news.push(tag);
+                }
                 continue;
+            }
+            if reader.is_fresh(now, now) {
+                news.push(tag);
             }
             if known.rivals.values().map(Vec::len).sum::<usize>() >= DOWN_CAPACITY {
                 known.forget_oldest_rival();
@@ -360,6 +380,7 @@ impl DownList {
                 at: now,
             });
         }
+        news
     }
 
     /// Whether some proxy goes before another for `target`, if both are asked for a tunnel.

@@ -147,7 +147,7 @@ impl HttpConnector {
             session.await
         };
         let session = session
-            .inspect_err(|e| origin_failure(true, e))
+            .inspect_err(|e| origin_failure(None, e))
             .map_err(ConnectError::without_route)?;
         let means = Means {
             driver: request.driver,
@@ -188,7 +188,7 @@ impl HttpConnector {
             open(session, tunnel).await
         };
         let transport = transport
-            .inspect_err(|e| origin_failure(false, e))
+            .inspect_err(|e| origin_failure(Some(way.place), e))
             .map_err(|e| way.failed(e))?;
         Ok(Transport {
             // Without TLS of the origin's own, its errors are the tunnel's.
@@ -200,9 +200,9 @@ impl HttpConnector {
 async fn open(session: OriginSession, io: impl Duplex + 'static) -> crate::Result<Transport> {
     session.open(io).await.map_err(Error::OriginTls)
 }
-fn origin_failure(setup: bool, error: &Error) {
+fn origin_failure(route: Option<straumr_diagnostics::ProxyRoute>, error: &Error) {
     straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyOriginTlsFailed {
-        setup,
+        route,
         timeout: matches!(error, Error::Timeout { .. })
     });
 }
@@ -257,6 +257,7 @@ impl ForwardExchange for Prepared {
         let verdict = login.response(status, challenges, asked);
         if status == straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED {
             straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyForward407 {
+                route: call.way.place,
                 complete: asked == Dispatch::Sent,
                 rejected: matches!(&verdict, Err(Error::AuthenticationRejected { .. })),
             });

@@ -11,6 +11,7 @@ use crate::{
 use futures_lite::future::block_on;
 use std::{ffi::OsString, fmt, sync::Arc, time::Duration};
 use straumr_base::Lock;
+use straumr_diagnostics::ProxyBypassList;
 use straumr_http::Cutoff;
 
 /// An environment variable that selects a proxy, in the spelling that was found.
@@ -173,6 +174,7 @@ enum Settings {
     Live {
         reader: Arc<SettingsReader>,
         read: Lock<Arc<SettingsRead>>,
+        news: Arc<News>,
     },
 }
 impl System {
@@ -184,7 +186,9 @@ impl System {
     }
 }
 mod inspection;
+mod news;
 pub use inspection::ConfigIssue;
+use news::News;
 
 struct Inner {
     /// Of the caches, which outlive every lookup and are filled on the
@@ -254,6 +258,7 @@ impl Resolver {
         }
         table.bypass = Bypass::parse(&config.no_proxy, Dialect::NoProxy);
         table.bypass.loopback = false;
+        table.bypass.report_skipped(ProxyBypassList::Config);
         Ok(Self::plain(Kind::Table(Box::new(table))))
     }
     /// Ask the PAC script at an `http`, `https` or `file` URL.
@@ -353,18 +358,8 @@ impl Resolver {
             Kind::System(s) if s.bypass.matches(target) => vec![Route::Direct],
             Kind::System(_) => match self.settings_with(runner, &mut time).await? {
                 Some(s) => {
-                    straumr_diagnostics::report!(
-                        straumr_diagnostics::Event::ProxySystemSettingsSelected(s.origin.into())
-                    );
-                    inner
-                        .system(
-                            s,
-                            target,
-                            inner.options.failure.unwrap_or_default(),
-                            runner,
-                            &mut time,
-                        )
-                        .await?
+                    let failure = inner.options.failure.unwrap_or_default();
+                    inner.system(s, target, failure, runner, &mut time).await?
                 }
                 None => vec![Route::Direct],
             },
@@ -420,9 +415,9 @@ impl Resolver {
         let Kind::System(system) = &self.0.kind else {
             return Ok(None);
         };
-        let (reader, read) = match &system.source {
+        let (reader, read, news) = match &system.source {
             Settings::Fixed(s) => return Ok(Some((**s).clone())),
-            Settings::Live { reader, read } => (Arc::clone(reader), read),
+            Settings::Live { reader, read, news } => (Arc::clone(reader), read, news),
         };
         // The last read may have the error of an application's reader, which can do
         // anything when it is dropped: ask for these settings, for one.
@@ -443,11 +438,10 @@ impl Resolver {
         let whole = time.is_whole();
         let refresh = self.0.options.refresh();
         let failure_ttl = self.0.options.failure_ttl();
-        let read = entry.join(runner, time, move |end| {
+        let (seen, told) = (Arc::clone(news), Arc::clone(news));
+        let work = move |end: &Cutoff| {
             let result = reader(end).map_err(Arc::new);
-            straumr_diagnostics::report!(straumr_diagnostics::Event::ProxySettingsRefreshed {
-                succeeded: result.is_ok()
-            });
+            let read = seen.read(result.as_ref().map(Option::as_ref).map_err(|e| &**e));
             let ttl = match &result {
                 Ok(_) => refresh,
                 Err(error) if cache_settings_error(error, whole) => {
@@ -455,8 +449,9 @@ impl Resolver {
                 }
                 Err(_) => Some(Duration::ZERO),
             };
-            Reading { result, ttl }
-        });
+            (Reading { result, ttl }, read)
+        };
+        let read = entry.join_then(runner, time, work, move |read| told.deliver(read));
         match &read.await.result {
             Ok(settings) => Ok(settings.clone()),
             Err(error) => Err(Error::SystemRead(Arc::clone(error))),
@@ -782,16 +777,22 @@ impl ResolverBuilder {
             .unwrap_or_else(|| std::env::vars_os().collect());
         let vars = EnvironmentSnapshot::new(vars, cfg!(windows));
         let table = environment(&vars, cfg!(windows));
+        table.bypass.report_skipped(ProxyBypassList::Environment);
         let kind = if !table.proxies.is_empty() || matches!(self.source, SettingsSource::Disabled) {
             Kind::Table(Box::new(table))
         } else {
             let live = |reader| Settings::Live {
                 reader,
                 read: Lock::default(),
+                news: Arc::default(),
             };
             let source = match self.source {
                 SettingsSource::Disabled => unreachable!("handled with the environment"),
-                SettingsSource::Fixed(s) => Settings::Fixed(s),
+                SettingsSource::Fixed(s) => {
+                    let list = ProxyBypassList::System(s.origin.into());
+                    s.bypass.report_skipped(list);
+                    Settings::Fixed(s)
+                }
                 SettingsSource::Reader(reader) => live(reader),
                 SettingsSource::Desktop => {
                     #[cfg(all(unix, not(target_os = "macos")))]

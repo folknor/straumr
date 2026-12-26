@@ -6,7 +6,10 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use straumr_diagnostics::{Event, ProxyLookupFailure as Cause, set_observer};
+use straumr_diagnostics::{
+    Event, ProxyBypassList, ProxyLookupFailure as Cause, ProxyRoute, ProxyRouteFailure,
+    ProxyScheme, ProxySettingsFailure, ProxySettingsNews, ProxySettingsOrigin, set_observer,
+};
 use straumr_http::{BlockingClient, Config, Request};
 use straumr_proxy::{HttpConnector, Proxy, ProxyConnector, Resolver, Route, Target};
 use support::{head, serve};
@@ -24,6 +27,13 @@ fn failures_before_and_after_route_attempts() {
                 | Event::ProxyRouteFailed { .. }
                 | Event::ProxyForward407 { .. }
                 | Event::ProxyOriginTlsFailed { .. }
+                | Event::ProxyAnsweredAgain { .. }
+                | Event::ProxyBypassEntrySkipped { .. }
+                | Event::ProxyFailedOver { .. }
+                | Event::ProxyMarkedDown { .. }
+                | Event::ProxySettingsRead { .. }
+                | Event::ProxySettingsReadFailed { .. }
+                | Event::ProxySilentForTarget { .. }
         ) {
             EVENTS.lock().unwrap().push(event);
         }
@@ -64,12 +74,24 @@ fn failures_before_and_after_route_attempts() {
         }))
         .build();
     let routes = ProxyConnector::new(failed_read);
-    for _ in 0..2 {
+    for first in [true, false] {
         assert!(routes.connect_blocking(&target).is_err());
+        if first {
+            let told = EVENTS.lock().unwrap().remove(0);
+            let failed = Event::ProxySettingsReadFailed {
+                origin: ProxySettingsOrigin::Application,
+                cause: ProxySettingsFailure::Other,
+            };
+            assert_eq!(told, failed);
+        }
         one(Event::ProxyLookupFailed {
             cause: Cause::SettingsRead,
         });
     }
+    let all = || std::mem::take(&mut *EVENTS.lock().unwrap());
+    settings_that_change(&target, all);
+    entries_that_cannot_be_read(all);
+    proxies_that_come_and_go(all);
     #[cfg(all(feature = "pac", not(any(windows, target_os = "macos"))))]
     {
         let failed_script = Resolver::pac_script("function FindProxyForURL() { throw 'private'; }");
@@ -92,7 +114,7 @@ fn failures_before_and_after_route_attempts() {
     ));
     assert!(c.send(Request::get("https://localhost/").unwrap()).is_err());
     one(Event::ProxyOriginTlsFailed {
-        setup: true,
+        route: None,
         timeout: false,
     });
     let origin = serve(|_| {});
@@ -102,7 +124,11 @@ fn failures_before_and_after_route_attempts() {
             .is_err()
     );
     one(Event::ProxyOriginTlsFailed {
-        setup: false,
+        route: Some(ProxyRoute {
+            index: 0,
+            count: 1,
+            proxy: None,
+        }),
         timeout: false,
     });
     let proxy = serve(|mut peer| {
@@ -123,6 +149,11 @@ fn failures_before_and_after_route_attempts() {
             .unwrap();
         assert_eq!(response.status, 407);
         one(Event::ProxyForward407 {
+            route: ProxyRoute {
+                index: 0,
+                count: 1,
+                proxy: Some(ProxyScheme::Http),
+            },
             complete: true,
             rejected,
         });
@@ -130,6 +161,276 @@ fn failures_before_and_after_route_attempts() {
         assert_eq!(routes.clone().clear_refusal(&p), rejected);
         assert_eq!(routes.refusal_count(), 0);
     }
+}
+
+/// A reader is asked for every lookup here. It is told what is new.
+fn settings_that_change(target: &Target, events: impl Fn() -> Vec<Event>) {
+    use ProxySettingsNews::{Changed, First, Recovered};
+    use straumr_proxy::{Bypass, Dialect, Error, FileFailure, Origin, ProxySlot, SystemSettings};
+    type Reading = Result<Option<SystemSettings>, Error>;
+    let next: Arc<Mutex<Option<Reading>>> = Arc::default();
+    let reading = Arc::clone(&next);
+    let resolver = Resolver::builder()
+        .environment([] as [(&str, &str); 0])
+        .refresh(Some(Duration::ZERO))
+        .settings(straumr_proxy::SettingsSource::reader(move |_| {
+            reading.lock().unwrap().take().unwrap()
+        }))
+        .build();
+    let after = |reading: Reading| {
+        *next.lock().unwrap() = Some(reading);
+        drop(resolver.lookup(target));
+        events()
+    };
+    let gnome = |proxy: &str, list: &str| {
+        let mut s = SystemSettings::new(Origin::Gnome);
+        s.proxies.https = ProxySlot::from(Proxy::parse(proxy).unwrap());
+        s.bypass = Bypass::parse(list, Dialect::GSettings);
+        Ok(Some(s))
+    };
+    let read = |news, some: bool| Event::ProxySettingsRead {
+        news,
+        origin: some.then_some(ProxySettingsOrigin::Gnome),
+        detect: false,
+        script: false,
+        proxies: some,
+    };
+    let skipped = |index| Event::ProxyBypassEntrySkipped {
+        list: ProxyBypassList::System(ProxySettingsOrigin::Gnome),
+        reversed: false,
+        index,
+    };
+    let kde = |kind: std::io::ErrorKind| Err(Error::KdeSettings(FileFailure::Open(kind.into())));
+    let failed = |kind| Event::ProxySettingsReadFailed {
+        origin: ProxySettingsOrigin::Kde,
+        cause: ProxySettingsFailure::Io(kind),
+    };
+    let (denied, gone) = (
+        std::io::ErrorKind::PermissionDenied,
+        std::io::ErrorKind::NotFound,
+    );
+    assert_eq!(after(Ok(None)), [read(First, false)]);
+    assert_eq!(after(Ok(None)), []);
+    // Only another list of what cannot be read is told of.
+    let bad = "a.x,[bad,h:port";
+    assert_eq!(
+        after(gnome("p:1", bad)),
+        [read(Changed, true), skipped(1), skipped(2)]
+    );
+    assert_eq!(after(gnome("p:1", bad)), []);
+    assert_eq!(after(gnome("p:2", bad)), [read(Changed, true)]);
+    assert_eq!(after(kde(denied)), [failed(denied)]);
+    assert_eq!(after(kde(denied)), []);
+    assert_eq!(after(kde(gone)), [failed(gone)]);
+    assert_eq!(after(kde(denied)), []);
+    assert_eq!(after(gnome("p:2", bad)), [read(Recovered, true)]);
+    assert_eq!(after(kde(gone)), [failed(gone)]);
+    assert_eq!(after(gnome("p:1", bad)), [read(Changed, true)]);
+    // One that was mended and is broken again is told of again.
+    assert_eq!(after(gnome("p:1", "a.x")), [read(Changed, true)]);
+    assert_eq!(
+        after(gnome("p:1", "[bad")),
+        [read(Changed, true), skipped(0)]
+    );
+    assert_eq!(after(Ok(None)), [read(Changed, false)]);
+}
+
+/// Where a list is used, and not where it is parsed.
+fn entries_that_cannot_be_read(events: impl Fn() -> Vec<Event>) {
+    use straumr_proxy::{Bypass, Dialect, Origin, ProxyConfig, SystemSettings};
+    let skipped = |list, reversed| Event::ProxyBypassEntrySkipped {
+        list,
+        reversed,
+        index: 1,
+    };
+    let mut settings = SystemSettings::new(Origin::Kde);
+    settings.bypass = Bypass::parse("a.x,[bad", Dialect::KdeReversed);
+    assert_eq!(events(), []);
+    let system = Resolver::builder()
+        .environment([("NO_PROXY", "a.x,[bad")])
+        .settings(settings.clone())
+        .build();
+    assert_eq!(
+        events(),
+        [
+            skipped(ProxyBypassList::Environment, false),
+            skipped(ProxyBypassList::System(ProxySettingsOrigin::Kde), true),
+        ]
+    );
+    drop(system.lookup(&Target::parse("https://b.x").unwrap()));
+    // The variable decides alone.
+    let _ = Resolver::builder()
+        .environment([("HTTP_PROXY", "p:1")])
+        .settings(settings)
+        .build();
+    assert_eq!(events(), []);
+    let config = ProxyConfig {
+        no_proxy: "a.x,[bad".into(),
+        ..ProxyConfig::default()
+    };
+    Resolver::explicit(&config).unwrap();
+    assert_eq!(events(), [skipped(ProxyBypassList::Config, false)]);
+}
+
+/// Two proxies, of which the first is not there, then silent for a target, then back.
+fn proxies_that_come_and_go(events: impl Fn() -> Vec<Event>) {
+    use futures_lite::future::{block_on, poll_once};
+    use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
+    use straumr_proxy::{
+        Dial, DialError, Dialling, Found, Looking, Lookup, Network, NetworkStream,
+    };
+    use straumr_test_support::HandClock;
+    const OPEN: u8 = 0;
+    const GONE: u8 = 1;
+    const MUTE: u8 = 2;
+    const UNREACHED: u8 = 3;
+    struct Peer {
+        mute: bool,
+        reply: futures_lite::io::Cursor<&'static [u8]>,
+    }
+    impl futures_lite::AsyncRead for Peer {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut [u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if self.mute {
+                return std::task::Poll::Pending;
+            }
+            std::pin::Pin::new(&mut self.reply).poll_read(cx, buf)
+        }
+    }
+    impl futures_lite::AsyncWrite for Peer {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+    struct Net(Arc<[AtomicU8; 2]>);
+    impl Network for Net {
+        fn lookup(&self, _: Lookup) -> Looking {
+            Box::pin(async { Ok(Found::ByName) })
+        }
+        fn connect(&self, ask: Dial) -> Dialling {
+            let does = self.0[usize::from(ask.host() == "b.test")].load(SeqCst);
+            Box::pin(async move {
+                ask.trying(true)?;
+                match does {
+                    GONE => Err(DialError::Unreachable(
+                        std::io::ErrorKind::ConnectionRefused.into(),
+                    )),
+                    UNREACHED => std::future::pending().await,
+                    does => Ok(NetworkStream::new(Peer {
+                        mute: does == MUTE,
+                        reply: futures_lite::io::Cursor::new(b"HTTP/1.1 200 OK\r\n\r\n"),
+                    })),
+                }
+            })
+        }
+    }
+    let does = Arc::new([AtomicU8::new(GONE), AtomicU8::new(OPEN)]);
+    let clock = HandClock::new();
+    let routes = ["http://a.test", "http://b.test"].map(|p| Route::Proxy(Proxy::parse(p).unwrap()));
+    let ten = ProxyConnector::new_with_clock(Resolver::routes(routes.to_vec()), clock.handle())
+        .with_network(Arc::new(Net(Arc::clone(&does))))
+        .with_timeout(Duration::from_secs(10));
+    let two = ten.clone().with_timeout(Duration::from_secs(2));
+    // Half of the time is that of the first one.
+    let connect = |connector: &ProxyConnector, waits: Option<u64>| {
+        let target = Target::new("x", "o.test", 25).unwrap();
+        let mut connect = Box::pin(connector.connect(&target));
+        if let Some(seconds) = waits {
+            assert!(block_on(poll_once(&mut connect)).is_none());
+            clock.advance(Duration::from_secs(seconds));
+        }
+        assert!(block_on(poll_once(&mut connect)).unwrap().is_ok());
+        events()
+    };
+    let route = |index| ProxyRoute {
+        index,
+        count: 2,
+        proxy: Some(ProxyScheme::Http),
+    };
+    let (first, second) = (route(0), route(1));
+    let failed = |cause| Event::ProxyRouteFailed {
+        route: first,
+        cause,
+    };
+    let down = |cause, added_up| Event::ProxyMarkedDown {
+        route: first,
+        cause,
+        added_up,
+    };
+    let over = Event::ProxyFailedOver {
+        route: second,
+        failed: 1,
+    };
+    let again = Event::ProxyAnsweredAgain { route: first };
+    let refused = ProxyRouteFailure::ProxyUnreachable(std::io::ErrorKind::ConnectionRefused);
+    let timeout = ProxyRouteFailure::Timeout;
+    assert_eq!(
+        connect(&ten, None),
+        [down(refused, false), failed(refused), over]
+    );
+    // It is passed over, which was told.
+    assert_eq!(connect(&ten, None), []);
+    // The time is over, and it is there again.
+    clock.advance(Duration::from_secs(300));
+    does[0].store(OPEN, SeqCst);
+    assert_eq!(connect(&ten, None), [again]);
+    assert_eq!(connect(&ten, None), []);
+    // Two short waits.
+    does[0].store(UNREACHED, SeqCst);
+    assert_eq!(connect(&two, Some(1)), [failed(timeout), over]);
+    assert_eq!(
+        connect(&two, Some(1)),
+        [down(timeout, true), failed(timeout), over]
+    );
+    // It is connected and says nothing. The other one goes first after that.
+    does[0].store(MUTE, SeqCst);
+    let silent = Event::ProxySilentForTarget {
+        route: first,
+        opened_by: second,
+    };
+    assert_eq!(
+        connect(&ten, Some(5)),
+        [again, failed(timeout), silent, over]
+    );
+    assert_eq!(connect(&ten, None), []);
+    // The first of the list is asked second.
+    does[0].store(OPEN, SeqCst);
+    does[1].store(GONE, SeqCst);
+    let (route, cause) = (second, refused);
+    assert_eq!(
+        connect(&ten, None),
+        [
+            Event::ProxyMarkedDown {
+                route,
+                cause,
+                added_up: false,
+            },
+            Event::ProxyRouteFailed { route, cause },
+            Event::ProxyFailedOver {
+                route: first,
+                failed: 1,
+            },
+        ]
+    );
 }
 
 /// A script that catches what it is refused gives routes, and one that does not fails. Both
@@ -180,7 +481,17 @@ fn helpers_without_an_answer(target: &Target, events: impl Fn() -> Vec<Event>) {
             .lookup_timeout(Duration::from_secs(20))
             .build();
         assert_eq!(resolver.lookup(target).unwrap(), [Route::Direct]);
-        events()
+        let mut events = events();
+        // Once for each resolver, after what the programs have to do with.
+        let read = Event::ProxySettingsRead {
+            news: ProxySettingsNews::First,
+            origin: None,
+            detect: false,
+            script: false,
+            proxies: false,
+        };
+        assert_eq!(events.pop(), Some(read));
+        events
     };
     let failed = |query, code| Event::ProxyHelperFailed { query, code };
     let missing = |query| Event::ProxyHelperMissing { query };

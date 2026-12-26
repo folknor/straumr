@@ -66,6 +66,19 @@ const SCHEME_VOCABULARIES: &[SchemeRow] = {
     ]
 };
 
+impl From<Scheme> for straumr_diagnostics::ProxyScheme {
+    fn from(scheme: Scheme) -> Self {
+        match scheme {
+            Scheme::Http => Self::Http,
+            Scheme::Https => Self::Https,
+            Scheme::Socks4 => Self::Socks4,
+            Scheme::Socks4a => Self::Socks4a,
+            Scheme::Socks5 => Self::Socks5,
+            Scheme::Socks5h => Self::Socks5h,
+        }
+    }
+}
+
 impl Scheme {
     pub fn as_str(self) -> &'static str {
         match self {

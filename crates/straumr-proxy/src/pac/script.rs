@@ -156,16 +156,16 @@ struct Worker {
 /// What came of asking a worker.
 struct Asked {
     answer: Result<String>,
-    /// It gave no answer in time, and is set aside now.
-    hung: bool,
+    /// It gave no answer in time, and is set aside now for this long.
+    hung: Option<Duration>,
     seen: Seen,
 }
 impl Asked {
     /// Only once the turn is over: whoever is told of it can ask the same script.
     fn told(self) -> Result<String> {
         self.seen.told();
-        if self.hung {
-            report!(Event::ProxyPacWorkerQuarantined);
+        if let Some(wait) = self.hung {
+            report!(Event::ProxyPacWorkerQuarantined { wait });
         }
         self.answer
     }
@@ -189,7 +189,7 @@ impl Worker {
     fn ask(&mut self, target: &Target, budget: &Cutoff) -> Asked {
         let refused = |why| Asked {
             answer: Err(why),
-            hung: false,
+            hung: None,
             seen: Seen::default(),
         };
         let mut seen = Seen::default();
@@ -239,16 +239,17 @@ impl Worker {
             if let Ok(answer) = answer {
                 return Asked {
                     answer,
-                    hung: false,
+                    hung: None,
                     seen,
                 };
             }
         }
         let clock = Arc::clone(&self.runtime.clock);
-        self.state = State::Stuck(Cutoff::after(clock, self.runtime.tuning.quarantine));
+        let wait = self.runtime.tuning.quarantine;
+        self.state = State::Stuck(Cutoff::after(clock, wait));
         Asked {
             answer: Err(Error::Script(ScriptFailure::NoAnswer)),
-            hung: true,
+            hung: Some(wait),
             seen,
         }
     }

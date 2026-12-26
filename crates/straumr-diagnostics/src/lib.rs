@@ -63,7 +63,25 @@ pub enum Event {
         /// How the first attempt failed.
         failure: HttpFailure,
     },
-    ProxyBypassEntrySkipped,
+    /// A proxy that had been marked down has answered, if only with a connection or a refusal,
+    /// and goes behind no other one for that any more. Once for each answer that ends it,
+    /// however often [`ProxyMarkedDown`](Self::ProxyMarkedDown) came before. There can be a
+    /// mark without this, since only so many proxies are remembered, and if both happen at
+    /// the same time this can arrive first.
+    ProxyAnsweredAgain {
+        route: ProxyRoute,
+    },
+    /// An entry of a list of hosts that need no proxy cannot be read. Told when the list is
+    /// taken into use, for each of them. For settings that are read again it is told anew, for
+    /// each, only if anything about these entries is not as it was.
+    ProxyBypassEntrySkipped {
+        list: ProxyBypassList,
+        /// The list says who does use the proxy. With an entry that cannot be read, everybody
+        /// does.
+        reversed: bool,
+        /// Among the entries that are not empty, from 0.
+        index: usize,
+    },
     /// The settings ask for automatic discovery, and nothing here can evaluate a
     /// PAC script. No network was asked.
     ProxyDiscoveryEngineMissing,
@@ -79,6 +97,14 @@ pub enum Event {
     ProxyHelperMissing {
         query: ProxyHelperQuery,
     },
+    /// A route has opened after others had failed. What the connection is for can still
+    /// fail, such as TLS with the origin. A route that came first only because a proxy is
+    /// passed over is not told of.
+    ProxyFailedOver {
+        route: ProxyRoute,
+        /// So many routes failed before.
+        failed: usize,
+    },
     /// A login can make no further answer for its proxy, which has refused nothing.
     ProxyLoginExhausted,
     /// An open failed before it could attempt a route, possibly after
@@ -88,16 +114,30 @@ pub enum Event {
     },
     /// Origin TLS under the proxy connector, including its deadline.
     ProxyOriginTlsFailed {
-        setup: bool,
+        /// `None` if TLS could not be set up, which is before a route is looked for.
+        route: Option<ProxyRoute>,
         timeout: bool,
     },
     /// A forwarded request received 407, even if returned as a response.
     /// A completed request need not have carried a login.
     ProxyForward407 {
+        route: ProxyRoute,
         complete: bool,
         rejected: bool,
     },
-    ProxyMarkedDown,
+    /// The proxy could not be reached or did not answer. That is remembered for some minutes
+    /// or until it answers, and proxies of the same list that are not down are preferred to it,
+    /// unless a direct route is between them. Told when that begins
+    /// for requests like the one that found out, and not for each that finds the same. It
+    /// comes again if the proxy is still silent after that time, or for requests with more
+    /// time.
+    ProxyMarkedDown {
+        route: ProxyRoute,
+        cause: ProxyRouteFailure,
+        /// No wait was long enough by itself, but several one after the other were. That
+        /// counts for requests with about as much time for each route, or less.
+        added_up: bool,
+    },
     ProxyPacFallback,
     /// A PAC script was told less than it asked for, or was refused something. If it gave
     /// routes all the same, they can be others than it would give otherwise: many scripts
@@ -108,17 +148,48 @@ pub enum Event {
         loading: bool,
         cause: ProxyPacShortage,
     },
-    ProxyPacWorkerQuarantined,
-    ProxyPasswordBackoff,
+    /// A PAC script is not asked for this long.
+    ProxyPacWorkerQuarantined {
+        wait: std::time::Duration,
+    },
+    /// A password got no verdict, and is not sent again for this long.
+    ProxyPasswordBackoff {
+        wait: std::time::Duration,
+    },
     ProxyPasswordRefused,
     ProxyRouteFailed {
-        proxied: bool,
+        route: ProxyRoute,
         cause: ProxyRouteFailure,
     },
-    ProxySettingsRefreshed {
-        succeeded: bool,
+    /// The settings of the system were read, and there is something new about them. The
+    /// fields say what kind of settings they are, and all can be the same after a change.
+    /// With none of them set, connections are direct.
+    ProxySettingsRead {
+        news: ProxySettingsNews,
+        /// `None` if there are no settings.
+        origin: Option<ProxySettingsOrigin>,
+        /// They ask for a search for a PAC script in the network.
+        detect: bool,
+        /// A PAC script is named, readable or not.
+        script: bool,
+        /// Proxies are named, readable or not.
+        proxies: bool,
     },
-    ProxySystemSettingsSelected(ProxySettingsOrigin),
+    /// The settings of the system could not be read. Each way to fail is told once
+    /// until they are read again.
+    ProxySettingsReadFailed {
+        /// Whose settings, or `Application` if its own reader failed.
+        origin: ProxySettingsOrigin,
+        cause: ProxySettingsFailure,
+    },
+    /// While a tunnel was opened, the proxy of `route` was connected and no reply came from it
+    /// for longer than `opened_by` then took to open a tunnel to the same target. That is
+    /// remembered for this target, for which the other proxy can go first from now on. It
+    /// does not say that the proxy is at fault, which is not marked down for it.
+    ProxySilentForTarget {
+        route: ProxyRoute,
+        opened_by: ProxyRoute,
+    },
     ProxyWpadCandidateFailed,
     /// Another thread was at work with the same RSA key, so this operation made a blinding
     /// pair of its own. That is slower and as safe.
@@ -547,7 +618,7 @@ impl Event {
             | Self::HttpInvariant { .. }
             | Self::ServerPanicked { .. }
             | Self::ServerTaskPanicked => Level::Error,
-            Self::ProxySettingsRefreshed { succeeded: false }
+            Self::ProxySettingsReadFailed { .. }
             | Self::ServerDrained { survivors: 1.. }
             | Self::ServerStopping { forced: true }
             | Self::ServerFailed {
@@ -555,14 +626,14 @@ impl Event {
                 ..
             }
             | Self::EntropyUnavailable
-            | Self::ProxyBypassEntrySkipped
+            | Self::ProxyBypassEntrySkipped { .. }
             | Self::ProxyDiscoveryUnavailable
             | Self::ProxyHelperFailed { .. }
             | Self::ProxyHelperMissing { .. }
-            | Self::ProxyMarkedDown
+            | Self::ProxyMarkedDown { .. }
             | Self::ProxyPacFallback
             | Self::ProxyPacShortage { .. }
-            | Self::ProxyPacWorkerQuarantined
+            | Self::ProxyPacWorkerQuarantined { .. }
             | Self::ProxyPasswordRefused
             | Self::ServerAcceptRetry { .. }
             | Self::ServerPathLockUnavailable { .. }
@@ -593,15 +664,17 @@ impl Event {
             | Self::HttpTlsFailed { .. }
             | Self::HttpRedirect { .. }
             | Self::HttpReplay { .. }
+            | Self::ProxyAnsweredAgain { .. }
             | Self::ProxyDiscoveryEngineMissing
+            | Self::ProxyFailedOver { .. }
             | Self::ProxyLoginExhausted
-            | Self::ProxyPasswordBackoff
+            | Self::ProxyPasswordBackoff { .. }
             | Self::ProxyLookupFailed { .. }
             | Self::ProxyOriginTlsFailed { .. }
             | Self::ProxyForward407 { .. }
             | Self::ProxyRouteFailed { .. }
-            | Self::ProxySettingsRefreshed { .. }
-            | Self::ProxySystemSettingsSelected(_)
+            | Self::ProxySettingsRead { .. }
+            | Self::ProxySilentForTarget { .. }
             | Self::ProxyWpadCandidateFailed
             | Self::RsaBlindingCacheBusy
             | Self::ServerAccepted { .. }
@@ -630,6 +703,79 @@ impl Event {
             | Self::WsWriteTimeout => Level::Debug,
         }
     }
+}
+
+/// A route by its place in the list that this connection got, which is the resolver's
+/// order and not the one in which routes are tried. Another target can have another list, so
+/// this does not say which proxy it is beyond that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProxyRoute {
+    /// From 0.
+    pub index: usize,
+    /// The length of the list, direct routes included.
+    pub count: usize,
+    /// `None` for a direct route.
+    pub proxy: Option<ProxyScheme>,
+}
+
+/// How a proxy is spoken to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ProxyScheme {
+    Http,
+    Https,
+    Socks4,
+    Socks4a,
+    Socks5,
+    Socks5h,
+}
+
+/// Whose list of hosts that need no proxy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ProxyBypassList {
+    /// `ProxyConfig::no_proxy` of the application.
+    Config,
+    /// `NO_PROXY`, in either spelling.
+    Environment,
+    System(ProxySettingsOrigin),
+}
+
+/// What is new about the settings of the system.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ProxySettingsNews {
+    /// They were not read before.
+    First,
+    /// Anything about them is not as it was when they were last read.
+    Changed,
+    /// They are as they were before reading them failed.
+    Recovered,
+}
+
+/// Why settings could not be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ProxySettingsFailure {
+    /// The program that knows them could not be started.
+    Spawn(std::io::ErrorKind),
+    /// There was no thread for it.
+    WorkerStart(std::io::ErrorKind),
+    /// The thread that read them is gone.
+    Stopped,
+    /// Too many other reads are not over yet.
+    ReaderCapacity,
+    Deadline,
+    Io(std::io::ErrorKind),
+    TooLong,
+    /// What was read makes no sense.
+    Unreadable,
+    /// The program ended with this code, or by a signal if there is none.
+    Exit(Option<i32>),
+    /// The code of Windows or macOS.
+    System(i64),
+    /// An error that a reader of the application made up.
+    Other,
 }
 
 /// Where the selected proxy settings came from.

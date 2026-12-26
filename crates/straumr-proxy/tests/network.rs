@@ -653,6 +653,52 @@ fn an_answer_is_news_on_every_connection() {
     assert_eq!(fake.dialled(), ["a.test:1080"]);
 }
 
+/// The proxy is asked for one address after the other, and what it said last is the error.
+/// Silence after that takes nothing back.
+#[test]
+fn the_latest_refusal_of_a_socks_proxy_counts() {
+    type Then = fn() -> Dialling;
+    let silent: Then = || fails(DialError::Silent(io::ErrorKind::TimedOut.into()));
+    let gone: Then = || {
+        fails(DialError::Unreachable(
+            io::ErrorKind::ConnectionRefused.into(),
+        ))
+    };
+    for (codes, then, expected) in [
+        (&[3, 5][..], None, 5),
+        (&[3, 5], Some(silent), 5),
+        (&[3, 5], Some(gone), 5),
+        (&[3, 5, 4], Some(silent), 4),
+        // It has said something else since, which ends it.
+        (&[3, 5, 1], Some(silent), 1),
+    ] {
+        let count = AtomicUsize::new(0);
+        let addresses = codes.len() + usize::from(then.is_some());
+        let fake = Fake::with(
+            move |ask| {
+                let list = (1..=addresses).map(|n| format!("192.0.2.{n}:9").parse().unwrap());
+                let found = match ask.needs_address() {
+                    true => Found::Addresses(list.collect()),
+                    false => Found::ByName,
+                };
+                Box::pin(async { Ok(found) })
+            },
+            move |_| match codes.get(count.fetch_add(1, SeqCst)) {
+                Some(code) => socks_that_says(&Heard::default(), *code),
+                None => then.unwrap()(),
+            },
+        );
+        let c = through(&["socks5://a.test", "direct"], &fake);
+        let error = why(block_on(c.connect(&origin())));
+        assert!(
+            matches!(&error, Error::Socks(reply) if reply.code() == expected),
+            "{error:?}"
+        );
+        let tried = addresses - usize::from(expected == 1);
+        assert_eq!(fake.dialled().len(), tried);
+    }
+}
+
 /// This host is not looked up anywhere else, and an address not at all.
 #[test]
 fn what_is_known_is_not_looked_up() {

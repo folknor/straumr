@@ -339,8 +339,11 @@ impl Drop for Permit {
                 .min(Duration::from_secs(1 << login.doubts.min(63)));
             login.not_before = Some(Cutoff::after(Arc::clone(&self.clock), wait));
             drop(login);
+            self.pass_turn();
             if !wait.is_zero() {
-                straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyPasswordBackoff);
+                straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyPasswordBackoff {
+                    wait
+                });
             }
         }
     }

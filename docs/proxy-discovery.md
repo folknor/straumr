@@ -81,9 +81,26 @@ its own socket options. A dynamic desktop origin is known only after a read.
 
 For failed opens, diagnostics report `ProxyLookupFailed` before a route can be
 tried and `ProxyRouteFailed` per failed attempt, including `LoginCapacity`.
-`ProxyOriginTlsFailed` distinguishes session setup from the handshake.
+`ProxyOriginTlsFailed` has no `route` if the session could not be set up, and that of the
+connection if the handshake failed.
 `ProxyForward407` reports whether the transport took the whole request and
 whether the exchange rejected a login, even with `refusals_as_responses()`.
+
+No event names a host. A `ProxyRoute` in one says which place a route has in the list that the
+resolver gave for that connection, how long the list is, and the scheme of the proxy, or none for
+a direct route. Lists can differ from target to target, so the same place can be another proxy.
+What else is told of the settings:
+
+- `ProxySettingsRead`: the settings of the system were read for the first time, are not what
+  they were, or can be read again. Reading them again with the same result is no event. The fields
+  say where they are from and whether they have a search for a script, a named script or proxies. A
+  change of an address or of the exceptions leaves them as they were.
+- `ProxySettingsReadFailed`, at `Warn`: whose settings could not be read, and the kind of failure.
+  Each kind comes once until the settings can be read again.
+- `ProxyBypassEntrySkipped`, at `Warn`: an entry of a [bypass list](#environment-variables-and-no_proxy)
+  that is in use cannot be read, by its place among those that are not empty, from 0. It comes when
+  the resolver is made, and for the settings of the system when they are read and anything
+  about the unreadable entries is not as before, and then for all of them. `Bypass::parse` tells of nothing, since its result has `skipped()`.
 
 ## Environment variables and `NO_PROXY`
 
@@ -658,12 +675,27 @@ this, since it gets its refusal as an answer to the request.
   `socks4a`, and it neither comes from forwarded requests nor counts for them, as a forwarding
   proxy has done its part once it is connected. After TLS with an `https` proxy or the
   greeting of SOCKS 5, silence ends the attempt, and no later route is tried.
-- **SOCKS local-DNS retries**: for `socks4://` and `socks5://` (which resolve
-  the origin locally), up to `with_socks_addresses` (default 4) origin
-  addresses are tried. On SOCKS 5, origin-unreachable replies
-  (`NetworkUnreachable`, `HostUnreachable`, `ConnectionRefused`, `TtlExpired`)
-  advance to the next resolved origin address; if all fail, the first refusal
-  is returned.
+- **SOCKS local-DNS retries**: a `socks5://` proxy, for which the origin is resolved
+  locally, is asked for
+  up to `with_socks_addresses` (default 4) origin addresses. The replies
+  `NetworkUnreachable`, `HostUnreachable`, `ConnectionRefused` and `TtlExpired`
+  lead to the next one. If none opens, the latest of these replies is the error, also if a
+  timeout, a closed connection, an I/O error or a proxy that cannot be reached came after it. Any other
+  reply, a malformed one and a refused login are the error themselves. A `socks4://` proxy is asked for the first IPv4 address alone, since its reply does
+  not say why it refused. With `socks4a://` and `socks5h://` the proxy resolves the name.
+
+The events of `straumr-diagnostics` about this, each with the `ProxyRoute`:
+
+- `ProxyMarkedDown`, at `Warn`: a proxy is remembered as down, and why. It comes once for
+  requests with about the same time for each route, and not for each that finds the same.
+  `added_up` says that it took several short waits, so it counts for requests with about as much time
+  or less.
+- `ProxyAnsweredAgain`: such a proxy has answered. That is often long after the time in which it
+  was passed over, since nobody asks it before if another one works.
+- `ProxySilentForTarget`: no reply came from a proxy that was connected, and another one opened a
+  tunnel to the same target in less time. That is remembered for this target.
+- `ProxyFailedOver`: a route has opened after others had failed in the same attempt. One that
+  works at once because a proxy is passed over is not told of.
 
 See [timeouts and errors](timeouts-and-errors.md) for how deadlines are split
 across routes and how `ConnectError` reports the other routes that failed.

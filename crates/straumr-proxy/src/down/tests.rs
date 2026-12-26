@@ -58,9 +58,16 @@ impl Fixture {
     fn waits(&self, share: Duration) -> bool {
         self.silent(with(share), self.before(share), share)
     }
-    fn opens(&self, to: &str, winner: &str, beaten: &str) {
-        let beaten: Vec<_> = beaten.split(' ').map(proxy).collect();
-        self.list.opened(&target(to), &proxy(winner), beaten.iter());
+    fn opens(&self, to: &str, winner: &str, beaten: &str) -> String {
+        self.opens_for(with(SECOND), to, winner, beaten)
+    }
+    /// Those of whom it is news.
+    fn opens_for(&self, reader: Reader, to: &str, winner: &str, beaten: &str) -> String {
+        let beaten: Vec<_> = beaten.split(' ').map(|host| (proxy(host), host)).collect();
+        let beaten = beaten.iter().map(|(proxy, host)| (proxy, *host));
+        let winner = proxy(winner);
+        let news = self.list.opened(&target(to), &winner, beaten, reader);
+        news.join(" ")
     }
 }
 
@@ -97,9 +104,54 @@ fn short_waits_add_up_until_the_proxy_answers() {
             }
             assert!(f.is_behind(with(share)));
             assert!(!f.waits(share));
-            f.list.answered(&proxy("p"));
+            assert!(f.list.answered(&proxy("p")));
             assert!(!f.is_behind(with(share)));
         }
+    }
+}
+
+/// It is told of the answer that ends what was told before, also if that was over with time.
+/// Most often a proxy that is down is not asked sooner.
+#[test]
+fn an_answer_is_news_after_a_mark() {
+    let f = fixture();
+    let p = proxy("p");
+    let answered = || f.list.answered(&p);
+    assert!(!answered());
+    f.waits(SECOND);
+    assert!(!answered());
+    f.list.failed(&p, with(SECOND));
+    f.clock.advance(TTL * 2);
+    assert!(f.list.failed(&p, with(SECOND)));
+    f.clock.advance(TTL * 2);
+    assert!(answered() && !answered());
+    // Nobody was told of what does not count for whoever found out.
+    let never = Reader {
+        ttl: Duration::ZERO,
+        share: SECOND,
+    };
+    assert!(!f.list.failed(&p, never));
+    assert!(!answered());
+}
+
+/// Each two are told of once, until that is over for whoever finds the same again.
+#[test]
+fn a_win_is_news_once() {
+    let f = fixture();
+    assert_eq!(f.opens("o", "q", "p r p q"), "p r");
+    assert_eq!(f.opens("o", "q", "p s"), "s");
+    assert_eq!(f.opens("other", "q", "p"), "p");
+    // The other way round is something else, and takes the place of that.
+    assert_eq!(f.opens("o", "p", "q"), "q");
+    assert_eq!(f.opens("o", "q", "p"), "p");
+    f.clock.advance(TTL);
+    assert_eq!(f.opens("o", "q", "p"), "p");
+    let never = Reader {
+        ttl: Duration::ZERO,
+        share: SECOND,
+    };
+    for target in ["o", "new"] {
+        assert_eq!(f.opens_for(never, target, "q", "p"), "");
     }
 }
 
