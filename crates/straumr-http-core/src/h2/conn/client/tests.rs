@@ -135,12 +135,12 @@ fn drain_server(s: &mut ServerConn) -> Vec<S> {
         out.push(match e {
             Event::Request {
                 stream,
-                head,
+                request,
                 end_stream,
                 ..
             } => S::Request {
                 stream: stream.value(),
-                target: head.view().target().to_string(),
+                target: request.unwrap().head.view().target().to_string(),
                 end: end_stream,
             },
             Event::Data {
@@ -1627,9 +1627,10 @@ fn never_indexed_marks_survive_forwarding() {
     };
     client.send_request(&sent, true).unwrap();
     assert_eq!(proxy.feed(client.output()), client.output().len());
-    let Ok(Some(Event::Request { head, fields, .. })) = proxy.poll() else {
+    let Ok(Some(Event::Request { request, .. })) = proxy.poll() else {
         panic!("no request")
     };
+    let ReceivedRequest { head, fields, .. } = request.unwrap();
     let regular: Vec<HeaderField<'_>> = fields
         .iter()
         .filter(|f| !f.name.starts_with(b":") && f.name != b"host")
@@ -1644,9 +1645,10 @@ fn never_indexed_marks_survive_forwarding() {
     };
     onward.send_request(&forwarded, true).unwrap();
     assert_eq!(origin.feed(onward.output()), onward.output().len());
-    let Ok(Some(Event::Request { fields, .. })) = origin.poll() else {
+    let Ok(Some(Event::Request { request, .. })) = origin.poll() else {
         panic!("no forwarded request")
     };
+    let fields = request.unwrap().fields;
     assert_eq!(fields.iter().skip(4).collect::<Vec<_>>(), private);
     assert_eq!(fields.get(":path"), Some(&b"/a"[..]));
 }
@@ -1654,9 +1656,10 @@ fn never_indexed_marks_survive_forwarding() {
 /// The request that arrives in `wire`, and its marks.
 fn received(server: &mut ServerConn, wire: &[u8]) -> (crate::OwnedRequestHead, RequestMarks) {
     assert_eq!(server.feed(wire), wire.len());
-    let Ok(Some(Event::Request { head, fields, .. })) = server.poll() else {
+    let Ok(Some(Event::Request { request, .. })) = server.poll() else {
         panic!("no request")
     };
+    let ReceivedRequest { head, fields, .. } = request.unwrap();
     let marks = RequestMarks::received(fields);
     (head, marks)
 }

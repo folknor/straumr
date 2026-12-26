@@ -238,15 +238,15 @@ pub enum Rejection {
     /// The message was malformed (RFC 9113 section 8.1.1): reset with
     /// `PROTOCOL_ERROR`.
     Malformed(Malformed),
-    /// The section was over this side's `SETTINGS_MAX_HEADER_LIST_SIZE`. A
-    /// server answers a request head with `431`. For request trailers and on
-    /// a client the stream is reset with `PROTOCOL_ERROR`.
+    /// The section was over this side's `SETTINGS_MAX_HEADER_LIST_SIZE`. For a
+    /// request head see [`OversizedHead`](super::OversizedHead). For request
+    /// trailers and on a client the stream is reset with `PROTOCOL_ERROR`.
     HeadersTooLarge,
     /// Server: the section, written as HTTP/1.1, was over one of the
     /// [`request_limits`](super::Config::request_limits). The error is the one
-    /// that the same request gets there, and a head is answered with its
-    /// [`status`](crate::PeerError::status), `414` or `431`. For trailers the
-    /// stream is reset with `PROTOCOL_ERROR`.
+    /// that the same request gets there. For a head see
+    /// [`OversizedHead`](super::OversizedHead). For trailers the stream is reset
+    /// with `PROTOCOL_ERROR`.
     OverLimit(crate::PeerError),
     /// Server: over `SETTINGS_MAX_CONCURRENT_STREAMS`, reset with
     /// `REFUSED_STREAM`.

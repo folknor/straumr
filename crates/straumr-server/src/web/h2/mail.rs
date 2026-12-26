@@ -533,7 +533,8 @@ impl Mail {
         inner.parks = Some(on);
         self.ring(inner);
     }
-    fn let_go(&self) {
+    /// Nobody reads the body, now or later.
+    pub fn let_go(&self) {
         let mut inner = lock(&self.inner);
         inner.unwanted = true;
         let data = (inner.discard(), inner.lost.take());

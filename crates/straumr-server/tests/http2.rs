@@ -3013,6 +3013,136 @@ fn both_versions_hold_a_request_to_the_same_limits() {
     });
 }
 
+/// The refusals of a head are the same answers in both versions, with what the app
+/// puts on every answer, and the connection goes on in HTTP/2.
+#[test]
+fn both_versions_refuse_a_head_with_the_same_answer() {
+    use straumr_http_core::PeerError;
+    const WALL: u64 = 784_111_777;
+    let big = |n| vec![("x-big", "y".repeat(n))];
+    let heads = [
+        (PeerError::FieldLineTooLong, big(9000), "/".to_owned()),
+        // Over the list limit of HTTP/2, which keeps nothing of the line.
+        (PeerError::HeadersTooLarge, big(40_000), "/".to_owned()),
+        (
+            PeerError::StartLineTooLong,
+            vec![],
+            format!("/?{}", "q".repeat(9000)),
+        ),
+        (
+            PeerError::BodyTooLarge,
+            vec![("content-length", "1001".to_owned())],
+            "/".to_owned(),
+        ),
+    ];
+    everywhere(|at| {
+        for permissive in [false, true] {
+            for errors in [HeadErrors::Detailed, HeadErrors::Empty] {
+                let mut app = app();
+                if permissive {
+                    app.permissive_cors();
+                }
+                let server = start_with(at, app, |setup| {
+                    let exchange = &mut setup.config.exchange;
+                    exchange.head_errors = errors;
+                    exchange.limits = exchange.limits.with_max_body(BodyLimit(1000));
+                    setup.config.transport.clocks.wall =
+                        || std::time::UNIX_EPOCH + Duration::from_secs(WALL);
+                });
+                let mut client = server.client();
+                let mut refused = 0;
+                for (error, fields, path) in &heads {
+                    let status = error.status().as_u16();
+                    let ask = Ask::get(path.clone(), fields.clone());
+                    let mut io = server.stream(&[b"http/1.1"]);
+                    // It can be refused before all of it is out.
+                    let _sent = io.write_all((ask.lines().concat() + "\r\n").as_bytes());
+                    refused += 1;
+                    let mut wire = Vec::new();
+                    // It closes with something unread, which can end in a reset.
+                    let _end = io.read_to_end(&mut wire);
+                    let wire = String::from_utf8(wire).unwrap();
+                    let (head, body) = wire.split_once("\r\n\r\n").unwrap();
+                    let detail = match errors {
+                        HeadErrors::Detailed => error.message(),
+                        HeadErrors::Empty => "",
+                    };
+                    if *error != PeerError::HeadersTooLarge {
+                        assert_eq!(body, detail);
+                    }
+                    let mut lines = head.split("\r\n");
+                    let line = lines.next().unwrap();
+                    assert!(line.starts_with(&format!("HTTP/1.1 {status} ")), "{line}");
+                    let mut first: Fields = lines
+                        .map(|line| line.split_once(": ").unwrap())
+                        .map(|(name, value)| (name.to_ascii_lowercase(), value.to_owned()))
+                        // Of the connection, which only HTTP/1.1 has to end.
+                        .filter(|(name, _)| name != "connection")
+                        .collect();
+                    let length = first.iter_mut().find(|(name, _)| name == "content-length");
+                    if *error == PeerError::HeadersTooLarge {
+                        length.unwrap().1 = detail.len().to_string();
+                    }
+                    first.sort();
+
+                    let asked: Vec<_> = fields.iter().map(|(n, v)| (*n, &v[..])).collect();
+                    for (method, end) in [
+                        (Method::GET, true),
+                        (Method::POST, false),
+                        (Method::HEAD, true),
+                    ] {
+                        // A declared body that does not come is another fault.
+                        if status == 413 && end {
+                            continue;
+                        }
+                        refused += 1;
+                        let bare = method == Method::HEAD;
+                        let stream = client.ask(method, path, &asked, end);
+                        client.wait(stream);
+                        if !end {
+                            client.until(|client| client.on(stream).reset.is_some());
+                        }
+                        let got = client.on(stream);
+                        assert_eq!(got.status, status);
+                        let reset =
+                            matches!(got.reset, Some(ResetCause::Peer(ErrorCode::NO_ERROR)));
+                        assert_eq!((reset, got.reset.is_some()), (!end, !end));
+                        let mut second = got.fields.clone();
+                        second.retain(|(name, _)| name != ":status");
+                        second.sort();
+                        if bare && errors == HeadErrors::Empty {
+                            // To HEAD that would say it of GET.
+                            first.retain(|(name, _)| name != "content-length");
+                        }
+                        assert_eq!(second, first);
+                        let want = if bare { "" } else { detail };
+                        assert_eq!(got.body, want.as_bytes());
+                        let get = |name| field(&got.fields, name);
+                        assert_eq!(get("date"), Some("Sun, 06 Nov 1994 08:49:37 GMT"));
+                        let open = permissive.then_some("*");
+                        assert_eq!(get("access-control-allow-origin"), open);
+                        assert_eq!(get("access-control-expose-headers"), open);
+                        assert_eq!(get("vary"), permissive.then_some("Origin"));
+                    }
+                    let next = client.get("/");
+                    assert_eq!(client.wait(next).status, 200);
+                }
+                // Dropped while the server still reads, it would be one more failure:
+                // a client that went without close_notify.
+                (server.stop)();
+                client.dismissed();
+                let events = server.finish();
+                let told = failures(&events);
+                assert!(
+                    told.iter().all(|(phase, _)| *phase == Phase::Head),
+                    "{events:?}"
+                );
+                assert_eq!((told.len(), events.len()), (refused, refused));
+            }
+        }
+    });
+}
+
 /// The bytes of those that wait for a place are in the window that all requests
 /// of the connection share, and the one that has the place needs that too.
 #[test]

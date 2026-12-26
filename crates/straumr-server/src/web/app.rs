@@ -159,7 +159,8 @@ impl App {
     ///   same goes for that one.
     /// - An HTTP/2 stream that is refused since work goes on for too many others: `Refused`
     ///   with [`Refusal::Streams`](super::Refusal::Streams). No event tells of one that is
-    ///   refused since the server stops or the connection has lost its place.
+    ///   refused since the server stops or the connection has lost its place, unless its
+    ///   head is too large: that is told as if it had been answered.
     /// - The preflight has no event.
     ///
     /// A driver of a single connection returns what ends that, and tells its

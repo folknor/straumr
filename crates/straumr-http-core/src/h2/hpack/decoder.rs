@@ -4,7 +4,9 @@ use std::ops::Range;
 
 use super::table::Table;
 use super::tables::STATIC;
-use super::{FIELD_OVERHEAD, HeaderField, HeaderList, HpackError, huffman, int};
+use super::{
+    FIELD_OVERHEAD, HeaderField, HeaderList, HpackError, METHOD_ROOM, NAME_ROOM, huffman, int,
+};
 
 /// Where a decoded string's bytes are.
 #[derive(Clone)]
@@ -179,8 +181,10 @@ impl Decoder {
             let remaining = list.budget().saturating_sub(list.size());
             let table_limit = if index_it { self.table.max() } else { 0 };
             let limit = remaining.max(table_limit).saturating_sub(FIELD_OVERHEAD);
+            // Enough to recognise a lost `:method` or `:path`, whatever is left.
+            let name_room = limit.max(NAME_ROOM);
             let (name, name_len) = if name_index == 0 {
-                self.string(block, &mut pos, limit)?
+                self.string(block, &mut pos, name_room)?
             } else if let Some(&(n, _)) = STATIC.get(name_index - 1) {
                 (Src::Static(n), n.len())
             } else {
@@ -190,17 +194,21 @@ impl Decoder {
                     .ok_or(HpackError::BadIndex { index: name_index })?;
                 (Src::Table(name_index), n.len())
             };
-            let (value, value_len) =
-                self.string(block, &mut pos, limit.saturating_sub(name_len))?;
+            // Only a Huffman string can have been cut short.
+            let named = name_len <= name_room || !matches!(name, Src::Scratch(_));
+            let mut value_room = limit.saturating_sub(name_len);
+            if named && resolve(block, &self.scratch, Some(&self.table), &name) == b":method" {
+                value_room = value_room.max(METHOD_ROOM);
+            }
+            let (value, value_len) = self.string(block, &mut pos, value_room)?;
             let len = name_len + value_len;
             if len > limit {
-                // Neither destination can use this field. Huffman strings
-                // may only have a prefix in scratch, so never resolve them.
+                // Neither destination can use this field. Of a Huffman string
+                // there may only be a prefix in scratch.
                 list.account(len + FIELD_OVERHEAD);
-                // All of the name is there if there was room for that.
-                let name = (name_len <= limit)
-                    .then(|| resolve(block, &self.scratch, Some(&self.table), &name));
-                list.lose(name, value_len);
+                let name = named.then(|| resolve(block, &self.scratch, Some(&self.table), &name));
+                let value = resolve(block, &self.scratch, None, &value);
+                list.lose(name, value, value_len);
                 if index_it {
                     self.table.clear();
                 }
@@ -322,8 +330,73 @@ mod tests {
         decoder.decode(&block, &mut list).unwrap();
         assert_eq!(list.size(), 41);
         assert!(list.is_oversized());
-        assert_eq!(decoder.scratch.capacity(), 0);
+        // No more than it takes to recognise a name.
+        assert!(decoder.scratch.capacity() < 2 * NAME_ROOM);
         *block.last_mut().unwrap() = 0xff;
         assert_eq!(decoder.decode(&block, &mut list), Err(HpackError::Huffman));
+    }
+
+    /// What there was no room for is recognised in whatever form it comes, and
+    /// takes no more room in the table than that has.
+    #[test]
+    fn the_first_method_and_path_are_known_without_room_for_them() {
+        let string = |text: &[u8], huffman: bool, out: &mut Vec<u8>| {
+            if huffman {
+                int::encode(huffman::encoded_len(text), 7, 0x80, out);
+                huffman::encode(text, out);
+            } else {
+                int::encode(text.len(), 7, 0, out);
+                out.extend_from_slice(text);
+            }
+        };
+        // The name by its index in the static table, or spelled out.
+        let field = |index: Option<u8>, name: &[u8], value: &[u8], coded: bool| {
+            let mut out = Vec::new();
+            match index {
+                Some(index) => out.push(0x40 | index),
+                None => {
+                    out.push(0x40);
+                    string(name, coded, &mut out);
+                }
+            }
+            string(value, coded, &mut out);
+            out
+        };
+        let long = [b'M'; METHOD_ROOM + 1];
+        for index in [true, false] {
+            for coded in [true, false] {
+                // Neither the list nor the table takes anything.
+                for table in [0, 4096] {
+                    let method = |value| field(index.then_some(2), b":method", value, coded);
+                    let path = field(index.then_some(4), b":path", &[b'/'; 500], coded);
+                    for (first, bytes) in [
+                        (&b"HEAD"[..], Some(&b"HEAD"[..])),
+                        (&b"G T"[..], Some(&b"G T"[..])),
+                        (&long[1..], Some(&long[1..])),
+                        // It is known to be there, so the next one is not the first.
+                        (&long[..], None),
+                    ] {
+                        let block = [method(first), path.clone(), method(b"GET")].concat();
+                        let mut decoder = Decoder::new(table);
+                        let mut list = HeaderList::new(0);
+                        decoder.decode(&block, &mut list).unwrap();
+                        assert!(list.is_oversized() && list.is_empty());
+                        let found = list.method().unwrap();
+                        assert_eq!((found.len, found.bytes), (first.len(), bytes));
+                        assert_eq!(list.path_len(), Some(500));
+                        let held = if table == 0 {
+                            0
+                        } else {
+                            let fields = [first.len() + 7, 500 + 5, 3 + 7];
+                            fields.map(|n| n + FIELD_OVERHEAD).iter().sum()
+                        };
+                        assert_eq!(decoder.table_size(), held);
+                        // The next section knows nothing of it.
+                        decoder.decode(b"", &mut list).unwrap();
+                        assert!(list.method().is_none() && list.path_len().is_none());
+                    }
+                }
+            }
+        }
     }
 }

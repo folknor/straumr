@@ -158,8 +158,8 @@ const fn is_limit(error: crate::PeerError) -> bool {
 /// Which limit a head breaks whose list is over its budget, as far as the
 /// request line tells: HTTP/1.1 judges that first.
 pub(super) fn over_budget(list: &HeaderList, limits: &Limits) -> Rejection {
-    let method = list.get(":method");
-    let connect = method == Some(b"CONNECT");
+    let method = list.method();
+    let connect = method.and_then(|m| m.bytes) == Some(b"CONNECT");
     let extended = connect && list.get(":protocol").is_some();
     let target = if connect && !extended {
         list.get(":authority").map(<[u8]>::len)
@@ -169,8 +169,8 @@ pub(super) fn over_budget(list: &HeaderList, limits: &Limits) -> Rejection {
     let method = if extended {
         b"GET".len()
     } else {
-        // The shortest there is, if there was no room for it.
-        method.map_or(1, <[u8]>::len)
+        // The shortest there is, if there is none.
+        method.map_or(1, |m| m.len)
     };
     let line = target.map_or(0, |n| crate::wire::request_line_len(method, n));
     let most = limits.max_start_line();

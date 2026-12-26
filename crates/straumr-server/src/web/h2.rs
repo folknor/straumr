@@ -38,7 +38,7 @@ use straumr_http_core::{
     h2::{
         ErrorCode,
         conn::{
-            ConnError, Event, PriorityParams, Probe, Rejection, ResetCause, ResponseHead,
+            ConnError, Event, OversizedHead, PriorityParams, Probe, ResetCause, ResponseHead,
             ResponsePlan, SendError, ServerConn,
         },
         frame::StreamId,
@@ -300,6 +300,15 @@ pub(super) async fn serve<L: Link>(link: &mut L, start: Start<'_>) -> Result<(),
     link.wire().phase(Phase::Linger);
     std::future::poll_fn(|cx| conn.poll(cx, |conn, cx| conn.outlive(link, cx))).await;
     ended
+}
+
+/// Whether the connection takes one more request.
+enum Room {
+    Yes,
+    /// Work goes on for too many others, which has been told.
+    Full,
+    /// The server stops, or the connection has lost its place.
+    Gone,
 }
 
 struct Over {
@@ -792,11 +801,13 @@ impl<'a> Conn<'a> {
                 match event {
                     Event::Request {
                         stream,
-                        head,
+                        request,
                         priority,
                         end_stream,
-                        ..
-                    } => self.request(link, stream, head, priority, end_stream),
+                    } => match request.map(|request| request.head) {
+                        Ok(head) => self.request(link, stream, head, priority, end_stream),
+                        Err(head) => self.oversized(link, stream, &head, priority, end_stream),
+                    },
                     Event::Data {
                         stream,
                         data,
@@ -820,19 +831,6 @@ impl<'a> Conn<'a> {
                     Event::Rejected { reason, .. } => {
                         // An idle connection has buffers again for that.
                         self.shrunk = false;
-                        if matches!(reason, Rejection::HeadersTooLarge | Rejection::OverLimit(_)) {
-                            // The engine queued a 431 or 414 without going through fill.
-                            self.owed = self.said();
-                            let _kept = self.busy(link, Phase::Response);
-                            self.served = true;
-                            // Also if the server stops: the time to read this
-                            // counts from when the system has taken it.
-                            if !self.dismissed {
-                                self.idle = None;
-                                self.farewell = None;
-                                link.excuse(false);
-                            }
-                        }
                         let refused = Http2Error::Request(reason);
                         self.whose.failure(Phase::Head, refused.into());
                     }
@@ -857,7 +855,31 @@ impl<'a> Conn<'a> {
         Ok(())
     }
 
-    /// Occupy the slot for a reply, including one the engine makes itself.
+    /// Take a request in, or refuse it. That is before the application has seen
+    /// it, so the client can try again elsewhere. It comes before everything else
+    /// about the request, so that a server that stops is not kept by an answer.
+    fn admit<L: Link>(&mut self, link: &mut L, stream: StreamId, phase: Phase) -> Room {
+        self.shrunk = false;
+        let room = if self.draining {
+            Room::Gone
+        } else if self.places() >= self.max_streams {
+            self.whose.turned_away(Refusal::Streams);
+            Room::Full
+        } else if self.busy(link, phase) {
+            self.farewell = None;
+            link.excuse(false);
+            self.served = true;
+            return Room::Yes;
+        } else {
+            // The next turn hears whether the server stops or somebody else has
+            // the place.
+            Room::Gone
+        };
+        self.engine.reset(stream, ErrorCode::REFUSED_STREAM);
+        room
+    }
+
+    /// Occupy the slot for a reply.
     fn busy<L: Link>(&mut self, link: &mut L, phase: Phase) -> bool {
         if self.idle.is_some() {
             if !link.wire().head(false) {
@@ -878,31 +900,83 @@ impl<'a> Conn<'a> {
         priority: PriorityParams,
         complete: bool,
     ) {
-        // Before the application has seen it, so the client can try again
-        // elsewhere.
-        if self.draining {
-            self.engine.reset(stream, ErrorCode::REFUSED_STREAM);
+        let framing = head.view().framing();
+        let limit = self.cfg.exchange.limits.max_body().0;
+        let too_large = matches!(framing, BodyFraming::Length(n) if n > limit);
+        let phase = if too_large {
+            Phase::Response
+        } else {
+            Phase::Handler
+        };
+        let Room::Yes = self.admit(link, stream, phase) else {
             return;
+        };
+        let mut known = self.track(stream, framing, priority, complete);
+        known.expects = head.view().expects_continue();
+        if too_large {
+            // The engine of HTTP/1.1 refuses such a head itself.
+            let error = PeerError::BodyTooLarge;
+            self.whose
+                .failure(Phase::Head, HeadFailure::Parse(error).failed());
+            self.refuse(&mut known, error, Some(&head.view().method()));
+        } else {
+            let mail = Arc::clone(&known.mail);
+            let mut req = Request::new(head, Vec::new());
+            if framing != BodyFraming::None {
+                let state = Arc::clone(&mail.state);
+                req.body = Body::new(Box::new(Incoming(Arc::clone(&mail))), state);
+            }
+            req.route_unknown_expectations = self.cfg.exchange.route_unknown_expectations;
+            req.info = self.info.clone();
+            req.threads = Some(self.threads.clone());
+            req.whose = Some(known.whose.clone());
+            known.work = Some(self.start(req, mail, known.whose.clone()));
         }
-        if self.places() >= self.max_streams {
-            self.engine.reset(stream, ErrorCode::REFUSED_STREAM);
-            self.whose.turned_away(Refusal::Streams);
+        self.keep(stream, known);
+    }
+    /// Answer a request whose head is over a limit, of which nobody knows more than
+    /// that. HTTP/1.1 tells of such a head also where it is not answered any more.
+    fn oversized<L: Link>(
+        &mut self,
+        link: &mut L,
+        stream: StreamId,
+        head: &OversizedHead,
+        priority: PriorityParams,
+        complete: bool,
+    ) {
+        let room = self.admit(link, stream, Phase::Response);
+        if !matches!(room, Room::Full) {
+            let reason = Http2Error::Request(head.reason());
+            self.whose.failure(Phase::Head, reason.into());
+        }
+        let Room::Yes = room else {
             return;
+        };
+        let framing = if complete {
+            BodyFraming::None
+        } else {
+            BodyFraming::Chunked
+        };
+        let mut known = self.track(stream, framing, priority, complete);
+        self.refuse(&mut known, head.error(), head.method());
+        self.keep(stream, known);
+    }
+    fn keep(&mut self, stream: StreamId, known: Stream<'a>) {
+        self.streams.insert(stream.value(), known);
+        if !self.cfg.exchange.keep_alive {
+            self.drain();
         }
-        if !self.busy(link, Phase::Handler) {
-            // The server stops, or somebody else has the place. The next turn
-            // hears which.
-            self.engine.reset(stream, ErrorCode::REFUSED_STREAM);
-            return;
-        }
-        self.farewell = None;
-        link.excuse(false);
-        self.served = true;
-        self.shrunk = false;
-
+    }
+    /// What the connection has of a request that nobody works on yet.
+    fn track(
+        &self,
+        stream: StreamId,
+        framing: BodyFraming,
+        priority: PriorityParams,
+        complete: bool,
+    ) -> Stream<'a> {
         let cfg = self.cfg;
         let clock = cfg.transport.clocks.monotonic;
-        let framing = head.view().framing();
         let total = cfg.budget(cfg.upload_total.unwrap_or(Duration::MAX));
         let state = Arc::new(UploadState::duplex(framing, total, clock));
         let mail = Mail::new(
@@ -915,20 +989,20 @@ impl<'a> Conn<'a> {
         let busy = Arc::default();
         let whose = Whose {
             busy: Some(Arc::clone(&busy)),
-            exchange: Some(Arc::clone(&state)),
+            exchange: Some(state),
             ..self.whose.clone()
         };
-        let mut known = Stream {
-            whose: whose.clone(),
+        Stream {
+            whose,
             waker: Waker::from(Arc::new(Caller(Arc::clone(&mail)))),
-            mail: Arc::clone(&mail),
+            mail,
             work: None,
             cut: false,
             busy,
             open: true,
             complete,
             received: 0,
-            expects: head.view().expects_continue(),
+            expects: false,
             urgency: priority.urgency.min(7),
             head: None,
             block: Vec::new(),
@@ -936,24 +1010,6 @@ impl<'a> Conn<'a> {
             end: None,
             stall: Stall::default(),
             until: Deadline::NEVER,
-        };
-        let limit = cfg.exchange.limits.max_body().0;
-        if matches!(framing, BodyFraming::Length(n) if n > limit) {
-            self.too_large(&mut known, &head.view().method());
-        } else {
-            let mut req = Request::new(head, Vec::new());
-            if framing != BodyFraming::None {
-                req.body = Body::new(Box::new(Incoming(Arc::clone(&mail))), state);
-            }
-            req.route_unknown_expectations = cfg.exchange.route_unknown_expectations;
-            req.info = self.info.clone();
-            req.threads = Some(self.threads.clone());
-            req.whose = Some(whose.clone());
-            known.work = Some(self.start(req, mail, whose));
-        }
-        self.streams.insert(stream.value(), known);
-        if !cfg.exchange.keep_alive {
-            self.drain();
         }
     }
     fn start(&self, req: Request, mail: Arc<Mail>, whose: Whose) -> Running<'a> {
@@ -986,20 +1042,25 @@ impl<'a> Conn<'a> {
         };
         Running::Here(Box::pin(job.run()))
     }
-    /// The engine of HTTP/1.1 refuses such a head itself.
-    fn too_large(&self, stream: &mut Stream<'_>, method: &Method) {
-        // Whatever comes of it all the same is no second failure.
+    /// Put the answer of the server itself in the place of the application's. The
+    /// failure is told already, and what comes of the upload is no second one. The
+    /// `method` is not known of every head that is over a limit.
+    fn refuse(&self, stream: &mut Stream<'_>, error: PeerError, method: Option<&Method>) {
         stream.mail.state.close();
-        let error = PeerError::BodyTooLarge;
-        self.whose
-            .failure(Phase::Head, HeadFailure::Parse(error).failed());
+        // Or what still comes would be kept while the answer waits for a window.
+        stream.mail.let_go();
+        stream.mail.set_phase(Phase::Response);
         let mut response = match self.cfg.exchange.head_errors {
             HeadErrors::Detailed => crate::Response::from_error(&error),
             HeadErrors::Empty => crate::Response::new(error.status()),
         };
         response = self.app.decorate(response.into()).response;
         let date = self.cfg.transport.clocks.date();
-        match ResponseHead::new(method, &response, &date) {
+        let head = match method {
+            Some(method) => ResponseHead::new(method, &response, &date),
+            None => ResponseHead::without_content(&response, &date),
+        };
+        match head {
             Ok(head) => {
                 if head.has_body() {
                     stream.block = response.take_body().unwrap_or_default().into();

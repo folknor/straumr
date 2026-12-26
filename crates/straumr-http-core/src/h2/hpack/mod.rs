@@ -13,11 +13,14 @@
 //! value plus 32 bytes, as `SETTINGS_MAX_HEADER_LIST_SIZE` counts), and
 //! each field is checked against it before its bytes are copied. A block
 //! over the budget is still decoded to the end, so the dynamic table stays
-//! in step with the peer's, but nothing past the budget is stored: the list
+//! in step with the peer's, but no field past the budget is in the list, and
+//! of what is lost it only remembers the start of a `:method` and the length of
+//! that and of a `:path`, which the refusal depends on. The list
 //! reports [`is_oversized`](HeaderList::is_oversized) and the request can be
-//! refused with 431 without ending the connection. The work a block costs
+//! refused with 414 or 431 without ending the connection. The work a block costs
 //! is linear in its length. Alongside the list and dynamic table, Huffman
-//! scratch holds at most the larger of their two budgets for one field.
+//! scratch holds at most the larger of their two budgets for one field, or a few
+//! bytes to recognise a `:method` that there was no room for.
 //! Allocations are reused across blocks.
 //!
 //! # Examples
@@ -184,6 +187,26 @@ impl fmt::Debug for HeaderField<'_> {
     }
 }
 
+/// The longest name that is recognised of a field there was no room for.
+const NAME_ROOM: usize = b":method".len();
+/// The longest `:method` that is kept although there was no room for it. Those in
+/// the registry are shorter.
+const METHOD_ROOM: usize = 32;
+
+#[derive(Clone, Copy)]
+struct LostMethod {
+    len: usize,
+    bytes: [u8; METHOD_ROOM],
+}
+
+/// The first `:method` of a section: its length, and its bytes unless there was
+/// no room for them.
+#[derive(Clone, Copy)]
+pub(crate) struct FirstMethod<'a> {
+    pub(crate) len: usize,
+    pub(crate) bytes: Option<&'a [u8]>,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Stored {
     at: usize,
@@ -233,6 +256,8 @@ pub struct HeaderList {
     oversized: bool,
     /// The length of the first `:path` that was not stored.
     lost_path: Option<usize>,
+    /// The first `:method` that was not stored. One that was came before it.
+    lost_method: Option<LostMethod>,
 }
 
 impl HeaderList {
@@ -246,6 +271,7 @@ impl HeaderList {
             size: 0,
             oversized: false,
             lost_path: None,
+            lost_method: None,
         }
     }
 
@@ -267,6 +293,7 @@ impl HeaderList {
         self.size = 0;
         self.oversized = false;
         self.lost_path = None;
+        self.lost_method = None;
     }
 
     /// Empties the list and zeroes the bytes it held, including spare
@@ -280,6 +307,9 @@ impl HeaderList {
             // read-back through `black_box` keeps the stores from being
             // dropped as dead.
             *b = std::hint::black_box(0);
+        }
+        if let Some(lost) = &mut self.lost_method {
+            lost.bytes = std::hint::black_box([0; METHOD_ROOM]);
         }
         self.clear();
     }
@@ -303,7 +333,7 @@ impl HeaderList {
     }
 
     /// Whether a field went over the budget. The section must then be
-    /// refused (431 for a request); the connection can go on.
+    /// refused (414 or 431 for a request); the connection can go on.
     #[must_use]
     pub const fn is_oversized(&self) -> bool {
         self.oversized
@@ -346,18 +376,44 @@ impl HeaderList {
         self.get(":path").map(<[u8]>::len).or(self.lost_path)
     }
 
-    /// Counts a field that is not to be stored. The name is `None` if it is
-    /// longer than any this side knows.
-    fn lose(&mut self, name: Option<&[u8]>, value: usize) {
-        if name == Some(b":path") {
-            let _ = self.lost_path.get_or_insert(value);
+    /// The first `:method`, also if there was no room for it: what may be answered
+    /// depends on it.
+    pub(crate) fn method(&self) -> Option<FirstMethod<'_>> {
+        let stored = self.get(":method").map(|bytes| FirstMethod {
+            len: bytes.len(),
+            bytes: Some(bytes),
+        });
+        stored.or_else(|| {
+            self.lost_method.as_ref().map(|lost| FirstMethod {
+                len: lost.len,
+                bytes: lost.bytes.get(..lost.len),
+            })
+        })
+    }
+
+    /// Looks at a field that is not to be stored. The name is `None` if it is
+    /// longer than any this side knows. Of a `value` of `len` bytes the end can be
+    /// missing, but not of a `:method` that is no longer than [`METHOD_ROOM`].
+    fn lose(&mut self, name: Option<&[u8]>, value: &[u8], len: usize) {
+        match name {
+            Some(b":path") => {
+                let _ = self.lost_path.get_or_insert(len);
+            }
+            Some(b":method") if self.lost_method.is_none() => {
+                let mut bytes = [0; METHOD_ROOM];
+                for (to, from) in bytes.iter_mut().zip(value) {
+                    *to = *from;
+                }
+                self.lost_method = Some(LostMethod { len, bytes });
+            }
+            _ => {}
         }
     }
 
     /// Adds a field if it fits the budget; returns whether it was stored.
     pub(crate) fn push(&mut self, field: HeaderField<'_>) -> bool {
         if !self.account(field.size()) {
-            self.lose(Some(field.name), field.value.len());
+            self.lose(Some(field.name), field.value, field.value.len());
             return false;
         }
         let at = self.bytes.len();

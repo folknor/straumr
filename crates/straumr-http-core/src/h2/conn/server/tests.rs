@@ -107,6 +107,11 @@ enum Ev {
         path: String,
         end: bool,
     },
+    Oversized {
+        stream: u32,
+        reason: Rejection,
+        end: bool,
+    },
     Data {
         stream: u32,
         data: Vec<u8>,
@@ -159,16 +164,48 @@ fn run(conn: &mut ServerConn, wire: &[u8]) -> Vec<Ev> {
     run_chunked(conn, wire, usize::MAX)
 }
 
+/// Runs `wire`, and answers what is oversized with a head alone.
+fn run_refusing(conn: &mut ServerConn, wire: &[u8]) -> Vec<Ev> {
+    let evs = run(conn, wire);
+    for ev in &evs {
+        if let Ev::Oversized { stream, end, .. } = *ev {
+            refuse(conn, stream, end);
+        }
+    }
+    evs
+}
+
+fn refuse(conn: &mut ServerConn, stream: u32, end: bool) {
+    let status = crate::FinalStatus::REQUEST_HEADER_FIELDS_TOO_LARGE;
+    assert_eq!(
+        conn.send_headers(sid(stream), status.as_status(), &[], true),
+        Ok(ResponsePlan::Ended)
+    );
+    if !end {
+        conn.reset(sid(stream), ErrorCode::NO_ERROR);
+    }
+}
+
 fn own(e: Event<'_>) -> Ev {
     match e {
         Event::Request {
             stream,
-            head,
+            request: Ok(request),
             end_stream,
             ..
         } => Ev::Request {
             stream: stream.value(),
-            path: head.view().target().to_string(),
+            path: request.head.view().target().to_string(),
+            end: end_stream,
+        },
+        Event::Request {
+            stream,
+            request: Err(head),
+            end_stream,
+            ..
+        } => Ev::Oversized {
+            stream: stream.value(),
+            reason: head.reason(),
             end: end_stream,
         },
         Event::Data {
@@ -659,10 +696,13 @@ fn trailers_that_may_not_be_sent_are_dropped() {
     c.post(5, &[(b"vary", b"accept")]);
     let wire = c.take();
     assert_eq!(conn.feed(&wire), wire.len());
-    let Ok(Some(Event::Request { head, .. })) = conn.poll() else {
+    let Ok(Some(Event::Request { request, .. })) = conn.poll() else {
         panic!("no request");
     };
-    assert_eq!(head.view().header_str("vary"), Some("accept"));
+    assert_eq!(
+        request.unwrap().head.view().header_str("vary"),
+        Some("accept")
+    );
     assert!(
         !reader
             .read(&mut conn)
@@ -728,7 +768,7 @@ fn test_malformed_request_is_reset_without_reaching_the_application() {
 }
 
 #[test]
-fn test_oversized_headers_get_431_and_the_connection_goes_on() {
+fn an_oversized_request_is_the_callers_to_answer_and_the_connection_goes_on() {
     let (mut conn, mut reader) = open(Config::new().max_header_list_size(200));
     let big = vec![b'a'; 300];
     let mut fields: Vec<(Vec<u8>, Vec<u8>)> = request("GET", "/")
@@ -743,9 +783,10 @@ fn test_oversized_headers_get_431_and_the_connection_goes_on() {
     assert_eq!(
         evs,
         [
-            Ev::Rejected {
+            Ev::Oversized {
                 stream: 1,
-                reason: Rejection::HeadersTooLarge
+                reason: Rejection::HeadersTooLarge,
+                end: true
             },
             Ev::Request {
                 stream: 3,
@@ -754,6 +795,10 @@ fn test_oversized_headers_get_431_and_the_connection_goes_on() {
             }
         ]
     );
+    assert!(conn.output().is_empty());
+    assert_eq!(conn.open_streams(), 2);
+    refuse(&mut conn, 1, true);
+    assert_eq!(conn.open_streams(), 1);
     assert_eq!(
         reader.read(&mut conn),
         [Out::Headers {
@@ -1437,7 +1482,7 @@ fn test_attack_header_block_too_large() {
 }
 
 #[test]
-fn test_attack_hpack_bomb_is_answered_431() {
+fn test_attack_hpack_bomb_is_oversized() {
     let (mut conn, mut reader) = open(Config::new());
     let mut c = Client::bare();
     // A 4,000-byte entry, then index 62 a thousand times in one block.
@@ -1452,12 +1497,13 @@ fn test_attack_hpack_bomb_is_answered_431() {
         fragment: &block,
         padding: None,
     });
-    let evs = run(&mut conn, &c.take());
+    let evs = run_refusing(&mut conn, &c.take());
     assert_eq!(
         evs,
-        [Ev::Rejected {
+        [Ev::Oversized {
             stream: 1,
-            reason: Rejection::HeadersTooLarge
+            reason: Rejection::HeadersTooLarge,
+            end: true
         }]
     );
     let out = reader.read(&mut conn);
@@ -1631,6 +1677,31 @@ fn pp(urgency: u8, incremental: bool) -> PriorityParams {
     PriorityParams {
         urgency,
         incremental,
+    }
+}
+
+/// Not all of its fields are there, and one that is missing could change what the
+/// others say. An update that came before is whole.
+#[test]
+fn an_oversized_request_has_the_priority_that_is_known() {
+    let big = [b'a'; 300];
+    for updated in [false, true] {
+        let (mut conn, _) = open(Config::new().max_header_list_size(300));
+        let mut c = Client::bare();
+        if updated {
+            c.frame(&Frame::PriorityUpdate {
+                prioritized: sid(1),
+                field: b"u=5",
+            });
+        }
+        get_with(&mut c, 1, &[(b"priority", b"u=1"), (b"x-big", &big)]);
+        let want = if updated {
+            pp(5, false)
+        } else {
+            PriorityParams::default()
+        };
+        assert_eq!(priorities(&mut conn, &c.take()), [(1, want, true)]);
+        assert_eq!(conn.priority(sid(1)), Some(want));
     }
 }
 
@@ -1846,8 +1917,7 @@ fn test_extended_connect_opens_a_tunnel() {
     while let Some(e) = conn.poll().unwrap() {
         if let Event::Request {
             stream,
-            head,
-            scheme,
+            request: Ok(ReceivedRequest { head, scheme, .. }),
             end_stream,
             ..
         } = &e
@@ -2060,13 +2130,12 @@ fn test_late_window_updates_after_a_close_are_not_a_flood() {
     );
 }
 
-/// The connection's own `431` goes through the encoder like any head: it
-/// carries a waiting size update, and what it adds to the table is there
-/// for the next response.
+/// What the answer to an oversized request adds to the table is there for the
+/// next response, and what the request adds for the next request.
 #[test]
-fn an_automatic_431_keeps_the_tables_in_step() {
+fn an_answered_431_keeps_the_tables_in_step() {
     for end in [true, false] {
-        let (mut conn, mut reader) = open(Config::new().max_header_list_size(200));
+        let (mut conn, mut reader) = open(Config::new().max_header_list_size(250));
         let mut c = Client::bare();
         let mut wire = vec![];
         let size = SettingId::HEADER_TABLE_SIZE;
@@ -2079,16 +2148,15 @@ fn an_automatic_431_keeps_the_tables_in_step() {
         let blocks: [&[u8]; 2] = [b"\x20\x3f\x45\x48\x03431", b"\xbe"];
         for (stream, block) in [1, 3].into_iter().zip(blocks) {
             let big = [b'a'; 300];
-            let evs = run(
-                &mut conn,
-                &c.headers(stream, &[(b":method", b"GET"), (b"x-big", &big)], end)
-                    .take(),
-            );
+            let late: (&[u8], &[u8]) = (b"x-late", b"1");
+            let fields = [(&b":method"[..], &b"GET"[..]), (b"x-big", &big), late];
+            let evs = run_refusing(&mut conn, &c.headers(stream, &fields, end).take());
             assert_eq!(
                 evs,
-                [Ev::Rejected {
+                [Ev::Oversized {
                     stream,
-                    reason: Rejection::HeadersTooLarge
+                    reason: Rejection::HeadersTooLarge,
+                    end
                 }]
             );
             let Decoded::Frame {
@@ -2114,7 +2182,15 @@ fn an_automatic_431_keeps_the_tables_in_step() {
             assert_eq!(reader.dec.table_size(), conn.encoder.table_size());
             assert_eq!(conn.encoder.table_size(), 42);
         }
-        let _ = run(&mut conn, &c.get(5, "/").take());
+        assert_eq!(c.block(&[(b"x-late", b"1")]).len(), 1, "an index");
+        c.post(5, &[(b"x-late", b"1")]);
+        let wire = c.take();
+        assert_eq!(conn.feed(&wire), wire.len());
+        let Ok(Some(Event::Request { request, .. })) = conn.poll() else {
+            panic!("no request")
+        };
+        assert_eq!(request.unwrap().fields.get("x-late"), Some(&b"1"[..]));
+        assert!(conn.poll().unwrap().is_none());
         assert_eq!(
             conn.send_headers(
                 sid(5),
@@ -2165,9 +2241,10 @@ fn test_request_event_lends_the_received_section() {
     let mut conn = ServerConn::new(Config::new());
     let wire = client.take();
     assert_eq!(conn.feed(&wire), wire.len());
-    let Ok(Some(Event::Request { head, fields, .. })) = conn.poll() else {
+    let Ok(Some(Event::Request { request, .. })) = conn.poll() else {
         panic!("no request")
     };
+    let ReceivedRequest { head, fields, .. } = request.unwrap();
     assert_eq!(fields.iter().collect::<Vec<_>>(), sent);
     let rendered: Vec<(&str, &[u8])> = head.view().headers().collect();
     assert_eq!(
@@ -2224,18 +2301,22 @@ fn test_each_request_event_lends_its_own_section() {
     let mut seen = vec![];
     while let Some(event) = conn.poll().unwrap() {
         seen.push(match event {
-            Event::Request { stream, fields, .. } => format!(
-                "{} {} {}",
-                stream.value(),
-                String::from_utf8_lossy(fields.get(":path").unwrap()),
-                fields.len()
-            ),
+            Event::Request {
+                stream, request, ..
+            } => match request {
+                Ok(ReceivedRequest { fields, .. }) => format!(
+                    "{} {} {}",
+                    stream.value(),
+                    String::from_utf8_lossy(fields.get(":path").unwrap()),
+                    fields.len()
+                ),
+                Err(_) => format!("{} oversized", stream.value()),
+            },
             Event::Data { stream, .. } => format!("{} data", stream.value()),
-            Event::Rejected { stream, .. } => format!("{} rejected", stream.value()),
             other => panic!("{other:?}"),
         });
     }
-    assert_eq!(seen, ["1 rejected", "3 /split 5", "3 data", "5 /last 4"]);
+    assert_eq!(seen, ["1 oversized", "3 /split 5", "3 data", "5 /last 4"]);
 }
 
 #[test]
@@ -2570,15 +2651,15 @@ fn a_slot_is_free_once_the_client_can_know_it() {
     assert_eq!(run(&mut conn, &c.get(11, "/").take()), request(11));
 }
 
-/// The connection's own `431` earns the client nothing: it is charged as a
-/// reset, and is no response completed.
+/// A whole answer to an oversized request earns the client nothing: that is
+/// charged as a reset, and is no response completed.
 #[test]
 fn test_attack_oversized_requests() {
     let (mut conn, _) = open(Config::new().max_header_list_size(50));
     let mut c = Client::bare();
     let mut evs = vec![];
     for i in 0..1000u32 {
-        evs.extend(run(&mut conn, &c.get(2 * i + 1, "/").take()));
+        evs.extend(run_refusing(&mut conn, &c.get(2 * i + 1, "/").take()));
         conn.consume_output(conn.output().len());
         if matches!(evs.last(), Some(Ev::Error(_))) {
             break;
@@ -2684,9 +2765,9 @@ fn a_parked_body_counts_against_its_own_window_alone() {
     }
 }
 
-/// The answer is that of HTTP/1.1, also if the list is too large to be kept.
+/// The error is that of HTTP/1.1, also if the list is too large to be kept.
 #[test]
-fn a_request_over_a_limit_of_http1_is_answered_as_there() {
+fn a_request_over_a_limit_of_http1_has_the_error_that_it_has_there() {
     use crate::PeerError as Error;
     let limits = Limits::new()
         .try_with_max_start_line(64)
@@ -2745,7 +2826,7 @@ fn a_request_over_a_limit_of_http1_is_answered_as_there() {
             431,
         ),
     ] {
-        let (mut conn, mut reader) = open(config);
+        let (mut conn, _) = open(config);
         let mut all: Vec<(&[u8], &[u8])> = vec![
             (b":method", b"GET"),
             (b":scheme", b"https"),
@@ -2754,14 +2835,138 @@ fn a_request_over_a_limit_of_http1_is_answered_as_there() {
         ];
         all.extend(fields);
         let wire = Client::bare().headers(1, &all, true).get(3, "/").take();
-        let events = run(&mut conn, &wire);
-        let refused = Ev::Rejected {
-            stream: 1,
-            reason: want,
+        assert_eq!(conn.feed(&wire), wire.len());
+        let head = oversized(&mut conn);
+        assert_eq!(head.reason(), want);
+        assert_eq!(head.error().status().as_u16(), status);
+        assert_eq!(head.method(), Some(&Method::GET));
+        // The connection goes on, also where that one is too large as well.
+        assert!(matches!(
+            conn.poll(),
+            Ok(Some(Event::Request { stream, .. })) if stream == sid(3)
+        ));
+    }
+}
+
+/// The next event, which has to be of an oversized request.
+fn oversized(conn: &mut ServerConn) -> OversizedHead {
+    match conn.poll() {
+        Ok(Some(Event::Request {
+            request: Err(head), ..
+        })) => head,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// What was asked is known if it can be, wherever in the head it is, since an
+/// answer to `HEAD` has no content.
+#[test]
+fn an_oversized_request_has_its_method() {
+    let big = [b'/'; 400];
+    let long = [b'M'; 40];
+    let known = |name: &[u8]| Some(Method::from_bytes(name).unwrap());
+    let malformed = Rejection::Malformed(Malformed::Http(PeerError::InvalidMethod));
+    for (method, want) in [
+        (Some(&b"GET"[..]), Ok(known(b"GET"))),
+        (Some(b"HEAD"), Ok(known(b"HEAD"))),
+        (Some(b"CONNECT"), Ok(known(b"CONNECT"))),
+        (Some(b"PROPFIND"), Ok(known(b"PROPFIND"))),
+        (None, Ok(None)),
+        (Some(b"G T"), Err(malformed)),
+        (Some(b""), Err(malformed)),
+    ] {
+        for first in [true, false] {
+            let (mut conn, mut reader) = open(Config::new().max_header_list_size(100));
+            let mut fields: Vec<(&[u8], &[u8])> = vec![(b":path", &big)];
+            if let Some(method) = method {
+                fields.insert(usize::from(!first), (b":method", method));
+            }
+            let wire = Client::bare().headers(1, &fields, false).take();
+            assert_eq!(conn.feed(&wire), wire.len());
+            match &want {
+                Ok(want) => assert_eq!(oversized(&mut conn).method(), want.as_ref()),
+                Err(reason) => {
+                    let Ok(Some(Event::Rejected { reason: why, .. })) = conn.poll() else {
+                        panic!("{method:?}")
+                    };
+                    assert_eq!(why, *reason);
+                    assert_eq!(
+                        reader.read(&mut conn),
+                        [Out::Rst {
+                            stream: 1,
+                            code: ErrorCode::PROTOCOL_ERROR
+                        }]
+                    );
+                    assert_eq!(conn.open_streams(), 0);
+                }
+            }
+        }
+    }
+    // The first counts, also if it is not kept.
+    let (mut conn, _) = open(Config::new().max_header_list_size(100));
+    let fields: [(&[u8], &[u8]); 3] = [(b":path", &big), (b":method", &long), (b":method", b"GET")];
+    let wire = Client::bare().headers(1, &fields, true).take();
+    assert_eq!(conn.feed(&wire), wire.len());
+    assert_eq!(oversized(&mut conn).method(), None);
+}
+
+/// Nobody has said what it would open, or what for.
+#[test]
+fn an_oversized_request_is_granted_nothing() {
+    let big = [b'a'; 300];
+    for method in [&b"GET"[..], b"CONNECT", b""] {
+        let mut fields: Vec<(&[u8], &[u8])> = vec![(b"x-big", &big)];
+        if !method.is_empty() {
+            fields.insert(0, (b":method", method));
+        }
+        let config = Config::new().max_header_list_size(200);
+        let (mut conn, mut reader) = open(config.connect_protocol(true));
+        let wire = Client::bare().headers(1, &fields, false).take();
+        assert_eq!(run(&mut conn, &wire).len(), 1);
+        for status in [100, 103, 200, 204, 302, 399] {
+            let status = crate::Status::new(status).unwrap();
+            for end in [true, false] {
+                let sent = conn.send_headers(sid(1), status, &[], end);
+                assert_eq!(sent, Err(SendError::Status), "{status:?}");
+            }
+        }
+        assert!(conn.output().is_empty());
+        let too_large = crate::Status::new(431).unwrap();
+        let sent = conn.send_headers(sid(1), too_large, &[], false);
+        assert_eq!(sent, Ok(ResponsePlan::Body));
+        assert_eq!(conn.send_data(sid(1), b"no", true), Ok(2));
+        assert_eq!(reader.read(&mut conn).len(), 2);
+    }
+}
+
+/// It has its place like any other: until it is answered, and until the client can
+/// know of that.
+#[test]
+fn an_oversized_request_holds_its_slot() {
+    for end in [true, false] {
+        let config = Config::new()
+            .max_header_list_size(250)
+            .max_concurrent_streams(1);
+        let (mut conn, mut reader) = open(config);
+        let mut c = Client::bare();
+        let big = [b'a'; 300];
+        let refused = |stream| {
+            [Ev::Rejected {
+                stream,
+                reason: Rejection::TooManyStreams,
+            }]
         };
-        assert_eq!((events.len(), &events[0]), (2, &refused));
-        let answer = format!("{:?}", reader.read(&mut conn));
-        assert!(answer.contains(&status.to_string()), "{answer}");
+        c.headers(1, &[(b":method", b"GET"), (b"x-big", &big)], end);
+        assert_eq!(run(&mut conn, &c.take()).len(), 1);
+        assert_eq!(run(&mut conn, &c.get(3, "/").take()), refused(3));
+        refuse(&mut conn, 1, end);
+        assert_eq!(conn.open_streams(), 0);
+        assert_eq!(run(&mut conn, &c.get(5, "/").take()), refused(5));
+        let _ = reader.read(&mut conn);
+        assert!(matches!(
+            run(&mut conn, &c.get(7, "/").take())[..],
+            [Ev::Request { stream: 7, .. }]
+        ));
     }
 }
 
@@ -3470,10 +3675,48 @@ fn a_frame_without_credit_has_no_effect() {
     }
 }
 
-/// One reset for each request, with a body to come and without.
+/// One reset for each request, whatever becomes of it.
 #[test]
-fn an_automatic_431_costs_one_reset() {
-    for end in [true, false] {
+fn an_oversized_request_costs_one_reset() {
+    let too_large = crate::Status::new(431).unwrap();
+    type Ending = fn(&mut ServerConn, u32, crate::Status) -> Vec<Ev>;
+    // Each with what stands for its output while that is unread: a slot, or an
+    // answer.
+    let ways: [(bool, (usize, usize), Ending); 8] = [
+        (true, (1, 0), |conn, id, _| {
+            refuse(conn, id, true);
+            vec![]
+        }),
+        (false, (1, 0), |conn, id, _| {
+            refuse(conn, id, false);
+            vec![]
+        }),
+        (true, (1, 0), |conn, id, _| {
+            conn.reset(sid(id), ErrorCode::REFUSED_STREAM);
+            vec![]
+        }),
+        // The client gives it up: before the answer, in it, and behind it.
+        (false, (0, 0), |conn, id, _| run(conn, &rst(id))),
+        (true, (0, 1), |conn, id, status| {
+            let sent = conn.send_headers(sid(id), status, &[], false);
+            assert_eq!(sent, Ok(ResponsePlan::Body));
+            run(conn, &rst(id))
+        }),
+        (false, (0, 1), |conn, id, _| {
+            refuse(conn, id, true);
+            run(conn, &rst(id))
+        }),
+        // What follows is at fault, before the answer and in it.
+        (false, (0, 1), |conn, id, _| {
+            run(conn, &zero_update(u8::try_from(id).unwrap()))
+        }),
+        (false, (0, 1), |conn, id, status| {
+            let sent = conn.send_headers(sid(id), status, &[], false);
+            assert_eq!(sent, Ok(ResponsePlan::Body));
+            run(conn, &Client::bare().headers(id, &[], false).take())
+        }),
+    ];
+    for (i, (end, held, over)) in ways.into_iter().enumerate() {
         let (mut conn, _) = open(Config::new().max_header_list_size(50).reset_budget(3, 4));
         let mut c = Client::bare();
         let mut n = 0;
@@ -3483,14 +3726,21 @@ fn an_automatic_431_costs_one_reset() {
                 .iter()
                 .map(|(n, v)| (n.as_bytes(), v.as_bytes()))
                 .collect();
-            let wire = c.headers(2 * n + 1, &fields, end).take();
+            let id = 2 * n + 1;
+            let wire = c.headers(id, &fields, end).take();
             if let Some(Ev::Error(e)) = run(&mut conn, &wire).last() {
                 break *e;
             }
+            let evs = over(&mut conn, id, too_large);
+            assert!(!matches!(evs.last(), Some(Ev::Error(_))), "{i}: {evs:?}");
+            assert_eq!(conn.open_streams(), 0, "{i}");
+            let unread = |conn: &ServerConn| (conn.closing.len(), conn.unread_answers.len());
+            assert_eq!(unread(&conn), held, "{i}");
             conn.consume_output(usize::MAX);
+            assert_eq!(unread(&conn), (0, 0), "{i}");
             n += 1;
         };
-        assert_eq!((n, error), (3, ConnErrorKind::RapidReset));
+        assert_eq!((n, error), (3, ConnErrorKind::RapidReset), "{i}");
     }
 }
 
@@ -3799,9 +4049,10 @@ fn a_field_block_may_be_as_large_as_its_limits() {
     assert!(fits(Config::new().max_header_list_size(list), 0));
     assert_eq!(
         request(Config::new().max_header_list_size(list - 1), 0),
-        Some(Ev::Rejected {
+        Some(Ev::Oversized {
             stream: 1,
-            reason: Rejection::HeadersTooLarge
+            reason: Rejection::HeadersTooLarge,
+            end: true
         })
     );
 }

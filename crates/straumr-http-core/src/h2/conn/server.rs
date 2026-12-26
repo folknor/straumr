@@ -18,10 +18,100 @@ pub enum ResponsePlan {
     Tunnel,
 }
 
+/// A request that [`Event::Request`] reports.
+#[derive(Debug)]
+pub struct ReceivedRequest<'a> {
+    /// The head, as an HTTP/1.1 one. Its framing says whether a body
+    /// follows: none, a `content-length`, or chunked (a body of unknown
+    /// length; HTTP/2 itself has no chunked encoding). Both forms of
+    /// CONNECT have no request body. Their open streams carry tunnel data.
+    ///
+    /// An extended `CONNECT` reads as the `GET` it replaces here. With
+    /// [`Config::connect_protocol`] on, look for `:protocol` in `fields`
+    /// before allowing a request by its method.
+    pub head: OwnedRequestHead,
+    /// The section as received and checked, pseudo-fields first. `head`
+    /// is a rendering of it as HTTP/1.1, which joins the `cookie` fields
+    /// and puts them after the other fields received, has one `host`
+    /// (from `:authority` when there is one), has a `transfer-encoding`
+    /// when a body of undeclared length follows, and cannot say which
+    /// fields arrived never-indexed.
+    ///
+    /// A proxy forwards the regular fields from here, since it must keep
+    /// that mark ([`HeaderField::sensitive`], RFC 7541 section 6.2.3),
+    /// without those meant for one hop only. To send them on with
+    /// [`RequestParts`], leave out `host` too: the authority has its own
+    /// place there. [`RequestMarks::received`] takes over the marks on
+    /// the pseudo-fields `RequestParts` can send.
+    ///
+    /// Borrowed until the next call; clone the list to keep it.
+    pub fields: &'a HeaderList,
+    /// `:scheme`, or `None` for `CONNECT` (an extended `CONNECT` has
+    /// one; see [`Config::connect_protocol`]).
+    pub scheme: Option<Scheme>,
+}
+
+/// A request whose head is over a limit, in place of the request in
+/// [`Event::Request`]. The limit is judged first, and little else of the head has
+/// been looked at.
+///
+/// Answer it like any other request, with the [`status`](PeerError::status) of
+/// [`error`](Self::error), `414` or `431`, or reset it. A status below `400` is
+/// refused. The stream has cost the client one reset of its
+/// [`reset_budget`](Config::reset_budget) by now. Whatever becomes of it costs
+/// no other one, and its answer allows no more of them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OversizedHead {
+    /// The limit that HTTP/1.1 has as well. `None` is that on the field list.
+    limit: Option<PeerError>,
+    method: Option<Method>,
+}
+
+impl OversizedHead {
+    /// What the `reason` says of the section in the `list`, or the reason if it is
+    /// to be reset at once.
+    fn new(reason: Rejection, list: &HeaderList) -> Result<Self, Rejection> {
+        let limit = match reason {
+            Rejection::HeadersTooLarge => None,
+            Rejection::OverLimit(error) => Some(error),
+            reason => return Err(reason),
+        };
+        let method = list.method().and_then(|method| method.bytes);
+        let method = method.map(Method::from_bytes).transpose();
+        let malformed = Malformed::Http(PeerError::InvalidMethod);
+        let method = method.map_err(|_| Rejection::Malformed(malformed))?;
+        Ok(Self { limit, method })
+    }
+
+    /// The error that HTTP/1.1 has for it, whose status is the answer.
+    #[must_use]
+    pub fn error(&self) -> PeerError {
+        self.limit.unwrap_or(PeerError::HeadersTooLarge)
+    }
+
+    /// Which limit it was, as [`Rejection::HeadersTooLarge`] or
+    /// [`Rejection::OverLimit`].
+    #[must_use]
+    pub fn reason(&self) -> Rejection {
+        self.limit
+            .map_or(Rejection::HeadersTooLarge, Rejection::OverLimit)
+    }
+
+    /// The method on the wire, `CONNECT` also if it is an extended one. It is not
+    /// known if there was none, or no room for it: then use
+    /// [`ResponseHead::without_content`].
+    #[must_use]
+    pub const fn method(&self) -> Option<&Method> {
+        self.method.as_ref()
+    }
+}
+
 #[derive(Debug, Default)]
 // The public Sealed trait exposes this associated type through Role.
 pub struct ServerStream {
     priority: PriorityParams,
+    /// There is an [`OversizedHead`] in the place of its request.
+    oversized: bool,
     /// An extended CONNECT's :protocol.
     protocol: Option<Box<[u8]>>,
 }
@@ -34,6 +124,9 @@ impl sealed::Sealed for Server {
     fn sections_due(_: &ServerStream, _: bool, _: u16) -> u32 {
         // The trailers.
         1
+    }
+    fn charged(stream: &ServerStream) -> bool {
+        stream.oversized
     }
     fn headers(conn: &mut ServerConn, stream: StreamId, end: bool) -> Handled {
         conn.request_block(stream, end)
@@ -76,49 +169,9 @@ impl Connection<Server> {
     /// Resets a request that never became a stream here, for the client's fault.
     fn refuse(&mut self, stream: StreamId, code: ErrorCode, end_stream: bool) -> Handled {
         let paid = self.ledger.reset()?;
-        self.reset_unopened(stream, code, end_stream)?;
-        Ok((Step::Nothing, paid))
-    }
-
-    fn reset_unopened(
-        &mut self,
-        stream: StreamId,
-        code: ErrorCode,
-        end_stream: bool,
-    ) -> Result<(), Fail> {
         self.answer(&Frame::RstStream { stream, code })?;
         let window = self.config.stream_window;
         self.remember_late(Late::unopened(stream, window, end_stream));
-        Ok(())
-    }
-
-    /// Answers a request that is over a limit. The application never sees it.
-    fn refuse_oversized(
-        &mut self,
-        stream: StreamId,
-        reason: Rejection,
-        end_stream: bool,
-    ) -> Handled {
-        self.events.push_back(Queued::Rejected { stream, reason });
-        // It is charged as a reset, and is no response completed: that would pay
-        // for the charge, several times over.
-        let paid = self.ledger.reset()?;
-        let error = match reason {
-            Rejection::OverLimit(error) => error,
-            _ => crate::PeerError::HeadersTooLarge,
-        };
-        let status = error.status().as_status().into();
-        let section = Section::response(Kind::Other, status, &[], true);
-        debug_assert!(section.is_ok(), "there are no fields to refuse");
-        if let Ok((section, _)) = section {
-            let _ = self.write_section(stream, section);
-        }
-        if end_stream {
-            self.hold_slot(stream, self.written());
-        } else {
-            // Ask the client to stop sending the body (RFC 9113 8.1).
-            self.reset_unopened(stream, ErrorCode::NO_ERROR, end_stream)?;
-        }
         Ok((Step::Nothing, paid))
     }
 
@@ -160,10 +213,6 @@ impl Connection<Server> {
             });
             return self.refuse(stream, ErrorCode::REFUSED_STREAM, end_stream);
         }
-        if self.list.is_oversized() {
-            let reason = fields::over_budget(&self.list, &self.limits);
-            return self.refuse_oversized(stream, reason, end_stream);
-        }
         let mut s = Stream {
             peer_ended: end_stream,
             local_ended: false,
@@ -182,42 +231,56 @@ impl Connection<Server> {
             wants_write: false,
             ended_at: 0,
         };
-        let mapped = match fields::map_request(
-            &self.list,
-            end_stream,
-            self.config.connect_protocol,
-            &self.limits,
-            &mut self.synth,
-            &mut self.slots,
-        ) {
-            Ok(m) => m,
-            Err(reason @ Rejection::OverLimit(_)) => {
-                return self.refuse_oversized(stream, reason, end_stream);
+        let mapped = if self.list.is_oversized() {
+            Err(fields::over_budget(&self.list, &self.limits))
+        } else {
+            fields::map_request(
+                &self.list,
+                end_stream,
+                self.config.connect_protocol,
+                &self.limits,
+                &mut self.synth,
+                &mut self.slots,
+            )
+        };
+        let mapped = mapped.map_err(|reason| OversizedHead::new(reason, &self.list));
+        let (request, paid) = match mapped {
+            Ok(mapped) => {
+                s.request_length = mapped.request_length;
+                s.method = mapped.method;
+                s.role.protocol = mapped.protocol;
+                (Ok((mapped.head, mapped.scheme)), self.ledger.work())
             }
-            Err(reason) => {
+            Err(Ok(head)) => {
+                let paid = self.ledger.reset()?;
+                s.method = head.method.as_ref().map_or(Kind::Other, Kind::from);
+                s.role.oversized = true;
+                (Err(head), paid)
+            }
+            Err(Err(reason)) => {
                 self.events.push_back(Queued::Rejected { stream, reason });
                 return self.refuse(stream, ErrorCode::PROTOCOL_ERROR, end_stream);
             }
         };
-        s.request_length = mapped.request_length;
-        s.method = mapped.method;
-        s.role.protocol = mapped.protocol;
         s.role.priority = pending.unwrap_or_else(|| self.field_priority());
         let priority = s.role.priority;
         let _ = self.streams.insert(id, s);
         let step = Step::Request {
             stream,
-            head: mapped.head,
-            scheme: mapped.scheme,
+            request,
             priority,
             end_stream,
         };
-        Ok((step, self.ledger.work()))
+        Ok((step, paid))
     }
 
     /// The `priority` field of the request just decoded; several fields
-    /// are one dictionary, joined with commas (RFC 8941 section 3.2).
+    /// are one dictionary, joined with commas (RFC 8941 section 3.2). A list
+    /// that is not whole says nothing of it.
     fn field_priority(&self) -> PriorityParams {
+        if self.list.is_oversized() {
+            return PriorityParams::default();
+        }
         let mut fields = self.list.iter().filter(|f| f.name == b"priority");
         let Some(first) = fields.next() else {
             return PriorityParams::default();
@@ -276,6 +339,11 @@ impl Connection<Server> {
         if s.response.is_some() {
             return Err(SendError::OutOfOrder);
         }
+        // Nobody knows what was asked for, so it is not granted either: no 2xx
+        // opens a tunnel, and no 100 asks for the body.
+        if s.role.oversized && status.status.as_u16() < 400 {
+            return Err(SendError::Status);
+        }
         let (section, framing) = Section::response(s.method, status, fields, end_stream)?;
         // The section may end the stream where the caller did not ask to.
         let end_stream = self.write_section(stream, section);
@@ -329,7 +397,7 @@ impl Connection<Server> {
     /// except that every successful `CONNECT` opens a tunnel. A tunnel
     /// carries DATA without a content length. Supplying `content-length`
     /// on a tunnel, `1xx` or `204` is an error, and so is one that is not zero
-    /// on a `205`.
+    /// on a `205`. A request with an [`OversizedHead`] takes no status below `400`.
     ///
     /// # Errors
     ///

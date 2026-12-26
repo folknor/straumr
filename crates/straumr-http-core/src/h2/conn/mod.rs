@@ -15,7 +15,7 @@
 //! [`parse_request_head`](crate::parse_request_head), so the same
 //! strictness applies to both. The section it was built from comes with it, as
 //! it does with every other head, for what that rendering loses: see
-//! [`Event::Request`].
+//! [`ReceivedRequest`].
 //!
 //! ## Budgets
 //!
@@ -57,8 +57,15 @@
 //! assert_eq!(conn.feed(&wire), wire.len());
 //! let mut served = 0;
 //! while let Some(event) = conn.poll()? {
-//!     if let Event::Request { stream, head, .. } = event {
-//!         assert_eq!(head.view().path(), "/hello");
+//!     if let Event::Request { stream, request, .. } = event {
+//!         let request = match request {
+//!             Ok(request) => request,
+//!             Err(oversized) => {
+//!                 conn.send_headers(stream, oversized.error().status().as_status(), &[], true)?;
+//!                 continue;
+//!             }
+//!         };
+//!         assert_eq!(request.head.view().path(), "/hello");
 //!         let fields = [HeaderField::new(b"content-type", b"text/plain")];
 //!         if conn.send_headers(stream, straumr_http_core::status::OK, &fields, false)? == ResponsePlan::Body {
 //!             conn.send_data(stream, b"hi", true)?;
@@ -78,7 +85,7 @@ mod client;
 mod server;
 pub use client::{RequestMarks, RequestParts};
 use sealed::Step;
-pub use server::ResponsePlan;
+pub use server::{OversizedHead, ReceivedRequest, ResponsePlan};
 mod error;
 mod fields;
 mod ordered;
@@ -89,7 +96,7 @@ pub use response::ResponseHead;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use crate::{FieldSpan, Limits, OwnedRequestHead, method::Kind, redact::Hidden};
+use crate::{FieldSpan, Limits, Method, OwnedRequestHead, PeerError, method::Kind, redact::Hidden};
 use budget::{Bound, Ledger, Paid};
 pub use error::{
     ConnError, ConnErrorKind, Malformed, PeerGoAway, Rejection, StreamError, Violation,
@@ -265,9 +272,10 @@ impl Config {
 
     /// Server: the limits that one request is held to over HTTP/1.1 as well
     /// (default [`Limits::new`]). They are applied to the request as it reads
-    /// there, see [`Event::Request`], so that a client gets the same answer in
-    /// both versions: `414` or `431`, which counts as a reset, and the
-    /// connection goes on. A `cookie` that comes as several fields is one line,
+    /// there, see [`ReceivedRequest`], so that a client can get the same answer in
+    /// both versions: `414` or `431`, for which [`Event::Request`] has an
+    /// [`OversizedHead`]. That counts as a reset, and the connection goes on. A
+    /// `cookie` that comes as several fields is one line,
     /// and a body without `content-length` brings a `transfer-encoding`.
     /// Trailers are held to those for trailers, as lines too.
     ///
@@ -294,8 +302,9 @@ impl Config {
     /// over this and not over them. Set it to have a lower limit in HTTP/2, or
     /// for what a client accepts. The most that can be set is 16 MiB.
     ///
-    /// A request over it is answered `431`, or `414` if its target alone is over
-    /// the limit for that (and counts as a reset), and the connection goes on.
+    /// A request over it is an [`OversizedHead`] to answer with `431`, or with
+    /// `414` if its target alone is over the limit for that (and counts as a
+    /// reset), and the connection goes on.
     /// On a client it holds for each response head, and for the
     /// informational ones of one request together.
     #[must_use]
@@ -350,9 +359,10 @@ impl Config {
     ///
     /// A server counts the streams that the client resets before the response
     /// is complete, and both roles count every stream they reset for a fault of
-    /// the peer, a request refused with `431` among them. A response is
-    /// completed once a server has sent it, a `431` of its own apart, or once a
-    /// client has received it. What [`reset`](Connection::reset) gives up is not
+    /// the peer. A request with an [`OversizedHead`] counts as one when it comes,
+    /// and not again, whoever resets it. A response is completed once a server
+    /// has sent it, other than to such a request, or once a client has received
+    /// it. What [`reset`](Connection::reset) gives up is not
     /// counted, nor are the resets a client receives: each costs it a request of
     /// its own.
     ///
@@ -728,41 +738,19 @@ impl std::error::Error for ResetCause {
 /// of every field's value, and not what is in them.
 #[non_exhaustive]
 pub enum Event<'a> {
-    /// A request head. `end_stream` means no body follows.
+    /// The peer has opened a stream with a request head. Whatever is in
+    /// `request`, the stream is the caller's to end from here on, with an answer
+    /// or with [`Connection::reset`]. The connection does so only for a fault that
+    /// follows, and tells of that with [`Event::Reset`].
     Request {
         /// The stream to answer on.
         stream: StreamId,
-        /// The head, as an HTTP/1.1 one. Its framing says whether a body
-        /// follows: none, a `content-length`, or chunked (a body of unknown
-        /// length; HTTP/2 itself has no chunked encoding). Both forms of
-        /// CONNECT have no request body. Their open streams carry tunnel data.
-        ///
-        /// An extended `CONNECT` reads as the `GET` it replaces here. With
-        /// [`Config::connect_protocol`] on, look for `:protocol` in `fields`
-        /// before allowing a request by its method.
-        head: OwnedRequestHead,
-        /// The section as received and checked, pseudo-fields first. `head`
-        /// is a rendering of it as HTTP/1.1, which joins the `cookie` fields
-        /// and puts them after the other fields received, has one `host`
-        /// (from `:authority` when there is one), has a `transfer-encoding`
-        /// when a body of undeclared length follows, and cannot say which
-        /// fields arrived never-indexed.
-        ///
-        /// A proxy forwards the regular fields from here, since it must keep
-        /// that mark ([`HeaderField::sensitive`], RFC 7541 section 6.2.3),
-        /// without those meant for one hop only. To send them on with
-        /// [`RequestParts`], leave out `host` too: the authority has its own
-        /// place there. [`RequestMarks::received`] takes over the marks on
-        /// the pseudo-fields `RequestParts` can send.
-        ///
-        /// Borrowed until the next call; clone the list to keep it.
-        fields: &'a HeaderList,
-        /// `:scheme`, or `None` for `CONNECT` (an extended `CONNECT` has
-        /// one; see [`Config::connect_protocol`]).
-        scheme: Option<Scheme>,
+        /// The request, or what is known of one whose head is over a limit. What
+        /// follows on the stream comes as events in both cases.
+        request: Result<ReceivedRequest<'a>, OversizedHead>,
         /// The request's priority (RFC 9218): from a `PRIORITY_UPDATE`
         /// that arrived before the request, or else its `priority` field,
-        /// or else the defaults.
+        /// or else the defaults, also if not all of the head was kept.
         priority: PriorityParams,
         /// No body follows.
         end_stream: bool,
@@ -811,8 +799,8 @@ pub enum Event<'a> {
         unprocessed: bool,
     },
     /// A field section that broke a rule or a limit. On a server it is that of
-    /// a request, which the connection answered on its own (reset, or `431`)
-    /// before any [`Event::Request`]. On a client it is a response head or
+    /// a request, which the connection has reset before any [`Event::Request`].
+    /// Nothing is left to be done for it. On a client it is a response head or
     /// trailers, and the request may well have been processed; its
     /// [`Event::Reset`] follows, except after [`Rejection::TooManyInterim`].
     Rejected {
@@ -865,17 +853,13 @@ impl std::fmt::Debug for Event<'_> {
         match self {
             Self::Request {
                 stream,
-                head,
-                fields,
-                scheme,
+                request,
                 priority,
                 end_stream,
             } => f
                 .debug_struct("Request")
                 .field("stream", stream)
-                .field("head", head)
-                .field("fields", fields)
-                .field("scheme", scheme)
+                .field("request", request)
                 .field("priority", priority)
                 .field("end_stream", end_stream)
                 .finish(),
@@ -958,7 +942,8 @@ pub enum SendError {
     Ended,
     /// A status outside `100..=599`, or `101` (HTTP/2 has no upgrade), or a
     /// `2xx` from [`ResponseHead::send`] to a `CONNECT`, whose tunnel only
-    /// [`send_headers`](ServerConn::send_headers) opens.
+    /// [`send_headers`](ServerConn::send_headers) opens, or one below `400` to a
+    /// request with an [`OversizedHead`].
     Status,
     /// A field name or value HTTP/2 cannot carry.
     Field(Malformed),
@@ -1123,6 +1108,10 @@ mod sealed {
         /// How many field sections the peer can still send on a stream that it
         /// has not ended. `answered` is whether there was a final response head.
         fn sections_due(state: &Self::StreamState, answered: bool, max_interim: u16) -> u32;
+        /// Whether the peer has paid for the stream with a reset at its head. Then
+        /// no other reset of it is charged, and its response earns no credit for
+        /// one: that would pay for the charge, several times over.
+        fn charged(state: &Self::StreamState) -> bool;
         fn headers(conn: &mut Connection<Self>, stream: StreamId, end: bool) -> Handled
         where
             Self: Role;
@@ -1144,8 +1133,8 @@ mod sealed {
         Trailers(StreamId),
         Request {
             stream: StreamId,
-            head: OwnedRequestHead,
-            scheme: Option<Scheme>,
+            /// [`ReceivedRequest`] without the list that it lends.
+            request: Result<(OwnedRequestHead, Option<Scheme>), OversizedHead>,
             priority: PriorityParams,
             end_stream: bool,
         },
@@ -1742,16 +1731,18 @@ impl<R: Role> Connection<R> {
                 }
                 Step::Request {
                     stream,
-                    head,
-                    scheme,
+                    request,
                     priority,
                     end_stream,
                 } => {
-                    return Ok(Some(Event::Request {
-                        stream,
+                    let request = request.map(|(head, scheme)| ReceivedRequest {
                         head,
                         fields: &self.list,
                         scheme,
+                    });
+                    return Ok(Some(Event::Request {
+                        stream,
+                        request,
                         priority,
                         end_stream,
                     }));
@@ -2039,6 +2030,15 @@ impl<R: Role> Connection<R> {
         Ok(Paid::by(Bound::Stream))
     }
 
+    /// What a reset of an open stream costs the peer.
+    fn charge_reset(&mut self, stream: StreamId) -> Result<Paid, Fail> {
+        let s = self.streams.get(&stream.value());
+        if s.is_some_and(|s| R::charged(&s.role)) {
+            return Ok(Paid::by(Bound::Stream));
+        }
+        self.ledger.reset()
+    }
+
     /// Resets an open stream for the peer's error. `ended` is whether the frame
     /// at fault also ended the stream, so that nothing can follow it.
     fn reset_for_peer(&mut self, stream: StreamId, error: StreamError, ended: bool) -> Handled {
@@ -2053,7 +2053,7 @@ impl<R: Role> Connection<R> {
         cause: Option<StreamError>,
         ended: bool,
     ) -> Handled {
-        let paid = self.ledger.reset()?;
+        let paid = self.charge_reset(stream)?;
         self.answer(&Frame::RstStream { stream, code })?;
         if let Some(mut s) = self.streams.remove(&stream.value()) {
             s.peer_ended |= ended;
@@ -2325,7 +2325,7 @@ impl<R: Role> Connection<R> {
                     // A client paid for the stream with a request of its own, and
                     // the server is done with a request that it has answered.
                     Some(s) if R::CLIENT || s.local_ended => Paid::by(Bound::Stream),
-                    Some(_) => self.ledger.reset()?,
+                    Some(_) => self.charge_reset(stream)?,
                 };
                 let Some(s) = self.streams.remove(&stream.value()) else {
                     return Ok((Step::Nothing, paid));
@@ -2594,10 +2594,12 @@ impl<R: Role> Connection<R> {
 
     /// This side ended the stream, with the last frame in the output.
     fn end_local(&mut self, stream: StreamId) {
+        let mut charged = false;
         if let Some(s) = self.streams.get_mut(&stream.value()) {
             s.local_ended = true;
+            charged = R::charged(&s.role);
         }
-        if !R::CLIENT {
+        if !R::CLIENT && !charged {
             self.ledger.completed();
         }
         self.close_if_done(stream);

@@ -57,6 +57,27 @@ impl ResponseHead {
     /// for a `2xx` to `CONNECT`. The tunnel that one opens is no response to
     /// send a body with: see [`ServerConn::send_headers`].
     pub fn new(method: &Method, response: &Response, date: &HttpDate) -> Result<Self, UsageError> {
+        Self::make(Some(method), response, date)
+    }
+
+    /// The head alone, for a request whose method is not known, as
+    /// [`OversizedHead::method`](super::OversizedHead::method) can say. It is right
+    /// for every method: content is not allowed in a response to `HEAD`, and a
+    /// `content-length` that is allowed there would promise content to `GET`. So
+    /// there is neither, whatever the response has.
+    ///
+    /// # Errors
+    ///
+    /// See [`new`](Self::new).
+    pub fn without_content(response: &Response, date: &HttpDate) -> Result<Self, UsageError> {
+        Self::make(None, response, date)
+    }
+
+    fn make(
+        method: Option<&Method>,
+        response: &Response,
+        date: &HttpDate,
+    ) -> Result<Self, UsageError> {
         if let Some(error) = response.error() {
             return Err(error);
         }
@@ -64,13 +85,15 @@ impl ResponseHead {
         if response.upgrade && status != 101 && status != 426 {
             return Err(UsageError::InvalidState(InvalidState::UpgradeNeeds101Or426));
         }
-        let kind = response_kind(Kind::from(method), status);
+        let kind = response_kind(method.map_or(Kind::Head, Kind::from), status);
         if matches!(kind, ResponseKind::HandOff(_)) {
             return Err(UsageError::InvalidState(InvalidState::Http2HandOff));
         }
         let announced = response.outgoing_body().announce(kind, status)?;
         let mut fields = FieldBlock::default();
-        if let Announced::Length(length) = announced {
+        if method.is_some()
+            && let Announced::Length(length) = announced
+        {
             let digits = length.to_string();
             fields.push("content-length", digits.as_bytes(), usize::MAX)?;
         }
@@ -244,8 +267,8 @@ mod tests {
         assert_eq!(conn.feed(&wire), wire.len());
         let mut method = None;
         while let Some(event) = conn.poll().unwrap() {
-            if let Event::Request { head, .. } = event {
-                method = Some(head.view().method());
+            if let Event::Request { request, .. } = event {
+                method = Some(request.unwrap().head.view().method());
             }
         }
         let method = method.unwrap();
@@ -265,6 +288,33 @@ mod tests {
         let refusal = Response::text(FinalStatus::new(403).unwrap(), "no");
         let head = ResponseHead::new(&method, &refusal, &date()).unwrap();
         assert_eq!(head.send(&mut conn, stream), Ok(ResponsePlan::Body));
+    }
+
+    /// Nothing in it says what the method was, and nothing depends on it.
+    #[test]
+    fn a_response_to_an_unknown_method_is_a_head_alone() {
+        let too_large = FinalStatus::REQUEST_HEADER_FIELDS_TOO_LARGE;
+        for response in [
+            Response::new(too_large),
+            Response::text(too_large, "detail"),
+            Response::new(too_large).body(&b""[..]),
+            Response::new(too_large).chunked(),
+        ] {
+            let response = response.header("X-A", "1");
+            let head = ResponseHead::without_content(&response, &date()).unwrap();
+            assert!(!head.has_body() && !head.takes_body());
+            let names: Vec<_> = fields(&head).into_iter().map(|(name, _)| name).collect();
+            assert!(
+                !names.iter().any(|name| name == "content-length"),
+                "{names:?}"
+            );
+            assert_eq!(names.iter().filter(|name| *name == "date").count(), 1);
+            assert!(names.iter().any(|name| name == "x-a"));
+        }
+        let bad = Response::new(too_large).header("a b", "1");
+        assert!(ResponseHead::without_content(&bad, &date()).is_err());
+        let switch = Response::switching_protocols("websocket");
+        assert!(ResponseHead::without_content(&switch, &date()).is_err());
     }
 
     #[test]

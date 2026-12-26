@@ -114,7 +114,7 @@ fn crl(data: &[u8]) {
         let _answers = (l.contains_serial(&one), l.signature_algorithm());
         // A CRL that was made has readable entries, and the lookup index
         // answers for exactly them.
-        let entries = l.entries().expect("checked when made");
+        let entries = l.entries();
         for entry in &entries {
             assert!(l.contains_serial(&entry.serial));
         }
@@ -279,8 +279,21 @@ fn h2_server(data: &[u8]) {
                 match s.poll() {
                     Ok(Some(Event::Request {
                         stream,
-                        head,
-                        fields,
+                        request: Err(oversized),
+                        ..
+                    })) => {
+                        stream_to_reset = stream;
+                        let status = oversized.error().status().as_status();
+                        assert!(matches!(status.as_u16(), 414 | 431));
+                        let refused =
+                            s.send_headers(stream, straumr_http_core::status::OK, &[], false);
+                        assert_eq!(refused, Err(conn::SendError::Status));
+                        assert!(s.send_headers(stream, status, &[], false).is_ok());
+                        let _outcome = s.send_data(stream, b"no", true);
+                    }
+                    Ok(Some(Event::Request {
+                        stream,
+                        request: Ok(conn::ReceivedRequest { head, fields, .. }),
                         ..
                     })) => {
                         stream_to_reset = stream;

@@ -189,11 +189,13 @@ fn serve(conn: &mut ServerConn, send_continue: bool) -> Result<(), Failure> {
             None => return Ok(()),
             Some(Event::Request {
                 stream,
-                head,
+                request,
                 end_stream,
                 ..
             }) => {
-                if head.view().path() == HOLD_PATH {
+                let request =
+                    request.map_err(|over| format!("an oversized request: {}", over.error()))?;
+                if request.head.view().path() == HOLD_PATH {
                     Action::Nothing
                 } else if end_stream {
                     Action::Answer(stream)

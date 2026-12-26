@@ -22,6 +22,9 @@ impl sealed::Sealed for Client {
             u32::from(max_interim.saturating_sub(state.interim)) + 2
         }
     }
+    fn charged(_: &ClientStream) -> bool {
+        false
+    }
     fn headers(conn: &mut ClientConn, stream: StreamId, end: bool) -> Handled {
         conn.response_block(stream, end)
     }
@@ -286,7 +289,7 @@ pub struct RequestMarks {
 
 impl RequestMarks {
     /// The marks of a received request, which a proxy has to keep: `fields`
-    /// is the section [`Event::Request`] lends. A mark on `host` counts for
+    /// is the section [`ReceivedRequest`] lends. A mark on `host` counts for
     /// the authority, since both go on as the one `:authority`.
     ///
     /// Check for `:protocol` in that section before forwarding. [`RequestParts`]
