@@ -11,6 +11,8 @@ mod encoding_tests;
 pub(crate) mod fixtures;
 mod key;
 mod keygen;
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod memcheck;
 #[cfg(test)]
 #[path = "tests/pkcs1.rs"]
 mod pkcs1;

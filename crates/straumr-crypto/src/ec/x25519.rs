@@ -258,7 +258,7 @@ impl X25519PrivateKey {
 
     /// The public key `X25519(scalar, 9)` to send to the peer.
     pub fn public_key(&self) -> X25519PublicKey {
-        X25519PublicKey(x25519_base(&self.scalar))
+        X25519PublicKey(crate::ct::declassify(x25519_base(&self.scalar)))
     }
 
     /// The shared secret with `peer`'s public key. Returns

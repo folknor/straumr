@@ -1,0 +1,121 @@
+//! Making a key, from its parts and anew, and every private operation, with the factors,
+//! the private exponent and the randomness hidden. What is released: the sizes, the
+//! verdicts on the parts and on each candidate for a prime, and the signatures.
+//! Reading the parts from DER is not part of this.
+use super::keygen::generate;
+use super::private_op::{raw_private_checked_boxed, raw_private_full_width, salt_from};
+use super::*;
+use crate::bignum::BoxedUint;
+use crate::cpu::levels::at_every_level;
+use crate::hash::Sha256;
+use crate::memcheck::{HiddenRng, all_hidden, check, hidden, released};
+use alloc::vec::Vec;
+
+fn rng() -> HiddenRng<impl crate::rng::RngCore + crate::rng::CryptoRng> {
+    HiddenRng(crate::test_util::drbg(b"memcheck", b"rsa"))
+}
+
+fn secret(value: &BoxedUint) -> BoxedUint {
+    let mut limbs = value.as_limbs().to_vec();
+    crate::memcheck::hide(&mut limbs[..]);
+    BoxedUint::from_limbs(limbs)
+}
+
+fn is_secret(value: &BoxedUint) -> bool {
+    let limbs = value.as_limbs().iter();
+    limbs.clone().count() > 0 && limbs.copied().all(|x| hidden(&x.to_ne_bytes()) > 0)
+}
+
+/// `key` made again from its parts, the private ones hidden.
+fn hidden_key(key: &BoxedRsaPrivateKey) -> BoxedRsaPrivateKey {
+    let key = BoxedRsaPrivateKey::from_factors(
+        key.public.n.clone(),
+        key.public.e.clone(),
+        secret(&key.d),
+        secret(&key.p),
+        secret(&key.q),
+        key.other_primes.iter().map(secret).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    assert_derived(&key);
+    key
+}
+
+/// The marks of the parts are on what is derived from them, as far as this looks.
+fn assert_derived(key: &BoxedRsaPrivateKey) {
+    let crt = &key.crt;
+    for value in [&key.phi_n_minus_1, &crt.dp, &crt.dq, &crt.qinv] {
+        assert!(is_secret(value));
+    }
+    for other in &crt.others {
+        assert!(is_secret(&other.d) && is_secret(&other.t));
+    }
+    assert!(all_hidden(&key.blinding_seed));
+}
+
+fn sign(key: &BoxedRsaPrivateKey) {
+    let public = key.public_key();
+    let mut rng = rng();
+    // The first derives a blinding pair and the later ones update it.
+    for _ in 0..3 {
+        let signature = key
+            .sign_pkcs1v15_with_rng::<Sha256, _>(b"message", &mut rng)
+            .unwrap();
+        assert_eq!(released()[1], signature.len());
+        assert_eq!(hidden(&signature), 0);
+        public
+            .verify_pkcs1v15::<Sha256>(b"message", &signature)
+            .unwrap();
+    }
+    let pss = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest);
+    let signature = pss.sign(key, b"message", &mut rng).unwrap();
+    assert_eq!(released()[1], signature.len());
+    assert_eq!(hidden(&signature), 0);
+    pss.verify(public, b"message", &signature).unwrap();
+}
+
+#[test]
+#[ignore = "requires Valgrind Memcheck and a release build"]
+fn signing() {
+    check(|| {
+        at_every_level("RSA signing", || {
+            sign(&hidden_key(&crate::test_util::rsa_test_key_a()));
+            // More than two factors have no blinding pair and a CRT of their own.
+            sign(&hidden_key(&fixtures::three_prime_key(b"memcheck")));
+        });
+    });
+}
+
+/// The ways that are taken when the blinding pair is in use elsewhere and after a fault,
+/// and that the result of each depends on the key until it is released.
+#[test]
+#[ignore = "requires Valgrind Memcheck and a release build"]
+fn the_other_private_operations() {
+    check(|| {
+        at_every_level("RSA private operation", || {
+            let key = hidden_key(&crate::test_util::rsa_test_key_a());
+            let c = BoxedUint::from_u64(2);
+            let salt = salt_from(&mut rng()).unwrap();
+            assert!(is_secret(
+                &raw_private_full_width(&key, 1, &salt, &c).unwrap()
+            ));
+            let _busy = key.blind_cache.try_lock().unwrap();
+            let m = raw_private_checked_boxed(&key, &c, &salt).unwrap();
+            assert!(is_secret(&m));
+        });
+    });
+}
+
+#[test]
+#[ignore = "requires Valgrind Memcheck and a release build"]
+fn generation() {
+    check(|| {
+        at_every_level("RSA key generation", || {
+            let e = BoxedUint::from_u64(65537);
+            let key = generate(512, &e, &mut rng()).unwrap();
+            assert_eq!(key.public.n.bit_len(), 512);
+            assert!([&key.p, &key.q, &key.d].into_iter().all(is_secret));
+            assert_derived(&key);
+        });
+    });
+}

@@ -88,8 +88,30 @@ loops, masked window selection and a public-key result check, all under
 base blinding. A private key always has the factors that the blinding needs.
 Nobody tests them for being prime, and with one that is not the result check fails.
 Variable-time public verification, parsing, public lengths, sampling retries
-and final success/failure are outside that claim. These claims describe
+and final success/failure are outside that claim. ML-DSA signing scans whole
+polynomials. A signature shows how many candidates were rejected before it, and an error
+that the search for one was given up. The expansion of an ML-DSA seed samples by
+rejection and is outside the claim. These claims describe
 source-level control flow and memory access. Compiler transformations can affect timing.
+
+The ignored `memcheck` tests look at compiled code. On Linux x86-64 they mark keys,
+seeds, signing randomness, messages and plaintexts as uninitialized memory and run the
+operations under Valgrind Memcheck, which reports a conditional jump or an address that
+depends on such memory. They cover HMAC and its key derivations, AES-GCM,
+ChaCha20-Poly1305, AES-CBC and its padding, the search for the last byte that is not
+zero, ECDSA, ECDH, X25519, ML-KEM, ML-DSA signing, and making and using RSA keys. The
+sources call `ct::declassify` where a value becomes public, and there the marks end. The
+tests also ask Memcheck whether selected inputs, intermediate values and results carry
+marks where they should. That does not establish that every secret reached every
+operation that should have used it.
+
+A pass means that Memcheck reported nothing on the paths that these inputs took in this
+optimized build of the unit tests, with the CPU features there were. By default those
+end at `haswell`, and levels that choose the same kernels share a run. The tests measure
+no time. Memcheck does not report a conditional move or an instruction that takes longer
+for some operands only because these are marked, and it cannot tell whether a value was
+rightly declared public. A pass says nothing about other builds, the wider and the Arm
+kernels, what `straumr-tls` does with secrets, or reading keys from DER.
 
 The IFMA Montgomery kernel accepts up to 6654 modulus bits and 6656 bits
 of limb storage. Paired operations allow 3326 bits per factor, enough for

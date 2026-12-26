@@ -827,7 +827,7 @@ fn raw_private_crt_cached(
 }
 
 /// The full-width (non-CRT) base-blinded private op, `c^d mod n`.
-fn raw_private_full_width(
+pub(super) fn raw_private_full_width(
     key: &BoxedRsaPrivateKey,
     nonce: u32,
     salt: &[u8; 16],

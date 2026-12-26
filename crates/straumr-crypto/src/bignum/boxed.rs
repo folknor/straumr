@@ -198,7 +198,7 @@ impl BoxedUint {
             }
         }
         assert!(
-            !crate::ct::declassify_value(overflow != 0),
+            !crate::ct::declassify(overflow != 0),
             "BoxedUint::to_be_bytes: value does not fit in {len} bytes"
         );
         out.fill(0);
@@ -249,23 +249,37 @@ impl BoxedUint {
         0
     }
 
+    /// [`bit_len`](Self::bit_len) of a value that is secret but for its size, which
+    /// this releases and nothing else. The primes of a generated RSA key have the sizes
+    /// that the modulus gives them. Those of a key that was read can have others, and
+    /// that they show is accepted: they decide how much work each prime is. Zero for zero.
+    pub(crate) fn public_bit_len(&self) -> usize {
+        let limbs = self.significant_limbs();
+        let top = crate::ct::declassify(self.limbs[limbs - 1].leading_zeros());
+        limbs * LIMB_BITS - top as usize
+    }
+
+    /// Makes the value public, see [`crate::ct::declassify_mut`].
+    #[inline(always)]
+    pub(crate) fn declassify(&mut self) {
+        crate::ct::declassify_mut(self.limbs.as_mut_slice());
+    }
+
     /// Whether the value is odd.
     #[inline]
     pub(crate) fn is_odd(&self) -> bool {
         self.limbs.first().is_some_and(|l| l & 1 == 1)
     }
 
-    /// Whether the value is zero. **Not constant time** (stops at the first
-    /// non-zero limb) - use [`ct_is_zero`](Self::ct_is_zero) on secret values.
-    #[inline]
+    /// Whether the value is zero, for tests. **Not constant time** (stops at the
+    /// first non-zero limb).
+    #[cfg(test)]
     pub(crate) fn is_zero(&self) -> bool {
         self.limbs.iter().all(|&l| l == 0)
     }
 
     /// Constant-time zero test: ORs every limb with no short-circuit, so the
-    /// position of the first non-zero limb does not leak. Use this instead of
-    /// [`is_zero`](Self::is_zero) on secret values (private scalars, nonce
-    /// candidates, ...).
+    /// position of the first non-zero limb does not leak.
     pub(crate) fn ct_is_zero(&self) -> Choice {
         let acc = self.limbs.iter().fold(0 as Limb, |acc, &l| acc | l);
         acc.ct_eq(&0)
@@ -274,14 +288,14 @@ impl BoxedUint {
     /// The number of significant (non-leading-zero) limbs, at least one.
     ///
     /// Only ever applied to a modulus or divisor (and to a public exponent),
-    /// whose width is public: an RSA prime's size is fixed by the modulus
-    /// size (FIPS 186-5 generates exactly `nlen/2`-bit primes), the same
+    /// whose width is public (for an RSA prime see
+    /// [`public_bit_len`](Self::public_bit_len)), the same
     /// "widths are public" convention BoringSSL's constant-time bignum uses.
     /// The per-limb zero tests are therefore declassified; the limb values
     /// themselves never steer anything else here.
     pub(super) fn significant_limbs(&self) -> usize {
         let mut n = self.limbs.len();
-        while n > 1 && crate::ct::declassify_value(self.limbs[n - 1] == 0) {
+        while n > 1 && crate::ct::declassify(self.limbs[n - 1] == 0) {
             n -= 1;
         }
         n

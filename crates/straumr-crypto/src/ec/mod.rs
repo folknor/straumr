@@ -11,6 +11,8 @@ pub mod curves;
 #[path = "tests/ecdh.rs"]
 mod ecdh;
 mod ecdsa;
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod memcheck;
 mod p256;
 mod p256_field;
 mod p256_gtable;

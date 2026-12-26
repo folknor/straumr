@@ -1,4 +1,4 @@
-use super::{ConstantTimeEq, ConstantTimeLess, declassify_value};
+use super::{ConstantTimeEq, ConstantTimeLess, declassify};
 
 /// Returns the unpadded length of PKCS#7 data with 16-byte blocks.
 ///
@@ -22,7 +22,7 @@ pub(crate) fn pkcs7_unpad(buf: &[u8]) -> Option<usize> {
     let valid = 1.ct_le(&pad) & pad.ct_le(&BLOCK_SIZE) & mismatch.ct_eq(&0);
     valid
         .declassify()
-        .then(|| len - usize::from(declassify_value(pad)))
+        .then(|| len - usize::from(declassify(pad)))
 }
 
 #[cfg(test)]

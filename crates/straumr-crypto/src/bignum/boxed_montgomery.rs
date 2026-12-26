@@ -177,7 +177,7 @@ impl BoxedMontModulus {
         let limbs = modulus.significant_limbs();
         let n = modulus.limbs_resized(limbs);
         assert!(
-            crate::ct::declassify_value(n[0] & 1 == 1),
+            crate::ct::declassify(n[0] & 1 == 1),
             "Montgomery modulus must be odd"
         );
         let n_prime = inv_mod_2_64(n[0]).wrapping_neg();
@@ -194,7 +194,7 @@ impl BoxedMontModulus {
         #[cfg(target_arch = "x86_64")]
         if let Some(isa) = crate::cpu::Avx512Ifma::get() {
             // The bit length is public (see `compute_r2`).
-            let top = crate::ct::declassify_value(m.n[limbs - 1].leading_zeros()) as usize;
+            let top = crate::ct::declassify(m.n[limbs - 1].leading_zeros()) as usize;
             let bits = 64 * limbs - top;
             m.ifma = IfmaModulus::new(isa, &m.n, bits, |e| {
                 // 2^e mod n through the portable Horner reduction.
@@ -239,10 +239,10 @@ impl BoxedMontModulus {
     /// masked-select arithmetic used everywhere else.
     fn compute_r2(&self) -> Vec<Limb> {
         let l = self.limbs;
-        // The bit length of a modulus is public (an RSA prime's is fixed by
-        // the key size, a group prime's by the group); declassified, like
-        // the limb count, so the doubling count may depend on it.
-        let top = crate::ct::declassify_value(self.n[l - 1].leading_zeros()) as usize;
+        // The bit length of a modulus is public, an RSA prime's included (see
+        // `BoxedUint::public_bit_len`); declassified, like the limb count, so
+        // the doubling count may depend on it.
+        let top = crate::ct::declassify(self.n[l - 1].leading_zeros()) as usize;
         let bits = 64 * l - top;
         let mut x = vec![0 as Limb; l];
         if bits == 1 {

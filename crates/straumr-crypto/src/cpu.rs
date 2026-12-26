@@ -241,6 +241,15 @@ fn process_level() -> levels::Level {
     }
 }
 
+/// The level that a child process with these tests is held to, as an environment
+/// variable for it: the one of this process, or else `default`.
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn child_level(default: &str) -> (&'static str, std::ffi::OsString) {
+    const LEVEL: &str = "STRAUMR_TEST_CPU";
+    let level = std::env::var_os(LEVEL).unwrap_or_else(|| default.into());
+    (LEVEL, level)
+}
+
 /// The detected features, minus what a test or bench run masks.
 #[inline]
 fn host() -> Features {

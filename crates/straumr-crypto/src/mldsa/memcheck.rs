@@ -1,141 +1,113 @@
-//! Linux x86-64 test instrumentation, adapted from purecrypto's Valgrind
-//! client requests. Only the standalone, ignored test launches a checker.
+//! Signing with the values of the private key and the randomness hidden. The expansion
+//! of a seed samples by rejection and is not part of this.
 use super::*;
-use core::hint::black_box;
-use std::io::{Read, Write};
-use std::process::Stdio;
-
-#[inline(never)]
-fn request(code: usize, ptr: usize, len: usize) -> usize {
-    let args = [code, ptr, len, 0, 0, 0];
-    let mut result = 0;
-    // SAFETY: the rotations add up to two full turns and xchg is a no-op.
-    // Memcheck recognizes this sequence and reads the live six-word array
-    // in rax. It updates shadow state only, never the referenced data.
-    #[allow(unsafe_code)]
-    unsafe {
-        core::arch::asm!(
-            "rol rdi, 3","rol rdi, 13","rol rdi, 61","rol rdi, 51","xchg rbx, rbx",
-            in("rax") args.as_ptr(),inout("rdx") result,out("rdi") _,options(nostack)
-        );
-    }
-    result
-}
-
-pub(super) fn mark<T: ?Sized>(value: &T, defined: bool) {
-    let code = 0x4d43_0001 + usize::from(defined);
-    request(
-        code,
-        core::ptr::from_ref(value).cast::<u8>() as usize,
-        core::mem::size_of_val(value),
-    );
-}
+use crate::cpu::levels::at_every_level;
+use crate::memcheck::{check, hidden, hide};
+use core::cell::Cell;
 
 std::thread_local! {
-    static ATTEMPTS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    static REJECTED: Cell<usize> = const { Cell::new(0) };
+    /// How much of the accepted commitment, `z` and hints was secret.
+    static ACCEPTED: Cell<[usize; 3]> = const { Cell::new([0; 3]) };
 }
 
-pub(super) fn record(rejected: bool) {
+fn hidden_in(polys: &[Poly]) -> usize {
+    let bytes = polys.iter().flat_map(|poly| poly.0);
+    bytes.map(|x| hidden(&x.to_ne_bytes()).min(1)).sum()
+}
+
+/// Notes a candidate of `sign_mu` before anything of it but the verdict is released.
+pub(super) fn candidate(rejected: bool, digest: &[u8], z: &[Poly], hints: &[Poly]) {
     if rejected {
-        ATTEMPTS.set(ATTEMPTS.get() + 1);
+        REJECTED.set(REJECTED.get() + 1);
+    } else {
+        ACCEPTED.set([hidden(digest), hidden_in(z), hidden_in(hints)]);
     }
 }
 
-fn exercise() {
-    for set in [
-        ParameterSet::MlDsa44,
-        ParameterSet::MlDsa65,
-        ParameterSet::MlDsa87,
-    ] {
-        let sk = PrivateKey::from_seed(set, &[42; 32]);
-        mark(&sk.0.expanded[32..64], false);
-        for v in [&sk.0.s1, &sk.0.s2, &sk.0.t0] {
-            mark(&v[..], false);
-        }
-        let mut first = false;
-        let mut retried = false;
-        for i in 0..32 {
-            ATTEMPTS.set(0);
-            let rnd = [i; 32];
-            mark(&rnd, false);
-            let mu = sk.public_key().representative(&[], b"test").unwrap();
-            let sig = sk.sign_mu(&mu, &rnd).unwrap();
-            sk.public_key().verify(b"test", &sig).unwrap();
-            first |= ATTEMPTS.get() == 0;
-            retried |= ATTEMPTS.get() >= 2;
-            if first && retried {
-                break;
-            }
-        }
-        assert!(first && retried, "{set:?}");
+/// What of a signature's input is hidden.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Secret {
+    All,
+    K,
+    Randomness,
+    S1,
+    S2,
+    T0,
+}
+
+/// Signs, and returns the attempts that were rejected and what of the accepted one
+/// was secret.
+fn sign(set: ParameterSet, secret: Secret, seed: u8) -> (usize, [bool; 3]) {
+    let is = |which| secret == Secret::All || secret == which;
+    let mut sk = PrivateKey::from_seed(set, &[42; 32]);
+    let key = Arc::get_mut(&mut sk.0).expect("a new key is not shared");
+    if is(Secret::K) {
+        hide(&mut key.expanded[32..64]);
     }
+    for (which, values) in [
+        (Secret::S1, &mut key.s1),
+        (Secret::S2, &mut key.s2),
+        (Secret::T0, &mut key.t0),
+    ] {
+        if is(which) {
+            hide(&mut values[..]);
+        }
+    }
+    let mut rnd = [seed; 32];
+    if is(Secret::Randomness) {
+        hide(&mut rnd);
+    }
+    REJECTED.set(0);
+    ACCEPTED.set([0; 3]);
+    let mu = sk.public_key().representative(&[], b"test").unwrap();
+    let sig = sk.sign_mu(&mu, &rnd).unwrap();
+    assert_eq!(hidden(&sig), 0, "a signature is public");
+    sk.public_key().verify(b"test", &sig).unwrap();
+    (REJECTED.get(), ACCEPTED.get().map(|hidden| hidden > 0))
 }
 
 #[test]
 #[ignore = "requires Valgrind Memcheck and a release build"]
-fn signing_trace() {
-    // An extra exact libtest filter tags the child even if the checker
-    // is missing, so it can never recursively start another Valgrind.
-    const CHILD: &str = "mldsa::memcheck::under_valgrind";
-    if std::env::args_os().any(|s| s == CHILD) {
-        let mut mode = [0; 2];
-        std::io::stdin().read_exact(&mut mode[..1]).unwrap();
-        assert_eq!(std::io::stdin().read(&mut mode[1..]).unwrap(), 0);
-        assert_ne!(request(0x1001, 0, 0), 0, "expected Valgrind");
-        let value = black_box(1usize);
-        mark(&value, false);
-        match mode[0] {
-            b'b' => {
-                if *black_box(&value) != 0 {
-                    black_box(42);
+fn signing() {
+    check(|| {
+        at_every_level("ML-DSA signing", || {
+            for set in [
+                ParameterSet::MlDsa44,
+                ParameterSet::MlDsa65,
+                ParameterSet::MlDsa87,
+            ] {
+                let mut first = false;
+                let mut retried = false;
+                for seed in 0..32 {
+                    let (rejected, accepted) = sign(set, Secret::All, seed);
+                    assert_eq!(accepted, [true; 3], "{set:?}");
+                    first |= rejected == 0;
+                    retried |= rejected >= 2;
+                    if first && retried {
+                        break;
+                    }
                 }
+                assert!(first && retried, "{set:?}");
             }
-            b'a' => {
-                let bytes = black_box([0u8; 256]);
-                black_box(bytes[*black_box(&value) & 255]);
-            }
-            b's' => exercise(),
-            _ => panic!(),
+        });
+    });
+}
+
+/// One secret at a time, so that none of them hides behind the marks of another.
+#[test]
+#[ignore = "requires Valgrind Memcheck and a release build"]
+fn each_secret_of_a_signature() {
+    check(|| {
+        for (secret, expected) in [
+            (Secret::K, [true; 3]),
+            (Secret::Randomness, [true; 3]),
+            (Secret::S1, [false, true, false]),
+            (Secret::S2, [false, false, true]),
+            (Secret::T0, [false, false, true]),
+        ] {
+            let (_, accepted) = sign(ParameterSet::MlDsa44, secret, 0);
+            assert_eq!(accepted, expected, "{secret:?}");
         }
-        return;
-    }
-    assert!(!black_box(cfg!(debug_assertions)), "run with --release");
-    for (mode, expected) in [
-        ("branch", "Conditional jump"),
-        ("address", "Use of uninitialised value"),
-        ("sign", ""),
-    ] {
-        let mut child = straumr_test_support::require_peer("valgrind")
-            .args(["--tool=memcheck", "--quiet", "--error-exitcode=97"])
-            .arg(std::env::current_exe().unwrap())
-            .args([
-                "--ignored",
-                "--exact",
-                "mldsa::memcheck::signing_trace",
-                "--nocapture",
-                CHILD,
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .env("LC_ALL", "C")
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(&mode.as_bytes()[..1])
-            .unwrap();
-        let output = child.wait_with_output().unwrap();
-        let stderr = std::string::String::from_utf8_lossy(&output.stderr);
-        let stdout = std::string::String::from_utf8_lossy(&output.stdout);
-        assert!(stdout.contains("1 passed"), "{mode}: {stdout} {stderr}");
-        assert_eq!(
-            output.status.code(),
-            Some(if mode == "sign" { 0 } else { 97 }),
-            "{mode}: {stderr}"
-        );
-        assert!(stderr.contains(expected), "{mode}: {stderr}");
-    }
+    });
 }

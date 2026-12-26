@@ -1,7 +1,7 @@
 //! The search that strips padding of zeros without showing its length.
 
 use super::barrier::{mask_from_bit, opaque};
-use super::declassify_value;
+use super::declassify;
 use crate::zeroize::Zeroize;
 
 /// Finds the last non-zero byte of `buf` and returns it with its position,
@@ -78,7 +78,7 @@ pub fn last_nonzero(buf: &[u8]) -> Option<(u8, usize)> {
 
     // Public from here: whether there is such a byte, and which and where,
     // is what the caller asked for.
-    let byte = declassify_value(word.to_le_bytes()[0]);
+    let byte = declassify(word.to_le_bytes()[0]);
     if byte == 0 {
         return None;
     }
@@ -86,7 +86,7 @@ pub fn last_nonzero(buf: &[u8]) -> Option<(u8, usize)> {
         clippy::cast_possible_truncation,
         reason = "a position in a slice fits a usize"
     )]
-    let at = declassify_value(at) as usize;
+    let at = declassify(at) as usize;
     Some((byte, at))
 }
 

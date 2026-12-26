@@ -56,7 +56,7 @@ Copyright (c) 2026 Karpelès Lab Inc. MIT, see LICENSES/purecrypto-MIT.
 Ported src/mldsa/{mod,field,reduce,encode,sample}.rs to runtime parameter
 sets, prepared keys, typed transforms, streaming verification, checked
 imports, guarded storage and fixed scans with one rejection decision.
-Adapted src/ct/valgrind.rs to test signing on Linux x86-64. The client
+Adapted src/ct/valgrind.rs to src/memcheck.rs, for tests on Linux x86-64. The client
 request ABI comes from include/valgrind.h and memcheck/memcheck.h in
 https://sourceware.org/git/valgrind.git commit b50f9a09ca65cc983c934bd0f50059304f3e939f
 (3.27.1). Copyright (C) 2000-2017 Julian Seward.  All rights reserved.

@@ -225,7 +225,7 @@ impl<const K: usize, const DU: usize, const DV: usize> Params<K, DU, DV> {
         rho.copy_from_slice(&g[..32]);
         // ρ is public: it is serialized into `ek` (FIPS 203 Algorithm 13), so
         // the rejection sampling of Â from it may branch on it.
-        crate::ct::declassify(&rho);
+        crate::ct::declassify_mut(&mut rho);
         let mut sigma32 = [0u8; 32];
         sigma32.copy_from_slice(&g[32..]);
 
@@ -252,6 +252,7 @@ impl<const K: usize, const DU: usize, const DV: usize> Params<K, DU, DV> {
         for (p, dst) in t.iter().zip(public.as_chunks_mut::<POLYBYTES>().0) {
             poly::encode(p, dst);
         }
+        crate::ct::declassify_mut(public);
         for (p, dst) in s.iter().zip(dk.as_chunks_mut::<POLYBYTES>().0) {
             poly::encode(p, dst);
         }

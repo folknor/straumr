@@ -1,7 +1,7 @@
 //! FIPS 204 signing and verification. Based on purecrypto's sign_internal
 //! and verify_internal, with prepared keys and a single rejection decision.
 use super::*;
-use crate::ct::barrier::opaque;
+use crate::ct::{barrier::opaque, declassify, declassify_mut};
 
 // 821 attempts per the July 2026 proposed correction to Appendix C.
 // At L=7 the largest nonce consumed is 5746.
@@ -111,18 +111,18 @@ impl PrivateKey {
                 }
             }
             bad |= u64::from(weight > i32::from(p.omega as u8));
-            let rejected = release_bit(opaque(bad) != 0);
+            let rejected = declassify(opaque(bad) != 0);
             #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-            memcheck::record(rejected);
+            memcheck::candidate(rejected, digest, &z, &hints);
             if rejected {
                 return Ok(None);
             }
 
             // Only accepted hint positions may control stores. No candidate
             // bytes are copied to unguarded storage before this point.
-            release(digest);
-            release(&z[..]);
-            release(&hints[..]);
+            declassify_mut(digest);
+            declassify_mut(&mut z[..]);
+            declassify_mut(&mut hints[..]);
             let mut sig = vec![0; set.signature_len()];
             let (prefix, rest) = sig.split_at_mut(p.commitment);
             prefix.copy_from_slice(digest);

@@ -110,14 +110,13 @@ pub(super) fn generate<R: RngCore + CryptoRng>(
         if (!too_close.ct_lt(&diff)).declassify() {
             return Err(Error::Entropy(RngError::RetryLimitExceeded));
         }
-        let n = p.mul(&q);
-        // `n` is the public modulus.
-        crate::ct::declassify_val(n.as_limbs());
         let phi = p.sub(&one).mul(&q.sub(&one));
         // That `e` has no inverse shows in another pair being drawn, and the
         // primes it was about are gone.
         let (d, invertible) = inv_mod_ct_boxed(e, &phi);
         if invertible.declassify() {
+            let mut n = p.mul(&q);
+            n.declassify();
             let key = BoxedRsaPrivateKey::from_factors(n, e.clone(), d, p, q, Vec::new())?;
             check(&key, rng)?;
             return Ok(key);

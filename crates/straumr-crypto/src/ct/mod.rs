@@ -26,21 +26,41 @@
     reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
 )]
 
-// These markers document where a value computed from secrets becomes public
-// by specification (a verdict, a retry). They compile to nothing: no taint
-// checker consumes them, so they are review aids, not a checked property.
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+use crate::memcheck::reveal;
+/// Nothing: only the Memcheck tests have a use for the marks.
+#[cfg(not(all(test, target_os = "linux", target_arch = "x86_64")))]
 #[inline(always)]
-pub(crate) fn declassify(_: &[u8]) {}
+fn reveal<T: ?Sized>(_: &mut T) {}
+
+/// Marks a value computed from secrets as public by specification, such as a
+/// verdict or whether to try again. Use what this returns: a copy made before is
+/// as secret as it was.
+///
+/// This and [`declassify_mut`] change nothing in a build of the library. In the
+/// unit tests on Linux x86-64 they tell Memcheck, where `memcheck` tests check that
+/// no branch and no address depends on a value that did not come through here. No
+/// test can tell whether a value was rightly declared public, so release the
+/// narrowest thing, as late as possible.
 #[inline(always)]
-pub(crate) fn declassify_val<T: ?Sized>(_: &T) {}
-#[inline(always)]
-pub(crate) fn declassify_value<T: Copy>(value: T) -> T {
+#[must_use]
+pub(crate) fn declassify<T: Copy>(mut value: T) -> T {
+    reveal(&mut value);
     value
+}
+
+/// [`declassify`] for a buffer, in place. It is about the bytes of `value` itself:
+/// of a `Vec` pass the slice, or only its pointer and lengths are meant.
+#[inline(always)]
+pub(crate) fn declassify_mut<T: ?Sized>(value: &mut T) {
+    reveal(value);
 }
 
 pub(crate) mod barrier;
 mod eq;
 mod last_nonzero;
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod memcheck;
 mod ord;
 mod pkcs7;
 mod select;
@@ -89,7 +109,7 @@ impl Choice {
     /// rejection-sampling accept bit. Only branch on released results.
     #[inline(always)]
     pub fn declassify(self) -> bool {
-        declassify_value(self.0) != 0
+        declassify(self.0) != 0
     }
 }
 

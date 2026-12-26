@@ -197,7 +197,7 @@ fn validate_public_exponent(n: &BoxedUint, e: &BoxedUint, policy: &RsaPolicy) ->
 /// exponentiation past the modulus width - leaking, via timing, that the key
 /// is malformed and costing proportionally more per operation.
 fn validate_private_exponent(n: &BoxedUint, d: &BoxedUint) -> Result<(), Error> {
-    if d.is_zero() || !d.lt(n) {
+    if (d.ct_is_zero() | !d.ct_lt(n)).declassify() {
         return Err(Error::InvalidKey);
     }
     Ok(())
@@ -212,6 +212,9 @@ fn validate_private_exponent(n: &BoxedUint, d: &BoxedUint) -> Result<(), Error> 
 /// through the CRT recombination path, and in the worst case enables a
 /// Bleichenbacher-style fault on the secret exponent. We reject before the
 /// key is constructed.
+///
+/// Of a key that is refused this shows which check it failed, and of any key the sizes
+/// of its primes. Nothing else about them steers a branch.
 ///
 /// The primes are size-checked *before* anything is multiplied: no prime may
 /// be wider than `n`, and the bit lengths must sum to at most
@@ -232,8 +235,9 @@ pub(super) fn validate_private_components(
     let max_sum = n_bits + primes.len().saturating_sub(1);
     let mut sum = 0usize;
     for r in primes {
-        let b = r.bit_len();
-        if b > n_bits {
+        let b = r.public_bit_len();
+        // With the odd check below, 3 bits are `r ≥ 5`: this refuses 0, 1 and 3.
+        if b < 3 || b > n_bits {
             return Err(Error::InvalidKey);
         }
         sum += b;
@@ -244,15 +248,11 @@ pub(super) fn validate_private_components(
     let one = BoxedUint::from_u64(1);
     let mut prod = one.clone();
     for (i, r) in primes.iter().enumerate() {
-        // `r ≥ 4` (with the odd check below, `r ≥ 5`): rejects 0, 1 and 3. The bit length is already public above.
-        if r.bit_len() < 3 {
-            return Err(Error::InvalidKey);
-        }
         // An even prime is invalid for RSA (the only even prime is 2, far
         // below the size of any legitimate factor). Reject even primes
         // explicitly: an even factor cannot be a real prime and never reaches
         // the assert-odd Montgomery path that an even `n` would.
-        if !r.is_odd() {
+        if !crate::ct::declassify(r.is_odd()) {
             return Err(Error::InvalidKey);
         }
         // The primes are secret: compare without an early exit at the first
@@ -548,6 +548,7 @@ impl BoxedRsaPrivateKey {
         let s = raw_private_checked_boxed(self, &m, salt)?;
         em.resize(self.public.k, 0);
         s.write_be_bytes(&mut em);
+        crate::ct::declassify_mut(em.as_mut_slice());
         Ok(em)
     }
 }

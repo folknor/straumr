@@ -411,21 +411,3 @@ impl Acc {
         }
     }
 }
-
-// Keep these boundaries on the actual signing path. Only the instrumented
-// test build needs the Memcheck client requests.
-#[inline]
-fn release<T: ?Sized>(value: &T) {
-    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-    memcheck::mark(value, true);
-    crate::ct::declassify_val(value);
-}
-
-#[inline]
-fn release_bit(bit: bool) -> bool {
-    release(&bit);
-    // Reload the shadow-defined byte instead of using a register copy.
-    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-    let bit = *core::hint::black_box(&bit);
-    crate::ct::declassify_value(bit)
-}

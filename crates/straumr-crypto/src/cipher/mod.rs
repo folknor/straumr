@@ -7,6 +7,8 @@ mod chacha20;
 mod chacha20poly1305;
 mod gcm;
 mod ghash;
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod memcheck;
 mod poly1305;
 #[cfg(target_arch = "x86_64")]
 mod wide_x86;

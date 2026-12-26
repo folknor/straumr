@@ -132,9 +132,10 @@ fn octets<const L: usize>(v: &Uint<L>) -> Zeroizing<[u8; MAX_BYTES]> {
 }
 
 fn public_pair<const L: usize>(x: &Uint<L>, y: &Uint<L>) -> (BoxedUint, BoxedUint) {
-    crate::ct::declassify_val(x.as_limbs());
-    crate::ct::declassify_val(y.as_limbs());
-    (widen(x), widen(y))
+    let (mut x, mut y) = (widen(x), widen(y));
+    x.declassify();
+    y.declassify();
+    (x, y)
 }
 
 pub(super) fn public_key<const L: usize, C: CurveArith<L>>(

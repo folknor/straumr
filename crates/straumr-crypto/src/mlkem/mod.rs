@@ -15,6 +15,8 @@
 
 mod indcpa;
 mod kem;
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod memcheck;
 mod poly;
 
 use crate::rng::{CryptoRng, RngCore, RngError};
@@ -160,6 +162,8 @@ macro_rules! keys {
             ) -> ($ct, SharedSecret<SHARED_SECRET_BYTES>) {
                 let mut ct = $ct([0; $ct::BYTES]);
                 let shared = $set::encaps(&self.0, &self.1, m, &mut ct.0);
+                // Public here alone: decapsulation compares the same bytes in secret.
+                crate::ct::declassify_mut(&mut ct.0);
                 (ct, shared)
             }
 

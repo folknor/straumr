@@ -104,7 +104,7 @@ fn from_bytes(bytes: &[u8; CHALLENGE_BYTES], tau: u8, c: &mut Poly) -> bool {
         }
         c.0[i] = old | (mask(i == j as usize) & sign);
     }
-    release_bit(failed != 0)
+    crate::ct::declassify(failed != 0)
 }
 
 #[cfg(test)]

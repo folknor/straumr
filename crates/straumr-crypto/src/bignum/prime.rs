@@ -99,7 +99,7 @@ impl TrialDivision {
             // Top bit set iff m == 0 (m < 2^32, so m − 1 wraps only from 0).
             any_zero |= m.wrapping_sub(1) >> 63;
         }
-        crate::ct::declassify_value(any_zero) == 0
+        crate::ct::declassify(any_zero) == 0
     }
 }
 
@@ -168,7 +168,7 @@ pub(crate) fn miller_rabin_boxed<R: RngCore>(
         // candidate): whether it runs is the one bit this test reveals about
         // a kept candidate, declassified here. Its length does not depend on
         // `s`: it squares up to the full width, masked by `j < s`.
-        if crate::ct::declassify_value(s > MR_FIXED_SQUARINGS) {
+        if crate::ct::declassify(s > MR_FIXED_SQUARINGS) {
             for j in MR_FIXED_SQUARINGS..(n.limbs() * LIMB_BITS) as u32 {
                 x = modulus.mont_sqr(&x);
                 pass |= j.ct_lt(&s) & x.ct_eq(&n_minus_1_m);
@@ -203,7 +203,7 @@ pub(crate) fn uniform_below<R: RngCore>(
     upper: &BoxedUint,
     rng: &mut R,
 ) -> Result<BoxedUint, RngError> {
-    let bits = upper.bit_len();
+    let bits = upper.public_bit_len();
     let lower = BoxedUint::from_u64(low);
     let mut bytes = Zeroizing::new(alloc::vec![0u8; bits.div_ceil(8)]);
     for _ in 0..DRAW_LIMIT {

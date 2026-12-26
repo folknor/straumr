@@ -7,9 +7,9 @@ of the test support crate refuses an older one, or another project's `openssl`. 
 be 22.15 or later: `crates/straumr-ws/tests/node.rs` runs its built-in `WebSocket`, which
 is on by default since 22.0, and the HTTP tests its zstd. The CI workflows use the Node.js
 of the runner image and print its version with those of the other peers. The OpenSSH
-tests also use the usual Unix utilities. The optional ML-DSA memory check
-requires Valgrind, and the macOS SDK header test uses xcrun. Resolve host tools
-with `straumr_test_support` in unit tests, integration tests and benchmarks.
+tests also use the usual Unix utilities. The checks of `straumr-crypto` for
+secret-dependent work, which are started by hand, require Valgrind, and the macOS
+SDK header test uses xcrun. Resolve host tools with `straumr_test_support` in unit tests, integration tests and benchmarks.
 The `test-peer-resolution` lint checks bare program literals in these trees. On Unix
 `host_peers_are_installed` in the test support crate looks for every peer in the full
 sweep, and the Linux and macOS workflows require that test. Its resolver searches PATH and the customary OpenSSH
