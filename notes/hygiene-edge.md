@@ -269,39 +269,6 @@ the two apart for a load (`LoadTimeout` and `Engine`). It takes a panic on the s
 
 Bench: N/A
 
-## EDGE-076 - The events about helper programs are sent while the proxy settings are being read
-
-*Paths relative to `crates/straumr-proxy/src/`. From reading, not run.*
-
-`ProxyHelperMissing` and `ProxyHelperFailed` go out in `classify` (`system/process.rs`) and in `active_proxy`
-(`system/posix.rs`), inside the shared read of the settings: before its result is there, and on the time of the lookup.
-With the `log` feature the logger is the application's, and nothing forbids it to use the network. One that sends its
-lines through a client with the same resolver waits for the read that waits for it, and a slow one takes time from the
-helpers that come after. It takes a desktop with `gsettings` or `nmcli` missing or failing, and such a logger.
-
-Move: queue them and tell them once the result is there, as `resolver/news.rs` does for the events about the settings
-themselves. The events of the search for a DHCP lease and of loading a PAC script are worth the same look.
-
-Enforce: a test with an observer that asks the same resolver from within a helper event.
-
-Bench: N/A
-
-## EDGE-077 - A SOCKS 5 proxy that knows no IPv6 is not asked for the IPv4 address of an origin
-
-*Paths relative to `crates/straumr-proxy/src/`. From reading, not run.*
-
-`via_proxy` in `connector.rs` goes on to the next address of an origin after the replies 3, 4, 5 and 6 (network or host
-unreachable, connection refused, TTL expired). Reply 8, address type unsupported, ends the attempt, although it is what
-a proxy without IPv6 says to an IPv6 address, and the next address can be an IPv4 one that it would take. It takes a
-`socks5://` proxy without IPv6 that answers with 8, and an origin whose first address is an IPv6 one.
-
-Move: go on after reply 8 too, or at least to an address of the other family. `docs/proxy-discovery.md`, "SOCKS
-local-DNS retries", lists the replies.
-
-Enforce: a test in `tests/tunnel.rs` with an IPv6 address first and a proxy that answers it with 8.
-
-Bench: N/A
-
 ## EDGE-078 - A short wait after a login can count against a proxy given much longer next time
 
 From reading. In `straumr-proxy/src/connector.rs` the reader divides the initial budget by the route count.

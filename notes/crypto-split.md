@@ -200,7 +200,7 @@ Done, see "Handoff".
 The hygiene entries whose code moves are not solved by this, and are easier in the new crate:
 randomness (CRY-006), kernels (CRY-015, CRY-030, PERF-001), wiping (CRY-057), RSA
 (CRY-060), curves (CRY-068 to CRY-072), shape (CRY-056, CRY-059, CRY-067). `hygiene-crypto.md`
-gives their paths in the new crate. Entries that meet the border: CRY-033, TLS-008, TLS-023.
+gives their paths in the new crate. Entries that meet the border: CRY-033, TLS-023.
 Wiping in `straumr-http-core` and `straumr-sftp` (SHR-024) is a question of its own: neither crate should depend on
 all of the cryptography only to wipe a buffer.
 

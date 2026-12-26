@@ -6,6 +6,18 @@ breaking: raise the requirements on all straumr crates together.
 
 ## Unreleased
 
+- **straumr-tls** caches certificate fields on inspection. An unsigned certificate can still
+  be inspected. **Breaking changes** in `x509` follow.
+  - Pass the `VerifiedRequest` returned by `verify_self_signed` by reference to
+    `Certificate::issue_from_csr`. The issuer still has to authorise the names and role.
+  - Issuance accepts `SerialNumber` and `u64`. Pass a `SerialNumber` to `CrlBuilder::revoke`
+    and a `CrlNumber` to `CrlBuilder::crl_number`. A list lends its number, which has a
+    `successor`. New serials and list numbers can have up to 159 bits.
+  - `GeneralName::Ip` and `subject_alt_ips` use `IpAddr`. `IpSubtree` exposes the address
+    and prefix length and tests membership with `contains`.
+  - `Time` is `Copy`. Use `to_unix_checked` in place of `to_unix` and `Display` in place
+    of `as_str`. The year now has at least four digits in text. The DER forms are unchanged.
+
 - **straumr-crypto** is a new crate with the cryptography that was part of straumr-tls.
   **Breaking changes** for whoever names it: add `straumr-crypto` to your dependencies and write
   `straumr_crypto::` for `straumr_tls::` in front of `bignum`, `ct`, `der`, `ec`, `hash`, `kdf`,
@@ -149,6 +161,10 @@ breaking: raise the requirements on all straumr crates together.
   only with something new and not for each connection or read. `ProxyBypassEntrySkipped` has the
   `list` and the `index`. It comes when a resolver takes a list into use, and `Bypass::parse` no
   longer sends it.
+- **straumr-proxy** reports helper outcomes, WPAD candidate failures and script load shortages
+  after the resolver publishes the shared result. A logger can use that result while reporting.
+- **straumr-proxy** tries the other address family when a `socks5://` proxy replies that it
+  does not support an address type. Skipped addresses do not count towards `with_socks_addresses`.
 - **straumr-proxy**: If a SOCKS 5 proxy refuses several addresses of an origin and is silent then, the error
   is its latest refusal. It was the first.
 
@@ -309,8 +325,11 @@ breaking: raise the requirements on all straumr crates together.
   keys fail with `mldsa::Error`, and `from_pkcs8_der` and `from_pkcs8_pem` of `X25519PrivateKey` with
   `X25519Error`, in place of `der::Error`, which is in their `Der`. A
   public key beside a private one that is not its own is `InvalidKey` for RSA, X25519 and ML-DSA.
-  `PrivateKeyError` has `X25519` and `MlDsa`, and an ML-DSA public key of the wrong
-  length is `PublicKeyError::Malformed`, as an X25519 one is.
+  `PrivateKeyError` has `X25519` and `MlDsa`.
+- **straumr-crypto** and **straumr-tls**: **Breaking change**. The closed `PublicKeyError`
+  enum gains `MlDsa`. An ML-DSA public key of the wrong length now gives
+  `PublicKeyError::MlDsa(mldsa::Error::InvalidKey)`. Conversion to `x509::Error::MlDsa`
+  preserves that cause. An X25519 key of the wrong length still gives `PublicKeyError::Malformed`.
 - **straumr-crypto**: **Breaking changes**: `ec::Error` tells apart what was `InvalidInput` or `Malformed`.
   A key file that is not valid DER or PEM is `Der`, with the cause as its source. A private scalar out of
   range, and a public key beside a private one that is not its own, whatever is in its place, are
@@ -517,6 +536,12 @@ breaking: raise the requirements on all straumr crates together.
   timeout. If the call is dropped before that, `recv` has the error. A shutdown of the stream that
   failed for good is reported once and not tried again. The blocking `finish` and `shutdown` leave
   an error they have not returned yet to `read` as well.
+- **straumr-ws** and **straumr-diagnostics**: **Breaking changes**. Match
+  `RequestRefusal::Policy(PolicyRefusal::Host | PolicyRefusal::Origin | PolicyRefusal::ProtocolRequired)`
+  in place of `HostRefused`, `OriginRefused` and `ProtocolRequired`. Each negative policy check
+  reports `WsRefused` with that cause. `WsFailed` reports the local role and why the engine
+  failed a connection. Match `WsFailed { cause: WsFailure::IdleTimeout, .. }` in place of
+  `WsIdleTimeout`.
 - **straumr-ws**: Added `blocking::WebSocket::shutdown`, which ends the stream too: the closing
   handshake, a `close_notify` over TLS, the end of the socket's output, and a wait for the peer's,
   all within the close timeout. Without it a client that dropped its WebSocket said no

@@ -162,14 +162,14 @@ compile. As a first step, remove the `_` arms on `AlgorithmId`;
 
 Bench: N/A
 
-## CRY-056 - Four shapes for "it did not verify"
+## CRY-056 - The error types for public-key operations differ by algorithm
 
 *From `tls-pubkey`; paths relative to `crates/straumr-crypto/`, or its `src/`.*
 
-`rsa`, `ec` and `mldsa` have an `Error` enum each, `ec::x25519` has
-`X25519Error`, a one-variant enum outside `ec::Error`, and `mlkem` a unit struct.
-Display texts of `ec::Error` say "ECDSA" for a type that ECDH returns as well. No
-harm, but TLS-008 comes from each module deciding alone.
+`rsa`, `ec` and `mldsa` each have an `Error` enum with a `Verification` variant.
+ECDH shares `ec::Error` with ECDSA. X25519 has a separate `ec::x25519::X25519Error`
+for a small-order peer and errors reading a key. ML-KEM uses the unit struct
+`KeyValidationError` for key validation.
 
 Bench: N/A
 
@@ -292,28 +292,6 @@ measured it. ECDSA on P-384 is in the bench `signature`, ECDH in `key-agreement`
 
 Bench: COVERED - `brokkr bench signature --key ecdsa-p384 --op sign,keygen` and `brokkr bench key-agreement --group p384`, kv.us_per_op, for safegcd in place of Fermat; the same with `ecdsa-p256`, `--group p256` and `--group x25519` for a cut to four limbs. P-521 is in no bench.
 
-## CRY-070 - Constants of a curve are stored in a struct that already has them as a type
-
-*From `tls-pubkey`; paths relative to `crates/straumr-crypto/`, or its `src/`.*
-
-`Engine<C, L>` copies sixteen constants of `C: CurveParams` into fields, in a
-`static`, while `mul` uses `C::P` directly for speed. Whether `add` uses `self.p`
-and `mul` uses `C::P` is then a matter of habit. The engine could be a zero-sized
-type over `C`.
-
-Bench: COVERED - `brokkr bench signature --key ecdsa-p384 --op sign,verify,keygen` and `brokkr bench key-agreement --group p384`, kv.us_per_op. P-521 is in no bench.
-
-## CRY-071 - The type-erased oracle
-
-*From `tls-pubkey`; paths relative to `crates/straumr-crypto/`, or its `src/`.*
-
-`weierstrass::oracle` (`Curve`, `AnyPoint`, about 230 lines under `cfg(test)`)
-describes itself as what "the runtime-curve layers see". It was that; now only
-tests see it, and it still wipes test scalars. A macro like `with_curve!` over the
-generic functions would let the tests run on `Engine` itself.
-
-Bench: N/A
-
 ## CRY-072 - Keys on the heap, arithmetic on the stack
 
 *From `tls-pubkey`; paths relative to `crates/straumr-crypto/`, or its `src/`.*
@@ -352,36 +330,5 @@ integrity gate". That holds for the readers of private keys, which go through `d
 returns other bytes as a success whenever the padding happens to be sound. Their docs do not say it, and the helper
 `synthetic_pkcs8` of the tests relies on it. Move: say it on the three functions and on the variant, or parse there
 too. It takes a caller of these functions itself; the key readers are not affected.
-
-Bench: N/A
-
-## CRY-086 - The test of byte normalization exercises its own copy
-
-In `src/ct/mod.rs`, `choice_from_nonzero_normalization` checks all 256 bytes against a formula local to
-the test. It passes only zero and one to `Choice::from`, so it would still pass if the conversion lost
-the documented behavior for an even nonzero mask in builds without debug assertions.
-
-Move: keep the assertion that callers supply a clean bit. Test the production normalization on every byte
-through a private helper shared with the conversion, and check the conversion itself on both valid bits.
-
-Bench: N/A
-
-## CRY-087 - A PBES2 test describes a private cipher as public
-
-The Wycheproof comment in `src/wycheproof/mac_kdf.rs` says a caller can compose the public `pbkdf2` and
-`Cbc` APIs. The export in `src/cipher/mod.rs` is `pub(crate)`. Describe the composition as internal and
-say which part of the public PBES2 reader the vectors exercise.
-
-Bench: N/A
-
-## CRY-088 - An invalid ML-DSA public key loses its cause
-
-In `src/keys/public.rs`, `AnyPublicKey::from_spki_der_with_rsa_policy` keeps a DER error but reduces
-`mldsa::Error::InvalidKey` to `PublicKeyError::Malformed`, which has no source. A well-formed SPKI with
-a recognized ML-DSA algorithm and a key one byte short takes this path. RSA and EC keep their own causes.
-The refusal is right.
-
-Move: preserve the ML-DSA cause through the public error and its exhaustive matches. Check the source
-chain for the short key and separately for broken DER.
 
 Bench: N/A
