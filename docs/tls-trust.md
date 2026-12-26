@@ -446,8 +446,12 @@ Platform behaviour differs from the built-in verifier in several ways:
   mismatch on the leaf and no other fault; any other layout is refused.
 - **Post-verdict checks (Windows and macOS):** both receive all stapled OCSP
   responses. After the OS accepts a path under its own trust, `straumr-tls`
-  independently checks any stapled OCSP response along that path (refusing if it
-  verifies as `revoked`), holds the path's issuers and signatures to the
+  independently checks any stapled OCSP response along that path, refusing if it
+  verifies as `revoked`. One that cannot be verified, is out of date or says
+  `unknown` is left to the OS, and the event `TlsStapleSkipped` tells why it was passed
+  over. These checks share an allowance of **64** signature verifications of their own.
+  A server whose responses need more is refused with `PathLimit::Signatures`, unless a
+  revocation was found before. `straumr-tls` also holds the path's issuers and signatures to the
   configuration's signature policy (whose rules for chains are always the public
   ones here: SHA-1 or RSA below 2048 bits is refused even if the OS accepted it),
   and enforces `IssuerPolicy`. The rest, such as the limits that a root of the
@@ -470,6 +474,10 @@ Platform behaviour differs from the built-in verifier in several ways:
   `no_256_bit_authentication()`, or a higher `min_rsa_bits`). A custom
   `platform_verifier` also conflicts with a restricting `IssuerPolicy`, because
   it does not report its accepted path.
+- **Before the OS is asked:** a missing time is `Error::NoVerificationTime` as the cause of
+  `Error::VerifierUnavailable`, and so is, as a `PlatformError`, a clock that is not between 1970 and
+  the end of 9999. A leaf that cannot be read or has a key outside the policy is refused before that,
+  and the limits on the chain, the leaf's profile and its name come after.
 - **Refusals vs. unavailable verifiers:** certificate faults report
   `Error::Certificate` (with `reason()`, `alert()`, and optional `position()`;
   platform-specific faults without a common reason use

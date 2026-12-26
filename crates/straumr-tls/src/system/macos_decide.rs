@@ -1,7 +1,7 @@
 //! Pure decisions for Security.framework. OSStatus values from Apple's SecBase.h.
+use super::machine::AcceptedPath;
 use super::{Extra, PlatformError, PlatformOperation};
 use crate::tls::pki::Judgement;
-use crate::tls::trust::AcceptedPath;
 use crate::tls::{AlertDescription, CertificateError, CertificateReason, VerifierError};
 use crate::x509::Time;
 use alloc::vec::Vec;

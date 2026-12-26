@@ -850,7 +850,7 @@ fn parse_inhibit_any_policy(value: &[u8]) -> Result<u32, Error> {
     Ok(n)
 }
 
-pub(super) fn parse_key_usage(value: &[u8]) -> Result<KeyUsage, Error> {
+pub(crate) fn parse_key_usage(value: &[u8]) -> Result<KeyUsage, Error> {
     // Parse the BIT STRING manually so we accept non-zero unused-
     // bits prefixes (the `Reader::read_bit_string` helper only
     // handles `unused_bits == 0`, which is fine for SPKI keys but

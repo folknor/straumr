@@ -384,6 +384,17 @@ pub enum Event {
         ocsp_index: Option<usize>,
     },
     TlsServerSelected12,
+    /// Windows or macOS trusts a server by itself, and a try to learn from this stapled OCSP
+    /// response whether a certificate of the path is revoked came to nothing. The system has it
+    /// too, and what it makes of it decides. The built-in verification would refuse a server for
+    /// it. This is a detail too, and `search` is the number of the checks after the verdict.
+    TlsStapleSkipped {
+        judgement: u64,
+        search: u64,
+        /// The entry that the response came with, in the chain as the server sent it.
+        index: usize,
+        cause: StapleRejection,
+    },
     /// What Windows or macOS had decided about a peer that is refused. If it had accepted,
     /// a rule of this stack refuses.
     TlsSystemVerdict {
@@ -695,6 +706,7 @@ impl Event {
             | Self::TlsPathRejected { .. }
             | Self::TlsPeerRefused { .. }
             | Self::TlsServerSelected12
+            | Self::TlsStapleSkipped { .. }
             | Self::TlsSystemVerdict { .. }
             | Self::WsCloseTimeout
             | Self::WsIdleTimeout
@@ -955,6 +967,31 @@ pub enum CrlRejection {
     /// It does not revoke the certificate, and without a `nextUpdate` it does
     /// not vouch for it either.
     MissingNextUpdate,
+}
+
+/// Why a stapled OCSP response established no status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StapleRejection {
+    /// What it takes of the certificate it came with, or of that one's issuer, cannot be read
+    /// or used.
+    Certificate,
+    /// The response is malformed, or has something that is not supported.
+    Unreadable,
+    /// The responder gave an error in place of a status.
+    Unsuccessful,
+    /// Nobody known is the signer it names, or that one may not sign it.
+    Signer,
+    /// A signature is of an algorithm, or by a key, that is not supported or not permitted.
+    Algorithm,
+    /// The signature of the response does not verify.
+    Signature,
+    /// None of its entries is known to be about the certificate.
+    NoMatchingEntry,
+    /// It is out of date, or not valid yet.
+    NotCurrent,
+    /// It is authentic, and the responder does not know the certificate.
+    StatusUnknown,
 }
 
 /// Reports an event without evaluating its payload in builds without diagnostics.

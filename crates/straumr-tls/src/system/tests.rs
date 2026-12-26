@@ -1,12 +1,13 @@
 use super::{
     Extra, SystemTrust,
     decide::{self, Allowed, Answer, Report, code, trust},
+    machine::{AcceptedPath, CheckedTime, Machine, PathVerifier, Server},
 };
 use crate::{
     observed::observed,
     tls::{
         AlertDescription as Alert, CertificateError, Error, IssuerPolicy, VerifierError,
-        refusal::expect::*, trust::AcceptedPath,
+        refusal::expect::*,
     },
     x509::{
         CertSigner, Certificate, DistinguishedName as Name, GeneralName as San, KeyUsageBits as Ku,
@@ -47,18 +48,25 @@ fn root_with(name: &str, key: &BoxedEcdsaPrivateKey, extensions: &[Extension]) -
         .unwrap()
 }
 
+/// The trust of a machine whose verifier is `verifier`, with these extra roots.
+fn trusting(verifier: impl PathVerifier + 'static, extras: Vec<Extra>) -> SystemTrust {
+    let machine = Machine::new(verifier, extras);
+    SystemTrust(super::Backend::Platform(alloc::sync::Arc::new(machine)))
+}
+
 #[test]
 fn platform_backend_reports_blocking_without_skipped_files() {
     struct Platform;
-    impl crate::tls::trust::PathVerifier for Platform {
-        fn accepted_path(
+    impl PathVerifier for Platform {
+        fn accepted_path<'a>(
             &self,
-            _: &crate::tls::PeerCertificates<'_>,
-        ) -> Result<AcceptedPath<'_>, VerifierError> {
+            _: &Server<'_>,
+            _: &'a [Extra],
+        ) -> Result<AcceptedPath<'a>, VerifierError> {
             Err(Alert::UnknownCa.into())
         }
     }
-    let trust = SystemTrust(super::Backend::Platform(alloc::sync::Arc::new(Platform)));
+    let trust = trusting(Platform, Vec::new());
     assert!(trust.blocks());
     assert!(trust.skipped().is_empty());
 }
@@ -408,44 +416,73 @@ fn system_codes_names_and_sizes() {
             Err(VerifierError::Unavailable(_))
         ));
     }
-    assert!(decide::check_size(&vec![vec![0]; 64]).is_ok());
-    for chain in [
-        vec![],
-        vec![vec![0]; 65],
-        vec![vec![0; 128 * 1024 + 1]],
-        vec![vec![0; 120 * 1024]; 5],
-    ] {
-        assert!(decide::check_size(&chain).is_err());
-    }
 }
 
 /// The time Windows is asked at, as a `FILETIME`.
 #[test]
 fn system_filetime() {
+    let words = |time: &Time| decide::filetime(CheckedTime::new(time).unwrap());
     // 116444736000000000 ticks from 1601 to 1970.
-    let epoch = Time::from_unix(0);
-    assert_eq!(
-        decide::filetime(Some(&epoch)),
-        Ok((0xD53E_8000, 0x019D_B1DE))
-    );
+    assert_eq!(words(&Time::from_unix(0)), (0xD53E_8000, 0x019D_B1DE));
     // 2026-01-01T00:00:00Z, 134116992000000000 ticks.
     let now = Time::utc(2026, 1, 1, 0, 0, 0);
-    assert_eq!(decide::filetime(Some(&now)), Ok((0x9281_0000, 0x01DC_7AB1)));
-    let cause = |time: Option<&Time>| {
-        let Err(VerifierError::Unavailable(cause)) = decide::filetime(time) else {
-            panic!("no time to check at is no fault of the certificate");
+    assert_eq!(words(&now), (0x9281_0000, 0x01DC_7AB1));
+    let (low, high) = words(&Time::utc(9999, 12, 31, 23, 59, 59));
+    let ticks = u64::from(high) << 32 | u64::from(low);
+    assert_eq!(ticks, 2_650_467_743_990_000_000);
+}
+
+/// What no system can be asked about, in one order: first what is wrong here, and last what
+/// the server sent.
+#[test]
+fn a_system_is_asked_about_servers_only_that_it_can_judge() {
+    let name = crate::tls::ReferenceName::parse("server.example").unwrap();
+    let chain = |chain| crate::tls::CertChain::new(chain).unwrap();
+    let (good, long) = (chain(vec![vec![0]; 64]), chain(vec![vec![0]; 65]));
+    let (now, late) = (wall(), Time::from_unix(253_402_300_800));
+    let unavailable = |peer: &crate::tls::PeerCertificates<'_>| {
+        let Err(VerifierError::Unavailable(cause)) = Server::of(peer).map(|_| ()) else {
+            panic!("no fault of the certificate");
         };
         cause
     };
-    assert_eq!(
-        std::error::Error::source(&cause(None)).unwrap().to_string(),
-        Error::NoVerificationTime.to_string()
-    );
-    let before = cause(Some(&Time::utc(1969, 1, 1, 0, 0, 0)));
-    let before = std::error::Error::source(&before)
-        .and_then(|cause| cause.downcast_ref::<crate::PlatformError>())
-        .unwrap();
-    assert_eq!(before.operation(), super::PlatformOperation::FileTime);
+    let says = |peer: &crate::tls::PeerCertificates<'_>, error: Error| {
+        let cause = unavailable(peer);
+        let cause = std::error::Error::source(&cause).unwrap().to_string();
+        assert_eq!(cause, error.to_string());
+    };
+    // Everything is wrong, and then one thing less each time.
+    let mut wrong = peer(&long, &name, false, &[], None);
+    wrong.peer_is_server = false;
+    wrong.server_name = None;
+    says(&wrong, Error::InappropriateState);
+    wrong.peer_is_server = true;
+    says(&wrong, Error::MissingServerName);
+    wrong.server_name = Some(&name);
+    says(&wrong, Error::NoVerificationTime);
+    let before = Time::utc(1969, 12, 31, 23, 59, 59);
+    let never = Time::from_unix(u64::MAX);
+    for outside in [&before, &late, &never] {
+        wrong.verification_time = Some(outside);
+        let cause = unavailable(&wrong);
+        let cause = std::error::Error::source(&cause)
+            .and_then(|cause| cause.downcast_ref::<crate::PlatformError>())
+            .unwrap();
+        let operation = super::PlatformOperation::VerificationTime;
+        assert_eq!((cause.operation(), cause.code()), (operation, None));
+    }
+    let (first, last) = (Time::from_unix(0), Time::utc(9999, 12, 31, 23, 59, 59));
+    for within in [&first, &now, &last] {
+        wrong.verification_time = Some(within);
+        wrong.chain = &long;
+        let Err(VerifierError::Refused(refusal)) = Server::of(&wrong).map(|_| ()) else {
+            panic!("65 certificates");
+        };
+        let limit = crate::tls::PathLimit::CertificateCount;
+        assert_eq!(refusal.reason(), &Reason::Limit(limit));
+        wrong.chain = &good;
+        assert!(Server::of(&wrong).is_ok());
+    }
 }
 
 /// The reason is the same, whoever refuses. The alert can differ, and is each
@@ -638,6 +675,11 @@ fn peer<'a>(
     }
 }
 
+/// The same as a system is asked about it.
+fn server<'a>(peer: &crate::tls::PeerCertificates<'a>) -> Server<'a> {
+    Server::of(peer).unwrap()
+}
+
 /// Asks the platform below the roots given.
 #[cfg(any(windows, target_os = "macos"))]
 fn platform(
@@ -648,14 +690,15 @@ fn platform(
     let extras = extras
         .iter()
         .map(|c| Extra::parse(c.to_der().to_vec()).unwrap())
-        .collect::<Vec<_>>();
+        .collect();
     #[cfg(windows)]
-    let verifier = super::windows::Verifier::new(extras);
+    let machine = Machine::new(super::windows::Verifier, extras);
     #[cfg(target_os = "macos")]
-    let verifier = super::macos::Verifier(extras);
-    let path = crate::tls::trust::PathVerifier::accepted_path(&verifier, peer)?;
+    let machine = Machine::new(super::macos::Verifier, extras);
+    let server = Server::of(peer)?;
+    let path = machine.accepted_path(&server)?;
     super::judge(
-        peer,
+        &server,
         &path,
         issuers,
         &crate::signature_registry::SignaturePolicy::modern(),
@@ -891,22 +934,21 @@ fn a_leaf_that_says_ca_has_to_be_a_supplied_root() {
         ClientConfig, ClientPolicy, Connection, Identity, ServerConfig, ServerPolicy, SigningKey,
         Trust,
     };
-    struct Accepts {
-        leaf: Extra,
-        supplied: bool,
-    }
-    impl crate::tls::trust::PathVerifier for Accepts {
-        fn accepted_path(
+    struct Accepts;
+    impl PathVerifier for Accepts {
+        fn accepted_path<'a>(
             &self,
-            _: &crate::tls::PeerCertificates<'_>,
-        ) -> Result<AcceptedPath<'_>, VerifierError> {
-            Ok(AcceptedPath::Supplied {
-                path: vec![self.leaf.der.clone()],
-                anchor: &self.leaf.anchor,
+            server: &Server<'_>,
+            extras: &'a [Extra],
+        ) -> Result<AcceptedPath<'a>, VerifierError> {
+            let path = vec![server.chain().leaf().to_vec()];
+            Ok(match extras {
+                [] => AcceptedPath::Machine(vec![path]),
+                [extra, ..] => AcceptedPath::Supplied {
+                    path,
+                    anchor: &extra.anchor,
+                },
             })
-        }
-        fn supplied(&self, cert: &[u8]) -> bool {
-            self.supplied && cert == self.leaf.der
         }
     }
     let key = key();
@@ -924,11 +966,8 @@ fn a_leaf_that_says_ca_has_to_be_a_supplied_root() {
             Err(refused(Reason::ExactAnchorRequired)),
         ),
     ] {
-        let verifier = Accepts {
-            leaf: Extra::parse(leaf.clone()).unwrap(),
-            supplied,
-        };
-        let trust = SystemTrust(super::Backend::Platform(alloc::sync::Arc::new(verifier)));
+        let extras = supplied.then(|| Extra::parse(leaf.clone()).unwrap());
+        let trust = trusting(Accepts, extras.into_iter().collect());
         let client = ClientConfig::builder(ClientPolicy::public(), Trust::system(&trust))
             .server_name(name)
             .build()
@@ -974,12 +1013,9 @@ fn system_staples_veto_a_revoked_path() {
     let name = crate::tls::ReferenceName::parse("server.example").unwrap();
     let revoked = |sent: &[Vec<u8>], ocsp: &[Option<Vec<u8>>], path: &[Vec<u8>]| {
         let sent = crate::tls::CertChain::new(sent.to_vec()).unwrap();
-        let refusal = super::staples::revocation(
-            &peer(&sent, &name, false, ocsp, Some(&now)),
-            path,
-            &now,
-            &crate::signature_registry::SignaturePolicy::modern(),
-        )?;
+        let policy = crate::signature_registry::SignaturePolicy::modern();
+        let peer = peer(&sent, &name, false, ocsp, Some(&now));
+        let refusal = super::staples::refusal(&server(&peer), &[path.to_vec()], &policy)?;
         assert_eq!(refusal.reason(), &Reason::Revoked);
         Some((
             refusal.position().unwrap(),
@@ -1061,6 +1097,385 @@ fn system_staples_veto_a_revoked_path() {
     );
 }
 
+/// What is made of the responses `ocsp` to a server that sent `sent` and was accepted on `path`:
+/// the refusal, the causes for which responses were passed over, by their entry, and how many
+/// signatures were checked.
+type Vetted = (
+    Result<(), Fault>,
+    Vec<(usize, straumr_diagnostics::StapleRejection)>,
+    usize,
+);
+
+fn vet_under(
+    policy: &crate::signature_registry::SignaturePolicy,
+    sent: &[Vec<u8>],
+    ocsp: &[Option<Vec<u8>>],
+    path: &[&[Vec<u8>]],
+) -> Vetted {
+    let chain = crate::tls::CertChain::new(sent.to_vec()).unwrap();
+    let name = crate::tls::ReferenceName::parse("server.example").unwrap();
+    let path: Vec<_> = path.iter().map(|chain| chain.to_vec()).collect();
+    let now = wall();
+    let ((verdict, spent), events) = observed(|| {
+        let peer = peer(&chain, &name, false, ocsp, Some(&now));
+        let mut checks = crate::tls::pki::StapleChecks::of(&server(&peer), policy).unwrap();
+        let verdict = super::staples::judge(&mut checks, sent, &path, policy);
+        (verdict, checks.spent())
+    });
+    let skipped = events.into_iter().map(|event| match event {
+        Event::TlsStapleSkipped { index, cause, .. } => (index, cause),
+        other => panic!("{other:?}"),
+    });
+    (verdict, skipped.collect(), spent)
+}
+
+fn vet(sent: &[Vec<u8>], ocsp: &[Option<Vec<u8>>], path: &[&[Vec<u8>]]) -> Vetted {
+    let policy = crate::signature_registry::SignaturePolicy::modern();
+    vet_under(&policy, sent, ocsp, path)
+}
+
+fn revoked_by(position: usize, entry: usize) -> Result<(), Fault> {
+    Err(Fault {
+        ocsp_position: Some(entry),
+        ..Fault::at(Reason::Revoked, position)
+    })
+}
+
+/// A responder of the CA that signs leaves.
+fn responder(pki: &Pki, key: &BoxedEcdsaPrivateKey, valid: &Validity) -> Vec<u8> {
+    Certificate::issue_with_extensions(
+        &CertSigner::Ecdsa(&pki.issuer),
+        &pki.middle.subject().unwrap(),
+        &Name::common_name("responder"),
+        &CertSigner::Ecdsa(key).public_key(),
+        valid,
+        9,
+        &[
+            basic_constraints(false, None),
+            extended_key_usage(&[oid::ID_KP_OCSP_SIGNING]),
+        ],
+    )
+    .unwrap()
+    .to_der()
+    .to_vec()
+}
+
+/// All responses on all chains of the path share one allowance. With too much to verify nobody
+/// knows what the rest would say, so a revocation cannot be hidden behind it.
+#[test]
+fn the_staples_of_a_path_share_one_allowance() {
+    use crate::x509::OcspResponseBuilder;
+    let pki = Pki::new();
+    let leaf = pki.leaf(&current(), oid::ID_KP_SERVER_AUTH);
+    let der = |c: &Certificate| c.to_der().to_vec();
+    let (first, second) = (
+        [der(&leaf), der(&pki.middle)],
+        [der(&pki.middle), der(&pki.root)],
+    );
+    let now = wall();
+    let theirs = key();
+    let good = || OcspResponseBuilder::good(&leaf, &pki.middle, now.clone(), None).unwrap();
+    let signed = |builder: OcspResponseBuilder| {
+        let signed = builder.sign(&CertSigner::Ecdsa(&theirs)).unwrap();
+        signed.to_der().to_vec()
+    };
+    let named = responder(&pki, &theirs, &current());
+    let delegated = signed(good().delegated_responder_cert(named.clone()));
+    let direct = response(&now, &leaf, &pki.middle, &pki.issuer, true);
+    // The leaf so often, by a responder and by its issuer, and then the intermediate.
+    let ask = |twos: usize, ones: usize, last: &[u8]| {
+        let mut sent = vec![der(&leaf); twos + ones];
+        let mut ocsp = vec![Some(delegated.clone()); twos];
+        ocsp.extend(vec![Some(direct.clone()); ones]);
+        sent.push(der(&pki.middle));
+        ocsp.push(Some(last.to_vec()));
+        vet(&sent, &ocsp, &[&first, &second])
+    };
+    let of_middle = |good| response(&now, &pki.middle, &pki.root, &pki.ca, good);
+    let limit = || Err(Reason::Limit(crate::tls::PathLimit::Signatures).into());
+    assert_eq!(ask(1, 1, &of_middle(true)), (Ok(()), vec![], 4));
+    assert_eq!(ask(31, 1, &of_middle(true)), (Ok(()), vec![], 64));
+    assert_eq!(
+        ask(31, 1, &of_middle(false)),
+        (revoked_by(32, 32), vec![], 64)
+    );
+    for last in [of_middle(true), of_middle(false)] {
+        assert_eq!(ask(32, 0, &last), (limit(), vec![], 64));
+    }
+    // What needs no signature is told as what it is.
+    let skipped = vec![(32, straumr_diagnostics::StapleRejection::Unsuccessful)];
+    assert_eq!(ask(32, 0, &[0x30, 3, 0x0a, 1, 3]), (Ok(()), skipped, 64));
+
+    // One signature is left when the response has two certificates for its signer. The second
+    // is no use, and that takes nothing from the limit.
+    let old = responder(&pki, &theirs, &years(2020, 2021));
+    let two = signed(good().delegated_responder_cert(old).embed(named));
+    let sent = vec![der(&leaf); 33];
+    let mut ocsp = vec![Some(delegated.clone()); 31];
+    ocsp.extend([Some(direct), Some(two)]);
+    assert_eq!(vet(&sent, &ocsp, &[&first]), (limit(), vec![], 64));
+
+    // The whole judgement refuses by it.
+    let sent = crate::tls::CertChain::new(vec![der(&leaf); 33]).unwrap();
+    let ocsp = vec![Some(delegated); 33];
+    let name = crate::tls::ReferenceName::parse("server.example").unwrap();
+    let said = super::judge(
+        &server(&peer(&sent, &name, false, &ocsp, Some(&now))),
+        &AcceptedPath::Machine(vec![first.to_vec(), second.to_vec()]),
+        &IssuerPolicy::accept_p256(),
+        &crate::signature_registry::SignaturePolicy::modern(),
+    );
+    let limit = Reason::Limit(crate::tls::PathLimit::Signatures);
+    assert_eq!(said, refused_at(limit, None));
+}
+
+/// `der` with the one place that has `old` changed.
+#[track_caller]
+fn patched(der: &[u8], old: &[u8], new: &[u8]) -> Vec<u8> {
+    let places: Vec<_> = (0..der.len())
+        .filter(|&at| der[at..].starts_with(old))
+        .collect();
+    let [at] = places[..] else {
+        panic!("{places:?}");
+    };
+    let mut der = der.to_vec();
+    der.splice(at..at + old.len(), new.iter().copied());
+    der
+}
+
+/// The platform accepted the certificates, so one in which this crate minds something else does
+/// not switch off the check.
+#[test]
+fn a_revocation_counts_below_an_issuer_that_only_the_platform_reads() {
+    use crate::{signature_registry::AlgorithmId, x509::OcspResponseBuilder};
+    use straumr_crypto::mldsa;
+    use straumr_diagnostics::StapleRejection as Cause;
+    let pki = Pki::new();
+    let leaf = pki.leaf(&current(), oid::ID_KP_SERVER_AUTH);
+    let now = wall();
+    let odd_time = |cert: &Certificate| {
+        let der = patched(cert.to_der(), b"240101000000Z", b"24010100000xZ");
+        let read = Certificate::from_der(der.clone()).unwrap();
+        assert!(read.spki_der().is_err());
+        der
+    };
+    let (leaf_der, root) = (leaf.to_der().to_vec(), pki.root.to_der().to_vec());
+    let of_leaf = Some(response(&now, &leaf, &pki.middle, &pki.issuer, false));
+    let odd = odd_time(&pki.middle);
+    let path = [leaf_der.clone(), odd, root.clone()];
+    let vetted = vet(&path[..1], std::slice::from_ref(&of_leaf), &[&path]);
+    assert_eq!(vetted, (revoked_by(0, 0), vec![], 1));
+
+    // Its serial number is negative, which only matters to a response about itself.
+    let serial = [0xa0, 3, 2, 1, 2, 2, 1];
+    let odd = patched(
+        pki.middle.to_der(),
+        &[&serial[..], &[2]].concat(),
+        &[&serial[..], &[0x82]].concat(),
+    );
+    let path = [leaf_der, odd, root];
+    let of_middle = Some(response(&now, &pki.middle, &pki.root, &pki.ca, false));
+    let vetted = vet(&path[..2], &[None, of_middle.clone()], &[&path]);
+    assert_eq!(vetted, (Ok(()), vec![(1, Cause::Certificate)], 0));
+    let vetted = vet(&path[..2], &[of_leaf, of_middle], &[&path]);
+    assert_eq!(vetted, (revoked_by(0, 0), vec![], 1));
+
+    // An ML-DSA key may sign a response only if its certificate says so.
+    let policy = crate::signature_registry::SignaturePolicy::modern().permit(AlgorithmId::MlDsa44);
+    let key = mldsa::PrivateKey::from_seed(mldsa::ParameterSet::MlDsa44, &[7; 32]);
+    let signer = CertSigner::MlDsa(&key);
+    let name = Name::common_name("ml-dsa");
+    let vet_below = |usage: Ku, change: &dyn Fn(&Certificate) -> Vec<u8>| {
+        let valid = years(2024, 2044);
+        let extensions = [basic_constraints(true, None), key_usage(usage)];
+        let ca = Certificate::self_signed_with_extensions(&signer, &name, &valid, 1, &extensions)
+            .unwrap();
+        let leaf = Certificate::issue_with_extensions(
+            &signer,
+            &name,
+            &Name::common_name("leaf"),
+            &CertSigner::Ecdsa(&pki.issuer).public_key(),
+            &valid,
+            2,
+            &[],
+        )
+        .unwrap();
+        let response =
+            OcspResponseBuilder::revoked(&leaf, &ca, now.clone(), None, now.clone(), None)
+                .unwrap()
+                .sign(&signer)
+                .unwrap();
+        let path = [leaf.to_der().to_vec(), change(&ca)];
+        vet_under(
+            &policy,
+            &path[..1],
+            &[Some(response.to_der().to_vec())],
+            &[&path],
+        )
+    };
+    let both = Ku::KEY_CERT_SIGN | Ku::DIGITAL_SIGNATURE;
+    let same = |cert: &Certificate| cert.to_der().to_vec();
+    assert_eq!(vet_below(both, &same), (revoked_by(0, 0), vec![], 1));
+    assert_eq!(vet_below(both, &odd_time), (revoked_by(0, 0), vec![], 1));
+    let issues = vet_below(Ku::KEY_CERT_SIGN, &same);
+    assert_eq!(issues, (Ok(()), vec![(0, Cause::Signer)], 0));
+    // Not to be read is not the same as absent, which would permit it.
+    let odd_usage = |cert: &Certificate| {
+        let id = [6, 3, 0x55, 0x1d, 0x0f, 1, 1, 0xff, 4, 4, 3, 2];
+        patched(
+            cert.to_der(),
+            &[&id[..], &[2, 0x84]].concat(),
+            &[&id[..], &[9, 0x84]].concat(),
+        )
+    };
+    let unreadable = vet_below(both, &odd_usage);
+    assert_eq!(unreadable, (Ok(()), vec![(0, Cause::Certificate)], 0));
+}
+
+/// A response that cannot say whether the certificate is revoked is left to the platform, and
+/// somebody who listens learns of it, also about a server that is accepted.
+#[test]
+fn a_staple_that_is_passed_over_is_told() {
+    use crate::x509::{OcspCertStatus, OcspResponseBuilder};
+    use straumr_diagnostics::StapleRejection as Cause;
+    let pki = Pki::new();
+    let leaf = pki.leaf(&current(), oid::ID_KP_SERVER_AUTH);
+    let other = pki.numbered_leaf(4, &current(), oid::ID_KP_SERVER_AUTH);
+    let der = |c: &Certificate| c.to_der().to_vec();
+    let path = [der(&leaf), der(&pki.middle), der(&pki.root)];
+    let now = wall();
+    let revoked = |cert: &Certificate, from: Time, until: Option<Time>| {
+        OcspResponseBuilder::revoked(cert, &pki.middle, from.clone(), until, from, None).unwrap()
+    };
+    let sign = |builder: OcspResponseBuilder, key: &BoxedEcdsaPrivateKey| {
+        let signed = builder.sign(&CertSigner::Ecdsa(key)).unwrap();
+        signed.to_der().to_vec()
+    };
+    let current = || revoked(&leaf, now.clone(), None);
+    let expired = responder(&pki, &pki.ca, &years(2020, 2021));
+    let month = |month| Time::utc(2026, month, 1, 0, 0, 0);
+    let unknown = OcspCertStatus::Unknown;
+    let unknown =
+        OcspResponseBuilder::with_status(&leaf, &pki.middle, now.clone(), None, unknown).unwrap();
+    let cases = [
+        (vec![0x30, 0], Cause::Unreadable),
+        (vec![0x30, 3, 0x0a, 1, 3], Cause::Unsuccessful),
+        (
+            sign(current().delegated_responder_cert(expired), &pki.ca),
+            Cause::Signer,
+        ),
+        (sign(current(), &pki.ca), Cause::Signature),
+        (
+            sign(revoked(&other, now.clone(), None), &pki.issuer),
+            Cause::NoMatchingEntry,
+        ),
+        (
+            sign(revoked(&leaf, month(1), Some(month(2))), &pki.issuer),
+            Cause::NotCurrent,
+        ),
+        (sign(unknown, &pki.issuer), Cause::StatusUnknown),
+    ];
+    let (responses, causes): (Vec<_>, Vec<_>) = cases.into_iter().unzip();
+    let ocsp: Vec<_> = responses.into_iter().map(Some).collect();
+    let sent = crate::tls::CertChain::new(vec![der(&leaf); ocsp.len()]).unwrap();
+    let name = crate::tls::ReferenceName::parse("server.example").unwrap();
+    let (said, events) = observed(|| {
+        super::judge(
+            &server(&peer(&sent, &name, false, &ocsp, Some(&now))),
+            // The second time around there is nothing new to tell.
+            &AcceptedPath::Machine(vec![path.to_vec(), path.to_vec()]),
+            &IssuerPolicy::accept_p256(),
+            &crate::signature_registry::SignaturePolicy::modern(),
+        )
+    });
+    assert_eq!(said, Ok(()));
+    let Some(Event::TlsStapleSkipped {
+        judgement, search, ..
+    }) = events.first().copied()
+    else {
+        panic!("{events:?}");
+    };
+    let expected = causes.into_iter().enumerate();
+    let expected = expected.map(|(index, cause)| Event::TlsStapleSkipped {
+        judgement,
+        search,
+        index,
+        cause,
+    });
+    assert_eq!(events, expected.collect::<Vec<_>>());
+    // The last one that speaks of the certificate counts, whatever came before it.
+    let mut ocsp = ocsp;
+    ocsp.push(Some(sign(current(), &pki.issuer)));
+    let last = ocsp.len() - 1;
+    let (verdict, skipped, _) = vet(&vec![der(&leaf); ocsp.len()], &ocsp, &[&path]);
+    assert_eq!((verdict, skipped.len()), (revoked_by(0, last), last));
+}
+
+/// Nobody can tell what a malformed response says, though it is signed and says "revoked". A
+/// certificate in it that cannot be read is another matter if somebody else signed.
+#[test]
+fn a_malformed_revocation_does_not_count_and_junk_beside_the_signer_does_no_harm() {
+    use crate::x509::OcspResponseBuilder;
+    use straumr_crypto::der::{
+        encode_bit_string, encode_context, encode_octet_string, encode_oid, encode_sequence,
+    };
+    use straumr_diagnostics::StapleRejection as Cause;
+    let pki = Pki::new();
+    let leaf = pki.leaf(&current(), oid::ID_KP_SERVER_AUTH);
+    let der = |c: &Certificate| c.to_der().to_vec();
+    let path = [der(&leaf), der(&pki.middle)];
+    let now = wall();
+    let revoked = || {
+        let (from, at) = (now.clone(), now.clone());
+        OcspResponseBuilder::revoked(&leaf, &pki.middle, from, None, at, None).unwrap()
+    };
+    let ask = |response: Vec<u8>| vet(&path[..1], &[Some(response)], &[&path]);
+
+    let signer = CertSigner::Ecdsa(&pki.issuer);
+    let extension = [48, 6, 6, 2, 42, 3, 4, 0];
+    let with_extensions = |count: usize| {
+        let prepared = revoked()
+            .prepare(crate::x509::SignatureAlgId::EcdsaSha256)
+            .unwrap();
+        let mut fields = straumr_crypto::der::Reader::new(prepared.tbs())
+            .read_sequence()
+            .unwrap()
+            .remaining()
+            .to_vec();
+        fields.extend(encode_context(
+            1,
+            &encode_sequence(&extension.repeat(count)),
+        ));
+        let tbs = encode_sequence(&fields);
+        let signature = signer.sign(&tbs).unwrap();
+        let algorithm = signer.algorithm_identifier();
+        let basic = [tbs, algorithm, encode_bit_string(&signature)].concat();
+        let bytes = [
+            encode_oid(oid::ID_PKIX_OCSP_BASIC),
+            encode_octet_string(&encode_sequence(&basic)),
+        ];
+        let bytes = encode_context(0, &encode_sequence(&bytes.concat()));
+        encode_sequence(&[&[0x0a, 1, 0][..], &bytes].concat())
+    };
+    assert_eq!(ask(with_extensions(1)), (revoked_by(0, 0), vec![], 1));
+    let twice = ask(with_extensions(2));
+    assert_eq!(twice, (Ok(()), vec![(0, Cause::Unreadable)], 0));
+
+    let junk = vec![0x30, 0];
+    let direct = revoked().embed(junk.clone()).sign(&signer).unwrap();
+    assert_eq!(ask(direct.to_der().to_vec()), (revoked_by(0, 0), vec![], 1));
+    let theirs = key();
+    let delegated = revoked()
+        .delegated_responder_cert(responder(&pki, &theirs, &current()))
+        .embed(junk)
+        .sign(&CertSigner::Ecdsa(&theirs))
+        .unwrap();
+    assert_eq!(
+        ask(delegated.to_der().to_vec()),
+        (revoked_by(0, 0), vec![], 2)
+    );
+}
+
 /// The issuers of the path a platform chose are judged after its verdict, in each
 /// of its chains below the anchor of that one.
 #[test]
@@ -1082,7 +1497,7 @@ fn system_judges_the_issuers_of_the_path() {
             .map(|chain| chain.iter().copied().cloned().collect())
             .collect();
         super::judge(
-            &peer(&sent, &name, false, &[], Some(&now)),
+            &server(&peer(&sent, &name, false, &[], Some(&now))),
             &AcceptedPath::Machine(path),
             issuers,
             &crate::signature_registry::SignaturePolicy::modern(),
@@ -1103,7 +1518,7 @@ fn system_judges_the_issuers_of_the_path() {
     assert_eq!(judge(&[&[&leaf]], &strict), Ok(()));
     assert_eq!(judge(&[&[&leaf, &strong_root]], &strict), Ok(()));
     let denied = super::judge(
-        &peer(&sent, &name, false, &[], Some(&now)),
+        &server(&peer(&sent, &name, false, &[], Some(&now))),
         &AcceptedPath::Machine(vec![vec![leaf.clone(), strong_root.clone()]]),
         &strict,
         &crate::signature_registry::SignaturePolicy::empty(),
@@ -1160,7 +1575,13 @@ fn system_judges_the_issuers_of_the_path() {
         }
     }
     // No path at all is a fault of the platform, not of the server.
-    for path in [&[][..], &[&[][..]], &[&[&leaf][..], &[]]] {
+    // Nor is that of another server one.
+    for path in [
+        &[][..],
+        &[&[][..]],
+        &[&[&leaf][..], &[]],
+        &[&[&weak_root, &strong_root]],
+    ] {
         let said = judge(path, &any);
         assert!(
             matches!(said, Err(VerifierError::Unavailable(_))),
@@ -1188,7 +1609,7 @@ fn system_reports_a_revocation_before_an_issuer() {
     ]);
     let strict = IssuerPolicy::refuse_p256();
     let said = super::judge(
-        &peer(&sent, &name, false, &ocsp, Some(&now)),
+        &server(&peer(&sent, &name, false, &ocsp, Some(&now))),
         &path,
         &strict,
         &crate::signature_registry::SignaturePolicy::modern(),
@@ -1292,7 +1713,7 @@ fn judge_both(
     // The name is not checked here, exempt or not.
     let peer = peer(&sent, &name, true, ocsp, Some(&now));
     let policy = crate::signature_registry::SignaturePolicy::modern();
-    let judge = |accepted| super::judge(&peer, &accepted, issuers, &policy);
+    let judge = |accepted| super::judge(&server(&peer), &accepted, issuers, &policy);
     let extra = Extra::parse(ders(&path[path.len() - 1..]).remove(0)).unwrap();
     Judged {
         supplied: judge(AcceptedPath::Supplied {
@@ -1385,7 +1806,8 @@ fn a_supplied_root_vouches_for_the_whole_path() {
     let judged = judge_both(&[&leaf], &[], &[&leaf, &pki.root], &any);
     assert_eq!(judged.supplied, refused_at(Reason::UnknownIssuer, 0));
 
-    // The bounds of the search hold too, also for what the server did not send.
+    // The bounds of the search hold too for what the server did not send. What it did send is
+    // held to them before the platform is asked.
     let bulk = Extension {
         oid: straumr_crypto::oid!(1, 2, 3, 4).into(),
         critical: false,
@@ -1394,10 +1816,8 @@ fn a_supplied_root_vouches_for_the_whole_path() {
     let bulky = detour(4, bulk);
     let long = [&leaf, &bulky, &pki.middle, &pki.root];
     let too_big = Reason::Limit(crate::tls::PathLimit::CertificateBytes);
-    for (sent, position) in [(&long[..1], None), (&long[..2], Some(1))] {
-        let judged = judge_both(sent, &[], &long, &any);
-        assert_eq!(judged.supplied, refused_at(too_big.clone(), position));
-    }
+    let judged = judge_both(&long[..1], &[], &long, &any);
+    assert_eq!(judged.supplied, refused_at(too_big, None));
     let more: Vec<_> = (10..19)
         .map(|serial| detour(serial, purpose(oid::ID_KP_SERVER_AUTH)))
         .collect();
@@ -1426,9 +1846,9 @@ fn a_supplied_root_needs_a_path() {
     let extra = Extra::parse(pki.root.to_der().to_vec()).unwrap();
     let now = wall();
     let (leaf, middle, root) = (&leaf, &pki.middle, &pki.root);
-    let judge = |path: &[&Certificate], time| {
+    let judge = |path: &[&Certificate]| {
         super::judge(
-            &peer(&sent, &name, false, &[], time),
+            &server(&peer(&sent, &name, false, &[], Some(&now))),
             &AcceptedPath::Supplied {
                 path: path.iter().map(|c| c.to_der().to_vec()).collect(),
                 anchor: &extra.anchor,
@@ -1438,11 +1858,7 @@ fn a_supplied_root_needs_a_path() {
         )
     };
     let good = [leaf, middle, root];
-    assert_eq!(judge(&good, Some(&now)), Ok(()));
-    assert!(matches!(
-        judge(&good, None),
-        Err(VerifierError::Unavailable(_))
-    ));
+    assert_eq!(judge(&good), Ok(()));
     for path in [
         &[][..],
         &[leaf],
@@ -1453,7 +1869,7 @@ fn a_supplied_root_needs_a_path() {
         &[leaf, middle, leaf, root],
         &[leaf, middle, root, root],
     ] {
-        let said = judge(path, Some(&now));
+        let said = judge(path);
         assert!(
             matches!(said, Err(VerifierError::Unavailable(_))),
             "{said:?}"
@@ -1496,10 +1912,11 @@ fn a_supplied_root_asks_for_good_staples() {
         let Err(VerifierError::Refused(refusal)) = judged.supplied else {
             panic!("{:?}", judged.supplied);
         };
-        let Reason::OcspResponse(crate::tls::OcspRefusal::Check(cause)) = refusal.reason() else {
+        let Reason::OcspResponse(cause) = refusal.reason() else {
             panic!("{refusal:?}");
         };
-        assert_eq!(*cause == crate::x509::ocsp::OcspCheckError::Stale, is_stale);
+        let stale = crate::tls::OcspRefusal::Check(crate::x509::ocsp::OcspCheckError::Stale);
+        assert_eq!(*cause == stale, is_stale);
         assert_eq!(
             (refusal.position(), refusal.ocsp_position()),
             (Some(0), Some(0))
@@ -1581,17 +1998,18 @@ fn a_fault_of_the_path_is_not_taken_for_a_self_signed_server() {
         Trust,
     };
     /// Accepts the server below a root that did not issue it, or knows no issuer.
-    struct Says(Option<Extra>);
-    impl crate::tls::trust::PathVerifier for Says {
-        fn accepted_path(
+    struct Says;
+    impl PathVerifier for Says {
+        fn accepted_path<'a>(
             &self,
-            peer: &crate::tls::PeerCertificates<'_>,
-        ) -> Result<AcceptedPath<'_>, VerifierError> {
-            let Some(extra) = &self.0 else {
+            server: &Server<'_>,
+            extras: &'a [Extra],
+        ) -> Result<AcceptedPath<'a>, VerifierError> {
+            let [extra] = extras else {
                 return Err(CertificateError::new(Reason::UnknownIssuer).into());
             };
             Ok(AcceptedPath::Supplied {
-                path: vec![peer.chain().leaf().to_vec(), extra.der.clone()],
+                path: vec![server.chain().leaf().to_vec(), extra.der.clone()],
                 anchor: &extra.anchor,
             })
         }
@@ -1603,15 +2021,15 @@ fn a_fault_of_the_path_is_not_taken_for_a_self_signed_server() {
         .unwrap();
     let above = root("above", &self::key(), true, Ku::KEY_CERT_SIGN);
     let above = Extra::parse(above.to_der().to_vec()).unwrap();
-    for (says, reason, told) in [
-        (Says(None), Reason::SelfSigned, None),
+    for (extras, reason, told) in [
+        (vec![], Reason::SelfSigned, None),
         (
-            Says(Some(above)),
+            vec![above],
             Reason::UnknownIssuer,
             Some(TlsSystemVerdict::ExtraRoot),
         ),
     ] {
-        let trust = SystemTrust(super::Backend::Platform(alloc::sync::Arc::new(says)));
+        let trust = trusting(Says, extras);
         let client = ClientConfig::builder(ClientPolicy::public(), Trust::system(&trust))
             .server_name("localhost")
             .build()
@@ -1670,11 +2088,12 @@ fn system_trust_applies_the_rule_in_a_handshake() {
     };
     /// Accepts the server on the path given.
     struct Accepts(Vec<Vec<Vec<u8>>>);
-    impl crate::tls::trust::PathVerifier for Accepts {
-        fn accepted_path(
+    impl PathVerifier for Accepts {
+        fn accepted_path<'a>(
             &self,
-            _: &crate::tls::PeerCertificates<'_>,
-        ) -> Result<AcceptedPath<'_>, VerifierError> {
+            _: &Server<'_>,
+            _: &'a [Extra],
+        ) -> Result<AcceptedPath<'a>, VerifierError> {
             Ok(AcceptedPath::Machine(self.0.clone()))
         }
     }
@@ -1682,9 +2101,7 @@ fn system_trust_applies_the_rule_in_a_handshake() {
     let der = cert.to_der().to_vec();
     let above = root("weak", &self::key(), true, Ku::KEY_CERT_SIGN);
     let path = vec![vec![der.clone(), above.to_der().to_vec()]];
-    let trust = SystemTrust(super::Backend::Platform(alloc::sync::Arc::new(Accepts(
-        path,
-    ))));
+    let trust = trusting(Accepts(path), Vec::new());
     for version in [TLSv1_2, TLSv1_3] {
         let server = ServerConfig::builder(
             ServerPolicy::public(),

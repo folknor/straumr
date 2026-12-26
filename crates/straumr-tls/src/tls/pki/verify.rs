@@ -170,12 +170,11 @@ pub(crate) fn platform_leaf(
 /// with none on it twice.
 #[cfg(feature = "system-trust")]
 pub(crate) fn supplied_path(
-    peer: &crate::tls::PeerCertificates<'_>,
+    server: &crate::system::Server<'_>,
     path: &[Vec<u8>],
     anchor: &super::TrustAnchor,
     issuers: &IssuerPolicy,
     policy: &SignaturePolicy,
-    time: &Time,
 ) -> Result<(), CertificateError> {
     // The anchor comes with the path. A configuration with this trust has no lists.
     let trust = Trust {
@@ -186,12 +185,12 @@ pub(crate) fn supplied_path(
     };
     Verifier::of(
         &trust,
-        CheckTime::At(time),
+        CheckTime::At(server.time().instant()),
         ChainPurpose::Server,
-        peer.judgement,
+        server.judgement(),
     )
-    .with_staples(peer.stapled.ocsp)
-    .verify_chosen(peer.chain().as_slice(), path, anchor)
+    .with_staples(server.staples())
+    .verify_chosen(server.chain().as_slice(), path, anchor)
     .map_err(CertificateError::from)
 }
 

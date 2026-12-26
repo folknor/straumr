@@ -7,12 +7,10 @@
 use super::{
     Extra, PlatformError, PlatformOperation,
     decide::{self, Allowed, Answer, Report, code, trust},
+    machine::{AcceptedPath, PathVerifier, Server},
     staples,
 };
-use crate::tls::{
-    CertificateError, CertificateReason, Error, PeerCertificates, VerifierError,
-    trust::{AcceptedPath, PathVerifier},
-};
+use crate::tls::{CertificateError, CertificateReason, VerifierError};
 use alloc::string::ToString;
 use alloc::vec::Vec;
 use core::{
@@ -67,58 +65,39 @@ fn last_error(operation: PlatformOperation) -> VerifierError {
     PlatformError::failed(operation, Some(code.into()))
 }
 
-pub(super) struct Verifier(Vec<Extra>);
-
-impl Verifier {
-    pub fn new(extras: Vec<Extra>) -> Self {
-        Self(extras)
-    }
-}
+pub(super) struct Verifier;
 
 impl PathVerifier for Verifier {
-    fn accepted_path(
+    fn accepted_path<'a>(
         &self,
-        peer: &PeerCertificates<'_>,
-    ) -> Result<AcceptedPath<'_>, VerifierError> {
-        check(peer, &self.0)
-    }
-
-    fn supplied(&self, cert: &[u8]) -> bool {
-        self.0.iter().any(|extra| extra.der == cert)
+        server: &Server<'_>,
+        extras: &'a [Extra],
+    ) -> Result<AcceptedPath<'a>, VerifierError> {
+        check(server, extras)
     }
 }
 
 /// Ask Windows about the chain a server sent, for its name and time. An
 /// exemption drops the comparison with the name, which Windows is still told.
-fn check<'a>(
-    peer: &PeerCertificates<'_>,
-    extras: &'a [Extra],
-) -> Result<AcceptedPath<'a>, VerifierError> {
-    if !peer.peer_is_server {
-        return Err(Error::InappropriateState.into());
-    }
-    let Some(name) = peer.server_name else {
-        return Err(Error::MissingServerName.into());
-    };
-    let chain = peer.chain.as_slice();
-    decide::check_size(chain)?;
-    let (low, high) = decide::filetime(peer.verification_time)?;
+fn check<'a>(server: &Server<'_>, extras: &'a [Extra]) -> Result<AcceptedPath<'a>, VerifierError> {
+    let chain = server.chain().as_slice();
+    let (low, high) = decide::filetime(server.time());
     let at = windows_sys::Win32::Foundation::FILETIME {
         dwLowDateTime: low,
         dwHighDateTime: high,
     };
-    let mut name = decide::wide(&name.to_string())?;
+    let mut name = decide::wide(&server.name().to_string())?;
     let store = Store::new()?;
     let leaf = store
         .add(&chain[0])?
         .ok_or_else(|| CertificateError::new(CertificateReason::Malformed(None)).at(0))?;
-    if let Some(response) = peer.ocsp_response(0) {
+    if let Some(response) = server.ocsp_response(0) {
         leaf.staple(response)?;
     }
     for (index, der) in chain.iter().enumerate().skip(1) {
         // Servers send all sorts. What Windows cannot read cannot help.
         if let Some(cert) = store.add(der)?
-            && let Some(response) = peer.ocsp_response(index)
+            && let Some(response) = server.ocsp_response(index)
         {
             cert.staple(response)?;
         }
@@ -131,12 +110,12 @@ fn check<'a>(
     }
     let path = Path::build(&store, &leaf, &at)?;
     let report = path.report(path.policy(&mut name, Allowed::default())?)?;
-    let verdict = decide::verdict(&report, extras, peer.name_exempt, |allowed| {
+    let verdict = decide::verdict(&report, extras, server.name_exempt(), |allowed| {
         path.policy(&mut name, allowed)
     })?;
     let supplied = verdict.map_err(|answer| {
         // The answer that decided, which need not be the first one.
-        peer.judgement.system(TlsSystemVerdict::WindowsRefused {
+        server.judgement().system(TlsSystemVerdict::WindowsRefused {
             policy: answer.code,
             status: report.status,
         });

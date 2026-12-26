@@ -13,6 +13,8 @@ pub(crate) use build::{build_tbs_raw, legacy_extensions};
 pub(super) use build::{check_extensions, names_from_strings};
 pub use parse::SanIp;
 pub(super) use parse::parse_general_names;
+#[cfg(feature = "system-trust")]
+pub(crate) use parse::parse_key_usage;
 pub(crate) use parse::{
     CaConstraints, CertFields, ParsedCert, Policies, PolicyLimits, SubjectAltNames, dns_san_name,
 };

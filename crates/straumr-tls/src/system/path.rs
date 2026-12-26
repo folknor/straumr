@@ -1,21 +1,21 @@
 //! What TLS adds to a platform's verdict: checks of the path it accepted. They
 //! can only turn an accept into a refusal, which is final. No system calls, so
 //! that all of it is tested on any host.
+use super::machine::{AcceptedPath, Server};
 use super::{PlatformError, PlatformOperation, staples};
 use crate::signature_registry::{SignaturePolicy, SignatureRefusal, Use, operation, resolve};
 use crate::tls::pki::{TrustAnchor, is_p256, supplied_path};
-use crate::tls::trust::AcceptedPath;
-use crate::tls::{
-    CertificateError, CertificateReason, Error, IssuerPolicy, PeerCertificates, VerifierError,
-};
-use crate::x509::SignatureAlgorithmIdentifier;
+use crate::tls::{CertificateError, CertificateReason, IssuerPolicy, VerifierError};
+use crate::x509::cert::parse_key_usage;
+use crate::x509::extension::Extensions;
+use crate::x509::{KeyUsage, SerialNumber, SignatureAlgorithmIdentifier, oid};
 use alloc::vec::Vec;
-use straumr_crypto::der::Reader;
+use straumr_crypto::der::{Reader, tag};
 use straumr_crypto::keys::AnyPublicKey;
 use straumr_diagnostics::TlsSystemVerdict;
 
-/// Judges the path a platform accepted `peer` on, as
-/// [`PathVerifier`](crate::tls::trust::PathVerifier) gives it.
+/// Judges the path a platform accepted `server` on, as
+/// [`PathVerifier`](super::machine::PathVerifier) gives it.
 ///
 /// Below an anchor that the machine trusts by itself, only what this crate adds is checked.
 /// Below one that the caller supplied it is all that the built-in verifier checks, on this
@@ -28,7 +28,7 @@ use straumr_diagnostics::TlsSystemVerdict;
 /// With a refusal goes word that the platform had accepted, and for whose trust. Whoever looks
 /// into it would search the machine's settings otherwise.
 pub(crate) fn judge(
-    peer: &PeerCertificates<'_>,
+    server: &Server<'_>,
     accepted: &AcceptedPath<'_>,
     issuers: &IssuerPolicy,
     policy: &SignaturePolicy,
@@ -36,31 +36,30 @@ pub(crate) fn judge(
     let (said, verdict) = match accepted {
         AcceptedPath::Machine(path) => (
             TlsSystemVerdict::Trusted,
-            judge_machine(peer, path, issuers, policy),
+            judge_machine(server, path, issuers, policy),
         ),
         AcceptedPath::Supplied { path, anchor } => (
             TlsSystemVerdict::ExtraRoot,
-            judge_supplied(peer, path, anchor, issuers, policy),
+            judge_supplied(server, path, anchor, issuers, policy),
         ),
     };
     if matches!(verdict, Err(VerifierError::Refused(_))) {
-        peer.judgement.system(said);
+        server.judgement().system(said);
     }
     verdict
 }
 
 fn judge_supplied(
-    peer: &PeerCertificates<'_>,
+    server: &Server<'_>,
     path: &[Vec<u8>],
     anchor: &TrustAnchor,
     issuers: &IssuerPolicy,
     policy: &SignaturePolicy,
 ) -> Result<(), VerifierError> {
-    if !leads_to(path, peer.chain().leaf(), anchor) {
+    if !leads_to(path, server.chain().leaf(), anchor) {
         return Err(PlatformError::failed(PlatformOperation::ReadPath, None));
     }
-    let time = peer.verification_time.ok_or(Error::NoVerificationTime)?;
-    Ok(supplied_path(peer, path, anchor, issuers, policy, time)?)
+    Ok(supplied_path(server, path, anchor, issuers, policy)?)
 }
 
 /// Whether `path` is one from `leaf` to `anchor` at all, with no certificate on it twice.
@@ -75,27 +74,24 @@ fn leads_to(path: &[Vec<u8>], leaf: &[u8], anchor: &TrustAnchor) -> bool {
 /// A revocation comes first, wherever in the path, since it says more, and the rule for
 /// issuers last.
 fn judge_machine(
-    peer: &PeerCertificates<'_>,
+    server: &Server<'_>,
     path: &[Vec<Vec<u8>>],
     issuers: &IssuerPolicy,
     policy: &SignaturePolicy,
 ) -> Result<(), VerifierError> {
-    if path.is_empty() || path.iter().any(Vec::is_empty) {
+    let begins = path.first().and_then(|chain| chain.first());
+    if begins.is_none_or(|leaf| leaf != server.chain().leaf()) || path.iter().any(Vec::is_empty) {
         return Err(PlatformError::failed(PlatformOperation::ReadPath, None));
     }
-    let time = peer.verification_time.ok_or(Error::NoVerificationTime)?;
-    let revoked = path
-        .iter()
-        .find_map(|chain| staples::revocation(peer, chain, time, policy));
-    revoked
-        .or_else(|| refused_path(peer, path, issuers, policy))
+    staples::refusal(server, path, policy)
+        .or_else(|| refused_path(server, path, issuers, policy))
         .map_or(Ok(()), |refusal| Err(refusal.into()))
 }
 
 /// Keep the first refusal of each kind so a later bad key still takes
 /// precedence over a bad signature, and either over an issuer restriction.
 fn refused_path(
-    peer: &PeerCertificates<'_>,
+    server: &Server<'_>,
     path: &[Vec<Vec<u8>>],
     issuers: &IssuerPolicy,
     policy: &SignaturePolicy,
@@ -109,22 +105,22 @@ fn refused_path(
             let parts = Parts::of(cert);
             // Only the peer's own leaf is exempt. A Windows trust list's
             // first certificate counts as an authority too.
-            let own = index == 0 && child.is_none() && cert.as_slice() == peer.chain().leaf();
+            let own = index == 0 && child.is_none() && cert.as_slice() == server.chain().leaf();
             if !own {
                 let Some(key) = parts.as_ref().and_then(|p| p.key(policy)) else {
-                    return Some(about(peer, CertificateReason::DisallowedKey, cert));
+                    return Some(about(server, CertificateReason::DisallowedKey, cert));
                 };
                 if issuer.is_none()
                     && is_p256(&key)
                     && !issuers.permits_p256_below(&straumr_crypto::hash::sha256(anchor))
                 {
-                    issuer = Some(about(peer, CertificateReason::P256Issuer, cert));
+                    issuer = Some(about(server, CertificateReason::P256Issuer, cert));
                 }
                 if signature.is_none()
                     && let Some((der, algorithm)) = child
                     && let Some(reason) = refused_signature(algorithm, &key, policy)
                 {
-                    signature = Some(about(peer, reason, der));
+                    signature = Some(about(server, reason, der));
                 }
             }
             child = Some((cert.as_slice(), parts.and_then(|p| p.algorithm())));
@@ -168,9 +164,9 @@ fn refused_signature(
     }
 }
 
-fn about(peer: &PeerCertificates<'_>, reason: CertificateReason, cert: &[u8]) -> CertificateError {
+fn about(server: &Server<'_>, reason: CertificateReason, cert: &[u8]) -> CertificateError {
     let refusal = CertificateError::new(reason);
-    match staples::position(peer.chain().as_slice(), cert) {
+    match staples::position(server.chain().as_slice(), cert) {
         Some(position) => refusal.at(position),
         None => refusal,
     }
@@ -180,35 +176,80 @@ fn about(peer: &PeerCertificates<'_>, reason: CertificateReason, cert: &[u8]) ->
 /// is not read: whether this crate would take it is no question here, since the platform
 /// did. These parts are read as strictly as everywhere in this crate, so an RSA key without
 /// its NULL parameters or a curve spelled out in full is refused.
-struct Parts<'a> {
+///
+/// The elements are only found here. Whoever needs one reads it, and a fault in it is nobody
+/// else's: with a serial number that is odd an issuer still has its key.
+pub(super) struct Parts<'a> {
+    serial: &'a [u8],
     /// As the signed part names it, and as the signature does.
     algorithms: [&'a [u8]; 2],
-    spki: &'a [u8],
+    /// This and the next two as encoded.
+    pub(super) issuer: &'a [u8],
+    pub(super) subject: &'a [u8],
+    pub(super) spki: &'a [u8],
+    /// What comes after the key.
+    rest: Reader<'a>,
 }
 
 impl<'a> Parts<'a> {
-    fn of(cert: &'a [u8]) -> Option<Self> {
+    pub(super) fn of(cert: &'a [u8]) -> Option<Self> {
         let read = || -> Result<Self, straumr_crypto::der::Error> {
             let mut outer = Reader::new(cert).read_sequence()?;
             let mut fields = outer.read_sequence()?;
-            // The version is left out in the first one, and then it is the serial.
-            if fields.read_any()?.0 == VERSION {
+            // The version is left out in the first one.
+            if fields.peek_tag() == Some(tag::context(0)) {
                 fields.read_element()?;
             }
+            let serial = fields.read_element()?;
             let inner = fields.read_element()?;
-            for _issuer_validity_subject in 0..3 {
-                fields.read_element()?;
-            }
+            let issuer = fields.read_element()?;
+            let _validity = fields.read_element()?;
             Ok(Self {
-                spki: fields.read_element()?,
+                serial,
                 algorithms: [inner, outer.read_element()?],
+                issuer,
+                subject: fields.read_element()?,
+                spki: fields.read_element()?,
+                rest: fields,
             })
         };
         read().ok()
     }
 
+    /// Of any length, as in an OCSP response, but not negative.
+    pub(super) fn serial(&self) -> Option<SerialNumber> {
+        SerialNumber::read(&mut Reader::new(self.serial)).ok()
+    }
+
+    /// The key usage, as far as it matters whether `key`, its own, may sign a response or a
+    /// certificate for a responder. That is for ML-DSA, whose standard for certificates has rules
+    /// for it, and for the rest the platform has seen to it. `None` if it cannot be told.
+    pub(super) fn usage_for(&self, key: &AnyPublicKey) -> Option<KeyUsage> {
+        match key {
+            AnyPublicKey::MlDsa(_) => self.usage(),
+            AnyPublicKey::Rsa(_)
+            | AnyPublicKey::RsaPss(..)
+            | AnyPublicKey::Ecdsa(_)
+            | AnyPublicKey::X25519(_) => Some(KeyUsage::Absent),
+        }
+    }
+
+    fn usage(&self) -> Option<KeyUsage> {
+        let mut rest = self.rest.clone();
+        for unique_id in [tag::context_primitive(1), tag::context_primitive(2)] {
+            if rest.peek_tag() == Some(unique_id) {
+                rest.read_element().ok()?;
+            }
+        }
+        let extensions = Extensions::read_last_field(rest, 3).ok()?;
+        match extensions.get(oid::KEY_USAGE) {
+            Some(usage) => parse_key_usage(usage.value).ok(),
+            None => Some(KeyUsage::Absent),
+        }
+    }
+
     /// The key, if it may sign certificates by `policy`.
-    fn key(&self, policy: &SignaturePolicy) -> Option<AnyPublicKey> {
+    pub(super) fn key(&self, policy: &SignaturePolicy) -> Option<AnyPublicKey> {
         policy.key_from_spki(Use::Chain, self.spki).ok()
     }
 
@@ -221,13 +262,10 @@ impl<'a> Parts<'a> {
     }
 }
 
-/// `[0]`, constructed.
-const VERSION: u8 = 0xa0;
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity, oid};
+    use crate::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
     use straumr_crypto::algorithm_oid;
     use straumr_crypto::der::{Oid, encode_bit_string, encode_oid, encode_sequence};
 

@@ -315,13 +315,26 @@ impl SignatureWork {
         });
     }
 
+    /// Tells that the response sent with `entry` could not establish a status.
+    #[cfg(feature = "system-trust")]
+    pub fn staple_skipped(&mut self, entry: usize, cause: straumr_diagnostics::StapleRejection) {
+        self.trail
+            .tell(|judgement, search| Event::TlsStapleSkipped {
+                judgement,
+                search,
+                index: entry,
+                cause,
+            });
+    }
+
     /// How many signatures were checked.
     #[cfg(test)]
     pub fn spent(&self) -> usize {
         VERIFY_LIMITS.signatures - self.remaining
     }
 
-    fn charge(&mut self) -> Result<(), CertificateReason> {
+    /// To be asked before each signature check.
+    pub fn charge(&mut self) -> Result<(), CertificateReason> {
         self.remaining = self
             .remaining
             .checked_sub(1)

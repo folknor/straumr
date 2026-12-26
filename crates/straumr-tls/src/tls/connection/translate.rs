@@ -29,26 +29,6 @@ struct Platform {
     issuers: super::super::IssuerPolicy,
 }
 impl Platform {
-    /// Nobody tells what a verifier of the caller's trusts.
-    fn supplied(&self, _leaf: &[u8]) -> bool {
-        match &self.verifier {
-            PlatformVerifier::Opaque(_) => false,
-            #[cfg(feature = "system-trust")]
-            PlatformVerifier::System(verifier) => verifier.supplied(_leaf),
-        }
-    }
-    fn ask(&self, peer: &super::super::PeerCertificates<'_>) -> Result<(), VerifierError> {
-        let explained = |answer| self.explained(peer.chain.leaf(), answer);
-        match &self.verifier {
-            PlatformVerifier::Opaque(verifier) => verifier.verify(peer).map_err(explained),
-            #[cfg(feature = "system-trust")]
-            PlatformVerifier::System(verifier) => {
-                let path = verifier.accepted_path(peer).map_err(explained)?;
-                // This says itself what is wrong.
-                crate::system::judge(peer, &path, &self.issuers, &self.policy)
-            }
-        }
-    }
     /// The answer of a verifier that cannot say that a leaf signed itself. Look at the
     /// certificate then, but only for an answer that is about the chain as a whole or about
     /// its leaf, and that says no more than that the issuer is unknown.
@@ -75,19 +55,33 @@ impl CertificateVerifier for Platform {
     }
     fn verify(&self, peer: &super::super::PeerCertificates<'_>) -> Result<(), VerifierError> {
         let leaf = peer.chain.leaf();
-        // Not reached: `Connection::client` refuses a configuration that needs
-        // a name and has none, before there is a server to ask about. It would
-        // be the fault of that configuration and never the certificate's.
-        let Some(name) = peer.server_name else {
-            return Err(Error::MissingServerName.into());
+        let check = |exempt| {
+            if exempt {
+                NameCheck::Exempt
+            } else {
+                NameCheck::Required
+            }
         };
-        let check = if peer.name_exempt {
-            NameCheck::Exempt
-        } else {
-            NameCheck::Required
-        };
-        super::super::pki::platform_leaf(leaf, name, check, self.supplied(leaf))?;
-        self.ask(peer)
+        let explained = |answer| self.explained(leaf, answer);
+        match &self.verifier {
+            PlatformVerifier::Opaque(verifier) => {
+                // Not reached without one: `Connection::client` refuses a configuration that
+                // needs a name and has none. It is never the fault of the certificate.
+                let name = peer.server_name.ok_or(Error::MissingServerName)?;
+                // Nobody tells what a verifier of the caller's trusts.
+                super::super::pki::platform_leaf(leaf, name, check(peer.name_exempt), false)?;
+                verifier.verify(peer).map_err(explained)
+            }
+            #[cfg(feature = "system-trust")]
+            PlatformVerifier::System(machine) => {
+                let server = crate::system::Server::of(peer)?;
+                let (check, supplied) = (check(server.name_exempt()), machine.supplied(leaf));
+                super::super::pki::platform_leaf(leaf, server.name(), check, supplied)?;
+                let path = machine.accepted_path(&server).map_err(explained)?;
+                // This says itself what is wrong.
+                crate::system::judge(&server, &path, &self.issuers, &self.policy)
+            }
+        }
     }
 }
 

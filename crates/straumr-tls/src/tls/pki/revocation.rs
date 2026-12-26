@@ -19,7 +19,7 @@ use super::error::{CertificateReason, Fault, OcspRefusal, SignatureFault};
 use super::search::CheckTime;
 use super::store::RootCertStore;
 use crate::x509::{
-    KeyPurpose, KeyUsage, VerifiedStaple,
+    KeyPurpose, KeyUsage, SerialNumber, VerifiedStaple,
     cert::{CaRole, CertFields, ParsedCert},
     limits::VERIFY_LIMITS,
     ocsp::{Embedded, OcspCheckError},
@@ -79,14 +79,11 @@ impl OcspResponse {
         issuer: &Certificate,
         opts: &OcspCheckOptions<'_>,
     ) -> Result<OcspCertStatus, OcspCheckError> {
-        self.check_with_issuer(
-            leaf,
-            issuer.subject_der()?,
-            issuer.spki_der()?,
-            Some(issuer),
-            opts,
-        )
-        .map(|verified| verified.status)
+        let mut pair = Pair::of(leaf, issuer.subject_der()?, issuer.spki_der()?, opts)?;
+        if matches!(pair.key, AnyPublicKey::MlDsa(_)) {
+            pair.usage = issuer.key_usage()?;
+        }
+        Ok(self.check_with_allowance(&pair, opts)?.status)
     }
 
     /// [`check_for_cert_with_options`](Self::check_for_cert_with_options)
@@ -114,67 +111,48 @@ impl OcspResponse {
         issuer_spki_der: &[u8],
         opts: &OcspCheckOptions<'_>,
     ) -> Result<VerifiedStaple, OcspCheckError> {
-        self.check_with_issuer(leaf, issuer_name_der, issuer_spki_der, None, opts)
+        let pair = Pair::of(leaf, issuer_name_der, issuer_spki_der, opts)?;
+        self.check_with_allowance(&pair, opts)
     }
 
-    fn check_with_issuer(
+    /// A check by itself, with all that may be spent on one.
+    fn check_with_allowance(
         &self,
-        leaf: &Certificate,
-        issuer_name_der: &[u8],
-        issuer_spki_der: &[u8],
-        issuer: Option<&Certificate>,
+        pair: &Pair<'_>,
         opts: &OcspCheckOptions<'_>,
     ) -> Result<VerifiedStaple, OcspCheckError> {
-        // Read and admitted by the same policy that judges the chain, so a
-        // lowered RSA floor that verifies the chain also reads its issuer
-        // here.
-        let issuer_key = opts.policy.key_from_spki(Use::Chain, issuer_spki_der)?;
-        let usage = match (&issuer_key, issuer) {
-            (AnyPublicKey::MlDsa(_), Some(cert)) => cert.key_usage()?,
-            // For any other key the caller has established the usage, as it has to for an
-            // issuer without a certificate.
-            (AnyPublicKey::MlDsa(_), None)
-            | (
-                AnyPublicKey::Rsa(_)
-                | AnyPublicKey::RsaPss(..)
-                | AnyPublicKey::Ecdsa(_)
-                | AnyPublicKey::X25519(_),
-                _,
-            ) => KeyUsage::Absent,
-        };
-        // The issuer's name as the certificate has it, for the `CertID` and beside
-        // the other for the signer. A platform can pair two certificates whose
-        // names are equal and encoded differently.
-        let issuer_name = leaf.issuer_der()?;
         let mut left = VERIFY_LIMITS.signatures;
-        let mut charge = || {
+        self.check_pair(pair, opts, || {
             left = left.checked_sub(1).ok_or(OcspCheckError::SignatureLimit)?;
             Ok(())
-        };
+        })
+    }
+
+    /// The check of a response about the lower one of `pair`. `charge` is asked before each
+    /// signature check and says [`OcspCheckError::SignatureLimit`] if there may be no more. That
+    /// ends the check, whoever else could have signed.
+    pub(super) fn check_pair(
+        &self,
+        pair: &Pair<'_>,
+        opts: &OcspCheckOptions<'_>,
+        mut charge: impl FnMut() -> Result<(), OcspCheckError>,
+    ) -> Result<VerifiedStaple, OcspCheckError> {
         let mut signer = Err(OcspCheckError::ResponderId);
-        for candidate in self.signers(&[issuer_name_der, issuer_name], issuer_spki_der)? {
-            signer = issuer_usage(&issuer_key, usage, candidate.is_some())
+        for candidate in self.signers(&[pair.subject, pair.issuer_name], pair.spki)? {
+            signer = issuer_usage(&pair.key, pair.usage, candidate.is_some())
                 .and_then(|()| {
-                    authenticate(
-                        self,
-                        candidate,
-                        issuer_name_der,
-                        &issuer_key,
-                        opts,
-                        &mut charge,
-                    )
+                    authenticate(self, candidate, pair.subject, &pair.key, opts, &mut charge)
                 })
                 .map(|cert| match cert {
                     None => OcspSigner::Issuer,
                     Some(cert) => OcspSigner::Delegated(cert.into_certificate()),
                 });
-            if signer.is_ok() {
+            if matches!(signer, Ok(_) | Err(OcspCheckError::SignatureLimit)) {
                 break;
             }
         }
         let signer = signer?;
-        let serial = leaf.serial_number()?;
-        let status = self.checked_status(&serial, issuer_name, issuer_spki_der, opts)?;
+        let status = self.checked_status(&pair.serial, pair.issuer_name, pair.spki, opts)?;
         Ok(VerifiedStaple { status, signer })
     }
 
@@ -208,6 +186,45 @@ impl OcspResponse {
             issuer,
             &OcspCheckOptions::new(&policy, now).with_nonce(expected_nonce),
         )
+    }
+}
+
+/// What a response is checked by: of a certificate what tells it from others, and of the one
+/// that issued it what verifies. Nothing else in the two certificates matters here.
+pub(crate) struct Pair<'a> {
+    pub(crate) serial: SerialNumber,
+    /// The issuer's name as the certificate has it, for the `CertID` and beside the other for
+    /// the signer. A platform can pair two certificates whose names are equal and encoded
+    /// differently.
+    pub(crate) issuer_name: &'a [u8],
+    /// The issuer's name as its own certificate has it, which one for a responder repeats.
+    pub(crate) subject: &'a [u8],
+    /// The `SubjectPublicKeyInfo` of the issuer as encoded, since a `CertID` hashes that.
+    pub(crate) spki: &'a [u8],
+    /// The key in it, admitted by the policy for chains.
+    pub(crate) key: AnyPublicKey,
+    /// Of the issuer. It counts for ML-DSA alone. For any other key whoever paired the two has
+    /// established it, and `Absent` will do.
+    pub(crate) usage: KeyUsage,
+}
+
+impl<'a> Pair<'a> {
+    fn of(
+        cert: &'a Certificate,
+        subject: &'a [u8],
+        spki: &'a [u8],
+        opts: &OcspCheckOptions<'_>,
+    ) -> Result<Self, OcspCheckError> {
+        Ok(Self {
+            // By the policy that judges the chain, so a lowered RSA floor that verifies the
+            // chain also reads its issuer here.
+            key: opts.policy.key_from_spki(Use::Chain, spki)?,
+            issuer_name: cert.issuer_der()?,
+            serial: cert.serial_number()?,
+            subject,
+            spki,
+            usage: KeyUsage::Absent,
+        })
     }
 }
 

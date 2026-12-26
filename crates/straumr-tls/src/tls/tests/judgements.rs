@@ -48,6 +48,7 @@ fn judgement_of(event: &Event) -> u64 {
         | Event::TlsDetailOmitted { judgement, .. }
         | Event::TlsPathRejected { judgement, .. }
         | Event::TlsPeerRefused { judgement, .. }
+        | Event::TlsStapleSkipped { judgement, .. }
         | Event::TlsSystemVerdict { judgement, .. } => judgement,
         other => panic!("{other:?}"),
     }

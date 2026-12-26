@@ -17,7 +17,7 @@ pub struct Time {
 
 impl Time {
     /// Unix timestamp of 9999-12-31 23:59:59 UTC.
-    #[cfg(any(test, all(feature = "system-trust", target_os = "macos")))]
+    #[cfg(any(test, feature = "system-trust"))]
     pub(crate) const LAST_UTC_SECOND: u64 = 253_402_300_799;
 
     /// A known UTC calendar date.

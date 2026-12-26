@@ -1,17 +1,14 @@
 //! Trust from the platform verifier or an installed root bundle.
 #[cfg(not(any(windows, target_os = "macos")))]
 use crate::tls::RootCertStore;
-use crate::tls::{
-    StoreError, Trust,
-    pki::TrustAnchor,
-    trust::{PathVerifier, PlatformVerifier},
-};
+use crate::tls::{StoreError, Trust, pki::TrustAnchor, trust::PlatformVerifier};
 use crate::x509::{Certificate, Validity};
 use alloc::{sync::Arc, vec::Vec};
 use std::io;
 
 #[cfg(any(windows, test))]
 mod decide;
+mod machine;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(any(target_os = "macos", test))]
@@ -21,6 +18,7 @@ mod staples;
 #[cfg(windows)]
 mod windows;
 
+pub(crate) use machine::{Machine, Server};
 pub(crate) use path::judge;
 
 /// Server trust as this machine is set up, for one line on every platform:
@@ -93,7 +91,7 @@ enum Backend {
             reason = "Only native verifier targets construct this backend"
         )
     )]
-    Platform(Arc<dyn PathVerifier>),
+    Platform(Arc<Machine>),
     #[cfg(not(any(windows, target_os = "macos")))]
     BuiltIn {
         /// With at least one anchor, or loading them has failed.
@@ -131,13 +129,13 @@ impl SystemTrust {
     pub fn with_extra_roots(roots: impl IntoIterator<Item = Vec<u8>>) -> io::Result<Self> {
         #[cfg(windows)]
         {
-            let verifier = windows::Verifier::new(platform_extras(roots)?);
-            Ok(Self(Backend::Platform(Arc::new(verifier))))
+            let machine = Machine::new(windows::Verifier, platform_extras(roots)?);
+            Ok(Self(Backend::Platform(Arc::new(machine))))
         }
         #[cfg(target_os = "macos")]
         {
-            let verifier = macos::Verifier(platform_extras(roots)?);
-            Ok(Self(Backend::Platform(Arc::new(verifier))))
+            let machine = Machine::new(macos::Verifier, platform_extras(roots)?);
+            Ok(Self(Backend::Platform(Arc::new(machine))))
         }
         #[cfg(not(any(windows, target_os = "macos")))]
         Self::built_in(roots, RootCertStore::add_native_roots_reporting)
@@ -182,8 +180,8 @@ impl Trust {
     /// Authenticate the server as this machine would.
     pub fn system(trust: &SystemTrust) -> Self {
         match &trust.0 {
-            Backend::Platform(verifier) => {
-                Self::delegate(PlatformVerifier::System(Arc::clone(verifier)))
+            Backend::Platform(machine) => {
+                Self::delegate(PlatformVerifier::System(Arc::clone(machine)))
             }
             #[cfg(not(any(windows, target_os = "macos")))]
             Backend::BuiltIn { roots, .. } => Self::installed(roots.clone()),
@@ -192,10 +190,16 @@ impl Trust {
 }
 
 /// A root the caller supplied.
-#[cfg(any(windows, target_os = "macos", test))]
-struct Extra {
+pub(crate) struct Extra {
     der: Vec<u8>,
     /// Whether it may issue, and the limits it sets for what is below it.
+    #[cfg_attr(
+        not(any(windows, target_os = "macos", test)),
+        expect(
+            dead_code,
+            reason = "Only a verifier that accepts a path below it asks for its limits"
+        )
+    )]
     anchor: TrustAnchor,
     #[cfg(any(target_os = "macos", test))]
     validity: Validity,
@@ -296,10 +300,6 @@ pub enum PlatformOperation {
     CertSetCertificateContextProperty,
     /// CertVerifyCertificateChainPolicy.
     CertVerifyCertificateChainPolicy,
-    /// The verification time as a CFDate.
-    DateRange,
-    /// The verification time as a FILETIME.
-    FileTime,
     /// A length as a DWORD.
     Length,
     /// Reading the CERT_CHAIN_CONTEXT.
@@ -330,6 +330,8 @@ pub enum PlatformOperation {
     SecTrustSetVerifyDate,
     /// The server name as a wide string.
     ServerName,
+    /// The verification time, which has to be between 1970 and the end of 9999.
+    VerificationTime,
 }
 
 impl core::fmt::Display for PlatformOperation {
@@ -347,8 +349,6 @@ impl core::fmt::Display for PlatformOperation {
             Self::CertOpenStore => "CertOpenStore",
             Self::CertSetCertificateContextProperty => "CertSetCertificateContextProperty",
             Self::CertVerifyCertificateChainPolicy => "CertVerifyCertificateChainPolicy",
-            Self::DateRange => "the verification time as a CFDate",
-            Self::FileTime => "the verification time as a FILETIME",
             Self::Length => "a length as a DWORD",
             Self::ReadChain => "reading the CERT_CHAIN_CONTEXT",
             Self::ReadPath => "reading the path the system chose",
@@ -366,6 +366,7 @@ impl core::fmt::Display for PlatformOperation {
             Self::SecTrustSetOCSPResponse => "SecTrustSetOCSPResponse",
             Self::SecTrustSetVerifyDate => "SecTrustSetVerifyDate",
             Self::ServerName => "the server name as a wide string",
+            Self::VerificationTime => "the verification time",
         })
     }
 }
@@ -400,8 +401,8 @@ impl PlatformError {
 impl core::fmt::Display for PlatformError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self.operation {
-            PlatformOperation::FileTime | PlatformOperation::DateRange => {
-                f.write_str("the verification time is outside the system's range")?;
+            PlatformOperation::VerificationTime => {
+                f.write_str("the verification time is not between 1970 and the end of 9999")?;
             }
             PlatformOperation::ServerName => {
                 f.write_str("the server name cannot be handed to the system")?;

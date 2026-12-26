@@ -1,7 +1,8 @@
 //! What to make of an answer from Windows. No system calls, so that all of it
 //! is tested on any host.
+use super::machine::CheckedTime;
 use super::{Extra, PlatformError, PlatformOperation};
-use crate::tls::{AlertDescription, CertificateError, CertificateReason, Error, VerifierError};
+use crate::tls::{AlertDescription, CertificateError, CertificateReason, VerifierError};
 use alloc::vec::Vec;
 
 /// Values from winerror.h. `windows.rs` compares them with the real ones.
@@ -161,27 +162,18 @@ pub(super) fn malformed(code: u32) -> bool {
         && code != code::ASN1_MEMORY
 }
 
-/// The limits of the built-in verifier, before anything is copied.
-pub(super) fn check_size(chain: &[Vec<u8>]) -> Result<(), CertificateError> {
-    Ok(crate::tls::pki::check_chain_size(chain)?)
-}
-
 /// The instant of the configured clock as the words of a Windows FILETIME, low
-/// first: 100 ns ticks since 1601-01-01 UTC.
-pub(super) fn filetime(time: Option<&crate::x509::Time>) -> Result<(u32, u32), VerifierError> {
+/// first: 100 ns ticks since 1601-01-01 UTC. Those of the last second of 9999 fit the
+/// signed number that Windows reads them as.
+pub(super) fn filetime(time: CheckedTime<'_>) -> (u32, u32) {
     const FROM_1601: u64 = 11_644_473_600;
     const TICKS: u64 = 10_000_000;
-    let failed = || PlatformError::failed(PlatformOperation::FileTime, None);
-    let time = time.ok_or(Error::NoVerificationTime)?;
-    let unix = time.to_unix_checked().ok_or_else(failed)?;
-    let ticks = unix
-        .checked_add(FROM_1601)
-        .and_then(|secs| secs.checked_mul(TICKS))
-        .filter(|ticks| i64::try_from(*ticks).is_ok())
-        .ok_or_else(failed)?;
-    let low = u32::try_from(ticks & 0xFFFF_FFFF).map_err(|_| failed())?;
-    let high = u32::try_from(ticks >> 32).map_err(|_| failed())?;
-    Ok((low, high))
+    const _: () = assert!(
+        (crate::x509::Time::LAST_UTC_SECOND + FROM_1601) * TICKS <= i64::MAX.cast_unsigned()
+    );
+    let ticks = (time.unix() + FROM_1601) * TICKS;
+    let [a, b, c, d, high @ ..] = ticks.to_le_bytes();
+    (u32::from_le_bytes([a, b, c, d]), u32::from_le_bytes(high))
 }
 
 /// The name as a NUL-terminated wide string. It arrives normalised, so a

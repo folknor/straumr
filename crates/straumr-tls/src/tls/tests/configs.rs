@@ -462,16 +462,7 @@ fn the_private_profile_has_no_exceptions() {
 /// The verifier of a machine, which nobody asks here.
 #[cfg(feature = "system-trust")]
 fn native() -> crate::tls::trust::PlatformVerifier {
-    struct Machine;
-    impl crate::tls::trust::PathVerifier for Machine {
-        fn accepted_path(
-            &self,
-            _: &crate::tls::PeerCertificates<'_>,
-        ) -> Result<crate::tls::trust::AcceptedPath<'_>, crate::tls::VerifierError> {
-            Err(AlertDescription::InternalError.into())
-        }
-    }
-    crate::tls::trust::PlatformVerifier::System(Arc::new(Machine))
+    crate::tls::trust::PlatformVerifier::System(Arc::new(crate::system::Machine::unasked()))
 }
 
 /// What a verifier in place of the built-in one can stand beside. It decides about the

@@ -2,12 +2,10 @@
 #![allow(unsafe_code)]
 use super::{
     Extra, PlatformError, PlatformOperation,
+    machine::{AcceptedPath, PathVerifier, Server},
     macos_decide::{self, Evaluation},
 };
-use crate::tls::{
-    CertificateError, CertificateReason, Error, PeerCertificates, VerifierError,
-    trust::{AcceptedPath, PathVerifier},
-};
+use crate::tls::{CertificateError, CertificateReason, VerifierError};
 use alloc::string::ToString;
 use alloc::vec::Vec;
 use core::{
@@ -344,45 +342,38 @@ impl Drop for Owned {
     }
 }
 
-pub(super) struct Verifier(pub(super) Vec<Extra>);
+pub(super) struct Verifier;
 
 impl PathVerifier for Verifier {
-    fn accepted_path(
+    fn accepted_path<'a>(
         &self,
-        peer: &PeerCertificates<'_>,
-    ) -> Result<AcceptedPath<'_>, VerifierError> {
-        crate::tls::pki::check_chain_size(peer.chain.as_slice()).map_err(CertificateError::from)?;
-        if !peer.peer_is_server {
-            return Err(Error::InappropriateState.into());
-        }
-        let name = peer
-            .server_name
-            .ok_or(Error::MissingServerName)?
-            .to_string();
-        let time = peer.verification_time.ok_or(Error::NoVerificationTime)?;
-        let seconds = time
-            .to_unix_checked()
-            // All seconds through year 9999 are exactly representable.
-            .filter(|secs| *secs <= crate::x509::Time::LAST_UTC_SECOND)
-            .map(|secs| secs as f64)
-            .ok_or_else(|| failed(PlatformOperation::DateRange))?;
-        let leaf = peer.chain.leaf();
-        let mut certs = Vec::with_capacity(peer.chain.as_slice().len());
+        server: &Server<'_>,
+        extras: &'a [Extra],
+    ) -> Result<AcceptedPath<'a>, VerifierError> {
+        let sent = server.chain().as_slice();
+        let leaf = server.chain().leaf();
+        let time = server.time();
+        let mut certs = Vec::with_capacity(sent.len());
         certs.push(
             certificate(leaf)?
                 .ok_or_else(|| CertificateError::new(CertificateReason::Malformed(None)).at(0))?,
         );
         // Servers send all sorts. What macOS cannot read cannot help.
-        let intermediates = peer.chain.as_slice().iter().skip(1);
+        let intermediates = sent.iter().skip(1);
         for der in intermediates {
             certs.extend(certificate(der)?);
         }
         let certs = Owned::array(&certs)?;
-        let (given, anchors): (Vec<_>, Vec<_>) =
-            macos_decide::anchors(&self.0, leaf, time, extra_certificate, settings_status)?
-                .into_iter()
-                .unzip();
-        let hostname = Owned::string(&name)?;
+        let (given, anchors): (Vec<_>, Vec<_>) = macos_decide::anchors(
+            extras,
+            leaf,
+            time.instant(),
+            extra_certificate,
+            settings_status,
+        )?
+        .into_iter()
+        .unzip();
+        let hostname = Owned::string(&server.name().to_string())?;
         // SAFETY: every call receives live objects of the indicated types.
         unsafe {
             let policy = Owned::created(SecPolicyCreateSSL(1, hostname.get()))
@@ -392,16 +383,19 @@ impl PathVerifier for Verifier {
             succeeded(PlatformOperation::SecTrustCreateWithCertificates, status)?;
             let trust = Owned::created(trust)
                 .ok_or_else(|| failed(PlatformOperation::SecTrustCreateWithCertificates))?;
-            let date = Owned::created(CFDateCreate(NULL, seconds - CF_EPOCH_UNIX_SECONDS))
-                .ok_or_else(|| failed(PlatformOperation::CFDateCreate))?;
+            let date = Owned::created(CFDateCreate(
+                NULL,
+                time.unix() as f64 - CF_EPOCH_UNIX_SECONDS,
+            ))
+            .ok_or_else(|| failed(PlatformOperation::CFDateCreate))?;
             succeeded(
                 PlatformOperation::SecTrustSetVerifyDate,
                 SecTrustSetVerifyDate(trust.get(), date.get()),
             )?;
             // One response or an array of them. Which certificate each is about
             // it says itself.
-            let staples = (0..peer.chain.as_slice().len())
-                .filter_map(|index| peer.ocsp_response(index))
+            let staples = (0..sent.len())
+                .filter_map(|index| server.ocsp_response(index))
                 .map(Owned::data)
                 .collect::<Result<Vec<_>, _>>()?;
             if !staples.is_empty() {
@@ -423,17 +417,13 @@ impl PathVerifier for Verifier {
                 )?;
             }
             macos_decide::verdict(
-                peer.judgement,
+                server.judgement(),
                 evaluate(&trust),
-                peer.name_exempt,
+                server.name_exempt(),
                 || without_the_name(&trust, leaf),
                 || recorded(&trust),
             )?;
             Ok(macos_decide::accepted(evaluated(&trust)?, &given))
         }
-    }
-
-    fn supplied(&self, cert: &[u8]) -> bool {
-        self.0.iter().any(|extra| extra.der == cert)
     }
 }
