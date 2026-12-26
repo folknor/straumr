@@ -529,7 +529,7 @@ impl ProxyConnector {
     /// refused logins and of proxies that are down. The latter outlives a
     /// connection and is shared by every clone, so the clock has to as well.
     ///
-    /// Through an [`HttpConnector`](crate::HttpConnector) a connection runs on
+    /// Through an `HttpConnector` a connection runs on
     /// the clock of the HTTP client or the WebSocket dialer that asks for it,
     /// this connector's own time limit included.
     pub fn new_with_clock(resolver: Resolver, clock: Arc<dyn Clock>) -> Self {
@@ -559,7 +559,7 @@ impl ProxyConnector {
         }
     }
     /// Make every lookup and every connection of this connector through `network`, also
-    /// under an [`HttpConnector`](crate::HttpConnector). See [`Network`] for what that
+    /// under an `HttpConnector`. See [`Network`] for what that
     /// covers. What is known of refused logins and of proxies that are down begins anew,
     /// since it was found out on another network. The resolver stays the same.
     ///
@@ -588,7 +588,7 @@ impl ProxyConnector {
     }
     /// Idle time before TCP probes the peer, 60 seconds by default. `None` and
     /// [`Duration::MAX`] leave it to the system. Any other time is rounded and
-    /// capped as in [`Config::tcp_keepalive`](straumr_http::Config::tcp_keepalive).
+    /// capped as in `Config::tcp_keepalive` of straumr-http.
     /// An HTTP client's own setting takes precedence.
     pub fn with_keepalive(mut self, keepalive: Option<Duration>) -> Self {
         self.keepalive = keepalive;

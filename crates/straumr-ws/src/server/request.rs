@@ -308,7 +308,7 @@ impl ServerHandshake {
     /// layer: `Ok(None)` until the blank line ending the head has arrived,
     /// then the handshake and how many bytes were taken. Those after them
     /// are the connection's first frames: feed them to the
-    /// [`Connection`](crate::Connection).
+    /// [`Connection`].
     ///
     /// Empty lines before the request are skipped, as an HTTP server does
     /// (RFC 9112 section 2.2). They are among the bytes taken. Together with

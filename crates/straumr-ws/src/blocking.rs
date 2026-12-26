@@ -63,7 +63,7 @@
 //! So put a socket that has timeouts into a [`TimedSocket`], with a blocking
 //! `straumr_tls::TlsStream` over that if there is one. Its timeouts hold, and it survives
 //! them. A read whose timeout passes also says that no message had come, which the
-//! [`Keepalive`](crate::Keepalive) goes by. TLS sends before it reads, and only over a
+//! [`Keepalive`] goes by. TLS sends before it reads, and only over a
 //! `TimedSocket`, or a transport with `straumr_time::Waits`, does it look for input if there is no
 //! room for that. Over anything else a peer that takes nothing can be taken for one that is
 //! silent. The stream that `dial` returns keeps its timeouts too, and reads whether or not there is
@@ -83,7 +83,7 @@
 //!
 //! ## Timers
 //!
-//! The [`Keepalive`](crate::Keepalive), the time to close and the
+//! The [`Keepalive`], the time to close and the
 //! [write timeout](Connection::with_write_timeout) run while a call waits. A
 //! [`read`](WebSocket::read) sends its Pings and goes on waiting, and none of them needs a timeout
 //! on the stream. A read timeout is for a call that is to return before anything comes. A Ping
@@ -885,7 +885,7 @@ impl<S: Read + Write> WebSocket<S> {
     /// [`Error::Closed`] once the closing handshake is complete;
     /// [`Error::Protocol`] when the connection failed (its Close frame was
     /// written if it could be) or a timeout of the
-    /// [`Keepalive`](crate::Keepalive) passed; [`Error::Io`], after which the
+    /// [`Keepalive`] passed; [`Error::Io`], after which the
     /// connection is gone unless [`Error::is_timeout`] says otherwise.
     ///
     /// # Examples
@@ -1086,7 +1086,7 @@ impl<S: Read + Write> WebSocket<S> {
     /// `Read + Write`, so its owner has to: over TLS with a `close_notify`.
     ///
     /// It lasts for the close timeout at most
-    /// ([`Keepalive::DEFAULT_CLOSE_TIMEOUT`](crate::Keepalive::DEFAULT_CLOSE_TIMEOUT) by default),
+    /// ([`Keepalive::DEFAULT_CLOSE_TIMEOUT`] by default),
     /// see [Timers](self#timers). If the stream has a timeout of its own, call this again after
     /// each [`Error::is_timeout`]. The first other error ends it.
     ///
@@ -1144,7 +1144,7 @@ impl<S: Punctual> WebSocket<S> {
     /// that comes only then can still be answered with a reset.
     ///
     /// All of it has the close timeout
-    /// ([`Keepalive::DEFAULT_CLOSE_TIMEOUT`](crate::Keepalive::DEFAULT_CLOSE_TIMEOUT) by default).
+    /// ([`Keepalive::DEFAULT_CLOSE_TIMEOUT`] by default).
     /// A peer that has answered the Close and then does not end the stream takes that long, and is
     /// no error. Neither is one that ends it without a `close_notify` behind its Close. If the stream has a
     /// timeout of its own, call this again after each [`Error::is_timeout`]. Any other error is

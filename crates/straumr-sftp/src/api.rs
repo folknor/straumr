@@ -243,8 +243,8 @@ macro_rules! shared_methods {
         /// Write all of `data` to an open file.
         ///
         /// It is sent in chunks, one after the other. If a later one fails the
-        /// error is [`Error::PartialWrite`] with the number of bytes confirmed, or
-        /// [`Error::Unconfirmed`], which has it too. A server can refuse a chunk
+        /// error is [`PartialWrite`](crate::Error::PartialWrite) with the number of
+        /// bytes confirmed, or [`Unconfirmed`](crate::Error::Unconfirmed), which has it too. A server can refuse a chunk
         /// after writing the beginning of it.
         pub $($async)? fn write_at(
             &mut self,
@@ -369,7 +369,7 @@ macro_rules! shared_methods {
         /// [`Sftp::interrupted_upload`]
         /// tells what is left. If the connection is lost during the rename, or
         /// the server refuses it and then has no temporary file to remove, the
-        /// error is [`Error::CommitUnknown`]. With any other error the rename was
+        /// error is [`CommitUnknown`](crate::Error::CommitUnknown). With any other error the rename was
         /// not sent, or the server reported that it failed.
         pub $($async)? fn upload_atomic(
             &mut self,
@@ -389,7 +389,7 @@ macro_rules! shared_methods {
         ///
         /// Nobody can ask for dropped changes after this. If any of those that
         /// [`Sftp::take_dropped_changes`] would give was not made, or may not
-        /// have been, the error is [`Error::Unsettled`] and has them all. A
+        /// have been, the error is [`Unsettled`](crate::Error::Unsettled) and has them all. A
         /// dropped atomic upload counts only if its outcome is not known or its
         /// temporary file is still there. Success means that each was published
         /// or undone, not which: ask before closing, after a call that asks the

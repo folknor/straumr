@@ -361,7 +361,7 @@ impl ClientHandshake {
     ///
     /// # Errors
     ///
-    /// [`WsError::RandomUnavailable`](crate::WsError::RandomUnavailable).
+    /// [`WsError::RandomUnavailable`].
     ///
     /// # Examples
     ///

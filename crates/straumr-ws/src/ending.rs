@@ -171,7 +171,9 @@ enum Delivery {
     Reading,
     /// No more parsing. Hold the outcome across pending writes and shutdown.
     Last(Result<Message, Error>),
-    /// One remaining error at most, including a failed echo or shutdown.
+    /// One remaining error at most, including a failed echo or shutdown. It stays here
+    /// while [`finish`](Driver::finish) or [`end`](Driver::end) tears the stream down, so a
+    /// receive can still tell it if that call is given up.
     Ended(Option<Error>),
 }
 
@@ -216,8 +218,6 @@ pub(crate) struct Driver {
     /// The stream was lost after the last delivery, with work left for `finish`,
     /// which still has to tell.
     cut_short: Option<Arc<io::Error>>,
-    /// The first failure of the closing handshake, kept while [`end`](Self::end) goes on.
-    failed: Option<Error>,
 }
 
 impl Driver {
@@ -237,7 +237,6 @@ impl Driver {
             expired: false,
             finished: false,
             cut_short: None,
-            failed: None,
         }
     }
 
@@ -757,7 +756,10 @@ impl Driver {
                     Err(Request::Shutdown)
                 }
             }
-            Some(Poll::Ready(Err(e))) if !self.gone => Ok(Err(over(e).into())),
+            Some(Poll::Ready(Err(e))) if !self.gone => {
+                self.give_up_shutdown();
+                Ok(Err(over(e).into()))
+            }
             // A TLS stream repeats the end it found to whoever closes it.
             Some(Poll::Ready(_)) => {
                 self.shut = true;
@@ -766,9 +768,17 @@ impl Driver {
         }
     }
 
-    /// Consume the receiver's remaining outcomes, then drain unread stream
-    /// bytes until EOF or expiry. A blocking caller owns transport teardown.
-    pub(crate) fn finish(&mut self, now: Duration, turn: &mut Attempts) -> Step<()> {
+    /// The end cannot be said to the peer any more. It is not tried again, and nobody
+    /// waits for an answer to it.
+    fn give_up_shutdown(&mut self) {
+        self.shut = true;
+        self.read_done = true;
+    }
+
+    /// The closing handshake, up to its outcome. What it failed with is held in
+    /// [`Delivery::Ended`], for [`told`](Self::told). An error returned from here has
+    /// settled nothing: the Close was refused, or a blocking stream timed out.
+    fn handshake(&mut self, now: Duration, turn: &mut Attempts) -> Step<()> {
         if self.sendable(now).is_ok() {
             if let Err(e) = self.conn.close(CloseCode::NORMAL, "") {
                 return Ok(Err(Error::refused(e)));
@@ -785,50 +795,68 @@ impl Driver {
             && !self.close_out
             && self.abandoned.is_none()
             && let Err(e) = self.drain(now, turn)?
-            && !matches!(self.abandoned, Some(Abandoned::Deadline))
+            && e.is_timeout()
         {
             return Ok(Err(e));
         }
-        loop {
+        while !matches!(self.delivery, Delivery::Ended(Some(_))) {
             match self.receive(now, turn, Connection::poll_close_search, drop)? {
                 Ok(()) => {}
                 Err(Error::Closed) => break,
-                Err(e) => return Ok(Err(e)),
+                Err(e) if e.is_timeout() => return Ok(Err(e)),
+                Err(e) => self.delivery = Delivery::Ended(Some(e)),
             }
         }
-        if let Some(e) = self.cut_short.take() {
-            return Ok(Err(Error::Io(e)));
+        // A blocking timeout can have left the Close of a failure to retry.
+        if self.pending()
+            && self.abandoned.is_none()
+            && let Err(e) = self.drain(now, turn)?
+            && e.is_timeout()
+        {
+            return Ok(Err(e));
+        }
+        Ok(Ok(()))
+    }
+
+    /// The first failure of the end that nobody has heard of, told once.
+    fn told(&mut self) -> Result<(), Error> {
+        let held = match &mut self.delivery {
+            Delivery::Ended(error) => error.take(),
+            _ => None,
+        };
+        let cut_short = self.cut_short.take().map(Error::Io);
+        held.or(cut_short).map_or(Ok(()), Err)
+    }
+
+    /// The closing handshake, and for a pollable stream the end of it: unread input is
+    /// dropped until EOF or expiry, then the stream is shut down. Whatever failed is told
+    /// at last. A blocking caller owns transport teardown.
+    pub(crate) fn finish(&mut self, now: Duration, turn: &mut Attempts) -> Step<()> {
+        if let Err(e) = self.handshake(now, turn)? {
+            return Ok(Err(e));
         }
         if !turn.blocking && !self.read_done && self.abandoned.is_none() && !self.watch(now) {
-            if turn.read.is_some() {
-                return Err(Request::Wait(self.conn.close_deadline()));
-            }
-            return Err(Request::Read {
-                max: None,
-                discard: true,
+            return Err(match turn.read {
+                // More can be there already, and nothing else would wake this call for it.
+                None | Some(ReadFeedback::Bytes(_)) => Request::Read {
+                    max: None,
+                    discard: true,
+                },
+                Some(_) => Request::Wait(self.conn.close_deadline()),
             });
         }
         let ended = self.shutdown(now, turn)?;
         self.finished = ended.is_ok();
-        Ok(ended)
+        Ok(self.told().and(ended))
     }
 
     /// `finish` for a blocking stream that can be ended, and then that end, in the order
     /// of a pollable one: a server ends its output first and waits for the peer to do the
-    /// same, a client the other way round. Whatever the handshake failed with is told at
-    /// last. A timeout of the stream comes back at once, and another call goes on.
+    /// same, a client the other way round. Whatever failed is told at last. A timeout of the
+    /// stream comes back at once, and another call goes on.
     pub(crate) fn end(&mut self, now: Duration, turn: &mut Attempts) -> Step<()> {
-        loop {
-            match self.finish(now, turn)? {
-                Ok(()) => break,
-                // Still open: the Close itself was refused, and asking again changes nothing.
-                Err(e) if e.is_timeout() || self.conn.is_open() => return Ok(Err(e)),
-                // It ended the connection, or the output, so this comes to an end. What was
-                // queued before a failure of the peer's still goes out.
-                Err(e) => {
-                    self.failed.get_or_insert(e);
-                }
-            }
+        if let Err(e) = self.handshake(now, turn)? {
+            return Ok(Err(e));
         }
         if !self.conn.transport_broken()
             && self.can_shut_down()
@@ -837,10 +865,10 @@ impl Driver {
             if e.is_timeout() {
                 return Ok(Err(e));
             }
-            // It cannot be said any more, and nobody waits for an answer to it.
-            self.shut = true;
-            self.read_done = true;
-            self.failed.get_or_insert(e);
+            self.give_up_shutdown();
+            if let Delivery::Ended(held) = &mut self.delivery {
+                held.get_or_insert(e);
+            }
         }
         // After a failed write nothing is on its way that a reset could still cost.
         if !self.read_done && self.abandoned.is_none() && !self.watch(now) {
@@ -852,7 +880,7 @@ impl Driver {
                 discard: true,
             });
         }
-        Ok(self.failed.take().map_or(Ok(()), Err))
+        Ok(self.told())
     }
 
     /// Ends the output of a blocking stream. At the deadline there is one attempt that
@@ -1396,6 +1424,8 @@ mod tests {
         let t = &mut Attempts::default();
         assert!(matches!(d.finish(NOW, t), Err(Request::Read { .. })));
         d.read(NOW, t, false, ReadFeedback::Failed(cut()));
+        assert!(matches!(d.finish(NOW, t), Err(Request::Shutdown)));
+        t.shutdown = Some(Poll::Ready(Err(cut())));
         assert!(matches!(
             d.finish(NOW, t),
             Ok(Err(Error::Io(e))) if e.kind() == io::ErrorKind::UnexpectedEof
@@ -1506,6 +1536,87 @@ mod tests {
             ));
         }
         assert!(matches!(d.end(NOW, t), Ok(Ok(()))));
+    }
+
+    /// `finish` goes on with the Close that a read could not send with its error.
+    #[test]
+    fn a_blocking_finish_sends_the_close_a_read_has_left() {
+        let mut d = Driver::new(Connection::server(), &[0x81, 0]);
+        let t = &mut Attempts::blocking();
+        assert!(matches!(receive(&mut d, NOW, t), Err(Request::Write)));
+        blocked(&mut d, NOW, t, false, false);
+        assert!(matches!(
+            receive(&mut d, NOW, t),
+            Ok(Err(Error::Protocol(WsError::UnmaskedFrame)))
+        ));
+        for room in [false, true] {
+            let t = &mut Attempts::blocking();
+            assert!(matches!(d.finish(NOW, t), Err(Request::Write)));
+            if room {
+                d.wrote(NOW, t, Ok(4));
+                assert!(matches!(d.finish(NOW, t), Err(Request::Flush)));
+                d.flushed(NOW, t, Ok(()));
+                d.finish(NOW, t).unwrap().unwrap();
+            } else {
+                blocked(&mut d, NOW, t, false, false);
+                assert!(d.finish(NOW, t).unwrap().unwrap_err().is_timeout());
+            }
+        }
+    }
+
+    /// A Pong is stuck halfway, so it cannot be withdrawn, when a violation comes. The
+    /// timeout of the stream is told first, and the violation once the Pong is out.
+    #[test]
+    fn a_blocking_finish_tells_a_violation_behind_what_was_queued() {
+        let mut d = closing(1024, &[0x89, 0x80, 0, 0, 0, 0]);
+        let t = &mut Attempts::blocking();
+        assert!(matches!(d.finish(NOW, t), Err(Request::Write)));
+        d.wrote(NOW, t, Ok(1));
+        assert!(matches!(d.finish(NOW, t), Err(Request::Write)));
+        blocked(&mut d, NOW, t, false, false);
+        assert!(matches!(d.finish(NOW, t), Err(Request::Exchange)));
+        assert_eq!(d.conn.feed(&[0x81, 0]), 2);
+        d.read(NOW, t, false, ReadFeedback::Bytes(2));
+        for _ in 0..2 {
+            assert!(matches!(d.finish(NOW, t), Err(Request::Write)));
+            blocked(&mut d, NOW, t, false, false);
+        }
+        assert!(d.finish(NOW, t).unwrap().unwrap_err().is_timeout());
+        let t = &mut Attempts::blocking();
+        assert!(matches!(d.finish(NOW, t), Err(Request::Write)));
+        let n = d.conn.output().len();
+        d.wrote(NOW, t, Ok(n));
+        assert!(matches!(d.finish(NOW, t), Err(Request::Flush)));
+        d.flushed(NOW, t, Ok(()));
+        assert!(matches!(
+            d.finish(NOW, t),
+            Ok(Err(Error::Protocol(WsError::UnmaskedFrame)))
+        ));
+        d.finish(NOW, t).unwrap().unwrap();
+    }
+
+    /// A violation that the end has found and not told yet, since the stream timed out, is
+    /// there for a read, and then the end has nothing to tell.
+    #[test]
+    fn a_read_tells_what_an_unfinished_end_holds() {
+        let mut d = Driver::new(Connection::server(), &[0x81, 0]);
+        let t = &mut Attempts::blocking();
+        assert!(matches!(d.end(NOW, t), Err(Request::Write)));
+        d.wrote(NOW, t, Ok(4));
+        assert!(matches!(d.end(NOW, t), Err(Request::Flush)));
+        d.flushed(NOW, t, Ok(()));
+        assert!(matches!(d.end(NOW, t), Err(Request::Shutdown)));
+        t.shutdown = refused(io::ErrorKind::WouldBlock);
+        assert!(d.end(NOW, t).unwrap().unwrap_err().is_timeout());
+        assert!(matches!(
+            receive(&mut d, NOW, t),
+            Ok(Err(Error::Protocol(WsError::UnmaskedFrame)))
+        ));
+        assert!(matches!(d.end(NOW, t), Err(Request::Shutdown)));
+        t.shutdown = Some(Poll::Ready(Ok(())));
+        assert!(matches!(d.end(NOW, t), Err(Request::Read { .. })));
+        d.read(NOW, t, false, ReadFeedback::Eof);
+        d.end(NOW, t).unwrap().unwrap();
     }
 
     /// A client that waits for the server to end the stream.

@@ -45,7 +45,7 @@
 //!
 //! There is no background task. Receiving does the protocol's work: it writes
 //! the Pongs and the Close echo, and runs the timers of the
-//! [`Keepalive`](crate::Keepalive). A connection nobody receives on answers
+//! [`Keepalive`]. A connection nobody receives on answers
 //! nothing and times nothing out. So a long send belongs next to a receive,
 //! not in front of one: [`split`](WebSocket::split) gives the two halves to
 //! two tasks, or to two branches of a `select!`.
@@ -61,7 +61,7 @@
 //! A send to a peer that has stopped reading waits for as long as the stream does. Give the
 //! connection a [write timeout](crate::Connection::with_write_timeout), in the
 //! [`AcceptPolicy`] or the [`ClientHandshake`], and it ends with
-//! [`WsError::WriteTimeout`](crate::WsError::WriteTimeout) instead, whichever half finds out. That
+//! [`WsError::WriteTimeout`] instead, whichever half finds out. That
 //! is no `timeout` around a [`send`](WebSocket::send), which would leave the message queued. It covers what
 //! a receive writes too. [`set_keepalive`](WebSocket::set_keepalive) changes the other
 //! timers of an open connection.
@@ -1467,9 +1467,8 @@ macro_rules! receiving {
             /// Completes the closing handshake, starting it with
             /// [`CloseCode::NORMAL`] if nobody has: drops what still arrives
             /// until the peer's Close, and then until the peer closes the
-            /// stream, so that nothing this end wrote is lost to a reset. All
-            /// of it within the close timeout of the
-            /// [`Keepalive`](crate::Keepalive), by default
+            /// stream, so that nothing this end wrote is lost to a reset. The
+            /// close timeout of the [`Keepalive`] ends the wait, by default
             /// [`DEFAULT_CLOSE_TIMEOUT`](crate::Keepalive::DEFAULT_CLOSE_TIMEOUT). It waits for
             /// the peer as long as that and no longer: a stream the peer never
             /// closes is no error, and neither is one that ends without the
@@ -1477,11 +1476,21 @@ macro_rules! receiving {
             /// follow. A read that fails otherwise is reported as
             /// [`Error::Io`].
             ///
+            /// A failure does not cut this short: a peer that broke the protocol
+            /// can still be sending, and is to learn why this end gave up. So the
+            /// error comes last. Only a write or a shutdown that failed for good
+            /// ends the wait for the peer at once.
+            ///
             /// # Errors
             ///
-            /// As [`recv`](Self::recv), for what it has not returned yet. An
-            /// error ends the call. A later call can retry teardown where
-            /// safe. Drop the stream if shutdown could flush abandoned bytes.
+            /// As [`recv`](Self::recv), the first failure that it has not returned
+            /// yet. If this call is dropped before it returns, `recv` or the next
+            /// `finish` has the error, or only `finish` if the stream failed behind
+            /// the end of the connection. A shutdown of the stream that takes too
+            /// long is [`WsError::CloseTimeout`] if nothing failed before it. Each
+            /// later call then tries it once more without waiting, and can fail
+            /// again. Otherwise later calls succeed. Drop the stream if shutdown
+            /// could flush abandoned bytes.
             ///
             /// # Examples
             ///

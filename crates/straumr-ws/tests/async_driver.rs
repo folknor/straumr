@@ -744,8 +744,8 @@ fn cut_finish_short(conn: Connection, close: Vec<u8>, shutdowns: usize) {
     assert_eq!(stream.0.lock().unwrap().shutdowns, shutdowns);
 }
 
-/// A shutdown is waited for, after a failure that was told: of a read, of a write that
-/// brought nothing out, or of the shutdown before.
+/// A shutdown is waited for, after a failure that was told: of a read, or of a write that
+/// brought nothing out.
 #[test]
 fn test_async_a_panic_fails_a_finish_that_shuts_down_after_a_failure() {
     let mut cx = Context::from_waker(Waker::noop());
@@ -753,38 +753,26 @@ fn test_async_a_panic_fails_a_finish_that_shuts_down_after_a_failure() {
         Poll::Ready(Err(Error::Io(e))) => e.kind(),
         other => panic!("{other:?}"),
     };
-    for before in ["read", "write", "shutdown"] {
+    for before in ["read", "write"] {
         let stream = Eager::default();
         let clock = Brittle::new(false);
         let (mut recv, mut send) = clock.split(&stream, Connection::server());
-        stream.set(|s| match before {
-            "read" => s.fail_read = true,
-            "write" => {
+        stream.set(|s| {
+            if before == "read" {
+                s.fail_read = true;
+            } else {
                 s.fail_write = true;
                 s.eof = true;
-            }
-            _ => {
-                s.write_at_most = usize::MAX;
-                s.input = client_frame(0x8, true, &close_payload(1000, ""));
-                s.eof = true;
-                s.fail_shutdown = true;
             }
         });
         if before == "write" {
             let sent = pin!(send.send("x")).poll(&mut cx);
             assert_eq!(kind(sent), io::ErrorKind::BrokenPipe);
         }
-        // The Close of the peer comes before the failure of the shutdown behind it.
-        let mut told = pin!(recv.recv()).poll(&mut cx);
-        if matches!(told, Poll::Ready(Some(Ok(_)))) {
-            told = pin!(recv.recv()).poll(&mut cx);
-        }
+        let told = pin!(recv.recv()).poll(&mut cx);
         let told = kind(told.map(|told| told.expect("the failure").map(drop)));
         assert_ne!(told, io::ErrorKind::Other, "{before}");
-        stream.set(|s| {
-            s.fail_shutdown = false;
-            s.stuck_shutdown = true;
-        });
+        stream.set(|s| s.stuck_shutdown = true);
         {
             let mut finish = pin!(recv.finish());
             assert!(finish.as_mut().poll(&mut cx).is_pending(), "{before}");
@@ -800,24 +788,32 @@ fn test_async_a_panic_fails_a_finish_that_shuts_down_after_a_failure() {
     }
 }
 
-/// Once `finish` has said that all is over, nothing is left that could fail.
+/// Once `finish` has said that all is over, nothing is left that could fail. Nor is there
+/// once it has told why the stream could not be ended, or what the peer did wrong.
 #[test]
 fn test_async_a_panic_after_the_end_fails_no_finish() {
-    let stream = Eager::default();
-    stream.set(|s| {
-        s.write_at_most = usize::MAX;
-        s.input = client_frame(0x8, true, &close_payload(1000, ""));
-        s.eof = true;
-    });
-    let clock = Brittle::new(false);
-    let (mut recv, mut send) = clock.split(&stream, Connection::server());
-    let mut cx = Context::from_waker(Waker::noop());
-    for broken in [false, true] {
-        clock.broken.store(broken, Ordering::SeqCst);
-        if broken {
-            let flushed = panic_of(|| pin!(send.flush()).poll(&mut cx));
-            assert_eq!(flushed, "the clock");
-        }
+    for before in ["nothing", "shutdown", "violation"] {
+        let stream = Eager::default();
+        stream.set(|s| {
+            s.write_at_most = usize::MAX;
+            s.input = if before == "violation" {
+                server_frame(0x1, true, b"no")
+            } else {
+                client_frame(0x8, true, &close_payload(1000, ""))
+            };
+            s.eof = true;
+            s.fail_shutdown = before == "shutdown";
+        });
+        let clock = Brittle::new(false);
+        let (mut recv, mut send) = clock.split(&stream, Connection::server());
+        let mut cx = Context::from_waker(Waker::noop());
+        let Poll::Ready(told) = pin!(recv.finish()).poll(&mut cx) else {
+            panic!("{before}: it waits");
+        };
+        assert_eq!(told.is_ok(), before == "nothing", "{told:?}");
+        clock.broken.store(true, Ordering::SeqCst);
+        let flushed = panic_of(|| pin!(send.flush()).poll(&mut cx));
+        assert_eq!(flushed, "the clock");
         assert!(matches!(
             pin!(recv.finish()).poll(&mut cx),
             Poll::Ready(Ok(()))
@@ -1529,10 +1525,87 @@ async fn test_async_finish_reports_a_failed_shutdown() {
     let mut ws = WebSocket::from_upgraded(stream.clone(), &[], conn);
     assert!(next(&mut ws).await.is_close());
     assert!(matches!(ws.finish().await, Err(Error::Io(_))));
-    // Trying again does not make it one that worked, until it does.
-    assert!(matches!(ws.finish().await, Err(Error::Io(_))));
-    stream.set(|s| s.fail_shutdown = false);
+    // It is told once and not tried again.
     ws.finish().await.unwrap();
+    assert_eq!(stream.0.lock().unwrap().shutdowns, 1);
+}
+
+/// A server that cannot end its output waits for nobody, though the peer is silent.
+#[tokio::test(start_paused = true)]
+async fn test_async_finish_does_not_wait_behind_a_failed_shutdown() {
+    let stream = Eager::default();
+    stream.set(|s| {
+        s.input = client_frame(0x8, true, b"");
+        s.write_at_most = 64;
+        s.fail_shutdown = true;
+    });
+    let mut ws = WebSocket::from_upgraded(stream.clone(), &[], Connection::server());
+    let start = Instant::now();
+    assert!(matches!(ws.finish().await, Err(Error::Io(_))));
+    ws.finish().await.unwrap();
+    assert_eq!(start.elapsed(), Duration::ZERO);
+    assert_eq!(stream.0.lock().unwrap().shutdowns, 1);
+}
+
+/// This end has begun to close when the peer breaks the protocol and goes on sending.
+/// `finish` takes that in and waits for the peer's end before it tells the violation, or
+/// leaves it to `recv` if it is given up.
+#[tokio::test(start_paused = true)]
+async fn test_async_finish_waits_for_the_peer_behind_a_violation() {
+    let violation = |e: Error| matches!(e, Error::Protocol(WsError::UnmaskedFrame));
+    for given_up in [false, true] {
+        let stream = Eager::default();
+        stream.set(|s| s.write_at_most = 64);
+        let mut ws = WebSocket::from_upgraded(stream.clone(), &[], Connection::server());
+        {
+            let mut finish = pin!(ws.finish());
+            assert!(once(finish.as_mut()).await.is_pending());
+            assert_eq!(
+                stream.output(),
+                server_frame(0x8, true, &close_payload(1000, ""))
+            );
+            for _ in 0..2 {
+                stream.set(|s| {
+                    s.input = server_frame(0x1, true, b"no");
+                    s.input.extend([7; 9000]);
+                });
+                assert!(once(finish.as_mut()).await.is_pending());
+                let s = stream.0.lock().unwrap();
+                assert!(s.input.is_empty(), "left unread");
+                assert_eq!(s.shutdowns, 1);
+            }
+            if !given_up {
+                stream.set(|s| s.eof = true);
+                assert!(violation(finish.await.unwrap_err()));
+            }
+        }
+        if given_up {
+            assert!(violation(ws.recv().await.unwrap().unwrap_err()));
+            assert!(ws.recv().await.is_none());
+            stream.set(|s| s.eof = true);
+        }
+        ws.finish().await.unwrap();
+        assert_eq!(stream.0.lock().unwrap().shutdowns, 1);
+    }
+}
+
+/// The same with a peer that never ends the stream, which costs the close timeout.
+#[tokio::test(start_paused = true)]
+async fn test_async_finish_behind_a_violation_is_bounded() {
+    let stream = Eager::default();
+    stream.set(|s| {
+        s.write_at_most = 64;
+        s.input = server_frame(0x1, true, b"no");
+    });
+    let mut ws = WebSocket::from_upgraded(stream, &[], Connection::server());
+    let start = Instant::now();
+    assert!(matches!(
+        ws.finish().await,
+        Err(Error::Protocol(WsError::UnmaskedFrame))
+    ));
+    assert_eq!(start.elapsed(), Duration::from_secs(5));
+    ws.finish().await.unwrap();
+    assert_eq!(start.elapsed(), Duration::from_secs(5));
 }
 
 /// A read that the stream puts off is asked for once in a poll, though the
