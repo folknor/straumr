@@ -767,6 +767,13 @@ impl Upload {
         drop(self.send.try_send(Err(error)));
         self.send.close();
     }
+    fn astray(&self, failed: Failed) -> Failed {
+        // Give reply workers the original failure before lose records the
+        // connection loss shared with the body reader.
+        let failed = self.state.break_off(failed);
+        self.state.lose(BodyError::Invariant);
+        failed
+    }
     /// Wait for `work` of the application's while the parser stands still.
     async fn attend<T>(
         &self,
@@ -801,10 +808,7 @@ impl Upload {
         let Some(interim) = self.state.interim(&mut self.pump, c) else {
             return Ok(false);
         };
-        let interim = interim.map_err(|e| {
-            let failed = Failed::internal(e).at(Phase::Continue);
-            self.state.break_off(failed)
-        })?;
+        let interim = interim.map_err(|e| self.astray(Failed::internal(e).at(Phase::Continue)))?;
         let sent = w.write(&interim, d).await;
         sent.map_err(|e| self.state.lose_wire(Phase::Continue, e))?;
         Ok(true)
@@ -930,7 +934,7 @@ impl Upload {
                             }
                             Waited::Received(Err(e)) => {
                                 if e.cause == FailureCause::Internal {
-                                    return Err(self.state.break_off(e.at(Phase::Body)));
+                                    return Err(self.astray(e.at(Phase::Body)));
                                 }
                                 if !crate::exchange::phase_timeout(&e.error) {
                                     return Err(self.state.lose_wire(Phase::Body, e.error));
@@ -1734,6 +1738,31 @@ pub(crate) async fn drive(
 mod tests {
     use super::*;
     use crate::{BodyLimit, FinalStatus, ListenerEvent, Method, Response};
+
+    #[test]
+    fn parser_failure_reaches_the_body_and_stays_internal() {
+        for phase in [Phase::Continue, Phase::Body] {
+            let state =
+                UploadState::wire(crate::BodyFraming::Length(1), Deadline::NEVER, Instant::now);
+            let (mut upload, mut body) = Upload::new(Config::default(), true, Arc::new(state));
+            let mut wire = Memory(&[], Vec::new(), Phase::Setup);
+            let mut conn = ServerConn::new();
+            let failed = if phase == Phase::Continue {
+                // No head has been parsed, so the parser refuses 100 Continue.
+                block_on(upload.interim(&mut wire, &mut conn, Deadline::NEVER)).unwrap_err()
+            } else {
+                let full = block_on(receive(&mut wire, &mut conn, Deadline::NEVER, 0)).unwrap_err();
+                upload.astray(full.at(phase))
+            };
+            drop(upload);
+            assert_eq!(failed.cause, FailureCause::Internal);
+            assert_eq!(failed.phase, Some(phase));
+            assert!(matches!(
+                block_on(body.read(&mut [0])),
+                Err(BodyError::Invariant)
+            ));
+        }
+    }
 
     /// The head promises a body, so whoever writes that has to be there first.
     #[test]

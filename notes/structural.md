@@ -72,17 +72,6 @@ Bench: NONE - needs Windows and macOS, and a root on which the two parsers disag
 
 ## Server
 
-## STR-908 - The HTTP/1.1 drivers for Tokio and memory tell a body's reader nothing of an impossible parser state
-
-In `straumr-server/src/web/drive.rs`, `Upload::run` returns the `FailureCause::Internal` failure of `receive` ("parser
-input full"), and `Upload::interim` that of a refused interim response, without recording anything in the `UploadState`.
-A reader on another thread then gets `BodyError::Unavailable`, which says that the reply was over first or the request
-was refused at its head. The blocking server records `BodyError::Invariant` for the same thing (`Upload::astray` in
-`web/blocking.rs`). It takes a bug of ours elsewhere. Move: record `BodyError::Invariant` there too, and keep the
-listener's cause `Internal`, which `lose_wire` would not. From reading, not reproduced.
-
-Bench: N/A
-
 ## STR-916 - The Tokio servers do not notice that a Unix socket will never have room again
 
 Linux tells nobody who waits for room in a Unix stream socket that its write side was shut down, or that the peer has

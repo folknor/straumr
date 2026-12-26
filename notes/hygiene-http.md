@@ -570,15 +570,6 @@ drain, cut. `reject` is the same function twice, with the two counters in
 
 Bench: PARTLY - `brokkr bench server-connect --driver blocking,tokio,tokio-multi`, also with `--mode queue --clients 256 --places 32` and with `--mode evict`: wall, latency_p99_us, evictions and spare_evictions, which one shared core must not make worse. Missed: rejected peers, more than one listener, and connections cut at the drain.
 
-## HTTP-097 - `wake_pair` needs a loopback interface on Windows
-
-*From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
-
-`wake_pair` needs a loopback interface on Windows, and says so by failing `serve`
-with the bare error of a bind or connect. It does try IPv6. Add what it was for.
-
-Bench: N/A
-
 ## HTTP-099 - A certificate whose key is in a device cannot be rotated
 
 *From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*

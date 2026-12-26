@@ -388,7 +388,7 @@ impl Bell {
 
     #[cfg(windows)]
     pub(crate) fn new() -> io::Result<Self> {
-        let (read, write) = wake_pair()?;
+        let (read, write) = wake_pair().map_err(WakeError::wrap)?;
         Ok(Self(read, write))
     }
 
@@ -431,6 +431,45 @@ fn web_driver_interrupted_wakeup_is_retried_until_sent_or_full() {
         send_wakeup(|| attempts.next().expect("one retry"));
         assert_eq!(attempts.len(), 0);
     }
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug)]
+struct WakeError(io::Error);
+
+#[cfg(any(windows, test))]
+impl WakeError {
+    fn wrap(error: io::Error) -> io::Error {
+        io::Error::new(error.kind(), Self(error))
+    }
+}
+
+#[cfg(any(windows, test))]
+impl std::fmt::Display for WakeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("could not create the server poller's TCP wake sockets on loopback")
+    }
+}
+
+#[cfg(any(windows, test))]
+impl std::error::Error for WakeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+#[test]
+fn wake_socket_error_names_the_operation_and_keeps_the_system_error() {
+    let original = io::Error::from_raw_os_error(10049);
+    let kind = original.kind();
+    let error = WakeError::wrap(original);
+    assert_eq!(error.kind(), kind);
+    assert!(error.to_string().contains("TCP wake sockets on loopback"));
+    let source = error.get_ref().unwrap().source().unwrap();
+    assert_eq!(
+        source.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+        Some(10049)
+    );
 }
 
 /// A pair of pollable wake sockets for Winsock. Only the private writer can
