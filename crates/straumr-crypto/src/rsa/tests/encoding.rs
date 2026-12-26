@@ -178,9 +178,9 @@ fn from_pkcs1_der_rejects_even_exponent() {
     assert!(BoxedRsaPublicKey::from_pkcs1_der(&der).is_err());
 }
 
-/// An even (or zero) modulus must be rejected as an error, never reach
-/// `MontModulus::new` (whose `assert!(n is odd)` would panic on the raw /
-/// verify path).
+/// An even modulus of a permitted size must be rejected as an error and never
+/// reach `BoxedMontModulus::new`, which panics on one. The key of a certificate
+/// is read this way, so whoever sends it chooses the modulus.
 #[test]
 fn from_pkcs1_der_rejects_even_modulus() {
     let pk = rsa_test_key_a().public_key().clone();
@@ -192,7 +192,10 @@ fn from_pkcs1_der_rejects_even_modulus() {
     let n_bytes = boxed_be(&even_n);
     let e_bytes = uint_be(&Uint::<32>::from_u64(65537));
     let der = encode_sequence(&[encode_integer(&n_bytes), encode_integer(&e_bytes)].concat());
-    assert!(BoxedRsaPublicKey::from_pkcs1_der(&der).is_err());
+    assert_eq!(
+        BoxedRsaPublicKey::from_pkcs1_der(&der).err(),
+        Some(Error::EvenModulus)
+    );
 }
 
 /// A modulus below the default floor must be rejected by the parser.

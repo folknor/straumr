@@ -446,7 +446,7 @@ mod tests {
         }
     }
 
-    /// I-10: the Barrett-style strength-reduction for division by `Q` must
+    /// The Barrett-style strength-reduction for division by `Q` must
     /// produce the same result as the literal `/ Q` for every `n` in the
     /// range used by `to_msg` (D = 1) and `compress` (D = 4, 5, 10, 11 are
     /// the FIPS 203 values for `du` and `dv`). One bad row would silently

@@ -72,6 +72,14 @@ fn key_algorithm(curve: CurveId) -> Vec<u8> {
     )
 }
 
+/// The compressed form of an uncompressed SEC1 point.
+fn compressed(mut point: Vec<u8>) -> Vec<u8> {
+    let width = point.len() / 2;
+    point[0] = 2 | (point[2 * width] & 1);
+    point.truncate(1 + width);
+    point
+}
+
 impl BoxedEcPublicKey {
     /// Parses a SEC1 point on `curve`, accepting both the uncompressed form
     /// (`0x04 || X || Y`, `1 + 2·field_len` bytes) and the **compressed** form
@@ -104,11 +112,7 @@ impl BoxedEcPublicKey {
     /// The same with the compressed point, the second RFC 5480 representation that a
     /// reader accepts.
     pub fn compressed_spki_der(&self) -> Vec<u8> {
-        let mut point = self.to_sec1();
-        let width = self.curve().field_len();
-        point[0] = 2 | (point[2 * width] & 1);
-        point.truncate(1 + width);
-        self.spki_with_point(&point)
+        self.spki_with_point(&compressed(self.to_sec1()))
     }
 
     fn spki_with_point(&self, point: &[u8]) -> Vec<u8> {
@@ -156,7 +160,7 @@ impl BoxedEcdsaPrivateKey {
         if in_range(&d, &n) {
             Ok(BoxedEcdsaPrivateKey { curve, d })
         } else {
-            Err(Error::InvalidInput)
+            Err(Error::InvalidKey)
         }
     }
 
@@ -309,7 +313,12 @@ impl BoxedEcdsaSignature {
     }
 
     /// Decodes a strict DER signature with both components in `[1, n-1]`,
-    /// where `n` is the order of the given curve.
+    /// where `n` is the order of the given curve. What is not valid DER is
+    /// [`Error::Malformed`].
+    #[expect(
+        clippy::map_err_ignore,
+        reason = "the tests of straumr-tls know a signature that is no DER by `Malformed`, which has no cause"
+    )]
     pub fn from_der(der: &[u8], curve: CurveId) -> Result<Self, Error> {
         let max_len = curve.order_len();
         use crate::der::Reader;
@@ -355,23 +364,22 @@ fn check_embedded_public_key(
         // Absent: the field is OPTIONAL, so this is a perfectly good key.
         return Ok(());
     }
-    let field = seq
-        .read_tlv(tag::context(1))
-        .map_err(|_| Error::Malformed)?;
+    let field = seq.read_tlv(tag::context(1))?;
     let mut pr = Reader::new(field);
-    let bits = pr.read_bit_string().map_err(|_| Error::Malformed)?;
-    pr.finish().map_err(|_| Error::Malformed)?;
+    let bits = pr.read_bit_string()?;
+    pr.finish()?;
     check_public_point(key, bits)
 }
 
 fn check_public_point(key: &BoxedEcdsaPrivateKey, bits: &[u8]) -> Result<(), Error> {
-    let embedded = BoxedEcPublicKey::from_sec1(key.curve, bits)?;
-    // Compare the canonical uncompressed encodings, so a compressed embedded
-    // key matches the derived one.
-    if embedded.to_sec1() != key.public_key().to_sec1() {
-        return Err(Error::InvalidInput);
+    // A point has these two encodings and no other, so whatever else is there is not
+    // the public key of this scalar, be it a point or not.
+    let point = key.public_key().to_sec1();
+    if bits == point || bits == compressed(point) {
+        Ok(())
+    } else {
+        Err(Error::InvalidKey)
     }
-    Ok(())
 }
 
 /// SEC1 `ECPrivateKey` DER/PEM (`EC PRIVATE KEY`), the format OpenSSL emits for
@@ -424,17 +432,15 @@ impl BoxedEcdsaPrivateKey {
     fn parse_sec1(der: &[u8], outer_curve: Option<CurveId>) -> Result<Self, Error> {
         use crate::der::{Reader, tag};
         let mut outer = Reader::new(der);
-        let mut seq = outer.read_sequence().map_err(|_| Error::Malformed)?;
-        outer.finish().map_err(|_| Error::Malformed)?;
+        let mut seq = outer.read_sequence()?;
+        outer.finish()?;
         // version: ecPrivkeyVer1 (RFC 5915 §3).
-        if seq.read_integer_bytes().map_err(|_| Error::Malformed)? != [1] {
+        if seq.read_integer_bytes()? != [1] {
             return Err(Error::Malformed);
         }
-        let priv_bytes = seq.read_octet_string().map_err(|_| Error::Malformed)?;
+        let priv_bytes = seq.read_octet_string()?;
         let curve = if seq.peek_tag() == Some(tag::context(0)) {
-            let params = seq
-                .read_tlv(tag::context(0))
-                .map_err(|_| Error::Malformed)?;
+            let params = seq.read_tlv(tag::context(0))?;
             let inner = CurveId::from_ec_parameters_der(params)?;
             if outer_curve.is_some_and(|outer| outer != inner) {
                 return Err(Error::Malformed);
@@ -450,15 +456,13 @@ impl BoxedEcdsaPrivateKey {
         // width for that reason. `from_bytes` checks the value.
         let key = Self::from_bytes(curve, priv_bytes)?;
         check_embedded_public_key(&mut seq, &key)?;
-        seq.finish().map_err(|_| Error::Malformed)?;
+        seq.finish()?;
         Ok(key)
     }
 
     /// Parses a SEC1 PEM EC private key.
     pub fn from_sec1_pem(pem: &str) -> Result<Self, Error> {
-        let der = Zeroizing::new(
-            crate::der::pem_decode(pem, "EC PRIVATE KEY").map_err(|_| Error::Malformed)?,
-        );
+        let der = Zeroizing::new(crate::der::pem_decode(pem, "EC PRIVATE KEY")?);
         Self::from_sec1_der(&der)
     }
 
@@ -503,7 +507,7 @@ impl BoxedEcdsaPrivateKey {
     /// data after either structure is rejected. An algorithm other than
     /// `id-ecPublicKey` is [`Error::UnexpectedAlgorithm`].
     pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, Error> {
-        let info = crate::der::pkcs8::PrivateKeyInfo::parse(der).map_err(|_| Error::Malformed)?;
+        let info = crate::der::pkcs8::PrivateKeyInfo::parse(der)?;
         Self::from_pkcs8_info(&info)
     }
 
@@ -513,7 +517,8 @@ impl BoxedEcdsaPrivateKey {
         if info.algorithm.oid() != algorithm_oid::EC_PUBLIC_KEY {
             return Err(Error::UnexpectedAlgorithm);
         }
-        let parameters = info.algorithm.raw_parameters().ok_or(Error::Malformed)?;
+        // Absent ones are cut off, as those of an RSA key are.
+        let parameters = info.algorithm.raw_parameters().unwrap_or_default();
         let curve = CurveId::from_ec_parameters_der(parameters)?;
         let key = Self::parse_sec1(info.private_key, Some(curve))?;
         if let Some(bits) = info.public_key {
@@ -525,9 +530,7 @@ impl BoxedEcdsaPrivateKey {
     /// Parses an unencrypted PKCS#8 PEM private key
     /// (`-----BEGIN PRIVATE KEY-----`).
     pub fn from_pkcs8_pem(pem: &str) -> Result<Self, Error> {
-        let der = Zeroizing::new(
-            crate::der::pem_decode(pem, "PRIVATE KEY").map_err(|_| Error::Malformed)?,
-        );
+        let der = Zeroizing::new(crate::der::pem_decode(pem, "PRIVATE KEY")?);
         Self::from_pkcs8_der(&der)
     }
 
@@ -571,9 +574,8 @@ impl BoxedEcdsaPrivateKey {
     #[cfg(test)]
     /// PEM-wrapped variant of [`Self::from_pkcs8_der_encrypted`].
     pub fn from_pkcs8_pem_encrypted(pem: &str, password: &[u8]) -> Result<Self, Error> {
-        let inner =
-            crate::der::pkcs8::pbes2::decrypt_pem(pem, password).map_err(|_| Error::Malformed)?;
-        Self::from_pkcs8_der(&inner)
+        let der = crate::der::pem_decode(pem, "ENCRYPTED PRIVATE KEY")?;
+        Self::from_pkcs8_der_encrypted(&der, password)
     }
 }
 
@@ -617,15 +619,18 @@ impl BoxedEcdhPrivateKey {
     }
 
     /// The ECDH shared secret with `peer`: the affine x-coordinate of
-    /// `d * peer`, big-endian, `field_len` bytes.
+    /// `d * peer`, big-endian, `field_len` bytes. A `peer` on another curve is
+    /// [`Error::CurveMismatch`], and nothing else fails.
     pub fn diffie_hellman(
         &self,
         peer: &BoxedEcPublicKey,
     ) -> Result<crate::Zeroizing<Vec<u8>>, Error> {
         if peer.curve != self.curve {
-            return Err(Error::InvalidInput);
+            return Err(Error::CurveMismatch);
         }
-        with_curve!(self.curve, |c| ecdsa::ecdh(c, &self.d, &peer.x, &peer.y))
+        Ok(with_curve!(self.curve, |c| ecdsa::ecdh(
+            c, &self.d, &peer.x, &peer.y
+        )))
     }
 }
 
@@ -638,7 +643,7 @@ impl BoxedEcdhPrivateKey {
         if in_range(&d, &n) {
             Ok(BoxedEcdhPrivateKey { curve, d })
         } else {
-            Err(Error::InvalidInput)
+            Err(Error::InvalidKey)
         }
     }
 
@@ -909,7 +914,7 @@ mod tests {
                     assert_eq!(key.to_sec1_der(), expected.to_sec1_der());
                 }
                 for parsed in parse(&d, &public(5)) {
-                    assert_eq!(parsed.err(), Some(Error::InvalidInput), "{curve:?} {len}");
+                    assert_eq!(parsed.err(), Some(Error::InvalidKey), "{curve:?} {len}");
                 }
             }
             // Zero, the order, and a value just above the order's width.
@@ -924,7 +929,7 @@ mod tests {
                 above,
             ] {
                 for parsed in parse(&d, &public(3)) {
-                    assert_eq!(parsed.err(), Some(Error::InvalidInput), "{curve:?} {d:x?}");
+                    assert_eq!(parsed.err(), Some(Error::InvalidKey), "{curve:?} {d:x?}");
                 }
             }
         }
@@ -985,34 +990,94 @@ mod tests {
 
         // A public key belonging to a different scalar: rejected either way.
         let mismatched = sec1(Some(CurveId::P256), Some(&other));
-        assert!(BoxedEcdsaPrivateKey::from_sec1_der(&mismatched).is_err());
-        assert!(BoxedEcdsaPrivateKey::from_pkcs8_der(&pkcs8(mismatched.clone())).is_err());
+        let refused = |read: Result<BoxedEcdsaPrivateKey, Error>, error| {
+            assert_eq!(read.err(), Some(error));
+        };
+        refused(
+            BoxedEcdsaPrivateKey::from_sec1_der(&mismatched),
+            Error::InvalidKey,
+        );
+        refused(
+            BoxedEcdsaPrivateKey::from_pkcs8_der(&pkcs8(mismatched.clone())),
+            Error::InvalidKey,
+        );
 
         // An inner [0] naming a different curve than the PKCS#8 parameter.
         let wrong_curve = sec1(Some(CurveId::P384), Some(&sk));
-        assert!(BoxedEcdsaPrivateKey::from_pkcs8_der(&pkcs8(wrong_curve)).is_err());
+        refused(
+            BoxedEcdsaPrivateKey::from_pkcs8_der(&pkcs8(wrong_curve)),
+            Error::Malformed,
+        );
 
         // Trailing data after either structure.
         let mut trailing = sec1(Some(CurveId::P256), Some(&sk));
         trailing.push(0x00);
-        assert!(BoxedEcdsaPrivateKey::from_sec1_der(&trailing).is_err());
+        let more = Error::Der(crate::der::Error::TrailingData);
+        refused(BoxedEcdsaPrivateKey::from_sec1_der(&trailing), more);
         let mut trailing8 = pkcs8(sec1(None, None));
         trailing8.extend_from_slice(&[0x00, 0x00]);
-        assert!(BoxedEcdsaPrivateKey::from_pkcs8_der(&trailing8).is_err());
+        refused(BoxedEcdsaPrivateKey::from_pkcs8_der(&trailing8), more);
         // ... and inside the SEC1 structure wrapped by PKCS#8.
         let mut inner_trailing = sec1(None, None);
         inner_trailing.push(0x05);
-        assert!(BoxedEcdsaPrivateKey::from_pkcs8_der(&pkcs8(inner_trailing)).is_err());
+        refused(
+            BoxedEcdsaPrivateKey::from_pkcs8_der(&pkcs8(inner_trailing)),
+            more,
+        );
 
         // The keys this crate emits still load.
         BoxedEcdsaPrivateKey::from_sec1_der(&sk.to_sec1_der()).unwrap();
         BoxedEcdsaPrivateKey::from_pkcs8_der(&sk.to_pkcs8_der()).unwrap();
     }
 
+    /// Each fault in a key file is told as what it is.
+    #[test]
+    fn a_refused_key_says_why() {
+        use crate::der::{Error as DerError, encode_bit_string, encode_context, tag};
+        use crate::der::{encode_integer, encode_octet_string, encode_sequence};
+        let sk = BoxedEcdsaPrivateKey::from_bytes(CurveId::P256, &[7]).unwrap();
+        let sec1 = BoxedEcdsaPrivateKey::from_sec1_pem;
+        let pkcs8 = BoxedEcdsaPrivateKey::from_pkcs8_pem;
+        let label = Some(Error::Der(DerError::Pem));
+        assert_eq!(sec1(&sk.to_pkcs8_pem()).err(), label);
+        assert_eq!(pkcs8(&sk.to_sec1_pem()).err(), label);
+
+        let key = |scalar: Vec<u8>, rest: &[Vec<u8>]| {
+            let head = [encode_integer(&[1]), scalar].concat();
+            BoxedEcdsaPrivateKey::from_sec1_der(&encode_sequence(&[head, rest.concat()].concat()))
+        };
+        let scalar = || encode_octet_string(&[7]);
+        let curve = || encode_context(0, &CurveId::P256.to_ec_parameters_der());
+        let point = |octets: &[u8]| encode_context(1, &encode_bit_string(octets));
+        let public = sk.public_key().to_sec1();
+        assert!(key(scalar(), &[curve(), point(&public)]).is_ok());
+        assert!(key(scalar(), &[curve(), point(&compressed(public.clone()))]).is_ok());
+
+        let tag_of_the_scalar = DerError::UnexpectedTag {
+            expected: tag::OCTET_STRING,
+            found: tag::INTEGER,
+        };
+        let refused = key(encode_integer(&[7]), &[curve()]);
+        assert_eq!(refused.err(), Some(Error::Der(tag_of_the_scalar)));
+        // Sound DER that does not say which curve it is.
+        assert_eq!(key(scalar(), &[]).err(), Some(Error::Malformed));
+        // Another scalar's point, none at all, one off the curve, and an unknown form.
+        let mut off_curve = public.clone();
+        off_curve[64] ^= 1;
+        let mut hybrid = public.clone();
+        hybrid[0] = 6 | (public[64] & 1);
+        let mut other_root = compressed(public);
+        other_root[0] ^= 1;
+        for octets in [&other_root[..], &[], &off_curve, &hybrid] {
+            let refused = key(scalar(), &[curve(), point(octets)]);
+            assert_eq!(refused.err(), Some(Error::InvalidKey), "{octets:02x?}");
+        }
+    }
+
     /// Interop: load a P-256 PKCS#8 key generated by OpenSSL 3.x, both the
     /// plaintext `PRIVATE KEY` form and the PBES2 (PBKDF2 + AES-256-CBC)
     /// `ENCRYPTED PRIVATE KEY` form, and confirm both recover the same public
-    /// key. This is the `rsurl` curl `-E ... --pass` use case from issue #24.
+    /// key.
     #[test]
     fn ec_pkcs8_openssl_interop() {
         const PLAIN: &str = "-----BEGIN PRIVATE KEY-----\n\
@@ -1195,7 +1260,7 @@ x2dqVh/sT12MnE=\n\
                 let dh = BoxedEcdhPrivateKey::from(sk.clone());
                 assert_eq!(
                     dh.diffie_hellman(&peer).unwrap()[..],
-                    ecdsa::ecdh(&P256_ENGINE, &dh.d, &peer.x, &peer.y).unwrap()[..],
+                    ecdsa::ecdh(&P256_ENGINE, &dh.d, &peer.x, &peer.y)[..],
                     "{curve:?} ECDH"
                 );
 
@@ -1399,7 +1464,7 @@ x2dqVh/sT12MnE=\n\
         v2[5] = 1;
         assert_eq!(
             BoxedEcdsaPrivateKey::from_pkcs8_der(&v2).err(),
-            Some(Error::Malformed)
+            Some(Error::Der(crate::der::Error::Truncated))
         );
         let with_public = |version, point: &[u8]| {
             let mut body = p8[3..].to_vec();
@@ -1415,14 +1480,14 @@ x2dqVh/sT12MnE=\n\
         assert!(BoxedEcdsaPrivateKey::from_pkcs8_der(&with_public(0, &public)).is_err());
         assert_eq!(
             BoxedEcdsaPrivateKey::from_pkcs8_der(&with_public(1, &wrong)).err(),
-            Some(Error::InvalidInput)
+            Some(Error::InvalidKey)
         );
         for v in [2u8, 0x7f] {
             let mut bad = p8.clone();
             bad[5] = v;
             assert_eq!(
                 BoxedEcdsaPrivateKey::from_pkcs8_der(&bad).err(),
-                Some(Error::Malformed),
+                Some(Error::Der(crate::der::Error::Malformed)),
                 "PKCS#8 version {v}"
             );
         }

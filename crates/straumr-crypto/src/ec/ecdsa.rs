@@ -153,16 +153,16 @@ pub(super) fn ecdh<const L: usize, C: CurveArith<L>>(
     d: &BoxedUint,
     x: &BoxedUint,
     y: &BoxedUint,
-) -> Result<Zeroizing<Vec<u8>>, Error> {
+) -> Zeroizing<Vec<u8>> {
+    // The scalar is in [1, n-1] and the point on a curve of prime order n, both
+    // checked at import, so no peer can make the product the identity.
     let (mut sx, mut sy) = c
         .point_mul(&Zeroizing::new(narrow(d)), &narrow(x), &narrow(y))
-        .ok_or(Error::InvalidInput)?;
+        .expect("validated nonzero scalar and point");
     let out = octets(&sx);
     sx.zeroize();
     sy.zeroize();
-    Ok(Zeroizing::new(
-        out[MAX_BYTES - C::Params::P_BITS.div_ceil(8)..].to_vec(),
-    ))
+    Zeroizing::new(out[MAX_BYTES - C::Params::P_BITS.div_ceil(8)..].to_vec())
 }
 
 pub(super) fn sign<D: Digest, const L: usize, C: CurveArith<L>>(
@@ -187,10 +187,9 @@ pub(super) fn sign<D: Digest, const L: usize, C: CurveArith<L>>(
             if !in_range(&k, &n) {
                 return None;
             }
-            let Some((x, mut y)) = c.generator_mul(&k) else {
-                // An in-range scalar times the generator must be finite.
-                return Some(Err(Error::InvalidInput));
-            };
+            let (x, mut y) = c
+                .generator_mul(&k)
+                .expect("an in-range scalar times the generator is finite");
             y.zeroize();
             // On every supported curve p < 2n, so one subtraction suffices.
             let r = x.reduce_once(&n);
@@ -204,10 +203,10 @@ pub(super) fn sign<D: Digest, const L: usize, C: CurveArith<L>>(
             if s.is_zero().declassify() {
                 return None;
             }
-            Some(Ok(public_pair(&r, &s)))
+            Some(public_pair(&r, &s))
         },
     )
-    .map_err(|_| Error::InvalidInput)?
+    .map_err(Error::Entropy)
 }
 
 /// Inputs have been checked at import and are bound to the same curve.

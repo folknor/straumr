@@ -375,7 +375,7 @@ fn process_and_identity_errors_read_well() {
 #[test]
 fn an_unusable_private_key_keeps_its_cause() {
     use straumr_crypto::ec::x25519::X25519Error;
-    use straumr_crypto::{algorithm_oid, der, keys::PrivateKeyError as KeyError, mldsa};
+    use straumr_crypto::{algorithm_oid, der, ec, keys::PrivateKeyError as KeyError, mldsa};
     use straumr_server::tls::{IdentityError, IdentityField};
     let encrypted = include_str!("../../straumr-crypto/testdata/p256_pkcs8_openssl_default.pem");
     let damaged = der::pem_encode("PRIVATE KEY", &[0x30, 5, 2, 1, 0]);
@@ -388,12 +388,20 @@ fn an_unusable_private_key_keeps_its_cause() {
         ];
         der::pem_encode("PRIVATE KEY", &der::encode_sequence(&fields.concat()))
     });
+    // And that of this one has none, where the curve has to be.
+    let ec = [
+        der::encode_integer(&[0]),
+        der::algorithm_identifier(algorithm_oid::EC_PUBLIC_KEY, false),
+        der::encode_octet_string(&[]),
+    ];
+    let ec = der::pem_encode("PRIVATE KEY", &der::encode_sequence(&ec.concat()));
     let trailing = der::Error::TrailingData;
     for (pem, expected) in [
         (encrypted, KeyError::PasswordRequired),
         (&damaged, KeyError::Der(der::Error::Truncated)),
         (&mldsa, KeyError::MlDsa(mldsa::Error::Der(trailing))),
         (&x25519, KeyError::X25519(X25519Error::Der(trailing))),
+        (&ec, KeyError::Ec(ec::Error::Der(der::Error::Truncated))),
     ] {
         let error = Identity::from_pem("", pem).err().unwrap();
         let error = IdentityError::of(&error).unwrap();
@@ -413,6 +421,10 @@ fn an_unusable_private_key_keeps_its_cause() {
             (KeyError::X25519(cause), [key, root]) => {
                 assert_eq!(key.downcast_ref(), Some(&cause));
                 assert_eq!(root.downcast_ref(), Some(&trailing));
+            }
+            (KeyError::Ec(cause), [key, root]) => {
+                assert_eq!(key.downcast_ref(), Some(&cause));
+                assert_eq!(root.downcast_ref(), Some(&der::Error::Truncated));
             }
             _ => panic!("{expected:?}: {below:?}"),
         }

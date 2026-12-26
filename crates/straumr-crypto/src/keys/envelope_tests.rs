@@ -66,7 +66,7 @@ impl Kind {
     fn encoding(self, cause: Error) -> PrivateKeyError {
         match self {
             Self::Rsa => rsa::Error::Der(cause).into(),
-            Self::Ec => PrivateKeyError::Ec(ec::Error::Malformed),
+            Self::Ec => PrivateKeyError::Ec(ec::Error::Der(cause)),
             Self::X25519 => X25519Error::Der(cause).into(),
             Self::MlDsa => mldsa::Error::Der(cause).into(),
         }
@@ -85,17 +85,9 @@ impl Kind {
     fn not_its_own(self) -> PrivateKeyError {
         match self {
             Self::Rsa => rsa::Error::InvalidKey.into(),
-            Self::Ec => PrivateKeyError::Ec(ec::Error::InvalidInput),
+            Self::Ec => PrivateKeyError::Ec(ec::Error::InvalidKey),
             Self::X25519 => X25519Error::InvalidKey.into(),
             Self::MlDsa => mldsa::Error::InvalidKey.into(),
-        }
-    }
-
-    /// There are no octets in the public key.
-    fn empty_public(self) -> PrivateKeyError {
-        match self {
-            Self::Ec => PrivateKeyError::Ec(ec::Error::Malformed),
-            _ => self.not_its_own(),
         }
     }
 }
@@ -244,7 +236,7 @@ fn one_envelope_for_every_type_of_key() {
                 (V1, &explicit, Envelope(Error::TrailingData)),
                 (V2, &explicit, missing(0xa1)),
                 (V2, &foreign, Refused(kind.not_its_own())),
-                (V2, &[0x81, 1, 0], Refused(kind.empty_public())),
+                (V2, &[0x81, 1, 0], Refused(kind.not_its_own())),
                 (V2, &[0x81, 0], Envelope(Error::Malformed)),
                 (V2, &uneven, Envelope(Error::Malformed)),
                 (V2, &miscounted, Envelope(Error::Malformed)),
@@ -289,13 +281,10 @@ fn every_octet_of_the_public_key_counts() {
         *public.last_mut().unwrap() ^= 2;
         let der = sample.wrapped(V2, &[&public_field(0, &public)]);
         sample.check(&der, Refused(sample.kind.not_its_own()));
-        // An elliptic curve point says in its first octet how it is written.
-        if sample.kind != Kind::Ec {
-            let mut public = sample.public.clone();
-            public[0] ^= 1;
-            let der = sample.wrapped(V2, &[&public_field(0, &public)]);
-            sample.check(&der, Refused(sample.kind.not_its_own()));
-        }
+        let mut public = sample.public.clone();
+        public[0] ^= 1;
+        let der = sample.wrapped(V2, &[&public_field(0, &public)]);
+        sample.check(&der, Refused(sample.kind.not_its_own()));
     }
     let der = x25519.wrapped(V2, &[&public_field(0, &[0; 32])]);
     x25519.check(&der, Refused(x25519.kind.not_its_own()));
@@ -391,16 +380,16 @@ fn each_type_has_its_parameters() {
     let [rsa, ec, x25519, mldsa] = &samples();
     let null = encode_null();
     let octets = encode_octet_string(&[]);
-    let not_null = Error::UnexpectedTag {
-        expected: tag::NULL,
+    let not = |expected| Error::UnexpectedTag {
+        expected,
         found: tag::OCTET_STRING,
     };
     for (sample, parameters, cause) in [
         (rsa, &[][..], Error::Truncated),
-        (rsa, &octets, not_null),
+        (rsa, &octets, not(tag::NULL)),
         (rsa, &[5, 1, 0], Error::Malformed),
-        (ec, &[], Error::Malformed),
-        (ec, &octets, Error::Malformed),
+        (ec, &[], Error::Truncated),
+        (ec, &octets, not(tag::SEQUENCE)),
         (x25519, &null, Error::TrailingData),
         (x25519, &octets, Error::TrailingData),
         (mldsa, &null, Error::TrailingData),

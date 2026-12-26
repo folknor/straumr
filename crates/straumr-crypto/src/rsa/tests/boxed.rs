@@ -140,7 +140,7 @@ fn generate_runtime_key_signs_and_exports() {
     pk.verify_pkcs1v15::<Sha256>(b"via der", &sig2).unwrap();
 }
 
-/// I-2: a 32768-bit SPKI/PKCS#1 modulus must be rejected at parse time so
+/// A 32768-bit SPKI/PKCS#1 modulus must be rejected at parse time so
 /// `BoxedMontModulus::new` doesn't run a quadratic R² precomputation on
 /// attacker-supplied huge keys.
 #[test]
@@ -574,29 +574,6 @@ fn from_pkcs1_der_rejects_even_exponent() {
     let n_bytes = boxed.modulus().to_be_bytes(256);
     // e = 4 (even, < 3 false but evenness gate fires).
     let der = encode_sequence(&[encode_integer(&n_bytes), encode_integer(&[4])].concat());
-    assert!(BoxedRsaPublicKey::from_pkcs1_der(&der).is_err());
-}
-
-/// An even (or zero) modulus must be rejected as an error, never reach
-/// `BoxedMontModulus::new` (whose `assert!(n is odd)` would panic). This is
-/// the HIGH-severity reachable-panic DoS: a crafted SPKI/cert with an even
-/// modulus is attacker-controlled input on the X.509 verification path.
-#[test]
-fn from_pkcs1_der_rejects_even_modulus() {
-    use crate::der::{encode_integer, encode_sequence};
-    let (_, boxed) = boxed_pub();
-    // Take the real 2048-bit modulus and clear bit 0 to make it even while
-    // keeping its bit length (so the size gate still passes and the
-    // odd-modulus gate is what must fire).
-    let one = BoxedUint::from_u64(1);
-    let mut n = boxed.modulus().clone();
-    if n.is_odd() {
-        n = n.sub(&one);
-    }
-    assert!(!n.is_odd(), "test modulus must be even");
-    let n_bytes = n.to_be_bytes(256);
-    let e_bytes = BoxedUint::from_u64(65537).to_be_bytes(3);
-    let der = encode_sequence(&[encode_integer(&n_bytes), encode_integer(&e_bytes)].concat());
     assert!(BoxedRsaPublicKey::from_pkcs1_der(&der).is_err());
 }
 

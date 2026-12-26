@@ -25,67 +25,66 @@ impl CurveId {
     /// Every supported curve has cofactor one. If present it must agree.
     /// Field and order widths are bounded before constructing bignums.
     ///
-    /// Returns [`Error::Malformed`] for a structural error,
+    /// Returns [`Error::Der`] for what is not valid DER,
     /// [`Error::UnsupportedCurve`] for a curve that is none of [`CurveId::ALL`]
     /// and for `implicitCurve`, which does not say which one it is, and
-    /// [`Error::InvalidInput`] for values that contradict each other: a
-    /// coefficient wider than the field, or one of these curves with another
-    /// cofactor.
+    /// [`Error::Malformed`] for what breaks another rule: a version or base point
+    /// of another form, a missing seed, a coefficient wider than the field, or
+    /// one of these curves with another cofactor.
     pub fn from_ec_parameters_der(der: &[u8]) -> Result<Self, Error> {
         use crate::der::{Reader, tag};
-        let mal = |_| Error::Malformed;
         let mut r = Reader::new(der);
         if r.peek_tag() == Some(tag::OID) {
-            let oid = r.read_oid().map_err(mal)?;
-            r.finish().map_err(mal)?;
+            let oid = r.read_oid()?;
+            r.finish()?;
             return CurveId::from_named_curve_oid(oid).ok_or(Error::UnsupportedCurve);
         }
         if r.peek_tag() == Some(tag::NULL) {
-            r.read_null().map_err(mal)?;
-            r.finish().map_err(mal)?;
+            r.read_null()?;
+            r.finish()?;
             return Err(Error::UnsupportedCurve);
         }
-        let mut seq = r.read_sequence().map_err(mal)?;
-        r.finish().map_err(mal)?;
-        let version = seq.read_unsigned_integer_bytes().map_err(mal)?;
+        let mut seq = r.read_sequence()?;
+        r.finish()?;
+        let version = seq.read_unsigned_integer_bytes()?;
         if !matches!(version, [1..=3]) {
             return Err(Error::Malformed);
         }
-        let mut field = seq.read_sequence().map_err(mal)?;
-        let field_type = field.read_oid().map_err(mal)?;
+        let mut field = seq.read_sequence()?;
+        let field_type = field.read_oid()?;
         if field_type != algorithm_oid::PRIME_FIELD {
             // What describes a curve over such a field has another type, and nobody here
             // reads that.
             return Err(Error::UnsupportedCurve);
         }
         // Bound all input widths before constructing bignums.
-        let p = bounded_uint(field.read_unsigned_integer_bytes().map_err(mal)?, MAX_BITS)
+        let p = bounded_uint(field.read_unsigned_integer_bytes()?, MAX_BITS)
             .ok_or(Error::UnsupportedCurve)?;
-        field.finish().map_err(mal)?;
+        field.finish()?;
         let flen = p.bit_len().div_ceil(8);
-        let mut curve = seq.read_sequence().map_err(mal)?;
+        let mut curve = seq.read_sequence()?;
         // SEC 1 §§C.1, 2.3.5 encode FieldElement at a fixed octet width, but
         // OpenSSL before 1.1.1 left out leading zeros, and b of P-521 has
         // one. Both must equal a named curve's in the end, so the width of
         // the encoding is not checked.
         let mut coefficient = || {
-            let bytes = curve.read_octet_string().map_err(mal)?;
-            bounded_uint(bytes, p.bit_len()).ok_or(Error::InvalidInput)
+            let bytes = curve.read_octet_string()?;
+            bounded_uint(bytes, p.bit_len()).ok_or(Error::Malformed)
         };
         let (a, b) = (coefficient()?, coefficient()?);
         if curve.peek_tag() == Some(tag::BIT_STRING) {
             // A seed may end partway through an octet. DER requires the
             // unused low bits to be zero (X.690 §§8.6, 11.2).
-            let seed = curve.read_tlv(tag::BIT_STRING).map_err(mal)?;
+            let seed = curve.read_tlv(tag::BIT_STRING)?;
             if !crate::der::is_canonical_bit_string(seed) {
-                return Err(Error::Malformed);
+                return Err(crate::der::Error::Malformed.into());
             }
         } else if version != [1] {
             // SEC 1 §C.2 requires curve.seed for ecdpVer2 and ecdpVer3.
             return Err(Error::Malformed);
         }
-        curve.finish().map_err(mal)?;
-        let base = seq.read_octet_string().map_err(mal)?;
+        curve.finish()?;
+        let base = seq.read_octet_string()?;
         let (gx, gy) = match base {
             [0x04, xy @ ..] if xy.len() == 2 * flen => (
                 Parameter::from_be_bytes(&xy[..flen]),
@@ -93,12 +92,12 @@ impl CurveId {
             ),
             _ => return Err(Error::Malformed),
         };
-        let n = bounded_uint(seq.read_unsigned_integer_bytes().map_err(mal)?, MAX_BITS)
+        let n = bounded_uint(seq.read_unsigned_integer_bytes()?, MAX_BITS)
             .ok_or(Error::UnsupportedCurve)?;
         let cofactor = (seq.peek_tag() == Some(tag::INTEGER))
-            .then(|| seq.read_unsigned_integer_bytes().map_err(mal))
+            .then(|| seq.read_unsigned_integer_bytes())
             .transpose()?;
-        seq.finish().map_err(mal)?;
+        seq.finish()?;
         let curve = TABLE
             .iter()
             .position(|candidate| *candidate == [p, a, b, gx, gy, n])
@@ -106,7 +105,7 @@ impl CurveId {
             .ok_or(Error::UnsupportedCurve)?;
         match cofactor {
             None | Some([1]) => Ok(curve),
-            Some(_) => Err(Error::InvalidInput),
+            Some(_) => Err(Error::Malformed),
         }
     }
 }
@@ -221,10 +220,7 @@ mod tests {
         omitted[2] -= 3;
         assert_eq!(CurveId::from_ec_parameters_der(&omitted), Ok(CurveId::P256));
         *bad.last_mut().unwrap() = 2;
-        assert_eq!(
-            CurveId::from_ec_parameters_der(&bad),
-            Err(Error::InvalidInput)
-        );
+        assert_eq!(CurveId::from_ec_parameters_der(&bad), Err(Error::Malformed));
     }
 
     /// Whoever has a key on another curve is told so, whichever way the file says it and
@@ -303,16 +299,21 @@ mod tests {
             Some(PublicKeyError::UnsupportedAlgorithm)
         );
 
-        for damaged in [
-            &[][..],
-            &[5, 1, 0],
-            &[5, 0, 5, 0],
-            &[6, 1, 0x80],
-            &[2, 1, 1],
+        use crate::der::{Error as DerError, tag};
+        let integer = DerError::UnexpectedTag {
+            expected: tag::SEQUENCE,
+            found: tag::INTEGER,
+        };
+        for (damaged, cause) in [
+            (&[][..], DerError::Truncated),
+            (&[5, 1, 0], DerError::Malformed),
+            (&[5, 0, 5, 0], DerError::TrailingData),
+            (&[6, 1, 0x80], DerError::Malformed),
+            (&[2, 1, 1], integer),
         ] {
             assert_eq!(
                 CurveId::from_ec_parameters_der(damaged),
-                Err(Error::Malformed),
+                Err(Error::Der(cause)),
                 "{damaged:02x?}"
             );
         }
@@ -363,7 +364,7 @@ mod tests {
             assert_eq!(parse(other), Err(Error::UnsupportedCurve), "{other:x?}");
         }
         // As wide as the prime is another curve too, and wider is no element of its field.
-        for (top, error) in [(1, Error::UnsupportedCurve), (2, Error::InvalidInput)] {
+        for (top, error) in [(1, Error::UnsupportedCurve), (2, Error::Malformed)] {
             let other = [&[top][..], &b[1..]].concat();
             assert_eq!(parse(&other), Err(error), "{top}");
         }
@@ -376,7 +377,8 @@ mod tests {
             |seed: &[u8]| CurveId::from_ec_parameters_der(&explicit_p521(1, &b, Some(seed)));
         assert_eq!(parse(&[3, 0xf8]), Ok(CurveId::P521));
         for bad in [&[][..], &[1], &[8, 0], &[3, 0xf9]] {
-            assert_eq!(parse(bad), Err(Error::Malformed), "{bad:?}");
+            let refused = Err(Error::Der(crate::der::Error::Malformed));
+            assert_eq!(parse(bad), refused, "{bad:?}");
         }
     }
 
@@ -469,7 +471,7 @@ mod tests {
         der[at.unwrap() + 2] = 0xff;
         assert_eq!(
             CurveId::from_ec_parameters_der(&der).err(),
-            Some(Error::InvalidInput)
+            Some(Error::Malformed)
         );
     }
 }

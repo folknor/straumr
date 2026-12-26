@@ -338,10 +338,9 @@ impl X25519PrivateKey {
         // RFC 8410 §3 forbids parameters and §7 wraps the raw key once more.
         info.algorithm.no_parameters()?;
         let mut inner = crate::der::Reader::new(info.private_key);
-        let scalar: &[u8; 32] = inner
-            .read_octet_string()?
-            .try_into()
-            .map_err(|_| X25519Error::InvalidKey)?;
+        let Ok(scalar) = <&[u8; 32]>::try_from(inner.read_octet_string()?) else {
+            return Err(X25519Error::InvalidKey);
+        };
         inner.finish()?;
         let key = Self::from_bytes(*scalar);
         if info
