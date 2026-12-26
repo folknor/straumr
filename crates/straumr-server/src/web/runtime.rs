@@ -42,7 +42,9 @@ use super::{
 use crate::{
     Cancelled, ConnectionError, EventSink, InvalidSetting, ListenerEvent, Phase,
     admission::{AcceptBackoff, AdmissionQueue, Demand, Places, Stage},
+    blocking::transport::lingering,
     events::Counts,
+    exchange::Goodbye,
     failure::{CutShort, Failed, departed, silent},
     time::{Deadline, expired, left},
 };
@@ -227,49 +229,51 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Socket<'_, S> {
             Err(if called_back { CutShort.into() } else { late })
         })
     }
-    async fn say_goodbye(&mut self, unread: bool) -> io::Result<()> {
+    /// Gives the start of the time for what is unread, unless the place is another's.
+    async fn end_output(&mut self, goodbye: Goodbye) -> io::Result<Option<Instant>> {
+        // Whoever drops the task goes by the phase.
+        *self.phase = goodbye.phase();
         let stream = self.stream.as_mut().expect(HELD);
-        if self.place.close() {
+        if self.place.close() && !goodbye.ends_reply {
             // A goodbye that has to wait for the peer would hold the place.
             drop(futures_lite::future::poll_once(stream.shutdown()).await);
-            return Ok(());
+            return Ok(None);
         }
-        let start = (self.cfg.transport.clocks.monotonic)();
-        let policy = crate::blocking::transport::Closing::new(
-            self.cfg.transport,
-            start,
-            Deadline::NEVER,
-            unread && !self.inlet.eof,
-        );
+        let clock = self.cfg.transport.clocks.monotonic;
+        let start = clock();
         // Nobody wants it, and it is out of the peer's way.
         self.inlet.ahead.clear();
-        timed(
-            self.cfg.transport.clocks.monotonic,
-            self.total,
-            policy.end,
-            |cx| Pin::new(&mut *stream).poll_shutdown(cx),
-        )
+        let end = goodbye.output(self.cfg.transport, start, Deadline::NEVER);
+        timed(clock, self.total, end, |cx| {
+            Pin::new(&mut *stream).poll_shutdown(cx)
+        })
         .await?;
-        let Some((deadline, mut left)) = policy.discard else {
+        Ok(Some(if goodbye.ends_reply { clock() } else { start }))
+    }
+    async fn discard(&mut self, unread: bool, start: Instant) -> io::Result<()> {
+        *self.phase = Phase::Linger;
+        let unread = unread && !self.inlet.eof;
+        let cfg = self.cfg.transport;
+        let Some((deadline, mut left)) = lingering(cfg, start, Deadline::NEVER, unread) else {
             return Ok(());
         };
+        let stream = self.stream.as_mut().expect(HELD);
         let mut buf = [0; crate::DISCARD_BLOCK];
         while left > 0 {
             let n = left.min(buf.len());
-            match timed(
-                self.cfg.transport.clocks.monotonic,
-                self.total,
-                deadline,
-                |cx| self.inlet.poll_read(cx, stream, &mut buf[..n]),
-            )
-            .await
-            {
+            let read = timed(cfg.clocks.monotonic, self.total, deadline, |cx| {
+                self.inlet.poll_read(cx, stream, &mut buf[..n])
+            });
+            match read.await {
                 Ok(0) => return Ok(()),
                 Ok(n) => left -= n,
-                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
                 Err(error) if crate::time::cancelled(&error).is_some() => return Err(error),
                 Err(error) => {
-                    self.whose.failure(Phase::Linger, Failed::wire(error));
+                    if let Err(failed) = crate::failure::goodbye(Err(error))
+                        && !*self.stop.borrow()
+                    {
+                        self.whose.failure(Phase::Linger, failed);
+                    }
                     return Ok(());
                 }
             }
@@ -586,15 +590,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
         })
         .await
     }
-    async fn close(&mut self, unread: bool) -> io::Result<()> {
-        *self.phase = Phase::Linger;
-        let result = self.say_goodbye(unread).await;
+    async fn close(&mut self, goodbye: Goodbye) -> Result<(), Failed> {
+        let result = match self.end_output(goodbye).await {
+            Err(error) if goodbye.ends_reply => {
+                return Err(Failed::wire(error).during(Phase::Response));
+            }
+            Ok(Some(start)) => self.discard(goodbye.unread, start).await,
+            ended => ended.map(drop),
+        };
         // The server ends it itself then, as on the blocking servers. What
         // goes wrong with that is no failure of the connection's.
         if *self.stop.borrow() {
             return Ok(());
         }
-        result
+        crate::failure::goodbye(result)
     }
     async fn handle<T>(
         &mut self,
@@ -863,7 +872,11 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
 /// connection comes back once that is sent, with the state that the reply had.
 ///
 /// What went wrong and was answered goes to `events`, for the connection that
-/// `info` names. What ends the connection is returned, and nowhere else.
+/// `info` names. What ends the connection is returned, and nowhere else. A client that is
+/// gone by the time the connection is closed has not failed, as with
+/// [`blocking::serve_connection`](crate::blocking::serve_connection). Only a streamed
+/// reply without a length to an HTTP/1.0 client needs that end, and has failed then in
+/// [`Phase::Response`].
 pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     app: &App,
@@ -1576,45 +1589,179 @@ async fn lingering_never_reads_past_eof() {
     assert!(response.starts_with(b"HTTP/1.1 400 "));
 }
 
-/// The client is gone before the server closes.
+/// A client that has ended its input, and what comes of the server's own end.
+#[cfg(test)]
+struct Gone {
+    input: &'static [u8],
+    /// Without one that end waits for ever.
+    error: Option<fn() -> io::Error>,
+    /// Has the server stop as it ends its output, which goes well then without an error.
+    stop: Option<watch::Sender<bool>>,
+    /// It has not ended its input, and says nothing more.
+    stays: bool,
+}
+#[cfg(test)]
+impl AsyncRead for Gone {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.stays && self.input.is_empty() {
+            return Poll::Pending;
+        }
+        buf.put_slice(std::mem::take(&mut self.input));
+        Poll::Ready(Ok(()))
+    }
+}
+#[cfg(test)]
+impl AsyncWrite for Gone {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Poll::Ready(Ok(data.len()))
+    }
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Some(stop) = &self.stop {
+            stop.send_replace(true);
+        }
+        match self.error {
+            Some(error) => Poll::Ready(Err(error())),
+            None if self.stays => Poll::Ready(Ok(())),
+            None => Poll::Pending,
+        }
+    }
+}
+/// Its reply to HTTP/1.0 ends with the connection.
+#[cfg(test)]
+fn unmeasured() -> (App, &'static [u8]) {
+    let mut app = App::default();
+    app.route(crate::Method::GET, "/", crate::BodyLimit(0), |_| async {
+        let response = crate::Response::new(crate::FinalStatus::OK);
+        super::Reply::reader(response, None, &b"all of it"[..])
+    });
+    (app, b"GET / HTTP/1.0\r\n\r\n")
+}
+
+/// Nor is one that finds the client gone, whether there is a stop or not. What a reply
+/// needs of it has failed in any case.
 #[cfg(test)]
 #[tokio::test]
 async fn a_goodbye_that_fails_during_a_stop_is_no_failure() {
-    struct Gone;
-    impl AsyncRead for Gone {
-        fn poll_read(
-            self: Pin<&mut Self>,
-            _: &mut Context<'_>,
-            _: &mut ReadBuf<'_>,
-        ) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
+    let (app, old) = unmeasured();
+    let errors: [(fn() -> io::Error, bool); 5] = [
+        (|| io::ErrorKind::NotConnected.into(), true),
+        (|| io::ErrorKind::ConnectionReset.into(), true),
+        (|| io::ErrorKind::BrokenPipe.into(), true),
+        (|| straumr_time::over(io::ErrorKind::TimedOut.into()), false),
+        (|| io::ErrorKind::PermissionDenied.into(), false),
+    ];
+    for (error, left) in errors {
+        // The stop is there from the start, or comes with the goodbye.
+        for (stop, early, input) in [
+            (false, false, &b""[..]),
+            (true, true, b""),
+            (true, false, b""),
+            (false, false, old),
+            (true, false, old),
+        ] {
+            let (sender, shutdown) = watch::channel(early);
+            let info = ContextInfo {
+                shutdown: Some(shutdown),
+                ..ContextInfo::default()
+            };
+            let stream = Gone {
+                input,
+                error: Some(error),
+                stop: stop.then_some(sender),
+                stays: false,
+            };
+            let (tx, events) = std::sync::mpsc::sync_channel(4);
+            let sink = EventSink::new(tx);
+            let served = serve_connection(stream, &app, Config::default(), info, sink);
+            let ended = served.await.err().map(|ended| ended.phase);
+            let expected = if input.is_empty() {
+                (!stop && !left).then_some(Phase::Linger)
+            } else {
+                Some(Phase::Response)
+            };
+            assert_eq!(ended, expected, "stop={stop} {early} {:?}", error());
+            assert_eq!(events.try_iter().count(), 0);
         }
     }
-    impl AsyncWrite for Gone {
-        fn poll_write(
-            self: Pin<&mut Self>,
-            _: &mut Context<'_>,
-            _: &[u8],
-        ) -> Poll<io::Result<usize>> {
-            Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
-        }
-        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Err(io::ErrorKind::NotConnected.into()))
-        }
-    }
+}
+
+/// The rest of an upload that nobody wants does not come. The server waits for that no
+/// longer than it says, which is told unless it is on its way out.
+#[cfg(test)]
+#[tokio::test]
+async fn a_stop_excuses_what_goes_wrong_behind_the_goodbye() {
+    let app = App::default();
     for stop in [false, true] {
-        let (_sender, shutdown) = watch::channel(stop);
+        let (sender, shutdown) = watch::channel(false);
         let info = ContextInfo {
             shutdown: Some(shutdown),
             ..ContextInfo::default()
         };
-        let app = App::default();
-        let served = serve_connection(Gone, &app, Config::default(), info, EventSink::default());
-        let ended = served.await.err().map(|ended| ended.phase);
-        assert_eq!(ended, (!stop).then_some(Phase::Linger));
+        let stream = Gone {
+            input: b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 9\r\n\r\n",
+            error: None,
+            stop: stop.then_some(sender),
+            stays: true,
+        };
+        let mut config = Config::default();
+        config.transport.linger_timeout = Duration::from_millis(20);
+        let (tx, events) = std::sync::mpsc::sync_channel(4);
+        let served = serve_connection(stream, &app, config, info, EventSink::new(tx)).await;
+        assert!(served.is_ok());
+        let told: Vec<_> = events.try_iter().collect();
+        if stop {
+            assert!(told.is_empty(), "{told:?}");
+        } else {
+            let [ListenerEvent::Failure { phase, cause, .. }] = &told[..] else {
+                panic!("{told:?}");
+            };
+            let expected = (Phase::Linger, crate::FailureCause::Timeout);
+            assert_eq!((*phase, *cause), expected);
+        }
+    }
+}
+
+/// Whoever drops the task of a connection goes by its phase, and there is no error then.
+#[cfg(test)]
+#[tokio::test]
+async fn a_reply_that_waits_for_its_end_is_not_over() {
+    let (app, old) = unmeasured();
+    let measured = b"GET /none HTTP/1.0\r\n\r\n";
+    for (input, expected) in [(old, Phase::Response), (measured, Phase::Linger)] {
+        let place = Held::admit(Arc::default(), 1, Instant::now);
+        let (mut phase, mut ended) = (Phase::Setup, None);
+        let host = Host {
+            total: Deadline::NEVER,
+            place: &place,
+            ends: Arc::default(),
+            shared: None,
+            threads: &Threads::shared(),
+            phase: &mut phase,
+            ended: &mut ended,
+            whose: Whose::default(),
+        };
+        let stream = Gone {
+            input,
+            error: None,
+            stop: None,
+            stays: false,
+        };
+        let info = ContextInfo::default();
+        let serving = connection(stream, &app, Config::default(), info, host);
+        assert!(timeout(Duration::from_millis(50), serving).await.is_err());
+        assert_eq!(phase, expected);
+        assert_eq!(waits(phase), expected == Phase::Linger);
     }
 }
 

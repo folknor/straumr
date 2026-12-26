@@ -14,7 +14,7 @@ use super::{
 use crate::{
     BodyError, BodyFraming, Cancelled, FailureCause, HeadErrors, Http2Error, Method, PeerError,
     Phase,
-    exchange::{BLOCK, HeadFailure, UploadState},
+    exchange::{BLOCK, Goodbye, HeadFailure, UploadState},
     failure::{Failed, departed},
     time::Deadline,
 };
@@ -289,11 +289,11 @@ pub(super) async fn serve<L: Link>(link: &mut L, start: Start<'_>) -> Result<(),
         link.excuse(excused);
     }
     if let Some(unread) = close
-        && let Err(error) = link.wire().close(unread).await
+        && let Err(failure) = link.wire().close(Goodbye::unread(unread)).await
         && !failed
         && !excused
     {
-        ended = link.report(Failed::wire(error).during(Phase::Linger));
+        ended = link.report(failure.during(Phase::Linger));
     }
     // Whatever still runs has no connection any more, but the place of one.
     link.release();
@@ -1579,7 +1579,7 @@ impl<'a> Conn<'a> {
     }
     /// The socket has failed, or the client has taken nothing for too long.
     fn cut_off<L: Link>(&mut self, link: &mut L, failed: Failed) -> Over {
-        let phase = if self.last.is_some() && !self.reply_pending() {
+        let phase = if self.parting() {
             Phase::Linger
         } else {
             self.phase()
@@ -1589,7 +1589,7 @@ impl<'a> Conn<'a> {
     /// There is no connection any more, since it `failed` at this.
     fn broken<L: Link>(&mut self, link: &mut L, failed: Failed, phase: Phase) -> Over {
         // Before nothing is left of what it was at.
-        let excused = self.excused(link);
+        let excused = self.excused(link) || (self.parting() && failed.departure().is_some());
         let failed = self.lose(failed);
         let result = match self.last.take() {
             // It had ended already, and that there was no more to say is all.
@@ -1602,6 +1602,18 @@ impl<'a> Conn<'a> {
             close: None,
             excused: true,
         }
+    }
+    /// Whether nothing is left but to close: no request is open, the system has every
+    /// reply, and the connection has come to its end or the client's input has. Work
+    /// can still go on for a request that was cancelled. A client that is
+    /// gone by now has not failed, see [`goodbye`](crate::failure::goodbye). Other
+    /// failures are told, which they are not once this is [`excused`](Self::excused).
+    fn parting(&self) -> bool {
+        let open = self.streams.values().any(|stream| stream.open);
+        (self.last.is_some() || self.eof)
+            && !open
+            && self.engine.open_streams() == 0
+            && !self.reply_pending()
     }
     /// Nobody waits for anything, and the client has said that it leaves, or was
     /// told to. That it does is no failure then. Nor is there another one once

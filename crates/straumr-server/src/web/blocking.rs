@@ -81,7 +81,7 @@ use crate::{
         listener::{Events, Listen, Origin, Slot},
         transport::{Life, Socket, Transport},
     },
-    exchange::{UploadPump, UploadState, UploadStep, Waiting},
+    exchange::{Goodbye, UploadPump, UploadState, UploadStep, Waiting},
     failure::{CutShort, Failed, departed},
     time::Deadline,
 };
@@ -1060,8 +1060,8 @@ impl Wire for Direct<'_> {
     async fn write(&mut self, b: &[u8], d: Deadline) -> io::Result<()> {
         self.link().write(b, d)
     }
-    async fn close(&mut self, unread: bool) -> io::Result<()> {
-        self.link().close(unread)
+    async fn close(&mut self, goodbye: Goodbye) -> Result<(), Failed> {
+        self.link().close(goodbye)
     }
     async fn handle<T>(
         &mut self,

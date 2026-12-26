@@ -2,6 +2,7 @@
 use super::{endpoint::Endpoint, *};
 use crate::{
     TransportConfig,
+    exchange::Goodbye,
     time::{MAX_WAIT, left},
 };
 use std::sync::Arc;
@@ -271,35 +272,66 @@ impl Conn {
 
     /// Close a connection that is done. What goes wrong with that during a
     /// stop or an eviction is no failure of the connection's, and neither is
-    /// it that there was no time left: the server ends it itself.
-    pub(crate) fn close(&self, stream: &mut impl Stream, unread: bool) -> io::Result<()> {
-        let result = self.say_goodbye(stream, unread);
-        if self.slot().is_some_and(Slot::woken) {
+    /// it that there was no time left: the server ends it itself. Nor is it one that the
+    /// client has left, see [`goodbye`](crate::failure::goodbye). An end that a
+    /// reply still needs is as much a part of it as its last byte, and fails like that.
+    pub(crate) fn close(&self, stream: &mut impl Stream, goodbye: Goodbye) -> Result<(), Failed> {
+        let ended = match self.end_output(stream, goodbye) {
+            Err(error) if goodbye.ends_reply => {
+                return Err(Failed::wire(error).during(Phase::Response));
+            }
+            ended => ended,
+        };
+        let result = ended.and_then(|begun| match begun {
+            Some((start, outer)) => self.discard(stream, goodbye.unread, start, outer),
+            None => Ok(()),
+        });
+        if self.excused() {
             return Ok(());
         }
-        result
+        crate::failure::goodbye(result)
+    }
+
+    /// Whether the server ends the connection itself, to stop or for another peer.
+    fn excused(&self) -> bool {
+        self.slot().is_some_and(Slot::woken)
     }
 
     // Half-close even with no discard budget. A peer uploading past either
     // cap may still see a reset. Successful flush never proves delivery.
-    fn say_goodbye(&self, stream: &mut impl Stream, unread: bool) -> io::Result<()> {
-        self.phase(Phase::Linger);
+    // Gives the start and the bound of the time for what is unread, unless the socket is
+    // shut already.
+    fn end_output(
+        &self,
+        stream: &mut impl Stream,
+        goodbye: Goodbye,
+    ) -> io::Result<Option<(Instant, Deadline)>> {
+        // Whoever cuts this off goes by the phase.
+        self.phase(goodbye.phase());
         let shut = self.slot().is_some_and(Slot::closing);
         let (now, outer) = self.budget()?;
-        if shut {
-            return Ok(());
+        if shut && !goodbye.ends_reply {
+            return Ok(None);
         }
-        let policy = Closing::new(
-            self.config,
-            now,
-            outer,
-            (unread || self.discarded.get()) && !self.ended.get(),
-        );
+        let end = goodbye.output(self.config, now, outer);
         stream
-            .finish_writing(policy.end.left(now))
+            .finish_writing(end.left(now))
             .map_err(|error| self.blame(error))?;
-        self.left(policy.end)?;
-        let Some((deadline, mut left)) = policy.discard else {
+        self.left(end)?;
+        let start = if goodbye.ends_reply { self.now() } else { now };
+        Ok(Some((start, outer)))
+    }
+
+    fn discard(
+        &self,
+        stream: &mut impl Stream,
+        unread: bool,
+        start: Instant,
+        outer: Deadline,
+    ) -> io::Result<()> {
+        self.phase(Phase::Linger);
+        let unread = (unread || self.discarded.get()) && !self.ended.get();
+        let Some((deadline, mut left)) = lingering(self.config, start, outer, unread) else {
             return Ok(());
         };
         let mut buf = [0; crate::DISCARD_BLOCK];
@@ -308,12 +340,15 @@ impl Conn {
             match self.read(stream, deadline, &mut buf[..n]) {
                 Ok(0) => return Ok(()),
                 Ok(n) => left -= n,
-                // A TLS peer often leaves without close_notify once it has the
-                // response. Nothing it sent here is used, so nothing is lost.
-                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
-                Err(e) => {
-                    self.remaining()?;
-                    self.failure(Phase::Linger, Failed::wire(e));
+                // Nothing the client sent here is used, so nothing is lost if it
+                // leaves, as a TLS peer often does without close_notify.
+                Err(error) => {
+                    if let Err(failed) = crate::failure::goodbye(Err(error)) {
+                        self.remaining()?;
+                        if !self.excused() {
+                            self.failure(Phase::Linger, failed);
+                        }
+                    }
                     return Ok(());
                 }
             }
@@ -323,28 +358,40 @@ impl Conn {
     }
 }
 
-/// A half-close and any discard share a start time. With zero linger
-/// we still owe the peer a FIN or a TLS close_notify.
-pub(crate) struct Closing {
-    /// Never quite over at once: the FIN itself takes no time.
-    pub end: Deadline,
-    pub discard: Option<(Deadline, usize)>,
-}
-
-impl Closing {
-    pub(crate) fn new(cfg: TransportConfig, now: Instant, outer: Deadline, unread: bool) -> Self {
+impl Goodbye {
+    /// What the connection does while its output ends.
+    pub(crate) fn phase(self) -> Phase {
+        if self.ends_reply {
+            Phase::Response
+        } else {
+            Phase::Linger
+        }
+    }
+    /// When the output has to have ended. With zero linger we still owe the peer
+    /// a FIN or a TLS close_notify, and what a reply needs has the time of any other
+    /// write of it.
+    pub(crate) fn output(self, cfg: TransportConfig, now: Instant, outer: Deadline) -> Deadline {
         let linger = cfg.linger_timeout;
-        let write = if linger.is_zero() {
+        let write = if linger.is_zero() || self.ends_reply {
             cfg.write_timeout
         } else {
             cfg.write_timeout.min(linger)
         };
-        Self {
-            end: Deadline::after(now, write.max(Duration::from_nanos(1))).min(outer),
-            discard: (unread && !linger.is_zero())
-                .then(|| (Deadline::after(now, linger).min(outer), cfg.linger_bytes)),
-        }
+        // Never quite over at once: the FIN itself takes no time.
+        Deadline::after(now, write.max(Duration::from_nanos(1))).min(outer)
     }
+}
+/// How long and how much to read of what is `unread`. The time starts together with that
+/// of the output, unless a reply had to end first.
+pub(crate) fn lingering(
+    cfg: TransportConfig,
+    start: Instant,
+    outer: Deadline,
+    unread: bool,
+) -> Option<(Deadline, usize)> {
+    let linger = cfg.linger_timeout;
+    (unread && !linger.is_zero())
+        .then(|| (Deadline::after(start, linger).min(outer), cfg.linger_bytes))
 }
 
 /// What carries an admitted connection.
@@ -663,7 +710,7 @@ impl Socket<Transport> {
     pub fn write(&self, data: &[u8], d: Deadline) -> io::Result<()> {
         self.io.output(&mut &self.stream, d, &[data])
     }
-    pub fn close(&self, unread: bool) -> io::Result<()> {
-        self.io.close(&mut &self.stream, unread)
+    pub fn close(&self, goodbye: Goodbye) -> Result<(), Failed> {
+        self.io.close(&mut &self.stream, goodbye)
     }
 }

@@ -162,7 +162,18 @@ fn echo_blocking(up: web::Upgraded<web::blocking::Stream>) -> io::Result<()> {
 }
 
 fn start(kind: Kind, acceptor: Acceptor, handshake: Duration, connections: usize) -> Running {
-    match kind {
+    telling(kind, acceptor, handshake, connections).0
+}
+
+/// A server and what it tells.
+fn telling(
+    kind: Kind,
+    acceptor: Acceptor,
+    handshake: Duration,
+    connections: usize,
+) -> (Running, mpsc::Receiver<ListenerEvent>) {
+    let (tx, events) = mpsc::sync_channel(32);
+    let running = match kind {
         Kind::Blocking => {
             let config = blocking::Config {
                 exchange: straumr_server::ExchangeConfig {
@@ -179,6 +190,7 @@ fn start(kind: Kind, acceptor: Acceptor, handshake: Duration, connections: usize
             };
             let server = blocking::Server::bind("127.0.0.1:0", config)
                 .unwrap()
+                .with_events(tx)
                 .with_tls(acceptor);
             let addr = server.local_addr().unwrap();
             let stop = server.shutdown_handle();
@@ -204,7 +216,9 @@ fn start(kind: Kind, acceptor: Acceptor, handshake: Duration, connections: usize
             app.blocking_route(straumr_server::Method::GET, "/wss", BodyLimit(0), |req| {
                 Reply::takeover(switch(&req), echo_blocking)
             });
-            let mut server = web::blocking::Server::new(app).tls(listener, acceptor);
+            let mut server = web::blocking::Server::new(app)
+                .tls(listener, acceptor)
+                .with_events(tx);
             server.admission.handshake_timeout = handshake;
             server.admission.max_connections = connections;
             server.admission.max_pending = 1;
@@ -228,7 +242,7 @@ fn start(kind: Kind, acceptor: Acceptor, handshake: Duration, connections: usize
                 BodyLimit(0),
                 |req| async move { Reply::takeover_tokio(switch(&req), echo) },
             );
-            let mut server = runtime::Server::new(app);
+            let mut server = runtime::Server::new(app).with_events(tx);
             server.admission.handshake_timeout = handshake;
             server.admission.max_connections = connections;
             server.admission.max_pending = 1;
@@ -254,7 +268,8 @@ fn start(kind: Kind, acceptor: Acceptor, handshake: Duration, connections: usize
                 join,
             }
         }
-    }
+    };
+    (running, events)
 }
 
 async fn echo(up: web::Upgraded<runtime::Stream>) -> io::Result<()> {
@@ -367,6 +382,69 @@ fn custom_alpn_respects_membership_and_server_order() {
             server.finish();
         }
     }
+}
+
+/// It has said that it leaves, and nothing was under way. That the goodbye of the server
+/// finds nobody any more is no failure of anything.
+#[test]
+fn a_client_that_leaves_with_its_goodbye_has_not_failed() {
+    let (h1, h2) = (b"http/1.1".to_vec(), b"h2".to_vec());
+    let mut told = Vec::new();
+    for kind in ALL {
+        let id = identity();
+        let (server, events) = telling(kind, Acceptor::new(id.clone()).unwrap(), TIME, 32);
+        for (version, alpn) in [(TLSv1_2, &h1), (TLSv1_3, &h1), (TLSv1_3, &h2)] {
+            if kind == Kind::Blocking && alpn == &h2 {
+                continue;
+            }
+            // Elsewhere a reset can take along what had come before it.
+            let resets: &[bool] = if cfg!(target_os = "linux") && alpn == &h1 {
+                &[false, true]
+            } else {
+                &[false]
+            };
+            for &reset in resets {
+                for _ in 0..4 {
+                    let client = trust_under(only(version), &id).alpn(vec![alpn.clone()]);
+                    let mut peer = connect(server.addr, client).unwrap();
+                    if alpn == &h2 {
+                        let hello = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0";
+                        peer.write_all(hello).unwrap();
+                        // Until the server has nothing more to say: it takes a client
+                        // that is gone before it has said goodbye for a failure.
+                        let mut seen = Vec::new();
+                        while !seen.ends_with(b"\0\0\0\x04\x01\0\0\0\0") {
+                            let mut buf = [0; 1024];
+                            let n = peer.read(&mut buf).unwrap();
+                            assert_ne!(n, 0, "{seen:?}");
+                            seen.extend_from_slice(&buf[..n]);
+                        }
+                    } else {
+                        ask(&mut peer);
+                    }
+                    if reset {
+                        // The system resets a connection that is closed with input left.
+                        peer.write_all(GET).unwrap();
+                        assert_ne!(peer.get_ref().peek(&mut [0]).unwrap(), 0);
+                    }
+                    peer.close().unwrap();
+                    drop(peer);
+                }
+                // Before the stop, which would excuse it.
+                while let Ok(event) = events.recv_timeout(Duration::from_millis(100)) {
+                    let alpn = String::from_utf8_lossy(alpn);
+                    told.push(format!("{kind:?} {version:?} {alpn} {reset}: {event:?}"));
+                }
+            }
+        }
+        server.finish();
+        told.extend(
+            events
+                .iter()
+                .map(|event| format!("{kind:?}, late: {event:?}")),
+        );
+    }
+    assert!(told.is_empty(), "{told:#?}");
 }
 
 #[test]

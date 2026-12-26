@@ -10,8 +10,9 @@
 --
 --   churn   There are at least twice as many --places (max_connections) as clients,
 --           so nobody waits for one. With --closer client the client says goodbye
---           after its reply, with --closer server the request asks for that
---           (connection: close, HTTP/1.1 only).
+--           after its reply and waits for the server's, with --closer leaver it goes
+--           without waiting, as many clients do, and with --closer server the request
+--           asks for that (connection: close, HTTP/1.1 only).
 --   queue   There are fewer places than clients, and every handler keeps its place
 --           for --wait-us without a thread. The other clients wait to be admitted.
 --           Some of that wait is in the system's own queue, in front of the
@@ -43,7 +44,8 @@
 -- server's do the server.
 --
 -- The checks: every connection had its reply and the handler ran once for each.
--- Nobody was rejected, and the server has told of no failure. With evict the client
+-- Nobody was rejected, and the server has told of no failure, not of a client that
+-- was gone before the server's goodbye either. With evict the client
 -- has seen as many connections closed as the server says it has evicted over the
 -- whole run, at least one for each new connection, and all others still answer after
 -- the window.
@@ -52,6 +54,7 @@
 --   brokkr bench server-connect --mode evict --places 64,1024,4096
 --   brokkr bench server-connect --mode queue --clients 256 --places 32
 --   brokkr bench server-connect --tls yes --protocol h1,h2
+--   brokkr bench server-connect --tls yes --closer client,leaver
 
 local result = require("result")
 
@@ -90,8 +93,11 @@ function validate(params)
     if params.mode ~= "queue" and places < 2 * clients then
         fail("--mode " .. params.mode .. ": --places has to be twice --clients or more")
     end
-    if params.closer == "server" and (params.protocol == "h2" or params.mode == "evict") then
-        fail("--closer server is for HTTP/1.1, and not where nobody closes")
+    if params.closer == "server" and params.protocol == "h2" then
+        fail("--closer server is for HTTP/1.1")
+    end
+    if params.closer ~= "client" and params.mode == "evict" then
+        fail("--closer " .. params.closer .. ": not with --mode evict, where nobody closes")
     end
 end
 

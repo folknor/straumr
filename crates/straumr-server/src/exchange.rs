@@ -23,6 +23,7 @@ use std::{
 };
 #[cfg(feature = "web")]
 use straumr_base::{Lock, panics::wake_all};
+use straumr_http_core::{CloseReason, Persistence};
 
 /// A connection cancellation must escape the exchange, and so must a
 /// connection that timed out by itself. Only a budget of the driver's is
@@ -258,6 +259,25 @@ pub(crate) struct Exchange {
     since: Option<Instant>,
 }
 
+/// How a driver closes a connection. By then everything has gone to the system that it
+/// had to say, except where `ends_reply`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Goodbye {
+    /// There may be input that nobody has read.
+    pub unread: bool,
+    /// Nothing but the end of the connection says that the last reply is whole, as
+    /// for one of unknown length to HTTP/1.0. So that is still a part of it.
+    pub ends_reply: bool,
+}
+impl Goodbye {
+    pub fn unread(unread: bool) -> Self {
+        Self {
+            unread,
+            ends_reply: false,
+        }
+    }
+}
+
 pub(crate) enum Head<'a> {
     Read(Deadline),
     Call(RequestHead<'a>),
@@ -349,7 +369,7 @@ impl Exchange {
         unread
     }
 
-    /// Return the discard decision on close. The transition callback
+    /// Return how to close, if that is next. The transition callback
     /// arbitrates reuse against listener shutdown under its admission lock.
     /// `begun` says that the next request has, in input that the engine has
     /// not been given yet.
@@ -359,11 +379,15 @@ impl Exchange {
         unread: bool,
         begun: bool,
         transition: impl FnOnce() -> bool,
-    ) -> Option<bool> {
+    ) -> Option<Goodbye> {
         let now = (self.now)();
         let buffered = !conn.remaining_input().is_empty();
-        if !conn.persistence().is_keep_alive() || conn.is_upgraded() || !transition() {
-            return Some(unread || buffered);
+        let persistence = conn.persistence();
+        if !persistence.is_keep_alive() || conn.is_upgraded() || !transition() {
+            return Some(Goodbye {
+                unread: unread || buffered,
+                ends_reply: persistence == Persistence::CloseAfter(CloseReason::UntilClose),
+            });
         }
         let timeouts = self.cfg.head_timeouts;
         let idle = timeouts

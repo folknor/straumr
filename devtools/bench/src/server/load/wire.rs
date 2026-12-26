@@ -313,16 +313,22 @@ impl Conn {
             Self::H2(conn) => conn.ended().await,
         }
     }
-    /// Say goodbye, and wait for the server's. Whoever leaves without waiting has a
-    /// TLS server answer to a socket that is gone.
+    /// Say goodbye, and wait for the server's.
     pub async fn close(&mut self) -> Result<(), Failure> {
+        self.goodbye().await;
+        self.ended().await
+    }
+    /// Say goodbye and go. The answer of a TLS server finds nobody.
+    pub async fn leave(mut self) {
+        self.goodbye().await;
+    }
+    async fn goodbye(&mut self) {
         let io = match self {
             Self::H1(conn) => conn.io(),
             Self::H2(conn) => conn.io(),
         };
         // The server may have been first.
         drop(io.shutdown().await);
-        self.ended().await
     }
 }
 

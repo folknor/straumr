@@ -1402,8 +1402,10 @@ impl ServerConn {
             Announced::Length(n) => Some(Encoder::Length(BodyLength::new(n))),
             Announced::Unmeasured if version == Version::Http10 => {
                 // HEAD ends at the blank line even without a known length.
+                // Whatever else ends the connection, the driver has to know
+                // that its end is still part of this reply.
                 if kind == ResponseKind::Body {
-                    persistence = persistence.restrict(CloseReason::UntilClose);
+                    persistence = Persistence::CloseAfter(CloseReason::UntilClose);
                 }
                 Some(Encoder::CloseDelimited)
             }

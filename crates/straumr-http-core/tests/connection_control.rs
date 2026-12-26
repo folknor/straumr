@@ -104,6 +104,38 @@ fn test_server_set_keep_alive_applies_early_and_cannot_force_open() {
     assert!(matches!(conn.poll().unwrap(), ServerEvent::Closed));
 }
 
+/// Whatever else ends the connection: a driver has to know that its end is what the
+/// client waits for. A head alone needs no such end.
+#[test]
+fn test_server_says_that_the_end_of_the_connection_ends_the_body() {
+    let unmeasured = Response::new(straumr_http_core::FinalStatus::OK).chunked();
+    let until_close = Persistence::CloseAfter(CloseReason::UntilClose);
+    for asked in ["", "Connection: close\r\n", "Connection: keep-alive\r\n"] {
+        for (method, version, ends) in [
+            ("GET", "1.0", true),
+            ("HEAD", "1.0", false),
+            ("GET", "1.1", false),
+        ] {
+            let mut conn = ServerConn::new();
+            let head = format!("{method} / HTTP/{version}\r\nHost: a\r\n{asked}\r\n");
+            assert_eq!(conn.feed(head.as_bytes()), head.len());
+            at_request_end(&mut conn);
+            let mut out = Vec::new();
+            let mut prepared = conn.prepare_response(&unmeasured).unwrap();
+            prepared.close();
+            let plan = prepared.commit(None, &mut out);
+            assert!(closes(&out));
+            if let BodyPlan::Stream(token) = plan {
+                conn.send_body(token, b"x", &mut out).unwrap();
+                conn.end_body(token, &mut out).unwrap();
+            }
+            conn.set_keep_alive(false);
+            assert!(!conn.persistence().is_keep_alive());
+            assert_eq!(conn.persistence() == until_close, ends, "{head}");
+        }
+    }
+}
+
 /// Responses are counted when complete: full bodies when written,
 /// streamed ones at `end_body`, error answers too.
 #[test]

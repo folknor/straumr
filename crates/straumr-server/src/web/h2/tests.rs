@@ -969,6 +969,62 @@ fn h2_a_client_that_said_goodbye_may_leave_at_once() {
     }
 }
 
+/// It need not have said so in HTTP/2: the end of its input says as much, once nothing
+/// is owed to it. That is all it excuses, and other failures are told.
+#[test]
+fn h2_a_client_that_has_ended_its_input_may_be_gone() {
+    let app = App::default();
+    let (info, threads) = (ContextInfo::default(), Threads::shared());
+    let errors: [(fn() -> io::Error, bool); 5] = [
+        (|| io::ErrorKind::ConnectionReset.into(), true),
+        (|| io::ErrorKind::BrokenPipe.into(), true),
+        (crate::time::expired, false),
+        (|| straumr_time::over(io::ErrorKind::TimedOut.into()), false),
+        (|| io::ErrorKind::PermissionDenied.into(), false),
+    ];
+    for (error, leaves) in errors {
+        // The end has just been read, or the connection has closed over it.
+        for finished in [false, true] {
+            for owed in [false, true] {
+                let mut conn = conn(&app, clocked(), &info, &threads, CLOCK.get());
+                let mut link = crate::web::drive::memory_link();
+                let mut client = ClientConn::new(crate::h2::conn::Config::default());
+                client.send_request(&parts(Method::GET), true).unwrap();
+                answer(&mut conn, &mut link, client.output());
+                conn.end_of_input();
+                if finished {
+                    conn.finish(Ok(()));
+                }
+                // The system has taken the reply, but has not said that it is out.
+                conn.buffered_reply = owed;
+                assert!(!conn.excused(&mut link));
+                let over = conn.cut_off(&mut link, Failed::wire(error()));
+                let ended = over.result.err().map(|failed| failed.phase);
+                let expected = match (owed, leaves) {
+                    (true, _) => Some(Some(Phase::Response)),
+                    (false, false) => Some(Some(Phase::Linger)),
+                    (false, true) => None,
+                };
+                assert_eq!(ended, expected, "{:?} {finished}", error());
+            }
+        }
+    }
+    // One whose answer is still to come has lost that.
+    let mut app = App::default();
+    let endless = |_| std::future::pending::<Response>();
+    app.route(Method::GET, "/", BodyLimit(0), endless);
+    let mut conn = conn(&app, clocked(), &info, &threads, CLOCK.get());
+    let mut link = crate::web::drive::memory_link();
+    let mut client = ClientConn::new(crate::h2::conn::Config::default());
+    client.send_request(&parts(Method::GET), true).unwrap();
+    answer(&mut conn, &mut link, client.output());
+    conn.end_of_input();
+    assert!(!conn.reply_pending());
+    let gone = Failed::wire(io::ErrorKind::ConnectionReset.into());
+    let failed = conn.cut_off(&mut link, gone).result.unwrap_err();
+    assert_eq!(failed.phase, Some(Phase::Handler));
+}
+
 /// It is no departure of the client's, and both sides see which error it was.
 #[cfg(feature = "tls")]
 #[test]
@@ -1270,7 +1326,7 @@ impl Wire for Taken {
     async fn write(&mut self, _: &[u8], _: Deadline) -> io::Result<()> {
         Ok(())
     }
-    async fn close(&mut self, _: bool) -> io::Result<()> {
+    async fn close(&mut self, _: Goodbye) -> Result<(), Failed> {
         Ok(())
     }
     fn head(&mut self, _: bool) -> bool {

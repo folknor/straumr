@@ -84,7 +84,12 @@ impl Wire {
         if let Some(outbox) = &self.outbox {
             return outbox.finish();
         }
-        self.socket.shutdown(std::net::Shutdown::Write)
+        match self.socket.shutdown(std::net::Shutdown::Write) {
+            // The system has the close_notify by now, which is the end of TLS. If the
+            // socket is connected no more, nothing is left to shut.
+            Err(error) if error.kind() == ErrorKind::NotConnected => Ok(()),
+            result => result,
+        }
     }
 
     /// What a stop leaves the connection. Nothing goes on after that.
@@ -569,6 +574,23 @@ mod tests {
         let reported = handshake_error(other);
         assert!(!crate::time::is_expired(&reported));
         assert_eq!(reported.to_string(), "transport timeout");
+    }
+
+    /// Its reset has come before the shutdown. What could not be written is no such end.
+    #[test]
+    fn a_peer_that_is_gone_leaves_nothing_to_shut() {
+        let (peer, mut wire) = wire(false);
+        assert_eq!(wire.write(b"unread").unwrap(), 6);
+        while peer.peek(&mut [0]).unwrap() == 0 {}
+        drop(peer);
+        let start = Instant::now();
+        // By then the system says so, to whoever asks the socket itself.
+        while wire.socket.shutdown(std::net::Shutdown::Write).is_ok() {
+            assert!(start.elapsed() < Duration::from_secs(5), "no reset");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        wire.shut().unwrap();
+        assert!(wire.write(b"x").is_err());
     }
 
     #[test]

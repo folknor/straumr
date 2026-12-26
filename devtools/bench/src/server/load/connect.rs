@@ -2,8 +2,10 @@
 //! `--clients` at once.
 //!
 //! * `--mode churn`: there are at least twice as many `--places` as clients, and the
-//!   connection is over with its reply. `--closer client` says goodbye,
-//!   `--closer server` has the request ask for that.
+//!   connection is over with its reply. `--closer client` says goodbye and waits for
+//!   the server's, `--closer leaver` goes without waiting, `--closer server` has the
+//!   request ask for that. None of them is a failure of anything, and the run fails
+//!   if the server tells of one.
 //! * `queue`: there are fewer places than clients, and a handler keeps its place
 //!   for `--wait-us` without a thread, so that the others wait for one.
 //! * `evict`: every place is taken by an idle connection before the window opens.
@@ -25,6 +27,8 @@ use straumr_server::{BodyLimit, FinalStatus, Method, Response};
 
 /// Connections that were told to go, as the server's diagnostics have it.
 static EVICTED: AtomicU64 = AtomicU64::new(0);
+/// Failures that it told of. The channel for its events has room for some alone.
+static FAILED: AtomicU64 = AtomicU64::new(0);
 
 /// As many as have a source address of their own, with some to spare.
 const MOST: u64 = 8_000_000;
@@ -34,7 +38,7 @@ const CONTENT: &[u8] = &[super::wire::FILL; 64];
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let common = Common::enter(args)?;
     let mode = args.choice("mode", &["churn", "queue", "evict"])?;
-    let closer = args.choice("closer", &["client", "server"])?;
+    let closer = args.choice("closer", &["client", "leaver", "server"])?;
     let clients = within(args, "clients", 1, 1024)?;
     let places = within(args, "places", 1, MAX_CONNECTIONS)?;
     let connections = within(args, "connections", 1, MOST)?;
@@ -51,14 +55,21 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     if mode != "queue" && places < 2 * clients {
         return Err(format!("--places {places}: twice --clients or more"));
     }
-    if closer == "server" && (common.h2 || evicts) {
-        return Err("--closer server: for HTTP/1.1, and not where nobody closes".to_owned());
+    if closer == "server" && common.h2 {
+        return Err("--closer server: for HTTP/1.1".to_owned());
+    }
+    if closer != "client" && evicts {
+        return Err(format!("--closer {closer}: not where nobody closes"));
     }
 
-    straumr_diagnostics::set_observer(|event| {
-        if let Event::ServerEvicted { count } = event {
+    straumr_diagnostics::set_observer(|event| match event {
+        Event::ServerEvicted { count } => {
             EVICTED.fetch_add(count as u64, Relaxed);
         }
+        Event::ServerFailed { .. } => {
+            FAILED.fetch_add(1, Relaxed);
+        }
+        _ => {}
     })
     .map_err(|_| "there is an observer already".to_owned())?;
     let tally = Arc::new(Tally::default());
@@ -112,7 +123,11 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         },
         report,
         markers,
-    )?;
+    )
+    .map_err(|error| match FAILED.load(Relaxed) {
+        0 => error,
+        failed => format!("{error}; {failed} failures told of in all"),
+    })?;
     let handled = after.get().0 - before.get().0;
     let evicted = after.get().1 - before.get().1;
     if handled != connections || ran.count("answered")? != handled {

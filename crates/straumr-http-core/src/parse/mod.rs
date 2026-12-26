@@ -130,7 +130,9 @@ pub enum CloseReason {
     ProxyConnection,
     /// HTTP/1.0 without an explicit keep-alive.
     Http10,
-    /// The end of the connection delimits the body.
+    /// The end of the connection delimits the body. In a reply that a
+    /// [`ServerConn`](crate::ServerConn) writes this comes before every other
+    /// reason: the reply is not whole until the connection has ended.
     UntilClose,
     /// The local driver disabled reuse.
     Disabled,

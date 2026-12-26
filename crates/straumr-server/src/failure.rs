@@ -446,9 +446,11 @@ impl FailureCause {
                 return Self::Tls;
             }
         }
-        // The system's own timeouts as well. Whether a read permits a 408 is
+        // The system's own timeouts as well, and those that have ended a stream,
+        // which go by another kind. Whether a read permits a 408 is
         // for exchange::phase_timeout to say, since the socket may be dead.
-        if crate::time::said(error).kind() == io::ErrorKind::TimedOut {
+        let said = crate::time::said(error);
+        if said.kind() == io::ErrorKind::TimedOut || straumr_time::ended_by(said).is_some() {
             Self::Timeout
         } else {
             Self::Transport
@@ -601,7 +603,6 @@ impl Failed {
             None => Self::new(FailureCause::Application, error),
         }
     }
-    #[cfg(feature = "web")]
     pub fn at(self, phase: Phase) -> Self {
         Self {
             phase: Some(phase),
@@ -610,7 +611,6 @@ impl Failed {
     }
     /// Pin the phase in which this ended the connection. If its time was up,
     /// that is the phase, whatever it was doing.
-    #[cfg(feature = "web")]
     pub fn during(self, phase: Phase) -> Self {
         let over = self.cause == FailureCause::Cancelled(Cancelled::ConnectionDeadline);
         self.at(if over { Phase::Connection } else { phase })
@@ -636,6 +636,22 @@ impl Failed {
     /// if the connection has to go by the time somebody asks.
     pub fn cut_short(&self) -> bool {
         cut_short(&self.error)
+    }
+    /// How the client has left, if that is all this says. Neither a time that was up nor
+    /// this server's own end of the wait is that, although a stream may say of
+    /// both that the connection was aborted.
+    pub fn departure(&self) -> Option<io::ErrorKind> {
+        match self.cause {
+            FailureCause::Cancelled(Cancelled::PeerDisconnected(kind)) => Some(kind),
+            FailureCause::Transport if !self.cut_short() => {
+                match crate::time::said(&self.error).kind() {
+                    // TLS without a close_notify. Whoever leaves need not send one.
+                    io::ErrorKind::UnexpectedEof => Some(io::ErrorKind::ConnectionAborted),
+                    kind => is_gone(kind).then_some(kind),
+                }
+            }
+            _ => None,
+        }
     }
     /// Whether a handshake ended with this because the server stops or wants
     /// the place. Of a server that is `stopping` that is also its own end of the
@@ -687,16 +703,24 @@ pub(crate) fn is_gone(kind: io::ErrorKind) -> bool {
 #[cfg(feature = "web")]
 pub(crate) fn departed(error: io::Error) -> Failed {
     let failed = Failed::wire(error);
-    if failed.cause != FailureCause::Transport {
-        return failed;
+    match failed.departure() {
+        Some(kind) if failed.cause == FailureCause::Transport => {
+            Cancelled::PeerDisconnected(kind).into()
+        }
+        _ => failed,
     }
-    let kind = match crate::time::said(&failed.error).kind() {
-        // TLS without a close_notify. Whoever leaves need not send one.
-        io::ErrorKind::UnexpectedEof => io::ErrorKind::ConnectionAborted,
-        kind if is_gone(kind) => kind,
-        _ => return failed,
-    };
-    Cancelled::PeerDisconnected(kind).into()
+}
+/// What has come of closing a connection on which nothing is owed any more. That the
+/// client has left by then is no failure: that the system has taken a reply never said that
+/// it would arrive, and what the system says of a client that is gone, if anything,
+/// depends on who was first by a moment. All there is to go by is the kind of the
+/// error, also from a stream of the application's. Other than that a goodbye can fail
+/// as anything else can.
+pub(crate) fn goodbye(result: io::Result<()>) -> Result<(), Failed> {
+    match result.map_err(Failed::wire) {
+        Err(failed) if failed.departure().is_some() => Ok(()),
+        result => result,
+    }
 }
 /// Whether `error` is something that neither this server nor a clock can have
 /// caused by ending the connection: TLS has judged what the peer sent, or the
@@ -983,6 +1007,55 @@ mod tests {
         }
         assert!(!is_gone(ErrorKind::UnexpectedEof));
         assert!(!is_gone(ErrorKind::TimedOut));
+    }
+
+    /// Both have the kind of a connection that the client has cut off.
+    #[test]
+    fn neither_a_timeout_nor_this_servers_own_end_is_a_departure() {
+        use io::ErrorKind::{
+            BrokenPipe, ConnectionAborted, ConnectionReset, NotConnected, PermissionDenied,
+            TimedOut, UnexpectedEof, WouldBlock,
+        };
+        let leaves = |error| Failed::wire(error).departure();
+        for kind in [BrokenPipe, ConnectionAborted, ConnectionReset, NotConnected] {
+            assert_eq!(leaves(kind.into()), Some(kind));
+            assert!(goodbye(Err(kind.into())).is_ok());
+        }
+        assert_eq!(leaves(UnexpectedEof.into()), Some(ConnectionAborted));
+        for kind in [TimedOut, WouldBlock] {
+            let over = || straumr_time::over(kind.into());
+            assert_eq!(over().kind(), ConnectionAborted);
+            assert_eq!(
+                goodbye(Err(over())).unwrap_err().cause,
+                FailureCause::Timeout
+            );
+        }
+        for error in [
+            CutShort.into(),
+            Cancelled::Forced.into(),
+            Cancelled::DrainExpired.into(),
+            Cancelled::ConnectionDeadline.into(),
+            crate::time::expired(),
+            io::Error::from(PermissionDenied),
+        ] {
+            assert!(goodbye(Err(error)).is_err());
+        }
+        #[cfg(feature = "tls")]
+        for (verdict, left) in [
+            (straumr_tls::tls::Error::BadRecordMac, false),
+            (straumr_tls::tls::Error::Truncated, true),
+        ] {
+            let error = io::Error::new(UnexpectedEof, verdict);
+            assert_eq!(leaves(error).is_some(), left);
+        }
+        // What the client gave as its reason stays with it.
+        #[cfg(feature = "web")]
+        {
+            let cancel = ResetCause::Peer(straumr_http_core::h2::ErrorCode::CANCEL);
+            let failed = departed(io::Error::other(cancel));
+            assert_eq!(failed.departure(), Some(ConnectionReset));
+            assert!(failed.error.get_ref().unwrap().is::<ResetCause>());
+        }
     }
 
     #[test]

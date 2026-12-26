@@ -92,8 +92,8 @@ use crate::{
     Phase, RequestHead, Response, ServerConn, UploadLimit,
     events::Whose,
     exchange::{
-        BLOCK, BodyBudget, Exchange, Head, HeadFailure, UploadPump, UploadStep, declared_length,
-        expectation_refusal, head_out,
+        BLOCK, BodyBudget, Exchange, Goodbye, Head, HeadFailure, UploadPump, UploadStep,
+        declared_length, expectation_refusal, head_out,
     },
     failure::Failed,
 };
@@ -231,7 +231,12 @@ pub struct ConnectionInfo {
 /// reads are made before the handler decides whether to collect the body.
 ///
 /// A failure that was answered goes to `events`, identified by `info`, and
-/// the one that ends the connection is returned.
+/// the one that ends the connection is returned. That the client has left by the time
+/// the connection is closed is none, by the kind of the stream's error:
+/// [`NotConnected`](io::ErrorKind::NotConnected), [`BrokenPipe`](io::ErrorKind::BrokenPipe),
+/// [`ConnectionReset`](io::ErrorKind::ConnectionReset),
+/// [`ConnectionAborted`](io::ErrorKind::ConnectionAborted) or
+/// [`UnexpectedEof`](io::ErrorKind::UnexpectedEof).
 pub fn serve_connection<S, H, F>(
     mut stream: S,
     config: Config,
@@ -454,19 +459,19 @@ impl Driver {
             self.io.failure(Phase::Head, error.failed());
         }
         if !kept {
-            return self.close(stream, false);
+            return self.close(stream, Goodbye::default());
         }
         self.io.remaining()?;
         let Some(response) = self.config.exchange.head_errors.response(conn, error) else {
-            return self.close(stream, false);
+            return self.close(stream, Goodbye::default());
         };
         self.io.phase(Phase::Response);
         self.send(stream, conn, response)?;
-        self.close(stream, true)
+        self.close(stream, Goodbye::unread(true))
     }
 
-    fn close(&self, stream: &mut impl Stream, unread: bool) -> Result<(), Failed> {
-        self.io.close(stream, unread).map_err(Failed::wire)
+    fn close(&self, stream: &mut impl Stream, goodbye: Goodbye) -> Result<(), Failed> {
+        self.io.close(stream, goodbye)
     }
 
     fn admitted<F, R>(
@@ -524,12 +529,12 @@ impl Driver {
                 // the request from the handler.
                 let event = exchange.poll(&mut conn).map_err(Failed::internal)?;
                 if !matches!(event, Head::Failed(_)) && !self.waits()? {
-                    return self.close(stream, false);
+                    return self.close(stream, Goodbye::default());
                 }
                 match event {
                     Head::Call(head) => {
                         if self.io.slot().is_some_and(|s| !s.transition(false)) {
-                            return self.close(stream, false);
+                            return self.close(stream, Goodbye::default());
                         }
                         self.io.phase(Phase::Handler);
                         let ctx = Context::new(self, false);
@@ -548,7 +553,7 @@ impl Driver {
                         let idle = exchange.idle_since(&conn);
                         let slot = self.io.slot().zip(idle);
                         if slot.is_some_and(|(slot, since)| !slot.idle(since)) {
-                            return self.close(stream, false);
+                            return self.close(stream, Goodbye::default());
                         }
                         let received = self.receive(stream, &mut conn, head_deadline, cap);
                         // Empty lines are nothing, and leave it as idle as before.
@@ -560,7 +565,7 @@ impl Driver {
                         }
                         if let Err(e) = received {
                             if e.cut_short() {
-                                return self.close(stream, false);
+                                return self.close(stream, Goodbye::default());
                             }
                             if !crate::exchange::phase_timeout(&e.error) {
                                 return Err(e);
@@ -569,7 +574,7 @@ impl Driver {
                         }
                     }
                     Head::Again => continue,
-                    Head::Close => return self.close(stream, false),
+                    Head::Close => return self.close(stream, Goodbye::default()),
                     Head::Failed(error) => {
                         return self.head_error(stream, &mut conn, error);
                     }
@@ -591,10 +596,10 @@ impl Driver {
             if response.send(self, stream, &mut conn)?.is_break() {
                 return Ok(());
             }
-            if let Some(discard) = exchange.finish(&conn, unread, false, || {
+            if let Some(goodbye) = exchange.finish(&conn, unread, false, || {
                 self.io.slot().is_none_or(|s| s.transition(true))
             }) {
-                return self.close(stream, discard);
+                return self.close(stream, goodbye);
             }
         }
     }

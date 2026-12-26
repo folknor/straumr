@@ -11,7 +11,8 @@ use crate::{
         transport::{Conn, Life, Socket},
     },
     exchange::{
-        Exchange, Head, HeadFailure, UploadPump, UploadState, UploadStep, Waiting, instead, prepare,
+        Exchange, Goodbye, Head, HeadFailure, UploadPump, UploadState, UploadStep, Waiting,
+        instead, prepare,
     },
     failure::{Failed, Kept, departed, silent},
     time::Deadline,
@@ -221,7 +222,8 @@ pub(crate) trait Wire: Runs {
         self.read(b, deadline).await
     }
     async fn write(&mut self, b: &[u8], deadline: Deadline) -> io::Result<()>;
-    async fn close(&mut self, unread: bool) -> io::Result<()>;
+    /// See [`Conn::close`].
+    async fn close(&mut self, goodbye: Goodbye) -> Result<(), Failed>;
     /// Wait for the application's part of a request. A driver may end that with
     /// the peer's departure, and asks before each look how much of the request
     /// body the peer still `owes`, see [`Ahead::wants`].
@@ -322,7 +324,11 @@ impl App {
 /// before the first read.
 ///
 /// What went wrong and was answered goes to `events`, for the connection that
-/// `info` names. What ends the connection is returned, and nowhere else.
+/// `info` names. What ends the connection is returned, and nowhere else. A client that is
+/// gone by the time the connection is closed has not failed, as with
+/// [`blocking::serve_connection`](crate::blocking::serve_connection). Only a streamed
+/// reply without a length to an HTTP/1.0 client needs that end, and has failed then in
+/// [`Phase::Response`].
 pub fn serve_connection<S: Stream>(
     stream: S,
     app: &App,
@@ -543,8 +549,8 @@ impl<S: Stream> Wire for Socket<S> {
     async fn write(&mut self, b: &[u8], d: Deadline) -> io::Result<()> {
         self.io.output(&mut self.stream, d, &[b])
     }
-    async fn close(&mut self, unread: bool) -> io::Result<()> {
-        self.io.close(&mut self.stream, unread)
+    async fn close(&mut self, goodbye: Goodbye) -> Result<(), Failed> {
+        self.io.close(&mut self.stream, goodbye)
     }
     fn ahead(&mut self) -> Option<&mut Ahead> {
         Some(&mut self.ahead)
@@ -601,7 +607,7 @@ impl Wire for Memory<'_> {
         self.1.extend_from_slice(b);
         Ok(())
     }
-    async fn close(&mut self, _: bool) -> io::Result<()> {
+    async fn close(&mut self, _: Goodbye) -> Result<(), Failed> {
         Ok(())
     }
     fn phase(&mut self, phase: Phase) {
@@ -1425,10 +1431,6 @@ fn engine(error: crate::UsageError) -> Failed {
     Failed::internal(io::Error::other(error))
 }
 
-async fn close(w: &mut impl Wire, unread: bool) -> Result<(), Failed> {
-    w.close(unread).await.map_err(Failed::wire)
-}
-
 pub(crate) async fn drive(
     w: &mut impl Wire,
     app: &App,
@@ -1493,7 +1495,7 @@ pub(crate) async fn drive(
                 Head::Call(h) => break Ok(h.to_owned()),
                 Head::Again => continue,
                 Head::Close => {
-                    close(w, false).await?;
+                    w.close(Goodbye::default()).await?;
                     return Ok(None);
                 }
                 Head::Read(d) => {
@@ -1513,7 +1515,7 @@ pub(crate) async fn drive(
                             Deadline::after(start, cfg.idle_buffer_timeout)
                         });
                         if since.is_some_and(|since| !w.idle(since)) {
-                            close(w, false).await?;
+                            w.close(Goodbye::default()).await?;
                             return Ok(None);
                         }
                         let mut first = [0; 512];
@@ -1550,7 +1552,7 @@ pub(crate) async fn drive(
                     if let Err(e) = result {
                         if e.cut_short() {
                             // TLS peers are owed a close_notify.
-                            close(w, false).await?;
+                            w.close(Goodbye::default()).await?;
                             return Ok(None);
                         }
                         if !crate::exchange::phase_timeout(&e.error) {
@@ -1587,7 +1589,7 @@ pub(crate) async fn drive(
             if let Err(failure @ HeadFailure::Parse(_)) = head {
                 whose.failure(Phase::Head, failure.failed());
             }
-            close(w, false).await?;
+            w.close(Goodbye::default()).await?;
             return Ok(None);
         }
         // At once: a connection that only waits for a head may have ended
@@ -1612,7 +1614,7 @@ pub(crate) async fn drive(
                     let mut reply = app.decorate(response.into());
                     answer(w, &mut c, &site, &mut reply, unread, &mut bufs).await?;
                 }
-                close(w, unread).await?;
+                w.close(Goodbye::unread(unread)).await?;
                 return Ok(None);
             }
         };
@@ -1684,11 +1686,11 @@ pub(crate) async fn drive(
         let begun = w
             .ahead()
             .is_some_and(|ahead| c.progress_with(ahead.rest()) == Progress::Head);
-        if let Some(discard) = exchange.finish(&c, unread, begun, || {
+        if let Some(goodbye) = exchange.finish(&c, unread, begun, || {
             w.phase(Phase::Head);
             !w.stopping() && !lost(w) && w.head(true)
         }) {
-            close(w, discard).await?;
+            w.close(goodbye).await?;
             return Ok(None);
         }
     }

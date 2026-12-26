@@ -69,7 +69,7 @@ changelog = [
   { version = 1, date = 2026-12-25, note = "First version" },
 ]
 params.mode = { choices = ["churn", "queue", "evict"], default = "churn", help = "churn: places for all, the connection ends with its reply; queue: fewer places than clients, all busy; evict: every place is taken by an idle connection, of which one has to go each time" }
-params.closer = { choices = ["client", "server"], default = "client", help = "who ends a connection in churn and queue; server is for HTTP/1.1" }
+params.closer = { choices = ["client", "leaver", "server"], default = "client", help = "who ends a connection in churn and queue; leaver: the client, without waiting for the server's goodbye; server: for HTTP/1.1" }
 params.clients = { integer = "u32", min = 1, max = 1024, default = "32", help = "connections that are made at once" }
 params.places = { integer = "u32", min = 1, max = 4096, default = "256", help = "max_connections: at least twice --clients, and less than --clients for queue" }
 params.wait-us = { integer = "u32", min = 1, max = 10000000, default = "1000", help = "microseconds that a handler keeps its place in queue" }

@@ -159,6 +159,7 @@ test("server-connect has a queue only with fewer places than clients", function(
     refused("server-connect", { "--connections", "31" }, "one for each")
     refused("server-connect", { "--closer", "server", "--protocol", "h2" }, "HTTP/1.1")
     refused("server-connect", { "--closer", "server", "--mode", "evict" }, "nobody closes")
+    refused("server-connect", { "--closer", "leaver", "--mode", "evict" }, "nobody closes")
     local r = go("server-connect",
         { "--mode", "queue", "--places", "16", "--connections", "5000" },
         report(CONNECT, { "mode=queue", "places=16", "wait_us=1000", "most_placed=16" }))

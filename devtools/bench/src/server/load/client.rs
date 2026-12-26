@@ -272,8 +272,10 @@ fn source(n: u64) -> Ipv4Addr {
 /// What becomes of a connection after its reply.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ends {
-    /// The client says goodbye.
+    /// The client says goodbye, and waits for the server's.
     Client,
+    /// It says goodbye and is gone.
+    Leaver,
     /// The client waits for the server to.
     Server,
     /// Nobody does, until the server needs the place.
@@ -314,6 +316,7 @@ impl Visitor {
             .record(took.saturating_sub(dialed.connect + dialed.handshake));
         match self.ends {
             Ends::Client => conn.close().await?,
+            Ends::Leaver => conn.leave().await,
             Ends::Server => conn.ended().await?,
             Ends::Evicted => drop(self.held.send(conn)),
         }
@@ -437,10 +440,11 @@ fn connect(args: &mut Args, runtime: &Runtime, target: &Target, what: &Arc<Prepa
     // Idle connections that are there when the window opens.
     let standing = args.u64("standing")?;
     let ends = match args
-        .choice("ends", &["client", "server", "evicted"])?
+        .choice("ends", &["client", "leaver", "server", "evicted"])?
         .as_str()
     {
         "client" => Ends::Client,
+        "leaver" => Ends::Leaver,
         "server" => Ends::Server,
         _ => Ends::Evicted,
     };
