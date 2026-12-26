@@ -54,6 +54,10 @@ name = "dial"
 required-features = ["dial", "tokio"]
 
 [[test]]
+name = "dial_goodbye"
+required-features = ["dial", "tokio"]
+
+[[test]]
 name = "shutdown"
 required-features = ["tls"]
 

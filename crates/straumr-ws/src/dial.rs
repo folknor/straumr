@@ -8,15 +8,17 @@ use std::{
     net::SocketAddr,
     pin::Pin,
     sync::Arc,
-    task::{Context, Poll},
+    task::{Context, Poll, Waker},
     time::Duration,
 };
 
 use futures_lite::{AsyncRead, AsyncWrite, future};
+use straumr_base::panics::{contain, discard};
 use straumr_crypto::rng::{EntropySource, OsRng};
 use straumr_http::{
     ConnectStage, Connector, DialOptions, Direct, Driver, Duplex, Error as HttpError, ErrorKind,
-    InvalidRequest, LocalKind, Protocol, Resolver, Target, TlsPeer, TlsPolicy, TransportRoute,
+    InvalidRequest, LocalKind, Protocol, Resolver, Target, TlsPeer, TlsPolicy, Transport,
+    TransportRoute,
     socket::DnsPool,
     straumr_tls::tls::{Error as TlsError, HandshakeInfo},
 };
@@ -192,6 +194,13 @@ impl Dialer {
     /// `HttpConnector::shared_system` there (feature `system-trust`) makes one that goes by the
     /// proxy settings and the trust of this machine.
     ///
+    /// A stream that the connector has handed over can still be given up, for instance because
+    /// the server refuses the upgrade or the time runs out. If it works and nothing of the
+    /// request is stuck in it, its `poll_close` is then called once, so that TLS can say
+    /// `close_notify`. Nobody waits for that or calls it again. If the future of `tokio::dial` is
+    /// dropped, the call comes from that drop, which can be on another thread and outside of any
+    /// runtime.
+    ///
     /// # Examples
     ///
     /// ```
@@ -341,7 +350,10 @@ impl Dialer {
     #[cfg(feature = "tokio")]
     async fn open(&self, url: &str, handshake: &ClientHandshake) -> Result<Opened, DialError> {
         let opening = self.prepare(url, handshake, Driver::Tokio)?;
-        self.establish(opening).await
+        let mut work = std::pin::pin!(self.establish(opening));
+        // Declared after the work, so that it is dropped before it.
+        let relay = Relay::default();
+        poll_fn(|cx| relay.poll(cx, work.as_mut())).await
     }
 
     async fn establish(&self, opening: Opening) -> Result<Opened, DialError> {
@@ -349,20 +361,28 @@ impl Dialer {
         let deadline = target.deadline.clone();
         #[cfg(feature = "tokio")]
         let driver = target.driver;
-        let transport = target.connect(self.connector.as_ref()).await?;
-        if !matches!(transport.route, TransportRoute::Origin(Protocol::Http1)) {
+        let Transport {
+            // Declared before the stream, so that it is dropped after it. The route can hold the
+            // turn to try a password at a proxy, and nothing may go out once another has that.
+            route,
+            io,
+            tls_peer,
+            origin_handshake: handshake,
+        } = target.connect(self.connector.as_ref()).await?;
+        let mut io = DialIo {
+            io: Some(io),
+            request_unflushed: false,
+            failed: false,
+            deadline: &deadline,
+            #[cfg(feature = "tokio")]
+            driver,
+        };
+        if !matches!(route, TransportRoute::Origin(Protocol::Http1)) {
             return Err(DialError::Connector(HttpError::with_source(
                 ErrorKind::Invalid,
                 InvalidRequest::Route,
             )));
         }
-        let (tls_peer, handshake) = (transport.tls_peer, transport.origin_handshake);
-        let mut io = DialIo {
-            io: transport.io,
-            deadline: &deadline,
-            #[cfg(feature = "tokio")]
-            driver,
-        };
         let upgrade = async {
             opening::drive_client(&mut io, client)
                 .await
@@ -374,7 +394,7 @@ impl Dialer {
         };
         let (connection, protocol) = deadline.race(upgrade, late).await?;
         Ok(Opened {
-            io: io.io,
+            io: io.into_inner(),
             tls_peer,
             handshake,
             clock: Arc::clone(deadline.clock()),
@@ -412,24 +432,129 @@ struct Opening {
     client: ClientOpening,
 }
 
+/// The stream until the connection on it is open. If the dial comes to nothing, whichever way,
+/// the drop of this makes one attempt to close it: a TLS peer can tell by the `close_notify` that
+/// the end was meant (RFC 8446 section 6.1).
+///
+/// There is no attempt while a part of the request may still wait in the stream, since a
+/// close can send that, and it can hold a password. Nor is there one after a failure, also
+/// where the server's refusal was found behind that. What TLS itself still owes, such as the
+/// answer to a key update, may go out.
 struct DialIo<'a> {
-    io: Box<dyn Duplex>,
+    /// Taken only by what consumes this.
+    io: Option<Box<dyn Duplex>>,
+    /// From the first attempt to write until a flush has succeeded.
+    request_unflushed: bool,
+    failed: bool,
     deadline: &'a Cutoff,
     #[cfg(feature = "tokio")]
     driver: Driver,
 }
 
+impl DialIo<'_> {
+    /// For the user of the connection, who decides about its end from now on.
+    fn into_inner(mut self) -> Box<dyn Duplex> {
+        self.io.take().expect("only a consumed stream is taken")
+    }
+
+    fn call<T>(
+        &mut self,
+        poll: impl FnOnce(Pin<&mut Box<dyn Duplex>>) -> Poll<io::Result<T>>,
+    ) -> Poll<io::Result<T>> {
+        let io = self.io.as_mut().expect("only a consumed stream is taken");
+        let result = poll(Pin::new(io));
+        if let Poll::Ready(Err(e)) = &result {
+            self.failed |= e.kind() != io::ErrorKind::Interrupted;
+        }
+        result
+    }
+}
+
+impl Drop for DialIo<'_> {
+    fn drop(&mut self) {
+        let Some(mut io) = self.io.take() else {
+            return;
+        };
+        // It can be a stream of the caller's. If it panics, that must not take the place of the
+        // error that is being returned, nor come out of the drop of a future. While this thread
+        // unwinds the stream is only dropped.
+        if !self.request_unflushed && !self.failed && !std::thread::panicking() {
+            contain(|| {
+                let mut cx = Context::from_waker(Waker::noop());
+                // Whether it worked makes no difference to anybody.
+                drop(Pin::new(&mut io).poll_close(&mut cx));
+            });
+        }
+        discard(io);
+    }
+}
+
+/// Between the work of a future that can be dropped at any time and the task that polls it.
+///
+/// Whatever that work registers for a wake, at any depth, is the waker of this. A TLS driver
+/// wakes who last waited for a read when it is closed, and with the last close of [`DialIo`]
+/// that can come in the middle of the drop of the future. Its executor may hold a lock then. So
+/// this is dropped before the work, and from then on there is nobody to wake.
+#[cfg(feature = "tokio")]
+#[derive(Default)]
+struct Relay(Arc<Slot>);
+
+/// The task to wake. No waker is called, cloned or dropped with this locked.
+#[cfg(feature = "tokio")]
+#[derive(Default)]
+struct Slot(straumr_base::Lock<Option<Waker>>);
+
+#[cfg(feature = "tokio")]
+impl Relay {
+    fn poll<F: Future>(&self, cx: &Context<'_>, work: Pin<&mut F>) -> Poll<F::Output> {
+        // Before the poll, since that can wake at once.
+        let task = cx.waker().clone();
+        let before = self.0.0.lock().replace(task);
+        drop(before);
+        let waker = Waker::from(Arc::clone(&self.0));
+        work.poll(&mut Context::from_waker(&waker))
+    }
+}
+
+/// Of the one handle and not of the slot, which lives as long as anybody has its waker.
+#[cfg(feature = "tokio")]
+impl Drop for Relay {
+    fn drop(&mut self) {
+        let task = self.0.0.lock().take();
+        discard(task);
+    }
+}
+
+#[cfg(feature = "tokio")]
+impl std::task::Wake for Slot {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        let task = self.0.lock().take();
+        if let Some(task) = task {
+            task.wake();
+        }
+    }
+}
+
 impl OpeningIo for DialIo<'_> {
     fn poll_read(&mut self, cx: &mut Context<'_>, chunk: &mut [u8]) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.io).poll_read(cx, chunk)
+        self.call(|io| io.poll_read(cx, chunk))
     }
 
     fn poll_write(&mut self, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.io).poll_write(cx, bytes)
+        self.request_unflushed = true;
+        self.call(|io| io.poll_write(cx, bytes))
     }
 
     fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.io).poll_flush(cx)
+        let flushed = self.call(|io| io.poll_flush(cx));
+        if matches!(flushed, Poll::Ready(Ok(()))) {
+            self.request_unflushed = false;
+        }
+        flushed
     }
 
     fn cutoff(&self) -> Option<&Cutoff> {
@@ -681,7 +806,7 @@ pub(crate) mod blocking {
     use super::*;
     use crate::blocking::{Punctual, Sealed, WebSocket};
     use std::{
-        task::{Wake, Waker, ready},
+        task::{Wake, ready},
         time::Instant,
     };
     use straumr_base::Lock;
@@ -1302,7 +1427,8 @@ pub(crate) mod tokio {
     /// Opens a connection to a `ws://` or `wss://` URL and returns it ready
     /// to use, with the subprotocol the server selected. Call it in a runtime
     /// with IO and time enabled, and use the connection in the same one.
-    /// Dropping the future gives up the attempt.
+    /// Dropping the future gives up the attempt. If the connection was there by then, that tries
+    /// once to close it and does not wait: see [`Dialer::with_connector`].
     ///
     /// `handshake` carries the subprotocols, headers, `Origin`, limits and
     /// keepalive. It can be used again: every call sends a fresh nonce in

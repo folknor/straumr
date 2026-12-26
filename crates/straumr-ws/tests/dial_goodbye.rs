@@ -1,0 +1,613 @@
+//! What the peer hears of a dial that is given up once its connection is there.
+
+use std::{
+    io::{self, Read, Write},
+    net::TcpListener,
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering::SeqCst},
+    },
+    task::{Context, Poll, Wake, Waker},
+    thread,
+    time::Duration,
+};
+
+use futures_util::{AsyncRead, AsyncWrite};
+use straumr_http::{
+    Connect, Duplex, ForwardProxy, PreparedForward, Protocol, Target, Transport, TransportRoute,
+};
+use straumr_proxy::{HttpConnector, Proxy, ProxyConnector, Resolver, Route};
+use straumr_test_support::{HandClock, Peer};
+use straumr_tls::{
+    TlsStream,
+    tls::{
+        Connection, Identity, ProtocolVersion, RootCertStore, ServerConfig, ServerPolicy,
+        SigningKey, Trust,
+    },
+    x509::{Certificate, Time, Validity},
+};
+use straumr_ws::{
+    AcceptPolicy, ClientHandshake, Connector, DialError, Dialer, Direct, ServerHandshake,
+    TlsPolicy, blocking, tokio as ws,
+};
+
+const LIMIT: Duration = Duration::from_secs(20);
+const TIME: Duration = Duration::from_secs(10);
+const REFUSAL: &[u8] = b"HTTP/1.1 401 No\r\nContent-Length: 0\r\n\r\n";
+const WRONG: &[u8] = b"HTTP/1.1 101 OK\r\nUpgrade: websocket\r\nConnection: upgrade\r\n\
+    Sec-WebSocket-Accept: AAAAAAAAAAAAAAAAAAAAAAAAAAA=\r\n\r\n";
+
+fn identity(version: ProtocolVersion) -> (ServerConfig, TlsPolicy) {
+    let validity = Validity::new(
+        Time::utc(2024, 1, 1, 0, 0, 0),
+        Time::utc(2044, 1, 1, 0, 0, 0),
+    );
+    let (cert, key) = Certificate::loopback_server(&validity, &["localhost"]).unwrap();
+    let chain = vec![cert.to_der().to_vec()];
+    let mut roots = RootCertStore::new();
+    roots.add_der(chain[0].clone()).unwrap();
+    let identity = Identity::new(chain, SigningKey::Ecdsa(key)).unwrap();
+    let config = ServerConfig::builder(ServerPolicy::public().versions(&[version]), identity);
+    (
+        config.build().unwrap(),
+        TlsPolicy::with_trust(Trust::roots(roots).unwrap()),
+    )
+}
+
+fn head(from: &mut impl Read) {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        let mut byte = [0];
+        from.read_exact(&mut byte).unwrap();
+        head.push(byte[0]);
+    }
+}
+
+/// Reads to the end. Whether that was announced.
+fn announced<S: Read + Write>(tls: &mut TlsStream<S>) -> bool {
+    let rest = tls.read_to_end(&mut Vec::new());
+    let announced = tls.connection().received_close_notify();
+    assert_eq!(rest.is_ok(), announced, "{rest:?}");
+    announced
+}
+
+/// The server hands a connection over with a route that no WebSocket can take.
+struct Misled(Direct);
+impl Connector for Misled {
+    fn connect(&self, target: Target) -> Connect<'_> {
+        Box::pin(async move {
+            let mut transport = self.0.connect(target).await?;
+            transport.route = TransportRoute::Origin(Protocol::Http2);
+            Ok(transport)
+        })
+    }
+}
+
+/// The time runs out once the client waits for the answer. The server cannot do that: it can have
+/// the request before the client knows that all of it is out.
+struct Impatient(Direct, Arc<HandClock>);
+impl Connector for Impatient {
+    fn connect(&self, target: Target) -> Connect<'_> {
+        Box::pin(async move {
+            let mut transport = self.0.connect(target).await?;
+            transport.io = Box::new(Waits(transport.io, Arc::clone(&self.1)));
+            Ok(transport)
+        })
+    }
+}
+struct Waits(Box<dyn Duplex>, Arc<HandClock>);
+impl AsyncRead for Waits {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        let read = Pin::new(&mut self.0).poll_read(cx, buf);
+        if read.is_pending() {
+            self.1.advance(TIME);
+        }
+        read
+    }
+}
+impl AsyncWrite for Waits {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_close(cx)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum End {
+    Refused,
+    Malformed,
+    /// The connector says that it speaks HTTP/2.
+    Misled,
+    TimeIsUp,
+    /// The future is dropped.
+    Dropped,
+}
+
+#[test]
+fn a_server_over_tls_hears_that_the_end_is_meant() {
+    use ProtocolVersion::{TLSv1_2, TLSv1_3};
+    // Over TLS 1.3 a server sends tickets behind the handshake. Whoever goes without having read
+    // them leaves input in the socket, and the reset for that can overtake the goodbye. So the
+    // ends without an answer are tried without tickets.
+    for (version, end) in [
+        (TLSv1_2, End::Refused),
+        (TLSv1_3, End::Refused),
+        (TLSv1_2, End::Malformed),
+        (TLSv1_3, End::Malformed),
+        (TLSv1_2, End::Misled),
+        (TLSv1_2, End::TimeIsUp),
+        (TLSv1_2, End::Dropped),
+    ] {
+        for on_tokio in [false, true] {
+            if end == End::Dropped && !on_tokio {
+                continue;
+            }
+            let case = format!("{version:?} {end:?} {on_tokio}");
+            let (server, policy) = identity(version);
+            let clock = HandClock::new();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (asked, waits) = tokio::sync::oneshot::channel();
+            let peer = thread::spawn(move || {
+                let socket = Peer::accept(&listener, LIMIT);
+                let mut tls = TlsStream::new(socket, Connection::server(&server)).unwrap();
+                if end != End::Misled {
+                    head(&mut tls);
+                }
+                match end {
+                    End::Refused => tls.write_all(REFUSAL).unwrap(),
+                    End::Malformed => tls.write_all(WRONG).unwrap(),
+                    End::Dropped => asked.send(()).unwrap(),
+                    End::Misled | End::TimeIsUp => {}
+                }
+                announced(&mut tls)
+            });
+            let direct = Direct(policy);
+            let connector: Arc<dyn Connector> = match end {
+                End::Misled => Arc::new(Misled(direct)),
+                End::TimeIsUp => Arc::new(Impatient(direct, Arc::clone(&clock))),
+                _ => Arc::new(direct),
+            };
+            let dialer = Dialer::new()
+                .with_connector(connector)
+                .with_timeout(TIME)
+                .with_clock(clock.handle());
+            let url = format!("wss://localhost:{port}/");
+            let request = ClientHandshake::template();
+            let failure = if on_tokio {
+                runtime().block_on(async {
+                    tokio::select! {
+                        biased;
+                        Ok(()) = waits => None,
+                        dialled = ws::dial(&url, &request, &dialer) => dialled.err(),
+                    }
+                })
+            } else {
+                blocking::dial(&url, &request, &dialer).err()
+            };
+            let expected = matches!(
+                (end, &failure),
+                (End::Refused, Some(DialError::Refused(_)))
+                    | (End::Malformed, Some(DialError::Response(_)))
+                    | (End::Misled, Some(DialError::Connector(_)))
+                    | (End::TimeIsUp, Some(DialError::Timeout { .. }))
+                    | (End::Dropped, None)
+            );
+            assert!(expected, "{case}: {failure:?}");
+            assert!(peer.join().unwrap(), "{case}: cut off");
+        }
+    }
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+/// The server and the proxy on the way to it, each with TLS of its own.
+#[test]
+fn both_ends_of_a_tunnel_hear_that_the_end_is_meant() {
+    let (server, policy) = identity(ProtocolVersion::TLSv1_3);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = format!(
+        "https://localhost:{}",
+        listener.local_addr().unwrap().port()
+    );
+    let peer = thread::spawn(move || {
+        [(); 2].map(|()| {
+            let socket = Peer::accept(&listener, LIMIT);
+            let mut outer = TlsStream::new(socket, Connection::server(&server)).unwrap();
+            head(&mut outer);
+            outer.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+            let mut inner = TlsStream::new(&mut outer, Connection::server(&server)).unwrap();
+            head(&mut inner);
+            inner.write_all(REFUSAL).unwrap();
+            let told = announced(&mut inner);
+            (told, announced(&mut outer))
+        })
+    });
+    let route = Route::Proxy(Proxy::parse(&proxy).unwrap());
+    let routes = ProxyConnector::new(Resolver::routes(vec![route]))
+        .with_proxy_tls(policy.clone())
+        .with_origin_tls(policy);
+    let dialer = Dialer::new().with_connector(Arc::new(HttpConnector::new(routes)));
+    let (url, request) = ("wss://localhost:9/", ClientHandshake::template());
+    let failure = blocking::dial(url, &request, &dialer).unwrap_err();
+    assert!(matches!(failure, DialError::Refused(_)), "{failure:?}");
+    let failure = runtime().block_on(ws::dial(url, &request, &dialer));
+    let failure = failure.unwrap_err();
+    assert!(matches!(failure, DialError::Refused(_)), "{failure:?}");
+    assert_eq!(peer.join().unwrap(), [(true, true); 2]);
+}
+
+/// What a stream does with the request and what follows it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Then {
+    /// It takes the request, and nothing comes back.
+    Silent,
+    /// The same after an interrupted read, write and flush.
+    Interrupts,
+    /// It takes a part of the request and then nothing.
+    Stalls,
+    /// It does not get the request out.
+    Holds,
+    Refuses,
+    /// It does not take the request, but there is a refusal.
+    BreaksAndRefuses,
+    BreaksInFlush,
+    BreaksInRead,
+    /// The peer was first.
+    Ends,
+    Opens,
+    /// The time runs out in the poll that reads the `101`.
+    OpensLate,
+}
+
+/// How a stream takes its close.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Closing {
+    Done,
+    Pends,
+    Panics,
+}
+
+/// What became of the stream and of its route, in turn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Event {
+    Close,
+    StreamGone,
+    RouteGone,
+}
+
+#[derive(Default)]
+struct Seen {
+    events: Mutex<Vec<Event>>,
+    /// Of whoever waited for the stream, also while it was not open yet. A close wakes them, as
+    /// that of a TLS driver does.
+    readers: Mutex<Vec<Waker>>,
+}
+impl Seen {
+    fn note(&self, event: Event) {
+        self.events.lock().unwrap().push(event);
+    }
+    fn waits(&self, cx: &Context<'_>) {
+        self.readers.lock().unwrap().push(cx.waker().clone());
+    }
+}
+
+struct Line {
+    then: Then,
+    closing: Closing,
+    head: Vec<u8>,
+    reply: Vec<u8>,
+    interrupted: [bool; 3],
+    clock: Arc<HandClock>,
+    seen: Arc<Seen>,
+}
+impl Line {
+    fn interrupts(&mut self, call: usize) -> bool {
+        self.then == Then::Interrupts && !std::mem::replace(&mut self.interrupted[call], true)
+    }
+}
+impl AsyncRead for Line {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.interrupts(0) {
+            return Poll::Ready(Err(io::ErrorKind::Interrupted.into()));
+        }
+        match self.then {
+            Then::Refuses | Then::BreaksAndRefuses => self.reply = REFUSAL.to_vec(),
+            Then::BreaksInRead => return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into())),
+            Then::Ends => return Poll::Ready(Ok(0)),
+            Then::Opens | Then::OpensLate => {
+                let (request, _) = ServerHandshake::from_head(&self.head).unwrap().unwrap();
+                let accepted = AcceptPolicy::new().check(&request).unwrap();
+                accepted.write_response(&mut self.reply);
+                if self.then == Then::OpensLate {
+                    self.clock.slip(TIME);
+                }
+            }
+            _ => {
+                self.seen.waits(cx);
+                return Poll::Pending;
+            }
+        }
+        buf[..self.reply.len()].copy_from_slice(&self.reply);
+        Poll::Ready(Ok(self.reply.len()))
+    }
+}
+impl AsyncWrite for Line {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.interrupts(1) {
+            return Poll::Ready(Err(io::ErrorKind::Interrupted.into()));
+        }
+        let mut n = buf.len();
+        match self.then {
+            Then::Stalls if !self.head.is_empty() => return Poll::Pending,
+            Then::Stalls => n /= 2,
+            Then::BreaksAndRefuses => {
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+            _ => {}
+        }
+        self.head.extend_from_slice(&buf[..n]);
+        Poll::Ready(Ok(n))
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.interrupts(2) {
+            return Poll::Ready(Err(io::ErrorKind::Interrupted.into()));
+        }
+        match self.then {
+            Then::Holds => Poll::Pending,
+            Then::BreaksInFlush => Poll::Ready(Err(io::ErrorKind::PermissionDenied.into())),
+            _ => Poll::Ready(Ok(())),
+        }
+    }
+    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.seen.note(Event::Close);
+        cx.waker().wake_by_ref();
+        for waker in self.seen.readers.lock().unwrap().drain(..) {
+            waker.wake();
+        }
+        match self.closing {
+            Closing::Done => Poll::Ready(Ok(())),
+            Closing::Pends => Poll::Pending,
+            Closing::Panics => panic!("a stream that panics"),
+        }
+    }
+}
+impl Drop for Line {
+    fn drop(&mut self) {
+        self.seen.note(Event::StreamGone);
+        assert_ne!(self.closing, Closing::Panics, "and panics again");
+    }
+}
+
+struct Turn(Arc<Seen>);
+impl ForwardProxy for Turn {
+    fn authorize(
+        self: Box<Self>,
+        _: &straumr_http::Method,
+        _: &str,
+    ) -> straumr_http::Result<PreparedForward> {
+        unreachable!("nobody forwards a WebSocket")
+    }
+}
+impl Drop for Turn {
+    fn drop(&mut self) {
+        self.0.note(Event::RouteGone);
+    }
+}
+
+/// Waits once before it hands over the stream, and leaves a waker of that wait behind in it.
+struct Lines {
+    then: Then,
+    closing: Closing,
+    forwards: bool,
+    clock: Arc<HandClock>,
+    seen: Arc<Seen>,
+}
+impl Connector for Lines {
+    fn connect(&self, target: Target) -> Connect<'_> {
+        Box::pin(async move {
+            let mut waited = false;
+            std::future::poll_fn(|cx| {
+                if std::mem::replace(&mut waited, true) {
+                    return Poll::Ready(());
+                }
+                self.seen.waits(cx);
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            })
+            .await;
+            let line = Line {
+                then: self.then,
+                closing: self.closing,
+                head: Vec::new(),
+                reply: Vec::new(),
+                interrupted: [false; 3],
+                clock: Arc::clone(&self.clock),
+                seen: Arc::clone(&self.seen),
+            };
+            let mut transport = Transport::origin(line, target.preferred_protocol);
+            if self.forwards {
+                transport.route = TransportRoute::Forward(Box::new(Turn(Arc::clone(&self.seen))));
+            }
+            Ok(transport)
+        })
+    }
+}
+
+struct Woken(AtomicBool);
+impl Wake for Woken {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, SeqCst);
+    }
+}
+
+struct Given {
+    dialer: Dialer,
+    clock: Arc<HandClock>,
+    seen: Arc<Seen>,
+}
+fn given(then: Then, closing: Closing, forwards: bool) -> Given {
+    let (clock, seen) = (HandClock::new(), Arc::<Seen>::default());
+    let lines = Lines {
+        then,
+        closing,
+        forwards,
+        clock: Arc::clone(&clock),
+        seen: Arc::clone(&seen),
+    };
+    let dialer = Dialer::new()
+        .with_connector(Arc::new(lines))
+        .with_timeout(TIME)
+        .with_clock(clock.handle());
+    Given {
+        dialer,
+        clock,
+        seen,
+    }
+}
+
+const URL: &str = "ws://a.example/";
+
+/// Nobody waits for the peer. The task is not woken by the drop of its own future: its executor
+/// may be in the middle of that. There is no runtime here, as there may be none at a drop.
+#[test]
+fn whoever_waits_in_vain_tries_once_to_close_and_wakes_nobody() {
+    use Event::{Close, StreamGone};
+    for (then, closing, events) in [
+        (Then::Silent, Closing::Done, &[Close, StreamGone][..]),
+        (Then::Silent, Closing::Pends, &[Close, StreamGone]),
+        (Then::Silent, Closing::Panics, &[Close, StreamGone]),
+        (Then::Interrupts, Closing::Done, &[Close, StreamGone]),
+        // A close could send the rest of the request.
+        (Then::Stalls, Closing::Done, &[StreamGone]),
+        (Then::Holds, Closing::Done, &[StreamGone]),
+    ] {
+        for time_is_up in [false, true] {
+            let case = format!("{then:?} {closing:?} {time_is_up}");
+            let given = given(then, closing, false);
+            let request = ClientHandshake::template();
+            let mut dial = Box::pin(ws::dial(URL, &request, &given.dialer));
+            let woken = Arc::new(Woken(AtomicBool::new(true)));
+            let waker = Waker::from(Arc::clone(&woken));
+            let mut cx = Context::from_waker(&waker);
+            while woken.0.swap(false, SeqCst) {
+                assert!(dial.as_mut().poll(&mut cx).is_pending(), "{case}");
+            }
+            assert!(given.seen.events.lock().unwrap().is_empty(), "{case}");
+            if time_is_up {
+                given.clock.advance(TIME);
+                assert!(woken.0.load(SeqCst), "{case}: asleep");
+                let Poll::Ready(done) = dial.as_mut().poll(&mut cx) else {
+                    panic!("{case}: it waits");
+                };
+                let late = matches!(done, Err(DialError::Timeout { .. }));
+                assert!(late, "{case}");
+            } else {
+                drop(dial);
+                assert!(!woken.0.load(SeqCst), "{case}: woken");
+            }
+            assert_eq!(*given.seen.events.lock().unwrap(), events, "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_dial_that_fails_closes_only_a_stream_that_works() {
+    use Event::{Close, StreamGone};
+    type Expected = fn(&DialError) -> bool;
+    let refused: Expected = |e| matches!(e, DialError::Refused(_));
+    let broken: Expected = |e| matches!(e, DialError::Io(_));
+    let late: Expected = |e| matches!(e, DialError::Timeout { .. });
+    for (then, closing, expected, events) in [
+        (
+            Then::Refuses,
+            Closing::Done,
+            refused,
+            &[Close, StreamGone][..],
+        ),
+        (Then::Refuses, Closing::Pends, refused, &[Close, StreamGone]),
+        // The refusal is what the caller hears all the same.
+        (
+            Then::Refuses,
+            Closing::Panics,
+            refused,
+            &[Close, StreamGone],
+        ),
+        (Then::Ends, Closing::Done, broken, &[Close, StreamGone]),
+        (Then::OpensLate, Closing::Done, late, &[Close, StreamGone]),
+        (
+            Then::BreaksAndRefuses,
+            Closing::Done,
+            refused,
+            &[StreamGone],
+        ),
+        (Then::BreaksInFlush, Closing::Done, broken, &[StreamGone]),
+        (Then::BreaksInRead, Closing::Done, broken, &[StreamGone]),
+    ] {
+        for on_tokio in [false, true] {
+            let case = format!("{then:?} {closing:?} {on_tokio}");
+            let given = given(then, closing, false);
+            let request = ClientHandshake::template();
+            let failure = if on_tokio {
+                let dial = ws::dial(URL, &request, &given.dialer);
+                runtime().block_on(dial).map(drop)
+            } else {
+                blocking::dial(URL, &request, &given.dialer).map(drop)
+            };
+            let failure = failure.unwrap_err();
+            assert!(expected(&failure), "{case}: {failure:?}");
+            assert_eq!(*given.seen.events.lock().unwrap(), events, "{case}");
+        }
+    }
+}
+
+/// Another connection can try the same password once the route is gone.
+#[test]
+fn the_route_goes_after_the_stream() {
+    use Event::{Close, RouteGone, StreamGone};
+    let given = given(Then::Silent, Closing::Done, true);
+    let failure = blocking::dial(URL, &ClientHandshake::template(), &given.dialer).unwrap_err();
+    assert!(matches!(failure, DialError::Connector(_)), "{failure:?}");
+    let events = given.seen.events.lock().unwrap();
+    assert_eq!(*events, [Close, StreamGone, RouteGone]);
+}
+
+#[test]
+fn the_end_of_an_open_connection_is_its_users_business() {
+    let request = ClientHandshake::template();
+    let given = given(Then::Opens, Closing::Done, false);
+    let (socket, _) = blocking::dial(URL, &request, &given.dialer).unwrap();
+    assert!(given.seen.events.lock().unwrap().is_empty());
+    drop(socket);
+    let dialled = runtime().block_on(ws::dial(URL, &request, &given.dialer));
+    drop(dialled.unwrap());
+    let events = given.seen.events.lock().unwrap();
+    assert_eq!(*events, [Event::StreamGone; 2]);
+}
