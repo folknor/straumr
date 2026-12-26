@@ -174,6 +174,13 @@ pub(crate) fn listener_alpn(configured: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, crat
 }
 
 impl HeadErrors {
+    pub(crate) fn refusal(self, error: PeerError) -> Response {
+        match self {
+            Self::Detailed => Response::from_error(&error),
+            Self::Empty => Response::new(error.status()),
+        }
+    }
+
     pub(crate) fn response(self, conn: &mut ServerConn, failure: HeadFailure) -> Option<Response> {
         use HeadFailure::{Parse, Timeout};
         use PeerError::{
@@ -183,13 +190,12 @@ impl HeadErrors {
             (_, Timeout) if matches!(conn.progress(), Progress::Idle | Progress::Closed) => {
                 return None;
             }
-            (Self::Detailed, Parse(e)) => Response::from_error(&e),
             (Self::Detailed, Timeout) => Response::new(crate::FinalStatus::REQUEST_TIMEOUT),
             (Self::Empty, Timeout | Parse(UnexpectedEof | Http2Preface)) => return None,
             (Self::Empty, Parse(UnsupportedVersion | UnsupportedTransferEncoding)) => {
                 Response::new(crate::FinalStatus::BAD_REQUEST)
             }
-            (Self::Empty, Parse(e)) => Response::new(e.status()),
+            (_, Parse(error)) => self.refusal(error),
         };
         // A partial head must become a failed request before it can be answered.
         if conn.progress() == Progress::Head {

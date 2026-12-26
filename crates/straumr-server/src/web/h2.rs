@@ -12,8 +12,7 @@ use super::{
     drive::{Cut, Runs, Wire},
 };
 use crate::{
-    BodyError, BodyFraming, Cancelled, FailureCause, HeadErrors, Http2Error, Method, PeerError,
-    Phase,
+    BodyError, BodyFraming, Cancelled, FailureCause, Http2Error, Method, PeerError, Phase,
     exchange::{BLOCK, Goodbye, HeadFailure, UploadState},
     failure::{Failed, departed},
     time::Deadline,
@@ -1051,11 +1050,8 @@ impl<'a> Conn<'a> {
         // Or what still comes would be kept while the answer waits for a window.
         stream.mail.let_go();
         stream.mail.set_phase(Phase::Response);
-        let mut response = match self.cfg.exchange.head_errors {
-            HeadErrors::Detailed => crate::Response::from_error(&error),
-            HeadErrors::Empty => crate::Response::new(error.status()),
-        };
-        response = self.app.decorate(response.into()).response;
+        let response = self.cfg.exchange.head_errors.refusal(error);
+        let mut response = self.app.decorate(response.into()).response;
         let date = self.cfg.transport.clocks.date();
         let head = match method {
             Some(method) => ResponseHead::new(method, &response, date.as_ref()),

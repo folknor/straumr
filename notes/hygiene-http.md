@@ -845,21 +845,6 @@ peer that sends whole empty fragments is stopped by the message timeout alone, a
 
 Bench: PARTLY - `brokkr bench ws-messages --content ping --size 8 --driver tokio,tokio-split`: us_per_message, what a budget for control frames would add. Missed: a flood without waiting and empty fragments (--frame is 125 or more); access to the counters is API.
 
-## HTTP-159 - The answer to a refused request head is chosen twice
-
-*Paths relative to `crates/straumr-server/src/`.*
-
-`HeadErrors::response` in `exchange.rs` makes the answer to a request refused at its head for HTTP/1.1, and
-`Conn::refuse` in `web/h2.rs` makes it for the 413, 414 and 431 of HTTP/2, with its own `match` on `HeadErrors`
-(`Response::from_error` for `Detailed`, the bare status for `Empty`). They agree, and the test
-`both_versions_refuse_a_head_with_the_same_answer` compares them. A new variant of `HeadErrors`, or another text for
-one of them, has to be written twice.
-
-Move: a function on `HeadErrors` that takes the `PeerError` and returns the `Response`, without the changes to the
-state of the HTTP/1.1 connection that `response` makes.
-
-Bench: N/A
-
 ## HTTP-162 - A panic of the caller's own code can still reach others in straumr-http
 
 *Paths relative to `crates/straumr-http/src/`. From reading this crate and its dependencies, not reproduced.*
