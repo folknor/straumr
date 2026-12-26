@@ -850,8 +850,8 @@ pub enum ConfigError {
     /// [`ServerIdentity::stapled_crl`] has no `nextUpdate`. It can revoke,
     /// but tells no client that the server's certificate is good.
     StapledCrlUndated,
-    /// [`ServerIdentity::stapled_ocsp_response`] has no bytes.
-    StapledOcspEmpty,
+    /// Why [`ServerIdentity::stapled_ocsp_response`] could not read a successful response.
+    StapledOcsp(crate::x509::OcspError),
     /// The stapled CRL and OCSP response do not fit into the leaf's extensions
     /// in a TLS 1.3 `Certificate` message: 65535 bytes, with 4 bytes of
     /// framing for the CRL and 8 for the response. A server for TLS 1.2 alone has room for
@@ -906,7 +906,7 @@ impl core::fmt::Display for ConfigError {
             ConfigError::NoTrust => "there is no root certificate to trust a peer by",
             ConfigError::StapledCrl(_) => "stapled_crl cannot be used",
             ConfigError::StapledCrlUndated => "stapled_crl does not say when it expires",
-            ConfigError::StapledOcspEmpty => "the stapled OCSP response is empty",
+            ConfigError::StapledOcsp(_) => "stapled_ocsp_response cannot be used",
             ConfigError::IdentityChainEmpty => "the identity has no certificate",
             ConfigError::IdentityChainTooLarge => "the certificates of the identity are too large",
             ConfigError::IdentityCertificate { index, .. } => {
@@ -974,6 +974,7 @@ impl core::error::Error for ConfigError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::StapledCrl(cause) => Some(cause),
+            Self::StapledOcsp(cause) => Some(cause),
             Self::IdentityCertificate { cause, .. } | Self::SignerKey(cause) => Some(cause),
             _ => None,
         }

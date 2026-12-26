@@ -7,7 +7,7 @@ use super::shown::ShownChain;
 use super::signer::HandshakeSigner;
 use super::{CertChain, CrlStore, ProtocolVersion};
 use crate::signature_registry::{SignaturePolicy, Use, find_by_tls_scheme};
-use crate::x509::{Certificate, KeyUsageBit};
+use crate::x509::{Certificate, KeyUsageBit, OcspResponse};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use straumr_crypto::ec::BoxedEcdsaPrivateKey;
@@ -426,15 +426,20 @@ impl ServerIdentity {
     /// the leaf cert (RFC 6066 §8). The server only emits it when the
     /// client opted in by sending `status_request` in its ClientHello.
     ///
-    /// Without any bytes it is [`ConfigError::StapledOcspEmpty`]. Whether it is about the
-    /// leaf, or can be read at all, is not checked. A client that asked for it refuses the
-    /// server if not.
+    /// A responder error or any other failure of [`OcspResponse::from_der`] gives
+    /// [`ConfigError::StapledOcsp`]. The client still checks the signature, dates
+    /// and status for the leaf. The server builder checks the size for its TLS versions.
     pub fn stapled_ocsp_response(mut self, der: Vec<u8>) -> Result<Self, ConfigError> {
-        if der.is_empty() {
-            return Err(ConfigError::StapledOcspEmpty);
-        }
-        self.ocsp_response = Some(der);
+        let response = OcspResponse::from_der(der).map_err(ConfigError::StapledOcsp)?;
+        self.ocsp_response = Some(response.into_der());
         Ok(self)
+    }
+
+    // Exercise the message length limits independently of the OCSP encoding.
+    #[cfg(test)]
+    pub(super) fn with_ocsp_size(mut self, size: usize) -> Self {
+        self.ocsp_response = Some(alloc::vec![0; size]);
+        self
     }
 
     /// DER bytes of a CRL to staple to the leaf certificate in TLS 1.3, for

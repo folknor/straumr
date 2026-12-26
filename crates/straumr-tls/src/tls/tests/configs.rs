@@ -326,9 +326,12 @@ fn a_replaced_identity_starts_from_the_policy() {
         Suite::EcdheEcdsaAes128GcmSha256,
         Suite::Aes128GcmSha256,
     ]);
-    let crl = CaFixture::new(b"configs-crl").crl_der_revoking(1);
+    let ca = CaFixture::new(b"configs-crl");
+    let crl = ca.crl_der_revoking(1);
+    let (leaf, _) = ca.issue(b"configs-leaf", HOST, 2, &validity());
+    let response = ca.ocsp(&leaf, false);
     let stapling = |identity: ServerIdentity| {
-        let own = identity.stapled_ocsp_response(vec![1, 2, 3]).unwrap();
+        let own = identity.stapled_ocsp_response(response.clone()).unwrap();
         own.stapled_crl(crl.clone()).unwrap()
     };
     let mut server = ServerConfig::builder(policy.clone(), stapling(rsa().into()))
@@ -622,6 +625,29 @@ fn a_server_speaks_h2_in_tls13_alone() {
     }
 }
 
+#[test]
+fn a_server_refuses_an_unsuccessful_or_damaged_ocsp_response() {
+    use crate::x509::{OcspError, OcspErrorStatus};
+    use core::error::Error as _;
+
+    let own = ServerIdentity::new(ecdsa(CurveId::P384));
+    let refused = |der| own.clone().stapled_ocsp_response(der).err().unwrap();
+    let cause = OcspError::Unsuccessful(OcspErrorStatus::TryLater);
+    let error = refused(vec![0x30, 3, 0x0a, 1, 3]);
+    assert_eq!(error, ConfigError::StapledOcsp(cause.clone()));
+    assert_eq!(
+        error.source().unwrap().downcast_ref::<OcspError>(),
+        Some(&cause)
+    );
+
+    for der in [vec![], vec![0x30, 3, 0x0a, 1]] {
+        assert!(matches!(
+            refused(der),
+            ConfigError::StapledOcsp(OcspError::Invalid(_))
+        ));
+    }
+}
+
 /// The name may come later, and nothing else.
 #[test]
 fn what_cannot_be_used_is_no_configuration() {
@@ -638,14 +664,12 @@ fn what_cannot_be_used_is_no_configuration() {
     let staple = |versions: &[ProtocolVersion], size: usize| {
         let policy = ServerPolicy::public().versions(versions);
         let own = ServerIdentity::new(ecdsa(CurveId::P384));
-        match own.stapled_ocsp_response(vec![0; size]) {
-            Ok(own) => ServerConfig::builder(policy, own).build().err(),
-            Err(error) => Some(error),
-        }
+        ServerConfig::builder(policy, own.with_ocsp_size(size))
+            .build()
+            .err()
     };
     let large = Some(ConfigError::StaplesTooLarge);
     for versions in [&[TLSv1_2][..], &[TLSv1_3], &[TLSv1_2, TLSv1_3]] {
-        assert_eq!(staple(versions, 0), Some(ConfigError::StapledOcspEmpty));
         assert_eq!(staple(versions, 1), None);
         assert_eq!(staple(versions, (1 << 24) - 4), large);
         let old = versions == [TLSv1_2];
@@ -653,10 +677,8 @@ fn what_cannot_be_used_is_no_configuration() {
     }
     // The largest one that is accepted can be sent.
     let policy = ServerPolicy::public().versions(&[TLSv1_2]);
-    let server = ServerConfig::builder(policy, ecdsa(CurveId::P384))
-        .staple(|own| own.stapled_ocsp_response(vec![0; (1 << 24) - 5]))
-        .build()
-        .unwrap();
+    let own = ServerIdentity::new(ecdsa(CurveId::P384)).with_ocsp_size((1 << 24) - 5);
+    let server = ServerConfig::builder(policy, own).build().unwrap();
     let client = unverifying_client(TLSv1_2, TLSv1_2).build().unwrap();
     let mut client = Connection::client(&client).unwrap();
     let mut server = Connection::server(&server);

@@ -2006,7 +2006,7 @@ fn staples_are_checked_before_there_is_a_client() {
     // Its size comes first: this is no CRL either.
     assert_eq!(own().stapled_crl(der.clone()).err(), large);
     let ocsp = |max| {
-        let own = own().stapled_ocsp_response(der.clone()).unwrap();
+        let own = own().with_ocsp_size(der.len());
         server(max).identity(own).build()
     };
     assert_eq!(ocsp(V13).err(), large);
@@ -2015,7 +2015,7 @@ fn staples_are_checked_before_there_is_a_client() {
     // Each fits, and both do not. TLS 1.2 alone does not send the CRL.
     let both = |max, ocsp: usize| {
         let own = own().stapled_crl(s.crl(9)).unwrap();
-        let own = own.stapled_ocsp_response(der[..ocsp].to_vec()).unwrap();
+        let own = own.with_ocsp_size(ocsp);
         server(max).identity(own).build().err()
     };
     assert_eq!(both(V13, 5000), None);

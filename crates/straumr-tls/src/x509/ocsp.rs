@@ -692,6 +692,11 @@ impl OcspResponse {
         &self.der
     }
 
+    /// Recover the original bytes after checking the response for stapling.
+    pub(crate) fn into_der(self) -> Vec<u8> {
+        self.der
+    }
+
     /// The PEM encoding.
     pub fn to_pem(&self) -> String {
         pem_encode(PEM_LABEL, &self.der)
