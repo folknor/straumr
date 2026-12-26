@@ -20,7 +20,7 @@ use straumr_tls::{
     tls::{
         ClientAuth, ClientConfig, ClientConfigBuilder, ClientPolicy, Connection,
         ProtocolVersion::{TLSv1_2, TLSv1_3},
-        RootCertStore, ServerConfig, ServerPolicy, SigningKey,
+        RootCertStore, ServerConfig, ServerPolicy, SigningKey, Trust,
     },
 };
 use straumr_ws::ServerHandshake;
@@ -280,9 +280,7 @@ fn trust(identity: &Identity) -> ClientConfigBuilder {
 fn trust_under(policy: ClientPolicy, identity: &Identity) -> ClientConfigBuilder {
     let mut roots = RootCertStore::new();
     roots.add_pem(&identity.certificate_pem()).unwrap();
-    ClientConfig::builder(policy)
-        .roots(roots)
-        .server_name("localhost")
+    ClientConfig::builder(policy, Trust::roots(roots).unwrap()).server_name("localhost")
 }
 
 /// A client for this version alone.
@@ -330,7 +328,7 @@ fn custom_alpn_respects_membership_and_server_order() {
         (vec![h2.clone(), h1.clone()], &h2),
     ] {
         let allows_h2 = protocols.contains(&h2);
-        let config = ServerConfig::builder(ServerPolicy::public(), id.clone().into())
+        let config = ServerConfig::builder(ServerPolicy::public(), id.clone())
             .alpn(protocols)
             .build()
             .unwrap();
@@ -1214,8 +1212,8 @@ fn client_certificates_reach_the_handler() {
         let id = identity();
         let mut roots = RootCertStore::new();
         roots.add_der(chain[0].clone()).unwrap();
-        let config = ServerConfig::builder(ServerPolicy::public(), id.clone().into())
-            .client_auth(ClientAuth::new(roots, true))
+        let config = ServerConfig::builder(ServerPolicy::public(), id.clone())
+            .client_auth(ClientAuth::new(roots, true).unwrap())
             .build()
             .unwrap();
         let acceptor = Acceptor::with_config(&config).unwrap();
@@ -1437,7 +1435,7 @@ fn identities_and_configuration() {
         assert!(Identity::from_pem(&cert, &cert).is_err());
     }
     let refused = |alpn: &[&[u8]]| {
-        let config = ServerConfig::builder(ServerPolicy::public(), identity().into())
+        let config = ServerConfig::builder(ServerPolicy::public(), identity())
             .alpn(alpn.iter().map(|name| name.to_vec()).collect());
         let made = Acceptor::with_config(&config.build().unwrap());
         made.err().map(|error| InvalidSetting::of(&error).unwrap())

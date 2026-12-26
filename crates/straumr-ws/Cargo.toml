@@ -19,17 +19,20 @@ public-suffix = ["straumr-http?/public-suffix"]
 # The async driver. It needs tokio for its traits, its timer, and to ask
 # whether a task has used its share of a turn.
 tokio = ["dep:tokio", "dep:futures-core", "dep:futures-sink", "dep:sync_wrapper", "straumr-time/tokio", "straumr-http?/tokio"]
+# The blocking functions with a deadline take a `TlsStream` too. Everything else takes one
+# without this. Only this and `dial` bring in straumr-tls.
+tls = ["dep:straumr-tls"]
 # Open connections from a URL, with the sockets and TLS of straumr-http.
-dial = ["dep:straumr-http", "dep:futures-lite"]
+dial = ["tls", "dep:straumr-http", "dep:futures-lite"]
 # Whom `dial` trusts by default.
 webpki-roots = ["straumr-http?/webpki-roots"]
 native-roots = ["straumr-http?/native-roots"]
-# `TlsPolicy::with_system_trust` for `Dialer::with_tls`.
+# `straumr_tls::tls::Trust::system`, for `TlsPolicy::with_trust` and `Dialer::with_tls`.
 system-trust = ["straumr-http?/system-trust"]
 
 [dependencies]
 straumr-crypto.workspace = true
-straumr-tls.workspace = true
+straumr-tls = { workspace = true, optional = true }
 straumr-diagnostics.workspace = true
 straumr-time = { workspace = true, features = ["socket"] }
 straumr-http-core = { workspace = true, features = ["client"] }
@@ -50,9 +53,15 @@ required-features = ["tokio"]
 name = "dial"
 required-features = ["dial", "tokio"]
 
+[[test]]
+name = "shutdown"
+required-features = ["tls"]
+
 [dev-dependencies]
 straumr-diagnostics = { workspace = true, features = ["observer"] }
 straumr-test-support.workspace = true
+# A caller can bring its TLS without the feature `tls`, so the tests do too.
+straumr-tls = { workspace = true, features = ["tokio"] }
 straumr-proxy = { workspace = true, features = ["http-connector"] }
 futures-util = { workspace = true, features = ["sink", "std"] }
 proptest = { workspace = true, features = ["std"] }

@@ -157,10 +157,19 @@ fn the_trust_of_the_machine_or_none() {
     }
     let origins = std::env::var(ORIGINS).unwrap();
     let (through_proxy, direct) = origins.split_once(' ').unwrap();
+    // On this side, and before anybody is dialled.
     let refused = |connector: fn() -> HttpConnector| {
-        let kind = |url| get(connector(), url).unwrap_err().kind();
-        assert_eq!(kind(through_proxy), ErrorKind::ProxyCertificate);
-        assert_eq!(kind(direct), ErrorKind::OriginCertificate);
+        for url in [through_proxy, direct] {
+            let error = get(connector(), url).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::TlsSetup, "{url}");
+        }
+        let unvisited = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        unvisited.set_nonblocking(true).unwrap();
+        let url = format!("https://{}", unvisited.local_addr().unwrap());
+        let error = get(connector(), &url).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::TlsSetup);
+        let nobody = unvisited.accept().unwrap_err();
+        assert_eq!(nobody.kind(), std::io::ErrorKind::WouldBlock);
     };
 
     let missing = HttpConnector::shared_system().unwrap_err();
@@ -175,7 +184,7 @@ fn the_trust_of_the_machine_or_none() {
             assert_eq!(page.unwrap(), "origin", "{url}");
         }
     };
-    // Whoever trusts nobody still does, and the bundle is read once.
+    // Whoever does without TLS still does, and the bundle is read once.
     get(HttpConnector::shared_system().unwrap(), direct).unwrap();
     refused(HttpConnector::shared_without_roots);
     std::fs::remove_file(installed).unwrap();

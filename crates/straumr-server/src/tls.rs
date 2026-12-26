@@ -135,10 +135,17 @@ fn identity_input(
 #[derive(Clone)]
 pub struct Identity(tls::Identity);
 
-/// For [`ServerConfig::builder`] and [`Acceptor::with_config`].
+/// For [`tls::ServerIdentity::new`] and what it can staple.
 impl From<Identity> for tls::Identity {
     fn from(identity: Identity) -> Self {
         identity.0
+    }
+}
+
+/// For [`ServerConfig::builder`] and [`Acceptor::with_config`], with nothing stapled.
+impl From<Identity> for tls::ServerIdentity {
+    fn from(identity: Identity) -> Self {
+        identity.0.into()
     }
 }
 
@@ -554,9 +561,7 @@ mod tests {
             PrivateExchange::X25519MlKem768,
             PrivateAuthentication::MlDsa,
         );
-        let config = ServerConfig::builder(policy, identity.into())
-            .build()
-            .unwrap();
+        let config = ServerConfig::builder(policy, identity).build().unwrap();
         let acceptor = Acceptor::with_config(&config).unwrap();
         let (leaf, key) =
             Certificate::loopback_mldsa(ParameterSet::MlDsa87, &validity, &[]).unwrap();

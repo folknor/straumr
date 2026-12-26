@@ -10,13 +10,13 @@ raw public keys, and no Ed25519 certificates.
 ## Quick start
 
 ```rust,no_run
-use straumr_tls::{TlsStream, tls::{ClientConfig, ClientPolicy, Connection, RootCertStore}};
+use straumr_tls::{TlsStream, tls::{ClientConfig, ClientPolicy, Connection, RootCertStore, Trust}};
 use straumr_time::TimedSocket;
 use std::{io::Write, net::TcpStream, time::Duration};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let roots = RootCertStore::configured()?;
-    let config = ClientConfig::builder(ClientPolicy::public()).roots(roots)
+    let trust = Trust::roots(RootCertStore::configured()?)?;
+    let config = ClientConfig::builder(ClientPolicy::public(), trust)
         .server_name("example.com").alpn(vec![b"http/1.1".to_vec()]).build()?;
     let mut tcp = TimedSocket::new(TcpStream::connect("example.com:443")?)?;
     tcp.set_read_timeout(Some(Duration::from_secs(30)));
@@ -38,7 +38,8 @@ without `close_notify` is reported as `UnexpectedEof` with
 
 For a server, build a `tls::Identity` from a leaf-first DER certificate chain
 and a `tls::SigningKey`, pass it to `ServerConfig::builder` with a
-`ServerPolicy`, and call `Connection::server`. For tests,
+`ServerPolicy`, and call `Connection::server`. To staple an OCSP response or a CRL,
+make a `tls::ServerIdentity` of it first. For tests,
 `x509::Certificate::loopback_server` generates a self-signed P-384 pair (and
 `loopback_mldsa` generates an ML-DSA pair).
 
@@ -56,8 +57,9 @@ and a `tls::SigningKey`, pass it to `ServerConfig::builder` with a
 
 ## Certificate trust
 
-A configuration trusts nothing until given `roots`, `system_trust`, or
-`platform_verifier`. A `certificate_verifier` can only add restrictions.
+`ClientConfig::builder` takes a `tls::Trust`, which says whom to trust: `Trust::roots`,
+`Trust::system`, or `Trust::platform_verifier`. A store without a certificate is refused
+(`ConfigError::NoTrust`). A `certificate_verifier` can only add restrictions.
 
 - `RootCertStore::mozilla()` loads the bundled Mozilla roots.
 - `RootCertStore::native()?` loads the installed Unix root bundle (or
@@ -73,11 +75,11 @@ keychain. Enable `system-trust` and use `SystemTrust` to delegate to the
 machine's trust store on every platform:
 
 ```rust
-use straumr_tls::{SystemTrust, tls::{ClientConfig, ClientPolicy}};
+use straumr_tls::{SystemTrust, tls::{ClientConfig, ClientPolicy, Trust}};
 
 fn config() -> Result<ClientConfig, Box<dyn std::error::Error>> {
-    let trust = SystemTrust::new()?; // or with_extra_roots(ders)
-    Ok(ClientConfig::builder(ClientPolicy::public()).system_trust(&trust).build()?)
+    let trust = Trust::system(&SystemTrust::new()?); // or with_extra_roots(ders)
+    Ok(ClientConfig::builder(ClientPolicy::public(), trust).build()?)
 }
 ```
 
@@ -90,9 +92,9 @@ Key verification rules:
 - `tls::IssuerPolicy` can restrict P-256 certificate authorities
   (`IssuerPolicy::refuse_p256()`, `IssuerPolicy::only_private_p256`). It is off
   by default for now.
-- `dangerously_accept_invalid_hostnames()` skips only the hostname/IP check
-  while keeping chain, validity, usage, and revocation checks.
-  `dangerously_accept_invalid_certificates()` disables peer authentication for
+- `Trust::dangerously_accept_invalid_hostnames`, called on any of these, skips only the
+  hostname/IP check while keeping chain, validity, usage, and revocation checks.
+  `Trust::dangerously_accept_invalid_certificates` disables peer authentication for
   testing.
 
 ## Policies and post-quantum profiles
@@ -104,11 +106,10 @@ key exchange, and no 256-bit authentication). Policies can only be narrowed,
 never widened:
 
 ```rust
-use straumr_tls::tls::{ClientConfig, ClientPolicy};
+use straumr_tls::tls::ClientPolicy;
 
 let policy = ClientPolicy::public().tls13_only().no_256_bit_key_exchange();
-let config = ClientConfig::builder(policy).build().unwrap();
-println!("{:?}", config.offer());
+println!("{:?}", policy.offer().unwrap());
 ```
 
 For private TLS 1.3 deployments using `SecP384r1MLKEM1024` or ML-DSA
@@ -169,13 +170,12 @@ Enable the `ureq` feature (which turns off `ureq`'s default features; enable
 builds a complete agent:
 
 ```rust
-use straumr_tls::{TlsConnector, tls::{ClientConfig, ClientPolicy, ConfigError, RootCertStore}};
+use straumr_tls::{TlsConnector, tls::{ClientConfig, ClientPolicy, ConfigError, RootCertStore, Trust}};
 use ureq::Agent;
 
 fn agent() -> Result<Agent, ConfigError> {
-    let config = ClientConfig::builder(ClientPolicy::public())
-        .roots(RootCertStore::mozilla())
-        .build()?;
+    let trust = Trust::roots(RootCertStore::mozilla())?;
+    let config = ClientConfig::builder(ClientPolicy::public(), trust).build()?;
     // Without a deadline a silent peer can stall the TLS handshake indefinitely.
     let settings = Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(10)))

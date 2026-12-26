@@ -32,13 +32,12 @@
 //!
 //! ```no_run
 //! use std::path::Path;
-//! use straumr_tls::tls::{ClientConfig, ClientPolicy, file_keylog};
+//! use straumr_tls::tls::{ClientConfig, ClientPolicy, Trust, file_keylog};
 //!
-//! let sink = file_keylog(Path::new("keys.log")).unwrap();
-//! let _cfg = ClientConfig::builder(ClientPolicy::public())
-//!     .key_log(sink)
-//!     .build()
-//!     .unwrap();
+//! fn logged(trust: Trust) -> Result<ClientConfig, Box<dyn std::error::Error>> {
+//!     let sink = file_keylog(Path::new("keys.log"))?;
+//!     Ok(ClientConfig::builder(ClientPolicy::public(), trust).key_log(sink).build()?)
+//! }
 //! ```
 
 use alloc::sync::Arc;

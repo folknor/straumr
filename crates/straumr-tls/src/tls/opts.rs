@@ -1,6 +1,6 @@
 //! Inputs shared by the four engines, by role where a role has its own. The trust of a
 //! client and that of a server are different types.
-//! A missing client-auth policy differs from one with an empty trust store.
+//! A server without a client-auth policy asks nobody for a certificate.
 //! The server name belongs to individual connections.
 
 use super::ProtocolVersion;

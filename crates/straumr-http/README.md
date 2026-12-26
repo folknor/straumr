@@ -79,7 +79,7 @@ async fn fetch() -> straumr_http::Result<()> {
 | `public-suffix` | yes | Wildcard certificates do not match names directly under a public suffix (such as `co.uk`) |
 | `tokio` | no | `Client::tokio`, `Client::try_tokio`, and `Body::tokio` |
 | `native-roots` | no | System root bundle and certificate directories on Unix (elsewhere, only `SSL_CERT_FILE` / `SSL_CERT_DIR`; does not read the Windows certificate store) |
-| `system-trust` | no | `TlsPolicy::with_system_trust` (OS verification on Windows and macOS, installed root bundle elsewhere) |
+| `system-trust` | no | `straumr_tls::tls::Trust::system`, for `TlsPolicy::with_trust` (OS verification on Windows and macOS, installed root bundle elsewhere) |
 
 For a Tokio-only client, disable default features and enable
 `high-level-client`, `tokio`, `public-suffix`, and the root feature(s) you need.
@@ -96,9 +96,9 @@ on invalid settings.
   graph. Without any root source, the default `TlsPolicy` fails every TLS
   connection with `ErrorKind::TlsSetup` before dialing. For a fixed trust store,
   build a `straumr_tls::tls::RootCertStore` and set `Config::connector` to
-  `Arc::new(Direct(TlsPolicy::with_roots(roots)))`. Use
+  `Arc::new(Direct(TlsPolicy::with_trust(Trust::roots(roots)?)))`. Use
   `TlsPolicy::with_client_policy` (for example `ClientPolicy::private()`),
-  `TlsPolicy::with_issuer_policy`, `TlsPolicy::with_system_trust`, or
+  `TlsPolicy::with_issuer_policy`, another `straumr_tls::tls::Trust`, or
   `TlsPolicy::custom` for further control.
 - **Transports and proxies**: `Direct` handles TCP and TLS, `Tcp` handles plain
   HTTP only, and on Unix `Unix::new(path)` connects to a Unix domain socket.

@@ -921,7 +921,7 @@ async fn a_client_that_leaves_tls_and_reads_no_answer_has_left() {
     use straumr_server::tls::{Acceptor, Identity};
     use straumr_tls::{
         TlsStream,
-        tls::{ClientConfig, ClientPolicy, Connection, ProtocolVersion, RootCertStore},
+        tls::{ClientConfig, ClientPolicy, Connection, ProtocolVersion, RootCertStore, Trust},
     };
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream, ReadBuf};
     struct Gate(DuplexStream, Arc<AtomicBool>);
@@ -956,8 +956,7 @@ async fn a_client_that_leaves_tls_and_reads_no_answer_has_left() {
     let mut roots = RootCertStore::new();
     roots.add_pem(&identity.certificate_pem()).unwrap();
     let policy = ClientPolicy::public().versions(&[ProtocolVersion::TLSv1_2]);
-    let client = ClientConfig::builder(policy)
-        .roots(roots)
+    let client = ClientConfig::builder(policy, Trust::roots(roots).unwrap())
         .server_name("localhost")
         .build()
         .unwrap();
@@ -1004,7 +1003,7 @@ fn a_client_that_leaves_tls_ends_its_request() {
     use straumr_server::tls::{Acceptor, Identity};
     use straumr_tls::{
         TlsStream,
-        tls::{ClientConfig, ClientPolicy, Connection, ProtocolVersion, RootCertStore},
+        tls::{ClientConfig, ClientPolicy, Connection, ProtocolVersion, RootCertStore, Trust},
     };
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Body {
@@ -1019,11 +1018,13 @@ fn a_client_that_leaves_tls_ends_its_request() {
             let identity = Identity::self_signed(&["localhost"]).unwrap();
             let mut roots = RootCertStore::new();
             roots.add_pem(&identity.certificate_pem()).unwrap();
-            let client = ClientConfig::builder(ClientPolicy::public().versions(&[version]))
-                .roots(roots)
-                .server_name("localhost")
-                .build()
-                .unwrap();
+            let client = ClientConfig::builder(
+                ClientPolicy::public().versions(&[version]),
+                Trust::roots(roots).unwrap(),
+            )
+            .server_name("localhost")
+            .build()
+            .unwrap();
             let (tx, mut dropped) = mpsc::unbounded_channel();
             let (enter, entered) = std_mpsc::channel();
             let mut app = App::default();
@@ -1095,14 +1096,13 @@ fn a_client_that_leaves_tls_has_left() {
     use straumr_server::tls::{Acceptor, Identity};
     use straumr_tls::{
         TlsStream,
-        tls::{ClientConfig, ClientPolicy, Connection, RootCertStore},
+        tls::{ClientConfig, ClientPolicy, Connection, RootCertStore, Trust},
     };
     for (blocking, clean) in [(false, false), (false, true), (true, false), (true, true)] {
         let identity = Identity::self_signed(&["localhost"]).unwrap();
         let mut roots = RootCertStore::new();
         roots.add_pem(&identity.certificate_pem()).unwrap();
-        let client = ClientConfig::builder(ClientPolicy::public())
-            .roots(roots)
+        let client = ClientConfig::builder(ClientPolicy::public(), Trust::roots(roots).unwrap())
             .server_name("localhost")
             .build()
             .unwrap();

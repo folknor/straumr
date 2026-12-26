@@ -9,7 +9,7 @@ use crate::tls::{
     AlertDescription, CertificateError, CertificatePolicy, CertificateVerifier, ClientAuth,
     ClientConfig, ClientConfigBuilder, ClientPolicy, Connection, Error, Identity, NamedGroup,
     PeerCertificates, ProtocolVersion, ServerConfig, ServerConfigBuilder, ServerPolicy, SigningKey,
-    VerifierError,
+    Trust, VerifierError,
 };
 use crate::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
 use alloc::{string::ToString, sync::Arc, vec, vec::Vec};
@@ -67,7 +67,7 @@ impl Ends {
     /// A server that insists on one.
     fn asking(&self, v: ProtocolVersion) -> ServerConfigBuilder {
         self.server(v)
-            .client_auth(ClientAuth::new(self.ca.roots(), true))
+            .client_auth(ClientAuth::new(self.ca.roots(), true).unwrap())
             .verification_time(now())
     }
 
@@ -133,7 +133,7 @@ fn asking_under(
     server: ServerConfigBuilder,
 ) -> (Verdict, Verdict) {
     let server = server
-        .client_auth(ClientAuth::new(roots_of(&ends.client.0), true))
+        .client_auth(ClientAuth::new(roots_of(&ends.client.0), true).unwrap())
         .verification_time(now())
         .policy(|p| p.with_signatures(policy));
     connect(ends.identified(v), server)
@@ -189,7 +189,7 @@ fn a_client_sends_no_chain_that_the_server_cannot_take() {
     torn[outer + 7] = 0x03;
     // One whose algorithm is listed, and whose key cannot be read.
     let mut blurred = own.clone();
-    let on_curve = straumr_crypto::der::oid_tlv(straumr_crypto::algorithm_oid::SECP384R1);
+    let on_curve = straumr_crypto::der::encode_oid(straumr_crypto::algorithm_oid::SECP384R1);
     let curve = blurred
         .windows(on_curve.len())
         .position(|w| w == on_curve)
@@ -208,7 +208,7 @@ fn a_client_sends_no_chain_that_the_server_cannot_take() {
             let client = unverifying_client(v, v).identity(shown);
             // It signs under the same policy.
             let server = server_builder(v, v, vec![own.clone()], SigningKey::Ecdsa(key.clone()))
-                .client_auth(ClientAuth::new(roots_of(&chain[0]), required))
+                .client_auth(ClientAuth::new(roots_of(&chain[0]), required).unwrap())
                 .verification_time(now())
                 .policy(|p| p.with_signatures(sha384.clone()));
             let mut server = Connection::server(&server.build().unwrap());
@@ -378,10 +378,10 @@ fn a_verifier_that_cannot_check_is_told_from_one_that_refuses() {
             }
         };
         for v in VERSIONS {
-            let platform = ClientConfig::builder(ClientPolicy::public())
-                .policy(|p| p.between(v, v))
-                .server_name(HOST)
-                .platform_verifier(verifier());
+            let platform =
+                ClientConfig::builder(ClientPolicy::public(), Trust::platform_verifier(verifier()))
+                    .policy(|p| p.between(v, v))
+                    .server_name(HOST);
             for client in [
                 verifying_client(v, v, ends.ca.roots()).certificate_verifier(verifier()),
                 unverifying_client(v, v).certificate_verifier(verifier()),
@@ -417,12 +417,15 @@ fn without_a_clock_no_certificate_is_blamed() {
     let borrows = || Delegate::new(CertificatePolicy::new(ends.ca.roots()));
     for v in VERSIONS {
         let client = || {
-            ClientConfig::builder(ClientPolicy::public())
+            ClientConfig::builder(ClientPolicy::public(), Trust::in_a_stranger())
                 .policy(|p| p.between(v, v))
                 .server_name(HOST)
                 .clock(Arc::new(Stopped))
         };
-        let (result, server) = connect(client().roots(ends.ca.roots()), ends.server(v));
+        let (result, server) = connect(
+            client().trust(Trust::roots(ends.ca.roots()).unwrap()),
+            ends.server(v),
+        );
         assert_eq!(
             (result, server),
             (Err(Error::NoVerificationTime), hears(80))
@@ -430,9 +433,9 @@ fn without_a_clock_no_certificate_is_blamed() {
         // Only the verifier misses it, and `?` in it says what it missed.
         for client in [
             client()
-                .dangerously_accept_invalid_certificates()
+                .trust(Trust::dangerously_accept_invalid_certificates())
                 .certificate_verifier(borrows()),
-            client().platform_verifier(borrows()),
+            client().trust(Trust::platform_verifier(borrows())),
         ] {
             let (result, server) = connect(client, ends.server(v));
             let error = result.unwrap_err();
@@ -444,7 +447,7 @@ fn without_a_clock_no_certificate_is_blamed() {
 
         let server = ends
             .server(v)
-            .client_auth(ClientAuth::new(ends.ca.roots(), true))
+            .client_auth(ClientAuth::new(ends.ca.roots(), true).unwrap())
             .clock(Arc::new(Stopped));
         let expected = (hears(80), Err(Error::NoVerificationTime));
         assert_eq!(connect(ends.identified(v), server), expected);
@@ -506,10 +509,12 @@ fn an_unknown_issuer_of_a_platform_is_made_out_as_self_signed() {
         for v in VERSIONS {
             for (identity, self_signed) in [(&own, true), (&renamed, false), (&ends.server, false)]
             {
-                let client = ClientConfig::builder(ClientPolicy::public())
-                    .policy(|p| p.between(v, v))
-                    .server_name(HOST)
-                    .platform_verifier(Arc::new(Answers(answer.clone())));
+                let client = ClientConfig::builder(
+                    ClientPolicy::public(),
+                    Trust::platform_verifier(Arc::new(Answers(answer.clone()))),
+                )
+                .policy(|p| p.between(v, v))
+                .server_name(HOST);
                 let server = server_builder(v, v, vec![identity.0.clone()], identity.1.clone());
                 let expected = if refined && self_signed {
                     refused(Reason::SelfSigned)
@@ -528,14 +533,14 @@ fn an_unknown_issuer_of_a_platform_is_made_out_as_self_signed() {
 /// the leaf is in order, and whether the chain is verified makes no difference.
 #[test]
 fn a_leaf_with_a_key_that_is_no_use_is_refused_for_the_key() {
-    use straumr_crypto::der::{encode_bit_string, encode_sequence, oid_tlv};
+    use straumr_crypto::der::{encode_bit_string, encode_oid, encode_sequence};
     let ends = Ends::new();
     let agreement = AnyPublicKey::X25519(straumr_crypto::ec::x25519::X25519PublicKey::from_bytes(
         [9; 32],
     ));
     let unknown = encode_sequence(
         &[
-            encode_sequence(&oid_tlv(&[1, 2, 3, 4])),
+            encode_sequence(&encode_oid(straumr_crypto::oid!(1, 2, 3, 4))),
             encode_bit_string(&[9; 32]),
         ]
         .concat(),
@@ -543,8 +548,8 @@ fn a_leaf_with_a_key_that_is_no_use_is_refused_for_the_key() {
     let mut off_curve = vec![4];
     off_curve.resize(65, 0);
     let p256 = [
-        oid_tlv(straumr_crypto::algorithm_oid::EC_PUBLIC_KEY),
-        oid_tlv(straumr_crypto::algorithm_oid::PRIME256V1),
+        encode_oid(straumr_crypto::algorithm_oid::EC_PUBLIC_KEY),
+        encode_oid(straumr_crypto::algorithm_oid::PRIME256V1),
     ]
     .concat();
     let impossible =

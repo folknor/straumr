@@ -28,13 +28,14 @@ pub(crate) mod refusal;
 mod secret;
 mod shown;
 mod signer;
+pub(crate) mod trust;
 mod version;
 
 pub use crate::ident::{DnsName, ReferenceName};
 pub(crate) use config::Versions;
 pub use config::{
-    CertificateVerification, CertificateVerifier, ClientAuth, ClientConfig, ClientConfigBuilder,
-    Clock, ConfigError, PeerCertificates, RecordSizeLimit, ServerConfig, ServerConfigBuilder,
+    CertificateVerification, CertificateVerifier, ClientConfig, ClientConfigBuilder, Clock,
+    ConfigError, NoTrustYet, PeerCertificates, RecordSizeLimit, ServerConfig, ServerConfigBuilder,
     SystemClock,
 };
 pub use connection::{Connection, HandshakeInfo, SignatureRequest, Step};
@@ -44,7 +45,7 @@ pub(crate) use error::ClientFault;
 pub(crate) use error::{Alert, AlertLevel};
 pub use error::{AlertDescription, Error, Negotiated, OfferRefused, RetryRequest};
 pub use groups::{NamedGroup, PrivateExchange};
-pub use identity::{Identity, SigningKey};
+pub use identity::{Identity, ServerIdentity, SigningKey};
 pub use keylog::KeyLog;
 pub use keylog::{WriterKeyLog, file_keylog};
 pub use peek::{ClientHelloInfo, ClientHelloPeeker, peek_client_hello};
@@ -56,5 +57,6 @@ pub use policy::{ClientPolicy, Offer, PolicySetting, PrivateAuthentication, Serv
 pub use refusal::{CertificateError, VerifierError, VerifierUnavailable};
 pub use signer::LocalSigner;
 pub use signer::{HandshakeSigner, Readiness, SignOp, SignProgress, SignerFailure};
+pub use trust::{ClientAuth, Trust};
 pub(crate) use version::ContentType;
 pub use version::ProtocolVersion;

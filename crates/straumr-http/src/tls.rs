@@ -9,7 +9,8 @@ use futures_lite::{AsyncRead, AsyncWrite};
 use std::{fmt, io, sync::Arc};
 pub use straumr_tls::TlsStream;
 use straumr_tls::tls::{
-    ClientConfig, ClientConfigBuilder, ClientPolicy, Connection, IssuerPolicy, RootCertStore,
+    ClientConfig, ClientConfigBuilder, ClientPolicy, Connection, IssuerPolicy, NoTrustYet,
+    RootCertStore, Trust,
 };
 
 /// Whose TLS an error is about. A connection can have both: TLS with an `https`
@@ -32,12 +33,11 @@ enum Source {
     /// [`RootCertStore::configured`], once it is needed.
     #[default]
     Configured,
-    Roots(RootCertStore),
-    #[cfg(feature = "system-trust")]
-    System(straumr_tls::SystemTrust),
-    Unchecked,
+    Trust(Trust),
     /// All of it is the caller's.
     Factory(Arc<Make>),
+    /// There is to be no TLS.
+    Disabled,
 }
 /// How a TLS peer is authenticated. The default trusts the root sets that
 /// are compiled in, see the `webpki-roots` and `native-roots` features and
@@ -66,7 +66,8 @@ fn alpn(offer: &[&[u8]]) -> Vec<Vec<u8>> {
 impl TlsPolicy {
     /// Load the configured roots now and report any configuration error.
     pub fn configured() -> io::Result<Self> {
-        RootCertStore::configured().map(Self::with_roots)
+        let trust = Trust::roots(RootCertStore::configured()?).map_err(unusable)?;
+        Ok(Self::with_trust(trust))
     }
 
     /// Load lazy roots into the cache shared with clones before serving requests.
@@ -81,21 +82,19 @@ impl TlsPolicy {
 
     /// Check static settings without reading files or invoking a factory.
     pub fn check(&self) -> io::Result<()> {
-        if matches!(self.source, Source::Factory(_)) {
-            return self.check_factory();
-        }
-        let builder = ClientConfig::builder(self.client.clone().unwrap_or_default())
-            .server_name("example.invalid");
-        let builder = match &self.source {
-            Source::Roots(roots) => builder.roots(roots.clone()),
-            #[cfg(feature = "system-trust")]
-            Source::System(trust) => builder.system_trust(trust),
-            Source::Unchecked => builder.dangerously_accept_invalid_certificates(),
+        let settings = self.overridden(self.settings());
+        let checked = match &self.source {
+            Source::Disabled => return Ok(()),
+            Source::Factory(_) => return self.check_factory(),
             // Root loading is deferred until preload or the first TLS request.
-            Source::Configured => builder.roots(RootCertStore::default()),
-            Source::Factory(_) => unreachable!(),
+            Source::Configured => settings.check(),
+            Source::Trust(trust) => settings.trust(trust.clone()).check(),
         };
-        self.overridden(builder).build().map(drop).map_err(unusable)
+        checked.map_err(unusable)
+    }
+
+    fn settings(&self) -> ClientConfigBuilder<NoTrustYet> {
+        ClientConfig::builder_without_trust(self.client.clone().unwrap_or_default())
     }
 
     fn check_factory(&self) -> io::Result<()> {
@@ -108,9 +107,30 @@ impl TlsPolicy {
         Ok(())
     }
 
-    /// Trust exactly these roots.
-    pub fn with_roots(roots: RootCertStore) -> Self {
-        Self::of(Source::Roots(roots))
+    /// Decide about peers as `trust` says: by roots of the caller's, by what this machine
+    /// trusts (`Trust::system`), or by a verifier. A verifier that [blocks], and the system
+    /// of Windows and macOS does, can take its time, so there the handshake runs on the
+    /// blocking pool. A timeout ends the wait for it, not the decision.
+    ///
+    /// ```
+    /// use straumr_http::tls::TlsPolicy;
+    /// use straumr_tls::tls::{ConfigError, RootCertStore, Trust};
+    /// fn private(root: &str) -> Result<TlsPolicy, Box<dyn std::error::Error>> {
+    ///     let mut roots = RootCertStore::new();
+    ///     roots.add_pem(root)?;
+    ///     Ok(TlsPolicy::with_trust(Trust::roots(roots)?))
+    /// }
+    /// ```
+    ///
+    /// [blocks]: straumr_tls::tls::CertificateVerifier::blocks
+    pub fn with_trust(trust: Trust) -> Self {
+        Self::of(Source::Trust(trust))
+    }
+    /// Make no TLS connection, for a program that goes on without certificates. It fails
+    /// with [`TlsDisabled`] before anything is dialled, whatever else is set here, and
+    /// [`check`](Self::check) finds nothing wrong with it.
+    pub fn disabled() -> Self {
+        Self::of(Source::Disabled)
     }
     fn of(source: Source) -> Self {
         Self {
@@ -118,22 +138,8 @@ impl TlsPolicy {
             ..Self::default()
         }
     }
-    /// Trust what this machine trusts: the system itself decides on Windows and
-    /// macOS, the installed root bundle counts elsewhere. A system that decides
-    /// can take its time, so there the handshake runs on the blocking pool. A
-    /// timeout ends the wait for it, not the decision.
-    #[cfg(feature = "system-trust")]
-    pub fn with_system_trust(trust: straumr_tls::SystemTrust) -> Self {
-        Self::of(Source::System(trust))
-    }
-    /// Accept any certificate, which lets anyone on the path read and change
-    /// the traffic. The policy still decides about the key of the certificate and the
-    /// signature of the handshake.
-    pub fn dangerously_accept_invalid_certificates() -> Self {
-        Self::of(Source::Unchecked)
-    }
     /// Build the configuration for a server name and the ALPN protocols to
-    /// offer. Use this for a client identity or another verifier. What it returns has to
+    /// offer. Use this for a client identity or a verifier beside the trust. What it returns has to
     /// name that server, or it is refused with [`WrongServerName`] before a dial. It has a
     /// [`ClientPolicy`] of its own, so [`with_client_policy`](Self::with_client_policy) does
     /// not go with this. The closure
@@ -239,10 +245,9 @@ impl TlsPolicy {
         self.client(name, offer).await?.open(io).await
     }
     async fn config(&self, name: &str, offer: &[&[u8]]) -> io::Result<ClientConfig> {
-        let ours = || {
-            ClientConfig::builder(self.client.clone().unwrap_or_default())
-                .server_name(name)
-                .alpn(alpn(offer))
+        let ours = |trust| {
+            let settings = self.settings().server_name(name).alpn(alpn(offer));
+            settings.trust(trust)
         };
         let builder = match &self.source {
             Source::Factory(make) => {
@@ -254,12 +259,13 @@ impl TlsPolicy {
                 config.to_builder()
             }
             Source::Configured => {
-                ours().roots(self.configured_roots(RootCertStore::configured).await?)
+                let roots = self.configured_roots(RootCertStore::configured).await?;
+                ours(Trust::roots(roots).map_err(unusable)?)
             }
-            Source::Roots(roots) => ours().roots(roots.clone()),
-            #[cfg(feature = "system-trust")]
-            Source::System(trust) => ours().system_trust(trust),
-            Source::Unchecked => ours().dangerously_accept_invalid_certificates(),
+            Source::Trust(trust) => ours(trust.clone()),
+            Source::Disabled => {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, TlsDisabled));
+            }
         };
         // Built once with everything in it: a rule can be what makes the rest possible.
         self.overridden(builder).build().map_err(unusable)
@@ -286,7 +292,7 @@ impl TlsPolicy {
             || self.issuers.is_some()
     }
 
-    fn overridden(&self, mut builder: ClientConfigBuilder) -> ClientConfigBuilder {
+    fn overridden<T>(&self, mut builder: ClientConfigBuilder<T>) -> ClientConfigBuilder<T> {
         if let Some(required) = self.ems {
             builder = builder.require_extended_master_secret(required);
         }
@@ -313,6 +319,16 @@ impl fmt::Display for PolicyBesideFactory {
     }
 }
 impl std::error::Error for PolicyBesideFactory {}
+
+/// A TLS connection was asked for under [`TlsPolicy::disabled`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TlsDisabled;
+impl fmt::Display for TlsDisabled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("this client makes no TLS connections")
+    }
+}
+impl std::error::Error for TlsDisabled {}
 
 /// The configuration returned by a factory does not identify the requested peer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -452,6 +468,48 @@ mod tests {
         include!("../../straumr-tls/tests/support/trust.rs");
     }
 
+    fn unchecked() -> Trust {
+        Trust::dangerously_accept_invalid_certificates()
+    }
+
+    /// One that nobody here has a certificate of.
+    fn a_root() -> Trust {
+        let valid = Validity::new(Time::from_unix(0), Time::from_unix(1 << 32));
+        let (root, _) = Certificate::loopback_server(&valid, &[]).unwrap();
+        let mut roots = RootCertStore::new();
+        roots.add_der(root.to_der().to_vec()).unwrap();
+        Trust::roots(roots).unwrap()
+    }
+
+    /// Nothing is looked for or asked, whatever else was set, and a client can still be made.
+    #[test]
+    fn a_policy_without_tls_says_so_before_a_dial() {
+        let off = TlsPolicy::disabled();
+        for policy in [off.clone(), off.require_extended_master_secret(false)] {
+            policy.check().unwrap();
+            futures_lite::future::block_on(policy.preload()).unwrap();
+            let session = futures_lite::future::block_on(policy.client("a.test", &[]));
+            let error = session.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(error.get_ref().unwrap().is::<TlsDisabled>());
+        }
+    }
+
+    /// Without a file being read. The roots may be missing, and that is not said here.
+    #[test]
+    fn settings_are_checked_before_the_roots_are_loaded() {
+        use straumr_tls::tls::{ConfigError, PolicySetting};
+        let lazy = TlsPolicy::default().with_client_policy(ClientPolicy::private());
+        lazy.check().unwrap();
+        let error = lazy.require_extended_master_secret(false).check();
+        let error = error.unwrap_err();
+        let setting = PolicySetting::ExtendedMasterSecret;
+        assert_eq!(
+            error.get_ref().unwrap().downcast_ref(),
+            Some(&ConfigError::NotInProfile(setting))
+        );
+    }
+
     fn refusal(e: &io::Error) -> Option<AlertDescription> {
         Some(Error::of(e)?.certificate()?.alert())
     }
@@ -529,7 +587,7 @@ mod tests {
     fn custom_factory_cannot_change_the_peer() {
         for given in [None, Some("b.test"), Some("A.TEST.")] {
             let policy = TlsPolicy::custom(move |_, _| {
-                let mut builder = ClientConfig::builder(ClientPolicy::public());
+                let mut builder = ClientConfig::builder(ClientPolicy::public(), unchecked());
                 if let Some(name) = given {
                     builder = builder.server_name(name);
                 }
@@ -562,12 +620,14 @@ mod tests {
             let given: Vec<_> = given.iter().map(|p| p.to_vec()).collect();
             let policy = TlsPolicy::custom(move |name, offer| {
                 assert_eq!(offer, &[H1]);
-                ClientConfig::builder(ClientPolicy::public())
-                    .server_name(name)
-                    .alpn(given.clone())
-                    .dangerously_accept_invalid_certificates()
-                    .build()
-                    .map_err(unusable)
+                ClientConfig::builder(
+                    ClientPolicy::public(),
+                    Trust::dangerously_accept_invalid_certificates(),
+                )
+                .server_name(name)
+                .alpn(given.clone())
+                .build()
+                .map_err(unusable)
             });
             // The settings of the policy come on top.
             for policy in [policy.clone(), policy.require_extended_master_secret(true)] {
@@ -603,7 +663,8 @@ mod tests {
         ] {
             let identity = identity.unwrap();
             let policy = TlsPolicy::custom(move |name, _| {
-                let config = ClientConfig::builder(ClientPolicy::public()).server_name(name);
+                let config =
+                    ClientConfig::builder(ClientPolicy::public(), unchecked()).server_name(name);
                 config.identity(identity.clone()).build().map_err(unusable)
             });
             for policy in [policy.clone(), policy.require_extended_master_secret(true)] {
@@ -626,11 +687,13 @@ mod tests {
             let slow = Arc::new(Slow { asked, verdict });
             // Built with `custom`: the verifier alone says it blocks.
             let policy = TlsPolicy::custom(move |name, _| {
-                ClientConfig::builder(ClientPolicy::public())
-                    .server_name(name)
-                    .platform_verifier(std::sync::Arc::<Slow>::clone(&slow))
-                    .build()
-                    .map_err(unusable)
+                ClientConfig::builder(
+                    ClientPolicy::public(),
+                    Trust::platform_verifier(std::sync::Arc::<Slow>::clone(&slow)),
+                )
+                .server_name(name)
+                .build()
+                .map_err(unusable)
             });
             let (client, server) = connect(&policy, &[], async move {
                 // Only runs while the handshake is waiting.
@@ -660,7 +723,7 @@ mod tests {
     #[test]
     fn extended_master_secret_switch_reaches_every_config() {
         let lax = |b: bool| {
-            ClientConfig::builder(ClientPolicy::public())
+            ClientConfig::builder(ClientPolicy::public(), unchecked())
                 .require_extended_master_secret(b)
                 .build()
                 .map_err(unusable)
@@ -670,11 +733,13 @@ mod tests {
                 .unwrap()
                 .requires_extended_master_secret()
         };
-        let roots = || TlsPolicy::with_roots(RootCertStore::new());
+        let roots = || TlsPolicy::with_trust(a_root());
         assert!(ems(&roots()));
         assert!(!ems(&roots().require_extended_master_secret(false)));
-        assert!(!ems(&TlsPolicy::dangerously_accept_invalid_certificates()
-            .require_extended_master_secret(false)));
+        assert!(!ems(&TlsPolicy::with_trust(
+            Trust::dangerously_accept_invalid_certificates()
+        )
+        .require_extended_master_secret(false)));
         assert!(!ems(&TlsPolicy::custom(move |_, _| lax(false))));
         assert!(ems(
             &TlsPolicy::custom(move |_, _| lax(false)).require_extended_master_secret(true)
@@ -736,12 +801,15 @@ mod tests {
         let strict = {
             let roots = roots.clone();
             TlsPolicy::custom(move |name, _| {
-                let config = ClientConfig::builder(ClientPolicy::public()).roots(roots.clone());
+                let config = ClientConfig::builder(
+                    ClientPolicy::public(),
+                    Trust::roots(roots.clone()).unwrap(),
+                );
                 let config = config.issuers(IssuerPolicy::refuse_p256());
                 config.server_name(name).build().map_err(unusable)
             })
         };
-        let given = TlsPolicy::with_roots(roots);
+        let given = TlsPolicy::with_trust(Trust::roots(roots).unwrap());
         let refuse = |policy: &TlsPolicy| {
             policy
                 .clone()
@@ -758,7 +826,9 @@ mod tests {
             ),
             (strict, true),
             (
-                refuse(&TlsPolicy::dangerously_accept_invalid_certificates()),
+                refuse(&TlsPolicy::with_trust(
+                    Trust::dangerously_accept_invalid_certificates(),
+                )),
                 false,
             ),
         ] {
@@ -781,11 +851,11 @@ mod tests {
         use straumr_tls::tls::{ConfigError, NamedGroup, PolicySetting};
         let config =
             |policy: &TlsPolicy| futures_lite::future::block_on(policy.config("a.test", &[b"h2"]));
-        let roots = || TlsPolicy::with_roots(RootCertStore::new());
+        let roots = || TlsPolicy::with_trust(a_root());
         let hybrid = [NamedGroup::X25519MlKem768];
         for policy in [
             roots(),
-            TlsPolicy::dangerously_accept_invalid_certificates(),
+            TlsPolicy::with_trust(Trust::dangerously_accept_invalid_certificates()),
         ] {
             assert_eq!(config(&policy).unwrap().offer().groups.len(), 4);
             let narrow = policy.with_client_policy(ClientPolicy::public().hybrid_only());
@@ -793,7 +863,7 @@ mod tests {
         }
         #[cfg(feature = "system-trust")]
         straumr_test_support::on_test_machine(|| {
-            let policy = TlsPolicy::with_system_trust(trust::test_trust([]));
+            let policy = TlsPolicy::with_trust(Trust::system(&trust::test_trust([])));
             assert_eq!(config(&policy).unwrap().offer().groups.len(), 4);
             let narrow = policy.with_client_policy(ClientPolicy::public().hybrid_only());
             assert_eq!(config(&narrow).unwrap().offer().groups, hybrid);
@@ -816,7 +886,7 @@ mod tests {
             setting(&private.require_extended_master_secret(false)),
             PolicySetting::ExtendedMasterSecret
         );
-        let unchecked = TlsPolicy::dangerously_accept_invalid_certificates();
+        let unchecked = TlsPolicy::with_trust(Trust::dangerously_accept_invalid_certificates());
         assert_eq!(
             setting(&unchecked.with_client_policy(ClientPolicy::private())),
             PolicySetting::UncheckedCertificates
@@ -835,7 +905,7 @@ mod tests {
     fn system_trust_refuses_a_stranger() {
         straumr_test_support::on_test_machine(|| {
             let trust = trust::test_trust([]);
-            let (client, _) = connect(&TlsPolicy::with_system_trust(trust), &[], async {});
+            let (client, _) = connect(&TlsPolicy::with_trust(Trust::system(&trust)), &[], async {});
             let e = client.unwrap_err();
             assert_eq!(refusal(&e), Some(AlertDescription::UnknownCa));
         });

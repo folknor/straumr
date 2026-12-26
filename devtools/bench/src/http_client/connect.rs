@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use straumr_http::{Config, Direct, Resolve, Resolver, TlsPolicy};
-use straumr_tls::tls::{ClientPolicy, RootCertStore};
+use straumr_tls::tls::{ClientPolicy, RootCertStore, Trust};
 
 /// Connections opened in setup.
 const FIRST: u64 = 10;
@@ -178,8 +178,10 @@ pub fn create(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcom
     let mut phases = Phases::start(markers);
     let engine = Engine::new(driver)?;
     let policy = match trust.as_str() {
-        "mozilla" => TlsPolicy::with_roots(RootCertStore::mozilla()),
-        "unchecked" => TlsPolicy::dangerously_accept_invalid_certificates(),
+        "mozilla" => TlsPolicy::with_trust(
+            Trust::roots(RootCertStore::mozilla()).map_err(|e| format!("roots: {e:?}"))?,
+        ),
+        "unchecked" => TlsPolicy::with_trust(Trust::dangerously_accept_invalid_certificates()),
         _ => TlsPolicy::default(),
     };
     // A policy that cannot be used is refused here, or the check that is

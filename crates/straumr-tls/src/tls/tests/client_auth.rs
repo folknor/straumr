@@ -23,26 +23,28 @@ fn client_mtls_external_signing_round_trips() {
         .unwrap(),
     )
     .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
-    .client_auth(crate::tls::ClientAuth::new(roots, true))
+    .client_auth(crate::tls::ClientAuth::new(roots, true).unwrap())
     .build()
     .unwrap();
 
     // Client: external identity; does not verify the server here.
-    let client_cfg = ClientConfig::builder(ClientPolicy::public())
-        .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
-        .dangerously_accept_invalid_certificates()
-        .server_name("srv.example")
-        .identity(
-            Identity::new(
-                alloc::vec![client_leaf],
-                crate::tls::SigningKey::External {
-                    schemes: alloc::vec![ECDSA_SECP256R1_SHA256],
-                },
-            )
-            .unwrap(),
+    let client_cfg = ClientConfig::builder(
+        ClientPolicy::public(),
+        Trust::dangerously_accept_invalid_certificates(),
+    )
+    .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
+    .server_name("srv.example")
+    .identity(
+        Identity::new(
+            alloc::vec![client_leaf],
+            crate::tls::SigningKey::External {
+                schemes: alloc::vec![ECDSA_SECP256R1_SHA256],
+            },
         )
-        .build()
-        .unwrap();
+        .unwrap(),
+    )
+    .build()
+    .unwrap();
 
     let mut server = Connection::server(&server_cfg);
     let mut client = Connection::client(&client_cfg).unwrap();

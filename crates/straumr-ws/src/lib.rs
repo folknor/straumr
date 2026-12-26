@@ -12,6 +12,11 @@
 //! takes a `ws://` or `wss://` URL and opens the stream itself, with TLS,
 //! through proxies, and within a deadline: see `Dialer`.
 //!
+//! The blocking functions that take only a [`blocking::Punctual`] stream, such as
+//! [`blocking::accept`], take a `straumr_tls::TlsStream` with the feature `tls`. Whatever takes any
+//! stream takes one without it. Without `tls` and `dial` this crate does not depend on
+//! straumr-tls.
+//!
 //! For sans-IO openings use [`ClientOpening`] on the client and [`Acceptor`] on the server.
 //!
 //! ## A blocking client

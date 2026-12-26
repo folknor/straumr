@@ -1,8 +1,10 @@
 //! Trust from the platform verifier or an installed root bundle.
+#[cfg(not(any(windows, target_os = "macos")))]
+use crate::tls::RootCertStore;
 use crate::tls::{
-    ClientConfigBuilder, RootCertStore, StoreError,
-    config::{PathVerifier, PlatformVerifier},
+    StoreError, Trust,
     pki::TrustAnchor,
+    trust::{PathVerifier, PlatformVerifier},
 };
 use crate::x509::{Certificate, Validity};
 use alloc::{sync::Arc, vec::Vec};
@@ -25,10 +27,10 @@ pub(crate) use path::judge;
 ///
 /// ```no_run
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// use straumr_tls::{SystemTrust, tls::{ClientConfig, ClientPolicy}};
-/// let trust = SystemTrust::new()?;
-/// let config = ClientConfig::builder(ClientPolicy::public()).server_name("example.com")
-///     .system_trust(&trust).build()?;
+/// use straumr_tls::{SystemTrust, tls::{ClientConfig, ClientPolicy, Trust}};
+/// let trust = Trust::system(&SystemTrust::new()?);
+/// let config = ClientConfig::builder(ClientPolicy::public(), trust)
+///     .server_name("example.com").build()?;
 /// # Ok(()) }
 /// ```
 ///
@@ -53,26 +55,27 @@ pub(crate) use path::judge;
 /// `SSL_CERT_FILE` and `SSL_CERT_DIR`, and the built-in verifier checks the
 /// chain. A program with raised privileges must not take these from whoever starts it.
 /// There it names its files itself, with
-/// [`RootCertStore::add_native_roots_from`], and hands the store to
-/// [`ClientConfigBuilder::roots`]. That reads the files named on every system and never
+/// [`RootCertStore::add_native_roots_from`](crate::tls::RootCertStore::add_native_roots_from),
+/// and hands the store to
+/// [`Trust::roots`]. That reads the files named on every system and never
 /// asks Windows or macOS.
 ///
 /// To reach a server whose certificate is for another name, follow
-/// `system_trust` with
-/// [`dangerously_accept_invalid_hostnames`](crate::tls::ClientConfigBuilder::dangerously_accept_invalid_hostnames).
+/// [`Trust::system`] with
+/// [`dangerously_accept_invalid_hostnames`](Trust::dangerously_accept_invalid_hostnames).
 /// Everything above still counts, including what the machine trusts or
 /// distrusts for that name in particular. On macOS this relies on the layout
 /// of the list of faults Security.framework gives, which Apple does not
 /// document; a list that looks different is a refusal.
 ///
-/// With platform trust on Windows or macOS, other trust settings in the same
-/// configuration, such as roots, CRLs or a fixed time, make [`ClientConfigBuilder::build`]
-/// fail with
+/// With platform trust on Windows or macOS, other settings about trust in the same
+/// configuration, such as CRLs or a fixed time, make
+/// [`ClientConfigBuilder::build`](crate::tls::ClientConfigBuilder::build) fail with
 /// [`PlatformVerifierConflict`](crate::tls::ConfigError::PlatformVerifierConflict). So does
 /// a policy that permits less on certificates than the public profile, such as the private
 /// one: what the system knows of revocation and of its own trust lists cannot be held to
 /// it.
-/// The rule for [`issuers`](ClientConfigBuilder::issuers) is applied everywhere. On
+/// The rule for [`issuers`](crate::tls::ClientConfigBuilder::issuers) is applied everywhere. On
 /// Windows and macOS that is after the system has accepted, on the path it chose,
 /// and a refusal is final even if another path would have done. The keys of that
 /// path and the algorithms of its signatures are held to the public profile in the
@@ -93,6 +96,7 @@ enum Backend {
     Platform(Arc<dyn PathVerifier>),
     #[cfg(not(any(windows, target_os = "macos")))]
     BuiltIn {
+        /// With at least one anchor, or loading them has failed.
         roots: RootCertStore,
         skipped: Vec<crate::Skipped>,
     },
@@ -114,7 +118,7 @@ impl SystemTrust {
     /// Also trust these DER certificates, for a private CA or a self-signed
     /// server. Each must name itself as its issuer. One that may not issue
     /// certificates only vouches for itself. Anything else is `InvalidInput`, and so is
-    /// what a [`RootCertStore`] would not take, such as a root with a critical extension that
+    /// what a [`RootCertStore`](crate::tls::RootCertStore) would not take, such as a root with a critical extension that
     /// is unknown here. That holds on every platform, also where the system knows more.
     ///
     /// What the machine distrusts or knows to be revoked stays refused on
@@ -169,16 +173,15 @@ impl SystemTrust {
     }
 }
 
-impl ClientConfigBuilder {
-    /// Authenticate the server as this machine would. Replaces roots, verifier
-    /// or exemption set before.
-    pub fn system_trust(self, trust: &SystemTrust) -> Self {
+impl Trust {
+    /// Authenticate the server as this machine would.
+    pub fn system(trust: &SystemTrust) -> Self {
         match &trust.0 {
-            Backend::Platform(verifier) => self
-                .roots(RootCertStore::new())
-                .delegate(PlatformVerifier::System(Arc::clone(verifier))),
+            Backend::Platform(verifier) => {
+                Self::delegate(PlatformVerifier::System(Arc::clone(verifier)))
+            }
             #[cfg(not(any(windows, target_os = "macos")))]
-            Backend::BuiltIn { roots, .. } => self.restore_verification().roots(roots.clone()),
+            Backend::BuiltIn { roots, .. } => Self::installed(roots.clone()),
         }
     }
 }

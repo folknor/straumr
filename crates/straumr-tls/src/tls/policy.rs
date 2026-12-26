@@ -840,7 +840,10 @@ mod tests {
     /// The default offer did not change when it became a policy.
     #[test]
     fn the_public_profile_is_what_a_configuration_offers_by_default() {
-        let config = crate::tls::ClientConfig::builder(ClientPolicy::default());
+        let config = crate::tls::ClientConfig::builder(
+            ClientPolicy::default(),
+            crate::tls::Trust::in_a_stranger(),
+        );
         let config = config.build().unwrap();
         assert_eq!(*config.offer(), ClientPolicy::public().offer().unwrap());
         // The order of the suites goes by the CPU, TLS 1.3 first, and by nothing else.

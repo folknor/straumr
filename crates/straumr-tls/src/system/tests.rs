@@ -14,6 +14,7 @@ use crate::{
 };
 use alloc::{string::ToString, vec, vec::Vec};
 use straumr_crypto::{
+    der::Oid,
     ec::{BoxedEcdsaPrivateKey, CurveId},
     rng::OsRng,
 };
@@ -49,7 +50,7 @@ fn root(name: &str, key: &BoxedEcdsaPrivateKey, ca: bool, usage: Ku) -> Certific
 #[test]
 fn platform_backend_reports_blocking_without_skipped_files() {
     struct Platform;
-    impl crate::tls::config::PathVerifier for Platform {
+    impl crate::tls::trust::PathVerifier for Platform {
         fn accepted_path(
             &self,
             _: &crate::tls::PeerCertificates<'_>,
@@ -107,14 +108,14 @@ fn system_extra_roots_are_what_a_store_takes() {
     let ec = key();
     let ml = mldsa::PrivateKey::from_seed(mldsa::ParameterSet::MlDsa44, &[4; 32]);
     let (ec, ml) = (CertSigner::Ecdsa(&ec), CertSigner::MlDsa(&ml));
-    let critical = |arcs: &[u64], value: &[u8]| Extension {
-        oid: arcs.to_vec(),
+    let critical = |id: Oid<'_>, value: &[u8]| Extension {
+        oid: id.into(),
         critical: true,
         value: value.to_vec(),
     };
     // One policy, 1.2.3. A certificate that a peer sends may have it.
     let policies = critical(oid::CERTIFICATE_POLICIES, &[48, 6, 48, 4, 6, 2, 42, 3]);
-    let unknown = critical(&[1, 2, 3, 4], &[5, 0]);
+    let unknown = critical(straumr_crypto::oid!(1, 2, 3, 4), &[5, 0]);
     let good = root("good", &key(), true, Ku::KEY_CERT_SIGN);
     for ca in [true, false] {
         let usage = if ca {
@@ -148,7 +149,7 @@ fn system_extra_roots_are_what_a_store_takes() {
                 .unwrap_err();
             match (&refusal, unsupported) {
                 (StoreError::UnsupportedCritical(found), Some(oid)) => {
-                    assert_eq!(found.arcs(), oid);
+                    assert_eq!(found.oid(), *oid);
                 }
                 (StoreError::ForbiddenKeyUsage(KeyUsageBit::KeyAgreement), None) => {}
                 other => panic!("{other:?}"),
@@ -513,9 +514,10 @@ fn test_trust(roots: impl IntoIterator<Item = Vec<u8>>) -> SystemTrust {
     }
 }
 
-/// Setting the system trust replaces earlier roots, on every platform.
+/// The trust of the system takes the place of what was chosen before, on every platform,
+/// and an exemption goes with it.
 #[test]
-fn system_trust_replaces_roots() {
+fn system_trust_replaces_what_was_chosen_before() {
     let mut roots = crate::tls::RootCertStore::new();
     let other = Pki::new();
     roots.add_der(other.root.to_der().to_vec()).unwrap();
@@ -523,12 +525,15 @@ fn system_trust_replaces_roots() {
     crate::tls::CertificatePolicy::new(roots.clone())
         .verify_server_path(&chain, &wall())
         .unwrap();
-    let config = crate::tls::ClientConfig::builder(crate::tls::ClientPolicy::public())
+    let roots = crate::tls::Trust::roots(roots).unwrap();
+    let roots = roots.dangerously_accept_invalid_hostnames();
+    let config = crate::tls::ClientConfig::builder(crate::tls::ClientPolicy::public(), roots)
         .server_name("server.example")
-        .roots(roots)
-        .system_trust(&test_trust([]))
+        .trust(crate::tls::Trust::system(&test_trust([])))
         .build()
         .unwrap();
+    let names = config.trust().auth().name_check();
+    assert_eq!(names, crate::tls::trust::NameCheck::Required);
     assert!(crate::tls::Connection::client(&config).is_ok());
     // Windows and macOS decide themselves.
     let decides = cfg!(any(windows, target_os = "macos"));
@@ -571,10 +576,10 @@ impl Pki {
             issuer,
         }
     }
-    fn leaf(&self, valid: &Validity, purpose: &[u64]) -> Certificate {
+    fn leaf(&self, valid: &Validity, purpose: Oid<'_>) -> Certificate {
         self.numbered_leaf(3, valid, purpose)
     }
-    fn numbered_leaf(&self, serial: u64, valid: &Validity, purpose: &[u64]) -> Certificate {
+    fn numbered_leaf(&self, serial: u64, valid: &Validity, purpose: Oid<'_>) -> Certificate {
         Certificate::issue_with_extensions(
             &CertSigner::Ecdsa(&self.issuer),
             &self.middle.subject().unwrap(),
@@ -630,7 +635,7 @@ fn platform(
     let path = super::windows::check(peer, &extras)?;
     #[cfg(target_os = "macos")]
     let path = {
-        use crate::tls::config::PathVerifier;
+        use crate::tls::trust::PathVerifier;
         super::macos::Verifier(extras).accepted_path(peer)?
     };
     super::judge(
@@ -689,11 +694,13 @@ fn ask_under(
     {
         let ders = extras.iter().map(|c| c.to_der().to_vec());
         let trust = test_trust(ders);
-        let config = crate::tls::ClientConfig::builder(crate::tls::ClientPolicy::public())
-            .issuers(issuers.clone())
-            .system_trust(&trust)
-            .build()
-            .unwrap();
+        let config = crate::tls::ClientConfig::builder(
+            crate::tls::ClientPolicy::public(),
+            crate::tls::Trust::system(&trust),
+        )
+        .issuers(issuers.clone())
+        .build()
+        .unwrap();
         let policy = config.server_policy().unwrap();
         if exempt {
             policy.verify_server_path(chain, &wall())
@@ -866,12 +873,13 @@ fn system_self_signed_server_that_says_ca() {
 fn a_leaf_that_says_ca_has_to_be_a_supplied_root() {
     use crate::tls::{
         ClientConfig, ClientPolicy, Connection, Identity, ServerConfig, ServerPolicy, SigningKey,
+        Trust,
     };
     struct Accepts {
         leaf: Vec<u8>,
         supplied: bool,
     }
-    impl crate::tls::config::PathVerifier for Accepts {
+    impl crate::tls::trust::PathVerifier for Accepts {
         fn accepted_path(
             &self,
             _: &crate::tls::PeerCertificates<'_>,
@@ -902,8 +910,7 @@ fn a_leaf_that_says_ca_has_to_be_a_supplied_root() {
             supplied,
         };
         let trust = SystemTrust(super::Backend::Platform(alloc::sync::Arc::new(verifier)));
-        let client = ClientConfig::builder(ClientPolicy::public())
-            .system_trust(&trust)
+        let client = ClientConfig::builder(ClientPolicy::public(), Trust::system(&trust))
             .server_name(name)
             .build()
             .unwrap();
@@ -1199,11 +1206,11 @@ fn system_applies_the_issuer_policy() {
 fn system_trust_applies_the_rule_in_a_handshake() {
     use crate::tls::{
         ClientConfig, ClientPolicy, Connection, Identity, ProtocolVersion::*, ServerConfig,
-        ServerPolicy, SigningKey,
+        ServerPolicy, SigningKey, Trust,
     };
     /// Accepts the server on the path given.
     struct Accepts(Vec<Vec<Vec<u8>>>);
-    impl crate::tls::config::PathVerifier for Accepts {
+    impl crate::tls::trust::PathVerifier for Accepts {
         fn accepted_path(
             &self,
             _: &crate::tls::PeerCertificates<'_>,
@@ -1234,11 +1241,9 @@ fn system_trust_applies_the_rule_in_a_handshake() {
             ),
         ] {
             // In either order: replacing the trust keeps the rule.
-            let first = ClientConfig::builder(ClientPolicy::public())
-                .issuers(issuers.clone())
-                .system_trust(&trust);
-            let last = ClientConfig::builder(ClientPolicy::public())
-                .system_trust(&trust)
+            let first = ClientConfig::builder(ClientPolicy::public(), Trust::system(&trust))
+                .issuers(issuers.clone());
+            let last = ClientConfig::builder(ClientPolicy::public(), Trust::system(&trust))
                 .issuers(issuers);
             for client in [first, last] {
                 let client = client

@@ -256,7 +256,8 @@ fn tls12_client_presents_no_certificate_the_request_does_not_admit() {
         server_roots.add_der(client_cert_der.clone()).unwrap();
         let server_config = server_config
             .configure(|opts| {
-                opts.client_auth = Some(crate::tls::ClientAuth::new(server_roots, required));
+                opts.client_auth =
+                    Some(crate::tls::ClientAuth::new(server_roots, required).unwrap());
             })
             .judging(sha256_only())
             .configure(|opts| opts.verification_time = Some(fixture_time()));

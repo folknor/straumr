@@ -32,7 +32,10 @@ pub fn identity(alpn: &[&[u8]]) -> (ServerConfig, TlsPolicy) {
     let (config, cert) = certified(alpn);
     let mut roots = RootCertStore::new();
     roots.add_der(cert.to_der().to_vec()).unwrap();
-    (config, TlsPolicy::with_roots(roots))
+    (
+        config,
+        TlsPolicy::with_trust(straumr_tls::tls::Trust::roots(roots).unwrap()),
+    )
 }
 /// The same with the certificate itself.
 pub fn certified(alpn: &[&[u8]]) -> (ServerConfig, Certificate) {

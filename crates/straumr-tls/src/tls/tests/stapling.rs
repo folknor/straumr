@@ -414,7 +414,7 @@ fn a_client_with_nothing_but_pins_asks_for_no_responses() {
             // The client of both versions hands its hello on to the TLS 1.2 engine.
             for highest in [V13, v] {
                 let server = server_builder(v, v, vec![chain.clone()], key.clone())
-                    .stapled_ocsp_response(staple.clone())
+                    .staple(|own| own.stapled_ocsp_response(staple.clone()))
                     .build()
                     .unwrap();
                 let client = verifying_client(ProtocolVersion::TLSv1_2, highest, roots.clone());
@@ -442,7 +442,7 @@ fn a_client_with_nothing_but_pins_asks_for_no_responses() {
     let (_, asking) = hello(&both);
     let (mut quiet, _) = hello(&pins);
     let config = server_builder(v12, v12, vec![der], key)
-        .stapled_ocsp_response(staple)
+        .staple(|own| own.stapled_ocsp_response(staple))
         .build()
         .unwrap();
     let mut server = Connection::server(&config);

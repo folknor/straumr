@@ -28,7 +28,10 @@ fn ureq_agent(roots: RootCertStore) -> ureq::Agent {
         .proxy(None)
         .timeout_global(Some(Duration::from_secs(10)))
         .build();
-    let tls = tls::ClientConfig::builder(tls::ClientPolicy::public()).roots(roots);
+    let tls = tls::ClientConfig::builder(
+        tls::ClientPolicy::public(),
+        tls::Trust::roots(roots).unwrap(),
+    );
     let tls = TlsConnector::new(&tls.build().unwrap()).unwrap();
     tls.agent(config)
 }
@@ -89,7 +92,7 @@ fn identities() -> (Acceptor, Acceptor, RootCertStore) {
     let identity = Identity::self_signed(&["localhost"]).unwrap();
     let mut roots = RootCertStore::new();
     roots.add_pem(&identity.certificate_pem()).unwrap();
-    let http1 = tls::ServerConfig::builder(tls::ServerPolicy::public(), identity.clone().into())
+    let http1 = tls::ServerConfig::builder(tls::ServerPolicy::public(), identity.clone())
         .alpn(vec![b"http/1.1".to_vec()])
         .build()
         .unwrap();
@@ -101,11 +104,13 @@ fn identities() -> (Acceptor, Acceptor, RootCertStore) {
 }
 
 fn client_tls(roots: RootCertStore) -> tls::ClientConfig {
-    tls::ClientConfig::builder(tls::ClientPolicy::public())
-        .roots(roots)
-        .server_name("localhost")
-        .build()
-        .unwrap()
+    tls::ClientConfig::builder(
+        tls::ClientPolicy::public(),
+        tls::Trust::roots(roots).unwrap(),
+    )
+    .server_name("localhost")
+    .build()
+    .unwrap()
 }
 
 fn server_config() -> web::Config {
@@ -149,7 +154,7 @@ fn blocking_origin() -> (SocketAddr, RootCertStore, thread::JoinHandle<()>) {
 }
 
 fn client_config(roots: RootCertStore, proxy: Option<SocketAddr>) -> http::Config {
-    let policy = TlsPolicy::with_roots(roots);
+    let policy = TlsPolicy::with_trust(tls::Trust::roots(roots).unwrap());
     let connector: Arc<dyn http::Connector> = if let Some(address) = proxy {
         let resolver = Resolver::explicit(&ProxyConfig {
             all: format!("http://{address}"),
@@ -768,7 +773,7 @@ fn connect_refusals_reach_the_client_with_the_proxy_cause() {
             assert!(request.starts_with("CONNECT example.invalid:443 HTTP/1.1\r\n"));
             format!("HTTP/1.1 {status} Refused\r\nProxy-Authenticate: Basic realm=test\r\nContent-Length: 0\r\n\r\n").into_bytes()
         });
-        let client = http::BlockingClient::new(client_config(RootCertStore::new(), Some(addr)));
+        let client = http::BlockingClient::new(client_config(identity().1, Some(addr)));
         let error = client
             .send(Request::get("https://example.invalid/").unwrap())
             .err()

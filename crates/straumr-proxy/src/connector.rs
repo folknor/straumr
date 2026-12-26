@@ -486,17 +486,17 @@ impl ProxyConnector {
     }
 
     /// The same as [`Self::shared`], with the trust of this machine for proxies and origins
-    /// alike, see [`TlsPolicy::with_system_trust`].
+    /// alike, see [`Trust::system`](straumr_tls::tls::Trust::system).
     ///
     /// Where the trust is a bundle of roots, this reads it, and fails if there is none. The
     /// first bundle that could be read is kept for the process. After a failure the next call
     /// tries again. To read it again, keeping what is known of the proxies:
     ///
     /// ```no_run
-    /// use straumr_proxy::{ProxyConnector, TlsPolicy, straumr_tls::SystemTrust};
+    /// use straumr_proxy::{ProxyConnector, TlsPolicy, straumr_tls::{SystemTrust, tls::Trust}};
     ///
     /// # fn main() -> std::io::Result<()> {
-    /// let trust = TlsPolicy::with_system_trust(SystemTrust::new()?);
+    /// let trust = TlsPolicy::with_trust(Trust::system(&SystemTrust::new()?));
     /// let proxies = ProxyConnector::shared().with_tls(trust);
     /// # let _ = proxies;
     /// # Ok(())
@@ -512,7 +512,7 @@ impl ProxyConnector {
         } else {
             // Nobody waits for this. If several read it, all use what the first one got.
             let read = straumr_tls::SystemTrust::new()?; // machine trust
-            TRUST.get_or_init(|| TlsPolicy::with_system_trust(read))
+            TRUST.get_or_init(|| TlsPolicy::with_trust(straumr_tls::tls::Trust::system(&read)))
         };
         Ok(shared.with_tls(trust.clone()))
     }
@@ -1865,7 +1865,9 @@ mod tests {
             }
         }
         let error = futures_lite::future::block_on(async {
-            let policy = TlsPolicy::dangerously_accept_invalid_certificates();
+            let policy = TlsPolicy::with_trust(
+                straumr_tls::tls::Trust::dangerously_accept_invalid_certificates(),
+            );
             let session = policy.client("proxy.example", &[]).await.unwrap();
             session.open(Late).await.unwrap_err()
         });

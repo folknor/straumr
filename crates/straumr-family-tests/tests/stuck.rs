@@ -15,6 +15,7 @@ use straumr_tls::{
     TlsStream,
     tls::{
         ClientConfig, ClientPolicy, Connection, Identity, ServerConfig, ServerPolicy, SigningKey,
+        Trust,
     },
     x509::{Certificate, Time, Validity},
 };
@@ -30,11 +31,13 @@ fn configs() -> (ClientConfig, ServerConfig) {
         Time::utc(2045, 1, 1, 0, 0, 0),
     );
     let (cert, key) = Certificate::loopback_server(&valid, &[]).unwrap();
-    let client = ClientConfig::builder(ClientPolicy::public())
-        .server_name("localhost")
-        .dangerously_accept_invalid_certificates()
-        .build()
-        .unwrap();
+    let client = ClientConfig::builder(
+        ClientPolicy::public(),
+        Trust::dangerously_accept_invalid_certificates(),
+    )
+    .server_name("localhost")
+    .build()
+    .unwrap();
     let identity = Identity::new(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key)).unwrap();
     let server = ServerConfig::builder(ServerPolicy::public(), identity)
         .build()

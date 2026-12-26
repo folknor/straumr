@@ -8,7 +8,7 @@ mod support;
 
 use straumr_tls::tls::{
     ClientConfig, ClientPolicy, Connection, Identity, ProtocolVersion::*, ServerConfig,
-    ServerPolicy,
+    ServerPolicy, Trust,
 };
 
 use straumr_test_support::{Counting, allocations};
@@ -24,11 +24,13 @@ fn pair(version: straumr_tls::tls::ProtocolVersion) -> (Connection, Connection) 
     )
     .build()
     .unwrap();
-    let client = ClientConfig::builder(ClientPolicy::public().versions(&[version]))
-        .roots(roots)
-        .server_name("localhost")
-        .build()
-        .unwrap();
+    let client = ClientConfig::builder(
+        ClientPolicy::public().versions(&[version]),
+        Trust::roots(roots).unwrap(),
+    )
+    .server_name("localhost")
+    .build()
+    .unwrap();
     let mut c = Connection::client(&client).unwrap();
     let mut s = Connection::server(&server);
     while !(c.is_handshake_complete() && s.is_handshake_complete()) {

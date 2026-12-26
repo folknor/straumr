@@ -32,7 +32,7 @@ fn tls12_p384_identities_both_ends() {
     roots.add_der(server_cert_der).unwrap();
     server_roots.add_der(client_cert_der.clone()).unwrap();
     let server_config = server_config.configure(|opts| {
-        opts.client_auth = Some(crate::tls::ClientAuth::new(server_roots, true));
+        opts.client_auth = Some(crate::tls::ClientAuth::new(server_roots, true).unwrap());
         opts.verification_time = Some(fixture_time());
     });
     let identity = EngineIdentity::with_ecdsa(alloc::vec![client_cert_der], client_key);
@@ -99,7 +99,7 @@ fn tls12_server_polices_the_certificate_verify_scheme() {
         server_roots.add_der(client_cert_der.clone()).unwrap();
         let server_config = server_config
             .configure(|opts| {
-                opts.client_auth = Some(crate::tls::ClientAuth::new(server_roots, true));
+                opts.client_auth = Some(crate::tls::ClientAuth::new(server_roots, true).unwrap());
             })
             .configure(|opts| opts.verification_time = Some(fixture_time()));
         let cc = EngineIdentity::with_ecdsa(alloc::vec![client_cert_der], client_key);

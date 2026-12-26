@@ -12,7 +12,7 @@ use straumr_test_support::Peer;
 use straumr_tls::{
     tls::{
         ClientAuth, ClientConfig, ClientPolicy, Connection, Error as TlsError, Identity,
-        ProtocolVersion, RootCertStore, ServerConfig, ServerPolicy, SigningKey,
+        ProtocolVersion, RootCertStore, ServerConfig, ServerPolicy, SigningKey, Trust,
     },
     x509::{Certificate, Time, Validity},
 };
@@ -75,7 +75,7 @@ fn an_answer_cut_off_is_truncated_with_and_without_tls() {
         }
         for (reply, expected) in replies {
             let (id, roots) = identity();
-            let policy = TlsPolicy::with_roots(roots);
+            let policy = TlsPolicy::with_trust(Trust::roots(roots).unwrap());
             let (address, peer) = serve(move |mut socket| {
                 if !secure {
                     return answer(&mut socket, reply);
@@ -111,12 +111,12 @@ fn a_refused_client_certificate_is_the_same_failure_in_both_versions() {
         for protocol in [ProtocolPolicy::Http1, ProtocolPolicy::NegotiateHttp2OverTls] {
             // Over TLS 1.2 a server of ours takes HTTP/1.1 from the offer for HTTP/2.
             let ((server, trusted), (client, _), (_, other)) = (identity(), identity(), identity());
-            let ours = ClientConfig::builder(ClientPolicy::public())
-                .roots(trusted)
-                .server_name("localhost")
-                .identity(client)
-                .build()
-                .unwrap();
+            let ours =
+                ClientConfig::builder(ClientPolicy::public(), Trust::roots(trusted).unwrap())
+                    .server_name("localhost")
+                    .identity(client)
+                    .build()
+                    .unwrap();
             let policy = TlsPolicy::custom(move |name, offer| {
                 ours.to_builder()
                     .server_name(name)
@@ -128,7 +128,7 @@ fn a_refused_client_certificate_is_the_same_failure_in_both_versions() {
                 let config =
                     ServerConfig::builder(ServerPolicy::public().versions(&[version]), server)
                         .alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()])
-                        .client_auth(ClientAuth::new(other, true))
+                        .client_auth(ClientAuth::new(other, true).unwrap())
                         .build()
                         .unwrap();
                 // Closing the socket at once could discard the alert.

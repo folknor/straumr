@@ -347,12 +347,6 @@ impl RootCertStore {
         self.distrusted.cert_sha256.contains(&anchor.cert_sha256)
     }
 
-    /// Whether the store refuses anything, which it can do without trusting
-    /// anything.
-    pub(crate) fn distrusts_any(&self) -> bool {
-        !self.distrusted.is_empty()
-    }
-
     /// Iterates over every trust anchor whose subject `Name` DER matches
     /// `name_der`. Multiple anchors may share a name (cross-signed renewal
     /// scenarios), so callers should try them all rather than stopping at

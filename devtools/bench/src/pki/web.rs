@@ -16,7 +16,7 @@ use straumr_crypto::keys::AnyPrivateKey;
 use straumr_tls::tls::{
     CertificateError, CertificatePolicy, CertificateReason, CertificateVerifier, ClientConfig,
     ClientPolicy, Connection, Error, Identity, IssuerPolicy, PeerCertificates, RootCertStore,
-    ServerConfig, ServerPolicy, SigningKey, VerifierError,
+    ServerConfig, ServerIdentity, ServerPolicy, SigningKey, Trust, VerifierError,
 };
 use straumr_tls::x509::{Certificate, Time};
 
@@ -153,16 +153,20 @@ impl Server {
         staple: Option<Vec<u8>>,
         verifier: Option<Arc<dyn CertificateVerifier>>,
     ) -> Result<Result<(), Error>, Failure> {
-        let mut server = ServerConfig::builder(ServerPolicy::public(), self.identity.clone());
+        let mut own = ServerIdentity::new(self.identity.clone());
         if let Some(staple) = staple {
-            server = server.stapled_ocsp_response(staple);
+            let stapled = own.stapled_ocsp_response(staple);
+            own = stapled.map_err(|e| format!("staple: {e:?}"))?;
         }
+        let server = ServerConfig::builder(ServerPolicy::public(), own);
         let server = server.build().map_err(|e| format!("server: {e:?}"))?;
-        let mut client = ClientConfig::builder(ClientPolicy::public())
-            .issuers(IssuerPolicy::refuse_p256())
-            .roots(self.roots.clone())
-            .server_name(&self.hostname)
-            .verification_time(self.time.clone());
+        let mut client = ClientConfig::builder(
+            ClientPolicy::public(),
+            Trust::roots(self.roots.clone()).map_err(|e| format!("roots: {e:?}"))?,
+        )
+        .issuers(IssuerPolicy::refuse_p256())
+        .server_name(&self.hostname)
+        .verification_time(self.time.clone());
         if let Some(verifier) = verifier {
             client = client.certificate_verifier(verifier);
         }

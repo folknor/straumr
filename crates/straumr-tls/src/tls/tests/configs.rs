@@ -9,7 +9,8 @@ use crate::tls::pair::run;
 use crate::tls::{
     AlertDescription, ClientAuth, ClientConfig, ClientConfigBuilder, ClientPolicy, ConfigError,
     Connection, Error, Identity, IssuerPolicy, Negotiated, PolicySetting, ProtocolVersion,
-    RetryRequest, RootCertStore, ServerConfig, ServerConfigBuilder, ServerPolicy, SigningKey,
+    RetryRequest, ServerConfig, ServerConfigBuilder, ServerIdentity, ServerPolicy, SigningKey,
+    Trust,
 };
 use crate::x509::CertSigner;
 use alloc::sync::Arc;
@@ -65,7 +66,8 @@ fn an_external_key_needs_a_scheme_of_tls13() {
     ] {
         let identity = listing(schemes);
         let refused = Some(ConfigError::IdentityNotPermitted);
-        let client = ClientConfig::builder(ClientPolicy::public()).identity(identity.clone());
+        let client = ClientConfig::builder(ClientPolicy::public(), Trust::in_a_stranger())
+            .identity(identity.clone());
         assert_eq!(client.build().err(), refused, "{schemes:?}");
         let server = ServerConfig::builder(ServerPolicy::public(), identity);
         assert_eq!(server.build().err(), refused, "{schemes:?}");
@@ -87,7 +89,7 @@ fn asks_for_what_it_has(server: &ServerConfig) {
         (TLSv1_2, old.map(|config| &config.request)),
     ] {
         let Some(request) = request else { continue };
-        let own = server.identity().schemes(version, policy);
+        let own = server.identity().identity().schemes(version, policy);
         assert!(!own.is_empty());
         assert!(own.iter().all(|scheme| request.schemes.contains(scheme)));
         assert!(!request.certificate_types().is_empty());
@@ -104,10 +106,12 @@ fn serves(server: &ServerConfig) -> Vec<ProtocolVersion> {
 }
 
 fn trusting(policy: ClientPolicy, identity: &Identity) -> ClientConfigBuilder {
-    ClientConfig::builder(policy)
-        .server_name(HOST)
-        .roots(roots_of(identity.chain().leaf()))
-        .verification_time(now())
+    ClientConfig::builder(
+        policy,
+        Trust::roots(roots_of(identity.chain().leaf())).unwrap(),
+    )
+    .server_name(HOST)
+    .verification_time(now())
 }
 
 const fn beyond(setting: PolicySetting) -> ConfigError {
@@ -198,7 +202,9 @@ fn a_server_serves_what_its_identity_can_sign() {
                 settings: server.settings.clone(),
             };
             if asks {
-                server = server.client_auth(ClientAuth::new(RootCertStore::new(), true));
+                server = server.client_auth(
+                    ClientAuth::new(crate::tls::trust::a_strangers_root(), true).unwrap(),
+                );
             }
             let served = server.build().map(|server| {
                 asks_for_what_it_has(&server);
@@ -215,7 +221,8 @@ fn a_server_serves_what_its_identity_can_sign() {
 fn a_client_offers_what_its_identity_can_sign() {
     let public = ClientPolicy::public;
     let offer = |policy: ClientPolicy, identity: &Identity| {
-        let client = ClientConfig::builder(policy).identity(identity.clone());
+        let client =
+            ClientConfig::builder(policy, Trust::in_a_stranger()).identity(identity.clone());
         client.build().map(|client| client.offer().clone())
     };
     let refused = Err(ConfigError::IdentityNotPermitted);
@@ -247,7 +254,7 @@ fn a_client_offers_what_its_identity_can_sign() {
     let client = trusting(policy, &server).identity(own.clone());
     let asking = ServerConfig::builder(ServerPolicy::public(), server)
         .verification_time(now())
-        .client_auth(ClientAuth::new(roots_of(own.chain().leaf()), true));
+        .client_auth(ClientAuth::new(roots_of(own.chain().leaf()), true).unwrap());
     let mut server = Connection::server(&asking.build().unwrap());
     let mut client = Connection::client(&client.build().unwrap()).unwrap();
     let out = run(&mut client, &mut server);
@@ -276,7 +283,7 @@ fn a_configuration_offers_what_it_says() {
         (public().versions(&[TLSv1_2]), Some(rsa()), None),
         (ClientPolicy::private(), Some(ecdsa(CurveId::P384)), None),
     ] {
-        let mut client = ClientConfig::builder(policy).server_name(HOST);
+        let mut client = ClientConfig::builder(policy, Trust::in_a_stranger()).server_name(HOST);
         if let Some(identity) = identity {
             client = client.identity(identity);
         }
@@ -320,9 +327,11 @@ fn a_replaced_identity_starts_from_the_policy() {
         Suite::Aes128GcmSha256,
     ]);
     let crl = CaFixture::new(b"configs-crl").crl_der_revoking(1);
-    let mut server = ServerConfig::builder(policy.clone(), rsa())
-        .stapled_ocsp_response(vec![1, 2, 3])
-        .stapled_crl(crl.clone())
+    let stapling = |identity: ServerIdentity| {
+        let own = identity.stapled_ocsp_response(vec![1, 2, 3]).unwrap();
+        own.stapled_crl(crl.clone()).unwrap()
+    };
+    let mut server = ServerConfig::builder(policy.clone(), stapling(rsa().into()))
         .build()
         .unwrap();
     for (identity, suite) in [
@@ -333,18 +342,25 @@ fn a_replaced_identity_starts_from_the_policy() {
         (ecdsa(CurveId::P256), Suite::EcdheEcdsaAes256GcmSha384),
     ] {
         // What was stapled belonged to the one before.
-        let staple = |server: &ServerConfig| server.settings.stapled_ocsp_response.clone();
-        assert!(staple(&server).is_some() && server.settings.stapled_crl.is_some());
+        let staples = |server: &ServerConfig| {
+            let own = server.identity();
+            [own.ocsp_response().is_some(), own.crl().is_some()]
+        };
+        assert_eq!(staples(&server), [true; 2]);
         server = server
             .to_builder()
             .identity(identity.clone())
             .build()
             .unwrap();
-        assert!(staple(&server).is_none() && server.settings.stapled_crl.is_none());
-        assert_eq!(server.identity().chain(), identity.chain());
+        assert_eq!(staples(&server), [false; 2]);
+        let own = server.identity().identity().clone();
+        assert_eq!(own.chain(), identity.chain());
         assert_eq!(server.settings.policy, policy);
-        let staples = server.to_builder().stapled_ocsp_response(vec![1, 2, 3]);
-        server = staples.stapled_crl(crl.clone()).build().unwrap();
+        let renewed = server.to_builder().identity(stapling(own.into()));
+        server = renewed.build().unwrap();
+        // Whatever else is changed leaves them alone.
+        server = server.to_builder().alpn(vec![]).build().unwrap();
+        assert_eq!(staples(&server), [true; 2]);
 
         let old = serves(&server).contains(&TLSv1_2);
         assert_eq!(old, !identity.is_external());
@@ -363,7 +379,7 @@ fn a_replaced_identity_starts_from_the_policy() {
     let plugin = Identity::with_signer(vec![leaf], signer).unwrap();
     let server = server.to_builder().identity(plugin).build().unwrap();
     assert!(server.engines.signer.is_some());
-    assert!(!server.identity().is_external());
+    assert!(!server.identity().identity().is_external());
     assert_eq!(serves(&server), [TLSv1_3]);
     let server = server.to_builder().identity(rsa()).build().unwrap();
     assert!(server.engines.signer.is_none());
@@ -386,24 +402,24 @@ impl crate::tls::CertificateVerifier for Anyone {
 #[test]
 fn the_private_profile_has_no_exceptions() {
     let build = |change: fn(ClientConfigBuilder) -> ClientConfigBuilder| {
-        let client = ClientConfig::builder(ClientPolicy::private());
+        let client = ClientConfig::builder(ClientPolicy::private(), Trust::in_a_stranger());
         change(client).build().err()
     };
     assert_eq!(build(|b| b), None);
     for (change, expected) in [
         (
-            (|b| b.dangerously_accept_invalid_certificates())
+            (|b| b.trust(Trust::dangerously_accept_invalid_certificates()))
                 as fn(ClientConfigBuilder) -> ClientConfigBuilder,
             beyond(PolicySetting::UncheckedCertificates),
         ),
         (
-            |b| b.dangerously_accept_invalid_hostnames(),
+            |b| b.trust(Trust::in_a_stranger().dangerously_accept_invalid_hostnames()),
             beyond(PolicySetting::UncheckedNames),
         ),
         (
             |b| {
-                b.platform_verifier(Arc::new(Anyone))
-                    .dangerously_accept_invalid_hostnames()
+                let trust = Trust::platform_verifier(Arc::new(Anyone));
+                b.trust(trust.dangerously_accept_invalid_hostnames())
             },
             beyond(PolicySetting::UncheckedNames),
         ),
@@ -424,12 +440,12 @@ fn the_private_profile_has_no_exceptions() {
             beyond(PolicySetting::Issuers),
         ),
         (
-            |b| b.platform_verifier(Arc::new(Anyone)),
+            |b| b.trust(Trust::platform_verifier(Arc::new(Anyone))),
             ConfigError::PlatformVerifierConflict,
         ),
         #[cfg(feature = "system-trust")]
         (
-            |b| b.delegate(native()),
+            |b| b.trust(Trust::delegate(native())),
             ConfigError::PlatformVerifierConflict,
         ),
     ] {
@@ -445,9 +461,9 @@ fn the_private_profile_has_no_exceptions() {
 
 /// The verifier of a machine, which nobody asks here.
 #[cfg(feature = "system-trust")]
-fn native() -> crate::tls::config::PlatformVerifier {
+fn native() -> crate::tls::trust::PlatformVerifier {
     struct Machine;
-    impl crate::tls::config::PathVerifier for Machine {
+    impl crate::tls::trust::PathVerifier for Machine {
         fn accepted_path(
             &self,
             _: &crate::tls::PeerCertificates<'_>,
@@ -455,7 +471,7 @@ fn native() -> crate::tls::config::PlatformVerifier {
             Err(AlertDescription::InternalError.into())
         }
     }
-    crate::tls::config::PlatformVerifier::System(Arc::new(Machine))
+    crate::tls::trust::PlatformVerifier::System(Arc::new(Machine))
 }
 
 /// What a verifier in place of the built-in one can stand beside. It decides about the
@@ -469,7 +485,7 @@ fn a_platform_verifier_goes_with_public_chains_only() {
     let machine = || Some(native());
     #[cfg(not(feature = "system-trust"))]
     let machine = || None;
-    let opaque = || crate::tls::config::PlatformVerifier::Opaque(Arc::new(Anyone));
+    let opaque = || crate::tls::trust::PlatformVerifier::Opaque(Arc::new(Anyone));
     for (policy, expected) in [
         (public(), None),
         (public().tls13_only(), None),
@@ -479,15 +495,14 @@ fn a_platform_verifier_goes_with_public_chains_only() {
         (public().min_rsa_bits(4096), conflict.clone()),
     ] {
         for verifier in [Some(opaque()), machine()].into_iter().flatten() {
-            let client = ClientConfig::builder(policy.clone()).delegate(verifier);
+            let client = ClientConfig::builder(policy.clone(), Trust::delegate(verifier));
             assert_eq!(client.build().err(), expected, "{policy:?}");
         }
     }
     // The path of the machine is known, so its issuers can be judged.
     let strict = public().issuers(IssuerPolicy::refuse_p256());
     let build = |v| {
-        ClientConfig::builder(strict.clone())
-            .delegate(v)
+        ClientConfig::builder(strict.clone(), Trust::delegate(v))
             .build()
             .err()
     };
@@ -498,7 +513,8 @@ fn a_platform_verifier_goes_with_public_chains_only() {
         public().min_rsa_bits(4096),
         public().no_256_bit_authentication(),
     ] {
-        let client = ClientConfig::builder(policy).dangerously_accept_invalid_certificates();
+        let client =
+            ClientConfig::builder(policy, Trust::dangerously_accept_invalid_certificates());
         client.build().unwrap();
     }
 }
@@ -525,9 +541,9 @@ fn unchecked_certificates_are_held_to_the_policy_all_the_same() {
     ] {
         let server = ServerConfig::builder(ServerPolicy::public(), identity);
         let server = server.build().unwrap();
-        let client = ClientConfig::builder(policy)
-            .server_name(HOST)
-            .dangerously_accept_invalid_certificates();
+        let client =
+            ClientConfig::builder(policy, Trust::dangerously_accept_invalid_certificates())
+                .server_name(HOST);
         let mut client = Connection::client(&client.build().unwrap()).unwrap();
         let out = run(&mut client, &mut Connection::server(&server));
         assert_eq!(why(out.client), Fault::at(Reason::DisallowedKey, 0));
@@ -546,7 +562,8 @@ fn h2_is_offered_only_where_it_can_be_spoken() {
     let refused = Some(ConfigError::Http2NeedsTls13);
     let build = |policy: &ClientPolicy, protocols: &[&[u8]], identity: Option<Identity>| {
         let protocols = protocols.iter().map(|p| p.to_vec()).collect();
-        let mut client = ClientConfig::builder(policy.clone()).alpn(protocols);
+        let mut client =
+            ClientConfig::builder(policy.clone(), Trust::in_a_stranger()).alpn(protocols);
         if let Some(identity) = identity {
             client = client.identity(identity);
         }
@@ -617,7 +634,7 @@ fn a_server_speaks_h2_in_tls13_alone() {
 /// The name may come later, and nothing else.
 #[test]
 fn what_cannot_be_used_is_no_configuration() {
-    let public = || ClientConfig::builder(ClientPolicy::public());
+    let public = || ClientConfig::builder(ClientPolicy::public(), Trust::in_a_stranger());
     let nameless = public().build().unwrap();
     assert_eq!(
         Connection::client(&nameless).err(),
@@ -630,6 +647,7 @@ fn what_cannot_be_used_is_no_configuration() {
     let mut client = public();
     client.settings.common.rng = None;
     let missing = Some(ConfigError::MissingEntropySource);
+    assert_eq!(client.check().err(), missing);
     assert_eq!(client.build().err(), missing);
     let mut without = server();
     without.settings.common.rng = None;
@@ -638,8 +656,11 @@ fn what_cannot_be_used_is_no_configuration() {
     // An OCSP response has a message of its own in TLS 1.2, with 24 bits for the length.
     let staple = |versions: &[ProtocolVersion], size: usize| {
         let policy = ServerPolicy::public().versions(versions);
-        let server = ServerConfig::builder(policy, ecdsa(CurveId::P384));
-        server.stapled_ocsp_response(vec![0; size]).build().err()
+        let own = ServerIdentity::new(ecdsa(CurveId::P384));
+        match own.stapled_ocsp_response(vec![0; size]) {
+            Ok(own) => ServerConfig::builder(policy, own).build().err(),
+            Err(error) => Some(error),
+        }
     };
     let large = Some(ConfigError::StaplesTooLarge);
     for versions in [&[TLSv1_2][..], &[TLSv1_3], &[TLSv1_2, TLSv1_3]] {
@@ -652,7 +673,7 @@ fn what_cannot_be_used_is_no_configuration() {
     // The largest one that is accepted can be sent.
     let policy = ServerPolicy::public().versions(&[TLSv1_2]);
     let server = ServerConfig::builder(policy, ecdsa(CurveId::P384))
-        .stapled_ocsp_response(vec![0; (1 << 24) - 5])
+        .staple(|own| own.stapled_ocsp_response(vec![0; (1 << 24) - 5]))
         .build()
         .unwrap();
     let client = unverifying_client(TLSv1_2, TLSv1_2).build().unwrap();
@@ -670,14 +691,17 @@ fn a_blocking_verifier_is_announced_by_both_roles() {
         let mut server = ServerConfig::builder(ServerPolicy::public(), ecdsa(CurveId::P384))
             .certificate_verifier(Arc::new(Anyone));
         if asks {
-            server = server.client_auth(ClientAuth::new(RootCertStore::new(), false));
+            server = server.client_auth(
+                ClientAuth::new(crate::tls::trust::a_strangers_root(), false).unwrap(),
+            );
         }
         Connection::server(&server.build().unwrap()).verifier_blocks()
     };
     assert!(server(true));
     // Nobody is asked about, so nobody waits.
     assert!(!server(false));
-    let client = ClientConfig::builder(ClientPolicy::public()).server_name(HOST);
+    let client =
+        ClientConfig::builder(ClientPolicy::public(), Trust::in_a_stranger()).server_name(HOST);
     let client = client.certificate_verifier(Arc::new(Anyone)).build();
     let client = Connection::client(&client.unwrap()).unwrap();
     assert!(client.verifier_blocks());
@@ -690,7 +714,7 @@ fn private_ends_meet() {
     let client = ecdsa_from(b"private client", CurveId::P384);
     let serving = ServerConfig::builder(ServerPolicy::private(), server.clone())
         .verification_time(now())
-        .client_auth(ClientAuth::new(roots_of(client.chain().leaf()), true))
+        .client_auth(ClientAuth::new(roots_of(client.chain().leaf()), true).unwrap())
         .build()
         .unwrap();
     // Each trusts the other's certificate and not its own.

@@ -22,7 +22,7 @@ use straumr_crypto::keys::{AnyPrivateKey, Pkcs8ReadOptions};
 use straumr_tls::tls::{
     self, ClientAuth, ClientConfig, ClientConfigBuilder, ClientPolicy, Connection, HandshakeSigner,
     IssuerPolicy, NamedGroup, ProtocolVersion, RootCertStore, ServerConfig, ServerConfigBuilder,
-    ServerPolicy, SigningKey, SupportedCipherSuite,
+    ServerPolicy, SigningKey, SupportedCipherSuite, Trust,
 };
 
 /// This family's subcommands.
@@ -166,9 +166,11 @@ fn client_config(
     if let Some(group) = options.group {
         policy = policy.first_shares(&[group]);
     }
-    let mut builder = ClientConfig::builder(policy)
-        .roots(identity.server.roots.clone())
-        .server_name("localhost");
+    let mut builder = ClientConfig::builder(
+        policy,
+        Trust::roots(identity.server.roots.clone()).map_err(|e| format!("roots: {e:?}"))?,
+    )
+    .server_name("localhost");
     if options.client_auth
         && let Some(client) = &identity.client
     {
@@ -197,7 +199,9 @@ fn server_config(
     if options.client_auth
         && let Some(client) = &identity.client
     {
-        builder = builder.client_auth(ClientAuth::new(client.roots.clone(), true));
+        builder = builder.client_auth(
+            ClientAuth::new(client.roots.clone(), true).map_err(|e| format!("roots: {e:?}"))?,
+        );
     }
     more(builder)
         .build()

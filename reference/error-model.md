@@ -164,9 +164,12 @@ that needed the script it is neither the origin nor a proxy. A login provider, a
 TLS error of another connection, which is why nothing searches for one.
 
 A connection cannot fail over its configuration. What is wrong with one is a `ConfigError`, of
-the constructor of the identity or the limit that is at fault by itself, of `build` for how
-the policy, the identity and the trust go together, and of whatever cannot work with the
-configuration it was given, such as the ureq connector. What is left for
+the constructor of the identity, the staple, the trust or the limit that is at fault by itself,
+of `build` for how the policy, the identity and the trust go together, and of whatever cannot
+work with the configuration it was given, such as the ureq connector. So roots that hold no
+certificate are refused where they are handed over, and not by the first peer, whom that would
+blame. Whoever has settings and no roots yet can have the settings checked, and gets no
+configuration. What is left for
 `Connection::client` is a missing server name and a failure of the entropy source, and
 `Connection::server` cannot fail.
 
@@ -179,6 +182,16 @@ after it has dealt with the alert, so nothing in the engines depends on it. `pee
 answers for both, and is what to ask whose doing the end was. An alert that came in
 plaintext, as a client's can until the server opens a record under its handshake key, is not
 authenticated.
+
+A driver over a stream of the caller's may have to ask that too without knowing whose TLS it is.
+If the request of a WebSocket cannot be written, an alert that can still be read counts and not the
+broken pipe, and straumr-ws does not depend on straumr-tls for that. So these two errors have a
+`straumr_diagnostics::SaidByPeer` as their source, which names the type that it speaks for. It
+counts only on an error of that very type, and only if that is the payload of the `io::Error`.
+A type names itself and no other, so whatever passes the source of such an error on, as an
+`io::Error` around one does, is of another type and does not count. An application that has a signer or a verifier fail with it can only hand in a reference.
+So this answers as `tls::Error::of` and `peer_alert()` do, and is no search. The mark proves no
+more than that the type says so: one may name itself only for the peer of the stream that returns it.
 
 A refused certificate is one variant, `Error::Certificate`, whatever refused it. Its
 reason, its position in the chain and its alert are settled where the fault is found.

@@ -154,7 +154,7 @@ use straumr_tls::{
     TlsStream,
     tls::{
         ClientConfig, ClientPolicy, Connection, Identity, RootCertStore, ServerConfig,
-        ServerPolicy, SigningKey,
+        ServerPolicy, SigningKey, Trust,
     },
     x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
 };
@@ -260,8 +260,7 @@ fn tls_callback() {
         )
         .unwrap();
     });
-    let cfg = ClientConfig::builder(ClientPolicy::public())
-        .roots(roots)
+    let cfg = ClientConfig::builder(ClientPolicy::public(), Trust::roots(roots).unwrap())
         .server_name("localhost")
         .build()
         .unwrap();

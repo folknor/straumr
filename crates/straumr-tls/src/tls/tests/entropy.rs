@@ -18,6 +18,7 @@ fn client_reports_entropy_failure_during_key_generation() {
             PrivateAuthentication::P384,
         )
         .first_shares(&[]),
+        Trust::in_a_stranger(),
     )
     .server_name(super::options::HOST)
     .build()
@@ -71,8 +72,8 @@ fn a_p384_hybrid_retry_needs_no_more_entropy() {
             PrivateAuthentication::P384,
         )
         .first_shares(&[]),
+        Trust::roots(roots_of(&leaf)).unwrap(),
     )
-    .roots(roots_of(&leaf))
     .verification_time(now())
     .server_name(HOST)
     .build()
@@ -164,12 +165,14 @@ fn server_drives_handshake_from_injected_entropy_source() {
     .rng(source)
     .build()
     .unwrap();
-    let client_cfg = ClientConfig::builder(ClientPolicy::public())
-        .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
-        .dangerously_accept_invalid_certificates()
-        .server_name("rng.example")
-        .build()
-        .unwrap();
+    let client_cfg = ClientConfig::builder(
+        ClientPolicy::public(),
+        Trust::dangerously_accept_invalid_certificates(),
+    )
+    .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
+    .server_name("rng.example")
+    .build()
+    .unwrap();
 
     let mut server = Connection::server(&server_cfg);
     let mut client = Connection::client(&client_cfg).unwrap();

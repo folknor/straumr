@@ -8,7 +8,7 @@ use straumr_crypto::{
     rng::{OsRng, RngCore},
 };
 #[cfg(feature = "webpki-roots")]
-use straumr_tls::tls::{ClientConfig, ClientPolicy};
+use straumr_tls::tls::{ClientConfig, ClientPolicy, Trust};
 use straumr_tls::{
     tls::{CertificatePolicy, Identity, ReferenceName, RootCertStore, ServerConfig, ServerPolicy},
     x509::{
@@ -294,7 +294,7 @@ fn pki_openssl_differential() {
                 true,
                 Ku::KEY_CERT_SIGN,
                 vec![Extension {
-                    oid: vec![1, 2, 3, 4],
+                    oid: straumr_crypto::oid!(1, 2, 3, 4).into(),
                     critical: true,
                     value: vec![5, 0],
                 }],
@@ -436,6 +436,9 @@ fn pki_public_hosts() {
     }
 
     let mozilla = RootCertStore::mozilla;
+    let (stranger, _) = Certificate::loopback_server(&validity(), &[]).unwrap();
+    let mut strangers = RootCertStore::new();
+    strangers.add_der(stranger.to_der().to_vec()).unwrap();
     let expired = Some(CertificateReason::Expired);
     for (host, name, roots, expected) in [
         ("example.com", "example.com", mozilla(), None),
@@ -469,15 +472,14 @@ fn pki_public_hosts() {
         (
             "github.com",
             "github.com",
-            RootCertStore::new(),
+            strangers,
             Some(CertificateReason::UnknownIssuer),
         ),
     ] {
         let tcp = TcpStream::connect((host, 443)).unwrap_or_else(|e| panic!("{host}: {e}"));
         let tcp = straumr_test_support::Peer::new(tcp, Duration::from_secs(10));
-        let cfg = ClientConfig::builder(ClientPolicy::public())
+        let cfg = ClientConfig::builder(ClientPolicy::public(), Trust::roots(roots).unwrap())
             .server_name(name)
-            .roots(roots)
             .build()
             .unwrap();
         let again = Arc::new(Again(cfg.server_policy().unwrap(), Mutex::default()));
@@ -533,12 +535,13 @@ fn pki_public_hosts() {
 }
 
 /// One handshake with every server of the list in STRAUMR_SURVEY_HOSTS, one after the other
-/// and a second apart, under `policy` and with a configuration that `configure` completes. It prints
+/// and a second apart, under `policy`, with `trust` and what `configure` changes. It prints
 /// what comes of them and judges nothing, but that the list can be read. A line of
 /// the list is `host:port`, with `/smtp` behind it for STARTTLS.
 #[cfg(feature = "webpki-roots")]
 fn survey(
     policy: &ClientPolicy,
+    trust: &Trust,
     configure: impl Fn(straumr_tls::tls::ClientConfigBuilder) -> straumr_tls::tls::ClientConfigBuilder,
 ) {
     use std::{
@@ -588,9 +591,10 @@ fn survey(
             tcp.write_all(b"STARTTLS\r\n")?;
             reply(&mut lines, "220")?;
         }
-        let config = configure(ClientConfig::builder(policy.clone()).server_name(host))
-            .build()
-            .map_err(io::Error::other)?;
+        let config =
+            configure(ClientConfig::builder(policy.clone(), trust.clone()).server_name(host))
+                .build()
+                .map_err(io::Error::other)?;
         let connection = Connection::client(&config).map_err(io::Error::other)?;
         let mut tls = TlsStream::new(tcp, connection)?;
         let info = tls.connection().handshake_info().unwrap();
@@ -634,7 +638,8 @@ fn survey(
 fn survey_of_p256_issuers() {
     use straumr_tls::tls::IssuerPolicy;
     let policy = ClientPolicy::public().issuers(IssuerPolicy::refuse_p256());
-    survey(&policy, |config| config.roots(RootCertStore::mozilla()));
+    let trust = Trust::roots(RootCertStore::mozilla()).unwrap();
+    survey(&policy, &trust, |config| config);
 }
 
 /// Which group, cipher suite and signature servers choose: from our default offer,
@@ -655,9 +660,8 @@ fn survey_of_key_exchange() {
         }
         None => ClientPolicy::public(),
     };
-    survey(&policy, |config| {
-        config
-            .dangerously_accept_invalid_certificates()
-            .require_extended_master_secret(false)
+    let trust = Trust::dangerously_accept_invalid_certificates();
+    survey(&policy, &trust, |config| {
+        config.require_extended_master_secret(false)
     });
 }

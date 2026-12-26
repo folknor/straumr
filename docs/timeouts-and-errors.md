@@ -115,7 +115,7 @@ These intervals control how often the server checks or retries something.
 | Setting | Default | What it counts |
 | --- | --- | --- |
 | `Dialer::with_timeout` (`straumr-ws/dial` feature) | 30 s | Opening handshake from DNS lookup through proxy, TLS, and verified `101` response. (A connector such as `ProxyConnector` may enforce a shorter limit.) |
-| `accept`, `accept_with`, `connect`, `connect_with` | 10 s (`OPENING_TIMEOUT`) | The whole opening handshake on a stream of your own. `accept_until` and `connect_until` take any other time. The blocking `connect` and `connect_with` cannot interrupt every stream, such as a bare `TcpStream`: see below. The blocking `accept` functions take only a `TimedSocket`, or a blocking `TlsStream` over one. |
+| `accept`, `accept_with`, `connect`, `connect_with` | 10 s (`OPENING_TIMEOUT`) | The whole opening handshake on a stream of your own. `accept_until` and `connect_until` take any other time. The blocking `connect` and `connect_with` cannot interrupt every stream, such as a bare `TcpStream`: see below. The blocking `accept` functions take only a `TimedSocket`, or with the feature `tls` a blocking `TlsStream` over one. |
 | The end of a refused opening, after any `accept` | 1 s, not adjustable | Once the refusal is out, the server ends its output and throws away what still comes until the client closes too: 1 MiB at most, as the socket has it on the blocking driver, and as the stream you gave does on Tokio. Without that a reset could take the refusal along, as it still can for a client that goes on past these limits. It counts towards the time for the opening. The call returns `Error::Request` when it is over, also if either time ran out. |
 | `Dialer::with_tcp_keepalive` (`straumr-ws/dial` feature) | `Some(60 s)` | OS TCP keepalive idle time on dialled sockets. |
 | `Dialer::with_attempt_delay` (`straumr-ws/dial` feature) | 250 ms | As `limits.attempt_delay` of `straumr-http`. |
@@ -347,6 +347,9 @@ fn report(error: &dyn std::error::Error) -> String {
   - `straumr-tls`: `tls::Error::of(&io_err)` checks only the direct payload of
     a `TlsStream` error; `straumr_tls::transport_error(&io_err)` unwraps a
     transport failure beneath TLS (for example, proxy TLS beneath origin TLS).
+    `peer_alert()` on the TLS error gives the alert, if one of the peer ended the connection.
+    Code that does not depend on `straumr-tls` can ask the payload with
+    `straumr_diagnostics::SaidByPeer::marks`.
   - `straumr-proxy`: `ConnectError` carries the terminal `error`, `route`
     (`RouteTaken`), and `earlier` `FailedRoute`s.
   - `straumr-server`: `FailureCause` and `Phase` on `ConnectionError` and

@@ -227,7 +227,7 @@ pub struct ServerConnection12<R: RngCore + straumr_crypto::rng::CryptoRng> {
     /// RFC 6066 §8: whether the peer offered `status_request` in its CH.
     /// Drives whether we echo the empty extension in SH and emit a
     /// `CertificateStatus` handshake message after `Certificate`. Effective
-    /// only when [`crate::tls::ServerConfigBuilder::stapled_ocsp_response`] is set.
+    /// only when [`crate::tls::ServerIdentity::stapled_ocsp_response`] is set.
     peer_offered_ocsp_staple: bool,
 
     /// RFC 7627 §5.1 - set when the client offered
@@ -1676,7 +1676,9 @@ mod tests {
 
         // Pin the verification clock to 2026, well after the cert expired.
         let server_cfg = test_rsa_server_config()
-            .configure(|opts| opts.client_auth = Some(crate::tls::ClientAuth::new(roots, true)))
+            .configure(|opts| {
+                opts.client_auth = Some(crate::tls::ClientAuth::new(roots, true).unwrap());
+            })
             .configure(|opts| opts.verification_time = Some(Time::utc(2026, 1, 1, 0, 0, 0)));
         let rng = crate::test_util::drbg(b"f1-s12", b"nonce");
         let mut s = ServerConnection12::new(server_cfg, rng);
@@ -1719,7 +1721,9 @@ mod tests {
         roots.add_der(cert_der.clone()).unwrap();
 
         let server_cfg = test_rsa_server_config()
-            .configure(|opts| opts.client_auth = Some(crate::tls::ClientAuth::new(roots, true)))
+            .configure(|opts| {
+                opts.client_auth = Some(crate::tls::ClientAuth::new(roots, true).unwrap());
+            })
             .configure(|opts| opts.verification_time = Some(Time::utc(2026, 1, 1, 0, 0, 0)));
         let rng = crate::test_util::drbg(b"f1-s12-ok", b"nonce");
         let mut s = ServerConnection12::new(server_cfg, rng);

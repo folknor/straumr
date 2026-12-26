@@ -414,6 +414,8 @@ impl core::error::Error for Error {
             Self::VerifierUnavailable(cause) => cause.source(),
             Self::SignerFailed(failure) => failure.source(),
             Self::Entropy(cause) => Some(cause),
+            // For those who do not know this type, such as straumr-ws.
+            _ if self.peer_alert().is_some() => Some(straumr_diagnostics::SaidByPeer::by::<Self>()),
             _ => None,
         }
     }
@@ -452,6 +454,9 @@ impl Error {
     /// ([`OfferRefused`](Self::OfferRefused)). `None` if the fault was found on this side.
     /// Early in a handshake it is not authenticated: see
     /// [`AlertReceived`](Self::AlertReceived).
+    ///
+    /// The `source()` of these two is a [`SaidByPeer`](straumr_diagnostics::SaidByPeer), so that code
+    /// without this type can ask as well.
     pub fn peer_alert(&self) -> Option<AlertDescription> {
         match self {
             Error::AlertReceived(alert) => Some(*alert),
@@ -588,6 +593,47 @@ mod tests {
     use super::{AlertDescription as A, Error};
     use crate::signature_registry::SignatureScheme;
     use crate::tls::pki::{CertificateReason as Reason, OcspRefusal, PathLimit};
+
+    /// The mark for those who do not know this type says what `peer_alert` does, whatever
+    /// a signer or a verifier gives as its cause.
+    #[test]
+    fn an_alert_of_the_peer_is_marked_and_nothing_else_is() {
+        use crate::tls::{Offer, OfferRefused, SignerFailure, VerifierUnavailable};
+        use straumr_diagnostics::SaidByPeer;
+
+        let refused = || {
+            let offer = alloc::sync::Arc::new(Offer {
+                versions: alloc::vec::Vec::new(),
+                groups: alloc::vec::Vec::new(),
+                first_shares: alloc::vec::Vec::new(),
+                cipher_suites: alloc::vec::Vec::new(),
+                signature_schemes: alloc::vec::Vec::new(),
+                certificate_schemes: None,
+            });
+            Error::OfferRefused(OfferRefused::new(A::CloseNotify, offer, None))
+        };
+        let alert = || Error::AlertReceived(A::BadCertificate);
+        for error in [alert(), refused()] {
+            assert!(error.peer_alert().is_some());
+            assert!(SaidByPeer::marks(&error), "{error:?}");
+        }
+        let nested = || std::io::Error::other(alert());
+        let mark = SaidByPeer::by::<Error>;
+        for error in [
+            Error::SignerFailed(SignerFailure::new(alert())),
+            Error::SignerFailed(SignerFailure::new(nested())),
+            Error::SignerFailed(SignerFailure::new(mark())),
+            Error::VerifierUnavailable(VerifierUnavailable::new(alert())),
+            Error::VerifierUnavailable(VerifierUnavailable::new(nested())),
+            Error::VerifierUnavailable(VerifierUnavailable::new(mark())),
+            Error::Certificate(Reason::Expired.into()),
+            Error::Truncated,
+            Error::BadRecordMac,
+        ] {
+            assert_eq!(error.peer_alert(), None);
+            assert!(!SaidByPeer::marks(&error), "{error:?}");
+        }
+    }
 
     #[test]
     fn unsupported_scheme_names_known_codes() {

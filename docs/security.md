@@ -74,7 +74,7 @@ limits.
   narrowed, never widened. TLS 1.2 Extended Master Secret (EMS) is required by
   default. Failed connections erase their secrets, and transport EOF without
   `close_notify` is reported as truncation (`Error::Truncated`). A
-  configuration trusts nothing until given roots or a system verifier (see
+  client configuration cannot be made without saying whom it trusts (see
   [tls-trust.md](tls-trust.md)).
 - **HTTP parsing, redirects, and limits (`straumr-http-core`, `straumr-http`):**
   client and server share the same HTTP/1.1 grammar and framing rules so

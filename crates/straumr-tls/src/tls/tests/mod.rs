@@ -6,7 +6,7 @@ use crate::signature_registry::SignatureScheme;
 use crate::tls::AlertDescription;
 use crate::tls::SupportedCipherSuite;
 use crate::tls::pair::{drive_pair, drive_until_error, try_drive_pair};
-use crate::tls::{ClientPolicy, ConfigError, Identity, Negotiated, ServerPolicy};
+use crate::tls::{ClientPolicy, ConfigError, Identity, Negotiated, ServerPolicy, Trust};
 use crate::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
 use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
 use straumr_crypto::hash::Sha256;
@@ -78,10 +78,12 @@ fn tls13_server_builder() -> super::super::ServerConfigBuilder {
 
 /// The builder behind [`tls13_client_cfg`].
 fn tls13_client_builder() -> super::super::ClientConfigBuilder {
-    ClientConfig::builder(ClientPolicy::public())
-        .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
-        .server_name("tls.example")
-        .dangerously_accept_invalid_certificates()
+    ClientConfig::builder(
+        ClientPolicy::public(),
+        Trust::dangerously_accept_invalid_certificates(),
+    )
+    .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
+    .server_name("tls.example")
 }
 
 /// Server configuration whose version range spans TLS 1.2 and 1.3 (the
@@ -119,12 +121,14 @@ fn auto_server_cfg() -> ServerConfig {
 
 /// TLS 1.2-only client configuration (verification off, SNI `tls.example`).
 fn tls12_client_cfg() -> ClientConfig {
-    ClientConfig::builder(ClientPolicy::public())
-        .policy(|p| p.between(ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_2))
-        .server_name("tls.example")
-        .dangerously_accept_invalid_certificates()
-        .build()
-        .unwrap()
+    ClientConfig::builder(
+        ClientPolicy::public(),
+        Trust::dangerously_accept_invalid_certificates(),
+    )
+    .policy(|p| p.between(ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_2))
+    .server_name("tls.example")
+    .build()
+    .unwrap()
 }
 
 /// Re-frames the single handshake record `rec` into records carrying
@@ -168,12 +172,14 @@ fn auto_server_cfg_with_key(signer: &CertSigner<'_>, key: crate::tls::SigningKey
 /// A version-spanning (auto) client configuration: default min 1.2 / max 1.3,
 /// verification off, SNI `tls.example`. Builds a client version selector.
 fn auto_client_cfg() -> ClientConfig {
-    ClientConfig::builder(ClientPolicy::public())
-        .policy(|p| p.between(ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3))
-        .server_name("tls.example")
-        .dangerously_accept_invalid_certificates()
-        .build()
-        .unwrap()
+    ClientConfig::builder(
+        ClientPolicy::public(),
+        Trust::dangerously_accept_invalid_certificates(),
+    )
+    .policy(|p| p.between(ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3))
+    .server_name("tls.example")
+    .build()
+    .unwrap()
 }
 
 /// A pinned TLS 1.2-only server configuration (ECDSA P-256 leaf for `tls.example`).

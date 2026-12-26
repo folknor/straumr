@@ -11,7 +11,7 @@ use straumr_tls::{
     TlsStream,
     tls::{
         ClientConfig, ClientPolicy, Connection, Identity, PrivateAuthentication, PrivateExchange,
-        ProtocolVersion::*, ServerConfig, ServerPolicy,
+        ProtocolVersion::*, ServerConfig, ServerPolicy, Trust,
     },
 };
 
@@ -270,9 +270,8 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
                 .first_shares(&[]),
             _ => policy.key_exchange_groups(&groups),
         };
-        let mut builder = ClientConfig::builder(policy)
+        let mut builder = ClientConfig::builder(policy, Trust::roots(roots.clone()).unwrap())
             .alpn(vec![b"http/1.1".to_vec()])
-            .roots(roots.clone())
             .server_name("localhost");
         // Left alone, it is strict by default.
         if case != Case::StrictHybrid {
@@ -303,7 +302,7 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
         .alpn(vec![b"http/1.1".to_vec()])
         .require_extended_master_secret(case != Case::Legacy);
     if mutual {
-        ours = ours.client_auth(ClientAuth::new(roots.clone(), true));
+        ours = ours.client_auth(ClientAuth::new(roots.clone(), true).unwrap());
     }
     let ours = ours.build();
     for server in [false, true] {
@@ -766,11 +765,13 @@ fn openssl_staples_for_the_whole_chain() {
             .args(["-status_file", "leaf.ocsp", "-status_file", "middle.ocsp"]);
         let mut peer = Peer(cmd.spawn().unwrap());
         let socket = bound(TcpStream::connect(accept_addr(&mut peer)).unwrap());
-        let config = ClientConfig::builder(ClientPolicy::public().versions(&[TLSv1_3]))
-            .roots(roots.clone())
-            .server_name("localhost")
-            .build()
-            .unwrap();
+        let config = ClientConfig::builder(
+            ClientPolicy::public().versions(&[TLSv1_3]),
+            Trust::roots(roots.clone()).unwrap(),
+        )
+        .server_name("localhost")
+        .build()
+        .unwrap();
         let handshake = TlsStream::new(socket, Connection::client(&config).unwrap());
         if leaf_revoked || middle_revoked {
             let error = handshake.expect_err("a revoked certificate");
@@ -1015,9 +1016,11 @@ fn openssl_ed25519_identities_find_no_scheme() {
 
         let mut server = peer(&["s_server", "-accept", "127.0.0.1:0", "-rev"]);
         let socket = bound(TcpStream::connect(accept_addr(&mut server)).unwrap());
-        let client = ClientConfig::builder(ClientPolicy::public().versions(&[version]))
-            .roots(roots.clone())
-            .server_name("localhost");
+        let client = ClientConfig::builder(
+            ClientPolicy::public().versions(&[version]),
+            Trust::roots(roots.clone()).unwrap(),
+        )
+        .server_name("localhost");
         let client = Connection::client(&client.build().unwrap()).unwrap();
         assert_eq!(
             cause(TlsStream::new(socket, client).expect_err("no common scheme")).peer_alert(),
@@ -1030,7 +1033,7 @@ fn openssl_ed25519_identities_find_no_scheme() {
         let socket = bound(listener.accept().unwrap().0);
         let identity = Identity::new(vec![cert.to_der().to_vec()], key.clone()).unwrap();
         let server = ServerConfig::builder(ServerPolicy::public().versions(&[version]), identity)
-            .client_auth(ClientAuth::new(roots.clone(), true));
+            .client_auth(ClientAuth::new(roots.clone(), true).unwrap());
         let server = Connection::server(&server.build().unwrap());
         assert_eq!(
             cause(TlsStream::new(socket, server).expect_err("no certificate")),

@@ -2219,7 +2219,9 @@ mod tests {
         roots.add_der(cert_der.clone()).unwrap();
 
         let cfg = test_server_config()
-            .configure(|opts| opts.client_auth = Some(crate::tls::ClientAuth::new(roots, true)))
+            .configure(|opts| {
+                opts.client_auth = Some(crate::tls::ClientAuth::new(roots, true).unwrap());
+            })
             .configure(|opts| opts.verification_time = Some(Time::utc(2026, 1, 1, 0, 0, 0)));
         let rng = crate::test_util::drbg(b"f1-13-s", b"nonce");
         let mut s = ServerConnection::new(cfg, rng);
@@ -2260,7 +2262,9 @@ mod tests {
         roots.add_der(cert_der.clone()).unwrap();
 
         let cfg = test_server_config()
-            .configure(|opts| opts.client_auth = Some(crate::tls::ClientAuth::new(roots, true)))
+            .configure(|opts| {
+                opts.client_auth = Some(crate::tls::ClientAuth::new(roots, true).unwrap());
+            })
             .configure(|opts| opts.verification_time = Some(Time::utc(2026, 1, 1, 0, 0, 0)));
         let rng = crate::test_util::drbg(b"f1-13-s-ok", b"nonce");
         let mut s = ServerConnection::new(cfg, rng);

@@ -50,7 +50,7 @@ use straumr_http::{
     BlockingClient, BlockingResponse, Client, Config, Connect, Connector, Direct, Duplex, Protocol,
     ProtocolPolicy, Request, Response, StatusCode, Target, TlsPolicy, Url,
 };
-use straumr_tls::tls::{self, RootCertStore, SigningKey};
+use straumr_tls::tls::{self, RootCertStore, SigningKey, Trust};
 use tokio::sync::{Semaphore, watch};
 
 /// This family's subcommands.
@@ -695,7 +695,7 @@ impl Bench {
     fn config(&self, files: &Files) -> Result<Config, Failure> {
         let policy = if self.wire.tls {
             let (_, roots) = identity(&files.root, &files.leaf, &files.key)?;
-            TlsPolicy::with_roots(roots)
+            TlsPolicy::with_trust(Trust::roots(roots).map_err(|e| format!("roots: {e:?}"))?)
         } else {
             TlsPolicy::default()
         };

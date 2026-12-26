@@ -86,11 +86,13 @@ fn a_hello_has_room_for_every_accepted_alpn_list() {
         &[ProtocolVersion::TLSv1_3],
     ] {
         let build = |protocols: Vec<Vec<u8>>| {
-            ClientConfig::builder(ClientPolicy::public().versions(versions))
-                .server_name(name.as_str())
-                .dangerously_accept_invalid_certificates()
-                .alpn(protocols)
-                .build()
+            ClientConfig::builder(
+                ClientPolicy::public().versions(versions),
+                Trust::dangerously_accept_invalid_certificates(),
+            )
+            .server_name(name.as_str())
+            .alpn(protocols)
+            .build()
         };
         let config = build(full.clone()).unwrap();
         let hello = Connection::client(&config).unwrap().pop();
@@ -279,12 +281,14 @@ fn server_key_exchange_groups_selects_and_retries() {
 #[test]
 fn cipher_suite_restriction_with_no_match_fails_closed() {
     let client_cfg = |max: ProtocolVersion, suites: &[SupportedCipherSuite]| {
-        ClientConfig::builder(ClientPolicy::public())
-            .policy(|p| p.between(max, max))
-            .dangerously_accept_invalid_certificates()
-            .server_name("example.test")
-            .policy(|p| p.cipher_suites(suites))
-            .build()
+        ClientConfig::builder(
+            ClientPolicy::public(),
+            Trust::dangerously_accept_invalid_certificates(),
+        )
+        .policy(|p| p.between(max, max))
+        .server_name("example.test")
+        .policy(|p| p.cipher_suites(suites))
+        .build()
     };
 
     // A TLS-1.3-only list handed to the TLS 1.2 engine, and vice versa.
@@ -336,12 +340,14 @@ fn cipher_suite_restriction_with_no_match_fails_closed() {
     assert!(Connection::client(&cfg).is_ok(), "partial match must work");
 
     // Unset (None) keeps meaning "offer the defaults".
-    let cfg = ClientConfig::builder(ClientPolicy::public())
-        .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
-        .dangerously_accept_invalid_certificates()
-        .server_name("example.test")
-        .build()
-        .unwrap();
+    let cfg = ClientConfig::builder(
+        ClientPolicy::public(),
+        Trust::dangerously_accept_invalid_certificates(),
+    )
+    .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
+    .server_name("example.test")
+    .build()
+    .unwrap();
     assert!(Connection::client(&cfg).is_ok());
 }
 
@@ -412,7 +418,7 @@ fn negotiated_cipher_suite_is_none_before_handshake() {
 
     // TLS 1.3 client (cipher selected from ServerHello - None
     // before any bytes flow in).
-    let cfg = ClientConfig::builder(ClientPolicy::public())
+    let cfg = ClientConfig::builder(ClientPolicy::public(), Trust::in_a_stranger())
         .server_name("suite.example")
         .build()
         .unwrap();

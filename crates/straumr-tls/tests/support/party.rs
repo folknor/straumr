@@ -7,7 +7,7 @@ use straumr_crypto::{
     rng::HmacDrbg,
 };
 use straumr_tls::{
-    tls::{ClientAuth, ClientConfig, ClientConfigBuilder, ClientPolicy, Connection, Error},
+    tls::{ClientAuth, ClientConfig, ClientConfigBuilder, ClientPolicy, Connection, Error, Trust},
     tls::{Identity, RootCertStore, ServerConfig, ServerConfigBuilder, ServerPolicy, SigningKey},
     x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
 };
@@ -103,9 +103,8 @@ impl Party {
 }
 
 pub fn client(policy: ClientPolicy, roots: &RootCertStore) -> ClientConfigBuilder {
-    ClientConfig::builder(policy)
+    ClientConfig::builder(policy, Trust::roots(roots.clone()).unwrap())
         .server_name(HOST)
-        .roots(roots.clone())
         .verification_time(now())
 }
 
@@ -115,7 +114,7 @@ pub fn server(policy: ServerPolicy, identity: Identity) -> ServerConfigBuilder {
 
 /// A server that wants to see a certificate under `roots`.
 pub fn asking(server: ServerConfigBuilder, roots: &RootCertStore) -> ServerConfig {
-    let server = server.client_auth(ClientAuth::new(roots.clone(), true));
+    let server = server.client_auth(ClientAuth::new(roots.clone(), true).unwrap());
     server.build().unwrap()
 }
 

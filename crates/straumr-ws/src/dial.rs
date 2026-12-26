@@ -151,12 +151,14 @@ impl Dialer {
     /// # Examples
     ///
     /// ```
-    /// use straumr_tls::tls::RootCertStore;
+    /// use straumr_tls::tls::{RootCertStore, Trust};
     /// use straumr_ws::{Dialer, TlsPolicy};
     ///
-    /// let private_ca = RootCertStore::new();
-    /// let dialer = Dialer::new().with_tls(TlsPolicy::with_roots(private_ca));
-    /// # let _ = dialer;
+    /// fn dialer(private_ca: &str) -> Result<Dialer, Box<dyn std::error::Error>> {
+    ///     let mut roots = RootCertStore::new();
+    ///     roots.add_pem(private_ca)?;
+    ///     Ok(Dialer::new().with_tls(TlsPolicy::with_trust(Trust::roots(roots)?)))
+    /// }
     /// ```
     #[must_use]
     pub fn with_tls(mut self, policy: TlsPolicy) -> Self {

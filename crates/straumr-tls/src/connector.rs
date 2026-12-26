@@ -1,5 +1,5 @@
 //! ureq 3 transport for use after TCP, a proxy tunnel or a custom transport.
-use crate::tls::config::{NameCheck, ServerAuth};
+use crate::tls::trust::{NameCheck, ServerAuth};
 use crate::{
     TlsStream,
     stream::{invalid, transport_error},
@@ -63,7 +63,7 @@ pub struct Secured<'a> {
 
 impl fmt::Debug for TlsConnector {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let auth = &self.config.settings.server_auth;
+        let auth = self.config.trust.auth();
         f.debug_struct("TlsConnector")
             .field("insecure", &matches!(auth, ServerAuth::Dangerous))
             .field("any_hostname", &(auth.name_check() == NameCheck::Exempt))
@@ -79,10 +79,9 @@ impl TlsConnector {
     ///
     /// ```
     /// # #[cfg(feature = "webpki-roots")] {
-    /// use straumr_tls::{TlsConnector, tls::{ClientConfig, ClientPolicy, RootCertStore}};
-    /// let config = ClientConfig::builder(ClientPolicy::public())
-    ///     .roots(RootCertStore::mozilla())
-    ///     .build()?;
+    /// use straumr_tls::{TlsConnector, tls::{ClientConfig, ClientPolicy, RootCertStore, Trust}};
+    /// let trust = Trust::roots(RootCertStore::mozilla())?;
+    /// let config = ClientConfig::builder(ClientPolicy::public(), trust).build()?;
     /// // Bound the handshake too. By default ureq has no global deadline.
     /// let settings = ureq::Agent::config_builder()
     ///     .timeout_global(Some(std::time::Duration::from_secs(10)))
@@ -390,38 +389,35 @@ impl Transport for Secure {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tls::{ClientPolicy, Identity, IssuerPolicy, SigningKey};
+    use crate::tls::{ClientPolicy, Identity, IssuerPolicy, SigningKey, Trust};
 
-    fn trusting_nobody() -> crate::tls::ClientConfigBuilder {
-        ClientConfig::builder(ClientPolicy::public())
+    fn trusting_a_stranger() -> crate::tls::ClientConfigBuilder {
+        ClientConfig::builder(ClientPolicy::public(), Trust::in_a_stranger())
     }
 
-    /// Nothing that was decided about trust is added to or lost, an empty store included.
+    /// Nothing that was decided about trust is added to or lost.
     #[test]
     fn the_configuration_decides() {
         let build = |builder: crate::tls::ClientConfigBuilder| {
             TlsConnector::new(&builder.build().unwrap()).unwrap()
         };
-        let connector = build(trusting_nobody().issuers(IssuerPolicy::refuse_p256()));
+        let connector = build(trusting_a_stranger().issuers(IssuerPolicy::refuse_p256()));
         let config = &connector.config;
-        assert!(config.settings.roots.is_empty());
-        assert_eq!(
-            config.settings.server_auth.name_check(),
-            NameCheck::Required
-        );
+        let roots = |config: &ClientConfig| config.trust.auth().roots().unwrap().len();
+        assert_eq!(roots(config), 1);
+        assert_eq!(config.trust.auth().name_check(), NameCheck::Required);
         assert_eq!(
             config.engines.common.issuer_policy,
             IssuerPolicy::refuse_p256()
         );
         assert_eq!(config.alpn_protocols(), [crate::ALPN_HTTP_11]);
-        // Any name, but still from nobody.
-        let lax = trusting_nobody()
-            .dangerously_accept_invalid_certificates()
-            .dangerously_accept_invalid_hostnames();
-        let lax = build(lax);
-        assert!(lax.config.settings.roots.is_empty());
+        // Any name, but still from the same root alone.
+        let lax = Trust::in_a_stranger().dangerously_accept_invalid_hostnames();
+        let lax = build(trusting_a_stranger().trust(lax));
+        assert_eq!(roots(&lax.config), 1);
         assert!(alloc::format!("{lax:?}").contains("insecure: false, any_hostname: true"));
-        let unchecked = build(trusting_nobody().dangerously_accept_invalid_certificates());
+        let unchecked = Trust::dangerously_accept_invalid_certificates();
+        let unchecked = build(trusting_a_stranger().trust(unchecked));
         assert!(alloc::format!("{unchecked:?}").contains("insecure: true"));
     }
 
@@ -438,7 +434,7 @@ mod tests {
             (vec![b"h2".to_vec()], alpn.clone()),
             (vec![b"h2".to_vec(), http1()], alpn),
         ] {
-            assert_eq!(refusal(trusting_nobody().alpn(protocols)), expected);
+            assert_eq!(refusal(trusting_a_stranger().alpn(protocols)), expected);
         }
         let (cert, key) = crate::x509::Certificate::loopback_server(
             &crate::x509::Validity::new(
@@ -450,7 +446,7 @@ mod tests {
         .unwrap();
         let own = Identity::new(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key)).unwrap();
         let expected = Some(ConfigError::ConnectorIdentity);
-        assert_eq!(refusal(trusting_nobody().identity(own)), expected);
+        assert_eq!(refusal(trusting_a_stranger().identity(own)), expected);
     }
 
     #[test]
@@ -478,7 +474,7 @@ mod tests {
     /// Known before the lookup, which would say something else or find somebody.
     #[test]
     fn a_host_that_cannot_be_verified_is_not_looked_up() {
-        let connector = TlsConnector::new(&trusting_nobody().build().unwrap()).unwrap();
+        let connector = TlsConnector::new(&trusting_a_stranger().build().unwrap()).unwrap();
         let config = Agent::config_builder().proxy(None).build();
         for url in ["https://1.2.3/", "https://0x7f000001/"] {
             let error = connector.clone().agent(config.clone()).get(url).call();

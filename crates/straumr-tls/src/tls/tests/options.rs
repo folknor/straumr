@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 use crate::tls::{
     AlertDescription, CertificateVerification, ClientConfig, ClientConfigBuilder, ClientPolicy,
     Connection, Error, Identity, Negotiated, ProtocolVersion, RootCertStore, ServerConfig,
-    ServerConfigBuilder, ServerPolicy, SigningKey,
+    ServerConfigBuilder, ServerIdentity, ServerPolicy, SigningKey, Trust,
 };
 use crate::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
 use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
@@ -89,10 +89,9 @@ pub(super) fn verifying_client(
     max: ProtocolVersion,
     roots: RootCertStore,
 ) -> ClientConfigBuilder {
-    ClientConfig::builder(ClientPolicy::public())
+    ClientConfig::builder(ClientPolicy::public(), Trust::roots(roots).unwrap())
         .policy(|p| p.between(min, max))
         .server_name(HOST)
-        .roots(roots)
         .verification_time(now())
 }
 
@@ -101,10 +100,12 @@ pub(super) fn unverifying_client(
     min: ProtocolVersion,
     max: ProtocolVersion,
 ) -> ClientConfigBuilder {
-    ClientConfig::builder(ClientPolicy::public())
-        .policy(|p| p.between(min, max))
-        .server_name(HOST)
-        .dangerously_accept_invalid_certificates()
+    ClientConfig::builder(
+        ClientPolicy::public(),
+        Trust::dangerously_accept_invalid_certificates(),
+    )
+    .policy(|p| p.between(min, max))
+    .server_name(HOST)
 }
 
 use crate::tls::pair::run;
@@ -172,7 +173,7 @@ fn min_rsa_key_bits_applies_to_client_certificates() {
                 vec![server_leaf.clone()],
                 SigningKey::Ecdsa(server_key.clone()),
             )
-            .client_auth(crate::tls::ClientAuth::new(roots_of(&client_leaf), true))
+            .client_auth(crate::tls::ClientAuth::new(roots_of(&client_leaf), true).unwrap())
             .verification_time(now());
             if relax {
                 b = b.policy(|p| p.with_rsa_from(1024));
@@ -676,7 +677,7 @@ fn hostname_exemption_forgives_the_name_alone() {
         let connect = |client: ClientConfigBuilder, chain: &[u8], key: &SigningKey, staple| {
             let mut server = server_builder(TLSv1_2, server_max, vec![chain.to_vec()], key.clone());
             if let Some(staple) = staple {
-                server = server.stapled_ocsp_response(staple);
+                server = server.staple(|own| own.stapled_ocsp_response(staple));
             }
             let mut client = Connection::client(&client.build().unwrap()).unwrap();
             let mut server = Connection::server(&server.build().unwrap());
@@ -687,7 +688,12 @@ fn hostname_exemption_forgives_the_name_alone() {
             )
         };
         let strict = |roots| verifying_client(min, max, roots);
-        let exempt = |roots| strict(roots).dangerously_accept_invalid_hostnames();
+        let exempt = |roots| {
+            let trust = Trust::roots(roots).unwrap();
+            unverifying_client(min, max)
+                .trust(trust.dangerously_accept_invalid_hostnames())
+                .verification_time(now())
+        };
 
         for good in [None, Some(staple(false))] {
             assert_eq!(
@@ -753,16 +759,10 @@ fn hostname_exemption_forgives_the_name_alone() {
             Err(by_alert(AlertDescription::AccessDenied))
         );
 
-        // The later choice wins. Undoing `invalid_certificates` leaves the
-        // roots, here none.
-        let narrowed = unverifying_client(min, max).dangerously_accept_invalid_hostnames();
-        assert_eq!(
-            why(connect(narrowed, &leaf, &key, None).0),
-            Fault::at(Reason::UnknownIssuer, 0)
-        );
         // A copy of a strict configuration does not turn lax with its source.
         let base = strict(ca.roots()).build().unwrap();
-        let lax = base.to_builder().dangerously_accept_invalid_hostnames();
+        let lax = base.trust().clone().dangerously_accept_invalid_hostnames();
+        let lax = base.to_builder().trust(lax);
         assert_eq!(connect(lax, &leaf, &key, None).0, Ok(()));
         assert_eq!(
             why(connect(base.to_builder(), &leaf, &key, None).0),
@@ -771,11 +771,14 @@ fn hostname_exemption_forgives_the_name_alone() {
     }
     assert!(matches!(
         Connection::client(
-            &ClientConfig::builder(ClientPolicy::public())
-                .roots(ca.roots())
-                .dangerously_accept_invalid_hostnames()
-                .build()
-                .unwrap()
+            &ClientConfig::builder(
+                ClientPolicy::public(),
+                Trust::roots(ca.roots())
+                    .unwrap()
+                    .dangerously_accept_invalid_hostnames()
+            )
+            .build()
+            .unwrap()
         ),
         Err(Error::MissingServerName)
     ));
@@ -815,7 +818,7 @@ fn server_client_auth_failures_send_matching_alerts() {
             ),
         ] {
             let server_cfg = server_builder(v, v, vec![server_leaf.clone()], server_key.clone())
-                .client_auth(crate::tls::ClientAuth::new(roots, true))
+                .client_auth(crate::tls::ClientAuth::new(roots, true).unwrap())
                 .verification_time(now())
                 .build()
                 .unwrap();
@@ -884,7 +887,7 @@ fn client_name_is_required_for_verification_and_optional_otherwise() {
     use ProtocolVersion::{TLSv1_2, TLSv1_3};
     let (chain, key) = ecdsa_identity();
     for (min, max) in [(TLSv1_2, TLSv1_2), (TLSv1_3, TLSv1_3), (TLSv1_2, TLSv1_3)] {
-        let base = ClientConfig::builder(ClientPolicy::public())
+        let base = ClientConfig::builder(ClientPolicy::public(), Trust::in_a_stranger())
             .policy(|p| p.between(min, max))
             .build()
             .unwrap();
@@ -895,7 +898,7 @@ fn client_name_is_required_for_verification_and_optional_otherwise() {
         let verifier = Recorder::new(Ok(()));
         let unchecked = base
             .to_builder()
-            .dangerously_accept_invalid_certificates()
+            .trust(Trust::dangerously_accept_invalid_certificates())
             .certificate_verifier(std::sync::Arc::<Recorder>::clone(&verifier))
             .build()
             .unwrap();
@@ -983,7 +986,7 @@ fn client_certificate_verifier_chooses_the_alert() {
         // Verification on and failing: the built-in alert wins and the
         // verifier is never consulted (it cannot override a rejection).
         let bystander = Recorder::new(Ok(()));
-        let client_cfg = verifying_client(v, v, RootCertStore::new())
+        let client_cfg = verifying_client(v, v, crate::tls::trust::a_strangers_root())
             .certificate_verifier(std::sync::Arc::<Recorder>::clone(&bystander))
             .build()
             .unwrap();
@@ -1006,7 +1009,7 @@ fn server_certificate_verifier_chooses_the_alert() {
     for v in [ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_2] {
         let verifier = Recorder::new(Err(AlertDescription::AccessDenied));
         let server_cfg = server_builder(v, v, vec![server_leaf.clone()], server_key.clone())
-            .client_auth(crate::tls::ClientAuth::new(ca.roots(), true))
+            .client_auth(crate::tls::ClientAuth::new(ca.roots(), true).unwrap())
             .verification_time(now())
             .certificate_verifier(std::sync::Arc::<Recorder>::clone(&verifier))
             .build()
@@ -1150,8 +1153,8 @@ fn what_a_peer_presented_is_reported_only_after_completion() {
         ] {
             let mut server_cfg =
                 server_builder(v, v, vec![server_leaf.clone()], server_key.clone())
-                    .client_auth(crate::tls::ClientAuth::new(ca.roots(), true))
-                    .stapled_ocsp_response(staple.clone())
+                    .client_auth(crate::tls::ClientAuth::new(ca.roots(), true).unwrap())
+                    .staple(|own| own.stapled_ocsp_response(staple.clone()))
                     .verification_time(now());
             if case == "server verifier" {
                 server_cfg = server_cfg.certificate_verifier(refusal());
@@ -1568,10 +1571,10 @@ fn a_verifier_with_a_policy_judges_as_the_handshake_does() {
         ] {
             let mut server = server_builder(v, v, vec![identity.0.clone()], identity.1.clone());
             if let Some(der) = ocsp {
-                server = server.stapled_ocsp_response(der);
+                server = server.staple(|own| own.stapled_ocsp_response(der));
             }
             if let Some(der) = stapled {
-                server = server.stapled_crl(der);
+                server = server.staple(|own| own.stapled_crl(der));
             }
             let server = server.build().unwrap();
             let connect = |client: ClientConfigBuilder| {
@@ -1585,13 +1588,13 @@ fn a_verifier_with_a_policy_judges_as_the_handshake_does() {
                 clock.wind();
                 run(&mut client, &mut Connection::server(&server)).client
             };
-            let direct = ClientConfig::builder(ClientPolicy::public())
-                .policy(|p| p.between(v, v))
-                .server_name(HOST)
-                .roots(roots)
-                .crls(crls)
-                .build()
-                .unwrap();
+            let direct =
+                ClientConfig::builder(ClientPolicy::public(), Trust::roots(roots).unwrap())
+                    .policy(|p| p.between(v, v))
+                    .server_name(HOST)
+                    .crls(crls)
+                    .build()
+                    .unwrap();
             let policy = direct.server_policy().unwrap();
             assert_eq!(
                 connect(direct.to_builder()),
@@ -1614,8 +1617,9 @@ fn a_verifier_with_a_policy_judges_as_the_handshake_does() {
         let server = server_builder(v, v, vec![other.0.clone()], other.1.clone())
             .build()
             .unwrap();
+        let trust = Trust::roots(ca.roots()).unwrap();
         let base = verifying_client(v, v, ca.roots())
-            .dangerously_accept_invalid_hostnames()
+            .trust(trust.dangerously_accept_invalid_hostnames())
             .build()
             .unwrap();
         let policy = base.server_policy().unwrap();
@@ -1648,7 +1652,7 @@ fn a_verifier_with_a_policy_gets_the_staples_after_the_built_in_check() {
     let (leaf, key) = ca.issue(b"policy-both", HOST, 70, &validity());
     for (serial, expected) in [(9, Ok(())), (70, Err(refused(Reason::Revoked)))] {
         let server = server_builder(v, v, vec![leaf.clone()], key.clone())
-            .stapled_crl(ca.crl_der_revoking(serial))
+            .staple(|own| own.stapled_crl(ca.crl_der_revoking(serial)))
             .build()
             .unwrap();
         let delegate = Delegate::new(crate::tls::CertificatePolicy::new(ca.roots()));
@@ -1699,9 +1703,9 @@ impl Stapling {
             vec![self.leaf.clone()],
             self.key.clone(),
         );
-        // `build` would refuse the unreadable ones.
+        // It would not take the unreadable ones otherwise.
         server.settings.unchecked_staples = true;
-        server.settings.stapled_crl = crl;
+        server.settings.identity.staple_unchecked(crl);
         server.build().unwrap()
     }
 
@@ -1778,10 +1782,10 @@ fn an_unreadable_stapled_crl_is_refused() {
     };
     let scoped = instead_of_number([0x06, 0x03, 0x55, 0x1d, 0x1c, 0x04, 0x03, 0x30, 0x01, 0x00]);
     let critical = instead_of_number([0x06, 0x03, 0x55, 0x1d, 0x63, 0x01, 0x01, 0xff, 0x04, 0x00]);
-    let extension = |refusal: &StoreError, last: u64| {
+    let extension = |refusal: &StoreError, last: u8| {
         matches!(
             refusal,
-            StoreError::Crl(CrlError::UnsupportedExtension(e)) if e.arcs() == [2, 5, 29, last]
+            StoreError::Crl(CrlError::UnsupportedExtension(e)) if e.oid().body() == [0x55, 29, last]
         )
     };
 
@@ -1821,12 +1825,10 @@ fn an_unreadable_stapled_crl_is_refused() {
         assert_eq!(result, Err(expected.clone()));
         assert_eq!(delegate.verdict(), Some(Err(expected)));
 
-        // A server cannot be built with it.
-        let build = server_builder(V13, V13, vec![s.leaf.clone()], s.key.clone())
-            .stapled_crl(crl)
-            .build();
+        // No server is given it.
+        let own = Identity::new(vec![s.leaf.clone()], s.key.clone()).unwrap();
         assert_eq!(
-            build.err(),
+            ServerIdentity::new(own).stapled_crl(crl).err(),
             Some(crate::tls::ConfigError::StapledCrl(refusal))
         );
     }
@@ -1850,7 +1852,7 @@ fn an_unreadable_stapled_crl_is_refused() {
         assert_eq!(result, Err(expected));
     }
     let server = s.server(Some(garbage)).to_builder();
-    let server = server.stapled_ocsp_response(s.ca.ocsp(&s.leaf, true));
+    let server = server.staple(|own| own.stapled_ocsp_response(s.ca.ocsp(&s.leaf, true)));
     let server = server.build().unwrap();
     assert_eq!(
         why(connect(s.client(), &server).0),
@@ -1939,11 +1941,11 @@ fn a_crl_is_stapled_on_request_only() {
     assert_eq!(client.negotiated_version(), Some(tls12));
 }
 
-/// What `build` says about stapled CRLs: the size of the extension block to
+/// What is said about staples before there is a client: the size of the extension block to
 /// the byte, and no request beside a platform verifier unless TLS 1.2 is all
 /// there is.
 #[test]
-fn stapled_crl_configuration_is_checked_at_build() {
+fn staples_are_checked_before_there_is_a_client() {
     use crate::tls::ConfigError;
     use crate::tls::codec::extension::staples_fit;
     struct Platform;
@@ -1968,24 +1970,38 @@ fn stapled_crl_configuration_is_checked_at_build() {
     let tls12 = ProtocolVersion::TLSv1_2;
     let server = |max| server_builder(tls12, max, vec![s.leaf.clone()], s.key.clone());
     let large = Some(ConfigError::StaplesTooLarge);
-    assert_eq!(server(V13).stapled_crl(der.clone()).build().err(), large);
-    let ocsp = |max| server(max).stapled_ocsp_response(der.clone()).build();
+    let own = || ServerIdentity::new(Identity::new(vec![s.leaf.clone()], s.key.clone()).unwrap());
+    // Its size comes first: this is no CRL either.
+    assert_eq!(own().stapled_crl(der.clone()).err(), large);
+    let ocsp = |max| {
+        let own = own().stapled_ocsp_response(der.clone()).unwrap();
+        server(max).identity(own).build()
+    };
     assert_eq!(ocsp(V13).err(), large);
     // A message of its own there, with a longer length.
     ocsp(tls12).unwrap();
-    server(V13).stapled_crl(s.crl(9)).build().unwrap();
-    // One that vouches for nobody, and that TLS 1.2 alone does not send.
-    let undated = |max| server(max).stapled_crl(s.undated_crl(9)).build();
-    assert_eq!(undated(V13).err(), Some(ConfigError::StapledCrlUndated));
-    undated(tls12).unwrap();
+    // Each fits, and both do not. TLS 1.2 alone does not send the CRL.
+    let both = |max, ocsp: usize| {
+        let own = own().stapled_crl(s.crl(9)).unwrap();
+        let own = own.stapled_ocsp_response(der[..ocsp].to_vec()).unwrap();
+        server(max).identity(own).build().err()
+    };
+    assert_eq!(both(V13, 5000), None);
+    assert_eq!(both(V13, 65527), large);
+    assert_eq!(both(tls12, 65527), None);
+    // One that vouches for nobody.
+    let undated = own().stapled_crl(s.undated_crl(9)).err();
+    assert_eq!(undated, Some(ConfigError::StapledCrlUndated));
 
     let platform = |max| {
-        ClientConfig::builder(ClientPolicy::public())
-            .policy(|p| p.between(tls12, max))
-            .server_name(HOST)
-            .platform_verifier(std::sync::Arc::new(Platform))
-            .request_stapled_crl(true)
-            .build()
+        ClientConfig::builder(
+            ClientPolicy::public(),
+            Trust::platform_verifier(std::sync::Arc::new(Platform)),
+        )
+        .policy(|p| p.between(tls12, max))
+        .server_name(HOST)
+        .request_stapled_crl(true)
+        .build()
     };
     platform(tls12).unwrap();
     assert_eq!(
@@ -2020,7 +2036,7 @@ fn a_verifier_with_a_policy_judges_clients_too() {
     let client_key = SigningKey::Ecdsa(client_key);
     for v in [ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_2] {
         let config = server_builder(v, v, vec![server_leaf.clone()], server_key.clone())
-            .client_auth(crate::tls::ClientAuth::new(ca.roots(), true))
+            .client_auth(crate::tls::ClientAuth::new(ca.roots(), true).unwrap())
             .build()
             .unwrap();
         for (policy, expected) in [
@@ -2112,19 +2128,18 @@ fn a_configuration_gives_the_policies_it_uses() {
     }
     let ca = CaFixture::new(b"policy-mode-ca");
     let build = |b: ClientConfigBuilder| b.build().unwrap();
-    let roots = || ClientConfig::builder(ClientPolicy::public()).roots(ca.roots());
+    let roots = || ClientConfig::builder(ClientPolicy::public(), Trust::roots(ca.roots()).unwrap());
     let strict = build(roots());
     assert!(strict.server_policy().is_some());
-    assert!(
-        build(roots().dangerously_accept_invalid_hostnames())
-            .server_policy()
-            .is_some()
+    let any_name = strict.trust().clone();
+    let any_name = any_name.dangerously_accept_invalid_hostnames();
+    assert!(build(roots().trust(any_name)).server_policy().is_some());
+    let dangerous = build(roots().trust(Trust::dangerously_accept_invalid_certificates()));
+    assert!(dangerous.server_policy().is_none());
+    let platform = ClientConfig::builder(
+        ClientPolicy::public(),
+        Trust::platform_verifier(alloc::sync::Arc::new(Nobody)),
     );
-    // The roots are still configured, but nothing is checked against them.
-    let dangerous = build(roots().dangerously_accept_invalid_certificates());
-    assert!(!dangerous.settings.roots.is_empty() && dangerous.server_policy().is_none());
-    let platform = ClientConfig::builder(ClientPolicy::public())
-        .platform_verifier(alloc::sync::Arc::new(Nobody));
     assert!(build(platform).server_policy().is_none());
 
     // The signature policy goes along.
@@ -2141,7 +2156,7 @@ fn a_configuration_gives_the_policies_it_uses() {
         let quiet = server.build().unwrap();
         assert!(quiet.client_policy().is_none());
         let server = quiet.to_builder();
-        let server = server.client_auth(crate::tls::ClientAuth::new(ca.roots(), true));
+        let server = server.client_auth(crate::tls::ClientAuth::new(ca.roots(), true).unwrap());
         server.build().unwrap().client_policy().unwrap()
     };
     for (policy, ok) in [(Default::default(), true), (without_p256, false)] {
@@ -2160,11 +2175,13 @@ fn a_configuration_gives_the_policies_it_uses() {
     assert_eq!(of_clients.verify_client_chain(&chain, &now()), refusal);
     // And where the path stays unknown, nobody promises to apply it.
     let opaque = |policy| {
-        ClientConfig::builder(ClientPolicy::public())
-            .issuers(policy)
-            .platform_verifier(alloc::sync::Arc::new(Nobody))
-            .build()
-            .err()
+        ClientConfig::builder(
+            ClientPolicy::public(),
+            Trust::platform_verifier(alloc::sync::Arc::new(Nobody)),
+        )
+        .issuers(policy)
+        .build()
+        .err()
     };
     use crate::tls::{ConfigError, IssuerPolicy};
     assert_eq!(opaque(IssuerPolicy::accept_p256()), None);
@@ -2192,7 +2209,7 @@ fn a_handshake_applies_the_issuer_policy() {
         let server = || {
             server_builder(v, v, vec![leaf.clone()], key.clone())
                 .verification_time(now())
-                .client_auth(ClientAuth::new(ca.roots(), true))
+                .client_auth(ClientAuth::new(ca.roots(), true).unwrap())
         };
         let client = || {
             verifying_client(v, v, ca.roots())

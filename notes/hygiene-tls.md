@@ -28,24 +28,6 @@ Since then the cryptography has become `straumr-crypto`. Where an entry gives pa
 
 ---
 
-## TLS-001 - An `Oid` type that holds its DER body
-
-*From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-
-Identifiers travel as `Vec<u64>`, `&[u64]` and `&'static [u64]` everywhere. That one choice causes findings BUG-010 and BUG-012, and costs:
-
-- a caller's list of numbers can be one that has no encoding, so encoding it panics (BUG-010);
-- an identifier with an arc beyond `u64` cannot be represented, so a sound certificate is refused (BUG-012);
-- every extension, name attribute and algorithm that is read allocates a `Vec<u64>` only to be compared.
-
-Move: `Oid(Cow<'static, [u8]>)` or similar, compared by bytes, made by a `const fn` from arcs (so a bad constant is a
-compile error), by a fallible constructor from a caller's arcs, and by `is_canonical_oid` from the wire. `arcs()` becomes
-an `Option` or an iterator for display. `Extension::oid`, `KeyPurpose`, `PolicyOid`, `NameAttribute::arcs`,
-`UnsupportedExtension`, `SignatureAlgorithmIdentifier`, `OcspSingleResponse::hash_alg_oid` and `PrivateKeyInfo::alg_oid`
-all take it. Enforce: by the type.
-
-Bench: COVERED - `brokkr bench --iterations 1 x509-parse --case all --build allocations --count 100`, kv.allocations_per_op; the time is the wall of `brokkr bench x509-parse --case cert-leaf-read,crl` and `brokkr bench crl-ingest --size 5k-random,5k-reasons`. BUG-010 and BUG-012 are not shown.
-
 ## TLS-002 - One reader each for "signed object", "Extensions" and "AlgorithmIdentifier"
 
 *From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
@@ -870,49 +852,6 @@ Move: `Error::kind()` in `tls/error.rs`, exhaustive, and `Failure::Own(Error)` w
 independent of ureq and public, with a role: straumr-proxy (`ProxyTlsFault`) and straumr-http want that answer as well. Do not
 add `From<tls::Error> for io::Error`, since `Error::of` relies on the stream having made the payload.
 Enforced by: the signature, since a kind can then not be passed.
-
-Bench: N/A
-
-## TLS-092 - A configuration that trusts nobody builds, and fails at the first peer
-
-*From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
-
-`ClientConfig::builder(policy).build()` without roots gives a configuration, and every handshake with it ends as
-`UnknownIssuer`, which blames the server. The same with `ClientAuth::new(RootCertStore::new(), true)`: the server
-starts and turns every client away, with nothing in the log that says why it never could have worked.
-A root file that parsed to nothing, or a forgotten `.roots(..)`, is found on the first connection and points at the
-wrong party. `RootCertStore::configured` and `native` refuse an empty result for this reason. The builders do not.
-
-The error model says "a connection cannot fail over its configuration". It is documented ("trusts nobody yet"), and
-`the_configuration_decides` in `connector.rs` pins that an empty store stays empty, so it is a decision to revisit
-and no oversight. The README's own example of policies builds such a configuration only to call `offer()`, for which
-`ClientPolicy::offer` exists.
-
-Move: `ConfigError::NoTrust` from `build` if the built-in check is on and the store has no anchor, and the same for `ClientAuth`
-with `required`. For clients that are optional the same store is no better. A test that wants to trust
-nobody says so with an explicit constructor. Enforced by: a typestate would do it (`builder(policy, trust)` with a
-`Trust` that has no empty value, as the server's builder already demands an identity), and it also solves TLS-093.
-
-Bench: N/A
-
-## TLS-093 - Trust depends on the order of the calls, while the policy next to it does not
-
-*From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
-
-Policies are proven order-independent by an exhaustive test. Trust in the same builder is not:
-
-- `dangerously_accept_invalid_certificates()` then `dangerously_accept_invalid_hostnames()` turns the chain check back on.
-  The other order turns off everything.
-- `platform_verifier` and `system_trust` after an exemption remove it. Before, they keep it.
-- `server.stapled_crl(x).identity(y)` drops the staple. The other order keeps it.
-- `roots` and `platform_verifier` in any order conflict, and that one is an error.
-
-Each is documented at its method. For a caller that sets options from a settings file the result depends on
-the order in which the file is read. The first case is the sharp one: the same two calls give either a check of the
-chain or none at all.
-
-Move: one `trust(Trust)` setter with `BuiltIn { roots, names }`, `Platform { verifier, names }` and `Unchecked`, and staples as part of
-a `ServerIdentity`. Then there is no order. straumr-http's `Source` has this shape already. Enforced by: the types.
 
 Bench: N/A
 

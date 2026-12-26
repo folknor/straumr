@@ -20,7 +20,7 @@ use crate::tls::{
     ClientAuth, ClientConfig, ClientConfigBuilder, ClientPolicy, ConfigError, Connection, Error,
     HandshakeSigner, Identity, IssuerPolicy, NamedGroup, Negotiated, PolicySetting,
     ProtocolVersion, RootCertStore, ServerConfig, ServerConfigBuilder, ServerPolicy, SignOp,
-    SignProgress, SigningKey,
+    SignProgress, SigningKey, Trust,
 };
 use crate::tls::{LocalSigner, PrivateAuthentication as Auth, PrivateExchange as Exchange};
 use crate::x509::{
@@ -191,12 +191,12 @@ impl Party {
     }
 
     fn spki(&self) -> Vec<u8> {
-        use straumr_crypto::der::{encode_bit_string, encode_sequence, oid_tlv};
+        use straumr_crypto::der::{encode_bit_string, encode_oid, encode_sequence};
         match (&self.signer(), self.kind) {
             (Some(signer), _) => signer.public_key().to_spki_der(),
             (None, Ed25519) => encode_sequence(
                 &[
-                    encode_sequence(&oid_tlv(algorithm_oid::ID_ED25519)),
+                    encode_sequence(&encode_oid(algorithm_oid::ID_ED25519)),
                     encode_bit_string(&[9; 32]),
                 ]
                 .concat(),
@@ -461,9 +461,8 @@ fn accepted(end: &Connection) -> Option<u16> {
 }
 
 fn client(policy: ClientPolicy, roots: &RootCertStore) -> ClientConfigBuilder {
-    ClientConfig::builder(policy)
+    ClientConfig::builder(policy, Trust::roots(roots.clone()).unwrap())
         .server_name(HOST)
-        .roots(roots.clone())
         .verification_time(now())
 }
 
@@ -477,7 +476,7 @@ fn server(policy: ServerPolicy, identity: Identity) -> ServerConfigBuilder {
 }
 
 fn asking(server: ServerConfigBuilder, roots: &RootCertStore) -> ServerConfig {
-    let server = server.client_auth(ClientAuth::new(roots.clone(), true));
+    let server = server.client_auth(ClientAuth::new(roots.clone(), true).unwrap());
     server.build().unwrap()
 }
 
@@ -596,16 +595,22 @@ fn a_chain_with_mldsa_cannot_be_sent_in_tls12() {
     ] {
         let identity = Identity::new(chain, leaf.key()).unwrap();
         let old = &[TLSv1_2];
-        let c = client(ClientPolicy::public().versions(old), &RootCertStore::new())
-            .identity(identity.clone());
+        let c = client(
+            ClientPolicy::public().versions(old),
+            &crate::tls::trust::a_strangers_root(),
+        )
+        .identity(identity.clone());
         let s = server(ServerPolicy::public().versions(old), identity.clone());
         for error in [c.build().err(), s.build().err()] {
             assert_eq!(error, Some(ConfigError::IdentityNotPermitted));
         }
-        let both = client(ClientPolicy::public(), &RootCertStore::new())
-            .identity(identity.clone())
-            .build()
-            .unwrap();
+        let both = client(
+            ClientPolicy::public(),
+            &crate::tls::trust::a_strangers_root(),
+        )
+        .identity(identity.clone())
+        .build()
+        .unwrap();
         assert_eq!(both.offer().versions, [TLSv1_3]);
         let both = server(ServerPolicy::public(), identity).build().unwrap();
         assert!(matches!(both.engines.engine, ServerEngine::Tls13(_)));
@@ -1018,13 +1023,14 @@ fn a_client_that_checks_no_chain_still_checks_the_signature() {
     let (ca, leaf) = (Party::new("ca", P384), Party::new("leaf", P384));
     let stranger = Party::new("stranger", P384);
     for &(version, versions) in Public.ways() {
-        let bare =
-            |policy: Policy| ClientConfig::builder(policy.client(versions)).server_name(HOST);
+        let bare = |policy: Policy| {
+            ClientConfig::builder(policy.client(versions), Trust::in_a_stranger()).server_name(HOST)
+        };
         for judge in [
-            bare(Public).dangerously_accept_invalid_certificates(),
-            bare(NoCurve256).dangerously_accept_invalid_certificates(),
+            bare(Public).trust(Trust::dangerously_accept_invalid_certificates()),
+            bare(NoCurve256).trust(Trust::dangerously_accept_invalid_certificates()),
             // The chain is its business, so only the public policy goes with it.
-            bare(Public).platform_verifier(Arc::new(Anyone)),
+            bare(Public).trust(Trust::platform_verifier(Arc::new(Anyone))),
         ] {
             let judge = judge.build().unwrap();
             for (key, expected) in [
@@ -1092,7 +1098,8 @@ fn every_engine_holds_the_signature_to_its_own_policy() {
             let mut common = (*engines.common).clone();
             common.signature_policy = policy.clone();
             let common = Arc::new(common);
-            let identity = crate::tls::opts::EngineIdentity::new(judge.identity(), &modern);
+            let identity =
+                crate::tls::opts::EngineIdentity::new(judge.identity().identity(), &modern);
             let identity = Arc::new(identity);
             let request =
                 CertificateRequestPlan::new(version, &modern, &IssuerPolicy::accept_p256());
@@ -1508,8 +1515,8 @@ fn an_ocsp_responder_has_a_key_of_the_profile() {
             for &(version, versions) in policy.ways() {
                 let what = format!("{policy:?} {version:?} of {versions:?}: {who}");
                 let public = ServerPolicy::public().versions(&[version]);
-                let server =
-                    server(public, leaf.under(&ca)).stapled_ocsp_response(response.clone());
+                let server = server(public, leaf.under(&ca))
+                    .staple(|own| own.stapled_ocsp_response(response.clone()));
                 let client = client(policy.client(versions), &roots).build().unwrap();
                 let mut client = Connection::client(&client).unwrap();
                 let mut server = Connection::server(&server.build().unwrap());
@@ -1796,7 +1803,12 @@ fn an_impossible_narrowing_builds_nothing() {
         };
     }
     let own = || Party::new("own", P384).under(&ca);
-    check!(ClientPolicy, |p| ClientConfig::builder(p).build().err());
+    check!(ClientPolicy, |p| ClientConfig::builder(
+        p,
+        Trust::in_a_stranger()
+    )
+    .build()
+    .err());
     check!(ServerPolicy, |p| ServerConfig::builder(p, own())
         .build()
         .err());
@@ -1810,7 +1822,11 @@ fn an_impossible_narrowing_builds_nothing() {
         .versions(&[TLSv1_2])
         .no_256_bit_authentication()
         .min_rsa_bits(u32::MAX);
-    let build = |policy| ClientConfig::builder(policy).build().err();
+    let build = |policy| {
+        ClientConfig::builder(policy, Trust::in_a_stranger())
+            .build()
+            .err()
+    };
     assert_eq!(build(stuck.clone()), Some(E::NoUsableSignatureSchemes));
     assert_eq!(build(stuck.no_256_bit_key_exchange()), None);
     // Nor does a client share a key for a group that would only invite a worse choice.
@@ -1832,13 +1848,18 @@ fn an_impossible_narrowing_builds_nothing() {
     for (exchange, group) in EXCHANGES {
         for (auth, _, kind) in PRIVATE_AUTH {
             let private = ClientPolicy::private_with(exchange, auth);
-            let c =
-                ClientConfig::builder(private.clone()).dangerously_accept_invalid_certificates();
+            let c = ClientConfig::builder(
+                private.clone(),
+                Trust::dangerously_accept_invalid_certificates(),
+            );
             assert_eq!(
                 c.build().err(),
                 beyond(PolicySetting::UncheckedCertificates)
             );
-            let c = ClientConfig::builder(private.clone()).dangerously_accept_invalid_hostnames();
+            let c = ClientConfig::builder(
+                private.clone(),
+                Trust::in_a_stranger().dangerously_accept_invalid_hostnames(),
+            );
             assert_eq!(c.build().err(), beyond(PolicySetting::UncheckedNames));
             assert_eq!(
                 build(private.clone().issuers(IssuerPolicy::accept_p256())),
@@ -1873,7 +1894,8 @@ fn an_impossible_narrowing_builds_nothing() {
     let private = ClientPolicy::private_with(Exchange::Secp384r1MlKem1024, Auth::P384)
         .first_shares(&[Secp384r1MlKem1024]);
     assert_eq!(build(private.clone()), None);
-    let unsafe_client = ClientConfig::builder(private).dangerously_accept_invalid_certificates();
+    let unsafe_client =
+        ClientConfig::builder(private, Trust::dangerously_accept_invalid_certificates());
     assert_eq!(
         unsafe_client.build().err(),
         beyond(PolicySetting::UncheckedCertificates)
@@ -1894,7 +1916,8 @@ fn an_impossible_narrowing_builds_nothing() {
     let outside = Identity::new(chain, SigningKey::External { schemes }).unwrap();
     for policy in [NoAuth, NoCurve256, Private] {
         let versions = &[TLSv1_2, TLSv1_3];
-        let client = ClientConfig::builder(policy.client(versions)).identity(outside.clone());
+        let client = ClientConfig::builder(policy.client(versions), Trust::in_a_stranger())
+            .identity(outside.clone());
         let server = ServerConfig::builder(policy.server(versions), outside.clone());
         let none = Some(E::IdentityNotPermitted);
         assert_eq!(
@@ -1941,7 +1964,7 @@ fn mldsa_local_and_external_identities_match_the_private_profile() {
                     let allowed = schemes.contains(&party.scheme());
                     let c = client(
                         ClientPolicy::private_with(exchange, auth),
-                        &RootCertStore::new(),
+                        &crate::tls::trust::a_strangers_root(),
                     )
                     .identity(id.clone());
                     let s = server(ServerPolicy::private_with(exchange, auth), id.clone());
@@ -1957,7 +1980,11 @@ fn mldsa_local_and_external_identities_match_the_private_profile() {
         }
         if matches!(kind, MlDsa(_)) {
             for id in [local, external] {
-                let c = client(ClientPolicy::public(), &RootCertStore::new()).identity(id.clone());
+                let c = client(
+                    ClientPolicy::public(),
+                    &crate::tls::trust::a_strangers_root(),
+                )
+                .identity(id.clone());
                 let s = server(ServerPolicy::public(), id);
                 assert_eq!(c.build().err(), Some(ConfigError::IdentityNotPermitted));
                 assert_eq!(s.build().err(), Some(ConfigError::IdentityNotPermitted));
@@ -2247,7 +2274,7 @@ fn mldsa_issuers_and_delegated_responders_use_chain_permissions() {
                 .sign(&issuer.signer().unwrap())
                 .unwrap();
             let s = server(server_policy.clone(), own_id.clone())
-                .stapled_ocsp_response(response.to_der().to_vec())
+                .staple(|own| own.stapled_ocsp_response(response.to_der().to_vec()))
                 .build()
                 .unwrap();
             let c = client(client_policy.clone(), &roots).build().unwrap();

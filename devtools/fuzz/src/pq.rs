@@ -13,7 +13,7 @@ use straumr_fuzz_engine::Target;
 use straumr_tls::{
     tls::{
         ClientConfig, ClientPolicy, Connection, Identity, PrivateAuthentication, PrivateExchange,
-        RootCertStore, ServerConfig, ServerPolicy, SigningKey,
+        RootCertStore, ServerConfig, ServerPolicy, SigningKey, Trust,
     },
     x509::{Certificate, Time, Validity},
 };
@@ -184,14 +184,15 @@ static PEERS: LazyLock<(ClientConfig, ServerConfig)> = LazyLock::new(|| {
     let exchange = PrivateExchange::Secp384r1MlKem1024;
     let auth = PrivateAuthentication::P384;
     let suites = [straumr_tls::tls::SupportedCipherSuite::Aes128GcmSha256];
-    let client =
-        ClientConfig::builder(ClientPolicy::private_with(exchange, auth).cipher_suites(&suites))
-            .server_name("localhost")
-            .roots(roots)
-            .verification_time(Time::utc(2030, 1, 1, 0, 0, 0))
-            .rng(Arc::new(Fixed))
-            .build()
-            .unwrap();
+    let client = ClientConfig::builder(
+        ClientPolicy::private_with(exchange, auth).cipher_suites(&suites),
+        Trust::roots(roots).unwrap(),
+    )
+    .server_name("localhost")
+    .verification_time(Time::utc(2030, 1, 1, 0, 0, 0))
+    .rng(Arc::new(Fixed))
+    .build()
+    .unwrap();
     let server = ServerConfig::builder(
         ServerPolicy::private_with(exchange, auth).cipher_suites(&suites),
         id,

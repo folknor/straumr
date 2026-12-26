@@ -39,7 +39,7 @@ use straumr_crypto::keys::{AnyPrivateKey, Pkcs8ReadOptions};
 use straumr_crypto::mlkem::{MlKem768DecapsKey, MlKem1024DecapsKey};
 use straumr_tls::tls::{
     self, ClientConfig, ClientPolicy, Connection, IssuerPolicy, NamedGroup, ProtocolVersion,
-    RootCertStore, ServerConfig, ServerPolicy, SigningKey, SupportedCipherSuite,
+    RootCertStore, ServerConfig, ServerPolicy, SigningKey, SupportedCipherSuite, Trust,
 };
 
 /// This family's subcommands.
@@ -172,11 +172,13 @@ const BULK_SUITES: &[(&str, SupportedCipherSuite)] = &[
 /// The issuer of the default identity has a P-256 key, which the policy may
 /// refuse by default one day. The runs before and after that must compare.
 fn client_config(identity: &Identity, policy: ClientPolicy) -> Result<ClientConfig, Failure> {
-    ClientConfig::builder(policy.issuers(IssuerPolicy::accept_p256()))
-        .roots(identity.roots.clone())
-        .server_name("localhost")
-        .build()
-        .map_err(|e| format!("client config: {e:?}"))
+    ClientConfig::builder(
+        policy.issuers(IssuerPolicy::accept_p256()),
+        Trust::roots(identity.roots.clone()).map_err(|e| format!("roots: {e:?}"))?,
+    )
+    .server_name("localhost")
+    .build()
+    .map_err(|e| format!("client config: {e:?}"))
 }
 
 fn server_config(identity: &Identity, policy: ServerPolicy) -> Result<ServerConfig, Failure> {

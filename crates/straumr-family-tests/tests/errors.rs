@@ -14,7 +14,7 @@ use straumr_http_core::PeerError;
 use straumr_proxy::{HttpConnector, ProxyConfig, ProxyConnector, Resolver};
 use straumr_server::tls::{Acceptor, Identity};
 use straumr_test_support::ClosedPort;
-use straumr_tls::tls::{CertificateReason, Error as TlsError, RootCertStore};
+use straumr_tls::tls::{CertificateReason, Error as TlsError, RootCertStore, Trust};
 use straumr_ws as ws;
 
 mod common;
@@ -26,6 +26,8 @@ const SECRET: &str = "hunter2";
 #[test]
 fn every_public_error_can_be_sent_and_shared() {
     const fn error<T: StdError + Send + Sync + 'static>() {}
+    error::<straumr_diagnostics::SaidByPeer>();
+
     error::<straumr_http_core::HeaderMapError>();
     error::<straumr_http_core::InvalidLimit>();
     error::<straumr_http_core::PeerError>();
@@ -91,6 +93,7 @@ fn every_public_error_can_be_sent_and_shared() {
     error::<straumr_tls::RootsError>();
     error::<straumr_tls::SkipReason>();
     error::<straumr_crypto::der::Error>();
+    error::<straumr_crypto::der::InvalidOidArcs>();
     error::<straumr_crypto::der::pkcs8::pbes2::Error>();
     error::<straumr_crypto::ec::Error>();
     error::<straumr_crypto::ec::x25519::X25519Error>();
@@ -262,6 +265,14 @@ fn websocket_opening_errors_read_well() {
     reads_well(&ws::WsError::ReplyMaskUnavailable(entropy));
 }
 
+#[test]
+fn an_alert_reads_well() {
+    let alert = TlsError::AlertReceived(straumr_tls::tls::AlertDescription::BadCertificate);
+    reads_well(&alert);
+    let stream = io::Error::new(io::ErrorKind::InvalidData, alert);
+    reads_well(&ws::Error::from(stream));
+}
+
 fn cause<'a, T: StdError + 'static>(error: &'a (dyn StdError + 'static)) -> Option<&'a T> {
     let mut next = Some(error);
     while let Some(cause) = next {
@@ -330,7 +341,7 @@ fn a_certificate_that_is_not_trusted() {
     let mut roots = RootCertStore::new();
     let other = Identity::self_signed(&["localhost"]).unwrap();
     roots.add_pem(&other.certificate_pem()).unwrap();
-    let policy = || TlsPolicy::with_roots(roots.clone());
+    let policy = || TlsPolicy::with_trust(Trust::roots(roots.clone()).unwrap());
     let url = format!("https://localhost:{}", origin.port());
     let (proxy, tunnels) = tunnel(origin, 2);
     for (way, connector) in [

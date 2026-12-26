@@ -13,7 +13,7 @@ use straumr_tls::{
     signature_registry::SignatureScheme,
     tls::{
         ClientConfig, ClientPolicy, Connection, Error, HandshakeSigner, Identity, KeyLog,
-        LocalSigner, ServerConfig, ServerPolicy, SignOp, SigningKey,
+        LocalSigner, ServerConfig, ServerPolicy, SignOp, SigningKey, Trust,
     },
     x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
 };
@@ -103,11 +103,13 @@ fn the_observer_hears_of_failed_draws_key_logs_and_skipped_roots() {
     .unwrap();
     let chain = || vec![cert.to_der().to_vec()];
     let hello = || {
-        let client = ClientConfig::builder(ClientPolicy::public().tls13_only())
-            .server_name("localhost")
-            .dangerously_accept_invalid_certificates()
-            .build()
-            .unwrap();
+        let client = ClientConfig::builder(
+            ClientPolicy::public().tls13_only(),
+            Trust::dangerously_accept_invalid_certificates(),
+        )
+        .server_name("localhost")
+        .build()
+        .unwrap();
         Connection::client(&client).unwrap().pop()
     };
     let server = |identity| {
@@ -166,7 +168,11 @@ fn the_observer_hears_of_failed_draws_key_logs_and_skipped_roots() {
     impl KeyLog for Sink {
         fn log(&self, _: &str, _: &[u8; 32], _: &[u8]) {}
     }
-    let client = ClientConfig::builder(ClientPolicy::public());
+    let trust = Trust::dangerously_accept_invalid_certificates();
+    let client = ClientConfig::builder(ClientPolicy::public(), trust);
+    // Asking is not building.
+    let asked = ClientConfig::builder_without_trust(ClientPolicy::public());
+    asked.key_log(Arc::new(Sink)).check().unwrap();
     client.key_log(Arc::new(Sink)).build().unwrap();
     let role = TlsRole::Client;
     assert_eq!(events(), [Event::TlsKeyLogEnabled { role }]);

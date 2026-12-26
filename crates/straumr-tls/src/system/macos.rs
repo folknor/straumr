@@ -6,7 +6,7 @@ use super::{
 };
 use crate::tls::{
     CertificateError, CertificateReason, Error, PeerCertificates, VerifierError,
-    config::PathVerifier,
+    trust::PathVerifier,
 };
 use alloc::string::ToString;
 use alloc::vec::Vec;

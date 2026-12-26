@@ -159,7 +159,7 @@ impl Connection {
     /// Fails with [`Error::MissingServerName`] for a configuration that verifies and has no
     /// name, and with [`Error::Entropy`] if there is no randomness for the first hello.
     pub fn client(config: &ClientConfig) -> Result<Self, Error> {
-        if config.settings.server_auth.requires_name() && config.server_name.is_none() {
+        if config.trust.auth().requires_name() && config.server_name.is_none() {
             return Err(Error::MissingServerName);
         }
         let engines = &config.engines;
@@ -294,8 +294,9 @@ impl Connection {
     ///     let _ = sock.write_all(&conn.pop()).and_then(|_| sock.flush());
     ///     Err(io::Error::other(failure))
     /// }
-    /// # use straumr_tls::tls::{ClientConfig, ClientPolicy};
-    /// # let config = ClientConfig::builder(ClientPolicy::public())
+    /// # use straumr_tls::tls::{ClientConfig, ClientPolicy, Trust};
+    /// # let trust = Trust::dangerously_accept_invalid_certificates();
+    /// # let config = ClientConfig::builder(ClientPolicy::public(), trust)
     /// #     .server_name("example.org").build().unwrap();
     /// # let mut client = Connection::client(&config).unwrap();
     /// # let mut sock = io::Cursor::new(Vec::new());

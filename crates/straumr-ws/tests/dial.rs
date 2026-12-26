@@ -26,7 +26,7 @@ use straumr_tls::{
     TlsStream,
     tls::{
         ClientConfig, ClientPolicy, Connection, Identity, RootCertStore, ServerConfig,
-        ServerPolicy, SigningKey,
+        ServerPolicy, SigningKey, Trust,
     },
     x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
 };
@@ -118,7 +118,7 @@ fn identity(alpn: &[&[u8]]) -> (ServerConfig, TlsPolicy) {
     .alpn(alpn.iter().map(|p| p.to_vec()).collect())
     .build()
     .unwrap();
-    (config, TlsPolicy::with_roots(roots))
+    (config, TlsPolicy::with_trust(Trust::roots(roots).unwrap()))
 }
 
 fn secure_echo() -> (SocketAddr, TlsPolicy) {
@@ -273,12 +273,14 @@ impl Write for Choked {
 /// The blocking driver over blocking TLS, open and greeted.
 fn choked(full: io::ErrorKind) -> blocking::WebSocket<TlsStream<Choked>> {
     let (addr, _) = secure_echo();
-    let config = ClientConfig::builder(ClientPolicy::public())
-        .alpn(vec![b"http/1.1".to_vec()])
-        .server_name("localhost")
-        .dangerously_accept_invalid_certificates()
-        .build()
-        .unwrap();
+    let config = ClientConfig::builder(
+        ClientPolicy::public(),
+        Trust::dangerously_accept_invalid_certificates(),
+    )
+    .alpn(vec![b"http/1.1".to_vec()])
+    .server_name("localhost")
+    .build()
+    .unwrap();
     let choked = Choked {
         stream: Peer::connect(addr, LIMIT),
         room: usize::MAX,
@@ -518,10 +520,8 @@ fn test_untrusted_certificates_are_refused() {
     let (addr, trusted) = secure_echo();
     let (_, other) = identity(&[]);
     let named = format!("wss://localhost:{}/", addr.port());
-    let nobody = TlsPolicy::with_roots(RootCertStore::new());
     for (url, policy) in [
         (&named, other.clone()),
-        (&named, nobody),
         // The right root, for another name.
         (&format!("wss://{addr}/"), trusted),
     ] {
@@ -540,7 +540,7 @@ fn test_untrusted_certificates_are_refused() {
         );
         assert!(matches!(e.tls(), Some((TlsPeer::Origin, _))), "{e:?}");
     });
-    let anyone = TlsPolicy::dangerously_accept_invalid_certificates();
+    let anyone = TlsPolicy::with_trust(Trust::dangerously_accept_invalid_certificates());
     let dialer = Dialer::new().with_tls(anyone);
     assert!(blocking::dial(&named, &request(), &dialer).is_ok());
 }
@@ -560,7 +560,7 @@ fn test_a_missing_client_certificate_is_a_failure_of_tls() {
     // Every client needs a certificate, and these have none.
     let strict = server
         .to_builder()
-        .client_auth(ClientAuth::new(roots, true))
+        .client_auth(ClientAuth::new(roots, true).unwrap())
         .build()
         .unwrap();
     let addr = serve(move |s| {
@@ -568,7 +568,7 @@ fn test_a_missing_client_certificate_is_a_failure_of_tls() {
         assert!(TlsStream::new(s, Connection::server(&strict)).is_err());
         drop(io::copy(&mut open, &mut io::sink()));
     });
-    let anyone = TlsPolicy::dangerously_accept_invalid_certificates;
+    let anyone = || TlsPolicy::with_trust(Trust::dangerously_accept_invalid_certificates());
     let (proxy, _) = proxy();
     let url = format!("wss://localhost:{}/", addr.port());
     for dialer in [Dialer::new().with_tls(anyone()), through(proxy, anyone())] {
@@ -709,7 +709,7 @@ fn test_system_trust_refuses_a_private_server() {
     straumr_test_support::on_test_machine(|| {
         let (addr, _) = secure_echo();
         let trust = trust::test_trust([]);
-        let dialer = Dialer::new().with_tls(TlsPolicy::with_system_trust(trust));
+        let dialer = Dialer::new().with_tls(TlsPolicy::with_trust(Trust::system(&trust)));
         let url = format!("wss://localhost:{}/", addr.port());
         fails(&url, &request(), &dialer, |e| {
             let untrusted = matches!(e, DialError::Certificate(error) if error.connect_stage() == Some(straumr_http::ConnectStage::Tls));

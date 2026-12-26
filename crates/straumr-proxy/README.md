@@ -56,8 +56,8 @@ On a `shared` connector `clear_refusals()` is for the whole process. Through an
 
 `shared_system()` fails on a machine whose trust is a bundle of roots, if none is
 installed. A program that can do without TLS goes on with
-`HttpConnector::shared_without_roots()`, which trusts nobody, whichever roots are
-compiled in. No TLS connection succeeds with it, one to an `https` proxy included.
+`HttpConnector::shared_without_roots()`, which makes no TLS connection, whichever roots are
+compiled in. One to an `https` proxy or origin fails before it is dialled.
 
 ### Tunnels and forwarding
 
@@ -90,7 +90,7 @@ stream.set_read_timeout(Some(std::time::Duration::from_secs(60)));
 | `webpki-roots` | yes | Bundled Mozilla root certificates |
 | `public-suffix` | yes | Wildcard certificates do not match names directly under a public suffix (such as `co.uk`) |
 | `native-roots` | no | Root certificates installed on Unix; elsewhere only `SSL_CERT_FILE` / `SSL_CERT_DIR` |
-| `system-trust` | no | `shared_system` of both connectors, and `TlsPolicy::with_system_trust` for `with_tls` |
+| `system-trust` | no | `shared_system` of both connectors, and `Trust::system` for `TlsPolicy::with_trust` |
 | `tokio` | no | `ProxyConnector::connect_tokio` on Tokio sockets |
 | `pac` | no | Portable PAC script evaluation via Boa (see [PAC scripts](#pac-scripts)) |
 

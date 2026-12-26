@@ -34,7 +34,7 @@ use straumr_server::{
 use straumr_test_support::Peer;
 use straumr_tls::{
     TlsStream,
-    tls::{ClientConfig, ClientPolicy, Connection, RootCertStore},
+    tls::{ClientConfig, ClientPolicy, Connection, RootCertStore, Trust},
 };
 
 const TIME: Duration = Duration::from_secs(8);
@@ -167,12 +167,14 @@ impl Running {
         };
         let mut roots = RootCertStore::new();
         roots.add_pem(&identity.certificate_pem()).unwrap();
-        let config = ClientConfig::builder(ClientPolicy::public().tls13_only())
-            .roots(roots)
-            .server_name("localhost")
-            .alpn(alpn.iter().map(|name| name.to_vec()).collect())
-            .build()
-            .unwrap();
+        let config = ClientConfig::builder(
+            ClientPolicy::public().tls13_only(),
+            Trust::roots(roots).unwrap(),
+        )
+        .server_name("localhost")
+        .alpn(alpn.iter().map(|name| name.to_vec()).collect())
+        .build()
+        .unwrap();
         let client = Connection::client(&config).unwrap();
         let stream = TlsStream::new(socket, client).unwrap();
         assert_eq!(stream.connection().alpn_selected(), alpn.first().copied());
@@ -2657,12 +2659,14 @@ fn a_hook_that_shakes_hands_itself_speaks_http1() {
         let answer = tokio::task::spawn_blocking(move || {
             let mut roots = RootCertStore::new();
             roots.add_pem(&identity.certificate_pem()).unwrap();
-            let config = ClientConfig::builder(ClientPolicy::public().tls13_only())
-                .roots(roots)
-                .server_name("localhost")
-                .alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()])
-                .build()
-                .unwrap();
+            let config = ClientConfig::builder(
+                ClientPolicy::public().tls13_only(),
+                Trust::roots(roots).unwrap(),
+            )
+            .server_name("localhost")
+            .alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()])
+            .build()
+            .unwrap();
             let client = Connection::client(&config).unwrap();
             let mut stream = TlsStream::new(Peer::connect(addr, TIME), client).unwrap();
             let chosen = stream.connection().alpn_selected().map(<[u8]>::to_vec);

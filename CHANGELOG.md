@@ -70,10 +70,35 @@ breaking: raise the requirements on all straumr crates together.
   `add_pem` trust a root as its certificate says.
 - **straumr-tls**: **Breaking change**: removed `SystemTrust::from_sources`, which ignored the
   files it was given on Windows and trusted the machine's store. Load the files with
-  `RootCertStore::add_native_roots_from` and pass the store to `ClientConfigBuilder::roots`
-  or `TlsPolicy::with_roots`. `SystemTrust` now always asks the platform. On a
-  `ClientConfigBuilder`, `roots` does not take back an earlier opt-out of verification, as
-  `system_trust` does.
+  `RootCertStore::add_native_roots_from` and pass the store to `Trust::roots`.
+  `SystemTrust` is always what the machine trusts, and never files that you name.
+- **straumr-tls**: **Breaking changes**: whom a client trusts is one value, `tls::Trust`, and
+  `ClientConfig::builder(policy, trust)` demands it. In place of the setters on the builder there
+  are `Trust::roots(store)?`, `Trust::system(&system_trust)`, `Trust::platform_verifier(verifier)` and
+  `Trust::dangerously_accept_invalid_certificates()`, and
+  `dangerously_accept_invalid_hostnames()` is called on any of these. `trust` on a builder replaces
+  it whole. Nothing depends on the order of the calls any more. **If you called
+  `dangerously_accept_invalid_certificates` and then `dangerously_accept_invalid_hostnames`**, that
+  checked the chain after all, against the roots that were set. Together they now check nothing, so
+  write `Trust::roots(store)?.dangerously_accept_invalid_hostnames()` for what you had with roots. A
+  program whose settings offer both has to choose.
+- **straumr-tls**: **Breaking changes**: a `RootCertStore` without a certificate is refused with the
+  new `ConfigError::NoTrust`, by `Trust::roots` and by `ClientAuth::new`, which returns a `Result` and
+  has no public fields any more. A forgotten root or an empty file used to be blamed on every peer, as an
+  unknown issuer. Settings can be checked before the roots are there, with
+  `ClientConfig::builder_without_trust(policy)` and `check()`, which the other builder has as well.
+- **straumr-tls**: **Breaking changes**: what a server staples goes with its identity.
+  `ServerIdentity::new(identity)` has `stapled_ocsp_response(der)?` and `stapled_crl(der)?` in place of
+  the setters on `ServerConfigBuilder`, and `ServerConfig::builder` and `identity` take one, or an
+  `Identity` as before. `ServerConfig::identity()` returns it. An empty response and a CRL that cannot be
+  used are refused there, the CRL also if the server turns out to be for TLS 1.2 alone.
+- **straumr-server**: The `Identity` of the listener converts into a `tls::ServerIdentity` too, so
+  write `ServerConfig::builder(policy, identity)` without `.into()`.
+- **straumr-http**: **Breaking changes**: `TlsPolicy::with_trust(trust)` takes the same `Trust` and
+  replaces `with_roots`, `with_system_trust` and `dangerously_accept_invalid_certificates`. The new
+  `TlsPolicy::disabled()` makes no TLS connection. It fails before a dial, with
+  `ErrorKind::TlsSetup`. `HttpConnector::shared_without_roots` of **straumr-proxy** uses it, so a TLS
+  connection through it is no longer dialled first and then refused over the server's certificate.
 - **straumr-tls**: **Breaking change**: replaced `AnyPublicKey::verify` with
   `signature_registry::verify` and `AnyPublicKey::signature_algorithm` with
   `signature_registry::resolve`. The key is their first argument, and they answer as before.
@@ -92,6 +117,18 @@ breaking: raise the requirements on all straumr crates together.
   of encrypted keys. The identifiers of names, extensions, policies and revocation stay in
   `x509::oid`. The trait `EntropySource` is in `straumr_crypto::rng` in place of
   `straumr_tls::tls`.
+- **straumr-crypto** and **straumr-tls**: **Breaking changes**: an object identifier is a
+  `straumr_crypto::der::Oid`, or an `OidBuf` where it is owned, in place of a list of `u64`. Write a
+  constant as `straumr_crypto::oid!(1, 2, 3)`, and make one from numbers of your configuration with
+  `OidBuf::from_arcs(&arcs)?`. That gives an `InvalidOidArcs` for numbers that no identifier has, which
+  used to panic when a certificate or a request was issued with them. `Extension::oid` is an `OidBuf`,
+  and `PolicyOid` and `KeyPurpose` are made from one. The `arcs()` of `UnsupportedExtension`,
+  `NameAttribute`, `PolicyOid` and `KeyPurpose` is `oid()`. It is shown with dots, and its `arcs()`
+  gives the numbers. A `SignatureAlgorithmIdentifier` borrows its identifier from what it was read from.
+  In `der`, `encode_oid` takes an `Oid`, and `Oid::from_body` replaces `parse_oid`.
+- **straumr-tls**: A certificate, CRL, OCSP response, request or PKCS#8 key with a number beyond 64 bits in
+  an object identifier, such as a UUID under 2.25, is read like any other. It was refused as
+  malformed, even over an extension that is not critical.
 - **straumr-crypto**: **Breaking change**: `BoxedRsaPrivateKey::public_key` returns a reference, as
   that of an ML-DSA key does. Clone it where you need to own it. The output of a `hash::Digest` can
   be held in `Zeroizing` in generic code too.
@@ -213,7 +250,7 @@ breaking: raise the requirements on all straumr crates together.
   `HttpConnectionRetired` instead. `straumr-http-core` no longer depends on `straumr-diagnostics`.
 - **straumr-proxy**: `HttpConnector::shared_system` is one call for the proxy settings and
   the trust of the machine, with the `system-trust` feature. `shared` trusts the compiled-in
-  roots and `shared_without_roots` nobody. All three, and `shared` and `shared_system` of
+  roots and `shared_without_roots` makes no TLS connection. All three, and `shared` and `shared_system` of
   `ProxyConnector`, give clones of one connector for the process, so a refused proxy password
   is not sent again by the next client or reconnect. Added `ProxyConnector::with_tls`, for
   proxies and origins at once, and `HttpConnector::proxies`. **Breaking change**:
@@ -241,6 +278,15 @@ breaking: raise the requirements on all straumr crates together.
 - **straumr-proxy**: **Breaking change**: `PacScript::with_runtime` and `with_date_sources` take a
   `PacScriptTuning`, without the cache lifetimes that only a resolver has. It is
   `PacTuning::script`, so set `tuning.script.dns_timeout` in place of `tuning.dns_timeout`.
+- **straumr-ws**: Without `dial` and `tls` the crate no longer depends on straumr-tls, and so not on idna and
+  the icu crates either. **Breaking change**: to pass a blocking `straumr_tls::TlsStream` to
+  `blocking::accept`, `accept_with`, `accept_until`, `connect_until` or `WebSocket::shutdown` turn
+  on the new feature `tls`, which `dial` includes. Everything else takes such a stream without it.
+- **straumr-diagnostics** and **straumr-tls**: Added `SaidByPeer`, by which an error says that the
+  peer gave its reason to code that does not know its type. It is the `source()` of the
+  `tls::Error`s that have a `peer_alert()`, so a printed chain has one more line. If the request
+  of a WebSocket cannot be written, straumr-ws reports what an error with it says, also from a TLS
+  that is not straumr's.
 - **straumr-ws**: On Tokio `finish` ends the stream also after a failure it finds itself, and returns
   the error at last. A peer that breaks the protocol while this end closes can be sending still,
   and `ws.finish().await?` could cost it the Close. So such an error can take up to the close

@@ -25,7 +25,7 @@ tokio = ["dep:tokio", "straumr-http/tokio"]
 pac = ["http-connector", "dep:boa_engine"]
 webpki-roots = ["straumr-tls/webpki-roots"]
 native-roots = ["straumr-tls/native-roots"]
-# Trust what the machine trusts, see `TlsPolicy::with_system_trust`.
+# Trust what the machine trusts, see `straumr_tls::tls::Trust::system`.
 system-trust = ["straumr-http/system-trust"]
 
 [dependencies]

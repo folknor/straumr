@@ -47,11 +47,13 @@ fn sealed_output_counts_every_fragment_and_empty_record() {
         (EcdheEcdsaAes128GcmSha256, 29),
         (EcdheEcdsaChaCha20Poly1305Sha256, 21),
     ] {
-        let config = ClientConfig::builder(ClientPolicy::public().cipher_suites(&[suite]))
-            .server_name("tls.example")
-            .dangerously_accept_invalid_certificates()
-            .build()
-            .unwrap();
+        let config = ClientConfig::builder(
+            ClientPolicy::public().cipher_suites(&[suite]),
+            Trust::dangerously_accept_invalid_certificates(),
+        )
+        .server_name("tls.example")
+        .build()
+        .unwrap();
         let mut client = Connection::client(&config).unwrap();
         let mut server = Connection::server(&auto_server_cfg());
         drive_pair(&mut client, &mut server);

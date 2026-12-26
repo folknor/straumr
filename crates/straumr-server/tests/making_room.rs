@@ -17,7 +17,7 @@ use straumr_server::{
 use straumr_test_support::Peer;
 use straumr_tls::{
     TlsStream,
-    tls::{ClientConfig, ClientPolicy, Connection, RootCertStore},
+    tls::{ClientConfig, ClientPolicy, Connection, RootCertStore, Trust},
 };
 
 const TIME: Duration = Duration::from_secs(8);
@@ -195,8 +195,7 @@ impl Running {
         };
         let mut roots = RootCertStore::new();
         roots.add_pem(&identity.certificate_pem()).unwrap();
-        let config = ClientConfig::builder(ClientPolicy::public())
-            .roots(roots)
+        let config = ClientConfig::builder(ClientPolicy::public(), Trust::roots(roots).unwrap())
             .server_name("localhost")
             .build()
             .unwrap();

@@ -3,6 +3,8 @@
 //! real shutdown ends it, and not the drop of the WebSocket.
 
 mod common;
+#[path = "support/tls.rs"]
+mod tls;
 
 use std::{
     io::{self, Read, Write},
@@ -13,14 +15,7 @@ use std::{
 
 use common::{client_frame, close_payload, server_frame};
 use straumr_test_support::{Peer, patience};
-use straumr_tls::{
-    TlsStream,
-    tls::{
-        ClientConfig, ClientPolicy, Connection as Tls, Identity, ServerConfig, ServerPolicy,
-        SigningKey,
-    },
-    x509::{Certificate, Time, Validity},
-};
+use straumr_tls::{TlsStream, tls::Connection as Tls};
 use straumr_ws::{
     ClientHandshake, Connection, Error, Keepalive, Message, WsError,
     blocking::{Punctual, TimedSocket, WebSocket},
@@ -41,20 +36,7 @@ fn secured(
     near: TimedSocket,
     far: TimedSocket,
 ) -> (TlsStream<TimedSocket>, TlsStream<TimedSocket>) {
-    let valid = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2045, 1, 1, 0, 0, 0),
-    );
-    let (cert, key) = Certificate::loopback_server(&valid, &[]).unwrap();
-    let client = ClientConfig::builder(ClientPolicy::public())
-        .server_name("localhost")
-        .dangerously_accept_invalid_certificates()
-        .build()
-        .unwrap();
-    let identity = Identity::new(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key)).unwrap();
-    let server = ServerConfig::builder(ServerPolicy::public(), identity)
-        .build()
-        .unwrap();
+    let (server, client) = tls::configs();
     let far = thread::spawn(move || TlsStream::new(far, Tls::server(&server)).unwrap());
     let near = TlsStream::new(near, Tls::client(&client).unwrap()).unwrap();
     (near, far.join().unwrap())

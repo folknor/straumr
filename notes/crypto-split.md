@@ -135,8 +135,8 @@ under the verdict.
 
 ## Schedule
 
-Seven agents, one after the other, and one more for slice 9, which can be left out. Each starts without
-context, so give it this whole file and the number of its slice.
+All of it is done. Seven agents worked one after the other, and one more on slice 9. Each started without
+context, from this whole file and the number of its slice.
 
 No slice runs a bench, and none is held to a speed. The owner decided so: optimizing straumr has not
 started, so there is no baseline that a number could be compared with.
@@ -191,27 +191,9 @@ It was to compare the speed of the commits before, between and after these slice
 head of this schedule. That the same kernels run is checked by the tests that slice 6 keeps. The number stays
 empty, since the slices are cited by number.
 
-### Slice 9, optional: straumr-ws without straumr-tls (straumr#87)
+### Slice 9: straumr-ws without straumr-tls (straumr#87)
 
-Nothing depends on it. Leave it out if the time or the answer is lacking.
-
-- **Covers:** SHA-1 and wiping from `straumr-crypto`, and `straumr-tls` no longer a dependency
-  without `dial`.
-- **The open point:** after a failed write the driver reads once more for a reply. The check
-  of the write error for TLS seems redundant for our own `TlsStream`, whose own failures never have
-  one of the three kinds that lead there. Pin that with a test. The check of the read error is needed: the alert of a peer
-  has to win over a broken pipe, also for a caller who brings a `TlsStream` without `dial`.
-- **First candidate:** a small error type in `straumr-diagnostics` that means "the peer
-  itself gave a reason", returned by `source()` of the two TLS errors for an alert. `straumr-ws`
-  looks at the payload and that one step. Its weak point: a signer or verifier of the application can hand the same
-  type on as its own cause. The agent may choose another way.
-- **Acceptance,** blocking and on Tokio, after a failed write: an alert or a refused offer of the peer is
-  reported; so is a complete HTTP refusal. The original write error is reported for a local TLS
-  failure, a failed signer or verifier with any cause, an alert of a TLS session under another one,
-  a plain `InvalidData`, and a 101.
-- **Not:** hide the check behind `dial`, match text, or walk the chain of causes.
-- **Done when:** the table holds and a build without `dial` has neither `straumr-tls` nor `idna`. If no way passes, take
-  only SHA-1 and wiping, and say so in straumr#87.
+Done, see "Handoff".
 
 ## Afterwards
 
@@ -232,19 +214,16 @@ Taken here, so that the schedule can run. Each can be changed before the slice i
 - `straumr-tls` re-exports it whole and none of its modules (slice 7).
 - The probe is a `cfg` and no feature (slice 6).
 
-For the owner alone: publishing, and whether slice 9 runs.
+For the owner alone: publishing.
 
 ## Handoff
 
 ### Slice 1
 
 **A is `5d254ba`**, with a clean tree. `brokkr check` passed on it: 5232 tests, 18 ignored. The tests of
-`straumr-tls` that ran there are in `crypto-split-tests-A.txt` beside this file, one to a line: lane,
-package, binary, name. `crypto-split-tests.py` makes the same list, and the counts below, from the
-log of any later full `brokkr check --timings`. It refuses a log whose tests in `all` differ from
-the last timings. It counts every other lane named `tls-` or `crypto-` as the library of
-`straumr-tls`, which slices 6 and 7 may have to change, and leaves the lines out of doctests, so the
-six of the README look alike.
+`straumr-tls` that ran there were listed in `crypto-split-tests-A.txt` beside this file, and
+`crypto-split-tests.py` made such a list, and the counts below, from the log of a full
+`brokkr check --timings`. Both went with slice 9.
 
 | Lane `all`, by module | Tests |
 |---|---|
@@ -574,5 +553,34 @@ after the commit. No workflow was started and no bench was run. Nothing was publ
 
 **Left for others:**
 
-- Slice 9: `straumr-ws` depends on both crates. What it still needs of `straumr-tls` without `dial` is `tls::Error::of` in `src/opening.rs`.
-- `crypto-split-tests.py` and `crypto-split-tests-A.txt` have done their work and can go with this file.
+- Slice 9: `straumr-ws` depended on both crates.
+
+### Slice 9
+
+**Commit:** one, the one that adds this section.
+
+**What the plan had missed.** Without `dial`, `straumr-ws` used `straumr-tls` a third time: its sealed trait
+`blocking::Punctual` is implemented for `TlsStream`, which came in after the plan was written. SHA-1 had moved with slice 7, and the
+crate has its own wiping.
+
+**Contracts:**
+
+- The impl is behind a new feature `tls` of `straumr-ws`, which `dial` includes. Without it `accept` over a `TlsStream` does not
+  compile, and the message names the feature. So the condition reads: no `straumr-tls` and no `idna` unless `dial` or `tls` asks for
+  it. That a server which brings its own TLS should have to take the HTTP client for `accept` was turned down. So was moving
+  `Punctual` to `straumr-time`, since a seal does not hold across crates.
+- `straumr_diagnostics::SaidByPeer` is the first candidate, mended. The mark names the type it speaks for and counts on an error of
+  that type alone. The bare mark would have passed for an alert of another session in an `io::Error` within an
+  `io::Error`, which passes on the source of the one inside. There are only references to a mark, so no signer or verifier can have one as its cause.
+- The three kinds of a failed write decide alone whether to read for an answer. The look at its payload is gone: our
+  `TlsStream` gives a failure of its own TLS none of them, which a test pins.
+- A blocking `TlsStream` reads nothing from its transport after its output was lost. So the alert wins over a broken pipe on Tokio, as
+  before, and with a blocking stream only if that stream does hand it out.
+
+**Tests:** new: `tests/failed_writes.rs` with the whole acceptance table on both drivers and a real TLS session on Tokio,
+`tls::error::tests::an_alert_of_the_peer_is_marked_and_nothing_else_is`, `peer::tests::only_the_type_that_is_named_has_the_mark` in
+`straumr-diagnostics`, and `an_alert_reads_well` in `tests/errors.rs` of straumr-family-tests. `tests/shutdown.rs` needs the feature `tls`, and so
+does `a_refusal_over_tls_arrives_in_front_of_unread_input`. None is dropped or renamed.
+
+**Checks:** a full `brokkr check` passed before the commit. It has a sweep `ws-without-tls`, over all other features of the crate, and a
+dependency rule on it that refuses `straumr-tls`, `straumr-http`, `idna` and the two `icu` crates. The rule was seen to fail. No bench was run.

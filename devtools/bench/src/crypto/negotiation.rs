@@ -8,7 +8,7 @@ use straumr_crypto::ec::CurveId;
 use straumr_tls::tls::{
     AlertDescription, CertificateReason, ClientAuth, ClientConfig, ClientPolicy, Connection, Error,
     HandshakeInfo, IssuerPolicy, NamedGroup, Negotiated, PrivateAuthentication, PrivateExchange,
-    ProtocolVersion, ServerConfig, ServerPolicy, SigningKey,
+    ProtocolVersion, ServerConfig, ServerPolicy, SigningKey, Trust,
 };
 
 const OLD: ProtocolVersion = ProtocolVersion::TLSv1_2;
@@ -237,9 +237,11 @@ impl Setting<'_> {
         } else {
             self.server
         };
-        let mut builder = ClientConfig::builder(policy)
-            .roots(trusted.roots.clone())
-            .server_name("localhost");
+        let mut builder = ClientConfig::builder(
+            policy,
+            Trust::roots(trusted.roots.clone()).map_err(|e| format!("roots: {e:?}"))?,
+        )
+        .server_name("localhost");
         if let Some(client) = self.client {
             builder = builder.identity(client.own.clone());
         }
@@ -259,7 +261,10 @@ impl Setting<'_> {
         }
         let mut builder = ServerConfig::builder(policy, self.server.own.clone());
         if self.client_auth || self.ending == Ending::NoCertificate {
-            builder = builder.client_auth(ClientAuth::new(self.client_roots.roots.clone(), true));
+            builder = builder.client_auth(
+                ClientAuth::new(self.client_roots.roots.clone(), true)
+                    .map_err(|e| format!("roots: {e:?}"))?,
+            );
         }
         builder.build().map_err(|e| format!("server config: {e:?}"))
     }

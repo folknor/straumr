@@ -146,8 +146,6 @@ use straumr_time::{
 };
 pub use straumr_time::{Socket, TimedSocket};
 
-use straumr_tls::TlsStream;
-
 use crate::{
     AcceptPolicy, ClientHandshake, ServerHandshake,
     close::CloseCode,
@@ -249,16 +247,17 @@ impl<S: Punctual> RefusingIo for By<'_, S> {
 /// [`WebSocket::shutdown`]. Nobody else can implement this, since a stream
 /// that waits on in spite of the deadline would go unnoticed.
 ///
-/// For any other stream there are [`Acceptor`](crate::Acceptor) and
+/// A `TlsStream` is one with the feature `tls` or `dial`. For any other stream there are [`Acceptor`](crate::Acceptor) and
 /// [`WebSocket::from_upgraded`].
 #[diagnostic::on_unimplemented(
     message = "nothing holds `{Self}` to a deadline",
-    note = "put the socket into a `TimedSocket`, and any TLS over that"
+    note = "put the socket into a `TimedSocket`, and any TLS over that",
+    note = "for a `straumr_tls::TlsStream` turn on the feature `tls` of straumr-ws"
 )]
 pub trait Punctual: Read + Write + Sealed {}
 pub(crate) use sealed::Sealed;
 mod sealed {
-    use super::{Read, Socket, TimedSocket, TlsStream, io};
+    use super::{Read, Socket, TimedSocket, io};
 
     pub trait Sealed {
         /// Ends the output of each TLS layer. After a `WouldBlock` it can be called again.
@@ -285,7 +284,8 @@ mod sealed {
         }
     }
 
-    impl<S: super::Punctual> Sealed for TlsStream<S> {
+    #[cfg(feature = "tls")]
+    impl<S: super::Punctual> Sealed for straumr_tls::TlsStream<S> {
         fn say_goodbye(&mut self) -> io::Result<()> {
             self.close()?;
             self.get_mut().say_goodbye()
@@ -299,7 +299,8 @@ mod sealed {
     }
 }
 impl<S: Socket> Punctual for TimedSocket<S> {}
-impl<S: Punctual> Punctual for TlsStream<S> {}
+#[cfg(feature = "tls")]
+impl<S: Punctual> Punctual for straumr_tls::TlsStream<S> {}
 
 // The operations of `By` always complete on the first poll, and it has no
 // cutoff to yield to. No executor or runtime is needed for this

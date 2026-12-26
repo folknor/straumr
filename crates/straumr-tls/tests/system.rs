@@ -11,7 +11,7 @@ use straumr_tls::{
     SystemTrust, TlsStream,
     tls::{
         AlertDescription, CertificateReason, ClientConfig, ClientPolicy, Connection, Error,
-        Identity, ProtocolVersion::*, ServerConfig, ServerPolicy, SigningKey,
+        Identity, ProtocolVersion::*, ServerConfig, ServerPolicy, SigningKey, Trust,
     },
     x509::{Certificate, Time, Validity},
 };
@@ -94,14 +94,13 @@ fn system_handshakes() {
                 ),
             ] {
                 let (port, der, peer) = serve();
-                let trust = test_trust(known.then_some(der));
-                let mut config = ClientConfig::builder(ClientPolicy::public().versions(&[version]))
-                    .server_name(name)
-                    .system_trust(&trust);
+                let mut trust = Trust::system(&test_trust(known.then_some(der)));
                 if exempt {
-                    config = config.dangerously_accept_invalid_hostnames();
+                    trust = trust.dangerously_accept_invalid_hostnames();
                 }
-                let config = config.build().unwrap();
+                let policy = ClientPolicy::public().versions(&[version]);
+                let config = ClientConfig::builder(policy, trust);
+                let config = config.server_name(name).build().unwrap();
                 let socket = Peer::connect(("127.0.0.1", port), LIMIT);
                 match TlsStream::new(socket, Connection::client(&config).unwrap()) {
                     Ok(mut tls) => {
@@ -146,7 +145,7 @@ mod http {
     };
 
     fn trusting(trust: &SystemTrust) -> ClientConfigBuilder {
-        ClientConfig::builder(ClientPolicy::public()).system_trust(trust)
+        ClientConfig::builder(ClientPolicy::public(), Trust::system(trust))
     }
     fn connector(config: ClientConfigBuilder) -> TlsConnector {
         TlsConnector::new(&config.build().unwrap()).unwrap()
@@ -207,7 +206,8 @@ mod http {
                 let (second, der2, peer2) = serve_on("127.0.0.2");
                 let trust = test_trust([der, der2]);
                 let strict = connector(trusting(&trust));
-                let lax = connector(trusting(&trust).dangerously_accept_invalid_hostnames());
+                let lax = Trust::system(&trust).dangerously_accept_invalid_hostnames();
+                let lax = connector(trusting(&trust).trust(lax));
                 assert!(format!("{lax:?}").contains("any_hostname: true"));
                 assert!(format!("{strict:?}").contains("any_hostname: false"));
                 let ask = |connector: &TlsConnector, port| {
@@ -242,8 +242,8 @@ mod http {
         }
         let (port, _, peer) = serve();
         let url = format!("https://localhost:{port}/");
-        let broken = ClientConfig::builder(ClientPolicy::public());
-        let broken = connector(broken.platform_verifier(Arc::new(Broken)));
+        let broken = Trust::platform_verifier(Arc::new(Broken));
+        let broken = connector(ClientConfig::builder(ClientPolicy::public(), broken));
         let error = refusal(get(broken, &url));
         assert!(matches!(error, Error::VerifierUnavailable(_)), "{error:?}");
         assert_eq!(error.certificate(), None);

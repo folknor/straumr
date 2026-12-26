@@ -203,19 +203,17 @@ pub(crate) async fn drive_client(
     mut opening: ClientOpening,
 ) -> Result<(Connection, Option<String>), Error> {
     use io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
-    use straumr_tls::tls::Error as TlsError;
 
     // The server may have answered and closed before the request went out.
-    // An unrelated failure gives no reason to attempt a blocking read.
+    // An unrelated failure gives no reason to attempt a blocking read. The kind decides
+    // alone: a `TlsStream` gives a failure of its own TLS none of these three.
     let sent = send(io, opening.request()).await;
     let mode = match sent {
         Ok(()) => ReadMode::Wait,
+        Err(e) if !matches!(e.kind(), BrokenPipe | ConnectionReset | ConnectionAborted) => {
+            return Err(e.into());
+        }
         Err(e) => {
-            if !matches!(e.kind(), BrokenPipe | ConnectionReset | ConnectionAborted)
-                || TlsError::of(&e).is_some()
-            {
-                return Err(e.into());
-            }
             // The write heard of the end from the system, most likely before
             // the reactor did. Give it a turn before checking for a reply.
             #[cfg(feature = "tokio")]
@@ -239,11 +237,18 @@ pub(crate) async fn drive_client(
     match (mode, reply) {
         (ReadMode::Wait, reply) => reply?,
         (_, Ok(Err(refusal @ Error::Refused(_)))) => Err(refusal),
-        (_, Err(read)) if TlsError::of(&read).and_then(TlsError::peer_alert).is_some() => {
-            Err(read.into())
-        }
+        (_, Err(read)) if ended_by_peer(&read) => Err(read.into()),
         (ReadMode::AfterWriteFailure(write), _) => Err(write.into()),
     }
+}
+
+/// Whether the stream says that the peer gave the reason, as a `TlsStream` does of an alert.
+/// It is asked without naming its type, since anybody may bring one, whatever features this
+/// crate has. The payload itself has to say so. A cause below it can be about another connection.
+fn ended_by_peer(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|payload| straumr_diagnostics::SaidByPeer::marks(payload))
 }
 
 pub(crate) async fn send(io: &mut impl OpeningIo, mut bytes: &[u8]) -> io::Result<()> {

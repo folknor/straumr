@@ -5,7 +5,7 @@ use super::config::ConfigError;
 use super::crypto::SigKind;
 use super::shown::ShownChain;
 use super::signer::HandshakeSigner;
-use super::{CertChain, ProtocolVersion};
+use super::{CertChain, CrlStore, ProtocolVersion};
 use crate::signature_registry::{SignaturePolicy, Use, find_by_tls_scheme};
 use crate::x509::{Certificate, KeyUsageBit};
 use alloc::sync::Arc;
@@ -103,8 +103,8 @@ fn chain_member_in_tls12(cert: &Certificate) -> Result<bool, crate::x509::Error>
     use straumr_crypto::mldsa::ParameterSet;
     let signature = cert.signature_algorithm_oid()?;
     let mut spki = straumr_crypto::der::Reader::new(cert.spki_der()?).read_sequence()?;
-    let subject = straumr_crypto::der::parse_oid(spki.read_sequence()?.read_oid()?)?;
-    Ok(ParameterSet::from_oid(&signature).is_none() && ParameterSet::from_oid(&subject).is_none())
+    let subject = spki.read_sequence()?.read_oid()?;
+    Ok(ParameterSet::from_oid(signature).is_none() && ParameterSet::from_oid(subject).is_none())
 }
 
 impl Identity {
@@ -382,6 +382,101 @@ impl Identity {
     #[cfg(test)]
     pub(crate) fn insists(&self) -> bool {
         self.insists.is_some()
+    }
+}
+
+/// Who a server is, with what it staples to its certificate for clients that ask. The two
+/// go together, so a server that takes another one drops the staples of the one before.
+///
+/// An [`Identity`] is one that staples nothing. To renew a staple start from
+/// [`identity`](Self::identity) again.
+///
+/// ```no_run
+/// use straumr_tls::tls::{ConfigError, ServerConfig, ServerIdentity};
+/// fn renew(server: &ServerConfig, response: Vec<u8>) -> Result<ServerConfig, ConfigError> {
+///     let own = ServerIdentity::new(server.identity().identity().clone());
+///     let own = own.stapled_ocsp_response(response)?;
+///     server.to_builder().identity(own).build()
+/// }
+/// ```
+#[derive(Clone)]
+pub struct ServerIdentity {
+    identity: Identity,
+    ocsp_response: Option<Vec<u8>>,
+    crl: Option<Vec<u8>>,
+}
+
+impl From<Identity> for ServerIdentity {
+    fn from(identity: Identity) -> Self {
+        Self::new(identity)
+    }
+}
+
+impl ServerIdentity {
+    /// With nothing stapled.
+    pub fn new(identity: Identity) -> Self {
+        Self {
+            identity,
+            ocsp_response: None,
+            crl: None,
+        }
+    }
+
+    /// DER bytes of an OCSP response to staple to
+    /// the leaf cert (RFC 6066 §8). The server only emits it when the
+    /// client opted in by sending `status_request` in its ClientHello.
+    ///
+    /// Without any bytes it is [`ConfigError::StapledOcspEmpty`]. Whether it is about the
+    /// leaf, or can be read at all, is not checked. A client that asked for it refuses the
+    /// server if not.
+    pub fn stapled_ocsp_response(mut self, der: Vec<u8>) -> Result<Self, ConfigError> {
+        if der.is_empty() {
+            return Err(ConfigError::StapledOcspEmpty);
+        }
+        self.ocsp_response = Some(der);
+        Ok(self)
+    }
+
+    /// DER bytes of a CRL to staple to the leaf certificate in TLS 1.3, for
+    /// clients that [ask for one](super::ClientConfigBuilder::request_stapled_crl). A server
+    /// for TLS 1.2 alone does not send it.
+    ///
+    /// This refuses a CRL that does not fit the message, that [`CrlStore::add_der`] refuses
+    /// or that has no `nextUpdate`. Whether it fits together with an OCSP response is for the
+    /// `build` of the server to say. Whether clients can use it (its
+    /// issuer, its dates, its signature) is not checked. A client that
+    /// cannot, and has no other usable CRL of that issuer, refuses the
+    /// certificates the issuer signed.
+    pub fn stapled_crl(mut self, der: Vec<u8>) -> Result<Self, ConfigError> {
+        // Size first: it bounds what is parsed.
+        if !super::codec::extension::staples_fit(None, Some(&der)) {
+            return Err(ConfigError::StaplesTooLarge);
+        }
+        let staple = CrlStore::from_staple(&der).map_err(ConfigError::StapledCrl)?;
+        if !staple.is_dated() {
+            return Err(ConfigError::StapledCrlUndated);
+        }
+        self.crl = Some(der);
+        Ok(self)
+    }
+
+    /// The certificate chain and its key.
+    pub fn identity(&self) -> &Identity {
+        &self.identity
+    }
+
+    pub(crate) fn ocsp_response(&self) -> Option<&[u8]> {
+        self.ocsp_response.as_deref()
+    }
+
+    pub(crate) fn crl(&self) -> Option<&[u8]> {
+        self.crl.as_deref()
+    }
+
+    /// Staples whatever it is given, for tests of clients.
+    #[cfg(test)]
+    pub(crate) fn staple_unchecked(&mut self, crl: Option<Vec<u8>>) {
+        self.crl = crl;
     }
 }
 

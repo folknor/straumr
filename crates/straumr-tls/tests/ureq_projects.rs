@@ -9,12 +9,12 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-use straumr_test_support::{Peer, patience};
+use straumr_test_support::{ClosedPort, Peer, patience};
 use straumr_tls::{
     TlsConnector, TlsStream, UreqFailure,
     tls::{
         ClientConfig, ClientPolicy, Connection, Error as TlsError, Identity, NamedGroup,
-        RootCertStore, ServerConfig, ServerPolicy,
+        RootCertStore, ServerConfig, ServerPolicy, Trust,
     },
 };
 use ureq::{
@@ -41,7 +41,7 @@ fn config() -> ConfigBuilder<ureq::typestate::AgentScope> {
 
 /// A connector with nothing but these roots.
 fn trusting(roots: RootCertStore) -> TlsConnector {
-    let config = ClientConfig::builder(ClientPolicy::public()).roots(roots);
+    let config = ClientConfig::builder(ClientPolicy::public(), Trust::roots(roots).unwrap());
     TlsConnector::new(&config.build().unwrap()).unwrap()
 }
 
@@ -1111,6 +1111,18 @@ fn ureq_goes_through_a_socks_proxy() {
     }
 }
 
+/// For a client that is to meet no server, or none that it trusts.
+fn trusting_a_stranger() -> TlsConnector {
+    let validity = straumr_tls::x509::Validity::new(
+        straumr_tls::x509::Time::utc(2024, 1, 1, 0, 0, 0),
+        straumr_tls::x509::Time::utc(2044, 1, 1, 0, 0, 0),
+    );
+    let (root, _) = straumr_tls::x509::Certificate::loopback_server(&validity, &[]).unwrap();
+    let mut roots = RootCertStore::new();
+    roots.add_der(root.to_der().to_vec()).unwrap();
+    trusting(roots)
+}
+
 /// A listener that nobody is to come to, and its address.
 fn unvisited() -> (TcpListener, std::net::SocketAddr) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1154,7 +1166,7 @@ fn ureq_asks_no_proxy_for_a_host_that_cannot_be_verified() {
     for scheme in ["http", "https", "socks5", "socks5h"] {
         let (unused, address) = unvisited();
         let proxy = proxy(scheme, &format!("http://{address}"));
-        let client = trusting(RootCertStore::new()).agent(config().proxy(Some(proxy)).build());
+        let client = trusting_a_stranger().agent(config().proxy(Some(proxy)).build());
         for url in ["https://1.2.3/", "https://0x7f000001/"] {
             let error = client.get(url).call().unwrap_err();
             assert!(
@@ -1168,13 +1180,11 @@ fn ureq_asks_no_proxy_for_a_host_that_cannot_be_verified() {
 
 #[test]
 fn ureq_tells_that_the_proxy_could_not_be_reached() {
-    // The client's end of a connection has its port to itself and takes no other.
-    let (_listener, address) = unvisited();
-    let holder = std::net::TcpStream::connect(address).unwrap();
-    let address = holder.local_addr().unwrap();
+    let closed = ClosedPort::new();
+    let address = closed.address();
     for scheme in ["http", "https", "socks5", "socks5h"] {
         let proxy = proxy(scheme, &format!("http://{address}"));
-        let client = trusting(RootCertStore::new()).agent(config().proxy(Some(proxy)).build());
+        let client = trusting_a_stranger().agent(config().proxy(Some(proxy)).build());
         let error = client.get("https://localhost/").call().unwrap_err();
         assert!(
             matches!(UreqFailure::of(&error), Some(UreqFailure::Connection(e))
@@ -1305,16 +1315,16 @@ fn ureq_projects_errors_and_trust() {
     use straumr_tls::tls::CertificateReason;
     for wrong_name in [false, true] {
         let (url, roots, _, task) = peer(reject_peer);
-        let (url, roots, expected) = if wrong_name {
+        let (url, connector, expected) = if wrong_name {
             (
                 url.replace("localhost", "127.0.0.1"),
-                roots,
+                trusting(roots),
                 CertificateReason::NameMismatch,
             )
         } else {
-            (url, RootCertStore::new(), CertificateReason::SelfSigned)
+            (url, trusting_a_stranger(), CertificateReason::SelfSigned)
         };
-        let error = agent(config().build(), trusting(roots))
+        let error = agent(config().build(), connector)
             .get(url)
             .call()
             .unwrap_err();
@@ -1324,10 +1334,12 @@ fn ureq_projects_errors_and_trust() {
     }
 
     let (url, _, _, task) = peer(ok_peer);
-    let insecure = ClientConfig::builder(ClientPolicy::public())
-        .dangerously_accept_invalid_certificates()
-        .build()
-        .unwrap();
+    let insecure = ClientConfig::builder(
+        ClientPolicy::public(),
+        Trust::dangerously_accept_invalid_certificates(),
+    )
+    .build()
+    .unwrap();
     let insecure = TlsConnector::new(&insecure).unwrap();
     assert_eq!(
         agent(config().build(), insecure)
@@ -1339,10 +1351,9 @@ fn ureq_projects_errors_and_trust() {
     );
     task.join().unwrap();
 
-    let socket = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = socket.local_addr().unwrap();
-    drop(socket);
-    let error = agent(config().build(), trusting(RootCertStore::new()))
+    let closed = ClosedPort::new();
+    let addr = closed.address();
+    let error = agent(config().build(), trusting_a_stranger())
         .get(format!("https://{addr}/"))
         .call()
         .unwrap_err();
@@ -1353,7 +1364,7 @@ fn ureq_projects_errors_and_trust() {
     assert!(matches!(UreqFailure::of(&error), Some(UreqFailure::Io(_))));
 
     // An agent of the connector's own says that it was the connection, or the lookup.
-    let client = trusting(RootCertStore::new()).agent(config().build());
+    let client = trusting_a_stranger().agent(config().build());
     let url = format!("https://{addr}/");
     let error = client.get(&url).call().unwrap_err();
     assert!(
@@ -1362,7 +1373,7 @@ fn ureq_projects_errors_and_trust() {
         "{error:?}"
     );
     let family = config().ip_family(ureq::config::IpFamily::Ipv6Only);
-    let elsewhere = trusting(RootCertStore::new()).agent(family.build());
+    let elsewhere = trusting_a_stranger().agent(family.build());
     let error = elsewhere.get(&url).call().unwrap_err();
     assert!(
         matches!(UreqFailure::of(&error), Some(UreqFailure::Lookup(None))),
@@ -1390,7 +1401,7 @@ fn ureq_projects_linux_roots_with_extra() {
     straumr_test_support::on_test_machine(|| {
         use straumr_tls::SystemTrust;
         let trusted = |system: &SystemTrust| {
-            let config = ClientConfig::builder(ClientPolicy::public()).system_trust(system);
+            let config = ClientConfig::builder(ClientPolicy::public(), Trust::system(system));
             TlsConnector::new(&config.build().unwrap()).unwrap()
         };
         let (url, _, _, task) = peer(reject_peer);

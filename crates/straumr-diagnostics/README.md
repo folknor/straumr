@@ -43,6 +43,13 @@ let _ = straumr_diagnostics::set_observer(|event| {
 [Timeouts and errors](https://github.com/folknor/straumr/blob/main/docs/timeouts-and-errors.md)
 says how these events relate to those of `straumr-server`.
 
+## An error that the peer explains
+
+`SaidByPeer` is no event. An error type returns it from `source()` to say that the other end of
+the connection gave the reason, as `straumr_tls::tls::Error` does for an alert. Then a driver over
+any stream, such as `straumr-ws`, can prefer that to a broken pipe without knowing the type. Give it
+to the errors of a TLS of your own to have the same.
+
 ## License
 
 Dual-licensed under MIT or Apache-2.0, at your option.

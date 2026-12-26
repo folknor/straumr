@@ -16,6 +16,7 @@ use std::{
 use straumr_proxy::{
     ConnectError, ConnectStep, DialError, DialStep, DialTarget, Error, Proxy, ProxyConnector,
     ProxyTlsFault, Resolver, Route, RouteTaken, SocksReply, Target, TimeLimit, TlsPolicy,
+    straumr_tls::tls::Trust,
 };
 use straumr_test_support::{ClosedPort, HandClock, Peer};
 use support::*;
@@ -287,7 +288,7 @@ fn proxy_certificates() {
         );
     }
     assert!(log.lock().unwrap().is_empty());
-    let any = TlsPolicy::dangerously_accept_invalid_certificates();
+    let any = TlsPolicy::with_trust(Trust::dangerously_accept_invalid_certificates());
     let c = through(&[&address]).with_proxy_tls(any);
     talk(&mut c.connect_blocking(&at(origin)).unwrap());
 }
@@ -351,12 +352,14 @@ fn a_deadline_is_judged_by_what_it_interrupted() {
     let (let_go, held) = mpsc::channel();
     let slow = Arc::new(Slow(Arc::clone(&asked), std::sync::Mutex::new(held)));
     let slow = TlsPolicy::custom(move |name, offer| {
-        ClientConfig::builder(ClientPolicy::public())
-            .server_name(name)
-            .alpn(offer.iter().map(|p| p.to_vec()).collect())
-            .platform_verifier(Arc::<Slow>::clone(&slow))
-            .build()
-            .map_err(std::io::Error::other)
+        ClientConfig::builder(
+            ClientPolicy::public(),
+            Trust::platform_verifier(Arc::<Slow>::clone(&slow)),
+        )
+        .server_name(name)
+        .alpn(offer.iter().map(|p| p.to_vec()).collect())
+        .build()
+        .map_err(std::io::Error::other)
     });
     let route = format!("https://localhost:{}", secure.port());
     let clock = HandClock::new();
@@ -679,12 +682,14 @@ fn a_proxy_reached_too_late_is_not_blamed() {
     let late = std::sync::Once::new();
     let policy = TlsPolicy::custom(move |name, offer| {
         late.call_once(|| jump.slip(Duration::from_secs(60)));
-        ClientConfig::builder(ClientPolicy::public())
-            .server_name(name)
-            .alpn(offer.iter().map(|p| p.to_vec()).collect())
-            .platform_verifier(Arc::new(Any))
-            .build()
-            .map_err(std::io::Error::other)
+        ClientConfig::builder(
+            ClientPolicy::public(),
+            Trust::platform_verifier(Arc::new(Any)),
+        )
+        .server_name(name)
+        .alpn(offer.iter().map(|p| p.to_vec()).collect())
+        .build()
+        .map_err(std::io::Error::other)
     });
     let first = format!("https://localhost:{}", first.port());
     let c = through_on(&clock, &[&first, &format!("http://{second}")]).with_proxy_tls(policy);
@@ -704,6 +709,7 @@ fn a_share_spent_before_the_dial_dials_nobody() {
         jump.slip(Duration::from_secs(6));
         straumr_proxy::straumr_tls::tls::ClientConfig::builder(
             straumr_proxy::straumr_tls::tls::ClientPolicy::public(),
+            Trust::dangerously_accept_invalid_certificates(),
         )
         .server_name(name)
         .build()

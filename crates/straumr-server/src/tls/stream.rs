@@ -635,17 +635,19 @@ mod tests {
     #[cfg(feature = "web")]
     #[test]
     fn a_look_does_not_wait_for_a_client_that_takes_nothing() {
-        use straumr_tls::tls::{ClientConfig, ClientPolicy, ProtocolVersion, RootCertStore};
+        use straumr_tls::tls::{ClientConfig, ClientPolicy, ProtocolVersion, RootCertStore, Trust};
         const LONG: Duration = Duration::from_secs(10);
         for version in [ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3] {
             let identity = crate::tls::Identity::self_signed(&["localhost"]).unwrap();
             let mut roots = RootCertStore::new();
             roots.add_pem(&identity.certificate_pem()).unwrap();
-            let client = ClientConfig::builder(ClientPolicy::public().versions(&[version]))
-                .roots(roots)
-                .server_name("localhost")
-                .build()
-                .unwrap();
+            let client = ClientConfig::builder(
+                ClientPolicy::public().versions(&[version]),
+                Trust::roots(roots).unwrap(),
+            )
+            .server_name("localhost")
+            .build()
+            .unwrap();
             let acceptor = crate::tls::Acceptor::new(identity).unwrap();
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();

@@ -416,7 +416,9 @@ lines.on("close",()=>process.exit(0))
         };
         // Not the default policy: with `native-roots` that depends on the root
         // bundle of the host, whose absence can be another failure.
-        let mozilla = TlsPolicy::with_roots(RootCertStore::mozilla());
+        let mozilla = TlsPolicy::with_trust(
+            straumr_tls::tls::Trust::roots(RootCertStore::mozilla()).unwrap(),
+        );
         cfg.connector = Arc::new(Direct(mozilla));
         let refused = BlockingClient::new(cfg.clone()).send(peer.get("/"));
         let alert = |error: Error| {
@@ -424,7 +426,9 @@ lines.on("close",()=>process.exit(0))
             error.tls().unwrap().1.certificate().unwrap().alert()
         };
         assert_eq!(refused.err().map(alert), Some(AlertDescription::UnknownCa));
-        cfg.connector = Arc::new(Direct(TlsPolicy::with_roots(roots.clone())));
+        cfg.connector = Arc::new(Direct(TlsPolicy::with_trust(
+            straumr_tls::tls::Trust::roots(roots.clone()).unwrap(),
+        )));
         let c = BlockingClient::new(cfg.clone());
         let wrong = c.send(Request::get("https://wrong.invalid/").unwrap());
         assert_eq!(

@@ -5,7 +5,7 @@ use crate::tls::codec::write_record;
 use crate::tls::limits::{MAX_HS_PEEK, MAX_QUIET_MESSAGES};
 use crate::tls::pair::drive_pair;
 use crate::tls::{
-    ClientHelloPeeker, ClientPolicy, ContentType, Identity, ServerPolicy, SigningKey,
+    ClientHelloPeeker, ClientPolicy, ContentType, Identity, ServerPolicy, SigningKey, Trust,
 };
 use crate::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
 use AlertDescription as A;
@@ -30,9 +30,11 @@ fn server(versions: &[ProtocolVersion]) -> Connection {
 }
 
 fn client(versions: &[ProtocolVersion]) -> Connection {
-    let config = ClientConfig::builder(ClientPolicy::public().versions(versions))
-        .server_name("opening.example")
-        .dangerously_accept_invalid_certificates();
+    let config = ClientConfig::builder(
+        ClientPolicy::public().versions(versions),
+        Trust::dangerously_accept_invalid_certificates(),
+    )
+    .server_name("opening.example");
     Connection::client(&config.build().unwrap()).unwrap()
 }
 
@@ -230,7 +232,8 @@ fn nothing_follows_a_goodbye_before_the_hello() {
 #[test]
 fn a_version_is_known_beside_a_refusal_in_the_same_read() {
     for whole in [true, false] {
-        let config = ClientConfig::builder(ClientPolicy::public()).server_name("opening.example");
+        let config = ClientConfig::builder(ClientPolicy::public(), Trust::in_a_stranger())
+            .server_name("opening.example");
         let mut client = Connection::client(&config.build().unwrap()).unwrap();
         let mut server = server(BOTH);
         server.feed(&client.pop()).unwrap();

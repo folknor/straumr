@@ -6,8 +6,13 @@
 //! Events can include numeric protocol codes. They carry no peer-provided
 //! text, credentials, URLs, paths, message bodies, or raw errors. The one file
 //! they name is a source file of straumr's own, in [`Event::HttpInvariant`].
+//!
+//! Beside the events there is [`SaidByPeer`], by which an error says that the peer gave
+//! its reason to a crate that does not know its type.
 #![forbid(unsafe_code)]
 
+mod peer;
+pub use peer::SaidByPeer;
 mod thread;
 #[doc(hidden)]
 pub use thread::NamedThread;

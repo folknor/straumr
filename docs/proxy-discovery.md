@@ -511,7 +511,7 @@ nothing, and sends a wrong password every time.
   `SystemTrust::new()`, and the next call tries again. Where the trust is an installed
   bundle, the first one that could be read is kept. To read it again, pass a new policy
   to `ProxyConnector::shared().with_tls(policy)`.
-- `HttpConnector::shared_without_roots()` is that connector trusting nobody, for a
+- `HttpConnector::shared_without_roots()` is that connector without TLS, for a
   program that goes on with plain `http://` when there are no certificates.
 - `ProxyConnector::new(resolver)` has a memory of its own, which its clones share.
   `with_network` begins a new memory on the same resolver.

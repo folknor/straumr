@@ -69,7 +69,7 @@ features = [
     "straumr-tls/webpki-roots", "straumr-tls/native-roots",
     "straumr-tls/system-trust", "straumr-tls/tokio",
     "straumr-tls/futures-io", "straumr-tls/public-suffix",
-    "straumr-ws/tokio", "straumr-ws/dial", "straumr-ws/webpki-roots",
+    "straumr-ws/tokio", "straumr-ws/tls", "straumr-ws/dial", "straumr-ws/webpki-roots",
     "straumr-ws/native-roots", "straumr-ws/system-trust",
     "straumr-ws/public-suffix",
 ]
@@ -124,7 +124,7 @@ features = [
     "straumr-tls/webpki-roots", "straumr-tls/native-roots",
     "straumr-tls/system-trust", "straumr-tls/tokio",
     "straumr-tls/futures-io", "straumr-tls/public-suffix",
-    "straumr-ws/tokio", "straumr-ws/dial", "straumr-ws/webpki-roots",
+    "straumr-ws/tokio", "straumr-ws/tls", "straumr-ws/dial", "straumr-ws/webpki-roots",
     "straumr-ws/native-roots", "straumr-ws/system-trust",
     "straumr-ws/public-suffix",
 ]
@@ -374,12 +374,12 @@ message = "keep state derived together in one type and fail with an Error, not a
 
 # Every object identifier is in one of two tables, those of algorithms and keys in straumr-crypto
 # and those that only certificates know in straumr-tls, so that a wrong arc has one place to be and a
-# reader one place to look. This goes by the forms in which one is declared or encoded.
-# An array of numbers anywhere else is none of its business, and tests write arcs out,
-# since they check the table too.
+# reader one place to look. A known identifier is written with the macro `oid!`, or out of
+# numbers or bytes in brackets, and this goes by both. Tests write arcs out, since they check
+# the table too.
 [[textlint]]
 name = "oid-owner"
-pattern = '&(?:.static )?\[u64\]\s*=\s*&?\[\s*[0-2]\s*,\s*[0-9]|\[u64;[^\]]*\]\s*=\s*\[\s*[12]\s*,\s*[0-9]|\[&(?:.static )?\[u64\];[^\]]*\]\s*=\s*\[\s*&\[|\b(?:oid_tlv|encode_oid_arcs|algorithm_identifier|from_static)\(\s*&\[\s*[0-2]\s*,'
+pattern = '\boid\s*!\s*[(\[{]|\b(?:from_body|from_arcs|body_of)\s*\(\s*&\s*\[|\btag::OID\s*,\s*&\s*\['
 require_live_paths = true
 paths = ["crates/straumr-crypto/src/**/*.rs", "crates/straumr-tls/src/**/*.rs"]
 exclude = ["crates/straumr-crypto/src/algorithm_oid.rs", "crates/straumr-tls/src/x509/oid.rs"]
@@ -495,6 +495,20 @@ packages = ["straumr-server"]
 features = ["stub"]
 no_default_features = true
 
+# Everything of the WebSocket that needs no TLS. The rule below keeps TLS and the names of
+# hosts out of it, which no build of its tests would show: they bring a TLS of their own.
+[[lint_sweep]]
+name = "ws-without-tls"
+packages = ["straumr-ws"]
+features = ["tokio", "webpki-roots", "native-roots", "system-trust", "public-suffix"]
+
+[[dependency_rule]]
+name = "ws-without-tls"
+sweep = "ws-without-tls"
+from = "straumr-ws"
+forbid = ["straumr-tls", "straumr-http", "idna", "icu_normalizer", "icu_properties"]
+kinds = ["normal", "build"]
+
 # Every published crate with its own features alone. In the other sweeps a member
 # can use a feature of a dependency that only another member, or its tests, turns
 # on. A crate's own tests can still hide one here, and `[member_check]` finds that
@@ -587,7 +601,7 @@ features = [
     "straumr-tls/webpki-roots", "straumr-tls/native-roots",
     "straumr-tls/system-trust", "straumr-tls/tokio",
     "straumr-tls/futures-io", "straumr-tls/public-suffix",
-    "straumr-ws/tokio", "straumr-ws/dial", "straumr-ws/webpki-roots",
+    "straumr-ws/tokio", "straumr-ws/tls", "straumr-ws/dial", "straumr-ws/webpki-roots",
     "straumr-ws/native-roots", "straumr-ws/system-trust",
     "straumr-ws/public-suffix",
 ]
@@ -649,7 +663,7 @@ features = [
     "straumr-tls/webpki-roots", "straumr-tls/native-roots",
     "straumr-tls/system-trust", "straumr-tls/tokio",
     "straumr-tls/futures-io", "straumr-tls/public-suffix",
-    "straumr-ws/tokio", "straumr-ws/dial", "straumr-ws/webpki-roots",
+    "straumr-ws/tokio", "straumr-ws/tls", "straumr-ws/dial", "straumr-ws/webpki-roots",
     "straumr-ws/native-roots", "straumr-ws/system-trust",
     "straumr-ws/public-suffix",
 ]

@@ -89,12 +89,14 @@ fn server_external_signing_round_trips() {
     .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
     .build()
     .unwrap();
-    let client_cfg = ClientConfig::builder(ClientPolicy::public())
-        .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
-        .dangerously_accept_invalid_certificates()
-        .server_name("ext.example")
-        .build()
-        .unwrap();
+    let client_cfg = ClientConfig::builder(
+        ClientPolicy::public(),
+        Trust::dangerously_accept_invalid_certificates(),
+    )
+    .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
+    .server_name("ext.example")
+    .build()
+    .unwrap();
 
     let mut server = Connection::server(&server_cfg);
     let mut client = Connection::client(&client_cfg).unwrap();
@@ -157,18 +159,20 @@ fn server_external_signing_rejects_disjoint_schemes() {
     .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
     .build()
     .unwrap();
-    let client_cfg = ClientConfig::builder(ClientPolicy::public())
-        .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
-        .policy(|p| {
-            p.with_signatures(
-                crate::signature_registry::SignaturePolicy::empty()
-                    .permit(crate::signature_registry::AlgorithmId::EcdsaP384Sha384),
-            )
-        })
-        .dangerously_accept_invalid_certificates()
-        .server_name("ext.example")
-        .build()
-        .unwrap();
+    let client_cfg = ClientConfig::builder(
+        ClientPolicy::public(),
+        Trust::dangerously_accept_invalid_certificates(),
+    )
+    .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
+    .policy(|p| {
+        p.with_signatures(
+            crate::signature_registry::SignaturePolicy::empty()
+                .permit(crate::signature_registry::AlgorithmId::EcdsaP384Sha384),
+        )
+    })
+    .server_name("ext.example")
+    .build()
+    .unwrap();
     let mut server = Connection::server(&server_cfg);
     let mut client = Connection::client(&client_cfg).unwrap();
 
@@ -203,12 +207,14 @@ fn drive_with_local_signer_completes_without_signer_step() {
     .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
     .build()
     .unwrap();
-    let client_cfg = ClientConfig::builder(ClientPolicy::public())
-        .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
-        .dangerously_accept_invalid_certificates()
-        .server_name("ext.example")
-        .build()
-        .unwrap();
+    let client_cfg = ClientConfig::builder(
+        ClientPolicy::public(),
+        Trust::dangerously_accept_invalid_certificates(),
+    )
+    .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
+    .server_name("ext.example")
+    .build()
+    .unwrap();
 
     let mut server = Connection::server(&server_cfg);
     let mut client = Connection::client(&client_cfg).unwrap();
@@ -373,12 +379,14 @@ fn drive_with_device_signer_round_trips() {
     .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
     .build()
     .unwrap();
-    let client_cfg = ClientConfig::builder(ClientPolicy::public())
-        .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
-        .dangerously_accept_invalid_certificates()
-        .server_name("ext.example")
-        .build()
-        .unwrap();
+    let client_cfg = ClientConfig::builder(
+        ClientPolicy::public(),
+        Trust::dangerously_accept_invalid_certificates(),
+    )
+    .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
+    .server_name("ext.example")
+    .build()
+    .unwrap();
 
     let mut server = Connection::server(&server_cfg);
     let mut client = Connection::client(&client_cfg).unwrap();

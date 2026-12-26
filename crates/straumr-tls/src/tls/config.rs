@@ -10,134 +10,18 @@ use alloc::vec::Vec;
 
 use super::connection::translate::{ClientEngines, ServerEngines};
 use super::groups::NamedGroup;
-use super::identity::Identity;
+use super::identity::{Identity, ServerIdentity};
 use super::keylog::KeyLog;
-use super::pki::{CrlStore, IssuerPolicy, RootCertStore};
+use super::pki::{CrlStore, IssuerPolicy};
 use super::plan::{ClientPlan, ServerPlan};
 use super::policy::{ClientPolicy, Offer, PolicySetting, Resolved, ServerPolicy};
+pub(crate) use super::trust::{ChainStatus, NameCheck};
+use super::trust::{ClientAuth, ServerAuth, Trust};
 use super::version::ProtocolVersion;
 use crate::tls::SupportedCipherSuite;
 use crate::x509::Time;
 use straumr_crypto::rng::EntropySource;
 use straumr_diagnostics::TlsRole;
-
-/// Client-authentication policy for a server (mTLS).
-#[derive(Clone)]
-#[non_exhaustive]
-pub struct ClientAuth {
-    /// Trust anchors for verifying the peer's chain.
-    pub roots: RootCertStore,
-    /// When `true`, a missing client certificate causes `certificate_required`
-    /// in TLS 1.3 and `handshake_failure` in TLS 1.2. When `false`, anonymous
-    /// clients are allowed.
-    pub required: bool,
-}
-
-impl ClientAuth {
-    /// Construct a [`ClientAuth`] policy from a trust store and a
-    /// `required` flag (see the field for semantics). Cross-crate-friendly
-    /// alternative to literal construction, which is forbidden by
-    /// `#[non_exhaustive]`.
-    pub fn new(roots: RootCertStore, required: bool) -> Self {
-        Self { roots, required }
-    }
-}
-
-/// Whether a server certificate must be for the name the client asked for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum NameCheck {
-    Required,
-    /// Set by [`ClientConfigBuilder::dangerously_accept_invalid_hostnames`] alone.
-    Exempt,
-}
-
-#[derive(Clone)]
-pub(crate) enum ServerAuth {
-    Builtin(NameCheck),
-    Dangerous,
-    Platform(PlatformVerifier, NameCheck),
-}
-
-/// Who decides about a server in place of the built-in path check.
-#[derive(Clone)]
-pub(crate) enum PlatformVerifier {
-    /// A verifier of the caller's, which gives its verdict and no more.
-    Opaque(Arc<dyn CertificateVerifier>),
-    /// The verifier of this machine, which also says what path it chose.
-    #[cfg(feature = "system-trust")]
-    System(Arc<dyn PathVerifier>),
-}
-
-impl PlatformVerifier {
-    /// Whether the rules for the issuers of a path can be applied to its verdict.
-    fn tells_the_path(&self) -> bool {
-        match self {
-            Self::Opaque(_) => false,
-            #[cfg(feature = "system-trust")]
-            Self::System(_) => true,
-        }
-    }
-}
-
-/// A verifier that tells what its acceptance rests on.
-#[cfg(feature = "system-trust")]
-pub(crate) trait PathVerifier: Send + Sync {
-    /// The path of a server that is accepted. It is one chain of certificates from
-    /// the server's up to a trust anchor, each followed by its issuer. More chains
-    /// follow if the anchor is trusted because of another one, see
-    /// `CERT_CHAIN_CONTEXT` of Windows.
-    fn accepted_path(
-        &self,
-        peer: &PeerCertificates<'_>,
-    ) -> Result<Vec<Vec<Vec<u8>>>, super::VerifierError>;
-
-    /// Whether the caller supplied this very certificate as a root. Only then may a
-    /// server show one that says CA: it is trusted as itself.
-    fn supplied(&self, _cert: &[u8]) -> bool {
-        false
-    }
-}
-
-impl Default for ServerAuth {
-    fn default() -> Self {
-        Self::Builtin(NameCheck::Required)
-    }
-}
-
-impl ServerAuth {
-    /// The same trust without the name. From `Dangerous` this is the
-    /// built-in check: the later, narrower choice replaces the earlier one.
-    pub(crate) fn exempt_name(self) -> Self {
-        match self {
-            Self::Builtin(_) | Self::Dangerous => Self::Builtin(NameCheck::Exempt),
-            Self::Platform(verifier, _) => Self::Platform(verifier, NameCheck::Exempt),
-        }
-    }
-    pub(crate) fn name_check(&self) -> NameCheck {
-        match self {
-            Self::Builtin(name) | Self::Platform(_, name) => *name,
-            // Nothing is checked, but nobody asked for the exemption either.
-            Self::Dangerous => NameCheck::Required,
-        }
-    }
-    pub(crate) fn requires_name(&self) -> bool {
-        !matches!(self, Self::Dangerous)
-    }
-    pub(crate) fn chain_status(&self) -> ChainStatus {
-        match self {
-            Self::Builtin(_) => ChainStatus::Verified,
-            Self::Dangerous | Self::Platform(..) => ChainStatus::Unchecked,
-        }
-    }
-}
-
-/// Whether the built-in path check applies. Platform verification runs
-/// separately.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ChainStatus {
-    Verified,
-    Unchecked,
-}
 
 /// Supplies the time certificates are checked at.
 pub trait Clock: Send + Sync {
@@ -202,22 +86,28 @@ impl Common {
         }
         Ok(())
     }
+
+    /// The last thing that is asked, of whichever role. It is not asked for any bytes.
+    fn entropy(&self) -> Result<Arc<dyn EntropySource>, ConfigError> {
+        self.rng.clone().ok_or(ConfigError::MissingEntropySource)
+    }
 }
 
-/// What a client was asked to be.
+/// What a client was asked to be, but for whom it trusts.
 #[derive(Clone)]
 pub(crate) struct ClientSettings {
     pub(crate) policy: ClientPolicy,
     pub(crate) common: Common,
     pub(crate) identity: Option<Identity>,
-    pub(crate) roots: RootCertStore,
-    pub(crate) server_auth: ServerAuth,
     pub(crate) request_stapled_crl: bool,
 }
 
+type Settled<Plan> = (Resolved<Plan>, Arc<dyn EntropySource>);
+
 impl ClientSettings {
-    /// What comes of it, or why nothing can.
-    fn resolve(&self) -> Result<Resolved<ClientPlan>, ConfigError> {
+    /// What comes of it, or why nothing can. `None` is the built-in verification with roots
+    /// that are still to come, which goes with everything.
+    fn resolve(&self, trust: Option<&Trust>) -> Result<Settled<ClientPlan>, ConfigError> {
         let private = self.policy.is_private();
         let resolved = self.policy.resolve(self.identity.as_ref())?;
         self.common.check(private)?;
@@ -225,7 +115,9 @@ impl ClientSettings {
         if !super::codec::extension::alpn_fits(&self.common.alpn_protocols) {
             return Err(ConfigError::Alpn);
         }
-        self.check_trust(private, &resolved)?;
+        if let Some(trust) = trust {
+            self.check_trust(trust.auth(), private, &resolved)?;
+        }
         let plan = &resolved.plan;
         let old = plan.versions != Versions::Tls13;
         let baseline = plan.groups.contains(&NamedGroup::Secp256r1)
@@ -235,34 +127,32 @@ impl ClientSettings {
         if old && !baseline && self.common.alpn_protocols.iter().any(|p| p == H2) {
             return Err(ConfigError::Http2NeedsTls13);
         }
-        Ok(resolved)
+        Ok((resolved, self.common.entropy()?))
     }
 
     /// Trust is chosen apart from the algorithms, and not every choice can enforce them.
     fn check_trust(
         &self,
+        auth: &ServerAuth,
         private: bool,
         resolved: &Resolved<ClientPlan>,
     ) -> Result<(), ConfigError> {
         if private {
-            let unchecked = match self.server_auth {
+            let unchecked = match auth {
                 ServerAuth::Dangerous => Some(PolicySetting::UncheckedCertificates),
-                ServerAuth::Builtin(NameCheck::Exempt)
-                | ServerAuth::Platform(_, NameCheck::Exempt) => Some(PolicySetting::UncheckedNames),
-                ServerAuth::Builtin(NameCheck::Required)
-                | ServerAuth::Platform(_, NameCheck::Required) => None,
+                ServerAuth::Builtin { names, .. } | ServerAuth::Platform { names, .. } => {
+                    (*names == NameCheck::Exempt).then_some(PolicySetting::UncheckedNames)
+                }
             };
             if let Some(setting) = unchecked {
                 return Err(ConfigError::NotInProfile(setting));
             }
         }
-        let ServerAuth::Platform(verifier, _) = &self.server_auth else {
+        let ServerAuth::Platform { verifier, .. } = auth else {
             return Ok(());
         };
         let common = &self.common;
         let conflict = common.certificate_verifier.is_some()
-            || !self.roots.is_empty()
-            || self.roots.distrusts_any()
             || !common.crls.is_empty()
             || common.verification_time.is_some()
             // It decides about the algorithms of the chain and is not told of others.
@@ -285,10 +175,8 @@ pub(crate) use crate::ALPN_H2 as H2;
 pub(crate) struct ServerSettings {
     pub(crate) policy: ServerPolicy,
     pub(crate) common: Common,
-    pub(crate) identity: Identity,
+    pub(crate) identity: ServerIdentity,
     pub(crate) client_auth: Option<ClientAuth>,
-    pub(crate) stapled_crl: Option<Vec<u8>>,
-    pub(crate) stapled_ocsp_response: Option<Vec<u8>>,
     /// What a TLS 1.3 server staples on each certificate of its chain besides
     /// that, for tests of clients: this server staples on the leaf alone.
     #[cfg(test)]
@@ -299,28 +187,22 @@ pub(crate) struct ServerSettings {
 }
 
 impl ServerSettings {
-    fn resolve(&self) -> Result<Resolved<ServerPlan>, ConfigError> {
-        let resolved = self.policy.resolve(&self.identity)?;
+    fn resolve(&self) -> Result<Settled<ServerPlan>, ConfigError> {
+        let resolved = self.policy.resolve(self.identity.identity())?;
         self.common.check(self.policy.is_private())?;
-        #[cfg(test)]
-        if self.unchecked_staples {
-            return Ok(resolved);
-        }
         self.check_staples(resolved.plan.versions)?;
-        Ok(resolved)
+        Ok((resolved, self.common.entropy()?))
     }
 
     /// The clients that ask would refuse the server over a staple that they cannot read.
+    /// Whether each can be read by itself was settled when the identity was given it.
     fn check_staples(&self, versions: Versions) -> Result<(), ConfigError> {
-        let (ocsp, crl) = (
-            self.stapled_ocsp_response.as_deref(),
-            self.stapled_crl.as_deref(),
-        );
-        if ocsp.is_some_and(<[u8]>::is_empty) {
-            return Err(ConfigError::StapledOcspEmpty);
+        #[cfg(test)]
+        if self.unchecked_staples {
+            return Ok(());
         }
-        // Size first: it bounds what is parsed.
         use super::codec::extension::{staples_fit, status_fits};
+        let (ocsp, crl) = (self.identity.ocsp_response(), self.identity.crl());
         let fits = if versions == Versions::Tls12 {
             status_fits(ocsp)
         } else {
@@ -328,14 +210,6 @@ impl ServerSettings {
         };
         if !fits {
             return Err(ConfigError::StaplesTooLarge);
-        }
-        if versions != Versions::Tls12
-            && let Some(crl) = crl
-        {
-            let staple = CrlStore::from_staple(crl).map_err(ConfigError::StapledCrl)?;
-            if !staple.is_dated() {
-                return Err(ConfigError::StapledCrlUndated);
-            }
         }
         Ok(())
     }
@@ -346,6 +220,7 @@ impl ServerSettings {
 #[derive(Clone)]
 pub struct ClientConfig {
     pub(crate) settings: Arc<ClientSettings>,
+    pub(crate) trust: Trust,
     pub(crate) server_name: Option<super::ReferenceName>,
     pub(crate) engines: Arc<ClientEngines>,
 }
@@ -404,23 +279,14 @@ impl core::fmt::Debug for ClientConfig {
             policy,
             common,
             identity,
-            roots,
-            server_auth,
             request_stapled_crl,
         } = self.settings.as_ref();
-        let (auth, checks_name) = match server_auth {
-            ServerAuth::Builtin(check) => ("builtin", matches!(check, NameCheck::Required)),
-            ServerAuth::Platform(_, check) => ("platform", matches!(check, NameCheck::Required)),
-            ServerAuth::Dangerous => ("disabled", false),
-        };
         f.debug_struct("ClientConfig")
             .field("common", common)
             .field("private_policy", &policy.is_private())
             .field("server_name", &self.server_name.is_some())
             .field("identity", &identity.is_some())
-            .field("roots", &!roots.is_empty())
-            .field("server_auth", &auth)
-            .field("checks_name", &checks_name)
+            .field("trust", &self.trust)
             .field("request_stapled_crl", request_stapled_crl)
             .finish()
     }
@@ -431,10 +297,8 @@ impl core::fmt::Debug for ServerConfig {
         let ServerSettings {
             policy,
             common,
-            identity: _,
+            identity,
             client_auth,
-            stapled_crl,
-            stapled_ocsp_response,
             #[cfg(test)]
                 chain_ocsp_responses: _,
             #[cfg(test)]
@@ -445,8 +309,8 @@ impl core::fmt::Debug for ServerConfig {
             .field("private_policy", &policy.is_private())
             .field("identity", &true)
             .field("client_auth", &client_auth.is_some())
-            .field("stapled_crl", &stapled_crl.is_some())
-            .field("stapled_ocsp_response", &stapled_ocsp_response.is_some())
+            .field("stapled_crl", &identity.crl().is_some())
+            .field("stapled_ocsp_response", &identity.ocsp_response().is_some())
             .finish()
     }
 }
@@ -457,18 +321,39 @@ impl ClientConfig {
         self.settings.common.key_log.is_some()
     }
 
-    /// A client that permits what `policy` does and trusts nobody yet. The policy stays,
-    /// here and in what [`to_builder`](Self::to_builder) makes of the result.
-    pub fn builder(policy: ClientPolicy) -> ClientConfigBuilder {
+    /// A client that permits what `policy` does and decides about servers as `trust` says.
+    /// The policy stays, here and in what [`to_builder`](Self::to_builder) makes of the
+    /// result.
+    pub fn builder(policy: ClientPolicy, trust: Trust) -> ClientConfigBuilder {
+        Self::builder_without_trust(policy).trust(trust)
+    }
+
+    /// A builder that can be [checked](ClientConfigBuilder::check) and not built, for
+    /// settings that are known before the roots are. Loading those can take time or fail.
+    ///
+    /// ```
+    /// use straumr_tls::tls::{ClientConfig, ClientPolicy, ConfigError, PolicySetting};
+    /// let settings = ClientConfig::builder_without_trust(ClientPolicy::private());
+    /// settings.check()?;
+    /// let refused = settings.require_extended_master_secret(false).check();
+    /// let setting = PolicySetting::ExtendedMasterSecret;
+    /// assert_eq!(refused, Err(ConfigError::NotInProfile(setting)));
+    /// # Ok::<(), ConfigError>(())
+    /// ```
+    ///
+    /// ```compile_fail,E0599
+    /// # use straumr_tls::tls::{ClientConfig, ClientPolicy};
+    /// ClientConfig::builder_without_trust(ClientPolicy::public()).build();
+    /// ```
+    pub fn builder_without_trust(policy: ClientPolicy) -> ClientConfigBuilder<NoTrustYet> {
         ClientConfigBuilder {
             settings: ClientSettings {
                 policy,
                 common: Common::default(),
                 identity: None,
-                roots: RootCertStore::new(),
-                server_auth: ServerAuth::default(),
                 request_stapled_crl: false,
             },
+            trust: NoTrustYet(()),
             server_name: None,
             pending_name: None,
         }
@@ -479,9 +364,15 @@ impl ClientConfig {
     pub fn to_builder(&self) -> ClientConfigBuilder {
         ClientConfigBuilder {
             settings: (*self.settings).clone(),
+            trust: self.trust.clone(),
             server_name: self.server_name.clone(),
             pending_name: None,
         }
+    }
+
+    /// How it decides about servers.
+    pub fn trust(&self) -> &Trust {
+        &self.trust
     }
 
     /// The reference identity used for this connection, if one was configured.
@@ -517,8 +408,8 @@ impl ClientConfig {
 
     /// What the built-in verification checks a server against. `None` where it
     /// does not judge servers: under
-    /// [`ClientConfigBuilder::platform_verifier`] and
-    /// [`ClientConfigBuilder::dangerously_accept_invalid_certificates`].
+    /// [`Trust::platform_verifier`] and
+    /// [`Trust::dangerously_accept_invalid_certificates`].
     ///
     /// The policy holds no time and no name. A pinned
     /// [`ClientConfigBuilder::verification_time`], a hostname exemption and an
@@ -572,17 +463,18 @@ impl ServerConfig {
     }
 
     /// A server that permits what `policy` does, is `identity` and asks for no client
-    /// certificates. The policy stays, here and in what
+    /// certificates. An [`Identity`] will do, or a [`ServerIdentity`] with something stapled. The policy stays, here and in what
     /// [`to_builder`](Self::to_builder) makes of the result.
-    pub fn builder(policy: ServerPolicy, identity: Identity) -> ServerConfigBuilder {
+    pub fn builder(
+        policy: ServerPolicy,
+        identity: impl Into<ServerIdentity>,
+    ) -> ServerConfigBuilder {
         ServerConfigBuilder {
             settings: ServerSettings {
                 policy,
                 common: Common::default(),
-                identity,
+                identity: identity.into(),
                 client_auth: None,
-                stapled_crl: None,
-                stapled_ocsp_response: None,
                 #[cfg(test)]
                 chain_ocsp_responses: Vec::new(),
                 #[cfg(test)]
@@ -608,8 +500,8 @@ impl ServerConfig {
         Some(common.policy_over(&auth.roots))
     }
 
-    /// Who the server is.
-    pub fn identity(&self) -> &Identity {
+    /// Who the server is, with what it staples.
+    pub fn identity(&self) -> &ServerIdentity {
         &self.settings.identity
     }
 
@@ -618,7 +510,7 @@ impl ServerConfig {
     /// every TLS 1.3 handshake. A [`TlsStream`](crate::TlsStream) does not, so whoever
     /// accepts for one asks this first.
     pub fn check_automatic_signing(&self) -> Result<(), ConfigError> {
-        self.settings.identity.check_automatic()
+        self.settings.identity.identity().check_automatic()
     }
 
     /// The configured ALPN protocols, in preference order. An empty list
@@ -650,7 +542,7 @@ impl ServerConfig {
 ///
 /// The verifier can only reject: a chain the built-in verification refused
 /// fails before it is called (with that failure's own alert), so it cannot
-/// override a rejection. Use [`ClientConfigBuilder::platform_verifier`] to delegate server trust.
+/// override a rejection. Use [`Trust::platform_verifier`] to delegate server trust.
 ///
 /// [`VerifierError::Refused`]: super::VerifierError::Refused
 /// [`VerifierError::Unavailable`]: super::VerifierError::Unavailable
@@ -685,7 +577,7 @@ pub enum CertificateVerification {
     /// The built-in verification accepted the chain (trust anchor, validity,
     /// revocation), and no name was compared: the chain is a client's, or
     /// the configuration
-    /// [accepts any name](ClientConfigBuilder::dangerously_accept_invalid_hostnames).
+    /// [accepts any name](Trust::dangerously_accept_invalid_hostnames).
     Chain,
     /// The built-in verification accepted the chain, and the certificate is
     /// for the server name.
@@ -736,7 +628,7 @@ impl<'a> PeerCertificates<'a> {
     }
 
     /// The configuration
-    /// [accepts a certificate for another name](ClientConfigBuilder::dangerously_accept_invalid_hostnames).
+    /// [accepts a certificate for another name](Trust::dangerously_accept_invalid_hostnames).
     /// A verifier that compares the name itself should then not refuse for
     /// that, and only for that. A request, not a finding: it says nothing
     /// about whether the name matches. Always `false` for client
@@ -802,7 +694,7 @@ impl<'a> PeerCertificates<'a> {
     ///
     /// The name is left out only where the handshake's own configuration
     /// [exempts it](Self::name_exempt()). Disabling verification does not, so
-    /// under [`ClientConfigBuilder::dangerously_accept_invalid_certificates`] this
+    /// under [`Trust::dangerously_accept_invalid_certificates`] this
     /// compares it.
     ///
     /// Fails with [`Error::InappropriateState`](super::Error::InappropriateState)
@@ -903,12 +795,16 @@ impl Versions {
 /// none.
 ///
 /// It comes from the `build` of [`ClientConfigBuilder`] and [`ServerConfigBuilder`],
-/// [`ClientPolicy::offer`], [`Identity::new`], [`Identity::with_signer`],
+/// [`ClientPolicy::offer`], [`Trust::roots`], [`ClientAuth::new`], [`Identity::new`],
+/// [`Identity::with_signer`], what a [`ServerIdentity`] is given to staple,
 /// [`ClientConfig::check_automatic_signing`], the ureq connector and
 /// [`RecordSizeLimit::new`]. A connection cannot fail for any of it.
 #[derive(Clone, PartialEq, Eq, Debug)]
 #[non_exhaustive]
 pub enum ConfigError {
+    /// The [`RootCertStore`](super::RootCertStore) holds no certificate, so no peer could be
+    /// trusted by it. The file with the roots may have been empty, or they were never added.
+    NoTrust,
     /// The reference identity is neither a DNS name nor an IP address.
     InvalidServerName,
     /// The policy leaves no usable group for the enabled versions.
@@ -944,19 +840,19 @@ pub enum ConfigError {
     /// A record limit outside the RFC 8449 bounds.
     RecordSizeLimit,
     /// The platform or a verifier of the caller's decides about servers, and something else
-    /// that decides trust is also configured: roots, distrust entries, CRLs, a
+    /// that decides trust is also configured: CRLs, a
     /// pinned verification time, a policy that permits other signatures on certificates
     /// than the public profile, a certificate verifier or, where TLS 1.3 is
     /// offered, a request for a stapled CRL. An [`IssuerPolicy`] that refuses anything is
     /// one too, except beside `SystemTrust`, which applies it.
     PlatformVerifierConflict,
-    /// [`ServerConfigBuilder::stapled_crl`] is no CRL a client of this crate would
+    /// [`ServerIdentity::stapled_crl`] is no CRL a client of this crate would
     /// read, and why not.
     StapledCrl(super::StoreError),
-    /// [`ServerConfigBuilder::stapled_crl`] has no `nextUpdate`. It can revoke,
+    /// [`ServerIdentity::stapled_crl`] has no `nextUpdate`. It can revoke,
     /// but tells no client that the server's certificate is good.
     StapledCrlUndated,
-    /// [`ServerConfigBuilder::stapled_ocsp_response`] has no bytes.
+    /// [`ServerIdentity::stapled_ocsp_response`] has no bytes.
     StapledOcspEmpty,
     /// The stapled CRL and OCSP response do not fit into the leaf's extensions
     /// in a TLS 1.3 `Certificate` message: 65535 bytes, with 4 bytes of
@@ -1009,6 +905,7 @@ pub enum ConfigError {
 impl core::fmt::Display for ConfigError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let text = match self {
+            ConfigError::NoTrust => "there is no root certificate to trust a peer by",
             ConfigError::StapledCrl(_) => "stapled_crl cannot be used",
             ConfigError::StapledCrlUndated => "stapled_crl does not say when it expires",
             ConfigError::StapledOcspEmpty => "the stapled OCSP response is empty",
@@ -1086,17 +983,21 @@ impl core::error::Error for ConfigError {
     }
 }
 
-/// Sets what a [`ClientConfig`] is made of.
+/// Sets what a [`ClientConfig`] is made of. The algorithms are those of the policy.
 ///
-/// Trust is a choice of its own: [`roots`](Self::roots) for the built-in verification,
-/// `system_trust` or [`platform_verifier`](Self::platform_verifier). The algorithms are
-/// those of the policy.
-pub struct ClientConfigBuilder {
+/// Whom it trusts is one value, a [`Trust`], given to [`ClientConfig::builder`]. A `T` other
+/// than that is a builder [without it](ClientConfig::builder_without_trust).
+pub struct ClientConfigBuilder<T = Trust> {
     pub(crate) settings: ClientSettings,
+    trust: T,
     server_name: Option<super::ReferenceName>,
     // Only a new name needs parsing. One from a configuration is valid.
     pending_name: Option<String>,
 }
+
+/// In the place of the [`Trust`] of a [`ClientConfigBuilder`] that was not given one.
+#[derive(Clone, Copy, Debug)]
+pub struct NoTrustYet(());
 
 /// Sets what a [`ServerConfig`] is made of.
 pub struct ServerConfigBuilder {
@@ -1105,8 +1006,8 @@ pub struct ServerConfigBuilder {
 
 /// The settings of [`Common`], and the rule for issuers, for a builder.
 macro_rules! common_settings {
-    ($builder:ident, $policy:ident) => {
-        impl $builder {
+    ($builder:ident $(<$trust:ident>)?, $policy:ident) => {
+        impl $(<$trust>)? $builder $(<$trust>)? {
             /// Supplies the clock certificates are checked by. A platform verifier may
             /// apply a time policy of its own.
             pub fn clock(mut self, clock: Arc<dyn Clock>) -> Self {
@@ -1191,14 +1092,18 @@ macro_rules! common_settings {
     };
 }
 
-common_settings!(ClientConfigBuilder, ClientPolicy);
+common_settings!(ClientConfigBuilder<T>, ClientPolicy);
 common_settings!(ServerConfigBuilder, ServerPolicy);
 
-impl ClientConfigBuilder {
-    /// Replace the trust anchors.
-    pub fn roots(mut self, store: RootCertStore) -> Self {
-        self.settings.roots = store;
-        self
+impl<T> ClientConfigBuilder<T> {
+    /// Decide about servers as `trust` says, in place of an earlier one as a whole.
+    pub fn trust(self, trust: Trust) -> ClientConfigBuilder {
+        ClientConfigBuilder {
+            settings: self.settings,
+            trust,
+            server_name: self.server_name,
+            pending_name: self.pending_name,
+        }
     }
     /// Set the DNS name or unbracketed IP address to verify against the
     /// server certificate. Only DNS names are sent as SNI. A configuration that verifies
@@ -1228,48 +1133,9 @@ impl ClientConfigBuilder {
         self.settings.identity = Some(identity);
         self
     }
-    /// Disables authentication of the peer. Exposes traffic to active interception.
-    /// None of the chain, its validity, revocation and the server's name is checked, so
-    /// use this only with a pin that is checked in another way.
-    ///
-    /// The policy still decides about the key of the leaf and the handshake signature, and
-    /// its rule for issuers is not applied. The private profile does not permit this:
-    /// [`ConfigError::NotInProfile`].
-    pub fn dangerously_accept_invalid_certificates(mut self) -> Self {
-        self.settings.server_auth = ServerAuth::Dangerous;
-        self
-    }
-
-    /// Accept a certificate issued for another name. Anyone who holds a
-    /// certificate this configuration trusts, for any name at all, can then
-    /// read and change the traffic. With public roots that is anyone.
-    ///
-    /// Only the comparison with the server name is dropped, DNS name or IP
-    /// address. Every other check of the trust in use still counts: chain,
-    /// validity, usage and revocation, and with a platform verifier what the
-    /// platform trusts or distrusts. [`server_name`](Self::server_name) is
-    /// still required, and a DNS name is still sent as SNI.
-    ///
-    /// Call this after choosing the trust: `platform_verifier` and
-    /// `system_trust` bring the name check back, and
-    /// `dangerously_accept_invalid_certificates` before it is undone, which
-    /// leaves the configured roots. It holds for every connection made from
-    /// the configuration, whatever name [`ClientConfig::with_server_name`] gives
-    /// it, so keep a separate configuration for the server that needs it. The private
-    /// profile does not permit it.
-    pub fn dangerously_accept_invalid_hostnames(mut self) -> Self {
-        self.settings.server_auth = self.settings.server_auth.exempt_name();
-        self
-    }
-    /// The built-in verification of chain and name, whatever was opted out of before.
-    #[cfg(all(feature = "system-trust", not(any(windows, target_os = "macos"))))]
-    pub(crate) fn restore_verification(mut self) -> Self {
-        self.settings.server_auth = ServerAuth::default();
-        self
-    }
     /// Ask a TLS 1.3 server to staple a CRL to its certificate, off
     /// by default. The extension is this crate's own, so only a server of this
-    /// crate with a [`stapled_crl`](ServerConfigBuilder::stapled_crl) answers. TLS 1.2 has
+    /// crate with a [`stapled_crl`](ServerIdentity::stapled_crl) answers. TLS 1.2 has
     /// no place for it.
     ///
     /// This is a request and no more: a server that sends none is accepted. The
@@ -1282,56 +1148,53 @@ impl ClientConfigBuilder {
         self
     }
 
-    /// Delegate server trust, time and revocation to a platform verifier.
-    /// TLS checks leaf syntax, usage, SAN and proof of possession, and holds the key of
-    /// the leaf and its handshake signature to the policy.
-    ///
-    /// The algorithms and the revocation of the chain are the verifier's business, and
-    /// nobody else knows the path that it accepted. So other trust inputs, a rule for
-    /// issuers that refuses anything, and a policy that permits less on certificates than
-    /// the public profile are [`ConfigError::PlatformVerifierConflict`].
-    ///
-    /// Replaces an exemption set before. Under a later
-    /// [`dangerously_accept_invalid_hostnames`](Self::dangerously_accept_invalid_hostnames)
-    /// TLS no longer compares the SAN, and tells the verifier through
-    /// [`PeerCertificates::name_exempt()`].
-    pub fn platform_verifier(self, verifier: Arc<dyn CertificateVerifier>) -> Self {
-        self.delegate(PlatformVerifier::Opaque(verifier))
+    fn name(&self) -> Result<Option<super::ReferenceName>, ConfigError> {
+        let Some(name) = &self.pending_name else {
+            return Ok(self.server_name.clone());
+        };
+        let name = super::ReferenceName::parse(name).ok_or(ConfigError::InvalidServerName)?;
+        Ok(Some(name))
     }
-    pub(crate) fn delegate(mut self, verifier: PlatformVerifier) -> Self {
-        self.settings.server_auth = ServerAuth::Platform(verifier, NameCheck::Required);
-        self
+}
+
+impl ClientConfigBuilder<NoTrustYet> {
+    /// Whether [`build`](ClientConfigBuilder::build) would take these settings beside
+    /// [roots](Trust::roots). Other trust can conflict with some of them.
+    pub fn check(&self) -> Result<(), ConfigError> {
+        self.name()?;
+        self.settings.resolve(None).map(drop)
+    }
+}
+
+impl ClientConfigBuilder {
+    /// Whether [`build`](Self::build) would take these settings.
+    pub fn check(&self) -> Result<(), ConfigError> {
+        self.name()?;
+        self.settings.resolve(Some(&self.trust)).map(drop)
     }
 
     /// Works out what a client with these settings does, or says why it cannot be.
     pub fn build(self) -> Result<ClientConfig, ConfigError> {
-        let server_name = match self.pending_name {
-            None => self.server_name,
-            Some(name) => {
-                Some(super::ReferenceName::parse(&name).ok_or(ConfigError::InvalidServerName)?)
-            }
-        };
-        let resolved = self.settings.resolve()?;
-        let engines = Arc::new(ClientEngines::new(&self.settings, resolved)?);
+        let server_name = self.name()?;
+        let (resolved, rng) = self.settings.resolve(Some(&self.trust))?;
+        let engines = ClientEngines::new(&self.settings, self.trust.auth(), resolved, rng);
         self.settings.common.report_key_log(TlsRole::Client);
         Ok(ClientConfig {
             settings: Arc::new(self.settings),
+            trust: self.trust,
             server_name,
-            engines,
+            engines: Arc::new(engines),
         })
     }
 }
 
 impl ServerConfigBuilder {
-    /// Be `identity` instead. What was stapled to the one before goes with it, so set the
-    /// staples of the new one after this.
+    /// Be `identity` instead, with what that staples and nothing of what the one before did.
     ///
     /// The policy as it was given decides anew what the server can do: after an RSA
     /// identity one with ECDSA has its suites again.
-    pub fn identity(mut self, identity: Identity) -> Self {
-        self.settings.identity = identity;
-        self.settings.stapled_ocsp_response = None;
-        self.settings.stapled_crl = None;
+    pub fn identity(mut self, identity: impl Into<ServerIdentity>) -> Self {
+        self.settings.identity = identity.into();
         self
     }
     /// The ALPN protocols to select from, best first. An empty list disables
@@ -1349,36 +1212,24 @@ impl ServerConfigBuilder {
         self.settings.client_auth = Some(auth);
         self
     }
-    /// DER bytes of a CRL to staple to the leaf certificate in TLS 1.3, for
-    /// clients that [ask for one](ClientConfigBuilder::request_stapled_crl).
-    ///
-    /// When TLS 1.3 is enabled, [`build`](Self::build) refuses a CRL that
-    /// [`CrlStore::add_der`] refuses, that has no `nextUpdate` or that does not
-    /// fit the message. A TLS
-    /// 1.2-only configuration ignores the CRL. Whether clients can use it (its
-    /// issuer, its dates, its signature) is not checked here. A client that
-    /// cannot, and has no other usable CRL of that issuer, refuses the
-    /// certificates the issuer signed.
-    pub fn stapled_crl(mut self, der: Vec<u8>) -> Self {
-        self.settings.stapled_crl = Some(der);
-        self
-    }
-    /// DER bytes of an OCSP response to staple to
-    /// the leaf cert (RFC 6066 §8). The server only emits it when the
-    /// client opted in by sending `status_request` in its ClientHello.
-    pub fn stapled_ocsp_response(mut self, der: Vec<u8>) -> Self {
-        self.settings.stapled_ocsp_response = Some(der);
+    /// Changes what is stapled.
+    #[cfg(test)]
+    pub(crate) fn staple(
+        mut self,
+        change: impl FnOnce(ServerIdentity) -> Result<ServerIdentity, ConfigError>,
+    ) -> Self {
+        self.settings.identity = change(self.settings.identity).unwrap();
         self
     }
 
     /// Works out what a server with these settings does, or says why it cannot be.
     pub fn build(self) -> Result<ServerConfig, ConfigError> {
-        let resolved = self.settings.resolve()?;
-        let engines = Arc::new(ServerEngines::new(&self.settings, resolved)?);
+        let (resolved, rng) = self.settings.resolve()?;
+        let engines = ServerEngines::new(&self.settings, resolved, rng);
         self.settings.common.report_key_log(TlsRole::Server);
         Ok(ServerConfig {
             settings: Arc::new(self.settings),
-            engines,
+            engines: Arc::new(engines),
         })
     }
 }

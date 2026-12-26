@@ -8,13 +8,15 @@ fn no_first_shares_cost_a_retry_and_nothing_else() {
     use crate::tls::NamedGroup;
     use crate::tls::codec::extension as ext;
     use crate::tls::codec::{ClientHello, ExtensionType};
-    let client_cfg = ClientConfig::builder(ClientPolicy::public())
-        .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
-        .server_name("tls.example")
-        .dangerously_accept_invalid_certificates()
-        .policy(|p| p.first_shares(&[]))
-        .build()
-        .unwrap();
+    let client_cfg = ClientConfig::builder(
+        ClientPolicy::public(),
+        Trust::dangerously_accept_invalid_certificates(),
+    )
+    .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
+    .server_name("tls.example")
+    .policy(|p| p.first_shares(&[]))
+    .build()
+    .unwrap();
     let server_cfg = tls13_server_builder()
         .policy(|p| p.with_groups(&[NamedGroup::Secp256r1, NamedGroup::X25519]))
         .build()

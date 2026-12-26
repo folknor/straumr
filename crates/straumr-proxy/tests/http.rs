@@ -148,7 +148,9 @@ fn origin_certificates_and_address_overrides() {
     let (_, other) = identity(&[]);
     let mut untrusting = vec![
         other,
-        TlsPolicy::with_roots(straumr_tls::tls::RootCertStore::mozilla()),
+        TlsPolicy::with_trust(
+            straumr_tls::tls::Trust::roots(straumr_tls::tls::RootCertStore::mozilla()).unwrap(),
+        ),
     ];
     // The default also wants the installed roots where `native-roots` is on. Windows
     // has no bundle of them, nor has every other host, and then no handshake begins.
@@ -204,8 +206,9 @@ fn system_trust_refuses_a_private_origin() {
         let (addr, _) = proxy(Rules::default());
         let trust = trust::test_trust([]);
         let c = client(
-            ProxyConnector::new(explicit(&format!("http://{addr}")))
-                .with_origin_tls(TlsPolicy::with_system_trust(trust)),
+            ProxyConnector::new(explicit(&format!("http://{addr}"))).with_origin_tls(
+                TlsPolicy::with_trust(straumr_tls::tls::Trust::system(&trust)),
+            ),
         );
         let url = format!("https://localhost:{}/", https.port());
         let Err(e) = c.send(Request::get(&url).unwrap()) else {
@@ -340,7 +343,11 @@ mod whose_tls {
 
     #[test]
     fn the_proxys_tls_is_the_proxys_whatever_it_carries() {
-        let anyone = TlsPolicy::dangerously_accept_invalid_certificates;
+        let anyone = || {
+            TlsPolicy::with_trust(
+                straumr_tls::tls::Trust::dangerously_accept_invalid_certificates(),
+            )
+        };
         let url = "http://origin.test/";
         // Asked for a tunnel, behind one, and with the request itself.
         for (replies, forward) in [(&[][..], false), (&[OPEN], false), (&[], true)] {

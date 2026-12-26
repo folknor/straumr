@@ -13,7 +13,7 @@ use straumr_crypto::der::Reader;
 use straumr_crypto::keys::AnyPublicKey;
 
 /// Judges the path a platform accepted `peer` on, as
-/// [`PathVerifier`](crate::tls::config::PathVerifier) gives it. A revocation comes
+/// [`PathVerifier`](crate::tls::trust::PathVerifier) gives it. A revocation comes
 /// first, wherever in it, since it says more, and the rule for issuers last.
 pub(crate) fn judge(
     peer: &PeerCertificates<'_>,
@@ -78,7 +78,7 @@ fn refused_path(
 /// signature check behind this, so one that such a key cannot make at all is
 /// refused here.
 fn refused_signature(
-    algorithm: Option<SignatureAlgorithmIdentifier>,
+    algorithm: Option<SignatureAlgorithmIdentifier<'_>>,
     key: &AnyPublicKey,
     policy: &SignaturePolicy,
 ) -> Option<CertificateReason> {
@@ -153,7 +153,7 @@ impl<'a> Parts<'a> {
         policy.key_from_spki(Use::Chain, self.spki).ok()
     }
 
-    fn algorithm(&self) -> Option<SignatureAlgorithmIdentifier> {
+    fn algorithm(&self) -> Option<SignatureAlgorithmIdentifier<'a>> {
         let [inner, outer] = self.algorithms;
         if inner != outer {
             return None;
@@ -170,7 +170,7 @@ mod tests {
     use super::*;
     use crate::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity, oid};
     use straumr_crypto::algorithm_oid;
-    use straumr_crypto::der::{encode_bit_string, encode_sequence, oid_tlv};
+    use straumr_crypto::der::{Oid, encode_bit_string, encode_oid, encode_sequence};
 
     fn cert(signer: &CertSigner<'_>) -> Vec<u8> {
         let name = DistinguishedName::common_name("path");
@@ -218,7 +218,7 @@ mod tests {
         assert_eq!(judged(&certs[1], &certs[0]), unknown);
         assert_eq!(judged(&certs[1], &certs[2]), unknown);
 
-        let named = |kind: &[u64]| straumr_crypto::der::algorithm_identifier(kind, false);
+        let named = |kind: Oid<'_>| straumr_crypto::der::algorithm_identifier(kind, false);
         let spki = Parts::of(&certs[0]).unwrap().spki;
         let good = named(algorithm_oid::ECDSA_WITH_SHA256);
         for versioned in [false, true] {
@@ -226,7 +226,10 @@ mod tests {
             assert_eq!(judged(&old, &old), None);
         }
         // SHA-1, one that nothing here knows, and two that contradict each other.
-        let sha1 = straumr_crypto::der::algorithm_identifier(&[1, 2, 840, 113_549, 1, 1, 5], true);
+        let sha1 = straumr_crypto::der::algorithm_identifier(
+            straumr_crypto::oid!(1, 2, 840, 113_549, 1, 1, 5),
+            true,
+        );
         let child = bare(true, &sha1, &sha1, spki);
         let refused = Some(CertificateReason::DisallowedAlgorithm);
         assert_eq!(judged(&child, &certs[1]), refused);
@@ -259,10 +262,7 @@ mod tests {
         ] {
             let algorithm = SignatureAlgorithmIdentifier::from_oid(shake);
             assert_eq!(policy.check_chain_signature(&pss, &algorithm), Ok(()));
-            assert_eq!(
-                refused_signature(Some(algorithm.clone()), &plain, &policy),
-                None
-            );
+            assert_eq!(refused_signature(Some(algorithm), &plain, &policy), None);
             assert_eq!(
                 refused_signature(Some(algorithm), &pss, &policy),
                 Some(CertificateReason::UnsupportedAlgorithm)
@@ -286,17 +286,17 @@ mod tests {
             Parts::of(&cert).unwrap().key(&policy).is_some()
         };
         let curve = |parameters: &[u8]| {
-            encode_sequence(&[&oid_tlv(algorithm_oid::EC_PUBLIC_KEY)[..], parameters].concat())
+            encode_sequence(&[&encode_oid(algorithm_oid::EC_PUBLIC_KEY)[..], parameters].concat())
         };
-        assert!(has_key(&curve(&oid_tlv(algorithm_oid::SECP384R1))));
+        assert!(has_key(&curve(&encode_oid(algorithm_oid::SECP384R1))));
         for other in [
             oid::SECP256K1,
             oid::SM2_P256V1,
             oid::SECP224R1,
             oid::BRAINPOOL_P256R1,
-            &[1, 2, 3, 4],
+            straumr_crypto::oid!(1, 2, 3, 4),
         ] {
-            assert!(!has_key(&curve(&oid_tlv(other))), "{other:?}");
+            assert!(!has_key(&curve(&encode_oid(other))), "{other:?}");
         }
         // Explicit parameters can spell out any curve.
         assert!(!has_key(&curve(&encode_sequence(&[2, 1, 1]))));
@@ -305,7 +305,7 @@ mod tests {
             oid::ID_ED448,
             algorithm_oid::ID_ML_DSA_65,
         ] {
-            assert!(!has_key(&encode_sequence(&oid_tlv(kind))), "{kind:?}");
+            assert!(!has_key(&encode_sequence(&encode_oid(kind))), "{kind:?}");
         }
         assert!(Parts::of(&[0x30, 0]).is_none());
     }

@@ -13,9 +13,13 @@ Extended Master Secret, and record-layer limits, see
 
 ## Choosing whom to trust
 
-A `straumr-tls` client configuration trusts nothing until you give it `roots`,
-`system_trust`, or a `platform_verifier`. A `certificate_verifier` runs after
-built-in checks and can only refuse more.
+`ClientConfig::builder` of `straumr-tls` takes a `tls::Trust` beside the policy. A client that
+verifies servers has exactly one source for it: `Trust::roots(store)?`,
+`Trust::system(&system_trust)`, or `Trust::platform_verifier(verifier)`. (The one that verifies
+nothing is under [opt-outs](#private-roots-pins-and-client-authentication).) A store without a certificate is refused with
+`ConfigError::NoTrust`, whatever it distrusts. To change the trust of a configuration that
+you have, give another one to `trust(...)` on its `to_builder()`, which replaces it whole.
+A `certificate_verifier` runs after built-in checks and can only refuse more.
 
 | Source | Feature | Platforms | Notes |
 | --- | --- | --- | --- |
@@ -87,20 +91,19 @@ Enable `system-trust` when you want the machine's own trust and distrust
 settings on Windows and macOS, with one code path across platforms:
 
 ```rust
-use straumr_tls::{SystemTrust, tls::{ClientConfig, ClientPolicy}};
+use straumr_tls::{SystemTrust, tls::{ClientConfig, ClientPolicy, Trust}};
 
 fn config() -> Result<ClientConfig, Box<dyn std::error::Error>> {
-    let trust = SystemTrust::new()?; // or with_extra_roots(ders)
-    Ok(ClientConfig::builder(ClientPolicy::public()).system_trust(&trust).build()?)
+    let trust = Trust::system(&SystemTrust::new()?); // or with_extra_roots(ders)
+    Ok(ClientConfig::builder(ClientPolicy::public(), trust).build()?)
 }
 ```
 
-`SystemTrust` always asks the platform. To trust the files you name instead, load them into a
-`RootCertStore` with `add_native_roots_from` and pass that to `roots`. Unlike `system_trust`,
-`roots` leaves an opt-out such as `dangerously_accept_invalid_certificates()` as it was.
+`SystemTrust` is always what the machine trusts. To trust the files you name instead, load them into a
+`RootCertStore` with `add_native_roots_from` and pass that to `Trust::roots`.
 
 In `straumr-http`, `straumr-proxy`, and `straumr-ws` (with `dial`), pass the
-same `SystemTrust` to `TlsPolicy::with_system_trust(trust)`. In `straumr-proxy`,
+same `Trust` to `TlsPolicy::with_trust(trust)`. In `straumr-proxy`,
 `shared_system()` on either connector does that for proxies and origins, see
 [one connector for the program](proxy-discovery.md#one-connector-for-the-program).
 
@@ -136,16 +139,18 @@ pin of a leaf whose issuer has another name. On every platform it refuses a root
   Use `SpkiSha256` for a key and `CertSha256` for a certificate. Both parse
   64 hexadecimal digits and display lowercase hex.
 - **Mutual TLS on `straumr-server`:** with the `tls` feature, pass a
-  `straumr_tls::tls::ServerConfig` with `ClientAuth::new(roots, required)` to
+  `straumr_tls::tls::ServerConfig` with `ClientAuth::new(roots, required)?` to
   `straumr_server::tls::Acceptor::with_config`. Handlers read verified client
-  certificates from `request.info.tls` or `Context::tls()`.
-- **Opt-outs for testing or aliases:** `dangerously_accept_invalid_hostnames()`
-  (called *after* choosing trust on `ClientConfigBuilder`) skips only the
+  certificates from `request.info.tls` or `Context::tls()`. Without a certificate in
+  `roots` it is `ConfigError::NoTrust`, also where clients may stay anonymous.
+- **Opt-outs for testing or aliases:** `dangerously_accept_invalid_hostnames()`,
+  called on a `Trust` from any source, skips only the
   hostname/IP check while keeping chain, validity, usage, revocation, and OS
   trust/distrust checks; `server_name` is still required and DNS names still go
-  into SNI. `dangerously_accept_invalid_certificates()` disables peer
+  into SNI. `Trust::dangerously_accept_invalid_certificates()` disables peer
   verification altogether (the policy still checks the leaf key and handshake
-  signature). `ClientPolicy::private()` forbids both opt-outs.
+  signature), and the exemption of names adds nothing to it. Settings that let a user
+  choose both have to decide which one is meant. `ClientPolicy::private()` forbids both opt-outs.
 
 ### Key logs
 
@@ -163,14 +168,14 @@ adds that source to `RootCertStore::configured()`, which is what the default
 `TlsPolicy` uses in `straumr-http`, `straumr-proxy`, and `straumr-ws`. If you
 want a fixed trust store regardless of other dependencies, construct it with
 `RootCertStore::mozilla()`, `RootCertStore::native()`, or `RootCertStore::new()`
-and pass it to `ClientConfigBuilder::roots` or `TlsPolicy::with_roots`.
+and pass it to `Trust::roots`, for `ClientConfig::builder` or `TlsPolicy::with_trust`.
 
 | Crate | Default features | Trust-related features |
 | --- | --- | --- |
 | `straumr-tls` | `webpki-roots`, `public-suffix` | `webpki-roots`, `native-roots`, `system-trust`, `public-suffix` |
 | `straumr-http` | `blocking`, `high-level-client`, `webpki-roots`, `public-suffix` | Forwards all four to `straumr-tls` |
 | `straumr-proxy` | `http-connector`, `webpki-roots`, `public-suffix` | Forwards `webpki-roots`, `native-roots`, `public-suffix` to `straumr-tls`, and `public-suffix`, `system-trust` to `straumr-http` |
-| `straumr-ws` | `public-suffix` | `dial` enables `straumr-http` without root features; `webpki-roots`, `native-roots`, `system-trust`, `public-suffix` forward to `straumr-http` when `dial` is on |
+| `straumr-ws` | `public-suffix` | `tls` enables `straumr-tls` with no default features; `dial` does too, and enables `straumr-http` without root features; `webpki-roots`, `native-roots`, `system-trust`, `public-suffix` forward to `straumr-http` when `dial` is on |
 | `straumr-server` | *(none)* | `tls` enables `straumr-tls` with no default features (no roots, no `public-suffix`) |
 
 ### `public-suffix`
@@ -207,9 +212,9 @@ remains `(MIT OR Apache-2.0) AND MPL-2.0`.
   set), `configured()` fails if the native source cannot be read or yields no
   usable root, even when `webpki-roots` is also enabled. On Windows with both
   `webpki-roots` and `native-roots` and neither env var set, `configured()`
-  returns the Mozilla roots. Calling `ClientConfig::builder(...)` without
-  `roots`, `system_trust`, or `platform_verifier` succeeds at `build()`, leaving
-  an empty store that refuses every peer during the handshake.
+  returns the Mozilla roots. There is no configuration without trust: `Trust::roots`
+  fails for an empty store. Settings that are known before the roots are loaded can be
+  checked with `ClientConfig::builder_without_trust(...).check()`, which cannot be built.
 - **`straumr-http`:** `TlsPolicy::default()` calls `RootCertStore::configured()`
   lazily on the first TLS connection and fails before dialling with
   `ErrorKind::TlsSetup`. Clones share the roots once they are loaded. After a
@@ -217,6 +222,8 @@ remains `(MIT OR Apache-2.0) AND MPL-2.0`.
   `TlsPolicy::preload()` on a policy, to fail at startup instead. Making a client
   only checks what needs neither a file nor a server name (`Connector::check`):
   settings of the policy that cannot work together are `ErrorKind::TlsSetup` there.
+  A client that is to go on without certificates takes `TlsPolicy::disabled()`: every TLS
+  connection fails before dialling with `ErrorKind::TlsSetup`, and plain HTTP works.
 - **`straumr-proxy`:** a `ProxyConnector` from `new` or `shared` uses `TlsPolicy::default()`
   for both `https://` proxies and `HttpConnector` origins. Without roots, both
   fail before dialling (`Error::ProxyTlsSetup` / `Error::OriginTlsSetup`, which
@@ -359,8 +366,8 @@ still share the signature budget with path validation.
   replaced) but vouches for nothing else; add a dated CRL beside it.
 - **Private CRL stapling:** in TLS 1.3, two `straumr-tls` peers can staple a
   CRL to the leaf using a private extension. Enable `request_stapled_crl(true)`
-  on `ClientConfigBuilder` and `stapled_crl(der)` on `ServerConfigBuilder`. The
-  server's `build()` rejects a CRL that clients cannot read or that lacks a
+  on `ClientConfigBuilder`, and give the server a `ServerIdentity` with
+  `stapled_crl(der)?`. That rejects a CRL that clients cannot read or that lacks a
   `nextUpdate`. Absence of a stapled CRL is not an error, but an unreadable
   stapled CRL refuses the server (`CertificateReason::StapledCrl`) even if the
   leaf is pinned or another CRL is usable.
@@ -431,7 +438,7 @@ Platform behaviour differs from the built-in verifier in several ways:
   path might have worked.
 - **Disallowed combinations (`ConfigError::PlatformVerifierConflict`):** when
   using Windows/macOS `SystemTrust` or a custom `platform_verifier`, you cannot
-  also set `roots`, distrust entries, `crls`, a pinned `verification_time`, a
+  also set `crls`, a pinned `verification_time`, a
   second `certificate_verifier`, `request_stapled_crl(true)` when TLS 1.3 is
   offered, or a certificate policy narrower than `public()` (`private()`,
   `no_256_bit_authentication()`, or a higher `min_rsa_bits`). A custom

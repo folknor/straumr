@@ -10,17 +10,14 @@ use std::{
     time::{Duration, Instant},
 };
 use straumr_test_support::{Peer, patience};
-use straumr_tls::{
-    TlsStream,
-    tls::{
-        ClientConfig, ClientPolicy, Connection, Identity, ServerConfig, ServerPolicy, SigningKey,
-    },
-    x509::{Certificate, Time, Validity},
-};
 use straumr_ws::{
     AcceptPolicy, Error, RequestRefusal,
     blocking::{self, TimedSocket},
 };
+
+#[cfg(feature = "tls")]
+#[path = "support/tls.rs"]
+mod tls;
 
 const TOO_LARGE: &[u8] = b"HTTP/1.1 431 ";
 const FORBIDDEN: &[u8] = b"HTTP/1.1 403 ";
@@ -89,9 +86,12 @@ async fn an_async_refusal_arrives_in_front_of_unread_input() {
 }
 
 /// The goodbye of TLS and the end of the socket below it, with records left in there.
+#[cfg(feature = "tls")]
 #[test]
 fn a_refusal_over_tls_arrives_in_front_of_unread_input() {
-    let (server, client_config) = tls();
+    use straumr_tls::{TlsStream, tls::Connection};
+
+    let (server, client_config) = tls::configs();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     for (request, status, refusal) in requests() {
         let address = listener.local_addr().unwrap();
@@ -115,24 +115,6 @@ fn a_refusal_over_tls_arrives_in_front_of_unread_input() {
         assert!(matches!(error, Error::Request(got) if got == refusal));
         client.join().unwrap();
     }
-}
-
-fn tls() -> (ServerConfig, ClientConfig) {
-    let valid = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2045, 1, 1, 0, 0, 0),
-    );
-    let (cert, key) = Certificate::loopback_server(&valid, &[]).unwrap();
-    let client = ClientConfig::builder(ClientPolicy::public())
-        .server_name("localhost")
-        .dangerously_accept_invalid_certificates()
-        .build()
-        .unwrap();
-    let identity = Identity::new(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key)).unwrap();
-    let server = ServerConfig::builder(ServerPolicy::public(), identity)
-        .build()
-        .unwrap();
-    (server, client)
 }
 
 /// It can have the refusal, but keeps the connection.

@@ -85,13 +85,15 @@ fn local_signer_rsa_follows_the_leaf_spki_form() {
         .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
         .build()
         .unwrap();
-        let client_cfg = ClientConfig::builder(ClientPolicy::public())
-            .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
-            .policy(|p| p.with_signatures(policy))
-            .dangerously_accept_invalid_certificates()
-            .server_name("ext.example")
-            .build()
-            .unwrap();
+        let client_cfg = ClientConfig::builder(
+            ClientPolicy::public(),
+            Trust::dangerously_accept_invalid_certificates(),
+        )
+        .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
+        .policy(|p| p.with_signatures(policy))
+        .server_name("ext.example")
+        .build()
+        .unwrap();
         let mut server = Connection::server(&server_cfg);
         let mut client = Connection::client(&client_cfg).unwrap();
         // The server side goes through `drive()`, which brokers the
@@ -149,9 +151,11 @@ fn platform_verifier_requires_a_name() {
             tls13_server_cfg()
         };
         let cfg = |ok| {
-            ClientConfig::builder(ClientPolicy::public())
-                .policy(|p| p.between(version, version))
-                .platform_verifier(Arc::new(TestPlatform(ok)))
+            ClientConfig::builder(
+                ClientPolicy::public(),
+                Trust::platform_verifier(Arc::new(TestPlatform(ok))),
+            )
+            .policy(|p| p.between(version, version))
         };
         assert!(matches!(
             Connection::client(&cfg(true).build().unwrap()),
@@ -182,17 +186,22 @@ fn platform_verifier_requires_a_name() {
                 assert_eq!(try_drive_pair(&mut client, &mut peer).err(), Some(expected));
             }
         }
-        // A conflicting trust input is refused. A store that only distrusts is one too.
-        let mut distrusting = crate::tls::RootCertStore::new();
-        distrusting.distrust_spki_sha256(crate::SpkiSha256([7; 32]));
-        assert_eq!(
-            cfg(true)
-                .server_name("tls.example")
-                .roots(distrusting)
-                .build()
-                .err(),
-            Some(ConfigError::PlatformVerifierConflict)
-        );
+        // Another setting that decides trust is refused, whether it came before the verifier
+        // or after it.
+        let pinned = |builder: crate::tls::ClientConfigBuilder| {
+            builder.verification_time(Time::utc(2030, 1, 1, 0, 0, 0))
+        };
+        let later = pinned(ClientConfig::builder(
+            ClientPolicy::public(),
+            Trust::in_a_stranger(),
+        ));
+        assert_eq!(later.check(), Ok(()));
+        let verifier = Trust::platform_verifier(Arc::new(TestPlatform(true)));
+        for builder in [pinned(cfg(true)), later.trust(verifier)] {
+            let conflict = ConfigError::PlatformVerifierConflict;
+            assert_eq!(builder.check(), Err(conflict.clone()));
+            assert_eq!(builder.build().err(), Some(conflict));
+        }
     }
 }
 
@@ -236,11 +245,13 @@ fn platform_verifier_hostname_exemption() {
             )
         };
         let exempt = |verdict| {
-            ClientConfig::builder(ClientPolicy::public())
-                .policy(|p| p.between(version, version))
-                .server_name("mail_internal.example")
-                .platform_verifier(Arc::new(Exempt(verdict)))
-                .dangerously_accept_invalid_hostnames()
+            ClientConfig::builder(
+                ClientPolicy::public(),
+                Trust::platform_verifier(Arc::new(Exempt(verdict)))
+                    .dangerously_accept_invalid_hostnames(),
+            )
+            .policy(|p| p.between(version, version))
+            .server_name("mail_internal.example")
         };
         assert_eq!(
             connect(exempt(Ok(()))),
@@ -254,7 +265,7 @@ fn platform_verifier_hostname_exemption() {
         }
         assert_eq!(
             why_err(
-                connect(exempt(Ok(())).platform_verifier(Arc::new(Exempt(Ok(())))))
+                connect(exempt(Ok(())).trust(Trust::platform_verifier(Arc::new(Exempt(Ok(()))))))
                     .0
                     .unwrap()
             ),

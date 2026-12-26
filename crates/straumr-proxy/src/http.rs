@@ -67,13 +67,12 @@ impl HttpConnector {
     pub fn shared() -> Self {
         Self::new(ProxyConnector::shared())
     }
-    /// Use the proxy settings of this machine and trust no certificate, whichever roots are
-    /// compiled in. Plain `http://` and `ws://` work, unless they go through an
-    /// `https://` proxy. No TLS connection succeeds. It shares its memory with
-    /// [`Self::shared`].
+    /// Use the proxy settings of this machine and make no TLS connection, whichever roots are
+    /// compiled in: [`TlsPolicy::disabled`]. Plain `http://` and `ws://` work, unless they go
+    /// through an `https://` proxy. Whatever needs TLS fails before it is dialled. It shares
+    /// its memory with [`Self::shared`].
     pub fn shared_without_roots() -> Self {
-        let nobody = TlsPolicy::with_roots(straumr_tls::tls::RootCertStore::new());
-        Self::new(ProxyConnector::shared().with_tls(nobody))
+        Self::new(ProxyConnector::shared().with_tls(TlsPolicy::disabled()))
     }
     /// Through these routes, with their memory.
     pub fn new(routes: ProxyConnector) -> Self {

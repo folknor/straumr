@@ -24,7 +24,7 @@ use straumr_server::tls::{Acceptor, Identity};
 use straumr_time::TimedSocket;
 use straumr_tls::{
     TlsStream,
-    tls::{ClientConfig, ClientPolicy, Connection, RootCertStore},
+    tls::{ClientConfig, ClientPolicy, Connection, RootCertStore, Trust},
 };
 use straumr_ws::{ClientHandshake, Keepalive, NonZeroDuration, WsError, blocking};
 
@@ -109,11 +109,13 @@ fn a_bare_socket_starts_over_and_a_timed_one_does_not() {
 fn every_blocking_handshake_gets_its_timeout() {
     let (socket, _listener) = silent();
     let error = under_signals(move || {
-        let config = ClientConfig::builder(ClientPolicy::public())
-            .roots(RootCertStore::new())
-            .server_name("localhost")
-            .build()
-            .unwrap();
+        let config = ClientConfig::builder(
+            ClientPolicy::public(),
+            Trust::dangerously_accept_invalid_certificates(),
+        )
+        .server_name("localhost")
+        .build()
+        .unwrap();
         let socket = TimedSocket::new(socket).unwrap();
         TlsStream::new(socket, Connection::client(&config).unwrap()).unwrap_err()
     });
@@ -173,8 +175,7 @@ fn the_keepalive_of_a_websocket_ticks_over_tls() {
         let end = stream.read_to_end(&mut heard);
         (heard, end.map_err(|error| error.kind()))
     });
-    let config = ClientConfig::builder(ClientPolicy::public())
-        .roots(roots)
+    let config = ClientConfig::builder(ClientPolicy::public(), Trust::roots(roots).unwrap())
         .server_name("localhost")
         .build()
         .unwrap();
@@ -225,8 +226,7 @@ fn a_write_goes_on_after_its_timeout_without_loss_or_repetition() {
         stream.read_to_end(&mut heard).unwrap();
         heard
     });
-    let config = ClientConfig::builder(ClientPolicy::public())
-        .roots(roots)
+    let config = ClientConfig::builder(ClientPolicy::public(), Trust::roots(roots).unwrap())
         .server_name("localhost")
         .build()
         .unwrap();
@@ -390,8 +390,7 @@ fn an_opening_over_tls_gets_its_deadline() {
             end.recv().ok();
             drop(stream);
         });
-        let config = ClientConfig::builder(ClientPolicy::public())
-            .roots(roots)
+        let config = ClientConfig::builder(ClientPolicy::public(), Trust::roots(roots).unwrap())
             .server_name("localhost")
             .build()
             .unwrap();

@@ -14,7 +14,7 @@ use std::{
 use straumr_http::*;
 use straumr_test_support::Peer;
 use straumr_tls::{
-    tls::{Connection, Identity, RootCertStore, ServerConfig, ServerPolicy, SigningKey},
+    tls::{Connection, Identity, RootCertStore, ServerConfig, ServerPolicy, SigningKey, Trust},
     x509::{Certificate, Time, Validity},
 };
 
@@ -173,8 +173,7 @@ fn an_https_server_selects_from_the_offer() {
                 use straumr_tls::tls::{ClientConfig, ClientPolicy};
                 let offer: Vec<_> = offer.iter().map(|p| p.to_vec()).collect();
                 log.lock().unwrap().push(offer.clone());
-                ClientConfig::builder(ClientPolicy::public())
-                    .roots(roots.clone())
+                ClientConfig::builder(ClientPolicy::public(), Trust::roots(roots.clone()).unwrap())
                     .server_name(name)
                     .alpn(offer)
                     .build()
@@ -238,7 +237,7 @@ fn one_client_changes_the_version_with_the_scheme() {
         answer_h2(&mut s, &block);
         drop(io::copy(&mut s, &mut io::sink()));
     });
-    let direct = Direct(TlsPolicy::with_roots(roots));
+    let direct = Direct(TlsPolicy::with_trust(Trust::roots(roots).unwrap()));
     let asked = Arc::new(Asked(direct, Mutex::default()));
     let client = BlockingClient::new(Config {
         connector: Arc::<Asked>::clone(&asked),

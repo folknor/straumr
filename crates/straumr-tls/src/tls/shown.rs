@@ -4,14 +4,17 @@
 use super::codec::SignatureScheme;
 use crate::signature_registry::SignaturePolicy;
 use crate::x509::cert::CaRole;
-use crate::x509::{Certificate, SignatureAlgorithmIdentifier};
+use crate::x509::{Certificate, SignatureAlgorithmIdentifier, SignatureParams};
 use alloc::vec::Vec;
+use straumr_crypto::der::OidBuf;
 use straumr_crypto::keys::AnyPublicKey;
 
 /// One certificate, as far as it can be read. What cannot is `None`: peers can know more
 /// than this crate does.
 struct Link {
-    algorithm: SignatureAlgorithmIdentifier,
+    /// The parts of the [`algorithm`](Self::algorithm), since the certificate is not kept.
+    algorithm_oid: OidBuf,
+    algorithm_params: SignatureParams,
     /// Without a floor for its size. That is for a policy to judge.
     key: AnyPublicKey,
     /// An issuer that verifiers accept as one.
@@ -21,6 +24,13 @@ struct Link {
     self_signed: bool,
     /// The places of those whose key made the signature.
     signers: Vec<usize>,
+}
+
+impl Link {
+    /// Of the signature on it.
+    fn algorithm(&self) -> SignatureAlgorithmIdentifier<'_> {
+        SignatureAlgorithmIdentifier::from_parts(self.algorithm_oid.as_oid(), self.algorithm_params)
+    }
 }
 
 pub(crate) struct ShownChain(Vec<Option<Link>>);
@@ -43,7 +53,8 @@ impl ShownChain {
             let fields = &cert.fields;
             let issues = |role| fields.constraints.status.permits(fields.usage, role);
             Some(Link {
-                algorithm: fields.algorithm.clone(),
+                algorithm_oid: fields.algorithm.oid().into(),
+                algorithm_params: fields.algorithm.params(),
                 key: cert.key.clone(),
                 authority: issues(CaRole::Intermediate) || issues(CaRole::Anchor),
                 self_signed: signers.contains(&at),
@@ -87,7 +98,7 @@ impl ShownChain {
                 return None;
             }
             for (by, issuer) in issuers {
-                let verdict = policy.check_chain_signature(&issuer.key, &link.algorithm);
+                let verdict = policy.check_chain_signature(&issuer.key, &link.algorithm());
                 if verdict.is_err() {
                     forbidden.get_or_insert(at);
                 } else if !paths.contains(&by) {
@@ -110,7 +121,7 @@ impl ShownChain {
             }
             let signer = link.signers.first().and_then(|&by| self.link(by));
             let names = crate::signature_registry::tls12_names(
-                &link.algorithm,
+                &link.algorithm(),
                 signer.map(|signer| &signer.key),
             );
             needed.extend(names?);
@@ -122,7 +133,7 @@ impl ShownChain {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tls::{ClientConfig, ClientPolicy, ConfigError, Identity, ServerConfig};
+    use crate::tls::{ClientConfig, ClientPolicy, ConfigError, Identity, ServerConfig, Trust};
     use crate::tls::{ServerPolicy, SigningKey};
     use crate::x509::cert::{build_tbs_raw, legacy_extensions};
     use crate::x509::extension::{basic_constraints, key_usage};
@@ -132,7 +143,7 @@ mod tests {
     use alloc::vec;
     use straumr_crypto::algorithm_oid;
     use straumr_crypto::der::{
-        encode_bit_string, encode_context, encode_null, encode_sequence, oid_tlv,
+        Oid, encode_bit_string, encode_context, encode_null, encode_oid, encode_sequence,
     };
     use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
     use straumr_crypto::hash::Sha1;
@@ -268,7 +279,8 @@ mod tests {
             assert_eq!(server.build().err(), expected);
             let strict = ClientPolicy::public().no_256_bit_authentication();
             for policy in [ClientPolicy::private(), strict] {
-                let client = ClientConfig::builder(policy).identity(identity.clone());
+                let client = ClientConfig::builder(policy, Trust::in_a_stranger())
+                    .identity(identity.clone());
                 assert_eq!(client.build().err(), expected);
             }
             let public = ServerConfig::builder(ServerPolicy::public(), identity);
@@ -316,16 +328,16 @@ mod tests {
             ("leaf", &key),
             &legacy_extensions(false, &[]),
         );
-        let plain = |arcs: &[u64], null: bool| {
+        let plain = |id: Oid<'_>, null: bool| {
             let null = if null { encode_null() } else { Vec::new() };
-            encode_sequence(&[oid_tlv(arcs), null].concat())
+            encode_sequence(&[encode_oid(id), null].concat())
         };
-        let hash = |arcs: &[u64]| plain(arcs, false);
+        let hash = |id: Oid<'_>| plain(id, false);
         let mgf =
-            |arcs: &[u64]| encode_sequence(&[oid_tlv(algorithm_oid::ID_MGF1), hash(arcs)].concat());
+            |id: Oid<'_>| encode_sequence(&[encode_oid(algorithm_oid::ID_MGF1), hash(id)].concat());
         let pss = |fields: &[Vec<u8>]| {
             let params = encode_sequence(&fields.concat());
-            encode_sequence(&[oid_tlv(algorithm_oid::ID_RSASSA_PSS), params].concat())
+            encode_sequence(&[encode_oid(algorithm_oid::ID_RSASSA_PSS), params].concat())
         };
         let (sha1, sha256) = (algorithm_oid::ID_SHA1, algorithm_oid::ID_SHA256);
         let sound = [
@@ -334,10 +346,19 @@ mod tests {
         ];
         for (algorithm, broken) in [
             (plain(algorithm_oid::SHA1_WITH_RSA, true), true),
-            (plain(&[1, 2, 840, 113549, 1, 1, 4], true), true),
-            (plain(&[1, 2, 840, 10045, 4, 1], false), true),
-            (plain(&[1, 2, 840, 10040, 4, 3], false), true),
-            (plain(&[1, 3, 14, 3, 2, 29], false), true),
+            (
+                plain(straumr_crypto::oid!(1, 2, 840, 113549, 1, 1, 4), true),
+                true,
+            ),
+            (
+                plain(straumr_crypto::oid!(1, 2, 840, 10045, 4, 1), false),
+                true,
+            ),
+            (
+                plain(straumr_crypto::oid!(1, 2, 840, 10040, 4, 3), false),
+                true,
+            ),
+            (plain(straumr_crypto::oid!(1, 3, 14, 3, 2, 29), false), true),
             // Left out is SHA-1, for the message and for the mask.
             (pss(&[]), true),
             (pss(&sound[..1]), true),
@@ -350,7 +371,7 @@ mod tests {
             (plain(algorithm_oid::SHA256_WITH_RSA, true), false),
             // Others may know what this crate does not.
             (plain(algorithm_oid::ID_ED25519, false), false),
-            (plain(&[1, 2, 3, 4], false), false),
+            (plain(straumr_crypto::oid!(1, 2, 3, 4), false), false),
         ] {
             let nothing = |_: &[u8]| vec![0; 64];
             let cert = signed_as(&algorithm, "somebody", "leaf", &key, nothing);

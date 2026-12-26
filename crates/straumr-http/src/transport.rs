@@ -619,7 +619,7 @@ mod tests {
         use straumr_tls::{
             tls::{
                 AlertDescription, Connection, Error as TlsError, Identity, RootCertStore,
-                ServerConfig, ServerPolicy, SigningKey,
+                ServerConfig, ServerPolicy, SigningKey, Trust,
             },
             x509::{Certificate, Time, Validity},
         };
@@ -653,7 +653,7 @@ mod tests {
                 Some(&TlsError::AlertReceived(AlertDescription::BadCertificate))
             );
         });
-        let direct = Direct(TlsPolicy::with_roots(roots));
+        let direct = Direct(TlsPolicy::with_trust(Trust::roots(roots).unwrap()));
         let open = |url| {
             let mut request = target(url);
             request.address = Some(address);

@@ -4,7 +4,7 @@ use super::*;
 use crate::tls::pair::drive_pair;
 use crate::tls::{
     ClientAuth, ClientPolicy, HandshakeSigner, Identity, RootCertStore, ServerPolicy, SignOp,
-    SignProgress, SignerFailure, SigningKey,
+    SignProgress, SignerFailure, SigningKey, Trust,
 };
 use crate::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
 use alloc::{string::ToString, vec};
@@ -104,11 +104,13 @@ fn greeted_logged(
     let mut roots = RootCertStore::new();
     roots.add_der(leaf()).unwrap();
     let mut server = ServerConfig::builder(ServerPolicy::public().tls13_only(), own);
-    let mut client = ClientConfig::builder(ClientPolicy::public().tls13_only())
-        .server_name("signer.example")
-        .dangerously_accept_invalid_certificates();
+    let mut client = ClientConfig::builder(
+        ClientPolicy::public().tls13_only(),
+        Trust::dangerously_accept_invalid_certificates(),
+    )
+    .server_name("signer.example");
     if let Some(identity) = other {
-        server = server.client_auth(ClientAuth::new(roots, true));
+        server = server.client_auth(ClientAuth::new(roots, true).unwrap());
         client = client.identity(identity);
     }
     if let Some(log) = log {

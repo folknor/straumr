@@ -236,11 +236,13 @@ fn an_alert_of_the_peer_drops_what_was_queued() {
     }
 
     // A client whose second hello is queued as it is turned away.
-    let client = ClientConfig::builder(ClientPolicy::public().tls13_only().first_shares(&[]))
-        .server_name("tls.example")
-        .dangerously_accept_invalid_certificates()
-        .build()
-        .unwrap();
+    let client = ClientConfig::builder(
+        ClientPolicy::public().tls13_only().first_shares(&[]),
+        Trust::dangerously_accept_invalid_certificates(),
+    )
+    .server_name("tls.example")
+    .build()
+    .unwrap();
     let mut client = Connection::client(&client).unwrap();
     let mut server = Connection::server(&tls13_server_cfg());
     server.feed(&client.pop()).unwrap();

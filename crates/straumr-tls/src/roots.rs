@@ -1250,7 +1250,7 @@ mod native {
         /// where the system has a verifier of its own. Without the file nobody is trusted.
         #[test]
         fn a_named_file_is_all_that_is_trusted_on_every_system() {
-            use crate::tls::{ClientConfig, ClientPolicy, ReferenceName};
+            use crate::tls::{ClientConfig, ClientPolicy, ReferenceName, Trust};
             use crate::x509::{Certificate, Time, Validity};
             let valid = Validity::new(
                 Time::utc(2024, 1, 1, 0, 0, 0),
@@ -1272,7 +1272,8 @@ mod native {
             let mut roots = RootCertStore::new();
             let report = roots.add_native_roots_from(Some(&file), Some(&[]));
             assert_eq!((report.into_result().unwrap(), roots.len()), (1, 1));
-            let config = ClientConfig::builder(ClientPolicy::public()).roots(roots);
+            let config =
+                ClientConfig::builder(ClientPolicy::public(), Trust::roots(roots).unwrap());
             let policy = config.build().unwrap().server_policy().unwrap();
             let now = Time::utc(2026, 1, 1, 0, 0, 0);
             let name = ReferenceName::parse("localhost").unwrap();
@@ -1452,7 +1453,7 @@ mod tests {
         let why = |reason: &crate::tls::StoreError| match reason {
             // Its `Debug` leaves the identifier out.
             crate::tls::StoreError::UnsupportedCritical(extension) => {
-                format!("critical {:?}", extension.arcs())
+                format!("critical {}", extension.oid())
             }
             reason => format!("{reason:?}"),
         };

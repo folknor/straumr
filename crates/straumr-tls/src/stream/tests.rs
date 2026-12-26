@@ -5,7 +5,7 @@ use crate::{
         AlertDescription, CertificateVerifier, ClientAuth, ClientConfig, ClientPolicy,
         HandshakeSigner, Identity, KeyLog, LocalSigner, PeerCertificates, ProtocolVersion,
         RootCertStore, ServerConfig, ServerPolicy, SignOp, SignProgress, SignerFailure, SigningKey,
-        VerifierError,
+        Trust, VerifierError,
     },
     x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
 };
@@ -210,13 +210,15 @@ fn open_logged(version: ProtocolVersion, log: Arc<dyn KeyLog>) -> TlsStream<Pipe
     .policy(|p| p.between(version, version))
     .build()
     .unwrap();
-    let client = ClientConfig::builder(ClientPolicy::public())
-        .policy(|p| p.between(version, version))
-        .server_name("localhost")
-        .dangerously_accept_invalid_certificates()
-        .key_log(log)
-        .build()
-        .unwrap();
+    let client = ClientConfig::builder(
+        ClientPolicy::public(),
+        Trust::dangerously_accept_invalid_certificates(),
+    )
+    .policy(|p| p.between(version, version))
+    .server_name("localhost")
+    .key_log(log)
+    .build()
+    .unwrap();
     let pipe = Pipe::new(Connection::server(&server));
     let mut stream = TlsStream::new(pipe, Connection::client(&client).unwrap()).unwrap();
     // Takes in whatever follows the handshake.
@@ -422,21 +424,23 @@ fn watched(fault: Fault, at_server: bool, blocks: bool, watch: &Arc<Watch>) -> (
     let mut roots = RootCertStore::new();
     roots.add_der(cert.to_der().to_vec()).unwrap();
     let server = ServerConfig::builder(ServerPolicy::public().tls13_only(), own)
-        .client_auth(ClientAuth::new(roots.clone(), true))
+        .client_auth(ClientAuth::new(roots.clone(), true).unwrap())
         .certificate_verifier(Arc::new(Anyone {
             blocks: blocks && at_server,
         }))
         .build()
         .unwrap();
-    let client = ClientConfig::builder(ClientPolicy::public().tls13_only())
-        .server_name("localhost")
-        .roots(roots)
-        .identity(other)
-        .certificate_verifier(Arc::new(Anyone {
-            blocks: blocks && !at_server,
-        }))
-        .build()
-        .unwrap();
+    let client = ClientConfig::builder(
+        ClientPolicy::public().tls13_only(),
+        Trust::roots(roots).unwrap(),
+    )
+    .server_name("localhost")
+    .identity(other)
+    .certificate_verifier(Arc::new(Anyone {
+        blocks: blocks && !at_server,
+    }))
+    .build()
+    .unwrap();
     let server = Connection::server(&server);
     let client = Connection::client(&client).unwrap();
     let (own, peer) = if at_server {
