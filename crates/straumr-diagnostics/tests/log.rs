@@ -1,7 +1,9 @@
 #![cfg(feature = "log")]
 
 use std::sync::Mutex;
-use straumr_diagnostics::{Event, LOG_TARGET, emit, enabled};
+use straumr_diagnostics::{
+    Event, LOG_TARGET, ProxyHelperQuery as Query, ProxyPacShortage as Shortage, emit, enabled,
+};
 
 // Keep the process-wide logger separate from tests that install an observer.
 struct OneLevel(Mutex<Option<log::Level>>);
@@ -24,7 +26,18 @@ impl log::Log for OneLevel {
 fn each_event_level_can_enable_diagnostics() {
     static LOGGER: OneLevel = OneLevel(Mutex::new(None));
     log::set_logger(&LOGGER).unwrap();
+    let failed = |query, code| Event::ProxyHelperFailed { query, code };
+    let short = |cause| Event::ProxyPacShortage {
+        loading: false,
+        cause,
+    };
     for (level, event) in [
+        (log::Level::Warn, failed(Query::GnomeSettings, 8)),
+        (log::Level::Warn, failed(Query::NetworkManagerLease, 1)),
+        (log::Level::Debug, failed(Query::NetworkManagerLease, 8)),
+        (log::Level::Debug, failed(Query::NetworkManagerSettings, 8)),
+        (log::Level::Warn, short(Shortage::NameTimeout)),
+        (log::Level::Debug, short(Shortage::NamePending)),
         (log::Level::Error, Event::ServerTaskPanicked),
         (
             log::Level::Error,

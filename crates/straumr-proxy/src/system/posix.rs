@@ -5,6 +5,8 @@ use crate::target::RouteSlot;
 use crate::{Bypass, Dialect, Result, proxy::Vocabulary};
 use std::collections::BTreeMap;
 use straumr_crypto::Zeroizing;
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+use straumr_diagnostics::{Event, ProxyHelperQuery, report};
 
 type Values = BTreeMap<(String, String), Zeroizing<String>>;
 
@@ -448,7 +450,11 @@ fn read_with(
     execute: impl Fn(crate::SettingsHelper, &[&str], &straumr_http::Cutoff) -> super::process::Output,
 ) -> Result<Option<SystemSettings>> {
     let run = |program, args: &[&str], nothing: fn(i32) -> bool| {
-        super::process::classify(execute(program, args, end), nothing)
+        let query = match program {
+            crate::SettingsHelper::Gsettings => ProxyHelperQuery::GnomeSettings,
+            crate::SettingsHelper::Nmcli => ProxyHelperQuery::NetworkManagerSettings,
+        };
+        super::process::classify(query, execute(program, args, end), nothing)
             .map_err(|cause| crate::Error::SettingsProgram { program, cause })
     };
     let gnome = || {
@@ -511,6 +517,11 @@ fn active_proxy(
             result => return result,
         }
     }
+    // The first time it was asked again. Now it counts as having nothing to read.
+    report!(Event::ProxyHelperFailed {
+        query: ProxyHelperQuery::NetworkManagerSettings,
+        code: 10,
+    });
     Ok(None)
 }
 

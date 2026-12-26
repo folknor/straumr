@@ -1,9 +1,11 @@
 use super::super::*;
 use super::fetch::search;
 use super::*;
+use crate::pac::script::names::lookup_broke;
 use crate::{FileFailure, PacFetchFailure as Fetch, pac::wpad::Candidate};
 use futures_lite::future::{block_on, poll_once};
 use std::thread;
+use std::time::Instant;
 
 fn run(body: &str, url: &str) -> Result<String> {
     let text = format!("function FindProxyForURL(url, host) {{ {body} }}");
@@ -70,7 +72,10 @@ fn dns_releases_the_cache_before_calling_the_clock() {
         clock: Arc::new(Checking),
         ..Runtime::default()
     });
-    arm(Cutoff::after(Arc::new(straumr_http::SystemClock), LONG));
+    arm(
+        Cutoff::after(Arc::new(straumr_http::SystemClock), LONG),
+        false,
+    );
     assert!(
         resolve("localhost")
             .unwrap()
@@ -126,7 +131,7 @@ fn script_cache_distinguishes_sources_and_bounds_entries() {
     assert!(matches!(
         ask(&text),
         Err(Error::PacLookup { cause, .. })
-            if matches!(*cause, Cause::Evaluate(ScriptFailure::DoesNotLoad))
+            if matches!(*cause, Cause::Evaluate(ScriptFailure::DoesNotLoad { .. }))
     ));
 }
 
@@ -434,9 +439,8 @@ fn a_fetch_held_up_past_its_end_is_out_of_time() {
             at,
         });
         let runtime = Runtime {
-            dates: None,
             clock,
-            tuning: crate::PacScriptTuning::default(),
+            ..Runtime::default()
         };
         let budget = Cutoff::after(Arc::clone(&runtime.clock), Duration::from_secs(5));
         load_from(
@@ -518,6 +522,7 @@ fn shown(why: &Cause) -> String {
         Cause::Fetch(Fetch::Redirect { status, refusal }) => {
             format!("Redirect({}, {refusal:?})", status.as_u16())
         }
+        Cause::Evaluate(ScriptFailure::DoesNotLoad { .. }) => "Evaluate(DoesNotLoad)".into(),
         why => format!("{why:?}"),
     }
 }
@@ -782,7 +787,10 @@ fn a_failure_in_a_hurry_is_not_kept() {
         (Cause::Evaluate(ScriptFailure::WorkerStart), Says::Here),
         (Cause::Evaluate(ScriptFailure::Limit), Says::Here),
         // What is no matter of time is kept in any case.
-        (Cause::Evaluate(ScriptFailure::DoesNotLoad), Says::Source),
+        (
+            Cause::Evaluate(ScriptFailure::DoesNotLoad { at: None }),
+            Says::Source,
+        ),
         (http(straumr_http::ErrorKind::Truncated), Says::Source),
         (lease(Program::Spawn(io())), Says::Source),
         (domain(FileFailure::Open(io())), Says::Source),
@@ -892,7 +900,7 @@ fn a_failed_answer_names_the_candidate_that_gave_the_script() {
         assert!(matches!(
             &error,
             Error::PacLookup { discovery: crate::PacDiscovery::Wpad(Some(found)), cause }
-                if *found == at && matches!(**cause, Cause::Evaluate(ScriptFailure::Threw))
+                if *found == at && matches!(**cause, Cause::Evaluate(ScriptFailure::Threw { .. }))
         ));
         assert!(error.to_string().contains("index 2"), "{error}");
     }
@@ -1009,9 +1017,8 @@ fn the_first_candidate_that_is_not_absent_decides() {
 fn silence_is_not_absence() {
     let clock = straumr_test_support::HandClock::new();
     let runtime = Runtime {
-        dates: None,
         clock: clock.handle(),
-        tuning: crate::PacScriptTuning::default(),
+        ..Runtime::default()
     };
     let replies = vec![
         ("/script".into(), plain("200 OK", "", PAC)),
@@ -1060,9 +1067,8 @@ fn time_that_ends_after_the_last_candidate_changes_nothing() {
     let server = answering(vec![("/404".into(), plain("404 X", "", ""))]);
     let clock = Arc::new(Manual(Mutex::new(crate::tuning::monotonic_now())));
     let runtime = Runtime {
-        dates: None,
         clock: Arc::<Manual>::clone(&clock),
-        tuning: crate::PacScriptTuning::default(),
+        ..Runtime::default()
     };
     let budget = Cutoff::after(Arc::clone(&runtime.clock), LONG);
     let mut left = Some(format!("http://{}/404", server.address()));
@@ -1137,45 +1143,40 @@ fn script_limits_can_be_off_or_huge() {
 #[test]
 fn discovery_full_dns_cache_still_resolves_new_names() {
     let now = crate::tuning::monotonic_now();
-    arm(Cutoff::after(Arc::new(straumr_http::SystemClock), LONG));
+    arm(
+        Cutoff::after(Arc::new(straumr_http::SystemClock), LONG),
+        false,
+    );
     NAMES.with_borrow_mut(|names| {
         for i in 0..limits::CACHED_NAMES {
-            names.insert(format!("cached-{i}.test"), (now, Vec::new()));
+            names.know(&format!("cached-{i}.test"), now, Vec::new());
         }
     });
     let resolved = resolve("localhost").unwrap();
     assert!(resolved.iter().any(IpAddr::is_loopback));
     NAMES.with_borrow(|names| {
         assert_eq!(names.len(), limits::CACHED_NAMES);
-        assert_eq!(names["localhost"].1, resolved);
+        assert_eq!(names.known("localhost"), Some(resolved.as_slice()));
     });
 }
 
 #[test]
 fn host_function_budget() {
-    arm(Cutoff::after(
-        Arc::new(straumr_http::SystemClock),
-        Duration::from_secs(5),
-    ));
+    let soon = Cutoff::after(Arc::new(straumr_http::SystemClock), Duration::from_secs(5));
+    arm(soon, false);
     // Address literals and cached names cost no lookup.
     BUDGET.with_borrow_mut(|b| b.as_mut().unwrap().lookups = 0);
     assert_eq!(
         resolve("192.0.2.1").unwrap(),
         [IpAddr::from([192, 0, 2, 1])]
     );
-    NAMES.with_borrow_mut(|n| {
-        n.insert(
-            "cached.x".into(),
-            (crate::tuning::monotonic_now(), Vec::new()),
-        )
-    });
+    let now = crate::tuning::monotonic_now();
+    NAMES.with_borrow_mut(|names| names.know("cached.x", now, Vec::new()));
     assert!(resolve("cached.x").unwrap().is_empty());
     // A spent budget throws before asking the resolver.
     assert!(resolve("never.asked.invalid").is_err());
-    arm(Cutoff::after(
-        Arc::new(straumr_http::SystemClock),
-        Duration::from_secs(5),
-    ));
+    let soon = Cutoff::after(Arc::new(straumr_http::SystemClock), Duration::from_secs(5));
+    arm(soon, false);
     let ok = spend(|b| glob_within("*", &"a".repeat(1000), &mut b.meter())).unwrap();
     assert!(ok);
     // The pattern's one byte: a lone star scans nothing.
@@ -1184,10 +1185,8 @@ fn host_function_budget() {
         limits::GLOB_STEPS - 1
     );
     // Past the deadline nothing is spent.
-    arm(Cutoff::after(
-        Arc::new(straumr_http::SystemClock),
-        Duration::ZERO,
-    ));
+    let past = Cutoff::after(Arc::new(straumr_http::SystemClock), Duration::ZERO);
+    arm(past, false);
     assert!(spend(|_| Some(())).is_err());
 }
 /// Also those that ask nobody, such as for a cached name, and before an
@@ -1198,25 +1197,25 @@ fn no_host_function_begins_past_the_deadline() {
     let time = |time| Cutoff::after(Arc::clone(&clock), time);
     let long = Duration::from_secs(60);
     RUNTIME.set(Runtime {
-        dates: None,
         clock: Arc::clone(&clock),
-        tuning: crate::PacScriptTuning::default(),
+        ..Runtime::default()
     });
     NAMES.with_borrow_mut(|names| {
         let list = vec![IpAddr::from([192, 0, 2, 1])];
-        names.insert("cached.x".into(), (clock.now(), list))
+        names.know("cached.x", clock.now(), list);
     });
-    arm(time(long));
-    let mut context = load(
+    arm(time(long), false);
+    let mut program = load(
         "var seen = 0; var arg = { toString: function () { seen++; return 'cached.x'; } };
          function FindProxyForURL(u, h) { return ''; }",
     )
     .unwrap();
+    let context = &mut program.context;
     for (name, _, _) in FUNCTIONS {
         let call = format!("seen = 0; {name}(arg, '192.0.2.0', '255.255.255.0'); seen");
-        arm(time(long));
+        arm(time(long), false);
         assert!(context.eval(Code::from_bytes(&call)).is_ok(), "{name}");
-        arm(time(Duration::ZERO));
+        arm(time(Duration::ZERO), false);
         assert!(context.eval(Code::from_bytes(&call)).is_err(), "{name}");
         let seen = context.eval(Code::from_bytes("seen")).unwrap();
         assert_eq!(seen.as_number(), Some(0.0), "{name}");
@@ -1241,7 +1240,10 @@ fn a_pathological_glob_throws_promptly() {
 }
 #[test]
 fn a_loop_at_load_hits_a_cacheable_execution_limit() {
-    arm(Cutoff::after(Arc::new(straumr_http::SystemClock), LONG));
+    arm(
+        Cutoff::after(Arc::new(straumr_http::SystemClock), LONG),
+        false,
+    );
     let Err(why) = load("while (true) {}") else {
         panic!("loop loaded");
     };

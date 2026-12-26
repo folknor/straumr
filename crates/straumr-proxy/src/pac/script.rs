@@ -3,6 +3,8 @@
 // CFNetwork runs even inline scripts on macOS.
 #[cfg(any(test, not(target_os = "macos")))]
 pub(super) mod cache;
+mod names;
+mod place;
 
 #[cfg(any(test, not(target_os = "macos")))]
 use crate::work::{Allowance, Runner};
@@ -12,23 +14,26 @@ use crate::{
     work::Turn,
 };
 use boa_engine::{
-    Context, JsArgs, JsError, JsResult, JsString, JsValue, NativeFunction, Source as Code,
-    error::EngineError, object::builtins::JsFunction,
+    Context, JsArgs, JsError, JsObject, JsResult, JsString, JsValue, NativeFunction,
+    Source as Code, error::EngineError, object::builtins::JsFunction,
 };
 use std::{
-    cell::RefCell,
-    collections::HashMap,
+    cell::{Cell, RefCell},
+    collections::HashSet,
+    io,
+    marker::PhantomData,
     net::{IpAddr, Ipv4Addr, ToSocketAddrs, UdpSocket},
     sync::{
         Arc,
         mpsc::{self, Receiver, Sender},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use crate::ScriptFailure;
-use crate::aside::{Unanswered, aside};
 use crate::tuning::{NoAnswer, answer, pac as limits};
+use names::{NAMES, Names, resolve};
+use straumr_diagnostics::{Event, ProxyPacShortage as Shortage, report};
 use straumr_http::Cutoff;
 
 /// The date and time functions, which follow Chromium.
@@ -44,7 +49,10 @@ struct Runtime {
     dates: Option<Arc<DateSources>>,
     clock: Arc<dyn straumr_http::Clock>,
     tuning: crate::PacScriptTuning,
+    /// The system's, but in tests. It has no time limit.
+    resolver: Arc<Resolve>,
 }
+type Resolve = dyn Fn(&str) -> io::Result<Vec<IpAddr>> + Send + Sync;
 
 impl Default for Runtime {
     fn default() -> Self {
@@ -52,6 +60,10 @@ impl Default for Runtime {
             dates: None,
             clock: Arc::new(straumr_http::SystemClock),
             tuning: crate::PacScriptTuning::default(),
+            resolver: Arc::new(|name| {
+                let found = (name, 0).to_socket_addrs()?;
+                Ok(found.map(|address| address.ip()).collect())
+            }),
         }
     }
 }
@@ -85,8 +97,46 @@ impl boa_engine::context::HostHooks for ScriptClock {
 struct Question {
     url: String,
     host: String,
-    reply: async_channel::Sender<Result<String>>,
+    reply: async_channel::Sender<Reply<String>>,
     budget: Cutoff,
+}
+
+/// What the script's thread has to say, once.
+struct Reply<T> {
+    answer: Result<T>,
+    seen: Seen,
+}
+/// What the script had to do without, for whoever gets the reply to report. The thread
+/// itself does so if nobody does.
+#[must_use]
+#[derive(Default)]
+struct Seen(Vec<Event>);
+impl Seen {
+    fn told(self) {
+        for event in self.0 {
+            report!(event);
+        }
+    }
+}
+fn deliver<T>(to: &async_channel::Sender<Reply<T>>, answer: Result<T>, seen: Seen) {
+    if let Err(unsent) = to.try_send(Reply { answer, seen }) {
+        unsent.into_inner().seen.told();
+    }
+}
+/// A reply that comes when the time is up is no answer, but what it has seen counts.
+fn receive<T>(
+    budget: &Cutoff,
+    from: &async_channel::Receiver<Reply<T>>,
+) -> (std::result::Result<Result<T>, NoAnswer>, Seen) {
+    match answer(budget, from) {
+        Ok(reply) => (Ok(reply.answer), reply.seen),
+        Err(why) => {
+            // From here on the thread keeps what it has.
+            from.close();
+            let late = from.try_recv().map(|reply| reply.seen);
+            (Err(why), late.unwrap_or_default())
+        }
+    }
 }
 enum State {
     Running(Sender<Question>),
@@ -108,12 +158,14 @@ struct Asked {
     answer: Result<String>,
     /// It gave no answer in time, and is set aside now.
     hung: bool,
+    seen: Seen,
 }
 impl Asked {
     /// Only once the turn is over: whoever is told of it can ask the same script.
     fn told(self) -> Result<String> {
+        self.seen.told();
         if self.hung {
-            straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyPacWorkerQuarantined);
+            report!(Event::ProxyPacWorkerQuarantined);
         }
         self.answer
     }
@@ -123,11 +175,12 @@ impl Worker {
     // Callers bound the input in bytes before any character decoding.
     fn load(text: &str, budget: &Cutoff, runtime: Runtime) -> Result<Self> {
         let text: Arc<str> = text.into();
-        let state = State::Running(start(Arc::clone(&text), budget, runtime.clone())?);
+        let (started, seen) = start(Arc::clone(&text), budget, runtime.clone());
+        seen.told();
         Ok(Self {
             text,
             runtime,
-            state,
+            state: State::Running(started?),
         })
     }
 
@@ -137,7 +190,9 @@ impl Worker {
         let refused = |why| Asked {
             answer: Err(why),
             hung: false,
+            seen: Seen::default(),
         };
+        let mut seen = Seen::default();
         if budget.expired() {
             return refused(Error::Script(ScriptFailure::BudgetSpent));
         }
@@ -147,15 +202,30 @@ impl Worker {
                 if !until.expired() {
                     return refused(Error::Script(ScriptFailure::Quarantined));
                 }
-                match start(Arc::clone(&self.text), budget, self.runtime.clone()) {
+                let started = start(Arc::clone(&self.text), budget, self.runtime.clone());
+                seen = started.1;
+                match started.0 {
                     Ok(tx) => {
                         self.state = State::Running(tx.clone());
                         tx
                     }
-                    Err(why) => return refused(why),
+                    Err(why) => {
+                        return Asked {
+                            seen,
+                            ..refused(why)
+                        };
+                    }
                 }
             }
         };
+        // Starting it can have taken all of that. A thread that has not been asked is not
+        // set aside for keeping silent.
+        if budget.expired() {
+            return Asked {
+                seen,
+                ..refused(Error::Script(ScriptFailure::BudgetSpent))
+            };
+        }
         let (reply, rx) = async_channel::bounded(1);
         let question = Question {
             url: target.pac_url(),
@@ -163,18 +233,23 @@ impl Worker {
             reply,
             budget: budget.clone(),
         };
-        let asked = tx.send(question).ok();
-        if let Some(Ok(answer)) = asked.map(|()| answer(budget, &rx)) {
-            return Asked {
-                answer,
-                hung: false,
-            };
+        if tx.send(question).is_ok() {
+            let (answer, of_call) = receive(budget, &rx);
+            seen.0.extend(of_call.0);
+            if let Ok(answer) = answer {
+                return Asked {
+                    answer,
+                    hung: false,
+                    seen,
+                };
+            }
         }
         let clock = Arc::clone(&self.runtime.clock);
         self.state = State::Stuck(Cutoff::after(clock, self.runtime.tuning.quarantine));
         Asked {
             answer: Err(Error::Script(ScriptFailure::NoAnswer)),
             hung: true,
+            seen,
         }
     }
 }
@@ -217,7 +292,7 @@ impl PacScript {
             Runtime {
                 clock,
                 tuning,
-                dates: None,
+                ..Runtime::default()
             },
         )
     }
@@ -250,6 +325,7 @@ impl PacScript {
                 clock,
                 tuning,
                 dates: Some(dates),
+                ..Runtime::default()
             },
         )
     }
@@ -304,57 +380,94 @@ impl PacScript {
     }
 }
 
-fn start(text: Arc<str>, budget: &Cutoff, runtime: Runtime) -> Result<Sender<Question>> {
+fn start(text: Arc<str>, budget: &Cutoff, runtime: Runtime) -> (Result<Sender<Question>>, Seen) {
+    let failed = |why| (Err(Error::Script(why)), Seen::default());
     if budget.expired() {
-        return Err(Error::Script(crate::ScriptFailure::LoadTimeout));
+        return failed(ScriptFailure::LoadTimeout);
     }
-    let slot = SCRIPT_WORKERS
-        .try_acquire()
-        .ok_or(Error::Script(crate::ScriptFailure::WorkerCapacity))?;
+    let Some(slot) = SCRIPT_WORKERS.try_acquire() else {
+        return failed(ScriptFailure::WorkerCapacity);
+    };
     let (tx, rx) = mpsc::channel();
     let (ready_tx, ready) = async_channel::bounded(1);
     let worker_budget = budget.clone();
-    straumr_diagnostics::NamedThread::new("pac")
+    let started = straumr_diagnostics::NamedThread::new("pac")
         .with_stack_size(limits::SCRIPT_STACK)
         .spawn(move || {
             let _slot = slot;
             RUNTIME.set(runtime);
             work(&text, worker_budget, &ready_tx, &rx);
-        })
-        .map_err(|_| Error::Script(ScriptFailure::WorkerStart))?;
-    answer(budget, &ready).map_err(|why| {
-        Error::Script(match why {
+        });
+    if started.is_err() {
+        return failed(ScriptFailure::WorkerStart);
+    }
+    let (loaded, seen) = receive(budget, &ready);
+    let loaded = loaded.unwrap_or_else(|why| {
+        Err(Error::Script(match why {
             NoAnswer::Expired => ScriptFailure::LoadTimeout,
             NoAnswer::Gone => ScriptFailure::Engine,
-        })
-    })??;
-    Ok(tx)
+        }))
+    });
+    (loaded.map(|()| tx), seen)
 }
+
 fn work(
     text: &str,
     budget: Cutoff,
-    ready: &async_channel::Sender<Result<()>>,
+    ready: &async_channel::Sender<Reply<()>>,
     questions: &Receiver<Question>,
 ) {
-    // Top-level code may call the host functions too.
-    arm(budget);
-    let mut context = match load(text) {
-        Ok(context) => context,
-        Err(why) => {
-            drop(ready.try_send(Err(Error::Script(why))));
-            return;
+    let (loaded, seen) = evaluate(budget, true, || load(text));
+    let mut program = match loaded {
+        Ok(program) => {
+            deliver(ready, Ok(()), seen);
+            Some(program)
         }
+        Err(why) => return deliver(ready, Err(Error::Script(why)), seen),
     };
-    drop(ready.try_send(Ok(())));
     while let Ok(q) = questions.recv() {
-        arm(q.budget);
-        // What a script throws can quote the URL, so it is not passed on.
-        let answer = ask(&mut context, &q.url, &q.host)
-            .map_err(|_| Error::Script(crate::ScriptFailure::Threw))
-            .and_then(|a| a.ok_or(Error::Script(crate::ScriptFailure::NotText)));
-        drop(q.reply.try_send(answer));
+        let mut seen = Seen::default();
+        // What a script keeps from its load can rest on a name that nobody knew then. By
+        // now it is known, and the script goes on as if it were not. A script that does
+        // not load with the answer has no routes, and those without it are not given.
+        if NAMES.with_borrow_mut(Names::contradict_the_load) {
+            program = None;
+        }
+        let ready = match program.take() {
+            Some(program) => Ok(program),
+            None => {
+                let (loaded, of_load) = evaluate(q.budget.clone(), true, || load(text));
+                seen = of_load;
+                loaded
+            }
+        };
+        let answer = match ready {
+            Err(why) => Err(why),
+            Ok(ready) => {
+                let program = program.insert(ready);
+                if q.budget.expired() {
+                    Err(ScriptFailure::BudgetSpent)
+                } else {
+                    let (answer, of_call) =
+                        evaluate(q.budget, false, || program.ask(&q.url, &q.host));
+                    seen.0.extend(of_call.0);
+                    answer
+                }
+            }
+        };
+        deliver(&q.reply, answer.map_err(Error::Script), seen);
     }
 }
+
+/// Runs one load or one call with a budget of its own.
+fn evaluate<T>(deadline: Cutoff, loading: bool, run: impl FnOnce() -> T) -> (T, Seen) {
+    arm(deadline, loading);
+    let result = run();
+    let short = BUDGET.take().map_or_else(Vec::new, |budget| budget.short);
+    let event = |cause| Event::ProxyPacShortage { loading, cause };
+    (result, Seen(short.into_iter().map(event).collect()))
+}
+
 fn entry(context: &mut Context) -> JsResult<JsFunction> {
     context
         .global_object()
@@ -363,23 +476,83 @@ fn entry(context: &mut Context) -> JsResult<JsFunction> {
         .and_then(JsFunction::from_object)
         .ok_or_else(|| JsError::from_opaque(JsValue::undefined()))
 }
+
+/// A loaded script.
+struct Program {
+    context: Context,
+    places: place::Places,
+}
+
 /// Keep engine execution limits distinct from shortages reported by host functions.
-fn load(text: &str) -> std::result::Result<Context, ScriptFailure> {
+fn load(text: &str) -> std::result::Result<Program, ScriptFailure> {
+    NAMES.with_borrow_mut(Names::forget_doubts);
     let mut context = engine().map_err(|_| ScriptFailure::Engine)?;
-    let loaded = context
-        .eval(Code::from_bytes(text))
+    let places = place::Places::of(&context);
+    let parsed = boa_engine::Script::parse(place::source(text), None, &mut context);
+    let is_script = parsed.is_ok();
+    let loaded = parsed
+        .and_then(|script| script.evaluate(&mut context))
         .and_then(|_| entry(&mut context));
     let Err(error) = loaded else {
-        return Ok(context);
+        return Ok(Program { context, places });
     };
     // First: what a host function throws can be caught, and lead to another
     // failure further on.
-    let shortage = BUDGET.with_borrow(|budget| budget.as_ref().and_then(|b| b.shortage));
-    Err(shortage.unwrap_or_else(|| match error.as_engine() {
-        Some(EngineError::RuntimeLimit(_)) => ScriptFailure::ExecutionLimit,
-        Some(_) => ScriptFailure::Engine,
-        None => ScriptFailure::DoesNotLoad,
-    }))
+    let short = BUDGET.with_borrow(|budget| {
+        let budget = budget.as_ref()?;
+        if budget.late.get() {
+            Some(ScriptFailure::LoadTimeout)
+        } else {
+            (!budget.short.is_empty()).then_some(ScriptFailure::Limit)
+        }
+    });
+    Err(short
+        .or_else(|| of_engine(&error))
+        .unwrap_or_else(|| ScriptFailure::DoesNotLoad {
+            at: if is_script {
+                places.of_error(error, &mut context)
+            } else {
+                place::of_syntax(text)
+            },
+        }))
+}
+
+/// `None` if the script failed and the engine did not.
+fn of_engine(error: &JsError) -> Option<ScriptFailure> {
+    error.as_engine().map(|error| match error {
+        EngineError::RuntimeLimit(_) => ScriptFailure::ExecutionLimit,
+        _ => ScriptFailure::Engine,
+    })
+}
+
+impl Program {
+    /// Unlike a load, a call that fails is told apart by what ended it. It says nothing
+    /// about later ones.
+    fn ask(&mut self, url: &str, host: &str) -> std::result::Result<String, ScriptFailure> {
+        let context = &mut self.context;
+        let args = [url, host].map(|s| JsValue::from(JsString::from(s)));
+        let answer =
+            entry(context).and_then(|entry| entry.call(&JsValue::undefined(), &args, context));
+        match answer {
+            // Browsers count anything else as a failure.
+            Ok(answer) => answer
+                .as_string()
+                .map(|s| s.to_std_string_lossy())
+                .ok_or(ScriptFailure::NotText),
+            Err(error) => Err(of_engine(&error)
+                .or_else(|| {
+                    Refused::of(&error).map(|refused| match refused.late {
+                        true => ScriptFailure::NoAnswer,
+                        false => ScriptFailure::Limit,
+                    })
+                })
+                // What a script throws can quote the URL, so it is not passed on. Where
+                // it did is two numbers.
+                .unwrap_or_else(|| ScriptFailure::Threw {
+                    at: self.places.of_error(error, context),
+                })),
+        }
+    }
 }
 /// All that a script finds there.
 fn engine() -> JsResult<Context> {
@@ -403,7 +576,7 @@ fn engine() -> JsResult<Context> {
             // Every host function passes here. The budget is let go before the
             // function runs, which can use it and call another one.
             NativeFunction::from_copy_closure(move |this, args, context| {
-                spend(|_| Some(()))?;
+                spend(|_| Some(())).map_err(|refused| refused.thrown(context))?;
                 function(this, args, context)
             }),
         )?;
@@ -411,13 +584,6 @@ fn engine() -> JsResult<Context> {
     context.eval(Code::from_bytes(PRELUDE))?;
     Ok(context)
 }
-/// None is a value that is not a string, which browsers count as a failure.
-fn ask(context: &mut Context, url: &str, host: &str) -> JsResult<Option<String>> {
-    let args = [url, host].map(|s| JsValue::from(JsString::from(s)));
-    let answer = entry(context)?.call(&JsValue::undefined(), &args, context)?;
-    Ok(answer.as_string().map(|s| s.to_std_string_lossy()))
-}
-
 type Function = fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>;
 fn arg(args: &[JsValue], i: usize, context: &mut Context) -> JsResult<String> {
     Ok(args
@@ -432,21 +598,28 @@ fn joined(list: &[IpAddr]) -> JsResult<JsValue> {
     let list: Vec<_> = list.iter().map(ToString::to_string).collect();
     string(&list.join(";"))
 }
+/// [`resolve`] for a host function.
+fn addresses(host: &str, context: &Context) -> JsResult<Vec<IpAddr>> {
+    resolve(host).map_err(|refused| refused.thrown(context))
+}
 const FUNCTIONS: &[(&str, usize, Function)] = &[
     ("dnsResolve", 1, |_, a, c| {
-        match resolve(&arg(a, 0, c)?)?.iter().find(|a| a.is_ipv4()) {
+        match addresses(&arg(a, 0, c)?, c)?.iter().find(|a| a.is_ipv4()) {
             Some(ip) => string(&ip.to_string()),
             None => Ok(JsValue::null()),
         }
     }),
     ("dnsResolveEx", 1, |_, a, c| {
-        joined(&resolve(&arg(a, 0, c)?)?)
+        joined(&addresses(&arg(a, 0, c)?, c)?)
     }),
     ("isResolvable", 1, |_, a, c| {
-        Ok(resolve(&arg(a, 0, c)?)?.iter().any(IpAddr::is_ipv4).into())
+        Ok(addresses(&arg(a, 0, c)?, c)?
+            .iter()
+            .any(IpAddr::is_ipv4)
+            .into())
     }),
     ("isResolvableEx", 1, |_, a, c| {
-        Ok((!resolve(&arg(a, 0, c)?)?.is_empty()).into())
+        Ok((!addresses(&arg(a, 0, c)?, c)?.is_empty()).into())
     }),
     ("myIpAddress", 0, |_, _, _| {
         string(
@@ -470,7 +643,7 @@ const FUNCTIONS: &[(&str, usize, Function)] = &[
         };
         let host = match reference_ipv4(&host) {
             Some(ip) => vec![IpAddr::V4(ip)],
-            None => resolve(&host)?,
+            None => addresses(&host, c)?,
         };
         Ok(host.iter().find(|a| a.is_ipv4()).is_some_and(within).into())
     }),
@@ -514,7 +687,8 @@ const FUNCTIONS: &[(&str, usize, Function)] = &[
     // client can pick its own URL into a rule.
     ("shExpMatch", 2, |_, a, c| {
         let (text, pattern) = (arg(a, 0, c)?, arg(a, 1, c)?);
-        Ok(spend(|b| glob_within(&pattern, &text, &mut b.meter()))?.into())
+        let matches = spend(|b| glob_within(&pattern, &text, &mut b.meter()));
+        Ok(matches.map_err(|refused| refused.thrown(c))?.into())
     }),
     ("isPlainHostName", 1, |_, a, c| {
         // As Chromium: an address literal is not plain, but `[::1]` is.
@@ -547,6 +721,8 @@ const FUNCTIONS: &[(&str, usize, Function)] = &[
     ("convert_addr", 1, |_, a, c| {
         Ok(convert_addr(&arg(a, 0, c)?).into())
     }),
+    // The text is the script's and can hold the URL, which neither an error nor an
+    // event may, so it goes nowhere.
     ("alert", 1, |_, _, _| Ok(JsValue::undefined())),
 ];
 
@@ -566,67 +742,108 @@ struct WorkBudget {
     /// passed. Besides that only a glob checks it while it matches, and a DNS
     /// lookup before and after. The others end their work first.
     deadline: Cutoff,
-    /// Why a host function could not do its work, if one could not. The script
-    /// is not to blame for what it makes of that.
-    shortage: Option<ScriptFailure>,
+    /// A host function was found past the deadline. Whoever sees that says so, since a
+    /// look at the clock after a refusal cannot tell what it was for.
+    late: Cell<bool>,
+    /// What host functions had to do without, each once. The script is not to blame for
+    /// what it makes of that.
+    short: Vec<Shortage>,
+    /// Names that the script was told are missing though nobody knows.
+    unknown: HashSet<String>,
+    /// The script is being loaded, and keeps what it finds out.
+    loading: bool,
 }
 thread_local! {
-    /// Of the one script that runs on this thread.
-    static NAMES: RefCell<HashMap<String, (Instant, Vec<IpAddr>)>> = RefCell::default();
     static RUNTIME: RefCell<Runtime> = RefCell::default();
     static BUDGET: RefCell<Option<WorkBudget>> = const { RefCell::new(None) };
+    /// The number of the present load or call.
+    static EVALUATIONS: Cell<u64> = const { Cell::new(0) };
 }
 impl WorkBudget {
     /// The glob meter: its steps, and the deadline, which it also checks
     /// while a match runs.
     fn meter(&mut self) -> Meter<'_, impl Fn() -> bool + '_> {
         let Self {
-            steps, deadline, ..
+            steps,
+            deadline,
+            late,
+            ..
         } = self;
-        let deadline: &Cutoff = deadline;
-        Meter::new(steps, move || deadline.expired())
+        let (deadline, late): (&Cutoff, &Cell<bool>) = (deadline, late);
+        Meter::new(steps, move || {
+            late.set(late.get() || deadline.expired());
+            late.get()
+        })
     }
 }
-/// A fresh budget for the call about to run.
-fn arm(deadline: Cutoff) {
+/// A fresh budget for what is about to run.
+fn arm(deadline: Cutoff, loading: bool) {
+    EVALUATIONS.set(EVALUATIONS.get() + 1);
     BUDGET.set(Some(WorkBudget {
         steps: limits::GLOB_STEPS,
         lookups: limits::LOOKUPS_PER_CALL,
         deadline,
-        shortage: None,
+        late: Cell::new(false),
+        short: Vec::new(),
+        unknown: HashSet::new(),
+        loading,
     }));
 }
 /// Note that a host function had to do without something.
-fn fell_short() {
+fn fell_short(cause: Shortage) {
     BUDGET.with_borrow_mut(|budget| {
-        if let Some(budget) = budget {
-            budget.shortage.get_or_insert(ScriptFailure::Limit);
+        if let Some(budget) = budget
+            && !budget.short.contains(&cause)
+        {
+            budget.short.push(cause);
         }
     });
 }
+
+/// A host function does not answer, and throws.
+#[derive(Clone, Copy, Debug)]
+struct Refused {
+    /// Because the time was up.
+    late: bool,
+}
+enum OfHost {}
+/// What the exception holds, out of the script's reach: that it is ours, the number of
+/// the load or call that it belongs to, and whether that was late. Nothing that the
+/// script can read or make tells it apart from an exception of its own.
+type Exception = (PhantomData<OfHost>, u64, bool);
+
+impl Refused {
+    fn thrown(self, context: &Context) -> JsError {
+        let data: Exception = (PhantomData, EVALUATIONS.get(), self.late);
+        let error = context.intrinsics().constructors().error().prototype();
+        JsError::from_opaque(JsObject::from_proto_and_data(error, data).into())
+    }
+
+    /// Whether what ended the present call is such an exception. One that was kept from an
+    /// earlier call is the script's.
+    fn of(error: &JsError) -> Option<Self> {
+        let thrown = error.as_opaque()?.as_object()?;
+        let data = thrown.downcast_ref::<Exception>()?;
+        (data.1 == EVALUATIONS.get()).then_some(Self { late: data.2 })
+    }
+}
+
 /// Run `work` against this call's budget; None from it means spent.
-fn spend<T>(work: impl FnOnce(&mut WorkBudget) -> Option<T>) -> JsResult<T> {
-    let exhausted = || -> JsError {
-        boa_engine::JsNativeError::range()
-            .with_message("the host function budget of this call is spent")
-            .into()
-    };
-    BUDGET.with_borrow_mut(|budget| {
-        let budget = budget.as_mut().ok_or_else(exhausted)?;
-        let done = if budget.deadline.expired() {
-            None
-        } else {
-            work(budget)
-        };
-        done.ok_or_else(|| {
-            let why = if budget.deadline.expired() {
-                ScriptFailure::LoadTimeout
-            } else {
-                ScriptFailure::Limit
-            };
-            budget.shortage = Some(why);
-            exhausted()
-        })
+fn spend<T>(work: impl FnOnce(&mut WorkBudget) -> Option<T>) -> std::result::Result<T, Refused> {
+    let done = BUDGET.with_borrow_mut(|budget| {
+        let budget = budget.as_mut()?;
+        if budget.deadline.expired() {
+            budget.late.set(true);
+            return None;
+        }
+        work(budget)
+    });
+    done.ok_or_else(|| {
+        let late = BUDGET.with_borrow(|budget| budget.as_ref().is_some_and(|b| b.late.get()));
+        if !late {
+            fell_short(Shortage::WorkLimit);
+        }
+        Refused { late }
     })
 }
 /// The PAC reference's dotted quad: four groups of one to three digits, each
@@ -692,70 +909,6 @@ fn js_number(group: &str) -> Option<f64> {
     }
     group.parse().ok()
 }
-/// The system resolver has no time limit, so it runs on a thread that may be
-/// left behind.
-fn resolve(host: &str) -> JsResult<Vec<IpAddr>> {
-    if let Ok(ip) = host.parse() {
-        return Ok(vec![ip]);
-    }
-    let (now, ttl, timeout) = RUNTIME.with_borrow(|runtime| {
-        (
-            runtime.clock.now(),
-            runtime.tuning.dns_ttl,
-            runtime.tuning.dns_timeout,
-        )
-    });
-    let cached = NAMES.with_borrow_mut(|names| {
-        names.retain(|_, (at, _)| now.saturating_duration_since(*at) < ttl);
-        names.get(host).map(|(_, list)| list.clone())
-    });
-    if let Some(list) = cached {
-        return Ok(list);
-    }
-    let wait = spend(|b| {
-        b.lookups = b.lookups.checked_sub(1)?;
-        Some(b.deadline.within(timeout))
-    })?;
-    let unable = || {
-        fell_short();
-        JsError::from_opaque(JsValue::undefined())
-    };
-    let name = host.to_string();
-    let answer = aside(&wait, &DNS_LOOKUPS, move |_slot| {
-        (name.as_str(), 0)
-            .to_socket_addrs()
-            .map(|l| l.map(|a| a.ip()).collect())
-    });
-    // To the script, a name that is not found in time does not exist.
-    let list: Vec<_> = match answer {
-        Ok(Ok(list)) => list,
-        Ok(Err(e)) if !lookup_broke(&e) => Vec::new(),
-        Err(Unanswered::Capacity) => return Err(unable()),
-        // Bound, so that the error counts as read where no other code reads it.
-        Err(Unanswered::Start(_error)) => return Err(unable()),
-        _ => {
-            fell_short();
-            Vec::new()
-        }
-    };
-    // An exhausted evaluation deadline must never produce a false DNS predicate.
-    spend(|_| Some(()))?;
-    let at = RUNTIME.with_borrow(|runtime| runtime.clock.now());
-    NAMES.with_borrow_mut(|names| {
-        // Capacity bounds what we remember. It must never turn a new
-        // lookup into a negative answer for the rest of the TTL.
-        if names.len() >= limits::CACHED_NAMES
-            && let Some(oldest) = names
-                .iter()
-                .min_by_key(|(_, (at, _))| *at)
-                .map(|(name, _)| name.clone())
-        {
-            names.remove(&oldest);
-        }
-        names.insert(host.into(), (at, list.clone()));
-        Ok(list)
-    })
-}
 /// The source address of the default route. Connecting a UDP socket only
 /// asks the routing table and sends nothing.
 fn own_address(v6: bool) -> Option<IpAddr> {
@@ -781,16 +934,18 @@ fn own_address(v6: bool) -> Option<IpAddr> {
         {
             None
         }
-        // It is not known. A host without IPv6 can end here as well, which
-        // matters only to a script that then does not load.
+        Err(e) if straumr_time::tcp::no_family(&e) => None,
+        // It is not known. A script that was loaded with this is not loaded again: where
+        // sockets are forbidden that would never end.
         Err(_) => {
-            fell_short();
+            fell_short(Shortage::OwnAddress);
             None
         }
     }
 }
-/// Unix reserves raw resolver errors for system failures. Winsock also
-/// assigns codes to missing names, so only count known resource failures there.
-fn lookup_broke(e: &std::io::Error) -> bool {
-    straumr_time::tcp::exhausted(e) || (cfg!(unix) && e.raw_os_error().is_some())
+
+#[cfg(test)]
+fn ask_once(text: &str) -> Result<String> {
+    let target = Target::parse("https://secret.x/")?;
+    PacScript::new(text, Duration::from_secs(20))?.find_proxy(&target)
 }

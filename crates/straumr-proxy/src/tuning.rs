@@ -90,9 +90,11 @@ pub(crate) mod pac {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct PacScriptTuning {
-    /// For each name that the script looks up.
+    /// For each name that the script looks up. After that the script goes on as if there
+    /// were no such name, until the lookup is over.
     pub dns_timeout: Duration,
-    /// How long the script is given the same answer for a name.
+    /// How long the script is given the same answer for a name, also that it does not
+    /// exist. That a name is not known is no answer.
     pub dns_ttl: Duration,
     /// How long a script that did not answer in time is not asked again.
     pub quarantine: Duration,

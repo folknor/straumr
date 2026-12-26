@@ -75,6 +75,17 @@ pub enum Event {
     /// PAC script. No network was asked.
     ProxyDiscoveryEngineMissing,
     ProxyDiscoveryUnavailable,
+    /// A program that knows proxy settings said that it failed, and that was taken for
+    /// having nothing to say. What comes after it decides, which can be to go direct.
+    ProxyHelperFailed {
+        query: ProxyHelperQuery,
+        /// The exit code. `nmcli` ends with 8 if NetworkManager does not run.
+        code: i32,
+    },
+    /// The program was not found, which was taken for the same.
+    ProxyHelperMissing {
+        query: ProxyHelperQuery,
+    },
     /// A login can make no further answer for its proxy, which has refused nothing.
     ProxyLoginExhausted,
     /// An open failed before it could attempt a route, possibly after
@@ -95,6 +106,15 @@ pub enum Event {
     },
     ProxyMarkedDown,
     ProxyPacFallback,
+    /// A PAC script was told less than it asked for, or was refused something. If it gave
+    /// routes all the same, they can be others than it would give otherwise: many scripts
+    /// take a name that cannot be looked up for one outside, and say `DIRECT`. Told once
+    /// for each cause in one load of the script or one question to it, also if that failed.
+    ProxyPacShortage {
+        /// While the script was loaded, so that what it keeps from then can rest on this.
+        loading: bool,
+        cause: ProxyPacShortage,
+    },
     ProxyPacWorkerQuarantined,
     ProxyPasswordBackoff,
     ProxyPasswordRefused,
@@ -102,7 +122,6 @@ pub enum Event {
         proxied: bool,
         cause: ProxyRouteFailure,
     },
-    ProxySettingsHelperMissing,
     ProxySettingsRefreshed {
         succeeded: bool,
     },
@@ -428,6 +447,17 @@ impl Event {
     #[deny(clippy::wildcard_enum_match_arm)]
     pub const fn level(self) -> Level {
         match self {
+            // The service is not in use, or the lookup that is still under way was told
+            // of when it began to be late.
+            Self::ProxyHelperFailed {
+                query:
+                    ProxyHelperQuery::NetworkManagerSettings | ProxyHelperQuery::NetworkManagerLease,
+                code: 8,
+            }
+            | Self::ProxyPacShortage {
+                cause: ProxyPacShortage::NamePending,
+                ..
+            } => Level::Debug,
             Self::RsaFault { .. }
             | Self::ServerAcceptFailed { .. }
             | Self::ServerPollWaitFatal { .. }
@@ -444,11 +474,13 @@ impl Event {
             | Self::EntropyUnavailable
             | Self::ProxyBypassEntrySkipped
             | Self::ProxyDiscoveryUnavailable
+            | Self::ProxyHelperFailed { .. }
+            | Self::ProxyHelperMissing { .. }
             | Self::ProxyMarkedDown
             | Self::ProxyPacFallback
+            | Self::ProxyPacShortage { .. }
             | Self::ProxyPacWorkerQuarantined
             | Self::ProxyPasswordRefused
-            | Self::ProxySettingsHelperMissing
             | Self::ServerAcceptRetry { .. }
             | Self::ServerPathLockUnavailable { .. }
             | Self::ServerPollRegistrationFailed { .. }
@@ -527,6 +559,42 @@ pub enum ProxySettingsOrigin {
     Kde,
     NetworkManager,
     Application,
+}
+
+/// What a program of the system was asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ProxyHelperQuery {
+    /// The settings that GNOME, MATE and others share, by `gsettings`.
+    GnomeSettings,
+    /// Those of the active connections, by `nmcli`.
+    NetworkManagerSettings,
+    /// Where the DHCP lease says that the PAC script is, by `nmcli`.
+    NetworkManagerLease,
+}
+
+/// What a PAC script had to do without.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ProxyPacShortage {
+    /// The system's resolver did not answer in time. To the script the name does not exist.
+    NameTimeout,
+    /// The same for a name that was asked for earlier. The resolver is still at it, and
+    /// nobody waited for it again.
+    NamePending,
+    /// The lookup failed for a reason of this host, such as too many open files. To the
+    /// script the name does not exist.
+    NameLookup,
+    /// No lookup began, since as many as there may be are not over yet. The script got an
+    /// exception.
+    NameCapacity,
+    /// No lookup began for want of a thread. The script got an exception.
+    NameThread,
+    /// This host could not say which address of its own it would use.
+    OwnAddress,
+    /// The script asked for more work, or for more names, than one load or question may. It
+    /// got an exception.
+    WorkLimit,
 }
 
 /// Why an open could not select a route.

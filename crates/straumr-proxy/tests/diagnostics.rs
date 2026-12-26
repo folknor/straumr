@@ -18,6 +18,9 @@ fn failures_before_and_after_route_attempts() {
         if matches!(
             event,
             Event::ProxyLookupFailed { .. }
+                | Event::ProxyHelperFailed { .. }
+                | Event::ProxyHelperMissing { .. }
+                | Event::ProxyPacShortage { .. }
                 | Event::ProxyRouteFailed { .. }
                 | Event::ProxyForward407 { .. }
                 | Event::ProxyOriginTlsFailed { .. }
@@ -79,6 +82,10 @@ fn failures_before_and_after_route_attempts() {
             cause: Cause::PacEvaluation,
         });
     }
+    #[cfg(all(feature = "pac", not(any(windows, target_os = "macos"))))]
+    shortages_of_a_script(&target, || std::mem::take(&mut *EVENTS.lock().unwrap()));
+    #[cfg(all(unix, not(target_os = "macos")))]
+    helpers_without_an_answer(&target, || std::mem::take(&mut *EVENTS.lock().unwrap()));
     let policy = straumr_proxy::TlsPolicy::custom(|_, _| Err(std::io::Error::other("private")));
     let c = client(HttpConnector::new(
         ProxyConnector::new(Resolver::direct()).with_origin_tls(policy),
@@ -123,4 +130,75 @@ fn failures_before_and_after_route_attempts() {
         assert_eq!(routes.clone().clear_refusal(&p), rejected);
         assert_eq!(routes.refusal_count(), 0);
     }
+}
+
+/// A script that catches what it is refused gives routes, and one that does not fails. Both
+/// are told of, each load and each question by itself.
+#[cfg(all(feature = "pac", not(any(windows, target_os = "macos"))))]
+fn shortages_of_a_script(target: &Target, events: impl Fn() -> Vec<Event>) {
+    use straumr_diagnostics::ProxyPacShortage::WorkLimit;
+    let short = |loading| Event::ProxyPacShortage {
+        loading,
+        cause: WorkLimit,
+    };
+    let script = |load: &str, call: &str| {
+        Resolver::pac_script(&format!(
+            "function costly() {{ shExpMatch('a'.repeat(7000000), '*' + 'a'.repeat(900000) + '?b*'); }}
+             function tried() {{ for (var i = 0; i < 2; i++) try {{ costly(); }} catch (e) {{}} }}
+             {load}
+             function FindProxyForURL() {{ {call} return 'DIRECT'; }}"
+        ))
+    };
+    let resolver = script("tried();", "tried();");
+    assert_eq!(resolver.lookup(target).unwrap(), [Route::Direct]);
+    assert_eq!(events(), [short(true), short(false)]);
+    assert_eq!(resolver.lookup(target).unwrap(), [Route::Direct]);
+    assert_eq!(events(), [short(false)]);
+    assert!(script("", "costly();").lookup(target).is_err());
+    assert_eq!(events(), [short(false)]);
+    assert!(script("costly();", "").lookup(target).is_err());
+    assert_eq!(events(), [short(true)]);
+}
+
+/// The settings are read as if the programs had nothing to say, and only this tells.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn helpers_without_an_answer(target: &Target, events: impl Fn() -> Vec<Event>) {
+    use std::os::unix::fs::PermissionsExt;
+    use straumr_diagnostics::ProxyHelperQuery::{GnomeSettings, NetworkManagerSettings};
+    let scratch = straumr_test_support::Scratch::new("helpers");
+    let install = |name: &str, script: &str| {
+        let program = scratch.path().join(name);
+        std::fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let read = || {
+        let path = scratch.path().to_str().unwrap();
+        let resolver = Resolver::builder()
+            .environment([("XDG_CURRENT_DESKTOP", "GNOME")])
+            .helper_environment([("PATH", path)])
+            .unwrap()
+            .lookup_timeout(Duration::from_secs(20))
+            .build();
+        assert_eq!(resolver.lookup(target).unwrap(), [Route::Direct]);
+        events()
+    };
+    let failed = |query, code| Event::ProxyHelperFailed { query, code };
+    let missing = |query| Event::ProxyHelperMissing { query };
+    assert_eq!(
+        read(),
+        [missing(GnomeSettings), missing(NetworkManagerSettings)]
+    );
+    install("gsettings", "exit 1");
+    install("nmcli", "exit 8");
+    assert_eq!(
+        read(),
+        [failed(GnomeSettings, 1), failed(NetworkManagerSettings, 8)]
+    );
+    // It is asked again after the first time, which nobody has to know.
+    install("gsettings", "exit 0");
+    install(
+        "nmcli",
+        "case \"$*\" in *--active) echo gone ;; *) exit 10 ;; esac",
+    );
+    assert_eq!(read(), [failed(NetworkManagerSettings, 10)]);
 }

@@ -11,7 +11,9 @@ pub(crate) enum Unanswered {
     Capacity,
     /// The time is up. The work may still be at it, or was never begun.
     Expired,
-    /// The work panicked.
+    /// The work panicked. Only who waits for the result can find this out, and on
+    /// Windows nothing does so through here.
+    #[cfg(any(not(windows), test))]
     Gone,
     Start(io::Error),
 }
@@ -23,6 +25,7 @@ impl From<Unanswered> for crate::FileFailure {
         match why {
             Unanswered::Capacity => Self::ReaderCapacity,
             Unanswered::Expired => Self::Deadline,
+            #[cfg(any(not(windows), test))]
             Unanswered::Gone => Self::Stopped,
             Unanswered::Start(error) => Self::WorkerStart(error),
         }
@@ -39,11 +42,22 @@ impl From<Unanswered> for crate::FileFailure {
 ///
 /// Work of several steps has to look at `end` before each of them, since what
 /// held up one can let go hours later.
+#[cfg(any(not(windows), test))]
 pub(crate) fn aside<T: Send + 'static>(
     end: &Cutoff,
     places: &'static async_lock::Semaphore,
     work: impl FnOnce(async_lock::SemaphoreGuard<'static>) -> T + Send + 'static,
 ) -> Result<T, Unanswered> {
+    begin(end, places, work)?.finish(end)
+}
+
+/// The same without the wait. The work is not begun past `end`, and a wait for it can
+/// be shorter or longer than that.
+pub(crate) fn begin<T: Send + 'static>(
+    end: &Cutoff,
+    places: &'static async_lock::Semaphore,
+    work: impl FnOnce(async_lock::SemaphoreGuard<'static>) -> T + Send + 'static,
+) -> Result<Underway<T>, Unanswered> {
     if end.expired() {
         return Err(Unanswered::Expired);
     }
@@ -51,10 +65,47 @@ pub(crate) fn aside<T: Send + 'static>(
     spawn(end, move || work(slot))
 }
 
+/// Work on a thread of its own. Whoever has this can wait for it more than once.
+pub(crate) struct Underway<T>(async_channel::Receiver<Option<T>>);
+
+impl<T> Underway<T> {
+    /// The result, or `None` if the thread got to run too late to begin. It is given
+    /// once: after that, as after a panic, the work is [`NoAnswer::Gone`].
+    /// [`NoAnswer::Expired`] means that it is still at it.
+    pub(crate) fn wait(&self, end: &Cutoff) -> Result<Option<T>, NoAnswer> {
+        answer(end, &self.0)
+    }
+
+    /// The same at once.
+    #[cfg(feature = "pac")]
+    pub(crate) fn look(&self) -> Result<Option<T>, NoAnswer> {
+        use async_channel::TryRecvError::{Closed, Empty};
+        self.0.try_recv().map_err(|why| match why {
+            Empty => NoAnswer::Expired,
+            Closed => NoAnswer::Gone,
+        })
+    }
+
+    /// Without taking the result.
+    #[cfg(all(test, feature = "pac"))]
+    pub(crate) fn is_over(&self) -> bool {
+        !self.0.is_empty() || self.0.is_closed()
+    }
+
+    #[cfg(any(not(windows), test))]
+    fn finish(self, end: &Cutoff) -> Result<T, Unanswered> {
+        match self.wait(end) {
+            Ok(Some(result)) => Ok(result),
+            Ok(None) | Err(NoAnswer::Expired) => Err(Unanswered::Expired),
+            Err(NoAnswer::Gone) => Err(Unanswered::Gone),
+        }
+    }
+}
+
 fn spawn<T: Send + 'static>(
     end: &Cutoff,
     work: impl FnOnce() -> T + Send + 'static,
-) -> Result<T, Unanswered> {
+) -> Result<Underway<T>, Unanswered> {
     let (tx, rx) = async_channel::bounded(1);
     let until = end.clone();
     straumr_diagnostics::NamedThread::new("aside")
@@ -64,11 +115,7 @@ fn spawn<T: Send + 'static>(
             drop(tx.try_send(result));
         })
         .map_err(Unanswered::Start)?;
-    match answer(end, &rx) {
-        Ok(Some(result)) => Ok(result),
-        Ok(None) | Err(NoAnswer::Expired) => Err(Unanswered::Expired),
-        Err(NoAnswer::Gone) => Err(Unanswered::Gone),
-    }
+    Ok(Underway(rx))
 }
 
 #[cfg(any(
@@ -88,7 +135,8 @@ pub(crate) mod bounded {
         super::spawn(end, move || {
             let _slot = slot;
             work()
-        })
+        })?
+        .finish(end)
     }
 
     /// Why a source was not read to its end.

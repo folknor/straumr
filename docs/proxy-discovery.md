@@ -186,7 +186,10 @@ Use `settings(SettingsSource::reader(read))` to replace settings reads. A search
 WPAD still asks `nmcli` for the lease. `SystemSettings::read` always inherits.
 
 A missing helper or non-zero exit counts as nothing to read, with exceptions
-for missing NetworkManager profiles and for [WPAD](#wpad) lease discovery.
+for missing NetworkManager profiles and for [WPAD](#wpad) lease discovery. A
+`gsettings` that fails can thus lead to a direct connection. The events
+`ProxyHelperMissing` and `ProxyHelperFailed` of `straumr-diagnostics` say so each time,
+with what was asked for, and the second with the exit code.
 An unknown proxy mode in GNOME, MATE, KDE, or NetworkManager fails every target with
 `Error::InvalidSystemSettings` rather than going direct.
 
@@ -361,8 +364,32 @@ A failure of the script or its source is remembered for `PacTuning::failure_ttl`
 says nothing about them is not, and the next lookup tries again at once: no free reader or
 worker, a thread that could not start, a deadline that other work had already used part
 of, or a host function shortage during loading (`ScriptFailure::Limit`). Boa's
-execution limits, such as the loop count during loading, produce
-`ScriptFailure::ExecutionLimit` and are remembered for the failure TTL.
+execution limits, such as the loop count, produce `ScriptFailure::ExecutionLimit`. One
+during loading is remembered for the failure TTL.
+
+### Names that a script asks for
+
+`dnsResolve`, `dnsResolveEx`, `isResolvable`, `isResolvableEx` and `isInNet` ask the
+system's resolver in Boa. A name that it says does not exist, and one that it says nothing about within
+`PacScriptTuning::dns_timeout`, are the same to the script: `null`, `false` or an empty
+text. Many scripts ask for a name of the office to find out whether they are in it, and
+say `DIRECT` if not. So while DNS is slow, traffic can go past the proxy.
+
+- The event `ProxyPacShortage` says that a script was told less than it asked for, and
+  why. `loading` tells whether that was while it was loaded.
+- An answer is kept for `PacScriptTuning::dns_ttl`, also that a name does not exist. That
+  nothing is known is not kept: the lookup goes on, and the next question after its
+  answer uses that while it is fresh. Until then the script is told at once that the name
+  does not exist, and waits no more once `dns_timeout` is over. The system's resolver decides how long it tries. When it gives
+  up, that cannot be told from a name that does not exist.
+- A script whose top level was told so is loaded again, without another fetch, before the
+  next question once it is known that the name does exist, or if this host could not look
+  it up at all. It begins anew then, with nothing of what it had put aside. If it does not
+  load, the lookup fails, and the next one tries again. What a script puts aside in a call
+  of `FindProxyForURL` is no reason to load it again, also if that rests on such an answer.
+- With too many lookups under way, no thread for one, or more than 32 new lookups in one
+  call, the function throws. If the script does not catch that, the lookup fails with
+  `ScriptFailure::Limit`.
 
 ### What a failure says
 
@@ -377,6 +404,11 @@ nearest domain. Its `cause` has the stage and the evidence:
   engine of the system.
 - `PacFailureCause::Discovery`: why `nmcli` gave no lease, or which file with the name or
   the domain of this host could not be read and why.
+- `PacFailureCause::Evaluate`: what became of the script. In Boa, `ScriptFailure::Threw` and
+  `DoesNotLoad` have the line and column, if the engine tells them. For an `Error` that is
+  where it was made. Boa places some errors of its own, such as for a name that is not
+  defined, only at the expression or the function around them. What the script threw, and what it gives to `alert()`, is dropped, since
+  it can quote the URL. A thrown object that is no `Error` has no place.
 
 `Error::tls()` gives a failure of TLS with the server of the script as that of
 `TlsPeer::PacServer`. None of these says where a script is or how this host is called: the
@@ -440,7 +472,7 @@ it is remembered, get the same cause.
      scheme are treated as locations; a leased URL must be `http://` or
      `https://` (not `file://`). Missing `nmcli` or exit codes `1` (e.g. no
      message bus) and `8` (NetworkManager not running) mean no lease, not an
-     error.
+     error. They are reported as `ProxyHelperMissing` and `ProxyHelperFailed`.
   2. Searches `http://wpad.<domain>/wpad.dat` from the host's nearest parent
      domain upward, stopping before any public suffix (using the ICANN Public
      Suffix List when `public-suffix` is enabled, or stopping below three

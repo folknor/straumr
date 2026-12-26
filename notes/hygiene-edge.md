@@ -131,27 +131,6 @@ by a later route.
 
 Bench: N/A
 
-## EDGE-016 - Degradations in the proxy crate that have no event
-
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
-
-- A helper that exits non-zero counts as "nothing to read" (`run` in
-  `system/process.rs`). `gsettings` that cannot reach its backend then means: no proxy,
-  go direct. Documented, but nothing marks the moment. The missing program has an event,
-  the failing one has not.
-- A DNS lookup in a script that times out or finds no worker is an empty answer to the
-  script (`resolve`, `fell_short`) and is remembered as that for `dns_ttl`.
-  `isResolvable(host)` is then false for 30 s and a common script says `DIRECT`:
-  traffic goes past the proxy because DNS was slow. During the **load** the `shortage`
-  is examined and the result is `ScriptFailure::Limit`; during a **call** nobody looks at
-  the same field. Browsers do the same, but at least an event is owed, and the
-  remembered time for "not known" should not be that for "does not exist".
-- `alert()` is thrown away, and what a script throws is dropped (`work`) since it can
-  quote the URL. That leaves "the script failed" for a script of a few hundred lines.
-  Line and column are numbers, which rule 6 of the error model allows.
-
-Bench: N/A
-
 ## EDGE-019 - Some failures of a proxy reader still lose their cause
 
 *From `proxy`; paths relative to `crates/straumr-proxy/src/`.*

@@ -562,31 +562,87 @@ reasons! {
     }
 }
 
-reasons! {
-    /// Why the PAC script engine gave no usable answer.
-    ScriptFailure {
-        TooLong => "the script is too long",
-        /// The lookup's time was spent before the script was asked.
-        BudgetSpent => "no time was left to ask the script",
-        /// An earlier question hung this script; it is set aside for a while.
-        Quarantined => "the script is set aside after hanging",
-        /// The script did not answer in time, and is now set aside.
-        NoAnswer => "the script takes too long",
-        LoadTimeout => "the script takes too long to load",
-        WorkerCapacity => "script worker capacity exhausted",
-        WorkerStart => "the thread for the script could not be started",
-        /// The script went over a host function limit while it
-        /// was loaded, or this host could not do what a function was asked for,
-        /// such as looking up a name in time. Whether it works is not known.
-        Limit => "a limit was reached while the script was loaded",
-        ExecutionLimit => "the script exceeded an engine execution limit while loading",
-        Engine => "the script engine failed",
-        DoesNotLoad => "the script does not load",
-        Threw => "the script failed",
-        NotText => "the script did not answer with text",
-        CacheCapacity => "script cache capacity exhausted",
-        /// The answer names nothing usable. Also returned by `parse_pac_result`.
-        UnusableAnswer => "no usable proxy in the answer",
+/// Why the PAC script engine gave no usable answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ScriptFailure {
+    TooLong,
+    /// The lookup's time was spent before the script was asked.
+    BudgetSpent,
+    /// An earlier question hung this script; it is set aside for a while.
+    Quarantined,
+    /// The script did not answer in time. It is set aside for a while, unless it
+    /// stopped by itself.
+    NoAnswer,
+    LoadTimeout,
+    WorkerCapacity,
+    WorkerStart,
+    /// The script went over a host function limit, or this host could not do what a
+    /// function was asked for, such as looking up a name. While it is loaded any
+    /// failure after that counts as one, since whether the script works is not known.
+    /// The event `ProxyPacShortage` of straumr-diagnostics says what it was.
+    Limit,
+    ExecutionLimit,
+    Engine,
+    DoesNotLoad {
+        /// Where in the script, as [`Self::Threw`] has it, or where the engine stopped
+        /// reading one that is no JavaScript. `None` for one that has no
+        /// `FindProxyForURL` too.
+        at: Option<ScriptPosition>,
+    },
+    /// The script threw an exception. What it threw can quote the URL, and is not kept.
+    Threw {
+        /// Where, if the engine says so.
+        at: Option<ScriptPosition>,
+    },
+    NotText,
+    CacheCapacity,
+    /// The answer names nothing usable. Also returned by `parse_pac_result`.
+    UnusableAnswer,
+}
+impl fmt::Display for ScriptFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (text, at) = match self {
+            Self::TooLong => ("the script is too long", None),
+            Self::BudgetSpent => ("no time was left to ask the script", None),
+            Self::Quarantined => ("the script is set aside after hanging", None),
+            Self::NoAnswer => ("the script takes too long", None),
+            Self::LoadTimeout => ("the script takes too long to load", None),
+            Self::WorkerCapacity => ("script worker capacity exhausted", None),
+            Self::WorkerStart => ("the thread for the script could not be started", None),
+            Self::Limit => ("the script ran into a limit of this host", None),
+            Self::ExecutionLimit => ("the script exceeded an engine execution limit", None),
+            Self::Engine => ("the script engine failed", None),
+            Self::DoesNotLoad { at } => ("the script does not load", at.as_ref()),
+            Self::Threw { at } => ("the script failed", at.as_ref()),
+            Self::NotText => ("the script did not answer with text", None),
+            Self::CacheCapacity => ("script cache capacity exhausted", None),
+            Self::UnusableAnswer => ("no usable proxy in the answer", None),
+        };
+        f.write_str(text)?;
+        match at {
+            Some(at) => write!(f, " at {at}"),
+            None => Ok(()),
+        }
+    }
+}
+
+/// A place in a PAC script, both counted from one, as its engine tells it. That is a
+/// hint for whoever maintains the script: one that wants to can make it up.
+///
+/// For an `Error` it is where that was made. For what fails in one of the date functions,
+/// in a function of this host or in `eval` it is the place in the script that called.
+/// Some errors that the engine raises itself, such as for a name that is not defined, it
+/// places only at the expression or the function around them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct ScriptPosition {
+    pub line: u32,
+    pub column: u32,
+}
+impl fmt::Display for ScriptPosition {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "line {}, column {}", self.line, self.column)
     }
 }
 

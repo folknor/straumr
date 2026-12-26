@@ -68,8 +68,8 @@ impl Cause {
                 | ScriptFailure::NoAnswer
                 | ScriptFailure::Engine
                 | ScriptFailure::ExecutionLimit
-                | ScriptFailure::DoesNotLoad
-                | ScriptFailure::Threw
+                | ScriptFailure::DoesNotLoad { .. }
+                | ScriptFailure::Threw { .. }
                 | ScriptFailure::NotText
                 | ScriptFailure::UnusableAnswer,
             )
@@ -136,7 +136,7 @@ impl Cache {
             runtime: Runtime {
                 clock,
                 tuning: script,
-                dates: None,
+                ..Runtime::default()
             },
             script_ttl,
             failure_ttl,

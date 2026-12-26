@@ -62,12 +62,26 @@ pub fn exhausted(error: &io::Error) -> bool {
             .is_some_and(|code| EXHAUSTED.contains(&code))
 }
 
+#[cfg(unix)]
+const NO_FAMILY: i32 = rustix::io::Errno::AFNOSUPPORT.raw_os_error();
+#[cfg(windows)]
+const NO_FAMILY: i32 = 10047; // WSAEAFNOSUPPORT
+
+/// Whether this host does without that kind of address, such as one whose kernel has
+/// no IPv6.
+#[must_use]
+pub fn no_family(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(NO_FAMILY)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn local_shortages() {
+        assert!(no_family(&io::Error::from_raw_os_error(NO_FAMILY)));
+        assert!(!no_family(&io::Error::from_raw_os_error(EXHAUSTED[0])));
         for &code in EXHAUSTED {
             assert!(exhausted(&io::Error::from_raw_os_error(code)));
         }

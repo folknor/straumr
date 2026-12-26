@@ -98,7 +98,7 @@ fn load_guessed(url: &str, budget: &Cutoff, runtime: &Runtime) -> Loaded {
         // neither says which one is a script. The name of its function does.
         // What is missed is a broken script that nowhere spells that name.
         Loaded::Failed(why)
-            if matches!(*why, Cause::Evaluate(ScriptFailure::DoesNotLoad))
+            if matches!(*why, Cause::Evaluate(ScriptFailure::DoesNotLoad { .. }))
                 && !document.declared
                 && !text.contains(ENTRY_POINT) =>
         {
