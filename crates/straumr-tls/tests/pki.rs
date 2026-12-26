@@ -178,8 +178,8 @@ impl Graph {
             &validity(),
             1,
             &[
-                basic_constraints(true, Some(1)),
-                key_usage(Ku::KEY_CERT_SIGN | Ku::CRL_SIGN),
+                basic_constraints(true, Some(1)).unwrap(),
+                key_usage(Ku::KEY_CERT_SIGN | Ku::CRL_SIGN).unwrap(),
                 subject_key_identifier_raw(&[1; 20]),
             ],
         )
@@ -192,10 +192,10 @@ impl Graph {
             &validity(),
             3,
             &[
-                basic_constraints(false, None),
-                key_usage(Ku::DIGITAL_SIGNATURE),
-                extended_key_usage(&[oid::ID_KP_SERVER_AUTH]),
-                subject_alt_name(&[San::Dns("*.svc.example".into())]),
+                basic_constraints(false, None).unwrap(),
+                key_usage(Ku::DIGITAL_SIGNATURE).unwrap(),
+                extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
+                subject_alt_name(&[San::Dns("*.svc.example".into())]).unwrap(),
                 authority_key_identifier(&[2; 20]),
             ],
         )
@@ -209,8 +209,8 @@ impl Graph {
     }
     fn intermediate(&self, ca: bool, usage: Ku, extra: Vec<Extension>) -> Certificate {
         let mut extensions = vec![
-            basic_constraints(ca, None),
-            key_usage(usage),
+            basic_constraints(ca, None).unwrap(),
+            key_usage(usage).unwrap(),
             subject_key_identifier_raw(&[2; 20]),
             authority_key_identifier(&[1; 20]),
         ];
@@ -268,7 +268,7 @@ fn pki_openssl_differential() {
             g.intermediate(
                 true,
                 Ku::KEY_CERT_SIGN,
-                vec![extended_key_usage(&[oid::ID_KP_CLIENT_AUTH])],
+                vec![extended_key_usage(&[oid::ID_KP_CLIENT_AUTH]).unwrap()],
             ),
             &g.leaf,
             host,
@@ -279,10 +279,7 @@ fn pki_openssl_differential() {
             g.intermediate(
                 true,
                 Ku::KEY_CERT_SIGN,
-                vec![name_constraints(
-                    &[San::Dns("elsewhere.example".into())],
-                    &[],
-                )],
+                vec![name_constraints(&[San::Dns("elsewhere.example".into())], &[]).unwrap()],
             ),
             &g.leaf,
             host,
@@ -357,7 +354,7 @@ fn pki_alternate_paths_and_mutations() {
         .intermediate(
             true,
             Ku::KEY_CERT_SIGN,
-            vec![extended_key_usage(&[oid::ID_KP_CLIENT_AUTH])],
+            vec![extended_key_usage(&[oid::ID_KP_CLIENT_AUTH]).unwrap()],
         )
         .to_der()
         .to_vec();

@@ -715,7 +715,7 @@ fn openssl_staples_for_the_whole_chain() {
         &middle_name,
         &middle_signer.public_key(),
         2,
-        &[extension::basic_constraints(true, None)],
+        &[extension::basic_constraints(true, None).unwrap()],
     );
     let leaf = issue(
         &middle_signer,
@@ -724,8 +724,8 @@ fn openssl_staples_for_the_whole_chain() {
         &leaf_signer.public_key(),
         3,
         &[
-            extension::basic_constraints(false, None),
-            extension::subject_alt_name(&[GeneralName::Dns("localhost".into())]),
+            extension::basic_constraints(false, None).unwrap(),
+            extension::subject_alt_name(&[GeneralName::Dns("localhost".into())]).unwrap(),
         ],
     );
     let response = |cert: &Certificate, issuer: &Certificate, signer: &CertSigner<'_>, revoked| {

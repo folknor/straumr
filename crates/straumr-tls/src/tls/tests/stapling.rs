@@ -48,7 +48,7 @@ impl Ca {
         self.ca_with(name, serial, &[])
     }
     fn ca_with(&self, name: &str, serial: u64, extra: &[Extension]) -> Self {
-        let mut extensions = vec![extension::basic_constraints(true, None)];
+        let mut extensions = vec![extension::basic_constraints(true, None).unwrap()];
         extensions.extend_from_slice(extra);
         let key = ecdsa_key(name.as_bytes());
         let dn = DistinguishedName::common_name(name);
@@ -284,7 +284,8 @@ fn a_refused_staple_leaves_another_path() {
 
     // What an unusable response stops is reported before what stopped a path
     // that was worse off, in either order.
-    let elsewhere = extension::name_constraints(&[GeneralName::Dns("elsewhere.test".into())], &[]);
+    let elsewhere =
+        extension::name_constraints(&[GeneralName::Dns("elsewhere.test".into())], &[]).unwrap();
     let barred = two.ca_with("staple cross", 5, &[elsewhere]);
     let a = (first.der(), one.says(&first.cert, Says::Stale));
     let b = (barred.der(), None);
@@ -548,8 +549,8 @@ fn responder(ca: &Ca, name: &str, key: &BoxedEcdsaPrivateKey, serial: u64) -> Ce
         &validity(),
         serial,
         &[
-            extension::basic_constraints(false, None),
-            extension::extended_key_usage(&[crate::x509::oid::ID_KP_OCSP_SIGNING]),
+            extension::basic_constraints(false, None).unwrap(),
+            extension::extended_key_usage(&[crate::x509::oid::ID_KP_OCSP_SIGNING]).unwrap(),
         ],
     )
     .unwrap()

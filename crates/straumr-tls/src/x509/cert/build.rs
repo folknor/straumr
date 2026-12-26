@@ -68,18 +68,18 @@ fn normalized_certificate_names() {
 
 /// A critical basicConstraints and, if there are `names`, a non-critical
 /// subjectAltName.
-fn basic_extensions(is_ca: bool, names: &[GeneralName]) -> Vec<Extension> {
-    let mut extensions = alloc::vec![extension::basic_constraints(is_ca, None)];
+fn basic_extensions(is_ca: bool, names: &[GeneralName]) -> Result<Vec<Extension>, Error> {
+    let mut extensions = alloc::vec![extension::basic_constraints(is_ca, None)?];
     if !names.is_empty() {
-        extensions.push(extension::subject_alt_name(names));
+        extensions.push(extension::subject_alt_name(names)?);
     }
-    extensions
+    Ok(extensions)
 }
 
 /// [`basic_extensions`] for names given as strings.
 #[cfg(test)]
 pub(crate) fn legacy_extensions(is_ca: bool, sans: &[&str]) -> Vec<Extension> {
-    basic_extensions(is_ca, &names_from_strings(sans, true).unwrap())
+    basic_extensions(is_ca, &names_from_strings(sans, true).unwrap()).unwrap()
 }
 
 /// Builds the DER `TBSCertificate` from pre-encoded issuer and subject names,
@@ -132,14 +132,18 @@ pub(in crate::x509) fn check_extensions(extensions: &[Extension]) -> Result<(), 
 
 /// [`basic_extensions`] for this subject: `subjectAltName` is critical if
 /// nothing else names it (RFC 5280 §4.2.1.6).
-fn default_extensions(subject: &Name, is_ca: bool, names: &[GeneralName]) -> Vec<Extension> {
-    let mut extensions = basic_extensions(is_ca, names);
+fn default_extensions(
+    subject: &Name,
+    is_ca: bool,
+    names: &[GeneralName],
+) -> Result<Vec<Extension>, Error> {
+    let mut extensions = basic_extensions(is_ca, names)?;
     if subject.is_empty() {
         for extension in &mut extensions {
             extension.critical |= extension.oid == oid::SUBJECT_ALT_NAME;
         }
     }
-    extensions
+    Ok(extensions)
 }
 
 /// A `TBSCertificate` awaiting an externally produced signature.
@@ -314,7 +318,7 @@ impl Certificate {
         dns_names: &[&str],
     ) -> Result<Certificate, Error> {
         let subject = subject.to_name()?;
-        let exts = default_extensions(&subject, is_ca, &names_from_strings(dns_names, true)?);
+        let exts = default_extensions(&subject, is_ca, &names_from_strings(dns_names, true)?)?;
         Self::issue_under(
             signer,
             &issuer.to_name()?,
@@ -492,7 +496,7 @@ impl Certificate {
         csr.verify_self_signed()?;
         let subject = csr.subject();
         let subject_key = csr.public_key()?;
-        let extensions = default_extensions(subject, is_ca, &csr.requested_alt_names()?);
+        let extensions = default_extensions(subject, is_ca, &csr.requested_alt_names()?)?;
         Self::issue_under(
             signer,
             &issuer.to_name()?,
@@ -525,7 +529,8 @@ mod tests {
         );
         let cn = DistinguishedName::common_name;
         let (ca, empty) = (cn("ca"), DistinguishedName::new());
-        let mut san = extension::subject_alt_name(&[GeneralName::Dns("host.example".into())]);
+        let mut san =
+            extension::subject_alt_name(&[GeneralName::Dns("host.example".into())]).unwrap();
         san.critical = true;
         let read = |subject: &DistinguishedName, extensions: &[Extension]| {
             let algorithm = signer.algorithm_identifier();
@@ -547,8 +552,8 @@ mod tests {
             )
             .map(|_| ())
         };
-        let usage = extension::key_usage;
-        let basic = extension::basic_constraints;
+        let usage = |bits| extension::key_usage(bits).unwrap();
+        let basic = |ca, limit| extension::basic_constraints(ca, limit).unwrap();
         for (extra, signs) in [
             (alloc::vec![], false),
             (alloc::vec![basic(false, None)], false),
@@ -661,9 +666,12 @@ mod tests {
             IpV6(mapped),
             GeneralName::DirectoryName(empty),
         ] {
+            assert_eq!(
+                extension::subject_alt_name(&[host(), bad.clone()]),
+                Err(Error::Malformed)
+            );
             for critical in [false, true] {
-                let mut san = extension::subject_alt_name(&[host(), bad.clone()]);
-                san.critical = critical;
+                let san = raw(critical, &[host().to_der(), bad.to_der()]);
                 let refused = issue(core::slice::from_ref(&san)).err();
                 assert_eq!(refused, Some(Error::Malformed), "{bad:?}");
                 assert_eq!(read(&san), Err(Error::Malformed), "{bad:?}");
@@ -794,7 +802,7 @@ mod tests {
         assert_eq!(read(&san).err(), expected);
 
         // Which of two would count is open.
-        let san = extension::subject_alt_name(&[host()]);
+        let san = extension::subject_alt_name(&[host()]).unwrap();
         assert!(issue(&[san.clone(), san]).is_err());
         let general = |host: &str| {
             Certificate::issue_general(
@@ -856,7 +864,8 @@ mod tests {
         ] {
             assert!(issue(issuer, subject, serial, &[]).is_err(), "{subject:?}");
         }
-        let mut san = extension::subject_alt_name(&[GeneralName::Dns("host.example".into())]);
+        let mut san =
+            extension::subject_alt_name(&[GeneralName::Dns("host.example".into())]).unwrap();
         assert!(issue(&ca, &empty, 1, core::slice::from_ref(&san)).is_err());
         san.critical = true;
         let san = core::slice::from_ref(&san);
@@ -1176,8 +1185,8 @@ mod tests {
         let request = CertificationRequest::create(&holder, &name, &[]).unwrap();
         assert_eq!(*request.subject(), name);
         let exts = [
-            extension::key_usage(KeyUsageBits::DIGITAL_SIGNATURE),
-            extension::subject_alt_name(&[GeneralName::DirectoryName(name.clone())]),
+            extension::key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
+            extension::subject_alt_name(&[GeneralName::DirectoryName(name.clone())]).unwrap(),
         ];
         let cert =
             Certificate::issue_with_extensions(&ca, &host, &name, &public, &validity, 5, &exts)

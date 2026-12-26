@@ -243,8 +243,8 @@ fn mixed_issuance_and_revocation() {
                 &validity(),
                 3,
                 &[
-                    extension::extended_key_usage(&[oid::ID_KP_OCSP_SIGNING]),
-                    extension::key_usage(KeyUsageBits::DIGITAL_SIGNATURE),
+                    extension::extended_key_usage(&[oid::ID_KP_OCSP_SIGNING]).unwrap(),
+                    extension::key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
                 ],
             )
             .unwrap();
@@ -280,8 +280,8 @@ fn a_signature_bit_cannot_excuse_a_forbidden_bit() {
             &validity(),
             1,
             &[
-                extension::basic_constraints(true, None),
-                extension::key_usage(usage),
+                extension::basic_constraints(true, None).unwrap(),
+                extension::key_usage(usage).unwrap(),
             ],
         )
         .unwrap()

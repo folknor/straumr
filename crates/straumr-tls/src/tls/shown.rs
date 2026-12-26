@@ -230,7 +230,7 @@ mod tests {
             ecdsa(CurveId::P384, b"authority"),
         );
         let (key, middle) = (ecdsa(CurveId::P384, b"leaf"), ecdsa(CurveId::P384, b"mid"));
-        let ca = [basic_constraints(true, None)];
+        let ca = [basic_constraints(true, None).unwrap()];
         let end = legacy_extensions(false, &[]);
         let leaf = |by| issue(by, ("leaf", &key), &end);
 
@@ -307,7 +307,10 @@ mod tests {
     fn a_leaf_that_may_not_sign_makes_no_identity() {
         let key = ecdsa(CurveId::P384, b"leaf");
         let of = |bits: Option<KeyUsageBits>| {
-            let extensions: Vec<Extension> = bits.map(key_usage).into_iter().collect();
+            let extensions: Vec<Extension> = bits
+                .map(|bits| key_usage(bits).unwrap())
+                .into_iter()
+                .collect();
             let leaf = issue(("leaf", &key), ("leaf", &key), &extensions);
             Identity::new(vec![leaf], key.clone()).err()
         };

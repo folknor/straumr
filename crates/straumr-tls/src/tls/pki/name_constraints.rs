@@ -716,7 +716,8 @@ mod tests {
         let nc = crate::x509::extension::name_constraints(
             &[GeneralName::Dns("example.com".into())],
             &[GeneralName::Dns("secure.example.com".into())],
-        );
+        )
+        .unwrap();
         let leaf_sans = [GeneralName::Dns("*.example.com".into())];
         let (root, int, leaf) = build_chain_with_nc(nc, "nc-leaf", &leaf_sans);
 
@@ -747,7 +748,8 @@ mod tests {
         let nc = crate::x509::extension::name_constraints(
             &[GeneralName::Dns("example.com".into())],
             &[GeneralName::Dns("secure.example.com".into())],
-        );
+        )
+        .unwrap();
         // "*.eu.example.com" spans only hosts under ".eu.example.com", which
         // does not contain "secure.example.com".
         let leaf_sans = [GeneralName::Dns("*.eu.example.com".into())];
@@ -778,7 +780,8 @@ mod tests {
         let nc = crate::x509::extension::name_constraints(
             &[],
             &[GeneralName::Dns(".bad.example".into())],
-        );
+        )
+        .unwrap();
         let leaf_sans = [GeneralName::IpV4([10, 0, 0, 1])];
         let (root, int, leaf) = build_chain_with_nc(nc, "host.bad.example", &leaf_sans);
 
@@ -863,7 +866,8 @@ mod tests {
         let nc = crate::x509::extension::name_constraints(
             &[],
             &[GeneralName::Dns("secure.example.com".into())],
-        );
+        )
+        .unwrap();
         let leaf_sans = [GeneralName::Dns("secure.example.com.".into())];
         let (root, int, leaf) = build_chain_with_nc(nc, "nc-leaf", &leaf_sans);
 
@@ -922,7 +926,8 @@ mod tests {
         let excluded_all = crate::x509::extension::name_constraints(
             &[],
             &[GeneralName::Dns(alloc::string::String::new())],
-        );
+        )
+        .unwrap();
         assert_eq!(
             why(store_and_chain(
                 excluded_all,
@@ -934,7 +939,8 @@ mod tests {
         let permitted_all = crate::x509::extension::name_constraints(
             &[GeneralName::Dns(alloc::string::String::new())],
             &[],
-        );
+        )
+        .unwrap();
         assert_eq!(
             store_and_chain(permitted_all, &[GeneralName::Dns("host.example".into())]),
             Ok(())
@@ -990,8 +996,8 @@ mod tests {
         let leaf_name = DistinguishedName::common_name(leaf_cn);
 
         let root_exts = [
-            basic_constraints(true, None),
-            key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN),
+            basic_constraints(true, None).unwrap(),
+            key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
         ];
         let root = Certificate::self_signed_with_extensions(
             &root_signer,
@@ -1003,8 +1009,8 @@ mod tests {
         .unwrap();
 
         let int_exts: alloc::vec::Vec<Extension> = alloc::vec![
-            basic_constraints(true, Some(0)),
-            key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN),
+            basic_constraints(true, Some(0)).unwrap(),
+            key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
             nc_ext,
         ];
         let int_pub = straumr_crypto::keys::AnyPublicKey::Ecdsa(int_key.public_key());
@@ -1024,12 +1030,12 @@ mod tests {
         // `verify_hostname`) keys off extension PRESENCE, so emitting an empty
         // SAN would silently turn the CN-fallback tests into no-name tests.
         let mut leaf_exts = alloc::vec![
-            basic_constraints(false, None),
-            key_usage(KeyUsageBits::DIGITAL_SIGNATURE),
-            extended_key_usage(&[oid::ID_KP_SERVER_AUTH]),
+            basic_constraints(false, None).unwrap(),
+            key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
+            extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
         ];
         if !leaf_sans.is_empty() {
-            let mut san = subject_alt_name(leaf_sans);
+            let mut san = subject_alt_name(leaf_sans).unwrap();
             san.critical = leaf_name == DistinguishedName::new();
             leaf_exts.push(san);
         }
@@ -1053,7 +1059,8 @@ mod tests {
         let nc = crate::x509::extension::name_constraints(
             &[GeneralName::Dns(".good.example".into())],
             &[],
-        );
+        )
+        .unwrap();
         let leaf_sans = [GeneralName::Dns("host.good.example".into())];
         let (root, int, leaf) = build_chain_with_nc(nc, "nc-leaf", &leaf_sans);
 
@@ -1077,7 +1084,8 @@ mod tests {
         let nc = crate::x509::extension::name_constraints(
             &[GeneralName::Dns(".good.example".into())],
             &[],
-        );
+        )
+        .unwrap();
         // Leaf claims a host outside the permitted subtree.
         let leaf_sans = [GeneralName::Dns("attacker.example".into())];
         let (root, int, leaf) = build_chain_with_nc(nc, "nc-leaf", &leaf_sans);
@@ -1104,7 +1112,8 @@ mod tests {
         let nc = crate::x509::extension::name_constraints(
             &[],
             &[GeneralName::Dns(".bad.example".into())],
-        );
+        )
+        .unwrap();
         let leaf_sans = [GeneralName::Dns("host.bad.example".into())];
         let (root, int, leaf) = build_chain_with_nc(nc, "nc-leaf", &leaf_sans);
 
@@ -1135,7 +1144,8 @@ mod tests {
         let nc = crate::x509::extension::name_constraints(
             &[GeneralName::Dns(".good.example".into())],
             &[],
-        );
+        )
+        .unwrap();
         // No SAN on the leaf - only a CN.
         let leaf_sans: [GeneralName; 0] = [];
         let (root, int, leaf) = build_chain_with_nc(nc, "nc-leaf", &leaf_sans);
@@ -1168,7 +1178,8 @@ mod tests {
         let nc = crate::x509::extension::name_constraints(
             &[],
             &[GeneralName::Dns(".bad.example".into())],
-        );
+        )
+        .unwrap();
         let leaf_sans: [GeneralName; 0] = [];
         let (root, int, leaf) = build_chain_with_nc(nc, "host.bad.example", &leaf_sans);
 
@@ -1195,7 +1206,8 @@ mod tests {
         let nc = crate::x509::extension::name_constraints(
             &[GeneralName::Dns(".good.example".into())],
             &[],
-        );
+        )
+        .unwrap();
         let leaf_sans: [GeneralName; 0] = [];
         let (root, int, leaf) = build_chain_with_nc(nc, "host.good.example", &leaf_sans);
         assert!(verify_hostname(&leaf, "host.good.example").is_err());
@@ -1224,7 +1236,8 @@ mod tests {
         let nc = crate::x509::extension::name_constraints(
             &[],
             &[GeneralName::Dns(".bad.example".into())],
-        );
+        )
+        .unwrap();
         let leaf_sans = [GeneralName::Dns("host.good.example".into())];
         let (root, int, leaf) = build_chain_with_nc(nc, "host.bad.example", &leaf_sans);
 
@@ -1254,7 +1267,8 @@ mod tests {
         let nc = crate::x509::extension::name_constraints(
             &[],
             &[GeneralName::Dns(".bad.example".into())],
-        );
+        )
+        .unwrap();
         let leaf_sans: [GeneralName; 0] = [];
         let (root, int, leaf) = build_chain_with_nc(nc, "10.0.0.1", &leaf_sans);
 
@@ -1283,7 +1297,8 @@ mod tests {
         let nc = crate::x509::extension::name_constraints(
             &[GeneralName::Email("admin@example.com".into())],
             &[],
-        );
+        )
+        .unwrap();
         let leaf_sans = [GeneralName::Dns("leaf.example".into())];
         let (root, int, leaf) = build_chain_with_nc(nc.clone(), "nc-leaf", &leaf_sans);
 
@@ -1368,8 +1383,8 @@ mod tests {
             &validity(),
             1,
             &[
-                basic_constraints(true, None),
-                key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN),
+                basic_constraints(true, None).unwrap(),
+                key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
             ],
         )
         .unwrap();
@@ -1386,9 +1401,9 @@ mod tests {
             &validity(),
             2,
             &[
-                basic_constraints(true, None),
-                key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN),
-                name_constraints(&[GeneralName::Dns(".example.com".into())], &[]),
+                basic_constraints(true, None).unwrap(),
+                key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
+                name_constraints(&[GeneralName::Dns(".example.com".into())], &[]).unwrap(),
             ],
         )
         .unwrap();
@@ -1404,9 +1419,9 @@ mod tests {
             &validity(),
             3,
             &[
-                basic_constraints(true, None),
-                key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN),
-                subject_alt_name(&[GeneralName::Dns(sub2_san.into())]),
+                basic_constraints(true, None).unwrap(),
+                key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
+                subject_alt_name(&[GeneralName::Dns(sub2_san.into())]).unwrap(),
             ],
         )
         .unwrap();
@@ -1421,10 +1436,10 @@ mod tests {
             &validity(),
             4,
             &[
-                basic_constraints(false, None),
-                key_usage(KeyUsageBits::DIGITAL_SIGNATURE),
-                extended_key_usage(&[oid::ID_KP_SERVER_AUTH]),
-                subject_alt_name(&[GeneralName::Dns(leaf_san.into())]),
+                basic_constraints(false, None).unwrap(),
+                key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
+                extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
+                subject_alt_name(&[GeneralName::Dns(leaf_san.into())]).unwrap(),
             ],
         )
         .unwrap();
@@ -1549,8 +1564,8 @@ mod tests {
         let leaf_name = DistinguishedName::common_name("anchor-nc-leaf");
 
         let mut root_exts: alloc::vec::Vec<Extension> = alloc::vec![
-            basic_constraints(true, None),
-            key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN),
+            basic_constraints(true, None).unwrap(),
+            key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
         ];
         if let Some(nc) = root_nc {
             root_exts.push(nc);
@@ -1573,9 +1588,9 @@ mod tests {
             &validity(),
             2,
             &[
-                basic_constraints(true, Some(0)),
-                key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN),
-                subject_alt_name(&[GeneralName::Dns(int_san.into())]),
+                basic_constraints(true, Some(0)).unwrap(),
+                key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
+                subject_alt_name(&[GeneralName::Dns(int_san.into())]).unwrap(),
             ],
         )
         .unwrap();
@@ -1589,10 +1604,10 @@ mod tests {
             &validity(),
             3,
             &[
-                basic_constraints(false, None),
-                key_usage(KeyUsageBits::DIGITAL_SIGNATURE),
-                extended_key_usage(&[oid::ID_KP_SERVER_AUTH]),
-                subject_alt_name(&[GeneralName::Dns(leaf_san.into())]),
+                basic_constraints(false, None).unwrap(),
+                key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
+                extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
+                subject_alt_name(&[GeneralName::Dns(leaf_san.into())]).unwrap(),
             ],
         )
         .unwrap();
@@ -1606,7 +1621,8 @@ mod tests {
         let nc = crate::x509::extension::name_constraints(
             &[GeneralName::Dns(".good.example".into())],
             &[],
-        );
+        )
+        .unwrap();
         let (root, int, leaf) =
             build_anchor_nc_chain(Some(nc), "int.good.example", "host.good.example");
         let mut store = RootCertStore::new();
@@ -1632,7 +1648,8 @@ mod tests {
         let nc = crate::x509::extension::name_constraints(
             &[GeneralName::Dns(".good.example".into())],
             &[],
-        );
+        )
+        .unwrap();
         let (root, int, leaf) =
             build_anchor_nc_chain(Some(nc), "int.good.example", "host.evil.example");
         let mut store = RootCertStore::new();
@@ -1660,7 +1677,8 @@ mod tests {
         let nc = crate::x509::extension::name_constraints(
             &[GeneralName::Dns(".good.example".into())],
             &[],
-        );
+        )
+        .unwrap();
         let (root, int, leaf) =
             build_anchor_nc_chain(Some(nc), "int.evil.example", "host.good.example");
         let mut store = RootCertStore::new();
@@ -1686,7 +1704,8 @@ mod tests {
         let nc = crate::x509::extension::name_constraints(
             &[],
             &[GeneralName::Dns(".bad.example".into())],
-        );
+        )
+        .unwrap();
         let (root, int, leaf) =
             build_anchor_nc_chain(Some(nc), "int.good.example", "host.bad.example");
         let mut store = RootCertStore::new();
@@ -1736,7 +1755,8 @@ mod tests {
         let nc = crate::x509::extension::name_constraints(
             &[GeneralName::Email("admin@example.com".into())],
             &[],
-        );
+        )
+        .unwrap();
         let (root, int, leaf) =
             build_anchor_nc_chain(Some(nc), "int.good.example", "host.good.example");
         let mut store = RootCertStore::new();
@@ -1829,8 +1849,8 @@ mod tests {
         let root_name = DistinguishedName::common_name("nc-forms-root");
 
         let mut root_exts: alloc::vec::Vec<Extension> = alloc::vec![
-            basic_constraints(true, None),
-            key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN),
+            basic_constraints(true, None).unwrap(),
+            key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
         ];
         root_exts.extend(root_nc);
         let root = Certificate::self_signed_with_extensions(
@@ -1843,12 +1863,12 @@ mod tests {
         .unwrap();
 
         let mut int_exts: alloc::vec::Vec<Extension> = alloc::vec![
-            basic_constraints(true, Some(0)),
-            key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN),
+            basic_constraints(true, Some(0)).unwrap(),
+            key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
         ];
         int_exts.extend(int_nc);
         if !int_sans.is_empty() {
-            int_exts.push(subject_alt_name(int_sans));
+            int_exts.push(subject_alt_name(int_sans).unwrap());
         }
         let int_pub = straumr_crypto::keys::AnyPublicKey::Ecdsa(int_key.public_key());
         let int = Certificate::issue_with_extensions(
@@ -1863,12 +1883,12 @@ mod tests {
         .unwrap();
 
         let mut leaf_exts = alloc::vec![
-            basic_constraints(false, None),
-            key_usage(KeyUsageBits::DIGITAL_SIGNATURE),
-            extended_key_usage(&[oid::ID_KP_SERVER_AUTH]),
+            basic_constraints(false, None).unwrap(),
+            key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
+            extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
         ];
         if !leaf_sans.is_empty() {
-            let mut san = subject_alt_name(leaf_sans);
+            let mut san = subject_alt_name(leaf_sans).unwrap();
             san.critical = leaf_subject == &DistinguishedName::new();
             leaf_exts.push(san);
         }
@@ -1916,14 +1936,14 @@ mod tests {
         excluded: &[crate::x509::GeneralName],
         critical: bool,
     ) -> crate::x509::Extension {
-        let mut ext = crate::x509::extension::name_constraints(permitted, excluded);
+        let mut ext = crate::x509::extension::name_constraints(permitted, excluded).unwrap();
         ext.critical = critical;
         ext
     }
 
     /// A `nameConstraints` extension whose subtree bases are supplied as raw
     /// `GeneralName` TLVs - for shapes the typed builder cannot express (IP
-    /// address + mask, otherName, a Name in a non-conventional RDN order).
+    /// address + arbitrary mask, otherName, a Name in a non-conventional RDN order).
     fn nc_ext_raw(
         permitted: &[Vec<u8>],
         excluded: &[Vec<u8>],
@@ -3307,8 +3327,8 @@ mod tests {
         let int_name = DistinguishedName::common_name("si-int");
         let ca_exts = |extra: &[crate::x509::Extension]| {
             let mut v = alloc::vec![
-                basic_constraints(true, None),
-                key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN),
+                basic_constraints(true, None).unwrap(),
+                key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
             ];
             v.extend_from_slice(extra);
             v
@@ -3318,7 +3338,7 @@ mod tests {
             &root_name,
             &validity(),
             1,
-            &ca_exts(&[name_constraints(&[Dns(".corp.example".into())], &[])]),
+            &ca_exts(&[name_constraints(&[Dns(".corp.example".into())], &[]).unwrap()]),
         )
         .unwrap();
         let int = Certificate::issue_with_extensions(
@@ -3340,7 +3360,7 @@ mod tests {
             &straumr_crypto::keys::AnyPublicKey::Ecdsa(int2_key.public_key()),
             &validity(),
             3,
-            &ca_exts(&[subject_alt_name(&[Dns("rekey.other.example".into())])]),
+            &ca_exts(&[subject_alt_name(&[Dns("rekey.other.example".into())]).unwrap()]),
         )
         .unwrap();
         let leaf = Certificate::issue_with_extensions(
@@ -3351,10 +3371,10 @@ mod tests {
             &validity(),
             4,
             &[
-                basic_constraints(false, None),
-                key_usage(KeyUsageBits::DIGITAL_SIGNATURE),
-                extended_key_usage(&[oid::ID_KP_SERVER_AUTH]),
-                subject_alt_name(&[Dns("host.corp.example".into())]),
+                basic_constraints(false, None).unwrap(),
+                key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
+                extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
+                subject_alt_name(&[Dns("host.corp.example".into())]).unwrap(),
             ],
         )
         .unwrap();
@@ -3384,10 +3404,10 @@ mod tests {
             &validity(),
             5,
             &[
-                basic_constraints(false, None),
-                key_usage(KeyUsageBits::DIGITAL_SIGNATURE),
-                extended_key_usage(&[oid::ID_KP_SERVER_AUTH]),
-                subject_alt_name(&[Dns("host.other.example".into())]),
+                basic_constraints(false, None).unwrap(),
+                key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
+                extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
+                subject_alt_name(&[Dns("host.other.example".into())]).unwrap(),
             ],
         )
         .unwrap();
@@ -3429,7 +3449,7 @@ mod tests {
             &root_name,
             &validity(),
             1,
-            &[basic_constraints(true, Some(1))],
+            &[basic_constraints(true, Some(1)).unwrap()],
         )
         .unwrap();
         let mut roots = RootCertStore::new();
@@ -3442,13 +3462,13 @@ mod tests {
             &validity(),
             2,
             &[
-                basic_constraints(true, Some(0)),
-                policy_constraints(Some(2), None),
+                basic_constraints(true, Some(0)).unwrap(),
+                policy_constraints(Some(2), None).unwrap(),
             ],
         )
         .unwrap();
         let issue = |serial, subject: &DistinguishedName, extra: &[crate::x509::Extension]| {
-            let mut exts = alloc::vec![basic_constraints(true, None)];
+            let mut exts = alloc::vec![basic_constraints(true, None).unwrap()];
             exts.extend_from_slice(extra);
             Certificate::issue_with_extensions(
                 &old,
@@ -3461,7 +3481,7 @@ mod tests {
             )
             .unwrap()
         };
-        let strict = issue(3, &ca, &[policy_constraints(Some(0), None)]);
+        let strict = issue(3, &ca, &[policy_constraints(Some(0), None).unwrap()]);
         let rollover = issue(4, &ca, &[]);
         assert!(rollover.is_self_issued().unwrap());
         assert!(!is_self_signed(&rollover, &policy()));
@@ -3473,7 +3493,7 @@ mod tests {
                 &CertSigner::Ecdsa(&host).public_key(),
                 &validity(),
                 5,
-                &[basic_constraints(false, None)],
+                &[basic_constraints(false, None).unwrap()],
             )
             .unwrap()
             .to_der()

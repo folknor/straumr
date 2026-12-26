@@ -640,8 +640,8 @@ mod ocsp_tests {
                 &validity(),
                 1,
                 &[
-                    extension::basic_constraints(true, None),
-                    extension::key_usage(usage),
+                    extension::basic_constraints(true, None).unwrap(),
+                    extension::key_usage(usage).unwrap(),
                 ],
             )
             .unwrap()
@@ -754,8 +754,8 @@ mod ocsp_tests {
                 &validity(),
                 1,
                 &[
-                    extension::basic_constraints(true, None),
-                    extension::key_usage(ca_usage),
+                    extension::basic_constraints(true, None).unwrap(),
+                    extension::key_usage(ca_usage).unwrap(),
                 ],
             )
             .unwrap();
@@ -778,8 +778,8 @@ mod ocsp_tests {
                 &validity(),
                 3,
                 &[
-                    extension::extended_key_usage(&[oid::ID_KP_OCSP_SIGNING]),
-                    extension::key_usage(usage),
+                    extension::extended_key_usage(&[oid::ID_KP_OCSP_SIGNING]).unwrap(),
+                    extension::key_usage(usage).unwrap(),
                 ],
             )
             .unwrap();
@@ -827,10 +827,11 @@ mod ocsp_tests {
             &validity(),
             7,
             &[
-                extension::basic_constraints(false, None),
+                extension::basic_constraints(false, None).unwrap(),
                 extension::subject_alt_name(&[crate::x509::GeneralName::Dns(
                     "leaf.example".into(),
-                )]),
+                )])
+                .unwrap(),
             ],
         )
         .unwrap();
@@ -927,7 +928,7 @@ mod ocsp_tests {
             &AnyPublicKey::Rsa(int_key.public_key().clone()),
             &validity(),
             2,
-            &[extension::basic_constraints(true, None)],
+            &[extension::basic_constraints(true, None).unwrap()],
         )
         .unwrap();
         let leaf = Certificate::issue_with_extensions(
@@ -938,10 +939,11 @@ mod ocsp_tests {
             &validity(),
             9,
             &[
-                extension::basic_constraints(false, None),
+                extension::basic_constraints(false, None).unwrap(),
                 extension::subject_alt_name(&[crate::x509::GeneralName::Dns(
                     "leaf.example".into(),
-                )]),
+                )])
+                .unwrap(),
             ],
         )
         .unwrap();
@@ -981,8 +983,8 @@ mod ocsp_tests {
             &validity(),
             11,
             &[
-                extension::basic_constraints(false, None),
-                extension::extended_key_usage(&[crate::x509::oid::ID_KP_OCSP_SIGNING]),
+                extension::basic_constraints(false, None).unwrap(),
+                extension::extended_key_usage(&[crate::x509::oid::ID_KP_OCSP_SIGNING]).unwrap(),
             ],
         )
         .unwrap();
@@ -1071,8 +1073,8 @@ mod ocsp_tests {
             &validity(),
             21,
             &[
-                extension::basic_constraints(false, None),
-                extension::extended_key_usage(&[crate::x509::oid::ID_KP_OCSP_SIGNING]),
+                extension::basic_constraints(false, None).unwrap(),
+                extension::extended_key_usage(&[crate::x509::oid::ID_KP_OCSP_SIGNING]).unwrap(),
             ],
         )
         .unwrap();
@@ -1169,8 +1171,8 @@ mod ocsp_tests {
         let root_name = DistinguishedName::common_name("Stapling Root");
         let responder = |serial: u64, nocheck: bool| {
             let mut exts = vec![
-                extension::basic_constraints(false, None),
-                extension::extended_key_usage(&[crate::x509::oid::ID_KP_OCSP_SIGNING]),
+                extension::basic_constraints(false, None).unwrap(),
+                extension::extended_key_usage(&[crate::x509::oid::ID_KP_OCSP_SIGNING]).unwrap(),
             ];
             if nocheck {
                 exts.push(Extension {
@@ -1655,8 +1657,8 @@ mod tests {
             &validity(),
             1,
             &[
-                basic_constraints(true, None),
-                key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN),
+                basic_constraints(true, None).unwrap(),
+                key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
             ],
         )
         .unwrap();
@@ -1672,8 +1674,8 @@ mod tests {
             &validity(),
             2,
             &[
-                basic_constraints(true, None),
-                key_usage(KeyUsageBits::KEY_CERT_SIGN),
+                basic_constraints(true, None).unwrap(),
+                key_usage(KeyUsageBits::KEY_CERT_SIGN).unwrap(),
             ],
         )
         .unwrap();
@@ -1687,9 +1689,9 @@ mod tests {
             &validity(),
             77,
             &[
-                basic_constraints(false, None),
-                key_usage(KeyUsageBits::DIGITAL_SIGNATURE),
-                extended_key_usage(&[oid::ID_KP_SERVER_AUTH]),
+                basic_constraints(false, None).unwrap(),
+                key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
+                extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
             ],
         )
         .unwrap();
@@ -1771,8 +1773,8 @@ mod tests {
             &validity(),
             1,
             &[
-                basic_constraints(true, None),
-                key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN),
+                basic_constraints(true, None).unwrap(),
+                key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
             ],
         )
         .unwrap();
@@ -1786,8 +1788,8 @@ mod tests {
             &validity(),
             2,
             &[
-                basic_constraints(true, None),
-                key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN),
+                basic_constraints(true, None).unwrap(),
+                key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
             ],
         )
         .unwrap();
@@ -1801,9 +1803,9 @@ mod tests {
             &validity(),
             77,
             &[
-                basic_constraints(false, None),
-                key_usage(KeyUsageBits::DIGITAL_SIGNATURE),
-                extended_key_usage(&[oid::ID_KP_SERVER_AUTH]),
+                basic_constraints(false, None).unwrap(),
+                key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
+                extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
             ],
         )
         .unwrap();
@@ -1863,8 +1865,8 @@ mod tests {
             &validity(),
             1,
             &[
-                basic_constraints(true, None),
-                key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN),
+                basic_constraints(true, None).unwrap(),
+                key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
             ],
         )
         .unwrap();
@@ -1876,9 +1878,9 @@ mod tests {
             &validity(),
             77,
             &[
-                basic_constraints(false, None),
-                key_usage(KeyUsageBits::DIGITAL_SIGNATURE),
-                extended_key_usage(&[oid::ID_KP_SERVER_AUTH]),
+                basic_constraints(false, None).unwrap(),
+                key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
+                extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
             ],
         )
         .unwrap();

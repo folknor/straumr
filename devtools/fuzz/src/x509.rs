@@ -377,7 +377,7 @@ fn request(data: &[u8], marks: &mut Marks) {
     let ca = fixtures::public(&KEYS.ca);
     assert_eq!(issued.verify_signature_with(&ca), Ok(()));
     assert_eq!(issued.spki_der(), Ok(&key.to_spki_der()[..]));
-    let mut expected = vec![extension::basic_constraints(false, None)];
+    let mut expected = vec![extension::basic_constraints(false, None).unwrap()];
     expected.extend(
         request
             .extension_requests()

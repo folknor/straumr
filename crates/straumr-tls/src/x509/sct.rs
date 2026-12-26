@@ -647,8 +647,8 @@ mod tests {
             &validity(),
             2,
             &[
-                extension::basic_constraints(false, None),
-                extension::subject_alt_name(&[GeneralName::Dns("ct.example".into())]),
+                extension::basic_constraints(false, None).unwrap(),
+                extension::subject_alt_name(&[GeneralName::Dns("ct.example".into())]).unwrap(),
             ],
         )
         .unwrap();
@@ -996,8 +996,8 @@ mod tests {
         // Build the precert TBS the log will sign: the SCT-bearing leaf's TBS
         // with the SCT extension stripped, which equals the SCT-free leaf's.
         let base_exts = [
-            extension::basic_constraints(false, None),
-            extension::subject_alt_name(&[GeneralName::Dns("ct.example".into())]),
+            extension::basic_constraints(false, None).unwrap(),
+            extension::subject_alt_name(&[GeneralName::Dns("ct.example".into())]).unwrap(),
         ];
         let bare = Certificate::issue_with_extensions(
             &CertSigner::Rsa(&ca_b),
@@ -1023,8 +1023,8 @@ mod tests {
         let embed = |scts: &[Sct]| {
             let list = serialize_sct_list(scts).unwrap();
             let mut exts = vec![
-                extension::basic_constraints(false, None),
-                extension::subject_alt_name(&[GeneralName::Dns("ct.example".into())]),
+                extension::basic_constraints(false, None).unwrap(),
+                extension::subject_alt_name(&[GeneralName::Dns("ct.example".into())]).unwrap(),
             ];
             exts.push(extension::sct_list(&list));
             Certificate::issue_with_extensions(
@@ -1129,8 +1129,8 @@ mod tests {
             &validity(),
             2,
             &[
-                extension::basic_constraints(false, None),
-                extension::subject_alt_name(&[GeneralName::Dns("ct.example".into())]),
+                extension::basic_constraints(false, None).unwrap(),
+                extension::subject_alt_name(&[GeneralName::Dns("ct.example".into())]).unwrap(),
                 extension::sct_list(&list),
             ],
         )
@@ -1194,9 +1194,9 @@ mod tests {
             &validity(),
             2,
             &[
-                extension::basic_constraints(false, None),
+                extension::basic_constraints(false, None).unwrap(),
                 extension::ct_poison(),
-                extension::subject_alt_name(&[GeneralName::Dns("leaf".into())]),
+                extension::subject_alt_name(&[GeneralName::Dns("leaf".into())]).unwrap(),
                 extension::sct_list(&[0x00, 0x00]),
             ],
         )
@@ -1210,8 +1210,8 @@ mod tests {
             &validity(),
             2,
             &[
-                extension::basic_constraints(false, None),
-                extension::subject_alt_name(&[GeneralName::Dns("leaf".into())]),
+                extension::basic_constraints(false, None).unwrap(),
+                extension::subject_alt_name(&[GeneralName::Dns("leaf".into())]).unwrap(),
             ],
         )
         .unwrap();

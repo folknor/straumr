@@ -1014,8 +1014,8 @@ fn oversized_rsa_server12() -> (ServerConfig12, Vec<u8>) {
     value.extend_from_slice(&u16::try_from(padding.len()).unwrap().to_be_bytes());
     value.extend_from_slice(&padding);
     let exts = [
-        extension::basic_constraints(false, None),
-        extension::subject_alt_name(&[GeneralName::Dns("loopback.example".into())]),
+        extension::basic_constraints(false, None).unwrap(),
+        extension::subject_alt_name(&[GeneralName::Dns("loopback.example".into())]).unwrap(),
         Extension {
             oid: straumr_crypto::oid!(1, 3, 6, 1, 4, 1, 99999, 1).into(),
             critical: false,

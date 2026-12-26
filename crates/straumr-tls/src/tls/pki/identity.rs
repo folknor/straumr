@@ -154,10 +154,10 @@ mod tests {
         let rsa_key = rsa_test_key_a();
         let signer = CertSigner::Rsa(&rsa_key);
         let exts = [
-            basic_constraints(false, None),
-            key_usage(KeyUsageBits::DIGITAL_SIGNATURE),
+            basic_constraints(false, None).unwrap(),
+            key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
             // SAN present, but with no dNSName at all.
-            subject_alt_name(&[GeneralName::IpV4([203, 0, 113, 5])]),
+            subject_alt_name(&[GeneralName::IpV4([203, 0, 113, 5])]).unwrap(),
         ];
         let cert = Certificate::self_signed_with_extensions(
             &signer,
@@ -176,9 +176,9 @@ mod tests {
 
         // Same for an rfc822Name-only SAN: present ⇒ CN ignored.
         let email_exts = [
-            basic_constraints(false, None),
-            key_usage(KeyUsageBits::DIGITAL_SIGNATURE),
-            subject_alt_name(&[GeneralName::Email("ops@bank.example".into())]),
+            basic_constraints(false, None).unwrap(),
+            key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
+            subject_alt_name(&[GeneralName::Email("ops@bank.example".into())]).unwrap(),
         ];
         let email_cert = Certificate::self_signed_with_extensions(
             &signer,
@@ -241,12 +241,13 @@ mod tests {
             &validity(),
             1,
             &[
-                basic_constraints(false, None),
-                key_usage(KeyUsageBits::DIGITAL_SIGNATURE),
+                basic_constraints(false, None).unwrap(),
+                key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
                 subject_alt_name(&[
                     GeneralName::IpV4([10, 0, 0, 1]),
                     GeneralName::IpV4([8, 0, 0, 1]),
-                ]),
+                ])
+                .unwrap(),
             ],
         )
         .unwrap();

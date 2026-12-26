@@ -388,7 +388,12 @@ mod tests {
             Time::utc(2034, 1, 1, 0, 0, 0),
         );
         let now = Time::utc(2026, 1, 1, 0, 0, 0);
-        let issuing = || alloc::vec![basic_constraints(true, None), key_usage(Ku::KEY_CERT_SIGN)];
+        let issuing = || {
+            alloc::vec![
+                basic_constraints(true, None).unwrap(),
+                key_usage(Ku::KEY_CERT_SIGN).unwrap()
+            ]
+        };
         let imposed = |_: &[u8; 32]| {
             Some(NameConstraints {
                 permitted: NameSubtrees {
@@ -402,7 +407,7 @@ mod tests {
         for own in [None, Some("example.tr")] {
             let mut extensions = issuing();
             let own_names = own.map(|name| GeneralName::Dns(name.into()));
-            extensions.extend(own_names.map(|name| name_constraints(&[name], &[])));
+            extensions.extend(own_names.map(|name| name_constraints(&[name], &[]).unwrap()));
             let root = Certificate::self_signed_with_extensions(
                 &ca,
                 &named("root"),
@@ -435,9 +440,9 @@ mod tests {
                     &valid,
                     3,
                     &[
-                        basic_constraints(false, None),
-                        key_usage(Ku::DIGITAL_SIGNATURE),
-                        subject_alt_name(&[GeneralName::Dns(host.into())]),
+                        basic_constraints(false, None).unwrap(),
+                        key_usage(Ku::DIGITAL_SIGNATURE).unwrap(),
+                        subject_alt_name(&[GeneralName::Dns(host.into())]).unwrap(),
                     ],
                 )
                 .unwrap();

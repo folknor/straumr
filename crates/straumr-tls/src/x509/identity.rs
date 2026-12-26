@@ -111,9 +111,9 @@ fn loopback_extensions(
     hosts.extend_from_slice(extra_names);
     let names = super::cert::names_from_strings(&hosts, false)?;
     Ok(vec![
-        extension::basic_constraints(false, None),
-        extension::key_usage(KeyUsageBits::DIGITAL_SIGNATURE),
-        extension::extended_key_usage(&[oid::ID_KP_SERVER_AUTH]),
-        extension::subject_alt_name(&names),
+        extension::basic_constraints(false, None)?,
+        extension::key_usage(KeyUsageBits::DIGITAL_SIGNATURE)?,
+        extension::extended_key_usage(&[oid::ID_KP_SERVER_AUTH])?,
+        extension::subject_alt_name(&names)?,
     ])
 }

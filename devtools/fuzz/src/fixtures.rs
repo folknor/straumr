@@ -142,7 +142,11 @@ pub static CERTIFICATES: LazyLock<Certificates> = LazyLock::new(|| {
         &ca,
         &keys.ca,
         1,
-        &[basic_constraints(true, None), key_usage(signs), ca_key],
+        &[
+            basic_constraints(true, None).unwrap(),
+            key_usage(signs).unwrap(),
+            ca_key,
+        ],
     );
 
     let names = subject_alt_name(&[
@@ -153,7 +157,8 @@ pub static CERTIFICATES: LazyLock<Certificates> = LazyLock::new(|| {
         GeneralName::Email("a@fuzz.example".into()),
         GeneralName::Uri("https://fuzz.example/".into()),
         GeneralName::DirectoryName(ca_certificate.subject().unwrap()),
-    ]);
+    ])
+    .unwrap();
     let own = PolicyOid::from(OidBuf::from_arcs(&[2, 999, 1]).unwrap());
     let other = PolicyOid::from(OidBuf::from_arcs(&[2, 999, 2]).unwrap());
     let server = |transparency| {
@@ -162,14 +167,14 @@ pub static CERTIFICATES: LazyLock<Certificates> = LazyLock::new(|| {
             &keys.leaf,
             2,
             &[
-                basic_constraints(false, None),
-                key_usage(KeyUsageBits::DIGITAL_SIGNATURE),
-                extended_key_usage(&[oid::ID_KP_SERVER_AUTH, oid::ID_KP_CLIENT_AUTH]),
+                basic_constraints(false, None).unwrap(),
+                key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
+                extended_key_usage(&[oid::ID_KP_SERVER_AUTH, oid::ID_KP_CLIENT_AUTH]).unwrap(),
                 names.clone(),
                 identifier(&keys.leaf),
                 authority_key_identifier(&ca_identifier),
-                certificate_policies(&[&own]),
-                crl_distribution_points(&["http://fuzz.example/crl"]),
+                certificate_policies(&[&own]).unwrap(),
+                crl_distribution_points(&["http://fuzz.example/crl"]).unwrap(),
                 transparency,
             ],
         )
@@ -181,8 +186,8 @@ pub static CERTIFICATES: LazyLock<Certificates> = LazyLock::new(|| {
     let leaf = server(sct_list(&framed(&framed(&vouched))));
 
     let limits = [
-        basic_constraints(true, Some(1)),
-        key_usage(signs),
+        basic_constraints(true, Some(1)).unwrap(),
+        key_usage(signs).unwrap(),
         name_constraints(
             &[
                 dns("fuzz.example"),
@@ -193,15 +198,16 @@ pub static CERTIFICATES: LazyLock<Certificates> = LazyLock::new(|| {
                 GeneralName::Uri(".fuzz.example".into()),
                 GeneralName::DirectoryName(ca_certificate.subject().unwrap()),
             ],
-        ),
-        certificate_policies(&[&own, &other]),
-        policy_mappings(&[(&own, &other)]),
-        policy_constraints(Some(0), Some(2)),
+        )
+        .unwrap(),
+        certificate_policies(&[&own, &other]).unwrap(),
+        policy_mappings(&[(&own, &other)]).unwrap(),
+        policy_constraints(Some(0), Some(2)).unwrap(),
         inhibit_any_policy(1),
     ];
     let authority = issue(&name("Fuzz authority"), &keys.leaf, 3, &limits);
 
-    let mut names = subject_alt_name(&[dns("fuzz.example")]);
+    let mut names = subject_alt_name(&[dns("fuzz.example")]).unwrap();
     names.critical = true;
     let nameless = issue(&DistinguishedName::new(), &keys.leaf, 4, &[names]);
 
@@ -210,8 +216,8 @@ pub static CERTIFICATES: LazyLock<Certificates> = LazyLock::new(|| {
         &keys.responder,
         5,
         &[
-            key_usage(KeyUsageBits::DIGITAL_SIGNATURE),
-            extended_key_usage(&[oid::ID_KP_OCSP_SIGNING]),
+            key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
+            extended_key_usage(&[oid::ID_KP_OCSP_SIGNING]).unwrap(),
         ],
     );
     Certificates {
@@ -274,10 +280,11 @@ pub fn requests() -> [CertificationRequest; 3] {
             GeneralName::Email("a@fuzz.example".into()),
             GeneralName::Uri("https://fuzz.example/".into()),
             GeneralName::DirectoryName(CERTIFICATES.ca.subject().unwrap()),
-        ]),
+        ])
+        .unwrap(),
         // The CA does not go by these.
-        basic_constraints(true, None),
-        key_usage(KeyUsageBits::KEY_CERT_SIGN),
+        basic_constraints(true, None).unwrap(),
+        key_usage(KeyUsageBits::KEY_CERT_SIGN).unwrap(),
     ];
     [
         CertificationRequest::create(&signer, &name, &[]).unwrap(),

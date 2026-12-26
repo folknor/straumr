@@ -157,7 +157,7 @@ impl CertificationRequest {
             Vec::new()
         } else {
             let names = names_from_strings(dns_names, true)?;
-            vec![extension::subject_alt_name(&names)]
+            vec![extension::subject_alt_name(&names)?]
         };
         Self::create_with_extensions(signer, subject, &exts)
     }
@@ -408,13 +408,14 @@ mod tests {
         let signer = CertSigner::Ecdsa(&key);
         let subject = DistinguishedName::common_name("ext-csr.example");
         let exts = [
-            basic_constraints(false, None),
-            key_usage(KeyUsageBits::DIGITAL_SIGNATURE | KeyUsageBits::KEY_ENCIPHERMENT),
-            extended_key_usage(&[oid::ID_KP_SERVER_AUTH]),
+            basic_constraints(false, None).unwrap(),
+            key_usage(KeyUsageBits::DIGITAL_SIGNATURE | KeyUsageBits::KEY_ENCIPHERMENT).unwrap(),
+            extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
             subject_alt_name(&[
                 GeneralName::Dns("ext-csr.example".into()),
                 GeneralName::Dns("alt.example".into()),
-            ]),
+            ])
+            .unwrap(),
         ];
         let csr = CertificationRequest::create_with_extensions(&signer, &subject, &exts).unwrap();
         csr.verify_self_signed().unwrap();
@@ -431,7 +432,7 @@ mod tests {
         assert_eq!(got[2].oid, oid::EXT_KEY_USAGE);
         assert_eq!(got[3].oid, oid::SUBJECT_ALT_NAME);
         // The expected bytes match the builder output.
-        assert_eq!(got[0], ext::basic_constraints(false, None));
+        assert_eq!(got[0], ext::basic_constraints(false, None).unwrap());
     }
 
     /// The bound is ours, a duplicate is a defect, wherever it stands.
@@ -496,13 +497,13 @@ mod tests {
         let key = ec_signer_key();
         let signer = CertSigner::Ecdsa(&key);
         let name = DistinguishedName::common_name("dup").to_name().unwrap();
-        let second = subject_alt_name(&[dns("b.example")]);
+        let second = subject_alt_name(&[dns("b.example")]).unwrap();
         // One that cannot be read does not hide that there is another.
         let foreign = Extension {
             value: encode_sequence(&encode_tlv(0x88, &[0x2b, 6, 1])),
             ..second.clone()
         };
-        for first in [subject_alt_name(&[dns("a.example")]), foreign] {
+        for first in [subject_alt_name(&[dns("a.example")]).unwrap(), foreign] {
             let exts = [first, second.clone()];
             // The signature is good, and no reason to go on.
             let der = sign(&signer, &name, &exts).unwrap();
@@ -550,7 +551,7 @@ mod tests {
             GeneralName::IpV4([10, 0, 0, 1]),
             dns("host.example"),
         ];
-        let mut san = extension::subject_alt_name(&names);
+        let mut san = extension::subject_alt_name(&names).unwrap();
         for (subject, critical) in [
             (DistinguishedName::new(), true),
             (DistinguishedName::common_name("host"), false),
@@ -628,7 +629,7 @@ mod tests {
         let hosts = ["a.example"];
         assert!(CertificationRequest::create(&signer, &blank, &hosts).is_err());
         let names = names_from_strings(&hosts, true).unwrap();
-        let exts = [extension::subject_alt_name(&names)];
+        let exts = [extension::subject_alt_name(&names).unwrap()];
         let csr = CertificationRequest::from_der(sign(&signer, &blank, &exts).unwrap()).unwrap();
         assert_eq!(*csr.subject(), blank);
         assert_eq!(issue(&signer, &csr).err(), Some(Error::Malformed));
@@ -645,7 +646,7 @@ mod tests {
 
         let key = ec_signer_key();
         let signer = CertSigner::Ecdsa(&key);
-        let san = subject_alt_name(&[GeneralName::Dns("strict.example".into())]);
+        let san = subject_alt_name(&[GeneralName::Dns("strict.example".into())]).unwrap();
         // Builds an unsigned CSR around a hand-made `Extension` (`critical`
         // slot and bytes after extnValue), `Extensions` tail and values-SET
         // tail. No reader verifies the signature, so any will do.
@@ -749,8 +750,12 @@ mod tests {
         };
         assert!(read(&encode_context(0, &request(&[]))).is_err());
         let mut repeated = [
-            request(&extension::basic_constraints(false, None).to_der()),
-            request(&extension::subject_alt_name(&[GeneralName::Dns("example".into())]).to_der()),
+            request(&extension::basic_constraints(false, None).unwrap().to_der()),
+            request(
+                &extension::subject_alt_name(&[GeneralName::Dns("example".into())])
+                    .unwrap()
+                    .to_der(),
+            ),
         ];
         repeated.sort();
         assert!(read(&encode_context(0, &repeated.concat())).is_err());

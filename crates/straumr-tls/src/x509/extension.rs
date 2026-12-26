@@ -9,6 +9,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use super::name_constraints::ia5_name;
 use super::{CaStatus, Error, GeneralNameForm, Name, ParseLimit, oid};
 use straumr_crypto::der::{
     Oid, OidBuf, Reader, encode_boolean, encode_context, encode_integer, encode_octet_string,
@@ -308,7 +309,14 @@ impl core::ops::BitOrAssign for KeyUsageBits {
 
 /// `basicConstraints` (RFC 5280 §4.2.1.9). Always marked critical, as
 /// recommended for CA certificates and required by RFC 5280 when `cA=TRUE`.
-pub fn basic_constraints(is_ca: bool, path_len: Option<u32>) -> Extension {
+///
+/// # Errors
+///
+/// A path length requires a CA.
+pub fn basic_constraints(is_ca: bool, path_len: Option<u32>) -> Result<Extension, Error> {
+    if !is_ca && path_len.is_some() {
+        return Err(Error::Malformed);
+    }
     let mut body = Vec::new();
     if is_ca {
         body.extend_from_slice(&encode_boolean(true));
@@ -320,86 +328,78 @@ pub fn basic_constraints(is_ca: bool, path_len: Option<u32>) -> Extension {
             body.extend_from_slice(&encode_integer(&be));
         }
     }
-    Extension {
+    Ok(Extension {
         oid: OidBuf::from_static(oid::BASIC_CONSTRAINTS),
         critical: true,
         value: encode_sequence(&body),
-    }
+    })
 }
 
 /// `keyUsage` (RFC 5280 §4.2.1.3). Always critical per the RFC's SHOULD.
 ///
 /// The BIT STRING value carries the minimal trailing-zero-trimmed wire form
 /// described in DER §11.2.2: bits beyond the last 1 are dropped, the
-/// unused-bits prefix is updated accordingly. An empty bit-mask gives the
-/// empty BIT STRING `03 01 00`, which readers refuse: RFC 5280 requires at
-/// least one bit.
-pub fn key_usage(bits: KeyUsageBits) -> Extension {
-    let mut value = Vec::with_capacity(4);
-    let mask = bits.0;
-    let bytes = if mask & 0xff00 != 0 {
-        // Second byte non-zero → keep both.
-        [(mask & 0xff) as u8, (mask >> 8) as u8].to_vec()
-    } else if mask & 0x00ff != 0 {
-        // Only first byte non-zero.
-        [(mask & 0xff) as u8].to_vec()
-    } else {
-        Vec::new()
-    };
-    // Unused-bits count = number of trailing zero bits in the last byte; for
-    // an empty mask the BIT STRING is "no bytes" + 0 unused-bits, encoded as
-    // `03 01 00`.
-    let unused = if bytes.is_empty() {
-        0u8
-    } else {
-        let last = *bytes.last().unwrap();
-        let mut u = 0u8;
-        let mut b = last;
-        while b & 1 == 0 && u < 8 {
-            u += 1;
-            b >>= 1;
-        }
-        u
-    };
-    value.push(unused);
-    value.extend_from_slice(&bytes);
-    let bs = encode_tlv(tag::BIT_STRING, &value);
-    Extension {
+/// unused-bits prefix is updated accordingly.
+///
+/// # Errors
+///
+/// At least one usage must be set.
+pub fn key_usage(bits: KeyUsageBits) -> Result<Extension, Error> {
+    if bits.is_empty() {
+        return Err(Error::Malformed);
+    }
+    let [first, second] = bits.0.to_le_bytes();
+    let last = if second == 0 { first } else { second };
+    let unused = u8::try_from(last.trailing_zeros()).map_err(|_| Error::Malformed)?;
+    let value = [unused, first, second];
+    let len = if second == 0 { 2 } else { 3 };
+    Ok(Extension {
         oid: OidBuf::from_static(oid::KEY_USAGE),
         critical: true,
-        value: bs,
-    }
+        value: encode_tlv(tag::BIT_STRING, &value[..len]),
+    })
 }
 
 /// `extendedKeyUsage` (RFC 5280 §4.2.1.12). Non-critical by default per
 /// the RFC's recommendation. Each entry is one purpose OID.
-pub fn extended_key_usage(oids: &[Oid<'_>]) -> Extension {
+///
+/// # Errors
+///
+/// At least one purpose is required.
+pub fn extended_key_usage(oids: &[Oid<'_>]) -> Result<Extension, Error> {
+    if oids.is_empty() {
+        return Err(Error::Malformed);
+    }
     let mut body = Vec::new();
     for &o in oids {
         body.extend_from_slice(&encode_oid(o));
     }
-    Extension {
+    Ok(Extension {
         oid: OidBuf::from_static(oid::EXT_KEY_USAGE),
         critical: false,
         value: encode_sequence(&body),
-    }
+    })
 }
 
 /// `subjectAltName` (RFC 5280 §4.2.1.6). Non-critical when subject is
 /// non-empty; the caller is expected to mark it critical (by post-mutating
-/// the returned struct) when the subject DN is empty. An entry that names nobody,
-/// such as an empty [`GeneralName::DirectoryName`], is refused when a
-/// certificate is issued or a request is made with it.
-pub fn subject_alt_name(names: &[GeneralName]) -> Extension {
+/// the returned struct) when the subject DN is empty.
+///
+/// # Errors
+///
+/// Refuses an empty list or a name that fails the signing checks.
+pub fn subject_alt_name(names: &[GeneralName]) -> Result<Extension, Error> {
     let mut body = Vec::new();
     for n in names {
         body.extend_from_slice(&n.to_der());
     }
-    Extension {
+    let value = encode_sequence(&body);
+    super::cert::SubjectAltNames::check_for_signing(&value)?;
+    Ok(Extension {
         oid: OidBuf::from_static(oid::SUBJECT_ALT_NAME),
         critical: false,
-        value: encode_sequence(&body),
-    }
+        value,
+    })
 }
 
 /// `subjectKeyIdentifier` (RFC 5280 §4.2.1.2). Non-critical.
@@ -445,80 +445,140 @@ pub fn authority_key_identifier(issuer_ski: &[u8]) -> Extension {
 }
 
 /// `nameConstraints` (RFC 5280 §4.2.1.10). Critical when present in a CA.
-pub fn name_constraints(permitted: &[GeneralName], excluded: &[GeneralName]) -> Extension {
+/// IP addresses constrain a single host (/32 or /128).
+///
+/// # Errors
+///
+/// At least one subtree is required. DNS, email and URI constraints must be
+/// printable ASCII. An empty DNS constraint matches all DNS names.
+pub fn name_constraints(
+    permitted: &[GeneralName],
+    excluded: &[GeneralName],
+) -> Result<Extension, Error> {
+    if permitted.is_empty() && excluded.is_empty() {
+        return Err(Error::Malformed);
+    }
     let mut body = Vec::new();
     if !permitted.is_empty() {
-        let subtrees = encode_subtrees(permitted);
+        let subtrees = encode_subtrees(permitted)?;
         // permittedSubtrees [0] IMPLICIT GeneralSubtrees → constructed context 0xA0.
         body.extend_from_slice(&encode_tlv(tag::context(0), &subtrees));
     }
     if !excluded.is_empty() {
-        let subtrees = encode_subtrees(excluded);
+        let subtrees = encode_subtrees(excluded)?;
         // excludedSubtrees [1] IMPLICIT GeneralSubtrees → constructed context 0xA1.
         body.extend_from_slice(&encode_tlv(tag::context(1), &subtrees));
     }
-    Extension {
+    Ok(Extension {
         oid: OidBuf::from_static(oid::NAME_CONSTRAINTS),
         critical: true,
         value: encode_sequence(&body),
-    }
+    })
 }
 
-fn encode_subtrees(names: &[GeneralName]) -> Vec<u8> {
+fn encode_subtrees(names: &[GeneralName]) -> Result<Vec<u8>, Error> {
     // GeneralSubtrees ::= SEQUENCE SIZE (1..MAX) OF GeneralSubtree
     // GeneralSubtree ::= SEQUENCE { base GeneralName, minimum [0] DEFAULT 0, maximum [1] OPTIONAL }
     // We only emit `base`; minimum defaults to 0 (and per RFC 5280 §4.2.1.10
     // MUST NOT be set to anything else).
     let mut out = Vec::new();
     for n in names {
-        let subtree = encode_sequence(&n.to_der());
-        out.extend_from_slice(&subtree);
+        // A constraint carries address || mask, whereas a SAN carries just the address.
+        let base = match n {
+            GeneralName::IpV4(ip) => host_subtree(ip),
+            GeneralName::IpV6(ip) => host_subtree(ip),
+            GeneralName::Dns(s) | GeneralName::Email(s) | GeneralName::Uri(s) => {
+                ia5_name(s.as_bytes())?;
+                n.to_der()
+            }
+            GeneralName::DirectoryName(_) => n.to_der(),
+        };
+        out.extend_from_slice(&encode_sequence(&base));
     }
-    out
+    Ok(out)
+}
+
+fn host_subtree(ip: &[u8]) -> Vec<u8> {
+    let mut bytes = ip.to_vec();
+    bytes.resize(2 * ip.len(), 0xff);
+    encode_tlv(GeneralNameForm::Ip as u8, &bytes)
 }
 
 /// `certificatePolicies` (RFC 5280 §4.2.1.4). Non-critical.
 ///
 /// Each entry encodes only its `policyIdentifier` OID; policy qualifiers are
 /// not emitted.
-pub fn certificate_policies(policy_oids: &[&PolicyOid]) -> Extension {
+///
+/// # Errors
+///
+/// Refuses an empty list, duplicate identifiers or more entries than the reader accepts.
+pub fn certificate_policies(policy_oids: &[&PolicyOid]) -> Result<Extension, Error> {
+    if policy_oids.is_empty() {
+        return Err(Error::Malformed);
+    }
+    if policy_oids.len() > super::limits::VERIFY_LIMITS.policy_entries {
+        return Err(Error::LimitExceeded(ParseLimit::CertificatePolicies));
+    }
     let mut body = Vec::new();
-    for o in policy_oids {
+    for (i, o) in policy_oids.iter().enumerate() {
+        if policy_oids[..i].contains(o) {
+            return Err(Error::Malformed);
+        }
         // PolicyInformation ::= SEQUENCE { policyIdentifier OID, policyQualifiers? ... }
         body.extend_from_slice(&encode_sequence(&encode_oid(o.oid())));
     }
-    Extension {
+    Ok(Extension {
         oid: OidBuf::from_static(oid::CERTIFICATE_POLICIES),
         critical: false,
         value: encode_sequence(&body),
-    }
+    })
 }
 
 /// `policyMappings` (RFC 5280 §4.2.1.5). Each pair is
 /// `(issuerDomainPolicy, subjectDomainPolicy)`. The RFC marks this
 /// SHOULD-critical; emitted critical here.
-pub fn policy_mappings(pairs: &[(&PolicyOid, &PolicyOid)]) -> Extension {
+///
+/// # Errors
+///
+/// Refuses an empty list, anyPolicy on either side or more pairs than the reader accepts.
+pub fn policy_mappings(pairs: &[(&PolicyOid, &PolicyOid)]) -> Result<Extension, Error> {
+    if pairs.is_empty() {
+        return Err(Error::Malformed);
+    }
+    if pairs.len() > super::limits::VERIFY_LIMITS.policy_entries {
+        return Err(Error::LimitExceeded(ParseLimit::PolicyMappings));
+    }
     let mut body = Vec::new();
-    for (issuer, subject) in pairs {
+    for &(issuer, subject) in pairs {
+        if issuer.oid() == oid::ANY_POLICY || subject.oid() == oid::ANY_POLICY {
+            return Err(Error::Malformed);
+        }
         // PolicyMapping ::= SEQUENCE { issuerDomainPolicy OID,
         //                              subjectDomainPolicy OID }
         let pair = [encode_oid(issuer.oid()), encode_oid(subject.oid())].concat();
         body.extend_from_slice(&encode_sequence(&pair));
     }
-    Extension {
+    Ok(Extension {
         oid: OidBuf::from_static(oid::POLICY_MAPPINGS),
         critical: true,
         value: encode_sequence(&body),
-    }
+    })
 }
 
 /// `policyConstraints` (RFC 5280 §4.2.1.11). `require_explicit` and
 /// `inhibit_mapping` are the two OPTIONAL `SkipCerts` (INTEGER) fields. Always
 /// critical (the RFC mandates it).
+///
+/// # Errors
+///
+/// At least one of the two fields must be present.
 pub fn policy_constraints(
     require_explicit: Option<u32>,
     inhibit_mapping: Option<u32>,
-) -> Extension {
+) -> Result<Extension, Error> {
+    if require_explicit.is_none() && inhibit_mapping.is_none() {
+        return Err(Error::Malformed);
+    }
     let mut body = Vec::new();
     // requireExplicitPolicy [0] IMPLICIT SkipCerts - IMPLICIT INTEGER, so the
     // INTEGER body is carried under the primitive context tag 0x80.
@@ -534,11 +594,11 @@ pub fn policy_constraints(
             &n.to_be_bytes(),
         ));
     }
-    Extension {
+    Ok(Extension {
         oid: OidBuf::from_static(oid::POLICY_CONSTRAINTS),
         critical: true,
         value: encode_sequence(&body),
-    }
+    })
 }
 
 /// `inhibitAnyPolicy` (RFC 5280 §4.2.1.14). The value is a bare `SkipCerts`
@@ -555,16 +615,25 @@ pub fn inhibit_any_policy(skip_certs: u32) -> Extension {
 ///
 /// Each URL becomes a `DistributionPoint` with the URI carried as a
 /// `fullName [0]` `GeneralName::uniformResourceIdentifier`.
-pub fn crl_distribution_points(urls: &[&str]) -> Extension {
+///
+/// # Errors
+///
+/// Requires at least one URL. Each must be nonblank printable ASCII.
+/// URL syntax is up to the caller.
+pub fn crl_distribution_points(urls: &[&str]) -> Result<Extension, Error> {
+    if urls.is_empty() {
+        return Err(Error::Malformed);
+    }
     let mut body = Vec::new();
     for url in urls {
+        if ia5_name(url.as_bytes())?.trim().is_empty() {
+            return Err(Error::Malformed);
+        }
         // GeneralName::uniformResourceIdentifier [6] IA5String → tag 0x86.
         let gn = encode_tlv(GeneralNameForm::Uri as u8, url.as_bytes());
-        // GeneralNames ::= SEQUENCE OF GeneralName.
-        let gnames = encode_sequence(&gn);
         // DistributionPointName ::= CHOICE { fullName [0] GeneralNames, ... }
         // [0] IMPLICIT GeneralNames → constructed context tag 0xA0.
-        let dpn = encode_tlv(tag::context(0), &gnames);
+        let dpn = encode_tlv(tag::context(0), &gn);
         // DistributionPoint ::= SEQUENCE {
         //   distributionPoint [0] DistributionPointName OPTIONAL,
         //   reasons [1] ReasonFlags OPTIONAL,
@@ -573,11 +642,11 @@ pub fn crl_distribution_points(urls: &[&str]) -> Extension {
         let dp_inner = encode_context(0, &dpn);
         body.extend_from_slice(&encode_sequence(&dp_inner));
     }
-    Extension {
+    Ok(Extension {
         oid: OidBuf::from_static(oid::CRL_DISTRIBUTION_POINTS),
         critical: false,
         value: encode_sequence(&body),
-    }
+    })
 }
 
 /// `SignedCertificateTimestampList` embedded-SCT extension
@@ -834,8 +903,52 @@ mod tests {
     }
 
     #[test]
+    fn builders_refuse_missing_or_conflicting_fields() {
+        let policy = PolicyOid::from_static(straumr_crypto::oid!(1, 2, 3));
+        for result in [
+            basic_constraints(false, Some(0)),
+            key_usage(KeyUsageBits::empty()),
+            extended_key_usage(&[]),
+            subject_alt_name(&[]),
+            name_constraints(&[], &[]),
+            certificate_policies(&[]),
+            certificate_policies(&[&policy, &policy]),
+            policy_mappings(&[]),
+            policy_mappings(&[(&policy, &PolicyOid::ANY)]),
+            policy_mappings(&[(&PolicyOid::ANY, &policy)]),
+            policy_constraints(None, None),
+            crl_distribution_points(&[]),
+            crl_distribution_points(&[""]),
+            crl_distribution_points(&[" "]),
+        ] {
+            assert_eq!(result, Err(Error::Malformed));
+        }
+    }
+
+    #[test]
+    fn ia5_fields_require_printable_ascii() {
+        for bad in ["é", "a\0b", "a\nb", "\x7f"] {
+            for name in [GeneralName::Dns, GeneralName::Email, GeneralName::Uri] {
+                assert_eq!(
+                    name_constraints(&[name(bad.into())], &[]),
+                    Err(Error::Malformed)
+                );
+                assert_eq!(
+                    name_constraints(&[], &[name(bad.into())]),
+                    Err(Error::Malformed)
+                );
+                assert_eq!(subject_alt_name(&[name(bad.into())]), Err(Error::Malformed));
+            }
+            assert_eq!(
+                crl_distribution_points(&["http://a.test", bad]),
+                Err(Error::Malformed)
+            );
+        }
+    }
+
+    #[test]
     fn basic_constraints_ca_false() {
-        let ext = basic_constraints(false, None);
+        let ext = basic_constraints(false, None).unwrap();
         assert!(ext.critical);
         assert_eq!(ext.oid, oid::BASIC_CONSTRAINTS);
         // The value is just an empty SEQUENCE.
@@ -844,7 +957,7 @@ mod tests {
 
     #[test]
     fn basic_constraints_ca_with_path_len() {
-        let ext = basic_constraints(true, Some(2));
+        let ext = basic_constraints(true, Some(2)).unwrap();
         assert!(ext.critical);
         // Parse: SEQUENCE { BOOLEAN TRUE, INTEGER 2 }
         let mut r = Reader::new(&ext.value);
@@ -858,7 +971,7 @@ mod tests {
     #[test]
     fn basic_constraints_ca_path_len_high_bit() {
         // 0xff requires the encode_integer leading-zero padding.
-        let ext = basic_constraints(true, Some(0xff));
+        let ext = basic_constraints(true, Some(0xff)).unwrap();
         let mut r = Reader::new(&ext.value);
         let mut seq = r.read_sequence().unwrap();
         let _ = seq.read_boolean().unwrap();
@@ -871,7 +984,7 @@ mod tests {
     #[test]
     fn key_usage_digital_signature_plus_key_encipherment() {
         let bits = KeyUsageBits::DIGITAL_SIGNATURE | KeyUsageBits::KEY_ENCIPHERMENT;
-        let ext = key_usage(bits);
+        let ext = key_usage(bits).unwrap();
         assert!(ext.critical);
         // Wire: 03 02 05 A0  - one content byte 0xA0 (= 0x80|0x20), 5 unused bits.
         assert_eq!(ext.value, &[0x03, 0x02, 0x05, 0xA0]);
@@ -880,7 +993,7 @@ mod tests {
     #[test]
     fn key_usage_key_cert_sign_plus_crl_sign() {
         let bits = KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN;
-        let ext = key_usage(bits);
+        let ext = key_usage(bits).unwrap();
         // 0x04 | 0x02 = 0x06; trailing-zero count = 1 → unused = 1.
         assert_eq!(ext.value, &[0x03, 0x02, 0x01, 0x06]);
     }
@@ -888,7 +1001,7 @@ mod tests {
     #[test]
     fn key_usage_decipher_only_uses_second_byte() {
         let bits = KeyUsageBits::DIGITAL_SIGNATURE | KeyUsageBits::DECIPHER_ONLY;
-        let ext = key_usage(bits);
+        let ext = key_usage(bits).unwrap();
         // Two-byte BIT STRING; second byte 0x80, unused = 7.
         assert_eq!(ext.value, &[0x03, 0x03, 0x07, 0x80, 0x80]);
     }
@@ -916,7 +1029,7 @@ mod tests {
 
     #[test]
     fn extended_key_usage_server_and_client() {
-        let ext = extended_key_usage(&[oid::ID_KP_SERVER_AUTH, oid::ID_KP_CLIENT_AUTH]);
+        let ext = extended_key_usage(&[oid::ID_KP_SERVER_AUTH, oid::ID_KP_CLIENT_AUTH]).unwrap();
         assert!(!ext.critical);
         // Parse two OIDs from inside the SEQUENCE.
         let mut r = Reader::new(&ext.value);
@@ -935,7 +1048,7 @@ mod tests {
             GeneralName::Email("admin@example.com".into()),
             GeneralName::Uri("https://example.com/x".into()),
         ];
-        let ext = subject_alt_name(&names);
+        let ext = subject_alt_name(&names).unwrap();
         assert!(!ext.critical);
 
         // Re-parse and confirm each entry.
@@ -1000,7 +1113,8 @@ mod tests {
         let ext = subject_alt_name(&[
             GeneralName::Dns("h.example".into()),
             GeneralName::DirectoryName(dn),
-        ]);
+        ])
+        .unwrap();
         let mut r = Reader::new(&ext.value);
         let mut seq = r.read_sequence().unwrap();
         assert_eq!(seq.read_any().unwrap().0, 0x82);
@@ -1011,7 +1125,7 @@ mod tests {
     #[test]
     fn name_constraints_permitted_only() {
         let permitted = [GeneralName::Dns(".internal".into())];
-        let ext = name_constraints(&permitted, &[]);
+        let ext = name_constraints(&permitted, &[]).unwrap();
         assert!(ext.critical);
         let mut r = Reader::new(&ext.value);
         let mut seq = r.read_sequence().unwrap();
@@ -1022,7 +1136,7 @@ mod tests {
     #[test]
     fn name_constraints_excluded_only() {
         let excluded = [GeneralName::Dns(".bad".into())];
-        let ext = name_constraints(&[], &excluded);
+        let ext = name_constraints(&[], &excluded).unwrap();
         let mut r = Reader::new(&ext.value);
         let mut seq = r.read_sequence().unwrap();
         let (t, _) = seq.read_any().unwrap();
@@ -1034,7 +1148,8 @@ mod tests {
         let p = certificate_policies(&[
             &PolicyOid::from_static(straumr_crypto::oid!(2, 23, 140, 1, 2, 1)),
             &PolicyOid::from_static(straumr_crypto::oid!(2, 23, 140, 1, 2, 2)),
-        ]);
+        ])
+        .unwrap();
         assert!(!p.critical);
         let mut r = Reader::new(&p.value);
         let mut seq = r.read_sequence().unwrap();
@@ -1053,7 +1168,7 @@ mod tests {
 
     #[test]
     fn crldp_single_url() {
-        let ext = crl_distribution_points(&["http://crl.example/r.crl"]);
+        let ext = crl_distribution_points(&["http://crl.example/r.crl"]).unwrap();
         assert!(!ext.critical);
         // Wrapping layers: SEQUENCE { SEQUENCE { [0] EXPLICIT { [0] IMPLICIT SEQUENCE { [6] URI } } } }
         let mut r = Reader::new(&ext.value);
@@ -1062,16 +1177,20 @@ mod tests {
         let dpn_explicit = dp.read_tlv(tag::context(0)).unwrap();
         let mut dpn = Reader::new(dpn_explicit);
         let names = dpn.read_tlv(tag::context(0)).unwrap();
-        let mut gnames = Reader::new(names);
-        let mut gns = gnames.read_sequence().unwrap();
+        let mut gns = Reader::new(names);
         let (t, v) = gns.read_any().unwrap();
         assert_eq!(t, 0x86);
         assert_eq!(v, b"http://crl.example/r.crl");
+        gns.finish().unwrap();
+        dpn.finish().unwrap();
+        dp.finish().unwrap();
+        outer.finish().unwrap();
+        r.finish().unwrap();
     }
 
     #[test]
     fn encode_extensions_field_wraps_explicit() {
-        let exts = vec![basic_constraints(false, None)];
+        let exts = vec![basic_constraints(false, None).unwrap()];
         let der = encode_extensions_field(&exts);
         // [3] EXPLICIT SEQUENCE { Extension }
         assert_eq!(der[0], tag::context(3));

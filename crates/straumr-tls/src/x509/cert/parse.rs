@@ -1529,7 +1529,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
             }
             checked
         };
-        let mut san = extension::subject_alt_name(&[GeneralName::Dns("a.example".into())]);
+        let mut san = extension::subject_alt_name(&[GeneralName::Dns("a.example".into())]).unwrap();
         assert_eq!(check(&|_| {}), Ok(()));
         for parameters in [&null[..], &encode_sequence(&null)] {
             let algorithm = algorithm(parameters);
@@ -1593,7 +1593,11 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
         assert_eq!(check(&|f| f.subject = empty.clone()), Err(Error::Malformed));
         let names = |bad: &str| {
             let names = ["a.example", bad].map(|name| GeneralName::Dns(name.into()));
-            extension::subject_alt_name(&names)
+            Extension {
+                oid: oid::SUBJECT_ALT_NAME.into(),
+                critical: false,
+                value: encode_sequence(&names.map(|name| name.to_der()).concat()),
+            }
         };
         assert_eq!(
             check(&|f| f.extensions = vec![names("a_b.example")]),
@@ -2114,6 +2118,55 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
 -----END CERTIFICATE-----\n";
 
     #[test]
+    fn policy_and_name_builders_round_trip() {
+        use crate::x509::extension::{
+            certificate_policies, name_constraints, policy_constraints, policy_mappings,
+        };
+        let a = PolicyOid::from_static(straumr_crypto::oid!(1, 2, 3));
+        let b = PolicyOid::from_static(straumr_crypto::oid!(1, 2, 4));
+        let policies = certificate_policies(&[&a, &b]).unwrap();
+        assert_eq!(
+            parse_certificate_policies(&policies.value, policies.critical).unwrap(),
+            [a.clone(), b.clone()]
+        );
+        let mappings = policy_mappings(&[(&a, &b)]).unwrap();
+        assert_eq!(parse_policy_mappings(&mappings.value).unwrap(), [(a, b)]);
+        for fields in [
+            (Some(0), None),
+            (None, Some(128)),
+            (Some(u32::MAX), Some(1)),
+        ] {
+            let limits = policy_constraints(fields.0, fields.1).unwrap();
+            assert_eq!(parse_policy_constraints(&limits.value).unwrap(), fields);
+        }
+
+        let names = name_constraints(
+            &[
+                GeneralName::IpV4([1, 2, 3, 4]),
+                GeneralName::Dns(String::new()),
+            ],
+            &[GeneralName::IpV6([1; 16])],
+        )
+        .unwrap();
+        let read = parse_name_constraints(&names.value).unwrap();
+        assert_eq!(read.permitted.dns, [DnsSubtree::Any]);
+        assert_eq!(
+            read.permitted.ip,
+            [IpSubtree::V4 {
+                address: [1, 2, 3, 4],
+                mask: [255; 4]
+            }]
+        );
+        assert_eq!(
+            read.excluded.ip,
+            [IpSubtree::V6 {
+                address: [1; 16],
+                mask: [255; 16]
+            }]
+        );
+    }
+
+    #[test]
     fn issue_with_extensions_round_trip() {
         use crate::x509::extension::{
             KeyUsageBits, basic_constraints, extended_key_usage, key_usage,
@@ -2126,9 +2179,9 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         let name = DistinguishedName::common_name("ext-cert");
 
         let exts = [
-            basic_constraints(true, Some(0)),
-            key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN),
-            extended_key_usage(&[oid::ID_KP_SERVER_AUTH]),
+            basic_constraints(true, Some(0)).unwrap(),
+            key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
+            extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
         ];
         let cert = Certificate::self_signed_with_extensions(&signer, &name, &validity(), 1, &exts)
             .unwrap();
@@ -2193,8 +2246,8 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         let subject = DistinguishedName::common_name("two-phase-ca");
         let subject_key = signer.public_key();
         let exts = [
-            basic_constraints(true, None),
-            key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN),
+            basic_constraints(true, None).unwrap(),
+            key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
         ];
 
         // One-shot, in-process signing.
@@ -2691,7 +2744,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
     // steered to opposite trust decisions; reject the malformed shape outright.
     #[test]
     fn v1_cert_with_extensions_is_rejected() {
-        let ext = extension::basic_constraints(true, None);
+        let ext = extension::basic_constraints(true, None).unwrap();
         let cert = forge_cert_with_version_and_exts(0, &[ext]);
         // Every accessor that goes by an extension must reject.
         assert!(matches!(cert.subject_alt_names(), Err(Error::Malformed)));
@@ -2702,7 +2755,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
 
     #[test]
     fn v2_cert_with_extensions_is_rejected() {
-        let ext = extension::basic_constraints(false, None);
+        let ext = extension::basic_constraints(false, None).unwrap();
         let cert = forge_cert_with_version_and_exts(1, &[ext]);
         assert!(matches!(cert.subject_alt_names(), Err(Error::Malformed)));
         assert!(matches!(cert.ca_status(), Err(Error::Malformed)));
@@ -2715,7 +2768,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         // Same forge path, but with the version tag set to 2 (v3); this must
         // succeed so the prior two tests are not spuriously passing because
         // of an unrelated parse failure.
-        let ext = extension::basic_constraints(true, None);
+        let ext = extension::basic_constraints(true, None).unwrap();
         let cert = forge_cert_with_version_and_exts(2, &[ext]);
         cert.check_well_formed().unwrap();
         let bc = cert.ca_status().unwrap();
@@ -2764,8 +2817,8 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
     #[test]
     fn tbs_certificate_is_parsed_to_the_end() {
         let exts = [
-            extension::basic_constraints(true, None),
-            extension::subject_alt_name(&[GeneralName::Dns("spliced.example".into())]),
+            extension::basic_constraints(true, None).unwrap(),
+            extension::subject_alt_name(&[GeneralName::Dns("spliced.example".into())]).unwrap(),
         ];
         // `[4] { NULL }` - a constructed context tag no TBSCertificate
         // field uses - and a bare NULL as trailing junk.
@@ -2859,7 +2912,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         body.extend_from_slice(&name.to_der());
         body.extend_from_slice(&spki);
         body.extend_from_slice(&extension::encode_extensions_field(&[
-            extension::basic_constraints(false, None),
+            extension::basic_constraints(false, None).unwrap(),
         ]));
         let tbs = encode_sequence(&body);
         let sig = key.sign_pkcs1v15::<Sha256>(&tbs).unwrap();
@@ -2893,7 +2946,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         body.extend_from_slice(&name.to_der());
         body.extend_from_slice(&spki);
         body.extend_from_slice(&extension::encode_extensions_field(&[
-            extension::basic_constraints(false, None),
+            extension::basic_constraints(false, None).unwrap(),
         ]));
         let tbs = encode_sequence(&body);
         let sig = key.sign_pkcs1v15::<Sha256>(&tbs).unwrap();
@@ -2930,7 +2983,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         body.extend_from_slice(&name.to_der());
         body.extend_from_slice(&spki);
         body.extend_from_slice(&extension::encode_extensions_field(&[
-            extension::basic_constraints(false, None),
+            extension::basic_constraints(false, None).unwrap(),
         ]));
         let tbs = encode_sequence(&body);
         let sig = key.sign_pkcs1v15::<Sha256>(&tbs).unwrap();
@@ -2944,8 +2997,8 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
     // confirm every extension-walking accessor returns `Error::Malformed`.
     #[test]
     fn duplicate_extension_oid_is_rejected() {
-        let dup_a = extension::basic_constraints(true, Some(0));
-        let dup_b = extension::basic_constraints(false, None);
+        let dup_a = extension::basic_constraints(true, Some(0)).unwrap();
+        let dup_b = extension::basic_constraints(false, None).unwrap();
         // Version 2 (=v3) so the version check is satisfied and the duplicate
         // detection (not the version gate) is what fires.
         let cert = forge_cert_with_version_and_exts(2, &[dup_a, dup_b]);
@@ -2959,8 +3012,8 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
     fn distinct_extensions_are_accepted() {
         use crate::x509::extension::KeyUsageBits;
         let exts = [
-            extension::basic_constraints(true, Some(0)),
-            extension::key_usage(KeyUsageBits::KEY_CERT_SIGN),
+            extension::basic_constraints(true, Some(0)).unwrap(),
+            extension::key_usage(KeyUsageBits::KEY_CERT_SIGN).unwrap(),
         ];
         let cert = forge_cert_with_version_and_exts(2, &exts);
         cert.check_well_formed().unwrap();
@@ -2985,7 +3038,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
                     critical,
                     value: alloc::vec![0x05, 0x00],
                 };
-                let usage = extension::extended_key_usage(&[id.as_oid()]);
+                let usage = extension::extended_key_usage(&[id.as_oid()]).unwrap();
                 Certificate::self_signed_with_extensions(
                     &CertSigner::Rsa(&key),
                     &DistinguishedName::common_name("x"),
@@ -3333,7 +3386,8 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
                 GeneralName::Uri("https://example.com/".into()),
                 GeneralName::DirectoryName(dn.to_name().unwrap()),
                 GeneralName::IpV4([10, 0, 0, 1]),
-            ])],
+            ])
+            .unwrap()],
         );
         assert_eq!(
             cert.subject_alt_names().unwrap(),
@@ -3375,8 +3429,10 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
                 .eq(directory.iter().map(Name::to_der))
         );
         // No SAN at all: empty everything, zero mask.
-        let bare =
-            forge_cert_with_version_and_exts(2, &[extension::basic_constraints(false, None)]);
+        let bare = forge_cert_with_version_and_exts(
+            2,
+            &[extension::basic_constraints(false, None).unwrap()],
+        );
         assert!(bare.subject_alt_emails().unwrap().is_empty());
         assert!(bare.subject_alt_uris().unwrap().is_empty());
         assert!(bare.subject_alt_directory_names().unwrap().is_empty());
@@ -3467,7 +3523,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
             &name,
             &validity(),
             1,
-            &[extension::basic_constraints(false, None)],
+            &[extension::basic_constraints(false, None).unwrap()],
         )
         .unwrap();
         assert_eq!(cert.ca_status().unwrap(), CaStatus::EndEntity);

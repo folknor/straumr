@@ -1491,8 +1491,8 @@ mod tests {
             let key =
                 straumr_crypto::ec::BoxedEcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
             let name = DistinguishedName::common_name(name);
-            let mut extensions = alloc::vec![basic_constraints(ca, None)];
-            extensions.extend(usage.map(key_usage));
+            let mut extensions = alloc::vec![basic_constraints(ca, None).unwrap()];
+            extensions.extend(usage.map(|bits| key_usage(bits).unwrap()));
             let der = Certificate::issue_with_extensions(
                 &CertSigner::Ecdsa(issuer.map_or(&key, |i| &i.key)),
                 issuer.map_or(&name, |i| &i.name),

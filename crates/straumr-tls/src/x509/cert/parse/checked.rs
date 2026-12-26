@@ -221,7 +221,7 @@ impl<'a> SubjectAltNames<'a> {
     /// takes, or with a directoryName that is blank. What only this crate cannot
     /// read passes, because others can: a form it does not know in a critical
     /// extension, or a directoryName with an attribute it does not support.
-    pub(in crate::x509::cert) fn check_for_signing(der: &'a [u8]) -> Result<(), Error> {
+    pub(in crate::x509) fn check_for_signing(der: &'a [u8]) -> Result<(), Error> {
         let mut names = Self::default();
         let checked = walk_general_names(der, |form, value| {
             names.add(form, value, false)?;

@@ -534,7 +534,7 @@ mod tests {
         let root = Certificate::self_signed(&root_k, &root_name, &validity(), 1, true).unwrap();
 
         // Intermediate: CA, signed by root.
-        let mut int_all = vec![extension::basic_constraints(true, None)];
+        let mut int_all = vec![extension::basic_constraints(true, None).unwrap()];
         int_all.extend_from_slice(int_exts);
         let intermediate = Certificate::issue_with_extensions(
             &CertSigner::Rsa(&root_k),
@@ -549,8 +549,9 @@ mod tests {
 
         // Leaf: signed by intermediate.
         let mut leaf_all = vec![
-            extension::basic_constraints(false, None),
-            extension::subject_alt_name(&[crate::x509::GeneralName::Dns("leaf.example".into())]),
+            extension::basic_constraints(false, None).unwrap(),
+            extension::subject_alt_name(&[crate::x509::GeneralName::Dns("leaf.example".into())])
+                .unwrap(),
         ];
         leaf_all.extend_from_slice(leaf_exts);
         let leaf = Certificate::issue_with_extensions(
@@ -590,7 +591,7 @@ mod tests {
     }
 
     fn anchor_with(extra: &[Extension]) -> Vec<u8> {
-        let mut extensions = vec![extension::basic_constraints(true, None)];
+        let mut extensions = vec![extension::basic_constraints(true, None).unwrap()];
         extensions.extend_from_slice(extra);
         Certificate::self_signed_with_extensions(
             &CertSigner::Rsa(&rsa_test_key_a()),
@@ -607,32 +608,32 @@ mod tests {
     #[test]
     fn anchor_policy_fields_are_initial_flags_and_isolated_per_anchor() {
         let (unrestricted, missing) = build_chain(&[], &[]);
-        let concrete = extension::certificate_policies(&[POLICY_A]);
+        let concrete = extension::certificate_policies(&[POLICY_A]).unwrap();
         let (_, valid) = build_chain(
             core::slice::from_ref(&concrete),
             core::slice::from_ref(&concrete),
         );
         let (_, wildcard) = build_chain(
             core::slice::from_ref(&concrete),
-            &[extension::certificate_policies(&[&ANY])],
+            &[extension::certificate_policies(&[&ANY]).unwrap()],
         );
         let (_, mapped) = build_chain(
             &[
                 concrete,
-                extension::policy_mappings(&[(POLICY_A, POLICY_B)]),
+                extension::policy_mappings(&[(POLICY_A, POLICY_B)]).unwrap(),
             ],
-            &[extension::certificate_policies(&[POLICY_B])],
+            &[extension::certificate_policies(&[POLICY_B]).unwrap()],
         );
         let default = PolicyOptions::none();
         let required = PolicyOptions::require(&[POLICY_A]);
         for (mut field, chain, opts) in [
             (
-                extension::policy_constraints(Some(9), None),
+                extension::policy_constraints(Some(9), None).unwrap(),
                 &missing,
                 &default,
             ),
             (
-                extension::policy_constraints(None, Some(9)),
+                extension::policy_constraints(None, Some(9)).unwrap(),
                 &mapped,
                 &required,
             ),
@@ -659,12 +660,14 @@ mod tests {
 
     #[test]
     fn malformed_anchor_policy_fields_are_refused_at_insertion() {
-        for mut field in [
-            extension::policy_constraints(None, None),
-            extension::inhibit_any_policy(0),
-        ] {
-            field.critical = false;
-            field.value = vec![0x30, 0];
+        use crate::x509::oid;
+
+        for id in [oid::POLICY_CONSTRAINTS, oid::INHIBIT_ANY_POLICY] {
+            let field = Extension {
+                oid: id.into(),
+                critical: false,
+                value: vec![0x30, 0],
+            };
             let mut roots = RootCertStore::new();
             assert!(roots.add_der(anchor_with(&[field])).is_err());
             assert!(roots.is_empty());
@@ -743,7 +746,7 @@ mod tests {
                 value: encode_sequence(&encode_sequence(&policy)),
             }
         };
-        let plain = extension::certificate_policies(&[POLICY_A]);
+        let plain = extension::certificate_policies(&[POLICY_A]).unwrap();
         let cps = straumr_crypto::oid!(1, 3, 6, 1, 5, 5, 7, 2, 1);
         let unknown = straumr_crypto::oid!(1, 2, 3, 4);
         let malformed = || Reason::Malformed(Some(crate::x509::Error::Malformed));
@@ -781,8 +784,8 @@ mod tests {
         // Both intermediate and leaf assert POLICY_A; requiring POLICY_A
         // succeeds.
         let (store, chain) = build_chain(
-            &[extension::certificate_policies(&[POLICY_A])],
-            &[extension::certificate_policies(&[POLICY_A])],
+            &[extension::certificate_policies(&[POLICY_A]).unwrap()],
+            &[extension::certificate_policies(&[POLICY_A]).unwrap()],
         );
         verify(&store, &chain, &PolicyOptions::require(&[POLICY_A])).unwrap();
     }
@@ -792,8 +795,8 @@ mod tests {
         // requireExplicitPolicy is set (via PolicyOptions::require) and the
         // leaf lacks the required policy → empty tree → reject.
         let (store, chain) = build_chain(
-            &[extension::certificate_policies(&[POLICY_A])],
-            &[extension::certificate_policies(&[POLICY_B])],
+            &[extension::certificate_policies(&[POLICY_A]).unwrap()],
+            &[extension::certificate_policies(&[POLICY_B]).unwrap()],
         );
         assert!(verify(&store, &chain, &PolicyOptions::require(&[POLICY_A])).is_err());
     }
@@ -811,8 +814,8 @@ mod tests {
         // Intermediate asserts anyPolicy, leaf asserts POLICY_A. Requiring
         // POLICY_A succeeds (anyPolicy expands to cover it).
         let (store, chain) = build_chain(
-            &[extension::certificate_policies(&[&ANY])],
-            &[extension::certificate_policies(&[POLICY_A])],
+            &[extension::certificate_policies(&[&ANY]).unwrap()],
+            &[extension::certificate_policies(&[POLICY_A]).unwrap()],
         );
         verify(&store, &chain, &PolicyOptions::require(&[POLICY_A])).unwrap();
     }
@@ -825,8 +828,8 @@ mod tests {
     fn any_policy_at_depth_one_does_not_satisfy_unrelated_policy() {
         // Intermediate asserts anyPolicy, leaf asserts POLICY_A only. The path
         // is valid for POLICY_A, not for POLICY_B.
-        let int_exts = [extension::certificate_policies(&[&ANY])];
-        let leaf_exts = [extension::certificate_policies(&[POLICY_A])];
+        let int_exts = [extension::certificate_policies(&[&ANY]).unwrap()];
+        let leaf_exts = [extension::certificate_policies(&[POLICY_A]).unwrap()];
         let (store, chain) = build_chain(&int_exts, &leaf_exts);
         assert!(verify(&store, &chain, &PolicyOptions::require(&[POLICY_B])).is_err());
         // ... while the policy the leaf really asserts is still accepted.
@@ -840,8 +843,8 @@ mod tests {
     #[test]
     fn any_policy_through_leaf_expands_to_user_set() {
         let (store, chain) = build_chain(
-            &[extension::certificate_policies(&[&ANY])],
-            &[extension::certificate_policies(&[&ANY])],
+            &[extension::certificate_policies(&[&ANY]).unwrap()],
+            &[extension::certificate_policies(&[&ANY]).unwrap()],
         );
         verify(&store, &chain, &PolicyOptions::require(&[POLICY_B])).unwrap();
     }
@@ -863,19 +866,19 @@ mod tests {
         // POLICY_B → no acceptable policy → reject.
         let (store, chain) = build_chain(
             &[
-                extension::certificate_policies(&[POLICY_A]),
-                extension::policy_constraints(Some(1), None),
+                extension::certificate_policies(&[POLICY_A]).unwrap(),
+                extension::policy_constraints(Some(1), None).unwrap(),
             ],
-            &[extension::certificate_policies(&[POLICY_B])],
+            &[extension::certificate_policies(&[POLICY_B]).unwrap()],
         );
         assert!(verify(&store, &chain, &opts).is_err());
         // Same constraint, leaf carries POLICY_A → accepted.
         let (store2, chain2) = build_chain(
             &[
-                extension::certificate_policies(&[POLICY_A]),
-                extension::policy_constraints(Some(1), None),
+                extension::certificate_policies(&[POLICY_A]).unwrap(),
+                extension::policy_constraints(Some(1), None).unwrap(),
             ],
-            &[extension::certificate_policies(&[POLICY_A])],
+            &[extension::certificate_policies(&[POLICY_A]).unwrap()],
         );
         verify(&store2, &chain2, &opts).unwrap();
     }
@@ -887,8 +890,8 @@ mod tests {
         // anyPolicy inhibited it creates no anyPolicy node; the leaf's
         // concrete POLICY_A then has no parent to attach to → empty tree →
         // reject.
-        let int_exts = [extension::certificate_policies(&[&ANY])];
-        let leaf_exts = [extension::certificate_policies(&[POLICY_A])];
+        let int_exts = [extension::certificate_policies(&[&ANY]).unwrap()];
+        let leaf_exts = [extension::certificate_policies(&[POLICY_A]).unwrap()];
         let (store, chain) = build_chain(&int_exts, &leaf_exts);
         let mut opts = PolicyOptions::require(&[POLICY_A]);
         opts.inhibit_any_policy = true;
@@ -906,10 +909,10 @@ mod tests {
         // the mapping links the issuer-domain POLICY_B to the leaf's POLICY_C.
         let (store, chain) = build_chain(
             &[
-                extension::certificate_policies(&[POLICY_B]),
-                extension::policy_mappings(&[(POLICY_B, POLICY_C)]),
+                extension::certificate_policies(&[POLICY_B]).unwrap(),
+                extension::policy_mappings(&[(POLICY_B, POLICY_C)]).unwrap(),
             ],
-            &[extension::certificate_policies(&[POLICY_C])],
+            &[extension::certificate_policies(&[POLICY_C]).unwrap()],
         );
         verify(&store, &chain, &PolicyOptions::require(&[POLICY_B])).unwrap();
         // Requiring POLICY_C is REJECTED: after the mapping, the path is valid
@@ -919,10 +922,10 @@ mod tests {
         // against (RFC 5280 §6.1.5(g) intersection is in the user domain).
         let (store2, chain2) = build_chain(
             &[
-                extension::certificate_policies(&[POLICY_B]),
-                extension::policy_mappings(&[(POLICY_B, POLICY_C)]),
+                extension::certificate_policies(&[POLICY_B]).unwrap(),
+                extension::policy_mappings(&[(POLICY_B, POLICY_C)]).unwrap(),
             ],
-            &[extension::certificate_policies(&[POLICY_C])],
+            &[extension::certificate_policies(&[POLICY_C]).unwrap()],
         );
         assert!(verify(&store2, &chain2, &PolicyOptions::require(&[POLICY_C])).is_err());
     }
@@ -932,7 +935,7 @@ mod tests {
     fn policies_with_identifiers_of_any_size() {
         let policies = of_any_size();
         for asserted in &policies {
-            let named = extension::certificate_policies(&[asserted]);
+            let named = extension::certificate_policies(&[asserted]).unwrap();
             let (store, plain) =
                 build_chain(core::slice::from_ref(&named), core::slice::from_ref(&named));
             for wanted in &policies {
@@ -941,10 +944,10 @@ mod tests {
                 // The leaf has what the issuer's own policy is mapped to, or another.
                 let (store, mapped) = build_chain(
                     &[
-                        extension::certificate_policies(&[POLICY_A]),
-                        extension::policy_mappings(&[(POLICY_A, asserted)]),
+                        extension::certificate_policies(&[POLICY_A]).unwrap(),
+                        extension::policy_mappings(&[(POLICY_A, asserted)]).unwrap(),
                     ],
-                    &[extension::certificate_policies(&[wanted])],
+                    &[extension::certificate_policies(&[wanted]).unwrap()],
                 );
                 let options = PolicyOptions::require(&[POLICY_A]);
                 assert_eq!(
@@ -964,10 +967,11 @@ mod tests {
         for subject in [POLICY_B, POLICY_C] {
             let (store, chain) = build_chain(
                 &[
-                    extension::certificate_policies(&[&ANY]),
-                    extension::policy_mappings(&[(POLICY_A, POLICY_B), (POLICY_A, POLICY_C)]),
+                    extension::certificate_policies(&[&ANY]).unwrap(),
+                    extension::policy_mappings(&[(POLICY_A, POLICY_B), (POLICY_A, POLICY_C)])
+                        .unwrap(),
                 ],
-                &[extension::certificate_policies(&[subject])],
+                &[extension::certificate_policies(&[subject]).unwrap()],
             );
             let mut opts = PolicyOptions::require(&[POLICY_A]);
             verify(&store, &chain, &opts).unwrap();
@@ -1020,10 +1024,10 @@ mod tests {
         // so requiring POLICY_B fails (leaf only carries POLICY_C).
         let (store, chain) = build_chain(
             &[
-                extension::certificate_policies(&[POLICY_B]),
-                extension::policy_mappings(&[(POLICY_B, POLICY_C)]),
+                extension::certificate_policies(&[POLICY_B]).unwrap(),
+                extension::policy_mappings(&[(POLICY_B, POLICY_C)]).unwrap(),
             ],
-            &[extension::certificate_policies(&[POLICY_C])],
+            &[extension::certificate_policies(&[POLICY_C]).unwrap()],
         );
         let mut opts = PolicyOptions::require(&[POLICY_B]);
         opts.inhibit_policy_mapping = true;
@@ -1038,10 +1042,10 @@ mod tests {
         // → reject. Caller constrains to POLICY_A.
         let (store, chain) = build_chain(
             &[
-                extension::certificate_policies(&[POLICY_A]),
-                extension::policy_constraints(Some(0), None),
+                extension::certificate_policies(&[POLICY_A]).unwrap(),
+                extension::policy_constraints(Some(0), None).unwrap(),
             ],
-            &[extension::certificate_policies(&[POLICY_B])],
+            &[extension::certificate_policies(&[POLICY_B]).unwrap()],
         );
         // Caller only constrains the policy set (no initial explicit policy);
         // the cert's policyConstraints supplies the explicit requirement.
@@ -1055,10 +1059,10 @@ mod tests {
         // And when the leaf DOES carry POLICY_A, the same constraint passes.
         let (store2, chain2) = build_chain(
             &[
-                extension::certificate_policies(&[POLICY_A]),
-                extension::policy_constraints(Some(0), None),
+                extension::certificate_policies(&[POLICY_A]).unwrap(),
+                extension::policy_constraints(Some(0), None).unwrap(),
             ],
-            &[extension::certificate_policies(&[POLICY_A])],
+            &[extension::certificate_policies(&[POLICY_A]).unwrap()],
         );
         verify(&store2, &chain2, &opts).unwrap();
     }
@@ -1068,8 +1072,8 @@ mod tests {
         // Chain asserts POLICY_A throughout; caller requires POLICY_C only.
         // No intersection → reject.
         let (store, chain) = build_chain(
-            &[extension::certificate_policies(&[POLICY_A])],
-            &[extension::certificate_policies(&[POLICY_A])],
+            &[extension::certificate_policies(&[POLICY_A]).unwrap()],
+            &[extension::certificate_policies(&[POLICY_A]).unwrap()],
         );
         assert!(verify(&store, &chain, &PolicyOptions::require(&[POLICY_C])).is_err());
     }
@@ -1139,16 +1143,16 @@ mod tests {
     #[test]
     fn critical_policy_constraints_apply_with_default_inputs() {
         let crit_pc = {
-            let mut e = extension::policy_constraints(Some(0), None);
+            let mut e = extension::policy_constraints(Some(0), None).unwrap();
             e.critical = true;
             e
         };
         let (store, chain) = build_chain(
             &[
-                extension::certificate_policies(&[POLICY_A]),
+                extension::certificate_policies(&[POLICY_A]).unwrap(),
                 crit_pc.clone(),
             ],
-            &[extension::certificate_policies(&[POLICY_A])],
+            &[extension::certificate_policies(&[POLICY_A]).unwrap()],
         );
         let (no_policy, missing) = build_chain(&[crit_pc], &[]);
         assert!(verify(&no_policy, &missing, &PolicyOptions::none()).is_err());
@@ -1172,7 +1176,7 @@ mod tests {
         let root_name = DistinguishedName::common_name("Policy Root");
         let root = Certificate::self_signed(&root_k, &root_name, &validity(), 1, true).unwrap();
 
-        let mut int_all = vec![extension::basic_constraints(true, None)];
+        let mut int_all = vec![extension::basic_constraints(true, None).unwrap()];
         int_all.extend_from_slice(int_exts);
         let mut top_down: Vec<Vec<u8>> = Vec::new();
         let mut issuer_name = root_name;
@@ -1195,8 +1199,9 @@ mod tests {
         }
 
         let mut leaf_all = vec![
-            extension::basic_constraints(false, None),
-            extension::subject_alt_name(&[crate::x509::GeneralName::Dns("leaf.example".into())]),
+            extension::basic_constraints(false, None).unwrap(),
+            extension::subject_alt_name(&[crate::x509::GeneralName::Dns("leaf.example".into())])
+                .unwrap(),
         ];
         leaf_all.extend_from_slice(leaf_exts);
         let leaf = Certificate::issue_with_extensions(
@@ -1258,10 +1263,10 @@ mod tests {
             .collect();
         assert_eq!(pairs.len(), 100);
         let int_exts = [
-            extension::certificate_policies(&refs),
-            extension::policy_mappings(&pairs),
+            extension::certificate_policies(&refs).unwrap(),
+            extension::policy_mappings(&pairs).unwrap(),
         ];
-        let leaf_exts = [extension::certificate_policies(&refs)];
+        let leaf_exts = [extension::certificate_policies(&refs).unwrap()];
 
         // 4-cert path: rejected by the node cap.
         let (store, chain) = build_deep_chain(3, &int_exts, &leaf_exts);
@@ -1296,6 +1301,17 @@ mod tests {
     #[test]
     fn policy_extension_entry_caps() {
         use crate::x509::{Error, ParseLimit};
+        use straumr_crypto::der::{Reader, encode_sequence};
+
+        // Exercise the reader independently of the builders' entry caps.
+        fn join(mut first: Extension, rest: &Extension) -> Extension {
+            assert_eq!(first.oid, rest.oid);
+            let a = Reader::only_sequence(&first.value).unwrap();
+            let b = Reader::only_sequence(&rest.value).unwrap();
+            first.value = encode_sequence(&[a.remaining(), b.remaining()].concat());
+            first
+        }
+
         const TOO_MANY_MAPPINGS: Error = Error::LimitExceeded(ParseLimit::PolicyMappings);
         let policies = policy_set(20);
         let refs: Vec<&PolicyOid> = policies.iter().collect();
@@ -1305,10 +1321,13 @@ mod tests {
             .collect();
         assert_eq!(pairs.len(), 400);
         let int_exts = [
-            extension::certificate_policies(&refs),
-            extension::policy_mappings(&pairs),
+            extension::certificate_policies(&refs).unwrap(),
+            join(
+                extension::policy_mappings(&pairs[..200]).unwrap(),
+                &extension::policy_mappings(&pairs[200..]).unwrap(),
+            ),
         ];
-        let leaf_exts = [extension::certificate_policies(&refs)];
+        let leaf_exts = [extension::certificate_policies(&refs).unwrap()];
         let (store, chain) = build_deep_chain(3, &int_exts, &leaf_exts);
         assert_eq!(
             why(verify(&store, &chain, &PolicyOptions::require(&[refs[0]]))),
@@ -1332,9 +1351,16 @@ mod tests {
         };
         let many = policy_set(257);
         let many_refs: Vec<&PolicyOid> = many.iter().collect();
-        let ok = build(&[extension::certificate_policies(&many_refs[..256])]);
+        let ok = build(&[extension::certificate_policies(&many_refs[..256]).unwrap()]);
         assert_eq!(ok.certificate_policies().unwrap().unwrap().len(), 256);
-        let over = build(&[extension::certificate_policies(&many_refs)]);
+        assert_eq!(
+            extension::certificate_policies(&many_refs),
+            Err(Error::LimitExceeded(ParseLimit::CertificatePolicies))
+        );
+        let over = build(&[join(
+            extension::certificate_policies(&many_refs[..256]).unwrap(),
+            &extension::certificate_policies(&many_refs[256..]).unwrap(),
+        )]);
         assert_eq!(
             over.certificate_policies().err(),
             Some(Error::LimitExceeded(ParseLimit::CertificatePolicies))
@@ -1342,9 +1368,16 @@ mod tests {
 
         let map_pairs: Vec<(&PolicyOid, &PolicyOid)> =
             many_refs.iter().map(|p| (*p, many_refs[0])).collect();
-        let ok = build(&[extension::policy_mappings(&map_pairs[..256])]);
+        let ok = build(&[extension::policy_mappings(&map_pairs[..256]).unwrap()]);
         assert_eq!(ok.policy_mappings().unwrap().unwrap().len(), 256);
-        let over = build(&[extension::policy_mappings(&map_pairs)]);
+        assert_eq!(
+            extension::policy_mappings(&map_pairs),
+            Err(TOO_MANY_MAPPINGS)
+        );
+        let over = build(&[join(
+            extension::policy_mappings(&map_pairs[..256]).unwrap(),
+            &extension::policy_mappings(&map_pairs[256..]).unwrap(),
+        )]);
         assert_eq!(over.policy_mappings().err(), Some(TOO_MANY_MAPPINGS));
     }
 }

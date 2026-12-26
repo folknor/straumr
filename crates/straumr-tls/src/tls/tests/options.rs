@@ -2058,9 +2058,10 @@ fn a_verifier_with_a_policy_judges_clients_too() {
         &straumr_crypto::keys::AnyPublicKey::Ecdsa(client_key.public_key()),
         &validity(),
         3,
-        &[crate::x509::extension::extended_key_usage(&[
-            crate::x509::oid::ID_KP_CLIENT_AUTH,
-        ])],
+        &[
+            crate::x509::extension::extended_key_usage(&[crate::x509::oid::ID_KP_CLIENT_AUTH])
+                .unwrap(),
+        ],
     )
     .unwrap()
     .to_der()

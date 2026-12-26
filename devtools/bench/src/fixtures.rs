@@ -288,18 +288,23 @@ fn pki_validity() -> Validity {
 
 fn ca_key_usage() -> Extension {
     extension::key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN)
+        .expect("valid fixture extension")
 }
 
 fn ca_extensions() -> Vec<Extension> {
-    vec![extension::basic_constraints(true, None), ca_key_usage()]
+    vec![
+        extension::basic_constraints(true, None).expect("valid fixture extension"),
+        ca_key_usage(),
+    ]
 }
 
 fn leaf_extensions() -> Vec<Extension> {
     vec![
-        extension::basic_constraints(false, None),
-        extension::key_usage(KeyUsageBits::DIGITAL_SIGNATURE),
-        extension::extended_key_usage(&[oid::ID_KP_SERVER_AUTH]),
-        extension::subject_alt_name(&[GeneralName::Dns(HOST.to_owned())]),
+        extension::basic_constraints(false, None).expect("valid fixture extension"),
+        extension::key_usage(KeyUsageBits::DIGITAL_SIGNATURE).expect("valid fixture extension"),
+        extension::extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).expect("valid fixture extension"),
+        extension::subject_alt_name(&[GeneralName::Dns(HOST.to_owned())])
+            .expect("valid fixture extension"),
     ]
 }
 
@@ -503,7 +508,8 @@ fn alternate_fixture(dir: &Path) -> Result<u64, Failure> {
     let shared = keys.draw()?;
     let shared_name = "bench alternate intermediate";
     let constrained =
-        extension::name_constraints(&[GeneralName::Dns("example.com".to_owned())], &[]);
+        extension::name_constraints(&[GeneralName::Dns("example.com".to_owned())], &[])
+            .map_err(failed("name constraints"))?;
     let shared_public = shared.public();
     let (int_ca, int_a_cert) = intermediate(&root_a, shared_name, shared, 3, &[constrained])?;
     let int_b_cert = root_b.key.issue(

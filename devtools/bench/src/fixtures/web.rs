@@ -134,7 +134,7 @@ impl Authority {
         let name = name(common).with_organizational_unit("Public Root Authorities");
         let public = key.public();
         let extensions = [
-            extension::basic_constraints(true, None),
+            extension::basic_constraints(true, None).map_err(failed("fixture extension"))?,
             ca_key_usage(),
             extension::subject_key_identifier(&public).map_err(failed("key identifier"))?,
         ];
@@ -156,14 +156,16 @@ impl Authority {
         let name = name(common);
         let public = key.public();
         let extensions = [
-            extension::basic_constraints(true, Some(0)),
+            extension::basic_constraints(true, Some(0)).map_err(failed("fixture extension"))?,
             ca_key_usage(),
-            extension::extended_key_usage(&[oid::ID_KP_SERVER_AUTH, oid::ID_KP_CLIENT_AUTH]),
+            extension::extended_key_usage(&[oid::ID_KP_SERVER_AUTH, oid::ID_KP_CLIENT_AUTH])
+                .map_err(failed("fixture extension"))?,
             extension::subject_key_identifier(&public).map_err(failed("key identifier"))?,
             self.key_identifier()?,
             information_access(None, "http://pki.bench.example/certs/root.cer"),
             policies(),
-            extension::crl_distribution_points(&["http://pki.bench.example/crls/root.crl"]),
+            extension::crl_distribution_points(&["http://pki.bench.example/crls/root.crl"])
+                .map_err(failed("fixture extension"))?,
         ];
         let validity = Validity::new(time(2023, 9, 1), time(2033, 9, 1));
         let cert = self
@@ -181,20 +183,23 @@ impl Authority {
         let public = key.public();
         let names: Vec<_> = names.iter().cloned().map(GeneralName::Dns).collect();
         let extensions = [
-            extension::basic_constraints(false, None),
-            extension::key_usage(KeyUsageBits::DIGITAL_SIGNATURE),
-            extension::extended_key_usage(&[oid::ID_KP_SERVER_AUTH, oid::ID_KP_CLIENT_AUTH]),
+            extension::basic_constraints(false, None).map_err(failed("fixture extension"))?,
+            extension::key_usage(KeyUsageBits::DIGITAL_SIGNATURE)
+                .map_err(failed("fixture extension"))?,
+            extension::extended_key_usage(&[oid::ID_KP_SERVER_AUTH, oid::ID_KP_CLIENT_AUTH])
+                .map_err(failed("fixture extension"))?,
             extension::subject_key_identifier(&public).map_err(failed("key identifier"))?,
             self.key_identifier()?,
             information_access(
                 Some("http://ocsp.bench.example"),
                 "http://pki.bench.example/certs/issuing-ca-3.cer",
             ),
-            extension::subject_alt_name(&names),
+            extension::subject_alt_name(&names).map_err(failed("fixture extension"))?,
             policies(),
             extension::crl_distribution_points(&[
                 "http://pki.bench.example/crls/issuing-ca-3/17.crl",
-            ]),
+            ])
+            .map_err(failed("fixture extension"))?,
             sct_list(serial)?,
         ];
         self.key.issue(
@@ -211,9 +216,11 @@ impl Authority {
     fn responder(&self, key: &Key, serial: u64) -> Result<Certificate, Failure> {
         let public = key.public();
         let extensions = [
-            extension::basic_constraints(false, None),
-            extension::key_usage(KeyUsageBits::DIGITAL_SIGNATURE),
-            extension::extended_key_usage(&[oid::ID_KP_OCSP_SIGNING]),
+            extension::basic_constraints(false, None).map_err(failed("fixture extension"))?,
+            extension::key_usage(KeyUsageBits::DIGITAL_SIGNATURE)
+                .map_err(failed("fixture extension"))?,
+            extension::extended_key_usage(&[oid::ID_KP_OCSP_SIGNING])
+                .map_err(failed("fixture extension"))?,
             extension::subject_key_identifier(&public).map_err(failed("key identifier"))?,
             self.key_identifier()?,
             Extension {
@@ -263,7 +270,7 @@ fn policies() -> Extension {
             ]
             .concat(),
         ),
-        ..extension::certificate_policies(&[&POLICY_OV])
+        ..extension::certificate_policies(&[&POLICY_OV]).expect("one policy")
     }
 }
 

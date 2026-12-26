@@ -40,7 +40,14 @@ fn current() -> Validity {
 }
 /// A root that calls itself `name`.
 fn root(name: &str, key: &BoxedEcdsaPrivateKey, ca: bool, usage: Ku) -> Certificate {
-    root_with(name, key, &[basic_constraints(ca, None), key_usage(usage)])
+    root_with(
+        name,
+        key,
+        &[
+            basic_constraints(ca, None).unwrap(),
+            key_usage(usage).unwrap(),
+        ],
+    )
 }
 fn root_with(name: &str, key: &BoxedEcdsaPrivateKey, extensions: &[Extension]) -> Certificate {
     let (signer, name) = (CertSigner::Ecdsa(key), Name::common_name(name));
@@ -90,7 +97,7 @@ fn system_extra_roots_are_checked() {
         &CertSigner::Ecdsa(&key()).public_key(),
         &years(2024, 2044),
         2,
-        &[basic_constraints(true, None)],
+        &[basic_constraints(true, None).unwrap()],
     )
     .unwrap();
     assert!(parse(&issued).is_err());
@@ -125,7 +132,10 @@ fn system_extra_roots_are_what_a_store_takes() {
             Ku::DIGITAL_SIGNATURE
         };
         let make = |signer: &CertSigner<'_>, usage, more: Option<Extension>| {
-            let mut extensions = vec![basic_constraints(ca, None), key_usage(usage)];
+            let mut extensions = vec![
+                basic_constraints(ca, None).unwrap(),
+                key_usage(usage).unwrap(),
+            ];
             extensions.extend(more);
             let name = Name::common_name("extra");
             let valid = years(2024, 2044);
@@ -606,8 +616,8 @@ impl Pki {
     fn limited(path_len: Option<u32>, limit: Option<Extension>) -> Self {
         let (ca, issuer) = (key(), key());
         let (ca_name, issuer_name) = names();
-        let usage = key_usage(Ku::KEY_CERT_SIGN | Ku::CRL_SIGN);
-        let mut extensions = vec![basic_constraints(true, path_len), usage];
+        let usage = key_usage(Ku::KEY_CERT_SIGN | Ku::CRL_SIGN).unwrap();
+        let mut extensions = vec![basic_constraints(true, path_len).unwrap(), usage];
         extensions.extend(limit);
         let root = root_with(&ca_name, &ca, &extensions);
         let middle = Certificate::issue_with_extensions(
@@ -618,8 +628,8 @@ impl Pki {
             &years(2024, 2044),
             2,
             &[
-                basic_constraints(true, None),
-                key_usage(Ku::KEY_CERT_SIGN | Ku::CRL_SIGN),
+                basic_constraints(true, None).unwrap(),
+                key_usage(Ku::KEY_CERT_SIGN | Ku::CRL_SIGN).unwrap(),
             ],
         )
         .unwrap();
@@ -642,10 +652,11 @@ impl Pki {
             valid,
             serial,
             &[
-                basic_constraints(false, None),
-                key_usage(Ku::DIGITAL_SIGNATURE),
-                extended_key_usage(&[purpose]),
-                subject_alt_name(&[San::Dns("server.example".into()), San::IpV4([127, 0, 0, 1])]),
+                basic_constraints(false, None).unwrap(),
+                key_usage(Ku::DIGITAL_SIGNATURE).unwrap(),
+                extended_key_usage(&[purpose]).unwrap(),
+                subject_alt_name(&[San::Dns("server.example".into()), San::IpV4([127, 0, 0, 1])])
+                    .unwrap(),
             ],
         )
         .unwrap()
@@ -805,7 +816,10 @@ fn system_private_root() {
         &name,
         &now,
         1,
-        &[basic_constraints(true, None), key_usage(Ku::KEY_CERT_SIGN)],
+        &[
+            basic_constraints(true, None).unwrap(),
+            key_usage(Ku::KEY_CERT_SIGN).unwrap(),
+        ],
     )
     .unwrap();
     assert!(ask(&good, "server.example", &[&imposter]).is_err());
@@ -829,10 +843,10 @@ fn system_host_name_with_an_underscore() {
             &current(),
             4,
             &[
-                basic_constraints(false, None),
-                key_usage(Ku::DIGITAL_SIGNATURE),
-                extended_key_usage(&[oid::ID_KP_SERVER_AUTH]),
-                subject_alt_name(&[San::Dns(san.into())]),
+                basic_constraints(false, None).unwrap(),
+                key_usage(Ku::DIGITAL_SIGNATURE).unwrap(),
+                extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
+                subject_alt_name(&[San::Dns(san.into())]).unwrap(),
             ],
         )
         .unwrap()
@@ -906,10 +920,10 @@ fn own_ca(key: &BoxedEcdsaPrivateKey) -> Certificate {
         &current(),
         1,
         &[
-            basic_constraints(true, None),
-            key_usage(Ku::DIGITAL_SIGNATURE | Ku::KEY_CERT_SIGN),
-            extended_key_usage(&[oid::ID_KP_SERVER_AUTH]),
-            subject_alt_name(&[San::Dns("localhost".into())]),
+            basic_constraints(true, None).unwrap(),
+            key_usage(Ku::DIGITAL_SIGNATURE | Ku::KEY_CERT_SIGN).unwrap(),
+            extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
+            subject_alt_name(&[San::Dns("localhost".into())]).unwrap(),
         ],
     )
     .unwrap()
@@ -1151,8 +1165,8 @@ fn responder(pki: &Pki, key: &BoxedEcdsaPrivateKey, valid: &Validity) -> Vec<u8>
         valid,
         9,
         &[
-            basic_constraints(false, None),
-            extended_key_usage(&[oid::ID_KP_OCSP_SIGNING]),
+            basic_constraints(false, None).unwrap(),
+            extended_key_usage(&[oid::ID_KP_OCSP_SIGNING]).unwrap(),
         ],
     )
     .unwrap()
@@ -1287,7 +1301,10 @@ fn a_revocation_counts_below_an_issuer_that_only_the_platform_reads() {
     let name = Name::common_name("ml-dsa");
     let vet_below = |usage: Ku, change: &dyn Fn(&Certificate) -> Vec<u8>| {
         let valid = years(2024, 2044);
-        let extensions = [basic_constraints(true, None), key_usage(usage)];
+        let extensions = [
+            basic_constraints(true, None).unwrap(),
+            key_usage(usage).unwrap(),
+        ];
         let ca = Certificate::self_signed_with_extensions(&signer, &name, &valid, 1, &extensions)
             .unwrap();
         let leaf = Certificate::issue_with_extensions(
@@ -1648,7 +1665,7 @@ type Limit = (Option<u32>, Option<Extension>, Option<Reason>);
 fn limits() -> Vec<Limit> {
     let dns = |name: &str| [San::Dns(name.into())];
     let name = || Some(Reason::NameConstraint(crate::tls::NameForm::Dns));
-    let purpose = |id| Some(extended_key_usage(&[id]));
+    let purpose = |id| Some(extended_key_usage(&[id]).unwrap());
     vec![
         (Some(1), None, None),
         (Some(0), None, Some(Reason::PathLen)),
@@ -1656,22 +1673,22 @@ fn limits() -> Vec<Limit> {
         (None, purpose(oid::ID_KP_CLIENT_AUTH), Some(Reason::Purpose)),
         (
             None,
-            Some(name_constraints(&[], &dns("other.example"))),
+            Some(name_constraints(&[], &dns("other.example")).unwrap()),
             None,
         ),
         (
             None,
-            Some(name_constraints(&[], &dns("server.example"))),
+            Some(name_constraints(&[], &dns("server.example")).unwrap()),
             name(),
         ),
         (
             None,
-            Some(name_constraints(&dns("other.example"), &[])),
+            Some(name_constraints(&dns("other.example"), &[]).unwrap()),
             name(),
         ),
         (
             None,
-            Some(policy_constraints(Some(0), None)),
+            Some(policy_constraints(Some(0), None).unwrap()),
             Some(Reason::Policy),
         ),
     ]
@@ -1733,7 +1750,7 @@ fn refused_at(reason: Reason, position: impl Into<Option<usize>>) -> Result<(), 
 #[test]
 fn a_supplied_root_is_held_to_its_own_limits() {
     let any = IssuerPolicy::accept_p256();
-    let within = name_constraints(&[San::Dns("server.example".into())], &[]);
+    let within = name_constraints(&[San::Dns("server.example".into())], &[]).unwrap();
     let mut limits = limits();
     limits.push((None, Some(within), None));
     limits.push((None, Some(inhibit_any_policy(0)), None));
@@ -1769,14 +1786,14 @@ fn a_supplied_root_vouches_for_the_whole_path() {
             &years(2024, 2044),
             serial,
             &[
-                basic_constraints(true, None),
-                key_usage(Ku::KEY_CERT_SIGN),
+                basic_constraints(true, None).unwrap(),
+                key_usage(Ku::KEY_CERT_SIGN).unwrap(),
                 more,
             ],
         )
         .unwrap()
     };
-    let purpose = |id| extended_key_usage(&[id]);
+    let purpose = |id| extended_key_usage(&[id]).unwrap();
     let fine = detour(4, purpose(oid::ID_KP_SERVER_AUTH));
     let path = [&leaf, &fine, &pki.middle, &pki.root];
     assert_eq!(judge_both(&path[..3], &[], &path, &any).supplied, Ok(()));
@@ -2051,7 +2068,10 @@ fn a_supplied_root_that_did_not_sign_itself() {
     let name = pki.root.subject().unwrap();
     let by_another_key = |more: &[Extension]| {
         let usage = Ku::KEY_CERT_SIGN | Ku::DIGITAL_SIGNATURE;
-        let mut extensions = vec![basic_constraints(true, None), key_usage(usage)];
+        let mut extensions = vec![
+            basic_constraints(true, None).unwrap(),
+            key_usage(usage).unwrap(),
+        ];
         extensions.extend_from_slice(more);
         Certificate::issue_with_extensions(
             &CertSigner::Ecdsa(&key()),
@@ -2069,7 +2089,7 @@ fn a_supplied_root_that_did_not_sign_itself() {
     let path = [&leaf, &pki.middle, &root];
     assert_eq!(judge_both(&path[..2], &[], &path, &any).supplied, Ok(()));
 
-    let server = by_another_key(&[subject_alt_name(&[San::Dns("server.example".into())])]);
+    let server = by_another_key(&[subject_alt_name(&[San::Dns("server.example".into())]).unwrap()]);
     let judged = judge_both(&[&server], &[], &[&server], &any);
     assert_eq!(judged.supplied, refused_at(Reason::InvalidSignature, 0));
     let server = own_ca(&key());

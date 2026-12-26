@@ -479,21 +479,22 @@ mod tests {
         roots.add_der(root.to_der().to_vec()).unwrap();
 
         for (extension, accepted) in [
-            (basic_constraints(false, None), true),
-            (basic_constraints(true, None), false),
+            (basic_constraints(false, None).unwrap(), true),
+            (basic_constraints(true, None).unwrap(), false),
             (
-                key_usage(KeyUsageBits::DIGITAL_SIGNATURE | KeyUsageBits::KEY_CERT_SIGN),
+                key_usage(KeyUsageBits::DIGITAL_SIGNATURE | KeyUsageBits::KEY_CERT_SIGN).unwrap(),
                 false,
             ),
             (
-                name_constraints(&[GeneralName::Dns(".example".into())], &[]),
+                name_constraints(&[GeneralName::Dns(".example".into())], &[]).unwrap(),
                 false,
             ),
             (
                 policy_mappings(&[(
                     &PolicyOid::from_static(straumr_crypto::oid!(1, 2, 3)),
                     &PolicyOid::from_static(straumr_crypto::oid!(1, 2, 4)),
-                )]),
+                )])
+                .unwrap(),
                 false,
             ),
             (inhibit_any_policy(1), false),
@@ -506,7 +507,7 @@ mod tests {
                 &validity(),
                 2,
                 &[
-                    subject_alt_name(&[GeneralName::Dns("leaf.example".into())]),
+                    subject_alt_name(&[GeneralName::Dns("leaf.example".into())]).unwrap(),
                     extension,
                 ],
             )
@@ -562,8 +563,8 @@ mod tests {
                     &validity(),
                     serial,
                     &[
-                        basic_constraints(ca, None),
-                        subject_alt_name(&[GeneralName::Dns("leaf.example".into())]),
+                        basic_constraints(ca, None).unwrap(),
+                        subject_alt_name(&[GeneralName::Dns("leaf.example".into())]).unwrap(),
                     ],
                 )
                 .unwrap()
@@ -1236,16 +1237,16 @@ mod tests {
                 &validity(),
                 2,
                 &[
-                    basic_constraints(true, None),
-                    key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN),
+                    basic_constraints(true, None).unwrap(),
+                    key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
                 ],
             )
             .unwrap();
             let leaf_exts = [
-                basic_constraints(false, None),
-                key_usage(KeyUsageBits::DIGITAL_SIGNATURE),
-                extended_key_usage(&[oid::ID_KP_SERVER_AUTH]),
-                subject_alt_name(&[GeneralName::Dns("leaf.example".into())]),
+                basic_constraints(false, None).unwrap(),
+                key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
+                extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
+                subject_alt_name(&[GeneralName::Dns("leaf.example".into())]).unwrap(),
             ];
             let leaf_pub = straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf_key.public_key());
             let deep = Certificate::issue_with_extensions(
@@ -1285,9 +1286,10 @@ mod tests {
             .map(|_| ())
         };
 
-        let ku = key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN);
+        let ku = key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap();
         // Baseline: no pathLen, no EKU on the root → both chains validate.
-        let (root, int, deep, direct) = build(&[basic_constraints(true, None), ku.clone()]);
+        let (root, int, deep, direct) =
+            build(&[basic_constraints(true, None).unwrap(), ku.clone()]);
         assert_eq!(
             check(
                 &root,
@@ -1298,7 +1300,8 @@ mod tests {
         assert_eq!(check(&root, alloc::vec![direct.to_der().to_vec()]), Ok(()));
 
         // pathlen:0 on the root → no intermediate may sit below it.
-        let (root, int, deep, direct) = build(&[basic_constraints(true, Some(0)), ku.clone()]);
+        let (root, int, deep, direct) =
+            build(&[basic_constraints(true, Some(0)).unwrap(), ku.clone()]);
         assert_eq!(
             why(check(
                 &root,
@@ -1309,7 +1312,8 @@ mod tests {
         assert_eq!(check(&root, alloc::vec![direct.to_der().to_vec()]), Ok(()));
 
         // pathlen:1 leaves room for exactly that one intermediate.
-        let (root, int, deep, _direct) = build(&[basic_constraints(true, Some(1)), ku.clone()]);
+        let (root, int, deep, _direct) =
+            build(&[basic_constraints(true, Some(1)).unwrap(), ku.clone()]);
         assert_eq!(
             check(
                 &root,
@@ -1320,9 +1324,9 @@ mod tests {
 
         // An EKU-scoped root must permit the purpose being validated for.
         let (root, int, deep, _direct) = build(&[
-            basic_constraints(true, None),
+            basic_constraints(true, None).unwrap(),
             ku.clone(),
-            extended_key_usage(&[oid::ID_KP_CLIENT_AUTH]),
+            extended_key_usage(&[oid::ID_KP_CLIENT_AUTH]).unwrap(),
         ]);
         assert_eq!(
             why(check(
@@ -1333,9 +1337,9 @@ mod tests {
             "clientAuth-only root must not anchor a serverAuth chain"
         );
         let (root, int, deep, _direct) = build(&[
-            basic_constraints(true, None),
+            basic_constraints(true, None).unwrap(),
             ku,
-            extended_key_usage(&[oid::ID_KP_SERVER_AUTH]),
+            extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
         ]);
         assert_eq!(
             check(
@@ -1368,10 +1372,10 @@ mod tests {
         let other_pub = straumr_crypto::keys::AnyPublicKey::Ecdsa(other_key.public_key());
         let leaf_exts = |host: &str| {
             [
-                basic_constraints(false, None),
-                key_usage(KeyUsageBits::DIGITAL_SIGNATURE),
-                extended_key_usage(&[oid::ID_KP_SERVER_AUTH]),
-                subject_alt_name(&[GeneralName::Dns(host.into())]),
+                basic_constraints(false, None).unwrap(),
+                key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
+                extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
+                subject_alt_name(&[GeneralName::Dns(host.into())]).unwrap(),
             ]
         };
         let now = Time::utc(2026, 1, 1, 0, 0, 0);
@@ -1410,8 +1414,8 @@ mod tests {
             "sub-ca",
             &other_pub,
             &[
-                basic_constraints(true, None),
-                key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN),
+                basic_constraints(true, None).unwrap(),
+                key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
             ],
         );
         let deep = Certificate::issue_with_extensions(
@@ -1501,13 +1505,14 @@ mod tests {
             &validity(),
             11,
             &[
-                basic_constraints(false, None),
-                key_usage(KeyUsageBits::DIGITAL_SIGNATURE),
-                extended_key_usage(&[oid::ID_KP_SERVER_AUTH]),
+                basic_constraints(false, None).unwrap(),
+                key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
+                extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
                 subject_alt_name(&[
                     GeneralName::Dns("pinned.example".into()),
                     GeneralName::Dns("victim.example".into()),
-                ]),
+                ])
+                .unwrap(),
             ],
         )
         .unwrap();
@@ -1522,10 +1527,10 @@ mod tests {
             &validity(),
             12,
             &[
-                basic_constraints(false, None),
-                key_usage(KeyUsageBits::DIGITAL_SIGNATURE),
-                extended_key_usage(&[oid::ID_KP_SERVER_AUTH, oid::ID_KP_CLIENT_AUTH]),
-                subject_alt_name(&[GeneralName::Dns("pinned.example".into())]),
+                basic_constraints(false, None).unwrap(),
+                key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
+                extended_key_usage(&[oid::ID_KP_SERVER_AUTH, oid::ID_KP_CLIENT_AUTH]).unwrap(),
+                subject_alt_name(&[GeneralName::Dns("pinned.example".into())]).unwrap(),
             ],
         )
         .unwrap();
@@ -1557,8 +1562,8 @@ mod tests {
             &validity(),
             13,
             &[
-                basic_constraints(false, None),
-                key_usage(KeyUsageBits::DIGITAL_SIGNATURE),
+                basic_constraints(false, None).unwrap(),
+                key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
             ],
         )
         .unwrap();
@@ -1568,8 +1573,8 @@ mod tests {
             &validity(),
             14,
             &[
-                basic_constraints(false, None),
-                key_usage(KeyUsageBits::DIGITAL_SIGNATURE),
+                basic_constraints(false, None).unwrap(),
+                key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
             ],
         )
         .unwrap();
@@ -1607,9 +1612,9 @@ mod tests {
             &validity(),
             17,
             &[
-                basic_constraints(false, None),
-                key_usage(KeyUsageBits::DIGITAL_SIGNATURE),
-                extended_key_usage(&[oid::ID_KP_SERVER_AUTH]),
+                basic_constraints(false, None).unwrap(),
+                key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
+                extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
             ],
         )
         .unwrap();
@@ -1654,8 +1659,8 @@ mod tests {
             &validity(),
             2,
             &[
-                basic_constraints(true, None),
-                key_usage(KeyUsageBits::DIGITAL_SIGNATURE | KeyUsageBits::CRL_SIGN),
+                basic_constraints(true, None).unwrap(),
+                key_usage(KeyUsageBits::DIGITAL_SIGNATURE | KeyUsageBits::CRL_SIGN).unwrap(),
             ],
         )
         .unwrap();
@@ -1732,8 +1737,8 @@ mod tests {
             &validity(),
             4,
             &[
-                basic_constraints(true, None),
-                key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN),
+                basic_constraints(true, None).unwrap(),
+                key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
             ],
         )
         .unwrap();
@@ -1780,9 +1785,7 @@ mod tests {
             &other_pub,
             &validity(),
             7,
-            &[subject_alt_name(&[GeneralName::Dns(
-                "victim.example".into(),
-            )])],
+            &[subject_alt_name(&[GeneralName::Dns("victim.example".into())]).unwrap()],
         )
         .unwrap();
 
@@ -1792,9 +1795,7 @@ mod tests {
             &pinned_name,
             &validity(),
             1,
-            &[subject_alt_name(&[GeneralName::Dns(
-                "pinned.example".into(),
-            )])],
+            &[subject_alt_name(&[GeneralName::Dns("pinned.example".into())]).unwrap()],
         )
         .unwrap();
         assert_eq!(check(&san_only, &san_only), Ok(()));
@@ -1810,9 +1811,7 @@ mod tests {
             &pinned_name,
             &validity(),
             2,
-            &[key_usage(
-                KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN,
-            )],
+            &[key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap()],
         )
         .unwrap();
         assert_eq!(
@@ -1825,8 +1824,8 @@ mod tests {
             &validity(),
             3,
             &[
-                crate::x509::extension::basic_constraints(true, None),
-                key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN),
+                crate::x509::extension::basic_constraints(true, None).unwrap(),
+                key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
             ],
         )
         .unwrap();
@@ -1863,18 +1862,18 @@ mod tests {
             &validity(),
             1,
             &[
-                basic_constraints(true, None),
-                key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN),
+                basic_constraints(true, None).unwrap(),
+                key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
             ],
         )
         .unwrap();
 
         let mut int_exts: alloc::vec::Vec<Extension> = alloc::vec![
-            basic_constraints(true, Some(0)),
-            key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN),
+            basic_constraints(true, Some(0)).unwrap(),
+            key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
         ];
         if !int_ekus.is_empty() {
-            int_exts.push(extended_key_usage(int_ekus));
+            int_exts.push(extended_key_usage(int_ekus).unwrap());
         }
         let int_pub = straumr_crypto::keys::AnyPublicKey::Ecdsa(int_key.public_key());
         let int = Certificate::issue_with_extensions(
@@ -1896,10 +1895,10 @@ mod tests {
             &validity(),
             3,
             &[
-                basic_constraints(false, None),
-                key_usage(KeyUsageBits::DIGITAL_SIGNATURE),
-                extended_key_usage(&[oid::ID_KP_SERVER_AUTH]),
-                subject_alt_name(&[GeneralName::Dns("eku-leaf".into())]),
+                basic_constraints(false, None).unwrap(),
+                key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
+                extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
+                subject_alt_name(&[GeneralName::Dns("eku-leaf".into())]).unwrap(),
             ],
         )
         .unwrap();
@@ -2118,8 +2117,8 @@ mod tests {
         let root_name = DistinguishedName::common_name("distrust-root");
         let int_name = DistinguishedName::common_name("distrust-int");
         let ca_exts = [
-            basic_constraints(true, None),
-            key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN),
+            basic_constraints(true, None).unwrap(),
+            key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
         ];
         // Two root certificates for the same name and key (a re-issue):
         // only the serial differs, so their fingerprints differ.
@@ -2156,8 +2155,8 @@ mod tests {
             &validity(),
             3,
             &[
-                basic_constraints(false, None),
-                key_usage(KeyUsageBits::DIGITAL_SIGNATURE),
+                basic_constraints(false, None).unwrap(),
+                key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
             ],
         )
         .unwrap();

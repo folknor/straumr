@@ -247,7 +247,11 @@ impl Party {
     }
 
     fn ca(&self, subject: &Self) -> Vec<u8> {
-        self.certify(subject, 2, &[extension::basic_constraints(true, None)])
+        self.certify(
+            subject,
+            2,
+            &[extension::basic_constraints(true, None).unwrap()],
+        )
     }
 
     fn leaf(&self, subject: &Self) -> Vec<u8> {
@@ -1480,8 +1484,8 @@ fn an_ocsp_responder_has_a_key_of_the_profile() {
     let roots = roots_of(&root);
     let cert = |der: Vec<u8>| Certificate::from_der(der).unwrap();
     let purpose = [
-        extension::basic_constraints(false, None),
-        extension::extended_key_usage(&[oid::ID_KP_OCSP_SIGNING]),
+        extension::basic_constraints(false, None).unwrap(),
+        extension::extended_key_usage(&[oid::ID_KP_OCSP_SIGNING]).unwrap(),
     ];
     let outside = Err(OcspCheckError::SignaturePolicy);
     for policy in [Public, StrictIssuers, NoAuth, NoCurve256, Private] {
@@ -2277,8 +2281,8 @@ fn mldsa_issuers_and_delegated_responders_use_chain_permissions() {
                 &issuer,
                 20,
                 &[
-                    extension::basic_constraints(false, None),
-                    extension::extended_key_usage(&[oid::ID_KP_OCSP_SIGNING]),
+                    extension::basic_constraints(false, None).unwrap(),
+                    extension::extended_key_usage(&[oid::ID_KP_OCSP_SIGNING]).unwrap(),
                 ],
             );
             let response = good
