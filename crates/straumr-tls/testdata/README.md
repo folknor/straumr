@@ -28,6 +28,12 @@ For mlkem*.kat copy the selections from the purecrypto revision in NOTICE.
 For rfc8448_*.hex transcribe the matching ClientHello, ServerHello and encrypted
 server flight payload and record from RFC 8448 section 3 as hexadecimal octets.
 
+rsa2048_composite_factor.pem is a private key whose "p" is the product of two
+primes. A reader takes it, since it does not test for primes, and the key signs
+nothing. The script makes the same key every time.
+
+    python3 -IB tools/rsa/composite_factor.py --check
+
 ## OpenSSL fixtures
 
 These commands describe equivalent specimens. Random keys, salts, serials,
@@ -41,6 +47,8 @@ part between params- and .der for each ec-explicit/params-*.der.
     openssl pkcs8 -topk8 -in p256.key -passout pass:swordfish -out p256_pkcs8_openssl_default.pem
     openssl genrsa -traditional -out rsa2048_test_a.pem 2048
     openssl genrsa -traditional -out rsa2048_test_b.pem 2048
+    openssl genrsa -traditional -out rsa1024_test_a.pem 1024
+    openssl genrsa -traditional -out rsa1024_test_b.pem 1024
     openssl req -x509 -newkey rsa:512 -nodes -sha256 -not_before 20261029121219Z -not_after 20461024121219Z -subj /CN=tls.example -addext basicConstraints=CA:FALSE -addext subjectAltName=DNS:tls.example -addext extendedKeyUsage=serverAuth,clientAuth -keyout rsa512_selfsigned_key.pem -out rsa512_selfsigned_cert.pem
     openssl genpkey -algorithm RSA-PSS -pkeyopt rsa_pss_keygen_md:sha384 -pkeyopt rsa_pss_keygen_mgf1_md:sha384 -pkeyopt rsa_pss_keygen_saltlen:48 -out restricted.key
     openssl req -x509 -key restricted.key -not_before 20240101000000Z -not_after 20450101000000Z -subj /CN=PSS -sha384 -sigopt rsa_pss_saltlen:48 -out rsa_pss_pss_sha384_openssl.pem

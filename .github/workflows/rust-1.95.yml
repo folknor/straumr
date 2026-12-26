@@ -39,7 +39,7 @@ jobs:
     runs-on: ubuntu-24.04
     # More than the limits of the steps together. A job that reaches its own
     # limit is cancelled, and the steps that report on the tests are skipped.
-    timeout-minutes: 150
+    timeout-minutes: 200
     defaults:
       run:
         # With pipefail, which the default shell does not have.
@@ -123,7 +123,28 @@ jobs:
         # The script names the tests. The copy fails if they left no report.
         run: |
           cp target/nextest/ci/junit.xml linux-logs/junit.xml
-          python3 scripts/ci_required_tests.py linux-logs/junit.xml
+          python3 scripts/ci_required_tests.py workspace linux-logs/junit.xml
+      - name: TLS probe
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' && steps.nextest.outcome == 'success' }}
+        # Above the global-timeout in .config/nextest.toml, and the time to compile.
+        timeout-minutes: 45
+        env:
+          RUSTFLAGS: --cfg straumr_probe
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target/probe
+        # The parts of tests/probe.rs that need `straumr_probe`, beside the others. The
+        # flags are for this build alone, so it has a directory of its own. The report
+        # goes to the workspace's directory all the same. No features: none of them has
+        # to do with it.
+        run: |
+          rm -f target/nextest/ci/junit.xml
+          cargo nextest run --profile ci --locked -p straumr-tls --test probe 2>&1 |
+            tee linux-logs/probe.txt
+      - name: Require the probe's test results
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' && steps.nextest.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          cp target/nextest/ci/junit.xml linux-logs/probe-junit.xml
+          python3 scripts/ci_required_tests.py probe linux-logs/probe-junit.xml
       - name: Documentation tests
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 10

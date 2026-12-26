@@ -503,7 +503,7 @@ mod tests {
 
     impl SplitMix64 {
         fn next_u64(&mut self) -> u64 {
-            crate::hash::test_rng::splitmix64(&mut self.0)
+            straumr_test_support::random::splitmix64(&mut self.0)
         }
     }
 

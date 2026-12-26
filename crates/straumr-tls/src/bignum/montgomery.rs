@@ -675,7 +675,7 @@ mod tests {
         r
     }
 
-    use crate::hash::test_rng::splitmix64;
+    use straumr_test_support::random::splitmix64;
 
     /// Differential: `mont_sqr(a)` must be bit-identical to `mont_mul(a, a)`
     /// for random odd moduli and residues, plus the edge values 0, 1, n-1,

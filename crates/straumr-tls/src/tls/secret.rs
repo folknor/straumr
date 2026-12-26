@@ -27,6 +27,6 @@ impl MasterSecret {
 #[cfg(test)]
 impl PartialEq for MasterSecret {
     fn eq(&self, other: &Self) -> bool {
-        bool::from(self.bytes().ct_eq(other.bytes()))
+        self.bytes().ct_eq(other.bytes()).declassify()
     }
 }

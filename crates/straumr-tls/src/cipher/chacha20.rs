@@ -1219,7 +1219,7 @@ mod neon {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::from_hex;
+    use straumr_test_support::from_hex;
 
     #[cfg(any(
         target_arch = "x86_64",

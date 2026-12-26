@@ -85,11 +85,44 @@ class Checks(unittest.TestCase):
             (case.format("<system-out>SKIPPED: no peer</system-out>"), 1),
         ]:
             xml = f"<testsuites><testsuite>{body}</testsuite></testsuites>"
-            with self.subTest(body=body), patch.dict(required.REQUIRED, {"linux": ["app peer"]}), \
-                    patch.object(sys, "platform", "linux"), patch.object(sys, "argv", ["ci", "report"]), \
+            with self.subTest(body=body), patch.dict(required.KINDS["probe"], {("linux", "x86_64"): ["app peer"]}), \
+                    patch.object(sys, "platform", "linux"), \
+                    patch.object(required.platform, "machine", return_value="AMD64"), \
+                    patch.object(sys, "argv", ["ci", "probe", "report"]), \
                     patch("builtins.open", mock_open(read_data=xml.encode())), \
                     patch.object(sys, "stdout", Mock()):
                 self.assertEqual(required.main(), status)
+
+    def test_required_tests_of_nobody(self):
+        for kind, system, machine in [
+            ("other", "linux", "x86_64"),
+            ("probe", "linux", "aarch64"),
+            ("workspace", "darwin", "x86_64"),
+            ("workspace", "freebsd", "AMD64"),
+        ]:
+            with self.subTest(kind=kind, system=system, machine=machine), \
+                    patch.object(sys, "platform", system), \
+                    patch.object(required.platform, "machine", return_value=machine), \
+                    patch.object(sys, "argv", ["ci", kind, "report"]), \
+                    patch.object(sys, "stdout", Mock()), patch.object(sys, "stderr", StringIO()):
+                self.assertEqual(required.main(), 2)
+
+    def test_probe_names(self):
+        self.assertEqual(list(required.check_probe(release.ROOT)), [])
+        source = (release.ROOT / "crates/straumr-tls/tests/probe.rs").read_text(encoding="utf-8")
+        config = (release.ROOT / "brokkr.toml").read_text(encoding="utf-8")
+        for changed, lanes, count in [
+            (source.replace("fn tls_gcm_dispatch(", "fn other("), config, 2),
+            (source + "\n#[test]\nfn also_tls_gcm_dispatch() {}\n", config, 2),
+            (source + "\nmod more {\n    #[test]\n    fn within() {}\n}\n", config, 2),
+            (source, config.replace('    "tls_gcm_dispatch",\n', "", 1), 1),
+            (source, config.replace('rustflags = ["--cfg", "straumr_probe"]\n', "", 1), 1),
+        ]:
+            root = MagicMock()
+            root.__truediv__.side_effect = lambda path, changed=changed, lanes=lanes: Mock(
+                read_text=Mock(return_value=lanes if path == "brokkr.toml" else changed))
+            with self.subTest(count=count):
+                self.assertEqual(len(list(required.check_probe(root))), count)
 
     def test_doctest_exit_and_timeout(self):
         with patch.object(sys, "argv", ["runner", "doc"]), \

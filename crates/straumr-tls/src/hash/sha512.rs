@@ -764,7 +764,7 @@ sha512_variant!(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::from_hex;
+    use straumr_test_support::from_hex;
 
     /// The published digests of the message "abc".
     fn sha512_of_abc() -> [u8; 64] {
@@ -845,7 +845,7 @@ mod tests {
     fn test_bytes(len: usize, seed: u64) -> alloc::vec::Vec<u8> {
         let mut s = seed | 1;
         (0..len)
-            .map(|_| (crate::hash::test_rng::xorshift(&mut s) >> 24) as u8)
+            .map(|_| (straumr_test_support::random::xorshift(&mut s) >> 24) as u8)
             .collect()
     }
 
@@ -975,7 +975,7 @@ mod tests {
             }),
         ];
         let mut s = 0x0123_4567_89ab_cdefu64;
-        let mut next = || crate::hash::test_rng::xorshift(&mut s);
+        let mut next = || straumr_test_support::random::xorshift(&mut s);
         for &(name, supported, kernel) in kernels {
             if !crate::cpu::report_kernel(
                 "sha512",

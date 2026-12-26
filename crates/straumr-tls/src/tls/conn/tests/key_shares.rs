@@ -115,7 +115,7 @@ fn meet<C: Endpoint>(
 #[test]
 fn a_bad_share_is_an_illegal_parameter_for_every_group_version_and_role() {
     const ILLEGAL_PARAMETER: [u8; 7] = [21, 3, 3, 0, 2, 2, 47];
-    let rng = |tag| HmacDrbg::<Sha256>::fixed(tag, b"bad-share", &[]);
+    let rng = |tag| crate::test_util::drbg(tag, b"bad-share");
     for group in crate::tls::NamedGroup::ALL {
         let wire = group.to_wire();
         for from_client in [true, false] {

@@ -768,7 +768,7 @@ mod futures_impl {
     use futures_io::{AsyncRead, AsyncWrite};
 
     impl<S: AsyncRead + AsyncWrite + Unpin> TlsStream<S> {
-        /// [`new_async`](Self::new_async) for a futures-io stream, such as
+        /// `new_async` for a futures-io stream, such as
         /// one from async-io or smol. The result implements the futures-io
         /// traits, and the handshake behaves the same, a blocking verifier
         /// included.

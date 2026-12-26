@@ -1,8 +1,10 @@
 //! Capability levels: the CPUs a test or bench run can pretend to have.
 //!
 //! A level only takes features away. `STRAUMR_TEST_CPU` caps the whole
-//! process; [`at_every_level`] runs one suite on the calling thread under
-//! every level the host can stand in for.
+//! process, and `with_only` what one thread sees. Two walkers run a suite on
+//! the calling thread under every level the host can stand in for: the tests
+//! of this crate have `at_every_level`, which knows the kernels that ran, and
+//! the probe `probe_every_level`, for tests that see the crate from outside.
 use super::{Features, required};
 
 /// A named CPU and all it has.
@@ -116,16 +118,160 @@ pub(super) fn named(name: &str) -> Level {
     }
 }
 
+/// What a thread sees of the CPU.
+#[cfg(any(test, straumr_probe))]
+mod cap {
+    use super::Features;
+    use core::cell::Cell;
+
+    std::thread_local! {
+        static CAP: Cell<Features> = const { Cell::new(Features(u32::MAX)) };
+        static QUESTIONS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Whether the thread's cap leaves `needed` of `host`, counted as a
+    /// question.
+    pub(super) fn capped(host: Features, needed: Features) -> bool {
+        QUESTIONS.set(QUESTIONS.get().wrapping_add(1));
+        host.intersection(CAP.get()).contains(needed)
+    }
+
+    /// The cap of this thread, `u32::MAX` where there is none.
+    pub(super) fn cap() -> Features {
+        CAP.get()
+    }
+
+    /// How often this thread has asked the detector, but for `uncounted`.
+    #[cfg(straumr_probe)]
+    pub(super) fn questions() -> usize {
+        QUESTIONS.get()
+    }
+
+    /// Runs `f`, whose questions to the detector are those of an observer.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn uncounted<R>(f: impl FnOnce() -> R) -> R {
+        let before = QUESTIONS.get();
+        let result = f();
+        QUESTIONS.set(before);
+        result
+    }
+
+    /// Runs `f` on this thread as if the CPU had nothing outside `features`,
+    /// nor outside the cap there is already. What `f` spawns is not capped.
+    pub(in crate::cpu) fn with_only<R>(features: Features, f: impl FnOnce() -> R) -> R {
+        struct Restore(Features);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                CAP.set(self.0);
+            }
+        }
+        let _restore = Restore(CAP.replace(CAP.get().intersection(features)));
+        f()
+    }
+}
+#[cfg(any(test, straumr_probe))]
+use cap::cap;
+#[cfg(all(any(test, straumr_probe), target_arch = "x86_64"))]
+pub(crate) use cap::uncounted;
+#[cfg(any(test, straumr_probe))]
+pub(in crate::cpu) use cap::with_only;
+
+/// The detector's answer under this thread's level.
+#[cfg(any(test, straumr_probe))]
+pub(super) fn answer(host: Features, needed: Features) -> bool {
+    let yes = cap::capped(host, needed);
+    #[cfg(test)]
+    harness::answered(needed, yes);
+    yes
+}
+
+/// Runs `f` on this thread as if the CPU were the level called `name`.
+#[cfg(all(test, target_arch = "x86_64"))]
+pub(crate) fn with_level<R>(name: &str, f: impl FnOnce() -> R) -> R {
+    with_only(named(name).features, f)
+}
+
+#[cfg(straumr_probe)]
+pub use probe::at_level;
+#[cfg(all(straumr_probe, target_arch = "x86_64"))]
+pub(crate) use probe::probe_every_level;
+
+/// Levels for tests that link the crate as any program does. They cannot see
+/// which kernel ran, so nothing here rests on what a suite asked: each level
+/// is checked against the CPU as it is entered, and has to be asked about.
+#[cfg(straumr_probe)]
+mod probe {
+    use super::{Features, Level, cap, cap::questions, named, with_only};
+
+    /// What `level` leaves of this CPU within the caps of the process and the
+    /// thread. It does not ask `host`, whose answer is what is to be checked.
+    fn left(level: Level) -> Features {
+        super::super::detect()
+            .intersection(super::super::process_level().features)
+            .intersection(cap())
+            .intersection(level.features)
+    }
+
+    fn enter<R>(what: &str, level: Level, f: impl FnOnce() -> R) -> R {
+        let left = left(level);
+        with_only(level.features, || {
+            for token in super::super::TOKENS {
+                assert_eq!(
+                    (token.granted)(),
+                    left.contains(token.required),
+                    "{what}: {} at {}",
+                    token.name,
+                    level.name
+                );
+            }
+            let before = questions();
+            let result = f();
+            assert!(
+                questions() != before,
+                "{what}: nothing was chosen by the CPU at {}, so the level shows nothing",
+                level.name
+            );
+            result
+        })
+    }
+
+    /// Runs `f` on this thread as if the CPU were the level called `name`, as
+    /// far as the process has it. The level ends with `f`, also by a panic, and
+    /// does not reach the threads `f` starts. What was made before keeps the
+    /// kernels it was made for.
+    ///
+    /// # Panics
+    /// If there is no such level, if the detector answers for another one, or
+    /// if `f` never asked it, so that the level made no difference.
+    pub fn at_level<R>(name: &str, f: impl FnOnce() -> R) -> R {
+        enter("at_level", named(name), f)
+    }
+
+    /// Runs `suite` at every level, but once for those that leave the same of
+    /// this CPU. It has to make its keys and connections itself.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn probe_every_level(what: &str, suite: impl Fn()) {
+        assert!(cap() == Features(u32::MAX), "{what}: started under a level");
+        let mut seen = std::vec::Vec::new();
+        for level in super::LEVELS {
+            let left = left(*level);
+            if !seen.contains(&left) {
+                std::eprintln!("{what}: level {}", level.name);
+                seen.push(left);
+                enter(what, *level, &suite);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) use harness::*;
 
 #[cfg(test)]
 mod harness {
     use super::super::{Features, host, report_kernel};
-    #[cfg(target_arch = "x86_64")]
-    use super::named;
-    use super::{LEVELS, Level};
-    use core::cell::{Cell, RefCell};
+    use super::{LEVELS, Level, cap, with_only};
+    use core::cell::RefCell;
     use std::collections::BTreeSet;
     use std::vec::Vec;
 
@@ -138,14 +284,11 @@ mod harness {
     }
 
     std::thread_local! {
-        static CAP: Cell<Features> = const { Cell::new(Features(u32::MAX)) };
         static TRACE: RefCell<Option<Trace>> = const { RefCell::new(None) };
     }
 
-    /// The detector's answer under this thread's level, noted for the suite
-    /// that is running.
-    pub(crate) fn answer(host: Features, needed: Features) -> bool {
-        let yes = host.intersection(CAP.get()).contains(needed);
+    /// Notes the detector's answer for the suite that is running.
+    pub(super) fn answered(needed: Features, yes: bool) {
         TRACE.with_borrow_mut(|t| {
             if let Some(t) = t
                 && !t.answers.contains(&(needed, yes))
@@ -153,7 +296,6 @@ mod harness {
                 t.answers.push((needed, yes));
             }
         });
-        yes
     }
 
     /// Notes that a kernel is about to run. `entry!` calls this before the
@@ -165,25 +307,6 @@ mod harness {
                 t.entered.insert(kernel);
             }
         });
-    }
-
-    /// Runs `f` on this thread as if the CPU had nothing outside `features`.
-    /// What `f` spawns is not capped.
-    pub(in crate::cpu) fn with_only<R>(features: Features, f: impl FnOnce() -> R) -> R {
-        struct Restore(Features);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                CAP.set(self.0);
-            }
-        }
-        let _restore = Restore(CAP.replace(features));
-        f()
-    }
-
-    /// Runs `f` on this thread as if the CPU were the level called `name`.
-    #[cfg(target_arch = "x86_64")]
-    pub(crate) fn with_level<R>(name: &str, f: impl FnOnce() -> R) -> R {
-        with_only(named(name).features, f)
     }
 
     /// The kernels a suite entered through the dispatchers at each level.
@@ -243,10 +366,7 @@ mod harness {
             TRACE.with_borrow(Option::is_none),
             "{what}: a suite is already running on this thread"
         );
-        assert!(
-            CAP.get() == Features(u32::MAX),
-            "{what}: started under a level"
-        );
+        assert!(cap() == Features(u32::MAX), "{what}: started under a level");
         let mut levels: Vec<(Level, usize)> = Vec::new();
         let mut runs: Vec<Trace> = Vec::new();
         for level in LEVELS {
@@ -341,7 +461,7 @@ mod harness {
     /// differently.
     #[test]
     fn a_level_is_skipped_only_for_the_same_answers() {
-        let runs = Cell::new(0);
+        let runs = core::cell::Cell::new(0);
         at_every_level("harness: asks nothing", || runs.set(runs.get() + 1));
         assert_eq!(runs.get(), 1);
 
@@ -370,7 +490,7 @@ mod harness {
             at_every_level("harness: panics", || panic!("expected"));
         });
         assert!(panicked.is_err());
-        assert_eq!(CAP.get(), Features(u32::MAX));
+        assert_eq!(cap(), Features(u32::MAX));
         at_every_level("harness: after a panic", || ());
     }
 

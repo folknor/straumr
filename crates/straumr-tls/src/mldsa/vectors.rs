@@ -1,6 +1,7 @@
 use super::*;
-use crate::{hash::sha256, test_util::from_hex};
+use crate::hash::sha256;
 use std::collections::BTreeSet;
+use straumr_test_support::from_hex;
 
 fn fixture(file: &str, digest: &str) -> Vec<u8> {
     let root = straumr_test_support::fixtures(env!("CARGO_MANIFEST_DIR"));

@@ -1357,7 +1357,7 @@ mod simd {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::from_hex;
+    use straumr_test_support::from_hex;
 
     #[test]
     fn final_reduction_uses_shared_mask() {
@@ -1384,7 +1384,7 @@ mod tests {
         );
     }
 
-    use crate::hash::test_rng::xorshift;
+    use straumr_test_support::random::xorshift;
 
     /// Independent reference: schoolbook Poly1305 over the crate's
     /// `Uint`-free arithmetic - `u128` limbs are not enough for 2¹³⁰, so

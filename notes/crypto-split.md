@@ -179,35 +179,7 @@ Done, see "Handoff".
 
 ### Slice 6: tests on their side, and the probe
 
-One slice, since a test may leave the ordinary run only in the commit in which its new run begins.
-
-- **Covers, without a probe:** convenience helpers (`HmacDrbg::fixed`, `xorshift`, hex) as free functions in
-  test support; RSA keys of 1024 bits as checked-in files read under `RsaPolicy::LEGACY` in place of
-  the generator for tests; every test moved to the side whose behaviour it asserts.
-- **Covers, with a probe:** a `cfg` named `straumr_probe`, declared in the workspace manifest, that is
-  neither a feature nor `straumr_bench`. Features unify across a workspace and would be published, and a
-  timing build must not count blocks. It offers four things:
-  1. an assertion, owned by the lower side, that runs a closure at every CPU level and checks
-     which GCM kernel completed how many blocks, for `tls_gcm_dispatch`. The closure makes the record
-     keys, since a key keeps the kernel that it was made for;
-  2. a closure at one named CPU level, for `mldsa_on_baseline_and_avx2_without_aes`. It can
-     only take capabilities away, and restores them on a panic;
-  3. an assertion that two fresh copies of a key do not end on the same blinding, for
-     `deterministic_pss_issuance_does_not_repeat_the_blinding`;
-  4. an RSA key without primes whose exponent is wrong, for `a_wrong_rsa_signature_is_not_handed_out`
-     and `a_client_whose_own_key_fails_shows_no_certificate`.
-- **Also:** these exercises stay in the ordinary run too, with what can be seen from outside. The probe adds
-  the look inside. Three sweeps in `brokkr.toml` use `rustflags`: one without a CPU mask, and the two present
-  masked ones, which today filter for `cpu_profile_tier` and `tls_gcm_dispatch`. Each has to show that every
-  test it names ran.
-  The workflows call cargo and not brokkr, so each gets a step for the probe.
-  `scripts/ci_required_tests.py` needs a list for each kind of run, by platform and architecture, and
-  its check of the sources covers both.
-- **Beware:** inside one crate a probe can pass because `cfg(test)` is on. Exercise it from an
-  integration test as well, which links the library without `cfg(test)`. The evidence check of
-  `HANDSHAKE.md` only looks for the name of a test in the source, so it stays green if a test no longer runs.
-- **Done when:** the text rules `tls-crypto-names-nothing-above` and `tls-crypto-docs-point-at-nothing-above` hold for tests too (without `test_code`), and the list of tests from
-  slice 1 is accounted for by name.
+Done, see "Handoff".
 
 ### Slice 7: the move
 
@@ -472,7 +444,7 @@ alone, against the library. To an example the library is another crate, so the c
 crosses the border and is not public. With `--closed` it finds the items below and no others. With the items made public, which
 the script does for the time of the run, the upper half compiles against the lower one without an error or a warning. That covers Linux on
 x86-64 with all features. The files that only Windows and macOS compile were read: they name `hash::sha1`,
-`hash::sha256`, `der::Reader`, `der::Error` and `keys::AnyPublicKey`, all public. Tests are not covered.
+`hash::sha256`, `der::Reader`, `der::Error` and `keys::AnyPublicKey`, all public. Tests were not covered then, and are since slice 6.
 
 **What crosses and is not public yet.** All of it stays `pub(crate)` until slice 7, with documentation meant for the public.
 
@@ -557,3 +529,77 @@ No bench was run.
   `zeroize` stays private. The table has 32 names, and the plan had foreseen all kinds of them but `RsaPolicy::GENERATION` and
   `BoxedEcdhPrivateKey::curve`. Measure "much larger" against that.
 - `crypto-split-border.py` and this list go once the compiler does the work.
+
+### Slice 6
+
+**Commit:** one, the one that adds this section.
+
+**Shape.** What needs a look from above into the cryptography is in one integration target, `tests/probe.rs`, on the
+public API. Each exercise there runs twice: as an ordinary test with what can be seen from outside, and with `straumr_probe` under
+the probe. The lower side has unit tests of its own over the same internal functions. An integration target does not get
+`cfg(test)` in the library, so nothing in it passes by accident. After slice 7 the target stays where it is, and
+`src/probe.rs` moves with the cryptography.
+
+**Contracts:**
+
+- `src/probe.rs`, behind `cfg(straumr_probe)`: `gcm_at_every_level` with `GcmBlocks`, `at_level`, `assert_fresh_blinding` and
+  `rsa_key_without_primes`. Each function stands beside what it looks into, and slice 7 has to declare the cfg in the new crate's lints,
+  which it inherits. With `straumr_bench` as well nothing compiles.
+- `GcmBlocks` counts by tier and direction the nonempty runs and the blocks, in fixed cells: the hook runs before an open has armed
+  its rollback, so it may not panic or allocate. The probe walks the levels by itself, once for each distinct set of features. It
+  compares every token with a set worked out without the detector's cache, and fails if the suite asked the detector nothing.
+- Hex and the streams of numbers are in `straumr-test-support` (`from_hex`, `from_hex_vec`, `random`). `HmacDrbg::fixed` is
+  `test_util::drbg`. `src/test_util.rs` uses the public API alone, so slice 7 gives each crate a copy, or has one of
+  them hand it out. `rsa::fixtures` is private to `rsa`, and nothing above generates small keys.
+- Three keys are files: the two of 1024 bits that the tests of `tls/tests/options.rs` generated, byte for byte, and
+  `rsa2048_composite_factor.pem`, which every reader takes and which signs nothing. `tools/rsa/composite_factor.py` makes it.
+  The small ones are read under the default policy, whose floor is 1024, and not under `LEGACY`.
+- Both text rules have no `test_code` any more.
+
+**Tests that moved, were renamed or divided:**
+
+| Before | Now |
+|---|---|
+| `cipher::gcm::fused_x86::tls_gcm_dispatch` | Records of both versions: `full_records_arrive_in_both_versions`, and under the probe `tls_gcm_dispatch`, in `tests/probe.rs`. Below: `cipher::gcm::fused_x86::a_long_message_takes_the_stitched_kernel_of_each_level`, with the check of `STRAUMR_EXPECT_XMM` |
+| `rsa::boxed` `deterministic_pss_issuance_does_not_repeat_the_blinding` | The same name under the probe, over whole certificates, and `issuing_with_pss_is_repeatable`. Below: `a_named_pss_salt_does_not_name_the_blinding` |
+| `tls::tests::profiles::mldsa87_fragmented_mutual_authentication_after_retry` | The same name in `tests/probe.rs`, with the same matrix |
+| `tls::tests::profiles::mldsa_on_baseline_and_avx2_without_aes` | The same name under the probe |
+| `tls::conn` `a_client_whose_own_key_fails_shows_no_certificate` | The same name in `tests/probe.rs`, with the key of a composite factor. The case of before, a key without primes: `a_client_with_a_wrong_key_without_primes_sends_the_alert_alone` under the probe |
+| `tls::crypto::sign::tests::a_wrong_rsa_signature_is_not_handed_out` | Stays, with the key of a composite factor. A key without primes is refused below, in all four paddings: `a_key_without_primes_and_a_wrong_exponent_signs_nothing` |
+
+New beside these: `a_composite_factor_signs_nothing`, `an_observation_sees_what_did_not_happen`, `keys::pss::tests::a_salt_length_is_read_in_its_only_encoding`,
+`the_suites_offered_do_not_vary` and, under the probe, `a_level_ends_with_what_ran_under_it`. `x509::sigalg::tests::pss_salt_length_has_one_encoding` stays
+above, since it reads an `AlgorithmIdentifier`.
+
+That makes 1933 in `all`: 1922 of the 1927 with their names and places, and 11 others, all in the table or named above. The two lanes with a mask have two each as
+before, `tls-probe`, `tls-probe-portable-cpu` and `tls-probe-sandybridge-cpu` the same five.
+
+**What runs differently:**
+
+- What the probe sees ran in the native build before and runs in one for the baseline CPU now, since its flags take the place of the
+  owner's. No lane has the probe with `-Ctarget-cpu=native`. The dispatcher asks the CPU at run time in either.
+- The two lanes with a mask look at the AEAD, and the two masked ones of the probe at the records of TLS.
+- One conjunction is divided: no primes, together with SHA-384, SHA-512 or PKCS#1, through `SigningKey::sign`. The paddings are run on
+  `rsa`, the mapping of the error on `SigningKey::sign`, and a key without primes through both versions of the protocol.
+
+**The checks were seen to fail:** a 256-bit tier that opens with the 128-bit kernel fails `tls_gcm_dispatch` and the lower test, and blinding
+without fresh entropy fails the probe. Without the check of the private operation, a key without primes fails the lower
+tests alone, since `SigningKey::sign` verifies its RSA signatures once more. This machine has no AVX-512, so the ZMM tier ran nowhere.
+
+**CI:** each of the three workflows builds and runs `tests/probe.rs` with the cfg, in a target directory of its own, and
+`ci_required_tests.py` takes the kind of the report, `workspace` or `probe`. Its lists are by platform and architecture. Its check of
+the sources holds the names in `tests/probe.rs`, in the three lanes and in the lists to one another. No workflow was started.
+
+**Border.** `crypto-split-border.py` compiles the unit tests of the upper modules too. A deliberate reference to something private failed. So did one
+real one, `bool::from(Choice)` in `tls/secret.rs`, which only tests of the lower half have, and which is `declassify` now. The upper
+half then compiled, tests included, with the items of slice 5 and no others.
+
+**Checks:** A full `brokkr check` passed on the finished code. The clippy sweeps `windows-all`, `macos-all`, `aarch64` and
+`riscv64` are clean, and so are `windows`, `macos` and `riscv64` with `--env "RUSTFLAGS=--cfg straumr_probe"`, which no lane runs. No test
+was run on another platform. No bench was run.
+
+**Left for others:**
+
+- Slice 7: `scripts/ci_required_tests.py`, the three `tls-probe` lanes and the workflows name `straumr-tls`, whose target `probe` stays. `rustflags`
+  reach every crate, so the cfg reaches `straumr-crypto` as a dependency. The testdata of RSA is read by both halves. `crypto-split-tests.py` counts every
+  other `tls-` lane as the library of straumr-tls.

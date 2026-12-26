@@ -11,7 +11,7 @@ fn accepts_hello_retry_request_and_resends() {
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
 
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"hrr-client", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"hrr-client", b"nonce");
     // Offer X25519 and SECP256R1 but ship a share only for X25519; the
     // server will "demand" SECP256R1.
     let mut client = ClientConnection::new_with_offer_partial_shares(
@@ -65,7 +65,7 @@ fn retry_repeats_the_default_suite_offer_in_order() {
 
     let mut config = client_config(RootCertStore::new());
     config = config.spanning();
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"hrr-suite-order", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"hrr-suite-order", b"nonce");
     let mut client = ClientConnection::new(config, loopback(), &mut crng).unwrap();
     let first = suites(&client.write_tls());
     let defaults: Vec<_> = [ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_2]
@@ -90,7 +90,7 @@ fn rejects_second_hello_retry_request() {
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
 
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"hrr2-client", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"hrr2-client", b"nonce");
     let mut client = ClientConnection::new_with_offer_partial_shares(
         client_config(roots),
         loopback(),
@@ -122,7 +122,7 @@ fn rejects_hrr_unoffered_group() {
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
 
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"hrr-bad-client", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"hrr-bad-client", b"nonce");
     // Offer only X25519. The HRR will ask for SECP256R1.
     let mut client = ClientConnection::new_with_offer(
         client_config(roots),
@@ -172,7 +172,7 @@ fn rejects_sh_suite_switch_after_hrr() {
         let (_server_config, cert_der) = rsa_server();
         let mut roots = RootCertStore::new();
         roots.add_der(cert_der).unwrap();
-        let mut crng = HmacDrbg::<Sha256>::fixed(seed, b"nonce", &[]);
+        let mut crng = crate::test_util::drbg(seed, b"nonce");
         ClientConnection::new_with_offer_partial_shares(
             client_config(roots),
             loopback(),
@@ -219,7 +219,7 @@ fn rejects_sh_suite_switch_after_hrr() {
 
 #[test]
 fn empty_retry_cookie_is_not_a_valid_change() {
-    let mut rng = HmacDrbg::<Sha256>::fixed(b"empty-cookie", b"nonce", &[]);
+    let mut rng = crate::test_util::drbg(b"empty-cookie", b"nonce");
     let mut client =
         ClientConnection::new(client_config(RootCertStore::new()), loopback(), &mut rng).unwrap();
     client.write_tls();
@@ -239,7 +239,7 @@ fn cookie_only_hrr_keeps_ch1_key_shares() {
         &[NamedGroup::X25519],
         &[],
     ] {
-        let mut crng = HmacDrbg::<Sha256>::fixed(b"cookie-hrr-client", b"nonce", &[]);
+        let mut crng = crate::test_util::drbg(b"cookie-hrr-client", b"nonce");
         let mut config = client_config(RootCertStore::new());
         let known = |g: &NamedGroup| crate::tls::NamedGroup::from_wire(*g).unwrap();
         if shares.contains(&NamedGroup::SECP384R1MLKEM1024) {
@@ -291,8 +291,8 @@ fn independent_keys(both: [NamedGroup; 2]) {
         let (server_config, cert_der) = rsa_server();
         let mut roots = RootCertStore::new();
         roots.add_der(cert_der).unwrap();
-        let mut crng = HmacDrbg::<Sha256>::fixed(b"x25519-twice", b"nonce", &[]);
-        let srng = HmacDrbg::<Sha256>::fixed(b"x25519-twice-s", b"nonce", &[]);
+        let mut crng = crate::test_util::drbg(b"x25519-twice", b"nonce");
+        let srng = crate::test_util::drbg(b"x25519-twice-s", b"nonce");
         let mut client = ClientConnection::new_with_offer_partial_shares(
             client_config(roots),
             loopback(),
@@ -321,7 +321,7 @@ fn independent_keys(both: [NamedGroup; 2]) {
         assert!(!client.holds_ephemeral_keys());
     }
     // Nor are they the same within one hello.
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"x25519-both", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"x25519-both", b"nonce");
     let mut client = ClientConnection::new_with_offer(
         client_config(RootCertStore::new()),
         loopback(),
@@ -341,8 +341,8 @@ fn the_default_client_answers_a_retry_for_every_group_it_did_not_share() {
         let (server_config, cert_der) = rsa_server();
         let mut roots = RootCertStore::new();
         roots.add_der(cert_der).unwrap();
-        let mut crng = HmacDrbg::<Sha256>::fixed(b"unshared-c", b"nonce", &[]);
-        let srng = HmacDrbg::<Sha256>::fixed(b"unshared-s", b"nonce", &[]);
+        let mut crng = crate::test_util::drbg(b"unshared-c", b"nonce");
+        let srng = crate::test_util::drbg(b"unshared-s", b"nonce");
         let mut client =
             ClientConnection::new(client_config(roots), loopback(), &mut crng).unwrap();
         let mut server = ServerConnection::new(server_config.with_groups(alloc::vec![group]), srng);
@@ -364,7 +364,7 @@ fn rejects_tls12_server_hello_after_hello_retry_request() {
     let (_server_config, cert_der) = rsa_server();
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"hrr-then-12-client", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"hrr-then-12-client", b"nonce");
     let mut config = client_config(roots);
     config = config.spanning();
     let mut client = ClientConnection::new(config, loopback(), &mut crng).unwrap();
@@ -404,8 +404,8 @@ fn hello_retry_request_loopback() {
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
 
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"hrr-loop-client", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::fixed(b"hrr-loop-server", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"hrr-loop-client", b"nonce");
+    let srng = crate::test_util::drbg(b"hrr-loop-server", b"nonce");
 
     // Advertise X25519 and SECP384R1, ship a key_share only for X25519.
     let mut client = ClientConnection::new_with_offer_partial_shares(
@@ -449,11 +449,11 @@ fn hello_retry_request_immutability_violation() {
     use crate::tls::codec::{ClientHello, ExtensionType, ReadCursor, read_handshake};
 
     let (server_config, _cert_der) = rsa_server();
-    let srng = HmacDrbg::<Sha256>::fixed(b"hrr-imm-server", b"nonce", &[]);
+    let srng = crate::test_util::drbg(b"hrr-imm-server", b"nonce");
     let mut server = ServerConnection::new(server_config, srng);
 
     // Build an honest client just to harvest a valid CH1.
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"hrr-imm-client", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"hrr-imm-client", b"nonce");
     let mut roots = RootCertStore::new();
     roots.add_der(_cert_der).unwrap();
     let mut client = ClientConnection::new_with_offer_partial_shares(
@@ -515,7 +515,7 @@ fn client_rejects_hrr_selecting_an_already_shared_group() {
     let (_server_config, cert_der) = rsa_server();
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"hrr-shared-c", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"hrr-shared-c", b"nonce");
     // Shares for both offered groups.
     let mut client = ClientConnection::new_with_offer(
         client_config(roots),
@@ -713,8 +713,8 @@ fn compatibility_ccs_follows_the_first_server_message() {
         let (server_config, cert_der) = rsa_server();
         let mut roots = RootCertStore::new();
         roots.add_der(cert_der).unwrap();
-        let mut crng = HmacDrbg::<Sha256>::fixed(b"ccs-order-c", b"nonce", &[]);
-        let srng = HmacDrbg::<Sha256>::fixed(b"ccs-order-s", b"nonce", &[]);
+        let mut crng = crate::test_util::drbg(b"ccs-order-c", b"nonce");
+        let srng = crate::test_util::drbg(b"ccs-order-s", b"nonce");
         let mut client = ClientConnection::new_with_offer_partial_shares(
             client_config(roots),
             loopback(),

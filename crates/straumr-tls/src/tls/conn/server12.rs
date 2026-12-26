@@ -1165,8 +1165,6 @@ impl<R: RngCore + crate::rng::CryptoRng> Engine12 for ServerConnection12<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hash::Sha256;
-    use crate::rng::HmacDrbg;
     use crate::tls::codec::write_record;
     use crate::tls::codec::{CipherSuite, ClientHello, ServerHello, hs_type, read_record};
     use crate::tls::refusal::expect::*;
@@ -1230,7 +1228,7 @@ mod tests {
     #[test]
     fn server12_caps_handshake_reassembly() {
         let cfg = test_rsa_server_config();
-        let rng = HmacDrbg::<Sha256>::fixed(b"s12-reasm", b"nonce", &[]);
+        let rng = crate::test_util::drbg(b"s12-reasm", b"nonce");
         let mut s = ServerConnection12::new(cfg, rng);
 
         // First fragment: a handshake header claiming a ~16 MiB Certificate
@@ -1282,11 +1280,11 @@ mod tests {
     #[test]
     fn server12_rejects_no_overlap_suite() {
         let cfg = test_rsa_server_config();
-        let rng = HmacDrbg::<Sha256>::fixed(b"s12-bad", b"nonce", &[]);
+        let rng = crate::test_util::drbg(b"s12-bad", b"nonce");
         let mut s = ServerConnection12::new(cfg, rng);
 
         // Build a synthetic CH that lists only TLS_NULL_WITH_NULL_NULL.
-        let mut crng = HmacDrbg::<Sha256>::fixed(b"s12-bad-c", b"nonce", &[]);
+        let mut crng = crate::test_util::drbg(b"s12-bad-c", b"nonce");
         let mut random = [0u8; 32];
         crng.try_fill_bytes(&mut random).unwrap();
         let ch = ClientHello {
@@ -1333,7 +1331,7 @@ mod tests {
                 extensions,
             }
             .encode();
-            let rng = HmacDrbg::<Sha256>::fixed(b"ec-formats", b"nonce", &[]);
+            let rng = crate::test_util::drbg(b"ec-formats", b"nonce");
             let mut server = ServerConnection12::new(test_rsa_server_config(), rng);
             server.on_client_hello(hs_type::CLIENT_HELLO, &raw[4..], &raw)?;
             Ok::<_, Error>(server.peer_formats)
@@ -1354,10 +1352,10 @@ mod tests {
     #[test]
     fn server12_requires_signature_algorithms() {
         let cfg = test_rsa_server_config();
-        let rng = HmacDrbg::<Sha256>::fixed(b"s12-nosig", b"nonce", &[]);
+        let rng = crate::test_util::drbg(b"s12-nosig", b"nonce");
         let mut s = ServerConnection12::new(cfg, rng);
 
-        let mut crng = HmacDrbg::<Sha256>::fixed(b"s12-nosig-c", b"nonce", &[]);
+        let mut crng = crate::test_util::drbg(b"s12-nosig-c", b"nonce");
         let mut random = [0u8; 32];
         crng.try_fill_bytes(&mut random).unwrap();
         let ch = ClientHello {
@@ -1397,10 +1395,10 @@ mod tests {
     #[test]
     fn server12_rejects_client_without_extended_master_secret_by_default() {
         let cfg = test_rsa_server_config();
-        let rng = HmacDrbg::<Sha256>::fixed(b"s12-noems", b"nonce", &[]);
+        let rng = crate::test_util::drbg(b"s12-noems", b"nonce");
         let mut s = ServerConnection12::new(cfg, rng);
 
-        let mut crng = HmacDrbg::<Sha256>::fixed(b"s12-noems-c", b"nonce", &[]);
+        let mut crng = crate::test_util::drbg(b"s12-noems-c", b"nonce");
         let mut random = [0u8; 32];
         crng.try_fill_bytes(&mut random).unwrap();
         let ch = ClientHello {
@@ -1438,10 +1436,10 @@ mod tests {
     fn server12_accepts_no_ems_when_requirement_disabled() {
         let cfg =
             test_rsa_server_config().configure(|opts| opts.require_extended_master_secret = false);
-        let rng = HmacDrbg::<Sha256>::fixed(b"s12-noems-ok", b"nonce", &[]);
+        let rng = crate::test_util::drbg(b"s12-noems-ok", b"nonce");
         let mut s = ServerConnection12::new(cfg, rng);
 
-        let mut crng = HmacDrbg::<Sha256>::fixed(b"s12-noems-ok-c", b"nonce", &[]);
+        let mut crng = crate::test_util::drbg(b"s12-noems-ok-c", b"nonce");
         let mut random = [0u8; 32];
         crng.try_fill_bytes(&mut random).unwrap();
         let ch = ClientHello {
@@ -1481,7 +1479,7 @@ mod tests {
         // A legacy TLS 1.2 ClientHello (no supported_versions), reused for both
         // server variants.
         let build_ch = || {
-            let mut crng = HmacDrbg::<Sha256>::fixed(b"s12-dgrd-c", b"nonce", &[]);
+            let mut crng = crate::test_util::drbg(b"s12-dgrd-c", b"nonce");
             let mut random = [0u8; 32];
             crng.try_fill_bytes(&mut random).unwrap();
             let ch = ClientHello {
@@ -1511,7 +1509,7 @@ mod tests {
 
         let server_random = |supports_tls13: bool| -> [u8; 32] {
             let cfg = test_rsa_server_config().with_supports_tls13(supports_tls13);
-            let rng = HmacDrbg::<Sha256>::fixed(b"s12-dgrd", b"nonce", &[]);
+            let rng = crate::test_util::drbg(b"s12-dgrd", b"nonce");
             let mut s = ServerConnection12::new(cfg, rng);
             s.read_tls(&build_ch());
             s.process_new_packets().unwrap();
@@ -1533,10 +1531,10 @@ mod tests {
     #[test]
     fn server12_emits_full_server_flight() {
         let cfg = test_rsa_server_config();
-        let rng = HmacDrbg::<Sha256>::fixed(b"s12-flight", b"nonce", &[]);
+        let rng = crate::test_util::drbg(b"s12-flight", b"nonce");
         let mut s = ServerConnection12::new(cfg, rng);
 
-        let mut crng = HmacDrbg::<Sha256>::fixed(b"s12-flight-c", b"nonce", &[]);
+        let mut crng = crate::test_util::drbg(b"s12-flight-c", b"nonce");
         let mut random = [0u8; 32];
         crng.try_fill_bytes(&mut random).unwrap();
         let ch = ClientHello {
@@ -1596,7 +1594,7 @@ mod tests {
     #[test]
     fn server12_rejects_empty_handshake_fragment() {
         let cfg = test_rsa_server_config();
-        let rng = HmacDrbg::<Sha256>::fixed(b"s12-empty-hs", b"nonce", &[]);
+        let rng = crate::test_util::drbg(b"s12-empty-hs", b"nonce");
         let mut s = ServerConnection12::new(cfg, rng);
         let mut rec = Vec::new();
         write_record(
@@ -1680,7 +1678,7 @@ mod tests {
         let server_cfg = test_rsa_server_config()
             .configure(|opts| opts.client_auth = Some(crate::tls::ClientAuth::new(roots, true)))
             .configure(|opts| opts.verification_time = Some(Time::utc(2026, 1, 1, 0, 0, 0)));
-        let rng = HmacDrbg::<Sha256>::fixed(b"f1-s12", b"nonce", &[]);
+        let rng = crate::test_util::drbg(b"f1-s12", b"nonce");
         let mut s = ServerConnection12::new(server_cfg, rng);
         s.state = State::WaitClientCertificate;
 
@@ -1723,7 +1721,7 @@ mod tests {
         let server_cfg = test_rsa_server_config()
             .configure(|opts| opts.client_auth = Some(crate::tls::ClientAuth::new(roots, true)))
             .configure(|opts| opts.verification_time = Some(Time::utc(2026, 1, 1, 0, 0, 0)));
-        let rng = HmacDrbg::<Sha256>::fixed(b"f1-s12-ok", b"nonce", &[]);
+        let rng = crate::test_util::drbg(b"f1-s12-ok", b"nonce");
         let mut s = ServerConnection12::new(server_cfg, rng);
         s.state = State::WaitClientCertificate;
 
@@ -1739,10 +1737,10 @@ mod tests {
     #[test]
     fn server12_rejects_oversized_session_id() {
         let cfg = test_rsa_server_config();
-        let rng = HmacDrbg::<Sha256>::fixed(b"s12-sid", b"nonce", &[]);
+        let rng = crate::test_util::drbg(b"s12-sid", b"nonce");
         let mut s = ServerConnection12::new(cfg, rng);
 
-        let mut crng = HmacDrbg::<Sha256>::fixed(b"s12-sid-c", b"nonce", &[]);
+        let mut crng = crate::test_util::drbg(b"s12-sid-c", b"nonce");
         let mut random = [0u8; 32];
         crng.try_fill_bytes(&mut random).unwrap();
         let ch = ClientHello {
@@ -1776,7 +1774,7 @@ mod tests {
     #[test]
     fn server12_clamps_record_size_limit_above_protocol_max() {
         fn hello_with_limit(limit: u16) -> Vec<u8> {
-            let mut crng = HmacDrbg::<Sha256>::fixed(b"s12-rsl-c", b"nonce", &[]);
+            let mut crng = crate::test_util::drbg(b"s12-rsl-c", b"nonce");
             let mut random = [0u8; 32];
             crng.try_fill_bytes(&mut random).unwrap();
             let ch = ClientHello {
@@ -1805,14 +1803,14 @@ mod tests {
         }
 
         let cfg = test_rsa_server_config();
-        let rng = HmacDrbg::<Sha256>::fixed(b"s12-rsl", b"nonce", &[]);
+        let rng = crate::test_util::drbg(b"s12-rsl", b"nonce");
         let mut s = ServerConnection12::new(cfg, rng);
         s.read_tls(&hello_with_limit(65535));
         assert!(s.process_new_packets().is_ok());
         assert!(s.peer_offered_record_size_limit);
 
         let cfg = test_rsa_server_config();
-        let rng = HmacDrbg::<Sha256>::fixed(b"s12-rsl", b"nonce", &[]);
+        let rng = crate::test_util::drbg(b"s12-rsl", b"nonce");
         let mut s = ServerConnection12::new(cfg, rng);
         s.read_tls(&hello_with_limit(63));
         assert!(matches!(

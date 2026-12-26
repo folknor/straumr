@@ -326,8 +326,6 @@ impl X25519PrivateKey {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hash::Sha256;
-    use crate::rng::HmacDrbg;
 
     /// The AVX-512 IFMA ladder returns exactly the portable ladder's
     /// projective `(x₂, z₂)` (same formulas, so the same residues) on edge
@@ -352,7 +350,7 @@ mod tests {
         us[6] = hex32("e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800");
         us[7] = hex32("5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157");
         us[8] = BASE_POINT;
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"x25519-ifma-differential", b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(b"x25519-ifma-differential", b"nonce");
         for u in &mut us[9..] {
             rng.try_fill_bytes(u).unwrap();
         }
@@ -376,7 +374,7 @@ mod tests {
     }
 
     fn hex32(s: &str) -> [u8; 32] {
-        crate::test_util::from_hex(s)
+        straumr_test_support::from_hex(s)
     }
 
     #[test]
@@ -393,7 +391,7 @@ mod tests {
         );
         assert_eq!(
             sk.to_pkcs8_der(),
-            crate::test_util::from_hex_vec(
+            straumr_test_support::from_hex_vec(
                 "302e020100300506032b656e0422042010dbbc3b9575afd7d5467783ae6d12c9beabe17a6463b0002594aa048a704940"
             )
         );
@@ -584,7 +582,7 @@ mod tests {
     #[test]
     fn base_comb_matches_ladder() {
         let mut st = 0x25519_u64;
-        let mut next = || crate::hash::test_rng::splitmix64(&mut st);
+        let mut next = || straumr_test_support::random::splitmix64(&mut st);
         let mut cases = [[0u8; 32]; 68];
         cases[1] = [0xff; 32];
         cases[2][0] = 7;
@@ -609,7 +607,7 @@ mod tests {
 
     #[test]
     fn generated_keys_agree() {
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"x25519", b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(b"x25519", b"nonce");
         let a = X25519PrivateKey::try_generate(&mut rng).unwrap();
         let b = X25519PrivateKey::try_generate(&mut rng).unwrap();
         assert_eq!(

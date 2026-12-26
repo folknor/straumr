@@ -8,8 +8,8 @@ fn tls_exporter_refused_before_handshake_complete() {
     let (server_config, cert_der) = rsa_server();
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"exp-early-c", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::fixed(b"exp-early-s", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"exp-early-c", b"nonce");
+    let srng = crate::test_util::drbg(b"exp-early-s", b"nonce");
     let mut client = ClientConnection::new(client_config(roots), loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
     let mut out = [0u8; 32];
@@ -58,8 +58,8 @@ fn tls_exporter_agrees_both_sides() {
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
 
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"exp-client", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::fixed(b"exp-server", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"exp-client", b"nonce");
+    let srng = crate::test_util::drbg(b"exp-server", b"nonce");
     let mut client = ClientConnection::new(client_config(roots), loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
 
@@ -93,8 +93,8 @@ fn tls12_exporter_agrees_both_sides() {
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
 
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"loopback12-exp-c", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::fixed(b"loopback12-exp-s", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"loopback12-exp-c", b"nonce");
+    let srng = crate::test_util::drbg(b"loopback12-exp-s", b"nonce");
     let mut client = ClientConnection12::new_with_offer(
         client_config12(roots),
         loopback(),

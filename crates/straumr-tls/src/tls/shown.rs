@@ -144,7 +144,7 @@ mod tests {
     }
 
     fn ecdsa(curve: CurveId, seed: &[u8]) -> SigningKey {
-        let mut rng = crate::rng::HmacDrbg::<crate::hash::Sha256>::fixed(seed, b"shown", &[]);
+        let mut rng = crate::test_util::drbg(seed, b"shown");
         SigningKey::Ecdsa(BoxedEcdsaPrivateKey::try_generate(curve, &mut rng).unwrap())
     }
 

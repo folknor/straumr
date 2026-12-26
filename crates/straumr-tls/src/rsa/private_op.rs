@@ -294,9 +294,9 @@ impl Drop for BlindingLock<'_> {
     }
 }
 
-// Used only by the `boxed` tests, which share their `der` gate.
-#[cfg(test)]
+#[cfg(any(test, straumr_probe))]
 impl BlindingCache {
+    #[cfg(test)]
     pub(super) fn allocated(&self) -> bool {
         self.words.get().is_some()
     }
@@ -305,6 +305,42 @@ impl BlindingCache {
     pub(super) fn uses_left(&self) -> u32 {
         self.uses_left.load(Ordering::SeqCst)
     }
+}
+
+/// Signs with two copies of `key` and returns what `sign` made of each. The
+/// copies are alike in all that could tell their signatures apart, so whoever
+/// draws nothing fresh for the blinding blinds both alike.
+///
+/// # Panics
+/// Unless each signature took one blinding pair, the first of a new walk, and
+/// the pairs differ.
+#[cfg(any(test, straumr_probe))]
+pub fn assert_fresh_blinding<R>(
+    key: &BoxedRsaPrivateKey,
+    mut sign: impl FnMut(&BoxedRsaPrivateKey) -> R,
+) -> [R; 2] {
+    let copies = [key.clone(), key.clone()];
+    let counters = copies
+        .each_ref()
+        .map(|copy| copy.blind_counter.load(Ordering::SeqCst));
+    assert_eq!(counters[0], counters[1], "the copies count alike");
+    assert!(copies.iter().all(|copy| copy.blind_cache.uses_left() == 0));
+
+    let made = copies.each_ref().map(&mut sign);
+    // The next pair of a walk is a function of the one that was used.
+    let next = copies.each_ref().map(|copy| {
+        assert_eq!(
+            copy.blind_cache.uses_left(),
+            REFRESH_INTERVAL - 1,
+            "one signature by each copy"
+        );
+        copy.blind_cache
+            .take(&copy.public.mont, 0, || None)
+            .expect("nobody else has the copy")
+    });
+    // Not `assert_ne!`, which would print them.
+    assert!(next[0] != next[1], "both signatures were blinded alike");
+    made
 }
 
 impl Drop for BlindingCache {

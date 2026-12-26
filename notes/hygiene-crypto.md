@@ -502,16 +502,3 @@ validation in the type. A larger change; I note it because three findings come f
 it.
 
 Bench: COVERED - `brokkr bench signature --key ecdsa-p256,ecdsa-p384 --op sign,verify,keygen`, kv.us_per_op, and kv.allocations_per_op with `--build allocations`; `brokkr bench key-load --key ecdsa-p256,ecdsa-p384`, wall and the same allocations, for the import.
-
-## CRY-082 - `CPU.md` says nothing about the padding scan among its secret-dependent work
-
-*Met while moving the scan into `ct`; paths relative to `crates/straumr-tls/`.*
-
-The section "Secret-dependent work" of `CPU.md` lists what the crate claims about control flow and memory access on
-secrets, tag comparisons among them. The search that strips the zero padding of a TLS 1.3 record, `ct::last_nonzero`, is
-not there, although its doc comment promises that the time does not show how much of the buffer is padding and asks
-for the machine code to be looked at before a change.
-
-Move: a sentence in that section.
-
-Bench: N/A

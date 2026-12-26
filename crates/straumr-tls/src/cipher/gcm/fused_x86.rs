@@ -296,10 +296,8 @@ fn gcm_kernel<V: Lanes, S: Schedule, const ENC: bool>(
         }
         let mut out = [0u8; 16];
         cpu::to_array(&mut out, a);
-        #[cfg(test)]
-        if !buf.is_empty() {
-            COMPLETED.set(Some((V::L, buf.len() / 16)));
-        }
+        #[cfg(any(test, straumr_probe))]
+        completed::<V, ENC>(buf.len() / 16);
         u128::from_le_bytes(out)
     }
 }
@@ -349,15 +347,139 @@ pub(super) fn gcm_crypt<S: Schedule>(
     }
 }
 
-#[cfg(test)]
-std::thread_local! {
-    static COMPLETED: core::cell::Cell<Option<(usize,usize)>> = const {core::cell::Cell::new(None)};
+/// The nonempty runs of the kernel that one tier completed in one direction,
+/// and their blocks together.
+#[cfg(any(test, straumr_probe))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Completions {
+    runs: usize,
+    blocks: usize,
 }
 
-/// TLS records of both versions go through the fused kernel of the tier each
-/// capability level has, seal and open, whole.
+#[cfg(any(test, straumr_probe))]
+std::thread_local! {
+    /// By [`slot`].
+    static COMPLETED: core::cell::Cell<[Completions; 6]> =
+        const { core::cell::Cell::new([Completions { runs: 0, blocks: 0 }; 6]) };
+    static OBSERVED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// Where [`COMPLETED`] counts a tier of `lanes` blocks per vector.
+#[cfg(any(test, straumr_probe))]
+const fn slot(lanes: usize, encrypt: bool) -> usize {
+    let tier = match lanes {
+        1 => 0,
+        2 => 2,
+        4 => 4,
+        _ => panic!("no such tier"),
+    };
+    tier + encrypt as usize
+}
+
+/// Counts what a kernel has done. An open has not armed its rollback yet when
+/// this runs, so nothing here may panic or allocate.
+#[cfg(any(test, straumr_probe))]
+#[inline(always)]
+fn completed<V: Lanes, const ENC: bool>(blocks: usize) {
+    if blocks > 0 {
+        let mut all = COMPLETED.get();
+        let one = &mut all[const { slot(V::L, ENC) }];
+        one.runs = one.runs.saturating_add(1);
+        one.blocks = one.blocks.saturating_add(blocks);
+        COMPLETED.set(all);
+    }
+}
+
+/// Compares what the stitched GCM kernels did with what one record needs of
+/// them.
+#[cfg(any(test, straumr_probe))]
+#[derive(Default)]
+pub struct GcmBlocks {
+    checks: core::cell::Cell<usize>,
+}
+
+#[cfg(any(test, straumr_probe))]
+impl GcmBlocks {
+    /// Runs `op`, which has to seal one message of `blocks` whole blocks and
+    /// may do nothing else with AES-GCM.
+    ///
+    /// # Panics
+    /// Unless the kernel of the widest tier this CPU has now encrypted exactly
+    /// that many blocks in one run and no other kernel did anything, or none
+    /// did where there is no tier. Also if `op` observes for itself.
+    pub fn seal<R>(&self, blocks: usize, op: impl FnOnce() -> R) -> R {
+        self.observe(true, blocks, op)
+    }
+
+    /// As [`seal`](Self::seal), for opening one message.
+    ///
+    /// # Panics
+    /// As [`seal`](Self::seal).
+    pub fn open<R>(&self, blocks: usize, op: impl FnOnce() -> R) -> R {
+        self.observe(false, blocks, op)
+    }
+
+    fn observe<R>(&self, encrypt: bool, blocks: usize, op: impl FnOnce() -> R) -> R {
+        struct Stop;
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                COMPLETED.take();
+                OBSERVED.set(false);
+            }
+        }
+        assert!(!OBSERVED.get(), "an observation within another");
+        let mut expected = [Completions::default(); 6];
+        let lanes = crate::cpu::levels::uncounted(Tier::get).map(|tier| match tier {
+            Tier::Xmm(_) => Xmm::L,
+            Tier::Ymm(_) => Ymm::L,
+            Tier::Zmm(_) => Zmm::L,
+        });
+        if let Some(lanes) = lanes {
+            expected[slot(lanes, encrypt)] = Completions { runs: 1, blocks };
+        }
+        OBSERVED.set(true);
+        COMPLETED.take();
+        let stop = Stop;
+        let result = op();
+        let done = COMPLETED.get();
+        drop(stop);
+        assert_eq!(
+            done, expected,
+            "by tier, each opening before sealing (encrypt: {encrypt}, lanes: {lanes:?})"
+        );
+        self.checks.set(self.checks.get() + 1);
+        result
+    }
+
+    /// Fails unless there have been exactly `checks` observations.
+    fn assert_checks(&self, what: &str, checks: usize) {
+        assert_eq!(self.checks.get(), checks, "{what}: completed observations");
+    }
+}
+
+/// Runs `suite` as if this were each of the CPUs it can stand in for. The suite
+/// makes its keys itself and takes each AES-GCM operation through the
+/// [`GcmBlocks`] it is given, `checks` of them in every run.
+///
+/// # Panics
+/// If a run completes another number of observations, or none was asked for.
+#[cfg(straumr_probe)]
+pub fn gcm_at_every_level(what: &str, checks: usize, suite: impl Fn(&GcmBlocks)) {
+    assert!(checks > 0, "{what}: a suite without a check shows nothing");
+    crate::cpu::levels::probe_every_level(what, || {
+        let blocks = GcmBlocks::default();
+        suite(&blocks);
+        blocks.assert_checks(what, checks);
+    });
+}
+
+/// A message as long as the largest TLS record goes through the stitched kernel
+/// of the tier each capability level has, sealed and opened, whole, and so do
+/// the whole blocks of one that ends within a block.
 #[test]
-fn tls_gcm_dispatch() {
+fn a_long_message_takes_the_stitched_kernel_of_each_level() {
+    use crate::cipher::{Aead, AeadAlgorithm, AeadKey, Nonce96};
+
     // The run on a real Sandy Bridge says so: the host itself must be one, and
     // the build must not have had the instructions to begin with.
     if crate::cpu::expect_xmm() {
@@ -370,55 +492,60 @@ fn tls_gcm_dispatch() {
         assert!(matches!(Tier::get(), Some(Tier::Xmm(_))));
     }
 
-    crate::cpu::levels::at_every_level("tls gcm", tls_records_use_the_fused_kernel);
+    crate::cpu::levels::at_every_level("stitched gcm", || {
+        let blocks = GcmBlocks::default();
+        for algorithm in [AeadAlgorithm::Aes128Gcm, AeadAlgorithm::Aes256Gcm] {
+            for len in [16384, 16385] {
+                let mut key = AeadKey::zeroed(algorithm);
+                key.bytes_mut().fill(1);
+                let (nonce, plain) = (Nonce96([2; 12]), alloc::vec![42; len]);
+                let mut buffer = plain.clone();
+                // Two keys, as the two ends of a connection have.
+                let tag = blocks
+                    .seal(1024, || Aead::new(&key).seal(nonce, b"header", &mut buffer))
+                    .unwrap();
+                blocks
+                    .open(1024, || {
+                        Aead::new(&key).open(nonce, b"header", &mut buffer, &tag)
+                    })
+                    .unwrap();
+                assert!(buffer == plain, "{algorithm:?} {len}");
+            }
+        }
+        blocks.assert_checks("stitched gcm", 8);
+    });
 }
 
-#[cfg(test)]
-fn tls_records_use_the_fused_kernel() {
-    use crate::cipher::{AeadAlgorithm, AeadKey};
-    use crate::tls::{
-        ContentType,
-        crypto::{AeadAlg, HashAlg, RecordCrypter, Secret, aead12::RecordCrypter12},
+/// An observation fails for a wrong number of blocks, for the other direction
+/// and within another one, and is over after a panic.
+#[test]
+fn an_observation_sees_what_did_not_happen() {
+    use crate::cipher::{Aead, AeadAlgorithm, AeadKey, Nonce96};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let blocks = GcmBlocks::default();
+    let fails = |f: &dyn Fn()| catch_unwind(AssertUnwindSafe(f)).is_err();
+    let seal = |len: usize| {
+        let key = AeadKey::zeroed(AeadAlgorithm::Aes128Gcm);
+        Aead::new(&key)
+            .seal(Nonce96([2; 12]), b"", &mut alloc::vec![0; len])
+            .unwrap();
     };
-    let data = [42; 16384];
-    let alg = AeadAlg::Aes128Gcm;
-    let mut wire = alloc::vec::Vec::new();
-    let lanes = |t| match t {
-        Tier::Xmm(_) => Xmm::L,
-        Tier::Ymm(_) => Ymm::L,
-        Tier::Zmm(_) => Zmm::L,
-    };
-    let expected = Tier::get().map(|t| (lanes(t), data.len() / 16));
-    macro_rules! exchange {
-        ($ctor:expr) => {{
-            let mut enc = $ctor;
-            let mut dec = $ctor;
-            wire.clear();
-            COMPLETED.set(None);
-            enc.encrypt_into(ContentType::ApplicationData, &data, &mut wire)
-                .unwrap();
-            assert_eq!(COMPLETED.take(), expected);
-            let (_, plain) = dec
-                .decrypt(wire[..5].try_into().unwrap(), &wire[5..])
-                .unwrap();
-            assert_eq!(plain, data);
-            assert_eq!(COMPLETED.take(), expected);
-        }};
-    }
-    let key = || {
-        let mut key = AeadKey::zeroed(AeadAlgorithm::Aes128Gcm);
-        key.bytes_mut().fill(1);
-        key
-    };
-    exchange!(RecordCrypter12::new(key(), &[2; 4]));
-    exchange!(RecordCrypter::new(
-        HashAlg::Sha256,
-        alg,
-        &Secret::new(&[3; 32])
+    let entered = core::cell::Cell::new(false);
+    assert!(fails(
+        &|| blocks.seal(1, || blocks.seal(1, || entered.set(true)))
     ));
-    std::eprintln!(
-        "TLS 1.2 and 1.3 seal/open completed {:?}, lanes and full blocks {:?}",
-        Tier::get(),
-        expected
-    );
+    assert!(!entered.get());
+    if Tier::get().is_some() {
+        assert!(fails(&|| blocks.seal(1023, || seal(16384))));
+        assert!(fails(&|| blocks.open(1024, || seal(16384))));
+        assert!(fails(&|| blocks.seal(1024, || ())));
+        assert!(fails(&|| blocks.seal(1024, || {
+            seal(8192);
+            seal(8192);
+        })));
+    }
+    blocks.assert_checks("failed observations", 0);
+    blocks.seal(1024, || seal(16384));
+    blocks.assert_checks("one observation", 1);
 }

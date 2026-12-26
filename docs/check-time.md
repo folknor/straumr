@@ -26,6 +26,9 @@ or a slow test in a library's unit tests.
   The TLS unit tests run their known answers at every CPU capability level
   themselves, once per distinct dispatch. Two filtered lanes check that the
   process-wide mask reaches the detector.
+- **What the TLS layers get from the cryptography below them** can only be seen in a
+  build with `--cfg straumr_probe`. Three lanes run the few tests of it, one with the
+  CPU as it is and two masked. They share one build, with a target directory of its own.
 - **Local test defaults.** An unqualified `brokkr test` selects
   `straumr-server`. The dev profile optimizes dependencies at level 2, and
   `straumr-tls` at level 1, to reduce test execution time. Its tests run

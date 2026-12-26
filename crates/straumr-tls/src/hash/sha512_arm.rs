@@ -183,7 +183,7 @@ mod tests {
         let mut s = 0x0123_4567_89ab_cdefu64;
         for _ in 0..1000 {
             check(core::array::from_fn(|_| {
-                crate::hash::test_rng::xorshift(&mut s)
+                straumr_test_support::random::xorshift(&mut s)
             }));
         }
     }

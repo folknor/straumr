@@ -473,8 +473,7 @@ mod tests {
         x.zeroize();
         assert_eq!(x.0, [0u64; 5]);
     }
-    use crate::hash::Sha256;
-    use crate::rng::{HmacDrbg, RngCore};
+    use crate::rng::RngCore;
 
     /// The generic saturated Montgomery field used as the differential
     /// oracle: an entirely independent code path (`bignum::MontModulus`)
@@ -569,7 +568,7 @@ mod tests {
     #[test]
     fn differential_vs_montgomery_oracle() {
         let o = Oracle::new();
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"fe51-differential", b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(b"fe51-differential", b"nonce");
 
         let edges = edge_values();
         let mut values = [[0u8; 32]; 74];
@@ -670,7 +669,7 @@ mod tests {
     #[test]
     fn lazy_bounds_differential() {
         let o = Oracle::new();
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"fe51-lazy-bounds", b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(b"fe51-lazy-bounds", b"nonce");
         let mut rand_below = |bits: u32| -> [u64; 5] {
             let mut l = [0u64; 5];
             for v in &mut l {

@@ -1087,7 +1087,7 @@ mod tests {
         assert_ne!(got, [0, 0, 0, 0, 0, 0, 0, 1]);
     }
 
-    use crate::hash::test_rng::splitmix64;
+    use straumr_test_support::random::splitmix64;
 
     #[test]
     fn mont_sqr_matches_mont_mul() {

@@ -599,7 +599,6 @@ mod tests {
     use super::*;
     use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
     use crate::keys::AnyPublicKey;
-    use crate::rng::HmacDrbg;
     use crate::test_util::rsa_test_key_a;
     use crate::x509::extension;
     use crate::x509::{CertSigner, Certificate, DistinguishedName, GeneralName, Time, Validity};
@@ -620,7 +619,7 @@ mod tests {
     }
 
     fn make_test_log(seed: &[u8]) -> TestLog {
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"ct-log", seed, &[]);
+        let mut rng = crate::test_util::drbg(b"ct-log", seed);
         let sk = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let spki = AnyPublicKey::Ecdsa(sk.public_key()).to_spki_der();
         let log = CtLog::from_spki_der(&spki);

@@ -970,14 +970,13 @@ mod tests {
         leaf_sans: &[crate::x509::GeneralName],
     ) -> (Certificate, Certificate, Certificate) {
         use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
-        use crate::rng::HmacDrbg;
         use crate::x509::{
             CertSigner, DistinguishedName, Extension, GeneralName, KeyUsageBits,
             extension::{basic_constraints, extended_key_usage, key_usage, subject_alt_name},
         };
 
         let _ = GeneralName::Dns; // silence unused-import warning if no DNS SAN
-        let mut rng = HmacDrbg::<crate::hash::Sha256>::fixed(b"nc-chain", b"n", &[]);
+        let mut rng = crate::test_util::drbg(b"nc-chain", b"n");
         let root_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let int_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let leaf_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
@@ -1337,7 +1336,6 @@ mod tests {
         leaf_san: &str,
     ) -> (Certificate, Certificate, Certificate, Certificate) {
         use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
-        use crate::rng::HmacDrbg;
         use crate::x509::{
             CertSigner, GeneralName, KeyUsageBits,
             extension::{
@@ -1346,7 +1344,7 @@ mod tests {
             },
         };
 
-        let mut rng = HmacDrbg::<crate::hash::Sha256>::fixed(b"nc-propagate", b"n", &[]);
+        let mut rng = crate::test_util::drbg(b"nc-propagate", b"n");
         let root_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let sub1_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let sub2_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
@@ -1532,13 +1530,12 @@ mod tests {
         leaf_san: &str,
     ) -> (Certificate, Certificate, Certificate) {
         use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
-        use crate::rng::HmacDrbg;
         use crate::x509::{
             CertSigner, Extension, GeneralName, KeyUsageBits,
             extension::{basic_constraints, extended_key_usage, key_usage, subject_alt_name},
         };
 
-        let mut rng = HmacDrbg::<crate::hash::Sha256>::fixed(b"anchor-nc", b"n", &[]);
+        let mut rng = crate::test_util::drbg(b"anchor-nc", b"n");
         let root_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let int_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let leaf_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
@@ -1816,13 +1813,12 @@ mod tests {
         leaf_extra: &[crate::x509::Extension],
     ) -> (Certificate, Certificate, Certificate) {
         use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
-        use crate::rng::HmacDrbg;
         use crate::x509::{
             CertSigner, Extension, KeyUsageBits,
             extension::{basic_constraints, extended_key_usage, key_usage, subject_alt_name},
         };
 
-        let mut rng = HmacDrbg::<crate::hash::Sha256>::fixed(b"nc-forms", b"n", &[]);
+        let mut rng = crate::test_util::drbg(b"nc-forms", b"n");
         let root_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let int_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let leaf_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
@@ -2358,7 +2354,7 @@ mod tests {
         use crate::x509::GeneralName::{Dns, Email};
         use crate::x509::{CertSigner, cert::build_tbs_raw};
         // The key of the intermediate, the second that `build_nc_chain` draws.
-        let mut rng = crate::rng::HmacDrbg::<crate::hash::Sha256>::fixed(b"nc-forms", b"n", &[]);
+        let mut rng = crate::test_util::drbg(b"nc-forms", b"n");
         let mut draw = || BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let (_, int_key) = (draw(), draw());
         let signer = CertSigner::Ecdsa(&int_key);
@@ -3274,7 +3270,6 @@ mod tests {
     #[test]
     fn nc_self_issued_intermediate_is_skipped() {
         use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
-        use crate::rng::HmacDrbg;
         use crate::x509::GeneralName::Dns;
         use crate::x509::{
             CertSigner, KeyUsageBits,
@@ -3283,7 +3278,7 @@ mod tests {
                 subject_alt_name,
             },
         };
-        let mut rng = HmacDrbg::<crate::hash::Sha256>::fixed(b"nc-self-issued", b"n", &[]);
+        let mut rng = crate::test_util::drbg(b"nc-self-issued", b"n");
         let root_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let int_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let int2_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
@@ -3400,9 +3395,8 @@ mod tests {
     #[test]
     fn rollover_and_alternate_issuers_keep_independent_path_state() {
         use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
-        use crate::rng::HmacDrbg;
         use crate::x509::{CertSigner, extension::*};
-        let mut rng = HmacDrbg::<crate::hash::Sha256>::fixed(b"policy-rollover", b"n", &[]);
+        let mut rng = crate::test_util::drbg(b"policy-rollover", b"n");
         let mut key = || BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let root = key();
         let old = key();

@@ -503,7 +503,7 @@ mod tests {
             ),
         ];
         let mut st = 0x9e37_79b9_7f4a_7c15u64;
-        let mut next = || crate::hash::test_rng::xorshift(&mut st);
+        let mut next = || straumr_test_support::random::xorshift(&mut st);
         for n in &orders {
             let one = Uint::<4>::ONE;
             let edges = [

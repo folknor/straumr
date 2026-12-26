@@ -438,7 +438,7 @@ impl BoxedRsaPrivateKey {
     /// # Panics
     /// Panics if `n` is even or zero (the Montgomery precomputation requires
     /// an odd modulus).
-    #[cfg(test)]
+    #[cfg(any(test, straumr_probe))]
     pub(crate) fn from_components(n: BoxedUint, e: BoxedUint, d: BoxedUint) -> Self {
         let public = BoxedRsaPublicKey::from_checked_components(n, e);
         let blind_cache = BlindingCache::new(public.mont.limbs());
@@ -594,6 +594,18 @@ impl BoxedRsaPrivateKey {
         emsa::sign_pkcs1v15::<D, _>(self, msg, &salt, &mut out)?;
         Ok(out)
     }
+}
+
+/// A private key of the modulus and exponent of `public` with a private exponent
+/// that is not theirs, and without primes. No parser makes a key without
+/// primes, and the private operation takes another way with one.
+#[cfg(straumr_probe)]
+pub fn rsa_key_without_primes(public: &BoxedRsaPublicKey) -> BoxedRsaPrivateKey {
+    BoxedRsaPrivateKey::from_components(
+        public.n.clone(),
+        public.e.clone(),
+        BoxedUint::from_u64(12345),
+    )
 }
 
 impl RawPublic for BoxedRsaPublicKey {

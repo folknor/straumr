@@ -319,7 +319,7 @@ fn stitched_body(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::from_hex;
+    use straumr_test_support::from_hex;
 
     // RFC 8439 §2.8.2.
     fn vector() -> ([u8; 32], [u8; 12], [u8; 12], [u8; 114]) {

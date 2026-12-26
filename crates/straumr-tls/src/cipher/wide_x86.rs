@@ -84,7 +84,7 @@ impl Tier {
 }
 
 #[cfg(test)]
-pub(super) use crate::hash::test_rng::fill;
+pub(super) use straumr_test_support::random::fill;
 
 mod sealed {
     pub trait Sealed {}

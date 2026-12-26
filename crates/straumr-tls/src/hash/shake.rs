@@ -63,7 +63,7 @@ shake!(
 mod tests {
     use super::*;
     use crate::hash::XofReader;
-    use crate::test_util::from_hex;
+    use straumr_test_support::from_hex;
 
     // NIST / openssl `shake256 -xoflen 32` of the empty string.
     #[test]
@@ -89,7 +89,7 @@ mod tests {
 
     #[test]
     fn multi_block_squeeze_crosses_rate() {
-        use crate::test_util::from_hex;
+        use straumr_test_support::from_hex;
         // SHAKE128("") past the 168-byte rate (verified against Python hashlib).
         let x = Shake128::new();
         let mut r = x.finalize_xof();

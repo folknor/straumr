@@ -13,8 +13,8 @@ fn record_size_limit_bounds_handshake_records() {
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
 
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"rsl-hs-client", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::fixed(b"rsl-hs-server", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"rsl-hs-client", b"nonce");
+    let srng = crate::test_util::drbg(b"rsl-hs-server", b"nonce");
     let mut client = ClientConnection::new(
         client_config(roots).configure(|opts| {
             opts.record_size_limit = Some(crate::tls::RecordSizeLimit::new(64).unwrap());
@@ -93,8 +93,8 @@ fn record_size_limit_fragments_writes() {
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
 
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"rsl-client", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::fixed(b"rsl-server", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"rsl-client", b"nonce");
+    let srng = crate::test_util::drbg(b"rsl-server", b"nonce");
     let mut client = ClientConnection::new(
         client_config(roots).configure(|opts| {
             opts.record_size_limit = Some(crate::tls::RecordSizeLimit::new(64).unwrap());
@@ -151,8 +151,8 @@ fn server_clamps_record_size_limit_above_protocol_max() {
     let (server_config, cert_der) = rsa_server();
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"rsl-clamp-client", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::fixed(b"rsl-clamp-server", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"rsl-clamp-client", b"nonce");
+    let srng = crate::test_util::drbg(b"rsl-clamp-server", b"nonce");
     let mut client = ClientConnection::new_with_offer(
         {
             let mut cfg = client_config(roots).configure(|opts| {
@@ -213,8 +213,8 @@ fn both_roles_enforce_record_limits_under_handshake_keys() {
     let ee = [8, 0, 0, 8, 0, 6, 0, 28, 0, 2, 0, 64];
     for coalesced in [false, true] {
         let (cfg, _) = rsa_server();
-        let mut crng = HmacDrbg::<Sha256>::fixed(b"limit-client", b"nonce", &[]);
-        let srng = HmacDrbg::<Sha256>::fixed(b"limit-server", b"nonce", &[]);
+        let mut crng = crate::test_util::drbg(b"limit-client", b"nonce");
+        let srng = crate::test_util::drbg(b"limit-server", b"nonce");
         let mut client = ClientConnection::new(
             client_config(RootCertStore::new()).configure(|opts| {
                 opts.record_size_limit = Some(crate::tls::RecordSizeLimit::new(64).unwrap());
@@ -329,8 +329,8 @@ fn rejects_ccs_after_handshake() {
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
 
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"ccs-client", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::fixed(b"ccs-server", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"ccs-client", b"nonce");
+    let srng = crate::test_util::drbg(b"ccs-server", b"nonce");
     let mut client = ClientConnection::new(client_config(roots), loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
 
@@ -359,7 +359,7 @@ fn rejects_ccs_with_bad_body() {
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
 
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"badccs-client", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"badccs-client", b"nonce");
     let mut client = ClientConnection::new(client_config(roots), loopback(), &mut crng).unwrap();
     let _ch1 = client.write_tls();
 
@@ -401,8 +401,8 @@ fn tls12_aead_records_keep_the_tight_bound() {
         let (server_config, cert_der) = rsa_server12();
         let mut roots = RootCertStore::new();
         roots.add_der(cert_der).unwrap();
-        let mut crng = HmacDrbg::<Sha256>::fixed(seed, b"aead-client", &[]);
-        let srng = HmacDrbg::<Sha256>::fixed(seed, b"aead-server", &[]);
+        let mut crng = crate::test_util::drbg(seed, b"aead-client");
+        let srng = crate::test_util::drbg(seed, b"aead-server");
         let mut client = ClientConnection12::new_with_offer(
             client_config12(roots),
             loopback(),
@@ -439,7 +439,7 @@ fn tls12_aead_records_keep_the_tight_bound() {
 fn tls12_rejects_pre_tls12_record_version() {
     // ---- Server side ----
     let (server_config, _cert) = rsa_server12();
-    let srng = HmacDrbg::<Sha256>::fixed(b"badver-s", b"nonce", &[]);
+    let srng = crate::test_util::drbg(b"badver-s", b"nonce");
     let mut server = ServerConnection12::new(server_config, srng);
     // Feed a record with legacy_version = 0x0200.
     let body = [0u8; 8];
@@ -458,7 +458,7 @@ fn tls12_rejects_pre_tls12_record_version() {
     let mut roots = RootCertStore::new();
     let (_cfg, der) = rsa_server12();
     roots.add_der(der).unwrap();
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"badver-c", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"badver-c", b"nonce");
     let mut client =
         ClientConnection12::new(client_config12(roots), loopback(), &mut crng).unwrap();
     let _ = client.write_tls(); // drain CH
@@ -483,8 +483,8 @@ fn tls12_rejects_duplicate_ccs() {
     let (server_config, server_cert_der) = rsa_server12();
     let mut roots = RootCertStore::new();
     roots.add_der(server_cert_der).unwrap();
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"dupccs-c", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::fixed(b"dupccs-s", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"dupccs-c", b"nonce");
+    let srng = crate::test_util::drbg(b"dupccs-s", b"nonce");
     let mut client = ClientConnection12::new_with_offer(
         client_config12(roots),
         loopback(),
@@ -520,12 +520,12 @@ fn tls12_rejects_duplicate_ccs() {
 #[test]
 fn tls12_rejects_ccs_before_cke() {
     let (server_config, _cert_der) = rsa_server12();
-    let srng = HmacDrbg::<Sha256>::fixed(b"earlyccs-s", b"nonce", &[]);
+    let srng = crate::test_util::drbg(b"earlyccs-s", b"nonce");
     let mut server = ServerConnection12::new(server_config, srng);
 
     // Drive a normal CH so the server emits the server flight and is
     // now in `WaitClientKeyExchange`.
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"earlyccs-c", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"earlyccs-c", b"nonce");
     let mut roots = RootCertStore::new();
     let (_cfg, der) = rsa_server12();
     roots.add_der(der).unwrap();
@@ -712,7 +712,7 @@ fn server_rejects_plaintext_bytes_coalesced_behind_client_hello() {
     )
     .unwrap();
 
-    let srng = HmacDrbg::<Sha256>::fixed(b"ch-coalesce-s", b"nonce", &[]);
+    let srng = crate::test_util::drbg(b"ch-coalesce-s", b"nonce");
     let mut server = ServerConnection::new(server_config, srng);
     server.read_tls(&coalesced);
     assert!(
@@ -737,8 +737,8 @@ fn client_rejects_handshake_bytes_trailing_finished_across_key_change() {
         let (server_config, cert_der) = rsa_server();
         let mut roots = RootCertStore::new();
         roots.add_der(cert_der).unwrap();
-        let mut crng = HmacDrbg::<Sha256>::fixed(tag, b"c", &[]);
-        let srng = HmacDrbg::<Sha256>::fixed(tag, b"s", &[]);
+        let mut crng = crate::test_util::drbg(tag, b"c");
+        let srng = crate::test_util::drbg(tag, b"s");
         let mut client = ClientConnection::new_with_offer(
             client_config(roots),
             loopback(),
@@ -814,8 +814,8 @@ fn tls12_client_rejects_handshake_fragment_spanning_ccs() {
     let mut roots = RootCertStore::new();
     roots.add_der(der).unwrap();
 
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"ccs-span-c", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::fixed(b"ccs-span-s", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"ccs-span-c", b"nonce");
+    let srng = crate::test_util::drbg(b"ccs-span-s", b"nonce");
     let mut client =
         ClientConnection12::new(client_config12(roots), loopback(), &mut crng).unwrap();
     let mut server = ServerConnection12::new(server_config, srng);
@@ -891,8 +891,8 @@ fn tls12_client_drops_application_data_received_before_finished() {
     let mut roots = RootCertStore::new();
     roots.add_der(der).unwrap();
 
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"appdata12-c", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::fixed(b"appdata12-s", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"appdata12-c", b"nonce");
+    let srng = crate::test_util::drbg(b"appdata12-s", b"nonce");
     let mut client =
         ClientConnection12::new(client_config12(roots), loopback(), &mut crng).unwrap();
     let mut server = ServerConnection12::new(server_config, srng);
@@ -985,8 +985,8 @@ fn rsl_loopback(
             opts.record_size_limit = Some(crate::tls::RecordSizeLimit::new(l).unwrap());
         });
     }
-    let mut crng = HmacDrbg::<Sha256>::fixed(tag, b"client", &[]);
-    let srng = HmacDrbg::<Sha256>::fixed(tag, b"server", &[]);
+    let mut crng = crate::test_util::drbg(tag, b"client");
+    let srng = crate::test_util::drbg(tag, b"server");
     let mut client = ClientConnection::new(client_config, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
     drive_pair(&mut client, &mut server);
@@ -1069,8 +1069,8 @@ fn rsl_loopback_12(
             opts.record_size_limit = Some(crate::tls::RecordSizeLimit::new(l).unwrap());
         });
     }
-    let mut crng = HmacDrbg::<Sha256>::fixed(tag, b"client", &[]);
-    let srng = HmacDrbg::<Sha256>::fixed(tag, b"server", &[]);
+    let mut crng = crate::test_util::drbg(tag, b"client");
+    let srng = crate::test_util::drbg(tag, b"server");
     let mut client = ClientConnection12::new(cfg, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection12::new(server_config, srng);
     drive_pair(&mut client, &mut server);

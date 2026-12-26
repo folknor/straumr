@@ -399,23 +399,18 @@ pub(crate) fn key_fits_ecdhe_ecdsa(key: &AnyPublicKey) -> bool {
 mod tests {
     use super::*;
     use crate::hash::{Digest, Sha256, Sha384};
-    use crate::test_util::from_hex_vec;
     use crate::x509::Certificate;
+    use straumr_test_support::from_hex_vec;
 
     const TLS12: ProtocolVersion = ProtocolVersion::TLSv1_2;
     const TLS13: ProtocolVersion = ProtocolVersion::TLSv1_3;
 
-    /// The private operation's error reaches TLS even for a key without primes.
+    /// The private operation's error reaches TLS in every padding.
     #[test]
     fn a_wrong_rsa_signature_is_not_handed_out() {
-        use crate::bignum::BoxedUint;
         let good = crate::test_util::rsa_test_key_a();
-        let (n, e) = (
-            good.public_key().modulus().clone(),
-            BoxedUint::from_u64(65537),
-        );
-        let wrong = BoxedRsaPrivateKey::from_components(n, e, BoxedUint::from_u64(12345));
-        let mut rng = crate::rng::HmacDrbg::<Sha256>::fixed(b"wrong", b"n", &[]);
+        let wrong = crate::test_util::rsa_key_with_a_composite_factor();
+        let mut rng = crate::test_util::drbg(b"wrong", b"n");
         for (version, scheme) in [
             (TLS13, SignatureScheme::RSA_PSS_RSAE_SHA256),
             (TLS13, SignatureScheme::RSA_PSS_PSS_SHA384),
@@ -442,10 +437,9 @@ mod tests {
     fn every_server_key_type_round_trips_certificate_verify() {
         use crate::ec::BoxedEcdsaPrivateKey;
         use crate::keys::AnyPublicKey;
-        use crate::rng::HmacDrbg;
         use crate::rsa::BoxedRsaPrivateKey;
 
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"cv-all-keys", b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(b"cv-all-keys", b"nonce");
         let content = certificate_verify_content(true, &[0x5a; 32]);
 
         let rsa = crate::test_util::rsa_test_key_a();
@@ -608,10 +602,9 @@ mod tests {
     #[test]
     fn rsa_pss_scheme_families_are_tied_to_the_spki_form() {
         use crate::keys::PssRestriction;
-        use crate::rng::HmacDrbg;
         use crate::rsa::BoxedRsaPrivateKey;
 
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"cv-pss-forms", b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(b"cv-pss-forms", b"nonce");
         let content = certificate_verify_content(true, &[0x5a; 32]);
         let rsa = crate::test_util::rsa_test_key_a();
         let rsa = BoxedRsaPrivateKey::from_pkcs1_der(&rsa.to_pkcs1_der()).unwrap();
@@ -773,7 +766,7 @@ mod tests {
         .unwrap()
         .to_der()
         .to_vec();
-        let mut rng = crate::rng::HmacDrbg::<Sha256>::fixed(b"leaf-form-ec", b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(b"leaf-form-ec", b"nonce");
         let ec = crate::ec::BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let ec_leaf = Certificate::self_signed_general(
             &CertSigner::Ecdsa(&ec),
@@ -1043,7 +1036,7 @@ mod tests {
             identity.schemes(ProtocolVersion::TLSv1_2, &policy),
             [SignatureScheme::RSA_PKCS1_SHA256]
         );
-        let mut rng = crate::rng::HmacDrbg::<Sha256>::fixed(b"small-rsa", b"n", &[]);
+        let mut rng = crate::test_util::drbg(b"small-rsa", b"n");
         sign_rsa_tls12(&small, SignatureScheme::RSA_PKCS1_SHA256, b"x", &mut rng).unwrap();
         assert!(
             sign_rsa_tls12(&small, SignatureScheme::RSA_PSS_RSAE_SHA256, b"x", &mut rng).is_err()
@@ -1053,7 +1046,6 @@ mod tests {
     #[test]
     fn tls12_rsa_scheme_prefers_pss_then_pkcs1() {
         use crate::keys::AnyPublicKey;
-        use crate::rng::HmacDrbg;
         let s = |v: &[u16]| v.iter().map(|&c| SignatureScheme(c)).collect::<Vec<_>>();
         let rsa = crate::test_util::rsa_test_key_a();
         let rsa = BoxedRsaPrivateKey::from_pkcs1_der(&rsa.to_pkcs1_der()).unwrap();
@@ -1089,7 +1081,7 @@ mod tests {
         assert_eq!(choose(&[]), None);
 
         let key = AnyPublicKey::Rsa(rsa.public_key().clone());
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"tls12-pkcs1", b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(b"tls12-pkcs1", b"nonce");
         let msg = b"client_random || server_random || ServerECDHParams";
         let policy = SignaturePolicy::modern();
         for scheme in [

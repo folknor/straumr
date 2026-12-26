@@ -1,7 +1,7 @@
 use super::*;
 use crate::ct::ConstantTimeLess;
 use crate::ec::curves::P384_ENGINE as F;
-use crate::hash::test_rng::splitmix64;
+use straumr_test_support::random::splitmix64;
 
 const MAX: Fe = Fe::from_limbs([u64::MAX; 6]);
 

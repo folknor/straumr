@@ -1,0 +1,145 @@
+//! Somebody with a name and a key that are the same in every run, the
+//! certificates they give each other, and an in-memory handshake.
+use straumr_tls::{
+    ec::{BoxedEcdsaPrivateKey, CurveId},
+    hash::{Sha256, sha256},
+    mldsa::{ParameterSet, PrivateKey},
+    rng::HmacDrbg,
+    tls::{ClientAuth, ClientConfig, ClientConfigBuilder, ClientPolicy, Connection, Error},
+    tls::{Identity, RootCertStore, ServerConfig, ServerConfigBuilder, ServerPolicy, SigningKey},
+    x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
+};
+
+pub const HOST: &str = "tls.example";
+
+/// Within the validity of every certificate here.
+pub fn now() -> Time {
+    Time::utc(2030, 6, 1, 0, 0, 0)
+}
+
+pub fn validity() -> Validity {
+    Validity::new(
+        Time::utc(2024, 1, 1, 0, 0, 0),
+        Time::utc(2034, 1, 1, 0, 0, 0),
+    )
+}
+
+pub struct Party {
+    name: DistinguishedName,
+    key: SigningKey,
+}
+
+impl Party {
+    pub fn new(name: &str, key: SigningKey) -> Self {
+        let name = DistinguishedName::common_name(name);
+        Self { name, key }
+    }
+
+    /// The name gives the key.
+    pub fn p256(name: &str) -> Self {
+        let mut rng = HmacDrbg::<Sha256>::new(name.as_bytes(), b"party", &[]).unwrap();
+        let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+        Self::new(name, SigningKey::Ecdsa(key))
+    }
+
+    /// The name gives the key.
+    pub fn mldsa87(name: &str) -> Self {
+        let key = PrivateKey::from_seed(ParameterSet::MlDsa87, &sha256(name.as_bytes()));
+        Self::new(name, SigningKey::MlDsa(key))
+    }
+
+    pub fn key(&self) -> SigningKey {
+        self.key.clone()
+    }
+
+    pub fn signer(&self) -> CertSigner<'_> {
+        match &self.key {
+            SigningKey::MlDsa(key) => CertSigner::MlDsa(key),
+            SigningKey::Ecdsa(key) => CertSigner::Ecdsa(key),
+            SigningKey::Rsa(key) => CertSigner::Rsa(key),
+            _ => panic!("no key at hand"),
+        }
+    }
+
+    fn certify(&self, subject: &Self, serial: u64, is_ca: bool, names: &[&str]) -> Vec<u8> {
+        Certificate::issue_general(
+            &self.signer(),
+            &self.name,
+            &subject.name,
+            &subject.signer().public_key(),
+            &validity(),
+            serial,
+            is_ca,
+            names,
+        )
+        .unwrap()
+        .to_der()
+        .to_vec()
+    }
+
+    /// Makes an authority of `subject`.
+    pub fn ca(&self, subject: &Self) -> Vec<u8> {
+        self.certify(subject, 2, true, &[])
+    }
+
+    /// Certifies `subject` for [`HOST`].
+    pub fn leaf(&self, subject: &Self) -> Vec<u8> {
+        self.certify(subject, 7, false, &[HOST])
+    }
+
+    /// A store that trusts this one alone.
+    pub fn roots(&self) -> RootCertStore {
+        let mut roots = RootCertStore::new();
+        roots.add_der(self.ca(self)).unwrap();
+        roots
+    }
+
+    /// What this one shows if `ca` certified it.
+    pub fn under(&self, ca: &Self) -> Identity {
+        Identity::new(vec![ca.leaf(self)], self.key()).unwrap()
+    }
+}
+
+pub fn client(policy: ClientPolicy, roots: &RootCertStore) -> ClientConfigBuilder {
+    ClientConfig::builder(policy)
+        .server_name(HOST)
+        .roots(roots.clone())
+        .verification_time(now())
+}
+
+pub fn server(policy: ServerPolicy, identity: Identity) -> ServerConfigBuilder {
+    ServerConfig::builder(policy, identity).verification_time(now())
+}
+
+/// A server that wants to see a certificate under `roots`.
+pub fn asking(server: ServerConfigBuilder, roots: &RootCertStore) -> ServerConfig {
+    let server = server.client_auth(ClientAuth::new(roots.clone(), true));
+    server.build().unwrap()
+}
+
+/// Carries flights until both ends are done and have nothing more to say.
+#[track_caller]
+pub fn connect(client: &ClientConfig, server: &ServerConfig) -> (Connection, Connection) {
+    let mut client = Connection::client(client).unwrap();
+    let mut server = Connection::server(server);
+    for _ in 0..64 {
+        let sent = [
+            flight(&mut client, &mut server).unwrap(),
+            flight(&mut server, &mut client).unwrap(),
+        ];
+        let done = client.is_handshake_complete() && server.is_handshake_complete();
+        if done && sent == [0, 0] {
+            return (client, server);
+        }
+    }
+    panic!("handshake stalled");
+}
+
+fn flight(from: &mut Connection, to: &mut Connection) -> Result<usize, Error> {
+    from.drive()?;
+    let wire = from.pop();
+    if !wire.is_empty() {
+        to.feed(&wire)?;
+    }
+    Ok(wire.len())
+}

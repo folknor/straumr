@@ -389,7 +389,7 @@ mod tests {
         }
     }
 
-    use crate::hash::test_rng::splitmix64;
+    use straumr_test_support::random::splitmix64;
 
     fn pow_variants_width<const L: usize>(rng: &mut u64) {
         let rand = |rng: &mut u64| {

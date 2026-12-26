@@ -13,7 +13,8 @@ def errors():
     notice = (tls / "NOTICE").read_text()
     if notice.count(PIN) < 2 or ACVP not in notice:
         yield "converter commits differ from NOTICE"
-    source = "\n".join(p.read_text(encoding="utf-8") for p in (tls / "src").rglob("*.rs"))
+    source = "\n".join(p.read_text(encoding="utf-8") for directory in ("src", "tests")
+                       for p in (tls / directory).rglob("*.rs"))
     converter = (tls / "tools/mldsa/convert.py").read_text()
     expected = {}
     for line in (DATA / "SHA256SUMS").read_text().splitlines():

@@ -426,7 +426,7 @@ mod tests {
     use crate::cpu::report_kernel;
     use crate::hash::keccak::keccak_p;
 
-    use crate::hash::test_rng::xorshift;
+    use straumr_test_support::random::xorshift;
 
     /// Each multi-way kernel must match as many independent scalar
     /// permutations, over random states.

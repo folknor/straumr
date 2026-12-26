@@ -87,9 +87,12 @@ repository = "https://github.com/folknor/straumr"
 # An `#[expect]` whose lint no longer fires is a stale exception.
 unfulfilled_lint_expectations = "deny"
 # `straumr_bench` is passed only by the script benches' rustflags
-# (devtools/bench): the CPU mask and kernel report.
+# (devtools/bench): the CPU mask and kernel report. `straumr_probe` is passed only
+# for one test target of straumr-tls, tests/probe.rs, which looks into the crate
+# from outside. The two exclude one another.
 unexpected_cfgs = { level = "warn", check-cfg = [
     "cfg(straumr_bench)",
+    "cfg(straumr_probe)",
 ] }
 
 [workspace.lints.clippy]

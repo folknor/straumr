@@ -200,7 +200,7 @@ digest!(
 mod tests {
     use super::*;
     use crate::hash::Hmac;
-    use crate::test_util::from_hex;
+    use straumr_test_support::from_hex;
 
     fn hmac_md5(key: &[u8], parts: &[&[u8]]) -> [u8; 16] {
         let mut mac = Hmac::<Md5>::new(crate::hash::HmacKey::new(key));

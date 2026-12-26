@@ -323,8 +323,6 @@ impl CertificationRequest {
 mod tests {
     use super::*;
     use crate::ec::BoxedEcdsaPrivateKey;
-    use crate::hash::Sha256;
-    use crate::rng::HmacDrbg;
     use crate::x509::{Certificate, DistinguishedName, Time, Validity};
 
     fn dns(name: &str) -> GeneralName {
@@ -332,7 +330,7 @@ mod tests {
     }
 
     fn ec_signer_key() -> BoxedEcdsaPrivateKey {
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"csr-test", b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(b"csr-test", b"nonce");
         BoxedEcdsaPrivateKey::try_generate(crate::ec::CurveId::P256, &mut rng).unwrap()
     }
 
@@ -940,7 +938,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"ca-key", b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(b"ca-key", b"nonce");
         let ca_key =
             BoxedEcdsaPrivateKey::try_generate(crate::ec::CurveId::P384, &mut rng).unwrap();
         let ca_signer = CertSigner::Ecdsa(&ca_key);

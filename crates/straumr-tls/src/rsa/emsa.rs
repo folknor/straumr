@@ -500,7 +500,6 @@ mod tests {
 
     use crate::bignum::BoxedUint;
     use crate::hash::Sha256;
-    use crate::rng::HmacDrbg;
     // RSAVP1 step 1 (`s < n`) + strict PSS leading-octet check.
     // ----------------------------------------------------------------------
 
@@ -531,7 +530,7 @@ mod tests {
             k - em_len
         );
 
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"f4-pss", b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(b"f4-pss", b"nonce");
         let msg = b"f4 pss";
         let sig = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
             .sign(&sk, msg, &mut rng)
@@ -672,7 +671,7 @@ mod tests {
             let s_len = h_len;
             let em_len = em_bits.div_ceil(8);
             let db_len = em_len - h_len - 1;
-            let drbg = || HmacDrbg::<Sha256>::fixed(b"emsa-shake-pss", b"nonce", &[]);
+            let drbg = || crate::test_util::drbg(b"emsa-shake-pss", b"nonce");
 
             // By hand.
             let mut salt = alloc::vec![0u8; s_len];

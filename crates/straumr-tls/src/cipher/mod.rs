@@ -16,6 +16,8 @@ pub(crate) use aes::{Aes128, Aes256};
 pub(crate) use cbc::Cbc;
 pub(crate) use chacha20poly1305::ChaCha20Poly1305;
 pub(crate) use gcm::Gcm;
+#[cfg(all(straumr_probe, target_arch = "x86_64"))]
+pub use gcm::{GcmBlocks, gcm_at_every_level};
 // What callers above use: the operation on the types below, and the question
 // that follows. The ciphers themselves are for this half of the crate alone.
 pub use aead::{Aead, AeadAlgorithm, AeadKey};

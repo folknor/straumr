@@ -236,7 +236,7 @@ mod tests {
     }
     impl Source {
         fn new(good: usize, then: Then) -> Self {
-            let drbg = HmacDrbg::fixed(b"rsa-keygen-source", b"nonce", &[]);
+            let drbg = crate::test_util::drbg(b"rsa-keygen-source", b"nonce");
             Self {
                 drbg,
                 good,
@@ -344,7 +344,7 @@ mod tests {
 
     #[test]
     fn primes_have_the_size_asked_for() {
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"prime-test-seed", b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(b"prime-test-seed", b"nonce");
         let table = TrialDivision::new();
         for bits in [33, 63, 64, 65, 96, 128, 129, 512] {
             let prime = random_prime(&mut rng, bits, &table).unwrap();

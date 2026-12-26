@@ -9,10 +9,7 @@ use crate::tls::refusal::expect::*;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::bignum::BoxedUint;
 use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
-use crate::hash::Sha256;
-use crate::rng::HmacDrbg;
 use crate::rsa::BoxedRsaPrivateKey;
 use crate::tls::{
     AlertDescription, CertificateVerification, ClientConfig, ClientConfigBuilder, ClientPolicy,
@@ -37,14 +34,20 @@ pub(super) fn validity() -> Validity {
 
 /// A deterministic P-256 key.
 pub(super) fn ecdsa_key(seed: &[u8]) -> BoxedEcdsaPrivateKey {
-    let mut rng = HmacDrbg::<Sha256>::fixed(seed, b"nonce", &[]);
+    let mut rng = crate::test_util::drbg(seed, b"nonce");
     BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap()
 }
 
-/// A deterministic RSA key of `bits`.
-fn rsa_key(seed: &[u8], bits: usize) -> BoxedRsaPrivateKey {
-    let mut rng = HmacDrbg::<Sha256>::fixed(seed, b"nonce", &[]);
-    crate::rsa::fixtures::try_generate(bits, BoxedUint::from_u64(65537), &mut rng).unwrap()
+/// Two RSA keys of 1024 bits, less than the default policy takes.
+fn small_rsa_keys() -> [BoxedRsaPrivateKey; 2] {
+    let keys = [
+        include_str!("../../../testdata/rsa1024_test_a.pem"),
+        include_str!("../../../testdata/rsa1024_test_b.pem"),
+    ]
+    .map(|pem| BoxedRsaPrivateKey::from_pkcs1_pem(pem).unwrap());
+    assert!(keys.iter().all(|key| key.modulus().bit_len() == 1024));
+    assert_ne!(keys[0].modulus(), keys[1].modulus());
+    keys
 }
 
 /// Self-signed leaf for [`HOST`] over `signer`, as DER.
@@ -112,7 +115,7 @@ use crate::tls::pair::run;
 /// override is per configuration: a second client without it still refuses.
 #[test]
 fn min_rsa_key_bits_admits_small_rsa_keys_per_config() {
-    let key = rsa_key(b"rsa-1024-floor", 1024);
+    let [key, _] = small_rsa_keys();
     let leaf = self_signed(&CertSigner::Rsa(&key), &validity());
     for v in [ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_2] {
         let server_cfg = server_builder(v, v, vec![leaf.clone()], SigningKey::Rsa(key.clone()))
@@ -159,7 +162,7 @@ fn min_rsa_key_bits_admits_small_rsa_keys_per_config() {
 fn min_rsa_key_bits_applies_to_client_certificates() {
     let server_key = ecdsa_key(b"mtls-server");
     let server_leaf = self_signed(&CertSigner::Ecdsa(&server_key), &validity());
-    let client_key = rsa_key(b"mtls-rsa-1024", 1024);
+    let [_, client_key] = small_rsa_keys();
     let client_leaf = self_signed(&CertSigner::Rsa(&client_key), &validity());
     for v in [ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_2] {
         for (relax, ok) in [(false, false), (true, true)] {

@@ -50,6 +50,8 @@ def main() -> None:
             m = DOCTEST.match(name)
             if m and m[1] in PACKAGES:
                 rows.append((lane, m[1], "doc:" + m[2], m[3]))
+        elif lane.startswith("tls-probe"):
+            rows.append((lane, "straumr-tls", "test:probe", name))
         elif lane.startswith(("tls-", "crypto-")):
             rows.append((lane, "straumr-tls", "lib:straumr_tls", name))
 

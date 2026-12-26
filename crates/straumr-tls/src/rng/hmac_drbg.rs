@@ -94,14 +94,6 @@ impl<D: Digest> HmacDrbg<D> {
         Ok(drbg)
     }
 
-    /// [`new`](Self::new) for tests, whose seeds are literals: an empty one is a
-    /// mistake in the test. Code that ships handles the error.
-    #[cfg(test)]
-    #[track_caller]
-    pub(crate) fn fixed(seed: &[u8], nonce: &[u8], personalization: &[u8]) -> Self {
-        Self::new(seed, nonce, personalization).expect("a fixed seed is not empty")
-    }
-
     /// `HMAC(K, V)` under the cached key - a one-block message, so on the
     /// keyed state's raw-compression short path for the SHA-2 family.
     #[inline]
@@ -288,7 +280,7 @@ mod tests {
         d.reseed(b"fresh-entropy", &[]).unwrap();
         assert_eq!(d.generate(&mut untouched, &[]), Ok(()));
     }
-    use crate::test_util::from_hex;
+    use straumr_test_support::from_hex;
 
     #[test]
     fn nist_hmac_drbg_sha256() {
@@ -490,7 +482,7 @@ mod tests {
     fn matches_rekeying_reference() {
         let mut x = 0x0123_4567_89ab_cdefu64;
         let mut next = move |bound: u64| {
-            usize::try_from(crate::hash::test_rng::xorshift(&mut x) % bound).unwrap()
+            usize::try_from(straumr_test_support::random::xorshift(&mut x) % bound).unwrap()
         };
         let mut bytes = [0u8; 200];
         for (i, b) in bytes.iter_mut().enumerate() {

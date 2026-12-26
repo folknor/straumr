@@ -193,3 +193,47 @@ fn decode_hash_algid(der: &[u8]) -> Result<HashId, PublicKeyError> {
     h.finish()?;
     HashId::from_oid(arcs.as_slice()).ok_or(PublicKeyError::UnsupportedAlgorithm)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::der::encode_tlv;
+
+    /// Every salt length has one encoding, also one that is its default, which
+    /// is not written.
+    #[test]
+    fn a_salt_length_is_read_in_its_only_encoding() {
+        let hash = encode_sequence(&oid_tlv(algorithm_oid::ID_SHA256));
+        let mgf = encode_sequence(&[oid_tlv(algorithm_oid::ID_MGF1), hash.clone()].concat());
+        let read = |salt: Option<&[u8]>| {
+            let salt = salt.map_or_else(Vec::new, |body| {
+                encode_context(2, &encode_tlv(tag::INTEGER, body))
+            });
+            let params = [encode_context(0, &hash), encode_context(1, &mgf), salt].concat();
+            let der = encode_sequence(&params);
+            let read = PssParams::decode(&mut Reader::new(&der))?;
+            assert_eq!(read.encode(), der);
+            Ok::<_, PublicKeyError>(read.salt_len)
+        };
+        for (salt, len) in [
+            (Some(&[0][..]), 0),
+            (Some(&[32]), 32),
+            (Some(&[0, 0x80]), 128),
+            (Some(&[1, 0]), 256),
+            (None, 20),
+        ] {
+            assert_eq!(read(salt), Ok(len), "{salt:?}");
+        }
+        for salt in [
+            &[20][..],
+            &[0, 20],
+            &[0, 32],
+            &[0, 0, 0x80],
+            &[0x80],
+            &[],
+            &[1, 0, 0, 0, 0],
+        ] {
+            assert!(read(Some(salt)).is_err(), "{salt:?}");
+        }
+    }
+}

@@ -385,7 +385,7 @@ mod tests {
     struct SplitMix64(u64);
     impl SplitMix64 {
         fn next(&mut self) -> u64 {
-            crate::hash::test_rng::splitmix64(&mut self.0)
+            straumr_test_support::random::splitmix64(&mut self.0)
         }
         fn below(&mut self, m: &Uint<4>) -> Uint<4> {
             // Uniform-enough draws, plus sparse / run-heavy shapes.
@@ -480,7 +480,7 @@ mod tests {
     }
 
     fn hex_wide<const L: usize>(s: &str) -> Uint<L> {
-        Uint::from_be_bytes(&crate::test_util::from_hex_vec(s))
+        Uint::from_be_bytes(&straumr_test_support::from_hex_vec(s))
     }
 
     /// Wider moduli: the P-384 and P-521 field primes and group orders,

@@ -635,7 +635,7 @@ mod tests {
         (BoxedUint::from_limbs(q), BoxedUint::from_limbs(r))
     }
 
-    use crate::hash::test_rng::splitmix64;
+    use straumr_test_support::random::splitmix64;
 
     #[test]
     fn reduce_and_divrem_match_oracle() {

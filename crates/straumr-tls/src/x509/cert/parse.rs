@@ -1626,9 +1626,8 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
     #[test]
     fn ec_self_signed_general() {
         use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
-        use crate::rng::HmacDrbg;
 
-        let mut rng = HmacDrbg::<crate::hash::Sha256>::fixed(b"ec-ca", b"n", &[]);
+        let mut rng = crate::test_util::drbg(b"ec-ca", b"n");
         let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let signer = crate::x509::CertSigner::Ecdsa(&key);
         let name = DistinguishedName::common_name("ec self-signed");
@@ -1940,7 +1939,6 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
     fn pss_signature_params_select_the_verifier() {
         use crate::hash::{Sha384, Sha512};
         use crate::keys::{AnyPublicKey, PssParams, PssRestriction};
-        use crate::rng::HmacDrbg;
         use crate::signature_registry::SignaturePolicy;
         use crate::x509::{CertSigner, SignatureAlgId, SignatureAlgorithmIdentifier};
         let ca_key = rsa_test_key_a();
@@ -2029,7 +2027,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
             let prepared =
                 Certificate::prepare(alg_id, &ca_name, &leaf_name, &leaf_pub, &validity(), 2, &[])
                     .unwrap();
-            let mut rng = HmacDrbg::<Sha256>::fixed(b"cert-pss-external", b"n", &[]);
+            let mut rng = crate::test_util::drbg(b"cert-pss-external", b"n");
             let sig = match hash {
                 crate::hash::HashId::Sha256 => PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
                     .sign(&ca_key, prepared.tbs(), &mut rng),
@@ -2053,9 +2051,8 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
     fn pss_params_must_match_between_tbs_and_outer_algid() {
         use crate::hash::Sha384;
         use crate::keys::PssParams;
-        use crate::rng::HmacDrbg;
         let key = rsa_test_key_a();
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"cert-pss-mismatch", b"n", &[]);
+        let mut rng = crate::test_util::drbg(b"cert-pss-mismatch", b"n");
         let inner = pss_algid(PssParams::for_hash(crate::hash::HashId::Sha256));
         let outer = pss_algid(PssParams::for_hash(crate::hash::HashId::Sha384));
         let cert = assemble_rsa_cert(&inner, &outer, |tbs| {
@@ -2101,10 +2098,9 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
     #[test]
     fn pss_salt_shorter_than_restricted_key_salt_is_refused() {
         use crate::keys::{AnyPublicKey, PssParams, PssRestriction};
-        use crate::rng::HmacDrbg;
         let key = rsa_test_key_a();
         let pk = key.public_key();
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"cert-pss-salt", b"n", &[]);
+        let mut rng = crate::test_util::drbg(b"cert-pss-salt", b"n");
         let salt = |salt_len| PssParams {
             hash: crate::hash::HashId::Sha256,
             mgf1_hash: crate::hash::HashId::Sha256,
@@ -2164,9 +2160,8 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
     /// OID accessor still works for inspection.
     #[test]
     fn pss_signature_without_params_is_unsupported() {
-        use crate::rng::HmacDrbg;
         let key = rsa_test_key_a();
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"cert-pss-noparams", b"n", &[]);
+        let mut rng = crate::test_util::drbg(b"cert-pss-noparams", b"n");
         let bare = encode_sequence(&oid_tlv(algorithm_oid::ID_RSASSA_PSS));
         let empty = encode_sequence(
             &[oid_tlv(algorithm_oid::ID_RSASSA_PSS), encode_sequence(&[])].concat(),
@@ -2295,9 +2290,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
     #[test]
     fn self_signed_with_sans_accepts_non_rsa_and_rejects_key_agreement() {
         use crate::ec::X25519PrivateKey;
-        use crate::hash::Sha256;
-        use crate::rng::HmacDrbg;
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"cert-sans-nonrsa", b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(b"cert-sans-nonrsa", b"nonce");
 
         let ec = AnyPrivateKey::Ecdsa(crate::test_util::p384_key(b"sans"));
         let cert = Certificate::self_signed_with_sans(
@@ -2348,12 +2341,11 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
     #[test]
     fn issue_with_extensions_round_trip() {
         use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
-        use crate::rng::HmacDrbg;
         use crate::x509::extension::{
             KeyUsageBits, basic_constraints, extended_key_usage, key_usage,
         };
 
-        let mut rng = HmacDrbg::<crate::hash::Sha256>::fixed(b"ext-test", b"n", &[]);
+        let mut rng = crate::test_util::drbg(b"ext-test", b"n");
         let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let signer = crate::x509::CertSigner::Ecdsa(&key);
         let name = DistinguishedName::common_name("ext-cert");
@@ -2417,11 +2409,10 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
     #[test]
     fn two_phase_external_signing_matches_one_shot() {
         use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
-        use crate::rng::HmacDrbg;
         use crate::x509::SignatureAlgId;
         use crate::x509::extension::{KeyUsageBits, basic_constraints, key_usage};
 
-        let mut rng = HmacDrbg::<crate::hash::Sha256>::fixed(b"two-phase", b"n", &[]);
+        let mut rng = crate::test_util::drbg(b"two-phase", b"n");
         let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let signer = crate::x509::CertSigner::Ecdsa(&key);
         let subject = DistinguishedName::common_name("two-phase-ca");
@@ -2471,10 +2462,9 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         // refuses it.
         use crate::der::{encode_tlv, tag};
         use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
-        use crate::rng::HmacDrbg;
         use crate::x509::extension::Extension;
 
-        let mut rng = HmacDrbg::<crate::hash::Sha256>::fixed(b"ku-bad", b"n", &[]);
+        let mut rng = crate::test_util::drbg(b"ku-bad", b"n");
         let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let signer = crate::x509::CertSigner::Ecdsa(&key);
         let name = DistinguishedName::common_name("ku-bad");
@@ -2500,10 +2490,9 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         // it's 1) is non-canonical and must be rejected - not silently masked.
         use crate::der::{encode_tlv, tag};
         use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
-        use crate::rng::HmacDrbg;
         use crate::x509::extension::Extension;
 
-        let mut rng = HmacDrbg::<crate::hash::Sha256>::fixed(b"ku-trailing", b"n", &[]);
+        let mut rng = crate::test_util::drbg(b"ku-trailing", b"n");
         let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let signer = crate::x509::CertSigner::Ecdsa(&key);
         let name = DistinguishedName::common_name("ku-trailing");
@@ -3634,10 +3623,9 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
     fn basic_constraints_rejects_explicit_default_false() {
         use crate::der::{encode_boolean, encode_sequence};
         use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
-        use crate::rng::HmacDrbg;
         use crate::x509::extension::Extension;
 
-        let mut rng = HmacDrbg::<crate::hash::Sha256>::fixed(b"bc-false", b"n", &[]);
+        let mut rng = crate::test_util::drbg(b"bc-false", b"n");
         let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let signer = crate::x509::CertSigner::Ecdsa(&key);
         let name = DistinguishedName::common_name("bc-false");
@@ -3695,10 +3683,9 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
     fn key_usage_rejects_non_minimal_bit_string() {
         use crate::der::{encode_tlv, tag};
         use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
-        use crate::rng::HmacDrbg;
         use crate::x509::extension::Extension;
 
-        let mut rng = HmacDrbg::<crate::hash::Sha256>::fixed(b"ku-minimal", b"n", &[]);
+        let mut rng = crate::test_util::drbg(b"ku-minimal", b"n");
         let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let signer = crate::x509::CertSigner::Ecdsa(&key);
         let name = DistinguishedName::common_name("ku-minimal");

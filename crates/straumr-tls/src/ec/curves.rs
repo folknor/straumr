@@ -203,7 +203,7 @@ pub(super) use with_curve;
 /// [`BoxedUint`].
 #[cfg(test)]
 fn hex(s: &str) -> BoxedUint {
-    BoxedUint::from_be_bytes(&crate::test_util::from_hex_vec(s))
+    BoxedUint::from_be_bytes(&straumr_test_support::from_hex_vec(s))
 }
 
 #[cfg(test)]

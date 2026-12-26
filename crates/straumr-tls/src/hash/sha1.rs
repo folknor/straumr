@@ -206,7 +206,7 @@ pub fn sha1(data: &[u8]) -> [u8; 20] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::from_hex;
+    use straumr_test_support::from_hex;
 
     /// A level with the SHA-1 and SHA-256 instructions.
     #[cfg(target_arch = "x86_64")]
@@ -229,7 +229,7 @@ mod tests {
         crate::cpu::report_kernel("sha1", &"hardware kernel vs software", isa.is_some());
         let Some(isa) = isa else { return };
         let mut s = 0x9e37_79b9_7f4a_7c15u64;
-        let mut next = || crate::hash::test_rng::xorshift(&mut s);
+        let mut next = || straumr_test_support::random::xorshift(&mut s);
         for _ in 0..2000 {
             let mut h_sw = IV;
             for (j, v) in h_sw.iter_mut().enumerate() {

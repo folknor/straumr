@@ -206,7 +206,7 @@ mod tests {
         use alloc::vec::Vec;
 
         let mut s = 0x5EED_1234_ABCD_EF01u64;
-        let mut next = || crate::hash::test_rng::xorshift(&mut s);
+        let mut next = || straumr_test_support::random::xorshift(&mut s);
 
         // 1024-bit odd modulus, random residue: Montgomery check.
         for _ in 0..3 {

@@ -455,7 +455,7 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::from_hex;
+    use straumr_test_support::from_hex;
 
     /// A level with the SHA-1 and SHA-256 instructions.
     #[cfg(target_arch = "x86_64")]
@@ -530,7 +530,7 @@ mod tests {
             kernel!("avx", crate::cpu::Avx, xmm::compress_blocks_avx),
         ];
         let mut s = 0x9e37_79b9_7f4a_7c15u64;
-        let mut next = || crate::hash::test_rng::xorshift(&mut s);
+        let mut next = || straumr_test_support::random::xorshift(&mut s);
         for &(name, supported, kernel) in kernels {
             if !crate::cpu::report_kernel(
                 "sha256",

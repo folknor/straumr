@@ -1,10 +1,8 @@
 use super::*;
-use crate::hash::Sha256;
-use crate::rng::HmacDrbg;
 use alloc::vec::Vec;
 
 fn unhex(s: &str) -> Vec<u8> {
-    crate::test_util::from_hex_vec(s)
+    straumr_test_support::from_hex_vec(s)
 }
 
 // NIST ACVP FIPS 203 known-answer tests for ML-KEM (keyGen, deterministic
@@ -159,7 +157,7 @@ acvp_mlkem_keycheck_tests!(
 /// select) to a value nothing in this crate produced.
 #[test]
 fn implicit_rejection_matches_openssl_768() {
-    use crate::test_util::{from_hex, from_hex_vec};
+    use straumr_test_support::{from_hex, from_hex_vec};
     let (dk, _ek) = MlKem768DecapsKey::from_seeds(&[0u8; 32], &[0u8; 32]);
     let ct: [u8; MlKem768Ciphertext::BYTES] =
         from_hex_vec(include_str!("../../testdata/mlkem768_openssl_ct.hex"))
@@ -207,7 +205,7 @@ fn fips203_sizes() {
 
 #[test]
 fn roundtrip_768() {
-    let mut rng = HmacDrbg::<Sha256>::fixed(b"mlkem-768", b"nonce", &[]);
+    let mut rng = crate::test_util::drbg(b"mlkem-768", b"nonce");
     let (dk, ek) = MlKem768DecapsKey::try_generate(&mut rng).unwrap();
     let (ct, ss_a) = ek.try_encapsulate(&mut rng).unwrap();
     let ss_b = dk.decapsulate(&ct);
@@ -218,7 +216,7 @@ fn roundtrip_768() {
 /// `d = z = 0³²`). The refactor must produce identical bytes.
 #[test]
 fn openssl_interop_768_unchanged_after_refactor() {
-    use crate::test_util::{from_hex, from_hex_vec};
+    use straumr_test_support::{from_hex, from_hex_vec};
     let (dk, ek) = MlKem768DecapsKey::from_seeds(&[0u8; 32], &[0u8; 32]);
 
     let e = ek.to_bytes();
@@ -241,7 +239,7 @@ fn openssl_interop_768_unchanged_after_refactor() {
 /// The validated loader rejects corruption in the embedded key hash.
 #[test]
 fn decaps_key_from_bytes_validated_catches_corruption() {
-    let mut rng = HmacDrbg::<Sha256>::fixed(b"validated", b"nonce", &[]);
+    let mut rng = crate::test_util::drbg(b"validated", b"nonce");
     let (dk, _) = MlKem768DecapsKey::try_generate(&mut rng).unwrap();
     let good = dk.to_bytes();
     assert!(MlKem768DecapsKey::from_bytes_validated(good).is_ok());
@@ -260,7 +258,7 @@ fn decaps_key_from_bytes_validated_catches_corruption() {
 #[test]
 fn decaps_key_from_bytes_validated_checks_embedded_ek_modulus() {
     use crate::hash::Digest;
-    let mut rng = HmacDrbg::<Sha256>::fixed(b"dk-modulus", b"nonce", &[]);
+    let mut rng = crate::test_util::drbg(b"dk-modulus", b"nonce");
 
     let (dk, _) = MlKem768DecapsKey::try_generate(&mut rng).unwrap();
     let mut bad = dk.to_bytes();
@@ -291,7 +289,7 @@ fn mlkem1024_checked_imports() {
         (Ek::BYTES, Dk::BYTES, MlKem1024Ciphertext::BYTES),
         (1568, 3168, 1568)
     );
-    let mut rng = HmacDrbg::<Sha256>::fixed(b"mlkem-1024", b"nonce", &[]);
+    let mut rng = crate::test_util::drbg(b"mlkem-1024", b"nonce");
     let (dk, ek) = Dk::try_generate(&mut rng).unwrap();
     let (ct, shared) = ek.try_encapsulate(&mut rng).unwrap();
     let mut bytes = dk.to_bytes();
@@ -378,8 +376,8 @@ fn mlkem1024_rng_errors() {
 fn acvp_seed() -> ([u8; 32], [u8; 32]) {
     let mut fields = include_str!("../../testdata/mlkem1024_keygen.kat").split_whitespace();
     (
-        crate::test_util::from_hex(fields.next().unwrap()),
-        crate::test_util::from_hex(fields.next().unwrap()),
+        straumr_test_support::from_hex(fields.next().unwrap()),
+        straumr_test_support::from_hex(fields.next().unwrap()),
     )
 }
 
@@ -388,7 +386,7 @@ fn acvp_seed() -> ([u8; 32], [u8; 32]) {
 // with bit zero toggled in one byte at a time, including both sides of u|v.
 #[test]
 fn mlkem1024_openssl_answers() {
-    use crate::test_util::from_hex;
+    use straumr_test_support::from_hex;
     let (d, z) = acvp_seed();
     let (dk, ek) = MlKem1024DecapsKey::from_seeds(&d, &z);
     let (ct, k) = ek.encapsulate_deterministic(&core::array::from_fn(|i| i as u8));

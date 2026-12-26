@@ -9,11 +9,12 @@ are one crate.
 
 `on` adds an example, src/border.rs, that is compiled from the modules above alone. It takes
 those below from the library, which to an example is another crate. So whatever it cannot reach
-would cross the border and is not public. `on` also makes public what OPEN names, which is the list
+would cross the border and is not public. The unit tests of those modules are compiled along, since the
+example is a test target as well. `on` also makes public what OPEN names, which is the list
 in notes/crypto-split.md, unless it is told --closed. Without the cfg the example is empty, so the
 builds of others stay as they are. `off` takes all of it back. Commit nothing in between.
 
-Tests, other crates and code for other platforms than the one compiled for are not covered.
+Other crates and code for other platforms than the one compiled for are not covered.
 """
 
 import re
@@ -29,12 +30,13 @@ LOWER = (
     "algorithm_oid", "bignum", "cipher", "ct", "der", "ec", "hash", "jose", "kdf", "keys",
     "mldsa", "mlkem", "rng", "rsa",
 )
-INTERNAL = ("cpu", "zeroize", "bench", "wycheproof", "test_util")
+INTERNAL = ("cpu", "zeroize", "bench", "probe", "wycheproof", "test_util")
 
 ENTRY = """
 [[example]]
 name = "border"
 path = "src/border.rs"
+test = true
 """
 
 CLOSED, PUBLIC = "pub(crate) ", "pub "
@@ -100,6 +102,8 @@ def example() -> str:
         "#[cfg(straumr_border)] mod zeroize { pub use straumr_tls::"
         "{SharedSecret, Zeroize, ZeroizeOnDrop, Zeroizing}; }"
     )
+    # Each half has a copy of this one.
+    out.append("#[cfg(all(test, straumr_border))] mod test_util;")
     out += [f"#[cfg(straumr_border)] {line}" for line in re.findall(r"^pub const ALPN.*$", lib, re.M)]
     # What is not known to be below is above, with the cfg of its feature.
     for cfg, public, module in re.findall(

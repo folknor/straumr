@@ -1164,7 +1164,7 @@ mod tests {
     use alloc::vec;
     use alloc::vec::Vec;
 
-    use crate::hash::test_rng::splitmix64;
+    use straumr_test_support::random::splitmix64;
 
     /// A random non-zero residue below `m`.
     fn rand_below(m: &BoxedUint, st: &mut u64) -> BoxedUint {

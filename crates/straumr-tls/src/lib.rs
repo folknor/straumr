@@ -28,6 +28,12 @@ pub mod kdf;
 pub mod keys;
 pub mod mldsa;
 pub mod mlkem;
+// The way in for tests outside the crate (tests/probe.rs), compiled only when
+// their rustflags pass the cfg.
+#[cfg(straumr_probe)]
+pub mod probe;
+#[cfg(all(straumr_bench, straumr_probe))]
+compile_error!("the probe counts inside the kernels that a benchmark measures");
 pub mod rng;
 pub mod rsa;
 pub mod signature_registry;
@@ -70,69 +76,6 @@ mod system;
 pub use system::{ExtraRootError, ExtraRootFault, PlatformError, PlatformOperation, SystemTrust};
 
 #[cfg(test)]
-pub(crate) mod test_util {
-    /// Decodes a hex string into a fixed-size byte array.
-    pub(crate) fn from_hex<const N: usize>(s: &str) -> [u8; N] {
-        let bytes = s.as_bytes();
-        assert_eq!(bytes.len(), 2 * N, "hex string has wrong length");
-        let mut out = [0u8; N];
-        let mut i = 0;
-        while i < N {
-            let hi =
-                u8::try_from((bytes[2 * i] as char).to_digit(16).expect("invalid hex")).unwrap();
-            let lo = u8::try_from(
-                (bytes[2 * i + 1] as char)
-                    .to_digit(16)
-                    .expect("invalid hex"),
-            )
-            .unwrap();
-            out[i] = (hi << 4) | lo;
-            i += 1;
-        }
-        out
-    }
-
-    /// Decodes a hex string (ignoring ASCII whitespace) into a byte vector,
-    /// for variable-length fixtures such as the RFC 8448 record traces.
-    pub(crate) fn from_hex_vec(s: &str) -> alloc::vec::Vec<u8> {
-        let digits: alloc::vec::Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-        assert_eq!(digits.len() % 2, 0, "hex string has odd length");
-        digits
-            .chunks(2)
-            .map(|pair| {
-                let hi =
-                    u8::try_from((pair[0] as char).to_digit(16).expect("invalid hex")).unwrap();
-                let lo =
-                    u8::try_from((pair[1] as char).to_digit(16).expect("invalid hex")).unwrap();
-                (hi << 4) | lo
-            })
-            .collect()
-    }
-
-    /// The P-384 test key `label` names: the same key for the same label.
-    pub(crate) fn p384_key(label: &[u8]) -> crate::ec::BoxedEcdsaPrivateKey {
-        let mut rng = crate::rng::HmacDrbg::<crate::hash::Sha256>::fixed(label, b"p384", &[]);
-        crate::ec::BoxedEcdsaPrivateKey::try_generate(crate::ec::CurveId::P384, &mut rng).unwrap()
-    }
-
-    /// A fixed 2048-bit RSA test key (32 limbs), parsed from an embedded
-    /// PKCS#1 PEM fixture. Avoids per-test key generation while keeping tests
-    /// at a realistic key size.
-    pub(crate) fn rsa_test_key_a() -> crate::rsa::BoxedRsaPrivateKey {
-        crate::rsa::BoxedRsaPrivateKey::from_pkcs1_pem(include_str!(
-            "../testdata/rsa2048_test_a.pem"
-        ))
-        .expect("parse RSA-2048 test key A")
-    }
-
-    /// A second, distinct 2048-bit RSA test key.
-    pub(crate) fn rsa_test_key_b() -> crate::rsa::BoxedRsaPrivateKey {
-        crate::rsa::BoxedRsaPrivateKey::from_pkcs1_pem(include_str!(
-            "../testdata/rsa2048_test_b.pem"
-        ))
-        .expect("parse RSA-2048 test key B")
-    }
-}
-
+mod test_util;
 #[cfg(test)]
 mod wycheproof;

@@ -275,7 +275,7 @@ mod tests {
     use crate::rng::HmacDrbg;
 
     fn rng(seed: &[u8]) -> HmacDrbg<Sha256> {
-        HmacDrbg::<Sha256>::fixed(seed, b"nonce", &[])
+        crate::test_util::drbg(seed, b"nonce")
     }
 
     #[test]

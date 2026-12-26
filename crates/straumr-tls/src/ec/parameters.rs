@@ -217,7 +217,7 @@ mod tests {
         use crate::der::{
             encode_integer, encode_octet_string, encode_sequence, encode_tlv, oid_tlv, tag,
         };
-        use crate::test_util::from_hex_vec as hex;
+        use straumr_test_support::from_hex_vec as hex;
         let c = CurveId::P521.params();
         let field = encode_sequence(
             &[
@@ -247,7 +247,7 @@ mod tests {
     /// OpenSSL before 1.1.1 wrote b of P-521 without its leading zero.
     #[test]
     fn explicit_coefficients_are_compared_by_value() {
-        let b = crate::test_util::from_hex_vec(CurveId::P521.params().b);
+        let b = straumr_test_support::from_hex_vec(CurveId::P521.params().b);
         assert_eq!(b[0], 0);
         let parse = |b: &[u8]| CurveId::from_ec_parameters_der(&explicit_p521(1, b, None));
         assert_eq!(parse(&b), Ok(CurveId::P521));
@@ -263,7 +263,7 @@ mod tests {
 
     #[test]
     fn explicit_seed_is_a_der_bit_string() {
-        let b = crate::test_util::from_hex_vec(CurveId::P521.params().b);
+        let b = straumr_test_support::from_hex_vec(CurveId::P521.params().b);
         let parse =
             |seed: &[u8]| CurveId::from_ec_parameters_der(&explicit_p521(1, &b, Some(seed)));
         assert_eq!(parse(&[3, 0xf8]), Ok(CurveId::P521));
@@ -274,7 +274,7 @@ mod tests {
 
     #[test]
     fn explicit_versions_two_and_three_require_a_seed() {
-        let b = crate::test_util::from_hex_vec(CurveId::P521.params().b);
+        let b = straumr_test_support::from_hex_vec(CurveId::P521.params().b);
         for version in [2, 3] {
             let parse = |seed| CurveId::from_ec_parameters_der(&explicit_p521(version, &b, seed));
             assert_eq!(parse(Some(&[0, 42])), Ok(CurveId::P521));

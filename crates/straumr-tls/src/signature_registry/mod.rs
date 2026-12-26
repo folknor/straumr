@@ -883,7 +883,7 @@ mod tests {
                 .permit(Id::EcdsaP384Sha256)
                 .has_public_chains()
         );
-        let mut rng = crate::rng::HmacDrbg::<crate::hash::Sha256>::fixed(b"pairs", b"n", &[]);
+        let mut rng = crate::test_util::drbg(b"pairs", b"n");
         let [p256, p384] = [CurveId::P256, CurveId::P384].map(|curve| {
             let key = crate::ec::BoxedEcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
             AnyPublicKey::Ecdsa(key.public_key())
@@ -1137,12 +1137,10 @@ mod tests {
     #[test]
     fn every_cert_signer_verifies_through_registry_and_policy() {
         use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
-        use crate::hash::Sha256;
-        use crate::rng::HmacDrbg;
         use crate::rsa::BoxedRsaPrivateKey;
         use crate::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
 
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"registry-all-signers", b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(b"registry-all-signers", b"nonce");
         let name = DistinguishedName::common_name("registry.example");
         let validity = Validity::new(
             Time::utc(2024, 1, 1, 0, 0, 0),

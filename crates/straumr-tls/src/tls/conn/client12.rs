@@ -1351,14 +1351,12 @@ impl ClientConnection12 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hash::Sha256;
-    use crate::rng::HmacDrbg;
     use crate::tls::conn::{host, loopback};
     use crate::tls::refusal::expect::*;
 
     #[test]
     fn generates_only_offered_ephemerals() {
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"groups", b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(b"groups", b"nonce");
         let keys = Ephemerals::try_generate(&mut rng, &[NamedGroup::SECP384R1]).unwrap();
         let groups: Vec<_> = keys.0.iter().map(|(group, _)| *group).collect();
         assert_eq!(groups, [NamedGroup::SECP384R1]);
@@ -1380,7 +1378,7 @@ mod tests {
     /// ECDHE-AEAD suites and the required extensions.
     #[test]
     fn client12_build_client_hello() {
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"c12-ch", b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(b"c12-ch", b"nonce");
         let cfg = ClientConfig12::trusting(RootCertStore::new());
         let mut c = ClientConnection12::new(cfg, host("example.com"), &mut rng).unwrap();
         assert!(c.is_handshaking());
@@ -1447,7 +1445,7 @@ mod tests {
             ("192.0.2.1", false),
             ("2001:db8::1", false),
         ] {
-            let mut rng = HmacDrbg::<Sha256>::fixed(b"c12-sni-ip", b"nonce", &[]);
+            let mut rng = crate::test_util::drbg(b"c12-sni-ip", b"nonce");
             let cfg = ClientConfig12::trusting(RootCertStore::new());
             let mut c = ClientConnection12::new(cfg, host(name), &mut rng).unwrap();
             let out = c.write_tls();
@@ -1487,7 +1485,7 @@ mod tests {
 
     #[test]
     fn tls12_alpn_is_unsettled_when_the_server_hello_is_refused() {
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"alpn12", b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(b"alpn12", b"nonce");
         let config = ClientConfig12::trusting(RootCertStore::new())
             .configure(|opts| opts.alpn_protocols.push(b"http/1.1".to_vec()));
         let mut client = ClientConnection12::new(config, loopback(), &mut rng).unwrap();
@@ -1510,7 +1508,7 @@ mod tests {
     /// `unsupported_extension`, whatever is in it.
     #[test]
     fn client12_refuses_alpn_it_did_not_offer() {
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"alpn12-unasked", b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(b"alpn12-unasked", b"nonce");
         let config = ClientConfig12::trusting(RootCertStore::new());
         let mut client = ClientConnection12::new(config, loopback(), &mut rng).unwrap();
         client.read_tls(&synth_sh_record(
@@ -1535,7 +1533,7 @@ mod tests {
     #[test]
     fn client12_caps_handshake_reassembly() {
         use crate::tls::codec::write_record;
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"c12-reasm", b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(b"c12-reasm", b"nonce");
         let mut c = ClientConnection12::new(
             ClientConfig12::trusting(RootCertStore::new()),
             host("example.com"),
@@ -1588,7 +1586,7 @@ mod tests {
     /// `IllegalParameter`.
     #[test]
     fn client12_rejects_unknown_suite() {
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"c12-bad-suite", b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(b"c12-bad-suite", b"nonce");
         let mut c = ClientConnection12::new(
             ClientConfig12::trusting(RootCertStore::new()),
             host("example.com"),
@@ -1611,7 +1609,7 @@ mod tests {
     /// RFC 5746 §3.4: a ServerHello missing `renegotiation_info` is rejected.
     #[test]
     fn client12_rejects_missing_renegotiation_info() {
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"c12-no-reneg", b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(b"c12-no-reneg", b"nonce");
         let mut c = ClientConnection12::new(
             ClientConfig12::trusting(RootCertStore::new()),
             host("example.com"),
@@ -1641,7 +1639,7 @@ mod tests {
     /// triple-handshake family of cross-protocol attacks.
     #[test]
     fn client12_rejects_server_omitting_extended_master_secret_by_default() {
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"c12-noems", b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(b"c12-noems", b"nonce");
         let mut c = ClientConnection12::new(
             ClientConfig12::trusting(RootCertStore::new()),
             host("example.com"),
@@ -1668,7 +1666,7 @@ mod tests {
     /// not returning `HandshakeFailure` at the SH-processing stage.
     #[test]
     fn client12_accepts_no_ems_when_requirement_disabled() {
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"c12-noems-opt", b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(b"c12-noems-opt", b"nonce");
         let mut c = ClientConnection12::new(
             ClientConfig12::trusting(RootCertStore::new())
                 .configure(|opts| opts.require_extended_master_secret = false),
@@ -1698,7 +1696,7 @@ mod tests {
     /// echoing one is misbehaving).
     #[test]
     fn client12_rejects_tls13_supported_versions() {
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"c12-1.3-downgrade", b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(b"c12-1.3-downgrade", b"nonce");
         let mut c = ClientConnection12::new(
             ClientConfig12::trusting(RootCertStore::new()),
             host("example.com"),
@@ -1728,7 +1726,7 @@ mod tests {
     #[test]
     fn client12_rejects_empty_handshake_fragment() {
         use crate::tls::codec::write_record;
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"c12-empty-hs", b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(b"c12-empty-hs", b"nonce");
         let mut c = ClientConnection12::new(
             ClientConfig12::trusting(RootCertStore::new()),
             host("example.com"),
@@ -1757,7 +1755,7 @@ mod tests {
     #[test]
     fn client12_compacts_the_inbound_buffer_once_per_call() {
         use crate::tls::codec::write_record;
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"c12-compact", b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(b"c12-compact", b"nonce");
         let mut c = ClientConnection12::new(
             ClientConfig12::trusting(RootCertStore::new()),
             host("example.com"),
@@ -1800,7 +1798,7 @@ mod tests {
     fn client12_treats_fatal_level_warning_alerts_as_fatal() {
         use crate::tls::codec::write_record;
         for (level, fatal) in [(1u8, false), (2u8, true)] {
-            let mut rng = HmacDrbg::<Sha256>::fixed(b"c12-alert-level", b"nonce", &[]);
+            let mut rng = crate::test_util::drbg(b"c12-alert-level", b"nonce");
             let mut c = ClientConnection12::new(
                 ClientConfig12::trusting(RootCertStore::new()),
                 host("example.com"),
@@ -1839,7 +1837,7 @@ mod tests {
     #[test]
     fn client12_rejects_server_finished_without_change_cipher_spec() {
         use crate::tls::codec::write_record;
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"c12-finished-no-ccs", b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(b"c12-finished-no-ccs", b"nonce");
         let mut c = ClientConnection12::new(
             ClientConfig12::trusting(RootCertStore::new()),
             host("example.com"),
@@ -1880,7 +1878,7 @@ mod tests {
     fn client12_refuses_a_session_ticket() {
         use crate::tls::codec::write_record;
         let start = || {
-            let mut rng = HmacDrbg::<Sha256>::fixed(b"c12-nst", b"nonce", &[]);
+            let mut rng = crate::test_util::drbg(b"c12-nst", b"nonce");
             let cfg = ClientConfig12::trusting(RootCertStore::new());
             let mut c = ClientConnection12::new(cfg, host("example.com"), &mut rng).unwrap();
             let _ = c.write_tls();
@@ -1958,12 +1956,12 @@ mod tests {
             if !clock {
                 config.options().clock = alloc::sync::Arc::new(Stopped);
             }
-            let mut rng = HmacDrbg::<Sha256>::fixed(b"no-clock-12", b"nonce", &[]);
+            let mut rng = crate::test_util::drbg(b"no-clock-12", b"nonce");
             let mut c = ClientConnection12::new(config, loopback(), &mut rng).unwrap();
             let key = crate::rsa::BoxedRsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
             let mut server = crate::tls::conn::ServerConnection12::new(
                 crate::tls::conn::ServerConfig12::with_rsa(alloc::vec![der.clone()], key),
-                HmacDrbg::<Sha256>::fixed(b"no-clock-12-s", b"nonce", &[]),
+                crate::test_util::drbg(b"no-clock-12-s", b"nonce"),
             );
             server.read_tls(&c.write_tls());
             server.process_new_packets().unwrap();
@@ -1994,7 +1992,7 @@ mod tests {
                 Err(AlertDescription::AccessDenied.into())
             }
         }
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"c12-staple-left-out", b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(b"c12-staple-left-out", b"nonce");
         let key = BoxedEcdsaPrivateKey::try_generate(crate::ec::CurveId::P256, &mut rng).unwrap();
         let cert = Certificate::self_signed_general(
             &CertSigner::Ecdsa(&key),
@@ -2018,7 +2016,7 @@ mod tests {
                 }
             });
             let mut client = ClientConnection12::new(client_cfg, loopback(), &mut rng).unwrap();
-            let srng = HmacDrbg::<Sha256>::fixed(b"c12-staple-left-out-s", b"nonce", &[]);
+            let srng = crate::test_util::drbg(b"c12-staple-left-out-s", b"nonce");
             let mut server = ServerConnection12::new(server_cfg, srng);
             server.read_tls(&client.write_tls());
             server.process_new_packets().unwrap();

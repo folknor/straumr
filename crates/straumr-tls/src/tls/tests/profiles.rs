@@ -28,9 +28,7 @@ use crate::tls::{
     ProtocolVersion, RootCertStore, ServerConfig, ServerConfigBuilder, ServerPolicy, SignOp,
     SignProgress, SigningKey,
 };
-use crate::tls::{
-    LocalSigner, PrivateAuthentication as Auth, PrivateExchange as Exchange, RecordSizeLimit,
-};
+use crate::tls::{LocalSigner, PrivateAuthentication as Auth, PrivateExchange as Exchange};
 use crate::x509::{
     CertSigner, Certificate, DistinguishedName, Extension, OcspResponseBuilder, SignatureAlgId,
     extension, oid,
@@ -155,7 +153,7 @@ impl Party {
     /// The name and the kind give the key, but for RSA, which has two.
     fn new(name: &str, kind: Kind) -> Self {
         let ecdsa = |curve| {
-            let mut rng = crate::rng::HmacDrbg::<Sha256>::fixed(name.as_bytes(), b"profiles", &[]);
+            let mut rng = crate::test_util::drbg(name.as_bytes(), b"profiles");
             let key = BoxedEcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
             Some(SigningKey::Ecdsa(key))
         };
@@ -1341,7 +1339,7 @@ fn a_key_exchange_has_a_group_of_the_profile() {
 
 /// A share of a server in TLS 1.2 for the group with this number, if it could have one.
 fn share(group: u16) -> Vec<u8> {
-    let mut rng = crate::rng::HmacDrbg::<Sha256>::fixed(b"share", b"profiles", &[]);
+    let mut rng = crate::test_util::drbg(b"share", b"profiles");
     let mut on = |curve| {
         let key = crate::ec::BoxedEcdhPrivateKey::try_generate(curve, &mut rng).unwrap();
         key.public_key().to_sec1()
@@ -2048,65 +2046,6 @@ fn mldsa_paths_and_peer_signatures_follow_the_selected_mode() {
 }
 
 #[test]
-fn mldsa87_fragmented_mutual_authentication_after_retry() {
-    let (root, upper, lower) = (
-        Party::new("root", ML87),
-        Party::new("upper", ML87),
-        Party::new("lower", ML87),
-    );
-    let roots = roots_of(&root.ca(&root));
-    let chain = |party: &Party| {
-        let chain = vec![lower.leaf(party), upper.ca(&lower), root.ca(&upper)];
-        assert!(chain.iter().map(Vec::len).sum::<usize>() > 16384);
-        chain
-    };
-    let client_key = Party::new("client", ML87);
-    let server_key = Party::new("server", ML87);
-    for (exchange, group) in EXCHANGES {
-        for external in [false, true] {
-            let identity = |party: &Party| {
-                if external {
-                    Identity::with_signer(chain(party), Arc::new(LocalSigner::new(party.key())))
-                        .unwrap()
-                } else {
-                    Identity::new(chain(party), party.key()).unwrap()
-                }
-            };
-            let limit = RecordSizeLimit::new(64).unwrap();
-            let c = client(
-                ClientPolicy::private_with(exchange, Auth::MlDsa).first_shares(&[]),
-                &roots,
-            )
-            .record_size_limit(limit)
-            .identity(identity(&client_key))
-            .build()
-            .unwrap();
-            let s = asking(
-                server(
-                    ServerPolicy::private_with(exchange, Auth::MlDsa),
-                    identity(&server_key),
-                )
-                .record_size_limit(limit),
-                &roots,
-            );
-            let mut c = Connection::client(&c).unwrap();
-            let mut s = Connection::server(&s);
-            let result = run(&mut c, &mut s);
-            assert_eq!((result.client, result.server), (Ok(()), Ok(())));
-            for end in [&c, &s] {
-                assert!(end.record_size_limit_negotiated());
-                let info = end.handshake_info().unwrap();
-                assert_eq!(
-                    (info.retried, info.group, info.peer_signature_scheme),
-                    (true, group, Some(SignatureScheme::MLDSA87))
-                );
-                assert_eq!(end.peer_certificates().unwrap().as_slice().len(), 3);
-            }
-        }
-    }
-}
-
-#[test]
 fn mldsa_manual_signers_receive_the_complete_input_and_must_sign_it() {
     let ca = Party::new("issuer", ML44);
     let roots = roots_of(&ca.ca(&ca));
@@ -2234,14 +2173,6 @@ fn mldsa_signing_entropy_is_fallible_on_either_side() {
             .err(),
         Some(error)
     );
-}
-
-#[cfg(target_arch = "x86_64")]
-#[test]
-fn mldsa_on_baseline_and_avx2_without_aes() {
-    for level in ["sandybridge", "avx2-no-aes"] {
-        crate::cpu::levels::with_level(level, mldsa87_fragmented_mutual_authentication_after_retry);
-    }
 }
 
 #[test]

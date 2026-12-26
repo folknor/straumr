@@ -34,8 +34,9 @@
 //! [`from_array`] and [`to_array`], which are plain memory accesses and
 //! need no token.
 //!
-//! Only the test binary and a benchmark build (`straumr_bench`) can take
-//! features away, through `STRAUMR_TEST_CPU` or, in tests, `levels`.
+//! Only a test binary, a benchmark build (`straumr_bench`) and a build that
+//! tests look into from outside (`straumr_probe`) can take features away:
+//! through `STRAUMR_TEST_CPU` or, but for the benchmarks, `levels`.
 #![allow(unsafe_code)]
 #![cfg_attr(
     not(any(target_arch = "x86_64", target_arch = "aarch64")),
@@ -49,7 +50,7 @@
 
 use std::sync::OnceLock;
 
-#[cfg(any(test, straumr_bench))]
+#[cfg(any(test, straumr_bench, straumr_probe))]
 pub(crate) mod levels;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod ops_arm;
@@ -69,7 +70,7 @@ impl Features {
         Features(self.0 | other.0)
     }
 
-    #[cfg(any(test, straumr_bench))]
+    #[cfg(any(test, straumr_bench, straumr_probe))]
     const fn intersection(self, other: Self) -> Self {
         Features(self.0 & other.0)
     }
@@ -216,11 +217,14 @@ features! {
 // Targets without accelerated kernels.
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 features! {}
-#[cfg(all(test, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+#[cfg(all(
+    any(test, straumr_probe),
+    not(any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 const TOKENS: &[Token] = &[];
 
-/// A token as the tests of the table see it.
-#[cfg(test)]
+/// A token as the tests of the table and the probe see it.
+#[cfg(any(test, straumr_probe))]
 struct Token {
     name: &'static str,
     required: Features,
@@ -228,7 +232,7 @@ struct Token {
 }
 
 /// The level `STRAUMR_TEST_CPU` holds the whole process to.
-#[cfg(any(test, straumr_bench))]
+#[cfg(any(test, straumr_bench, straumr_probe))]
 fn process_level() -> levels::Level {
     match std::env::var("STRAUMR_TEST_CPU") {
         Err(std::env::VarError::NotPresent) => levels::HOST,
@@ -243,7 +247,7 @@ fn host() -> Features {
     static HOST: OnceLock<Features> = OnceLock::new();
     *HOST.get_or_init(|| {
         let found = detect();
-        #[cfg(any(test, straumr_bench))]
+        #[cfg(any(test, straumr_bench, straumr_probe))]
         let found = found.intersection(process_level().features);
         found
     })
@@ -254,9 +258,9 @@ fn host() -> Features {
 /// entry point can require proof of the very features that were checked.
 #[inline]
 fn available(needed: Features) -> bool {
-    #[cfg(not(test))]
+    #[cfg(not(any(test, straumr_probe)))]
     return host().contains(needed);
-    #[cfg(test)]
+    #[cfg(any(test, straumr_probe))]
     levels::answer(host(), needed)
 }
 
@@ -302,8 +306,9 @@ macro_rules! tokens {
             )?
         )+
 
-        /// Every token and what it needs, for the tests of the table.
-        #[cfg(test)]
+        /// Every token and what it needs, for the tests of the table and the
+        /// probe.
+        #[cfg(any(test, straumr_probe))]
         const TOKENS: &[Token] = &[$(Token {
             name: stringify!($Token),
             required: $Token::REQUIRED,

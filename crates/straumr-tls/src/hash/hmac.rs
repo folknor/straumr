@@ -271,7 +271,7 @@ pub type HmacSha256 = Hmac<super::Sha256>;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::from_hex;
+    use straumr_test_support::from_hex;
 
     #[test]
     fn request_boundary_oversized_parts_fall_back_to_streaming() {

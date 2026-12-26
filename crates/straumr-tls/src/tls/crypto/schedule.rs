@@ -412,7 +412,7 @@ pub(crate) fn verify_finished(
 mod tests {
     use super::*;
     use crate::cipher::AeadAlgorithm;
-    use crate::test_util::from_hex;
+    use straumr_test_support::from_hex;
 
     #[test]
     fn finished_rejects_wrong_contents_and_length() {

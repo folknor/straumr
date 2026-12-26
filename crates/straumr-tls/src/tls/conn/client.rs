@@ -1433,15 +1433,13 @@ fn build_finished(verify_data: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hash::Sha256;
-    use crate::rng::HmacDrbg;
     use crate::tls::ContentType;
     use crate::tls::codec::{ClientHello, ExtensionType, read_record};
     use crate::tls::conn::{host, loopback};
 
     #[test]
     fn client_hello_is_well_formed() {
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"p8-client", b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(b"p8-client", b"nonce");
         let config = ClientConfig::trusting(RootCertStore::new());
         let mut client = ClientConnection::new(config, host("example.com"), &mut rng).unwrap();
         assert!(client.is_handshaking());
@@ -1501,7 +1499,7 @@ mod tests {
             if offer_tls12 {
                 config = config.spanning();
             }
-            let mut rng = HmacDrbg::<Sha256>::fixed(b"ch-no-tickets", b"nonce", &[]);
+            let mut rng = crate::test_util::drbg(b"ch-no-tickets", b"nonce");
             let mut client = ClientConnection::new(config, host("example.com"), &mut rng).unwrap();
             let out = client.write_tls();
             let msg = read_record(&out).unwrap().unwrap().fragment.to_vec();
@@ -1522,7 +1520,7 @@ mod tests {
 
     #[test]
     fn rejects_garbage_server_hello() {
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"p8-client-2", b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(b"p8-client-2", b"nonce");
         let mut client = ClientConnection::new(
             ClientConfig::trusting(RootCertStore::new()),
             host("h"),
@@ -1541,7 +1539,7 @@ mod tests {
     // abort with illegal_parameter (fail-closed hardening).
     #[test]
     fn rejects_server_hello_with_nonempty_session_id_echo() {
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"sh-sid-echo", b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(b"sh-sid-echo", b"nonce");
         let mut client = ClientConnection::new(
             ClientConfig::trusting(RootCertStore::new()),
             host("h"),
@@ -1573,7 +1571,7 @@ mod tests {
 
     #[test]
     fn alpn_is_unsettled_when_encrypted_extensions_are_refused() {
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"alpn13", b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(b"alpn13", b"nonce");
         let mut config = ClientConfig::trusting(RootCertStore::new());
         config.options().alpn_protocols.push(b"h2".to_vec());
         let mut client = ClientConnection::new(config, host("h"), &mut rng).unwrap();
@@ -1602,7 +1600,7 @@ mod tests {
     // with `illegal_parameter`.
     #[test]
     fn client_rejects_duplicate_ee_extension() {
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"h1-ee-dup", b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(b"h1-ee-dup", b"nonce");
         let mut config = ClientConfig::trusting(RootCertStore::new());
         // Offer "h2" so the ALPN extension survives the offer-match gate
         // and we actually exercise the duplicate-detection path. (Without
@@ -1646,7 +1644,7 @@ mod tests {
     /// extensions vector; bytes after it are a malformed message.
     #[test]
     fn client_rejects_trailing_bytes_after_ee_extensions() {
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"ee-trailing", b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(b"ee-trailing", b"nonce");
         let mut client = ClientConnection::new(
             ClientConfig::trusting(RootCertStore::new()),
             host("h"),
@@ -1712,7 +1710,7 @@ mod tests {
             if !clock {
                 config.options().clock = alloc::sync::Arc::new(Stopped);
             }
-            let mut rng = HmacDrbg::<Sha256>::fixed(b"no-clock-13", b"nonce", &[]);
+            let mut rng = crate::test_util::drbg(b"no-clock-13", b"nonce");
             let mut client = ClientConnection::new(config, loopback(), &mut rng).unwrap();
             client.core.transcript.set_alg(HashAlg::Sha256);
             client.cert_chain = crate::tls::CertChain::new(alloc::vec![der.clone()]);
@@ -1783,7 +1781,7 @@ mod tests {
         // Exactly MAX_EXTENSIONS distinct extensions get through the cap;
         // being unsolicited they are then refused (RFC 8446 §4.2) - but with
         // `unsupported_extension`, not the cap's `Decode`.
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"h1-ee-cap-ok", b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(b"h1-ee-cap-ok", b"nonce");
         let mut client = ClientConnection::new(
             ClientConfig::trusting(RootCertStore::new()),
             host("h"),
@@ -1802,7 +1800,7 @@ mod tests {
         );
 
         // One more crosses the ceiling and is rejected with `Decode`.
-        let mut rng2 = HmacDrbg::<Sha256>::fixed(b"h1-ee-cap-bad", b"nonce", &[]);
+        let mut rng2 = crate::test_util::drbg(b"h1-ee-cap-bad", b"nonce");
         let mut client2 = ClientConnection::new(
             ClientConfig::trusting(RootCertStore::new()),
             host("h"),
@@ -1843,7 +1841,7 @@ mod tests {
             (false, Some(0), Err(Error::UnsupportedExtension)),
             (false, Some(1), Err(Error::UnsupportedExtension)),
         ] {
-            let mut rng = HmacDrbg::<Sha256>::fixed(b"crl-placement", b"nonce", &[]);
+            let mut rng = crate::test_util::drbg(b"crl-placement", b"nonce");
             let config = ClientConfig::trusting(RootCertStore::new())
                 .configure(|opts| opts.request_stapled_crl = asked);
             let mut client = ClientConnection::new(config, host("h"), &mut rng).unwrap();
@@ -1928,7 +1926,7 @@ mod tests {
             (&[PLAIN, VERSIONS], illegal()),
         ];
         for (index, (entries, expected)) in cases.iter().enumerate() {
-            let mut rng = HmacDrbg::<Sha256>::fixed(b"certificate-extensions", b"nonce", &[]);
+            let mut rng = crate::test_util::drbg(b"certificate-extensions", b"nonce");
             // Without a CA to trust it would not ask for OCSP responses.
             let config = ClientConfig::trusting(RootCertStore::new())
                 .configure(|opts| opts.chain_status = crate::tls::config::ChainStatus::Unchecked);
@@ -2034,7 +2032,7 @@ mod tests {
         };
         // P-384, so that a request for P-256 alone does not fit it.
         let client_with_p384 = |tag: &[u8]| {
-            let mut rng = HmacDrbg::<Sha256>::fixed(tag, b"nonce", &[]);
+            let mut rng = crate::test_util::drbg(tag, b"nonce");
             let key =
                 crate::ec::BoxedEcdsaPrivateKey::try_generate(CurveId::P384, &mut rng).unwrap();
             let cc = EngineIdentity::with_ecdsa(alloc::vec![alloc::vec![0x30, 0x00]], key);
@@ -2068,7 +2066,7 @@ mod tests {
         assert_eq!(client.client_cert_scheme(), None);
 
         // An external key picks its first scheme the server also offered.
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"cr-external", b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(b"cr-external", b"nonce");
         let cc = EngineIdentity::with_external(
             alloc::vec![alloc::vec![0x30, 0x00]],
             alloc::vec![
@@ -2127,7 +2125,7 @@ mod tests {
             raw
         };
         let fresh = |tag: &[u8]| {
-            let mut rng = HmacDrbg::<Sha256>::fixed(tag, b"nonce", &[]);
+            let mut rng = crate::test_util::drbg(tag, b"nonce");
             ClientConnection::new(
                 ClientConfig::trusting(RootCertStore::new()),
                 host("h"),
@@ -2272,7 +2270,7 @@ mod tests {
             ("192.0.2.1", false),
             ("2001:db8::1", false),
         ] {
-            let mut rng = HmacDrbg::<Sha256>::fixed(b"sni-ack-ip", b"nonce", &[]);
+            let mut rng = crate::test_util::drbg(b"sni-ack-ip", b"nonce");
             let mut client = ClientConnection::new(
                 ClientConfig::trusting(RootCertStore::new()),
                 host(name),
@@ -2305,7 +2303,7 @@ mod tests {
                 if offer_tls12 {
                     cfg = cfg.spanning();
                 }
-                let mut rng = HmacDrbg::<Sha256>::fixed(b"ch-sni-ip", b"nonce", &[]);
+                let mut rng = crate::test_util::drbg(b"ch-sni-ip", b"nonce");
                 let mut client = ClientConnection::new(cfg, host(name), &mut rng).unwrap();
                 let out = client.write_tls();
                 let msg = read_record(&out).unwrap().unwrap().fragment.to_vec();
@@ -2368,7 +2366,7 @@ mod tests {
 
     /// A client that waits for a signature, behind the Finished of a server.
     fn awaiting_signature(seed: &[u8]) -> (ClientConnection, Direction) {
-        let mut rng = HmacDrbg::<Sha256>::fixed(seed, b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(seed, b"nonce");
         let scheme = SignatureScheme(0x0403);
         let own =
             crate::tls::opts::EngineIdentity::with_external(vec![vec![0x30, 0]], vec![scheme]);
@@ -2587,7 +2585,7 @@ mod tests {
     fn client_rejects_oversized_hrr_cookie() {
         use crate::tls::codec::{CipherSuite, HRR_RANDOM, ServerHello};
 
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"hrr-big-cookie", b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(b"hrr-big-cookie", b"nonce");
         let mut client = ClientConnection::new(
             ClientConfig::trusting(RootCertStore::new()),
             host("example.com"),
@@ -2617,7 +2615,7 @@ mod tests {
         ));
 
         // Control: a small cookie is still accepted and echoed.
-        let mut rng2 = HmacDrbg::<Sha256>::fixed(b"hrr-ok-cookie", b"nonce", &[]);
+        let mut rng2 = crate::test_util::drbg(b"hrr-ok-cookie", b"nonce");
         let mut client2 = ClientConnection::new(
             ClientConfig::trusting(RootCertStore::new()),
             host("example.com"),
@@ -2661,7 +2659,7 @@ mod tests {
             }
             .encode()
         };
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"nst-unasked", b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(b"nst-unasked", b"nonce");
         let mut client = ClientConnection::new(
             ClientConfig::trusting(RootCertStore::new()),
             host("h"),

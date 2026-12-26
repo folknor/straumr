@@ -256,7 +256,7 @@ mod tests {
     #[test]
     fn last_nonzero_matches_bytewise_random() {
         let mut x = 0x2545_f491_4f6c_dd1du64;
-        let mut next = move || crate::hash::test_rng::xorshift(&mut x);
+        let mut next = move || straumr_test_support::random::xorshift(&mut x);
         for _ in 0..20_000 {
             let len = (next() % 300) as usize;
             let density = next() % 5;

@@ -665,7 +665,7 @@ mod tests {
 
     /// Test RNG seeded deterministically so failures reproduce.
     fn test_rng(seed: &[u8]) -> HmacDrbg<Sha256> {
-        HmacDrbg::<Sha256>::fixed(seed, b"pbes2-test", &[])
+        crate::test_util::drbg(seed, b"pbes2-test")
     }
 
     /// Fake PKCS#8 payload - `decrypt` doesn't actually parse the

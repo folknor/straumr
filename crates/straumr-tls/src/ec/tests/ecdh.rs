@@ -1,7 +1,5 @@
 use super::p256::fe_from_hex;
 use crate::ec::{BoxedEcPublicKey, BoxedEcdhPrivateKey, CurveId};
-use crate::hash::Sha256;
-use crate::rng::HmacDrbg;
 
 fn be32(hex: &str) -> [u8; 32] {
     let mut out = [0u8; 32];
@@ -49,7 +47,7 @@ fn rejects_peer_on_a_different_curve() {
 
 #[test]
 fn alice_bob_agree() {
-    let mut rng = HmacDrbg::<Sha256>::fixed(b"ecdh-agree", b"nonce", &[]);
+    let mut rng = crate::test_util::drbg(b"ecdh-agree", b"nonce");
     let alice = crate::ec::BoxedEcdhPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let bob = crate::ec::BoxedEcdhPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
 
@@ -72,7 +70,7 @@ fn to_bytes_roundtrip() {
             .to_bytes(),
         *k.to_bytes()
     );
-    let mut rng = HmacDrbg::<Sha256>::fixed(b"ecdh-to-bytes", b"n", &[]);
+    let mut rng = crate::test_util::drbg(b"ecdh-to-bytes", b"n");
     let k = crate::ec::BoxedEcdhPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let back = crate::ec::BoxedEcdhPrivateKey::from_bytes(CurveId::P256, &k.to_bytes()).unwrap();
     assert_eq!(back.public_key().to_sec1(), k.public_key().to_sec1());

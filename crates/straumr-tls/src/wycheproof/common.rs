@@ -348,7 +348,7 @@ where
 
 /// Hex decoding (upper or lower case, even length).
 pub fn from_hex(s: &str) -> Vec<u8> {
-    crate::test_util::from_hex_vec(s)
+    straumr_test_support::from_hex_vec(s)
 }
 
 fn percent_decode(s: &str) -> String {

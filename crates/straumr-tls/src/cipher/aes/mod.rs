@@ -342,8 +342,8 @@ impl AesRounds {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::from_hex;
     use soft::{aes_round_soft, inv_mix_columns, inv_shift_rows, sub_layer};
+    use straumr_test_support::from_hex;
 
     #[cfg(target_arch = "x86_64")]
     #[test]
@@ -402,7 +402,7 @@ mod tests {
         assert_eq!(block, from_hex::<16>("00112233445566778899aabbccddeeff"));
     }
 
-    use crate::hash::test_rng::fill;
+    use straumr_test_support::random::fill;
 
     /// The published answers and the backend comparison at every capability
     /// level, AES instructions without the wide baseline included.

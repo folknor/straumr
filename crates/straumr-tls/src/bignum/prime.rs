@@ -243,7 +243,7 @@ mod tests {
     use crate::rng::HmacDrbg;
 
     fn rng() -> HmacDrbg<Sha256> {
-        HmacDrbg::fixed(b"bignum-prime-test-seed", b"nonce", &[])
+        crate::test_util::drbg(b"bignum-prime-test-seed", b"nonce")
     }
 
     /// Plain trial-division primality for the test oracle (u64 range).

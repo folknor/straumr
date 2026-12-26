@@ -125,7 +125,6 @@ mod tests {
     use crate::hash::{HashId, Sha256, Sha384, Sha512};
     use crate::keys::{AnyPublicKey, PssParams, PssRestriction};
     use crate::mldsa::{ParameterSet, PrivateKey};
-    use crate::rng::HmacDrbg;
     use crate::rsa::{Mgf1Scheme, PssSalt, PssSpec};
     use crate::test_util::rsa_test_key_a;
     use crate::x509::SignatureAlgorithmIdentifier as Algorithm;
@@ -141,7 +140,7 @@ mod tests {
     }
 
     fn ecdsa(curve: CurveId) -> AnyPublicKey {
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"resolve", b"n", &[]);
+        let mut rng = crate::test_util::drbg(b"resolve", b"n");
         AnyPublicKey::Ecdsa(
             BoxedEcdsaPrivateKey::try_generate(curve, &mut rng)
                 .unwrap()
@@ -491,7 +490,7 @@ mod tests {
         );
 
         // The salt that does not fit is refused as a signature.
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"resolve-salt", b"n", &[]);
+        let mut rng = crate::test_util::drbg(b"resolve-salt", b"n");
         let signature = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
             .sign(&rsa_test_key_a(), b"hi", &mut rng)
             .unwrap();
@@ -510,7 +509,7 @@ mod tests {
             (CurveId::P384, algorithm_oid::ECDSA_WITH_SHA384),
             (CurveId::P521, algorithm_oid::ECDSA_WITH_SHA512),
         ] {
-            let mut rng = HmacDrbg::<Sha256>::fixed(b"spki-ec", b"n", &[]);
+            let mut rng = crate::test_util::drbg(b"spki-ec", b"n");
             let sk = BoxedEcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
             let any = AnyPublicKey::Ecdsa(sk.public_key());
 
@@ -543,7 +542,7 @@ mod tests {
     #[test]
     fn rsa_pss_key_dispatches_only_to_matching_pss_entries() {
         let sk = rsa_test_key_a();
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"spki-pss-dispatch", b"n", &[]);
+        let mut rng = crate::test_util::drbg(b"spki-pss-dispatch", b"n");
         let pss256 = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
             .sign(&sk, b"hi", &mut rng)
             .unwrap();

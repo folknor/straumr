@@ -1527,11 +1527,12 @@ mod tests {
     use super::*;
     use crate::hash::Sha256;
     use crate::rsa::BoxedRsaPrivateKey;
-    use crate::test_util::{from_hex_vec, rsa_test_key_a};
+    use crate::test_util::rsa_test_key_a;
     use crate::tls::ContentType;
     use crate::tls::codec::read_record;
     use crate::tls::refusal::expect::*;
     use crate::x509::{Certificate, DistinguishedName, Time, Validity};
+    use straumr_test_support::from_hex_vec;
 
     /// An RNG that returns a fixed script of bytes, then zeros - to reproduce
     /// the RFC 8448 server random and ephemeral key exactly.
@@ -1825,7 +1826,7 @@ mod tests {
         ServerConnection<crate::rng::HmacDrbg<Sha256>>,
         Result<(), Error>,
     ) {
-        let rng = crate::rng::HmacDrbg::<Sha256>::fixed(b"default-server", b"nonce", &[]);
+        let rng = crate::test_util::drbg(b"default-server", b"nonce");
         let mut server = ServerConnection::new(test_server_config(), rng);
         let raw = forged_hello(groups, shares).encode();
         let res = server.on_client_hello(hs_type::CLIENT_HELLO, &raw[4..], &raw);
@@ -1885,7 +1886,7 @@ mod tests {
     /// A share for `group` that is a valid public key. The hybrid's ML-KEM half is
     /// one of a client's own.
     fn valid_share(group: NamedGroup) -> (NamedGroup, Vec<u8>) {
-        let mut rng = crate::rng::HmacDrbg::<Sha256>::fixed(b"valid-share", b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(b"valid-share", b"nonce");
         let mut point = |curve| {
             BoxedEcdhPrivateKey::try_generate(curve, &mut rng)
                 .unwrap()
@@ -2090,7 +2091,7 @@ mod tests {
     #[test]
     fn an_offered_psk_is_checked_and_passed_over() {
         let outcome = |psk: Vec<u8>, drop: Option<ExtensionType>, retry: bool| {
-            let mut crng = crate::rng::HmacDrbg::<crate::hash::Sha256>::fixed(b"psk-c", b"n", &[]);
+            let mut crng = crate::test_util::drbg(b"psk-c", b"n");
             let share = X25519PrivateKey::try_generate(&mut crng)
                 .unwrap()
                 .public_key();
@@ -2193,7 +2194,6 @@ mod tests {
     /// client cert is rejected. (Self-signed leaf == its own trust anchor.)
     #[test]
     fn tls13_mtls_rejects_expired_client_cert() {
-        use crate::rng::HmacDrbg;
         use crate::tls::pki::RootCertStore;
         use crate::x509::CertSigner;
 
@@ -2220,7 +2220,7 @@ mod tests {
         let cfg = test_server_config()
             .configure(|opts| opts.client_auth = Some(crate::tls::ClientAuth::new(roots, true)))
             .configure(|opts| opts.verification_time = Some(Time::utc(2026, 1, 1, 0, 0, 0)));
-        let rng = HmacDrbg::<crate::hash::Sha256>::fixed(b"f1-13-s", b"nonce", &[]);
+        let rng = crate::test_util::drbg(b"f1-13-s", b"nonce");
         let mut s = ServerConnection::new(cfg, rng);
         s.state = State::WaitClientCertificate;
 
@@ -2235,7 +2235,6 @@ mod tests {
     /// the same enforced verification time.
     #[test]
     fn tls13_mtls_accepts_valid_client_cert() {
-        use crate::rng::HmacDrbg;
         use crate::tls::pki::RootCertStore;
         use crate::x509::CertSigner;
 
@@ -2262,7 +2261,7 @@ mod tests {
         let cfg = test_server_config()
             .configure(|opts| opts.client_auth = Some(crate::tls::ClientAuth::new(roots, true)))
             .configure(|opts| opts.verification_time = Some(Time::utc(2026, 1, 1, 0, 0, 0)));
-        let rng = HmacDrbg::<crate::hash::Sha256>::fixed(b"f1-13-s-ok", b"nonce", &[]);
+        let rng = crate::test_util::drbg(b"f1-13-s-ok", b"nonce");
         let mut s = ServerConnection::new(cfg, rng);
         s.state = State::WaitClientCertificate;
 
@@ -2279,15 +2278,13 @@ mod tests {
     /// point is `illegal_parameter`.
     #[test]
     fn compressed_ec_key_share_is_rejected() {
-        use crate::rng::HmacDrbg;
         for (curve, group) in [
             (CurveId::P256, NamedGroup::SECP256R1),
             (CurveId::P384, NamedGroup::SECP384R1),
         ] {
             let cfg = test_server_config().with_groups(alloc::vec![group]);
-            let mut server =
-                ServerConnection::new(cfg, HmacDrbg::<Sha256>::fixed(b"cmp-s", b"nonce", &[]));
-            let mut crng = HmacDrbg::<Sha256>::fixed(b"cmp-c", b"nonce", &[]);
+            let mut server = ServerConnection::new(cfg, crate::test_util::drbg(b"cmp-s", b"nonce"));
+            let mut crng = crate::test_util::drbg(b"cmp-c", b"nonce");
             let full = BoxedEcdhPrivateKey::try_generate(curve, &mut crng)
                 .unwrap()
                 .public_key()

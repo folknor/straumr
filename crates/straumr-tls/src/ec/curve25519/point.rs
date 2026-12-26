@@ -291,7 +291,7 @@ mod tests {
     /// The scalars both comb tests run over: the extremes, the group order and
     /// its neighbours, every digit at the ends of its range, and random ones.
     fn scalars(seed: &[u8]) -> [[u8; 32]; 64] {
-        use crate::rng::{HmacDrbg, RngCore};
+        use crate::rng::RngCore;
         let order = Uint::<4>::from_be_hex_const(
             "1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3ed",
         );
@@ -305,7 +305,7 @@ mod tests {
         out[7] = [0xff; 32];
         out[8] = [0x88; 32]; // every digit −8 or −7
         out[9] = [0x77; 32]; // every digit 7
-        let mut rng = HmacDrbg::<crate::hash::Sha256>::fixed(seed, b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(seed, b"nonce");
         for s in &mut out[10..] {
             rng.try_fill_bytes(s).unwrap();
         }
@@ -369,8 +369,7 @@ mod tests {
     /// random ones.
     #[test]
     fn radix16_signed_round_trips() {
-        use crate::hash::Sha256;
-        use crate::rng::{HmacDrbg, RngCore};
+        use crate::rng::RngCore;
         let check = |s: &[u8; 32]| {
             let d = radix16_signed(s);
             assert!(d[..64].iter().all(|&x| (-8..8).contains(&x)));
@@ -398,7 +397,7 @@ mod tests {
         check(&[0x80u8; 32]);
         check(&[0x88u8; 32]);
         check(&[0x78u8; 32]);
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"radix16-signed", b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(b"radix16-signed", b"nonce");
         for _ in 0..200 {
             let mut s = [0u8; 32];
             rng.try_fill_bytes(&mut s).unwrap();

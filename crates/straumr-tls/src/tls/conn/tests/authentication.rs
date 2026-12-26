@@ -31,8 +31,8 @@ fn rsa_pss_spki_server_negotiates_rsa_pss_pss_schemes() {
     for ((server_config, cert_der), want) in cases {
         let mut roots = RootCertStore::new();
         roots.add_der(cert_der).unwrap();
-        let mut crng = HmacDrbg::<Sha256>::fixed(b"loopback-pss-client", b"nonce", &[]);
-        let srng = HmacDrbg::<Sha256>::fixed(b"loopback-pss-server", b"nonce", &[]);
+        let mut crng = crate::test_util::drbg(b"loopback-pss-client", b"nonce");
+        let srng = crate::test_util::drbg(b"loopback-pss-server", b"nonce");
         let mut client = ClientConnection::new_with_offer(
             client_config(roots),
             loopback(),
@@ -63,8 +63,8 @@ fn rejects_wrong_hostname() {
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
 
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"hostname-client", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::fixed(b"hostname-server", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"hostname-client", b"nonce");
+    let srng = crate::test_util::drbg(b"hostname-server", b"nonce");
     // The server cert is for "loopback.example"; connect to a different name.
     let mut client =
         ClientConnection::new(client_config(roots), host("attacker.example"), &mut crng).unwrap();
@@ -87,8 +87,8 @@ fn rejects_expired_certificate() {
     let mut config = client_config(roots);
     config.options().verification_time = Some(Time::utc(2020, 1, 1, 0, 0, 0));
 
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"expiry-client", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::fixed(b"expiry-server", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"expiry-client", b"nonce");
+    let srng = crate::test_util::drbg(b"expiry-server", b"nonce");
     let mut client = ClientConnection::new(config, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
 
@@ -125,8 +125,8 @@ fn stapled_crl_no_revocation() {
     config.options().verification_time = Some(Time::utc(2026, 5, 1, 0, 0, 0));
     config.options().request_stapled_crl = true;
 
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"staple-ok-client", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::fixed(b"staple-ok-server", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"staple-ok-client", b"nonce");
+    let srng = crate::test_util::drbg(b"staple-ok-server", b"nonce");
     let mut client = ClientConnection::new(config, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
 
@@ -163,8 +163,8 @@ fn stapled_crl_revokes_leaf() {
     config.options().verification_time = Some(Time::utc(2026, 5, 1, 0, 0, 0));
     config.options().request_stapled_crl = true;
 
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"staple-rev-client", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::fixed(b"staple-rev-server", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"staple-rev-client", b"nonce");
+    let srng = crate::test_util::drbg(b"staple-rev-server", b"nonce");
     let mut client = ClientConnection::new(config, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
     assert_eq!(
@@ -182,8 +182,8 @@ fn no_staple_handshake_unchanged() {
     roots.add_der(root_der).unwrap();
     let mut config = client_config(roots);
     config.options().verification_time = Some(Time::utc(2026, 5, 1, 0, 0, 0));
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"staple-none-c", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::fixed(b"staple-none-s", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"staple-none-c", b"nonce");
+    let srng = crate::test_util::drbg(b"staple-none-s", b"nonce");
     let mut client = ClientConnection::new(config, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
     drive_pair(&mut client, &mut server);
@@ -214,8 +214,8 @@ fn stapled_crl_skipped_when_verification_disabled() {
     let mut config = client_config(RootCertStore::new());
     config.options().chain_status = crate::tls::config::ChainStatus::Unchecked;
     config.options().request_stapled_crl = true;
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"staple-noverify-c", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::fixed(b"staple-noverify-s", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"staple-noverify-c", b"nonce");
+    let srng = crate::test_util::drbg(b"staple-noverify-s", b"nonce");
     let mut client = ClientConnection::new(config, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
     drive_pair(&mut client, &mut server);
@@ -238,8 +238,8 @@ fn a_crl_request_with_a_body_is_refused_only_by_a_stapling_server() {
         }
         let mut config = client_config(RootCertStore::new());
         config.options().request_stapled_crl = true;
-        let mut crng = HmacDrbg::<Sha256>::fixed(b"crl-request-c", b"nonce", &[]);
-        let srng = HmacDrbg::<Sha256>::fixed(b"crl-request-s", b"nonce", &[]);
+        let mut crng = crate::test_util::drbg(b"crl-request-c", b"nonce");
+        let srng = crate::test_util::drbg(b"crl-request-s", b"nonce");
         let mut client = ClientConnection::new(config, loopback(), &mut crng).unwrap();
         let mut hello = decode_ch_record(&client.write_tls());
         let request = hello
@@ -293,8 +293,8 @@ fn stapled_ocsp_good() {
     let seen = alloc::sync::Arc::new(fixtures::SeenStaple::default());
     config.options().peer_verifier = Some(std::sync::Arc::<fixtures::SeenStaple>::clone(&seen));
 
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"ocsp-good-c", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::fixed(b"ocsp-good-s", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"ocsp-good-c", b"nonce");
+    let srng = crate::test_util::drbg(b"ocsp-good-s", b"nonce");
     let mut client = ClientConnection::new(config, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
 
@@ -335,8 +335,8 @@ fn stapled_ocsp_revoked() {
     let mut config = client_config(roots);
     config.options().verification_time = Some(Time::utc(2026, 5, 1, 0, 0, 0));
 
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"ocsp-rev-c", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::fixed(b"ocsp-rev-s", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"ocsp-rev-c", b"nonce");
+    let srng = crate::test_util::drbg(b"ocsp-rev-s", b"nonce");
     let mut client = ClientConnection::new(config, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
     assert_eq!(
@@ -375,8 +375,8 @@ fn stapled_ocsp_expired_rejected() {
     let mut config = client_config(roots);
     config.options().verification_time = Some(Time::utc(2026, 5, 1, 0, 0, 0));
 
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"ocsp-exp-c", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::fixed(b"ocsp-exp-s", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"ocsp-exp-c", b"nonce");
+    let srng = crate::test_util::drbg(b"ocsp-exp-s", b"nonce");
     let mut client = ClientConnection::new(config, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
     assert_eq!(
@@ -453,8 +453,8 @@ fn tls12_stapled_ocsp_good() {
     let seen = alloc::sync::Arc::new(fixtures::SeenStaple::default());
     cfg.options().peer_verifier = Some(std::sync::Arc::<fixtures::SeenStaple>::clone(&seen));
 
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"tls12-ocsp-good-c", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::fixed(b"tls12-ocsp-good-s", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"tls12-ocsp-good-c", b"nonce");
+    let srng = crate::test_util::drbg(b"tls12-ocsp-good-s", b"nonce");
     let mut client = ClientConnection12::new(cfg, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection12::new(server_config, srng);
     drive_pair(&mut client, &mut server);
@@ -495,8 +495,8 @@ fn tls12_stapled_ocsp_revoked() {
     let mut cfg = client_config12(roots);
     cfg.options().verification_time = Some(Time::utc(2026, 5, 1, 0, 0, 0));
 
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"tls12-ocsp-rev-c", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::fixed(b"tls12-ocsp-rev-s", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"tls12-ocsp-rev-c", b"nonce");
+    let srng = crate::test_util::drbg(b"tls12-ocsp-rev-s", b"nonce");
     let mut client = ClientConnection12::new(cfg, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection12::new(server_config, srng);
     assert_eq!(
@@ -588,8 +588,8 @@ fn client12_before_the_flight(
         opts.clock = std::sync::Arc::<ScriptedClock>::clone(clock);
         opts.peer_verifier = Some(std::sync::Arc::<SeenTimes>::clone(verifier));
     });
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"one-judgement-c", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::fixed(b"one-judgement-s", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"one-judgement-c", b"nonce");
+    let srng = crate::test_util::drbg(b"one-judgement-s", b"nonce");
     let mut client = ClientConnection12::new(config, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection12::new(server_config, srng);
     server.read_tls(&client.write_tls());
@@ -790,7 +790,7 @@ fn ca_signed_ecdsa_leaf_12() -> (ServerConfig12, Vec<u8>, Vec<u8>) {
     );
     let root = Certificate::self_signed(&ca_key, &ca_name, &validity, 1, true).unwrap();
 
-    let mut rng = HmacDrbg::<Sha256>::fixed(b"stapling12-leaf", b"nonce", &[]);
+    let mut rng = crate::test_util::drbg(b"stapling12-leaf", b"nonce");
     let leaf_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let leaf = Certificate::issue_general(
         &CertSigner::Rsa(&BoxedRsaPrivateKey::from_pkcs1_der(&ca_key.to_pkcs1_der()).unwrap()),

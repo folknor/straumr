@@ -2820,7 +2820,7 @@ mod tests {
     #[test]
     fn random_nonce_is_present_and_correct_length() {
         let (issuer, leaf, _) = issuer_and_leaf();
-        let mut rng = crate::rng::HmacDrbg::<crate::hash::Sha256>::fixed(b"ocsp-nonce", b"n", &[]);
+        let mut rng = crate::test_util::drbg(b"ocsp-nonce", b"n");
         let req = OcspRequestBuilder::new(&leaf, &issuer)
             .unwrap()
             .random_nonce(&mut rng)

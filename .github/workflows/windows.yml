@@ -11,7 +11,7 @@ jobs:
     runs-on: windows-2022
     # More than the limits of the steps together. A job that reaches its own
     # limit is cancelled, and the steps that report on the tests are skipped.
-    timeout-minutes: 180
+    timeout-minutes: 230
     env:
       RUST_BACKTRACE: '1'
       RUSTUP_TOOLCHAIN: 1.95.0-x86_64-pc-windows-msvc
@@ -101,7 +101,30 @@ jobs:
         # comes before the next step, whose nextest run writes to the same place.
         run: |
           Copy-Item target/nextest/ci/junit.xml windows-logs/junit.xml
-          python scripts/ci_required_tests.py windows-logs/junit.xml
+          python scripts/ci_required_tests.py workspace windows-logs/junit.xml
+          exit $LASTEXITCODE
+      - name: TLS probe
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' && steps.nextest.outcome == 'success' }}
+        # Above the global-timeout in .config/nextest.toml, and the time to compile.
+        timeout-minutes: 45
+        env:
+          RUSTFLAGS: --cfg straumr_probe
+          CARGO_TARGET_DIR: ${{ github.workspace }}\target\probe
+        # The parts of tests/probe.rs that need `straumr_probe`, beside the others. The
+        # flags are for this build alone, so it has a directory of its own. The report
+        # goes to the workspace's directory all the same. No features: none of them has
+        # to do with it.
+        run: |
+          Remove-Item target/nextest/ci/junit.xml -ErrorAction SilentlyContinue
+          cargo nextest run --profile ci --locked -p straumr-tls --test probe 2>&1 |
+            Tee-Object windows-logs/probe.txt
+          exit $LASTEXITCODE
+      - name: Require the probe's test results
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' && steps.nextest.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          Copy-Item target/nextest/ci/junit.xml windows-logs/probe-junit.xml
+          python scripts/ci_required_tests.py probe windows-logs/probe-junit.xml
           exit $LASTEXITCODE
       - name: Read Windows proxy settings
         if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.nextest.outcome == 'success' }}

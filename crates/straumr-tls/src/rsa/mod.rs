@@ -4,7 +4,7 @@ mod codec;
 mod digest_info;
 #[cfg(test)]
 #[path = "tests/fixtures.rs"]
-pub(crate) mod fixtures;
+mod fixtures;
 mod key;
 mod keygen;
 mod private_op;
@@ -19,7 +19,11 @@ mod pkcs1;
 mod pss;
 pub use pss::{PssSalt, PssSpec};
 
+#[cfg(straumr_probe)]
+pub use key::rsa_key_without_primes;
 pub use key::{BoxedRsaPrivateKey, BoxedRsaPublicKey};
+#[cfg(any(test, straumr_probe))]
+pub use private_op::assert_fresh_blinding;
 
 pub use digest_info::Pkcs1Digest;
 pub use emsa::{Mgf1Scheme, PssHasher, PssShake, ShakeScheme};

@@ -2,8 +2,8 @@ use super::*;
 use crate::der::{encode_integer, encode_octet_string, encode_sequence, encode_tlv};
 use crate::hash::sha256;
 use crate::rng::OsRng;
-use crate::test_util::from_hex;
 use std::fs;
+use straumr_test_support::from_hex;
 use straumr_test_support::{Scratch, require_peer};
 const SETS: [ParameterSet; 3] = [
     ParameterSet::MlDsa44,

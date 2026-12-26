@@ -9,11 +9,11 @@ use super::*;
 fn tls12_server_writes_downgrade_sentinel() {
     let (server_config, _cert_der) = rsa_server12();
     let server_config = server_config.with_supports_tls13(true);
-    let srng = HmacDrbg::<Sha256>::fixed(b"dg-sentinel-s", b"nonce", &[]);
+    let srng = crate::test_util::drbg(b"dg-sentinel-s", b"nonce");
     let mut server = ServerConnection12::new(server_config, srng);
 
     // A version-spanning offer must actually permit TLS 1.2.
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"dg-sentinel-c", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"dg-sentinel-c", b"nonce");
     let mut random = [0u8; 32];
     crng.try_fill_bytes(&mut random).unwrap();
     let ch = ClientHello {
@@ -77,10 +77,10 @@ fn tls12_server_accepts_fallback_at_its_maximum() {
 
 fn check_scsv(fallback: bool) {
     let (server_config, _cert_der) = rsa_server12();
-    let srng = HmacDrbg::<Sha256>::fixed(b"scsv-echo-s", b"nonce", &[]);
+    let srng = crate::test_util::drbg(b"scsv-echo-s", b"nonce");
     let mut server = ServerConnection12::new(server_config, srng);
 
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"scsv-echo-c", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"scsv-echo-c", b"nonce");
     let mut random = [0u8; 32];
     crng.try_fill_bytes(&mut random).unwrap();
     let mut ch = ClientHello {
@@ -139,7 +139,7 @@ fn tls12_client_rejects_hello_request_post_handshake() {
     let (server_config1, server_cert_der1) = rsa_server12();
     let mut roots1 = RootCertStore::new();
     roots1.add_der(server_cert_der1).unwrap();
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"hr-mid-c", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"hr-mid-c", b"nonce");
     let mut client1 = ClientConnection12::new_with_offer(
         client_config12(roots1),
         loopback(),
@@ -149,7 +149,7 @@ fn tls12_client_rejects_hello_request_post_handshake() {
     );
     let mut server1 = ServerConnection12::new(
         server_config1,
-        HmacDrbg::<Sha256>::fixed(b"hr-mid-s", b"nonce", &[]),
+        crate::test_util::drbg(b"hr-mid-s", b"nonce"),
     );
     let hr = HelloRequest.encode();
     let mut rec: Vec<u8> = Vec::new();
@@ -169,8 +169,8 @@ fn tls12_client_rejects_hello_request_post_handshake() {
     let (server_config2, server_cert_der2) = rsa_server12();
     let mut roots2 = RootCertStore::new();
     roots2.add_der(server_cert_der2).unwrap();
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"hr-post-c", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::fixed(b"hr-post-s", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"hr-post-c", b"nonce");
+    let srng = crate::test_util::drbg(b"hr-post-s", b"nonce");
     let mut client2 = ClientConnection12::new_with_offer(
         client_config12(roots2),
         loopback(),
@@ -245,7 +245,7 @@ fn tls12_client_rejects_hello_request_post_handshake() {
 #[test]
 fn tls12_client_omits_fallback_scsv() {
     // Default: SCSV is absent from the CH suite list.
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"scsv-off", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"scsv-off", b"nonce");
     let cfg = client_config12(RootCertStore::new());
     let mut client = ClientConnection12::new(cfg, host("example.com"), &mut crng).unwrap();
     let bytes = client.write_tls();
@@ -310,8 +310,8 @@ fn tls12_legacy_fallback_when_server_omits_ems() {
     let (server_config, cert_der) = rsa_server12();
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"ems-fallback-c", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::fixed(b"ems-fallback-s", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"ems-fallback-c", b"nonce");
+    let srng = crate::test_util::drbg(b"ems-fallback-s", b"nonce");
     // Both peers opt out of the EMS requirement so the legacy
     // randoms-only PRF path can complete (test documents that path).
     let mut client = ClientConnection12::new_with_offer(
@@ -344,8 +344,8 @@ fn tls12_no_ems_carries_data_and_exports_nothing() {
     let server_config = server_config.configure(|opts| opts.require_extended_master_secret = false);
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der.clone()).unwrap();
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"legacy-rt-1c", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::fixed(b"legacy-rt-1s", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"legacy-rt-1c", b"nonce");
+    let srng = crate::test_util::drbg(b"legacy-rt-1s", b"nonce");
     let mut client = ClientConnection12::new_with_offer(
         client_config12(roots).configure(|opts| opts.require_extended_master_secret = false),
         loopback(),

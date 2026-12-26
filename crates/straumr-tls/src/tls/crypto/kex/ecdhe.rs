@@ -107,7 +107,7 @@ mod tests {
     ];
 
     fn rng(tag: &[u8]) -> HmacDrbg<Sha256> {
-        HmacDrbg::<Sha256>::fixed(tag, b"ecdhe-tests", &[])
+        crate::test_util::drbg(tag, b"ecdhe-tests")
     }
 
     #[test]

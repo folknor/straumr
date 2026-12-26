@@ -107,7 +107,7 @@ pub fn try_hkdf_expand<D: Digest>(prk: &Prk<D>, info: &[u8], out: &mut [u8]) -> 
 mod tests {
     use super::*;
     use crate::hash::Sha256;
-    use crate::test_util::from_hex;
+    use straumr_test_support::from_hex;
 
     #[test]
     fn rfc5869_case1() {

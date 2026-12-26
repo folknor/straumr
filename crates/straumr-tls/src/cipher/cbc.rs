@@ -117,7 +117,7 @@ impl ZeroizeOnDrop for Cbc {}
 mod tests {
     use super::*;
     use crate::cipher::Aes128;
-    use crate::test_util::from_hex;
+    use straumr_test_support::from_hex;
 
     const PLAINTEXT: &str = "6bc1bee22e409f96e93d7e117393172a\
                              ae2d8a571e03ac9c9eb76fac45af8e51\

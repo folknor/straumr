@@ -4,7 +4,6 @@ use crate::bignum::SecretExponent;
 use crate::bignum::prime::{TrialDivision, is_prime_boxed};
 use crate::bignum::test_support::inverse_oracle::inv_mod_boxed;
 use crate::hash::{Sha1, Sha256};
-use crate::rng::HmacDrbg;
 use crate::rsa::fixtures::{
     MIN_RSA_KEYGEN_BITS, crt_params, from_pkcs8_pem_encrypted, raw_input_be, raw_private,
 };
@@ -39,7 +38,7 @@ fn boxed_priv() -> BoxedRsaPrivateKey {
 fn mgf1_default_and_mixed_digests() {
     let (_, pk) = boxed_pub();
     let sk = boxed_priv();
-    let drbg = || HmacDrbg::<Sha256>::fixed(b"boxed-mgf", b"nonce", &[]);
+    let drbg = || crate::test_util::drbg(b"boxed-mgf", b"nonce");
 
     let a = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
         .sign(&sk, b"m", &mut drbg())
@@ -105,7 +104,7 @@ fn boxed_pub() -> (crate::rsa::BoxedRsaPrivateKey, BoxedRsaPublicKey) {
 #[test]
 fn reconstructed_public_key_verifies_signatures() {
     let (key, boxed) = boxed_pub();
-    let mut r = HmacDrbg::<Sha256>::fixed(b"boxed-rsa", b"nonce", &[]);
+    let mut r = crate::test_util::drbg(b"boxed-rsa", b"nonce");
 
     let s1 = key.sign_pkcs1v15::<Sha256>(b"hello").unwrap();
     boxed.verify_pkcs1v15::<Sha256>(b"hello", &s1).unwrap();
@@ -134,7 +133,7 @@ fn boxed_from_pkcs1_der() {
 fn generate_runtime_key_signs_and_exports() {
     // A small modulus keeps the test fast; the path is identical for larger
     // sizes.
-    let mut r = HmacDrbg::<Sha256>::fixed(b"boxed-keygen", b"nonce", &[]);
+    let mut r = crate::test_util::drbg(b"boxed-keygen", b"nonce");
     let key = crate::rsa::fixtures::try_generate(1024, BoxedUint::from_u64(65537), &mut r).unwrap();
     assert_eq!(key.modulus().bit_len(), 1024);
 
@@ -266,7 +265,7 @@ fn from_pkcs1_der_rejects_private_exponent_out_of_range() {
 /// `try_generate` must refuse it up front instead of looping forever.
 #[test]
 fn try_generate_rejects_even_exponent() {
-    let mut r = HmacDrbg::<Sha256>::fixed(b"boxed-keygen-bad-e", b"nonce", &[]);
+    let mut r = crate::test_util::drbg(b"boxed-keygen-bad-e", b"nonce");
     assert_eq!(
         crate::rsa::fixtures::try_generate(1024, BoxedUint::from_u64(2), &mut r).err(),
         Some(Error::InvalidKey)
@@ -276,7 +275,7 @@ fn try_generate_rejects_even_exponent() {
 /// `e = 1` gives `d = 1` (the identity map); refused.
 #[test]
 fn try_generate_rejects_unit_exponent() {
-    let mut r = HmacDrbg::<Sha256>::fixed(b"boxed-keygen-bad-e", b"nonce", &[]);
+    let mut r = crate::test_util::drbg(b"boxed-keygen-bad-e", b"nonce");
     assert_eq!(
         crate::rsa::fixtures::try_generate(1024, BoxedUint::from_u64(1), &mut r).err(),
         Some(Error::InvalidKey)
@@ -286,7 +285,7 @@ fn try_generate_rejects_unit_exponent() {
 /// `bits = 2` used to underflow inside the prime generator.
 #[test]
 fn try_generate_rejects_tiny_modulus() {
-    let mut r = HmacDrbg::<Sha256>::fixed(b"boxed-keygen-bad-bits", b"nonce", &[]);
+    let mut r = crate::test_util::drbg(b"boxed-keygen-bad-bits", b"nonce");
     assert_eq!(
         crate::rsa::fixtures::try_generate(2, BoxedUint::from_u64(65537), &mut r).err(),
         Some(Error::InvalidLength)
@@ -402,7 +401,7 @@ fn rsa_contract_blinding_retries_non_units() {
 fn rsa_contract_signing_checks_the_full_width_result() {
     let mut key = boxed_priv();
     key.d = BoxedUint::from_u64(1);
-    let mut rng = HmacDrbg::<Sha256>::fixed(b"invalid key", b"nonce", &[]);
+    let mut rng = crate::test_util::drbg(b"invalid key", b"nonce");
     assert_eq!(key.sign_pkcs1v15::<Sha256>(b"m"), Err(Error::InvalidKey));
     assert_eq!(
         PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest).sign(&key, b"m", &mut rng),
@@ -428,7 +427,7 @@ fn unverifiable_private_op_fails_closed() {
         raw_private_checked_boxed(&key, &c, &[0; 16]),
         Err(Error::InvalidKey)
     );
-    let mut rng = HmacDrbg::<Sha256>::fixed(b"broken key", b"nonce", &[]);
+    let mut rng = crate::test_util::drbg(b"broken key", b"nonce");
     assert_eq!(
         key.sign_pkcs1v15::<Sha256>(b"broken key"),
         Err(Error::InvalidKey)
@@ -507,7 +506,7 @@ fn boxed_private_key_signs() {
 /// Helper: generates a small (1024-bit) RSA key. Faster than 2048 in
 /// debug and exercises the same encoding path.
 fn gen_small_key(seed: &[u8]) -> BoxedRsaPrivateKey {
-    let mut rng = HmacDrbg::<Sha256>::fixed(seed, b"n", &[]);
+    let mut rng = crate::test_util::drbg(seed, b"n");
     crate::rsa::fixtures::try_generate(1024, BoxedUint::from_u64(65537), &mut rng).unwrap()
 }
 
@@ -545,7 +544,7 @@ fn rsa_private_key_pkcs8_pem_roundtrip() {
 #[test]
 fn rsa_encrypted_pkcs8_pem_roundtrip() {
     let sk = gen_small_key(b"rsa-pkcs8-pem-enc");
-    let mut rng = HmacDrbg::<Sha256>::fixed(b"pbes2-enc", b"nonce", &[]);
+    let mut rng = crate::test_util::drbg(b"pbes2-enc", b"nonce");
     let params = crate::der::pkcs8::pbes2::Pbes2Params {
         // Tests run with a tiny iteration count for speed.
         kdf: crate::der::pkcs8::pbes2::KdfChoice::Pbkdf2HmacSha256 { iterations: 10_000 },
@@ -583,7 +582,7 @@ fn rsa_encrypted_pkcs8_pem_roundtrip() {
 #[test]
 fn rsa_encrypted_pkcs8_der_roundtrip_cbc() {
     let sk = gen_small_key(b"rsa-pkcs8-der-cbc");
-    let mut rng = HmacDrbg::<Sha256>::fixed(b"pbes2-cbc", b"nonce", &[]);
+    let mut rng = crate::test_util::drbg(b"pbes2-cbc", b"nonce");
     let params = crate::der::pkcs8::pbes2::Pbes2Params {
         kdf: crate::der::pkcs8::pbes2::KdfChoice::Pbkdf2HmacSha512 { iterations: 10_000 },
         cipher: crate::der::pkcs8::pbes2::CipherChoice::Aes256Cbc,
@@ -914,7 +913,7 @@ fn blinder_derivation_handles_non_multiple_of_32_modulus_length() {
     let mut nb = vec![0u8; k];
     let mut x = 0x9e37_79b9_7f4a_7c15u64;
     for b in &mut nb {
-        *b = crate::hash::test_rng::xorshift(&mut x) as u8;
+        *b = straumr_test_support::random::xorshift(&mut x) as u8;
     }
     nb[0] |= 0x80;
     nb[k - 1] |= 1;
@@ -1003,7 +1002,7 @@ struct ThreePrime {
 /// above the default parse floor so the DER parsers accept it) and
 /// derives `d`.
 fn three_prime_components(seed: &[u8]) -> ThreePrime {
-    let mut rng = HmacDrbg::<Sha256>::fixed(seed, b"three-prime", &[]);
+    let mut rng = crate::test_util::drbg(seed, b"three-prime");
     let e = BoxedUint::from_u64(65537);
     let one = BoxedUint::from_u64(1);
     let table = TrialDivision::new();
@@ -1128,7 +1127,7 @@ fn three_prime_crt_matches_full_width_and_roundtrips() {
     }
 
     let pk = key.public_key();
-    let mut rng = HmacDrbg::<Sha256>::fixed(b"rsa-three-prime-ops", b"n", &[]);
+    let mut rng = crate::test_util::drbg(b"rsa-three-prime-ops", b"n");
     let sig = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
         .sign(&key, b"pss", &mut rng)
         .unwrap();
@@ -1330,7 +1329,7 @@ fn from_parts(parts: [BoxedUint; 8]) -> Result<BoxedRsaPrivateKey, Error> {
 #[test]
 fn generate_accepts_odd_and_small_sizes() {
     for bits in [256usize, 384, 511, 513, 1023, 1025] {
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"rsa-odd-keygen", &bits.to_be_bytes(), &[]);
+        let mut rng = crate::test_util::drbg(b"rsa-odd-keygen", &bits.to_be_bytes());
         let key =
             crate::rsa::fixtures::try_generate(bits, BoxedUint::from_u64(65537), &mut rng).unwrap();
         assert_eq!(key.modulus().bit_len(), bits, "modulus size at {bits}");
@@ -1362,14 +1361,14 @@ fn generate_accepts_odd_and_small_sizes() {
 #[test]
 fn try_generate_is_reproducible_and_rejects_out_of_range() {
     let e = BoxedUint::from_u64(65537);
-    let mut r1 = HmacDrbg::<Sha256>::fixed(b"rsa-try-keygen", b"nonce", &[]);
-    let mut r2 = HmacDrbg::<Sha256>::fixed(b"rsa-try-keygen", b"nonce", &[]);
+    let mut r1 = crate::test_util::drbg(b"rsa-try-keygen", b"nonce");
+    let mut r2 = crate::test_util::drbg(b"rsa-try-keygen", b"nonce");
     let a = crate::rsa::fixtures::try_generate(1024, e.clone(), &mut r1).unwrap();
     let b = crate::rsa::fixtures::try_generate(1024, e.clone(), &mut r2).unwrap();
     assert_eq!(a.modulus(), b.modulus());
     assert_eq!(a.private_exponent(), b.private_exponent());
 
-    let mut r = HmacDrbg::<Sha256>::fixed(b"rsa-try-keygen-bad", b"nonce", &[]);
+    let mut r = crate::test_util::drbg(b"rsa-try-keygen-bad", b"nonce");
     for bits in [0usize, 2, 255, RsaPolicy::DEFAULT.max_bits + 1] {
         assert_eq!(
             crate::rsa::fixtures::try_generate(bits, e.clone(), &mut r).err(),
@@ -1650,7 +1649,7 @@ stHJrkevmapsUcI1zWxYKH/5C4VKRT7+Tk4P1cVTH8GmOuJQdXAMP6sCAwEAAQ==
 #[test]
 fn insecure_parsers_accept_512_bit_openssl_key() {
     use crate::keys::AnyPublicKey;
-    use crate::test_util::from_hex_vec;
+    use straumr_test_support::from_hex_vec;
     let ossl_sig = from_hex_vec(
         "1ff21365a01c26137e0cc3c1299614ffa8a4aa1bbd77283e26f88be4cfae3764\
              81c57ea06e7009341eb603ea9d16abe59850fce9cdf1f8fa9d7087d82d92d86a",
@@ -1750,7 +1749,7 @@ fn policy_bounds_primes_and_exponent() {
 fn legacy_floor_is_256_bits() {
     use crate::keys::AnyPublicKey;
     let legacy = &RsaPolicy::LEGACY;
-    let mut rng = HmacDrbg::<Sha256>::fixed(b"insecure-floor", b"nonce", &[]);
+    let mut rng = crate::test_util::drbg(b"insecure-floor", b"nonce");
     let sk = crate::rsa::fixtures::try_generate(256, BoxedUint::from_u64(65537), &mut rng).unwrap();
     let back = BoxedRsaPrivateKey::from_pkcs1_der_with_policy(&sk.to_pkcs1_der(), legacy).unwrap();
     assert!(bool::from(back.modulus().ct_eq(sk.modulus())));
@@ -1861,7 +1860,7 @@ fn cached_blinding_pairs_are_consistent() {
 #[test]
 fn raw_round_trips_across_sizes() {
     for bits in [512usize, 768, 1024, 1031, 1536, 2048, 2049] {
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"sizes", &bits.to_be_bytes(), &[]);
+        let mut rng = crate::test_util::drbg(b"sizes", &bits.to_be_bytes());
         let key =
             crate::rsa::fixtures::try_generate(bits, BoxedUint::from_u64(65537), &mut rng).unwrap();
         let pk = key.public_key();
@@ -1879,21 +1878,62 @@ fn raw_round_trips_across_sizes() {
     }
 }
 
-/// The PSS salt of an issued certificate is derived from public values. If the
-/// blinding came from there too, two copies of a key would repeat each other.
+/// A salt that the caller names is public. If the blinding came from there too,
+/// two copies of a key would repeat each other.
 #[test]
-fn deterministic_pss_issuance_does_not_repeat_the_blinding() {
-    let issue = || {
-        let key = rsa_test_key_a();
-        let signer = crate::x509::CertSigner::RsaPss(&key, crate::hash::HashId::Sha256);
-        let sig = signer.sign(b"tbs").unwrap();
-        // The next pair on the same walk is a function of the one just used.
-        let next = key.blind_cache.take(&key.public.mont, 0, || None).unwrap();
-        (sig, next)
-    };
-    let (first, second) = (issue(), issue());
-    assert_eq!(first.0, second.0);
-    assert_ne!(first.1, second.1);
+fn a_named_pss_salt_does_not_name_the_blinding() {
+    let key = rsa_test_key_a();
+    let [first, second] = crate::rsa::assert_fresh_blinding(&key, |key| {
+        PssSpec::<Mgf1Scheme<Sha256>>::sign_with_salt(key, b"tbs", &[7; 32]).unwrap()
+    });
+    assert_eq!(first, second);
+    PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
+        .verify(key.public_key(), b"tbs", &first)
+        .unwrap();
+}
+
+/// What a private operation makes with a wrong exponent stays inside, also
+/// where there are no primes to blind or compute with. In every padding.
+#[test]
+fn a_key_without_primes_and_a_wrong_exponent_signs_nothing() {
+    use crate::hash::{Sha384, Sha512};
+    let good = rsa_test_key_a();
+    let wrong = BoxedRsaPrivateKey::from_components(
+        good.public.n.clone(),
+        good.public.e.clone(),
+        BoxedUint::from_u64(12345),
+    );
+    assert!(wrong.crt.is_none());
+    let mut rng = crate::test_util::drbg(b"wrong", b"n");
+    macro_rules! pss {
+        ($($hash:ty),+) => {$(
+            let spec = PssSpec::<Mgf1Scheme<$hash>>::new(PssSalt::Digest);
+            assert_eq!(spec.sign(&wrong, b"m", &mut rng), Err(Error::InvalidKey));
+            spec.sign(&good, b"m", &mut rng).unwrap();
+        )+};
+    }
+    pss!(Sha256, Sha384, Sha512);
+    assert_eq!(
+        wrong.sign_pkcs1v15_with_rng::<Sha256, _>(b"m", &mut rng),
+        Err(Error::InvalidKey)
+    );
+    good.sign_pkcs1v15_with_rng::<Sha256, _>(b"m", &mut rng)
+        .unwrap();
+}
+
+/// A reader does not test the factors for being prime. The key it lets through
+/// has all its parts, and neither path makes a signature with them.
+#[test]
+fn a_composite_factor_signs_nothing() {
+    let key = crate::test_util::rsa_key_with_a_composite_factor();
+    assert!(key.crt.is_some());
+    assert_eq!(key.sign_pkcs1v15::<Sha256>(b"m"), Err(Error::InvalidKey));
+    let plain = BoxedRsaPrivateKey::from_components(
+        key.public.n.clone(),
+        key.public.e.clone(),
+        key.d.clone(),
+    );
+    assert_eq!(plain.sign_pkcs1v15::<Sha256>(b"m"), Err(Error::InvalidKey));
 }
 
 /// Primes that do not factor `n` undo the blinding wrongly on both paths.
@@ -1915,7 +1955,7 @@ fn primes_of_another_modulus_sign_nothing() {
 /// the signature leaves in that octet has to be zero.
 #[test]
 fn pss_refuses_a_value_above_the_encoded_message() {
-    let mut rng = HmacDrbg::<Sha256>::fixed(b"pss-1025", b"nonce", &[]);
+    let mut rng = crate::test_util::drbg(b"pss-1025", b"nonce");
     let key =
         crate::rsa::fixtures::try_generate(1025, BoxedUint::from_u64(65537), &mut rng).unwrap();
     let pk = key.public_key();
@@ -1976,7 +2016,7 @@ fn blinded_and_unblinded_raw_results_agree() {
 
 #[test]
 fn keygen_roundtrip_rsa2048() {
-    let mut rng = HmacDrbg::<Sha256>::fixed(b"rsa-keygen-test", b"nonce", &[]);
+    let mut rng = crate::test_util::drbg(b"rsa-keygen-test", b"nonce");
     let e = BoxedUint::from_u64(65537);
     let key = crate::rsa::fixtures::try_generate(2048, e.clone(), &mut rng).unwrap();
     assert!(key.modulus().is_odd());

@@ -19,8 +19,8 @@ fn alpn_negotiates_h2() {
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
 
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"alpn-client", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::fixed(b"alpn-server", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"alpn-client", b"nonce");
+    let srng = crate::test_util::drbg(b"alpn-server", b"nonce");
     let mut client = ClientConnection::new(
         client_config(roots).configure(|opts| {
             opts.alpn_protocols = alloc::vec![b"http/1.1".to_vec(), b"h2".to_vec()];
@@ -46,8 +46,8 @@ fn alpn_no_overlap_rejected() {
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
 
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"alpn-bad-client", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::fixed(b"alpn-bad-server", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"alpn-bad-client", b"nonce");
+    let srng = crate::test_util::drbg(b"alpn-bad-server", b"nonce");
     let mut client = ClientConnection::new(
         client_config(roots)
             .configure(|opts| opts.alpn_protocols = alloc::vec![b"http/1.1".to_vec()]),
@@ -90,7 +90,7 @@ fn rejects_duplicate_extensions_in_server_hello() {
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
 
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"dup-ext-client", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"dup-ext-client", b"nonce");
     let mut client = ClientConnection::new_with_offer(
         client_config(roots),
         loopback(),
@@ -142,7 +142,7 @@ fn rejects_unoffered_cipher_suite_in_server_hello() {
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
 
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"unoffered-suite-client", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"unoffered-suite-client", b"nonce");
     let mut client = ClientConnection::new_with_offer(
         client_config(roots),
         loopback(),
@@ -192,7 +192,7 @@ fn rejects_unoffered_key_share_group_in_server_hello() {
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
 
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"unoffered-group-client", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"unoffered-group-client", b"nonce");
     let mut client = ClientConnection::new_with_offer(
         client_config(roots),
         loopback(),
@@ -241,7 +241,7 @@ fn rejects_unoffered_key_share_group_in_server_hello() {
 #[test]
 fn rejects_server_hello_key_share_for_a_group_without_a_client_share() {
     use crate::ec::{BoxedEcdhPrivateKey, x25519::X25519PrivateKey};
-    let mut rng = HmacDrbg::<Sha256>::fixed(b"no-share-group", b"nonce", &[]);
+    let mut rng = crate::test_util::drbg(b"no-share-group", b"nonce");
     let p256 = BoxedEcdhPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let x25519 = X25519PrivateKey::try_generate(&mut rng).unwrap();
     for (group, key) in [
@@ -268,7 +268,7 @@ fn the_server_hello_after_a_retry_keeps_to_the_shares() {
     use crate::ec::{BoxedEcdhPrivateKey, x25519::X25519PrivateKey};
     const P: NamedGroup = NamedGroup::SECP384R1;
     const X: NamedGroup = NamedGroup::X25519;
-    let mut rng = HmacDrbg::<Sha256>::fixed(b"after-retry", b"nonce", &[]);
+    let mut rng = crate::test_util::drbg(b"after-retry", b"nonce");
     let p384 = BoxedEcdhPrivateKey::try_generate(CurveId::P384, &mut rng).unwrap();
     let p384 = p384.public_key().to_sec1();
     let x25519 = X25519PrivateKey::try_generate(&mut rng).unwrap();
@@ -309,7 +309,7 @@ fn hybrid_share_lengths_are_illegal_parameters() {
         (NamedGroup::SECP384R1MLKEM1024, 1665, 1665),
     ] {
         for delta in [-1, 1] {
-            let mut rng = HmacDrbg::<Sha256>::fixed(b"hybrid-length", b"nonce", &[]);
+            let mut rng = crate::test_util::drbg(b"hybrid-length", b"nonce");
             let mut client = ClientConnection::new_with_offer(
                 client_config(RootCertStore::new()),
                 loopback(),
@@ -374,8 +374,8 @@ fn hostile_shares_for_the_nist_groups_are_illegal_parameters() {
             let (server_config, cert_der) = rsa_server();
             let mut roots = RootCertStore::new();
             roots.add_der(cert_der).unwrap();
-            let mut crng = HmacDrbg::<Sha256>::fixed(b"hostile-share-c", b"nonce", &[]);
-            let srng = HmacDrbg::<Sha256>::fixed(b"hostile-share-s", b"nonce", &[]);
+            let mut crng = crate::test_util::drbg(b"hostile-share-c", b"nonce");
+            let srng = crate::test_util::drbg(b"hostile-share-s", b"nonce");
             let mut client = ClientConnection::new_with_offer(
                 client_config(roots),
                 loopback(),
@@ -456,8 +456,8 @@ fn tls12_cipher_suite_restriction_is_honoured() {
     let (server_config, cert_der) = rsa_server12();
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"suite-restrict-c", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::fixed(b"suite-restrict-s", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"suite-restrict-c", b"nonce");
+    let srng = crate::test_util::drbg(b"suite-restrict-s", b"nonce");
 
     // Restrict to AES-256-GCM only; the server's default top pick would be
     // AES-128-GCM, so seeing 0xC030 proves the restriction took effect.
@@ -477,8 +477,8 @@ fn tls12_cipher_suite_restriction_is_honoured() {
 #[test]
 fn tls12_rejects_client_with_no_overlap_suite() {
     let (server_config, _cert_der) = rsa_server12();
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"loopback12-bad-c", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::fixed(b"loopback12-bad-s", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"loopback12-bad-c", b"nonce");
+    let srng = crate::test_util::drbg(b"loopback12-bad-s", b"nonce");
 
     // The client offers TLS 1.2 suites, but they're all in the ECDSA half
     // (no RSA match for an RSA-keyed server). The server picks none →
@@ -544,7 +544,7 @@ fn tls13_server_rejects_non_null_compression_methods() {
     )
     .unwrap();
 
-    let srng = HmacDrbg::<Sha256>::fixed(b"compress-s", b"nonce", &[]);
+    let srng = crate::test_util::drbg(b"compress-s", b"nonce");
     let mut server = ServerConnection::new(server_config, srng);
     server.read_tls(&wire);
     assert!(matches!(

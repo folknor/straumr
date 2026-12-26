@@ -1042,8 +1042,6 @@ mod tests {
     /// all-ones) and a batch of random ones.
     #[test]
     fn mul_generator_matches_generic_scalar_mul() {
-        use crate::hash::Sha256;
-        use crate::rng::HmacDrbg;
         let curve = P256::new();
         let g = curve.generator();
         let n = P256::order();
@@ -1070,7 +1068,7 @@ mod tests {
             check(k);
         }
 
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"p256-comb-differential", b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(b"p256-comb-differential", b"nonce");
         for _ in 0..32 {
             check(&random_fe(&mut rng));
         }
@@ -1081,12 +1079,10 @@ mod tests {
     /// edge scalars and a random batch, for a random non-generator base.
     #[test]
     fn mul_double_vartime_matches_constant_time() {
-        use crate::hash::Sha256;
-        use crate::rng::HmacDrbg;
         let curve = P256::new();
         let n = P256::order();
 
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"p256-vartime-differential", b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(b"p256-vartime-differential", b"nonce");
 
         // A "random" public point Q = t·G.
         let t = random_fe(&mut rng).reduce(&n);
@@ -1222,12 +1218,10 @@ mod tests {
     /// n`, the documented policy) and a random batch.
     #[test]
     fn ladders_match_double_and_add_reference() {
-        use crate::hash::Sha256;
-        use crate::rng::HmacDrbg;
         let curve = P256::new();
         let n = P256::order();
         let g = curve.generator();
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"p256-ladder-reference", b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(b"p256-ladder-reference", b"nonce");
         let mut rand_fe = || random_fe(&mut rng);
         let (qx, qy) = curve
             .to_affine(&curve.mul_generator(&rand_fe().reduce(&n)))
@@ -1277,12 +1271,10 @@ mod tests {
     /// formula precisely so these come out right.
     #[test]
     fn ladders_final_window_exceptions() {
-        use crate::hash::Sha256;
-        use crate::rng::HmacDrbg;
         let curve = P256::new();
         let n = P256::order();
         let g = curve.generator();
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"p256-final-window", b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(b"p256-final-window", b"nonce");
         let t = random_fe(&mut rng).reduce(&n);
         let (qx, qy) = curve.to_affine(&curve.mul_generator(&t)).unwrap();
         let q = curve.lift_affine(&qx, &qy);
@@ -1327,11 +1319,9 @@ mod tests {
     /// 256`), with every digit odd and below `2^w` in magnitude.
     #[test]
     fn odd_scalar_recoding_any_width() {
-        use crate::hash::Sha256;
-        use crate::rng::HmacDrbg;
         let n = P256::order();
         let fq = P256::order_modulus();
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"p256-odd-recoding-w", b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(b"p256-odd-recoding-w", b"nonce");
         let mut scalars = recoding_edge_scalars().to_vec();
         for _ in 0..32 {
             scalars.push(random_fe(&mut rng));
@@ -1366,10 +1356,8 @@ mod tests {
     /// parity.
     #[test]
     fn odd_scalar_recoding_is_exact() {
-        use crate::hash::Sha256;
-        use crate::rng::HmacDrbg;
         let n = P256::order();
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"p256-odd-recoding", b"nonce", &[]);
+        let mut rng = crate::test_util::drbg(b"p256-odd-recoding", b"nonce");
         let check = |k: &Fe| {
             let odd = OddScalar::new(k);
             let reduced = k.reduce_once(&n);

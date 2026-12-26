@@ -623,7 +623,7 @@ fn pow_public_kernel<const V: usize>(m: &IfmaModulus, base: &[Limb], exp: u64, o
 mod tests {
     use super::*;
 
-    use crate::hash::test_rng::splitmix64;
+    use straumr_test_support::random::splitmix64;
 
     #[test]
     fn digit_round_trip() {

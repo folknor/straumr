@@ -1333,8 +1333,7 @@ mod tests {
             usage: Option<crate::x509::KeyUsageBits>,
         ) -> Self {
             use crate::x509::{CertSigner, extension::*};
-            let mut rng =
-                crate::rng::HmacDrbg::<crate::hash::Sha256>::fixed(name.as_bytes(), b"n", &[]);
+            let mut rng = crate::test_util::drbg(name.as_bytes(), b"n");
             let key = crate::ec::BoxedEcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
             let name = DistinguishedName::common_name(name);
             let mut extensions = alloc::vec![basic_constraints(ca, None)];

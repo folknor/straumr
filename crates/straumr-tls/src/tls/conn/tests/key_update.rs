@@ -10,8 +10,8 @@ fn key_update_client_initiated_round_trip() {
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
 
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"ku-client", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::fixed(b"ku-server", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"ku-client", b"nonce");
+    let srng = crate::test_util::drbg(b"ku-server", b"nonce");
     let mut client = ClientConnection::new(client_config(roots), loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
 
@@ -141,8 +141,8 @@ fn rejects_illegal_key_update_byte() {
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
 
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"ku-bad-client", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::fixed(b"ku-bad-server", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"ku-bad-client", b"nonce");
+    let srng = crate::test_util::drbg(b"ku-bad-server", b"nonce");
     let mut client = ClientConnection::new(client_config(roots), loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
 
@@ -465,8 +465,8 @@ fn connected_pair(label: &[u8]) -> (ClientConnection, ServerConnection<HmacDrbg<
     let (server_config, cert_der) = rsa_server();
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
-    let mut crng = HmacDrbg::<Sha256>::fixed(label, b"client", &[]);
-    let srng = HmacDrbg::<Sha256>::fixed(label, b"server", &[]);
+    let mut crng = crate::test_util::drbg(label, b"client");
+    let srng = crate::test_util::drbg(label, b"server");
     let mut client = ClientConnection::new(client_config(roots), loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
     drive_pair(&mut client, &mut server);

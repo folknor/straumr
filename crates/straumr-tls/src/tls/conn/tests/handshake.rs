@@ -45,8 +45,8 @@ fn client_discards_ephemeral_keys_after_server_hello() {
     let (server_config, cert_der) = rsa_server();
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"eph-drop-c", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::fixed(b"eph-drop-s", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"eph-drop-c", b"nonce");
+    let srng = crate::test_util::drbg(b"eph-drop-s", b"nonce");
     let cfg = client_config(roots);
     let mut client = ClientConnection::new(cfg, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
@@ -133,8 +133,8 @@ fn tls12_application_data_both_directions() {
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
 
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"loopback12-app-c", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::fixed(b"loopback12-app-s", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"loopback12-app-c", b"nonce");
+    let srng = crate::test_util::drbg(b"loopback12-app-s", b"nonce");
     let mut client = ClientConnection12::new_with_offer(
         client_config12(roots),
         loopback(),
@@ -194,8 +194,8 @@ fn tls12_client_polices_the_server_key_exchange_scheme() {
         };
         let mut roots = RootCertStore::new();
         roots.add_der(server_cert_der).unwrap();
-        let mut crng = HmacDrbg::<Sha256>::fixed(b"ske-scheme-c", b"nonce", &[]);
-        let srng = HmacDrbg::<Sha256>::fixed(b"ske-scheme-s", b"nonce", &[]);
+        let mut crng = crate::test_util::drbg(b"ske-scheme-c", b"nonce");
+        let srng = crate::test_util::drbg(b"ske-scheme-s", b"nonce");
         let mut client =
             ClientConnection12::new(client_config12(roots), loopback(), &mut crng).unwrap();
         let mut server = ServerConnection12::new(server_config, srng);
@@ -264,8 +264,8 @@ fn tls12_client_presents_no_certificate_the_request_does_not_admit() {
             EngineIdentity::with_ecdsa(alloc::vec![client_cert_der.clone()], client_key.clone());
         let client_cfg = client_config12(roots)
             .configure(|opts| opts.identity = Some(alloc::sync::Arc::new(cc)));
-        let mut crng = HmacDrbg::<Sha256>::fixed(b"unsuitable-c", b"nonce", &[]);
-        let srng = HmacDrbg::<Sha256>::fixed(b"unsuitable-s", b"nonce", &[]);
+        let mut crng = crate::test_util::drbg(b"unsuitable-c", b"nonce");
+        let srng = crate::test_util::drbg(b"unsuitable-s", b"nonce");
         let mut client = ClientConnection12::new(client_cfg, loopback(), &mut crng).unwrap();
         let mut server = ServerConnection12::new(server_config, srng);
         let r = pump12_with(&mut client, &mut server, |_, _| {});
@@ -292,8 +292,8 @@ fn finished_mismatch_is_decrypt_error() {
     let (server_config, cert_der) = rsa_server();
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"fin-mismatch-c", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::fixed(b"fin-mismatch-s", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"fin-mismatch-c", b"nonce");
+    let srng = crate::test_util::drbg(b"fin-mismatch-s", b"nonce");
     let mut client = ClientConnection::new_with_offer(
         client_config(roots),
         loopback(),
@@ -329,8 +329,8 @@ fn tls12_finished_mismatch_is_decrypt_error() {
     let client_config =
         client_config12(roots).configure(|opts| opts.require_extended_master_secret = false);
     let server_config = server_config.configure(|opts| opts.require_extended_master_secret = false);
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"fin12-mismatch-c", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::fixed(b"fin12-mismatch-s", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"fin12-mismatch-c", b"nonce");
+    let srng = crate::test_util::drbg(b"fin12-mismatch-s", b"nonce");
     let mut client = ClientConnection12::new(client_config, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection12::new(server_config, srng);
     server.test_force_no_ems = true;
@@ -376,8 +376,8 @@ fn tls12_client_refuses_a_second_certificate_request() {
     let mut roots = RootCertStore::new();
     roots.add_der(der).unwrap();
 
-    let mut crng = HmacDrbg::<Sha256>::fixed(b"cr12-dup-c", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::fixed(b"cr12-dup-s", b"nonce", &[]);
+    let mut crng = crate::test_util::drbg(b"cr12-dup-c", b"nonce");
+    let srng = crate::test_util::drbg(b"cr12-dup-s", b"nonce");
     let mut client =
         ClientConnection12::new(client_config12(roots), loopback(), &mut crng).unwrap();
     let mut server = ServerConnection12::new(server_config, srng);

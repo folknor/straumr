@@ -16,8 +16,6 @@ mod sha512_arm;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod sha_hw;
 mod shake;
-#[cfg(test)]
-pub(crate) mod test_rng;
 
 pub use hmac::{Hmac, HmacKey, HmacSha256};
 pub use sha1::{Sha1, sha1};

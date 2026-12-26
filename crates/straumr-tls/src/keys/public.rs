@@ -234,8 +234,6 @@ mod tests {
     use crate::der::encode_integer;
     use crate::ec::BoxedEcdsaPrivateKey;
     use crate::hash::HashId;
-    use crate::hash::Sha256;
-    use crate::rng::HmacDrbg;
     use crate::test_util::rsa_test_key_a;
 
     #[test]
@@ -322,7 +320,7 @@ mod tests {
     #[test]
     fn ec_spki_roundtrip() {
         for &curve in CurveId::ALL {
-            let mut rng = HmacDrbg::<Sha256>::fixed(b"spki-ec", b"n", &[]);
+            let mut rng = crate::test_util::drbg(b"spki-ec", b"n");
             let sk = BoxedEcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
             let der = AnyPublicKey::Ecdsa(sk.public_key()).to_spki_der();
             let AnyPublicKey::Ecdsa(parsed) = AnyPublicKey::from_spki_der(&der).unwrap() else {

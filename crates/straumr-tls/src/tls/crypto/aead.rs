@@ -249,7 +249,7 @@ impl Drop for RecordCrypter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::from_hex_vec;
+    use straumr_test_support::from_hex_vec;
 
     // RFC 8448 §3: the server's first encrypted handshake record (the flight
     // carrying EncryptedExtensions, Certificate, CertificateVerify, Finished),
