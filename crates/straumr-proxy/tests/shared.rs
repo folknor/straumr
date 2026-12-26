@@ -96,8 +96,8 @@ fn a_refused_password_is_sent_once_by_the_whole_process() {
         assert!(tunnel_known(ProxyConnector::shared()));
         #[cfg(all(feature = "system-trust", any(windows, target_os = "macos")))]
         {
-            assert!(known(HttpConnector::shared_system().unwrap()));
-            assert!(tunnel_known(ProxyConnector::shared_system().unwrap()));
+            assert!(known(HttpConnector::shared_system().unwrap())); // machine trust
+            assert!(tunnel_known(ProxyConnector::shared_system().unwrap())); // machine trust
         }
     };
     all_know();
@@ -172,7 +172,7 @@ fn the_trust_of_the_machine_or_none() {
         assert_eq!(nobody.kind(), std::io::ErrorKind::WouldBlock);
     };
 
-    let missing = HttpConnector::shared_system().unwrap_err();
+    let missing = HttpConnector::shared_system().unwrap_err(); // machine trust
     assert_eq!(missing.kind(), std::io::ErrorKind::NotFound, "{missing}");
     refused(HttpConnector::shared_without_roots);
 
@@ -180,12 +180,12 @@ fn the_trust_of_the_machine_or_none() {
     std::fs::rename(std::env::var_os(LATER).unwrap(), &installed).unwrap();
     let trusted = || {
         for url in [through_proxy, direct] {
-            let page = get(HttpConnector::shared_system().unwrap(), url);
+            let page = get(HttpConnector::shared_system().unwrap(), url); // machine trust
             assert_eq!(page.unwrap(), "origin", "{url}");
         }
     };
     // Whoever does without TLS still does, and the bundle is read once.
-    get(HttpConnector::shared_system().unwrap(), direct).unwrap();
+    get(HttpConnector::shared_system().unwrap(), direct).unwrap(); // machine trust
     refused(HttpConnector::shared_without_roots);
     std::fs::remove_file(installed).unwrap();
     trusted();

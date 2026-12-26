@@ -455,6 +455,17 @@ region = "code"
 allow_marker = "// machine trust"
 message = "take the trust from test_trust in crates/straumr-tls/tests/support/trust.rs, within straumr_test_support::on_test_machine"
 
+# The shared connectors load SystemTrust internally. Production code may delegate to them.
+[[textlint]]
+name = "test-trust-owner-connectors"
+pattern = '\b(?:ProxyConnector|HttpConnector)::shared_system\('
+require_live_paths = true
+paths = ["crates/**/*.rs"]
+region = "code"
+test_code = "only"
+allow_marker = "// machine trust"
+message = "use explicit test roots or a connector without roots unless the test controls machine trust"
+
 # The documentation of every build shape, private items left out. The release script builds
 # that of the published crates once more, with all features.
 [rustdoc]
