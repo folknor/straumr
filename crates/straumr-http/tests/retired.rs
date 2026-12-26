@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 use straumr_diagnostics::{Event, HttpFailure, HttpRetirement as Retirement};
-use straumr_http::{BlockingClient, BlockingResponse, Config, ProtocolPolicy, Request};
+use straumr_http::{BlockingClient, BlockingResponse, Config, ErrorKind, ProtocolPolicy, Request};
 use straumr_test_support::Peer;
 
 const LIMIT: Duration = Duration::from_secs(10);
@@ -101,4 +101,39 @@ fn a_connection_that_fails_while_idle_tells_why() {
         drop(seen);
         server.join().unwrap();
     }
+
+    // A head that is refused is told here too, and not only to its caller. This one
+    // has a length and chunks, by which others could cut the stream differently.
+    let (tx, events) = mpsc::channel();
+    *EVENTS.lock().unwrap() = Some(tx);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let mut peer = Peer::accept(&listener, LIMIT);
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            peer.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n";
+        peer.write_all(reply).unwrap();
+        // The connection ends with it.
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    });
+    let client = BlockingClient::new(Config {
+        total_timeout: LIMIT,
+        ..Config::default()
+    });
+    let error = client.send(Request::get(&url).unwrap()).err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::Protocol);
+    assert_eq!(
+        events.recv_timeout(LIMIT).unwrap(),
+        Event::HttpConnectionRetired {
+            reason: Retirement::Failure,
+            failure: Some(HttpFailure::Protocol),
+            code: None,
+        }
+    );
+    server.join().unwrap();
 }

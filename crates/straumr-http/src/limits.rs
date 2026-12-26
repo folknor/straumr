@@ -17,8 +17,9 @@ pub(crate) const PUMP_STEPS_PER_POLL: usize = 32;
 /// How long a place on a connection is kept for the caller it is offered to. One
 /// that is polled takes it long before that.
 pub(crate) const OFFER_TIME: std::time::Duration = std::time::Duration::from_millis(50);
-/// What a connection that failed has to tell the peer why, and how much it reads
-/// meanwhile, so that the system does not throw that away with a reset.
+/// The time that a connection has to close its transport, and before that to tell the
+/// peer why it failed if it did. In that case it reads meanwhile, but no more than
+/// this, so that the system does not throw the reason away with a reset.
 pub(crate) const FAREWELL_TIME: std::time::Duration = std::time::Duration::from_secs(1);
 pub(crate) const FAREWELL_BYTES: usize = 1024 * 1024;
 pub(crate) const DEFAULT_REPRESENTATION_LIMIT: u64 = 2 << 30;

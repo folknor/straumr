@@ -86,6 +86,13 @@ impl Slot {
         self.slots.lock().held.contains_key(&self.id)
     }
 
+    /// Whether a caller waits for a slot, this one or any other.
+    pub(super) fn wanted(&self) -> bool {
+        !self.slots.lock().queue.is_empty()
+    }
+
+    /// Connections that are leaving are told once that somebody waits, since one may
+    /// take its time over that. They see for themselves whether that is still so.
     pub(crate) async fn wait(&self) {
         poll_fn(|cx| {
             // A caller's waker can run any code when it is cloned or dropped,
@@ -95,11 +102,19 @@ impl Slot {
             if table.held.contains_key(&self.id) {
                 return Poll::Ready(());
             }
+            let mut leaving = Vec::new();
             if let Some((_, slot)) = table.queue.iter_mut().find(|(id, _)| *id == self.id) {
                 std::mem::swap(slot, &mut waker);
+                if waker.is_none() {
+                    let held = table.held.values().flatten();
+                    leaving.extend(held.filter(|c| c.leaving()).cloned());
+                }
             }
             drop(table);
             drop(waker);
+            for connection in leaving {
+                connection.wake.wake();
+            }
             Poll::Pending
         })
         .await;

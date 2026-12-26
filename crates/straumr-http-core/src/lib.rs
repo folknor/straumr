@@ -10,6 +10,11 @@
 //! framing rules, and body decoder, so a request smuggled past one is
 //! refused by the other for the same reason.
 //!
+//! Nothing here is reported to `straumr-diagnostics`. An engine or a check returns
+//! its error and cannot know what that means: the same rules hold for what a peer
+//! sent and for what the application is about to send. Whoever drives an engine
+//! knows, and decides what to report.
+//!
 //! ```
 //! use straumr_http_core::{Response, ServerConn, ServerEvent};
 //!

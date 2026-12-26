@@ -104,7 +104,6 @@ pub(crate) fn check_field_value(value: &[u8]) -> Result<(), PeerError> {
 /// [`PeerError::InvalidHeaderValue`].
 #[cold]
 pub(crate) fn field_value_error(first: u8) -> PeerError {
-    straumr_diagnostics::report!(straumr_diagnostics::Event::HttpHeadRejected);
     if first == b'\r' {
         PeerError::BareCr
     } else {

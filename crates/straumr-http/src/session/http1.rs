@@ -164,6 +164,15 @@ impl Engine for H1Engine {
         &self.out.bytes[self.out.sent..]
     }
 
+    fn let_go(&mut self) -> bool {
+        // Bytes that the transport took of the head can still go out.
+        let stays = matches!(self.forward, Forward::Prepared(_)) && self.head != Dispatch::NotSent;
+        if !stays && !matches!(self.forward, Forward::Direct) {
+            self.forward = Forward::Over;
+        }
+        stays
+    }
+
     fn before_write(&mut self) -> Result<()> {
         if self.head_left > 0
             && let Forward::Prepared(proxy) = &mut self.forward

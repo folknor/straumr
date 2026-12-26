@@ -1625,6 +1625,12 @@ trait Engine: Send + 'static {
     fn farewell(&mut self, _error: &Error) -> bool {
         false
     }
+    /// Nothing more is written, and what others may wait for is let go of. Whether
+    /// some of that has to stay until the transport is gone, which can still have
+    /// bytes in a buffer that belong to it.
+    fn let_go(&mut self) -> bool {
+        false
+    }
 }
 
 pub(crate) fn request_path(url: &Url) -> &str {
@@ -1660,6 +1666,9 @@ struct Session<E: Engine> {
     /// before that: a server may refuse an upload and close. So what lies ready
     /// is still read, and nothing is written any more.
     dead: Option<Error>,
+    /// The transport itself has failed, in either direction, so there is no more to
+    /// be had from it. Unlike `dead` this stays.
+    broken: bool,
     /// Whose TLS the errors are that come directly from the transport.
     tls_peer: Option<TlsPeer>,
     /// That of the origin, which every response here came over.
@@ -1679,6 +1688,7 @@ impl<E: Engine> Session<E> {
             departed: Vec::new(),
             backlog: None,
             dead: None,
+            broken: false,
             tls_peer: None,
             handshake: None,
             bin: Arc::default(),
@@ -2090,6 +2100,7 @@ impl<E: Engine> Session<E> {
     }
 
     fn die(&mut self, error: io::Error) {
+        self.broken = true;
         for x in self.active.values_mut() {
             x.cut = x.uploading() && !x.stopped;
         }
@@ -2209,13 +2220,15 @@ fn launch<E: Engine>(
 }
 
 /// Dropped as one when the task goes away: the line closes the connection to
-/// new requests before the session gives up the exchanges under way, and the
-/// slot goes back once the socket is gone. What others made comes after that.
+/// new requests before the session gives up the exchanges under way. The socket
+/// goes before the session, whose [`ForwardExchange`] lets another connection try
+/// the same password: nothing of the head may go out after that. The slot goes
+/// back once the socket is gone. What others made comes after that.
 struct Pump<E: Engine> {
     line: Line,
-    session: Session<E>,
     io: Box<dyn Duplex>,
-    _slot: Slot,
+    session: Session<E>,
+    slot: Slot,
     bin: Arc<Bin>,
 }
 impl<E: Engine> Pump<E> {
@@ -2224,9 +2237,9 @@ impl<E: Engine> Pump<E> {
         session.bin = Arc::clone(&bin);
         Self {
             line,
-            session,
             io,
-            _slot: slot,
+            session,
+            slot,
             bin,
         }
     }
@@ -2236,18 +2249,17 @@ impl<E: Engine> Pump<E> {
 async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
     let Pump {
         line,
-        session: s,
         io,
+        session: s,
+        slot,
         bin,
-        ..
     } = &mut work;
     let mut alarm = Cutoff::after(Arc::clone(&clock), Duration::MAX).alarm();
     let mut buf = vec![0; READ_BLOCK];
     let mut flush = false;
     let mut retried_read = false;
-    // The error is one that this side has found, on a connection that can still
-    // be written to.
-    let mut parting = false;
+    // The error is one that this side has found in what the peer did.
+    let mut fault = false;
     let result: Result<()> = std::future::poll_fn(|cx| {
         s.cap.wake.register(cx.waker());
         // Limit work per wake even when both ends are continuously ready.
@@ -2274,12 +2286,13 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
                         // What failed first is what the exchanges are told, and
                         // the other can be from a hook of a forward proxy.
                         bin.keep(error.clone());
-                        parting = s.dead.is_none();
+                        fault = true;
                         return Poll::Ready(Err(s.dead.take().unwrap_or(error)));
                     }
                     progress = true;
                 }
                 Some(Poll::Ready(Err(e))) => {
+                    s.broken = true;
                     let error = Error::broken(s.tls_peer, true, e);
                     bin.keep(error.clone());
                     // A failed write came of the end that the alert explains.
@@ -2373,9 +2386,7 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
             // Not before everything that was ready is done, but once in every
             // poll: others on the connection may always have more.
             if !progress || left == 0 {
-                let verdict = s
-                    .judge(begun, clock.now())
-                    .inspect_err(|_| parting = s.dead.is_none())?;
+                let verdict = s.judge(begun, clock.now()).inspect_err(|_| fault = true)?;
                 if progress || verdict.acted {
                     continue;
                 }
@@ -2414,15 +2425,54 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
         x.job.delivery.finish(None, x.answered, result.clone());
         bin.keep((x.upload, x.job.req));
     }
-    // Everybody has an answer, so this holds up nobody but who waits for the slot.
-    // A connection that ends for another reason just closes: a client takes no
-    // streams, so its `GOAWAY` without an error would say no more than that does.
-    if parting
+    // Everybody has an answer, so what follows holds up nobody but who waits for the
+    // slot. A transport that has failed is just dropped.
+    if s.broken {
+        return;
+    }
+    if fault
         && let Err(error) = &result
         && s.wire.farewell(error)
     {
         farewell(&mut *s.wire, io, &mut buf, &clock).await;
+    } else {
+        // A client takes no streams, so a `GOAWAY` without an error would say no
+        // more than the end does.
+        let hurry = s.wire.let_go();
+        goodbye(io, slot, &s.cap, hurry, &clock).await;
     }
+}
+
+/// Closes the transport, which over TLS tells the peer that this end was meant. A
+/// transport that is dropped says nothing. What the engine still has to write stays
+/// where it is: there is nobody left whom it is for. What the transport had taken
+/// before can still go out.
+///
+/// There is one attempt in any case, which is all it takes unless the peer does not
+/// read. It goes on after that only if nobody is held up: not in a `hurry`, nor when
+/// a caller waits for the `slot`.
+async fn goodbye(
+    io: &mut Box<dyn Duplex>,
+    slot: &Slot,
+    cap: &Capacity,
+    hurry: bool,
+    clock: &Arc<dyn Clock>,
+) {
+    let mut alarm = Cutoff::after(Arc::clone(clock), FAREWELL_TIME).alarm();
+    let mut tried = false;
+    std::future::poll_fn(|cx| {
+        // Before the look at the queue: who comes to wait there wakes this.
+        cap.wake.register(cx.waker());
+        if std::mem::replace(&mut tried, true) && (slot.wanted() || alarm.cutoff().expired()) {
+            return Poll::Ready(());
+        }
+        // It can fail only by not closing, which its drop does as well.
+        if Pin::new(&mut *io).poll_close(cx).is_ready() || hurry || slot.wanted() {
+            return Poll::Ready(());
+        }
+        alarm.poll(cx)
+    })
+    .await;
 }
 
 /// Writes what the engine has left to say and closes. What the peer still sends is
@@ -2550,6 +2600,7 @@ mod tests {
     struct Wired<E: Engine> {
         entry: Entry,
         work: Pump<E>,
+        slots: Arc<Slots>,
         now: Instant,
     }
     fn wired<E: Engine>(engine: impl FnOnce(&Settings, Instant) -> E) -> (Wired<E>, Reservation) {
@@ -2560,11 +2611,18 @@ mod tests {
         let wire = engine(&cfg, now);
         let (entry, first, line) = Entry::open(wire.limit(), None, E::RESET);
         let session = Session::new(wire, Arc::new(cfg), entry.capacity());
-        let slot = Slots::new(1).claim().unwrap();
+        let slots = Slots::new(1);
+        let slot = slots.claim().unwrap();
         slot.serve(entry.capacity());
         let io = Box::new(futures_lite::io::Cursor::new(Vec::new()));
         let work = Pump::new(line, session, io, slot);
-        (Wired { entry, work, now }, first)
+        let wired = Wired {
+            entry,
+            work,
+            slots,
+            now,
+        };
+        (wired, first)
     }
     fn h1(cfg: &Settings, _: Instant) -> http1::H1Engine {
         http1::H1Engine::new(cfg, None)
@@ -3124,6 +3182,7 @@ mod tests {
             entry: _entry,
             work,
             now,
+            ..
         } = w;
         drop(work);
         let request = Request::get("http://example.test/").unwrap();
@@ -3527,7 +3586,14 @@ mod tests {
         /// The same for the next write.
         stall_write: u64,
         writes: bool,
+        /// How many bytes the writes take in all.
+        room: usize,
         flushes: bool,
+        /// How often it was asked to close, and how many of those are too early.
+        closes: usize,
+        early: usize,
+        /// What happens while it is asked the first time.
+        at_close: Option<Box<dyn FnOnce() + Send>>,
         /// Becomes input with the next flush.
         behind_flush: Option<Vec<u8>>,
         /// The next write or flush fails for good, and these are input by then.
@@ -3604,12 +3670,14 @@ mod tests {
             let mut s = self.0.lock().unwrap();
             let stall = Duration::from_secs(std::mem::take(&mut s.stall_write));
             s.now += stall;
-            if !s.writes {
+            if !s.writes || s.room == 0 {
                 return Poll::Pending;
             }
             s.broken()?;
-            s.output.extend_from_slice(bytes);
-            Poll::Ready(Ok(bytes.len()))
+            let n = bytes.len().min(s.room);
+            s.room -= n;
+            s.output.extend_from_slice(&bytes[..n]);
+            Poll::Ready(Ok(n))
         }
         fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
             let mut s = self.0.lock().unwrap();
@@ -3622,6 +3690,17 @@ mod tests {
             Poll::Ready(Ok(()))
         }
         fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let mut s = self.0.lock().unwrap();
+            assert!(!s.broke, "closed after a failure");
+            s.closes += 1;
+            if let Some(act) = s.at_close.take() {
+                drop(s);
+                act();
+                s = self.0.lock().unwrap();
+            }
+            if s.closes <= s.early {
+                return Poll::Pending;
+            }
             Poll::Ready(Ok(()))
         }
     }
@@ -3629,6 +3708,7 @@ mod tests {
         entry: Entry,
         pump: Pin<Box<dyn Future<Output = ()> + Send>>,
         script: Script,
+        slots: Arc<Slots>,
         done: bool,
         /// Whether anything has woken the pump since its last turn began.
         woken: Arc<Woken>,
@@ -3657,6 +3737,9 @@ mod tests {
         fn output(&self) -> Vec<u8> {
             self.script.0.lock().unwrap().output.clone()
         }
+        fn closes(&self) -> usize {
+            self.script.0.lock().unwrap().closes
+        }
     }
     /// A pump that has not run yet, with one request in its queue. The times
     /// are those of the default configuration, in seconds.
@@ -3673,6 +3756,7 @@ mod tests {
         let Wired {
             entry,
             mut work,
+            slots,
             now,
         } = w;
         let script = Script(Arc::new(std::sync::Mutex::new(Scripted {
@@ -3682,7 +3766,11 @@ mod tests {
             stall: 0,
             stall_write: 0,
             writes: true,
+            room: usize::MAX,
             flushes: true,
+            closes: 0,
+            early: 0,
+            at_close: None,
             behind_flush: None,
             breaks: None,
             breaks_with: None,
@@ -3696,6 +3784,7 @@ mod tests {
             entry,
             pump,
             script,
+            slots,
             done: false,
             woken: Arc::default(),
         }
@@ -4845,6 +4934,208 @@ mod tests {
         let (kind, _, payload) = frames(&p.output()).pop().unwrap();
         assert_eq!((kind, &payload[..8]), (7, &[0; 8][..]));
         assert_eq!(&payload[8..], b"ping timeout");
+    }
+
+    const NO_CONTENT: &[u8] = b"HTTP/1.1 204 No Content\r\n\r\n";
+    /// One request was answered, and nobody uses the connection.
+    fn pooled() -> Pumped {
+        let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+        p.run();
+        p.push(NO_CONTENT);
+        p.run();
+        drop(call.answer().unwrap());
+        p.run();
+        assert!(p.entry.idle() && !p.done);
+        p
+    }
+    fn idle_time() -> u64 {
+        Config::default().idle_pool.unwrap().timeout.get().as_secs()
+    }
+
+    /// Over TLS that is what tells the peer that nothing is missing. It asks for no
+    /// answer to it, and is not said of a transport that has failed.
+    #[test]
+    fn every_end_closes_a_transport_that_still_works() {
+        let ended = |mut p: Pumped, closes, how| {
+            p.run();
+            assert!(p.done, "{how}");
+            assert_eq!(p.closes(), closes, "{how}");
+            p.output()
+        };
+        let p = pooled();
+        let sent = p.output();
+        p.pass(idle_time());
+        assert_eq!(ended(p, 1, "expired"), sent);
+        for reason in [Retirement::EvictedForHost, Retirement::PoolDropped] {
+            let p = pooled();
+            p.entry.capacity().drain(reason);
+            assert_eq!(ended(p, 1, "retired"), sent);
+        }
+        let p = pooled();
+        p.push(b"");
+        assert_eq!(ended(p, 1, "the peer was first"), sent);
+        let p = pooled();
+        p.push(b"x");
+        assert_eq!(ended(p, 1, "HTTP/1.1 has nothing to say of a fault"), sent);
+        let p = pooled();
+        p.script.0.lock().unwrap().ends = Some(TlsError::BadRecordMac);
+        assert_eq!(ended(p, 0, "a failed read"), sent);
+        let (mut p, call) = pumped(h1, Duration::MAX, Body::empty());
+        p.run();
+        drop(call);
+        assert_eq!(ended(p, 1, "given up"), sent);
+        // The answer is read all the same, and what comes behind it changes nothing.
+        for behind in [&b""[..], b"x"] {
+            let (p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+            p.script.0.lock().unwrap().breaks = Some(vec![NO_CONTENT.to_vec(), behind.to_vec()]);
+            assert!(ended(p, 0, "a failed write").is_empty());
+            call.answer().unwrap();
+        }
+
+        // Nothing of it goes to a peer that has ended in the middle of a frame.
+        let (mut p, mut call) = pumped(h2, Duration::MAX, Body::empty());
+        p.push(&SETTINGS);
+        p.run();
+        p.push(&H2_HEAD[..4]);
+        p.push(b"");
+        let output = ended(p, 1, "cut off");
+        assert!(frames(&output).iter().all(|frame| frame.0 != 7));
+        assert_eq!(call.refusal(), ErrorKind::Truncated);
+        let (mut p, call) = pumped(h2, Duration::MAX, Body::empty());
+        p.push(&SETTINGS);
+        p.push(&[0, 0, 1, 1, 5, 0, 0, 0, 1, 0x89]);
+        p.run();
+        drop(call);
+        p.entry.capacity().drain(Retirement::PoolDropped);
+        let output = ended(p, 1, "HTTP/2 retired");
+        assert!(frames(&output).iter().all(|frame| frame.0 != 7));
+    }
+
+    #[test]
+    fn a_goodbye_goes_on_for_a_moment_if_nobody_is_held_up() {
+        let leaving = |early| {
+            let mut p = pooled();
+            p.script.0.lock().unwrap().early = early;
+            p.entry.capacity().drain(Retirement::PoolDropped);
+            p.run();
+            assert_eq!((p.closes(), p.done), (1, early == 0));
+            p
+        };
+        leaving(0);
+        // It takes a second attempt, before the time is up and too late.
+        let last = FAREWELL_TIME - Duration::from_nanos(1);
+        for (passed, closes) in [(last, 2), (FAREWELL_TIME, 1)] {
+            let mut p = leaving(1);
+            p.script.0.lock().unwrap().now += passed;
+            p.run();
+            assert_eq!((p.closes(), p.done), (closes, true));
+        }
+        // Somebody needs the slot, and the time stands still.
+        let mut p = leaving(usize::MAX);
+        let slot = p.slots.claim().unwrap();
+        assert!(!p.woken.0.load(SeqCst));
+        let mut wait = std::pin::pin!(slot.wait());
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        assert!(p.woken.0.load(SeqCst));
+        p.run();
+        assert_eq!((p.closes(), p.done), (1, true));
+        assert!(slot.granted());
+        // Somebody comes for it during the one attempt.
+        let mut p = pooled();
+        let came = Arc::new(std::sync::Mutex::new(None));
+        {
+            let (slots, came) = (Arc::clone(&p.slots), Arc::clone(&came));
+            let mut script = p.script.0.lock().unwrap();
+            script.early = usize::MAX;
+            script.at_close = Some(Box::new(move || *came.lock().unwrap() = slots.claim()));
+        }
+        p.entry.capacity().drain(Retirement::PoolDropped);
+        p.run();
+        assert_eq!((p.closes(), p.done), (1, true));
+        assert!(came.lock().unwrap().take().unwrap().granted());
+    }
+
+    /// What it holds can be a password that another connection waits to try. That
+    /// may not happen while something of the head can still go out.
+    #[test]
+    fn a_goodbye_does_not_keep_what_a_proxy_login_holds() {
+        type Socket = Arc<std::sync::OnceLock<std::sync::Weak<std::sync::Mutex<Scripted>>>>;
+        struct Hook {
+            socket: Socket,
+            /// Whether the pump still had the socket when this was dropped.
+            dropped: Arc<std::sync::OnceLock<bool>>,
+        }
+        impl Drop for Hook {
+            fn drop(&mut self) {
+                // The test has one, and so does the clock while the pump runs.
+                let socket = self.socket.get().unwrap().strong_count() > 1;
+                self.dropped.set(socket).unwrap();
+            }
+        }
+        impl ForwardProxy for Hook {
+            fn authorize(self: Box<Self>, _: &http::Method, _: &str) -> Result<PreparedForward> {
+                Ok(PreparedForward {
+                    header: None,
+                    exchange: self,
+                })
+            }
+        }
+        impl ForwardExchange for Hook {
+            fn before_write(&mut self) -> Result<()> {
+                Ok(())
+            }
+            fn response(
+                self: Box<Self>,
+                _: straumr_http_core::Status,
+                _: &[&[u8]],
+                _: Dispatch,
+            ) -> Result<()> {
+                Ok(())
+            }
+        }
+        // How much of the head is taken, if there is a request at all, and whether the
+        // task is taken down.
+        for (taken, cancelled) in [
+            (None, false),
+            (Some(0), false),
+            (Some(3), false),
+            (Some(usize::MAX), false),
+            (Some(3), true),
+        ] {
+            let (socket, dropped) = (Socket::default(), Arc::default());
+            let hook = Box::new(Hook {
+                socket: Arc::clone(&socket),
+                dropped: Arc::clone(&dropped),
+            });
+            let (w, first) = wired(|cfg, _| http1::H1Engine::new(cfg, Some(hook)));
+            let mut p = pump_of(w);
+            assert!(socket.set(Arc::downgrade(&p.script.0)).is_ok());
+            {
+                let mut script = p.script.0.lock().unwrap();
+                script.room = taken.unwrap_or(0);
+                script.early = usize::MAX;
+            }
+            let call = taken.map(|_| queued(first, Deadline::NEVER, Body::empty()));
+            p.run();
+            assert!(!p.done && dropped.get().is_none());
+            let output = p.output();
+            // From here on it would take the rest.
+            p.script.0.lock().unwrap().room = usize::MAX;
+            if cancelled {
+                p.pump = Box::pin(std::future::pending());
+                assert_eq!(dropped.get(), Some(&false));
+                continue;
+            }
+            drop(call);
+            p.entry.capacity().drain(Retirement::PoolDropped);
+            p.run();
+            assert_eq!(p.closes(), 1);
+            let unsent = taken.unwrap_or(0) == 0;
+            assert_eq!(p.done, !unsent, "{taken:?}");
+            assert_eq!(dropped.get(), Some(&unsent), "{taken:?}");
+            assert_eq!(p.output(), output, "{taken:?}");
+        }
     }
 
     /// The runtime can go away with the pump, or something of the caller's panic

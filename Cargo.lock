@@ -1578,7 +1578,6 @@ dependencies = [
  "http",
  "httparse",
  "proptest",
- "straumr-diagnostics",
  "straumr-test-support",
 ]
 
