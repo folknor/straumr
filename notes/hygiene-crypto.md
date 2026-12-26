@@ -389,3 +389,15 @@ validation in the type. A larger change; I note it because three findings come f
 it.
 
 Bench: COVERED - `brokkr bench signature --key ecdsa-p256,ecdsa-p384 --op sign,verify,keygen`, kv.us_per_op, and kv.allocations_per_op with `--build allocations`; `brokkr bench key-load --key ecdsa-p256,ecdsa-p384`, wall and the same allocations, for the import.
+
+## CRY-083 - Comments of RSA tests name the wrong check and carry labels of an old review
+
+*Paths relative to `crates/straumr-crypto/src/rsa/tests/`.*
+
+- The test of an even public modulus in `encoding.rs` says that such a value must never reach `MontModulus::new`,
+  whose assertion would panic in the verify path. RSA never uses `MontModulus`, which is for the curves. The assertion
+  that matters is that of `BoxedMontModulus::new`.
+- `boxed.rs` still has "I-2:" on `rsa_rejects_modulus_above_16384_bits` and "HIGH-severity" on the test of an even
+  modulus through the parser. The text rule `no-audit-labels` in `brokkr.toml` matches neither form.
+
+Bench: N/A

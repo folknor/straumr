@@ -213,11 +213,17 @@ dial themselves. A total timeout is never shared. A failure that it came with is
 except a connect timeout about the very same end, which becomes the total timeout itself.
 
 A timeout of straumr-proxy names the last step that began in time, whose limit it was, and
-whether only this route's share of it was over. None of the three decides by itself about the
-next route or about marking a proxy down. How far the proxy had answered does. Its silence
-until a limit of the connector's own marks it down. Until a deadline of the caller's it does
-only if enough time was left when the wait for the proxy began, since that deadline can be
-nearly over before the proxy is asked.
+whether only this route's share of it was over. None of the three decides about the
+next route or about holding silence against a proxy. What was waited for and how far the proxy had
+answered decide about both, and about the second also how long it was waited for: a limit can be
+nearly over before the proxy is asked, whoever's it is. After a target was asked for, silence can
+be the origin's. It counts only if another proxy then opens that target in less time, and for that
+target alone.
+
+What is remembered of a proxy orders the routes. It never decides about one, since it can be wrong.
+A final failure ends the search for the routes behind it in the resolver's order. A route before
+it that was passed over is still tried, and the failure is what is told if that one neither opens
+the connection nor fails for good itself.
 
 ## What may be repeated
 
@@ -306,6 +312,27 @@ retired and told of as `AcceptFailed`, while the others go on. Only if it was th
 could not be made ready, does that end the server, as a `ListenerError`: it names the listener and what that
 could not do, and has the system's own error, with its code, as its source. A failure of the
 wait for all listeners is nobody's in particular and stays the system's error.
+
+A client that is found gone while the server closes the connection is no failure
+(`failure::goodbye`), by the kind of the error, which is all that the system or a stream of
+the application's says. By then the server had handed over all that it had to say. That the system
+took it never meant that it would arrive, and the same departure a moment later leaves no trace
+at all. This holds for the end of the output and for the input that is discarded behind it, on
+every driver, and for HTTP/2 once the connection or the client's input has ended and nothing is
+owed (`Conn::parting`). A client that is gone before the server has seen that end is
+a failure. Everything else that goes wrong with a goodbye is told in `Phase::Linger`: a
+timeout, also one that has ended the stream and goes by the kind of an aborted connection, a verdict
+of TLS, or any other error of the system. The exceptions are the time of the connection, which has a
+phase of its own, a stop or an eviction, which excuses all of it, and what `Conn::excused` says of
+HTTP/2.
+
+One goodbye is a part of a reply: that behind a body of unknown
+length to HTTP/1.0, which nothing but the end of the connection completes. `ServerConn` says so
+with `CloseReason::UntilClose`. That end has the time of a write, and if it fails, the reply has
+failed, in `Phase::Response`, also over a client that left and also during a stop. What counts
+is what the stream says of its close. With TLS the end is the `close_notify`, so once the
+system has that, a socket that is not connected any more is as good as shut. Tokio's own
+`TcpStream` says the same of plain TCP, where the blocking servers have the error and tell it.
 
 A setting that cannot be used is an `InvalidSetting`, with one variant for each reason, whether
 it is found by a `validate`, before binding, when serving or in a driver of one connection. It is

@@ -800,8 +800,6 @@ Bench: N/A
 
 - `MessageTimeout`. Its two siblings are reported. It is the one that says that a peer held memory.
 - `AllocationFailed`: the system is out of memory and the connection is ended for it.
-- `ReplyMaskUnavailable`, and any failure of an entropy source supplied by the caller. `fill_entropy` reports only for
-  its own.
 - A request refused by policy. `HostRefused` and `OriginRefused` are what an attack by DNS rebinding or across
   sites looks like, and what a forgotten name in `with_hosts` looks like on the first day. With
   `AcceptPolicy::upgrade` behind an HTTP server not even an error of a driver call is left, only the 403.
@@ -884,6 +882,21 @@ Bench: PARTLY - `brokkr bench ws-messages --content ping --size 8 --driver tokio
 
 `WsUrl::connector_url` goes through a URL to get an `OriginHost`, and can fail after the WebSocket URL was found
 valid. A constructor of `OriginHost` in straumr-http from scheme, host and port would not.
+
+Bench: N/A
+
+## HTTP-159 - The answer to a refused request head is chosen twice
+
+*Paths relative to `crates/straumr-server/src/`.*
+
+`HeadErrors::response` in `exchange.rs` makes the answer to a request refused at its head for HTTP/1.1, and
+`Conn::refuse` in `web/h2.rs` makes it for the 413, 414 and 431 of HTTP/2, with its own `match` on `HeadErrors`
+(`Response::from_error` for `Detailed`, the bare status for `Empty`). They agree, and the test
+`both_versions_refuse_a_head_with_the_same_answer` compares them. A new variant of `HeadErrors`, or another text for
+one of them, has to be written twice.
+
+Move: a function on `HeadErrors` that takes the `PeerError` and returns the `Response`, without the changes to the
+state of the HTTP/1.1 connection that `response` makes.
 
 Bench: N/A
 

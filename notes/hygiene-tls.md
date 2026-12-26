@@ -49,20 +49,6 @@ exists and rules out the first). Enforce: signatures, plus one round-trip test p
 
 Bench: N/A
 
-## TLS-005 - The RSA half still reads and writes its own `AlgorithmIdentifier`
-
-*Paths relative to `crates/straumr-crypto/src/`.*
-
-`der::AlgorithmIdentifier` reads one everywhere else, and `der::algorithm_identifier` writes it. In `rsa/codec.rs`,
-`to_pkcs8_der` still puts one together from `encode_oid` and `encode_null`, and the PKCS#8 reader there compares
-`PrivateKeyInfo::alg_params` with the bytes of a NULL. For that reader `PrivateKeyInfo` in `der/pkcs8.rs` has `alg_oid` and
-`alg_params` in place of the identifier. `rsa/` was in other hands when the rest was done.
-
-Move: `algorithm_identifier(RSA_ENCRYPTION, true)` for the writer, a field `algorithm: AlgorithmIdentifier` in `PrivateKeyInfo`, and
-`algorithm.null()` for the reader. `ec/boxed.rs`, `ec/x25519.rs` and `keys/private.rs` follow.
-
-Bench: N/A
-
 ## TLS-006 - `Error::Malformed` says nothing, some two hundred times
 
 *From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
@@ -87,11 +73,11 @@ Bench: N/A
 
 `Error::UnsupportedAlgorithm` ("unsupported X.509 algorithm") also stands for:
 
-- an unknown critical extension in an OCSP response (`reject_unknown_critical_exts`). A certificate gives
+- an unknown critical extension in an OCSP response or one of its rows (`x509/ocsp.rs`). A certificate gives
   `UnsupportedExtension` with the arcs for that, a CRL `CrlError::UnsupportedExtension`, and `OcspCheckError` has
   `ResponderCriticalExtension` for the responder's certificate. A test for CRLs even pins that "the reason never speaks of an
   algorithm". For OCSP it does;
-- an unknown `responseType` in `basic_response_der`.
+- an unknown `responseType` in `OcspResponse::basic`.
 
 `Certificate::verify_signature_with_policy` turns a refusal by the policy into `Error::Verification`, "signature verification
 failed", although no signature was checked. `OcspResponse::verify_signature_with_policy` tells the two apart. The CRL has
@@ -174,7 +160,9 @@ configuration can produce and compares.
 | 64 for the record size limit | `tls/config.rs` | a literal |
 | 8 tries for a probe file | `tls/keylog.rs` | a literal |
 
-`SIGNER_WAIT_SLICE` is in `limits.rs`, and the backoff of the same wait is not. The lint's pattern anchors at the start of a
+`SIGNER_WAIT_SLICE` is in `limits.rs`, and the backoff of the same wait is not. Neither are the two limits on threads for
+verifiers that block, `CHECKS` in `stream/crew.rs`: a test beside it holds the rustdoc of `VerifierLimit` to the numbers,
+and nothing holds `HANDSHAKE.md`, `docs/tls-trust.md` and the rustdoc of `TlsStream::new_async`, which name them too. The lint's pattern anchors at the start of a
 line, so any constant in an `impl` gets past it.
 
 For a caller: none of the bounds can be changed (1 MiB of quiet bytes, 4 MiB queues, 128 KiB of handshake,
@@ -223,9 +211,8 @@ relations, as `tls/limits.rs` does already.
 - `STAPLE_MAX_AGE` in `tls/pki/revocation.rs`;
 - `Pbes2Params::MAX_SALT_LEN` and the iteration bounds, which are public and well placed.
 
-The numbers are copied into text that nothing keeps in step: `ParseLimit` ("64 in a certificate or a request, 32 in a CRL",
-"256" twice), `certificate_policies` and `policy_mappings` ("At most 256"), `cert.rs` ("64 leaves room", "128 KiB"), `crl.rs`
-("32 is far above"). `ParseLimit` is the public answer to "how much?", and it has the number only in prose. Move: public
+The numbers are copied into text that nothing keeps in step: `ParseLimit` (64 extensions, "256" twice),
+`certificate_policies` and `policy_mappings` ("At most 256"), `cert.rs` ("128 KiB"). `ParseLimit` is the public answer to "how much?", and it has the number only in prose. Move: public
 associated constants, or `ParseLimit::max(self) -> usize`, which `Display` can then print (rule 6 allows numbers), and rustdoc
 that links them. Enforce: `tls-limits-owner` in `brokkr.toml` does this for the engines; its `paths` do not include `x509/`
 or `straumr-crypto/src/der/`. Inline numbers escape it.
@@ -235,45 +222,12 @@ or `straumr-crypto/src/der/`. Inline numbers escape it.
 
 `docs/tls-trust.md`, "Path limits and search budgets", has about half of `VerifyLimits`: certificates, bytes, depth, signatures, expansions,
 closures and comparisons. It is a hand copy of `x509/limits.rs`, in step today, and nothing keeps it so. The other half is in no
-document I found: 64 and 32 extensions, 256 policy entries, 1,000 policy nodes, 8 attributes in an RDN. Nor are the 32 SCTs and the PBES2
+document I found: 64 extensions, 256 policy entries, 1,000 policy nodes, 8 attributes in an RDN. Nor are the 32 SCTs and the PBES2
 bounds, which are outside `limits.rs`. The missing ones are those that an operator meets as `LimitExceeded`, also without
 the number. Move: with TLS-012, `ParseLimit` can say it, and the table in `docs/tls-trust.md` gets the rest. Enforce: a unit test
 that finds each number of `VERIFY_LIMITS` in that section, as `public_suffix.rs` reads its notice and generator.
 
 Bench: N/A
-
-## TLS-022 - Four rules for a v2 PKCS#8 envelope, and a second parser
-
-*From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-*A v2 PKCS#8 key without its public key is fine or not, by algorithm.*
-
-`PrivateKeyInfo::parse` accepts version 1 without `publicKey`. `BoxedRsaPrivateKey::from_pkcs8_info` refuses that; EC and X25519
-accept it; ML-DSA has a reader of its own that refuses it and also takes no attributes and no explicit `[1]` spelling, which
-the other three accept. The RSA comment admits the difference to "existing EC formats", but the repository says there is no backwards compatibility
-to keep, and X25519 is no EC format. Move: decide once in `PrivateKeyInfo::parse`, with ML-DSA's stricter
-profile as a check on the parsed value (`attributes: bool`, `explicit: bool`) instead of a second reader. Enforce: one
-table-driven test over all key types.
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-*There is a second PKCS#8 parser, for a reason, and with different rules.*
-
-`straumr-crypto/src/mldsa/encoding.rs::from_pkcs8_der` walks the envelope itself, because
-`PrivateKeyInfo::parse` accepts attributes and forms of the public key that RFC
-9881 does not. `AnyPrivateKey::load` parses once, sees the OID, and gives the raw
-bytes to the second parser. What a v2 envelope may look like is then decided per
-key type in four places:
-
-- RSA: v2 exactly if there is a public key.
-- EC: v2 without a public key is fine.
-- X25519: whatever the parser lets through.
-- ML-DSA: v2 needs a public key, no attributes.
-
-If `PrivateKeyInfo` recorded whether attributes were present and which tag the
-public key had, each type could state its rule in one line and the second walk
-would go. The duplicate has a real reason today, and the comment in `straumr-crypto/src/keys/private.rs`
-gives it. What keeps the two in step is only the tests of each.
-
-Bench: PARTLY - `brokkr bench key-load --key all`, wall, and kv.allocations_per_op with `--build allocations`; mldsa65 is the key that is parsed twice, though the expansion of its seed is most of the time. Missed: which v2 envelopes are taken.
 
 ## TLS-023 - Whether an exported private key is wiped depends on its type
 
@@ -345,6 +299,10 @@ Bench: N/A
 Move: `SerialNumber` and a number type everywhere, `IpAddr` everywhere, `Time` as seconds with the text made when written, and
 only the checked conversion. Enforce: signatures.
 
+Reading a CRL makes that string for the revocation date of every entry and drops it (`Entry::read` in `x509/crl.rs`):
+measured, 5,054 allocations for 5,000 entries in `brokkr bench crl-ingest --size 5k-random --build allocations`. A
+`Time` of seconds alone would leave none.
+
 Bench: PARTLY - `brokkr bench --iterations 1 x509-parse --case cert-leaf-read,cert-leaf --build allocations --count 100`, kv.allocations_per_op, for the string in `Time` and the Vec in `SerialNumber`; `brokkr bench cert-issue --work prepare` for the writing. Missed: addresses, cRLNumber and `to_unix`, which are API shape.
 
 ## TLS-027 - `Certificate` is a byte string that is parsed again for each question
@@ -352,9 +310,8 @@ Bench: PARTLY - `brokkr bench --iterations 1 x509-parse --case cert-leaf-read,ce
 *From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
 
 `Certificate::from_der` checks one SEQUENCE header. Some thirty accessors then walk the DER from the start, through
-`parts`, `tbs_after_algid`, `version` and `walk_extensions`, each with a slightly different idea of which preceding fields it
-validates: `issuer()` ignores the version, `subject_der()` does not check the issuer, `spki_der()` checks both names and the
-dates, any extension accessor checks all of it. So which faults a caller hears of depends on the question. Fifteen or so accessors are the same
+`Tbs::read` in `x509/cert/parse.rs`, each with its own idea of which fields it validates beyond that: `issuer()` and
+`subject_der()` look at no other field, `spki_der()` checks both names and the dates. So which faults a caller hears of depends on the question. Fifteen or so accessors are the same
 twelve lines around a different parser, beside `Contents::extension`, which has the same parsers in one match.
 The certificates of the TLS path take the other road (`CertFields`), so there are two readers of a certificate that have to
 agree, and the fuzzer's `assert_eq!(c.check_well_formed(), Ok(()))` is what holds them together.
@@ -386,45 +343,21 @@ Enforce: no, beyond having one constant that the docs link to.
 
 Bench: NONE - needs Windows with a slow or dead revocation server, and macOS; no bench runs `SystemTrust`.
 
-## TLS-038 - The same class of event is loud in one place and quiet or missing in another
+## TLS-038 - Two refusals before the judgement of a certificate give no event
 
-*From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
+*Paths relative to `crates/straumr-tls/src/tls/`. From reading, not run.*
 
-- A bundled root that is unusable is `Warn`. An extra root of the caller that is unusable
-  (`TlsExtraRootRejected`) is `Debug`, and is also returned as an error, so it is told twice.
-- A refusal by Windows has an event with the policy code and the status bits. A refusal by
-  macOS has none, although `macos_decide::verdict` holds the same kind of code.
-- The checks after a platform's verdict (`system/path.rs`: weak algorithm, issuer policy,
-  revoked by staple) report nothing. This is the case an operator most needs explained: the
-  system accepts the server and we do not.
-- The leaf checks before it (`verify::platform_leaf`) report nothing either.
-- The built-in search reports `TlsPathVerificationFailed`. A name that does not match, and a
-  stapled CRL that cannot be read, are decided after it in `conn/peer.rs` and give no event.
+`TlsPeerRefused` is told where a judgement ends, by `judge_server` and `judge_client` in `conn/peer.rs`. Two refusals
+that are an `Error::Certificate` come before there is a judgement, and no event has them:
 
-The last point leaves dead variants. `CertificateReason::diagnostic` is called only in
-`search.rs`, on reasons that arise there. So `CertificateRejection::NameMismatch`, `StapledCrl`
-and `Verifier` can never reach an observer.
+- A TLS 1.2 server whose list of certificates is empty: `on_certificate` in `conn/client12.rs` makes
+  `CertificateReason::Missing`. So `CertificateRejection::Missing` reaches no observer. (With TLS 1.3 the same is `Decode`.)
+- A list of more than 64 certificates: `CertificateList::decode` in `codec/certificate.rs` makes
+  `Limit(CertificateCount)`, for every engine.
 
-Repair: one report, where the final `Error::Certificate` of a judgement is made
-(`judge_server` and `judge_client`), whatever refused it. The events inside the search stay as
-detail.
-
-Enforce: once there is one place, a test that sends each kind of refusal through it.
-
-Bench: N/A
-
-## TLS-039 - Events about trust name no subject
-
-*From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
-
-- `TlsCrlSkipped(reason)` says why a list was skipped and not which. A store with thirty lists
-  gives thirty equal lines. `CrlId` is at hand.
-- `TlsPathVerificationFailed(reason)` has no position, though the `Fault` beside it does.
-- No event of the search can be tied to a connection. In a process with many, the lines of two
-  handshakes mix.
-- One refused chain can give an event for each candidate edge, up to the 512 expansions.
-
-Enforce: by the shape of the variants, once they have the fields.
+Move: let the TLS 1.2 client keep an `Option<CertChain>` and have `judge_server` refuse none. For the second, either the
+decoder says that there are too many without calling that a refused certificate, or it goes with SHR-006, whose event for
+the end of a connection would have both.
 
 Bench: N/A
 
@@ -505,13 +438,13 @@ starts to refuse and an unknown issuer loses its reason. Both fail closed, and o
 
 Bench: N/A
 
-## TLS-057 - The handshake header and its 24-bit length are decoded in four places
+## TLS-057 - The handshake header and its 24-bit length are decoded in several places
 
 *From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
 
-`ReadCursor::u24`, and by hand with shifts in `HandshakeReassembly::pop` (`conn/records.rs`),
-`ClientHelloPeeker::decode` (`peek.rs`) and `adopt_sent_client_hello` (`conn/client12.rs`). The
-literal `4` goes with it: `raw.get(4..)` in `on_encrypted_extensions`, `[4..n]` in the peeker.
+`ReadCursor::u24`, and by hand with shifts in `handshake_len` (`codec/handshake.rs`) and
+`adopt_sent_client_hello` (`conn/client12.rs`). The literal `4` goes with it: `raw.get(4..)` in
+`on_encrypted_extensions`, `message[4..]` in `conn/opening.rs`.
 
 The encoders are as scattered. A `Finished` message is built by `build_finished` in `client.rs`,
 `client12.rs` and `server12.rs`, and inline by `send_finished` in `server.rs`. Three of the four
@@ -539,7 +472,7 @@ All limits are `pub(crate) const`. Two consequences:
   thousands of tickets, meets `MAX_HANDSHAKE_REASSEMBLY` or the quiet budgets and has no setting.
   `Identity::new` accepts a chain of up to 16 MiB (`MAX_CHAIN`), and its rustdoc warns that our own
   engines read 128 KiB.
-- Tests have to send the real thing: 4 MiB to reach the output cap, 64 KiB for the selector, a
+- Tests have to send the real thing: 4 MiB to reach the output cap, 64 KiB for the client's selector, a
   thousand messages for the quiet count. The early-data budget is the exception.
   `skip_rejected_early_data(budget)` takes it as an argument, and its tests use 64 and 1024 bytes.
 
@@ -555,7 +488,7 @@ Bench: N/A
 
 | Limit | What the operator is told |
 | --- | --- |
-| hello over `MAX_HS_PEEK` | `Decode`, "TLS decode error" |
+| hello over `MAX_CLIENT_HELLO`, or an unfinished ServerHello over `MAX_HS_PEEK` | `Decode`, "TLS decode error" |
 | more than `MAX_EXTENSIONS` | `Decode` |
 | handshake message over 128 KiB | `RecordOverflow`, "TLS record-size limit exceeded", though every record was fine |
 | retry cookie over 8 KiB | `IllegalParameter` |
@@ -807,21 +740,6 @@ Enforced by: `disallowed_methods` for `Instant::now` in this crate, with an `#[e
 
 Bench: PARTLY - `brokkr bench tls-connect --signer polled --driver blocking,tokio,futures-io`, record.child.signer_done_to_resume_p50_us and kv.resumes_per_handshake: that the pauses stay as they are when their clock changes. Missed: a manual or paused clock, which is for a test.
 
-## TLS-101 - No event says that certificate checks hang
-
-*Paths relative to `crates/straumr-tls/src/`.*
-
-The threads for verifiers that block have two limits (`Checks` in `stream/crew.rs`), and a handshake that is refused for them
-fails with `VerifierUnavailable` over a `VerifierLimit`. Only that error says it, to whoever made the handshake. An operator who
-sees nothing but the log does not hear that 64 threads hang, which is the kind of thing that `ProxyPacWorkerQuarantined` is a warning
-for. straumr-diagnostics was in the hands of others when the limits came.
-
-Move: a `Warn` event in `straumr-diagnostics`, reported by `Checks` with its lock released, once as the refusals begin and not for each,
-and again only after there was room. Say so in `docs/timeouts-and-errors.md`. Enforced by: the observer in `tests/abandoned_checks.rs`, which has a process of its own.
-
-With it, in files that were not free either: `CertificateVerifier::blocks` in `tls/config.rs` should say that its verifier needs a timeout
-of its own and leaves nothing changed on a thread that is used again, as `TlsStream::new_async` does.
-
 ## TLS-104 - The blocking and the asynchronous driver each have the rules of the stream
 
 *From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
@@ -857,3 +775,42 @@ Move: the reasons carry the `x509::Error` as their source, as `CertificateReason
 a test with a malformed signature in a chain and in a response.
 
 Bench: N/A
+
+## TLS-109 - The timer thread is started with its lock held, and a logger can come back for it
+
+*Paths relative to `crates/straumr-tls/src/`. From reading, not run.*
+
+`schedule` in `stream/reactorless.rs` starts the timer thread with the lock `STARTED` held. If the system refuses the
+thread, `NamedThread::spawn` reports `ThreadStartFailed` right there, and with the feature `log` that calls the
+application's logger. A logger that sends over an asynchronous `TlsStream` of its own whose signer has to pause would
+take the same lock again on the same thread, and wait for ever. An observer may not do that (`set_observer` says so),
+but nothing says it of a logger. It takes a system without threads at the first pause of a signer, and such a logger.
+
+Move: either the text about the `log` feature says the same as `set_observer`, or the thread is started without the lock.
+
+Bench: N/A
+
+## TLS-111 - Nothing tests what a malformed stapled response does behind the platform verifiers
+
+*Paths relative to `crates/straumr-tls/src/system/`.*
+
+All of a stapled OCSP response is read before any status in it counts. So a response that says "revoked" and whose list
+of extensions is malformed (an extension twice, say) does not make our own check after the verdict of Windows or macOS
+refuse the path, and it is left to the platform. That is intended, since nobody can tell what such a response says. A
+response that says "revoked" and has, beside the certificate of its signer, another that cannot be read still refuses.
+Neither has a test in `tests.rs`. It takes a responder that signs a malformed response.
+
+Bench: N/A
+
+## TLS-113 - `OcspResponse` reads all of itself again for each public accessor
+
+*Paths relative to `crates/straumr-tls/src/x509/`.*
+
+Each public accessor of `OcspResponse` in `ocsp.rs` reads the whole response. `brokkr bench x509-parse --case ocsp`
+asks four accessors and took 28.9 s where it had taken 12.4 s for the same count (`ocsp-delegated` 19.8 against
+13.6 s). The check of a response in a handshake reads it once. `CertificateRevocationList` reads everything when it is
+made and keeps it. `OcspResponse`, and `CertificationRequest` in `csr.rs`, could do the same, so that a malformed one
+never exists and no accessor fails. A stapled response that cannot be read then has to be told where it is made and no
+longer where it is judged.
+
+Bench: COVERED - `brokkr bench x509-parse --case ocsp,ocsp-delegated`, wall.

@@ -43,17 +43,3 @@ Repair: one `SignatureWork` for the whole judgement, as in the search.
 Enforce: a test that counts, as `SignatureWork::spent` allows for the built-in path.
 
 Bench: NONE - needs Windows or macOS, and a server that sends one certificate many times with staples; web-verify has only the built-in path.
-
-## BUG-020 - A contained panic leaves again when its payload is dropped
-
-*From `foundations`; paths relative to `crates/`.*
-
-The last two have diverged into a hole. `drop(std::panic::catch_unwind(go))`
-drops the panic payload outside any guard. Every other version documents that the
-payload "may panic again" and contains or forgets it. A payload whose own `Drop`
-panics leaves `Guarded::drop` or `Cause::drop` as a panic, in the middle of
-taking a connection's task down, which is what both comments say must not happen.
-From reading, not reproduced. It takes a caller whose reader or error panics with
-such a payload.
-
-Bench: N/A

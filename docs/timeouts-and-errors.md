@@ -167,7 +167,7 @@ The WebSocket `Limits` setters use bytes. Pass the result to `with_limits` on
 | Setting | Default | What it counts |
 | --- | --- | --- |
 | `ProxyConnector::with_timeout` | 9 s | Whole connection attempt from route lookup to open stream. Remaining time is split across candidate routes (`Cutoff::share`), bounded by any shorter HTTP/caller deadline. Default is 1 s under `straumr-http`'s 10 s `connect_timeout` so proxy timeouts report themselves first. |
-| `ProxyConnector::with_down_ttl` | 300 s | How long an unreachable proxy is demoted behind the other proxies of its group. [Proxy discovery](proxy-discovery.md#failover-between-routes) says when a silent one counts as unreachable. |
+| `ProxyConnector::with_down_ttl` | 300 s | How long a proxy that did not answer goes behind the other proxies of its group, for all targets or for one. [Proxy discovery](proxy-discovery.md#failover-between-routes) says when, and that it is still asked if another one refuses. |
 | `ProxyConnector::with_login_backoff` | 64 s | Maximum wait after password attempts that received no clear verdict. |
 | `ProxyConnector::with_keepalive` | `Some(60 s)` | OS TCP keepalive idle time (overridden by `straumr-http`'s `tcp_keepalive` when used through `HttpConnector`). |
 | `ResolverBuilder::lookup_timeout` | 3 s | Time allowed for system proxy settings reads and PAC lookups, including script fetching and evaluation. |
@@ -331,8 +331,8 @@ fn report(error: &straumr_http::Error) {
 `WithCauses` takes any error and writes `{}` of it and of each `source()`, separated by
 `: `. For a `Box<dyn Error>`, write `WithCauses(&*boxed)`. Every straumr crate with
 errors of its own has the same type at its root. It is `straumr_base::WithCauses`. What is not a cause is not in the text: the origin of an
-HTTP request (`origin()`), attempts and routes before the last one (`lost_attempts()`,
-`earlier`), and the host of an SFTP session, which no error has.
+HTTP request (`origin()`), other attempts and routes (`lost_attempts()`,
+`others()`), and the host of an SFTP session, which no error has.
 
 - **A chain can hold text that is not straumr's.** Messages of straumr omit URLs, header
   values, credentials, and bodies. Those of `straumr-sftp` have operation paths and escaped
@@ -361,7 +361,7 @@ HTTP request (`origin()`), attempts and routes before the last one (`lost_attemp
     Code that does not depend on `straumr-tls` can ask the payload with
     `straumr_base::SaidByPeer::marks`.
   - `straumr-proxy`: `ConnectError` carries the terminal `error`, `route`
-    (`RouteTaken`), and `earlier` `FailedRoute`s.
+    (`RouteTaken`), and the `others()` that were tried.
   - `straumr-server`: `FailureCause` and `Phase` on `ConnectionError` and
     `ListenerEvent::Failure`; `BodyError::of(&io_err)` on request body reads;
     `InvalidSetting::of(&io_err)` on what fails before anybody is served;
@@ -421,6 +421,16 @@ the time runs out, or you drop the future. If TLS with the proxy was established
 does not try after that TLS stream has failed in either direction, nor while a part of what it had
 written still waits to go out, since that can hold a password. Once you have a `Tunnel` its end is
 yours to announce, with a close.
+
+A dial of `straumr-ws` can also fail once its connector has handed over the connection: the
+server refuses the upgrade or answers wrongly, the time runs out, or you drop the future of
+`tokio::dial`. The dialer then tries once to close the connection, and does not wait. Over TLS the
+server can get a `close_notify` by that, and so can an `https` proxy on the way, but neither is
+sure to. The dialer does not try after a read, a write or a flush has failed, nor while a part of
+the opening request may still wait to go out. The stream of a connector of yours gets this one
+call of `poll_close`, also from the drop of the future. Once you have the WebSocket its end is
+yours. So is that of a stream you give to `connect`, `connect_with` or `connect_until` yourself: if
+they fail they drop it without a close.
 
 ### The end of an HTTP/2 connection
 
@@ -562,7 +572,8 @@ setting that asks.
   same two places, with its path. It can mean that data was not stored.
 - **`straumr-proxy`:** `ProxyConnector` fails over to the next route only when a
   proxy never sent a byte (unreachable, dial failure, or silent before
-  answering). Refused credentials stay blocked until `clear_refusal(&proxy)`
+  answering), or to one that was [passed over](proxy-discovery.md#failover-between-routes)
+  before. Refused credentials stay blocked until `clear_refusal(&proxy)`
   or `clear_refusals()` so retries do not lock accounts.
 
 ## Connecting `straumr-diagnostics` and server events
@@ -608,6 +619,31 @@ rule in [its own events](#server-events-straumr-server). An HTTP client reports 
 connection as `HttpConnectionRetired`, with the kind of failure. A response that it refuses
 while an HTTP/2 connection goes on is only in the error of its request.
 
+What a call returns to the code that made it is not an event as well. A refused certificate is
+one, since the handshake that finds it is often many layers below whoever would ask:
+
+- `TlsPeerRefused`: a handshake judged the certificate of its peer and refused it, whether that was
+  the built-in verification, Windows or macOS, a rule of `straumr-tls` on top of theirs, or a verifier of
+  yours. It has the kind of `cause`, the `alert`, and the places of the certificate that the failed check was
+  about and of a stapled OCSP response in the chain that the peer sent, as `CertificateError` does. `role` is that of this
+  side. It is the end of that judgement and says nothing of the connection: a check that hung can
+  refuse long after its handshake was given up. A verifier that could not check refuses nobody.
+- `TlsSystemVerdict` comes before that if `SystemTrust` had an answer of Windows or macOS, with the
+  codes of its refusal. If the system trusted the server, or accepted it below an extra root, then one
+  of the [checks after its verdict](tls-trust.md#windows-and-macos-verifiers-systemtrust-and-platform_verifier)
+  has refused it.
+- `TlsCertificateRejected`, `TlsPathRejected` and `TlsCrlSkipped` are details of a search for a path,
+  which can still succeed. A list is named by its place in `CrlStore::iter`, or as the
+  one that the server stapled. A search tells each different detail once, and then
+  `TlsDetailOmitted` if there are more than 32, since the peer decides how many there are.
+
+All of these have a number, `judgement`. A handshake judges its peer once, so the number holds together what
+is said about one peer. `CertificateError::judgement()` has it too, which is the way from a
+connection to its events. The details also have the number of their `search`, since a verifier of
+yours can have the same peer checked against several policies, each with its own store of CRLs. If you ask a
+`CertificatePolicy` directly, its details have a number of their own, and only the error
+says how it ended.
+
 Some events say what no error does:
 
 - `HttpConnectionRetired` has the `reason` that first kept a connection from taking more
@@ -633,6 +669,12 @@ Some events say what no error does:
   released. The key is damaged in memory, or the machine miscomputed.
 - `TlsInstalledRootsSkipped`: so many files or entries of the system's trust store could
   not be used. See [TLS trust](tls-trust.md#native-roots).
+- `TlsVerifierLimitReached`, at `Warn`: a handshake was refused a thread for a verifier that blocks,
+  because of one of the limits on [checks that hang](tls-trust.md#checks-that-hang). That handshake
+  has the same in its error. The event is for whoever runs the process. It comes for the first
+  refusal, and after that for the first that is a minute or more after the last event. `refused` counts
+  all since then, this one included, and `since` says how long ago that was. The refusals after the last
+  event of a bad time are only counted in the next one, which can be days later.
 - `TlsKeyLogEnabled`: a configuration was built that [logs its keys](tls-trust.md#key-logs).
 - `SftpShutdownTimedOut`: closing a session took longer than `shutdown_timeout`.
 - `ServerPathLockUnavailable`: a Unix socket was bound, or is about to be removed, without
@@ -676,6 +718,13 @@ A request body that failed by a timeout or a limit is a `Failure` in `Phase::Bod
 handler panics or is dropped after that. The panic or the end of the connection is an event of
 its own. A client that leaves in the middle of its upload, and takes the request along with that,
 is one event.
+
+A client need not wait for the server to close as well. If the server finds it gone as it closes
+the connection, as one is that sends its `close_notify` and leaves, there is no
+event. That says nothing about whether the last reply has arrived. What
+goes wrong with the closing otherwise, such as a client that does not take the end in time, is
+a `Failure` in `Phase::Linger`, unless the server stops. A streamed reply without a length to an HTTP/1.0 client is only whole
+with the end of the connection, so if that fails it is a `Failure` in `Phase::Response`.
 
 Every `ListenerEvent` emitted by `straumr-server` (`Rejected`, `AcceptFailed`, `AcceptRetry`,
 `Failure`, `Panicked`, `LingerLimit`, `Refused`) is also reported in redacted form to

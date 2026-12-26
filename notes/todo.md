@@ -78,17 +78,6 @@ straumr-crypto, wiping secrets:
   move both into a dependency.
   Bench: COVERED - `brokkr bench signature --key ecdsa-p256,ecdsa-p384` and `brokkr bench key-agreement --group p256,p384`, the wall or kv.us_per_op.
 
-straumr-crypto, calls into the operating system:
-
-- [ ] `src/rng/linux_getrandom.rs`: the system call in assembly, for each architecture,
-  and two writes in its tests. `rustix` or `getrandom` would move it into a dependency.
-  Bench: COVERED - `brokkr bench key-agreement --group x25519`, the wall or kv.us_per_op: each key comes from the system's randomness inside the window. Other architectures need such a host.
-- [ ] `src/rng/mod.rs`: `getentropy` on other Unix systems, `ProcessPrng` on Windows,
-  and `fcntl`. `getrandom` would do for the first two.
-  Bench: NONE - needs macOS, a BSD or Windows; key-agreement there would do.
-- [ ] `src/rng/wasm.rs`: `random_get` of the host.
-  Bench: NONE - needs a wasm host.
-
 straumr-tls, calls into the operating system:
 
 - [ ] `src/system/windows.rs`: CryptoAPI, for certificates and the stores of Windows.
@@ -121,8 +110,8 @@ straumr-server:
 
 straumr-sftp:
 
-- [ ] `src/ssh.rs`: wipes a `Secret` when it is dropped. The code in straumr-crypto does
-  the same, but straumr-sftp does not depend on that crate.
+- [ ] `src/ssh.rs`: wipes a `Secret` when it is dropped. The code in straumr-crypto, which
+  straumr-sftp depends on, does the same.
   Bench: N/A
 - [ ] `src/windows_pipe.rs`: `PeekNamedPipe`, to read what `ssh` says without waiting.
   Overlapped I/O (straumr#33) may replace it, with unsafe code of its own.
@@ -172,6 +161,22 @@ code of their own, which is not listed here.
   could decide for FTP targets alone and the system for all others. To settle too:
   whether KDE's exceptions still hold when its mode 4 names this variable.
   Bench: N/A
+- **A lookup in a PAC script that tells a temporary failure from a missing name.** std turns every error of
+  `getaddrinfo` but `EAI_SYSTEM` into an `io::Error` without a code, so `EAI_AGAIN` (no server answered, SERVFAIL)
+  looks like `EAI_NONAME`, and a script keeps "does not exist" for `dns_ttl`. `docs/proxy-discovery.md` says so, also
+  for WPAD. A lookup that keeps the code of `getaddrinfo` would tell them apart. It takes a DNS server that is out of
+  reach for as long as the system's resolver tries. See `lookup_broke` in
+  `crates/straumr-proxy/src/pac/script/names.rs`.
+  Bench: N/A
+- **A certificate check that the TLS engine hands out, as it hands out a signature** (`Step::WantSigner`): it would
+  pause at the verifier, hand over an owned check and go on with the verdict. Today the asynchronous driver cannot
+  tell which input leads to the verifier, so `take_in_async` in `crates/straumr-tls/src/stream/asynchronous.rs` moves
+  the whole session to another thread for every piece of input until the handshake is complete. So a check that hangs
+  after its handshake was given up keeps the session with its keys and buffers; while the limits of `VerifierLimit` are
+  reached, a handshake can be refused whose peer was verified already, or a server's whose client has no certificate;
+  and a session that had failed under another driver and is handed over can report `VerifierUnavailable` in place of
+  `InappropriateState`. It is a change of all four engines.
+  Bench: COVERED - `brokkr bench tls-connect --side client --verifier blocking --abandoned 64 --concurrent 16 --count 2000`.
 
 ## Settled: leave as it is
 

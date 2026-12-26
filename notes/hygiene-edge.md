@@ -71,7 +71,7 @@ Bench: N/A
 And `tuning.rs` holds things that are no tunables: `wall_now`, `answer`, `NoAnswer`.
 
 For whoever tunes from outside: `with_limits` and `Limits` appear in no document and
-not in the README. `ResolverBuilder::refresh` (60 s) and `with_socks_addresses` (4) are
+not in the README. `with_socks_addresses` (4) is
 missing from the table in `docs/timeouts-and-errors.md` that its siblings are in. The
 process-wide capacities (16 lookups, 4 per resolver, 16 DNS workers, 64 script workers
 with 16 MiB of stack each, 16 helpers) can be neither changed nor found, though
@@ -106,10 +106,9 @@ Bench: N/A
 
 *From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
 
-No event of this crate says which proxy, which program, which entry or which source.
+No event of this crate says which proxy, which entry or which source.
 Host names are ruled out by the crate's promise ("no URLs"), but typed fields are not:
 
-- `ProxySettingsHelperMissing`: gsettings or nmcli? `SettingsHelper` is an enum.
 - `ProxyBypassEntrySkipped`: which list (variable or system) and the index of the
   entry. `TlsExtraRootRejected` has an index.
 - `ProxySettingsRefreshed { succeeded: false }`: no cause and no origin.
@@ -194,7 +193,7 @@ Bench: N/A
   `rustix::system::uname().nodename()` answers on all of them and in another UTS
   namespace, without a file, a thread or a permit. `rustix` is in the workspace, though not
   yet a dependency of this crate.
-- **The C.UTF-8 locale.** `run_unless` sets `LC_ALL=C.UTF-8`, and its comment says what
+- **The C.UTF-8 locale.** `command` in `system/process.rs` sets `LC_ALL=C.UTF-8`, and its comment says what
   happens without that locale: GLib prints `?` for every letter outside ASCII, "a
   password would be another one, and a `?` in a bypass list is a wildcard". A system
   without it "gives that one", with no notice. A `?` in `ignore-hosts` or in the user or
@@ -316,5 +315,16 @@ Bench: N/A
 - Review `thread::sleep` and `Instant::now` for the crate's existing
   `clippy.toml` alongside the bans on environment access, local file opens
   and `tokio::time::sleep`.
+
+Bench: N/A
+
+## EDGE-074 - A PAC worker whose thread is gone is reported as one that was too slow
+
+*Paths relative to `crates/straumr-proxy/src/`. From reading, not run.*
+
+`Worker::ask` in `pac/script.rs` returns `ScriptFailure::NoAnswer`, sets the script aside and marks the answer as
+hung, which gives `ProxyPacWorkerQuarantined`, both when the time is up and when the question cannot be sent or the
+reply channel closes without a reply. The second means that the thread panicked, in Boa or in our code. `start` tells
+the two apart for a load (`LoadTimeout` and `Engine`). It takes a panic on the script's thread during a call.
 
 Bench: N/A

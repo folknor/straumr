@@ -155,13 +155,13 @@ breaking: raise the requirements on all straumr crates together.
 - **straumr-crypto**: **Breaking changes**: the keys have a module of their own. `AnyPublicKey`,
   `AnyPrivateKey`, `Pkcs8ReadOptions`, `PssParams` and `PssRestriction` are in
   `straumr_crypto::keys` in place of `straumr_tls::x509`, and `Ps256Signer` and `Ps256Verifier`
-  in `straumr_crypto::jose` in place of `straumr_tls::rsa`. Reading a public key,
+  in `straumr_crypto::jose` in place of `straumr_tls::rsa`. Reading an `AnyPublicKey`,
   and `Ps256Verifier::new`, fail with `keys::PublicKeyError`, which converts into `x509::Error`,
-  and reading a private key with `keys::PrivateKeyError`. `x509::Error` has lost
+  and reading an `AnyPrivateKey` with `keys::PrivateKeyError`. `x509::Error` has lost
   `PasswordRequired` and `Decryption`. `CertSigner::try_from(&key)` replaces
   `AnyPrivateKey::cert_signer`. `AnyPublicKey`, `AnyPrivateKey`, `PssParams`, `PssRestriction`
   and `CurveId` are no longer `#[non_exhaustive]`, so a `match` can and should name every kind.
-  No key is judged differently.
+  The move itself judges no key differently.
 - **straumr-crypto**: **Breaking changes**: the identifiers of algorithms, kinds of key, curves and
   digests are in `straumr_crypto::algorithm_oid` in place of `straumr_tls::x509::oid`, under the same names, and so are those
   of encrypted keys. The identifiers of names, extensions, policies and revocation stay in
@@ -222,7 +222,21 @@ breaking: raise the requirements on all straumr crates together.
   nothing is malformed for it too. `CertificationRequest::create_with_extensions` gives `LimitExceeded` for too many extensions.
 - **straumr-crypto**: A private key on an elliptic curve that is not here, such as secp256k1, is
   `PrivateKeyError::UnsupportedAlgorithm`, as a public one is, also if the curve is spelled out. It was called
-  malformed. `ec::Error` has `UnsupportedCurve`, and `NotAnEcKey` for a PKCS#8 key of another kind.
+  malformed. `ec::Error` has `UnsupportedCurve` for it.
+- **straumr-crypto**: **Breaking changes**: the PKCS#8 structure around a private key has one set of
+  rules, whatever type of key is in it. Version 2 without a public key is now refused for EC and
+  X25519 too. A public key in the structure has to have the implicit tag of RFC 5958, where RSA, EC
+  and X25519 took an explicit one as well. The one inside an EC key of SEC 1 keeps its own. An ML-DSA
+  key may have attributes, as the others may. What they say is not heeded, and they are gone when
+  the key is written again.
+- **straumr-crypto**: **Breaking changes**: the reader for one type of key says `UnexpectedAlgorithm` to a
+  key of another type, where it spoke of damage: `rsa::Error`, `ec::Error`, `mldsa::Error` and
+  `ec::x25519::X25519Error` have it. For that, `from_pkcs8_der` and `from_spki_der` of the ML-DSA
+  keys fail with `mldsa::Error`, and `from_pkcs8_der` and `from_pkcs8_pem` of `X25519PrivateKey` with
+  `X25519Error`, in place of `der::Error`, which is in their `Der`. A
+  public key beside a private one that is not its own is `InvalidKey` for RSA, X25519 and ML-DSA.
+  `PrivateKeyError` has `X25519` and `MlDsa`, and an ML-DSA public key of the wrong
+  length is `PublicKeyError::Malformed`, as an X25519 one is.
 - **straumr-crypto**: Added `der::AlgorithmIdentifier` and `keys::SubjectPublicKeyInfo`, which read these
   structures for a key or an algorithm of any kind.
 - **straumr-crypto**: **Breaking change**: `BoxedRsaPrivateKey::public_key` returns a reference, as
@@ -239,7 +253,7 @@ breaking: raise the requirements on all straumr crates together.
 - **straumr-diagnostics**: **Breaking change**: `TlsBlindingCacheBusy` is `RsaBlindingCacheBusy`,
   and `TlsRsaFault` is `RsaFault`, since signing for JOSE reports them as well.
 - **straumr-server**: **Breaking change**: the source of an `IdentityError` over a PKCS#8 key is a
-  `straumr_crypto::keys::PrivateKeyError`. It was an `x509::Error` with the same causes.
+  `straumr_crypto::keys::PrivateKeyError`. It was an `x509::Error`.
 - **straumr-tls**: A peer's bad key share is always answered with `illegal_parameter`, and
   one that is empty with `decode_error`. In TLS 1.2 a point off the curve, and in both versions
   an X25519 key of the wrong length, was `decode_error`.
@@ -362,6 +376,11 @@ breaking: raise the requirements on all straumr crates together.
   up the connection to it, for instance after a refused CONNECT, at a timeout, or where a login
   goes on over a new one. Nothing waits for that. A `NetworkStream` of your own can get one more
   write and one more flush for it, also where the connector's future is dropped.
+- **straumr-ws**: A dial that is given up over an open connection, for instance after a refused
+  upgrade or at a timeout, tries once to close that, so that a TLS peer can get a `close_notify`.
+  Nothing waits for that, and there is no attempt after a failure of the stream or while a part of
+  the request is stuck. The stream of a connector of yours gets one `poll_close` for it, also where
+  the future of `tokio::dial` is dropped.
 - **straumr-http-core** and **straumr-diagnostics**: **Breaking change**: Removed the event
   `HttpHeadRejected`. It came for a forbidden byte in any field value, also one of your own that
   was only checked, and for no other fault of a head. Look at `ServerFailed` and
@@ -598,6 +617,21 @@ breaking: raise the requirements on all straumr crates together.
   system reads them. A private CA whose certificates only the system tolerates is now refused
   there as on Linux, for instance over an issuer name that is encoded differently, and so is a
   server that staples an OCSP response that is stale or cannot be verified.
+- **straumr-diagnostics** and **straumr-tls**: Whatever refuses the certificate of a peer in a
+  handshake is told by one event, `TlsPeerRefused`: also a name that does not match, a stapled CRL
+  that cannot be read, a verifier of yours, Windows, macOS, and the checks that come after those two.
+  `TlsSystemVerdict` tells what the system had said, with its codes, and that it had accepted a
+  server that straumr-tls then refused. All events about one judgement have its number, which
+  `CertificateError::judgement` gives as well, and those from a search for a path the number of that
+  search. `TlsCrlSkipped` says which list, by its place in the new `CrlStore::iter`. A search tells
+  each detail once and no more than 32, and then `TlsDetailOmitted`. **Breaking changes**:
+  `TlsPathVerificationFailed` and `TlsWindowsTrustRejected` are gone for these, and so is
+  `TlsExtraRootRejected`, which said the same as the error of `SystemTrust::with_extra_roots`.
+  `TlsCertificateRejected`, `TlsPathRejected` and `TlsCrlSkipped` have other fields. New is
+  `enabled_for`, whether somebody hears of events of a level.
+- **straumr-diagnostics** and **straumr-tls**: The warning `TlsVerifierLimitReached` says that
+  handshakes get no thread for their verifier since too many of them are at work, as when one
+  hangs. It comes at most once a minute for each limit, with the number of handshakes refused.
 - **straumr-tls**: Certificate checks that hang no longer keep a thread each without a limit. Nothing
   can stop a verifier that blocks, as `SystemTrust` does on Windows and macOS, when its handshake is
   given up. While 64 threads work for such handshakes, or 1024 for handshakes with a verifier that
@@ -677,6 +711,19 @@ breaking: raise the requirements on all straumr crates together.
   where they were called. **Breaking changes**: a pattern that repeats a capture name, such as
   `/:id/:id`, is refused. Removed `Admission::accept_poll_interval`, which did nothing on
   Unix and Windows. The crate no longer compiles for any other target.
+- **straumr-server**: A client that is gone by the time the server closes its connection is no longer
+  reported as a failure in `Phase::Linger`, nor returned as one by a `serve_connection`. That could come
+  for any client on TLS that says goodbye and does not wait for the server's, among others. While the
+  server stops, a client that does not finish its unread upload in time is not reported either.
+  A streamed reply without a length to an HTTP/1.0 client ends with the connection. If that end fails,
+  it is reported in `Phase::Response`, also while the server stops, and it has the
+  `write_timeout` where `linger_timeout` could cut it short.
+- **straumr-server**: `tls::Stream::close` no longer fails with `NotConnected` if the peer was gone
+  once the `close_notify` was sent. The same goes for the stream of a `Reply::takeover` on TLS.
+- **straumr-server**: A timeout that has ended a stream of your own, as `straumr_time::over` gives it,
+  has the cause `FailureCause::Timeout`. It was `Transport`.
+- **straumr-http-core**: `ServerConn::persistence` names `CloseReason::UntilClose` for every reply whose
+  body ends with the connection. An HTTP/1.0 request without keep-alive, for one, hid that.
 - **straumr-server**: While a listener stops, a handshake that fails for a reason of its own,
   such as a wrong ALPN list, is reported. Only those cut short by the stop are not. If the
   socket is found closed while the blocking server reads an upload, the connection ends as
@@ -753,6 +800,9 @@ breaking: raise the requirements on all straumr crates together.
   hello count. A server keeps no records of a hello that is not complete, also one for both
   versions. The buffer that you peek into can approach 407 KiB before there is an answer, since a
   hello can come in records of a byte each.
+- **straumr-tls**: An established connection no longer keeps the buffer of the longest handshake
+  message it got, which can have 128 KiB. A TLS 1.3 client no longer keeps the list of signature
+  algorithms in the server's request for a certificate, which could take almost 64 KiB.
 - **straumr-http**: **Breaking change**: `OriginHost::from_url` gives `None` for a scheme other
   than `http` and `https`, and `OriginHost::scheme` says which of them it is.
 - **straumr-server**: A listener that fails for good no longer ends the server, on threads or
@@ -919,11 +969,17 @@ breaking: raise the requirements on all straumr crates together.
 - **straumr-http**, **straumr-proxy** and **straumr-ws**: A TCP keepalive that the system does
   not take no longer fails every dial. It is rounded up to a whole second, or millisecond on
   Windows, and capped at 32767 seconds, as on the server.
-- **straumr-proxy**: A proxy that stays silent is skipped for a while (`with_down_ttl`) also if
-  a deadline of the caller's ended the wait, such as a short connect timeout, provided that it
-  had at least 1.5 seconds. Only the connector's own timeout did that. `HttpConnector` checks
-  the TLS policies for origins and for an `https://` proxy it was given when the HTTP client is
-  made.
+- **straumr-proxy**: A proxy that stays silent for 1.5 seconds goes behind the others for a while
+  (`with_down_ttl`), whoever's limit ended the wait. Only the connector's own timeout did that, and
+  it did also if there was hardly any time left for the proxy. Shorter waits, as under a connect
+  timeout of 2 seconds, add up for requests with as little time. A SOCKS 5 proxy that does not answer the
+  greeting is one of them too. One that takes a `CONNECT` and does not answer goes behind another
+  that opens the same target in less time, for that target. If a proxy refuses that was put before
+  such a one, the latter is still asked. Before, a proxy that had been silent once left its targets
+  for five minutes to another that might refuse them. **Breaking change**: `ConnectError::earlier` is
+  `ConnectError::others`, since such a proxy is tried after the one whose refusal is the error.
+- **straumr-proxy**: `HttpConnector` checks the TLS policies for origins and for an `https://`
+  proxy it was given when the HTTP client is made.
 - **straumr-proxy**: NetworkManager is asked for the proxy settings of all active connections at
   once. One that goes away meanwhile makes the lookup start over, and no longer fail.
 - **straumr-ws**: Added `Dialer::check`, which finds a connector that cannot work before the first

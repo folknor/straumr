@@ -29,21 +29,6 @@ Since then the cryptography has become `straumr-crypto`. Where an entry gives pa
 
 ---
 
-## SHR-001 - What a shared crate should own and none does
-
-*From `foundations`; paths relative to `crates/`.*
-
-If only one thing comes of this scope: SHR-010, SHR-013, SHR-018, SHR-019, SHR-020, SHR-025 and SHR-026 are all
-"how this family treats an `io::Error`, a panic, a lock and a thread". Every crate
-needs them, `straumr-time` has collected two of them by accident (`over`,
-`sockets`), and the rest are copied because there is no place to put them. A small
-crate for it (`straumr-base`, published because the others are, documented as
-theirs alone) would give them one, let `straumr-time` be about time again, and
-make most of the textlints in these entries one-liners of the form "this name only in that
-crate". I would do that first, and the clock (SHR-014, SHR-015) second.
-
-Bench: N/A
-
 ## SHR-005 - Events leave out whose they are and what one would need
 
 *From `foundations`; paths relative to `crates/`.*
@@ -198,113 +183,6 @@ locks. I did not check that every site does.
 
 Move: a thread-scoped observer for tests (`with_observer(|e| ..., || work)`),
 behind the `observer` feature, and an `Arc<dyn Fn(Event)>` for the global one.
-
-Bench: N/A
-
-## SHR-010 - The `Debug` rule for foreign errors is written many times, and the copies disagree
-
-*From `foundations`; paths relative to `crates/`.*
-*"Nobody is quoted in Debug" is implemented seven times, and the copies differ.*
-
-`reference/error-model.md` ("Debug") names `straumr_http::SafeDebug` as *the*
-rule for an `io::Error`. The others:
-
-| Where | Form for a foreign payload | What it recognises besides |
-|---|---|---|
-| `straumr-http/src/shown.rs`, `SafeDebug` | `Custom { kind, .. }` | nested `io::Error`, `transport_error`, `ended_by`, a list of types |
-| `straumr-server/src/failure.rs`, `Shown` | `Error { kind, .. }` | a different list; neither `transport_error` nor `ended_by` nor a nested `io::Error` |
-| `straumr-ws/src/error.rs`, `Shown` | `SafeDebug` with `dial`, else its own copy | without `dial`: nothing |
-| `straumr-sftp/src/error.rs`, `IoCause` | `Custom { kind, .. }` | nothing |
-| `straumr-tls/src/connector/failure.rs`, `Shown` | the kind alone | `tls::Error` |
-| `straumr-tls/src/stream/failure.rs`, `TransportError` | `kind` field | nothing |
-| `straumr-time/src/over.rs`, `Over` | `kind` field | nothing |
-
-The divergence is visible to an operator:
-
-- The server turns a dead connection into `straumr_time::over(..)`
-  (`time::for_application`). `Shown` does not know that payload, so the line in the log says
-  `ConnectionAborted` and not that a timeout was behind it. The HTTP client
-  prints the `TimedOut` for the same error; its test
-  `only_what_is_known_is_shown` pins exactly that. The same loss for a
-  transport failure under TLS.
-- The `Debug` of `straumr_ws::Error` changes with a Cargo feature. With `dial`
-  the timeout behind an ended stream is shown, without it is not.
-
-Move: the rule belongs in `straumr-time` beside `over`, since every crate that has
-a copy of its own depends on that, straumr-http only with its drivers (or in
-`straumr-diagnostics`, which each of them but `straumr-time` depends on). A wrapper that
-prints an `io::Error` without a payload, looks through `ended_by` and nested
-`io::Error`s, and asks a caller-supplied `fn(&dyn Error) -> Option<&dyn Debug>` for
-the types that crate vouches for. Each crate keeps only its list.
-
-Enforceable: partly. A textlint can forbid `finish_non_exhaustive` directly after
-`.field("kind", ` outside the owner; that catches the copies above and is a
-tripwire, not a proof. The real check is a family test: put a foreign payload,
-an `over` and a `transport_error` through every public error type that holds an
-`io::Error` and compare one expected form. `straumr-family-tests/tests/errors.rs`
-(`reads_well`) has half of it already.
-
-*From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
-*The `Debug` rule for foreign errors is written ten times, and the copies disagree.*
-
-`reference/error-model.md` has one rule: an `io::Error` without a payload in full, a payload of a known type in full,
-of any other the kind. It is implemented in:
-
-- `tls/signer.rs` (`SignerFailure`), `tls/refusal.rs` (`VerifierUnavailable`), `stream/failure.rs`
-  (`TransportError`), `connector/failure.rs` (`Shown`);
-- `straumr_time::over` (`Over`), `straumr_http::SafeDebug` with `Known`, `straumr-ws/src/error.rs` (`Shown`,
-  which has two bodies by feature), `straumr-sftp/src/error.rs` (`IoCause`), `straumr-server/src/failure.rs` (`Shown`),
-  and `straumr-proxy/src/pac/script.rs` has the test for a payload once more.
-
-They have already diverged on which types are known:
-
-| Payload | http `SafeDebug` | server `Shown` | tls `VerifierUnavailable` | tls `SignerFailure` |
-|---|---|---|---|---|
-| `tls::Error` inside an `io::Error` | shown | shown | kind only | kind only |
-| `tls::ConfigError` | shown | kind only | hidden | hidden |
-| `TransportError` of `TlsStream` | shown | kind only | kind only | kind only |
-| `straumr_time::over` | shown | only its own expiry mark | kind only | kind only |
-| `CertificateError`, bare | not in the list | not in the list | shown | hidden |
-| `PlatformError`, bare | not in the list | not in the list | shown | hidden |
-
-No copy leaks. The loss is in the other direction: straumr-server wraps a `ConfigError` in `invalid`, and where such an
-error is shown through its `Shown` the reason is gone, though the type quotes nothing.
-
-Move: one marker instead of lists. A small public trait or registry in straumr-time (which all of them
-depend on, straumr-http only with its drivers, and which has `Over` already) that says "`Debug` of this type quotes nobody", and one `SafeDebug` there. A downcast from
-`dyn Error` needs a list of types somewhere, so the clean form is a function
-`shown(error, &[known::<T>()...])` whose base list each crate extends. That takes away the copies of the rule, and
-leaves only the lists. Enforced by: a textlint against `get_ref().is_none()` and `field("kind", &..kind())` outside
-the owner, in the manner of `ct-barrier-owner`. That a list is complete can only be tested: the
-list of public error types in `tests/errors.rs` of straumr-family-tests could be run through it.
-
-Bench: N/A
-
-## SHR-013 - `run_both` and `contain` are copied between two crates, with relatives in two more
-
-*From `foundations`; paths relative to `crates/`.*
-
-`straumr-ws/src/tokio.rs` and `straumr-tls/src/stream/asynchronous.rs` with
-`stream/failure.rs` have the same two functions, body for body, for the same
-reason: a waker or a drop is somebody else's code and may panic. The same rule
-under other names:
-
-- `straumr-server/src/web/sync.rs`, `contained`: forgets the first payload,
-  where `contain` drops it inside a second `catch_unwind`.
-- `straumr-http/src/session.rs`, `to_each`: the version for many. Forgets every
-  payload but the first.
-- `straumr-http/src/body.rs`, `Guarded::drop`, and `straumr-http/src/error.rs`,
-  `Cause::drop`: `drop(catch_unwind(..))`.
-
-
-Move: one small module (`contain`, `run_both`, `to_each`) in a shared crate.
-`straumr-time` is the only one everybody has, and the subject does not fit its
-name. It would justify a hidden module there, as `sockets` is, or a small
-unpublished-API crate.
-
-Enforceable: textlint on `catch_unwind` in `crates/*/src/**` outside that module
-and the few places that carry a panic to somebody (`perform`, `Worker::run`,
-`drive`, `unless_it_panics`), which get a marker.
 
 Bench: N/A
 
@@ -584,24 +462,6 @@ Enforce: a textlint on `ErrorKind::Interrupted` in `src/` outside `transport.rs`
 
 Bench: PARTLY - `brokkr bench tls-stream --driver tokio,futures-io --read-bytes 1` (wall, kv.ns_per_read) for a budget in the TLS loops, and `brokkr bench sftp-ops --driver tokio` (us_per_op) for `poll_stream` in place of `retry`. Neither has a transport that says `Interrupted`, so the spin itself does not show.
 
-## SHR-019 - What macOS says to an option of a dead socket, three times
-
-*From `foundations`; paths relative to `crates/`.*
-
-`straumr_time::sockets::no_linger` (`Errno::INVAL` on Apple is success),
-`straumr-server/src/lib.rs` `refused_as_over` (`InvalidInput` on Apple), and
-`TcpOptions::apply`, which adds `ConnectionReset`. The first two are the same
-fact found by different means. The third says that a second code exists "from TCP
-itself", which `no_linger` does not know, and it sets options on the same accepted
-sockets. If `ConnectionReset` can come from `SO_LINGER` too, `TimedSocket::new`
-fails there where the server goes on. I cannot tell from reading whether it can.
-
-Move: one `refused_as_over(&io::Error)` in `straumr_time::sockets`, used by all.
-Enforceable: textlint on `target_vendor = "apple"` near `INVAL`/`InvalidInput`; weak.
-A macOS test that resets a peer and then applies each option is the real one.
-
-Bench: NONE - needs macOS, and a peer that resets before the options are set.
-
 ## SHR-022 - How often a wait looks up is chosen per site
 
 *From `foundations`; paths relative to `crates/`.*
@@ -687,8 +547,8 @@ with zeros and drops it without the `black_box` that `wipe`, ten lines above, us
 the same buffer, so nothing keeps the compiler from removing those stores. The
 same is true of the `pool.fill(0)` after a failed refill, though that one lives on.
 
-Move: ws uses `straumr_crypto::Zeroizing`. For straumr-sftp the duplicate is forced as
-long as it does not depend on straumr-crypto. Nothing keeps the copies in step.
+Move: ws uses `straumr_crypto::Zeroizing`, and so can straumr-sftp, which depends on
+straumr-crypto. Nothing keeps the copies in step.
 Enforceable: textlint on `write_volatile` and `black_box` outside the owners.
 
 *From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
@@ -699,8 +559,8 @@ although it depends on `straumr-crypto`, whose `Zeroizing` is public. In
 `MaskGen::release` the bytes are filled with zeros and freed with no barrier at
 all, and on a failed refill filled with none, while `wipe` and `from_source` have one.
 `straumr-http-core` has two forms (`buffer.rs`, `h2/hpack/mod.rs`), and
-`straumr-sftp` its own volatile loop with its own `unsafe` (`ssh.rs`). The last two
-do not depend on the cryptography, which is the reason for the copies.
+`straumr-sftp` its own volatile loop with its own `unsafe` (`ssh.rs`). straumr-http-core
+does not depend on the cryptography, which is the reason for its copies.
 
 Move: a small crate, or a module of an existing leaf crate, that holds the volatile
 wipe, used by all. That also takes `unsafe` out of `straumr-sftp`'s `Secret`.
@@ -709,7 +569,7 @@ Enforceable: a textlint on `write_volatile|black_box` in `crates/*/src` with one
 owner.
 
 *From `ws`; paths relative to `crates/straumr-ws/`.*
-*Base64, entropy and wiping are the crate's own again.*
+*Base64 and wiping are the crate's own again.*
 
 - Six wipes of its own: `MaskGen::from_source`, `wipe`, `release` and `next_key` in `keys.rs`, `wipe_vec` in
   `conn/memory.rs`, `Drop for DeferredPong` in `conn/send.rs`. They differ: `release` and the failed refill in
@@ -722,14 +582,14 @@ its spare capacity too, and straumr-proxy uses them. The crate can have the guar
 `unsafe`. The comment in `wipe_vec` is about speed, and a message buffer is wiped on every free, so measure:
 theirs writes a word at a time.
 
-Enforced by: a text rule on `black_box` in `src/`, one on `getrandom::`, and one on the alphabet.
+Enforced by: a text rule on `black_box` in `src/` and one on the alphabet.
 
 *From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
 *Volatile wiping, a second time, and only of the original.*
 
 `Drop for Secret` is a copy of what straumr-crypto has in `zeroize.rs`, with `unsafe` of
-its own. The reason is good: this crate does no cryptography and does not depend on that
-one. `notes/todo.md` has it in its list of unsafe code.
+its own, although the crate depends on straumr-crypto. `notes/todo.md` has it in its list of
+unsafe code.
 
 But the wipe does not reach what matters. `set_askpass` copies the secret into an
 `OsString` for each spelling of the prompt. These copies live in `SshCommand`, in
@@ -746,57 +606,6 @@ Enforce: `Environment` overrides typed as an enum with a `Secret` variant, so th
 cannot be an `OsString` before `render`.
 
 Bench: PARTLY - `brokkr bench ws-messages --transport memory --size 1048576 --flow recv,send` (wall) for the message buffers, and `brokkr bench ws-messages --transport memory --flow send --side client --size 16 --send queued --depth 64` for the mask keys. The wipes of straumr-http-core are off by default and no bench turns them on, no bench uses the `Secret` of straumr-sftp, and whether a wipe really happens is for a test. See straumr#152.
-
-## SHR-025 - A poisoned lock has several answers
-
-*From `foundations`; paths relative to `crates/`.*
-*Poisoned locks: one idiom written dozens of times, and three exceptions.*
-
-Nearly every lock in production code is
-`.lock().unwrap_or_else(PoisonError::into_inner)`. Two modules have a helper for it
-(`straumr-proxy/src/util.rs` `lock`, `straumr-server/src/web/h2/mail.rs` `lock`),
-several types have a private `fn lock(&self)`, and the rest write it out. The
-exceptions:
-
-- `straumr-http/src/client/pool.rs`, `Pool::lock`: a poisoned lock is
-  `Error::invariant()` for ever, "a poisoned topology cannot safely admit more
-  work". One panic under it leaves a client that refuses every request until the
-  application builds another, and `Ticket::failed` skips its cleanup in silence
-  (`&& let Ok(mut origins) = ..`). Nothing reports that the client is dead. It
-  can be right, but it is the opposite of `session.rs`, `slots.rs` and
-  `waiting.rs` in the same crate, and nothing says why those are safe.
-- `straumr-server/src/stub.rs`: `.lock().unwrap()` in the serving path, and
-  recovery in `Incomplete::drop` in the same file. The caller's closures
-  (`matches`, `reply`) seem to run without the lock, so I know of nothing that
-  poisons it. The two spellings still contradict each other.
-- `straumr-tls/src/tls/keylog.rs`: `.expect("keylog mutex")` in one method and
-  recovery in the next.
-
-Move: a `Lock` wrapper around `Mutex` whose `lock()` recovers, in the shared crate, and
-`Mutex` itself for those who want to know. Enforceable: `std::sync::Mutex::lock`
-in `disallowed-methods`, with the wrapper as the one `expect`.
-
-*From `http-client`; paths relative to `crates/straumr-http/src/`.*
-*Lock poisoning has four answers.*
-
-| Lock | What a poisoned one does |
-|---|---|
-| the pool's origins (`client/pool.rs`) | every later request of the client fails with `Local(Invariant)`, for good |
-| `Slots`, `Waiting`, `Capacity`, `LastWord`, `Bin`, `Progress` | taken anyway (`PoisonError::into_inner`) |
-| the body buffer of a pipe | that exchange fails |
-| `Place::stage` in `Drop for Lease` | `is_ok_and(..)`: a poisoned lock counts as "not on the wire", so the lease is not given back |
-
-The first three have a stated reason. The last contradicts `Shared::settle`, which takes the same lock with
-`into_inner` a few lines above. If that lock were ever poisoned, `leases` would stay above zero, the connection
-would never expire and never leave, and its slot would be gone. I found no way to panic under it, so this is
-a divergence and not a defect.
-
-Repair: `stage` needs no lock of its own. Its comment says that it is changed "only by `Shared::settle`, under
-the capacity's lock". Keep the stage inside `Shared`, keyed by a place number, and the question is gone.
-
-Enforce: by the structure.
-
-Bench: N/A
 
 ## SHR-028 - PEM is split into blocks at many places, by different rules
 
