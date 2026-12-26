@@ -207,6 +207,10 @@ for missing NetworkManager profiles and for [WPAD](#wpad) lease discovery. A
 `gsettings` that fails can thus lead to a direct connection. The events
 `ProxyHelperMissing` and `ProxyHelperFailed` of `straumr-diagnostics` say so each time,
 with what was asked for, and the second with the exit code.
+The resolver reports these events after it publishes the settings or, for a lease,
+the result of the WPAD search. The same applies to `ProxyWpadCandidateFailed` and
+shortages returned by the script worker during a shared load. Reporting can delay
+the caller but does not use the resolver's lookup allowance.
 An unknown proxy mode in GNOME, MATE, KDE, or NetworkManager fails every target with
 `Error::InvalidSystemSettings` rather than going direct.
 
@@ -692,7 +696,10 @@ parts, and nothing begins beside a silent route.
   locally, is asked for
   up to `with_socks_addresses` (default 4) origin addresses. The replies
   `NetworkUnreachable`, `HostUnreachable`, `ConnectionRefused` and `TtlExpired`
-  lead to the next one. If none opens, the latest of these replies is the error, also if a
+  lead to the next one. After `AddressTypeUnsupported` (8), the connector skips
+  the rest of that address family for this attempt. Only addresses sent to the
+  proxy count towards the limit. If none opens, the latest of these five replies
+  is the error, also if a
   timeout, a closed connection, an I/O error or a proxy that cannot be reached came after it. Any other
   reply, a malformed one and a refused login are the error themselves. A `socks4://` proxy is asked for the first IPv4 address alone, since its reply does
   not say why it refused. With `socks4a://` and `socks5h://` the proxy resolves the name.

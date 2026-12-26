@@ -14,10 +14,47 @@ use straumr_http::{BlockingClient, Config, Request};
 use straumr_proxy::{HttpConnector, Proxy, ProxyConnector, Resolver, Route, Target};
 use support::{head, serve};
 
+// Use the observer as a test probe for a synchronous application logger.
+// The public observer contract itself forbids calling back into straumr.
+#[cfg(all(unix, not(target_os = "macos")))]
+mod reentry {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use straumr_test_support::{patience, watched};
+
+    static NEXT: Mutex<Option<Resolver>> = Mutex::new(None);
+    static DIRECT: AtomicBool = AtomicBool::new(false);
+
+    pub fn observe(event: Event) {
+        if matches!(
+            event,
+            Event::ProxyHelperMissing { .. }
+                | Event::ProxyHelperFailed { .. }
+                | Event::ProxyPacShortage { loading: true, .. }
+        ) {
+            let resolver = NEXT.lock().unwrap().take();
+            if let Some(resolver) = resolver {
+                let answer = resolver.lookup(&Target::parse("https://logger.test").unwrap());
+                DIRECT.store(matches!(answer.as_deref(), Ok([Route::Direct])), SeqCst);
+            }
+        }
+    }
+
+    pub fn check(resolver: Resolver, target: &Target) {
+        *NEXT.lock().unwrap() = Some(resolver.clone());
+        let target = target.clone();
+        let routes = watched(patience(), move || resolver.lookup(&target)).unwrap();
+        assert_eq!(routes, [Route::Direct]);
+        assert!(DIRECT.swap(false, SeqCst));
+    }
+}
+
 #[test]
 fn failures_before_and_after_route_attempts() {
     static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
     set_observer(|event| {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        reentry::observe(event);
         if matches!(
             event,
             Event::ProxyLookupFailed { .. }
@@ -480,6 +517,8 @@ fn shortages_of_a_script(target: &Target, events: impl Fn() -> Vec<Event>) {
              function FindProxyForURL() {{ {call} return 'DIRECT'; }}"
         ))
     };
+    reentry::check(script("tried();", ""), target);
+    assert_eq!(events(), [short(true)]);
     let resolver = script("tried();", "tried();");
     assert_eq!(resolver.lookup(target).unwrap(), [Route::Direct]);
     assert_eq!(events(), [short(true), short(false)]);
@@ -510,7 +549,7 @@ fn helpers_without_an_answer(target: &Target, events: impl Fn() -> Vec<Event>) {
             .unwrap()
             .lookup_timeout(Duration::from_secs(20))
             .build();
-        assert_eq!(resolver.lookup(target).unwrap(), [Route::Direct]);
+        reentry::check(resolver, target);
         let mut events = events();
         // Once for each resolver, after what the programs have to do with.
         let read = Event::ProxySettingsRead {
@@ -527,6 +566,19 @@ fn helpers_without_an_answer(target: &Target, events: impl Fn() -> Vec<Event>) {
     let missing = |query| Event::ProxyHelperMissing { query };
     assert_eq!(
         read(),
+        [missing(GnomeSettings), missing(NetworkManagerSettings)]
+    );
+    let resolver = Resolver::builder()
+        .environment([("XDG_CURRENT_DESKTOP", "GNOME")])
+        .helper_environment([("PATH", scratch.path().to_str().unwrap())])
+        .unwrap()
+        .refresh(Some(Duration::ZERO))
+        .build();
+    assert!(resolver.settings().unwrap().is_none());
+    assert_eq!(events().len(), 3);
+    assert!(resolver.settings().unwrap().is_none());
+    assert_eq!(
+        events(),
         [missing(GnomeSettings), missing(NetworkManagerSettings)]
     );
     install("gsettings", "exit 1");

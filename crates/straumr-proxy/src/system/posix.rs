@@ -6,7 +6,7 @@ use crate::{Bypass, Dialect, Result, proxy::Vocabulary};
 use std::collections::BTreeMap;
 use straumr_crypto::Zeroizing;
 #[cfg(any(all(unix, not(target_os = "macos")), test))]
-use straumr_diagnostics::{Event, ProxyHelperQuery, report};
+use straumr_diagnostics::{Event, ProxyHelperQuery};
 
 type Values = BTreeMap<(String, String), Zeroizing<String>>;
 
@@ -437,8 +437,9 @@ pub(crate) fn read(
     end: &straumr_http::Cutoff,
     env: &DesktopEnvironment,
     helpers: &super::HelperEnvironment,
+    reports: &crate::work::Reports,
 ) -> Result<Option<SystemSettings>> {
-    read_with(end, env, |program, args, end| {
+    read_with(end, env, reports, |program, args, end| {
         super::process::execute(helpers, program, args, end)
     })
 }
@@ -447,6 +448,7 @@ pub(crate) fn read(
 fn read_with(
     end: &straumr_http::Cutoff,
     env: &DesktopEnvironment,
+    reports: &crate::work::Reports,
     execute: impl Fn(crate::SettingsHelper, &[&str], &straumr_http::Cutoff) -> super::process::Output,
 ) -> Result<Option<SystemSettings>> {
     let run = |program, args: &[&str], nothing: fn(i32) -> bool| {
@@ -454,7 +456,7 @@ fn read_with(
             crate::SettingsHelper::Gsettings => ProxyHelperQuery::GnomeSettings,
             crate::SettingsHelper::Nmcli => ProxyHelperQuery::NetworkManagerSettings,
         };
-        super::process::classify(query, execute(program, args, end), nothing)
+        super::process::classify(reports, query, execute(program, args, end), nothing)
             .map_err(|cause| crate::Error::SettingsProgram { program, cause })
     };
     let gnome = || {
@@ -466,8 +468,11 @@ fn read_with(
         let values = read_kde(&env.config_dirs, end).map_err(crate::Error::KdeSettings)?;
         Ok(values.and_then(|values| kde(&values, &env.variables)))
     };
-    let network =
-        || active_proxy(|args| run(crate::SettingsHelper::Nmcli, args, |code| code != 10));
+    let network = || {
+        active_proxy(reports, |args| {
+            run(crate::SettingsHelper::Nmcli, args, |code| code != 10)
+        })
+    };
     choose(&env.desktop, &gnome, &kioslaverc, &network)
 }
 
@@ -476,6 +481,7 @@ fn read_with(
 // Both attempts spend the same cutoff captured by the caller.
 #[cfg(any(all(unix, not(target_os = "macos")), test))]
 fn active_proxy(
+    reports: &crate::work::Reports,
     mut query: impl FnMut(&[&str]) -> Result<Option<Zeroizing<String>>>,
 ) -> Result<Option<SystemSettings>> {
     let mut lookup = || {
@@ -518,7 +524,7 @@ fn active_proxy(
         }
     }
     // The first time it was asked again. Now it counts as having nothing to read.
-    report!(Event::ProxyHelperFailed {
+    reports.push(Event::ProxyHelperFailed {
         query: ProxyHelperQuery::NetworkManagerSettings,
         code: 10,
     });
@@ -616,7 +622,7 @@ mod tests {
         );
         let query = |calls: Vec<Call<'_>>| {
             let queue = RefCell::new(calls.into_iter());
-            let result = read_with(&end, &env, |program, args, cutoff| {
+            let result = read_with(&end, &env, &Default::default(), |program, args, cutoff| {
                 assert!(std::ptr::eq(cutoff, &end));
                 let (expected, arguments, output) = queue.borrow_mut().next().unwrap();
                 assert_eq!(program, expected);
@@ -679,7 +685,7 @@ mod tests {
                     cause: crate::SettingsProgramFailure::Exit(Some(10)),
                 })
             };
-            let settings = active_proxy(|args| {
+            let settings = active_proxy(&Default::default(), |args| {
                 let step = calls;
                 calls += 1;
                 let output = match step {
@@ -716,7 +722,7 @@ mod tests {
     fn missing_profiles_retry_once_and_other_exits_are_final() {
         for code in [1, 10] {
             let mut calls = 0;
-            let result = active_proxy(|args| {
+            let result = active_proxy(&Default::default(), |args| {
                 calls += 1;
                 if args.last() == Some(&"--active") {
                     return Ok(Some(Zeroizing::new("vpn".to_owned())));

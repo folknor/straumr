@@ -42,11 +42,22 @@ impl News {
     /// By whoever has the turn to read, before anybody else can read again. Nothing is
     /// reported here: that can take long or ask for these settings, as when a logger uses
     /// this resolver. The number is for [`Self::deliver`], once the result is there.
-    pub(super) fn read(&self, result: Result<Option<&SystemSettings>, &Error>) -> u64 {
+    pub(super) fn read(
+        &self,
+        reports: crate::work::Reports,
+        result: Result<Option<&SystemSettings>, &Error>,
+    ) -> u64 {
         let mut known = self.known.lock();
         let known = &mut *known;
         known.reads += 1;
         let read = known.reads;
+        // A helper can fail on every read even when the settings never change.
+        known.queue.extend(
+            reports
+                .into_events()
+                .into_iter()
+                .map(|event| (read, Told::Event(event))),
+        );
         let settings = match result {
             Ok(settings) => settings,
             Err(error) => {
@@ -195,19 +206,19 @@ mod tests {
     fn a_read_that_is_not_over_is_not_told_of() {
         let news = News::default();
         let waiting = || news.known.lock().queue.len();
-        let first = news.read(Ok(None));
+        let first = news.read(Default::default(), Ok(None));
         assert_eq!(waiting(), 1);
-        let second = news.read(Err(&Error::Closed));
+        let second = news.read(Default::default(), Err(&Error::Closed));
         news.deliver(first);
         assert_eq!(waiting(), 1);
         // The one after it is over sooner, and takes it along.
-        let third = news.read(Ok(None));
+        let third = news.read(Default::default(), Ok(None));
         news.deliver(third);
         assert_eq!(waiting(), 0);
         news.deliver(second);
         // Somebody else is at it.
         let reporting = news.reporting.try_lock();
-        let fourth = news.read(Err(&Error::Closed));
+        let fourth = news.read(Default::default(), Err(&Error::Closed));
         news.deliver(fourth);
         assert_eq!(waiting(), 1);
         drop(reporting);

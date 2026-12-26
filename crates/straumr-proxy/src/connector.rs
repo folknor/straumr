@@ -765,8 +765,10 @@ impl ProxyConnector {
     }
 
     /// How many addresses of an origin a `socks5` proxy is asked for, 4 by default. It is asked
-    /// for the next one after a reply that it could not get to the last. A `socks4` proxy is
-    /// asked for the first IPv4 address alone, since its reply does not say why it refused.
+    /// for the next one after a reply that it could not get to the last. If it refuses an
+    /// address type, further addresses of that family are skipped and do not count.
+    /// A `socks4` proxy is asked for the first IPv4 address alone, since its reply does
+    /// not say why it refused.
     pub fn with_socks_addresses(mut self, addresses: std::num::NonZeroUsize) -> Self {
         self.socks_addresses = addresses.get();
         self
@@ -1068,27 +1070,28 @@ impl ProxyConnector {
             return Ok((io, Some(forward)));
         }
         seen.tunnel.store(true, Relaxed);
-        let targets = if proxy.scheme.resolves_locally() && target.ip().is_none() {
-            let v4 = proxy.scheme == crate::Scheme::Socks4;
+        let mut addresses = Vec::new().into_iter();
+        let mut current = if proxy.scheme.resolves_locally() && target.ip().is_none() {
             let peer = (&*bare(&target.host), target.port);
-            let list = attempt
+            addresses = attempt
                 .lookup(self.network.as_ref(), DialTarget::Origin, peer, true, means)
-                .await?;
+                .await?
+                .into_iter();
             attempt.start(ConnectStep::Login)?;
-            let list: Vec<_> = list
-                .into_iter()
-                .filter(|a| a.is_ipv4() || !v4)
-                .take(self.socks_addresses)
-                .map(|a| target.at_address(a))
-                .collect::<Result<_>>()?;
-            if list.is_empty() {
-                return Err(Error::Unsupported(
-                    crate::UnsupportedFeature::Ipv6ThroughSocks4,
-                ));
-            }
-            list
+            let address = if proxy.scheme == crate::Scheme::Socks4 {
+                addresses
+                    .find(SocketAddr::is_ipv4)
+                    .ok_or(Error::Unsupported(
+                        crate::UnsupportedFeature::Ipv6ThroughSocks4,
+                    ))?
+            } else {
+                addresses
+                    .next()
+                    .ok_or(Error::Internal(crate::Invariant::EmptyPlan))?
+            };
+            target.at_address(address)?
         } else {
-            vec![target.clone()]
+            target.clone()
         };
         // A provider that logs in as somebody else needs none, unless the proxy wants
         // something that only the credentials can answer.
@@ -1101,22 +1104,20 @@ impl ProxyConnector {
             Some(permit) => permit.nonces(),
             None => self.shared.logins.nonces(proxy),
         };
-        let Some((mut target, mut remaining)) = targets.split_first() else {
-            return Err(Error::Internal(crate::Invariant::EmptyPlan));
-        };
-        let mut first = true;
+        let mut tried = 1;
+        let mut rejected_v4 = None;
         loop {
             // Before the request is made: that can use up a Digest nonce count.
             attempt.start(ConnectStep::Login)?;
             // The connection before gave up its turn, and the proxy can ask this one
             // for the password.
-            if !first && permit.as_ref().is_some_and(|p| !p.has_turn()) {
+            if tried > 1 && permit.as_ref().is_some_and(|p| !p.has_turn()) {
                 permit = self.admit(proxy).await?;
                 attempt.start(ConnectStep::Login)?;
             }
             let mut handshake = Handshake::selected(
                 proxy,
-                target,
+                &current,
                 self.limits,
                 provider.clone(),
                 Arc::clone(&self.entropy),
@@ -1132,26 +1133,30 @@ impl ProxyConnector {
                     Err(e) => break Err(e),
                 }
             };
-            match (result, remaining.split_first()) {
-                // Version 4 has one code for everything, which says too little.
-                (
-                    Err(Error::Socks(
-                        reply @ SocksReply::V5(
-                            Socks5Reply::NetworkUnreachable
-                            | Socks5Reply::HostUnreachable
-                            | Socks5Reply::ConnectionRefused
-                            | Socks5Reply::TtlExpired,
-                        ),
-                    )),
-                    Some((next, rest)),
-                ) => {
-                    first = false;
-                    target = next;
-                    remaining = rest;
-                    *seen.refusal.lock() = Some(Error::Socks(reply));
+            // Version 4 has one refusal for everything, which says too little.
+            let Err(Error::Socks(reply @ SocksReply::V5(code))) = result else {
+                return result.map(|io| (io, None));
+            };
+            match code {
+                Socks5Reply::NetworkUnreachable
+                | Socks5Reply::HostUnreachable
+                | Socks5Reply::ConnectionRefused
+                | Socks5Reply::TtlExpired => {}
+                // Only two families. A second such refusal rules out both.
+                Socks5Reply::AddressTypeUnsupported if rejected_v4.is_none() => {
+                    rejected_v4 = current.ip().map(|ip| ip.is_ipv4());
                 }
-                (result, _) => return result.map(|io| (io, None)),
+                _ => return Err(Error::Socks(reply)),
             }
+            *seen.refusal.lock() = Some(Error::Socks(reply));
+            if tried == self.socks_addresses {
+                return Err(Error::Socks(reply));
+            }
+            let Some(next) = addresses.find(|a| Some(a.is_ipv4()) != rejected_v4) else {
+                return Err(Error::Socks(reply));
+            };
+            tried += 1;
+            current = target.at_address(next)?;
         }
     }
     /// A stream to the proxy itself.

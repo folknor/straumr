@@ -528,7 +528,14 @@ fn shown(why: &Cause) -> String {
     }
 }
 fn load_from(source: &Source, budget: &Cutoff, runtime: &Runtime) -> Loaded {
-    load_source(source, budget, runtime, &HelperEnvironment::default()).loaded
+    load_source(
+        source,
+        budget,
+        runtime,
+        &HelperEnvironment::default(),
+        &Reports::default(),
+    )
+    .loaded
 }
 fn cache(clock: Arc<dyn straumr_http::Clock>) -> Cache {
     Cache::new(
@@ -714,7 +721,7 @@ fn an_answer_is_judged_by_who_named_the_address() {
         for (candidate, expected) in [(guess(url.clone()), guessed), (lease(url.clone()), leased)] {
             let (budget, runtime) = within(LONG);
             let at = candidate.at;
-            let judged = search([Ok(candidate)], &budget, &runtime);
+            let judged = search([Ok(candidate)], &budget, &runtime, &Reports::default());
             // What is not there is passed over, however that is known.
             let expected = match *expected {
                 "unreachable" => "absent",
@@ -882,7 +889,14 @@ fn a_failed_answer_names_the_candidate_that_gave_the_script() {
     let target = Target::parse("https://example.test/").unwrap();
     let at = WpadCandidate::Guess { index: 2 };
     let runtime = cache.runtime.clone();
-    let load = move |budget: &Cutoff| search([Ok(Candidate { at, url })], budget, &runtime);
+    let load = move |budget: &Cutoff| {
+        search(
+            [Ok(Candidate { at, url })],
+            budget,
+            &runtime,
+            &Reports::default(),
+        )
+    };
     let mut time = Allowance::new(Arc::clone(&clock), LONG);
     let entry = cache.entry(&Source::Detect).unwrap();
     block_on(entry.join(&Runner::Caller, &mut time, load));
@@ -1001,8 +1015,15 @@ fn the_first_candidate_that_is_not_absent_decides() {
         (vec![lease(&at("script").replace("http", "HTTP"))], "script"),
     ] {
         let (budget, runtime) = within(LONG);
-        let judged = search(candidates, &budget, &runtime);
+        let reports = Reports::default();
+        let judged = search(candidates, &budget, &runtime, &reports);
         assert_eq!(verdict(&judged.loaded), expected);
+        let events = reports.into_events();
+        if matches!(expected, "absent" | "script") {
+            assert!(events.is_empty());
+        } else {
+            assert_eq!(events, [Event::ProxyWpadCandidateFailed]);
+        }
     }
 }
 
@@ -1028,12 +1049,12 @@ fn silence_is_not_absence() {
     let within = || Cutoff::after(Arc::clone(&runtime.clock), LONG);
     let budget = within();
     let candidates = ["silent", "script"].map(|path| Ok(guess(at(path))));
-    let judged = search(candidates, &budget, &runtime);
+    let judged = search(candidates, &budget, &runtime, &Reports::default());
     assert_eq!(verdict(&judged.loaded), "Http(TotalTimeout)");
     // Also at the end of a redirect.
     {
         let candidates = [Ok(guess(at("to-silent")))];
-        let judged = search(candidates, &within(), &runtime);
+        let judged = search(candidates, &within(), &runtime, &Reports::default());
         assert_eq!(
             verdict(&judged.loaded),
             "Http(TotalTimeout) after a redirect"
@@ -1042,7 +1063,7 @@ fn silence_is_not_absence() {
     // Nor is it a verdict on an address that no time was left for.
     let next = [Ok(guess(at("script")))];
     assert_eq!(
-        verdict(&search(next, &budget, &runtime).loaded),
+        verdict(&search(next, &budget, &runtime, &Reports::default()).loaded),
         "Fetch(Deadline)"
     );
 }
@@ -1074,7 +1095,7 @@ fn time_that_ends_after_the_last_candidate_changes_nothing() {
         }
         next
     });
-    let judged = search(candidates, &budget, &runtime);
+    let judged = search(candidates, &budget, &runtime, &Reports::default());
     assert_eq!(verdict(&judged.loaded), "absent");
     assert!(budget.expired());
 }

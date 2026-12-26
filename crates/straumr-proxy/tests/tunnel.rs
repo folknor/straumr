@@ -517,8 +517,12 @@ fn a_proxy_that_is_down_goes_last_but_not_behind_direct() {
 }
 #[test]
 fn socks_tries_the_other_addresses() {
-    // localhost has one address on some machines, so ask for a name that
-    // always has several only through the first refusal.
+    // The connector supplies both loopback addresses, IPv4 first.
+    for code in [4, 8] {
+        refusal_before_silence(code);
+    }
+}
+fn refusal_before_silence(code: u8) {
     let origin = greeter();
     let clock = HandClock::new();
     let tried = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -538,7 +542,7 @@ fn socks_tries_the_other_addresses() {
         tries.push(place);
         // The second connection goes silent.
         if tries.len() == 1 {
-            s.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+            s.write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
         }
     });
     let c = through_on(&clock, &[&format!("socks5://u:p@{addr}"), "direct"]);
@@ -554,9 +558,71 @@ fn socks_tries_the_other_addresses() {
     assert!(tried.len() == 2 && tried[0] != tried[1], "{tried:?}");
     // The refusal survives the silence, and direct is never tried.
     assert!(
-        matches!(e, Error::Socks(reply) if reply == SocksReply::V5(4.into())),
+        matches!(e, Error::Socks(reply) if reply == SocksReply::V5(code.into())),
         "{e:?}"
     );
+}
+
+#[test]
+fn socks_skips_an_unsupported_family_without_spending_the_address_limit() {
+    use straumr_proxy::{Dial, Dialling, Found, Looking, Lookup, Network, SystemNetwork};
+    struct DualStack;
+    impl Network for DualStack {
+        fn lookup(&self, ask: Lookup) -> Looking {
+            assert_eq!(ask.host(), "dual.test");
+            let list = [
+                "[2001:db8::1]:0",
+                "[2001:db8::2]:0",
+                "192.0.2.3:0",
+                "[2001:db8::4]:0",
+                "192.0.2.5:0",
+            ]
+            .map(|a| a.parse().unwrap());
+            Box::pin(async move { Ok(Found::Addresses(list.to_vec())) })
+        }
+        fn connect(&self, ask: Dial) -> Dialling {
+            SystemNetwork.connect(ask)
+        }
+    }
+    for (limit, second, expected, attempts) in
+        [(1, 4, 8, 1), (2, 4, 4, 2), (3, 8, 8, 2), (3, 4, 0, 3)]
+    {
+        let tried = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&tried);
+        let addr = serve(move |mut s| {
+            socks_greeting(&mut s);
+            s.write_all(&[5, 0]).unwrap();
+            let mut request = [0; 4];
+            s.read_exact(&mut request).unwrap();
+            let mut address = vec![0; if request[3] == 4 { 16 } else { 4 }];
+            s.read_exact(&mut address).unwrap();
+            let mut port = [0; 2];
+            s.read_exact(&mut port).unwrap();
+            let mut seen = seen.lock().unwrap();
+            seen.push((request, address, port));
+            let code = [8, second, 0][seen.len() - 1];
+            s.write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+        });
+        let c = through(&[&format!("socks5://{addr}")])
+            .with_network(Arc::new(DualStack))
+            .with_socks_addresses(std::num::NonZeroUsize::new(limit).unwrap());
+        let result = c.connect_blocking(&Target::new("x", "dual.test", 25).unwrap());
+        if expected == 0 {
+            result.unwrap();
+        } else {
+            assert!(matches!(why(result), Error::Socks(r) if r == SocksReply::V5(expected.into())));
+        }
+        let v6 = "2001:db8::1"
+            .parse::<std::net::Ipv6Addr>()
+            .unwrap()
+            .octets();
+        let wire = [
+            ([5, 1, 0, 4], v6.to_vec(), [0, 25]),
+            ([5, 1, 0, 1], vec![192, 0, 2, 3], [0, 25]),
+            ([5, 1, 0, 1], vec![192, 0, 2, 5], [0, 25]),
+        ];
+        assert_eq!(*tried.lock().unwrap(), wire[..attempts]);
+    }
 }
 /// The time passes when the connector waits for the proxy, and no sooner, so how
 /// fast this machine is does not matter.

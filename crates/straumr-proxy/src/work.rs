@@ -11,6 +11,30 @@ use std::{
 };
 use straumr_http::{Clock, Cutoff};
 
+/// One read or load collects its own reports. Sources can share this through
+/// a lazy iterator or a choice of readers. Only the owner, once the result
+/// is available, can hand them to a logger that might ask for it again.
+#[derive(Default)]
+pub(crate) struct Reports(std::cell::RefCell<Vec<straumr_diagnostics::Event>>);
+
+impl Reports {
+    #[cfg(any(test, all(unix, not(target_os = "macos")), feature = "pac"))]
+    pub(crate) fn push(&self, event: straumr_diagnostics::Event) {
+        self.0.borrow_mut().push(event);
+    }
+
+    pub(crate) fn into_events(self) -> Vec<straumr_diagnostics::Event> {
+        self.0.into_inner()
+    }
+
+    #[cfg(any(all(unix, not(target_os = "macos")), feature = "pac"))]
+    pub(crate) fn tell(self) {
+        for event in self.into_events() {
+            straumr_diagnostics::report!(event);
+        }
+    }
+}
+
 // The blocking pool is shared with the rest of the application, which also
 // chooses its size. A place is held until the work returns, also when nobody
 // waits for it any more.
@@ -220,7 +244,7 @@ impl<T: Send + Sync + 'static> Flight<T> {
         self.done.get().map(|done| (done.at, &done.value))
     }
 
-    #[cfg(any(test, all(feature = "pac", not(target_os = "macos"))))]
+    #[cfg(test)]
     pub(crate) async fn join(
         self: &Arc<Self>,
         runner: &Runner,

@@ -100,15 +100,19 @@ fn leased(output: &str) -> Vec<String> {
 fn leases(
     end: &straumr_http::Cutoff,
     helpers: &HelperEnvironment,
+    reports: &crate::work::Reports,
 ) -> Result<Vec<String>, WpadFailure> {
     let args = ["-t", "-f", "DHCP4,DHCP6", "device", "show"];
     let output = execute(helpers, SettingsHelper::Nmcli, &args, end);
     // 8 is a NetworkManager that does not run. 1 can be any failure, but it is
     // also what a machine without a message bus gives, which has no lease to
     // read there and never will. Taken for an error it would fail every lookup.
-    let output = classify(ProxyHelperQuery::NetworkManagerLease, output, |code| {
-        matches!(code, 1 | 8)
-    })
+    let output = classify(
+        reports,
+        ProxyHelperQuery::NetworkManagerLease,
+        output,
+        |code| matches!(code, 1 | 8),
+    )
     .map_err(WpadFailure::Lease)?;
     Ok(output.map_or_else(Vec::new, |out| leased(&out)))
 }
@@ -213,9 +217,10 @@ pub(super) type Found = Result<Candidate, WpadFailure>;
 pub(super) fn discover(
     end: &straumr_http::Cutoff,
     helpers: &HelperEnvironment,
+    reports: &crate::work::Reports,
 ) -> impl Iterator<Item = Found> {
     let domain = || host_name(end).map(|name| guesses(name.as_deref()));
-    in_order(|| leases(end, helpers), domain)
+    in_order(|| leases(end, helpers, reports), domain)
 }
 fn in_order(
     leases: impl FnOnce() -> Result<Vec<String>, WpadFailure>,

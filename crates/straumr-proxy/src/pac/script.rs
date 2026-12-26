@@ -173,10 +173,17 @@ impl Asked {
 
 impl Worker {
     // Callers bound the input in bytes before any character decoding.
-    fn load(text: &str, budget: &Cutoff, runtime: Runtime) -> Result<Self> {
+    fn load(
+        text: &str,
+        budget: &Cutoff,
+        runtime: Runtime,
+        reports: &crate::work::Reports,
+    ) -> Result<Self> {
         let text: Arc<str> = text.into();
         let (started, seen) = start(Arc::clone(&text), budget, runtime.clone());
-        seen.told();
+        for event in seen.0 {
+            reports.push(event);
+        }
         Ok(Self {
             text,
             runtime,
@@ -336,15 +343,24 @@ impl PacScript {
             return Err(Error::Script(crate::ScriptFailure::TooLong));
         }
         let budget = Cutoff::after(Arc::clone(&runtime.clock), timeout);
-        Self::load(text, timeout, &budget, runtime)
+        let reports = crate::work::Reports::default();
+        let result = Self::load(text, timeout, &budget, runtime, &reports);
+        reports.tell();
+        result
     }
 
-    fn load(text: &str, timeout: Duration, budget: &Cutoff, runtime: Runtime) -> Result<Self> {
+    fn load(
+        text: &str,
+        timeout: Duration,
+        budget: &Cutoff,
+        runtime: Runtime,
+        reports: &crate::work::Reports,
+    ) -> Result<Self> {
         let clock = Arc::clone(&runtime.clock);
         Ok(Self {
             timeout,
             clock,
-            worker: Turn::new(Worker::load(text, budget, runtime)?),
+            worker: Turn::new(Worker::load(text, budget, runtime, reports)?),
         })
     }
     /// What the script answers, such as `PROXY a:1; DIRECT`. It sees no

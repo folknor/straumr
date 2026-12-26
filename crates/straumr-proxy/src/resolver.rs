@@ -139,6 +139,8 @@ enum Kind {
     Pac(Source),
     System(Box<System>),
 }
+type LiveReader =
+    dyn Fn(&Cutoff, &crate::work::Reports) -> Result<Option<SystemSettings>> + Send + Sync;
 type SettingsReader = dyn Fn(&Cutoff) -> Result<Option<SystemSettings>> + Send + Sync;
 type SettingsRead = Flight<Reading>;
 
@@ -172,7 +174,7 @@ struct System {
 enum Settings {
     Fixed(Box<SystemSettings>),
     Live {
-        reader: Arc<SettingsReader>,
+        reader: Arc<LiveReader>,
         read: Lock<Arc<SettingsRead>>,
         news: Arc<News>,
     },
@@ -440,8 +442,12 @@ impl Resolver {
         let failure_ttl = self.0.options.failure_ttl();
         let (seen, told) = (Arc::clone(news), Arc::clone(news));
         let work = move |end: &Cutoff| {
-            let result = reader(end).map_err(Arc::new);
-            let read = seen.read(result.as_ref().map(Option::as_ref).map_err(|e| &**e));
+            let reports = crate::work::Reports::default();
+            let result = reader(end, &reports).map_err(Arc::new);
+            let read = seen.read(
+                reports,
+                result.as_ref().map(Option::as_ref).map_err(|e| &**e),
+            );
             let ttl = match &result {
                 Ok(_) => refresh,
                 Err(error) if cache_settings_error(error, whole) => {
@@ -793,18 +799,18 @@ impl ResolverBuilder {
                     s.bypass.report_skipped(list);
                     Settings::Fixed(s)
                 }
-                SettingsSource::Reader(reader) => live(reader),
+                SettingsSource::Reader(reader) => live(Arc::new(move |end, _| reader(end))),
                 SettingsSource::Desktop => {
                     #[cfg(all(unix, not(target_os = "macos")))]
                     {
                         let desktop = crate::system::DesktopEnvironment::from_snapshot(vars);
                         let helpers = self.options.helpers.clone();
-                        live(Arc::new(move |end: &Cutoff| {
-                            crate::system::read_posix(end, &desktop, &helpers)
+                        live(Arc::new(move |end, reports| {
+                            crate::system::read_posix(end, &desktop, &helpers, reports)
                         }))
                     }
                     #[cfg(not(all(unix, not(target_os = "macos"))))]
-                    live(Arc::new(SystemSettings::read))
+                    live(Arc::new(|end, _| SystemSettings::read(end)))
                 }
             };
             Kind::System(Box::new(System {

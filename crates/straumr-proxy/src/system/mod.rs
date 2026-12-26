@@ -144,11 +144,12 @@ impl SystemSettings {
     /// Windows gives the Internet Options of the user and macOS the proxies of
     /// System Configuration. Other Unix systems give those of the running desktop
     /// where `XDG_CURRENT_DESKTOP` names one, then NetworkManager. This may
-    /// run helper programs and read files. It returns at the given cutoff and
+    /// run helper programs and read files. It stops waiting at the given cutoff and
     /// leaves it to a thread to kill what still runs. What the system itself
     /// holds up, such as a file or the start of a program on a server that is
     /// gone, keeps that thread until the system lets go of it, and only then is
-    /// such a program killed. Only so many reads and programs can be under way
+    /// such a program killed. Reporting helper events synchronously after the
+    /// read can delay the return. Only so many reads and programs can be under way
     /// in a process, these included. One more fails at once. The query on
     /// Windows cannot be cut short.
     ///
@@ -171,7 +172,10 @@ impl SystemSettings {
         #[cfg(all(unix, not(target_os = "macos")))]
         {
             let vars = posix::DesktopEnvironment::from_vars(std::env::vars_os().collect());
-            posix::read(end, &vars, &HelperEnvironment::default())
+            let reports = crate::work::Reports::default();
+            let result = posix::read(end, &vars, &HelperEnvironment::default(), &reports);
+            reports.tell();
+            result
         }
         #[cfg(not(any(windows, unix)))]
         {
