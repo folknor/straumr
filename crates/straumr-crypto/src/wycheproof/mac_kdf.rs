@@ -149,12 +149,12 @@ pbkdf2_tests! {
 //
 // The `PbeTest` vectors are the bare RFC 8018 §6.2 scheme - PBKDF2-HMAC-H
 // derives the AES key, AES-CBC with PKCS#7 padding encrypts `msg` under
-// `iv` - not a PKCS#8 `EncryptedPrivateKeyInfo`. They are checked as that
-// composition through the public `pbkdf2` + `Cbc` API in both
-// directions. The crate's PKCS#8 wrapper (`der::pkcs8::pbes2::decrypt`) only
-// speaks HMAC-SHA-256/512 with AES-256. For the two files inside its
-// algorithm set, each case is additionally wrapped in DER and fed to
-// `decrypt`, which has to give the plaintext.
+// `iv` - not a PKCS#8 `EncryptedPrivateKeyInfo`. The tests compose
+// `pbkdf2` with the crate-private `Cbc` in both directions. For AES-256
+// with HMAC-SHA-256 or HMAC-SHA-512 they also wrap the parameters and
+// ciphertext in DER and check that the public `der::pkcs8::pbes2::decrypt`
+// parses the envelope, derives the key, decrypts and unpads to `msg`.
+// The plaintext need not be a private key.
 
 fn pkcs7_pad(msg: &[u8]) -> Vec<u8> {
     let pad = 16 - msg.len() % 16;

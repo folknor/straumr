@@ -1335,11 +1335,12 @@ x2dqVh/sT12MnE=\n\
     fn reduce_once_matches_long_division() {
         let mut st = 0xd1ff_u64;
         for &curve in CurveId::ALL {
-            let c = curve.oracle();
+            let params = curve.params();
+            let p = crate::ec::curves::hex(params.p);
+            let n = crate::ec::curves::hex(params.n);
             // Both ECDSA x-coordinate reductions rely on this bound.
-            let n = c.order();
-            assert!(c.field_modulus().lt(&n.add(&n)), "{curve:?}");
-            for m in [n, c.field_modulus()] {
+            assert!(p.lt(&n.add(&n)), "{curve:?}");
+            for m in [n, p] {
                 let one = BoxedUint::from_u64(1);
                 let two_m = m.add(&m);
                 let mut vals = vec![

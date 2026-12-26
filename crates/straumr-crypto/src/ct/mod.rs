@@ -92,6 +92,15 @@ pub struct Choice(u8);
 impl DefaultIsZeroes for Choice {}
 
 impl Choice {
+    #[inline]
+    fn normalize_byte(value: u8) -> Self {
+        // Branchless byte-nonzero: `(x | -x) >> 7` is 1 for any nonzero `x`
+        // and 0 for `x == 0`, with no data-dependent branch on `value`. The
+        // barrier keeps LLVM from folding the bit back into whatever
+        // comparison produced it and lowering the consumer to a branch.
+        Choice(barrier::opaque(u64::from(((value | value.wrapping_neg()) >> 7) & 1)) as u8)
+    }
+
     /// Raw bit for branchless masks and bit packing only.
     #[inline]
     pub(crate) fn unwrap_u8(self) -> u8 {
@@ -128,11 +137,7 @@ impl From<u8> for Choice {
     fn from(value: u8) -> Self {
         // Both valid bits must take the same path even in debug builds.
         debug_assert!(value <= 1, "Choice must be 0 or 1");
-        // Branchless byte-nonzero: `(x | -x) >> 7` is 1 for any nonzero `x`
-        // and 0 for `x == 0`, with no data-dependent branch on `value`. The
-        // barrier keeps LLVM from folding the bit back into whatever
-        // comparison produced it and lowering the consumer to a branch.
-        Choice(barrier::opaque(u64::from(((value | value.wrapping_neg()) >> 7) & 1)) as u8)
+        Self::normalize_byte(value)
     }
 }
 
@@ -246,18 +251,14 @@ mod tests {
         assert!(truthy(!f) && !truthy(!t));
     }
 
-    // `Choice::from` normalizes with `!= 0` semantics, so any nonzero byte -
-    // including a full `0xFF`/`0xFE` mask - maps to a truthy `Choice` and only
-    // `0` maps to a falsy one. We exercise the branchless normalization formula
-    // directly here because `Choice::from` debug-asserts a clean 0/1 input, and
-    // the unit tests build in debug mode.
     #[test]
     fn choice_from_nonzero_normalization() {
-        let normalize = |value: u8| ((value | value.wrapping_neg()) >> 7) & 1;
-        assert_eq!(normalize(0x00), 0);
-        for v in 1u16..=255 {
-            let v = v as u8;
-            assert_eq!(normalize(v), 1, "byte {v:#04x} must normalize to 1");
+        for v in 0..=u8::MAX {
+            assert_eq!(
+                Choice::normalize_byte(v).unwrap_u8(),
+                u8::from(v != 0),
+                "byte {v:#04x}"
+            );
         }
         // The clean-input path still agrees with `Choice::from`.
         assert!(truthy(Choice::from(1)));
