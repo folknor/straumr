@@ -66,18 +66,19 @@
 //! builder for a single certificate status.
 
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::ops::Bound;
+use core::ops::{Bound, Range};
 use straumr_crypto::algorithm_oid;
 
 use super::extension::Extensions;
-use super::signed::{Envelope, Signed};
+use super::signed::{Envelope, KeptSignature, Signed, Unverified, place};
 use super::time::Window;
 use super::{
     CertSigner, Certificate, CrlReason, Error, Extension, SerialNumber, SignatureAlgId,
-    SignatureAlgorithmIdentifier, Time, oid,
+    SignatureAlgorithmIdentifier, Time, UnsupportedExtension, oid,
 };
-use crate::signature_registry::{self, SignaturePolicy};
+use crate::signature_registry::SignaturePolicy;
 use straumr_crypto::der::{
     AlgorithmIdentifier, Oid, OidBuf, Reader, algorithm_identifier, encode_bit_string,
     encode_context, encode_integer, encode_octet_string, encode_oid, encode_sequence, encode_tlv,
@@ -90,13 +91,11 @@ use straumr_crypto::rng::{CryptoRng, RngCore};
 const PEM_LABEL: &str = "OCSP RESPONSE";
 
 byte_enum! {
-    /// `OCSPResponseStatus` (RFC 6960 §4.2.1). Only `Successful` carries a
-    /// `responseBytes` field; the other variants are diagnostic codes that
-    /// indicate the responder refused or could not produce a status.
+    /// What a responder says that refused or could not produce a status: an
+    /// `OCSPResponseStatus` (RFC 6960 §4.2.1) other than `successful` (0), which is the only
+    /// one with a response beside it.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum OcspResponseStatus {
-        /// `successful` (0) - the response body contains a status.
-        Successful = 0,
+    pub enum OcspErrorStatus {
         /// `malformedRequest` (1).
         MalformedRequest = 1,
         /// `internalError` (2).
@@ -109,10 +108,12 @@ byte_enum! {
         Unauthorized = 6,
     }
 
-    /// Parses a single-byte ENUMERATED value into an `OcspResponseStatus`.
-    /// Rejects values outside `{0,1,2,3,5,6}` (4 is reserved).
-    pub fn from_u8
+    /// Rejects values outside `{1,2,3,5,6}` (4 is reserved).
+    fn from_u8
 }
+
+/// The `OCSPResponseStatus` with which there is a response.
+const SUCCESSFUL: u8 = 0;
 
 /// The status the responder asserts for a single certificate.
 ///
@@ -168,10 +169,22 @@ pub struct OcspSingleResponse {
     pub next_update: Option<Time>,
 }
 
-/// A signed, DER-encoded RFC 6960 `OCSPResponse`.
+/// A signed, DER-encoded RFC 6960 `OCSPResponse`, always a successful one. Its structure is
+/// read once, all of it, when the value is made: with a fault in that, or an error of the
+/// responder in place of a response, there is none, and [`OcspError`] says why. So nobody
+/// gets a status out of a response that another reader refuses.
 #[derive(Clone, PartialEq, Eq)]
 pub struct OcspResponse {
     der: Vec<u8>,
+    signed: KeptSignature,
+    /// Where in `der` each of the certificates lies that came with it.
+    certs: Vec<Range<usize>>,
+    /// Whom the response says signed it.
+    responder: ResponderId<Range<usize>>,
+    produced_at: Time,
+    rows: Vec<OcspSingleResponse>,
+    /// Where the bytes in the nonce lie, or why one that is not critical cannot be read.
+    nonce: Result<Option<Range<usize>>, Error>,
 }
 
 impl core::fmt::Debug for OcspResponse {
@@ -199,15 +212,16 @@ pub struct VerifiedStaple {
 }
 
 /// Whom a response names as its signer. The name says where to look and proves
-/// nothing.
-enum ResponderId<'a> {
+/// nothing. `T` is a part of the DER, or where that lies.
+#[derive(Clone, PartialEq, Eq)]
+enum ResponderId<T> {
     /// The whole `Name` element.
-    Name(&'a [u8]),
+    Name(T),
     /// SHA-1 of the `subjectPublicKey` bits, as the certificate has them.
-    Key(&'a [u8]),
+    Key(T),
 }
 
-impl<'a> ResponderId<'a> {
+impl<'a> ResponderId<&'a [u8]> {
     fn read(data: &mut Reader<'a>) -> Result<Self, Error> {
         let (choice, value) = data.read_any()?;
         let mut value = Reader::new(value);
@@ -222,10 +236,10 @@ impl<'a> ResponderId<'a> {
         Ok(id)
     }
 
-    fn names(&self, subject: &[u8], key_bits: &[u8]) -> bool {
+    fn place(&self, whole: &[u8]) -> ResponderId<Range<usize>> {
         match self {
-            Self::Name(name) => *name == subject,
-            Self::Key(hash) => *hash == sha1(key_bits),
+            Self::Name(name) => ResponderId::Name(place(whole, name)),
+            Self::Key(hash) => ResponderId::Key(place(whole, hash)),
         }
     }
 }
@@ -233,69 +247,60 @@ impl<'a> ResponderId<'a> {
 /// A certificate that came with a response.
 #[derive(Clone, Copy)]
 pub(crate) struct Embedded<'a> {
+    /// Among all that came, whether they can be read or not.
     pub(crate) index: usize,
     pub(crate) der: &'a [u8],
 }
 
-/// The outermost structure, `OCSPResponse`.
-enum Answer<'a> {
-    /// The responder gave this error, never `Successful`, in place of a status.
-    Unsuccessful(OcspResponseStatus),
-    /// There is something of the type `response_type` in it.
-    Successful {
-        response_type: Oid<'a>,
-        response: &'a [u8],
-    },
-}
-
-impl<'a> Answer<'a> {
-    fn read(der: &'a [u8]) -> Result<Self, Error> {
-        let mut fields = Reader::only_sequence(der)?;
-        let status = OcspResponseStatus::from_u8(fields.read_enumerated()?)?;
-        if status != OcspResponseStatus::Successful {
-            // RFC 6960 §4.2.1: with an error the `responseBytes` are not set.
-            fields.finish()?;
-            return Ok(Self::Unsuccessful(status));
-        }
-        if fields.is_empty() {
-            return Err(Error::Malformed);
-        }
-        let mut wrapper = Reader::new(fields.read_tlv(tag::context(0))?);
+/// The `BasicOCSPResponse` in the outermost structure, `OCSPResponse`.
+fn read_answer(der: &[u8]) -> Result<&[u8], OcspError> {
+    let mut fields = Reader::only_sequence(der)?;
+    let status = fields.read_enumerated()?;
+    if status != SUCCESSFUL {
+        let status = OcspErrorStatus::from_u8(status)?;
+        // RFC 6960 §4.2.1: with an error the `responseBytes` are not set.
         fields.finish()?;
-        let mut bytes = wrapper.read_sequence()?;
-        wrapper.finish()?;
-        let response_type = bytes.read_oid()?;
-        let response = bytes.read_octet_string()?;
-        bytes.finish()?;
-        Ok(Self::Successful {
-            response_type,
-            response,
-        })
+        return Err(OcspError::Unsuccessful(status));
     }
+    if fields.is_empty() {
+        return Err(Error::Malformed.into());
+    }
+    let mut wrapper = Reader::new(fields.read_tlv(tag::context(0))?);
+    fields.finish()?;
+    let mut bytes = wrapper.read_sequence()?;
+    wrapper.finish()?;
+    let response_type = bytes.read_oid()?;
+    let response = bytes.read_octet_string()?;
+    bytes.finish()?;
+    if response_type != oid::ID_PKIX_OCSP_BASIC {
+        // It is in order as far as anybody here can tell.
+        return Err(OcspError::UnsupportedType(OcspResponseType(Arc::new(
+            response_type.into(),
+        ))));
+    }
+    Ok(response)
 }
 
-/// All of a `BasicOCSPResponse`, read in one pass. Whatever is taken out of a response, and
-/// whatever it is judged by, comes from here, so nobody gets a status out of one that
-/// another reader refuses.
+/// All of a `BasicOCSPResponse`, read in one pass. There is no other reader of one.
 ///
 /// The certificates in it are only told from each other. Which of them matters is for
-/// [`named`](Self::named) to say, and a damaged one beside it is no fault of the response.
-pub(crate) struct Basic<'a> {
+/// [`OcspResponse::named`] to say, and a damaged one beside it is no fault of the response.
+struct Basic<'a> {
     /// There is no RFC 6960 §4 mandate that the algorithm identifier
     /// match anything inside `tbsResponseData` (unlike RFC 5280
     /// §4.1.1.2's inner/outer requirement).
     signed: Signed<'a>,
     certs: Vec<&'a [u8]>,
-    /// Whom the response says signed it.
-    responder: ResponderId<'a>,
+    responder: ResponderId<&'a [u8]>,
     produced_at: Time,
     rows: Vec<OcspSingleResponse>,
-    /// The `responseExtensions`. A critical one is a nonce that can be read.
-    extensions: Extensions<'a>,
+    /// One that is not critical can be damaged, which is only of interest to whoever goes
+    /// by it.
+    nonce: Result<Option<&'a [u8]>, Error>,
 }
 
 impl<'a> Basic<'a> {
-    fn read(der: &'a [u8]) -> Result<Self, Error> {
+    fn read(der: &'a [u8]) -> Result<Self, OcspError> {
         let mut fields = Reader::only_sequence(der)?;
         let signed = Envelope::read(&mut fields)?.signed()?;
         let mut certs = Vec::new();
@@ -316,7 +321,7 @@ impl<'a> Basic<'a> {
         if data.peek_tag() == Some(tag::context(0)) {
             let mut version = Reader::new(data.read_tlv(tag::context(0))?);
             if version.read_integer_bytes()? != [0] {
-                return Err(Error::Malformed);
+                return Err(Error::Malformed.into());
             }
             version.finish()?;
         }
@@ -328,14 +333,19 @@ impl<'a> Basic<'a> {
             rows.push(read_single_response(&mut list)?);
         }
         let extensions = Extensions::read_last_field(data, 1)?;
-        for extension in extensions.iter().filter(|extension| extension.critical) {
-            // RFC 5280 §4.2, which RFC 6960 inherits: who cannot process a critical
-            // extension has to refuse. The nonce (§4.4.1) can be processed if it can be
-            // read. Whether one was asked for is another matter.
-            if extension.id != oid::ID_PKIX_OCSP_NONCE {
-                return Err(Error::UnsupportedAlgorithm);
+        let mut nonce = Ok(None);
+        for extension in extensions.iter() {
+            if extension.id == oid::ID_PKIX_OCSP_NONCE {
+                nonce = read_nonce(extension.value).map(Some);
+                if extension.critical {
+                    nonce?;
+                }
+            } else if extension.critical {
+                // RFC 5280 §4.2, which RFC 6960 inherits: who cannot process a critical
+                // extension has to refuse. The nonce (§4.4.1) can be processed if it can be
+                // read. Whether one was asked for is another matter.
+                return Err(OcspError::UnsupportedExtension(extension.id.into()));
             }
-            read_nonce(extension.value)?;
         }
         Ok(Self {
             signed,
@@ -343,163 +353,7 @@ impl<'a> Basic<'a> {
             responder,
             produced_at,
             rows,
-            extensions,
-        })
-    }
-
-    /// The bytes in the nonce. One that is not critical can be damaged, which is only of
-    /// interest to whoever goes by it.
-    fn nonce(&self) -> Result<Option<&'a [u8]>, Error> {
-        let nonce = self.extensions.get(oid::ID_PKIX_OCSP_NONCE);
-        nonce.map(|nonce| read_nonce(nonce.value)).transpose()
-    }
-
-    /// Verifies the signature under the given key and signature policy.
-    /// This alone does not establish that the signer is authorized.
-    pub(crate) fn verify_with_policy(
-        &self,
-        key: &AnyPublicKey,
-        policy: &SignaturePolicy,
-    ) -> Result<(), OcspCheckError> {
-        let algorithm = self.signed.algorithm()?;
-        policy
-            .check_chain_signature(key, &algorithm)
-            .map_err(|_| OcspCheckError::SignaturePolicy)?;
-        signature_registry::verify(key, &algorithm, self.signed.tbs(), self.signed.signature())
-            .map_err(|_| OcspCheckError::InvalidSignature)
-    }
-
-    /// The certificates in `BasicOCSPResponse.certs` that the response names as its
-    /// signer. There can be more than one: a renewed one keeps its name, or its key. They
-    /// come in any order, with others among them. Report the first unreadable candidate
-    /// only when neither the issuer nor any readable certificate matches.
-    fn named(&self, issuer_matches: bool) -> Result<Vec<Embedded<'a>>, Error> {
-        let mut found = Vec::new();
-        let mut first_error = None;
-        for (index, &der) in self.certs.iter().enumerate() {
-            let matches = Certificate::from_der(der.to_vec()).and_then(|cert| {
-                let (subject, bits) = (cert.subject_der()?, cert.subject_public_key_bits()?);
-                Ok(self.responder.names(subject, bits))
-            });
-            match matches {
-                Ok(true) => found.push(Embedded { index, der }),
-                Ok(false) => {}
-                Err(error) => {
-                    first_error.get_or_insert(error);
-                }
-            }
-        }
-        if !issuer_matches
-            && found.is_empty()
-            && let Some(error) = first_error
-        {
-            return Err(error);
-        }
-        Ok(found)
-    }
-
-    /// Who may have signed the response by what it says itself (RFC 6960
-    /// §4.2.2.3): the issuer, as `None`, and then whoever it brought along. Each
-    /// of `issuer_names` is a name of the issuer. The key that the hash of a
-    /// `byKey` is compared with is the one in `issuer_spki_der`, as it is spelled
-    /// there.
-    pub(crate) fn signers(
-        &self,
-        issuer_names: &[&[u8]],
-        issuer_spki_der: &[u8],
-    ) -> Result<Vec<Option<Embedded<'a>>>, OcspCheckError> {
-        let bits = key_bits(issuer_spki_der)?;
-        let issuer = issuer_names
-            .iter()
-            .any(|name| self.responder.names(name, bits));
-        let signers: Vec<_> = issuer
-            .then_some(None)
-            .into_iter()
-            .chain(self.named(issuer)?.into_iter().map(Some))
-            .collect();
-        if signers.is_empty() {
-            return Err(OcspCheckError::ResponderId);
-        }
-        Ok(signers)
-    }
-
-    /// The status of a certificate once the response's signer is authenticated:
-    /// the rows about it, their freshness and the request binding.
-    /// `issuer_name_der` is the name the certificate gives its issuer, which is
-    /// what a `CertID` hashes (RFC 6960 §4.1.1).
-    ///
-    /// Several rows can be about one certificate, under different hashes for
-    /// instance, and all of them count, in whatever order: a current revocation
-    /// wins, then a row that is not current, then an unknown status.
-    pub(crate) fn checked_status(
-        &self,
-        serial: &SerialNumber,
-        issuer_name_der: &[u8],
-        issuer_spki_der: &[u8],
-        opts: &OcspCheckOptions<'_>,
-    ) -> Result<OcspCertStatus, OcspCheckError> {
-        fn weight(status: &Result<OcspCertStatus, OcspCheckError>) -> u8 {
-            match status {
-                Ok(OcspCertStatus::Good) => 0,
-                Ok(OcspCertStatus::Unknown) => 1,
-                Err(_) => 2,
-                Ok(OcspCertStatus::Revoked { .. }) => 3,
-            }
-        }
-        let status = self
-            .rows_about(serial, issuer_name_der, key_bits(issuer_spki_der)?)
-            .map(|row| {
-                let window = (&row.this_update, row.next_update.as_ref());
-                check_current(window, opts.max_age, opts.now).map(|()| row.status.clone())
-            })
-            .reduce(|kept, next| {
-                if weight(&next) > weight(&kept) {
-                    next
-                } else {
-                    kept
-                }
-            })
-            .ok_or(OcspCheckError::NoMatchingResponse)??;
-
-        // Optional nonce binding (RFC 6960 §4.4.1). When the caller set a
-        //    nonce via `OcspCheckOptions::with_nonce`, the response MUST echo
-        //    it byte-for-byte: a missing nonce is as much a replay-window hole
-        //    as a mismatched one (the responder can ignore the request nonce
-        //    and return a fresh-looking cached staple), so both fail closed.
-        if let Some(expected_nonce) = opts.nonce {
-            match self.nonce()? {
-                Some(got) if got == expected_nonce => {}
-                Some(_) => return Err(OcspCheckError::NonceMismatch),
-                None => return Err(OcspCheckError::NonceMissing),
-            }
-        }
-
-        Ok(status)
-    }
-
-    /// Every `SingleResponse` about the certificate with this serial number,
-    /// issuer `Name` TLV and issuer `subjectPublicKey` BIT STRING content, the
-    /// inputs of an RFC 6960 §4.1.1 `CertID`.
-    fn rows_about<'s>(
-        &'s self,
-        serial: &'s SerialNumber,
-        issuer_name_tlv: &'s [u8],
-        issuer_key_bits: &'s [u8],
-    ) -> impl Iterator<Item = &'s OcspSingleResponse> {
-        // Rows mostly share an algorithm, so each pair is hashed once.
-        let mut hashed = alloc::collections::BTreeMap::new();
-        self.rows.iter().filter(move |row| {
-            if row.serial != *serial {
-                return false;
-            }
-            // Unknown wire algorithms cannot match this certificate.
-            let Some(hash) = OcspHash::from_oid(row.hash_alg_oid.as_oid()) else {
-                return false;
-            };
-            let (name, key) = hashed
-                .entry(hash)
-                .or_insert_with(|| (hash.digest(issuer_name_tlv), hash.digest(issuer_key_bits)));
-            row.issuer_name_hash == *name && row.issuer_key_hash == *key
+            nonce,
         })
     }
 }
@@ -525,15 +379,100 @@ const MAX_NONCE: usize = 128;
 // Only the requester minimum lies in the mandatory responder acceptance band.
 const RANDOM_NONCE_LEN: usize = MIN_REQUEST_NONCE;
 
+/// The `responseType` of a response that is no `BasicOCSPResponse`. Inspect its identifier
+/// explicitly: it is the responder's choice, so diagnostic formatting leaves it out.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OcspResponseType(Arc<OidBuf>);
+
+impl OcspResponseType {
+    /// Its object identifier.
+    pub fn oid(&self) -> Oid<'_> {
+        self.0.as_oid()
+    }
+}
+
+impl core::fmt::Debug for OcspResponseType {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("OcspResponseType")
+    }
+}
+
+/// Why there is no [`OcspResponse`] to be had from what a responder sent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OcspError {
+    /// It is malformed, or has more than this crate reads.
+    Invalid(Error),
+    /// The responder gave this error in place of a status. Nobody signs such an
+    /// answer.
+    Unsuccessful(OcspErrorStatus),
+    /// It is a response of another type than `id-pkix-ocsp-basic`, the only one there is in
+    /// RFC 6960.
+    UnsupportedType(OcspResponseType),
+    /// The response has a critical extension that this crate does not know.
+    UnsupportedExtension(UnsupportedExtension),
+    /// One of its rows has a critical extension. Any would qualify the status there, and this
+    /// crate acts on none. That goes for a nonce as well, which belongs to the response.
+    UnsupportedSingleExtension(UnsupportedExtension),
+}
+
+impl From<Error> for OcspError {
+    fn from(error: Error) -> Self {
+        Self::Invalid(error)
+    }
+}
+
+impl From<straumr_crypto::der::Error> for OcspError {
+    fn from(error: straumr_crypto::der::Error) -> Self {
+        Self::Invalid(error.into())
+    }
+}
+
+impl core::fmt::Display for OcspError {
+    /// Nobody has signed what an unsuccessful answer says, and the identifiers are the
+    /// responder's own choice, so they are left out.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Invalid(_) => "the OCSP response cannot be read",
+            Self::Unsuccessful(status) => match status {
+                OcspErrorStatus::MalformedRequest => {
+                    "the OCSP responder reports a malformed request"
+                }
+                OcspErrorStatus::InternalError => "the OCSP responder reports an internal error",
+                OcspErrorStatus::TryLater => "the OCSP responder asks to try again later",
+                OcspErrorStatus::SigRequired => "the OCSP responder asks for a signed request",
+                OcspErrorStatus::Unauthorized => {
+                    "the OCSP responder reports that the request is not authorized"
+                }
+            },
+            Self::UnsupportedType(_) => "unsupported type of OCSP response",
+            Self::UnsupportedExtension(_) => "unsupported critical extension in the OCSP response",
+            Self::UnsupportedSingleExtension(_) => {
+                "unsupported critical extension beside a status in the OCSP response"
+            }
+        })
+    }
+}
+
+impl core::error::Error for OcspError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Invalid(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
 /// Why a response could not establish certificate status. A verified
 /// revoked or unknown status is an [`OcspCertStatus`], not a check error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum OcspCheckError {
+    /// A certificate, a key or a signature algorithm that the check needs cannot be read or
+    /// is not supported.
     X509(Error),
-    /// The responder gave this error in place of a status. Nobody signs such an
-    /// answer.
-    Unsuccessful(OcspResponseStatus),
+    /// The signature policy does not permit the key of the issuer, or a signature of the
+    /// response or of the responder's certificate. Nothing was verified with it.
     SignaturePolicy,
     /// The signature verification budget ran out.
     SignatureLimit,
@@ -546,7 +485,7 @@ pub enum OcspCheckError {
     ResponderCa,
     ResponderSignature,
     ResponderPurpose,
-    ResponderCriticalExtension(super::UnsupportedExtension),
+    ResponderCriticalExtension(UnsupportedExtension),
     ResponderValidity,
     NoMatchingResponse,
     InvalidTime,
@@ -554,57 +493,61 @@ pub enum OcspCheckError {
     Stale,
     MaxAgeExceeded,
     NonceMissing,
+    /// The response has a nonce that cannot be read, where one was asked for.
+    InvalidNonce(Error),
     NonceMismatch,
 }
 
 impl From<Error> for OcspCheckError {
+    /// The one place that tells a refusal by the policy from what cannot be used by anybody.
     fn from(error: Error) -> Self {
-        Self::X509(error)
+        match error {
+            Error::DisallowedAlgorithm | Error::DisallowedKey => Self::SignaturePolicy,
+            error => Self::X509(error),
+        }
+    }
+}
+
+impl From<Unverified> for OcspCheckError {
+    fn from(error: Unverified) -> Self {
+        match error {
+            Unverified::Unchecked(error) => error.into(),
+            Unverified::Failed(_) => Self::InvalidSignature,
+        }
     }
 }
 
 impl core::fmt::Display for OcspCheckError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::X509(_) => f.write_str("a structure of the OCSP response cannot be read"),
-            Self::Unsuccessful(status) => f.write_str(match status {
-                OcspResponseStatus::Successful => "the OCSP responder gave no status",
-                OcspResponseStatus::MalformedRequest => "the OCSP request was malformed",
-                OcspResponseStatus::InternalError => "the OCSP responder had an internal error",
-                OcspResponseStatus::TryLater => "the OCSP responder asked to try again later",
-                OcspResponseStatus::SigRequired => "the OCSP responder requires a signed request",
-                OcspResponseStatus::Unauthorized => "the OCSP request was unauthorized",
-            }),
-            Self::SignaturePolicy => f.write_str("OCSP signature outside policy"),
-            Self::SignatureLimit => f.write_str("OCSP signature verification limit exceeded"),
-            Self::InvalidSignature => f.write_str("invalid OCSP response signature"),
-            Self::ResponderId => {
-                f.write_str("nobody known has the name the OCSP response gives its signer")
-            }
-            Self::ResponderIssuer => f.write_str("wrong OCSP responder issuer"),
-            Self::ResponderKeyUsage => f.write_str("invalid OCSP responder key usage"),
-            Self::ResponderCa => f.write_str("OCSP responder has CA authority"),
-            Self::ResponderSignature => f.write_str("invalid responder certificate signature"),
-            Self::ResponderPurpose => f.write_str("missing OCSP signing purpose"),
-            Self::ResponderCriticalExtension(_) => {
-                f.write_str("unsupported critical responder extension")
-            }
-            Self::ResponderValidity => f.write_str("responder outside validity period"),
-            Self::NoMatchingResponse => f.write_str("no OCSP status for this certificate"),
-            Self::InvalidTime => f.write_str("invalid OCSP time"),
-            Self::FutureThisUpdate => f.write_str("OCSP thisUpdate is in the future"),
-            Self::Stale => f.write_str("OCSP nextUpdate has passed"),
-            Self::MaxAgeExceeded => f.write_str("OCSP status exceeds maximum age"),
-            Self::NonceMissing => f.write_str("missing OCSP nonce"),
-            Self::NonceMismatch => f.write_str("OCSP nonce mismatch"),
-        }
+        f.write_str(match self {
+            Self::X509(_) => "a certificate, key or algorithm for the OCSP check cannot be used",
+            Self::SignaturePolicy => "OCSP signature outside policy",
+            Self::SignatureLimit => "OCSP signature verification limit exceeded",
+            Self::InvalidSignature => "invalid OCSP response signature",
+            Self::ResponderId => "nobody known has the name the OCSP response gives its signer",
+            Self::ResponderIssuer => "wrong OCSP responder issuer",
+            Self::ResponderKeyUsage => "invalid OCSP responder key usage",
+            Self::ResponderCa => "OCSP responder has CA authority",
+            Self::ResponderSignature => "invalid responder certificate signature",
+            Self::ResponderPurpose => "missing OCSP signing purpose",
+            Self::ResponderCriticalExtension(_) => "unsupported critical responder extension",
+            Self::ResponderValidity => "responder outside validity period",
+            Self::NoMatchingResponse => "no OCSP status for this certificate",
+            Self::InvalidTime => "invalid OCSP time",
+            Self::FutureThisUpdate => "OCSP thisUpdate is in the future",
+            Self::Stale => "OCSP nextUpdate has passed",
+            Self::MaxAgeExceeded => "OCSP status exceeds maximum age",
+            Self::NonceMissing => "missing OCSP nonce",
+            Self::InvalidNonce(_) => "the OCSP nonce cannot be read",
+            Self::NonceMismatch => "OCSP nonce mismatch",
+        })
     }
 }
 
 impl core::error::Error for OcspCheckError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
-            Self::X509(error) => Some(error),
+            Self::X509(error) | Self::InvalidNonce(error) => Some(error),
             _ => None,
         }
     }
@@ -700,19 +643,47 @@ impl<'a> OcspCheckOptions<'a> {
 }
 
 impl OcspResponse {
-    /// Wraps existing OCSP-response DER. Validates only that the outer
-    /// structure is a single SEQUENCE with no trailing bytes. Everything that gives something
-    /// out of the response, but for [`response_status`](Self::response_status), reads all of
-    /// its structure first and fails for a fault anywhere in it.
-    pub fn from_der(der: Vec<u8>) -> Result<Self, Error> {
-        Reader::only_sequence(&der)?;
-        Ok(OcspResponse { der })
+    /// Reads all of a successful `BasicOCSPResponse`, the only type of response there is in
+    /// RFC 6960. It is refused for anything that is not strict DER or left over, but for a
+    /// version 1 that is spelled out, for an extension that is there twice, and for more than
+    /// 64 extensions in one list. So it is if
+    ///
+    /// * the responder gave an error in place of a status ([`OcspError::Unsuccessful`]);
+    /// * it is of another type ([`OcspError::UnsupportedType`]);
+    /// * it is not signed, or has a version other than 1. A signature's algorithm that this
+    ///   crate does not know is no matter before
+    ///   [`signature_algorithm`](Self::signature_algorithm) is asked for;
+    /// * a critical extension is there that this crate does not know, or any critical one
+    ///   beside a single status ([`OcspError::UnsupportedExtension`] and
+    ///   [`OcspError::UnsupportedSingleExtension`] say which);
+    /// * a critical nonce cannot be read. One that is not critical only fails
+    ///   [`nonce`](Self::nonce), and a check that asks for one.
+    ///
+    /// The certificates in it are not looked into. Nothing in it is authentic before it is
+    /// checked, see [`check_for_cert`](Self::check_for_cert).
+    pub fn from_der(der: Vec<u8>) -> Result<Self, OcspError> {
+        let Basic {
+            signed,
+            certs,
+            responder,
+            produced_at,
+            rows,
+            nonce,
+        } = Basic::read(read_answer(&der)?)?;
+        Ok(Self {
+            signed: KeptSignature::of(&der, signed),
+            certs: certs.into_iter().map(|cert| place(&der, cert)).collect(),
+            responder: responder.place(&der),
+            produced_at,
+            rows,
+            nonce: nonce.map(|nonce| nonce.map(|nonce| place(&der, nonce))),
+            der,
+        })
     }
 
     /// Parses a PEM `OCSP RESPONSE` document. The decoded body goes through
-    /// the same structural check as [`from_der`](Self::from_der): a single
-    /// SEQUENCE with no trailing bytes.
-    pub fn from_pem(pem: &str) -> Result<Self, Error> {
+    /// exactly the checks of [`from_der`](Self::from_der).
+    pub fn from_pem(pem: &str) -> Result<Self, OcspError> {
         Self::from_der(pem_decode(pem, PEM_LABEL)?)
     }
 
@@ -726,52 +697,17 @@ impl OcspResponse {
         pem_encode(PEM_LABEL, &self.der)
     }
 
-    /// Top-level `responseStatus`. For a successful one, what is in the response is not
-    /// looked into.
-    pub fn response_status(&self) -> Result<OcspResponseStatus, Error> {
-        Ok(match Answer::read(&self.der)? {
-            Answer::Unsuccessful(status) => status,
-            Answer::Successful { .. } => OcspResponseStatus::Successful,
-        })
-    }
-
-    /// All of the response, once it is found in order. The error of a responder is
-    /// [`OcspCheckError::Unsuccessful`].
-    pub(crate) fn basic(&self) -> Result<Basic<'_>, OcspCheckError> {
-        match Answer::read(&self.der)? {
-            Answer::Unsuccessful(status) => Err(OcspCheckError::Unsuccessful(status)),
-            // It is in order as far as anybody here can tell, and of a kind that nobody
-            // here reads.
-            Answer::Successful { response_type, .. }
-                if response_type != oid::ID_PKIX_OCSP_BASIC =>
-            {
-                Err(Error::UnsupportedAlgorithm.into())
-            }
-            Answer::Successful { response, .. } => Ok(Basic::read(response)?),
-        }
-    }
-
-    /// [`basic`](Self::basic) for whoever only looks at it. A response without a status has
-    /// nothing to look at, which is [`Error::Malformed`]:
-    /// [`response_status`](Self::response_status) says what it is instead.
-    fn read(&self) -> Result<Basic<'_>, Error> {
-        self.basic().map_err(|error| match error {
-            OcspCheckError::X509(error) => error,
-            _ => Error::Malformed,
-        })
-    }
-
     /// The OID of the inner BasicOCSPResponse `signatureAlgorithm`,
     /// parameters ignored; see [`signature_algorithm`](Self::signature_algorithm).
-    pub fn signature_algorithm_oid(&self) -> Result<Oid<'_>, Error> {
-        Ok(self.read()?.signed.raw_algorithm().oid())
+    pub fn signature_algorithm_oid(&self) -> Oid<'_> {
+        self.signed.algorithm_oid()
     }
 
     /// The inner BasicOCSPResponse `signatureAlgorithm` - OID plus the
     /// parameters that select the verifier (the `RSASSA-PSS-params` of an
     /// `id-RSASSA-PSS` signature, RFC 4055 §3.1).
     pub fn signature_algorithm(&self) -> Result<SignatureAlgorithmIdentifier<'_>, Error> {
-        self.read()?.signed.algorithm()
+        self.signed.algorithm()
     }
 
     /// Verifies the BasicOCSPResponse signature over `tbsResponseData`
@@ -786,7 +722,7 @@ impl OcspResponse {
     /// [`verify_signature_with_policy`](Self::verify_signature_with_policy)
     /// or apply your own algorithm and key-size rules.
     pub fn verify_signature_with(&self, key: &AnyPublicKey) -> Result<(), Error> {
-        self.read()?.signed.verify(key)
+        self.signed.within(&self.der).verify(key)
     }
 
     /// Verify the response signature under the given key and signature policy.
@@ -796,28 +732,29 @@ impl OcspResponse {
         key: &AnyPublicKey,
         policy: &SignaturePolicy,
     ) -> Result<(), OcspCheckError> {
-        self.basic()?.verify_with_policy(key, policy)
+        let signature = self.signed.within(&self.der);
+        Ok(signature.verify_with_policy(key, policy)?)
     }
 
     /// `producedAt` - when the responder generated the response.
-    pub fn produced_at(&self) -> Result<Time, Error> {
-        Ok(self.read()?.produced_at)
+    pub fn produced_at(&self) -> Time {
+        self.produced_at.clone()
     }
 
     /// The first certificate that came with the response and that it names as its
     /// signer. Nothing about it is checked here, not even that it signed: see
-    /// [`VerifiedStaple::signer`] for that.
+    /// [`VerifiedStaple::signer`] for that. It fails if none is named and one cannot be
+    /// read, since that may be the one.
     pub fn delegated_responder_cert(&self) -> Result<Option<Certificate>, Error> {
-        self.read()?
-            .named(false)?
+        self.named(false)?
             .first()
             .map(|cert| Certificate::from_der(cert.der.to_vec()))
             .transpose()
     }
 
     /// Every `SingleResponse`, in the order of the response.
-    pub fn responses(&self) -> Result<Vec<OcspSingleResponse>, Error> {
-        Ok(self.read()?.rows)
+    pub fn responses(&self) -> &[OcspSingleResponse] {
+        &self.rows
     }
 
     /// Returns the value of the `id-pkix-ocsp-nonce` extension (RFC 6960
@@ -831,8 +768,9 @@ impl OcspResponse {
     /// requested a nonce in their `OCSPRequest` MUST refuse such a response,
     /// see [`Self::check_for_cert_with_nonce`]. A nonce of another shape, or
     /// not of 1 to 128 octets, is [`Error::Malformed`] or an error of the DER.
-    pub fn nonce(&self) -> Result<Option<Vec<u8>>, Error> {
-        Ok(self.read()?.nonce()?.map(<[u8]>::to_vec))
+    pub fn nonce(&self) -> Result<Option<&[u8]>, Error> {
+        let nonce = self.nonce.as_ref().map_err(|error| *error)?;
+        Ok(nonce.as_ref().map(|nonce| &self.der[nonce.clone()]))
     }
 
     /// Finds the first `SingleResponse` that names `leaf` under `issuer`. A
@@ -842,20 +780,160 @@ impl OcspResponse {
     /// under the responder's chosen algorithm - this lets a single OCSP
     /// response be matched regardless of whether the responder used SHA-1
     /// (the RFC 6960 §4.3 default) or SHA-256/384/512.
+    ///
+    /// It fails if one of the two certificates cannot be read.
     pub fn find_response_for(
         &self,
         leaf: &Certificate,
         issuer: &Certificate,
-    ) -> Result<Option<OcspSingleResponse>, Error> {
+    ) -> Result<Option<&OcspSingleResponse>, Error> {
         // RFC 6960 §4.1.1: issuerNameHash is the hash of the *full* DER `Name`
         // TLV (tag + length + content) of the certificate's issuer field,
         // exactly as conformant responders (OpenSSL, Let's Encrypt) compute it.
         let bits = issuer.subject_public_key_bits()?;
-        Ok(self
-            .read()?
-            .rows_about(&leaf.serial_number()?, leaf.issuer_der()?, bits)
-            .next()
-            .cloned())
+        let serial = leaf.serial_number()?;
+        Ok(self.rows_about(&serial, leaf.issuer_der()?, bits).next())
+    }
+
+    /// Whether the response names whoever has this name and key as its signer.
+    fn names(&self, subject: &[u8], key_bits: &[u8]) -> bool {
+        match &self.responder {
+            ResponderId::Name(name) => self.der[name.clone()] == *subject,
+            ResponderId::Key(hash) => self.der[hash.clone()] == sha1(key_bits),
+        }
+    }
+
+    /// The certificates in `BasicOCSPResponse.certs` that the response names as its
+    /// signer. There can be more than one: a renewed one keeps its name, or its key. They
+    /// come in any order, with others among them. Report the first unreadable candidate
+    /// only when neither the issuer nor any readable certificate matches.
+    fn named(&self, issuer_matches: bool) -> Result<Vec<Embedded<'_>>, Error> {
+        let mut found = Vec::new();
+        let mut first_error = None;
+        for (index, cert) in self.certs.iter().enumerate() {
+            let der = &self.der[cert.clone()];
+            let matches = Certificate::from_der(der.to_vec()).and_then(|cert| {
+                let (subject, bits) = (cert.subject_der()?, cert.subject_public_key_bits()?);
+                Ok(self.names(subject, bits))
+            });
+            match matches {
+                Ok(true) => found.push(Embedded { index, der }),
+                Ok(false) => {}
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        if !issuer_matches
+            && found.is_empty()
+            && let Some(error) = first_error
+        {
+            return Err(error);
+        }
+        Ok(found)
+    }
+
+    /// Who may have signed the response by what it says itself (RFC 6960
+    /// §4.2.2.3): the issuer, as `None`, and then whoever it brought along. Each
+    /// of `issuer_names` is a name of the issuer. The key that the hash of a
+    /// `byKey` is compared with is the one in `issuer_spki_der`, as it is spelled
+    /// there.
+    pub(crate) fn signers(
+        &self,
+        issuer_names: &[&[u8]],
+        issuer_spki_der: &[u8],
+    ) -> Result<Vec<Option<Embedded<'_>>>, OcspCheckError> {
+        let bits = key_bits(issuer_spki_der)?;
+        let issuer = issuer_names.iter().any(|name| self.names(name, bits));
+        let signers: Vec<_> = issuer
+            .then_some(None)
+            .into_iter()
+            .chain(self.named(issuer)?.into_iter().map(Some))
+            .collect();
+        if signers.is_empty() {
+            return Err(OcspCheckError::ResponderId);
+        }
+        Ok(signers)
+    }
+
+    /// The status of a certificate once the response's signer is authenticated:
+    /// the rows about it, their freshness and the request binding.
+    /// `issuer_name_der` is the name the certificate gives its issuer, which is
+    /// what a `CertID` hashes (RFC 6960 §4.1.1).
+    ///
+    /// Several rows can be about one certificate, under different hashes for
+    /// instance, and all of them count, in whatever order: a current revocation
+    /// wins, then a row that is not current, then an unknown status.
+    pub(crate) fn checked_status(
+        &self,
+        serial: &SerialNumber,
+        issuer_name_der: &[u8],
+        issuer_spki_der: &[u8],
+        opts: &OcspCheckOptions<'_>,
+    ) -> Result<OcspCertStatus, OcspCheckError> {
+        fn weight(status: &Result<OcspCertStatus, OcspCheckError>) -> u8 {
+            match status {
+                Ok(OcspCertStatus::Good) => 0,
+                Ok(OcspCertStatus::Unknown) => 1,
+                Err(_) => 2,
+                Ok(OcspCertStatus::Revoked { .. }) => 3,
+            }
+        }
+        let status = self
+            .rows_about(serial, issuer_name_der, key_bits(issuer_spki_der)?)
+            .map(|row| {
+                let window = (&row.this_update, row.next_update.as_ref());
+                check_current(window, opts.max_age, opts.now).map(|()| row.status.clone())
+            })
+            .reduce(|kept, next| {
+                if weight(&next) > weight(&kept) {
+                    next
+                } else {
+                    kept
+                }
+            })
+            .ok_or(OcspCheckError::NoMatchingResponse)??;
+
+        // Optional nonce binding (RFC 6960 §4.4.1). When the caller set a
+        //    nonce via `OcspCheckOptions::with_nonce`, the response MUST echo
+        //    it byte-for-byte: a missing nonce is as much a replay-window hole
+        //    as a mismatched one (the responder can ignore the request nonce
+        //    and return a fresh-looking cached staple), so both fail closed.
+        if let Some(expected_nonce) = opts.nonce {
+            match self.nonce().map_err(OcspCheckError::InvalidNonce)? {
+                Some(got) if got == expected_nonce => {}
+                Some(_) => return Err(OcspCheckError::NonceMismatch),
+                None => return Err(OcspCheckError::NonceMissing),
+            }
+        }
+
+        Ok(status)
+    }
+
+    /// Every `SingleResponse` about the certificate with this serial number,
+    /// issuer `Name` TLV and issuer `subjectPublicKey` BIT STRING content, the
+    /// inputs of an RFC 6960 §4.1.1 `CertID`.
+    fn rows_about<'r, 'q>(
+        &'r self,
+        serial: &'q SerialNumber,
+        issuer_name_tlv: &'q [u8],
+        issuer_key_bits: &'q [u8],
+    ) -> impl Iterator<Item = &'r OcspSingleResponse> + use<'r, 'q> {
+        // Rows mostly share an algorithm, so each pair is hashed once.
+        let mut hashed = alloc::collections::BTreeMap::new();
+        self.rows.iter().filter(move |row| {
+            if row.serial != *serial {
+                return false;
+            }
+            // Unknown wire algorithms cannot match this certificate.
+            let Some(hash) = OcspHash::from_oid(row.hash_alg_oid.as_oid()) else {
+                return false;
+            };
+            let (name, key) = hashed
+                .entry(hash)
+                .or_insert_with(|| (hash.digest(issuer_name_tlv), hash.digest(issuer_key_bits)));
+            row.issuer_name_hash == *name && row.issuer_key_hash == *key
+        })
     }
 }
 
@@ -896,7 +974,7 @@ fn read_generalized_time(r: &mut Reader<'_>) -> Result<Time, Error> {
 }
 
 /// Reads one `SingleResponse` row.
-fn read_single_response(reader: &mut Reader<'_>) -> Result<OcspSingleResponse, Error> {
+fn read_single_response(reader: &mut Reader<'_>) -> Result<OcspSingleResponse, OcspError> {
     let mut s = reader.read_sequence()?;
 
     // CertID ::= SEQUENCE { hashAlgorithm, issuerNameHash, issuerKeyHash, serialNumber }
@@ -919,7 +997,7 @@ fn read_single_response(reader: &mut Reader<'_>) -> Result<OcspSingleResponse, E
         // [0] IMPLICIT NULL - primitive, empty body.
         t if t == tag::context_primitive(0) => {
             if !status_body.is_empty() {
-                return Err(Error::Malformed);
+                return Err(Error::Malformed.into());
             }
             OcspCertStatus::Good
         }
@@ -945,11 +1023,11 @@ fn read_single_response(reader: &mut Reader<'_>) -> Result<OcspSingleResponse, E
         // [2] IMPLICIT NULL - primitive, empty body.
         t if t == tag::context_primitive(2) => {
             if !status_body.is_empty() {
-                return Err(Error::Malformed);
+                return Err(Error::Malformed.into());
             }
             OcspCertStatus::Unknown
         }
-        _ => return Err(Error::Malformed),
+        _ => return Err(Error::Malformed.into()),
     };
 
     // thisUpdate (GeneralizedTime).
@@ -971,8 +1049,8 @@ fn read_single_response(reader: &mut Reader<'_>) -> Result<OcspSingleResponse, E
     // laundered into an unqualified answer. That goes for a nonce as well:
     // it belongs to the response (§4.4.1), and nobody compares one that is here.
     let extensions = Extensions::read_last_field(s, 1)?;
-    if extensions.iter().any(|extension| extension.critical) {
-        return Err(Error::UnsupportedAlgorithm);
+    if let Some(extension) = extensions.iter().find(|extension| extension.critical) {
+        return Err(OcspError::UnsupportedSingleExtension(extension.id.into()));
     }
 
     Ok(OcspSingleResponse {
@@ -1337,12 +1415,15 @@ impl PreparedOcsp {
     /// the [`SignatureAlgId`] variant). An empty one is [`Error::Malformed`].
     /// All of it is read back before it is handed out, but for the certificates in it.
     pub fn finish(self, signature: &[u8]) -> Result<OcspResponse, Error> {
-        let response = self.assemble(signature);
-        response.read()?;
-        Ok(response)
+        OcspResponse::from_der(self.assemble(signature)).map_err(|error| match error {
+            OcspError::Invalid(error) => error,
+            // `assemble` writes the status of success and the basic type, and the builder no
+            // extension but a nonce, which is not critical.
+            error => unreachable!("not written here: {error:?}"),
+        })
     }
 
-    fn assemble(self, signature: &[u8]) -> OcspResponse {
+    fn assemble(self, signature: &[u8]) -> Vec<u8> {
         // BasicOCSPResponse SEQUENCE { tbs, sigAlg, signature, [0] certs OPTIONAL }.
         let mut bocsp = Vec::new();
         bocsp.extend_from_slice(&self.tbs);
@@ -1362,13 +1443,11 @@ impl PreparedOcsp {
         let response_bytes = encode_sequence(&rb);
 
         // OCSPResponse ::= SEQUENCE { responseStatus, [0] responseBytes }.
-        let status = straumr_crypto::der::encode_enumerated(OcspResponseStatus::Successful as u8);
+        let status = straumr_crypto::der::encode_enumerated(SUCCESSFUL);
         let mut out = Vec::new();
         out.extend_from_slice(&status);
         out.extend_from_slice(&encode_context(0, &response_bytes));
-        OcspResponse {
-            der: encode_sequence(&out),
-        }
+        encode_sequence(&out)
     }
 }
 
@@ -1611,10 +1690,7 @@ mod tests {
             .unwrap()
             .sign(&signer)
             .unwrap();
-            assert_eq!(
-                resp.signature_algorithm_oid().unwrap(),
-                algorithm_oid::ID_RSASSA_PSS
-            );
+            assert_eq!(resp.signature_algorithm_oid(), algorithm_oid::ID_RSASSA_PSS);
             assert_eq!(
                 resp.signature_algorithm().unwrap().pss_params(),
                 Some(&PssParams::for_hash(hash))
@@ -1665,12 +1741,6 @@ mod tests {
         assert!(pem.contains("BEGIN OCSP RESPONSE"));
         let from_pem = OcspResponse::from_pem(&pem).unwrap();
         assert_eq!(from_pem, resp);
-
-        // Top-level status.
-        assert_eq!(
-            resp.response_status().unwrap(),
-            OcspResponseStatus::Successful
-        );
 
         // Locates the row + reports Good.
         let single = resp.find_response_for(&leaf, &issuer).unwrap().unwrap();
@@ -1743,7 +1813,7 @@ mod tests {
         .unwrap();
 
         let single = resp.find_response_for(&leaf, &issuer).unwrap().unwrap();
-        match single.status {
+        match &single.status {
             OcspCertStatus::Revoked {
                 revocation_time,
                 reason,
@@ -1753,7 +1823,7 @@ mod tests {
                     revocation_time.to_unix(),
                     Time::utc(2026, 5, 1, 0, 0, 0).to_unix()
                 );
-                assert_eq!(reason, Some(CrlReason::KeyCompromise));
+                assert_eq!(*reason, Some(CrlReason::KeyCompromise));
             }
             other => panic!("expected revoked, got {other:?}"),
         }
@@ -2197,10 +2267,11 @@ mod tests {
         let wrong = AnyPublicKey::Rsa(rsa_b().public_key().clone());
         assert!(resp.verify_signature_with(&wrong).is_err());
 
-        // Tamper a TBS byte → signature no longer covers it.
+        // Tamper a TBS byte, in a hash so that all of it can still be read → signature no
+        // longer covers it.
+        let hash = &resp.responses()[0].issuer_name_hash;
         let mut der = resp.to_der().to_vec();
-        // Land somewhere inside the BasicOCSPResponse - past the headers.
-        let idx = der.len() / 2;
+        let idx = der.windows(hash.len()).position(|w| w == hash).unwrap();
         der[idx] ^= 0x01;
         let tampered = OcspResponse::from_der(der).unwrap();
         assert!(
@@ -2450,20 +2521,16 @@ mod tests {
             .assemble(&signature)
         };
         let v1 = encode_integer(&[0]);
+        let spelled_out = OcspResponse::from_der(with_version(&v1)).unwrap();
         assert_eq!(
-            with_version(&v1).check_for_cert(&leaf, &issuer, &at),
+            spelled_out.check_for_cert(&leaf, &issuer, &at),
             Ok(OcspCertStatus::Good)
         );
         for version in [encode_integer(&[1]), [&v1[..], &v1].concat(), Vec::new()] {
-            let response = with_version(&version);
             assert!(matches!(
-                response.check_for_cert(&leaf, &issuer, &at),
-                Err(OcspCheckError::X509(_))
+                OcspResponse::from_der(with_version(&version)),
+                Err(OcspError::Invalid(_))
             ));
-            assert!(response.responses().is_err());
-            assert!(response.produced_at().is_err());
-            assert!(response.nonce().is_err());
-            assert!(response.delegated_responder_cert().is_err());
         }
     }
 
@@ -2475,18 +2542,24 @@ mod tests {
     /// `SingleResponse` (status `good`), optionally with `singleExtensions`
     /// and/or `responseExtensions`. The signature bytes are filler: the
     /// critical-extension gate under test lives in the parser, ahead of any
-    /// signature verification, so `responses()` is the exact surface to
-    /// exercise.
-    fn handmade_response(single_exts: &[Extension], response_exts: &[Extension]) -> OcspResponse {
-        handmade_response_for(algorithm_oid::ID_SHA1, single_exts, response_exts)
+    /// signature verification.
+    fn handmade_response(
+        single_exts: &[Extension],
+        response_exts: &[Extension],
+    ) -> Result<OcspResponse, OcspError> {
+        OcspResponse::from_der(handmade_der(
+            algorithm_oid::ID_SHA1,
+            single_exts,
+            response_exts,
+        ))
     }
 
-    /// [`handmade_response`] whose `CertID` has the hash algorithm `hash`.
-    fn handmade_response_for(
+    /// What [`handmade_response`] reads, with the hash algorithm `hash` in its `CertID`.
+    fn handmade_der(
         hash: Oid<'_>,
         single_exts: &[Extension],
         response_exts: &[Extension],
-    ) -> OcspResponse {
+    ) -> Vec<u8> {
         fn ext_block(exts: &[Extension]) -> Vec<u8> {
             let mut body = Vec::new();
             for e in exts {
@@ -2528,9 +2601,9 @@ mod tests {
         rb.extend_from_slice(&encode_octet_string(&basic));
         let response_bytes = encode_sequence(&rb);
 
-        let mut out = straumr_crypto::der::encode_enumerated(OcspResponseStatus::Successful as u8);
+        let mut out = straumr_crypto::der::encode_enumerated(SUCCESSFUL);
         out.extend_from_slice(&encode_context(0, &response_bytes));
-        OcspResponse::from_der(encode_sequence(&out)).expect("well-formed OCSPResponse")
+        encode_sequence(&out)
     }
 
     fn ext(id: Oid<'_>, critical: bool) -> Extension {
@@ -2548,21 +2621,28 @@ mod tests {
     /// dropping it launders a qualified assertion into an unqualified one.
     #[test]
     fn critical_unknown_single_extension_rejected() {
-        let resp = handmade_response(&[ext(OID_ARCHIVE_CUTOFF, true)], &[]);
-        assert!(matches!(
-            resp.responses(),
-            Err(crate::x509::Error::UnsupportedAlgorithm)
-        ));
+        assert_eq!(
+            handmade_response(&[ext(OID_ARCHIVE_CUTOFF, true)], &[]),
+            Err(OcspError::UnsupportedSingleExtension(
+                OID_ARCHIVE_CUTOFF.into()
+            ))
+        );
     }
 
     /// Same rule on the `responseExtensions` side.
     #[test]
     fn critical_unknown_response_extension_rejected() {
-        let resp = handmade_response(&[], &[ext(OID_ARCHIVE_CUTOFF, true)]);
-        assert!(matches!(
-            resp.responses(),
-            Err(crate::x509::Error::UnsupportedAlgorithm)
-        ));
+        let refused = OcspError::UnsupportedExtension(OID_ARCHIVE_CUTOFF.into());
+        assert_eq!(
+            handmade_response(&[], &[ext(OID_ARCHIVE_CUTOFF, true)]),
+            Err(refused.clone())
+        );
+        // The identifier is there for who asks, and the reason never speaks of an algorithm.
+        let said = alloc::format!("{refused} {refused:?}");
+        assert!(
+            !said.contains("algorithm") && !said.contains("48.1.6"),
+            "{said}"
+        );
     }
 
     /// The gate must not over-reject: non-critical unknown extensions are
@@ -2574,10 +2654,10 @@ mod tests {
             &[ext(OID_ARCHIVE_CUTOFF, false)],
             &[ext(OID_ARCHIVE_CUTOFF, false)],
         );
-        assert_eq!(resp.responses().unwrap().len(), 1);
+        assert_eq!(resp.unwrap().responses().len(), 1);
 
         let nonce_ok = handmade_response(&[], &[ext(oid::ID_PKIX_OCSP_NONCE, true)]);
-        assert_eq!(nonce_ok.responses().unwrap().len(), 1);
+        assert_eq!(nonce_ok.unwrap().responses().len(), 1);
     }
 
     /// A nonce that is critical can be read, or there is no response. One that is not is
@@ -2601,19 +2681,27 @@ mod tests {
         ] {
             for critical in [false, true] {
                 let response = handmade_response(&[], &[nonce(critical, &value)]);
-                let read = response.nonce().ok().flatten();
-                assert_eq!(read.map(|nonce| nonce.len()), bytes, "{value:02x?}");
                 assert_eq!(
-                    response.responses().is_ok(),
+                    response.is_ok(),
                     bytes.is_some() || !critical,
                     "{value:02x?}"
                 );
-                assert_eq!(response.nonce().is_ok(), bytes.is_some());
+                match response {
+                    Ok(response) => {
+                        let read = response.nonce().map(|nonce| nonce.unwrap().len());
+                        assert_eq!(read.ok(), bytes, "{value:02x?}");
+                    }
+                    Err(error) => assert!(matches!(error, OcspError::Invalid(_)), "{error:?}"),
+                }
 
                 let beside = handmade_response(&[nonce(critical, &value)], &[]);
-                let expected = critical.then_some(Error::UnsupportedAlgorithm);
-                assert_eq!(beside.responses().err(), expected);
-                assert_eq!(beside.nonce(), expected.map_or(Ok(None), Err));
+                if critical {
+                    let nonce = oid::ID_PKIX_OCSP_NONCE.into();
+                    let refused = OcspError::UnsupportedSingleExtension(nonce);
+                    assert_eq!(beside, Err(refused));
+                } else {
+                    assert_eq!(beside.unwrap().nonce(), Ok(None));
+                }
             }
         }
     }
@@ -2624,14 +2712,17 @@ mod tests {
     fn identifiers_can_be_of_any_size() {
         for id in oid::of_any_size() {
             let of = |critical| [ext(id.as_oid(), critical)];
-            let response = handmade_response_for(id.as_oid(), &of(false), &of(false));
-            assert_eq!(response.responses().unwrap()[0].hash_alg_oid, id);
-            for (single, whole) in [(&of(true)[..], &[][..]), (&[], &of(true))] {
-                assert_eq!(
-                    handmade_response(single, whole).responses().err(),
-                    Some(crate::x509::Error::UnsupportedAlgorithm)
-                );
-            }
+            let der = handmade_der(id.as_oid(), &of(false), &of(false));
+            let response = OcspResponse::from_der(der).unwrap();
+            assert_eq!(response.responses()[0].hash_alg_oid, id);
+            assert_eq!(
+                handmade_response(&of(true), &[]),
+                Err(OcspError::UnsupportedSingleExtension(id.as_oid().into()))
+            );
+            assert_eq!(
+                handmade_response(&[], &of(true)),
+                Err(OcspError::UnsupportedExtension(id.as_oid().into()))
+            );
         }
     }
 
@@ -2695,29 +2786,36 @@ mod tests {
     fn unknown_response_status_rejected() {
         // ENUMERATED 4 is reserved per the RFC 6960 ASN.1 module.
         let body = encode_sequence(&encode_tlv(0x0a, &[4]));
-        let r = OcspResponse::from_der(body).unwrap();
-        assert!(matches!(
-            r.response_status(),
-            Err(crate::x509::Error::Malformed)
-        ));
+        assert_eq!(
+            OcspResponse::from_der(body),
+            Err(OcspError::Invalid(Error::Malformed))
+        );
     }
 
+    /// An error of the responder is no response, and says which it is.
     #[test]
-    fn non_successful_status_has_no_basic_response() {
-        // A `tryLater` (3) response has no responseBytes.
-        let body = encode_sequence(&encode_tlv(0x0a, &[3]));
-        let r = OcspResponse::from_der(body).unwrap();
-        assert_eq!(r.response_status().unwrap(), OcspResponseStatus::TryLater);
-        // Walking past the status into the absent BasicOCSPResponse surfaces
-        // `Malformed`; the responses iterator follows that.
-        assert!(matches!(r.responses(), Err(crate::x509::Error::Malformed)));
+    fn an_unsuccessful_answer_is_told_as_what_it_is() {
+        use OcspErrorStatus::*;
+        for status in [
+            MalformedRequest,
+            InternalError,
+            TryLater,
+            SigRequired,
+            Unauthorized,
+        ] {
+            let body = encode_sequence(&encode_tlv(0x0a, &[status as u8]));
+            assert_eq!(
+                OcspResponse::from_der(body),
+                Err(OcspError::Unsuccessful(status))
+            );
+        }
     }
 
     /// The outermost structure is read to its end, and a status with nothing in it is none.
     #[test]
     fn a_response_has_a_body_if_it_is_successful_and_then_alone() {
         use straumr_crypto::der::Error::TrailingData;
-        let good = handmade_response(&[], &[]);
+        let good = handmade_response(&[], &[]).unwrap();
         let status = |code| encode_tlv(0x0a, &[code]);
         let mut fields = Reader::only_sequence(good.to_der()).unwrap();
         fields.read_enumerated().unwrap();
@@ -2732,37 +2830,27 @@ mod tests {
         };
         let other = straumr_crypto::oid!(1, 3, 6, 1, 5, 5, 7, 48, 1, 99);
         let null = encode_null();
-        for (what, parts, read, inside) in [
-            ("fine", [&status(0)[..], body, &[]], Ok(0), None),
+        let trailing = || Some(OcspError::from(TrailingData));
+        for (what, parts, refused) in [
+            ("fine", [&status(0)[..], body, &[]], None),
             (
                 "nothing in it",
                 [&status(0), &[], &[]],
-                Err(Error::Malformed),
-                Some(Error::Malformed),
+                Some(OcspError::Invalid(Error::Malformed)),
             ),
-            (
-                "more after it",
-                [&status(0), body, &null],
-                Err(TrailingData.into()),
-                Some(TrailingData.into()),
-            ),
-            (
-                "an error with a body",
-                [&status(3), body, &[]],
-                Err(TrailingData.into()),
-                Some(TrailingData.into()),
-            ),
+            ("more after it", [&status(0), body, &null], trailing()),
+            ("an error with a body", [&status(3), body, &[]], trailing()),
             (
                 "of another type",
                 [&status(0), &encode_context(0, &bytes(other, &[])), &[]],
-                Ok(0),
-                Some(Error::UnsupportedAlgorithm),
+                Some(OcspError::UnsupportedType(OcspResponseType(Arc::new(
+                    other.into(),
+                )))),
             ),
             (
                 "of another type, and damaged",
                 [&status(0), &encode_context(0, &bytes(other, &null)), &[]],
-                Err(TrailingData.into()),
-                Some(TrailingData.into()),
+                trailing(),
             ),
             (
                 "two in the wrapper",
@@ -2771,15 +2859,98 @@ mod tests {
                     &encode_context(0, &[bytes(other, &[]), null.clone()].concat()),
                     &[],
                 ],
-                Err(TrailingData.into()),
-                Some(TrailingData.into()),
+                trailing(),
             ),
         ] {
-            let response = OcspResponse::from_der(encode_sequence(&parts.concat())).unwrap();
-            let status = response.response_status().map(|status| status as u8);
-            assert_eq!(status, read, "{what}");
-            assert_eq!(response.responses().err(), inside, "{what}");
+            let response = OcspResponse::from_der(encode_sequence(&parts.concat()));
+            assert_eq!(response.err(), refused, "{what}");
         }
+    }
+
+    /// Nothing is wrong with a response that has no row, but that it says nothing about any
+    /// certificate. One that has a nonce that cannot be read is good for whoever asked for
+    /// none.
+    #[test]
+    fn what_a_check_misses_is_told_as_that() {
+        let (issuer, leaf, key) = issuer_and_leaf();
+        let at = Time::utc(2026, 1, 1, 0, 0, 0);
+        let signer = CertSigner::Rsa(&key);
+        let good = OcspResponseBuilder::good(&leaf, &issuer, at.clone(), None).unwrap();
+        let data = good.build_tbs_response_data().unwrap();
+        let mut fields = Reader::only_sequence(&data).unwrap();
+        let responder = fields.read_element().unwrap();
+        let produced = fields.read_element().unwrap();
+        let rows = fields.read_element().unwrap();
+        let respond = |rows: &[u8], tail: &[u8]| {
+            let tbs = encode_sequence(&[responder, produced, rows, tail].concat());
+            let signature = signer.sign(&tbs).unwrap();
+            PreparedOcsp {
+                tbs,
+                algid: signer.algorithm_identifier(),
+                certs: Vec::new(),
+            }
+            .finish(&signature)
+            .unwrap()
+        };
+        let empty = respond(&encode_sequence(&[]), &[]);
+        assert!(empty.responses().is_empty());
+        assert_eq!(
+            empty.check_for_cert(&leaf, &issuer, &at),
+            Err(OcspCheckError::NoMatchingResponse)
+        );
+
+        let damaged = Extension {
+            oid: oid::ID_PKIX_OCSP_NONCE.into(),
+            critical: false,
+            value: encode_octet_string(&[]),
+        };
+        let extensions = extension::encode_extensions(&[damaged]);
+        let damaged = respond(rows, &encode_context(1, &extensions));
+        assert_eq!(
+            damaged.check_for_cert(&leaf, &issuer, &at),
+            Ok(OcspCertStatus::Good)
+        );
+        assert_eq!(
+            damaged.check_for_cert_with_nonce(&leaf, &issuer, &at, b"asked"),
+            Err(OcspCheckError::InvalidNonce(Error::Malformed))
+        );
+    }
+
+    /// A policy that has no use for a key or a signature refuses it as that. An algorithm that
+    /// nobody here knows is not refused by a policy, and is no bad signature either.
+    #[test]
+    fn who_cannot_check_a_signature_says_why() {
+        let (issuer, leaf, key) = issuer_and_leaf();
+        let at = Time::utc(2026, 1, 1, 0, 0, 0);
+        let good = || OcspResponseBuilder::good(&leaf, &issuer, at.clone(), None).unwrap();
+        let response = good().sign(&CertSigner::Rsa(&key)).unwrap();
+        let large = SignaturePolicy::modern().with_min_rsa_bits(4096);
+        assert_eq!(
+            response.check_for_cert_with_options(
+                &leaf,
+                &issuer,
+                &OcspCheckOptions::new(&large, &at)
+            ),
+            Err(OcspCheckError::SignaturePolicy)
+        );
+
+        let public = issuer.subject_public_key().unwrap();
+        let unknown = PreparedOcsp {
+            tbs: good().build_tbs_response_data().unwrap(),
+            algid: algorithm_identifier(OID_ARCHIVE_CUTOFF, false),
+            certs: Vec::new(),
+        }
+        .finish(&[1])
+        .unwrap();
+        assert_eq!(unknown.signature_algorithm_oid(), OID_ARCHIVE_CUTOFF);
+        let unsupported = Err(OcspCheckError::X509(Error::UnsupportedAlgorithm));
+        assert_eq!(unknown.check_for_cert(&leaf, &issuer, &at), unsupported);
+        assert_eq!(
+            unknown
+                .verify_signature_with_policy(&public, &SignaturePolicy::modern())
+                .err(),
+            unsupported.err()
+        );
     }
 
     #[test]
@@ -3075,7 +3246,7 @@ mod tests {
     }
 
     #[test]
-    fn check_for_cert_rejects_impossible_produced_at_this_update_and_next_update() {
+    fn impossible_times_are_refused() {
         let (issuer, leaf, issuer_key) = issuer_and_leaf();
         let signer = CertSigner::Rsa(&issuer_key);
         let now = Time::utc(2026, 1, 2, 0, 0, 0);
@@ -3098,11 +3269,7 @@ mod tests {
                 .unwrap();
             prepared.tbs[offset + 4..offset + 6].copy_from_slice(b"13");
             let signature = signer.sign(prepared.tbs()).unwrap();
-            let resp = prepared.assemble(&signature);
-            assert_eq!(
-                resp.check_for_cert(&leaf, &issuer, &now),
-                Err(OcspCheckError::X509(Error::Malformed))
-            );
+            assert_eq!(prepared.finish(&signature).err(), Some(Error::Malformed));
         }
     }
 

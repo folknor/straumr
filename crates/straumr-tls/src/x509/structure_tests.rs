@@ -4,7 +4,7 @@
 
 use super::{
     Certificate, CertificateRevocationList, CertificationRequest, CrlError, DistinguishedName,
-    Error, OcspResponse, ParseLimit, Time, Validity, oid,
+    Error, OcspError, OcspResponse, ParseLimit, Time, Validity, oid,
 };
 use alloc::vec;
 use alloc::vec::Vec;
@@ -141,9 +141,9 @@ impl Object {
         encode_sequence(&[encode_enumerated(0), bytes].concat())
     }
 
-    /// Reads all of it. Whoever asks for only a part of a request or a response hears of the
-    /// same fault. In a certificate that goes for the readers of all of it, and for a fault
-    /// in the last field for whoever asks for an extension.
+    /// Reads all of it. A certificate is the only one that can exist with a fault: the readers of
+    /// all of it have to agree on that, and on one in the last field so does whoever asks for
+    /// an extension.
     fn read(&self) -> Result<(), Error> {
         let der = self.to_der();
         match self.kind {
@@ -160,18 +160,7 @@ impl Object {
                 }
                 read
             }
-            Kind::Request => {
-                let request = CertificationRequest::from_der(der)?;
-                let read = request.subject().map(drop);
-                assert_eq!(request.extension_requests().err(), read.err());
-                assert_eq!(request.requested_alt_names().err(), read.err());
-                assert_eq!(request.signature_algorithm_oid().err(), read.err());
-                if read.is_err() {
-                    assert_eq!(request.public_key().err(), read.err());
-                    assert_eq!(request.verify_self_signed(), read);
-                }
-                read
-            }
+            Kind::Request => CertificationRequest::from_der(der).map(drop),
             Kind::Crl => CertificateRevocationList::from_der(der)
                 .map(drop)
                 .map_err(|error| match error {
@@ -179,17 +168,12 @@ impl Object {
                     CrlError::AlgorithmMismatch => Error::Malformed,
                     error => panic!("{error:?}"),
                 }),
-            Kind::Response => {
-                let response = OcspResponse::from_der(der)?;
-                let read = response.responses().map(drop);
-                assert_eq!(response.produced_at().err(), read.err());
-                assert_eq!(response.nonce().err(), read.err());
-                assert_eq!(response.signature_algorithm_oid().err(), read.err());
-                if read.is_err() {
-                    assert_eq!(response.delegated_responder_cert().err(), read.err());
-                }
-                read
-            }
+            Kind::Response => OcspResponse::from_der(der)
+                .map(drop)
+                .map_err(|error| match error {
+                    OcspError::Invalid(error) => error,
+                    error => panic!("{error:?}"),
+                }),
         }
     }
 }

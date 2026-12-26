@@ -490,13 +490,13 @@ impl Certificate {
         is_ca: bool,
     ) -> Result<Certificate, Error> {
         csr.verify_self_signed()?;
-        let subject = csr.subject()?;
+        let subject = csr.subject();
         let subject_key = csr.public_key()?;
-        let extensions = default_extensions(&subject, is_ca, &csr.requested_alt_names()?);
+        let extensions = default_extensions(subject, is_ca, &csr.requested_alt_names()?);
         Self::issue_under(
             signer,
             &issuer.to_name()?,
-            &subject,
+            subject,
             &subject_key,
             validity,
             serial,
@@ -1174,7 +1174,7 @@ mod tests {
 
         // It holds as a subject, in a request and in extensions too.
         let request = CertificationRequest::create(&holder, &name, &[]).unwrap();
-        assert_eq!(request.subject().unwrap(), name);
+        assert_eq!(*request.subject(), name);
         let exts = [
             extension::key_usage(KeyUsageBits::DIGITAL_SIGNATURE),
             extension::subject_alt_name(&[GeneralName::DirectoryName(name.clone())]),

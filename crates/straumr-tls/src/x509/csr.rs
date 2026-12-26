@@ -8,10 +8,11 @@
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use super::cert::{check_extensions, names_from_strings, parse_general_names};
 use super::extension::{self, Extension, Extensions, GeneralName};
-use super::signed::{Envelope, Signed};
+use super::signed::{Envelope, KeptSignature, Signed, place};
 use super::{CertSigner, Error, Name, ToName, oid};
 use straumr_crypto::der::{
     Oid, Reader, encode_bit_string, encode_context, encode_integer, encode_oid, encode_sequence,
@@ -21,10 +22,17 @@ use straumr_crypto::keys::{AnyPublicKey, SubjectPublicKeyInfo};
 
 const PEM_LABEL: &str = "CERTIFICATE REQUEST";
 
-/// A PKCS#10 certification request, stored as its DER encoding.
+/// A signed, DER-encoded PKCS#10 certification request. Its structure is read once, all of
+/// it, when the value is made: one with a fault in that never exists.
 #[derive(Clone, PartialEq, Eq)]
 pub struct CertificationRequest {
     der: Vec<u8>,
+    signed: KeptSignature,
+    subject: Name,
+    /// Where in `der` the `SubjectPublicKeyInfo` element lies.
+    spki: Range<usize>,
+    /// What is asked for in the `extensionRequest`.
+    extensions: Vec<Extension>,
 }
 
 impl core::fmt::Debug for CertificationRequest {
@@ -35,14 +43,13 @@ impl core::fmt::Debug for CertificationRequest {
     }
 }
 
-/// All of a request, read in one pass. Every accessor goes through here, so nobody gets a
-/// name or a key out of a request that another of them refuses.
+/// All of a request, read in one pass. There is no other reader of one, so nobody gets a
+/// name or a key out of a request that another refuses.
 struct Frame<'a> {
     /// The `CertificationRequestInfo`, its algorithm and the signature. There is no RFC 5280
     /// §4.1.1.2-style second algorithm inside, unlike in certificates and CRLs.
     signed: Signed<'a>,
-    /// The `Name` element, which can be read.
-    subject: &'a [u8],
+    subject: Name,
     /// The `SubjectPublicKeyInfo` element, framed as one.
     spki: &'a [u8],
     /// What is asked for in the `extensionRequest`.
@@ -58,8 +65,7 @@ impl<'a> Frame<'a> {
         if info.read_integer_bytes()? != [0] {
             return Err(Error::Malformed);
         }
-        let subject = info.read_element()?;
-        Name::skip(&mut Reader::new(subject))?;
+        let subject = Name::decode(&mut info)?;
         let spki = info.read_element()?;
         SubjectPublicKeyInfo::from_der(spki)?;
         // RFC 2986 §4.1 requires the final [0] IMPLICIT SET OF even
@@ -116,6 +122,25 @@ fn attributes(exts: &[Extension]) -> Vec<u8> {
     encode_context(0, &attr) // [0] IMPLICIT SET OF Attribute
 }
 
+/// Signs whatever it is given, and gives the DER of the request.
+fn sign(signer: &CertSigner, subject: &Name, extensions: &[Extension]) -> Result<Vec<u8>, Error> {
+    let spki = signer.public_key().to_spki_der();
+    let cri = encode_sequence(
+        &[
+            encode_integer(&[0]), // version v1 (0)
+            subject.to_der().to_vec(),
+            spki,
+            attributes(extensions),
+        ]
+        .concat(),
+    );
+    let algid = signer.algorithm_identifier();
+    let sig = signer.sign(&cri)?;
+    Ok(encode_sequence(
+        &[cri, algid, encode_bit_string(&sig)].concat(),
+    ))
+}
+
 impl CertificationRequest {
     /// Creates a CSR for `subject`, signed by `signer`. The request's public key
     /// is the signer's; `dns_names`, when non-empty, are requested as a
@@ -156,44 +181,36 @@ impl CertificationRequest {
         let subject = subject.to_name()?;
         subject.check_for_signing()?;
         check_extensions(extensions)?;
-        Self::sign(signer, &subject, extensions)
+        Self::from_der(sign(signer, &subject, extensions)?)
     }
 
-    /// Signs whatever it is given.
-    fn sign(signer: &CertSigner, subject: &Name, extensions: &[Extension]) -> Result<Self, Error> {
-        let spki = signer.public_key().to_spki_der();
-        let cri = encode_sequence(
-            &[
-                encode_integer(&[0]), // version v1 (0)
-                subject.to_der().to_vec(),
-                spki,
-                attributes(extensions),
-            ]
-            .concat(),
-        );
-        let algid = signer.algorithm_identifier();
-        let sig = signer.sign(&cri)?;
-        let der = encode_sequence(&[cri, algid, encode_bit_string(&sig)].concat());
-        Ok(CertificationRequest { der })
-    }
-
-    /// Wraps existing CSR DER (validating that it is a single SEQUENCE with
-    /// no trailing bytes - matches the strict-DER posture of
-    /// [`super::Certificate::from_der`] and
-    /// [`super::CertificateRevocationList::from_der`]). Two implementations
-    /// parsing the same blob then agree on what was signed. Nothing else is
-    /// checked here. Everything that gives something out of the request reads all of its
-    /// structure first and fails for a fault anywhere in it. Before
+    /// Reads all of a request. It is refused, as a certificate would be, for anything that is
+    /// not strict DER or left over, a version other than 1, no signature, a subject that cannot
+    /// be read, a second `extensionRequest`, an extension that is there twice, and more than
+    /// 64 extensions.
+    ///
+    /// The key, the signature's algorithm and the values of the extensions can still be of a
+    /// kind that this crate does not know, and only who asks for them hears of it. Before
     /// [`verify_self_signed`](Self::verify_self_signed) nobody
     /// has shown to hold the key, and what the accessors return is a claim.
     pub fn from_der(der: Vec<u8>) -> Result<Self, Error> {
-        Reader::only_sequence(&der)?;
-        Ok(CertificationRequest { der })
+        let Frame {
+            signed,
+            subject,
+            spki,
+            extensions,
+        } = Frame::read(&der)?;
+        Ok(Self {
+            signed: KeptSignature::of(&der, signed),
+            subject,
+            spki: place(&der, spki),
+            extensions: extensions.iter().map(Extension::from).collect(),
+            der,
+        })
     }
 
     /// Parses a PEM `CERTIFICATE REQUEST` document. The decoded body goes
-    /// through the same structural check as [`from_der`](Self::from_der): a
-    /// single SEQUENCE with no trailing bytes.
+    /// through exactly the checks of [`from_der`](Self::from_der).
     pub fn from_pem(pem: &str) -> Result<Self, Error> {
         Self::from_der(pem_decode(pem, PEM_LABEL)?)
     }
@@ -208,19 +225,16 @@ impl CertificationRequest {
         pem_encode(PEM_LABEL, &self.der)
     }
 
-    fn frame(&self) -> Result<Frame<'_>, Error> {
-        Frame::read(&self.der)
-    }
-
     /// The requested subject. Issuance copies all of it, so whoever authorizes
     /// the request goes through every one of [`Name::attributes`].
-    pub fn subject(&self) -> Result<Name, Error> {
-        Name::from_der(self.frame()?.subject)
+    pub fn subject(&self) -> &Name {
+        &self.subject
     }
 
-    /// The requested public key.
+    /// The requested public key. It fails for one of a kind or a size that this crate does
+    /// not read.
     pub fn public_key(&self) -> Result<AnyPublicKey, Error> {
-        Ok(AnyPublicKey::from_spki_der(self.frame()?.spki)?)
+        Ok(AnyPublicKey::from_spki_der(&self.der[self.spki.clone()])?)
     }
 
     /// Every name requested as a `subjectAltName`, of whatever form and in order,
@@ -232,43 +246,42 @@ impl CertificationRequest {
     /// critical. [`extension_requests`](Self::extension_requests) gives the
     /// encoded value then.
     pub fn requested_alt_names(&self) -> Result<Vec<GeneralName>, Error> {
-        // All of the request is read first, so that no error about a name hides a
-        // second `subjectAltName` after this one.
-        let names = self.frame()?.extensions.get(oid::SUBJECT_ALT_NAME);
-        names.map_or(Ok(Vec::new()), |names| parse_general_names(names.value))
+        let names = self.extensions.iter();
+        let names = names.filter(|extension| extension.oid == oid::SUBJECT_ALT_NAME);
+        // There is one at most.
+        names
+            .map(|names| parse_general_names(&names.value))
+            .next()
+            .unwrap_or(Ok(Vec::new()))
     }
 
     /// Returns every v3 extension this CSR requests via its
     /// `extensionRequest` PKCS#9 attribute, in order. An empty list if the
     /// CSR has no extension request.
-    pub fn extension_requests(&self) -> Result<Vec<Extension>, Error> {
-        let requested = self.frame()?.extensions;
-        Ok(requested.iter().map(Extension::from).collect())
+    pub fn extension_requests(&self) -> &[Extension] {
+        &self.extensions
     }
 
     /// The OID of the request's `signatureAlgorithm` field, parameters
     /// ignored; see [`signature_algorithm`](Self::signature_algorithm).
-    pub fn signature_algorithm_oid(&self) -> Result<Oid<'_>, Error> {
-        Ok(self.frame()?.signed.raw_algorithm().oid())
+    pub fn signature_algorithm_oid(&self) -> Oid<'_> {
+        self.signed.algorithm_oid()
     }
 
     /// The request's `signatureAlgorithm` - OID plus the parameters that
     /// select the verifier (the `RSASSA-PSS-params` of an `id-RSASSA-PSS`
     /// signature, RFC 4055 §3.1).
     pub fn signature_algorithm(&self) -> Result<super::SignatureAlgorithmIdentifier<'_>, Error> {
-        self.frame()?.signed.algorithm()
+        self.signed.algorithm()
     }
 
-    /// Verifies the request's self-signature against its own public key. One that is
-    /// malformed fails here as everywhere else, whatever its signature is worth.
+    /// Verifies the request's self-signature against its own public key.
     ///
     /// The public key parser applies its default RSA size limits. Verification
     /// imposes no further strength policy on the signature algorithm. A caller
     /// must separately decide which keys and algorithms to trust.
     pub fn verify_self_signed(&self) -> Result<(), Error> {
-        let request = self.frame()?;
-        let key = AnyPublicKey::from_spki_der(request.spki)?;
-        request.signed.verify(&key)
+        self.signed.within(&self.der).verify(&self.public_key()?)
     }
 }
 
@@ -304,7 +317,7 @@ mod tests {
         assert_eq!(parsed, csr);
 
         // Fields parse back, signature verifies.
-        assert_eq!(csr.subject().unwrap(), subject.to_name().unwrap());
+        assert_eq!(*csr.subject(), subject.to_name().unwrap());
         assert_eq!(
             csr.requested_alt_names().unwrap(),
             [dns("csr.example"), dns("www.csr.example")]
@@ -331,7 +344,7 @@ mod tests {
     }
 
     /// RFC 2986 §4.1: `version` is `v1(0)` and nothing else. A request whose
-    /// version octet is anything but 0 is Malformed from every field accessor.
+    /// version octet is anything but 0 is Malformed.
     #[test]
     fn csr_version_must_be_zero() {
         let key = ec_signer_key();
@@ -350,16 +363,9 @@ mod tests {
         assert_eq!(&der[off..off + 3], &[0x02, 0x01, 0x00]);
         let mut bad = der.clone();
         bad[off + 2] = 0x01;
-        let bad = CertificationRequest::from_der(bad).unwrap();
-        assert!(matches!(bad.subject(), Err(Error::Malformed)));
-        assert!(matches!(bad.public_key(), Err(Error::Malformed)));
-        assert!(matches!(bad.requested_alt_names(), Err(Error::Malformed)));
-        assert!(bad.verify_self_signed().is_err());
+        assert_eq!(CertificationRequest::from_der(bad), Err(Error::Malformed));
         // The untouched request still parses.
-        CertificationRequest::from_der(der)
-            .unwrap()
-            .subject()
-            .unwrap();
+        CertificationRequest::from_der(der).unwrap();
     }
 
     /// Length of a DER element's tag + length header, for a short- or
@@ -382,8 +388,11 @@ mod tests {
         )
         .unwrap();
         let mut der = csr.to_der().to_vec();
-        let idx = der.len() / 3;
-        der[idx] ^= 1;
+        // The last letter before the key is the common name, which can be any.
+        let spki = csr.public_key().unwrap().to_spki_der();
+        let start = der.windows(spki.len()).position(|w| w == spki).unwrap();
+        let common_name = der[..start].iter().rposition(|&byte| byte == b'x').unwrap();
+        der[common_name] = b'y';
         let bad = CertificationRequest::from_der(der).unwrap();
         assert!(bad.verify_self_signed().is_err());
     }
@@ -415,7 +424,7 @@ mod tests {
             [dns("ext-csr.example"), dns("alt.example")]
         );
         // The full extension list comes back, byte-for-byte, in order.
-        let got = csr.extension_requests().unwrap();
+        let got = csr.extension_requests();
         assert_eq!(got.len(), 4);
         assert_eq!(got[0].oid, oid::BASIC_CONSTRAINTS);
         assert_eq!(got[1].oid, oid::KEY_USAGE);
@@ -441,9 +450,8 @@ mod tests {
                 .collect();
             let name = DistinguishedName::common_name("many").to_name().unwrap();
             let signer = CertSigner::Ecdsa(&key);
-            let csr = CertificationRequest::sign(&signer, &name, &exts).unwrap();
-            let count = csr.extension_requests().map(|exts| exts.len());
-            assert_eq!(csr.requested_alt_names().err(), count.err());
+            let csr = CertificationRequest::from_der(sign(&signer, &name, &exts).unwrap());
+            let count = csr.map(|csr| csr.extension_requests().len());
             // Nobody signs what is refused, and for the same reason.
             let created = CertificationRequest::create_with_extensions(&signer, &name, &exts);
             assert_eq!(created.err(), count.err());
@@ -470,7 +478,7 @@ mod tests {
             value: alloc::vec![5, 0],
         });
         let csr = CertificationRequest::create_with_extensions(&signer, &name, &exts).unwrap();
-        assert_eq!(csr.extension_requests().unwrap(), exts);
+        assert_eq!(csr.extension_requests(), exts);
         exts[0] = exts[3].clone();
         assert_eq!(
             CertificationRequest::create_with_extensions(&signer, &name, &exts),
@@ -496,12 +504,9 @@ mod tests {
         };
         for first in [subject_alt_name(&[dns("a.example")]), foreign] {
             let exts = [first, second.clone()];
-            let csr = CertificationRequest::sign(&signer, &name, &exts).unwrap();
             // The signature is good, and no reason to go on.
-            assert_eq!(csr.verify_self_signed(), Err(Error::Malformed));
-            assert_eq!(csr.subject().err(), Some(Error::Malformed));
-            assert_eq!(csr.extension_requests(), Err(Error::Malformed));
-            assert_eq!(csr.requested_alt_names(), Err(Error::Malformed));
+            let der = sign(&signer, &name, &exts).unwrap();
+            assert_eq!(CertificationRequest::from_der(der), Err(Error::Malformed));
             assert_eq!(
                 CertificationRequest::create_with_extensions(&signer, &name, &exts),
                 Err(Error::Malformed)
@@ -609,7 +614,8 @@ mod tests {
             let exts = core::slice::from_ref(&ext);
             let created = CertificationRequest::create_with_extensions(&signer, &subject, exts);
             assert_eq!(created.is_ok(), signed, "{ext:02x?}");
-            let csr = CertificationRequest::sign(&signer, &subject, exts).unwrap();
+            let der = sign(&signer, &subject, exts).unwrap();
+            let csr = CertificationRequest::from_der(der).unwrap();
             assert_eq!(csr.requested_alt_names().err(), read, "{ext:02x?}");
             assert_eq!(
                 issue(&signer, &csr).err(),
@@ -623,8 +629,8 @@ mod tests {
         assert!(CertificationRequest::create(&signer, &blank, &hosts).is_err());
         let names = names_from_strings(&hosts, true).unwrap();
         let exts = [extension::subject_alt_name(&names)];
-        let csr = CertificationRequest::sign(&signer, &blank, &exts).unwrap();
-        assert_eq!(csr.subject().unwrap(), blank);
+        let csr = CertificationRequest::from_der(sign(&signer, &blank, &exts).unwrap()).unwrap();
+        assert_eq!(*csr.subject(), blank);
         assert_eq!(issue(&signer, &csr).err(), Some(Error::Malformed));
     }
 
@@ -642,7 +648,7 @@ mod tests {
         let san = subject_alt_name(&[GeneralName::Dns("strict.example".into())]);
         // Builds an unsigned CSR around a hand-made `Extension` (`critical`
         // slot and bytes after extnValue), `Extensions` tail and values-SET
-        // tail. The accessors do not verify the signature, so any will do.
+        // tail. No reader verifies the signature, so any will do.
         let build = |critical: &[u8], ext_tail: &[u8], exts_tail: &[u8], set_tail: &[u8]| {
             let mut ext_body = encode_oid(san.oid.as_oid());
             ext_body.extend_from_slice(critical);
@@ -664,46 +670,33 @@ mod tests {
             let der = encode_sequence(
                 &[cri, signer.algorithm_identifier(), encode_bit_string(&[1])].concat(),
             );
-            CertificationRequest::from_der(der).unwrap()
+            CertificationRequest::from_der(der)
         };
-        let clean = build(&[], &[], &[], &[]);
+        let clean = build(&[], &[], &[], &[]).unwrap();
         assert_eq!(
             clean.requested_alt_names().unwrap(),
             [dns("strict.example")]
         );
-        assert_eq!(
-            clean.extension_requests().unwrap(),
-            core::slice::from_ref(&san)
-        );
+        assert_eq!(clean.extension_requests(), core::slice::from_ref(&san));
         // Explicit `critical TRUE` is fine; an explicit FALSE encodes the
         // DEFAULT and is not DER.
         assert!(
             build(&encode_boolean(true), &[], &[], &[])
-                .extension_requests()
-                .unwrap()[0]
+                .unwrap()
+                .extension_requests()[0]
                 .critical
         );
-        assert!(matches!(
-            build(&encode_boolean(false), &[], &[], &[]).extension_requests(),
+        assert_eq!(
+            build(&encode_boolean(false), &[], &[], &[]),
             Err(Error::Malformed)
-        ));
-        // A NULL after extnValue inside the Extension SEQUENCE.
-        let junk = build(&[], &encode_null(), &[], &[]);
-        assert!(junk.extension_requests().is_err());
-        assert!(junk.requested_alt_names().is_err());
-        // Junk after the last Extension inside the Extensions SEQUENCE.
-        assert!(
-            build(&[], &[], &encode_null(), &[])
-                .extension_requests()
-                .is_err()
         );
+        // A NULL after extnValue inside the Extension SEQUENCE.
+        assert!(build(&[], &encode_null(), &[], &[]).is_err());
+        // Junk after the last Extension inside the Extensions SEQUENCE.
+        assert!(build(&[], &[], &encode_null(), &[]).is_err());
         // A second value in the SET: the attribute must hold exactly one
         // Extensions SEQUENCE.
-        assert!(
-            build(&[], &[], &[], &encode_sequence(&[]))
-                .extension_requests()
-                .is_err()
-        );
+        assert!(build(&[], &[], &[], &encode_sequence(&[])).is_err());
     }
 
     #[test]
@@ -720,11 +713,10 @@ mod tests {
                 ]
                 .concat(),
             );
-            let csr = CertificationRequest::from_der(encode_sequence(
+            CertificationRequest::from_der(encode_sequence(
                 &[cri, signer.algorithm_identifier(), encode_bit_string(&[1])].concat(),
             ))
-            .unwrap();
-            csr.extension_requests()
+            .map(|csr| csr.extension_requests().to_vec())
         };
         let attr = |id, values: &[u8]| {
             let id = OidBuf::from_arcs(&[1, 2, id]).unwrap();
@@ -781,9 +773,34 @@ mod tests {
         }
         let unusual = name("Ø").with_organization("Þórsmörk");
         assert_eq!(
-            create(&unusual).unwrap().subject().unwrap(),
+            *create(&unusual).unwrap().subject(),
             unusual.to_name().unwrap()
         );
+    }
+
+    /// A key or an algorithm that nobody here knows is a matter for whoever needs it.
+    #[test]
+    fn a_request_with_an_unknown_key_can_be_looked_at() {
+        let unknown = straumr_crypto::oid!(1, 3, 6, 1, 4, 1, 99_999, 1);
+        let algorithm = encode_sequence(&encode_oid(unknown));
+        let key = encode_sequence(&[algorithm.clone(), encode_bit_string(&[4, 5])].concat());
+        let name = DistinguishedName::common_name("x").to_name().unwrap();
+        let info = [
+            encode_integer(&[0]),
+            name.to_der().to_vec(),
+            key,
+            attributes(&[]),
+        ];
+        let der = [
+            encode_sequence(&info.concat()),
+            algorithm,
+            encode_bit_string(&[1]),
+        ];
+        let csr = CertificationRequest::from_der(encode_sequence(&der.concat())).unwrap();
+        assert_eq!(*csr.subject(), name);
+        assert_eq!(csr.signature_algorithm_oid(), unknown);
+        assert_eq!(csr.public_key().err(), Some(Error::UnsupportedAlgorithm));
+        assert_eq!(csr.verify_self_signed(), Err(Error::UnsupportedAlgorithm));
     }
 
     #[test]
@@ -795,7 +812,7 @@ mod tests {
             &[],
         )
         .unwrap();
-        assert!(csr.extension_requests().unwrap().is_empty());
+        assert!(csr.extension_requests().is_empty());
     }
 
     /// A CSR self-signed with `id-RSASSA-PSS` carries its `RSASSA-PSS-params`
@@ -822,7 +839,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                csr.signature_algorithm_oid().unwrap(),
+                csr.signature_algorithm_oid(),
                 straumr_crypto::algorithm_oid::ID_RSASSA_PSS
             );
             assert_eq!(
@@ -907,7 +924,7 @@ mod tests {
             Certificate::issue_from_csr(&signer, &issuer, &request, &validity, 7, false).unwrap();
         assert_eq!(cert.subject_der().unwrap(), subject);
         // Whoever authorizes the request sees all three.
-        let requested = request.subject().unwrap();
+        let requested = request.subject();
         let listed: Vec<_> = requested.attributes().map(|a| a.value()).collect();
         let text = |s: &str| crate::x509::NameValue::Text(s.into());
         assert_eq!(listed, [text("North"), text("Oslo"), text("Operations")]);

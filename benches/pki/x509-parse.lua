@@ -14,7 +14,7 @@
 --                                        walks the certificate anew
 --   crl                                  a list of 5,000 entries with reasons: the
 --                                        checks of from_der, then entries()
---   ocsp, ocsp-delegated                 status, time, algorithm and responses. The
+--   ocsp, ocsp-delegated                 time, algorithm and responses. The
 --                                        second has a responder's certificate,
 --                                        which is decoded strictly
 --

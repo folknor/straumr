@@ -454,6 +454,16 @@ pub(crate) enum SignatureRefusal {
     DisallowedKey,
 }
 
+impl From<SignatureRefusal> for Error {
+    fn from(refusal: SignatureRefusal) -> Self {
+        match refusal {
+            SignatureRefusal::UnsupportedAlgorithm => Self::UnsupportedAlgorithm,
+            SignatureRefusal::DisallowedAlgorithm => Self::DisallowedAlgorithm,
+            SignatureRefusal::DisallowedKey => Self::DisallowedKey,
+        }
+    }
+}
+
 impl SignaturePolicy {
     /// Resolve the signature with the actual issuer key (including PSS
     /// restrictions) before consulting the certificate-path policy.
@@ -705,7 +715,7 @@ mod policy {
         /// `min_rsa_bits` (and never fewer than [`RsaPolicy::LEGACY`]'s floor,
         /// the smallest key any parser here reads) and at most
         /// [`MAX_RSA_BITS`](Self::MAX_RSA_BITS). Anything else
-        /// is [`Error::UnsupportedAlgorithm`].
+        /// is [`Error::DisallowedKey`].
         pub fn admit_key(&self, usage: Use, key: &AnyPublicKey) -> Result<(), Error> {
             let signs = self.permitted.iter().any(|&(id, permitted)| {
                 permitted == usage
@@ -715,7 +725,7 @@ mod policy {
             if signs && self.admits_size(key) {
                 Ok(())
             } else {
-                Err(Error::UnsupportedAlgorithm)
+                Err(Error::DisallowedKey)
             }
         }
 
@@ -1359,7 +1369,7 @@ mod tests {
         let x25519 = AnyPublicKey::X25519(straumr_crypto::ec::X25519PublicKey::from_bytes([9; 32]));
         assert_eq!(
             policy.admit_key(Use::Chain, &x25519),
-            Err(Error::UnsupportedAlgorithm)
+            Err(Error::DisallowedKey)
         );
         // An Ed25519 SubjectPublicKeyInfo names no key this crate has.
         let ed25519 = straumr_crypto::der::encode_sequence(

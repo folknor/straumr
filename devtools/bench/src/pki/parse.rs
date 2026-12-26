@@ -96,10 +96,9 @@ fn ocsp(der: &[u8]) -> Result<usize, Failure> {
 }
 
 fn read_response(response: &OcspResponse) -> Result<usize, Failure> {
-    black_box(response.response_status().map_err(failed)?);
-    black_box(response.produced_at().map_err(failed)?);
+    black_box(response.produced_at());
     black_box(response.signature_algorithm().map_err(failed)?);
-    Ok(black_box(response.responses().map_err(failed)?).len())
+    Ok(black_box(response.responses()).len())
 }
 
 /// The same, and the certificate that the responder sent along.

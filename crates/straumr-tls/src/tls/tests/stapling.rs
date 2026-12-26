@@ -9,8 +9,8 @@ use crate::tls::{
     ServerConfig, SigningKey,
 };
 use crate::x509::{
-    CertSigner, Certificate, DistinguishedName, Extension, GeneralName, OcspResponseBuilder, Time,
-    extension,
+    CertSigner, Certificate, DistinguishedName, Extension, GeneralName, OcspError,
+    OcspResponseBuilder, Time, extension,
 };
 use alloc::{sync::Arc, vec, vec::Vec};
 use straumr_crypto::ec::BoxedEcdsaPrivateKey;
@@ -171,8 +171,13 @@ fn a_staple_on_an_issuer_is_judged_like_one_on_the_leaf() {
     let chain = vec![leaf.to_der().to_vec(), middle.der()];
     let good = middle.says(&leaf, Says::Good);
     let invalid = |check| Err(unreliable(check, 1, 1));
-    let unreadable =
-        |error: straumr_crypto::der::Error| invalid(OcspCheckError::X509(error.into()));
+    let unreadable = |error: OcspError| {
+        Err(stapled(
+            Reason::OcspResponse(OcspRefusal::Response(error)),
+            1,
+            1,
+        ))
+    };
     for (what, staple, expected) in [
         ("none", None, Ok(())),
         ("good", root.says(&middle.cert, Says::Good), Ok(())),
@@ -189,18 +194,18 @@ fn a_staple_on_an_issuer_is_judged_like_one_on_the_leaf() {
         (
             "garbage",
             Some(vec![0x30, 0]),
-            unreadable(straumr_crypto::der::Error::Truncated),
+            unreadable(straumr_crypto::der::Error::Truncated.into()),
         ),
         (
             "no DER at all",
             Some(vec![0]),
-            unreadable(straumr_crypto::der::Error::Malformed),
+            unreadable(straumr_crypto::der::Error::Malformed.into()),
         ),
         (
             "no status",
             Some(vec![0x30, 3, 0x0a, 1, 3]),
-            invalid(OcspCheckError::Unsuccessful(
-                crate::x509::OcspResponseStatus::TryLater,
+            unreadable(OcspError::Unsuccessful(
+                crate::x509::OcspErrorStatus::TryLater,
             )),
         ),
         (
@@ -474,6 +479,10 @@ fn a_staple_on_a_pinned_leaf_needs_its_ca() {
         let reason = Reason::OcspResponse(OcspRefusal::NoIssuer);
         Err(stapled(reason, 0, 0))
     };
+    let unusable = |error| {
+        let reason = Reason::OcspResponse(OcspRefusal::Response(error));
+        Err(stapled(reason, 0, 0))
+    };
     for (staple, pinned, through_ca) in [
         (None, Ok(()), Ok(())),
         (ca.says(&leaf, Says::Good), nobody(), Ok(())),
@@ -487,6 +496,19 @@ fn a_staple_on_a_pinned_leaf_needs_its_ca() {
             Some(by_itself),
             nobody(),
             Err(unreliable(OcspCheckError::ResponderId, 0, 0)),
+        ),
+        // Nor is it the pin's affair that there is nothing to judge.
+        (
+            Some(vec![0x30, 0]),
+            nobody(),
+            unusable(straumr_crypto::der::Error::Truncated.into()),
+        ),
+        (
+            Some(vec![0x30, 3, 0x0a, 1, 3]),
+            nobody(),
+            unusable(OcspError::Unsuccessful(
+                crate::x509::OcspErrorStatus::TryLater,
+            )),
         ),
     ] {
         let server = server(vec![der.clone()], &key, vec![staple]);

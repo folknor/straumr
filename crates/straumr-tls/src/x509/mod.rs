@@ -64,9 +64,9 @@ pub use name_constraints::{
     NameConstraints, NameSubtrees,
 };
 pub use ocsp::{
-    OcspCertStatus, OcspCheckOptions, OcspHash, OcspRequest, OcspRequestBuilder, OcspResponse,
-    OcspResponseBuilder, OcspResponseStatus, OcspSigner, OcspSingleResponse, PreparedOcsp,
-    VerifiedStaple,
+    OcspCertStatus, OcspCheckOptions, OcspError, OcspErrorStatus, OcspHash, OcspRequest,
+    OcspRequestBuilder, OcspResponse, OcspResponseBuilder, OcspResponseType, OcspSigner,
+    OcspSingleResponse, PreparedOcsp, VerifiedStaple,
 };
 pub use sct::{CheckedScts, CtLog, CtLogError, ListedSct, MAX_SCTS, Sct, SctVerification};
 pub use serial::SerialNumber;
@@ -74,6 +74,7 @@ pub use sigalg::{SignatureAlgorithmIdentifier, SignatureParams};
 pub use signer::{CertSigner, SignatureAlgId};
 pub use time::{Time, Validity};
 
+use alloc::sync::Arc;
 use straumr_crypto::der::{Oid, OidBuf};
 
 /// Errors from X.509 encoding, parsing, and verification.
@@ -91,8 +92,15 @@ pub enum Error {
     /// Key generation, nonce generation or signing failed to obtain randomness
     /// or exhausted its retries.
     Entropy(straumr_crypto::rng::RngError),
-    /// The certificate uses an algorithm this implementation does not support.
+    /// An algorithm or a kind of key that this crate does not support, or an algorithm that
+    /// does not go with the key.
     UnsupportedAlgorithm,
+    /// The [`SignaturePolicy`](crate::signature_registry::SignaturePolicy) does not permit
+    /// this signature algorithm. The signature was not checked.
+    DisallowedAlgorithm,
+    /// The [`SignaturePolicy`](crate::signature_registry::SignaturePolicy) does not permit a
+    /// key of this kind or size. No signature was checked with it.
+    DisallowedKey,
     /// A structural problem in the certificate.
     Malformed,
     /// It has more entries of a kind than this crate reads, which says nothing
@@ -104,8 +112,6 @@ pub enum Error {
     /// as in a critical `subjectAltName`. That says nothing about whether the rest
     /// is sound either.
     UnsupportedName,
-    /// A signature failed verification.
-    Verification,
 }
 
 /// A bound on what this crate reads of one certificate, request, CRL or list of SCTs.
@@ -161,6 +167,10 @@ impl core::fmt::Display for Error {
             Error::Rsa(_) => f.write_str("an RSA key or signature cannot be used"),
             Error::MlDsa(_) => f.write_str("an ML-DSA signature cannot be used"),
             Error::UnsupportedAlgorithm => f.write_str("unsupported X.509 algorithm"),
+            Error::DisallowedAlgorithm => {
+                f.write_str("the signature policy does not permit the signature algorithm")
+            }
+            Error::DisallowedKey => f.write_str("the signature policy does not permit the key"),
             Error::Malformed => f.write_str("malformed X.509 structure"),
             Error::LimitExceeded(limit) => f.write_str(match limit {
                 ParseLimit::Extensions => "more X.509 extensions than are read",
@@ -171,7 +181,6 @@ impl core::fmt::Display for Error {
             Error::UnsupportedName => {
                 f.write_str("a name is of a form, or has a type of value, that is not supported")
             }
-            Error::Verification => f.write_str("X.509 signature verification failed"),
         }
     }
 }
@@ -195,12 +204,21 @@ mod mldsa_tests;
 #[cfg(test)]
 mod structure_tests;
 
-/// The extension a certificate or a CRL was refused for. In a certificate it
-/// is always a critical one; [`CrlError`] says which others a CRL is refused
+/// The extension a certificate, a CRL or an OCSP response was refused for. It
+/// is always a critical one, but for a CRL: [`CrlError`] says which others that is refused
 /// for. Inspect its identifier explicitly: peer-supplied identifiers are excluded
 /// from diagnostic formatting.
+///
+/// Clones share the identifier, which can be as long as what the peer sent, and a search for
+/// a path keeps a refusal for every issuer it tried.
 #[derive(Clone, PartialEq, Eq)]
-pub struct UnsupportedExtension(OidBuf);
+pub struct UnsupportedExtension(Arc<OidBuf>);
+
+impl From<Oid<'_>> for UnsupportedExtension {
+    fn from(id: Oid<'_>) -> Self {
+        Self(Arc::new(id.into()))
+    }
+}
 
 impl UnsupportedExtension {
     /// Its object identifier.
@@ -239,7 +257,7 @@ impl cert::CaRole {
     ) -> Result<(), UnsupportedExtension> {
         for &id in &cert.critical {
             if !self.recognizes_critical(id) {
-                return Err(UnsupportedExtension(id.into()));
+                return Err(id.into());
             }
         }
         Ok(())

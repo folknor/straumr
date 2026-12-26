@@ -2,8 +2,10 @@
 //! algorithm, signature }` (the `SIGNED` of RFC 5280 §4.1.1, §5.1.1, RFC 2986 §4.2 and RFC
 //! 6960 §4.2.1). It is read here and nowhere else.
 
-use super::{Error, SignatureAlgorithmIdentifier};
-use straumr_crypto::der::{AlgorithmIdentifier, Reader};
+use super::{Error, SignatureAlgorithmIdentifier, SignatureParams};
+use crate::signature_registry::{self, SignaturePolicy};
+use core::ops::Range;
+use straumr_crypto::der::{AlgorithmIdentifier, Oid, OidBuf, Reader};
 use straumr_crypto::keys::AnyPublicKey;
 
 /// The three fields, each framed as what it is.
@@ -79,9 +81,114 @@ impl<'a> Signed<'a> {
         self.0.signature
     }
 
-    /// Verifies the signature by `key`. No strength is asked for: whoever has a policy
-    /// checks that before.
-    pub(crate) fn verify(self, key: &AnyPublicKey) -> Result<(), Error> {
-        crate::signature_registry::verify(key, &self.algorithm()?, self.0.tbs, self.0.signature)
+    pub(crate) fn evidence(self) -> Evidence<'a> {
+        Evidence {
+            algorithm: self.algorithm(),
+            tbs: self.0.tbs,
+            signature: self.0.signature,
+        }
+    }
+}
+
+/// A [`Signed`] for whoever keeps the DER it was read out of: where the parts lie in that,
+/// and the algorithm, read once.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct KeptSignature {
+    tbs: Range<usize>,
+    signature: Range<usize>,
+    algorithm_oid: OidBuf,
+    /// The parameters that go with it, or why there is no verifying such a signature. An
+    /// object with an algorithm that nobody here knows can be looked at all the same.
+    params: Result<SignatureParams, Error>,
+}
+
+impl KeptSignature {
+    /// `signed` was read out of `whole`.
+    pub(crate) fn of(whole: &[u8], signed: Signed<'_>) -> Self {
+        Self {
+            tbs: place(whole, signed.tbs()),
+            signature: place(whole, signed.signature()),
+            algorithm_oid: signed.raw_algorithm().oid().into(),
+            params: signed.algorithm().map(|algorithm| algorithm.params()),
+        }
+    }
+
+    pub(crate) fn algorithm_oid(&self) -> Oid<'_> {
+        self.algorithm_oid.as_oid()
+    }
+
+    pub(crate) fn algorithm(&self) -> Result<SignatureAlgorithmIdentifier<'_>, Error> {
+        let params = self.params?;
+        Ok(SignatureAlgorithmIdentifier::from_parts(
+            self.algorithm_oid(),
+            params,
+        ))
+    }
+
+    /// What there is to verify, in the same `whole` as [`of`](Self::of) had.
+    pub(crate) fn within<'a>(&'a self, whole: &'a [u8]) -> Evidence<'a> {
+        Evidence {
+            algorithm: self.algorithm(),
+            tbs: &whole[self.tbs.clone()],
+            signature: &whole[self.signature.clone()],
+        }
+    }
+}
+
+/// Where `part` lies in `whole`, which it was read out of.
+pub(crate) fn place(whole: &[u8], part: &[u8]) -> Range<usize> {
+    // One that is empty can come from elsewhere.
+    if part.is_empty() {
+        return 0..0;
+    }
+    let start = part.as_ptr() as usize - whole.as_ptr() as usize;
+    start..start + part.len()
+}
+
+/// A signature with what it is over. Certificates, requests, CRLs and OCSP responses are all
+/// verified here.
+#[derive(Clone, Copy)]
+pub(crate) struct Evidence<'a> {
+    algorithm: Result<SignatureAlgorithmIdentifier<'a>, Error>,
+    tbs: &'a [u8],
+    signature: &'a [u8],
+}
+
+impl Evidence<'_> {
+    /// Verifies the signature by `key`. No strength is asked for.
+    pub(crate) fn verify(&self, key: &AnyPublicKey) -> Result<(), Error> {
+        signature_registry::verify(key, &self.algorithm?, self.tbs, self.signature)
+    }
+
+    /// The same if `policy` permits such a signature by such a key.
+    pub(crate) fn verify_with_policy(
+        &self,
+        key: &AnyPublicKey,
+        policy: &SignaturePolicy,
+    ) -> Result<(), Unverified> {
+        let algorithm = self.algorithm.map_err(Unverified::Unchecked)?;
+        policy
+            .check_chain_signature(key, &algorithm)
+            .map_err(|refusal| Unverified::Unchecked(refusal.into()))?;
+        self.verify(key).map_err(Unverified::Failed)
+    }
+}
+
+/// Why a signature does not count. "Could not check" is not "refused", and the error alone
+/// does not tell: a key of another kind than the algorithm is `UnsupportedAlgorithm` too, and
+/// once the policy has passed the two, that means that the signature is not by this key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unverified {
+    /// Nobody here verifies such a signature, or the policy does not permit it.
+    Unchecked(Error),
+    /// It is not a signature of this by the key.
+    Failed(Error),
+}
+
+impl From<Unverified> for Error {
+    fn from(error: Unverified) -> Self {
+        match error {
+            Unverified::Unchecked(error) | Unverified::Failed(error) => error,
+        }
     }
 }

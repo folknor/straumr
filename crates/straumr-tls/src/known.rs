@@ -26,6 +26,7 @@ pub fn known<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
         x509::Error,
         x509::CrlError,
         x509::CtLogError,
+        x509::OcspError,
         x509::ocsp::OcspCheckError,
         crate::InvalidFingerprint,
         #[cfg(any(feature = "tokio", feature = "futures-io"))]

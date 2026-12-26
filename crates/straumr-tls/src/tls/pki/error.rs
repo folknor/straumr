@@ -1,7 +1,7 @@
 //! Why a certificate is refused, from the check that found it out to the
 //! public error: through branch selection and signature memoization.
 use crate::signature_registry::SignatureRefusal;
-use crate::x509::{KeyUsageBit, UnsupportedExtension, ocsp::OcspCheckError};
+use crate::x509::{KeyUsageBit, OcspError, UnsupportedExtension, ocsp::OcspCheckError};
 use alloc::boxed::Box;
 use straumr_diagnostics::{CertificateRejection, CrlRejection};
 
@@ -172,7 +172,10 @@ pub enum CertificateReason {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum OcspRefusal {
-    /// It is unreadable, not authentic, out of date or about something else.
+    /// It is none that says anything: it cannot be read, or the responder gave an error in
+    /// place of a status.
+    Response(OcspError),
+    /// It is not authentic, out of date or about something else.
     Check(OcspCheckError),
     /// The certificate of the responder that signed it is itself refused.
     Responder(Box<CertificateReason>),
@@ -186,6 +189,7 @@ pub enum OcspRefusal {
 impl core::fmt::Display for OcspRefusal {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
+            Self::Response(_) => "the stapled OCSP response cannot be used",
             Self::Check(_) => "the stapled OCSP response cannot be relied on",
             Self::Responder(_) => "the certificate of the OCSP responder is refused",
             Self::StatusUnknown => "the OCSP responder does not know the certificate",
@@ -197,6 +201,7 @@ impl core::fmt::Display for OcspRefusal {
 impl core::error::Error for OcspRefusal {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
+            Self::Response(cause) => Some(cause),
             Self::Check(cause) => Some(cause),
             Self::Responder(reason) => Some(&**reason),
             Self::StatusUnknown | Self::NoIssuer => None,
@@ -309,9 +314,9 @@ impl CertificateReason {
         use crate::x509::Error;
         use straumr_crypto::rsa;
         match error {
-            Error::Rsa(rsa::Error::ModulusBits { .. }) | Error::UnsupportedAlgorithm => {
-                Self::DisallowedKey
-            }
+            Error::Rsa(rsa::Error::ModulusBits { .. })
+            | Error::UnsupportedAlgorithm
+            | Error::DisallowedKey => Self::DisallowedKey,
             error => Self::Malformed(Some(error)),
         }
     }

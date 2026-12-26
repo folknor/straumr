@@ -38,12 +38,12 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use super::extension::{ExtensionRef, Extensions};
-use super::signed::{Envelope, Signed};
+use super::signed::{Envelope, KeptSignature, Signed, place};
 use super::time::read_time;
 use super::{
-    CertSigner, Error, Name, SerialNumber, SignatureAlgId, SignatureParams, Time, ToName,
-    UnsupportedExtension, oid,
+    CertSigner, Error, Name, SerialNumber, SignatureAlgId, Time, ToName, UnsupportedExtension, oid,
 };
+use crate::signature_registry::SignaturePolicy;
 use straumr_crypto::der::{
     AlgorithmIdentifier, Oid, OidBuf, Reader, encode_bit_string, encode_context, encode_integer,
     encode_sequence, pem_decode, pem_encode, tag,
@@ -188,15 +188,10 @@ struct Listed {
     issuer: Name,
     this_update: Time,
     next_update: Option<Time>,
-    algorithm_oid: OidBuf,
-    /// The parameters that go with it, or why there is no verifying such a signature.
-    algorithm: Result<SignatureParams, Error>,
+    signed: KeptSignature,
     number: Result<Option<Vec<u8>>, Error>,
     der: Vec<u8>,
-    /// Where in `der` the `TBSCertList` lies, the bits of the signature, and the contents of
-    /// `revokedCertificates`.
-    tbs: Range<usize>,
-    signature: Range<usize>,
+    /// Where in `der` the contents of `revokedCertificates` lie.
     entries: Range<usize>,
     /// Where each listed serial's magnitude lies in `der`, sorted by the
     /// magnitude's bytes, so a lookup is a binary search.
@@ -542,9 +537,7 @@ impl<'a> Entry<'a> {
             if id == oid::CERTIFICATE_ISSUER {
                 // Indirect CRLs are not supported; refuse the entry
                 // rather than mis-attribute it to the CRL issuer.
-                return Err(CrlError::UnsupportedEntryExtension(UnsupportedExtension(
-                    id.into(),
-                )));
+                return Err(CrlError::UnsupportedEntryExtension(id.into()));
             } else if id == oid::CRL_REASON_CODE || id == oid::INVALIDITY_DATE {
                 // RFC 5280 §§5.3.1, 5.3.2: these are non-critical. The date is a hint.
                 if critical {
@@ -559,9 +552,7 @@ impl<'a> Entry<'a> {
             } else if critical {
                 // RFC 5280 §5.3: an unrecognized *critical* entry
                 // extension MUST cause rejection. Fail closed.
-                return Err(CrlError::UnsupportedEntryExtension(UnsupportedExtension(
-                    id.into(),
-                )));
+                return Err(CrlError::UnsupportedEntryExtension(id.into()));
             }
             // Unrecognized non-critical entry extensions: ignored.
         }
@@ -617,9 +608,7 @@ fn read_crl_extensions(
             // as a critical one: honouring a CRL scoped
             // `onlyContainsCACerts` as if it covered end-entity certs
             // turns a legitimately absent serial into "not revoked".
-            return Err(CrlError::UnsupportedExtension(UnsupportedExtension(
-                id.into(),
-            )));
+            return Err(CrlError::UnsupportedExtension(id.into()));
         } else if id == oid::CRL_NUMBER || id == oid::AUTHORITY_KEY_IDENTIFIER {
             // Recognized informational extensions. RFC 5280 mandates these
             // be non-critical; a critical instance is malformed.
@@ -634,9 +623,7 @@ fn read_crl_extensions(
         } else if critical {
             // RFC 5280 §5.2: an unrecognized critical extension MUST cause
             // the CRL to be rejected.
-            return Err(CrlError::UnsupportedExtension(UnsupportedExtension(
-                id.into(),
-            )));
+            return Err(CrlError::UnsupportedExtension(id.into()));
         }
         // Unrecognized non-critical extensions are ignored.
     }
@@ -648,16 +635,6 @@ fn read_number(value: &[u8]) -> Result<Vec<u8>, Error> {
     let n = r.read_unsigned_integer_bytes()?;
     r.finish()?;
     Ok(SerialNumber::without_sign_pad(n).to_vec())
-}
-
-/// Where `part` lies in `whole`, which it was read out of.
-fn place(whole: &[u8], part: &[u8]) -> Range<usize> {
-    // One that is empty can come from elsewhere.
-    if part.is_empty() {
-        return 0..0;
-    }
-    let start = part.as_ptr() as usize - whole.as_ptr() as usize;
-    start..start + part.len()
 }
 
 impl CertificateRevocationList {
@@ -699,11 +676,8 @@ impl CertificateRevocationList {
             issuer,
             this_update,
             next_update,
-            algorithm_oid: signed.raw_algorithm().oid().into(),
-            algorithm: signed.algorithm().map(|algorithm| algorithm.params()),
+            signed: KeptSignature::of(&der, signed),
             number,
-            tbs: place(&der, signed.tbs()),
-            signature: place(&der, signed.signature()),
             entries: place(&der, entries),
             serials: serials.iter().map(|serial| place(&der, serial)).collect(),
             der,
@@ -747,18 +721,14 @@ impl CertificateRevocationList {
     /// The OID of the CRL's outer `signatureAlgorithm` field,
     /// parameters ignored; see [`signature_algorithm`](Self::signature_algorithm).
     pub fn signature_algorithm_oid(&self) -> Oid<'_> {
-        self.0.algorithm_oid.as_oid()
+        self.0.signed.algorithm_oid()
     }
 
     /// The CRL's outer `signatureAlgorithm` - OID plus the parameters that
     /// select the verifier (the `RSASSA-PSS-params` of an `id-RSASSA-PSS`
     /// signature, RFC 4055 §3.1).
     pub fn signature_algorithm(&self) -> Result<super::SignatureAlgorithmIdentifier<'_>, Error> {
-        let params = self.0.algorithm?;
-        Ok(super::SignatureAlgorithmIdentifier::from_parts(
-            self.signature_algorithm_oid(),
-            params,
-        ))
+        self.0.signed.algorithm()
     }
 
     /// Verifies the CRL signature against `issuer_key`, dispatching on the
@@ -766,21 +736,25 @@ impl CertificateRevocationList {
     /// inside, or there would be no such CRL.
     ///
     /// This checks the signature without a strength policy. The registry
-    /// includes RSA with SHA-1. Callers must apply their own algorithm and
-    /// key-size rules, as the TLS path does before checking the signature.
+    /// includes RSA with SHA-1. Use
+    /// [`verify_signature_with_policy`](Self::verify_signature_with_policy)
+    /// or apply your own algorithm and key-size rules.
     pub fn verify_signature_with(&self, issuer_key: &AnyPublicKey) -> Result<(), Error> {
-        let Listed {
-            der,
-            tbs,
-            signature,
-            ..
-        } = &*self.0;
-        crate::signature_registry::verify(
-            issuer_key,
-            &self.signature_algorithm()?,
-            &der[tbs.clone()],
-            &der[signature.clone()],
-        )
+        self.0.signed.within(&self.0.der).verify(issuer_key)
+    }
+
+    /// [`verify_signature_with`](Self::verify_signature_with) for what `policy` permits. A
+    /// signature or a key that it does not permit is [`Error::DisallowedAlgorithm`] or
+    /// [`Error::DisallowedKey`], and is not checked. This is about the signature alone: whether
+    /// the list is current and its issuer may sign one is for the caller, or for a
+    /// [`CrlStore`](crate::tls::CrlStore) in a verification.
+    pub fn verify_signature_with_policy(
+        &self,
+        issuer_key: &AnyPublicKey,
+        policy: &SignaturePolicy,
+    ) -> Result<(), Error> {
+        let signature = self.0.signed.within(&self.0.der);
+        Ok(signature.verify_with_policy(issuer_key, policy)?)
     }
 
     /// The `cRLNumber` extension value (RFC 5280 §5.2.3) as an unsigned
@@ -1078,6 +1052,35 @@ mod tests {
             crl.verify_signature_with(&CertSigner::Rsa(&key_b).public_key())
                 .is_err()
         );
+    }
+
+    /// What the policy does not permit is not checked, and says so. Whoever signed is another
+    /// question.
+    #[test]
+    fn a_policy_refuses_before_the_signature_is_checked() {
+        use crate::signature_registry::AlgorithmId;
+        let (key_a, key_b) = (rsa_a(), rsa_b());
+        let keys = [&key_a, &key_b].map(|key| CertSigner::Rsa(key).public_key());
+        let from = Time::utc(2026, 1, 1, 0, 0, 0);
+        let crl = CrlBuilder::new(&issuer_dn(), from, Time::utc(2099, 1, 1, 0, 0, 0))
+            .unwrap()
+            .sign(&CertSigner::Rsa(&key_a))
+            .unwrap();
+        let modern = SignaturePolicy::modern();
+        crl.verify_signature_with_policy(&keys[0], &modern).unwrap();
+        let not_by_it = crl.verify_signature_with_policy(&keys[1], &modern);
+        assert!(matches!(not_by_it, Err(Error::Rsa(_))), "{not_by_it:?}");
+        for (policy, refusal) in [
+            (
+                SignaturePolicy::empty().permit(AlgorithmId::EcdsaP384Sha384),
+                Error::DisallowedAlgorithm,
+            ),
+            (modern.with_min_rsa_bits(4096), Error::DisallowedKey),
+        ] {
+            for key in &keys {
+                assert_eq!(crl.verify_signature_with_policy(key, &policy), Err(refusal));
+            }
+        }
     }
 
     #[test]
@@ -1434,9 +1437,9 @@ mod tests {
         CertificateRevocationList::from_der(crl_der_with_splices(&[], &[], &[])).unwrap();
         assert_eq!(
             CertificateRevocationList::from_der(crl_der_with_splices(&[], &critical_unknown, &[])),
-            Err(CrlError::UnsupportedExtension(UnsupportedExtension(
+            Err(CrlError::UnsupportedExtension(
                 straumr_crypto::oid!(2, 5, 29, 99).into()
-            )))
+            ))
         );
 
         for (before, exts, after, what) in [
@@ -1477,9 +1480,9 @@ mod tests {
         ));
         assert_eq!(
             CertificateRevocationList::from_der(der),
-            Err(CrlError::UnsupportedExtension(UnsupportedExtension(
+            Err(CrlError::UnsupportedExtension(
                 straumr_crypto::oid!(2, 5, 29, 99).into()
-            )))
+            ))
         );
     }
 
@@ -1494,9 +1497,9 @@ mod tests {
         ));
         assert_eq!(
             CertificateRevocationList::from_der(der),
-            Err(CrlError::UnsupportedExtension(UnsupportedExtension(
+            Err(CrlError::UnsupportedExtension(
                 oid::DELTA_CRL_INDICATOR.into()
-            )))
+            ))
         );
     }
 
@@ -1507,9 +1510,9 @@ mod tests {
         let der = crl_der_with_extensions(&ext(straumr_crypto::oid!(2, 5, 29, 28), true, &idp));
         assert_eq!(
             CertificateRevocationList::from_der(der),
-            Err(CrlError::UnsupportedExtension(UnsupportedExtension(
+            Err(CrlError::UnsupportedExtension(
                 oid::ISSUING_DISTRIBUTION_POINT.into()
-            )))
+            ))
         );
     }
 
@@ -1525,9 +1528,9 @@ mod tests {
         let der = crl_der_with_extensions(&ext(straumr_crypto::oid!(2, 5, 29, 28), false, &idp));
         assert_eq!(
             CertificateRevocationList::from_der(der),
-            Err(CrlError::UnsupportedExtension(UnsupportedExtension(
+            Err(CrlError::UnsupportedExtension(
                 oid::ISSUING_DISTRIBUTION_POINT.into()
-            )))
+            ))
         );
     }
 
@@ -1619,7 +1622,7 @@ mod tests {
             let of = |critical| ext(id.as_oid(), critical, &[0x05, 0x00]);
             CertificateRevocationList::from_der(crl_der_with_extensions(&of(false))).unwrap();
             with_entry_extension(&of(false)).unwrap();
-            let refused = UnsupportedExtension(id.clone());
+            let refused = UnsupportedExtension::from(id.as_oid());
             assert_eq!(
                 CertificateRevocationList::from_der(crl_der_with_extensions(&of(true))),
                 Err(CrlError::UnsupportedExtension(refused.clone()))

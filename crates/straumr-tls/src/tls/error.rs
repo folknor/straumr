@@ -641,7 +641,9 @@ mod tests {
             Error::Truncated,
             Error::BadRecordMac,
             Error::FinishedInvalid,
-            Error::PeerSignatureInvalid(crate::x509::Error::Verification),
+            Error::PeerSignatureInvalid(crate::x509::Error::Rsa(
+                straumr_crypto::rsa::Error::Verification,
+            )),
         ] {
             assert_eq!(error.peer_alert(), None);
             assert!(!SaidByPeer::marks(&error), "{error:?}");
@@ -665,7 +667,9 @@ mod tests {
             (Error::ExtendedMasterSecretRequired, 40),
             (Error::FinishedInvalid, 51),
             (
-                Error::PeerSignatureInvalid(crate::x509::Error::Verification),
+                Error::PeerSignatureInvalid(crate::x509::Error::Rsa(
+                    straumr_crypto::rsa::Error::Verification,
+                )),
                 51,
             ),
             (Error::NoVerificationTime, 80),

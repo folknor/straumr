@@ -389,7 +389,7 @@ impl Certificate {
         &self,
         issuer: &straumr_crypto::keys::AnyPublicKey,
     ) -> Result<(), Error> {
-        self.consistent()?.signed()?.verify(issuer)
+        self.consistent()?.signed()?.evidence().verify(issuer)
     }
 
     /// [`verify_signature_with`](Self::verify_signature_with) behind a
@@ -400,7 +400,9 @@ impl Certificate {
     /// [`SignaturePolicy::admit_key`](crate::signature_registry::SignaturePolicy::admit_key)
     /// (under [`SignaturePolicy::modern`](crate::signature_registry::SignaturePolicy::modern):
     /// RSA of 2048 to 8192 bits, EC of at least 256-bit order).
-    /// A refused algorithm or key is [`Error::Verification`].
+    /// A refused algorithm or key is [`Error::DisallowedAlgorithm`] or
+    /// [`Error::DisallowedKey`], and the signature is not checked then. An empty signature, and
+    /// one with another algorithm inside than outside, is [`Error::Malformed`] before that.
     ///
     /// This is how a caller outside TLS opts in to legacy keys: read the issuer key with
     /// [`SignaturePolicy::key_from_spki`](crate::signature_registry::SignaturePolicy::key_from_spki)
@@ -411,11 +413,8 @@ impl Certificate {
         issuer: &straumr_crypto::keys::AnyPublicKey,
         policy: &crate::signature_registry::SignaturePolicy,
     ) -> Result<(), Error> {
-        let alg = self.signature_algorithm()?;
-        policy
-            .check_chain_signature(issuer, &alg)
-            .map_err(|_| Error::Verification)?;
-        self.verify_signature_with(issuer)
+        let signature = self.consistent()?.signed()?.evidence();
+        Ok(signature.verify_with_policy(issuer, policy)?)
     }
 
     /// The OID of the certificate's outer `signatureAlgorithm` field,
@@ -1441,6 +1440,12 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
             cert.verify_signature_with(&pub_key),
             Err(Error::Malformed)
         ));
+        // This policy does not have the outer one, and that is not what is wrong.
+        let modern = crate::signature_registry::SignaturePolicy::modern();
+        assert_eq!(
+            cert.verify_signature_with_policy(&pub_key, &modern),
+            Err(Error::Malformed)
+        );
         assert_eq!(cert.check_well_formed(), Err(Error::Malformed));
     }
 
@@ -3572,7 +3577,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         ] {
             assert_eq!(
                 cert.verify_signature_with_policy(&key, &policy),
-                Err(Error::Verification)
+                Err(Error::DisallowedKey)
             );
         }
         let legacy = SignaturePolicy::modern().with_min_rsa_bits(512);
@@ -3587,7 +3592,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
             SignaturePolicy::modern()
                 .key_from_spki(crate::signature_registry::Use::Chain, spki)
                 .err(),
-            Some(Error::UnsupportedAlgorithm)
+            Some(Error::DisallowedKey)
         );
 
         // A policy that does not whitelist the algorithm still refuses it,
@@ -3597,7 +3602,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
             .with_min_rsa_bits(512);
         assert_eq!(
             cert.verify_signature_with_policy(&key, &narrow),
-            Err(Error::Verification)
+            Err(Error::DisallowedAlgorithm)
         );
         // A different key never verifies.
         let other = Certificate::self_signed(

@@ -22,12 +22,14 @@ use crate::x509::{
     KeyPurpose, KeyUsage, VerifiedStaple,
     cert::{CaRole, CertFields, ParsedCert},
     limits::VERIFY_LIMITS,
-    ocsp::{Basic, Embedded, OcspCheckError},
+    ocsp::{Embedded, OcspCheckError},
 };
 use straumr_crypto::keys::AnyPublicKey;
 
 use crate::signature_registry::{SignaturePolicy, Use};
-use crate::x509::{Certificate, OcspCertStatus, OcspCheckOptions, OcspResponse, OcspSigner, Time};
+use crate::x509::{
+    Certificate, OcspCertStatus, OcspCheckOptions, OcspError, OcspResponse, OcspSigner, Time,
+};
 use alloc::boxed::Box;
 
 impl OcspResponse {
@@ -149,13 +151,12 @@ impl OcspResponse {
             left = left.checked_sub(1).ok_or(OcspCheckError::SignatureLimit)?;
             Ok(())
         };
-        let response = self.basic()?;
         let mut signer = Err(OcspCheckError::ResponderId);
-        for candidate in response.signers(&[issuer_name_der, issuer_name], issuer_spki_der)? {
+        for candidate in self.signers(&[issuer_name_der, issuer_name], issuer_spki_der)? {
             signer = issuer_usage(&issuer_key, usage, candidate.is_some())
                 .and_then(|()| {
                     authenticate(
-                        &response,
+                        self,
                         candidate,
                         issuer_name_der,
                         &issuer_key,
@@ -173,7 +174,7 @@ impl OcspResponse {
         }
         let signer = signer?;
         let serial = leaf.serial_number()?;
-        let status = response.checked_status(&serial, issuer_name, issuer_spki_der, opts)?;
+        let status = self.checked_status(&serial, issuer_name, issuer_spki_der, opts)?;
         Ok(VerifiedStaple { status, signer })
     }
 
@@ -210,7 +211,7 @@ impl OcspResponse {
     }
 }
 
-/// Whether `signer`, one of [`Basic::signers`], signed the response: the
+/// Whether `signer`, one of [`OcspResponse::signers`], signed the response: the
 /// issuer itself (`None`), or a responder it certified for that, whose
 /// certificate is returned. Both the `BasicOCSPResponse` signature and the
 /// responder certificate's are gated by the policy. `charge` is asked
@@ -219,7 +220,7 @@ impl OcspResponse {
 /// What the relying party thinks of the responder beyond that, its
 /// distrust and its revocation, is still to be asked.
 fn authenticate<'r, E: From<OcspCheckError>>(
-    response: &Basic<'_>,
+    response: &OcspResponse,
     signer: Option<Embedded<'r>>,
     issuer_name_der: &[u8],
     issuer_key: &AnyPublicKey,
@@ -229,7 +230,7 @@ fn authenticate<'r, E: From<OcspCheckError>>(
     let policy = opts.policy;
     let Some(embedded) = signer else {
         charge()?;
-        response.verify_with_policy(issuer_key, policy)?;
+        response.verify_signature_with_policy(issuer_key, policy)?;
         return Ok(None);
     };
     let ParsedCert {
@@ -247,12 +248,12 @@ fn authenticate<'r, E: From<OcspCheckError>>(
     charge()?;
     super::verify::verify_cert_against_issuer(&responder, issuer_key, policy).map_err(|err| {
         match err {
-            SignatureFault::Refused(_) => OcspCheckError::SignaturePolicy,
+            SignatureFault::Refused(refusal) => crate::x509::Error::from(refusal).into(),
             SignatureFault::Invalid => OcspCheckError::ResponderSignature,
         }
     })?;
     charge()?;
-    response.verify_with_policy(&responder_key, policy)?;
+    response.verify_signature_with_policy(&responder_key, policy)?;
     Ok(Some(responder))
 }
 
@@ -321,8 +322,8 @@ pub(super) struct Staple {
     /// Position in the peer's chain of the entry that carried it. It names the
     /// response, since one certificate can be sent twice.
     pub(super) entry: usize,
-    /// Why it cannot be read is kept until a path has to do with it.
-    pub(super) response: Result<OcspResponse, crate::x509::Error>,
+    /// Why it cannot be used is kept until a path has to do with it.
+    pub(super) response: Result<OcspResponse, OcspError>,
 }
 
 /// What a certificate of a path is checked against: the certificate or anchor
@@ -383,14 +384,13 @@ pub(super) fn check_staple(
     let response = staple
         .response
         .as_ref()
-        .map_err(|error| unreadable(*error))?;
+        .map_err(|error| Refused(OcspRefusal::Response(error.clone())))?;
     // No time, no freshness: only isolated tests search without one.
     let now = rules
         .time
         .instant()
         .ok_or_else(|| check(OcspCheckError::InvalidTime))?;
     let opts = OcspCheckOptions::new(rules.policy, now);
-    let response = response.basic()?;
     let judge = |signer: Option<Embedded<'_>>, work: &mut super::search::SignatureWork| {
         // The memo is by key. Two certificates for that key may authorize
         // different uses, so check this on every path outside the memo.
@@ -398,7 +398,7 @@ pub(super) fn check_staple(
         let candidate = signer.map(|cert| cert.index);
         work.authenticate_staple(staple.entry, candidate, issuer.key.digest(), |charge| {
             let issuer_key = issuer.key.key();
-            authenticate(&response, signer, issuer.name, issuer_key, &opts, charge).map(|_| ())
+            authenticate(response, signer, issuer.name, issuer_key, &opts, charge).map(|_| ())
         })?;
         let Some(embedded) = signer else {
             return Ok(());
@@ -1112,8 +1112,12 @@ mod ocsp_tests {
             list.sign(&CertSigner::Rsa(&p.root_key)).unwrap()
         };
         let try_later = [0x30, 3, 0x0a, 1, 3];
-        let unsuccessful = OcspCheckError::Unsuccessful(crate::x509::OcspResponseStatus::TryLater);
-        let refusal = stapled(Reason::OcspResponse(OcspRefusal::Check(unsuccessful)), 0, 0);
+        let unsuccessful = OcspError::Unsuccessful(crate::x509::OcspErrorStatus::TryLater);
+        let refusal = stapled(
+            Reason::OcspResponse(OcspRefusal::Response(unsuccessful)),
+            0,
+            0,
+        );
         // One is for the leaf.
         let fits = VERIFY_LIMITS.signatures - 1;
         for (count, expected) in [
