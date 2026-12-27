@@ -19,7 +19,8 @@ fn retry<T>(
 }
 
 impl PrivateKey {
-    /// Signs a message using pure ML-DSA with empty context. Always hedged.
+    /// Signs a message using pure ML-DSA with empty context. Always hedged. The
+    /// signature is not verified before it is returned.
     /// Returns the entropy error or [RngError::RetryLimitExceeded] on
     /// candidate or challenge sampler exhaustion.
     pub fn try_sign<R: RngCore + CryptoRng>(

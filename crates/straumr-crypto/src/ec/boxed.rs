@@ -219,6 +219,11 @@ impl BoxedEcdsaPrivateKey {
     /// digest wider than the order (e.g. SHA-512 on P-256) is truncated per
     /// SEC1 / FIPS 186-5.
     ///
+    /// Nothing random goes into it, and the result is returned as it was computed. A
+    /// computation that goes wrong can give a signature that is invalid, and such a one
+    /// can put the key at risk. To hold it back, check it with
+    /// [`verify_prehash`](BoxedEcPublicKey::verify_prehash).
+    ///
     /// # Security
     /// The caller owns the guarantee that `prehash` is a cryptographically
     /// strong digest of the intended, protocol-bound message. Signing
@@ -226,6 +231,10 @@ impl BoxedEcdsaPrivateKey {
     /// at the application layer. Prefer [`sign`](Self::sign) whenever the full
     /// message is available.
     pub fn sign_prehash<D: Digest>(&self, prehash: &[u8]) -> Result<BoxedEcdsaSignature, RngError> {
+        // No check, unlike for RSA, and no added randomness, unlike for ML-DSA: a decision,
+        // which `docs/security.md` states among the trade-offs. Randomness would be a
+        // policy that the caller names, never a consequence of there being a source: the
+        // same certificate comes out the same each time.
         let (r, s) = with_curve!(self.curve, |c| ecdsa::sign::<D, _, _>(c, &self.d, prehash))?;
         Ok(BoxedEcdsaSignature {
             curve: self.curve,

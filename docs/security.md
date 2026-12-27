@@ -420,6 +420,19 @@ the system comes through, `rustix`, `socket2`, `tokio`,
   `ClientPolicy::public()` prefers `X25519MLKEM768` and `P-384`, but still
   allows 256-bit key exchange (`X25519`, `P-256`) unless narrowed with
   `no_256_bit_key_exchange()` or `hybrid_only()`.
+- **Faults while signing (`straumr-crypto`, `straumr-tls`):** of the built-in
+  signing primitives, only RSA checks its result with the public key before it
+  returns it. A faulty RSA private operation can expose the private key. TLS
+  also verifies its own RSA handshake signatures. ECDSA derives its nonce from
+  the private key and the message digest (RFC 6979) and draws no randomness.
+  ML-DSA mixes fresh randomness into every signature. Neither verifies the
+  signature that it has just computed, so a fault in the computation can make
+  either return an invalid one, and faulty signatures can put the private key
+  at risk. There is no setting for a check or for added randomness in the
+  built-in ECDSA signer. Where you control the release of a signature, you can
+  verify it against the intended message and public key first. TLS 1.3 does so
+  with every signature that comes through a `HandshakeSigner`. A signature that
+  verifies does not show that the intended nonce was used.
 - **Cleartext HTTP by default (`straumr-http`):** `Config::scheme_policy`
   defaults to `SchemePolicy::Any`. Set `SchemePolicy::HttpsOnly` or
   `SchemePolicy::HttpsOrLoopback` if cleartext HTTP should be refused.

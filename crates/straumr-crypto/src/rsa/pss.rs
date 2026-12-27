@@ -1,6 +1,5 @@
 //! Parameterized RSA-PSS signatures.
 use super::emsa;
-use super::private_op::{ambient_salt, salt_from};
 use super::{BoxedRsaPrivateKey, BoxedRsaPublicKey, Error, PssHasher};
 use crate::rng::{CryptoRng, RngCore};
 use alloc::vec::Vec;
@@ -64,29 +63,31 @@ impl<S: PssHasher> PssSpec<S> {
         let em = emsa::pss_encode::<S>(msg, em_bits(&key.public), self.salt_len(), |salt| {
             rng.try_fill_bytes(salt).map_err(Error::Entropy)
         })?;
-        let blinding = salt_from(rng).map_err(Error::Entropy)?;
-        key.sign_encoded(em, &blinding)
+        key.sign_encoded(em, rng)
     }
 
     /// Sign with this very salt, for signatures that have to come out the same every
     /// time. The salt is no secret, since whoever verifies the signature reads it there,
     /// and `verify` needs its length.
     ///
-    /// The salt that blinds the private operation is another one and not up to the caller.
-    /// It is made as for [`sign_pkcs1v15`](BoxedRsaPrivateKey::sign_pkcs1v15).
+    /// `rng` blinds the private operation and has no part in the signature. It has to be
+    /// unpredictable, so do not give it what the salt was derived from.
     ///
     /// # Errors
-    /// [`Error::MessageTooLong`] if the modulus has no room for a salt of this length.
+    /// * [`Error::MessageTooLong`] if the modulus has no room for a salt of this length.
+    ///   Nothing is drawn then.
+    /// * [`Error::Entropy`] if `rng` fails.
     pub fn sign_with_salt(
         key: &BoxedRsaPrivateKey,
         msg: &[u8],
         salt: &[u8],
+        rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<Vec<u8>, Error> {
         let em = emsa::pss_encode::<S>(msg, em_bits(&key.public), salt.len(), |place| {
             place.copy_from_slice(salt);
             Ok(())
         })?;
-        key.sign_encoded(em, &ambient_salt())
+        key.sign_encoded(em, rng)
     }
 
     /// Verify the message with the configured hash, mask and salt policy.
@@ -427,14 +428,15 @@ mod tests {
             let spec = Scheme::new(PssSalt::Exact(len));
             assert_eq!(spec.fits(key.public_key()), len <= 222, "{len}");
             let salt: alloc::vec::Vec<u8> = (0..=255).cycle().take(len).collect();
-            let signed = Scheme::sign_with_salt(&key, b"m", &salt);
+            let mut rng = crate::test_util::drbg(b"rsa-pss-given", b"nonce");
+            let signed = Scheme::sign_with_salt(&key, b"m", &salt, &mut rng);
             if len > 222 {
                 assert_eq!(signed, Err(Error::MessageTooLong));
                 continue;
             }
             let signature = signed.unwrap();
             assert_eq!(
-                Scheme::sign_with_salt(&key, b"m", &salt),
+                Scheme::sign_with_salt(&key, b"m", &salt, &mut rng),
                 Ok(signature.clone())
             );
             assert_eq!(spec.verify(key.public_key(), b"m", &signature), Ok(()));

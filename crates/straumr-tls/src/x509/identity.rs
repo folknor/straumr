@@ -38,6 +38,7 @@ impl Certificate {
         validity: &Validity,
         extra_names: &[&str],
     ) -> Result<(Self, BoxedEcdsaPrivateKey), Error> {
+        // system source: `loopback_server_with_rng` takes another
         Self::loopback_server_with_rng(validity, extra_names, &mut OsRng)
     }
 
@@ -66,6 +67,7 @@ impl Certificate {
         validity: &Validity,
         extra_names: &[&str],
     ) -> Result<(Self, PrivateKey), Error> {
+        // system source: `loopback_mldsa_with_rng` takes another
         Self::loopback_mldsa_with_rng(set, validity, extra_names, &mut OsRng)
     }
 
@@ -78,17 +80,18 @@ impl Certificate {
     ) -> Result<(Self, PrivateKey), Error> {
         let extensions = loopback_extensions(validity, extra_names)?;
         let key = PrivateKey::try_generate(set, rng).map_err(Error::Entropy)?;
+        let signer = CertSigner::MlDsa(&key);
         let name = DistinguishedName::common_name(&Ipv4Addr::LOCALHOST.to_string());
         let prepared = Self::prepare(
-            super::SignatureAlgId::MlDsa(set),
+            signer.algorithm(),
             &name,
             &name,
-            &CertSigner::MlDsa(&key).public_key(),
+            &signer.public_key(),
             validity,
             serial(rng)?,
             &extensions,
         )?;
-        let signature = key.try_sign(rng, prepared.tbs()).map_err(Error::Entropy)?;
+        let signature = signer.sign_with_rng(prepared.tbs(), rng)?;
         Ok((prepared.finish(&signature)?, key))
     }
 }

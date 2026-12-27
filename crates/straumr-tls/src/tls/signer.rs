@@ -362,18 +362,7 @@ impl HandshakeSigner for LocalSigner {
         message: &[u8],
         entropy: &dyn EntropySource,
     ) -> Result<Box<dyn SignOp>, Error> {
-        struct Source<'a>(&'a dyn EntropySource);
-        // EntropySource requires a cryptographically secure source.
-        impl straumr_crypto::rng::CryptoRng for Source<'_> {}
-        impl straumr_crypto::rng::RngCore for Source<'_> {
-            fn try_fill_bytes(
-                &mut self,
-                dest: &mut [u8],
-            ) -> Result<(), straumr_crypto::rng::RngError> {
-                self.0.try_fill(dest)
-            }
-        }
-        let mut rng = Source(entropy);
+        let mut rng = entropy;
         let sig = self.key.sign(
             super::ProtocolVersion::TLSv1_3,
             scheme,

@@ -12,13 +12,13 @@ use alloc::vec::Vec;
 
 use super::emsa;
 use super::private_op::{
-    BlindingCache, BoxedRsaCrt, ambient_salt, blinding_seed, derive_crt_boxed,
-    raw_private_checked_boxed, salt_from, totient_minus_1,
+    BlindingCache, BoxedRsaCrt, blinding_seed, derive_crt_boxed, raw_private_checked_boxed,
+    salt_from, totient_minus_1,
 };
 use super::{Error, Pkcs1Digest, RsaPolicy};
 use crate::bignum::{BoxedMontModulus, BoxedUint, PublicExponent};
 use crate::ct::{ConstantTimeEq, ConstantTimeLess};
-use crate::rng::{CryptoRng, RngCore};
+use crate::rng::{CryptoRng, OsRng, RngCore};
 use crate::zeroize::Zeroizing;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -53,9 +53,11 @@ pub struct BoxedRsaPublicKey {
 /// Every private operation uses base blinding. Two-prime keys cache a
 /// blinding pair and update it on each use. Fresh pairs and the updates
 /// use a key-derived HMAC seed, an operation counter and a salt from the
-/// caller's random source or the OS. Signing without a supplied source uses
-/// zero salt if OS entropy is unavailable. In that case clones and forked
-/// copies can repeat the same sequence. Cloning starts with an empty cache.
+/// caller's random source, or from the system's where a function takes none.
+/// So every signature needs randomness when it is made, also one that comes
+/// out the same each time, and a source that fails is [`Error::Entropy`]. That
+/// the key could be read says nothing about that, for a program that gives up
+/// access to the system in between. Cloning starts with an empty cache.
 ///
 /// Every result is checked with the public exponent before it is released. If
 /// one that was computed with the primes fails, it is computed again without
@@ -499,35 +501,40 @@ impl BoxedRsaPrivateKey {
         (&self.p, &self.q)
     }
 
-    /// Signs `msg` with PKCS#1 v1.5, hashing with `D`. The private
-    /// operation's blinding salt comes from the OS, or is zero where there
-    /// is none; [`sign_pkcs1v15_with_rng`](Self::sign_pkcs1v15_with_rng)
-    /// takes it from the caller's source instead.
+    /// Signs `msg` with PKCS#1 v1.5, hashing with `D`. This is
+    /// [`sign_pkcs1v15_with_rng`](Self::sign_pkcs1v15_with_rng) with the system's
+    /// randomness.
     pub fn sign_pkcs1v15<D: Pkcs1Digest>(&self, msg: &[u8]) -> Result<Vec<u8>, Error> {
-        let em = emsa::pkcs1_encode::<D>(msg, self.public.k)?;
-        self.sign_encoded(em, &ambient_salt())
+        // system source: `sign_pkcs1v15_with_rng` takes another
+        self.sign_pkcs1v15_with_rng::<D, _>(msg, &mut OsRng)
     }
 
-    /// [`sign_pkcs1v15`](Self::sign_pkcs1v15) with the blinding salt drawn
-    /// from `rng`. The signature is the same; a failing source is
-    /// [`Error::Entropy`]. It is not asked if the modulus is too short.
+    /// Signs `msg` with PKCS#1 v1.5, hashing with `D`. `rng` blinds the private
+    /// operation and has no part in the signature, which is the same each time. A
+    /// failing source is [`Error::Entropy`]. It is not asked if the modulus is too
+    /// short.
     pub fn sign_pkcs1v15_with_rng<D: Pkcs1Digest, R: RngCore + CryptoRng>(
         &self,
         msg: &[u8],
         rng: &mut R,
     ) -> Result<Vec<u8>, Error> {
         let em = emsa::pkcs1_encode::<D>(msg, self.public.k)?;
-        let salt = salt_from(rng).map_err(Error::Entropy)?;
-        self.sign_encoded(em, &salt)
+        self.sign_encoded(em, rng)
     }
 
     /// The signature over an encoded message: RSASP1 (RFC 8017 §5.2.1), as long as the
     /// modulus. `em` may be shorter than that, as PSS can make it. Its value has to be
-    /// below the modulus, which the leading zeros of both encodings see to. `salt`
-    /// blinds this operation (see `rsa::private_op`).
-    pub(super) fn sign_encoded(&self, mut em: Vec<u8>, salt: &[u8; 16]) -> Result<Vec<u8>, Error> {
+    /// below the modulus, which the leading zeros of both encodings see to. `rng`
+    /// gives the salt that blinds this operation (see `rsa::private_op`). It is drawn
+    /// here, so that no way to a signature can do without or name one.
+    pub(super) fn sign_encoded(
+        &self,
+        mut em: Vec<u8>,
+        rng: &mut (impl RngCore + CryptoRng),
+    ) -> Result<Vec<u8>, Error> {
+        let salt = salt_from(rng).map_err(Error::Entropy)?;
         let m = BoxedUint::from_be_bytes(&em);
-        let s = raw_private_checked_boxed(self, &m, salt)?;
+        let s = raw_private_checked_boxed(self, &m, &salt)?;
         em.resize(self.public.k, 0);
         s.write_be_bytes(&mut em);
         crate::ct::declassify_mut(em.as_mut_slice());

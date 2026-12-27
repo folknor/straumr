@@ -3,7 +3,7 @@
 
 use alloc::vec::Vec;
 use straumr_crypto::algorithm_oid;
-use straumr_crypto::rng::RngCore;
+use straumr_crypto::rng::{CryptoRng, OsRng, RngCore};
 use straumr_crypto::rsa::{Mgf1Scheme, PssSpec};
 
 use super::Error;
@@ -24,9 +24,34 @@ use straumr_crypto::rsa::BoxedRsaPrivateKey;
 ///
 /// RSA and ECDSA issuance is deterministic. ECDSA derives its nonce per
 /// RFC 6979 and PSS derives its public salt from the modulus and message.
-/// ML-DSA uses fresh randomness from [`straumr_crypto::rng::OsRng`] for each signature.
-/// If that draw fails, or a key of any kind exhausts its retries, it is
-/// [`Error::Entropy`]. For an external RNG, use [`SignatureAlgId`] with the two-phase issuance APIs.
+/// ML-DSA mixes fresh randomness into each signature, and RSA blinds its computation with
+/// some, which the signature does not show. If that draw fails, or a key of any kind
+/// exhausts its retries, it is [`Error::Entropy`].
+///
+/// What issues in one step draws from the system. To have a source of your own instead,
+/// prepare the document for the [`algorithm`](Self::algorithm) of the signer and sign it
+/// with [`sign_with_rng`](Self::sign_with_rng). A request has functions that take the source,
+/// such as [`create_with_rng`](super::CertificationRequest::create_with_rng).
+///
+/// ```
+/// use straumr_crypto::{ec::{BoxedEcdsaPrivateKey, CurveId}, rng::EntropySource};
+/// use straumr_tls::x509::{CertSigner, Certificate, DistinguishedName, Error, Validity};
+///
+/// fn root(mut source: &dyn EntropySource, validity: &Validity) -> Result<Certificate, Error> {
+///     let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P384, &mut source)
+///         .map_err(Error::Entropy)?;
+///     let signer = CertSigner::Ecdsa(&key);
+///     let name = DistinguishedName::common_name("My root");
+///     let prepared = Certificate::prepare_general(
+///         signer.algorithm(), &name, &name, &signer.public_key(), validity, 1, true, &[],
+///     )?;
+///     let signature = signer.sign_with_rng(prepared.tbs(), &mut source)?;
+///     prepared.finish(&signature)
+/// }
+/// # let hour = Validity::new(
+/// #     straumr_tls::x509::Time::from_unix(0), straumr_tls::x509::Time::from_unix(3600));
+/// # assert!(root(&straumr_crypto::rng::OsRng, &hour).is_ok());
+/// ```
 #[non_exhaustive]
 pub enum CertSigner<'a> {
     /// An RSA signing key, signing PKCS#1 v1.5 over SHA-256; the subject
@@ -151,10 +176,13 @@ fn rsassa_pss_algid(hash: HashId) -> Vec<u8> {
 /// the digest. The salt is derived (HMAC-DRBG) from the public key and
 /// the message: PSS's security does not rest on salt secrecy or
 /// unpredictability - a verifier recovers the salt from the signature - so
-/// a public, message-bound derivation keeps PSS issuance deterministic.
+/// a public, message-bound derivation keeps PSS issuance deterministic. The
+/// blinding is another matter and takes `rng`: from this derivation it would be
+/// known to everybody.
 fn sign_pss_deterministic<D: Digest>(
     key: &BoxedRsaPrivateKey,
     tbs: &[u8],
+    rng: &mut (impl RngCore + CryptoRng),
 ) -> Result<Vec<u8>, Error> {
     let seed = Sha256::digest(&key.public_key().to_pkcs1_der());
     let nonce = Sha256::digest(tbs);
@@ -170,6 +198,7 @@ fn sign_pss_deterministic<D: Digest>(
         key,
         tbs,
         salt.as_ref(),
+        rng,
     )?)
 }
 
@@ -192,11 +221,14 @@ impl<'a> TryFrom<&'a AnyPrivateKey> for CertSigner<'a> {
 }
 
 impl CertSigner<'_> {
-    /// The DER AlgorithmIdentifier for the signature.
-    pub(crate) fn algorithm_identifier(&self) -> Vec<u8> {
+    /// The algorithm that this signs with, to [`prepare`](super::Certificate::prepare) a
+    /// document for [`sign_with_rng`](Self::sign_with_rng).
+    pub fn algorithm(&self) -> SignatureAlgId {
         match self {
             Self::Rsa(_) => SignatureAlgId::RsaPkcs1Sha256,
-            Self::RsaPss(_, hash) => return rsassa_pss_algid(*hash),
+            Self::RsaPss(_, HashId::Sha256) => SignatureAlgId::RsaPssSha256,
+            Self::RsaPss(_, HashId::Sha384) => SignatureAlgId::RsaPssSha384,
+            Self::RsaPss(_, HashId::Sha512) => SignatureAlgId::RsaPssSha512,
             Self::MlDsa(k) => SignatureAlgId::MlDsa(k.parameter_set()),
             Self::Ecdsa(k) => match k.curve().natural_hash() {
                 HashId::Sha256 => SignatureAlgId::EcdsaSha256,
@@ -204,19 +236,41 @@ impl CertSigner<'_> {
                 HashId::Sha512 => SignatureAlgId::EcdsaSha512,
             },
         }
-        .algorithm_identifier()
     }
 
-    /// Signs `tbs`, returning the bytes for the signature BIT STRING.
+    /// The DER AlgorithmIdentifier for the signature.
+    pub(crate) fn algorithm_identifier(&self) -> Vec<u8> {
+        self.algorithm().algorithm_identifier()
+    }
+
+    /// Signs `tbs` with the system's randomness, returning the bytes for the signature
+    /// BIT STRING.
     pub(crate) fn sign(&self, tbs: &[u8]) -> Result<Vec<u8>, Error> {
+        // system source: `sign_with_rng` takes another
+        self.sign_with_rng(tbs, &mut OsRng)
+    }
+
+    /// Signs the `tbs` of a prepared document, for its `finish`. The document has to be
+    /// prepared for the [`algorithm`](Self::algorithm) of this very signer, which nobody
+    /// checks.
+    ///
+    /// ML-DSA mixes what it draws from `rng` into the signature, RSA only blinds the
+    /// computation with it, and ECDSA draws nothing.
+    ///
+    /// # Errors
+    /// [`Error::Entropy`] if `rng` fails, whatever kind of key asked it.
+    pub fn sign_with_rng(
+        &self,
+        tbs: &[u8],
+        rng: &mut (impl RngCore + CryptoRng),
+    ) -> Result<Vec<u8>, Error> {
         match self {
-            CertSigner::Rsa(k) => Ok(k.sign_pkcs1v15::<Sha256>(tbs)?),
+            // Not `sign_pkcs1v15`, which asks the system.
+            CertSigner::Rsa(k) => Ok(k.sign_pkcs1v15_with_rng::<Sha256, _>(tbs, rng)?),
             CertSigner::RsaPss(k, hash) => {
-                straumr_crypto::with_digest!(*hash, D => sign_pss_deterministic::<D>(k, tbs))
+                straumr_crypto::with_digest!(*hash, D => sign_pss_deterministic::<D>(k, tbs, rng))
             }
-            Self::MlDsa(k) => k
-                .try_sign(&mut straumr_crypto::rng::OsRng, tbs)
-                .map_err(Error::Entropy),
+            Self::MlDsa(k) => k.try_sign(rng, tbs).map_err(Error::Entropy),
             CertSigner::Ecdsa(k) => Ok(k.sign_natural(tbs).map_err(Error::Entropy)?.to_der()),
         }
     }
@@ -259,6 +313,63 @@ mod tests {
                 "9e44f9143109c3112a88e9c0799e4ca46fc65a99d198c03c04c97654da03b7a9",
             ]
         );
+    }
+
+    /// The source that is handed in governs every kind of key. The signature of a kind
+    /// that draws nothing for it is the same whatever the source gives.
+    #[test]
+    fn a_signer_draws_from_the_given_source_alone() {
+        use straumr_crypto::mldsa::{ParameterSet, PrivateKey};
+        use straumr_crypto::rng::RngError;
+        struct Source(Option<u8>, usize);
+        impl CryptoRng for Source {}
+        impl RngCore for Source {
+            fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
+                self.1 += 1;
+                dest.fill(self.0.ok_or(RngError::Os(5))?);
+                Ok(())
+            }
+        }
+        let rsa = crate::test_util::rsa_test_key_a();
+        let ec = crate::test_util::p384_key(b"source");
+        let ml = PrivateKey::from_seed(ParameterSet::MlDsa44, &[7; 32]);
+        for (signer, draws, repeats) in [
+            (CertSigner::Rsa(&rsa), 1, true),
+            (CertSigner::RsaPss(&rsa, HashId::Sha256), 1, true),
+            (CertSigner::RsaPss(&rsa, HashId::Sha384), 1, true),
+            (CertSigner::RsaPss(&rsa, HashId::Sha512), 1, true),
+            (CertSigner::MlDsa(&ml), 1, false),
+            (CertSigner::Ecdsa(&ec), 0, true),
+        ] {
+            let algorithm = signer.algorithm();
+            let mut dry = Source(None, 0);
+            let refused = signer.sign_with_rng(b"document", &mut dry);
+            assert_eq!(dry.1, draws, "{algorithm:?}");
+            let failed = (draws > 0).then_some(Error::Entropy(RngError::Os(5)));
+            assert_eq!(refused.err(), failed, "{algorithm:?}");
+
+            let [one, other] = [1, 2].map(|byte| {
+                let mut source = Source(Some(byte), 0);
+                let signature = signer.sign_with_rng(b"document", &mut source).unwrap();
+                assert_eq!(source.1, draws, "{algorithm:?}");
+                signature
+            });
+            assert_eq!(one == other, repeats, "{algorithm:?}");
+            assert_eq!(one == signer.sign(b"document").unwrap(), repeats);
+
+            let der = algorithm.algorithm_identifier();
+            assert_eq!(der, signer.algorithm_identifier());
+            let read = SignatureAlgorithmIdentifier::from_der(&der).unwrap();
+            for signature in [one, other] {
+                crate::signature_registry::verify(
+                    &signer.public_key(),
+                    &read,
+                    b"document",
+                    &signature,
+                )
+                .unwrap();
+            }
+        }
     }
 
     #[test]

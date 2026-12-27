@@ -125,9 +125,23 @@ impl<R: CryptoRng + ?Sized> CryptoRng for &mut R {}
 /// source that fails has to say so. It takes `&self` (not `&mut self` as
 /// [`RngCore`] does) so whoever draws can share one source behind an `Arc`.
 ///
-/// Every crate of the family that takes a source takes this one. Whoever draws from it
-/// reports a failure as the event `EntropyUnavailable` of `straumr-diagnostics`, so the
-/// source need not.
+/// Every crate of the family that takes a source takes this one. The connection, session or
+/// request that uses it reports a failed draw as the event `EntropyUnavailable` of
+/// `straumr-diagnostics`, so the source need not. Cryptographic operations that take an
+/// [`RngCore`] pass a failed draw on to their caller and report no event of their own.
+///
+/// A shared reference to a source is an [`RngCore`], for those operations:
+///
+/// ```
+/// use straumr_crypto::rng::{EntropySource, RngError};
+/// use straumr_crypto::rsa::{BoxedRsaPrivateKey, Error};
+///
+/// fn make(mut source: &dyn EntropySource) -> Result<BoxedRsaPrivateKey, Error> {
+///     BoxedRsaPrivateKey::try_generate(3072, &mut source)
+/// }
+/// # let dry = straumr_crypto::rng::entropy_source(|_| Err(RngError::Unavailable));
+/// # assert_eq!(make(&*dry).err(), Some(Error::Entropy(RngError::Unavailable)));
+/// ```
 pub trait EntropySource: Send + Sync {
     /// Fills all of `dest` with cryptographically secure random bytes.
     ///
@@ -140,6 +154,17 @@ pub trait EntropySource: Send + Sync {
     /// any synchronization that its source needs.
     fn try_fill(&self, dest: &mut [u8]) -> Result<(), RngError>;
 }
+
+/// Draws from the source, also where `S` is an [`RngCore`] of its own that would give
+/// something else.
+impl<S: EntropySource + ?Sized> RngCore for &S {
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
+        EntropySource::try_fill(*self, dest)
+    }
+}
+
+// What an `EntropySource` promises.
+impl<S: EntropySource + ?Sized> CryptoRng for &S {}
 
 /// `fill` as an [`EntropySource`]. To call this is to promise what that trait asks of an
 /// implementation: secure bytes, all of them, or an error.
@@ -209,19 +234,6 @@ impl RngCore for OsRng {
 }
 
 impl CryptoRng for OsRng {}
-
-/// Best-effort OS entropy for defence-in-depth paths that must stay
-/// infallible (currently the RSA blinding salts).
-///
-/// Fills `dest` and returns `true` if [`OsRng`] succeeded. Otherwise it returns
-/// `false` (`dest` may be partly written) and the caller falls back to its
-/// deterministic derivation. Deliberately not a `Result`: these callers sit
-/// inside infallible key constructors and private operations, and a failing OS
-/// source must degrade to the still constant-time key-derived blinder
-/// rather than abort an operation.
-pub(crate) fn try_os_entropy(dest: &mut [u8]) -> bool {
-    OsRng.try_fill(dest).is_ok()
-}
 
 #[cfg(test)]
 mod tests {

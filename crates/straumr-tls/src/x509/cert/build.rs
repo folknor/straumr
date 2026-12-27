@@ -206,6 +206,12 @@ impl PreparedCertificate {
         let der = encode_sequence(&[self.tbs, self.algid, encode_bit_string(signature)].concat());
         Certificate::assembled(der)
     }
+
+    /// The certificate with the signature of the signer whose algorithm this has.
+    fn signed_by(self, signer: &CertSigner) -> Result<Certificate, Error> {
+        let signature = signer.sign(&self.tbs)?;
+        self.finish(&signature)
+    }
 }
 
 impl Certificate {
@@ -315,15 +321,41 @@ impl Certificate {
         is_ca: bool,
         dns_names: &[&str],
     ) -> Result<Certificate, Error> {
+        Self::prepare_general(
+            signer.algorithm(),
+            issuer,
+            subject,
+            subject_key,
+            validity,
+            serial,
+            is_ca,
+            dns_names,
+        )?
+        .signed_by(signer)
+    }
+
+    /// [`issue_general`](Self::issue_general) in two phases, as [`prepare`](Self::prepare)
+    /// is: the same certificate, for a CA key in a device or a random source of your own.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_general(
+        sig_alg: SignatureAlgId,
+        issuer: &dyn ToName,
+        subject: &dyn ToName,
+        subject_key: &AnyPublicKey,
+        validity: &Validity,
+        serial: impl Into<SerialNumber>,
+        is_ca: bool,
+        dns_names: &[&str],
+    ) -> Result<PreparedCertificate, Error> {
         let subject = subject.to_name()?;
         let exts = default_extensions(&subject, is_ca, &names_from_strings(dns_names, true)?)?;
-        Self::issue_under(
-            signer,
-            &issuer.to_name()?,
+        Self::prepare(
+            sig_alg,
+            issuer,
             &subject,
             subject_key,
             validity,
-            serial.into(),
+            serial,
             &exts,
         )
     }
@@ -373,43 +405,21 @@ impl Certificate {
         serial: impl Into<SerialNumber>,
         extensions: &[Extension],
     ) -> Result<Certificate, Error> {
-        Self::issue_under(
-            signer,
-            &issuer.to_name()?,
-            &subject.to_name()?,
-            subject_key,
-            validity,
-            serial.into(),
-            extensions,
-        )
-    }
-
-    /// What all of them end in, with both names settled.
-    fn issue_under(
-        signer: &CertSigner,
-        issuer: &Name,
-        subject: &Name,
-        subject_key: &AnyPublicKey,
-        validity: &Validity,
-        serial: SerialNumber,
-        extensions: &[Extension],
-    ) -> Result<Certificate, Error> {
-        let algid = signer.algorithm_identifier();
-        let prepared = PreparedCertificate::new(
-            algid,
+        Self::prepare(
+            signer.algorithm(),
             issuer,
             subject,
             subject_key,
             validity,
             serial,
             extensions,
-        )?;
-        let signature = signer.sign(prepared.tbs())?;
-        prepared.finish(&signature)
+        )?
+        .signed_by(signer)
     }
 
-    /// Begins two-phase issuance for a CA key held outside the process
-    /// (TPM/HSM): encodes the `TBSCertificate` with the `sig_alg` algorithm
+    /// Begins two-phase issuance, for a CA key held outside the process
+    /// (TPM/HSM) or for a [`CertSigner`] with a random source of your own
+    /// ([`CertSigner::sign_with_rng`]): encodes the `TBSCertificate` with the `sig_alg` algorithm
     /// identifier and returns a [`PreparedCertificate`] exposing the bytes to
     /// sign. The caller signs [`PreparedCertificate::tbs`] with its external
     /// key and calls [`PreparedCertificate::finish`] with the signature to
@@ -429,6 +439,7 @@ impl Certificate {
         serial: impl Into<SerialNumber>,
         extensions: &[Extension],
     ) -> Result<PreparedCertificate, Error> {
+        // All of them end here, so what is issued in one step is what would be prepared.
         PreparedCertificate::new(
             sig_alg.algorithm_identifier(),
             &issuer.to_name()?,
@@ -450,15 +461,7 @@ impl Certificate {
         extensions: &[Extension],
     ) -> Result<Certificate, Error> {
         let (key, name) = (signer.public_key(), subject.to_name()?);
-        Self::issue_under(
-            signer,
-            &name,
-            &name,
-            &key,
-            validity,
-            serial.into(),
-            extensions,
-        )
+        Self::issue_with_extensions(signer, &name, &name, &key, validity, serial, extensions)
     }
 
     /// Issues a self-signed certificate using `signer` for both the key and the
@@ -499,16 +502,31 @@ impl Certificate {
         serial: impl Into<SerialNumber>,
         is_ca: bool,
     ) -> Result<Certificate, Error> {
+        Self::prepare_from_csr(signer.algorithm(), issuer, proof, validity, serial, is_ca)?
+            .signed_by(signer)
+    }
+
+    /// [`issue_from_csr`](Self::issue_from_csr) in two phases, as
+    /// [`prepare`](Self::prepare) is: the same certificate, for a CA key in a device or a
+    /// random source of your own. The caller has the same to authorize.
+    pub fn prepare_from_csr(
+        sig_alg: SignatureAlgId,
+        issuer: &dyn ToName,
+        proof: &VerifiedRequest<'_>,
+        validity: &Validity,
+        serial: impl Into<SerialNumber>,
+        is_ca: bool,
+    ) -> Result<PreparedCertificate, Error> {
         let csr = proof.request();
         let subject = csr.subject();
         let extensions = default_extensions(subject, is_ca, &csr.requested_alt_names()?)?;
-        Self::issue_under(
-            signer,
-            &issuer.to_name()?,
+        Self::prepare(
+            sig_alg,
+            issuer,
             subject,
             proof.public_key(),
             validity,
-            serial.into(),
+            serial,
             &extensions,
         )
     }
@@ -1263,6 +1281,53 @@ mod tests {
                 .unwrap();
         let chain = [astray.to_der().to_vec()];
         assert!(policy.verify_server_path(&chain, &now).is_err());
+    }
+
+    /// A source of one's own changes the signature at most, and with it nothing that the
+    /// certificate or the request says.
+    #[test]
+    fn what_is_prepared_is_what_is_issued() {
+        let key = crate::test_util::p384_key(b"both ways");
+        let signer = CertSigner::Ecdsa(&key);
+        let public = signer.public_key();
+        let mut rng = crate::test_util::drbg(b"both ways", b"n");
+        let validity = Validity::new(
+            Time::utc(2024, 1, 1, 0, 0, 0),
+            Time::utc(2034, 1, 1, 0, 0, 0),
+        );
+        let ca = DistinguishedName::common_name("ca");
+        let hosts = ["BÜCHER.example.", "*.EXAMPLE.org", "::1"];
+        for subject in [
+            DistinguishedName::new(),
+            DistinguishedName::common_name("leaf"),
+        ] {
+            let request = CertificationRequest::create(&signer, &subject, &hosts).unwrap();
+            assert_eq!(
+                CertificationRequest::create_with_rng(&signer, &subject, &hosts, &mut rng),
+                Ok(request.clone())
+            );
+            let proof = request.verify_self_signed().unwrap();
+            let algorithm = signer.algorithm();
+            for (prepared, issued) in [
+                (
+                    Certificate::prepare_general(
+                        algorithm, &ca, &subject, &public, &validity, 7, false, &hosts,
+                    ),
+                    Certificate::issue_general(
+                        &signer, &ca, &subject, &public, &validity, 7, false, &hosts,
+                    ),
+                ),
+                (
+                    Certificate::prepare_from_csr(algorithm, &ca, &proof, &validity, 7, false),
+                    Certificate::issue_from_csr(&signer, &ca, &proof, &validity, 7, false),
+                ),
+            ] {
+                let prepared = prepared.unwrap();
+                let signature = signer.sign_with_rng(prepared.tbs(), &mut rng).unwrap();
+                assert_eq!(prepared.finish(&signature), issued);
+                assert!(issued.is_ok());
+            }
+        }
     }
 
     /// A request that names its host in the SAN alone, as ACME clients write

@@ -63,8 +63,10 @@ impl Ps256Signer {
         self.0.public_key().clone()
     }
 
-    /// Sign the original message bytes, e.g. the ASCII JWT signing input.
+    /// Sign the original message bytes, e.g. the ASCII JWT signing input, with the
+    /// system's randomness.
     pub fn sign(&self, message: &[u8]) -> Result<Vec<u8>, Error> {
+        // system source: `sign_with_rng` takes another
         self.sign_with_rng(message, &mut OsRng)
     }
 

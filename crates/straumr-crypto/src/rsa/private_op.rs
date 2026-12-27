@@ -11,17 +11,16 @@
 //! The update is not a bare squaring (OpenSSL's `r ← r²`): every operation
 //! also multiplies in a power `xᵗ` of the refresh-time base `x`, with
 //! `t ∈ 0..16` taken from the per-operation blinder (keyed by the
-//! operation's salt from [`salt_from`] or [`ambient_salt`]), so the blinder walks
+//! operation's salt from [`salt_from`]), so the blinder walks
 //! `rₖ₊₁ = rₖ² · x^tₖ`. The table `xᵗ`, `x^(−t)` (both kept with the
 //! `e`-th power where needed) is built once per refresh, the multiplier is
 //! picked by a constant-time scan, so the update is a fixed sequence of two
 //! squarings, two multiplications and two table scans. The fresh `t` is what
 //! keeps two copies of the same state - a key inherited across `fork(2)` -
 //! from replaying each other's blinders: they diverge with probability
-//! 15/16 at every operation. That holds only where the salt is fresh
-//! entropy (the caller's source, or the OS); on a target without either the
-//! salt is zero and two forked copies replay each other. A clone starts
-//! with an empty cache.
+//! 15/16 at every operation. That rests on the salt, so there is no private
+//! operation without one: if the source fails, so does the operation. A clone
+//! starts with an empty cache.
 //!
 //! Every [`REFRESH_INTERVAL`] operations the pair is re-derived from scratch
 //! (a fresh HMAC-derived `x` and its Fermat inverse through the CRT).
@@ -63,32 +62,17 @@ pub(super) fn blinding_seed(d: &BoxedUint) -> Zeroizing<[u8; 32]> {
 }
 
 /// The salt mixed into one private operation's blinder, drawn from the
-/// caller's entropy source. Every private operation that is handed a source
-/// (key generation, PSS signing, `sign_pkcs1v15_with_rng`) takes
-/// its salt here, so an injected source governs the blinding as well as the
-/// PSS salt, and its failure is reported instead of degrading.
+/// caller's entropy source. Every private operation (key generation and
+/// `sign_encoded`, which all signatures go through) takes its salt here. The
+/// blinder would otherwise rest on the key-derived seed and the operation
+/// counter alone, which clones and forked copies share, so a source that fails
+/// is an error and no reason to go on without it.
 pub(super) fn salt_from<R: crate::rng::RngCore + ?Sized>(
     rng: &mut R,
 ) -> Result<Zeroizing<[u8; 16]>, crate::rng::RngError> {
     let mut salt = Zeroizing::new([0; 16]);
     rng.try_fill_bytes(&mut salt[..])?;
     Ok(salt)
-}
-
-/// The salt of a private operation whose caller supplied no entropy source
-/// (`sign_pkcs1v15`, `PssSpec::sign_with_salt`): fresh OS entropy, or all-zero
-/// when the target has no OS source or it fails. The blinder then rests on
-/// the key-derived seed and the per-key operation counter alone, which still
-/// changes on every operation but is shared by clones and forked copies.
-/// Never panics. Keys hold no salt of their own, so constructing and
-/// cloning a key never touches ambient entropy.
-pub(super) fn ambient_salt() -> Zeroizing<[u8; 16]> {
-    let mut salt = Zeroizing::new([0u8; 16]);
-    if !crate::rng::try_os_entropy(&mut salt[..]) {
-        straumr_diagnostics::report!(straumr_diagnostics::Event::EntropyUnavailable);
-        salt.fill(0);
-    }
-    salt
 }
 
 /// Private operations between two full re-derivations of a key's cached
@@ -685,7 +669,9 @@ pub(super) fn raw_private_full_width(
     ))
 }
 
-/// Check every private result before release. A failed CRT attempt gets one
+/// Check every private result before release: one that went wrong in one half of the
+/// CRT can be enough to factor the modulus. ECDSA and ML-DSA do not check theirs, which
+/// is a decision and stands in `docs/security.md`. A failed CRT attempt gets one
 /// full-width recomputation, blinded as well.
 /// A failed full-width check returns an error even for padded signatures.
 ///

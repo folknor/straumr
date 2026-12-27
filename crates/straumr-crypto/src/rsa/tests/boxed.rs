@@ -1723,8 +1723,9 @@ fn raw_round_trips_across_sizes() {
 #[test]
 fn a_named_pss_salt_does_not_name_the_blinding() {
     let key = rsa_test_key_a();
+    let mut rng = crate::test_util::drbg(b"named", b"n");
     let [first, second] = crate::rsa::assert_fresh_blinding(&key, |key| {
-        PssSpec::<Mgf1Scheme<Sha256>>::sign_with_salt(key, b"tbs", &[7; 32]).unwrap()
+        PssSpec::<Mgf1Scheme<Sha256>>::sign_with_salt(key, b"tbs", &[7; 32], &mut rng).unwrap()
     });
     assert_eq!(first, second);
     PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
@@ -1862,15 +1863,39 @@ fn keygen_roundtrip_rsa2048() {
     assert_ne!(c, m);
     assert_eq!(raw_private(&key, &c).unwrap(), m);
 }
-/// The blinding salt carries real entropy on any target with an OS
-/// CSPRNG: the operation counter alone starts at 0 on every parse, is
-/// copied by `Clone`, and is inherited across `fork(2)`, so without the
-/// salt the whole blinder sequence is predictable and replayable.
-#[cfg(any(unix, windows))]
+
+/// The operation counter alone starts at 0 on every parse, is copied by `Clone`, and is
+/// inherited across `fork(2)`. So the system's randomness goes into the blinding too, though
+/// the signature does not show it.
 #[test]
-fn ambient_salts_are_random_where_an_os_csprng_exists() {
-    let a = crate::rsa::private_op::ambient_salt();
-    let b = crate::rsa::private_op::ambient_salt();
-    assert_ne!(*a, [0u8; 16], "salt must not be all-zero on a hosted build");
-    assert_ne!(*a, *b, "per-operation salts must differ");
+fn signing_without_a_source_does_not_repeat_the_blinding() {
+    let key = rsa_test_key_a();
+    let [first, second] =
+        crate::rsa::assert_fresh_blinding(&key, |key| key.sign_pkcs1v15::<Sha256>(b"m").unwrap());
+    assert_eq!(first, second);
+}
+
+/// A signature that takes nothing from its source for itself still fails with it. The
+/// source is asked once, for the blinding, and not at all if there is no room.
+#[test]
+fn no_signature_is_made_without_randomness() {
+    use crate::rng::{CryptoRng, RngCore, RngError};
+    struct Dry(usize);
+    impl CryptoRng for Dry {}
+    impl RngCore for Dry {
+        fn try_fill_bytes(&mut self, _: &mut [u8]) -> Result<(), RngError> {
+            self.0 += 1;
+            Err(RngError::Os(5))
+        }
+    }
+    type Pss = PssSpec<Mgf1Scheme<Sha256>>;
+    let key = rsa_test_key_a();
+    let failed = Err(Error::Entropy(RngError::Os(5)));
+    let mut dry = Dry(0);
+    let signed = Pss::sign_with_salt(&key, b"m", &[7; 300], &mut dry);
+    assert_eq!((signed, dry.0), (Err(Error::MessageTooLong), 0));
+    let signed = Pss::sign_with_salt(&key, b"m", &[7; 32], &mut dry);
+    assert_eq!((signed, dry.0), (failed.clone(), 1));
+    let signed = key.sign_pkcs1v15_with_rng::<Sha256, _>(b"m", &mut dry);
+    assert_eq!((signed, dry.0), (failed, 2));
 }

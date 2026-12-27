@@ -27,72 +27,6 @@ The entries were written while this was part of `straumr-tls`. Paths under
 
 ---
 
-## CRY-006 - Signing reaches for the operating system's randomness by itself
-
-*From `tls-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-*Ambient `OsRng` in signing code that has no failure path of its own.*
-
-The configuration of a connection injects entropy (`EntropySource`), and
-`salt_from` in `crates/straumr-crypto/src/rsa/private_op.rs` says that an
-injected source governs blinding when supplied. These still reach for the
-system's:
-
-- `CertSigner::sign` in `crates/straumr-tls/src/x509/signer.rs` (ML-DSA), with
-  no variant that takes a source.
-- `ambient_salt` in `crates/straumr-crypto/src/rsa/private_op.rs`, through
-  `rng::try_os_entropy`, for `sign_pkcs1v15` and `PssSpec::sign_with_salt`.
-
-The second degrades instead of failing: with no entropy the blinding salt is
-zero. It does report `EntropyUnavailable`, so it is not silent. But the reason
-written at `try_os_entropy` is that the callers are infallible, "deliberately
-not a `Result`", while `sign_pkcs1v15` returns a `Result` and has an `Entropy`
-variant in its error type. The contract and the caller no longer agree. The
-convenience functions that name `OsRng` beside a `_with_rng` sibling
-(`x509/identity.rs`, `Ps256Signer::sign`) are fine.
-
-Move: `CertSigner::sign` takes the source, and an RSA private operation without
-entropy fails.
-
-Enforceable: a textlint that lists the files which may name `OsRng`.
-
-*From `tls-pubkey`; paths relative to `crates/straumr-crypto/`, or its `src/`.*
-*RSA signing reaches for the operating system by itself.*
-
-`sign_pkcs1v15` and `PssSpec::sign_with_salt` draw the blinding salt with
-`ambient_salt()`, which calls the OS and falls back to zero. `CertSigner::sign`
-uses them, and calls ML-DSA with a hard-wired `OsRng`. `Ps256Signer::sign` does
-the same but has `sign_with_rng` beside it.
-
-So the one-step certificate signer cannot be given an entropy source, although a
-TLS connection can (`EntropySource`), and the fallback to a zero salt cannot be
-exercised by a test, because the failure cannot be injected. `sign_pkcs1v15`
-returns `Result` and could report the failure; it reports an event and goes on
-instead. The result of an unlucky boot is thus different per path: with a source
-the signature fails, without one it is made without fresh blinding entropy.
-
-Make the source a parameter everywhere and let `CertSigner` take one.
-Enforceable by a textlint: no `OsRng` or `try_os_entropy` in `rsa/`, `ec/`,
-`mldsa/`, `mlkem/` outside tests and `jose.rs`.
-
-The doc of `rng::try_os_entropy` says its callers "sit inside infallible key
-constructors". Keys hold no salt any more, and both signing functions return
-`Result`.
-
-*From `tls-x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-*One draw of randomness cannot be handed in.*
-
-`CertSigner::sign` with ML-DSA uses `straumr_crypto::rng::OsRng`.
-`loopback_mldsa_with_rng` therefore cannot use `self_signed_with_extensions` and
-goes through `prepare`, `try_sign` and `finish` by hand, while
-`loopback_server_with_rng` beside it uses the normal way. The rustdoc points
-others to the same detour. RSA and ECDSA are deterministic here (with the
-blinding aside). Move: `CertSigner::MlDsa(&key, &mut dyn CryptoRng)` or
-`sign_with(rng)`. Enforce: the signature. Otherwise this scope is clean: the
-clock is always passed in, and nothing reads the environment, the working
-directory or a file.
-
-Bench: PARTLY - `brokkr bench cert-issue --key rsa2048,mldsa65`, wall: `CertSigner::sign` with its own draw from the system (`signature` hands its randomness in). It should not move. Missed: signing without entropy, which is for a test.
-
 ## CRY-015 - Only a bench build reports the selected kernels
 
 *From `tls-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
@@ -178,20 +112,6 @@ ECDH shares `ec::Error` with ECDSA. X25519 has a separate
 ML-KEM uses the unit struct `KeyValidationError` for key validation.
 
 Bench: N/A
-
-## CRY-059 - What a signature does about faults and randomness depends on the algorithm
-
-*From `tls-pubkey`; paths relative to `crates/straumr-crypto/`, or its `src/`.*
-
-RSA checks each result with the public key, twice in TLS. ML-DSA always mixes in
-fresh randomness. ECDSA is deterministic (RFC 6979), unchecked, and has no way to
-add randomness. Each choice is defensible, and none is written down as a choice.
-`CPU.md` describes the RSA side. Deterministic ECDSA without a check is the case
-that fault attacks are usually described for, so either a check in
-`BoxedEcdsaPrivateKey::sign_prehash` or a line in `docs/security.md` under the
-known trade-offs is due.
-
-Bench: COVERED - `brokkr bench signature --key ecdsa-p256,ecdsa-p384`, kv.us_per_op, before and after a check of each ECDSA signature or added randomness; `brokkr bench tls-negotiation --identity ecdsa-p256,ecdsa-p384`, kv.us_per_handshake, for a handshake. The RSA check is in `signature --key rsa2048`.
 
 ## CRY-067 - "Boxed" no longer distinguishes anything
 

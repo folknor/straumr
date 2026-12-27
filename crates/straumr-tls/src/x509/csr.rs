@@ -19,6 +19,7 @@ use straumr_crypto::der::{
     encode_tlv, pem_decode, pem_encode, tag,
 };
 use straumr_crypto::keys::{AnyPublicKey, SubjectPublicKeyInfo};
+use straumr_crypto::rng::{CryptoRng, OsRng, RngCore};
 
 const PEM_LABEL: &str = "CERTIFICATE REQUEST";
 
@@ -123,7 +124,12 @@ fn attributes(exts: &[Extension]) -> Vec<u8> {
 }
 
 /// Signs whatever it is given, and gives the DER of the request.
-fn sign(signer: &CertSigner, subject: &Name, extensions: &[Extension]) -> Result<Vec<u8>, Error> {
+fn sign(
+    signer: &CertSigner,
+    subject: &Name,
+    extensions: &[Extension],
+    rng: &mut (impl RngCore + CryptoRng),
+) -> Result<Vec<u8>, Error> {
     let spki = signer.public_key().to_spki_der();
     let cri = encode_sequence(
         &[
@@ -135,7 +141,7 @@ fn sign(signer: &CertSigner, subject: &Name, extensions: &[Extension]) -> Result
         .concat(),
     );
     let algid = signer.algorithm_identifier();
-    let sig = signer.sign(&cri)?;
+    let sig = signer.sign_with_rng(&cri, rng)?;
     Ok(encode_sequence(
         &[cri, algid, encode_bit_string(&sig)].concat(),
     ))
@@ -173,13 +179,25 @@ impl CertificationRequest {
         subject: &dyn ToName,
         dns_names: &[&str],
     ) -> Result<Self, Error> {
+        // system source: `create_with_rng` takes another
+        Self::create_with_rng(signer, subject, dns_names, &mut OsRng)
+    }
+
+    /// [`create`](Self::create) with a random source of the caller's
+    /// ([`CertSigner::sign_with_rng`] says what for).
+    pub fn create_with_rng(
+        signer: &CertSigner,
+        subject: &dyn ToName,
+        dns_names: &[&str],
+        rng: &mut (impl RngCore + CryptoRng),
+    ) -> Result<Self, Error> {
         let exts = if dns_names.is_empty() {
             Vec::new()
         } else {
             let names = names_from_strings(dns_names, true)?;
             vec![extension::subject_alt_name(&names)?]
         };
-        Self::create_with_extensions(signer, subject, &exts)
+        Self::create_with_extensions_and_rng(signer, subject, &exts, rng)
     }
 
     /// Creates a CSR for `subject` carrying an arbitrary slice of v3 extensions
@@ -198,10 +216,22 @@ impl CertificationRequest {
         subject: &dyn ToName,
         extensions: &[Extension],
     ) -> Result<Self, Error> {
+        // system source: `create_with_extensions_and_rng` takes another
+        Self::create_with_extensions_and_rng(signer, subject, extensions, &mut OsRng)
+    }
+
+    /// [`create_with_extensions`](Self::create_with_extensions) with a random source of the
+    /// caller's ([`CertSigner::sign_with_rng`] says what for).
+    pub fn create_with_extensions_and_rng(
+        signer: &CertSigner,
+        subject: &dyn ToName,
+        extensions: &[Extension],
+        rng: &mut (impl RngCore + CryptoRng),
+    ) -> Result<Self, Error> {
         let subject = subject.to_name()?;
         subject.check_for_signing()?;
         check_extensions(extensions)?;
-        Self::from_der(sign(signer, &subject, extensions)?)
+        Self::from_der(sign(signer, &subject, extensions, rng)?)
     }
 
     /// Reads the structure of all of a request, down to what the next paragraph lists. It is
@@ -477,7 +507,8 @@ mod tests {
                 .collect();
             let name = DistinguishedName::common_name("many").to_name().unwrap();
             let signer = CertSigner::Ecdsa(&key);
-            let csr = CertificationRequest::from_der(sign(&signer, &name, &exts).unwrap());
+            let csr =
+                CertificationRequest::from_der(sign(&signer, &name, &exts, &mut OsRng).unwrap());
             let count = csr.map(|csr| csr.extension_requests().len());
             // Nobody signs what is refused, and for the same reason.
             let created = CertificationRequest::create_with_extensions(&signer, &name, &exts);
@@ -532,7 +563,7 @@ mod tests {
         for first in [subject_alt_name(&[dns("a.example")]).unwrap(), foreign] {
             let exts = [first, second.clone()];
             // The signature is good, and no reason to go on.
-            let der = sign(&signer, &name, &exts).unwrap();
+            let der = sign(&signer, &name, &exts, &mut OsRng).unwrap();
             assert_eq!(CertificationRequest::from_der(der), Err(Error::Malformed));
             assert_eq!(
                 CertificationRequest::create_with_extensions(&signer, &name, &exts),
@@ -648,7 +679,7 @@ mod tests {
             let exts = core::slice::from_ref(&ext);
             let created = CertificationRequest::create_with_extensions(&signer, &subject, exts);
             assert_eq!(created.is_ok(), signed, "{ext:02x?}");
-            let der = sign(&signer, &subject, exts).unwrap();
+            let der = sign(&signer, &subject, exts, &mut OsRng).unwrap();
             let csr = CertificationRequest::from_der(der).unwrap();
             assert_eq!(csr.requested_alt_names().err(), read, "{ext:02x?}");
             assert_eq!(
@@ -663,7 +694,8 @@ mod tests {
         assert!(CertificationRequest::create(&signer, &blank, &hosts).is_err());
         let names = names_from_strings(&hosts, true).unwrap();
         let exts = [extension::subject_alt_name(&names).unwrap()];
-        let csr = CertificationRequest::from_der(sign(&signer, &blank, &exts).unwrap()).unwrap();
+        let csr = CertificationRequest::from_der(sign(&signer, &blank, &exts, &mut OsRng).unwrap())
+            .unwrap();
         assert_eq!(*csr.subject(), blank);
         assert_eq!(issue(&signer, &csr).err(), Some(Error::Malformed));
     }
