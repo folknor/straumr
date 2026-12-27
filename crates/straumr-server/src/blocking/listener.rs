@@ -883,8 +883,10 @@ impl Server {
         self
     }
 
-    /// Serve until stopped. Returns the number of workers still registered
-    /// at drain expiry. Blocking application code cannot be preempted.
+    /// Serve until stopped. Returns the number of connections still registered
+    /// when the listener stops waiting. A worker can observe drain expiry and
+    /// unregister before the listener counts. Blocking application code cannot
+    /// be preempted.
     /// Use the shutdown handle to wait even after a fatal listener error.
     pub fn serve<H, F>(self, handler: H) -> io::Result<usize>
     where
@@ -1433,6 +1435,22 @@ fn a_listener_that_sleeps_hears_that_the_drain_time_has_ended() {
     let late = Instant::now() + Duration::from_secs(3600);
     assert!(stop.check(|| late).is_err());
     assert_eq!(told.recv_timeout(within), Ok(Some(1)));
+}
+
+#[cfg(test)]
+#[test]
+fn a_worker_that_left_after_expiry_is_not_counted() {
+    let (stop, _peer) = draining();
+    let registration = Registration {
+        id: 1,
+        stop: stop.clone(),
+    };
+    assert_eq!(stop.active(), 1);
+    let late = Instant::now() + Duration::from_secs(3600);
+    assert_eq!(stop.check(|| late), Err(Cancelled::DrainExpired));
+    assert_eq!(stop.active(), 1);
+    drop(registration);
+    assert_eq!(stop.drained(), 0);
 }
 
 #[cfg(all(test, feature = "web"))]

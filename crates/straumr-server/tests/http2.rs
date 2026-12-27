@@ -6,7 +6,7 @@ use std::{
     io::{self, Read, Write},
     net::{SocketAddr, TcpListener},
     sync::{
-        Arc, Barrier, Mutex,
+        Arc, Barrier, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
@@ -78,7 +78,16 @@ struct Running {
 struct Setup {
     config: Config,
     admission: Admission,
-    left: usize,
+    expect_expiry: bool,
+}
+
+impl Setup {
+    /// One connection has work until the drain expires. These cases use the
+    /// system clock, including when AskedClock counts the reads.
+    fn expire_after(&mut self, timeout: Duration) {
+        self.admission.drain_timeout = timeout;
+        self.expect_expiry = true;
+    }
 }
 
 fn start(at: At, app: App) -> Running {
@@ -96,13 +105,13 @@ fn start_with((kind, tls): At, app: App, set: impl Fn(&mut Setup)) -> Running {
     let mut setup = Setup {
         config,
         admission: Admission::default(),
-        left: 0,
+        expect_expiry: false,
     };
     set(&mut setup);
     let Setup {
         config,
         admission,
-        left,
+        expect_expiry,
     } = setup;
     let (stop, join): (Box<dyn Fn() + Send + Sync>, _) = match kind {
         Kind::Threads => {
@@ -114,8 +123,28 @@ fn start_with((kind, tls): At, app: App, set: impl Fn(&mut Setup)) -> Running {
             .with_events(tx);
             (server.admission, server.config) = (admission, config);
             let stop = server.shutdown_handle();
-            let join = thread::spawn(move || assert_eq!(server.serve().unwrap(), left));
-            (Box::new(move || stop.shutdown()), join)
+            let stopped = Arc::new(OnceLock::<Instant>::new());
+            let first = Arc::clone(&stopped);
+            let join = thread::spawn(move || {
+                let timeout = server.admission.drain_timeout;
+                let left = server.serve().unwrap();
+                if expect_expiry {
+                    // A worker can discover expiry and unregister before the
+                    // listener counts. In either order it owes the full wait.
+                    let waited = first.get().expect("returned before shutdown").elapsed();
+                    assert!(
+                        waited >= timeout && left <= 1,
+                        "waited {waited:?} of {timeout:?}, {left} left"
+                    );
+                } else {
+                    assert_eq!(left, 0);
+                }
+            });
+            let stop = move || {
+                stopped.get_or_init(Instant::now);
+                stop.shutdown();
+            };
+            (Box::new(stop), join)
         }
         Kind::Tokio => {
             listener.set_nonblocking(true).unwrap();
@@ -193,7 +222,9 @@ impl Running {
     /// Stop, and return what the server has reported.
     fn finish(self) -> Vec<ListenerEvent> {
         (self.stop)();
-        self.join.join().unwrap();
+        if let Err(panic) = self.join.join() {
+            std::panic::resume_unwind(panic);
+        }
         self.events.into_inner().unwrap().iter().collect()
     }
 }
@@ -638,6 +669,11 @@ fn reaches(count: &AtomicUsize, n: usize) {
     }
 }
 
+fn dropped_exactly(count: &AtomicUsize, n: usize) {
+    reaches(count, n);
+    assert_eq!(count.load(Ordering::SeqCst), n);
+}
+
 /// An app whose `/forever` never answers, with the count of those that were
 /// begun and of those that were dropped.
 fn endless() -> (App, Arc<AtomicUsize>, Arc<AtomicUsize>) {
@@ -816,10 +852,7 @@ fn ending(end: Ends) -> impl Fn(&mut Setup) {
         Ends::Broken | Ends::Left => {}
         Ends::Slow => setup.config.transport.write_timeout = MOMENT,
         Ends::Time => setup.config.transport.connection_timeout = Some(MOMENT * 3),
-        Ends::Drain => {
-            setup.admission.drain_timeout = MOMENT;
-            setup.left = 1;
-        }
+        Ends::Drain => setup.expire_after(MOMENT),
     }
 }
 
@@ -1094,9 +1127,17 @@ fn a_read_that_was_given_up_leaves_the_time_running() {
 #[test]
 fn whoever_reads_a_body_over_http1_hears_that_the_time_is_up() {
     everywhere(|at| {
-        for (end, reason) in [
-            (Ends::Time, Cancelled::ConnectionDeadline),
-            (Ends::Drain, Cancelled::DrainExpired),
+        for (end, reason, kind) in [
+            (
+                Ends::Time,
+                Cancelled::ConnectionDeadline,
+                io::ErrorKind::TimedOut,
+            ),
+            (
+                Ends::Drain,
+                Cancelled::DrainExpired,
+                io::ErrorKind::ConnectionAborted,
+            ),
         ] {
             let (app, begun, told) = holding();
             let server = start_with(at, app, ending(end));
@@ -1110,8 +1151,15 @@ fn whoever_reads_a_body_over_http1_hears_that_the_time_is_up() {
                 (server.stop)();
             }
             let error = lost(&told);
+            assert_eq!(error.kind(), kind, "{at:?} {end:?} {error:?}");
             assert_eq!(payload(&error), Some(reason), "{at:?} {end:?} {error:?}");
             let events = server.finish();
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, ListenerEvent::Panicked { .. })),
+                "{at:?} {end:?} {events:?}"
+            );
             let causes: Vec<_> = failures(&events).into_iter().map(|(_, c)| c).collect();
             assert_eq!(causes, [FailureCause::Cancelled(reason)], "{at:?} {end:?}");
         }
@@ -1361,10 +1409,14 @@ fn a_failed_upload_is_told_if_its_handler_does_not_come_back() {
             }
             let begun = Arc::<AtomicUsize>::default();
             let count = Arc::clone(&begun);
+            let dropped = Arc::<AtomicUsize>::default();
+            let drops = Arc::clone(&dropped);
             let mut app = app();
             app.route(Method::POST, "/lose", BodyLimit(4), move |req| {
                 let count = Arc::clone(&count);
+                let guard = Guard(Arc::clone(&drops));
                 async move {
+                    let _guard = guard;
                     assert!(req.body.collect(BodyLimit(4)).await.is_err());
                     count.fetch_add(1, Ordering::SeqCst);
                     assert!(fate != Fate::Panics, "on purpose");
@@ -1380,8 +1432,7 @@ fn a_failed_upload_is_told_if_its_handler_does_not_come_back() {
                 }
                 if fate == Fate::Goes {
                     setup.config.on_disconnect = OnDisconnect::Ignore;
-                    setup.admission.drain_timeout = MOMENT;
-                    setup.left = 1;
+                    setup.expire_after(MOMENT);
                 }
             });
             let part: &[u8] = if late { b"par" } else { b"parts" };
@@ -1441,7 +1492,13 @@ fn a_failed_upload_is_told_if_its_handler_does_not_come_back() {
             };
             assert!(same, "{at}: {second:?}");
             kept.take();
+            if fate == Fate::Goes {
+                assert_eq!(dropped.load(Ordering::SeqCst), 0, "{at}");
+            }
             let mut events = failures(&server.finish());
+            if fate == Fate::Goes {
+                dropped_exactly(&dropped, 1);
+            }
             // The client has gone without a goodbye.
             events.retain(|(phase, _)| *phase != Phase::Head);
             assert!(events.is_empty(), "{at}: {events:?}");
@@ -1629,9 +1686,7 @@ fn the_drain_time_and_that_of_the_connection_end_it_all() {
             let (app, begun, dropped) = endless();
             let server = start_with(at, app, |setup| {
                 if stops {
-                    setup.admission.drain_timeout = MOMENT;
-                    // The blocking server counts those it has to cut off.
-                    setup.left = 1;
+                    setup.expire_after(MOMENT);
                 } else {
                     setup.config.transport.connection_timeout = Some(MOMENT);
                 }
@@ -1663,8 +1718,7 @@ fn the_drain_time_and_that_of_the_connection_end_it_all() {
 fn a_reply_that_the_drain_time_cuts_off_is_told_as_one() {
     everywhere(|at| {
         let server = start_with(at, app(), |setup| {
-            setup.admission.drain_timeout = MOMENT;
-            setup.left = 1;
+            setup.expire_after(MOMENT);
         });
         let config = conn::Config::default()
             .stream_window(WINDOW)
@@ -1892,8 +1946,7 @@ fn work_that_outlives_its_stream_keeps_its_place() {
             setup.config.on_disconnect = OnDisconnect::Ignore;
             let limits = setup.config.http2.as_mut().unwrap();
             *limits = limits.max_concurrent_streams(3);
-            setup.admission.drain_timeout = MOMENT;
-            setup.left = 1;
+            setup.expire_after(MOMENT);
         });
         let mut client = server.client();
         client.flush().unwrap();
@@ -1910,7 +1963,7 @@ fn work_that_outlives_its_stream_keeps_its_place() {
         assert_eq!(begun.load(Ordering::SeqCst), 3);
         assert_eq!(dropped.load(Ordering::SeqCst), 0);
         assert_eq!(out_of_streams(&server.finish()), 1);
-        assert_eq!(dropped.load(Ordering::SeqCst), 3);
+        dropped_exactly(&dropped, 3);
     });
 }
 
@@ -2192,8 +2245,7 @@ fn a_connection_that_waits_does_nothing() {
         let server = start_with(at, app, |setup| {
             setup.config.transport.clocks.monotonic = Some(clock.handle());
             setup.config.on_disconnect = OnDisconnect::Ignore;
-            setup.admission.drain_timeout = MOMENT * 3;
-            setup.left = 1;
+            setup.expire_after(MOMENT * 3);
         });
         let quiet = |what: &str| {
             thread::sleep(MOMENT / 3);
@@ -2227,7 +2279,7 @@ fn a_connection_that_waits_does_nothing() {
         (server.stop)();
         quiet("a stop");
         server.finish();
-        reaches(&dropped, 1);
+        dropped_exactly(&dropped, 1);
     }
 }
 
@@ -2265,16 +2317,16 @@ fn a_stop_leaves_a_connection_alone_that_takes_no_more() {
         ASKED.fetch_add(1, Ordering::Relaxed);
     });
     for at in [(Kind::Threads, false), (Kind::Tokio, false)] {
-        let (app, begun, _) = endless();
+        let (app, begun, dropped) = endless();
         let server = start_with(at, app, |setup| {
             setup.config.transport.clocks.monotonic = Some(clock.handle());
             setup.config.exchange.keep_alive = false;
-            setup.admission.drain_timeout = MOMENT * 4;
-            setup.left = 1;
+            setup.expire_after(MOMENT * 4);
         });
         let mut client = server.client();
         client.get("/forever");
         reaches(&begun, 1);
+        assert_eq!(dropped.load(Ordering::SeqCst), 0, "{at:?}");
         (server.stop)();
         thread::sleep(MOMENT / 3);
         let before = ASKED.load(Ordering::Relaxed);
@@ -2282,6 +2334,7 @@ fn a_stop_leaves_a_connection_alone_that_takes_no_more() {
         let asked = ASKED.load(Ordering::Relaxed) - before;
         assert!(asked < 200, "{at:?}: {asked}");
         server.finish();
+        dropped_exactly(&dropped, 1);
     }
 }
 
@@ -2418,12 +2471,11 @@ fn an_upload_that_is_cancelled_is_told_once() {
 fn the_end_of_a_connection_waits_for_no_work() {
     everywhere(|at| {
         for breaks in [true, false] {
-            let (app, begun, _) = endless();
+            let (app, begun, dropped) = endless();
             let server = start_with(at, app, |setup| {
                 setup.config.on_disconnect = OnDisconnect::Ignore;
                 setup.config.transport.write_timeout = MOMENT;
-                setup.admission.drain_timeout = MOMENT;
-                setup.left = 1;
+                setup.expire_after(MOMENT);
             });
             // Only the socket holds anything up.
             let wide = conn::Config::default()
@@ -2454,8 +2506,10 @@ fn the_end_of_a_connection_waits_for_no_work() {
             let mut buf = vec![0; 1 << 16];
             while client.io.read(&mut buf).is_ok_and(|n| n > 0) {}
             assert!(start.elapsed() < TIME / 2, "{at:?} {breaks}");
+            assert_eq!(dropped.load(Ordering::SeqCst), 0, "{at:?}");
             // Nor is it told again.
             let events = server.finish();
+            dropped_exactly(&dropped, 1);
             assert!(events.is_empty(), "{at:?} {breaks} {events:?}");
         }
     });
