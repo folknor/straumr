@@ -179,8 +179,8 @@ pub enum SftpEnd {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Event {
-    /// A request for random bytes failed. The caller may recover, as when
-    /// RSA blinding continues without fresh ambient salt.
+    /// A request for random bytes failed. The caller may recover or return an
+    /// error.
     EntropyUnavailable,
     HttpAlternateAddress,
     HttpConnectionRetired {

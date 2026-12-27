@@ -639,3 +639,28 @@ Move: decide it together with SHR-024. Either encode into one buffer that is wip
 `docs/security.md` that the header value itself is not wiped.
 
 Bench: N/A
+
+## SHR-046 - What an observer may call is said in two ways
+
+`set_observer` in `crates/straumr-diagnostics/src/lib.rs`, the README of that crate, the root README and
+`docs/timeouts-and-errors.md` say that the observer must not call back into straumr. `docs/proxy-discovery.md` says that
+an application logger that needs a proxy itself can use the same resolver. Nobody says which other calls are allowed,
+say an HTTP request of a logger that ships its records: the other crates report while connections and handshakes wait.
+
+Move: one rule in all of these places, which says what may be called and from which events.
+
+Bench: N/A
+
+## SHR-047 - A write to a bare Unix socket can wait for ever, in the client and for WebSockets
+
+*Paths relative to `crates/`. The client and the other runtime from reading, not run.*
+
+Linux tells nobody who waits for room on a Unix socket that the write side was shut down, or that the peer has shut
+down reading and keeps the socket. The server's Tokio listeners are served over `web::runtime::UnixStream`
+(`straumr-server/src/web/runtime/unix.rs`), which looks again. `connect_unix` in `straumr-http/src/socket/connect.rs`
+returns the bare socket of Tokio or async-io, and a Tokio `WebSocket` of straumr-ws over a bare Unix socket that the
+caller passes waits the same way. A timeout ends such a wait, where one is set.
+
+Move: the type that looks again lives below all three, say in straumr-time, and each of them uses it.
+
+Bench: N/A

@@ -115,7 +115,7 @@ These intervals control how often the server checks or retries something.
 | Setting | Default | What it counts |
 | --- | --- | --- |
 | `Dialer::with_timeout` (`straumr-ws/dial` feature) | 30 s | Opening handshake from DNS lookup through proxy, TLS, and verified `101` response. (A connector such as `ProxyConnector` may enforce a shorter limit.) |
-| `accept`, `accept_with`, `connect`, `connect_with` | 10 s (`OPENING_TIMEOUT`) | The whole opening handshake on a stream of your own. `accept_until` and `connect_until` take any other time. The blocking `connect` and `connect_with` cannot interrupt every stream, such as a bare `TcpStream`: see below. The blocking `accept` functions take only a `TimedSocket`, or with the feature `tls` a blocking `TlsStream` over one. |
+| `accept`, `accept_with`, `connect`, `connect_with` | 10 s (`OPENING_TIMEOUT`) | The whole opening handshake on a stream of your own. `accept_until` and `connect_until` take any other time. On the blocking driver all of these take only a `TimedSocket`, with the feature `tls` a blocking `TlsStream` over one, or the stream of `blocking::dial`. `connect_over` takes any stream and a `Deadline`, which cannot interrupt every one of them, such as a bare `TcpStream`: see below. |
 | The end of a refused opening, after any `accept` | 1 s, not adjustable | Once the refusal is out, the server ends its output and throws away what still comes until the client closes too: 1 MiB at most, as the socket has it on the blocking driver, and as the stream you gave does on Tokio. Without that a reset could take the refusal along, as it still can for a client that goes on past these limits. It counts towards the time for the opening. The call returns `Error::Request` when it is over, also if either time ran out. |
 | `Dialer::with_tcp_keepalive` (`straumr-ws/dial` feature) | `Some(60 s)` | OS TCP keepalive idle time on dialled sockets. |
 | `Dialer::with_attempt_delay` (`straumr-ws/dial` feature) | 250 ms | As `limits.attempt_delay` of `straumr-http`. |
@@ -153,9 +153,8 @@ single fields (`ServerHandshake::from_request`, `ClientHandshake::verify`) may h
 `with_entropy`, `with_connector` and `with_tls`.
 
 `Dialer::with_timeout` covers only the opening handshake. On the blocking driver
-`accept_until` and `connect_until` take a `Deadline` on the clock of `Instant::now`, and a
-`TimedSocket`, a blocking `TlsStream` over one or the stream of `blocking::dial`, as `accept` and
-`accept_with` do. The clock of that last one has to go on together with the system's. On Tokio they
+`accept_until`, `connect_until` and `connect_over` take a `Deadline` on the clock of
+`Instant::now`. The clock of a stream of `blocking::dial` has to go on together with the system's. On Tokio they
 take a `Cutoff`. `Deadline::after(Instant::now(), timeout)` is no limit for a `Duration::MAX`. After
 opening:
 
@@ -164,12 +163,23 @@ opening:
   once. Everything counts from that call. The write timeout is not part of it.
 - On the **blocking driver**, the timers run while a call waits, with no timeout set on the
   stream, if the stream takes part: a `TimedSocket`, also under a blocking `TlsStream`, the
-  stream that `blocking::dial` returns, and any transport that asks its
+  stream that `blocking::dial` returns, that of a `Reply::takeover` or of
+  `tls::Acceptor::accept` in `straumr-server`, and any transport that asks its
   `straumr_time::Waits` how long it may wait. The read and write timeouts of such a stream
   are for a call that is to return before that. Over any other stream, such as a bare
-  `TcpStream` or an upgraded one of `straumr-server`, nothing can interrupt a call: the
-  timers, the write timeout and the limit of the opening are looked at between calls. Give
-  it a read timeout and a write timeout, and loop on `read`.
+  `TcpStream`, nothing can interrupt a call: the
+  timers, the write timeout and the limit of a `connect_over` are looked at between calls. Give
+  it a read timeout and a write timeout, and loop on `read`. The stream of a parked session
+  (`Reply::session`) has no call to interrupt: its reads do not wait, and the timers are looked at
+  whenever the session is called.
+- `shutdown` ends a blocking WebSocket and its stream, and `shutdown_with` does so for a stream of
+  any other type that is told how to end, as with `ws.shutdown_with(Stream::close)` on
+  `straumr-server`. Once both Closes are through it is no error in either driver if the peer
+  has left without waiting for the end of the stream. That says nothing about whether it had read
+  all.
+- When a blocking server stops, one read of a session that took over ends early.
+  `Error::is_timeout` holds for that too, and `straumr_time::is_recalled` on the `io::Error`
+  tells it from the silence of the peer.
 - On the **Tokio driver**, there is no background task: `recv` drives automatic
   Pongs, Close echoes, and `Keepalive` timers. Split the socket (`split`) so a
   slow send does not stall `recv`. The write timeout is judged by whichever half
@@ -207,7 +217,7 @@ opening:
 | --- | --- | --- |
 | `connect_timeout` | 30 s | From `connect` until the SFTP session is usable (network connect, key exchange, login; also sets `ssh`'s own `ConnectTimeout`). |
 | `idle_timeout` | 60 s | Wait without progress once connected (a complete reply or output accepted by the transport; local file I/O and idle time between calls do not count). |
-| `shutdown_timeout` | 5 s | Flushing output and waiting for the peer during `close`. When it is over the process is killed. That alone is no failure of `close`, since every request had its answer before. |
+| `shutdown_timeout` | 5 s | Flushing output and waiting for the peer during `close`. When it is over the process is told to end. That alone is no failure of `close`, since every request had its answer before. |
 | `last_words_timeout` | 2 s | Collecting process exit status and stderr after the pipe closes. |
 
 `Sftp::set_deadline(timeout)` bounds all subsequent work on an open session on
@@ -471,7 +481,7 @@ server can get a `close_notify` by that, and so can an `https` proxy on the way,
 sure to. The dialer does not try after a read, a write or a flush has failed, nor while a part of
 the opening request may still wait to go out. The stream of a connector of yours gets this one
 call of `poll_close`, also from the drop of the future. Once you have the WebSocket its end is
-yours. So is that of a stream you give to `connect`, `connect_with` or `connect_until` yourself: if
+yours. So is that of a stream you give to `connect`, `connect_with`, `connect_until` or `connect_over` yourself: if
 they fail they drop it without a close.
 
 ### The end of an HTTP/2 connection
@@ -592,7 +602,7 @@ setting that asks.
   was given a pooled connection and never began on it has `connection_reused() == None`, with
   `ErrorKind::ConnectionClosed`.
 - **`straumr-ws`:** On the blocking driver, after `is_timeout()` on `read`,
-  `read_into`, `flush`, `finish`, or `shutdown`, call the same method again. After
+  `read_into`, `flush`, `finish`, `shutdown`, or `shutdown_with`, call the same method again. After
   `is_timeout()` on `send`, `send_text`, `send_binary`, `ping`, or `close`, the
   message was already accepted: call `flush()`, not `send` again (which can send
   a second message) or `close` again (which returns `Error::Closed`). On Tokio,
@@ -671,9 +681,12 @@ The first end counts, even if somebody closes or drops the client later. A close
 out of time also has `SftpShutdownTimedOut`.
 
 `SftpPipeFailed` gives the operation and the I/O error kind for each read, write, flush or shutdown
-of a pipe and each wait, kill or reap of the process that fails, including cleanup after the session. It is a warning if it is about the process or its
-standard error, and otherwise at debug, since a server that goes away shows like that. The operation and the timeout in
-`SftpEnd::TimedOut` have the same types as `straumr_sftp::PipeOp` and `straumr_sftp::Timeout`.
+of a pipe, and for each failed look at whether the process has ended while the session lives. It is a
+warning if it is about the process or its standard error, and otherwise at debug, since a server that
+goes away shows like that. The operation and the timeout in `SftpEnd::TimedOut` have the same types as
+`straumr_sftp::PipeOp` and `straumr_sftp::Timeout`. `ProcessStopFailed` is a kill or a reap that failed,
+of the process of a session or of a settings helper, with the `owner`, always a warning. Its `op` has the
+type of `straumr_sftp::StopOp`.
 
 What a call returns to the code that made it is not an event as well. A refused certificate is
 one, since the handshake that finds it is often many layers below whoever would ask:
@@ -756,7 +769,11 @@ Some events say what no error does:
   all since then, this one included, and `since` says how long ago that was. The refusals after the last
   event of a bad time are only counted in the next one, which can be days later.
 - `TlsKeyLogEnabled`: a configuration was built that [logs its keys](tls-trust.md#key-logs).
-- `SftpShutdownTimedOut`: closing a session took longer than `shutdown_timeout`.
+- `SftpShutdownTimedOut`: closing a session took longer than `shutdown_timeout`. At debug, since every
+  request had its answer.
+- `ProcessOutlivesKill`, at `Warn`: a process is still there five seconds after its kill. Once for
+  each, with the `count` of all that are waited for and were seen to outlive theirs. At most 256 such
+  reports wait to be told, and then the oldest is left out.
 - `ServerPathLockUnavailable`: a Unix socket was bound, or is about to be removed, without
   the lock that keeps two servers from doing so at the same moment. `WouldBlock` means that
   somebody has held the lock for too long, any other kind that there is none to be had in that
@@ -771,7 +788,8 @@ Every server listener accepts a bounded `mpsc::SyncSender<ListenerEvent>` via
 and returns the connection-ending `ConnectionError` directly, never both).
 Sending is non-blocking (`try_send`): a slow or dropped receiver loses events
 without blocking the server, and `dropped_events()` (on `ShutdownHandle`,
-`web::runtime::AdmissionStats`, or `EventSink`) counts overflows.
+`web::runtime::AdmissionStats`, or `EventSink`) counts every event that found no room or
+no receiver.
 
 ```rust,no_run
 use std::{net::TcpListener, sync::mpsc};
@@ -807,12 +825,21 @@ a `Failure` in `Phase::Linger`, unless the server stops. A streamed reply withou
 with the end of the connection, so if that fails it is a `Failure` in `Phase::Response`.
 
 Every `ListenerEvent` emitted by `straumr-server` (`Rejected`, `AcceptFailed`, `AcceptRetry`,
-`Failure`, `Panicked`, `LingerLimit`, `Refused`) is also reported in redacted form to
-`straumr-diagnostics` (`ServerRejected`, `ServerAcceptFailed`, `ServerAcceptRetry`, `ServerFailed`,
-`ServerPanicked`, `ServerLingerLimit`, `ServerRefused`). The one exception is `NoThread`, since
+`Failure`, `Panicked`, `LingerLimit`, `Refused`, `PollWaitFailed`, `PollWaitFatal`,
+`PollRegistrationFailed`, `Evicted`, `Stopping`, `Drained`, `TaskPanicked`) is also reported in
+redacted form to `straumr-diagnostics` (`ServerRejected`, `ServerAcceptFailed`,
+`ServerAcceptRetry`, `ServerFailed`, `ServerPanicked`, `ServerLingerLimit`, `ServerRefused`,
+`ServerPollWaitFailed`, `ServerPollWaitFatal`, `ServerPollRegistrationFailed`, `ServerEvicted`,
+`ServerStopping`, `ServerDrained`, `ServerTaskPanicked`). The one exception is `NoThread`, since
 `ThreadStartFailed` has said so there already. Use `straumr-diagnostics` for unified
 stack-wide metrics and logs, and `with_events` when you need the server's
 `Peer`, `FailureCause`, or full `io::Error` cause chain.
+
+Some things only the diagnostics hear. `ServerAccepted` comes for each connection that got a
+place, and in a small channel would take the room of the failures. `ServerRequestTimeout` comes from
+the layer of `App::request_timeout`, which knows no server. `ServerPathLockUnavailable` and
+`ServerSocketCleanupFailed` are about a path, and `EntropyUnavailable` can come before there is a
+server.
 
 Pass the connection ID, listener index and peer in `blocking::ConnectionInfo`
 before the event sink in `blocking::serve_connection`. Its default identifies
@@ -821,8 +848,15 @@ an in-process connection with both numbers zero.
 `AcceptFailed` says that a listener is broken and accepts nobody any more. The others go
 on. Only when the last one has failed does the server drain its connections and return the
 error, as a `ListenerError`.
-`ServerPollWaitFatal` ends the listener loop. `ServerPollWaitFailed` signals
-a recoverable wait failure. Both poll events go directly to diagnostics.
+
+With `PollWaitFatal` the system cannot wait for the listeners at all, and a blocking server
+ends with that error. After a `PollWaitFailed` it tries again: `waits_for` says whether it could
+not wait for new connections (`WaitsFor::Listeners`) or for those that are parked without a thread
+(`WaitsFor::Connections`). `PollRegistrationFailed` says that the system does not watch the socket
+of a parked connection, which is then looked at now and then instead. These two are told once
+per streak, in the diagnostics too: the next one comes only after a wait has succeeded, or a socket
+was taken, in between.
+
 `ServerFailed.cause` preserves the failure category without payloads.
 Application and internal failures log at Warn, other connection failures at Debug.
 

@@ -102,7 +102,7 @@ the wait is below TLS, and a record that is not sent in time ends the connection
 application has taken a stream over, reads, writes and flushes are attempted at once and
 waited for on top of TLS, so such a call can end at any moment, and a later one sends the rest of
 a record first. A write returns what TLS has taken, whatever becomes of the rest. The end of the
-output still waits below TLS, for the write timeout. What a single wait
+output is such a call too, and says one `close_notify` however often it is made. What a single wait
 takes on each system is written once for both, in the hidden module `straumr_time::sockets`.
 
 A stream that sends before it reads, as a blocking `TlsStream` does, may find no room. It must
@@ -135,7 +135,8 @@ that set the bound knows the mark, by `Operation::cut`. It does its work and mak
 which has what was left of the transport's own timeout. So a timeout without the mark is the
 transport's, and is the caller's to hear of. A write that a deadline has ended for good is not
 tried once more at its end, and any other is. A transport that does not ask cannot be interrupted.
-An upgraded stream of the blocking server asks while a session has it to itself. A parked session
+An upgraded stream of the blocking server asks while a session has it to itself, and so does the
+stream of its `tls::Acceptor::accept`. A parked session
 waits for no input, and its output has the time of its queue.
 A bound can leave the transport's own timeout out, also one that has no end itself. A bound without
 an end marks nothing, since nothing can have ended by it.
@@ -226,7 +227,10 @@ alert alone does not tell the two apart: a refusal that chose a closure alert is
 ## Limits and time
 
 `Limit` and `PoolFull` name the limit that was reached, after its setting where it has one.
-A few are fixed, and a server can lower the number of streams. A connect timeout is shared with
+A few are fixed, and a server can lower the number of streams.
+In straumr-tls it is `tls::Error::Limit`, and `TlsLimit` names the bound. What a peer did to reach one of ours need not be
+forbidden, so it is never called a malformed message. A full output queue has a variant of its own, since
+the same call can be made again. Too many certificates are a reason to refuse the certificate. A connect timeout is shared with
 the requests that wait for the same dial only if the connector says that the limit was its
 own (`Error::of_own_limit`). Otherwise it is about the time of one request, and the others
 dial themselves. A total timeout is never shared. A failure that it came with is its source,
@@ -333,7 +337,11 @@ failure, unless it is directly the `BodyError` of the request.
 A driver that serves one connection returns what ended it as a `ConnectionError`. What goes
 wrong besides, and everything in a listener, goes to one `EventSink`. Its channel never waits
 for the receiver: an event without room is dropped and counted. A request holds the channel
-weakly, and work that may outlive its connection strongly. A listener that cannot recover is
+weakly, and work that may outlive its connection strongly. So do the listener and the poller
+until each has nothing more to say. The process-wide diagnostics hear all of it as well, in
+short, and of a peer that got a place only they do, since those would take the room of the failures.
+Whoever stops a blocking server leaves word of it with the state of the stop, and the listener tells
+it: a thread that stops the server may get no further before the server has ended. A listener that cannot recover is
 retired and told of as `AcceptFailed`, while the others go on. Only if it was the last one, or
 could not be made ready, does that end the server, as a `ListenerError`: it names the listener and what that
 could not do, and has the system's own error, with its code, as its source. A failure of the
@@ -471,7 +479,11 @@ then asks those of the crates below it. So a new error type belongs in that list
 prints what somebody else wrote stays out of it, with the reason there: the errors of straumr-sftp,
 which quote paths and servers, and those that name the pattern of a route. An error that wraps an I/O error of
 anybody's is not listed but looked into, since its own `Debug` knows only what is below its
-crate. `straumr_http::SafeDebug` is `Shown` for a connector of somebody else's, and
+crate. In straumr-server the list also says what becomes of a type if two sides get the error, such as
+the report of a connection and the reader of its body (`ours!` in `failure.rs`). One that can
+be cloned is the direct payload for both. Any other is the source of what one side gets, so nobody may look
+for it there as a payload. What the socket said is found through that, and through one TLS stream, by
+`time::said`. `straumr_http::SafeDebug` is `Shown` for a connector of somebody else's, and
 `Error::with_plain_source` vouches for a source that straumr-http cannot
 know, as straumr-proxy does for the errors of its routes. Requests, responses and heads show no header values, targets with their queries or
 bodies, only names or lengths of them. An authority of straumr-http-core shows no host.

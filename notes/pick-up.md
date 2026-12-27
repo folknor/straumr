@@ -10,7 +10,7 @@ Beside this page, `swarm-1226/` has:
   still true, what the item touches and what has to be decided. They were written between the commits of those two days, so
   check a claim before building on it.
 - `rulings.md`: what was decided on the way, item by item, with the commits.
-- `review-TLS-027.md`: a review of f790a1d, 60 rules one by one. Its gaps in the tests are the entry TLS-117.
+- `review-TLS-027.md`: a review of f790a1d, 60 rules one by one. Its gaps in the tests are closed.
 
 ## First: the adversarial review that is missing
 
@@ -53,20 +53,18 @@ have been reviewed, and 60abfb9, the one reader of certificates, CRLs and OCSP r
 
 Scouted, so an implementer can start from the report. Those in one line belong together:
 
-1. TLS-068, then TLS-006, then TLS-069: the rest of the TLS error work, in this order, one after the other. The design is in
-   `TLS-069-design.md`, its first step TLS-070 has landed.
+1. TLS-006, then TLS-069: the rest of the TLS error work, in this order, one after the other. The design is in
+   `TLS-069-design.md`.
 2. HTTP-012, HTTP-022, HTTP-024, HTTP-025: the HTTP core and its callers.
 3. HTTP-077, HTTP-119: what the server does not report, and ids that collide.
 4. SHR-024, EDGE-022 (with SHR-043): which secrets are wiped, and what the documentation promises.
-5. EDGE-051, EDGE-058: processes that survive their kill.
-6. SHR-028: the reading of PEM. Of its report the part on CRY-088 is done.
-7. CRY-033: the registry of signature algorithms.
+5. SHR-028: the reading of PEM. Of its report the part on CRY-088 is done.
+6. CRY-033: the registry of signature algorithms.
 
-Not scouted, and picked as the next ones worth it: TLS-117 (the tests that the review found missing), TLS-115 (an identity
-reads its certificates several times), TLS-116 (a refused ML-DSA key is told as a failed signature), HTTP-004, SHR-005, SHR-006, TOOL-046, and in `todo.md` the
+Not scouted, and picked as the next ones worth it: HTTP-004, SHR-005, SHR-006, TOOL-046, and in `todo.md` the
 lookup in a PAC script that tells a temporary failure from a missing name.
 
-Small ones that can go along with anything near them: CRY-089, TOOL-048.
+A small one that can go along with anything near it: TOOL-048.
 
 The other entries of `notes/` have not been scouted. All were compared with the code when the work stopped. Some can only be
 settled on a Mac, on Windows or on a real Sandy Bridge and say so. CRY-047 and TLS-035 in `todo.md` are there to stay. The open

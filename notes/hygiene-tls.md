@@ -264,39 +264,13 @@ compile-time relations become a `validate` at `build`, plus the assertions on th
 
 Bench: N/A
 
-## TLS-068 - Local limits are reported as faults of the message, each in another way
-
-*From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-| Limit | What the operator is told |
-| --- | --- |
-| hello over `MAX_CLIENT_HELLO`, or an unfinished ServerHello over `MAX_HS_PEEK` | `Decode`, "TLS decode error" |
-| more than `MAX_EXTENSIONS` | `Decode` |
-| buffered handshake bytes over 128 KiB | `RecordOverflow`, "TLS record-size limit exceeded", though every record was fine |
-| retry cookie extension body over 8 KiB | `IllegalParameter` |
-| too many certificates | `Certificate` with `CertificateReason::Limit(PathLimit::CertificateCount)` |
-| floods | `PeerFlood` or `QuietLimit` |
-| unread plaintext | `PlaintextBufferFull` |
-
-The error model asks that a kind name one event and whose it was, and that a limit be named. The
-variant `RecordOverflow` documents only the two record bounds. A chain that is too large for us is the
-likely case in practice, and its message sends the reader after the record layer or a TLS proxy.
-
-Move: `Error::Limit(TlsLimit)` with a variant for each constant, and one function from it to the alert
-that each has today.
-
-Enforceable: if the limits come through one type (finding TLS-065), its check functions return that error
-and no site chooses.
-
-Bench: N/A
-
 ## TLS-069 - Whoever reads the error learns the kind of fault and nothing else
 
 *From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
 
 `Decode`, `IllegalParameter`, `UnexpectedMessage` and `HandshakeFailure` carry nothing, and cover
 nearly all refusals of the engines. "TLS illegal parameter" can be any of dozens of checks: the
-sentinel, a session id, an unoffered suite, a second share or an oversized retry cookie. The code knows exactly which, usually with an RFC section in the comment above the `return`,
+sentinel, a session id, an unoffered suite or a second share. The code knows exactly which, usually with an RFC section in the comment above the `return`,
 and drops it. No diagnostic event tells it either. A handshake that fails over one of these
 between two parties leaves its operator with a debugger or a capture.
 
@@ -469,70 +443,26 @@ a test with a malformed signature in a chain and in a response.
 
 Bench: N/A
 
-## TLS-115 - Loading an identity reads the same certificates repeatedly
+## TLS-118 - The example for renewing a staple drops the stapled CRL
 
-In `tls/shown.rs`, `ShownChain::of` runs `decode_checked` and then `Certificate::parse_der`
-on successful inputs. In `tls/identity.rs`, `checked` parses the leaf again. Reuse the checked
-fields while retaining the separate handling of unreadable links and leaf errors.
-Count strict reads for a valid multi-certificate identity. The cost is unmeasured.
+The rustdoc of `ServerIdentity` in `crates/straumr-tls/src/tls/identity.rs` renews an OCSP response with
+`ServerIdentity::new(server.identity().identity().clone())`, which staples nothing but the new response. A server that
+also stapled a CRL loses it without a word. `server.identity().clone().stapled_ocsp_response(..)` keeps it.
 
-Bench: Compare identity construction with one and several certificates.
-
-## TLS-116 - A rejected ML-DSA public key is described as a signature failure
-
-In `x509/mod.rs`, both the docs and Display of `Error::MlDsa` mention only signatures.
-Reading a subject key one byte short yields this error with `InvalidKey` before any signature
-check. Cover keys in both places and pin the outer message and source on that input.
+Move: the example starts from `server.identity().clone()`, and the sentence above it says that starting from
+`identity()` drops every staple.
 
 Bench: N/A
 
-## TLS-117 - Direct tests missing at eight X.509 boundaries
+## TLS-119 - Client authentication and a single staple cannot be changed on a built server configuration
 
-Paths are relative to `crates/straumr-tls/src/`. The review at f790a1d found eight gaps in the tests.
+*Paths relative to `crates/straumr-tls/src/tls/`.*
 
-- `x509/cert/parse/checked.rs` accepts a zero serial and `tls/pki/store.rs` permits it on an anchor.
-  In `tls/pki/search.rs`, `candidate` refuses a peer with `InvalidSerial` before checking policy.
-  Test that strict parsing and anchor installation both succeed on the same zero-serial
-  certificate and that peer verification returns `InvalidSerial`.
+`ServerConfig::to_builder` keeps the settings, but `ServerConfigBuilder::client_auth` takes a whole `ClientAuth` and
+nothing takes it away again. `ClientAuth.required` (`trust.rs`) cannot be read back, and `client_policy` gives the roots
+only, so a caller cannot change the roots and keep the rest without remembering it. `ServerIdentity` has no way to drop
+one staple and keep the other, and the getters of the staples are `pub(crate)`.
 
-- In `x509/cert/parse.rs` and `x509/cert/parse/inspection.rs`, outer metadata survives a broken
-  TBS. Dependent fields require readable preceding names and dates. Verification requires matching algorithms. In
-  `tls/pki/verify.rs`, `verify_cert_against_issuer` checks parameter syntax before policy and
-  policy before the signature. Inspection cannot
-  replace the strict checks in `x509/cert/parse/checked.rs`. Extend `inspection_order_does_not_hide_readable_fields`
-  to inspect a bad serial, name, date or signature parameter before submitting each certificate
-  for trust. Compare each refusal with a fresh read and assert the first error when several faults coexist.
-
-- In `x509/cert/parse.rs`, `Tbs::split_at_extensions` allows each unique ID once from v2 onward,
-  issuer before subject. Each must encode a canonical BIT STRING. Add cases that reject either
-  ID in v1 and reject invalid unused bits in otherwise legal IDs.
-
-- In `tls/pki/identity.rs`, `verify_hostname` requires an exact IP family match. Test that a mapped
-  IPv6 reference fails against an IPv4 SAN. In `x509/name_constraints.rs`, `parse_subtrees` requires
-  equal address and mask widths and a contiguous mask. Test an odd combined length on the wire. Check that
-  `IpSubtree::new` rejects IPv6 /129. Check `address()` and `prefix_len()`, then show that `contains` keeps a
-  mapped base distinct from IPv4 and distinguishes addresses on opposite sides of a prefix that
-  ends inside a byte.
-
-- In `x509/time.rs`, `Time::from_unix` accepts every `u64`, but `encode` refuses years above 9999.
-  Assert what `Display` prints beyond that boundary. `Validity::accepts` includes both endpoints.
-  Test a certificate whose validity spans the Unix epoch at both endpoints and at the epoch.
-
-- In `x509/crl.rs`, `Entry::read` requires a minimal unsigned DER INTEGER for a revoked serial
-  of any width. Extend `wire_crl` cases to reject a negative serial and a redundant sign pad.
-
-- In `x509/crl.rs`, `crl_number` distinguishes absence from a malformed number. Test both results
-  and the `MissingOrInvalidNumber` skip in `tls/pki/revocation.rs` for each. Issuance stops at
-  159 bits, but a received number can be wider. Take a signed list with more than 20 number
-  contents octets through `check_revocation` and assert coverage. In `x509/serial.rs`, `CrlNumber`
-  orders by magnitude and increments without truncation. Test equal-width ordering and a
-  successor that keeps its width.
-
-- In `x509/ocsp.rs`, `read_single_response` requires a minimal unsigned serial of any width and
-  `rows_about` matches its exact magnitude. Test zero, negative values, redundant and necessary
-  sign pads, a wide match and a serial wider than a certificate permits beside a valid match.
-  `check_current` requires Unix times and saturates the inclusive age bound when `nextUpdate`
-  is absent. Test a received pre-epoch time for `InvalidTime` and an age that takes the bound
-  to `u64::MAX`.
+Move: decide which of these an application that reloads needs, and give it those.
 
 Bench: N/A

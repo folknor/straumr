@@ -19,6 +19,15 @@ breaking: raise the requirements on all straumr crates together.
   give `HandshakeFailure`. The ureq connector treats these as local failures.
   Wire alerts are unchanged.
 
+- **straumr-tls**: A limit of ours that a connection reaches has a name.
+  **Breaking change** for error matching: `Error::Limit` holds a `TlsLimit` and replaces `PeerFlood`,
+  `QuietLimit`, `PlaintextBufferFull` and `TooManyRecords`. It is also what a ClientHello, a list of
+  extensions, what a client reads before it knows the version, a retry cookie, handshake messages such as a long certificate chain, or skipped early
+  data past a limit give now, which were `Decode`, `IllegalParameter`, `RecordOverflow`,
+  `BadRecordMac` or `UnexpectedMessage`. `RecordOverflow` is only a record of the peer that is too long.
+  One of our own that cannot be built is `Error::Internal`, which the ureq connector treats as a local
+  failure. Wire alerts are unchanged.
+
 - **straumr-tls**: `Identity::new` also refuses a certificate signed under the identifiers of
   the OIW for DSA with the first SHA or SHA-1 and for RSA with MD2 or MD5 (1.3.14.3.2.21, 28, 24
   and 25), which it took for unknown ones. An OCSP response is refused if the name of its responder is
@@ -28,6 +37,18 @@ breaking: raise the requirements on all straumr crates together.
   more in an attribute of a request or a PKCS#8 key, in a policy qualifier and in a name, where the last
   is `UnsupportedName`. An unknown digest in PSS parameters or an unknown PRF in an encrypted
   key is `UnsupportedAlgorithm` whatever parameters it has.
+
+- **straumr-server**: The channel of `with_events` also has what the server says of itself, which only
+  the process-wide diagnostics had, without saying which server it was. `ListenerEvent` gains
+  `PollWaitFailed`, `PollWaitFatal`, `PollRegistrationFailed`, `Evicted` with the ids of the connections,
+  `Stopping`, `Drained` and `TaskPanicked`. A channel without room for the last events of a server counts
+  them in `dropped_events`. A failed wait, and a socket that the system does not watch, is told once until
+  it works again, in the diagnostics as well. A blocking server tells of a stop once it runs, in
+  order, and no longer from the thread that stops it. A Tokio server whose future is dropped
+  says that it stops, and tasks that it has aborted are no `ServerTaskPanicked`.
+- **straumr-server**: An error that two sides get, such as a reply's producer and the report of the
+  connection, keeps more of its types as the direct payload, among them `InvalidSetting`, `HandoffRefused` and
+  `PathError`. A timeout or a cancellation below TLS is recognised in it too.
 
 - **straumr-http**: Name lookups by the system and the loading of configured roots run on threads
   of their own with either driver. They ran on the pool of the `blocking` crate or on Tokio's,
@@ -94,8 +115,20 @@ breaking: raise the requirements on all straumr crates together.
 - **straumr-crypto**: New beside what moved: the module `cipher`, with an AEAD over AES-GCM and
   ChaCha20-Poly1305, `ct::last_nonzero`, the macro `with_digest!`, `Hmac::mac_parts`, PSS with a
   given salt (`PssSpec::sign_with_salt`), and the questions whether a signature fits an RSA key
-  (`PssSpec::fits`, `BoxedRsaPublicKey::fits_pkcs1v15`).
+  (`PssSpec::fits`, `BoxedRsaPublicKey::fits_pkcs1v15`). The private EC keys, which wiped themselves
+  already, are marked `ZeroizeOnDrop` as the RSA key is.
 
+- **straumr-crypto**: No RSA signature is made without randomness. If the system has none, signing
+  with `sign_pkcs1v15` or a given PSS salt is `Error::Entropy`, and so is issuing a certificate, a
+  request, a CRL or an OCSP response with an RSA key. It reported `EntropyUnavailable` and blinded
+  the computation with less. The signatures are the same as before. **Breaking change**:
+  `PssSpec::sign_with_salt` takes the random source for the blinding. A shared reference to an
+  `EntropySource` is an `RngCore`.
+- **straumr-tls**: Certificates, requests, CRLs and OCSP responses can be signed with a random source
+  of your own. Prepare them for `CertSigner::algorithm` and sign with `CertSigner::sign_with_rng`.
+  `Certificate::prepare_general` and `prepare_from_csr` prepare what `issue_general` and
+  `issue_from_csr` issue, also for a key in a device. For a request there are
+  `CertificationRequest::create_with_rng` and `create_with_extensions_and_rng`.
 - **All crates** draw from one generator, `straumr_crypto::rng::OsRng`, and take a source of your own
   as one type, an `Arc<dyn straumr_crypto::rng::EntropySource>`. **Breaking changes**: in place of a
   closure, `Dialer`, `ClientOpening`, `ClientHandshake` and `Connection` of straumr-ws take such a
@@ -179,9 +212,21 @@ breaking: raise the requirements on all straumr crates together.
 
 - **straumr-diagnostics** reports `SftpStarted` and `SftpEnded` with a session number and
   the reason at the end. **Breaking change** for observers. Match `SftpPipeFailed { op, kind }`
-  in place of `SftpReadFailed` and `SftpProcessStopFailed`. The operation distinguishes
-  reads, writes, flushes, shutdown, waits, kills and reaping.
+  in place of `SftpReadFailed`. The operation distinguishes reads, writes, flushes, shutdown and
+  waits.
   It is a warning only if it is about the process or its standard error.
+- **straumr-diagnostics**, **straumr-sftp** and **straumr-proxy**: A process that does not end when
+  it is killed is told of. `ProcessOutlivesKill` comes at `Warn` five seconds after the kill, once for
+  each, with the number of those that are left in the whole program. One thread, `straumr-reaper`,
+  waits for all of them. It starts with the first `ssh` or settings helper and stays, so nothing
+  depends any more on a Tokio runtime that nobody drives, and a lookup has its result while a helper
+  still hangs. If the system has no thread for it, no process is started: that is `Error::WorkerSpawn`,
+  now with the Tokio driver too. A settings helper that somebody else has reaped is no longer
+  killed, since its number can belong to another program. **Breaking changes**: a failed kill or reap is
+  `ProcessStopFailed { owner, op, kind }`, for settings helpers too, which replaces `SftpProcessStopFailed`.
+  `PipeOp` has lost `Kill` and `Reap`, and `Failure::cleanup` of straumr-sftp is a `StopFailure` with a
+  `StopOp`. `SftpShutdownTimedOut` is at debug, since nothing is lost by it.
+
 - **straumr-sftp** no longer returns a session whose connection is known to have ended while it
   opened. The blocking driver did if bytes followed the server's last answer. A process that
   somebody else has reaped, as when the application ignores `SIGCHLD`, is not killed any more:
@@ -653,6 +698,18 @@ breaking: raise the requirements on all straumr crates together.
 - **straumr-ws**: Added `blocking::connect_over`, which is `connect_with` over any stream with a
   `Deadline`, and `WebSocket::shutdown_with`, which is `shutdown` for a stream that is not
   `Punctual` and is told how to end it.
+- **straumr-ws**: **Breaking change**: `blocking::connect` and `connect_with` take only what
+  `accept` takes, a `TimedSocket`, a `TlsStream` over one or the stream of `dial`, so their 10 seconds
+  always hold. Put a `TcpStream` into `TimedSocket::new`, or use `connect_over`.
+- **straumr-ws**: Once both Closes are through, `shutdown`, `shutdown_with` and the Tokio `finish` no
+  longer fail because the peer has left and its system answers with a reset. Any other failure of the
+  stream is told, also behind an end without a `close_notify`, which used to hide it.
+- **straumr-server**: The blocking `tls::Stream` of `tls::Acceptor::accept` takes part in the timers of
+  a blocking WebSocket too. **Breaking change**: a write, a flush or a `close` of it that runs out of
+  time gives `WouldBlock` and can be made again, where it was `ConnectionAborted` and the end. An
+  empty read returns at once. Its `close`, and that of a taken-over stream on TLS, can be interrupted by
+  the close timeout of a WebSocket, says one `close_notify` however often it is called, and ends
+  the socket also if the goodbye has failed.
 - **straumr-server** and **straumr-ws**: The timers of a blocking WebSocket run over the stream of
   `Reply::takeover` with no timeout set on it. Use `ws.shutdown_with(Stream::close)` to end both.
   Over TLS a write to such a stream that runs out of time no longer ends the connection: it returns

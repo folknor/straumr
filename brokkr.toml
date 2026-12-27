@@ -294,6 +294,20 @@ paths = ["crates/**/*.rs", "devtools/**/*.rs"]
 exclude = ["crates/straumr-crypto/src/rng/mod.rs"]
 message = "draw from straumr_crypto::rng::OsRng, or from the EntropySource that the caller gave"
 
+# What draws randomness takes the source, so that the caller's governs all of it. A
+# convenience that takes none stands beside a form that does, which its marker names. This
+# does not see a call to such a convenience: the tests with a source that fails do.
+[[textlint]]
+name = "crypto-system-source-is-a-convenience"
+pattern = '(?:&(?:mut\s+)?|[=(]\s*)(?:\w+::)*OsRng\b|\bOsRng\s*\.'
+require_live_paths = true
+paths = ["crates/straumr-crypto/src/rsa/**/*.rs", "crates/straumr-crypto/src/ec/**/*.rs", "crates/straumr-crypto/src/mldsa/**/*.rs", "crates/straumr-crypto/src/mlkem/**/*.rs", "crates/straumr-crypto/src/jose.rs", "crates/straumr-tls/src/x509/**/*.rs"]
+region = "code"
+test_code = "skip"
+allow_marker = "// system source:"
+allow_marker_above = 1
+message = "take the source as a parameter, or call the form that does and name it in `// system source: ...`"
+
 # An intrinsic inside `unsafe` escapes the compiler's check that the kernel is
 # compiled with the features it needs. An attributed kernel is a safe function,
 # and `unsafe` is for memory.
@@ -446,6 +460,27 @@ region = "code"
 test_code = "skip"
 allow_marker = "// measured: per-block wipe"
 message = "wipe with crate::zeroize or cpu::wipe, and take a mask through crate::ct::barrier"
+
+# A secret here is in a type that wipes itself on drop: `BoxedUint`, `Limbs` or `Zeroizing`.
+# A wipe by hand reads as if to forget one were a leak, and a panic skips it. The kernels in
+# bignum/ifma.rs go by the contract of `cpu::wipe`.
+[[textlint]]
+name = "crypto-no-hand-wipe"
+pattern = '\bzeroize\('
+require_live_paths = true
+paths = ["crates/straumr-crypto/src/rsa/**/*.rs", "crates/straumr-crypto/src/bignum/boxed*.rs", "crates/straumr-crypto/src/bignum/inverse.rs", "crates/straumr-crypto/src/bignum/limbs.rs", "crates/straumr-crypto/src/mlkem/indcpa.rs", "crates/straumr-crypto/src/mlkem/kem.rs", "crates/straumr-crypto/src/ec/boxed.rs"]
+region = "code"
+test_code = "skip"
+message = "hold the secret in BoxedUint, Limbs or Zeroizing, which wipe it on drop"
+
+[[textlint]]
+name = "bignum-limbs-owner"
+pattern = '\bVec(?:::)?<(?:Limb|u64)>|\bvec!\[\s*0(?:_?u64|\s+as\s+Limb)?\s*;'
+require_live_paths = true
+paths = ["crates/straumr-crypto/src/bignum/boxed*.rs", "crates/straumr-crypto/src/bignum/inverse.rs", "crates/straumr-crypto/src/bignum/ifma.rs"]
+region = "code"
+test_code = "skip"
+message = "keep limbs in Limbs, which wipes itself on drop and cannot grow"
 
 # Code unused on some targets says so per item with `expect(dead_code)`, so the
 # attribute fails the build the day the code becomes used or goes away.
@@ -880,6 +915,18 @@ region = "code"
 test_code = "skip"
 message = "start it with straumr_diagnostics::NamedThread, under a name that no other thread has"
 
+# One that somebody else has reaped must not be killed, and one that a kill does not end has to
+# be waited for and told of. The one place there has it right for every crate.
+[[textlint]]
+name = "process-kill-owner"
+pattern = '\bChild::kill\b|\.kill\(\)'
+require_live_paths = true
+paths = ["crates/*/src/**/*.rs"]
+exclude = ["crates/straumr-diagnostics/src/process.rs", "crates/straumr-family-tests/src/**", "crates/straumr-test-support/src/**"]
+region = "code"
+test_code = "skip"
+message = "end it with straumr_diagnostics::process::Reaper::stop"
+
 # What a panic was thrown with can panic too when it is dropped, and a catch that forgets
 # that ends the process or a connection of others. The four functions there have it right.
 # The few places that need the panic itself say in the marker what becomes of it: it goes on,
@@ -1030,6 +1077,21 @@ exclude = ["crates/straumr-server/src/web/reply.rs"]
 region = "code"
 test_code = "skip"
 message = "answer with Reply::refused, which keeps the reason, or return the NoWorker or NoPlace"
+
+# An application that listens to one server has only its channel, and the process-wide
+# diagnostics do not say which server an event is about. What no server can be asked for says
+# so in the marker. The test stub has no channel.
+[[textlint]]
+name = "server-event-owner"
+pattern = '\breport!\s*\('
+require_live_paths = true
+paths = ["crates/straumr-server/src/**/*.rs"]
+exclude = ["crates/straumr-server/src/events.rs", "crates/straumr-server/src/stub.rs"]
+region = "code"
+test_code = "skip"
+allow_marker = "// diagnostics only:"
+allow_marker_above = 1
+message = "tell it as a ListenerEvent through the EventSink or WeakSink of the server, or say with // diagnostics only: on the line above why there is none"
 
 # The values that HTTP/2 gives a connection before any SETTINGS. In these files
 # either number is nearly always one of them.

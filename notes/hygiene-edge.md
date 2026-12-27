@@ -157,21 +157,6 @@ HTTP error, the fetcher could drop its wrapper.
 
 Bench: N/A
 
-## EDGE-051 - What becomes of a failed kill depends on the crate
-
-*From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-In `process.rs`, `stop` reports a failed kill through `SftpPipeFailed` with
-`PipeOp::Kill`. In straumr-proxy, `Running::drop` in `system/process.rs` discards the
-results of `kill` and `wait`. If the child survives, that thread can wait indefinitely.
-Only the SFTP operator hears about the failed kill.
-
-Move both reports to a shared `ProcessStopFailed { owner, kind }` event. Listing
-`Child::kill` in `disallowed_methods` for both crates would make each call site explain
-the exception.
-
-Bench: N/A
-
 ## EDGE-057 - Windows tests use a stand-in for `ssh`
 
 *From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
@@ -189,48 +174,15 @@ the tests in `scripts/ci_required_tests.py`.
 
 Bench: N/A
 
-## EDGE-058 - The reaper keeps polling children that survive a kill request
+## EDGE-085 - A logger on a thread of the blocking pool can wait for that pool for ever
 
-*From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
+*Paths relative to `crates/straumr-proxy/src/`. From reading, not run.*
 
-On Unix, when a child outlives its Tokio runtime, `orphans::adopt` in
-`driver/tokio/child.rs` can add it to `ORPHANS`. The list has no size limit. The reaper
-polls surviving children with a delay capped at one second. A program that creates a
-runtime per job can accumulate children stuck on a lost file system. The blocking
-driver can leave a thread waiting for each child.
+The work of a proxy lookup runs on a thread of the blocking pool, and what it gathered is reported on that thread
+(`told_after` within `Claim::run_then` in `work.rs`). A logger that does a synchronous lookup from such an event waits
+for work that is queued on the same pool. If every thread of the pool does, none of the queued work starts.
+`docs/proxy-discovery.md` says so under "Events of a lookup".
 
-In straumr-proxy, `helper::READERS` limits concurrent helper reads to 64. A reader can
-keep its permit after the child exits if a descendant holds stdout open.
-
-Report how many children are still running several seconds after a kill request. Test
-that event.
-
-Bench: NONE - Measuring reaper wake-ups requires children that survive a kill request.
-The children in `sftp-close` exit when killed.
-
-## EDGE-083 - A test of a PAC load without an answer fails now and then
-
-`a_load_without_an_answer_is_done_again_with_it` in `straumr-proxy/src/pac/script/names/tests.rs` failed twice on
-2026-12-27, each time once in a full `brokkr check`. The cause is not known, and the two reports differ:
-
-- The last assertion failed, the one that compares the causes of `ask` with `NameTimeout` of the load and
-  `NamePending` of the question. A second thread waits there behind the lookup of the first while a hand clock runs
-  out, so the order of the two may matter.
-- `RecvError` at the `recv` in the resolver of `Slow`. That line also panics in a lookup thread that is left when a
-  test drops its sender, so this can be the message of such a thread and not the first failure.
-
-Bench: N/A
-
-## EDGE-084 - A slow peer on a caller's own stream makes a warning at `close`
-
-`Event::level` in `straumr-diagnostics/src/lib.rs` gives `Warn` for `SftpShutdownTimedOut`, and its rustdoc says that
-peer-triggered failures stay at debug, transport timeouts included. A session over a stream of the caller's
-(`tokio::Sftp::from_io`) whose `close` waits past `shutdown_timeout` for a peer that does not read or does not hang up
-gives this warning with no process, no lost data and no unanswered request: the rustdoc of the event says that every
-request had its answer. With an `ssh` that had to be killed the warning is about a process of this host, and the event
-does not say which of the two it was. From reading, not run.
-
-Move: decide which level a stream without a process should get, and if it is debug, have the event or its level tell
-the two apart.
+Move: report outside of the pool, and still report when the caller has dropped its future.
 
 Bench: N/A

@@ -64,6 +64,9 @@ or more in PKCS#8 and CSR attributes, in the values of a name and in unknown pol
 the name of its responder and its list of certificates read more strictly, and an unknown hash in a row more
 leniently. PSS and PBES2 parameters are judged after the algorithm is known.
 
+2c2ba4f0 changed the reader of PKCS#8 after that: a version 2 private key without its public key is now read, whatever
+its type. `private_keys` and `pbes2` in the command reach it; their seeds are all version 1.
+
 From `devtools/fuzz`: `python3 run_all.py 10 - der keys private_keys pbes2 x509 csr crl ocsp`
 
 Bench: N/A
@@ -74,8 +77,39 @@ A run for the user to start; agents do not. de145175 changed both checks of the 
 only the seeds and saved inputs have been replayed against them. `drivers::refused` is a new oracle for names that are
 refused for the connector (`UrlError::Connector`); that check had not run since 085ec43, because `WsUrl::parse` refuses
 such names before the target got that far. `drivers::route` now fails on any URL error from dialing what `WsUrl::parse`
-accepted, so a mutated authority that parses and then fails to dial is a finding.
+accepted, so a mutated authority that parses and then fails to dial is a finding. The same commit changed what
+`WsUrl::parse` takes for a scheme, which decides between its two scheme errors.
 
 From `devtools/fuzz-ws`: `python3 run_all.py 60 1 url`
+
+Bench: N/A
+
+## TOOL-053 - Fuzz the drivers of the WebSocket since bce234e9
+
+A run for the user to start; agents do not. bce234e9 changed the blocking and the asynchronous driver of `straumr-ws`,
+how they keep their timers and what a failed send wakes, and only the seeds and saved inputs have been replayed
+against them. The commit that let `tls::Stream` of `straumr-server` take part in those timers then changed in `ending.rs`,
+for both drivers, which failures count once both Closes are through. The targets `blocking_driver` and `async_driver` of
+`devtools/fuzz-ws` run them.
+
+From `devtools/fuzz-ws`: `python3 run_all.py 60 1 blocking_driver async_driver`
+
+Bench: N/A
+
+## TOOL-052 - Fuzz the reader of server names in a ClientHello since ef450a93
+
+A run for the user to start; agents do not. ef450a93 changed `parse_server_name` in
+`crates/straumr-tls/src/tls/codec/extension.rs`, and only the seeds and saved inputs have been replayed against it. It
+reads the whole list now: an empty host name or a cut entry is a decode error, and a name type that comes again is
+`illegal_parameter`. The `client_hello` target of `devtools/fuzz` reaches it through `peek_client_hello`. That target's
+one seed is the RFC 8448 hello, and it checks that a complete hello stays complete and that no prefix of it is an
+error, not what name was read.
+
+The commit also changed how a client that offers TLS 1.2 and 1.3 judges an alert before the server has chosen
+(`alert_policy` in `tls/conn/client.rs`, `InboundAlertPolicy::Unversioned`). No target reaches that: none gives a
+client of both versions bytes of its own choosing. Only the tests cover it. `client_hello` reaches the same rule where a
+server applies it to alerts ahead of the hello, which did not change in what it accepts.
+
+From `devtools/fuzz`: `python3 run_all.py 10 - client_hello`
 
 Bench: N/A

@@ -438,21 +438,6 @@ public `Duration` fields of the config types and requires each name on the page.
 
 Bench: N/A
 
-## HTTP-075 - Two channels with different contents
-
-*From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
-
-`docs/timeouts-and-errors.md` promises
-that every `ListenerEvent` except `NoThread` is also a diagnostic. The docs mention direct poll reports. Other gaps remain too:
-an application that uses `with_events` never hears of `ServerPollWaitFailed`,
-`ServerPollWaitFatal`, `ServerPollRegistrationFailed`, `ServerEvicted`, `ServerStopping` or `ServerDrained`. The poll events
-are failures of its server. They
-bypass `EventSink` and call `report!` themselves (`blocking/listener.rs`, `web/park.rs`).
-Fix: everything goes through `EventSink::emit`. Enforce: textlint, `report!` in
-`crates/straumr-server/src` only in `events.rs` and `stub.rs`.
-
-Bench: N/A
-
 ## HTTP-077 - Significant things in the server that nobody reports
 
 *From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
@@ -469,41 +454,6 @@ Bench: N/A
     nor a handshake says anything once that is overdue. As far as I read,
     `tls::Identity::new` does not look at the validity either. The clients see it, the server
     does not.
-
-Bench: N/A
-
-## HTTP-079 - The server's lists of its own error types are kept by hand and disagree
-
-*From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
-*`Kept::told` and `known` are two lists of "our" error types, kept by hand. Fact: they differ.*
-
-`Kept::told` and `known` are two lists of "our" error types, kept by hand. Fact: they differ. (`failure.rs`)
-
-| Payload | `known` (recognised for `Debug`) | `Kept::told` (copied when shared) |
-|---|---|---|
-| `BodyError`, `Cancelled`, `UsageError`, `Http2Error`, `ResetCause`, `NoPlace`, `NoWorker`, `tls::Error`, `Expired` | yes | yes |
-| `ConnectionError`, `ListenerError`, `HandoffRefused`, `BufferedFinalRequired`, `InvalidSetting`, `Refusal`, `Silent`, `IdentityError` | yes | no |
-| `CutShort`, `WireTimeout` | yes | no |
-
-  A shared `CutShort` comes back as `Kept`, and `cut_short()` is false for it.
-  If a transport error carrying `Cancelled` is shared, `time::cancelled` also
-  misses the payload behind `Kept`. The test
-  `a_kept_error_is_recognised_the_same_whoever_holds_it` covers neither case.
-
-  Fix: one trait or one enum `Ours` with "how to copy it" and "may be shown", implemented
-  beside each type, and both functions ask that. Enforce: a macro that makes both lists
-  from one, and the family test that already lists all public error types.
-
-*From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
-*The list of "our" errors is kept in two places that disagree.*
-
-`known` (the redaction rule for `Debug`) and `Kept::told` (what keeps its payload when an
-error is shared) in `failure.rs` each enumerate the crate's payload types. `known` knows
-`ConnectionError`, `ListenerError`, `HandoffRefused`, `Silent`, `IdentityError` and `Kept`. `told` has none of
-these. `known` also shows `outbox::Failure` with its cause, while `told` wraps it when shared.
-
-Enforcement: yes. A private trait `Ours` implemented by each payload type, or one macro
-table that both read. Today a new payload type compiles and is wrong in both.
 
 Bench: N/A
 
@@ -689,43 +639,6 @@ Direction: one process-wide counter for ids, or a server number in `Whose`. The 
 for listeners on both servers.
 
 Bench: N/A
-
-## HTTP-129 - The TLS stream of straumr-server still waits below TLS
-
-*From `ws`; paths relative to `crates/straumr-server/src/`.*
-
-The reads, writes and flushes of an upgraded stream that a session took over take part in the bounds of
-`straumr_time::Waits`: they are attempted at once and waited for on top of TLS, by `Taken` in `blocking/taken.rs`.
-Two places do not yet:
-
-- `web::blocking::Stream::close` over TLS: the `Tls` arm of `finish_at_once` in `blocking/transport.rs` calls the
-  waiting `finish_writing`. So the close timeout of a WebSocket cannot interrupt `shutdown_with(Stream::close)`, and
-  a `close_notify` without room for the write timeout ends the connection. Move: a `finish_at_once` in
-  `tls/stream.rs` that keeps its progress. A failure to shut the socket after a successful goodbye is kept and
-  returned again. A goodbye that fails for good still shuts the socket and is returned.
-- The public `tls::Stream` of `tls::Acceptor::accept` does not ask at all. Move: its `Read`, `Write` and `close`
-  through `Taken`, with a `Waits` of its own.
-
-Enforced by: a record that is cut, then several calls of `close` without room: the payload once, one `close_notify`,
-the end. And a failure to shut the socket that is returned twice.
-
-That any other stream, such as a bare `TcpStream`, cannot be interrupted is settled: see the comment at
-`blocking::WebSocket::finish` in straumr-ws.
-
-Bench: N/A
-
-## HTTP-130 - The time limit of a blocking WebSocket opening cannot interrupt every stream
-
-*From `ws`; paths relative to `crates/`.*
-
-`connect` and `connect_with` have 10 s in both drivers. On the blocking one a bare `TcpStream` whose peer says nothing
-still keeps the thread. `connect_over` is there for any stream, with a deadline and a rustdoc that says so. Left to do:
-have the other two require `Punctual`, in `straumr-ws/src/blocking.rs`, and move the two calls of `connect` over a
-`TlsStream<Peer>` in `straumr-server/tests/tls.rs` to `connect_over`, which that bound refuses. So it does for the
-`Memory` of `devtools/bench/src/ws/handshake.rs`. The docs that name who
-takes what follow: the module docs and README of straumr-ws, and `docs/timeouts-and-errors.md`.
-
-Bench: PARTLY - `brokkr bench ws-handshake --driver blocking,tokio --side server,client`: us_per_handshake, what the limit on every opening adds.
 
 ## HTTP-162 - A panic of the caller's own code can still reach others in straumr-http
 
