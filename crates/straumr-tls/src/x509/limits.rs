@@ -13,11 +13,9 @@ pub(crate) struct VerifyLimits {
     pub comparisons: usize,
     /// Larger RDNs are undecodable for exhaustive attribute pairing.
     pub rdn_attributes: usize,
-    /// Per certificatePolicies or policyMappings extension. Bounds the
-    /// fan-out before the policy tree cap applies.
+    /// Per certificatePolicies or policyMappings extension, and so for the policies that a
+    /// path can come to: no certificate adds more than it has.
     pub policy_entries: usize,
-    /// Includes the root and all rows, including mapped siblings.
-    pub policy_nodes: usize,
     /// Bounds quadratic duplicate detection in every list of extensions.
     pub extensions: usize,
 }
@@ -33,7 +31,5 @@ pub(crate) const VERIFY_LIMITS: VerifyLimits = VerifyLimits {
     comparisons: 100_000,
     rdn_attributes: 8,
     policy_entries: 256,
-    // Same policy tree ceiling as OpenSSL after CVE-2023-0464.
-    policy_nodes: 1000,
     extensions: 64,
 };

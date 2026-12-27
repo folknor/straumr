@@ -119,8 +119,6 @@ pub enum CertificateReason {
     NameConstraint(NameForm),
     /// The path is not valid for any certificate policy, and must be.
     Policy,
-    /// The policies of the path are too many to work out.
-    PolicyNodes,
     /// The path is longer than this crate follows.
     PathDepth,
     /// Its key or the certificate itself is on the store's distrust list.
@@ -235,7 +233,6 @@ impl core::fmt::Display for CertificateReason {
             Self::PathLen => "the path is longer than an issuer allows",
             Self::NameConstraint(_) => "a name is outside what the issuer may certify",
             Self::Policy => "the path is valid for no certificate policy",
-            Self::PolicyNodes => "the certificate policies are too many to work out",
             Self::PathDepth => "the path has too many certificates",
             Self::Distrusted => "the certificate or its key is distrusted",
             Self::RevocationUndetermined => "no CRL of the issuer can be used",
@@ -302,12 +299,12 @@ impl CertificateReason {
 
     /// Whether it can be laid to the certificate at which it came up. A bound
     /// on the work is about the whole search, but for the size of a single
-    /// certificate. An empty policy tree can be past repair long before the
+    /// certificate. No policy may be left long before the
     /// certificate that needed a policy.
     fn concerns_one_certificate(&self) -> bool {
         match self {
             Self::Limit(limit) => *limit == PathLimit::CertificateBytes,
-            Self::PolicyNodes | Self::PathDepth | Self::Policy => false,
+            Self::PathDepth | Self::Policy => false,
             _ => true,
         }
     }
@@ -364,7 +361,6 @@ impl CertificateReason {
                 NameForm::Directory => Cause::DirectoryConstraint,
             },
             Self::Policy => Cause::Policy,
-            Self::PolicyNodes => Cause::PolicyNodeLimit,
             Self::PathDepth => Cause::PathDepthLimit,
             Self::Distrusted => Cause::Distrusted,
             Self::RevocationUndetermined => Cause::RevocationUndetermined,
@@ -549,7 +545,7 @@ mod tests {
     #[test]
     fn what_no_certificate_explains_has_no_position() {
         use CertificateReason::*;
-        for reason in [Limit(PathLimit::Signatures), PolicyNodes, PathDepth, Policy] {
+        for reason in [Limit(PathLimit::Signatures), PathDepth, Policy] {
             assert_eq!(Fault::at(reason.clone(), 1), Fault::from(reason));
         }
         for reason in [Expired, Limit(PathLimit::CertificateBytes)] {

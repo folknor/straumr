@@ -1465,7 +1465,6 @@ pub enum CertificateRejection {
     UriConstraint,
     DirectoryConstraint,
     Policy,
-    PolicyNodeLimit,
     PathDepthLimit,
     Distrusted,
     RevocationUndetermined,

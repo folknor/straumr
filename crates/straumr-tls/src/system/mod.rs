@@ -73,7 +73,7 @@ pub(crate) use path::judge;
 /// a policy that permits less on certificates than the public profile, such as the private
 /// one: what the system knows of revocation and of its own trust lists cannot be held to
 /// it.
-/// The rule for [`issuers`](crate::tls::ClientConfigBuilder::issuers) is applied everywhere. On
+/// The rule for [`issuers`](crate::tls::ClientPolicy::issuers) is applied everywhere. On
 /// Windows and macOS that is after the system has accepted, on the path it chose,
 /// and a refusal is final even if another path would have done. The keys of that
 /// path and the algorithms of its signatures are held to the public profile in the

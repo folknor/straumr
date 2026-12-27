@@ -302,6 +302,10 @@ any budget fails validation):
 - **32** complete path closures.
 - **100,000** name-constraint comparisons.
 
+Certificate policies are worked out as in RFC 5280 section 6.1: where an anchor, an issuer or the
+peer's own certificate demands one with `policyConstraints`, the path has to be valid for some policy.
+Which one does not matter, and a caller cannot ask for a certain one.
+
 The default `public()` profile requires RSA keys of at least 2048 bits, permits
 SHA-512 with RSA PKCS#1 for certificates and revocation signatures, and rejects
 Ed25519 keys everywhere. See
@@ -418,8 +422,11 @@ use straumr_tls::tls::{ClientPolicy, IssuerPolicy};
 let policy = ClientPolicy::public().issuers(IssuerPolicy::refuse_p256());
 ```
 
-Set it via `issuers(...)` on a policy or config builder, or
-`with_issuer_policy(...)` on `CertificatePolicy` or `TlsPolicy`.
+The rule is part of the policy: set it with `issuers(...)` on a `ClientPolicy` or a
+`ServerPolicy`, before the configuration is made from it. A configuration keeps its policy, also
+through `to_builder()`. `TlsPolicy::with_client_policy(...)` takes the policy for HTTP, proxies and
+WebSockets, and the configurations from `TlsPolicy::custom` bring their own. A `CertificatePolicy`,
+which has no such policy, has `with_issuer_policy(...)`.
 
 - It judges every issuer on the path, including the trust anchor (even if not
   sent by the peer), and never the peer's own leaf key, exact pins, or

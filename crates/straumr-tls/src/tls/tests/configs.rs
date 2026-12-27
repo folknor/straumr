@@ -288,7 +288,7 @@ fn a_configuration_offers_what_it_says() {
             client = client.identity(identity);
         }
         if let Some(issuers) = issuers {
-            client = client.issuers(issuers);
+            client = client.policy(|p| p.issuers(issuers));
         }
         let client = client.build().unwrap();
         let sent = Connection::client(&client).unwrap().pop();
@@ -432,14 +432,13 @@ fn the_private_profile_has_no_exceptions() {
             beyond(PolicySetting::ExtendedMasterSecret),
         ),
         (
-            |b| b.issuers(IssuerPolicy::accept_p256()),
+            |b| b.policy(|p| p.issuers(IssuerPolicy::accept_p256())),
             beyond(PolicySetting::Issuers),
         ),
         (
             |b| {
-                b.issuers(IssuerPolicy::only_private_p256([crate::CertSha256(
-                    [7; 32],
-                )]))
+                let named = [crate::CertSha256([7; 32])];
+                b.policy(|p| p.issuers(IssuerPolicy::only_private_p256(named)))
             },
             beyond(PolicySetting::Issuers),
         ),

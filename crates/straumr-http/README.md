@@ -98,8 +98,7 @@ on invalid settings.
   build a `straumr_tls::tls::RootCertStore` and set `Config::connector` to
   `Arc::new(Direct(TlsPolicy::with_trust(Trust::roots(roots)?)))`. Use
   `TlsPolicy::with_client_policy` (for example `ClientPolicy::private()`),
-  `TlsPolicy::with_issuer_policy`, another `straumr_tls::tls::Trust`, or
-  `TlsPolicy::custom` for further control.
+  another `straumr_tls::tls::Trust`, or `TlsPolicy::custom` for further control.
 - **Transports and proxies**: `Direct` handles TCP and TLS, `Tcp` handles plain
   HTTP only, and on Unix `Unix::new(path)` connects to a Unix domain socket.
   For HTTP/SOCKS/PAC proxy support, pass `straumr-proxy`'s `HttpConnector` in

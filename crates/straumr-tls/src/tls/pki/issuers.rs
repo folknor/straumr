@@ -379,7 +379,7 @@ mod tests {
     /// the next.
     #[test]
     fn a_revocation_outlives_the_allowance() {
-        use crate::tls::pki::search::{ChainPurpose, CheckTime, Verifier};
+        use crate::tls::pki::search::{ChainPurpose, Verifier};
         use crate::x509::OcspResponseBuilder;
         let (weak, leaf) = (party("weak root", P256), party("leaf", P256));
         let sent = vec![weak.leaf(&leaf); 2];
@@ -405,7 +405,7 @@ mod tests {
         let now = Time::utc(2026, 1, 1, 0, 0, 0);
         let said = Verifier::of(
             &strict.trust(),
-            CheckTime::At(&now),
+            &now,
             ChainPurpose::Server,
             super::super::Judgement::begin(),
         )

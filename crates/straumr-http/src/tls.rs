@@ -11,8 +11,7 @@ use futures_lite::{AsyncRead, AsyncWrite};
 use std::{fmt, io, sync::Arc};
 pub use straumr_tls::TlsStream;
 use straumr_tls::tls::{
-    ClientConfig, ClientConfigBuilder, ClientPolicy, Connection, IssuerPolicy, NoTrustYet,
-    RootCertStore, Trust,
+    ClientConfig, ClientConfigBuilder, ClientPolicy, Connection, NoTrustYet, RootCertStore, Trust,
 };
 
 /// Whose TLS an error is about. A connection can have both: TLS with an `https`
@@ -56,7 +55,6 @@ pub struct TlsPolicy {
     ems: Option<bool>,
     entropy: Option<Arc<dyn straumr_crypto::rng::EntropySource>>,
     clock: Option<Arc<dyn straumr_time::WallClock>>,
-    issuers: Option<IssuerPolicy>,
 }
 impl fmt::Debug for TlsPolicy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -160,7 +158,8 @@ impl TlsPolicy {
     }
     /// Which versions, groups, suites and signatures to permit, in place of
     /// [`ClientPolicy::public`]: [`ClientPolicy::private`] for a server of our own, or either
-    /// one narrowed.
+    /// one narrowed. It also has the rule for the keys of certificate authorities,
+    /// [`ClientPolicy::issuers`].
     ///
     /// Beside [`custom`](Self::custom) this is refused before a dial with
     /// [`PolicyBesideFactory`], whatever the policy says.
@@ -187,19 +186,6 @@ impl TlsPolicy {
     /// The time by the calendar that certificates are judged by, for any trust policy.
     pub fn with_clock(mut self, clock: Arc<dyn straumr_time::WallClock>) -> Self {
         self.clock = Some(clock);
-        self
-    }
-
-    /// Which keys the authorities above a peer's certificate may have, whatever the
-    /// configuration or the client policy says, for every constructor. See
-    /// [`ClientPolicy::issuers`]. A factory still has to come up with a configuration that can
-    /// be built without this.
-    ///
-    /// A verifier of the caller's own that cannot say which path it accepted fails
-    /// with a policy that refuses anything, before a dial. If no certificate is
-    /// verified, neither are the authorities.
-    pub fn with_issuer_policy(mut self, policy: IssuerPolicy) -> Self {
-        self.issuers = Some(policy);
         self
     }
 
@@ -270,15 +256,11 @@ impl TlsPolicy {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, TlsDisabled));
             }
         };
-        // Built once with everything in it: a rule can be what makes the rest possible.
         self.overridden(builder).build().map_err(unusable)
     }
 
     fn overrides(&self) -> bool {
-        self.ems.is_some()
-            || self.entropy.is_some()
-            || self.clock.is_some()
-            || self.issuers.is_some()
+        self.ems.is_some() || self.entropy.is_some() || self.clock.is_some()
     }
 
     fn overridden<T>(&self, mut builder: ClientConfigBuilder<T>) -> ClientConfigBuilder<T> {
@@ -290,9 +272,6 @@ impl TlsPolicy {
         }
         if let Some(clock) = &self.clock {
             builder = builder.clock(Arc::clone(clock));
-        }
-        if let Some(issuers) = &self.issuers {
-            builder = builder.issuers(issuers.clone());
         }
         builder
     }
@@ -694,16 +673,16 @@ mod tests {
         ));
     }
 
-    /// The override reaches a handshake whichever constructor built the policy, and
-    /// a policy without one leaves alone what a factory chose.
+    /// The rule of the client policy reaches a handshake whomever is trusted, and that of a
+    /// factory stays through everything that can be set over it.
     #[test]
-    fn issuers_are_judged_by_the_override_or_else_the_configuration() {
+    fn issuers_are_judged_by_the_client_policy_alone() {
         use straumr_crypto::{
             ec::{BoxedEcdsaPrivateKey, CurveId},
             rng::OsRng,
         };
         use straumr_tls::{
-            tls::CertificateReason,
+            tls::{CertificateReason, IssuerPolicy},
             x509::{CertSigner, DistinguishedName},
         };
         let key = |curve| BoxedEcdsaPrivateKey::try_generate(curve, &mut OsRng).unwrap();
@@ -749,29 +728,27 @@ mod tests {
         let strict = {
             let roots = roots.clone();
             TlsPolicy::custom(move |name, _| {
-                let config = ClientConfig::builder(
-                    ClientPolicy::public(),
-                    Trust::roots(roots.clone()).unwrap(),
-                );
-                let config = config.issuers(IssuerPolicy::refuse_p256());
-                config.server_name(name).build().map_err(unusable)
+                let policy = ClientPolicy::public().issuers(IssuerPolicy::refuse_p256());
+                let trust = Trust::roots(roots.clone()).unwrap();
+                let config = ClientConfig::builder(policy, trust).server_name(name);
+                config.build().map_err(unusable)
             })
         };
         let given = TlsPolicy::with_trust(Trust::roots(roots).unwrap());
         let refuse = |policy: &TlsPolicy| {
-            policy
-                .clone()
-                .with_issuer_policy(IssuerPolicy::refuse_p256())
+            let rule = IssuerPolicy::refuse_p256();
+            let client = ClientPolicy::public().issuers(rule);
+            policy.clone().with_client_policy(client)
         };
+        let rebuilt = strict
+            .clone()
+            .require_extended_master_secret(false)
+            .with_entropy(Arc::new(OsRng))
+            .with_clock(Arc::new(straumr_time::SystemClock));
         for (policy, refused) in [
             (refuse(&given), true),
             (given, false),
-            (
-                strict
-                    .clone()
-                    .with_issuer_policy(IssuerPolicy::accept_p256()),
-                false,
-            ),
+            (rebuilt, true),
             (strict, true),
             (
                 refuse(&TlsPolicy::with_trust(
@@ -792,8 +769,7 @@ mod tests {
         }
     }
 
-    /// The policy reaches the configuration whichever constructor built the rest, with a rule
-    /// for issuers that only the final policy can be built with.
+    /// The policy reaches the configuration whichever constructor built the rest.
     #[test]
     fn a_client_policy_goes_with_every_trust_but_a_factorys() {
         use straumr_tls::tls::{ConfigError, NamedGroup, PolicySetting};
@@ -816,9 +792,7 @@ mod tests {
             let narrow = policy.with_client_policy(ClientPolicy::public().hybrid_only());
             assert_eq!(config(&narrow).unwrap().offer().groups, hybrid);
         });
-        // The rule in the policy cannot be used, and the one set beside it can.
-        let private = ClientPolicy::private().issuers(IssuerPolicy::accept_p256());
-        let private = roots().with_client_policy(private);
+        let private = roots().with_client_policy(ClientPolicy::private());
         let setting = |policy: &TlsPolicy| {
             let error = config(policy).err().unwrap();
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
@@ -827,8 +801,6 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         };
-        assert_eq!(setting(&private), PolicySetting::Issuers);
-        let private = private.with_issuer_policy(IssuerPolicy::refuse_p256());
         assert_eq!(config(&private).unwrap().offer().groups, hybrid);
         assert_eq!(
             setting(&private.require_extended_master_secret(false)),

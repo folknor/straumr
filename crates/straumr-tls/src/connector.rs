@@ -393,7 +393,8 @@ mod tests {
         let build = |builder: crate::tls::ClientConfigBuilder| {
             TlsConnector::new(&builder.build().unwrap()).unwrap()
         };
-        let connector = build(trusting_a_stranger().issuers(IssuerPolicy::refuse_p256()));
+        let connector =
+            build(trusting_a_stranger().policy(|p| p.issuers(IssuerPolicy::refuse_p256())));
         let config = &connector.config;
         let roots = |config: &ClientConfig| config.trust.auth().roots().unwrap().len();
         assert_eq!(roots(config), 1);

@@ -9,7 +9,7 @@
 use crate::signature_registry::{SignaturePolicy, Use};
 use crate::tls::codec::{CertificateFormat, CertificateList};
 use crate::tls::config::{ChainStatus, NameCheck};
-use crate::tls::pki::search::{ChainPurpose, CheckTime, Verifier};
+use crate::tls::pki::search::{ChainPurpose, Verifier};
 use crate::tls::pki::{
     CertificateReason, CrlStore, Fault, IssuerPolicy, Judgement, RootCertStore, decode_peer,
 };
@@ -117,7 +117,7 @@ pub(crate) fn verify_server(
         crls: merged.as_ref().unwrap_or(trust.crls),
         ..*trust
     };
-    let path = Verifier::of(&trust, CheckTime::At(time), ChainPurpose::Server, judgement)
+    let path = Verifier::of(&trust, time, ChainPurpose::Server, judgement)
         .with_staples(stapled.ocsp)
         .verify(chain.as_slice())?;
     match check {
@@ -289,7 +289,7 @@ pub(crate) fn verify_client(
     time: &Time,
     judgement: Judgement,
 ) -> Result<AnyPublicKey, Error> {
-    Verifier::of(trust, CheckTime::At(time), ChainPurpose::Client, judgement)
+    Verifier::of(trust, time, ChainPurpose::Client, judgement)
         .verify(chain)
         .map(|path| path.leaf_key)
 }

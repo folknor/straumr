@@ -57,24 +57,6 @@ struct Candidate<'a> {
     staples: Vec<Staple>,
 }
 
-/// Only isolated path tests can waive validity and CRL currency checks.
-#[derive(Clone, Copy)]
-pub(in crate::tls) enum CheckTime<'a> {
-    At(&'a Time),
-    #[cfg(test)]
-    Skip,
-}
-
-impl<'a> CheckTime<'a> {
-    pub(super) fn instant(self) -> Option<&'a Time> {
-        match self {
-            Self::At(time) => Some(time),
-            #[cfg(test)]
-            Self::Skip => None,
-        }
-    }
-}
-
 pub(in crate::tls) struct Verifier<'a> {
     rules: Rules<'a>,
     issuers: &'a IssuerPolicy,
@@ -82,14 +64,12 @@ pub(in crate::tls) struct Verifier<'a> {
     judgement: Judgement,
     /// The OCSP responses the peer stapled, by position in its chain.
     staples: &'a [Option<Vec<u8>>],
-    #[cfg(test)]
-    pub(super) options: super::policy::PolicyOptions,
 }
 
 impl<'a> Verifier<'a> {
     pub(in crate::tls) fn of(
         trust: &Trust<'a>,
-        time: CheckTime<'a>,
+        time: &'a Time,
         purpose: ChainPurpose,
         judgement: Judgement,
     ) -> Self {
@@ -111,17 +91,24 @@ impl<'a> Verifier<'a> {
             purpose,
             judgement,
             staples: &[],
-            #[cfg(test)]
-            options: super::policy::PolicyOptions::none(),
         }
     }
 
+    /// The same, for a peer that stapled `staples`: one place for each
+    /// certificate it sent, none after the last that carried a response.
+    pub(in crate::tls) fn with_staples(mut self, staples: &'a [Option<Vec<u8>>]) -> Self {
+        self.staples = staples;
+        self
+    }
+}
+
+#[cfg(test)]
+impl<'a> Verifier<'a> {
     /// For tests that are not about the keys of issuers.
-    #[cfg(test)]
     pub(in crate::tls) fn new(
         roots: &'a RootCertStore,
         crls: &'a CrlStore,
-        time: CheckTime<'a>,
+        time: &'a Time,
         policy: &'a SignaturePolicy,
         purpose: ChainPurpose,
     ) -> Self {
@@ -133,13 +120,6 @@ impl<'a> Verifier<'a> {
             issuers: &ANY,
         };
         Self::of(&trust, time, purpose, Judgement::begin())
-    }
-
-    /// The same, for a peer that stapled `staples`: one place for each
-    /// certificate it sent, none after the last that carried a response.
-    pub(in crate::tls) fn with_staples(mut self, staples: &'a [Option<Vec<u8>>]) -> Self {
-        self.staples = staples;
-        self
     }
 }
 
@@ -327,12 +307,6 @@ impl SignatureWork {
             });
     }
 
-    /// How many signatures were checked.
-    #[cfg(test)]
-    pub fn spent(&self) -> usize {
-        VERIFY_LIMITS.signatures - self.remaining
-    }
-
     /// To be asked before each signature check.
     pub fn charge(&mut self) -> Result<(), CertificateReason> {
         self.remaining = self
@@ -390,6 +364,14 @@ impl SignatureWork {
     }
 }
 
+#[cfg(test)]
+impl SignatureWork {
+    /// How many signatures were checked.
+    pub fn spent(&self) -> usize {
+        VERIFY_LIMITS.signatures - self.remaining
+    }
+}
+
 /// RFC 5280 §6.1 state for one prefix. A recursive call borrows the
 /// prefix and advances a private copy. Sibling issuers therefore share
 /// only immutable certificate data and the verification-wide Work.
@@ -405,23 +387,14 @@ struct PathState<'a> {
 }
 
 impl<'a> PathState<'a> {
-    fn anchor(
-        search: &'a Verifier<'_>,
-        anchor: &'a TrustAnchor,
-        limits: &VerifyLimits,
-    ) -> Result<Self, CertificateReason> {
+    fn anchor(purpose: ChainPurpose, anchor: &'a TrustAnchor) -> Result<Self, CertificateReason> {
         let mut state = Self {
             anchor,
             path: Vec::new(),
             remaining: u32::MAX,
             names: Vec::new(),
-            policies: PolicyState::new(
-                #[cfg(test)]
-                &search.options,
-                anchor.policy_limits,
-                limits.policy_nodes,
-            )?,
-            purpose: search.purpose,
+            policies: PolicyState::new(anchor.policy_limits),
+            purpose,
         };
         state.constrain(&anchor.constraints, anchor.names(), CaRole::Anchor)?;
         Ok(state)
@@ -480,7 +453,7 @@ impl<'a> PathState<'a> {
             self.purpose == ChainPurpose::Server,
             work,
         )?;
-        self.policies.clone().finish(&leaf.cert.policies)
+        self.policies.finish(&leaf.cert.policies)
     }
 
     /// The certificates of the path from the anchor down to `leaf`, each with
@@ -683,9 +656,7 @@ impl Verifier<'_> {
         };
         role.check_critical_extensions(&cert)
             .map_err(CertificateReason::UnsupportedCritical)?;
-        if let Some(now) = self.rules.time.instant()
-            && !cert.validity.accepts(now)
-        {
+        if !cert.validity.accepts(self.rules.time) {
             return Err(CertificateReason::Expired);
         }
         let constraints = &cert.constraints;
@@ -985,7 +956,7 @@ impl Verifier<'_> {
         self.rules
             .roots
             .check_distrust_spki(&anchor.spki_der, &anchor.key)?;
-        let state = PathState::anchor(self, anchor, work.limits)?;
+        let state = PathState::anchor(self.purpose, anchor)?;
         if exact {
             // Preserve signature and CRL checks for self-issued pins.
             if leaf.cert.self_issued {
@@ -1316,7 +1287,7 @@ mod tests {
     use super::*;
     use crate::{
         test_util::{rsa_test_key_a, rsa_test_key_b},
-        tls::pki::test_support::validity,
+        tls::pki::test_support::{now, validity},
         x509::DistinguishedName,
     };
     use straumr_diagnostics::CertificateRejection;
@@ -1340,7 +1311,7 @@ mod tests {
         let refusal = Verifier::new(
             &RootCertStore::new(),
             &CrlStore::new(),
-            CheckTime::Skip,
+            &now(),
             &SignaturePolicy::modern(),
             ChainPurpose::Client,
         )
@@ -1370,7 +1341,7 @@ mod tests {
         let path = Verifier::new(
             &roots,
             &CrlStore::new(),
-            CheckTime::Skip,
+            &now(),
             &SignaturePolicy::modern(),
             ChainPurpose::Server,
         )
@@ -1398,13 +1369,8 @@ mod tests {
         let roots = RootCertStore::new();
         let crls = CrlStore::new();
         let policy = SignaturePolicy::modern();
-        let verifier = Verifier::new(
-            &roots,
-            &crls,
-            CheckTime::Skip,
-            &policy,
-            ChainPurpose::Client,
-        );
+        let now = now();
+        let verifier = Verifier::new(&roots, &crls, &now, &policy, ChainPurpose::Client);
         let leaf = verifier.candidate(cert.to_der(), 0).unwrap();
         let kind = check_leaf_profile(&leaf.cert, ChainPurpose::Client).unwrap();
         let mut work = Work::new(Judgement::begin());
@@ -1464,13 +1430,8 @@ mod tests {
         roots.distrust_cert_sha256(crate::CertSha256(ca.sha256_thumbprint()));
         let crls = CrlStore::new();
         let policy = SignaturePolicy::modern();
-        let verifier = Verifier::new(
-            &roots,
-            &crls,
-            CheckTime::Skip,
-            &policy,
-            ChainPurpose::Server,
-        );
+        let now = now();
+        let verifier = Verifier::new(&roots, &crls, &now, &policy, ChainPurpose::Server);
         let chain = [leaf.to_der().to_vec()];
         let refusal = verifier.build_path(&chain).unwrap_err();
         assert_eq!(refusal, CertificateReason::Distrusted.into());
@@ -1532,15 +1493,9 @@ mod tests {
         }
         let chain: Vec<_> = sent.iter().map(|party| party.der.clone()).collect();
         let now = Time::utc(2026, 1, 1, 0, 0, 0);
-        Verifier::new(
-            &store,
-            crls,
-            CheckTime::At(&now),
-            policy,
-            ChainPurpose::Server,
-        )
-        .build_path(&chain)
-        .unwrap_err()
+        Verifier::new(&store, crls, &now, policy, ChainPurpose::Server)
+            .build_path(&chain)
+            .unwrap_err()
     }
 
     /// The fault is laid to the certificate the failed check was about, and to

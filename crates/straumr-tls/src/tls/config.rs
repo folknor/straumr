@@ -12,7 +12,7 @@ use super::connection::translate::{ClientEngines, ServerEngines};
 use super::groups::NamedGroup;
 use super::identity::{Identity, ServerIdentity};
 use super::keylog::KeyLog;
-use super::pki::{CrlStore, IssuerPolicy};
+use super::pki::CrlStore;
 use super::plan::{ClientPlan, ServerPlan};
 use super::policy::{ClientPolicy, Offer, PolicySetting, Resolved, ServerPolicy};
 pub(crate) use super::trust::{ChainStatus, NameCheck};
@@ -828,7 +828,8 @@ pub enum ConfigError {
     /// that decides trust is also configured: CRLs, a
     /// pinned verification time, a policy that permits other signatures on certificates
     /// than the public profile, a certificate verifier or, where TLS 1.3 is
-    /// offered, a request for a stapled CRL. An [`IssuerPolicy`] that refuses anything is
+    /// offered, a request for a stapled CRL. An
+    /// [`IssuerPolicy`](super::IssuerPolicy) that refuses anything is
     /// one too, except beside `SystemTrust`, which applies it.
     PlatformVerifierConflict,
     /// [`ServerIdentity::stapled_crl`] is no CRL a client of this crate would
@@ -990,7 +991,7 @@ pub struct ServerConfigBuilder {
     pub(crate) settings: ServerSettings,
 }
 
-/// The settings of [`Common`], and the rule for issuers, for a builder.
+/// The settings of [`Common`] for a builder.
 macro_rules! common_settings {
     ($builder:ident $(<$trust:ident>)?, $policy:ident) => {
         impl $(<$trust>)? $builder $(<$trust>)? {
@@ -1055,16 +1056,6 @@ macro_rules! common_settings {
             /// passed.
             pub fn certificate_verifier(mut self, verifier: Arc<dyn CertificateVerifier>) -> Self {
                 self.settings.common.certificate_verifier = Some(verifier);
-                self
-            }
-
-            #[doc = concat!(
-                "Decides which keys the issuers of the peer's certificates may have, in ",
-                "place of what the policy says, as [`", stringify!($policy),
-                "::issuers`] does. It is the one part of a policy that a builder can change."
-            )]
-            pub fn issuers(mut self, rule: IssuerPolicy) -> Self {
-                self.settings.policy = self.settings.policy.issuers(rule);
                 self
             }
 

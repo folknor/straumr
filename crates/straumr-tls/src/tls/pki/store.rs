@@ -173,26 +173,6 @@ impl RootCertStore {
         self.add_certificate(&cert)
     }
 
-    /// Adds a root out of a bundle that somebody else put together. `imposed` says by the
-    /// SHA-256 fingerprint which names it is good for, beyond what it says itself.
-    #[cfg(any(
-        feature = "webpki-roots",
-        feature = "native-roots",
-        feature = "system-trust",
-        test
-    ))]
-    pub(crate) fn add_imported(
-        &mut self,
-        der: &[u8],
-        imposed: impl FnOnce(&[u8; 32]) -> Option<NameConstraints>,
-    ) -> Result<(), StoreError> {
-        let parsed = Certificate::decode_checked(der).map_err(StoreError::Certificate)?;
-        let mut anchor = TrustAnchor::new(parsed)?;
-        anchor.imposed = imposed(&anchor.cert_sha256);
-        self.add_anchor(anchor);
-        Ok(())
-    }
-
     /// Adds a trust anchor from a PEM-encoded root certificate.
     pub fn add_pem(&mut self, pem: &str) -> Result<(), StoreError> {
         let cert = Certificate::from_pem(pem).map_err(StoreError::Certificate)?;
@@ -360,6 +340,28 @@ impl RootCertStore {
             .into_iter()
             .flatten()
             .filter_map(|&index| self.anchors.get(index))
+    }
+}
+
+#[cfg(any(
+    feature = "webpki-roots",
+    feature = "native-roots",
+    feature = "system-trust",
+    test
+))]
+impl RootCertStore {
+    /// Adds a root out of a bundle that somebody else put together. `imposed` says by the
+    /// SHA-256 fingerprint which names it is good for, beyond what it says itself.
+    pub(crate) fn add_imported(
+        &mut self,
+        der: &[u8],
+        imposed: impl FnOnce(&[u8; 32]) -> Option<NameConstraints>,
+    ) -> Result<(), StoreError> {
+        let parsed = Certificate::decode_checked(der).map_err(StoreError::Certificate)?;
+        let mut anchor = TrustAnchor::new(parsed)?;
+        anchor.imposed = imposed(&anchor.cert_sha256);
+        self.add_anchor(anchor);
+        Ok(())
     }
 }
 

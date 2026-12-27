@@ -2213,17 +2213,18 @@ fn a_configuration_gives_the_policies_it_uses() {
     // So does the rule for issuers.
     let rule = crate::tls::IssuerPolicy::refuse_p256;
     let refusal = Err(Fault::from(Reason::P256Issuer).into());
-    let of_servers = build(roots().issuers(rule())).server_policy().unwrap();
+    let of_servers = build(roots().policy(|p| p.issuers(rule())))
+        .server_policy()
+        .unwrap();
     assert_eq!(of_servers.verify_server_path(&chain, &now()), refusal);
     let of_clients = serve(ServerPolicy::public().issuers(rule()));
     assert_eq!(of_clients.verify_client_chain(&chain, &now()), refusal);
     // And where the path stays unknown, nobody promises to apply it.
     let opaque = |policy| {
         ClientConfig::builder(
-            ClientPolicy::public(),
+            ClientPolicy::public().issuers(policy),
             Trust::platform_verifier(alloc::sync::Arc::new(Nobody)),
         )
-        .issuers(policy)
         .build()
         .err()
     };
@@ -2268,8 +2269,8 @@ fn a_handshake_applies_the_issuer_policy() {
         let accepted = (Ok(()), Ok(()));
         assert_eq!(run(client(), server()), accepted);
         let either = run(
-            client().issuers(private.clone()),
-            server().issuers(private.clone()),
+            client().policy(|p| p.issuers(private.clone())),
+            server().policy(|p| p.issuers(private.clone())),
         );
         assert_eq!(either, accepted);
         // Somebody else being private helps nobody.
@@ -2289,13 +2290,13 @@ fn a_handshake_applies_the_issuer_policy() {
                 .identity(Identity::new(vec![leaf.clone()], key.clone()).unwrap()),
             ] {
                 assert_eq!(
-                    run(client.issuers(strict.clone()), server()),
+                    run(client.policy(|p| p.issuers(strict.clone())), server()),
                     (Err(refusal.clone()), Err(told.clone())),
                     "{v:?}"
                 );
             }
             assert_eq!(
-                run(client(), server().issuers(strict)).1,
+                run(client(), server().policy(|p| p.issuers(strict))).1,
                 Err(refusal.clone()),
                 "{v:?}"
             );

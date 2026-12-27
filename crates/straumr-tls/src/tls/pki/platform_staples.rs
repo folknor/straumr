@@ -82,9 +82,11 @@ impl<'a> StapleChecks<'a> {
         self.work.staple_skipped(entry, cause);
         Ok(())
     }
+}
 
+#[cfg(test)]
+impl StapleChecks<'_> {
     /// How many signatures were checked.
-    #[cfg(test)]
     pub(crate) fn spent(&self) -> usize {
         self.work.spent()
     }

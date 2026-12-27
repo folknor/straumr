@@ -1,234 +1,114 @@
-//! RFC 5280 §6.1 certificate-policy-tree processing.
+//! Whether a path is valid for some certificate policy, where one of its CAs or its
+//! anchor demands that (RFC 5280 section 6.1).
 //!
-//! This implements the `valid_policy_tree` state machine (RFC 5280 §6.1.2 -
-//! §6.1.4) used to decide whether a validated certification path satisfies a
-//! caller-supplied policy requirement. Even default inputs must process
-//! constraints imposed by CAs in the path.
+//! The RFC grows a tree of policies. Of its inputs, nobody can set the
+//! user-initial-policy-set here, so it is always any-policy, and all that is ever asked of
+//! the tree is whether it is empty. The nodes of the current depth decide that, and what they
+//! expect of the next certificate, whatever is above them. So those are all that is kept, in a
+//! [`Row`], which cannot grow beyond what the certificates of the path hold. The tree itself,
+//! which the RFC gives as an output, is not made. The tests have it, to compare.
 //!
-//! The verifier advances one row per edge from anchor to leaf. Nodes borrow
-//! OIDs from the decoded candidates, so branches can fork the bounded
-//! tree without duplicating certificate or OID contents.
+//! With a user-initial-policy-set this would be wrong: two paths with equal rows can come from
+//! different policies of the anchor.
 //!
-//! Scope / simplifications relative to the full RFC algorithm:
-//!   * Policy qualifiers are not surfaced (the parser discards them, and
-//!     `CaRole::check_critical_extensions` refuses one that RFC 5280 does not
-//!     define in a critical extension); the tree
-//!     carries policy OIDs and their expected-policy sets, which is all that
-//!     the "is the tree non-empty for the required policies" decision needs.
-//!   * `anyPolicy` qualifiers and the special qualifier-propagation rules are
-//!     therefore not modeled, but the structural `anyPolicy` handling
-//!     (inhibit-any-policy, expansion against the parent's expected set) is.
+//! Qualifiers are not kept. `CaRole::check_critical_extensions` refuses one that RFC 5280 does
+//! not define in a critical extension.
 
 use super::error::CertificateReason;
 use crate::x509::{
     PolicyOid,
     cert::{Policies, PolicyLimits},
 };
-use alloc::vec::Vec;
+use alloc::{collections::BTreeSet, vec::Vec};
 
-static ANY: PolicyOid = PolicyOid::ANY;
-
-/// Test inputs for policy tree processing. Live verification starts
-/// unrestricted and enforces every constraint in the path.
-#[cfg(test)]
-#[derive(Clone, Debug, Default)]
-pub(super) struct PolicyOptions {
-    /// The `user-initial-policy-set`. `None` means the special value
-    /// `any-policy` (no restriction on acceptable policies). `Some(set)`
-    /// restricts the acceptable policies to `set`; an empty `set` means the
-    /// caller will accept no policy, which (with explicit policy required)
-    /// rejects every chain.
-    pub initial_policies: Option<Vec<PolicyOid>>,
-    /// `initial-explicit-policy`: when true, the path is required to be valid
-    /// for at least one of `initial_policies` - i.e. the policy tree must be
-    /// non-empty at the end. This is what makes policy processing
-    /// *enforcing*.
-    pub require_explicit_policy: bool,
-    /// `initial-policy-mapping-inhibit`: when true, policy mapping is
-    /// inhibited from the start of the path.
-    pub inhibit_policy_mapping: bool,
-    /// `initial-any-policy-inhibit`: when true, `anyPolicy` is inhibited from
-    /// the start of the path.
-    pub inhibit_any_policy: bool,
+/// The nodes of the tree at the depth of the last certificate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Row<'a> {
+    /// There is one for `anyPolicy`. The others beside it make no difference: it takes every
+    /// policy that the next certificate asserts, an `anyPolicy` that counts there keeps it, and
+    /// no mapping can name it.
+    Any,
+    /// The policies that the nodes expect next, all together. None is an empty tree, which never
+    /// grows again.
+    Concrete(BTreeSet<&'a PolicyOid>),
 }
 
-#[cfg(test)]
-impl PolicyOptions {
-    /// Standard initial inputs with no additional policy requirements.
-    pub fn none() -> Self {
-        PolicyOptions::default()
+impl<'a> Row<'a> {
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Concrete(row) if row.is_empty())
     }
 
-    /// Require the path to be valid for at least one policy in `policies`
-    /// (`initial-explicit-policy = true`, `user-initial-policy-set =
-    /// policies`). An empty `policies` slice means "any policy is acceptable"
-    /// is NOT in force - it requires a policy yet accepts none, so every chain
-    /// is rejected; pass at least one OID (or `any_policy`) for a useful
-    /// constraint.
-    pub fn require(policies: &[&PolicyOid]) -> Self {
-        PolicyOptions {
-            initial_policies: Some(policies.iter().copied().cloned().collect()),
-            require_explicit_policy: true,
-            inhibit_policy_mapping: false,
-            inhibit_any_policy: false,
-        }
-    }
-}
-
-/// A node in the `valid_policy_tree` (RFC 5280 §6.1.2). Nodes are stored in a
-/// flat arena indexed by `usize`; `parent` links to the node's parent (the
-/// root nodes created at depth 0 have `parent == usize::MAX`).
-#[derive(Clone, Debug)]
-struct Node<'a> {
-    /// `valid_policy`: the policy OID this node asserts.
-    valid_policy: &'a PolicyOid,
-    /// `expected_policy_set`: the set of policy OIDs that, in the next
-    /// certificate, are considered equivalent to `valid_policy` (RFC 5280
-    /// §6.1.2(a)).
-    expected_policy_set: Vec<&'a PolicyOid>,
-    /// Index of the parent node, or `usize::MAX` for a depth-0 root.
-    parent: usize,
-    /// Depth in the tree (number of certificates processed when this node was
-    /// created). The root nodes are depth 0.
-    depth: usize,
-}
-
-/// The policy tree: an arena of [`Node`]s. `depth` tracks how many
-/// certificates have been processed (the current leaf row of the tree).
-#[derive(Clone)]
-struct PolicyTree<'a> {
-    nodes: Vec<Node<'a>>,
-    depth: usize,
-}
-
-impl PolicyTree<'_> {
-    /// The initial tree (RFC 5280 §6.1.2): a single root node with
-    /// `valid_policy = anyPolicy` and `expected_policy_set = { anyPolicy }`.
-    fn initial() -> Self {
-        PolicyTree {
-            nodes: alloc::vec![Node {
-                valid_policy: &ANY,
-                expected_policy_set: alloc::vec![&ANY],
-                parent: usize::MAX,
-                depth: 0,
-            }],
-            depth: 0,
-        }
-    }
-
-    /// Indices of nodes at the current deepest depth (the "leaves" of the tree
-    /// against which the next certificate's policies are matched).
-    fn leaf_indices(&self) -> Vec<usize> {
-        let d = self.depth;
-        (0..self.nodes.len())
-            .filter(|&i| self.nodes[i].depth == d)
-            .collect()
-    }
-
-    /// RFC 5280 §6.1.3(d): prune the tree of any node that has no child once a
-    /// certificate row has been processed. Walk from the deepest row upward,
-    /// deleting parents whose entire subtree has been removed. We model
-    /// deletion by retaining only nodes that are on a path to a current-depth
-    /// leaf.
-    fn prune(&mut self) {
-        // Mark every node reachable upward from a current-depth node.
-        let mut keep = alloc::vec![false; self.nodes.len()];
-        for i in 0..self.nodes.len() {
-            if self.nodes[i].depth == self.depth {
-                let mut cur = i;
-                while cur != usize::MAX && !keep[cur] {
-                    keep[cur] = true;
-                    cur = self.nodes[cur].parent;
+    /// The policies of a certificate that find a node to stand below, section 6.1.3 (d)(1).
+    fn matched(&self, policies: &'a Policies) -> impl Iterator<Item = &'a PolicyOid> {
+        policies.oids.iter().filter(move |&policy| {
+            *policy != PolicyOid::ANY
+                && match self {
+                    Self::Any => true,
+                    Self::Concrete(row) => row.contains(policy),
                 }
-            }
-        }
-        // Compact, rebuilding parent indices.
-        let mut remap = alloc::vec![usize::MAX; self.nodes.len()];
-        let mut new_nodes = Vec::new();
-        for (old, node) in self.nodes.drain(..).enumerate() {
-            if keep[old] {
-                remap[old] = new_nodes.len();
-                new_nodes.push(node);
-            }
-        }
-        for node in &mut new_nodes {
-            if node.parent != usize::MAX {
-                node.parent = remap[node.parent];
-            }
-        }
-        self.nodes = new_nodes;
-    }
-}
-
-#[derive(Clone)]
-pub(super) struct PolicyState<'a> {
-    tree: PolicyTree<'a>,
-    explicit: u32,
-    mapping: u32,
-    any: u32,
-    max_nodes: usize,
-    user_set: Option<&'a [PolicyOid]>,
-}
-
-impl<'a> PolicyState<'a> {
-    pub fn new(
-        #[cfg(test)] opts: &'a PolicyOptions,
-        anchor: PolicyLimits,
-        max_nodes: usize,
-    ) -> Result<Self, CertificateReason> {
-        if max_nodes == 0 {
-            return Err(CertificateReason::PolicyNodes);
-        }
-        // RFC 5937 §2 converts field presence at the anchor to a boolean
-        // input, even for a positive SkipCerts value. An unrestricted
-        // counter need only exceed every possible path length.
-        let initial = |required, limit: Option<u32>| {
-            if required || limit.is_some() {
-                0
-            } else {
-                u32::MAX
-            }
-        };
-        #[cfg(test)]
-        let (explicit, mapping, any, user_set) = (
-            opts.require_explicit_policy,
-            opts.inhibit_policy_mapping,
-            opts.inhibit_any_policy,
-            opts.initial_policies.as_deref(),
-        );
-        #[cfg(not(test))]
-        let (explicit, mapping, any, user_set) = (false, false, false, None);
-        Ok(Self {
-            tree: PolicyTree::initial(),
-            explicit: initial(explicit, anchor.explicit),
-            mapping: initial(mapping, anchor.mapping),
-            any: initial(any, anchor.any),
-            max_nodes,
-            user_set,
         })
     }
 
-    // RFC 5280 §6.1.3(d)-(f). An empty tree can never grow again.
-    fn process(&mut self, policies: &'a Policies, rollover: bool) -> Result<(), CertificateReason> {
-        if policies.oids.is_empty() {
-            self.tree.nodes.clear();
-        } else if !self.tree.nodes.is_empty() {
-            process_certificate_policies(
-                &mut self.tree,
-                &policies.oids,
-                self.any > 0 || rollover,
-                self.max_nodes,
-            )?;
-            self.tree.prune();
+    /// Goes on to a certificate with these policies, section 6.1.3 (d) and (e). An `anyPolicy`
+    /// among them that `any_counts` stands for everything that was expected, so nothing changes.
+    fn advance(&mut self, policies: &'a Policies, any_counts: bool) {
+        if !(any_counts && has_any(policies)) {
+            *self = Self::Concrete(self.matched(policies).collect());
         }
-        self.check_explicit()
     }
 
-    fn check_explicit(&self) -> Result<(), CertificateReason> {
-        if self.explicit == 0 && self.tree.nodes.is_empty() {
-            return Err(CertificateReason::Policy);
+    /// Whether anything would be left after [`advance`](Self::advance).
+    fn survives(&self, policies: &'a Policies, any_counts: bool) -> bool {
+        if any_counts && has_any(policies) {
+            !self.is_empty()
+        } else {
+            self.matched(policies).next().is_some()
         }
-        Ok(())
+    }
+
+    /// Section 6.1.4 (b), after [`advance`](Self::advance) for the same certificate, so each
+    /// policy still stands for itself. The mappings of one certificate hold at the same time:
+    /// what one of them leads to is not mapped by another. Neither side can be `anyPolicy`.
+    fn map(&mut self, mappings: &'a [(PolicyOid, PolicyOid)], allowed: bool) {
+        let Self::Concrete(row) = self else { return };
+        let mut subjects = Vec::new();
+        if allowed {
+            let mapped = mappings.iter().filter(|(issuer, _)| row.contains(issuer));
+            subjects.extend(mapped.map(|(_, subject)| subject));
+        }
+        for (issuer, _) in mappings {
+            row.remove(issuer);
+        }
+        row.extend(subjects);
+    }
+}
+
+fn has_any(policies: &Policies) -> bool {
+    policies.oids.contains(&PolicyOid::ANY)
+}
+
+/// What a path has come to with its last certificate.
+#[derive(Clone, Debug)]
+pub(super) struct PolicyState<'a> {
+    row: Row<'a>,
+    /// How many more certificates that are not self-issued may come before the path has to be
+    /// valid for a policy, before no mapping is allowed, and before `anyPolicy` does not count.
+    explicit: u32,
+    mapping: u32,
+    any: u32,
+}
+
+impl<'a> PolicyState<'a> {
+    pub fn new(anchor: PolicyLimits) -> Self {
+        // RFC 5937 section 2 makes a flag of a field that the anchor has, whatever number is in
+        // it. A counter without a limit only has to exceed the length of every path.
+        let initial = |limit: Option<u32>| if limit.is_some() { 0 } else { u32::MAX };
+        Self {
+            row: Row::Any,
+            explicit: initial(anchor.explicit),
+            mapping: initial(anchor.mapping),
+            any: initial(anchor.any),
+        }
     }
 
     pub fn intermediate(
@@ -236,16 +116,10 @@ impl<'a> PolicyState<'a> {
         policies: &'a Policies,
         self_issued: bool,
     ) -> Result<(), CertificateReason> {
-        self.process(policies, self_issued)?;
-        if !policies.mappings.is_empty() {
-            process_mappings(
-                &mut self.tree,
-                &policies.mappings,
-                self.mapping > 0,
-                self.max_nodes,
-            )?;
-        }
-        // §6.1.4(h)-(j). Rollover CAs still impose their own limits.
+        self.row.advance(policies, self.any > 0 || self_issued);
+        self.check_explicit()?;
+        self.row.map(&policies.mappings, self.mapping > 0);
+        // Section 6.1.4 (h) to (j). Rollover CAs still impose their own limits.
         if !self_issued {
             self.explicit = self.explicit.saturating_sub(1);
             self.mapping = self.mapping.saturating_sub(1);
@@ -255,258 +129,44 @@ impl<'a> PolicyState<'a> {
         self.explicit = self.explicit.min(limits.explicit.unwrap_or(u32::MAX));
         self.mapping = self.mapping.min(limits.mapping.unwrap_or(u32::MAX));
         self.any = self.any.min(limits.any.unwrap_or(u32::MAX));
+        // An empty row stays empty, so no certificate below can put this right.
         self.check_explicit()
     }
 
-    pub fn finish(&mut self, policies: &'a Policies) -> Result<(), CertificateReason> {
-        // The self-issued exceptions never apply to the target. §6.1.5
-        // decrements explicit_policy once even for a self-issued leaf.
-        self.process(policies, false)?;
-        if (self.explicit <= 1 || policies.limits.explicit == Some(0))
-            && !has_acceptable_policy(&self.tree, self.user_set)
-        {
+    fn check_explicit(&self) -> Result<(), CertificateReason> {
+        if self.explicit == 0 && self.row.is_empty() {
+            return Err(CertificateReason::Policy);
+        }
+        Ok(())
+    }
+
+    /// The last certificate, sections 6.1.3 (f) and 6.1.5. It is never excepted for being
+    /// self-issued, neither from a limit on `anyPolicy` nor from the last step of `explicit`.
+    pub fn finish(&self, policies: &'a Policies) -> Result<(), CertificateReason> {
+        let demanded = self.explicit <= 1 || policies.limits.explicit == Some(0);
+        if demanded && !self.row.survives(policies, self.any > 0) {
             return Err(CertificateReason::Policy);
         }
         Ok(())
     }
 }
 
-/// RFC 5280 §6.1.3(d), growing the tree one row deeper.
-fn process_certificate_policies<'a>(
-    tree: &mut PolicyTree<'a>,
-    policy_oids: &'a [PolicyOid],
-    allow_any: bool,
-    max_nodes: usize,
-) -> Result<(), CertificateReason> {
-    let parent_leaves = tree.leaf_indices();
-    let parent_depth = tree.depth;
-    let new_depth = parent_depth + 1;
-
-    // Separate anyPolicy from the concrete policies of this cert.
-    let has_any = policy_oids.contains(&ANY);
-
-    let mut new_nodes: Vec<Node<'a>> = Vec::new();
-    // Bound the row as it grows, accounting for already committed nodes.
-    let remaining = max_nodes - tree.nodes.len();
-
-    // (d)(1): for each policy P (not anyPolicy) in certificatePolicies:
-    for p in policy_oids.iter().filter(|p| *p != &ANY) {
-        // (d)(1)(i): find parent leaf nodes whose expected_policy_set
-        // contains P; create a child of each.
-        let mut matched = false;
-        for &pi in &parent_leaves {
-            if tree.nodes[pi].expected_policy_set.contains(&p) {
-                matched = true;
-                push_node(
-                    remaining,
-                    &mut new_nodes,
-                    Node {
-                        valid_policy: p,
-                        expected_policy_set: alloc::vec![p],
-                        parent: pi,
-                        depth: new_depth,
-                    },
-                )?;
-            }
-        }
-        // (d)(1)(ii): if no node matched and a parent leaf has
-        // valid_policy == anyPolicy, create a child of that anyPolicy node.
-        if !matched {
-            for &pi in &parent_leaves {
-                if tree.nodes[pi].valid_policy == &ANY {
-                    push_node(
-                        remaining,
-                        &mut new_nodes,
-                        Node {
-                            valid_policy: p,
-                            expected_policy_set: alloc::vec![p],
-                            parent: pi,
-                            depth: new_depth,
-                        },
-                    )?;
-                }
-            }
-        }
-    }
-
-    // (d)(2): expand anyPolicy against each parent's expected set.
-    if has_any && allow_any {
-        for &pi in &parent_leaves {
-            for &e in &tree.nodes[pi].expected_policy_set {
-                let already = new_nodes
-                    .iter()
-                    .any(|nn| nn.parent == pi && nn.valid_policy == e);
-                if !already {
-                    push_node(
-                        remaining,
-                        &mut new_nodes,
-                        Node {
-                            valid_policy: e,
-                            expected_policy_set: alloc::vec![e],
-                            parent: pi,
-                            depth: new_depth,
-                        },
-                    )?;
-                }
-            }
-        }
-    }
-
-    // Commit the new row and advance depth.
-    for node in new_nodes {
-        tree.nodes.push(node);
-    }
-    tree.depth = new_depth;
-    Ok(())
-}
-
-/// Appends a node if the row has room within the policy-tree budget.
-fn push_node<'a>(
-    remaining: usize,
-    new_nodes: &mut Vec<Node<'a>>,
-    node: Node<'a>,
-) -> Result<(), CertificateReason> {
-    if new_nodes.len() >= remaining {
-        return Err(CertificateReason::PolicyNodes);
-    }
-    new_nodes.push(node);
-    Ok(())
-}
-
-/// RFC 5280 §6.1.4(b).
-fn process_mappings<'a>(
-    tree: &mut PolicyTree<'a>,
-    mappings: &'a [(PolicyOid, PolicyOid)],
-    allowed: bool,
-    max_nodes: usize,
-) -> Result<(), CertificateReason> {
-    if allowed {
-        apply_policy_mappings(tree, mappings, max_nodes)?;
-    } else {
-        // Mapping is inhibited: RFC 5280 §6.1.4(b)(2) - delete each node
-        // of depth i whose valid_policy is an issuerDomainPolicy that is
-        // mapped. We prune such nodes from the current leaf row.
-        let d = tree.depth;
-        let mapped: Vec<&PolicyOid> = mappings.iter().map(|(i, _)| i).collect();
-        // Decide which nodes survive, then compact while remapping the
-        // surviving nodes' `parent` indices. Without the remap, draining
-        // and rebuilding `tree.nodes` shifts positions, so a surviving
-        // node's stored `parent` could point at the wrong node (or out of
-        // bounds) before `prune()` walks it. This is currently masked only
-        // because the dropped nodes always sit in the tail (leaf) row, but
-        // we make it robust regardless of where they fall.
-        let keep: Vec<bool> = tree
-            .nodes
-            .iter()
-            .map(|node| !(node.depth == d && mapped.contains(&node.valid_policy)))
-            .collect();
-        let mut remap = alloc::vec![usize::MAX; tree.nodes.len()];
-        let mut survive = Vec::new();
-        for (old, node) in tree.nodes.drain(..).enumerate() {
-            if keep[old] {
-                remap[old] = survive.len();
-                survive.push(node);
-            }
-        }
-        for node in &mut survive {
-            if node.parent != usize::MAX {
-                // A surviving node's parent is always itself surviving (we
-                // only ever drop leaf-row nodes, which have no children),
-                // so the remap entry is valid; fall back to `usize::MAX`
-                // defensively if that invariant ever changes.
-                node.parent = remap.get(node.parent).copied().unwrap_or(usize::MAX);
-            }
-        }
-        tree.nodes = survive;
-        tree.prune();
-    }
-    Ok(())
-}
-
-/// RFC 5280 §6.1.4(b)(1). Group by issuer before editing the row so a
-/// synthesized node gets the entire set, even for interleaved mappings.
-fn apply_policy_mappings<'a>(
-    tree: &mut PolicyTree<'a>,
-    mappings: &'a [(PolicyOid, PolicyOid)],
-    max_nodes: usize,
-) -> Result<(), CertificateReason> {
-    use alloc::collections::{BTreeMap, BTreeSet};
-    let mut by_issuer = BTreeMap::<&PolicyOid, BTreeSet<&PolicyOid>>::new();
-    for (issuer, subject) in mappings {
-        by_issuer.entry(issuer).or_default().insert(subject);
-    }
-    // anyPolicy cannot be mapped, so the sole anyPolicy node, if
-    // present, is a child of the previous row's anyPolicy node.
-    let mut any_parent = None;
-    let mut matched = BTreeSet::new();
-    for node in tree.nodes.iter_mut().filter(|n| n.depth == tree.depth) {
-        if node.valid_policy == &ANY {
-            any_parent = Some(node.parent);
-        } else if let Some(subjects) = by_issuer.get(node.valid_policy) {
-            node.expected_policy_set = subjects.iter().copied().collect();
-            matched.insert(node.valid_policy);
-        }
-    }
-    if let Some(parent) = any_parent {
-        for (issuer, subjects) in by_issuer {
-            if !matched.contains(issuer) {
-                push_node(
-                    max_nodes,
-                    &mut tree.nodes,
-                    Node {
-                        valid_policy: issuer,
-                        expected_policy_set: subjects.into_iter().collect(),
-                        parent,
-                        depth: tree.depth,
-                    },
-                )?;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// RFC 5280 §6.1.5(g). Only branches reaching the leaf count. Read
-/// each branch in the anchor domain (the shallowest concrete policy,
-/// before any mappings). Only an all-anyPolicy branch satisfies every
-/// requested policy. An empty user set never intersects the tree.
-fn has_acceptable_policy(tree: &PolicyTree<'_>, user_set: Option<&[PolicyOid]>) -> bool {
-    let Some(set) = user_set else {
-        return !tree.nodes.is_empty();
-    };
-    if set.is_empty() {
-        return false;
-    }
-    tree.leaf_indices().into_iter().any(|mut index| {
-        let mut policy = &ANY;
-        while index != usize::MAX {
-            let node = &tree.nodes[index];
-            if node.valid_policy != &ANY {
-                policy = node.valid_policy;
-            }
-            index = node.parent;
-        }
-        policy == &ANY || set.contains(policy)
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::signature_registry::SignaturePolicy;
     use crate::test_util::{rsa_test_key_a, rsa_test_key_b};
     use crate::tls::AlertDescription;
-    use crate::tls::pki::search::{ChainPurpose, CheckTime, Verifier};
+    use crate::tls::pki::search::{ChainPurpose, Verifier};
     use crate::tls::pki::store::RootCertStore;
-    use crate::tls::pki::test_support::validity;
+    use crate::tls::pki::test_support::{now, policy, validity};
     use crate::tls::refusal::expect::*;
     use crate::x509::extension;
-    use crate::x509::{CertSigner, Certificate, DistinguishedName, Extension, Time};
+    use crate::x509::{CertSigner, Certificate, DistinguishedName, Extension};
     use alloc::vec;
-    use alloc::vec::Vec;
     use straumr_crypto::der::{Oid, OidBuf};
     use straumr_crypto::rsa::BoxedRsaPrivateKey;
 
+    static ANY: PolicyOid = PolicyOid::ANY;
     // Two example policy OIDs and the CA/B-forum DV policy.
     static P_A: PolicyOid = PolicyOid::from_static(straumr_crypto::oid!(2, 23, 140, 1, 2, 1));
     const POLICY_A: &PolicyOid = &P_A; // domain-validated
@@ -517,79 +177,37 @@ mod tests {
         PolicyOid::from_static(straumr_crypto::oid!(1, 3, 6, 1, 4, 1, 99999, 2));
     const POLICY_C: &PolicyOid = &P_C;
 
-    /// Builds a 2-cert chain `[leaf, intermediate]` + a trust anchor, with the
-    /// given extension lists on the intermediate and the leaf. Returns
-    /// `(store, chain_der)`.
-    fn build_chain(
-        int_exts: &[Extension],
-        leaf_exts: &[Extension],
-    ) -> (RootCertStore, Vec<Vec<u8>>) {
-        let root_k = rsa_test_key_a();
-        let int_k = rsa_test_key_b();
-        let leaf_k = rsa_test_key_b();
-
-        let root_name = DistinguishedName::common_name("Policy Root");
-        let int_name = DistinguishedName::common_name("Policy Intermediate");
-        let leaf_name = DistinguishedName::common_name("leaf.example");
-
-        // Root (anchor).
-        let root = Certificate::self_signed(&root_k, &root_name, &validity(), 1, true).unwrap();
-
-        // Intermediate: CA, signed by root.
-        let mut int_all = vec![extension::basic_constraints(true, None).unwrap()];
-        int_all.extend_from_slice(int_exts);
-        let intermediate = Certificate::issue_with_extensions(
-            &CertSigner::Rsa(&root_k),
-            &root_name,
-            &int_name,
-            &straumr_crypto::keys::AnyPublicKey::Rsa(int_k.public_key().clone()),
-            &validity(),
-            2,
-            &int_all,
-        )
-        .unwrap();
-
-        // Leaf: signed by intermediate.
-        let mut leaf_all = vec![
-            extension::basic_constraints(false, None).unwrap(),
-            extension::subject_alt_name(&[crate::x509::GeneralName::Dns("leaf.example".into())])
-                .unwrap(),
-        ];
-        leaf_all.extend_from_slice(leaf_exts);
-        let leaf = Certificate::issue_with_extensions(
-            &CertSigner::Rsa(&int_k),
-            &int_name,
-            &leaf_name,
-            &straumr_crypto::keys::AnyPublicKey::Rsa(leaf_k.public_key().clone()),
-            &validity(),
-            3,
-            &leaf_all,
-        )
-        .unwrap();
-
-        let mut store = RootCertStore::new();
-        store.add_der(root.to_der().to_vec()).unwrap();
-        let chain = vec![leaf.to_der().to_vec(), intermediate.to_der().to_vec()];
-        (store, chain)
+    /// A chain `[leaf, intermediate]` below the anchor of [`roots`], with these extensions on
+    /// the intermediate and the leaf.
+    fn build_chain(int_exts: &[Extension], leaf_exts: &[Extension]) -> Vec<Vec<u8>> {
+        build_deep_chain(1, int_exts, leaf_exts)
     }
 
-    fn verify(
-        store: &RootCertStore,
-        chain: &[Vec<u8>],
-        opts: &PolicyOptions,
-    ) -> Result<(), crate::tls::Error> {
-        let empty = crate::tls::pki::CrlStore::new();
-        let now = Time::utc(2026, 1, 1, 0, 0, 0);
-        let policy = SignaturePolicy::modern();
-        let mut verifier = Verifier::new(
-            store,
-            &empty,
-            CheckTime::At(&now),
-            &policy,
-            ChainPurpose::Server,
-        );
-        verifier.options = opts.clone();
-        verifier.verify(chain).map(|_| ())
+    /// An anchor with these extensions.
+    fn roots(extra: &[Extension]) -> RootCertStore {
+        let mut roots = RootCertStore::new();
+        roots.add_der(anchor_with(extra)).unwrap();
+        roots
+    }
+
+    fn verify(roots: &RootCertStore, chain: &[Vec<u8>]) -> Result<(), crate::tls::Error> {
+        let crls = crate::tls::pki::CrlStore::new();
+        Verifier::new(roots, &crls, &now(), &policy(), ChainPurpose::Server)
+            .verify(chain)
+            .map(|_| ())
+    }
+
+    fn asserts(policies: &[&PolicyOid]) -> Extension {
+        extension::certificate_policies(policies).unwrap()
+    }
+
+    fn maps(pairs: &[(&PolicyOid, &PolicyOid)]) -> Extension {
+        extension::policy_mappings(pairs).unwrap()
+    }
+
+    /// `requireExplicitPolicy` and `inhibitPolicyMapping`.
+    fn limits(explicit: Option<u32>, mapping: Option<u32>) -> Extension {
+        extension::policy_constraints(explicit, mapping).unwrap()
     }
 
     fn anchor_with(extra: &[Extension]) -> Vec<u8> {
@@ -607,55 +225,39 @@ mod tests {
         .to_vec()
     }
 
+    /// Whatever number is in them, and only for the paths of that anchor.
     #[test]
     fn anchor_policy_fields_are_initial_flags_and_isolated_per_anchor() {
-        let (unrestricted, missing) = build_chain(&[], &[]);
-        let concrete = extension::certificate_policies(&[POLICY_A]).unwrap();
-        let (_, valid) = build_chain(
-            core::slice::from_ref(&concrete),
-            core::slice::from_ref(&concrete),
+        let missing = build_chain(&[], &[]);
+        let concrete = || asserts(&[POLICY_A]);
+        let valid = build_chain(&[concrete()], &[concrete()]);
+        let wildcard = build_chain(&[concrete()], &[asserts(&[&ANY])]);
+        let mapped = build_chain(
+            &[concrete(), maps(&[(POLICY_A, POLICY_B)])],
+            &[asserts(&[POLICY_B])],
         );
-        let (_, wildcard) = build_chain(
-            core::slice::from_ref(&concrete),
-            &[extension::certificate_policies(&[&ANY]).unwrap()],
-        );
-        let (_, mapped) = build_chain(
-            &[
-                concrete,
-                extension::policy_mappings(&[(POLICY_A, POLICY_B)]).unwrap(),
-            ],
-            &[extension::certificate_policies(&[POLICY_B]).unwrap()],
-        );
-        let default = PolicyOptions::none();
-        let required = PolicyOptions::require(&[POLICY_A]);
-        for (mut field, chain, opts) in [
+        let explicit = || limits(Some(9), None);
+        for (without, with, chain) in [
+            (vec![], vec![explicit()], &missing),
+            (vec![explicit()], vec![limits(Some(9), Some(9))], &mapped),
             (
-                extension::policy_constraints(Some(9), None).unwrap(),
-                &missing,
-                &default,
+                vec![explicit()],
+                vec![explicit(), extension::inhibit_any_policy(9)],
+                &wildcard,
             ),
-            (
-                extension::policy_constraints(None, Some(9)).unwrap(),
-                &mapped,
-                &required,
-            ),
-            (extension::inhibit_any_policy(9), &wildcard, &required),
         ] {
-            verify(&unrestricted, chain, opts).unwrap();
+            verify(&roots(&without), chain).unwrap();
             for critical in [true, false] {
-                field.critical = critical;
-                let mut roots = RootCertStore::new();
-                roots
-                    .add_der(anchor_with(core::slice::from_ref(&field)))
-                    .unwrap();
-                assert_eq!(
-                    why(verify(&roots, chain, opts)),
-                    Fault::from(Reason::Policy)
-                );
-                verify(&roots, &valid, opts).unwrap();
+                let mut with = with.clone();
+                for field in &mut with {
+                    field.critical = critical;
+                }
+                let mut roots = roots(&with);
+                assert_eq!(why(verify(&roots, chain)), Fault::from(Reason::Policy));
+                verify(&roots, &valid).unwrap();
                 // Same subject and key, different local constraints.
-                roots.add_der(anchor_with(&[])).unwrap();
-                verify(&roots, chain, opts).unwrap();
+                roots.add_der(anchor_with(&without)).unwrap();
+                verify(&roots, chain).unwrap();
             }
         }
     }
@@ -697,8 +299,7 @@ mod tests {
             mappings: vec![],
             limits: PolicyLimits::default(),
         };
-        let opts = PolicyOptions::none();
-        let mut prefix = PolicyState::new(&opts, PolicyLimits::default(), 32).unwrap();
+        let mut prefix = PolicyState::new(PolicyLimits::default());
         prefix.intermediate(&upper, false).unwrap();
         let mut rollover = prefix.clone();
         rollover.intermediate(&rekey, true).unwrap();
@@ -725,12 +326,6 @@ mod tests {
         // Even inhibited anyPolicy expands on a self-issued CA, never on the target.
         prefix.intermediate(&rekey, true).unwrap();
         assert_eq!(prefix.finish(&rekey), Err(CertificateReason::Policy));
-    }
-
-    #[test]
-    fn default_options_allow_absent_policies() {
-        let (store, chain) = build_chain(&[], &[]);
-        verify(&store, &chain, &PolicyOptions::none()).unwrap();
     }
 
     /// RFC 5280 §4.2.1.4: a critical extension with a qualifier that cannot be
@@ -775,9 +370,8 @@ mod tests {
             let at_issuer = refused
                 .map(|reason| Fault::at(Reason::RejectedIssuerCandidate(reason.clone().into()), 1));
             for (issuer, leaf, fault) in [(&plain, &odd, at_leaf), (&odd, &plain, at_issuer)] {
-                let (store, chain) =
-                    build_chain(core::slice::from_ref(issuer), core::slice::from_ref(leaf));
-                let verdict = verify(&store, &chain, &PolicyOptions::require(&[POLICY_A]));
+                let chain = build_chain(core::slice::from_ref(issuer), core::slice::from_ref(leaf));
+                let verdict = verify(&roots(&[limits(Some(0), None)]), &chain);
                 let Some(fault) = fault else {
                     assert_eq!(verdict, Ok(()));
                     continue;
@@ -813,8 +407,7 @@ mod tests {
                 Reason::Malformed(Some(crate::x509::Error::Malformed(fault))),
             ),
         ] {
-            let (store, chain) = build_chain(&[], &extensions);
-            let verdict = verify(&store, &chain, &PolicyOptions::none());
+            let verdict = verify(&roots(&[]), &build_chain(&[], &extensions));
             assert_eq!(why(verdict), Fault::at(reason, 0));
         }
 
@@ -824,7 +417,7 @@ mod tests {
         let name = ReferenceName::parse("leaf.example").unwrap();
         for critical in [false, true] {
             let odd = policies(unknown, &high, critical);
-            let (_, chain) = build_chain(&[], core::slice::from_ref(&odd));
+            let chain = build_chain(&[], core::slice::from_ref(&odd));
             let leaf = Certificate::parse_der(&chain[0]).unwrap();
             assert_eq!(
                 leaf.certificate_policies(),
@@ -846,402 +439,522 @@ mod tests {
         }
     }
 
+    /// What a demand comes to, by the anchor, an issuer or the leaf itself.
     #[test]
-    fn matching_required_policy_passes() {
-        // Both intermediate and leaf assert POLICY_A; requiring POLICY_A
-        // succeeds.
-        let (store, chain) = build_chain(
-            &[extension::certificate_policies(&[POLICY_A]).unwrap()],
-            &[extension::certificate_policies(&[POLICY_A]).unwrap()],
-        );
-        verify(&store, &chain, &PolicyOptions::require(&[POLICY_A])).unwrap();
-    }
-
-    #[test]
-    fn leaf_missing_required_policy_is_rejected() {
-        // requireExplicitPolicy is set (via PolicyOptions::require) and the
-        // leaf lacks the required policy → empty tree → reject.
-        let (store, chain) = build_chain(
-            &[extension::certificate_policies(&[POLICY_A]).unwrap()],
-            &[extension::certificate_policies(&[POLICY_B]).unwrap()],
-        );
-        assert!(verify(&store, &chain, &PolicyOptions::require(&[POLICY_A])).is_err());
-    }
-
-    #[test]
-    fn absent_policies_with_explicit_required_is_rejected() {
-        // No certificatePolicies at all → tree becomes NULL at the first cert
-        // → with explicit policy required, reject.
-        let (store, chain) = build_chain(&[], &[]);
-        assert!(verify(&store, &chain, &PolicyOptions::require(&[POLICY_A])).is_err());
-    }
-
-    #[test]
-    fn any_policy_in_chain_satisfies_required_policy() {
-        // Intermediate asserts anyPolicy, leaf asserts POLICY_A. Requiring
-        // POLICY_A succeeds (anyPolicy expands to cover it).
-        let (store, chain) = build_chain(
-            &[extension::certificate_policies(&[&ANY]).unwrap()],
-            &[extension::certificate_policies(&[POLICY_A]).unwrap()],
-        );
-        verify(&store, &chain, &PolicyOptions::require(&[POLICY_A])).unwrap();
-    }
-
-    /// Regression (RFC 5280 §6.1.5(g)(iii)): an `anyPolicy` node at depth 1
-    /// must NOT expand to the caller's whole required set - the leaf still
-    /// constrains the path. Only an `anyPolicy` node surviving in the *leaf*
-    /// row licenses the expansion.
-    #[test]
-    fn any_policy_at_depth_one_does_not_satisfy_unrelated_policy() {
-        // Intermediate asserts anyPolicy, leaf asserts POLICY_A only. The path
-        // is valid for POLICY_A, not for POLICY_B.
-        let int_exts = [extension::certificate_policies(&[&ANY]).unwrap()];
-        let leaf_exts = [extension::certificate_policies(&[POLICY_A]).unwrap()];
-        let (store, chain) = build_chain(&int_exts, &leaf_exts);
-        assert!(verify(&store, &chain, &PolicyOptions::require(&[POLICY_B])).is_err());
-        // ... while the policy the leaf really asserts is still accepted.
-        let (store2, chain2) = build_chain(&int_exts, &leaf_exts);
-        verify(&store2, &chain2, &PolicyOptions::require(&[POLICY_A])).unwrap();
-    }
-
-    /// The converse: when the whole path (intermediate *and* leaf) asserts
-    /// anyPolicy, an anyPolicy node survives in the leaf row and the
-    /// user-initial-policy-set is accepted wholesale.
-    #[test]
-    fn any_policy_through_leaf_expands_to_user_set() {
-        let (store, chain) = build_chain(
-            &[extension::certificate_policies(&[&ANY]).unwrap()],
-            &[extension::certificate_policies(&[&ANY]).unwrap()],
-        );
-        verify(&store, &chain, &PolicyOptions::require(&[POLICY_B])).unwrap();
-    }
-
-    /// Regression (RFC 5280 §6.1.5(a)): the wrap-up decrement of
-    /// `explicit_policy` was missing, so a `requireExplicitPolicy = 1` on the
-    /// last intermediate - which constrains exactly the leaf - never reached 0
-    /// and the requirement was silently dropped.
-    #[test]
-    fn require_explicit_policy_one_applies_to_the_leaf() {
-        let opts = PolicyOptions {
-            initial_policies: Some(vec![POLICY_A.clone()]),
-            require_explicit_policy: false,
-            inhibit_policy_mapping: false,
-            inhibit_any_policy: false,
+    fn a_demanded_policy_has_to_hold_along_the_whole_path() {
+        let (a, b) = (|| asserts(&[POLICY_A]), || asserts(&[POLICY_B]));
+        let wild = || asserts(&[&ANY]);
+        let explicit = |n| limits(Some(n), None);
+        let anchor = || vec![explicit(0)];
+        let fan = || maps(&[(POLICY_A, POLICY_B), (POLICY_A, POLICY_C)]);
+        let critical = |mut extension: Extension| {
+            extension.critical = true;
+            extension
         };
-        // Intermediate: policies A + requireExplicitPolicy = 1 (i.e. "from the
-        // next certificate on, a policy is required"). Leaf asserts only
-        // POLICY_B → no acceptable policy → reject.
-        let (store, chain) = build_chain(
-            &[
-                extension::certificate_policies(&[POLICY_A]).unwrap(),
-                extension::policy_constraints(Some(1), None).unwrap(),
-            ],
-            &[extension::certificate_policies(&[POLICY_B]).unwrap()],
-        );
-        assert!(verify(&store, &chain, &opts).is_err());
-        // Same constraint, leaf carries POLICY_A → accepted.
-        let (store2, chain2) = build_chain(
-            &[
-                extension::certificate_policies(&[POLICY_A]).unwrap(),
-                extension::policy_constraints(Some(1), None).unwrap(),
-            ],
-            &[extension::certificate_policies(&[POLICY_A]).unwrap()],
-        );
-        verify(&store2, &chain2, &opts).unwrap();
-    }
-
-    #[test]
-    fn inhibit_any_policy_blocks_any_policy_expansion() {
-        // initial-any-policy-inhibit = true: anyPolicy is inhibited from the
-        // start of the path. The intermediate asserts ONLY anyPolicy, so with
-        // anyPolicy inhibited it creates no anyPolicy node; the leaf's
-        // concrete POLICY_A then has no parent to attach to → empty tree →
-        // reject.
-        let int_exts = [extension::certificate_policies(&[&ANY]).unwrap()];
-        let leaf_exts = [extension::certificate_policies(&[POLICY_A]).unwrap()];
-        let (store, chain) = build_chain(&int_exts, &leaf_exts);
-        let mut opts = PolicyOptions::require(&[POLICY_A]);
-        opts.inhibit_any_policy = true;
-        assert!(verify(&store, &chain, &opts).is_err());
-        // Sanity: WITHOUT inhibiting anyPolicy the same shape passes (the
-        // intermediate's anyPolicy node lets the leaf's POLICY_A attach).
-        let (store2, chain2) = build_chain(&int_exts, &leaf_exts);
-        verify(&store2, &chain2, &PolicyOptions::require(&[POLICY_A])).unwrap();
-    }
-
-    #[test]
-    fn policy_mapping_translates() {
-        // Intermediate asserts POLICY_B and maps POLICY_B -> POLICY_C; leaf
-        // asserts POLICY_C. A caller requiring POLICY_B is satisfied because
-        // the mapping links the issuer-domain POLICY_B to the leaf's POLICY_C.
-        let (store, chain) = build_chain(
-            &[
-                extension::certificate_policies(&[POLICY_B]).unwrap(),
-                extension::policy_mappings(&[(POLICY_B, POLICY_C)]).unwrap(),
-            ],
-            &[extension::certificate_policies(&[POLICY_C]).unwrap()],
-        );
-        verify(&store, &chain, &PolicyOptions::require(&[POLICY_B])).unwrap();
-        // Requiring POLICY_C is REJECTED: after the mapping, the path is valid
-        // for the issuer/anchor-domain policy POLICY_B (which the relying
-        // party reasons about); the subject-domain POLICY_C lives only below
-        // the mapping and is not what the user-initial-policy-set is matched
-        // against (RFC 5280 §6.1.5(g) intersection is in the user domain).
-        let (store2, chain2) = build_chain(
-            &[
-                extension::certificate_policies(&[POLICY_B]).unwrap(),
-                extension::policy_mappings(&[(POLICY_B, POLICY_C)]).unwrap(),
-            ],
-            &[extension::certificate_policies(&[POLICY_C]).unwrap()],
-        );
-        assert!(verify(&store2, &chain2, &PolicyOptions::require(&[POLICY_C])).is_err());
+        for (case, (anchor, issuer, leaf, holds)) in [
+            // Nobody demands one.
+            (vec![], vec![], vec![], true),
+            (vec![], vec![a()], vec![b()], true),
+            // The anchor does.
+            (anchor(), vec![], vec![], false),
+            (anchor(), vec![a()], vec![a()], true),
+            (anchor(), vec![a()], vec![b()], false),
+            (anchor(), vec![a()], vec![], false),
+            (anchor(), vec![], vec![a()], false),
+            // A policy that comes back below one without any is too late.
+            (anchor(), vec![], vec![wild()], false),
+            (anchor(), vec![wild()], vec![a()], true),
+            (anchor(), vec![wild()], vec![wild()], true),
+            (anchor(), vec![a()], vec![wild()], true),
+            // An anyPolicy that does not count is no policy.
+            (
+                vec![explicit(0), extension::inhibit_any_policy(0)],
+                vec![wild()],
+                vec![a()],
+                false,
+            ),
+            (
+                vec![explicit(0), extension::inhibit_any_policy(0)],
+                vec![asserts(&[POLICY_A, &ANY])],
+                vec![a()],
+                true,
+            ),
+            // One that counted above still takes every concrete policy.
+            (
+                anchor(),
+                vec![wild(), extension::inhibit_any_policy(0)],
+                vec![a()],
+                true,
+            ),
+            (
+                anchor(),
+                vec![wild(), extension::inhibit_any_policy(0)],
+                vec![wild()],
+                false,
+            ),
+            // The policy that is mapped does not hold below, and the other does.
+            (
+                anchor(),
+                vec![b(), maps(&[(POLICY_B, POLICY_C)])],
+                vec![asserts(&[POLICY_C])],
+                true,
+            ),
+            (
+                anchor(),
+                vec![b(), maps(&[(POLICY_B, POLICY_C)])],
+                vec![b()],
+                false,
+            ),
+            (
+                vec![limits(Some(0), Some(0))],
+                vec![b(), maps(&[(POLICY_B, POLICY_C)])],
+                vec![asserts(&[POLICY_C])],
+                false,
+            ),
+            // What was mapped to is not mapped again by the same certificate.
+            (
+                anchor(),
+                vec![a(), maps(&[(POLICY_A, POLICY_B), (POLICY_B, POLICY_C)])],
+                vec![asserts(&[POLICY_C])],
+                false,
+            ),
+            (anchor(), vec![a(), fan()], vec![b()], true),
+            (anchor(), vec![wild(), fan()], vec![b()], true),
+            (anchor(), vec![wild(), fan()], vec![a()], true),
+            // An issuer demands one, from here on or from the leaf on.
+            (vec![], vec![explicit(0)], vec![], false),
+            (vec![], vec![critical(explicit(0))], vec![], false),
+            (vec![], vec![a(), critical(explicit(0))], vec![a()], true),
+            (vec![], vec![a(), explicit(0)], vec![b()], false),
+            (vec![], vec![a(), explicit(1)], vec![b()], false),
+            (vec![], vec![a(), explicit(1)], vec![a()], true),
+            (vec![], vec![a(), explicit(2)], vec![b()], true),
+            // The leaf does.
+            (vec![], vec![a()], vec![b(), explicit(0)], false),
+            (vec![], vec![a()], vec![a(), explicit(0)], true),
+            (vec![], vec![a()], vec![b(), explicit(1)], true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let verdict = verify(&roots(&anchor), &build_chain(&issuer, &leaf));
+            let expected = (!holds).then(|| Fault::from(Reason::Policy));
+            assert_eq!(verdict.err().map(why_err), expected, "case {case}");
+        }
     }
 
     /// Policies are told apart by all of their identifiers, on the way down as well.
     #[test]
     fn policies_with_identifiers_of_any_size() {
-        let policies = of_any_size();
+        let policies = crate::x509::oid::of_any_size().map(PolicyOid::from);
+        let roots = roots(&[limits(Some(0), None)]);
         for asserted in &policies {
-            let named = extension::certificate_policies(&[asserted]).unwrap();
-            let (store, plain) =
-                build_chain(core::slice::from_ref(&named), core::slice::from_ref(&named));
             for wanted in &policies {
-                let options = PolicyOptions::require(&[wanted]);
-                assert_eq!(verify(&store, &plain, &options).is_ok(), wanted == asserted);
+                let leaf = [asserts(&[wanted])];
+                let plain = build_chain(&[asserts(&[asserted])], &leaf);
+                assert_eq!(verify(&roots, &plain).is_ok(), wanted == asserted);
                 // The leaf has what the issuer's own policy is mapped to, or another.
-                let (store, mapped) = build_chain(
-                    &[
-                        extension::certificate_policies(&[POLICY_A]).unwrap(),
-                        extension::policy_mappings(&[(POLICY_A, asserted)]).unwrap(),
-                    ],
-                    &[extension::certificate_policies(&[wanted]).unwrap()],
-                );
-                let options = PolicyOptions::require(&[POLICY_A]);
-                assert_eq!(
-                    verify(&store, &mapped, &options).is_ok(),
-                    wanted == asserted
-                );
+                let mapped = [asserts(&[POLICY_A]), maps(&[(POLICY_A, asserted)])];
+                let mapped = build_chain(&mapped, &leaf);
+                assert_eq!(verify(&roots, &mapped).is_ok(), wanted == asserted);
             }
         }
     }
 
-    fn of_any_size() -> [PolicyOid; 4] {
-        crate::x509::oid::of_any_size().map(PolicyOid::from)
+    /// The state of RFC 5280 section 6.1.2, with the whole tree and as the text has it: every
+    /// node of every depth, and those that were deleted stay in place and are marked.
+    #[derive(Clone)]
+    struct Tree<'a> {
+        nodes: Vec<Node<'a>>,
+        depth: usize,
+        explicit: u32,
+        mapping: u32,
+        any: u32,
     }
 
-    #[test]
-    fn mapping_through_any_policy_preserves_the_issuer_domain() {
-        for subject in [POLICY_B, POLICY_C] {
-            let (store, chain) = build_chain(
-                &[
-                    extension::certificate_policies(&[&ANY]).unwrap(),
-                    extension::policy_mappings(&[(POLICY_A, POLICY_B), (POLICY_A, POLICY_C)])
-                        .unwrap(),
-                ],
-                &[extension::certificate_policies(&[subject]).unwrap()],
-            );
-            let mut opts = PolicyOptions::require(&[POLICY_A]);
-            verify(&store, &chain, &opts).unwrap();
-            // The concrete match takes precedence over anyPolicy fallback.
-            assert_eq!(
-                why(verify(&store, &chain, &PolicyOptions::require(&[subject]))),
-                Fault::from(Reason::Policy)
-            );
-            opts.inhibit_policy_mapping = true;
-            assert_eq!(
-                why(verify(&store, &chain, &opts)),
-                Fault::from(Reason::Policy)
-            );
-            opts.initial_policies = Some(vec![subject.clone()]);
-            verify(&store, &chain, &opts).unwrap();
-        }
+    #[derive(Clone)]
+    struct Node<'a> {
+        valid: &'a PolicyOid,
+        expected: Vec<&'a PolicyOid>,
+        parent: Option<usize>,
+        depth: usize,
+        deleted: bool,
     }
 
-    #[test]
-    fn mapped_siblings_share_the_tree_cap_and_do_not_duplicate_existing_nodes() {
-        let opts = PolicyOptions::require(&[POLICY_A]);
-        let policies = Policies {
-            oids: vec![PolicyOid::ANY, POLICY_B.clone()],
-            mappings: vec![
-                (POLICY_A.clone(), POLICY_B.clone()),
-                (POLICY_B.clone(), POLICY_C.clone()),
-                (POLICY_A.clone(), POLICY_C.clone()),
-            ],
-            limits: PolicyLimits::default(),
-        };
-        let state = |cap| PolicyState::new(&opts, PolicyLimits::default(), cap).unwrap();
-        // Root, anyPolicy and B fill three slots. Only A needs a new node.
-        assert_eq!(
-            state(3).intermediate(&policies, false),
-            Err(CertificateReason::PolicyNodes)
-        );
-        let mut allowed = state(4);
-        allowed.intermediate(&policies, false).unwrap();
-        assert_eq!(allowed.tree.nodes.len(), 4);
-        let sibling = &allowed.tree.nodes[3];
-        assert_eq!(sibling.parent, 0);
-        assert_eq!(sibling.valid_policy, POLICY_A);
-        assert_eq!(sibling.expected_policy_set, [POLICY_B, POLICY_C]);
-    }
-
-    #[test]
-    fn inhibit_policy_mapping_blocks_translation() {
-        // Same mapping shape, but mapping is inhibited from the start. The
-        // issuer-domain POLICY_B node is deleted when the mapping would apply,
-        // so requiring POLICY_B fails (leaf only carries POLICY_C).
-        let (store, chain) = build_chain(
-            &[
-                extension::certificate_policies(&[POLICY_B]).unwrap(),
-                extension::policy_mappings(&[(POLICY_B, POLICY_C)]).unwrap(),
-            ],
-            &[extension::certificate_policies(&[POLICY_C]).unwrap()],
-        );
-        let mut opts = PolicyOptions::require(&[POLICY_B]);
-        opts.inhibit_policy_mapping = true;
-        assert!(verify(&store, &chain, &opts).is_err());
-    }
-
-    #[test]
-    fn require_explicit_via_cert_policy_constraints() {
-        // No initial explicit-policy requirement, but the intermediate carries
-        // policyConstraints{requireExplicitPolicy=0}. The leaf lacks the
-        // required policy, so the tree is empty and explicit_policy reaches 0
-        // → reject. Caller constrains to POLICY_A.
-        let (store, chain) = build_chain(
-            &[
-                extension::certificate_policies(&[POLICY_A]).unwrap(),
-                extension::policy_constraints(Some(0), None).unwrap(),
-            ],
-            &[extension::certificate_policies(&[POLICY_B]).unwrap()],
-        );
-        // Caller only constrains the policy set (no initial explicit policy);
-        // the cert's policyConstraints supplies the explicit requirement.
-        let opts = PolicyOptions {
-            initial_policies: Some(vec![POLICY_A.clone()]),
-            require_explicit_policy: false,
-            inhibit_policy_mapping: false,
-            inhibit_any_policy: false,
-        };
-        assert!(verify(&store, &chain, &opts).is_err());
-        // And when the leaf DOES carry POLICY_A, the same constraint passes.
-        let (store2, chain2) = build_chain(
-            &[
-                extension::certificate_policies(&[POLICY_A]).unwrap(),
-                extension::policy_constraints(Some(0), None).unwrap(),
-            ],
-            &[extension::certificate_policies(&[POLICY_A]).unwrap()],
-        );
-        verify(&store2, &chain2, &opts).unwrap();
-    }
-
-    #[test]
-    fn user_set_disjoint_from_chain_is_rejected() {
-        // Chain asserts POLICY_A throughout; caller requires POLICY_C only.
-        // No intersection → reject.
-        let (store, chain) = build_chain(
-            &[extension::certificate_policies(&[POLICY_A]).unwrap()],
-            &[extension::certificate_policies(&[POLICY_A]).unwrap()],
-        );
-        assert!(verify(&store, &chain, &PolicyOptions::require(&[POLICY_C])).is_err());
-    }
-
-    #[test]
-    fn inhibited_mapping_prune_remaps_parent_indices() {
-        // Regression: when policyMapping is inhibited, the inhibited-mapping
-        // path drains and rebuilds `tree.nodes`. A dropped node that is NOT in
-        // the tail position shifts later nodes' positions, so surviving nodes'
-        // `parent` indices must be remapped or the subsequent `prune()` walks
-        // the wrong parents (or out of bounds).
-        //
-        // Construct a tree where node 1 (depth 0, a root child) is dropped,
-        // node 0 (depth 0) survives and is the parent of node 2 (depth 1).
-        // Before the fix, node 2's parent (0) happened to remain valid only by
-        // luck; here we force the dropped node to precede a surviving parent so
-        // a naive (no-remap) compaction would corrupt the link.
-        let mut tree = PolicyTree {
-            nodes: vec![
-                // 0: surviving depth-0 node (the real parent of node 2).
-                Node {
-                    valid_policy: POLICY_A,
-                    expected_policy_set: vec![POLICY_A],
-                    parent: usize::MAX,
+    impl<'a> Tree<'a> {
+        fn new(anchor: PolicyLimits) -> Self {
+            let initial = |limit: Option<u32>| limit.map_or(u32::MAX, |_| 0);
+            Self {
+                nodes: vec![Node {
+                    valid: &ANY,
+                    expected: vec![&ANY],
+                    parent: None,
                     depth: 0,
-                },
-                // 1: depth-1 node to be DROPPED (mapped issuerDomainPolicy).
-                Node {
-                    valid_policy: POLICY_B,
-                    expected_policy_set: vec![POLICY_B],
-                    parent: 0,
-                    depth: 1,
-                },
-                // 2: depth-1 surviving node whose parent is node 0.
-                Node {
-                    valid_policy: POLICY_C,
-                    expected_policy_set: vec![POLICY_C],
-                    parent: 0,
-                    depth: 1,
-                },
-            ],
-            depth: 1,
-        };
+                    deleted: false,
+                }],
+                depth: 0,
+                explicit: initial(anchor.explicit),
+                mapping: initial(anchor.mapping),
+                any: initial(anchor.any),
+            }
+        }
 
-        let mappings = [(POLICY_B.clone(), POLICY_A.clone())];
-        process_mappings(&mut tree, &mappings, false, 3).unwrap();
+        fn is_null(&self) -> bool {
+            self.nodes.iter().all(|node| node.deleted)
+        }
 
-        // Node 0 stays at index 0; old node 2 moves to index 1 and its parent
-        // (old 0) must remap to 0 - which it still does here, but the link is
-        // now correct *by remap*, not by accident.
-        assert_eq!(tree.nodes.len(), 2);
-        assert_eq!(tree.nodes[1].valid_policy, POLICY_C);
-        assert_eq!(tree.nodes[1].parent, 0);
-        assert_eq!(tree.nodes[0].valid_policy, POLICY_A);
-        assert_eq!(tree.nodes[0].parent, usize::MAX);
+        fn at(&self, depth: usize) -> Vec<usize> {
+            let there = |&i: &usize| self.nodes[i].depth == depth && !self.nodes[i].deleted;
+            (0..self.nodes.len()).filter(there).collect()
+        }
 
-        // prune() must not panic and must keep the surviving depth-1 node and
-        // its parent.
-        tree.prune();
-        assert!(tree.nodes.iter().any(|n| n.valid_policy == POLICY_C));
-        assert!(tree.nodes.iter().any(|n| n.valid_policy == POLICY_A));
-        for n in &tree.nodes {
-            assert!(n.parent == usize::MAX || n.parent < tree.nodes.len());
+        fn child(&mut self, parent: usize, valid: &'a PolicyOid, expected: Vec<&'a PolicyOid>) {
+            self.nodes.push(Node {
+                valid,
+                expected,
+                parent: Some(parent),
+                depth: self.nodes[parent].depth + 1,
+                deleted: false,
+            });
+        }
+
+        /// 6.1.3 (d)(3): a node above without children goes, until there is none.
+        fn prune(&mut self) {
+            loop {
+                let childless = (0..self.nodes.len()).find(|&i| {
+                    let is_child = |n: &Node<'_>| n.parent == Some(i) && !n.deleted;
+                    let node = &self.nodes[i];
+                    !node.deleted && node.depth < self.depth && !self.nodes.iter().any(is_child)
+                });
+                match childless {
+                    Some(i) => self.nodes[i].deleted = true,
+                    None => return,
+                }
+            }
+        }
+
+        /// 6.1.3 (d) to (f).
+        fn certificate(&mut self, policies: &'a Policies, any_counts: bool) -> bool {
+            let parents = self.at(self.depth);
+            self.depth += 1;
+            if policies.oids.is_empty() {
+                for node in &mut self.nodes {
+                    node.deleted = true;
+                }
+            }
+            if !self.is_null() {
+                for policy in policies.oids.iter().filter(|p| **p != ANY) {
+                    let mut matched = false;
+                    for &parent in &parents {
+                        if self.nodes[parent].expected.contains(&policy) {
+                            matched = true;
+                            self.child(parent, policy, vec![policy]);
+                        }
+                    }
+                    for &parent in &parents {
+                        if !matched && *self.nodes[parent].valid == ANY {
+                            self.child(parent, policy, vec![policy]);
+                        }
+                    }
+                }
+                if any_counts && policies.oids.contains(&ANY) {
+                    for &parent in &parents {
+                        for expected in self.nodes[parent].expected.clone() {
+                            let has =
+                                |n: &Node<'_>| n.parent == Some(parent) && n.valid == expected;
+                            if !self.nodes.iter().any(has) {
+                                self.child(parent, expected, vec![expected]);
+                            }
+                        }
+                    }
+                }
+                self.prune();
+            }
+            self.explicit > 0 || !self.is_null()
+        }
+
+        /// 6.1.4 (b) and (h) to (j).
+        fn prepare(&mut self, policies: &'a Policies, self_issued: bool) {
+            let row = self.at(self.depth);
+            let issuers: BTreeSet<_> = policies.mappings.iter().map(|(issuer, _)| issuer).collect();
+            for issuer in issuers {
+                let same: Vec<_> = row
+                    .iter()
+                    .copied()
+                    .filter(|&i| self.nodes[i].valid == issuer)
+                    .collect();
+                if self.mapping == 0 {
+                    for i in same {
+                        self.nodes[i].deleted = true;
+                    }
+                    continue;
+                }
+                let of_issuer = policies.mappings.iter().filter(|(i, _)| i == issuer);
+                let subjects: Vec<_> = of_issuer.map(|(_, subject)| subject).collect();
+                if same.is_empty() {
+                    if let Some(&any) = row.iter().find(|&&i| *self.nodes[i].valid == ANY) {
+                        let parent = self.nodes[any].parent.unwrap();
+                        self.child(parent, issuer, subjects);
+                    }
+                } else {
+                    for i in same {
+                        self.nodes[i].expected = subjects.clone();
+                    }
+                }
+            }
+            self.prune();
+            if !self_issued {
+                for counter in [&mut self.explicit, &mut self.mapping, &mut self.any] {
+                    *counter = counter.saturating_sub(1);
+                }
+            }
+            let limits = policies.limits;
+            for (counter, limit) in [
+                (&mut self.explicit, limits.explicit),
+                (&mut self.mapping, limits.mapping),
+                (&mut self.any, limits.any),
+            ] {
+                if let Some(limit) = limit.filter(|limit| *limit < *counter) {
+                    *counter = limit;
+                }
+            }
+        }
+
+        /// 6.1.5 (a), (b) and (g), for a user-initial-policy-set of any-policy.
+        fn wrap_up(&self, policies: &Policies) -> bool {
+            let mut explicit = self.explicit.saturating_sub(1);
+            if policies.limits.explicit == Some(0) {
+                explicit = 0;
+            }
+            explicit > 0 || !self.is_null()
+        }
+
+        fn row(&self) -> Row<'a> {
+            let row = self.at(self.depth);
+            if row.iter().any(|&i| *self.nodes[i].valid == ANY) {
+                return Row::Any;
+            }
+            let expected = row.iter().flat_map(|&i| self.nodes[i].expected.iter());
+            Row::Concrete(expected.copied().collect())
         }
     }
 
+    /// Both ways to judge the same path.
+    #[derive(Clone)]
+    struct Both<'a> {
+        tree: Tree<'a>,
+        state: PolicyState<'a>,
+        /// The RFC has refused the path already. The state can only have done so before.
+        refused: bool,
+    }
+
+    impl<'a> Both<'a> {
+        fn new(anchor: PolicyLimits) -> Self {
+            let (tree, state) = (Tree::new(anchor), PolicyState::new(anchor));
+            assert_eq!(tree.row(), state.row);
+            Self {
+                tree,
+                state,
+                refused: false,
+            }
+        }
+
+        /// `false` if the state refuses the path. The RFC can take until the last certificate
+        /// for that, see [`target`](Self::target).
+        fn intermediate(&mut self, policies: &'a Policies, self_issued: bool) -> bool {
+            let tree = &mut self.tree;
+            self.refused |= !tree.certificate(policies, tree.any > 0 || self_issued);
+            tree.prepare(policies, self_issued);
+            let holds = self.state.intermediate(policies, self_issued).is_ok();
+            if holds {
+                let state = &self.state;
+                assert!(!self.refused, "{policies:?}");
+                assert_eq!(tree.row(), state.row, "{policies:?}");
+                assert_eq!(
+                    (tree.explicit, tree.mapping, tree.any),
+                    (state.explicit, state.mapping, state.any)
+                );
+            }
+            holds
+        }
+
+        /// The verdict of the RFC on the path that ends with this certificate.
+        fn target(&self, policies: &'a Policies) -> bool {
+            let mut tree = self.tree.clone();
+            let holds = tree.certificate(policies, tree.any > 0) && tree.wrap_up(policies);
+            holds && !self.refused
+        }
+
+        fn finish(&self, policies: &'a Policies) -> bool {
+            let expected = self.target(policies);
+            let verdict = self.state.finish(policies);
+            assert_eq!(verdict.is_ok(), expected, "{:?} {policies:?}", self.state);
+            expected
+        }
+    }
+
+    const NAMES: [&PolicyOid; 3] = [POLICY_A, POLICY_B, POLICY_C];
+
+    /// The first `count` names and then `anyPolicy` by the bits of `oids`, and the pairs of the
+    /// names by those of `mappings`.
+    fn policies(count: usize, oids: u64, mappings: u64) -> Policies {
+        let has = |bits: u64, bit: usize| bits >> bit & 1 == 1;
+        let names = &NAMES[..count];
+        let mut chosen = names.to_vec();
+        chosen.push(&ANY);
+        let pairs = names
+            .iter()
+            .flat_map(|i| names.iter().map(move |s| (*i, *s)));
+        Policies {
+            oids: (chosen.into_iter().enumerate())
+                .filter(|(bit, _)| has(oids, *bit))
+                .map(|(_, policy)| policy.clone())
+                .collect(),
+            mappings: (pairs.enumerate())
+                .filter(|(bit, _)| has(mappings, *bit))
+                .map(|(_, (issuer, subject))| (issuer.clone(), subject.clone()))
+                .collect(),
+            limits: PolicyLimits::default(),
+        }
+    }
+
+    /// Every set of mappings over three policies, on every row that a certificate can lead to.
     #[test]
-    fn critical_policy_constraints_apply_with_default_inputs() {
-        let crit_pc = {
-            let mut e = extension::policy_constraints(Some(0), None).unwrap();
-            e.critical = true;
-            e
-        };
-        let (store, chain) = build_chain(
-            &[
-                extension::certificate_policies(&[POLICY_A]).unwrap(),
-                crit_pc.clone(),
-            ],
-            &[extension::certificate_policies(&[POLICY_A]).unwrap()],
-        );
-        let (no_policy, missing) = build_chain(&[crit_pc], &[]);
-        assert!(verify(&no_policy, &missing, &PolicyOptions::none()).is_err());
-        // Default inputs still process critical policy constraints.
-        verify(&store, &chain, &PolicyOptions::none()).unwrap();
-        // Policy-aware path: processed; chain valid for POLICY_A.
-        verify(&store, &chain, &PolicyOptions::require(&[POLICY_A])).unwrap();
+    fn a_row_is_mapped_as_the_tree_is() {
+        for oids in 0..16 {
+            for mappings in 0..512 {
+                let certificate = policies(3, oids, mappings);
+                for mapping in [None, Some(0)] {
+                    let mut both = Both::new(PolicyLimits {
+                        mapping,
+                        ..PolicyLimits::default()
+                    });
+                    assert!(both.intermediate(&certificate, false));
+                }
+            }
+        }
+    }
+
+    /// Every path of two issuers and a leaf over two policies, with every set of mappings, where
+    /// the leaf demands a policy.
+    #[test]
+    fn a_short_path_is_judged_as_by_the_tree() {
+        let issuers: Vec<_> = (0..8)
+            .flat_map(|oids| (0..16).map(move |mappings| policies(2, oids, mappings)))
+            .collect();
+        let leaves: Vec<_> = (0..8)
+            .map(|oids| {
+                let mut leaf = policies(2, oids, 0);
+                leaf.limits.explicit = Some(0);
+                leaf
+            })
+            .collect();
+        let mut verdicts = [0; 2];
+        for mapping in [None, Some(0)] {
+            let start = Both::new(PolicyLimits {
+                mapping,
+                ..PolicyLimits::default()
+            });
+            for upper in &issuers {
+                let mut above = start.clone();
+                assert!(above.intermediate(upper, false));
+                for lower in &issuers {
+                    let mut both = above.clone();
+                    assert!(both.intermediate(lower, false));
+                    for leaf in &leaves {
+                        verdicts[usize::from(both.finish(leaf))] += 1;
+                    }
+                }
+            }
+        }
+        assert!(verdicts.iter().all(|&n| n > 10_000), "{verdicts:?}");
+    }
+
+    /// Longer paths over three policies with all that enters into them, picked at random.
+    #[test]
+    fn a_path_with_limits_and_rollovers_is_judged_as_by_the_tree() {
+        let mut x = 0x5280_5937_u64;
+        let mut below = move |n: u64| straumr_test_support::random::xorshift(&mut x) % n;
+        let mut verdicts = [0; 2];
+        for _ in 0..40_000 {
+            let mut some = || {
+                let mut limit = || (below(2) == 0).then(|| u32::try_from(below(4)).unwrap());
+                PolicyLimits {
+                    explicit: limit(),
+                    mapping: limit(),
+                    any: limit(),
+                }
+            };
+            let (anchor, limits) = (some(), [some(), some(), some(), some()]);
+            // Few policies are mapped, or little would be left of most paths.
+            let path = limits.map(|limits| {
+                let oids = below(16);
+                let mappings = below(512) & below(512) & below(512);
+                let certificate = Policies {
+                    limits,
+                    ..policies(3, oids, mappings)
+                };
+                (certificate, below(4) == 0)
+            });
+            let issuers = usize::try_from(below(4)).unwrap();
+            let (leaf, _) = &path[3];
+            let mut both = Both::new(anchor);
+            let mut holds = true;
+            for (issuer, self_issued) in &path[..issuers] {
+                if holds {
+                    holds = both.intermediate(issuer, *self_issued);
+                } else {
+                    // The tree goes on alone, to be asked at the end.
+                    let tree = &mut both.tree;
+                    let any_counts = tree.any > 0 || *self_issued;
+                    both.refused |= !tree.certificate(issuer, any_counts);
+                    tree.prepare(issuer, *self_issued);
+                }
+            }
+            if holds {
+                holds = both.finish(leaf);
+            } else {
+                assert!(!both.target(leaf), "{path:?}");
+            }
+            verdicts[usize::from(holds)] += 1;
+        }
+        assert!(verdicts.iter().all(|&n| n > 5_000), "{verdicts:?}");
+    }
+
+    /// Only an empty row can fail at the end, and only if the demand is due: by the last step of
+    /// the counter, or because the leaf makes it at once.
+    #[test]
+    fn a_demand_can_become_due_with_the_leaf() {
+        for missing in [false, true] {
+            for explicit in 0..3 {
+                for limit in [None, Some(0), Some(1)] {
+                    let mut state = PolicyState::new(PolicyLimits::default());
+                    state.explicit = explicit;
+                    let mut leaf = policies(1, u64::from(!missing), 0);
+                    leaf.limits.explicit = limit;
+                    let refused = missing && (explicit < 2 || limit == Some(0));
+                    assert_eq!(
+                        state.finish(&leaf).is_err(),
+                        refused,
+                        "{explicit} {limit:?}"
+                    );
+                }
+            }
+        }
     }
 
     /// Builds `[leaf, int_k, ..., int_1]` - `intermediates` CA certificates
-    /// below the anchor, each carrying `int_exts`, and a leaf carrying
+    /// below the anchor of [`roots`], each carrying `int_exts`, and a leaf carrying
     /// `leaf_exts`. All CAs reuse key B (names differ per level), so the
     /// path is signature-valid; only the policy extensions vary.
     fn build_deep_chain(
         intermediates: usize,
         int_exts: &[Extension],
         leaf_exts: &[Extension],
-    ) -> (RootCertStore, Vec<Vec<u8>>) {
+    ) -> Vec<Vec<u8>> {
         let root_k = rsa_test_key_a();
         let ca_b = rsa_test_key_b();
         let root_name = DistinguishedName::common_name("Policy Root");
-        let root = Certificate::self_signed(&root_k, &root_name, &validity(), 1, true).unwrap();
 
         let mut int_all = vec![extension::basic_constraints(true, None).unwrap()];
         int_all.extend_from_slice(int_exts);
@@ -1282,25 +995,21 @@ mod tests {
         )
         .unwrap();
 
-        let mut store = RootCertStore::new();
-        store.add_der(root.to_der().to_vec()).unwrap();
         let mut chain = vec![leaf.to_der().to_vec()];
         chain.extend(top_down.into_iter().rev());
-        (store, chain)
+        chain
     }
 
     #[test]
     fn depth_limit_reserves_space_for_leaf_and_allows_shorter_paths() {
         let depth = crate::x509::limits::VERIFY_LIMITS.depth;
-        let (mut roots, chain) = build_deep_chain(depth, &[], &[]);
-        assert_eq!(
-            why(verify(&roots, &chain, &PolicyOptions::none())),
-            Fault::from(Reason::PathDepth)
-        );
+        let chain = build_deep_chain(depth, &[], &[]);
+        let mut roots = roots(&[]);
+        assert_eq!(why(verify(&roots, &chain)), Fault::from(Reason::PathDepth));
         // Trust the topmost intermediate directly, so the remaining
         // path now has exactly the permitted number of certificates.
         roots.add_der(chain.last().unwrap().clone()).unwrap();
-        verify(&roots, &chain, &PolicyOptions::none()).unwrap();
+        verify(&roots, &chain).unwrap();
     }
 
     /// `m` distinct test policy OIDs.
@@ -1314,56 +1023,36 @@ mod tests {
             .collect()
     }
 
-    /// CVE-2023-0464: every CA asserts `m` policies and maps
-    /// each of them to all `m` - the tree then has `m^d` nodes at depth `d`.
-    /// With m = 10 a path of three CAs plus the leaf would need
-    /// 1 + 10 + 100 + 1000 nodes; the 1000-node cap rejects it (quickly),
-    /// while the same construction one level shallower (111 nodes) is
-    /// still accepted, so the cap does not trip on moderate fan-out.
+    /// CVE-2023-0464: every CA asserts `m` policies and maps each of them to all `m`, so a tree
+    /// has `m^d` nodes at depth `d`. A row has `m`, and the path is judged like any other.
     #[test]
-    fn exponential_policy_tree_is_capped() {
-        let policies = policy_set(10);
+    fn policies_that_are_all_mapped_to_each_other_do_not_multiply() {
+        let policies = policy_set(16);
         let refs: Vec<&PolicyOid> = policies.iter().collect();
         let pairs: Vec<(&PolicyOid, &PolicyOid)> = refs
             .iter()
             .flat_map(|a| refs.iter().map(move |b| (*a, *b)))
             .collect();
-        assert_eq!(pairs.len(), 100);
-        let int_exts = [
-            extension::certificate_policies(&refs).unwrap(),
-            extension::policy_mappings(&pairs).unwrap(),
-        ];
-        let leaf_exts = [extension::certificate_policies(&refs).unwrap()];
+        assert_eq!(pairs.len(), 256);
+        let issuer = [asserts(&refs), maps(&pairs)];
+        let roots = roots(&[limits(Some(0), None)]);
+        let deepest = crate::x509::limits::VERIFY_LIMITS.depth - 1;
+        let chain = build_deep_chain(deepest, &issuer, &[asserts(&refs)]);
+        verify(&roots, &chain).unwrap();
+        let stranger = build_deep_chain(deepest, &issuer, &[asserts(&[POLICY_A])]);
+        assert_eq!(why(verify(&roots, &stranger)), Fault::from(Reason::Policy));
 
-        // 4-cert path: rejected by the node cap.
-        let (store, chain) = build_deep_chain(3, &int_exts, &leaf_exts);
-        assert_eq!(chain.len(), 4);
-        assert_eq!(
-            why(verify(&store, &chain, &PolicyOptions::require(&[refs[0]]))),
-            Fault::from(Reason::PolicyNodes)
-        );
-
-        // 2-cert path (111 nodes): the same policies validate.
-        let (store, chain) = build_deep_chain(1, &int_exts, &leaf_exts);
-        assert_eq!(chain.len(), 2);
-        verify(&store, &chain, &PolicyOptions::require(&[refs[0]])).unwrap();
-        let path: Vec<_> = chain
-            .iter()
-            .map(|der| Certificate::decode_checked(der).unwrap().fields.policies)
-            .collect();
-        let options = PolicyOptions::require(&[refs[0]]);
-        let check = |limit| {
-            let mut state = PolicyState::new(&options, PolicyLimits::default(), limit)?;
-            state.intermediate(&path[1], false)?;
-            state.finish(&path[0])
-        };
-        assert_eq!(check(110), Err(CertificateReason::PolicyNodes));
-        check(111).unwrap();
+        let issuer = Certificate::decode_checked(&chain[1]).unwrap().fields;
+        let mut state = PolicyState::new(PolicyLimits::default());
+        for _ in 0..deepest {
+            state.intermediate(&issuer.policies, false).unwrap();
+            assert_eq!(state.row, Row::Concrete(policies.iter().collect()));
+        }
     }
 
     /// 20 policies fully cross-mapped is 400 `policyMappings` pairs -
     /// over the per-certificate parse cap - so the chain is rejected at parse
-    /// time before any tree is built. The parse caps themselves: 256 entries
+    /// time before any policy is judged. The parse caps themselves: 256 entries
     /// accepted, 257 rejected, for both extensions.
     #[test]
     fn policy_extension_entry_caps() {
@@ -1395,9 +1084,9 @@ mod tests {
             ),
         ];
         let leaf_exts = [extension::certificate_policies(&refs).unwrap()];
-        let (store, chain) = build_deep_chain(3, &int_exts, &leaf_exts);
+        let chain = build_deep_chain(3, &int_exts, &leaf_exts);
         assert_eq!(
-            why(verify(&store, &chain, &PolicyOptions::require(&[refs[0]]))),
+            why(verify(&roots(&[]), &chain)),
             Fault::at(
                 Reason::RejectedIssuerCandidate(Reason::Malformed(Some(TOO_MANY_MAPPINGS)).into()),
                 1

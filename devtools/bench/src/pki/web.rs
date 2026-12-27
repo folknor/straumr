@@ -161,10 +161,9 @@ impl Server {
         let server = ServerConfig::builder(ServerPolicy::public(), own);
         let server = server.build().map_err(|e| format!("server: {e:?}"))?;
         let mut client = ClientConfig::builder(
-            ClientPolicy::public(),
+            ClientPolicy::public().issuers(IssuerPolicy::refuse_p256()),
             Trust::roots(self.roots.clone()).map_err(|e| format!("roots: {e:?}"))?,
         )
-        .issuers(IssuerPolicy::refuse_p256())
         .server_name(&self.hostname)
         .verification_time(self.time);
         if let Some(verifier) = verifier {

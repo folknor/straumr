@@ -768,10 +768,9 @@ fn ask_under(
         let ders = extras.iter().map(|c| c.to_der().to_vec());
         let trust = test_trust(ders);
         let config = crate::tls::ClientConfig::builder(
-            crate::tls::ClientPolicy::public(),
+            crate::tls::ClientPolicy::public().issuers(issuers.clone()),
             crate::tls::Trust::system(&trust),
         )
-        .issuers(issuers.clone())
         .build()
         .unwrap();
         let policy = config.server_policy().unwrap();
@@ -2137,12 +2136,11 @@ fn system_trust_applies_the_rule_in_a_handshake() {
                 Err(Fault::from(Reason::P256Issuer).into()),
             ),
         ] {
-            // In either order: replacing the trust keeps the rule.
-            let first = ClientConfig::builder(ClientPolicy::public(), Trust::system(&trust))
-                .issuers(issuers.clone());
-            let last = ClientConfig::builder(ClientPolicy::public(), Trust::system(&trust))
-                .issuers(issuers);
-            for client in [first, last] {
+            // Replacing the trust keeps the rule.
+            let policy = ClientPolicy::public().issuers(issuers);
+            let first = ClientConfig::builder(policy.clone(), Trust::system(&trust));
+            let replaced = ClientConfig::builder(policy, Trust::in_a_stranger());
+            for client in [first, replaced.trust(Trust::system(&trust))] {
                 let client = client
                     .policy(|p| p.between(version, version))
                     .server_name("localhost")

@@ -16,7 +16,6 @@
 
 use super::crls::{Coverage, CrlStore};
 use super::error::{CertificateReason, Fault, OcspRefusal, SignatureFault};
-use super::search::CheckTime;
 use super::store::RootCertStore;
 use crate::x509::{
     KeyPurpose, KeyUsage, SerialNumber, VerifiedStaple,
@@ -362,7 +361,7 @@ pub(super) struct IssuerView<'a> {
 pub(super) struct Rules<'a> {
     pub(super) roots: &'a RootCertStore,
     pub(super) crls: &'a CrlStore,
-    pub(super) time: CheckTime<'a>,
+    pub(super) time: &'a Time,
     pub(super) policy: &'a SignaturePolicy,
 }
 
@@ -402,12 +401,7 @@ pub(super) fn check_staple(
         .response
         .as_ref()
         .map_err(|error| Refused(OcspRefusal::Response(error.clone())))?;
-    // No time, no freshness: only isolated tests search without one.
-    let now = rules
-        .time
-        .instant()
-        .ok_or_else(|| check(OcspCheckError::InvalidTime))?;
-    let opts = OcspCheckOptions::new(rules.policy, now);
+    let opts = OcspCheckOptions::new(rules.policy, rules.time);
     let judge = |signer: Option<Embedded<'_>>, work: &mut super::search::SignatureWork| {
         // The memo is by key. Two certificates for that key may authorize
         // different uses, so check this on every path outside the memo.
@@ -513,12 +507,10 @@ pub(super) fn check_revocation(
             continue;
         }
         let next_update = crl.next_update();
-        if let Some(n) = rules.time.instant() {
-            let this_update = crl.this_update();
-            if !this_update.current_through(next_update.as_ref(), n) {
-                work.skipped(id, CrlRejection::OutsideValidity);
-                continue;
-            }
+        let this_update = crl.this_update();
+        if !this_update.current_through(next_update.as_ref(), rules.time) {
+            work.skipped(id, CrlRejection::OutsideValidity);
+            continue;
         }
         if !work.check_crl(id, crl, issuer_key, issuer_digest)? {
             work.skipped(id, CrlRejection::InvalidSignature);
@@ -576,16 +568,10 @@ mod ocsp_tests {
         policy: &SignaturePolicy,
         now: &Time,
     ) -> Result<(), Error> {
-        Verifier::new(
-            store,
-            crls,
-            CheckTime::At(now),
-            policy,
-            ChainPurpose::Server,
-        )
-        .with_staples(&[Some(ocsp_der.to_vec())])
-        .verify(chain)
-        .map(|_| ())
+        Verifier::new(store, crls, now, policy, ChainPurpose::Server)
+            .with_staples(&[Some(ocsp_der.to_vec())])
+            .verify(chain)
+            .map(|_| ())
     }
 
     /// A `good` staple for `leaf`, with the `CertID` computed over `issuer`
@@ -694,7 +680,7 @@ mod ocsp_tests {
         let rules = Rules {
             roots: &roots(&[&allowed, &restricted]),
             crls: &CrlStore::new(),
-            time: CheckTime::At(&time),
+            time: &time,
             policy: &policy,
         };
         let staple = Staple {
@@ -866,7 +852,7 @@ mod ocsp_tests {
         Verifier::new(
             &p.store,
             &CrlStore::new(),
-            CheckTime::At(&now()),
+            &now(),
             &policy,
             ChainPurpose::Server,
         )
@@ -1363,7 +1349,7 @@ mod tests {
         Verifier::new(
             &store,
             &crls,
-            CheckTime::At(&Time::utc(2026, 1, 1, 0, 0, 0)),
+            &Time::utc(2026, 1, 1, 0, 0, 0),
             &policy(),
             ChainPurpose::Server,
         )
@@ -1374,7 +1360,7 @@ mod tests {
             why(Verifier::new(
                 &store,
                 &crls,
-                CheckTime::At(&Time::utc(2026, 1, 1, 0, 0, 0)),
+                &Time::utc(2026, 1, 1, 0, 0, 0),
                 &policy(),
                 ChainPurpose::Server
             )
@@ -1386,7 +1372,7 @@ mod tests {
         Verifier::new(
             &store,
             &CrlStore::new(),
-            CheckTime::At(&Time::utc(2026, 1, 1, 0, 0, 0)),
+            &Time::utc(2026, 1, 1, 0, 0, 0),
             &policy(),
             ChainPurpose::Server,
         )
@@ -1466,7 +1452,7 @@ mod tests {
         let verify = |crl: &CertificateRevocationList, chain: &[Vec<u8>]| {
             let mut crls = CrlStore::new();
             crls.add(crl.clone());
-            let (policy, time) = (policy(), CheckTime::At(&now));
+            let (policy, time) = (policy(), &now);
             let search = Verifier::new(&store, &crls, time, &policy, ChainPurpose::Server);
             let (verdict, events) = observed(|| search.verify(chain).err().map(why_err));
             let skipped = events.into_iter().filter_map(|event| match event {
@@ -1574,14 +1560,8 @@ mod tests {
             );
             let mut crls = CrlStore::new();
             crls.add(list.sign(signer).unwrap());
-            let verdict = Verifier::new(
-                &store,
-                &crls,
-                CheckTime::At(&now),
-                &policy,
-                ChainPurpose::Server,
-            )
-            .verify(&chain);
+            let verdict =
+                Verifier::new(&store, &crls, &now, &policy, ChainPurpose::Server).verify(&chain);
             let refusal = verdict.err().map(why_err);
             assert_eq!(refusal, expected, "{issuer} {serial}");
         }
@@ -1649,14 +1629,8 @@ mod tests {
             for list in lists {
                 crls.add(list);
             }
-            let verdict = Verifier::new(
-                &store,
-                &crls,
-                CheckTime::At(&now),
-                &policy(),
-                ChainPurpose::Server,
-            )
-            .verify(&chain);
+            let verdict =
+                Verifier::new(&store, &crls, &now, &policy(), ChainPurpose::Server).verify(&chain);
             assert_eq!(verdict.err().map(why_err), expected, "{case}");
         }
     }
@@ -1713,16 +1687,10 @@ mod tests {
         let now = Time::utc(2026, 1, 1, 0, 0, 0);
         assert_eq!(
             why_err(
-                Verifier::new(
-                    &store,
-                    &crls,
-                    CheckTime::At(&now),
-                    &policy(),
-                    ChainPurpose::Server
-                )
-                .verify(&[leaf.to_der().to_vec()])
-                .err()
-                .unwrap()
+                Verifier::new(&store, &crls, &now, &policy(), ChainPurpose::Server)
+                    .verify(&[leaf.to_der().to_vec()])
+                    .err()
+                    .unwrap()
             ),
             Fault::at(Reason::RevocationUndetermined, 0)
         );
@@ -1732,7 +1700,7 @@ mod tests {
                 Verifier::new(
                     &store,
                     &crls,
-                    CheckTime::At(&Time::utc(2024, 7, 1, 0, 0, 0)),
+                    &Time::utc(2024, 7, 1, 0, 0, 0),
                     &policy(),
                     ChainPurpose::Server
                 )
@@ -1798,7 +1766,7 @@ mod tests {
                 Verifier::new(
                     &store,
                     &crls,
-                    CheckTime::At(&Time::utc(2026, 1, 1, 0, 0, 0)),
+                    &Time::utc(2026, 1, 1, 0, 0, 0),
                     &policy(),
                     ChainPurpose::Server
                 )
@@ -1902,16 +1870,10 @@ mod tests {
         let chain = alloc::vec![leaf.to_der().to_vec(), int.to_der().to_vec()];
         assert_eq!(
             why_err(
-                Verifier::new(
-                    &store,
-                    &crls,
-                    CheckTime::At(&now),
-                    &policy(),
-                    ChainPurpose::Server
-                )
-                .verify(&chain)
-                .err()
-                .unwrap()
+                Verifier::new(&store, &crls, &now, &policy(), ChainPurpose::Server)
+                    .verify(&chain)
+                    .err()
+                    .unwrap()
             ),
             Fault::at(
                 Reason::MissingKeyUsage(crate::x509::KeyUsageBit::CrlSign),
@@ -1922,7 +1884,7 @@ mod tests {
         Verifier::new(
             &store,
             &CrlStore::new(),
-            CheckTime::At(&now),
+            &now,
             &policy(),
             ChainPurpose::Server,
         )
@@ -2017,14 +1979,7 @@ mod tests {
         let now = Time::utc(2026, 1, 1, 0, 0, 0);
         let chain = alloc::vec![leaf.to_der().to_vec(), int.to_der().to_vec()];
         assert_eq!(
-            why(Verifier::new(
-                &store,
-                &crls,
-                CheckTime::At(&now),
-                &policy(),
-                ChainPurpose::Server
-            )
-            .verify(&chain)),
+            why(Verifier::new(&store, &crls, &now, &policy(), ChainPurpose::Server).verify(&chain)),
             Fault::at(Reason::Revoked, 0)
         );
     }
@@ -2117,14 +2072,7 @@ mod tests {
         }
         crls.add_der(real.clone()).unwrap();
         assert_eq!(
-            why(Verifier::new(
-                &store,
-                &crls,
-                CheckTime::At(&now),
-                &policy(),
-                ChainPurpose::Server
-            )
-            .verify(&chain)),
+            why(Verifier::new(&store, &crls, &now, &policy(), ChainPurpose::Server).verify(&chain)),
             Fault::at(Reason::Revoked, 0)
         );
 
@@ -2132,14 +2080,10 @@ mod tests {
         let mut only_real = CrlStore::new();
         only_real.add_der(real).unwrap();
         assert_eq!(
-            why(Verifier::new(
-                &store,
-                &only_real,
-                CheckTime::At(&now),
-                &policy(),
-                ChainPurpose::Server
-            )
-            .verify(&chain)),
+            why(
+                Verifier::new(&store, &only_real, &now, &policy(), ChainPurpose::Server)
+                    .verify(&chain)
+            ),
             Fault::at(Reason::Revoked, 0)
         );
 
@@ -2150,28 +2094,18 @@ mod tests {
             flood.add_der(junk(u8::try_from(i).unwrap())).unwrap();
         }
         assert_eq!(
-            why(Verifier::new(
-                &store,
-                &flood,
-                CheckTime::At(&now),
-                &policy(),
-                ChainPurpose::Server
-            )
-            .verify(&chain)),
+            why(
+                Verifier::new(&store, &flood, &now, &policy(), ChainPurpose::Server).verify(&chain)
+            ),
             Fault::at(Reason::RevocationUndetermined, 0)
         );
         for i in 32..64 {
             flood.add_der(junk(i)).unwrap();
         }
         assert_eq!(
-            why(Verifier::new(
-                &store,
-                &flood,
-                CheckTime::At(&now),
-                &policy(),
-                ChainPurpose::Server
-            )
-            .verify(&chain)),
+            why(
+                Verifier::new(&store, &flood, &now, &policy(), ChainPurpose::Server).verify(&chain)
+            ),
             Fault::from(Reason::Limit(PathLimit::Signatures))
         );
     }
@@ -2260,7 +2194,7 @@ mod tests {
                     let rules = Rules {
                         roots: &RootCertStore::new(),
                         crls: &crls,
-                        time: CheckTime::At(&now),
+                        time: &now,
                         policy: &policy,
                     };
                     let mut work = SignatureWork::new(crate::tls::pki::Judgement::begin());
@@ -2357,7 +2291,7 @@ mod tests {
                 Verifier::new(
                     &store,
                     &crls,
-                    CheckTime::At(&Time::utc(2026, 1, 1, 0, 0, 0)),
+                    &Time::utc(2026, 1, 1, 0, 0, 0),
                     &policy(),
                     ChainPurpose::Server
                 )
@@ -2375,7 +2309,7 @@ mod tests {
             why(Verifier::new(
                 &store,
                 &crls,
-                CheckTime::At(&Time::utc(2026, 1, 1, 0, 0, 0)),
+                &Time::utc(2026, 1, 1, 0, 0, 0),
                 &with_sha1,
                 ChainPurpose::Server
             )

@@ -687,7 +687,7 @@ mod tests {
     use crate::tls::pki::test_support::*;
     use crate::tls::pki::{
         CrlStore, RootCertStore,
-        search::{ChainPurpose, CheckTime, Verifier},
+        search::{ChainPurpose, Verifier},
         verify_hostname,
     };
     use crate::tls::pki::{identity::dns_name_matches, is_self_signed};
@@ -721,7 +721,7 @@ mod tests {
             why(Verifier::new(
                 &store,
                 &CrlStore::new(),
-                CheckTime::At(&now),
+                &now,
                 &policy(),
                 ChainPurpose::Server
             )
@@ -751,7 +751,7 @@ mod tests {
         Verifier::new(
             &store,
             &CrlStore::new(),
-            CheckTime::At(&now),
+            &now,
             &policy(),
             ChainPurpose::Server,
         )
@@ -781,7 +781,7 @@ mod tests {
         Verifier::new(
             &store,
             &CrlStore::new(),
-            CheckTime::At(&now),
+            &now,
             &policy(),
             ChainPurpose::Server,
         )
@@ -880,7 +880,7 @@ mod tests {
             why(Verifier::new(
                 &store,
                 &CrlStore::new(),
-                CheckTime::At(&now),
+                &now,
                 &policy(),
                 ChainPurpose::Server
             )
@@ -905,7 +905,7 @@ mod tests {
             Verifier::new(
                 &store,
                 &CrlStore::new(),
-                CheckTime::At(&now),
+                &now,
                 &policy(),
                 ChainPurpose::Server,
             )
@@ -1080,7 +1080,7 @@ mod tests {
         Verifier::new(
             &store,
             &CrlStore::new(),
-            CheckTime::At(&now),
+            &now,
             &policy(),
             ChainPurpose::Server,
         )
@@ -1107,7 +1107,7 @@ mod tests {
             why(Verifier::new(
                 &store,
                 &CrlStore::new(),
-                CheckTime::At(&now),
+                &now,
                 &policy(),
                 ChainPurpose::Server
             )
@@ -1134,7 +1134,7 @@ mod tests {
             why(Verifier::new(
                 &store,
                 &CrlStore::new(),
-                CheckTime::At(&now),
+                &now,
                 &policy(),
                 ChainPurpose::Server
             )
@@ -1167,7 +1167,7 @@ mod tests {
             why(Verifier::new(
                 &store,
                 &CrlStore::new(),
-                CheckTime::At(&now),
+                &now,
                 &policy(),
                 ChainPurpose::Server
             )
@@ -1200,7 +1200,7 @@ mod tests {
             why(Verifier::new(
                 &store,
                 &CrlStore::new(),
-                CheckTime::At(&now),
+                &now,
                 &policy(),
                 ChainPurpose::Server
             )
@@ -1228,7 +1228,7 @@ mod tests {
         Verifier::new(
             &store,
             &CrlStore::new(),
-            CheckTime::At(&now),
+            &now,
             &policy(),
             ChainPurpose::Server,
         )
@@ -1257,7 +1257,7 @@ mod tests {
         Verifier::new(
             &store,
             &CrlStore::new(),
-            CheckTime::At(&now),
+            &now,
             &policy(),
             ChainPurpose::Server,
         )
@@ -1288,7 +1288,7 @@ mod tests {
         Verifier::new(
             &store,
             &CrlStore::new(),
-            CheckTime::At(&now),
+            &now,
             &policy(),
             ChainPurpose::Server,
         )
@@ -1318,7 +1318,7 @@ mod tests {
         Verifier::new(
             &store,
             &CrlStore::new(),
-            CheckTime::At(&now),
+            &now,
             &policy(),
             ChainPurpose::Server,
         )
@@ -1336,7 +1336,7 @@ mod tests {
             why(Verifier::new(
                 &store,
                 &CrlStore::new(),
-                CheckTime::At(&now),
+                &now,
                 &policy(),
                 ChainPurpose::Server
             )
@@ -1477,7 +1477,7 @@ mod tests {
             why(Verifier::new(
                 &store,
                 &CrlStore::new(),
-                CheckTime::At(&now),
+                &now,
                 &policy(),
                 ChainPurpose::Server
             )
@@ -1503,7 +1503,7 @@ mod tests {
         Verifier::new(
             &store,
             &CrlStore::new(),
-            CheckTime::At(&now),
+            &now,
             &policy(),
             ChainPurpose::Server,
         )
@@ -1529,7 +1529,7 @@ mod tests {
             why(Verifier::new(
                 &store,
                 &CrlStore::new(),
-                CheckTime::At(&now),
+                &now,
                 &policy(),
                 ChainPurpose::Server
             )
@@ -1641,7 +1641,7 @@ mod tests {
         Verifier::new(
             &store,
             &CrlStore::new(),
-            CheckTime::At(&now),
+            &now,
             &policy(),
             ChainPurpose::Server,
         )
@@ -1669,7 +1669,7 @@ mod tests {
             why(Verifier::new(
                 &store,
                 &CrlStore::new(),
-                CheckTime::At(&now),
+                &now,
                 &policy(),
                 ChainPurpose::Server
             )
@@ -1698,7 +1698,7 @@ mod tests {
             why(Verifier::new(
                 &store,
                 &CrlStore::new(),
-                CheckTime::At(&now),
+                &now,
                 &policy(),
                 ChainPurpose::Server
             )
@@ -1725,7 +1725,7 @@ mod tests {
             why(Verifier::new(
                 &store,
                 &CrlStore::new(),
-                CheckTime::At(&now),
+                &now,
                 &policy(),
                 ChainPurpose::Server
             )
@@ -1746,7 +1746,7 @@ mod tests {
         Verifier::new(
             &store,
             &CrlStore::new(),
-            CheckTime::At(&now),
+            &now,
             &policy(),
             ChainPurpose::Server,
         )
@@ -1776,7 +1776,7 @@ mod tests {
         Verifier::new(
             &store,
             &CrlStore::new(),
-            CheckTime::At(&now),
+            &now,
             &policy(),
             ChainPurpose::Server,
         )
@@ -1931,7 +1931,7 @@ mod tests {
         Verifier::new(
             &store,
             &CrlStore::new(),
-            CheckTime::At(&now),
+            &now,
             &policy(),
             ChainPurpose::Server,
         )
@@ -3517,7 +3517,7 @@ mod tests {
         Verifier::new(
             &store,
             &CrlStore::new(),
-            CheckTime::At(&now),
+            &now,
             &policy(),
             ChainPurpose::Server,
         )
@@ -3548,7 +3548,7 @@ mod tests {
             why(Verifier::new(
                 &store,
                 &CrlStore::new(),
-                CheckTime::At(&now),
+                &now,
                 &policy(),
                 ChainPurpose::Server
             )
@@ -3632,7 +3632,7 @@ mod tests {
             why(Verifier::new(
                 &roots,
                 &CrlStore::new(),
-                CheckTime::Skip,
+                &now(),
                 &policy(),
                 ChainPurpose::Server
             )
@@ -3645,7 +3645,7 @@ mod tests {
         Verifier::new(
             &roots,
             &CrlStore::new(),
-            CheckTime::Skip,
+            &now(),
             &policy(),
             ChainPurpose::Server,
         )
@@ -3662,7 +3662,7 @@ mod tests {
             why(Verifier::new(
                 &roots,
                 &CrlStore::new(),
-                CheckTime::Skip,
+                &now(),
                 &policy(),
                 ChainPurpose::Server
             )
