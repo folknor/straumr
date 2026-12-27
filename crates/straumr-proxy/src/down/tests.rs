@@ -48,15 +48,12 @@ impl Fixture {
     fn is_behind(&self, reader: Reader) -> bool {
         self.order("p q", None, reader) == "q p"
     }
-    fn before(&self, share: Duration) -> Option<Before> {
+    fn before(&self, share: Duration) -> Wait<'_> {
         self.list.before(&proxy("p"), share)
-    }
-    fn silent(&self, reader: Reader, before: Option<Before>, waited: Duration) -> bool {
-        self.list.silent(&proxy("p"), reader, before, waited)
     }
     /// All of the share, after whatever was before.
     fn waits(&self, share: Duration) -> bool {
-        self.silent(with(share), self.before(share), share)
+        self.before(share).silent(with(share), share)
     }
     fn opens(&self, to: &str, winner: &str, beaten: &str) -> String {
         self.opens_for(with(SECOND), to, winner, beaten)
@@ -183,7 +180,7 @@ fn short_waits_count_for_requests_with_as_little_time() {
     let f = fixture();
     let (much, rest) = (with(SECOND * 9), SECOND / 10);
     for n in 1..=15 {
-        let behind = f.silent(much, f.before(much.share), rest);
+        let behind = f.before(much.share).silent(much, rest);
         assert_eq!(behind, n == 15);
     }
 }
@@ -195,7 +192,7 @@ fn waits_side_by_side_are_not_added() {
     let reader = with(SECOND);
     let wave = || {
         let begun = [(); 20].map(|()| f.before(SECOND));
-        let ended = begun.map(|before| f.silent(reader, before, SECOND));
+        let ended = begun.map(|wait| wait.silent(reader, SECOND));
         ended.iter().filter(|behind| **behind).count()
     };
     assert_eq!(wave(), 0);
@@ -208,15 +205,16 @@ fn waits_side_by_side_are_not_added() {
     f.waits(SECOND);
     let long = f.before(SECOND);
     for _ in 0..4 {
-        f.silent(reader, f.before(SECOND), MOMENT);
+        f.before(SECOND).silent(reader, MOMENT);
     }
-    assert!(f.silent(reader, long, SECOND / 2));
+    assert!(long.silent(reader, SECOND / 2));
 
     // One that ends later and adds up to less leaves the longer row as it is.
     let f = fixture();
+    let late = f.before(SECOND);
     f.waits(SECOND);
-    f.silent(reader, None, MOMENT);
-    assert!(f.silent(reader, f.before(SECOND), SECOND / 2));
+    late.silent(reader, MOMENT);
+    assert!(f.before(SECOND).silent(reader, SECOND / 2));
 }
 
 /// A wait that went on from a silence which somebody's answer has ended adds nothing, and
@@ -226,29 +224,62 @@ fn an_answer_ends_the_silence_for_those_who_still_wait() {
     let f = fixture();
     let reader = with(SECOND);
     f.waits(SECOND);
-    let waiting = f.before(SECOND);
+    let waiting = [(); 2].map(|()| f.before(SECOND));
     f.list.answered(&proxy("p"));
-    assert!(!f.silent(reader, waiting, SECOND));
-    assert!(f.before(SECOND).is_none());
+    let [first, second] = waiting;
+    assert!(!first.silent(reader, SECOND));
+    assert!(!f.list.holds(&proxy("p")));
     f.waits(SECOND);
-    assert!(!f.silent(reader, waiting, SECOND));
+    assert!(!second.silent(reader, SECOND));
     assert!(f.waits(SECOND));
 
-    // However long the wait, and whatever it was that ended with the answer.
+    // However long the wait, and whatever it was that ended with the answer. Most often
+    // that is nothing: a proxy that is in order has no record.
     for waited in [SECOND, FAIR_WAIT * 2] {
-        let f = fixture();
-        f.waits(SECOND / 2);
-        let waiting = f.before(SECOND);
-        f.list.answered(&proxy("p"));
-        assert!(!f.silent(reader, waiting, waited));
-        assert!(!f.is_behind(reader) && !f.waits(SECOND));
-        let f = fixture();
-        f.list.failed(&proxy("p"), reader);
-        let waiting = f.before(SECOND);
-        f.list.answered(&proxy("p"));
-        assert!(!f.silent(reader, waiting, waited));
-        assert!(!f.is_behind(reader) && !f.waits(SECOND));
+        for held in ["nothing", "a wait", "a failure"] {
+            let f = fixture();
+            match held {
+                "a wait" => assert!(!f.waits(SECOND / 2)),
+                "a failure" => assert!(f.list.failed(&proxy("p"), reader)),
+                _ => {}
+            }
+            let waiting = f.before(SECOND);
+            f.list.answered(&proxy("p"));
+            assert!(!waiting.silent(reader, waited), "{held} {waited:?}");
+            // One that begins after the answer counts.
+            assert!(!f.is_behind(reader) && !f.waits(SECOND));
+            assert!(f.waits(SECOND));
+        }
     }
+}
+
+/// What is known of a wait lasts as long as somebody waits, however that ends, and the
+/// answer of another proxy is nothing to it.
+#[test]
+fn nothing_is_left_of_a_wait() {
+    let f = fixture();
+    let asked = || f.list.known.lock().asked.len();
+    let (given_up, waiting) = (f.before(SECOND), f.before(SECOND / 2));
+    f.list.answered(&proxy("q"));
+    assert_eq!(asked(), 1);
+    drop(given_up);
+    assert_eq!(asked(), 1);
+    assert!(waiting.silent(with(SECOND / 2), FAIR_WAIT));
+    assert_eq!(asked(), 0);
+}
+
+/// Who made room for others has not answered.
+#[test]
+fn a_record_that_made_room_ends_no_wait() {
+    let f = fixture();
+    f.waits(SECOND);
+    let waiting = f.before(SECOND);
+    for n in 0..DOWN_CAPACITY {
+        f.clock.advance(MOMENT);
+        f.list.failed(&proxy(&format!("p{n}")), with(SECOND));
+    }
+    assert!(!f.list.holds(&proxy("p")));
+    assert!(waiting.silent(with(SECOND), FAIR_WAIT));
 }
 
 /// Silence that nobody has asked about for long does not go on. One that was long enough
@@ -260,16 +291,16 @@ fn silence_gets_old() {
     // Under way while it gets old, with and without somebody who begins anew meanwhile.
     for anew in [true, false] {
         let waiting = f.before(SECOND);
-        assert!(waiting.is_some());
+        assert!(waiting.chain.is_some());
         f.clock.advance(DOWN_TTL);
-        assert!(f.before(SECOND).is_some_and(|b| b.chain.is_none()));
+        assert!(f.before(SECOND).chain.is_none());
         if anew {
-            assert!(!f.silent(with(SECOND), None, SECOND / 2));
-            assert!(!f.silent(with(SECOND), waiting, SECOND));
+            assert!(!f.before(SECOND).silent(with(SECOND), SECOND / 2));
+            assert!(!waiting.silent(with(SECOND), SECOND));
             f.list.answered(&proxy("p"));
             f.waits(SECOND);
         } else {
-            assert!(!f.silent(with(SECOND), waiting, SECOND));
+            assert!(!waiting.silent(with(SECOND), SECOND));
         }
     }
     assert!(f.waits(SECOND));

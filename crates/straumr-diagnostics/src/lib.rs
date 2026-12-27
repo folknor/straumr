@@ -3,6 +3,9 @@
 //! forwards the same events to the application's logger. With neither
 //! feature, dispatch compiles away.
 //!
+//! What happens while straumr-proxy looks up a route comes a little later, on the thread
+//! that did the lookup, once its result is there. A logger can then use the same resolver.
+//!
 //! Events can include numeric protocol codes. They carry no peer-provided
 //! text, credentials, URLs, paths, message bodies, or raw errors. The one file
 //! they name is a source file of straumr's own, in [`Event::HttpInvariant`].
@@ -10,7 +13,10 @@
 //! What the crates here share about errors is in `straumr-base`.
 #![forbid(unsafe_code)]
 
+mod gather;
 mod thread;
+#[doc(hidden)]
+pub use gather::{carry, gather};
 #[doc(hidden)]
 pub use thread::NamedThread;
 
@@ -1200,6 +1206,9 @@ pub fn enabled() -> bool {
 }
 
 /// Whether somebody hears of events of this level: an observer hears of all.
+///
+/// During the lookup of a proxy the logger is not asked, since it could wait for that very
+/// lookup. Then this goes by the maximum level of the `log` crate.
 pub fn enabled_for(level: Level) -> bool {
     #[cfg(feature = "observer")]
     let observer = OBSERVER.get().is_some();
@@ -1207,7 +1216,11 @@ pub fn enabled_for(level: Level) -> bool {
     let observer = false;
 
     #[cfg(feature = "log")]
-    let logging = log::log_enabled!(target: LOG_TARGET, level.of_log());
+    let logging = if gather::is_open() {
+        level.of_log() <= log::STATIC_MAX_LEVEL && level.of_log() <= log::max_level()
+    } else {
+        log::log_enabled!(target: LOG_TARGET, level.of_log())
+    };
     #[cfg(not(feature = "log"))]
     let logging = {
         let _ = level;
@@ -1232,6 +1245,10 @@ impl Level {
 #[doc(hidden)]
 #[inline]
 pub fn emit(event: Event) {
+    #[cfg(feature = "observer")]
+    if gather::hold(event) {
+        return;
+    }
     #[cfg(feature = "observer")]
     if let Some(observer) = OBSERVER.get() {
         observer(event);

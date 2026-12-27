@@ -587,6 +587,8 @@ pub enum ScriptFailure {
     /// The event `ProxyPacShortage` of straumr-diagnostics says what it was.
     Limit,
     ExecutionLimit,
+    /// The engine failed, or its thread ended in a panic, which can also be that of a clock of
+    /// yours. After a panic the next question begins the script anew.
     Engine,
     DoesNotLoad {
         /// Where in the script, as [`Self::Threw`] has it, or where the engine stopped

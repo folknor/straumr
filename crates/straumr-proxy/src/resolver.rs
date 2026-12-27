@@ -139,8 +139,6 @@ enum Kind {
     Pac(Source),
     System(Box<System>),
 }
-type LiveReader =
-    dyn Fn(&Cutoff, &crate::work::Reports) -> Result<Option<SystemSettings>> + Send + Sync;
 type SettingsReader = dyn Fn(&Cutoff) -> Result<Option<SystemSettings>> + Send + Sync;
 type SettingsRead = Flight<Reading>;
 
@@ -174,7 +172,7 @@ struct System {
 enum Settings {
     Fixed(Box<SystemSettings>),
     Live {
-        reader: Arc<LiveReader>,
+        reader: Arc<SettingsReader>,
         read: Lock<Arc<SettingsRead>>,
         news: Arc<News>,
     },
@@ -442,12 +440,7 @@ impl Resolver {
         let failure_ttl = self.0.options.failure_ttl();
         let (seen, told) = (Arc::clone(news), Arc::clone(news));
         let work = move |end: &Cutoff| {
-            let reports = crate::work::Reports::default();
-            let result = reader(end, &reports).map_err(Arc::new);
-            let read = seen.read(
-                reports,
-                result.as_ref().map(Option::as_ref).map_err(|e| &**e),
-            );
+            let (result, events) = straumr_diagnostics::gather(|| reader(end).map_err(Arc::new));
             let ttl = match &result {
                 Ok(_) => refresh,
                 Err(error) if cache_settings_error(error, whole) => {
@@ -455,9 +448,14 @@ impl Resolver {
                 }
                 Err(_) => Some(Duration::ZERO),
             };
-            (Reading { result, ttl }, read)
+            (Reading { result, ttl }, events)
         };
-        let read = entry.join_then(runner, time, work, move |read| told.deliver(read));
+        // They go out in the order of the reads, with what there is to say of the result.
+        let keep = move |reading: &Reading, events| {
+            let result = reading.result.as_ref();
+            seen.read(events, result.map(Option::as_ref).map_err(|e| &**e))
+        };
+        let read = entry.join_then(runner, time, work, keep, move |read| told.deliver(read));
         match &read.await.result {
             Ok(settings) => Ok(settings.clone()),
             Err(error) => Err(Error::SystemRead(Arc::clone(error))),
@@ -633,8 +631,12 @@ impl SettingsSource {
     /// Concurrent callers share a read. Honour the supplied cutoff on the
     /// resolver clock, passing it on unchanged so spent time stays spent.
     ///
-    /// The reader can call [`SystemSettings::read`]. What that has to report comes after
-    /// the resolver has published the result, if it is called on the reader's own thread.
+    /// The reader can call [`SystemSettings::read`], another resolver or an HTTP client of
+    /// straumr-http. The events of straumr-diagnostics that come of it on the reader's own
+    /// thread, and on those that such a call starts, are reported once the result is there
+    /// for everybody. A logger that asks the resolver then does not wait for itself. If the
+    /// reader panics they are lost. Threads of your own, those of the other crates, and
+    /// connections of an HTTP client that were open before report at once.
     pub fn reader(
         read: impl Fn(&Cutoff) -> Result<Option<SystemSettings>> + Send + Sync + 'static,
     ) -> Self {
@@ -802,20 +804,18 @@ impl ResolverBuilder {
                     s.bypass.report_skipped(list);
                     Settings::Fixed(s)
                 }
-                SettingsSource::Reader(reader) => {
-                    live(Arc::new(move |end, reports| reports.gather(|| reader(end))))
-                }
+                SettingsSource::Reader(reader) => live(reader),
                 SettingsSource::Desktop => {
                     #[cfg(all(unix, not(target_os = "macos")))]
                     {
                         let desktop = crate::system::DesktopEnvironment::from_snapshot(vars);
                         let helpers = self.options.helpers.clone();
-                        live(Arc::new(move |end, reports| {
-                            crate::system::read_posix(end, &desktop, &helpers, reports)
+                        live(Arc::new(move |end| {
+                            crate::system::read_posix(end, &desktop, &helpers)
                         }))
                     }
                     #[cfg(not(all(unix, not(target_os = "macos"))))]
-                    live(Arc::new(|end, _| SystemSettings::read(end)))
+                    live(Arc::new(SystemSettings::read))
                 }
             };
             Kind::System(Box::new(System {

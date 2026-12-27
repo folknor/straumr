@@ -108,12 +108,14 @@ fn spawn<T: Send + 'static>(
 ) -> Result<Underway<T>, Unanswered> {
     let (tx, rx) = async_channel::bounded(1);
     let until = end.clone();
+    // It can start a thread itself, and be refused that while it is waited for.
+    let run = straumr_diagnostics::carry(move || {
+        // The thread can get to run late.
+        let result = (!until.expired()).then(work);
+        drop(tx.try_send(result));
+    });
     straumr_diagnostics::NamedThread::new("aside")
-        .spawn(move || {
-            // The thread can get to run late.
-            let result = (!until.expired()).then(work);
-            drop(tx.try_send(result));
-        })
+        .spawn(run)
         .map_err(Unanswered::Start)?;
     Ok(Underway(rx))
 }

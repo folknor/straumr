@@ -1,4 +1,4 @@
-use super::super::{Asked as Answered, Event, PacScript, arm};
+use super::super::{Event, PacScript, arm, gather};
 use super::*;
 use crate::{Error, PacScriptTuning, Result, ScriptFailure, Target};
 use futures_lite::future::block_on;
@@ -55,10 +55,15 @@ fn quick(resolver: impl Fn(&str) -> Found + Send + Sync + 'static) -> Runtime {
         ..Runtime::default()
     }
 }
+struct Answered {
+    answer: Result<String>,
+    events: Vec<Event>,
+}
 fn ask(script: &PacScript) -> Answered {
     let target = Target::parse("http://a.x/").unwrap();
     let budget = Cutoff::after(Arc::clone(&script.clock), LONG);
-    block_on(script.worker.enter()).ask(&target, &budget)
+    let (answer, events) = gather(|| block_on(script.worker.enter()).ask(&target, &budget));
+    Answered { answer, events }
 }
 fn told(answered: &Answered) -> std::result::Result<&str, ScriptFailure> {
     match &answered.answer {
@@ -68,7 +73,7 @@ fn told(answered: &Answered) -> std::result::Result<&str, ScriptFailure> {
     }
 }
 fn causes(answered: &Answered) -> Vec<(bool, Shortage)> {
-    let seen = answered.seen.0.iter().map(|event| match event {
+    let seen = answered.events.iter().map(|event| match event {
         Event::ProxyPacShortage { loading, cause } => (*loading, *cause),
         other => panic!("{other:?}"),
     });
@@ -197,20 +202,17 @@ fn an_answer_that_was_read_contradicts_the_load() {
 /// that stay with the thread.
 #[test]
 fn a_reply_that_is_too_late_is_drained() {
-    use super::super::{Reply, Seen, receive};
+    use super::super::{deliver, receive};
     let (to, from) = async_channel::bounded(1);
     let past = Cutoff::after(Arc::new(straumr_http::SystemClock), Duration::ZERO);
-    let (answer, seen) = receive::<()>(&past, &from);
-    assert!(matches!(answer, Err(NoAnswer::Expired)) && seen.0.is_empty());
+    let (answer, events) = gather(|| receive::<()>(&past, &from));
+    assert!(matches!(answer, Err(NoAnswer::Expired)) && events.is_empty());
     let event = Event::ProxyPacShortage {
         loading: false,
         cause: Shortage::NameTimeout,
     };
-    let unsent = to.try_send(Reply {
-        answer: Ok(()),
-        seen: Seen(vec![event]),
-    });
-    assert_eq!(unsent.unwrap_err().into_inner().seen.0, [event]);
+    let ((), events) = gather(|| deliver(&to, Ok(()), vec![event]));
+    assert_eq!(events, [event]);
 }
 
 #[test]

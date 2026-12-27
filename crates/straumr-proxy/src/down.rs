@@ -48,15 +48,24 @@ pub(crate) struct Reader {
 struct Known {
     proxies: HashMap<ProxyAddress, Record>,
     rivals: HashMap<Place, Vec<Rival>>,
-    /// The last one given out, to a record or a chain.
-    id: u64,
+    /// The proxies that somebody waits for right now, held down or not.
+    asked: HashMap<ProxyAddress, Asked>,
+    /// The last one given out to a chain.
+    chains: u64,
+}
+
+/// An answer that comes during a wait is noticed here: often there is nothing else about the
+/// proxy. The last wait takes this with it.
+#[derive(Default)]
+struct Asked {
+    waits: usize,
+    answers: u64,
 }
 
 /// What is held against a proxy. The two are never merged: a reader for whom one has
 /// expired can still go by the other.
+#[derive(Default)]
 struct Record {
-    /// Another one after an answer of the proxy.
-    id: u64,
     /// Whether it has ever put the proxy behind for whoever found out, whatever became of
     /// that with time.
     marked: bool,
@@ -84,11 +93,15 @@ impl Chain {
     }
 }
 
-/// What a wait goes on from, as it was when that began.
-#[derive(Clone, Copy)]
-pub(crate) struct Before {
-    record: u64,
-    /// The chain of the class, and how long it was.
+/// Somebody waits for a proxy, and this is how things were when that began.
+pub(crate) struct Wait<'a> {
+    list: &'a DownList,
+    proxy: ProxyAddress,
+    /// Of the share that the request had.
+    class: usize,
+    /// Of the proxy, to whomever.
+    answers: u64,
+    /// What this goes on from, and how long it was.
     chain: Option<(u64, Duration)>,
 }
 
@@ -143,16 +156,7 @@ impl Known {
                 self.proxies.remove(&oldest);
             }
         }
-        let id = &mut self.id;
-        let record = self.proxies.entry(key).or_insert_with(|| {
-            *id += 1;
-            Record {
-                id: *id,
-                marked: false,
-                down: None,
-                short: Default::default(),
-            }
-        });
+        let record = self.proxies.entry(key).or_default();
         let before = record.is_behind(reader, now);
         change(record);
         let news = !before && record.is_behind(reader, now);
@@ -249,23 +253,36 @@ impl DownList {
     }
 
     /// Asked right before the proxy is dialled.
-    pub fn before(&self, proxy: &Proxy, share: Duration) -> Option<Before> {
-        let now = self.clock.now();
-        let known = self.known.lock();
-        let record = known.proxies.get(&proxy.address())?;
-        let chain = record.short[class(share)].filter(|chain| !chain.is_over(now));
-        Some(Before {
-            record: record.id,
+    pub fn before(&self, proxy: &Proxy, share: Duration) -> Wait<'_> {
+        let (now, proxy, class) = (self.clock.now(), proxy.address(), class(share));
+        let mut known = self.known.lock();
+        let record = known.proxies.get(&proxy);
+        let chain = record.and_then(|record| record.short[class]);
+        let chain = chain.filter(|chain| !chain.is_over(now));
+        let asked = known.asked.entry(proxy.clone()).or_default();
+        asked.waits += 1;
+        let answers = asked.answers;
+        drop(known);
+        Wait {
+            list: self,
+            proxy,
+            class,
+            answers,
             chain: chain.map(|chain| (chain.id, chain.silent)),
-        })
+        }
     }
 
-    /// The proxy itself has answered. Nothing is held against it any more, and a wait that
-    /// is still under way adds nothing to what was. Whether [`Self::failed`] or
-    /// [`Self::silent`] had said that it goes behind. Most often it is asked again only once
+    /// The proxy itself has answered. Nothing is held against it any more, and the silence of
+    /// a wait that is under way counts for nothing. Whether [`Self::failed`] or
+    /// [`Wait::silent`] had said that it goes behind. Most often it is asked again only once
     /// that is over with time, so this does not depend on it.
     pub fn answered(&self, proxy: &Proxy) -> bool {
-        let record = self.known.lock().proxies.remove(&proxy.address());
+        let proxy = proxy.address();
+        let mut known = self.known.lock();
+        if let Some(asked) = known.asked.get_mut(&proxy) {
+            asked.answers += 1;
+        }
+        let record = known.proxies.remove(&proxy);
         record.is_some_and(|record| record.marked)
     }
 
@@ -276,63 +293,6 @@ impl DownList {
         let mut known = self.known.lock();
         known.change(proxy.address(), reader, now, |record| {
             record.down = record.down.max(Some(now));
-        })
-    }
-
-    /// The proxy did not answer while it was waited for, after `before`. The result is that
-    /// of [`Self::failed`].
-    pub fn silent(
-        &self,
-        proxy: &Proxy,
-        reader: Reader,
-        before: Option<Before>,
-        waited: Duration,
-    ) -> bool {
-        let now = self.clock.now();
-        let key = proxy.address();
-        let class = class(reader.share);
-        let mut known = self.known.lock();
-        let record = known.proxies.get(&key);
-        // Somebody was answered in the meantime. That goes unnoticed if nothing was held
-        // against the proxy then: it is the next answer that clears it.
-        if before.is_some_and(|before| record.is_none_or(|r| r.id != before.record)) {
-            return false;
-        }
-        if waited >= FAIR_WAIT {
-            return known.change(key, reader, now, |record| {
-                record.down = record.down.max(Some(now));
-            });
-        }
-        let there = record.and_then(|record| record.short[class]);
-        let earlier = before.and_then(|before| before.chain);
-        // It has got too old meanwhile, and others have begun anew.
-        if earlier.is_some_and(|(id, _)| there.is_none_or(|chain| chain.id != id)) {
-            return false;
-        }
-        let there = there.filter(|chain| !chain.is_over(now));
-        // The longest row of waits that are known not to overlap: each was over and told
-        // here before the proxy was dialled for the next. However many run side by side,
-        // they make it longer by one.
-        let silent = earlier
-            .filter(|_| there.is_some())
-            .map_or(Duration::ZERO, |(_, silent)| silent)
-            .saturating_add(waited);
-        let chain = if let Some(chain) = there {
-            Chain {
-                silent: chain.silent.max(silent),
-                last: chain.last.max(now),
-                ..chain
-            }
-        } else {
-            known.id += 1;
-            Chain {
-                id: known.id,
-                silent,
-                last: now,
-            }
-        };
-        known.change(key, reader, now, |record| {
-            record.short[class] = Some(chain);
         })
     }
 
@@ -438,6 +398,73 @@ impl DownList {
     #[cfg(test)]
     pub fn holds(&self, proxy: &Proxy) -> bool {
         self.known.lock().proxies.contains_key(&proxy.address())
+    }
+}
+
+impl Wait<'_> {
+    /// The proxy did not answer while it was waited for. The result is that of
+    /// [`DownList::failed`].
+    pub fn silent(self, reader: Reader, waited: Duration) -> bool {
+        let now = self.list.clock.now();
+        let class = self.class;
+        let mut known = self.list.known.lock();
+        // Somebody was answered in the meantime.
+        let asked = known.asked.get(&self.proxy);
+        if asked.is_none_or(|asked| asked.answers != self.answers) {
+            return false;
+        }
+        let key = self.proxy.clone();
+        if waited >= FAIR_WAIT {
+            return known.change(key, reader, now, |record| {
+                record.down = record.down.max(Some(now));
+            });
+        }
+        let there = known
+            .proxies
+            .get(&key)
+            .and_then(|record| record.short[class]);
+        let earlier = self.chain;
+        // It has got too old meanwhile, and others have begun anew.
+        if earlier.is_some_and(|(id, _)| there.is_none_or(|chain| chain.id != id)) {
+            return false;
+        }
+        let there = there.filter(|chain| !chain.is_over(now));
+        // The longest row of waits that are known not to overlap: each was over and told
+        // here before the proxy was dialled for the next. However many run side by side,
+        // they make it longer by one.
+        let silent = earlier
+            .filter(|_| there.is_some())
+            .map_or(Duration::ZERO, |(_, silent)| silent)
+            .saturating_add(waited);
+        let chain = if let Some(chain) = there {
+            Chain {
+                silent: chain.silent.max(silent),
+                last: chain.last.max(now),
+                ..chain
+            }
+        } else {
+            known.chains += 1;
+            Chain {
+                id: known.chains,
+                silent,
+                last: now,
+            }
+        };
+        known.change(key, reader, now, |record| {
+            record.short[class] = Some(chain);
+        })
+    }
+}
+
+impl Drop for Wait<'_> {
+    fn drop(&mut self) {
+        let mut known = self.list.known.lock();
+        if let Some(asked) = known.asked.get_mut(&self.proxy) {
+            asked.waits -= 1;
+            if asked.waits == 0 {
+                known.asked.remove(&self.proxy);
+            }
+        }
     }
 }
 

@@ -9,63 +9,22 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use straumr_diagnostics::Event;
 use straumr_http::{Clock, Cutoff};
 
-/// One read or load collects its own reports. Sources can share this through
-/// a lazy iterator or a choice of readers. Only the owner, once the result
-/// is available, can hand them to a logger that might ask for it again.
-#[derive(Default)]
-pub(crate) struct Reports(std::cell::RefCell<Vec<straumr_diagnostics::Event>>);
-
-impl Reports {
-    #[cfg(any(test, all(unix, not(target_os = "macos")), feature = "pac"))]
-    pub(crate) fn push(&self, event: straumr_diagnostics::Event) {
-        self.0.borrow_mut().push(event);
-    }
-
-    pub(crate) fn into_events(self) -> Vec<straumr_diagnostics::Event> {
-        self.0.into_inner()
-    }
-
-    /// Runs a reader of the application, which can call what tells its own events. On this
-    /// thread those come here instead: the result of the reader is not there for others
-    /// yet, and a logger that asks for it would wait for itself.
-    pub(crate) fn gather<T>(&self, read: impl FnOnce() -> T) -> T {
-        /// Put back also if the reader panics.
-        struct Outer(Option<Vec<straumr_diagnostics::Event>>);
-        impl Drop for Outer {
-            fn drop(&mut self) {
-                GATHERED.set(self.0.take());
-            }
-        }
-        let _outer = Outer(GATHERED.replace(Some(Vec::new())));
-        let result = read();
-        let events = GATHERED.take().unwrap_or_default();
-        self.0.borrow_mut().extend(events);
-        result
-    }
-
-    /// To the logger, or to whoever gathers on this thread.
-    #[cfg(any(all(unix, not(target_os = "macos")), feature = "pac"))]
-    pub(crate) fn tell(self) {
-        let events = self.into_events();
-        let events = GATHERED.with_borrow_mut(|gathered| match gathered {
-            Some(all) => {
-                all.extend(events);
-                Vec::new()
-            }
-            None => events,
-        });
-        for event in events {
-            straumr_diagnostics::report!(event);
-        }
-    }
+/// Runs `work` and lets go of all that it has, and only then reports what happened. A logger
+/// can ask for the very thing that `work` holds, and would wait for itself.
+pub(crate) fn told_after<T>(work: impl FnOnce() -> T) -> T {
+    let (result, events) = straumr_diagnostics::gather(work);
+    tell(events);
+    result
 }
 
-thread_local! {
-    /// Set while a reader of the application runs here.
-    static GATHERED: std::cell::RefCell<Option<Vec<straumr_diagnostics::Event>>> =
-        const { std::cell::RefCell::new(None) };
+/// Reports what was gathered. If somebody gathers on this thread too, it goes there.
+pub(crate) fn tell(events: Vec<Event>) {
+    for event in events {
+        straumr_diagnostics::report!(event);
+    }
 }
 
 // The blocking pool is shared with the rest of the application, which also
@@ -203,7 +162,7 @@ impl<T: Send + 'static> Claim<T> {
     /// Once this has been polled the work runs to its end, and the claim is
     /// held till then, also when this is dropped. Work still queued on the
     /// pool by then is dropped instead, when a thread gets to it.
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", feature = "pac"))]
     pub(crate) async fn run<R: Send + 'static>(
         self,
         time: &mut Allowance,
@@ -215,7 +174,8 @@ impl<T: Send + 'static> Claim<T> {
     /// As `run`, with `after` for what follows on the work and has to be done as
     /// surely, such as to report it to the application. By then neither a place nor
     /// the turn is held any more, so whoever is told can start a lookup of its own.
-    /// It is not charged for.
+    /// The same holds for the events of the work itself, which come right before that.
+    /// None of it is charged for.
     pub(crate) async fn run_then<R: Send + 'static, A: Send + 'static>(
         self,
         time: &mut Allowance,
@@ -225,15 +185,20 @@ impl<T: Send + 'static> Claim<T> {
         let own = time.clone();
         let pooled = self.places.is_some();
         let timed = move || {
-            let mut claim = self;
-            let start = own.clock.now();
-            let result = work(&mut claim.turn, &own.budget());
-            let spent = own.clock.now().saturating_duration_since(start);
-            drop(claim);
+            // The claim is of this closure, so that it is gone by the end of it also if
+            // the work panics.
+            let (result, spent) = told_after(move || {
+                let mut claim = self;
+                let start = own.clock.now();
+                let result = work(&mut claim.turn, &own.budget());
+                let spent = own.clock.now().saturating_duration_since(start);
+                (result, spent)
+            });
             (after(result), spent)
         };
         let (result, spent) = if pooled {
-            blocking::unblock(timed).await
+            // A reader of the application can wait for this with a lookup of its own.
+            blocking::unblock(straumr_diagnostics::carry(timed)).await
         } else {
             timed()
         };
@@ -277,7 +242,7 @@ impl<T: Send + Sync + 'static> Flight<T> {
         self.done.get().map(|done| (done.at, &done.value))
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, all(feature = "pac", not(target_os = "macos"))))]
     pub(crate) async fn join(
         self: &Arc<Self>,
         runner: &Runner,
@@ -285,16 +250,22 @@ impl<T: Send + Sync + 'static> Flight<T> {
         work: impl FnOnce(&Cutoff) -> T + Send + 'static,
     ) -> &T {
         let work = |budget: &Cutoff| (work(budget), ());
-        self.join_then(runner, time, work, |()| ()).await
+        self.join_then(runner, time, work, |_, ()| (), |()| ())
+            .await
     }
 
     /// As `join`, with `after` for what follows on the work once its result is there for
-    /// everybody, as in [`Claim::run_then`]. It gets what came with that.
-    pub(crate) async fn join_then<A: Send + 'static>(
+    /// everybody, as in [`Claim::run_then`].
+    ///
+    /// `keep` is for what has to be known of the result before anybody can do the work again.
+    /// It gets what came with that, and `after` gets what it returns. Nothing of the
+    /// application runs between it and the result, so it hears of no result that is lost.
+    pub(crate) async fn join_then<M: 'static, A: Send + 'static>(
         self: &Arc<Self>,
         runner: &Runner,
         time: &mut Allowance,
-        work: impl FnOnce(&Cutoff) -> (T, A) + Send + 'static,
+        work: impl FnOnce(&Cutoff) -> (T, M) + Send + 'static,
+        keep: impl FnOnce(&T, M) -> A + Send + 'static,
         after: impl FnOnce(A) + Send + 'static,
     ) -> &T {
         if let Some(done) = self.done.get() {
@@ -315,6 +286,7 @@ impl<T: Send + Sync + 'static> Flight<T> {
                 let started = clock.now();
                 let (value, more) = work(budget);
                 let at = clock.now();
+                let more = keep(&value, more);
                 // Only the holder of the claim gets here, and only once.
                 drop(this.done.set_blocking(Done { started, at, value }));
                 more
@@ -331,35 +303,6 @@ impl<T: Send + Sync + 'static> Flight<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(any(all(unix, not(target_os = "macos")), feature = "pac"))]
-    #[test]
-    fn the_innermost_reader_gathers_and_a_panic_ends_that() {
-        use straumr_diagnostics::Event::{
-            ProxyPacFallback as Late, ProxyWpadCandidateFailed as One,
-        };
-        let tell = |event| {
-            let reports = Reports::default();
-            reports.push(event);
-            reports.tell();
-        };
-        let (outer, inner) = (Reports::default(), Reports::default());
-        outer.gather(|| {
-            tell(One);
-            inner.gather(|| tell(Late));
-            let broken = std::panic::AssertUnwindSafe(|| {
-                Reports::default().gather(|| {
-                    tell(Late);
-                    panic!("a reader")
-                })
-            });
-            assert!(std::panic::catch_unwind(broken).is_err());
-            tell(One);
-        });
-        assert_eq!(outer.into_events(), [One, One]);
-        assert_eq!(inner.into_events(), [Late]);
-        assert!(GATHERED.with_borrow(Option::is_none));
-    }
 
     use futures_lite::future::{block_on, poll_once};
     use std::sync::{
@@ -470,6 +413,41 @@ mod tests {
         assert!(broken.is_err());
         let next = async { *flight.join(&runner, &mut time.clone(), |_| 5).await };
         assert_eq!(block_on(next), 5);
+    }
+
+    /// The clock is the application's.
+    #[test]
+    fn nothing_is_kept_of_a_result_that_is_lost() {
+        struct Breaks(Mutex<bool>);
+        impl Clock for Breaks {
+            fn now(&self) -> Instant {
+                let broken = *self.0.lock().unwrap();
+                assert!(!broken, "a clock of a test");
+                crate::testing::monotonic_now()
+            }
+            fn sleep_until(&self, _: Instant) -> straumr_http::Sleep {
+                Box::pin(std::future::pending())
+            }
+        }
+        let clock = Arc::new(Breaks(Mutex::new(false)));
+        let time = Allowance::new(Arc::<Breaks>::clone(&clock), Duration::MAX);
+        let flight = Arc::new(Flight::default());
+        let kept = Arc::new(Mutex::new(Vec::new()));
+        let read = |value: u8, breaks: bool| {
+            let (clock, kept) = (Arc::clone(&clock), Arc::clone(&kept));
+            let work = move |_: &Cutoff| {
+                *clock.0.lock().unwrap() = breaks;
+                (value, ())
+            };
+            let keep = move |value: &u8, ()| kept.lock().unwrap().push(*value);
+            let mut time = time.clone();
+            *block_on(flight.join_then(&Runner::Caller, &mut time, work, keep, |()| ()))
+        };
+        let lost = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(1, true)));
+        assert!(lost.is_err());
+        *clock.0.lock().unwrap() = false;
+        assert_eq!(read(2, false), 2);
+        assert_eq!(*kept.lock().unwrap(), [2]);
     }
 
     /// While one caller for the pool waits for a place the others wait for it,

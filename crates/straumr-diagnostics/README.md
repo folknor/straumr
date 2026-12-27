@@ -30,7 +30,7 @@ straumr-diagnostics = { version = "0.0.1", features = ["observer"] }
 
 Register an observer once before starting drivers. It runs synchronously on the
 emitting thread, may be called concurrently, and must be quick and never panic
-or call back into straumr:
+or call back into straumr. What happens during a proxy lookup is reported after it:
 
 ```rust
 use std::io::Write;

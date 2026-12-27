@@ -3,14 +3,18 @@
 use std::sync::Mutex;
 use straumr_diagnostics::{
     Event, LOG_TARGET, Level, ProxyHelperQuery as Query, ProxyPacShortage as Shortage, SftpPipeOp,
-    TlsVerifierLimit, emit, enabled, enabled_for,
+    TlsVerifierLimit, emit, enabled, enabled_for, gather,
 };
 
 // Keep the process-wide logger separate from tests that install an observer.
 struct OneLevel(Mutex<Option<log::Level>>);
 
+/// How often the logger was asked whether it wants something.
+static ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 impl log::Log for OneLevel {
     fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        ASKED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         metadata.target() == LOG_TARGET && metadata.level() == log::max_level()
     }
 
@@ -75,6 +79,18 @@ fn each_event_level_can_enable_diagnostics() {
         }
         emit(event);
         assert_eq!(LOGGER.0.lock().unwrap().take(), Some(level));
+        // While events are gathered no code of the logger runs. It would want no other
+        // level, which nobody finds out before it is told.
+        let asked = || ASKED.load(std::sync::atomic::Ordering::SeqCst);
+        let before = asked();
+        let ((), events) = gather(|| {
+            assert!(enabled_for(event.level()));
+            assert!(enabled_for(Level::Error));
+            assert_eq!(enabled_for(Level::Debug), level == log::Level::Debug);
+            emit(event);
+        });
+        assert_eq!((asked(), &events[..]), (before, &[event][..]));
+        assert!(LOGGER.0.lock().unwrap().is_none());
     }
     log::set_max_level(log::LevelFilter::Info);
     assert!(!enabled());

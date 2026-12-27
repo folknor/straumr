@@ -24,19 +24,81 @@ mod reentry {
 
     static NEXT: Mutex<Option<Resolver>> = Mutex::new(None);
     static DIRECT: AtomicBool = AtomicBool::new(false);
+    static ANSWERED: AtomicBool = AtomicBool::new(false);
 
     pub fn observe(event: Event) {
+        #[cfg(feature = "pac")]
+        if matches!(event, Event::ProxyPacWorkerQuarantined { .. }) {
+            ask_the_script();
+        }
         if matches!(
             event,
             Event::ProxyHelperMissing { .. }
                 | Event::ProxyHelperFailed { .. }
                 | Event::ProxyPacShortage { loading: true, .. }
+                | Event::HttpRedirect { .. }
+                | Event::ThreadStartFailed { name: "aside", .. }
         ) {
             let resolver = NEXT.lock().unwrap().take();
             if let Some(resolver) = resolver {
                 let answer = resolver.lookup(&Target::parse("https://logger.test").unwrap());
                 DIRECT.store(matches!(answer.as_deref(), Ok([Route::Direct])), SeqCst);
+                ANSWERED.store(true, SeqCst);
             }
+        }
+    }
+
+    /// Without a guard of its own, for a process that has no thread to give. The logger gets
+    /// an answer too, whatever that is.
+    #[cfg(feature = "pac")]
+    pub fn ask(resolver: &Resolver, target: &Target) -> Option<Vec<Route>> {
+        *NEXT.lock().unwrap() = Some(resolver.clone());
+        let routes = resolver.lookup(target).ok();
+        assert!(ANSWERED.swap(false, SeqCst), "the logger was not told");
+        routes
+    }
+
+    #[cfg(feature = "pac")]
+    static SCRIPT: Mutex<Option<std::sync::Arc<straumr_proxy::PacScript>>> = Mutex::new(None);
+
+    /// A script that keeps silent. Whoever is told that it is set aside asks it again.
+    #[cfg(feature = "pac")]
+    pub fn check_a_silent_script(target: &Target) {
+        use straumr_proxy::{Error, PacScript, PacScriptTuning, ScriptFailure};
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let hold = Mutex::new(hold);
+        let script = PacScript::with_date_sources(
+            "function FindProxyForURL() { Date.now(); return 'DIRECT'; }",
+            Duration::from_secs(1),
+            Arc::new(straumr_http::SystemClock),
+            PacScriptTuning::default(),
+            move || {
+                let _released = hold.lock().unwrap().recv();
+                0
+            },
+            |_| 0,
+        );
+        let script = Arc::new(script.unwrap());
+        *SCRIPT.lock().unwrap() = Some(Arc::clone(&script));
+        let target = target.clone();
+        let answer = watched(patience(), move || script.find_proxy(&target));
+        assert!(matches!(
+            answer,
+            Err(Error::Script(ScriptFailure::NoAnswer))
+        ));
+        assert!(SET_ASIDE.swap(false, SeqCst), "the logger got no answer");
+        drop(release);
+    }
+    #[cfg(feature = "pac")]
+    static SET_ASIDE: AtomicBool = AtomicBool::new(false);
+    #[cfg(feature = "pac")]
+    fn ask_the_script() {
+        use straumr_proxy::{Error, ScriptFailure};
+        let script = SCRIPT.lock().unwrap().take();
+        if let Some(script) = script {
+            let answer = script.find_proxy(&Target::parse("https://logger.test").unwrap());
+            let set_aside = matches!(answer, Err(Error::Script(ScriptFailure::Quarantined)));
+            SET_ASIDE.store(set_aside, SeqCst);
         }
     }
 
@@ -519,6 +581,21 @@ fn shortages_of_a_script(target: &Target, events: impl Fn() -> Vec<Event>) {
     };
     reentry::check(script("tried();", ""), target);
     assert_eq!(events(), [short(true)]);
+    reentry::check_a_silent_script(target);
+    // The client that fetches a script tells of a redirect before the script is there.
+    let server = serve(|mut peer| {
+        let reply = match head(&mut peer).starts_with(b"GET /moved ") {
+            true => "HTTP/1.1 302 Found\r\nLocation: /script\r\nContent-Length: 0\r\n\r\n",
+            false => {
+                "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n\
+                 function FindProxyForURL() { return 'DIRECT'; }"
+            }
+        };
+        peer.write_all(reply.as_bytes()).unwrap();
+    });
+    let moved = Resolver::pac_url(&format!("http://{server}/moved"));
+    reentry::check(moved, target);
+    assert_eq!(events(), []);
     let resolver = script("tried();", "tried();");
     assert_eq!(resolver.lookup(target).unwrap(), [Route::Direct]);
     assert_eq!(events(), [short(true), short(false)]);
@@ -596,6 +673,97 @@ fn helpers_without_an_answer(target: &Target, events: impl Fn() -> Vec<Event>) {
     assert_eq!(read(), [failed(NetworkManagerSettings, 10)]);
 }
 
+/// Runs the test again in a process of its own with these variables. True in that one.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn alone(test: &str, variables: &[(&str, &str)]) -> bool {
+    use std::process::{Command, Stdio};
+    const ALONE: &str = "ALONE_IN_PROCESS";
+    if std::env::var_os(ALONE).is_some() {
+        return true;
+    }
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([test, "--exact", "--nocapture", "--test-threads=1"])
+        .env(ALONE, "1")
+        .envs(variables.iter().copied())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let limit = straumr_test_support::patience();
+    let begun = std::time::Instant::now();
+    let mut hangs = false;
+    while child.try_wait().unwrap().is_none() {
+        if begun.elapsed() > limit {
+            hangs = true;
+            child.kill().unwrap();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let run = child.wait_with_output().unwrap();
+    let [out, err] = [&run.stdout, &run.stderr].map(|text| String::from_utf8_lossy(text));
+    let ran = out.contains("test result: ok. 1 passed; 0 failed; 0 ignored;");
+    assert!(
+        run.status.success() && ran && !hangs,
+        "hangs: {hangs}\n{out}{err}"
+    );
+    false
+}
+
+/// The system has no thread for what can hang, and a logger that is told of it asks for the
+/// same settings or the same script. It is told by the thread that reads, or by that of the
+/// script while the caller holds its turn.
+#[cfg(all(feature = "pac", unix, not(target_os = "macos")))]
+#[test]
+fn a_logger_can_ask_for_what_was_refused_a_thread() {
+    use straumr_diagnostics::ProxyPacShortage::NameThread;
+    const TEST: &str = "a_logger_can_ask_for_what_was_refused_a_thread";
+    static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
+    // No thread can have a stack of this size. That of a script has a size of its own.
+    let stack = (1_u64 << 62).to_string();
+    if !alone(TEST, &[("RUST_MIN_STACK", &stack)]) {
+        return;
+    }
+    set_observer(|event| {
+        // The one that keeps the time is refused as well, now and then.
+        if !matches!(event, Event::ThreadStartFailed { name, .. } if name != "aside") {
+            EVENTS.lock().unwrap().push(event);
+        }
+        reentry::observe(event);
+    })
+    .unwrap();
+    let events = || std::mem::take(&mut *EVENTS.lock().unwrap());
+    let refusals = |events: &[Event]| {
+        let refused = |event: &&Event| matches!(event, Event::ThreadStartFailed { .. });
+        events.iter().filter(refused).count()
+    };
+    let target = Target::parse("https://example.test").unwrap();
+
+    let desktop = Resolver::builder()
+        .environment([("XDG_CURRENT_DESKTOP", "GNOME")])
+        .build();
+    let file = Resolver::pac_url("file:///nonexistent/straumr.pac");
+    for resolver in [desktop, file] {
+        assert!(reentry::ask(&resolver, &target).is_none());
+        // It is not kept, so that of the logger is another one.
+        assert_eq!(refusals(&events()), 2);
+    }
+
+    let script = Resolver::pac_script(
+        "function FindProxyForURL() {
+           try { dnsResolve('name.test'); } catch (e) {} return 'DIRECT'; }",
+    );
+    assert_eq!(reentry::ask(&script, &target).unwrap(), [Route::Direct]);
+    let told = events();
+    let short = Event::ProxyPacShortage {
+        loading: false,
+        cause: NameThread,
+    };
+    assert_eq!((told.len(), refusals(&told)), (4, 2), "{told:?}");
+    // The logger has its question in the middle of the report on the first.
+    assert_eq!(told[2..], [short; 2]);
+}
+
 /// `SystemSettings::read` tells its events itself, but not in the middle of a read that
 /// others wait for. In a process of its own, since it goes by the environment.
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -604,21 +772,11 @@ fn a_reader_of_the_application_can_read_the_system() {
     use straumr_diagnostics::ProxyHelperQuery::{GnomeSettings, NetworkManagerSettings};
     use straumr_proxy::{SettingsSource, SystemSettings};
     const TEST: &str = "a_reader_of_the_application_can_read_the_system";
-    const APPLICATION: &str = "READER_APPLICATION";
     static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
-    if std::env::var_os(APPLICATION).is_none() {
-        // There is no helper in it.
-        let scratch = straumr_test_support::Scratch::new("reader");
-        let run = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([TEST, "--exact", "--nocapture", "--test-threads=1"])
-            .env(APPLICATION, "1")
-            .env("PATH", scratch.path())
-            .env("XDG_CURRENT_DESKTOP", "GNOME")
-            .output()
-            .unwrap();
-        let [out, err] = [&run.stdout, &run.stderr].map(|text| String::from_utf8_lossy(text));
-        let ran = out.contains("test result: ok. 1 passed; 0 failed; 0 ignored;");
-        assert!(run.status.success() && ran, "{out}{err}");
+    // There is no helper in it.
+    let scratch = straumr_test_support::Scratch::new("reader");
+    let path = scratch.path().to_str().unwrap();
+    if !alone(TEST, &[("PATH", path), ("XDG_CURRENT_DESKTOP", "GNOME")]) {
         return;
     }
     set_observer(|event| {

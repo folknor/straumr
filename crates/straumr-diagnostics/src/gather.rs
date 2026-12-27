@@ -1,0 +1,206 @@
+//! Events that are not told yet. A logger can use what an event comes from, such as the
+//! resolver that is about to have a result. Told in the middle of that, it would wait for
+//! itself. So whoever has something that others wait for gathers the events of its work, and
+//! tells them once it has let go.
+#[cfg(not(feature = "observer"))]
+use crate::Event;
+
+#[cfg(feature = "observer")]
+pub(crate) use held::hold;
+#[cfg(all(feature = "observer", any(test, feature = "log")))]
+pub(crate) use held::is_open;
+#[cfg(feature = "observer")]
+pub use held::{carry, gather};
+
+/// Without dispatch there is nothing to gather.
+#[cfg(not(feature = "observer"))]
+pub fn gather<T>(work: impl FnOnce() -> T) -> (T, Vec<Event>) {
+    (work(), Vec::new())
+}
+
+/// Without dispatch there is nothing to gather.
+#[cfg(not(feature = "observer"))]
+pub fn carry<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
+    work
+}
+
+#[cfg(feature = "observer")]
+mod held {
+    use crate::Event;
+    use std::{cell::RefCell, sync::Arc};
+    use straumr_base::Lock;
+
+    struct Scope {
+        /// `None` once the work is over.
+        events: Lock<Option<Vec<Event>>>,
+        /// The one that this began in. It gets what comes after the end of this.
+        outer: Option<Arc<Self>>,
+    }
+
+    thread_local! {
+        static CURRENT: RefCell<Option<Arc<Scope>>> = const { RefCell::new(None) };
+    }
+
+    /// `None` also on a thread that is ending.
+    fn current() -> Option<Arc<Scope>> {
+        CURRENT.try_with(|scope| scope.borrow().clone()).ok()?
+    }
+
+    /// Has the thread in a scope, and back in that of before however the work ends.
+    struct Within(Option<Arc<Scope>>);
+    impl Within {
+        fn enter(scope: Option<Arc<Scope>>) -> Self {
+            Self(CURRENT.replace(scope))
+        }
+    }
+    impl Drop for Within {
+        fn drop(&mut self) {
+            CURRENT.set(self.0.take());
+        }
+    }
+
+    /// Ends a scope also if the work panics. A thread that goes on would fill it for nobody.
+    struct Open(Arc<Scope>);
+    impl Open {
+        fn close(&self) -> Vec<Event> {
+            self.0.events.lock().take().unwrap_or_default()
+        }
+    }
+    impl Drop for Open {
+        fn drop(&mut self) {
+            drop(self.close());
+        }
+    }
+
+    /// Runs `work` and gives the events that it told on this thread, and that came until then
+    /// from whatever was handed on with [`carry`]. Nobody has heard of them: report them once
+    /// nothing is held any more that a logger could wait for.
+    ///
+    /// What is dropped inside of `work` is let go before that, and has its events here too.
+    /// If `work` panics, they are lost. To tell them while that goes on would run code of
+    /// others that can panic as well, which ends the process.
+    pub fn gather<T>(work: impl FnOnce() -> T) -> (T, Vec<Event>) {
+        let open = Open(Arc::new(Scope {
+            events: Lock::new(Some(Vec::new())),
+            outer: current(),
+        }));
+        let result = {
+            let _within = Within::enter(Some(Arc::clone(&open.0)));
+            work()
+        };
+        let events = open.close();
+        (result, events)
+    }
+
+    /// For work that another thread does for this one, which may wait for it. Its events go
+    /// where those of this thread go now.
+    ///
+    /// Not for a thread that serves others as well. That carries each piece of work.
+    pub fn carry<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
+        let scope = current();
+        move || {
+            let _within = Within::enter(scope);
+            work()
+        }
+    }
+
+    /// Whether the event is kept for later.
+    pub(crate) fn hold(event: Event) -> bool {
+        let mut next = current();
+        while let Some(scope) = next {
+            if let Some(events) = scope.events.lock().as_mut() {
+                events.push(event);
+                return true;
+            }
+            next = scope.outer.clone();
+        }
+        false
+    }
+
+    /// Whether an event would be kept now.
+    #[cfg(any(test, feature = "log"))]
+    pub(crate) fn is_open() -> bool {
+        let mut next = current();
+        while let Some(scope) = next {
+            if scope.events.lock().is_some() {
+                return true;
+            }
+            next = scope.outer.clone();
+        }
+        false
+    }
+}
+
+#[cfg(all(test, feature = "observer"))]
+mod tests {
+    use super::*;
+    use crate::Event::{self, HttpDialFailed as Dial, HttpGoAway as Away, HttpPingTimeout as Ping};
+    use std::{
+        panic::{AssertUnwindSafe, catch_unwind},
+        sync::mpsc,
+        thread,
+    };
+
+    /// The outer one stands for the observer, which is one for the whole process.
+    fn outer(work: impl FnOnce()) -> Vec<Event> {
+        gather(work).1
+    }
+
+    #[test]
+    fn the_innermost_gathers_and_a_panic_ends_that() {
+        let told = outer(|| {
+            crate::report!(Away);
+            let ((), inner) = gather(|| crate::report!(Ping));
+            assert_eq!(inner, [Ping]);
+            let broken = AssertUnwindSafe(|| {
+                gather(|| {
+                    crate::report!(Ping);
+                    panic!("the work")
+                })
+            });
+            assert!(catch_unwind(broken).is_err());
+            crate::report!(Dial);
+        });
+        assert_eq!(told, [Away, Dial]);
+        assert!(!is_open() && !hold(Ping));
+    }
+
+    /// As long as the work lasts, and after that where the work itself would tell. A thread
+    /// that got nothing to carry has nothing to do with it.
+    #[test]
+    fn what_is_carried_tells_where_it_comes_from() {
+        let (go, wait) = mpsc::channel::<()>();
+        let told = outer(|| {
+            let (late, inner) = gather(|| {
+                let first = thread::spawn(carry(|| crate::report!(Away)));
+                first.join().unwrap();
+                let alone = thread::spawn(|| assert!(!is_open()));
+                alone.join().unwrap();
+                thread::spawn(carry(move || {
+                    wait.recv().unwrap();
+                    crate::report!(Ping);
+                }))
+            });
+            assert_eq!(inner, [Away]);
+            go.send(()).unwrap();
+            late.join().unwrap();
+        });
+        assert_eq!(told, [Ping]);
+    }
+
+    /// A thread that serves others is back where it was, also after a panic.
+    #[test]
+    fn a_thread_carries_no_longer_than_the_work_lasts() {
+        let told = outer(|| {
+            let ((plain, broken), _) =
+                gather(|| (carry(|| crate::report!(Away)), carry(|| panic!("the work"))));
+            let ((), other) = gather(|| {
+                plain();
+                assert!(catch_unwind(AssertUnwindSafe(broken)).is_err());
+                crate::report!(Dial);
+            });
+            assert_eq!(other, [Dial]);
+        });
+        assert_eq!(told, [Away]);
+    }
+}

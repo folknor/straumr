@@ -11,7 +11,7 @@ use crate::work::{Allowance, Runner};
 use crate::{
     Error, Result, Target,
     bypass::{Meter, contains, glob_within},
-    work::Turn,
+    work::{Turn, tell, told_after},
 };
 use boa_engine::{
     Context, JsArgs, JsError, JsObject, JsResult, JsString, JsValue, NativeFunction,
@@ -34,7 +34,7 @@ use crate::ScriptFailure;
 use crate::answer::{NoAnswer, answer};
 use crate::tuning::pac as limits;
 use names::{NAMES, Names, resolve};
-use straumr_diagnostics::{Event, ProxyPacShortage as Shortage, report};
+use straumr_diagnostics::{Event, ProxyPacShortage as Shortage, gather, report};
 use straumr_http::Cutoff;
 
 /// The date and time functions, which follow Chromium.
@@ -105,37 +105,33 @@ struct Question {
 /// What the script's thread has to say, once.
 struct Reply<T> {
     answer: Result<T>,
-    seen: Seen,
+    /// What happened on that thread, for whoever gets the reply to report. Until then that
+    /// one is waited for by others, and a logger that asks the script would be too.
+    events: Vec<Event>,
 }
-/// What the script had to do without, for whoever gets the reply to report. The thread
-/// itself does so if nobody does.
-#[must_use]
-#[derive(Default)]
-struct Seen(Vec<Event>);
-impl Seen {
-    fn told(self) {
-        for event in self.0 {
-            report!(event);
-        }
+/// If nobody takes it any more the thread reports by itself: nobody waits for it either.
+fn deliver<T>(to: &async_channel::Sender<Reply<T>>, answer: Result<T>, events: Vec<Event>) {
+    if let Err(unsent) = to.try_send(Reply { answer, events }) {
+        tell(unsent.into_inner().events);
     }
 }
-fn deliver<T>(to: &async_channel::Sender<Reply<T>>, answer: Result<T>, seen: Seen) {
-    if let Err(unsent) = to.try_send(Reply { answer, seen }) {
-        unsent.into_inner().seen.told();
-    }
-}
-/// A reply that comes when the time is up is no answer, but what it has seen counts.
+/// A reply that comes when the time is up is no answer, but its events are reported.
 fn receive<T>(
     budget: &Cutoff,
     from: &async_channel::Receiver<Reply<T>>,
-) -> (std::result::Result<Result<T>, NoAnswer>, Seen) {
+) -> std::result::Result<Result<T>, NoAnswer> {
     match answer(budget, from) {
-        Ok(reply) => (Ok(reply.answer), reply.seen),
+        Ok(reply) => {
+            tell(reply.events);
+            Ok(reply.answer)
+        }
         Err(why) => {
             // From here on the thread keeps what it has.
             from.close();
-            let late = from.try_recv().map(|reply| reply.seen);
-            (Err(why), late.unwrap_or_default())
+            if let Ok(late) = from.try_recv() {
+                tell(late.events);
+            }
+            Err(why)
         }
     }
 }
@@ -143,6 +139,10 @@ enum State {
     Running(Sender<Question>),
     /// Refused until then, so that a looping script costs one thread.
     Stuck(Cutoff),
+    /// The thread is gone, so it costs nothing, and what ended it was one question. The next
+    /// one gets another thread. It is also this while a question is under way: who asks can
+    /// panic then, and the thread must not be given another one that it cannot get to.
+    Lost,
 }
 
 /// The thread of a script, and all it takes to start another one. A script keeps it
@@ -154,85 +154,40 @@ struct Worker {
     state: State,
 }
 
-/// What came of asking a worker.
-struct Asked {
-    answer: Result<String>,
-    /// It gave no answer in time, and is set aside now for this long.
-    hung: Option<Duration>,
-    seen: Seen,
-}
-impl Asked {
-    /// Only once the turn is over: whoever is told of it can ask the same script.
-    fn told(self) -> Result<String> {
-        self.seen.told();
-        if let Some(wait) = self.hung {
-            report!(Event::ProxyPacWorkerQuarantined { wait });
-        }
-        self.answer
-    }
-}
-
 impl Worker {
     // Callers bound the input in bytes before any character decoding.
-    fn load(
-        text: &str,
-        budget: &Cutoff,
-        runtime: Runtime,
-        reports: &crate::work::Reports,
-    ) -> Result<Self> {
+    fn load(text: &str, budget: &Cutoff, runtime: Runtime) -> Result<Self> {
         let text: Arc<str> = text.into();
-        let (started, seen) = start(Arc::clone(&text), budget, runtime.clone());
-        for event in seen.0 {
-            reports.push(event);
-        }
+        let started = start(Arc::clone(&text), budget, runtime.clone())?;
         Ok(Self {
             text,
             runtime,
-            state: State::Running(started?),
+            state: State::Running(started),
         })
     }
 
     /// Until the answer is there or the time is up, so that a timeout sets aside
-    /// the very context that did not answer.
-    fn ask(&mut self, target: &Target, budget: &Cutoff) -> Asked {
-        let refused = |why| Asked {
-            answer: Err(why),
-            hung: None,
-            seen: Seen::default(),
-        };
-        let mut seen = Seen::default();
+    /// the very context that did not answer. Whoever calls this holds the turn, and gathers
+    /// what is reported until that is over.
+    fn ask(&mut self, target: &Target, budget: &Cutoff) -> Result<String> {
         if budget.expired() {
-            return refused(Error::Script(ScriptFailure::BudgetSpent));
+            return Err(Error::Script(ScriptFailure::BudgetSpent));
         }
         let tx = match &self.state {
             State::Running(tx) => tx.clone(),
-            State::Stuck(until) => {
-                if !until.expired() {
-                    return refused(Error::Script(ScriptFailure::Quarantined));
-                }
-                let started = start(Arc::clone(&self.text), budget, self.runtime.clone());
-                seen = started.1;
-                match started.0 {
-                    Ok(tx) => {
-                        self.state = State::Running(tx.clone());
-                        tx
-                    }
-                    Err(why) => {
-                        return Asked {
-                            seen,
-                            ..refused(why)
-                        };
-                    }
-                }
+            State::Stuck(until) if !until.expired() => {
+                return Err(Error::Script(ScriptFailure::Quarantined));
+            }
+            State::Stuck(_) | State::Lost => {
+                let tx = start(Arc::clone(&self.text), budget, self.runtime.clone())?;
+                self.state = State::Running(tx.clone());
+                tx
             }
         };
         // Starting it can have taken all of that. A thread that has not been asked is not
         // set aside for keeping silent.
         if budget.expired() {
-            return Asked {
-                seen,
-                ..refused(Error::Script(ScriptFailure::BudgetSpent))
-            };
+            return Err(Error::Script(ScriptFailure::BudgetSpent));
         }
         let (reply, rx) = async_channel::bounded(1);
         let question = Question {
@@ -241,24 +196,25 @@ impl Worker {
             reply,
             budget: budget.clone(),
         };
-        if tx.send(question).is_ok() {
-            let (answer, of_call) = receive(budget, &rx);
-            seen.0.extend(of_call.0);
-            if let Ok(answer) = answer {
-                return Asked {
-                    answer,
-                    hung: None,
-                    seen,
-                };
-            }
+        self.state = State::Lost;
+        // A panic there, in the engine or in a clock of the application. That is no answer
+        // of the script and no silence either, and says nothing about the next question.
+        let gone = || Err(Error::Script(ScriptFailure::Engine));
+        if tx.send(question).is_err() {
+            return gone();
         }
-        let clock = Arc::clone(&self.runtime.clock);
-        let wait = self.runtime.tuning.quarantine;
-        self.state = State::Stuck(Cutoff::after(clock, wait));
-        Asked {
-            answer: Err(Error::Script(ScriptFailure::NoAnswer)),
-            hung: Some(wait),
-            seen,
+        match receive(budget, &rx) {
+            Ok(answer) => {
+                self.state = State::Running(tx);
+                answer
+            }
+            Err(NoAnswer::Gone) => gone(),
+            Err(NoAnswer::Expired) => {
+                let wait = self.runtime.tuning.quarantine;
+                self.state = State::Stuck(Cutoff::after(Arc::clone(&self.runtime.clock), wait));
+                report!(Event::ProxyPacWorkerQuarantined { wait });
+                Err(Error::Script(ScriptFailure::NoAnswer))
+            }
         }
     }
 }
@@ -344,24 +300,15 @@ impl PacScript {
             return Err(Error::Script(crate::ScriptFailure::TooLong));
         }
         let budget = Cutoff::after(Arc::clone(&runtime.clock), timeout);
-        let reports = crate::work::Reports::default();
-        let result = Self::load(text, timeout, &budget, runtime, &reports);
-        reports.tell();
-        result
+        Self::load(text, timeout, &budget, runtime)
     }
 
-    fn load(
-        text: &str,
-        timeout: Duration,
-        budget: &Cutoff,
-        runtime: Runtime,
-        reports: &crate::work::Reports,
-    ) -> Result<Self> {
+    fn load(text: &str, timeout: Duration, budget: &Cutoff, runtime: Runtime) -> Result<Self> {
         let clock = Arc::clone(&runtime.clock);
         Ok(Self {
             timeout,
             clock,
-            worker: Turn::new(Worker::load(text, budget, runtime, reports)?),
+            worker: Turn::new(Worker::load(text, budget, runtime)?),
         })
     }
     /// What the script answers, such as `PROXY a:1; DIRECT`. It sees no
@@ -369,14 +316,14 @@ impl PacScript {
     ///
     /// Waiting for the calls before this one takes of its time too.
     pub fn find_proxy(&self, target: &Target) -> Result<String> {
-        let budget = Cutoff::after(Arc::clone(&self.clock), self.timeout);
-        // Those calls have as much time each, and more can get in between.
-        let turn = async { Ok(self.worker.enter().await) };
-        let late = Error::Script(crate::ScriptFailure::BudgetSpent);
-        let mut worker = futures_lite::future::block_on(budget.race(turn, late))?;
-        let asked = worker.ask(target, &budget);
-        drop(worker);
-        asked.told()
+        told_after(|| {
+            let budget = Cutoff::after(Arc::clone(&self.clock), self.timeout);
+            // Those calls have as much time each, and more can get in between.
+            let turn = async { Ok(self.worker.enter().await) };
+            let late = Error::Script(crate::ScriptFailure::BudgetSpent);
+            let mut worker = futures_lite::future::block_on(budget.race(turn, late))?;
+            worker.ask(target, &budget)
+        })
     }
 
     #[cfg(any(test, not(target_os = "macos")))]
@@ -389,17 +336,13 @@ impl PacScript {
         let claim = runner.claim_turn(&self.worker).await;
         let target = target.clone();
         claim
-            .run_then(
-                time,
-                move |worker, budget| worker.ask(&target, budget),
-                Asked::told,
-            )
+            .run(time, move |worker, budget| worker.ask(&target, budget))
             .await
     }
 }
 
-fn start(text: Arc<str>, budget: &Cutoff, runtime: Runtime) -> (Result<Sender<Question>>, Seen) {
-    let failed = |why| (Err(Error::Script(why)), Seen::default());
+fn start(text: Arc<str>, budget: &Cutoff, runtime: Runtime) -> Result<Sender<Question>> {
+    let failed = |why| Err(Error::Script(why));
     if budget.expired() {
         return failed(ScriptFailure::LoadTimeout);
     }
@@ -419,14 +362,13 @@ fn start(text: Arc<str>, budget: &Cutoff, runtime: Runtime) -> (Result<Sender<Qu
     if started.is_err() {
         return failed(ScriptFailure::WorkerStart);
     }
-    let (loaded, seen) = receive(budget, &ready);
-    let loaded = loaded.unwrap_or_else(|why| {
+    let loaded = receive(budget, &ready).unwrap_or_else(|why| {
         Err(Error::Script(match why {
             NoAnswer::Expired => ScriptFailure::LoadTimeout,
             NoAnswer::Gone => ScriptFailure::Engine,
         }))
     });
-    (loaded.map(|()| tx), seen)
+    loaded.map(|()| tx)
 }
 
 fn work(
@@ -435,55 +377,51 @@ fn work(
     ready: &async_channel::Sender<Reply<()>>,
     questions: &Receiver<Question>,
 ) {
-    let (loaded, seen) = evaluate(budget, true, || load(text));
+    let (loaded, events) = gather(|| evaluate(budget, true, || load(text)));
     let mut program = match loaded {
         Ok(program) => {
-            deliver(ready, Ok(()), seen);
+            deliver(ready, Ok(()), events);
             Some(program)
         }
-        Err(why) => return deliver(ready, Err(Error::Script(why)), seen),
+        Err(why) => return deliver(ready, Err(Error::Script(why)), events),
     };
     while let Ok(q) = questions.recv() {
-        let mut seen = Seen::default();
-        // What a script keeps from its load can rest on a name that nobody knew then. By
-        // now it is known, and the script goes on as if it were not. A script that does
-        // not load with the answer has no routes, and those without it are not given.
-        if NAMES.with_borrow_mut(Names::contradict_the_load) {
-            program = None;
-        }
-        let ready = match program.take() {
-            Some(program) => Ok(program),
-            None => {
-                let (loaded, of_load) = evaluate(q.budget.clone(), true, || load(text));
-                seen = of_load;
-                loaded
+        let Question {
+            url,
+            host,
+            reply,
+            budget,
+        } = q;
+        // All that is done for the question: whoever asked holds the turn of the script.
+        let (answer, events) = gather(|| {
+            // What a script keeps from its load can rest on a name that nobody knew then. By
+            // now it is known, and the script goes on as if it were not. A script that does
+            // not load with the answer has no routes, and those without it are not given.
+            if NAMES.with_borrow_mut(Names::contradict_the_load) {
+                program = None;
             }
-        };
-        let answer = match ready {
-            Err(why) => Err(why),
-            Ok(ready) => {
-                let program = program.insert(ready);
-                if q.budget.expired() {
-                    Err(ScriptFailure::BudgetSpent)
-                } else {
-                    let (answer, of_call) =
-                        evaluate(q.budget, false, || program.ask(&q.url, &q.host));
-                    seen.0.extend(of_call.0);
-                    answer
-                }
+            let ready = match program.take() {
+                Some(program) => program,
+                None => evaluate(budget.clone(), true, || load(text))?,
+            };
+            let program = program.insert(ready);
+            if budget.expired() {
+                return Err(ScriptFailure::BudgetSpent);
             }
-        };
-        deliver(&q.reply, answer.map_err(Error::Script), seen);
+            evaluate(budget, false, || program.ask(&url, &host))
+        });
+        deliver(&reply, answer.map_err(Error::Script), events);
     }
 }
 
-/// Runs one load or one call with a budget of its own.
-fn evaluate<T>(deadline: Cutoff, loading: bool, run: impl FnOnce() -> T) -> (T, Seen) {
+/// Runs one load or one call with a budget of its own, and reports what it went without.
+fn evaluate<T>(deadline: Cutoff, loading: bool, run: impl FnOnce() -> T) -> T {
     arm(deadline, loading);
     let result = run();
-    let short = BUDGET.take().map_or_else(Vec::new, |budget| budget.short);
-    let event = |cause| Event::ProxyPacShortage { loading, cause };
-    (result, Seen(short.into_iter().map(event).collect()))
+    for cause in BUDGET.take().map_or_else(Vec::new, |budget| budget.short) {
+        report!(Event::ProxyPacShortage { loading, cause });
+    }
+    result
 }
 
 fn entry(context: &mut Context) -> JsResult<JsFunction> {

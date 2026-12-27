@@ -49,6 +49,8 @@ pub(crate) async fn run<T: Send + 'static>(
     {
         // Without a thread the place and what `settle` has are given back here.
         let _all = Together::begin();
+        // Somebody waits for it, so its events go where that one's go.
+        let body = straumr_diagnostics::carry(body);
         straumr_diagnostics::NamedThread::new("offload").spawn(body)?;
     }
     let outcome: thread::Result<T> = done
@@ -474,6 +476,19 @@ mod tests {
                 eventually("the payload", || dropped.load(SeqCst) != 0);
                 assert_eq!(dropped.load(SeqCst), 1);
             }
+        });
+    }
+
+    /// A logger that needs what this is for must not be asked while it is waited for.
+    #[test]
+    fn the_work_tells_where_its_caller_does() {
+        use straumr_diagnostics::{Event::HttpDialFailed, gather, report};
+        watched(patience(), || {
+            let place = Places::new(1).try_take().unwrap();
+            let work = || report!(HttpDialFailed);
+            let (done, events) = gather(|| block_on(run(place, work, |_| ())));
+            done.unwrap();
+            assert_eq!(events, [HttpDialFailed]);
         });
     }
 

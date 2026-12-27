@@ -14,10 +14,11 @@ exclude = ["/tests"]
 all-features = true
 
 [features]
-observer = []
+observer = ["dep:straumr-base"]
 log = ["observer", "dep:log"]
 
 [dependencies]
+straumr-base = { workspace = true, optional = true }
 log = { workspace = true, optional = true }
 
 [lints]

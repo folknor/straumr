@@ -3,7 +3,7 @@ use crate::{
     ConnectError, ConnectStep, DialStep, DialTarget, Error, FailedRoute, Found, Handshake, Limits,
     LoginProvider, Network, NetworkStream, Proxy, Resolver, Result, Route, RouteTaken,
     SystemNetwork, Target, TimeLimit, TlsPolicy,
-    down::{Before, DownList, Reader, Tunnels},
+    down::{DownList, Reader, Tunnels, Wait},
     drive::{Line, Progress, poll_drive},
     forward::{Forward, Mode},
     host::bare,
@@ -519,8 +519,8 @@ struct AttemptProgress<'a> {
     /// The proxy is asked for a tunnel to `target`, and not to forward.
     tunnel: AtomicBool,
     reader: Reader,
-    /// What was held against the proxy when it was dialled.
-    before: Lock<Option<Before>>,
+    /// Since the proxy was dialled.
+    wait: Lock<Option<Wait<'a>>>,
     /// Whether it has answered since then. That is news for others on every connection,
     /// where `reach` is about all of the attempt.
     heard: AtomicBool,
@@ -545,7 +545,7 @@ impl<'a> AttemptProgress<'a> {
             target,
             tunnel: AtomicBool::new(false),
             reader,
-            before: Lock::default(),
+            wait: Lock::default(),
             heard: AtomicBool::new(false),
         }
     }
@@ -1185,8 +1185,10 @@ impl ProxyConnector {
         attempt.start(ConnectStep::Dial(DialTarget::Proxy, DialStep::Lookup))?;
         // Not when the attempt began: many can have waited one after the other for a turn
         // with the login, and what one found out counts for the next.
-        let before = seen.down.before(proxy, seen.reader.share);
-        *seen.before.lock() = before;
+        let wait = seen.down.before(proxy, seen.reader.share);
+        // That of the last connection ends outside of the lock, since it takes another one.
+        let last = seen.wait.lock().replace(wait);
+        drop(last);
         seen.heard.store(false, Relaxed);
         seen.reach.advance(Reach::Dialing);
         let (network, peer) = (self.network.as_ref(), (&*host, proxy.port));
@@ -1251,11 +1253,11 @@ async fn negotiate<F: Future<Output = Result<Option<Permit>>>>(
     .await
 }
 
-struct Leg<'a, 'c, F> {
+struct Leg<'a, 'c, 'p, F> {
     io: &'a mut Inner,
     cx: &'a mut Context<'c>,
     attempt: &'a Attempt,
-    seen: &'a AttemptProgress<'a>,
+    seen: &'a AttemptProgress<'p>,
     permit: &'a mut Option<Permit>,
     admission: Pin<&'a mut F>,
     /// Whether that was waited for already, or is not needed.
@@ -1276,7 +1278,7 @@ fn broken(over_tls: bool) -> impl Fn(io::Error) -> Error {
         _ => Error::Io(error),
     }
 }
-impl<F: Future<Output = Result<Option<Permit>>>> Line for Leg<'_, '_, F> {
+impl<F: Future<Output = Result<Option<Permit>>>> Line for Leg<'_, '_, '_, F> {
     fn write(&mut self, bytes: &[u8], credentials: bool) -> Poll<Result<usize>> {
         if std::mem::replace(self.started, true) {
             self.attempt.go_on()?;

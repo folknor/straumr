@@ -9,7 +9,7 @@ use crate::{
     pac::{Pac, Source, parse_pac_result},
     system::HelperEnvironment,
     tuning::pac as limits,
-    work::{Allowance, Flight, Reports, Runner},
+    work::{Allowance, Flight, Runner},
 };
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use straumr_base::Lock;
@@ -221,17 +221,13 @@ impl Cache {
         // Of whoever has the load run, also for those who join with more time.
         let whole = time.is_whole();
         let load = move |budget: &Cutoff| {
-            let reports = Reports::default();
-            let judged = load_source(&named, budget, &runtime, &helpers, &reports);
-            (
-                Judged {
-                    loaded: judged.loaded.on(whole),
-                    ..judged
-                },
-                reports,
-            )
+            let judged = load_source(&named, budget, &runtime, &helpers);
+            Judged {
+                loaded: judged.loaded.on(whole),
+                ..judged
+            }
         };
-        let judged = entry.join_then(runner, time, load, Reports::tell).await;
+        let judged = entry.join(runner, time, load).await;
         match &judged.loaded {
             Loaded::Script(script) => script
                 .find_on(target, runner, time)
@@ -257,16 +253,15 @@ fn load_source(
     budget: &Cutoff,
     runtime: &Runtime,
     helpers: &HelperEnvironment,
-    reports: &Reports,
 ) -> Judged {
     let loaded = match source {
-        Source::Text(text) => load_text(text, budget, runtime, reports),
+        Source::Text(text) => load_text(text, budget, runtime),
         #[cfg(any(test, not(any(windows, target_os = "macos"))))]
-        Source::Location(url) => fetch::load_named(url, budget, runtime, reports),
+        Source::Location(url) => fetch::load_named(url, budget, runtime),
         #[cfg(any(test, not(any(windows, target_os = "macos"))))]
         Source::Detect => {
-            let candidates = crate::pac::wpad::discover(budget, helpers, reports);
-            return fetch::search(candidates, budget, runtime, reports);
+            let candidates = crate::pac::wpad::discover(budget, helpers);
+            return fetch::search(candidates, budget, runtime);
         }
         #[cfg(all(not(test), windows))]
         Source::Location(_) | Source::Detect => {
@@ -279,8 +274,8 @@ fn load_source(
         loaded,
     }
 }
-fn load_text(text: &str, budget: &Cutoff, runtime: &Runtime, reports: &Reports) -> Loaded {
-    match PacScript::load(text, budget.left(), budget, runtime.clone(), reports) {
+fn load_text(text: &str, budget: &Cutoff, runtime: &Runtime) -> Loaded {
+    match PacScript::load(text, budget.left(), budget, runtime.clone()) {
         Ok(script) => Loaded::Script(script),
         Err(Error::Script(why)) => Loaded::failed(Cause::Evaluate(why)),
         Err(_) => Loaded::failed(Cause::Evaluate(ScriptFailure::Engine)),

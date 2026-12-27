@@ -102,6 +102,27 @@ What else is told of the settings:
   the resolver is made, and for the settings of the system when they are read and anything
   about the unreadable entries is not as before, and then for all of them. `Bypass::parse` tells of nothing, since its result has `skipped()`.
 
+### Events of a lookup
+
+What happens while the settings are read, or a script is searched for, fetched, loaded or asked, is
+reported once the result is there and the lookup no longer waits for whoever reports. That goes
+for every event that comes of it: also the redirect of a script, a
+refused certificate of its server and a thread that the system did not give. So an application logger that
+needs a proxy itself can use the same resolver without waiting for itself. The events come on the thread that did the work, not
+always the one that they are about, and reporting them can delay the caller but does
+not use the lookup allowance. If the work panics, they are lost.
+
+- A `SettingsSource::reader` gets the same for what it calls on its own thread of `straumr-proxy`,
+  such as `SystemSettings::read`, and of the client of `straumr-http`, and for the threads that those
+  start. If it asks another resolver, the news of that one's settings wait too, and later news can
+  come before them. Not covered are threads of your own, those of the other crates, and
+  connections that an HTTP client had open before: their events
+  come at once, and a logger that then asks the resolver waits for the reader.
+- A logger that causes another read with each event, as with a `refresh` of zero, never comes to an
+  end. A guard against recursion does not help, since the events come one after the other.
+- A synchronous lookup waits for work that is queued on the application's blocking pool. A logger that does
+  one there can wait for ever if every thread of the pool does.
+
 ## Environment variables and `NO_PROXY`
 
 For duplicate names the first value wins, even when empty. Empty and
@@ -232,12 +253,7 @@ for missing NetworkManager profiles and for [WPAD](#wpad) lease discovery. A
 `gsettings` that fails can thus lead to a direct connection. The events
 `ProxyHelperMissing` and `ProxyHelperFailed` of `straumr-diagnostics` say so each time,
 with what was asked for, and the second with the exit code.
-The resolver reports these events after it publishes the settings or, for a lease,
-the result of the WPAD search. The same applies to `ProxyWpadCandidateFailed` and
-shortages returned by the script worker during a shared load. Reporting can delay
-the caller but does not use the resolver's lookup allowance. A
-`SettingsSource::reader` that calls `SystemSettings::read` on its own thread gets the same.
-On another thread, or called by itself, `SystemSettings::read` reports before it returns.
+They come [after the result](#events-of-a-lookup).
 An unknown proxy mode in GNOME, MATE, KDE, or NetworkManager fails every target with
 `Error::InvalidSystemSettings` rather than going direct.
 
@@ -389,7 +405,8 @@ Windows included, it requires `pac`. Without it the lookup fails with
 
 Boa bounds execution time, loop iterations (20,000,000), recursion depth (400),
 `shExpMatch` glob work, and DNS lookups per call (32), and quarantines
-timed-out script workers (`PacScriptTuning::quarantine`, default 30 seconds). **Boa
+timed-out script workers (`PacScriptTuning::quarantine`, default 30 seconds). A panic of
+the engine ends one question with `ScriptFailure::Engine`, and the next one gets a new worker at once. **Boa
 has no memory limit**, and scripts run inside your process. With WPAD enabled,
 anyone who answers DHCP or `http://wpad.<domain>/wpad.dat` (without TLS)
 supplies that script. Leave `pac` or WPAD discovery disabled on untrusted
@@ -727,7 +744,8 @@ parts, and nothing begins beside a silent route.
     second for a login can leave only half a second before another route wins.
     Only that last half second of silence adds to the sum, still in the
     one-second class. A request with the full second available can therefore
-    pass over the proxy too. An answer clears the mark across classes. The next wait
+    pass over the proxy too. An answer clears the mark across classes, and the silence of
+    connections that were already waiting for the proxy counts for nothing. The next wait
     has to come within 300 seconds. Once they have come to 1.5 seconds, a single one is
     enough to mark the proxy down again.
 - **A proxy that connects and never answers for a target** is not marked down. It

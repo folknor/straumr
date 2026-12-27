@@ -528,14 +528,7 @@ fn shown(why: &Cause) -> String {
     }
 }
 fn load_from(source: &Source, budget: &Cutoff, runtime: &Runtime) -> Loaded {
-    load_source(
-        source,
-        budget,
-        runtime,
-        &HelperEnvironment::default(),
-        &Reports::default(),
-    )
-    .loaded
+    load_source(source, budget, runtime, &HelperEnvironment::default()).loaded
 }
 fn cache(clock: Arc<dyn straumr_http::Clock>) -> Cache {
     Cache::new(
@@ -721,7 +714,7 @@ fn an_answer_is_judged_by_who_named_the_address() {
         for (candidate, expected) in [(guess(url.clone()), guessed), (lease(url.clone()), leased)] {
             let (budget, runtime) = within(LONG);
             let at = candidate.at;
-            let judged = search([Ok(candidate)], &budget, &runtime, &Reports::default());
+            let judged = search([Ok(candidate)], &budget, &runtime);
             // What is not there is passed over, however that is known.
             let expected = match *expected {
                 "unreachable" => "absent",
@@ -890,14 +883,7 @@ fn a_failed_answer_names_the_candidate_that_gave_the_script() {
     let target = Target::parse("https://example.test/").unwrap();
     let at = WpadCandidate::Guess { index: 2 };
     let runtime = cache.runtime.clone();
-    let load = move |budget: &Cutoff| {
-        search(
-            [Ok(Candidate { at, url })],
-            budget,
-            &runtime,
-            &Reports::default(),
-        )
-    };
+    let load = move |budget: &Cutoff| search([Ok(Candidate { at, url })], budget, &runtime);
     let mut time = Allowance::new(Arc::clone(&clock), LONG);
     let entry = cache.entry(&Source::Detect).unwrap();
     block_on(entry.join(&Runner::Caller, &mut time, load));
@@ -923,7 +909,7 @@ fn whoever_is_told_of_a_quarantine_can_ask_again() {
     let text = "function FindProxyForURL(u, h) { return 'DIRECT'; }";
     let script = Arc::new(PacScript::new(text, LONG).unwrap());
     // A worker that hangs.
-    let (hung, _questions) = mpsc::channel();
+    let (hung, questions) = mpsc::channel();
     block_on(script.worker.enter()).state = State::Running(hung);
     let clock = straumr_test_support::HandClock::new();
     let target = Target::parse("http://a.x/").unwrap();
@@ -931,26 +917,24 @@ fn whoever_is_told_of_a_quarantine_can_ask_again() {
     let pool = Runner::Pool(Arc::clone(&places));
     let mut time = Allowance::new(clock.handle(), LONG);
     let (told_tx, told) = mpsc::channel();
-    block_on(async {
+    let _question = block_on(async {
         let claim = pool.claim_turn(&script.worker).await;
-        let (begun_tx, begun) = mpsc::channel();
         let (again, free) = (Arc::clone(&script), Arc::clone(&places));
         let asked = target.clone();
         let mut lookup = Box::pin(claim.run_then(
             &mut time,
-            move |worker, budget| {
-                begun_tx.send(()).unwrap();
-                worker.ask(&asked, budget)
-            },
+            move |worker, budget| worker.ask(&asked, budget),
             move |asked| {
-                assert!(asked.hung.is_some());
+                assert!(matches!(asked, Err(Error::Script(ScriptFailure::NoAnswer))));
                 let place = free.try_acquire().is_some();
                 told_tx.send((place, again.find_proxy(&target))).unwrap();
             },
         ));
         assert!(poll_once(&mut lookup).await.is_none());
-        begun.recv().unwrap();
+        // It is out, and stays without an answer. Before that the time would only be spent.
+        let question = questions.recv().unwrap();
         drop(lookup);
+        question
     });
     clock.advance(LONG);
     let (place, answer) = told.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -959,6 +943,74 @@ fn whoever_is_told_of_a_quarantine_can_ask_again() {
         answer,
         Err(Error::Script(ScriptFailure::Quarantined))
     ));
+}
+
+/// What it was that ended the thread says nothing about the next target. The script is not
+/// set aside for it, and begins anew.
+#[test]
+fn a_panic_ends_one_question() {
+    let broken = Arc::new(Mutex::new(false));
+    let now = Arc::clone(&broken);
+    let script = PacScript::with_date_sources(
+        "var asked = 0;
+         function FindProxyForURL(u, h) { if (h == 'bad.x') Date.now(); return 'n' + ++asked; }",
+        LONG,
+        Arc::new(straumr_http::SystemClock),
+        crate::PacScriptTuning::default(),
+        move || {
+            let broken = *now.lock().unwrap();
+            assert!(!broken, "a clock of a test");
+            0
+        },
+        |_| 0,
+    )
+    .unwrap();
+    let ask = |host: &str| {
+        let target = Target::parse(&format!("http://{host}/")).unwrap();
+        let (answer, events) = gather(|| script.find_proxy(&target));
+        assert_eq!(events, [], "no quarantine");
+        answer
+    };
+    let is_gone = |answer| matches!(answer, Err(Error::Script(ScriptFailure::Engine)));
+    assert_eq!(ask("a.x").unwrap(), "n1");
+    for _ in 0..2 {
+        assert_eq!(ask("a.x").unwrap(), "n2");
+        *broken.lock().unwrap() = true;
+        assert!(is_gone(ask("bad.x")));
+        *broken.lock().unwrap() = false;
+        assert_eq!(ask("a.x").unwrap(), "n1");
+    }
+    // One that ended before it got the question.
+    block_on(script.worker.enter()).state = State::Running(mpsc::channel().0);
+    assert!(is_gone(ask("a.x")));
+    assert_eq!(ask("a.x").unwrap(), "n1");
+}
+
+/// The thread is still at the question. Another one would wait behind it, and a logger that
+/// asks on that very thread for ever.
+#[test]
+fn a_thread_that_was_left_with_a_question_gets_no_other() {
+    let text = "function FindProxyForURL(u, h) { return 'DIRECT'; }";
+    let script = PacScript::new(text, LONG).unwrap();
+    let (busy, questions) = mpsc::channel();
+    block_on(script.worker.enter()).state = State::Running(busy);
+    let target = Target::parse("http://a.x/").unwrap();
+    struct Broken;
+    impl straumr_http::Clock for Broken {
+        fn now(&self) -> Instant {
+            crate::testing::monotonic_now()
+        }
+        fn sleep_until(&self, _: Instant) -> straumr_http::Sleep {
+            panic!("a clock of a test")
+        }
+    }
+    let budget = Cutoff::after(Arc::new(Broken), LONG);
+    let asked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        block_on(script.worker.enter()).ask(&target, &budget)
+    }));
+    assert!(asked.is_err());
+    assert_eq!(questions.iter().count(), 1);
+    assert_eq!(script.find_proxy(&target).unwrap(), "DIRECT");
 }
 
 #[test]
@@ -1016,10 +1068,10 @@ fn the_first_candidate_that_is_not_absent_decides() {
         (vec![lease(&at("script").replace("http", "HTTP"))], "script"),
     ] {
         let (budget, runtime) = within(LONG);
-        let reports = Reports::default();
-        let judged = search(candidates, &budget, &runtime, &reports);
+        let (judged, mut events) = gather(|| search(candidates, &budget, &runtime));
+        // The HTTP client has its own to tell of the same.
+        events.retain(|event| matches!(event, Event::ProxyWpadCandidateFailed));
         assert_eq!(verdict(&judged.loaded), expected);
-        let events = reports.into_events();
         if matches!(expected, "absent" | "script") {
             assert!(events.is_empty());
         } else {
@@ -1050,12 +1102,12 @@ fn silence_is_not_absence() {
     let within = || Cutoff::after(Arc::clone(&runtime.clock), LONG);
     let budget = within();
     let candidates = ["silent", "script"].map(|path| Ok(guess(at(path))));
-    let judged = search(candidates, &budget, &runtime, &Reports::default());
+    let judged = search(candidates, &budget, &runtime);
     assert_eq!(verdict(&judged.loaded), "Http(TotalTimeout)");
     // Also at the end of a redirect.
     {
         let candidates = [Ok(guess(at("to-silent")))];
-        let judged = search(candidates, &within(), &runtime, &Reports::default());
+        let judged = search(candidates, &within(), &runtime);
         assert_eq!(
             verdict(&judged.loaded),
             "Http(TotalTimeout) after a redirect"
@@ -1064,7 +1116,7 @@ fn silence_is_not_absence() {
     // Nor is it a verdict on an address that no time was left for.
     let next = [Ok(guess(at("script")))];
     assert_eq!(
-        verdict(&search(next, &budget, &runtime, &Reports::default()).loaded),
+        verdict(&search(next, &budget, &runtime).loaded),
         "Fetch(Deadline)"
     );
 }
@@ -1096,7 +1148,7 @@ fn time_that_ends_after_the_last_candidate_changes_nothing() {
         }
         next
     });
-    let judged = search(candidates, &budget, &runtime, &Reports::default());
+    let judged = search(candidates, &budget, &runtime);
     assert_eq!(verdict(&judged.loaded), "absent");
     assert!(budget.expired());
 }

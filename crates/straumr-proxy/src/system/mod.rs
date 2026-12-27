@@ -148,8 +148,8 @@ impl SystemSettings {
     /// leaves it to a thread to kill what still runs. What the system itself
     /// holds up, such as a file or the start of a program on a server that is
     /// gone, keeps that thread until the system lets go of it, and only then is
-    /// such a program killed. Reporting helper events synchronously after the
-    /// read can delay the return. In a [`SettingsSource::reader`](crate::SettingsSource::reader)
+    /// such a program killed. The events of the read are reported after it, which
+    /// can delay the return. In a [`SettingsSource::reader`](crate::SettingsSource::reader)
     /// they are left to the resolver. Only so many reads and programs can be under way
     /// in a process, these included. One more fails at once. The query on
     /// Windows cannot be cut short.
@@ -161,6 +161,9 @@ impl SystemSettings {
     /// overrides, as they do in a resolver without a
     /// [`helper_environment`](crate::ResolverBuilder::helper_environment).
     pub fn read(end: &Cutoff) -> Result<Option<Self>> {
+        crate::work::told_after(|| Self::read_now(end))
+    }
+    fn read_now(end: &Cutoff) -> Result<Option<Self>> {
         #[cfg(windows)]
         {
             let _ = end;
@@ -173,10 +176,7 @@ impl SystemSettings {
         #[cfg(all(unix, not(target_os = "macos")))]
         {
             let vars = posix::DesktopEnvironment::from_vars(std::env::vars_os().collect());
-            let reports = crate::work::Reports::default();
-            let result = posix::read(end, &vars, &HelperEnvironment::default(), &reports);
-            reports.tell();
-            result
+            posix::read(end, &vars, &HelperEnvironment::default())
         }
         #[cfg(not(any(windows, unix)))]
         {

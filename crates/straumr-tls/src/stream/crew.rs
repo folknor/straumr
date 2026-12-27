@@ -310,7 +310,9 @@ impl Reserved {
         work: impl FnOnce() -> T + Send + 'static,
     ) -> T {
         let (promise, outcome) = promise(self.place);
-        self.hand.give(Box::new(move || promise.fulfil(work)));
+        // The thread is anybody's. Only this job has its events where the handshake has them.
+        let job = straumr_diagnostics::carry(move || promise.fulfil(work));
+        self.hand.give(Box::new(job));
         outcome.wait().await
     }
 }
@@ -698,6 +700,27 @@ mod tests {
             assert_eq!(counts(checks), (0, 0));
             let polled = catch_unwind(AssertUnwindSafe(|| waits.as_mut().poll(&mut cx)));
             assert_eq!(polled.unwrap_err().downcast_ref(), Some(&"the job"));
+        });
+    }
+
+    /// The thread was there before, and began for somebody else.
+    #[test]
+    fn a_job_tells_where_its_handshake_does() {
+        use straumr_diagnostics::gather;
+        watched(patience(), || {
+            let crew: &'static Crew = Box::leak(Box::new(Crew::new(patience())));
+            let run = |index| {
+                let reserved = Reserved {
+                    hand: crew.reserve().unwrap(),
+                    place: None,
+                };
+                let job = move || report!(Event::TlsBundledRootsSkipped { count: index });
+                let ((), events) = gather(|| block_on(reserved.run(job)));
+                assert_eq!(events, [Event::TlsBundledRootsSkipped { count: index }]);
+                eventually("an idle thread", || crew.idle().len() == 1);
+                crew.idle()[0].thread
+            };
+            assert_eq!(run(1), run(2));
         });
     }
 

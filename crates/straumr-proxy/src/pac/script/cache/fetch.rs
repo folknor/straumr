@@ -1,7 +1,6 @@
 //! Fetching named and discovered scripts on platforms without native PAC.
 use super::super::ENTRY_POINT;
 use super::{Cause, Judged, Loaded, Runtime, ScriptFailure, limits, load_text, own_error, ran_out};
-use crate::work::Reports;
 use crate::{
     Error, FileFailure, PacFetchFailure, PacUnreachable, WpadCandidate,
     aside::{aside, bounded::read_within},
@@ -24,14 +23,9 @@ static FILE_READS: async_lock::Semaphore = async_lock::Semaphore::new(limits::fe
 
 /// Somebody said that the script is there: the settings, the application or
 /// the lease of this network.
-pub(super) fn load_named(
-    url: &str,
-    budget: &Cutoff,
-    runtime: &Runtime,
-    reports: &Reports,
-) -> Loaded {
+pub(super) fn load_named(url: &str, budget: &Cutoff, runtime: &Runtime) -> Loaded {
     match fetch(url, budget) {
-        Ok(document) => load_text(&decode(document.bytes), budget, runtime, reports),
+        Ok(document) => load_text(&decode(document.bytes), budget, runtime),
         Err(failure) => failure.into(),
     }
 }
@@ -46,7 +40,6 @@ pub(super) fn search(
     candidates: impl IntoIterator<Item = wpad::Found>,
     budget: &Cutoff,
     runtime: &Runtime,
-    reports: &Reports,
 ) -> Judged {
     for found in candidates {
         let (candidate, loaded) = match found {
@@ -56,8 +49,8 @@ pub(super) fn search(
                     WpadCandidate::Lease { .. } if !wpad::fetchable(&url) => {
                         Loaded::failed(Cause::Fetch(PacFetchFailure::Location))
                     }
-                    WpadCandidate::Lease { .. } => load_named(&url, budget, runtime, reports),
-                    WpadCandidate::Guess { .. } => load_guessed(&url, budget, runtime, reports),
+                    WpadCandidate::Lease { .. } => load_named(&url, budget, runtime),
+                    WpadCandidate::Guess { .. } => load_guessed(&url, budget, runtime),
                 };
                 (Some(at), loaded)
             }
@@ -66,7 +59,7 @@ pub(super) fn search(
             Loaded::Absent | Loaded::Unreachable(_) => continue,
             Loaded::Script(_) => {}
             Loaded::Failed(_) | Loaded::Hurried(_) => {
-                reports.push(straumr_diagnostics::Event::ProxyWpadCandidateFailed);
+                straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyWpadCandidateFailed);
             }
         }
         return Judged { candidate, loaded };
@@ -81,7 +74,7 @@ pub(super) fn search(
 /// nothing to do with one. `Absent` if it says so, or gives something
 /// else, also at the end of a redirect: a host that takes every name sends
 /// everybody to its front page.
-fn load_guessed(url: &str, budget: &Cutoff, runtime: &Runtime, reports: &Reports) -> Loaded {
+fn load_guessed(url: &str, budget: &Cutoff, runtime: &Runtime) -> Loaded {
     use straumr_http::StatusCode;
     let document = match fetch(url, budget) {
         Ok(document) => document,
@@ -100,7 +93,7 @@ fn load_guessed(url: &str, budget: &Cutoff, runtime: &Runtime, reports: &Reports
         Err(failure) => return failure.into(),
     };
     let text = decode(document.bytes);
-    match load_text(&text, budget, runtime, reports) {
+    match load_text(&text, budget, runtime) {
         // `OK` runs and throws, and a typo makes a script no JavaScript, so
         // neither says which one is a script. The name of its function does.
         // What is missed is a broken script that nowhere spells that name.

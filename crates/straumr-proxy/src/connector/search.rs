@@ -108,8 +108,8 @@ impl Running<'_> {
         let is_down = match evidence {
             Evidence::Failed => seen.down.failed(seen.proxy, seen.reader),
             Evidence::Silent(waited) => {
-                let before = *seen.before.lock();
-                seen.down.silent(seen.proxy, seen.reader, before, waited)
+                let wait = seen.wait.lock().take();
+                wait.is_some_and(|wait| wait.silent(seen.reader, waited))
             }
             Evidence::Nothing | Evidence::Unanswered(_) => false,
         };

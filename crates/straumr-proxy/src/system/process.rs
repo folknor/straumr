@@ -17,7 +17,7 @@ use std::{
 
 use super::HelperEnvironment;
 use straumr_crypto::Zeroizing;
-use straumr_diagnostics::{Event, ProxyHelperQuery};
+use straumr_diagnostics::{Event, ProxyHelperQuery, report};
 use straumr_http::Cutoff;
 
 static READERS: async_lock::Semaphore = async_lock::Semaphore::new(helper::READERS);
@@ -104,19 +104,18 @@ fn command(environment: &HelperEnvironment, name: &str, args: &[&str], end: &Cut
 /// says that one was taken for it, so this reports it. Check this before decoding any
 /// partial output of an unsuccessful program.
 pub(crate) fn classify(
-    reports: &crate::work::Reports,
     query: ProxyHelperQuery,
     done: Output,
     nothing: impl FnOnce(i32) -> bool,
 ) -> Result<Option<Zeroizing<String>>, Failure> {
     let Some((out, status)) = done? else {
-        reports.push(Event::ProxyHelperMissing { query });
+        report!(Event::ProxyHelperMissing { query });
         return Ok(None);
     };
     match status.code() {
         Some(0) => {}
         Some(code) if nothing(code) => {
-            reports.push(Event::ProxyHelperFailed { query, code });
+            report!(Event::ProxyHelperFailed { query, code });
             return Ok(None);
         }
         code => return Err(Failure::Exit(code)),
@@ -280,12 +279,7 @@ mod tests {
     fn run_at(name: &str, args: &[&str], end: &Cutoff) -> Ran {
         let environment = HelperEnvironment::default();
         let done = command(&environment, name, args, end);
-        classify(
-            &Default::default(),
-            ProxyHelperQuery::GnomeSettings,
-            done,
-            |_| true,
-        )
+        classify(ProxyHelperQuery::GnomeSettings, done, |_| true)
     }
 
     /// Nothing of this process reaches a helper then, the program is found by the
@@ -327,14 +321,9 @@ mod tests {
             )
             .unwrap();
             let done = command(&environment, "straumr-helper", &[], &end);
-            classify(
-                &Default::default(),
-                ProxyHelperQuery::GnomeSettings,
-                done,
-                |_| false,
-            )
-            .unwrap()
-            .map(|said| said.trim_end().to_owned())
+            classify(ProxyHelperQuery::GnomeSettings, done, |_| false)
+                .unwrap()
+                .map(|said| said.trim_end().to_owned())
         };
         for (path, expected) in [
             (format!("{}:{}", at("one"), at("two")), Some("first")),
@@ -379,12 +368,7 @@ mod tests {
             let end = Cutoff::after(Arc::new(SystemClock), long);
             let environment = HelperEnvironment::default();
             let done = command(&environment, "sh", &["-c", script], &end);
-            let result = classify(
-                &Default::default(),
-                ProxyHelperQuery::GnomeSettings,
-                done,
-                |code| code == 1,
-            );
+            let result = classify(ProxyHelperQuery::GnomeSettings, done, |code| code == 1);
             assert!(matches!(result, Err(Failure::Exit(c)) if c == code));
         }
         assert!(run("sh", &["-c", "kill -9 $$"], long).is_err());
