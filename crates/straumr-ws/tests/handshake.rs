@@ -753,7 +753,7 @@ fn test_server_extension_offers_declined() {
 fn test_client_verify_unoffered_extension_refused() {
     let client = straumr_ws::ClientHandshake::with_nonce(*b"the sample nonce");
     // Nothing was offered, so not even an empty field may come back.
-    for accepted in [&b"permessage-deflate"[..], b"x-unknown; a=1", b"", b" , "] {
+    for accepted in [&b"permessage-deflate"[..], b"x-unknown; a=1", b"", b", ,"] {
         let fields: [(&str, &[u8]); 4] = [
             ("Upgrade", b"websocket"),
             ("Connection", b"Upgrade"),
@@ -764,6 +764,47 @@ fn test_client_verify_unoffered_extension_refused() {
             client.verify(straumr_http_core::status::SWITCHING_PROTOCOLS, fields),
             Err(straumr_ws::ResponseRejected::UnexpectedExtension)
         );
+    }
+}
+
+/// An HTTP layer gives the value without the whitespace around it. That is one rule for
+/// every field of either head, whatever the field is.
+#[test]
+fn fields_given_as_parts_have_no_whitespace_around_their_values() {
+    let client = ClientHandshake::with_nonce(*b"the sample nonce");
+    let answer: Vec<(&str, &[u8])> = vec![
+        ("Upgrade", b"websocket"),
+        ("Connection", b"Upgrade"),
+        ("Sec-WebSocket-Accept", b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+        ("Sec-WebSocket-Extensions", b","),
+    ];
+    let refused = PeerError::InvalidHeaderValue;
+    for (before, after) in [(" ", ""), ("", "\t")] {
+        let pad = |fields: &[(&'static str, &[u8])], at: usize| {
+            let (name, value) = fields[at];
+            (name, [before.as_bytes(), value, after.as_bytes()].concat())
+        };
+        for at in 0..answer.len() {
+            let (name, value) = pad(&answer, at);
+            let mut fields = answer.clone();
+            fields[at] = (name, &value);
+            assert_eq!(
+                client.verify(straumr_http_core::status::SWITCHING_PROTOCOLS, fields),
+                Err(ResponseRejected::HttpHead(refused)),
+                "{name}"
+            );
+        }
+        let request = base_fields();
+        for at in 0..request.len() {
+            let (name, value) = pad(&request, at);
+            let mut fields: Vec<(&str, &[u8])> = request.clone();
+            fields[at] = (name, &value);
+            assert_eq!(
+                ServerHandshake::from_request(&straumr_ws::Method::GET, "/", fields),
+                Err(RequestRefusal::HttpHead(refused)),
+                "{name}"
+            );
+        }
     }
 }
 

@@ -1,104 +1,66 @@
-//! Adapter for HTTP layers that expose individual fields instead of a raw
-//! buffer. Build the validated spans directly as we copy the components.
+//! Heads put together from parts, for a message that did not come as HTTP/1.1
+//! text. They are written out and read by the scanner of the wire, so its rules
+//! and limits hold for them too.
 
-use crate::headers::FieldBlock;
-use crate::{Limits, ParsedRequest, PeerError, fields::check_field_parts};
-#[cfg(feature = "client")]
-use crate::{Method, ParsedResponse};
+use super::scanner::{HeadKind, LineScan, Scan};
+use crate::{Limits, Output, PeerError, fields::check_field_parts, headers::FieldBlock};
 
-/// Scratch storage for interpreting HTTP/1.1 heads supplied as parts.
-/// Field values must already have surrounding HTTP whitespace removed.
-/// Reconstructed heads have the same ceilings as wire heads, 32 MiB and 65,536 fields.
-/// Use a parsed head directly when one is available.
-#[derive(Default)]
-pub struct HeadBuffer {
-    block: FieldBlock,
+struct Bounded {
+    bytes: Vec<u8>,
+    room: usize,
 }
 
-impl HeadBuffer {
-    /// Build a request view, checking the start line, Host and framing as
-    /// for a wire request. The limit covers the complete reconstructed head.
-    ///
-    /// # Errors
-    ///
-    /// Returns an HTTP error on malformed input or budget exhaustion.
-    pub fn request<'h>(
-        &mut self,
-        method: &crate::Method,
-        target: &str,
-        headers: impl IntoIterator<Item = (&'h str, &'h [u8])>,
-        max_bytes: usize,
-    ) -> Result<ParsedRequest<'_>, PeerError> {
-        let start = self.build(
-            &crate::wire::request_line(method.as_str().as_bytes(), target.as_bytes()),
-            headers,
-            max_bytes,
-        )?;
-        ParsedRequest::interpret(
-            &self.block.bytes,
-            start,
-            &self.block.fields,
-            &Limits::new().with_max_body(crate::BodyLimit(u64::MAX)),
-        )
+impl Output for Bounded {
+    fn put(&mut self, part: &[u8]) {
+        let left = self.room - self.bytes.len();
+        self.bytes.extend_from_slice(&part[..part.len().min(left)]);
     }
+}
 
-    /// Build a response view with the framing of the given request method.
-    /// The limit covers the complete reconstructed head.
-    ///
-    /// # Errors
-    ///
-    /// Returns an HTTP error on malformed input or budget exhaustion.
-    #[cfg(feature = "client")]
-    pub fn response<'h>(
-        &mut self,
-        method: Method,
-        status: crate::Status,
-        headers: impl IntoIterator<Item = (&'h str, &'h [u8])>,
-        max_bytes: usize,
-    ) -> Result<ParsedResponse<'_>, PeerError> {
-        let line = format!("HTTP/1.1 {status} ");
-        let start = self.build(&[line.as_bytes()], headers, max_bytes)?;
-        ParsedResponse::interpret(
-            &self.block.bytes,
-            start,
-            &self.block.fields,
-            &Limits::new().with_max_body(crate::BodyLimit(u64::MAX)),
-            method,
-        )
+/// The block of a head with this start line, given without its CRLF, and the length
+/// of that line. The caller has made sure that nothing in the line can end it.
+///
+/// A name or value that could do so is refused here, since the scanner would take
+/// what follows for a field of its own. So is whitespace around a value: on the wire
+/// it is no part of the value, and a part is the value alone, as in HTTP/2 and in the
+/// messages made here.
+pub(crate) fn build<'f>(
+    start_line: &[&[u8]],
+    fields: impl IntoIterator<Item = (&'f str, &'f [u8])>,
+    limits: &Limits,
+    kind: HeadKind,
+) -> Result<(FieldBlock, usize), PeerError> {
+    let most = if kind == HeadKind::Bounded {
+        limits.max_head_bytes()
+    } else {
+        limits.max_start_line() + limits.max_header_bytes()
+    };
+    let mut out = Bounded {
+        bytes: Vec::new(),
+        // One byte over the budget is enough for the scanner to refuse it, by
+        // the limit that is broken first.
+        room: most + 1,
+    };
+    for part in start_line {
+        out.put(part);
     }
+    out.put(b"\r\n");
+    let mut fields = fields.into_iter();
+    while out.bytes.len() < out.room
+        && let Some((name, value)) = fields.next()
+    {
+        check_field_parts(name, value)?;
+        crate::wire::write_field(&mut out, name, value);
+    }
+    out.put(b"\r\n");
 
-    /// Returns the length of the start line without its CRLF.
-    fn build<'h>(
-        &mut self,
-        line: &[&[u8]],
-        headers: impl IntoIterator<Item = (&'h str, &'h [u8])>,
-        max_bytes: usize,
-    ) -> Result<usize, PeerError> {
-        self.block.clear();
-        // Keep all offsets representable, including the terminating CRLF.
-        let limit = max_bytes.min(2 * crate::limits::HARD_CAP);
-        for part in line {
-            if part.len() > limit - self.block.bytes.len() {
-                return Err(PeerError::HeadersTooLarge);
-            }
-            self.block.bytes.extend_from_slice(part);
-        }
-        let end = self.block.bytes.len();
-        if limit - end < 4 {
-            return Err(PeerError::HeadersTooLarge);
-        }
-        self.block.bytes.extend_from_slice(b"\r\n");
-        for (name, value) in headers {
-            check_field_parts(name, value)?;
-            // The index of the fields can take more room than they do.
-            if self.block.fields.len() >= crate::limits::MAX_FIELDS {
-                return Err(PeerError::TooManyHeaders);
-            }
-            self.block
-                .push(name, value, limit - 2)
-                .map_err(|_| PeerError::HeadersTooLarge)?;
-        }
-        self.block.bytes.extend_from_slice(b"\r\n");
-        Ok(end)
+    let bytes = out.bytes;
+    let mut lines = LineScan::new();
+    let mut fields = Vec::new();
+    match lines.advance(&bytes, limits, kind, &mut fields)? {
+        Scan::Done(len) if len == bytes.len() => {}
+        // Only a head that was cut off can be anything else.
+        _ => return Err(PeerError::HeadersTooLarge),
     }
+    Ok((FieldBlock { bytes, fields }, lines.start_line()))
 }

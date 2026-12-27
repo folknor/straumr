@@ -5,6 +5,7 @@
 #![allow(unused_results)]
 
 use super::*;
+use std::time::Duration;
 
 fn sid(n: u32) -> StreamId {
     StreamId::new(n).unwrap()
@@ -69,9 +70,16 @@ enum S {
 }
 
 fn drain_client(c: &mut ClientConn) -> Vec<C> {
+    drain_client_at(c, None)
+}
+fn drain_client_at(c: &mut ClientConn, now: Option<Instant>) -> Vec<C> {
     let mut out = vec![];
     loop {
-        match c.poll() {
+        let event = match now {
+            Some(now) => c.poll_at(now),
+            None => c.poll(),
+        };
+        match event {
             Ok(Some(e)) => out.push(match e {
                 Event::Response {
                     stream,
@@ -1499,7 +1507,7 @@ fn to_server(c: &mut ClientConn, s: &mut ServerConn) {
     drain_server(s);
 }
 /// Moves all the server's output into the client; returns the body bytes.
-fn to_client(s: &mut ServerConn, c: &mut ClientConn) -> usize {
+fn to_client(s: &mut ServerConn, c: &mut ClientConn, now: Option<Instant>) -> usize {
     let mut body = 0;
     loop {
         let out = s.output().to_vec();
@@ -1508,7 +1516,7 @@ fn to_client(s: &mut ServerConn, c: &mut ClientConn) -> usize {
         }
         let n = c.feed(&out);
         s.consume_output(n);
-        for e in drain_client(c) {
+        for e in drain_client_at(c, now) {
             match e {
                 C::Data { data, .. } => body += data.len(),
                 C::Error(e) => panic!("{e:?}"),
@@ -1555,11 +1563,9 @@ fn a_no_error_reset_before_the_end_is_not_a_clean_end() {
 
 #[test]
 fn adaptive_window_keeps_growing_across_samples() {
-    use std::time::{Duration, Instant};
-    let mut c = ClientConn::new(Config::new().stream_window(65_535).adaptive_window(true));
+    let mut c = ClientConn::new(Config::new().stream_window(65_535));
     let mut s = ServerConn::new(Config::new().max_output(1 << 26));
     let mut now = Instant::now();
-    c.set_time(now);
     pump(&mut c, &mut s);
     let stream = c.send_request(&get("/big"), true).unwrap();
     to_server(&mut c, &mut s);
@@ -1574,13 +1580,11 @@ fn adaptive_window_keeps_growing_across_samples() {
         // One round trip: the server fills what window it has, the client
         // reads it and pings, and the answer comes back 100 ms later.
         now += Duration::from_secs(11);
-        c.set_time(now);
         while s.send_data(stream, &chunk, false).unwrap() > 0 {}
-        per_trip.push(to_client(&mut s, &mut c));
+        per_trip.push(to_client(&mut s, &mut c, Some(now)));
         to_server(&mut c, &mut s);
         now += Duration::from_millis(100);
-        c.set_time(now);
-        to_client(&mut s, &mut c);
+        to_client(&mut s, &mut c, Some(now));
         to_server(&mut c, &mut s);
         windows.push(c.config.stream_window);
     }
@@ -1595,10 +1599,9 @@ fn adaptive_window_keeps_growing_across_samples() {
         "{per_trip:?}"
     );
 
-    // Off, nothing pings and nothing grows.
+    // Without the time nothing pings and nothing grows.
     let mut c = ClientConn::new(Config::new().stream_window(65_535));
     let mut s = ServerConn::new(Config::new());
-    c.set_time(now);
     pump(&mut c, &mut s);
     let stream = c.send_request(&get("/big"), true).unwrap();
     to_server(&mut c, &mut s);
@@ -1607,7 +1610,7 @@ fn adaptive_window_keeps_growing_across_samples() {
         Ok(ResponsePlan::Body)
     );
     while s.send_data(stream, &chunk, false).unwrap() > 0 {}
-    to_client(&mut s, &mut c);
+    to_client(&mut s, &mut c, None);
     assert!(!c.output().windows(8).any(|w| w == BDP_PING));
     assert_eq!(c.config.stream_window, 65_535);
 }
@@ -2153,16 +2156,10 @@ fn settings_must_be_legal_at_each_step() {
 
 #[test]
 fn adaptive_window_grows_when_the_connection_limits_the_stream() {
-    use std::time::{Duration, Instant};
-
-    let config = Config::new()
-        .connection_window(65_535)
-        .adaptive_window(true)
-        .auto_release(true);
+    let config = Config::new().connection_window(65_535).auto_release(true);
     let mut c = ClientConn::new(config);
     let mut s = ServerConn::new(Config::new());
     let now = Instant::now();
-    c.set_time(now);
     pump(&mut c, &mut s);
     let stream = c.send_request(&get("/big"), true).unwrap();
     to_server(&mut c, &mut s);
@@ -2171,13 +2168,136 @@ fn adaptive_window_grows_when_the_connection_limits_the_stream() {
         Ok(ResponsePlan::Body)
     );
     assert_eq!(s.send_data(stream, &vec![7; 100_000], false), Ok(65_535));
-    assert_eq!(to_client(&mut s, &mut c), 65_535);
+    assert_eq!(to_client(&mut s, &mut c, Some(now)), 65_535);
     to_server(&mut c, &mut s);
-    c.set_time(now + Duration::from_millis(100));
-    to_client(&mut s, &mut c);
+    to_client(&mut s, &mut c, Some(now + Duration::from_millis(100)));
     to_server(&mut c, &mut s);
     assert_eq!(s.connection_send_window(), 2 * 65_535);
     assert_eq!(s.stream_send_window(stream), 256 * 1024 - 65_535);
+}
+
+/// An answer of which nobody knows when it came says nothing about the round trip. It is
+/// ours all the same, so it costs the peer nothing, and it does not keep the next sample
+/// from beginning.
+#[test]
+fn a_sample_whose_answer_has_no_time_is_dropped() {
+    let config = Config::new().stream_window(65_535).auto_release(true);
+    let mut c = ClientConn::new(config);
+    let mut s = ServerConn::new(Config::new());
+    let now = Instant::now();
+    pump(&mut c, &mut s);
+    // From here on a control frame that is not paid for would end the connection.
+    c.config = c.config.control_budget(0, 0);
+    c.ledger = Ledger::new(&c.config);
+    let stream = c.send_request(&get("/big"), true).unwrap();
+    to_server(&mut c, &mut s);
+    let head = s.send_headers(stream, crate::status::OK, &[], false);
+    assert_eq!(head, Ok(ResponsePlan::Body));
+    let pings = |c: &ClientConn| c.output().windows(8).filter(|w| *w == BDP_PING).count();
+    // Two full frames are half a window, so the credit for them is all given back.
+    let body = vec![7; 45_000];
+    for (sent, pinged, answered, window) in [
+        (32_768, Some(now), None, 65_535),
+        (32_768, None, None, 65_535),
+        (
+            45_000,
+            Some(now),
+            Some(now + Duration::from_millis(100)),
+            90_000,
+        ),
+    ] {
+        assert_eq!(s.send_data(stream, &body[..sent], false), Ok(sent));
+        assert_eq!(to_client(&mut s, &mut c, pinged), sent);
+        assert_eq!(pings(&c), usize::from(pinged.is_some()));
+        to_server(&mut c, &mut s);
+        to_client(&mut s, &mut c, answered);
+        assert_eq!(c.config.stream_window, window);
+        to_server(&mut c, &mut s);
+    }
+}
+
+/// What has begun and is not whole is told of at every cut, and by the stream that it
+/// belongs to.
+#[test]
+fn what_is_arriving_is_told_with_its_stream() {
+    use Receiving::{Data, Fields};
+    let (one, three) = (sid(1), sid(3));
+    let frames: [(&[u8], [Option<Receiving>; 3]); 9] = {
+        let fields = |block, stream| Some(Fields { block, stream });
+        let data = Some(Data { stream: one });
+        // Before the stream is known, with the frame header, and once the frame is whole.
+        [
+            // Fields in three frames, the last of them empty.
+            (
+                &[0, 0, 1, 1, 0, 0, 0, 0, 1, 0x88],
+                [fields(0, None), fields(0, Some(one)), fields(0, Some(one))],
+            ),
+            (
+                &[0, 0, 1, 9, 0, 0, 0, 0, 1, 0x90],
+                [fields(0, Some(one)); 3],
+            ),
+            (
+                &[0, 0, 0, 9, 4, 0, 0, 0, 1],
+                [fields(0, Some(one)), None, None],
+            ),
+            // Those of another stream, padded.
+            (
+                &[0, 0, 4, 1, 12, 0x80, 0, 0, 3, 2, 0x88, 0, 0],
+                [fields(1, None), fields(1, Some(three)), None],
+            ),
+            (
+                &[0, 0, 4, 0, 8, 0, 0, 0, 1, 2, b'a', 0, 0],
+                [None, data, None],
+            ),
+            (&[0, 0, 0, 0, 0, 0, 0, 0, 1], [None; 3]),
+            (&[0, 0, 4, 8, 0, 0, 0, 0, 1, 0, 0, 0, 1], [None; 3]),
+            // Trailers.
+            (
+                &[0, 0, 1, 1, 5, 0, 0, 0, 1, 0x90],
+                [fields(2, None), fields(2, Some(one)), None],
+            ),
+            (&[0, 0, 0, 0, 1, 0, 0, 0, 3], [None; 3]),
+        ]
+    };
+    let mut c = ClientConn::new(Config::new());
+    c.send_request(&get("/"), true).unwrap();
+    c.send_request(&get("/"), true).unwrap();
+    c.feed(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
+    let mut before = None;
+    drain_client(&mut c);
+    for (frame, [typed, known, whole]) in frames {
+        for (at, byte) in frame.iter().enumerate() {
+            c.feed(&[*byte]);
+            assert!(
+                !drain_client(&mut c)
+                    .iter()
+                    .any(|e| matches!(e, C::Error(_)))
+            );
+            let expected = match at + 1 {
+                n if n == frame.len() => whole,
+                ..4 => before,
+                4..9 => typed,
+                _ => known,
+            };
+            assert_eq!(c.receiving(), expected, "{frame:?} {at}");
+        }
+        before = whole;
+    }
+
+    // A block stays that of its stream, whatever the peer puts into it, and there is
+    // nothing to wait for once the connection has failed over that.
+    let mut c = ClientConn::new(Config::new());
+    c.send_request(&get("/"), true).unwrap();
+    c.send_request(&get("/"), true).unwrap();
+    c.feed(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
+    c.feed(&[0, 0, 1, 1, 0, 0, 0, 0, 1, 0x88]);
+    c.feed(&[0, 0, 1, 9, 4, 0, 0, 0, 3]);
+    drain_client(&mut c);
+    let stream = Some(one);
+    assert_eq!(c.receiving(), Some(Fields { block: 0, stream }));
+    c.feed(&[0x88]);
+    assert!(matches!(drain_client(&mut c)[..], [C::Error(_)]));
+    assert_eq!(c.receiving(), None);
 }
 
 // ---- The budgets, each at its last frame that passes and the first that does

@@ -1,6 +1,8 @@
 //! Incremental and component-based parsers share HTTP/1 interpretation.
 
-use straumr_http_core::{BodyFraming, HeadBuffer, Parsed, PeerError, UpgradeHeadScan};
+use straumr_http_core::{
+    BodyFraming, Limits, Method, OwnedRequestHead, Parsed, PeerError, UpgradeHeadScan,
+};
 
 #[test]
 fn upgrade_offers_are_product_tokens() {
@@ -88,7 +90,7 @@ fn bytewise_scanning_keeps_fields_across_spill() {
 
 #[test]
 fn components_cannot_inject_lines_or_hide_fields() {
-    let mut buffer = HeadBuffer::default();
+    let limits = Limits::ceilings();
     for extra in [
         ("X", &b"x\r\nHost: y"[..]),
         ("X ", b"value"),
@@ -98,35 +100,21 @@ fn components_cannot_inject_lines_or_hide_fields() {
         ("Content-Length", b"0, 0"),
     ] {
         assert!(
-            buffer
-                .request(
-                    &straumr_http_core::Method::GET,
-                    "/",
-                    [("Host", &b"x"[..]), extra],
-                    100
-                )
+            OwnedRequestHead::build(&Method::GET, "/", [("Host", &b"x"[..]), extra], &limits)
                 .is_err()
         );
     }
     for target in ["/bad%2", "/x HTTP/1.1\r\nHost: y", "/x#frag"] {
         assert_eq!(
-            buffer
-                .request(
-                    &straumr_http_core::Method::GET,
-                    target,
-                    [("Host", &b"x"[..])],
-                    100
-                )
-                .unwrap_err(),
-            PeerError::InvalidTarget
+            OwnedRequestHead::build(&Method::GET, target, [("Host", &b"x"[..])], &limits),
+            Err(PeerError::InvalidTarget)
         );
     }
     let fields = [("Host", &b"x"[..]), ("Content-Length", b"00")];
     let wire = b"GET / HTTP/1.1\r\nHost: x\r\nContent-Length: 00\r\n\r\n";
-    let parsed = buffer
-        .request(&straumr_http_core::Method::GET, "/", fields, wire.len())
-        .unwrap();
-    let request = parsed.view();
+    let bounded = |bytes| limits.try_with_max_head_bytes(bytes).unwrap();
+    let head = OwnedRequestHead::build(&Method::GET, "/", fields, &bounded(wire.len())).unwrap();
+    let request = head.view();
     assert_eq!(request.raw().bytes(), wire);
     assert_eq!(request.framing(), BodyFraming::None);
     assert_eq!(
@@ -134,17 +122,14 @@ fn components_cannot_inject_lines_or_hide_fields() {
         fields
     );
     assert_eq!(
-        buffer
-            .request(&straumr_http_core::Method::GET, "/", fields, wire.len() - 1)
-            .unwrap_err(),
-        PeerError::HeadersTooLarge
+        OwnedRequestHead::build(&Method::GET, "/", fields, &bounded(wire.len() - 1)),
+        Err(PeerError::HeadersTooLarge)
     );
 }
 
 #[cfg(feature = "client")]
 #[test]
 fn response_status_line_and_empty_fields() {
-    use straumr_http_core::Method;
     for (line, status) in [
         ("HTTP/1.1 101 Switching Protocols", 101),
         ("HTTP/1.1 404", 404),

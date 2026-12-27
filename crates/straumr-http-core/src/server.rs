@@ -1421,9 +1421,7 @@ impl ServerConn {
             _ if kind != ResponseKind::Body => BodyPlan::None,
             OutgoingBody::Empty | OutgoingBody::Full(0) => BodyPlan::None,
             OutgoingBody::Full(_) => BodyPlan::Raw,
-            OutgoingBody::Length(_) | OutgoingBody::Chunked => {
-                BodyPlan::Stream(BodyToken::issue()?)
-            }
+            OutgoingBody::Length(_) | OutgoingBody::Chunked => BodyPlan::Stream(BodyToken::issue()),
         };
         Ok(HeadPlan {
             version,
@@ -2248,7 +2246,7 @@ mod tests {
     #[test]
     fn test_state_errors() {
         let mut conn = ServerConn::new();
-        let token = BodyToken::issue().unwrap();
+        let token = BodyToken::issue();
         let mut out = Vec::new();
         assert!(matches!(
             conn.respond(&Response::new(crate::FinalStatus::OK), &mut out),

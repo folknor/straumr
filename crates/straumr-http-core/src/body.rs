@@ -19,28 +19,14 @@ pub struct BodyToken(u64);
 
 impl BodyToken {
     // A connection can move, be reset, or be replaced by another with
-    // the same request count. Issue IDs only for streamed bodies and
-    // refuse exhaustion before writing the head. Never recycle an ID.
-    pub(crate) fn issue() -> Result<Self, UsageError> {
-        const EXHAUSTED: UsageError =
-            UsageError::InvalidState(crate::InvalidState::BodyTokenExhausted);
-        #[cfg(target_has_atomic = "64")]
-        {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-                .map(Self)
-                .map_err(|_| EXHAUSTED)
-        }
-        #[cfg(not(target_has_atomic = "64"))]
-        {
-            use straumr_base::Lock;
-            static NEXT: Lock<u64> = Lock::new(0);
-            let mut next = NEXT.lock();
-            let token = Self(*next);
-            *next = next.checked_add(1).ok_or(EXHAUSTED)?;
-            Ok(token)
-        }
+    // the same request count, so the numbers are those of the process. That
+    // none comes twice rests on their count alone: at one body per nanosecond
+    // they last for more than 500 years. A check for the end would be an error
+    // that nobody can meet and every caller has to pass on.
+    pub(crate) fn issue() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
     }
 }
 

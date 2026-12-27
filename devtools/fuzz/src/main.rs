@@ -19,7 +19,7 @@ mod readers;
 mod tree;
 mod x509;
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use straumr_crypto::der::{self, Oid, OidBuf, Reader};
 use straumr_fuzz_engine::{Marks, Seed, Target};
@@ -130,7 +130,10 @@ fn hpack(data: &[u8], marks: &mut Marks) {
     }
 }
 
-use straumr_http_core::h2::{ErrorCode, frame::StreamId};
+use straumr_http_core::h2::{
+    ErrorCode,
+    frame::{self, StreamId},
+};
 
 // Keep control bytes off the wire so a mutation can change the application's
 // timing without corrupting a frame. Zero drains everything.
@@ -161,12 +164,16 @@ fn pieces(mut rest: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
 }
 
 fn drive(c: &mut ClientConn, data: &[u8], marks: &mut Marks) {
+    // It has to move, or no sample of the round trip can grow a window.
+    let mut now = Instant::now();
+    let mut settled = false;
     for (action, mut piece) in pieces(data) {
+        now += Duration::from_millis(1 + u64::from(action));
         while !piece.is_empty() {
             let n = c.feed(piece);
             piece = &piece[n..];
             loop {
-                match c.poll() {
+                match c.poll_at(now) {
                     Ok(Some(Event::Response { .. })) => marks.reached("response"),
                     Ok(Some(Event::Data { stream, data, .. })) => {
                         let n = data.len();
@@ -180,6 +187,11 @@ fn drive(c: &mut ClientConn, data: &[u8], marks: &mut Marks) {
                     Err(_) => return,
                 }
             }
+            // Only a window that grows makes a client send SETTINGS again.
+            if settled && !c.settings_acked() {
+                marks.reached("grown");
+            }
+            settled = c.settings_acked();
             let id = if action & 32 == 0 { 1 } else { 3 };
             application(c, action, StreamId::new(id).unwrap());
             if n == 0 {
@@ -190,8 +202,8 @@ fn drive(c: &mut ClientConn, data: &[u8], marks: &mut Marks) {
 }
 
 fn h2_client(data: &[u8], marks: &mut Marks) {
-    let mut c = ClientConn::new(conn::Config::new().adaptive_window(true));
-    c.set_time(Instant::now());
+    let small = conn::Config::new().stream_window(frame::INITIAL_WINDOW_SIZE);
+    let mut c = ClientConn::new(small);
     let get = RequestParts {
         method: straumr_http_core::Method::GET,
         scheme: Scheme::Https,
@@ -416,6 +428,8 @@ const H2_WORDS: &[&[u8]] = &[
     b"\x00\x00\x00\x04\x00\x00\x00\x00\x00",
     b"\x00\x00\x00\x04\x01\x00\x00\x00\x00",
     b"\x00\x00\x08\x06\x00\x00\x00\x00\x00",
+    // The answer to the PING that measures the round trip.
+    b"\x00\x00\x08\x06\x01\x00\x00\x00\x00straum\x00\x02",
     b"\x00\x00\x04\x08\x00\x00\x00\x00\x00",
     b"\x01\x04\x00\x00\x00\x01",
     b"\x00\x00\x09\x01\x05\x00\x00\x00\x01",
@@ -484,9 +498,21 @@ fn h2_script(frames: &[Vec<u8>]) -> Vec<u8> {
 fn h2_responses() -> Vec<Seed> {
     let empty = frame(1, 5, 1, &[0x88]);
     let whole = [frame(1, 4, 3, &[0x88]), frame(0, 1, 3, b"hello")];
+    let block = frame(0, 0, 3, &[0; 16_384]);
+    let large = [
+        frame(4, 1, 0, &[]),
+        frame(1, 4, 3, &[0x88]),
+        block.repeat(3),
+        frame(6, 1, 0, b"straum\x00\x02"),
+    ];
     vec![
         Seed::new("without a body", h2_script(&[empty]), &["response"]),
         Seed::new("with a body", h2_script(&whole), &["response", "data"]),
+        Seed::new(
+            "a window that grows",
+            h2_script(&large),
+            &["response", "data", "grown"],
+        ),
     ]
 }
 

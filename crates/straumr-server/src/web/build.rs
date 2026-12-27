@@ -66,7 +66,8 @@ impl RequestBuilder {
     /// Add a field after those there are, also one of the same name. All that
     /// describe the connection can be given, such as `upgrade`, but for
     /// `content-length` and `transfer-encoding`, which are up to
-    /// [`body`](Self::body).
+    /// [`body`](Self::body). A value with whitespace around it is refused there: on
+    /// a connection that is no part of it.
     pub fn header(mut self, name: &str, value: impl AsRef<[u8]>) -> Self {
         self.fields.push((name.into(), value.as_ref().into()));
         self

@@ -271,7 +271,8 @@ fn check_field(name: &str, value: &[u8], reserved: bool) -> Result<(), UsageErro
     })
 }
 
-/// The parts adapter receives fields after their surrounding OWS was removed.
+/// Checks a field that is given as a name and a value and not as a line. The
+/// whitespace around a value is part of the line, so there must be none.
 pub(crate) fn check_field_parts(name: &str, value: &[u8]) -> Result<(), PeerError> {
     if !is_token(name.as_bytes()) {
         return Err(PeerError::InvalidHeaderName);

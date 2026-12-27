@@ -1,13 +1,14 @@
 //! Borrowed response views and stateless parsing.
 use super::{
     interpret::{ResponseInfo, interpret_response},
+    parts,
     scanner::{Field, HeadKind, LineScan, Scan, SliceSink},
 };
 use crate::{
     BodyFraming, FieldSpan, HeaderValues, Headers, Limits, ListElements, Method, PeerError,
     Persistence, Span, Version,
     forward::{HopByHop, end_to_end},
-    headers::{find_header, header_values},
+    headers::{FieldBlock, find_header, header_values},
     raw::{Parsed, RawHead, head_len},
 };
 use std::fmt;
@@ -365,6 +366,87 @@ impl fmt::Debug for ParsedResponse<'_> {
         fmt::Debug::fmt(&self.view(), f)
     }
 }
+
+/// A response head that owns its bytes, made from a status and fields with
+/// [`build`](Self::build). `Debug` shows it as it does [`ResponseHead`], without
+/// its values.
+///
+/// # Examples
+///
+/// See [`build`](Self::build).
+#[derive(Clone)]
+pub struct OwnedResponseHead {
+    block: FieldBlock,
+    info: ResponseInfo,
+}
+
+impl OwnedResponseHead {
+    /// The head of an HTTP/1.1 response that did not come over a connection, or
+    /// that another HTTP layer has read, from its parts: what
+    /// [`OwnedRequestHead::build`](crate::OwnedRequestHead::build) is for a
+    /// request. The rules and `limits` are those of [`parse_response_head`], with
+    /// `request_method` for how the body is framed. A name or value that would end
+    /// its line early is refused, and so is whitespace around a value.
+    ///
+    /// Nothing is added, and the reason phrase is empty. `fields` is asked for no
+    /// more once the start line and the header section are over their limits
+    /// together.
+    ///
+    /// # Errors
+    ///
+    /// Every error [`parse_response_head`] has for such a head. Which one is
+    /// not specified if there is more than one thing wrong with it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use straumr_http_core::{BodyFraming, Limits, Method, OwnedResponseHead, PeerError, status};
+    ///
+    /// let build = |value: &[u8]| {
+    ///     let fields = [("content-length", value)];
+    ///     OwnedResponseHead::build(Method::GET, status::OK, fields, &Limits::new())
+    /// };
+    /// assert_eq!(build(b"2")?.view().framing(), BodyFraming::Length(2));
+    /// assert_eq!(build(b" 2").unwrap_err(), PeerError::InvalidHeaderValue);
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    pub fn build<'f>(
+        request_method: Method,
+        status: crate::Status,
+        fields: impl IntoIterator<Item = (&'f str, &'f [u8])>,
+        limits: &Limits,
+    ) -> Result<Self, PeerError> {
+        let line = format!("HTTP/1.1 {status} ");
+        let (block, start_line) =
+            parts::build(&[line.as_bytes()], fields, limits, HeadKind::Response)?;
+        let info = ParsedResponse::interpret(
+            &block.bytes,
+            start_line,
+            &block.fields,
+            limits,
+            request_method,
+        )?
+        .info;
+        Ok(Self { block, info })
+    }
+
+    /// A view of the owned head, with every accessor of a borrowed one.
+    ///
+    /// # Examples
+    ///
+    /// See [`build`](Self::build).
+    #[must_use]
+    pub fn view(&self) -> ResponseHead<'_> {
+        ResponseHead::new(&self.block.bytes, &self.block.fields, &self.info)
+    }
+}
+
+impl fmt::Debug for OwnedResponseHead {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.view(), f)
+    }
+}
+
 /// Parses one response head from the start of `input` with the rules of
 /// [`ClientConn`](crate::ClientConn), framed by the method of the request
 /// it answers (a response to `HEAD` has no body; a 2xx to `CONNECT` is a
@@ -566,6 +648,85 @@ mod tests {
             response(b"HTTP/1.1 600").err(),
             Some(PeerError::InvalidStatus)
         );
+    }
+
+    /// What is built is what the parser reads from the same text, or refuses, with
+    /// the limits of a response: the one on a whole head is for requests.
+    #[test]
+    fn a_built_head_is_the_one_the_wire_gives() {
+        let small = Limits::new()
+            .try_with_max_start_line(16)
+            .and_then(|l| l.try_with_max_header_bytes(40))
+            .and_then(|l| l.try_with_max_field_line(30))
+            .and_then(|l| l.try_with_max_headers(3))
+            .and_then(|l| l.try_with_max_head_bytes(24))
+            .unwrap();
+        let long = [b'v'; 40];
+        for limits in [Limits::new(), small] {
+            for method in [Method::GET, Method::HEAD, Method::CONNECT] {
+                for status in [101, 103, 200, 204, 304, 404] {
+                    let status = crate::Status::new(status).unwrap();
+                    for (name, value) in [
+                        ("X", &b""[..]),
+                        ("X", b"\xff \tx"),
+                        ("Content-Length", b"3"),
+                        ("Content-Length", b"x"),
+                        ("Transfer-Encoding", b"chunked"),
+                    ] {
+                        for more in 0..4 {
+                            for length in 0..long.len() {
+                                let mut fields = vec![(name, value), ("L", &long[..length])];
+                                fields.resize(2 + more, ("Y", b""));
+                                let mut wire = format!("HTTP/1.1 {status} \r\n").into_bytes();
+                                for (name, value) in &fields {
+                                    crate::wire::write_field(&mut wire, name, value);
+                                }
+                                wire.extend_from_slice(b"\r\n");
+                                let mut slots = [FieldSpan::default(); 8];
+                                let parsed =
+                                    parse_response_head(&wire, &limits, method.clone(), &mut slots);
+                                let built = OwnedResponseHead::build(
+                                    method.clone(),
+                                    status,
+                                    fields,
+                                    &limits,
+                                );
+                                match (built, parsed) {
+                                    (Ok(built), Ok(Parsed::Complete { head, .. })) => {
+                                        let (built, parsed) = (built.view(), head.view());
+                                        assert_eq!(built.raw().bytes(), wire);
+                                        assert_eq!(built.parts(), parsed.parts());
+                                        assert_eq!(built.reason(), "");
+                                    }
+                                    (built, parsed) => {
+                                        assert_eq!(built.unwrap_err(), parsed.unwrap_err());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn no_part_of_a_built_head_can_become_another() {
+        let build = |name: &str, value: &[u8]| {
+            let fields = [(name, value)];
+            OwnedResponseHead::build(Method::GET, crate::status::OK, fields, &Limits::new())
+                .map(|head| assert_eq!(head.view().headers().len(), 1))
+        };
+        assert_eq!(build("a", b"1\r\nb: 2"), Err(PeerError::BareCr));
+        assert_eq!(build("a: 1\r\nb", b"2"), Err(PeerError::InvalidHeaderName));
+        for padded in [&b" 1"[..], b"1\t", b" "] {
+            assert_eq!(build("a", padded), Err(PeerError::InvalidHeaderValue));
+        }
+        // What yields fields without end is stopped.
+        let endless = std::iter::repeat(("a", &b"1"[..]));
+        let built =
+            OwnedResponseHead::build(Method::GET, crate::status::OK, endless, &Limits::ceilings());
+        assert_eq!(built.unwrap_err(), PeerError::TooManyHeaders);
     }
 
     #[test]

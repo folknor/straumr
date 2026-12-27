@@ -527,13 +527,12 @@ fn write_request(
             crate::InvalidState::ContinueNeedsBody,
         ));
     }
-    // Issue before emitting the head so exhaustion leaves the output intact.
     let upload = if request.body.bytes().is_some() {
         ReqWrite::Sent
     } else if request.expect_continue == Continue::Wait {
-        ReqWrite::WaitingContinue(BodyToken::issue()?, encoder)
+        ReqWrite::WaitingContinue(BodyToken::issue(), encoder)
     } else {
-        ReqWrite::Streaming(BodyToken::issue()?, encoder)
+        ReqWrite::Streaming(BodyToken::issue(), encoder)
     };
     let form = TargetForm::classify(method, request.target().as_bytes());
     let plan = RequestPlan {
@@ -761,9 +760,9 @@ impl ClientConn {
     /// - [`UsageError::InvalidState`] when a request is outstanding and this
     ///   one cannot be pipelined (depth 1, depth full, or not idempotent with
     ///   a full body; see [`can_send`](Self::can_send)), when the connection
-    ///   has reached EOF, closed or upgraded, when body tokens are exhausted,
-    ///   when a `100-continue` expectation has no content, or when
-    ///   [`Request::expect_continue`] is used with a buffered body;
+    ///   has reached EOF, closed or upgraded, when a `100-continue` expectation
+    ///   has no content, or when [`Request::expect_continue`] is used with a
+    ///   buffered body;
     /// - [`UsageError::UnexpectedData`] when response bytes nobody asked for
     ///   are buffered.
     ///

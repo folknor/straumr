@@ -506,7 +506,7 @@ fn late_trailers_of_a_reset_request_leave_the_next_head_its_time() {
     assert_eq!(conn.heads(&mut link, later), deadline(since));
     conn.input = rest[..rest.len() - 1].to_vec();
     conn.digest(&mut link).unwrap();
-    assert!(conn.engine.receiving_head());
+    assert!(conn.block().is_some());
     assert_eq!(conn.heads(&mut link, later), deadline(later));
 }
 
@@ -712,7 +712,7 @@ fn h2_head_budget_ends_when_the_peer_finishes_sending() {
         let mut link = crate::web::drive::memory_link();
         conn.digest(&mut link).unwrap();
         if eof {
-            assert!(conn.engine.receiving_head());
+            assert!(conn.block().is_some());
             conn.end_of_input();
         }
         assert_eq!(conn.heads(&mut link, since), Some(Deadline::NEVER));
@@ -1649,6 +1649,45 @@ fn h2_a_stop_after_eof_sends_the_reply_without_a_probe() {
         };
         assert!(!matches!(frame, Frame::Ping { .. }));
         rest = &rest[len..];
+    }
+}
+
+/// The setting is all it takes: the driver tells the engine the time, that of its clock.
+#[test]
+fn h2_an_adaptive_window_grows_with_an_upload() {
+    let app = App::default();
+    let (info, threads) = (ContextInfo::default(), Threads::shared());
+    for on in [false, true] {
+        let mut conn = Conn::new(Start {
+            app: &app,
+            cfg: clocked(),
+            http2: Http2::default().stream_window(65_535).adaptive_window(on),
+            info: &info,
+            whose: Whose::default(),
+            threads: &threads,
+            input: Vec::new(),
+            since: hand::now(),
+        });
+        let mut link = crate::web::drive::memory_link();
+        let mut client = ClientConn::new(crate::h2::conn::Config::default());
+        let mut trade = |conn: &mut Conn<'_>, client: &mut ClientConn| {
+            conn.input = client.output().to_vec();
+            client.consume_output(usize::MAX);
+            conn.digest(&mut link).unwrap();
+            let said = conn.engine.output().to_vec();
+            conn.engine.consume_output(said.len());
+            assert_eq!(client.feed(&said), said.len());
+            while client.poll().unwrap().is_some() {}
+        };
+        trade(&mut conn, &mut client);
+        let stream = client.send_request(&parts(Method::POST), false).unwrap();
+        let sent = client.send_data(stream, &[0; 50_000], false);
+        assert_eq!(sent, Ok(50_000));
+        trade(&mut conn, &mut client);
+        hand::pass(Duration::from_millis(100));
+        trade(&mut conn, &mut client);
+        let window = if on { 100_000 } else { 65_535 };
+        assert_eq!(client.stream_send_window(stream), window - 50_000);
     }
 }
 

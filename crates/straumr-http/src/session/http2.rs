@@ -2,53 +2,12 @@
 use super::*;
 use straumr_http_core::h2::{
     ErrorCode,
-    conn::{self, Event, PeerGoAway, ResetCause},
-    frame::{FrameHeader, FrameType, HEADER_LEN, flags},
+    conn::{self, Event, PeerGoAway, Receiving, ResetCause},
     hpack::HeaderField,
 };
 
-/// A complete DATA frame or field block produces an exchange event. Until
-/// then, attribute reads to its stream as soon as the frame header identifies
-/// it. Only count bytes accepted by the core, which alone validates the input.
-#[derive(Default)]
-struct Incoming {
-    header: [u8; HEADER_LEN],
-    used: usize,
-    left: usize,
-    stream: Option<StreamId>,
-    continues: bool,
-}
-
-impl Incoming {
-    fn advance(&mut self, mut bytes: &[u8]) {
-        while !bytes.is_empty() {
-            if self.left == 0 {
-                let n = bytes.len().min(HEADER_LEN - self.used);
-                self.header[self.used..self.used + n].copy_from_slice(&bytes[..n]);
-                self.used += n;
-                bytes = &bytes[n..];
-                let Some(header) = FrameHeader::parse(&self.header[..self.used]) else {
-                    return;
-                };
-                self.used = 0;
-                self.left = header.len as usize;
-                let fields = matches!(header.kind, FrameType::HEADERS | FrameType::CONTINUATION);
-                self.continues = fields && header.flags & flags::END_HEADERS == 0;
-                self.stream = (fields || header.kind == FrameType::DATA).then_some(header.stream);
-            }
-            let n = bytes.len().min(self.left);
-            self.left -= n;
-            bytes = &bytes[n..];
-            if self.left == 0 && !self.continues {
-                self.stream = None;
-            }
-        }
-    }
-}
-
 pub(super) struct H2Engine {
     conn: conn::ClientConn,
-    incoming: Incoming,
     limit: usize,
     quiet: Instant,
     ping_timeout: Duration,
@@ -74,11 +33,9 @@ impl H2Engine {
                     )
                     .stream_window(cfg.limits.h2_stream_window)
                     .connection_window(cfg.limits.h2_connection_window)
-                    .adaptive_window(true)
                     .max_interim(cfg.limits.interim)
                     .max_header_list_size(cfg.limits.h2_response_header_list_size),
             ),
-            incoming: Incoming::default(),
             limit: cfg.limits.h2_streams,
             quiet: now,
             ping_timeout: cfg.ping_timeout,
@@ -115,10 +72,7 @@ impl Engine for H2Engine {
             return Err(Error::new(ErrorKind::Truncated));
         }
         self.quiet = now;
-        self.conn.set_time(now);
-        let n = self.conn.feed(bytes);
-        self.incoming.advance(&bytes[..n]);
-        Ok(n)
+        Ok(self.conn.feed(bytes))
     }
 
     fn goaway(&self) -> Option<PeerGoAway> {
@@ -126,7 +80,10 @@ impl Engine for H2Engine {
     }
 
     fn receiving(&self) -> Option<StreamId> {
-        self.incoming.stream
+        match self.conn.receiving()? {
+            Receiving::Fields { stream, .. } => stream,
+            Receiving::Data { stream } => Some(stream),
+        }
     }
 
     fn output(&self) -> &[u8] {
@@ -240,9 +197,10 @@ impl Engine for H2Engine {
     fn poll<'a>(
         &'a mut self,
         _: bool,
+        now: Instant,
         seen: &mut dyn FnMut(StreamId),
     ) -> Result<Step<'a, StreamId>> {
-        let Some(event) = self.conn.poll().map_err(|e| {
+        let Some(event) = self.conn.poll_at(now).map_err(|e| {
             let kind = match e.kind() {
                 conn::ConnErrorKind::HeaderBlockTooLarge => {
                     ErrorKind::Limit(LimitKind::ResponseHeaderList)
@@ -400,23 +358,6 @@ mod tests {
     };
 
     #[test]
-    fn partial_fields_keep_their_stream_across_continuations() {
-        let mut input = Incoming::default();
-        let stream = StreamId::new(3);
-        // Empty SETTINGS followed by the beginning of a field block.
-        input.advance(&[0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 3, 0x88]);
-        assert_eq!(input.stream, stream);
-        for byte in [0, 0, 1, 9, 4, 0, 0, 0, 3] {
-            input.advance(&[byte]);
-            assert_eq!(input.stream, stream);
-        }
-        // The event now accounts for the completed block. A partial
-        // WINDOW_UPDATE on the same stream is not response progress.
-        input.advance(&[0x90, 0, 0, 4, 8, 0, 0, 0, 0, 3, 0]);
-        assert_eq!(input.stream, None);
-    }
-
-    #[test]
     fn client_window_limits_drive_the_initial_frames() {
         let mut cfg = Config::default();
         cfg.limits.h2_stream_window = 65_534;
@@ -484,7 +425,10 @@ mod tests {
         answer[9 + 4] = 1;
         let answered = due + interval;
         assert_eq!(engine.feed(&answer, false, answered).unwrap(), answer.len());
-        while !matches!(engine.poll(false, &mut |_| {}).unwrap(), Step::NeedInput) {}
+        while !matches!(
+            engine.poll(false, answered, &mut |_| {}).unwrap(),
+            Step::NeedInput
+        ) {}
         let next = answered + interval;
         assert_eq!(engine.tick_at(answered).unwrap(), next.into());
         let quiet = engine.output().len();
@@ -657,7 +601,7 @@ mod tests {
                 let n = engine.feed(rest, false, now).unwrap();
                 rest = &rest[n..];
                 loop {
-                    match engine.poll(false, &mut |_| {}).unwrap() {
+                    match engine.poll(false, now, &mut |_| {}).unwrap() {
                         Step::NeedInput => break,
                         // The core's own reset, of an exchange that is over.
                         Step::Exchange(key, _) if seen.iter().any(|(k, _)| *k == key.value()) => {}
@@ -714,7 +658,7 @@ mod tests {
             wire.clear();
             let mut failed = false;
             loop {
-                match engine.poll(false, &mut |_| {}).unwrap() {
+                match engine.poll(false, now, &mut |_| {}).unwrap() {
                     Step::NeedInput => break,
                     Step::Retire(reason) => {
                         assert_eq!(reason, Retirement::Failure);
@@ -734,7 +678,7 @@ mod tests {
         assert_eq!(bad, 201);
         respond(other, b"204", &mut wire);
         assert_eq!(engine.feed(&wire, false, now).unwrap(), wire.len());
-        let step = engine.poll(false, &mut |_| {}).unwrap();
+        let step = engine.poll(false, now, &mut |_| {}).unwrap();
         assert!(matches!(
             step,
             Step::Exchange(of, ExchangeEvent::Head { end: true, .. }) if of == other
@@ -793,7 +737,7 @@ mod tests {
             let n = engine.feed(rest, false, now).unwrap();
             rest = &rest[n..];
             loop {
-                match engine.poll(false, &mut |_| {}).unwrap() {
+                match engine.poll(false, now, &mut |_| {}).unwrap() {
                     Step::NeedInput => break,
                     Step::Exchange(_, ExchangeEvent::Head { headers, .. }) => {
                         length = Some(headers["a"].len());

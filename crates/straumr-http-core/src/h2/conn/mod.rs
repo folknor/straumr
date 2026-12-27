@@ -23,8 +23,8 @@
 //! needs a clock: each weighs what the peer costs against the work it asked
 //! for, or against what it has yet to read. See [`Config`] for the defaults and
 //! what each one costs. The one
-//! clock is opt-in: the [adaptive window](Config::adaptive_window) reads the
-//! time the driver hands to [`set_time`](Connection::set_time).
+//! clock is opt-in: a driver that polls with [`poll_at`](Connection::poll_at)
+//! hands over the time, and gets windows that grow with the connection.
 //!
 //! # Examples
 //!
@@ -94,7 +94,10 @@ mod priority;
 mod response;
 pub use response::ResponseHead;
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    time::Instant,
+};
 
 use crate::{FieldSpan, Limits, Method, OwnedRequestHead, PeerError, method::Kind, redact::Hidden};
 use budget::{Bound, Ledger, Paid};
@@ -146,7 +149,6 @@ pub struct Config {
     max_output: u32,
     auto_release: bool,
     connect_protocol: bool,
-    adaptive_window: bool,
 }
 
 impl Default for Config {
@@ -179,26 +181,7 @@ impl Config {
             max_output: 256 * 1024,
             auto_release: false,
             connect_protocol: false,
-            adaptive_window: false,
         }
-    }
-
-    /// Grows the stream and connection windows toward the measured
-    /// bandwidth-delay product (default off), as hyper does: a single
-    /// stream's throughput is otherwise capped at window / round trip, so
-    /// 64 KiB over 100 ms is 640 KB/s. While body bytes arrive, a `PING`
-    /// measures the round trip; a timed sample matching or exceeding the
-    /// peak bandwidth and reaching 2/3 of the smaller window grows each
-    /// window toward twice the sample size, by a new
-    /// `SETTINGS_INITIAL_WINDOW_SIZE` and a
-    /// connection `WINDOW_UPDATE`, up to 16 MiB. Samples go on as long as
-    /// bytes do, further apart once the estimate holds still. Needs the time
-    /// from [`set_time`](Connection::set_time). Memory: what the application
-    /// leaves unreleased, up to the grown window per stream.
-    #[must_use]
-    pub const fn adaptive_window(mut self, on: bool) -> Self {
-        self.adaptive_window = on;
-        self
     }
 
     /// `SETTINGS_MAX_CONCURRENT_STREAMS` (default 100). A stream holds its
@@ -230,9 +213,10 @@ impl Config {
     /// `SETTINGS_INITIAL_WINDOW_SIZE` (default 256 KiB, at least 65,535 and
     /// at most 2^31 - 1): how much of a request body the peer may send
     /// before the application [releases](ServerConn::release) it. Memory:
-    /// what the application buffers, up to this per stream. With the
-    /// [adaptive window](Self::adaptive_window) this is the starting size.
-    /// A qualifying sample can raise it for existing and future streams.
+    /// what the application buffers, up to this per stream. For
+    /// a driver that polls with [`poll_at`](Connection::poll_at) this is the
+    /// starting size. A qualifying sample can raise it for existing and future
+    /// streams.
     #[must_use]
     pub const fn stream_window(mut self, n: u32) -> Self {
         self.stream_window = clamp(n, frame::INITIAL_WINDOW_SIZE, MAX_WINDOW);
@@ -241,8 +225,8 @@ impl Config {
 
     /// The connection window (default 1 MiB, at least 65,535): the request
     /// body bytes, all streams together, the peer may send before they are
-    /// released. With the [adaptive window](Self::adaptive_window) this
-    /// is the starting size.
+    /// released. With [`poll_at`](Connection::poll_at) this is the starting
+    /// size.
     #[must_use]
     pub const fn connection_window(mut self, n: u32) -> Self {
         self.connection_window = clamp(n, frame::INITIAL_WINDOW_SIZE, MAX_WINDOW);
@@ -562,12 +546,6 @@ impl Config {
         self.connect_protocol
     }
 
-    /// Effective value of [`adaptive_window`](Self::adaptive_window).
-    #[must_use]
-    pub const fn get_adaptive_window(&self) -> bool {
-        self.adaptive_window
-    }
-
     /// Effective [`reset_budget`](Self::reset_budget) as (burst, rate).
     #[must_use]
     pub const fn get_reset_budget(&self) -> (u32, u32) {
@@ -665,7 +643,6 @@ fn documented_config_defaults() {
     assert_eq!(config.max_output, 256 * 1024);
     assert!(!config.auto_release);
     assert!(!config.connect_protocol);
-    assert!(!config.adaptive_window);
     assert_eq!(config.reset_rate, 4);
     assert_eq!(config.control_rate, 10);
     for streams in [1, 100, 150] {
@@ -697,6 +674,29 @@ pub enum Probe {
     Outstanding,
     /// The connection is over, so there is nothing left to probe.
     Finished,
+}
+
+/// What the peer has begun to send and owes the rest of, from
+/// [`Connection::receiving`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Receiving {
+    /// A field block: a request head, a response head or trailers. It has begun
+    /// with the type of its `HEADERS` frame, and lasts through every
+    /// `CONTINUATION` and whatever is between them.
+    Fields {
+        /// How many blocks came whole before this one. If it differs from that of
+        /// an earlier look, that block has ended and another has begun. Events
+        /// alone do not tell: some blocks cause none, such as one on a stream that
+        /// this side has reset.
+        block: u64,
+        /// The stream, once the whole frame header is there.
+        stream: Option<StreamId>,
+    },
+    /// A `DATA` frame whose header is there.
+    Data {
+        /// The stream.
+        stream: StreamId,
+    },
 }
 
 /// The debug data of the `GOAWAY` that comes of [`Event::ResetsSpent`].
@@ -1292,10 +1292,9 @@ pub struct Connection<R: Role> {
     pending_priority: BTreeMap<u32, PriorityParams>,
     /// The client's next stream identifier (odd, from 1).
     next_stream: u32,
-    /// The adaptive window's estimate, when it is on.
+    /// The estimate behind the adaptive window, from the first `DATA` whose time
+    /// is known.
     bdp: Option<bdp::Bdp>,
-    /// The driver's clock, as of its last [`set_time`](Self::set_time).
-    now: Option<std::time::Instant>,
 }
 
 impl<R: Role> std::fmt::Debug for Connection<R> {
@@ -1424,10 +1423,7 @@ impl<R: Role> Connection<R> {
             error: None,
             pending_priority: BTreeMap::new(),
             next_stream: 1,
-            bdp: config
-                .adaptive_window
-                .then(|| bdp::Bdp::new(config.stream_window.min(config.connection_window))),
-            now: None,
+            bdp: None,
         };
         conn.send_preface();
         conn.begun = conn.out.len();
@@ -1472,13 +1468,6 @@ impl<R: Role> Connection<R> {
             });
             self.recv_window = i64::from(c.connection_window);
         }
-    }
-
-    /// The time now, for the [adaptive window](Config::adaptive_window): a
-    /// driver that turns it on calls this before each [`feed`](Self::feed).
-    /// Without it the window stays where it started.
-    pub fn set_time(&mut self, now: std::time::Instant) {
-        self.now = Some(now);
     }
 
     /// Moves both receive windows up to `window`. The peer applies the
@@ -1743,11 +1732,43 @@ impl<R: Role> Connection<R> {
     /// The next event, or `None` when more input is needed (or nothing is
     /// left to do).
     ///
+    /// The receive windows stay as large as they were set. A driver with a clock can
+    /// have them grow, with [`poll_at`](Self::poll_at).
+    ///
     /// # Errors
     ///
     /// A [`ConnError`] once the connection has failed; a `GOAWAY` is in
     /// the output. Every later call returns the same error.
     pub fn poll(&mut self) -> Result<Option<Event<'_>>, ConnError> {
+        self.next_event(None)
+    }
+
+    /// As [`poll`](Self::poll), with the time now, by which the stream and
+    /// connection windows grow toward the measured
+    /// bandwidth-delay product, as hyper does: a single
+    /// stream's throughput is otherwise capped at window / round trip, so
+    /// 64 KiB over 100 ms is 640 KB/s. While body bytes arrive, a `PING`
+    /// measures the round trip; a sample matching or exceeding the
+    /// peak bandwidth and reaching 2/3 of the smaller window grows each
+    /// window toward twice the sample size, by a new
+    /// `SETTINGS_INITIAL_WINDOW_SIZE` and a
+    /// connection `WINDOW_UPDATE`, up to 16 MiB. Samples go on as long as
+    /// bytes do, further apart once the estimate holds still. Memory: what the
+    /// application leaves unreleased, up to the grown window per stream.
+    ///
+    /// Poll like this every time, and soon after [`feed`](Self::feed): the time is
+    /// that of the frames which this call reads. Those that a [`poll`](Self::poll)
+    /// reads are not measured, and an answer to the `PING` among them ends the
+    /// sample without a result.
+    ///
+    /// # Errors
+    ///
+    /// As [`poll`](Self::poll).
+    pub fn poll_at(&mut self, now: Instant) -> Result<Option<Event<'_>>, ConnError> {
+        self.next_event(Some(now))
+    }
+
+    fn next_event(&mut self, now: Option<Instant>) -> Result<Option<Event<'_>>, ConnError> {
         if let Some(e) = self.error {
             return Err(e);
         }
@@ -1764,7 +1785,7 @@ impl<R: Role> Connection<R> {
             if let Some(stream) = self.next_writable() {
                 return Ok(Some(Event::Writable { stream }));
             }
-            let step = match self.step() {
+            let step = match self.step(now) {
                 Ok(Some(step)) => step,
                 Ok(None) => return Ok(None),
                 Err(kind) => return Err(self.fail(kind, "")),
@@ -2159,7 +2180,7 @@ impl<R: Role> Connection<R> {
 
     /// Reads and handles one frame; `None` when the input holds no whole
     /// frame.
-    fn step(&mut self) -> Result<Option<Step>, Fail> {
+    fn step(&mut self, now: Option<Instant>) -> Result<Option<Step>, Fail> {
         if self.state == State::Closed {
             return Ok(None);
         }
@@ -2178,12 +2199,12 @@ impl<R: Role> Connection<R> {
         // The frame borrows the input while the handler changes the rest of
         // the connection; the handler never touches the input itself.
         let input = std::mem::take(&mut self.input);
-        let result = self.frame_step(&input);
+        let result = self.frame_step(&input, now);
         self.input = input;
         result
     }
 
-    fn frame_step(&mut self, input: &[u8]) -> Result<Option<Step>, Fail> {
+    fn frame_step(&mut self, input: &[u8], now: Option<Instant>) -> Result<Option<Step>, Fail> {
         let rest = input.get(self.start..).unwrap_or_default();
         let (frame, len) = match frame::decode(rest, self.config.max_frame_size) {
             Ok(Decoded::Incomplete { .. }) => return Ok(None),
@@ -2202,7 +2223,7 @@ impl<R: Role> Connection<R> {
             Err(e) => return Err(ConnErrorKind::Frame(e)),
         };
         let at = self.start;
-        let (step, _paid) = self.handle(frame, at)?;
+        let (step, _paid) = self.handle(frame, at, now)?;
         if matches!(step, Step::Data { .. }) {
             self.pending_consume = len;
         } else {
@@ -2238,7 +2259,7 @@ impl<R: Role> Connection<R> {
 
     /// What a frame costs is paid before anything goes out for it.
     #[allow(clippy::too_many_lines)]
-    fn handle(&mut self, f: Frame<'_>, at: usize) -> Handled {
+    fn handle(&mut self, f: Frame<'_>, at: usize, now: Option<Instant>) -> Handled {
         let first = self.preface == Preface::FirstSettings;
         if first {
             match f {
@@ -2326,9 +2347,13 @@ impl<R: Role> Connection<R> {
                 if data.is_empty() && !end_stream {
                     return Ok((Step::Nothing, paid));
                 }
+                let window = self.config.stream_window.min(self.config.connection_window);
                 if self.state == State::Open
-                    && let (Some(b), Some(now)) = (&mut self.bdp, self.now)
-                    && b.data(data.len(), now)
+                    && let Some(now) = now
+                    && self
+                        .bdp
+                        .get_or_insert_with(|| bdp::Bdp::new(window))
+                        .data(data.len(), now)
                 {
                     self.write_frame(&Frame::Ping {
                         ack: false,
@@ -2507,9 +2532,12 @@ impl<R: Role> Connection<R> {
                         && let Some(b) = &mut self.bdp
                         && b.sampling()
                     {
-                        let grown = self.now.and_then(|now| b.pong(now));
-                        if let Some(window) = grown {
-                            self.grow_window(window);
+                        if let Some(now) = now {
+                            if let Some(window) = b.pong(now) {
+                                self.grow_window(window);
+                            }
+                        } else {
+                            b.abandon();
                         }
                         return Ok((Step::Nothing, Paid::by(Bound::Once)));
                     }
@@ -2809,29 +2837,34 @@ impl<R: Role> Connection<R> {
         usize::try_from(self.send_window).unwrap_or(0)
     }
 
-    /// Whether the peer has begun a field block and owes the rest of it. Ask
-    /// once [`poll`](Self::poll) has nothing more. A driver that bounds the time
-    /// for a request head needs this, since a block can stop anywhere, and no
-    /// event tells of it. [`field_blocks`](Self::field_blocks) says which one it
-    /// is.
+    /// What the peer has begun to send and owes the rest of, if that is a field
+    /// block or `DATA`. No event tells of it, and it can stop anywhere, so a driver
+    /// needs this to bound the time for a head, or to know which exchange the last
+    /// bytes were progress of. Ask once [`poll`](Self::poll) has nothing more: until
+    /// then there can be whole frames ahead of it. Nothing has checked the frame
+    /// yet, so its stream need not be one that is open. There is nothing to wait for
+    /// once the connection is closed.
     #[must_use]
-    pub fn receiving_head(&self) -> bool {
-        self.collecting.is_some()
-            || (self.preface != Preface::Magic
-                && self
-                    .input
-                    .get(self.start + self.pending_consume + frame::FrameHeader::TYPE_OFFSET)
-                    .is_some_and(|&kind| kind == frame::FrameType::HEADERS.value()))
-    }
-
-    /// How many field blocks the peer has sent whole. While
-    /// [`receiving_head`](Self::receiving_head) is true, this number stands for
-    /// the block that is still incomplete: if it has changed, that one has
-    /// ended and another has begun. Some blocks cause no event, such as one on a
-    /// stream this side has reset, so events alone do not tell.
-    #[must_use]
-    pub const fn field_blocks(&self) -> u64 {
-        self.field_blocks
+    pub fn receiving(&self) -> Option<Receiving> {
+        if self.state == State::Closed || self.preface == Preface::Magic {
+            return None;
+        }
+        let block = self.field_blocks;
+        // Whatever frame comes next, the block is that of its first stream.
+        if let Some(begun) = &self.collecting {
+            let stream = Some(begun.stream);
+            return Some(Receiving::Fields { block, stream });
+        }
+        let input = self.input.get(self.start + self.pending_consume..)?;
+        let stream = FrameHeader::parse(input).map(|header| header.stream);
+        let kind = *input.get(FrameHeader::TYPE_OFFSET)?;
+        if kind == FrameType::HEADERS.value() {
+            Some(Receiving::Fields { block, stream })
+        } else if kind == FrameType::DATA.value() {
+            stream.map(|stream| Receiving::Data { stream })
+        } else {
+            None
+        }
     }
 
     /// Encodes and writes a field section, the one way any goes out.

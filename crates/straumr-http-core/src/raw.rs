@@ -19,6 +19,7 @@ use crate::{
     method::Kind,
     parse::{
         interpret::{RequestInfo, check_target, interpret_request, parse_version},
+        parts,
         scanner::{Field, HeadKind, LineScan, Scan, SliceSink},
     },
 };
@@ -292,18 +293,6 @@ pub struct OwnedRequestHead {
     facts: HeadFacts,
 }
 
-struct BoundedHead<'a> {
-    bytes: &'a mut Vec<u8>,
-    room: usize,
-}
-
-impl crate::Output for BoundedHead<'_> {
-    fn put(&mut self, part: &[u8]) {
-        let left = self.room - self.bytes.len();
-        self.bytes.extend_from_slice(&part[..part.len().min(left)]);
-    }
-}
-
 impl OwnedRequestHead {
     /// The head of an HTTP/1.1 request that did not come over a connection,
     /// from its parts. They are written out as a client would write them, one
@@ -311,7 +300,8 @@ impl OwnedRequestHead {
     /// scanned and interpreted by the code that reads a head from the wire, so
     /// `limits` and every other rule apply as they do there. A part that would
     /// end its line early or start another one is refused before that.
-    /// Whitespace around a value is no part of it, as on the wire.
+    /// A value is given without whitespace around it, which on the wire is no part
+    /// of it, and is refused with any.
     ///
     /// Nothing is added: without a `host` field the head is refused, and a
     /// body is what `content-length` or `transfer-encoding` says. Writing stops
@@ -344,37 +334,11 @@ impl OwnedRequestHead {
         limits: &Limits,
     ) -> Result<Self, PeerError> {
         check_target(Kind::from(method), target.as_bytes())?;
-        // One byte over the budget is enough for the scanner to refuse it, by
-        // the limit that is broken first.
-        let room = limits.max_head_bytes() + 1;
-        let mut bytes = Vec::new();
-        let mut out = BoundedHead {
-            bytes: &mut bytes,
-            room,
-        };
-        crate::wire::write_request_line(&mut out, method.as_str().as_bytes(), target.as_bytes());
-        let mut fields = fields.into_iter();
-        while out.bytes.len() < room
-            && let Some((name, value)) = fields.next()
-        {
-            if !is_token(name.as_bytes()) {
-                return Err(PeerError::InvalidHeaderName);
-            }
-            check_field_value(value)?;
-            crate::wire::write_field(&mut out, name, value);
-        }
-        crate::Output::put(&mut out, b"\r\n");
-
-        let mut lines = LineScan::new();
-        let mut fields = Vec::new();
-        match lines.advance(&bytes, limits, HeadKind::Bounded, &mut fields)? {
-            Scan::Done(len) if len == bytes.len() => {}
-            // Only a head that was cut off can be anything else.
-            _ => return Err(PeerError::HeadersTooLarge),
-        }
-        let info = interpret_request(&bytes, lines.start_line(), &fields, limits)?;
+        let line = crate::wire::request_line(method.as_str().as_bytes(), target.as_bytes());
+        let (block, start_line) = parts::build(&line, fields, limits, HeadKind::Bounded)?;
+        let info = interpret_request(&block.bytes, start_line, &block.fields, limits)?;
         Ok(Self {
-            block: crate::headers::FieldBlock { bytes, fields },
+            block,
             facts: HeadFacts { info },
         })
     }
@@ -1113,17 +1077,29 @@ mod tests {
             ("Host", b"a:80"),
             ("Connection", b"upgrade"),
             ("Upgrade", b"websocket"),
-            ("X-Obs", b" \t\xff x\t "),
+            ("X-Obs", b"\xff \tx"),
             ("Content-Length", b"3"),
         ];
-        let wire = b"POST http://b/p?q HTTP/1.1\r\nHost: a:80\r\nConnection: upgrade\r\nUpgrade: websocket\r\nX-Obs:  \t\xff x\t \r\nContent-Length: 3\r\n\r\n";
+        let wire = b"POST http://b/p?q HTTP/1.1\r\nHost: a:80\r\nConnection: upgrade\r\nUpgrade: websocket\r\nX-Obs: \xff \tx\r\nContent-Length: 3\r\n\r\n";
         let (bytes, spans, facts) = owned_parts(wire);
         let built = build("http://b/p?q", &fields).unwrap();
         assert_eq!(
             built,
             OwnedRequestHead::from_parts(bytes, spans, facts).unwrap()
         );
-        assert_eq!(built.view().header("x-obs"), Some(&b"\xff x"[..]));
+        assert_eq!(built.view().header("x-obs"), Some(&b"\xff \tx"[..]));
+    }
+
+    /// A part is the value itself. Whoever has one with whitespace around it
+    /// compares something else than what is sent on.
+    #[test]
+    fn a_built_head_takes_no_whitespace_around_a_value() {
+        for value in [&b" v"[..], b"v ", b"\tv", b"v\t", b" ", b"\t"] {
+            let built = build("/", &[("host", b"a"), ("v", value)]);
+            assert_eq!(built, Err(PeerError::InvalidHeaderValue), "{value:?}");
+        }
+        let empty = build("/", &[("host", b"a"), ("v", b"")]).unwrap();
+        assert_eq!(empty.view().header("v"), Some(&b""[..]));
     }
 
     /// It is the head that the wire would have given with the other path.

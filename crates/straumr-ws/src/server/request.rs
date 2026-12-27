@@ -1,6 +1,8 @@
 use crate::fields;
 use std::{fmt, ops::Range};
-use straumr_http_core::{BodyFraming, HeadBuffer, Method, Parsed, RequestHead, TargetForm};
+use straumr_http_core::{
+    BodyFraming, Limits, Method, OwnedRequestHead, Parsed, RequestHead, TargetForm,
+};
 
 use crate::{
     AcceptKey, AcceptPolicy, Connection, HeadReadError, HeadReader, InvalidLimit, RequestRefusal,
@@ -99,9 +101,10 @@ impl ServerHandshake {
     /// extension offers (all declined); no body (no
     /// `Transfer-Encoding`, no nonzero or duplicate `Content-Length`,
     /// no `100-continue` expectation).
-    /// Supply HTTP/1.1 fields with surrounding whitespace already removed.
-    /// How large a head may be is for that layer to say: this only has the ceilings of
-    /// straumr-http-core, 32 MiB and 65,536 fields. Prefer
+    /// Supply HTTP/1.1 fields with surrounding whitespace already removed. A value
+    /// that has any is refused.
+    /// How large a head may be is for that layer to say: this only has the
+    /// [ceilings](Limits::ceilings) of straumr-http-core. Prefer
     /// [`Self::from_http`] when the HTTP layer already has a parsed head.
     ///
     /// # Errors
@@ -147,11 +150,9 @@ impl ServerHandshake {
     where
         I: IntoIterator<Item = (&'h str, &'h [u8])>,
     {
-        let mut buffer = HeadBuffer::default();
-        let parsed = buffer
-            .request(method, target, headers, usize::MAX)
+        let head = OwnedRequestHead::build(method, target, headers, &Limits::ceilings())
             .map_err(head::request_error)?;
-        Self::from_http(&parsed.view())
+        Self::from_http(&head.view())
     }
 
     /// Check a parsed request using the HTTP layer's Host and body framing.

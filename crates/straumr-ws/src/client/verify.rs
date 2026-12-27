@@ -1,16 +1,17 @@
 use crate::fields;
 use crate::{
     ClientHandshake, HeadReader, Refusal, ResponseRejected,
-    grammar::{self, Listed, Subprotocol, is_token},
+    grammar::{Listed, Subprotocol, is_token},
 };
-use straumr_http_core::{HeadBuffer, Method, ResponseHead};
+use straumr_http_core::{Limits, Method, OwnedResponseHead, ResponseHead};
 
 impl ClientHandshake {
     /// Checks the server's response (RFC 6455 section 4.1, the client's
     /// side) from its status and header fields, as an HTTP layer parsed
     /// them. Returns `None` for an informational response other than 101.
-    /// Supply trimmed HTTP/1.1 fields. How large a head may be is for that layer to say:
-    /// this only has the ceilings of straumr-http-core, 32 MiB and 65,536 fields. Prefer
+    /// Supply HTTP/1.1 fields with surrounding whitespace already removed. A value
+    /// that has any is refused. How large a head may be is for that layer to say: this
+    /// only has the [ceilings](Limits::ceilings) of straumr-http-core. Prefer
     /// [`Self::verify_http`] with a parsed response.
     ///
     /// # Errors
@@ -55,28 +56,9 @@ impl ClientHandshake {
     where
         I: IntoIterator<Item = (&'h str, &'h [u8])>,
     {
-        // List fields allow OWS around each member, including empty
-        // members. Preserve even an empty Extensions field for rejection.
-        // The accept value and selected protocol still match exactly.
-        let headers = headers.into_iter().map(|(name, value)| {
-            let list = status == straumr_http_core::status::SWITCHING_PROTOCOLS
-                && (name.eq_ignore_ascii_case(fields::UPGRADE)
-                    || name.eq_ignore_ascii_case(fields::CONNECTION)
-                    || name.eq_ignore_ascii_case(fields::EXTENSIONS_FIELD));
-            (
-                name,
-                if list {
-                    grammar::trim_ows(value)
-                } else {
-                    value
-                },
-            )
-        });
-        let mut buffer = HeadBuffer::default();
-        let parsed = buffer
-            .response(Method::GET, status, headers, usize::MAX)
+        let head = OwnedResponseHead::build(Method::GET, status, headers, &Limits::ceilings())
             .map_err(crate::head::response_error)?;
-        self.verify_http(&parsed.view())
+        self.verify_http(&head.view())
     }
 
     /// Check one HTTP/1.1 response to the opening GET, including any
@@ -234,7 +216,7 @@ mod tests {
             Err(ResponseRejected::UnexpectedExtension)
         );
         let mut empty_ext = good.to_vec();
-        empty_ext.push(("Sec-WebSocket-Extensions", b" , "));
+        empty_ext.push(("Sec-WebSocket-Extensions", b","));
         assert_eq!(
             client.verify(straumr_http_core::status::SWITCHING_PROTOCOLS, empty_ext),
             Err(ResponseRejected::UnexpectedExtension)

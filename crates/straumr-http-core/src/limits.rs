@@ -211,6 +211,29 @@ impl Limits {
         }
     }
 
+    /// Every limit of a head and of trailers at the most that can be set, and none
+    /// on the body. This is for a head that somebody else has read and held to
+    /// limits of their own.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use straumr_http_core::{LimitKind, Limits};
+    ///
+    /// let limits = Limits::ceilings();
+    /// assert_eq!(limits.max_header_bytes(), LimitKind::HeaderBytes.bounds().1);
+    /// assert_eq!(limits.max_head_bytes(), LimitKind::HeadBytes.bounds().1);
+    /// ```
+    #[must_use]
+    pub const fn ceilings() -> Self {
+        let mut limits = Self::new();
+        limits.start_line = LimitKind::StartLine.bounds().1;
+        limits.header_bytes = LimitKind::HeaderBytes.bounds().1;
+        limits.field_line = LimitKind::FieldLine.bounds().1;
+        limits.headers = LimitKind::Headers.bounds().1;
+        limits.with_max_body(BodyLimit(u64::MAX))
+    }
+
     /// Also limit the entire request head, including leading empty lines
     /// and the final CRLF. The separate line and section limits still apply.
     /// See [`LimitKind::bounds`] for the supported range.
@@ -698,6 +721,8 @@ mod tests {
             .and_then(|l| l.try_with_max_field_line(HARD_CAP))
             .and_then(|l| l.try_with_max_headers(MAX_FIELDS))
             .unwrap();
+        let unbounded = most.with_max_body(BodyLimit(u64::MAX));
+        assert_eq!(Limits::ceilings(), unbounded);
         let size = most.field_list_size() as usize;
         assert_eq!(size, 3 * HARD_CAP + MAX_FIELDS * 36 + 256);
     }

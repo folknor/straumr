@@ -1581,7 +1581,7 @@ trait Engine: Send + 'static {
         None
     }
     /// An exchange that some input belongs to which is still too short to produce an
-    /// event.
+    /// event. Asked once `poll` needs input.
     fn receiving(&self) -> Option<Self::Key> {
         None
     }
@@ -1590,6 +1590,7 @@ trait Engine: Send + 'static {
     fn poll<'a>(
         &'a mut self,
         idle: bool,
+        now: Instant,
         seen: &mut dyn FnMut(Self::Key),
     ) -> Result<Step<'a, Self::Key>>;
     // `excess`: the last read holds bytes `feed` has not taken yet.
@@ -1843,7 +1844,7 @@ impl<E: Engine> Session<E> {
                     x.job.pipe().progress.answered();
                 }
             };
-            let (key, event) = match self.wire.poll(active.is_empty(), &mut seen)? {
+            let (key, event) = match self.wire.poll(active.is_empty(), now, &mut seen)? {
                 Step::NeedInput => break,
                 Step::Retire(reason) => {
                     self.refresh(Some(reason));
@@ -3581,7 +3582,12 @@ mod tests {
         fn feed(&mut self, bytes: &[u8], _: bool, _: Instant) -> Result<usize> {
             Ok(bytes.len())
         }
-        fn poll<'a>(&'a mut self, _: bool, _: &mut dyn FnMut(())) -> Result<Step<'a, ()>> {
+        fn poll<'a>(
+            &'a mut self,
+            _: bool,
+            _: Instant,
+            _: &mut dyn FnMut(()),
+        ) -> Result<Step<'a, ()>> {
             Ok(Step::NeedInput)
         }
         fn output(&self) -> &[u8] {

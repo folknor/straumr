@@ -97,10 +97,9 @@ pub use method::{Method, MethodSet};
 pub use out::request::Request;
 pub use out::response::Response;
 #[cfg(feature = "client")]
-pub use parse::response::{ParsedResponse, ResponseHead, parse_response_head};
+pub use parse::response::{OwnedResponseHead, ParsedResponse, ResponseHead, parse_response_head};
 pub use parse::{
     BodyFraming, CloseReason, Persistence, TargetForm, Version,
-    parts::HeadBuffer,
     request::RequestHead,
     scanner::{FieldSpan, Span, UpgradeHeadScan},
 };
@@ -143,4 +142,5 @@ const _: () = {
     assert::<ClientEvent<'_>>();
     assert::<Request>();
     assert::<ResponseHead<'_>>();
+    assert::<OwnedResponseHead>();
 };

@@ -389,7 +389,7 @@ fn a_body_over_the_limit_meets_all_the_layers_and_no_handler() {
     for (path, size, key, status, ran) in [
         ("/up", 3, "key", 200, &["app", "key", "handler"][..]),
         ("/up", 4, "key", 413, &["app", "key"]),
-        ("/up", 4, "", 401, &["app", "key"]),
+        ("/up", 4, "other", 401, &["app", "key"]),
         ("/up/made", 1, "key", 413, &["app", "key", "larger"]),
     ] {
         let request = Request::build(Method::POST, path)

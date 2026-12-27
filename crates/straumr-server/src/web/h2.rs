@@ -37,8 +37,8 @@ use straumr_http_core::{
     h2::{
         ErrorCode,
         conn::{
-            ConnError, Event, OversizedHead, PriorityParams, Probe, ResetCause, ResponseHead,
-            ResponsePlan, SendError, ServerConn,
+            ConnError, Event, OversizedHead, PriorityParams, Probe, Receiving, ResetCause,
+            ResponseHead, ResponsePlan, SendError, ServerConn,
         },
         frame::StreamId,
         hpack::HeaderField,
@@ -72,6 +72,7 @@ use straumr_http_core::{
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Http2 {
     engine: crate::h2::conn::Config,
+    adaptive_window: bool,
     /// Also speak HTTP/2 with a client that begins with that, without having
     /// asked. This is for connections whose encryption the server knows nothing
     /// of: cleartext, or a stream from the hook of a
@@ -108,10 +109,14 @@ impl Http2 {
             .max_output(2 * OUTPUT)
     }
 
-    /// Set [`adaptive_window`](crate::h2::conn::Config::adaptive_window).
+    /// Let the [`stream_window`](Self::stream_window) and
+    /// [`connection_window`](Self::connection_window) of a connection grow with what
+    /// it can carry, up to 16 MiB (default off). They are where it starts then. See
+    /// [`Connection::poll_at`](crate::h2::conn::Connection::poll_at) for how, and
+    /// for the memory that an upload can take up.
     #[must_use]
     pub const fn adaptive_window(mut self, on: bool) -> Self {
-        self.engine = self.engine.adaptive_window(on);
+        self.adaptive_window = on;
         self
     }
 
@@ -485,6 +490,8 @@ struct Conn<'a> {
     shared: Option<Shared>,
     cfg: Config,
     max_streams: usize,
+    /// The engine is told the time, by which its windows grow.
+    adaptive_window: bool,
     info: &'a ContextInfo,
     whose: Whose,
     threads: &'a Threads,
@@ -575,6 +582,7 @@ impl<'a> Conn<'a> {
             shared: None,
             cfg,
             max_streams: limits.get_max_concurrent_streams() as usize,
+            adaptive_window: http2.adaptive_window,
             info,
             whose,
             threads,
@@ -783,11 +791,14 @@ impl<'a> Conn<'a> {
     fn digest<L: Link>(&mut self, link: &mut L) -> Result<(), ConnError> {
         let mut input = std::mem::take(&mut self.input);
         let mut fed = 0;
-        self.engine.set_time(self.now());
+        let now = self.adaptive_window.then(|| self.now());
         loop {
             let taken = self.engine.feed(&input[fed..]);
             fed += taken;
-            while let Some(event) = self.engine.poll()? {
+            while let Some(event) = match now {
+                Some(now) => self.engine.poll_at(now),
+                None => self.engine.poll(),
+            }? {
                 match event {
                     Event::Request {
                         stream,
@@ -1098,7 +1109,7 @@ impl<'a> Conn<'a> {
         self.eof = true;
         // One that was told to go, or has said that it goes, owes no request.
         let leaves = self.draining || self.farewell.is_some();
-        if self.engine.receiving_head() && !leaves {
+        if self.block().is_some() && !leaves {
             let cut = HeadFailure::Parse(PeerError::UnexpectedEof).failed();
             self.whose.failure(Phase::Head, cut);
         }
@@ -1363,7 +1374,7 @@ impl<'a> Conn<'a> {
             link.wire().phase(Phase::Head);
             kept = link.wire().idle(now);
         }
-        let begun = self.engine.receiving_head();
+        let begun = self.block().is_some();
         if let Some(since) = self.idle.filter(|_| self.served)
             && begun != self.resumed
         {
@@ -1398,11 +1409,17 @@ impl<'a> Conn<'a> {
         self.head_timeout(now);
         None
     }
+    /// The number of the field block that has begun and is not whole yet.
+    fn block(&self) -> Option<u64> {
+        match self.engine.receiving()? {
+            Receiving::Fields { block, .. } => Some(block),
+            Receiving::Data { .. } => None,
+        }
+    }
     fn track_head(&mut self, now: Instant) {
-        if self.engine.receiving_head() {
+        if let Some(block) = self.block() {
             // One read can finish a field block and begin another, with or
             // without an event for the first. The latter gets its own time.
-            let block = self.engine.field_blocks();
             if self.head.is_none_or(|(known, _)| known != block) {
                 self.head = Some((block, now));
             }

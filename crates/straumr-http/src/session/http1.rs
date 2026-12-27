@@ -302,7 +302,12 @@ impl Engine for H1Engine {
         Ok(bytes.len())
     }
 
-    fn poll<'a>(&'a mut self, idle: bool, seen: &mut dyn FnMut(())) -> Result<Step<'a, ()>> {
+    fn poll<'a>(
+        &'a mut self,
+        idle: bool,
+        _: Instant,
+        seen: &mut dyn FnMut(()),
+    ) -> Result<Step<'a, ()>> {
         if idle {
             return Ok(Step::NeedInput);
         }
@@ -413,8 +418,9 @@ mod tests {
         let long = refused(&mut wire, b"abcd");
         assert_eq!(long, h1::UsageError::BodyLengthMismatch);
         let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n";
-        wire.feed(answer, false, Instant::now()).unwrap();
-        wire.poll(false, &mut |()| {}).unwrap();
+        let now = Instant::now();
+        wire.feed(answer, false, now).unwrap();
+        wire.poll(false, now, &mut |()| {}).unwrap();
         let declined = h1::UsageError::InvalidState(h1::InvalidState::UploadRefused);
         assert_eq!(refused(&mut wire, b"abc"), declined);
     }
@@ -503,9 +509,11 @@ mod tests {
                             bytes.len()
                         );
                         while asked.get().is_none()
-                            && !matches!(wire.poll(false, &mut |()| {}).unwrap(), Step::NeedInput)
-                        {
-                        }
+                            && !matches!(
+                                wire.poll(false, now, &mut |()| {}).unwrap(),
+                                Step::NeedInput
+                            )
+                        {}
                     }
                 }
             }
@@ -584,7 +592,7 @@ mod tests {
                 let answer = b"HTTP/1.1 204 No Content\r\n\r\n";
                 assert_eq!(wire.feed(answer, false, now).unwrap(), answer.len());
                 assert!(matches!(
-                    wire.poll(false, &mut |()| {}).unwrap(),
+                    wire.poll(false, now, &mut |()| {}).unwrap(),
                     Step::Exchange((), ExchangeEvent::Head { end: true, .. })
                 ));
             }
@@ -626,7 +634,7 @@ mod tests {
             wire.consume(wire.output().len(), now);
             assert_eq!(wire.feed(ANSWER, false, now).unwrap(), ANSWER.len());
             assert!(matches!(
-                wire.poll(false, &mut |()| {}).unwrap(),
+                wire.poll(false, now, &mut |()| {}).unwrap(),
                 Step::Exchange((), ExchangeEvent::Head { end: true, .. })
             ));
             assert!(wire.response_end(false).unwrap().is_none());

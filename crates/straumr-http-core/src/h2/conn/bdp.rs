@@ -67,6 +67,13 @@ impl Bdp {
         self.sent_at.is_some()
     }
 
+    /// The sample's `PING` was acknowledged, and nobody said when. There is
+    /// nothing to learn from it, and the next `DATA` can begin another.
+    pub(super) fn abandon(&mut self) {
+        self.sent_at = None;
+        self.bytes = 0;
+    }
+
     /// The sample's `PING` was acknowledged at `now`. A larger window to
     /// move to, if the sample earned one.
     pub(super) fn pong(&mut self, now: Instant) -> Option<u32> {

@@ -3162,6 +3162,14 @@ fn the_send_windows_are_told() {
     assert_eq!(windows(&conn), (0, 65_435));
 }
 
+/// The number of the block that has begun, if one has.
+fn block(conn: &ServerConn) -> Option<u64> {
+    match conn.receiving()? {
+        Receiving::Fields { block, .. } => Some(block),
+        Receiving::Data { .. } => None,
+    }
+}
+
 /// Wherever it stops, but for the bytes ahead of the type.
 #[test]
 fn a_field_block_that_has_begun_is_told() {
@@ -3170,7 +3178,7 @@ fn a_field_block_that_has_begun_is_told() {
     let wire = c.get(1, "/").take();
     for at in 0..wire.len() {
         run(&mut conn, &wire[at..=at]);
-        assert_eq!(conn.receiving_head(), (3..wire.len() - 1).contains(&at));
+        assert_eq!(block(&conn).is_some(), (3..wire.len() - 1).contains(&at));
     }
     c.wire = wire;
     // The flags are at 4: without END_HEADERS the rest is still to come.
@@ -3178,7 +3186,7 @@ fn a_field_block_that_has_begun_is_told() {
     let mut wire = open_ended.get(3, "/").take();
     wire[4] &= !4;
     run(&mut conn, &wire);
-    assert!(conn.receiving_head());
+    assert_eq!(block(&conn), Some(1));
     run(
         &mut conn,
         &open_ended
@@ -3189,14 +3197,14 @@ fn a_field_block_that_has_begun_is_told() {
             })
             .take(),
     );
-    assert!(!conn.receiving_head());
+    assert_eq!(block(&conn), None);
     let mut ping = Client::bare();
     let ping = ping.frame(&Frame::Ping {
         ack: false,
         payload: [0; 8],
     });
     run(&mut conn, &ping.take()[..10]);
-    assert!(!conn.receiving_head());
+    assert_eq!(block(&conn), None);
 }
 
 /// Trailers for a stream that was reset cause no event, and can end in the same
@@ -3206,19 +3214,16 @@ fn a_field_block_without_an_event_is_told_from_the_next() {
     let (mut conn, _) = open(Config::new());
     let mut c = Client::bare();
     run(&mut conn, &c.post(1, &[]).take());
-    assert_eq!(conn.field_blocks(), 1);
     conn.reset(sid(1), ErrorCode::CANCEL);
     let late = c.headers(1, &[(b"x-sum", b"1")], true).take();
     let next = c.get(3, "/").take();
     let (begun, rest) = late.split_at(late.len() - 1);
     assert!(run(&mut conn, begun).is_empty());
-    assert!(conn.receiving_head());
-    assert_eq!(conn.field_blocks(), 1);
+    assert_eq!(block(&conn), Some(1));
     assert!(run(&mut conn, &[rest, &next[..12]].concat()).is_empty());
-    assert!(conn.receiving_head());
-    assert_eq!(conn.field_blocks(), 2);
+    assert_eq!(block(&conn), Some(2));
     assert_eq!(run(&mut conn, &next[12..]).len(), 1);
-    assert_eq!(conn.field_blocks(), 3);
+    assert_eq!(block(&conn), None);
 }
 
 /// A server that has nothing left to serve can still ask if the client has read
