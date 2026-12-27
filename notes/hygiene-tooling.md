@@ -57,3 +57,13 @@ Move: after a successful parse reject every URL error from dialing the same inpu
 checks refusal of the invalid name at parse time.
 
 Bench: N/A
+
+## TOOL-048 - `proxy-pac` asks for `load_us` and does not show it
+
+The instrument in `devtools/bench/src/proxy/pac.rs` prints `load_us`, the time until a script can be
+asked, and `benches/proxy/proxy-pac.lua` fails when it is missing. But the list of fields that the bench
+puts out has only `first_load_us`, so the figure that its own comment explains is not in the result.
+
+Move: add `load_us` to the list.
+
+Bench: N/A

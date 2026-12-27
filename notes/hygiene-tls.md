@@ -32,8 +32,7 @@ Since then the cryptography has become `straumr-crypto`. Where an entry gives pa
 
 *From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
 
-`grep` counts 239 lines with `Error::Malformed` over the nine files of certificates, CRLs, CSRs, names, OCSP and SCTs, tests
-included. It carries no field, no rule and no position, and `Display` is "malformed X.509 structure". So a refused peer is
+The readers and builders under `x509/` use `Error::Malformed` throughout. It carries no field, no rule and no position, and `Display` is "malformed X.509 structure". So a refused peer is
 `CertificateReason::Malformed(Some(Malformed))`, the diagnostic event is `CertificateRejection::Malformed`, and an operator learns
 that something in 2 KB of DER is wrong. Rule 6 of `reference/error-model.md` says of our errors: "They say which field broke
 which rule." This one does not. It is a unit variant, so the information is lost where it is known. The comments at the sites
@@ -57,18 +56,15 @@ Bench: N/A
   The relation that `updates_for_write` relies on, soft limit below the cap, is asserted in a test
   module, against a second copy of the number.
 - `MAX_CERTIFICATE_ENTRIES`, from `pki`, enforced in `codec/certificate.rs`.
-- `PSK_BINDER_MIN` and the local `MOST`, with its unnamed `8 * 1024` for "the rest" of a hello, in
-  `codec/extension.rs`. `MOST` is checked against nothing: the claim that the rest of a hello stays
-  under 8 KiB is prose, and a further hybrid group moves it.
+- `PSK_BINDER_MIN` in `codec/extension.rs`.
 
 `tls-limits-owner` cannot notice. It wants `MAX_` or `MIN_` at the start of the name and the
 declaration at the start of a line, so a suffix, another word, or a constant inside a function or
 module passes. `codec/certificate.rs`, `codec/record.rs`, `codec/mod.rs` and `crypto/` are not in its
 paths.
 
-Move: bring the first in, with the assertion, or say in the module doc which are elsewhere and why
-(the certificate count is `pki`'s, for one). For `MOST`, a test that builds the largest hello the
-configuration can produce and compares.
+Move: bring the key update threshold and its assertion into the module, or explain which
+bounds live elsewhere and why. The certificate count, for example, belongs to `pki`.
 
 *From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
 *There is no list of the tunables, and the ones that are fixed cannot be found.*
@@ -79,9 +75,7 @@ configuration can produce and compares.
 |---|---|---|
 | `Backoff::FIRST` 50 us, `Backoff::LONGEST` 10 ms | `stream/signing.rs` | indented, and named neither `MAX_` nor `MIN_` |
 | `MAX_CHAIN` | `tls/identity.rs` | the path is not listed |
-| `MOST` and `8 * 1024` for ALPN | `tls/codec/extension.rs` | within a function |
-| 64 for the record size limit | `tls/config.rs` | a literal |
-| 8 tries for a probe file | `tls/keylog.rs` | a literal |
+| 64 for the record size limit | `tls/config.rs` | an associated constant named `MIN` |
 
 `SIGNER_WAIT_SLICE` is in `limits.rs`, and the backoff of the same wait is not. Neither are the two limits on threads for
 verifiers that block, `CHECKS` in `stream/crew.rs`: a test beside it holds the rustdoc of `VerifierLimit` to the numbers,
@@ -90,11 +84,10 @@ line, so any constant in an `impl` gets past it.
 
 For a caller: none of the bounds can be changed (1 MiB of quiet bytes, 4 MiB queues, 128 KiB of handshake,
 64 KiB of hello, 512 KiB while a signer works). That can be the right choice, but no page says "these are fixed on purpose", and
-`docs/timeouts-and-errors.md`, which has a table for every other crate, has none for straumr-tls. So whoever looks for the TLS timeout
-does not learn there that there is none (see TLS-095).
+`docs/timeouts-and-errors.md` mentions TLS readiness but has no table for straumr-tls. It leaves the reader
+to work out that the stream relies on the caller for its deadline.
 
-Move: these constants into `limits.rs`, widen the lint to `^\s*(pub..)?const \w+` with an allow list or at least drop the anchor and add `tls/identity.rs`, `tls/config.rs` and
-`tls/keylog.rs`, and add a section for the TLS crate to the timeouts page. Enforced by: the wider textlint.
+Move: these constants into `limits.rs`, widen the lint to `^\s*(pub..)?const \w+` with an allow list or at least drop the anchor and add `tls/identity.rs` and `tls/config.rs`, and add a section for the TLS crate to the timeouts page. Enforced by: the wider textlint.
 
 *From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
 *The budgets of trust have several homes.*
@@ -102,7 +95,7 @@ Move: these constants into `limits.rs`, widen the lint to `^\s*(pub..)?const \w+
 - `x509/limits.rs`: the path and parse limits.
 - `tls/limits.rs`: calls itself "every bound the TLS engines and drivers place on what a peer
   may send".
-- `tls/pki/revocation.rs`: `STAPLE_MAX_AGE`, 24 hours.
+- `x509/ocsp.rs`: `DEFAULT_MAX_AGE`, 24 hours.
 - `system/windows.rs`: `REVOCATION_MILLIS`, 5 seconds.
 - `roots.rs`: `MAX_HASHED_FILE_BYTES`, declared inside a function.
 
@@ -112,8 +105,8 @@ guide lists the search budgets but leaves out the policy tree (1000 nodes), the 
 policy extension (256) and the attributes of an RDN (8), each of which can refuse a chain.
 
 Two of these numbers are related and nothing says so to the compiler.
-`VERIFY_LIMITS.certificate_bytes` and `MAX_HANDSHAKE_REASSEMBLY` are both `128 * 1024`. The
-first can only bind outside a handshake, and `chain_bytes` of 512 KiB is never reached in one.
+`VERIFY_LIMITS.certificate_bytes` and `MAX_HANDSHAKE_REASSEMBLY` are both `128 * 1024`. The framing of a Certificate message leaves less space for its entries than either
+the per-certificate limit or the 512 KiB chain limit. Both can bind outside a handshake.
 
 Repair: one module for trust with every bound and its relations. Generate the section of the
 guide from it, or check the numbers against it by a test.
@@ -130,11 +123,11 @@ relations, as `tls/limits.rs` does already.
 - 20 octets of magnitude in `Tbs::serial`, versus 20 INTEGER contents octets including sign padding
   for newly issued serials and list numbers. External CRL and OCSP serials can be wider;
 - OCSP nonces of 32 to 128 octets in requests and 1 to 128 in responses, 32 for a random one;
-- `STAPLE_MAX_AGE` in `tls/pki/revocation.rs`;
-- `Pbes2Params::MAX_SALT_LEN` and the iteration bounds, which are public and well placed.
+- `DEFAULT_MAX_AGE` in `x509/ocsp.rs`;
+- `Pbes2Params::MAX_SALT_LEN` and the configurable iteration bounds in `Pbes2Limits`.
 
 The numbers are copied into text that nothing keeps in step: `ParseLimit` (64 extensions, "256" twice),
-`certificate_policies` and `policy_mappings` ("At most 256"), `cert.rs` ("128 KiB"). `ParseLimit` is the public answer to "how much?", and it has the number only in prose. Move: public
+`certificate_policies` and `policy_mappings` ("At most 256"), the certificate size limit in the trust guide ("128 KiB"). `ParseLimit` is the public answer to "how much?", and it has the number only in prose. Move: public
 associated constants, or `ParseLimit::max(self) -> usize`, which `Display` can then print (rule 6 allows numbers), and rustdoc
 that links them. Enforce: `tls-limits-owner` in `brokkr.toml` does this for the engines; its `paths` do not include `x509/`
 or `straumr-crypto/src/der/`. Inline numbers escape it.
@@ -143,10 +136,8 @@ or `straumr-crypto/src/der/`. Inline numbers escape it.
 *The answer to "what does this module limit or tune" is spread.*
 
 `docs/tls-trust.md`, "Path limits and search budgets", has about half of `VerifyLimits`: certificates, bytes, depth, signatures, expansions,
-closures and comparisons. It is a hand copy of `x509/limits.rs`, checked by `scripts/check_tls_evidence.py` under `tls-evidence`. The other half is in no
-document I found: 64 extensions, 256 policy entries, 1,000 policy nodes, 8 attributes in an RDN. Nor are the 32 SCTs and the PBES2
-bounds, which are outside `limits.rs`. The missing ones are those that an operator meets as `LimitExceeded`, also without
-the number. Move: with TLS-012, `ParseLimit` can say it, and the table in `docs/tls-trust.md` gets the rest. Enforce: a unit test
+closures and comparisons. It is a hand copy of `x509/limits.rs`, checked by `scripts/check_tls_evidence.py` under `tls-evidence`. The section leaves out the limits of 64 extensions,
+256 policy entries, 1,000 policy nodes and 8 attributes in an RDN. It also omits the SCT and PBES2 bounds. The caller can see a parse limit without its value. Move: `ParseLimit` can give the value, and the table in `docs/tls-trust.md` gets the rest. Enforce: a unit test
 that finds each number of `VERIFY_LIMITS` in that section, as `public_suffix.rs` reads its notice and generator.
 
 Bench: N/A
@@ -157,8 +148,8 @@ Bench: N/A
 *The same secret is wiped or not, by key type.*
 
 `PrivateKey::to_pkcs8_der` of ML-DSA returns `Zeroizing<Vec<u8>>`. The ones of RSA, ECDSA and X25519, and the two for SEC1 and PKCS#1,
-return `Vec<u8>`, and `into_plain` exists to take the wrapper off. Every caller inside the crate wraps the result again
-(`Zeroizing::new(self.to_pkcs8_der())` and its kin, eleven times), and an application that does not know has the key left in freed
+return `Vec<u8>`, and `into_plain` exists to take the wrapper off. The PEM writers wrap the result again
+(for example, `Zeroizing::new(self.to_pkcs8_der())`), and an application that does not know has the key left in freed
 memory. All `*_pem` functions return a `String`. Reading is alike: `base64_decode` and `pem_decode` build the bytes in a
 `Zeroizing` buffer and return a plain one.
 
@@ -166,7 +157,7 @@ Inside, two spellings of the same care exist: `Zeroizing::der_tlv` and `der_conc
 `Zeroizing::new(encode_octet_string(..))` with a hand-sized `Vec` and a loop (`encode_curve_private_key`, `to_sec1_der` and
 `to_pkcs8_der` in `straumr-crypto/src/ec/boxed.rs`). The older one ends in a plain `encode_sequence`.
 
-RSA and EC keys also have `to_pkcs8_*_encrypted`; X25519 and ML-DSA do not, and their owners have to go through `pbes2::encrypt`. `AnyPrivateKey` can read
+RSA and EC keys also have `to_pkcs8_*_encrypted`; X25519 and ML-DSA lack those methods. `AnyPrivateKey` can read
 all four and write none. Move: a `Secret` return type for all of them, the `der_*` helpers everywhere, and the writers on
 `AnyPrivateKey`. Enforce: the signature. A text rule for `fn to_(?:pkcs8|pkcs1|sec1)\w* .*-> .*(?:Vec<u8>|String)` would hold it.
 
@@ -182,8 +173,8 @@ size a `Vec` by hand and `extend_from_slice`. All four need the same care, and t
 helpers that give it exist in `straumr-crypto/src/der/writer.rs`.
 
 The results differ as well: ML-DSA returns `Zeroizing<Vec<u8>>`, and RSA, EC and
-X25519 return a plain `Vec<u8>` with the private key in it. Every in-crate caller
-wraps it again; outside callers have to know. All `*_pem` forms return a plain
+X25519 return a plain `Vec<u8>` with the private key in it. The PEM writers
+wrap it again; outside callers have to know. All `*_pem` forms return a plain
 `String`.
 
 One `der::pkcs8::encode(alg, params, key) -> Zeroizing<Vec<u8>>` for all four.
@@ -207,13 +198,13 @@ Bench: N/A
 
 *Paths relative to `crates/straumr-tls/src/tls/`. From reading, not run.*
 
-`TlsPeerRefused` is told where a judgement ends, by `judge_server` and `judge_client` in `conn/peer.rs`. Two refusals
+`TlsPeerRefused` is told where a judgement ends, by `Judgement::settle` in `pki/judgement.rs`. Two refusals
 that are an `Error::Certificate` come before there is a judgement, and no event has them:
 
-- A TLS 1.2 server whose list of certificates is empty: `on_certificate` in `conn/client12.rs` makes
-  `CertificateReason::Missing`. So `CertificateRejection::Missing` reaches no observer. (With TLS 1.3 the same is `Decode`.)
-- A list of more than 64 certificates: `CertificateList::decode` in `codec/certificate.rs` makes
-  `Limit(CertificateCount)`, for every engine.
+- When a TLS 1.2 server sends an empty certificate list, `on_certificate` in `conn/client12.rs` returns
+  `CertificateReason::Missing`. The TLS 1.3 client returns `Decode` for the same input.
+- In `codec/certificate.rs`, `CertificateList::decode` rejects a list of more than 64 certificates
+  with `CertificateReason::Limit(PathLimit::CertificateCount)` before the engine judges the chain.
 
 Move: let the TLS 1.2 client keep an `Option<CertChain>` and have `judge_server` refuse none. For the second, either the
 decoder says that there are too many without calling that a refused certificate, or it goes with SHR-006, whose event for
@@ -258,14 +249,13 @@ Bench: N/A
 
 *From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
 
-All limits are `pub(crate) const`. Two consequences:
+The receive budgets in `limits.rs` are fixed at compile time. Two consequences:
 
 - A deployment with something larger, a long ML-DSA chain with staples or a proxy that sends
   thousands of tickets, meets `MAX_HANDSHAKE_REASSEMBLY` or the quiet budgets and has no setting.
   `Identity::new` accepts a chain of up to 16 MiB (`MAX_CHAIN`), and its rustdoc warns that our own
   engines read 128 KiB.
-- Tests have to send the real thing: 4 MiB to reach the output cap, 64 KiB for the client's selector, a
-  thousand messages for the quiet count. The early-data budget is the exception.
+- Tests exercise the full output cap, peek buffer and quiet message count. The rejected early-data budget is one exception.
   `skip_rejected_early_data(budget)` takes it as an argument, and its tests use 64 and 1024 bytes.
 
 Move: a `ReceiveLimits` value held by `RecordBuffers` and the selectors, `Default` from the constants,
@@ -282,9 +272,9 @@ Bench: N/A
 | --- | --- |
 | hello over `MAX_CLIENT_HELLO`, or an unfinished ServerHello over `MAX_HS_PEEK` | `Decode`, "TLS decode error" |
 | more than `MAX_EXTENSIONS` | `Decode` |
-| handshake message over 128 KiB | `RecordOverflow`, "TLS record-size limit exceeded", though every record was fine |
-| retry cookie over 8 KiB | `IllegalParameter` |
-| too many certificates | `Certificate(Limit(CertificateCount))` |
+| buffered handshake bytes over 128 KiB | `RecordOverflow`, "TLS record-size limit exceeded", though every record was fine |
+| retry cookie extension body over 8 KiB | `IllegalParameter` |
+| too many certificates | `Certificate` with `CertificateReason::Limit(PathLimit::CertificateCount)` |
 | floods | `PeerFlood` or `QuietLimit` |
 | unread plaintext | `PlaintextBufferFull` |
 
@@ -306,8 +296,7 @@ Bench: N/A
 
 `Decode`, `IllegalParameter`, `UnexpectedMessage` and `HandshakeFailure` carry nothing, and cover
 nearly all refusals of the engines. "TLS illegal parameter" can be any of dozens of checks: the
-sentinel, a session id, an unoffered suite, a second share, a cookie, an ALPN list, a CCS, a PSK
-binder. The code knows exactly which, usually with an RFC section in the comment above the `return`,
+sentinel, a session id, an unoffered suite, a second share or an oversized retry cookie. The code knows exactly which, usually with an RFC section in the comment above the `return`,
 and drops it. No diagnostic event tells it either. A handshake that fails over one of these
 between two parties leaves its operator with a debugger or a capture.
 
@@ -330,23 +319,23 @@ Bench: N/A
 `Session12` was made so that "a handler that needs both takes them from one place instead of trusting
 the call order". The TLS 1.3 engines and the rest of the 1.2 ones still trust it. `ClientConnection`
 has `suite`, `hs`, `client_hs_secret`, `exporter_secret`, `cert_chain`, `negotiated_group`,
-`pending_flight` and the pair `cert_request_received` / `cr_signature_algorithms` as separate fields
-beside a `State` that determines which are set. The servers have the same: `client_leaf_key`,
-`negotiated_sig_scheme`, `ske_scheme`, `peer_share`, `group`, `ephemeral`. The result:
+`pending_flight` and `certificate_answer` as separate fields
+beside a `State` that determines which are set. The servers also keep optional fields such as `client_leaf_key`,
+`negotiated_sig_scheme`, `ske_scheme`, `group`, `ephemeral`. The result:
 
-- dozens of `ok_or(InappropriateState)` that can only fire for a bug, and are never tested;
-- two `take()`s of a flight beside a state that says there is one;
+- handlers use `ok_or(Error::InappropriateState)` to guard assumptions about call order;
+- both TLS 1.3 engines take the pending flight in `provide_signature` after checking the state;
 - cleanup by hand: `send_close_notify` lists what to drop, differently in all four engines. The 1.3
-  client goes to `State::Cancelled`, and the 1.3 server has no such state and stays in `WaitClient...`;
+  client goes to `State::Cancelled`, and the 1.3 server has no such state and stays in `WaitClientFinished`;
 - `on_client_finished` in `server12.rs` re-checks that a required certificate was seen, and says that
-  the invariant "otherwise rests solely on state-ordering".
+  the invariant otherwise depends on the order of the states.
 
 `ClientExchange` inside `State::WaitServerHello` shows the other way: advancing drops the keys.
 
 Move: each state carries what it needs, and what outlives the handshake goes into one
 `Negotiated` value, built once at the end. This is a rewrite of the four engines' state and would
-remove findings BUG-002 and TLS-073 with it. It is worth it: the property "a server that requires a certificate
-reaches `Connected` only with a verified one" would be in a type.
+put the guarantee in the type. A server that requires a certificate could enter `Connected`
+only with evidence that it verified one.
 
 Bench: COVERED - `brokkr bench tls-idle --build allocations --side client,server --protocol tls12,tls13`, kv.held_bytes_per_connection and kv.inline_bytes_per_connection, for what is left of the handshake; `brokkr bench tls-negotiation --versions tls12,tls13`, kv.us_per_handshake, for a handshake with the new states. The hand cleanup in `send_close_notify` is not measured.
 
@@ -354,16 +343,15 @@ Bench: COVERED - `brokkr bench tls-idle --build allocations --side client,server
 
 *From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
 
-`is_handshaking`, `is_handshake_complete`, `close`, `abort`, `write_tls_into`, `wants_write`,
-`pending_output`, `take_received_into`, `record_size_limit_negotiated` and the key update counters are
-written per engine with the same body and mostly the same doc, and then once more per engine as
-forwarders in `connection/engine.rs`, which is 400 lines of little else. `conn/common.rs` and
-`record12.rs` already share the loops behind `Engine13` and `Engine12`.
+All four engines implement `is_handshaking`, `is_handshake_complete`, `close`, `abort`,
+`write_tls_into`, `wants_write`, `pending_output` and `take_received_into`. Both TLS 1.3
+engines also expose key update counters. The implementations repeat the forwarding to
+the record layer. In `connection/engine.rs` each engine forwards calls again through
+`Observed` and `SessionEngine` and builds its own `EngineReport`. The loops already have shared owners
+in `conn/common.rs` and `conn/record12.rs` for `Engine13` and `Engine12`.
 
-It has cost something already. `RecordBuffers::feed` is preceded by `compact` in 1.3 and not in 1.2.
-`take_received_into` holds data back before completion in the 1.3 client only, by a check in the
-engine, and elsewhere by other means. `record_size_limit_negotiated` was forgotten for 1.2
-(finding TLS-078).
+The TLS 1.3 client checks completion in `take_received_into` because the server can send
+data while the client is still waiting for a signature.
 
 Move: a shell `Engine<V: Version, R: Role>` that owns the record core, `Closed` and the accessors,
 with the role's handlers as the only thing that differs. `Observed` is then implemented once.
@@ -385,22 +373,19 @@ numeric or fieldless and so within the rules of the diagnostics crate, for both 
 
 Bench: N/A
 
-## TLS-085 - Every enforcement rule over the engines lets something through
+## TLS-085 - The engine lints miss some ways of writing the same rule
 
 *From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
 
-Every rule in `brokkr.toml` that covers this scope has something in it today that it was meant to
-stop. Together, since the fix is one edit:
+The rules in `brokkr.toml` depend on spelling and on which paths they cover.
 
 | Rule | Passes today | Why |
 | --- | --- | --- |
-| `tls-limits-owner` | `PSK_BINDER_MIN`, `MOST`, `KEY_UPDATE_SOFT_LIMIT` | name prefix, `^` anchor, paths |
-| `tls-record-size-owner` | `1usize << 14`, three in production | pattern, and `crypto/**` excluded |
-| `tls-codepoint-owner` | `ExtensionType(44)`, `CipherSuite(TLS_FALLBACK_SCSV)`, the table of `offer_name` | hexadecimal literals only, paths |
-| `tls-engine-no-expect-set` | the `expect` in `server.rs`, two in `hash.rs`, two `unreachable!` | goes by the word "set", `conn/` only |
-| `tls-no-allow-dead-code` | nine `allow(unused_imports)`, one `expect` over a whole `impl` | one lint name |
+| `tls-limits-owner` | `PSK_BINDER_MIN` and `KEY_UPDATE_SOFT_LIMIT` | The rule checks prefixes and omits `crypto/`. |
+| `tls-codepoint-owner` | The table in `codec/primitives.rs` used by `SupportedCipherSuite::offer_name` | The rule omits the codec and looks for numeric constructor arguments. |
+| `tls-engine-no-expect-set` | The length checks in `crypto/schedule.rs` | The rule checks only `conn/` and requires the word "set". |
 
-Where a type can do it (findings TLS-056, TLS-058, TLS-060, TLS-069, TLS-076), it is the better tool, since none of these
+Where a type can do it (finding TLS-069), it is the better tool, since none of these
 patterns could be written so that the next variation is caught.
 
 Bench: N/A
@@ -409,7 +394,7 @@ Bench: N/A
 
 *From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
 
-`TlsStream::fail(kind, error)` takes both. All callers but one pass `InvalidData`, and `feed` passes `UnexpectedEof` for
+`TlsStream::fail(kind, error)` takes both. All callers but one pass `InvalidData`, and `hear` passes `UnexpectedEof` for
 `Truncated`. `into_parts` uses `other` for `OutputQueued`. `stream::invalid` and `invalid` in straumr-http's `tls.rs` are the same function
 twice, and the example in the documentation of `Connection::drive` uses `other` for the same errors.
 
@@ -424,7 +409,7 @@ Enforced by: the signature, since a kind can then not be passed.
 
 Bench: N/A
 
-## TLS-094 - The rule for issuers is set in two places
+## TLS-094 - The rule for issuers can be set on both policy and builder
 
 *From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
 
@@ -441,7 +426,7 @@ Bench: N/A
 
 *From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
 
-On Windows neither owner nor permissions are looked at. The file inherits those of its directory, so in a shared directory other users can
+On Windows neither owner nor permissions are looked at. A new file can inherit permissions from its directory that let other users
 read the session secrets. The rustdoc has it in its last paragraph. Nothing at run time tells the caller, who asked for an "owner-only" file by
 using this function and not `File::create`. Move: set a DACL for the owner (`windows-sys` is already there, but optional), or
 refuse on systems without a check unless called by a name that says so. Enforced by: a Windows test in CI.
@@ -457,7 +442,7 @@ Bench: N/A
 `Interrupted` is retried, that zero bytes written is an error, that an alert is told only while the output is usable, and in which
 order failure, data and end are reported. The shared state (`WireQueue`, `Latch`, `hear`, `heard`, `fill`, `say_goodbye`) is already
 common. What is left twice are the loops. Checks such as `usable && tells_peer(..)` are written out in both, and
-retrying `Interrupted` is spelled in at least eight places.
+both drivers repeat the checks for `Interrupted`.
 
 I found no divergence that is not deliberate (a timeout of a read, and the wait at the end). Each later rule
 has to be put in twice all the same. Move: write the loops once against `Wire`, whose `Poll` a blocking transport gives by
@@ -498,5 +483,56 @@ Bench: Compare identity construction with one and several certificates.
 In `x509/mod.rs`, both the docs and Display of `Error::MlDsa` mention only signatures.
 Reading a subject key one byte short yields this error with `InvalidKey` before any signature
 check. Cover keys in both places and pin the outer message and source on that input.
+
+Bench: N/A
+
+## TLS-117 - Direct tests missing at eight X.509 boundaries
+
+Paths are relative to `crates/straumr-tls/src/`. The review at f790a1d found eight gaps in the tests.
+
+- `x509/cert/parse/checked.rs` accepts a zero serial and `tls/pki/store.rs` permits it on an anchor.
+  In `tls/pki/search.rs`, `candidate` refuses a peer with `InvalidSerial` before checking policy.
+  Test that strict parsing and anchor installation both succeed on the same zero-serial
+  certificate and that peer verification returns `InvalidSerial`.
+
+- In `x509/cert/parse.rs` and `x509/cert/parse/inspection.rs`, outer metadata survives a broken
+  TBS. Dependent fields require readable preceding names and dates. Verification requires matching algorithms. In
+  `tls/pki/verify.rs`, `verify_cert_against_issuer` checks parameter syntax before policy and
+  policy before the signature. Inspection cannot
+  replace the strict checks in `x509/cert/parse/checked.rs`. Extend `inspection_order_does_not_hide_readable_fields`
+  to inspect a bad serial, name, date or signature parameter before submitting each certificate
+  for trust. Compare each refusal with a fresh read and assert the first error when several faults coexist.
+
+- In `x509/cert/parse.rs`, `Tbs::split_at_extensions` allows each unique ID once from v2 onward,
+  issuer before subject. Each must encode a canonical BIT STRING. Add cases that reject either
+  ID in v1 and reject invalid unused bits in otherwise legal IDs.
+
+- In `tls/pki/identity.rs`, `verify_hostname` requires an exact IP family match. Test that a mapped
+  IPv6 reference fails against an IPv4 SAN. In `x509/name_constraints.rs`, `parse_subtrees` requires
+  equal address and mask widths and a contiguous mask. Test an odd combined length on the wire. Check that
+  `IpSubtree::new` rejects IPv6 /129. Check `address()` and `prefix_len()`, then show that `contains` keeps a
+  mapped base distinct from IPv4 and distinguishes addresses on opposite sides of a prefix that
+  ends inside a byte.
+
+- In `x509/time.rs`, `Time::from_unix` accepts every `u64`, but `encode` refuses years above 9999.
+  Assert what `Display` prints beyond that boundary. `Validity::accepts` includes both endpoints.
+  Test a certificate whose validity spans the Unix epoch at both endpoints and at the epoch.
+
+- In `x509/crl.rs`, `Entry::read` requires a minimal unsigned DER INTEGER for a revoked serial
+  of any width. Extend `wire_crl` cases to reject a negative serial and a redundant sign pad.
+
+- In `x509/crl.rs`, `crl_number` distinguishes absence from a malformed number. Test both results
+  and the `MissingOrInvalidNumber` skip in `tls/pki/revocation.rs` for each. Issuance stops at
+  159 bits, but a received number can be wider. Take a signed list with more than 20 number
+  contents octets through `check_revocation` and assert coverage. In `x509/serial.rs`, `CrlNumber`
+  orders by magnitude and increments without truncation. Test equal-width ordering and a
+  successor that keeps its width.
+
+- In `x509/ocsp.rs`, `read_single_response` requires a minimal unsigned serial of any width and
+  `rows_about` matches its exact magnitude. Test zero, negative values, redundant and necessary
+  sign pads, a wide match and a serial wider than a certificate permits beside a valid match.
+  `check_current` requires Unix times and saturates the inclusive age bound when `nextUpdate`
+  is absent. Test a received pre-epoch time for `InvalidTime` and an age that takes the bound
+  to `u64::MAX`.
 
 Bench: N/A

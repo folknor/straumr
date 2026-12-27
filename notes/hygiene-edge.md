@@ -44,7 +44,7 @@ connector for and whose default configuration reads the environment
 
 `crates/straumr-tls/README.md` says that ureq looks in the environment, not that the
 rule differs, and `docs/proxy-discovery.md` does not mention it. The CGI row is a
-security property which `docs/security.md` claims for "proxies (straumr-proxy)" only.
+security property which `docs/security.md` claims for "Proxies (`straumr-proxy`)" only.
 
 It cannot be merged: straumr-tls sits below this crate and ureq owns its rule. Answer:
 the ureq agent that straumr-tls builds could default to `.proxy(None)` and take a
@@ -57,16 +57,20 @@ Bench: N/A
 
 *From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
 
-`fetch` in `pac/script/cache/fetch.rs` builds its own `ProxyConnector` with `TlsPolicy::default()`,
-no user agent, 3 redirects. A PAC server with a certificate of the company's own CA
-fails on Linux, whatever `with_proxy_tls` and `with_origin_tls` say, and the only ways
-out are a `settings_reader` that fetches the text itself, or a build with
-`native-roots`. The doc says that the two do not apply. There is no setting that does.
-A fetcher that can be injected (`ResolverBuilder::pac_tls`, or a `Network` for it,
-which `Network`'s rustdoc rules out for the resolver) would also spare the tests their
-servers. In the same function every time limit of `Config` is turned off one by one; a
-limit that straumr-http adds would be on here. `Config::without_limits()` there would own
-that list.
+In `pac/script/cache/fetch.rs`, `fetch` builds a direct `ProxyConnector` with the
+default `TlsPolicy`. It follows up to three redirects and sets no user agent. On Linux
+a PAC server signed by a private CA outside the default roots fails verification even
+if the caller supplies that CA through `with_proxy_tls` or `with_origin_tls`. The
+caller can use `SettingsSource::reader` to fetch the text or use `native-roots` with
+the CA installed.
+
+Let the caller supply a policy through `ResolverBuilder::pac_tls` or inject a fetcher
+so tests can supply scripts without running servers. The `Network` rustdoc excludes
+resolver traffic.
+
+`fetch` also disables each HTTP timeout separately. A new timeout in `Config` would
+apply here by default. A `Config::without_limits()` method in straumr-http could keep
+the list in one place.
 
 Bench: N/A
 
@@ -74,12 +78,15 @@ Bench: N/A
 
 *From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
 
-A settings program keeps the errors of its output and of the wait, and macOS that of a worker which could not start. Still
-without: `NativePacFailure::CfNetworkThread` and `ScriptFailure::WorkerStart`, which are `Copy`.
+The settings helper retains output and wait errors, and the macOS settings reader
+retains thread start errors. The following `Copy` variants still discard the cause of a failed
+thread start. They are `NativePacFailure::CfNetworkThread` and `ScriptFailure::WorkerStart`.
 
-Files of every kind share `FileFailure`, with one conversion from `Unanswered` and `Unread` in `aside.rs`.
-`SettingsProgramFailure` and `MacOsSettingsFailure` still repeat "deadline, stopped, no thread, capacity" with a set of
-sentences each, and map the two themselves. Enforce: the type.
+In `aside.rs`, all file readers share the conversions from `Unanswered` and `Unread` to
+`FileFailure`. The helper and macOS readers each map `Unanswered` to their own variants
+for an expired deadline, a stopped worker, a failed thread start or a full reader pool.
+Give `SettingsProgramFailure` and `MacOsSettingsFailure` a shared type for those
+failures and their messages.
 
 Bench: N/A
 
@@ -87,25 +94,23 @@ Bench: N/A
 
 *From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
 
-The desktop reader keeps everything that can hold a password in `Zeroizing`, down to
-decoding GVariant strings in place so that no unwiped copy exists, and says why. Next to
-it:
+In `system/posix.rs`, `strings` decodes GVariant strings in place and stores them in
+`Zeroizing` to avoid leaving copies of passwords behind. Other paths use ordinary buffers.
 
 - `ResolverBuilder::environment` and `build` hold `HTTP_PROXY` with its login in plain
-  `OsString`s, and `to_string` in `parse_endpoint` in plain `String`s.
+  `OsString`s, which `parse_endpoint` borrows after conversion to text.
 - macOS: `Value::Text(String)`, `Settings::written`. Windows: `InternetOptions`,
   `String::from_utf16_lossy` in `copy`. Their own comments say "can hold a login".
-- `ProxyConfig` has three public `String`s.
-- What goes out: `Phase::Send(Vec<u8>)` with the SOCKS 5 password or the Basic
+- `ProxyConfig` has four public `String`s.
+- What goes out: `Phase::Send` with the SOCKS 5 password or the Basic
   header, the `concat` in `Socks5::receive`, the `format!` in `basic_authorization`
-  (whose input `pair` is wiped), `HA1` as a hex `String` in `digest.rs`.
+  (whose input `pair` is wiped), `ha1` as a hex `String` in `digest.rs`.
 - `Credentials::user` is not wiped, though `docs/proxy-discovery.md` treats a SOCKS 4
   user as a secret and `holds_secret` says so for it.
 
-Either the policy is "the stored credentials are wiped, transient copies are not", and
-then the pains in `strings()` are for nothing, or it holds for all. Enforce: a
-`SecretText` type as the only input of `Proxy::parse_endpoint` and the only output of
-the platform readers.
+Decide whether the wiping policy covers transient copies as well as stored credentials.
+If it covers both, require the platform readers to return `SecretText` and make that the
+only input type for the endpoint text in `Proxy::parse_endpoint`.
 
 Bench: N/A
 
@@ -113,38 +118,42 @@ Bench: N/A
 
 *From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
 
-`Entry::is_needed` (`Arc::strong_count(self) > 1 || strong_count(&self.nonces) > 1`) and
-`Cache::entry` (`Arc::get_mut(entry).is_none()`, `strong_count == 1`) decide by them
-whether to forget a refused login or a script. They are asked under the lock of the list,
-which is what makes it sound, and the comments say so. A `Weak`, or a clone kept for a
-debug field, would silently change what is evicted. Noted, not urgent: a test pins the
-logins.
+In `logins.rs`, `Entry::is_needed` checks whether the strong count of the entry or its
+`nonces` exceeds one. In `pac/script/cache.rs`, `Cache::entry` checks
+`Arc::get_mut(entry).is_none()` and looks for a strong count of one when choosing a
+script to evict. Both hold the list lock during these checks. A weak reference can
+prevent mutable access, and a clone kept for debugging can change which entries
+survive. The login tests cover refusals and nonces under pressure.
 
 Bench: N/A
 
-## EDGE-038 - `connector.rs` holds four things
+## EDGE-038 - `connector.rs` holds evidence, streams and diagnostics
 
 *From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
 
-The route loop and its evidence (`Attempt`, `Reach`, `Phase`, `Error::evidence`,
-`Error::fallback`), the observed stream (`Heard`, `Wire`, `fault`), the stream types (`Tunnel`,
-`BlockingTunnel`, six trait impls), and the diagnostic mapping. The first is the
-security-relevant part (may traffic go to the next route?) and would profit from
-standing alone: `evidence` and `fallback` are two functions over the error, how far the proxy
-had answered and what was waited for, whose whole table could be one file, with the doc's lists
-"Failover tries the next route" and "When a proxy is marked down" next to it.
+The route loop now lives in `connector/search.rs`, in `Search::run` and
+`Search::failed`. The rules that decide whether traffic may go to the next route still
+live in `connector.rs`. They share the file with the stream observer (`Heard`, `Wire`,
+`fault`), the streams (`Tunnel` and `BlockingTunnel`) and the diagnostic mapping.
+
+Move `Error::evidence` and `Error::fallback` together with the relevant parts of
+`Attempt`, `Reach` and `Phase`. Keep the rules from "Failover tries the next route" and
+"When a proxy is marked down" in `docs/proxy-discovery.md` next to the decisions they
+describe.
 
 Bench: N/A
 
-## EDGE-039 - Two streams that watch, called `Heard`
+## EDGE-039 - Two stream wrappers named `Heard`
 
 *From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
 
-`Heard` in `connector.rs` and `Heard` in `pac/script/cache/fetch.rs` both wrap a stream to learn whether the peer
-ever said a word, with different rules about what counts as hanging up
-(`Line::note` lists kinds, `fault` goes by a marker and `Truncated`). The second exists
-since "the errors of HTTP do not say it". If `ConnectError` or the HTTP error told "no byte of a
-response came", the wrapper in the PAC fetch would go. That is a question to straumr-http.
+`connector.rs` and `pac/script/cache/fetch.rs` each define a `Heard` wrapper to track
+whether the peer sent any bytes. They recognise a hangup differently. `Line::note`
+checks error kinds, while `fault` checks for `Wire` and `Truncated`.
+
+The PAC fetch needs its wrapper because the HTTP error leaves out whether any response
+bytes arrived. If straumr-http exposed that information through `ConnectError` or the
+HTTP error, the fetcher could drop its wrapper.
 
 Bench: N/A
 
@@ -152,70 +161,103 @@ Bench: N/A
 
 *From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
 
-Here a refused kill is `SftpProcessStopFailed`, a warning. In straumr-proxy `Running::drop`
-drops the results of `kill` and `wait`, "What of that fails nobody can do anything about",
-and then waits without a limit on that thread. Both start programs of the system
-and can leave one behind. An operator hears of one of them.
+In `process.rs`, `stop` reports a failed kill through `SftpPipeFailed` with
+`PipeOp::Kill`. In straumr-proxy, `Running::drop` in `system/process.rs` discards the
+results of `kill` and `wait`. If the child survives, that thread can wait indefinitely.
+Only the SFTP operator hears about the failed kill.
 
-Move: one event `ProcessStopFailed { owner, kind }` for both.
-Enforce: nothing mechanical that is worth it. `Child::kill` in `disallowed_methods` for both
-crates would at least make each site give a reason.
-
-Bench: N/A
-
-## EDGE-057 - The Windows half of `ssh.rs` has never met an `ssh`
-
-*From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-`tests/openssh.rs` is `cfg(unix)`, as the comment in `.github/workflows/windows.yml` says. The
-process tests of the family crate run on Windows with a peer that is no `ssh`. So BUG-055, `NUL` as
-an askpass that answers nothing, the `KEEP` list with `SystemRoot`, the rule in `Said::parse`
-for a path in the mark, and the claim that a login failure is recognised there are untested.
-The runner image has an `ssh` client, if I remember it right.
-
-Move: at least `connect` to a `ProxyCommand` that ends, and a refused host key, with the
-system's own `ssh`.
-Enforce: `scripts/ci_required_tests.py`, which exists for exactly this.
+Move both reports to a shared `ProcessStopFailed { owner, kind }` event. Listing
+`Child::kill` in `disallowed_methods` for both crates would make each call site explain
+the exception.
 
 Bench: N/A
 
-## EDGE-058 - Processes that cannot be killed are kept and asked for ever
+## EDGE-057 - Windows tests use a stand-in for `ssh`
 
 *From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
 
-`orphans::ORPHANS` is a static list without a bound, whose thread asks each process again at
-least once a second as long as one is left. It takes a process that survives its kill, for
-instance one that hangs in a file system that is gone, on a runtime that has ended. A
-program that makes a runtime for each job and has such a mount collects them, and nobody
-hears of it. straumr-proxy bounds the same case with `HELPER_READERS`.
+The OpenSSH suite in `tests/openssh.rs` runs only under `cfg(unix)`, as the comment in
+`.github/workflows/windows.yml` says. On Windows the family tests run both drivers
+against `sftp_peer`. They cannot tell us whether Windows OpenSSH accepts `NUL` for
+askpass, whether `ISOLATED_ENVIRONMENT` with `SystemRoot` suffices, or whether
+`Said::parse` in `login.rs` recognises the path in the log prefix and lets the client
+identify a login failure.
 
-The blocking driver has a thread for each such process instead, equally without a bound or
-a word.
+Use the Windows runner's own `ssh` to test a connection with a `ProxyCommand` that
+exits and one with a refused host key. Check that the runner has the client and require
+the tests in `scripts/ci_required_tests.py`.
 
-Move: nothing can be done for the process, so tell: an event with the count when a
-process has not ended some seconds after its kill.
-Enforce: nothing beyond a test of the event.
+Bench: N/A
 
-Bench: NONE - needs processes that outlive their kill, with the wake-ups of whoever asks after them. Those of sftp-close all die of it.
+## EDGE-058 - The reaper keeps polling children that survive a kill request
 
-## EDGE-074 - A PAC worker whose thread is gone is reported as one that was too slow
+*From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
+
+On Unix, when a child outlives its Tokio runtime, `orphans::adopt` in
+`driver/tokio/child.rs` can add it to `ORPHANS`. The list has no size limit. The reaper
+polls surviving children with a delay capped at one second. A program that creates a
+runtime per job can accumulate children stuck on a lost file system. The blocking
+driver can leave a thread waiting for each child.
+
+In straumr-proxy, `helper::READERS` limits concurrent helper reads to 64. A reader can
+keep its permit after the child exits if a descendant holds stdout open.
+
+Report how many children are still running several seconds after a kill request. Test
+that event.
+
+Bench: NONE - Measuring reaper wake-ups requires children that survive a kill request.
+The children in `sftp-close` exit when killed.
+
+## EDGE-074 - A lost PAC worker looks like a timeout
 
 *Paths relative to `crates/straumr-proxy/src/`. From reading, not run.*
 
-`Worker::ask` in `pac/script.rs` returns `ScriptFailure::NoAnswer`, sets the script aside and marks the answer as
-hung, which gives `ProxyPacWorkerQuarantined`, both when the time is up and when the question cannot be sent or the
-reply channel closes without a reply. The second means that the thread panicked, in Boa or in our code. `start` tells
-the two apart for a load (`LoadTimeout` and `Engine`). It takes a panic on the script's thread during a call.
+In `pac/script.rs`, `Worker::ask` returns `ScriptFailure::NoAnswer` when the deadline
+expires, when it cannot send the question or when the reply channel closes without an
+answer. In each case it sets the script aside and records the wait in `hung`, which
+triggers `ProxyPacWorkerQuarantined`.
+
+A panic on the worker thread during evaluation can close the channel. Distinguish that
+case from a timeout as `start` already does during loading with `LoadTimeout` and
+`Engine`. Test a panic during a call.
 
 Bench: N/A
 
 ## EDGE-079 - A logger can still wait on its own proxy settings read
 
-Two reports can run before publication. In straumr-proxy, `aside.rs` and `pac/script.rs` start a
-`NamedThread`. On failure straumr-diagnostics reports `ThreadStartFailed` before returning.
-Also, `pac/script/cache/fetch.rs` follows redirects through straumr-http, which reports
-`HttpRedirect` before the script is available. A synchronous application logger that needs
-the same resolver can wait for the read that called it. Arrange delivery after publication
-and test reentry with a refused start and a redirected script under a hang guard.
+Two events can reach a synchronous logger before straumr-proxy publishes a result. In
+`aside.rs` and `pac/script.rs`, a failed `NamedThread` start triggers
+`ThreadStartFailed` in straumr-diagnostics before the caller gets the error. During a
+PAC fetch in `pac/script/cache/fetch.rs`, straumr-http can report `HttpRedirect` before
+the script is available.
+
+A logger that uses the same resolver can wait for the read that called it. Deliver the
+events after publication. Test reentry under a hang guard with a refused thread start
+and a redirected script.
+
+Bench: N/A
+
+## EDGE-080 - An empty hostname skips the nearest WPAD domain
+
+In straumr-proxy's `pac/wpad.rs`, `qualify` joins an empty host name to the search
+suffix `office.example.com`, producing `.office.example.com`. `domains` strips the
+leading dot and treats `office` as the host label. If DHCP yields no script, the first
+DNS query can go to `wpad.example.com` instead of `wpad.office.example.com`.
+
+Test empty host name files and files containing only whitespace. Keep the nearest
+eligible suffix when the host label is missing.
+
+Bench: N/A
+
+## EDGE-081 - Overlapping waits can miss the first proxy answer
+
+In straumr-proxy's `down.rs`, `DownList::before` returns `None` when the proxy has no
+record. If two waits start then and one gets an answer, `DownList::answered` has no
+record to remove. When the other wait ends in silence, `DownList::silent` has no
+earlier record ID to compare and can count that silence despite the answer.
+
+Qualify the guarantee in `docs/proxy-discovery.md` that an answer breaks a run of
+silence. Test the initially empty case alongside
+`an_answer_ends_the_silence_for_those_who_still_wait`, which starts with a record.
 
 Bench: N/A

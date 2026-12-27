@@ -39,14 +39,14 @@ Without another engine: run the script in a process of its own with a memory
 limit. Open question: a library has no binary of its own to start, so the
 application would have to supply one or let itself be started again.
 
-Bench: PARTLY - `brokkr bench proxy-pac --work load,evaluate --script all`, us_per_operation, load_us, load_peak_kib and loaded_rss_kib, and window_allocated_bytes and window_peak_bytes with `--build allocations`: the baseline for another engine. No script there tries to use up memory, and none runs in a process of its own. See straumr#162.
+Bench: PARTLY - `brokkr bench proxy-pac --work load,evaluate --script small,large`, us_per_operation, load_us, load_peak_kib and loaded_rss_kib, and window_allocated_bytes and window_peak_bytes with `--build allocations`: the baseline for another engine. No script there tries to use up memory, and none runs in a process of its own. See straumr#162.
 
 ### All unsafe code, for review
 
 Everything that uses `unsafe`, listed on 2026-12-23 at the owner's request, also where
 it looks unavoidable. The remarks on what could replace it are ideas from reading.
 None has been tried or measured. straumr-http, straumr-http-core, straumr-ws,
-straumr-time and straumr-diagnostics forbid it in their sources. The other published
+straumr-time, straumr-base and straumr-diagnostics forbid it in their sources. The other published
 crates deny it, with exceptions for the places below.
 
 straumr-crypto, CPU instructions and constant time:
@@ -86,6 +86,9 @@ straumr-tls, calls into the operating system:
 
 straumr-proxy:
 
+- [ ] `src/pac/wpad.rs`: `gethostname` on FreeBSD, OpenBSD, NetBSD and DragonFly BSD, for the name
+  that WPAD searches with.
+  Bench: N/A
 - [ ] `src/system/winhttp.rs`: Internet Options and PAC scripts through WinHTTP, with
   a callback and `Send` and `Sync` for its handle.
   Bench: NONE - needs Windows.
@@ -98,7 +101,7 @@ straumr-proxy:
 
 straumr-server:
 
-- [ ] `src/web/park.rs`: two calls of `kevent` on macOS and the BSDs. `rustix` marks it
+- [ ] `src/web/park/kqueue.rs`: two calls of `kevent` on macOS and the BSDs. `rustix` marks it
   unsafe because of the lifetime of descriptors. `poll` is the safe alternative, and
   costs more with many idle connections.
   Bench: NONE - needs macOS or a BSD, and server-idle runs on Linux alone.
@@ -119,9 +122,10 @@ Tests and tools, which are not in the published packages except for the first:
 
 - [ ] `straumr-crypto/src/memcheck.rs`: requests to Valgrind in assembly, for a test.
   Bench: N/A
-- [ ] Allocators that count or inspect allocations: `tests/alloc.rs` in straumr-tls,
+- [ ] Allocators that count or inspect allocations: `straumr-test-support/src/counting.rs`
+  for `tests/alloc.rs` in straumr-tls,
   straumr-http-core and straumr-sftp, `tests/web_alloc.rs` in straumr-server, and
-  `tests/{connections,memory,read_into,soak,wipe}.rs` in straumr-ws. The trait
+  `tests/{connections,memory,read_into,soak}.rs` in straumr-ws. Its `tests/wipe.rs` has its own. The trait
   `GlobalAlloc` is unsafe, so there is no other way to write one.
   Bench: N/A
 - [ ] `tests/keepalive.rs` in straumr-http and straumr-server: a call into Windows, to
@@ -180,7 +184,7 @@ code of their own, which is not listed here.
   A caller with a shorter handshake limit cannot lower it, and one behind a slow proxy cannot raise it. macOS has no
   such bound: `SecTrustEvaluateWithError` may fetch for as long as it likes.
   Bench: NONE - needs Windows with a slow or dead revocation server, and macOS; no bench runs `SystemTrust`.
-- **A largest RSA key that callers choose**, beside `min_rsa_bits`. `MAX_RSA_BITS` in `crates/straumr-crypto` is a
+- **A largest RSA key that callers choose**, beside `min_rsa_bits`. `SignaturePolicy::MAX_RSA_BITS` in `crates/straumr-tls/src/signature_registry/mod.rs` is a
   constant, so a root with RSA-16384 cannot be admitted and the cost of verification cannot be capped at 4096 bits.
   The minimum can be set above it, which leaves no RSA at all; that is documented and not refused.
   Bench: N/A

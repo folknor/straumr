@@ -23,36 +23,31 @@ square brackets is a question of the hunt's brief.
 
 ---
 
-## HTTP-004 - "A budget for a whole head" is worked out four times
+## HTTP-004 - "A budget for a whole head" is worked out twice
 
 *From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
 
-Four places want the same thing, a `Limits` in which one byte count bounds the
-head and no smaller default gets in the way, and each sets start line, header
-bytes, field line and field count one by one:
+Two places set start line, header bytes, field line and field count one by one
+to let one byte budget govern the head:
 
 | Site | How the count is bounded | What happens out of range |
 |---|---|---|
-| `UpgradeHeadScan::scan_lines` | `max_bytes.min(65_536)` | clamped to 24..=16 MiB |
-| `Connection::with_config` | list size / 32 + 2 | clamped, then unwrapped |
-| `HeadBuffer::request` / `response` | refused beyond 65,536 fields, `Limits::new()` as it is | the size is capped at 32 MiB |
+| `UpgradeHeadScan::scan_lines` | `max_bytes.min(65_536)` | parser budget clamped to 24..=16 MiB, whole head to 24..=32 MiB |
 | `straumr-proxy/src/handshake.rs` `Limits::new` | 65,536 | `Error::InvalidLimit` |
 
-The proxy needs four more calls. It pins `max_chunk_line`,
-`max_chunk_extension_bytes`, `max_trailer_bytes` and `max_trailer_fields` back to
-their defaults, because in `Limits` these follow the head budgets until they are
-set. `straumr-http/src/client.rs` does not: raising
+The proxy pins `max_chunk_line`, `max_chunk_extension_bytes`, `max_trailer_bytes`
+and `max_trailer_fields` back to their defaults because these follow the head budgets
+until set. `straumr-http/src/client.rs` does not: raising
 `ClientLimits::h1_response_head_bytes` to 16 MiB raises the trailer section, the
-chunk extensions and the sum of the interim heads with it. `session/http1.rs` says
-that it knows ("What it does not set follows them"). So of two callers that raise
-the head budget, one treats "follows" as a hazard to undo and the other as given.
+chunk extensions and the sum of the interim heads with it. `session/http1.rs`
+documents this.
 
 Move: `Limits::for_head(bytes)`, infallible or with one error, which sets the four
 together and leaves the body's budgets alone. Reconsider the "follows" defaults
 too: a chunk line that takes its limit from the start line has no reason beyond
-history, and it is why the table on `Limits` has five rows that name another row.
+history.
 Enforce: a textlint for `try_with_max_field_line` outside `limits.rs` would catch a
-fifth copy. A type for "head budget" is stronger.
+third copy. A type for "head budget" is stronger.
 
 Bench: N/A
 
@@ -67,17 +62,17 @@ Bench: N/A
 | smallest allocation 4096 | `buffer.rs` | no |
 | body window 16 KiB | `limits.rs` | no |
 | chunk size digits 16 | `body.rs` | no |
-| empty transfer codings 16 | a literal in `parse/interpret.rs` | no |
+| empty transfer codings 16 | `FieldScanPolicy` in `parse/interpret.rs` | no |
 | inline upgrade fields 16 | an array length in `parse/scanner.rs` | no |
-| head room 64 for a synthetic head | a literal in `h2/conn/mod.rs` | no |
-| remembered resets 256, factor 2 | a literal in `h2/conn/mod.rs` | no |
-| floor of 100 streams, factors 2 and 10 | literals in `Config::per_stream` and its callers | only by setting the result |
-| window updates per KiB, 16 MiB of them | `h2/conn/budget.rs` | no |
-| adaptive window limit 16 MiB, first delay 100 ms, longest 10 s, growth at 2/3 | `h2/conn/bdp.rs`, three of four as literals inside functions | no |
-| when an update is due, half a window | `credit_is_due` | no |
-| HPACK integer length 4 | `h2/hpack/int.rs` | no |
+| floor of 64 KiB for the default header block budget | `Config::get_max_header_block` | by setting the result |
+| remembered resets 256, factor 2 | `Connection::with_config` | no |
+| floor of 100 streams, factors 2 and 10 | literals in `Config::per_stream` and its callers | by setting the result or stream count |
+| 2 window updates per KiB, capped at 32,768 | `h2/conn/budget.rs` | no |
+| adaptive window limit 16 MiB, first delay 100 ms, longest 10 s, growth at 2/3 | `h2/conn/bdp.rs`, including the `LIMIT` constant | no |
+| when an update is due, half a window or the remaining credit | `credit_is_due` | no |
+| HPACK integer continuation bytes 4 | `h2/hpack/int.rs` | no |
 | fields never indexed, "over half the table" | `h2/hpack/encoder.rs` | no |
-| all HTTP/2 defaults | literals in `Config::new` | yes |
+| HTTP/2 settings | `Config::new` and its getters | yes |
 
 `straumr-tls` put its peer-facing bounds in `tls/limits.rs` with a lint
 (`tls-limits-owner`), `straumr-proxy` has `tuning.rs`, `straumr-http` `limits.rs`.
@@ -95,7 +90,7 @@ Bench: N/A
 
 *From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
 
-`Config::adaptive_window(true)` needs `set_time` before each `feed`. Without it the
+`Config::adaptive_window(true)` needs `set_time` as input arrives. Without it the
 window stays where it was and nobody is told: `handle` just finds `self.now` to be
 `None`. Both drivers do call it. A caller of the sans-IO engine gets a silent
 performance fault.
@@ -109,10 +104,10 @@ Bench: PARTLY - `brokkr bench http-body --protocol h2`: client_window_first agai
 
 *From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
 
-Continuation flood, control flood and unread answers end a connection
+Continuation flood, an oversized header block, control flood and output backlog end a connection
 as abuse (`is_abuse`). The core says it only in the returned error, which is right
-for a sans-IO core as long as the drivers report it. The client maps all but one of
-them to `ErrorKind::Protocol`.
+for a sans-IO core as long as the drivers report it. The client maps the oversized block to
+`LimitKind::ResponseHeaderList` and the others to `ErrorKind::Protocol`.
 
 A connection whose reset budget is used up is no such error: `Event::ResetsSpent`
 tells of it, and the web server tells its listener. The client retires the
@@ -135,7 +130,7 @@ The error model's first rule is one event per kind. Here:
 - `TooManyHeaders`: header fields, trailer fields, and a caller's slice that was too
   short (`SliceSink`), which is no fault of the peer.
 
-Three settings are behind the first, and the operator is told of one.
+Several settings are behind the first, and the operator is told of one.
 `straumr-http/src/session/http1.rs` can only map it to `ResponseHeadBytes`, also
 when it was `max_interim_bytes`, although `LimitKind::InterimResponses` exists there
 and is used for the count.
@@ -156,15 +151,15 @@ Bench: N/A
 *Out of range means three things.*
 
 - `Limits::try_with_*` refuses, with the range in the error.
-- `h2::conn::Config` clamps in silence: six setters. `max_header_list_size`,
-  `max_header_block`, `max_continuations` and `max_concurrent_streams` do neither, so
-  a zero makes a connection that refuses everything, or that ends at the first
-  request.
-- `UpgradeHeadScan` clamps what it is given to 24 bytes and 16 MiB.
+- `h2::conn::Config` clamps in silence: six setters. `max_header_block`,
+  `max_continuations` and `max_concurrent_streams` accept zero, which can rule
+  out nonempty blocks, continuations or new streams.
+- `UpgradeHeadScan` clamps its parser budget to 24 bytes through 16 MiB and
+  its whole-head budget to 24 bytes through 32 MiB.
 
-`straumr-http` refuses the same HTTP/2 values itself before it hands them over.
+`straumr-http` checks the window sizes itself before it hands them over.
 `straumr-server` does not, so `Http2::default().stream_window(1000)`
-serves with 65,535 (visible through `Http2::limits`), while the HTTP/1.1 limits beside it in the
+serves with 65,535 (visible through `Http2::limits(Limits::new())`), while the HTTP/1.1 limits beside it in the
 same configuration would have been refused.
 
 Move: `try_` setters for `Config` with `InvalidLimit`, the error that exists.
@@ -195,12 +190,12 @@ Bench: N/A
 
 *From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
 
-`HeadBuffer::request` / `response` and `OwnedRequestHead::build` both take a method,
-a target and `(name, value)` pairs, write the HTTP/1.1 form and interpret it.
+`HeadBuffer::request` / `response` and `OwnedRequestHead::build` build heads from start-line parts
+and `(name, value)` pairs, write the HTTP/1.1 form and interpret it.
 
 - `HeadBuffer` checks each field and makes the spans itself, without the scanner.
   Whitespace around a value is an error. It has one budget, given as a number, and
-  no limit on fields or lines.
+  a ceiling of 65,536 fields and no separate line budget.
 - `build` writes text and scans it. Whitespace around a value is trimmed. It has the
   full `Limits`.
 
@@ -243,7 +238,7 @@ and has no effect that a test has to wait for. The one path that depends on it,
 `UsageError::InvalidState(BodyTokenExhausted)` and the "issue before emitting the
 head" order in `write_request` and `plan_response` are untested.
 
-The branch for targets without 64-bit atomics (a `Mutex<u64>`) is compiled by no
+The branch for targets without 64-bit atomics (a `Lock<u64>`) is compiled by no
 sweep: `aarch64`, `riscv64`, `windows*` and `macos*` all have them. It is also
 alone. `straumr-http`, `straumr-server` and `straumr-sftp` use `AtomicU64` without
 a condition. So the only users it serves are of this crate alone on such a target.
@@ -298,7 +293,7 @@ compaction and drop.
 
 Move: decide whether this is a feature. If so, a setting on `Limits` or `Config`
 that the drivers pass on, and the same for HTTP/2. If not, remove it: it costs a
-branch in the buffer, two test hooks inside production functions
+branch in the buffer, test hooks inside production functions
 (`wipe_growth::inspect` in `spare` and `drop`), and gives a promise that no user of
 the family can call in.
 Enforce: one owner for "zero this" and a textlint on `black_box` in this crate.
@@ -322,8 +317,8 @@ Bench: COVERED - `brokkr bench server-reply --protocol h1`: server_cpu_us_per_re
 *From `http-client`; paths relative to `crates/straumr-http/src/`.*
 
 `offload::run` picks its thread pool by Cargo feature and not by driver: with `blocking` on it is the
-`blocking` crate's pool, otherwise `tokio::task::spawn_blocking`. `straumr-proxy` and `straumr-ws` turn
-`straumr-http/blocking` on unconditionally. So adding either of them to a Tokio-only application moves the
+`blocking` crate's pool, otherwise `tokio::task::spawn_blocking`. `straumr-proxy` and the optional `dial` feature of `straumr-ws` turn
+`straumr-http/blocking` on. So adding either of them to a Tokio-only application moves the
 lookups and the root loading of its unchanged `Client::tokio` to other threads:
 
 - The pool's size then comes from the environment variable `BLOCKING_MAX_THREADS`, read by the `blocking`
@@ -331,7 +326,7 @@ lookups and the root loading of its unchanged `Client::tokio` to other threads:
   `max_blocking_threads` no longer counts.
 - A panic in the work is raised again in the caller with one pool and becomes an `io::Error` with the other.
 - The pool is shared with every `Body::reader` of the process, which holds a thread for as long as its read
-  blocks, and with the proxy's lookups. Enough stalled uploads delay all name lookups, see HTTP-052.
+  blocks, and with the proxy's lookups. Enough stalled uploads delay all name lookups.
 
 `Driver::default()` changes with the same feature: `Tokio` alone, `Blocking` as soon as somebody else enables
 `blocking`. Tokio code that relies on the default would get sockets on the async-io reactor. In this
@@ -418,7 +413,7 @@ Bench: N/A
 They are in
 `TransportConfig`, `ExchangeConfig`, `HeadTimeouts`, `Admission`, `TcpOptions`
 (`lib.rs`), `blocking::Config`, `web::Config`, and as bare fields on the two web servers
-(`worker_idle_timeout`, `poll_retry`, `session_output`, `listener`). Half of the defaults
+(`worker_idle_timeout`, `poll_retry`, `session_output`, `admission`). Some defaults
 are named constants at the top of `lib.rs`, the others are literals inside `Default`
 impls. `docs/timeouts-and-errors.md` is the closest to a list, and `README.md` calls it
 "every timeout and its default". Fact: that is not so. Missing are at least
@@ -426,9 +421,9 @@ impls. `docs/timeouts-and-errors.md` is the closest to a list, and `README.md` c
 `Stream`; `linger_bytes`, a byte count, is not there either.
 
 Besides these there are internal polling and pause intervals that only a reader of the code
-finds: `time::retry` 1 ms, `stub` 50 ms, `endpoint::SAMPLE` 100 ms, `PACE` 10 ms,
-`web/park.rs` 100 ms, `web/outbox.rs` 1 ms, `web/sync.rs` 50 ms, `web/drive.rs` 1 ms,
-`PROBE_READS` 16, `DISCARD_BLOCK` 4096. Together they decide how fast a stop is noticed.
+finds: `time::retry` 1 ms, `web/park.rs` 100 ms, `web/outbox.rs` 1 ms,
+`web/drive.rs` 1 ms, `PROBE_READS` 16, `DISCARD_BLOCK` 4096. The endpoint imports
+`SAMPLE` (100 ms) and `PACE` (10 ms) from `straumr-time`. Together they decide how fast a stop is noticed.
 Fix: one module `limits.rs`/`tuning.rs` for all named constants and defaults of the
 crate. Enforce: exactly as `tls-limits-owner` does, a textlint that forbids
 `const X: Duration` outside that file.
@@ -457,7 +452,7 @@ find or set:
 | `KEEP` | `compress.rs` | 2 encoders per codec per thread, a few hundred KiB each |
 | `PATIENCE`, `PAUSE` | `local.rs` | 1 s, 2 ms |
 | `PAUSE` in `pause()` | `park.rs` | 100 ms |
-| `Vec::with_capacity(1024)` | `park.rs`, epoll and kqueue each | events per wait |
+| `Vec::with_capacity(1024)` | `park/epoll.rs` and `park/kqueue.rs` | events per wait |
 | `[0; 512]` and `cap.min(512)` | `drive::drive` | first read of a head |
 | `Crowd::MOST`, `EMPTY` | `blocking.rs`, `chunks.rs` | 32 |
 | `DEEPEST` | inside `Failure::is_behind`, `outbox.rs` | 64 |
@@ -477,9 +472,9 @@ Bench: N/A
 *From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
 
 `docs/timeouts-and-errors.md` promises
-that every `ListenerEvent` is also a diagnostic. The reverse does not hold and is not said:
+that every `ListenerEvent` except `NoThread` is also a diagnostic. The docs mention direct poll reports. Other gaps remain too:
 an application that uses `with_events` never hears of `ServerPollWaitFailed`,
-`ServerPollRegistrationFailed`, `ServerEvicted`, `ServerStopping` or `ServerDrained`. The first two
+`ServerPollWaitFatal`, `ServerPollRegistrationFailed`, `ServerEvicted`, `ServerStopping` or `ServerDrained`. The poll events
 are failures of its server. They
 bypass `EventSink` and call `report!` themselves (`blocking/listener.rs`, `web/park.rs`).
 Fix: everything goes through `EventSink::emit`. Enforce: textlint, `report!` in
@@ -509,30 +504,20 @@ Bench: N/A
 ## HTTP-079 - The server's lists of its own error types are kept by hand and disagree
 
 *From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
-*`Kept::told` and `Shown` are two lists of "our" error types, kept by hand. Fact: they differ.*
+*`Kept::told` and `known` are two lists of "our" error types, kept by hand. Fact: they differ.*
 
-`Kept::told` and `Shown` are two lists of "our" error types, kept by hand. Fact: they differ. (`failure.rs`)
+`Kept::told` and `known` are two lists of "our" error types, kept by hand. Fact: they differ. (`failure.rs`)
 
-| Payload | `Shown` (full `Debug`) | `Kept::told` (survives sharing) |
+| Payload | `known` (recognised for `Debug`) | `Kept::told` (copied when shared) |
 |---|---|---|
 | `BodyError`, `Cancelled`, `UsageError`, `Http2Error`, `ResetCause`, `NoPlace`, `NoWorker`, `tls::Error`, `Expired` | yes | yes |
-| `PeerError`, `HandoffRefused`, `BufferedFinalRequired`, `InvalidSetting`, `Refusal`, `Silent`, `IdentityError` | yes | no |
-| `CutShort`, `WireTimeout` | no | no |
-| TLS's `TransportError`, `straumr_time`'s `Over`, an `io::Error` in an `io::Error` (from `time::of_stream`) | no | no |
+| `ConnectionError`, `ListenerError`, `HandoffRefused`, `BufferedFinalRequired`, `InvalidSetting`, `Refusal`, `Silent`, `IdentityError` | yes | no |
+| `CutShort`, `WireTimeout` | yes | no |
 
-  What follows:
-  - `Debug` of a failure below TLS, or of a timeout that ended a stream, shows a kind and
-    nothing more, although every part of it is ours and follows rule 6 of the error model.
-  - `&str` payloads of our own ("HTTP parser requested input without space", "unexpected HTTP
-    head state", "the TLS handshake is not complete") are hidden the same way. These are
-    invariants whose text is all there is.
-  - Latent: a shared `CutShort` comes back as `Kept`, and `cut_short()` is false for it, so
-    the server's own cut would be reported as a failure. The same goes for a `Cancelled` below
-    TLS, which `time::cancelled` no longer finds. I found no path that shares either: a
-    `CutShort` needs a connection that reads a head, and `blame` replaces the error once
-    the connection is over. So it rests on the order of calls. The test
-    `a_kept_error_is_recognised_the_same_whoever_holds_it` has six of the types and none
-    of these.
+  A shared `CutShort` comes back as `Kept`, and `cut_short()` is false for it.
+  If a transport error carrying `Cancelled` is shared, `time::cancelled` also
+  misses the payload behind `Kept`. The test
+  `a_kept_error_is_recognised_the_same_whoever_holds_it` covers neither case.
 
   Fix: one trait or one enum `Ours` with "how to copy it" and "may be shown", implemented
   beside each type, and both functions ask that. Enforce: a macro that makes both lists
@@ -541,13 +526,10 @@ Bench: N/A
 *From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
 *The list of "our" errors is kept in two places that disagree.*
 
-`Shown` (the redaction rule for `Debug`) and `Kept::told` (what keeps its payload when an
-error is shared) in `failure.rs` each enumerate the crate's payload types. `Shown` knows
-`PeerError`, `HandoffRefused`, `Silent`, `IdentityError` and `Kept`. `told` has none of
-these. And neither knows `outbox::Failure`, the private payload of every error from a
-parked session whose output failed. So the event for "a peer took nothing for the write
-timeout" prints as `Error { kind: TimedOut }`, although the type is ours, has a sentence
-and redacts its own cause.
+`known` (the redaction rule for `Debug`) and `Kept::told` (what keeps its payload when an
+error is shared) in `failure.rs` each enumerate the crate's payload types. `known` knows
+`ConnectionError`, `ListenerError`, `HandoffRefused`, `Silent`, `IdentityError` and `Kept`. `told` has none of
+these. `known` also shows `outbox::Failure` with its cause, while `told` wraps it when shared.
 
 Enforcement: yes. A private trait `Ours` implemented by each payload type, or one macro
 table that both read. Today a new payload type compiles and is wrong in both.
@@ -580,9 +562,9 @@ Bench: PARTLY - `brokkr bench server-connect --driver blocking,tokio,tokio-multi
 
 *From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
 
-`Acceptor::with_config` takes a `HandshakeSigner` by way of `tls::Identity`, and its
+`Acceptor::with_config` takes a `HandshakeSigner` by way of `tls::Identity::with_signer`, and its
 rustdoc recommends that. `set_identity` takes the server's own `Identity`, which can only come from
-PEM or DER: there is `From<Identity> for tls::Identity` and nothing the other way.
+PEM, DER or self-signing: there is `From<Identity> for tls::Identity` and nothing the other way.
 A stapled OCSP response cannot be renewed either: `set_identity` drops it, and there is no
 `set_config`. For a server that runs longer than its certificate that means a restart.
 Fix: `Acceptor::set_config(&ServerConfig)`, or `set_identity(impl Into<tls::Identity>)`.
@@ -594,11 +576,10 @@ Bench: N/A
 *From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
 *Each integration test has a harness of its own.*
 
-`threads.rs`, `concurrency.rs`,
-`disconnect.rs`, `tls.rs`, `http2.rs`, `making_room.rs` and `failures.rs` each have a
-`start` or `serve` with a `Running` that stops a server, a `head` that reads to the empty line,
-and their own `TIME` (3 s, 5 s, 8 s, 10 s for the same "it should have happened by now") and
-`SHORT` (75, 100, 150, 200 ms). A slow host needs these changed one by one. Many of the
+`threads.rs`, `concurrency.rs`, `disconnect.rs`, `tls.rs`, `http2.rs` and `making_room.rs`
+each have a `Running` that stops a server. `failures.rs` has its own `serve` and a `head`
+that builds a request. In `threads.rs` and `disconnect.rs`, `head` reads to the empty line.
+A slow host needs these changed one by one. Many of the
 sleeps wait to show that something does *not* happen, which a clock that is moved by hand can
 replace now that the server takes one. Move
 `Running`, the reader and the two times to one `tests/support` module. A textlint for
@@ -610,9 +591,9 @@ replace now that the server takes one. Move
 `Running` with `addr`, `stop`, `join`, an `ended()` that polls with a 5 ms sleep, and a
 `start` or `start_with` are in `tls.rs`, `http2.rs`, `making_room.rs`, `threads.rs` and
 `concurrency.rs`. `everywhere` with its panic collection is in `http2.rs` and
-`making_room.rs`, nearly word for word. `enum Kind` is in three. The patience for "it
-never happens" is `TIME` = 3 s, 5 s, 8 s or 10 s or `LONG` = 5 s or 10 s, and `SHORT` is
-75, 100, 150 or 200 ms, by file. The bound of `ended()` is a literal 2 s in `tls.rs` and
+`making_room.rs`, nearly word for word. `enum Kind` is also in `tls.rs`. The patience for "it
+never happens" is `TIME` = 5 s, 8 s or 10 s, or `LONG` = 10 s in `disconnect.rs`.
+`SHORT` is 150 ms in `concurrency.rs` and `failures.rs` and 200 ms in `threads.rs`. The bound of `ended()` is a literal 2 s in `tls.rs` and
 `threads.rs`, and `TIME` in `concurrency.rs`.
 
 Direction: `tests/support/` in this crate (as `straumr-ws` has one), or `Running` in
@@ -630,8 +611,8 @@ Bench: N/A
 `ContextInfo` has `shutdown: Option<watch::Receiver<bool>>` for Tokio and
 `stop: Option<StopToken>` for the blocking server, and `stopping()` and `wait_stop()` or
 them together. Application code that wants to await a stop has to know which server it
-is on, since `StopToken` has no future. The comment in `wait_stop` ("A caller can supply
-both kinds") exists only because of the two fields.
+is on, since `StopToken` has no future. `wait_stop` builds a `Sleeper` even for a
+Tokio-only stop and polls the watch receiver with its waker.
 
 Direction: one `StopToken` with `stopping()`, `wait(timeout)` and an async `stopped()`.
 
@@ -643,10 +624,10 @@ Bench: PARTLY - `brokkr bench server-idle --server blocking,tokio --state sync`:
 
 - **Silence and heartbeat of a source**: `Socket::pull` (`drive.rs`), `Runs::source`
   for the Tokio `Socket` (`runtime.rs`) and `Runs::source` for `Page` (`h2/job.rs`).
-  Each computes `Deadline::after(clock(), cfg.silence)`, filters `cfg.beat()` by
+  Each computes a deadline from the clock and the silence timeout, filters `cfg.beat()` by
   `reader.beats()`, keeps a tick, calls `reader.beat()` and checks the deadline again
   after a ready poll. I found no difference in outcome, but the `drive.rs` test
-  "a late heartbeat is still silence" covers one of the three.
+  `web_driver_a_late_heartbeat_is_still_silence` covers one of the three.
 - **16 KiB of upload progress per `upload_timeout`**: `UploadPump` (`exchange.rs`) with
   `window`/`full`/`progress`, and `Mail::deliver`/`read_deadline` (`h2/mail.rs`) with
   `waited`/`pace`/`progress`. The comment in `Inner` says "HTTP/1.1 counts in the same
@@ -668,12 +649,11 @@ Bench: PARTLY - `brokkr bench server-upload --driver blocking,tokio --protocol h
 
 *From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
 
-`Socket::say_goodbye` in `runtime.rs` and `Conn::say_goodbye` in
-`blocking/transport.rs` have the same steps: phase, `Closing::new`, shut the write side,
-discard up to `linger_bytes`, `UnexpectedEof` is fine, any other error is a failure of
-`Phase::Linger`, and a `LingerLimit` at the end. Only `Closing` is shared. The special
-cases already sit in different places: an evicted connection is handled at the top of
-one, and after the fact by `close()` in the other.
+`Socket::close` in `runtime.rs` and `Conn::close` in `blocking/transport.rs` each call
+`end_output` and `discard`. Both set the phase, bound the write shutdown, distinguish a
+shutdown that ends the reply from one after it, and limit the discard by time and bytes.
+They share `Goodbye` and `failure::goodbye`, but each driver decides when to skip the
+wait and when a shutdown error ends the reply as a failure.
 
 Bench: PARTLY - `brokkr bench server-connect --closer server --driver blocking,tokio --tls no,yes`: wall and latency_p99_us of connections that the server ends. Missed: unread input to discard, the linger limit, and the goodbye of an evicted connection by itself (it is only part of `--mode evict`).
 
@@ -682,9 +662,9 @@ Bench: PARTLY - `brokkr bench server-connect --closer server --driver blocking,t
 *From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
 
 `Threads::shared()` and the `static WORKERS` inside `Reply::into_reader` are fixed at
-their defaults, 10 s idle and 256 at once. They serve everything without a server: both
-`serve_connection`s, `App::exchange`, `App::call`, every `Concurrency`, and a reply that
-went through no app. The rustdoc points to `Request::set_threads`, but the two
+their defaults, 10 s idle and 256 at once. The two `serve_connection`s and `App::exchange` use shared threads, as do
+`App::call` by default and `Concurrency` through its public constructors. `Reply::into_reader`
+uses its own shared workers for synchronous work. The rustdoc points to `Request::set_threads`, but the two
 `serve_connection`s overwrite that: `drive` sets `req.threads = Some(threads.clone())`
 from `Threads::shared()`, and neither takes a `Threads`. `Concurrency::on` has the
 injection point, and it is private and used by one test.
@@ -694,7 +674,7 @@ that every `serve_connection` takes.
 
 Bench: N/A
 
-## HTTP-116 - Refusing any `content-encoding` is a rule nobody wrote down
+## HTTP-116 - Refusing any `content-encoding` is only mentioned in passing
 
 *From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
 
@@ -702,8 +682,8 @@ Bench: N/A
 `content-encoding: identity`, a GET, a path that does not exist (415 instead of 404), and
 a handler that wants the encoded bytes, such as a proxy or an object store. The tests
 (`reject_bombs_before_admission`) show that it is meant against decompression bombs, but
-this crate decompresses nothing. It is not in the rustdoc of `App`, `route` or `Config`,
-nor in `docs/`, and cannot be turned off.
+this crate decompresses nothing. The rustdoc of `App::layer` mentions the 415. The rule
+cannot be turned off.
 
 Direction: a policy per route or app, `identity` let through, and routing first.
 
@@ -715,12 +695,12 @@ Bench: N/A
 
 - `Direct::link` is an `Option<Socket<Transport>>` that `exchange` takes and puts back.
   Six sites say `expect("returned by the exchange")`.
-- `Socket::stream` in `runtime.rs` is an `Option` for the time after HTTP/2 lets go. Nine
+- `Socket::stream` in `runtime.rs` is an `Option` for the time after HTTP/2 lets go. Ten
   sites say `expect(HELD)`.
 - `furnish` takes `reply.offload.take().expect("set by Next::run")`, a promise between
   `drive.rs` and `app.rs`.
-- `Source` can be in four states, and `reader()`, `launch()`, `work()`, `drain()` and
-  `launch_empty()` each have an `unreachable!` for the ones that must not be there.
+- `Source::reader()` and `Streamed::launch()`, `work()`, `drain()` and
+  `launch_empty()` each have an `unreachable!` for unexpected variants.
 - `Exec::advance` and the future it polls talk through a `ParkCell`: whoever returns
   `Pending` has to have left an `Ask`, or means "only wake me". Nothing checks that. The
   failure mode is a connection that sleeps on.
@@ -743,7 +723,7 @@ Bench: N/A
 
 Every server counts its connections from one, and the blocking server its listeners from
 zero with no counterpart to `runtime::Server::listener`. Sharing one `App` between
-servers is supported and in the README. Their `ServerFailed { id, listener }` cannot be
+servers is supported (see `Threads` in `sync.rs`). Their `ServerFailed { id, listener }` cannot be
 told apart in the process-wide diagnostics, and neither can `req.info.id` in the app's own
 log.
 
@@ -777,10 +757,10 @@ Bench: N/A
 
 *From `ws`; paths relative to `crates/straumr-ws/`.*
 
-`accept`, `accept_with`, `connect` and `connect_with` have 10 s in both drivers. On the blocking one that ends a wait only
+`connect` and `connect_with` have 10 s in both drivers. On the blocking one that ends a wait only
 over the streams that HTTP-129 names as taking part. Over a bare `TcpStream` a peer that says nothing still keeps
-the thread, which the page of `accept` says. The trait of HTTP-129 would refuse that at compile time, as `Punctual` does for
-`accept_until` and `connect_until`.
+the thread. Requiring `Punctual` would refuse that at compile time, as `accept`, `accept_with`,
+`accept_until` and `connect_until` already do.
 
 Bench: PARTLY - `brokkr bench ws-handshake --driver blocking,tokio --side server,client`: us_per_handshake, what the limit on every opening adds.
 
@@ -797,5 +777,16 @@ Bench: PARTLY - `brokkr bench ws-handshake --driver blocking,tokio --side server
   within its `abort_on_panic`, so one whose drop panics ends the process.
 
 It takes a waker or an error type of the application's that panics.
+
+Bench: N/A
+
+## HTTP-165 - The server counts events lost after receiver drop as well as overflow
+
+When `try_send` fails, `straumr-server/src/events.rs` adds one to the counter of lost events, whether
+the queue is full or the receiver has been dropped. An application that stops listening on purpose
+sees the number grow as if it were too slow.
+
+Move: name both causes in the README of the server, and add a test that drops the receiver while the
+sender still counts.
 
 Bench: N/A

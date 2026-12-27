@@ -34,15 +34,13 @@ Since then the cryptography has become `straumr-crypto`. Where an entry gives pa
 *From `foundations`; paths relative to `crates/`.*
 *What the events leave out.*
 
-- `WsError::MessageTimeout` is reported by nobody (`Connection::tick`,
-  `check_progress`), while the idle and the close timeout beside it are.
 - `HttpDialFailed` has no fields. The caller of the event has an `Error` with a
   kind and a stage in hand (`Ticket::failed`). For a direct connection this is the only event of
   a failed dial that is not about TLS, so an operator sees that something could
   not be reached and not whether it was refused, unresolved, silent or local.
   `ProxyRouteFailed` has all that for a proxy.
 - No client event says which connection it is about. `HttpConnectionRetired`,
-  `HttpGoAway`, `HttpPingTimeout`, `HttpTlsFailed` and all `Ws*` and `Sftp*`
+  `HttpGoAway`, `HttpPingTimeout`, `HttpTlsFailed` and the `Ws*` and per-operation `Sftp*`
   events cannot be put together; only the server has an `id`. The README says
   events carry "connection IDs", without that restriction.
 - `ServerAcceptRetry` drops the `listener` that `ListenerEvent::AcceptRetry` has;
@@ -50,7 +48,7 @@ Since then the cryptography has become `straumr-crypto`. Where an entry gives pa
   `ServerPollWaitFailed` comes from two pollers and does not say which.
 - `ServerRequestTimeout` has no id and no listener, and it is a 503 that the server
   gave.
-- `HttpRetirement::PoolDropped` stands for three different reasons: HTTP-057.
+- `HttpRetirement::PoolDropped` does not say why the entry was dropped (`Entry::drop` in `straumr-http/src/session.rs`).
 
 Enforceable: that an event has an id, by construction: give the connection types a
 `Reporter { id }` that `report!` requires. Not the rest.
@@ -62,10 +60,10 @@ Enforceable: that an event has an id, by construction: give the connection types
 *From `http-client`; paths relative to `crates/straumr-http/src/`.*
 *An event of the client cannot be tied to anything.*
 
-The server's events have an `id`. None of the eleven that this crate sends has one. They are
+The server identifies connections by `id`. None of the HTTP events has one, including
 `HttpConnectionRetired`, `HttpDialFailed`, `HttpDialFailureReused`, `HttpOriginsEvicted`, `HttpGoAway`,
-`HttpPingTimeout`, `HttpTlsFailed`, `HttpAlternateAddress`, `HttpRedirect`, `HttpDecodeRejected`, and
-`EntropyUnavailable` for a multipart boundary.
+`HttpPingTimeout`, `HttpTlsFailed`, `HttpAlternateAddress`, `HttpRedirect`, `HttpDecodeRejected`,
+`HttpLookupQueued`, `HttpInvariant` and `HttpReplay`.
 With several connections at once, a `HttpGoAway`, a `HttpPingTimeout` and three `HttpConnectionRetired` do not
 say which belongs to which. A host may not be printed, but a number may. `Slot` already has a unique `id` for
 each connection of a client, and `Error` could give the same number to the caller.
@@ -98,7 +96,7 @@ match.
 - `ServerEvicted { count }`. Both emitters (`Pressure::evict` in `runtime.rs`, and
   `accept_loop` in `blocking/listener.rs`) hold the list of ids and reduce it to its
   length.
-- `ServerTaskPanicked` has no fields. The two sites in `Server::run` get a `JoinError`
+- `ServerTaskPanicked` has no fields. The closure in `Server::run` gets a `JoinError`
   from a `JoinSet`, whose task id could be mapped to a connection.
 - `ServerAcceptRetry { kind }` and `ServerRejected { id }` drop the `listener` that the
   `ListenerEvent` beside them has (`ListenerEvent::diagnostic` in `events.rs`, which is
@@ -110,7 +108,7 @@ exemption for each `Server*` variant would hold it.
 *From `ws`; paths relative to `crates/straumr-ws/`.*
 *No event says which connection.*
 
-None carries an identifier, or even whether it was a server's. Two hundred lines of `WsIdleTimeout` say that it
+None carries an identifier, though `WsFailed` gives the role. Two hundred lines of `WsFailed` say that it
 happens and not to whom. The server's events have an `id`. `Connection` could carry an optional number, given by whoever
 makes it and printed by its `Debug`, and a server could pass on the one it has. Enforced by: nothing. A lint
 cannot tell which event needs one.
@@ -118,12 +116,11 @@ cannot tell which event needs one.
 *From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
 *No event says which session.*
 
-Server events have an `id`. No `Sftp` event has. With more than one session in a process,
+`SftpStarted` and `SftpEnded` have a session number. The other events lack it. With more than one session in a process,
 "temporary file retained" and "process stop failed" cannot be assigned to anything.
-`Session` already has a number of its own, `identity`, from a process-wide counter, and
-nobody outside can see it.
+`Session::identity` supplies the number from a process-wide counter.
 
-Move: that number in each event and as an accessor on `Sftp` and in the errors that end a
+Move: that number in the other events and as an accessor on `Sftp` and in the errors that end a
 session. The process ID beside it for the process events.
 Enforce: by the type. A tuple `SftpSession(u64)` that each variant has to take.
 
@@ -134,10 +131,10 @@ Bench: N/A
 *From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
 
 `straumr-tls` emits events for path-building steps, skipped CRLs, entropy, key logging and the choice of
-TLS 1.2. It emits none when a handshake or a stream fails. An application that uses
-`TlsStream` directly, or the ureq connector, gets path rejections at `Debug` and nothing for an
+TLS 1.2. It reports peer refusal and verifier limits, but has no general event for a failed handshake or stream. An application that uses
+`TlsStream` directly, or the ureq connector, gets path rejections at `Debug` and no general failure report for an
 alert from the peer, `NothingInCommon`, `OfferRefused`, `QuietLimit`, `PeerFlood`, `SignerFailed`,
-`OwnSignatureInvalid` or `VerifierUnavailable`.
+`OwnSignatureInvalid`.
 
 The crates above fill the gap separately, and lose what matters:
 
@@ -146,9 +143,9 @@ The crates above fill the gap separately, and lose what matters:
   `certificate: false, kind: InvalidData` for a peer alert, a signer that failed and a flood alike.
   It also does not say whether the origin or the proxy was meant (`TlsPeer` exists beside it), and the
   same event is used for a setting that could not be used before any dial (`TlsPolicy::client`).
-- straumr-server: `ServerFailed { phase: Handshake, kind }`, with the same `kind`.
+- straumr-server: `ServerFailed { phase: Handshake, kind, .. }`, with the same `kind`.
 - straumr-proxy: `ProxyOriginTlsFailed`, with the route and whether it timed out and nothing else of the
-  failure, and `ProxyRouteFailure::ProxyTls { certificate }`.
+  failure, and `ProxyRouteFailure::ProxyTls`.
 
 The facade says that events may have "numeric protocol codes", so an alert code is
 allowed. `OwnSignatureInvalid`, which means that a signing device is faulty or has another key, is the
@@ -171,8 +168,8 @@ Bench: N/A
 
 `OBSERVER` is a process-wide `OnceLock<fn(Event)>`. Being a `fn` and set once, a
 second test in the same binary cannot install one, and the state has to be a
-`static`. The tests say so: "the only observer in this binary" in
-straumr-server, a separate `tests/diagnostics.rs` in http, proxy, sftp and tls, and the crate's
+`static`. The tests say so: "only observer in the unit test binary" in
+straumr-server, a separate `tests/diagnostics.rs` in http, proxy, sftp, ws and tls, and the crate's
 own `tests/log.rs`, "separate from tests that install an observer".
 
 For events told on the thread of the test a process of its own is not needed: `straumr-tls/src/observed.rs`
@@ -198,9 +195,8 @@ Bench: N/A
   turn". Used by the sockets of http, proxy and ws dial.
 - `straumr-tls/src/stream/asynchronous.rs`: `read_some` and the write loops
   `continue` at once, without bound.
-- `straumr-ws/src/opening.rs`, `permit`: at once, but at most 64 calls a poll.
-  The established driver: a budget of 64 too (`BUDGET` in `tokio.rs`, and a bare
-  literal in `permit`).
+- `straumr-ws/src/opening.rs`, `permit`: at once, but at most 64 calls a poll when there is a cutoff.
+  The established driver: a budget of 64 too (`tuning::TURN` in `tokio/split.rs` and `permit`).
 
 `reference/error-model.md` ("Streams") states the second one for everybody:
 "`Interrupted` is dealt with inside, by making the call again at once." The rustdoc
@@ -251,11 +247,8 @@ Bench: PARTLY - `brokkr bench tls-stream --driver tokio,futures-io --read-bytes 
 
 *From `foundations`; paths relative to `crates/`.*
 
-`straumr_time::sockets::SAMPLE` (100 ms) is documented as "how often a wait that
-nothing may wake looks for a reason to end". The same question has other answers:
-50 ms in `straumr-server/src/stub.rs` (`pause`), 50 ms in
-`straumr-server/src/web/sync.rs` (`ContextInfo::wait_stop`), 50 ms
-`SIGNER_WAIT_SLICE` in straumr-tls, 50 ms `CF_RUN_LOOP_SLICE` in straumr-proxy,
+`straumr_time::sockets::SAMPLE` is 100 ms. The same question has other answers:
+50 ms `SIGNER_WAIT_SLICE` in straumr-tls, 50 ms `CF_RUN_LOOP_SLICE` in straumr-proxy,
 and 100 ms `TransportConfig::read_slice`, a literal that is not `SAMPLE`. The
 pause for a stream that says it is ready and is not is `PACE` (10 ms) in
 straumr-time and `PAUSE` (1 ms) in `straumr-server/src/time.rs`, `retry`, for the
@@ -272,24 +265,18 @@ no, except by the constants being the only ones there.
 nothing". Same value, same reason. The neighbouring case in `Crowd` uses
 `straumr_time::sockets::PACE` instead.
 
-Bench: PARTLY - `brokkr bench server-idle --server callback --state idle,sync`, `brokkr bench server-idle --server blocking --state sync,stalled` and, for the slice of a signer, `brokkr bench tls-connect --driver tokio --signer descriptor --wait-us 100000`. Read voluntary_switches_per_connection_s for the servers and signer_done_to_resume for the signer. Misses the stub server, the macOS run loop, and the pauses for a stream that lies about being ready. See straumr#112.
+Bench: PARTLY - `brokkr bench server-idle --server callback --state idle,sync`, `brokkr bench server-idle --server blocking --state sync,stalled` and, for the slice of a signer, `brokkr bench tls-connect --driver tokio --signer descriptor --wait-us 100000`. Read voluntary_switches_per_connection_s for the servers and signer_done_to_resume for the signer. Misses the macOS run loop, and the pauses for a stream that lies about being ready. See straumr#112.
 
 ## SHR-023 - Base64 and the civil calendar are written again
 
 *From `foundations`; paths relative to `crates/`.*
-*Base64 and `tchar` again.*
+*Base64 again.*
 
 - Base64: `straumr_crypto::der::base64_encode`/`base64_decode` (public),
   `straumr-ws/src/keys.rs` (`encode_base64`, with its own alphabet), and the
   `base64` crate in straumr-http, straumr-proxy and straumr-server. Two
   hand-written encoders and a dependency for one alphabet. ws can say that it
   wants a fixed-size array without allocating; `is_opening_key` needs only the alphabet.
-- `is_tchar`: `straumr-server/src/web/forwarded.rs` has its own, ten lines
-  below code that imports `trim_ows` from `straumr_http_core::grammar`, which
-  exports `is_tchar`. Every other user in the family takes that one. Also
-  `straumr-http-core/src/h2/conn/priority.rs` lists the characters inline.
-  Delete both. Enforceable: textlint on `fn is_tchar` outside
-  `grammar/class.rs`.
 
 *From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
 *Two calendars and two Base64 encoders in the family.*
@@ -314,7 +301,7 @@ Neither is a wrong answer today: both have tests. If they stay, the family tests
   `straumr-time` is under `straumr-tls` already, though its subject is timeouts.
   Nothing keeps the two in step; each has its own tests.
 
-Bench: PARTLY - `brokkr bench ws-handshake --side client --transport memory` (us_per_handshake) has the encoder of straumr-ws, and `brokkr bench roots-load --source pem` (wall) the PEM decoder of straumr-crypto. Misses the users of the `base64` crate, both calendars by themselves, and `is_tchar` in `web/forwarded.rs`.
+Bench: PARTLY - `brokkr bench ws-handshake --side client --transport memory` (us_per_handshake) has the encoder of straumr-ws, and `brokkr bench roots-load --source pem` (wall) the PEM decoder of straumr-crypto. Misses the users of the `base64` crate and both calendars by themselves.
 
 ## SHR-024 - Secrets are wiped with several strengths
 
@@ -376,19 +363,11 @@ Enforced by: a text rule on `black_box` in `src/` and one on the alphabet.
 its own, although the crate depends on straumr-crypto. `notes/todo.md` has it in its list of
 unsafe code.
 
-But the wipe does not reach what matters. `set_askpass` copies the secret into an
-`OsString` for each spelling of the prompt. These copies live in `SshCommand`, in
-`ValidatedSshConfig`, which is made to be kept for reconnects, and in the `Command` until
-the session exists, and are freed as they are. `ValidatedSshConfig::command` clones them for
-each connect. So with the built-in askpass, the only case where this crate passes the
-secret on, the wiped copy is one of at least three. `docs/security.md` says
-"`Secret` wipes its allocation", which is true and will be read as more.
-
-Move: keep `Secret` in the template and make the variables in `render`. That leaves the
-copies in `Command` and in the child, which nobody can wipe. Then say so in
-`docs/security.md`. If the wiping is to have one owner, it is a crate of its own below both.
-Enforce: `Environment` overrides typed as an enum with a `Secret` variant, so that a secret
-cannot be an `OsString` before `render`.
+The template in `ValidatedSshConfig` holds a `Secret` and the prompts.
+`ValidatedSshConfig::command` clones the template for each connect.
+`SshCommand::render` copies the secret into the environment of the `Command`
+for each spelling of the prompt. The wipe does not reach those copies or
+the child's environment. Say so in `docs/security.md`.
 
 Bench: PARTLY - `brokkr bench ws-messages --transport memory --size 1048576 --flow recv,send` (wall) for the message buffers, and `brokkr bench ws-messages --transport memory --flow send --side client --size 16 --send queued --depth 64` for the mask keys. The wipes of straumr-http-core are off by default and no bench turns them on, no bench uses the `Secret` of straumr-sftp, and whether a wipe really happens is for a test. See straumr#152.
 
@@ -412,7 +391,7 @@ Worse is the finding of blocks, since `pem_decode` handles one block of one labe
 
 - `der::pem_decode`: the marker anywhere, also in the middle of a line; a second one of the same label is an error;
 - `AnyPrivateKey::from_pkcs8_pem`: `contains` of two full headers;
-- `jose.rs::from_pem`: the text has to *start* with the RSA header, so a comment before a PKCS#1 key makes it look for PKCS#8;
+- `straumr-crypto/src/jose.rs::from_pem`: the text has to *start* with the RSA header, so a comment before a PKCS#1 key makes it look for PKCS#8;
 - `roots.rs::add_file`: only a header at the start of a line, "a marker embedded in a broken header or a comment cannot start a
   new trust anchor";
 - `straumr-server::tls::Identity::from_pem`: splits the chain at `END` lines and the key at `-----BEGIN `.
@@ -443,9 +422,9 @@ Enforce: a textlint on `-----BEGIN ` outside `straumr-crypto/src/der/pem.rs`.
 *From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
 *PEM labels are literals at every use.*
 
-`"PRIVATE KEY"` is spelled in `straumr-crypto/src/rsa/codec.rs` (three times), `straumr-crypto/src/ec/boxed.rs` (twice),
-`straumr-crypto/src/ec/x25519.rs` (twice) and `straumr-crypto/src/keys/private.rs`. `"RSA PRIVATE KEY"` is in
-`straumr-crypto/src/rsa/codec.rs` three times, `"EC PRIVATE KEY"` in `straumr-crypto/src/ec/boxed.rs` twice.
+`"PRIVATE KEY"` is spelled in `straumr-crypto/src/rsa/codec.rs`, `straumr-crypto/src/ec/boxed.rs`,
+`straumr-crypto/src/ec/x25519.rs` and `straumr-crypto/src/keys/private.rs`. The RSA and EC codecs
+also repeat `"RSA PRIVATE KEY"` and `"EC PRIVATE KEY"` respectively.
 `"ENCRYPTED PRIVATE KEY"` is a constant in `straumr-crypto/src/der/pkcs8/pbes2.rs` and a literal in
 `straumr-crypto/src/keys/private.rs`. Some labels are constants already (`PUBLIC_LABEL` in
 `straumr-crypto/src/rsa/codec.rs`, `SPKI_LABEL` in `straumr-crypto/src/keys/public.rs`).
@@ -494,10 +473,10 @@ Bench: N/A
 *From `foundations`; paths relative to `crates/`.*
 *Clocks for tests.*
 
-`HandClock` is the shared one. Beside it I count some twenty-five implementations of `Clock` in
+`HandClock` is the shared one. Beside it there are many implementations of `Clock` in
 test code: `Manual(Mutex<Instant>)` with a sleep that never ends in
 `straumr-time`, `straumr-http/src/client.rs`, `straumr-proxy` (`connector.rs`,
-`logins.rs`, `work.rs`, `tuning.rs`, `testing.rs`, `pac/script.rs` more than once) and
+`logins.rs`, `work.rs`, `network.rs`, `testing.rs`, `pac/script/cache/tests.rs` more than once) and
 `straumr-http/tests/driver.rs`; `Ticking` and `Leaping` in `straumr-http/src/client.rs`,
 `socket.rs` and `straumr-ws/tests/async_driver.rs`; `Still`, `Jump`, `Slow`,
 `Late`, `Behind`, `ManualClock`. Most are one of four behaviours: moved by hand
@@ -542,7 +521,7 @@ Bench: N/A
   `straumr-family-tests/tests/stuck.rs` (`configs`), `straumr-server/tests/tls.rs`
   and `peers.rs`, `straumr-tls/tests/support/mod.rs` and `ureq_projects.rs` have
   close relatives. The validity (2024 to 2044 or 2045) is written out in well over a dozen
-  places, half with one end and half with the other.
+  places, with different end years.
 - `serve` (a thread per connection, `Peer::new(socket, LIMIT)`): the same
   function in the same two files; a serving-once version in
   `straumr-http/tests/{driver,tls_errors}.rs`.
@@ -563,7 +542,7 @@ Enforceable: no, except the date by a textlint on `Time::utc\(204`.
 *From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
 *Validity periods of test certificates are written out everywhere, and expire.*
 
-`Time::utc(2024, 1, 1, ..)` to 2034, 2044 or 2045 is written out in some twenty places in `tls/tests/`, `stream/tests.rs` and `tests/`,
+`Time::utc(2024, 1, 1, ..)` to 2034, 2044 or 2045 is written out in `tls/conn/tests/`, `stream/tests.rs` and `tests/`,
 with at least three different ends. Tests that pin no `verification_time` go by the clock of the machine. Those
 with 2034 begin to fail then, all at once, and on any machine whose clock is before 2024 today. Some tests are
 right about it: `options.rs` has a `now()` of 2030 and pins it.
@@ -576,9 +555,9 @@ function. Enforced by: a textlint for `Time::utc(2024, 1, 1` outside the two hel
 *Test keys and dates are set up again in each file.*
 
 `test_util::rsa_test_key_a` and `rsa_test_key_b` in `straumr-crypto/src/test_util.rs`, which the unit tests of straumr-tls
-compile in by path, load the two RSA test keys. `crl.rs` and `ocsp.rs` each have `rsa_a` and `rsa_b`
-with their own `include_str!`, `tls/pki/crls.rs` one more, and `tls/pki/revocation.rs` three inline. (`sct.rs` calls the shared one, then encodes and decodes the
-key to get a copy, though the type is `Clone`.) `fn validity()` from 2024 to 2034 is written eight times. Nobody compares it with the real clock as far as I saw, so
+compile in by path, load the two RSA test keys. `x509/crl.rs` and `x509/ocsp.rs` each have `rsa_a` and `rsa_b`
+with their own `include_str!`, `tls/pki/crls.rs` one more, and `tls/pki/revocation.rs` three inline. (`x509/sct.rs` calls the shared one, then encodes and decodes the
+key to get a copy, though the type is `Clone`.) `fn validity()` from 2024 to 2034 is repeated in `x509/crl.rs`, `x509/ocsp.rs` and `x509/sct.rs`. Nobody compares it with the real clock as far as I saw, so
 2034 is no deadline. Move: `test_util`. Enforce: yes, a text rule that, in the unit tests, `testdata/rsa2048_test_` occurs in `test_util.rs` only.
 
 *From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
@@ -598,8 +577,8 @@ Bench: N/A
 *From `foundations`; paths relative to `crates/`.*
 
 `straumr_test_support` has `patience()`, set by `STRAUMR_TEST_PATIENCE`, with `watched`, `guarded` and `eventually` on top
-of it. The guards of straumr-tls and the family tests use them. Many tests in straumr-server, straumr-proxy, straumr-sftp,
-straumr-http and straumr-ws still give `recv_timeout` a number of their own where they mean "long enough that only a hang
+of it. The guards of straumr-tls and the family tests use them. Many tests in straumr-server, straumr-proxy, straumr-sftp
+and straumr-http still give `recv_timeout` a number of their own where they mean "long enough that only a hang
 reaches it", and a slow machine cannot raise those.
 
 Move: go through them, and leave alone each time that is what the test is about. A text rule would be noisy, for the same
@@ -646,5 +625,27 @@ Bench: N/A
 
 Move: retain the behavior and rationale in each comment. Remove the labels and cover these forms in
 the `no-audit-labels` comment rule in `brokkr.toml`, keeping unrelated terms such as SHA-224 clear.
+
+Bench: N/A
+
+## SHR-043 - Basic credentials survive in intermediate strings
+
+`basic_authorization` in `straumr-proxy/src/auth/basic.rs` wipes the raw `user:password` pair. The
+Base64 text of it, which `STANDARD.encode` returns, and the whole header value that `format!`
+makes are strings of their own and are freed as they are. `set_sensitive` on the `HeaderValue` only
+keeps it out of `Debug`.
+
+Move: decide it together with SHR-024. Either encode into one buffer that is wiped, or say in
+`docs/security.md` that the header value itself is not wiped.
+
+Bench: N/A
+
+## SHR-044 - The RSA encrypted fixture loses the decryption cause
+
+The test helper `from_pkcs8_pem_encrypted` in `straumr-crypto/src/rsa/tests/fixtures.rs` turns every
+failure of `pbes2::decrypt_pem` into `der::Error::Malformed`. A test that fails there does not say
+whether the PEM, the password or the parameters were at fault.
+
+Move: hand the error on as it is.
 
 Bench: N/A

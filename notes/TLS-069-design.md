@@ -1,9 +1,7 @@
 # TLS and X.509 errors
 
-Spar 01a2b4c3-a937-7232-a808-54465726e308 agreed on four links.
-The starting tree had 286 lines matching `Error::Malformed` in 17 files
-under `src/x509` and 415 matching the four bare errors under `src/tls`,
-including tests. Each grammar needs its own review of first faults.
+The design has four links. The first landed in debb69a. TLS-068, TLS-006 and
+TLS-069 remain open. Each grammar needs its own review of first faults.
 
 ## Rules across links
 
@@ -19,21 +17,12 @@ in `source()` and give each layer its own sentence. Preserve the size check
 on `tls::Error`. Update all callers and tests, including exact reasons beside
 independent expected wire codes, and run the full gate for each link.
 
-## 1. TLS-070, local failures
+## 1. Local failures (landed in debb69a)
 
-The first link separates `Internal(InternalFault)`, `Exporter(ExporterFault)`
-and `RsaSigning(rsa::Error)`. All three are local to ureq. RSA entropy and
-failed self-check retain their existing errors. ECDSA was settled by b9fa872.
-The TLS 1.2 client already uses `Ephemerals::agree` and InappropriateState
-for a missing key. Both offer paths retain recognized suite IDs. A TLS 1.3
-server selecting a TLS 1.2 suite from a mixed offer is still a peer fault.
-
-Preserve a21e35b's injected retry failures and wire tests. Carry the checked
-suite with the group through CH2. KeyUpdate checks decoding before traffic,
-then flood accounting and pending bytes before the application epoch.
-TLS 1.2 checks exporter label then context before handshake readiness.
-TLS 1.3 checks readiness before output then label. Public dispatch first
-requires a live session. Exporter misuse leaves output and session intact.
+Commit debb69a added `Internal(InternalFault)`, `Exporter(ExporterFault)`
+and `RsaSigning(rsa::Error)`. In `tls/error.rs`, `Error::client_fault` classifies
+all three as local for ureq. Keep their alert mappings and sources when
+changing the remaining errors.
 
 ## 2. TLS-068, limits
 
@@ -48,7 +37,7 @@ to select a version before charging the peek bound.
 Split three uses of alert 22. Handshake reassembly is a local budget on
 bytes waiting. Oversized inbound records violate protocol. Outbound guards
 in codec/record and crypto/aead and aead12 are local production failures
-under Internal. Test rollback, sequence use and first latched write error.
+under `Internal` with new reasons for these guards. Test rollback, sequence use and first latched write error.
 Leave BadRecordMac and its early-data skip behavior intact.
 
 ## 3. TLS-006, X.509 grammar

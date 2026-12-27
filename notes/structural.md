@@ -51,10 +51,6 @@ constructor, and report it as an `ExtraRootError`. From reading, not run.
 
 Bench: NONE - needs Windows and macOS, and a root on which the two parsers disagree.
 
-## HTTP
-
-## SFTP
-
 ## Server
 
 ## STR-916 - The Tokio servers do not notice that a Unix socket will never have room again
@@ -106,5 +102,3 @@ release has the fix: require that version in the manifest of straumr-http, for
 at whether a new timer still notifies the reactor.
 
 Bench: NONE - needs Windows; http-callers with TCP there would show it.
-
-## Proxy
