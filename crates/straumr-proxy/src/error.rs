@@ -858,6 +858,10 @@ pub enum SettingsProgramFailure {
     /// None if the output thread disappeared before reporting a result.
     ReadOutput(Option<io::Error>),
     Wait(io::Error),
+    /// It has ended and nobody can say how, so what it printed is not used. An application
+    /// that ignores `SIGCHLD` never learns it, and one that reaps every child can be faster
+    /// than this crate.
+    Reaped(io::Error),
     Deadline,
     OutputLimit,
     InvalidUtf8,
@@ -871,7 +875,8 @@ impl SettingsProgramFailure {
             Self::Spawn(error)
             | Self::WorkerStart(error)
             | Self::ReadOutput(Some(error))
-            | Self::Wait(error) => Some(error),
+            | Self::Wait(error)
+            | Self::Reaped(error) => Some(error),
             Self::Stopped
             | Self::MissingOutput
             | Self::ReaderCapacity
@@ -892,6 +897,8 @@ impl SettingsProgramFailure {
             | Self::MissingOutput
             | Self::ReadOutput(_)
             | Self::Wait(_)
+            // It is a matter of the application, which mostly does the same to the next one.
+            | Self::Reaped(_)
             | Self::OutputLimit
             | Self::InvalidUtf8
             | Self::Exit(_) => Says::Source,
@@ -915,6 +922,7 @@ impl fmt::Debug for SettingsProgramFailure {
             }
             Self::ReadOutput(None) => "ReadOutput(None)",
             Self::Wait(e) => return f.debug_tuple("Wait").field(&SafeDebug(e)).finish(),
+            Self::Reaped(e) => return f.debug_tuple("Reaped").field(&SafeDebug(e)).finish(),
             Self::Deadline => "Deadline",
             Self::OutputLimit => "OutputLimit",
             Self::InvalidUtf8 => "InvalidUtf8",
@@ -932,6 +940,9 @@ impl fmt::Display for SettingsProgramFailure {
             Self::MissingOutput => "missing standard output pipe",
             Self::ReadOutput(_) => "could not read output",
             Self::Wait(_) => "could not wait for exit",
+            Self::Reaped(_) => {
+                "its exit status is lost, as where the application ignores SIGCHLD or reaps every child"
+            }
             Self::Deadline => "did not finish within the deadline",
             Self::OutputLimit => "output limit exceeded",
             Self::InvalidUtf8 => "output is not UTF-8",
@@ -1433,6 +1444,9 @@ mod tests {
             Error::KdeSettings(FileFailure::Read(foreign())),
             lookup(PacFailureCause::Discovery(WpadFailure::Lease(
                 SettingsProgramFailure::Wait(foreign()),
+            ))),
+            lookup(PacFailureCause::Discovery(WpadFailure::Lease(
+                SettingsProgramFailure::Reaped(foreign()),
             ))),
             lookup(PacFailureCause::Discovery(WpadFailure::Domain {
                 file: Some(HostFile::ResolvConf),

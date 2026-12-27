@@ -201,11 +201,14 @@ fn supervise(
             Ok(None) if alarm.poll(&mut context).is_ready() => return Err(Failure::Deadline),
             Ok(None) => thread::park_timeout(pauses.pause()),
             Err(error) => {
-                if is_gone(&error) {
-                    // Its number can belong to another program by now.
-                    running.child = None;
+                if !is_gone(&error) {
+                    return Err(Failure::Wait(error));
                 }
-                return Err(Failure::Wait(error));
+                // Its number can belong to another program by now. The output is there and
+                // may be whole, but a program that failed can print a part of its settings,
+                // and that it fails is how it says that there are none.
+                running.child = None;
+                return Err(Failure::Reaped(error));
             }
         }
     }

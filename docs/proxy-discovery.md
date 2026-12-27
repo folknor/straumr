@@ -257,6 +257,14 @@ for missing NetworkManager profiles and for [WPAD](#wpad) lease discovery. A
 `ProxyHelperMissing` and `ProxyHelperFailed` of `straumr-diagnostics` say so each time,
 with what was asked for, and the second with the exit code.
 They come [after the result](#events-of-a-lookup).
+
+In an application that ignores `SIGCHLD` the exit status of every helper is lost, and in one that
+reaps every child itself, as with `waitpid(-1)`, whenever it is faster. Without the status nobody knows
+whether what the helper printed is all of it, so reading the settings fails with
+`SettingsProgramFailure::Reaped`, and never leads to a direct connection. Such an application has
+to give the settings itself, with `SettingsSource::reader` or as fixed settings, and to
+leave `auto_detect` off in them, since a search with WPAD runs `nmcli`.
+
 An unknown proxy mode in GNOME, MATE, KDE, or NetworkManager fails every target with
 `Error::InvalidSystemSettings` rather than going direct.
 
@@ -438,21 +446,29 @@ during loading is remembered for the failure TTL.
 ### Names that a script asks for
 
 `dnsResolve`, `dnsResolveEx`, `isResolvable`, `isResolvableEx` and `isInNet` ask the
-system's resolver in Boa. A name that it says does not exist, and one that it says nothing about within
-`PacScriptTuning::dns_timeout`, are the same to the script: `null`, `false` or an empty
-text. Many scripts ask for a name of the office to find out whether they are in it, and
-say `DIRECT` if not. So while DNS is slow, traffic can go past the proxy.
+system's resolver in Boa. A name that it says does not exist, one that it says nothing about within
+`PacScriptTuning::dns_timeout`, and one that it cannot say anything about are the same to the
+script: `null`, `false` or an empty text. Many scripts ask for a name of the office to find out whether they are in it, and
+say `DIRECT` if not. So while DNS is slow or broken, traffic can go past the proxy.
 
 - The event `ProxyPacShortage` says that a script was told less than it asked for, and
   why. `loading` tells whether that was while it was loaded.
 - An answer is kept for `PacScriptTuning::dns_ttl`, also that a name does not exist. That
   nothing is known is not kept: the lookup goes on, and the next question after its
   answer uses that while it is fresh. Until then the script is told at once that the name
-  does not exist, and waits no more once `dns_timeout` is over. The system's resolver decides how long it tries. When it gives
-  up, that cannot be told from a name that does not exist.
+  does not exist, and waits no more once `dns_timeout` is over. The system's resolver decides how long it tries.
+- It can also end without an answer: no name server was there, or one had a failure or refused to say.
+  A script that asks is told that the name does not exist, and the event has the cause `NameLookup`. The
+  name is asked for again by the first question that needs it after five seconds, or after
+  `dns_ttl` if that is shorter. It can be sooner if the script asks for so many names that there is no room
+  to remember this one, and all names are forgotten with the thread of the script: when it did not load, was
+  set aside, or is not kept any longer (`PacTuning::script_ttl`). For some names a system says so each time, such as those of a
+  zone whose name servers are broken. A failure for want of something on this host, such
+  as too many open files, is not remembered at all.
 - A script whose top level was told so is loaded again, without another fetch, before the
-  next question once it is known that the name does exist, or if this host could not look
-  it up at all. It begins anew then, with nothing of what it had put aside. If it does not
+  next question once it is known that the name does exist, when a name that the resolver could not say
+  anything about is to be asked for again, or if this host could not look
+  it up at all. This happens once for a question, at its beginning. The script begins anew then, with nothing of what it had put aside. If it does not
   load, the lookup fails, and the next one tries again. What a script puts aside in a call
   of `FindProxyForURL` is no reason to load it again, also if that rests on such an answer.
 - With too many lookups under way, no thread for one, or more than 32 new lookups in one
@@ -559,12 +575,16 @@ it is remembered, get the same cause.
      1 MiB; unreadable, oversized, or timed-out files fail discovery.
 
 The portable search moves past a candidate only when it is known to have no
-script, and finishes with no script found when no candidates remain:
+script or its name does not resolve, and finishes with no script found when no candidates remain:
 
 - **Skipped (search continues)**:
   - The name does not resolve, nothing listens there, there is no route, or the
-    connection closes before any response byte. (A transient DNS failure cannot
-    be distinguished from a nonexistent name.)
+    connection closes before any response byte. That goes also for a lookup
+    that the system's resolver ends because no name server answered (`EAI_AGAIN`). If that ended the search, a machine without DNS could reach nothing,
+    not even by address. So a failure of DNS that passes can hide a candidate, and what the
+    search came to then is kept for `PacTuning::failure_ttl`, or a script from a later candidate
+    for `script_ttl`. A resolver that is still trying when the time of the lookup is over ends the search
+    with an error, as below.
   - For a **guessed** `wpad.<domain>` host only: HTTP status `404`, `410`, or
     `421`; or a document that fails to load as JavaScript, does not contain
     `FindProxyForURL`, and is not served with

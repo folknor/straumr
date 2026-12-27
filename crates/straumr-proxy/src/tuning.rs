@@ -115,6 +115,8 @@ pub(crate) const CONNECT_MARGIN: Duration = Duration::from_secs(1);
 
 #[cfg(feature = "pac")]
 pub(crate) mod pac {
+    use super::Duration;
+
     /// Longer thrown strings are not rendered to locate an exception.
     pub(crate) const THROWN_TEXT: usize = 64 << 10;
     pub(crate) const SCRIPT_BYTES: usize = 1 << 20;
@@ -124,6 +126,9 @@ pub(crate) mod pac {
     #[cfg(any(test, not(target_os = "macos")))]
     pub(crate) const CACHED_SCRIPTS: usize = 8;
     pub(crate) const CACHED_NAMES: usize = 256;
+    /// How long a name is not asked for again after the resolver could not say anything
+    /// about it, if answers are kept for as long.
+    pub(crate) const UNKNOWN_NAME_PAUSE: Duration = Duration::from_secs(5);
     pub(crate) const GLOB_STEPS: u64 = 50_000_000;
     pub(crate) const LOOKUPS_PER_CALL: u32 = 32;
     pub(crate) const DNS_WORKERS: usize = 16;
@@ -146,7 +151,8 @@ pub struct PacScriptTuning {
     /// were no such name, until the lookup is over.
     pub dns_timeout: Duration,
     /// How long the script is given the same answer for a name, also that it does not
-    /// exist. That a name is not known is no answer.
+    /// exist. That a name is not known is no answer, and is asked again after five
+    /// seconds, or after this if it is shorter.
     pub dns_ttl: Duration,
     /// How long a script that did not answer in time is not asked again.
     pub quarantine: Duration,

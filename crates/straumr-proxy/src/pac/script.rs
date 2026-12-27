@@ -20,9 +20,8 @@ use boa_engine::{
 use std::{
     cell::{Cell, RefCell},
     collections::HashSet,
-    io,
     marker::PhantomData,
-    net::{IpAddr, Ipv4Addr, ToSocketAddrs, UdpSocket},
+    net::{IpAddr, Ipv4Addr, UdpSocket},
     sync::{
         Arc,
         mpsc::{self, Receiver, Sender},
@@ -33,7 +32,7 @@ use std::{
 use crate::ScriptFailure;
 use crate::answer::{NoAnswer, answer};
 use crate::tuning::pac as limits;
-use names::{NAMES, Names, resolve};
+use names::{NAMES, Names, resolve, system::Found};
 use straumr_diagnostics::{Event, ProxyPacShortage as Shortage, gather, report};
 use straumr_http::Cutoff;
 
@@ -41,9 +40,36 @@ use straumr_http::Cutoff;
 const PRELUDE: &str = include_str!("prelude.js");
 /// The function that every script defines.
 const ENTRY_POINT: &str = "FindProxyForURL";
-// A timed-out lookup retains its permit until the system resolver returns.
-static DNS_LOOKUPS: async_lock::Semaphore = async_lock::Semaphore::new(limits::DNS_WORKERS);
-static SCRIPT_WORKERS: async_lock::Semaphore = async_lock::Semaphore::new(limits::SCRIPT_WORKERS);
+
+/// How many threads there can be at once.
+struct Capacity {
+    /// Each script keeps its place until its thread ends, which is after it was dropped.
+    scripts: async_lock::Semaphore,
+    /// A timed-out lookup retains its permit until the system resolver returns.
+    lookups: async_lock::Semaphore,
+}
+impl Capacity {
+    const fn new(scripts: usize, lookups: usize) -> Self {
+        Self {
+            scripts: async_lock::Semaphore::new(scripts),
+            lookups: async_lock::Semaphore::new(lookups),
+        }
+    }
+    fn of_process() -> &'static Self {
+        static ALL: Capacity = Capacity::new(limits::SCRIPT_WORKERS, limits::DNS_WORKERS);
+        &ALL
+    }
+    /// Of its own for each runtime that a unit test makes, or the threads that one test
+    /// leaves behind could take the places of another one.
+    fn of_runtime() -> &'static Self {
+        if cfg!(test) {
+            let own = Self::new(limits::SCRIPT_WORKERS, limits::DNS_WORKERS);
+            Box::leak(Box::new(own))
+        } else {
+            Self::of_process()
+        }
+    }
+}
 
 #[derive(Clone)]
 struct Runtime {
@@ -52,8 +78,10 @@ struct Runtime {
     tuning: crate::PacScriptTuning,
     /// The system's, but in tests. It has no time limit.
     resolver: Arc<Resolve>,
+    /// Also of the thread that a script gets after another one.
+    capacity: &'static Capacity,
 }
-type Resolve = dyn Fn(&str) -> io::Result<Vec<IpAddr>> + Send + Sync;
+type Resolve = dyn Fn(&str) -> Found + Send + Sync;
 
 impl Default for Runtime {
     fn default() -> Self {
@@ -61,10 +89,8 @@ impl Default for Runtime {
             dates: None,
             clock: Arc::new(straumr_http::SystemClock),
             tuning: crate::PacScriptTuning::default(),
-            resolver: Arc::new(|name| {
-                let found = (name, 0).to_socket_addrs()?;
-                Ok(found.map(|address| address.ip()).collect())
-            }),
+            resolver: Arc::new(names::system::lookup),
+            capacity: Capacity::of_runtime(),
         }
     }
 }
@@ -346,7 +372,7 @@ fn start(text: Arc<str>, budget: &Cutoff, runtime: Runtime) -> Result<Sender<Que
     if budget.expired() {
         return failed(ScriptFailure::LoadTimeout);
     }
-    let Some(slot) = SCRIPT_WORKERS.try_acquire() else {
+    let Some(slot) = runtime.capacity.scripts.try_acquire() else {
         return failed(ScriptFailure::WorkerCapacity);
     };
     let (tx, rx) = mpsc::channel();
@@ -397,7 +423,7 @@ fn work(
             // What a script keeps from its load can rest on a name that nobody knew then. By
             // now it is known, and the script goes on as if it were not. A script that does
             // not load with the answer has no routes, and those without it are not given.
-            if NAMES.with_borrow_mut(Names::contradict_the_load) {
+            if names::contradict_the_load() {
                 program = None;
             }
             let ready = match program.take() {

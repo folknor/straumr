@@ -1,4 +1,4 @@
-use super::super::{Event, PacScript, arm, gather};
+use super::super::{Capacity, Event, PacScript, arm, gather};
 use super::*;
 use crate::{Error, PacScriptTuning, Result, ScriptFailure, Target};
 use futures_lite::future::block_on;
@@ -7,8 +7,6 @@ use straumr_test_support::{HandClock, eventually};
 
 const LONG: Duration = Duration::from_secs(60);
 const OFFICE: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 7));
-
-type Found = io::Result<Vec<IpAddr>>;
 
 /// A resolver that keeps silent past the time a script waits, on a clock moved by hand,
 /// until the test has its answer.
@@ -143,7 +141,7 @@ fn an_answer_that_nobody_read_in_time_is_not_used() {
         NAMES.with_borrow(|names| match &names.entries["office"] {
             // Not read, which would take it out.
             Entry::Asked(asked) => asked.lookup.is_over(),
-            Entry::Known(..) => false,
+            Entry::Known(..) | Entry::Failed(_) => false,
         })
     });
     slow.clock.advance(Duration::from_secs(31));
@@ -201,10 +199,10 @@ fn an_answer_that_was_read_contradicts_the_load() {
         NAMES.with_borrow_mut(|names| {
             names.refresh(slow.clock.time(), Duration::from_secs(30));
             assert!(names.known("office").is_none());
-            assert_eq!(names.contradict_the_load(), contradicts);
-            names.forget_doubts();
-            assert!(!names.contradict_the_load());
         });
+        assert_eq!(contradict_the_load(), contradicts);
+        NAMES.with_borrow_mut(Names::forget_doubts);
+        assert!(!contradict_the_load());
     }
 }
 
@@ -230,8 +228,7 @@ fn what_failed_here_is_asked_for_again_at_once() {
     let failures = AtomicUsize::new(0);
     RUNTIME.set(quick(move |_| {
         if failures.fetch_add(1, SeqCst) == 0 {
-            let code = if cfg!(windows) { 10024 } else { 24 };
-            return Err(io::Error::from_raw_os_error(code));
+            return Err(Unresolved::Local);
         }
         Ok(vec![OFFICE])
     }));
@@ -254,7 +251,7 @@ fn what_failed_here_is_asked_for_again_at_once() {
     arm_long(true);
     assert!(resolve("third").unwrap().is_empty());
     assert_eq!(short(), [Shortage::NameTimeout]);
-    assert!(!NAMES.with_borrow_mut(Names::contradict_the_load));
+    assert!(!contradict_the_load());
 }
 
 /// A lookup whose thread gets to run when its time is up is never begun. Nobody knows more
@@ -295,15 +292,13 @@ fn a_lookup_that_never_began_is_asked_for_again() {
     assert!(resolve("office").unwrap().is_empty());
     assert_eq!(short(), [Shortage::NameTimeout]);
     // The wait can be over before the thread has said that it did not begin.
-    eventually("the end of the lookup", || {
-        NAMES.with_borrow_mut(Names::contradict_the_load)
-    });
+    eventually("the end of the lookup", contradict_the_load);
     assert_eq!(asked.load(SeqCst), 0);
     NAMES.with_borrow_mut(Names::forget_doubts);
     arm_long(true);
     assert_eq!(resolve("office").unwrap(), [OFFICE]);
     assert_eq!((asked.load(SeqCst), short()), (1, vec![]));
-    assert!(!NAMES.with_borrow_mut(Names::contradict_the_load));
+    assert!(!contradict_the_load());
 }
 
 const LOADED: &str = "var asked = 0, office = isResolvable('office');
@@ -363,7 +358,7 @@ fn a_load_without_an_answer_is_done_again_with_it() {
     // What this host lacked can be there the next time, without a lookup to wait for.
     let failing = AtomicUsize::new(0);
     let runtime = quick(move |_| match failing.fetch_add(1, SeqCst) {
-        0 => Err(io::ErrorKind::OutOfMemory.into()),
+        0 => Err(Unresolved::Local),
         _ => Ok(vec![OFFICE]),
     });
     let script = PacScript::load_inline(LOADED, LONG, runtime).unwrap();
@@ -495,4 +490,293 @@ fn a_refusal_is_told_from_an_exception_of_the_script() -> Result<()> {
     assert!(matches!(told(&answered), Err(ScriptFailure::Threw { .. })));
     assert_eq!(causes(&answered), []);
     Ok(())
+}
+
+/// The script is told null for silence too, and only this one is an answer: nothing is
+/// reported, and it is kept.
+#[test]
+fn that_a_name_does_not_exist_is_an_answer() {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let names = Arc::clone(&asked);
+    let runtime = quick(move |name| {
+        names.lock().unwrap().push(name.to_owned());
+        Err(Unresolved::Missing)
+    });
+    let text = "function FindProxyForURL() { return '' + (dnsResolve('name.invalid') === null); }";
+    let script = PacScript::load_inline(text, LONG, runtime).unwrap();
+    for _ in 0..2 {
+        let answered = ask(&script);
+        assert_eq!((told(&answered), causes(&answered)), (Ok("true"), vec![]));
+    }
+    assert_eq!(*asked.lock().unwrap(), ["name.invalid"]);
+}
+
+/// A resolver that says of each name what the test has put there for it, on a clock that
+/// the test moves.
+struct Told {
+    clock: Arc<HandClock>,
+    says: Arc<Mutex<HashMap<&'static str, Found>>>,
+    asked: Arc<AtomicUsize>,
+    runtime: Runtime,
+}
+impl Told {
+    fn new(says: &[(&'static str, Found)]) -> Self {
+        let clock = HandClock::new();
+        let says = Arc::new(Mutex::new(says.iter().cloned().collect::<HashMap<_, _>>()));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let (answers, count) = (Arc::clone(&says), Arc::clone(&asked));
+        let runtime = Runtime {
+            clock: clock.handle(),
+            ..quick(move |name| {
+                count.fetch_add(1, SeqCst);
+                answers.lock().unwrap()[name].clone()
+            })
+        };
+        Self {
+            clock,
+            says,
+            asked,
+            runtime,
+        }
+    }
+    fn say(&self, name: &'static str, found: Found) {
+        self.says.lock().unwrap().insert(name, found);
+    }
+    fn pass(&self, seconds: u64) {
+        self.clock.advance(Duration::from_secs(seconds));
+    }
+}
+const FOR_NOW: Found = Err(Unresolved::ForNow);
+
+/// It is asked for again after a pause, and the script loaded once more if it was loaded
+/// without knowing. In between nobody asks, and each load and call says what it lacked.
+#[test]
+fn a_name_that_nobody_can_say_anything_about_is_asked_for_after_a_pause() {
+    let lacks = |loading| (loading, Shortage::NameLookup);
+    let both = format!(
+        "{LOADED} var find = FindProxyForURL;
+        FindProxyForURL = function () {{ return find() + isResolvable('office'); }};"
+    );
+    let resolver = Told::new(&[("office", FOR_NOW)]);
+    let script = PacScript::load_inline(&both, LONG, resolver.runtime.clone()).unwrap();
+    for expected in ["DIRECT; 1false", "DIRECT; 2false"] {
+        let answered = ask(&script);
+        assert_eq!(told(&answered), Ok(expected));
+        assert_eq!(causes(&answered), [lacks(false)]);
+    }
+    resolver.pass(4);
+    assert_eq!(told(&ask(&script)), Ok("DIRECT; 3false"));
+    assert_eq!(resolver.asked.load(SeqCst), 1);
+    // Still nobody knows.
+    resolver.pass(1);
+    let answered = ask(&script);
+    assert_eq!(told(&answered), Ok("DIRECT; 1false"));
+    assert_eq!(causes(&answered), [lacks(true), lacks(false)]);
+    assert_eq!(resolver.asked.load(SeqCst), 2);
+    resolver.say("office", Ok(vec![OFFICE]));
+    assert_eq!(told(&ask(&script)), Ok("DIRECT; 2false"));
+    resolver.pass(5);
+    let answered = ask(&script);
+    assert_eq!(told(&answered), Ok("PROXY o:1; 1true"));
+    assert_eq!(causes(&answered), []);
+    assert_eq!(resolver.asked.load(SeqCst), 3);
+
+    // One that asks in its calls alone stays as it is.
+    let calls = "var asked = 0; function FindProxyForURL() {
+        return ++asked + '' + isResolvable('office') + isResolvable('office'); }";
+    let resolver = Told::new(&[("office", FOR_NOW)]);
+    let script = PacScript::load_inline(calls, LONG, resolver.runtime.clone()).unwrap();
+    assert_eq!(told(&ask(&script)), Ok("1falsefalse"));
+    resolver.say("office", Ok(vec![OFFICE]));
+    assert_eq!(told(&ask(&script)), Ok("2falsefalse"));
+    resolver.pass(5);
+    assert_eq!(told(&ask(&script)), Ok("3truetrue"));
+    assert_eq!(resolver.asked.load(SeqCst), 2);
+}
+
+/// The pause is no longer than an answer is kept, and no longer than itself.
+#[test]
+fn the_pause_goes_by_the_shorter_time() {
+    for (ttl, pause) in [(0, 0), (2, 2), (30, 5), (u64::MAX, 5)] {
+        let mut resolver = Told::new(&[("office", FOR_NOW)]);
+        resolver.runtime.tuning.dns_ttl = match ttl {
+            u64::MAX => Duration::MAX,
+            ttl => Duration::from_secs(ttl),
+        };
+        RUNTIME.set(resolver.runtime.clone());
+        NAMES.take();
+        arm_long(true);
+        for _ in 0..2 {
+            assert!(resolve("office").unwrap().is_empty());
+        }
+        if pause > 0 {
+            resolver.pass(pause - 1);
+            assert!(!contradict_the_load());
+            resolver.pass(1);
+        }
+        assert_eq!(resolver.asked.load(SeqCst), 1);
+        assert!(contradict_the_load(), "{ttl}");
+    }
+}
+
+/// The resolver gives up long after the script did. The pause begins there, however late
+/// somebody looks, and the script is loaded again only when it is over.
+#[test]
+fn the_pause_begins_when_the_resolver_gives_up() {
+    for (looks, contradicts) in [(4, false), (5, true), (60, true)] {
+        let slow = Slow::new();
+        RUNTIME.set(slow.runtime.clone());
+        NAMES.take();
+        arm(slow.deadline(), true);
+        assert!(resolve("office").unwrap().is_empty());
+        slow.clock.advance(Duration::from_secs(10));
+        slow.answers.send(FOR_NOW).unwrap();
+        eventually("the lookup", || {
+            NAMES.with_borrow(|names| match &names.entries["office"] {
+                Entry::Asked(asked) => asked.lookup.is_over(),
+                _ => false,
+            })
+        });
+        slow.clock.advance(Duration::from_secs(looks));
+        assert_eq!(contradict_the_load(), contradicts, "{looks}");
+    }
+}
+
+/// Only what the present load was told counts. The rest of an earlier one is no reason to
+/// load it again.
+#[test]
+fn doubts_end_with_the_load_that_had_them() {
+    let resolver = Told::new(&[("office", FOR_NOW), ("other", FOR_NOW)]);
+    RUNTIME.set(resolver.runtime.clone());
+    NAMES.take();
+    arm_long(true);
+    assert!(resolve("office").unwrap().is_empty());
+    resolver.pass(2);
+    assert!(resolve("other").unwrap().is_empty());
+    resolver.pass(3);
+    assert!(contradict_the_load());
+    NAMES.with_borrow_mut(Names::forget_doubts);
+    // It finds the office now, and does not ask for the other one.
+    resolver.say("office", Ok(vec![OFFICE]));
+    arm_long(true);
+    assert_eq!(resolve("office").unwrap(), [OFFICE]);
+    resolver.pass(10);
+    assert!(!contradict_the_load());
+}
+
+/// The time that a load takes can end the pause of a name that it asked for first. The
+/// question goes on with that load, or it could go on for ever, and the next one does not.
+#[test]
+fn a_question_loads_the_script_once() {
+    let clock = HandClock::new();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let (moved, count) = (Arc::clone(&clock), Arc::clone(&asked));
+    let mut runtime = Runtime {
+        clock: clock.handle(),
+        ..quick(move |name| {
+            if name == "office" {
+                count.fetch_add(1, SeqCst);
+            } else {
+                moved.advance(Duration::from_secs(1));
+            }
+            FOR_NOW
+        })
+    };
+    runtime.tuning.dns_ttl = Duration::from_secs(1);
+    let text = "isResolvable('office'); isResolvable('other');
+        function FindProxyForURL() { return 'DIRECT'; }";
+    let script = PacScript::load_inline(text, LONG, runtime).unwrap();
+    for loads in 2..5 {
+        // The pauses of both names are over, so that this load asks for both.
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(told(&ask(&script)), Ok("DIRECT"));
+        assert_eq!(asked.load(SeqCst), loads);
+    }
+    // That of the first name ended in the last load.
+    assert_eq!(told(&ask(&script)), Ok("DIRECT"));
+    assert_eq!(asked.load(SeqCst), 5);
+}
+
+/// What a load is in doubt of goes last, and costs it another load.
+#[test]
+fn room_is_made_of_a_doubt_last() {
+    let resolver = Told::new(&[("office", FOR_NOW), ("new", FOR_NOW)]);
+    RUNTIME.set(resolver.runtime.clone());
+    NAMES.take();
+    arm_long(true);
+    assert!(resolve("office").unwrap().is_empty());
+    let later = resolver.clock.time() + Duration::from_secs(1);
+    NAMES.with_borrow_mut(|names| {
+        for i in 1..limits::CACHED_NAMES {
+            names
+                .entries
+                .insert(format!("{i}.test"), Entry::Failed(later));
+        }
+        assert!(names.make_room());
+        assert!(matches!(names.entries["office"], Entry::Failed(_)) && !names.stale);
+        names
+            .entries
+            .retain(|_, entry| !matches!(entry, Entry::Failed(at) if *at == later));
+        assert!(names.make_room() && names.len() == 1);
+        for i in 1..limits::CACHED_NAMES {
+            let doubted = format!("{i}.test");
+            names.entries.insert(doubted.clone(), Entry::Failed(later));
+            names.doubt(&doubted);
+        }
+        assert!(!names.stale);
+        assert!(names.make_room());
+        assert!(names.stale && !names.entries.contains_key("office"));
+    });
+}
+
+/// The places belong to the runtime, so they are the same for the thread that a script gets
+/// after another one.
+#[test]
+fn a_script_without_a_place_is_refused_until_one_is_free() {
+    static ONE: Capacity = Capacity::new(1, 1);
+    let runtime = Runtime {
+        capacity: &ONE,
+        ..quick(|_| Ok(vec![OFFICE]))
+    };
+    let text = "function FindProxyForURL() { return dnsResolve('office'); }";
+    let load = || PacScript::load_inline(text, LONG, runtime.clone());
+    let full = |answer| matches!(answer, Err(Error::Script(ScriptFailure::WorkerCapacity)));
+    let place = ONE.scripts.try_acquire().unwrap();
+    assert!(full(load().map(drop)));
+    drop(place);
+    let script = load().unwrap();
+    assert!(full(load().map(drop)));
+
+    // No lookup while there is no place for it, and one that is known needs none.
+    let place = ONE.lookups.try_acquire().unwrap();
+    let answered = ask(&script);
+    assert_eq!(told(&answered), Err(ScriptFailure::Limit));
+    assert_eq!(causes(&answered), [(false, Shortage::NameCapacity)]);
+    drop(place);
+    assert_eq!(told(&ask(&script)), Ok("192.0.2.7"));
+    let place = eventually_some("the end of the lookup", || ONE.lookups.try_acquire());
+    assert_eq!(told(&ask(&script)), Ok("192.0.2.7"));
+    drop(place);
+
+    // The thread before it is gone, and somebody else has its place.
+    block_on(script.worker.enter()).state = super::super::State::Lost;
+    let place = eventually_some("the end of the script", || ONE.scripts.try_acquire());
+    assert!(full(ask(&script).answer.map(drop)));
+    drop(place);
+    assert_eq!(told(&ask(&script)), Ok("192.0.2.7"));
+}
+fn eventually_some<T>(what: &str, mut get: impl FnMut() -> Option<T>) -> T {
+    let mut got = None;
+    eventually(what, || {
+        got = get();
+        got.is_some()
+    });
+    got.unwrap()
+}
+
+/// That all scripts of a program share theirs is seen in a test outside of the crate.
+#[test]
+fn each_runtime_of_a_unit_test_has_places_of_its_own() {
+    let [one, other] = [(); 2].map(|()| Runtime::default().capacity);
+    assert!(!std::ptr::eq(one, other) && !std::ptr::eq(one, Capacity::of_process()));
 }

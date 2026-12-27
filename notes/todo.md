@@ -86,6 +86,8 @@ straumr-tls, calls into the operating system:
 
 straumr-proxy:
 
+- [ ] `src/pac/script/names/system.rs`: `getaddrinfo` on Unix, for the code that the standard library drops.
+  Bench: N/A
 - [ ] `src/pac/wpad.rs`: `gethostname` on FreeBSD, OpenBSD, NetBSD and DragonFly BSD, for the name
   that WPAD searches with.
   Bench: N/A
@@ -162,13 +164,6 @@ code of their own, which is not listed here.
   script. Instead, with none of `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` set, it
   could decide for FTP targets alone and the system for all others. To settle too:
   whether KDE's exceptions still hold when its mode 4 names this variable.
-  Bench: N/A
-- **A lookup in a PAC script that tells a temporary failure from a missing name.** std turns every error of
-  `getaddrinfo` but `EAI_SYSTEM` into an `io::Error` without a code, so `EAI_AGAIN` (no server answered, SERVFAIL)
-  looks like `EAI_NONAME`, and a script keeps "does not exist" for `dns_ttl`. `docs/proxy-discovery.md` says so, also
-  for WPAD. A lookup that keeps the code of `getaddrinfo` would tell them apart. It takes a DNS server that is out of
-  reach for as long as the system's resolver tries. See `lookup_broke` in
-  `crates/straumr-proxy/src/pac/script/names.rs`.
   Bench: N/A
 - **Passing over an `https` or SOCKS 5 proxy that is silent after its first answer.** One that opens TLS, or answers
   the greeting, and then never answers the request for the target fails every request, with a working proxy behind it

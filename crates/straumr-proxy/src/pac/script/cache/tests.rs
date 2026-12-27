@@ -1,7 +1,6 @@
 use super::super::*;
 use super::fetch::search;
 use super::*;
-use crate::pac::script::names::lookup_broke;
 use crate::{FileFailure, PacFetchFailure as Fetch, pac::wpad::Candidate};
 use futures_lite::future::{block_on, poll_once};
 use std::sync::Mutex;
@@ -277,7 +276,6 @@ fn functions() {
         ("shExpMatch('foo5.jpg', '*o?.jpg')", "true"),
         ("shExpMatch('foo.jpg', '.jpg')", "false"),
         ("dnsResolve('192.0.2.7')", "192.0.2.7"),
-        ("dnsResolve('name.invalid') === null", "true"),
         ("isResolvable('192.0.2.7')", "true"),
         ("myIpAddress().split('.').length", "4"),
         ("weekdayRange('SUN', 'SAT')", "true"),
@@ -1013,21 +1011,6 @@ fn a_thread_that_was_left_with_a_question_gets_no_other() {
     assert!(asked.is_err());
     assert_eq!(questions.iter().count(), 1);
     assert_eq!(script.find_proxy(&target).unwrap(), "DIRECT");
-}
-
-/// Asked directly, so that no clock ends the wait.
-#[test]
-fn the_resolver_of_the_system_knows_this_host() {
-    let found = (Runtime::default().resolver)("localhost").unwrap();
-    assert!(found.iter().any(IpAddr::is_loopback), "{found:?}");
-}
-
-#[test]
-fn a_name_that_does_not_exist_is_no_fault_of_the_system() {
-    let missing = ("name.invalid", 0).to_socket_addrs().unwrap_err();
-    assert!(!lookup_broke(&missing), "{missing:?}");
-    let code = if cfg!(windows) { 10024 } else { 24 };
-    assert!(lookup_broke(&std::io::Error::from_raw_os_error(code)));
 }
 
 /// The search ends at the first candidate that is not known to be absent,

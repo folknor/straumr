@@ -1614,6 +1614,7 @@ dependencies = [
  "boa_engine",
  "futures-lite",
  "http",
+ "libc",
  "percent-encoding",
  "proptest",
  "straumr-base",

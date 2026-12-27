@@ -1,6 +1,6 @@
 //! The names that a script looks up. All of it is on the script's own thread but the
 //! lookups, which have one each: the system's resolver has no time limit.
-use super::{BUDGET, DNS_LOOKUPS, RUNTIME, Refused, Runtime, fell_short, limits, spend};
+use super::{BUDGET, RUNTIME, Refused, Runtime, fell_short, limits, spend};
 use crate::{
     answer::NoAnswer,
     aside::{Unanswered, Underway, begin},
@@ -8,7 +8,6 @@ use crate::{
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
-    io,
     net::IpAddr,
     sync::Arc,
     time::{Duration, Instant},
@@ -16,13 +15,16 @@ use std::{
 use straumr_diagnostics::ProxyPacShortage as Shortage;
 use straumr_http::Cutoff;
 
+pub(super) mod system;
+use system::{Found, Unresolved};
+
 thread_local! {
     /// Of the one script that runs on this thread.
     pub(super) static NAMES: RefCell<Names> = RefCell::default();
 }
 
 /// What the resolver said, and when.
-type Answer = (Instant, io::Result<Vec<IpAddr>>);
+type Answer = (Instant, Found);
 
 /// Until then the script is made to wait for it, by whichever call asks.
 struct Asked {
@@ -30,18 +32,24 @@ struct Asked {
     lookup: Underway<Answer>,
 }
 
-/// That a name is not known is no answer to keep. What is kept is the lookup, so it lasts
-/// no longer than the resolver takes and costs no second lookup and no second wait.
+/// That a name is not known is no answer to keep. While the resolver is at it the lookup is
+/// kept, so that it costs no second one and no second wait. When it has given up, that is kept
+/// for a short pause, or every question would load a script again for as long as no name
+/// server answers.
 enum Entry {
     /// Since then. Without an address it does not exist.
     Known(Instant, Vec<IpAddr>),
     Asked(Asked),
+    /// The resolver could not say, since then.
+    Failed(Instant),
 }
 
 #[derive(Default)]
 pub(super) struct Names {
     entries: HashMap<String, Entry>,
-    /// Under way still, and taken for missing by the script while it was loaded.
+    /// Taken for missing by the script while it was loaded, though nobody knew. Between two
+    /// uses of the names each has an entry that is `Asked` or `Failed`, and whatever ends
+    /// that entry settles the doubt too.
     doubts: HashSet<String>,
     /// What the script made of its names while it was loaded does not hold, or could not
     /// be told from what this host lacked at the moment.
@@ -55,28 +63,35 @@ impl Names {
         self.stale = false;
     }
 
-    /// Whether to load the script again before it is asked. Once this is so, only another
-    /// load changes it.
-    pub(super) fn contradict_the_load(&mut self) -> bool {
-        self.harvest();
-        self.stale
-    }
-
     /// Every end of a lookup passes here. Otherwise one that a call has read would be
     /// news to nobody who was loaded without it.
     fn settle(&mut self, host: &str, end: Result<Option<Answer>, NoAnswer>) -> Option<Vec<IpAddr>> {
-        let known = match end {
-            Ok(Some((at, Ok(list)))) => Some((at, list)),
-            Ok(Some((at, Err(e)))) if !lookup_broke(&e) => Some((at, Vec::new())),
-            _ => None,
+        let (at, list) = match end {
+            Ok(Some((at, Ok(list)))) => (at, list),
+            Ok(Some((at, Err(Unresolved::Missing)))) => (at, Vec::new()),
+            // The script had better not be loaded again before there is a new lookup.
+            Ok(Some((at, Err(Unresolved::ForNow)))) => {
+                self.entries.insert(host.into(), Entry::Failed(at));
+                return None;
+            }
+            Ok(Some((_, Err(Unresolved::Local))) | None) | Err(_) => {
+                self.lose(host);
+                return None;
+            }
         };
         // That it does not exist is what the script had assumed.
-        let assumed = known.as_ref().is_some_and(|(_, list)| list.is_empty());
-        self.stale |= self.doubts.remove(host) && !assumed;
-        let (at, list) = known?;
+        let doubted = self.doubts.remove(host);
+        self.stale |= doubted && !list.is_empty();
         self.entries
             .insert(host.into(), Entry::Known(at, list.clone()));
         Some(list)
+    }
+
+    /// Nothing is known of the name any more, not even that it is not known. A script that
+    /// was loaded in doubt of it finds out by another load.
+    fn lose(&mut self, host: &str) {
+        self.entries.remove(host);
+        self.stale |= self.doubts.remove(host);
     }
 
     fn harvest(&mut self) {
@@ -97,33 +112,48 @@ impl Names {
 
     fn refresh(&mut self, now: Instant, ttl: Duration) {
         self.harvest();
-        self.entries.retain(|_, entry| match entry {
-            Entry::Known(at, _) => now.saturating_duration_since(*at) < ttl,
-            Entry::Asked(_) => true,
+        let pause = ttl.min(limits::UNKNOWN_NAME_PAUSE);
+        let old = self.entries.iter().filter(|(_, entry)| {
+            let (at, lasts) = match entry {
+                Entry::Known(at, _) => (at, ttl),
+                Entry::Failed(at) => (at, pause),
+                Entry::Asked(_) => return false,
+            };
+            now.saturating_duration_since(*at) >= lasts
         });
+        let old: Vec<_> = old.map(|(host, _)| host.clone()).collect();
+        for host in old {
+            self.lose(&host);
+        }
     }
 
     /// Capacity bounds what is remembered, and never makes a new name a missing one. A
-    /// lookup that is under way is not let go for another.
+    /// lookup that is under way is not let go for another, and what a load is in doubt of
+    /// goes last, since that costs another load.
     fn make_room(&mut self) -> bool {
         if self.entries.len() < limits::CACHED_NAMES {
             return true;
         }
-        let known = self.entries.iter().filter_map(|(name, entry)| match entry {
-            Entry::Known(at, _) => Some((at, name)),
+        let settled = self.entries.iter().filter_map(|(name, entry)| match entry {
+            Entry::Known(at, _) | Entry::Failed(at) => {
+                Some(((self.doubts.contains(name), *at), name))
+            }
             Entry::Asked(_) => None,
         });
-        let oldest = known.min_by_key(|(at, _)| **at).map(|(_, name)| name);
-        let Some(oldest) = oldest.cloned() else {
+        let first = settled.min_by_key(|(order, _)| *order);
+        let Some(first) = first.map(|(_, name)| name.clone()) else {
             return false;
         };
-        self.entries.remove(&oldest);
+        self.lose(&first);
         true
     }
 
     /// The script was told that `host` is missing, which nobody knows.
     fn doubt(&mut self, host: &str) {
-        if matches!(self.entries.get(host), Some(Entry::Asked(_))) {
+        if matches!(
+            self.entries.get(host),
+            Some(Entry::Asked(_) | Entry::Failed(_))
+        ) {
             self.doubts.insert(host.into());
         } else {
             self.stale = true;
@@ -146,6 +176,21 @@ impl Names {
     pub(super) fn len(&self) -> usize {
         self.entries.len()
     }
+}
+
+/// Whether to load the script again before it is asked. Once this is so, only another load
+/// changes it.
+///
+/// It is asked once for each question. What a load finds out about its own doubts is for the
+/// next one, or a question could load for ever and never be answered.
+pub(super) fn contradict_the_load() -> bool {
+    let runtime = RUNTIME.with_borrow(Runtime::clone);
+    // Not while the names are borrowed: it is code of others.
+    let now = runtime.clock.now();
+    NAMES.with_borrow_mut(|names| {
+        names.refresh(now, runtime.tuning.dns_ttl);
+        names.stale
+    })
 }
 
 /// The addresses of `host`. None are there for a name that does not exist, and for one that
@@ -176,14 +221,6 @@ pub(super) fn resolve(host: &str) -> Result<Vec<IpAddr>, Refused> {
     if let Some(list) = known {
         return Ok(list);
     }
-    // Of a lookup that begins here nobody has told yet, however late this thread looks.
-    let (asked, told) = match NAMES.with_borrow_mut(|names| names.entries.remove(host)) {
-        Some(Entry::Asked(asked)) => {
-            let over = asked.until.expired();
-            (Some(asked), over)
-        }
-        _ => (ask(host, &runtime)?, false),
-    };
     let unknown = |cause| {
         fell_short(cause);
         let loading = BUDGET.with_borrow_mut(|budget| {
@@ -197,6 +234,20 @@ pub(super) fn resolve(host: &str) -> Result<Vec<IpAddr>, Refused> {
             NAMES.with_borrow_mut(|names| names.doubt(host));
         }
         Vec::new()
+    };
+    let failed = |names: &Names| matches!(names.entries.get(host), Some(Entry::Failed(_)));
+    if NAMES.with_borrow(failed) {
+        let none = unknown(Shortage::NameLookup);
+        spend(|_| Some(()))?;
+        return Ok(none);
+    }
+    // Of a lookup that begins here nobody has told yet, however late this thread looks.
+    let (asked, told) = match NAMES.with_borrow_mut(|names| names.entries.remove(host)) {
+        Some(Entry::Asked(asked)) => {
+            let over = asked.until.expired();
+            (Some(asked), over)
+        }
+        _ => (ask(host, &runtime)?, false),
     };
     let Some(asked) = asked else {
         let none = unknown(Shortage::NameTimeout);
@@ -256,8 +307,9 @@ fn ask(host: &str, runtime: &Runtime) -> Result<Option<Asked>, Refused> {
         return refused(Shortage::NameCapacity);
     }
     let until = Cutoff::after(Arc::clone(deadline.clock()), runtime.tuning.dns_timeout);
+    let places = &runtime.capacity.lookups;
     let (name, runtime) = (host.to_string(), runtime.clone());
-    let lookup = begin(&until, &DNS_LOOKUPS, move |_slot| {
+    let lookup = begin(&until, places, move |_slot| {
         let answer = (runtime.resolver)(&name);
         (runtime.clock.now(), answer)
     });
@@ -270,12 +322,6 @@ fn ask(host: &str, runtime: &Runtime) -> Result<Option<Asked>, Refused> {
         // Bound, so that the error counts as read where no other code reads it.
         Err(Unanswered::Start(_error)) => refused(Shortage::NameThread),
     }
-}
-
-/// Unix reserves raw resolver errors for system failures. Winsock also
-/// assigns codes to missing names, so only count known resource failures there.
-pub(super) fn lookup_broke(e: &io::Error) -> bool {
-    straumr_time::tcp::exhausted(e) || (cfg!(unix) && e.raw_os_error().is_some())
 }
 
 #[cfg(test)]

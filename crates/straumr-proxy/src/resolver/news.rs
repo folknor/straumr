@@ -165,7 +165,9 @@ fn of_program(cause: &SettingsProgramFailure) -> Failure {
         Program::Stopped | Program::ReadOutput(None) => Failure::Stopped,
         Program::MissingOutput => Failure::Io(io::ErrorKind::BrokenPipe),
         Program::ReaderCapacity => Failure::ReaderCapacity,
-        Program::ReadOutput(Some(e)) | Program::Wait(e) => Failure::Io(e.kind()),
+        Program::ReadOutput(Some(e)) | Program::Wait(e) | Program::Reaped(e) => {
+            Failure::Io(e.kind())
+        }
         Program::Deadline => Failure::Deadline,
         Program::OutputLimit => Failure::TooLong,
         Program::InvalidUtf8 => Failure::Unreadable,

@@ -22,7 +22,7 @@ http-connector = ["straumr-http/high-level-client"]
 tokio = ["dep:tokio", "straumr-http/tokio"]
 # Run PAC scripts with the Boa engine. macOS runs them natively, and Windows
 # all but those given as text.
-pac = ["http-connector", "dep:boa_engine"]
+pac = ["http-connector", "dep:boa_engine", "dep:libc"]
 webpki-roots = ["straumr-tls/webpki-roots"]
 native-roots = ["straumr-tls/native-roots"]
 # Trust what the machine trusts, see `straumr_tls::tls::Trust::system`.
@@ -46,6 +46,10 @@ percent-encoding.workspace = true
 base64.workspace = true
 tokio = { workspace = true, optional = true, features = ["net"] }
 boa_engine = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+# Declarations of the system's own library, for the codes of a name lookup.
+libc = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [

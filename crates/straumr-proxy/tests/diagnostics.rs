@@ -804,3 +804,83 @@ fn a_reader_of_the_application_can_read_the_system() {
     ];
     assert_eq!(*EVENTS.lock().unwrap(), expected);
 }
+
+/// The system reaps the children of such an application by itself. A helper has said all
+/// then, and nobody can say whether it failed, which is not taken for settings.
+// Others number their signals differently.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn a_helper_that_somebody_else_reaped_gives_no_settings() {
+    use std::os::unix::fs::PermissionsExt;
+    use straumr_proxy::{Error, SettingsHelper, SettingsProgramFailure};
+    const TEST: &str = "a_helper_that_somebody_else_reaped_gives_no_settings";
+    const SIGCHLD: std::ffi::c_int = 17;
+    const SIG_IGN: usize = 1;
+    unsafe extern "C" {
+        fn signal(signal: std::ffi::c_int, handler: usize) -> usize;
+    }
+    if !alone(TEST, &[]) {
+        return;
+    }
+    let scratch = straumr_test_support::Scratch::new("reaped");
+    let program = scratch.path().join("gsettings");
+    let says = "#!/bin/sh\necho \"org.gnome.system.proxy mode 'none'\"\n";
+    std::fs::write(&program, says).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let read = || {
+        Resolver::builder()
+            .environment([("XDG_CURRENT_DESKTOP", "GNOME")])
+            .helper_environment([("PATH", scratch.path().to_str().unwrap())])
+            .unwrap()
+            .lookup_timeout(Duration::from_secs(20))
+            .build()
+            .settings()
+    };
+    assert!(read().is_ok());
+    // SAFETY: this ignores a signal, and no handler is installed.
+    unsafe { signal(SIGCHLD, SIG_IGN) };
+    let error = read().unwrap_err();
+    let Error::SystemRead(inner) = &error else {
+        panic!("{error:?}");
+    };
+    assert!(matches!(
+        &**inner,
+        Error::SettingsProgram {
+            program: SettingsHelper::Gsettings,
+            cause: SettingsProgramFailure::Reaped(_),
+        }
+    ));
+    assert!(inner.to_string().contains("SIGCHLD"), "{inner}");
+}
+
+/// All scripts of a program share the places for their threads, however each was made. In a
+/// process of its own, since it takes all of them.
+#[cfg(all(feature = "pac", unix, not(target_os = "macos")))]
+#[test]
+fn the_scripts_of_a_process_share_their_places() {
+    use straumr_proxy::{Error, PacScript, PacScriptTuning, ScriptFailure};
+    const TEST: &str = "the_scripts_of_a_process_share_their_places";
+    if !alone(TEST, &[]) {
+        return;
+    }
+    let text = "function FindProxyForURL() { return 'DIRECT'; }";
+    let time = Duration::from_secs(20);
+    let load = |n: usize| match n % 2 {
+        0 => PacScript::new(text, time),
+        _ => {
+            let clock = Arc::new(straumr_http::SystemClock);
+            PacScript::with_runtime(text, time, clock, PacScriptTuning::default())
+        }
+    };
+    let scripts: Vec<_> = (0..64).map(|n| load(n).unwrap()).collect();
+    for n in 0..2 {
+        assert!(matches!(
+            load(n),
+            Err(Error::Script(ScriptFailure::WorkerCapacity))
+        ));
+    }
+    drop(scripts);
+}
