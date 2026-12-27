@@ -1073,6 +1073,8 @@ impl ProxyConnector {
             return Ok((io, Some(forward)));
         }
         seen.tunnel.store(true, Relaxed);
+        // As the handshake sends it: a mapped address goes out as the IPv4 one it stands for.
+        let is_v4 = |a: &SocketAddr| a.ip().to_canonical().is_ipv4();
         let mut addresses = Vec::new().into_iter();
         let mut current = if proxy.scheme.resolves_locally() && target.ip().is_none() {
             let peer = (&*bare(&target.host), target.port);
@@ -1082,11 +1084,9 @@ impl ProxyConnector {
                 .into_iter();
             attempt.start(ConnectStep::Login)?;
             let address = if proxy.scheme == crate::Scheme::Socks4 {
-                addresses
-                    .find(SocketAddr::is_ipv4)
-                    .ok_or(Error::Unsupported(
-                        crate::UnsupportedFeature::Ipv6ThroughSocks4,
-                    ))?
+                addresses.find(is_v4).ok_or(Error::Unsupported(
+                    crate::UnsupportedFeature::Ipv6ThroughSocks4,
+                ))?
             } else {
                 addresses
                     .next()
@@ -1155,7 +1155,7 @@ impl ProxyConnector {
             if tried == self.socks_addresses {
                 return Err(Error::Socks(reply));
             }
-            let Some(next) = addresses.find(|a| Some(a.is_ipv4()) != rejected_v4) else {
+            let Some(next) = addresses.find(|a| Some(is_v4(a)) != rejected_v4) else {
                 return Err(Error::Socks(reply));
             };
             tried += 1;

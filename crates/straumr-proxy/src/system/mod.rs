@@ -149,7 +149,8 @@ impl SystemSettings {
     /// holds up, such as a file or the start of a program on a server that is
     /// gone, keeps that thread until the system lets go of it, and only then is
     /// such a program killed. Reporting helper events synchronously after the
-    /// read can delay the return. Only so many reads and programs can be under way
+    /// read can delay the return. In a [`SettingsSource::reader`](crate::SettingsSource::reader)
+    /// they are left to the resolver. Only so many reads and programs can be under way
     /// in a process, these included. One more fails at once. The query on
     /// Windows cannot be cut short.
     ///

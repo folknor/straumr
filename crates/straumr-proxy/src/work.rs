@@ -27,12 +27,45 @@ impl Reports {
         self.0.into_inner()
     }
 
+    /// Runs a reader of the application, which can call what tells its own events. On this
+    /// thread those come here instead: the result of the reader is not there for others
+    /// yet, and a logger that asks for it would wait for itself.
+    pub(crate) fn gather<T>(&self, read: impl FnOnce() -> T) -> T {
+        /// Put back also if the reader panics.
+        struct Outer(Option<Vec<straumr_diagnostics::Event>>);
+        impl Drop for Outer {
+            fn drop(&mut self) {
+                GATHERED.set(self.0.take());
+            }
+        }
+        let _outer = Outer(GATHERED.replace(Some(Vec::new())));
+        let result = read();
+        let events = GATHERED.take().unwrap_or_default();
+        self.0.borrow_mut().extend(events);
+        result
+    }
+
+    /// To the logger, or to whoever gathers on this thread.
     #[cfg(any(all(unix, not(target_os = "macos")), feature = "pac"))]
     pub(crate) fn tell(self) {
-        for event in self.into_events() {
+        let events = self.into_events();
+        let events = GATHERED.with_borrow_mut(|gathered| match gathered {
+            Some(all) => {
+                all.extend(events);
+                Vec::new()
+            }
+            None => events,
+        });
+        for event in events {
             straumr_diagnostics::report!(event);
         }
     }
+}
+
+thread_local! {
+    /// Set while a reader of the application runs here.
+    static GATHERED: std::cell::RefCell<Option<Vec<straumr_diagnostics::Event>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 // The blocking pool is shared with the rest of the application, which also
@@ -298,6 +331,36 @@ impl<T: Send + Sync + 'static> Flight<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(all(unix, not(target_os = "macos")), feature = "pac"))]
+    #[test]
+    fn the_innermost_reader_gathers_and_a_panic_ends_that() {
+        use straumr_diagnostics::Event::{
+            ProxyPacFallback as Late, ProxyWpadCandidateFailed as One,
+        };
+        let tell = |event| {
+            let reports = Reports::default();
+            reports.push(event);
+            reports.tell();
+        };
+        let (outer, inner) = (Reports::default(), Reports::default());
+        outer.gather(|| {
+            tell(One);
+            inner.gather(|| tell(Late));
+            let broken = std::panic::AssertUnwindSafe(|| {
+                Reports::default().gather(|| {
+                    tell(Late);
+                    panic!("a reader")
+                })
+            });
+            assert!(std::panic::catch_unwind(broken).is_err());
+            tell(One);
+        });
+        assert_eq!(outer.into_events(), [One, One]);
+        assert_eq!(inner.into_events(), [Late]);
+        assert!(GATHERED.with_borrow(Option::is_none));
+    }
+
     use futures_lite::future::{block_on, poll_once};
     use std::sync::{
         Mutex,

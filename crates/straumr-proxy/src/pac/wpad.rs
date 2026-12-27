@@ -145,12 +145,16 @@ fn fqdn(
     qualify(name, || read(HostFile::ResolvConf))
 }
 
+// Without a name nothing says which domains are parents of this host.
 // Only the first name on the last nonempty search or domain line counts.
 // Decode that field alone, since comments can contain arbitrary bytes.
 fn qualify(
     name: &str,
     resolv: impl FnOnce() -> Result<Option<Vec<u8>>, FileFailure>,
 ) -> Result<Option<String>, WpadFailure> {
+    if name.is_empty() {
+        return Ok(None);
+    }
     if name.contains('.') {
         return Ok(Some(name.into()));
     }
@@ -249,11 +253,9 @@ fn read_name(
             .filter(|n| *n < bytes.len() - 1)
             .ok_or_else(invalid)?;
         let name = std::str::from_utf8(&bytes[..n]).map_err(|_| invalid())?;
-        if name.is_empty() {
-            return Ok(None);
-        }
-        if name.contains('.') {
-            return Ok(Some(name.into()));
+        // Without a reader where the search domain does not matter.
+        if name.is_empty() || name.contains('.') {
+            return qualify(name, || Ok(None));
         }
         Some(name.to_owned())
     } else {
@@ -417,6 +419,9 @@ mod tests {
             ),
             (&[(ETC, Ok(b"pc.a.x"))], Ok(Some("pc.a.x"))),
             (&[(PROC, Ok(b"pc"))], Ok(None)),
+            // Not the name of a host in the parent of that domain, and not asked for one.
+            (&[(PROC, Ok(b" \n")), (RESOLV, denied)], Ok(None)),
+            (&[(ETC, Ok(b"")), (RESOLV, Ok(b"search b.a.x"))], Ok(None)),
             (
                 &[
                     (PROC, Ok(b"pc")),
@@ -434,7 +439,7 @@ mod tests {
             (&[(PROC, denied), (ETC, Ok(b"pc.a.x"))], Err(PROC)),
             (&[(ETC, denied)], Err(ETC)),
             (&[(PROC, Ok(b"pc")), (RESOLV, denied)], Err(RESOLV)),
-        ] as [(&[File], Result<Option<&str>, HostFile>); 9]
+        ] as [(&[File], Result<Option<&str>, HostFile>); 11]
         {
             let name = fqdn(|asked| {
                 let file = files.iter().find(|(name, _)| *name == asked);

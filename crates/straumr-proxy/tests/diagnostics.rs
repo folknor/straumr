@@ -595,3 +595,54 @@ fn helpers_without_an_answer(target: &Target, events: impl Fn() -> Vec<Event>) {
     );
     assert_eq!(read(), [failed(NetworkManagerSettings, 10)]);
 }
+
+/// `SystemSettings::read` tells its events itself, but not in the middle of a read that
+/// others wait for. In a process of its own, since it goes by the environment.
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn a_reader_of_the_application_can_read_the_system() {
+    use straumr_diagnostics::ProxyHelperQuery::{GnomeSettings, NetworkManagerSettings};
+    use straumr_proxy::{SettingsSource, SystemSettings};
+    const TEST: &str = "a_reader_of_the_application_can_read_the_system";
+    const APPLICATION: &str = "READER_APPLICATION";
+    static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
+    if std::env::var_os(APPLICATION).is_none() {
+        // There is no helper in it.
+        let scratch = straumr_test_support::Scratch::new("reader");
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([TEST, "--exact", "--nocapture", "--test-threads=1"])
+            .env(APPLICATION, "1")
+            .env("PATH", scratch.path())
+            .env("XDG_CURRENT_DESKTOP", "GNOME")
+            .output()
+            .unwrap();
+        let [out, err] = [&run.stdout, &run.stderr].map(|text| String::from_utf8_lossy(text));
+        let ran = out.contains("test result: ok. 1 passed; 0 failed; 0 ignored;");
+        assert!(run.status.success() && ran, "{out}{err}");
+        return;
+    }
+    set_observer(|event| {
+        EVENTS.lock().unwrap().push(event);
+        reentry::observe(event);
+    })
+    .unwrap();
+    let resolver = Resolver::builder()
+        .environment([] as [(&str, &str); 0])
+        .settings(SettingsSource::reader(SystemSettings::read))
+        .build();
+    reentry::check(resolver, &Target::parse("https://example.test").unwrap());
+    let missing = |query| Event::ProxyHelperMissing { query };
+    let read = Event::ProxySettingsRead {
+        news: ProxySettingsNews::First,
+        origin: None,
+        detect: false,
+        script: false,
+        proxies: false,
+    };
+    let expected = [
+        missing(GnomeSettings),
+        missing(NetworkManagerSettings),
+        read,
+    ];
+    assert_eq!(*EVENTS.lock().unwrap(), expected);
+}

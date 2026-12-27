@@ -632,6 +632,9 @@ impl From<SystemSettings> for SettingsSource {
 impl SettingsSource {
     /// Concurrent callers share a read. Honour the supplied cutoff on the
     /// resolver clock, passing it on unchanged so spent time stays spent.
+    ///
+    /// The reader can call [`SystemSettings::read`]. What that has to report comes after
+    /// the resolver has published the result, if it is called on the reader's own thread.
     pub fn reader(
         read: impl Fn(&Cutoff) -> Result<Option<SystemSettings>> + Send + Sync + 'static,
     ) -> Self {
@@ -799,7 +802,9 @@ impl ResolverBuilder {
                     s.bypass.report_skipped(list);
                     Settings::Fixed(s)
                 }
-                SettingsSource::Reader(reader) => live(Arc::new(move |end, _| reader(end))),
+                SettingsSource::Reader(reader) => {
+                    live(Arc::new(move |end, reports| reports.gather(|| reader(end))))
+                }
                 SettingsSource::Desktop => {
                     #[cfg(all(unix, not(target_os = "macos")))]
                     {

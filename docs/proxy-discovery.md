@@ -235,7 +235,9 @@ with what was asked for, and the second with the exit code.
 The resolver reports these events after it publishes the settings or, for a lease,
 the result of the WPAD search. The same applies to `ProxyWpadCandidateFailed` and
 shortages returned by the script worker during a shared load. Reporting can delay
-the caller but does not use the resolver's lookup allowance.
+the caller but does not use the resolver's lookup allowance. A
+`SettingsSource::reader` that calls `SystemSettings::read` on its own thread gets the same.
+On another thread, or called by itself, `SystemSettings::read` reports before it returns.
 An unknown proxy mode in GNOME, MATE, KDE, or NetworkManager fails every target with
 `Error::InvalidSystemSettings` rather than going direct.
 
@@ -449,7 +451,8 @@ nearest domain. Its `cause` has the stage and the evidence:
 - `PacFailureCause::Unreachable`: the same error of the request, or the code of the
   engine of the system.
 - `PacFailureCause::Discovery`: why `nmcli` gave no lease, or which file with the name or
-  the domain of this host could not be read and why.
+  the domain of this host could not be read and why, or on the BSDs why the system gave no
+  usable name (`WpadFailure::Hostname`).
 - `PacFailureCause::Evaluate`: what became of the script. In Boa, `ScriptFailure::Threw` and
   `DoesNotLoad` have the line and column, if the engine tells them. For an `Error` that is
   where it was made. Boa places some errors of its own, such as for a name that is not
@@ -526,10 +529,10 @@ it is remembered, get the same cause.
      domain upward, stopping before any public suffix (using the ICANN Public
      Suffix List when `public-suffix` is enabled, or stopping below three
      labels without it). FreeBSD, NetBSD, OpenBSD and DragonFly BSD use
-     `gethostname`. An empty name gives no guesses. A failed call, truncated
-     name or invalid UTF-8 fails discovery with `WpadFailure::Hostname`.
+     `gethostname`. A failed call, truncated name or invalid UTF-8 fails discovery with `WpadFailure::Hostname`.
      Other systems read `/proc/sys/kernel/hostname`, trying `/etc/hostname`
-     only when the first file is absent. A name without a dot takes its
+     only when the first file is absent. On every system an empty name gives no
+     guesses, and a name without a dot takes its
      domain from the first name on the last `search` or `domain` line with a
      name in `/etc/resolv.conf`. Discovery ignores `LOCALDOMAIN`.
      Each file is capped at
