@@ -7,10 +7,12 @@
 //! cannot accidentally cross-pollinate.
 
 use super::{
-    NamedGroup, ReadCursor, SignatureScheme, handshake::hs_type, put_u8, put_u16, with_len_u8,
+    Cursor, NamedGroup, SignatureScheme, handshake::hs_type, put_u8, put_u16, with_len_u8,
     with_len_u16, with_len_u24,
 };
-use crate::tls::Error;
+use crate::tls::{
+    Error, FormRule, HandshakeField as Field, HandshakeMessage as Message, ProtocolFault,
+};
 use alloc::vec::Vec;
 
 /// `ECCurveType` for a curve given by its name (RFC 8422 §5.4).
@@ -71,18 +73,19 @@ impl ServerKeyExchange {
     /// Decodes a `ServerKeyExchange` from a handshake-message body (the bytes
     /// after the 4-byte handshake header).
     pub(crate) fn decode(body: &[u8]) -> Result<Self, Error> {
-        let mut c = ReadCursor::new(body);
-        let curve_type = c.u8()?;
+        const THIS: Message = Message::ServerKeyExchange;
+        let mut c = Cursor::new(body);
+        let curve_type = c.u8(THIS.field(Field::CurveType))?;
         if curve_type != NAMED_CURVE {
             // Only `named_curve` is supported; `explicit_prime`/`explicit_char2`
             // were deprecated and have no modern use.
-            return Err(Error::IllegalParameter);
+            return Err(ProtocolFault::CurveType.into());
         }
-        let group = NamedGroup(c.u16()?);
-        let point = read_point(&mut c)?;
-        let scheme = SignatureScheme(c.u16()?);
-        let signature = c.vec_u16()?.to_vec();
-        c.expect_empty()?;
+        let group = NamedGroup(c.u16(THIS.field(Field::Group))?);
+        let point = read_point(&mut c, THIS)?;
+        let scheme = SignatureScheme(c.u16(THIS.field(Field::SignatureScheme))?);
+        let signature = c.vec_u16(THIS.field(Field::Signature))?.to_vec();
+        c.end(THIS.field(Field::Body))?;
         Ok(ServerKeyExchange {
             group,
             point,
@@ -120,9 +123,10 @@ pub(crate) fn signed_message(
 
 /// `opaque point <1..2^8-1>` (RFC 8422 section 5.4). Whether it is any good is up to the
 /// key exchange, which knows the group.
-fn read_point(c: &mut ReadCursor<'_>) -> Result<Vec<u8>, Error> {
-    match c.vec_u8()? {
-        [] => Err(Error::Decode),
+fn read_point(c: &mut Cursor<'_>, message: Message) -> Result<Vec<u8>, Error> {
+    let place = message.field(Field::KeyShare);
+    match c.vec_u8(place)? {
+        [] => Err(place.breaks(FormRule::Empty)),
         point => Ok(point.to_vec()),
     }
 }
@@ -149,9 +153,10 @@ impl ClientKeyExchange {
 
     /// Decodes a `ClientKeyExchange` from a handshake-message body.
     pub(crate) fn decode(body: &[u8]) -> Result<Self, Error> {
-        let mut c = ReadCursor::new(body);
-        let point = read_point(&mut c)?;
-        c.expect_empty()?;
+        const THIS: Message = Message::ClientKeyExchange;
+        let mut c = Cursor::new(body);
+        let point = read_point(&mut c, THIS)?;
+        c.end(THIS.field(Field::Body))?;
         Ok(ClientKeyExchange { point })
     }
 }
@@ -205,32 +210,38 @@ impl CertificateRequest12 {
 
     /// Decodes a `CertificateRequest12` from a handshake-message body.
     pub(crate) fn decode(body: &[u8]) -> Result<Self, Error> {
-        let mut c = ReadCursor::new(body);
-        let cert_types = c.vec_u8()?.to_vec();
-        let sig_bytes = c.vec_u16()?;
+        const THIS: Message = Message::CertificateRequest;
+        let types = THIS.field(Field::CertificateTypes);
+        let schemes = THIS.field(Field::SignatureSchemes);
+        let authorities = THIS.field(Field::Authorities);
+        let mut c = Cursor::new(body);
+        let cert_types = c.vec_u8(types)?.to_vec();
+        let sig_bytes = c.vec_u16(schemes)?;
         // RFC 5246 §7.4.4, with erratum 2865: at least one of each, and two bytes
         // for every SignatureAndHashAlgorithm.
-        if cert_types.is_empty() || sig_bytes.is_empty() || sig_bytes.len() % 2 != 0 {
-            return Err(Error::Decode);
+        if cert_types.is_empty() {
+            return Err(types.breaks(FormRule::Empty));
         }
-        let mut sig_cur = ReadCursor::new(sig_bytes);
+        if sig_bytes.is_empty() {
+            return Err(schemes.breaks(FormRule::Empty));
+        }
+        let mut sig_cur = Cursor::entries(sig_bytes);
         let mut sig_schemes = Vec::with_capacity(sig_bytes.len() / 2);
         while !sig_cur.is_empty() {
-            sig_schemes.push(SignatureScheme(sig_cur.u16()?));
+            sig_schemes.push(SignatureScheme(sig_cur.u16(schemes)?));
         }
 
-        let ca_bytes = c.vec_u16()?;
-        let mut ca_cur = ReadCursor::new(ca_bytes);
+        let mut ca_cur = Cursor::entries(c.vec_u16(authorities)?);
         let mut cas = Vec::new();
         while !ca_cur.is_empty() {
-            let ca = ca_cur.vec_u16()?;
+            let ca = ca_cur.vec_u16(authorities)?;
             if ca.is_empty() {
-                return Err(Error::Decode);
+                return Err(authorities.breaks(FormRule::EmptyEntry));
             }
             cas.push(ca.to_vec());
         }
 
-        c.expect_empty()?;
+        c.end(THIS.field(Field::Body))?;
         Ok(CertificateRequest12 {
             cert_types,
             sig_schemes,
@@ -256,7 +267,8 @@ impl ServerHelloDone {
     /// Decodes a `ServerHelloDone` body - must be empty.
     pub(crate) fn decode(body: &[u8]) -> Result<Self, Error> {
         if !body.is_empty() {
-            return Err(Error::Decode);
+            let place = Message::ServerHelloDone.field(Field::Body);
+            return Err(place.breaks(FormRule::NotEmpty));
         }
         Ok(ServerHelloDone)
     }
@@ -287,8 +299,7 @@ mod tests {
     /// Helper: encode `m`, parse its handshake header via `read_handshake`,
     /// and return the body bytes (so each test can re-decode them).
     fn parse_one(bytes: &[u8], expected_ty: u8) -> Vec<u8> {
-        let mut c = ReadCursor::new(bytes);
-        let (ty, body) = read_handshake(&mut c).unwrap();
+        let (ty, body) = read_handshake(bytes).unwrap();
         assert_eq!(ty, expected_ty);
         body.to_vec()
     }
@@ -317,10 +328,11 @@ mod tests {
     fn server_key_exchange_truncated() {
         // body says curve_type=0x03 then a NamedGroup but no point/sig left.
         let body = [0x03u8, 0x00, 0x17];
-        assert!(matches!(
+        let point = Message::ServerKeyExchange.field(Field::KeyShare);
+        assert_eq!(
             ServerKeyExchange::decode(&body),
-            Err(Error::Decode)
-        ));
+            Err(point.breaks(FormRule::Short))
+        );
     }
 
     #[test]
@@ -330,10 +342,10 @@ mod tests {
             0x01u8, // explicit_prime
             0x00, 0x17, // would-be NamedGroup
         ];
-        assert!(matches!(
+        assert_eq!(
             ServerKeyExchange::decode(&body),
-            Err(Error::IllegalParameter)
-        ));
+            Err(ProtocolFault::CurveType.into())
+        );
     }
 
     #[test]
@@ -350,10 +362,11 @@ mod tests {
     fn client_key_exchange_truncated() {
         // Body claims a 65-byte point but only one byte follows the prefix.
         let body = [65u8, 0x04];
-        assert!(matches!(
+        let point = Message::ClientKeyExchange.field(Field::KeyShare);
+        assert_eq!(
             ClientKeyExchange::decode(&body),
-            Err(Error::Decode)
-        ));
+            Err(point.breaks(FormRule::Short))
+        );
     }
 
     #[test]
@@ -385,14 +398,23 @@ mod tests {
         assert_eq!(CertificateRequest12::decode(&body).unwrap(), cr);
     }
 
+    fn form(field: Field, rule: FormRule) -> Result<CertificateRequest12, Error> {
+        Err(Message::CertificateRequest.field(field).breaks(rule))
+    }
+
     #[test]
     fn certificate_request_12_truncated() {
-        // cert_types list claims 3 bytes but only 1 follows.
-        let body = [3u8, 0x01];
-        assert!(matches!(
-            CertificateRequest12::decode(&body),
-            Err(Error::Decode)
-        ));
+        for (body, field) in [
+            // cert_types list claims 3 bytes but only 1 follows.
+            (&[3u8, 0x01][..], Field::CertificateTypes),
+            // No types, and schemes that are not there. Both are read before either is judged.
+            (&[0, 0, 2, 4], Field::SignatureSchemes),
+        ] {
+            assert_eq!(
+                CertificateRequest12::decode(body),
+                form(field, FormRule::Short)
+            );
+        }
     }
 
     /// Only the list of authorities may be empty.
@@ -403,17 +425,26 @@ mod tests {
             sig_schemes: alloc::vec![SignatureScheme::ECDSA_SECP256R1_SHA256],
             cas: alloc::vec![alloc::vec![0x30, 0]],
         };
-        for (change, fine) in [
-            ((|_| ()) as fn(&mut CertificateRequest12), true),
-            (|cr| cr.cas.clear(), true),
-            (|cr| cr.cert_types.clear(), false),
-            (|cr| cr.sig_schemes.clear(), false),
-            (|cr| cr.cas.push(Vec::new()), false),
+        for (change, fault) in [
+            ((|_| ()) as fn(&mut CertificateRequest12), None),
+            (|cr| cr.cas.clear(), None),
+            (
+                |cr| cr.cert_types.clear(),
+                Some((Field::CertificateTypes, FormRule::Empty)),
+            ),
+            (
+                |cr| cr.sig_schemes.clear(),
+                Some((Field::SignatureSchemes, FormRule::Empty)),
+            ),
+            (
+                |cr| cr.cas.push(Vec::new()),
+                Some((Field::Authorities, FormRule::EmptyEntry)),
+            ),
         ] {
             let mut cr = whole.clone();
             change(&mut cr);
             let body = parse_one(&cr.encode(), hs_type::CERTIFICATE_REQUEST);
-            let expected = if fine { Ok(cr) } else { Err(Error::Decode) };
+            let expected = fault.map_or(Ok(cr), |(field, rule)| form(field, rule));
             assert_eq!(CertificateRequest12::decode(&body), expected);
         }
     }
@@ -428,10 +459,10 @@ mod tests {
             0x04, 0x03, 0x05, // dangling odd byte
             0x00, 0x00, // empty CA list
         ];
-        assert!(matches!(
+        assert_eq!(
             CertificateRequest12::decode(&body),
-            Err(Error::Decode)
-        ));
+            form(Field::SignatureSchemes, FormRule::CutEntry)
+        );
     }
 
     #[test]
@@ -444,10 +475,11 @@ mod tests {
 
     #[test]
     fn server_hello_done_rejects_nonempty_body() {
-        assert!(matches!(
+        let body = Message::ServerHelloDone.field(Field::Body);
+        assert_eq!(
             ServerHelloDone::decode(&[0x00]),
-            Err(Error::Decode)
-        ));
+            Err(body.breaks(FormRule::NotEmpty))
+        );
     }
 
     #[test]
@@ -479,31 +511,49 @@ mod tests {
     #[test]
     fn an_empty_or_cut_point_is_no_message() {
         for (point, expected) in [
-            (&[0][..], Err(Error::Decode)),
-            (&[2, 4], Err(Error::Decode)),
+            (&[0][..], Err(FormRule::Empty)),
+            (&[2, 4], Err(FormRule::Short)),
             (&[1, 4], Ok(alloc::vec![4])),
         ] {
             let client = ClientKeyExchange::decode(point).map(|cke| cke.point);
-            assert_eq!(client, expected);
+            let place = Message::ClientKeyExchange.field(Field::KeyShare);
+            assert_eq!(client, expected.clone().map_err(|rule| place.breaks(rule)));
+            // With the rest of the message behind it, of which a cut point takes its bytes. It is
+            // the signature that is short then.
             let server = [&[3, 0, 29], point, &[8, 4, 0, 1, 0]].concat();
             let server = ServerKeyExchange::decode(&server).map(|ske| ske.point);
-            assert_eq!(server, expected);
+            let field = match expected {
+                Err(FormRule::Short) => Field::Signature,
+                _ => Field::KeyShare,
+            };
+            let place = Message::ServerKeyExchange.field(field);
+            assert_eq!(server, expected.map_err(|rule| place.breaks(rule)));
         }
+        let point = Message::ServerKeyExchange.field(Field::KeyShare);
+        assert_eq!(
+            ServerKeyExchange::decode(&[3, 0, 29, 2, 4]),
+            Err(point.breaks(FormRule::Short))
+        );
     }
 
     #[test]
     fn ec_point_formats_roundtrip() {
-        use crate::tls::codec::extension::{ec_point_formats, parse_ec_point_formats};
+        use crate::tls::codec::extension::{check_ec_point_formats, ec_point_formats};
         let (_, body) = ec_point_formats();
         // u8-length(1) || uncompressed(0).
         assert_eq!(body, alloc::vec![1u8, 0u8]);
-        assert_eq!(parse_ec_point_formats(&body).unwrap(), alloc::vec![0u8]);
+        assert_eq!(check_ec_point_formats(&body, Message::ServerHello), Ok(()));
     }
 
     #[test]
     fn ec_point_formats_rejects_length_mismatch() {
-        use crate::tls::codec::extension::parse_ec_point_formats;
-        // claims length=1 but two payload bytes follow.
-        assert!(parse_ec_point_formats(&[1u8, 1u8, 2u8]).is_err());
+        use crate::tls::codec::{ExtensionType, extension::check_ec_point_formats};
+        // claims length=1 but two payload bytes follow. That the uncompressed format is not among
+        // them comes second.
+        let formats = Message::ServerHello.extension(ExtensionType::EC_POINT_FORMATS);
+        assert_eq!(
+            check_ec_point_formats(&[1u8, 1u8, 2u8], Message::ServerHello),
+            Err(formats.breaks(FormRule::Trailing))
+        );
     }
 }

@@ -163,7 +163,7 @@ fn a_tls12_client_that_leaves_early_can_read_the_answer() {
     client.close().unwrap();
     server.feed(&client.pop()).unwrap();
     assert!(server.is_handshake_complete() && server.received_close_notify());
-    // Its Finished opens, or this would be `BadRecordMac` or `UnexpectedMessage`.
+    // Its Finished opens, or this would be `BadRecordMac` or a `Protocol` fault.
     let error = client.feed(&server.pop());
     assert_eq!(error, Err(Error::InappropriateState));
     assert!(!client.is_handshake_complete());

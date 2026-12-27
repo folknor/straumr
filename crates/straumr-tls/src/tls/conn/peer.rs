@@ -12,7 +12,10 @@ use crate::tls::pki::search::{ChainPurpose, CheckTime, Verifier};
 use crate::tls::pki::{
     CertificateReason, CrlStore, Fault, IssuerPolicy, Judgement, RootCertStore, decode_peer,
 };
-use crate::tls::{Error, VerifierError, VerifierUnavailable};
+use crate::tls::{
+    Error, ExtensionRule, HandshakeField, HandshakeMessage, ProtocolFault, VerifierError,
+    VerifierUnavailable,
+};
 use crate::x509::Time;
 use alloc::vec::Vec;
 use straumr_crypto::keys::AnyPublicKey;
@@ -288,31 +291,40 @@ pub(crate) struct CertificateRequest13 {
 /// (a non-empty one belongs to post-handshake authentication, which no
 /// client of this crate opts into via `post_handshake_auth`), and "the
 /// signature_algorithms extension MUST be specified"; a missing list is
-/// [`Error::MissingExtension`]. "There MUST NOT be more than one extension
+/// [`ExtensionRule::Missing`]. "There MUST NOT be more than one extension
 /// of the same type" (§4.2): a duplicated `signature_algorithms` or
-/// `compress_certificate` is [`Error::IllegalParameter`], and so is an
-/// extension we know that does not belong here. Others that ask for something
+/// `compress_certificate` is [`ExtensionRule::Twice`], and an
+/// extension we know that does not belong here is [`ExtensionRule::Misplaced`]. Others that ask for something
 /// we do not do (`status_request`, `compress_certificate`, `oid_filters`, ...)
 /// are skipped, whatever their body.
 pub(crate) fn parse_certificate_request_13(body: &[u8]) -> Result<CertificateRequest13, Error> {
-    use crate::tls::codec::{ExtensionType, ReadCursor, extension as ext};
-    let mut c = ReadCursor::new(body);
-    if !c.vec_u8()?.is_empty() {
-        return Err(Error::IllegalParameter);
+    use crate::tls::codec::{Cursor, ExtensionType, extension as ext};
+    const THIS: HandshakeMessage = HandshakeMessage::CertificateRequest;
+    let mut c = Cursor::new(body);
+    if !c
+        .vec_u8(THIS.field(HandshakeField::RequestContext))?
+        .is_empty()
+    {
+        return Err(ProtocolFault::RequestContext(THIS).into());
     }
-    let exts = c.vec_u16()?;
-    c.expect_empty()?;
+    let exts = c.vec_u16(THIS.field(HandshakeField::Extensions))?;
+    c.end(THIS.field(HandshakeField::Body))?;
     let mut sig_algs = None;
-    for (ty, body) in crate::tls::codec::parse_extensions(exts)? {
-        ext::check_request(ty, ext::ServerMessage::CertificateRequest)?;
+    for (ty, body) in crate::tls::codec::parse_extensions(exts, THIS)? {
+        ext::check_request(ty, THIS)?;
         if ty == ExtensionType::SIGNATURE_ALGORITHMS {
-            sig_algs = Some(ext::parse_signature_algorithms(&body)?);
+            sig_algs = Some(ext::parse_signature_algorithms(&body, THIS.extension(ty))?);
         } else if ty == ExtensionType::SIGNATURE_ALGORITHMS_CERT {
-            ext::parse_signature_algorithms(&body)?;
+            ext::parse_signature_algorithms(&body, THIS.extension(ty))?;
         }
     }
+    let missing = ProtocolFault::Extension(
+        THIS,
+        ExtensionType::SIGNATURE_ALGORITHMS,
+        ExtensionRule::Missing,
+    );
     Ok(CertificateRequest13 {
-        signature_algorithms: sig_algs.ok_or(Error::MissingExtension)?,
+        signature_algorithms: sig_algs.ok_or(missing)?,
     })
 }
 

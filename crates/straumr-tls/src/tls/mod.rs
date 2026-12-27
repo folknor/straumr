@@ -12,6 +12,7 @@ pub(crate) mod conn;
 mod connection;
 pub(crate) mod crypto;
 mod error;
+mod fault;
 mod groups;
 mod identity;
 pub(crate) mod keylog;
@@ -32,6 +33,7 @@ pub(crate) mod trust;
 mod version;
 
 pub use crate::ident::{DnsName, ReferenceName};
+pub use codec::ExtensionType;
 pub(crate) use config::Versions;
 pub use config::{
     CertificateVerification, CertificateVerifier, ClientConfig, ClientConfigBuilder, ConfigError,
@@ -45,6 +47,11 @@ pub(crate) use error::{Alert, AlertLevel};
 pub use error::{
     AlertDescription, Error, ExporterFault, InternalFault, Negotiated, OfferRefused, RetryRequest,
     TlsLimit,
+};
+pub(crate) use fault::Place;
+pub use fault::{
+    Due, ExtensionRule, FormRule, HandshakeField, HandshakeMessage, KeyShareRule, ProtocolFault,
+    RecordRule, VersionFault,
 };
 pub use groups::{NamedGroup, PrivateExchange};
 pub use identity::{Identity, ServerIdentity, SigningKey};

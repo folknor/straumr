@@ -13,7 +13,7 @@ mod record;
 pub(crate) use alert::{AlertAction, InboundAlertPolicy};
 pub(crate) use certificate::{CertificateFormat, CertificateList};
 
-pub(crate) use crate::tls::limits::{MAX_FRAGMENT, MAX_PLAINTEXT_FRAGMENT, RECORD_HEADER_LEN};
+pub(crate) use crate::tls::limits::{MAX_PLAINTEXT_FRAGMENT, RECORD_HEADER_LEN};
 #[cfg(test)]
 pub(crate) use handshake::NewSessionTicket;
 pub(crate) use handshake::{
@@ -24,14 +24,14 @@ pub(crate) use handshake::{
 };
 #[cfg(test)]
 pub(crate) use handshake12::{CertificateRequest12, ServerKeyExchange, signed_message};
-pub use primitives::SignatureScheme;
-pub(crate) use primitives::{CipherSuite, ExtensionType, NamedGroup, Random};
+pub(crate) use primitives::{CipherSuite, NamedGroup, Random};
+pub use primitives::{ExtensionType, SignatureScheme};
 pub(crate) use record::{
-    ParsedRecord, RecordHeader, encode_header, fragments, is_legal_record_version, read_record,
-    read_record_with_max, write_record,
+    Framing, ParsedRecord, RecordHeader, encode_header, fragments, is_legal_record_version,
+    read_record, read_record_with, write_record,
 };
 
-use super::{ContentType, Error};
+use super::{ContentType, Error, FormRule, Place, ProtocolFault};
 use alloc::vec::Vec;
 
 /// Checks whether the first byte is a recognized TLS record content type.
@@ -39,76 +39,128 @@ pub(crate) fn could_start_tls(first: u8) -> bool {
     !matches!(ContentType::from_u8(first), ContentType::Unknown(_))
 }
 
-/// A cursor over a byte slice for decoding TLS structures. Every read is
-/// bounds-checked and yields [`Error::Decode`] on underflow.
-pub(crate) struct ReadCursor<'a> {
-    data: &'a [u8],
-    pos: usize,
+/// A cursor over a byte slice for decoding TLS structures. Every read is told what it reads, and
+/// puts that into the error if there are not enough bytes.
+pub(crate) struct Cursor<'a> {
+    rest: &'a [u8],
+    /// What it is called if the bytes run out.
+    short: FormRule,
 }
 
-impl<'a> ReadCursor<'a> {
+impl<'a> Cursor<'a> {
     pub(crate) fn new(data: &'a [u8]) -> Self {
-        ReadCursor { data, pos: 0 }
+        Self {
+            rest: data,
+            short: FormRule::Short,
+        }
+    }
+
+    /// Over the entries of a list, which is there as a whole. If the bytes run out it is one of
+    /// them that is cut.
+    pub(crate) fn entries(list: &'a [u8]) -> Self {
+        Self {
+            rest: list,
+            short: FormRule::CutEntry,
+        }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.pos >= self.data.len()
+        self.rest.is_empty()
+    }
+
+    pub(crate) fn take(&mut self, n: usize, place: Place) -> Result<&'a [u8], Error> {
+        let (taken, rest) = self
+            .rest
+            .split_at_checked(n)
+            .ok_or_else(|| place.breaks(self.short))?;
+        self.rest = rest;
+        Ok(taken)
+    }
+
+    fn array<const N: usize>(&mut self, place: Place) -> Result<[u8; N], Error> {
+        let (taken, rest) = self
+            .rest
+            .split_first_chunk()
+            .ok_or_else(|| place.breaks(self.short))?;
+        self.rest = rest;
+        Ok(*taken)
+    }
+
+    pub(crate) fn u8(&mut self, place: Place) -> Result<u8, Error> {
+        self.array(place).map(u8::from_be_bytes)
+    }
+
+    pub(crate) fn u16(&mut self, place: Place) -> Result<u16, Error> {
+        self.array(place).map(u16::from_be_bytes)
+    }
+
+    pub(crate) fn u32(&mut self, place: Place) -> Result<u32, Error> {
+        self.array(place).map(u32::from_be_bytes)
+    }
+
+    /// Reads a `u8`-length-prefixed byte string.
+    pub(crate) fn vec_u8(&mut self, place: Place) -> Result<&'a [u8], Error> {
+        let n = usize::from(self.u8(place)?);
+        self.take(n, place)
+    }
+
+    /// Reads a `u16`-length-prefixed byte string.
+    pub(crate) fn vec_u16(&mut self, place: Place) -> Result<&'a [u8], Error> {
+        let n = usize::from(self.u16(place)?);
+        self.take(n, place)
+    }
+
+    /// Reads a `u24`-length-prefixed byte string.
+    pub(crate) fn vec_u24(&mut self, place: Place) -> Result<&'a [u8], Error> {
+        let n = u24(self.array(place)?);
+        self.take(n, place)
+    }
+
+    /// Succeeds only if all input has been consumed. `place` is what ends here.
+    pub(crate) fn end(&self, place: Place) -> Result<(), Error> {
+        if self.is_empty() {
+            Ok(())
+        } else {
+            Err(place.breaks(FormRule::Trailing))
+        }
+    }
+}
+
+fn u24([high, mid, low]: [u8; 3]) -> usize {
+    usize::from(high) << 16 | usize::from(mid) << 8 | usize::from(low)
+}
+
+/// A [`Cursor`] for the list of SCTs, which is no part of a TLS message where it is read and has
+/// errors of its own. Its reader knows what it was reading, and the one error here says only that
+/// the bytes ran out.
+pub(crate) struct ReadCursor<'a>(&'a [u8]);
+
+impl<'a> ReadCursor<'a> {
+    pub(crate) fn new(data: &'a [u8]) -> Self {
+        Self(data)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 
     pub(crate) fn take(&mut self, n: usize) -> Result<&'a [u8], Error> {
-        let end = self.pos.checked_add(n).ok_or(Error::Decode)?;
-        if end > self.data.len() {
-            return Err(Error::Decode);
-        }
-        let s = &self.data[self.pos..end];
-        self.pos = end;
-        Ok(s)
+        let (taken, rest) = self
+            .0
+            .split_at_checked(n)
+            .ok_or(ProtocolFault::CutMessage)?;
+        self.0 = rest;
+        Ok(taken)
     }
 
     pub(crate) fn u8(&mut self) -> Result<u8, Error> {
         Ok(self.take(1)?[0])
     }
 
-    pub(crate) fn u16(&mut self) -> Result<u16, Error> {
-        let b = self.take(2)?;
-        Ok(u16::from_be_bytes([b[0], b[1]]))
-    }
-
-    pub(crate) fn u32(&mut self) -> Result<u32, Error> {
-        let b = self.take(4)?;
-        Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
-    }
-
-    pub(crate) fn u24(&mut self) -> Result<usize, Error> {
-        let b = self.take(3)?;
-        Ok(((b[0] as usize) << 16) | ((b[1] as usize) << 8) | b[2] as usize)
-    }
-
-    /// Reads a `u8`-length-prefixed byte string.
-    pub(crate) fn vec_u8(&mut self) -> Result<&'a [u8], Error> {
-        let n = self.u8()? as usize;
-        self.take(n)
-    }
-
-    /// Reads a `u16`-length-prefixed byte string.
     pub(crate) fn vec_u16(&mut self) -> Result<&'a [u8], Error> {
-        let n = self.u16()? as usize;
-        self.take(n)
-    }
-
-    /// Reads a `u24`-length-prefixed byte string.
-    pub(crate) fn vec_u24(&mut self) -> Result<&'a [u8], Error> {
-        let n = self.u24()?;
-        self.take(n)
-    }
-
-    /// Succeeds only if all input has been consumed.
-    pub(crate) fn expect_empty(&self) -> Result<(), Error> {
-        if self.is_empty() {
-            Ok(())
-        } else {
-            Err(Error::Decode)
-        }
+        let high = usize::from(self.u8()?);
+        let low = usize::from(self.u8()?);
+        self.take(high << 8 | low)
     }
 }
 

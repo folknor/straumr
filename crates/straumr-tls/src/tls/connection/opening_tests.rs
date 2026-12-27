@@ -1,12 +1,14 @@
 //! What ends a connection before a version is chosen, and who answers it.
 
 use super::*;
-use crate::tls::TlsLimit;
+use crate::tls::codec::ExtensionType as Ty;
 use crate::tls::codec::write_record;
 use crate::tls::limits::{MAX_HS_PEEK, MAX_QUIET_MESSAGES};
 use crate::tls::pair::drive_pair;
 use crate::tls::{
-    ClientHelloPeeker, ClientPolicy, ContentType, Identity, ServerPolicy, SigningKey, Trust,
+    ClientHelloPeeker, ClientPolicy, ContentType, Due, ExtensionRule, FormRule,
+    HandshakeField as Field, HandshakeMessage as Message, Identity, ProtocolFault, RecordRule,
+    ServerPolicy, SigningKey, TlsLimit, Trust, VersionFault,
 };
 use crate::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
 use AlertDescription as A;
@@ -135,7 +137,7 @@ fn ends(versions: &[ProtocolVersion], wire: &[u8]) -> (Error, Vec<[u8; 2]>) {
         (error, said)
     });
     assert_eq!(outcomes[0], outcomes[1]);
-    core::mem::replace(&mut outcomes[0], (Error::Decode, Vec::new()))
+    core::mem::replace(&mut outcomes[0], (Error::NotTls, Vec::new()))
 }
 
 #[test]
@@ -197,25 +199,57 @@ fn what_is_no_hello_gets_one_alert() {
     let handshake = |body: &[u8]| record(ContentType::Handshake, body);
     let mut oversized = vec![22, 3, 1];
     oversized.extend(16385u16.to_be_bytes());
+    let version = Message::ClientHello.field(Field::LegacyVersion);
     for (wire, error, code) in [
-        (record(ContentType::Alert, &[7, 90]), Error::Decode, 50),
-        (record(ContentType::Alert, &[2]), Error::Decode, 50),
-        (record(ContentType::Alert, &[]), Error::Decode, 50),
+        (
+            record(ContentType::Alert, &[7, 90]),
+            RecordRule::AlertLevel.into(),
+            50,
+        ),
+        (
+            record(ContentType::Alert, &[2]),
+            RecordRule::AlertLength.into(),
+            50,
+        ),
+        (
+            record(ContentType::Alert, &[]),
+            RecordRule::AlertLength.into(),
+            50,
+        ),
         // Inside of a message, be it only the first byte of its header.
         (
             [handshake(&[1]), alert([2, 40])].concat(),
-            Error::UnexpectedMessage,
+            RecordRule::HandshakeInterrupted.into(),
             10,
         ),
-        (handshake(&[]), Error::UnexpectedMessage, 10),
-        (handshake(&[2, 0, 0, 0]), Error::UnexpectedMessage, 10),
-        (handshake(&[1, 0, 0, 0]), Error::Decode, 50),
+        (handshake(&[]), RecordRule::EmptyHandshake.into(), 10),
+        (
+            handshake(&[2, 0, 0, 0]),
+            ProtocolFault::OutOfTurn(Message::ServerHello, Due::ClientHello).into(),
+            10,
+        ),
+        (
+            handshake(&[1, 0, 0, 0]),
+            version.breaks(FormRule::Short),
+            50,
+        ),
+        // No client begins with these, whatever is in them.
+        (
+            record(ContentType::ApplicationData, &[1]),
+            RecordRule::ApplicationDataWithoutKey.into(),
+            10,
+        ),
+        (
+            record(ContentType::ChangeCipherSpec, &[1]),
+            RecordRule::ChangeCipherSpecTurn.into(),
+            10,
+        ),
     ] {
         assert_eq!(ends(&[TLSv1_3], &wire), (error.clone(), vec![[2, code]]));
         assert_eq!(ends(BOTH, &wire), (error, vec![[2, code]]));
     }
     // Its header is enough.
-    let expected = (Error::RecordOverflow, vec![[2, 22]]);
+    let expected = (RecordRule::PlaintextLength.into(), vec![[2, 22]]);
     assert_eq!(ends(BOTH, &oversized), expected);
     // A 65533-byte body exceeds the cap by one with its handshake header.
     let wire = [handshake(&[1, 0]), handshake(&[0xff, 0xfd])].concat();
@@ -230,7 +264,7 @@ fn a_failure_behind_the_hello_has_one_answer() {
     let hello = client(&[TLSv1_2]).pop();
     let wire = [hello, record(ContentType::Handshake, &[])].concat();
     let mut server = server(BOTH);
-    assert_eq!(server.feed(&wire), Err(Error::UnexpectedMessage));
+    assert_eq!(server.feed(&wire), Err(RecordRule::EmptyHandshake.into()));
     assert_eq!(server.negotiated_version(), Some(TLSv1_2));
     let out = server.pop();
     let alerts = out.windows(7).filter(|w| w[..5] == [21, 3, 3, 0, 2]);
@@ -258,15 +292,19 @@ fn first_hello(client: &mut Connection) -> Vec<u8> {
 
 /// One that repeats an extension.
 fn repetitive_hello() -> Vec<u8> {
-    use crate::tls::codec::{CipherSuite, ClientHello, ExtensionType};
+    use crate::tls::codec::{CipherSuite, ClientHello};
     let hello = ClientHello {
         legacy_version: 0x0303,
         random: [7; 32],
         session_id: Vec::new(),
         cipher_suites: vec![CipherSuite(0x1301)],
-        extensions: vec![(ExtensionType::PADDING, Vec::new()); 2],
+        extensions: vec![(Ty::PADDING, Vec::new()); 2],
     };
     hello.encode()
+}
+
+fn padded_twice() -> Error {
+    ProtocolFault::Extension(Message::ClientHello, Ty::PADDING, ExtensionRule::Twice).into()
 }
 
 /// The hello is judged before what its last record has behind it.
@@ -282,16 +320,16 @@ fn what_is_behind_the_hello_is_judged_last() {
         (
             handshake(&[&[2, 0, 0, 0][..], &TOO_LONG].concat()),
             false,
-            Error::UnexpectedMessage,
+            ProtocolFault::OutOfTurn(Message::ServerHello, Due::ClientHello).into(),
             10,
         ),
         (
             handshake(&[&repetitive_hello()[..], &TOO_LONG].concat()),
             false,
-            Error::IllegalParameter,
+            padded_twice(),
             47,
         ),
-        (foreign, true, Error::UnsupportedVersion, 70),
+        (foreign, true, VersionFault::OpeningRecord.into(), 70),
         (
             handshake(&[&old[..], &TOO_LONG].concat()),
             true,
@@ -308,7 +346,7 @@ fn what_is_behind_the_hello_is_judged_last() {
         (
             handshake(&[&new[..], &[1]].concat()),
             true,
-            Error::UnexpectedMessage,
+            RecordRule::BehindMessage(Message::ClientHello).into(),
             10,
         ),
     ] {
@@ -325,7 +363,10 @@ fn what_is_behind_the_hello_is_judged_last() {
     // In a record of its own the same byte comes after the change.
     let mut server = server(BOTH);
     server.feed(&handshake(&new)).unwrap();
-    assert_eq!(server.feed(&handshake(&[1])), Err(Error::UnexpectedMessage));
+    assert_eq!(
+        server.feed(&handshake(&[1])),
+        Err(RecordRule::PlaintextHandshake.into())
+    );
     assert_eq!(server.negotiated_version(), Some(TLSv1_3));
 
     // TLS 1.2 goes on in plaintext, and no byte is lost on the way there.
@@ -335,7 +376,8 @@ fn what_is_behind_the_hello_is_judged_last() {
         .unwrap();
     assert_eq!(server.negotiated_version(), Some(TLSv1_2));
     server.feed(&handshake(&[0])).unwrap();
-    assert_eq!(server.feed(&handshake(&[0])), Err(Error::UnexpectedMessage));
+    let hello = ProtocolFault::OutOfTurn(Message::ServerHello, Due::ClientKeyExchange);
+    assert_eq!(server.feed(&handshake(&[0])), Err(hello.into()));
 }
 
 /// RFC 8446 §5.1 ignores the version of a record, and RFC 5246 appendix E.1 takes any that
@@ -357,7 +399,7 @@ fn the_major_version_of_an_early_record_is_judged_by_the_version_chosen() {
                     server.feed(&wire).unwrap();
                     assert_eq!(server.negotiated_version(), Some(version));
                 } else {
-                    let expected = (Error::UnsupportedVersion, vec![[2, 70]]);
+                    let expected = (VersionFault::OpeningRecord.into(), vec![[2, 70]]);
                     assert_eq!(ends(BOTH, &wire), expected);
                 }
             }
@@ -368,7 +410,7 @@ fn the_major_version_of_an_early_record_is_judged_by_the_version_chosen() {
     wire = cut(&wire, usize::MAX);
     wire.extend([22, 4, 3, 0, 1, 16]);
     let mut server = server(BOTH);
-    assert_eq!(server.feed(&wire), Err(Error::IllegalParameter));
+    assert_eq!(server.feed(&wire), Err(RecordRule::Version.into()));
     assert_eq!(server.negotiated_version(), Some(TLSv1_2));
 }
 
@@ -399,7 +441,7 @@ fn alerts_ahead_of_the_hello_count_for_the_engine() {
     // One that cannot be read is no message to count.
     let hello = cut(&repetitive_hello(), usize::MAX);
     let wire = [alert(CANCELED).repeat(most), hello].concat();
-    assert_eq!(ends(BOTH, &wire), (Error::IllegalParameter, vec![[2, 47]]));
+    assert_eq!(ends(BOTH, &wire), (padded_twice(), vec![[2, 47]]));
 }
 
 /// The version stays known, and the flight for the hello is not sent any more.
@@ -525,7 +567,11 @@ fn a_client_that_gives_up_has_no_version() {
 #[test]
 fn a_read_that_decides_the_version_is_not_charged() {
     let junk = vec![0xff; MAX_HS_PEEK.max()];
-    for version in [TLSv1_2, TLSv1_3] {
+    // Each has its own bound for records that are not protected yet.
+    for (version, rule) in [
+        (TLSv1_2, RecordRule::PlaintextLength),
+        (TLSv1_3, RecordRule::FragmentLength),
+    ] {
         let mut client = client(BOTH);
         let mut server = server(&[version]);
         server.feed(&client.pop()).unwrap();
@@ -535,7 +581,7 @@ fn a_read_that_decides_the_version_is_not_charged() {
         // The connection would cut it into chunks that stay below the bound.
         let engine = client.session.live_mut().unwrap();
         let rest = [&flight[5..hello], &junk].concat();
-        assert_eq!(engine.feed(&rest), Err(Error::RecordOverflow));
+        assert_eq!(engine.feed(&rest), Err(rule.into()));
         assert_eq!(client.negotiated_version(), Some(version));
     }
 
@@ -576,7 +622,7 @@ fn answer_to(versions: &[ProtocolVersion], hello: &[u8]) -> (Error, Vec<[u8; 2]>
         (error.expect("it goes on"), answers(&mut client))
     });
     assert_eq!(outcomes[0], outcomes[1]);
-    core::mem::replace(&mut outcomes[0], (Error::Decode, Vec::new()))
+    core::mem::replace(&mut outcomes[0], (Error::NotTls, Vec::new()))
 }
 
 /// RFC 5246 appendix E.1: a version that the client does not have is `protocol_version`,
@@ -589,7 +635,7 @@ fn a_server_that_chooses_an_older_version_is_told_that() {
                 let hello = server_hello(version, extensions);
                 assert_eq!(
                     answer_to(versions, &hello),
-                    (Error::UnsupportedVersion, vec![[2, 70]]),
+                    (VersionFault::ServerHello.into(), vec![[2, 70]]),
                     "{versions:?} {version:#x}"
                 );
             }
@@ -598,7 +644,8 @@ fn a_server_that_chooses_an_older_version_is_told_that() {
     // RFC 8446 §4.2.1: the extension is there to choose TLS 1.3 and nothing older.
     let old = [0, 6, 0, 43, 0, 2, 3, 3];
     for versions in [&[TLSv1_3][..], BOTH] {
-        let expected = (Error::IllegalParameter, vec![[2, 47]]);
+        let older = ProtocolFault::SelectedVersion(Message::ServerHello);
+        let expected = (older.into(), vec![[2, 47]]);
         assert_eq!(
             answer_to(versions, &server_hello(0x0303, &old)),
             expected,
@@ -613,10 +660,10 @@ fn a_server_that_chooses_an_older_version_is_told_that() {
 fn a_tls12_server_hello_may_have_no_extensions() {
     let hello = server_hello(0x0303, &[]);
     for versions in [&[TLSv1_2][..], BOTH] {
-        let expected = (Error::HandshakeFailure, vec![[2, 40]]);
+        let expected = (ProtocolFault::NoSecureRenegotiation.into(), vec![[2, 40]]);
         assert_eq!(answer_to(versions, &hello), expected);
     }
-    let expected = (Error::UnsupportedVersion, vec![[2, 70]]);
+    let expected = (VersionFault::Tls13NotSelected.into(), vec![[2, 70]]);
     assert_eq!(answer_to(&[TLSv1_3], &hello), expected);
 }
 
@@ -624,7 +671,10 @@ fn a_tls12_server_hello_may_have_no_extensions() {
 fn tls12_plaintext_records_have_no_room_for_ciphertext_expansion() {
     for mut peer in [client(&[TLSv1_2]), server(&[TLSv1_2])] {
         peer.pop();
-        assert_eq!(peer.feed(&[22, 3, 3, 0x40, 1]), Err(Error::RecordOverflow));
+        assert_eq!(
+            peer.feed(&[22, 3, 3, 0x40, 1]),
+            Err(RecordRule::PlaintextLength.into())
+        );
         assert_eq!(answers(&mut peer), [[2, 22]]);
     }
 }
@@ -656,16 +706,82 @@ fn tls12_alerts_do_not_span_a_change_of_keys() {
     client.pop();
     client.feed(&record(ContentType::Alert, &[1])).unwrap();
     let change = record(ContentType::ChangeCipherSpec, &[1]);
-    assert_eq!(client.feed(&change), Err(Error::UnexpectedMessage));
+    assert_eq!(
+        client.feed(&change),
+        Err(RecordRule::AlertInterrupted.into())
+    );
     assert!(!client.is_handshake_complete());
+}
+
+/// A ChangeCipherSpec that breaks more than one rule is told the first of them. Before its turn
+/// the bytes are looked at, then whether it is the first, and what it interrupts comes last.
+#[test]
+fn tls12_change_of_keys_has_one_order_of_faults() {
+    let change = |body: &[u8]| record(ContentType::ChangeCipherSpec, body);
+    let half_message = || record(ContentType::Handshake, &[20, 0]);
+    let half_alert = || record(ContentType::Alert, &[1]);
+    // The client waits for the keys of the server.
+    let waiting = || {
+        let mut client = client(&[TLSv1_2]);
+        let mut server = server(&[TLSv1_2]);
+        server.feed(&client.pop()).unwrap();
+        client.feed(&server.pop()).unwrap();
+        (client, server)
+    };
+    for (wire, rule) in [
+        (
+            [half_message(), half_alert(), change(&[2])],
+            RecordRule::ChangeCipherSpecContent,
+        ),
+        (
+            [half_message(), half_alert(), change(&[1])],
+            RecordRule::HandshakeInterrupted,
+        ),
+        (
+            [Vec::new(), half_alert(), change(&[1])],
+            RecordRule::AlertInterrupted,
+        ),
+        (
+            [change(&[1]), Vec::new(), change(&[2])],
+            RecordRule::ChangeCipherSpecContent,
+        ),
+        (
+            [change(&[1]), Vec::new(), change(&[1])],
+            RecordRule::ChangeCipherSpecTwice,
+        ),
+    ] {
+        let (mut client, _) = waiting();
+        assert_eq!(client.feed(&wire.concat()), Err(rule.into()));
+    }
+    // It is not due yet at a server without the key exchange of the client.
+    let mut early = server(&[TLSv1_2]);
+    early.feed(&client(&[TLSv1_2]).pop()).unwrap();
+    let wire = [half_message(), half_alert(), change(&[1])].concat();
+    assert_eq!(
+        early.feed(&wire),
+        Err(RecordRule::ChangeCipherSpecTurn.into())
+    );
+    // And never again once the handshake is over, whatever is in it.
+    let (mut client, mut server) = waiting();
+    drive_pair(&mut client, &mut server);
+    assert!(client.is_handshake_complete());
+    assert_eq!(
+        client.feed(&change(&[2])),
+        Err(RecordRule::ChangeCipherSpecTurn.into())
+    );
 }
 
 #[test]
 fn tls12_alerts_check_each_level_and_reject_empty_records() {
-    for body in [&[][..], &[7], &[1, 90, 7], &[1, 90, 7, 0]] {
+    for (body, rule) in [
+        (&[][..], RecordRule::EmptyAlert),
+        (&[7], RecordRule::AlertLevel),
+        (&[1, 90, 7], RecordRule::AlertLevel),
+        (&[1, 90, 7, 0], RecordRule::AlertLevel),
+    ] {
         assert_eq!(
             ends(&[TLSv1_2], &record(ContentType::Alert, body)),
-            (Error::Decode, vec![[2, 50]])
+            (rule.into(), vec![[2, 50]])
         );
     }
 }

@@ -52,7 +52,7 @@ pub struct ClientHelloInfo {
 ///   header exceeds 64 KiB. Record headers and later messages do not count.
 /// - `Err(Error::Limit(TlsLimit::QuietMessages))` - it sent too many `user_canceled` alerts.
 /// - `Err(Error::Limit(TlsLimit::Extensions))` - it has more than 64 extensions.
-/// - `Err(_)` - the bytes are not a well-formed TLS client handshake (e.g. the
+/// - `Err(Error::Protocol(_))` - the bytes are not a well-formed TLS client handshake (e.g. the
 ///   first record isn't a handshake record, or the first handshake message
 ///   isn't a ClientHello).
 ///
@@ -116,8 +116,8 @@ impl ClientHelloPeeker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tls::ContentType;
     use crate::tls::codec::{CipherSuite, ClientHello, ExtensionType, extension as ext, hs_type};
+    use crate::tls::{ContentType, FormRule, HandshakeField, HandshakeMessage, RecordRule};
 
     const TOO_LONG: Error = Error::Limit(crate::tls::TlsLimit::ClientHello);
 
@@ -201,8 +201,10 @@ mod tests {
         assert_eq!(peeker.feed(&wire), Ok(None));
         // Its body is no hello, which only a complete one is refused for.
         wire.push(0);
-        assert_eq!(peek_client_hello(&wire), Err(Error::Decode));
-        assert_eq!(peeker.feed(&wire), Err(Error::Decode));
+        let suites = HandshakeMessage::ClientHello.field(HandshakeField::CipherSuites);
+        let refused = Err(suites.breaks(FormRule::Empty));
+        assert_eq!(peek_client_hello(&wire), refused);
+        assert_eq!(peeker.feed(&wire), refused);
     }
 
     #[test]
@@ -300,18 +302,18 @@ mod tests {
     fn zero_length_handshake_fragment_is_rejected() {
         let mut buf = alloc::vec![22u8, 0x03, 0x01, 0x00, 0x00];
         buf.extend_from_slice(&records(&sample_client_hello(), 4096));
-        assert!(matches!(
+        assert_eq!(
             peek_client_hello(&buf),
-            Err(Error::UnexpectedMessage)
-        ));
+            Err(RecordRule::EmptyHandshake.into())
+        );
         // Also mid-message, not just as the first record.
         let mut buf = records(&sample_client_hello(), 7);
         let cut = 5 + 7; // after the first record
         buf.splice(cut..cut, [22u8, 0x03, 0x01, 0x00, 0x00]);
-        assert!(matches!(
+        assert_eq!(
             peek_client_hello(&buf),
-            Err(Error::UnexpectedMessage)
-        ));
+            Err(RecordRule::EmptyHandshake.into())
+        );
     }
 
     /// The incremental peeker must parse each record exactly
@@ -360,6 +362,9 @@ mod tests {
         // An application_data record where a handshake was expected (e.g. a peer
         // speaking the wrong protocol).
         let buf = alloc::vec![23u8, 0x03, 0x03, 0x00, 0x02, 0xAB, 0xCD];
-        assert!(peek_client_hello(&buf).is_err());
+        assert_eq!(
+            peek_client_hello(&buf),
+            Err(RecordRule::ApplicationDataWithoutKey.into())
+        );
     }
 }

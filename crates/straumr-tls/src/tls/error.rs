@@ -220,6 +220,16 @@ pub enum InternalFault {
     MissingTrafficSecrets,
     /// The engine has no application read key for KeyUpdate.
     MissingApplicationEpoch,
+    /// The TLS 1.2 engine waits for the peer's Finished and has no key for it.
+    MissingStagedKey,
+    /// The peer's point was read for one curve, and our key is on another.
+    KeyExchangeCurve,
+    /// The verifier of a signature scheme does not take the key that the scheme was found to fit.
+    SchemeWithoutVerifier,
+    /// The server answered an extension that we sent, and nothing here reads the answer.
+    UnreadExtension,
+    /// The server answered our record_size_limit, and none is configured.
+    MissingRecordSizeLimit,
     /// A record we built is longer than TLS allows.
     RecordLength,
     /// The cipher did not seal a record we built. The cause is the `source()`.
@@ -436,6 +446,15 @@ impl core::fmt::Display for InternalFault {
             }
             Self::MissingTrafficSecrets => "the engine has no traffic secrets for KeyUpdate",
             Self::MissingApplicationEpoch => "the engine has no application read key for KeyUpdate",
+            Self::MissingStagedKey => "the engine has no key for the peer's Finished",
+            Self::KeyExchangeCurve => "our key and the peer's point were read for two curves",
+            Self::SchemeWithoutVerifier => {
+                "the verifier of a signature scheme does not take a key that fits the scheme"
+            }
+            Self::UnreadExtension => "nothing here reads an extension that the server answered",
+            Self::MissingRecordSizeLimit => {
+                "the server answered a record_size_limit that is not configured"
+            }
             Self::RecordLength => "a TLS record we built is longer than TLS allows",
             Self::RecordSeal(_) => "could not seal an outgoing TLS record",
         })
@@ -466,15 +485,11 @@ pub enum Error {
     /// A bound on what this side takes, keeps or may protect was reached, and which. The rest
     /// of what is wrong with a message has other variants.
     Limit(TlsLimit),
-    /// A message could not be decoded (maps to `decode_error`).
-    Decode,
-    /// A message arrived out of sequence (maps to `unexpected_message`).
-    UnexpectedMessage,
+    /// The peer broke a rule of TLS, and which. The alert goes by the rule:
+    /// [`ProtocolFault::alert`](super::ProtocolFault::alert).
+    Protocol(super::ProtocolFault),
     /// Record decryption / AEAD authentication failed (`bad_record_mac`).
     BadRecordMac,
-    /// The handshake cannot go on, for a reason that has no name of its own here
-    /// (`handshake_failure`).
-    HandshakeFailure,
     /// A server that has nothing in common with what the client offers, and in what. Maps to
     /// `handshake_failure`.
     NothingInCommon(Negotiated),
@@ -483,8 +498,10 @@ pub enum Error {
     /// be a `close_notify`. One after the server's hello, and any that a server gets, is
     /// [`AlertReceived`](Self::AlertReceived).
     OfferRefused(OfferRefused),
-    /// The negotiated/offered version is unsupported.
-    UnsupportedVersion,
+    /// There is no version of TLS to speak with the peer, and why. Most of the reasons break no
+    /// rule: the other side offers or selects a version that this one does not. Maps to
+    /// `protocol_version`.
+    UnsupportedVersion(super::VersionFault),
     /// The peer's certificate was refused, or a chain that
     /// does not lead from it to a trust anchor.
     /// [`CertificateError::reason`](super::CertificateError::reason) says why,
@@ -510,8 +527,6 @@ pub enum Error {
     Truncated,
     /// A stream handoff would lose queued ciphertext.
     OutputQueued,
-    /// Invalid peer key material, signature parameters or record contents.
-    PeerMisbehaved,
     /// The peer ended the connection with this alert. During the handshake that can be a
     /// `close_notify`.
     ///
@@ -522,15 +537,6 @@ pub enum Error {
     AlertReceived(AlertDescription),
     /// Misuse of the API (e.g. writing before the handshake completes).
     InappropriateState,
-    /// The peer supplied a syntactically valid value that is forbidden by the
-    /// spec (e.g. an unknown `KeyUpdate` request byte). Maps to
-    /// `illegal_parameter`.
-    IllegalParameter,
-    /// The peer sent a record that is longer than TLS allows: over `2^14` bytes of plaintext
-    /// (RFC 8446 §5.1), over `2^14 + 256` of ciphertext (§5.2), over `2^14 + 1` with the content
-    /// type and the padding (§5.4), or over the `record_size_limit` of this side (RFC 8449
-    /// §4). Maps to `record_overflow`.
-    RecordOverflow,
     /// The client offered `TLS_FALLBACK_SCSV` (0x5600) in a ClientHello that
     /// asks for a lower version than this server can actually negotiate -
     /// the signature of a downgrade attack driven by an in-path attacker
@@ -539,17 +545,6 @@ pub enum Error {
     /// The peer's ALPN list contains nothing acceptable. Maps to
     /// `no_application_protocol` (RFC 7301).
     NoApplicationProtocol,
-    /// The server answered with an extension this client did not send (RFC
-    /// 8446 §4.2: "Upon receiving such an extension, an endpoint MUST abort
-    /// the handshake with an unsupported_extension alert"). In TLS 1.3 one that
-    /// was sent but has no place in the message is
-    /// [`IllegalParameter`](Self::IllegalParameter). Maps to
-    /// `unsupported_extension`.
-    UnsupportedExtension,
-    /// A handshake message lacks an extension the specification makes
-    /// mandatory for it (RFC 8446 §9.2 - e.g. a `CertificateRequest`
-    /// without `signature_algorithms`, §4.3.2). Maps to `missing_extension`.
-    MissingExtension,
     /// The peer's `Finished` is not the one of this handshake. Maps to
     /// `decrypt_error` (RFC 8446 §4.4.4).
     FinishedInvalid,
@@ -608,10 +603,8 @@ impl core::fmt::Display for Error {
             Error::Exporter(fault) => fault.fmt(f),
             Error::RsaSigning(_) => f.write_str("could not sign the TLS handshake with our RSA key"),
             Error::Limit(limit) => limit.fmt(f),
-            Error::Decode => f.write_str("TLS decode error"),
-            Error::UnexpectedMessage => f.write_str("unexpected TLS message"),
+            Error::Protocol(fault) => fault.fmt(f),
             Error::BadRecordMac => f.write_str("TLS record authentication failed"),
-            Error::HandshakeFailure => f.write_str("TLS handshake failure"),
             Error::NothingInCommon(what) => f.write_str(match what {
                 Negotiated::Group => {
                     "the client offers no key-exchange group of this server, or in TLS 1.2 not the curve of its certificate"
@@ -625,7 +618,7 @@ impl core::fmt::Display for Error {
                 }
             }),
             Error::OfferRefused(refusal) => refusal.fmt(f),
-            Error::UnsupportedVersion => f.write_str("unsupported TLS version"),
+            Error::UnsupportedVersion(fault) => fault.fmt(f),
             Error::Certificate(refusal) => refusal.fmt(f),
             Error::VerifierUnavailable(cause) => cause.fmt(f),
             Error::DisallowedSignature { scheme, algorithm } => write!(
@@ -635,16 +628,11 @@ impl core::fmt::Display for Error {
             ),
             Error::Truncated => f.write_str("TLS EOF without close_notify"),
             Error::OutputQueued => f.write_str("TLS output is still queued"),
-            Error::PeerMisbehaved => f.write_str("invalid TLS peer parameters or record contents"),
             Error::AlertReceived(a) => {
                 write!(f, "the TLS peer ended the connection with an alert: {a}")
             }
             Error::InappropriateState => f.write_str("operation not valid in this state"),
-            Error::IllegalParameter => f.write_str("TLS illegal parameter"),
-            Error::RecordOverflow => f.write_str("the peer sent a TLS record that is too long"),
             Error::NoApplicationProtocol => f.write_str("no ALPN overlap with peer"),
-            Error::UnsupportedExtension => f.write_str("peer sent an extension we did not offer"),
-            Error::MissingExtension => f.write_str("peer omitted a mandatory extension"),
             Error::FinishedInvalid => f.write_str("the peer's Finished is wrong"),
             Error::PeerSignatureInvalid(_) => {
                 f.write_str("the peer's handshake signature is not by the key of its certificate")
@@ -782,29 +770,28 @@ impl Error {
                 | InternalFault::SecondRetry
                 | InternalFault::MissingRetry
                 | InternalFault::MissingRetrySuite => A::HandshakeFailure,
-                InternalFault::MissingTrafficSecrets | InternalFault::MissingEmsOffer => {
-                    A::IllegalParameter
+                InternalFault::MissingTrafficSecrets
+                | InternalFault::MissingEmsOffer
+                | InternalFault::KeyExchangeCurve
+                | InternalFault::SchemeWithoutVerifier
+                | InternalFault::UnreadExtension => A::IllegalParameter,
+                InternalFault::MissingApplicationEpoch | InternalFault::MissingStagedKey => {
+                    A::UnexpectedMessage
                 }
-                InternalFault::MissingApplicationEpoch => A::UnexpectedMessage,
+                InternalFault::MissingRecordSizeLimit => A::UnsupportedExtension,
                 InternalFault::RecordLength | InternalFault::RecordSeal(_) => A::RecordOverflow,
             },
             Self::Limit(limit) => limit.alert(),
             Self::Exporter(_) => A::IllegalParameter,
             Self::RsaSigning(_) => A::HandshakeFailure,
-            Self::Decode => A::DecodeError,
-            Self::UnexpectedMessage | Self::NotTls => A::UnexpectedMessage,
+            Self::Protocol(fault) => fault.alert(),
+            Self::NotTls => A::UnexpectedMessage,
             Self::BadRecordMac => A::BadRecordMac,
-            Self::HandshakeFailure
-            | Self::NothingInCommon(_)
-            | Self::ExtendedMasterSecretRequired => A::HandshakeFailure,
-            Self::UnsupportedVersion => A::ProtocolVersion,
+            Self::NothingInCommon(_) | Self::ExtendedMasterSecretRequired => A::HandshakeFailure,
+            Self::UnsupportedVersion(_) => A::ProtocolVersion,
             Self::Certificate(refusal) => refusal.alert(),
-            Self::PeerMisbehaved | Self::IllegalParameter => A::IllegalParameter,
-            Self::RecordOverflow => A::RecordOverflow,
             Self::InappropriateFallback => A::InappropriateFallback,
             Self::NoApplicationProtocol => A::NoApplicationProtocol,
-            Self::UnsupportedExtension => A::UnsupportedExtension,
-            Self::MissingExtension => A::MissingExtension,
             Self::FinishedInvalid
             | Self::PeerSignatureInvalid(_)
             | Self::DisallowedSignature { .. } => A::DecryptError,
@@ -833,23 +820,16 @@ impl Error {
         match self {
             Self::Truncated => ClientFault::Connection,
             Self::Limit(limit) => limit.client_fault(),
-            Self::Decode
-            | Self::UnexpectedMessage
+            Self::Protocol(_)
             | Self::BadRecordMac
-            | Self::HandshakeFailure
             | Self::NothingInCommon(_)
             | Self::OfferRefused(_)
-            | Self::UnsupportedVersion
+            | Self::UnsupportedVersion(_)
             | Self::Certificate(_)
             | Self::DisallowedSignature { .. }
-            | Self::PeerMisbehaved
             | Self::AlertReceived(_)
-            | Self::IllegalParameter
-            | Self::RecordOverflow
             | Self::InappropriateFallback
             | Self::NoApplicationProtocol
-            | Self::UnsupportedExtension
-            | Self::MissingExtension
             | Self::FinishedInvalid
             | Self::PeerSignatureInvalid(_)
             | Self::CertificateRequired
@@ -962,6 +942,11 @@ mod tests {
             (Error::Internal(I::MissingEmsOffer), 47),
             (Error::Internal(I::MissingTrafficSecrets), 47),
             (Error::Internal(I::MissingApplicationEpoch), 10),
+            (Error::Internal(I::MissingStagedKey), 10),
+            (Error::Internal(I::KeyExchangeCurve), 47),
+            (Error::Internal(I::SchemeWithoutVerifier), 47),
+            (Error::Internal(I::UnreadExtension), 47),
+            (Error::Internal(I::MissingRecordSizeLimit), 110),
             (Error::Internal(I::RecordLength), 22),
             (
                 Error::Internal(I::RecordSeal(
@@ -1098,8 +1083,6 @@ mod tests {
                 80,
             ),
             (Error::InappropriateFallback, 86),
-            (Error::MissingExtension, 109),
-            (Error::UnsupportedExtension, 110),
         ] {
             assert_eq!(error.alert(), A::from_u8(code));
             assert_eq!(error.alert().as_u8(), code);

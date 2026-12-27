@@ -855,6 +855,7 @@ mod tests {
 
     /// The hello that the engine of `plan` sends, read again.
     fn sent(plan: ClientPlan) -> Numbers {
+        use crate::tls::HandshakeMessage;
         use crate::tls::codec::{ClientHello, ExtensionType as Ext, extension as ext};
         use crate::tls::conn::{
             ClientConfig, ClientConfig12, ClientConnection, ClientConnection12,
@@ -874,7 +875,15 @@ mod tests {
         };
         let hello = ClientHello::decode(&record[9..]).unwrap();
         let find = |ty| ext::find(&hello.extensions, ty);
-        let schemes = |body| numbers(&ext::parse_signature_algorithms(body).unwrap(), |s| s.0);
+        let schemes = |ty| {
+            let list = HandshakeMessage::ClientHello.extension(ty);
+            find(ty).map(|body| {
+                numbers(&ext::parse_signature_algorithms(body, list).unwrap(), |s| {
+                    s.0
+                })
+            })
+        };
+        let groups = find(Ext::SUPPORTED_GROUPS).unwrap();
         (
             // One byte for the length. TLS 1.2 alone has no such extension.
             find(Ext::SUPPORTED_VERSIONS).map_or_else(
@@ -885,7 +894,7 @@ mod tests {
                 },
             ),
             numbers(
-                &ext::parse_supported_groups(find(Ext::SUPPORTED_GROUPS).unwrap()).unwrap(),
+                &ext::parse_supported_groups(groups, HandshakeMessage::ClientHello).unwrap(),
                 |g| g.0,
             ),
             find(Ext::KEY_SHARE).map_or_else(Vec::new, |body| {
@@ -893,8 +902,8 @@ mod tests {
                 shares.iter().map(|(group, _)| group.0).collect()
             }),
             numbers(&hello.cipher_suites, |s| s.0),
-            schemes(find(Ext::SIGNATURE_ALGORITHMS).unwrap()),
-            find(Ext::SIGNATURE_ALGORITHMS_CERT).map(schemes),
+            schemes(Ext::SIGNATURE_ALGORITHMS).unwrap(),
+            schemes(Ext::SIGNATURE_ALGORITHMS_CERT),
         )
     }
 

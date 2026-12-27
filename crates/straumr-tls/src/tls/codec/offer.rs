@@ -3,8 +3,13 @@
 //! it. Peeking only needs the routing fields. In particular a TLS 1.2 server
 //! must never enforce TLS 1.3 extension dependencies.
 use super::{ClientHello, ExtensionType as Ty, NamedGroup, SignatureScheme, extension as ext};
-use crate::tls::{Error, ProtocolVersion, RecordSizeLimit};
+use crate::tls::{
+    Error, ExtensionRule, HandshakeMessage, ProtocolFault, ProtocolVersion, RecordSizeLimit,
+    VersionFault,
+};
 use alloc::{string::String, vec::Vec};
+
+const THIS: HandshakeMessage = HandshakeMessage::ClientHello;
 
 pub(crate) struct DecodedHello {
     pub(crate) hello: ClientHello,
@@ -42,24 +47,27 @@ impl DecodedHello {
 
     /// Check only after choosing TLS 1.3. TLS 1.2 permits other methods alongside null.
     pub(crate) fn check_legacy13(&self) -> Result<(), Error> {
-        if self.hello.legacy_version != ProtocolVersion::TLSv1_2.as_u16() || !self.only_null {
-            return Err(Error::IllegalParameter);
+        if self.hello.legacy_version != ProtocolVersion::TLSv1_2.as_u16() {
+            return Err(ProtocolFault::LegacyVersion.into());
+        }
+        if !self.only_null {
+            return Err(ProtocolFault::CompressionMethods.into());
         }
         Ok(())
     }
 
     pub(crate) fn check_version12(&self) -> Result<(), Error> {
         if self.hello.legacy_version < ProtocolVersion::TLSv1_2.as_u16() {
-            return Err(Error::UnsupportedVersion);
+            return Err(VersionFault::ClientHello.into());
         }
         if !self.null {
-            return Err(Error::IllegalParameter);
+            return Err(ProtocolFault::NoNullCompression.into());
         }
         if self
             .versions()?
             .is_some_and(|v| !v.contains(&ProtocolVersion::TLSv1_2))
         {
-            return Err(Error::UnsupportedVersion);
+            return Err(VersionFault::NoTls12Offered.into());
         }
         Ok(())
     }
@@ -136,17 +144,23 @@ impl<'a> OfferedHello<'a> {
     }
 
     pub(crate) fn alpn(&self) -> Result<Option<Vec<Vec<u8>>>, Error> {
-        self.alpn.map(ext::parse_alpn).transpose()
+        self.alpn
+            .map(|body| ext::parse_alpn(body, THIS))
+            .transpose()
     }
 
     pub(crate) fn signatures(&self) -> Result<Option<Vec<SignatureScheme>>, Error> {
         self.signatures
-            .map(ext::parse_signature_algorithms)
+            .map(|body| {
+                ext::parse_signature_algorithms(body, THIS.extension(Ty::SIGNATURE_ALGORITHMS))
+            })
             .transpose()
     }
 
     pub(crate) fn groups(&self) -> Result<Option<Vec<NamedGroup>>, Error> {
-        self.groups.map(ext::parse_supported_groups).transpose()
+        self.groups
+            .map(|body| ext::parse_supported_groups(body, THIS))
+            .transpose()
     }
 
     pub(crate) fn record_limit(&self) -> Result<Option<RecordSizeLimit>, Error> {
@@ -160,19 +174,18 @@ impl<'a> OfferedHello<'a> {
     }
 
     pub(crate) fn crl(&self) -> Result<bool, Error> {
-        if self.crl.is_some_and(|body| !body.is_empty()) {
-            return Err(Error::Decode);
-        }
-        Ok(self.crl.is_some())
+        let Some(body) = self.crl else {
+            return Ok(false);
+        };
+        ext::check_empty(body, THIS, Ty::STAPLED_CRL)?;
+        Ok(true)
     }
 
     pub(crate) fn point_formats(&self) -> Result<bool, Error> {
         let Some(body) = self.formats else {
             return Ok(false);
         };
-        if !ext::parse_ec_point_formats(body)?.contains(&0) {
-            return Err(Error::IllegalParameter);
-        }
+        ext::check_ec_point_formats(body, THIS)?;
         Ok(true)
     }
 
@@ -180,32 +193,32 @@ impl<'a> OfferedHello<'a> {
         let Some(body) = self.renegotiation else {
             return Ok(false);
         };
-        if !ext::parse_renegotiation_info(body)?.is_empty() {
-            return Err(Error::HandshakeFailure);
-        }
+        ext::check_renegotiation_info(body, THIS)?;
         Ok(true)
     }
 
     pub(crate) fn extended_master_secret(&self) -> Result<bool, Error> {
-        self.ems
-            .map(ext::parse_extended_master_secret)
-            .transpose()
-            .map(|v| v.is_some())
+        let Some(body) = self.ems else {
+            return Ok(false);
+        };
+        ext::check_empty(body, THIS, Ty::EXTENDED_MASTER_SECRET)?;
+        Ok(true)
     }
 
     /// We never issue a cookie. Early data needs a PSK even when we decline both.
     pub(crate) fn early_data(&self) -> Result<bool, Error> {
-        if self.cookie.is_some() || self.padding.is_some_and(|p| p.iter().any(|&x| x != 0)) {
-            return Err(Error::IllegalParameter);
+        if self.cookie.is_some() {
+            return Err(ProtocolFault::UnknownCookie.into());
+        }
+        if self.padding.is_some_and(|p| p.iter().any(|&x| x != 0)) {
+            return Err(ProtocolFault::PaddingContent.into());
         }
         let Some(body) = self.early else {
             return Ok(false);
         };
-        if !body.is_empty() {
-            return Err(Error::Decode);
-        }
+        ext::check_empty(body, THIS, Ty::EARLY_DATA)?;
         if self.psk.is_none() {
-            return Err(Error::IllegalParameter);
+            return Err(ProtocolFault::EarlyDataWithoutPsk.into());
         }
         Ok(true)
     }
@@ -216,7 +229,7 @@ impl<'a> OfferedHello<'a> {
 
     pub(crate) fn check_psk_order(&self) -> Result<(), Error> {
         if self.psk.is_some() && !self.psk_last {
-            return Err(Error::IllegalParameter);
+            return Err(ProtocolFault::PskOrder.into());
         }
         Ok(())
     }
@@ -233,19 +246,28 @@ impl<'a> OfferedHello<'a> {
             .modes
             .map(ext::parse_psk_key_exchange_modes)
             .transpose()?;
-        if self.psk.is_some() && modes.is_none() || self.groups.is_some() != self.shares.is_some() {
-            return Err(Error::MissingExtension);
+        let missing = |ty| Err(ProtocolFault::Extension(THIS, ty, ExtensionRule::Missing).into());
+        if self.psk.is_some() && modes.is_none() {
+            return missing(Ty::PSK_KEY_EXCHANGE_MODES);
+        }
+        if self.groups.is_some() && self.shares.is_none() {
+            return missing(Ty::KEY_SHARE);
         }
         let exchange = if let Some(body) = self.shares {
-            let groups = self.groups()?.ok_or(Error::MissingExtension)?;
+            let Some(groups) = self.groups()? else {
+                return missing(Ty::SUPPORTED_GROUPS);
+            };
             let shares = ext::parse_client_key_shares(body)?;
             // Shares must be a subsequence. Repeated supported groups,
             // even unknown ones, do not license repeated shares.
             let mut supported = groups.iter();
             let mut seen = alloc::collections::BTreeSet::new();
             for (group, _) in &shares {
-                if !seen.insert(group.0) || !supported.any(|g| g == group) {
-                    return Err(Error::IllegalParameter);
+                if !seen.insert(group.0) {
+                    return Err(ProtocolFault::DuplicateShare.into());
+                }
+                if !supported.any(|g| g == group) {
+                    return Err(ProtocolFault::ShareOrder.into());
                 }
             }
             Some(KeyExchange { groups, shares })
@@ -253,12 +275,13 @@ impl<'a> OfferedHello<'a> {
             None
         };
         if let Some(body) = self.cert_signatures {
-            ext::parse_signature_algorithms(body)?;
+            let list = THIS.extension(Ty::SIGNATURE_ALGORITHMS_CERT);
+            ext::parse_signature_algorithms(body, list)?;
         }
         const PSK_KE: u8 = 0;
         if exchange.is_none() && !(self.psk.is_some() && modes.is_some_and(|m| m.contains(&PSK_KE)))
         {
-            return Err(Error::MissingExtension);
+            return Err(ProtocolFault::NoKeyExchange.into());
         }
         Ok(exchange)
     }

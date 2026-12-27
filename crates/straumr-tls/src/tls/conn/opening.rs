@@ -2,10 +2,9 @@
 //! far as the end of the first ClientHello.
 use super::records::{HandshakeReassembly, ReceiveBudget, RecordBuffers};
 use crate::tls::codec::{
-    AlertAction, InboundAlertPolicy, MAX_PLAINTEXT_FRAGMENT, ReadCursor, offer::DecodedHello,
-    read_handshake, read_record_with_max,
+    AlertAction, Framing, InboundAlertPolicy, offer::DecodedHello, read_handshake, read_record_with,
 };
-use crate::tls::{Alert, ContentType, Error};
+use crate::tls::{Alert, ContentType, Error, RecordRule, VersionFault};
 use alloc::vec::Vec;
 
 /// Keep the decoded offer paired with the exact message the engine will
@@ -50,17 +49,19 @@ impl Opening {
     pub(crate) fn read(&mut self, wire: &[u8]) -> Result<Option<DecodedHello>, Error> {
         loop {
             if let Some(message) = self.hello.first() {
-                let (_, body) = read_handshake(&mut ReadCursor::new(message))?;
+                let (_, body) = read_handshake(message)?;
                 return DecodedHello::decode(body).map(Some);
             }
-            // Nothing is encrypted yet, so no record has room for a tag.
             let rest = wire.get(self.at..).ok_or(Error::InappropriateState)?;
-            let Some(record) = read_record_with_max(rest, MAX_PLAINTEXT_FRAGMENT)? else {
+            let Some(record) = read_record_with(rest, Framing::Plaintext)? else {
                 return Ok(None);
             };
+            // Inside of a handshake message no other record may come (RFC 8446 §5.1).
+            if record.content_type != ContentType::Handshake && !self.hello.is_empty() {
+                return Err(RecordRule::HandshakeInterrupted.into());
+            }
             match record.content_type {
-                // Inside of a handshake message no other record may come (RFC 8446 §5.1).
-                ContentType::Alert if self.hello.is_empty() => {
+                ContentType::Alert => {
                     let alert = Alert::decode(record.fragment)?;
                     if InboundAlertPolicy::Unversioned.classify(alert, false)
                         != AlertAction::Continue
@@ -78,7 +79,14 @@ impl Opening {
                         self.records += 1;
                     }
                 }
-                _ => return Err(Error::UnexpectedMessage),
+                ContentType::Handshake => return Err(RecordRule::EmptyHandshake.into()),
+                ContentType::ApplicationData => {
+                    return Err(RecordRule::ApplicationDataWithoutKey.into());
+                }
+                ContentType::ChangeCipherSpec => {
+                    return Err(RecordRule::ChangeCipherSpecTurn.into());
+                }
+                ContentType::Unknown(_) => return Err(RecordRule::UnknownType.into()),
             }
             self.foreign_major |= record.version >> 8 != 3;
             self.at += record.len;
@@ -99,7 +107,7 @@ impl Opening {
     /// Whether TLS 1.2 takes the records of the hello.
     pub(crate) fn check_tls12_records(&self) -> Result<(), Error> {
         if self.foreign_major {
-            return Err(Error::UnsupportedVersion);
+            return Err(VersionFault::OpeningRecord.into());
         }
         Ok(())
     }

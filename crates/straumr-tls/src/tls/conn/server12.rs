@@ -42,7 +42,7 @@ use crate::tls::codec::handshake12::{
 };
 use crate::tls::codec::{
     CertificateFormat, CertificateList, CertificateVerify, CipherSuite, ExtensionType, Finished,
-    NamedGroup, Random, ReadCursor, ServerHello, SignatureScheme, hs_type, read_handshake,
+    NamedGroup, Random, ServerHello, SignatureScheme, hs_type, read_handshake,
 };
 use crate::tls::crypto::Transcript;
 use crate::tls::crypto::aead12::RecordCrypter12;
@@ -56,7 +56,10 @@ use super::record12::{self, Engine12, Hello12, Inbound, Records12, Session12, Ve
 
 use crate::tls::crypto::verify_signature;
 use crate::tls::plan::{CertificateRequestPlan, ServerPlan};
-use crate::tls::{Alert, AlertDescription, ContentType, Error, Negotiated, ProtocolVersion};
+use crate::tls::{
+    Alert, AlertDescription, ContentType, Due, Error, HandshakeMessage as Message, Negotiated,
+    ProtocolFault as Fault, ProtocolVersion,
+};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use straumr_crypto::keys::AnyPublicKey;
@@ -539,13 +542,12 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection12<R> {
     }
 
     fn handle_handshake(&mut self, msg: &[u8]) -> Result<(), Error> {
-        let mut c = ReadCursor::new(msg);
-        let (msg_type, body) = read_handshake(&mut c)?;
+        let (msg_type, body) = read_handshake(msg)?;
 
         // RFC 5246 §7.4.1.1: `HelloRequest` is server-emitted only. A client
         // that sends one to us is misbehaving - reject in every state.
         if msg_type == hs_type::HELLO_REQUEST {
-            return Err(Error::UnexpectedMessage);
+            return Err(Fault::HelloRequestFromClient.into());
         }
 
         match self.state {
@@ -562,13 +564,14 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection12<R> {
                 }
                 Ok(())
             }
-            State::Connected | State::Closed(_) => Err(Error::UnexpectedMessage),
+            State::Connected => Err(Fault::AfterFinished(Message::of(msg_type)).into()),
+            State::Closed(_) => Err(Fault::AfterEnd(Message::of(msg_type)).into()),
         }
     }
 
     fn on_client_hello(&mut self, msg_type: u8, body: &[u8], raw: &[u8]) -> Result<(), Error> {
         if msg_type != hs_type::CLIENT_HELLO {
-            return Err(Error::UnexpectedMessage);
+            return Err(Fault::OutOfTurn(Message::of(msg_type), Due::ClientHello).into());
         }
         // RFC 5246 §7.4.1.2: `SessionID<0..32>`. The shared codec rejects a
         // longer one with `decode_error`.
@@ -835,7 +838,7 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection12<R> {
         raw: &[u8],
     ) -> Result<(), Error> {
         if msg_type != hs_type::CERTIFICATE {
-            return Err(Error::UnexpectedMessage);
+            return Err(Fault::OutOfTurn(Message::of(msg_type), Due::Certificate).into());
         }
         let chain = CertificateList::decode(body, CertificateFormat::Tls12)?.into_chain();
         let policy = self
@@ -875,7 +878,7 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection12<R> {
         raw: &[u8],
     ) -> Result<(), Error> {
         if msg_type != hs_type::CERTIFICATE_VERIFY {
-            return Err(Error::UnexpectedMessage);
+            return Err(Fault::OutOfTurn(Message::of(msg_type), Due::CertificateVerify).into());
         }
         let CertificateVerify { scheme, signature } = CertificateVerify::decode(body)?;
         // RFC 5246 §7.4.8: "The hash and signature algorithms used in the
@@ -884,7 +887,7 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection12<R> {
         // message." That list holds nothing TLS 1.2 does not define, so this
         // is also what refuses an ML-DSA or Brainpool-TLS-1.3 code point.
         if !self.config.request.schemes.contains(&scheme) {
-            return Err(Error::IllegalParameter);
+            return Err(Fault::UnofferedScheme(Message::CertificateVerify).into());
         }
 
         let leaf_key = self
@@ -896,6 +899,7 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection12<R> {
         let message = self.transcript.buffered_bytes().to_vec();
         verify_signature(
             ProtocolVersion::TLSv1_2,
+            Message::CertificateVerify,
             scheme,
             leaf_key,
             &message,
@@ -959,7 +963,7 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection12<R> {
         raw: &[u8],
     ) -> Result<(), Error> {
         if msg_type != hs_type::CLIENT_KEY_EXCHANGE {
-            return Err(Error::UnexpectedMessage);
+            return Err(Fault::OutOfTurn(Message::of(msg_type), Due::ClientKeyExchange).into());
         }
         let cke = ClientKeyExchange::decode(body)?;
         let hello = self.session.negotiated()?;
@@ -967,7 +971,7 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection12<R> {
 
         // Complete ECDHE and derive the premaster. Our key is of no use after that.
         let own = self.ephemeral.take().ok_or(Error::InappropriateState)?;
-        let premaster = own.agree(&cke.point)?;
+        let premaster = own.agree(&cke.point, Message::ClientKeyExchange)?;
         drop(own);
 
         // master_secret + key_block. The transcript at this point covers
@@ -1014,11 +1018,11 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection12<R> {
 
     fn on_client_finished(&mut self, msg_type: u8, body: &[u8], raw: &[u8]) -> Result<(), Error> {
         if msg_type != hs_type::FINISHED {
-            return Err(Error::UnexpectedMessage);
+            return Err(Fault::OutOfTurn(Message::of(msg_type), Due::Finished).into());
         }
         let body = Finished::decode_tls12(body)?;
         if !self.rec.peer_keys_active() {
-            return Err(Error::UnexpectedMessage);
+            return Err(Fault::FinishedBeforeChange.into());
         }
         let (hello, master) = self.session.keyed()?;
         let suite = hello.suite;
@@ -1125,7 +1129,8 @@ mod tests {
     use super::*;
     use crate::tls::codec::write_record;
     use crate::tls::codec::{CipherSuite, ClientHello, ServerHello, hs_type, read_record};
-    use crate::tls::refusal::expect::*;
+    use crate::tls::refusal::expect::{Fault, *};
+    use crate::tls::{FormRule, HandshakeField as Field, ProtocolFault, RecordRule, VersionFault};
 
     fn test_rsa_server_config() -> ServerConfig12 {
         use crate::test_util::rsa_test_key_a;
@@ -1178,6 +1183,25 @@ mod tests {
         );
     }
 
+    /// A Finished that has not the length of one is told that, also before the keys changed.
+    #[test]
+    fn server12_reads_a_finished_before_it_asks_for_the_keys() {
+        let rng = crate::test_util::drbg(b"s12-finished", b"nonce");
+        let mut server = ServerConnection12::new(test_rsa_server_config(), rng);
+        let length = Message::Finished
+            .field(Field::Body)
+            .breaks(FormRule::Length);
+        for (len, expected, code) in [
+            (11, length, 50),
+            (12, ProtocolFault::FinishedBeforeChange.into(), 10),
+        ] {
+            let result = server.on_client_finished(hs_type::FINISHED, &[0; 12][..len], &[]);
+            let error = result.unwrap_err();
+            assert_eq!(error, expected);
+            assert_eq!(error.alert().as_u8(), code);
+        }
+    }
+
     /// A peer that claims a giant handshake-message length in the 3-byte
     /// header and then dribbles fragments that never complete the message
     /// must be rejected with our own limit once the reassembly buffer
@@ -1226,8 +1250,7 @@ mod tests {
         }
     }
 
-    /// A server with no offered cipher suites matching ours returns
-    /// HandshakeFailure.
+    /// A server with no offered cipher suites matching ours says so.
     #[test]
     fn server12_rejects_no_overlap_suite() {
         let cfg = test_rsa_server_config();
@@ -1325,7 +1348,9 @@ mod tests {
                 ExtensionType::SUPPORTED_VERSIONS,
                 alloc::vec![3, 3, 3, 0]
             ))),
-            Err(Error::Decode)
+            Err(Message::ClientHello
+                .extension(ExtensionType::SUPPORTED_VERSIONS)
+                .breaks(FormRule::CutEntry))
         );
         // TLS 1.2 has no key_share and ignores its contents.
         assert_eq!(
@@ -1335,15 +1360,15 @@ mod tests {
         assert_eq!(hello(Some(ext::ec_point_formats())), Ok(true));
         assert_eq!(
             hello(Some((ExtensionType::EC_POINT_FORMATS, alloc::vec![1, 1]))),
-            Err(Error::IllegalParameter)
+            Err(ProtocolFault::PointFormats(Message::ClientHello).into())
         );
         assert_eq!(
             hello(Some(ext::client_supported_versions())),
-            Err(Error::UnsupportedVersion)
+            Err(VersionFault::NoTls12Offered.into())
         );
     }
 
-    /// A CH missing `signature_algorithms` is rejected with HandshakeFailure.
+    /// A CH missing `signature_algorithms` has no scheme in common with us.
     #[test]
     fn server12_requires_signature_algorithms() {
         let cfg = test_rsa_server_config();
@@ -1600,10 +1625,10 @@ mod tests {
         )
         .unwrap();
         s.read_tls(&rec);
-        assert!(matches!(
+        assert_eq!(
             s.process_new_packets(),
-            Err(Error::UnexpectedMessage)
-        ));
+            Err(RecordRule::EmptyHandshake.into())
+        );
     }
 
     /// Builds a TLS 1.2 `Certificate` handshake message (header + body) and
@@ -1764,7 +1789,8 @@ mod tests {
         )
         .unwrap();
         s.read_tls(&rec);
-        assert!(matches!(s.process_new_packets(), Err(Error::Decode)));
+        let id = Message::ClientHello.field(Field::SessionId);
+        assert_eq!(s.process_new_packets(), Err(id.breaks(FormRule::TooLong)));
     }
 
     /// RFC 8449 §4: "A server MUST NOT enforce this restriction" - a client
@@ -1812,9 +1838,9 @@ mod tests {
         let rng = crate::test_util::drbg(b"s12-rsl", b"nonce");
         let mut s = ServerConnection12::new(cfg, rng);
         s.read_tls(&hello_with_limit(63));
-        assert!(matches!(
+        assert_eq!(
             s.process_new_packets(),
-            Err(Error::IllegalParameter)
-        ));
+            Err(ProtocolFault::RecordSizeLimit(Message::ClientHello).into())
+        );
     }
 }

@@ -5,8 +5,8 @@
 //! `application_data` and protects the fragment with AEAD (handled in the
 //! record-protection layer); here we only frame the opaque payload.
 
-use crate::tls::limits::{MAX_FRAGMENT, RECORD_HEADER_LEN};
-use crate::tls::{ContentType, Error, InternalFault, ProtocolVersion};
+use crate::tls::limits::{MAX_FRAGMENT, MAX_PLAINTEXT_FRAGMENT, RECORD_HEADER_LEN};
+use crate::tls::{ContentType, Error, InternalFault, ProtocolVersion, RecordRule};
 use alloc::vec::Vec;
 
 /// Preserve the received legacy version for authentication.
@@ -30,22 +30,34 @@ pub(crate) struct ParsedRecord<'a> {
 }
 
 /// Attempts to parse one record from the front of `buf`. Returns `Ok(None)` if
-/// more bytes are needed, and `Err(RecordOverflow)` for a length field past
+/// more bytes are needed, and [`RecordRule::FragmentLength`] for a length field past
 /// [`MAX_FRAGMENT`] (RFC 8446 §5.2 / RFC 5246 §6.2.3: `record_overflow`).
 ///
 /// The record `legacy_version` field is returned but not validated here so
 /// that this helper stays useful for both TLS 1.2 and TLS 1.3 record paths.
 pub(crate) fn read_record(buf: &[u8]) -> Result<Option<ParsedRecord<'_>>, Error> {
-    read_record_with_max(buf, MAX_FRAGMENT)
+    read_record_with(buf, Framing::Any)
 }
 
-/// [`read_record`] with an explicit fragment-length ceiling. The TLS 1.2
-/// engines use [`crate::tls::limits::MAX_PLAINTEXT_FRAGMENT`] until the peer changes cipher
-/// spec, then the bound for the negotiated protection.
-pub(crate) fn read_record_with_max(
+/// What the length of a fragment is held to.
+#[derive(Clone, Copy)]
+pub(crate) enum Framing {
+    /// Nothing is protected yet, so no record has room for what a cipher adds.
+    Plaintext,
+    /// The bound for every record, protected or not.
+    Any,
+}
+
+/// [`read_record`] with the bound for the protection that is in force. The TLS 1.2
+/// engines read [`Framing::Plaintext`] until the peer changes cipher spec.
+pub(crate) fn read_record_with(
     buf: &[u8],
-    max_fragment: usize,
+    framing: Framing,
 ) -> Result<Option<ParsedRecord<'_>>, Error> {
+    let (max_fragment, rule) = match framing {
+        Framing::Plaintext => (MAX_PLAINTEXT_FRAGMENT, RecordRule::PlaintextLength),
+        Framing::Any => (MAX_FRAGMENT, RecordRule::FragmentLength),
+    };
     let Some((header, _)) = buf.split_first_chunk::<RECORD_HEADER_LEN>() else {
         return Ok(None);
     };
@@ -54,7 +66,7 @@ pub(crate) fn read_record_with_max(
     let version = u16::from_be_bytes([major, minor]);
     let len = usize::from(u16::from_be_bytes([high, low]));
     if len > max_fragment {
-        return Err(Error::RecordOverflow);
+        return Err(rule.into());
     }
     let total = RECORD_HEADER_LEN + len;
     if buf.len() < total {
@@ -149,7 +161,8 @@ mod tests {
         let len = u16::try_from(MAX_FRAGMENT + 1).unwrap();
         let mut hdr = alloc::vec![23u8, 0x03, 0x03];
         hdr.extend_from_slice(&len.to_be_bytes());
-        assert!(matches!(read_record(&hdr), Err(Error::RecordOverflow)));
+        let refused = read_record(&hdr).err();
+        assert_eq!(refused, Some(RecordRule::FragmentLength.into()));
         let ok = u16::try_from(MAX_FRAGMENT).unwrap().to_be_bytes();
         assert!(
             read_record(&[23u8, 0x03, 0x03, ok[0], ok[1]])

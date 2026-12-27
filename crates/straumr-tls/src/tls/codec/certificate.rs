@@ -1,8 +1,9 @@
 //! Certificate message framing (RFC 5246 §7.4.2 and RFC 8446 §4.4.2).
 
 use super::handshake::{encode_extensions, encode_handshake, hs_type};
-use super::{Error, RawExtension, ReadCursor, parse_extensions, with_len_u24};
+use super::{Cursor, Error, RawExtension, parse_extensions, with_len_u24};
 use crate::tls::pki::{CertificateReason, MAX_CERTIFICATE_ENTRIES, PathLimit};
+use crate::tls::{FormRule, HandshakeField, HandshakeMessage, ProtocolFault};
 use alloc::vec::Vec;
 
 /// The sender determines which per-entry extensions we requested. TLS 1.2
@@ -54,14 +55,20 @@ impl<'a> CertificateList<'a> {
     }
 
     pub(crate) fn decode(body: &'a [u8], format: CertificateFormat) -> Result<Self, Error> {
-        let mut message = ReadCursor::new(body);
+        const THIS: HandshakeMessage = HandshakeMessage::Certificate;
+        let certificates = THIS.field(HandshakeField::Certificates);
+        let mut message = Cursor::new(body);
         // The server uses an empty context and our in-handshake request
         // asks the client to echo an empty context too.
-        if format != CertificateFormat::Tls12 && !message.vec_u8()?.is_empty() {
-            return Err(Error::IllegalParameter);
+        if format != CertificateFormat::Tls12
+            && !message
+                .vec_u8(THIS.field(HandshakeField::RequestContext))?
+                .is_empty()
+        {
+            return Err(ProtocolFault::RequestContext(THIS).into());
         }
-        let mut list = ReadCursor::new(message.vec_u24()?);
-        message.expect_empty()?;
+        let mut list = Cursor::entries(message.vec_u24(certificates)?);
+        message.end(THIS.field(HandshakeField::Body))?;
 
         let mut entries = Vec::new();
         while !list.is_empty() {
@@ -70,19 +77,21 @@ impl<'a> CertificateList<'a> {
                 let limit = CertificateReason::Limit(PathLimit::CertificateCount);
                 return Err(Error::Certificate(limit.into()));
             }
-            let der = list.vec_u24()?;
+            let der = list.vec_u24(certificates)?;
             // Both versions allow an empty list but require at least one
             // byte in each entry. The handshake decides if it needs a leaf.
             if der.is_empty() {
-                return Err(Error::Decode);
+                return Err(certificates.breaks(FormRule::EmptyEntry));
             }
             let extensions = match format {
                 CertificateFormat::Tls12 => Vec::new(),
-                CertificateFormat::Tls13Server => parse_extensions(list.vec_u16()?)?,
+                CertificateFormat::Tls13Server => {
+                    parse_extensions(list.vec_u16(certificates)?, THIS)?
+                }
                 CertificateFormat::Tls13Client => {
-                    let extensions = parse_extensions(list.vec_u16()?)?;
-                    if !extensions.is_empty() {
-                        return Err(Error::UnsupportedExtension);
+                    let extensions = parse_extensions(list.vec_u16(certificates)?, THIS)?;
+                    if let Some((ty, _)) = extensions.first() {
+                        return Err(ProtocolFault::ClientCertificateExtension(*ty).into());
                     }
                     extensions
                 }
@@ -108,8 +117,11 @@ impl<'a> CertificateList<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CertificateFormat::*, CertificateList, Error};
+    use super::{CertificateFormat::*, CertificateList};
     use crate::tls::codec::ExtensionType;
+    use crate::tls::{
+        FormRule as R, HandshakeField as F, HandshakeMessage as M, ProtocolFault as P,
+    };
 
     #[test]
     fn only_tls13_frames_context_and_entry_extensions() {
@@ -141,15 +153,31 @@ mod tests {
     fn empty_list_and_malformed_entry_are_distinct() {
         for format in [Tls12, Tls13Server, Tls13Client] {
             let decode = |body| CertificateList::decode(body, format).map(|list| list.len());
+            let form = |field, rule| Err(M::Certificate.field(field).breaks(rule));
             if format == Tls12 {
                 assert_eq!(decode(&[0, 0, 0]), Ok(0));
-                assert_eq!(decode(&[0, 0, 3, 0, 0, 0]), Err(Error::Decode));
-                assert_eq!(decode(&[0, 0, 0, 0]), Err(Error::Decode));
+                assert_eq!(decode(&[0, 0]), form(F::Certificates, R::Short));
+                assert_eq!(
+                    decode(&[0, 0, 3, 0, 0, 0]),
+                    form(F::Certificates, R::EmptyEntry)
+                );
+                assert_eq!(
+                    decode(&[0, 0, 3, 0, 0, 1]),
+                    form(F::Certificates, R::CutEntry)
+                );
+                assert_eq!(decode(&[0, 0, 0, 0]), form(F::Body, R::Trailing));
             } else {
                 assert_eq!(decode(&[0, 0, 0, 0]), Ok(0));
-                assert_eq!(decode(&[0, 0, 0, 5, 0, 0, 0, 0, 0]), Err(Error::Decode));
-                assert_eq!(decode(&[0, 0, 0, 0, 0]), Err(Error::Decode));
-                assert_eq!(decode(&[1, 1, 0, 0, 0]), Err(Error::IllegalParameter));
+                assert_eq!(decode(&[]), form(F::RequestContext, R::Short));
+                assert_eq!(
+                    decode(&[0, 0, 0, 5, 0, 0, 0, 0, 0]),
+                    form(F::Certificates, R::EmptyEntry)
+                );
+                assert_eq!(decode(&[0, 0, 0, 0, 0]), form(F::Body, R::Trailing));
+                assert_eq!(
+                    decode(&[1, 1, 0, 0, 0]),
+                    Err(P::RequestContext(M::Certificate).into())
+                );
             }
         }
     }
@@ -164,7 +192,7 @@ mod tests {
         assert_eq!(list.into_chain(), [[42], [43]]);
         assert_eq!(
             CertificateList::decode(&body, Tls13Client).err(),
-            Some(Error::UnsupportedExtension)
+            Some(P::ClientCertificateExtension(ExtensionType::STATUS_REQUEST).into())
         );
     }
 }

@@ -47,8 +47,7 @@ fn tls12_server_writes_downgrade_sentinel() {
     // `random` last 8 bytes must equal `DOWNGRD\x01`.
     let out = server.write_tls();
     let parsed = read_record(&out).unwrap().unwrap();
-    let mut cur = ReadCursor::new(parsed.fragment);
-    let (ty, body) = read_handshake(&mut cur).unwrap();
+    let (ty, body) = read_handshake(parsed.fragment).unwrap();
     assert_eq!(ty, hs_type::SERVER_HELLO);
     let sh = ServerHello::decode(body).unwrap();
     assert_eq!(
@@ -116,8 +115,7 @@ fn check_scsv(fallback: bool) {
 
     let out = server.write_tls();
     let parsed = read_record(&out).unwrap().unwrap();
-    let mut cur = ReadCursor::new(parsed.fragment);
-    let (ty, body) = read_handshake(&mut cur).unwrap();
+    let (ty, body) = read_handshake(parsed.fragment).unwrap();
     assert_eq!(ty, hs_type::SERVER_HELLO);
     let sh = ServerHello::decode(body).unwrap();
     let reneg = ext::find(
@@ -237,7 +235,11 @@ fn tls12_client_rejects_hello_request_post_handshake() {
         .test_emit_encrypted(ContentType::Handshake, &[0u8, 0, 0, 1, 0xAA])
         .unwrap();
     client2.read_tls(&server2.write_tls());
-    assert!(matches!(client2.process_new_packets(), Err(Error::Decode)));
+    let body = Message::HelloRequest.field(Field::Body);
+    assert_eq!(
+        client2.process_new_packets(),
+        Err(body.breaks(FormRule::NotEmpty))
+    );
 }
 
 /// RFC 7507 §4: a fresh TLS 1.2 client does NOT emit `TLS_FALLBACK_SCSV`
@@ -250,8 +252,7 @@ fn tls12_client_omits_fallback_scsv() {
     let mut client = ClientConnection12::new(cfg, host("example.com"), &mut crng).unwrap();
     let bytes = client.write_tls();
     let rec = read_record(&bytes).unwrap().unwrap();
-    let mut cur = ReadCursor::new(rec.fragment);
-    let (_ty, body) = read_handshake(&mut cur).unwrap();
+    let (_ty, body) = read_handshake(rec.fragment).unwrap();
     let ch = ClientHello::decode(body).unwrap();
     assert!(
         !ch.cipher_suites.contains(&CipherSuite::TLS_FALLBACK_SCSV),

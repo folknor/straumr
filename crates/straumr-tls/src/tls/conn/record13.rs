@@ -16,7 +16,10 @@ use super::super::crypto::{
     AEAD_TAG_LEN, KEY_UPDATE_SOFT_LIMIT, RecordCrypter, Secret, SuiteParams, Transcript,
     next_traffic_secret,
 };
-use crate::tls::{Alert, AlertDescription, ContentType, Error, ProtocolVersion, TlsLimit};
+use crate::tls::{
+    Alert, AlertDescription, ContentType, Error, HandshakeMessage, ProtocolVersion, RecordRule,
+    TlsLimit,
+};
 use alloc::vec::Vec;
 
 use super::records::RecordBuffers;
@@ -99,7 +102,7 @@ impl ReadEpoch {
             Self::AwaitingHello | Self::Plaintext { .. } => return Err(Error::InappropriateState),
         };
         if limit.is_some_and(|limit| !limit.accepts_inbound(ProtocolVersion::TLSv1_3, len)) {
-            return Err(Error::RecordOverflow);
+            return Err(RecordRule::NegotiatedLength.into());
         }
         Ok(())
     }
@@ -425,16 +428,17 @@ impl ConnectionCore {
     /// RFC 8446 §5.1: handshake messages MUST NOT span a key change, and an
     /// implementation that receives a key change with an unfinished (or
     /// unconsumed) handshake fragment MUST abort with `unexpected_message`.
-    /// See [`Self::require_handshake_boundary`].
+    /// See [`Self::require_handshake_boundary`]. `hello` is the message that changes the key.
     pub(crate) fn install_handshake_read(
         &mut self,
+        hello: HandshakeMessage,
         crypter: RecordCrypter,
         inbound_limit: Option<crate::tls::RecordSizeLimit>,
     ) -> Result<(), Error> {
         match &mut self.read {
             ReadEpoch::Plaintext { skip } => {
                 let skip = *skip;
-                self.require_handshake_boundary()?;
+                self.require_handshake_boundary(hello)?;
                 self.read = ReadEpoch::Handshake {
                     crypter,
                     skip,
@@ -462,7 +466,7 @@ impl ConnectionCore {
             return Err(Error::InappropriateState);
         };
         if !limit.accepts_inbound(ProtocolVersion::TLSv1_3, *largest) {
-            return Err(Error::RecordOverflow);
+            return Err(RecordRule::NegotiatedLength.into());
         }
         *inbound_limit = Some(limit);
         Ok(())
@@ -482,7 +486,7 @@ impl ConnectionCore {
         inbound_limit: Option<crate::tls::RecordSizeLimit>,
         traffic: TrafficSecrets,
     ) -> Result<(), Error> {
-        self.require_handshake_boundary()?;
+        self.require_handshake_boundary(HandshakeMessage::Finished)?;
         if self.write.is_none() || !matches!(self.read, ReadEpoch::Handshake { .. }) {
             return Err(Error::InappropriateState);
         }
@@ -614,11 +618,16 @@ impl ConnectionCore {
     /// coalesced behind a ServerHello, or a NewSessionTicket riding behind
     /// Finished under the handshake key). Letting them through would process
     /// them as if they had been protected under the new key. Refuse instead.
-    pub(super) fn require_handshake_boundary(&self) -> Result<(), Error> {
+    ///
+    /// `message` is the one that has to end its record.
+    pub(super) fn require_handshake_boundary(
+        &self,
+        message: HandshakeMessage,
+    ) -> Result<(), Error> {
         if self.io.hs_pending.is_empty() {
             Ok(())
         } else {
-            Err(Error::UnexpectedMessage)
+            Err(RecordRule::BehindMessage(message).into())
         }
     }
 
@@ -833,7 +842,7 @@ impl ConnectionCore {
         let next = next_traffic_secret(traffic.suite.hash, &traffic.read);
         let crypter = traffic.suite.crypter(&next);
         if !self.io.hs_pending.is_empty() {
-            return Err(Error::UnexpectedMessage);
+            return Err(RecordRule::BehindMessage(HandshakeMessage::KeyUpdate).into());
         }
         let ReadEpoch::Application { crypter: read, .. } = &mut self.read else {
             return Err(Error::Internal(
@@ -1033,7 +1042,7 @@ impl ConnectionCore {
             if !matches!(content_type, ContentType::ApplicationData)
                 && fragment.len() > MAX_PLAINTEXT_FRAGMENT
             {
-                return Err(Error::RecordOverflow);
+                return Err(RecordRule::PlaintextLength.into());
             }
             let frag_start = self.io.in_off + RECORD_HEADER_LEN;
             let frag_end = frag_start + fragment.len();
@@ -1054,7 +1063,7 @@ impl ConnectionCore {
                     ContentType::Handshake | ContentType::ApplicationData
                 )
             {
-                return Err(Error::UnexpectedMessage);
+                return Err(RecordRule::HandshakeInterrupted.into());
             }
 
             // The fragment is processed (and, if protected, decrypted) in
@@ -1088,8 +1097,11 @@ impl ConnectionCore {
                 // the middlebox-compat window. Reject anything else as
                 // `unexpected_message`.
                 self.io.budget.control()?;
-                if !self.read.ccs_allowed() || *fragment != [0x01] {
-                    return Err(Error::UnexpectedMessage);
+                if !self.read.ccs_allowed() {
+                    return Err(RecordRule::ChangeCipherSpecTurn.into());
+                }
+                if *fragment != [0x01] {
+                    return Err(RecordRule::ChangeCipherSpecContent.into());
                 }
                 return Ok(None);
             }
@@ -1148,7 +1160,7 @@ impl ConnectionCore {
                 // §4.2.10 / §4.1.4). They can never be deprotected, so
                 // discard them against the budget.
                 if !self.read.skip_record(fragment.len())? {
-                    return Err(Error::UnexpectedMessage);
+                    return Err(RecordRule::ApplicationDataWithoutKey.into());
                 }
             }
             ContentType::Handshake => {
@@ -1160,13 +1172,13 @@ impl ConnectionCore {
                 // attempt - refuse rather than feed it into the
                 // reassembly buffer.
                 if keyed {
-                    return Err(Error::UnexpectedMessage);
+                    return Err(RecordRule::PlaintextHandshake.into());
                 }
                 // RFC 8446 §5.1: zero-length handshake fragments MUST
                 // NOT be sent. Same treatment as the protected case in
                 // `dispatch_inner` (§5.4): `unexpected_message`.
                 if fragment.is_empty() {
-                    return Err(Error::UnexpectedMessage);
+                    return Err(RecordRule::EmptyHandshake.into());
                 }
                 // The second ClientHello has begun, and the early data ended
                 // with it. A record of another kind inside it interrupts a
@@ -1180,11 +1192,11 @@ impl ConnectionCore {
                 // Asked before the alert is looked at: one that may not be
                 // here is an unexpected record, whatever is in it.
                 if !self.read.takes_plain_alert(self.role) {
-                    return Err(Error::UnexpectedMessage);
+                    return Err(RecordRule::PlaintextAlert.into());
                 }
                 return Ok(Some(Incoming::Alert(Alert::decode(fragment)?)));
             }
-            _ => return Err(Error::UnexpectedMessage),
+            ContentType::Unknown(_) => return Err(RecordRule::UnknownType.into()),
         }
         Ok(None)
     }
@@ -1203,12 +1215,12 @@ impl ConnectionCore {
         // this an application-data or alert record slipped between the
         // fragments was delivered as if the message boundary were intact.
         if !self.io.hs_pending.is_empty() && inner_ct != ContentType::Handshake {
-            return Err(Error::UnexpectedMessage);
+            return Err(RecordRule::HandshakeInterrupted.into());
         }
         match inner_ct {
             ContentType::Handshake => {
                 if content.is_empty() {
-                    return Err(Error::UnexpectedMessage);
+                    return Err(RecordRule::EmptyHandshake.into());
                 }
                 self.io.budget.handshake_fragment();
                 self.append_handshake_bytes(content)?;
@@ -1232,17 +1244,18 @@ impl ConnectionCore {
                     // plaintext is refused, never buffered - an
                     // application draining plaintext on the error path can
                     // never see these bytes.
-                    _ => return Err(Error::UnexpectedMessage),
+                    _ => return Err(RecordRule::EarlyApplicationData.into()),
                 }
                 Ok(Some(Incoming::ApplicationData))
             }
             ContentType::Alert => {
                 if content.is_empty() {
-                    return Err(Error::UnexpectedMessage);
+                    return Err(RecordRule::EmptyProtectedAlert.into());
                 }
                 Ok(Some(Incoming::Alert(Alert::decode(content)?)))
             }
-            _ => Err(Error::UnexpectedMessage),
+            ContentType::ChangeCipherSpec => Err(RecordRule::ProtectedChangeCipherSpec.into()),
+            ContentType::Unknown(_) => Err(RecordRule::UnknownType.into()),
         }
     }
 
@@ -1257,8 +1270,16 @@ impl ConnectionCore {
 mod tests {
     use super::*;
     use crate::tls::crypto::{AeadAlg, HashAlg};
+    use crate::tls::{FormRule, HandshakeField, ProtocolFault};
 
     const FULL: Error = Error::Limit(TlsLimit::WriteKeyRecords);
+    /// The one before a change to a handshake key. Which it is shows only in the error.
+    const HELLO: HandshakeMessage = HandshakeMessage::ServerHello;
+
+    #[track_caller]
+    fn breaks(core: &mut ConnectionCore, rule: RecordRule) {
+        assert_eq!(core.next_message().err(), Some(rule.into()));
+    }
 
     /// Both failures to build a record are ours, leave nothing behind and are kept: what fails
     /// later does not replace the first.
@@ -1313,7 +1334,8 @@ mod tests {
     /// A client core whose read side is the handshake key under `secret`.
     fn handshake_reader(secret: &Secret) -> ConnectionCore {
         let mut core = ConnectionCore::new_client();
-        core.install_handshake_read(crypter(secret), None).unwrap();
+        core.install_handshake_read(HELLO, crypter(secret), None)
+            .unwrap();
         core
     }
 
@@ -1336,8 +1358,15 @@ mod tests {
     fn key_update_checks_the_peer_before_the_epoch() {
         use crate::tls::InternalFault as I;
         let mut core = ConnectionCore::new_client();
-        assert_eq!(core.receive_key_update(&[]), Err(Error::Decode));
-        assert_eq!(core.receive_key_update(&[2]), Err(Error::IllegalParameter));
+        let body = HandshakeMessage::KeyUpdate.field(HandshakeField::Body);
+        assert_eq!(
+            core.receive_key_update(&[]),
+            Err(body.breaks(FormRule::Short))
+        );
+        assert_eq!(
+            core.receive_key_update(&[2]),
+            Err(ProtocolFault::UpdateRequest.into())
+        );
         assert_eq!(
             core.receive_key_update(&[0]),
             Err(Error::Internal(I::MissingTrafficSecrets))
@@ -1349,7 +1378,8 @@ mod tests {
             Err(Error::Internal(I::MissingApplicationEpoch))
         );
         core.io.hs_pending.push(&[0]).unwrap();
-        assert_eq!(core.receive_key_update(&[0]), Err(Error::UnexpectedMessage));
+        let behind = RecordRule::BehindMessage(HandshakeMessage::KeyUpdate);
+        assert_eq!(core.receive_key_update(&[0]), Err(behind.into()));
     }
 
     /// RFC 8446 sections 5.1 and 5.2: the legacy record version does not affect
@@ -1363,7 +1393,8 @@ mod tests {
             Ok(Some(Incoming::Handshake(_)))
         ));
         let secret = Secret::new(&[7; 32]);
-        core.install_handshake_read(crypter(&secret), None).unwrap();
+        core.install_handshake_read(HELLO, crypter(&secret), None)
+            .unwrap();
         let mut wire = crypter(&secret)
             .encrypt(ContentType::ApplicationData, b"test")
             .unwrap();
@@ -1517,10 +1548,7 @@ mod tests {
             core.read_tls(&plain(ContentType::Handshake, first));
             core.read_tls(&plain(ct, body));
             core.read_tls(&plain(ContentType::Handshake, rest));
-            assert!(
-                matches!(core.next_message(), Err(Error::UnexpectedMessage)),
-                "{ct:?} interleaved into a handshake message must be refused"
-            );
+            breaks(&mut core, RecordRule::HandshakeInterrupted);
         }
 
         // Protected: inner application data or an alert between the
@@ -1541,10 +1569,7 @@ mod tests {
                 core.read_tls(&peer.encrypt(ContentType::Handshake, first).unwrap());
                 core.read_tls(&peer.encrypt(ct, body).unwrap());
                 core.read_tls(&peer.encrypt(ContentType::Handshake, rest).unwrap());
-                assert!(
-                    matches!(core.next_message(), Err(Error::UnexpectedMessage)),
-                    "protected {ct:?} interleaved into a handshake message must be refused"
-                );
+                breaks(&mut core, RecordRule::HandshakeInterrupted);
                 assert!(
                     core.take_received().is_empty(),
                     "interleaved application data must not be delivered"
@@ -1616,7 +1641,7 @@ mod tests {
         let mut core = ConnectionCore::new_server();
         core.hello_received();
         core.skip_rejected_early_data(64 * 1024);
-        core.install_handshake_read(crypter(&real_secret), None)
+        core.install_handshake_read(HELLO, crypter(&real_secret), None)
             .unwrap();
 
         // Three records the reader cannot decrypt (the "early data"), then a
@@ -1681,7 +1706,8 @@ mod tests {
             if let Some(budget) = skip {
                 core.skip_rejected_early_data(budget);
             }
-            core.install_handshake_read(crypter(&secret), None).unwrap();
+            core.install_handshake_read(HELLO, crypter(&secret), None)
+                .unwrap();
             core
         };
         let hears = |core: &mut ConnectionCore, code: u8| {
@@ -1711,10 +1737,15 @@ mod tests {
         }
 
         // Not one that can be read, but one that may be there.
-        for body in [&[][..], &[2], &[2, 40, 2, 40], &[7, 40]] {
+        for (body, rule) in [
+            (&[][..], RecordRule::AlertLength),
+            (&[2], RecordRule::AlertLength),
+            (&[2, 40, 2, 40], RecordRule::AlertLength),
+            (&[7, 40], RecordRule::AlertLevel),
+        ] {
             let mut core = server(None);
             core.read_tls(&plain(body));
-            assert!(matches!(core.next_message(), Err(Error::Decode)));
+            breaks(&mut core, rule);
         }
 
         // Neither a cancellation nor a message of the handshake moves the epoch on.
@@ -1727,20 +1758,20 @@ mod tests {
                 core.read_tls(&crypter(&secret).encrypt(content_type, body).unwrap());
                 assert!(matches!(core.next_message(), Ok(Some(_))));
                 core.read_tls(late);
-                assert!(matches!(core.next_message(), Err(Error::UnexpectedMessage)));
+                breaks(&mut core, RecordRule::PlaintextAlert);
             }
         }
 
         // A client takes none from its server, though it has opened nothing yet.
         let mut core = handshake_reader(&secret);
         core.read_tls(&fatal);
-        assert!(matches!(core.next_message(), Err(Error::UnexpectedMessage)));
+        breaks(&mut core, RecordRule::PlaintextAlert);
         // The key of the application starts to count again, and that changes nothing.
         for role in [Role::Client, Role::Server] {
             let mut core = application_core(&secret);
             core.role = role;
             core.read_tls(&fatal);
-            assert!(matches!(core.next_message(), Err(Error::UnexpectedMessage)));
+            breaks(&mut core, RecordRule::PlaintextAlert);
         }
     }
 
@@ -1752,7 +1783,7 @@ mod tests {
         let mut core = ConnectionCore::new_server();
         core.hello_received();
         core.skip_rejected_early_data(64);
-        core.install_handshake_read(crypter(&Secret::new(&[0x11u8; 32])), None)
+        core.install_handshake_read(HELLO, crypter(&Secret::new(&[0x11u8; 32])), None)
             .unwrap();
         let mut stale = crypter(&Secret::new(&[0x22u8; 32]));
         let mut wire = Vec::new();
@@ -1778,7 +1809,7 @@ mod tests {
             core.hello_received();
             core.skip_rejected_early_data(3 * record.len());
             if keyed {
-                core.install_handshake_read(crypter(&Secret::new(&[0x11u8; 32])), None)
+                core.install_handshake_read(HELLO, crypter(&Secret::new(&[0x11u8; 32])), None)
                     .unwrap();
             }
             for _ in 0..3 {
@@ -1823,7 +1854,7 @@ mod tests {
             }
             assert!(!core.skipping_early_data());
             core.read_tls(&early);
-            assert!(matches!(core.next_message(), Err(Error::UnexpectedMessage)));
+            breaks(&mut core, RecordRule::ApplicationDataWithoutKey);
         }
     }
 
@@ -1841,7 +1872,7 @@ mod tests {
                 .encrypt(ContentType::ApplicationData, b"unauthenticated")
                 .unwrap(),
         );
-        assert!(matches!(core.next_message(), Err(Error::UnexpectedMessage)));
+        breaks(&mut core, RecordRule::EarlyApplicationData);
         assert!(
             core.take_received().is_empty(),
             "plaintext must not be readable before the handshake completes"
@@ -1859,7 +1890,38 @@ mod tests {
         assert!(matches!(core.next_message(), Ok(None)));
         let mut core = application_core(&secret);
         core.read_tls(&ccs);
-        assert!(matches!(core.next_message(), Err(Error::UnexpectedMessage)));
+        breaks(&mut core, RecordRule::ChangeCipherSpecTurn);
+    }
+
+    /// A protected alert that is empty is told apart from one with a wrong length, and is
+    /// `unexpected_message` (RFC 8446 §5.4). So is what may not be in a protected record at all.
+    #[test]
+    fn what_a_protected_record_may_not_have() {
+        let secret = Secret::new(&[0x55u8; 32]);
+        for (content_type, content, rule, code) in [
+            (
+                ContentType::Alert,
+                &[][..],
+                RecordRule::EmptyProtectedAlert,
+                10,
+            ),
+            (ContentType::Alert, &[2], RecordRule::AlertLength, 50),
+            (ContentType::Handshake, &[], RecordRule::EmptyHandshake, 10),
+            (
+                ContentType::ChangeCipherSpec,
+                &[1],
+                RecordRule::ProtectedChangeCipherSpec,
+                10,
+            ),
+            (ContentType::Unknown(99), &[1], RecordRule::UnknownType, 10),
+        ] {
+            for mut core in [handshake_reader(&secret), application_core(&secret)] {
+                core.read_tls(&crypter(&secret).encrypt(content_type, content).unwrap());
+                let error = core.next_message().err().unwrap();
+                assert_eq!(error, rule.into());
+                assert_eq!(error.alert().as_u8(), code);
+            }
+        }
     }
 
     /// A `KeyUpdate` reply owed when our `close_notify` is queued is dropped
@@ -2061,7 +2123,7 @@ mod tests {
         wire.extend_from_slice(&length.to_be_bytes());
         wire.extend(core::iter::repeat_n(0u8, MAX_PLAINTEXT_FRAGMENT + 1));
         core.read_tls(&wire);
-        assert!(matches!(core.next_message(), Err(Error::RecordOverflow)));
+        breaks(&mut core, RecordRule::PlaintextLength);
     }
 
     /// A single fragment claiming to be larger than the cap is rejected

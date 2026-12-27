@@ -126,7 +126,12 @@ fn rejects_duplicate_extensions_in_server_hello() {
     .unwrap();
     client.read_tls(&out);
     let err = client.process_new_packets().unwrap_err();
-    assert!(matches!(err, crate::tls::Error::IllegalParameter));
+    let twice = ProtocolFault::Extension(
+        Message::ServerHello,
+        ExtensionType::SUPPORTED_VERSIONS,
+        ExtensionRule::Twice,
+    );
+    assert_eq!(err, twice.into());
 }
 
 /// RFC 8446 §4.1.3: a ServerHello selecting a cipher_suite the client did
@@ -177,7 +182,10 @@ fn rejects_unoffered_cipher_suite_in_server_hello() {
     .unwrap();
     client.read_tls(&out);
     let err = client.process_new_packets().unwrap_err();
-    assert!(matches!(err, crate::tls::Error::IllegalParameter));
+    assert_eq!(
+        err,
+        ProtocolFault::UnofferedSuite(Message::ServerHello).into()
+    );
 }
 
 /// RFC 8446 §4.1.3: a ServerHello whose key_share names a group the client
@@ -228,7 +236,7 @@ fn rejects_unoffered_key_share_group_in_server_hello() {
     .unwrap();
     client.read_tls(&out);
     let err = client.process_new_packets().unwrap_err();
-    assert!(matches!(err, crate::tls::Error::IllegalParameter));
+    assert_eq!(err, ProtocolFault::UnsharedGroup.into());
 }
 
 /// RFC 8446 §4.2.8: without a HelloRetryRequest the server must select
@@ -254,7 +262,7 @@ fn rejects_server_hello_key_share_for_a_group_without_a_client_share() {
         client.read_tls(&synthetic_tls13_server_hello(group, &key));
         assert_eq!(
             client.process_new_packets(),
-            Err(crate::tls::Error::IllegalParameter)
+            Err(ProtocolFault::UnsharedGroup.into())
         );
         assert_eq!(client.negotiated_group(), None);
     }
@@ -294,7 +302,7 @@ fn the_server_hello_after_a_retry_keeps_to_the_shares() {
             assert_eq!(result, Ok(()));
             assert_eq!(client.negotiated_group(), Some(group));
         } else {
-            assert_eq!(result, Err(crate::tls::Error::IllegalParameter));
+            assert_eq!(result, Err(ProtocolFault::UnsharedGroup.into()));
             assert_eq!(client.negotiated_group(), None);
         }
     }
@@ -304,6 +312,7 @@ fn the_server_hello_after_a_retry_keeps_to_the_shares() {
 /// (RFC 10024 §4.2). Neither role may report a framing error.
 #[test]
 fn hybrid_share_lengths_are_illegal_parameters() {
+    let length = |message| Err(ProtocolFault::KeyShare(message, KeyShareRule::Length).into());
     for (group, client_len, server_len) in [
         (NamedGroup::X25519MLKEM768, 1216usize, 1120),
         (NamedGroup::SECP384R1MLKEM1024, 1665, 1665),
@@ -341,10 +350,10 @@ fn hybrid_share_lengths_are_illegal_parameters() {
             .unwrap();
             let mut server = ServerConnection::new(rsa_server().0.with_groups(all_groups()), rng);
             server.read_tls(&wire);
-            assert_eq!(server.process_new_packets(), Err(Error::IllegalParameter));
+            assert_eq!(server.process_new_packets(), length(Message::ClientHello));
             let key = alloc::vec![1; usize::checked_add_signed(server_len,delta).unwrap()];
             client.read_tls(&synthetic_tls13_server_hello(group, &key));
-            assert_eq!(client.process_new_packets(), Err(Error::IllegalParameter));
+            assert_eq!(client.process_new_packets(), length(Message::ServerHello));
             assert!(!client.holds_ephemeral_keys());
         }
     }
@@ -362,15 +371,27 @@ fn hostile_shares_for_the_nist_groups_are_illegal_parameters() {
     use crate::tls::codec::{
         ClientHello, ExtensionType, ServerHello, hs_type, put_u16, read_record, write_record,
     };
-    use crate::tls::{ContentType, Error, ProtocolVersion};
+    use crate::tls::{ContentType, ProtocolVersion};
 
-    let tamperings: [fn(&mut Vec<u8>); 3] = [
-        |share| share[40] ^= 1,
-        |share| share.truncate(share.len() - 1),
-        |share| share.fill(0),
+    type Tamper = fn(&mut Vec<u8>);
+    let tamperings: [(Tamper, KeyShareRule); 4] = [
+        (|share| share[40] ^= 1, KeyShareRule::Point),
+        (
+            |share| share.truncate(share.len() - 1),
+            KeyShareRule::Length,
+        ),
+        (|share| share.fill(0), KeyShareRule::Form),
+        // Neither the length nor the form. The length is told.
+        (
+            |share| {
+                share.fill(0);
+                share.push(0);
+            },
+            KeyShareRule::Length,
+        ),
     ];
     for group in [NamedGroup::SECP256R1, NamedGroup::SECP384R1] {
-        for tamper in tamperings {
+        for (tamper, rule) in tamperings {
             let (server_config, cert_der) = rsa_server();
             let mut roots = RootCertStore::new();
             roots.add_der(cert_der).unwrap();
@@ -410,10 +431,8 @@ fn hostile_shares_for_the_nist_groups_are_illegal_parameters() {
             .unwrap();
             server.read_tls(&out);
             let r = server.process_new_packets();
-            assert!(
-                matches!(r, Err(Error::IllegalParameter)),
-                "{group:?}: server: {r:?}"
-            );
+            let expected = ProtocolFault::KeyShare(Message::ClientHello, rule);
+            assert_eq!(r, Err(expected.into()), "{group:?}: server");
 
             // Client side: a ServerHello whose share is a tampered copy
             // of the client's own (right group, wrong contents).
@@ -441,10 +460,8 @@ fn hostile_shares_for_the_nist_groups_are_illegal_parameters() {
             .unwrap();
             client.read_tls(&out);
             let r = client.process_new_packets();
-            assert!(
-                matches!(r, Err(Error::IllegalParameter)),
-                "{group:?}: client: {r:?}"
-            );
+            let expected = ProtocolFault::KeyShare(Message::ServerHello, rule);
+            assert_eq!(r, Err(expected.into()), "{group:?}: client");
         }
     }
 }
@@ -536,10 +553,10 @@ fn tls13_server_rejects_non_null_compression_methods() {
     let srng = crate::test_util::drbg(b"compress-s", b"nonce");
     let mut server = ServerConnection::new(server_config, srng);
     server.read_tls(&wire);
-    assert!(matches!(
+    assert_eq!(
         server.process_new_packets(),
-        Err(Error::IllegalParameter)
-    ));
+        Err(ProtocolFault::CompressionMethods.into())
+    );
 }
 
 /// A plaintext ServerHello record selecting TLS 1.3 with a `key_share`

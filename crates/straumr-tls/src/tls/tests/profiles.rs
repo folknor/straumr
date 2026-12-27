@@ -18,9 +18,9 @@ use crate::tls::plan::CertificateRequestPlan;
 use crate::tls::refusal::expect::*;
 use crate::tls::{
     ClientAuth, ClientConfig, ClientConfigBuilder, ClientPolicy, ConfigError, Connection, Error,
-    HandshakeSigner, Identity, IssuerPolicy, NamedGroup, Negotiated, PolicySetting,
-    ProtocolVersion, RootCertStore, ServerConfig, ServerConfigBuilder, ServerPolicy, SignOp,
-    SignProgress, SigningKey, Trust,
+    HandshakeMessage as Message, HandshakeSigner, Identity, IssuerPolicy, NamedGroup, Negotiated,
+    PolicySetting, ProtocolFault, ProtocolVersion, RootCertStore, ServerConfig,
+    ServerConfigBuilder, ServerPolicy, SignOp, SignProgress, SigningKey, Trust,
 };
 use crate::tls::{LocalSigner, PrivateAuthentication as Auth, PrivateExchange as Exchange};
 use crate::x509::{
@@ -621,7 +621,21 @@ fn a_chain_with_mldsa_cannot_be_sent_in_tls12() {
     }
 }
 
-const ILLEGAL: Error = Error::IllegalParameter;
+/// What somebody says to a peer whose signature is in this message.
+type Refusal = fn(Message) -> Error;
+/// The scheme was not offered.
+const UNOFFERED: Refusal = |signed| ProtocolFault::UnofferedScheme(signed).into();
+/// It was, and does not go with the key of the leaf.
+const MISFIT: Refusal = |signed| ProtocolFault::SchemeKey(signed).into();
+
+/// The message that a server signs.
+fn by_server_signed(version: ProtocolVersion) -> Message {
+    if version == TLSv1_2 {
+        Message::ServerKeyExchange
+    } else {
+        Message::CertificateVerify
+    }
+}
 
 /// Every kind of key in the leaf of a server.
 #[test]
@@ -667,7 +681,7 @@ fn a_client_takes_only_the_leaves_of_its_profile() {
                             group: None,
                         };
                         let said = lying_server(&client, &honest, &lie);
-                        assert_eq!(said, Err(Error::HandshakeFailure), "{what}");
+                        assert_eq!(said, Err(ProtocolFault::CertificateCurve.into()), "{what}");
                         Err(Error::NothingInCommon(Negotiated::Group))
                     }
                     // Nothing in the offer could keep P-256 out, so there is no ECDSA. With
@@ -866,7 +880,6 @@ fn a_handshake_signature_is_one_that_was_offered() {
     let roots = roots_of(&ca.ca(&ca));
     let leaf = Party::new("leaf", P384);
     let stranger = Party::new("stranger", P384);
-    let misfit = Err(Error::PeerMisbehaved);
     // The others offer the schemes of the first.
     for policy in [Public, NoAuth, NoCurve256, Private] {
         let banned = policy != Public;
@@ -878,37 +891,35 @@ fn a_handshake_signature_is_one_that_was_offered() {
             // What 0x0403 comes to with a P-384 key. In TLS 1.2 it is one for any curve. A
             // client that offers TLS 1.3 besides cannot say it, though it would permit it.
             let sha256 = |by_client: bool| match (version == TLSv1_2, banned) {
-                (false, false) => misfit.clone(),
-                (false, true) => Err(ILLEGAL),
-                (true, true) if by_client && versions.len() > 1 => Err(ILLEGAL),
+                (false, false) => Err(MISFIT),
+                (false, true) => Err(UNOFFERED),
+                (true, true) if by_client && versions.len() > 1 => Err(UNOFFERED),
                 (true, _) => Ok(Some(0x0403)),
             };
-            let rsa = if policy == Private {
-                Err(ILLEGAL)
-            } else {
-                misfit.clone()
-            };
+            let rsa = Err(if policy == Private { UNOFFERED } else { MISFIT });
             let (own, fine) = (leaf.key.as_ref(), Ok(Some(0x0503)));
-            let wrong = Err(Error::PeerSignatureInvalid(crate::x509::Error::Ec(
-                straumr_crypto::ec::Error::Verification,
-            )));
-            let nothing = Err(ILLEGAL);
+            const WRONG: Refusal = |_| {
+                Error::PeerSignatureInvalid(crate::x509::Error::Ec(
+                    straumr_crypto::ec::Error::Verification,
+                ))
+            };
+            let (wrong, nothing) = (Err(WRONG), Err(UNOFFERED));
             let by_client = client(policy.client(versions), &roots).build().unwrap();
             let by_server = judging(policy.server(versions), &roots);
             for (scheme, key, client, server) in [
-                (0x0503, own, fine.clone(), fine),
+                (0x0503, own, fine, fine),
                 (0x0403, own, sha256(true), sha256(false)),
-                (0x0603, own, nothing.clone(), nothing.clone()),
-                (0x0804, own, rsa.clone(), rsa),
+                (0x0603, own, nothing, nothing),
+                (0x0804, own, rsa, rsa),
                 // Ed25519, Ed448 and SHA-1.
-                (0x0807, None, nothing.clone(), nothing.clone()),
-                (0x0808, None, nothing.clone(), nothing.clone()),
-                (0x0904, None, nothing.clone(), nothing.clone()),
-                (0x0905, None, nothing.clone(), nothing.clone()),
-                (0x0906, None, nothing.clone(), nothing.clone()),
-                (0x0203, None, nothing.clone(), nothing),
+                (0x0807, None, nothing, nothing),
+                (0x0808, None, nothing, nothing),
+                (0x0904, None, nothing, nothing),
+                (0x0905, None, nothing, nothing),
+                (0x0906, None, nothing, nothing),
+                (0x0203, None, nothing, nothing),
                 // By somebody without the key of the certificate.
-                (0x0503, stranger.key.as_ref(), wrong.clone(), wrong),
+                (0x0503, stranger.key.as_ref(), wrong, wrong),
             ] {
                 let what = format!("{policy:?} {version:?} of {versions:?}: {scheme:#06x}");
                 let shown = Shown {
@@ -917,6 +928,8 @@ fn a_handshake_signature_is_one_that_was_offered() {
                     scheme,
                     key,
                 };
+                let client = client.map_err(|refusal| refusal(by_server_signed(version)));
+                let server = server.map_err(|refusal| refusal(Message::CertificateVerify));
                 assert_eq!(shown.to_client(&by_client, version), client, "{what}");
                 assert_eq!(shown.to_server(&by_server, version), server, "{what}");
             }
@@ -926,7 +939,7 @@ fn a_handshake_signature_is_one_that_was_offered() {
                 let p256 = Party::new("leaf", P256);
                 let shown = Shown::by(&p256, vec![ca.leaf(&p256)]);
                 let expected = if banned {
-                    Err(ILLEGAL)
+                    Err(UNOFFERED(Message::CertificateVerify))
                 } else {
                     Ok(Some(0x0403))
                 };
@@ -948,26 +961,27 @@ fn a_client_that_has_only_rsa_left_is_as_strict_with_it() {
     for versions in [&[TLSv1_2][..], &[TLSv1_2, TLSv1_3]] {
         let by_client = client(NoAuth.client(versions), &roots).build().unwrap();
         let by_server = judging(NoAuth.server(versions), &roots);
-        let misfit = Err(Error::PeerMisbehaved);
         // The scheme for P-384 is there for TLS 1.3.
-        let ecdsa = if versions.len() > 1 {
-            misfit.clone()
+        let ecdsa = Err(if versions.len() > 1 {
+            MISFIT
         } else {
-            Err(ILLEGAL)
+            UNOFFERED
+        });
+        const WRONG: Refusal = |_| {
+            Error::PeerSignatureInvalid(crate::x509::Error::Rsa(
+                straumr_crypto::rsa::Error::Verification,
+            ))
         };
-        let wrong = Err(Error::PeerSignatureInvalid(crate::x509::Error::Rsa(
-            straumr_crypto::rsa::Error::Verification,
-        )));
         for (scheme, key, client, server) in [
             (0x0804, own, Ok(Some(0x0804)), Ok(Some(0x0804))),
             (0x0401, own, Ok(Some(0x0401)), Ok(Some(0x0401))),
             (0x0501, own, Ok(Some(0x0501)), Ok(Some(0x0501))),
-            (0x0601, own, Err(ILLEGAL), Err(ILLEGAL)),
-            (0x0809, own, misfit.clone(), misfit.clone()),
-            (0x0403, own, Err(ILLEGAL), misfit.clone()),
-            (0x0503, own, ecdsa, misfit),
-            (0x0807, None, Err(ILLEGAL), Err(ILLEGAL)),
-            (0x0804, stranger.key.as_ref(), wrong.clone(), wrong),
+            (0x0601, own, Err(UNOFFERED), Err(UNOFFERED)),
+            (0x0809, own, Err(MISFIT), Err(MISFIT)),
+            (0x0403, own, Err(UNOFFERED), Err(MISFIT)),
+            (0x0503, own, ecdsa, Err(MISFIT)),
+            (0x0807, None, Err(UNOFFERED), Err(UNOFFERED)),
+            (0x0804, stranger.key.as_ref(), Err(WRONG), Err(WRONG)),
         ] {
             let shown = Shown {
                 party: &leaf,
@@ -976,6 +990,8 @@ fn a_client_that_has_only_rsa_left_is_as_strict_with_it() {
                 key,
             };
             let what = format!("{versions:?}: {scheme:#06x}");
+            let client = client.map_err(|refusal| refusal(Message::ServerKeyExchange));
+            let server = server.map_err(|refusal| refusal(Message::CertificateVerify));
             assert_eq!(shown.to_client(&by_client, TLSv1_2), client, "{what}");
             assert_eq!(shown.to_server(&by_server, TLSv1_2), server, "{what}");
         }
@@ -1001,8 +1017,8 @@ fn a_tls12_server_judges_the_hash_and_the_key_together() {
                 for (scheme, expected) in [
                     (0x0403, Ok(Some(0x0403))),
                     (0x0503, Ok(Some(0x0503))),
-                    (0x0603, Err(ILLEGAL)),
-                    (0x0807, Err(ILLEGAL)),
+                    (0x0603, Err(UNOFFERED(Message::CertificateVerify))),
+                    (0x0807, Err(UNOFFERED(Message::CertificateVerify))),
                 ] {
                     let shown = Shown {
                         scheme,
@@ -1193,6 +1209,7 @@ fn a_signature_counts_by_scheme_key_and_version() {
             rsa.key.clone(),
         ),
     ];
+    const SIGNED: Message = Message::CertificateVerify;
     // What can be right at all, before anybody has a say.
     const RSAE: [u16; 3] = [0x0804, 0x0805, 0x0806];
     const PSS: [u16; 3] = [0x0809, 0x080a, 0x080b];
@@ -1210,6 +1227,12 @@ fn a_signature_counts_by_scheme_key_and_version() {
             [("p256", 0x0403), ("p384", 0x0503), ("p521", 0x0603)].contains(&(curve, scheme))
         }
         _ => ECDSA.contains(&scheme),
+    };
+    // What the version has at all. The rest is unknown to it whatever the key is.
+    const MLDSA: [u16; 3] = [0x0904, 0x0905, 0x0906];
+    let known = |version, scheme: u16| {
+        let own = if version == TLSv1_2 { PKCS1 } else { MLDSA };
+        [ECDSA, RSAE, PSS, own].concat().contains(&scheme)
     };
     let modern = SignaturePolicy::modern;
     for (name, policy, keys_permitted, schemes_barred) in [
@@ -1266,13 +1289,20 @@ fn a_signature_counts_by_scheme_key_and_version() {
                     let signed = signature(key.as_ref(), scheme, b"message");
                     let judge = |signed: &[u8]| {
                         let scheme = SignatureScheme(scheme);
-                        verify_signature(version, scheme, public, b"message", signed, &policy)
+                        verify_signature(
+                            version, SIGNED, scheme, public, b"message", signed, &policy,
+                        )
                     };
                     let permitted =
                         keys_permitted.contains(kind) && !schemes_barred.contains(&scheme);
                     let result = judge(&signed);
                     if !possible(version, scheme, kind) {
-                        assert_eq!(result, Err(Error::PeerMisbehaved), "{what}");
+                        let fault = if known(version, scheme) {
+                            ProtocolFault::SchemeKey(SIGNED)
+                        } else {
+                            ProtocolFault::SchemeVersion(SIGNED)
+                        };
+                        assert_eq!(result, Err(fault.into()), "{what}");
                     } else if permitted {
                         assert_eq!(result, Ok(()), "{what}");
                         let mut broken = signed.clone();
@@ -1403,7 +1433,11 @@ fn a_server_cannot_choose_another_group() {
                     let hello = codec::ClientHello::decode(&hello[9..]).unwrap();
                     let said =
                         codec::extension::find(&hello.extensions, ExtensionType::SUPPORTED_GROUPS);
-                    let said = codec::extension::parse_supported_groups(said.unwrap()).unwrap();
+                    let said = codec::extension::parse_supported_groups(
+                        said.unwrap(),
+                        Message::ClientHello,
+                    )
+                    .unwrap();
                     assert_eq!(said.contains(&Wire(0x11ec)), versions.len() > 1, "{what}");
                     assert!(!said.contains(&Wire(0x11ed)), "{what}");
                     let kind = if policy == NoAuth { Rsa } else { P384 };
@@ -1413,7 +1447,10 @@ fn a_server_cannot_choose_another_group() {
                     // Signed again each time and with a share that would do, so that it is about
                     // the group alone.
                     for (group, expected) in [
-                        (Some((group, share(group))), Err(ILLEGAL)),
+                        (
+                            Some((group, share(group))),
+                            Err(ProtocolFault::UnofferedGroup12.into()),
+                        ),
                         (None, Ok(Some(party.scheme()))),
                     ] {
                         let lie = Lie {
@@ -1431,7 +1468,10 @@ fn a_server_cannot_choose_another_group() {
                 let mut share = group.to_be_bytes().to_vec();
                 let ask = share.clone();
                 codec::with_len_u16(&mut share, |key| key.extend_from_slice(&[4; 32]));
-                for (random, body) in [(HRR_RANDOM, ask), ([7; 32], share)] {
+                for (random, body, fault) in [
+                    (HRR_RANDOM, ask, ProtocolFault::RetryUnoffered),
+                    ([7; 32], share, ProtocolFault::UnsharedGroup),
+                ] {
                     let hello = ServerHello {
                         random,
                         session_id: Vec::new(),
@@ -1444,7 +1484,7 @@ fn a_server_cannot_choose_another_group() {
                     let mut client = Connection::client(&ours).unwrap();
                     client.pop();
                     let result = client.feed(&record(&hello.encode()));
-                    assert_eq!(result.err(), Some(ILLEGAL), "{what}");
+                    assert_eq!(result.err(), Some(fault.into()), "{what}");
                 }
             }
         }
@@ -1620,11 +1660,12 @@ fn the_exact_terms_of_each_server_profile() {
         let request = &ours.certificate_request;
         let length = usize::from(u16::from_be_bytes([request[1], request[2]]));
         assert_eq!((request[0], length), (0, request.len() - 3));
-        let lists = codec::parse_extensions(&request[3..]).unwrap();
+        let lists = codec::parse_extensions(&request[3..], Message::CertificateRequest).unwrap();
         let sent: Vec<_> = lists
             .iter()
             .map(|(ty, body)| {
-                let schemes = codec::extension::parse_signature_algorithms(body).unwrap();
+                let list = Message::CertificateRequest.extension(*ty);
+                let schemes = codec::extension::parse_signature_algorithms(body, list).unwrap();
                 (*ty, schemes)
             })
             .collect();
@@ -2040,7 +2081,7 @@ fn mldsa_paths_and_peer_signatures_follow_the_selected_mode() {
     );
     assert_eq!(
         check(&reverse, &roots_of(&reverse[0]), strict, &classic),
-        Err(ILLEGAL)
+        Err(UNOFFERED(Message::CertificateVerify))
     );
     for (chain, party) in [(&pin, &leaf), (&reverse, &classic)] {
         let policy = ClientPolicy::private_with(exchange, transition);
@@ -2073,9 +2114,9 @@ fn mldsa_paths_and_peer_signatures_follow_the_selected_mode() {
             let expected = if scheme == party.scheme() {
                 Ok(Some(scheme))
             } else if schemes.contains(&scheme) {
-                Err(Error::PeerMisbehaved)
+                Err(MISFIT(Message::CertificateVerify))
             } else {
-                Err(ILLEGAL)
+                Err(UNOFFERED(Message::CertificateVerify))
             };
             assert_eq!(shown.to_client(&judge, TLSv1_3), expected);
             let peer = client(ClientPolicy::private_with(exchange, transition), &roots)

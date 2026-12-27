@@ -1245,6 +1245,7 @@ mod tests {
     #[test]
     fn a_tls_failure_is_named_by_its_owner() {
         use TlsPeer::{Origin, Proxy};
+        use straumr_tls::tls::ProtocolFault;
         for (cause, refused) in [
             (TlsError::Certificate(Reason::Expired.into()), true),
             (TlsError::AlertReceived(Alert::UnknownCa), false),
@@ -1252,7 +1253,7 @@ mod tests {
                 TlsError::VerifierUnavailable(VerifierUnavailable::new("no clock")),
                 false,
             ),
-            (TlsError::HandshakeFailure, false),
+            (TlsError::Protocol(ProtocolFault::NoKeyExchange), false),
         ] {
             for (peer, kind) in [
                 (Origin, [ErrorKind::OriginTls, ErrorKind::OriginCertificate]),
@@ -1267,7 +1268,7 @@ mod tests {
         }
         let script = Error::from_tls(
             TlsPeer::PacServer,
-            io::Error::other(TlsError::HandshakeFailure),
+            io::Error::other(TlsError::Protocol(ProtocolFault::NoKeyExchange)),
         );
         assert_eq!(script.kind(), ErrorKind::Proxy);
         // The connection under it, and what TLS under the TLS said.

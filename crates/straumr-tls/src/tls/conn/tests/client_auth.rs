@@ -583,9 +583,9 @@ fn server_rejects_client_cert_verify_scheme_it_did_not_offer() {
     forged.extend_from_slice(&64u16.to_be_bytes());
     forged.extend_from_slice(&[0x5au8; 64]);
     let err = server.handle_handshake_for_test(&forged).unwrap_err();
-    assert!(
-        matches!(err, Error::IllegalParameter),
-        "an unoffered CertificateVerify scheme must be illegal_parameter, got {err:?}"
+    assert_eq!(
+        err,
+        ProtocolFault::UnofferedScheme(Message::CertificateVerify).into()
     );
 }
 
@@ -593,7 +593,7 @@ fn server_rejects_client_cert_verify_scheme_it_did_not_offer() {
 /// `rsa_pss_pss_*` to an `id-RSASSA-PSS` one. Both families are offered
 /// in the CertificateRequest, so a client `CertificateVerify` under the
 /// wrong family for its leaf passes the offered-scheme gate and must be
-/// refused as a key/scheme mismatch (`PeerMisbehaved`) before any
+/// refused as a key/scheme mismatch (`SchemeKey`) before any
 /// signature is checked - in both directions. (The client engine never
 /// produces such a message, so it is forged at the server.)
 #[test]
@@ -676,9 +676,7 @@ fn server_rejects_client_cert_verify_under_the_wrong_rsa_pss_family() {
         forged.extend_from_slice(&256u16.to_be_bytes());
         forged.extend_from_slice(&[0x5au8; 256]);
         let err = server.handle_handshake_for_test(&forged).unwrap_err();
-        assert!(
-            matches!(err, Error::PeerMisbehaved),
-            "{forged_scheme:?} under this leaf must be PeerMisbehaved, got {err:?}"
-        );
+        let misfit = ProtocolFault::SchemeKey(Message::CertificateVerify);
+        assert_eq!(err, misfit.into(), "{forged_scheme:?}");
     }
 }

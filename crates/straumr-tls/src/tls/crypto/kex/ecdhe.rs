@@ -1,8 +1,8 @@
 //! ECDHE over one curve, for both versions and both roles. Nobody else reads the share of
 //! a peer, so the same bad one is refused in the same way everywhere.
 
-use crate::tls::Error;
 use crate::tls::codec::NamedGroup;
+use crate::tls::{Error, HandshakeMessage, InternalFault, KeyShareRule, ProtocolFault};
 use alloc::{boxed::Box, vec::Vec};
 use straumr_crypto::Zeroizing;
 use straumr_crypto::ec::x25519::{X25519PrivateKey, X25519PublicKey};
@@ -61,33 +61,43 @@ impl EcdheKey {
     /// The secret with the owner of the share `peer`, which for a point is its x-coordinate
     /// at the full width of the field (RFC 8446 section 7.4.2, RFC 8422 section 5.10).
     ///
+    /// `message` is what the share came in, for the error.
     /// Whatever is wrong with `peer` is `illegal_parameter`. Its length too: the message was
     /// in order, and the length does not go with the group that it names. RFC 10024 section
     /// 4.2 has the same for the hybrids.
-    pub(crate) fn agree(&self, peer: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
+    pub(crate) fn agree(
+        &self,
+        peer: &[u8],
+        message: HandshakeMessage,
+    ) -> Result<Zeroizing<Vec<u8>>, Error> {
+        let refuse = |rule| ProtocolFault::KeyShare(message, rule);
         match self {
             Self::X25519(key) => {
-                let peer = peer.try_into().map_err(|_| Error::IllegalParameter)?;
+                let peer = peer.try_into().map_err(|_| refuse(KeyShareRule::Length))?;
                 // Fails for a point of small order, whose secret is zero (RFC 7748
                 // section 6.1).
                 let secret = key
                     .diffie_hellman(&X25519PublicKey::from_bytes(peer))
-                    .map_err(|_| Error::IllegalParameter)?;
+                    .map_err(|_| refuse(KeyShareRule::NoSecret))?;
                 Ok(secret.to_vec().into())
             }
             Self::Nist(key) => {
                 // `from_sec1` also takes the compressed forms, which TLS does not have. So
                 // the form and the length come first.
                 let curve = key.curve();
-                if peer.len() != 1 + 2 * curve.field_len() || peer[0] != 0x04 {
-                    return Err(Error::IllegalParameter);
+                if peer.len() != 1 + 2 * curve.field_len() {
+                    return Err(refuse(KeyShareRule::Length).into());
+                }
+                if peer[0] != 0x04 {
+                    return Err(refuse(KeyShareRule::Form).into());
                 }
                 let peer = BoxedEcPublicKey::from_sec1(curve, peer)
-                    .map_err(|_| Error::IllegalParameter)?;
-                // Fails for the identity alone, which a point on a curve of prime order and a
-                // scalar in `[1, n-1]` cannot give.
+                    .map_err(|_| refuse(KeyShareRule::Point))?;
+                // Fails for a point of another curve alone, and this one was read for ours. The
+                // identity cannot come out of a point on a curve of prime order and a scalar in
+                // `[1, n-1]`.
                 key.diffie_hellman(&peer)
-                    .map_err(|_| Error::IllegalParameter)
+                    .map_err(|_| Error::Internal(InternalFault::KeyExchangeCurve))
             }
         }
     }
@@ -106,6 +116,8 @@ mod tests {
         (Curve::Nist(CurveId::P521), 133, 66),
     ];
 
+    const CKE: HandshakeMessage = HandshakeMessage::ClientKeyExchange;
+
     fn rng(tag: &[u8]) -> HmacDrbg<Sha256> {
         crate::test_util::drbg(tag, b"ecdhe-tests")
     }
@@ -116,9 +128,9 @@ mod tests {
         for (curve, share, secret) in CURVES {
             let [ours, theirs] = [(); 2].map(|()| EcdheKey::generate(curve, &mut rng).unwrap());
             assert_eq!(ours.share().len(), share);
-            let agreed = ours.agree(&theirs.share()).unwrap();
+            let agreed = ours.agree(&theirs.share(), CKE).unwrap();
             assert_eq!(agreed.len(), secret);
-            assert_eq!(*agreed, *theirs.agree(&ours.share()).unwrap());
+            assert_eq!(*agreed, *theirs.agree(&ours.share(), CKE).unwrap());
         }
     }
 
@@ -128,11 +140,15 @@ mod tests {
         for (curve, length, _) in CURVES {
             let key = EcdheKey::generate(curve, &mut rng).unwrap();
             let good = key.share();
+            let zeros = match curve {
+                Curve::X25519 => KeyShareRule::NoSecret,
+                Curve::Nist(_) => KeyShareRule::Form,
+            };
             let mut bad = alloc::vec![
-                Vec::new(),
-                good[..length - 1].to_vec(),
-                [&good[..], &[0]].concat(),
-                alloc::vec![0; length],
+                (Vec::new(), KeyShareRule::Length),
+                (good[..length - 1].to_vec(), KeyShareRule::Length),
+                ([&good[..], &[0]].concat(), KeyShareRule::Length),
+                (alloc::vec![0; length], zeros),
             ];
             if let Curve::Nist(id) = curve {
                 let changed = |change: &dyn Fn(&mut Vec<u8>)| {
@@ -147,19 +163,28 @@ mod tests {
                 });
                 assert!(BoxedEcPublicKey::from_sec1(id, &compressed).is_ok());
                 bad.extend([
-                    compressed,
-                    changed(&|share| share[0] = 2),
+                    // The length comes first.
+                    (compressed, KeyShareRule::Length),
+                    (changed(&|share| share[0] = 2), KeyShareRule::Form),
                     // (0, 0) is on no curve with a nonzero b.
-                    changed(&|share| share[1..].fill(0)),
+                    (changed(&|share| share[1..].fill(0)), KeyShareRule::Point),
                     // No element of the field.
-                    changed(&|share| share[1..=field].fill(0xff)),
+                    (
+                        changed(&|share| share[1..=field].fill(0xff)),
+                        KeyShareRule::Point,
+                    ),
                     // Off the curve.
-                    changed(&|share| share[length - 1] ^= 1),
+                    (
+                        changed(&|share| share[length - 1] ^= 1),
+                        KeyShareRule::Point,
+                    ),
                 ]);
             }
-            for share in bad {
-                let result = key.agree(&share).map(|_| ());
-                assert_eq!(result, Err(Error::IllegalParameter), "{curve:?} {share:?}");
+            for (share, rule) in bad {
+                let refused = key.agree(&share, CKE).unwrap_err();
+                let expected = Error::Protocol(ProtocolFault::KeyShare(CKE, rule));
+                assert_eq!(refused, expected, "{curve:?} {share:?}");
+                assert_eq!(refused.alert().as_u8(), 47);
             }
         }
     }

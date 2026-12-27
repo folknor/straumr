@@ -3,9 +3,9 @@
 //! order applies to both shares and the input to HKDF-Extract.
 
 use super::ecdhe::{Curve, EcdheKey};
-use crate::tls::Error;
 use crate::tls::codec::{NamedGroup as Group, RawExtension, extension};
 use crate::tls::crypto::Secret;
+use crate::tls::{Error, HandshakeMessage, KeyShareRule, ProtocolFault};
 use alloc::{boxed::Box, vec::Vec};
 use straumr_crypto::ec::CurveId;
 use straumr_crypto::mlkem::{
@@ -144,30 +144,38 @@ impl ClientExchange {
             let selected = unused
                 .into_iter()
                 .find(|(g, _)| *g == group)
-                .ok_or(Error::IllegalParameter)?;
+                .ok_or_else(|| {
+                    if self.sent.keys.iter().any(|(g, _)| *g == group) {
+                        ProtocolFault::RetryShared
+                    } else {
+                        ProtocolFault::RetryUnoffered
+                    }
+                })?;
             self.sent = Shares::new(core::iter::once(selected));
         }
         Ok(())
     }
 
+    /// With the share `peer` of the ServerHello.
     pub(crate) fn agree(&self, group: Group, peer: &[u8]) -> Result<Secret, Error> {
+        const FROM: HandshakeMessage = HandshakeMessage::ServerHello;
         let (_, key) = self
             .sent
             .keys
             .iter()
             .find(|(g, _)| *g == group)
-            .ok_or(Error::IllegalParameter)?;
+            .ok_or(ProtocolFault::UnsharedGroup)?;
         match key {
-            Sent::Ecdhe(key) => Ok(Secret::new(&key.agree(peer)?)),
+            Sent::Ecdhe(key) => Ok(Secret::new(&key.agree(peer, FROM)?)),
             Sent::X25519MlKem768(key, dk) => {
-                let (ct, x) = split::<{ MlKem768Ciphertext::BYTES }, 32>(peer)?;
-                let dh = key.agree(&x)?;
+                let (ct, x) = split::<{ MlKem768Ciphertext::BYTES }, 32>(peer, FROM)?;
+                let dh = key.agree(&x, FROM)?;
                 let kem = dk.decapsulate(&MlKem768Ciphertext::from_bytes(ct));
                 Ok(x_combined(&dh, &kem))
             }
             Sent::P384MlKem1024(key, dk) => {
-                let (p, ct) = split::<P384_POINT, { MlKem1024Ciphertext::BYTES }>(peer)?;
-                let dh = key.agree(&p)?;
+                let (p, ct) = split::<P384_POINT, { MlKem1024Ciphertext::BYTES }>(peer, FROM)?;
+                let dh = key.agree(&p, FROM)?;
                 // Fixed-length decapsulation is infallible, including implicit rejection.
                 let kem = dk.decapsulate(&MlKem1024Ciphertext::from_bytes(ct));
                 Ok(p_combined(&dh, &kem))
@@ -176,6 +184,7 @@ impl ClientExchange {
     }
 }
 
+/// The share and the secret of a server, for the share `peer` of the ClientHello.
 pub(crate) fn server(
     group: Group,
     peer: &[u8],
@@ -190,29 +199,29 @@ fn answer(
     peer: &[u8],
     rng: &mut (impl RngCore + CryptoRng),
 ) -> Result<(Vec<u8>, Secret), Error> {
+    const FROM: HandshakeMessage = HandshakeMessage::ClientHello;
+    let bad_key = || ProtocolFault::KeyShare(FROM, KeyShareRule::EncapsulationKey);
     if let Some(curve) = Curve::of(group) {
         let key = EcdheKey::generate(curve, rng)?;
-        let dh = key.agree(peer)?;
+        let dh = key.agree(peer, FROM)?;
         return Ok((key.share(), Secret::new(&dh)));
     }
     match group {
         Group::X25519MLKEM768 => {
-            let (ek, x) = split::<{ MlKem768EncapsKey::BYTES }, 32>(peer)?;
-            let ek =
-                MlKem768EncapsKey::from_bytes_validated(ek).map_err(|_| Error::IllegalParameter)?;
+            let (ek, x) = split::<{ MlKem768EncapsKey::BYTES }, 32>(peer, FROM)?;
+            let ek = MlKem768EncapsKey::from_bytes_validated(ek).map_err(|_| bad_key())?;
             let key = EcdheKey::generate(Curve::X25519, rng)?;
-            let dh = key.agree(&x)?;
+            let dh = key.agree(&x, FROM)?;
             let (ct, kem) = ek.try_encapsulate(rng).map_err(Error::Entropy)?;
             let share = [&ct.to_bytes()[..], &key.share()].concat();
             Ok((share, x_combined(&dh, &kem)))
         }
         Group::SECP384R1MLKEM1024 => {
-            let (p, ek) = split::<P384_POINT, { MlKem1024EncapsKey::BYTES }>(peer)?;
+            let (p, ek) = split::<P384_POINT, { MlKem1024EncapsKey::BYTES }>(peer, FROM)?;
             // RFC 10024 §4.2 requires the FIPS 203 §7.2 encapsulation key check.
-            let ek = MlKem1024EncapsKey::from_bytes_validated(ek)
-                .map_err(|_| Error::IllegalParameter)?;
+            let ek = MlKem1024EncapsKey::from_bytes_validated(ek).map_err(|_| bad_key())?;
             let key = EcdheKey::generate(P384, rng)?;
-            let dh = key.agree(&p)?;
+            let dh = key.agree(&p, FROM)?;
             let (ct, kem) = ek.try_encapsulate(rng).map_err(Error::Entropy)?;
             let share = [&key.share()[..], &ct.to_bytes()].concat();
             Ok((share, p_combined(&dh, &kem)))
@@ -225,14 +234,13 @@ const P384_POINT: usize = 1 + 2 * CurveId::P384.field_len();
 
 /// The TLS vector was framed correctly. A wrong component length is
 /// illegal_parameter for the selected hybrid (RFC 10024 §4.2).
-fn split<const A: usize, const B: usize>(peer: &[u8]) -> Result<([u8; A], [u8; B]), Error> {
-    let (first, rest) = peer
-        .split_first_chunk::<A>()
-        .ok_or(Error::IllegalParameter)?;
-    Ok((
-        *first,
-        rest.try_into().map_err(|_| Error::IllegalParameter)?,
-    ))
+fn split<const A: usize, const B: usize>(
+    peer: &[u8],
+    message: HandshakeMessage,
+) -> Result<([u8; A], [u8; B]), Error> {
+    peer.split_first_chunk::<A>()
+        .and_then(|(first, rest)| Some((*first, rest.try_into().ok()?)))
+        .ok_or(ProtocolFault::KeyShare(message, KeyShareRule::Length).into())
 }
 
 fn x_combined(dh: &[u8], kem: &SharedSecret<32>) -> Secret {

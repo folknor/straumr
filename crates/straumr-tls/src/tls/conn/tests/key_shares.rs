@@ -18,33 +18,40 @@ fn classical(group: NamedGroup, share: &mut [u8]) -> &mut [u8] {
 
 type Forge = Box<dyn Fn(&mut Vec<u8>)>;
 
-/// Every share here is framed as it should be.
-fn forgeries(group: NamedGroup, from_client: bool) -> Vec<(&'static str, Forge)> {
-    let mut all: Vec<(&str, Forge)> = alloc::vec![
+/// Every share here is framed as it should be. Each comes with the rule that it breaks.
+fn forgeries(group: NamedGroup, from_client: bool) -> Vec<(&'static str, KeyShareRule, Forge)> {
+    use KeyShareRule as R;
+    let weierstrass = ![NamedGroup::X25519, NamedGroup::X25519MLKEM768].contains(&group);
+    let mut all: Vec<(&str, R, Forge)> = alloc::vec![
         (
             "a byte short",
+            R::Length,
             Box::new(|share| share.truncate(share.len() - 1))
         ),
-        ("a byte long", Box::new(|share| share.push(0))),
+        ("a byte long", R::Length, Box::new(|share| share.push(0))),
         // No point has this form, and X25519 gives the all-zero secret for it.
         (
             "zero",
+            if weierstrass { R::Form } else { R::NoSecret },
             Box::new(move |share| classical(group, share).fill(0))
         ),
     ];
     let hybrid = [NamedGroup::X25519MLKEM768, NamedGroup::SECP384R1MLKEM1024].contains(&group);
-    if ![NamedGroup::X25519, NamedGroup::X25519MLKEM768].contains(&group) {
+    if weierstrass {
         all.push((
             "off the curve",
+            R::Point,
             Box::new(move |share| classical(group, share)[40] ^= 1),
         ));
         all.push((
             "tagged as compressed",
+            R::Form,
             Box::new(move |share| classical(group, share)[0] = 2),
         ));
         if !hybrid {
             all.push((
                 "compressed",
+                R::Length,
                 Box::new(|share| {
                     share[0] = 2 | (share[share.len() - 1] & 1);
                     share.truncate(share.len().div_ceil(2));
@@ -55,6 +62,7 @@ fn forgeries(group: NamedGroup, from_client: bool) -> Vec<(&'static str, Forge)>
     if hybrid && from_client {
         all.push((
             "a coefficient out of range",
+            R::EncapsulationKey,
             Box::new(move |share| {
                 let start = if group == NamedGroup::X25519MLKEM768 {
                     0
@@ -123,7 +131,7 @@ fn a_bad_share_is_an_illegal_parameter_for_every_group_version_and_role() {
                 if old && !group.in_tls12() {
                     continue;
                 }
-                for (what, forge) in forgeries(wire, from_client) {
+                for (what, rule, forge) in forgeries(wire, from_client) {
                     let (error, alert) = if old {
                         let (mut config, der) = rsa_server12();
                         config.groups = crate::tls::groups::wire12(&crate::tls::NamedGroup::ALL);
@@ -162,7 +170,14 @@ fn a_bad_share_is_an_illegal_parameter_for_every_group_version_and_role() {
                         if old { 2 } else { 3 },
                         if from_client { "client" } else { "server" },
                     );
-                    assert_eq!(error, Error::IllegalParameter, "{case}");
+                    let message = match (old, from_client) {
+                        (true, true) => Message::ClientKeyExchange,
+                        (true, false) => Message::ServerKeyExchange,
+                        (false, true) => Message::ClientHello,
+                        (false, false) => Message::ServerHello,
+                    };
+                    let expected = ProtocolFault::KeyShare(message, rule);
+                    assert_eq!(error, expected.into(), "{case}");
                     assert!(alert.ends_with(&ILLEGAL_PARAMETER), "{case}: {alert:?}");
                 }
             }

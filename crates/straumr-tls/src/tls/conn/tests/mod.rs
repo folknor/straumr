@@ -2,11 +2,15 @@
 use super::*;
 use crate::test_util::rsa_test_key_a;
 use crate::tls::codec::{
-    CipherSuite, ClientHello, NamedGroup, ReadCursor, ServerHello, extension as ext,
-    handshake12::HelloRequest, hs_type, read_handshake, read_record,
+    CipherSuite, ClientHello, NamedGroup, ServerHello, extension as ext, handshake12::HelloRequest,
+    hs_type, read_handshake, read_record,
 };
 use crate::tls::pair::{drive_pair, drive_until_client_error};
-use crate::tls::{ContentType, Error, ProtocolVersion, RootCertStore};
+use crate::tls::{
+    ContentType, Error, ExtensionRule, FormRule, HandshakeField as Field,
+    HandshakeMessage as Message, KeyShareRule, ProtocolFault, ProtocolVersion, RecordRule,
+    RootCertStore, VersionFault,
+};
 use crate::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
 use alloc::vec::Vec;
 use fixtures::{client_config, client_config12, fixture_time};
@@ -353,10 +357,9 @@ fn x25519_client(tag: &[u8]) -> ClientConnection {
 
 /// Decodes the ClientHello inside a plaintext handshake record.
 fn decode_ch_record(rec: &[u8]) -> crate::tls::codec::ClientHello {
-    use crate::tls::codec::{ClientHello, ReadCursor, read_handshake};
+    use crate::tls::codec::{ClientHello, read_handshake};
     assert_eq!(rec[0], 0x16, "CH2 must be a plaintext handshake record");
-    let mut c = ReadCursor::new(&rec[5..]);
-    let (ty, body) = read_handshake(&mut c).unwrap();
+    let (ty, body) = read_handshake(&rec[5..]).unwrap();
     assert_eq!(ty, crate::tls::codec::hs_type::CLIENT_HELLO);
     ClientHello::decode(body).unwrap()
 }

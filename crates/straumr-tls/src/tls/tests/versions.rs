@@ -153,7 +153,10 @@ fn pinned_tls13_server_rejects_tls12_client() {
     // The pinned 1.3 engine cannot negotiate the 1.2-only ClientHello: it
     // rejects with protocol_version rather than silently downgrading. The suites have
     // nothing in common either, but that is only a consequence.
-    assert_eq!(server.feed(&ch), Err(Error::UnsupportedVersion));
+    assert_eq!(
+        server.feed(&ch),
+        Err(crate::tls::VersionFault::NoTls13Offered.into())
+    );
 }
 
 /// The auto detector must not resolve on a partial ClientHello: feeding the
@@ -192,7 +195,10 @@ fn auto_server_rejects_zero_length_handshake_fragment() {
     let ch = client.pop();
     let mut wire = alloc::vec![22u8, 0x03, 0x01, 0x00, 0x00];
     wire.extend_from_slice(&ch);
-    assert!(matches!(server.feed(&wire), Err(Error::UnexpectedMessage)));
+    assert_eq!(
+        server.feed(&wire),
+        Err(crate::tls::RecordRule::EmptyHandshake.into())
+    );
     assert_eq!(server.negotiated_version(), None);
 }
 
@@ -288,8 +294,8 @@ fn auto_client_aborts_on_downgrade_sentinel() {
     // 1.2 ServerHello as a downgrade attack and abort.
     let mut client = Connection::client(&auto_client_cfg()).unwrap();
     drop(client.pop()); // drain our ClientHello
-    assert!(matches!(
+    assert_eq!(
         client.feed(&sh_flight),
-        Err(Error::IllegalParameter)
-    ));
+        Err(crate::tls::ProtocolFault::DowngradeSentinel.into())
+    );
 }

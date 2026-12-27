@@ -19,7 +19,7 @@ use super::schedule::{HashAlg, Secret, traffic_key_iv};
 use super::suite::AeadAlg;
 use crate::tls::codec::{RECORD_HEADER_LEN, RecordHeader, encode_header};
 use crate::tls::limits::{Bound, MAX_READ_KEY_RECORDS, write_key_records};
-use crate::tls::{ContentType, Error, InternalFault};
+use crate::tls::{ContentType, Error, InternalFault, RecordRule};
 use alloc::vec::Vec;
 use straumr_crypto::cipher::{Aead, AeadTag, Nonce96};
 
@@ -209,12 +209,10 @@ impl RecordCrypter {
         header: &RecordHeader,
         fragment: &mut [u8],
     ) -> Result<(ContentType, usize), Error> {
-        if fragment.len() < AEAD_TAG_LEN {
-            return Err(Error::Decode);
-        }
-        let tag_at = fragment.len() - AEAD_TAG_LEN;
-        let (buf, tag_bytes) = fragment.split_at_mut(tag_at);
-        let tag = AeadTag(tag_bytes.try_into().map_err(|_| Error::Decode)?);
+        let (buf, tag) = fragment
+            .split_last_chunk_mut::<AEAD_TAG_LEN>()
+            .ok_or(RecordRule::ShortProtected)?;
+        let tag = AeadTag(*tag);
 
         // Peek, don't consume: the sequence number advances only once the
         // AEAD has actually accepted the record (see `peek_nonce`).
@@ -226,7 +224,7 @@ impl RecordCrypter {
 
         // RFC 8446 §5.4 counts the type and all padding in the bound.
         if buf.len() > usize::from(crate::tls::codec::extension::RECORD_SIZE_LIMIT_MAX) {
-            return Err(Error::RecordOverflow);
+            return Err(RecordRule::InnerPlaintextLength.into());
         }
 
         // TLSInnerPlaintext: content || true_type || zeros*. The true
@@ -238,7 +236,7 @@ impl RecordCrypter {
         // constant time.
         // RFC 8446 §5.4 names the alert for a record without a type.
         let (content_type_byte, end) =
-            straumr_crypto::ct::last_nonzero(buf).ok_or(Error::UnexpectedMessage)?;
+            straumr_crypto::ct::last_nonzero(buf).ok_or(RecordRule::NoContentType)?;
         let content_type = ContentType::from_u8(content_type_byte);
         Ok((content_type, end))
     }
@@ -368,7 +366,7 @@ mod tests {
             if size == 16385 {
                 assert_eq!(result, Ok((ContentType::ApplicationData, alloc::vec![42])));
             } else {
-                assert_eq!(result, Err(Error::RecordOverflow));
+                assert_eq!(result, Err(RecordRule::InnerPlaintextLength.into()));
             }
             assert_eq!(reader.seq(), 1, "both are authentic and use their number");
         }
@@ -424,7 +422,7 @@ mod tests {
         let mut short = [0; AEAD_TAG_LEN - 1];
         assert_eq!(
             reader.decrypt_in_place(&header, &mut short),
-            Err(Error::Decode)
+            Err(RecordRule::ShortProtected.into())
         );
 
         reader.set_seq_for_test(7);
@@ -535,7 +533,7 @@ mod tests {
             inner.extend_from_slice(&tag.0);
             let mut reader = RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, &secret);
             let refused = reader.decrypt(&header, &inner).unwrap_err();
-            assert_eq!(refused, Error::UnexpectedMessage, "{len}");
+            assert_eq!(refused, RecordRule::NoContentType.into(), "{len}");
             assert_eq!(
                 refused.alert(),
                 crate::tls::AlertDescription::UnexpectedMessage

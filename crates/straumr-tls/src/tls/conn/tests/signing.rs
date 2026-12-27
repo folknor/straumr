@@ -72,10 +72,12 @@ fn tls12_server_polices_the_certificate_verify_scheme() {
     let wrong = Error::PeerSignatureInvalid(crate::x509::Error::Ec(
         straumr_crypto::ec::Error::Verification,
     ));
+    const VERIFY: Message = Message::CertificateVerify;
+    let unoffered = Error::from(ProtocolFault::UnofferedScheme(VERIFY));
     let cases: [(u16, bool, Error); 4] = [
-        (0x0905, false, Error::IllegalParameter),
-        (0x0807, false, Error::IllegalParameter),
-        (0x0804, false, Error::PeerMisbehaved),
+        (0x0905, false, unoffered.clone()),
+        (0x0807, false, unoffered),
+        (0x0804, false, ProtocolFault::SchemeKey(VERIFY).into()),
         (0x0503, true, wrong),
     ];
     for (scheme, tamper, expected) in cases {
@@ -211,13 +213,26 @@ fn tls12_tells_a_broken_message_from_a_broken_signature() {
     let invalid = Error::PeerSignatureInvalid(X509Error::Ec(straumr_crypto::ec::Error::Der(
         straumr_crypto::der::Error::Truncated,
     )));
-    let cases: [(&[u8], Error, u8); 4] = [
-        (&[0, 0], invalid.clone(), 51),
-        (&[0, 1, 0x30], invalid, 51),
-        (&[0, 1], Error::Decode, 50),
-        (&[0, 0, 1], Error::Decode, 50),
-    ];
     for by_server in [true, false] {
+        let from = if by_server {
+            Message::ServerKeyExchange
+        } else {
+            Message::CertificateVerify
+        };
+        let cases: [(&[u8], Error, u8); 4] = [
+            (&[0, 0], invalid.clone(), 51),
+            (&[0, 1, 0x30], invalid.clone(), 51),
+            (
+                &[0, 1],
+                from.field(Field::Signature).breaks(FormRule::Short),
+                50,
+            ),
+            (
+                &[0, 0, 1],
+                from.field(Field::Body).breaks(FormRule::Trailing),
+                50,
+            ),
+        ];
         for (vector, expected, alert) in &cases {
             let (server_config, server_cert_der) = ecdsa_server12();
             let (client_cert_der, client_key) = p384_client_cert(b"vectors");

@@ -42,8 +42,7 @@ use crate::tls::codec::handshake12::{
 };
 use crate::tls::codec::{
     CertificateFormat, CertificateList, CertificateVerify, CipherSuite, ClientHello, ExtensionType,
-    Finished, NamedGroup, Random, ReadCursor, ServerHello, SignatureScheme, hs_type,
-    read_handshake,
+    Finished, NamedGroup, Random, ServerHello, SignatureScheme, hs_type, read_handshake,
 };
 use crate::tls::crypto::aead12::RecordCrypter12;
 #[cfg(test)]
@@ -62,7 +61,11 @@ use crate::tls::crypto::sign::key_fits_ecdhe_ecdsa;
 use crate::tls::ReferenceName;
 use crate::tls::crypto::{Transcript, verify_signature};
 use crate::tls::plan::ClientPlan;
-use crate::tls::{Alert, AlertDescription, ContentType, Error, ProtocolVersion};
+use crate::tls::{
+    Alert, AlertDescription, ContentType, Due, Error, ExtensionRule, FormRule,
+    HandshakeField as Field, HandshakeMessage as Message, ProtocolFault as Fault, ProtocolVersion,
+    VersionFault,
+};
 #[cfg(test)]
 use crate::tls::{RootCertStore, Versions};
 #[cfg(test)]
@@ -194,7 +197,7 @@ impl Ephemerals {
     fn agree(&self, group: NamedGroup, peer: &[u8]) -> Result<(Premaster, Vec<u8>), Error> {
         let key = self.0.iter().find(|(g, _)| *g == group);
         let (_, key) = key.ok_or(Error::InappropriateState)?;
-        Ok((key.agree(peer)?, key.share()))
+        Ok((key.agree(peer, Message::ServerKeyExchange)?, key.share()))
     }
 }
 
@@ -801,17 +804,17 @@ impl Engine12 for ClientConnection12 {
 
 impl ClientConnection12 {
     fn handle_handshake(&mut self, msg: &[u8]) -> Result<(), Error> {
-        let mut c = ReadCursor::new(msg);
-        let (msg_type, body) = read_handshake(&mut c)?;
+        let (msg_type, body) = read_handshake(msg)?;
 
         // RFC 5246 §7.4.1.1 excludes HelloRequest from the transcript.
         if matches!(self.state, State::Closed(_)) {
-            return Err(Error::UnexpectedMessage);
+            return Err(Fault::AfterEnd(Message::of(msg_type)).into());
         }
         if msg_type == hs_type::HELLO_REQUEST {
             // `struct { } HelloRequest`: a non-empty body is malformed.
             if !body.is_empty() {
-                return Err(Error::Decode);
+                let place = Message::HelloRequest.field(Field::Body);
+                return Err(place.breaks(FormRule::NotEmpty));
             }
             if self.state != State::Connected {
                 return Ok(());
@@ -833,14 +836,15 @@ impl ClientConnection12 {
             State::WaitServerKeyExchange => self.on_server_key_exchange(msg_type, body, msg),
             State::WaitServerHelloDone => self.on_server_hello_done(msg_type, body, msg),
             State::WaitServerFinished => self.on_server_finished(msg_type, body),
-            State::Connected => Err(Error::UnexpectedMessage),
-            State::Closed(_) => Err(Error::UnexpectedMessage),
+            State::Connected => Err(Fault::AfterFinished(Message::of(msg_type)).into()),
+            State::Closed(_) => Err(Fault::AfterEnd(Message::of(msg_type)).into()),
         }
     }
 
     fn on_server_hello(&mut self, msg_type: u8, body: &[u8], raw: &[u8]) -> Result<(), Error> {
+        const THIS: Message = Message::ServerHello;
         if msg_type != hs_type::SERVER_HELLO {
-            return Err(Error::UnexpectedMessage);
+            return Err(Fault::OutOfTurn(Message::of(msg_type), Due::ServerHello).into());
         }
         let sh = ServerHello::decode(body)?;
 
@@ -848,39 +852,34 @@ impl ClientConnection12 {
         // via the `supported_versions` extension. If we see that, the server
         // thinks it's doing 1.3 - bail.
         if ext::find(&sh.extensions, ExtensionType::SUPPORTED_VERSIONS).is_some() {
-            return Err(Error::UnsupportedVersion);
+            return Err(VersionFault::ServerHello12Extension.into());
         }
 
         // Only extensions legal in a TLS 1.2 ServerHello that this client
         // offers (RFC 5246 §7.4.1.4). EMS and record limits are checked
         // against the actual offer below, including after a version handoff.
+        let unasked = |ty| Err(Fault::Extension(THIS, ty, ExtensionRule::Unasked).into());
         for (ty, data) in &sh.extensions {
             match *ty {
                 ExtensionType::EC_POINT_FORMATS => {
-                    if !ext::parse_ec_point_formats(data)?.contains(&0) {
-                        return Err(Error::IllegalParameter);
-                    }
+                    ext::check_ec_point_formats(data, THIS)?;
                 }
                 ExtensionType::SERVER_NAME => {
                     if super::common::sni_host_name(self.server_name.as_ref()).is_none() {
-                        return Err(Error::UnsupportedExtension);
+                        return unasked(*ty);
                     }
-                    if !data.is_empty() {
-                        return Err(Error::Decode);
-                    }
+                    ext::check_empty(data, THIS, *ty)?;
                 }
-                ExtensionType::STATUS_REQUEST if !self.offered_ocsp => {
-                    return Err(Error::UnsupportedExtension);
-                }
+                ExtensionType::STATUS_REQUEST if !self.offered_ocsp => return unasked(*ty),
                 ExtensionType::ALPN if self.config.common.alpn_protocols.is_empty() => {
-                    return Err(Error::UnsupportedExtension);
+                    return unasked(*ty);
                 }
                 ExtensionType::ALPN
                 | ExtensionType::EXTENDED_MASTER_SECRET
                 | ExtensionType::RENEGOTIATION_INFO
                 | ExtensionType::RECORD_SIZE_LIMIT
                 | ExtensionType::STATUS_REQUEST => (),
-                _ => return Err(Error::UnsupportedExtension),
+                _ => return Err(Fault::Extension(THIS, *ty, ExtensionRule::NotOfTls12).into()),
             }
         }
 
@@ -891,44 +890,39 @@ impl ClientConnection12 {
             .offered_suites
             .iter()
             .find(|id| id.params().suite == sh.cipher_suite)
-            .ok_or(Error::IllegalParameter)?
+            .ok_or(Fault::UnofferedSuite12)?
             .params();
 
         // RFC 5746 §3.4: if the client included `renegotiation_info` (which
         // we always do), the server MUST echo it with an empty body in SH.
         let reneg = ext::find(&sh.extensions, ExtensionType::RENEGOTIATION_INFO)
-            .ok_or(Error::HandshakeFailure)?;
-        let inner = ext::parse_renegotiation_info(reneg)?;
-        if !inner.is_empty() {
-            return Err(Error::HandshakeFailure);
-        }
+            .ok_or(Fault::NoSecureRenegotiation)?;
+        ext::check_renegotiation_info(reneg, THIS)?;
 
         let alpn = ext::find(&sh.extensions, ExtensionType::ALPN)
-            .map(|body| super::common::check_alpn(body, &self.config.common.alpn_protocols))
+            .map(|body| super::common::check_alpn(body, &self.config.common.alpn_protocols, THIS))
             .transpose()?;
         // Optional record_size_limit echo (RFC 8449): the server's value
         // bounds what we send; the value we offered now binds what the server
         // sends under the keys this handshake establishes. An echo we never
         // solicited is an unsupported extension (RFC 5246 §7.4.1.4).
         if let Some(rsl) = ext::find(&sh.extensions, ExtensionType::RECORD_SIZE_LIMIT) {
-            let limit = ext::parse_record_size_limit(rsl)?;
-            let ours = self
-                .config
-                .common
-                .record_size_limit
-                .ok_or(Error::UnsupportedExtension)?;
+            let limit = ext::parse_record_size_limit(rsl, THIS)?;
+            let Some(ours) = self.config.common.record_size_limit else {
+                return unasked(ExtensionType::RECORD_SIZE_LIMIT);
+            };
             self.rec.peer_record_size_limit = Some(limit);
             self.rec.inbound_record_size_limit = Some(ours);
         }
         // RFC 6066 §8: only a server that echoes an empty `status_request`
         // here may send a `CertificateStatus` right after `Certificate`.
         if let Some(sr_body) = ext::find(&sh.extensions, ExtensionType::STATUS_REQUEST) {
-            ext::parse_status_request_sh_ack(sr_body)?;
+            ext::check_empty(sr_body, THIS, ExtensionType::STATUS_REQUEST)?;
             self.server_echoed_ocsp_staple = true;
         }
         // Both ClientHello builders offer EMS. Validate the empty echo (RFC 7627 §5.1).
         if let Some(ems_body) = ext::find(&sh.extensions, ExtensionType::EXTENDED_MASTER_SECRET) {
-            ext::parse_extended_master_secret(ems_body)?;
+            ext::check_empty(ems_body, THIS, ExtensionType::EXTENDED_MASTER_SECRET)?;
             self.ems_negotiated = true;
         } else {
             self.ems_negotiated = false;
@@ -959,7 +953,7 @@ impl ClientConnection12 {
 
     fn on_certificate(&mut self, msg_type: u8, body: &[u8], raw: &[u8]) -> Result<(), Error> {
         if msg_type != hs_type::CERTIFICATE {
-            return Err(Error::UnexpectedMessage);
+            return Err(Fault::OutOfTurn(Message::of(msg_type), Due::Certificate).into());
         }
         // Kept unjudged. The chain, the staple that may follow and the
         // caller's verifier are judged together at `ServerKeyExchange`, whose
@@ -998,13 +992,22 @@ impl ClientConnection12 {
         raw: &[u8],
     ) -> Result<(), Error> {
         self.state = State::WaitServerKeyExchange;
-        if msg_type != hs_type::CERTIFICATE_STATUS {
+        match msg_type {
+            hs_type::CERTIFICATE_STATUS => {}
             // RFC 6066 §8: a server "MAY also choose not to send a
             // CertificateStatus message, even if [it] has sent a
             // status_request extension in the server hello message".
-            return self.on_server_key_exchange(msg_type, body, raw);
+            hs_type::SERVER_KEY_EXCHANGE => {
+                return self.on_server_key_exchange(msg_type, body, raw);
+            }
+            _ => {
+                return Err(
+                    Fault::OutOfTurn(Message::of(msg_type), Due::StatusOrKeyExchange).into(),
+                );
+            }
         }
-        self.peer_ocsp_response = Some(ext::parse_certificate_status(body)?);
+        let whole = Message::CertificateStatus.field(Field::Body);
+        self.peer_ocsp_response = Some(ext::parse_certificate_status(body, whole)?);
         self.transcript.update(raw);
         Ok(())
     }
@@ -1018,13 +1021,13 @@ impl ClientConnection12 {
         raw: &[u8],
     ) -> Result<(), Error> {
         if msg_type != hs_type::SERVER_KEY_EXCHANGE {
-            return Err(Error::UnexpectedMessage);
+            return Err(Fault::OutOfTurn(Message::of(msg_type), Due::ServerKeyExchange).into());
         }
         let ske = ServerKeyExchange::decode(body)?;
 
         // Group must be one we offered.
         if !self.offered_groups.contains(&ske.group) {
-            return Err(Error::IllegalParameter);
+            return Err(Fault::UnofferedGroup12.into());
         }
         // RFC 5246 §7.4.3: the signature's (hash, signature) pair "MUST be
         // one of those present in the signature_algorithms extension" of our
@@ -1032,7 +1035,7 @@ impl ClientConnection12 {
         // scheme it was not offered is choosing our verifier for us:
         // `illegal_parameter`.
         if !self.offered_sig_schemes.contains(&ske.scheme) {
-            return Err(Error::IllegalParameter);
+            return Err(Fault::UnofferedScheme(Message::ServerKeyExchange).into());
         }
 
         let hello = self.session.negotiated()?;
@@ -1053,14 +1056,14 @@ impl ClientConnection12 {
                     .sig_kind
                     .is_some_and(|kind| key_matches_sig_kind(key, kind))
                 {
-                    return Err(Error::HandshakeFailure);
+                    return Err(Fault::CertificateSuite.into());
                 }
                 match key {
                     // Not a lack of common ground: the server saw our groups.
                     AnyPublicKey::Ecdsa(key)
                         if !admits_signing_curve(&self.offered_groups, key.curve()) =>
                     {
-                        Err(Error::HandshakeFailure)
+                        Err(Fault::CertificateCurve.into())
                     }
                     // The groups limit no other kind.
                     AnyPublicKey::Ecdsa(_)
@@ -1082,6 +1085,7 @@ impl ClientConnection12 {
         );
         verify_signature(
             ProtocolVersion::TLSv1_2,
+            Message::ServerKeyExchange,
             ske.scheme,
             &leaf_key,
             &msg,
@@ -1107,7 +1111,7 @@ impl ClientConnection12 {
             // server could grow our heap 1:1 with what it sends,
             // indefinitely.
             if self.cert_request_received {
-                return Err(Error::UnexpectedMessage);
+                return Err(Fault::Repeated(Message::CertificateRequest).into());
             }
             let cr = CertificateRequest12::decode(body)?;
             self.cert_request_received = true;
@@ -1116,7 +1120,12 @@ impl ClientConnection12 {
             return Ok(());
         }
         if msg_type != hs_type::SERVER_HELLO_DONE {
-            return Err(Error::UnexpectedMessage);
+            let due = if self.cert_request_received {
+                Due::ServerHelloDone
+            } else {
+                Due::HelloDoneOrRequest
+            };
+            return Err(Fault::OutOfTurn(Message::of(msg_type), due).into());
         }
         let _ = ServerHelloDone::decode(body)?;
         self.transcript.update(raw);
@@ -1280,11 +1289,11 @@ impl ClientConnection12 {
 
     fn on_server_finished(&mut self, msg_type: u8, body: &[u8]) -> Result<(), Error> {
         if msg_type != hs_type::FINISHED {
-            return Err(Error::UnexpectedMessage);
+            return Err(Fault::OutOfTurn(Message::of(msg_type), Due::Finished).into());
         }
         let body = Finished::decode_tls12(body)?;
         if !self.rec.peer_keys_active() {
-            return Err(Error::UnexpectedMessage);
+            return Err(Fault::FinishedBeforeChange.into());
         }
         let (hello, master) = self.session.keyed()?;
         let suite = hello.suite;
@@ -1318,6 +1327,11 @@ mod tests {
     use super::*;
     use crate::tls::conn::{host, loopback};
     use crate::tls::refusal::expect::*;
+    use crate::tls::{ProtocolFault, RecordRule};
+
+    fn extension(ty: ExtensionType, rule: ExtensionRule) -> Error {
+        ProtocolFault::Extension(Message::ServerHello, ty, rule).into()
+    }
 
     #[test]
     fn generates_only_offered_ephemerals() {
@@ -1367,9 +1381,8 @@ mod tests {
         assert_eq!(rec.content_type, ContentType::Handshake);
         assert_eq!(rec.len, out.len());
 
-        let mut cur = ReadCursor::new(rec.fragment);
-        assert_eq!(cur.u8().unwrap(), hs_type::CLIENT_HELLO);
-        let body = cur.vec_u24().unwrap();
+        let (kind, body) = read_handshake(rec.fragment).unwrap();
+        assert_eq!(kind, hs_type::CLIENT_HELLO);
         let ch = ClientHello::decode(body).unwrap();
 
         // Six AEAD-ECDHE suites, in this CPU's default order.
@@ -1500,9 +1513,46 @@ mod tests {
         ));
         assert_eq!(
             client.process_new_packets(),
-            Err(Error::UnsupportedExtension)
+            Err(extension(ExtensionType::ALPN, ExtensionRule::Unasked))
         );
         assert_eq!(client.alpn_protocol(), None);
+    }
+
+    /// Nor does it take a `record_size_limit` that it did not offer. That is the one extension
+    /// whose contents are read first, so one that is also malformed is `decode_error`.
+    #[test]
+    fn client12_reads_an_unasked_record_size_limit_first() {
+        const LIMIT: ExtensionType = ExtensionType::RECORD_SIZE_LIMIT;
+        for (body, expected, code) in [
+            (&[1, 0][..], extension(LIMIT, ExtensionRule::Unasked), 110),
+            (
+                &[1],
+                Message::ServerHello
+                    .extension(LIMIT)
+                    .breaks(FormRule::Short),
+                50,
+            ),
+            (
+                &[0, 63],
+                ProtocolFault::RecordSizeLimit(Message::ServerHello).into(),
+                47,
+            ),
+        ] {
+            let mut rng = crate::test_util::drbg(b"limit12-unasked", b"nonce");
+            let config = ClientConfig12::trusting(RootCertStore::new());
+            let mut client = ClientConnection12::new(config, loopback(), &mut rng).unwrap();
+            client.read_tls(&synth_sh_record(
+                CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+                alloc::vec![
+                    ext::renegotiation_info_empty(),
+                    ext::extended_master_secret_empty(),
+                    (LIMIT, body.to_vec()),
+                ],
+            ));
+            let error = client.process_new_packets().unwrap_err();
+            assert_eq!(error, expected);
+            assert_eq!(error.alert().as_u8(), code);
+        }
     }
 
     /// A peer that claims a giant handshake-message length and then dribbles
@@ -1557,7 +1607,7 @@ mod tests {
     }
 
     /// A ServerHello picking an unsupported cipher suite is rejected with
-    /// `IllegalParameter`.
+    /// `illegal_parameter`.
     #[test]
     fn client12_rejects_unknown_suite() {
         let mut rng = crate::test_util::drbg(b"c12-bad-suite", b"nonce");
@@ -1574,10 +1624,10 @@ mod tests {
         let exts = alloc::vec![(ExtensionType::RENEGOTIATION_INFO, alloc::vec![0u8])];
         let sh = synth_sh_record(CipherSuite(0xFEFE), exts);
         c.read_tls(&sh);
-        assert!(matches!(
+        assert_eq!(
             c.process_new_packets(),
-            Err(Error::IllegalParameter)
-        ));
+            Err(ProtocolFault::UnofferedSuite12.into())
+        );
     }
 
     /// RFC 5746 §3.4: a ServerHello missing `renegotiation_info` is rejected.
@@ -1599,16 +1649,16 @@ mod tests {
             Vec::new(),
         );
         c.read_tls(&sh);
-        assert!(matches!(
+        assert_eq!(
             c.process_new_packets(),
-            Err(Error::HandshakeFailure)
-        ));
+            Err(ProtocolFault::NoSecureRenegotiation.into())
+        );
     }
 
     /// RFC 7627 §5.3: when `require_ems = true` (the
     /// default) and the client offered EMS (always, per RFC 7627 §5.1),
     /// a ServerHello that omits the `extended_master_secret` echo is
-    /// rejected with `HandshakeFailure`. Without EMS the master secret
+    /// rejected with `handshake_failure`. Without EMS the master secret
     /// is not bound to the handshake transcript, opening the
     /// triple-handshake family of cross-protocol attacks.
     #[test]
@@ -1634,10 +1684,7 @@ mod tests {
     }
 
     /// With `with_require_ems(false)` the client accepts
-    /// a legacy server that doesn't echo EMS - the SH parses past the
-    /// EMS check and fails later for unrelated reasons (no Certificate
-    /// emitted, etc.). We assert only that the SH itself is accepted by
-    /// not returning `HandshakeFailure` at the SH-processing stage.
+    /// a legacy server that doesn't echo EMS, and waits for its Certificate.
     #[test]
     fn client12_accepts_no_ems_when_requirement_disabled() {
         let mut rng = crate::test_util::drbg(b"c12-noems-opt", b"nonce");
@@ -1653,16 +1700,8 @@ mod tests {
         let exts = alloc::vec![(ExtensionType::RENEGOTIATION_INFO, alloc::vec![0u8])];
         let sh = synth_sh_record(CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, exts);
         c.read_tls(&sh);
-        // process_new_packets may return Ok (waiting for more) or any
-        // non-EMS error - but NOT HandshakeFailure on the EMS path.
-        let r = c.process_new_packets();
-        assert!(
-            !matches!(
-                r,
-                Err(Error::ExtendedMasterSecretRequired | Error::HandshakeFailure)
-            ),
-            "EMS opt-out should not trigger HandshakeFailure, got {r:?}"
-        );
+        assert_eq!(c.process_new_packets(), Ok(()));
+        assert_eq!(c.state, State::WaitCertificate);
     }
 
     /// A ServerHello selecting TLS 1.3 via `supported_versions` from a 1.2
@@ -1688,10 +1727,10 @@ mod tests {
         ];
         let sh = synth_sh_record(CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, exts);
         c.read_tls(&sh);
-        assert!(matches!(
+        assert_eq!(
             c.process_new_packets(),
-            Err(Error::UnsupportedVersion)
-        ));
+            Err(VersionFault::ServerHello12Extension.into())
+        );
     }
 
     /// RFC 5246 §6.2.1: a zero-length plaintext Handshake fragment must be
@@ -1717,10 +1756,10 @@ mod tests {
         )
         .unwrap();
         c.read_tls(&rec);
-        assert!(matches!(
+        assert_eq!(
             c.process_new_packets(),
-            Err(Error::UnexpectedMessage)
-        ));
+            Err(RecordRule::EmptyHandshake.into())
+        );
     }
 
     /// The inbound buffer is compacted once per `process_new_packets` call,
@@ -1807,9 +1846,40 @@ mod tests {
     /// RFC 5246 §7.4.9: the server's Finished arrives under the new cipher
     /// spec. A plaintext Finished - no ChangeCipherSpec, so no read crypter
     /// installed - must be refused outright (`unexpected_message`), not run
-    /// through the verify_data comparison as if it could complete.
+    /// through the verify_data comparison as if it could complete. One that has
+    /// not even the length of a Finished is `decode_error` for that.
     #[test]
     fn client12_rejects_server_finished_without_change_cipher_spec() {
+        let length = Message::Finished
+            .field(Field::Body)
+            .breaks(FormRule::Length);
+        plaintext_finished(12, &ProtocolFault::FinishedBeforeChange.into(), 10);
+        plaintext_finished(11, &length, 50);
+    }
+
+    /// What could have come instead depends on what came before.
+    #[test]
+    fn client12_names_the_message_that_was_due() {
+        let mut rng = crate::test_util::drbg(b"c12-due", b"nonce");
+        let config = ClientConfig12::trusting(RootCertStore::new());
+        let mut c = ClientConnection12::new(config, host("example.com"), &mut rng).unwrap();
+        let early = |due| Err(ProtocolFault::OutOfTurn(Message::Finished, due).into());
+        assert_eq!(
+            c.on_certificate_status(hs_type::FINISHED, &[], &[]),
+            early(Due::StatusOrKeyExchange)
+        );
+        assert_eq!(
+            c.on_server_hello_done(hs_type::FINISHED, &[], &[]),
+            early(Due::HelloDoneOrRequest)
+        );
+        c.cert_request_received = true;
+        assert_eq!(
+            c.on_server_hello_done(hs_type::FINISHED, &[], &[]),
+            early(Due::ServerHelloDone)
+        );
+    }
+
+    fn plaintext_finished(len: u8, expected: &Error, code: u8) {
         use crate::tls::codec::write_record;
         let mut rng = crate::test_util::drbg(b"c12-finished-no-ccs", b"nonce");
         let mut c = ClientConnection12::new(
@@ -1827,8 +1897,8 @@ mod tests {
         c.transcript.set_alg(suite.hash);
         assert!(!c.rec.peer_keys_active());
 
-        let mut msg = alloc::vec![hs_type::FINISHED, 0, 0, 12];
-        msg.extend_from_slice(&[0u8; 12]);
+        let mut msg = alloc::vec![hs_type::FINISHED, 0, 0, len];
+        msg.resize(4 + usize::from(len), 0);
         let mut rec = Vec::new();
         write_record(
             &mut rec,
@@ -1838,10 +1908,9 @@ mod tests {
         )
         .unwrap();
         c.read_tls(&rec);
-        assert!(matches!(
-            c.process_new_packets(),
-            Err(Error::UnexpectedMessage)
-        ));
+        let error = c.process_new_packets().unwrap_err();
+        assert_eq!(&error, expected);
+        assert_eq!(error.alert().as_u8(), code);
         assert!(!c.is_handshake_complete());
     }
 
@@ -1868,7 +1937,13 @@ mod tests {
                 (ExtensionType::SESSION_TICKET, Vec::new()),
             ],
         ));
-        assert_eq!(c.process_new_packets(), Err(Error::UnsupportedExtension));
+        assert_eq!(
+            c.process_new_packets(),
+            Err(extension(
+                ExtensionType::SESSION_TICKET,
+                ExtensionRule::NotOfTls12
+            ))
+        );
 
         let mut c = start();
         c.state = State::WaitServerFinished;
@@ -1890,7 +1965,8 @@ mod tests {
         )
         .unwrap();
         c.read_tls(&rec);
-        assert_eq!(c.process_new_packets(), Err(Error::UnexpectedMessage));
+        let ticket = ProtocolFault::OutOfTurn(Message::NewSessionTicket, Due::Finished);
+        assert_eq!(c.process_new_packets(), Err(ticket.into()));
     }
 
     /// The TLS 1.2 counterpart of the TLS 1.3 check: with a clock that has no

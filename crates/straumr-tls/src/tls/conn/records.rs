@@ -1,6 +1,6 @@
 //! Shared record buffers, receive budgets and handshake framing.
 use crate::tls::{
-    Error,
+    Due, Error, HandshakeMessage, ProtocolFault,
     codec::{HANDSHAKE_HEADER_LEN, handshake_len, hs_type},
     limits::{
         MAX_EMPTY_RECORDS, MAX_HANDSHAKE_REASSEMBLY, MAX_PENDING_OUTPUT, MAX_PENDING_PLAINTEXT,
@@ -203,7 +203,8 @@ impl HandshakeReassembly {
             let end = match handshake_len(&self.bytes)? {
                 None => HANDSHAKE_HEADER_LEN,
                 Some(_) if self.bytes[0] != hs_type::CLIENT_HELLO => {
-                    return Err(Error::UnexpectedMessage);
+                    let got = HandshakeMessage::of(self.bytes[0]);
+                    return Err(ProtocolFault::OutOfTurn(got, Due::ClientHello).into());
                 }
                 Some(total) => total,
             };

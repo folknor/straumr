@@ -5,8 +5,8 @@ use super::options::*;
 use crate::tls::Identity;
 use crate::tls::refusal::expect::*;
 use crate::tls::{
-    CertificatePolicy, ClientConfigBuilder, Connection, Error, ProtocolVersion, RootCertStore,
-    ServerConfig, SigningKey,
+    CertificatePolicy, ClientConfigBuilder, Connection, Error, ExtensionRule, ExtensionType,
+    HandshakeMessage, ProtocolFault, ProtocolVersion, RootCertStore, ServerConfig, SigningKey,
 };
 use crate::x509::{
     CertSigner, Certificate, DistinguishedName, Extension, GeneralName, OcspError,
@@ -432,10 +432,18 @@ fn a_client_with_nothing_but_pins_asks_for_no_responses() {
         }
     }
     // A server that sends one all the same.
+    let refusal = |message| {
+        let status = ExtensionType::STATUS_REQUEST;
+        Error::from(ProtocolFault::Extension(
+            message,
+            status,
+            ExtensionRule::Unasked,
+        ))
+    };
     let unasked = server(vec![der.clone()], &key, vec![Some(staple.clone())]);
     assert_eq!(
         connect(client(&pins), &unasked).0,
-        Err(Error::UnsupportedExtension)
+        Err(refusal(HandshakeMessage::Certificate))
     );
     // The TLS 1.2 one answers the hello of somebody who did ask.
     let v12 = ProtocolVersion::TLSv1_2;
@@ -454,7 +462,7 @@ fn a_client_with_nothing_but_pins_asks_for_no_responses() {
     let mut server = Connection::server(&config);
     server.feed(&asking).unwrap();
     let answer = quiet.feed(&server.pop());
-    assert_eq!(answer, Err(Error::UnsupportedExtension));
+    assert_eq!(answer, Err(refusal(HandshakeMessage::ServerHello)));
 }
 
 /// One that was asked for still has to satisfy (RFC 6066 section 8), so it takes a

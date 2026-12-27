@@ -10,9 +10,10 @@
 use crate::signature_registry::{
     SignaturePolicy, Use, find_by_id, find_by_tls_scheme, operation, rsa_fits,
 };
-use crate::tls::Error;
 use crate::tls::codec::SignatureScheme;
-use crate::tls::{ProtocolVersion, SigningKey};
+use crate::tls::{
+    Error, HandshakeMessage, InternalFault, ProtocolFault, ProtocolVersion, SigningKey,
+};
 use crate::x509::{Certificate, Error as X509Error};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -353,8 +354,9 @@ pub(crate) fn sign_client_certificate_verify(
 /// the signature of a TLS 1.2 `ServerKeyExchange`. What `scheme` stands for in
 /// `version` is for [`find_by_tls_scheme`] to say, as for the offer.
 ///
-/// * [`Error::PeerMisbehaved`] (`illegal_parameter`): the version does not define the
-///   scheme, nothing here verifies it, or it does not fit the key. That includes
+/// * [`ProtocolFault::SchemeVersion`] (`illegal_parameter`): the version does not define the
+///   scheme, or nothing here verifies it.
+/// * [`ProtocolFault::SchemeKey`] (`illegal_parameter`): it does not fit the key. That includes
 ///   the form of an RSA key: `rsa_pss_rsae_*` is only for one certified as
 ///   `rsaEncryption`, `rsa_pss_pss_*` for one certified as `id-RSASSA-PSS`.
 /// * [`Error::DisallowedSignature`]: `policy` permits this algorithm not at all, or
@@ -363,23 +365,30 @@ pub(crate) fn sign_client_certificate_verify(
 ///   it is malformed or another one (RFC 5246 §7.2.2, RFC 8446 §4.4.3). To the
 ///   message it is an opaque vector, and that has been decoded when it gets here, so
 ///   nothing is a `decode_error` any more. The source tells the two apart.
+///
+/// `signed` is the message that has the signature.
 pub(crate) fn verify_signature(
     version: ProtocolVersion,
+    signed: HandshakeMessage,
     scheme: SignatureScheme,
     key: &AnyPublicKey,
     message: &[u8],
     signature: &[u8],
     policy: &SignaturePolicy,
 ) -> Result<(), Error> {
-    let algorithm = find_by_tls_scheme(version, Use::Handshake, scheme)
-        .and_then(|algo| operation(Use::Handshake, algo.id(), key))
-        .ok_or(Error::PeerMisbehaved)?;
+    let algo = find_by_tls_scheme(version, Use::Handshake, scheme)
+        .ok_or(ProtocolFault::SchemeVersion(signed))?;
+    let algorithm =
+        operation(Use::Handshake, algo.id(), key).ok_or(ProtocolFault::SchemeKey(signed))?;
     if policy.check(Use::Handshake, algorithm, key).is_err() {
         return Err(Error::DisallowedSignature { scheme, algorithm });
     }
     match find_by_id(algorithm).verify(key, message, signature) {
         Ok(()) => Ok(()),
-        Err(X509Error::UnsupportedAlgorithm) => Err(Error::PeerMisbehaved),
+        // `operation` has found the key to fit, by the same rule.
+        Err(X509Error::UnsupportedAlgorithm) => {
+            Err(Error::Internal(InternalFault::SchemeWithoutVerifier))
+        }
         Err(cause) => Err(Error::PeerSignatureInvalid(cause)),
     }
 }
@@ -400,6 +409,7 @@ mod tests {
 
     const TLS12: ProtocolVersion = ProtocolVersion::TLSv1_2;
     const TLS13: ProtocolVersion = ProtocolVersion::TLSv1_3;
+    const SIGNED: HandshakeMessage = HandshakeMessage::CertificateVerify;
 
     #[test]
     fn rsa_signing_keeps_the_local_cause() {
@@ -477,6 +487,7 @@ mod tests {
             assert!(
                 verify_signature(
                     TLS12,
+                    SIGNED,
                     SignatureScheme::ECDSA_SECP256R1_SHA256,
                     &key,
                     msg,
@@ -488,13 +499,14 @@ mod tests {
             assert!(matches!(
                 verify_signature(
                     TLS13,
+                    SIGNED,
                     SignatureScheme::ECDSA_SECP256R1_SHA256,
                     &key,
                     msg,
                     &sig,
                     &policy
                 ),
-                Err(Error::PeerMisbehaved)
+                Err(Error::Protocol(ProtocolFault::SchemeKey(SIGNED)))
             ));
             // The hash is still the scheme's: SHA-384 over the same bytes
             // does not verify as (sha256, ecdsa).
@@ -502,6 +514,7 @@ mod tests {
             assert!(
                 verify_signature(
                     TLS12,
+                    SIGNED,
                     SignatureScheme::ECDSA_SECP256R1_SHA256,
                     &key,
                     msg,
@@ -584,12 +597,12 @@ mod tests {
                 "the policy must permit {}",
                 algo.id()
             );
-            verify_signature(TLS13, scheme, pk, &content, &sig, &policy)
+            verify_signature(TLS13, SIGNED, scheme, pk, &content, &sig, &policy)
                 .unwrap_or_else(|e| panic!("{}: {e:?}", algo.id()));
             // Wrong content: a bad signature, never a decode/misbehaviour error.
             let other = certificate_verify_content(false, &[0x5a; 32]);
             assert!(matches!(
-                verify_signature(TLS13, scheme, pk, &other, &sig, &policy),
+                verify_signature(TLS13, SIGNED, scheme, pk, &other, &sig, &policy),
                 Err(Error::PeerSignatureInvalid(_))
             ));
             // Every other case's key must be rejected as a key/scheme
@@ -603,7 +616,8 @@ mod tests {
                 );
                 if other_scheme != want_scheme && !(unrestricted_pss && scheme.is_rsa_pss_pss()) {
                     assert!(
-                        verify_signature(TLS13, scheme, other_pk, &content, &sig, &policy).is_err(),
+                        verify_signature(TLS13, SIGNED, scheme, other_pk, &content, &sig, &policy)
+                            .is_err(),
                         "{} accepted a signature under a {other_scheme:?} key",
                         algo.id()
                     );
@@ -618,7 +632,7 @@ mod tests {
     /// `id-RSASSA-PSS` - and a restricted PSS key only under its digest.
     /// The signatures themselves are identical PSS signatures (the same
     /// bytes verify under both families' matching key form), so the family
-    /// check is what separates them, as `PeerMisbehaved`.
+    /// check is what separates them, as `SchemeKey`.
     #[test]
     fn rsa_pss_scheme_families_are_tied_to_the_spki_form() {
         use straumr_crypto::keys::PssRestriction;
@@ -670,20 +684,20 @@ mod tests {
             }
             // One PSS signature serves both code points; the key form decides.
             let sig = sign_rsa_pss(&rsa, rsae, &content, &mut rng).unwrap();
-            verify_signature(TLS13, rsae, &rsae_key, &content, &sig, &policy).unwrap();
-            verify_signature(TLS13, pss, &pss_any, &content, &sig, &policy).unwrap();
-            verify_signature(TLS13, pss, &pss_for(hash), &content, &sig, &policy).unwrap();
+            verify_signature(TLS13, SIGNED, rsae, &rsae_key, &content, &sig, &policy).unwrap();
+            verify_signature(TLS13, SIGNED, pss, &pss_any, &content, &sig, &policy).unwrap();
+            verify_signature(TLS13, SIGNED, pss, &pss_for(hash), &content, &sig, &policy).unwrap();
             assert!(matches!(
-                verify_signature(TLS13, rsae, &pss_any, &content, &sig, &policy),
-                Err(Error::PeerMisbehaved)
+                verify_signature(TLS13, SIGNED, rsae, &pss_any, &content, &sig, &policy),
+                Err(Error::Protocol(ProtocolFault::SchemeKey(SIGNED)))
             ));
             assert!(matches!(
-                verify_signature(TLS13, rsae, &pss_for(hash), &content, &sig, &policy),
-                Err(Error::PeerMisbehaved)
+                verify_signature(TLS13, SIGNED, rsae, &pss_for(hash), &content, &sig, &policy),
+                Err(Error::Protocol(ProtocolFault::SchemeKey(SIGNED)))
             ));
             assert!(matches!(
-                verify_signature(TLS13, pss, &rsae_key, &content, &sig, &policy),
-                Err(Error::PeerMisbehaved)
+                verify_signature(TLS13, SIGNED, pss, &rsae_key, &content, &sig, &policy),
+                Err(Error::Protocol(ProtocolFault::SchemeKey(SIGNED)))
             ));
             // A PSS key restricted to another digest refuses the scheme.
             let other = if hash == HashId::Sha256 {
@@ -692,8 +706,8 @@ mod tests {
                 HashId::Sha256
             };
             assert!(matches!(
-                verify_signature(TLS13, pss, &pss_for(other), &content, &sig, &policy),
-                Err(Error::PeerMisbehaved)
+                verify_signature(TLS13, SIGNED, pss, &pss_for(other), &content, &sig, &policy),
+                Err(Error::Protocol(ProtocolFault::SchemeKey(SIGNED)))
             ));
             let key = SigningKey::Rsa(rsa.clone());
             let sign = |byte, msg: &[u8]| {
@@ -720,8 +734,8 @@ mod tests {
                 ),
                 Err(Error::InappropriateState)
             );
-            verify_signature(TLS13, pss, &pss_any, &content, &d1, &policy).unwrap();
-            verify_signature(TLS13, rsae, &rsae_key, &content, &d1, &policy).unwrap();
+            verify_signature(TLS13, SIGNED, pss, &pss_any, &content, &d1, &policy).unwrap();
+            verify_signature(TLS13, SIGNED, rsae, &rsae_key, &content, &d1, &policy).unwrap();
         }
         assert_eq!(rsa_pss_digest(SignatureScheme::ED25519), None);
         assert!(matches!(
@@ -984,13 +998,13 @@ mod tests {
         // RFC 8448 uses an RSA-1024 server key; the modern default policy
         // floors RSA at 2048. Loosen for this single legacy fixture.
         let policy = SignaturePolicy::modern().with_min_rsa_bits(1024);
-        verify_signature(TLS13, scheme, &key, &content, sig, &policy).unwrap();
+        verify_signature(TLS13, SIGNED, scheme, &key, &content, sig, &policy).unwrap();
 
         // A tampered transcript must not verify.
         let mut bad = content.clone();
         *bad.last_mut().unwrap() ^= 0x01;
         assert!(matches!(
-            verify_signature(TLS13, scheme, &key, &bad, sig, &policy),
+            verify_signature(TLS13, SIGNED, scheme, &key, &bad, sig, &policy),
             Err(Error::PeerSignatureInvalid(X509Error::Rsa(
                 straumr_crypto::rsa::Error::Verification
             )))
@@ -1000,13 +1014,14 @@ mod tests {
         assert!(matches!(
             verify_signature(
                 TLS13,
+                SIGNED,
                 SignatureScheme::ECDSA_SECP256R1_SHA256,
                 &key,
                 &content,
                 sig,
                 &policy,
             ),
-            Err(Error::PeerMisbehaved)
+            Err(Error::Protocol(ProtocolFault::SchemeKey(SIGNED)))
         ));
     }
 
@@ -1113,7 +1128,7 @@ mod tests {
             SignatureScheme::RSA_PSS_RSAE_SHA256,
         ] {
             let sig = sign_rsa_tls12(&rsa, scheme, msg, &mut rng).unwrap();
-            verify_signature(TLS12, scheme, &key, msg, &sig, &policy).unwrap();
+            verify_signature(TLS12, SIGNED, scheme, &key, msg, &sig, &policy).unwrap();
             let det = sign_client_certificate_verify(
                 &SigningKey::Rsa(rsa.clone()),
                 scheme,
@@ -1122,7 +1137,7 @@ mod tests {
                 crate::tls::ProtocolVersion::TLSv1_2,
             )
             .unwrap();
-            verify_signature(TLS12, scheme, &key, msg, &det, &policy).unwrap();
+            verify_signature(TLS12, SIGNED, scheme, &key, msg, &det, &policy).unwrap();
             if scheme.is_rsa_pkcs1() {
                 assert_eq!(det, sig);
             }
@@ -1133,6 +1148,7 @@ mod tests {
         assert!(matches!(
             verify_signature(
                 TLS12,
+                SIGNED,
                 SignatureScheme::RSA_PKCS1_SHA512,
                 &key,
                 msg,
@@ -1148,6 +1164,7 @@ mod tests {
             SignaturePolicy::empty().permit(crate::signature_registry::AlgorithmId::Pkcs1Sha512);
         verify_signature(
             TLS12,
+            SIGNED,
             SignatureScheme::RSA_PKCS1_SHA512,
             &key,
             msg,
@@ -1161,6 +1178,7 @@ mod tests {
         assert!(
             verify_signature(
                 TLS12,
+                SIGNED,
                 SignatureScheme::RSA_PSS_RSAE_SHA256,
                 &key,
                 msg,
@@ -1171,9 +1189,9 @@ mod tests {
         );
     }
 
-    /// What the verifiers refuse, and how: a scheme that does not fit the key,
-    /// that TLS 1.2 does not define or that has no verifier here (EdDSA) is
-    /// `PeerMisbehaved` (`illegal_parameter`); one that does not verify is
+    /// What the verifiers refuse, and how: a scheme that does not fit the key is
+    /// `SchemeKey`, and one that TLS 1.2 does not define or that has no verifier here
+    /// (EdDSA) is `SchemeVersion`, whatever the key is; one that does not verify is
     /// `PeerSignatureInvalid` (RFC 5246 §7.2.2, RFC 8446 §4.4.3), of whatever kind the key
     /// is and also if it is malformed; one the policy strikes off is
     /// `DisallowedSignature`.
@@ -1200,24 +1218,33 @@ mod tests {
         for (what, version) in [("1.2", TLS12), ("1.3", TLS13)] {
             let verify =
                 |scheme, key: &AnyPublicKey, message: &[u8], signature: &[u8], policy: &_| {
-                    verify_signature(version, scheme, key, message, signature, policy)
+                    verify_signature(version, SIGNED, scheme, key, message, signature, policy)
                 };
             verify(good, &key, msg, &sig, &policy).unwrap();
-            for (scheme, key) in [
-                (good, &rsa),
-                (SignatureScheme::RSA_PSS_RSAE_SHA256, &key),
-                (SignatureScheme::ED25519, &key),
-                (SignatureScheme(0x0808), &key),
-                (SignatureScheme::MLDSA44, &key),
-                (SignatureScheme::MLDSA65, &key),
-                (SignatureScheme::MLDSA87, &key),
-                (SignatureScheme::ECDSA_BRAINPOOLP256R1TLS13_SHA256, &key),
-                (SignatureScheme(0x0402), &key),
-                (SignatureScheme(0xfe00), &key),
+            let (misfit, unknown) = (
+                ProtocolFault::SchemeKey(SIGNED),
+                ProtocolFault::SchemeVersion(SIGNED),
+            );
+            let mldsa = if version == TLS13 { misfit } else { unknown };
+            for (scheme, key, fault) in [
+                (good, &rsa, misfit),
+                (SignatureScheme::RSA_PSS_RSAE_SHA256, &key, misfit),
+                (SignatureScheme::ED25519, &key, unknown),
+                (SignatureScheme(0x0808), &key, unknown),
+                (SignatureScheme::MLDSA44, &key, mldsa),
+                (SignatureScheme::MLDSA65, &key, mldsa),
+                (SignatureScheme::MLDSA87, &key, mldsa),
+                (
+                    SignatureScheme::ECDSA_BRAINPOOLP256R1TLS13_SHA256,
+                    &key,
+                    unknown,
+                ),
+                (SignatureScheme(0x0402), &key, unknown),
+                (SignatureScheme(0xfe00), &key, unknown),
             ] {
                 assert_eq!(
                     verify(scheme, key, msg, &sig, &policy),
-                    Err(Error::PeerMisbehaved),
+                    Err(fault.into()),
                     "{what}: {scheme:?}"
                 );
             }

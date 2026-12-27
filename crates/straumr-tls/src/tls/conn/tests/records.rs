@@ -195,7 +195,7 @@ fn server_clamps_record_size_limit_above_protocol_max() {
     let mut records = 0;
     let mut off = 0;
     while let Some(rec) = crate::tls::codec::read_record(&s[off..]).unwrap() {
-        assert!(rec.fragment.len() <= crate::tls::codec::MAX_FRAGMENT);
+        assert!(rec.fragment.len() <= crate::tls::limits::MAX_FRAGMENT);
         records += 1;
         off += rec.len;
     }
@@ -207,7 +207,7 @@ fn server_clamps_record_size_limit_above_protocol_max() {
 
 #[test]
 fn both_roles_enforce_record_limits_under_handshake_keys() {
-    use crate::tls::{ContentType, Error, codec::read_record, crypto::Secret};
+    use crate::tls::{ContentType, codec::read_record, crypto::Secret};
     // EE echoing record_size_limit = 64, followed by an incomplete
     // Certificate. Check both a coalesced EE and a later record.
     let ee = [8, 0, 0, 8, 0, 6, 0, 28, 0, 2, 0, 64];
@@ -253,12 +253,18 @@ fn both_roles_enforce_record_limits_under_handshake_keys() {
         fragment.extend_from_slice(&[11, 0, 1, 0]);
         fragment.resize(64, 0);
         client.read_tls(&sw.encrypt(ContentType::Handshake, &fragment).unwrap());
-        assert_eq!(client.process_new_packets(), Err(Error::RecordOverflow));
+        assert_eq!(
+            client.process_new_packets(),
+            Err(RecordRule::NegotiatedLength.into())
+        );
 
         let mut partial_cert = [0; 64];
         partial_cert[..4].copy_from_slice(&[11, 0, 1, 0]);
         server.read_tls(&cw.encrypt(ContentType::Handshake, &partial_cert).unwrap());
-        assert_eq!(server.process_new_packets(), Err(Error::RecordOverflow));
+        assert_eq!(
+            server.process_new_packets(),
+            Err(RecordRule::NegotiatedLength.into())
+        );
         assert!(!client.is_handshake_complete() && !server.is_handshake_complete());
     }
 }
@@ -282,7 +288,7 @@ fn client_enforces_own_record_size_limit_on_receive() {
     server.emit_unfragmented_application_data_for_test(&too_big);
     client.read_tls(&server.write_tls());
     let err = client.process_new_packets().unwrap_err();
-    assert!(matches!(err, crate::tls::Error::RecordOverflow), "{err:?}");
+    assert_eq!(err, RecordRule::NegotiatedLength.into());
     assert!(client.take_received_plaintext().is_empty());
     // The abort goes on the wire as a (protected) alert record.
     assert!(!client.write_tls().is_empty());
@@ -304,7 +310,7 @@ fn server_enforces_own_record_size_limit_on_receive() {
     client.emit_unfragmented_application_data_for_test(&too_big);
     server.read_tls(&client.write_tls());
     let err = server.process_new_packets().unwrap_err();
-    assert!(matches!(err, crate::tls::Error::RecordOverflow), "{err:?}");
+    assert_eq!(err, RecordRule::NegotiatedLength.into());
 }
 
 /// Without the extension negotiated (the server never sent its own
@@ -348,7 +354,7 @@ fn rejects_ccs_after_handshake() {
     .unwrap();
     client.read_tls(&bad);
     let err = client.process_new_packets().unwrap_err();
-    assert!(matches!(err, crate::tls::Error::UnexpectedMessage));
+    assert_eq!(err, RecordRule::ChangeCipherSpecTurn.into());
 }
 
 /// A `ChangeCipherSpec` record carrying anything other than `[0x01]` is
@@ -373,7 +379,7 @@ fn rejects_ccs_with_bad_body() {
     .unwrap();
     client.read_tls(&bad);
     let err = client.process_new_packets().unwrap_err();
-    assert!(matches!(err, crate::tls::Error::UnexpectedMessage));
+    assert_eq!(err, RecordRule::ChangeCipherSpecContent.into());
 }
 
 /// The TLS 1.2 server framed each handshake message as one
@@ -395,7 +401,7 @@ fn certificate_past_one_record_spans_records_12() {
 /// both sides.
 #[test]
 fn tls12_aead_records_keep_the_tight_bound() {
-    use crate::tls::codec::MAX_FRAGMENT;
+    use crate::tls::limits::MAX_FRAGMENT;
 
     fn aead_pair(seed: &[u8]) -> (ClientConnection12, ServerConnection12<HmacDrbg<Sha256>>) {
         let (server_config, cert_der) = rsa_server12();
@@ -423,15 +429,10 @@ fn tls12_aead_records_keep_the_tight_bound() {
     server.process_new_packets().unwrap();
     let (mut client, mut server) = aead_pair(b"aead-bound-2");
     client.read_tls(&bare_record_header(MAX_FRAGMENT + 1));
-    assert!(matches!(
-        client.process_new_packets(),
-        Err(Error::RecordOverflow)
-    ));
+    let refused = Err(RecordRule::FragmentLength.into());
+    assert_eq!(client.process_new_packets(), refused);
     server.read_tls(&bare_record_header(MAX_FRAGMENT + 1));
-    assert!(matches!(
-        server.process_new_packets(),
-        Err(Error::RecordOverflow)
-    ));
+    assert_eq!(server.process_new_packets(), refused);
 }
 
 /// A non-03xx record is outside the ClientHello compatibility range.
@@ -449,10 +450,10 @@ fn tls12_rejects_pre_tls12_record_version() {
     rec.extend_from_slice(&u16::try_from(body.len()).unwrap().to_be_bytes());
     rec.extend_from_slice(&body);
     server.read_tls(&rec);
-    assert!(matches!(
+    assert_eq!(
         server.process_new_packets(),
-        Err(Error::UnsupportedVersion)
-    ));
+        Err(VersionFault::OpeningRecord.into())
+    );
 
     // ---- Client side ----
     let mut roots = RootCertStore::new();
@@ -468,15 +469,15 @@ fn tls12_rejects_pre_tls12_record_version() {
     rec.extend_from_slice(&u16::try_from(body.len()).unwrap().to_be_bytes());
     rec.extend_from_slice(&body);
     client.read_tls(&rec);
-    assert!(matches!(
+    assert_eq!(
         client.process_new_packets(),
-        Err(Error::UnsupportedVersion)
-    ));
+        Err(VersionFault::OpeningRecord.into())
+    );
 }
 
 /// RFC 5246 §7.1: exactly one ChangeCipherSpec per direction. A second
 /// one - even with the legal `[0x01]` body - must be rejected with
-/// `UnexpectedMessage`.
+/// `unexpected_message`.
 #[test]
 fn tls12_rejects_duplicate_ccs() {
     // Complete a handshake first.
@@ -508,15 +509,15 @@ fn tls12_rejects_duplicate_ccs() {
     )
     .unwrap();
     client.read_tls(&rec);
-    assert!(matches!(
+    assert_eq!(
         client.process_new_packets(),
-        Err(Error::UnexpectedMessage)
-    ));
+        Err(RecordRule::ChangeCipherSpecTurn.into())
+    );
 }
 
 /// RFC 5246 §7.1: a ChangeCipherSpec arriving BEFORE
 /// `ClientKeyExchange` (i.e. before the pending read crypter has been
-/// built) is out-of-order and must be rejected with `UnexpectedMessage`.
+/// built) is out-of-order and must be rejected with `unexpected_message`.
 #[test]
 fn tls12_rejects_ccs_before_cke() {
     let (server_config, _cert_der) = rsa_server12();
@@ -553,10 +554,10 @@ fn tls12_rejects_ccs_before_cke() {
     )
     .unwrap();
     server.read_tls(&rec);
-    assert!(matches!(
+    assert_eq!(
         server.process_new_packets(),
-        Err(Error::UnexpectedMessage)
-    ));
+        Err(RecordRule::ChangeCipherSpecTurn.into())
+    );
 }
 
 /// RFC 8449 §4 on TLS 1.2: the limit is the plaintext fragment length.
@@ -598,7 +599,7 @@ fn tls12_record_size_limit_enforced_on_receive_and_honoured_on_send() {
         .unwrap();
     client.read_tls(&server.write_tls());
     let err = client.process_new_packets().unwrap_err();
-    assert!(matches!(err, crate::tls::Error::RecordOverflow), "{err:?}");
+    assert_eq!(err, RecordRule::NegotiatedLength.into());
 
     // And the server enforces the limit it echoed on the client's records.
     let (mut client, mut server) = rsl_loopback_12(Some(256), Some(256), b"rsl12-rx-s");
@@ -607,7 +608,7 @@ fn tls12_record_size_limit_enforced_on_receive_and_honoured_on_send() {
         .unwrap();
     server.read_tls(&client.write_tls());
     let err = server.process_new_packets().unwrap_err();
-    assert!(matches!(err, crate::tls::Error::RecordOverflow), "{err:?}");
+    assert_eq!(err, RecordRule::NegotiatedLength.into());
 }
 
 /// TLS 1.2: a server without a configured limit never echoes the
@@ -679,8 +680,9 @@ fn client_rejects_plaintext_bytes_coalesced_behind_server_hello() {
     let mut client = x25519_client(b"sh-coalesce-bad");
     let _ = client.write_tls();
     client.read_tls(&synthetic_sh_record_with_trailing(&ee));
-    assert!(
-        matches!(client.process_new_packets(), Err(Error::UnexpectedMessage)),
+    assert_eq!(
+        client.process_new_packets(),
+        Err(RecordRule::BehindMessage(Message::ServerHello).into()),
         "plaintext bytes after the key change must be refused"
     );
     assert!(!client.is_handshaking());
@@ -715,8 +717,9 @@ fn server_rejects_plaintext_bytes_coalesced_behind_client_hello() {
     let srng = crate::test_util::drbg(b"ch-coalesce-s", b"nonce");
     let mut server = ServerConnection::new(server_config, srng);
     server.read_tls(&coalesced);
-    assert!(
-        matches!(server.process_new_packets(), Err(Error::UnexpectedMessage)),
+    assert_eq!(
+        server.process_new_packets(),
+        Err(RecordRule::BehindMessage(Message::ClientHello).into()),
         "plaintext bytes after the key change must be refused"
     );
     assert!(!server.is_handshaking());
@@ -784,8 +787,9 @@ fn client_rejects_handshake_bytes_trailing_finished_across_key_change() {
     }
     .encode();
     let (client, r) = run(b"fin-trail-bad", &nst);
-    assert!(
-        matches!(r, Err(Error::UnexpectedMessage)),
+    assert_eq!(
+        r,
+        Err(RecordRule::BehindMessage(Message::Finished).into()),
         "a NewSessionTicket riding behind Finished spans the key change"
     );
     assert!(!client.is_handshaking());
@@ -842,10 +846,10 @@ fn tls12_client_rejects_handshake_fragment_spanning_ccs() {
     )
     .unwrap();
     client.read_tls(&wire);
-    assert!(matches!(
+    assert_eq!(
         client.process_new_packets(),
-        Err(Error::UnexpectedMessage)
-    ));
+        Err(RecordRule::HandshakeInterrupted.into())
+    );
 }
 
 /// The TLS 1.2 client buffered decrypted application
@@ -956,7 +960,7 @@ fn tls12_client_drops_application_data_received_before_finished() {
     .unwrap();
     client.read_tls(&wire);
     let r = client.process_new_packets();
-    assert!(matches!(r, Err(Error::UnexpectedMessage)), "got {r:?}");
+    assert_eq!(r, Err(RecordRule::EarlyApplicationData.into()));
     assert!(
         client.take_received_plaintext().is_empty(),
         "application data sent before Finished must never surface"

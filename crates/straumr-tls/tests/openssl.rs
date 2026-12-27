@@ -447,7 +447,21 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
                     }
                 }
             } else {
-                assert_eq!(conn.feed(&hello), Err(Error::IllegalParameter));
+                use straumr_tls::tls::{HandshakeMessage, KeyShareRule, ProtocolFault};
+                let from = if server {
+                    HandshakeMessage::ClientHello
+                } else {
+                    HandshakeMessage::ServerHello
+                };
+                let rule = match damage {
+                    Damage::Short | Damage::Long => KeyShareRule::Length,
+                    Damage::CompressedTag => KeyShareRule::Form,
+                    Damage::OutOfRange | Damage::OffCurve => KeyShareRule::Point,
+                    Damage::InvalidEncapsulationKey => KeyShareRule::EncapsulationKey,
+                    Damage::ChangedCiphertext => unreachable!(),
+                };
+                let fault = ProtocolFault::KeyShare(from, rule);
+                assert_eq!(conn.feed(&hello), Err(Error::Protocol(fault)));
                 assert_eq!(conn.pop(), [21, 3, 3, 0, 2, 2, 47]);
             }
             continue;

@@ -160,7 +160,7 @@ fn rejects_illegal_key_update_byte() {
     let s = server.write_tls();
     client.read_tls(&s);
     let err = client.process_new_packets().unwrap_err();
-    assert!(matches!(err, crate::tls::Error::IllegalParameter));
+    assert_eq!(err, ProtocolFault::UpdateRequest.into());
 }
 
 /// An unbounded `KeyUpdate` flood is amplification: each

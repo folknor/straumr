@@ -966,7 +966,8 @@ fn a_quiet_peer_is_not_told() {
                 assert!(pipe.unflushed.is_empty());
                 assert_eq!((pipe.peer.recv(), pipe.alert), (vec![], None));
             } else {
-                assert_eq!(Error::of(&error), Some(&Error::RecordOverflow));
+                let length = crate::tls::RecordRule::FragmentLength.into();
+                assert_eq!(Error::of(&error), Some(&length));
                 let told = Some(AlertDescription::RecordOverflow);
                 assert_eq!((pipe.peer.recv(), pipe.alert), (b"x".to_vec(), told));
             }

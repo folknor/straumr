@@ -1,4 +1,5 @@
 use super::*;
+use crate::tls::RecordRule;
 
 #[test]
 fn malformed_alert_level_sends_decode_error_on_every_engine() {
@@ -11,7 +12,7 @@ fn malformed_alert_level_sends_decode_error_on_every_engine() {
     ] {
         // Drain the ClientHello, if any.
         drop(peer.pop());
-        assert_eq!(peer.feed(&malformed), Err(Error::Decode));
+        assert_eq!(peer.feed(&malformed), Err(RecordRule::AlertLevel.into()));
         let reply = peer.pop();
         assert_eq!(reply[0], 21);
         assert_eq!(&reply[3..], &[0, 2, 2, 50]);
@@ -273,7 +274,10 @@ fn a_server_goes_on_after_a_cancellation_in_plaintext() {
     server.feed(&CANCELED).unwrap();
     drive_pair(&mut client, &mut server);
     assert!(client.is_handshake_complete() && server.is_handshake_complete());
-    assert_eq!(server.feed(&CANCELED), Err(Error::UnexpectedMessage));
+    assert_eq!(
+        server.feed(&CANCELED),
+        Err(RecordRule::PlaintextAlert.into())
+    );
 
     let (_, mut server) = greeted();
     server.pop();

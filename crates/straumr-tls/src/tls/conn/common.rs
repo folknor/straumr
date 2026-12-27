@@ -1,7 +1,7 @@
 //! Handshake dispatch, SNI, ALPN and terminal states.
 use super::record13::{ConnectionCore, Incoming};
 use crate::tls::codec::{InboundAlertPolicy, extension as ext};
-use crate::tls::{AlertDescription, Error, ProtocolVersion};
+use crate::tls::{AlertDescription, Error, HandshakeMessage, ProtocolFault, ProtocolVersion};
 use alloc::vec::Vec;
 
 /// The `server_name` extension's host name for a connection to
@@ -41,16 +41,19 @@ pub(super) fn select_alpn(
 }
 
 /// RFC 7301 section 3.1. A server that answers ALPN names exactly one
-/// protocol from our offer.
-pub(super) fn check_alpn(body: &[u8], offered: &[Vec<u8>]) -> Result<Vec<u8>, Error> {
-    let mut names = ext::parse_alpn(body)?;
-    if names.len() != 1 {
-        return Err(Error::IllegalParameter);
+/// protocol from our offer. The answer is in `message`.
+pub(super) fn check_alpn(
+    body: &[u8],
+    offered: &[Vec<u8>],
+    message: HandshakeMessage,
+) -> Result<Vec<u8>, Error> {
+    let names = ext::parse_alpn(body, message)?;
+    let [name] =
+        <[Vec<u8>; 1]>::try_from(names).map_err(|_| ProtocolFault::ProtocolCount(message))?;
+    if !offered.contains(&name) {
+        return Err(ProtocolFault::UnofferedProtocol(message).into());
     }
-    names
-        .pop()
-        .filter(|p| offered.contains(p))
-        .ok_or(Error::IllegalParameter)
+    Ok(name)
 }
 
 /// Only a terminal state needs to remember whether authentication

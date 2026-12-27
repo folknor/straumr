@@ -294,8 +294,9 @@ fn a_configuration_offers_what_it_says() {
         let sent = Connection::client(&client).unwrap().pop();
         let hello = ClientHello::decode(&sent[9..]).unwrap();
         let schemes = |ty| {
+            let list = crate::tls::HandshakeMessage::ClientHello.extension(ty);
             ext::find(&hello.extensions, ty)
-                .map(|body| ext::parse_signature_algorithms(body).unwrap())
+                .map(|body| ext::parse_signature_algorithms(body, list).unwrap())
         };
         let offer = client.offer();
         assert_eq!(
@@ -877,7 +878,10 @@ fn a_refusal_of_the_offer_says_what_was_offered() {
     let mut client = Connection::client(&old.build().unwrap()).unwrap();
     let mut server = Connection::server(&serve(public_server().tls13_only(), &p384));
     let out = run(&mut client, &mut server);
-    assert_eq!(out.server, Err(Error::UnsupportedVersion));
+    assert_eq!(
+        out.server,
+        Err(crate::tls::VersionFault::NoTls13Offered.into())
+    );
     assert_eq!(
         out.client.unwrap_err().peer_alert(),
         Some(AlertDescription::ProtocolVersion)

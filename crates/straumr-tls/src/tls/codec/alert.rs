@@ -1,6 +1,6 @@
 //! Alert framing and inbound semantics (RFC 5246 §7.2, RFC 8446 §6).
 
-use crate::tls::{Alert, AlertDescription, AlertLevel, Error};
+use crate::tls::{Alert, AlertDescription, AlertLevel, Error, RecordRule};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InboundAlertPolicy {
@@ -24,7 +24,7 @@ impl AlertLevel {
         match byte {
             1 => Ok(Self::Warning),
             2 => Ok(Self::Fatal),
-            _ => Err(Error::Decode),
+            _ => Err(RecordRule::AlertLevel.into()),
         }
     }
 }
@@ -50,7 +50,7 @@ impl Alert {
 
     pub(crate) fn decode(body: &[u8]) -> Result<Self, Error> {
         let &[level, description] = body else {
-            return Err(Error::Decode);
+            return Err(RecordRule::AlertLength.into());
         };
         Ok(Self {
             level: AlertLevel::decode(level)?,
@@ -89,16 +89,20 @@ impl InboundAlertPolicy {
 
 #[cfg(test)]
 mod tests {
-    use super::{Alert, AlertAction::*, AlertDescription::*, Error, InboundAlertPolicy::*};
+    use super::{Alert, AlertAction::*, AlertDescription::*, InboundAlertPolicy::*, RecordRule};
 
     #[test]
     fn only_two_octets_and_defined_levels_decode() {
         for body in [&[][..], &[1], &[1, 0, 0]] {
-            assert_eq!(Alert::decode(body), Err(Error::Decode));
+            assert_eq!(Alert::decode(body), Err(RecordRule::AlertLength.into()));
         }
         for byte in 0..=255 {
             if !matches!(byte, 1 | 2) {
-                assert_eq!(Alert::decode(&[byte, 90]), Err(Error::Decode));
+                let refused = Err(RecordRule::AlertLevel.into());
+                assert_eq!(Alert::decode(&[byte, 90]), refused);
+                // The length comes first.
+                let refused = Err(RecordRule::AlertLength.into());
+                assert_eq!(Alert::decode(&[byte]), refused);
             }
             for level in [1, 2] {
                 let body = [level, byte];

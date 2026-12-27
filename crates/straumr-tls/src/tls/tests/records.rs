@@ -141,7 +141,10 @@ fn tls12_initial_record_uses_compatibility_version_only_for_client_hello() {
         client.send(b"x").unwrap();
         let mut record = client.pop();
         record[2] = 1;
-        assert_eq!(server.feed(&record), Err(Error::IllegalParameter));
+        assert_eq!(
+            server.feed(&record),
+            Err(crate::tls::RecordRule::Version.into())
+        );
     }
 }
 
@@ -158,7 +161,10 @@ fn large_feed_is_terminal_on_error_and_preserves_authenticated_prefix() {
         client.send(&payload).unwrap();
         let mut wire = client.pop();
         wire.extend_from_slice(&[23, 3, 3, 0xff, 0xff]);
-        assert_eq!(server.feed(&wire), Err(Error::RecordOverflow));
+        assert_eq!(
+            server.feed(&wire),
+            Err(crate::tls::RecordRule::FragmentLength.into())
+        );
         assert_eq!(server.feed(&wire), Err(Error::InappropriateState));
         assert_eq!(server.recv(), payload);
         assert!(server.recv().is_empty());

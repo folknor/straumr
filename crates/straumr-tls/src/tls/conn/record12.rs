@@ -13,13 +13,16 @@
 use super::common::CloseReason;
 use super::records::RecordBuffers;
 use crate::tls::codec::{
-    AlertAction, InboundAlertPolicy, MAX_FRAGMENT, MAX_PLAINTEXT_FRAGMENT, ParsedRecord,
-    RECORD_HEADER_LEN, Random, RecordHeader, fragments, is_legal_record_version,
-    read_record_with_max, write_record,
+    AlertAction, Framing, InboundAlertPolicy, MAX_PLAINTEXT_FRAGMENT, ParsedRecord,
+    RECORD_HEADER_LEN, Random, RecordHeader, fragments, is_legal_record_version, read_record_with,
+    write_record,
 };
 use crate::tls::crypto::SuiteParams;
 use crate::tls::crypto::aead12::RecordCrypter12;
-use crate::tls::{Alert, AlertDescription, AlertLevel, ContentType, Error, ProtocolVersion};
+use crate::tls::{
+    Alert, AlertDescription, AlertLevel, ContentType, Error, InternalFault, ProtocolVersion,
+    RecordRule, VersionFault,
+};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -244,7 +247,7 @@ impl Records12 {
             Some(limit)
                 if !limit.accepts_inbound(crate::tls::ProtocolVersion::TLSv1_2, plaintext_len) =>
             {
-                Err(Error::RecordOverflow)
+                Err(RecordRule::NegotiatedLength.into())
             }
             _ => Ok(()),
         }
@@ -266,7 +269,7 @@ impl Records12 {
     /// at the first one that ends the connection.
     fn alerts(&mut self, plain: Range<usize>, connected: bool) -> Result<AlertAction, Error> {
         if plain.is_empty() {
-            return Err(Error::Decode);
+            return Err(RecordRule::EmptyAlert.into());
         }
         for &byte in &self.io.inbuf[plain] {
             let Some(level) = self.alert_level.take() else {
@@ -298,10 +301,10 @@ impl Records12 {
             }
 
             // Only protected records have room for ciphertext expansion.
-            let max_fragment = if self.read.is_some() {
-                MAX_FRAGMENT
+            let framing = if self.read.is_some() {
+                Framing::Any
             } else {
-                MAX_PLAINTEXT_FRAGMENT
+                Framing::Plaintext
             };
             let Some(ParsedRecord {
                 header,
@@ -309,7 +312,7 @@ impl Records12 {
                 version,
                 fragment: _,
                 len,
-            }) = read_record_with_max(&self.io.inbuf[self.io.in_off..], max_fragment)?
+            }) = read_record_with(&self.io.inbuf[self.io.in_off..], framing)?
             else {
                 return Ok(None);
             };
@@ -323,8 +326,10 @@ impl Records12 {
             };
             if !valid {
                 return Err(match at.version {
-                    VersionRule::Negotiated => Error::IllegalParameter,
-                    _ => Error::UnsupportedVersion,
+                    VersionRule::Negotiated => RecordRule::Version.into(),
+                    VersionRule::ClientFirstFlight | VersionRule::ServerFirstFlight => {
+                        VersionFault::OpeningRecord.into()
+                    }
                 });
             }
             // The header is the AAD; the fragment is decrypted where it is.
@@ -338,16 +343,29 @@ impl Records12 {
                     // peer's Finished with its key staged. RFC 5246 §6.2.1:
                     // no handshake message spans the key change, so nothing
                     // read in plaintext may be left half-assembled.
-                    if !self.ccs_window_open
-                        || self.io.inbuf[frag] != [0x01]
-                        || self.ccs_received
-                        || !at.awaiting_finished
-                        || !self.io.hs_pending.is_empty()
-                        || self.alert_level.is_some()
-                    {
-                        return Err(Error::UnexpectedMessage);
+                    let broken = if !self.ccs_window_open {
+                        Some(RecordRule::ChangeCipherSpecTurn)
+                    } else if self.io.inbuf[frag] != [0x01] {
+                        Some(RecordRule::ChangeCipherSpecContent)
+                    } else if self.ccs_received {
+                        Some(RecordRule::ChangeCipherSpecTwice)
+                    } else if !at.awaiting_finished {
+                        Some(RecordRule::ChangeCipherSpecTurn)
+                    } else if !self.io.hs_pending.is_empty() {
+                        Some(RecordRule::HandshakeInterrupted)
+                    } else if self.alert_level.is_some() {
+                        Some(RecordRule::AlertInterrupted)
+                    } else {
+                        None
+                    };
+                    if let Some(rule) = broken {
+                        return Err(rule.into());
                     }
-                    let read = self.pending_read.take().ok_or(Error::UnexpectedMessage)?;
+                    // The engine stages the key before it waits for the Finished.
+                    let read = self
+                        .pending_read
+                        .take()
+                        .ok_or(Error::Internal(InternalFault::MissingStagedKey))?;
                     self.read = Some(read);
                     self.io.budget.control()?;
                     self.ccs_received = true;
@@ -360,7 +378,7 @@ impl Records12 {
                     // RFC 5246 §6.2.1 / RFC 8446 §5.1: no zero-length
                     // handshake fragments, protected or not.
                     if plain.is_empty() {
-                        return Err(Error::UnexpectedMessage);
+                        return Err(RecordRule::EmptyHandshake.into());
                     }
                     self.io.budget.handshake_fragment();
                     let RecordBuffers {
@@ -370,11 +388,11 @@ impl Records12 {
                 }
                 ContentType::ApplicationData => {
                     if self.read.is_none() {
-                        return Err(Error::UnexpectedMessage);
+                        return Err(RecordRule::ApplicationDataWithoutKey.into());
                     }
                     let plain = self.open(&header, frag)?;
                     if !at.connected {
-                        return Err(Error::UnexpectedMessage);
+                        return Err(RecordRule::EarlyApplicationData.into());
                     }
                     self.io.budget.account(self.io.app_in.len(), plain.len())?;
                     let RecordBuffers { inbuf, app_in, .. } = &mut self.io;
@@ -385,7 +403,7 @@ impl Records12 {
                     let plain = self.open(&header, frag)?;
                     return Ok(Some(Incoming12::Alerts(self.alerts(plain, at.connected)?)));
                 }
-                _ => return Err(Error::UnexpectedMessage),
+                ContentType::Unknown(_) => return Err(RecordRule::UnknownType.into()),
             }
         }
     }

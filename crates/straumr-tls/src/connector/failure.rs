@@ -241,7 +241,9 @@ impl fmt::Debug for UreqFailure<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tls::{AlertDescription, CertificateReason, TlsLimit};
+    use crate::tls::{
+        AlertDescription, CertificateReason, ProtocolFault, RecordRule, TlsLimit, VersionFault,
+    };
     use alloc::{format, string::ToString};
     use core::error::Error as _;
     use io::ErrorKind;
@@ -262,9 +264,9 @@ mod tests {
             (Error::Certificate(CertificateReason::Expired.into()), true),
             (Error::AlertReceived(AlertDescription::InternalError), true),
             (Error::AlertReceived(AlertDescription::CloseNotify), true),
-            (Error::IllegalParameter, true),
-            (Error::UnexpectedMessage, true),
-            (Error::HandshakeFailure, true),
+            (ProtocolFault::PskOrder.into(), true),
+            (RecordRule::EmptyHandshake.into(), true),
+            (VersionFault::Tls13NotSelected.into(), true),
             (
                 Error::Internal(crate::tls::InternalFault::MissingTrafficSecrets),
                 false,

@@ -2,8 +2,8 @@ use crate::tls::codec::{CertificateFormat, CertificateList};
 use crate::tls::conn::records;
 use crate::tls::plan::ClientPlan;
 use crate::tls::{
-    Error, Versions,
-    codec::{SignatureScheme, extension as ext},
+    Error, ExtensionRule, FormRule, HandshakeMessage as Message, ProtocolFault, Versions,
+    codec::{ExtensionType, SignatureScheme, extension as ext},
 };
 use alloc::vec;
 
@@ -97,12 +97,26 @@ fn signature_lists_have_distinct_scopes() {
     }
     assert!(!both.contains(&SignatureScheme::RSA_PKCS1_SHA512));
     assert!(chain.contains(&SignatureScheme::RSA_PKCS1_SHA512));
-    assert!(ext::parse_supported_groups(&[0, 0]).is_err());
-    assert!(ext::parse_signature_algorithms(&[0, 0]).is_err());
-    assert!(
+    let groups = Message::ClientHello.extension(ExtensionType::SUPPORTED_GROUPS);
+    assert_eq!(
+        ext::parse_supported_groups(&[0, 0], Message::ClientHello),
+        Err(groups.breaks(FormRule::Empty))
+    );
+    let list = Message::ClientHello.extension(ExtensionType::SIGNATURE_ALGORITHMS);
+    assert_eq!(
+        ext::parse_signature_algorithms(&[0, 0], list),
+        Err(list.breaks(FormRule::Empty))
+    );
+    let twice = ProtocolFault::Extension(
+        Message::CertificateRequest,
+        ExtensionType(0xff05),
+        ExtensionRule::Twice,
+    );
+    assert_eq!(
         crate::tls::conn::peer::parse_certificate_request_13(&[
             0, 0, 16, 0, 13, 0, 4, 0, 2, 4, 3, 0xff, 5, 0, 0, 0xff, 5, 0, 0
         ])
-        .is_err()
+        .err(),
+        Some(twice.into())
     );
 }

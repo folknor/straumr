@@ -176,14 +176,16 @@ fn tls12_client_polices_the_server_key_exchange_scheme() {
     let wrong = Error::PeerSignatureInvalid(crate::x509::Error::Ec(
         straumr_crypto::ec::Error::Verification,
     ));
+    let unoffered = Error::from(ProtocolFault::UnofferedScheme(Message::ServerKeyExchange));
+    let misfit = ProtocolFault::SchemeKey(Message::ServerKeyExchange).into();
     let cases: [(bool, u16, bool, Error); 7] = [
         // (server key is P-384 and not P-256, scheme, tamper signature, expected)
         // rsa_pkcs1_sha512: a TLS 1.2 pair, but not one we offer.
-        (true, 0x0601, false, Error::IllegalParameter),
-        (true, 0x0905, false, Error::IllegalParameter),
-        (true, 0x081a, false, Error::IllegalParameter),
-        (true, 0x0804, false, Error::PeerMisbehaved),
-        (false, 0x0807, false, Error::IllegalParameter),
+        (true, 0x0601, false, unoffered.clone()),
+        (true, 0x0905, false, unoffered.clone()),
+        (true, 0x081a, false, unoffered.clone()),
+        (true, 0x0804, false, misfit),
+        (false, 0x0807, false, unoffered),
         (true, 0x0503, true, wrong.clone()),
         (false, 0x0403, true, wrong),
     ];
@@ -424,8 +426,8 @@ fn tls12_client_refuses_a_second_certificate_request() {
 
     // A second one must be refused, not appended to the transcript.
     client.read_tls(&rec);
-    assert!(
-        matches!(client.process_new_packets(), Err(Error::UnexpectedMessage)),
-        "a repeated CertificateRequest must be rejected"
+    assert_eq!(
+        client.process_new_packets(),
+        Err(ProtocolFault::Repeated(Message::CertificateRequest).into())
     );
 }

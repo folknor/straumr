@@ -47,6 +47,7 @@ use crate::tls::codec::{RECORD_HEADER_LEN, RecordHeader, encode_header};
 use crate::tls::limits::{MAX_READ_KEY_RECORDS, write_key_records};
 use crate::tls::{
     Alert, AlertDescription, AlertLevel, ContentType, Error, InternalFault, ProtocolVersion,
+    RecordRule,
 };
 use alloc::vec::Vec;
 use straumr_crypto::cipher::{Aead, AeadKey, AeadTag, Nonce96};
@@ -261,7 +262,7 @@ impl RecordCrypter12 {
         // The local write policy does not specify the peer's send limit.
         MAX_READ_KEY_RECORDS.check_next(self.seq)?;
         if header[1..3] != ProtocolVersion::TLSv1_2.as_u16().to_be_bytes() {
-            return Err(Error::IllegalParameter);
+            return Err(RecordRule::Version.into());
         }
         Ok(())
     }
@@ -316,29 +317,21 @@ impl RecordCrypter12 {
         aad_for: impl FnOnce(u16) -> A,
     ) -> Result<core::ops::Range<usize>, Error> {
         let explicit_len = self.explicit_len();
-        if fragment.len() < explicit_len + AeadTag::LEN {
-            return Err(Error::Decode);
-        }
-        let plaintext_len = fragment.len() - explicit_len - AeadTag::LEN;
-        if plaintext_len > crate::tls::codec::MAX_PLAINTEXT_FRAGMENT {
-            return Err(Error::RecordOverflow);
-        }
-        let aad = aad_for(u16::try_from(plaintext_len).map_err(|_| Error::RecordOverflow)?);
-        let tag = AeadTag(
-            fragment[explicit_len + plaintext_len..]
-                .try_into()
-                .map_err(|_| Error::Decode)?,
-        );
-        let (explicit, body) = fragment.split_at_mut(explicit_len);
+        let (explicit, body) = fragment
+            .split_at_mut_checked(explicit_len)
+            .ok_or(RecordRule::ShortProtected)?;
+        let (body, tag) = body
+            .split_last_chunk_mut::<{ AeadTag::LEN }>()
+            .ok_or(RecordRule::ShortProtected)?;
+        let plaintext_len = body.len();
+        let aad = match u16::try_from(plaintext_len) {
+            Ok(len) if plaintext_len <= crate::tls::codec::MAX_PLAINTEXT_FRAGMENT => aad_for(len),
+            _ => return Err(RecordRule::PlaintextLength.into()),
+        };
         let nonce = self.aead_nonce(seq, explicit);
         if self
             .aead
-            .open(
-                Nonce96(nonce),
-                aad.as_ref(),
-                &mut body[..plaintext_len],
-                &tag,
-            )
+            .open(Nonce96(nonce), aad.as_ref(), body, &AeadTag(*tag))
             .is_err()
         {
             return Err(Error::BadRecordMac);
@@ -855,7 +848,8 @@ mod tests {
         reader.set_seq_for_test(seq);
         let mut wrong = header(ct, &data);
         wrong[2] = 1;
-        assert_eq!(reader.decrypt(&wrong, &data), Err(Error::IllegalParameter));
+        let refused = Err(RecordRule::Version.into());
+        assert_eq!(reader.decrypt(&wrong, &data), refused);
         assert_eq!(reader.decrypt(&header(ct, &data), &data).unwrap().1, b"x");
 
         for ty in [
@@ -893,7 +887,7 @@ mod tests {
         bytes.resize(bytes.len() + reader.expansion(), 0);
         assert_eq!(
             reader.decrypt(&header(ct, &bytes), &bytes),
-            Err(Error::RecordOverflow)
+            Err(RecordRule::PlaintextLength.into())
         );
         assert_eq!((writer.seq(), reader.seq()), (0, 0));
 
@@ -925,23 +919,23 @@ mod tests {
         }
     }
 
-    /// Decrypting a fragment shorter than `explicit_nonce + tag` returns
-    /// `Decode`, not a panic: 24 bytes for GCM, 16 for ChaCha20-Poly1305.
+    /// A fragment shorter than `explicit_nonce + tag` is
+    /// refused, not a panic: 24 bytes for GCM, 16 for ChaCha20-Poly1305.
     #[test]
     fn short_fragment_rejected() {
         let key = [0u8; 32];
         let mut gcm = RecordCrypter12::new(test_key(AeadAlg::Aes256Gcm, &key), &[0; 4]);
         let short = [0u8; 23];
-        assert!(matches!(
+        assert_eq!(
             gcm.decrypt(&header(ContentType::ApplicationData, &short), &short),
-            Err(Error::Decode)
-        ));
+            Err(RecordRule::ShortProtected.into())
+        );
         let mut chacha = RecordCrypter12::new(test_key(AeadAlg::ChaCha20Poly1305, &key), &[0; 12]);
         let short = [0u8; 15];
-        assert!(matches!(
+        assert_eq!(
             chacha.decrypt(&header(ContentType::ApplicationData, &short), &short),
-            Err(Error::Decode)
-        ));
+            Err(RecordRule::ShortProtected.into())
+        );
         // A bare tag is the minimum ChaCha20 fragment: rejected by the MAC,
         // not by the length check.
         let tag_only = [0u8; 16];

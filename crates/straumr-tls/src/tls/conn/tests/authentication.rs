@@ -239,7 +239,10 @@ fn stapled_crl_skipped_when_verification_disabled() {
 #[test]
 fn a_crl_request_with_a_body_is_refused_only_by_a_stapling_server() {
     use crate::tls::codec::ExtensionType;
-    for (crl, expected) in [(true, Err(crate::tls::Error::Decode)), (false, Ok(()))] {
+    let not_empty = Message::ClientHello
+        .extension(ExtensionType::STAPLED_CRL)
+        .breaks(FormRule::NotEmpty);
+    for (crl, expected) in [(true, Err(not_empty)), (false, Ok(()))] {
         let (mut server_config, _root_der, _leaf_der) = ca_signed_p384_leaf();
         if crl {
             server_config = server_config.with_stapled_crl(alloc::vec![0x30, 0x00]);
@@ -707,7 +710,10 @@ fn tls12_key_that_does_not_fit_the_suite_never_reaches_the_verifier() {
             .to_be_bytes(),
     );
     client.read_tls(&records.concat());
-    assert_eq!(client.process_new_packets(), Err(Error::HandshakeFailure));
+    assert_eq!(
+        client.process_new_packets(),
+        Err(ProtocolFault::CertificateSuite.into())
+    );
     assert!(verifier.0.lock().unwrap().is_empty());
 }
 

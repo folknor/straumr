@@ -16,15 +16,19 @@ use crate::tls::codec::extension as ext;
 use crate::tls::codec::offer::{DecodedHello, OfferedHello};
 use crate::tls::codec::{
     CertificateFormat, CertificateList, CertificateVerify, ClientHello, EncryptedExtensions,
-    ExtensionType, Finished, HRR_RANDOM, NamedGroup, Random, ReadCursor, ServerHello,
-    SignatureScheme, hs_type, read_handshake,
+    ExtensionType, Finished, HRR_RANDOM, NamedGroup, Random, ServerHello, SignatureScheme, hs_type,
+    read_handshake,
 };
 use crate::tls::crypto::{
     KeySchedule, Secret, SuiteParams, certificate_verify_content, finished_verify_data, kex,
     tls_exporter,
 };
 use crate::tls::plan::{CertificateRequestPlan, ServerPlan};
-use crate::tls::{AlertDescription, Error, Negotiated, ProtocolVersion, SigningKey};
+use crate::tls::{
+    AlertDescription, Due, Error, ExtensionRule, HandshakeField as Field,
+    HandshakeMessage as Message, Negotiated, ProtocolFault as Fault, ProtocolVersion, SigningKey,
+    VersionFault,
+};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 #[cfg(test)]
@@ -215,8 +219,11 @@ impl Ch1Immutable {
         early_data: bool,
         hash_len: usize,
     ) -> Result<(), Error> {
-        if self.hello != retry.hello || early_data {
-            return Err(Error::IllegalParameter);
+        if let Some(field) = first_change(&self.hello, &retry.hello) {
+            return Err(Fault::RetryChanged(field).into());
+        }
+        if early_data {
+            return Err(Fault::RetryEarlyData.into());
         }
         // RFC 8446 §4.1.4 permits dropping only incompatible PSKs.
         // Our SHA-256 and SHA-384 suites have distinct binder lengths.
@@ -225,13 +232,45 @@ impl Ch1Immutable {
             if remaining.peek() == Some(&identity) {
                 remaining.next();
             } else if identity.1 == hash_len {
-                return Err(Error::IllegalParameter);
+                return Err(Fault::RetryPskLost.into());
             }
         }
         if remaining.next().is_some() {
-            return Err(Error::IllegalParameter);
+            return Err(Fault::RetryPskLeft.into());
         }
         Ok(())
+    }
+}
+
+/// The first field in which two hellos differ, or `None` if they are equal. An extension is named
+/// if the lists agree on the types as far as that one. Otherwise it is the list that changed.
+fn first_change(first: &ClientHello, second: &ClientHello) -> Option<Field> {
+    let ClientHello {
+        legacy_version,
+        random,
+        session_id,
+        cipher_suites,
+        extensions,
+    } = first;
+    if *legacy_version != second.legacy_version {
+        return Some(Field::LegacyVersion);
+    }
+    if *random != second.random {
+        return Some(Field::Random);
+    }
+    if *session_id != second.session_id {
+        return Some(Field::SessionId);
+    }
+    if *cipher_suites != second.cipher_suites {
+        return Some(Field::CipherSuites);
+    }
+    let pairs = extensions.iter().zip(&second.extensions);
+    let changed = pairs.clone().find(|(old, new)| old != new);
+    match changed {
+        Some(((old, _), (new, _))) if old == new => Some(Field::Extension(*new)),
+        Some(_) => Some(Field::Extensions),
+        None if extensions.len() != second.extensions.len() => Some(Field::Extensions),
+        None => None,
     }
 }
 
@@ -259,17 +298,19 @@ mod retry_tests {
         changed.legacy_version -= 1;
         assert_eq!(
             first.verify_ch2_matches(&snapshot(&changed), false, 32),
-            Err(Error::IllegalParameter)
+            Err(Fault::RetryChanged(Field::LegacyVersion).into())
         );
+        let lost = || Err(Fault::RetryPskLost.into());
+        let left = || Err(Fault::RetryPskLeft.into());
         hello.extensions[1] = psk(4);
         assert_eq!(
             first.verify_ch2_matches(&snapshot(&hello), false, 32),
-            Err(Error::IllegalParameter)
+            lost()
         );
         hello.extensions[1] = (ExtensionType::PADDING, alloc::vec![0;16]);
         assert_eq!(
             first.verify_ch2_matches(&snapshot(&hello), false, 32),
-            Err(Error::IllegalParameter)
+            lost()
         );
         first
             .verify_ch2_matches(&snapshot(&hello), false, 48)
@@ -289,10 +330,10 @@ mod retry_tests {
         two.verify_ch2_matches(&snapshot(&ordered), false, 32)
             .unwrap();
         for (ids, hash_len, expected) in [
-            (&[4, 3][..], 32, Err(Error::IllegalParameter)),
-            (&[4, 3], 48, Err(Error::IllegalParameter)),
-            (&[3, 4, 5], 32, Err(Error::IllegalParameter)),
-            (&[4], 32, Err(Error::IllegalParameter)),
+            (&[4, 3][..], 32, lost()),
+            (&[4, 3], 48, left()),
+            (&[3, 4, 5], 32, left()),
+            (&[4], 32, lost()),
             (&[4], 48, Ok(())),
         ] {
             ordered.extensions[1] = several(ids);
@@ -303,10 +344,54 @@ mod retry_tests {
             );
         }
         hello.extensions[0].1[0] = 8;
+        let changed = Fault::RetryChanged(Field::Extension(ExtensionType(0xff11)));
         assert_eq!(
             first.verify_ch2_matches(&snapshot(&hello), false, 32),
-            Err(Error::IllegalParameter)
+            Err(changed.into())
         );
+    }
+
+    /// The field that is named is the first that differs, and an extension only as far as the
+    /// two lists have the same types.
+    #[test]
+    fn the_first_change_is_named() {
+        type Change = fn(&mut ClientHello);
+        const A: ExtensionType = ExtensionType(1);
+        const B: ExtensionType = ExtensionType(2);
+        let first = ClientHello {
+            legacy_version: 0x0303,
+            random: [1; 32],
+            session_id: Vec::new(),
+            cipher_suites: alloc::vec![CipherSuite(1), CipherSuite(2)],
+            extensions: alloc::vec![(A, Vec::new()), (B, Vec::new())],
+        };
+        assert_eq!(first_change(&first, &first), None);
+        // Each is made on top of those behind it, and is the one that is told.
+        let changes: [(Change, Field); 9] = [
+            (
+                |ch| ch.extensions.push((ExtensionType(3), Vec::new())),
+                Field::Extensions,
+            ),
+            (|ch| ch.extensions.truncate(1), Field::Extensions),
+            (
+                |ch| ch.extensions = alloc::vec![(A, Vec::new()), (B, alloc::vec![1])],
+                Field::Extension(B),
+            ),
+            (|ch| ch.extensions.swap(0, 1), Field::Extensions),
+            (
+                |ch| ch.extensions = alloc::vec![(A, alloc::vec![1])],
+                Field::Extension(A),
+            ),
+            (|ch| ch.cipher_suites.reverse(), Field::CipherSuites),
+            (|ch| ch.session_id.push(1), Field::SessionId),
+            (|ch| ch.random[0] ^= 1, Field::Random),
+            (|ch| ch.legacy_version -= 1, Field::LegacyVersion),
+        ];
+        let mut second = first.clone();
+        for (change, field) in changes {
+            change(&mut second);
+            assert_eq!(first_change(&first, &second), Some(field));
+        }
     }
 }
 
@@ -784,8 +869,7 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection<R> {
     }
 
     fn dispatch_handshake(&mut self, msg: &[u8]) -> Result<(), Error> {
-        let mut c = ReadCursor::new(msg);
-        let (msg_type, body) = read_handshake(&mut c)?;
+        let (msg_type, body) = read_handshake(msg)?;
         match self.state {
             State::WaitClientHello => self.on_client_hello(msg_type, body, msg),
             State::WaitClientHelloRetry => self.on_client_hello_retry(msg_type, body, msg),
@@ -793,7 +877,10 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection<R> {
             State::WaitClientCertVerify => self.on_client_cert_verify(msg_type, body, msg),
             State::WaitClientFinished => self.on_client_finished(msg_type, body, msg),
             State::Connected => self.on_post_handshake(msg_type, body),
-            _ => Err(Error::UnexpectedMessage),
+            State::AwaitingCertVerifySignature => {
+                Err(Fault::BeforeServerFinished(Message::of(msg_type)).into())
+            }
+            State::Closed(_) => Err(Fault::AfterEnd(Message::of(msg_type)).into()),
         }
     }
 
@@ -803,7 +890,7 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection<R> {
     fn on_post_handshake(&mut self, msg_type: u8, body: &[u8]) -> Result<(), Error> {
         match msg_type {
             hs_type::KEY_UPDATE => self.core.receive_key_update(body),
-            _ => Err(Error::UnexpectedMessage),
+            _ => Err(Fault::AfterFinished(Message::of(msg_type)).into()),
         }
     }
 
@@ -852,16 +939,17 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection<R> {
         is_retry: bool,
     ) -> Result<(), Error> {
         if msg_type != hs_type::CLIENT_HELLO {
-            return Err(Error::UnexpectedMessage);
+            return Err(Fault::OutOfTurn(Message::of(msg_type), Due::ClientHello).into());
         }
 
-        self.core.require_handshake_boundary()?;
+        self.core.require_handshake_boundary(Message::ClientHello)?;
         let offer = match self.opening.take() {
             Some(offer) => *offer,
             None => DecodedHello::decode(body)?,
         };
         let ch = &offer.hello;
         let fields = OfferedHello::parse(ch);
+        let missing = |ty| Fault::Extension(Message::ClientHello, ty, ExtensionRule::Missing);
         let early_data = fields.early_data()?;
         // RFC 8446 §5: from the first ClientHello on, a peer in middlebox-
         // compatibility mode may send a dummy change_cipher_spec (it does so
@@ -884,7 +972,7 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection<R> {
             let hash_len = suite.hash.output_len();
             // CH1 necessarily had key_share for us to request a retry.
             if !fields.has_shares() {
-                return Err(Error::MissingExtension);
+                return Err(missing(ExtensionType::KEY_SHARE).into());
             }
             let identities = fields.identities()?;
             let retry = Ch1Immutable::from_ch(ch.clone(), identities);
@@ -905,7 +993,7 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection<R> {
             fields.identities()?
         };
         if !offer.offers_tls13()? {
-            return Err(Error::UnsupportedVersion);
+            return Err(VersionFault::NoTls13Offered.into());
         }
 
         // On retry, we reuse the suite picked at CH1 - the §4.1.4 immutability
@@ -937,7 +1025,9 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection<R> {
         // RFC 8446 §4.2.3: a server authenticating with a certificate MUST
         // abort with `missing_extension` when `signature_algorithms` is
         // absent, which a client that counts on its PSK may do.
-        let offered = fields.signatures()?.ok_or(Error::MissingExtension)?;
+        let offered = fields
+            .signatures()?
+            .ok_or(missing(ExtensionType::SIGNATURE_ALGORITHMS))?;
         let scheme = self
             .config
             .negotiate_sig_scheme(&offered)
@@ -983,8 +1073,11 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection<R> {
             // CH2 MUST carry exactly one share, for that group (RFC 8446
             // §4.2.8).
             Some((asked, _)) => {
-                if shares.len() != 1 || shares[0].0 != asked {
-                    return Err(Error::IllegalParameter);
+                let [(group, _)] = &shares[..] else {
+                    return Err(Fault::RetryShareCount.into());
+                };
+                if *group != asked {
+                    return Err(Fault::RetryShareGroup.into());
                 }
                 asked
             }
@@ -1053,8 +1146,11 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection<R> {
             .common
             .record_size_limit
             .filter(|_| self.core.record_size_limits().0.is_some());
-        self.core
-            .install_handshake_read(suite.crypter(&chts), inbound_limit)?;
+        self.core.install_handshake_read(
+            Message::ClientHello,
+            suite.crypter(&chts),
+            inbound_limit,
+        )?;
         // Unless it went out behind the HelloRetryRequest.
         if self.hrr.is_none() || ch.session_id.is_empty() {
             self.core.emit_ccs();
@@ -1280,7 +1376,7 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection<R> {
     ) -> Result<(), Error> {
         // Nor a `CompressedCertificate` (RFC 8879): we never ask for one.
         if msg_type != hs_type::CERTIFICATE {
-            return Err(Error::UnexpectedMessage);
+            return Err(Fault::OutOfTurn(Message::of(msg_type), Due::Certificate).into());
         }
         let chain = CertificateList::decode(body, CertificateFormat::Tls13Client)?.into_chain();
         self.core.transcript.update(raw);
@@ -1320,21 +1416,21 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection<R> {
         raw: &[u8],
     ) -> Result<(), Error> {
         if msg_type != hs_type::CERTIFICATE_VERIFY {
-            return Err(Error::UnexpectedMessage);
+            return Err(Fault::OutOfTurn(Message::of(msg_type), Due::CertificateVerify).into());
         }
         let CertificateVerify { scheme, signature } = CertificateVerify::decode(body)?;
 
         // RFC 8446 §4.4.3: rsa_pkcs1_* schemes MUST NOT appear in TLS 1.3
         // CertificateVerify (legacy chain signatures only).
         if scheme.is_rsa_pkcs1() {
-            return Err(Error::IllegalParameter);
+            return Err(Fault::Pkcs1Signature.into());
         }
         // RFC 8446 §4.4.3: "If the CertificateVerify message is sent by a
         // client, the signature algorithm MUST be one offered in the server's
         // CertificateRequest message". A scheme outside that list is a protocol
         // violation even if the signature registry could verify it.
         if !self.config.request.schemes.contains(&scheme) {
-            return Err(Error::IllegalParameter);
+            return Err(Fault::UnofferedScheme(Message::CertificateVerify).into());
         }
 
         // The transcript at this point includes everything up to (and not
@@ -1348,6 +1444,7 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection<R> {
             .ok_or(Error::InappropriateState)?;
         crate::tls::crypto::verify_signature(
             ProtocolVersion::TLSv1_3,
+            Message::CertificateVerify,
             scheme,
             leaf_key,
             &content,
@@ -1363,7 +1460,7 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection<R> {
 
     fn on_client_finished(&mut self, msg_type: u8, body: &[u8], raw: &[u8]) -> Result<(), Error> {
         if msg_type != hs_type::FINISHED {
-            return Err(Error::UnexpectedMessage);
+            return Err(Fault::OutOfTurn(Message::of(msg_type), Due::Finished).into());
         }
         // Taken, not borrowed: nothing after this message needs them, and a
         // failure here ends the connection.
@@ -1435,11 +1532,17 @@ mod tests {
     use crate::test_util::rsa_test_key_a;
     use crate::tls::ContentType;
     use crate::tls::codec::read_record;
-    use crate::tls::refusal::expect::*;
+    use crate::tls::refusal::expect::{Fault, *};
+    use crate::tls::{FormRule, KeyShareRule, ProtocolFault, RecordRule};
     use crate::x509::{Certificate, DistinguishedName, Time, Validity};
     use straumr_crypto::hash::Sha256;
     use straumr_crypto::rsa::BoxedRsaPrivateKey;
     use straumr_test_support::from_hex_vec;
+
+    /// That the hello has no such extension.
+    fn missing(ty: ExtensionType) -> Error {
+        ProtocolFault::Extension(Message::ClientHello, ty, ExtensionRule::Missing).into()
+    }
 
     /// An RNG that returns a fixed script of bytes, then zeros - to reproduce
     /// the RFC 8448 server random and ephemeral key exactly.
@@ -1547,13 +1650,19 @@ mod tests {
         assert!(server.pending_signature().is_some());
         let _ = server.write_tls();
 
+        // No message may come now, by the state alone. In plaintext the record is refused before.
+        assert_eq!(
+            server.dispatch_handshake(&[hs_type::FINISHED, 0, 0, 0]),
+            Err(ProtocolFault::BeforeServerFinished(Message::Finished).into())
+        );
+
         // A stray plaintext handshake message while suspended is fatal and
         // closes the connection, taking the parked flight with it.
         server.read_tls(&[0x16, 0x03, 0x03, 0, 4, hs_type::FINISHED, 0, 0, 0]);
-        assert!(matches!(
+        assert_eq!(
             server.process_new_packets(),
-            Err(Error::UnexpectedMessage)
-        ));
+            Err(RecordRule::PlaintextHandshake.into())
+        );
         assert!(matches!(
             server.state,
             State::Closed(Closed {
@@ -1591,10 +1700,10 @@ mod tests {
         };
         let mut server = ServerConnection::new(test_server_config(), rng);
         server.read_tls(&[20, 0x03, 0x03, 0, 1, 1]);
-        assert!(matches!(
+        assert_eq!(
             server.process_new_packets(),
-            Err(crate::tls::Error::UnexpectedMessage)
-        ));
+            Err(RecordRule::ChangeCipherSpecTurn.into())
+        );
     }
 
     // RFC 8446 §4.2.11: pre_shared_key MUST be the last extension in the
@@ -1630,7 +1739,7 @@ mod tests {
         let err = server
             .on_client_hello(hs_type::CLIENT_HELLO, body, &raw)
             .unwrap_err();
-        assert!(matches!(err, Error::IllegalParameter));
+        assert_eq!(err, ProtocolFault::PskOrder.into());
     }
 
     /// Feeds a forged TLS 1.3 ClientHello carrying exactly `extensions` to a
@@ -1662,12 +1771,14 @@ mod tests {
         // A misplaced PSK is refused before errors in its lists or the versions.
         assert_eq!(
             forged_ch_result(alloc::vec![bad_psk, malformed_versions.clone()]),
-            Err(Error::IllegalParameter)
+            Err(ProtocolFault::PskOrder.into())
         );
         // Version decoding comes before checking for a missing key share.
         assert_eq!(
             forged_ch_result(alloc::vec![malformed_versions]),
-            Err(Error::Decode)
+            Err(Message::ClientHello
+                .extension(ExtensionType::SUPPORTED_VERSIONS)
+                .breaks(FormRule::CutEntry))
         );
         // The pair is mandatory before either member's body is interpreted.
         assert_eq!(
@@ -1675,7 +1786,7 @@ mod tests {
                 ext::client_supported_versions(),
                 (ExtensionType::KEY_SHARE, Vec::new())
             ]),
-            Err(Error::MissingExtension)
+            Err(missing(ExtensionType::SUPPORTED_GROUPS))
         );
     }
 
@@ -1693,16 +1804,10 @@ mod tests {
         ]
     }
 
-    /// The baseline forged CH must get past the §9.2 checks (it fails later,
-    /// on the bogus X25519 share, but never with `missing_extension`) so the
-    /// negative tests below prove something.
+    /// The baseline forged CH is accepted, so the negative tests below prove something.
     #[test]
     fn well_formed_forged_ch_passes_mandatory_extension_checks() {
-        let err = forged_ch_result(well_formed_ch_extensions());
-        assert!(
-            !matches!(err, Err(Error::MissingExtension)),
-            "baseline CH was rejected as missing an extension: {err:?}"
-        );
+        assert_eq!(forged_ch_result(well_formed_ch_extensions()), Ok(()));
     }
 
     /// RFC 8446 §9.2: a TLS 1.3 ClientHello without `key_share` (and not
@@ -1717,8 +1822,8 @@ mod tests {
             })
             .collect();
         let err = forged_ch_result(exts).unwrap_err();
-        assert!(matches!(err, Error::MissingExtension), "{err:?}");
-        assert_eq!(err.alert(), AlertDescription::MissingExtension);
+        assert_eq!(err, ProtocolFault::NoKeyExchange.into());
+        assert_eq!(err.alert().as_u8(), 109);
     }
 
     /// RFC 8446 §9.2: `supported_groups` without `key_share` is
@@ -1730,8 +1835,8 @@ mod tests {
             .filter(|(t, _)| *t != ExtensionType::KEY_SHARE)
             .collect();
         let err = forged_ch_result(exts).unwrap_err();
-        assert!(matches!(err, Error::MissingExtension), "{err:?}");
-        assert_eq!(err.alert(), AlertDescription::MissingExtension);
+        assert_eq!(err, missing(ExtensionType::KEY_SHARE));
+        assert_eq!(err.alert().as_u8(), 109);
     }
 
     /// RFC 8446 §9.2: `key_share` without `supported_groups` is
@@ -1743,8 +1848,8 @@ mod tests {
             .filter(|(t, _)| *t != ExtensionType::SUPPORTED_GROUPS)
             .collect();
         let err = forged_ch_result(exts).unwrap_err();
-        assert!(matches!(err, Error::MissingExtension), "{err:?}");
-        assert_eq!(err.alert(), AlertDescription::MissingExtension);
+        assert_eq!(err, missing(ExtensionType::SUPPORTED_GROUPS));
+        assert_eq!(err.alert().as_u8(), 109);
     }
 
     /// Feeds a forged TLS 1.3 ClientHello advertising `groups` and sharing
@@ -1802,15 +1907,18 @@ mod tests {
         let groups = [NamedGroup::X25519, NamedGroup::SECP256R1];
         let share = (groups[0], alloc::vec![42;32]);
         let p256 = (groups[1], alloc::vec![4;65]);
-        for list in [[share.clone(), share.clone()], [p256, share.clone()]] {
-            assert_eq!(
-                default_server_after_ch(&groups, &list).1,
-                Err(Error::IllegalParameter)
-            );
+        for (list, fault) in [
+            (
+                [share.clone(), share.clone()],
+                ProtocolFault::DuplicateShare,
+            ),
+            ([p256, share.clone()], ProtocolFault::ShareOrder),
+        ] {
+            assert_eq!(default_server_after_ch(&groups, &list).1, Err(fault.into()));
         }
         assert_eq!(
             default_server_after_ch(&groups[1..], &[share]).1,
-            Err(Error::IllegalParameter)
+            Err(ProtocolFault::ShareOrder.into())
         );
     }
 
@@ -1920,17 +2028,26 @@ mod tests {
         };
         let same = |_: &mut ClientHello| ();
         assert_eq!(answer(&same, &[P]), Ok(Some(P)));
-        for shares in [&[X][..], &[X, P], &[]] {
-            assert_eq!(answer(&same, shares), Err(Error::IllegalParameter));
+        for (shares, fault) in [
+            (&[X][..], ProtocolFault::RetryShareGroup),
+            // Neither has a share for another group alone, so it is the number that is told.
+            (&[X, P], ProtocolFault::RetryShareCount),
+            (&[], ProtocolFault::RetryShareCount),
+        ] {
+            assert_eq!(answer(&same, shares), Err(fault.into()));
         }
         let moved = |hello: &mut ClientHello| hello.extensions.rotate_right(1);
-        assert_eq!(answer(&moved, &[P]), Err(Error::IllegalParameter));
+        let changed = ProtocolFault::RetryChanged(Field::Extensions);
+        assert_eq!(answer(&moved, &[P]), Err(changed.into()));
         let removed = |hello: &mut ClientHello| {
             hello
                 .extensions
                 .retain(|(ty, _)| *ty != ExtensionType::KEY_SHARE);
         };
-        assert_eq!(answer(&removed, &[P]), Err(Error::MissingExtension));
+        assert_eq!(
+            answer(&removed, &[P]),
+            Err(missing(ExtensionType::KEY_SHARE))
+        );
     }
 
     /// RFC 8446 §4.1.4. A retry needs both the outstanding request and
@@ -1984,7 +2101,7 @@ mod tests {
             .emit_hello_retry_request(forged_hello(&[x], &[]), Vec::new(), suite, x)
             .unwrap_err();
         assert_eq!(err, Error::Internal(crate::tls::InternalFault::SecondRetry));
-        assert_eq!(err.alert(), AlertDescription::HandshakeFailure);
+        assert_eq!(err.alert().as_u8(), 40);
     }
 
     /// A bad share for the best group is the client's fault. It is not asked for
@@ -1997,7 +2114,8 @@ mod tests {
             &[NamedGroup::SECP384R1, NamedGroup::X25519],
             &[bad, valid_share(NamedGroup::X25519)],
         );
-        assert_eq!(result, Err(Error::IllegalParameter));
+        let point = ProtocolFault::KeyShare(Message::ClientHello, KeyShareRule::Point);
+        assert_eq!(result, Err(point.into()));
         assert!(server.hrr.is_none());
     }
 
@@ -2027,8 +2145,8 @@ mod tests {
             .filter(|(t, _)| *t != ExtensionType::SIGNATURE_ALGORITHMS)
             .collect();
         let err = forged_ch_result(exts).unwrap_err();
-        assert!(matches!(err, Error::MissingExtension), "{err:?}");
-        assert_eq!(err.alert(), AlertDescription::MissingExtension);
+        assert_eq!(err, missing(ExtensionType::SIGNATURE_ALGORITHMS));
+        assert_eq!(err.alert().as_u8(), 109);
     }
 
     /// RFC 8446 §4.2.9: `pre_shared_key` without `psk_key_exchange_modes`
@@ -2041,8 +2159,8 @@ mod tests {
             .collect();
         exts.push(ext::client_pre_shared_key(&[(&[0x77; 16], 32)]));
         let err = forged_ch_result(exts).unwrap_err();
-        assert!(matches!(err, Error::MissingExtension), "{err:?}");
-        assert_eq!(err.alert(), AlertDescription::MissingExtension);
+        assert_eq!(err, missing(ExtensionType::PSK_KEY_EXCHANGE_MODES));
+        assert_eq!(err.alert().as_u8(), 109);
     }
 
     /// RFC 8446 §4.2.9: a client that only offers `psk_ke` may legally omit
@@ -2119,13 +2237,14 @@ mod tests {
         assert_eq!(outcome(good.clone(), None, true), Ok((false, true)));
         assert_eq!(
             outcome(good, Some(ExtensionType::SIGNATURE_ALGORITHMS), false),
-            Err(Error::MissingExtension)
+            Err(missing(ExtensionType::SIGNATURE_ALGORITHMS))
         );
         // What a client marks as early data has an empty body and a PSK.
+        let early_data = Message::ClientHello.extension(ExtensionType::EARLY_DATA);
         for (early, psk, expected) in [
             (&[][..], true, Ok(())),
-            (&[0], true, Err(Error::Decode)),
-            (&[], false, Err(Error::IllegalParameter)),
+            (&[0], true, Err(early_data.breaks(FormRule::NotEmpty))),
+            (&[], false, Err(ProtocolFault::EarlyDataWithoutPsk.into())),
         ] {
             let mut extensions = well_formed_ch_extensions();
             extensions.push((ExtensionType::EARLY_DATA, early.to_vec()));
@@ -2136,7 +2255,11 @@ mod tests {
         }
         let short = ext::client_pre_shared_key(&[(b"ticket", 31)]).1;
         for retry in [false, true] {
-            assert_eq!(outcome(short.clone(), None, retry), Err(Error::Decode));
+            let binder = Message::ClientHello.field(Field::PskBinder);
+            assert_eq!(
+                outcome(short.clone(), None, retry),
+                Err(binder.breaks(FormRule::TooShort))
+            );
         }
     }
 
@@ -2265,7 +2388,7 @@ mod tests {
 
     /// RFC 8446 §4.2.8.2: P-256/P-384 key shares must be uncompressed
     /// points. A compressed (`0x02`/`0x03`) share of an otherwise valid
-    /// point is `illegal_parameter`.
+    /// point is `illegal_parameter`, for its length already.
     #[test]
     fn compressed_ec_key_share_is_rejected() {
         for (curve, group) in [
@@ -2297,7 +2420,7 @@ mod tests {
             .encode();
             assert_eq!(
                 server.on_client_hello(hs_type::CLIENT_HELLO, &ch1[4..], &ch1),
-                Err(Error::IllegalParameter)
+                Err(ProtocolFault::KeyShare(Message::ClientHello, KeyShareRule::Length).into())
             );
         }
     }

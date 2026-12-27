@@ -4,11 +4,14 @@
 //! construction/parsing of individual extensions lives in the handshake logic.
 
 use super::{
-    CipherSuite, ExtensionType, Random, ReadCursor, SignatureScheme, extension as ext, put_u8,
-    put_u16, with_len_u8, with_len_u16, with_len_u24,
+    CipherSuite, Cursor, ExtensionType, Random, SignatureScheme, extension as ext, put_u8, put_u16,
+    with_len_u8, with_len_u16, with_len_u24,
 };
-use crate::tls::Error;
 use crate::tls::limits::MAX_EXTENSIONS;
+use crate::tls::{
+    Error, ExtensionRule, FormRule, HandshakeField as Field, HandshakeMessage as Message,
+    ProtocolFault, VersionFault,
+};
 use alloc::vec::Vec;
 
 /// Handshake message type codes.
@@ -20,6 +23,8 @@ pub(crate) mod hs_type {
     pub(crate) const CLIENT_HELLO: u8 = 1;
     pub(crate) const SERVER_HELLO: u8 = 2;
     pub(crate) const NEW_SESSION_TICKET: u8 = 4;
+    /// Never sent or accepted: early data is always declined. Known by name for the error.
+    pub(crate) const END_OF_EARLY_DATA: u8 = 5;
     pub(crate) const ENCRYPTED_EXTENSIONS: u8 = 8;
     pub(crate) const CERTIFICATE: u8 = 11;
     /// `server_key_exchange` (RFC 5246 §7.4.3). TLS 1.2 only.
@@ -43,6 +48,8 @@ pub(crate) mod hs_type {
     pub(crate) const CLIENT_KEY_EXCHANGE: u8 = 16;
     pub(crate) const FINISHED: u8 = 20;
     pub(crate) const KEY_UPDATE: u8 = 24;
+    /// RFC 8879. Neither offered nor accepted, and known by name for the error.
+    pub(crate) const COMPRESSED_CERTIFICATE: u8 = 25;
 }
 
 /// RFC 8446 §4.1.3 downgrade markers in the last eight bytes of ServerHello.random.
@@ -62,17 +69,18 @@ pub(crate) type RawExtension = (ExtensionType, Vec<u8>);
 
 pub(crate) const HANDSHAKE_HEADER_LEN: usize = 4;
 
-fn read_header(cursor: &mut ReadCursor<'_>) -> Result<(u8, usize), Error> {
-    Ok((cursor.u8()?, cursor.u24()?))
+/// The type of a message, the length of its body, and what follows the header.
+fn read_header(bytes: &[u8]) -> Option<(u8, usize, &[u8])> {
+    let ([kind, length @ ..], rest) = bytes.split_first_chunk::<HANDSHAKE_HEADER_LEN>()?;
+    Some((*kind, super::u24(*length), rest))
 }
 
 /// Total handshake length as soon as the four-byte header is available.
 /// The selector and both record layers must agree before buffering the body.
 pub(crate) fn handshake_len(bytes: &[u8]) -> Result<Option<usize>, Error> {
-    if bytes.len() < HANDSHAKE_HEADER_LEN {
+    let Some((kind, body_len, _)) = read_header(bytes) else {
         return Ok(None);
-    }
-    let (kind, body_len) = read_header(&mut ReadCursor::new(bytes))?;
+    };
     let len = HANDSHAKE_HEADER_LEN + body_len;
     if kind == hs_type::CLIENT_HELLO {
         crate::tls::limits::MAX_CLIENT_HELLO.check(len)?;
@@ -80,11 +88,12 @@ pub(crate) fn handshake_len(bytes: &[u8]) -> Result<Option<usize>, Error> {
     Ok(Some(len))
 }
 
-/// Reads one handshake message header, returning `(msg_type, body)`.
-pub(crate) fn read_handshake<'a>(cursor: &mut ReadCursor<'a>) -> Result<(u8, &'a [u8]), Error> {
-    let (msg_type, len) = read_header(cursor)?;
-    let body = cursor.take(len)?;
-    Ok((msg_type, body))
+/// The type and the body of the message at the front of `bytes`. The engines have it whole from
+/// the reassembly.
+pub(crate) fn read_handshake(bytes: &[u8]) -> Result<(u8, &[u8]), Error> {
+    read_header(bytes)
+        .and_then(|(kind, len, rest)| Some((kind, rest.get(..len)?)))
+        .ok_or(ProtocolFault::CutMessage.into())
 }
 
 pub(super) fn encode_handshake(
@@ -110,7 +119,11 @@ impl Finished<'_> {
     }
 
     pub(crate) fn decode_tls12(body: &[u8]) -> Result<&crate::tls::crypto::prf::VerifyData, Error> {
-        body.try_into().map_err(|_| Error::Decode)
+        body.try_into().map_err(|_| {
+            Message::Finished
+                .field(Field::Body)
+                .breaks(FormRule::Length)
+        })
     }
 }
 
@@ -128,10 +141,11 @@ impl<'a> CertificateVerify<'a> {
     }
 
     pub(crate) fn decode(body: &'a [u8]) -> Result<Self, Error> {
-        let mut c = ReadCursor::new(body);
-        let scheme = SignatureScheme(c.u16()?);
-        let signature = c.vec_u16()?;
-        c.expect_empty()?;
+        const THIS: Message = Message::CertificateVerify;
+        let mut c = Cursor::new(body);
+        let scheme = SignatureScheme(c.u16(THIS.field(Field::SignatureScheme))?);
+        let signature = c.vec_u16(THIS.field(Field::Signature))?;
+        c.end(THIS.field(Field::Body))?;
         Ok(Self { scheme, signature })
     }
 }
@@ -146,10 +160,11 @@ impl EncryptedExtensions {
     }
 
     pub(crate) fn decode(body: &[u8]) -> Result<Self, Error> {
-        let mut c = ReadCursor::new(body);
-        let block = c.vec_u16()?;
-        c.expect_empty()?;
-        Ok(Self(parse_extensions(block)?))
+        const THIS: Message = Message::EncryptedExtensions;
+        let mut c = Cursor::new(body);
+        let block = c.vec_u16(THIS.field(Field::Extensions))?;
+        c.end(THIS.field(Field::Body))?;
+        Ok(Self(parse_extensions(block, THIS)?))
     }
 }
 
@@ -190,18 +205,22 @@ fn check_extension_lengths(extensions: &[RawExtension]) -> Result<(), Error> {
     Ok(())
 }
 
-pub(crate) fn parse_extensions(bytes: &[u8]) -> Result<Vec<RawExtension>, Error> {
-    let mut c = ReadCursor::new(bytes);
+/// The list of extensions `bytes` of a `message`.
+pub(crate) fn parse_extensions(bytes: &[u8], message: Message) -> Result<Vec<RawExtension>, Error> {
+    let mut c = Cursor::entries(bytes);
     let mut out: Vec<RawExtension> = Vec::new();
     while !c.is_empty() {
-        let ty = ExtensionType(c.u16()?);
-        let data = c.vec_u16()?;
+        let ty = ExtensionType(c.u16(message.field(Field::Extensions))?);
+        let place = message.extension(ty);
+        let data = c
+            .vec_u16(place)
+            .map_err(|_| place.breaks(FormRule::Short))?;
         MAX_EXTENSIONS.check_next(out.len())?;
         // RFC 8446 §4.2: every extension type may appear at most once in a
         // single handshake message. With the count capped above, this scan
         // is at most MAX_EXTENSIONS^2 comparisons - negligible.
         if out.iter().any(|(t, _)| *t == ty) {
-            return Err(Error::IllegalParameter);
+            return Err(ProtocolFault::Extension(message, ty, ExtensionRule::Twice).into());
         }
         out.push((ty, data.to_vec()));
     }
@@ -212,18 +231,30 @@ pub(crate) fn parse_extensions(bytes: &[u8]) -> Result<Vec<RawExtension>, Error>
 /// §7.4.1.2/§7.4.1.3). The wire vector allows 255 bytes, the field 32; a
 /// longer one is out of the specified range - `decode_error` (RFC 8446 §6.2)
 /// - and must never be echoed back.
-fn read_session_id(c: &mut ReadCursor<'_>) -> Result<Vec<u8>, Error> {
-    let sid = c.vec_u8()?;
+fn read_session_id(c: &mut Cursor<'_>, message: Message) -> Result<Vec<u8>, Error> {
+    let place = message.field(Field::SessionId);
+    let sid = c.vec_u8(place)?;
     if sid.len() > 32 {
-        return Err(Error::Decode);
+        return Err(place.breaks(FormRule::TooLong));
     }
     Ok(sid.to_vec())
 }
 
-fn read_random(c: &mut ReadCursor<'_>) -> Result<Random, Error> {
-    let mut r = [0u8; 32];
-    r.copy_from_slice(c.take(32)?);
-    Ok(r)
+fn read_random(c: &mut Cursor<'_>, message: Message) -> Result<Random, Error> {
+    c.array(message.field(Field::Random))
+}
+
+/// The extensions at the end of a hello. When nothing follows the compression, there are none:
+/// SSL 3.0 (and the earliest TLS 1.0 clients) predate them, and a server that has none can leave
+/// out their length as well (RFC 5246 §7.4.1.3).
+fn read_hello_extensions(c: &mut Cursor<'_>, message: Message) -> Result<Vec<RawExtension>, Error> {
+    let extensions = if c.is_empty() {
+        Vec::new()
+    } else {
+        parse_extensions(c.vec_u16(message.field(Field::Extensions))?, message)?
+    };
+    c.end(message.field(Field::Body))?;
+    Ok(extensions)
 }
 
 /// A `ClientHello` handshake message.
@@ -300,29 +331,23 @@ impl ClientHello {
     }
 
     pub(super) fn decode_with_compression(body: &[u8]) -> Result<(Self, &[u8]), Error> {
-        let mut c = ReadCursor::new(body);
-        let legacy_version = c.u16()?;
-        let random = read_random(&mut c)?;
-        let session_id = read_session_id(&mut c)?;
-        let cs_bytes = c.vec_u16()?;
+        const THIS: Message = Message::ClientHello;
+        let suites = THIS.field(Field::CipherSuites);
+        let mut c = Cursor::new(body);
+        let legacy_version = c.u16(THIS.field(Field::LegacyVersion))?;
+        let random = read_random(&mut c, THIS)?;
+        let session_id = read_session_id(&mut c, THIS)?;
+        let cs_bytes = c.vec_u16(suites)?;
         if cs_bytes.is_empty() {
-            return Err(Error::Decode);
+            return Err(suites.breaks(FormRule::Empty));
         }
-        let mut cs = ReadCursor::new(cs_bytes);
+        let mut cs = Cursor::entries(cs_bytes);
         let mut cipher_suites = Vec::new();
         while !cs.is_empty() {
-            cipher_suites.push(CipherSuite(cs.u16()?));
+            cipher_suites.push(CipherSuite(cs.u16(suites)?));
         }
-        let compression = c.vec_u8()?;
-        // SSL 3.0 (and the earliest TLS 1.0 clients) predate the extensions
-        // block: when nothing follows the compression list, there are simply no
-        // extensions. TLS 1.x ClientHellos always carry it.
-        let extensions = if c.is_empty() {
-            Vec::new()
-        } else {
-            parse_extensions(c.vec_u16()?)?
-        };
-        c.expect_empty()?;
+        let compression = c.vec_u8(THIS.field(Field::CompressionMethods))?;
+        let extensions = read_hello_extensions(&mut c, THIS)?;
         Ok((
             ClientHello {
                 legacy_version,
@@ -368,25 +393,22 @@ impl ServerHello {
     /// version is one that no client here offers, which RFC 5246 appendix E.1
     /// has it answer with `protocol_version`.
     pub(crate) fn decode(body: &[u8]) -> Result<Self, Error> {
-        let mut c = ReadCursor::new(body);
-        if c.u16()? != crate::tls::ProtocolVersion::TLSv1_2.as_u16() {
-            return Err(Error::UnsupportedVersion);
+        // A HelloRetryRequest has the same type and form, and only TLS 1.3 knows it by its
+        // random. So what is wrong with the form is told of a ServerHello in either case.
+        const THIS: Message = Message::ServerHello;
+        let mut c = Cursor::new(body);
+        let version = c.u16(THIS.field(Field::LegacyVersion))?;
+        if version != crate::tls::ProtocolVersion::TLSv1_2.as_u16() {
+            return Err(VersionFault::ServerHello.into());
         }
-        let random = read_random(&mut c)?;
-        let session_id = read_session_id(&mut c)?;
-        let cipher_suite = CipherSuite(c.u16()?);
-        let compression = c.u8()?;
+        let random = read_random(&mut c, THIS)?;
+        let session_id = read_session_id(&mut c, THIS)?;
+        let cipher_suite = CipherSuite(c.u16(THIS.field(Field::CipherSuite))?);
+        let compression = c.u8(THIS.field(Field::CompressionMethod))?;
         if compression != 0 {
-            return Err(Error::IllegalParameter);
+            return Err(ProtocolFault::ServerCompression.into());
         }
-        // RFC 5246 §7.4.1.3: a server without extensions can leave out their
-        // length as well.
-        let extensions = if c.is_empty() {
-            Vec::new()
-        } else {
-            parse_extensions(c.vec_u16()?)?
-        };
-        c.expect_empty()?;
+        let extensions = read_hello_extensions(&mut c, THIS)?;
         Ok(ServerHello {
             random,
             session_id,
@@ -413,13 +435,14 @@ impl KeyUpdate {
     }
 
     pub(crate) fn decode(body: &[u8]) -> Result<Self, Error> {
-        let mut c = ReadCursor::new(body);
-        let request_update = match c.u8()? {
+        let place = Message::KeyUpdate.field(Field::Body);
+        let mut c = Cursor::new(body);
+        let request_update = match c.u8(place)? {
             0 => false,
             1 => true,
-            _ => return Err(Error::IllegalParameter),
+            _ => return Err(ProtocolFault::UpdateRequest.into()),
         };
-        c.expect_empty()?;
+        c.end(place)?;
         Ok(KeyUpdate { request_update })
     }
 }
@@ -428,20 +451,22 @@ impl KeyUpdate {
 /// is kept: no session is ever resumed. The lifetime is not judged, since it
 /// limits only a client that stores the ticket.
 pub(crate) fn validate_new_session_ticket(body: &[u8]) -> Result<(), Error> {
-    let mut c = ReadCursor::new(body);
-    let _ticket_lifetime = c.u32()?;
-    let _ticket_age_add = c.u32()?;
-    let _ticket_nonce = c.vec_u8()?;
-    if c.vec_u16()?.is_empty() {
-        return Err(Error::Decode);
+    const THIS: Message = Message::NewSessionTicket;
+    let mut c = Cursor::new(body);
+    let _ticket_lifetime = c.u32(THIS.field(Field::TicketLifetime))?;
+    let _ticket_age_add = c.u32(THIS.field(Field::TicketAgeAdd))?;
+    let _ticket_nonce = c.vec_u8(THIS.field(Field::TicketNonce))?;
+    let ticket = THIS.field(Field::Ticket);
+    if c.vec_u16(ticket)?.is_empty() {
+        return Err(ticket.breaks(FormRule::Empty));
     }
-    let extensions = parse_extensions(c.vec_u16()?)?;
-    c.expect_empty()?;
+    let extensions = parse_extensions(c.vec_u16(THIS.field(Field::Extensions))?, THIS)?;
+    c.end(THIS.field(Field::Body))?;
     for (ty, body) in &extensions {
-        ext::check_request(*ty, ext::ServerMessage::NewSessionTicket)?;
+        ext::check_request(*ty, THIS)?;
         // `uint32 max_early_data_size` (§4.2.10).
         if *ty == ExtensionType::EARLY_DATA && body.len() != 4 {
-            return Err(Error::Decode);
+            return Err(THIS.extension(*ty).breaks(FormRule::Length));
         }
     }
     Ok(())
@@ -478,6 +503,8 @@ impl NewSessionTicket {
 mod tests {
     use super::*;
 
+    const THIS: Message = Message::EncryptedExtensions;
+
     #[test]
     fn header_length_includes_all_three_octets() {
         let header = [hs_type::CERTIFICATE, 1, 2, 3];
@@ -486,8 +513,8 @@ mod tests {
         }
         assert_eq!(handshake_len(&header), Ok(Some(4 + 0x010203)));
         assert_eq!(
-            read_handshake(&mut ReadCursor::new(&header)),
-            Err(Error::Decode)
+            read_handshake(&header),
+            Err(ProtocolFault::CutMessage.into())
         );
     }
 
@@ -499,19 +526,26 @@ mod tests {
         };
         let encoded = cv.encode();
         assert_eq!(encoded, [15, 0, 0, 6, 8, 4, 0, 2, 1, 2]);
-        let (_, body) = read_handshake(&mut ReadCursor::new(&encoded)).unwrap();
+        let (_, body) = read_handshake(&encoded).unwrap();
         let decoded = CertificateVerify::decode(body).unwrap();
         assert_eq!(decoded.scheme, cv.scheme);
         assert_eq!(decoded.signature, cv.signature);
+        let refusal =
+            |field: Field, rule| Some(Message::CertificateVerify.field(field).breaks(rule));
         for n in 0..body.len() {
+            let field = if n < 2 {
+                Field::SignatureScheme
+            } else {
+                Field::Signature
+            };
             assert_eq!(
                 CertificateVerify::decode(&body[..n]).err(),
-                Some(Error::Decode)
+                refusal(field, FormRule::Short)
             );
         }
         assert_eq!(
             CertificateVerify::decode(&[body, &[0]].concat()).err(),
-            Some(Error::Decode)
+            refusal(Field::Body, FormRule::Trailing)
         );
     }
 
@@ -519,9 +553,10 @@ mod tests {
     /// a short read must fail before the session ID is even attempted.
     #[test]
     fn client_hello_short_random() {
+        let random = Message::ClientHello.field(Field::Random);
         assert_eq!(
-            read_random(&mut ReadCursor::new(&[7; 31])),
-            Err(Error::Decode)
+            read_random(&mut Cursor::new(&[7; 31]), Message::ClientHello),
+            Err(random.breaks(FormRule::Short))
         );
     }
 
@@ -570,8 +605,7 @@ mod tests {
         let bytes = ch.encode();
         assert_eq!(bytes[0], hs_type::CLIENT_HELLO);
 
-        let mut c = ReadCursor::new(&bytes);
-        let (ty, body) = read_handshake(&mut c).unwrap();
+        let (ty, body) = read_handshake(&bytes).unwrap();
         assert_eq!(ty, hs_type::CLIENT_HELLO);
         assert_eq!(ClientHello::decode(body).unwrap(), ch);
     }
@@ -585,8 +619,7 @@ mod tests {
             extensions: alloc::vec![(ExtensionType::SUPPORTED_VERSIONS, alloc::vec![0x03, 0x04])],
         };
         let bytes = sh.encode();
-        let mut c = ReadCursor::new(&bytes);
-        let (ty, body) = read_handshake(&mut c).unwrap();
+        let (ty, body) = read_handshake(&bytes).unwrap();
         assert_eq!(ty, hs_type::SERVER_HELLO);
         assert_eq!(ServerHello::decode(body).unwrap(), sh);
     }
@@ -611,10 +644,11 @@ mod tests {
             .encode()
         };
         assert!(ClientHello::decode(&ch(32)[4..]).is_ok());
-        assert!(matches!(
+        let long = |message: Message| message.field(Field::SessionId).breaks(FormRule::TooLong);
+        assert_eq!(
             ClientHello::decode(&ch(33)[4..]),
-            Err(Error::Decode)
-        ));
+            Err(long(Message::ClientHello))
+        );
 
         let sh = |n: usize| {
             ServerHello {
@@ -629,16 +663,39 @@ mod tests {
             .encode()
         };
         assert!(ServerHello::decode(&sh(32)[4..]).is_ok());
-        assert!(matches!(
+        assert_eq!(
             ServerHello::decode(&sh(33)[4..]),
-            Err(Error::Decode)
-        ));
+            Err(long(Message::ServerHello))
+        );
     }
 
     #[test]
     fn rejects_truncated() {
-        let mut c = ReadCursor::new(&[1, 0, 0, 5, 0x03]); // claims 5 body bytes, has 1
-        assert!(read_handshake(&mut c).is_err());
+        // claims 5 body bytes, has 1
+        assert_eq!(
+            read_handshake(&[1, 0, 0, 5, 0x03]),
+            Err(ProtocolFault::CutMessage.into())
+        );
+    }
+
+    /// The byte of a `KeyUpdate` is judged before what is behind it.
+    #[test]
+    fn a_key_update_is_one_byte_with_a_known_request() {
+        let form = |rule| Err(Message::KeyUpdate.field(Field::Body).breaks(rule));
+        for (body, expected) in [
+            (
+                &[1][..],
+                Ok(KeyUpdate {
+                    request_update: true,
+                }),
+            ),
+            (&[], form(FormRule::Short)),
+            (&[0, 0], form(FormRule::Trailing)),
+            (&[2], Err(ProtocolFault::UpdateRequest.into())),
+            (&[2, 0], Err(ProtocolFault::UpdateRequest.into())),
+        ] {
+            assert_eq!(KeyUpdate::decode(body), expected, "{body:?}");
+        }
     }
 
     #[test]
@@ -649,10 +706,8 @@ mod tests {
             bytes.extend_from_slice(&ExtensionType::KEY_SHARE.0.to_be_bytes());
             bytes.extend_from_slice(&[0, 0]); // empty body
         }
-        assert!(matches!(
-            parse_extensions(&bytes),
-            Err(Error::IllegalParameter)
-        ));
+        let twice = ProtocolFault::Extension(THIS, ExtensionType::KEY_SHARE, ExtensionRule::Twice);
+        assert_eq!(parse_extensions(&bytes, THIS), Err(twice.into()));
     }
 
     #[test]
@@ -669,15 +724,26 @@ mod tests {
             }
             bytes
         };
-        let ok = parse_extensions(&encode_n(most)).unwrap();
+        let ok = parse_extensions(&encode_n(most), THIS).unwrap();
         assert_eq!(ok.len(), most);
-        assert_eq!(parse_extensions(&encode_n(most + 1)), over);
+        assert_eq!(parse_extensions(&encode_n(most + 1), THIS), over);
         // The type and the body are read first, the count comes next, and a duplicate last.
         let mut cut = encode_n(most + 1);
         *cut.last_mut().unwrap() = 1; // a body of one byte, which is missing
-        assert_eq!(parse_extensions(&cut), Err(Error::Decode));
+        let last = ExtensionType(u16::try_from(most).unwrap());
+        assert_eq!(
+            parse_extensions(&cut, THIS),
+            Err(THIS.extension(last).breaks(FormRule::Short))
+        );
+        // Not even its type is whole.
+        cut.truncate(cut.len() - 3);
+        let list = THIS.field(Field::Extensions);
+        assert_eq!(
+            parse_extensions(&cut, THIS),
+            Err(list.breaks(FormRule::CutEntry))
+        );
         let twice = [encode_n(most), encode_n(1)].concat();
-        assert_eq!(parse_extensions(&twice), over);
+        assert_eq!(parse_extensions(&twice, THIS), over);
     }
 
     #[test]
@@ -697,15 +763,26 @@ mod tests {
         assert_eq!(plain[0], hs_type::NEW_SESSION_TICKET);
         let trailing = [&plain[..], &[0]].concat();
         let twice = [early(&[0; 4]), early(&[0; 4])].concat();
+        const TICKET: Message = Message::NewSessionTicket;
+        const EARLY: ExtensionType = ExtensionType::EARLY_DATA;
+        let form = |field, rule| Err(TICKET.field(field).breaks(rule));
+        let length = || Err(TICKET.extension(EARLY).breaks(FormRule::Length));
+        let repeated = ProtocolFault::Extension(TICKET, EARLY, ExtensionRule::Twice);
         for (message, expected) in [
             (plain.clone(), Ok(())),
             (ticket(&[1], early(&[0, 0, 0x40, 0])), Ok(())),
-            (ticket(&[], Vec::new()), Err(Error::Decode)),
-            (ticket(&[1], early(&[])), Err(Error::Decode)),
-            (ticket(&[1], early(&[0; 5])), Err(Error::Decode)),
-            (ticket(&[1], twice), Err(Error::IllegalParameter)),
-            (plain[..plain.len() - 1].to_vec(), Err(Error::Decode)),
-            (trailing, Err(Error::Decode)),
+            (
+                ticket(&[], Vec::new()),
+                form(Field::Ticket, FormRule::Empty),
+            ),
+            (ticket(&[1], early(&[])), length()),
+            (ticket(&[1], early(&[0; 5])), length()),
+            (ticket(&[1], twice), Err(repeated.into())),
+            (
+                plain[..plain.len() - 1].to_vec(),
+                form(Field::Extensions, FormRule::Short),
+            ),
+            (trailing, form(Field::Body, FormRule::Trailing)),
         ] {
             assert_eq!(validate_new_session_ticket(&message[4..]), expected);
         }

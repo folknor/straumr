@@ -5,7 +5,7 @@ use super::*;
 /// willing to continue.
 #[test]
 fn accepts_hello_retry_request_and_resends() {
-    use crate::tls::codec::{ClientHello, ExtensionType, ReadCursor, read_handshake};
+    use crate::tls::codec::{ClientHello, ExtensionType, read_handshake};
 
     let (_server_config, cert_der) = rsa_server();
     let mut roots = RootCertStore::new();
@@ -37,8 +37,7 @@ fn accepts_hello_retry_request_and_resends() {
     assert!(!ch2_record.is_empty(), "client must emit CH2 after HRR");
     // The record is plaintext handshake; skip the 5-byte record header.
     let body = &ch2_record[5..];
-    let mut c = ReadCursor::new(body);
-    let (ty, hsbody) = read_handshake(&mut c).unwrap();
+    let (ty, hsbody) = read_handshake(body).unwrap();
     assert_eq!(ty, crate::tls::codec::hs_type::CLIENT_HELLO);
     let ch2 = ClientHello::decode(hsbody).unwrap();
     // Locate the key_share extension and confirm its single entry is SECP256R1.
@@ -59,7 +58,7 @@ fn retry_repeats_the_default_suite_offer_in_order() {
     use crate::tls::ProtocolVersion;
     use crate::tls::crypto::default_suites;
     fn suites(record: &[u8]) -> Vec<CipherSuite> {
-        let (_, body) = read_handshake(&mut ReadCursor::new(&record[5..])).unwrap();
+        let (_, body) = read_handshake(&record[5..]).unwrap();
         ClientHello::decode(body).unwrap().cipher_suites
     }
 
@@ -111,7 +110,32 @@ fn rejects_second_hello_retry_request() {
     let hrr2 = synthetic_hrr_record(CipherSuite::AES_128_GCM_SHA256, NamedGroup::X25519);
     client.read_tls(&hrr2);
     let err = client.process_new_packets().unwrap_err();
-    assert!(matches!(err, crate::tls::Error::UnexpectedMessage));
+    assert_eq!(
+        err,
+        ProtocolFault::Repeated(Message::HelloRetryRequest).into()
+    );
+}
+
+/// That nothing may follow it in its record comes before whether it may be there at all.
+#[test]
+fn a_second_retry_with_something_behind_it_is_told_that() {
+    let mut rng = crate::test_util::drbg(b"hrr2-behind", b"nonce");
+    let mut client =
+        ClientConnection::new(client_config(RootCertStore::new()), loopback(), &mut rng).unwrap();
+    client.write_tls();
+    client.read_tls(&synthetic_cookie_only_hrr_record(b"c"));
+    client.process_new_packets().unwrap();
+    client.write_tls();
+    let mut second = synthetic_cookie_only_hrr_record(b"c");
+    second.push(1);
+    second[4] += 1; // the length of the record
+    client.read_tls(&second);
+    let error = client.process_new_packets().unwrap_err();
+    assert_eq!(
+        error,
+        RecordRule::BehindMessage(Message::HelloRetryRequest).into()
+    );
+    assert_eq!(error.alert().as_u8(), 10);
 }
 
 /// A HRR pointing at a group we did NOT offer is rejected with
@@ -135,7 +159,7 @@ fn rejects_hrr_unoffered_group() {
     let hrr = synthetic_hrr_record(CipherSuite::AES_128_GCM_SHA256, NamedGroup::SECP256R1);
     client.read_tls(&hrr);
     let err = client.process_new_packets().unwrap_err();
-    assert!(matches!(err, crate::tls::Error::IllegalParameter));
+    assert_eq!(err, ProtocolFault::RetryUnoffered.into());
 }
 
 /// RFC 8446 §4.1.4: the ServerHello that follows a HelloRetryRequest
@@ -195,10 +219,7 @@ fn rejects_sh_suite_switch_after_hrr() {
     let _ch2 = client.write_tls();
     client.read_tls(&synthetic_sh_record(CipherSuite::AES_256_GCM_SHA384));
     let err = client.process_new_packets().unwrap_err();
-    assert!(
-        matches!(err, crate::tls::Error::IllegalParameter),
-        "suite switch after HRR must be illegal_parameter, got {err:?}"
-    );
+    assert_eq!(err, ProtocolFault::SuiteAfterRetry.into());
 
     // Control: the same flow with the HRR-pinned suite passes the pin
     // check and fails later for a different reason (the synthetic SH
@@ -211,10 +232,16 @@ fn rejects_sh_suite_switch_after_hrr() {
     let _ch2 = client.write_tls();
     client.read_tls(&synthetic_sh_record(CipherSuite::AES_128_GCM_SHA256));
     let err = client.process_new_packets().unwrap_err();
-    assert!(
-        matches!(err, crate::tls::Error::MissingExtension),
-        "matching suite must pass the pin (and fail on missing key_share), got {err:?}"
-    );
+    assert_eq!(err, no_share());
+}
+
+fn no_share() -> Error {
+    ProtocolFault::Extension(
+        Message::ServerHello,
+        crate::tls::ExtensionType::KEY_SHARE,
+        ExtensionRule::Missing,
+    )
+    .into()
 }
 
 #[test]
@@ -224,7 +251,11 @@ fn empty_retry_cookie_is_not_a_valid_change() {
         ClientConnection::new(client_config(RootCertStore::new()), loopback(), &mut rng).unwrap();
     client.write_tls();
     client.read_tls(&synthetic_cookie_only_hrr_record(&[]));
-    assert_eq!(client.process_new_packets(), Err(crate::tls::Error::Decode));
+    let cookie = Message::HelloRetryRequest.extension(crate::tls::ExtensionType::COOKIE);
+    assert_eq!(
+        client.process_new_packets(),
+        Err(cookie.breaks(FormRule::Empty))
+    );
 }
 
 /// RFC 8446 §4.1.2: after a cookie-only HelloRetryRequest the client may
@@ -391,7 +422,7 @@ fn rejects_tls12_server_hello_after_hello_retry_request() {
     .unwrap();
     client.read_tls(&out);
     let err = client.process_new_packets().unwrap_err();
-    assert!(matches!(err, crate::tls::Error::IllegalParameter));
+    assert_eq!(err, ProtocolFault::VersionAfterRetry.into());
     assert!(!client.downgrade_requested());
 }
 
@@ -446,7 +477,7 @@ fn hello_retry_request_loopback() {
 #[test]
 fn hello_retry_request_immutability_violation() {
     use crate::tls::codec::extension as ext;
-    use crate::tls::codec::{ClientHello, ExtensionType, ReadCursor, read_handshake};
+    use crate::tls::codec::{ClientHello, ExtensionType, read_handshake};
 
     let (server_config, _cert_der) = rsa_server();
     let srng = crate::test_util::drbg(b"hrr-imm-server", b"nonce");
@@ -482,8 +513,7 @@ fn hello_retry_request_immutability_violation() {
     // single ecdsa_secp384r1_sha384 entry so it differs from CH1 (which
     // advertises the default broader set). u16 list_len(2) ‖ u16 0x0503.
     let body = &ch2_record[5..];
-    let mut c = ReadCursor::new(body);
-    let (_ty, hsbody) = read_handshake(&mut c).unwrap();
+    let (_ty, hsbody) = read_handshake(body).unwrap();
     let mut ch2 = ClientHello::decode(hsbody).unwrap();
     let _ = ext::find; // keep import live across cfg combos
     for (t, b) in &mut ch2.extensions {
@@ -503,7 +533,8 @@ fn hello_retry_request_immutability_violation() {
 
     server.read_tls(&new_record);
     let err = server.process_new_packets().unwrap_err();
-    assert!(matches!(err, crate::tls::Error::IllegalParameter));
+    let changed = Field::Extension(ExtensionType::SIGNATURE_ALGORITHMS);
+    assert_eq!(err, ProtocolFault::RetryChanged(changed).into());
 }
 
 /// RFC 8446 §4.1.4: a HelloRetryRequest MUST NOT select
@@ -527,10 +558,10 @@ fn client_rejects_hrr_selecting_an_already_shared_group() {
     let _ch1 = client.write_tls();
     let hrr = retry_record(NamedGroup::SECP256R1);
     client.read_tls(&hrr);
-    assert!(matches!(
+    assert_eq!(
         client.process_new_packets(),
-        Err(Error::IllegalParameter)
-    ));
+        Err(ProtocolFault::RetryShared.into())
+    );
     // Only the fatal alert goes out - no CH2.
     let out = client.write_tls();
     assert_eq!(out.first(), Some(&crate::tls::ContentType::Alert.as_u8()));
@@ -613,9 +644,8 @@ pub(super) fn synthetic_cookie_only_hrr_record(cookie: &[u8]) -> Vec<u8> {
 /// The `key_share` entries of a plaintext ClientHello record.
 fn client_hello_shares(record: &[u8]) -> Vec<(NamedGroup, Vec<u8>)> {
     use crate::tls::codec::extension as ext;
-    use crate::tls::codec::{ClientHello, ExtensionType, ReadCursor, read_handshake};
-    let mut c = ReadCursor::new(&record[5..]);
-    let (ty, body) = read_handshake(&mut c).unwrap();
+    use crate::tls::codec::{ClientHello, ExtensionType, read_handshake};
+    let (ty, body) = read_handshake(&record[5..]).unwrap();
     assert_eq!(ty, crate::tls::codec::hs_type::CLIENT_HELLO);
     let ch = ClientHello::decode(body).unwrap();
     let ks = ext::find(&ch.extensions, ExtensionType::KEY_SHARE).unwrap();
@@ -674,7 +704,10 @@ fn rejects_hrr_nonempty_session_id_echo() {
     )
     .unwrap();
     client.read_tls(&record);
-    assert_eq!(client.process_new_packets(), Err(Error::IllegalParameter));
+    assert_eq!(
+        client.process_new_packets(),
+        Err(ProtocolFault::SessionIdEcho(Message::HelloRetryRequest).into())
+    );
 }
 
 /// A ServerHello without a `key_share` leaves no key exchange, which is
@@ -699,7 +732,7 @@ fn client_refuses_a_server_hello_without_a_key_share() {
     )
     .unwrap();
     client.read_tls(&record);
-    assert_eq!(client.process_new_packets(), Err(Error::MissingExtension));
+    assert_eq!(client.process_new_packets(), Err(no_share()));
 }
 
 /// The compatibility `change_cipher_spec` follows the server's first handshake

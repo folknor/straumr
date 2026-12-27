@@ -164,6 +164,7 @@ fn handshake_info_waits_for_the_end() {
 
 /// The groups in `supported_groups` and in `key_share` of a ClientHello record.
 fn offered(record: &[u8]) -> (Vec<NamedGroup>, Option<Vec<NamedGroup>>) {
+    use crate::tls::HandshakeMessage;
     use crate::tls::codec::{ClientHello, ExtensionType, extension as ext};
     let public = |g| NamedGroup::from_wire(g).unwrap();
     let hello = ClientHello::decode(&record[9..]).unwrap();
@@ -172,7 +173,7 @@ fn offered(record: &[u8]) -> (Vec<NamedGroup>, Option<Vec<NamedGroup>>) {
         let shares = ext::parse_client_key_shares(body).unwrap();
         shares.into_iter().map(|(g, _)| public(g)).collect()
     });
-    let groups = ext::parse_supported_groups(groups).unwrap();
+    let groups = ext::parse_supported_groups(groups, HandshakeMessage::ClientHello).unwrap();
     (groups.into_iter().map(public).collect(), shares)
 }
 
