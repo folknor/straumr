@@ -244,7 +244,7 @@ impl Driver {
     /// I/O is safe, including a shutdown that might flush bytes.
     ///
     /// A failed write and an outcome that is held stay what they are. So nothing
-    /// is dropped here that somebody else made: the connection is still locked.
+    /// is dropped here that somebody else made while handling the first panic.
     #[cfg(feature = "tokio")]
     pub(crate) fn abort(&mut self) {
         let lingers = self.abandoned.is_none() && !self.read_done && !self.expired;

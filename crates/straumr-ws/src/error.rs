@@ -69,14 +69,16 @@ impl fmt::Display for CallRefusal {
 
 /// Why a connection failed, or why a call was refused.
 ///
-/// Two kinds, told apart by [`close_code`](WsError::close_code):
+/// [`close_code`](WsError::close_code) classifies failures with one exception.
+/// [`AllocationFailed`](Self::AllocationFailed) has code 1011 even when
+/// a send is refused and the connection remains usable.
 ///
 /// - **Connection failures** (`Some(code)`): the peer broke the protocol, a
 ///   budget was exceeded, or the transport ended early. The connection fails
 ///   as RFC 6455 section 7.1.7 requires: it queues a Close frame with that
 ///   code (except for 1006, which is never sent), stops reading, and reports
 ///   the error once. Flush the output, then close the socket.
-/// - **Refused calls** (`None`): the call did nothing and the connection is unchanged.
+/// - **Refused calls** (normally `None`) leave the connection unchanged.
 ///
 /// # Examples
 ///
@@ -177,7 +179,8 @@ impl WsError {
     /// For a connection failure, its status code: the code of the Close
     /// frame to send if possible, or 1006 for abnormal closure (EOF,
     /// close or write timeout, or failure to obtain a mandatory reply's mask).
-    /// `None` for a refused call, which leaves the connection unchanged.
+    /// A refused call leaves the connection unchanged and returns `None` here
+    /// except for [`Self::AllocationFailed`], which always has code 1011.
     ///
     /// # Examples
     ///

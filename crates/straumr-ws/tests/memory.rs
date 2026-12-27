@@ -246,7 +246,17 @@ fn test_memory_per_connection_matches_formula() {
     GLOBAL.fail_above(usize::MAX);
     assert_eq!(input_error, Some(WsError::AllocationFailed));
     assert_eq!(refused, Err(WsError::AllocationFailed));
+    assert_eq!(
+        refused.unwrap_err().close_code(),
+        Some(CloseCode::INTERNAL_ERROR)
+    );
     assert_eq!(sender.output(), previous);
+    assert!(sender.is_open());
+    sender.send_binary(b"next").unwrap();
+    assert_eq!(
+        sender.output(),
+        [previous.as_slice(), b"\x82\x04next"].concat()
+    );
     assert_eq!(result.unwrap_err(), WsError::AllocationFailed);
     assert_eq!(
         WsError::AllocationFailed.close_code(),

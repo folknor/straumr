@@ -114,9 +114,8 @@ impl Dialer {
     /// and that of the runtime for the tokio one.
     ///
     /// The clock has to wake without the thread that waits for it, or a
-    /// blocking timeout never comes. The tokio driver reads it, and polls and
-    /// drops its sleeps, with the connection locked: none of that may block or
-    /// call the connection. The clock must release its own locks before it
+    /// blocking timeout never comes. The Tokio driver calls it and polls and drops
+    /// its sleeps without driver locks. None of that may block. The clock must release its own locks before it
     /// wakes a task, which may read the clock at once.
     #[must_use]
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {

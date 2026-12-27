@@ -784,48 +784,6 @@ the thread, which the page of `accept` says. The trait of HTTP-129 would refuse 
 
 Bench: PARTLY - `brokkr bench ws-handshake --driver blocking,tokio --side server,client`: us_per_handshake, what the limit on every opening adds.
 
-## HTTP-147 - The clock and the stream are called with the WebSocket connection locked
-
-*From `ws`; paths relative to `crates/straumr-ws/`.*
-
-`Core` is locked for the whole of `drive`, while `stream.poll_*`, `clock.now`, `clock.sleep_until`, polls of sleeps and
-their drops run in it. All of that is code of the caller, the lock is a `std::sync::Mutex`, and a clock that looks at the
-connection deadlocks. The rule against it is prose in three places (`Dialer::with_clock`,
-`from_upgraded_with_clock`, and a comment on `Turn`). Wakers were moved out of the lock with care, and the
-panicking cases are handled and tested, so this is a judgement and not an oversight.
-
-What can be structural: `clock.now()` can be read before the lock is taken, and replaced sleeps can be collected and
-dropped behind it, as the panic path already does with `timer`. That leaves the polls, which cannot leave.
-Enforced by: a test clock that takes the other half's lock in `now` and in the drop of its sleep.
-
-Bench: PARTLY - `brokkr bench ws-messages --transport memory --driver tokio,tokio-split --keepalive off,armed`: us_per_message, what the move of clock and sleeps out of the lock costs or saves. Missed: the deadlock with a clock of the caller's, which is for a test.
-
-## HTTP-148 - The lock order of the WebSocket driver is a comment
-
-*From `ws`; paths relative to `crates/straumr-ws/`.*
-
-"Locks are taken in one order, connection then wakers" on `drive`, with `Wakers::forget` and `fire` relying on not
-holding the first. Correct as read. If `Wakers::lock` took the `MutexGuard` of the core or a token for "not in a poll", the
-order would be checked. Worth it only if this code is touched again.
-
-Bench: N/A
-
-## HTTP-149 - After a split nobody can see the counters that floods are judged by
-
-*From `ws`; paths relative to `crates/straumr-ws/`.*
-
-Peers can send empty fragments and Pings without end. The engine bounds memory and leaves the rate to the caller, for whom
-`Stats` has counters "for metrics and rate limiting" and two ratios "that flag an abusive peer". They are reached
-through `connection()`. `WebSocket::split` gives `RecvHalf` and `SendHalf`, and neither has `connection`, `stats`,
-`limits` or `state`, nor is there a way to join the halves again. `split` is what the module text advises for every
-server that sends much. The stream's `tls_peer` and `handshake` are out of reach as well.
-
-Move: `RecvHalf::stats`, `state` and `with_stream`, and `reunite`. Enforced by: nothing but a test. Consider beside it a budget
-in the engine for control frames and empty fragments, as the HTTP/2 engine has with `control_budget`. Today a
-peer that sends whole empty fragments is stopped by the message timeout alone, and `Duration::MAX` lifts that.
-
-Bench: PARTLY - `brokkr bench ws-messages --content ping --size 8 --driver tokio,tokio-split`: us_per_message, what a budget for control frames would add. Missed: a flood without waiting and empty fragments (--frame is 125 or more); access to the counters is API.
-
 ## HTTP-162 - A panic of the caller's own code can still reach others in straumr-http
 
 *Paths relative to `crates/straumr-http/src/`. From reading this crate and its dependencies, not reproduced.*

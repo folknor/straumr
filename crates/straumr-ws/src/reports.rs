@@ -1,5 +1,5 @@
 //! The engine and policy can run inside a Tokio turn. Only this closed set
-//! of reports can be counted there and delivered after the outermost unlock.
+//! of reports can be counted there and delivered when the outermost turn has returned the core.
 
 use crate::{PolicyRefusal, Role, WsError};
 use straumr_diagnostics::{Event, WsFailure};
@@ -81,7 +81,7 @@ mod deferred {
     use std::cell::RefCell;
 
     // The same exhaustive inventory selects a counter and drains it.
-    // No allocation on failure, and no fallback to user code under lock.
+    // No allocation on failure, and no fallback to user code during the turn.
     macro_rules! counters {
         ($($field:ident: $kind:ident $(($($arg:path),+))?),+ $(,)?) => {
             #[derive(Default, Debug, PartialEq, Eq)]

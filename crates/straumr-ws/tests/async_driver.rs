@@ -331,6 +331,7 @@ struct Eager(Arc<Mutex<EagerState>>);
 
 #[derive(Default)]
 struct EagerState {
+    on_read: Option<Box<dyn FnOnce() + Send>>,
     input: Vec<u8>,
     output: Vec<u8>,
     write_at_most: usize,
@@ -389,6 +390,11 @@ impl AsyncRead for Eager {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let mut s = self.0.lock().unwrap();
+        if let Some(callback) = s.on_read.take() {
+            drop(s);
+            callback();
+            s = self.0.lock().unwrap();
+        }
         if s.fail_read {
             return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
         }
@@ -2642,4 +2648,191 @@ async fn test_async_plain_openings_have_a_time_limit() {
     assert!(error.is_timeout());
     let took = begun.elapsed();
     assert!(took >= OPENING_TIMEOUT * 2 && took < OPENING_TIMEOUT * 3);
+}
+
+#[tokio::test]
+async fn test_async_split_observes_an_unfinished_flood_and_reunites() {
+    let stream = Eager::default();
+    let mut bytes = client_frame(0x9, true, b"");
+    bytes.extend(client_frame(1, false, b""));
+    for _ in 0..50 {
+        bytes.extend(client_frame(0, false, b""));
+    }
+    stream.set(|s| s.input = bytes);
+    let limits = Limits::new().with_max_output(200);
+    let conn = Connection::server()
+        .with_limits(limits)
+        .with_keepalive(Keepalive::new().with_message_timeout(Duration::MAX));
+    let (mut recv, send) = WebSocket::from_upgraded(stream.clone(), &[], conn).split();
+    assert!(matches!(recv.recv().await, Some(Ok(Message::Ping(_)))));
+    assert!(once(pin!(recv.recv())).await.is_pending());
+    assert_eq!(send.stats().data_frames_in(), 51);
+    assert_eq!(send.stats().pings_in, 1);
+    assert_eq!(send.stats().messages_in, 0);
+    assert_eq!(send.stats(), recv.stats());
+    assert_eq!(send.state(), recv.state());
+    assert_eq!(*recv.limits(), limits);
+    assert_eq!(recv.limits(), send.limits());
+
+    let (second, wrong_send) =
+        WebSocket::from_upgraded(Eager::default(), &[], Connection::server()).split();
+    let (recv, wrong_send) = recv.reunite(wrong_send).unwrap_err();
+    second.reunite(wrong_send).unwrap();
+    let mut ws = recv.reunite(send).unwrap();
+    ws.get_ref()
+        .set(|s| s.input = client_frame(0, true, b"end"));
+    assert_eq!(next(&mut ws).await, Message::text("end"));
+    assert_eq!(ws.connection().stats().data_frames_in(), 52);
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_async_a_contender_is_not_a_transport_wake() {
+    for change in [false, true] {
+        let stream = Eager::default();
+        let conn = Connection::server()
+            .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_secs(1)));
+        let (mut recv, mut send) = WebSocket::from_upgraded(stream.clone(), &[], conn).split();
+        assert!(once(pin!(recv.recv())).await.is_pending());
+        sleep(Duration::from_secs(2)).await;
+        let wakes = Arc::new(Count(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&wakes));
+        let back = Arc::new(Mutex::new(None));
+        let holder = Arc::clone(&back);
+        stream.set(|s| {
+            s.on_read = Some(Box::new(move || {
+                if change {
+                    send.set_keepalive(Keepalive::new());
+                }
+                assert!(
+                    pin!(send.flush())
+                        .poll(&mut Context::from_waker(&waker))
+                        .is_pending()
+                );
+                *holder.lock().unwrap() = Some(send);
+            }));
+        });
+        let result = once(pin!(recv.recv())).await;
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+        if change {
+            assert!(result.is_pending());
+            assert_eq!(recv.state(), straumr_ws::State::Open);
+        } else {
+            assert!(matches!(
+                result,
+                Poll::Ready(Some(Err(Error::Protocol(WsError::IdleTimeout))))
+            ));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_async_sink_contends_with_receive() {
+    for peer_close in [false, true] {
+        let stream = Eager::default();
+        let conn = Connection::server().with_limits(Limits::new().with_max_output(4));
+        let (mut recv, mut send) = WebSocket::from_upgraded(stream.clone(), &[], conn).split();
+        poll_fn(|cx| send.poll_ready_unpin(cx)).await.unwrap();
+        let back = Arc::new(Mutex::new(None));
+        let holder = Arc::clone(&back);
+        let wakes = Arc::new(Count(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&wakes));
+        stream.set(|s| {
+            if peer_close {
+                s.input = client_frame(8, true, &close_payload(1000, ""));
+            }
+            s.on_read = Some(Box::new(move || {
+                assert!(matches!(
+                    send.start_send_unpin(Message::text("abc")),
+                    Err(Error::Protocol(WsError::OutputFull))
+                ));
+                send.start_send_unpin(Message::text("ab")).unwrap();
+                assert!(matches!(
+                    send.start_send_unpin(Message::text("cd")),
+                    Err(Error::Protocol(WsError::OutputFull))
+                ));
+                assert!(
+                    pin!(send.flush())
+                        .poll(&mut Context::from_waker(&waker))
+                        .is_pending()
+                );
+                *holder.lock().unwrap() = Some(send);
+            }));
+        });
+        let reader = Arc::new(Count(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&reader));
+        let result = pin!(recv.recv()).poll(&mut Context::from_waker(&waker));
+        let mut send = back.lock().unwrap().take().unwrap();
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+        if peer_close {
+            assert!(matches!(result, Poll::Ready(Some(Ok(Message::Close(_))))));
+            let mut ws = recv.reunite(send).unwrap();
+            assert!(matches!(ws.flush().await, Err(Error::Closed)));
+            assert_eq!(ws.connection().stats().messages_out, 0);
+        } else {
+            assert!(result.is_pending());
+            assert_eq!(reader.0.load(Ordering::SeqCst), 1);
+            assert_eq!(send.stats().messages_out, 1);
+            send.flush().await.unwrap();
+            assert_eq!(stream.output(), b"\x81\x02ab");
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_async_failed_sender_wakes_a_quiet_receiver() {
+    let stream = Eager::default();
+    stream.set(|s| s.fail_write = true);
+    let (mut recv, mut send) = WebSocket::from_upgraded(stream, &[], Connection::server()).split();
+    let wakes = Arc::new(Count(AtomicUsize::new(0)));
+    let waker = Waker::from(Arc::clone(&wakes));
+    let mut receive = pin!(recv.recv());
+    assert!(
+        receive
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    assert!(matches!(send.send("x").await, Err(Error::Io(_))));
+    assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+    assert!(matches!(receive.await, Some(Err(Error::Io(_)))));
+}
+
+#[test]
+fn test_async_reserved_close_starts_when_the_engine_accepts_it() {
+    let origin = std::time::Instant::now();
+    let clock = ManualClock(Arc::new(Mutex::new(Time {
+        now: origin,
+        alarm: None,
+    })));
+    let stream = Eager::default();
+    let conn = Connection::server()
+        .with_keepalive(Keepalive::new().with_close_timeout(Duration::from_secs(1)));
+    let (mut recv, mut send) =
+        WebSocket::from_upgraded_with_clock(stream.clone(), &[], conn, Arc::new(clock.clone()))
+            .split();
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(
+        send.poll_ready_unpin(&mut cx),
+        Poll::Ready(Ok(()))
+    ));
+    let during = clock.clone();
+    stream.set(|s| {
+        s.on_read = Some(Box::new(move || {
+            send.start_send_unpin(normal()).unwrap();
+            during.advance_to(origin + Duration::from_secs(10));
+            send.set_keepalive(Keepalive::new().with_close_timeout(Duration::from_secs(3)));
+        }));
+    });
+    assert!(pin!(recv.recv()).poll(&mut cx).is_pending());
+    assert_eq!(recv.state(), straumr_ws::State::Closing);
+    assert!(pin!(recv.recv()).poll(&mut cx).is_pending());
+    assert_eq!(
+        clock.0.lock().unwrap().alarm.as_ref().unwrap().0,
+        origin + Duration::from_secs(13)
+    );
+    clock.advance_to(origin + Duration::from_secs(13));
+    assert!(matches!(
+        pin!(recv.recv()).poll(&mut cx),
+        Poll::Ready(Some(Err(Error::Protocol(WsError::CloseTimeout))))
+    ));
 }

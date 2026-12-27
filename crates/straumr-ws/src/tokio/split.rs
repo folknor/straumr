@@ -1,0 +1,497 @@
+//! A poll owns the boxed connection. Only the handoff and the last
+//! observations are shared. In particular a sleep can run its destructor
+//! or a transport can open another socket without holding either lock.
+
+use super::*;
+
+pub(super) struct Shared<S> {
+    parked: Lock<Parked<S>>,
+    pub(super) wakers: Arc<Wakers>,
+    clock: Arc<dyn Clock>,
+    start: Instant,
+    role: Role,
+    limits: Limits,
+}
+
+struct Parked<S> {
+    core: Option<Box<Core<S>>>,
+    stats: Stats,
+    state: State,
+    panicked: bool,
+    admission: Admission,
+}
+
+// start_send has no Context and cannot wait behind a receive. Keep the
+// reservation until publication, including while a mask source runs.
+// The sender must see any refusal even during a subsequent receive.
+#[derive(Default)]
+pub(super) enum Admission {
+    #[default]
+    Vacant,
+    Encoding,
+    Deferred(Box<Deferred>),
+}
+
+// Reuse the reservation to report a failure. In particular, telling the
+// sender that allocation failed must not require a second allocation.
+pub(super) enum Deferred {
+    Waiting(Message),
+    Failed(Error),
+}
+
+impl Admission {
+    fn take_failure(&mut self) -> Option<Error> {
+        if let Self::Deferred(item) = self
+            && matches!(**item, Deferred::Failed(_))
+            && let Self::Deferred(item) = core::mem::take(self)
+            && let Deferred::Failed(error) = *item
+        {
+            return Some(error);
+        }
+        None
+    }
+
+    fn take_waiting(&mut self) -> Option<Box<Deferred>> {
+        if let Self::Deferred(item) = self
+            && matches!(**item, Deferred::Waiting(_))
+            && let Self::Deferred(item) = core::mem::replace(self, Self::Encoding)
+        {
+            return Some(item);
+        }
+        None
+    }
+}
+
+impl<S> Shared<S> {
+    pub(super) fn new(ws: WebSocket<S>) -> Self {
+        let mut core = ws.core;
+        // While split, the sender needs access to a refusal even when the
+        // receiver owns the core. Only a completed refusal can cross here.
+        let admission = core::mem::take(&mut core.admission);
+        let conn = &core.driver.conn;
+        Self {
+            clock: Arc::clone(&core.clock),
+            start: core.start,
+            role: conn.role(),
+            limits: *conn.limits(),
+            parked: Lock::new(Parked {
+                stats: conn.stats(),
+                state: conn.state(),
+                panicked: core.panicked,
+                core: Some(core),
+                admission,
+            }),
+            wakers: ws.wakers,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn unlocked(&self) -> bool {
+        self.parked.try_lock().is_some()
+    }
+
+    fn set_keepalive(&self, rules: Keepalive) {
+        if self.parked.lock().panicked {
+            return;
+        }
+        let now = Millis::from_duration(elapsed(self.start, self.clock.now()));
+        let mut parked = self.parked.lock();
+        if parked.panicked {
+            return;
+        }
+        let Some(core) = &mut parked.core else {
+            self.wakers.change(rules, now);
+            return;
+        };
+        core.driver.conn.set_keepalive(rules, now);
+        let (recv, send) = self.wakers.signal();
+        drop(parked);
+        run_both(|| wake(recv), || wake(send));
+    }
+
+    fn reserve(&self, parked: &mut Parked<S>, message: Message) -> Result<(), Error> {
+        if !matches!(parked.admission, Admission::Vacant) {
+            return Err(Error::Protocol(WsError::OutputFull));
+        }
+        // Close has its own headroom. Bound the reason even before the
+        // engine can validate the code and the state of the connection.
+        match &message {
+            Message::Close(Some(frame)) if frame.reason.len() > crate::frame::MAX_CLOSE_REASON => {
+                return Err(Error::refused(WsError::Refused(
+                    crate::CallRefusal::ReasonTooLong,
+                )));
+            }
+            Message::Close(_) => {}
+            _ if Item::Message(&message).size(self.role, &self.limits) as u64
+                > self.limits.max_output() =>
+            {
+                return Err(Error::Protocol(WsError::OutputFull));
+            }
+            _ => {}
+        }
+        // budget: fixed: one reservation, moving the caller's message
+        parked.admission = Admission::Deferred(Box::new(Deferred::Waiting(message)));
+        Ok(())
+    }
+}
+
+macro_rules! observations {
+    ($half:ident) => {
+        impl<S> $half<S> {
+            /// Counters through the last completed poll, even while the other
+            /// task is receiving an unfinished message. See [`WebSocket::split`].
+            #[must_use]
+            pub fn stats(&self) -> Stats {
+                self.0.parked.lock().stats
+            }
+
+            /// Closing state through the last completed poll. See [`WebSocket::split`].
+            #[must_use]
+            pub fn state(&self) -> State {
+                self.0.parked.lock().state
+            }
+
+            /// The connection's limits. See [`WebSocket::split`].
+            #[must_use]
+            pub fn limits(&self) -> &Limits {
+                &self.0.limits
+            }
+
+            /// As [`WebSocket::set_keepalive`], for both halves.
+            pub fn set_keepalive(&mut self, keepalive: Keepalive) {
+                self.0.set_keepalive(keepalive);
+            }
+        }
+    };
+}
+observations!(RecvHalf);
+observations!(SendHalf);
+
+impl<S> RecvHalf<S> {
+    /// Recovers the whole socket, including its stream and buffered data.
+    /// A stream reference requires both halves because a poll can be using
+    /// the stream and a callback could itself try to drive the other half.
+    ///
+    /// # Errors
+    ///
+    /// Returns both halves unchanged if they came from different sockets.
+    ///
+    /// # Examples
+    ///
+    /// See [`WebSocket::split`].
+    pub fn reunite(self, send: SendHalf<S>) -> Result<WebSocket<S>, (Self, SendHalf<S>)> {
+        if !Arc::ptr_eq(&self.0, &send.0) {
+            return Err((self, send));
+        }
+        let shared = Arc::clone(&self.0);
+        drop(self);
+        drop(send);
+        let shared = Arc::into_inner(shared).expect("only the two halves own the connection");
+        let mut parked = shared.parked.into_inner();
+        let mut core = parked.core.take().expect("both halves are idle");
+        core.wanted = [None; 2];
+        core.admission = parked.admission;
+        Ok(WebSocket {
+            core,
+            wakers: shared.wakers,
+        })
+    }
+}
+
+pub(super) enum Access<'a, S> {
+    Whole(&'a mut WebSocket<S>),
+    Split(&'a Shared<S>),
+}
+
+impl<S> Access<'_, S> {
+    pub(super) fn receive<R>(
+        self,
+        cx: &mut Context<'_>,
+        run: impl FnOnce(&mut Core<S>, &mut Turn<'_, '_>) -> Poll<R>,
+    ) -> Poll<R> {
+        self.poll(Side::Recv, cx, None, |core, turn, _| run(core, turn))
+            .expect("only a sender can be refused")
+    }
+
+    pub(super) fn send(
+        self,
+        cx: &mut Context<'_>,
+        run: impl FnOnce(&mut Core<S>, &mut Turn<'_, '_>) -> Poll<Result<(), Error>>,
+    ) -> Poll<Result<(), Error>> {
+        self.poll(Side::Send, cx, None, |core, turn, _| run(core, turn))?
+    }
+
+    pub(super) fn start_send(self, item: Message) -> Result<(), Error> {
+        let mut cx = Context::from_waker(Waker::noop());
+        match self.poll(Side::Send, &mut cx, Some(item), |core, turn, item| {
+            Poll::Ready(core.enqueue(&item.expect("start_send has one item"), turn))
+        })? {
+            Poll::Ready(result) => result,
+            Poll::Pending => Ok(()), // reserved by the receiving turn
+        }
+    }
+
+    fn poll<R>(
+        self,
+        side: Side,
+        cx: &mut Context<'_>,
+        start: Option<Message>,
+        run: impl FnOnce(&mut Core<S>, &mut Turn<'_, '_>, Option<Message>) -> Poll<R>,
+    ) -> Result<Poll<R>, Error> {
+        let mine = cx.waker().clone();
+        let mut owned = None;
+        let (core, shared, wakers, registration) = match self {
+            Self::Whole(ws) => {
+                if side == Side::Send
+                    && let Some(error) = ws.core.admission.take_failure()
+                {
+                    return Err(error);
+                }
+                (&mut *ws.core, None, &ws.wakers, ws.wakers.begin(side, mine))
+            }
+            Self::Split(shared) => {
+                let wakers = &shared.wakers;
+                let mut parked = shared.parked.lock();
+                if side == Side::Send
+                    && let Some(error) = parked.admission.take_failure()
+                {
+                    return Err(error);
+                }
+                // budget: fixed: at most one reservation and one existing
+                // boxed connection moved into the local Option.
+                let Some(boxed) = parked.core.take() else {
+                    if let Some(message) = start {
+                        shared.reserve(&mut parked, message)?;
+                    } else {
+                        let old = wakers.contend(side, mine);
+                        drop(parked);
+                        drop(old);
+                    }
+                    return Ok(Poll::Pending);
+                };
+                (
+                    &mut **owned.insert(boxed),
+                    Some(shared),
+                    wakers,
+                    wakers.begin(side, mine),
+                )
+            }
+        };
+        let both = Waker::from(Arc::clone(wakers));
+        let reports = Reports::begin();
+        let (replaced, absent) = registration;
+        core.wanted[side.index()] = None;
+        if absent {
+            core.wanted[side.other().index()] = None;
+        }
+        let mut turn = Turn {
+            cx: &mut Context::from_waker(&both),
+            wakers,
+            split: shared.is_some(),
+            side,
+            budget: TURN,
+            again: false,
+            tell_other: false,
+        };
+        let state = core.driver.conn.state();
+        let mut result = Poll::Pending;
+        // panic: goes on once the peer can see the aborted connection.
+        let mut caught = catch_unwind(AssertUnwindSafe(|| {
+            result = run(core, &mut turn, start);
+            if core.wanted == [None, None] {
+                core.timer = None;
+            }
+        }));
+
+        // Either take the reservation or keep the handoff locked until the
+        // core is back. A reservation cannot land between those two steps.
+        let mut parked = shared.map(|s| s.parked.lock());
+        if let Some(shared) = shared
+            && let Some(place) = &mut parked
+            && let Some(mut item) = place.admission.take_waiting()
+        {
+            drop(parked);
+            let mut admission = Admission::Vacant;
+            if caught.is_ok()
+                && let Deferred::Waiting(message) = &*item
+            {
+                // panic: a deferred send has the same fate as a direct one.
+                match catch_unwind(AssertUnwindSafe(|| core.enqueue(message, &turn))) {
+                    Ok(Ok(())) => turn.again = true,
+                    Ok(Err(error)) => {
+                        *item = Deferred::Failed(error);
+                        admission = Admission::Deferred(item);
+                    }
+                    Err(panic) => caught = Err(panic),
+                }
+            }
+            let mut place = shared.parked.lock();
+            if caught.is_ok() {
+                place.admission = admission;
+            }
+            turn.tell_other = true;
+            parked = Some(place);
+        }
+
+        let mut timer = None;
+        if caught.is_err() {
+            // Keep the clock out of use even while the aborted core is
+            // checked out. Hold the reservation until abort is published.
+            if let Some(place) = &mut parked {
+                place.panicked = true;
+                if matches!(place.admission, Admission::Vacant) {
+                    place.admission = Admission::Encoding;
+                }
+            }
+            drop(parked);
+            core.driver.abort();
+            core.panicked = true;
+            core.wanted = [None; 2];
+            timer = core.timer.take();
+            parked = shared.map(|s| s.parked.lock());
+            if let Some(place) = &mut parked
+                && matches!(place.admission, Admission::Encoding)
+            {
+                place.admission = Admission::Vacant;
+            }
+        }
+
+        if let Some(place) = &mut parked {
+            core.apply_change(wakers);
+            place.stats = core.driver.conn.stats();
+            place.state = core.driver.conn.state();
+        }
+        // The peer may need to arm a timer this poll used up.
+        turn.tell_other |= state != core.driver.conn.state()
+            || (core.timer.is_none() && core.wanted[side.other().index()].is_some());
+        if let Some(place) = &mut parked {
+            place.core = owned.take();
+        }
+        let (own, other) = wakers.finish(
+            side,
+            caught.is_err() || turn.again || result.is_ready(),
+            caught.is_err() || turn.tell_other,
+        );
+        drop(parked);
+        if let Err(panic) = caught {
+            contain(|| reports.finish());
+            contain(|| wake(other));
+            discard(own);
+            discard(replaced);
+            discard(timer);
+            discard(result);
+            // panic: goes on.
+            resume_unwind(panic);
+        }
+        let mine = || {
+            if result.is_pending() {
+                wake(own);
+            } else {
+                drop(own);
+            }
+        };
+        let notify = || run_both(|| drop(replaced), || run_both(mine, || wake(other)));
+        run_both(notify, || reports.finish());
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::SinkExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test]
+    async fn deferred_refusal_survives_a_new_checkout_and_resplit() {
+        for resplit in [false, true] {
+            let (stream, _peer) = ::tokio::io::duplex(64);
+            let (recv, mut send) =
+                WebSocket::from_upgraded(stream, &[], Connection::server()).split();
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(matches!(
+                send.poll_ready_unpin(&mut cx),
+                Poll::Ready(Ok(()))
+            ));
+            assert!(
+                recv.access()
+                    .receive(&mut cx, |_, _| {
+                        send.start_send_unpin(Message::Close(Some(crate::OwnedCloseFrame {
+                            code: CloseCode::ABNORMAL,
+                            reason: String::new(),
+                        })))
+                        .unwrap();
+                        Poll::Ready(())
+                    })
+                    .is_ready()
+            );
+            let (recv, mut send) = if resplit {
+                recv.reunite(send).unwrap().split()
+            } else {
+                (recv, send)
+            };
+            assert!(
+                recv.access()
+                    .receive(&mut cx, |_, _| {
+                        assert!(matches!(
+                            send.start_send_unpin(Message::text("refused")),
+                            Err(Error::Protocol(WsError::Refused(
+                                crate::CallRefusal::CloseCodeNotSendable
+                            )))
+                        ));
+                        Poll::Ready(())
+                    })
+                    .is_ready()
+            );
+            send.send("next").await.unwrap();
+            assert_eq!(recv.stats().messages_out, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_panic_during_deferred_admission_releases_the_slot_and_retires_the_clock() {
+        struct Brittle(AtomicBool);
+        impl Clock for Brittle {
+            fn now(&self) -> Instant {
+                assert!(!self.0.load(Ordering::Relaxed), "clock retired");
+                ::tokio::time::Instant::now().into_std()
+            }
+            fn sleep_until(&self, _: Instant) -> Sleep {
+                unreachable!()
+            }
+        }
+        let clock = Arc::new(Brittle(AtomicBool::new(false)));
+        let (stream, _peer) = ::tokio::io::duplex(64);
+        let (recv, mut send) = WebSocket::from_upgraded_with_clock(
+            stream,
+            &[],
+            Connection::server(),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        )
+        .split();
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            send.poll_ready_unpin(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            recv.access().receive(&mut cx, |_, _| {
+                send.start_send_unpin(Message::text("lost")).unwrap();
+                clock.0.store(true, Ordering::Relaxed);
+                Poll::Ready(())
+            })
+        }))
+        .unwrap_err();
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"clock retired"));
+        assert_eq!(recv.state(), State::Closed);
+        assert!(
+            recv.access()
+                .receive(&mut cx, |_, _| {
+                    send.set_keepalive(Keepalive::new());
+                    Poll::Ready(())
+                })
+                .is_ready()
+        );
+        assert!(matches!(send.flush().await, Err(Error::Io(_))));
+    }
+}

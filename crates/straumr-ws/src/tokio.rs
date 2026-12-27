@@ -102,13 +102,20 @@
 //! [`WebSocket`], [`RecvHalf`], and [`SendHalf`] implement
 //! `futures_core::Stream` and `futures_sink::Sink<Message>`. The methods do
 //! the same, without another crate.
+//!
+//! If the receiver is polling, `SendHalf::start_send` can buffer one item
+//! until that poll ends. The buffer owns the caller's item, including any
+//! spare capacity. The output limit counts encoded bytes. The engine then
+//! tries to queue the item. A Close starts
+//! its deadline at that point, with the rules then in force. A refusal
+//! (including a peer Close that got there first) reaches the next sending
+//! operation, even after [`RecvHalf::reunite`]. Flush to learn the outcome.
 
 use std::{
     fmt,
     future::poll_fn,
     io,
     mem::MaybeUninit,
-    ops::DerefMut,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     pin::{Pin, pin},
     sync::{Arc, MutexGuard},
@@ -131,7 +138,7 @@ use sync_wrapper::SyncWrapper;
 
 use crate::reports::Reports;
 use crate::{
-    AcceptPolicy, ClientHandshake, ServerHandshake,
+    AcceptPolicy, ClientHandshake, Limits, Role, ServerHandshake, State, Stats,
     close::CloseCode,
     conn::{Connection, Polled},
     ending::{Attempts, Driver, ReadFeedback, Request, Step, elapsed},
@@ -173,201 +180,19 @@ impl Side {
     }
 }
 
-/// Who waits. A stream remembers one waker per direction, but both sides
-/// write (the receiving one its Pongs) and share a timer, so the stream is
-/// always polled with a waker that stands for both sides.
-///
-/// No waker is called, cloned, or dropped with a lock held: that is the
-/// caller's code, and it may come straight back.
-#[derive(Default)]
-struct Wakers {
-    slots: Lock<Slots>,
-}
-
-#[derive(Default)]
-struct Slots {
-    recv: Option<Waker>,
-    send: Option<Waker>,
-    /// A poll is running: a wake is recorded, and delivered when it ends.
-    polling: bool,
-    fired: bool,
-}
-
-impl Slots {
-    fn slot(&mut self, side: Side) -> &mut Option<Waker> {
-        match side {
-            Side::Recv => &mut self.recv,
-            Side::Send => &mut self.send,
-        }
-    }
-}
-
-impl Wakers {
-    fn lock(&self) -> MutexGuard<'_, Slots> {
-        self.slots.lock()
-    }
-
-    /// The other half's next poll then lets this one's timer go. The
-    /// connection is not locked: a half can be dropped from inside a poll
-    /// that holds it.
-    fn forget(&self, side: Side) {
-        let old = self.lock().slot(side).take();
-        drop(old);
-    }
-
-    fn fire(&self) {
-        let mut slots = self.lock();
-        if slots.polling {
-            slots.fired = true;
-            return;
-        }
-        let (recv, send) = (slots.recv.take(), slots.send.take());
-        drop(slots);
-        // The second is the other half's only wake, while the first can be that of a task that
-        // is long gone.
-        run_both(|| wake(recv), || wake(send));
-    }
-}
-
-impl Wake for Wakers {
-    fn wake(self: Arc<Self>) {
-        self.fire();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.fire();
-    }
-}
-
-fn wake(waker: Option<Waker>) {
-    if let Some(waker) = waker {
-        waker.wake();
-    }
-}
-
-/// One poll of the connection by `side`. `lock` gives access to it; the lock
-/// is released before anyone is woken.
-///
-/// Locks are taken in one order, connection then wakers. The flag that defers
-/// wakes is cleared while the connection is still locked, and the wakers stay
-/// locked until it is not: a wake from another thread either lands in `fired`
-/// or finds the connection free.
-///
-/// The stream, the clock and its sleeps are the caller's code too, and may panic.
-/// That ends the connection, and it goes on from here only after the same steps: a
-/// flag left standing, or a lock, would leave the other half asleep for good.
-fn drive<S, G, R>(
-    wakers: &Arc<Wakers>,
-    side: Side,
-    cx: &mut Context<'_>,
-    lock: impl FnOnce() -> G,
-    run: impl FnOnce(&mut Core<S>, &mut Turn<'_, '_>) -> Poll<R>,
-) -> Poll<R>
-where
-    G: DerefMut<Target = Core<S>>,
-{
-    let mine = cx.waker().clone();
-    let both = Waker::from(Arc::clone(wakers));
-    let reports = Reports::begin();
-    let mut core = lock();
-    // A new poll waits for what it finds, not for what the last one did.
-    core.wanted[side.index()] = None;
-    let replaced = {
-        let mut slots = wakers.lock();
-        slots.polling = true;
-        // Without a waker the other side is gone, was cancelled, or has been
-        // woken and will say again what it waits for. Its old deadline would
-        // only keep this side busy.
-        if slots.slot(side.other()).is_none() {
-            core.wanted[side.other().index()] = None;
-        }
-        slots.slot(side).replace(mine)
-    };
-    let mut turn = Turn {
-        cx: &mut Context::from_waker(&both),
-        wakers,
-        side,
-        budget: TURN,
-        spent: false,
-        tell_other: false,
-    };
-    // Both halves need to learn of a Close or a failure even when the
-    // transport itself has no wake to give.
-    let state = core.driver.conn.state();
-    // Out here, so that a panic after it does not drop it under the lock.
-    let mut result = Poll::Pending;
-    // panic: goes on, once both halves can go on without it.
-    let caught = catch_unwind(AssertUnwindSafe(|| {
-        result = run(&mut core, &mut turn);
-        if core.wanted == [None, None] {
-            core.timer = None;
-        }
-    }));
-    if let Err(panic) = caught {
-        core.driver.abort();
-        core.panicked = true;
-        core.wanted = [None; 2];
-        let timer = core.timer.take();
-        let mut slots = wakers.lock();
-        slots.polling = false;
-        slots.fired = false;
-        let own = slots.slot(side).take();
-        let other = slots.slot(side.other()).take();
-        drop(core);
-        drop(slots);
-        // Whatever else goes wrong, this panic is the one to tell.
-        contain(|| reports.finish());
-        contain(|| wake(other));
-        discard(own);
-        discard(replaced);
-        discard(timer);
-        discard(result);
-        // panic: goes on.
-        resume_unwind(panic);
-    }
-    turn.tell_other |= state != core.driver.conn.state();
-    // This side may have used up the timer both waited on and stopped before
-    // it armed the next: the other one has to arm its own.
-    if core.timer.is_none() && core.wanted[side.other().index()].is_some() {
-        turn.tell_other = true;
-    }
-    let (spent, tell_other) = (turn.spent, turn.tell_other);
-
-    let mut slots = wakers.lock();
-    slots.polling = false;
-    let fired = core::mem::take(&mut slots.fired);
-    // A spent budget is this side's to go on with; the other side waits for
-    // the stream, or for something to have changed.
-    let own = (fired || spent || result.is_ready())
-        .then(|| slots.slot(side).take())
-        .flatten();
-    let other = (fired || tell_other)
-        .then(|| slots.slot(side.other()).take())
-        .flatten();
-    drop(core);
-    drop(slots);
-
-    // Ready needs no wake; the slot is only emptied.
-    let (own, done) = if result.is_pending() {
-        (own, None)
-    } else {
-        (None, own)
-    };
-    let mine = || run_both(|| drop(done), || wake(own));
-    let notify = || run_both(|| drop(replaced), || run_both(mine, || wake(other)));
-    run_both(notify, || reports.finish());
-    result
-}
+mod wakers;
+use wakers::{Wakers, wake};
 
 /// What one poll may use, and what it must tell.
-// A turn is valid only inside the driver while it holds the connection lock.
+// Only the task that owns the core can make a turn.
 struct Turn<'a, 'b> {
     cx: &'a mut Context<'b>,
     wakers: &'a Wakers,
+    split: bool,
     side: Side,
     budget: usize,
-    /// The budget ran out: this side is woken to go on.
-    spent: bool,
+    /// This side used its budget or has newly queued output to drive.
+    again: bool,
     /// The other side may have something to do now.
     tell_other: bool,
 }
@@ -377,7 +202,7 @@ impl Turn<'_, '_> {
     /// on in another poll.
     fn spend(&mut self) -> Poll<()> {
         if self.budget == 0 {
-            self.spent = true;
+            self.again = true;
             return Poll::Pending;
         }
         self.budget -= 1;
@@ -396,11 +221,9 @@ impl Turn<'_, '_> {
     /// off: the stream asked for another poll within the call, or tokio holds
     /// the task back, which then wakes it after the poll.
     fn watch_read<T>(&mut self, read: impl FnOnce(&mut Context<'_>) -> T) -> (T, bool) {
-        let before = core::mem::take(&mut self.wakers.lock().fired);
+        let before = self.wakers.take_fired();
         let result = read(self.cx);
-        let mut slots = self.wakers.lock();
-        let again = slots.fired;
-        slots.fired |= before;
+        let again = self.wakers.restore_fired(before);
         (result, again || !has_budget_remaining())
     }
 }
@@ -420,6 +243,7 @@ struct Timer {
 struct Core<S> {
     stream: S,
     driver: Driver,
+    admission: split::Admission,
     /// The stream says that it is shut down: the peer closed first. TLS can
     /// mean its goodbye by that, and then its flush says so too.
     shut_already: bool,
@@ -436,6 +260,30 @@ struct Core<S> {
 }
 
 impl<S> Core<S> {
+    fn apply_change(&mut self, wakers: &Wakers) {
+        if let Some((rules, now)) = wakers.take_change() {
+            self.driver.conn.set_keepalive(rules, now);
+        }
+    }
+
+    // The clock or the transport may itself have changed the rules. Apply
+    // them before a quiet read or a failed write can start or end a timer.
+    fn observe(&mut self, turn: &Turn<'_, '_>) -> Duration {
+        let now = self.elapsed();
+        if turn.split {
+            self.apply_change(turn.wakers);
+        }
+        now
+    }
+
+    fn enqueue(&mut self, item: &Message, turn: &Turn<'_, '_>) -> Result<(), Error> {
+        let now = self.observe(turn);
+        self.driver.sendable(now)?;
+        Item::Message(item)
+            .queue(&mut self.driver.conn, now)
+            .map_err(Error::refused)
+    }
+
     fn elapsed(&self) -> Duration {
         if self.panicked {
             // Nothing depends on the time any more.
@@ -502,7 +350,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
     ) -> Poll<Result<T, Error>> {
         let mut attempts = Attempts::default();
         loop {
-            let now = self.elapsed();
+            let now = self.observe(turn);
             match step(&mut self.driver, now, &mut attempts) {
                 Ok(result) => return Poll::Ready(result),
                 Err(Request::Write) => {
@@ -512,7 +360,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
                     match Pin::new(&mut self.stream).poll_write(turn.cx, bytes) {
                         Poll::Pending => self.no_room(now, turn, &mut attempts),
                         Poll::Ready(result) => {
-                            self.driver.wrote(self.elapsed(), &mut attempts, result);
+                            let now = self.observe(turn);
+                            self.driver.wrote(now, &mut attempts, result);
                             turn.wrote(&self.driver);
                         }
                     }
@@ -523,15 +372,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
                     match Pin::new(&mut self.stream).poll_flush(turn.cx) {
                         Poll::Pending => self.no_room(now, turn, &mut attempts),
                         Poll::Ready(result) => {
-                            self.driver.flushed(self.elapsed(), &mut attempts, result);
+                            let now = self.observe(turn);
+                            self.driver.flushed(now, &mut attempts, result);
                             turn.wrote(&self.driver);
                         }
                     }
                 }
                 Err(Request::Read { max, discard }) => {
                     let result = self.poll_fill(turn, max.unwrap_or(usize::MAX), discard);
-                    self.driver
-                        .read(self.elapsed(), &mut attempts, max.is_some(), result);
+                    let now = self.observe(turn);
+                    self.driver.read(now, &mut attempts, max.is_some(), result);
                 }
                 Err(Request::Exchange) => {
                     unreachable!("a write that is polled has no timeout")
@@ -560,6 +410,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
     }
 
     fn no_room(&mut self, now: Duration, turn: &mut Turn<'_, '_>, attempts: &mut Attempts) {
+        if turn.split {
+            self.apply_change(turn.wakers);
+        }
         if self.driver.no_room(now, attempts) {
             // The state of the connection need not change with it, and the other half may
             // wait for nothing else.
@@ -687,7 +540,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
             if let Some(item) = item {
                 if item.is_close()
                     || queued == 0
-                    || queued.saturating_add(item.size(conn)) <= conn.limits().send_ahead()
+                    || queued.saturating_add(item.size(conn.role(), conn.limits()))
+                        <= conn.limits().send_ahead()
                 {
                     match item.queue(conn, now) {
                         Err(WsError::OutputFull) if queued > 0 => {}
@@ -729,18 +583,18 @@ enum Item<'a> {
 
 impl Item<'_> {
     /// Exact output space for an accepted item, including client masks.
-    fn size(&self, conn: &Connection) -> usize {
+    fn size(&self, role: Role, limits: &Limits) -> usize {
         use crate::frame::{Fragments, Opcode, header_len};
 
-        let masked = conn.role() == crate::Role::Client;
+        let masked = role == Role::Client;
         let control = |len: usize| len.saturating_add(header_len(len as u64, masked));
         match self {
             Self::Prepared(m) => m.len(),
             Self::Message(Message::Text(t)) => {
-                Fragments::new(Opcode::Text, true, t.as_bytes(), conn.limits()).encoded_len(masked)
+                Fragments::new(Opcode::Text, true, t.as_bytes(), limits).encoded_len(masked)
             }
             Self::Message(Message::Binary(b)) => {
-                Fragments::new(Opcode::Binary, true, b, conn.limits()).encoded_len(masked)
+                Fragments::new(Opcode::Binary, true, b, limits).encoded_len(masked)
             }
             Self::Message(Message::Ping(b) | Message::Pong(b)) => control(b.as_ref().len()),
             Self::Message(Message::Close(frame)) => {
@@ -1072,32 +926,8 @@ pub struct RecvHalf<S>(Arc<Shared<S>>);
 /// See [`WebSocket::split`].
 pub struct SendHalf<S>(Arc<Shared<S>>);
 
-struct Shared<S> {
-    core: Lock<Core<S>>,
-    wakers: Arc<Wakers>,
-    /// Those of the connection, to read the time without the lock.
-    clock: Arc<dyn Clock>,
-    start: Instant,
-}
-
-impl<S> Shared<S> {
-    fn lock(&self) -> MutexGuard<'_, Core<S>> {
-        // `drive` lets no panic pass while it holds this.
-        self.core.lock()
-    }
-
-    fn set_keepalive(&self, keepalive: Keepalive) {
-        // The clock is the caller's code, and stays out of the lock.
-        let now = elapsed(self.start, self.clock.now());
-        let mut core = self.lock();
-        core.driver
-            .conn
-            .set_keepalive(keepalive, Millis::from_duration(now));
-        drop(core);
-        // A receiver may wait without any timer, or with one that is no longer right.
-        self.wakers.fire();
-    }
-}
+mod split;
+use split::Shared;
 
 impl<S> Drop for RecvHalf<S> {
     fn drop(&mut self) {
@@ -1164,8 +994,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
     /// Continues an upgraded stream with a caller-supplied [`Clock`] for
     /// both elapsed time and wakeups, including after [`Self::split`].
     ///
-    /// Calls run under the connection lock, and so do the polls and the drop
-    /// of a sleep: none may block or reenter the connection. The clock must
+    /// Clock calls, sleep polls and drops run without driver locks. They
+    /// may inspect the other half, but must never block. The clock must
     /// release its own locks before it wakes a task, which may read the clock
     /// at once.
     pub fn from_upgraded_with_clock(
@@ -1179,6 +1009,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
             core: Box::new(Core {
                 stream,
                 driver: Driver::new(connection, leftover),
+                admission: split::Admission::Vacant,
                 shut_already: false,
                 retried_read: false,
                 panicked: false,
@@ -1192,7 +1023,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
     }
 
     /// Splits into halves that two tasks can hold. Both work on one
-    /// connection, locked only within a poll.
+    /// connection. A competing poll waits for a wake without blocking.
+    /// Either half can inspect the last completed poll with `stats` and
+    /// `state`. Judge rates from counter changes over time, including while
+    /// a receive waits. A fixed frame count would reject legitimate long
+    /// fragmented messages and idle connections carrying only Pings.
+    /// [`RecvHalf::reunite`] returns access to the stream.
     ///
     /// # Examples
     ///
@@ -1203,6 +1039,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
     /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// let (a, b) = tokio::io::duplex(1024);
     /// let server = WebSocket::from_upgraded(a, &[], AcceptPolicy::new().connection());
+    /// let (recv, send) = server.split();
+    /// assert_eq!(send.stats().frames_in, 0);
+    /// assert_eq!(recv.state(), send.state());
+    /// let server = recv.reunite(send).unwrap();
     /// let (mut recv, mut send) = server.split();
     /// let sender = tokio::spawn(async move {
     ///     send.send_prepared(&PreparedMessage::text("tick")).await
@@ -1219,12 +1059,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
     /// ```
     pub fn split(self) -> (RecvHalf<S>, SendHalf<S>) {
         // budget: fixed: one allocation
-        let shared = Arc::new(Shared {
-            clock: Arc::clone(&self.core.clock),
-            start: self.core.start,
-            core: Lock::new(*self.core),
-            wakers: self.wakers,
-        });
+        let shared = Arc::new(Shared::new(self));
         (RecvHalf(Arc::clone(&shared)), SendHalf(shared))
     }
 
@@ -1304,46 +1139,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
         self.core.stream
     }
 
-    fn drive<R>(
-        &mut self,
-        side: Side,
-        cx: &mut Context<'_>,
-        run: impl FnOnce(&mut Core<S>, &mut Turn<'_, '_>) -> Poll<R>,
-    ) -> Poll<R> {
-        let core = &mut *self.core;
-        drive(&self.wakers, side, cx, move || core, run)
+    fn access(&mut self) -> split::Access<'_, S> {
+        split::Access::Whole(self)
     }
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin> RecvHalf<S> {
-    /// As [`WebSocket::set_keepalive`], for both halves.
-    pub fn set_keepalive(&mut self, keepalive: Keepalive) {
-        self.0.set_keepalive(keepalive);
-    }
-
-    fn drive<R>(
-        &mut self,
-        side: Side,
-        cx: &mut Context<'_>,
-        run: impl FnOnce(&mut Core<S>, &mut Turn<'_, '_>) -> Poll<R>,
-    ) -> Poll<R> {
-        drive(&self.0.wakers, side, cx, || self.0.lock(), run)
+impl<S> RecvHalf<S> {
+    fn access(&self) -> split::Access<'_, S> {
+        split::Access::Split(&self.0)
     }
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin> SendHalf<S> {
-    /// As [`WebSocket::set_keepalive`], for both halves.
-    pub fn set_keepalive(&mut self, keepalive: Keepalive) {
-        self.0.set_keepalive(keepalive);
-    }
-
-    fn drive<R>(
-        &mut self,
-        side: Side,
-        cx: &mut Context<'_>,
-        run: impl FnOnce(&mut Core<S>, &mut Turn<'_, '_>) -> Poll<R>,
-    ) -> Poll<R> {
-        drive(&self.0.wakers, side, cx, || self.0.lock(), run)
+impl<S> SendHalf<S> {
+    fn access(&self) -> split::Access<'_, S> {
+        split::Access::Split(&self.0)
     }
 }
 
@@ -1369,7 +1178,7 @@ macro_rules! receiving {
             ///
             /// See the [module](self).
             pub async fn recv(&mut self) -> Option<Result<Message, Error>> {
-                poll_fn(|cx| self.drive(Side::Recv, cx, |core, turn| core.poll_recv(turn))).await
+                poll_fn(|cx| self.access().receive(cx, |core, turn| core.poll_recv(turn))).await
             }
 
             /// As [`recv`](Self::recv), with a data message moved into
@@ -1387,7 +1196,8 @@ macro_rules! receiving {
                 into: &mut Vec<u8>,
             ) -> Option<Result<Received, Error>> {
                 poll_fn(|cx| {
-                    self.drive(Side::Recv, cx, |core, turn| core.poll_recv_into(turn, into))
+                    self.access()
+                        .receive(cx, |core, turn| core.poll_recv_into(turn, into))
                 })
                 .await
             }
@@ -1424,7 +1234,11 @@ macro_rules! receiving {
             ///
             /// See the [module](self).
             pub async fn finish(&mut self) -> Result<(), Error> {
-                poll_fn(|cx| self.drive(Side::Recv, cx, |core, turn| core.poll_finish(turn))).await
+                poll_fn(|cx| {
+                    self.access()
+                        .receive(cx, |core, turn| core.poll_finish(turn))
+                })
+                .await
             }
         }
 
@@ -1436,7 +1250,8 @@ macro_rules! receiving {
                 cx: &mut Context<'_>,
             ) -> Poll<Option<Result<Message, Error>>> {
                 self.get_mut()
-                    .drive(Side::Recv, cx, |core, turn| core.poll_recv(turn))
+                    .access()
+                    .receive(cx, |core, turn| core.poll_recv(turn))
             }
         }
     };
@@ -1448,9 +1263,8 @@ macro_rules! sending {
         impl<S: AsyncRead + AsyncWrite + Unpin> $type<S> {
             async fn feed_item(&mut self, item: Item<'_>) -> Result<(), Error> {
                 poll_fn(|cx| {
-                    self.drive(Side::Send, cx, |core, turn| {
-                        core.poll_admit(Some(&item), turn)
-                    })
+                    self.access()
+                        .send(cx, |core, turn| core.poll_admit(Some(&item), turn))
                 })
                 .await
             }
@@ -1496,7 +1310,7 @@ macro_rules! sending {
             ///
             /// See [`feed`](Self::feed).
             pub async fn flush(&mut self) -> Result<(), Error> {
-                poll_fn(|cx| self.drive(Side::Send, cx, |core, turn| core.poll_flush(turn))).await
+                poll_fn(|cx| self.access().send(cx, |core, turn| core.poll_flush(turn))).await
             }
 
             /// Sends a message: [`feed`](Self::feed), then
@@ -1545,10 +1359,11 @@ macro_rules! sending {
             pub async fn close(&mut self, code: CloseCode, reason: &str) -> Result<(), Error> {
                 let mut started = false;
                 poll_fn(|cx| {
-                    self.drive(Side::Send, cx, |core, turn| {
+                    self.access().send(cx, |core, turn| {
                         // Reject a second explicit close, but resume our own.
                         if !started {
-                            core.driver.sendable(core.elapsed())?;
+                            let now = core.observe(turn);
+                            core.driver.sendable(now)?;
                             started = true;
                         }
                         core.poll_close(turn, code, reason)
@@ -1567,35 +1382,24 @@ macro_rules! sending {
             /// refused if the connection ends first.
             fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
                 self.get_mut()
-                    .drive(Side::Send, cx, |core, turn| core.poll_admit(None, turn))
+                    .access()
+                    .send(cx, |core, turn| core.poll_admit(None, turn))
             }
 
             fn start_send(self: Pin<&mut Self>, item: Message) -> Result<(), Error> {
-                let mut cx = Context::from_waker(Waker::noop());
-                let queued = self.get_mut().drive(Side::Send, &mut cx, |core, _| {
-                    let now = core.elapsed();
-                    core.driver.sendable(now)?;
-                    Poll::Ready(
-                        Item::Message(&item)
-                            .queue(&mut core.driver.conn, now)
-                            .map_err(Error::refused),
-                    )
-                });
-                match queued {
-                    Poll::Ready(result) => result,
-                    Poll::Pending => unreachable!("start_send never polls the transport"),
-                }
+                self.get_mut().access().start_send(item)
             }
 
             fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
                 self.get_mut()
-                    .drive(Side::Send, cx, |core, turn| core.poll_flush(turn))
+                    .access()
+                    .send(cx, |core, turn| core.poll_flush(turn))
             }
 
             /// Writes a Close ([`CloseCode::NORMAL`]) if none was sent. It does
             /// not wait for the peer's.
             fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
-                self.get_mut().drive(Side::Send, cx, |core, turn| {
+                self.get_mut().access().send(cx, |core, turn| {
                     core.poll_close(turn, CloseCode::NORMAL, "")
                 })
             }
@@ -1614,17 +1418,76 @@ impl<S> Unpin for WebSocket<S> {}
 #[cfg(test)]
 #[test]
 fn observer_can_access_the_other_half_after_a_turn() {
-    use std::cell::RefCell;
+    use ::tokio::io::{DuplexStream, Join, duplex, join};
+    use std::cell::{Cell, RefCell};
+
+    struct Nested(bool);
+
+    impl AsyncRead for Nested {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if !self.0 {
+                self.0 = true;
+                let (writer, peer) = duplex(64);
+                drop(peer);
+                let stream = join(&b"BAD / HTTP/1.1\r\nHost: test\r\n\r\n"[..], writer);
+                assert!(matches!(
+                    pin!(accept(stream)).poll(cx),
+                    Poll::Ready(Err(Error::Request(_)))
+                ));
+            }
+            Poll::Pending
+        }
+    }
+    type Other = SendHalf<Join<Nested, DuplexStream>>;
+    struct Inspect;
+    impl Clock for Inspect {
+        fn now(&self) -> Instant {
+            inspect();
+            ::tokio::time::Instant::now().into_std()
+        }
+        fn sleep_until(&self, _: Instant) -> Sleep {
+            inspect();
+            struct Alarm;
+            impl Drop for Alarm {
+                fn drop(&mut self) {
+                    inspect();
+                    DROPPED.set(true);
+                }
+            }
+            let alarm = Alarm;
+            Box::pin(poll_fn(move |_| {
+                let _ = &alarm;
+                inspect();
+                Poll::Pending
+            }))
+        }
+    }
+    fn inspect() {
+        OTHER.with_borrow(|slot| {
+            if let Some(half) = slot {
+                assert!(half.0.unlocked());
+                assert_eq!(half.state(), State::Open);
+                READS.set(READS.get() + 1);
+            }
+        });
+    }
 
     thread_local! {
-        static OTHER: RefCell<Option<SendHalf<::tokio::io::DuplexStream>>> =
+        static READS: Cell<usize> = const { Cell::new(0) };
+        static DROPPED: Cell<bool> = const { Cell::new(false) };
+        static OTHER: RefCell<Option<Other>> =
             const { RefCell::new(None) };
         static SEEN: RefCell<Vec<straumr_diagnostics::Event>> = const { RefCell::new(Vec::new()) };
     }
     fn observe(event: straumr_diagnostics::Event) {
         OTHER.with_borrow(|slot| {
             if let Some(half) = slot {
-                assert!(half.0.core.try_lock().is_some());
+                assert!(half.0.unlocked());
+                assert_eq!(half.stats(), Stats::default());
                 SEEN.with_borrow_mut(|seen| seen.push(event));
             }
         });
@@ -1637,10 +1500,27 @@ fn observer_can_access_the_other_half_after_a_turn() {
         .unwrap();
     let _entered = runtime.enter();
     let (stream, _peer) = ::tokio::io::duplex(64);
-    let (mut recv, send) = WebSocket::from_upgraded(stream, &[], Connection::server()).split();
+    let conn = Connection::server()
+        .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_secs(60)));
+    let (mut recv, send) = WebSocket::from_upgraded_with_clock(
+        join(Nested(false), stream),
+        &[],
+        conn,
+        Arc::new(Inspect),
+    )
+    .split();
     OTHER.with(|slot| *slot.borrow_mut() = Some(send));
     let mut cx = Context::from_waker(Waker::noop());
-    let ready = recv.drive(Side::Recv, &mut cx, |_, _| {
+    assert!(pin!(recv.recv()).poll(&mut cx).is_pending());
+    assert!(READS.get() >= 3);
+    assert!(matches!(
+        SEEN.take().as_slice(),
+        [straumr_diagnostics::Event::WsRefusalWriteFailed {
+            kind: io::ErrorKind::BrokenPipe
+        }]
+    ));
+    assert!(!DROPPED.get());
+    let ready = recv.access().receive(&mut cx, |_, _| {
         for &report in Reports::ALL {
             report.send();
             let inner = Reports::begin();
@@ -1652,6 +1532,7 @@ fn observer_can_access_the_other_half_after_a_turn() {
         Poll::Ready(())
     });
     assert!(ready.is_ready());
+    assert!(DROPPED.get());
     OTHER.take();
     let seen = SEEN.take();
     assert_eq!(seen.len(), Reports::ALL.len() * 2);
