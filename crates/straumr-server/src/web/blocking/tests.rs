@@ -1,0 +1,445 @@
+use super::*;
+#[cfg(feature = "tls")]
+use crate::clock::system;
+use crate::stop::Signal;
+use straumr_test_support::HandClock;
+
+#[test]
+fn listener_settings_and_effective_intervals() {
+    let mut app = App::default();
+    app.max_workers(0);
+    let mut server = Server::new(app);
+    assert_eq!(server.validate(), Err(InvalidSetting::NoListener));
+    server = server.tcp(TcpListener::bind("127.0.0.1:0").unwrap());
+    server.session_output = 0;
+    assert_eq!(server.effective_session_output(), crate::BLOCK);
+    server.session_output = crate::BLOCK + 1;
+    assert_eq!(server.effective_session_output(), crate::BLOCK + 1);
+    for (silence, heartbeat, expected) in [
+        (0, 1, Some(0)),
+        (1, 1, Some(0)),
+        (10, 9, Some(5)),
+        (10, 2, Some(2)),
+    ] {
+        server.config.silence = Duration::from_nanos(silence);
+        server.config.heartbeat =
+            crate::NonZeroDuration::new(Duration::from_nanos(heartbeat)).unwrap();
+        server.validate().unwrap();
+        assert_eq!(
+            server.config.effective_heartbeat(),
+            expected.map(Duration::from_nanos)
+        );
+    }
+    server.config.heartbeat = crate::NonZeroDuration::new(Duration::MAX).unwrap();
+    assert_eq!(server.config.effective_heartbeat(), None);
+    server.admission.accept_retry = Duration::ZERO;
+    server.shutdown_handle().shutdown();
+    let refused = InvalidSetting::of(&server.serve().unwrap_err());
+    assert_eq!(refused, Some(InvalidSetting::NoAcceptRetry));
+}
+
+#[test]
+fn stop_before_the_final_clock_accepts_nobody() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let _peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let mut server = Server::new(App::default()).tcp(listener);
+    let stop = server.shutdown_handle();
+    stop.shutdown();
+    server.config.transport.clocks.monotonic =
+        Some(HandClock::at(Instant::now() + Duration::from_secs(3600)));
+    server.admission.drain_timeout = Duration::ZERO;
+    assert_eq!(server.serve().unwrap(), 0);
+    assert_eq!(stop.active(), 0);
+    assert_eq!(stop.rejected(), 0);
+}
+
+#[cfg(feature = "tokio")]
+#[test]
+fn request_deadline_is_rejected_before_accepting() {
+    let mut app = App::default();
+    app.request_timeout(Duration::from_secs(1));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = Server::new(app).tcp(listener);
+    server.shutdown_handle().shutdown();
+    let refused = InvalidSetting::of(&server.serve().unwrap_err());
+    assert_eq!(refused, Some(InvalidSetting::RequestTimeoutWithoutTokio));
+}
+
+#[cfg(feature = "tokio")]
+#[test]
+fn request_deadline_is_rejected_before_reading() {
+    let mut app = App::default();
+    app.request_timeout(Duration::ZERO);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let _peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (socket, _) = listener.accept().unwrap();
+    let socket = endpoint::Endpoint::Tcp(Arc::new(socket), Security::Plain);
+    let Err(error) = crate::web::serve_connection(
+        &socket,
+        &app,
+        Config::default(),
+        ContextInfo::default(),
+        Default::default(),
+    ) else {
+        panic!("accepted a Tokio deadline");
+    };
+    assert_eq!(error.phase, crate::Phase::Setup);
+    assert_eq!(error.cause, crate::FailureCause::Application);
+    let refused = InvalidSetting::of(&error.error);
+    assert_eq!(refused, Some(InvalidSetting::RequestTimeoutWithoutTokio));
+}
+
+/// The engine refuses to ask for the body, by a fault of this server's own. That is
+/// nothing the connection said, and everybody hears so, unless the exchange ends by
+/// a panic.
+#[test]
+fn a_refused_interim_response_is_not_the_connections_failure() {
+    use crate::{BodyFraming, BodyLimit, FailureCause, FinalStatus, Method, Response};
+    for panics in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let limit = Duration::from_secs(5);
+        let _peer = straumr_test_support::Peer::connect(listener.local_addr().unwrap(), limit);
+        let (socket, _) = listener.accept().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let cfg = Config::default();
+        let link = Socket {
+            stream: Transport::Plain(endpoint::Endpoint::Tcp(Arc::new(socket), Security::Plain)),
+            io: crate::blocking::transport::Conn::new(
+                cfg.transport.clone(),
+                Instant::now(),
+                None,
+                super::super::Whose::default(),
+            ),
+            patience: crate::web::quiet::Patience::of(&cfg),
+            on_disconnect: cfg.on_disconnect,
+            ahead: Ahead::default(),
+        };
+        let mut app = App::default();
+        let (tx, heard) = std::sync::mpsc::channel();
+        app.route(Method::POST, "/", BodyLimit(1), move |req| {
+            let read = req.body.blocking().read(&mut [0]).unwrap_err();
+            tx.send(matches!(BodyError::of(&read), Some(BodyError::Invariant)))
+                .unwrap();
+            assert!(!panics, "on purpose");
+            async { Response::new(FinalStatus::OK) }
+        });
+        let mut req = Request::build(Method::POST, "/")
+            .header("host", "a")
+            .header("expect", "100-continue")
+            .body("x")
+            .unwrap();
+        let state = Arc::new(UploadState::wire(
+            BodyFraming::Length(1),
+            Deadline::NEVER,
+            cfg.transport.clocks.clock(),
+        ));
+        req.info = ContextInfo::default();
+        // The application has it on another thread.
+        let (reading, writing) = crate::exchange::Reading::new(Some(Arc::clone(&state)));
+        let cell = ParkCell::default();
+        let wire = Direct { link, cell: &cell };
+        // It has seen no head, so there is nothing to go on with.
+        let mut conn = ServerConn::new();
+        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let exchange = wire.exchange(&mut conn, &app, &cfg, req, state);
+            futures_lite::future::block_on(exchange).map(drop)
+        }));
+        assert_eq!(heard.try_iter().collect::<Vec<_>>(), [true]);
+        drop(reading);
+        let told = writing.error();
+        assert!(BodyError::of(&told).is_none(), "{told:?}");
+        match ended {
+            Ok(ended) => {
+                let failed = ended.unwrap_err();
+                assert!(!panics);
+                assert_eq!(failed.cause, FailureCause::Internal);
+                assert_eq!(failed.phase, Some(Phase::Continue));
+                assert_eq!(told.kind(), ErrorKind::Other);
+            }
+            Err(payload) => {
+                assert!(panics);
+                assert_eq!(payload.downcast_ref(), Some(&"on purpose"));
+                assert_eq!(told.kind(), ErrorKind::BrokenPipe);
+            }
+        }
+    }
+}
+
+fn lent() -> Arc<Lent> {
+    Arc::new(Lent {
+        upload: TellingMutex::default(),
+        state: Arc::default(),
+        begun: AtomicUsize::new(0),
+        done: AtomicUsize::new(0),
+    })
+}
+
+#[cfg(feature = "tls")]
+struct Heard {
+    events: std::sync::mpsc::Receiver<ListenerEvent>,
+    _sink: crate::EventSink,
+}
+#[cfg(feature = "tls")]
+fn admitted() -> (Arc<Slot>, Heard, straumr_test_support::Peer) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let peer = straumr_test_support::Peer::connect(addr, Duration::from_secs(5));
+    let (socket, _) = listener.accept().unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let socket = endpoint::Endpoint::Tcp(Arc::new(socket), Security::Plain);
+    let (tx, events) = std::sync::mpsc::sync_channel(4);
+    let sink = crate::EventSink::new(tx);
+    let mut slot = Slot::register(socket, false);
+    slot.whose = crate::web::Whose {
+        events: sink.weak(),
+        ..slot.whose.clone()
+    };
+    let heard = Heard {
+        events,
+        _sink: sink,
+    };
+    (Arc::new(slot), heard, peer)
+}
+#[cfg(feature = "tls")]
+fn failures(heard: &Heard) -> Vec<(Phase, crate::FailureCause)> {
+    let told = |event| match event {
+        ListenerEvent::Failure { phase, cause, .. } => (phase, cause),
+        other => panic!("{other:?}"),
+    };
+    heard.events.try_iter().map(told).collect()
+}
+
+/// It comes to wait only after the poller has ended, with an error of its own
+/// to tell or without, and the system may have no thread for anybody.
+#[cfg(feature = "tls")]
+#[test]
+fn a_connection_that_waits_too_late_tells_what_it_knows() {
+    use crate::{FailureCause, blocking::listener::Fate};
+    let cut = FailureCause::Cancelled(Cancelled::Forced);
+    for (queued, own, expected) in [
+        (false, true, FailureCause::Application),
+        (true, true, FailureCause::Application),
+        // These never see their end.
+        (true, false, cut),
+        (false, false, cut),
+    ] {
+        let (slot, events, _peer) = admitted();
+        slot.phase(Phase::Upgrade);
+        let threads = crate::web::Threads::default();
+        let (poller, watcher) =
+            Poller::start(system(), threads.clone(), crate::DEFAULT_POLL_RETRY).unwrap();
+        let cell = Arc::new(ParkCell::default());
+        let life = Life::new(&Config::default().transport, Instant::now(), Some(&slot));
+        let outbox = Outbox::new(
+            (slot.socket().clone(), 1.into()),
+            &poller,
+            slot.handle(),
+            Deadline::NEVER,
+            system(),
+            (usize::MAX, Duration::MAX),
+        );
+        let (owned, inner) = (Arc::clone(&slot), Arc::clone(&cell));
+        let future = Box::pin(async move {
+            let mut ending = Ending {
+                slot: &owned,
+                cut: Cut::Life(life),
+                done: false,
+            };
+            let ask = if queued {
+                // It is out by the time anybody could wait for it.
+                Ask::Sent(Times::default(), outbox)
+            } else {
+                Ask::Input {
+                    times: Times::default(),
+                    session: None,
+                    told: true,
+                    room: false,
+                }
+            };
+            inner.park(ask).await;
+            if !own {
+                std::future::poll_fn(|_| inner.wait::<()>(Ask::called())).await;
+            }
+            ending.done = true;
+            owned.failure(Failed::callback(io::Error::other("the session's own")));
+        });
+        let exec = Exec {
+            future,
+            cell,
+            call: Arc::new(Call {
+                key: 1,
+                made: AtomicBool::new(false),
+                poller: Arc::downgrade(&poller),
+            }),
+            poller,
+            leave: crate::web::sync::Leave::new(),
+            end: Deadline::NEVER,
+            crowd: Crowd::default(),
+            slot: Arc::clone(&slot),
+        };
+        slot.meet(Fate::Forced);
+        drop(watcher);
+        threads.set_barren(true);
+        exec.run();
+        let expected = vec![(Phase::Upgrade, expected)];
+        assert_eq!(failures(&events), expected, "queued={queued} own={own}");
+    }
+}
+
+/// It has given up for a reason of its own, and only waits for its output. The
+/// end of the server is no better reason.
+#[cfg(feature = "tls")]
+#[test]
+fn a_session_that_has_failed_says_so_whatever_ends_its_output() {
+    use crate::{FailureCause, blocking::listener::Fate};
+    let (slot, _events, _peer) = admitted();
+    let (poller, watcher) = Poller::start(
+        system(),
+        crate::web::Threads::default(),
+        crate::DEFAULT_POLL_RETRY,
+    )
+    .unwrap();
+    let outbox = Outbox::new(
+        (slot.socket().clone(), 1.into()),
+        &poller,
+        slot.handle(),
+        Deadline::NEVER,
+        system(),
+        (usize::MAX, Duration::MAX),
+    );
+    let output = Arc::clone(&outbox);
+    let open = move || {
+        // More than the system keeps for a peer.
+        output.push(&vec![1; 16 << 20], Deadline::NEVER)?;
+        Err(io::Error::other("the session's own"))
+    };
+    let cell = ParkCell::default();
+    let clock = system();
+    let times = (Deadline::NEVER, &*clock);
+    let session = parked(
+        &slot,
+        open,
+        Arc::default(),
+        &cell,
+        Owner(Arc::clone(&outbox)),
+        times,
+    );
+    let mut session = std::pin::pin!(session);
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(session.as_mut().poll(&mut cx).is_pending());
+    assert!(matches!(cell.take(), Some(Ask::Sent(..))));
+    slot.meet(Fate::Forced);
+    drop(watcher);
+    // The pump has its last run on another thread.
+    let start = Instant::now();
+    let failed = loop {
+        if let Poll::Ready(ended) = session.as_mut().poll(&mut cx) {
+            break ended.unwrap_err();
+        }
+        assert!(start.elapsed() < Duration::from_secs(5), "it waits on");
+        thread::yield_now();
+    };
+    assert_eq!(failed.cause, FailureCause::Application);
+    let cut = outbox.check().unwrap_err();
+    assert_eq!(crate::time::cancelled(&cut), Some(Cancelled::Forced));
+}
+
+/// The server is aborted, and ends before the connection could hear of it.
+#[cfg(feature = "tls")]
+#[test]
+fn a_connection_that_is_dropped_with_a_request_is_told_whatever_it_was_at() {
+    use crate::{FailureCause, blocking::listener::Fate};
+    for (phase, told) in [
+        (Phase::Head, false),
+        (Phase::Handler, true),
+        (Phase::Response, true),
+        (Phase::Upgrade, true),
+        (Phase::Linger, false),
+    ] {
+        let (slot, events, _peer) = admitted();
+        slot.phase(phase);
+        let life = Life::new(&Config::default().transport, Instant::now(), Some(&slot));
+        let ending = Ending {
+            slot: &slot,
+            cut: Cut::Life(life),
+            done: false,
+        };
+        slot.meet(Fate::Forced);
+        drop(ending);
+        let cut = (phase, FailureCause::Cancelled(Cancelled::Forced));
+        let expected = if told { vec![cut] } else { vec![] };
+        assert_eq!(failures(&events), expected);
+    }
+}
+
+#[test]
+fn a_socket_that_only_says_it_has_room_is_given_time() {
+    let mut now = Instant::now();
+    let mut crowd = Crowd::default();
+    // The first wait, and as many as may have sent part of a record.
+    for _ in 0..=Crowd::MOST {
+        assert!(crowd.waits(now));
+    }
+    // Then every other time, for as long as nothing changes.
+    for _ in 0..3 {
+        assert!(!crowd.waits(now));
+        now += endpoint::PACE;
+        assert!(crowd.waits(now));
+    }
+    // It was full in earnest.
+    now += endpoint::PACE;
+    for _ in 0..=Crowd::MOST {
+        assert!(crowd.waits(now));
+    }
+    assert!(!crowd.waits(now));
+}
+
+/// Only a look after a turn of the application's in which it could see what
+/// came of a read counts, and whoever could not look is woken.
+#[test]
+fn the_application_comes_first_after_a_read_for_its_body() {
+    let lent = lent();
+    let signal = Signal::here();
+    let waker = Waker::from(Arc::clone(&signal));
+    let cx = Context::from_waker(&waker);
+    let look = |turn| lent.look(&cx, turn).map_err(|failed| failed.error).unwrap();
+    // One that ends during the turn it began in.
+    let turn = lent.turn();
+    let (fetching, waiting) = Fetching::new(&lent);
+    fetching.run();
+    assert!(waiting.is_closed());
+    assert_eq!(look(turn), None);
+    // One that takes longer, and ends without having run at all.
+    let turn = lent.turn();
+    let (fetching, waiting) = Fetching::new(&lent);
+    assert_eq!(look(turn), Some(Interest::Called));
+    assert!(!signal.take() && !waiting.is_closed());
+    drop(fetching);
+    assert!(signal.take() && waiting.is_closed());
+    assert_eq!(look(turn), None);
+    let turn = lent.turn();
+    assert_eq!(look(turn), Some(Interest::Called));
+}
+
+/// Whoever holds the connection is not waited for, and a panic of theirs
+/// does not pass for that.
+#[test]
+fn a_look_waits_for_nobody() {
+    let lent = lent();
+    let signal = Signal::here();
+    let waker = Waker::from(Arc::clone(&signal));
+    let cx = Context::from_waker(&waker);
+    let reading = lent.borrow();
+    assert!(matches!(lent.look(&cx, 0), Ok(Some(Interest::Called))));
+    assert!(!signal.take());
+    drop(reading);
+    assert!(signal.take());
+    let panics = std::panic::AssertUnwindSafe(|| {
+        let _reading = lent.borrow();
+        panic!("test panic while reading");
+    });
+    assert!(std::panic::catch_unwind(panics).is_err());
+    assert!(lent.upload.is_poisoned());
+    assert!(lent.look(&cx, 0).is_ok());
+    assert!(!lent.upload.is_poisoned());
+}

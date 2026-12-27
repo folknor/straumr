@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 use straumr_server::{
-    BodyLimit, Deadline, EventSink, Response,
+    BodyLimit, Deadline, Response,
     blocking::{Socket, Stream},
     web::*,
 };
@@ -63,7 +63,7 @@ fn echo_once() -> (thread::JoinHandle<()>, String) {
             &app(),
             config(),
             ContextInfo::default(),
-            EventSink::default(),
+            Default::default(),
         )
         .unwrap();
     });
@@ -147,7 +147,7 @@ fn websocket() {
         &server,
         config(),
         ContextInfo::default(),
-        EventSink::default(),
+        Default::default(),
     )
     .unwrap()
     .unwrap();
@@ -162,7 +162,7 @@ fn websocket() {
     assert_eq!(&response, b"HTTP/1.1 101");
 }
 use straumr_crypto::{
-    ec::{BoxedEcdsaPrivateKey, CurveId},
+    ec::{CurveId, EcdsaPrivateKey},
     rng::OsRng,
 };
 use straumr_tls::{
@@ -236,7 +236,7 @@ impl Stream for Tls {
 }
 #[test]
 fn tls_callback() {
-    let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
+    let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
     let cert = Certificate::self_signed_general(
         &CertSigner::Ecdsa(&key),
         &DistinguishedName::common_name("localhost"),
@@ -271,7 +271,7 @@ fn tls_callback() {
             &app(),
             config(),
             ContextInfo::default(),
-            EventSink::default(),
+            Default::default(),
         )
         .unwrap();
     });

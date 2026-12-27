@@ -5,9 +5,9 @@ use std::sync::LazyLock;
 
 use straumr_crypto::{
     der::{OidBuf, pem_decode},
-    ec::{BoxedEcdsaPrivateKey, CurveId},
+    ec::{CurveId, EcdsaPrivateKey},
     keys::{AnyPrivateKey, AnyPublicKey, PrivateKeyReadOptions},
-    rsa::{BoxedRsaPrivateKey, RsaPolicy},
+    rsa::{RsaPolicy, RsaPrivateKey},
 };
 use straumr_tls::x509::{
     CertSigner, Certificate, CertificateRevocationList, CertificationRequest, CrlBuilder,
@@ -63,18 +63,18 @@ pub fn validity() -> Validity {
 }
 
 pub struct Keys {
-    pub ca: BoxedEcdsaPrivateKey,
+    pub ca: EcdsaPrivateKey,
     /// Of the server certificate, and of the requests.
-    pub leaf: BoxedEcdsaPrivateKey,
-    pub log: BoxedEcdsaPrivateKey,
-    pub responder: BoxedEcdsaPrivateKey,
-    pub rsa512: BoxedRsaPrivateKey,
-    pub rsa2048: BoxedRsaPrivateKey,
+    pub leaf: EcdsaPrivateKey,
+    pub log: EcdsaPrivateKey,
+    pub responder: EcdsaPrivateKey,
+    pub rsa512: RsaPrivateKey,
+    pub rsa2048: RsaPrivateKey,
 }
 
 pub static KEYS: LazyLock<Keys> = LazyLock::new(|| {
     let [ca, leaf, log, responder] =
-        [2, 3, 5, 7].map(|d| BoxedEcdsaPrivateKey::from_bytes(CurveId::P256, &[d]).unwrap());
+        [2, 3, 5, 7].map(|d| EcdsaPrivateKey::from_bytes(CurveId::P256, &[d]).unwrap());
     let AnyPrivateKey::Rsa(rsa512) = AnyPrivateKey::from_pem(
         include_str!(crypto_data!("rsa512_selfsigned_key.pem")),
         PrivateKeyReadOptions::new().rsa_policy(RsaPolicy::LEGACY),
@@ -88,14 +88,12 @@ pub static KEYS: LazyLock<Keys> = LazyLock::new(|| {
         log,
         responder,
         rsa512,
-        rsa2048: BoxedRsaPrivateKey::from_pkcs1_pem(include_str!(crypto_data!(
-            "rsa2048_test_a.pem"
-        )))
-        .unwrap(),
+        rsa2048: RsaPrivateKey::from_pkcs1_pem(include_str!(crypto_data!("rsa2048_test_a.pem")))
+            .unwrap(),
     }
 });
 
-pub fn public(key: &BoxedEcdsaPrivateKey) -> AnyPublicKey {
+pub fn public(key: &EcdsaPrivateKey) -> AnyPublicKey {
     AnyPublicKey::Ecdsa(key.public_key())
 }
 

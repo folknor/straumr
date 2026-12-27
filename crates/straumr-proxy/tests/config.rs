@@ -72,7 +72,7 @@ fn shadowed_settings_never_run_and_bad_slots_remain_target_specific() {
     let r = Resolver::builder()
         .environment([("HTTPS_PROXY", "secret:bad")])
         .settings(SettingsSource::reader(|_| panic!("shadowed")))
-        .refresh(None)
+        .refresh(Duration::MAX)
         .settings_failure_ttl(Duration::ZERO)
         .lookup_timeout(Duration::ZERO)
         .pac_failure(PacFailure::Error)
@@ -134,7 +134,7 @@ fn unconditional_and_conditional_settings() {
     let r = Resolver::builder()
         .environment([] as [(&str, &str); 0])
         .settings(fixed)
-        .refresh(None)
+        .refresh(Duration::MAX)
         .pac_failure(PacFailure::Error)
         .build();
     let issues = r.validate();
@@ -149,7 +149,7 @@ fn unconditional_and_conditional_settings() {
         .settings(SettingsSource::reader(|_| {
             Err(Error::Invalid(InvalidInput::LoginHost))
         }))
-        .refresh(Some(Duration::ZERO))
+        .refresh(Duration::ZERO)
         .settings_failure_ttl(Duration::ZERO)
         .build();
     assert_eq!(live.validate_with_settings(), [SettingsReadFailed]);

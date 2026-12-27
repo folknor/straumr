@@ -102,7 +102,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         max_connections_per_host: opened_usize,
         idle_timeout: beyond,
         total_timeout: TOTAL,
-        tcp_keepalive: None,
+        tcp_keepalive: Duration::MAX,
         limits: ClientLimits {
             // One stream per HTTP/2 connection, so N concurrent requests
             // open N connections as they do on HTTP/1.1.

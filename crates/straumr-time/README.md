@@ -3,7 +3,7 @@
 Timeout and deadline rules shared by the straumr networking stack, with no
 `unsafe` code.
 
-- `Duration::MAX` turns a timeout off; nothing is armed for it.
+- `Duration::MAX` turns a timeout off, and is the only way to; nothing is armed for it.
 - Any other duration is finite, however large. A deadline past the end of the
   clock clamps to the last instant the clock can represent.
 - No driver is asked for a longer wait than it can arm. Timers wait for a
@@ -38,8 +38,8 @@ that are fed timestamps from a single known clock.
 time for all its sleeps, and starts with the first. `Clock` is also implemented by drivers
 and by applications that want custom or virtual time. A thread that waits on something of
 its own bounds that with a `Timer`, which arms a sleep only on another clock than the
-system's. `Cutoff::cap` returns the earlier cutoff and a `Limit` telling
-which deadline won. A tie goes to `Limit::Added`.
+system's. `Cutoff::cap` returns the earlier cutoff and a `CutoffSource` telling
+which of the two it is. A tie goes to `CutoffSource::Added`.
 
 `WallClock` tells the time by the calendar, for certificates and dates. `SystemClock` is
 one too.
@@ -60,14 +60,14 @@ A stream says that with `come_again`, as those two do, and `ask` tells whoever p
 there was nothing or the call was only put off.
 
 `without_waiting` lets a layered blocking stream (such as TLS) look for input
-without blocking when its output has no room, and `Waits` lets custom blocking
+without blocking when its output has no room, and `TransportWaits` lets custom blocking
 transports participate in that mechanism. When a write finds no room,
 `exchange` drives both directions under the earliest read deadline. Its
 `Watch` measures waits and spaces out repeated wakeups without progress.
 
 `Operation` lets a driver with timers of its own have a blocking read or write return by a
 `Bound`, through the same layers, and tells that from a timeout of the transport, which is
-kept for the next call. A transport takes part by asking `Waits::until` before it waits, and
+kept for the next call. A transport takes part by asking `TransportWaits::until` before it waits, and
 begins no write after `Until::bar`. If driver and transport go by the `same_time`, a wait ends exactly
 with the bound, and otherwise it can end a little late.
 

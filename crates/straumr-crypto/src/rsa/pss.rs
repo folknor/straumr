@@ -1,6 +1,6 @@
 //! Parameterized RSA-PSS signatures.
 use super::emsa;
-use super::{BoxedRsaPrivateKey, BoxedRsaPublicKey, Error, PssHasher};
+use super::{Error, PssHasher, RsaPrivateKey, RsaPublicKey};
 use crate::rng::{CryptoRng, RngCore};
 use alloc::vec::Vec;
 use core::marker::PhantomData;
@@ -40,7 +40,7 @@ impl<S: PssHasher> PssSpec<S> {
     /// Whether the modulus is long enough for a signature with this hash and salt.
     /// Signing with a shorter one is [`Error::MessageTooLong`]. Whether that length
     /// is safe is another question.
-    pub fn fits(&self, key: &BoxedRsaPublicKey) -> bool {
+    pub fn fits(&self, key: &RsaPublicKey) -> bool {
         emsa::pss_fits(S::H_LEN, self.salt_len(), em_bits(key).div_ceil(8))
     }
 
@@ -50,13 +50,13 @@ impl<S: PssHasher> PssSpec<S> {
     ///
     /// ```compile_fail,E0277
     /// use straumr_crypto::{hash::Sha256, rng::RngCore, rsa::*};
-    /// fn sign(key: &BoxedRsaPrivateKey, unmarked: &mut impl RngCore) {
+    /// fn sign(key: &RsaPrivateKey, unmarked: &mut impl RngCore) {
     ///     let _ = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest).sign(key, b"m", unmarked);
     /// }
     /// ```
     pub fn sign(
         &self,
-        key: &BoxedRsaPrivateKey,
+        key: &RsaPrivateKey,
         msg: &[u8],
         rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<Vec<u8>, Error> {
@@ -78,7 +78,7 @@ impl<S: PssHasher> PssSpec<S> {
     ///   Nothing is drawn then.
     /// * [`Error::Entropy`] if `rng` fails.
     pub fn sign_with_salt(
-        key: &BoxedRsaPrivateKey,
+        key: &RsaPrivateKey,
         msg: &[u8],
         salt: &[u8],
         rng: &mut (impl RngCore + CryptoRng),
@@ -91,7 +91,7 @@ impl<S: PssHasher> PssSpec<S> {
     }
 
     /// Verify the message with the configured hash, mask and salt policy.
-    pub fn verify(&self, key: &BoxedRsaPublicKey, msg: &[u8], sig: &[u8]) -> Result<(), Error> {
+    pub fn verify(&self, key: &RsaPublicKey, msg: &[u8], sig: &[u8]) -> Result<(), Error> {
         Self::check(key, msg, sig, Some(self.salt_len()))
     }
 
@@ -101,14 +101,14 @@ impl<S: PssHasher> PssSpec<S> {
     /// use straumr_crypto::{hash::Sha256, rsa::*};
     /// let _ = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Any);
     /// ```
-    pub fn verify_any_salt(key: &BoxedRsaPublicKey, msg: &[u8], sig: &[u8]) -> Result<(), Error> {
+    pub fn verify_any_salt(key: &RsaPublicKey, msg: &[u8], sig: &[u8]) -> Result<(), Error> {
         Self::check(key, msg, sig, None)
     }
 
     /// RSASSA-PSS-VERIFY (RFC 8017 §8.1.2), for a salt of `salt_len` octets or, without
     /// one, for that which the encoding has.
     fn check(
-        key: &BoxedRsaPublicKey,
+        key: &RsaPublicKey,
         msg: &[u8],
         sig: &[u8],
         salt_len: Option<usize>,
@@ -126,7 +126,7 @@ impl<S: PssHasher> PssSpec<S> {
 }
 
 /// The length in bits of a message encoded for `key`, one less than that of the modulus.
-fn em_bits(key: &BoxedRsaPublicKey) -> usize {
+fn em_bits(key: &RsaPublicKey) -> usize {
     key.n.bit_len() - 1
 }
 
@@ -466,15 +466,15 @@ mod tests {
     fn the_shortest_modulus_for_a_signature() {
         use crate::bignum::BoxedUint;
         use crate::hash::Sha512;
-        use crate::rsa::{BoxedRsaPublicKey, RsaPolicy};
+        use crate::rsa::{RsaPolicy, RsaPublicKey};
         let key = |bits: usize| {
             let mut n = alloc::vec![0u8; bits.div_ceil(8)];
             n[0] = 1 << ((bits - 1) % 8);
             *n.last_mut().unwrap() |= 1;
             let (n, e) = (BoxedUint::from_be_bytes(&n), BoxedUint::from_u64(65537));
-            BoxedRsaPublicKey::try_new_with_policy(n, e, &RsaPolicy::LEGACY).unwrap()
+            RsaPublicKey::try_new_with_policy(n, e, &RsaPolicy::LEGACY).unwrap()
         };
-        type Fits = fn(&BoxedRsaPublicKey) -> bool;
+        type Fits = fn(&RsaPublicKey) -> bool;
         let cases: [(&str, usize, Fits); 6] = [
             ("PKCS#1 v1.5, SHA-1", 361, |key| key.fits_pkcs1v15::<Sha1>()),
             ("PKCS#1 v1.5, SHA-256", 489, |key| {

@@ -149,7 +149,7 @@ impl Running {
             drop(listener);
             let (info, sink) = (ContextInfo::default(), EventSink::default());
             let (peer, id, listener) = (info.peer, info.id, info.listener);
-            if let Err(ended) = web::serve_connection(stream, &app, config, info, sink) {
+            if let Err(ended) = web::serve_connection(stream, &app, config, info, sink.into()) {
                 let _told = tx.send(ListenerEvent::Failure {
                     id,
                     peer,
@@ -682,7 +682,7 @@ fn a_handler_on_a_blocking_stream_ends_with_the_connection() {
                 });
             }
             let mut config = config(mode);
-            config.transport.connection_timeout = Some(Duration::from_millis(100));
+            config.transport.connection_timeout = Duration::from_millis(100);
             let server = Running::stream(app, config);
             let mut peer = server.connect();
             peer.write_all(request).unwrap();
@@ -765,7 +765,7 @@ async fn an_upgrade_has_what_was_read_ahead() {
     let (stream, mut peer) = tokio::io::duplex(1024);
     let config = config(OnDisconnect::EndRequest);
     let info = ContextInfo::default();
-    let served = runtime::serve_connection(stream, &app, config, info, EventSink::default());
+    let served = runtime::serve_connection(stream, &app, config, info, Default::default());
     let client = async {
         peer.write_all(
             b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: demo\r\n\r\nab",
@@ -804,7 +804,7 @@ fn the_blocking_drivers_drop_a_quiet_source_as_well() {
                     let stream = straumr_server::blocking::Socket::new(stream).unwrap();
                     let info = ContextInfo::default();
                     let events = EventSink::default();
-                    let served = web::serve_connection(stream, &app, config, info, events);
+                    let served = web::serve_connection(stream, &app, config, info, events.into());
                     let cause = served.err().unwrap().cause;
                     let FailureCause::Cancelled(Cancelled::PeerDisconnected(_)) = cause else {
                         panic!("{cause:?}");
@@ -907,7 +907,7 @@ fn an_end_that_was_read_is_not_read_again() {
     let mut config = config(OnDisconnect::EndReply);
     config.silence = LONG;
     let (info, events) = (ContextInfo::default(), EventSink::default());
-    let ended = web::serve_connection(stream, &app, config, info, events);
+    let ended = web::serve_connection(stream, &app, config, info, events.into());
     let left = Cancelled::PeerDisconnected(ErrorKind::ConnectionAborted);
     assert_eq!(ended.err().unwrap().cause, FailureCause::Cancelled(left));
     wait(&mut dropped, "the source");
@@ -972,7 +972,7 @@ async fn a_client_that_leaves_tls_and_reads_no_answer_has_left() {
         let (mut stream, _) = acceptor.accept_async(near).await.unwrap();
         stream.end_before_answer();
         let (info, events) = (ContextInfo::default(), EventSink::default());
-        runtime::serve_connection(stream, &app, config, info, events).await
+        runtime::serve_connection(stream, &app, config, info, events.into()).await
     };
     let leaving = async {
         let client = Connection::client(&client).unwrap();

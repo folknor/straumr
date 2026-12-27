@@ -169,14 +169,17 @@ const _: () = {
         let mut at = 0;
         while at < all.len() {
             if let Some(scheme) = scheme(all[at]) {
-                meant |= scheme.code.0 == SCHEMES[offered].0;
+                meant |= scheme.code.codepoint() == SCHEMES[offered].codepoint();
             }
             at += 1;
         }
         assert!(meant, "an offered scheme is that of no algorithm");
         let mut later = offered + 1;
         while later < SCHEMES.len() {
-            assert!(SCHEMES[offered].0 != SCHEMES[later].0, "offered twice");
+            assert!(
+                SCHEMES[offered].codepoint() != SCHEMES[later].codepoint(),
+                "offered twice"
+            );
             later += 1;
         }
         offered += 1;
@@ -187,7 +190,7 @@ const _: () = {
             let mut listed = false;
             let mut offered = 0;
             while offered < SCHEMES.len() {
-                listed |= SCHEMES[offered].0 == one.code.0;
+                listed |= SCHEMES[offered].codepoint() == one.code.codepoint();
                 offered += 1;
             }
             assert!(
@@ -198,7 +201,7 @@ const _: () = {
             let mut later = at + 1;
             while later < all.len() {
                 if let Some(other) = scheme(all[later])
-                    && one.code.0 == other.code.0
+                    && one.code.codepoint() == other.code.codepoint()
                 {
                     assert!(
                         !one.defined.overlaps(other.defined),
@@ -286,8 +289,6 @@ pub(crate) fn tls12_names(
     algorithm: &crate::x509::SignatureAlgorithmIdentifier<'_>,
     issuer: Option<&AnyPublicKey>,
 ) -> Option<Vec<SignatureScheme>> {
-    // Only a name: nothing is offered or signed with it.
-    const RSA_PKCS1_SHA1: SignatureScheme = SignatureScheme(0x0201);
     if let Some(params) = algorithm.pss_params() {
         // The schemes are for one mask and one length of the salt.
         if *params != PssParams::for_hash(params.hash) {
@@ -305,7 +306,7 @@ pub(crate) fn tls12_names(
     }
     let id = find_by_oid(algorithm.oid())?;
     if id == AlgorithmId::Pkcs1Sha1 {
-        return Some(alloc::vec![RSA_PKCS1_SHA1]);
+        return Some(alloc::vec![SignatureScheme::RSA_PKCS1_SHA1]);
     }
     let name = id.tls_scheme(ProtocolVersion::TLSv1_2, Use::Chain)?;
     Some(alloc::vec![name])

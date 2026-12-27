@@ -39,6 +39,20 @@
 //! let bytes = block_on(app.exchange(input, Config::default())).unwrap();
 //! assert!(bytes.ends_with(b"\r\n\r\n3"));
 //! ```
+// What a peer sends and the order in which calls come must not end in a panic. A state that
+// has to be there is part of a type, or its absence is an error: docs/lints.md. Tests are
+// left out, and so is the library as they are built with it.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::expect_used,
+        clippy::panic,
+        clippy::todo,
+        clippy::unimplemented,
+        clippy::unreachable,
+        clippy::unwrap_used
+    )
+)]
 use crate::{OwnedRequestHead, events::Whose};
 use std::sync::Arc;
 pub(crate) mod ahead;
@@ -58,6 +72,7 @@ pub(crate) mod quiet;
 mod refusal;
 mod reply;
 mod routes;
+mod stage;
 pub use crate::Peer;
 use app::Task;
 pub use app::{App, Next};
@@ -68,7 +83,7 @@ pub use concurrency::{Concurrency, NoPlace, Place};
 pub use filter::BodyFilter;
 pub use params::{Params, RawPath};
 pub use refusal::Refusal;
-use reply::{Producer, Reader, ReplyBody, Source, SyncReader, Upgrade};
+use reply::{Producer, Reader, ReplyBody, SyncReader, Upgrade};
 pub use reply::{Reply, Trailers};
 pub use routes::{Route, Routes};
 pub mod blocking;
@@ -81,9 +96,8 @@ pub(crate) mod outbox;
 pub(crate) mod park;
 mod sync;
 mod values;
-pub use crate::blocking::StopToken;
-pub use drive::{Config, Handoff, OnDisconnect, Upgraded, serve_connection};
-pub use sync::{NoWorker, SyncNext, Threads};
+pub use drive::{Config, Handoff, OnDisconnect, Resources, Upgraded, serve_connection};
+pub use sync::{NoWorker, SyncNext, Threads, Workers};
 pub use values::{NoValue, Values};
 #[cfg(any(feature = "compression", feature = "files"))]
 pub mod coding;
@@ -123,13 +137,11 @@ pub struct ContextInfo {
     /// theirs from their field `listener`, which is zero unless you set it. Do so
     /// where servers share an [`App`] that has to tell their listeners apart.
     pub listener: usize,
-    /// True once the server stops. Set by the Tokio listeners, and by the
-    /// caller of `runtime::serve_connection` that wants to stop it. A channel
-    /// whose sender is gone without having sent that stops nothing.
-    #[cfg(feature = "tokio")]
-    pub shutdown: Option<tokio::sync::watch::Receiver<bool>>,
-    /// Set by [`blocking::Server`].
-    pub stop: Option<StopToken>,
+    /// The stop of the server. Every one of them sets it, and async code awaits
+    /// [`stopped`](crate::StopToken::stopped) on each. For a connection that you drive yourself
+    /// give it the token of a [`StopSource`](crate::StopSource) of yours, which then ends the
+    /// connection as well. The default is that nothing stops it.
+    pub stop: crate::StopToken,
     /// Set by the TLS listeners. With `tls::Acceptor::accept`, copy it from
     /// the stream, and with `accept_async` or `accept_http2` from beside it. After
     /// `accept_http2` the driver sees there whether the client has chosen HTTP/2.
@@ -144,6 +156,12 @@ impl ContextInfo {
             listener: self.listener,
             ..Whose::default()
         }
+    }
+    /// Have synchronous code sleep for `timeout`, or less when the server stops. Whether it
+    /// does. This is [`StopToken::wait`](crate::StopToken::wait) by the [`clocks`](Self::clocks)
+    /// here.
+    pub fn wait_stop(&self, timeout: std::time::Duration) -> bool {
+        self.stop.wait(timeout, &self.clocks)
     }
 }
 pub struct Request {
@@ -207,8 +225,9 @@ impl Request {
         self.whose.clone().unwrap_or_else(|| self.info.whose())
     }
     /// Run this request's offloaded synchronous work, and its reply's
-    /// synchronous body, on `threads` instead of the process-wide default.
-    /// The servers set their own.
+    /// synchronous body, on `threads` instead of [`Threads::shared`]. It is for a request made
+    /// in the process, and for a layer, from which on it counts: whatever drives a connection
+    /// sets its own before that, such as [`Resources::threads`].
     pub fn set_threads(&mut self, threads: Threads) {
         self.threads = Some(threads);
     }
@@ -369,4 +388,24 @@ impl Request {
         media::uncoded(&self.head.view())?;
         Ok(self.body.take())
     }
+}
+
+/// Also without a server, on whose clock nobody waits otherwise.
+#[cfg(test)]
+#[test]
+fn a_wait_for_the_stop_ends_by_the_clock_of_the_request() {
+    const HOUR: std::time::Duration = std::time::Duration::from_secs(3600);
+    straumr_test_support::watched(straumr_test_support::patience(), || {
+        let clock = straumr_test_support::HandClock::new();
+        let source = crate::StopSource::new();
+        let mut info = ContextInfo {
+            stop: source.token(),
+            ..ContextInfo::default()
+        };
+        info.clocks.monotonic = Some(clock.handle());
+        clock.run_out(HOUR, || true);
+        assert!(!info.wait_stop(HOUR));
+        source.stop();
+        assert!(info.wait_stop(HOUR));
+    });
 }

@@ -117,7 +117,7 @@ impl core::fmt::Display for Error {
 }
 
 /// [`Error::Pem`] passes on what the [`PemError`] says and is no layer of its own.
-impl core::error::Error for Error {}
+impl core::error::Error for Error where Self: Send + Sync + 'static {}
 
 impl From<PemError> for Error {
     fn from(error: PemError) -> Self {

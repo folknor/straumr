@@ -16,7 +16,7 @@ use crate::x509::Time;
 use alloc::{sync::Arc, vec::Vec};
 use straumr_crypto::keys::AnyPublicKey;
 #[cfg(test)]
-use straumr_crypto::{ec::BoxedEcdsaPrivateKey, rsa::BoxedRsaPrivateKey};
+use straumr_crypto::{ec::EcdsaPrivateKey, rsa::RsaPrivateKey};
 
 /// What the engines of both roles have.
 #[derive(Clone)]
@@ -219,7 +219,7 @@ impl EngineIdentity {
     }
 
     #[cfg(test)]
-    pub(crate) fn with_rsa(chain: Vec<Vec<u8>>, key: BoxedRsaPrivateKey) -> Self {
+    pub(crate) fn with_rsa(chain: Vec<Vec<u8>>, key: RsaPrivateKey) -> Self {
         Self::from_key(
             crate::tls::CertChain::new(chain).unwrap(),
             SigningKey::Rsa(key),
@@ -227,7 +227,7 @@ impl EngineIdentity {
     }
 
     #[cfg(test)]
-    pub(crate) fn with_ecdsa(chain: Vec<Vec<u8>>, key: BoxedEcdsaPrivateKey) -> Self {
+    pub(crate) fn with_ecdsa(chain: Vec<Vec<u8>>, key: EcdsaPrivateKey) -> Self {
         Self::from_key(
             crate::tls::CertChain::new(chain).unwrap(),
             SigningKey::Ecdsa(key),

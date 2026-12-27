@@ -3,8 +3,28 @@
 //! forwards the same events to the application's logger. With neither
 //! feature, dispatch compiles away.
 //!
-//! What happens while straumr-proxy looks up a route comes a little later, on the thread
-//! that did the lookup, once its result is there. A logger can then use the same resolver.
+//! # What an observer may do
+//!
+//! An observer runs on the thread that an event comes from, in the middle of the work, and so does
+//! the logger with the `log` feature, its `enabled` included. A connection, a handshake or all
+//! tasks of a runtime's thread can wait until it returns. So it must be quick and must not panic.
+//! Calls can come from several threads at once, and one within another.
+//!
+//! It must neither have straumr do any work there nor wait for some. A request can need the very
+//! connection, dial or thread that is telling the event, and would wait for itself. What only
+//! computes, such as [`Event::level`] or reading an address, is fine. Hand what has to be sent to a
+//! thread or a task of your own, without waiting for room. That one can use everything, and has to
+//! leave out the events that it causes itself, or it never comes to an end.
+//!
+//! An observer or logger that needs a proxy may break that rule for one thing, a synchronous lookup with a
+//! `Resolver` or a `PacScript` of straumr-proxy, also with the one that the event is about. Work that has begun for
+//! several lookups does not wait for the logger. The lookup takes its time all the same, and
+//! whoever waits for the logger waits for that too. Its own events can come before the call
+//! returns, so hold no lock that the logger needs for them. Do none on the thread of an async
+//! runtime, whose other tasks it can need. The thread of a blocking call can have such tasks too, and
+//! a lookup without a limit can then wait for ever. The
+//! [guide](https://github.com/folknor/straumr/blob/main/docs/proxy-discovery.md#events-of-a-lookup)
+//! says what else such a lookup can wait for.
 //!
 //! Events can include numeric protocol codes. They carry no peer-provided
 //! text, credentials, URLs, paths, message bodies, or raw errors. The one file
@@ -14,13 +34,33 @@
 #![forbid(unsafe_code)]
 
 mod gather;
+mod http;
 #[doc(hidden)]
 pub mod process;
+mod proxy;
+mod server;
+mod sftp;
 mod subject;
 mod thread;
 mod tls;
+mod tls_events;
+mod ws;
 #[doc(hidden)]
-pub use gather::{carry, gather};
+pub use gather::{carry, gather, pass_on};
+pub use http::{
+    HttpCoding, HttpConnectionEnd, HttpDecodeRejection, HttpDialStage, HttpFailure, HttpLimit,
+    HttpProtocol, HttpRetirement,
+};
+pub use proxy::{
+    ProxyBypassList, ProxyHelperQuery, ProxyLookupFailure, ProxyOriginTlsFailure, ProxyPacShortage,
+    ProxyRoute, ProxyRouteFailure, ProxyScheme, ProxySettingsFailure, ProxySettingsNews,
+    ProxySettingsOrigin,
+};
+pub use server::{
+    ServerCause, ServerConnection, ServerIdentityStage, ServerPhase, ServerRefusal, ServerSecurity,
+    ServerStreak, ServerTransport, ServerWaitsFor,
+};
+pub use sftp::{SftpEnd, SftpPipeOp, SftpTimeout};
 pub use subject::EventSubject;
 #[doc(hidden)]
 pub use thread::{NamedThread, ThreadHandle};
@@ -28,85 +68,15 @@ pub use tls::{
     CertificateFault, TlsCause, TlsFailure, TlsFailureClass, TlsFailureLimit, TlsHandshake,
     TlsMismatch,
 };
+pub use tls_events::{
+    CertificateRejection, CrlRejection, StapleRejection, TlsCrl, TlsRole, TlsSystemVerdict,
+    TlsVerifierLimit,
+};
+pub use ws::{WsFailure, WsRefusal, WsRole};
 
 /// Whether this build includes event dispatch, for drivers that defer reports.
 #[doc(hidden)]
 pub const REPORTING: bool = cfg!(feature = "observer");
-
-/// The local WebSocket endpoint. Clients mask outgoing frames and servers
-/// require incoming frames to be masked.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum WsRole {
-    /// The accepting end.
-    Server,
-    /// The connecting end.
-    Client,
-}
-
-/// Why a WebSocket engine failed a live connection.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WsFailure {
-    /// Invalid framing, masking, frame sequence or Close payload structure.
-    Protocol,
-    /// Invalid text or Close reason.
-    InvalidUtf8,
-    /// A frame exceeded the local limit.
-    FrameTooLarge,
-    /// A message exceeded the local limit.
-    MessageTooLarge,
-    /// Input ended without a closing handshake.
-    UnexpectedEof,
-    /// A mandatory reply could not be masked.
-    ReplyMaskUnavailable,
-    /// A connection buffer could not grow.
-    AllocationFailed,
-    /// A message, frame header or control frame stayed incomplete.
-    MessageTimeout,
-    /// The idle deadline passed without input.
-    IdleTimeout,
-}
-
-/// Why a server policy refused a valid WebSocket opening request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum WsRefusal {
-    /// The Host was outside the allowed names (403).
-    Host,
-    /// The Origin or its absence was disallowed (403).
-    Origin,
-    /// The client offered none of the required subprotocols (400).
-    ProtocolRequired,
-}
-
-/// An operation on the local transport or subprocess.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum SftpPipeOp {
-    /// Reading SFTP output.
-    ReadOutput,
-    /// Writing SFTP input.
-    WriteInput,
-    /// Flushing SFTP input.
-    FlushInput,
-    /// Shutting down SFTP input.
-    ShutdownInput,
-    /// Reading process stderr.
-    ReadStderr,
-    /// Looking whether the SFTP process has ended, while the session lives.
-    Wait,
-}
-
-impl std::fmt::Display for SftpPipeOp {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::ReadOutput => "reading SFTP output",
-            Self::WriteInput => "writing SFTP input",
-            Self::FlushInput => "flushing SFTP input",
-            Self::ShutdownInput => "shutting down SFTP input",
-            Self::ReadStderr => "reading process stderr",
-            Self::Wait => "waiting for the SFTP process",
-        })
-    }
-}
 
 /// What a process was started for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,51 +107,6 @@ impl std::fmt::Display for ProcessStopOp {
     }
 }
 
-/// The deadline that expired.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum SftpTimeout {
-    /// Connecting to the server.
-    Connect,
-    /// The deadline for the session has passed.
-    Deadline,
-    /// No progress from the server.
-    Idle,
-}
-
-impl std::fmt::Display for SftpTimeout {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Connect => "connecting to the server",
-            Self::Deadline => "the deadline for the session has passed",
-            Self::Idle => "no progress from the server",
-        })
-    }
-}
-
-/// What ended an SFTP client session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum SftpEnd {
-    /// The transport ended during opening without a more specific verdict.
-    Connect,
-    /// SSH refused the host key.
-    HostKey,
-    /// SSH reported a login refusal.
-    Authentication,
-    TimedOut(SftpTimeout),
-    /// The transport ended after opening.
-    Transport,
-    /// The client rejected a protocol message.
-    Protocol,
-    /// A local failure prevented further work.
-    Local,
-    /// The caller finished closing the session.
-    Closed,
-    /// The caller dropped a session that was still open, or gave up opening one.
-    Dropped,
-}
-
 /// A diagnostic emitted by a member of the straumr family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -193,6 +118,21 @@ pub enum Event {
     HttpAlternateAddress {
         connection: u64,
     },
+    /// An HTTP client has a connection to run HTTP on. No request need have begun on it. There
+    /// is one [`HttpConnectionRetired`](Self::HttpConnectionRetired) with the same number when it
+    /// is over.
+    ///
+    /// The two can arrive in the other order if the connection was opened in the lookup of a
+    /// proxy, whose events come later. If that lookup panics, this one is lost.
+    HttpConnectionOpened {
+        connection: u64,
+        /// What the client asked the connector for. With HTTP/2 here and HTTP/1.1 as the
+        /// `protocol`, a server that was asked over TLS did not choose HTTP/2. A connector
+        /// of the application's can have reasons of its own.
+        preferred: HttpProtocol,
+        /// What is spoken on it.
+        protocol: HttpProtocol,
+    },
     /// A connection of an HTTP client takes no more requests, and those that it had are over.
     ///
     /// Events of a client have the number of the connection that they are about, from its dial
@@ -200,11 +140,11 @@ pub enum Event {
     /// request has it too.
     HttpConnectionRetired {
         connection: u64,
-        /// What first kept it from taking more requests.
-        reason: HttpRetirement,
-        /// What failed, if the connection ended in a failure. That can come after
-        /// the `reason`.
-        failure: Option<HttpFailure>,
+        protocol: HttpProtocol,
+        /// So many requests began on it, those that were made again or came of a redirect
+        /// included. Not every one need have been sent. All but the first used it again.
+        requests: u64,
+        end: HttpConnectionEnd,
         /// The HTTP/2 error code of the last `GOAWAY` from the peer.
         code: Option<u32>,
     },
@@ -252,9 +192,8 @@ pub enum Event {
         /// So many were in the pool for it. Some can have been about to end already.
         connections: usize,
     },
-    HttpPingTimeout {
-        connection: u64,
-    },
+    /// The client follows a redirect. One that it does not follow is the response of its request,
+    /// which has the reason, and is not told here.
     HttpRedirect {
         /// The one that the redirect came over, and not that of the next request.
         connection: u64,
@@ -271,9 +210,11 @@ pub enum Event {
     /// A dial for the HTTP client or a WebSocket got a connection in time on which TLS with the
     /// origin is set up, directly or through a proxy. Once for each dial, and not again when the
     /// connection is used again. It need not come to a request: what is done with the connection
-    /// after that can still fail, or nobody may want it any more.
+    /// after that can still fail, or nobody may want it any more. With TLS 1.3 the origin can still
+    /// refuse the client's certificate.
     ///
-    /// TLS with a proxy on the way has no such event, nor has one that failed.
+    /// TLS with a proxy on the way is told as [`ProxyTlsEstablished`](Self::ProxyTlsEstablished),
+    /// and TLS that failed not here.
     HttpTlsEstablished {
         connection: u64,
         handshake: TlsHandshake,
@@ -429,6 +370,18 @@ pub enum Event {
         route: ProxyRoute,
         opened_by: ProxyRoute,
     },
+    /// The connector has completed its side of TLS with an `https` proxy. Once for each such
+    /// handshake, so several times for one route if a login needs a new connection.
+    ///
+    /// The route need not open. With TLS 1.3 the proxy can still refuse the client's certificate.
+    /// It can refuse the login or the target, the time can be over, or another route can be used.
+    /// This comes in no certain order with the events of other routes, nor with a
+    /// [`ProxyRouteFailed`](Self::ProxyRouteFailed) of its own, and can arrive after the route was
+    /// given up or the dial has ended.
+    ProxyTlsEstablished {
+        route: ProxyRoute,
+        handshake: TlsHandshake,
+    },
     ProxyWpadCandidateFailed,
     /// Another thread was at work with the same RSA key, so this operation made a blinding
     /// pair of its own. That is slower and as safe.
@@ -580,6 +533,19 @@ pub enum Event {
     /// [`ServerPanicked`](Self::ServerPanicked).
     ServerTaskPanicked {
         connection: ServerConnection,
+    },
+    /// A listener of a server has set up TLS with a client, within the time for the handshake and
+    /// for the connection. Once for each such connection, before the server handles any request. It
+    /// need not come to a request. A client certificate that was presented has passed the checks of
+    /// the server by then.
+    ///
+    /// A handshake that failed or came too late has no such event. Neither has one that the
+    /// application ran itself, in the hook of `tcp_with` for one. If it calls `Acceptor::accept`,
+    /// `accept_async` or `accept_http2` for that, `HandshakeInfo::diagnostic()` of `Info::handshake`
+    /// gives the same.
+    ServerTlsEstablished {
+        connection: ServerConnection,
+        handshake: TlsHandshake,
     },
     /// The server refused to close a file.
     ///
@@ -769,176 +735,6 @@ pub enum Event {
     },
 }
 
-/// The side of a TLS connection that a configuration is for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TlsRole {
-    Client,
-    Server,
-}
-
-/// A revocation list that a search had.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TlsCrl {
-    /// One of the application's, by its place in `CrlStore::iter` of the store that the search
-    /// had. That is the store of the configuration, or of the `CertificatePolicy` that a
-    /// verifier asked.
-    Configured(usize),
-    /// The one that the server sent.
-    Stapled,
-}
-
-/// What the system said about a server, after everything that the configuration allows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum TlsSystemVerdict {
-    /// It trusts the server by itself.
-    Trusted,
-    /// It accepted a path to an extra root that the application had supplied.
-    ExtraRoot,
-    /// The error of the SSL policy and the status bits of the path.
-    WindowsRefused { policy: u32, status: u32 },
-    /// The code of the error, if there was one.
-    MacOsRefused { code: Option<i64> },
-}
-
-/// Which limit on the threads for verifiers that block.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum TlsVerifierLimit {
-    /// On those at work for handshakes that were given up, as when a verifier hangs.
-    Abandoned,
-    /// On all that are at work, for whomever.
-    AtOnce,
-}
-
-/// The content coding that a client was undoing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum HttpCoding {
-    Gzip,
-    Brotli,
-    Zstd,
-}
-
-/// Why content could not be decoded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum HttpDecodeRejection {
-    /// It breaks the rules of its coding.
-    Corrupt,
-    /// The message is complete and its content is not.
-    EndsEarly,
-    /// Something follows the end of the content.
-    TrailingData,
-    /// It needs a dictionary, which the client does not have.
-    DictionaryRequired,
-    /// It needs a larger window than the client allows.
-    Window,
-}
-
-/// First reason a client connection stopped accepting reservations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum HttpRetirement {
-    ForwardProxy,
-    ReuseDisabled,
-    Http1Reset,
-    Http1NonPersistent,
-    GoAway,
-    /// Every HTTP/2 stream identifier has been used.
-    StreamsExhausted,
-    IdleTimeout,
-    IdleLimit,
-    EvictedForHost,
-    EvictedForClient,
-    /// The pool may have no more origins.
-    EvictedForOriginLimit,
-    /// The pump finished successfully while still accepting reservations.
-    PumpEnded,
-    /// The pool that had it is gone, with the client or with the origin.
-    PoolClosed,
-    /// It never came into the pool: its request was given up as it was handed over.
-    AdmissionAbandoned,
-    PeerClosed,
-    Failure,
-}
-
-/// How far a dial had got.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum HttpDialStage {
-    /// Waiting for its place in the pool.
-    Pool,
-    /// Looking up the host that is dialled.
-    Resolve,
-    /// Opening a connection to one of its addresses.
-    Dial,
-    /// TLS with the origin.
-    Tls,
-    /// In what a connector does besides, such as speaking to a proxy.
-    Connector,
-}
-
-/// What ended a client connection that failed, or a request on one. A limit, a truncated message
-/// and the total timeout are said to be that whatever else was found with them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum HttpFailure {
-    /// A limit of the client was reached.
-    Limit,
-    /// This host failed, and what the system said, if it was that.
-    Local(Option<std::io::ErrorKind>),
-    /// TLS with the origin.
-    OriginTls(TlsCause),
-    /// TLS with the proxy.
-    ProxyTls(TlsCause),
-    /// TLS with the server of a PAC script.
-    PacTls(TlsCause),
-    /// The policy for TLS gave no session, and nothing was dialled.
-    TlsSetup,
-    /// The proxy failed in another way, or its settings did.
-    Proxy,
-    /// The name did not resolve, or the peer or the way to it refused the connection.
-    Unreachable(std::io::ErrorKind),
-    /// This host has no way to any of the addresses.
-    NoRoute(std::io::ErrorKind),
-    /// The system gave up waiting for an answer.
-    Silent(std::io::ErrorKind),
-    Timeout,
-    /// An HTTP/2 ping got no answer in time.
-    PingTimeout,
-    /// The connection broke.
-    Transport(Option<std::io::ErrorKind>),
-    /// The peer broke the rules of HTTP.
-    Protocol,
-    /// The connection ended before a message did.
-    Truncated,
-    Reset,
-    GoAway,
-    /// Something of a single request or its body.
-    Request,
-}
-
-impl HttpFailure {
-    /// As [`TlsFailure::level`], and debug for all that is not TLS.
-    pub const fn level(self) -> Level {
-        match self {
-            Self::OriginTls(cause) | Self::ProxyTls(cause) | Self::PacTls(cause) => cause.level(),
-            _ => Level::Debug,
-        }
-    }
-
-    /// As [`TlsFailure::judgement`].
-    pub const fn judgement(self) -> Option<u64> {
-        match self {
-            Self::OriginTls(cause) | Self::ProxyTls(cause) | Self::PacTls(cause) => {
-                cause.judgement()
-            }
-            _ => None,
-        }
-    }
-}
-
 /// The number for one more connection, whoever makes it. The clients, the servers and the proxy
 /// connector take theirs from here, so no two connections of a process have the same one. The
 /// first is one, and zero is none.
@@ -948,126 +744,6 @@ pub fn next_connection_id() -> u64 {
     static LAST: AtomicU64 = AtomicU64::new(0);
     // Not even one for each nanosecond would come to the end of them in centuries.
     LAST.fetch_add(1, Relaxed) + 1
-}
-
-/// The connection that an event of a server is about.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ServerConnection {
-    /// The server that has accepted it. Zero if the application did that itself.
-    pub server: u64,
-    /// Unique in the process, whichever server it is. One that the application has accepted has
-    /// the number that it was given there.
-    pub id: u64,
-    /// The number of its listener, which the application can choose for each server.
-    pub listener: usize,
-}
-
-/// What a server listens on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ServerTransport {
-    Tcp {
-        /// `None` if the system does not say.
-        port: Option<u16>,
-    },
-    Unix,
-}
-
-/// What a server puts between a listener and HTTP.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ServerSecurity {
-    Plain,
-    Tls,
-    /// A hook of the application's opens each connection, by TLS or not.
-    Hook,
-}
-
-/// What a server could not wait for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ServerWaitsFor {
-    /// New connections. Nobody is accepted meanwhile.
-    Listeners,
-    /// The connections that are parked without a thread. Their input is not noticed
-    /// meanwhile, but their times are.
-    Connections,
-}
-
-/// What had failed, once or several times in a row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ServerStreak {
-    /// Accepting on this listener.
-    Accept { listener: usize },
-    /// Waiting for these.
-    Wait(ServerWaitsFor),
-}
-
-/// Where a certificate is in its time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ServerIdentityStage {
-    /// It has yet to begin.
-    NotYetValid,
-    /// Less than a tenth of it is left.
-    Ending,
-    /// It is over.
-    Expired,
-}
-
-/// The server's classification of a failure, without error payloads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ServerCause {
-    Timeout,
-    Malformed,
-    Http2,
-    Content,
-    Limit,
-    Cancelled,
-    Transport,
-    Tls(TlsFailure),
-    Application,
-    Internal,
-}
-
-/// What a server had too little of for a request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ServerRefusal {
-    /// As many workers run as the application allows.
-    Workers,
-    /// The system gave no thread for a worker.
-    WorkerThread,
-    /// Every place under a concurrency limit is taken, and so is every place to wait.
-    Places,
-    /// No place under a concurrency limit was free in time.
-    PlaceTimeout,
-    /// The system gave no thread that would keep the time of such a wait.
-    PlaceThread,
-    /// The work on other requests of the same HTTP/2 connection.
-    Streams,
-}
-
-/// The stage of a server connection when its diagnostic occurred.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ServerPhase {
-    Setup,
-    Spawn,
-    /// TLS only.
-    Handshake,
-    Head,
-    Handler,
-    Continue,
-    Body,
-    Completion,
-    Response,
-    Linger,
-    Connection,
-    /// A callback that took the connection over.
-    Upgrade,
 }
 
 /// The one log target of the whole family, so that a single filter turns the
@@ -1100,7 +776,7 @@ impl Event {
                 ..
             } => failure.level(),
             Self::HttpConnectionRetired {
-                failure: Some(failure),
+                end: HttpConnectionEnd::Failed { failure, .. },
                 ..
             }
             | Self::HttpDialFailed { cause: failure, .. } => failure.level(),
@@ -1183,13 +859,13 @@ impl Event {
             | Self::TlsKeyLogFailed { .. }
             | Self::TlsVerifierLimitReached { .. } => Level::Warn,
             Self::HttpAlternateAddress { .. }
+            | Self::HttpConnectionOpened { .. }
             | Self::HttpConnectionRetired { .. }
             | Self::HttpDecodeRejected { .. }
             | Self::HttpDialFailureReused { .. }
             | Self::HttpGoAway { .. }
             | Self::HttpLookupQueued { .. }
             | Self::HttpOriginEvicted { .. }
-            | Self::HttpPingTimeout { .. }
             | Self::HttpRedirect { .. }
             | Self::HttpReplay { .. }
             | Self::HttpTlsEstablished { .. }
@@ -1204,6 +880,7 @@ impl Event {
             | Self::ProxyRouteFailed { .. }
             | Self::ProxySettingsRead { .. }
             | Self::ProxySilentForTarget { .. }
+            | Self::ProxyTlsEstablished { .. }
             | Self::ProxyWpadCandidateFailed
             | Self::RsaBlindingCacheBusy
             | Self::ServerAccepted { .. }
@@ -1218,6 +895,7 @@ impl Event {
             | Self::ServerStopping { .. }
             | Self::ServerStubFailed { .. }
             | Self::ServerStubUnmatched { .. }
+            | Self::ServerTlsEstablished { .. }
             | Self::SftpStarted { .. }
             | Self::SftpEnded { .. }
             | Self::SftpProcessStopRequested { .. }
@@ -1239,299 +917,6 @@ impl Event {
             | Self::WsWriteTimeout { .. } => Level::Debug,
         }
     }
-}
-
-/// A route by its place in the list that this connection got, which is the resolver's
-/// order and not the one in which routes are tried. Another target can have another list, so
-/// this does not say which proxy it is beyond that.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ProxyRoute {
-    /// The number of the connection that is opened, whichever route it takes in the end. An HTTP
-    /// client and the diagnostics of whatever goes over it use the same.
-    pub connection: u64,
-    /// From 0.
-    pub index: usize,
-    /// The length of the list, direct routes included.
-    pub count: usize,
-    /// `None` for a direct route.
-    pub proxy: Option<ProxyScheme>,
-}
-
-/// How a proxy is spoken to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ProxyScheme {
-    Http,
-    Https,
-    Socks4,
-    Socks4a,
-    Socks5,
-    Socks5h,
-}
-
-/// Whose list of hosts that need no proxy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ProxyBypassList {
-    /// `ProxyConfig::no_proxy` of the application.
-    Config,
-    /// `NO_PROXY`, in either spelling.
-    Environment,
-    System(ProxySettingsOrigin),
-}
-
-/// What is new about the settings of the system.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ProxySettingsNews {
-    /// They were not read before.
-    First,
-    /// Anything about them is not as it was when they were last read.
-    Changed,
-    /// They are as they were before reading them failed.
-    Recovered,
-}
-
-/// Why settings could not be read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ProxySettingsFailure {
-    /// The program that knows them could not be started.
-    Spawn(std::io::ErrorKind),
-    /// There was no thread for it.
-    WorkerStart(std::io::ErrorKind),
-    /// The thread that read them is gone.
-    Stopped,
-    /// Too many other reads are not over yet.
-    ReaderCapacity,
-    Deadline,
-    Io(std::io::ErrorKind),
-    /// Something else in this program has reaped the one that knows them, or `SIGCHLD` is
-    /// ignored, so nobody can tell how that one ended.
-    Reaped(std::io::ErrorKind),
-    TooLong,
-    /// What was read makes no sense.
-    Unreadable,
-    /// The program ended with this code, or by a signal if there is none.
-    Exit(Option<i32>),
-    /// The code of Windows or macOS.
-    System(i64),
-    /// An error that a reader of the application made up.
-    Other,
-}
-
-/// Where the selected proxy settings came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ProxySettingsOrigin {
-    Windows,
-    MacOs,
-    /// The settings that GNOME, MATE and others share.
-    Gnome,
-    Kde,
-    NetworkManager,
-    Application,
-}
-
-/// What a program of the system was asked for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ProxyHelperQuery {
-    /// The settings that GNOME, MATE and others share, by `gsettings`.
-    GnomeSettings,
-    /// Those of the active connections, by `nmcli`.
-    NetworkManagerSettings,
-    /// Where the DHCP lease says that the PAC script is, by `nmcli`.
-    NetworkManagerLease,
-}
-
-/// What a PAC script had to do without.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ProxyPacShortage {
-    /// The system's resolver did not answer in time. To the script the name does not exist.
-    NameTimeout,
-    /// The same for a name that was asked for earlier. The resolver is still at it, and
-    /// nobody waited for it again.
-    NamePending,
-    /// The lookup failed for a reason of this host, such as too many open files, or ended without
-    /// a result. The script got an exception.
-    NameLookup,
-    /// The resolver could not say anything about the name, as when no name server answers.
-    /// To the script the name does not exist, and it is asked for again after a pause.
-    NameUnavailable,
-    /// No lookup began, since as many as there may be are not over yet. The script got an
-    /// exception.
-    NameCapacity,
-    /// No lookup began for want of a thread. The script got an exception.
-    NameThread,
-    /// This host could not say which address of its own it would use.
-    OwnAddress,
-    /// The script asked for more work, or for more names, than one load or question may. It
-    /// got an exception.
-    WorkLimit,
-}
-
-/// Why an open could not select a route.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ProxyLookupFailure {
-    InvalidEnvironment,
-    InvalidSettings,
-    SettingsRead,
-    MissingEngine,
-    PacDiscovery,
-    PacFetch,
-    PacEvaluation,
-    PacNative,
-    EmptyRoutes,
-    InvalidTarget,
-    Internal,
-    Timeout {
-        caller: bool,
-        shared_out: bool,
-        routes_known: bool,
-    },
-}
-
-/// Failure reported for one proxy route attempt. Settings and PAC lookups come before
-/// the first attempt, and TLS with the origin comes after the route was taken, so
-/// neither fails a route.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ProxyRouteFailure {
-    OriginUnreachable(std::io::ErrorKind),
-    ProxyUnreachable(std::io::ErrorKind),
-    /// This host can use no address of whom it had to reach. It says nothing about
-    /// them.
-    NoRoute(std::io::ErrorKind),
-    /// This side could not make, set up or look up for a socket.
-    LocalSocket(std::io::ErrorKind),
-    Io(std::io::ErrorKind),
-    Timeout,
-    ProxyTls(TlsCause),
-    Authentication,
-    HttpRefusal(u16),
-    /// The reply code of a SOCKS proxy, whose meaning depends on the version.
-    SocksRefusal {
-        version: u8,
-        code: u8,
-    },
-    Closed,
-    Protocol,
-    /// A target, a setting or a credential that cannot be used.
-    Invalid,
-    Unsupported,
-    LoginCapacity,
-    Entropy,
-    /// A handshake driven against its contract, or one of its invariants
-    /// broken.
-    Misuse,
-}
-
-/// Why there is no TLS with an origin over a route.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ProxyOriginTlsFailure {
-    /// The time for the connection was over.
-    Timeout,
-    Failed(TlsCause),
-}
-
-/// Why a peer certificate could not be used as a path candidate.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum CertificateRejection {
-    RejectedIssuer,
-    /// It cannot be read, for this rule.
-    Malformed(CertificateFault),
-    InvalidSerial,
-    DisallowedKey,
-    /// An issuer has a P-256 key, and the issuer policy does not accept that.
-    P256Issuer,
-    UnsupportedCritical,
-    NotCa,
-    /// The rejected keyUsage BIT STRING position (RFC 5280 section 4.2.1.3).
-    KeyUsage(u8),
-    Purpose,
-    CaExtensionOnLeaf,
-    ExactAnchorRequired,
-    PathLen,
-    MissingHost,
-    UnsupportedNameForm,
-    DnsConstraint,
-    IpConstraint,
-    EmailConstraint,
-    UriConstraint,
-    DirectoryConstraint,
-    Policy,
-    PathDepthLimit,
-    Distrusted,
-    RevocationUndetermined,
-    UnsupportedAlgorithm,
-    DisallowedAlgorithm,
-    InvalidSignature,
-    Expired,
-    /// An OCSP response stapled on the certificate does not vouch for it.
-    OcspResponse,
-    Revoked,
-    UnknownIssuer,
-    SelfSigned,
-    CertificateCountLimit,
-    CertificateSizeLimit,
-    ChainSizeLimit,
-    ExpansionLimit,
-    SignatureLimit,
-    ClosureLimit,
-    ComparisonLimit,
-    /// Issued for another name than the one asked for.
-    NameMismatch,
-    /// No certificate was sent.
-    Missing,
-    /// A stapled CRL that cannot be read.
-    StapledCrl,
-    /// A verifier outside the built-in one refused, and gave no closer reason.
-    Verifier,
-}
-
-/// Why a candidate revocation list was skipped.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum CrlRejection {
-    InvalidAlgorithm,
-    UnsupportedAlgorithm,
-    DisallowedAlgorithm,
-    MissingOrInvalidNumber,
-    OutsideValidity,
-    InvalidSignature,
-    /// It does not revoke the certificate, and without a `nextUpdate` it does
-    /// not vouch for it either.
-    MissingNextUpdate,
-}
-
-/// Why a stapled OCSP response established no status.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum StapleRejection {
-    /// What it takes of the certificate it came with, or of that one's issuer, cannot be read
-    /// or used.
-    Certificate,
-    /// The response is malformed, or has something that is not supported.
-    Unreadable,
-    /// The responder gave an error in place of a status.
-    Unsuccessful,
-    /// Nobody known is the signer it names, or that one may not sign it.
-    Signer,
-    /// A signature is of an algorithm, or by a key, that is not supported or not permitted.
-    Algorithm,
-    /// The signature of the response does not verify.
-    Signature,
-    /// None of its entries is known to be about the certificate.
-    NoMatchingEntry,
-    /// It is out of date, or not valid yet.
-    NotCurrent,
-    /// It is authentic, and the responder does not know the certificate.
-    StatusUnknown,
 }
 
 /// Reports an event without evaluating its payload in builds without diagnostics.
@@ -1560,15 +945,41 @@ macro_rules! report {
 struct Readme;
 
 #[cfg(feature = "observer")]
-static OBSERVER: std::sync::OnceLock<fn(Event)> = std::sync::OnceLock::new();
+type Observer = Box<dyn Fn(Event) + Send + Sync>;
 
-/// Installs the process-wide callback once, returning the supplied callback
-/// if one is already installed. The callback must be quick, must not panic,
-/// and must not call back into straumr. Calls may arrive concurrently.
 #[cfg(feature = "observer")]
-pub fn set_observer(observer: fn(Event)) -> Result<(), fn(Event)> {
-    OBSERVER.set(observer)
+static OBSERVER: std::sync::OnceLock<Observer> = std::sync::OnceLock::new();
+
+/// Installs the process-wide callback, which can be done once. The callback must be quick, must not
+/// panic, and must not have straumr do any work, with one exception: see [what an observer may
+/// do](crate#what-an-observer-may-do). Calls may arrive concurrently.
+///
+/// It stays until the process ends, with all that it holds. So whoever receives from a channel whose
+/// sender is in there never finds that channel closed. One that comes too late is dropped at once.
+#[cfg(feature = "observer")]
+pub fn set_observer(
+    observer: impl Fn(Event) + Send + Sync + 'static,
+) -> Result<(), SetObserverError> {
+    OBSERVER
+        .set(Box::new(observer))
+        .map_err(|_late| SetObserverError)
 }
+
+/// There is an observer already, and it stays.
+#[cfg(feature = "observer")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SetObserverError;
+
+#[cfg(feature = "observer")]
+impl std::fmt::Display for SetObserverError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("an observer of diagnostics is installed already")
+    }
+}
+
+#[cfg(feature = "observer")]
+impl std::error::Error for SetObserverError where Self: Send + Sync + 'static {}
 
 /// Whether an observer is installed or the logger accepts at least one
 /// diagnostic level for the `straumr` target.
@@ -1666,7 +1077,12 @@ mod tests {
         let event = Event::TlsBundledRootsSkipped { count: 3 };
         report!(event);
         assert_eq!(*SEEN.lock().unwrap(), Some(event));
-        assert!(set_observer(drop).is_err());
+        // A late one is dropped with what it holds.
+        let held = std::sync::Arc::new(());
+        let late = std::sync::Arc::clone(&held);
+        let refused = set_observer(move |_| assert_eq!(*late, ()));
+        assert_eq!(refused, Err(SetObserverError));
+        assert_eq!(std::sync::Arc::strong_count(&held), 1);
     }
 
     #[cfg(not(feature = "observer"))]

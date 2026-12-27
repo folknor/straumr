@@ -180,7 +180,7 @@ impl fmt::Display for ContentError {
         }
     }
 }
-impl Error for ContentError {}
+impl Error for ContentError where Self: Send + Sync + 'static {}
 impl From<ContentError> for BodyError {
     fn from(error: ContentError) -> Self {
         Self::Content(error)
@@ -308,7 +308,10 @@ impl fmt::Display for BodyError {
         })
     }
 }
-impl Error for BodyError {
+impl Error for BodyError
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Malformed(error) => Some(error),
@@ -352,7 +355,7 @@ impl fmt::Display for Cancelled {
         })
     }
 }
-impl Error for Cancelled {}
+impl Error for Cancelled where Self: Send + Sync + 'static {}
 impl From<Cancelled> for io::Error {
     fn from(reason: Cancelled) -> Self {
         let kind = match reason {
@@ -399,7 +402,10 @@ impl fmt::Display for Http2Error {
     }
 }
 #[cfg(feature = "web")]
-impl Error for Http2Error {
+impl Error for Http2Error
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         Some(match self {
             Self::Connection(error) => error,
@@ -432,10 +438,7 @@ pub enum FailureCause {
     /// The client broke HTTP.
     Malformed(PeerError),
     /// The client sent more than the [`Limits`](crate::Limits) of the server allow.
-    #[cfg_attr(
-        feature = "web",
-        doc = "On HTTP/2 that is an [`Http2Error::Request`] or an [`Http2Error::Stream`], except for a body."
-    )]
+    /// On HTTP/2 that is an `Http2Error::Request` or an `Http2Error::Stream`, except for a body.
     OverLimit(OverLimit),
     /// The client broke HTTP/2, or a limit of it.
     #[cfg(feature = "web")]
@@ -557,7 +560,10 @@ impl fmt::Display for ConnectionError {
         })
     }
 }
-impl Error for ConnectionError {
+impl Error for ConnectionError
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         Some(&self.error)
     }
@@ -613,7 +619,10 @@ impl fmt::Display for ListenerError {
         write!(f, "listener {} could not {}", self.listener, self.operation)
     }
 }
-impl Error for ListenerError {
+impl Error for ListenerError
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         Some(&self.error)
     }
@@ -819,7 +828,7 @@ impl fmt::Display for CutShort {
         f.write_str("the server ended the connection")
     }
 }
-impl Error for CutShort {}
+impl Error for CutShort where Self: Send + Sync + 'static {}
 impl From<CutShort> for io::Error {
     fn from(cut: CutShort) -> Self {
         Self::new(io::ErrorKind::ConnectionAborted, cut)
@@ -837,7 +846,7 @@ impl fmt::Display for Silent {
     }
 }
 #[cfg(feature = "web")]
-impl Error for Silent {}
+impl Error for Silent where Self: Send + Sync + 'static {}
 #[cfg(feature = "web")]
 pub(crate) fn silent() -> Failed {
     let error = io::Error::new(io::ErrorKind::TimedOut, Silent);
@@ -900,7 +909,10 @@ impl fmt::Display for Kept {
     }
 }
 #[cfg(feature = "web")]
-impl Error for Kept {
+impl Error for Kept
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         Some(&*self.0)
     }
@@ -1060,458 +1072,4 @@ fn known<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Nobody may ask it for anything but its kind.
-    struct Foreign;
-    impl fmt::Debug for Foreign {
-        fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
-            panic!("a foreign Debug was asked");
-        }
-    }
-    impl fmt::Display for Foreign {
-        fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
-            panic!("a foreign Display was asked");
-        }
-    }
-    impl Error for Foreign {}
-    fn foreign() -> io::Error {
-        io::Error::new(io::ErrorKind::NotFound, Foreign)
-    }
-
-    #[test]
-    fn registration_errors_quote_the_input_only_when_printed_directly() {
-        use crate::{Method, router::Router};
-
-        let mut router = Router::default();
-        let input = "/private\n";
-        let route = router.try_insert(Method::GET, input, ()).unwrap_err();
-        let prefix = router.try_mount(input, Router::default()).unwrap_err();
-        let mut child = Router::default();
-        child.insert(Method::GET, "/:id", ());
-        let mounted = router.try_mount("/private/:id", child).unwrap_err();
-
-        for error in [&route as &dyn Error, &prefix, &mounted] {
-            for text in [error.to_string(), format!("{error:?}")] {
-                assert!(text.contains("private"), "{text}");
-                assert!(!text.contains('\n'), "{text}");
-            }
-        }
-        for error in [
-            io::Error::other(route),
-            io::Error::other(prefix),
-            io::Error::other(mounted),
-        ] {
-            let ended = Failed::application(error).ended(Phase::Response);
-            let text = format!("{ended:?}");
-            assert!(!text.contains("private"), "{text}");
-        }
-    }
-
-    #[test]
-    fn a_foreign_error_is_not_asked_for_its_text() {
-        let body = BodyError::Io(Arc::new(foreign()));
-        for nested in [foreign(), body.clone().into()] {
-            let ended = Failed::application(nested).ended(Phase::Response);
-            let text = format!("{ended:?} {ended} {body:?} {body}");
-            assert!(text.contains("NotFound"), "{text}");
-        }
-        assert!(body.source().unwrap().downcast_ref::<io::Error>().is_some());
-    }
-
-    /// The kind and the payload are the application's to choose, and mean
-    /// nothing about the connection there.
-    #[test]
-    fn who_said_it_decides_whose_it_was() {
-        for error in [
-            || io::Error::from(io::ErrorKind::TimedOut),
-            || Cancelled::Forced.into(),
-            || io::ErrorKind::ConnectionReset.into(),
-        ] {
-            assert_eq!(
-                Failed::application(error()).cause,
-                FailureCause::Application
-            );
-            assert_ne!(Failed::wire(error()).cause, FailureCause::Application);
-        }
-        #[cfg(feature = "web")]
-        {
-            let body = BodyError::Malformed(PeerError::UnexpectedEof);
-            let cause = FailureCause::Malformed(PeerError::UnexpectedEof);
-            assert_eq!(Failed::handler(body.clone().into()).cause, cause);
-            // A reply's source that fails with it had it from somewhere else.
-            let source = Failed::application(body.into());
-            assert_eq!(source.cause, FailureCause::Application);
-        }
-    }
-
-    #[test]
-    fn a_half_close_differs_from_a_lost_socket() {
-        use io::ErrorKind;
-        for kind in [
-            ErrorKind::BrokenPipe,
-            ErrorKind::NotConnected,
-            ErrorKind::ConnectionAborted,
-            ErrorKind::ConnectionReset,
-        ] {
-            assert!(is_gone(kind));
-        }
-        assert!(!is_gone(ErrorKind::UnexpectedEof));
-        assert!(!is_gone(ErrorKind::TimedOut));
-    }
-
-    /// Both have the kind of a connection that the client has cut off.
-    #[test]
-    fn neither_a_timeout_nor_this_servers_own_end_is_a_departure() {
-        use io::ErrorKind::{
-            BrokenPipe, ConnectionAborted, ConnectionReset, NotConnected, PermissionDenied,
-            TimedOut, UnexpectedEof, WouldBlock,
-        };
-        let leaves = |error| Failed::wire(error).departure();
-        for kind in [BrokenPipe, ConnectionAborted, ConnectionReset, NotConnected] {
-            assert_eq!(leaves(kind.into()), Some(kind));
-            assert!(goodbye(Err(kind.into())).is_ok());
-        }
-        assert_eq!(leaves(UnexpectedEof.into()), Some(ConnectionAborted));
-        for kind in [TimedOut, WouldBlock] {
-            let over = || straumr_time::over(kind.into());
-            assert_eq!(over().kind(), ConnectionAborted);
-            assert_eq!(
-                goodbye(Err(over())).unwrap_err().cause,
-                FailureCause::Timeout
-            );
-        }
-        for error in [
-            CutShort.into(),
-            Cancelled::Forced.into(),
-            Cancelled::DrainExpired.into(),
-            Cancelled::ConnectionDeadline.into(),
-            crate::time::expired(),
-            io::Error::from(PermissionDenied),
-        ] {
-            assert!(goodbye(Err(error)).is_err());
-        }
-        #[cfg(feature = "tls")]
-        for (verdict, left) in [
-            (straumr_tls::tls::Error::BadRecordMac, false),
-            (straumr_tls::tls::Error::Truncated, true),
-        ] {
-            let error = io::Error::new(UnexpectedEof, verdict);
-            assert_eq!(leaves(error).is_some(), left);
-        }
-        // What the client gave as its reason stays with it.
-        #[cfg(feature = "web")]
-        {
-            let cancel = ResetCause::Peer(straumr_http_core::h2::ErrorCode::CANCEL);
-            let failed = departed(io::Error::other(cancel));
-            assert_eq!(failed.departure(), Some(ConnectionReset));
-            assert!(failed.error.get_ref().unwrap().is::<ResetCause>());
-        }
-    }
-
-    #[test]
-    fn shutdown_only_hides_interrupted_handshakes() {
-        let reset = Failed::wire(io::ErrorKind::ConnectionReset.into());
-        assert!(reset.handshake_interrupted(true));
-        assert!(!reset.handshake_interrupted(false));
-        assert!(Failed::wire(CutShort.into()).handshake_interrupted(false));
-        for reason in [Cancelled::DrainExpired, Cancelled::Forced] {
-            assert!(Failed::from(reason).handshake_interrupted(true));
-            assert!(Failed::wire(reason.into()).handshake_interrupted(true));
-        }
-        let late = Failed::from(Cancelled::ConnectionDeadline);
-        assert!(!late.handshake_interrupted(true));
-        assert!(!Failed::internal(io::Error::other("setup")).handshake_interrupted(true));
-    }
-
-    /// By what the operation said and not by its kind, which others have too.
-    #[test]
-    fn only_the_servers_own_cut_is_no_failure() {
-        assert!(Failed::wire(CutShort.into()).cut_short());
-        for error in [
-            io::Error::from(io::ErrorKind::ConnectionAborted),
-            io::ErrorKind::ConnectionReset.into(),
-            Cancelled::Forced.into(),
-            foreign(),
-        ] {
-            assert!(!Failed::wire(error).cut_short());
-        }
-    }
-
-    /// What can be the doing of a server that has called the connection back is
-    /// taken for that, and for nothing of the kind if it has not.
-    #[test]
-    fn only_what_the_server_cannot_have_caused_outlives_its_call() {
-        #[cfg(unix)]
-        let [reset, dead] = [rustix::io::Errno::CONNRESET, rustix::io::Errno::TIMEDOUT]
-            .map(rustix::io::Errno::raw_os_error);
-        #[cfg(windows)]
-        let [reset, dead] = [10054, 10060];
-        let cut = |error: io::Error, called| {
-            cut_short(&settle(Err::<(), _>(error), || called).unwrap_err())
-        };
-        for own in [
-            || crate::time::expired(),
-            || Cancelled::Forced.into(),
-            || Cancelled::ConnectionDeadline.into(),
-        ] {
-            assert!(cut(own(), true) && !cut(own(), false));
-        }
-        let system = io::Error::from_raw_os_error;
-        assert!(cut(system(reset), true) && !cut(system(reset), false));
-        assert!(!cut(system(dead), true));
-        #[cfg(feature = "tls")]
-        for verdict in [
-            straumr_tls::tls::Error::BadRecordMac,
-            straumr_tls::tls::Error::Truncated,
-        ] {
-            assert!(!cut(io::Error::other(verdict), true));
-        }
-        // Input that came with it is not served any more, nor is its end one.
-        for n in [0, 1] {
-            assert!(cut_short(&settle(Ok(n), || true).unwrap_err()));
-            assert_eq!(settle(Ok(n), || false).unwrap(), n);
-        }
-    }
-
-    /// Whether or not the other side still has it.
-    #[cfg(feature = "web")]
-    #[test]
-    fn a_kept_error_is_recognised_the_same_whoever_holds_it() {
-        let cancel = ResetCause::Peer(straumr_http_core::h2::ErrorCode::CANCEL);
-        let reset = |e: &io::Error| e.get_ref().and_then(|e| e.downcast_ref()).copied();
-        let shared: [fn() -> io::Error; 6] = [
-            || {
-                let code = straumr_http_core::h2::ErrorCode::CANCEL;
-                io::Error::new(io::ErrorKind::ConnectionReset, ResetCause::Peer(code))
-            },
-            crate::time::expired,
-            || io::Error::other(crate::UsageError::BodyLengthMismatch),
-            || BodyError::TooLarge.into(),
-            || Cancelled::Forced.into(),
-            || io::Error::from_raw_os_error(2),
-        ];
-        for make in shared {
-            for held in [false, true] {
-                let kept = Kept::new(make());
-                let told = held.then(|| kept.clone());
-                let error = kept.into_error();
-                assert_eq!(error.kind(), make().kind());
-                assert_eq!(error.raw_os_error(), make().raw_os_error());
-                let usage = |e: &io::Error| {
-                    e.get_ref()
-                        .and_then(|e| e.downcast_ref::<crate::UsageError>())
-                        .copied()
-                };
-                assert_eq!(usage(&error), usage(&make()));
-                assert_eq!(reset(&error), reset(&make()));
-                assert!(reset(&error).is_none_or(|cause: ResetCause| cause == cancel));
-                assert_eq!(
-                    crate::time::is_expired(&error),
-                    crate::time::is_expired(&make())
-                );
-                assert_eq!(FailureCause::wire(&error), FailureCause::wire(&make()));
-                assert_eq!(
-                    format!("{:?}", shown(&error)),
-                    format!("{:?}", shown(&make()))
-                );
-                assert_eq!(
-                    BodyError::of(&error).is_some(),
-                    BodyError::of(&make()).is_some()
-                );
-                assert_eq!(
-                    crate::time::cancelled(&error),
-                    crate::time::cancelled(&make())
-                );
-                drop(told);
-            }
-        }
-        // With any code it is the client's doing, and breaks no rule.
-        let cancelled = FailureCause::wire(&io::Error::other(cancel));
-        let left = Cancelled::PeerDisconnected(io::ErrorKind::ConnectionReset);
-        assert_eq!(cancelled, FailureCause::Cancelled(left));
-        assert!(format!("{:?}", shown(&io::Error::other(cancel))).contains("CANCEL"));
-
-        let kept = Kept::new(io::Error::new(io::ErrorKind::WouldBlock, Foreign));
-        let told = kept.told();
-        assert_eq!(told.kind(), io::ErrorKind::Other);
-        assert!(format!("{told} {told:?}").contains("WouldBlock"));
-        let source = told.get_ref().unwrap().source().unwrap();
-        let source = source.downcast_ref::<io::Error>().unwrap();
-        assert!(source.get_ref().unwrap().is::<Foreign>());
-    }
-
-    #[cfg(feature = "web")]
-    fn both_sides(error: io::Error) -> [io::Error; 2] {
-        let kept = Kept::new(error);
-        let told = kept.told();
-        // Whoever holds it on, the other side has something else.
-        let _holds = kept.clone();
-        [told, kept.into_error()]
-    }
-
-    #[cfg(feature = "web")]
-    #[test]
-    fn what_is_copied_is_the_payload_on_both_sides() {
-        fn check<T: Error + Send + Sync + 'static>(error: T) {
-            let text = format!("{error:?}");
-            for side in both_sides(io::Error::new(io::ErrorKind::WouldBlock, error)) {
-                assert_eq!(side.kind(), io::ErrorKind::Other);
-                let payload = side.get_ref().unwrap();
-                assert!(payload.is::<T>(), "{text}: {side:?}");
-                assert_eq!(format!("{payload:?}"), text);
-                assert!(format!("{:?}", shown(&side)).contains(&text), "{text}");
-            }
-        }
-        check(BodyError::TooLarge);
-        check(ContentError {
-            format: Format::Json,
-            malformed: true,
-            position: None,
-        });
-        check(Cancelled::Forced);
-        check(CutShort);
-        check(crate::HandoffRefused);
-        check(crate::InvalidSetting::NoListener);
-        check(crate::blocking::BufferedFinalRequired);
-        check(crate::time::Expired);
-        check(Http2Error::ResetsSpent);
-        check(Silent);
-        check(crate::web::NoWorker::Full);
-        check(crate::web::Refusal::from(crate::web::NoWorker::Full));
-        check(crate::UsageError::BodyLengthMismatch);
-        #[cfg(feature = "tls")]
-        check(straumr_tls::tls::Error::BadRecordMac);
-    }
-
-    /// It is there as the cause, and sharing it again puts nothing between.
-    #[cfg(feature = "web")]
-    #[test]
-    fn what_cannot_be_copied_is_the_cause_and_shown() {
-        let whole = || ListenerError::wrap(3, "accept", foreign());
-        let [told, reported] = both_sides(whole());
-        let [again, _] = both_sides(told);
-        for side in [reported, again] {
-            assert!(format!("{:?}", shown(&side)).contains("ListenerError"));
-            let kept = side.get_ref().unwrap();
-            assert!(kept.is::<Kept>());
-            let original = kept.source().unwrap().downcast_ref::<io::Error>().unwrap();
-            assert!(original.get_ref().unwrap().is::<ListenerError>());
-        }
-    }
-
-    /// By everybody who asks what has happened, however often it was shared.
-    #[cfg(feature = "web")]
-    #[test]
-    fn a_shared_error_says_what_happened() {
-        let shared = |error| {
-            let [told, _] = both_sides(error);
-            let [_, again] = both_sides(told);
-            again
-        };
-        let cut = Failed::wire(shared(CutShort.into()));
-        assert!(cut.cut_short() && cut.departure().is_none());
-
-        let over = |error| shared(straumr_time::over(error));
-        let late = Failed::wire(over(io::ErrorKind::TimedOut.into()));
-        assert_eq!(late.cause, FailureCause::Timeout);
-        assert!(late.departure().is_none());
-        // What is behind the end of a stream is not what ended this wait.
-        let expired = over(crate::time::expired());
-        assert!(!crate::time::is_expired(&expired));
-        assert!(!crate::exchange::phase_timeout(&expired));
-        let deadline = Failed::wire(over(Cancelled::ConnectionDeadline.into()));
-        assert_eq!(deadline.cause, FailureCause::Timeout);
-
-        for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::Interrupted] {
-            let foreign = shared(io::Error::new(kind, Foreign));
-            assert_eq!(foreign.kind(), io::ErrorKind::Other);
-            assert_eq!(unshared(&foreign).kind(), kind);
-        }
-    }
-
-    /// What has gone through TLS, with the sharing above it and below.
-    #[cfg(all(feature = "web", feature = "tls"))]
-    #[test]
-    fn a_shared_error_of_the_transport_says_what_happened() {
-        use std::io::Read;
-        use straumr_base::Lock;
-        use straumr_tls::{
-            TlsStream,
-            tls::{ClientConfig, ClientPolicy, Connection, RootCertStore, Trust},
-        };
-        /// Reads fail with the error, once there is one.
-        struct Fails(std::net::TcpStream, Arc<Lock<Option<io::Error>>>);
-        impl Read for Fails {
-            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-                let failed = self.1.lock().take();
-                failed.map_or_else(|| self.0.read(buf), Err)
-            }
-        }
-        impl io::Write for Fails {
-            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-                self.0.write(data)
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                self.0.flush()
-            }
-        }
-        let identity = crate::tls::Identity::self_signed(&["localhost"]).unwrap();
-        let mut roots = RootCertStore::new();
-        roots.add_pem(&identity.certificate_pem()).unwrap();
-        let client = ClientConfig::builder(ClientPolicy::public(), Trust::roots(roots).unwrap())
-            .server_name("localhost")
-            .build()
-            .unwrap();
-        let acceptor = crate::tls::Acceptor::new(identity).unwrap();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        // What a stream says once its transport has failed like this after the handshake.
-        let through = |error: io::Error| {
-            std::thread::scope(|scope| {
-                let peer = scope.spawn(|| {
-                    let tcp = std::net::TcpStream::connect(address).unwrap();
-                    TlsStream::new(tcp, Connection::client(&client).unwrap()).unwrap()
-                });
-                let fails = Arc::new(Lock::new(None));
-                let tcp = Fails(listener.accept().unwrap().0, Arc::clone(&fails));
-                let mut stream = TlsStream::new(tcp, acceptor.connection(false)).unwrap();
-                let _peer = peer.join().unwrap();
-                *fails.lock() = Some(error);
-                stream.read(&mut [0]).unwrap_err()
-            })
-        };
-        let forced = || io::Error::from(Cancelled::Forced);
-        assert!(straumr_tls::transport_error(&through(forced())).is_some());
-        for side in both_sides(through(forced())) {
-            assert_eq!(crate::time::cancelled(&side), Some(Cancelled::Forced));
-            assert_eq!(
-                FailureCause::wire(&side),
-                FailureCause::Cancelled(Cancelled::Forced)
-            );
-        }
-        for side in both_sides(through(CutShort.into())) {
-            assert!(cut_short(&side));
-        }
-        let over = || straumr_time::over(io::ErrorKind::TimedOut.into());
-        for side in both_sides(over()) {
-            assert_eq!(FailureCause::wire(&through(side)), FailureCause::Timeout);
-        }
-        // Another stream's TLS is not looked into.
-        let twice = through(through(forced()));
-        assert_eq!(crate::time::cancelled(&twice), None);
-    }
-
-    /// An application can take the payload out. What it says with that is its own.
-    #[cfg(feature = "web")]
-    #[test]
-    fn the_payload_of_a_shared_error_does_not_speak_for_another() {
-        let [told, _] = both_sides(io::Error::new(io::ErrorKind::BrokenPipe, Foreign));
-        assert!(goodbye(Err(told)).is_ok());
-        let [told, _] = both_sides(io::Error::new(io::ErrorKind::BrokenPipe, Foreign));
-        let other = io::Error::new(io::ErrorKind::InvalidData, told.into_inner().unwrap());
-        assert_eq!(unshared(&other).kind(), io::ErrorKind::InvalidData);
-        assert!(goodbye(Err(other)).is_err());
-    }
-}
+mod tests;

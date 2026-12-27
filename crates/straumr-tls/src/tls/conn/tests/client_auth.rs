@@ -13,7 +13,7 @@ fn rsa_client_certificates_under_mtls() {
     use crate::tls::opts::EngineIdentity;
 
     let client_key = rsa_test_key_b();
-    let boxed = BoxedRsaPrivateKey::from_pkcs1_der(&client_key.to_pkcs1_der()).unwrap();
+    let boxed = RsaPrivateKey::from_pkcs1_der(&client_key.to_pkcs1_der()).unwrap();
     let name = DistinguishedName::common_name("mtls-rsa-client");
     let validity = Validity::new(
         Time::utc(2024, 1, 1, 0, 0, 0),
@@ -362,7 +362,7 @@ fn tls12_rsa_client_certificate_verify_falls_back_to_pkcs1() {
     .unwrap()
     .to_der()
     .to_vec();
-    let boxed = BoxedRsaPrivateKey::from_pkcs1_der(&client_key.to_pkcs1_der()).unwrap();
+    let boxed = RsaPrivateKey::from_pkcs1_der(&client_key.to_pkcs1_der()).unwrap();
     let mut server_roots = RootCertStore::new();
     server_roots.add_der(client_cert_der.clone()).unwrap();
     let no_pss = SignaturePolicy::empty()
@@ -603,7 +603,7 @@ fn server_rejects_client_cert_verify_under_the_wrong_rsa_pss_family() {
     use crate::x509::CertSigner;
 
     let client_key = crate::test_util::rsa_test_key_b();
-    let boxed = BoxedRsaPrivateKey::from_pkcs1_der(&client_key.to_pkcs1_der()).unwrap();
+    let boxed = RsaPrivateKey::from_pkcs1_der(&client_key.to_pkcs1_der()).unwrap();
     let name = DistinguishedName::common_name("pss-family-client");
     let validity = Validity::new(
         Time::utc(2024, 1, 1, 0, 0, 0),
@@ -672,7 +672,7 @@ fn server_rejects_client_cert_verify_under_the_wrong_rsa_pss_family() {
         // The wrong family for the leaf: refused as a mismatch, not as a
         // bad signature (the garbage signature is never examined).
         let mut forged = alloc::vec![crate::tls::codec::hs_type::CERTIFICATE_VERIFY, 0, 1, 4];
-        forged.extend_from_slice(&forged_scheme.0.to_be_bytes());
+        forged.extend_from_slice(&forged_scheme.codepoint().to_be_bytes());
         forged.extend_from_slice(&256u16.to_be_bytes());
         forged.extend_from_slice(&[0x5au8; 256]);
         let err = server.handle_handshake_for_test(&forged).unwrap_err();

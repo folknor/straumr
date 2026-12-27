@@ -90,9 +90,6 @@ impl ResponseHead {
             return Err(error);
         }
         let status = response.status().as_status();
-        if response.upgrade && status != 101 && status != 426 {
-            return Err(UsageError::InvalidState(InvalidState::UpgradeNeeds101Or426));
-        }
         let kind = response_kind(method.map_or(Kind::Head, Kind::from), status);
         if matches!(kind, ResponseKind::HandOff(_)) {
             return Err(UsageError::InvalidState(InvalidState::Http2HandOff));
@@ -105,11 +102,12 @@ impl ResponseHead {
             let digits = length.to_string();
             fields.push("content-length", digits.as_bytes(), usize::MAX)?;
         }
-        if let Some(date) = date.filter(|_| !response.has_date) {
+        if let Some(date) = date.filter(|_| !response.has_date()) {
             fields.push("date", date.as_bytes(), usize::MAX)?;
         }
         for (name, value) in response.header_fields() {
-            // The two only come from the builders of a 101 and a 426.
+            // HTTP/2 has neither. No other field has to go with them: `connection`
+            // says `upgrade` here and can name nothing else.
             if name.eq_ignore_ascii_case(b"connection") || name.eq_ignore_ascii_case(b"upgrade") {
                 continue;
             }

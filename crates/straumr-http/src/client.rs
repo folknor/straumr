@@ -164,7 +164,8 @@ pub struct IdlePool {
 ///
 /// [`Duration::MAX`] turns off any of the times here, in [`IdlePool`], in
 /// [`ClientLimits::attempt_delay`](crate::ClientLimits::attempt_delay) and in
-/// a [`Request`]. Any other value is a limit, however large.
+/// a [`Request`], and nothing else does. Any other value is a limit, however
+/// large. A time that cannot be zero is a [`NonZeroDuration`].
 #[derive(Clone)]
 pub struct Config {
     /// Default: `ClientLimits::default()`.
@@ -181,9 +182,9 @@ pub struct Config {
     pub clock: Option<Arc<dyn Clock>>,
     /// Default: HTTP/1.1.
     pub protocol: ProtocolPolicy,
-    /// Not zero: every request needs a connection.
+    /// Every request needs a connection, so there has to be some time for it.
     /// Default: 10 s.
-    pub connect_timeout: Duration,
+    pub connect_timeout: NonZeroDuration,
     /// Default: 120 s.
     pub head_timeout: Duration,
     /// Default: 30 s.
@@ -192,18 +193,22 @@ pub struct Config {
     pub total_timeout: Duration,
     /// Default: 1 s.
     pub continue_timeout: Duration,
-    /// Idle time before TCP probes the peer. `None` and [`Duration::MAX`] leave it
-    /// to the system. Rounded up to a positive whole second on Unix or
-    /// millisecond on Windows, and down to 32767 seconds, a little over nine
-    /// hours, since Linux takes no more.
+    /// Idle time before TCP probes the peer. [`Duration::MAX`] leaves the setting
+    /// of the system as it is. Any other time is rounded up to a positive whole
+    /// second on Unix or millisecond on Windows, and down to 32767 seconds, a
+    /// little over nine hours, since Linux takes no more.
     /// Default: 60 s.
-    pub tcp_keepalive: Option<Duration>,
+    pub tcp_keepalive: Duration,
+    /// How long an HTTP/2 connection is silent before it is sent a `PING`. With
+    /// [`Duration::MAX`] there are none.
     /// Default: 30 s.
-    pub ping_interval: Option<NonZeroDuration>,
-    /// Not zero while `ping_interval` sends any pings.
+    pub ping_interval: NonZeroDuration,
+    /// How long the answer to a `PING` may take. With [`Duration::MAX`] one is
+    /// sent, and nothing ends the connection for want of an answer.
     /// Default: 10 s.
-    pub ping_timeout: Duration,
-    /// Idle connection retention. Set to `None` to disable reuse.
+    pub ping_timeout: NonZeroDuration,
+    /// Idle connection retention. `None` disables reuse, while a timeout of
+    /// [`Duration::MAX`] keeps connections for ever.
     /// Default: 60 s, up to 8 idle connections per host.
     pub idle_pool: Option<IdlePool>,
     /// Connections to one origin that wait to be dialed, are being dialed,
@@ -242,9 +247,10 @@ pub struct Config {
     pub wire_limit: WireBytes,
     /// Default: enabled.
     pub decode: bool,
-    /// Default decoded byte ceiling, overridden by Request::decoded_limit.
+    /// Limit body bytes after content decoding. [`Request::decoded_limit`]
+    /// overrides it.
     /// Default: 2 GiB.
-    pub body_limit: u64,
+    pub decoded_limit: DecodedBytes,
     /// Default: none.
     pub user_agent: Option<HeaderValue>,
 }
@@ -268,7 +274,7 @@ impl std::fmt::Debug for Config {
             .field("scheme_policy", &self.scheme_policy)
             .field("wire_limit", &self.wire_limit)
             .field("decode", &self.decode)
-            .field("body_limit", &self.body_limit)
+            .field("decoded_limit", &self.decoded_limit)
             .finish_non_exhaustive()
     }
 }
@@ -289,9 +295,6 @@ impl Config {
         let invalid =
             |setting| Error::with_source(ErrorKind::Invalid, InvalidSetting::new(setting));
         let limits = &self.limits;
-        let pings = self
-            .ping_interval
-            .is_some_and(|interval| straumr_time::limit(interval.get()).is_some());
         // Review zero semantics whenever a limit is added.
         let crate::ClientLimits {
             origins: _,
@@ -339,9 +342,6 @@ impl Config {
         check!(addresses, |pins: &HashMap<String, SocketAddr>| {
             pins.keys().all(|host| is_url_host(host))
         });
-        check!(connect_timeout, |timeout: &Duration| !timeout.is_zero());
-        check!(ping_timeout, |timeout: &Duration| !pings
-            || !timeout.is_zero());
         macro_rules! apply {
             ($builder:expr, $method:ident, $field:ident) => {
                 $builder
@@ -413,14 +413,16 @@ impl Default for Config {
             limits: crate::ClientLimits::default(),
             clock: None,
             protocol: ProtocolPolicy::Http1,
-            connect_timeout: crate::socket::DEFAULT_CONNECT_TIMEOUT,
+            connect_timeout: const {
+                NonZeroDuration::new(crate::socket::DEFAULT_CONNECT_TIMEOUT).unwrap()
+            },
             head_timeout: secs(120),
             idle_timeout: secs(30),
             total_timeout: secs(600),
             continue_timeout: secs(1),
-            tcp_keepalive: Some(crate::socket::DEFAULT_TCP_KEEPALIVE),
-            ping_interval: NonZeroDuration::new(secs(30)),
-            ping_timeout: secs(10),
+            tcp_keepalive: crate::socket::DEFAULT_TCP_KEEPALIVE,
+            ping_interval: NonZeroDuration::new(secs(30)).unwrap(),
+            ping_timeout: NonZeroDuration::new(secs(10)).unwrap(),
             idle_pool: Some(IdlePool {
                 timeout: NonZeroDuration::new(secs(60)).unwrap(),
                 max_per_host: NonZeroUsize::new(8).unwrap(),
@@ -434,7 +436,7 @@ impl Default for Config {
             scheme_policy: SchemePolicy::Any,
             wire_limit: WireBytes(DEFAULT_REPRESENTATION_LIMIT),
             decode: true,
-            body_limit: DEFAULT_REPRESENTATION_LIMIT,
+            decoded_limit: DecodedBytes(DEFAULT_REPRESENTATION_LIMIT),
             user_agent: None,
         }
     }
@@ -593,7 +595,7 @@ impl Client {
     ) -> Result<(Reservation, bool)> {
         let cfg = &self.cfg;
         let origin = Arc::clone(&call.hop.origin);
-        let deadline = total.within(cfg.connect_timeout);
+        let deadline = total.within(cfg.connect_timeout.get());
         let url = host.url();
         let partition =
             if matches!(route, Route::Configured(_)) && cfg.connector.path_dependent(url) {
@@ -724,6 +726,8 @@ impl Client {
                 Error::new(ErrorKind::TotalTimeout),
             )
             .await;
+        // A request that fails is no event, whatever its reason and its time limit: this goes to
+        // the one who made it. What it says of a connection or a dial is told as the end of that.
         within_total(&total, result).map_err(|error| {
             let error = match error.dial() {
                 0 => error.of_dial(call.dial),
@@ -798,6 +802,8 @@ impl Client {
             let expected = sent.expected(&head)?;
             let redirect_refused = match redirects.next(&sent, &hop.origin, &mut head, cfg) {
                 RedirectStep::Final => None,
+                // The response says so to its caller, which is why no event does. Of one
+                // that is followed the caller hears nothing.
                 RedirectStep::Refused(reason) => Some(reason),
                 RedirectStep::Follow {
                     next,
@@ -1100,264 +1106,10 @@ impl tokio::io::AsyncRead for Response {
 }
 
 #[cfg(all(test, feature = "blocking"))]
-mod body_tests {
-    use super::*;
-
-    /// One setting is for whatever is made of field lines and chunk extensions, also
-    /// where it is above what the core has for them by itself.
-    #[test]
-    fn the_limits_of_a_response_head_hold_for_all_that_goes_by_them() {
-        for (bytes, fields) in [(2, 0), (1 << 20, 5_000)] {
-            let mut config = Config::default();
-            config.limits.h1_response_head_bytes = bytes;
-            config.limits.h1_response_fields = fields;
-            let h1 = Settings::new(config).unwrap().h1;
-            assert_eq!(h1.max_header_bytes(), bytes);
-            assert_eq!(h1.max_trailer_bytes(), bytes);
-            assert_eq!(h1.max_chunk_extension_bytes(), bytes);
-            assert_eq!(h1.max_interim_bytes(), bytes);
-            assert_eq!(h1.max_headers(), fields);
-            assert_eq!(h1.max_trailer_fields(), fields);
-        }
-    }
-
-    /// The connection can go on to learn that all was sent. A failure that was
-    /// already reported does not change with it.
-    #[test]
-    fn a_reported_failure_keeps_its_progress() {
-        let progress = Arc::new(session::Progress::default());
-        let url = Url::parse("http://a.test/").unwrap();
-        let cutoff = Cutoff::after(Driver::Blocking.clock(), Duration::MAX);
-        let limit = crate::BufferedBytes(1);
-        let mut response = Response {
-            hop: Hop {
-                origin: Arc::new(url.origin()),
-                progress: Some(Arc::clone(&progress)),
-                earlier: Vec::new(),
-                lost: Vec::new(),
-            },
-            status: StatusCode::OK,
-            url,
-            protocol: Protocol::Http1,
-            handshake: None,
-            headers: HeaderMap::new(),
-            redirect_refused: None,
-            body: ResponseBody::Reading(Reading {
-                reader: Box::new(futures_lite::io::Cursor::new(b"ab")),
-                total: cutoff.alarm(),
-                budget: BodyBudget::new(crate::DecodedBytes(1), None, limit),
-            }),
-        };
-        let first = block_on(response.chunk()).unwrap_err();
-        assert_eq!(first.kind(), ErrorKind::Limit(LimitKind::DecodedBody));
-        assert_eq!(first.dispatch(), Some(Dispatch::MaybeSent));
-        progress.finish(Dispatch::Sent);
-        let again = block_on(response.chunk()).unwrap_err();
-        assert_eq!(again.kind(), ErrorKind::Limit(LimitKind::DecodedBody));
-        assert_eq!(again.dispatch(), Some(Dispatch::MaybeSent));
-    }
-}
+mod body_tests;
 
 #[cfg(all(test, feature = "blocking"))]
-mod clock_tests {
-    use super::*;
-    use std::sync::Mutex;
-
-    struct TestClock {
-        time: Arc<Mutex<Instant>>,
-        armed: Arc<Mutex<Vec<Instant>>>,
-    }
-    impl Clock for TestClock {
-        fn now(&self) -> Instant {
-            *self.time.lock().unwrap()
-        }
-
-        fn sleep_until(&self, deadline: Instant) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-            self.armed.lock().unwrap().push(deadline);
-            let time = Arc::clone(&self.time);
-            Box::pin(async move {
-                *time.lock().unwrap() = deadline;
-            })
-        }
-    }
-
-    #[test]
-    fn request_deadline_uses_supplied_clock_and_wakeup() {
-        let armed = Arc::new(Mutex::new(Vec::new()));
-        let time = Instant::now();
-        let cfg = Config {
-            clock: Some(Arc::new(TestClock {
-                time: Arc::new(Mutex::new(time)),
-                armed: Arc::clone(&armed),
-            })),
-            total_timeout: Duration::from_secs(2),
-            ..Config::default()
-        };
-        let client = Client::new(cfg, Driver::Blocking).unwrap();
-        let request = Request::new(Method::GET, "http://127.0.0.1/").unwrap();
-        assert!(matches!(
-            block_on(client.send(request)),
-            Err(e) if e.kind() == ErrorKind::TotalTimeout
-        ));
-        assert!(
-            armed
-                .lock()
-                .unwrap()
-                .contains(&(time + Duration::from_secs(2)))
-        );
-    }
-
-    struct LateFailure(Arc<straumr_test_support::HandClock>);
-
-    impl AsyncRead for LateFailure {
-        fn poll_read(
-            self: Pin<&mut Self>,
-            _: &mut Context<'_>,
-            _: &mut [u8],
-        ) -> Poll<io::Result<usize>> {
-            self.0.slip(Duration::from_secs(1));
-            Poll::Ready(Err(Error::new(ErrorKind::Truncated).into()))
-        }
-    }
-
-    fn assert_late(error: &Error, cause: ErrorKind) {
-        assert_eq!(error.kind(), ErrorKind::TotalTimeout);
-        let source = std::error::Error::source(error).unwrap();
-        assert_eq!(source.downcast_ref::<Error>().unwrap().kind(), cause);
-    }
-
-    #[test]
-    fn total_keeps_the_failure_of_a_late_upload_probe() {
-        let clock = straumr_test_support::HandClock::new();
-        let client = BlockingClient::new(Config {
-            clock: Some(clock.handle()),
-            total_timeout: Duration::from_secs(1),
-            ..Config::default()
-        });
-        let request = Request::get("http://a.test/")
-            .unwrap()
-            .body(Body::stream(LateFailure(clock), Some(0)));
-        let error = client.send(request).err().unwrap();
-        assert_late(&error, ErrorKind::RequestBody);
-        assert!(error.unprocessed());
-    }
-
-    #[test]
-    fn total_keeps_the_failure_of_a_late_response_read() {
-        let clock = straumr_test_support::HandClock::new();
-        let mut reading = Reading {
-            total: Cutoff::after(clock.handle(), Duration::from_secs(1)).alarm(),
-            reader: Box::new(LateFailure(clock)),
-            budget: BodyBudget::new(DecodedBytes(3), None, BufferedBytes(3)),
-        };
-        let read = std::future::poll_fn(|cx| reading.poll(cx, &mut [0]));
-        assert_late(&block_on(read).unwrap_err(), ErrorKind::Truncated);
-    }
-
-    /// Time goes on between any two looks at the clock. When both limits end
-    /// together it is the total that is over.
-    #[test]
-    fn a_result_is_judged_at_one_moment() {
-        struct Ticking(Mutex<Instant>);
-        impl Clock for Ticking {
-            fn now(&self) -> Instant {
-                let mut now = self.0.lock().unwrap();
-                *now += Duration::from_secs(1);
-                *now
-            }
-            fn sleep_until(&self, _: Instant) -> straumr_time::Sleep {
-                Box::pin(std::future::pending())
-            }
-        }
-        let secs = Duration::from_secs;
-        let failed = || Err(Error::new(ErrorKind::Connect));
-        for (total, connect, value, failure) in [
-            // Each of the two results below is a second later than what is
-            // before it, and the first of them two seconds into the total.
-            (4, 9, None, ErrorKind::Connect),
-            (3, 9, None, ErrorKind::TotalTimeout),
-            (2, 9, Some(ErrorKind::TotalTimeout), ErrorKind::TotalTimeout),
-            (9, 1, Some(ErrorKind::ConnectTimeout), ErrorKind::Connect),
-        ] {
-            let clock = Arc::new(Ticking(Mutex::new(Instant::now())));
-            let total = Cutoff::after(clock, secs(total));
-            let connect = total.within(secs(connect));
-            let got = in_time(&total, &connect, Ok(())).err().map(|e| e.kind());
-            assert_eq!(got, value);
-            let got = in_time::<()>(&total, &connect, failed()).unwrap_err();
-            assert_eq!(got.kind(), failure);
-            let kept = std::error::Error::source(&got).is_some();
-            assert_eq!(kept, failure == ErrorKind::TotalTimeout);
-        }
-    }
-
-    /// The connector is given the caller's own end, not one that counts from
-    /// when the request began, and a shorter timeout still holds.
-    #[test]
-    fn a_request_within_a_cutoff_ends_with_it() {
-        /// Moved by hand. Its sleeps never end.
-        struct Manual(Mutex<Instant>);
-        impl Clock for Manual {
-            fn now(&self) -> Instant {
-                *self.0.lock().unwrap()
-            }
-            fn sleep_until(&self, _: Instant) -> straumr_time::Sleep {
-                Box::pin(std::future::pending())
-            }
-        }
-        struct Unread;
-        impl AsyncRead for Unread {
-            fn poll_read(
-                self: Pin<&mut Self>,
-                _: &mut Context<'_>,
-                _: &mut [u8],
-            ) -> Poll<io::Result<usize>> {
-                panic!("read too late")
-            }
-        }
-        struct Asked(Mutex<Vec<straumr_time::Deadline>>);
-        impl Connector for Asked {
-            fn connect(&self, target: Target) -> Connect<'_> {
-                self.0.lock().unwrap().push(target.deadline.end());
-                Box::pin(async { Err(Error::new(ErrorKind::Connect)) })
-            }
-        }
-        let secs = Duration::from_secs;
-        let start = Instant::now();
-        let time = Arc::new(Manual(Mutex::new(start)));
-        let clock: Arc<dyn Clock> = Arc::<Manual>::clone(&time);
-        let asked = Arc::new(Asked(Mutex::default()));
-        let client = BlockingClient::new(Config {
-            clock: Some(Arc::clone(&clock)),
-            connector: Arc::<Asked>::clone(&asked),
-            connect_timeout: Duration::MAX,
-            ..Config::default()
-        });
-        let send = |timeout, cutoff: &Cutoff| {
-            let mut request = Request::get("http://a.test/").unwrap();
-            request.timeout = Some(timeout);
-            client.send_within(request, cutoff).err().unwrap().kind()
-        };
-        let cutoff = Cutoff::after(clock, secs(5));
-        *time.0.lock().unwrap() += secs(2);
-        assert_eq!(send(Duration::MAX, &cutoff), ErrorKind::Connect);
-        assert_eq!(send(secs(1), &cutoff), ErrorKind::Connect);
-        *time.0.lock().unwrap() += secs(3);
-        assert_eq!(send(Duration::MAX, &cutoff), ErrorKind::TotalTimeout);
-        let other = Cutoff::after(Driver::Blocking.clock(), secs(5));
-        assert_eq!(send(Duration::MAX, &other), ErrorKind::Invalid);
-        let ends = [5, 3].map(|s| straumr_time::Deadline::at(start + secs(s)));
-        assert_eq!(*asked.0.lock().unwrap(), ends);
-
-        // Without a clock of its own the client is on its driver's.
-        let client = BlockingClient::default();
-        let spent = Cutoff::after(Driver::Blocking.clock(), Duration::ZERO);
-        let mut request = Request::get("http://127.0.0.1/").unwrap();
-        request.body = Body::stream(Unread, Some(0));
-        let error = client.send_within(request, &spent).err().unwrap();
-        assert_eq!(error.kind(), ErrorKind::TotalTimeout);
-    }
-}
+mod clock_tests;
 
 #[cfg(all(test, feature = "tokio"))]
 #[tokio::test]

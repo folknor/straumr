@@ -7,7 +7,7 @@ use crate::bignum::{BoxedUint, Uint};
 use crate::der::{
     Reader, encode_integer, encode_null, encode_octet_string, encode_oid, encode_sequence,
 };
-use crate::rsa::{BoxedRsaPrivateKey, BoxedRsaPublicKey, Error};
+use crate::rsa::{Error, RsaPrivateKey, RsaPublicKey};
 use alloc::vec::Vec;
 
 fn rsa_encryption_algid() -> Vec<u8> {
@@ -20,7 +20,7 @@ fn uint_be<const N: usize>(n: &Uint<N>) -> Vec<u8> {
     b
 }
 
-fn boxed_be(n: &BoxedUint) -> Vec<u8> {
+fn minimal_octets(n: &BoxedUint) -> Vec<u8> {
     n.to_be_bytes(n.limbs() * 8)
 }
 
@@ -63,17 +63,13 @@ fn public_key_der_pem_roundtrip() {
     let der = pk.to_pkcs1_der();
     assert_eq!(der[0], 0x30); // SEQUENCE
     assert_eq!(
-        BoxedRsaPublicKey::from_pkcs1_der(&der)
-            .unwrap()
-            .to_pkcs1_der(),
+        RsaPublicKey::from_pkcs1_der(&der).unwrap().to_pkcs1_der(),
         der
     );
 
     let pem = pk.to_pkcs1_pem();
     assert_eq!(
-        BoxedRsaPublicKey::from_pkcs1_pem(&pem)
-            .unwrap()
-            .to_pkcs1_der(),
+        RsaPublicKey::from_pkcs1_pem(&pem).unwrap().to_pkcs1_der(),
         der
     );
 }
@@ -83,13 +79,13 @@ fn private_key_der_pem_roundtrip() {
     let key = rsa_test_key_a();
 
     let der = key.to_pkcs1_der();
-    let decoded = BoxedRsaPrivateKey::from_pkcs1_der(&der).unwrap();
+    let decoded = RsaPrivateKey::from_pkcs1_der(&der).unwrap();
     assert_eq!(decoded.modulus(), key.modulus());
     assert_eq!(decoded.private_exponent(), key.private_exponent());
     assert_eq!(decoded.primes(), key.primes());
 
     let pem = key.to_pkcs1_pem();
-    let decoded = BoxedRsaPrivateKey::from_pkcs1_pem(&pem).unwrap();
+    let decoded = RsaPrivateKey::from_pkcs1_pem(&pem).unwrap();
     assert_eq!(decoded.modulus(), key.modulus());
 }
 
@@ -100,8 +96,8 @@ fn serialized_keys_still_work() {
     let key = rsa_test_key_a();
     let priv_pem = key.to_pkcs1_pem();
     let pub_der = key.public_key().to_pkcs1_der();
-    let priv2 = BoxedRsaPrivateKey::from_pkcs1_pem(&priv_pem).unwrap();
-    let pub2 = BoxedRsaPublicKey::from_pkcs1_der(&pub_der).unwrap();
+    let priv2 = RsaPrivateKey::from_pkcs1_pem(&priv_pem).unwrap();
+    let pub2 = RsaPublicKey::from_pkcs1_der(&pub_der).unwrap();
 
     let sig = priv2.sign_pkcs1v15::<Sha256>(b"serialized").unwrap();
     assert!(pub2.verify_pkcs1v15::<Sha256>(b"serialized", &sig).is_ok());
@@ -114,7 +110,7 @@ fn pkcs8_der_roundtrip() {
     let key = rsa_test_key_a();
     let der = key.to_pkcs8_der();
     assert_eq!(der[0], 0x30);
-    let parsed = BoxedRsaPrivateKey::from_pkcs8_der(&der).unwrap();
+    let parsed = RsaPrivateKey::from_pkcs8_der(&der).unwrap();
     assert_eq!(parsed.modulus(), key.modulus());
     assert_eq!(parsed.private_exponent(), key.private_exponent());
     assert_eq!(parsed.primes(), key.primes());
@@ -125,7 +121,7 @@ fn pkcs8_pem_roundtrip() {
     let key = rsa_test_key_a();
     let pem = key.to_pkcs8_pem();
     assert!(pem.starts_with("-----BEGIN PRIVATE KEY-----\n"));
-    let parsed = BoxedRsaPrivateKey::from_pkcs8_pem(&pem).unwrap();
+    let parsed = RsaPrivateKey::from_pkcs8_pem(&pem).unwrap();
     assert_eq!(parsed.modulus(), key.modulus());
 }
 
@@ -141,7 +137,7 @@ fn from_pkcs1_der_rejects_nonzero_version() {
         .read_tlv(crate::der::tag::SEQUENCE)
         .unwrap();
     assert_eq!(&body[..3], &[0x02, 0x01, 0x00], "version = 0 leads");
-    assert!(BoxedRsaPrivateKey::from_pkcs1_der(&der).is_ok());
+    assert!(RsaPrivateKey::from_pkcs1_der(&der).is_ok());
     for bad_version in [
         &[0x02u8, 0x01, 0x01][..], // version = 1 (multi-prime marker)
         &[0x02, 0x01, 0x02],       // undefined
@@ -149,7 +145,7 @@ fn from_pkcs1_der_rejects_nonzero_version() {
     ] {
         let patched = encode_sequence(&[bad_version, &body[3..]].concat());
         assert!(
-            BoxedRsaPrivateKey::from_pkcs1_der(&patched).is_err(),
+            RsaPrivateKey::from_pkcs1_der(&patched).is_err(),
             "version {bad_version:02x?} must be rejected"
         );
     }
@@ -163,7 +159,7 @@ fn two_prime_key_respects_prime_count_limit() {
         ..crate::rsa::RsaPolicy::DEFAULT
     };
     assert_eq!(
-        BoxedRsaPrivateKey::from_pkcs8_der_with_policy(&key.to_pkcs8_der(), &policy).err(),
+        RsaPrivateKey::from_pkcs8_der_with_policy(&key.to_pkcs8_der(), &policy).err(),
         Some(Error::PrimeCount)
     );
 }
@@ -173,9 +169,9 @@ fn two_prime_key_respects_prime_count_limit() {
 #[test]
 fn from_pkcs1_der_rejects_even_exponent() {
     let pk = rsa_test_key_a().public_key().clone();
-    let n_bytes = boxed_be(pk.modulus());
+    let n_bytes = minimal_octets(pk.modulus());
     let der = encode_sequence(&[encode_integer(&n_bytes), encode_integer(&[4])].concat());
-    assert!(BoxedRsaPublicKey::from_pkcs1_der(&der).is_err());
+    assert!(RsaPublicKey::from_pkcs1_der(&der).is_err());
 }
 
 /// An even modulus of a permitted size must be rejected as an error and never
@@ -189,11 +185,11 @@ fn from_pkcs1_der_rejects_even_modulus() {
     // fires (not the size floor).
     let even_n = pk.modulus().sub(&BoxedUint::from_u64(1));
     assert!(!even_n.is_odd(), "test modulus must be even");
-    let n_bytes = boxed_be(&even_n);
+    let n_bytes = minimal_octets(&even_n);
     let e_bytes = uint_be(&Uint::<32>::from_u64(65537));
     let der = encode_sequence(&[encode_integer(&n_bytes), encode_integer(&e_bytes)].concat());
     assert_eq!(
-        BoxedRsaPublicKey::from_pkcs1_der(&der).err(),
+        RsaPublicKey::from_pkcs1_der(&der).err(),
         Some(Error::EvenModulus)
     );
 }
@@ -211,7 +207,7 @@ fn from_pkcs1_der_rejects_undersized_modulus() {
     let n_bytes = uint_be(&small_n);
     let e_bytes = uint_be(&Uint::<32>::from_u64(65537));
     let der = encode_sequence(&[encode_integer(&n_bytes), encode_integer(&e_bytes)].concat());
-    assert!(BoxedRsaPublicKey::from_pkcs1_der(&der).is_err());
+    assert!(RsaPublicKey::from_pkcs1_der(&der).is_err());
 }
 
 /// `e = 1` is the canonical degenerate exponent (encryption is the
@@ -219,9 +215,9 @@ fn from_pkcs1_der_rejects_undersized_modulus() {
 #[test]
 fn from_pkcs1_der_rejects_unit_exponent() {
     let pk = rsa_test_key_a().public_key().clone();
-    let n_bytes = boxed_be(pk.modulus());
+    let n_bytes = minimal_octets(pk.modulus());
     let der = encode_sequence(&[encode_integer(&n_bytes), encode_integer(&[1])].concat());
-    assert!(BoxedRsaPublicKey::from_pkcs1_der(&der).is_err());
+    assert!(RsaPublicKey::from_pkcs1_der(&der).is_err());
 }
 
 /// PKCS#1 private-key DER whose modulus does not equal `p · q` must be
@@ -233,7 +229,7 @@ fn from_pkcs1_der_rejects_mismatched_modulus() {
     let (p, q) = key_a.primes();
     // Modulus from key A's public key, then perturb the low byte to
     // ensure `p · q != n` while keeping the length identical.
-    let mut n_bytes = boxed_be(key_a.modulus());
+    let mut n_bytes = minimal_octets(key_a.modulus());
     // Flip the low byte; if it's already an odd value, this still moves
     // n outside `p·q`.
     let last = n_bytes.len() - 1;
@@ -242,10 +238,10 @@ fn from_pkcs1_der_rejects_mismatched_modulus() {
         &[
             encode_integer(&[0]),
             encode_integer(&n_bytes),
-            encode_integer(&boxed_be(key_a.exponent())),
-            encode_integer(&boxed_be(key_a.private_exponent())),
-            encode_integer(&boxed_be(p)),
-            encode_integer(&boxed_be(q)),
+            encode_integer(&minimal_octets(key_a.exponent())),
+            encode_integer(&minimal_octets(key_a.private_exponent())),
+            encode_integer(&minimal_octets(p)),
+            encode_integer(&minimal_octets(q)),
             encode_integer(&[1]),
             encode_integer(&[1]),
             encode_integer(&[1]),
@@ -253,7 +249,7 @@ fn from_pkcs1_der_rejects_mismatched_modulus() {
         .concat(),
     );
     assert!(matches!(
-        BoxedRsaPrivateKey::from_pkcs1_der(&der),
+        RsaPrivateKey::from_pkcs1_der(&der),
         Err(Error::InvalidKey)
     ));
 }
@@ -269,11 +265,11 @@ fn from_pkcs1_der_rejects_equal_primes() {
     let der = encode_sequence(
         &[
             encode_integer(&[0]),
-            encode_integer(&boxed_be(&n_sq_lo)),
-            encode_integer(&boxed_be(key.exponent())),
-            encode_integer(&boxed_be(key.private_exponent())),
-            encode_integer(&boxed_be(p)),
-            encode_integer(&boxed_be(p)), // q := p
+            encode_integer(&minimal_octets(&n_sq_lo)),
+            encode_integer(&minimal_octets(key.exponent())),
+            encode_integer(&minimal_octets(key.private_exponent())),
+            encode_integer(&minimal_octets(p)),
+            encode_integer(&minimal_octets(p)), // q := p
             encode_integer(&[1]),
             encode_integer(&[1]),
             encode_integer(&[1]),
@@ -281,7 +277,7 @@ fn from_pkcs1_der_rejects_equal_primes() {
         .concat(),
     );
     assert!(matches!(
-        BoxedRsaPrivateKey::from_pkcs1_der(&der),
+        RsaPrivateKey::from_pkcs1_der(&der),
         Err(Error::InvalidKey)
     ));
 }
@@ -295,11 +291,11 @@ fn from_pkcs1_der_rejects_unit_prime() {
     let der = encode_sequence(
         &[
             encode_integer(&[0]),
-            encode_integer(&boxed_be(key.modulus())),
-            encode_integer(&boxed_be(key.exponent())),
-            encode_integer(&boxed_be(key.private_exponent())),
+            encode_integer(&minimal_octets(key.modulus())),
+            encode_integer(&minimal_octets(key.exponent())),
+            encode_integer(&minimal_octets(key.private_exponent())),
             encode_integer(&[1]), // p = 1
-            encode_integer(&boxed_be(q)),
+            encode_integer(&minimal_octets(q)),
             encode_integer(&[1]),
             encode_integer(&[1]),
             encode_integer(&[1]),
@@ -307,7 +303,7 @@ fn from_pkcs1_der_rejects_unit_prime() {
         .concat(),
     );
     assert!(matches!(
-        BoxedRsaPrivateKey::from_pkcs1_der(&der),
+        RsaPrivateKey::from_pkcs1_der(&der),
         Err(Error::InvalidKey)
     ));
 }
@@ -380,7 +376,7 @@ fn parser_rejects_inconsistent_private_exponent() {
     let d = read_uint(&mut seq);
     let p = read_uint(&mut seq);
     let q = read_uint(&mut seq);
-    BoxedRsaPrivateKey::from_pkcs1_der(&der).expect("the honest blob parses");
+    RsaPrivateKey::from_pkcs1_der(&der).expect("the honest blob parses");
 
     let bad_d = d.wrapping_sub(&Uint::<32>::from_u64(2));
     let bad = encode_sequence(
@@ -398,7 +394,7 @@ fn parser_rejects_inconsistent_private_exponent() {
         .concat(),
     );
     assert!(matches!(
-        BoxedRsaPrivateKey::from_pkcs1_der(&bad),
+        RsaPrivateKey::from_pkcs1_der(&bad),
         Err(Error::InvalidKey)
     ));
 }
@@ -408,8 +404,8 @@ fn parser_rejects_inconsistent_private_exponent() {
 #[test]
 fn non_limb_aligned_modulus_uses_minimal_octets() {
     for (half, width) in [(1000, 250), (1021, 256)] {
-        let key = BoxedRsaPrivateKey::from_pkcs1_der(&synthetic_private_der(half)).unwrap();
-        let public = BoxedRsaPublicKey::from_pkcs1_der(&key.public_key().to_pkcs1_der()).unwrap();
+        let key = RsaPrivateKey::from_pkcs1_der(&synthetic_private_der(half)).unwrap();
+        let public = RsaPublicKey::from_pkcs1_der(&key.public_key().to_pkcs1_der()).unwrap();
         assert_eq!(key.public.k, width);
         assert_eq!(public.k, width);
         assert_eq!(key.modulus(), public.modulus());
@@ -446,7 +442,7 @@ fn private_parser_enforces_min_bits() {
         .concat(),
     );
     assert!(matches!(
-        BoxedRsaPrivateKey::from_pkcs1_der(&der),
+        RsaPrivateKey::from_pkcs1_der(&der),
         Err(Error::ModulusBits { .. })
     ));
 }
@@ -461,11 +457,11 @@ fn from_pkcs1_der_rejects_private_exponent_out_of_range() {
         encode_sequence(
             &[
                 encode_integer(&[0]),
-                encode_integer(&boxed_be(key.modulus())),
-                encode_integer(&boxed_be(key.exponent())),
+                encode_integer(&minimal_octets(key.modulus())),
+                encode_integer(&minimal_octets(key.exponent())),
                 encode_integer(d),
-                encode_integer(&boxed_be(p)),
-                encode_integer(&boxed_be(q)),
+                encode_integer(&minimal_octets(p)),
+                encode_integer(&minimal_octets(q)),
                 encode_integer(&[1]),
                 encode_integer(&[1]),
                 encode_integer(&[1]),
@@ -473,13 +469,13 @@ fn from_pkcs1_der_rejects_private_exponent_out_of_range() {
             .concat(),
         )
     };
-    assert!(BoxedRsaPrivateKey::from_pkcs1_der(&blob(&boxed_be(key.private_exponent()))).is_ok());
+    assert!(RsaPrivateKey::from_pkcs1_der(&blob(&minimal_octets(key.private_exponent()))).is_ok());
     assert!(matches!(
-        BoxedRsaPrivateKey::from_pkcs1_der(&blob(&[0])),
+        RsaPrivateKey::from_pkcs1_der(&blob(&[0])),
         Err(Error::InvalidKey)
     ));
     assert!(matches!(
-        BoxedRsaPrivateKey::from_pkcs1_der(&blob(&boxed_be(key.modulus()))),
+        RsaPrivateKey::from_pkcs1_der(&blob(&minimal_octets(key.modulus()))),
         Err(Error::InvalidKey)
     ));
 }
@@ -497,13 +493,13 @@ fn from_pkcs1_der_rejects_oversized_exponent() {
     assert!(BoxedUint::from_be_bytes(&e_raw).lt(pk.modulus()));
     let pkcs1 = encode_sequence(
         &[
-            encode_integer(&boxed_be(pk.modulus())),
+            encode_integer(&minimal_octets(pk.modulus())),
             encode_integer(&e_raw),
         ]
         .concat(),
     );
     assert!(matches!(
-        BoxedRsaPublicKey::from_pkcs1_der(&pkcs1),
+        RsaPublicKey::from_pkcs1_der(&pkcs1),
         Err(Error::Exponent)
     ));
 }
@@ -514,17 +510,17 @@ fn from_pkcs1_der_rejects_oversized_exponent() {
 fn from_pkcs8_der_rejects_mismatched_modulus() {
     let key_a = rsa_test_key_a();
     let (p, q) = key_a.primes();
-    let mut n_bytes = boxed_be(key_a.modulus());
+    let mut n_bytes = minimal_octets(key_a.modulus());
     let last = n_bytes.len() - 1;
     n_bytes[last] ^= 2;
     let pkcs1 = encode_sequence(
         &[
             encode_integer(&[0]),
             encode_integer(&n_bytes),
-            encode_integer(&boxed_be(key_a.exponent())),
-            encode_integer(&boxed_be(key_a.private_exponent())),
-            encode_integer(&boxed_be(p)),
-            encode_integer(&boxed_be(q)),
+            encode_integer(&minimal_octets(key_a.exponent())),
+            encode_integer(&minimal_octets(key_a.private_exponent())),
+            encode_integer(&minimal_octets(p)),
+            encode_integer(&minimal_octets(q)),
             encode_integer(&[1]),
             encode_integer(&[1]),
             encode_integer(&[1]),
@@ -540,7 +536,7 @@ fn from_pkcs8_der_rejects_mismatched_modulus() {
         .concat(),
     );
     assert!(matches!(
-        BoxedRsaPrivateKey::from_pkcs8_der(&der),
+        RsaPrivateKey::from_pkcs8_der(&der),
         Err(Error::InvalidKey)
     ));
 }

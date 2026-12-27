@@ -8,6 +8,7 @@ use super::{
     Cursor, ExtensionType, NamedGroup, RawExtension, SignatureScheme, put_u8, put_u16, with_len_u8,
     with_len_u16, with_len_u24,
 };
+use crate::tls::limits::{MAX_RECORD_SIZE_LIMIT, MIN_PSK_BINDER};
 use crate::tls::{
     Error, ExtensionRule, FormRule, HandshakeField as Field, HandshakeMessage as Message, Place,
     ProtocolFault, ProtocolVersion,
@@ -148,7 +149,7 @@ pub(crate) fn supported_groups_list(groups: &[NamedGroup]) -> RawExtension {
     let mut body = Vec::new();
     with_len_u16(&mut body, |b| {
         for g in groups {
-            put_u16(b, g.0);
+            put_u16(b, g.codepoint());
         }
     });
     (ExtensionType::SUPPORTED_GROUPS, body)
@@ -161,7 +162,7 @@ pub(crate) fn parse_supported_groups(
     message: Message,
 ) -> Result<Vec<NamedGroup>, Error> {
     let groups = parse_u16_list(body, message.extension(ExtensionType::SUPPORTED_GROUPS))?;
-    Ok(groups.into_iter().map(NamedGroup).collect())
+    Ok(groups.into_iter().map(NamedGroup::from_wire).collect())
 }
 
 /// `signature_algorithms_cert` listing `schemes`, in order. The list may not be empty
@@ -192,7 +193,7 @@ pub(crate) fn signature_algorithms_list(schemes: &[SignatureScheme]) -> RawExten
     let mut body = Vec::new();
     with_len_u16(&mut body, |b| {
         for s in schemes {
-            put_u16(b, s.0);
+            put_u16(b, s.codepoint());
         }
     });
     (ExtensionType::SIGNATURE_ALGORITHMS, body)
@@ -334,18 +335,6 @@ pub(crate) fn record_size_limit(limit: u16) -> RawExtension {
     (ExtensionType::RECORD_SIZE_LIMIT, body)
 }
 
-/// The largest `record_size_limit` a TLS 1.3 endpoint may send: the 2^14
-/// plaintext ceiling plus the inner content-type byte (RFC 8449 §4).
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the assertion checks it at compile time"
-)]
-pub(crate) const RECORD_SIZE_LIMIT_MAX: u16 = {
-    let limit = crate::tls::limits::MAX_PLAINTEXT_FRAGMENT + 1;
-    assert!(limit <= u16::MAX as usize);
-    limit as u16
-};
-
 /// Parses a `record_size_limit` extension body as received by a **client**.
 ///
 /// RFC 8449 §4: a value below 64 is `illegal_parameter`. A value above the
@@ -372,7 +361,7 @@ pub(crate) fn parse_record_size_limit_server(
 ) -> Result<crate::tls::RecordSizeLimit, Error> {
     const THIS: Message = Message::ClientHello;
     let limit = parse_u16(body, THIS.extension(ExtensionType::RECORD_SIZE_LIMIT))?;
-    crate::tls::RecordSizeLimit::new(limit.min(RECORD_SIZE_LIMIT_MAX))
+    crate::tls::RecordSizeLimit::new(limit.min(MAX_RECORD_SIZE_LIMIT))
         .map_err(|_| ProtocolFault::RecordSizeLimit(THIS).into())
 }
 
@@ -568,12 +557,12 @@ pub(crate) fn server_key_share(group: NamedGroup, public_key: &[u8]) -> RawExten
 /// CH with a share for this group.
 pub(crate) fn hrr_key_share(group: NamedGroup) -> RawExtension {
     let mut body = Vec::new();
-    put_u16(&mut body, group.0);
+    put_u16(&mut body, group.codepoint());
     (ExtensionType::KEY_SHARE, body)
 }
 
 fn encode_key_share_entry(out: &mut Vec<u8>, group: NamedGroup, public_key: &[u8]) {
-    put_u16(out, group.0);
+    put_u16(out, group.codepoint());
     with_len_u16(out, |b| b.extend_from_slice(public_key));
 }
 
@@ -581,7 +570,7 @@ fn encode_key_share_entry(out: &mut Vec<u8>, group: NamedGroup, public_key: &[u8
 pub(crate) fn parse_server_key_share(body: &[u8]) -> Result<(NamedGroup, Vec<u8>), Error> {
     let place = Message::ServerHello.extension(ExtensionType::KEY_SHARE);
     let mut c = Cursor::new(body);
-    let group = NamedGroup(c.u16(place)?);
+    let group = NamedGroup::from_wire(c.u16(place)?);
     let key = c.vec_u16(place)?.to_vec();
     if key.is_empty() {
         let share = Message::ServerHello.field(Field::KeyShare);
@@ -594,7 +583,7 @@ pub(crate) fn parse_server_key_share(body: &[u8]) -> Result<(NamedGroup, Vec<u8>
 /// Parses a HelloRetryRequest `key_share` (just a `selected_group` u16).
 pub(crate) fn parse_hrr_key_share(body: &[u8]) -> Result<NamedGroup, Error> {
     let place = Message::HelloRetryRequest.extension(ExtensionType::KEY_SHARE);
-    parse_u16(body, place).map(NamedGroup)
+    parse_u16(body, place).map(NamedGroup::from_wire)
 }
 
 /// Parses a ClientHello `key_share` (a list of `KeyShareEntry`).
@@ -606,7 +595,7 @@ pub(crate) fn parse_client_key_shares(body: &[u8]) -> Result<Vec<(NamedGroup, Ve
     let mut c = Cursor::entries(list);
     let mut shares = Vec::new();
     while !c.is_empty() {
-        let group = NamedGroup(c.u16(place)?);
+        let group = NamedGroup::from_wire(c.u16(place)?);
         let key = c.vec_u16(place)?.to_vec();
         if key.is_empty() {
             return Err(place.breaks(FormRule::EmptyEntry));
@@ -637,7 +626,10 @@ pub(crate) fn parse_signature_algorithms(
     list: Place,
 ) -> Result<Vec<SignatureScheme>, Error> {
     let schemes = parse_u16_list(body, list)?;
-    Ok(schemes.into_iter().map(SignatureScheme).collect())
+    Ok(schemes
+        .into_iter()
+        .map(SignatureScheme::from_wire)
+        .collect())
 }
 
 /// Keep unknown versions and check the entire list even after a match.
@@ -679,10 +671,6 @@ pub(crate) fn parse_psk_key_exchange_modes(body: &[u8]) -> Result<Vec<u8>, Error
     Ok(list.to_vec())
 }
 
-/// The bytes a PSK binder may have, `PskBinderEntry<32..255>` (RFC 8446
-/// §4.2.11). Which of them fits the hash of a PSK is for a server that uses one.
-const PSK_BINDER_MIN: usize = 32;
-
 /// Checks the `pre_shared_key` of a ClientHello, which this server never
 /// selects from, and gives back what a second ClientHello has to repeat: each
 /// identity, with the length of its binder. That length tells which hash its
@@ -714,7 +702,7 @@ pub(crate) fn check_client_pre_shared_key(body: &[u8]) -> Result<Vec<(Vec<u8>, u
     let mut count = 0;
     while !binders.is_empty() {
         let len = binders.vec_u8(binder_list)?.len();
-        if len < PSK_BINDER_MIN {
+        if len < MIN_PSK_BINDER {
             return Err(THIS.field(Field::PskBinder).breaks(FormRule::TooShort));
         }
         if let Some(entry) = offered.get_mut(count) {
@@ -994,21 +982,21 @@ mod tests {
         );
         assert_eq!(by_client(64).unwrap().bytes(), 64);
         assert_eq!(
-            by_client(RECORD_SIZE_LIMIT_MAX).unwrap().bytes(),
-            RECORD_SIZE_LIMIT_MAX
+            by_client(MAX_RECORD_SIZE_LIMIT).unwrap().bytes(),
+            MAX_RECORD_SIZE_LIMIT
         );
-        assert_eq!(by_client(RECORD_SIZE_LIMIT_MAX + 1), refused(FROM));
+        assert_eq!(by_client(MAX_RECORD_SIZE_LIMIT + 1), refused(FROM));
         assert_eq!(
-            parse_record_size_limit_server(&body(RECORD_SIZE_LIMIT_MAX + 1))
+            parse_record_size_limit_server(&body(MAX_RECORD_SIZE_LIMIT + 1))
                 .unwrap()
                 .bytes(),
-            RECORD_SIZE_LIMIT_MAX
+            MAX_RECORD_SIZE_LIMIT
         );
         assert_eq!(
             parse_record_size_limit_server(&body(0xFFFF))
                 .unwrap()
                 .bytes(),
-            RECORD_SIZE_LIMIT_MAX
+            MAX_RECORD_SIZE_LIMIT
         );
         // Trailing bytes are a malformed extension either way.
         assert_eq!(

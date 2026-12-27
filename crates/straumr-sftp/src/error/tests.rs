@@ -1,0 +1,136 @@
+use super::*;
+use std::error::Error as _;
+
+fn failure(message: &str) -> Failure {
+    Failure {
+        message: ForeignText::new(message),
+        ..Failure::default()
+    }
+}
+
+#[test]
+fn unsettled_summarizes_a_thousand_changes() {
+    let mut dropped = DroppedChanges::default();
+    for id in 0..1000 {
+        dropped.changes.push(crate::change::DroppedChange {
+            id,
+            change: Mutation::RemoveFile {
+                path: RemotePath::new("/file").unwrap(),
+            },
+            outcome: crate::change::Outcome::Stopped,
+        });
+    }
+    let error = Error::Unsettled {
+        dropped,
+        source: None,
+    };
+    let line = error.to_string();
+    assert_eq!(line.matches("/file").count(), 3);
+    assert!(line.ends_with("997 more"));
+}
+
+#[test]
+fn a_message_is_one_line_and_does_not_repeat_its_source() {
+    let cause = || IoCause::from(io::Error::other("sent1nel\nsecond line"));
+    let path = RemotePath::new("/a\nb").unwrap();
+    let closed = || Box::new(Error::Closed(failure("ssh said\nthis")));
+    let errors = [
+        Error::Spawn {
+            default_program: false,
+            source: cause(),
+        },
+        Error::Pipes { source: cause() },
+        Error::WorkerSpawn {
+            name: "x",
+            source: cause(),
+        },
+        Error::Local {
+            operation: LocalOp::ReadSource,
+            source: cause(),
+        },
+        Error::LocalFile {
+            path: "/local\nfile".into(),
+            operation: LocalOp::OpenSource,
+            source: cause(),
+        },
+        Error::Closed(Failure {
+            io: Some(PipeFailure {
+                operation: PipeOp::ReadOutput,
+                source: cause(),
+            }),
+            ..failure("one\r\ntwo\u{2028}three")
+        }),
+        Error::Unconfirmed {
+            change: Mutation::RemoveFile { path: path.clone() },
+            source: closed(),
+        },
+        Error::PartialWrite {
+            confirmed: 3,
+            source: closed(),
+        },
+        Error::CommitUnknown {
+            temporary: path,
+            source: closed(),
+        },
+    ];
+    for error in errors {
+        let shown = error.to_string();
+        assert!(!shown.contains(char::is_control), "{shown}");
+        assert!(!shown.contains('\u{2028}'), "{shown}");
+        let source = error.source().expect("a cause").to_string();
+        assert!(!shown.contains(&source), "{shown}");
+        // The cause of a caller's own error is only there for who asks.
+        assert!(!format!("{error:?} {error:#?}").contains("sent1nel"));
+    }
+}
+
+/// The end of a connection is no limit that ran out. A process is no connection.
+#[test]
+fn a_timeout_of_the_connection_is_its_end() {
+    use io::ErrorKind::{ConnectionAborted, TimedOut};
+    for (operation, kind) in [
+        (PipeOp::ReadOutput, ConnectionAborted),
+        (PipeOp::WriteInput, ConnectionAborted),
+        (PipeOp::FlushInput, ConnectionAborted),
+        (PipeOp::ShutdownInput, ConnectionAborted),
+        (PipeOp::ReadStderr, TimedOut),
+        (PipeOp::Wait, TimedOut),
+    ] {
+        let failure = PipeFailure::untold(operation, TimedOut.into());
+        assert_eq!(failure.source.kind(), kind, "{operation:?}");
+        let original = straumr_time::ended_by(&failure.source);
+        assert_eq!(original.is_some(), kind == ConnectionAborted);
+    }
+}
+
+#[test]
+fn no_kind_asks_for_a_retry_of_what_cannot_work_or_may_have_happened() {
+    let closed = || Box::new(Error::Closed(Failure::default()));
+    let path = RemotePath::new("/a").unwrap();
+    for error in [
+        Error::Connect(Failure::default()),
+        Error::HostKey(Failure::default()),
+        Error::Unconfirmed {
+            change: Mutation::RemoveFile { path: path.clone() },
+            source: closed(),
+        },
+        Error::CommitUnknown {
+            temporary: path,
+            source: closed(),
+        },
+    ] {
+        assert_eq!(io::Error::from(error).kind(), io::ErrorKind::Other);
+    }
+    // `io::copy` and `read_exact` repeat what was interrupted.
+    for (local, kind) in [
+        (io::ErrorKind::Interrupted, io::ErrorKind::Other),
+        (io::ErrorKind::WouldBlock, io::ErrorKind::Other),
+        (io::ErrorKind::StorageFull, io::ErrorKind::StorageFull),
+    ] {
+        let error = Error::Spawn {
+            default_program: false,
+            source: local.into(),
+        };
+        assert_eq!(io::Error::from(error).kind(), kind);
+    }
+}

@@ -1,7 +1,7 @@
 //! What a server tells about itself and its connections: to its own channel, if it
 //! has one, and in short to the process-wide diagnostics. All of it goes through
 //! here, so that the channel misses nothing the diagnostics hear of this server but
-//! what [`EventSink::accepted`] says.
+//! what [`EventSink::accepted`] and `Whose::secured` say.
 //!
 //! The channel belongs to the driver, its connections, its poller, and a worker that
 //! still owes a report. Everybody else knows it weakly, so that a receiver hears the
@@ -703,7 +703,7 @@ pub(crate) struct Whose {
 }
 impl Whose {
     /// For an event of the diagnostics.
-    #[cfg(feature = "stub")]
+    #[cfg(any(feature = "stub", feature = "tls"))]
     pub fn connection(&self) -> straumr_diagnostics::ServerConnection {
         let counts = self.events.counts.as_ref();
         straumr_diagnostics::ServerConnection {
@@ -711,6 +711,16 @@ impl Whose {
             id: self.id,
             listener: self.listener,
         }
+    }
+    /// The server has run a TLS handshake for this connection and found it to be in time. For the
+    /// diagnostics alone, as [`EventSink::accepted`] is and for the same reason. The application
+    /// finds the same in the `Info` of the connection.
+    #[cfg(feature = "tls")]
+    pub fn secured(&self, info: &crate::tls::Info) {
+        straumr_diagnostics::report!(straumr_diagnostics::Event::ServerTlsEstablished {
+            connection: self.connection(),
+            handshake: info.handshake.diagnostic(),
+        });
     }
     pub fn failure(&self, phase: Phase, failed: Failed) {
         self.events.emit(ListenerEvent::Failure {

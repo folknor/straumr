@@ -171,7 +171,10 @@ impl core::fmt::Display for Error {
         })
     }
 }
-impl core::error::Error for Error {
+impl core::error::Error for Error
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Der(cause) => Some(cause),

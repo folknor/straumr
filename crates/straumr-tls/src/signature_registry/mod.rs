@@ -54,7 +54,7 @@ use crate::x509::Error;
 use straumr_crypto::der::Oid;
 use straumr_crypto::ec::CurveId;
 use straumr_crypto::keys::{AnyPublicKey, PssRestriction};
-use straumr_crypto::rsa::BoxedRsaPublicKey;
+use straumr_crypto::rsa::RsaPublicKey;
 use straumr_crypto::with_digest;
 
 const DEFAULT_MIN_RSA_BITS: u32 = 2048;
@@ -73,13 +73,13 @@ pub fn find_by_oid(oid: Oid<'_>) -> Option<AlgorithmId> {
 pub(crate) fn rsa_fits(
     usage: Use,
     operation: Operation,
-    key: &BoxedRsaPublicKey,
+    key: &RsaPublicKey,
     min_salt: u32,
 ) -> bool {
     use straumr_crypto::hash::{Sha1, Shake128, Shake256};
     use straumr_crypto::rsa::{Mgf1Scheme, PssHasher, PssSalt, PssSpec, ShakeScheme};
 
-    fn pss<S: PssHasher>(key: &BoxedRsaPublicKey, salt: PssSalt, min_salt: usize) -> bool {
+    fn pss<S: PssHasher>(key: &RsaPublicKey, salt: PssSalt, min_salt: usize) -> bool {
         let spec = PssSpec::<S>::new(salt);
         spec.salt_len() >= min_salt && spec.fits(key)
     }
@@ -522,7 +522,7 @@ mod tests {
             (ProtocolVersion::TLSv1_1, Use::Handshake, Vec::new()),
         ] {
             for code in 0..=u16::MAX {
-                let scheme = SignatureScheme(code);
+                let scheme = SignatureScheme::numbered(code);
                 let found = find_by_tls_scheme(version, usage, scheme);
                 let known = expected.iter().find(|(c, _)| *c == code).map(|(_, id)| *id);
                 assert_eq!(found, known, "{version:?} {code:#x}");
@@ -550,8 +550,7 @@ mod tests {
         );
         let mut rng = crate::test_util::drbg(b"pairs", b"n");
         let [p256, p384] = [CurveId::P256, CurveId::P384].map(|curve| {
-            let key =
-                straumr_crypto::ec::BoxedEcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
+            let key = straumr_crypto::ec::EcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
             AnyPublicKey::Ecdsa(key.public_key())
         });
         let one = SignaturePolicy::empty().permit(Id::EcdsaP256Sha256);
@@ -630,7 +629,7 @@ mod tests {
         let pss = AnyPublicKey::RsaPss(rsa_key_of(2048), PssRestriction::Unrestricted);
         let names = |algorithm: &Algorithm, issuer: Option<&AnyPublicKey>| {
             let names = tls12_names(algorithm, issuer);
-            names.map(|names| names.iter().map(|s| s.0).collect::<Vec<_>>())
+            names.map(|names| names.iter().map(|s| s.codepoint()).collect::<Vec<_>>())
         };
         let by_oid = |oid: Oid<'_>| names(&Algorithm::from_oid(oid), None);
         assert_eq!(by_oid(algorithm_oid::SHA1_WITH_RSA).unwrap(), [0x0201]);
@@ -800,8 +799,8 @@ mod tests {
     #[test]
     fn every_cert_signer_verifies_through_registry_and_policy() {
         use crate::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
-        use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
-        use straumr_crypto::rsa::BoxedRsaPrivateKey;
+        use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
+        use straumr_crypto::rsa::RsaPrivateKey;
 
         let mut rng = crate::test_util::drbg(b"registry-all-signers", b"nonce");
         let name = DistinguishedName::common_name("registry.example");
@@ -812,12 +811,11 @@ mod tests {
         let policy = SignaturePolicy::modern();
 
         let rsa = crate::test_util::rsa_test_key_a();
-        let rsa = BoxedRsaPrivateKey::from_pkcs1_der(&rsa.to_pkcs1_der()).unwrap();
-        let ec: alloc::vec::Vec<BoxedEcdsaPrivateKey> =
-            [CurveId::P256, CurveId::P384, CurveId::P521]
-                .into_iter()
-                .map(|c| BoxedEcdsaPrivateKey::try_generate(c, &mut rng).unwrap())
-                .collect();
+        let rsa = RsaPrivateKey::from_pkcs1_der(&rsa.to_pkcs1_der()).unwrap();
+        let ec: alloc::vec::Vec<EcdsaPrivateKey> = [CurveId::P256, CurveId::P384, CurveId::P521]
+            .into_iter()
+            .map(|c| EcdsaPrivateKey::try_generate(c, &mut rng).unwrap())
+            .collect();
 
         // (signer, registry id the signature AlgorithmIdentifier must resolve
         // to under the subject key, permitted by modern()).
@@ -897,7 +895,7 @@ mod tests {
     /// `e = 65537`, built under bounds wide enough for every size tested.
     /// Admission reads only the modulus width, so the value need not be a
     /// real RSA modulus.
-    fn rsa_key_of(bits: usize) -> straumr_crypto::rsa::BoxedRsaPublicKey {
+    fn rsa_key_of(bits: usize) -> straumr_crypto::rsa::RsaPublicKey {
         let mut n = alloc::vec![0u8; bits.div_ceil(8)];
         n[0] = 1 << ((bits - 1) % 8);
         *n.last_mut().unwrap() |= 1;
@@ -906,7 +904,7 @@ mod tests {
             max_bits: 20_000,
             ..straumr_crypto::rsa::RsaPolicy::DEFAULT
         };
-        straumr_crypto::rsa::BoxedRsaPublicKey::try_new_with_policy(
+        straumr_crypto::rsa::RsaPublicKey::try_new_with_policy(
             straumr_crypto::bignum::BoxedUint::from_be_bytes(&n),
             straumr_crypto::bignum::BoxedUint::from_be_bytes(&[1, 0, 1]),
             &wide,

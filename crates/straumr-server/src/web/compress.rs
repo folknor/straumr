@@ -178,6 +178,7 @@ impl ZstdLevel {
 }
 impl Default for ZstdLevel {
     /// Level 1, for replies made on the fly.
+    #[expect(clippy::expect_used, reason = "a constant")]
     fn default() -> Self {
         Self::new(1).expect("there is a level 1")
     }

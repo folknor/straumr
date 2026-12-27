@@ -1,5 +1,6 @@
 //! The set of supported elliptic curves and their parameters.
 
+use super::values::{Affine, SecretScalar, Signature};
 use super::weierstrass::{CurveParams, Engine};
 #[cfg(test)]
 use crate::bignum::BoxedUint;
@@ -125,10 +126,9 @@ impl CurveId {
 }
 
 /// Declares the [`CurveParams`] marker type of one curve over `L` limbs
-/// (decoding its hex parameters at compile time) and the `static`
-/// [`Engine`] built from it.
+/// (decoding its hex parameters at compile time).
 macro_rules! curve_params {
-    ($(#[$meta:meta])* $name:ident, $engine:ident, $id:expr, $limbs:literal $(, $base:ident)?) => {
+    ($(#[$meta:meta])* $name:ident, $id:expr, $limbs:literal $(, $base:ident)?) => {
         $(#[$meta])*
         #[derive(Clone, Copy)]
         pub(crate) struct $name;
@@ -150,8 +150,6 @@ macro_rules! curve_params {
                 }
             )?
         }
-        $(#[$meta])*
-        pub(super) static $engine: Engine<$name, $limbs> = Engine::new();
         const _: () = {
             assert!(core::mem::size_of::<Engine<$name, $limbs>>() == 0);
             assert!($id.field_len() == $name::P_BITS.div_ceil(8));
@@ -161,32 +159,110 @@ macro_rules! curve_params {
 }
 
 // Each limb count covers both the field modulus and the group order.
-curve_params!(P256Params, P256_ENGINE, CurveId::P256, 4);
-curve_params!(P384Params, P384_ENGINE, CurveId::P384, 6, mul_base);
-curve_params!(P521Params, P521_ENGINE, CurveId::P521, 9);
+curve_params!(P256Params, CurveId::P256, 4);
+curve_params!(P384Params, CurveId::P384, 6, mul_base);
+curve_params!(P521Params, CurveId::P521, 9);
 
-/// One selection per key operation. The body is monomorphized with the
-/// backend's own point type and limb count.
-macro_rules! with_curve {
-    ($id:expr, |$c:ident| $op:expr) => {{
-        use $crate::ec::curves::{CurveId, P384_ENGINE, P521_ENGINE};
-        match $id {
-            CurveId::P256 => {
-                let $c = &$crate::ec::p256::P256::new();
-                $op
-            }
-            CurveId::P384 => {
-                let $c = &P384_ENGINE;
-                $op
-            }
-            CurveId::P521 => {
-                let $c = &P521_ENGINE;
-                $op
+/// What the other P-256 backend is compared with. Shipping code goes through the generic
+/// formulas for P-256 only to read a point.
+#[cfg(test)]
+pub(super) static P256_ENGINE: Engine<P256Params, 4> = Engine::new();
+pub(super) static P384_ENGINE: Engine<P384Params, 6> = Engine::new();
+pub(super) static P521_ENGINE: Engine<P521Params, 9> = Engine::new();
+
+/// Declares an enum that has a value of one kind for the curve it is on. All of
+/// them come from here, so that they agree on the parameters and limbs of a [`CurveId`], and
+/// [`on_curve`] has the backend for each.
+macro_rules! value_on_a_curve {
+    ($($(#[$meta:meta])* $name:ident($value:ident);)*) => {$(
+        $(#[$meta])*
+        #[derive(Clone)]
+        pub(super) enum $name {
+            P256($value<P256Params, 4>),
+            P384($value<P384Params, 6>),
+            P521($value<P521Params, 9>),
+        }
+
+        impl $name {
+            pub(super) const fn curve(&self) -> CurveId {
+                match self {
+                    Self::P256(_) => CurveId::P256,
+                    Self::P384(_) => CurveId::P384,
+                    Self::P521(_) => CurveId::P521,
+                }
             }
         }
-    }};
+    )*};
 }
-pub(super) use with_curve;
+
+value_on_a_curve! {
+    /// The point of a public key.
+    PointOn(Affine);
+    /// The scalar of a private key.
+    SecretOn(SecretScalar);
+    /// An ECDSA signature.
+    #[derive(PartialEq, Eq)]
+    SignatureOn(Signature);
+}
+
+/// One selection per key operation. The body is monomorphized with the parameters, the limb
+/// count and, as `$c`, the backend of the curve.
+///
+/// - `make curve => Enum, value`: a value for the curve that a [`CurveId`] names.
+/// - `with Enum(value), |v| ...`: something done with a value, whatever its curve.
+/// - `with Enum(value) => Out, |c, v| ...`: a value of another kind on the same curve.
+/// - `both A(a), B(b), |c, v, w| ..., else other`: an operation on two values, which there
+///   is only if they are on the same curve.
+macro_rules! on_curve {
+    (make $id:expr => $out:ident, $made:expr) => {
+        match $id {
+            CurveId::P256 => $out::P256($made),
+            CurveId::P384 => $out::P384($made),
+            CurveId::P521 => $out::P521($made),
+        }
+    };
+    (with $in:ident($value:expr), |$v:ident| $op:expr) => {
+        match $value {
+            $in::P256($v) => $op,
+            $in::P384($v) => $op,
+            $in::P521($v) => $op,
+        }
+    };
+    (with $in:ident($value:expr) => $out:ident, |$c:ident, $v:ident| $op:expr) => {
+        match $value {
+            $in::P256($v) => {
+                let $c = &$crate::ec::p256::P256::new();
+                $out::P256($op)
+            }
+            $in::P384($v) => {
+                let $c = &$crate::ec::curves::P384_ENGINE;
+                $out::P384($op)
+            }
+            $in::P521($v) => {
+                let $c = &$crate::ec::curves::P521_ENGINE;
+                $out::P521($op)
+            }
+        }
+    };
+    (both $a:ident($x:expr), $b:ident($y:expr), |$c:ident, $v:ident, $w:ident| $op:expr, else $other:expr) => {
+        // No arm for whatever is left, so that a new curve cannot fall into `else`.
+        match $x {
+            $a::P256($v) => {
+                let $c = &$crate::ec::p256::P256::new();
+                if let $b::P256($w) = $y { $op } else { $other }
+            }
+            $a::P384($v) => {
+                let $c = &$crate::ec::curves::P384_ENGINE;
+                if let $b::P384($w) = $y { $op } else { $other }
+            }
+            $a::P521($v) => {
+                let $c = &$crate::ec::curves::P521_ENGINE;
+                if let $b::P521($w) = $y { $op } else { $other }
+            }
+        }
+    };
+}
+pub(super) use on_curve;
 
 /// Exercise the generic formulas on every curve, including P-256 where
 /// production key operations use a different backend.

@@ -198,7 +198,10 @@ impl core::fmt::Display for Error {
     }
 }
 
-impl core::error::Error for Error {
+impl core::error::Error for Error
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Der(cause) => Some(cause),
@@ -299,7 +302,7 @@ mod error_tests {
             }
         }
         let make = || -> Result<_, Error> {
-            Ok(straumr_crypto::rsa::BoxedRsaPrivateKey::try_generate(
+            Ok(straumr_crypto::rsa::RsaPrivateKey::try_generate(
                 2048,
                 &mut Unavailable,
             )?)

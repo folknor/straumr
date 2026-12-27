@@ -107,7 +107,8 @@ on invalid settings.
 - **Timeouts and clocks**: `Config` sets `connect_timeout`, `head_timeout`,
   `idle_timeout`, `total_timeout`, `continue_timeout`, and `ping_timeout` on
   `Config::clock` (OS clock for blocking, runtime clock for Tokio). Setting any
-  timeout to `Duration::MAX` disables it without arming a timer. Pass a caller
+  timeout to `Duration::MAX` disables it without arming a timer, and there is no
+  other way to say so. Those that cannot be zero take a `NonZeroDuration`. Pass a caller
   deadline with `BlockingClient::send_within` or `Client::send_within` on Tokio.
   For Tokio, set `Config::clock` to a clone of the cutoff's clock.
 - **Threads for blocking calls**: Every name lookup by the system and every load of the
@@ -152,7 +153,7 @@ on invalid settings.
   decoder errors and return its slot to the pool. Dropping an unfinished
   HTTP/1.1 response retires its connection; HTTP/2 cancels the stream. Use
   `chunk_into` to reuse a buffer when streaming.
-- **Limits**: `Config::wire_limit` caps encoded input, `Config::body_limit`
+- **Limits**: `Config::wire_limit` caps encoded input, `Config::decoded_limit`
   (overridable per request with `Request::decoded_limit`) caps decoded bytes,
   and `ClientLimits::buffered_body` (default 32 MiB) caps the buffering helpers
   (`bytes`, `text`, `json`). `Config::limits` configures request, response,

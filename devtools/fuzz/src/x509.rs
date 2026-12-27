@@ -6,7 +6,7 @@
 
 use straumr_crypto::{
     der::{Reader, encode_bit_string, encode_context, encode_octet_string, encode_sequence, tag},
-    ec::BoxedEcdsaPrivateKey,
+    ec::EcdsaPrivateKey,
     keys::AnyPublicKey,
     rsa::RsaPolicy,
 };
@@ -96,11 +96,7 @@ pub const TARGETS: &[Target] = &[
 /// Three times in four, replaces the signature in `der`: data, algorithm, signature, and
 /// what may come after it, by which `key` chooses. What the data and the algorithm are is no
 /// matter here.
-fn sign_again(
-    der: &mut Vec<u8>,
-    rng: &mut Rng,
-    key: impl Fn(&[u8]) -> &'static BoxedEcdsaPrivateKey,
-) {
+fn sign_again(der: &mut Vec<u8>, rng: &mut Rng, key: impl Fn(&[u8]) -> &'static EcdsaPrivateKey) {
     if rng.below(4) == 0 {
         return;
     }

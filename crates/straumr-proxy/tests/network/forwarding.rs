@@ -1,0 +1,277 @@
+use super::*;
+
+/// Whether a connection that forwards has the turn with its login, if there is one.
+fn has_turn(route: &mut straumr_http::TransportRoute) -> bool {
+    let straumr_http::TransportRoute::Forward(proxy) = route else {
+        panic!("it leads to the origin");
+    };
+    let mut cx = Context::from_waker(Waker::noop());
+    proxy.poll_ready(&mut cx).is_ready()
+}
+/// What a driver does with a connection that forwards, for `http://o.test/`.
+fn authorize(
+    mut route: straumr_http::TransportRoute,
+) -> straumr_http::Result<straumr_http::PreparedForward> {
+    assert!(has_turn(&mut route));
+    let straumr_http::TransportRoute::Forward(proxy) = route else {
+        panic!("it leads to the origin");
+    };
+    proxy.authorize(&straumr_http::Method::GET, "http://o.test/")
+}
+
+/// All of a configured connector under a client: what the proxy hears, the response, and
+/// what is remembered of the login.
+#[test]
+fn a_forwarded_refusal_without_a_socket() {
+    let (fake, heard) = Fake::peers(|| Peer::new(REFUSED));
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&told);
+    let routes = through(&["http://u:p@proxy.test:8080"], &fake)
+        .on_failure(move |_, e| log.lock().unwrap().push(format!("{:?}", e.error())));
+    let connector = HttpConnector::new(routes).forward_http();
+    let c = client(connector.clone().refusals_as_responses());
+    let response = c.send(get("http://o.test/a?b")).unwrap();
+    assert_eq!(response.status, 407);
+    assert_eq!(response.headers["x-why"], "this");
+    assert_eq!(response.text().unwrap(), "page");
+    let head = String::from_utf8(heard.lock().unwrap().clone()).unwrap();
+    assert!(head.starts_with("GET http://o.test/a?b HTTP/1.1\r\n"));
+    let mut logins = head
+        .lines()
+        .filter_map(|line| line.split_once(": "))
+        .filter(|(name, _)| name.eq_ignore_ascii_case("proxy-authorization"));
+    assert_eq!(logins.next().unwrap().1, "Basic dTpw");
+    assert_eq!(fake.dialled(), ["proxy.test:8080"]);
+    let fresh = "AuthenticationRejected { remembered: false }";
+    assert_eq!(*told.lock().unwrap(), [fresh]);
+
+    let error = c.send(get("http://o.test/")).err().unwrap();
+    assert!(matches!(
+        own(&error),
+        Error::AuthenticationRejected { remembered: true }
+    ));
+    assert!(fake.dialled().is_empty());
+
+    // Without the option the same reply is an error.
+    let c = client(HttpConnector::new(through(&["http://u:p@p.test"], &fake)).forward_http());
+    let error = c.send(get("http://o.test/")).err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::ProxyAuthenticationRejected);
+}
+
+/// For a driver of somebody else's. Whoever waits to try the same password goes on as
+/// soon as the login fails, though the connection is still held.
+#[test]
+fn a_login_that_cannot_be_made_gives_up_its_turn() {
+    use straumr_http::{Connector, Cutoff, Driver, LocalKind, OriginHost, Protocol, Transport};
+    use straumr_proxy::straumr_crypto::rng::EntropySource;
+    let (fake, _) =
+        Fake::peers(|| Peer::new(support::asks("Digest realm=r, nonce=n, qop=auth").as_bytes()));
+    let source = Arc::new(support::Halting::default());
+    // One clock for the login's backoff and the deadlines, which stands still.
+    let clock = HandClock::new();
+    let route = Route::Proxy(Proxy::parse("http://u:p@proxy.test").unwrap());
+    let network: Arc<dyn Network> = Arc::<Fake>::clone(&fake);
+    let routes = ProxyConnector::new_with_clock(Resolver::routes(vec![route]), clock.handle())
+        .with_network(network)
+        .with_entropy(Arc::clone(&source) as Arc<dyn EntropySource>);
+    let connector = HttpConnector::new(routes).forward_http();
+    let error = client(connector.clone()).send(get("http://o.test/"));
+    let error = error.err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::ProxyAuthenticationRequired);
+    assert_eq!(fake.dialled().len(), 1);
+
+    let connect = || {
+        connector.connect(straumr_http::Target {
+            origin: OriginHost::from_url("http://o.test/".parse().unwrap()).unwrap(),
+            address: None,
+            preferred_protocol: Protocol::Http1,
+            context: straumr_http::DialContext::new(Default::default()),
+            driver: Driver::Blocking,
+            deadline: Cutoff::after(clock.handle(), Duration::from_secs(10)),
+            requirement: straumr_http::RouteRequirement::Any,
+        })
+    };
+    let Transport { mut route, io, .. } = block_on(poll_once(connect()))
+        .expect("it waits for nobody")
+        .unwrap();
+    assert!(has_turn(&mut route));
+    assert_eq!(fake.dialled().len(), 1);
+    let mut waiting = connect();
+    assert!(block_on(poll_once(&mut waiting)).is_none());
+    assert!(fake.dialled().is_empty());
+
+    let error = authorize(route).err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::Local(LocalKind::Random));
+    assert!(matches!(own(&error), Error::Entropy(_)));
+    let next = block_on(poll_once(&mut waiting)).expect("still waits");
+    assert_eq!(fake.dialled().len(), 1);
+    drop(io);
+
+    source.0.store(true, SeqCst);
+    let header = authorize(next.unwrap().route).unwrap().header.unwrap();
+    let header = header.to_str().unwrap();
+    assert!(header.starts_with("Digest ") && header.contains("nc=00000001"));
+}
+
+/// The next attempt with a password waits only if this one can have sent it, whatever
+/// becomes of the write, and whoever still holds the connection.
+#[test]
+fn a_login_is_in_doubt_once_the_stream_can_have_taken_it() {
+    use straumr_http::{Connector, Cutoff, Driver, OriginHost, Protocol, Transport};
+    #[derive(Clone, Copy, Debug)]
+    enum Write {
+        Takes(usize),
+        Waits,
+        Fails,
+        Panics,
+    }
+    use Write::*;
+    struct Scripted(std::slice::Iter<'static, Write>);
+    impl AsyncRead for Scripted {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut [u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Pending
+        }
+    }
+    impl AsyncWrite for Scripted {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            match self.0.next() {
+                Some(&Takes(n)) => Poll::Ready(Ok(n)),
+                Some(Waits) | None => Poll::Pending,
+                Some(Fails) => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+                Some(Panics) => panic!("a stream that panics"),
+            }
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    let (basic, waits_to_be_asked) = ("http://u:p@proxy.test", "http://a%3Ab:p@proxy.test");
+    for (login, bytes, writes, doubt) in [
+        (basic, &b"GET"[..], &[][..], false),
+        (basic, b"GET", &[Waits], false),
+        (basic, b"GET", &[Takes(0), Waits], false),
+        (basic, b"", &[Fails], false),
+        (basic, b"GET", &[Takes(1)], true),
+        (basic, b"GET", &[Takes(1), Waits, Takes(0)], true),
+        (basic, b"GET", &[Waits, Fails], true),
+        (basic, b"GET", &[Panics], true),
+        // The password is not in it.
+        (waits_to_be_asked, b"GET", &[Takes(3), Fails], false),
+    ] {
+        let case = format!("{login} {writes:?}");
+        let fake = Fake::new(move |_| {
+            let stream = Scripted(writes.iter());
+            Box::pin(async { Ok(NetworkStream::new(stream)) })
+        });
+        let clock = HandClock::new();
+        let route = Route::Proxy(Proxy::parse(login).unwrap());
+        let routes = ProxyConnector::new_with_clock(Resolver::routes(vec![route]), clock.handle())
+            .with_network(Arc::<Fake>::clone(&fake) as Arc<dyn Network>);
+        let connector = HttpConnector::new(routes).forward_http();
+        let connect = || {
+            connector.connect(straumr_http::Target {
+                origin: OriginHost::from_url("http://o.test/".parse().unwrap()).unwrap(),
+                address: None,
+                preferred_protocol: Protocol::Http1,
+                context: straumr_http::DialContext::new(Default::default()),
+                driver: Driver::Blocking,
+                deadline: Cutoff::after(clock.handle(), Duration::from_secs(10)),
+                requirement: straumr_http::RouteRequirement::Any,
+            })
+        };
+        let Transport { route, mut io, .. } = block_on(poll_once(connect())).unwrap().unwrap();
+        let mut prepared = authorize(route).unwrap();
+        assert_eq!(prepared.header.is_some(), login == basic, "{case}");
+        prepared.exchange.before_write().unwrap();
+        for step in writes {
+            prepared.exchange.before_write().unwrap();
+            let mut cx = Context::from_waker(Waker::noop());
+            let write =
+                std::panic::AssertUnwindSafe(|| Pin::new(&mut *io).poll_write(&mut cx, bytes));
+            let written = std::panic::catch_unwind(write);
+            let as_scripted = match (step, &written) {
+                (Takes(n), Ok(Poll::Ready(Ok(taken)))) => n == taken,
+                (Waits, Ok(Poll::Pending))
+                | (Fails, Ok(Poll::Ready(Err(_))))
+                | (Panics, Err(_)) => true,
+                _ => false,
+            };
+            assert!(as_scripted, "{case}: {written:?}");
+        }
+        let mut next = connect();
+        assert!(block_on(poll_once(&mut next)).is_none(), "{case}: no turn");
+        drop(prepared);
+        let mut opened = block_on(poll_once(&mut next));
+        assert_eq!(opened.is_none(), doubt, "{case}");
+        if doubt {
+            clock.advance(Duration::from_secs(2));
+            opened = block_on(poll_once(&mut next));
+        }
+        assert!(matches!(opened, Some(Ok(_))), "{case}");
+        drop(io);
+    }
+}
+
+/// The same under the client: the proxy accepts connections and takes nothing.
+#[test]
+fn a_request_that_never_left_does_not_slow_the_next() {
+    let (fake, heard) = Fake::peers(|| Peer {
+        full: true,
+        ..Peer::new(OPEN)
+    });
+    // The login's backoff would never end.
+    let clock = HandClock::new();
+    let route = Route::Proxy(Proxy::parse("http://u:p@proxy.test").unwrap());
+    let routes = ProxyConnector::new_with_clock(Resolver::routes(vec![route]), clock.handle())
+        .with_network(Arc::<Fake>::clone(&fake) as Arc<dyn Network>);
+    let c = client(HttpConnector::new(routes).forward_http());
+    for _ in 0..2 {
+        let mut request = get("http://o.test/");
+        request.head_timeout = Some(Duration::from_millis(20));
+        let error = c.send(request).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::HeadTimeout);
+        assert_eq!(fake.dialled().len(), 1);
+    }
+    assert!(heard.lock().unwrap().is_empty());
+}
+
+/// A proxy that did not wait for the login has not refused it.
+#[test]
+fn an_early_refusal_is_not_remembered() {
+    let (fake, _) = Fake::peers(|| Peer {
+        takes: 5,
+        ..Peer::new(REFUSED)
+    });
+    let routes = through(&["http://u:p@proxy.test"], &fake).with_login_backoff(Duration::ZERO);
+    let c = client(
+        HttpConnector::new(routes)
+            .forward_http()
+            .refusals_as_responses(),
+    );
+    for _ in 0..2 {
+        assert_eq!(c.send(get("http://o.test/")).unwrap().status, 407);
+        assert_eq!(fake.dialled().len(), 1);
+    }
+}
+
+#[test]
+fn a_refused_tunnel_is_an_error_whatever_the_option() {
+    let (fake, heard) = Fake::peers(|| Peer::new(REFUSED));
+    let routes = through(&["http://u:p@proxy.test"], &fake);
+    let c = client(HttpConnector::new(routes).refusals_as_responses());
+    let error = c.send(get("http://o.test/")).err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::ProxyAuthenticationRejected);
+    assert_eq!(error.connect_stage(), Some(ConnectStage::Connector));
+    assert!(heard.lock().unwrap().starts_with(b"CONNECT o.test:80 "));
+}

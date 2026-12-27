@@ -3,6 +3,7 @@ use super::*;
 use crate::{OriginHost, limits::OFFER_TIME, testing::Bomb};
 use futures_lite::future::{block_on, poll_once};
 use std::sync::atomic::AtomicUsize;
+use straumr_base::Lock;
 use tokio::{io::DuplexStream, sync::Semaphore};
 use tokio_util::compat::TokioAsyncReadCompatExt;
 
@@ -128,7 +129,7 @@ impl Scene {
             connector: Arc::<Steps>::clone(&steps),
             protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
             max_connections_per_host: 1,
-            connect_timeout: Duration::from_secs(10),
+            connect_timeout: NonZeroDuration::new(Duration::from_secs(10)).unwrap(),
             ..Config::default()
         };
         cfg.limits.h2_streams = 1;
@@ -263,8 +264,8 @@ fn a_wake_during_the_last_poll_is_heard() {
         let io = futures_lite::io::Cursor::new(Vec::new());
         Poll::Ready(Ok(Transport::origin(io, Protocol::Http2)))
     });
+    let gate = Arc::clone(ticket.gate().unwrap());
     let mut dialing = Dialing::new(ticket, &end, work);
-    let gate = dialing.dial.gate.upgrade().unwrap();
     let mut dial = || block_on(poll_once(std::future::poll_fn(|cx| dialing.poll(cx))));
     assert!(dial().is_none());
     std::thread::scope(|scope| {

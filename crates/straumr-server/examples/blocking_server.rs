@@ -1,6 +1,6 @@
 use std::{io, net::TcpListener};
 use straumr_server::{
-    BodyLimit, EventSink, Response, WithCauses,
+    BodyLimit, Response, WithCauses,
     blocking::Socket,
     web::{App, Config, ContextInfo, serve_connection},
 };
@@ -18,7 +18,7 @@ fn main() -> io::Result<()> {
             &app,
             Config::default(),
             ContextInfo::default(),
-            EventSink::default(),
+            Default::default(),
         ) {
             eprintln!("{}", WithCauses(&error));
         }

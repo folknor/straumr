@@ -14,7 +14,9 @@ use straumr_time::{Clock, SystemClock, WallClock};
 /// quick and must not panic, wait for anything, or use a connection or the body of
 /// a request. It may call [`shutdown`](crate::blocking::ShutdownHandle::shutdown) or
 /// [`abort`](crate::blocking::ShutdownHandle::abort), which wait for nobody.
-/// Both ask for the time themselves, so it must not do that again from in there.
+/// Both ask for the time themselves, so it must not do that again from in there. They can also
+/// call the wakers of the tasks that wait for [`Stopped`](crate::Stopped), so it must not hold
+/// anything then that one of these may want.
 ///
 /// They govern the budgets of a server: of connections, requests, replies, the queue and the
 /// drain. What it does for the sake of the system it runs on goes by the time of that, such as

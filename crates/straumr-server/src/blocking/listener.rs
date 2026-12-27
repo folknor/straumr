@@ -131,6 +131,10 @@ struct Shared {
     state: Lock<Registry>,
     clock: OnceLock<Arc<dyn Clock>>,
     changed: Signal,
+    /// The same stop for the application, which it hears of without this registry. It has its
+    /// mark whenever `state` says that the server stops, for whoever hears of it there may ask
+    /// here next.
+    stop: crate::StopSource,
     counts: Arc<Counts>,
     accept_wake: Lock<Option<Arc<Bell>>>,
     /// Told of every stop, outside the registry lock.
@@ -151,12 +155,6 @@ type EvictHook = Arc<dyn Fn(u64) + Send + Sync>;
 pub struct ShutdownHandle(Arc<Shared>);
 
 impl ShutdownHandle {
-    /// Of no server. Nothing stops it.
-    #[cfg(feature = "web")]
-    pub(crate) fn idle() -> Self {
-        Self(Arc::default())
-    }
-
     #[cfg(test)]
     pub(crate) fn detached() -> Self {
         let stop = Self(Arc::default());
@@ -216,6 +214,7 @@ impl ShutdownHandle {
             return;
         }
         state.stop = now.map_or(Stop::BeforeStart, Stop::Draining);
+        self.0.stop.mark();
         state.news.stopping = true;
         for entry in state.places.holders_mut() {
             if entry.reading_head {
@@ -248,6 +247,7 @@ impl ShutdownHandle {
             Stop::No | Stop::BeforeStart | Stop::Draining(_) => reason,
         };
         state.stop = Stop::Over { reason, cut: true };
+        self.0.stop.mark();
         // Nobody is left to cut off, and nobody comes after a stop.
         if late && state.places.len() == 0 {
             return;
@@ -270,6 +270,14 @@ impl ShutdownHandle {
                 hook();
             }
         }
+        // Code of others, so it comes once the server has done its own part.
+        self.0.stop.notify();
+    }
+
+    /// To watch for the stop, without the means to cause one. It can be taken at any time, and
+    /// is also what the requests of a web server have in `web::ContextInfo::stop`.
+    pub fn token(&self) -> crate::StopToken {
+        self.0.stop.token()
     }
 
     /// Tell what there is to tell of a stop. Only the listener does.
@@ -480,11 +488,6 @@ impl<'a> Sleeper<'a> {
         let timer = Timer::new(Arc::clone(clock), Arc::clone(&woken).into());
         Self { stop, woken, timer }
     }
-    /// Ends the sleep that has begun, or begins next.
-    #[cfg(all(feature = "web", feature = "tokio"))]
-    pub fn waker(&self) -> std::task::Waker {
-        Arc::clone(&self.woken).into()
-    }
     /// Before a look at whatever may end the sleep. A wake from here on counts.
     pub fn begin(&self) {
         self.woken.mark.store(false, Ordering::Release);
@@ -514,38 +517,9 @@ impl<'a> Sleeper<'a> {
         true
     }
     /// The same until the server stops.
+    #[cfg(feature = "stub")]
     pub fn until_stop(&mut self, end: Deadline) -> bool {
         self.sleep(end, None, |state| !state.stopped())
-    }
-}
-
-/// Lets application code watch for a stop, without the means to cause one.
-#[derive(Clone)]
-pub struct StopToken(ShutdownHandle);
-
-impl StopToken {
-    #[cfg(feature = "web")]
-    pub(crate) fn new(stop: ShutdownHandle) -> Self {
-        Self(stop)
-    }
-    pub fn stopping(&self) -> bool {
-        self.0.lock().stopped()
-    }
-    /// Sleep for `timeout`, or less when the server stops. True once it does.
-    pub fn wait(&self, timeout: Duration) -> bool {
-        let end = Deadline::after(self.0.now(), timeout);
-        let mut sleeper = Sleeper::new(&self.0, self.0.clock());
-        loop {
-            sleeper.begin();
-            if self.stopping() || !sleeper.until_stop(end) {
-                return self.stopping();
-            }
-        }
-    }
-    /// To wait for the stop by a clock of one's own.
-    #[cfg(feature = "web")]
-    pub(crate) fn handle(&self) -> &ShutdownHandle {
-        &self.0
     }
 }
 
@@ -1368,22 +1342,6 @@ fn retryable_wait(error: &io::Error) -> bool {
     )
 }
 
-#[test]
-fn wait_resource_pressure_and_listener_context() {
-    assert!(retryable_wait(&io::ErrorKind::OutOfMemory.into()));
-    assert!(retryable_wait(&io::ErrorKind::WouldBlock.into()));
-    assert!(!retryable_wait(&io::ErrorKind::InvalidInput.into()));
-    let system = || io::Error::from_raw_os_error(13);
-    let error = ListenerError::wrap(3, "accept", system());
-    assert_eq!(error.kind(), system().kind());
-    assert_eq!(error.to_string(), "listener 3 could not accept");
-    let payload = error.get_ref().unwrap();
-    let payload = payload.downcast_ref::<ListenerError>().unwrap();
-    assert_eq!(payload.listener(), 3);
-    assert_eq!(payload.error().raw_os_error(), Some(13));
-    assert!(std::error::Error::source(payload).is_some());
-}
-
 pub(crate) fn retryable_accept(error: &io::Error) -> bool {
     // Only a listener that is broken itself is retired. Unknown errors can concern a single
     // peer (including firewall refusals) or transient resource pressure.
@@ -1402,221 +1360,5 @@ pub(crate) fn retryable_accept(error: &io::Error) -> bool {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
-#[test]
-fn linux_retries_pending_errors_and_resource_pressure() {
-    use rustix::io::Errno;
-    for errno in [
-        Errno::PERM,
-        Errno::INTR,
-        Errno::NFILE,
-        Errno::MFILE,
-        Errno::CONNABORTED,
-        Errno::CONNRESET,
-        Errno::PROTO,
-        Errno::NETDOWN,
-        Errno::NOPROTOOPT,
-        Errno::HOSTDOWN,
-        Errno::NONET,
-        Errno::HOSTUNREACH,
-        Errno::OPNOTSUPP,
-        Errno::NETUNREACH,
-        Errno::NOBUFS,
-        Errno::NOMEM,
-    ] {
-        assert!(retryable_accept(&errno.into()), "{errno}");
-    }
-    for errno in [Errno::BADF, Errno::INVAL, Errno::NOTSOCK] {
-        assert!(!retryable_accept(&errno.into()));
-    }
-}
-
 #[cfg(test)]
-use straumr_test_support::{AskedClock, HandClock};
-
-#[cfg(test)]
-#[test]
-fn the_listener_never_calls_the_clock_under_the_registry_lock() {
-    thread_local! {
-        static HANDLE: std::cell::OnceCell<ShutdownHandle> = const { std::cell::OnceCell::new() };
-    }
-    let clock = AskedClock::new(|| {
-        HANDLE.with(|handle| assert!(handle.get().unwrap().0.state.try_lock().is_some()));
-    });
-    let stop = Events::default().stop;
-    stop.configure(clock, crate::Admission::default());
-    HANDLE.with(|handle| assert!(handle.set(stop.clone()).is_ok()));
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let entry = Entry {
-        socket: Endpoint::Tcp(Arc::new(socket), Security::Plain),
-        reading_head: false,
-        #[cfg(feature = "web")]
-        polite: false,
-        shut: false,
-    };
-    stop.lock().places.admit(1, 0, Instant::now(), entry);
-    stop.shutdown();
-    assert_eq!(stop.wait(Duration::ZERO), 1);
-}
-
-#[cfg(test)]
-fn draining() -> (ShutdownHandle, straumr_test_support::Peer) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let peer = straumr_test_support::Peer::connect(address, Duration::from_secs(5));
-    let socket = listener.accept().unwrap().0;
-    let entry = Entry {
-        socket: Endpoint::Tcp(Arc::new(socket), Security::Plain),
-        reading_head: false,
-        #[cfg(feature = "web")]
-        polite: false,
-        shut: false,
-    };
-    let stop = ShutdownHandle::detached();
-    stop.lock().places.admit(1, 0, Instant::now(), entry);
-    stop.shutdown();
-    (stop, peer)
-}
-
-#[cfg(test)]
-#[test]
-fn everybody_hears_the_first_reason() {
-    let now = Instant::now();
-    let late = now + Duration::from_secs(3600);
-
-    // An abort comes while a connection asks its clock, which is late.
-    let (stop, _peer) = draining();
-    let aborted = || {
-        stop.abort();
-        late
-    };
-    assert_eq!(stop.check(aborted), Err(Cancelled::Forced));
-
-    // A connection finds the end of the drain time before the listener does,
-    // and an abort has the sockets still to shut.
-    let (stop, mut peer) = draining();
-    assert_eq!(stop.check(|| late), Err(Cancelled::DrainExpired));
-    stop.abort();
-    assert_eq!(stop.check(|| now), Err(Cancelled::DrainExpired));
-    assert_eq!(io::Read::read(&mut peer, &mut [0]).unwrap(), 0);
-
-    // Nobody has found it before the abort itself.
-    let (stop, _peer) = draining();
-    stop.set_drain(Duration::ZERO);
-    stop.abort();
-    assert_eq!(stop.check(|| now), Err(Cancelled::DrainExpired));
-}
-
-/// By its own reckoning it has time, as after a clock that was asked too early.
-#[cfg(test)]
-#[test]
-fn a_listener_that_sleeps_hears_that_the_drain_time_has_ended() {
-    let (stop, _peer) = draining();
-    let listener = stop.clone();
-    let (tx, told) = mpsc::channel();
-    let _listens = std::thread::spawn(move || {
-        let mut sleeper = Sleeper::new(&listener, listener.clock());
-        let first = std::cell::Cell::new(true);
-        // The lock is free again only once it sleeps.
-        sleeper.sleep(Deadline::NEVER, None, |_| {
-            if first.take() {
-                tx.send(None).unwrap();
-                return true;
-            }
-            false
-        });
-        tx.send(Some(listener.drained())).unwrap();
-    });
-    let within = Duration::from_secs(5);
-    assert_eq!(told.recv_timeout(within), Ok(None));
-    let late = Instant::now() + Duration::from_secs(3600);
-    assert!(stop.check(|| late).is_err());
-    assert_eq!(told.recv_timeout(within), Ok(Some(1)));
-}
-
-#[cfg(test)]
-#[test]
-fn a_worker_that_left_after_expiry_is_not_counted() {
-    let (stop, _peer) = draining();
-    let registration = Registration {
-        id: 1,
-        stop: stop.clone(),
-    };
-    assert_eq!(stop.active(), 1);
-    let late = Instant::now() + Duration::from_secs(3600);
-    assert_eq!(stop.check(|| late), Err(Cancelled::DrainExpired));
-    assert_eq!(stop.active(), 1);
-    drop(registration);
-    assert_eq!(stop.drained(), 0);
-}
-
-#[cfg(all(test, feature = "web"))]
-#[test]
-fn nobody_is_cut_off_after_a_clean_drain() {
-    use std::sync::atomic::AtomicU64;
-    let told = Arc::new(AtomicU64::new(0));
-    let (stop, _peer) = draining();
-    let count = Arc::clone(&told);
-    stop.on_stop(move || {
-        count.fetch_add(1, Ordering::Relaxed);
-    });
-    drop(stop.lock().places.remove(1));
-    assert_eq!(stop.drained(), 0);
-    stop.cut(stop.lock(), Reason::Expired);
-    stop.abort();
-    assert_eq!(told.load(Ordering::Relaxed), 0);
-}
-
-#[cfg(test)]
-#[test]
-fn configuration_and_stop_have_a_single_order() {
-    let clock = HandClock::at(Instant::now() + Duration::from_secs(3600));
-    let ahead = || clock.time();
-    let admission = crate::Admission {
-        drain_timeout: Duration::from_secs(7),
-        head_grace: Duration::from_secs(3),
-        ..Default::default()
-    };
-    for forced in [false, true] {
-        let stop = Events::default().stop;
-        assert_eq!(stop.wait(Duration::MAX), 0);
-        if forced {
-            stop.abort();
-        } else {
-            stop.shutdown();
-        }
-        stop.configure(clock.handle(), admission);
-        if forced {
-            assert_eq!(stop.check(ahead), Err(Cancelled::Forced));
-        } else {
-            assert!(matches!(stop.lock().stop, Stop::BeforeStart));
-        }
-    }
-    let stop = Events::default().stop;
-    stop.configure(clock.handle(), admission);
-    let before = ahead();
-    stop.shutdown();
-    let state = stop.lock();
-    assert_eq!(state.places.grace, admission.head_grace);
-    assert_eq!(state.drain, admission.drain_timeout);
-    assert!(matches!(state.stop, Stop::Draining(start) if start >= before));
-}
-
-#[cfg(test)]
-#[test]
-fn abort_during_clock_sampling_wins() {
-    thread_local! {
-        static HANDLE: std::cell::Cell<Option<ShutdownHandle>> = const { std::cell::Cell::new(None) };
-    }
-    let clock = AskedClock::new(|| {
-        if let Some(stop) = HANDLE.with(std::cell::Cell::take) {
-            stop.abort();
-        }
-    });
-    let stop = Events::default().stop;
-    stop.configure(clock.handle(), crate::Admission::default());
-    HANDLE.with(|handle| handle.set(Some(stop.clone())));
-    stop.shutdown();
-    assert_eq!(stop.check(|| clock.now()), Err(Cancelled::Forced));
-}
+mod tests;

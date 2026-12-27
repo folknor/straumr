@@ -7,7 +7,7 @@ use alloc::{string::ToString, vec, vec::Vec};
 use core::net::Ipv4Addr;
 use straumr_crypto::mldsa::{ParameterSet, PrivateKey};
 use straumr_crypto::{
-    ec::{BoxedEcdsaPrivateKey, CurveId},
+    ec::{CurveId, EcdsaPrivateKey},
     rng::{CryptoRng, OsRng, RngCore},
 };
 
@@ -15,7 +15,7 @@ impl Certificate {
     #[cfg(test)]
     /// SAN-bearing server fixture. The CN alone is never a TLS identity.
     pub(crate) fn rsa_server_cert(
-        key: &straumr_crypto::rsa::BoxedRsaPrivateKey,
+        key: &straumr_crypto::rsa::RsaPrivateKey,
         name: &crate::x509::DistinguishedName,
         validity: &crate::x509::Validity,
         host: &str,
@@ -38,7 +38,7 @@ impl Certificate {
     pub fn loopback_server(
         validity: &Validity,
         extra_names: &[&str],
-    ) -> Result<(Self, BoxedEcdsaPrivateKey), Error> {
+    ) -> Result<(Self, EcdsaPrivateKey), Error> {
         // system source: `loopback_server_with_rng` takes another
         Self::loopback_server_with_rng(validity, extra_names, &mut OsRng)
     }
@@ -48,9 +48,9 @@ impl Certificate {
         validity: &Validity,
         extra_names: &[&str],
         rng: &mut (impl RngCore + CryptoRng),
-    ) -> Result<(Self, BoxedEcdsaPrivateKey), Error> {
+    ) -> Result<(Self, EcdsaPrivateKey), Error> {
         let extensions = loopback_extensions(validity, extra_names)?;
-        let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P384, rng).map_err(Error::Entropy)?;
+        let key = EcdsaPrivateKey::try_generate(CurveId::P384, rng).map_err(Error::Entropy)?;
         let cert = Self::self_signed_with_extensions(
             &CertSigner::Ecdsa(&key),
             &DistinguishedName::common_name(&Ipv4Addr::LOCALHOST.to_string()),

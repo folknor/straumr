@@ -132,7 +132,10 @@ impl fmt::Display for DialError {
         })
     }
 }
-impl std::error::Error for DialError {
+impl std::error::Error for DialError
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         self.io().map(|e| e as _)
     }
@@ -148,7 +151,7 @@ impl From<DialError> for io::Error {
 
 /// What a lookup or a dial is waiting on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Wait {
+pub enum DialWait {
     /// This side: a place in the lookup queue, or a dial that already had a
     /// local failure and is only waiting for its other addresses.
     Local,
@@ -164,25 +167,26 @@ pub enum Wait {
 }
 
 /// Hears what a lookup or a dial is waiting on as that changes, so that a
-/// caller whose own deadline cuts it short knows what it interrupted. The
-/// default ignores it.
+/// caller whose own deadline cuts it short knows what it interrupted. It is no
+/// account of each step: after a local failure it is not told of the peers that
+/// are still tried. The default ignores it.
 #[derive(Clone, Default)]
-pub struct Waits(Option<Arc<dyn Fn(Wait) + Send + Sync>>);
+pub struct DialWaitObserver(Option<Arc<dyn Fn(DialWait) + Send + Sync>>);
 
-impl Waits {
+impl DialWaitObserver {
     /// `hear` can be called from the lookup worker's thread.
-    pub fn new(hear: impl Fn(Wait) + Send + Sync + 'static) -> Self {
+    pub fn new(hear: impl Fn(DialWait) + Send + Sync + 'static) -> Self {
         Self(Some(Arc::new(hear)))
     }
-    pub(super) fn on(&self, wait: Wait) {
+    pub(super) fn on(&self, wait: DialWait) {
         if let Some(hear) = &self.0 {
             hear(wait);
         }
     }
 }
-impl fmt::Debug for Waits {
+impl fmt::Debug for DialWaitObserver {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Waits(..)")
+        f.write_str("DialWaitObserver(..)")
     }
 }
 
@@ -366,7 +370,7 @@ macro_rules! on_tokio {
 pub(super) async fn connect(
     addr: SocketAddr,
     reactor: Driver,
-    keepalive: Option<Duration>,
+    keepalive: Duration,
     cutoff: Cutoff,
 ) -> Result<Socket, DialError> {
     with_a_port(&cutoff, || async move {
@@ -447,11 +451,10 @@ mod tests {
     fn a_keepalive_of_the_maximum_is_off() {
         let addr = SocketAddr::from(([127, 0, 0, 1], 1));
         for (keepalive, on) in [
-            (None, false),
-            (Some(Duration::MAX), false),
-            (Some(Duration::ZERO), true),
-            (Some(Duration::from_secs(40_000)), true),
-            (Some(Duration::from_secs(60)), true),
+            (Duration::MAX, false),
+            (Duration::ZERO, true),
+            (Duration::from_secs(40_000), true),
+            (Duration::from_secs(60), true),
         ] {
             let socket = prepare(addr, Keepalive::new(keepalive)).unwrap();
             assert_eq!(socket.keepalive().unwrap(), on, "{keepalive:?}");
@@ -574,7 +577,7 @@ mod tests {
     #[test]
     fn a_socket_connected_to_itself_is_no_connection() {
         let any = SocketAddr::from(([127, 0, 0, 1], 0));
-        let socket = prepare(any, Keepalive::new(None)).unwrap();
+        let socket = prepare(any, Keepalive::new(Duration::MAX)).unwrap();
         socket.set_nonblocking(false).unwrap();
         socket.bind(&any.into()).unwrap();
         let own = socket.local_addr().unwrap();
@@ -585,10 +588,10 @@ mod tests {
         ));
         drop(socket);
         // The port is free at once, without `SO_REUSEADDR`.
-        let server = prepare(any, Keepalive::new(None)).unwrap();
+        let server = prepare(any, Keepalive::new(Duration::MAX)).unwrap();
         server.bind(&own).unwrap();
         server.listen(1).unwrap();
-        let client = prepare(any, Keepalive::new(None)).unwrap();
+        let client = prepare(any, Keepalive::new(Duration::MAX)).unwrap();
         client.set_nonblocking(false).unwrap();
         client.connect(&own).unwrap();
         assert!(check(&(&client).into(), &own).is_ok());

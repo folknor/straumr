@@ -14,7 +14,7 @@ fn local_signer_rsa_follows_the_leaf_spki_form() {
     use crate::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
     use alloc::sync::Arc;
     use core::sync::atomic::{AtomicUsize, Ordering};
-    use straumr_crypto::rsa::BoxedRsaPrivateKey;
+    use straumr_crypto::rsa::RsaPrivateKey;
 
     struct CountingEntropy(AtomicUsize);
     impl EntropySource for CountingEntropy {
@@ -25,7 +25,7 @@ fn local_signer_rsa_follows_the_leaf_spki_form() {
     }
 
     let key = crate::test_util::rsa_test_key_a();
-    let boxed = BoxedRsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
+    let boxed = RsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
     let name = DistinguishedName::common_name("ext.example");
     let validity = Validity::new(
         Time::utc(2024, 1, 1, 0, 0, 0),
@@ -57,7 +57,7 @@ fn local_signer_rsa_follows_the_leaf_spki_form() {
         Arc::new(LocalSigner::new(crate::tls::SigningKey::Rsa(boxed)));
     assert_eq!(
         signer.schemes(),
-        [0x0804, 0x0805, 0x0806, 0x0809, 0x080A, 0x080B].map(SignatureScheme)
+        [0x0804, 0x0805, 0x0806, 0x0809, 0x080A, 0x080B].map(SignatureScheme::numbered)
     );
 
     use crate::signature_registry::SignaturePolicy;
@@ -134,7 +134,7 @@ fn local_signer_rsa_follows_the_leaf_spki_form() {
         assert!(observed_signature);
         assert_eq!(
             client.peer_signature_scheme(),
-            Some(SignatureScheme(expected))
+            Some(SignatureScheme::numbered(expected))
         );
         assert!(client.is_handshake_complete() && server.is_handshake_complete());
     }

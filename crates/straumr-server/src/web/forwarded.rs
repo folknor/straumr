@@ -29,7 +29,7 @@ impl std::fmt::Display for WalkError {
         })
     }
 }
-impl std::error::Error for WalkError {}
+impl std::error::Error for WalkError where Self: Send + Sync + 'static {}
 /// Only trust proxies that append to or replace the selected field. Walk
 /// repeated field lines from right to left. Never fall back to another field.
 pub fn client_ip(

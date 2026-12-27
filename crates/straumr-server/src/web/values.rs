@@ -100,7 +100,7 @@ impl fmt::Display for NoValue {
         write!(f, "no value of type {} is attached", self.0)
     }
 }
-impl std::error::Error for NoValue {}
+impl std::error::Error for NoValue where Self: Send + Sync + 'static {}
 impl From<NoValue> for io::Error {
     fn from(error: NoValue) -> Self {
         Self::other(error)

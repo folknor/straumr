@@ -1,0 +1,258 @@
+use super::*;
+
+#[test]
+fn reachability_for_route_selection_and_pac_fetches() {
+    let broken = || io::Error::from(io::ErrorKind::ConnectionReset);
+    let dial = |target| {
+        move |source| Error::Dial {
+            target,
+            step: DialStep::Connect,
+            source,
+        }
+    };
+    let (origin_dial, proxy_dial) = (dial(DialTarget::Origin), dial(DialTarget::Proxy));
+    for (error, unreachable) in [
+        (origin_dial(DialError::Unreachable(broken())), true),
+        (proxy_dial(DialError::Unreachable(broken())), true),
+        (proxy_dial(DialError::Silent(broken())), true),
+        (proxy_dial(DialError::NoRoute(broken())), true),
+        (origin_dial(DialError::NoRoute(broken())), true),
+        (proxy_dial(DialError::Local(broken())), false),
+        (origin_dial(DialError::Local(broken())), false),
+        (Error::Io(broken()), true),
+        (
+            Error::Timeout {
+                step: ConnectStep::Handshake,
+                limit: TimeLimit::Connector,
+                shared_out: false,
+            },
+            true,
+        ),
+        (Error::Closed, true),
+        (
+            Error::ProxyTls {
+                source: broken(),
+                fault: ProxyTlsFault::Transport,
+            },
+            true,
+        ),
+        (
+            Error::ProxyTls {
+                source: broken(),
+                fault: ProxyTlsFault::Certificate,
+            },
+            false,
+        ),
+        (
+            Error::ProxyTls {
+                source: broken(),
+                fault: ProxyTlsFault::Handshake,
+            },
+            false,
+        ),
+        (Error::ProxyTlsSetup(broken()), false),
+        (Error::OriginTls(broken()), false),
+        (Error::OriginTlsSetup(broken()), false),
+        (Error::LoginProvider(Error::Io(broken()).into()), false),
+        (Error::AuthenticationRequired, false),
+        (Error::AuthenticationRejected { remembered: false }, false),
+        (Error::LoginDenied(broken().into()), false),
+        (Error::NotReady(broken()), false),
+        (
+            Error::Refused {
+                status: straumr_http_core::status::BAD_GATEWAY,
+            },
+            false,
+        ),
+        (Error::Socks(SocksReply::V5(3.into())), false),
+        (Error::Protocol(ProxyViolation::ReplyTooLong), false),
+        (Error::InvalidConnect(UsageError::ReservedHeader), false),
+        (
+            Error::InvalidEnvironment(crate::ProxyVariable::new("HTTP_PROXY")),
+            false,
+        ),
+    ] {
+        assert_eq!(error.unreachable(), unreachable, "{error:?}");
+    }
+}
+
+fn lookup(cause: PacFailureCause) -> Error {
+    Error::PacLookup {
+        discovery: PacDiscovery::Wpad(None),
+        cause: Arc::new(cause),
+    }
+}
+
+/// What a factory, a resolver or a provider says is for whoever asks.
+#[test]
+fn foreign_text_is_in_no_debug_and_no_display() {
+    const MARKER: &str = "hunter2";
+    let foreign = || io::Error::other(MARKER);
+    for error in [
+        lookup(PacFailureCause::Discovery(WpadFailure::Hostname(foreign()))),
+        Error::ProxyTlsSetup(foreign()),
+        Error::OriginTlsSetup(foreign()),
+        Error::OriginTls(foreign()),
+        Error::ProxyTls {
+            source: foreign(),
+            fault: ProxyTlsFault::Handshake,
+        },
+        Error::Io(foreign()),
+        Error::Dial {
+            target: DialTarget::Proxy,
+            step: DialStep::Connect,
+            source: DialError::Local(foreign()),
+        },
+        Error::LoginProvider(foreign().into()),
+        Error::LoginDenied(foreign().into()),
+        Error::NotReady(foreign()),
+        Error::SystemRead(std::sync::Arc::new(Error::SettingsProgram {
+            program: SettingsHelper::Nmcli,
+            cause: SettingsProgramFailure::Spawn(foreign()),
+        })),
+        Error::KdeSettings(FileFailure::Read(foreign())),
+        lookup(PacFailureCause::Discovery(WpadFailure::Lease(
+            SettingsProgramFailure::Wait(foreign()),
+        ))),
+        lookup(PacFailureCause::Discovery(WpadFailure::Lease(
+            SettingsProgramFailure::Reaped(foreign()),
+        ))),
+        lookup(PacFailureCause::Discovery(WpadFailure::Domain {
+            file: Some(HostFile::ResolvConf),
+            cause: FileFailure::Open(foreign()),
+        })),
+        lookup(PacFailureCause::Fetch(PacFetchFailure::File(
+            FileFailure::Worker(WorkerFailure::Start(foreign())),
+        ))),
+        Error::MacOsSettings(MacOsSettingsFailure::Worker(
+            WorkerFailure::Start(foreign()),
+        )),
+        Error::Script(ScriptFailure::WorkerStart(foreign())),
+        lookup(PacFailureCause::Evaluate(ScriptFailure::WorkerStart(
+            foreign(),
+        ))),
+        lookup(PacFailureCause::Native(NativePacFailure::Worker(
+            WorkerFailure::Start(foreign()),
+        ))),
+    ] {
+        let shown = format!("{error:?} {error:#?} {error}");
+        assert!(!shown.contains(MARKER), "{shown}");
+        assert!(std::error::Error::source(&error).is_some());
+        let wrapped = io::Error::from(error);
+        assert!(!format!("{wrapped:?}").contains(MARKER));
+    }
+    let known = Error::OriginTls(io::Error::other(straumr_tls::tls::Error::BadRecordMac));
+    assert_eq!(
+        known.tls(),
+        Some((TlsPeer::Origin, &straumr_tls::tls::Error::BadRecordMac))
+    );
+    assert!(format!("{known:?}").contains("BadRecordMac"));
+    let unowned = Error::Io(io::Error::other(straumr_tls::tls::Error::BadRecordMac));
+    assert_eq!(unowned.tls(), None);
+}
+
+/// What the system said of a thread that it refused is at the end of the chain.
+#[test]
+fn a_refused_thread_keeps_its_cause() {
+    let refused = || io::Error::other("no thread");
+    let worker = || WorkerFailure::Start(refused());
+    let native = || NativePacFailure::Worker(worker());
+    for error in [
+        Error::KdeSettings(FileFailure::Worker(worker())),
+        Error::MacOsSettings(MacOsSettingsFailure::Worker(worker())),
+        Error::SettingsProgram {
+            program: SettingsHelper::Gsettings,
+            cause: SettingsProgramFailure::Worker(worker()),
+        },
+        Error::Script(ScriptFailure::WorkerStart(refused())),
+        lookup(PacFailureCause::Evaluate(ScriptFailure::WorkerStart(
+            refused(),
+        ))),
+        lookup(PacFailureCause::Native(native())),
+        lookup(PacFailureCause::Unreachable(PacUnreachable::Native(
+            native(),
+        ))),
+    ] {
+        let mut last: &(dyn std::error::Error + 'static) = &error;
+        while let Some(source) = last.source() {
+            last = source;
+        }
+        let system = last.downcast_ref::<io::Error>();
+        let said = system.map(ToString::to_string);
+        assert_eq!(said.as_deref(), Some("no thread"), "{error:?}");
+    }
+}
+
+/// Each of them stands behind a name or a colon, and all are one sentence.
+#[test]
+fn a_failure_of_a_worker_reads_well_wherever_it_is() {
+    let domain = |why| {
+        lookup(PacFailureCause::Discovery(WpadFailure::Domain {
+            file: Some(HostFile::ResolvConf),
+            cause: FileFailure::Worker(why),
+        }))
+    };
+    let chain = |error: &Error| {
+        let cause = std::error::Error::source(error).unwrap();
+        cause.to_string()
+    };
+    assert_eq!(
+        chain(&domain(WorkerFailure::Capacity)),
+        "discovery: the domain of this host cannot be read (/etc/resolv.conf got no turn, \
+             as too many others are not over)"
+    );
+    let stopped = Error::KdeSettings(FileFailure::Worker(WorkerFailure::Stopped));
+    assert_eq!(
+        stopped.to_string(),
+        "kioslaverc: was broken off, as its thread is gone"
+    );
+    let native = lookup(PacFailureCause::Native(NativePacFailure::Worker(
+        WorkerFailure::Start(io::ErrorKind::WouldBlock.into()),
+    )));
+    assert_eq!(
+        chain(&native),
+        "the CFNetwork evaluation got no turn, as there was no thread for it"
+    );
+}
+
+/// Whoever prints the chain reads nothing twice.
+#[test]
+fn a_message_does_not_repeat_its_source() {
+    use straumr_http_core::PeerError;
+    for error in [
+        Error::InvalidConnect(UsageError::ReservedHeader),
+        Error::Protocol(ProxyViolation::HttpResponse(PeerError::InvalidStatus)),
+        Error::SystemRead(std::sync::Arc::new(Error::WinHttpSettings(5))),
+        Error::KdeSettings(FileFailure::Read(io::ErrorKind::TimedOut.into())),
+        Error::Entropy(straumr_crypto::rng::RngError::Unavailable),
+        lookup(PacFailureCause::Unreachable(PacUnreachable::Native(
+            NativePacFailure::WinHttp(12180),
+        ))),
+        lookup(PacFailureCause::Discovery(WpadFailure::Lease(
+            SettingsProgramFailure::Spawn(io::ErrorKind::PermissionDenied.into()),
+        ))),
+        lookup(PacFailureCause::Discovery(WpadFailure::Domain {
+            file: Some(HostFile::EtcHostname),
+            cause: FileFailure::Read(io::ErrorKind::TimedOut.into()),
+        })),
+        #[cfg(feature = "pac")]
+        lookup(PacFailureCause::Fetch(PacFetchFailure::Http(
+            straumr_http::Error::from_dial(
+                straumr_http::ConnectStage::Dial,
+                DialError::Local(io::ErrorKind::AddrInUse.into()),
+            ),
+        ))),
+        Error::Io(io::ErrorKind::BrokenPipe.into()),
+        Error::Script(ScriptFailure::WorkerStart(io::ErrorKind::WouldBlock.into())),
+        lookup(PacFailureCause::Native(NativePacFailure::Worker(
+            WorkerFailure::Start(io::ErrorKind::WouldBlock.into()),
+        ))),
+    ] {
+        let mut link: &dyn std::error::Error = &error;
+        while let Some(source) = link.source() {
+            let (this, below) = (link.to_string(), source.to_string());
+            assert!(!this.contains(&below), "{this} / {below}");
+            link = source;
+        }
+    }
+}

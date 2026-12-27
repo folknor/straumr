@@ -133,7 +133,7 @@ impl fmt::Display for HpackError {
     }
 }
 
-impl std::error::Error for HpackError {}
+impl std::error::Error for HpackError where Self: Send + Sync + 'static {}
 
 /// One field: a name, a value, and whether it must never be put in a
 /// dynamic table (the never-indexed representation, RFC 7541 section

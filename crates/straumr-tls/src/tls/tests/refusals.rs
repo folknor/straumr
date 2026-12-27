@@ -151,7 +151,7 @@ fn a_signature_outside_the_policy_names_the_algorithm() {
     let v = ProtocolVersion::TLSv1_2;
     // The server has an RSA key, so that it can sign under both policies.
     let rsa = crate::test_util::rsa_test_key_a().to_pkcs1_der();
-    let rsa = straumr_crypto::rsa::BoxedRsaPrivateKey::from_pkcs1_der(&rsa).unwrap();
+    let rsa = straumr_crypto::rsa::RsaPrivateKey::from_pkcs1_der(&rsa).unwrap();
     let leaf = self_signed(&CertSigner::Rsa(&rsa), &validity());
     let server = || server_builder(v, v, vec![leaf.clone()], SigningKey::Rsa(rsa.clone()));
     let p384 = SignaturePolicy::empty()
@@ -538,9 +538,7 @@ fn an_unknown_issuer_of_a_platform_is_made_out_as_self_signed() {
 fn a_leaf_with_a_key_that_is_no_use_is_refused_for_the_key() {
     use straumr_crypto::der::{encode_bit_string, encode_oid, encode_sequence};
     let ends = Ends::new();
-    let agreement = AnyPublicKey::X25519(straumr_crypto::ec::x25519::X25519PublicKey::from_bytes(
-        [9; 32],
-    ));
+    let agreement = AnyPublicKey::X25519(straumr_crypto::ec::X25519PublicKey::from_bytes([9; 32]));
     let unknown = encode_sequence(
         &[
             encode_sequence(&encode_oid(straumr_crypto::oid!(1, 2, 3, 4))),

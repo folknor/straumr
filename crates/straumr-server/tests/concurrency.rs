@@ -380,7 +380,7 @@ fn an_async_handler_that_never_ends_goes_with_its_connection() {
         server.admission.drain_timeout = SHORT;
         server.worker_idle_timeout = Duration::from_millis(20);
         if end == End::Time {
-            server.config.transport.connection_timeout = Some(SHORT);
+            server.config.transport.connection_timeout = SHORT;
         }
         let server = Running::start(server);
         let start = Instant::now();

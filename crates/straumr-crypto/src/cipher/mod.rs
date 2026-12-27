@@ -161,7 +161,7 @@ impl core::fmt::Display for AeadError {
     }
 }
 
-impl core::error::Error for AeadError {}
+impl core::error::Error for AeadError where Self: Send + Sync + 'static {}
 
 impl From<TagMismatch> for AeadError {
     fn from(_: TagMismatch) -> Self {

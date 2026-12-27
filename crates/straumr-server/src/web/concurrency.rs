@@ -48,7 +48,10 @@ struct Shared {
     /// How many may wait. None do if there is no time or no place to wait for.
     queue: usize,
     timeout: Duration,
-    /// Where the keeper runs. It has no place under any limit.
+    /// Where the keeper runs. It has no place under any limit. Outside of tests these are
+    /// those of the process, and that is no setting: there is one keeper at most for each limit,
+    /// it runs nothing of the application's, and the limit can be that of several servers, none
+    /// of whose threads would be the right ones.
     threads: Threads,
     line: Lock<Line>,
     /// For the keeper: nobody waits any more.
@@ -366,6 +369,11 @@ impl Future for Turn<'_> {
                 Some(Outcome::Granted) => Poll::Ready(Ok(self.granted())),
                 Some(Outcome::Late) => Poll::Ready(Err(NoPlace::TimedOut)),
                 None => {
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "whoever takes a waiter off the line settles it under the \
+                                  same lock, and a wait that nobody ends is worse than a panic"
+                    )]
                     let waiter = line.waiting.get_mut(&id).expect("neither settled nor gone");
                     std::mem::swap(&mut waiter.waker, &mut waker);
                     Poll::Pending
@@ -378,9 +386,12 @@ impl Future for Turn<'_> {
         } else if self.is_refused(&line) {
             Poll::Ready(Err(NoPlace::Full))
         } else {
-            // Install the keeper and its first waiter under the same lock.
-            if !line.kept && shared.timeout != Duration::MAX {
-                let thread = match reservation.take().expect("reserved for a timed wait") {
+            // Install the keeper and its first waiter under the same lock. A
+            // thread was reserved if the wait is timed and had none.
+            if !line.kept
+                && let Some(reserved) = reservation.take()
+            {
+                let thread = match reserved {
                     Ok(thread) => thread,
                     Err(error) => {
                         shared.tell(line, wakes);
@@ -461,7 +472,10 @@ impl fmt::Display for NoPlace {
         })
     }
 }
-impl std::error::Error for NoPlace {
+impl std::error::Error for NoPlace
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::NoThread(error) => Some(&**error),

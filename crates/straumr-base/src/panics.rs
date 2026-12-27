@@ -4,7 +4,14 @@
 //! another panic that ends the process, and behind a `catch_unwind` it is one that nobody
 //! expects any more. So a payload goes on to somebody, or it is dropped here.
 //!
+//! What is somebody else's can do anything as it runs or is dropped, also come back for a lock.
+//! So nothing is to be cloned, woken or dropped here with a lock held. [`CallerWaker::new`],
+//! [`wake`], [`wake_all`], [`discard`], [`QuietWaker`] and the drop of a [`Contained`] ask
+//! [`nothing_locked`]. To put something into one of these types, or to clone an `Arc` in one, runs
+//! no code of others.
+//!
 //! If a panic hook tells of a panic, it has by the time it is stopped here.
+use crate::nothing_locked;
 use std::{
     mem,
     ops::{Deref, DerefMut},
@@ -26,21 +33,53 @@ pub fn contain(work: impl FnOnce()) {
 
 /// Drop what is somebody else's, such as a waker, a reader or the payload of a panic.
 pub fn discard<T>(value: T) {
+    nothing_locked();
     contain(|| drop(value));
 }
 
-/// A waker is somebody else's code, and its panic is not for whoever happens to wake it.
-///
-/// `Waker::wake` would drop what it wakes while it unwinds, and if that panics too the process
-/// ends. So the waker outlives the call, and its drop stays here by itself.
-pub fn wake(waker: Waker) {
-    let waker = Contained::new(waker);
-    contain(|| waker.wake_by_ref());
+/// The waker of a task of somebody else's, to be kept until there is something to wake it for.
+/// All that can be done with one is the code of others, as cloning it is and dropping it.
+pub struct CallerWaker(Contained<Waker>);
+
+impl CallerWaker {
+    pub fn new(waker: &Waker) -> Self {
+        nothing_locked();
+        waker.clone().into()
+    }
+
+    /// This one compares two pointers, and can be asked with a lock held.
+    pub fn will_wake(&self, waker: &Waker) -> bool {
+        self.0.will_wake(waker)
+    }
+
+    /// Its panic is not for whoever happens to wake it.
+    ///
+    /// `Waker::wake` would drop what it wakes while it unwinds, and if that panics too the process
+    /// ends. So the waker outlives the call, and its drop stays here by itself.
+    pub fn wake(self) {
+        nothing_locked();
+        contain(|| self.0.wake_by_ref());
+    }
+}
+
+impl From<Waker> for CallerWaker {
+    fn from(waker: Waker) -> Self {
+        Self(Contained::new(waker))
+    }
+}
+
+/// As [`CallerWaker::wake`].
+pub fn wake(waker: impl Into<CallerWaker>) {
+    nothing_locked();
+    waker.into().wake();
 }
 
 /// Wake all of them, as [`wake`] does.
-pub fn wake_all(wakers: impl IntoIterator<Item = Waker>) {
-    wakers.into_iter().for_each(wake);
+pub fn wake_all(wakers: impl IntoIterator<Item: Into<CallerWaker>>) {
+    nothing_locked();
+    for waker in wakers {
+        wake(waker);
+    }
 }
 
 /// The waker of a task for those who would not outlive its panic: code of others that calls it,
@@ -57,6 +96,7 @@ impl Wake for Quiet {
         self.wake_by_ref();
     }
     fn wake_by_ref(self: &Arc<Self>) {
+        nothing_locked();
         contain(|| self.0.wake_by_ref());
     }
 }
@@ -67,6 +107,7 @@ impl QuietWaker {
     }
 
     pub fn of(&mut self, waker: &Waker) -> &Waker {
+        nothing_locked();
         let last = self.0.take();
         let kept = last.filter(|(of, _)| of.0.will_wake(waker));
         let (_, quiet) = self.0.insert(kept.unwrap_or_else(|| {
@@ -237,7 +278,7 @@ mod tests {
             }
         }
         let counts = Arc::new(Counts(AtomicUsize::new(0)));
-        wake_all((0..3).map(|_| Arc::clone(&counts).into()));
+        wake_all((0..3).map(|_| Waker::from(Arc::clone(&counts))));
         assert_eq!(counts.0.load(Ordering::Relaxed), 3);
     }
 

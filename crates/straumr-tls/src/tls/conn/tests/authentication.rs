@@ -106,7 +106,7 @@ fn stapled_crl_no_revocation() {
     let (mut server_config, root_der, _leaf_der) = ca_signed_p384_leaf();
     let ca_name = DistinguishedName::common_name("Stapling Test CA");
     // Empty CRL.
-    let signer_key = BoxedRsaPrivateKey::from_pkcs1_der(&rsa_test_key_a().to_pkcs1_der()).unwrap();
+    let signer_key = RsaPrivateKey::from_pkcs1_der(&rsa_test_key_a().to_pkcs1_der()).unwrap();
     let signer = CertSigner::Rsa(&signer_key);
     let crl = CrlBuilder::new(
         &ca_name,
@@ -144,7 +144,7 @@ fn stapled_crl_revokes_leaf() {
     let (mut server_config, root_der, _leaf_der) = ca_signed_p384_leaf();
     let ca_name = DistinguishedName::common_name("Stapling Test CA");
     // Revoke the leaf's serial (7).
-    let signer_key = BoxedRsaPrivateKey::from_pkcs1_der(&rsa_test_key_a().to_pkcs1_der()).unwrap();
+    let signer_key = RsaPrivateKey::from_pkcs1_der(&rsa_test_key_a().to_pkcs1_der()).unwrap();
     let signer = CertSigner::Rsa(&signer_key);
     let mut b = CrlBuilder::new(
         &ca_name,
@@ -203,7 +203,7 @@ fn stapled_crl_skipped_when_verification_disabled() {
     use crate::x509::{CrlBuilder, DistinguishedName};
     let (mut server_config, _root_der, _leaf_der) = ca_signed_p384_leaf();
     let ca_name = DistinguishedName::common_name("Stapling Test CA");
-    let signer_key = BoxedRsaPrivateKey::from_pkcs1_der(&rsa_test_key_a().to_pkcs1_der()).unwrap();
+    let signer_key = RsaPrivateKey::from_pkcs1_der(&rsa_test_key_a().to_pkcs1_der()).unwrap();
     let signer = CertSigner::Rsa(&signer_key);
     let mut b = CrlBuilder::new(
         &ca_name,
@@ -280,8 +280,7 @@ fn a_crl_request_with_a_body_is_refused_only_by_a_stapling_server() {
 fn stapled_ocsp_good() {
     use crate::x509::OcspResponseBuilder;
     let (mut server_config, root_der, leaf_der) = ca_signed_p384_leaf();
-    let ca_signer_key =
-        BoxedRsaPrivateKey::from_pkcs1_der(&rsa_test_key_a().to_pkcs1_der()).unwrap();
+    let ca_signer_key = RsaPrivateKey::from_pkcs1_der(&rsa_test_key_a().to_pkcs1_der()).unwrap();
     let ca_signer = CertSigner::Rsa(&ca_signer_key);
     let leaf = Certificate::from_der(leaf_der).unwrap();
     let root = Certificate::from_der(root_der.clone()).unwrap();
@@ -322,8 +321,7 @@ fn stapled_ocsp_good() {
 fn stapled_ocsp_revoked() {
     use crate::x509::OcspResponseBuilder;
     let (mut server_config, root_der, leaf_der) = ca_signed_p384_leaf();
-    let ca_signer_key =
-        BoxedRsaPrivateKey::from_pkcs1_der(&rsa_test_key_a().to_pkcs1_der()).unwrap();
+    let ca_signer_key = RsaPrivateKey::from_pkcs1_der(&rsa_test_key_a().to_pkcs1_der()).unwrap();
     let ca_signer = CertSigner::Rsa(&ca_signer_key);
     let leaf = Certificate::from_der(leaf_der).unwrap();
     let root = Certificate::from_der(root_der.clone()).unwrap();
@@ -362,8 +360,7 @@ fn stapled_ocsp_revoked() {
 fn stapled_ocsp_expired_rejected() {
     use crate::x509::OcspResponseBuilder;
     let (mut server_config, root_der, leaf_der) = ca_signed_p384_leaf();
-    let ca_signer_key =
-        BoxedRsaPrivateKey::from_pkcs1_der(&rsa_test_key_a().to_pkcs1_der()).unwrap();
+    let ca_signer_key = RsaPrivateKey::from_pkcs1_der(&rsa_test_key_a().to_pkcs1_der()).unwrap();
     let ca_signer = CertSigner::Rsa(&ca_signer_key);
     let leaf = Certificate::from_der(leaf_der).unwrap();
     let root = Certificate::from_der(root_der.clone()).unwrap();
@@ -408,7 +405,7 @@ fn stapled_ocsp_expired_rejected() {
 #[test]
 fn rsa_pss_spki_server12_signs_rsa_pss_pss() {
     let key = rsa_test_key_a();
-    let boxed = BoxedRsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
+    let boxed = RsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
     let name = DistinguishedName::common_name("loopback.example");
     let validity = Validity::new(
         Time::utc(2024, 1, 1, 0, 0, 0),
@@ -440,8 +437,7 @@ fn rsa_pss_spki_server12_signs_rsa_pss_pss() {
 fn tls12_stapled_ocsp_good() {
     use crate::x509::OcspResponseBuilder;
     let (mut server_config, root_der, leaf_der) = ca_signed_ecdsa_leaf_12();
-    let ca_signer_key =
-        BoxedRsaPrivateKey::from_pkcs1_der(&rsa_test_key_a().to_pkcs1_der()).unwrap();
+    let ca_signer_key = RsaPrivateKey::from_pkcs1_der(&rsa_test_key_a().to_pkcs1_der()).unwrap();
     let ca_signer = CertSigner::Rsa(&ca_signer_key);
     let leaf = Certificate::from_der(leaf_der).unwrap();
     let root = Certificate::from_der(root_der.clone()).unwrap();
@@ -482,8 +478,7 @@ fn tls12_stapled_ocsp_good() {
 fn tls12_stapled_ocsp_revoked() {
     use crate::x509::OcspResponseBuilder;
     let (mut server_config, root_der, leaf_der) = ca_signed_ecdsa_leaf_12();
-    let ca_signer_key =
-        BoxedRsaPrivateKey::from_pkcs1_der(&rsa_test_key_a().to_pkcs1_der()).unwrap();
+    let ca_signer_key = RsaPrivateKey::from_pkcs1_der(&rsa_test_key_a().to_pkcs1_der()).unwrap();
     let ca_signer = CertSigner::Rsa(&ca_signer_key);
     let leaf = Certificate::from_der(leaf_der).unwrap();
     let root = Certificate::from_der(root_der.clone()).unwrap();
@@ -579,7 +574,7 @@ fn client12_before_the_flight(
 ) -> (ClientConnection12, Vec<Vec<u8>>) {
     let (mut server_config, root_der, leaf_der) = ca_signed_ecdsa_leaf_12();
     if staple != Staple12::Unannounced {
-        let ca_key = BoxedRsaPrivateKey::from_pkcs1_der(&rsa_test_key_a().to_pkcs1_der()).unwrap();
+        let ca_key = RsaPrivateKey::from_pkcs1_der(&rsa_test_key_a().to_pkcs1_der()).unwrap();
         let der = crate::x509::OcspResponseBuilder::good(
             &Certificate::from_der(leaf_der).unwrap(),
             &Certificate::from_der(root_der.clone()).unwrap(),
@@ -706,7 +701,7 @@ fn tls12_key_that_does_not_fit_the_suite_never_reaches_the_verifier() {
     let suite = 5 + 4 + 2 + 32 + 1 + usize::from(hello[5 + 4 + 2 + 32]);
     hello[suite..suite + 2].copy_from_slice(
         &CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
-            .0
+            .codepoint()
             .to_be_bytes(),
     );
     client.read_tls(&records.concat());
@@ -723,7 +718,7 @@ fn tls12_key_that_does_not_fit_the_suite_never_reaches_the_verifier() {
 fn rsa_pss_server(hash: Option<straumr_crypto::hash::HashId>) -> (ServerConfig, Vec<u8>) {
     use straumr_crypto::keys::{AnyPublicKey, PssRestriction};
     let key = rsa_test_key_a();
-    let boxed = BoxedRsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
+    let boxed = RsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
     let name = DistinguishedName::common_name("loopback.example");
     let validity = Validity::new(
         Time::utc(2024, 1, 1, 0, 0, 0),
@@ -775,7 +770,7 @@ fn ca_signed_p384_leaf() -> (ServerConfig, Vec<u8>, Vec<u8>) {
 
     let leaf_key = crate::test_util::p384_key(b"stapling-leaf");
     let leaf = Certificate::issue_general(
-        &CertSigner::Rsa(&BoxedRsaPrivateKey::from_pkcs1_der(&ca_key.to_pkcs1_der()).unwrap()),
+        &CertSigner::Rsa(&RsaPrivateKey::from_pkcs1_der(&ca_key.to_pkcs1_der()).unwrap()),
         &ca_name,
         &DistinguishedName::common_name("loopback.example"),
         &straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf_key.public_key()),
@@ -807,9 +802,9 @@ fn ca_signed_ecdsa_leaf_12() -> (ServerConfig12, Vec<u8>, Vec<u8>) {
     let root = Certificate::self_signed(&ca_key, &ca_name, &validity, 1, true).unwrap();
 
     let mut rng = crate::test_util::drbg(b"stapling12-leaf", b"nonce");
-    let leaf_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+    let leaf_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let leaf = Certificate::issue_general(
-        &CertSigner::Rsa(&BoxedRsaPrivateKey::from_pkcs1_der(&ca_key.to_pkcs1_der()).unwrap()),
+        &CertSigner::Rsa(&RsaPrivateKey::from_pkcs1_der(&ca_key.to_pkcs1_der()).unwrap()),
         &ca_name,
         &DistinguishedName::common_name("loopback.example"),
         &straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf_key.public_key()),

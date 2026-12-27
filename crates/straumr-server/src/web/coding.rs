@@ -5,8 +5,8 @@ fn quality(s: &str) -> Option<u16> {
     if f.len() > 3 || !f.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let n = f.bytes().fold(0u16, |v, b| v * 10 + u16::from(b - b'0'))
-        * 10u16.pow(3 - u32::try_from(f.len()).expect("quality fraction has at most three digits"));
+    let digits = f.bytes().chain(std::iter::repeat(b'0')).take(3);
+    let n = digits.fold(0u16, |v, b| v * 10 + u16::from(b - b'0'));
     match whole {
         "1" if n == 0 => Some(1000),
         "0" => Some(n),
@@ -62,7 +62,7 @@ fn weights(h: &RequestHead<'_>) -> [u16; ContentCoding::ALL.len()] {
             return [0; ContentCoding::ALL.len()];
         };
         let mut p = part.split(';');
-        let coding = p.next().unwrap().trim_ascii();
+        let coding = p.next().unwrap_or_default().trim_ascii();
         let q = match p.next() {
             None => 1000,
             Some(v) => v

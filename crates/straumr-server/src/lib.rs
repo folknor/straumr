@@ -77,6 +77,8 @@ pub use failure::{
 };
 mod setting;
 pub use setting::InvalidSetting;
+mod stop;
+pub use stop::{StopSource, StopToken, Stopped};
 /// The HTTP/2 engine, for the limits of [`web::Http2`] and the reasons in an
 /// [`Http2Error`].
 #[cfg(feature = "web")]
@@ -95,39 +97,18 @@ const _: () = {
     assert::<blocking::Server>();
     assert::<blocking::Config>();
     assert::<blocking::ShutdownHandle>();
-    assert::<blocking::StopToken>();
-
-    // An error goes to whoever reports it, on whatever thread.
-    const fn error<T: std::error::Error + Send + Sync + 'static>() {}
-    error::<BodyError>();
-    error::<Cancelled>();
-    error::<ConnectionError>();
-    error::<ContentError>();
-    error::<HandoffRefused>();
-    error::<InvalidSetting>();
-    error::<ListenerError>();
-    error::<blocking::BufferedFinalRequired>();
-    error::<router::MountError>();
-    error::<router::RouteError>();
+    assert::<StopSource>();
+    assert::<StopToken>();
+    assert::<Stopped>();
     assert::<ListenerEvent>();
     assert::<EventSink>();
     #[cfg(feature = "web")]
     {
         assert::<web::Concurrency>();
         assert::<web::Place>();
-        error::<Http2Error>();
-        error::<web::NoPlace>();
-        error::<web::NoValue>();
-        error::<web::NoWorker>();
-        error::<web::Refusal>();
-        error::<web::forwarded::WalkError>();
-        #[cfg(feature = "extract")]
-        error::<web::extract::PathError>();
     }
     #[cfg(feature = "tls")]
     {
-        error::<tls::IdentityError>();
-        error::<tls::ReplaceError>();
         assert::<tls::Snapshot>();
     }
 };
@@ -182,7 +163,7 @@ pub struct TransportConfig {
     /// handlers and upgrades. Application code on a thread cannot be
     /// interrupted. It finds out when it next uses the connection. If that is
     /// the connection's own thread, the slot stays taken until it returns.
-    pub connection_timeout: Option<Duration>,
+    pub connection_timeout: Duration,
     /// Time between cancellation checks on interruptible blocking reads,
     /// capped at one day. A TLS read may also have to send a record.
     /// Cutting that write short at a slice boundary would lose the stream,
@@ -207,8 +188,8 @@ impl Default for TransportConfig {
     fn default() -> Self {
         Self {
             clocks: Clocks::default(),
-            connection_timeout: None,
-            read_slice: NonZeroDuration::new(Duration::from_millis(100)).unwrap(),
+            connection_timeout: Duration::MAX,
+            read_slice: NonZeroDuration::new(straumr_time::SAMPLE).unwrap(),
             write_timeout: DEFAULT_WRITE_TIMEOUT,
             linger_timeout: DEFAULT_LINGER_TIMEOUT,
             linger_bytes: DEFAULT_LINGER_BYTES,
@@ -321,6 +302,7 @@ pub struct HeadTimeouts {
     /// Separate budget for the first byte between requests. With `None`,
     /// the head budget also covers the wait for that byte. An empty line, as
     /// old clients send after a request, is not one and extends nothing.
+    // None means: the head budget
     pub idle: Option<Duration>,
 }
 impl Default for HeadTimeouts {
@@ -333,21 +315,30 @@ impl Default for HeadTimeouts {
 }
 
 /// Kernel TCP timers for accepted connections. Unix sockets ignore these options.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct TcpOptions {
-    /// Enable keepalive after this much idle time. `None` and
-    /// [`Duration::MAX`] keep the socket default. Rounded up to a positive
+    /// Enable keepalive after this much idle time. [`Duration::MAX`] leaves
+    /// the setting of the system as it is. Rounded up to a positive
     /// whole second on Unix or millisecond on Windows, and down to 32767
     /// seconds, a little over nine hours, since Linux takes no more. The
     /// interval between probes is the system default on Unix and one second
     /// on Windows.
-    pub keepalive: Option<Duration>,
+    pub keepalive: Duration,
     /// On Linux and Android, bound unacknowledged data using the larger of this floor
     /// and the HTTP write timeout, or 24 days, the longest the kernel takes,
-    /// if that is longer or there is none. `None` and [`Duration::MAX`] keep
+    /// if that is longer or there is none. [`Duration::MAX`] keeps
     /// the kernel default, which gives up after a quarter of an hour or so.
     /// A configured bound rounds up to at least one millisecond.
-    pub user_timeout_floor: Option<Duration>,
+    pub user_timeout_floor: Duration,
+}
+/// Both are left to the system.
+impl Default for TcpOptions {
+    fn default() -> Self {
+        Self {
+            keepalive: Duration::MAX,
+            user_timeout_floor: Duration::MAX,
+        }
+    }
 }
 impl TcpOptions {
     /// The defaults of `web::Config`, for both of its servers. A client that is
@@ -356,8 +347,8 @@ impl TcpOptions {
     /// goes by, leaves both to the system.
     #[cfg(feature = "web")]
     pub(crate) const WEB: Self = Self {
-        keepalive: Some(straumr_time::tcp::DEFAULT_TCP_KEEPALIVE),
-        user_timeout_floor: Some(Duration::from_secs(90)),
+        keepalive: straumr_time::tcp::DEFAULT_TCP_KEEPALIVE,
+        user_timeout_floor: Duration::from_secs(90),
     };
 
     /// What is capped or ignored here is no diagnostic. The floor is on by default
@@ -379,7 +370,7 @@ impl TcpOptions {
         socket.set_tcp_nodelay(true)?;
         straumr_time::tcp::Keepalive::new(self.keepalive).apply(socket)?;
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        if let Some(floor) = self.user_timeout_floor.and_then(straumr_time::limit) {
+        if let Some(floor) = straumr_time::limit(self.user_timeout_floor) {
             // A signed count of milliseconds, where zero is the default.
             const LONGEST: Duration = Duration::from_millis(i32::MAX as u64);
             let bound = socket_timer(floor.max(write_timeout), Duration::from_millis(1));
@@ -415,21 +406,20 @@ fn tcp_timers_take_every_budget() {
     let ms = Duration::from_millis;
     let longest = ms(i32::MAX as u64);
     for (floor, write, set) in [
-        (None, ms(5), None),
-        (Some(Duration::MAX), ms(5), None),
-        (Some(ms(9)), ms(5), Some(ms(9))),
-        (Some(ms(5)), ms(9), Some(ms(9))),
-        (Some(ms(5)), Duration::from_micros(9100), Some(ms(10))),
-        (Some(Duration::ZERO), Duration::ZERO, Some(ms(1))),
-        (Some(Duration::ZERO), Duration::from_nanos(1), Some(ms(1))),
-        (Some(ms(5)), longest + ms(1), Some(longest)),
-        (Some(ms(5)), Duration::MAX, Some(longest)),
+        (Duration::MAX, ms(5), None),
+        (ms(9), ms(5), Some(ms(9))),
+        (ms(5), ms(9), Some(ms(9))),
+        (ms(5), Duration::from_micros(9100), Some(ms(10))),
+        (Duration::ZERO, Duration::ZERO, Some(ms(1))),
+        (Duration::ZERO, Duration::from_nanos(1), Some(ms(1))),
+        (ms(5), longest + ms(1), Some(longest)),
+        (ms(5), Duration::MAX, Some(longest)),
     ] {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let socket = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let socket = socket2::SockRef::from(&socket);
         let options = TcpOptions {
-            keepalive: Some(Duration::MAX),
+            keepalive: Duration::MAX,
             user_timeout_floor: floor,
         };
         options.apply(&socket, write).unwrap();
@@ -459,7 +449,7 @@ fn tcp_keepalive_rounds_up_to_what_the_kernel_takes() {
         (u64::MAX, 32_767),
     ] {
         TcpOptions {
-            keepalive: Some(Duration::from_millis(millis)),
+            keepalive: Duration::from_millis(millis),
             ..TcpOptions::default()
         }
         .apply(&socket, DEFAULT_WRITE_TIMEOUT)

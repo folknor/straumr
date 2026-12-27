@@ -15,24 +15,12 @@
 //! nonce is the static IV XORed with the big-endian record sequence number
 //! (RFC 8446 §5.3).
 
-use super::schedule::{HashAlg, Secret, traffic_key_iv};
-use super::suite::AeadAlg;
+use super::schedule::TrafficSecret;
 use crate::tls::codec::{RECORD_HEADER_LEN, RecordHeader, encode_header};
-use crate::tls::limits::{Bound, MAX_READ_KEY_RECORDS, write_key_records};
+use crate::tls::limits::{Bound, MAX_READ_KEY_RECORDS};
 use crate::tls::{ContentType, Error, InternalFault, RecordRule};
 use alloc::vec::Vec;
 use straumr_crypto::cipher::{Aead, AeadTag, Nonce96};
-
-/// Write-side record count at which the engines initiate a `KeyUpdate`.
-///
-/// This is a rekey *cadence*, the same for every suite, not a safety bound:
-/// the hard per-key ceiling is the AEAD's own
-/// [`AeadAlg::max_tls_write_records_per_key`] (2^24.5 for AES-GCM, the
-/// sequence wrap for ChaCha20-Poly1305), and a `KeyUpdate` is cheap, so
-/// rotating well before it costs nothing. It is not derived from the
-/// ceiling, which would move ChaCha20-Poly1305's rotation out to sequence
-/// exhaustion.
-pub(crate) const KEY_UPDATE_SOFT_LIMIT: u64 = (1 << 23) - (1 << 16);
 
 /// Authentication-tag length of every TLS 1.3 AEAD this crate negotiates
 /// (AES-GCM and ChaCha20-Poly1305 both use 16-byte tags).
@@ -45,7 +33,7 @@ pub(crate) struct RecordCrypter {
     iv: [u8; 12],
     seq: u64,
     /// The write-side per-key ceiling for this AEAD
-    /// ([`AeadAlg::max_tls_write_records_per_key`]).
+    /// ([`AeadAlg::write_records_per_key`](super::suite::AeadAlg::write_records_per_key)).
     max_write: Bound<u64>,
     #[cfg(test)]
     fail_seals: bool,
@@ -55,14 +43,14 @@ impl RecordCrypter {
     /// Derives the write/read key and IV from a traffic secret (RFC 8446 §7.3)
     /// and starts the sequence counter at zero. The raw key is wiped after
     /// cipher construction and the static IV is wiped on teardown.
-    pub(crate) fn new(hash: HashAlg, alg: AeadAlg, secret: &Secret) -> Self {
-        let (key, iv) = traffic_key_iv(hash, secret, alg);
+    pub(super) fn new(secret: &TrafficSecret) -> Self {
+        let (key, iv) = secret.key_iv();
         let aead = Aead::new(&key);
         RecordCrypter {
             aead,
-            iv,
+            iv: *iv,
             seq: 0,
-            max_write: write_key_records(alg.max_tls_write_records_per_key()),
+            max_write: secret.aead().write_records_per_key(),
             #[cfg(test)]
             fail_seals: false,
         }
@@ -72,8 +60,7 @@ impl RecordCrypter {
     /// the 64-bit big-endian sequence number (right-aligned) - WITHOUT
     /// advancing the counter. Fails once the sequence
     /// number reaches `cap`: the write side passes the RFC 8446 §5.5 per-key
-    /// limit (the AEAD's [`AeadAlg::max_tls_write_records_per_key`],
-    /// "`KeyUpdate` first"), the read side the
+    /// limit of the AEAD ("`KeyUpdate` first"), the read side the
     /// wrap-around guard ([`MAX_READ_KEY_RECORDS`]).
     ///
     /// The read path deliberately peeks rather than consumes: a record that
@@ -100,7 +87,7 @@ impl RecordCrypter {
 
     /// The number of records already protected/accepted under this key. Used
     /// by the state machines to initiate a `KeyUpdate` once the rekey cadence
-    /// ([`KEY_UPDATE_SOFT_LIMIT`]) is reached, well before the suite's hard
+    /// ([`KEY_UPDATE_SOFT_LIMIT`](crate::tls::limits::KEY_UPDATE_SOFT_LIMIT)) is reached, well before the suite's hard
     /// per-key ceiling refuses every further
     /// `encrypt`.
     pub(crate) fn seq(&self) -> u64 {
@@ -223,7 +210,7 @@ impl RecordCrypter {
         self.seq += 1;
 
         // RFC 8446 §5.4 counts the type and all padding in the bound.
-        if buf.len() > usize::from(crate::tls::codec::extension::RECORD_SIZE_LIMIT_MAX) {
+        if buf.len() > usize::from(crate::tls::limits::MAX_RECORD_SIZE_LIMIT) {
             return Err(RecordRule::InnerPlaintextLength.into());
         }
 
@@ -253,8 +240,10 @@ impl Drop for RecordCrypter {
 
 #[cfg(test)]
 mod tests {
+    use super::super::suite::AeadAlg;
     use super::*;
     use crate::tls::TlsLimit;
+    use straumr_test_support::from_hex;
     use straumr_test_support::from_hex_vec;
 
     const WRITE_FULL: Error = Error::Limit(TlsLimit::WriteKeyRecords);
@@ -265,8 +254,8 @@ mod tests {
     #[test]
     fn a_record_that_is_not_built_leaves_no_trace() {
         use straumr_crypto::cipher::AeadError;
-        let secret = Secret::new(&[0x77; 32]);
-        let mut writer = RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, &secret);
+        let secret = TrafficSecret::aes128([0x77; 32]);
+        let mut writer = secret.crypter();
         let mut out = alloc::vec![1, 2, 3];
         let long = alloc::vec![0; crate::tls::codec::MAX_PLAINTEXT_FRAGMENT + 1];
         let ct = ContentType::ApplicationData;
@@ -295,8 +284,8 @@ mod tests {
     // RFC 8448 §3: the server's first encrypted handshake record (the flight
     // carrying EncryptedExtensions, Certificate, CertificateVerify, Finished),
     // protected under server_handshake_traffic_secret with AES-128-GCM-SHA256.
-    fn server_hs_secret() -> Secret {
-        Secret::new(&from_hex_vec(
+    fn server_hs_secret() -> TrafficSecret {
+        TrafficSecret::aes128(from_hex(
             "b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38",
         ))
     }
@@ -310,7 +299,7 @@ mod tests {
             "../../../testdata/rfc8448_server_flight_record.hex"
         ));
 
-        let mut c = RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, &server_hs_secret());
+        let mut c = server_hs_secret().crypter();
         let out = c.encrypt(ContentType::Handshake, &payload).unwrap();
         assert_eq!(out, record);
     }
@@ -324,7 +313,7 @@ mod tests {
             "../../../testdata/rfc8448_server_flight_record.hex"
         ));
 
-        let mut c = RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, &server_hs_secret());
+        let mut c = server_hs_secret().crypter();
         let header: RecordHeader = record[..RECORD_HEADER_LEN].try_into().unwrap();
         let (ct, content) = c.decrypt(&header, &record[RECORD_HEADER_LEN..]).unwrap();
         assert_eq!(ct, ContentType::Handshake);
@@ -339,7 +328,7 @@ mod tests {
         let mut bad = record.clone();
         *bad.last_mut().unwrap() ^= 0x01;
 
-        let mut c = RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, &server_hs_secret());
+        let mut c = server_hs_secret().crypter();
         let header: RecordHeader = bad[..RECORD_HEADER_LEN].try_into().unwrap();
         assert!(matches!(
             c.decrypt(&header, &bad[RECORD_HEADER_LEN..]),
@@ -349,8 +338,8 @@ mod tests {
 
     #[test]
     fn inner_plaintext_limit_includes_padding() {
-        let secret = Secret::new(&[0x77; 32]);
-        let (key, iv) = traffic_key_iv(HashAlg::Sha256, &secret, AeadAlg::Aes128Gcm);
+        let secret = TrafficSecret::aes128([0x77; 32]);
+        let (key, iv) = secret.key_iv();
         let aead = Aead::new(&key);
         for size in [16385, 16386] {
             let mut inner = alloc::vec![0;size];
@@ -359,9 +348,9 @@ mod tests {
             let [hi, lo] = u16::try_from(size + AEAD_TAG_LEN).unwrap().to_be_bytes();
             // Authenticate the received legacy version even when it differs from 0303.
             let header = [23, 3, 1, hi, lo];
-            let tag = aead.seal(Nonce96(iv), &header, &mut inner).unwrap();
+            let tag = aead.seal(Nonce96(*iv), &header, &mut inner).unwrap();
             inner.extend_from_slice(&tag.0);
-            let mut reader = RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, &secret);
+            let mut reader = secret.crypter();
             let result = reader.decrypt(&header, &inner);
             if size == 16385 {
                 assert_eq!(result, Ok((ContentType::ApplicationData, alloc::vec![42])));
@@ -376,7 +365,6 @@ mod tests {
     /// sequence number, so that the right one still opens.
     #[test]
     fn a_refused_record_keeps_its_bytes_and_its_number() {
-        let secret = Secret::new(&[0x77; 32]);
         for alg in [
             AeadAlg::Aes128Gcm,
             AeadAlg::Aes256Gcm,
@@ -384,8 +372,8 @@ mod tests {
         ] {
             for len in [0, 40, 5000, crate::tls::codec::MAX_PLAINTEXT_FRAGMENT] {
                 let content = alloc::vec![0x5a; len];
-                let mut writer = RecordCrypter::new(HashAlg::Sha256, alg, &secret);
-                let mut reader = RecordCrypter::new(HashAlg::Sha256, alg, &secret);
+                let mut writer = TrafficSecret::of(alg, [0x77; 32]).crypter();
+                let mut reader = TrafficSecret::of(alg, [0x77; 32]).crypter();
                 let mut wire = writer
                     .encrypt(ContentType::ApplicationData, &content)
                     .unwrap();
@@ -414,8 +402,8 @@ mod tests {
     /// Where a record is wrong in two ways, the first check decides.
     #[test]
     fn the_first_fault_of_a_record_decides() {
-        let secret = Secret::new(&[0x77; 32]);
-        let mut reader = RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, &secret);
+        let secret = TrafficSecret::aes128([0x77; 32]);
+        let mut reader = secret.crypter();
         let header = [23, 3, 3, 0, 0];
 
         reader.set_seq_for_test(MAX_READ_KEY_RECORDS.max());
@@ -426,7 +414,7 @@ mod tests {
         );
 
         reader.set_seq_for_test(7);
-        let inner_max = usize::from(crate::tls::codec::extension::RECORD_SIZE_LIMIT_MAX);
+        let inner_max = usize::from(crate::tls::limits::MAX_RECORD_SIZE_LIMIT);
         let mut long = alloc::vec![0; inner_max + 1 + AEAD_TAG_LEN];
         assert_eq!(
             reader.decrypt_in_place(&header, &mut long),
@@ -442,14 +430,14 @@ mod tests {
     /// guard), while the write side still refuses to go past it.
     #[test]
     fn read_side_accepts_records_past_the_write_side_cap() {
-        let secret = Secret::new(&[0x77u8; 32]);
-        let (key, iv) = traffic_key_iv(HashAlg::Sha256, &secret, AeadAlg::Aes128Gcm);
+        let secret = TrafficSecret::aes128([0x77u8; 32]);
+        let (key, iv) = secret.key_iv();
         let aead = Aead::new(&key);
 
         // A peer that never rekeyed: its record five past our write cap.
-        let cap = AeadAlg::Aes128Gcm.max_tls_write_records_per_key();
+        let cap = secret.aead().write_records_per_key().max();
         let seq: u64 = cap + 5;
-        let mut nonce = iv;
+        let mut nonce = *iv;
         for (i, b) in seq.to_be_bytes().iter().enumerate() {
             nonce[4 + i] ^= b;
         }
@@ -460,7 +448,7 @@ mod tests {
         let mut fragment = inner;
         fragment.extend_from_slice(&tag.0);
 
-        let mut reader = RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, &secret);
+        let mut reader = secret.crypter();
         reader.set_seq_for_test(seq);
         let (ct, content) = reader
             .decrypt(&header, &fragment)
@@ -470,7 +458,7 @@ mod tests {
         assert_eq!(reader.seq(), seq + 1);
 
         // The write side still stops at the per-key cap.
-        let mut writer = RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, &secret);
+        let mut writer = secret.crypter();
         writer.set_seq_for_test(cap - 1);
         assert!(writer.encrypt(ContentType::ApplicationData, b"x").is_ok());
         assert!(matches!(
@@ -486,29 +474,20 @@ mod tests {
     /// shared policy cannot pass through the derived boundary tests.
     #[test]
     fn per_key_ceilings_are_the_rfc_values() {
+        assert_eq!(AeadAlg::Aes128Gcm.write_records_per_key().max(), 23_726_566);
+        assert_eq!(AeadAlg::Aes256Gcm.write_records_per_key().max(), 23_726_566);
         assert_eq!(
-            AeadAlg::Aes128Gcm.max_tls_write_records_per_key(),
-            23_726_566
-        );
-        assert_eq!(
-            AeadAlg::Aes256Gcm.max_tls_write_records_per_key(),
-            23_726_566
-        );
-        assert_eq!(
-            AeadAlg::ChaCha20Poly1305.max_tls_write_records_per_key(),
+            AeadAlg::ChaCha20Poly1305.write_records_per_key().max(),
             u64::MAX
         );
     }
-
-    // The rekey cadence sits below every suite's hard ceiling.
-    const _: () = assert!(KEY_UPDATE_SOFT_LIMIT < 23_726_566);
 
     /// TLS 1.3 ChaCha20-Poly1305 carries no GCM ceiling: a write at
     /// `u64::MAX - 1` goes out, the next stops at the wrap guard.
     #[test]
     fn chacha_write_runs_to_the_sequence_wrap() {
-        let secret = Secret::new(&[0x42u8; 32]);
-        let mut w = RecordCrypter::new(HashAlg::Sha256, AeadAlg::ChaCha20Poly1305, &secret);
+        let secret = TrafficSecret::of(AeadAlg::ChaCha20Poly1305, [0x42; 32]);
+        let mut w = secret.crypter();
         w.set_seq_for_test(23_726_566);
         assert!(w.encrypt(ContentType::ApplicationData, b"x").is_ok());
         w.set_seq_for_test(u64::MAX - 1);
@@ -522,16 +501,16 @@ mod tests {
     #[test]
     fn ct_padding_strip_all_zero_signals_error() {
         // All-zero plaintext (no type byte): RFC 8446 §5.4 names the alert.
-        let secret = Secret::new(&[0x77; 32]);
-        let (key, iv) = traffic_key_iv(HashAlg::Sha256, &secret, AeadAlg::Aes128Gcm);
+        let secret = TrafficSecret::aes128([0x77; 32]);
+        let (key, iv) = secret.key_iv();
         let aead = Aead::new(&key);
         for len in [0usize, 1, 32, 64, 200] {
             let mut inner = alloc::vec![0u8; len];
             let [hi, lo] = u16::try_from(len + AEAD_TAG_LEN).unwrap().to_be_bytes();
             let header = [23, 3, 3, hi, lo];
-            let tag = aead.seal(Nonce96(iv), &header, &mut inner).unwrap();
+            let tag = aead.seal(Nonce96(*iv), &header, &mut inner).unwrap();
             inner.extend_from_slice(&tag.0);
-            let mut reader = RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, &secret);
+            let mut reader = secret.crypter();
             let refused = reader.decrypt(&header, &inner).unwrap_err();
             assert_eq!(refused, RecordRule::NoContentType.into(), "{len}");
             assert_eq!(

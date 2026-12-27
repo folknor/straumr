@@ -1,0 +1,121 @@
+use crate::TlsFailure;
+
+/// The connection that an event of a server is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerConnection {
+    /// The server that has accepted it. Zero if the application did that itself.
+    pub server: u64,
+    /// Unique in the process, whichever server it is. One that the application has accepted has
+    /// the number that it was given there.
+    pub id: u64,
+    /// The number of its listener, which the application can choose for each server.
+    pub listener: usize,
+}
+
+/// What a server listens on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ServerTransport {
+    Tcp {
+        /// `None` if the system does not say.
+        port: Option<u16>,
+    },
+    Unix,
+}
+
+/// What a server puts between a listener and HTTP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ServerSecurity {
+    Plain,
+    Tls,
+    /// A hook of the application's opens each connection, by TLS or not.
+    Hook,
+}
+
+/// What a server could not wait for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ServerWaitsFor {
+    /// New connections. Nobody is accepted meanwhile.
+    Listeners,
+    /// The connections that are parked without a thread. Their input is not noticed
+    /// meanwhile, but their times are.
+    Connections,
+}
+
+/// What had failed, once or several times in a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ServerStreak {
+    /// Accepting on this listener.
+    Accept { listener: usize },
+    /// Waiting for these.
+    Wait(ServerWaitsFor),
+}
+
+/// Where a certificate is in its time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ServerIdentityStage {
+    /// It has yet to begin.
+    NotYetValid,
+    /// Less than a tenth of it is left.
+    Ending,
+    /// It is over.
+    Expired,
+}
+
+/// The server's classification of a failure, without error payloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ServerCause {
+    Timeout,
+    Malformed,
+    Http2,
+    Content,
+    Limit,
+    Cancelled,
+    Transport,
+    Tls(TlsFailure),
+    Application,
+    Internal,
+}
+
+/// What a server had too little of for a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ServerRefusal {
+    /// As many workers run as the application allows.
+    Workers,
+    /// The system gave no thread for a worker.
+    WorkerThread,
+    /// Every place under a concurrency limit is taken, and so is every place to wait.
+    Places,
+    /// No place under a concurrency limit was free in time.
+    PlaceTimeout,
+    /// The system gave no thread that would keep the time of such a wait.
+    PlaceThread,
+    /// The work on other requests of the same HTTP/2 connection.
+    Streams,
+}
+
+/// The stage of a server connection when its diagnostic occurred.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ServerPhase {
+    Setup,
+    Spawn,
+    /// TLS only.
+    Handshake,
+    Head,
+    Handler,
+    Continue,
+    Body,
+    Completion,
+    Response,
+    Linger,
+    Connection,
+    /// A callback that took the connection over.
+    Upgrade,
+}

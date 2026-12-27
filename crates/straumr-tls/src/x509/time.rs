@@ -6,6 +6,7 @@ use core::ops::Bound;
 
 use super::Error;
 use super::fault::{TimeField, TimeRule};
+use straumr_base::calendar;
 use straumr_crypto::der::{Reader, encode_sequence, tag};
 
 /// A validated UTC instant with one-second precision. The signed offset
@@ -53,13 +54,10 @@ impl Time {
         if !(1..=12).contains(&month) {
             return Err(TimeRule::Month);
         }
-        if !(1..=days_in_month(year, month)).contains(&day) {
-            return Err(TimeRule::Day);
-        }
+        let days = calendar::days(i64::from(year), month, day).ok_or(TimeRule::Day)?;
         if hour > 23 || minute > 59 || second > 59 {
             return Err(TimeRule::TimeOfDay);
         }
-        let days = days_from_civil(i64::from(year), month, day);
         let seconds = i128::from(days) * 86400
             + i128::from(hour) * 3600
             + i128::from(minute) * 60
@@ -78,7 +76,7 @@ impl Time {
     fn calendar(self) -> (i64, u8, u8, i128) {
         let days =
             i64::try_from(self.seconds.div_euclid(86400)).expect("days of a clock reading fit i64");
-        let (year, month, day) = civil_from_days(days);
+        let (year, month, day) = calendar::date(days);
         (year, month, day, self.seconds.rem_euclid(86400))
     }
 
@@ -162,27 +160,6 @@ impl fmt::Display for Time {
     }
 }
 
-/// Whether `year` is a leap year on the proleptic Gregorian calendar.
-fn is_leap_year(year: u16) -> bool {
-    (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
-}
-
-/// Days in `month` (1..=12) of `year`. Returns 0 for an out-of-range month.
-fn days_in_month(year: u16, month: u8) -> u8 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if is_leap_year(year) {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 0,
-    }
-}
-
 fn digit(b: &[u8], i: usize) -> Option<u8> {
     let c = *b.get(i)?;
     // Use `then` (lazy) rather than `then_some` (eager): `c - b'0'` would
@@ -199,34 +176,6 @@ fn two(b: &[u8], i: usize) -> Option<u8> {
 fn two_digits(n: i128) -> [u8; 2] {
     let n = u8::try_from(n).expect("below 100");
     [b'0' + n / 10, b'0' + n % 10]
-}
-
-/// Converts `(year, month, day)` to a day count since 1970-01-01 using Howard
-/// Hinnant's `days_from_civil` algorithm.
-fn days_from_civil(year: i64, month: u8, day: u8) -> i64 {
-    let y = if month <= 2 { year - 1 } else { year };
-    let m = month as i64;
-    let d = day as i64;
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-/// Converts a day count (days since 1970-01-01) to `(year, month, day)` using
-/// Howard Hinnant's `civil_from_days` algorithm.
-fn civil_from_days(days: i64) -> (i64, u8, u8) {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = u8::try_from(doy - (153 * mp + 2) / 5 + 1).expect("day of month is 1 through 31");
-    let m = u8::try_from(if mp < 10 { mp + 3 } else { mp - 9 }).expect("month is 1 through 12");
-    (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
 /// A time window with an inclusive start and an explicit upper bound.

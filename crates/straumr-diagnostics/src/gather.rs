@@ -10,7 +10,7 @@ pub(crate) use held::hold;
 #[cfg(all(feature = "observer", any(test, feature = "log")))]
 pub(crate) use held::is_open;
 #[cfg(feature = "observer")]
-pub use held::{carry, gather};
+pub use held::{carry, gather, pass_on};
 
 /// Without dispatch there is nothing to gather.
 #[cfg(not(feature = "observer"))]
@@ -22,6 +22,12 @@ pub fn gather<T>(work: impl FnOnce() -> T) -> (T, Vec<Event>) {
 #[cfg(not(feature = "observer"))]
 pub fn carry<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
     work
+}
+
+/// Without dispatch there is nothing to pass on.
+#[cfg(not(feature = "observer"))]
+pub fn pass_on(events: Vec<Event>) -> Vec<Event> {
+    events
 }
 
 #[cfg(feature = "observer")]
@@ -102,6 +108,14 @@ mod held {
             let _within = Within::enter(scope);
             work()
         }
+    }
+
+    /// Gives events to whoever gathers around here, and returns them if nobody does. Work that
+    /// others wait for does this before it lets go, so that a caller who gathers has the events
+    /// together with the result. What comes back is to be reported after that.
+    pub fn pass_on(mut events: Vec<Event>) -> Vec<Event> {
+        events.retain(|event| !hold(*event));
+        events
     }
 
     /// Whether the event is kept for later.
@@ -188,6 +202,13 @@ mod tests {
             late.join().unwrap();
         });
         assert_eq!(told, [Three]);
+    }
+
+    #[test]
+    fn what_nobody_gathers_comes_back() {
+        let told = outer(|| assert_eq!(pass_on(vec![Two, Three]), []));
+        assert_eq!(told, [Two, Three]);
+        assert_eq!(pass_on(vec![One]), [One]);
     }
 
     /// A thread that serves others is back where it was, also after a panic.

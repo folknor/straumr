@@ -1,4 +1,4 @@
-//! How an `https` proxy sees the end of a connection that never got to its user.
+//! How an `https` proxy sees the end of a connection, whether or not it got to its user.
 #![cfg(feature = "http-connector")]
 mod support;
 use futures_lite::{AsyncRead, AsyncWrite, future::block_on};
@@ -166,6 +166,110 @@ fn a_proxy_that_is_silent_until_the_time_is_up_is_told() {
         assert!(matches!(error, Error::Timeout { .. }), "{error:?}");
         assert!(silent.announced());
     }
+}
+
+/// Once it is handed over its user decides, and can say that the end is meant.
+#[test]
+fn whoever_has_a_tunnel_announces_its_end() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum End {
+        Dropped,
+        Closed,
+    }
+    for version in VERSIONS {
+        for end in [End::Dropped, End::Closed] {
+            let clock = HandClock::new();
+            let open = || {
+                Box::new(|s: &mut Session| {
+                    asked(s);
+                    // The first bytes of the origin come with the reply.
+                    s.write_all(&[OPEN, b"early"].concat()).unwrap();
+                }) as Talk
+            };
+            let watching = Watching::new(version, [open(), open()]);
+            let c = watching.through(&clock);
+
+            let mut tunnel = c.connect_blocking(&origin()).unwrap();
+            if end == End::Closed {
+                tunnel.close().unwrap();
+                assert!(tunnel.write(b"x").is_err());
+                tunnel.close().unwrap();
+                let mut early = [0; 5];
+                tunnel.read_exact(&mut early).unwrap();
+                assert_eq!(early, *b"early");
+            }
+            drop(tunnel);
+            assert_eq!(watching.announced(), end == End::Closed, "{end:?}");
+
+            let mut tunnel = block_on(c.connect(&origin())).unwrap();
+            if end == End::Closed {
+                block_on(futures_lite::AsyncWriteExt::close(&mut tunnel)).unwrap();
+            }
+            drop(tunnel);
+            assert_eq!(watching.announced(), end == End::Closed, "{end:?}");
+        }
+    }
+}
+
+/// The goodbye goes behind all that was written, and is not cut off by the end of the socket.
+#[test]
+fn a_blocking_close_without_room_goes_on_later() {
+    for version in VERSIONS {
+        let clock = HandClock::new();
+        let (go, reads) = mpsc::channel();
+        let watching = Watching::new(
+            version,
+            [Box::new(move |s| {
+                asked(s);
+                s.write_all(OPEN).unwrap();
+                reads.recv_timeout(LIMIT).unwrap();
+            })],
+        );
+        let c = watching.through(&clock);
+        let mut tunnel = c.connect_blocking(&origin()).unwrap();
+        tunnel.set_write_timeout(Some(Duration::ZERO));
+        let full = loop {
+            if let Err(error) = tunnel.write(&[0; 1 << 14]) {
+                break error;
+            }
+        };
+        assert_eq!(full.kind(), io::ErrorKind::WouldBlock);
+        for _ in 0..2 {
+            let error = tunnel.close().unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+            let late = tunnel.write(b"x").unwrap_err();
+            assert_ne!(late.kind(), io::ErrorKind::WouldBlock);
+        }
+        go.send(()).unwrap();
+        tunnel.set_write_timeout(Some(LIMIT));
+        tunnel.close().unwrap();
+        assert!(watching.announced());
+    }
+}
+
+/// There is only the end of the connection to say it with, in one direction.
+#[test]
+fn a_tunnel_without_tls_is_closed_for_writing() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let route = format!("http://{}", listener.local_addr().unwrap());
+    let proxy = thread::spawn(move || {
+        let mut peer = Peer::accept_within(&listener, LIMIT);
+        assert!(head(&mut peer).ends_with(b"\r\n\r\n"));
+        peer.write_all(OPEN).unwrap();
+        assert_eq!(peer.read_to_end(&mut Vec::new()).unwrap(), 0);
+        peer.write_all(b"late").unwrap();
+    });
+    let route = Route::Proxy(Proxy::parse(&route).unwrap());
+    let c = ProxyConnector::new(Resolver::routes(vec![route]));
+    let mut tunnel = c.connect_blocking(&origin()).unwrap();
+    tunnel.close().unwrap();
+    let error = tunnel.write(b"x").unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    let mut late = Vec::new();
+    tunnel.read_to_end(&mut late).unwrap();
+    assert_eq!(late, b"late");
+    proxy.join().unwrap();
+    tunnel.close().unwrap();
 }
 
 /// What the origin's TLS in the tunnel comes to, and whether the proxy hears of the end.

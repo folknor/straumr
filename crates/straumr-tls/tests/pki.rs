@@ -1,7 +1,7 @@
 use std::fs;
 use straumr_crypto::rsa::{Mgf1Scheme, PssSalt, PssSpec};
 use straumr_crypto::{
-    ec::{BoxedEcdsaPrivateKey, CurveId},
+    ec::{CurveId, EcdsaPrivateKey},
     hash::HashId,
     jose::{Ps256Signer, Ps256Verifier},
     keys::AnyPublicKey,
@@ -26,8 +26,8 @@ fn validity() -> Validity {
 fn now() -> Time {
     Time::utc(2027, 1, 1, 0, 0, 0)
 }
-fn key() -> BoxedEcdsaPrivateKey {
-    BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap()
+fn key() -> EcdsaPrivateKey {
+    EcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap()
 }
 
 #[test]
@@ -86,10 +86,10 @@ fn pki_names_and_loopback() {
 fn pki_ps256_and_thumbprints() {
     use straumr_crypto::{
         hash::{Sha256, sha1, sha256},
-        rsa::BoxedRsaPrivateKey,
+        rsa::RsaPrivateKey,
     };
     let pem = include_str!("../../straumr-crypto/testdata/rsa2048_test_a.pem");
-    let rsa = BoxedRsaPrivateKey::from_pkcs1_pem(pem).unwrap();
+    let rsa = RsaPrivateKey::from_pkcs1_pem(pem).unwrap();
     for signer in [
         Ps256Signer::from_pem(pem),
         Ps256Signer::from_pem(&rsa.to_pkcs8_pem()),
@@ -115,10 +115,10 @@ fn pki_ps256_and_thumbprints() {
     let public = AnyPublicKey::Rsa(signer.public_key());
     let (own, own_pss) = (
         certify(&CertSigner::Rsa(
-            &BoxedRsaPrivateKey::from_pkcs1_pem(pem).unwrap(),
+            &RsaPrivateKey::from_pkcs1_pem(pem).unwrap(),
         )),
         certify(&CertSigner::RsaPss(
-            &BoxedRsaPrivateKey::from_pkcs1_pem(pem).unwrap(),
+            &RsaPrivateKey::from_pkcs1_pem(pem).unwrap(),
             HashId::Sha256,
         )),
     );
@@ -143,10 +143,10 @@ fn pki_ps256_and_thumbprints() {
 #[test]
 fn pki_openssl_accepts_generated_rsa_keys() {
     let openssl = straumr_test_support::test_peer("openssl");
-    use straumr_crypto::rsa::BoxedRsaPrivateKey;
+    use straumr_crypto::rsa::RsaPrivateKey;
     let scratch = straumr_test_support::Scratch::new("rsa-keygen");
     for bits in [2048, 2049, 3072] {
-        let key = BoxedRsaPrivateKey::try_generate(bits, &mut OsRng).unwrap();
+        let key = RsaPrivateKey::try_generate(bits, &mut OsRng).unwrap();
         assert_eq!(key.modulus().bit_len(), bits);
         let Some(openssl) = &openssl else {
             continue;
@@ -169,9 +169,9 @@ fn pki_openssl_accepts_generated_rsa_keys() {
 
 struct Graph {
     root: Certificate,
-    issuer: BoxedEcdsaPrivateKey,
+    issuer: EcdsaPrivateKey,
     leaf: Certificate,
-    ca: BoxedEcdsaPrivateKey,
+    ca: EcdsaPrivateKey,
 }
 impl Graph {
     fn new() -> Self {
@@ -617,7 +617,7 @@ fn survey(
             info.group.name(),
             if info.retried { "retried" } else { "direct" },
             info.cipher_suite.name(),
-            info.peer_signature_scheme.unwrap().0,
+            info.peer_signature_scheme.unwrap().codepoint(),
             match tls.connection().extended_master_secret() {
                 Some(false) => " without EMS",
                 _ => "",

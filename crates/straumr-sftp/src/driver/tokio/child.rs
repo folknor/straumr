@@ -277,8 +277,8 @@ mod tests {
     /// Somebody else reaps the process, so no wait of ours can succeed.
     #[test]
     fn a_failed_reap_is_told_once_whoever_finds_out() {
-        use crate::process::told;
-        told::listen(|| {});
+        use crate::process::failed_ops;
+        use straumr_test_support::observed;
         let runtime = Builder::new_current_thread().enable_all().build().unwrap();
         let steal = || {
             let child = straumr_test_support::require_peer("true").spawn().unwrap();
@@ -297,21 +297,23 @@ mod tests {
             runtime: Handle::current(),
             watch: None,
         };
-        drop(child(steal()));
-        assert_eq!(told::ops(), (vec![], vec![crate::StopOp::Reap]));
+        let ((), told) = observed(|| drop(child(steal())));
+        assert_eq!(failed_ops(&told), (vec![], vec![crate::StopOp::Reap]));
 
         // The session looks, and so does the task that waits for the end.
         let state = Arc::new(Lock::new(ProcessFailure::default()));
         let mut child = child(steal());
-        child.watch(&state);
-        runtime.block_on(child.watch.as_mut().unwrap()).unwrap();
-        let known = crate::process::observe(&state, || child.try_wait());
-        assert!(known.has_ended());
-        drop(known);
-        assert_eq!(told::ops(), (vec![crate::PipeOp::Wait], vec![]));
-        child.forget();
-        drop(child);
-        assert_eq!(told::ops(), (vec![], vec![]));
+        let ((), told) = observed(|| {
+            child.watch(&state);
+            runtime.block_on(child.watch.as_mut().unwrap()).unwrap();
+            assert!(crate::process::observe(&state, || child.try_wait()).has_ended());
+        });
+        assert_eq!(failed_ops(&told), (vec![crate::PipeOp::Wait], vec![]));
+        let ((), told) = observed(|| {
+            child.forget();
+            drop(child);
+        });
+        assert_eq!(told, []);
     }
 
     /// The time of the runtime stands still, since there is always something to do.

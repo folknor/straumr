@@ -23,7 +23,13 @@ Left out, on purpose:
   `map_unwrap_or` are matters of taste.
 - `unwrap_used`, `expect_used`, `panic`, `too_many_lines` and
   `cognitive_complexity` suit a binary. A library's tests and its
-  proven-infallible internals are written with what they forbid.
+  proven-infallible internals are written with what they forbid. The exception is
+  what a peer talks to: `crates/straumr-tls/src/lib.rs` denies `unwrap_used`, `expect_used`,
+  `panic`, `unreachable`, `todo` and `unimplemented` for its modules `tls` and `stream`,
+  and `crates/straumr-server/src/web.rs` for the whole web layer,
+  outside of tests. State there is held in a type that has what it needs, or its lack is
+  an `Error`. The lints do not see an index out of range, a slice of the wrong length, an
+  overflow or an `assert!`, nor what the functions of other modules and crates do.
 - `print_stdout` and `print_stderr`: event logging goes through the optional
   adapter in `straumr-diagnostics`, which `diagnostic-facade-owner` guards.
 
@@ -35,7 +41,11 @@ which its text already finds. docs.rs builds with every feature on, but a user w
 the pages does not have to, so a link has to hold in each shape. No page is excused. Two
 things to know:
 
-- An item behind a feature that the page itself does not need is named as code, without a link.
+- An item behind a feature that the page itself does not need is named as code, without a link. The
+  text is the same in every build that has the page: with `cfg_attr` it would be missing where somebody
+  uses the item through another crate, or looks for the feature. `conditional-doc-text` in
+  `brokkr.toml` finds such text if it is a plain literal. The README that a crate includes as its
+  front page is no such text.
 - A macro that expands in several modules gives its links by their full path. The text is then
   the last name alone, as in ``[`PartialWrite`](crate::Error::PartialWrite)``: a text that
   finds the item by itself makes the target redundant where the item is imported.
@@ -98,6 +108,34 @@ that moves the time by hand waits for ever. The text rule `real-clock-read` find
 that the system does itself, says why in a comment `// real-time:` on the line above. The rule
 `clock-owner` keeps the clocks themselves in `straumr-time`: `SystemClock`, whose one timer thread
 serves the whole process, and `TokioClock`.
+
+## Times that can be off
+
+`Duration::MAX` turns a time off, in every setting and in no other way. `one-way-off` finds a public
+field or parameter that is an `Option` of a time, since its `None` would be a second one. Where `None`
+says something else, as in a request that goes by the timeout of its client, a comment
+`// None means:` on the line above says what. What a getter returns is free: `None` for a timer
+that is off is fine there. The rule does not see an alias or a method of a trait.
+
+## Base64 and the calendar
+
+Both are in `straumr-base` and nowhere else. `base64-owner` finds a second alphabet, and
+`calendar-owner` a second conversion between dates and days. The crate `base64` is
+for tests, which check ours by it. In a build it only comes with the optional `ureq`.
+
+## Locks
+
+`lock-owner` allows the plain mutex of the standard library only where a panic with the lock held means
+something, and a comment `// poison:` on the line above says what. Everything else is a `Lock` of
+`straumr-base`.
+
+In `straumr-http` a thread can hold several locks at a time. There every lock is a `Ranked`, of a
+class that `src/locks.rs` declares with the classes that may be held when it is taken, and
+`http-lock-rank` keeps the plain locks, and the declaration of a class, out of the other files. In builds with debug assertions, which the tests are, a lock that
+is taken out of order ends the process with a message on standard error, and so does code of
+others where a check stands before it: a waker that is cloned, woken or dropped, the drop of an
+error's cause, a body's reader, a connector's future. The waker of a caller is kept as a `CallerWaker`, which sees to that by itself.
+A new place that calls code of others asks `straumr_base::nothing_locked()` first.
 
 ## unsafe
 

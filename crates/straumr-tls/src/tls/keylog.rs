@@ -42,6 +42,9 @@
 
 use alloc::sync::Arc;
 
+#[cfg(windows)]
+mod windows;
+
 /// Sink for handshake secrets in NSS `SSLKEYLOGFILE` format.
 ///
 /// Implementations are called from the handshake state machine and must be
@@ -129,36 +132,57 @@ impl<W: std::io::Write + Send> KeyLog for WriterKeyLog<W> {
     }
 }
 
-/// Opens `path` with `O_CREATE | O_APPEND` and (on Unix) mode `0o600`,
-/// returning a [`WriterKeyLog`] ready to register on a
-/// `key_log` of a configuration. The 0o600 mode keeps the file readable only
-/// by its owner - these secrets are sensitive.
+/// Creates the file `path`, or appends to it, as a [`WriterKeyLog`] ready to register as the
+/// `key_log` of a configuration. Whoever reads the file can read the traffic, so its
+/// permissions have to be for the effective user alone, and it is refused where that cannot be had.
 ///
-/// The path is opened without following a symbolic link at `path` itself
-/// (an explicit symlink check plus `O_NOFOLLOW` on Unix), must be a
-/// regular file once open, and on Unix its
-/// permissions are reset to `0o600` even when it already existed: the
-/// creation mode never applies to a pre-existing file, and a world-readable
-/// file (or a link into someone else's directory) planted ahead of time
-/// would otherwise collect the session secrets.
+/// `path` itself may not be a symbolic link, and has to be a regular file. A new file is
+/// private from its first moment, whatever its directory says. A file that is there already must
+/// belong to the user too, since its owner can always let others in, and have no other hard
+/// link. Then the systems differ:
 ///
-/// On Unix a file that already existed must also belong to this process
-/// and have no other hard link. Resetting the mode is not enough for a
-/// privileged caller: root may `chmod` a file another user planted, and
-/// that user - still its owner - can read the secrets back (or simply
-/// restore the mode). Such a file is refused, before its mode is touched.
-/// Ownership is compared with the effective user ID. A filesystem that
-/// reports a different owner for an existing file will fail this check.
+/// - On Unix a new file has the mode `0o600`, and one that was there gets it. The owner is
+///   compared with the effective user ID, so one that was there is refused if the file system
+///   reports another owner for the files of this user. One that refuses the mode makes this fail.
+/// - On Windows a new file has a list of permissions that gives something to the user alone and
+///   takes nothing over from the directory. One that was there has to have such a list, as a file
+///   has that this function made. Any other is refused and left as it was: delete it, or name a
+///   new one. The user is the one that the thread impersonates, if it does. Volumes without permissions, such as FAT, are refused. So is a path to a stream of
+///   a file or to a device. Administrators can take ownership of any file.
+/// - On other systems it fails with [`ErrorKind::Unsupported`](std::io::ErrorKind::Unsupported).
 ///
-/// On other platforms there is no ownership check: the protection there is
-/// the symlink and regular-file checks only.
+/// Nothing here takes a file away from somebody who had it open before.
+///
+/// For a file of your own making, on any system, there is [`WriterKeyLog::new`], which checks
+/// nothing.
 pub fn file_keylog(path: &std::path::Path) -> std::io::Result<Arc<WriterKeyLog<std::fs::File>>> {
-    // Give a clearer error before the kernel enforces NOFOLLOW on Unix.
+    // Give a clearer error before the system refuses the link that was opened.
+    #[cfg(any(unix, windows))]
     if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(std::io::Error::other(
             "keylog path is a symbolic link; refusing to write secrets through it",
         ));
     }
+    open_private(path).map(|file| Arc::new(WriterKeyLog::new(file)))
+}
+
+#[cfg(windows)]
+use windows::open_private;
+
+#[cfg(not(any(unix, windows)))]
+fn open_private(_: &std::path::Path) -> std::io::Result<std::fs::File> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "nothing here can keep a keylog file private on this system; \
+         WriterKeyLog::new takes a file that you have opened",
+    ))
+}
+
+#[cfg(unix)]
+fn open_private(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use rustix::fs::OFlags;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
     let options = |exclusive: bool| {
         let mut opts = std::fs::OpenOptions::new();
         opts.append(true);
@@ -169,14 +193,9 @@ pub fn file_keylog(path: &std::path::Path) -> std::io::Result<Arc<WriterKeyLog<s
         } else {
             opts.create(true);
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            // A FIFO with no reader would block before the handle check.
-            use rustix::fs::OFlags;
-            opts.mode(0o600)
-                .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits().cast_signed());
-        }
+        // A FIFO with no reader would block before the handle check.
+        opts.mode(0o600)
+            .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits().cast_signed());
         opts
     };
     // First try to create the file. Only when it is already there does the
@@ -196,25 +215,22 @@ pub fn file_keylog(path: &std::path::Path) -> std::io::Result<Arc<WriterKeyLog<s
             "keylog path is not a regular file; refusing to write secrets to it",
         ));
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        same_entry(path, &meta)?;
-        if !created {
-            // Checked on the open handle (`fstat`), so the file examined is
-            // the file written to, and before the mode reset, so a refused
-            // file is left exactly as it was.
-            check_owner(
-                meta.uid(),
-                rustix::process::geteuid().as_raw(),
-                meta.nlink(),
-            )?;
-        }
-        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    same_entry(path, &meta)?;
+    if !created {
+        // Checked on the open handle (`fstat`), so the file examined is
+        // the file written to, and before the mode reset, so a refused
+        // file is left exactly as it was. The mode alone is not enough for a privileged
+        // caller: root may `chmod` a file that another user planted, and that user, still
+        // its owner, can read the secrets back.
+        check_owner(
+            meta.uid(),
+            rustix::process::geteuid().as_raw(),
+            meta.nlink(),
+        )?;
     }
-    #[cfg(not(unix))]
-    let _ = created;
-    Ok(Arc::new(WriterKeyLog::new(f)))
+    // The mode of the creation never applies to a file that was there.
+    f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    Ok(f)
 }
 
 /// Refuses the opened handle unless `path` names that same file directly:
@@ -278,9 +294,10 @@ fn keylog_line(
 
 /// Appends `bytes` as lowercase hex to `out`.
 fn append_hex(out: &mut alloc::string::String, bytes: &[u8]) {
+    let digit = |n: u8| char::from(if n < 10 { b'0' + n } else { b'a' - 10 + n });
     for b in bytes {
-        out.push(char::from_digit((b >> 4) as u32, 16).unwrap());
-        out.push(char::from_digit((b & 0xf) as u32, 16).unwrap());
+        out.push(digit(b >> 4));
+        out.push(digit(b & 0xf));
     }
 }
 

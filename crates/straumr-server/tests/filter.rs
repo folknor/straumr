@@ -15,10 +15,13 @@ use std::{
 };
 use straumr_http_core::OutgoingBody;
 use straumr_server::{
-    BodyError, BodyLimit, EventSink, FinalStatus, Method, Response, UsageError,
+    BodyError, BodyLimit, FinalStatus, Method, Response, UsageError,
     web::{self, App, BodyFilter, Config, ContextInfo, NoWorker, Reply, Request, blocking::Server},
 };
 use straumr_test_support::{AskedClock, Peer};
+
+#[path = "filter/sent_on.rs"]
+mod sent_on;
 
 const TIME: Duration = Duration::from_secs(10);
 
@@ -623,7 +626,7 @@ fn serve(app: App, server: bool, config: Config) -> (Peer, impl FnOnce()) {
                 &app,
                 config,
                 info,
-                EventSink::default(),
+                Default::default(),
             ));
             Ok(())
         })

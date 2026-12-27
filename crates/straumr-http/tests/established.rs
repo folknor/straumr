@@ -9,9 +9,9 @@ use std::{
     thread,
     time::Duration,
 };
-use straumr_diagnostics::{Event, EventSubject, Level};
-use straumr_http::{BlockingClient, Config, Direct, Request, TlsPolicy, TlsStream};
-use straumr_test_support::Peer;
+use straumr_diagnostics::{Event, EventSubject, HttpProtocol, Level};
+use straumr_http::{BlockingClient, Config, Direct, ProtocolPolicy, Request, TlsPolicy, TlsStream};
+use straumr_test_support::{Peer, patience};
 use straumr_tls::{
     tls::{
         Connection, Identity, NamedGroup, ProtocolVersion, RootCertStore, ServerConfig,
@@ -41,7 +41,8 @@ fn secure(policy: ServerPolicy) -> (ServerConfig, RootCertStore) {
     (config, roots)
 }
 
-/// Makes two requests over one connection, or fails to if the client does not trust the server.
+/// Makes two requests over one connection, or fails to if the client does not trust the server,
+/// which does not choose HTTP/2 though it is offered.
 fn two_requests(policy: ServerPolicy, trusted: bool) {
     let (server, roots) = secure(policy);
     let roots = if trusted {
@@ -69,6 +70,7 @@ fn two_requests(policy: ServerPolicy, trusted: bool) {
     let tls = TlsPolicy::with_trust(Trust::roots(roots).unwrap());
     let client = BlockingClient::new(Config {
         connector: Arc::new(Direct(tls)),
+        protocol: ProtocolPolicy::NegotiateHttp2OverTls,
         addresses: [("localhost".into(), address)].into(),
         total_timeout: LIMIT,
         ..Config::default()
@@ -100,8 +102,21 @@ fn a_connection_tells_once_what_its_tls_has_settled() {
         (retry().tls13_only(), 0x0304, true),
     ] {
         two_requests(policy, true);
-        let established: Vec<_> = told()
-            .into_iter()
+        let mut events = told();
+        // The server has hung up, which the client finds in a thread of its own.
+        let start = std::time::Instant::now();
+        let retired = loop {
+            let is_end = |event: &&Event| matches!(event, Event::HttpConnectionRetired { .. });
+            if let Some(&end) = events.iter().find(is_end) {
+                break end;
+            }
+            assert!(start.elapsed() < patience(), "{events:?}");
+            thread::yield_now();
+            events.extend(told());
+        };
+        let established: Vec<_> = events
+            .iter()
+            .copied()
             .filter(|event| event.handshake().is_some())
             .collect();
         let [
@@ -119,6 +134,27 @@ fn a_connection_tells_once_what_its_tls_has_settled() {
         }
         assert_eq!(event.subject(), Some(EventSubject::Connection(connection)));
         assert_eq!(event.level(), Level::Debug);
+        // Who falls back to HTTP/1.1, and how often a connection was used again.
+        let opened = Event::HttpConnectionOpened {
+            connection,
+            preferred: HttpProtocol::Http2,
+            protocol: HttpProtocol::Http1,
+        };
+        let is_opening = |event: &&Event| matches!(event, Event::HttpConnectionOpened { .. });
+        let openings: Vec<_> = events.iter().filter(is_opening).collect();
+        assert_eq!(openings, [&opened]);
+        assert!(
+            matches!(
+                retired,
+                Event::HttpConnectionRetired {
+                    connection: of,
+                    protocol: HttpProtocol::Http1,
+                    requests: 2,
+                    ..
+                } if of == connection
+            ),
+            "{retired:?}"
+        );
         numbers.push(connection);
     }
     numbers.dedup();

@@ -27,17 +27,56 @@ breaking: raise the requirements on all straumr crates together.
   one of the `Limits`, which was `Malformed`. The process-wide diagnostics count it as `ServerCause::Limit`.
 - **straumr-http**: **Breaking changes**: `ClientLimits::h2_streams` is a `u32`, and a
   `h2_response_header_list_size` over 16 MiB is refused where it was lowered in silence.
+- **straumr-http**: **Breaking changes**: a time in `Config` is off with `Duration::MAX` and in no other way.
+  `tcp_keepalive` is a `Duration` and `ping_interval` a `NonZeroDuration`, where `None` was off too. `connect_timeout`
+  and `ping_timeout` are of the type `NonZeroDuration`, and `validate` no longer has to refuse zero.
+  `body_limit` is now `decoded_limit`, a `DecodedBytes`, as in a `Request`.
+- **straumr-http**, **straumr-proxy**, **straumr-server** and **straumr-ws**: **Breaking changes**: `Duration::MAX` is
+  the only way to turn a time off. `DialOptions::keepalive`, `ProxyConnector::with_keepalive`,
+  `Dialer::with_tcp_keepalive`, `TcpOptions::keepalive`, `TcpOptions::user_timeout_floor`,
+  `TransportConfig::connection_timeout` and `web::Config::upload_total` are or take a `Duration`, where `None` was off
+  too. `HeadTimeouts::idle` keeps its `None`, which says that the head timeout covers the wait.
+- **straumr-time**: `NonZeroDuration::MAX`.
+- **straumr-proxy**: **Breaking change**: `ResolverBuilder::refresh` takes a `Duration`. `Duration::MAX` keeps the first
+  reading, which was `None`.
 - **straumr-http**: A request over HTTP/2 whose future is kept and not polled, in a `select!` for one, no
   longer keeps others to the same host from a connection. They waited until their timeout, for a dial
   that nobody drove or for a turn that nobody took. On Tokio a dial that others wait for goes on without
   its caller, whose connector can be polled by another task then, and a turn that is not
   taken goes to the next. A dial that fails is told to all who wait for it at once, and after a fallback
   to HTTP/1.1 all of them go on at once.
+- **straumr-http**: In builds with debug assertions, the client ends the process with a message on standard
+  error where it would take its own locks in a wrong order, or run code of the application with one held.
+  Either is a bug of the client that can end in a deadlock. Builds without them check nothing.
+- **straumr-http**: `Error::connection_ended_without_input` says that the connection of a request is known
+  to have ended before HTTP got anything from it.
+- **straumr-proxy**: Where Boa runs PAC scripts, a server of scripts counts as unreachable for hanging up only if
+  its connection was seen to end without a byte of HTTP. A TLS connection that breaks after the handshake
+  is a failure now, as every failure of TLS is, and so is a request that could not be written while
+  nothing more was known. Neither lets traffic go past the script.
+- **straumr-proxy**: `BlockingTunnel::close` ends what is sent, which nothing could do before. An
+  `https` proxy gets a `close_notify` by it. `Tunnel` says that it has to be closed too.
+- **straumr-proxy**: No other route is tried beside a proxy whose first bytes had been read but not
+  yet looked at when its part of the time was over.
 - **straumr-proxy**: A head budget below 16 KiB also lowers the limits on the trailers and chunk
   framing of a `407`.
 - **straumr-proxy**: When a response to CONNECT exceeds an HTTP limit, the error names the
   setting and its value. It used to say the reply was not HTTP.
 - **straumr-ws**: A head with too many fields is told with the setting and its number.
+- Each crate of the family requires exactly its own version of the others. For `0.0.x` that changes nothing. From
+  `0.1.0` on, update all straumr crates in a lockfile together.
+- **straumr-time**: **Breaking changes**: `Limit` is now `CutoffSource`, and `Waits` is `TransportWaits`.
+- **straumr-http**: **Breaking changes**: in `socket`, `Wait` is now `DialWait` and `Waits` is `DialWaitObserver`.
+- **straumr-time**: **Breaking change** for a transport with a `Watch` of its own: `Watch::wait` returns whether there may
+  be input or room, or nothing but time has passed. `exchange` pauses for a transport that says twice in
+  a row that it is ready and is not, and no longer for one that waits in short steps. After a pause it
+  makes another step before it waits.
+- **straumr-server**: A write to a stream that was taken over is tried again as soon as there is room, where it
+  could pause first and then find its time over. A `read_slice` below a millisecond holds.
+- **straumr-tls** and **straumr-proxy**: A handshake that is dropped while an asynchronous driver waits for the
+  descriptor of a signer frees its thread within 100 ms, not 50. An evaluation of a PAC script by macOS looks as often at a
+  clock of the application.
+- **straumr-http**, **straumr-proxy** and **straumr-server** no longer depend on the crate `base64`.
 - **straumr-proxy**: The user of a proxy as well as the password is wiped from memory, and so are the settings
   and variables they came in, the Digest and NTLM keys, and the messages, tokens and fields made of
   them. `docs/security.md` says what is covered and what is not. **Breaking changes**:
@@ -114,6 +153,9 @@ breaking: raise the requirements on all straumr crates together.
   a retry, with the number of the connection. `Event::handshake()` gives it. **Breaking change**:
   `TlsServerSelected12` is gone. It named no connection, and came before the handshake had gone on.
   `HandshakeInfo::diagnostic()` of **straumr-tls** gives the same for a connection of your own.
+- **straumr-diagnostics**, **straumr-server** and **straumr-proxy**: `ServerTlsEstablished` says the same of a client of
+  a listener, and `ProxyTlsEstablished` of an `https` proxy, once for each connection to it. `Event::handshake()` gives
+  it for all three.
 - **straumr-tls**: The `io::Error` of a failure of this side is of the kind `Other`: a signer that failed, no
   randomness, no time, a verifier that could not check, or a write that the session refuses. It was `InvalidData`, as if
   the peer had sent something wrong, and still is for what did not work out with the peer. `tls::Error::into_io` makes
@@ -126,16 +168,43 @@ breaking: raise the requirements on all straumr crates together.
 - **straumr-tls**: A path with many certificate policies that are mapped to each other is judged like any other. It
   was refused if working them out took a tree of more than 1000 nodes, and now takes none. **Breaking changes**:
   `CertificateReason::PolicyNodes` is gone, and `CertificateRejection::PolicyNodeLimit` of **straumr-diagnostics**.
+- **straumr-tls**: On Windows `file_keylog` makes a file with permissions for the effective user alone, and refuses one
+  that is there already and lets others in. It checked neither, so a new file had the permissions of its directory.
+  **Breaking change**: on a system that is neither Unix nor Windows it fails with `Unsupported`. Open the
+  file yourself for `WriterKeyLog::new`.
+- **straumr-tls**: **Breaking changes**: the number in a `SignatureScheme` and an `ExtensionType` is
+  private. `codepoint()` gives it, and `from_codepoint` the scheme or extension of a number that has a name here.
+- **straumr-crypto**: `AeadKey::aes_128_gcm`, `aes_256_gcm` and `chacha20_poly1305` take a whole key.
+  **Breaking change**: `Prk::from_output` takes an output of the digest, in place of `from_secret`, which took a slice of any length.
+  `Prk::into_output` gives it back.
 - **straumr-http-core**: `ServerConn::would_hand_off` says whether a status would give the connection to
   another protocol, as an answer to the request at hand.
 - **straumr-server**: An HTTP/2 connection that has failed, and whose client does not leave after that, is told as
   one failure. A second one could follow in `Phase::Linger`.
+- **straumr-server**: An HTTP/2 connection with requests under way takes no other once its server has stopped. One that
+  had come in the same read could still get to the application.
+- **straumr-server**: A worker that writes a body hears why it has ended, also if a layer has taken that body out with
+  `Reply::into_reader` and sent the reader on with `Reply::stream` or `Reply::sse`. If a filter failed or the body was
+  too long, it got a bare `BrokenPipe`.
 - **straumr-http**: `HttpDialFailed` comes once for a dial, with its number, stage and cause, where every address refused
   for one. It said nothing but that there was a failure. `HttpFailure` has the kind of an I/O error and tells
   silence, no route and a refusal apart. `HttpRetirement` tells a closed pool, a request that was given up at the
   handover (both were `PoolDropped`) and an origin over the limit apart. **Breaking changes**:
   `DialContext` holds the `DialOptions` and the number of the connection, `Target::context` replaces
   `Target::options`, and `resolve` and `dial` are methods of it. `Error::connection()` gives the number, also of a dial that failed.
+- **straumr-diagnostics** and **straumr-http**: `HttpConnectionOpened` says that the client has a connection, which
+  version of HTTP it wanted and which it got, so a fallback to HTTP/1.1 is told. `HttpConnectionRetired`
+  has the `protocol` and how many `requests` began. **Breaking changes**: its `end` is an
+  `HttpConnectionEnd` in place of `reason` and `failure`: `Retired` with a reason, or `Failed` with the
+  failure and an `earlier` reason. `HttpRetirement::Failure` stood for three things. A server that got too many responses
+  wrong is `ResetsSpent` now, and one that takes the output too slowly `OutputStalled`. `PumpEnded` is gone, and so is
+  `HttpPingTimeout`, which only repeated the end of its connection.
+- **straumr-http**: A failed write on an HTTP/2 connection that nobody used at the moment is told as the failure that
+  ended it. The event had no failure.
+- **straumr-http**: A server that floods an HTTP/2 connection with `CONTINUATION` or control frames, or
+  does not take the answers to its frames, has reached a limit of the client. **Breaking changes**: that is
+  `ErrorKind::Limit` with the new `LimitKind::H2Continuations`, `H2ControlFrames` or `H2UnreadAnswers`, and no longer
+  `ErrorKind::Protocol`. `HttpFailure::Limit` of **straumr-diagnostics** names the limit, an `HttpLimit`.
 - **straumr-proxy**: **Breaking changes**: `Lookup::context` and `Dial::context` replace `options`. A PAC script
   whose name no server could say anything about is `ProxyPacShortage::NameUnavailable`, and a helper that
   the application reaped `ProxySettingsFailure::Reaped`. `ProxyOriginTlsFailed` always has a route, and is not told of a policy
@@ -145,6 +214,18 @@ breaking: raise the requirements on all straumr crates together.
   `AcceptPolicy::connection` takes the request, and an `Acceptor` is for one opening and no longer `Clone`.
 - **straumr-sftp**: `Sftp::session()` and `Error::session()` give the number that the events have. **Breaking
   change**: `Error::Protocol` has the fields `violation` and `session`.
+- **straumr-server**: Every server gives its requests the same stop. `ContextInfo::stop` is a `StopToken`,
+  which async code awaits with `stopped()` on any executor, on `web::blocking::Server` too. A `StopSource` makes one
+  for a connection of your own, and `ShutdownHandle::token()` gives that of a blocking server. **Breaking
+  changes**: `ContextInfo::shutdown` and `ContextInfo::stopping` are gone, `stop` is no `Option`, and
+  `StopToken` is at the root of the crate, with `wait(timeout, &clocks)`. A stop cannot be taken back.
+  `web::serve_connection` ends with the stop it is given, as that of `web::runtime` does. It passed it on
+  to the handlers alone.
+- **straumr-server**: The threads that no server owns can be chosen. **Breaking change**: `web::serve_connection` and
+  `web::runtime::serve_connection` take `Resources` in place of the `EventSink`, which holds that and the `Threads` for
+  synchronous work, and is made with `sink.into()` for those of the process. `Threads::shared()` gives
+  these. `Reply::with_workers` gives the synchronous body of a reply `Workers` of its own, a limit with threads.
+  `NoWorker::Full` no longer says that it is the application's limit.
 - **straumr-server**: **Breaking changes**: `ListenerEvent::PollRegistrationFailed` has a `listener`, and
   `TaskPanicked` the `id`, `peer` and `listener` of its connection.
 
@@ -280,6 +361,15 @@ breaking: raise the requirements on all straumr crates together.
   fetched or asked come once the result is there, so a logger can use the same resolver.
   A `SettingsSource::reader` gets that for what it calls of straumr-proxy and straumr-http on its
   own thread.
+- **straumr-http**: What a load of installed or bundled roots has to report comes once the roots are there for everybody.
+  A logger that asked a resolver whose script needs the same `TlsPolicy` waited for itself, until the time
+  for the lookup was up.
+- **straumr-diagnostics**: `set_observer` takes a closure too, which can hold the sender of a channel for one.
+  **Breaking change**: it returns a `SetObserverError` in place of the observer that came too late, which is dropped.
+- **straumr-proxy**: An observer or logger that hears of an unreadable entry in `NO_PROXY` while
+  `ProxyConnector::shared` is made for the first time can use the shared connector for its lookup. It waited for itself.
+- **straumr-diagnostics** says in one way what an observer or logger may have straumr do: nothing but
+  a synchronous proxy lookup.
 - **straumr-proxy**: A panic in the PAC engine is `ScriptFailure::Engine` and ends one question. It was
   `NoAnswer`, and set the script aside for 30 seconds.
 - **straumr-proxy**: A proxy that has answered somebody is not marked down for the silence of a
@@ -314,6 +404,14 @@ breaking: raise the requirements on all straumr crates together.
   (`PssSpec::fits`, `BoxedRsaPublicKey::fits_pkcs1v15`). The private EC keys, which wiped themselves
   already, are marked `ZeroizeOnDrop` as the RSA key is.
 
+- **straumr-crypto**: The keys are called what they are. **Breaking changes**: `EcPublicKey`,
+  `EcdsaPrivateKey`, `EcdhPrivateKey` and `EcdsaSignature` in `ec`, and `RsaPublicKey` and
+  `RsaPrivateKey` in `rsa`, had `Boxed` in front. Entries below that say so were written before. The
+  modules `ec::boxed` and `ec::x25519` are private, and `X25519Error` is in `ec` beside the keys it is about.
+- **straumr-crypto**: **Breaking change** for error matching: an RSA private operation whose result
+  fails its check is `rsa::Error::SelfCheck`, when signing and when generating a key. It was `InvalidKey`, which
+  now says only that the components of a key do not fit together.
+- **straumr-crypto**: The `Debug` of a public EC key and of an ECDSA signature shows the curve alone.
 - **straumr-crypto**: No RSA signature is made without randomness. If the system has none, signing
   with `sign_pkcs1v15` or a given PSS salt is `Error::Entropy`, and so is issuing a certificate, a
   request, a CRL or an OCSP response with an RSA key. It reported `EntropyUnavailable` and blinded
@@ -368,7 +466,7 @@ breaking: raise the requirements on all straumr crates together.
 - **All crates** go by the clocks of straumr-time. `SystemClock` has moved there from straumr-http,
   which still exports it, and one timer thread serves all of its sleeps in the process, also the
   pauses of a TLS signer. `WallClock` is new, for the time by the calendar. `SystemClock` is one, and
-  `unix()` gives the time since 1970 or `None`. `Clock::keeps_system_time`, `Timer` and `Wait` are new, for a
+  `unix()` gives the time since 1970 or `None`. `Clock::keeps_system_time`, `Timer` and `TimerWait` are new, for a
   driver that blocks a thread.
   - **straumr-server**: **Breaking changes**: `Clocks` holds an `Option<Arc<dyn Clock>>` and an
     `Arc<dyn WallClock>` in place of two functions, so a clock can have state and wakes whoever waits
@@ -450,7 +548,7 @@ breaking: raise the requirements on all straumr crates together.
   stream goes by the same clock. If the thread was held up at the wrong moment, a wait could end late by
   that long, and the time for a goodbye could be gone. **Breaking changes**: `Bound::clock` is an
   `Arc<dyn Clock>`, and so is the clock that `blocking::WebSocket::from_upgraded_with_clock` takes: give it
-  that of the stream. For a transport of your own, `Waits::until` takes its clock in place of a function,
+  that of the stream. For a transport of your own, `TransportWaits::until` takes its clock in place of a function,
   and `Until::bar`, a `Deadline` after which no write may begin, replaces `Until::last_look`. New are
   `same_time` and `SystemClock::shared`.
 - **straumr-tls**, **straumr-http** and **straumr-sftp**: An asynchronous transport of your own whose calls are
@@ -1019,8 +1117,8 @@ breaking: raise the requirements on all straumr crates together.
   output, also if the close timeout ran out in a send.
 - **straumr-time**: Added `TimedSocket::shutdown`.
 - **straumr-time**: Added `Operation` and `Bound`, with which a driver has a blocking call return for
-  its own timers. A transport takes part with `Waits::until`, `nothing_by` and `no_room_by`.
-  **Breaking changes**: `Waits::no_input` takes that `Until`, and `Exchanged::NotNow` has the error.
+  its own timers. A transport takes part with `TransportWaits::until`, `nothing_by` and `no_room_by`.
+  **Breaking changes**: `TransportWaits::no_input` takes that `Until`, and `Exchanged::NotNow` has the error.
 - **straumr-server**: Routes can have middleware of their own and be put together from
   parts. `web::Routes` is a set of routes with layers around them all, which `App::mount`
   or another set adds, below a prefix that can have captures. `route` and its kin return the
@@ -1235,7 +1333,9 @@ breaking: raise the requirements on all straumr crates together.
   costs none. If the system refuses a thread, that is `VerifierUnavailable` too, and in each case
   the driver tries to tell the peer `internal_error`.
 - **straumr-tls**: `TlsConnector::agent` now honours ureq's proxy configuration,
-  including proxies from the environment, with CONNECT and SOCKS support.
+  including proxies from the environment, with CONNECT and SOCKS support. ureq reads the
+  variables by a rule of its own, which `docs/proxy-discovery.md` compares with that of
+  **straumr-proxy**.
 - **straumr-server** and **straumr-time**: On macOS, a peer closing before socket
   options are set no longer causes setup to fail in the servers, the stub's reset
   path or the constructors of `Socket` and `TimedSocket`.

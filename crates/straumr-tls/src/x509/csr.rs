@@ -348,15 +348,15 @@ mod tests {
     use crate::x509::fault::{ExtensionsRule, NameRule, TextName};
     use crate::x509::{Certificate, DistinguishedName, Time, Validity};
     use straumr_crypto::der::OidBuf;
-    use straumr_crypto::ec::BoxedEcdsaPrivateKey;
+    use straumr_crypto::ec::EcdsaPrivateKey;
 
     fn dns(name: &str) -> GeneralName {
         GeneralName::Dns(name.into())
     }
 
-    fn ec_signer_key() -> BoxedEcdsaPrivateKey {
+    fn ec_signer_key() -> EcdsaPrivateKey {
         let mut rng = crate::test_util::drbg(b"csr-test", b"nonce");
-        BoxedEcdsaPrivateKey::try_generate(straumr_crypto::ec::CurveId::P256, &mut rng).unwrap()
+        EcdsaPrivateKey::try_generate(straumr_crypto::ec::CurveId::P256, &mut rng).unwrap()
     }
 
     #[test]
@@ -951,10 +951,9 @@ mod tests {
     #[test]
     fn pss_signed_csr_verifies_under_its_parameters() {
         use straumr_crypto::keys::{AnyPublicKey, PssParams, PssRestriction};
-        use straumr_crypto::rsa::BoxedRsaPrivateKey;
-        let key =
-            BoxedRsaPrivateKey::from_pkcs1_der(&crate::test_util::rsa_test_key_a().to_pkcs1_der())
-                .unwrap();
+        use straumr_crypto::rsa::RsaPrivateKey;
+        let key = RsaPrivateKey::from_pkcs1_der(&crate::test_util::rsa_test_key_a().to_pkcs1_der())
+            .unwrap();
         for hash in [
             straumr_crypto::hash::HashId::Sha256,
             straumr_crypto::hash::HashId::Sha384,
@@ -1087,8 +1086,7 @@ mod tests {
 
         let mut rng = crate::test_util::drbg(b"ca-key", b"nonce");
         let ca_key =
-            BoxedEcdsaPrivateKey::try_generate(straumr_crypto::ec::CurveId::P384, &mut rng)
-                .unwrap();
+            EcdsaPrivateKey::try_generate(straumr_crypto::ec::CurveId::P384, &mut rng).unwrap();
         let ca_signer = CertSigner::Ecdsa(&ca_key);
         let ca_name = DistinguishedName::common_name("Issuing CA");
         let validity = Validity::new(

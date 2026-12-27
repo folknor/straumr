@@ -315,7 +315,8 @@ unsafe fn run(
         if remaining.is_zero() {
             break;
         }
-        let slice = remaining.min(crate::tuning::CF_RUN_LOOP_SLICE);
+        // The time can be that of a clock that does not end the wait.
+        let slice = remaining.min(straumr_time::SAMPLE);
         // SAFETY: this runs the loop of this thread, in a constant mode.
         let ended = unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, slice.as_secs_f64(), 1) };
         // The source went away. Without this an answer that never comes would

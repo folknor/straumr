@@ -24,24 +24,28 @@ pub use ask::put_off;
 pub use ask::{Asked, ask, come_again};
 #[cfg(feature = "tokio")]
 pub use clock::TokioClock;
-pub use clock::{Alarm, Clock, Cutoff, Limit, Sleep, WallClock, same_time};
+pub use clock::{Alarm, Clock, Cutoff, CutoffSource, Sleep, WallClock, same_time};
 #[doc(hidden)]
 pub use over::known;
 pub use over::{ended_by, lasting, over, poll_again, poll_stream};
 #[cfg(feature = "socket")]
 pub use socket::{Socket, TimedSocket};
 pub use system::SystemClock;
-pub use timer::{Timer, Wait};
+pub use timer::{Timer, TimerWait};
 #[cfg(all(unix, feature = "socket", feature = "tokio"))]
 pub use unix::UnixStream;
 pub use waits::{
-    Bound, Exchanged, Operation, Step, Until, Waits, Watch, Way, exchange, is_recalled, recalled,
-    without_waiting,
+    Bound, Exchanged, Operation, Step, TransportWaits, Until, Watch, Way, exchange, is_recalled,
+    recalled, without_waiting,
 };
 
 /// The longest step in waiting for a deadline. Some timers refuse or overflow
 /// on a distant instant, though the clock can represent it.
 pub const MAX_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How often a wait that nothing may wake looks for a reason to end. Sibling crates depend on it.
+#[doc(hidden)]
+pub const SAMPLE: Duration = Duration::from_millis(100);
 
 /// The timeout, or None for [`Duration::MAX`], which turns it off.
 ///
@@ -91,7 +95,8 @@ impl Backoff {
     }
 }
 
-/// A duration that is not zero, for what is done again at that interval.
+/// A duration that is not zero, for what is done again at that interval, and for a
+/// timeout that would leave no time for anything.
 ///
 /// ```
 /// use std::time::Duration;
@@ -105,6 +110,9 @@ impl Backoff {
 pub struct NonZeroDuration(Duration);
 
 impl NonZeroDuration {
+    /// Off, as a timeout: that of [`Duration::MAX`].
+    pub const MAX: Self = Self(Duration::MAX);
+
     #[must_use]
     pub const fn new(duration: Duration) -> Option<Self> {
         if duration.is_zero() {

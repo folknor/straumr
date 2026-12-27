@@ -1,10 +1,8 @@
 //! Whose turn it is to dial, among the callers that can share a connection.
-use super::{dial::Dial, pool::DialTicket, *};
+use super::{dial::Driven, pool::DialTicket, *};
+use crate::locks::GateLock;
 use std::{collections::BTreeMap, sync::Weak, task::Waker};
-use straumr_base::{
-    Lock,
-    panics::{discard, wake_all},
-};
+use straumr_base::panics::{CallerWaker, discard, wake_all};
 use straumr_time::Deadline;
 
 /// One caller at a time dials, and the others wait in the order in which they came, to
@@ -22,11 +20,8 @@ use straumr_time::Deadline;
 ///
 /// The callers of the blocking client are threads that wait for nothing else, so there is
 /// no attendant for them.
-///
-/// The lock comes after that of the pool. No lock is taken with it held, and no waker of a
-/// caller, no error and no transport is touched.
 #[derive(Default)]
-pub(super) struct Gate(Lock<State>);
+pub(super) struct Gate(GateLock<State>);
 
 #[derive(Default)]
 struct State {
@@ -35,7 +30,7 @@ struct State {
     spots: usize,
     /// Those that wait and were polled since they last had the turn, in the order in which
     /// they came. Without a waker if they were woken to look around.
-    queue: BTreeMap<u64, Option<Waker>>,
+    queue: BTreeMap<u64, Option<CallerWaker>>,
     /// If there is none, nobody is in the queue.
     turn: Option<Turn>,
     /// The answer to all that have a spot. A gate with one is of no use to others.
@@ -43,7 +38,8 @@ struct State {
     /// Only while nobody dials here.
     finished: Option<Finished>,
     attended: bool,
-    /// None if it was woken and has not looked since.
+    /// None if it was woken and has not looked since. It is a task of our own, so its waker can
+    /// be cloned and dropped with the lock held.
     attendant: Option<Waker>,
 }
 
@@ -59,7 +55,7 @@ enum Hold {
     Open(Option<Deadline>),
     /// Its caller is at work and does not come back from its poll with this.
     Working,
-    Dialing(Weak<Dial>),
+    Dialing(Weak<dyn Driven>),
 }
 
 /// A dial that ended well with the attendant, for whoever has the turn next. This hands a
@@ -76,7 +72,7 @@ struct Finished {
 
 impl State {
     /// Gives the turn to the next, who is to be woken once the lock is free.
-    fn pass(&mut self) -> Option<Waker> {
+    fn pass(&mut self) -> Option<CallerWaker> {
         let next = self.queue.pop_first();
         self.turn = next.as_ref().map(|(id, _)| Turn {
             id: *id,
@@ -89,9 +85,9 @@ impl State {
         self.turn.as_ref().is_some_and(|turn| turn.id == id)
     }
 
-    fn all(&mut self) -> Vec<Waker> {
+    fn all(&mut self) -> Vec<CallerWaker> {
         let queue = std::mem::take(&mut self.queue);
-        let attendant = self.attendant.take();
+        let attendant = self.attendant.take().map(CallerWaker::from);
         queue.into_values().chain([attendant]).flatten().collect()
     }
 }
@@ -243,7 +239,7 @@ impl Spot {
     /// Whoever waits is woken for the next look. Whoever has the turn either goes on to dial
     /// or [`leaves it open`](Self::leave_open).
     pub fn look(&self, waker: &Waker) -> Look {
-        let mut waker = Some(waker.clone());
+        let mut waker = Some(CallerWaker::new(waker));
         let mut state = self.gate.0.lock();
         let found = if let Some(failure) = &state.failure {
             Look::Failed(failure.clone())
@@ -275,10 +271,10 @@ impl Spot {
 
     /// From here on the attendant sees to the dial. Returns why not if it is gone by now, and
     /// nobody would.
-    pub fn dials(&self, dial: &Arc<Dial>) -> Option<Error> {
+    pub fn dials(&self, dial: Weak<dyn Driven>) -> Option<Error> {
         let mut state = self.gate.0.lock();
         if let Some(turn) = state.turn.as_mut().filter(|turn| turn.id == self.id) {
-            turn.hold = Hold::Dialing(Arc::downgrade(dial));
+            turn.hold = Hold::Dialing(dial);
         }
         state.failure.clone()
     }
@@ -328,8 +324,9 @@ impl Spot {
     }
 
     /// All that have a spot get this answer, whenever they look. Returns whom to wake.
-    pub fn fail(&self, error: Error) -> Vec<Waker> {
+    pub fn fail(&self, error: Error) -> Vec<CallerWaker> {
         let mut state = self.gate.0.lock();
+        // There is none but that of an attendant that is gone, which has no cause.
         state.failure = Some(error);
         state.all()
     }
@@ -383,7 +380,7 @@ impl Drop for Spot {
         } else {
             None
         };
-        let attendant = state.attendant.take();
+        let attendant = state.attendant.take().map(CallerWaker::from);
         drop(state);
         discard(own);
         discard(finished);
@@ -392,7 +389,7 @@ impl Drop for Spot {
             // Somebody can have come meanwhile, and an attendant that has seen nothing to do.
             let mut state = self.gate.0.lock();
             let next = state.pass();
-            let attendant = state.attendant.take();
+            let attendant = state.attendant.take().map(CallerWaker::from);
             drop(state);
             wake_all(next.into_iter().chain(attendant));
         }
@@ -402,8 +399,8 @@ impl Drop for Spot {
 enum Duty {
     /// Until then, or until it is called.
     Wait(Deadline),
-    Wake(Option<Waker>),
-    Dial(Weak<Dial>),
+    Wake(Option<CallerWaker>),
+    Dial(Weak<dyn Driven>),
     TakeDown(Option<Finished>),
     Over,
 }

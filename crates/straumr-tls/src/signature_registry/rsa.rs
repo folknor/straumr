@@ -8,7 +8,7 @@ use super::RsaForm;
 use crate::x509::Error;
 use straumr_crypto::keys::{AnyPublicKey, PssParams, PssRestriction};
 use straumr_crypto::rsa::{
-    self, BoxedRsaPublicKey, Mgf1Scheme, Pkcs1Digest, PssSalt, PssShake, PssSpec, ShakeScheme,
+    self, Mgf1Scheme, Pkcs1Digest, PssSalt, PssShake, PssSpec, RsaPublicKey, ShakeScheme,
 };
 use straumr_crypto::with_digest;
 
@@ -17,7 +17,7 @@ use straumr_crypto::with_digest;
 fn rsa_key(
     key: &AnyPublicKey,
     permitted: impl FnOnce(&PssRestriction) -> bool,
-) -> Result<&BoxedRsaPublicKey, Error> {
+) -> Result<&RsaPublicKey, Error> {
     match key {
         AnyPublicKey::Rsa(k) => Ok(k),
         AnyPublicKey::RsaPss(k, restriction) if permitted(restriction) => Ok(k),
@@ -140,13 +140,13 @@ mod tests {
         assert!(find_by_oid(algorithm_oid::ID_RSASSA_PSS).is_none());
     }
 
-    fn boxed_pk_from_rsa_test_key() -> BoxedRsaPublicKey {
+    fn rsa_test_public_key() -> RsaPublicKey {
         let pk = rsa_test_key_a().public_key().clone();
         let mut n = [0u8; 256];
         pk.modulus().write_be_bytes(&mut n);
         let mut e = [0u8; 256];
         pk.exponent().write_be_bytes(&mut e);
-        BoxedRsaPublicKey::try_new(
+        RsaPublicKey::try_new(
             straumr_crypto::bignum::BoxedUint::from_be_bytes(&n),
             straumr_crypto::bignum::BoxedUint::from_be_bytes(&e),
         )
@@ -158,7 +158,7 @@ mod tests {
         // SHA-1 is in the registry for opt-in interop. The verify path
         // round-trips a freshly minted SHA-1 RSA signature.
         let key = rsa_test_key_a();
-        let spki = AnyPublicKey::Rsa(boxed_pk_from_rsa_test_key());
+        let spki = AnyPublicKey::Rsa(rsa_test_public_key());
         let sig = key
             .sign_pkcs1v15::<straumr_crypto::hash::Sha1>(b"hi")
             .unwrap();
@@ -178,7 +178,7 @@ mod tests {
         let sig = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
             .sign(&key, b"hi", &mut rng)
             .unwrap();
-        let rsae_spki = AnyPublicKey::Rsa(boxed_pk_from_rsa_test_key());
+        let rsae_spki = AnyPublicKey::Rsa(rsa_test_public_key());
         let unrestricted = pss_spki(None);
         let restricted = pss_spki(Some(pss_params(
             algorithm_oid::ID_SHA256,
@@ -214,7 +214,7 @@ mod tests {
         let sig256 = PssSpec::<ShakeScheme<Shake256>>::new(PssSalt::Digest)
             .sign(&key, b"hi", &mut rng)
             .unwrap();
-        let rsae_spki = AnyPublicKey::Rsa(boxed_pk_from_rsa_test_key());
+        let rsae_spki = AnyPublicKey::Rsa(rsa_test_public_key());
         let unrestricted = pss_spki(None);
         let restricted = pss_spki(Some(pss_params(
             algorithm_oid::ID_SHA256,
@@ -293,7 +293,7 @@ mod tests {
         // as plain `rsaEncryption` (RFC 4055 §3.1 only constrains the
         // parameters when the key is `id-RSASSA-PSS`).
         let key = rsa_test_key_a();
-        let spki = AnyPublicKey::Rsa(boxed_pk_from_rsa_test_key());
+        let spki = AnyPublicKey::Rsa(rsa_test_public_key());
         let mut rng = crate::test_util::drbg(b"reg-pss-pss", b"n");
         let sig = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
             .sign(&key, b"hi", &mut rng)
@@ -312,7 +312,7 @@ mod tests {
 
     fn pss_spki_der(params: Option<alloc::vec::Vec<u8>>) -> alloc::vec::Vec<u8> {
         use straumr_crypto::der::{encode_bit_string, encode_oid, encode_sequence};
-        let pkcs1 = boxed_pk_from_rsa_test_key().to_pkcs1_der();
+        let pkcs1 = rsa_test_public_key().to_pkcs1_der();
         let mut algid = encode_oid(algorithm_oid::ID_RSASSA_PSS);
         if let Some(p) = params {
             algid.extend_from_slice(&p);
@@ -549,7 +549,7 @@ mod tests {
             algorithm_oid::ID_SHA256,
             32,
         )));
-        let rsa_spki = AnyPublicKey::Rsa(boxed_pk_from_rsa_test_key());
+        let rsa_spki = AnyPublicKey::Rsa(rsa_test_public_key());
 
         for spki in [&unrestricted, &r_mixed, &rsa_spki] {
             algo.verify_with_params(spki, b"hi", &mixed, params(HashId::Sha384))
@@ -743,7 +743,7 @@ mod tests {
             );
         }
         // The same signature under an `rsaEncryption` SPKI still verifies.
-        let rsa_spki = AnyPublicKey::Rsa(boxed_pk_from_rsa_test_key());
+        let rsa_spki = AnyPublicKey::Rsa(rsa_test_public_key());
         crate::signature_registry::AlgorithmId::Pkcs1Sha256
             .verify(&rsa_spki, b"hi", &sig)
             .unwrap();
@@ -752,7 +752,7 @@ mod tests {
     #[test]
     fn pkcs1_sha256_verify_via_registry() {
         let key = rsa_test_key_a();
-        let spki = AnyPublicKey::Rsa(boxed_pk_from_rsa_test_key());
+        let spki = AnyPublicKey::Rsa(rsa_test_public_key());
         let sig = key.sign_pkcs1v15::<Sha256>(b"hi").unwrap();
 
         let algo = crate::signature_registry::AlgorithmId::Pkcs1Sha256;

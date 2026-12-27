@@ -1,0 +1,15 @@
+parse-net | https://github.com/jamesgober/parse-net
+Commit 611f4182c624537bb958d5cc060bcdb5f4c9deaf (0.10.0)
+License: Apache-2.0 OR MIT (LICENSES/parse-net-APACHE, LICENSES/parse-net-MIT)
+MIT: Copyright (c) 2026 James Gober
+Apache-2.0: Copyright (C) 2025 James Gober. [https://jamesgober.com]
+src/calendar.rs, the conversions between a date and a count of days. Changed: they
+take every count of days, and refuse a date that does not exist.
+
+purecrypto | https://github.com/KarpelesLab/purecrypto
+Commit 965061f748f8891731e45e747e82ee3830e65556
+License: MIT (LICENSES/purecrypto-MIT)
+Copyright (c) 2026 Karpelès Lab Inc.
+src/base64.rs. Changed: the output is written by the caller, the reader refuses
+whitespace and the spare bits of the last character, and a text of fixed size
+needs no allocation.

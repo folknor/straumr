@@ -207,7 +207,7 @@ fn server_clamps_record_size_limit_above_protocol_max() {
 
 #[test]
 fn both_roles_enforce_record_limits_under_handshake_keys() {
-    use crate::tls::{ContentType, codec::read_record, crypto::Secret};
+    use crate::tls::{ContentType, codec::read_record};
     // EE echoing record_size_limit = 64, followed by an incomplete
     // Certificate. Check both a coalesced EE and a later record.
     let ee = [8, 0, 0, 8, 0, 6, 0, 28, 0, 2, 0, 64];
@@ -235,13 +235,8 @@ fn both_roles_enforce_record_limits_under_handshake_keys() {
         let hello = read_record(&flight).unwrap().unwrap();
         client.read_tls(&flight[..hello.len]);
         client.process_new_packets().unwrap();
-        let suite = client.negotiated_cipher_suite().unwrap().params();
-        let mut sw = suite.crypter(&Secret::new(
-            &client.server_handshake_traffic_secret().unwrap(),
-        ));
-        let mut cw = suite.crypter(&Secret::new(
-            &client.client_handshake_traffic_secret().unwrap(),
-        ));
+        let mut sw = client.server_handshake_traffic_secret().unwrap().crypter();
+        let mut cw = client.client_handshake_traffic_secret().unwrap().crypter();
         let mut fragment = Vec::new();
         if coalesced {
             fragment.extend_from_slice(&ee);
@@ -734,7 +729,6 @@ fn server_rejects_plaintext_bytes_coalesced_behind_client_hello() {
 fn client_rejects_handshake_bytes_trailing_finished_across_key_change() {
     use crate::tls::ContentType;
     use crate::tls::codec::NewSessionTicket;
-    use crate::tls::crypto::{AeadAlg, HashAlg, RecordCrypter, Secret};
 
     let run = |tag: &[u8], trailing: &[u8]| -> (ClientConnection, Result<(), Error>) {
         let (server_config, cert_der) = rsa_server();
@@ -753,13 +747,12 @@ fn client_rejects_handshake_bytes_trailing_finished_across_key_change() {
         server.read_tls(&client.write_tls());
         server.process_new_packets().unwrap();
         let flight = server.write_tls();
-        let shts = server.server_hs_secret_bytes();
-        let (prefix, messages) = split_server_flight(&flight, &shts);
+        let shts = server.server_handshake_traffic_secret().unwrap();
+        let (prefix, messages) = split_server_flight(&flight, shts);
 
         // Regroup: EE, Cert, CV each in their own record; Finished
         // shares a record with `trailing`.
-        let mut writer =
-            RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, &Secret::new(&shts));
+        let mut writer = shts.crypter();
         let mut wire = prefix;
         for m in &messages[..3] {
             wire.extend_from_slice(&writer.encrypt(ContentType::Handshake, m).unwrap());
@@ -813,7 +806,7 @@ fn tls12_client_rejects_handshake_fragment_spanning_ccs() {
     );
     let cert = Certificate::rsa_server_cert(&key, &name, &validity, "loopback.example");
     let der = cert.to_der().to_vec();
-    let boxed = BoxedRsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
+    let boxed = RsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
     let server_config = ServerConfig12::with_rsa(alloc::vec![der.clone()], boxed);
     let mut roots = RootCertStore::new();
     roots.add_der(der).unwrap();
@@ -889,7 +882,7 @@ fn tls12_client_drops_application_data_received_before_finished() {
     );
     let cert = Certificate::rsa_server_cert(&key, &name, &validity, "loopback.example");
     let der = cert.to_der().to_vec();
-    let boxed = BoxedRsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
+    let boxed = RsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
     let mut server_config = ServerConfig12::with_rsa(alloc::vec![der.clone()], boxed);
     server_config.options().key_log = Some(std::sync::Arc::<Capture>::clone(&capture));
     let mut roots = RootCertStore::new();
@@ -926,7 +919,7 @@ fn tls12_client_drops_application_data_received_before_finished() {
     let mut sr = [0u8; 32];
     sr.copy_from_slice(&sh_body[2..34]);
     let sid_len = sh_body[34] as usize;
-    let suite = CipherSuite(u16::from_be_bytes([
+    let suite = CipherSuite::numbered(u16::from_be_bytes([
         sh_body[35 + sid_len],
         sh_body[36 + sid_len],
     ]));
@@ -1005,7 +998,7 @@ fn rsl_loopback(
 fn oversized_rsa_server12() -> (ServerConfig12, Vec<u8>) {
     use crate::x509::{Extension, GeneralName, extension};
     let key = rsa_test_key_a();
-    let boxed = BoxedRsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
+    let boxed = RsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
     let name = DistinguishedName::common_name("loopback.example");
     let validity = Validity::new(
         Time::utc(2024, 1, 1, 0, 0, 0),
@@ -1090,7 +1083,7 @@ fn synthetic_sh_record_with_trailing(trailing: &[u8]) -> Vec<u8> {
     // key_share: group x25519 ‖ vec_u16(32-byte u-coordinate). The
     // curve base point is a perfectly good peer share.
     let mut ks = Vec::new();
-    ks.extend_from_slice(&NamedGroup::X25519.0.to_be_bytes());
+    ks.extend_from_slice(&NamedGroup::X25519.codepoint().to_be_bytes());
     ks.extend_from_slice(&32u16.to_be_bytes());
     ks.push(9);
     ks.extend_from_slice(&[0u8; 31]);
@@ -1120,12 +1113,14 @@ fn synthetic_sh_record_with_trailing(trailing: &[u8]) -> Vec<u8> {
 /// protected handshake messages can be regrouped into records. Returns
 /// `(plaintext SH record ‖ CCS record, [EE, Certificate,
 /// CertificateVerify, Finished] plaintexts)`.
-fn split_server_flight(flight: &[u8], shts: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>) {
+fn split_server_flight(
+    flight: &[u8],
+    shts: &crate::tls::crypto::TrafficSecret,
+) -> (Vec<u8>, Vec<Vec<u8>>) {
     use crate::tls::ContentType;
     use crate::tls::codec::read_record;
-    use crate::tls::crypto::{AeadAlg, HashAlg, RecordCrypter, Secret};
 
-    let mut reader = RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, &Secret::new(shts));
+    let mut reader = shts.crypter();
     let mut prefix = Vec::new();
     let mut messages = Vec::new();
     let mut off = 0usize;

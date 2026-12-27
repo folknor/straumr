@@ -139,7 +139,7 @@ mod tests {
             legacy_version: 0x0303,
             random: [0x42u8; 32],
             session_id: Vec::new(),
-            cipher_suites: alloc::vec![CipherSuite(0x1301)],
+            cipher_suites: alloc::vec![CipherSuite::numbered(0x1301)],
             extensions: alloc::vec![
                 ext::server_name("example.com"),
                 ext::alpn_protocols(&[b"h2".as_slice(), b"acme-tls/1".as_slice()]),
@@ -258,7 +258,7 @@ mod tests {
             legacy_version: 0x0303,
             random: [0u8; 32],
             session_id: Vec::new(),
-            cipher_suites: alloc::vec![CipherSuite(0x1301)],
+            cipher_suites: alloc::vec![CipherSuite::numbered(0x1301)],
             extensions: Vec::new(),
         }
         .encode();
@@ -328,7 +328,7 @@ mod tests {
             legacy_version: 0x0303,
             random: [0x42u8; 32],
             session_id: Vec::new(),
-            cipher_suites: alloc::vec![CipherSuite(0x1301)],
+            cipher_suites: alloc::vec![CipherSuite::numbered(0x1301)],
             extensions: alloc::vec![
                 ext::server_name("example.com"),
                 (ExtensionType::PADDING, alloc::vec![0u8; 3000]),

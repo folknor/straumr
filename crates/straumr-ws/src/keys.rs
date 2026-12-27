@@ -8,6 +8,7 @@
 //! it has not seen; it is not encryption.
 use std::{fmt, sync::Arc, vec::Vec};
 
+use straumr_base::base64;
 use straumr_crypto::{
     Zeroize, Zeroizing,
     hash::{Digest, Sha1},
@@ -88,40 +89,13 @@ pub fn accept_key(key: &[u8]) -> AcceptKey {
     h.update(key);
     h.update(GUID);
     let digest = h.finalize();
-    AcceptKey(encode_base64(&digest))
+    AcceptKey(base64::encode_array(&digest))
 }
 
-const BASE64_ALPHABET: &[u8; 64] =
-    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
+/// Whether this is the Base64 of 16 bytes, in the one form there is of it.
 pub(crate) fn is_opening_key(key: &[u8]) -> bool {
-    // A 16-byte nonce uses 21 full sextets and two bits in the last
-    // sextet. Its four unused bits must be zero before the two pads.
-    let [prefix @ .., tail, b'=', b'='] = key else {
-        return false;
-    };
-    prefix.len() == 21
-        && prefix.iter().all(|byte| BASE64_ALPHABET.contains(byte))
-        && matches!(tail, b'A' | b'Q' | b'g' | b'w')
-}
-
-pub(crate) fn encode_base64<const N: usize>(input: &[u8]) -> [u8; N] {
-    assert_eq!(N, input.len().div_ceil(3) * 4);
-    let mut output = [b'='; N];
-    for (bytes, encoded) in input.chunks(3).zip(output.as_chunks_mut::<4>().0) {
-        let a = bytes[0];
-        let b = bytes.get(1).copied().unwrap_or(0);
-        let c = bytes.get(2).copied().unwrap_or(0);
-        encoded[0] = BASE64_ALPHABET[usize::from(a >> 2)];
-        encoded[1] = BASE64_ALPHABET[usize::from((a & 3) << 4 | b >> 4)];
-        if bytes.len() >= 2 {
-            encoded[2] = BASE64_ALPHABET[usize::from((b & 15) << 2 | c >> 6)];
-        }
-        if bytes.len() == 3 {
-            encoded[3] = BASE64_ALPHABET[usize::from(c & 63)];
-        }
-    }
-    output
+    let mut bytes = 0_usize;
+    base64::decode(key.iter().copied(), |_| bytes += 1).is_ok() && bytes == 16
 }
 
 fn fill_entropy(source: &dyn EntropySource, dest: &mut [u8]) -> Result<(), RngError> {

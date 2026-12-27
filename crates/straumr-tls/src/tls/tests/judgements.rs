@@ -1,7 +1,6 @@
 //! What the diagnostics say about a peer: that it was refused once and in the words of the
 //! error, and the details by the numbers of their judgement and search.
 use super::options::*;
-use crate::observed::observed;
 use crate::tls::pair::run;
 use crate::tls::refusal::expect::*;
 use crate::tls::{
@@ -13,6 +12,7 @@ use crate::tls::{
 use crate::x509::CertSigner;
 use alloc::{sync::Arc, vec, vec::Vec};
 use straumr_diagnostics::{CertificateRejection as Cause, CrlRejection, Event, TlsCrl, TlsRole};
+use straumr_test_support::observed;
 
 const V12: ProtocolVersion = ProtocolVersion::TLSv1_2;
 const V13: ProtocolVersion = ProtocolVersion::TLSv1_3;

@@ -30,60 +30,31 @@ Since then the cryptography has become `straumr-crypto`. Where an entry gives pa
 
 ## TLS-012 - The limits of the TLS crate have several homes, and no page lists them
 
-*From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-*`limits.rs` promises every bound and does not have every bound.*
-
-"Every bound the TLS engines and drivers place on what a peer may send or make them hold." Missing:
-
-- `KEY_UPDATE_SOFT_LIMIT` (`crypto/aead.rs`) and the AES-GCM cap `23_726_566` (`crypto/suite.rs`).
-  The relation that `updates_for_write` relies on, soft limit below the cap, is asserted in a test
-  module, against a second copy of the number.
-- `MAX_CERTIFICATE_ENTRIES`, from `pki`, enforced in `codec/certificate.rs`.
-- `PSK_BINDER_MIN` in `codec/extension.rs`.
-
-`tls-limits-owner` cannot notice. It wants `MAX_` or `MIN_` at the start of the name and the
-declaration at the start of a line, so a suffix, another word, or a constant inside a function or
-module passes. `codec/certificate.rs`, `codec/record.rs`, `codec/mod.rs` and `crypto/` are not in its
-paths.
-
-Move: bring the key update threshold and its assertion into the module, or explain which
-bounds live elsewhere and why. The certificate count, for example, belongs to `pki`.
-
 *From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
-*There is no list of the tunables, and the ones that are fixed cannot be found.*
+*The limits that are fixed cannot be found by a caller.*
 
-`tls/limits.rs` is a good owner for what engines and drivers enforce, and `tls-limits-owner` holds it. What is outside:
-
-| Value | Where | Why the lint misses it |
-|---|---|---|
-| `Backoff::FIRST` 50 us, `Backoff::LONGEST` 10 ms | `stream/signing.rs` | indented, and named neither `MAX_` nor `MIN_` |
-| `MAX_CHAIN` | `tls/identity.rs` | the path is not listed |
-| 64 for the record size limit | `tls/config.rs` | an associated constant named `MIN` |
-
-`SIGNER_WAIT_SLICE` is in `limits.rs`, and the backoff of the same wait is not. Neither are the two limits on threads for
-verifiers that block, `CHECKS` in `stream/crew.rs`: a test beside it holds the rustdoc of `VerifierLimit` to the numbers,
-and nothing holds `HANDSHAKE.md`, `docs/tls-trust.md` and the rustdoc of `TlsStream::new_async`, which name them too. The lint's pattern anchors at the start of a
-line, so any constant in an `impl` gets past it.
+`tls/limits.rs` has what the engines and drivers enforce, and `tls-limits-owner` finds other constants of a number or a time
+in `tls/` and `stream/`, but for a list of names that a wire format gives and for `tls/pki`. The two limits on threads for verifiers that block are there too. A test beside `stream/crew.rs` holds the rustdoc of
+`VerifierLimit` to the numbers, and nothing holds `HANDSHAKE.md`, `docs/tls-trust.md` and the rustdoc of
+`TlsStream::new_async`, which name them too.
 
 For a caller: none of the bounds can be changed (1 MiB of quiet bytes, 4 MiB queues, 128 KiB of handshake,
 64 KiB of hello, 512 KiB while a signer works). That can be the right choice, but no page says "these are fixed on purpose", and
 `docs/timeouts-and-errors.md` mentions TLS readiness but has no table for straumr-tls. It leaves the reader
 to work out that the stream relies on the caller for its deadline.
 
-Move: these constants into `limits.rs`, widen the lint to `^\s*(pub..)?const \w+` with an allow list or at least drop the anchor and add `tls/identity.rs` and `tls/config.rs`, and add a section for the TLS crate to the timeouts page. Enforced by: the wider textlint.
+Move: a section for the TLS crate in the timeouts page, and a test for the copies of the two thread limits.
 
 *From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
 *The budgets of trust have several homes.*
 
 - `x509/limits.rs`: the path and parse limits.
-- `tls/limits.rs`: calls itself "every bound the TLS engines and drivers place on what a peer
-  may send".
+- `tls/limits.rs`: the bounds of the engines and drivers.
 - `x509/ocsp.rs`: `DEFAULT_MAX_AGE`, 24 hours.
 - `system/windows.rs`: `REVOCATION_MILLIS`, 5 seconds.
 - `roots.rs`: `MAX_HASHED_FILE_BYTES`, declared inside a function.
 
-The textlint `tls-limits-owner` covers `conn/` and a few files, and leaves out `tls/pki`,
-`roots.rs` and `system/`. Somebody who asks what can be tuned about trust finds no list. The
+The textlint `tls-limits-owner` leaves out `tls/pki`, `roots.rs` and `system/`. Somebody who asks what can be tuned about trust finds no list. The
 guide lists the search budgets but leaves out the entries of a policy extension (256) and the
 attributes of an RDN (8), either of which can refuse a chain.
 
@@ -94,7 +65,7 @@ the per-certificate limit or the 512 KiB chain limit. Both can bind outside a ha
 Repair: one module for trust with every bound and its relations. Generate the section of the
 guide from it, or check the numbers against it by a test.
 
-Enforce: extend the paths of `tls-limits-owner`, plus `const _: () = assert!(..)` for the
+Enforce: a rule like `tls-limits-owner` for those paths, plus `const _: () = assert!(..)` for the
 relations, as `tls/limits.rs` does already.
 
 *From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
@@ -144,7 +115,7 @@ The receive budgets in `limits.rs` are fixed at compile time. Two consequences:
 
 - A deployment with something larger, a long ML-DSA chain with staples or a proxy that sends
   thousands of tickets, meets `MAX_HANDSHAKE_REASSEMBLY` or the quiet budgets and has no setting.
-  `Identity::new` accepts a chain of up to 16 MiB (`MAX_CHAIN`), and its rustdoc warns that our own
+  `Identity::new` accepts a chain of up to 16 MiB (`MAX_OWN_CHAIN`), and its rustdoc warns that our own
   engines read 128 KiB.
 - Tests exercise the full output cap, peek buffer and quiet message count. The rejected early-data budget is one exception.
   `skip_rejected_early_data(budget)` takes it as an argument, and its tests use 64 and 1024 bytes.
@@ -201,53 +172,6 @@ with the role's handlers as the only thing that differs. `Observed` is then impl
 
 Bench: COVERED - `brokkr bench tls-bulk --suite tls13-aes128-gcm,tls12-ecdhe-ecdsa-aes128-gcm --record-bytes 256`, wall, for the record paths of both versions (`feed` and `compact`); `brokkr bench tls-negotiation --versions tls12,tls13`, kv.us_per_handshake; `brokkr bench tls-idle --build allocations --side client,server --protocol tls12,tls13`, kv.inline_bytes_per_connection.
 
-## TLS-082 - A server and TLS with a proxy tell of no completed handshake
-
-*From `tls-engines`; paths relative to `crates/`.*
-
-`Event::HttpTlsEstablished` says what TLS with an origin has settled, for every dial of the HTTP client and of a
-WebSocket, and `Event::handshake()` gives the version, suite, group and retry of any event that has them. The other two who run
-TLS here tell nothing. So "who still speaks 1.2" is answered for origins, and not for the clients of a server or for
-an `https` proxy.
-
-Move: a `ServerTlsEstablished { connection: ServerConnection, handshake }`, told where a listener's handshake is over and the
-`Info` of `straumr-server/src/tls.rs` is made, and a `ProxyTlsEstablished { route: ProxyRoute, handshake }`, told in `reach` of
-`straumr-proxy/src/connector.rs`, both with `HandshakeInfo::diagnostic()` and an arm in `Event::handshake()`. A login can need a new
-connection to the proxy, so the second can come several times for one route. That is right, and its documentation has to say so.
-`Acceptor::accept`, `accept_async` and `accept_http2` know no `ServerConnection`: their caller has the
-`Info`. straumr-tls itself tells nothing, since only whoever runs a connection knows which one it is.
-`docs/timeouts-and-errors.md` says at `HttpTlsEstablished` that these two are missing.
-
-Bench: N/A
-
-## TLS-085 - The engine lints miss some ways of writing the same rule
-
-*From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-The rules in `brokkr.toml` depend on spelling and on which paths they cover.
-
-| Rule | Passes today | Why |
-| --- | --- | --- |
-| `tls-limits-owner` | `PSK_BINDER_MIN` and `KEY_UPDATE_SOFT_LIMIT` | The rule checks prefixes and omits `crypto/`. |
-| `tls-codepoint-owner` | The table in `codec/primitives.rs` used by `SupportedCipherSuite::offer_name` | The rule omits the codec and looks for numeric constructor arguments. |
-| `tls-engine-no-expect-set` | The length checks in `crypto/schedule.rs` | The rule checks only `conn/` and requires the word "set". |
-
-Where a type can do it, as `ProtocolFault` does for the reason of a refusal, it is the better tool, since none of these
-patterns could be written so that the next variation is caught.
-
-Bench: N/A
-
-## TLS-099 - Outside Unix the key log has almost no protection, and only the docs say so
-
-*From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
-
-On Windows neither owner nor permissions are looked at. A new file can inherit permissions from its directory that let other users
-read the session secrets. The rustdoc has it in its last paragraph. Nothing at run time tells the caller, who asked for an "owner-only" file by
-using this function and not `File::create`. Move: set a DACL for the owner (`windows-sys` is already there, but optional), or
-refuse on systems without a check unless called by a name that says so. Enforced by: a Windows test in CI.
-
-Bench: N/A
-
 ## TLS-104 - The blocking and the asynchronous driver each have the rules of the stream
 
 *From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
@@ -265,17 +189,6 @@ mapping `WouldBlock` to `Pending` with the error kept beside it, and have the bl
 real rewrite of the most delicate file here, and `stream/tests.rs` is a good net for it. Enforced by: there being one loop.
 
 Bench: COVERED - `brokkr bench tls-stream --driver blocking,tokio,futures-io --transport memory,choppy`, wall, and kv.writes_per_record, flushes_per_record and reads_per_record; per call `--read-bytes 1` or `--write-bytes 1` with kv.ns_per_read and kv.ns_per_write. Constructors: `brokkr bench tls-connect --driver blocking,tokio,futures-io`. The alerts and the order of failures are for the tests.
-
-## TLS-118 - The example for renewing a staple drops the stapled CRL
-
-The rustdoc of `ServerIdentity` in `crates/straumr-tls/src/tls/identity.rs` renews an OCSP response with
-`ServerIdentity::new(server.identity().identity().clone())`, which staples nothing but the new response. A server that
-also stapled a CRL loses it without a word. `server.identity().clone().stapled_ocsp_response(..)` keeps it.
-
-Move: the example starts from `server.identity().clone()`, and the sentence above it says that starting from
-`identity()` drops every staple.
-
-Bench: N/A
 
 ## TLS-119 - Client authentication and a single staple cannot be changed on a built server configuration
 
@@ -301,23 +214,6 @@ random source of the caller's can be given to them, a signature made elsewhere c
 Move: a `CertificationRequest::prepare(sig_alg, subject, subject_key, extensions)` that makes the checks of
 `create_with_extensions`, and a `PreparedRequest`, exported from `mod.rs`. A request holds the key that has to verify it,
 so its `finish` can check the signature, which `PreparedCertificate::finish` cannot.
-
-Bench: N/A
-
-## TLS-121 - Two module docs of certificate verification describe less than the code does
-
-*Paths relative to `crates/straumr-tls/src/`. Documentation only.*
-
-- The module doc of `x509/crl.rs` says that the chain validator uses a `CrlStore` "to short-circuit any
-  signed-by-the-anchor certificate that appears in a covering CRL". `check_edge` in `tls/pki/search.rs` calls
-  `check_revocation` for each certificate of a path under whatever issued it, so also for those under an intermediate,
-  and a list that names the issuer but cannot be used makes the path fail.
-- The module doc of `tls/pki/verify.rs` states the rules for the leaf for servers only ("it must include
-  `id-kp-serverAuth`"), while `check_leaf_profile` in that file takes a `ChainPurpose` and asks for the purpose of a
-  client where a client is judged. It also says "Search the supplied issuer pool with a shared work budget", and that
-  search is in `search.rs`.
-
-Move: say what the code does in both.
 
 Bench: N/A
 

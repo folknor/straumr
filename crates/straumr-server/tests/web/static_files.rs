@@ -1,0 +1,230 @@
+use super::*;
+
+#[cfg(feature = "files")]
+#[test]
+fn validators_before_ranges() {
+    use files::*;
+    let get = |fields: &str| {
+        embedded(
+            &head(fields).view(),
+            "text/plain",
+            &[Asset {
+                data: b"abcdef",
+                encoding: straumr_http_core::ContentCoding::Identity,
+                etag: "\"v1\"",
+            }],
+        )
+        .response()
+        .clone()
+    };
+    for (span, status, data) in [
+        ("bytes=1-3", 206, "bcd"),
+        ("bytes=-2", 206, "ef"),
+        ("bytes=4-", 206, "ef"),
+        ("bytes=-0", 416, ""),
+        ("bytes=999999999999999999999999-", 416, ""),
+        ("bytes=5-999999999999999999999", 206, "f"),
+        ("bytes=2-1", 200, "abcdef"),
+        ("bytes=0-1,2-3", 200, "abcdef"),
+    ] {
+        let r = get(&format!("Range: {span}\r\n"));
+        assert_eq!(r.status(), status);
+        assert_eq!(r.body_bytes().unwrap(), data.as_bytes());
+    }
+    for (cond, status) in [
+        ("If-Match: W/\"v1\"", 412),
+        ("If-None-Match: W/\"v1\"", 304),
+        ("If-Range: \"v1\"", 206),
+        ("If-Range: W/\"v1\"", 200),
+        ("Range: bytes=0-1", 200),
+    ] {
+        assert_eq!(
+            get(&format!("Range: bytes=2-3\r\n{cond}\r\n")).status(),
+            status
+        );
+    }
+    assert_eq!(get("Accept-Encoding: *;q=0\r\n").status(), 406);
+}
+/// Only dates with a year of two digits depend on it.
+#[cfg(all(feature = "files", any(unix, windows)))]
+const NOW: Option<std::time::SystemTime> = Some(std::time::SystemTime::UNIX_EPOCH);
+
+#[cfg(all(feature = "files", any(unix, windows)))]
+#[test]
+fn disk_variants_and_traversal() {
+    use files::*;
+    let scratch = straumr_test_support::Scratch::new("web");
+    let root = scratch.path().join("public");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(scratch.path().join("Cargo.toml"), b"private").unwrap();
+    std::fs::write(root.join("a"), b"original").unwrap();
+    std::fs::write(root.join("a.br"), b"brotli").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("..", root.join("link")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("../Cargo.toml", root.join("a.gz")).unwrap();
+    #[cfg(windows)]
+    for link in [
+        std::os::windows::fs::symlink_dir(scratch.path(), root.join("link")),
+        std::os::windows::fs::symlink_file(scratch.path().join("Cargo.toml"), root.join("a.gz")),
+    ] {
+        if let Err(error) = link {
+            // Windows requires Developer Mode or SeCreateSymbolicLinkPrivilege.
+            assert_eq!(error.raw_os_error(), Some(1314), "{error}");
+        }
+    }
+    let dir = Directory::open(&root).unwrap();
+    for path in [
+        "..",
+        "../Cargo.toml",
+        "a.gz",
+        "%2e%2e/Cargo.toml",
+        "link/Cargo.toml",
+        "%00",
+        "%2f",
+        "a%5cb",
+        "NUL",
+        "/a",
+        "a/",
+        "%ff",
+    ] {
+        assert_eq!(
+            dir.serve(&head("").view(), RawPath::new(path), "text/plain", NOW)
+                .response()
+                .status(),
+            404
+        );
+    }
+    let release = Directory::open_release(&root, 42).unwrap();
+    let published = release.serve(
+        &head("Accept-Encoding: br\r\n").view(),
+        RawPath::new("a"),
+        "text/plain",
+        NOW,
+    );
+    assert_eq!(
+        published.response().header_value("etag"),
+        Some(&b"W/\"br-000000000000002a\""[..])
+    );
+    assert!(published.response().header_value("last-modified").is_none());
+
+    let serve = |s: &str| dir.serve(&head(s).view(), RawPath::new("a"), "text/plain", NOW);
+    let reply = serve("Accept-Encoding: br, gzip;q=0\r\nRange: bytes=1-2\r\n");
+    assert_eq!(reply.response().status(), 206);
+    assert_eq!(
+        reply.response().header_value("content-encoding").unwrap(),
+        b"br"
+    );
+    let mut out = vec![];
+    block_on(reply.into_reader().unwrap().read_to_end(&mut out)).unwrap();
+    assert_eq!(out, b"ro");
+    let original = serve("");
+    let date =
+        std::str::from_utf8(original.response().header_value("last-modified").unwrap()).unwrap();
+    assert_eq!(
+        serve(&format!("If-Modified-Since: {date}\r\n"))
+            .response()
+            .status(),
+        304
+    );
+    assert_eq!(
+        serve("If-Unmodified-Since: Sun, 06 Nov 1994 08:49:37 GMT\r\n")
+            .response()
+            .status(),
+        412
+    );
+}
+
+#[cfg(feature = "files")]
+#[test]
+fn web_contract_file_method_precedes_negotiation() {
+    let mut conn = ServerConn::new();
+    let wire = b"POST / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: *;q=0\r\n\r\n";
+    assert_eq!(conn.feed(wire), wire.len());
+    let ServerEvent::Request(h) = conn.poll().unwrap() else {
+        panic!("expected a request")
+    };
+    let check = |reply: Reply| {
+        assert_eq!(reply.response().status(), 405);
+        assert_eq!(
+            reply.response().header_value("allow"),
+            Some(&b"GET, HEAD"[..])
+        );
+    };
+    check(files::embedded(
+        &h,
+        "text/plain",
+        &[files::Asset {
+            data: b"file",
+            encoding: straumr_http_core::ContentCoding::Identity,
+            etag: "\"file\"",
+        }],
+    ));
+    #[cfg(any(unix, windows))]
+    {
+        let root = straumr_test_support::Scratch::new("file-method");
+        std::fs::write(root.path().join("item"), b"file").unwrap();
+        let dir = files::Directory::open(root.path()).unwrap();
+        check(dir.serve(&h, RawPath::new("item"), "text/plain", NOW));
+    }
+}
+
+/// Windows opens `.git` as `GIT~1` too, and that says nothing of the dot.
+#[cfg(all(feature = "files", any(unix, windows)))]
+#[test]
+fn short_names_and_what_is_no_file_are_not_found() {
+    let root = straumr_test_support::Scratch::new("short");
+    let dir = files::Directory::open(root.path()).unwrap();
+    let status = |name: &str| {
+        let reply = dir.serve(&head("").view(), RawPath::new(name), "text/plain", NOW);
+        assert!(reply.error().is_none(), "{name}: {:?}", reply.error());
+        reply.response().status().as_u16()
+    };
+    for (name, expected) in [
+        ("GIT~1", 404),
+        ("web~12.con", 404),
+        ("a~b.txt", 200),
+        ("a~.txt", 200),
+        ("a~1b.txt", 200),
+        ("a~1.html", 200),
+        ("a~1.b.c", 200),
+        ("longer-name~1.txt", 200),
+    ] {
+        std::fs::write(root.path().join(name), b"x").unwrap();
+        assert_eq!(status(name), expected, "{name}");
+    }
+    std::fs::create_dir(root.path().join("SUB~1")).unwrap();
+    std::fs::create_dir(root.path().join("sub")).unwrap();
+    for parent in ["SUB~1", "sub"] {
+        std::fs::write(root.path().join(parent).join("item"), b"x").unwrap();
+    }
+    assert_eq!(status("SUB%7E1/item"), 404);
+    assert_eq!(status("sub/item"), 200);
+    // Neither is a file, nor is a file a directory.
+    assert_eq!(status("sub"), 404);
+    assert_eq!(status("a~b.txt/item"), 404);
+    #[cfg(unix)]
+    {
+        let _listener = std::os::unix::net::UnixListener::bind(root.path().join("s")).unwrap();
+        assert_eq!(status("s"), 404);
+    }
+}
+
+#[cfg(all(feature = "files", unix))]
+#[test]
+fn web_contract_file_names_at_the_filesystem_limit() {
+    let root = straumr_test_support::Scratch::new("file-name");
+    let name = "x".repeat(255);
+    let path = root.path().join(&name);
+    std::fs::write(&path, b"file").unwrap();
+    let error = files::Directory::open(&path).err().unwrap();
+    assert_eq!(error.kind(), std::io::ErrorKind::NotADirectory);
+    assert!(!error.to_string().contains(&name));
+
+    let dir = files::Directory::open(root.path()).unwrap();
+    for (offer, expected) in [("gzip", 200), ("gzip, identity;q=0", 406)] {
+        let h = head(&format!("Accept-Encoding: {offer}\r\n"));
+        let reply = dir.serve(&h.view(), RawPath::new(&name), "text/plain", NOW);
+        assert_eq!(reply.response().status(), expected, "{:?}", reply.error());
+    }
+}

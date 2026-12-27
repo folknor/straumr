@@ -103,7 +103,7 @@ fn rejects_duplicate_extensions_in_server_hello() {
     // Build a ServerHello with two supported_versions extensions.
     let sv_body = alloc::vec![0x03, 0x04];
     let mut ks_body = Vec::new();
-    put_u16(&mut ks_body, NamedGroup::X25519.0);
+    put_u16(&mut ks_body, NamedGroup::X25519.codepoint());
     let key_body: Vec<u8> = alloc::vec![0u8; 32];
     crate::tls::codec::with_len_u16(&mut ks_body, |b| b.extend_from_slice(&key_body));
     let sh = ServerHello {
@@ -159,7 +159,7 @@ fn rejects_unoffered_cipher_suite_in_server_hello() {
 
     let sv_body = alloc::vec![0x03, 0x04];
     let mut ks_body = Vec::new();
-    put_u16(&mut ks_body, NamedGroup::X25519.0);
+    put_u16(&mut ks_body, NamedGroup::X25519.codepoint());
     let key_body: Vec<u8> = alloc::vec![0u8; 32];
     crate::tls::codec::with_len_u16(&mut ks_body, |b| b.extend_from_slice(&key_body));
     let sh = ServerHello {
@@ -214,7 +214,7 @@ fn rejects_unoffered_key_share_group_in_server_hello() {
     // key_share for SECP256R1 (un-offered). The group is rejected before
     // the public key is ever used, so a placeholder body suffices.
     let mut ks_body = Vec::new();
-    put_u16(&mut ks_body, NamedGroup::SECP256R1.0);
+    put_u16(&mut ks_body, NamedGroup::SECP256R1.codepoint());
     let key_body: Vec<u8> = alloc::vec![0u8; 65];
     crate::tls::codec::with_len_u16(&mut ks_body, |b| b.extend_from_slice(&key_body));
     let sh = ServerHello {
@@ -248,9 +248,9 @@ fn rejects_unoffered_key_share_group_in_server_hello() {
 /// `the_default_client_answers_a_retry_for_every_group_it_did_not_share`.)
 #[test]
 fn rejects_server_hello_key_share_for_a_group_without_a_client_share() {
-    use straumr_crypto::ec::{BoxedEcdhPrivateKey, x25519::X25519PrivateKey};
+    use straumr_crypto::ec::{EcdhPrivateKey, X25519PrivateKey};
     let mut rng = crate::test_util::drbg(b"no-share-group", b"nonce");
-    let p256 = BoxedEcdhPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+    let p256 = EcdhPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let x25519 = X25519PrivateKey::try_generate(&mut rng).unwrap();
     for (group, key) in [
         (NamedGroup::SECP256R1, p256.public_key().to_sec1()),
@@ -273,11 +273,11 @@ fn rejects_server_hello_key_share_for_a_group_without_a_client_share() {
 #[test]
 fn the_server_hello_after_a_retry_keeps_to_the_shares() {
     use super::retry::{synthetic_cookie_only_hrr_record, synthetic_hrr_record};
-    use straumr_crypto::ec::{BoxedEcdhPrivateKey, x25519::X25519PrivateKey};
+    use straumr_crypto::ec::{EcdhPrivateKey, X25519PrivateKey};
     const P: NamedGroup = NamedGroup::SECP384R1;
     const X: NamedGroup = NamedGroup::X25519;
     let mut rng = crate::test_util::drbg(b"after-retry", b"nonce");
-    let p384 = BoxedEcdhPrivateKey::try_generate(CurveId::P384, &mut rng).unwrap();
+    let p384 = EcdhPrivateKey::try_generate(CurveId::P384, &mut rng).unwrap();
     let p384 = p384.public_key().to_sec1();
     let x25519 = X25519PrivateKey::try_generate(&mut rng).unwrap();
     let x25519 = x25519.public_key().as_bytes().to_vec();
@@ -439,7 +439,7 @@ fn hostile_shares_for_the_nist_groups_are_illegal_parameters() {
             let mut share = original;
             tamper(&mut share);
             let mut ks_body = Vec::new();
-            put_u16(&mut ks_body, group.0);
+            put_u16(&mut ks_body, group.codepoint());
             crate::tls::codec::with_len_u16(&mut ks_body, |b| b.extend_from_slice(&share));
             let sh = ServerHello {
                 random: [0x33; 32],
@@ -564,7 +564,7 @@ fn tls13_server_rejects_non_null_compression_methods() {
 fn synthetic_tls13_server_hello(group: NamedGroup, key: &[u8]) -> Vec<u8> {
     use crate::tls::codec::{ExtensionType, ServerHello, put_u16, write_record};
     let mut ks_body = Vec::new();
-    put_u16(&mut ks_body, group.0);
+    put_u16(&mut ks_body, group.codepoint());
     crate::tls::codec::with_len_u16(&mut ks_body, |b| {
         b.extend_from_slice(key);
     });

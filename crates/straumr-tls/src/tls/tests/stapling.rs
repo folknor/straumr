@@ -13,7 +13,7 @@ use crate::x509::{
     OcspResponseBuilder, Time, extension,
 };
 use alloc::{sync::Arc, vec, vec::Vec};
-use straumr_crypto::ec::BoxedEcdsaPrivateKey;
+use straumr_crypto::ec::EcdsaPrivateKey;
 
 const V13: ProtocolVersion = ProtocolVersion::TLSv1_3;
 
@@ -24,7 +24,7 @@ const WRONG_KEY: crate::x509::Error =
 /// A certificate, its key and its name.
 struct Ca {
     cert: Certificate,
-    key: BoxedEcdsaPrivateKey,
+    key: EcdsaPrivateKey,
     name: DistinguishedName,
 }
 
@@ -552,7 +552,7 @@ fn a_staple_on_a_pinned_leaf_needs_its_ca() {
 }
 
 /// A responder certificate of `ca`.
-fn responder(ca: &Ca, name: &str, key: &BoxedEcdsaPrivateKey, serial: u64) -> Certificate {
+fn responder(ca: &Ca, name: &str, key: &EcdsaPrivateKey, serial: u64) -> Certificate {
     Certificate::issue_with_extensions(
         &CertSigner::Ecdsa(&ca.key),
         &ca.name,

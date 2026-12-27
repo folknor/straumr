@@ -254,7 +254,10 @@ impl core::fmt::Display for ExtraRootError {
     }
 }
 
-impl core::error::Error for ExtraRootError {
+impl core::error::Error for ExtraRootError
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match &self.fault {
             ExtraRootFault::Refused(cause) => Some(cause),
@@ -416,7 +419,7 @@ impl core::fmt::Display for PlatformError {
     }
 }
 
-impl core::error::Error for PlatformError {}
+impl core::error::Error for PlatformError where Self: Send + Sync + 'static {}
 
 #[cfg(any(windows, target_os = "macos"))]
 fn platform_extras(roots: impl IntoIterator<Item = Vec<u8>>) -> io::Result<Vec<Extra>> {

@@ -1,7 +1,12 @@
 //! The client's connection slots: who holds each one, and who waits for one.
+use super::pipe::Room;
 use super::*;
-use std::{collections::VecDeque, future::poll_fn, sync::MutexGuard, task::Waker};
-use straumr_base::{Lock, panics::wake_all};
+use crate::locks::SlotsLock;
+use std::{collections::VecDeque, future::poll_fn};
+use straumr_base::{
+    RankedGuard,
+    panics::{CallerWaker, wake_all},
+};
 
 /// Every connection holds a slot from its dial until its pump and its socket
 /// are gone, which is some time after it stopped taking requests.
@@ -11,19 +16,17 @@ use straumr_base::{Lock, panics::wake_all};
 /// more callers waiting than held slots of connections that are leaving, which
 /// cannot be undone. A slot that comes back goes to the caller that has waited
 /// longest, and a newcomer cannot take it.
-///
-/// Locks are taken in the order pool, slots, capacity, waiting.
 pub(crate) struct Slots {
     max: usize,
-    table: Lock<Table>,
+    table: SlotsLock<Table>,
 }
 
 #[derive(Default)]
 struct Table {
     /// Without a connection while it is being dialed.
-    held: BTreeMap<u64, Option<Arc<Capacity>>>,
+    held: BTreeMap<u64, Option<Arc<dyn Room>>>,
     /// Not empty only while every slot is held.
-    queue: VecDeque<(u64, Option<Waker>)>,
+    queue: VecDeque<(u64, Option<CallerWaker>)>,
 }
 
 /// A slot, or a place in the queue for one. Dropping it gives up either.
@@ -36,11 +39,11 @@ impl Slots {
     pub(crate) fn new(max: usize) -> Arc<Self> {
         Arc::new(Self {
             max,
-            table: Lock::default(),
+            table: SlotsLock::default(),
         })
     }
 
-    fn lock(&self) -> MutexGuard<'_, Table> {
+    fn lock(&self) -> RankedGuard<'_, Table> {
         self.table.lock()
     }
 
@@ -93,7 +96,7 @@ impl Slot {
         poll_fn(move |cx| {
             // A caller's waker can run any code when it is cloned or dropped,
             // so that happens outside the lock.
-            let mut waker = Some(cx.waker().clone());
+            let mut waker = Some(CallerWaker::new(cx.waker()));
             let mut table = slots.lock();
             if table.held.contains_key(&own) {
                 return Poll::Ready(());
@@ -109,14 +112,14 @@ impl Slot {
             drop(table);
             discard(waker);
             for connection in leaving {
-                connection.wake.wake();
+                connection.call();
             }
             Poll::Pending
         })
     }
 
     /// The connection this slot is for from now on.
-    pub(super) fn serve(&self, cap: Arc<Capacity>) {
+    pub(super) fn serve(&self, cap: Arc<dyn Room>) {
         if let Some(held) = self.slots.lock().held.get_mut(&self.id) {
             *held = Some(cap);
         }
@@ -172,7 +175,7 @@ mod tests {
         let slots = Slots::new(1);
         let held = slots.claim().unwrap();
         // Its connection takes no more requests.
-        let (entry, _, _line) = Entry::open(1, 1, None, None);
+        let (entry, _, _line) = Entry::open(1, Protocol::Http1, 1, None, None);
         held.serve(entry.capacity());
         drop(entry);
         let next = slots.claim().unwrap();
@@ -192,7 +195,7 @@ mod tests {
         let dialing = slots.claim().unwrap();
         let slot = slots.claim().unwrap();
         assert!(slots.claim().is_none(), "nothing is on its way back");
-        let (entry, reservation, _line) = Entry::open(1, 1, None, None);
+        let (entry, reservation, _line) = Entry::open(1, Protocol::Http1, 1, None, None);
         slot.serve(entry.capacity());
         assert!(slots.claim().is_none(), "the connection is in use");
         drop(reservation);
@@ -226,7 +229,7 @@ mod tests {
         let slots = Slots::new(2);
         let leaving = [(); 2].map(|()| {
             let slot = slots.claim().unwrap();
-            let (entry, _, _line) = Entry::open(1, 1, None, None);
+            let (entry, _, _line) = Entry::open(1, Protocol::Http1, 1, None, None);
             slot.serve(entry.capacity());
             slot
         });

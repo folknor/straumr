@@ -1,5 +1,5 @@
 use super::{
-    NoPlace, NoValue, NoWorker, Refusal, Threads, Upgraded, Values, blocking,
+    NoPlace, NoValue, NoWorker, Refusal, Upgraded, Values, blocking,
     blocks::Owed,
     chunks::Chunks,
     filter::{Awaited, BodyFilter, BodyReader, Chain, Destination, Filtered, Work, broken_off},
@@ -28,8 +28,23 @@ pub(crate) enum Reader {
     Filtered(Box<Filtered>),
 }
 impl Reader {
-    pub(super) fn plain(reader: impl AsyncRead + Unpin + Send + 'static) -> Self {
+    /// Every reader that the application gives a reply comes by here, and may be one that it
+    /// has from [`Reply::into_reader`].
+    pub(super) fn plain(mut reader: impl AsyncRead + Unpin + Send + 'static) -> Self {
+        if let Some(body) = (&mut reader as &mut dyn Any).downcast_mut::<BodyReader>() {
+            body.send_on();
+        }
         Self::Plain(Box::new(reader))
+    }
+    /// The bytes of a buffered reply behind its filters.
+    pub(super) fn held(bytes: Bytes, chain: Option<Box<Chain>>) -> Self {
+        Self::plain(Cursor::new(bytes)).through(chain)
+    }
+    pub(super) fn through(self, chain: Option<Box<Chain>>) -> Self {
+        match chain {
+            Some(chain) => Self::Filtered(Box::new(Filtered::new(self, chain))),
+            None => self,
+        }
     }
     /// Whether [`beat`](Self::beat) can do anything.
     pub(super) fn beats(&self) -> bool {
@@ -64,65 +79,66 @@ impl AsyncRead for Reader {
 }
 pub(super) type SyncReader = Box<dyn io::Read + Send>;
 pub(super) type Producer = Box<dyn FnOnce(&mut dyn io::Write) -> io::Result<()> + Send>;
-type Takeover = Box<dyn FnOnce(Upgraded<blocking::Stream>) -> io::Result<()> + Send>;
+pub(super) type Takeover = Box<dyn FnOnce(Upgraded<blocking::Stream>) -> io::Result<()> + Send>;
 #[cfg(feature = "tokio")]
-type TokioTakeover =
+pub(super) type TokioTakeover =
     Box<dyn FnOnce(Upgraded<super::runtime::Stream>) -> super::Task<io::Result<()>> + Send>;
-type Opening = Box<
+pub(super) type Opening = Box<
     dyn FnOnce(
             Upgraded<blocking::Stream>,
             blocking::Notify,
         ) -> io::Result<Box<dyn blocking::Session>>
         + Send,
 >;
-/// Where a reply's body comes from. Only the blocking HTTP/1 driver runs
-/// synchronous sources on the connection's thread.
+/// Where a reply's body comes from.
 pub(crate) enum Source {
     Async(Reader),
-    Blocking(SyncReader),
-    Push(Producer),
     /// The bytes of a buffered reply behind filters. They need no worker and
     /// wait for nobody, so no budget for a silent source applies.
     Held(Bytes),
+    /// Synchronous code. Only the blocking HTTP/1 driver runs it on the connection's thread.
+    Work(Work, Home),
 }
-impl Source {
-    pub(super) fn reader(&mut self) -> &mut Reader {
+impl Default for Source {
+    fn default() -> Self {
+        Self::Held(Bytes::new())
+    }
+}
+/// Where synchronous code of a reply runs if somebody has to start it on a worker.
+pub(crate) enum Home {
+    /// No app has had it yet. These are the workers that whoever made it has given it.
+    Unclaimed(Option<sync::Workers>),
+    App(sync::Offload),
+}
+impl Default for Home {
+    fn default() -> Self {
+        Self::Unclaimed(None)
+    }
+}
+impl Home {
+    /// For whoever starts it outside of any exchange, as the public
+    /// [`Reply::into_reader`] says.
+    fn into_offload(self) -> sync::Offload {
         match self {
-            Self::Async(reader) => reader,
-            _ => unreachable!("joined, or launched on its worker with the head"),
+            Self::App(offload) => offload,
+            Self::Unclaimed(workers) => sync::Offload {
+                workers: workers.unwrap_or_else(sync::Workers::shared),
+                whose: super::Whose::default(),
+                ambient: sync::Ambient::here(),
+            },
         }
     }
 }
 /// A source and the filters it goes through, neither of them started.
+/// [`furnish`](super::stage::furnish) takes them out of here for a driver.
 pub(crate) struct Streamed {
     pub(super) source: Source,
     /// Boxed, since few replies have one.
     pub(super) chain: Option<Box<Chain>>,
-    /// Where a synchronous source runs, once an app has said so.
-    pub(super) offload: Option<sync::Offload>,
 }
 impl Streamed {
     fn new(source: Source, chain: Option<Box<Chain>>) -> Box<Self> {
-        Box::new(Self {
-            source,
-            chain,
-            offload: None,
-        })
-    }
-    fn take(&mut self) -> (Source, Option<Box<Chain>>) {
-        let nothing = Source::Held(Bytes::new());
-        (
-            std::mem::replace(&mut self.source, nothing),
-            self.chain.take(),
-        )
-    }
-    /// Whether this body needs a worker on a driver that can (`inline`) or
-    /// cannot run synchronous code in place.
-    pub(super) fn offloads(&self, inline: bool) -> bool {
-        match self.source {
-            Source::Async(_) | Source::Held(_) => false,
-            Source::Blocking(_) | Source::Push(_) => !inline,
-        }
+        Box::new(Self { source, chain })
     }
     /// What the source itself has declared, before any filter.
     pub(super) fn declared(&self, response: &Response) -> Option<u64> {
@@ -133,94 +149,11 @@ impl Streamed {
         }
     }
     /// The body as a whole. The head may say less of it than is known.
-    fn length(&self, response: &Response) -> Option<u64> {
+    pub(super) fn length(&self, response: &Response) -> Option<u64> {
         match &self.chain {
             Some(chain) => chain.output(),
             None => self.declared(response),
         }
-    }
-    /// Start a synchronous source with its filters on the worker reserved for
-    /// it. From here on it is a reader. The response is the one it belongs to.
-    pub(super) fn launch(&mut self, admitted: sync::Admitted, response: &Response) {
-        let length = self.length(response);
-        let (source, chain) = self.take();
-        let work = match source {
-            Source::Blocking(reader) => Work::Read(reader),
-            Source::Push(producer) => Work::Write(producer),
-            Source::Async(_) | Source::Held(_) => unreachable!("nothing to offload"),
-        };
-        self.source = Source::Async(sync::pipe(work, chain, length, admitted));
-    }
-    /// Read any other source through its filters.
-    pub(super) fn join(&mut self) {
-        let (source, chain) = self.take();
-        let source = match source {
-            Source::Async(reader) => reader,
-            Source::Held(bytes) => Reader::plain(Cursor::new(bytes)),
-            source => {
-                (self.source, self.chain) = (source, chain);
-                return;
-            }
-        };
-        self.source = Source::Async(match chain {
-            Some(chain) => Reader::Filtered(Box::new(Filtered::new(source, chain))),
-            None => source,
-        });
-    }
-    /// What a driver that may block writes from in place. An unfiltered
-    /// reader it reads by itself.
-    pub(super) fn work(&mut self) -> Option<(Work, Option<Box<Chain>>)> {
-        match (&self.source, &self.chain) {
-            (Source::Push(_), _) | (Source::Blocking(_), Some(_)) => {}
-            _ => return None,
-        }
-        Some(match self.take() {
-            (Source::Push(producer), chain) => (Work::Write(producer), chain),
-            (Source::Blocking(reader), chain) => (Work::Read(reader), chain),
-            _ => unreachable!("just seen"),
-        })
-    }
-    /// A synchronous source, to be run in place by whoever wants the bytes and
-    /// has no connection to count them. The chain does that, so there always
-    /// is one.
-    fn drain(&mut self, response: &Response) -> Option<(Work, Box<Chain>)> {
-        if !self.offloads(false) {
-            return None;
-        }
-        let declared = self.declared(response);
-        let (source, chain) = self.take();
-        let work = match source {
-            Source::Blocking(reader) => Work::Read(reader),
-            Source::Push(producer) => Work::Write(producer),
-            Source::Async(_) | Source::Held(_) => unreachable!("just seen"),
-        };
-        let chain = chain.unwrap_or_else(|| Box::new(Chain::plain(declared)));
-        Some((work, chain))
-    }
-    /// Have the worker check that a source declared empty is, which is done
-    /// before the head and leaves the filters alone. The first byte settles
-    /// it, so nothing may wait for a second. No head is out yet, so a panic
-    /// ends the HTTP/1 connection or the individual HTTP/2 stream.
-    pub(super) fn launch_empty(&mut self, admitted: sync::Admitted) {
-        let nothing = Source::Held(Bytes::new());
-        self.source = Source::Async(match std::mem::replace(&mut self.source, nothing) {
-            Source::Blocking(mut reader) => sync::check(admitted, move |alive| {
-                loop {
-                    alive()?;
-                    match reader.read(&mut [0]) {
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                        read => {
-                            return Owed::NOTHING.check(read?);
-                        }
-                    }
-                }
-            }),
-            Source::Push(producer) => sync::check(admitted, move |alive| {
-                let alive = || alive().map_err(Failed::application);
-                run_empty(producer, &alive).map_err(|failed| failed.error)
-            }),
-            Source::Async(_) | Source::Held(_) => unreachable!("nothing to offload"),
-        });
     }
 }
 /// Write what a reader gives as it comes. A failed read is final, see
@@ -293,7 +226,8 @@ pub(super) fn run_empty(
     }
     done.map_err(Failed::application)
 }
-/// Each driver has one kind that it takes, and refuses the others before the head is out.
+/// A driver makes its own [`Handoff`](super::drive::Wire::Handoff) of those that it takes, and
+/// refuses the others before the head is out.
 pub(crate) enum Upgrade {
     State(Box<dyn Any + Send>),
     #[cfg(feature = "tokio")]
@@ -301,22 +235,6 @@ pub(crate) enum Upgrade {
     Takeover(Takeover),
     Session(Opening),
 }
-impl Upgrade {
-    pub(super) fn into_state(self) -> Box<dyn Any + Send> {
-        match self {
-            Self::State(state) => state,
-            _ => unreachable!("only a server takes it"),
-        }
-    }
-    #[cfg(feature = "tokio")]
-    pub(super) fn into_session(self) -> TokioTakeover {
-        match self {
-            Self::Tokio(session) => session,
-            _ => unreachable!("only another driver takes it"),
-        }
-    }
-}
-
 // The response owns the buffered bytes or stream length. Only the constructors
 // below set framing, so middleware cannot detach a source from its declaration.
 // The rest is boxed to keep a reply small, see `Reply`.
@@ -409,13 +327,13 @@ pub(super) struct Closing {
     done: Arc<Lock<Option<Trailers>>>,
 }
 impl Closing {
-    pub fn watch(trailers: Pending) -> (Source, Arc<Lock<Option<Trailers>>>) {
+    pub fn watch(trailers: Pending) -> (Reader, Arc<Lock<Option<Trailers>>>) {
         let done = Arc::default();
         let closing = Self {
             trailers,
             done: Arc::clone(&done),
         };
-        (Source::Async(Reader::plain(closing)), done)
+        (Reader::plain(closing), done)
     }
 }
 impl AsyncRead for Closing {
@@ -631,15 +549,58 @@ impl Reply {
     }
     /// Say where a synchronous body runs. A reply passed on from another app
     /// keeps that one's limit, and is reported for whoever has it now.
-    pub(super) fn attach(&mut self, offload: sync::Offload) {
+    pub(super) fn attach(&mut self, mut offload: sync::Offload) {
         let ReplyBody::Stream(body) = &mut self.body else {
             return;
         };
-        if let Some(inner) = &mut body.offload {
-            inner.whose = offload.whose;
-        } else if body.offloads(false) {
-            body.offload = Some(offload);
+        let Source::Work(_, home) = &mut body.source else {
+            return;
+        };
+        match home {
+            Home::App(inner) => inner.whose = offload.whose,
+            Home::Unclaimed(workers) => {
+                if let Some(workers) = workers.take() {
+                    offload.workers = workers;
+                }
+                *home = Home::App(offload);
+            }
         }
+    }
+    /// Have a synchronous body, a [`reader`](Self::reader) or a [`writer`](Self::writer), run
+    /// on these if it needs a worker, in place of those of the app and its
+    /// [`max_workers`](super::App::max_workers), or of [`Workers::shared`](super::Workers::shared)
+    /// where there is no app. This is for whoever makes the reply. One that has come out of an
+    /// app, with [`Next::run`](super::Next::run) for one, keeps what it has, and so does any
+    /// other body.
+    ///
+    /// It does not say that there has to be a worker: [`write_to`](Self::write_to) and
+    /// HTTP/1.1 on [`blocking::Server`] run such a body in place.
+    ///
+    /// ```
+    /// use std::{io::{Read, Write}, time::Duration};
+    /// use straumr_server::{FinalStatus, Response, web::{Reply, Threads, Workers}};
+    ///
+    /// // Two at once, whatever else goes on in the process.
+    /// let exports = Workers::new(2, Threads::new(Duration::from_secs(60)));
+    /// let export = || {
+    ///     let ok = Response::new(FinalStatus::OK);
+    ///     Reply::writer(ok, None, |out| out.write_all(b"a,b\n")).with_workers(&exports)
+    /// };
+    /// let (mut first, second) = (export().into_blocking_reader()?, export().into_blocking_reader()?);
+    /// let mut text = String::new();
+    /// first.read_to_string(&mut text)?;
+    /// assert_eq!(text, "a,b\n");
+    /// # drop(second);
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    #[must_use]
+    pub fn with_workers(mut self, workers: &super::Workers) -> Self {
+        if let ReplyBody::Stream(body) = &mut self.body
+            && let Source::Work(_, Home::Unclaimed(given)) = &mut body.source
+        {
+            *given = Some(workers.clone());
+        }
+        self
     }
     fn invalid(message: &'static str) -> Self {
         let mut reply = Self::new(crate::invalid_response(), ReplyBody::Buffered);
@@ -866,7 +827,8 @@ impl Reply {
         len: Option<u64>,
         reader: impl io::Read + Send + 'static,
     ) -> Self {
-        Self::body(head, len, Source::Blocking(Box::new(reader)))
+        let work = Work::Read(Box::new(reader));
+        Self::body(head, len, Source::Work(work, Home::default()))
     }
     /// Write the body from a closure, which runs once the head is accepted. Bytes
     /// leave in blocks, or earlier with `flush`. If the closure fails, panics
@@ -883,12 +845,20 @@ impl Reply {
     /// learns from a failing write or flush that nobody takes the rest, so write a
     /// heartbeat during quiet periods. If the connection or the request has
     /// ended, the error says why: the client may have left, or a time of this
-    /// server's be up, which is a [`Cancelled`](crate::Cancelled). A worker whose
-    /// reader was dropped by the application gets a bare
-    /// [`BrokenPipe`](io::ErrorKind::BrokenPipe). The heartbeat only
+    /// server's be up, which is a [`Cancelled`](crate::Cancelled). For a worker that is so
+    /// if its body still has a reader by then, also one that a layer has taken out of the
+    /// reply of [`Next::run`](super::Next::run) with [`into_reader`](Self::into_reader) and
+    /// given to [`stream`](Self::stream) or [`sse`](Self::sse) as it is. If the
+    /// reader has gone before, the error is a bare
+    /// [`BrokenPipe`](io::ErrorKind::BrokenPipe). It may have failed in the hands of the
+    /// application, or of synchronous code: where a layer reads an unfiltered body itself,
+    /// only that layer hears that there was more than `len`, but with
+    /// [`write_to`](Self::write_to) the closure does too. Nor is there an exchange to tell a worker anything that
+    /// [`into_reader`](Self::into_reader) has started for a reply that no app had yet. The heartbeat only
     /// helps if a [`BodyFilter`] around it lets something of it through. A
     /// thread of its own takes a worker: with every
-    /// one of [`App::max_workers`](super::App::max_workers) busy, or no thread
+    /// one of [`App::max_workers`](super::App::max_workers) busy, or of those
+    /// that [`with_workers`](Self::with_workers) has given it, or no thread
     /// to be had from the system, the client gets a 503 instead.
     ///
     /// ```
@@ -907,7 +877,8 @@ impl Reply {
         len: Option<u64>,
         producer: impl FnOnce(&mut dyn io::Write) -> io::Result<()> + Send + 'static,
     ) -> Self {
-        Self::body(head, len, Source::Push(Box::new(producer)))
+        let work = Work::Write(Box::new(producer));
+        Self::body(head, len, Source::Work(work, Home::default()))
     }
     #[cfg(feature = "tokio")]
     pub fn tokio(
@@ -978,7 +949,7 @@ impl Reply {
     /// whichever listener it came from. Its future is awaited in the task of the connection
     /// once the handshake response is sent, and keeps the place of the connection until it is
     /// done. It is dropped when `connection_timeout` or the time to drain is over: watch
-    /// [`ContextInfo::shutdown`](super::ContextInfo::shutdown) to say goodbye before. The
+    /// [`ContextInfo::stop`](super::ContextInfo::stop) to say goodbye before. The
     /// caller validates the request and constructs the 101 with
     /// [`Response::switching_protocols`]. Other drivers answer 500.
     ///
@@ -1152,7 +1123,9 @@ impl Reply {
                 if self.response.outgoing_body() == OutgoingBody::Empty {
                     self.beside().undeclared = true;
                 }
-                let bytes = self.response.take_body().unwrap();
+                let bytes = self.response.take_body();
+                debug_assert!(bytes.is_some(), "it is buffered");
+                let bytes = bytes.unwrap_or_default();
                 let chain = Some(Box::new(Chain::new(Some(bytes.len() as u64))));
                 Streamed::new(Source::Held(bytes), chain)
             }
@@ -1197,11 +1170,19 @@ impl Reply {
         let ReplyBody::Stream(body) = &mut self.body else {
             return Ok(());
         };
-        body.join();
+        let held = match std::mem::take(&mut body.source) {
+            Source::Held(bytes) => bytes,
+            // Nobody has buffered it, and nothing of it may start here.
+            source => {
+                body.source = source;
+                return Ok(());
+            }
+        };
+        let mut reader = Reader::held(held, body.chain.take());
         let mut bytes = Vec::new();
         let mut block = vec![0; super::drive::BLOCK];
         loop {
-            let n = body.source.reader().read(&mut block).await?;
+            let n = reader.read(&mut block).await?;
             if n == 0 {
                 break;
             }
@@ -1231,9 +1212,10 @@ impl Reply {
     /// A synchronous body needs a worker for that, also on
     /// [`blocking::Server`]. It counts against
     /// [`App::max_workers`](super::App::max_workers) of the app the reply came
-    /// through, and a synchronous layer that calls this may hold one of those
-    /// already. A reply that has not been through an app yet has the
-    /// process-wide workers, 256 of them. A read passes on a panic of the
+    /// through, unless it was made [`with_workers`](Self::with_workers), and a synchronous layer that calls this may hold one of those
+    /// already. A reply that has not been through an app yet and was given none has the
+    /// [`Workers::shared`](super::Workers::shared) of the process. That goes for one that a
+    /// handler or a layer has made itself, too. A read passes on a panic of the
     /// body's producer, as if that ran right there. Without a worker the error has
     /// [`NoWorker`](super::NoWorker) as its cause and turns into a 503 as a
     /// reply:
@@ -1254,30 +1236,24 @@ impl Reply {
     /// });
     /// ```
     pub fn into_reader(mut self) -> io::Result<impl AsyncRead + Unpin + Send> {
-        static WORKERS: std::sync::LazyLock<Arc<sync::Workers>> =
-            std::sync::LazyLock::new(Arc::default);
-        let own = || sync::Offload {
-            workers: Arc::clone(&WORKERS),
-            threads: Threads::shared(),
-            whose: super::Whose::default(),
-            ambient: sync::Ambient::here(),
-        };
-        let mut body = match self.body {
+        let body = match self.body {
             ReplyBody::Buffered | ReplyBody::Upgrade(_) => {
-                let bytes = self.response.take_body().unwrap();
+                let bytes = self.response.take_body();
+                debug_assert!(bytes.is_some(), "it is buffered, if only as nothing");
+                let bytes = bytes.unwrap_or_default();
                 return Ok(BodyReader::new(Reader::plain(Cursor::new(bytes)), None));
             }
             ReplyBody::Stream(body) => body,
         };
         let length = body.length(&self.response);
-        if body.offloads(false) {
-            let admitted = body.offload.take().unwrap_or_else(own).admit()?;
-            body.launch(admitted, &self.response);
-        } else {
-            body.join();
-        }
-        let Source::Async(reader) = body.source else {
-            unreachable!("started above")
+        let Streamed { source, chain } = *body;
+        let reader = match source {
+            Source::Async(reader) => reader.through(chain),
+            Source::Held(bytes) => Reader::held(bytes, chain),
+            Source::Work(work, home) => {
+                let admitted = home.into_offload().admit()?;
+                sync::pipe(work, chain, length, admitted)
+            }
         };
         Ok(BodyReader::new(reader, length))
     }
@@ -1334,17 +1310,30 @@ impl Reply {
     pub fn write_to(mut self, out: &mut dyn io::Write) -> io::Result<()> {
         let mut out = Destination(out);
         let work = match &mut self.body {
-            ReplyBody::Stream(body) => body
-                .drain(&self.response)
-                .map(|(work, chain)| (work, chain, body.offload.take())),
+            ReplyBody::Stream(body) => {
+                let declared = body.declared(&self.response);
+                match std::mem::take(&mut body.source) {
+                    // There is no connection to count the bytes, so the chain does, and
+                    // there always is one.
+                    Source::Work(work, home) => {
+                        let plain = || Box::new(Chain::plain(declared));
+                        Some((work, home, body.chain.take().unwrap_or_else(plain)))
+                    }
+                    source => {
+                        body.source = source;
+                        None
+                    }
+                }
+            }
             ReplyBody::Buffered | ReplyBody::Upgrade(_) => None,
         };
-        let done = if let Some((work, chain, offload)) = work {
+        let done = if let Some((work, home, chain)) = work {
             // Without an app there is no other runtime than the one here.
-            let ambient = offload.map(|offload| offload.ambient);
-            ambient
-                .unwrap_or_default()
-                .run(|| work.run(Some(chain), &mut out))
+            let ambient = match home {
+                Home::App(offload) => offload.ambient,
+                Home::Unclaimed(_) => sync::Ambient::default(),
+            };
+            ambient.run(|| work.run(Some(chain), &mut out))
         } else {
             self.into_blocking_reader()
                 .and_then(|reader| pour(reader, &mut out))

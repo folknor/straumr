@@ -1,0 +1,187 @@
+use super::*;
+
+#[test]
+fn test_connect_success_keeps_data_open_in_both_directions() {
+    let (mut c, mut s) = pair(Config::new());
+    let request = RequestParts {
+        method: crate::Method::CONNECT,
+        authority: crate::Authority::parse("example.com:443").unwrap(),
+        fields: &[HeaderField::new(b"content-length", b"0")],
+        ..get("")
+    };
+    let bad = RequestParts {
+        fields: &[HeaderField::new(b"content-length", b"1")],
+        ..request.clone()
+    };
+    assert_eq!(c.send_request(&bad, false), Err(SendError::Body));
+    let stream = c.send_request(&request, false).unwrap();
+    pump(&mut c, &mut s);
+    assert_eq!(
+        s.send_headers(
+            stream,
+            crate::status::OK,
+            &[HeaderField::new(b"Content-Length", b"0")],
+            false
+        ),
+        Err(SendError::Field(Malformed::ContentLength))
+    );
+    assert_eq!(
+        s.send_headers(stream, crate::status::NO_CONTENT, &[], false),
+        Ok(ResponsePlan::Tunnel)
+    );
+    assert_eq!(
+        pump(&mut c, &mut s).0,
+        [C::Response {
+            stream: 1,
+            status: 204,
+            end: false
+        }]
+    );
+    assert_eq!(c.send_data(stream, b"in", true), Ok(2));
+    assert_eq!(s.send_data(stream, b"out", true), Ok(3));
+    let (ce, se) = pump(&mut c, &mut s);
+    assert_eq!(
+        ce,
+        [C::Data {
+            stream: 1,
+            data: b"out".to_vec(),
+            end: true
+        }]
+    );
+    assert_eq!(
+        se,
+        [S::Data {
+            stream: 1,
+            data: b"in".to_vec(),
+            end: true
+        }]
+    );
+}
+
+fn tunnel_request() -> RequestParts<'static> {
+    RequestParts {
+        method: crate::Method::CONNECT,
+        authority: crate::Authority::parse("example.com:443").unwrap(),
+        ..get("")
+    }
+}
+
+#[test]
+fn connect_payload_waits_for_success() {
+    for final_status in [crate::status::OK, crate::status::FORBIDDEN] {
+        let (mut c, mut s) = pair(Config::new());
+        let id = c.send_request(&tunnel_request(), false).unwrap();
+        pump(&mut c, &mut s);
+        for status in [crate::status::EARLY_HINTS, final_status] {
+            assert_eq!(c.send_data(id, b"pending", false), Err(SendError::Body));
+            assert!(c.output().is_empty());
+            let plan = if status.is_informational() {
+                ResponsePlan::Interim
+            } else if status == crate::status::OK {
+                ResponsePlan::Tunnel
+            } else {
+                ResponsePlan::Body
+            };
+            assert_eq!(s.send_headers(id, status, &[], false), Ok(plan));
+            pump(&mut c, &mut s);
+        }
+        if final_status == crate::status::OK {
+            assert_eq!(c.send_data(id, b"in", true), Ok(2));
+        } else {
+            assert_eq!(c.send_data(id, b"in", true), Err(SendError::Body));
+            s.send_trailers(id, &[]).unwrap();
+            assert_eq!(
+                pump(&mut c, &mut s).0,
+                [C::Trailers {
+                    stream: 1,
+                    fields: 0
+                }]
+            );
+            assert_eq!(c.send_data(id, b"", true), Ok(0));
+        }
+    }
+}
+
+/// The `2xx` that makes it a tunnel can already be on its way, and the server
+/// would reset the stream for `HEADERS` on that.
+#[test]
+fn a_pending_connect_takes_no_trailers() {
+    let (mut c, mut s) = pair(Config::new());
+    let id = c.send_request(&tunnel_request(), false).unwrap();
+    pump(&mut c, &mut s);
+    assert_eq!(c.send_trailers(id, &[]), Err(SendError::OutOfOrder));
+    assert!(c.output().is_empty());
+    // It can still give up its side with DATA.
+    assert_eq!(c.send_data(id, b"", true), Ok(0));
+}
+
+#[test]
+fn tunnels_end_with_data_and_never_trailers() {
+    let (mut c, mut s) = pair(Config::new());
+    let id = c.send_request(&tunnel_request(), false).unwrap();
+    pump(&mut c, &mut s);
+    assert_eq!(
+        s.send_headers(id, crate::status::OK, &[], false),
+        Ok(ResponsePlan::Tunnel)
+    );
+    pump(&mut c, &mut s);
+    assert_eq!(c.send_trailers(id, &[]), Err(SendError::OutOfOrder));
+    assert_eq!(s.send_trailers(id, &[]), Err(SendError::OutOfOrder));
+    assert!(c.output().is_empty() && s.output().is_empty());
+
+    let mut wire = vec![];
+    frame::encode(
+        &Frame::Headers {
+            stream: id,
+            end_stream: true,
+            end_headers: true,
+            priority: None,
+            fragment: &[],
+            padding: None,
+        },
+        16384,
+        &mut wire,
+    )
+    .unwrap();
+    c.feed(&wire);
+    s.feed(&wire);
+    assert!(matches!(
+        drain_client(&mut c).last(),
+        Some(C::Reset {
+            cause: ResetCause::Local(StreamError::Fields(Rejection::Malformed(
+                Malformed::TunnelHeaders
+            ))),
+            ..
+        })
+    ));
+    assert_eq!(drain_server(&mut s), [S::Reset { stream: 1 }]);
+}
+
+/// Past the end of what the server sends, `HEADERS` are refused as on any
+/// other stream that is half closed.
+#[test]
+fn headers_after_the_end_of_a_tunnel_are_on_a_closed_stream() {
+    let (mut c, mut s) = pair(Config::new());
+    let id = c.send_request(&tunnel_request(), false).unwrap();
+    pump(&mut c, &mut s);
+    assert_eq!(
+        s.send_headers(id, crate::status::OK, &[], true),
+        Ok(ResponsePlan::Ended)
+    );
+    pump(&mut c, &mut s);
+    let events = headers(
+        &mut c,
+        &mut Encoder::new(4096),
+        id.value(),
+        &[(b"x", b"1")],
+        true,
+    );
+    assert_eq!(
+        events,
+        [C::Reset {
+            stream: 1,
+            cause: ResetCause::Local(StreamError::StreamClosed),
+            unprocessed: false
+        }]
+    );
+}

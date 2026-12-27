@@ -1,7 +1,8 @@
 use super::{
     ahead::Ahead,
-    blocks::{Block, Blocks, Owed, expect_eof},
+    blocks::{Block, Blocks, Owed},
     quiet::{Patience, Silent, Wait},
+    stage::{Stage, Started, furnish},
     *,
 };
 use crate::{
@@ -12,7 +13,8 @@ use crate::{
         transport::{Conn, Life, Socket},
     },
     exchange::{
-        Exchange, Head, HeadFailure, UploadPump, UploadState, UploadStep, Waiting, instead, prepare,
+        Exchange, Head, HeadFailure, UploadNeed, UploadPump, UploadState, UploadStep, Waiting,
+        instead, prepare,
     },
     failure::{Failed, Kept, departed},
     goodbye::Goodbye,
@@ -22,6 +24,7 @@ use futures_lite::future::{block_on, or, poll_fn};
 use futures_lite::{AsyncReadExt, FutureExt as _, io::Cursor};
 use std::{
     any::Any,
+    convert::Infallible,
     future::Future,
     io,
     panic::{AssertUnwindSafe, resume_unwind},
@@ -58,10 +61,9 @@ use straumr_time::Timer;
 /// Every server notices at once, also while a handler is at work, since it
 /// reads on in any case.
 ///
-#[cfg_attr(
-    all(feature = "tls", feature = "tokio"),
-    doc = "A [`TlsStream`](straumr_tls::TlsStream) of your own, from the hook of [`tcp_with`](super::runtime::Server::tcp_with) or for [`serve_connection`](super::runtime::serve_connection), needs [`end_before_answer`](straumr_tls::TlsStream::end_before_answer). Without it a TLS 1.2 client that reads nothing any more is seen leaving only when its connection ends."
-)]
+/// An asynchronous `TlsStream` of your own, from the hook of `tcp_with` or for `serve_connection` on
+/// Tokio, needs its `end_before_answer`. Without it a TLS 1.2 client that has said goodbye, and takes no answer to
+/// that, may be seen leaving only when its connection ends. The server's own TLS listeners call it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OnDisconnect {
     /// Nothing. The server finds out when it next has something to send. On
@@ -106,7 +108,8 @@ pub struct Config {
     /// It runs from a read
     /// that finds nothing until more comes, also if that read is given up.
     pub upload_timeout: Duration,
-    pub upload_total: Option<Duration>,
+    /// For the whole body of a request, however it comes.
+    pub upload_total: Duration,
     /// Parser events between cooperative yields on the async upload path.
     pub upload_yield_every: NonZeroUsize,
     /// Per-read silence budget for Tokio response sources and asynchronous
@@ -140,10 +143,10 @@ impl Default for Config {
             idle_buffer_timeout: Duration::from_secs(1),
             idle_buffer_bytes: 0,
             upload_timeout: crate::DEFAULT_UPLOAD_TIMEOUT,
-            upload_total: None,
-            upload_yield_every: NonZeroUsize::new(128).unwrap(),
+            upload_total: Duration::MAX,
+            upload_yield_every: const { NonZeroUsize::new(128).unwrap() },
             silence: Duration::from_secs(60),
-            heartbeat: crate::NonZeroDuration::new(Duration::from_secs(15)).unwrap(),
+            heartbeat: const { crate::NonZeroDuration::new(Duration::from_secs(15)).unwrap() },
             on_disconnect: OnDisconnect::Ignore,
             http2: Some(Http2::default()),
         }
@@ -161,14 +164,17 @@ pub struct Upgraded<S> {
 pub type Handoff<S> = (Upgraded<S>, Box<dyn Any + Send>);
 /// Where the application's part of a reply runs.
 pub(crate) trait Runs {
+    /// The permission to run synchronous code in place. A driver that may not block has
+    /// [`Infallible`] here, and no arm for a body that is run so.
+    type Inline;
     /// Read the source of a reply. What goes wrong with it is the
     /// application's, its silence included, and not the connection's.
-    async fn source(&mut self, r: &mut Source, b: &mut [u8]) -> Result<usize, Failed> {
-        r.reader().read(b).await.map_err(Failed::application)
+    async fn source(&mut self, r: &mut Reader, b: &mut [u8]) -> Result<usize, Failed> {
+        r.read(b).await.map_err(Failed::application)
     }
     /// Whether the driver may block, so that producers can write through it.
-    fn inline(&self) -> bool {
-        false
+    fn inline(&self) -> Option<Self::Inline> {
+        None
     }
     /// Fails once a stop or a deadline has ended the connection. It does not
     /// look at the peer: that takes a write, or [`OnDisconnect`].
@@ -202,7 +208,12 @@ impl Cut {
         (!thread::panicking()).then(|| BodyError::Io(Arc::new(self.reason().into())))
     }
 }
-pub(crate) trait Wire: Runs {
+/// A connection, as [`drive`] has it. It goes by value, since a driver can lend its socket to a
+/// request body or let go of it: whoever has a wire has the socket. A driver that keeps its
+/// own hands in a `&mut` of it.
+pub(crate) trait Wire: Runs + Sized {
+    /// What becomes of a connection that this driver can hand over.
+    type Handoff;
     fn cut(&self) -> Cut;
     /// Zero is the end of the peer's input and nothing else. A driver that ends
     /// the wait for a head itself, to stop or to make room, says
@@ -241,27 +252,29 @@ pub(crate) trait Wire: Runs {
     fn ahead(&mut self) -> Option<&mut Ahead> {
         None
     }
-    /// Run the handler of a request that has a body, feeding it that body.
-    async fn exchange(
-        &mut self,
+    /// Run the handler of a request that has a body, feeding it that body. An error ends the
+    /// connection and says in which phase, so the wire does not come back with it.
+    fn exchange(
+        mut self,
         c: &mut ServerConn,
         app: &App,
         cfg: &Config,
         mut req: Request,
         state: Arc<UploadState>,
-    ) -> Result<Reply, Failed>
-    where
-        Self: Sized,
-    {
-        let (upload, body) = Upload::new(cfg, req.head.view().expects_continue(), state);
-        req.body = body;
-        Box::pin(upload.run(self, c, cfg, Box::pin(app.call(req)))).await
+    ) -> impl Future<Output = Result<(Self, Reply), Failed>> {
+        Box::pin(async move {
+            let (upload, body) = Upload::new(cfg, req.head.view().expects_continue(), state);
+            req.body = body;
+            let task = Box::pin(app.call(req));
+            let reply = upload.run(&mut self, c, cfg, task).await?;
+            Ok((self, reply))
+        })
     }
     /// Whether the application's synchronous code may block as well, see
     /// [`inline`](Runs::inline). Ask for every request:
     /// a connection that has waited may be on another thread.
     fn leave(&self) -> sync::Leave {
-        if self.inline() {
+        if self.inline().is_some() {
             sync::Leave::here()
         } else {
             sync::Leave::default()
@@ -272,15 +285,13 @@ pub(crate) trait Wire: Runs {
         false
     }
     /// Go on with HTTP/2 to the end of the connection.
-    async fn multiplex(&mut self, _start: h2::Start<'_>) -> Result<(), Failed> {
-        unreachable!("this driver does not say that it can")
+    async fn multiplex(self, _start: h2::Start<'_>) -> Result<(), Failed> {
+        Err(InvalidSetting::Http2Unsupported.into())
     }
-    /// Whether this driver can deliver this kind of handoff. Check before
+    /// Take this kind of handoff, or give it back. Asked before
     /// committing a switching response.
     /// The HTTP engine separately checks the request and response headers.
-    fn takes(&self, upgrade: &Upgrade) -> bool {
-        matches!(upgrade, Upgrade::State(_))
-    }
+    fn takes(&self, upgrade: Upgrade) -> Result<Self::Handoff, Upgrade>;
     /// What the exchange does from here on. An error that ends the connection
     /// is returned, and reported or handed over with the last of these. One
     /// that the exchange answers itself it reports by itself, once.
@@ -312,9 +323,35 @@ impl App {
     }
 }
 
+/// What a connection that you drive yourself has of its surroundings. A clone has the same, so
+/// make one for all the connections of an accept loop. The server of a listener has its own.
+#[derive(Clone)]
+pub struct Resources {
+    /// Where the synchronous work of its requests runs. How much of that at once is for
+    /// [`App::max_workers`] to say, and for the [`Workers`] of a reply that has its own.
+    pub threads: Threads,
+    /// Where it reports what it has dealt with itself.
+    pub events: EventSink,
+}
+impl Default for Resources {
+    /// [`Threads::shared`], and nobody hears the events.
+    fn default() -> Self {
+        EventSink::default().into()
+    }
+}
+/// With [`Threads::shared`].
+impl From<EventSink> for Resources {
+    fn from(events: EventSink) -> Self {
+        Self {
+            threads: Threads::shared(),
+            events,
+        }
+    }
+}
+
 /// Drive one blocking stream of your own, such as a TLS adapter. For listeners
-/// use [`super::blocking::Server`]. Synchronous handlers run on a thread of
-/// their own here. An async one that still waits when `connection_timeout` is
+/// use [`super::blocking::Server`]. Synchronous handlers run on another thread here, one of
+/// [`Resources::threads`]. An async one that still waits when `connection_timeout` is
 /// over is dropped. An early answer during
 /// a blocking read can wait until the read budget expires. Keep an external
 /// socket handle if the entire exchange must be interruptible.
@@ -325,7 +362,12 @@ impl App {
 /// An app with `App::request_timeout` fails at setup with an [`InvalidSetting`]
 /// before the first read.
 ///
-/// What went wrong and was answered goes to `events`, for the connection that
+/// A stop of [`ContextInfo::stop`] ends the connection between two requests, or with half a
+/// head. This looks for it before each read of a head, every
+/// [`read_slice`](crate::TransportConfig::read_slice). A request that has begun goes on, for
+/// as long as `connection_timeout` lets it, and its reply is the last.
+///
+/// What went wrong and was answered goes to [`Resources::events`], for the connection that
 /// `info` names. What ends the connection is returned, and nowhere else. A client that is
 /// gone by the time the connection is closed has not failed, as with
 /// [`blocking::serve_connection`](crate::blocking::serve_connection). Only a streamed
@@ -340,8 +382,9 @@ pub fn serve_connection<S: Stream>(
     app: &App,
     cfg: Config,
     mut info: ContextInfo,
-    events: EventSink,
+    resources: Resources,
 ) -> Result<Option<Handoff<S>>, ConnectionError> {
+    let Resources { threads, events } = resources;
     app.check_blocking()
         .map_err(|refused| Failed::from(refused).ended(Phase::Setup))?;
     let whose = Whose {
@@ -349,18 +392,20 @@ pub fn serve_connection<S: Stream>(
         ..info.whose()
     };
     let mut wire = Socket::new(stream, &cfg, whose.clone());
-    let threads = Threads::shared();
+    wire.io = wire.io.stopped_by(info.stop.clone());
     let served = block_on(drive(&mut wire, app, &cfg, &mut info, whose, &threads));
     // Only a worker that is still busy may have something to report.
     drop(events);
+    // The wire was only borrowed.
+    let served = served.map(|done| done.map(|(_, leftover, state)| (leftover, state)));
     let upgrade = served.map_err(|failed| failed.ended(wire.io.current()))?;
-    Ok(upgrade.map(|(leftover, upgrade)| {
+    Ok(upgrade.map(|(leftover, state)| {
         let up = Upgraded {
             stream: wire.stream,
             leftover,
             info,
         };
-        (up, upgrade.into_state())
+        (up, state)
     }))
 }
 impl<S: Stream> Socket<S> {
@@ -385,7 +430,7 @@ impl<S> Socket<S> {
     /// a wait worth mentioning, for a look at the peer.
     pub(super) fn pull(
         &mut self,
-        source: &mut Source,
+        source: &mut Reader,
         buf: &mut [u8],
         mut arrived: impl Glance<S>,
     ) -> Result<usize, Failed> {
@@ -401,7 +446,7 @@ impl<S> Socket<S> {
                 }
             })
         };
-        let signal = blocking::Signal::here();
+        let signal = crate::stop::Signal::here();
         let waker = Waker::from(Arc::clone(&signal));
         let mut timer = Timer::new(Arc::clone(&clock), waker.clone());
         let mut cx = task::Context::from_waker(&waker);
@@ -529,7 +574,14 @@ fn glance<S: Stream>(
         Err(e) => Err(socket.io.blame(e)),
     }
 }
-impl<S: Stream> Wire for Socket<S> {
+impl<S: Stream> Wire for &mut Socket<S> {
+    type Handoff = Box<dyn Any + Send>;
+    fn takes(&self, upgrade: Upgrade) -> Result<Self::Handoff, Upgrade> {
+        match upgrade {
+            Upgrade::State(state) => Ok(state),
+            other => Err(other),
+        }
+    }
     fn cut(&self) -> Cut {
         Cut::Life(self.io.life().clone())
     }
@@ -540,7 +592,7 @@ impl<S: Stream> Wire for Socket<S> {
         mut owes: impl FnMut(&task::Context<'_>) -> Option<u64>,
         work: impl Future<Output = T>,
     ) -> Result<T, Failed> {
-        let signal = blocking::Signal::here();
+        let signal = crate::stop::Signal::here();
         let waker = Waker::from(Arc::clone(&signal));
         let mut timer = Timer::new(Arc::clone(self.io.clock()), waker.clone());
         let mut cx = task::Context::from_waker(&waker);
@@ -582,9 +634,16 @@ impl<S: Stream> Wire for Socket<S> {
     fn phase(&mut self, phase: Phase) {
         self.io.phase(phase);
     }
+    fn stopping(&self) -> bool {
+        self.io.stopping()
+    }
+    fn head(&mut self, head: bool) -> bool {
+        self.io.reads_head(head)
+    }
 }
-impl<S: Stream> Runs for Socket<S> {
-    async fn source(&mut self, r: &mut Source, b: &mut [u8]) -> Result<usize, Failed> {
+impl<S: Stream> Runs for &mut Socket<S> {
+    type Inline = Infallible;
+    async fn source(&mut self, r: &mut Reader, b: &mut [u8]) -> Result<usize, Failed> {
         self.pull(r, b, glance)
     }
     fn alive(&self) -> Result<(), Cancelled> {
@@ -594,10 +653,14 @@ impl<S: Stream> Runs for Socket<S> {
 struct Memory<'a>(&'a [u8], Vec<u8>, Phase);
 #[cfg(test)]
 pub(super) fn memory_link() -> impl h2::Link {
-    Memory(&[], Vec::new(), Phase::Setup)
+    Box::leak(Box::new(Memory(&[], Vec::new(), Phase::Setup)))
 }
-impl Runs for Memory<'_> {}
-impl Wire for Memory<'_> {
+impl Runs for &mut Memory<'_> {
+    type Inline = Infallible;
+}
+impl Wire for &mut Memory<'_> {
+    /// App::exchange returns bytes only.
+    type Handoff = Infallible;
     fn cut(&self) -> Cut {
         Cut::Dropped
     }
@@ -605,13 +668,12 @@ impl Wire for Memory<'_> {
         true
     }
     /// All of the input is there, and its end is nobody's departure.
-    async fn multiplex(&mut self, mut start: h2::Start<'_>) -> Result<(), Failed> {
+    async fn multiplex(self, mut start: h2::Start<'_>) -> Result<(), Failed> {
         start.cfg.on_disconnect = OnDisconnect::Ignore;
         h2::serve(self, start).await
     }
-    fn takes(&self, _: &Upgrade) -> bool {
-        // App::exchange returns bytes only.
-        false
+    fn takes(&self, upgrade: Upgrade) -> Result<Infallible, Upgrade> {
+        Err(upgrade)
     }
     async fn read(&mut self, b: &mut [u8], _: Deadline) -> io::Result<usize> {
         io::Read::read(&mut self.0, b)
@@ -638,8 +700,23 @@ impl Wire for Memory<'_> {
         self.2 = phase;
     }
 }
-impl h2::Link for Memory<'_> {
+impl h2::Stay for &mut Memory<'_> {
+    fn alive(&self) -> Result<(), Cancelled> {
+        Ok(())
+    }
+    fn phase(&mut self, phase: Phase) {
+        self.2 = phase;
+    }
+    fn poll_wait(&mut self, _: &mut task::Context<'_>, _: Deadline) -> Poll<()> {
+        Poll::Pending
+    }
+    fn poll_stop(&mut self, _: &mut task::Context<'_>) -> Poll<()> {
+        Poll::Pending
+    }
+}
+impl h2::Link for &mut Memory<'_> {
     type Wire = Self;
+    type Left = Self;
     fn wire(&mut self) -> &mut Self {
         self
     }
@@ -653,16 +730,12 @@ impl h2::Link for Memory<'_> {
     fn poll_flush(&mut self, _: &mut task::Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
-    fn poll_wait(&mut self, _: &mut task::Context<'_>, _: Deadline) -> Poll<()> {
-        Poll::Pending
-    }
-    fn poll_stop(&mut self, _: &mut task::Context<'_>) -> Poll<()> {
-        Poll::Pending
-    }
     fn poll_evicted(&mut self, _: &mut task::Context<'_>) -> Poll<()> {
         Poll::Pending
     }
-    fn release(&mut self) {}
+    fn release(self) -> Self {
+        self
+    }
 }
 impl App {
     /// Exercise the entire HTTP path in memory. Use only with finite replies:
@@ -671,13 +744,19 @@ impl App {
     /// The replies have to fit into the windows that the input opens, since
     /// nothing comes after it.
     /// Await it in a Tokio runtime if the handlers need one: workers find it
-    /// as they do under [`call`](Self::call).
+    /// as they do under [`call`](Self::call). They are [`Threads::shared`], unless a layer
+    /// gives the request others with [`Request::set_threads`].
     pub async fn exchange(&self, input: &[u8], config: Config) -> Result<Vec<u8>, ConnectionError> {
         let mut wire = Memory(input, vec![], Phase::Setup);
         let threads = Threads::shared();
         let mut info = ContextInfo::default();
         let whose = Whose::default();
         let served = drive(&mut wire, self, &config, &mut info, whose, &threads).await;
+        let served = served.map(|done| {
+            if let Some((.., never)) = done {
+                match never {}
+            }
+        });
         served.map_err(|failed| failed.ended(wire.2))?;
         Ok(wire.1)
     }
@@ -911,7 +990,7 @@ impl Upload {
                             break;
                         }
                     }
-                    Ok(UploadStep::Continue(d)) => {
+                    Ok(UploadStep::Need(UploadNeed::Continue(d))) => {
                         w.phase(Phase::Continue);
                         let sent = self.interim(w, c, d).await;
                         w.phase(Phase::Handler);
@@ -919,7 +998,7 @@ impl Upload {
                             return self.attend(w, c, false, task.as_mut()).await;
                         }
                     }
-                    Ok(UploadStep::Read(d, limit)) => {
+                    Ok(UploadStep::Need(UploadNeed::Read(d, limit))) => {
                         if !self.spare.is_empty() {
                             break;
                         }
@@ -1096,8 +1175,8 @@ impl<W: Wire> filter::BodySink for Sink<'_, W> {
 
 /// Wait for the trailers of a body that has ended, under the terms of its source.
 pub(super) async fn ended(w: &mut impl Runs, trailers: reply::Pending) -> Result<Trailers, Failed> {
-    let (mut source, done) = reply::Closing::watch(trailers);
-    w.source(&mut source, &mut [0]).await?;
+    let (mut reader, done) = reply::Closing::watch(trailers);
+    w.source(&mut reader, &mut [0]).await?;
     let done = done.lock().take();
     Ok(done.unwrap_or_default())
 }
@@ -1132,85 +1211,45 @@ impl Unsent {
     }
 }
 
-/// Check before the head that a source declared empty is, and with it all of
-/// a body that is announced as empty.
-async fn check_empty(
-    w: &mut impl Runs,
-    body: &mut reply::Streamed,
-    admitted: Option<sync::Admitted>,
-    whole: bool,
-) -> Result<(), Failed> {
-    if let Some(admitted) = admitted {
-        body.launch_empty(admitted);
-    }
-    if !matches!(body.source, Source::Held(_)) {
-        if let Source::Push(producer) = &mut body.source {
-            // It was not launched, so it runs right here.
-            let producer = std::mem::replace(producer, Box::new(|_| Ok(())));
-            reply::run_empty(producer, &|| Ok(w.alive()?))?;
-        } else {
-            expect_eof(w, &mut body.source, false).await?;
+/// What of a reply is still there once sending it has ended or was dropped, for whoever has
+/// it sent to say why before it goes.
+struct Outgoing<W: Wire> {
+    stage: Stage<W::Inline>,
+    /// Taken from the reply, to follow a head that the engine still has to accept.
+    handoff: Option<W::Handoff>,
+}
+impl<W: Wire> Default for Outgoing<W> {
+    fn default() -> Self {
+        Self {
+            stage: Stage::default(),
+            handoff: None,
         }
-        body.source = Source::Held(Default::default());
     }
-    if whole {
-        // The filters may have something to add.
-        body.join();
-        expect_eof(w, &mut body.source, true).await?;
-    }
-    Ok(())
 }
 
-/// What the body of a reply needs before its head goes out, which only one that
-/// is sent does: a worker, if it runs on one, and a look at it if it was
-/// declared empty. The worker is a place under the app's limit and a thread
-/// that waits for the body.
-pub(super) async fn furnish(
-    w: &mut impl Runs,
-    whose: &Whose,
-    reply: &mut Reply,
-) -> Result<Option<sync::Admitted>, Unsent> {
-    let mut admitted = None;
-    if let ReplyBody::Stream(body) = &mut reply.body {
-        if body.offloads(w.inline()) {
-            let mut offload = body.offload.take().expect("set by Next::run");
-            // The reply may come from another app, which was called with a
-            // request of its own.
-            offload.whose = whose.clone();
-            admitted = Some(offload.admit().map_err(Unsent::Busy)?);
-        }
-        if body.declared(&reply.response) == Some(0) {
-            // For length zero the head itself completes the download.
-            let whole = Owed::of(&reply.response).is_done();
-            let checked = check_empty(w, body, admitted.take(), whole).await;
-            checked.map_err(|failed| match failed.cause {
-                FailureCause::Application | FailureCause::Internal => Unsent::Refused(failed),
-                _ => Unsent::Gone(failed),
-            })?;
-        }
-    }
-    Ok(admitted)
-}
-
-/// Write a reply's head into `out`, and return its plan with the worker its
-/// body will run on, if it needs one. In this order: validate, reserve the
+/// Write a reply's head into `out`, and return its plan, with its body on the stage. In this
+/// order: validate, reserve the
 /// worker, check that a body declared empty is, commit. A reply that cannot
 /// be sent anyway takes no worker and runs none of the application's code,
 /// and nothing that was found out here can still refuse the head.
-async fn commit(
-    w: &mut impl Wire,
+async fn commit<W: Wire>(
+    w: &mut W,
     c: &mut ServerConn,
     site: &Site<'_>,
     reply: &mut Reply,
+    stage: &mut Stage<W::Inline>,
     out: &mut Vec<u8>,
-) -> Result<(BodyPlan, Option<sync::Admitted>), Unsent> {
+) -> Result<BodyPlan, Unsent> {
     let prepared = prepare(c, &reply.response).map_err(Unsent::Refused)?;
     // A response without content never runs its producer and needs no worker.
-    let admitted = if prepared.streams() {
-        furnish(w, site.whose, reply).await?
-    } else {
-        None
-    };
+    if prepared.streams() {
+        let ReplyBody::Stream(body) = &mut reply.body else {
+            return Err(Unsent::Refused(disagree(
+                "a reply declares a body it has not",
+            )));
+        };
+        furnish(w, site.whose, body, &reply.response, stage).await?;
+    }
     // Nothing has touched the engine since.
     let mut prepared = prepare(c, &reply.response).map_err(Unsent::Refused)?;
     out.clear();
@@ -1220,7 +1259,12 @@ async fn commit(
     if w.stopping() || lost(w) {
         prepared.close();
     }
-    Ok((prepared.commit(date.as_ref(), out), admitted))
+    Ok(prepared.commit(date.as_ref(), out))
+}
+/// The engine and the reply have each their own idea of what is sent, by a fault of this
+/// server's own.
+pub(super) fn disagree(what: &'static str) -> Failed {
+    Failed::internal(io::Error::other(what))
 }
 
 /// Report what went wrong before the reply was there.
@@ -1310,22 +1354,23 @@ fn with_head<'a>(out: &mut Vec<u8>, body: &'a [u8]) -> &'a [u8] {
 }
 
 /// Send a reply. `unread` says that part of the request was not read, which
-/// rules out a handoff. The source of the body stays in the reply, so that the
-/// caller can say why this has failed before its reader goes.
+/// rules out a handoff. What is there to be read of the body, or to be handed over, stays in
+/// `outgoing`, so that the caller can say why this has failed before that goes.
 ///
 /// HTTP/2 has an `answer` of its own. What a reply needs before its head, what
 /// stands in for it, its [`Blocks`] and the wait for its trailers are the same
 /// for both. The rest is each protocol's own: how a head is checked and
 /// committed, where a buffered body and trailers go, which bodies may have
 /// trailers, and what waits for the client.
-async fn answer(
-    w: &mut impl Wire,
+async fn answer<W: Wire>(
+    w: &mut W,
     c: &mut ServerConn,
     site: &Site<'_>,
     reply: &mut Reply,
     unread: bool,
+    outgoing: &mut Outgoing<W>,
     bufs: &mut Out,
-) -> Result<Option<Upgrade>, Failed> {
+) -> Result<(), Failed> {
     let Site { app, cfg, whose } = *site;
     w.alive()?;
     w.phase(Phase::Response);
@@ -1333,28 +1378,42 @@ async fn answer(
     // be able to deliver the requested handoff before we send its head, and
     // what is left of an upload would be taken for the new protocol.
     let tunnel = c.would_hand_off(reply.response.status());
-    let taken = match &reply.body {
-        ReplyBody::Upgrade(upgrade) => tunnel && !unread && w.takes(upgrade),
-        _ => !tunnel,
+    let taken = match std::mem::replace(&mut reply.body, ReplyBody::Buffered) {
+        ReplyBody::Upgrade(upgrade) if tunnel && !unread => match w.takes(*upgrade) {
+            Ok(handoff) => {
+                outgoing.handoff = Some(handoff);
+                true
+            }
+            Err(upgrade) => {
+                reply.body = ReplyBody::Upgrade(Box::new(upgrade));
+                false
+            }
+        },
+        body => {
+            let ours = !tunnel && !matches!(body, ReplyBody::Upgrade(_));
+            reply.body = body;
+            ours
+        }
     };
     let clocks = &cfg.transport.clocks;
     let out = &mut bufs.wire;
     let sent = if taken {
-        commit(w, c, site, reply, out).await
+        commit(w, c, site, reply, &mut outgoing.stage, out).await
     } else {
         let refused = crate::HandoffRefused.into();
         Err(Unsent::Refused(Failed::application(refused)))
     };
-    let (plan, mut admitted) = match sent {
-        Ok(sent) => sent,
+    let plan = match sent {
+        Ok(plan) => plan,
         Err(unsent) => {
             let response = unsent.stand_in(app, whose)?;
             let date = clocks.date();
             let last = w.stopping() || lost(w);
             let response = if last { response.close() } else { response };
             let (plan, response) = instead(c, response, date.as_ref(), out)?;
+            *outgoing = Outgoing::default();
             *reply = Reply::from(response);
-            (plan, None)
+            plan
         }
     };
     // Nothing but a chunked body has room for them here.
@@ -1366,57 +1425,46 @@ async fn answer(
     };
     send(w, cfg, out).await?;
     match plan {
-        BodyPlan::None => {
-            if c.is_upgraded()
-                && let ReplyBody::Upgrade(upgrade) =
-                    std::mem::replace(&mut reply.body, ReplyBody::Buffered)
-            {
-                return Ok(Some(*upgrade));
-            }
-        }
+        BodyPlan::None => {}
         BodyPlan::Raw => {
             for part in rest.chunks(BLOCK) {
                 send(w, cfg, part).await?;
             }
         }
         BodyPlan::Stream(token) => {
-            let ReplyBody::Stream(body) = &mut reply.body else {
-                unreachable!("only streamed replies declare a stream")
-            };
-            if let Some(admitted) = admitted.take() {
-                body.launch(admitted, &reply.response);
-            }
-            if w.inline()
-                && let Some((work, chain)) = body.work()
-            {
-                let mut sink = Sink {
-                    w: &mut *w,
-                    c: &mut *c,
-                    token,
-                    cfg,
-                    owed: Owed::of(&reply.response),
-                    buf: Vec::new(),
-                    out: Vec::new(),
-                    failed: None,
-                };
-                let done = work.run(chain, &mut sink);
-                sink.end(done)?;
-            } else {
-                let buf = &mut bufs.block;
-                buf.resize(BLOCK, 0);
-                let mut blocks = Blocks::new(body, &reply.response);
-                loop {
-                    let (n, last) = match blocks.next(w, buf).await? {
-                        Block::More(n) => (n.get(), false),
-                        Block::End(n) => (n, true),
+            let started = outgoing.stage.start();
+            match started.ok_or_else(|| disagree("the engine waits for a body"))? {
+                Started::Push(_, work, chain) => {
+                    let mut sink = Sink {
+                        w: &mut *w,
+                        c: &mut *c,
+                        token,
+                        cfg,
+                        owed: Owed::of(&reply.response),
+                        buf: Vec::new(),
+                        out: Vec::new(),
+                        failed: None,
                     };
-                    if n > 0 {
-                        out.clear();
-                        c.send_body(token, &buf[..n], out).map_err(engine)?;
-                        send(w, cfg, out).await?;
-                    }
-                    if last {
-                        break;
+                    let done = work.run(chain, &mut sink);
+                    sink.end(done)?;
+                }
+                Started::Read(source) => {
+                    let buf = &mut bufs.block;
+                    buf.resize(BLOCK, 0);
+                    let mut blocks = Blocks::new(source, &reply.response);
+                    loop {
+                        let (n, last) = match blocks.next(w, buf).await? {
+                            Block::More(n) => (n.get(), false),
+                            Block::End(n) => (n, true),
+                        };
+                        if n > 0 {
+                            out.clear();
+                            c.send_body(token, &buf[..n], out).map_err(engine)?;
+                            send(w, cfg, out).await?;
+                        }
+                        if last {
+                            break;
+                        }
                     }
                 }
             }
@@ -1433,7 +1481,7 @@ async fn answer(
             }
         }
     }
-    Ok(None)
+    Ok(())
 }
 
 async fn send(w: &mut impl Wire, cfg: &Config, bytes: &[u8]) -> Result<(), Failed> {
@@ -1447,14 +1495,16 @@ fn engine(error: crate::UsageError) -> Failed {
     Failed::internal(io::Error::other(error))
 }
 
-pub(crate) async fn drive(
-    w: &mut impl Wire,
+/// Serve a connection. If it is to be handed over it comes back, with what was read behind the
+/// last request.
+pub(crate) async fn drive<W: Wire>(
+    mut w: W,
     app: &App,
     cfg: &Config,
     info: &mut ContextInfo,
     whose: Whose,
     threads: &Threads,
-) -> Result<Option<(Vec<u8>, Upgrade)>, Failed> {
+) -> Result<Option<(W, Vec<u8>, W::Handoff)>, Failed> {
     info.clocks = cfg.transport.clocks.clone();
     let clock = cfg.transport.clocks.clock();
     let since = clock.now();
@@ -1487,7 +1537,7 @@ pub(crate) async fn drive(
             input: Vec::new(),
             since,
         };
-        return w.multiplex(start).await.map(|()| None);
+        return Box::pin(w.multiplex(start)).await.map(|()| None);
     }
     // A client that agreed on something else has to keep to it. The engine only
     // looks for a preface where the connection begins.
@@ -1518,7 +1568,7 @@ pub(crate) async fn drive(
                     let cap = exchange.capacity(&c);
                     // It counts as arrived, so it comes before any wait, and
                     // before anybody takes the connection for idle.
-                    if hand_over(w, &mut c, cap) {
+                    if hand_over(&mut w, &mut c, cap) {
                         continue;
                     }
                     let result = if c.progress() == Progress::Idle {
@@ -1563,7 +1613,7 @@ pub(crate) async fn drive(
                         }
                         fed
                     } else {
-                        receive(w, &mut c, d, cap).await
+                        receive(&mut w, &mut c, d, cap).await
                     };
                     if let Err(e) = result {
                         if e.cut_short() {
@@ -1595,7 +1645,7 @@ pub(crate) async fn drive(
                         input,
                         since,
                     };
-                    return w.multiplex(start).await.map(|()| None);
+                    return Box::pin(w.multiplex(start)).await.map(|()| None);
                 }
                 Head::Failed(error) => break Err(error),
             }
@@ -1628,7 +1678,17 @@ pub(crate) async fn drive(
                 if let Some(response) = cfg.exchange.head_errors.response(&mut c, failure) {
                     unread = true;
                     let mut reply = app.decorate(response.into());
-                    answer(w, &mut c, &site, &mut reply, unread, &mut bufs).await?;
+                    let mut outgoing = Outgoing::default();
+                    let sent = answer(
+                        &mut w,
+                        &mut c,
+                        &site,
+                        &mut reply,
+                        unread,
+                        &mut outgoing,
+                        &mut bufs,
+                    );
+                    sent.await?;
                 }
                 w.close(Goodbye::unread(unread)).await?;
                 return Ok(None);
@@ -1643,7 +1703,7 @@ pub(crate) async fn drive(
         let method = req.head.view().method();
         let state = Arc::new(UploadState::wire(
             framing,
-            cfg.budget(cfg.upload_total.unwrap_or(Duration::MAX)),
+            cfg.budget(cfg.upload_total),
             clock,
         ));
         let whose = Whose {
@@ -1669,42 +1729,58 @@ pub(crate) async fn drive(
             let mut exchange =
                 std::pin::pin!(w.exchange(&mut c, app, cfg, req, Arc::clone(&state)));
             let settle = Settle::new(&state, &whose, cut);
-            let reply = exchange.as_mut().await;
-            settle.done(reply.is_ok());
-            reply?
+            let done = exchange.as_mut().await;
+            settle.done(done.is_ok());
+            let (back, reply) = done?;
+            w = back;
+            reply
         };
         tell(&whose, &mut reply);
         reply.answers(&method);
         // What was dropped behind the request was not read either.
-        let unread = !state.finished() || lost(w);
+        let unread = !state.finished() || lost(&mut w);
         Exchange::before_reply(&mut c, unread, w.stopping());
+        let mut outgoing = Outgoing::default();
         let settle = Settle::new(&state, &whose, w.cut());
-        let sent = answer(w, &mut c, &site, &mut reply, unread, &mut bufs);
+        let sent = answer(
+            &mut w,
+            &mut c,
+            &site,
+            &mut reply,
+            unread,
+            &mut outgoing,
+            &mut bufs,
+        );
         let sent = Box::pin(sent).await;
         settle.done(true);
-        let state = sent.map_err(|failed| whose.break_off(failed))?;
+        sent.map_err(|failed| whose.break_off(failed))?;
+        let handoff = outgoing.handoff.take();
+        drop(outgoing);
         drop(reply);
         // answer retains a handoff only when the wire supports it and the
         // HTTP engine accepted the switching response.
-        debug_assert_eq!(c.is_upgraded(), state.is_some());
-        if let Some(state) = state {
-            let mut leftover = c.remaining_input().to_vec();
-            if let Some(ahead) = w.ahead() {
-                leftover.extend_from_slice(ahead.rest());
-                ahead.clear();
+        match (c.is_upgraded(), handoff) {
+            (false, None) => {}
+            (true, Some(handoff)) => {
+                let mut leftover = c.remaining_input().to_vec();
+                if let Some(ahead) = w.ahead() {
+                    leftover.extend_from_slice(ahead.rest());
+                    ahead.clear();
+                }
+                return Ok(Some((w, leftover, handoff)));
             }
-            return Ok(Some((leftover, state)));
+            _ => return Err(disagree("a handoff that only one side knows of").at(Phase::Response)),
         }
         // So that a goodbye knows of it as well.
         let cap = exchange.capacity(&c);
-        hand_over(w, &mut c, cap);
+        hand_over(&mut w, &mut c, cap);
         // The buffer can be full, of empty lines for one.
         let begun = w
             .ahead()
             .is_some_and(|ahead| c.progress_with(ahead.rest()) == Progress::Head);
         if let Some(goodbye) = exchange.finish(&c, unread, begun, || {
             w.phase(Phase::Head);
-            !w.stopping() && !lost(w) && w.head(true)
+            !w.stopping() && !lost(&mut w) && w.head(true)
         }) {
             w.close(goodbye).await?;
             return Ok(None);
@@ -1713,219 +1789,4 @@ pub(crate) async fn drive(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::clock::hand;
-    use crate::{BodyLimit, FinalStatus, ListenerEvent, Method, Response};
-
-    #[test]
-    fn parser_failure_reaches_the_body_and_stays_internal() {
-        for phase in [Phase::Continue, Phase::Body] {
-            let state = UploadState::wire(
-                crate::BodyFraming::Length(1),
-                Deadline::NEVER,
-                &crate::clock::system(),
-            );
-            let state = Arc::new(state);
-            let (reading, writing) = crate::exchange::Reading::new(Some(Arc::clone(&state)));
-            let (mut upload, mut body) = Upload::new(&Config::default(), true, Arc::clone(&state));
-            let mut wire = Memory(&[], Vec::new(), Phase::Setup);
-            let mut conn = ServerConn::new();
-            let failed = if phase == Phase::Continue {
-                // No head has been parsed, so the parser refuses 100 Continue.
-                block_on(upload.interim(&mut wire, &mut conn, Deadline::NEVER)).unwrap_err()
-            } else {
-                let full = block_on(receive(&mut wire, &mut conn, Deadline::NEVER, 0)).unwrap_err();
-                upload.astray(full.at(phase))
-            };
-            drop(upload);
-            assert_eq!(failed.cause, FailureCause::Internal);
-            assert_eq!(failed.phase, Some(phase));
-            assert!(matches!(
-                block_on(body.read(&mut [0])),
-                Err(BodyError::Invariant)
-            ));
-            // The workers of the reply hear what the listener does, also one that comes late.
-            let (late, another) = crate::exchange::Reading::new(Some(state));
-            drop((reading, late));
-            for writing in [writing, another] {
-                assert!(BodyError::of(&writing.error()).is_none());
-                assert_eq!(writing.error().kind(), io::ErrorKind::Other);
-            }
-        }
-    }
-
-    /// The head promises a body, so whoever writes that has to be there first.
-    #[test]
-    fn a_body_whose_thread_cannot_be_started_is_a_503() {
-        let mut app = App::default();
-        app.max_workers(1);
-        let (tx, events) = std::sync::mpsc::sync_channel(16);
-        let sink = EventSink::new(tx);
-        let threads = Threads::of_server(Duration::ZERO, sink.weak());
-        threads.set_barren(true);
-        let later = threads.clone();
-        app.route(Method::GET, "/:nth", BodyLimit(0), move |req| {
-            // For the third request there is a thread again, and the only
-            // place under the limit has to be free for it.
-            later.set_barren(req.param("nth").unwrap().as_str() == "1");
-            async {
-                Reply::writer(Response::new(FinalStatus::OK), Some(2), |out| {
-                    out.write_all(b"ok")
-                })
-            }
-        });
-        let get = |nth| format!("GET /{nth} HTTP/1.1\r\nHost: a\r\n\r\n");
-        let gets = [1, 1, 2, 1].map(get).concat();
-        let mut wire = Memory(gets.as_bytes(), Vec::new(), Phase::Setup);
-        let mut info = ContextInfo::default();
-        block_on(drive(
-            &mut wire,
-            &app,
-            &Config::default(),
-            &mut info,
-            Whose {
-                events: sink.weak(),
-                ..Whose::default()
-            },
-            &threads,
-        ))
-        .unwrap();
-        let out = String::from_utf8(wire.1).unwrap();
-        let statuses: Vec<_> = out.split("HTTP/1.1 ").skip(1).map(|r| &r[..3]).collect();
-        assert_eq!(statuses, ["503", "503", "200", "503"], "{out}");
-        assert_eq!(out.matches("\r\n\r\nok").count(), 1, "{out}");
-        // That the system has none is told once for as long as that is so, and each of
-        // those that it has cost their answer.
-        let told: Vec<_> = events
-            .try_iter()
-            .map(|event| match event {
-                ListenerEvent::NoThread { kind } => {
-                    assert_eq!(kind, io::ErrorKind::OutOfMemory);
-                    0
-                }
-                ListenerEvent::Refused {
-                    refusal: Refusal::Worker(NoWorker::NoThread(_)),
-                    total,
-                    ..
-                } => total,
-                other => panic!("{other:?}"),
-            })
-            .collect();
-        assert_eq!(told, [0, 1, 2, 0, 3]);
-        assert_eq!(sink.refused(), 3);
-    }
-
-    /// A driver can be dropped where it only lets others run as well.
-    #[test]
-    fn web_driver_a_yield_during_an_upload_is_the_bodys_if_it_is_wanted() {
-        for (wanted, phase) in [(true, Phase::Body), (false, Phase::Handler)] {
-            let mut app = App::default();
-            app.route(Method::POST, "/", BodyLimit(9), move |mut req| async move {
-                if wanted {
-                    drop(req.body.read(&mut [0; 9]).await);
-                } else {
-                    drop(req);
-                }
-                std::future::pending::<Response>().await
-            });
-            let cfg = Config {
-                upload_yield_every: NonZeroUsize::MIN,
-                ..Config::default()
-            };
-            let post = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 9\r\n\r\nabcd";
-            let mut wire = Memory(post, Vec::new(), Phase::Setup);
-            let mut info = ContextInfo::default();
-            let threads = Threads::shared();
-            let whose = Whose::default();
-            let served = Box::pin(drive(&mut wire, &app, &cfg, &mut info, whose, &threads));
-            assert!(block_on(futures_lite::future::poll_once(served)).is_none());
-            assert_eq!(wire.2, phase);
-        }
-    }
-
-    #[test]
-    fn web_driver_a_late_success_is_still_silence() {
-        struct Late;
-        impl futures_lite::AsyncRead for Late {
-            fn poll_read(
-                self: Pin<&mut Self>,
-                _: &mut task::Context<'_>,
-                _: &mut [u8],
-            ) -> Poll<io::Result<usize>> {
-                hand::pass(Duration::from_secs(1));
-                Poll::Ready(Ok(0))
-            }
-        }
-        let cfg = Config {
-            silence: Duration::from_secs(1),
-            ..Config::default()
-        };
-        let mut transport = cfg.transport.clone();
-        transport.clocks = hand::clocks();
-        let mut socket = Socket {
-            stream: (),
-            io: Conn::new(transport, hand::now(), None, Whose::default()),
-            patience: Patience::of(&cfg),
-            on_disconnect: OnDisconnect::Ignore,
-            ahead: Ahead::default(),
-        };
-        let mut source = Source::Async(Reader::plain(Late));
-        let failed = socket
-            .pull(&mut source, &mut [0], |_, _, _, _| {
-                unreachable!("it was not asked to")
-            })
-            .unwrap_err();
-        assert_eq!(failed.cause, FailureCause::Application);
-        assert_eq!(failed.error.kind(), io::ErrorKind::TimedOut);
-    }
-
-    /// The clock can pass both times in one go, or with the very poll that
-    /// gives the heartbeat.
-    #[test]
-    fn web_driver_a_late_heartbeat_is_still_silence() {
-        const SECOND: Duration = Duration::from_secs(1);
-        /// Has nothing, and takes so long to say so.
-        struct Slow(std::vec::IntoIter<u32>);
-        impl futures_lite::AsyncRead for Slow {
-            fn poll_read(
-                mut self: Pin<&mut Self>,
-                _: &mut task::Context<'_>,
-                _: &mut [u8],
-            ) -> Poll<io::Result<usize>> {
-                hand::pass(SECOND * self.0.next().unwrap());
-                Poll::Pending
-            }
-        }
-        for (takes, beats) in [(vec![1, 0], true), (vec![1, 4], false), (vec![5], false)] {
-            let cfg = Config {
-                silence: SECOND * 5,
-                heartbeat: crate::NonZeroDuration::new(SECOND).unwrap(),
-                ..Config::default()
-            };
-            let mut transport = cfg.transport.clone();
-            transport.clocks = hand::clocks();
-            let mut socket = Socket {
-                stream: (),
-                io: Conn::new(transport, hand::now(), None, Whose::default()),
-                patience: Patience::of(&cfg),
-                on_disconnect: OnDisconnect::Ignore,
-                ahead: Ahead::default(),
-            };
-            let ReplyBody::Stream(mut body) = Reply::sse(Slow(takes.into_iter())).body else {
-                unreachable!("just made")
-            };
-            let mut out = [0; 64];
-            let read = socket.pull(&mut body.source, &mut out, |_, _, _, _| {
-                unreachable!("it was not asked to")
-            });
-            match read {
-                Ok(n) => assert!(beats && out[..n] == *sse::HEARTBEAT),
-                Err(failed) => {
-                    assert!(!beats);
-                    assert_eq!(failed.error.kind(), io::ErrorKind::TimedOut);
-                }
-            }
-        }
-    }
-}
+mod tests;

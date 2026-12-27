@@ -82,6 +82,10 @@ REQUIRED = {
     "win32": EVERYWHERE + VERIFIERS + [
         "straumr-tls system::tests::on_windows::system_many_checks",
         "straumr-tls system::tests::on_windows::system_verification_time",
+        # Nothing but the permissions of Windows can say who may read the file.
+        "straumr-tls tls::keylog::windows::tests::file_keylog_does_not_follow_a_link",
+        "straumr-tls tls::keylog::windows::tests::file_keylog_is_private_in_an_open_directory",
+        "straumr-tls tls::keylog::windows::tests::file_keylog_refuses_what_others_may_read",
     ],
 }
 

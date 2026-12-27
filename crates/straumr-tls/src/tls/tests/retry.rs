@@ -40,7 +40,7 @@ fn no_first_shares_cost_a_retry_and_nothing_else() {
     assert!(
         supported
             .windows(2)
-            .any(|w| w == NamedGroup::Secp256r1.to_wire().0.to_be_bytes())
+            .any(|w| w == NamedGroup::Secp256r1.to_wire().codepoint().to_be_bytes())
     );
 
     server.feed(&ch1).unwrap();

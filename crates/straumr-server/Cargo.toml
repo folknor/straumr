@@ -27,9 +27,7 @@ socket2.workspace = true
 
 [features]
 default = []
-# Client authentication checks the certificate path and client purpose.
-# The DNS wildcard policy applies when a TLS client verifies a server name.
-web = ["dep:futures-lite", "dep:async-channel", "dep:base64"]
+web = ["dep:futures-lite", "dep:async-channel"]
 tokio = ["dep:tokio", "dep:tokio-util", "straumr-tls?/tokio", "straumr-time/tokio"]
 tls = ["dep:straumr-crypto", "dep:straumr-tls"]
 json = ["web", "dep:serde", "dep:serde_json"]
@@ -49,7 +47,6 @@ straumr-time = { workspace = true, features = ["socket"] }
 straumr-tls = { workspace = true, optional = true }
 futures-lite = { workspace = true, optional = true }
 async-channel = { workspace = true, optional = true }
-base64 = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 serde_urlencoded = { workspace = true, optional = true }

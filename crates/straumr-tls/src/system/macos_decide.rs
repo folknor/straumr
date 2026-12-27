@@ -495,7 +495,7 @@ mod tests {
             (Not(Some(-108)), None, None),
             (Trusted, None, None),
         ] {
-            let (number, events) = crate::observed::observed(|| {
+            let (number, events) = straumr_test_support::observed(|| {
                 let judgement = Judgement::begin();
                 let said = verdict(judgement, first, true, || Ok(second), || None);
                 let Err(VerifierError::Refused(refusal)) = said else {

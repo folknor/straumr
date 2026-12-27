@@ -88,7 +88,7 @@ fn check_scsv(fallback: bool) {
         session_id: Vec::new(),
         cipher_suites: alloc::vec![
             CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-            CipherSuite(0x00ff),
+            CipherSuite::numbered(0x00ff),
         ],
         extensions: alloc::vec![
             ext::server_name("loopback.example"),

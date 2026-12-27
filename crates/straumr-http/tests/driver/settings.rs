@@ -1,0 +1,317 @@
+use super::*;
+
+/// Linux would refuse so many seconds, so the longest it takes is set.
+#[test]
+fn a_keepalive_of_any_length_works() {
+    let cfg = Config {
+        tcp_keepalive: Duration::from_secs(40_000),
+        ..setup()
+    };
+    let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    let body = exchange(cfg, |s| s.write_all(answer).unwrap()).unwrap();
+    assert_eq!(body, b"ok");
+}
+
+/// Each setting is refused by itself, for both protocols, by its name. The
+/// value next to it is accepted.
+#[test]
+fn driver_refuses_a_setting_that_no_request_can_work_with() {
+    type Set = fn(&mut Config, usize);
+    fn narrow(n: usize) -> u32 {
+        u32::try_from(n).unwrap()
+    }
+    const WINDOW: usize = (1 << 31) - 1;
+    let cases: [(&str, Set, &[usize], &[usize]); 11] = [
+        ("limits.origins", |c, n| c.limits.origins = n, &[0], &[1]),
+        (
+            "limits.connections",
+            |c, n| c.limits.connections = n,
+            &[0],
+            &[1],
+        ),
+        (
+            "limits.url_bytes",
+            |c, n| c.limits.url_bytes = n,
+            &[0, 8],
+            &[9],
+        ),
+        (
+            "limits.h1_read_ahead",
+            |c, n| c.limits.h1_read_ahead = n,
+            &[0],
+            &[1],
+        ),
+        (
+            "limits.h1_response_head_bytes",
+            |c, n| c.limits.h1_response_head_bytes = n,
+            &[0, 1, (16 << 20) + 1],
+            &[2, 16 << 20],
+        ),
+        (
+            "limits.h1_response_fields",
+            |c, n| c.limits.h1_response_fields = n,
+            &[65_537],
+            &[0, 65_536],
+        ),
+        (
+            "limits.h2_response_header_list_size",
+            |c, n| c.limits.h2_response_header_list_size = narrow(n),
+            &[0, 41, (16 << 20) + 1],
+            &[42, 16 << 20],
+        ),
+        (
+            "limits.h2_streams",
+            |c, n| c.limits.h2_streams = narrow(n),
+            &[0],
+            &[1, u32::MAX as usize],
+        ),
+        (
+            "limits.h2_stream_window",
+            |c, n| c.limits.h2_stream_window = narrow(n),
+            &[65_534, WINDOW + 1],
+            &[65_535, WINDOW],
+        ),
+        (
+            "limits.h2_connection_window",
+            |c, n| c.limits.h2_connection_window = narrow(n),
+            &[65_534, WINDOW + 1],
+            &[65_535, WINDOW],
+        ),
+        (
+            "max_connections_per_host",
+            |c, n| c.max_connections_per_host = n,
+            &[0],
+            &[1],
+        ),
+    ];
+    for protocol in [Protocol::Http1, Protocol::Http2] {
+        for (name, set, refused, accepted) in &cases {
+            let with = |n| {
+                let mut cfg = Config {
+                    protocol: spoken(protocol),
+                    ..setup()
+                };
+                set(&mut cfg, n);
+                cfg
+            };
+            for &n in *refused {
+                assert!(with(n).validate().is_err(), "{name} = {n}");
+                let error = BlockingClient::try_new(with(n)).err().unwrap();
+                assert_eq!(error.kind(), ErrorKind::Invalid);
+                let source = std::error::Error::source(&error).unwrap();
+                let setting = source.downcast_ref::<InvalidSetting>().unwrap();
+                assert_eq!(setting.setting(), *name);
+            }
+            for &n in *accepted {
+                with(n).validate().unwrap();
+                assert!(BlockingClient::try_new(with(n)).is_ok());
+            }
+        }
+    }
+    let name = |cfg: &Config| {
+        let error = cfg.validate().unwrap_err();
+        std::error::Error::source(&error)
+            .and_then(|e| e.downcast_ref::<InvalidSetting>())
+            .map(|setting| setting.setting())
+    };
+    // A pin that no URL can ask for would not be noticed.
+    for (host, valid) in [
+        ("a.test", true),
+        ("a.test.", true),
+        ("[::1]", true),
+        ("xn--bcher-kva.test", true),
+        ("A.test", false),
+        ("b\u{fc}cher.test", false),
+        ("::1", false),
+        ("a.test:80", false),
+        ("", false),
+    ] {
+        let mut cfg = setup();
+        let address = "127.0.0.1:1".parse().unwrap();
+        cfg.addresses.insert(host.into(), address);
+        if valid {
+            cfg.validate().unwrap();
+        } else {
+            assert_eq!(name(&cfg), Some("addresses"), "{host}");
+        }
+    }
+}
+
+/// A zero wait takes effect at the corresponding phase. Only the connect
+/// timeout has to leave time for a connection on every request, by its type.
+#[test]
+fn driver_accepts_immediate_request_timeouts() {
+    let never = Arc::new(Never(AtomicUsize::new(0)));
+    let client = BlockingClient::try_new(Config {
+        connector: Arc::<Never>::clone(&never),
+        head_timeout: Duration::ZERO,
+        idle_timeout: Duration::ZERO,
+        total_timeout: Duration::ZERO,
+        continue_timeout: Duration::ZERO,
+        ..setup()
+    })
+    .unwrap();
+    let error = client
+        .send(Request::get("http://a/").unwrap())
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), ErrorKind::TotalTimeout);
+    assert_eq!(never.0.load(Ordering::SeqCst), 0);
+}
+
+/// Each setting is usable on its own. Admission counts the default field
+/// against the request's budget before spending a connection on it.
+#[test]
+fn driver_checks_combined_field_limits_before_dialing() {
+    let never = Arc::new(Never(AtomicUsize::new(0)));
+    let mut cfg = Config {
+        connector: Arc::<Never>::clone(&never),
+        decode: false,
+        user_agent: Some(http::HeaderValue::from_static("agent")),
+        ..setup()
+    };
+    cfg.limits.request_fields = 0;
+    let client = BlockingClient::try_new(cfg).unwrap();
+    let error = client
+        .send(Request::get("http://a/").unwrap())
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), ErrorKind::Limit(LimitKind::RequestFields));
+    assert_eq!(error.dispatch(), Some(Dispatch::NotSent));
+    assert_eq!(never.0.load(Ordering::SeqCst), 0);
+}
+
+/// The smallest limits on a response head leave room for the smallest head,
+/// and for nothing more.
+#[test]
+fn driver_smallest_response_heads_fit() {
+    use straumr_http_core::{LimitKind as Core, PeerError};
+    let h1 = |bytes: Option<usize>, fields: Option<usize>, response: &'static [u8]| {
+        let mut cfg = setup();
+        if let Some(n) = bytes {
+            cfg.limits.h1_response_head_bytes = n;
+        }
+        if let Some(n) = fields {
+            cfg.limits.h1_response_fields = n;
+        }
+        exchange(cfg, |s| drop(s.write_all(response)))
+    };
+    let bare = b"HTTP/1.1 200 OK\r\n\r\nhi";
+    let field = b"HTTP/1.1 200 OK\r\na: b\r\n\r\nhi";
+    assert_eq!(h1(Some(2), Some(0), bare).unwrap(), b"hi");
+    assert_eq!(h1(None, None, field).unwrap(), b"hi");
+    for (bytes, fields, cause) in [
+        (Some(2), None, (Core::HeaderBytes, 2)),
+        (None, Some(0), (Core::Headers, 0)),
+    ] {
+        let error = h1(bytes, fields, field).unwrap_err();
+        let source = std::error::Error::source(&error).unwrap();
+        let Some(PeerError::OverLimit(over)) = source.downcast_ref() else {
+            panic!("{error:?}");
+        };
+        assert_eq!((over.limit(), over.max()), cause);
+    }
+
+    // `:status: 204`, and then `a: b` beside it.
+    for (block, fits) in [(&b"\x89"[..], true), (b"\x89\x00\x01a\x01b", false)] {
+        let (url, peer) = h2_peer(move |s| {
+            s.write_all(&frame(1, 5, 1, block)).unwrap();
+            drop(io::copy(s, &mut io::sink()));
+        });
+        let mut cfg = Config {
+            protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
+            ..setup()
+        };
+        cfg.limits.h2_response_header_list_size = 42;
+        let client = BlockingClient::new(cfg);
+        let result = client.send(Request::get(&url).unwrap());
+        if fits {
+            assert_eq!(result.unwrap().status, 204);
+        } else {
+            let error = result.err().unwrap();
+            let source = std::error::Error::source(&error).unwrap();
+            let Some(h2::conn::Rejection::OverLimit(over)) = source.downcast_ref() else {
+                panic!("{error:?}");
+            };
+            assert_eq!((over.limit(), over.max()), (Core::HeaderListSize, 42));
+        }
+        drop(client);
+        peer.join().unwrap();
+    }
+}
+
+/// The name is that of the setting that has to be larger.
+#[test]
+fn driver_each_limit_of_a_response_head_has_its_name() {
+    let many = "a: b\r\n".repeat(101);
+    let wide = "a: 0123456789\r\n".repeat(90);
+    let line = format!("a: {}\r\n", "b".repeat(9000));
+    let answer = |fields: &str| format!("HTTP/1.1 200 OK\r\n{fields}Content-Length: 0\r\n\r\n");
+    let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+    for (head_bytes, reply, limit) in [
+        (1 << 16, answer(&many), LimitKind::ResponseFields),
+        (512, answer(&wide), LimitKind::ResponseHeadBytes),
+        (1 << 16, answer(&line), LimitKind::ResponseLine),
+        // Trailers are held to the same two settings.
+        (
+            1 << 16,
+            format!("{chunked}0\r\n{many}\r\n"),
+            LimitKind::ResponseFields,
+        ),
+        (
+            1 << 16,
+            format!("{chunked}1;{}\r\nx\r\n", "a".repeat(9000)),
+            LimitKind::ResponseLine,
+        ),
+        (
+            512,
+            format!("{chunked}{}", "1;aaaaaaaa\r\nx\r\n".repeat(99)),
+            LimitKind::ResponseHeadBytes,
+        ),
+    ] {
+        let mut cfg = setup();
+        cfg.limits.h1_response_head_bytes = head_bytes;
+        let error = exchange(cfg, move |s| {
+            drop(s.write_all(reply.as_bytes()));
+            until_closed(s);
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Limit(limit), "{error:?}");
+        assert!(std::error::Error::source(&error).is_some());
+    }
+    // `:status: 200` and a field that is indexed as often as it takes.
+    let block = |n: usize| {
+        let mut block = b"\x88\x40\x01a\x7f\x01".to_vec();
+        block.extend_from_slice(&[b'b'; 128]);
+        block.resize(block.len() + n, 0xbe);
+        block
+    };
+    let error = h2_result(frame(1, 5, 1, &block(500))).unwrap_err();
+    let list = ErrorKind::Limit(LimitKind::ResponseHeaderList);
+    assert_eq!(error.kind(), list);
+    let source = std::error::Error::source(&error).unwrap();
+    assert!(source.is::<h2::conn::Rejection>());
+    // Too large before it is decoded, which ends the connection.
+    let mut blocks = frame(1, 1, 1, &block(16_000));
+    for _ in 0..4 {
+        blocks.extend(frame(9, 0, 1, &[0xbe; 16_000]));
+    }
+    let error = h2_result(blocks).unwrap_err();
+    assert_eq!(error.kind(), list);
+    let source = std::error::Error::source(&error).unwrap();
+    assert!(source.is::<h2::conn::ConnError>());
+
+    // Each of these frames is allowed, so the server has broken no rule.
+    let mut many = frame(1, 1, 1, b"\x88");
+    many.extend(frame(9, 0, 1, &[]).repeat(100));
+    let priorities = frame(2, 0, 1, &[0; 5]).repeat(5000);
+    for (frames, limit) in [
+        (many, LimitKind::H2Continuations),
+        (priorities, LimitKind::H2ControlFrames),
+    ] {
+        let error = h2_result(frames).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Limit(limit));
+        let source = std::error::Error::source(&error).unwrap();
+        assert!(source.is::<h2::conn::ConnError>());
+    }
+}

@@ -13,7 +13,9 @@ pub struct Request {
     pub url: Url,
     pub headers: HeaderMap,
     pub body: Body,
+    // None means: that of the configuration
     pub timeout: Option<Duration>,
+    // None means: that of the configuration
     pub head_timeout: Option<Duration>,
     pub(crate) resume: Option<resume::Download>,
     pub expect_continue: bool,
@@ -145,11 +147,8 @@ impl Request {
         {
             return Err(Unbuilt::Invalid(InvalidRequest::BasicCredentials).into());
         }
-        use base64::{Engine, engine::general_purpose::STANDARD};
-        self.header(
-            "authorization",
-            format!("Basic {}", STANDARD.encode(format!("{user}:{password}"))),
-        )
+        let pair = straumr_base::base64::encode(format!("{user}:{password}").as_bytes());
+        self.header("authorization", format!("Basic {pair}"))
     }
     pub fn query(mut self, fields: &impl Serialize) -> Result<Self> {
         let q = serde_urlencoded::to_string(fields)

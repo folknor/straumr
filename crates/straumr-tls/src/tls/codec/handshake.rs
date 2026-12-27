@@ -135,7 +135,7 @@ pub(crate) struct CertificateVerify<'a> {
 impl<'a> CertificateVerify<'a> {
     pub(crate) fn encode(&self) -> Vec<u8> {
         encode_handshake(hs_type::CERTIFICATE_VERIFY, 4 + self.signature.len(), |b| {
-            put_u16(b, self.scheme.0);
+            put_u16(b, self.scheme.codepoint());
             with_len_u16(b, |s| s.extend_from_slice(self.signature));
         })
     }
@@ -143,7 +143,7 @@ impl<'a> CertificateVerify<'a> {
     pub(crate) fn decode(body: &'a [u8]) -> Result<Self, Error> {
         const THIS: Message = Message::CertificateVerify;
         let mut c = Cursor::new(body);
-        let scheme = SignatureScheme(c.u16(THIS.field(Field::SignatureScheme))?);
+        let scheme = SignatureScheme::from_wire(c.u16(THIS.field(Field::SignatureScheme))?);
         let signature = c.vec_u16(THIS.field(Field::Signature))?;
         c.end(THIS.field(Field::Body))?;
         Ok(Self { scheme, signature })
@@ -179,7 +179,7 @@ pub(crate) fn encode_certificate_request(extensions: &[RawExtension]) -> Vec<u8>
 pub(super) fn encode_extensions(out: &mut Vec<u8>, extensions: &[RawExtension]) {
     with_len_u16(out, |b| {
         for (ty, data) in extensions {
-            put_u16(b, ty.0);
+            put_u16(b, ty.codepoint());
             with_len_u16(b, |b| b.extend_from_slice(data));
         }
     });
@@ -210,7 +210,7 @@ pub(crate) fn parse_extensions(bytes: &[u8], message: Message) -> Result<Vec<Raw
     let mut c = Cursor::entries(bytes);
     let mut out: Vec<RawExtension> = Vec::new();
     while !c.is_empty() {
-        let ty = ExtensionType(c.u16(message.field(Field::Extensions))?);
+        let ty = ExtensionType::from_wire(c.u16(message.field(Field::Extensions))?);
         let place = message.extension(ty);
         let data = c
             .vec_u16(place)
@@ -282,7 +282,7 @@ impl ClientHello {
             with_len_u8(b, |b| b.extend_from_slice(&self.session_id));
             with_len_u16(b, |b| {
                 for cs in &self.cipher_suites {
-                    put_u16(b, cs.0);
+                    put_u16(b, cs.codepoint());
                 }
             });
             with_len_u8(b, |b| b.push(0)); // compression: null only
@@ -344,7 +344,7 @@ impl ClientHello {
         let mut cs = Cursor::entries(cs_bytes);
         let mut cipher_suites = Vec::new();
         while !cs.is_empty() {
-            cipher_suites.push(CipherSuite(cs.u16(suites)?));
+            cipher_suites.push(CipherSuite::from_wire(cs.u16(suites)?));
         }
         let compression = c.vec_u8(THIS.field(Field::CompressionMethods))?;
         let extensions = read_hello_extensions(&mut c, THIS)?;
@@ -380,7 +380,7 @@ impl ServerHello {
             put_u16(b, crate::tls::ProtocolVersion::TLSv1_2.as_u16());
             b.extend_from_slice(&self.random);
             with_len_u8(b, |b| b.extend_from_slice(&self.session_id));
-            put_u16(b, self.cipher_suite.0);
+            put_u16(b, self.cipher_suite.codepoint());
             put_u8(b, 0); // legacy_compression_method
             encode_extensions(b, &self.extensions);
         });
@@ -403,7 +403,7 @@ impl ServerHello {
         }
         let random = read_random(&mut c, THIS)?;
         let session_id = read_session_id(&mut c, THIS)?;
-        let cipher_suite = CipherSuite(c.u16(THIS.field(Field::CipherSuite))?);
+        let cipher_suite = CipherSuite::from_wire(c.u16(THIS.field(Field::CipherSuite))?);
         let compression = c.u8(THIS.field(Field::CompressionMethod))?;
         if compression != 0 {
             return Err(ProtocolFault::ServerCompression.into());
@@ -521,7 +521,7 @@ mod tests {
     #[test]
     fn certificate_verify_consumes_exactly_one_signature() {
         let cv = CertificateVerify {
-            scheme: SignatureScheme(0x0804),
+            scheme: SignatureScheme::numbered(0x0804),
             signature: &[1, 2],
         };
         let encoded = cv.encode();
@@ -703,7 +703,7 @@ mod tests {
         // RFC 8446 §4.2: the same extension type twice is illegal_parameter.
         let mut bytes = Vec::new();
         for _ in 0..2 {
-            bytes.extend_from_slice(&ExtensionType::KEY_SHARE.0.to_be_bytes());
+            bytes.extend_from_slice(&ExtensionType::KEY_SHARE.codepoint().to_be_bytes());
             bytes.extend_from_slice(&[0, 0]); // empty body
         }
         let twice = ProtocolFault::Extension(THIS, ExtensionType::KEY_SHARE, ExtensionRule::Twice);
@@ -730,7 +730,7 @@ mod tests {
         // The type and the body are read first, the count comes next, and a duplicate last.
         let mut cut = encode_n(most + 1);
         *cut.last_mut().unwrap() = 1; // a body of one byte, which is missing
-        let last = ExtensionType(u16::try_from(most).unwrap());
+        let last = ExtensionType::numbered(u16::try_from(most).unwrap());
         assert_eq!(
             parse_extensions(&cut, THIS),
             Err(THIS.extension(last).breaks(FormRule::Short))

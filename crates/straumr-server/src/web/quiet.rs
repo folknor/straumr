@@ -1,5 +1,5 @@
 //! How long the source of a reply may say nothing.
-use super::{Config, Reader, Source};
+use super::{Config, Reader};
 use crate::{
     failure::{Failed, silent},
     time::Deadline,
@@ -34,9 +34,9 @@ impl Patience {
     pub fn interval(self) -> Option<Duration> {
         self.heartbeat
     }
-    /// For one read of `source`, whose time begins now.
-    pub fn read<'a>(self, source: &'a mut Source, clock: &'a Arc<dyn Clock>) -> Quiet<'a> {
-        let (reader, now) = (source.reader(), clock.now());
+    /// For one read of `reader`, whose time begins now.
+    pub fn read<'a>(self, reader: &'a mut Reader, clock: &'a Arc<dyn Clock>) -> Quiet<'a> {
+        let now = clock.now();
         let every = self.heartbeat.filter(|_| reader.beats());
         Quiet {
             reader,
@@ -131,7 +131,11 @@ mod tests {
     use crate::{
         NonZeroDuration,
         clock::hand,
-        web::{Reply, reply::ReplyBody, sse},
+        web::{
+            Reply,
+            reply::{ReplyBody, Source},
+            sse,
+        },
     };
     use std::task::Waker;
 
@@ -159,11 +163,14 @@ mod tests {
         })
     }
 
-    fn events(polls: Vec<(u32, Poll<io::Result<usize>>)>) -> Source {
+    fn events(polls: Vec<(u32, Poll<io::Result<usize>>)>) -> Reader {
         let ReplyBody::Stream(body) = Reply::sse(Slow(polls.into_iter())).body else {
             unreachable!("just made")
         };
-        body.source
+        let Source::Async(reader) = body.source else {
+            unreachable!("it is asynchronous")
+        };
+        reader
     }
 
     #[test]
@@ -175,7 +182,7 @@ mod tests {
             (5, Poll::Ready(Ok(0)), "silent"),
             (5, Poll::Ready(Err(own())), "its own"),
         ] {
-            let mut source = Source::Async(Reader::plain(Slow(vec![(takes, says)].into_iter())));
+            let mut source = Reader::plain(Slow(vec![(takes, says)].into_iter()));
             let clock = hand::clock();
             let mut quiet = patience(SECOND * 5, Duration::MAX).read(&mut source, &clock);
             let read = quiet.poll(&mut Context::from_waker(Waker::noop()), &mut [0]);
@@ -213,7 +220,7 @@ mod tests {
     /// Half of the shortest silence is no time at all, and the clock may stand still.
     #[test]
     fn a_heartbeat_can_always_be_due_but_for_event_streams_only() {
-        let mut source = Source::Async(Reader::plain(Slow(Vec::new().into_iter())));
+        let mut source = Reader::plain(Slow(Vec::new().into_iter()));
         let clock = hand::clock();
         let shortest = patience(Duration::from_nanos(1), SECOND);
         assert_eq!(shortest.interval(), Some(Duration::ZERO));

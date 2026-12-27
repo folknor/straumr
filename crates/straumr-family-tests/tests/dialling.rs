@@ -11,7 +11,7 @@ use std::{
 use straumr_http::{
     BlockingClient, Clock, Config, ConnectStage, Connector, Direct, ErrorKind, Request, Resolve,
     Sleep, SystemClock, TlsPolicy,
-    socket::{DialContext, DialOptions, DnsPool, Wait, Waits},
+    socket::{DialContext, DialOptions, DialWait, DialWaitObserver, DnsPool},
 };
 use straumr_proxy::{HttpConnector, Proxy, ProxyConnector, Resolver, Route};
 use straumr_ws as ws;
@@ -230,8 +230,8 @@ fn lookups_and_roots_wait_for_no_pool_of_the_runtime() {
         let ask = |begun: Option<mpsc::Sender<()>>| {
             let (context, policy, threads) = (context.clone(), policy.clone(), threads.clone());
             async move {
-                let waits = Waits::new(move |wait| {
-                    if wait == Wait::Resolver {
+                let observer = DialWaitObserver::new(move |wait| {
+                    if wait == DialWait::Resolver {
                         let name = thread::current().name().map(str::to_owned);
                         threads.send(name).unwrap();
                         if let Some(begun) = &begun {
@@ -239,7 +239,7 @@ fn lookups_and_roots_wait_for_no_pool_of_the_runtime() {
                         }
                     }
                 });
-                drop(context.resolve("a.invalid", 1, &waits).await);
+                drop(context.resolve("a.invalid", 1, &observer).await);
                 // Whether this host has any is not the question.
                 drop(policy.preload().await);
             }
@@ -273,9 +273,9 @@ fn every_connector_waits_for_the_clients_pool() {
         ..DialOptions::default()
     });
     let holder = thread::spawn(move || {
-        let waits = Waits::new(move |wait| {
+        let observer = DialWaitObserver::new(move |wait| {
             // Said by the thread that is about to ask the system, which has the place.
-            if wait == Wait::Resolver {
+            if wait == DialWait::Resolver {
                 taken.send(()).unwrap();
                 let _closed = released.lock().unwrap().recv();
             }
@@ -283,7 +283,7 @@ fn every_connector_waits_for_the_clients_pool() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        drop(runtime.block_on(own.resolve("a.invalid", 1, &waits)));
+        drop(runtime.block_on(own.resolve("a.invalid", 1, &observer)));
     });
     is_taken.recv_timeout(LIMIT).unwrap();
     let short = Duration::from_millis(300);
@@ -302,7 +302,7 @@ fn every_connector_waits_for_the_clients_pool() {
         );
         let mut config = Config {
             connector: way.connector,
-            connect_timeout: short,
+            connect_timeout: straumr_http::NonZeroDuration::new(short).unwrap(),
             total_timeout: LIMIT,
             ..Config::default()
         };

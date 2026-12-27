@@ -973,7 +973,7 @@ fn a_write_ends_by_a_clock_that_is_moved_by_hand() {
         let clock = HandClock::new();
         let mut config = Config::default();
         config.transport.write_timeout = HOUR;
-        config.transport.connection_timeout = None;
+        config.transport.connection_timeout = Duration::MAX;
         config.transport.clocks.monotonic = Some(clock.handle());
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let mut peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();

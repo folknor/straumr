@@ -9,11 +9,11 @@ use straumr_crypto::rsa::{Mgf1Scheme, PssSpec};
 use super::Error;
 use crate::signature_registry::{ecdsa_oid, pkcs1_oid};
 use straumr_crypto::der::{algorithm_identifier, algorithm_identifier_with};
-use straumr_crypto::ec::BoxedEcdsaPrivateKey;
+use straumr_crypto::ec::EcdsaPrivateKey;
 use straumr_crypto::hash::{Digest, HashId, Sha256};
 use straumr_crypto::keys::{AnyPrivateKey, AnyPublicKey, PssParams, PssRestriction};
 
-use straumr_crypto::rsa::BoxedRsaPrivateKey;
+use straumr_crypto::rsa::RsaPrivateKey;
 
 /// A certificate/CSR signing key.
 ///
@@ -35,11 +35,11 @@ use straumr_crypto::rsa::BoxedRsaPrivateKey;
 /// such as [`create_with_rng`](super::CertificationRequest::create_with_rng).
 ///
 /// ```
-/// use straumr_crypto::{ec::{BoxedEcdsaPrivateKey, CurveId}, rng::EntropySource};
+/// use straumr_crypto::{ec::{EcdsaPrivateKey, CurveId}, rng::EntropySource};
 /// use straumr_tls::x509::{CertSigner, Certificate, DistinguishedName, Error, Validity};
 ///
 /// fn root(mut source: &dyn EntropySource, validity: &Validity) -> Result<Certificate, Error> {
-///     let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P384, &mut source)
+///     let key = EcdsaPrivateKey::try_generate(CurveId::P384, &mut source)
 ///         .map_err(Error::Entropy)?;
 ///     let signer = CertSigner::Ecdsa(&key);
 ///     let name = DistinguishedName::common_name("My root");
@@ -57,7 +57,7 @@ use straumr_crypto::rsa::BoxedRsaPrivateKey;
 pub enum CertSigner<'a> {
     /// An RSA signing key, signing PKCS#1 v1.5 over SHA-256; the subject
     /// key it certifies for itself is `rsaEncryption`.
-    Rsa(&'a BoxedRsaPrivateKey),
+    Rsa(&'a RsaPrivateKey),
     /// An RSA signing key used as a PSS-restricted CA key (RFC 4055): signs
     /// RSASSA-PSS with the named digest, MGF1 over the same digest and a
     /// salt as long as the digest ([`PssParams::for_hash`]) under
@@ -68,9 +68,9 @@ pub enum CertSigner<'a> {
     /// that refuses PKCS#1 v1.5.
     ///
     /// [`PssParams::for_hash`]: straumr_crypto::keys::PssParams::for_hash
-    RsaPss(&'a BoxedRsaPrivateKey, HashId),
+    RsaPss(&'a RsaPrivateKey, HashId),
     /// An ECDSA signing key.
-    Ecdsa(&'a BoxedEcdsaPrivateKey),
+    Ecdsa(&'a EcdsaPrivateKey),
     /// An ML-DSA signing key with its own parameter set.
     MlDsa(&'a straumr_crypto::mldsa::PrivateKey),
 }
@@ -135,7 +135,7 @@ impl SignatureAlgId {
 /// blinding is another matter and takes `rng`: from this derivation it would be
 /// known to everybody.
 fn sign_pss_deterministic<D: Digest>(
-    key: &BoxedRsaPrivateKey,
+    key: &RsaPrivateKey,
     tbs: &[u8],
     rng: &mut (impl RngCore + CryptoRng),
 ) -> Result<Vec<u8>, Error> {
@@ -323,7 +323,7 @@ mod tests {
 
     #[test]
     fn pss_issuance_says_that_a_key_is_too_small() {
-        let key = BoxedRsaPrivateKey::from_pkcs8_pem_with_policy(
+        let key = RsaPrivateKey::from_pkcs8_pem_with_policy(
             include_str!("../../../straumr-crypto/testdata/rsa512_selfsigned_key.pem"),
             &straumr_crypto::rsa::RsaPolicy::LEGACY,
         )
@@ -341,7 +341,7 @@ mod tests {
             (CurveId::P384, algorithm_oid::ECDSA_WITH_SHA384),
             (CurveId::P521, algorithm_oid::ECDSA_WITH_SHA512),
         ] {
-            let key = BoxedEcdsaPrivateKey::from_bytes(curve, &[1]).unwrap();
+            let key = EcdsaPrivateKey::from_bytes(curve, &[1]).unwrap();
             let signer = CertSigner::Ecdsa(&key);
             let der = signer.algorithm_identifier();
             let alg = SignatureAlgorithmIdentifier::from_der(&der).unwrap();

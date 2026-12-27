@@ -1,0 +1,276 @@
+use super::*;
+
+#[test]
+fn a_fresh_download_without_fstat_reads_to_eof() {
+    let mut serve = file(b"content".to_vec(), 7);
+    let mut sftp = answering(quick(), &[], move |r| {
+        if r.kind == FSTAT {
+            return Some(status(r.id, StatusCode::OpUnsupported.as_raw()));
+        }
+        serve(r)
+    });
+    let mut output = Vec::new();
+    let count = sftp.download(common::remote("/a"), &mut output).unwrap();
+    assert_eq!(count, 7);
+    assert_eq!(output, b"content");
+}
+
+#[test]
+fn short_reads_are_completed() {
+    let content = pattern(100_000);
+    for chunk in [1000, 4097, 32_768] {
+        let mut sftp = answering(quick(), &[], file(content.clone(), chunk));
+        assert_eq!(
+            sftp.read(common::remote("/a"), 100_000).unwrap(),
+            content,
+            "{chunk}"
+        );
+    }
+}
+
+#[test]
+fn replies_out_of_order_are_put_in_order() {
+    let content = pattern(500_000);
+    let served = content.clone();
+    let mut sftp = scripted(quick(), move |read, write| {
+        write.write_all(&version(&[]))?;
+        let mut answer = file(served.clone(), usize::MAX);
+        let mut held = Vec::new();
+        let mut reads = 0;
+        loop {
+            let request = read_request(read)?;
+            let reply = answer(&request).unwrap();
+            if request.kind != READ {
+                write.write_all(&reply)?;
+                continue;
+            }
+            held.push(reply);
+            reads += 1;
+            // 500 000 bytes are sixteen reads, all asked for at once.
+            if reads == 16 {
+                for reply in held.drain(..).rev() {
+                    write.write_all(&reply)?;
+                }
+            }
+        }
+    })
+    .unwrap();
+    assert_eq!(sftp.read(common::remote("/a"), 500_000).unwrap(), content);
+}
+
+#[test]
+fn the_size_limit_holds_for_every_kind_of_file() {
+    for length in [Length::Stat, Length::UntilEof] {
+        for (max, fits) in [(9_999, false), (10_000, true), (10_001, true)] {
+            let mut sftp = answering(quick(), &[], file(pattern(10_000), usize::MAX));
+            let options = DownloadOptions {
+                length,
+                max_size: Some(max),
+                ..DownloadOptions::default()
+            };
+            let mut got = Vec::new();
+            let result = sftp.download_with(
+                common::remote("/a"),
+                &mut got,
+                &options,
+                &mut DownloadCheckpoint::default(),
+            );
+            assert!(got.len() as u64 <= max);
+            match result {
+                Ok(size) => assert!(fits && size == 10_000),
+                Err(Error::LimitExceeded(Limit::MaxSize { limit })) => {
+                    assert!(!fits && max == limit);
+                }
+                Err(error) => panic!("{error}"),
+            }
+            assert!(sftp.is_usable());
+        }
+    }
+}
+
+#[test]
+fn a_file_without_a_meaningful_size_is_read_to_its_end_on_request() {
+    let content = pattern(10_000);
+    let reads = Arc::new(Mutex::new(0));
+    let count = Arc::clone(&reads);
+    let mut inner = file(content.clone(), 997);
+    let mut sftp = answering(quick(), &[], move |r| match r.kind {
+        FSTAT => Some(attrs(r.id, 0, 1)),
+        kind => {
+            *count.lock().unwrap() += u32::from(kind == READ);
+            inner(r)
+        }
+    });
+    let mut download = |length| {
+        let options = DownloadOptions {
+            length,
+            ..DownloadOptions::default()
+        };
+        let mut got = Vec::new();
+        sftp.download_with(
+            common::remote("/a"),
+            &mut got,
+            &options,
+            &mut DownloadCheckpoint::default(),
+        )
+        .unwrap();
+        got
+    };
+    assert_eq!(download(Length::Stat), b"");
+    assert_eq!(*reads.lock().unwrap(), 0);
+    assert!(download(Length::UntilEof) == content);
+    assert_eq!(download(Length::Stat), b"");
+}
+
+#[test]
+fn a_file_that_shrinks_or_changes_is_reported() {
+    // Says 5000 bytes, has 3000.
+    let mut inner = file(pattern(3000), usize::MAX);
+    let mut sftp = answering(quick(), &[], move |r| match r.kind {
+        FSTAT => Some(attrs(r.id, 5000, 1)),
+        _ => inner(r),
+    });
+    let mut checkpoint = DownloadCheckpoint::default();
+    let options = DownloadOptions::default();
+    let error = sftp
+        .download_with(common::remote("/a"), io::sink(), &options, &mut checkpoint)
+        .unwrap_err();
+    assert!(matches!(error, Error::Changed(Change::EarlyEof)), "{error}");
+    assert_eq!(checkpoint, DownloadCheckpoint::default());
+
+    // Gets a new modification time during the transfer.
+    let changing = || {
+        let mut inner = file(pattern(3000), usize::MAX);
+        let mut time = 0;
+        answering(quick(), &[], move |r| match r.kind {
+            FSTAT => {
+                time += 1;
+                Some(attrs(r.id, 3000, time))
+            }
+            _ => inner(r),
+        })
+    };
+    assert!(matches!(
+        changing().download(common::remote("/a"), io::sink()),
+        Err(Error::Changed(Change::DuringTransfer))
+    ));
+    let options = DownloadOptions {
+        allow_changes: true,
+        ..DownloadOptions::default()
+    };
+    let size = changing()
+        .download_with(
+            common::remote("/a"),
+            io::sink(),
+            &options,
+            &mut DownloadCheckpoint::default(),
+        )
+        .unwrap();
+    assert_eq!(size, 3000);
+}
+
+/// Accepts a number of bytes, then fails.
+struct Full(Vec<u8>, usize);
+
+impl Write for Full {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let room = (self.1 - self.0.len()).min(buf.len()).min(777);
+        if room == 0 {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        self.0.extend(&buf[..room]);
+        Ok(room)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_failed_sink_leaves_an_exact_checkpoint_and_a_usable_session() {
+    let content = pattern(300_000);
+    let mut sftp = answering(quick(), &[], file(content.clone(), usize::MAX));
+    let mut sink = Full(Vec::new(), 123_456);
+    let mut checkpoint = DownloadCheckpoint::default();
+    let options = DownloadOptions::default();
+    let error = sftp
+        .download_with(common::remote("/a"), &mut sink, &options, &mut checkpoint)
+        .unwrap_err();
+    assert!(matches!(error, Error::Local { .. }), "{error}");
+    assert_eq!(checkpoint.offset(), 123_456);
+    assert!(matches!(
+        sftp.download_with(common::remote("/b"), &mut sink, &options, &mut checkpoint),
+        Err(Error::CheckpointMismatch)
+    ));
+    sink.1 = usize::MAX;
+    let size = sftp
+        .download_with(common::remote("/a"), &mut sink, &options, &mut checkpoint)
+        .unwrap();
+    assert_eq!(size, 300_000);
+    assert!(sink.0 == content);
+}
+
+#[test]
+fn an_empty_file_that_grows_does_not_empty_the_local_one() {
+    let dir = Scratch::new();
+    let local = dir.path("local");
+    std::fs::write(&local, "precious").unwrap();
+    let mut size = 0;
+    let mut sftp = answering(quick(), &[], move |r| {
+        Some(match r.kind {
+            OPEN => handle(r.id, b"h"),
+            FSTAT => {
+                size += 1;
+                attrs(r.id, size - 1, 1)
+            }
+            _ => status(r.id, StatusCode::Ok.as_raw()),
+        })
+    });
+    let options = DownloadOptions::default();
+    let error = sftp
+        .download_file(
+            common::remote("/a"),
+            &local,
+            &options,
+            &mut DownloadCheckpoint::default(),
+        )
+        .unwrap_err();
+    assert!(matches!(error, Error::Changed(_)), "{error}");
+    assert_eq!(std::fs::read(&local).unwrap(), b"precious");
+}
+
+#[test]
+fn until_eof_respects_the_last_representable_offset() {
+    for at_end in [true, false] {
+        let mut sftp = answering(quick(), &[], move |r| {
+            Some(match r.kind {
+                OPEN => handle(r.id, b"h"),
+                FSTAT => attrs(r.id, 0, 1),
+                READ => {
+                    assert_eq!(r.range(), (u64::MAX, 1));
+                    if at_end {
+                        status(r.id, StatusCode::Eof.as_raw())
+                    } else {
+                        data(r.id, b"x")
+                    }
+                }
+                CLOSE => status(r.id, 0),
+                kind => panic!("request {kind}"),
+            })
+        });
+        let mut checkpoint = DownloadCheckpoint::resume(remote("/a"), u64::MAX, None, None);
+        let options = DownloadOptions {
+            length: Length::UntilEof,
+            ..DownloadOptions::default()
+        };
+        let mut got = Vec::new();
+        let result = sftp.download_with(remote("/a"), &mut got, &options, &mut checkpoint);
+        if at_end {
+            assert_eq!(result.unwrap(), u64::MAX);
+        } else {
+            assert!(matches!(result, Err(Error::LimitExceeded(Limit::Offset))));
+        }
+        assert!(got.is_empty());
+        assert_eq!(checkpoint.offset(), u64::MAX);
+    }
+}

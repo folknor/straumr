@@ -174,7 +174,10 @@ impl core::fmt::Display for CertificateError {
     }
 }
 
-impl core::error::Error for CertificateError {
+impl core::error::Error for CertificateError
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         self.detail.reason.source()
     }
@@ -246,7 +249,10 @@ impl core::fmt::Display for VerifierError {
     }
 }
 
-impl core::error::Error for VerifierError {
+impl core::error::Error for VerifierError
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Refused(refusal) => refusal.source(),
@@ -328,7 +334,10 @@ impl core::fmt::Display for VerifierUnavailable {
     }
 }
 
-impl core::error::Error for VerifierUnavailable {
+impl core::error::Error for VerifierUnavailable
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match &self.0 {
             Why::Failed(cause) => Some(&**cause),

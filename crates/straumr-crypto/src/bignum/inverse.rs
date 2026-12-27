@@ -79,8 +79,8 @@ fn add_masked_in_place(x: &mut [u64], y: &[u64], mask: u64) -> u64 {
 /// buffers.
 /// Every limb loop runs over `m`'s (public) width and every choice is a
 /// mask, so nothing branches on or is indexed by `a`.
-fn inv_mod_odd_ct_boxed(a: &BoxedUint, m: &BoxedUint) -> (BoxedUint, Choice) {
-    assert!(m.is_odd(), "inv_mod_odd_ct_boxed: modulus must be odd");
+fn inv_mod_odd_ct(a: &BoxedUint, m: &BoxedUint) -> (BoxedUint, Choice) {
+    assert!(m.is_odd(), "inv_mod_odd_ct: modulus must be odd");
     let n = m.limbs();
     let ml = m.as_limbs();
     let mut u = a.reduce(m).limbs_resized(n);
@@ -142,15 +142,15 @@ fn inv_mod_odd_ct_boxed(a: &BoxedUint, m: &BoxedUint) -> (BoxedUint, Choice) {
 /// With `t = phi mod e` and `y = (−t)⁻¹ mod e`, `1 + phi·y` is an exact multiple of
 /// `e`, and `d = (1 + phi·y)/e` satisfies `e·d ≡ 1 (mod phi)` and `d < phi`. So `d`
 /// fits in `phi`'s limbs, and everything can be computed modulo their radix.
-pub(crate) fn inv_mod_ct_boxed(e: &BoxedUint, phi: &BoxedUint) -> (BoxedUint, Choice) {
-    assert!(e.is_odd(), "inv_mod_ct_boxed: e must be odd");
+pub(crate) fn invert_public_exponent(e: &BoxedUint, phi: &BoxedUint) -> (BoxedUint, Choice) {
+    assert!(e.is_odd(), "invert_public_exponent: e must be odd");
     let w = phi.limbs();
     let t = phi.reduce(e);
     let zero = Limbs::zeroed(e.limbs());
     let neg_t = sub_mod_limbs(e.as_limbs(), &zero, &t.limbs_at(e.limbs()));
     // When there is no inverse `y` is garbage, and the arithmetic below runs on it
     // regardless (same work).
-    let (y, ok) = inv_mod_odd_ct_boxed(&BoxedUint { limbs: neg_t }, e);
+    let (y, ok) = inv_mod_odd_ct(&BoxedUint { limbs: neg_t }, e);
     // e⁻¹ mod 2^(64·w) by Newton iteration on the public `e`.
     let e_low = e.limbs_resized(w);
     let mut inv = e_low.clone();
@@ -228,7 +228,7 @@ mod tests {
                 }
                 for a in &inputs {
                     assert_eq!(
-                        public(inv_mod_odd_ct_boxed(a, &m)),
+                        public(inv_mod_odd_ct(a, &m)),
                         inv_mod_boxed(a, &m),
                         "a={:x?} m={:x?}",
                         a.as_limbs(),
@@ -257,7 +257,7 @@ mod tests {
                 let mut limbs = random(&mut state, 6);
                 limbs.resize(6 + i % 3, 0);
                 let phi = BoxedUint::from_limbs(limbs);
-                let d = public(inv_mod_ct_boxed(e, &phi));
+                let d = public(invert_public_exponent(e, &phi));
                 assert_eq!(d, inv_mod_boxed(e, &phi), "e={:x?}", e.as_limbs());
                 if let Some(d) = d {
                     assert!(d.lt(&phi));

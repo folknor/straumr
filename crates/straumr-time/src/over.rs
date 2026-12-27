@@ -33,7 +33,10 @@ impl fmt::Debug for Over {
     }
 }
 
-impl Error for Over {
+impl Error for Over
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         Some(&self.0)
     }

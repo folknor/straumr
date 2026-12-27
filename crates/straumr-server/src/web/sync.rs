@@ -2,8 +2,7 @@
 //! the connection's own or a worker, runs them in place. Anything else hands
 //! them to a worker, and what is nested in one stays there.
 use super::{
-    App, Body, Concurrency, ContextInfo, Next, NoPlace, Reader, Reply, Request, Route, Routes,
-    Task, Whose,
+    App, Body, Concurrency, Next, NoPlace, Reader, Reply, Request, Route, Routes, Task, Whose,
     blocks::Owed,
     concurrency::{Held, Stake},
     drive::BLOCK,
@@ -47,31 +46,31 @@ use straumr_base::{Lock, panics::discard};
 /// running on the connection's own thread takes no permit. An HTTP/2
 /// connection must keep driving all its streams, including uploads a
 /// handler may be waiting for, so synchronous work there needs a worker.
-pub(crate) struct Workers {
+pub(crate) struct Permits {
     used: AtomicUsize,
     // Work that outlives its call holds this Arc, also while max_workers sets it.
     // Relaxed suffices for the scalar. Only used tracks permits.
     limit: AtomicUsize,
 }
-impl Default for Workers {
+impl Default for Permits {
     fn default() -> Self {
         Self::new(256)
     }
 }
-pub(crate) struct Permit(Arc<Workers>);
+pub(crate) struct Permit(Arc<Permits>);
 impl Drop for Permit {
     fn drop(&mut self) {
         self.0.used.fetch_sub(1, Ordering::Release);
     }
 }
-impl Workers {
+impl Permits {
     fn new(limit: usize) -> Self {
         Self {
             used: AtomicUsize::new(0),
             limit: AtomicUsize::new(limit),
         }
     }
-    fn permit(self: &Arc<Self>) -> Option<Permit> {
+    pub(super) fn permit(self: &Arc<Self>) -> Option<Permit> {
         let limit = self.limit.load(Ordering::Relaxed);
         self.used
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
@@ -97,6 +96,34 @@ impl Workers {
             return NoWorker::Full.into();
         };
         launch(permit, req, whose, job).await
+    }
+}
+
+/// A limit on workers and the threads they run on, for the synchronous bodies of replies that
+/// are not to go by the limit of an [`App`], or that never see one. A clone is the same limit.
+/// See [`Reply::with_workers`].
+#[derive(Clone)]
+pub struct Workers {
+    pub(super) permits: Arc<Permits>,
+    pub(super) threads: Threads,
+}
+impl Workers {
+    /// At most `limit` at once. Nobody waits: the next one is refused, with
+    /// [`NoWorker::Full`].
+    #[must_use]
+    pub fn new(limit: usize, threads: Threads) -> Self {
+        Self {
+            permits: Arc::new(Permits::new(limit)),
+            threads,
+        }
+    }
+    /// The one of the process, for the replies that were given no other: 256 at once on
+    /// [`Threads::shared`]. Whoever needs a limit that nobody else uses up makes one.
+    #[must_use]
+    pub fn shared() -> Self {
+        static SHARED: std::sync::LazyLock<Workers> =
+            std::sync::LazyLock::new(|| Workers::new(256, Threads::shared()));
+        SHARED.clone()
     }
 }
 
@@ -156,16 +183,19 @@ pub(crate) type Job = Box<dyn FnOnce() + Send>;
 /// spawn and runs where the allocator's thread cache is already warm. It only
 /// keeps threads: it never caps them. Connections are bounded by admission,
 /// offloads by the [`App`]'s permits, which a server shares with every other
-/// server serving the same `App`. The newest idle thread is taken first, and
+/// server serving the same `App`, or by those of the [`Workers`] that a reply
+/// was given. The newest idle thread is taken first, and
 /// one left idle for the idle timeout ends, as do all of them with the last
 /// clone.
 ///
 /// Each server builds its own from its `worker_idle_timeout`. Work that no
-/// server drives, such as [`App::call`] from your own code or
-/// [`Reply::into_reader`](super::Reply::into_reader) of a reply that never
-/// went through one, uses a process-wide default unless the request was given
-/// one with [`Request::set_threads`]. Clones share the threads, and a clone
-/// stays usable after its server has stopped.
+/// server drives uses [`shared`](Self::shared), unless it is told otherwise:
+///
+/// - a connection that you drive yourself by [`Resources::threads`](super::Resources::threads),
+/// - a request made in the process by [`Request::set_threads`],
+/// - the body of a reply that has not been through an app by [`Reply::with_workers`].
+///
+/// Clones share the threads, and a clone stays usable after its server has stopped.
 #[derive(Clone)]
 pub struct Threads(Arc<Pool>);
 struct Pool {
@@ -205,12 +235,15 @@ struct Work {
     threads: Threads,
 }
 impl Default for Threads {
-    /// Idle threads end after ten seconds.
+    /// New ones, which end after ten idle seconds.
     fn default() -> Self {
         Self::new(crate::DEFAULT_WORKER_IDLE_TIMEOUT)
     }
 }
 impl Threads {
+    /// Threads of one's own, which nobody shares but the clones. No
+    /// [`ListenerEvent::NoThread`](crate::ListenerEvent::NoThread) tells of them, since they are
+    /// no server's.
     pub fn new(idle_timeout: Duration) -> Self {
         Self::of_server(idle_timeout, WeakSink::default())
     }
@@ -234,8 +267,9 @@ impl Threads {
     pub(super) fn set_barren(&self, barren: bool) {
         self.0.barren.store(barren, Ordering::Relaxed);
     }
-    /// The process-wide default, for work no server drives.
-    pub(crate) fn shared() -> Self {
+    /// Those of the process, for work that no server drives. They end after ten idle seconds.
+    #[must_use]
+    pub fn shared() -> Self {
         static SHARED: std::sync::LazyLock<Threads> = std::sync::LazyLock::new(Threads::default);
         SHARED.clone()
     }
@@ -413,12 +447,11 @@ impl Ambient {
 }
 
 /// Where a reply's synchronous body runs when the wire cannot run it in
-/// place: under the app's permits, on the serving driver's threads, in the
-/// runtime its request was called in.
+/// place: under the app's permits and on the serving driver's threads, unless it was
+/// given [`Workers`], in the runtime its request was called in.
 #[derive(Clone)]
 pub(crate) struct Offload {
-    pub workers: Arc<Workers>,
-    pub threads: Threads,
+    pub workers: Workers,
     pub whose: Whose,
     pub ambient: Ambient,
 }
@@ -427,8 +460,8 @@ impl Offload {
     /// and its thread. A 200 cannot be taken back once its body turns out to
     /// have nobody to write it.
     pub fn admit(self) -> Result<Admitted, NoWorker> {
-        let permit = self.workers.permit().ok_or(NoWorker::Full)?;
-        let thread = self.threads.reserve().map_err(NoWorker::thread)?;
+        let permit = self.workers.permits.permit().ok_or(NoWorker::Full)?;
+        let thread = self.workers.threads.reserve().map_err(NoWorker::thread)?;
         Ok(Admitted {
             thread,
             permit,
@@ -465,7 +498,7 @@ async fn admitted_with(limit: &Concurrency, body: &mut Body) -> Result<Held, NoP
 #[derive(Clone)]
 #[non_exhaustive]
 pub enum NoWorker {
-    /// As many run as [`App::max_workers`] allows.
+    /// As many run as [`App::max_workers`] or the limit of the [`Workers`] allows.
     Full,
     /// The system has no thread to give.
     NoThread(Arc<io::Error>),
@@ -486,12 +519,15 @@ impl std::fmt::Debug for NoWorker {
 impl std::fmt::Display for NoWorker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Full => "every worker of the application is taken",
+            Self::Full => "every worker under the limit is taken",
             Self::NoThread(_) => "no thread could be started for a worker",
         })
     }
 }
-impl std::error::Error for NoWorker {
+impl std::error::Error for NoWorker
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Full => None,
@@ -528,8 +564,9 @@ impl Panicked {
     /// As if the work had run in place. Whoever catches it from here on has
     /// heard of it.
     fn resume(mut self) -> ! {
+        debug_assert!(self.payload.is_some(), "only this and its drop take it");
         // panic: goes on.
-        resume_unwind(self.payload.take().expect("taken only here"))
+        resume_unwind(self.payload.take().unwrap_or_else(|| Box::new(())))
     }
 }
 impl Drop for Panicked {
@@ -589,10 +626,12 @@ pub(super) fn terminal(error: io::Error) -> io::Error {
     if kind == error.kind() {
         return error;
     }
-    if error.get_ref().is_some() {
-        io::Error::new(kind, error.into_inner().expect("just seen"))
-    } else {
-        io::Error::new(kind, error)
+    if error.get_ref().is_none() {
+        return io::Error::new(kind, error);
+    }
+    match error.into_inner() {
+        Some(cause) => io::Error::new(kind, cause),
+        None => kind.into(),
     }
 }
 /// The outcome of a body's producer, read as the end of the body.
@@ -721,7 +760,7 @@ pub(super) fn layer<R: Into<Reply>>(
     Arc::new(move |req, next| {
         let layer = Arc::clone(&layer);
         let (leave, whose) = (next.leave, next.offload.whose.clone());
-        let workers = Arc::clone(&next.offload.workers);
+        let workers = Arc::clone(&next.offload.workers.permits);
         Box::pin(workers.run(req, leave, whose, move |req| {
             layer(req, SyncNext(next)).into()
         }))
@@ -822,15 +861,19 @@ impl Routes {
         )
     }
     #[track_caller]
+    #[expect(
+        clippy::panic,
+        reason = "a route that is wrong is found where the app is built, before any peer"
+    )]
     fn synchronous<F: Future<Output = Reply> + Send + 'static>(
         &mut self,
         method: crate::Method,
         path: &str,
         limit: BodyLimit,
-        call: impl Fn(Arc<Workers>, Request, Leave, Whose) -> F + Send + Sync + 'static,
+        call: impl Fn(Arc<Permits>, Request, Leave, Whose) -> F + Send + Sync + 'static,
     ) -> &mut Route {
         let handler = Arc::new(move |req, leave, offload: &Offload| -> Task<Reply> {
-            let workers = Arc::clone(&offload.workers);
+            let workers = Arc::clone(&offload.workers.permits);
             Box::pin(call(workers, req, leave, offload.whose.clone()))
         });
         let route = Route::new(limit, handler);
@@ -989,7 +1032,8 @@ impl App {
     /// Maximum concurrent offloaded synchronous handlers, layers and body
     /// sources for this app. On HTTP/2 all of them are. For HTTP/1.1 the
     /// blocking server runs them inline, but for requests that a layer
-    /// moves to another thread. The default is 256.
+    /// moves to another thread. The default is 256. The body of a reply that was given
+    /// [`Workers`] of its own counts there, see [`Reply::with_workers`].
     pub fn max_workers(&mut self, limit: usize) {
         self.workers.limit.store(limit, Ordering::Relaxed);
     }
@@ -999,142 +1043,6 @@ impl App {
     /// [`Reply::write_to`] gets the body of the reply on the same terms.
     pub fn call_blocking(&self, req: Request) -> Reply {
         scoped(|leave| block_on(self.serve(req, leave)))
-    }
-}
-
-impl ContextInfo {
-    /// Whether the server is shutting down.
-    pub fn stopping(&self) -> bool {
-        #[cfg(feature = "tokio")]
-        if self.shutdown.as_ref().is_some_and(|s| *s.borrow()) {
-            return true;
-        }
-        self.stop
-            .as_ref()
-            .is_some_and(super::super::blocking::listener::StopToken::stopping)
-    }
-    /// Sleep for `timeout`, or less when the server stops. Returns
-    /// [`stopping`](Self::stopping). For synchronous code only. Async code
-    /// awaits `shutdown`.
-    pub fn wait_stop(&self, timeout: Duration) -> bool {
-        let clock = self.clocks.clock();
-        let end = Deadline::after(clock.now(), timeout);
-        // The thread sleeps on the signal of the blocking servers in any case, so that
-        // whatever comes first ends the wait: a stop of either kind, or the clock.
-        let none;
-        let stop = match &self.stop {
-            Some(stop) => stop.handle(),
-            None => {
-                none = crate::blocking::ShutdownHandle::idle();
-                &none
-            }
-        };
-        let mut sleeper = crate::blocking::listener::Sleeper::new(stop, clock);
-        #[cfg(feature = "tokio")]
-        let (mut shutdown, waker) = (self.shutdown.clone(), sleeper.waker());
-        #[cfg(feature = "tokio")]
-        let mut stopped = shutdown
-            .as_mut()
-            .map(|shutdown| Box::pin(shutdown.wait_for(|flag| *flag)));
-        loop {
-            sleeper.begin();
-            #[cfg(feature = "tokio")]
-            if let Some(change) = &mut stopped {
-                // What it gives has the channel locked, so it goes at once.
-                let change = change.as_mut().poll(&mut Context::from_waker(&waker));
-                match change.map(|seen| seen.is_ok()) {
-                    Poll::Ready(true) => return true,
-                    // A closed sender leaves the blocking signal in charge.
-                    Poll::Ready(false) => stopped = None,
-                    Poll::Pending => {}
-                }
-            }
-            if self.stopping() || !sleeper.until_stop(end) {
-                return self.stopping();
-            }
-        }
-    }
-}
-
-#[cfg(all(test, feature = "tokio"))]
-#[test]
-fn watch_wakes_a_synchronous_wait_without_a_runtime() {
-    let (tx, rx) = tokio::sync::watch::channel(false);
-    let info = ContextInfo {
-        shutdown: Some(rx),
-        ..ContextInfo::default()
-    };
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            tx.send_replace(true);
-        });
-        assert!(info.wait_stop(Duration::from_secs(5)));
-    });
-    tx.send_replace(false);
-    drop(tx);
-    assert!(!info.wait_stop(Duration::from_millis(1)));
-}
-
-#[cfg(all(test, feature = "tokio"))]
-#[test]
-fn web_driver_wait_stop_observes_both_signals() {
-    let stop = crate::blocking::ShutdownHandle::detached();
-    let (tx, rx) = tokio::sync::watch::channel(false);
-    let info = ContextInfo {
-        stop: Some(super::StopToken::new(stop.clone())),
-        shutdown: Some(rx),
-        ..ContextInfo::default()
-    };
-    assert!(!info.wait_stop(Duration::ZERO));
-    tx.send_replace(true);
-    assert!(info.stopping() && info.wait_stop(Duration::ZERO));
-    tx.send_replace(false);
-    stop.shutdown();
-    assert!(info.stopping() && info.wait_stop(Duration::ZERO));
-}
-
-/// Also without a server, on whose clock nobody waits otherwise.
-#[cfg(test)]
-#[test]
-fn a_wait_for_the_stop_ends_by_the_clock_of_the_request() {
-    const HOUR: Duration = Duration::from_secs(3600);
-    straumr_test_support::watched(straumr_test_support::patience(), || {
-        let clock = straumr_test_support::HandClock::new();
-        let mut info = ContextInfo::default();
-        info.clocks.monotonic = Some(clock.handle());
-        clock.run_out(HOUR, || true);
-        assert!(!info.wait_stop(HOUR));
-    });
-}
-
-/// With both signals the thread sleeps until one of them changes.
-#[cfg(all(test, feature = "tokio"))]
-#[test]
-fn either_signal_ends_a_wait_for_both() {
-    const LONG: Duration = Duration::from_secs(60);
-    for by_channel in [true, false] {
-        let stop = crate::blocking::ShutdownHandle::detached();
-        let (tx, rx) = tokio::sync::watch::channel(false);
-        let info = ContextInfo {
-            stop: Some(super::StopToken::new(stop.clone())),
-            shutdown: Some(rx),
-            ..ContextInfo::default()
-        };
-        let start = std::time::Instant::now();
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                std::thread::sleep(Duration::from_millis(20));
-                // One that stops nothing, first.
-                tx.send_replace(false);
-                if by_channel {
-                    tx.send_replace(true);
-                } else {
-                    stop.shutdown();
-                }
-            });
-            assert!(info.wait_stop(LONG));
-        });
-        assert!(start.elapsed() < LONG);
     }
 }
 
@@ -1271,7 +1179,8 @@ fn ends(
     let block = Arc::<Lock<_>>::default();
     let (ready_tx, ready_rx) = async_channel::bounded(1);
     let (free_tx, free_rx) = async_channel::bounded(1);
-    free_tx.try_send(()).expect("a new channel has room");
+    let told = free_tx.try_send(());
+    debug_assert!(told.is_ok(), "a new channel has room");
     let writer = PipeWriter {
         block: Arc::clone(&block),
         ready: ready_tx,
@@ -1332,661 +1241,7 @@ pub(super) fn pipe(
 }
 
 #[cfg(test)]
-mod pipe_tests {
-    use super::*;
-    use crate::{FinalStatus, Response};
-    use futures_lite::{AsyncReadExt, future::or};
-
-    const SOON: Duration = Duration::from_secs(5);
-
-    /// The ends of a pipe that nobody runs a job for.
-    fn bare(joins: Option<Owed>) -> (PipeWriter, Piped) {
-        let (_, end) = async_channel::bounded(1);
-        ends(joins, Reading::new(None), end)
-    }
-    fn next(reader: &mut Piped) -> Vec<u8> {
-        let mut out = vec![0; 2 * BLOCK];
-        let n = block_on(reader.read(&mut out)).unwrap();
-        out.truncate(n);
-        out
-    }
-
-    /// Those behind the first find it still there. Joined, they would be held
-    /// back together with the last byte, or refused together.
-    #[test]
-    fn pieces_join_short_of_the_end_of_a_body() {
-        for (joins, length, joined) in [
-            (true, None, true),
-            (true, Some(5), true),
-            (true, Some(4), false),
-            (true, Some(3), false),
-            (true, Some(0), false),
-            (false, None, false),
-        ] {
-            let (mut writer, mut reader) = bare(joins.then(|| Owed::new(length)));
-            writer.write_all(b"ab").unwrap();
-            writer.flush().unwrap();
-            writer.write_all(b"cd").unwrap();
-            assert_eq!(writer.join(), joined, "{joins} {length:?}");
-            if joined {
-                assert_eq!(next(&mut reader), b"abcd");
-            } else {
-                assert_eq!(next(&mut reader), b"ab");
-                writer.publish().unwrap();
-                assert_eq!(next(&mut reader), b"cd");
-            }
-        }
-        // Those that have joined count as well.
-        let (mut writer, mut reader) = bare(Some(Owed::new(Some(3))));
-        for (piece, left) in [(b"A", 2), (b"B", 1)] {
-            writer.write_all(piece).unwrap();
-            writer.flush().unwrap();
-            assert_eq!(writer.joins, Some(Owed::new(Some(left))));
-        }
-        writer.write_all(b"C").unwrap();
-        assert!(!writer.join());
-        assert_eq!(next(&mut reader), b"AB");
-        // Nor does anything join a piece that was too much.
-        let (mut writer, mut reader) = bare(Some(Owed::new(Some(3))));
-        writer.write_all(b"ABCD").unwrap();
-        writer.flush().unwrap();
-        writer.write_all(b"E").unwrap();
-        assert!(!writer.join());
-        assert_eq!(next(&mut reader), b"ABCD");
-    }
-
-    /// A worker is ahead by a block and what does not fit into it, and what
-    /// has gathered comes at once.
-    #[test]
-    fn small_pieces_gather_while_nobody_takes_them() {
-        const PIECE: usize = 64;
-        struct Pieces(mpsc::Sender<()>);
-        impl io::Read for Pieces {
-            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-                let _counted = self.0.send(());
-                buf[..PIECE].fill(b'x');
-                Ok(PIECE)
-            }
-        }
-        let (tx, asked) = mpsc::channel();
-        let reply = Reply::reader(Response::new(FinalStatus::OK), None, Pieces(tx));
-        let mut reader = reply.into_reader().unwrap();
-        for _ in 0..=BLOCK / PIECE {
-            asked.recv_timeout(SOON).unwrap();
-        }
-        // Nobody has taken it, so there is no room for the last one.
-        assert_eq!(
-            asked.recv_timeout(Duration::from_millis(20)),
-            Err(mpsc::RecvTimeoutError::Timeout)
-        );
-        let mut out = vec![0; 2 * BLOCK];
-        assert_eq!(block_on(reader.read(&mut out)).unwrap(), BLOCK);
-    }
-
-    /// Its last block outlives it, and what comes after that is how it ended.
-    #[test]
-    fn a_worker_that_is_done_waits_for_nobody() {
-        for case in 0..3 {
-            let (tx, end) = async_channel::bounded(1);
-            let (out, mut reader) = ends(None, Reading::new(None), end);
-            let permit = Arc::new(Workers::new(1)).permit().unwrap();
-            let worker = std::thread::spawn(move || {
-                let owing = Whose::default().owing();
-                perform(tx, permit, owing, Phase::Response, out, |out| {
-                    out.write_all(b"last")?;
-                    out.flush()?;
-                    match case {
-                        0 => Ok(()),
-                        1 => Err(io::ErrorKind::InvalidData.into()),
-                        _ => std::panic::panic_any("test producer panic"),
-                    }
-                });
-            });
-            assert_eq!(worker.join().is_err(), case == 2);
-            assert!(reader.free.is_closed());
-            assert_eq!(next(&mut reader), b"last");
-            let end = catch_unwind(AssertUnwindSafe(|| block_on(reader.read(&mut [0]))));
-            match (case, end) {
-                (0, Ok(end)) => assert_eq!(end.unwrap(), 0),
-                (1, Ok(end)) => assert_eq!(end.unwrap_err().kind(), io::ErrorKind::InvalidData),
-                (2, Err(payload)) => {
-                    assert_eq!(payload.downcast_ref(), Some(&"test producer panic"));
-                }
-                (_, end) => panic!("{case}: {:?}", end.is_ok()),
-            }
-        }
-    }
-
-    /// Whether it waits for room by then or only gets there later.
-    #[test]
-    fn a_worker_that_waits_for_room_hears_that_its_reader_is_gone() {
-        for pause in [0, 20] {
-            let (mut writer, reader) = bare(None);
-            let (tx, ended) = mpsc::channel();
-            let (full, seen) = mpsc::channel();
-            std::thread::spawn(move || {
-                writer.write_all(b"x").unwrap();
-                writer.flush().unwrap();
-                writer.write_all(b"x").unwrap();
-                full.send(()).unwrap();
-                tx.send(writer.flush().map_err(|e| e.kind())).unwrap();
-            });
-            seen.recv().unwrap();
-            std::thread::sleep(Duration::from_millis(pause));
-            drop(reader);
-            let ended = ended.recv_timeout(SOON).unwrap();
-            assert_eq!(ended, Err(io::ErrorKind::BrokenPipe));
-        }
-    }
-
-    /// There is room, in the pipe or in the block that nobody will take.
-    #[test]
-    fn room_is_no_sign_of_a_reader() {
-        for before in [0, 1] {
-            let (mut writer, reader) = bare(Some(Owed::new(None)));
-            for _ in 0..before {
-                writer.write_all(b"x").unwrap();
-                writer.flush().unwrap();
-            }
-            drop(reader);
-            writer.write_all(b"x").unwrap();
-            let gone = writer.flush().unwrap_err();
-            assert_eq!(gone.kind(), io::ErrorKind::BrokenPipe, "{before}");
-        }
-    }
-
-    /// Whoever comes first at each turn, no byte is lost, doubled or moved.
-    #[test]
-    fn a_pipe_keeps_every_byte_in_its_place() {
-        const LENGTH: usize = 1 << 20;
-        struct Count(usize);
-        impl io::Read for Count {
-            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-                // Of many sizes, up to all there is room for.
-                let n = (self.0 % 977 * 31 + 1).min(LENGTH - self.0).min(buf.len());
-                for byte in &mut buf[..n] {
-                    *byte = u8::try_from(self.0 % 251).map_err(io::Error::other)?;
-                    self.0 += 1;
-                }
-                Ok(n)
-            }
-        }
-        for length in [None, Some(LENGTH as u64)] {
-            let reply = Reply::reader(Response::new(FinalStatus::OK), length, Count(0));
-            let mut reader = reply.into_reader().unwrap();
-            let mut out = Vec::new();
-            block_on(or(
-                async { reader.read_to_end(&mut out).await.map(drop) },
-                async {
-                    // A body that hangs is one that failed.
-                    let (tx, rx) = async_channel::bounded::<()>(1);
-                    std::thread::spawn(move || {
-                        std::thread::sleep(2 * SOON);
-                        drop(tx);
-                    });
-                    let _over = rx.recv().await;
-                    Err(io::ErrorKind::TimedOut.into())
-                },
-            ))
-            .unwrap();
-            assert_eq!(out.len(), LENGTH);
-            assert!(
-                out.iter()
-                    .enumerate()
-                    .all(|(i, b)| i % 251 == usize::from(*b))
-            );
-        }
-    }
-}
+mod pipe_tests;
 
 #[cfg(all(test, feature = "tokio", feature = "compression"))]
-mod tests {
-    use super::*;
-    use crate::{FinalStatus, Method, OwnedRequestHead, Response};
-    use futures_lite::AsyncReadExt;
-    use tokio::runtime::{Builder, Handle, Runtime};
-
-    fn runtime() -> Runtime {
-        Builder::new_current_thread().build().unwrap()
-    }
-    fn head() -> OwnedRequestHead {
-        let request = Request::build(Method::GET, "/")
-            .header("host", "a")
-            .header("accept-encoding", "gzip");
-        request.body("").unwrap().head
-    }
-    type Seen = (std::thread::ThreadId, Option<tokio::runtime::Id>);
-    fn seen() -> Seen {
-        let runtime = Handle::try_current().ok().map(|h| h.id());
-        (std::thread::current().id(), runtime)
-    }
-
-    #[test]
-    fn a_reused_worker_enters_the_runtime_of_each_request_and_keeps_none() {
-        let (tx, rx) = mpsc::channel();
-        let mut app = App::default();
-        app.blocking_route(Method::GET, "/", BodyLimit(0), move |_| {
-            tx.send(seen()).unwrap();
-            Response::new(FinalStatus::OK)
-        });
-        let threads = Threads::new(Duration::from_secs(60));
-        let request = || {
-            // The last job has given its thread back.
-            while threads.0.ids.load(Ordering::Relaxed) != 0 && threads.spare().is_empty() {
-                std::thread::yield_now();
-            }
-            let mut req = Request::new(head(), Vec::new());
-            req.set_threads(threads.clone());
-            req
-        };
-        let (a, b) = (runtime(), runtime());
-        let mut workers = Vec::new();
-        for rt in [Some(&a), Some(&b), None] {
-            match rt {
-                Some(rt) => rt.block_on(app.call(request())),
-                None => block_on(app.call(request())),
-            };
-            let (worker, runtime) = rx.recv().unwrap();
-            assert_eq!(runtime, rt.map(|rt| rt.handle().id()));
-            workers.push(worker);
-        }
-        workers.dedup();
-        assert_eq!(workers.len(), 1);
-    }
-
-    /// Also when the reply is compressed and read long after the call, from
-    /// inside another runtime.
-    #[test]
-    fn a_body_runs_where_its_request_was_called() {
-        let (tx, rx) = mpsc::channel();
-        let mut app = App::default();
-        app.blocking_route(Method::GET, "/", BodyLimit(0), move |_| {
-            let tx = tx.clone();
-            Reply::writer(Response::new(FinalStatus::OK), None, move |out| {
-                tx.send(seen().1).unwrap();
-                out.write_all(b"x")
-            })
-        });
-        let (a, b) = (runtime(), runtime());
-        for called in [Some(&a), None] {
-            for (compress, written) in [(false, false), (true, false), (false, true), (true, true)]
-            {
-                let call = app.call(Request::new(head(), Vec::new()));
-                let reply = match called {
-                    Some(rt) => rt.block_on(call),
-                    None => block_on(call),
-                };
-                let reply = if compress {
-                    reply.compress(&head().view())
-                } else {
-                    reply
-                };
-                assert_eq!(
-                    reply.response().header_value("content-encoding").is_some(),
-                    compress
-                );
-                let mut bytes = Vec::new();
-                if written {
-                    reply.write_to(&mut bytes).unwrap();
-                    assert!(Handle::try_current().is_err());
-                } else {
-                    b.block_on(async {
-                        reply.into_reader().unwrap().read_to_end(&mut bytes).await
-                    })
-                    .unwrap();
-                }
-                assert!(!bytes.is_empty());
-                assert_eq!(rx.recv().unwrap(), called.map(|rt| rt.handle().id()));
-            }
-        }
-    }
-
-    /// Neither of the two may come out of a reader, where they mean to ask
-    /// again.
-    #[test]
-    fn an_empty_body_ends_with_whatever_its_producer_returns() {
-        use io::ErrorKind::{InvalidData, Other};
-        let run = |result: io::Result<()>| {
-            let offload = Offload {
-                workers: Arc::default(),
-                threads: Threads::default(),
-                whose: Whose::default(),
-                ambient: Ambient::here(),
-            };
-            let mut reader = check(offload.admit().unwrap(), |_| result);
-            block_on(reader.read(&mut [0]))
-        };
-        assert_eq!(run(Ok(())).unwrap(), 0);
-        for (kind, seen) in [
-            (io::ErrorKind::WouldBlock, Other),
-            (io::ErrorKind::Interrupted, Other),
-            (InvalidData, InvalidData),
-        ] {
-            assert_eq!(run(Err(kind.into())).unwrap_err().kind(), seen);
-        }
-    }
-
-    /// A producer that fails for want of a worker says so through every reader
-    /// between it and whoever answers.
-    #[test]
-    fn a_missing_worker_is_recognised_through_a_pipe() {
-        for (error, status) in [
-            (io::Error::from(NoWorker::Full), 503),
-            (io::ErrorKind::WouldBlock.into(), 500),
-            (io::Error::new(io::ErrorKind::Interrupted, "x"), 500),
-        ] {
-            let reply = Reply::writer(Response::new(FinalStatus::OK), None, |out| {
-                out.write_all(b"x")?;
-                out.flush()?;
-                Err(error)
-            });
-            let mut reader = reply.into_reader().unwrap();
-            let mut bytes = Vec::new();
-            assert_eq!(block_on(reader.read(&mut [])).unwrap(), 0);
-            let error = block_on(reader.read_to_end(&mut bytes)).unwrap_err();
-            assert_eq!(bytes, b"x");
-            assert_eq!(error.kind(), io::ErrorKind::Other);
-            assert_eq!(Reply::from(error).response().status(), status);
-            // It is over, but that does not make it a whole body.
-            let again = block_on(reader.read(&mut [0])).unwrap_err();
-            assert_eq!(again.kind(), io::ErrorKind::UnexpectedEof);
-        }
-        let reply = Reply::writer(Response::new(FinalStatus::OK), None, |_| Ok(()));
-        let mut reader = reply.into_reader().unwrap();
-        for _ in 0..2 {
-            assert_eq!(block_on(reader.read(&mut [0])).unwrap(), 0);
-        }
-    }
-
-    /// Whoever reads the body gets the panic itself, as if it had been written
-    /// right there, and only once the place is free again.
-    #[test]
-    fn a_panic_in_a_body_reaches_its_reader() {
-        for compress in [false, true] {
-            let mut app = App::default();
-            app.max_workers(1);
-            app.route(Method::GET, "/", BodyLimit(0), |_| async {
-                Reply::writer(Response::new(FinalStatus::OK), None, |out| {
-                    out.write_all(&[b'x'; 3 * BLOCK])?;
-                    out.flush()?;
-                    std::panic::panic_any("test producer panic")
-                })
-            });
-            for _ in 0..2 {
-                let mut reply = block_on(app.call(Request::new(head(), Vec::new())));
-                if compress {
-                    reply = reply.compress(&head().view());
-                }
-                let mut reader = reply.into_reader().unwrap();
-                let read = catch_unwind(AssertUnwindSafe(|| {
-                    block_on(reader.read_to_end(&mut Vec::new()))
-                }));
-                let payload = read.expect_err("a panic");
-                assert_eq!(payload.downcast_ref(), Some(&"test producer panic"));
-            }
-        }
-    }
-
-    /// Nobody waits for it, so it is not run. What it holds may panic then, and
-    /// that is nobody's but the worker's to catch.
-    #[test]
-    fn a_job_nobody_waits_for_is_dropped_where_its_panic_is_caught() {
-        struct Bomb;
-        impl Drop for Bomb {
-            fn drop(&mut self) {
-                panic!("test destructor panic");
-            }
-        }
-        let workers = Arc::new(Workers::new(1));
-        let (tx, rx) = async_channel::bounded::<Result<(), _>>(1);
-        drop(rx);
-        let (permit, bomb) = (workers.permit().unwrap(), Bomb);
-        let ended = catch_unwind(AssertUnwindSafe(|| {
-            let job = move |(): &mut ()| std::mem::forget(bomb);
-            perform(
-                tx,
-                permit,
-                Whose::default().owing(),
-                Phase::Response,
-                (),
-                job,
-            );
-        }));
-        // The thread ends with the panic handed on, not the panic itself.
-        assert!(ended.unwrap_err().is::<()>());
-        assert!(workers.permit().is_some());
-    }
-
-    /// A layer can replace the request, but not where the app's work runs,
-    /// unless it says so.
-    #[test]
-    fn a_replaced_request_stays_on_the_threads_of_its_call() {
-        for chosen in [None, Some(Threads::default())] {
-            let ours = Threads::default();
-            let set = chosen.clone();
-            let mut app = App::default();
-            app.layer(move |_, next| {
-                let mut req = Request::new(head(), Vec::new());
-                req.threads.clone_from(&set);
-                next.run(req)
-            });
-            app.blocking_route(Method::GET, "/", BodyLimit(0), |_| {
-                Reply::writer(Response::new(FinalStatus::OK), None, |_| Ok(()))
-            });
-            let mut req = Request::new(head(), Vec::new());
-            req.set_threads(ours.clone());
-            let reply = block_on(app.call(req));
-            let crate::web::ReplyBody::Stream(body) = &reply.body else {
-                panic!("no stream");
-            };
-            let runs = body.offload.as_ref().unwrap().threads.clone();
-            let started = |threads: &Threads| threads.0.ids.load(Ordering::Relaxed);
-            assert_eq!(started(&ours), u64::from(chosen.is_none()));
-            let expected = chosen.as_ref().unwrap_or(&ours);
-            assert_eq!(started(expected), 1);
-            assert!(Arc::ptr_eq(&runs.0, &expected.0));
-        }
-    }
-
-    /// A runtime may drive its tasks on a thread that once was allowed to
-    /// block, but no longer is.
-    #[test]
-    fn leave_to_block_ends_with_the_call_that_gave_it() {
-        let (tx, rx) = mpsc::channel();
-        let mut app = App::default();
-        app.layer(|req, next| async move {
-            drop(tokio::spawn(next.run(req)));
-            Response::new(FinalStatus::NO_CONTENT)
-        });
-        app.blocking_route(Method::GET, "/", BodyLimit(0), move |_| {
-            tx.send(seen().0).unwrap();
-            Response::new(FinalStatus::OK)
-        });
-        let ran_on = runtime().block_on(async {
-            app.call_blocking(Request::new(head(), Vec::new()));
-            loop {
-                tokio::task::yield_now().await;
-                if let Ok(thread) = rx.try_recv() {
-                    break thread;
-                }
-            }
-        });
-        assert_ne!(ran_on, std::thread::current().id());
-    }
-
-    /// A job that has its thread report, now and when the thread ends.
-    fn witness() -> (Job, mpsc::Receiver<&'static str>) {
-        struct Last(mpsc::Sender<&'static str>);
-        impl Drop for Last {
-            fn drop(&mut self) {
-                // Nobody listens once the test has failed.
-                let _heard = self.0.send("ended");
-            }
-        }
-        thread_local! {
-            static LAST: Cell<Option<Last>> = const { Cell::new(None) };
-        }
-        let (tx, rx) = mpsc::channel();
-        let job = Box::new(move || {
-            tx.send("ran").unwrap();
-            LAST.set(Some(Last(tx)));
-        });
-        (job, rx)
-    }
-
-    /// However long it may be idle, given its reservation back or not.
-    #[test]
-    fn an_idle_thread_ends_with_its_pool() {
-        const SOON: Duration = Duration::from_secs(5);
-        for idle in [Duration::MAX, Duration::MAX - Duration::from_nanos(1)] {
-            let threads = Threads::new(idle);
-            let (job, seen) = witness();
-            assert!(threads.submit(job).is_ok());
-            assert_eq!(seen.recv_timeout(SOON), Ok("ran"));
-            while threads.spare().is_empty() {
-                std::thread::yield_now();
-            }
-            drop(threads.reserve().unwrap());
-            assert_eq!(threads.0.ids.load(Ordering::Relaxed), 1);
-            assert!(seen.recv_timeout(Duration::from_millis(20)).is_err());
-            drop(threads);
-            assert_eq!(seen.recv_timeout(SOON), Ok("ended"));
-        }
-    }
-
-    /// Time spent reserved is not idle time.
-    #[test]
-    fn a_reservation_given_back_starts_the_idle_time_again() {
-        let threads = Threads::new(Duration::from_secs(3600));
-        drop(threads.reserve().unwrap());
-        let since = threads.spare()[0].until.instant().unwrap();
-        let reserved = threads.reserve().unwrap();
-        let held = Duration::from_millis(20);
-        std::thread::sleep(held);
-        drop(reserved);
-        assert_eq!(threads.0.ids.load(Ordering::Relaxed), 1);
-        assert!(threads.spare()[0].until.instant().unwrap() >= since + held);
-    }
-
-    #[test]
-    fn a_reserved_thread_outlives_its_idle_time_and_then_ends() {
-        let threads = Threads::new(Duration::ZERO);
-        let reserved = threads.reserve().unwrap();
-        std::thread::sleep(Duration::from_millis(20));
-        assert!(threads.spare().is_empty());
-        let (job, seen) = witness();
-        reserved.run(job);
-        for expected in ["ran", "ended"] {
-            assert_eq!(seen.recv_timeout(Duration::from_secs(5)), Ok(expected));
-        }
-        assert!(threads.spare().is_empty());
-    }
-
-    #[test]
-    fn web_driver_zero_idle_time_also_applies_to_unused_reservations() {
-        let threads = Threads::new(Duration::ZERO);
-        drop(threads.reserve().unwrap());
-        threads.set_barren(true);
-        assert!(threads.reserve().is_err());
-    }
-
-    #[test]
-    fn web_driver_an_expired_spare_cannot_be_reassigned() {
-        let threads = Threads::new(Duration::from_secs(3600));
-        drop(threads.reserve().unwrap());
-        // Simulate the worker still waiting to take the pool lock at expiry.
-        threads.spare()[0].until = Deadline::at(Instant::now());
-        threads.set_barren(true);
-        assert!(threads.reserve().is_err());
-    }
-
-    #[test]
-    fn a_thread_reserved_in_vain_is_free_again_at_once() {
-        let threads = Threads::new(Duration::from_secs(60));
-        let reserved = threads.reserve().unwrap();
-        threads.set_barren(true);
-        assert!(threads.reserve().is_err());
-        drop(reserved);
-        let (tx, rx) = mpsc::channel();
-        let again = threads.reserve().expect("the same thread");
-        again.run(Box::new(move || tx.send(()).unwrap()));
-        rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    }
-
-    /// Whether a layer passes on the request it got or another like it, the
-    /// limit is that of the app that is called.
-    #[test]
-    fn another_app_is_called_under_its_own_limit() {
-        let mut inner = App::default();
-        inner.max_workers(0);
-        inner.blocking_route(Method::GET, "/", BodyLimit(0), |_| {
-            Response::new(FinalStatus::OK)
-        });
-        inner.route(Method::POST, "/", BodyLimit(0), |_| async {
-            Reply::writer(Response::new(FinalStatus::OK), None, |_| {
-                panic!("no worker")
-            })
-        });
-        let inner = Arc::new(inner);
-        let mut outer = App::default();
-        outer.sync_layer(move |req, _| match req.head.view().header("x-lend") {
-            Some(_) => inner.call_blocking(req),
-            None => block_on(inner.call(req)),
-        });
-        let ask = |line: &str| {
-            let wire = format!("{line} / HTTP/1.1\r\nHost: a\r\n");
-            let ask = |more: &str| {
-                let out = block_on(outer.exchange(
-                    format!("{wire}{more}\r\n").as_bytes(),
-                    crate::web::Config::default(),
-                ));
-                String::from_utf8(out.unwrap()).unwrap()
-            };
-            (ask(""), ask("X-Lend: 1\r\n"))
-        };
-        let (counted, lent) = ask("GET");
-        assert!(counted.starts_with("HTTP/1.1 503"), "{counted}");
-        assert!(lent.starts_with("HTTP/1.1 200"), "{lent}");
-        // So is the body of a reply that is passed on.
-        let (counted, lent) = ask("POST");
-        assert!(counted.starts_with("HTTP/1.1 503"), "{counted}");
-        assert!(lent.starts_with("HTTP/1.1 503"), "{lent}");
-    }
-
-    #[test]
-    fn a_route_slot_is_taken_when_the_handler_is_due() {
-        let held = std::sync::atomic::AtomicBool::new(true);
-        let mut app = App::default();
-        app.layer(move |req, next| {
-            let hold = held.swap(false, Ordering::Relaxed);
-            async move {
-                let rest = next.run(req);
-                if hold {
-                    futures_lite::future::pending::<()>().await;
-                }
-                rest.await
-            }
-        });
-        app.sync_route(Method::GET, "/", BodyLimit(0), &Concurrency::new(1), |_| {
-            Response::new(FinalStatus::OK)
-        });
-        let mut held = Box::pin(app.call(Request::new(head(), Vec::new())));
-        assert!(block_on(futures_lite::future::poll_once(&mut held)).is_none());
-        let reply = app.call_blocking(Request::new(head(), Vec::new()));
-        assert_eq!(reply.response().status(), 200);
-    }
-
-    #[test]
-    fn compression_after_the_call_keeps_the_worker_limit() {
-        let mut app = App::default();
-        app.max_workers(0);
-        app.route(Method::GET, "/", BodyLimit(0), |_| async {
-            Reply::writer(Response::new(FinalStatus::OK), None, |_| {
-                panic!("no worker")
-            })
-        });
-        let reply = block_on(app.call(Request::new(head(), Vec::new()))).compress(&head().view());
-        let error = reply.into_reader().err().unwrap();
-        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
-    }
-}
+mod tests;

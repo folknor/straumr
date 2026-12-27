@@ -1,0 +1,452 @@
+use super::*;
+
+#[test]
+fn forward_absolute_form_and_redirect_isolation() {
+    use std::io::Write;
+    let (origin, seen) = http_origin();
+    let log = Log::default();
+    let requests = std::sync::Arc::<_>::clone(&log);
+    let proxy = serve(move |mut s| {
+        requests.lock().unwrap().push(head(&mut s));
+        write!(
+            s,
+            "HTTP/1.1 302 Found\r\nLocation: http://{origin}/target\r\nContent-Length: 0\r\n\r\n"
+        )
+        .unwrap();
+    });
+    let resolver = Resolver::explicit(&ProxyConfig {
+        all: format!("http://u:p@{proxy}").into(),
+        no_proxy: "127.0.0.1".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    let c = forward(ProxyConnector::new(resolver));
+    let mut req = Request::get("http://example.invalid:81/path?q=one#fragment")
+        .unwrap()
+        .bearer("secret")
+        .unwrap();
+    req.redirects = Some(straumr_http::Redirect::Follow(
+        std::num::NonZeroUsize::new(1).unwrap(),
+    ));
+    assert_eq!(c.send(req).unwrap().text().unwrap(), "origin");
+    assert!(contains(
+        &log,
+        "GET http://example.invalid:81/path?q=one HTTP/1.1\r\n"
+    ));
+    assert!(contains(&log, "host: example.invalid:81\r\n"));
+    assert!(contains(&log, "proxy-authorization: Basic dTpw\r\n"));
+    assert!(contains(&log, "connection: close\r\n"));
+    assert!(contains(&seen, "GET /target "));
+    assert!(!contains(&seen, "authorization"));
+}
+
+/// Forwarding is for HTTP/1.1, which plain `http` stays unless HTTP/2 is known to be
+/// spoken there.
+#[test]
+fn only_prior_knowledge_keeps_plain_http_in_a_tunnel() {
+    use std::io::Write;
+    use straumr_http::{Protocol, ProtocolPolicy};
+    let forwarded = &["GET http://o.test/a HTTP/1.1"][..];
+    // In the tunnel, HTTP/2 begins with what looks like a head.
+    let tunnelled = &["CONNECT o.test:80 HTTP/1.1", "PRI * HTTP/2.0"][..];
+    for (policy, expected) in [
+        (ProtocolPolicy::Http1, forwarded),
+        (ProtocolPolicy::NegotiateHttp2OverTls, forwarded),
+        (ProtocolPolicy::Http2PriorKnowledgeOnHttp, tunnelled),
+    ] {
+        let log = Log::default();
+        let heads = Arc::clone(&log);
+        let addr = serve(move |mut s| {
+            let first = head(&mut s);
+            let tunnel = first.starts_with(b"CONNECT ");
+            heads.lock().unwrap().push(first);
+            if tunnel {
+                s.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+                // And no more, so the request fails.
+                heads.lock().unwrap().push(head(&mut s));
+            } else {
+                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .unwrap();
+            }
+        });
+        let routes = ProxyConnector::new(explicit(&format!("http://{addr}")));
+        let c = BlockingClient::new(Config {
+            protocol: policy,
+            connector: Arc::new(HttpConnector::new(routes).forward_http()),
+            ..Config::default()
+        });
+        let response = c.send(Request::get("http://o.test/a").unwrap());
+        if policy == ProtocolPolicy::Http2PriorKnowledgeOnHttp {
+            assert!(response.is_err());
+        } else {
+            assert_eq!(response.unwrap().protocol, Protocol::Http1);
+        }
+        let heads = log.lock().unwrap();
+        let lines = heads
+            .iter()
+            .map(|head| std::str::from_utf8(head).unwrap().lines().next().unwrap());
+        assert!(lines.eq(expected.iter().copied()), "{policy:?} {heads:?}");
+    }
+}
+
+#[test]
+fn forward_health_tracks_establishing_the_proxy_connection() {
+    use std::io::Write;
+    use straumr_proxy::{Proxy, Route};
+    let (server, policy) = identity(&[]);
+    // With TLS, so that one that hangs up at once was never reached.
+    let rules = Rules {
+        tls: Some(server),
+        ..Rules::default()
+    };
+    let door = Arc::clone(&rules.door);
+    door.shut.store(true, SeqCst);
+    let (first, _) = proxy(rules);
+    let second = serve(|mut socket| {
+        head(&mut socket);
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok")
+            .unwrap();
+    });
+    let routes = [
+        format!("https://localhost:{}", first.port()),
+        format!("http://{second}"),
+    ]
+    .map(|url| Route::Proxy(Proxy::parse(&url).unwrap()));
+    let connector = ProxyConnector::new(Resolver::routes(routes.to_vec()));
+    let client = forward(connector.with_proxy_tls(policy));
+    let request = || Request::get("http://origin.invalid/").unwrap();
+    assert_eq!(client.send(request()).unwrap().text().unwrap(), "ok");
+    assert_eq!(door.knocks.load(SeqCst), 1);
+    // Back up, and it has to wait behind the proxy that works.
+    door.shut.store(false, SeqCst);
+    assert_eq!(client.send(request()).unwrap().text().unwrap(), "ok");
+    assert_eq!(door.knocks.load(SeqCst), 1);
+}
+
+#[test]
+fn redirect_distinguishes_connect_and_forward_challenges() {
+    use std::io::Write;
+    use straumr_http::{ConnectStage, ErrorKind, Redirect};
+
+    for scheme in ["http", "https"] {
+        let proxy = serve(move |mut s| {
+            let request = head(&mut s);
+            if request.starts_with(b"GET http://first.invalid/ ") {
+                write!(s, "HTTP/1.1 303 See Other\r\nLocation: {scheme}://second.invalid/private?token\r\nContent-Length: 0\r\n\r\n").unwrap();
+            } else {
+                s.write_all(b"HTTP/1.1 407 Login\r\nContent-Length: 0\r\n\r\n")
+                    .unwrap();
+            }
+        });
+        let client = forward(ProxyConnector::new(explicit(&format!("http://{proxy}"))));
+        let mut request = Request::get("http://first.invalid/").unwrap();
+        request.redirects = Some(Redirect::Follow(std::num::NonZeroUsize::new(1).unwrap()));
+        let error = client.send(request).err().unwrap();
+        let origin = url::Url::parse(&format!("{scheme}://second.invalid"))
+            .unwrap()
+            .origin();
+        assert_eq!(error.origin(), Some(&origin));
+        assert_eq!(error.stream(), None);
+        let stage = (scheme == "https").then_some(ConnectStage::Connector);
+        assert_eq!(error.connect_stage(), stage);
+        assert_eq!(error.kind(), ErrorKind::ProxyAuthenticationRequired);
+        assert_eq!(error.dispatch(), Some(straumr_http::Dispatch::Sent));
+        assert!(error.redirected() && !error.unprocessed());
+        assert!(matches!(
+            own(&error),
+            Some(straumr_proxy::Error::AuthenticationRequired)
+        ));
+    }
+}
+
+/// Both paths see the same sequence of heads. CONNECT answers 407s on
+/// the same socket, while forwarding leaves every retry to the caller.
+fn scripted_login(user: &str, replies: &'static [(u16, bool)]) -> (ProxyConnector, Log) {
+    use std::io::Write;
+    let log = Log::default();
+    let requests = Arc::clone(&log);
+    let address = serve(move |mut socket| {
+        loop {
+            let request = head(&mut socket);
+            if request.is_empty() {
+                return;
+            }
+            let index = {
+                let mut requests = requests.lock().unwrap();
+                requests.push(request);
+                requests.len() - 1
+            };
+            let Some(&(status, stale)) = replies.get(index) else {
+                return;
+            };
+            let challenge = if status == 407 {
+                let flag = if stale { ", stale=true" } else { "" };
+                format!("Proxy-Authenticate: Digest realm=r, nonce=n{index}, qop=auth{flag}\r\n")
+            } else {
+                String::new()
+            };
+            write!(
+                socket,
+                "HTTP/1.1 {status} Reply\r\n{challenge}Content-Length: 0\r\n\r\n"
+            )
+            .unwrap();
+            if status != 407 {
+                return;
+            }
+        }
+    });
+    (
+        ProxyConnector::new(explicit(&format!("http://{user}:p@{address}"))),
+        log,
+    )
+}
+
+#[test]
+fn only_success_proves_digest_and_only_one_stale_retry_is_allowed() {
+    use straumr_http::{ErrorKind, StatusCode};
+    const ERRORS: &[(u16, bool)] = &[(407, false), (403, false), (502, false), (407, false)];
+    const STALE: &[(u16, bool)] = &[(407, false), (407, true), (407, true)];
+    for replies in [ERRORS, STALE] {
+        for forwarded in [false, true] {
+            let (routes, log) = scripted_login("u", replies);
+            let c = if forwarded {
+                forward(routes)
+            } else {
+                client(routes)
+            };
+            let send = || {
+                c.send(Request::get("http://example.invalid/").unwrap())
+                    .map(|r| r.status)
+                    .map_err(|e| e.kind())
+            };
+            for &(status, _) in &replies[..replies.len() - 1] {
+                let status = StatusCode::from_u16(status).unwrap();
+                if status == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+                    if forwarded {
+                        assert_eq!(send(), Err(ErrorKind::ProxyAuthenticationRequired));
+                    }
+                } else if forwarded {
+                    assert_eq!(send(), Ok(status));
+                } else {
+                    assert_eq!(send(), Err(ErrorKind::ProxyRefused(status)));
+                }
+            }
+            for _ in 0..2 {
+                assert_eq!(send(), Err(ErrorKind::ProxyAuthenticationRejected));
+            }
+            assert_eq!(log.lock().unwrap().len(), replies.len());
+            assert!(contains(&log, "proxy-authorization: Digest "));
+        }
+    }
+}
+
+#[test]
+fn forward_waits_for_digest_if_basic_cannot_carry_the_user() {
+    use straumr_http::ErrorKind;
+    let (routes, log) = scripted_login("a%3Ab", &[(407, false), (200, false)]);
+    let c = forward(routes);
+    let send = || c.send(Request::get("http://example.invalid/").unwrap());
+    assert_eq!(
+        send().err().map(|e| e.kind()),
+        Some(ErrorKind::ProxyAuthenticationRequired)
+    );
+    assert!(!contains(&log, "proxy-authorization:"));
+    assert_eq!(send().unwrap().status, 200);
+    assert!(contains(&log, "proxy-authorization: Digest "));
+}
+
+/// A request that cannot have its login is not sent without one either.
+#[test]
+fn a_forwarded_request_without_random_numbers_is_not_sent() {
+    use straumr_crypto::rng::{EntropySource, RngError};
+    use straumr_http::{Dispatch, ErrorKind, LocalKind};
+    let (addr, heads) = until_gone(|head| {
+        if head.contains("proxy-authorization: Digest ") {
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_owned()
+        } else {
+            asks("Digest realm=r, nonce=n, qop=auth")
+        }
+    });
+    let source = Arc::new(Halting::default());
+    let c = forward(
+        ProxyConnector::new(explicit(&format!("http://u:p@{addr}")))
+            .with_entropy(Arc::clone(&source) as Arc<dyn EntropySource>),
+    );
+    let send = || c.send(Request::get("http://example.invalid/").unwrap());
+    // That the proxy wants Digest is learned first.
+    let error = send().err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::ProxyAuthenticationRequired);
+    assert_eq!(heads.recv_timeout(LIMIT).unwrap().len(), 1);
+
+    let error = send().err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::Local(LocalKind::Random));
+    assert!(matches!(
+        own(&error),
+        Some(straumr_proxy::Error::Entropy(RngError::Os(5)))
+    ));
+    assert_eq!(error.dispatch(), Some(Dispatch::NotSent));
+    assert!(error.unprocessed());
+    assert_eq!(error.connect_stage(), None);
+    assert_eq!(error.connection_reused(), None);
+    let silent = heads.recv_timeout(LIMIT).unwrap();
+    assert!(silent.is_empty(), "{silent:?}");
+
+    source.0.store(true, SeqCst);
+    assert_eq!(send().unwrap().status, 200);
+    let answer = heads.recv_timeout(LIMIT).unwrap();
+    assert_eq!(answer.len(), 1, "{answer:?}");
+    assert!(answer[0].contains("nonce=\"n\", nc=00000001"));
+}
+
+#[test]
+fn success_restores_the_digest_renewal_allowance() {
+    use straumr_http::{ErrorKind, StatusCode};
+    let (routes, log) = scripted_login(
+        "u",
+        &[
+            (407, false),
+            (407, true),
+            (200, false),
+            (407, true),
+            (200, false),
+        ],
+    );
+    let c = forward(routes);
+    let send = || {
+        c.send(Request::get("http://example.invalid/").unwrap())
+            .map(|r| r.status)
+            .map_err(|e| e.kind())
+    };
+    let required = Err(ErrorKind::ProxyAuthenticationRequired);
+    assert_eq!(send(), required);
+    assert_eq!(send(), required);
+    assert_eq!(send(), Ok(StatusCode::OK));
+    assert_eq!(send(), required);
+    assert_eq!(send(), Ok(StatusCode::OK));
+    assert_eq!(log.lock().unwrap().len(), 5);
+}
+
+#[test]
+fn forward_407_is_terminal_and_remembered() {
+    use std::io::Write;
+    use straumr_http::ErrorKind;
+    for (login, error) in [
+        ("", ErrorKind::ProxyAuthenticationRequired),
+        ("u:p@", ErrorKind::ProxyAuthenticationRejected),
+    ] {
+        let log = Log::default();
+        let requests = std::sync::Arc::<_>::clone(&log);
+        let proxy = serve(move |mut s| {
+            requests.lock().unwrap().push(head(&mut s));
+            s.write_all(b"HTTP/1.1 407 Login\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+        });
+        let route = ProxyConnector::new(explicit(&format!("http://{login}{proxy}")));
+        let c = forward(route.clone());
+        let send = || {
+            c.send(Request::new(straumr_http::Method::POST, "http://example.invalid/").unwrap())
+                .err()
+        };
+        let challenged = send().unwrap();
+        assert_eq!(challenged.kind(), error);
+        assert_eq!(challenged.connect_stage(), None);
+        let cause = own(&challenged);
+        assert!(match login {
+            "" => matches!(cause, Some(straumr_proxy::Error::AuthenticationRequired)),
+            _ => matches!(
+                cause,
+                Some(straumr_proxy::Error::AuthenticationRejected { remembered: false })
+            ),
+        });
+        if !login.is_empty() {
+            let again = send().unwrap();
+            assert_eq!(again.kind(), error);
+            assert!(matches!(
+                own(&again),
+                Some(straumr_proxy::Error::AuthenticationRejected { remembered: true })
+            ));
+            assert_eq!(log.lock().unwrap().len(), 1);
+            route.clear_refusals();
+            assert_eq!(send().unwrap().kind(), error);
+            assert_eq!(log.lock().unwrap().len(), 2);
+        } else {
+            assert!(!contains(&log, "proxy-authorization"));
+            assert_eq!(log.lock().unwrap().len(), 1);
+        }
+    }
+}
+
+#[test]
+fn direct_tls_and_tunnel_refusals_keep_their_meaning() {
+    use std::io::Write;
+    use straumr_http::ErrorKind;
+    let proxy = serve(|mut s| {
+        head(&mut s);
+        s.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n").unwrap();
+    });
+    let c = forward(ProxyConnector::new(explicit(&format!("http://{proxy}"))));
+    let error = c
+        .send(Request::get("https://example.invalid/").unwrap())
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.kind(),
+        ErrorKind::ProxyRefused(straumr_http::StatusCode::FORBIDDEN)
+    );
+    assert_eq!(
+        error.origin(),
+        Some(&url::Url::parse("https://example.invalid").unwrap().origin())
+    );
+    assert!(matches!(
+        own(&error),
+        Some(straumr_proxy::Error::Refused {
+            status: straumr_http_core::status::FORBIDDEN
+        })
+    ));
+}
+
+/// A 407 to a forwarded request can be had as it came. The login is judged as
+/// without that, once.
+#[test]
+fn a_forwarded_407_can_be_the_response() {
+    use std::io::Write;
+    let count = |log: &Log| log.lock().unwrap().len();
+    for login in ["", "u:p@", "a%3Ab:p@"] {
+        let heads = Log::default();
+        let log = Arc::clone(&heads);
+        let proxy = serve(move |mut s| {
+            log.lock().unwrap().push(head(&mut s));
+            s.write_all(b"HTTP/1.1 407 Login\r\nProxy-Authenticate: Basic realm=p\r\nX-Why: this\r\nContent-Length: 4\r\n\r\npage")
+                .unwrap();
+        });
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let told = Arc::clone(&seen);
+        let routes = ProxyConnector::new(explicit(&format!("http://{login}{proxy}")))
+            .on_failure(move |_, e| told.lock().unwrap().push(format!("{:?}", e.error())));
+        let connector = HttpConnector::new(routes).forward_http();
+        let c = BlockingClient::new(Config {
+            connector: Arc::new(connector.refusals_as_responses()),
+            ..Config::default()
+        });
+        let response = c.send(Request::get("http://o.test/").unwrap()).unwrap();
+        assert_eq!(response.status, 407);
+        assert_eq!(response.headers["x-why"], "this");
+        assert_eq!(response.text().unwrap(), "page");
+        assert_eq!((count(&heads), seen.lock().unwrap().len()), (1, 1));
+        let again = c.send(Request::get("http://o.test/").unwrap());
+        if login == "u:p@" {
+            // Refused, so it does not go out again, and there is no response.
+            let error = again.err().unwrap();
+            let remembered = matches!(
+                own(&error),
+                Some(straumr_proxy::Error::AuthenticationRejected { remembered: true })
+            );
+            assert!(remembered, "{error:?}");
+            assert_eq!(count(&heads), 1);
+        } else {
+            assert_eq!(again.unwrap().status, 407);
+            assert_eq!(count(&heads), 2);
+        }
+    }
+}

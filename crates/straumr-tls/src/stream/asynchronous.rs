@@ -5,7 +5,6 @@
 use super::crew::{Reserved, wait_ready};
 use super::*;
 use crate::tls::Readiness;
-use crate::tls::limits::SIGNER_WAIT_SLICE;
 use core::{
     future::poll_fn,
     pin::Pin,
@@ -235,7 +234,7 @@ async fn wait_for_signer(
             SystemClock.sleep_until(next).await;
             Ok(())
         }
-        Some(readiness) => wait_ready(readiness, SIGNER_WAIT_SLICE).await,
+        Some(readiness) => wait_ready(readiness, straumr_time::SAMPLE).await,
     }
 }
 

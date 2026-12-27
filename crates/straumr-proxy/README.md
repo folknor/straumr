@@ -79,6 +79,8 @@ use straumr_proxy::{ProxyConnector, Target};
 let target = Target::new("imap", "mail.example.com", 143)?;
 let mut stream = ProxyConnector::shared().connect_blocking(&target)?;
 stream.set_read_timeout(Some(std::time::Duration::from_secs(60)));
+// Speak IMAP, and say at the end that it is meant.
+stream.close()?;
 # Ok(())
 # }
 ```

@@ -8,7 +8,8 @@ use std::{
     time::Duration,
 };
 use straumr_diagnostics::{
-    Event, EventSubject, HttpDialStage as Stage, HttpFailure, HttpRetirement as Retirement,
+    Event, EventSubject, HttpConnectionEnd, HttpDialStage as Stage, HttpFailure, HttpProtocol,
+    HttpRetirement as Retirement,
 };
 use straumr_http::{
     Client, Config, Connect, ConnectStage, Connector, Error, ErrorKind, ProtocolPolicy, Request,
@@ -149,6 +150,7 @@ async fn a_dial_that_is_given_up() {
 
 async fn an_origin_that_makes_room() {
     let client = client(|config| config.limits.origins = 1);
+    let mut first = 0;
     for number in 0..2 {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
@@ -165,7 +167,19 @@ async fn an_origin_that_makes_room() {
         let (response, peer) = tokio::join!(client.send(get(&url)), server);
         assert!(response.unwrap().bytes().await.unwrap().is_empty());
         let mut events = told();
+        let is_opened = |event: &Event| matches!(event, Event::HttpConnectionOpened { .. });
+        let at = events.iter().position(is_opened).unwrap();
+        let Event::HttpConnectionOpened {
+            connection,
+            preferred: HttpProtocol::Http1,
+            protocol: HttpProtocol::Http1,
+        } = events.remove(at)
+        else {
+            panic!("HTTP/1.1 was asked for")
+        };
+        assert_ne!(connection, first);
         if number == 0 {
+            first = connection;
             assert_eq!(events, []);
         } else {
             // The connection of before ends in a task of its own.
@@ -176,16 +190,15 @@ async fn an_origin_that_makes_room() {
                 }
             };
             tokio::time::timeout(patience(), both).await.unwrap();
-            assert_eq!(events[0], Event::HttpOriginEvicted { connections: 1 });
-            assert!(matches!(
-                events[1..],
-                [Event::HttpConnectionRetired {
-                    connection: 1..,
-                    reason: Retirement::EvictedForOriginLimit,
-                    failure: None,
-                    code: None,
-                }]
-            ));
+            let retired = Event::HttpConnectionRetired {
+                connection: first,
+                protocol: HttpProtocol::Http1,
+                requests: 1,
+                end: HttpConnectionEnd::Retired(Retirement::EvictedForOriginLimit),
+                code: None,
+            };
+            let evicted = Event::HttpOriginEvicted { connections: 1 };
+            assert_eq!(events, [evicted, retired]);
         }
         // It stays, so that nothing but the limit ends the connection.
         tokio::spawn(async move {

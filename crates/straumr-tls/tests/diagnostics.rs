@@ -1,14 +1,15 @@
-//! The observer is one for the whole process, so this has a test binary of its own.
+//! What a connection and its configuration tell, apart from the judgement of a peer.
 
 use std::sync::{
-    Arc, Mutex,
+    Arc,
     atomic::{AtomicBool, Ordering},
 };
 use straumr_crypto::{
     rng::{EntropySource, OsRng, RngError},
-    rsa::BoxedRsaPrivateKey,
+    rsa::RsaPrivateKey,
 };
 use straumr_diagnostics::{Event, TlsRole};
+use straumr_test_support::observed;
 use straumr_tls::{
     signature_registry::SignatureScheme,
     tls::{
@@ -64,44 +65,34 @@ impl HandshakeSigner for Signer {
     }
 }
 
-#[test]
-fn the_observer_hears_of_failed_draws_key_logs_and_skipped_roots() {
-    static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
-    straumr_diagnostics::set_observer(|event| {
-        if matches!(
-            event,
-            Event::EntropyUnavailable
-                | Event::TlsKeyLogEnabled { .. }
-                | Event::TlsInstalledRootsSkipped { .. }
-        ) {
-            EVENTS.lock().unwrap().push(event);
-        }
-    })
-    .unwrap();
-    let events = || std::mem::take(&mut *EVENTS.lock().unwrap());
-    let reported = || events().len();
+fn key() -> RsaPrivateKey {
+    let pem = include_str!("../../straumr-crypto/testdata/rsa2048_test_a.pem");
+    RsaPrivateKey::from_pkcs1_pem(pem).unwrap()
+}
 
-    let key = || {
-        BoxedRsaPrivateKey::from_pkcs1_pem(include_str!(
-            "../../straumr-crypto/testdata/rsa2048_test_a.pem"
-        ))
-        .unwrap()
-    };
+/// A certificate of [`key`] for localhost.
+fn chain() -> Vec<Vec<u8>> {
     let valid = Validity::new(
         Time::utc(2024, 1, 1, 0, 0, 0),
         Time::utc(2045, 1, 1, 0, 0, 0),
     );
     let name = DistinguishedName::common_name("localhost");
-    let cert = Certificate::self_signed_general(
-        &CertSigner::Rsa(&key()),
-        &name,
-        &valid,
-        1,
-        false,
-        &["localhost"],
-    )
-    .unwrap();
-    let chain = || vec![cert.to_der().to_vec()];
+    let key = key();
+    let signer = CertSigner::Rsa(&key);
+    let cert = Certificate::self_signed_general(&signer, &name, &valid, 1, false, &["localhost"]);
+    vec![cert.unwrap().to_der().to_vec()]
+}
+
+/// How many failed draws `work` tells, and that it tells nothing else.
+fn draws<T>(work: impl FnOnce() -> T) -> (T, usize) {
+    let (outcome, events) = observed(work);
+    assert_eq!(events, vec![Event::EntropyUnavailable; events.len()]);
+    (outcome, events.len())
+}
+
+#[test]
+fn a_draw_that_fails_is_told_by_the_connection_that_it_is_for() {
+    let chain = chain();
     let hello = || {
         let client = ClientConfig::builder(
             ClientPolicy::public().tls13_only(),
@@ -125,12 +116,14 @@ fn the_observer_hears_of_failed_draws_key_logs_and_skipped_roots() {
     let unavailable = Error::Entropy(RngError::Unavailable);
 
     // The engine draws by itself.
-    let (well, mut conn) = server(Identity::new(chain(), SigningKey::Rsa(key())).unwrap());
+    let (well, mut conn) = server(Identity::new(chain.clone(), SigningKey::Rsa(key())).unwrap());
     well.0.store(true, Ordering::Relaxed);
-    assert_eq!(conn.feed(&hello()), Err(unavailable.clone()));
-    assert_eq!(reported(), 1);
+    let (fed, told) = draws(|| conn.feed(&hello()));
+    assert_eq!(fed, Err(unavailable.clone()));
+    assert_eq!(told, 1);
 
-    let of = |signer: Arc<dyn HandshakeSigner>| Identity::with_signer(chain(), signer).unwrap();
+    let of =
+        |signer: Arc<dyn HandshakeSigner>| Identity::with_signer(chain.clone(), signer).unwrap();
     let mut signers: Vec<(String, Identity, usize, bool)> =
         vec![("local".into(), of(Arc::new(local())), 1, false)];
     for (device, events, signs) in [
@@ -142,13 +135,17 @@ fn the_observer_hears_of_failed_draws_key_logs_and_skipped_roots() {
         signers.push((format!("{device:?}"), of(signer), events, signs));
     }
     for (signer, identity, events, signs) in signers {
-        let (well, mut conn) = server(identity);
-        conn.feed(&hello()).unwrap();
+        let ((well, mut conn), before) = draws(|| {
+            let (well, mut conn) = server(identity);
+            conn.feed(&hello()).unwrap();
+            (well, conn)
+        });
         assert!(conn.signature_request().is_some(), "{signer}");
-        assert_eq!(reported(), 0, "{signer}");
+        assert_eq!(before, 0, "{signer}");
         well.0.store(true, Ordering::Relaxed);
-        match conn.drive() {
-            Ok(_) => assert!(signs, "{signer}"),
+        let (driven, told) = draws(|| conn.drive().map(drop));
+        match driven {
+            Ok(()) => assert!(signs, "{signer}"),
             Err(Error::SignerFailed(failure)) => {
                 assert!(!signs, "{signer}");
                 let cause = std::error::Error::source(&failure).unwrap();
@@ -156,42 +153,55 @@ fn the_observer_hears_of_failed_draws_key_logs_and_skipped_roots() {
             }
             Err(other) => panic!("{signer}: {other:?}"),
         }
-        assert_eq!(reported(), events, "{signer}");
+        assert_eq!(told, events, "{signer}");
     }
     // Asked by somebody else, with a source that is no connection's.
     let dry = Well(AtomicBool::new(true));
-    let asked = local().start_sign(SignatureScheme(0x0804), b"m", &dry);
-    assert_eq!(asked.err(), Some(unavailable));
-    assert_eq!(reported(), 0);
+    let scheme = SignatureScheme::RSA_PSS_RSAE_SHA256;
+    let (asked, told) = draws(|| local().start_sign(scheme, b"m", &dry).err());
+    assert_eq!((asked, told), (Some(unavailable), 0));
+}
 
+#[test]
+fn a_configuration_with_a_key_log_is_told_as_it_is_built() {
     struct Sink;
     impl KeyLog for Sink {
         fn log(&self, _: &str, _: &[u8; 32], _: &[u8]) {}
     }
-    let trust = Trust::dangerously_accept_invalid_certificates();
-    let client = ClientConfig::builder(ClientPolicy::public(), trust);
     // Asking is not building.
-    let asked = ClientConfig::builder_without_trust(ClientPolicy::public());
-    asked.key_log(Arc::new(Sink)).check().unwrap();
-    client.key_log(Arc::new(Sink)).build().unwrap();
+    let ((), told) = observed(|| {
+        let asked = ClientConfig::builder_without_trust(ClientPolicy::public());
+        asked.key_log(Arc::new(Sink)).check().unwrap();
+    });
+    assert_eq!(told, []);
+    let ((), told) = observed(|| {
+        let trust = Trust::dangerously_accept_invalid_certificates();
+        let client = ClientConfig::builder(ClientPolicy::public(), trust);
+        client.key_log(Arc::new(Sink)).build().unwrap();
+    });
     let role = TlsRole::Client;
-    assert_eq!(events(), [Event::TlsKeyLogEnabled { role }]);
-    let identity = Identity::new(chain(), SigningKey::Rsa(key())).unwrap();
-    let server = ServerConfig::builder(ServerPolicy::public(), identity);
-    server.key_log(Arc::new(Sink)).build().unwrap();
+    assert_eq!(told, [Event::TlsKeyLogEnabled { role }]);
+    let ((), told) = observed(|| {
+        let identity = Identity::new(chain(), SigningKey::Rsa(key())).unwrap();
+        let server = ServerConfig::builder(ServerPolicy::public(), identity);
+        server.key_log(Arc::new(Sink)).build().unwrap();
+    });
     let role = TlsRole::Server;
-    assert_eq!(events(), [Event::TlsKeyLogEnabled { role }]);
+    assert_eq!(told, [Event::TlsKeyLogEnabled { role }]);
+}
 
-    #[cfg(any(feature = "native-roots", feature = "system-trust"))]
-    {
-        let scratch = straumr_test_support::Scratch::new("skipped-roots");
-        let bundle = scratch.path().join("bundle.pem");
-        let bad = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
-        std::fs::write(&bundle, bad.repeat(2)).unwrap();
+#[cfg(any(feature = "native-roots", feature = "system-trust"))]
+#[test]
+fn installed_roots_that_cannot_be_read_are_told_with_their_number() {
+    let scratch = straumr_test_support::Scratch::new("skipped-roots");
+    let bundle = scratch.path().join("bundle.pem");
+    let bad = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+    std::fs::write(&bundle, bad.repeat(2)).unwrap();
+    let (count, told) = observed(|| {
         let mut roots = straumr_tls::tls::RootCertStore::new();
         let report = roots.add_native_roots_from(Some(&bundle), Some(&[]));
-        let count = report.skipped.len();
-        assert_eq!(count, 2);
-        assert_eq!(events(), [Event::TlsInstalledRootsSkipped { count }]);
-    }
+        report.skipped.len()
+    });
+    assert_eq!(count, 2);
+    assert_eq!(told, [Event::TlsInstalledRootsSkipped { count }]);
 }

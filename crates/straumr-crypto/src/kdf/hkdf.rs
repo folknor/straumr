@@ -21,23 +21,21 @@ impl core::fmt::Display for Error {
     }
 }
 
-impl core::error::Error for Error {}
+impl core::error::Error for Error where Self: Send + Sync + 'static {}
 
 /// An HKDF pseudorandom key for digest `D`.
 pub struct Prk<D: Digest>(Zeroizing<D::Output>);
 
 impl<D: Digest> Prk<D> {
-    /// Imports an existing pseudorandom secret, such as a TLS 1.3 derived
-    /// secret. The caller is responsible for the secret's provenance. `None`
-    /// if `secret` is not exactly one digest output long.
-    pub fn from_secret(secret: &[u8]) -> Option<Self> {
-        let mut key = Zeroizing::new(D::zeroed_output());
-        let bytes = (*key).as_mut();
-        if bytes.len() != secret.len() {
-            return None;
-        }
-        bytes.copy_from_slice(secret);
-        Some(Self(key))
+    /// Imports an existing pseudorandom secret that is one digest output long, such as a
+    /// TLS 1.3 derived secret. The caller is responsible for the secret's provenance.
+    pub fn from_output(secret: Zeroizing<D::Output>) -> Self {
+        Self(secret)
+    }
+
+    /// The key itself, for whoever keeps it in a type of their own.
+    pub fn into_output(self) -> Zeroizing<D::Output> {
+        self.0
     }
 
     /// Borrows the pseudorandom key bytes.
@@ -146,12 +144,19 @@ mod tests {
         );
     }
 
+    /// A key that was taken out and put back expands to the same.
     #[test]
-    fn a_secret_has_the_length_of_the_digest() {
-        for (len, fits) in [(0, false), (31, false), (32, true), (33, false)] {
-            let prk = Prk::<Sha256>::from_secret(&[7; 33][..len]);
-            assert_eq!(prk.is_some(), fits, "{len}");
-        }
+    fn a_key_goes_out_and_comes_back() {
+        let [mut direct, mut around] = [[0u8; 42]; 2];
+        let prk = hkdf_extract::<Sha256>(b"salt", b"ikm");
+        hkdf_expand::<Sha256>(&prk, b"info", &mut direct);
+        let output = prk.into_output();
+        assert_eq!(
+            Prk::<Sha256>::from_output(output.clone()).as_bytes(),
+            &output[..]
+        );
+        hkdf_expand::<Sha256>(&Prk::from_output(output), b"info", &mut around);
+        assert_eq!(direct, around);
     }
 
     #[test]

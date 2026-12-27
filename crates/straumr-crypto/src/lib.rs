@@ -4,6 +4,12 @@
 //! [`keys`] reads and writes public and private keys of every kind here, and the modules of
 //! the algorithms have the keys of one kind. What is allowed, and whom to trust, is for the
 //! caller to decide. For TLS and certificates `straumr-tls` does.
+//!
+//! Each kind of key has an error type of its own, since what can go wrong differs: only an RSA
+//! modulus can have the wrong size, and only X25519 has peers of a small order. Each
+//! operation says which of its errors it can give, and one that fails for want of randomness
+//! alone gives an [`RngError`](rng::RngError). Whoever takes keys of several kinds, as
+//! [`keys`] does, has a type of its own around them.
 // `no_std` with an explicit `extern crate std`: the crate needs std (OS
 // entropy, CPU-feature probes) and does not build without it, but every std
 // path is spelled out rather than taken from the prelude.

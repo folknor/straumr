@@ -57,12 +57,12 @@ use crate::common::{Args, Failure, Markers, Outcome, Report};
 use std::fmt::Debug;
 use std::path::Path;
 use straumr_crypto::SecretBytes;
-use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
+use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
 use straumr_crypto::hash::Sha256;
 use straumr_crypto::keys::AnyPublicKey;
 use straumr_crypto::mldsa::{ParameterSet, PrivateKey as MlDsaPrivateKey};
 use straumr_crypto::rng::HmacDrbg;
-use straumr_crypto::rsa::BoxedRsaPrivateKey;
+use straumr_crypto::rsa::RsaPrivateKey;
 use straumr_tls::x509::{
     CertSigner, Certificate, CrlBuilder, DistinguishedName, Extension, GeneralName, KeyUsageBits,
     SignatureAlgId, Time, Validity, extension, oid,
@@ -154,8 +154,8 @@ impl Kind {
 }
 
 enum Key {
-    Ecdsa(BoxedEcdsaPrivateKey),
-    Rsa(Box<BoxedRsaPrivateKey>),
+    Ecdsa(EcdsaPrivateKey),
+    Rsa(Box<RsaPrivateKey>),
     MlDsa(MlDsaPrivateKey),
 }
 
@@ -246,7 +246,7 @@ impl Keys {
         match self.kind {
             Kind::Ecdsa => self.ec(CurveId::P256),
             Kind::EcdsaP384 => self.ec(CurveId::P384),
-            Kind::Rsa3072 => BoxedRsaPrivateKey::try_generate(3072, &mut self.drbg)
+            Kind::Rsa3072 => RsaPrivateKey::try_generate(3072, &mut self.drbg)
                 .map(|key| Key::Rsa(Box::new(key)))
                 .map_err(failed("RSA key generation")),
             Kind::MlDsa65 => MlDsaPrivateKey::try_generate(ParameterSet::MlDsa65, &mut self.drbg)
@@ -254,7 +254,7 @@ impl Keys {
                 .map_err(failed("ML-DSA key generation")),
             Kind::Rsa => {
                 let pem = if self.drawn % 2 == 1 { RSA_A } else { RSA_B };
-                BoxedRsaPrivateKey::from_pkcs1_pem(pem)
+                RsaPrivateKey::from_pkcs1_pem(pem)
                     .map(|key| Key::Rsa(Box::new(key)))
                     .map_err(failed("RSA test key"))
             }
@@ -262,7 +262,7 @@ impl Keys {
     }
 
     fn ec(&mut self, curve: CurveId) -> Result<Key, Failure> {
-        BoxedEcdsaPrivateKey::try_generate(curve, &mut self.drbg)
+        EcdsaPrivateKey::try_generate(curve, &mut self.drbg)
             .map(Key::Ecdsa)
             .map_err(failed("EC key generation"))
     }
@@ -681,7 +681,7 @@ fn rsa_fixtures(dir: &Path) -> Result<u64, Failure> {
             continue;
         }
         let pem = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let key = BoxedRsaPrivateKey::from_pkcs1_pem(&pem)
+        let key = RsaPrivateKey::from_pkcs1_pem(&pem)
             .map_err(|e| format!("{}: not a PKCS#1 RSA key: {e:?}", path.display()))?;
         let found = key.modulus().bit_len();
         if found != bits {

@@ -81,7 +81,7 @@ enum NonceScheme {
 pub(crate) struct RecordCrypter12 {
     aead: Aead,
     /// Per-key record cap for the negotiated AEAD
-    /// ([`AeadAlg::max_tls_write_records_per_key`], shared with TLS 1.3).
+    /// ([`AeadAlg::write_records_per_key`], shared with TLS 1.3).
     /// TLS 1.2 has no `KeyUpdate`, so a connection that reaches it must be
     /// torn down rather than rekeyed.
     max_records: u64,
@@ -123,7 +123,7 @@ impl RecordCrypter12 {
         drop(key);
         RecordCrypter12 {
             aead,
-            max_records: alg.max_tls_write_records_per_key(),
+            max_records: alg.write_records_per_key().max(),
             nonce,
             seq: 0,
             #[cfg(test)]
@@ -765,7 +765,7 @@ mod tests {
     }
 
     /// AES-GCM's per-key cap, shared with TLS 1.3.
-    const MAX_RECORDS_GCM: u64 = AeadAlg::Aes128Gcm.max_tls_write_records_per_key();
+    const MAX_RECORDS_GCM: u64 = AeadAlg::Aes128Gcm.write_records_per_key().max();
 
     const WRITE_FULL: Error = Error::Limit(crate::tls::TlsLimit::WriteKeyRecords);
     const READ_FULL: Error = Error::Limit(crate::tls::TlsLimit::ReadKeyRecords);
@@ -778,7 +778,7 @@ mod tests {
     #[test]
     fn per_aead_record_caps_and_the_closing_alert_exception() {
         assert_eq!(
-            AeadAlg::Aes256Gcm.max_tls_write_records_per_key(),
+            AeadAlg::Aes256Gcm.write_records_per_key().max(),
             MAX_RECORDS_GCM
         );
         let key = [0x11u8; 32];

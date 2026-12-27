@@ -245,7 +245,7 @@ impl core::fmt::Display for InvalidOidArcs {
     }
 }
 
-impl core::error::Error for InvalidOidArcs {}
+impl core::error::Error for InvalidOidArcs where Self: Send + Sync + 'static {}
 
 /// The [`Oid`](crate::der::Oid) with these arcs, as a constant.
 ///

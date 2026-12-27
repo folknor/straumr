@@ -15,7 +15,7 @@ Without a feature enabled in your application, this crate has no dependencies
 and event dispatch compiles away.
 
 - `observer` -- enables `set_observer`, which hands every event to one
-  process-wide function.
+  process-wide function or closure.
 - `log` -- forwards every event to the `log` crate with target `straumr`, using
   `Event::level` (`Debug`, `Warn`, or `Error`). Enables `observer`.
 
@@ -29,14 +29,28 @@ straumr-diagnostics = { version = "0.0.1", features = ["observer"] }
 ```
 
 Register an observer once before starting drivers. It runs synchronously on the
-emitting thread, may be called concurrently, and must be quick and never panic
-or call back into straumr. What happens during a proxy lookup is reported after it:
+emitting thread, may be called concurrently, and must be quick, never panic, and never have straumr do
+any work, such as a request: hand that to a thread or task of your own. The same goes for a logger with
+the `log` feature. The one exception is a synchronous proxy lookup, and
+[the guide](https://github.com/folknor/straumr/blob/main/docs/timeouts-and-errors.md#process-wide-diagnostics-straumr-diagnostics)
+has the whole rule:
 
 ```rust
-use std::io::Write;
+use std::{sync::mpsc, thread};
+use straumr_diagnostics::Level;
 
-let _ = straumr_diagnostics::set_observer(|event| {
-    let _ = writeln!(std::io::stderr(), "{event:?}");
+let (sender, events) = mpsc::sync_channel(1024);
+straumr_diagnostics::set_observer(move |event| {
+    if event.level() != Level::Debug {
+        // Without waiting: one that finds no room is lost.
+        let _ = sender.try_send(event);
+    }
+})
+.expect("the only observer");
+thread::spawn(move || {
+    for event in events {
+        eprintln!("{event:?}");
+    }
 });
 ```
 

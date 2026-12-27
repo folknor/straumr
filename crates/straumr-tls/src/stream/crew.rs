@@ -10,6 +10,9 @@
 //! check that hangs keeps its thread and its session until it returns. So [`Checks`] counts
 //! the checks, and refuses one more before it could be the next to hang.
 use super::reactorless::promise;
+use crate::tls::limits::{
+    ABANDONED_VERIFIER_THREADS, IDLE_THREAD, VERIFIER_REFUSALS_QUIET, VERIFIER_THREADS,
+};
 use crate::tls::{Readiness, VerifierUnavailable};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -25,10 +28,7 @@ use straumr_diagnostics::{Event, TlsVerifierLimit, report};
 
 type Job = Box<dyn FnOnce() + Send>;
 
-/// How long a thread waits for more work before it ends.
-const IDLE: Duration = Duration::from_secs(5);
-
-static CREW: Crew = Crew::new(IDLE);
+static CREW: Crew = Crew::new(IDLE_THREAD);
 
 /// It never caps the threads. For checks there are [`Checks`], and a wait for a signer ends
 /// soon after its handshake.
@@ -141,9 +141,6 @@ struct Refusals {
     untold: u64,
 }
 
-/// How long the refusals after one that was told are only counted.
-const QUIET: Duration = Duration::from_secs(60);
-
 impl Refusals {
     const fn new() -> Self {
         Self {
@@ -157,7 +154,7 @@ impl Refusals {
     fn add(&mut self, now: Instant) -> Option<(u64, Option<Duration>)> {
         self.untold = self.untold.saturating_add(1);
         let since = self.told.map(|told| now.saturating_duration_since(told));
-        if since.is_some_and(|since| since < QUIET) {
+        if since.is_some_and(|since| since < VERIFIER_REFUSALS_QUIET) {
             return None;
         }
         self.told = Some(now);
@@ -165,11 +162,7 @@ impl Refusals {
     }
 }
 
-/// `at_once` bounds the damage if every check hangs at the same moment and all the
-/// handshakes are given up together. It is not to be met in good times, since whoever comes
-/// next is refused and does not queue: a verifier that makes a handshake of its own would
-/// wait for a place that only it can free. `abandoned` ends a row of attempts much sooner.
-static CHECKS: Checks = Checks::new(1024, 64);
+static CHECKS: Checks = Checks::new(VERIFIER_THREADS, ABANDONED_VERIFIER_THREADS);
 
 impl Checks {
     const fn new(at_once: usize, abandoned: usize) -> Self {
@@ -278,7 +271,7 @@ impl fmt::Display for VerifierLimit {
     }
 }
 
-impl core::error::Error for VerifierLimit {}
+impl core::error::Error for VerifierLimit where Self: Send + Sync + 'static {}
 
 /// A thread for one piece of work.
 pub(super) struct Reserved {
@@ -347,7 +340,6 @@ async fn in_slices(mut wait: impl FnMut() -> io::Result<bool> + Send + 'static) 
 mod tests {
     use super::super::reactorless::tests::*;
     use super::*;
-    use crate::observed::observed;
     use alloc::sync::Weak;
     use core::cell::RefCell;
     use core::pin::{Pin, pin};
@@ -357,7 +349,7 @@ mod tests {
     use std::string::ToString;
     use std::task::Wake;
     use std::thread;
-    use straumr_test_support::{eventually, patience, watched};
+    use straumr_test_support::{eventually, observed, patience, watched};
     use straumr_time::{Clock, SystemClock};
 
     type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -517,7 +509,10 @@ mod tests {
                 places.extend((0..3).map(|_| checks.take().unwrap()));
                 assert_eq!(refused(), VerifierLimit::AtOnce);
             });
-            assert!(begun.elapsed() < QUIET, "too slow to tell");
+            assert!(
+                begun.elapsed() < VERIFIER_REFUSALS_QUIET,
+                "too slow to tell"
+            );
             let first = |limit| Event::TlsVerifierLimitReached {
                 limit,
                 refused: 1,
@@ -825,7 +820,6 @@ mod tests {
         let source = include_str!("crew.rs");
         assert!(source.contains(&format!("/// {} or more of these", CHECKS.abandoned)));
         assert!(source.contains(&format!("/// {} are at work", CHECKS.at_once)));
-        assert!(CHECKS.abandoned < CHECKS.at_once);
         let unavailable = VerifierUnavailable::new(VerifierLimit::AtOnce);
         assert_ne!(
             unavailable.to_string(),

@@ -10,8 +10,8 @@ use crate::der::{
     PemLabel, algorithm_identifier, algorithm_identifier_with, encode_bit_string, encode_sequence,
     pem_decode, pem_encode, tag,
 };
-use crate::ec::{BoxedEcPublicKey, CurveId, X25519PublicKey};
-use crate::rsa::{BoxedRsaPublicKey, RsaPolicy};
+use crate::ec::{CurveId, EcPublicKey, X25519PublicKey};
+use crate::rsa::{RsaPolicy, RsaPublicKey};
 
 const SPKI_LABEL: PemLabel = PemLabel::PublicKey;
 
@@ -76,7 +76,10 @@ impl core::fmt::Display for PublicKeyError {
     }
 }
 
-impl core::error::Error for PublicKeyError {
+impl core::error::Error for PublicKeyError
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Der(cause) => Some(cause),
@@ -93,16 +96,16 @@ impl core::error::Error for PublicKeyError {
 #[derive(Clone, Debug)]
 pub enum AnyPublicKey {
     /// An RSA public key (runtime-sized) certified as `rsaEncryption`.
-    Rsa(BoxedRsaPublicKey),
+    Rsa(RsaPublicKey),
     /// An RSA public key certified as `id-RSASSA-PSS` (RFC 4055 §1.2): the
     /// key may only be used with RSASSA-PSS, never PKCS#1 v1.5 or RSA
     /// encryption, and only with parameters that the [`PssRestriction`]
     /// permits. A key without a restriction may also be used with the SHAKE
     /// forms of RFC 8702. It re-encodes as `id-RSASSA-PSS`, with
     /// parameters if it had any.
-    RsaPss(BoxedRsaPublicKey, PssRestriction),
+    RsaPss(RsaPublicKey, PssRestriction),
     /// An ECDSA public key on one of the supported curves.
-    Ecdsa(BoxedEcPublicKey),
+    Ecdsa(EcPublicKey),
     /// An X25519 key-agreement public key.
     X25519(X25519PublicKey),
     /// An RFC 9881 ML-DSA verification key.
@@ -178,7 +181,7 @@ impl AnyPublicKey {
         rsa: &RsaPolicy,
     ) -> Result<Self, PublicKeyError> {
         let policy = rsa;
-        let rsa = |bits: &[u8]| BoxedRsaPublicKey::from_pkcs1_der_with_policy(bits, policy);
+        let rsa = |bits: &[u8]| RsaPublicKey::from_pkcs1_der_with_policy(bits, policy);
         let spki = SubjectPublicKeyInfo::from_der(der)?;
         let SubjectPublicKeyInfo { algorithm, key } = spki;
         let alg = algorithm.oid();
@@ -207,7 +210,7 @@ impl AnyPublicKey {
             let curve = CurveId::from_named_curve_oid(parameters.read_oid()?)
                 .ok_or(PublicKeyError::UnsupportedAlgorithm)?;
             Ok(AnyPublicKey::Ecdsa(
-                BoxedEcPublicKey::from_sec1(curve, key).map_err(PublicKeyError::Ec)?,
+                EcPublicKey::from_sec1(curve, key).map_err(PublicKeyError::Ec)?,
             ))
         } else if crate::mldsa::ParameterSet::from_oid(alg).is_some() {
             use crate::mldsa::Error;
@@ -252,7 +255,7 @@ impl AnyPublicKey {
 mod tests {
     use super::*;
     use crate::der::{Oid, Reader, encode_integer, encode_oid};
-    use crate::ec::BoxedEcdsaPrivateKey;
+    use crate::ec::EcdsaPrivateKey;
     use crate::hash::HashId;
     use crate::test_util::rsa_test_key_a;
 
@@ -322,12 +325,12 @@ mod tests {
         pk.modulus().write_be_bytes(&mut n);
         let mut e = [0u8; 256];
         pk.exponent().write_be_bytes(&mut e);
-        let boxed = BoxedRsaPublicKey::try_new(
+        let key = RsaPublicKey::try_new(
             crate::bignum::BoxedUint::from_be_bytes(&n),
             crate::bignum::BoxedUint::from_be_bytes(&e),
         )
         .unwrap();
-        let any = AnyPublicKey::Rsa(boxed);
+        let any = AnyPublicKey::Rsa(key);
 
         let pem = any.to_spki_pem();
         assert!(pem.starts_with("-----BEGIN PUBLIC KEY-----"));
@@ -341,7 +344,7 @@ mod tests {
     fn ec_spki_roundtrip() {
         for &curve in CurveId::ALL {
             let mut rng = crate::test_util::drbg(b"spki-ec", b"n");
-            let sk = BoxedEcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
+            let sk = EcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
             let der = AnyPublicKey::Ecdsa(sk.public_key()).to_spki_der();
             let AnyPublicKey::Ecdsa(parsed) = AnyPublicKey::from_spki_der(&der).unwrap() else {
                 panic!("expected ECDSA");
@@ -367,12 +370,12 @@ mod tests {
         pk.modulus().write_be_bytes(&mut n_bytes);
         let mut e_bytes = [0u8; 256];
         pk.exponent().write_be_bytes(&mut e_bytes);
-        let boxed = BoxedRsaPublicKey::try_new(
+        let key = RsaPublicKey::try_new(
             crate::bignum::BoxedUint::from_be_bytes(&n_bytes),
             crate::bignum::BoxedUint::from_be_bytes(&e_bytes),
         )
         .unwrap();
-        let pkcs1 = boxed.to_pkcs1_der();
+        let pkcs1 = key.to_pkcs1_der();
         let key_bits = encode_bit_string(&pkcs1);
 
         // (a) rsaEncryption with NULL params - sanity: parses fine.
@@ -442,13 +445,13 @@ mod tests {
         }
     }
 
-    fn boxed_rsa_a() -> BoxedRsaPublicKey {
+    fn test_rsa_key() -> RsaPublicKey {
         let pk = rsa_test_key_a().public_key().clone();
         let mut n = [0u8; 256];
         pk.modulus().write_be_bytes(&mut n);
         let mut e = [0u8; 256];
         pk.exponent().write_be_bytes(&mut e);
-        BoxedRsaPublicKey::try_new(
+        RsaPublicKey::try_new(
             crate::bignum::BoxedUint::from_be_bytes(&n),
             crate::bignum::BoxedUint::from_be_bytes(&e),
         )
@@ -463,7 +466,7 @@ mod tests {
     #[test]
     fn rsa_pss_spki_roundtrip_preserves_restriction() {
         use crate::der::{encode_context, encode_integer, encode_null};
-        let key = boxed_rsa_a();
+        let key = test_rsa_key();
         for restriction in [
             PssRestriction::Unrestricted,
             PssRestriction::for_hash(HashId::Sha256),

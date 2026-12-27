@@ -1,7 +1,7 @@
 //! Parse each Proxy-Authenticate field once for every authentication scheme.
 use super::LoginScheme;
 use crate::{Error, Result};
-use base64::{Engine, engine::general_purpose::STANDARD};
+use straumr_base::base64;
 use straumr_http_core::grammar::{is_tchar, is_token, list_elements, trim_ows};
 
 #[derive(Default)]
@@ -39,7 +39,7 @@ impl Challenges {
             c.params.is_empty()
                 && c.token68
                     .as_ref()
-                    .is_none_or(|token| STANDARD.decode(token).is_ok())
+                    .is_none_or(|token| base64::decode(token.bytes(), |_| ()).is_ok())
         })
     }
 
@@ -71,7 +71,12 @@ impl Challenges {
         offer
             .token68
             .as_ref()
-            .map(|token| STANDARD.decode(token).map_err(|_| invalid()))
+            .map(|token| {
+                // Room for what a broken one gives too, so that it is never moved.
+                let mut bytes = Vec::with_capacity(token.len().div_ceil(4) * 3);
+                base64::decode(token.bytes(), |byte| bytes.push(byte)).map_err(|_| invalid())?;
+                Ok(bytes)
+            })
             .transpose()
     }
 }

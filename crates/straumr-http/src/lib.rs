@@ -31,6 +31,8 @@ macro_rules! driver_items {
 #[cfg(any(feature = "blocking", feature = "tokio"))]
 mod clock;
 #[cfg(any(feature = "blocking", feature = "tokio"))]
+mod locks;
+#[cfg(any(feature = "blocking", feature = "tokio"))]
 mod offload;
 #[cfg(any(feature = "blocking", feature = "tokio"))]
 mod shown;

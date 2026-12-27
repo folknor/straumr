@@ -1,0 +1,282 @@
+use super::*;
+
+#[test]
+fn an_upload_checkpoint_stops_at_the_first_failed_write() {
+    let (sender, handles) = mpsc::channel();
+    let mut writes = 0;
+    let mut sftp = answering(quick(), &[], move |r| {
+        Some(match r.kind {
+            OPEN => handle(r.id, b"h"),
+            // The fourth write fails, and those after it succeed.
+            WRITE => {
+                writes += 1;
+                status(r.id, if writes == 4 { 4 } else { 0 })
+            }
+            CLOSE => {
+                sender.send(r.field().0.to_vec()).unwrap();
+                status(r.id, StatusCode::Ok.as_raw())
+            }
+            kind => panic!("request {kind}"),
+        })
+    });
+    let mut checkpoint = UploadCheckpoint::default();
+    let source = pattern(1_000_000);
+    let error = sftp
+        .upload_with(
+            common::remote("/a"),
+            source.as_slice(),
+            &UploadOptions::default(),
+            &mut checkpoint,
+        )
+        .unwrap_err();
+    assert_eq!(error.status(), Some(StatusCode::Failure));
+    assert_eq!(checkpoint.offset(), 3 * 32 * 1024);
+    assert_eq!(handles.recv().unwrap(), b"h", "the file was closed");
+    assert!(sftp.is_usable());
+}
+
+#[test]
+fn resume_requires_a_size_from_the_open_file() {
+    for code in [4, 8] {
+        let mut sftp = answering(quick(), &[], move |r| {
+            Some(match r.kind {
+                OPEN => handle(r.id, b"h"),
+                FSTAT => status(r.id, code),
+                CLOSE => status(r.id, StatusCode::Ok.as_raw()),
+                kind => panic!("request {kind}"),
+            })
+        });
+        let mut checkpoint = UploadCheckpoint::resume(remote("/a"), 11, true);
+        let options = UploadOptions::default();
+        let error = sftp
+            .upload_with(common::remote("/a"), io::empty(), &options, &mut checkpoint)
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            Error::Unsupported(straumr_sftp::Capability::OpenFileSize)
+        ));
+    }
+}
+
+#[test]
+fn an_upload_resumes_only_onto_a_long_enough_file() {
+    let mut sftp = answering(quick(), &[], |r| {
+        Some(match r.kind {
+            OPEN => handle(r.id, b"h"),
+            FSTAT => attrs(r.id, 10, 1),
+            CLOSE => status(r.id, StatusCode::Ok.as_raw()),
+            kind => panic!("request {kind}"),
+        })
+    });
+    let mut checkpoint = UploadCheckpoint::resume(remote("/a"), 11, true);
+    let options = UploadOptions::default();
+    let error = sftp
+        .upload_with(common::remote("/a"), io::empty(), &options, &mut checkpoint)
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::Changed(Change::ShorterThanCheckpoint)),
+        "{error}"
+    );
+    assert_eq!(checkpoint, UploadCheckpoint::default());
+}
+
+#[test]
+fn a_failed_close_or_wrong_size_fails_the_upload() {
+    for (size, close) in [(5, 4), (4, 0)] {
+        let mut closes = 0;
+        let mut sftp = answering(quick(), &[], move |r| {
+            Some(match r.kind {
+                OPEN => handle(r.id, b"h"),
+                FSTAT => attrs(r.id, size, 1),
+                CLOSE => {
+                    closes += 1;
+                    assert_eq!(closes, 1);
+                    status(r.id, close)
+                }
+                _ => status(r.id, StatusCode::Ok.as_raw()),
+            })
+        });
+        let mut checkpoint = UploadCheckpoint::default();
+        let options = UploadOptions::default();
+        let result = sftp.upload_with(
+            common::remote("/a"),
+            &b"12345"[..],
+            &options,
+            &mut checkpoint,
+        );
+        match result.unwrap_err() {
+            Error::SizeMismatch {
+                expected: 5,
+                actual: 4,
+            } => assert_eq!(size, 4),
+            error => assert_eq!((error.status(), size), (Some(StatusCode::Failure), 5)),
+        }
+        assert_eq!(checkpoint == UploadCheckpoint::default(), size == 4);
+        sftp.remove_file(common::remote("/a")).unwrap();
+    }
+}
+
+#[test]
+fn upload_does_not_queue_an_overflowing_chunk_for_cleanup_to_send() {
+    let mut sftp = answering(quick(), &[], |r| {
+        Some(match r.kind {
+            OPEN => handle(r.id, b"h"),
+            FSTAT => attrs(r.id, u64::MAX, 1),
+            kind::FSETSTAT | CLOSE => status(r.id, 0),
+            kind => panic!("request {kind}"),
+        })
+    });
+    let mut checkpoint = UploadCheckpoint::resume(remote("/a"), u64::MAX, true);
+    assert!(matches!(
+        sftp.upload_with(
+            remote("/a"),
+            &b"x"[..],
+            &UploadOptions::default(),
+            &mut checkpoint
+        ),
+        Err(Error::LimitExceeded(Limit::Offset))
+    ));
+    assert!(sftp.is_usable());
+}
+
+#[test]
+fn only_a_missing_fstat_is_forgiven() {
+    for (code, fine) in [(8, true), (4, true), (3, false), (2, false)] {
+        let mut sftp = answering(quick(), &[], move |r| {
+            Some(match r.kind {
+                OPEN => handle(r.id, b"h"),
+                FSTAT => status(r.id, code),
+                _ => status(r.id, StatusCode::Ok.as_raw()),
+            })
+        });
+        assert_eq!(
+            sftp.upload(common::remote("/a"), &b"x"[..]).is_ok(),
+            fine,
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn an_exclusive_upload_continues_in_the_file_it_made() {
+    let mut exists = false;
+    let mut failed = false;
+    let mut sftp = answering(quick(), &[], move |r| {
+        Some(match r.kind {
+            OPEN => {
+                let exclusive = r.field().1[3] & 0x20 != 0;
+                if exclusive && std::mem::replace(&mut exists, true) {
+                    status(r.id, StatusCode::Failure.as_raw())
+                } else {
+                    handle(r.id, b"h")
+                }
+            }
+            FSTAT => attrs(r.id, 0, 1),
+            WRITE if !std::mem::replace(&mut failed, true) => {
+                status(r.id, StatusCode::Failure.as_raw())
+            }
+            _ => status(r.id, StatusCode::Ok.as_raw()),
+        })
+    });
+    let options = UploadOptions {
+        exclusive: true,
+        ..UploadOptions::default()
+    };
+    let mut checkpoint = UploadCheckpoint::default();
+    let data = &b"x"[..];
+    sftp.upload_with(common::remote("/a"), data, &options, &mut checkpoint)
+        .unwrap_err();
+    assert_eq!((checkpoint.offset(), checkpoint.created()), (0, true));
+    // The second attempt gets past the open. This server then states a size
+    // of zero, so the upload as a whole still fails.
+    let error = sftp
+        .upload_with(common::remote("/a"), data, &options, &mut checkpoint)
+        .unwrap_err();
+    assert!(matches!(error, Error::SizeMismatch { .. }), "{error}");
+    // Somebody else may have written to it or replaced it, so it counts as
+    // somebody else's from here on, and that is refused.
+    assert_eq!(checkpoint, UploadCheckpoint::default());
+    let error = sftp
+        .upload_with(common::remote("/a"), data, &options, &mut checkpoint)
+        .unwrap_err();
+    assert_eq!(error.status(), Some(StatusCode::Failure));
+    assert!(!checkpoint.created());
+    // A caller who knows better goes on in it, from the start.
+    let mut known = UploadCheckpoint::resume(remote("/a"), 0, true);
+    let sent = sftp
+        .upload_with(common::remote("/a"), &b""[..], &options, &mut known)
+        .unwrap();
+    assert_eq!((sent, known.created()), (0, true));
+
+    // The same goes for a file that is shorter than the checkpoint.
+    let mut longer = UploadCheckpoint::resume(remote("/a"), 1, true);
+    let error = sftp
+        .upload_with(common::remote("/a"), data, &options, &mut longer)
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::Changed(Change::ShorterThanCheckpoint)),
+        "{error}"
+    );
+    assert_eq!(longer, UploadCheckpoint::default());
+}
+
+/// Hands out one chunk at a time, each only after the server has the last.
+struct InStep(mpsc::Receiver<()>, u32);
+
+impl Read for InStep {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.1 == 0 {
+            return Ok(0);
+        }
+        if self.1 < 20 {
+            let wait = Duration::from_secs(5);
+            self.0.recv_timeout(wait).map_err(io::Error::other)?;
+        }
+        self.1 -= 1;
+        buf.fill(1);
+        Ok(buf.len())
+    }
+}
+
+#[test]
+fn chunks_are_sent_while_the_source_blocks() {
+    let (sender, arrived) = mpsc::channel();
+    let mut sftp = answering(quick(), &[], move |r| {
+        Some(match r.kind {
+            OPEN => handle(r.id, b"h"),
+            FSTAT => status(r.id, StatusCode::OpUnsupported.as_raw()),
+            WRITE => {
+                sender.send(()).unwrap();
+                status(r.id, StatusCode::Ok.as_raw())
+            }
+            _ => status(r.id, StatusCode::Ok.as_raw()),
+        })
+    });
+    let sent = sftp
+        .upload(common::remote("/a"), InStep(arrived, 20))
+        .unwrap();
+    assert_eq!(sent, 20 * 32 * 1024);
+}
+
+#[test]
+fn a_lost_connection_is_noticed_before_the_source_is_read_again() {
+    struct Slow(u32);
+    impl Read for Slow {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0 += 1;
+            assert!(self.0 < 20, "still reading long after the end");
+            // Give the real pipe reader time to observe EOF on another thread.
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "give the pipe reader time to observe EOF"
+            )]
+            std::thread::sleep(Duration::from_millis(50));
+            Ok(buf.len())
+        }
+    }
+    let mut sftp = answering(quick(), &[], |r| {
+        (r.kind == OPEN).then(|| handle(r.id, b"h"))
+    });
+    let error = sftp.upload(common::remote("/a"), Slow(0)).unwrap_err();
+    assert!(matches!(error, Error::Closed(_)), "{error}");
+}

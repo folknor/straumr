@@ -1476,6 +1476,9 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 [[package]]
 name = "straumr-base"
 version = "0.0.1"
+dependencies = [
+ "base64",
+]
 
 [[package]]
 name = "straumr-bench"
@@ -1565,7 +1568,6 @@ dependencies = [
  "async-compression",
  "async-io",
  "async-net",
- "base64",
  "blocking",
  "bytes",
  "errno",
@@ -1639,7 +1641,6 @@ name = "straumr-server"
 version = "0.0.1"
 dependencies = [
  "async-channel",
- "base64",
  "crc32fast",
  "futures-lite",
  "mzstd",
@@ -1683,6 +1684,7 @@ name = "straumr-test-support"
 version = "0.0.1"
 dependencies = [
  "socket2",
+ "straumr-diagnostics",
  "straumr-time",
 ]
 

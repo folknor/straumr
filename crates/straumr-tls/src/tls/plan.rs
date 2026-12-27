@@ -386,7 +386,7 @@ mod tests {
             let mut suites = plan.suites.iter();
             suites.any(|s| s.params().sig_kind == Some(kind))
         };
-        let schemes = plan.schemes.iter().map(|s| s.0).collect();
+        let schemes = plan.schemes.iter().map(|s| s.codepoint()).collect();
         (
             plan.versions,
             kind(SigKind::Ecdsa),
@@ -555,7 +555,7 @@ mod tests {
                     plan.versions,
                     plan.groups.iter().map(|g| g.codepoint()).collect(),
                     plan.suites.iter().map(|s| s.codepoint()).collect(),
-                    plan.schemes.iter().map(|s| s.0).collect(),
+                    plan.schemes.iter().map(|s| s.codepoint()).collect(),
                 )
             })
         }
@@ -676,7 +676,7 @@ mod tests {
             issuers: &refuse,
         };
         let plan = ClientPlan::new(&wanted, None).unwrap();
-        assert_eq!(plan.schemes, [SignatureScheme(P256)]);
+        assert_eq!(plan.schemes, [SignatureScheme::numbered(P256)]);
         assert!(certificate_schemes(&plan.certificate_schemes).is_none());
         let request = CertificateRequestPlan::new(ProtocolVersion::TLSv1_3, &only, &refuse);
         assert!(certificate_schemes(&request.certificate_schemes).is_none());
@@ -695,7 +695,8 @@ mod tests {
                 issuers,
             };
             let plan = ClientPlan::new(&wanted, None).unwrap();
-            plan.certificate_schemes.contains(&SignatureScheme(P256))
+            plan.certificate_schemes
+                .contains(&SignatureScheme::numbered(P256))
         };
         let refuse = IssuerPolicy::refuse_p256();
         assert!(!has(Versions::Tls13, &refuse));

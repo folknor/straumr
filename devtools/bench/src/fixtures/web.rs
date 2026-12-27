@@ -37,10 +37,10 @@ use straumr_crypto::der::pkcs8::pbes2::{self, CipherChoice, KdfChoice, Pbes2Para
 use straumr_crypto::der::{
     Oid, encode_integer, encode_null, encode_oid, encode_sequence, encode_string, encode_tlv, tag,
 };
-use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
+use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
 use straumr_crypto::hash::Sha256;
 use straumr_crypto::rng::HmacDrbg;
-use straumr_crypto::rsa::BoxedRsaPrivateKey;
+use straumr_crypto::rsa::RsaPrivateKey;
 use straumr_tls::x509::{
     Certificate, CrlBuilder, CrlReason, DistinguishedName, Extension, GeneralName, KeyUsageBits,
     OcspResponseBuilder, PolicyOid, Time, Validity, extension, oid,
@@ -105,13 +105,13 @@ impl Web {
 }
 
 fn ec(curve: CurveId, rng: &mut Drbg) -> Result<Key, Failure> {
-    BoxedEcdsaPrivateKey::try_generate(curve, rng)
+    EcdsaPrivateKey::try_generate(curve, rng)
         .map(Key::Ecdsa)
         .map_err(failed("EC key generation"))
 }
 
 fn rsa(bits: usize, rng: &mut Drbg) -> Result<Key, Failure> {
-    BoxedRsaPrivateKey::try_generate(bits, rng)
+    RsaPrivateKey::try_generate(bits, rng)
         .map(|key| Key::Rsa(Box::new(key)))
         .map_err(failed("RSA key generation"))
 }

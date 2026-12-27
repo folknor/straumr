@@ -57,6 +57,9 @@ fn tables(name: &str, expected: &[(&str, &[Row])]) {
 }
 
 fn time(d: Duration) -> String {
+    if d == Duration::MAX {
+        return "off".into();
+    }
     assert_eq!(d.subsec_nanos() % 1_000_000, 0, "{d:?}");
     if d.subsec_nanos() == 0 {
         format!("{} s", d.as_secs())
@@ -108,7 +111,7 @@ fn guide_http() {
         &[(
             TIMEOUTS,
             &[
-                field!(connect_timeout),
+                ("`connect_timeout`", time(c.connect_timeout.get())),
                 field!(head_timeout),
                 field!(idle_timeout),
                 field!(total_timeout),
@@ -117,15 +120,15 @@ fn guide_http() {
                     "`ping_interval` / `ping_timeout`",
                     format!(
                         "{} / {}",
-                        time(c.ping_interval.unwrap().get()),
-                        time(c.ping_timeout)
+                        time(c.ping_interval.get()),
+                        time(c.ping_timeout.get())
                     ),
                 ),
                 (
                     "`idle_pool` (`IdlePool::timeout`)",
                     time(c.idle_pool.unwrap().timeout.get()),
                 ),
-                ("`tcp_keepalive`", optional(c.tcp_keepalive)),
+                field!(tcp_keepalive),
                 ("`limits.attempt_delay`", time(c.limits.attempt_delay)),
             ],
         )],
@@ -217,8 +220,8 @@ fn guide_server() {
     let runtime = web::runtime::Server::new(web::App::default());
     let normal: straumr_server::HeadTimeouts = ExchangeConfig::default().head_timeouts;
     let streaming = ExchangeConfig::streaming().head_timeouts;
-    assert_eq!(t.tcp.keepalive, None);
-    assert_eq!(t.tcp.user_timeout_floor, None);
+    assert_eq!(t.tcp.keepalive, Duration::MAX);
+    assert_eq!(t.tcp.user_timeout_floor, Duration::MAX);
     let tcp = w.transport.tcp;
     for config in [&w, &sync.config, &runtime.config] {
         assert_eq!(config.transport.tcp.keepalive, tcp.keepalive);
@@ -236,24 +239,25 @@ fn guide_server() {
         }};
     }
     let _: fn(usize, usize, Duration) -> web::Concurrency = web::Concurrency::with_queue;
+    // Threads of one's own have the default of those of a server.
+    let threads = include_str!("../../straumr-server/src/web/sync.rs");
+    contains_once(threads, "Self::new(crate::DEFAULT_WORKER_IDLE_TIMEOUT)");
+    contains_once(threads, "LazyLock::new(Threads::default)");
     tables(
         "server",
         &[
             (
                 TIMEOUTS,
                 &[
-                    (
-                        "`TransportConfig::connection_timeout`",
-                        optional(t.connection_timeout),
-                    ),
+                    field!(TransportConfig, t, connection_timeout),
                     field!(TransportConfig, t, write_timeout),
                     field!(TransportConfig, t, linger_timeout),
                     (
                         "`TransportConfig::tcp` (`keepalive`, `user_timeout_floor`)",
                         format!(
-                            "`None` (`TransportConfig::default`) / {}, {} (`web::Config::default`, both web servers)",
-                            time(tcp.keepalive.unwrap()),
-                            time(tcp.user_timeout_floor.unwrap())
+                            "off (`TransportConfig::default`) / {}, {} (`web::Config::default`, both web servers)",
+                            time(tcp.keepalive),
+                            time(tcp.user_timeout_floor)
                         ),
                     ),
                     (
@@ -278,7 +282,7 @@ fn guide_server() {
                     field!(Admission, a, drain_timeout),
                     field!(blocking::Config, b, body_timeout),
                     field!(web::Config, w, upload_timeout),
-                    ("`web::Config::upload_total`", optional(w.upload_total)),
+                    field!(web::Config, w, upload_total),
                     (
                         "`web::Concurrency::with_queue` (`timeout`)",
                         "set by the caller".into(),
@@ -288,6 +292,13 @@ fn guide_server() {
                     field!(web::Config, w, idle_buffer_timeout),
                     field!(web::blocking::Server, sync, worker_idle_timeout),
                     field!(web::runtime::Server, runtime, worker_idle_timeout),
+                    (
+                        method!(web::Threads::new),
+                        format!(
+                            "{} (`Threads::default`, and `Threads::shared` of the process)",
+                            time(sync.worker_idle_timeout)
+                        ),
+                    ),
                 ],
             ),
             (
@@ -385,11 +396,11 @@ fn guide_websocket() {
     );
     contains_once(tuning, "const GOODBYE_BYTES: usize = 1024 * 1024;");
     contains_once(
-        include_str!("../../straumr-ws/src/blocking.rs"),
+        include_str!("../../straumr-ws/src/blocking/handshake.rs"),
         "end.min(Deadline::after(Instant::now(), crate::tuning::GOODBYE_TIME))",
     );
     contains_once(
-        include_str!("../../straumr-ws/src/tokio.rs"),
+        include_str!("../../straumr-ws/src/tokio/handshake.rs"),
         "deadline.within(crate::tuning::GOODBYE_TIME)",
     );
     contains_once(
@@ -458,7 +469,7 @@ fn guide_websocket() {
                         "The end of a refused opening, after any `accept`",
                         "1 s, not adjustable".into(),
                     ),
-                    (dialer!(with_tcp_keepalive), optional(dial.keepalive)),
+                    (dialer!(with_tcp_keepalive), time(dial.keepalive)),
                     (dialer!(with_attempt_delay), time(dial.attempt_delay)),
                     (method!(Keepalive::with_ping_interval), "off".into()),
                     (method!(Keepalive::with_idle_timeout), "off".into()),
@@ -550,7 +561,7 @@ fn guide_proxy() {
 
     for binding in [
         "timeout: straumr_http::socket::DEFAULT_CONNECT_TIMEOUT .saturating_sub(crate::tuning::CONNECT_MARGIN),",
-        "keepalive: Some(straumr_http::socket::DEFAULT_TCP_KEEPALIVE),",
+        "keepalive: straumr_http::socket::DEFAULT_TCP_KEEPALIVE,",
         "down_ttl: crate::tuning::DOWN_TTL,",
         "login_backoff: crate::tuning::LOGIN_BACKOFF,",
         "socks_addresses: crate::tuning::SOCKS_ADDRESSES,",
@@ -562,7 +573,7 @@ fn guide_proxy() {
         "source: SettingsSource::Desktop, options: Options::default(),",
         "#[derive(Default)] struct Options {",
         "self.lookup_timeout.unwrap_or(crate::tuning::LOOKUP_TIMEOUT)",
-        "self.refresh .unwrap_or(Some(crate::tuning::SETTINGS_REFRESH))",
+        "self.refresh.unwrap_or(crate::tuning::SETTINGS_REFRESH)",
         "self.failure_ttl .unwrap_or(crate::tuning::SETTINGS_FAILURE_TTL)",
     ] {
         contains_once(RESOLVER, binding);
@@ -602,7 +613,7 @@ fn guide_proxy() {
                 (method!(ProxyConnector::with_socks_addresses), "4".into()),
                 (
                     method!(ProxyConnector::with_keepalive),
-                    optional(Some(DEFAULT_TCP_KEEPALIVE)),
+                    time(DEFAULT_TCP_KEEPALIVE),
                 ),
                 (method!(ResolverBuilder::lookup_timeout), time(lookup)),
                 (method!(ResolverBuilder::refresh), time(refresh)),
@@ -626,7 +637,7 @@ fn guide_proxy() {
         &format!(
             "Default is {} under `straumr-http`'s {} `connect_timeout`",
             time(margin),
-            time(straumr_http::Config::default().connect_timeout)
+            time(straumr_http::Config::default().connect_timeout.get())
         ),
     );
     // The README's socket read timeout is set by the example itself.

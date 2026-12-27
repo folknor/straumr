@@ -8,7 +8,7 @@ use std::{
 use straumr_http::{self as http, Body, Method, Protocol, Request, TlsPolicy};
 use straumr_proxy::{HttpConnector, ProxyConfig, ProxyConnector, Resolver};
 use straumr_server::{
-    BodyLimit, EventSink, Response,
+    BodyLimit, Response,
     tls::{Acceptor, Identity},
     web::{self, App, Reply},
 };
@@ -135,7 +135,7 @@ fn blocking_origin() -> (SocketAddr, RootCertStore, thread::JoinHandle<()>) {
             &app(),
             server_config(),
             web::ContextInfo::default(),
-            EventSink::default(),
+            Default::default(),
         )
         .unwrap()
         {
@@ -274,7 +274,7 @@ mod asynchronous {
                     &app(),
                     server_config(),
                     info,
-                    EventSink::default(),
+                    Default::default(),
                 )
                 .await
                 .unwrap()

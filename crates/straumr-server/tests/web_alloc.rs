@@ -373,8 +373,8 @@ mod drive {
             };
             let (done, m) = measure(|| {
                 let info = straumr_server::web::ContextInfo::default();
-                let (cfg, whose) = (Config::default(), Default::default());
-                let served = straumr_server::web::serve_connection(stream, &app, cfg, info, whose);
+                let (cfg, own) = (Config::default(), Default::default());
+                let served = straumr_server::web::serve_connection(stream, &app, cfg, info, own);
                 served.map(|upgraded| upgraded.is_none())
             });
             assert!(done.unwrap());

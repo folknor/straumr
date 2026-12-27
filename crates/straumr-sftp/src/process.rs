@@ -313,48 +313,21 @@ pub(crate) fn pipes_error(source: std::io::Error) -> crate::Error {
     }
 }
 
-/// What is told on the thread of a test. There is one observer for all of them.
+/// The operations on the pipes and those on the process that failed, of what a test was told.
 #[cfg(test)]
-pub(crate) mod told {
-    use std::cell::{Cell, RefCell};
-    use straumr_diagnostics::{Event, ProcessStopOp};
-
-    use super::PipeOp;
-
-    thread_local! {
-        static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
-        static ASIDE: Cell<fn()> = const { Cell::new(|| {}) };
-    }
-
-    /// Call `aside` with each failure from now on.
-    pub(crate) fn listen(aside: fn()) {
-        ASIDE.set(aside);
-        // Another test can have been first.
-        let _set = straumr_diagnostics::set_observer(|event| {
-            if matches!(event, Event::SftpPipeFailed { .. }) {
-                ASIDE.get()();
-            }
-            EVENTS.with_borrow_mut(|events| events.push(event));
-        });
-    }
-
-    /// All since this was last called.
-    pub(crate) fn events() -> Vec<Event> {
-        EVENTS.take()
-    }
-
-    /// The operations on the pipes and those on the process that failed, as [`events`].
-    pub(crate) fn ops() -> (Vec<PipeOp>, Vec<ProcessStopOp>) {
-        let mut ops = (Vec::new(), Vec::new());
-        for event in events() {
-            match event {
-                Event::SftpPipeFailed { op, .. } => ops.0.push(op),
-                Event::ProcessStopFailed { op, .. } => ops.1.push(op),
-                _ => {}
-            }
+pub(crate) fn failed_ops(
+    events: &[straumr_diagnostics::Event],
+) -> (Vec<PipeOp>, Vec<straumr_diagnostics::ProcessStopOp>) {
+    use straumr_diagnostics::Event;
+    let mut ops = (Vec::new(), Vec::new());
+    for event in events {
+        match *event {
+            Event::SftpPipeFailed { op, .. } => ops.0.push(op),
+            Event::ProcessStopFailed { op, .. } => ops.1.push(op),
+            _ => {}
         }
-        ops
     }
+    ops
 }
 
 #[cfg(test)]
@@ -447,20 +420,22 @@ mod tests {
 
     #[test]
     fn process_events_run_unlocked() {
-        thread_local! {
-            static STATE: Lock<ProcessFailure> = Lock::new(ProcessFailure::default());
-        }
-        told::listen(|| {
-            STATE.with(|state| assert!(state.try_lock().is_some()));
-        });
-        STATE.with(|state| {
-            assert!(record(state, &[], Err(io::ErrorKind::InvalidData.into())));
-            assert!(observe(state, || Err(io::ErrorKind::PermissionDenied.into())).has_ended());
+        use std::{cell::RefCell, rc::Rc};
+        let state = Rc::new(Lock::new(ProcessFailure::default()));
+        let told = Rc::new(RefCell::new(Vec::new()));
+        let (asked, heard) = (Rc::clone(&state), Rc::clone(&told));
+        let observer = move |event| {
+            assert!(asked.try_lock().is_some());
+            heard.borrow_mut().push(event);
+        };
+        straumr_test_support::observe(observer, || {
+            assert!(record(&state, &[], Err(io::ErrorKind::InvalidData.into())));
+            assert!(observe(&state, || Err(io::ErrorKind::PermissionDenied.into())).has_ended());
             // It is known by now, and neither asked for nor told again.
-            assert!(observe(state, || unreachable!()).has_ended());
+            assert!(observe(&state, || unreachable!()).has_ended());
         });
         assert_eq!(
-            told::ops(),
+            failed_ops(&told.take()),
             (vec![PipeOp::ReadStderr, PipeOp::Wait], vec![])
         );
     }
@@ -476,11 +451,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_process_that_somebody_else_has_reaped_is_left_alone() {
-        told::listen(|| {});
         let gone = || Err(rustix::io::Errno::CHILD.into());
         let state = Lock::new(ProcessFailure::default());
-        assert!(observe(&state, gone).has_ended());
-        assert!(retire(&state));
-        assert_eq!(told::ops(), (vec![PipeOp::Wait], vec![]));
+        let ((), told) = straumr_test_support::observed(|| {
+            assert!(observe(&state, gone).has_ended());
+            assert!(retire(&state));
+        });
+        assert_eq!(failed_ops(&told), (vec![PipeOp::Wait], vec![]));
     }
 }

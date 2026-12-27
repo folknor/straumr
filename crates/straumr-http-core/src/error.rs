@@ -205,7 +205,7 @@ impl fmt::Display for PeerError {
         }
     }
 }
-impl std::error::Error for PeerError {}
+impl std::error::Error for PeerError where Self: Send + Sync + 'static {}
 
 /// Why [`parse_request_head`](crate::parse_request_head) or `parse_response_head`
 /// gives no head.
@@ -232,7 +232,7 @@ impl fmt::Display for ParseError {
         }
     }
 }
-impl std::error::Error for ParseError {}
+impl std::error::Error for ParseError where Self: Send + Sync + 'static {}
 impl From<ParseError> for std::io::Error {
     fn from(error: ParseError) -> Self {
         match error {
@@ -419,7 +419,7 @@ impl fmt::Display for UsageError {
         })
     }
 }
-impl std::error::Error for UsageError {}
+impl std::error::Error for UsageError where Self: Send + Sync + 'static {}
 
 impl From<UsageError> for std::io::Error {
     fn from(error: UsageError) -> Self {

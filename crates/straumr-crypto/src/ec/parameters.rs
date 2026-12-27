@@ -145,7 +145,7 @@ fn bounded_uint(bytes: &[u8], max_bits: usize) -> Option<Parameter> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ec::BoxedEcdsaPrivateKey;
+    use crate::ec::EcdsaPrivateKey;
 
     /// OpenSSL 3.5 `ecparam -param_enc explicit` output for curves without
     /// a `CurveId`, plus prime256v1 (P-256).
@@ -189,14 +189,14 @@ mod tests {
         assert_eq!(p256, CurveId::P256);
         // A key OpenSSL wrote with explicit P-256 parameters loads as a
         // P-256 key, and re-encodes with the named-curve OID.
-        let key = BoxedEcdsaPrivateKey::from_sec1_pem(include_str!(
+        let key = EcdsaPrivateKey::from_sec1_pem(include_str!(
             "../../testdata/ec-explicit/key-prime256v1-explicit.pem"
         ))
         .unwrap();
         assert_eq!(key.curve(), CurveId::P256);
         let der = key.to_sec1_der();
         assert_eq!(
-            BoxedEcdsaPrivateKey::from_sec1_der(&der).unwrap().curve(),
+            EcdsaPrivateKey::from_sec1_der(&der).unwrap().curve(),
             CurveId::P256
         );
         for (name, der) in &PARAMS[..23] {
@@ -271,10 +271,10 @@ mod tests {
             let unsupported = Some(Error::UnsupportedCurve);
             let read = CurveId::from_ec_parameters_der(parameters);
             assert_eq!(read.err(), unsupported, "{parameters:02x?}");
-            let read = BoxedEcdsaPrivateKey::from_sec1_der(&sec1(Some(parameters)));
+            let read = EcdsaPrivateKey::from_sec1_der(&sec1(Some(parameters)));
             assert_eq!(read.err(), unsupported, "{parameters:02x?}");
             let der = pkcs8(ec(parameters), sec1(None));
-            let read = BoxedEcdsaPrivateKey::from_pkcs8_der(&der);
+            let read = EcdsaPrivateKey::from_pkcs8_der(&der);
             assert_eq!(read.err(), unsupported, "{parameters:02x?}");
             let read = AnyPrivateKey::from_pkcs8_der(&der, PrivateKeyReadOptions::new());
             assert_eq!(

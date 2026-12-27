@@ -21,7 +21,7 @@ use std::{
 };
 use straumr_http::{
     Cutoff, Driver,
-    socket::{DialContext, DialOptions, Waits},
+    socket::{DialContext, DialOptions, DialWaitObserver},
 };
 
 const ROUNDS: usize = 1000;
@@ -85,7 +85,7 @@ fn no_wait_for_a_socket_is_missed() {
             round.store(3 * i, SeqCst);
             let list = vec![address];
             let mut socket = DialContext::new(DialOptions::default())
-                .dial(list, Driver::Blocking, &never, &Waits::default())
+                .dial(list, Driver::Blocking, &never, &DialWaitObserver::default())
                 .await
                 .unwrap();
 

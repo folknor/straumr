@@ -1,8 +1,8 @@
 //! PKCS#1 v1.5 signing and verification, and PSS verification including mixed MGF1 digests.
 use super::common::{Expected, Fields, Outcome, check_eq, load, outcome_of, run_with};
 use crate::hash::{Sha1, Sha256, Sha384, Sha512};
-use crate::rsa::{BoxedRsaPrivateKey, BoxedRsaPublicKey};
 use crate::rsa::{Mgf1Scheme, PssSalt, PssSpec};
+use crate::rsa::{RsaPrivateKey, RsaPublicKey};
 use std::prelude::rust_2021::*;
 
 /// Runs `$body` with `$D` bound to the digest type named by a Wycheproof
@@ -67,14 +67,14 @@ impl<K> Cached<K> {
 /// from the bare `RSAPublicKey` when the SPKI is an `id-RSASSA-PSS` one
 /// (`*_params` files) - the PSS parameters are taken from the group fields
 /// there, and the SPKI must never read as an `rsaEncryption` key.
-fn public_key(group: &Fields, pss_spki: bool) -> BoxedRsaPublicKey {
+fn public_key(group: &Fields, pss_spki: bool) -> RsaPublicKey {
     let spki = crate::keys::AnyPublicKey::from_spki_der(&group.hex("publicKeyDer"));
     if pss_spki {
         assert!(
             !matches!(spki, Ok(crate::keys::AnyPublicKey::Rsa(_))),
             "an id-RSASSA-PSS SPKI parsed as rsaEncryption"
         );
-        BoxedRsaPublicKey::from_pkcs1_der(&group.hex("publicKeyAsn")).expect("RSAPublicKey")
+        RsaPublicKey::from_pkcs1_der(&group.hex("publicKeyAsn")).expect("RSAPublicKey")
     } else {
         let Ok(crate::keys::AnyPublicKey::Rsa(key)) = spki else {
             core::panic!("expected an rsaEncryption SPKI, got {spki:?}");
@@ -83,8 +83,8 @@ fn public_key(group: &Fields, pss_spki: bool) -> BoxedRsaPublicKey {
     }
 }
 
-fn private_key(group: &Fields) -> BoxedRsaPrivateKey {
-    BoxedRsaPrivateKey::from_pkcs8_der(&group.hex("privateKeyPkcs8")).expect("PKCS#8")
+fn private_key(group: &Fields) -> RsaPrivateKey {
+    RsaPrivateKey::from_pkcs8_der(&group.hex("privateKeyPkcs8")).expect("PKCS#8")
 }
 
 /// PKCS#1 v1.5 verification. `MissingNull` cases (`acceptable`) are

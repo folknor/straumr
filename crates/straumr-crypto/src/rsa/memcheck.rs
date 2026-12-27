@@ -3,7 +3,7 @@
 //! verdicts on the parts and on each candidate for a prime, and the signatures.
 //! Reading the parts from DER is not part of this.
 use super::keygen::generate;
-use super::private_op::{raw_private_checked_boxed, raw_private_full_width, salt_from};
+use super::private_op::{raw_private_checked, raw_private_full_width, salt_from};
 use super::*;
 use crate::bignum::BoxedUint;
 use crate::cpu::levels::at_every_level;
@@ -28,8 +28,8 @@ fn is_secret(value: &BoxedUint) -> bool {
 }
 
 /// `key` made again from its parts, the private ones hidden.
-fn hidden_key(key: &BoxedRsaPrivateKey) -> BoxedRsaPrivateKey {
-    let key = BoxedRsaPrivateKey::from_factors(
+fn hidden_key(key: &RsaPrivateKey) -> RsaPrivateKey {
+    let key = RsaPrivateKey::from_factors(
         key.public.n.clone(),
         key.public.e.clone(),
         secret(&key.d),
@@ -43,7 +43,7 @@ fn hidden_key(key: &BoxedRsaPrivateKey) -> BoxedRsaPrivateKey {
 }
 
 /// The marks of the parts are on what is derived from them, as far as this looks.
-fn assert_derived(key: &BoxedRsaPrivateKey) {
+fn assert_derived(key: &RsaPrivateKey) {
     let crt = &key.crt;
     for value in [&key.phi_n_minus_1, &crt.dp, &crt.dq, &crt.qinv] {
         assert!(is_secret(value));
@@ -54,7 +54,7 @@ fn assert_derived(key: &BoxedRsaPrivateKey) {
     assert!(all_hidden(&key.blinding_seed[..]));
 }
 
-fn sign(key: &BoxedRsaPrivateKey) {
+fn sign(key: &RsaPrivateKey) {
     let public = key.public_key();
     let mut rng = rng();
     // The first derives a blinding pair and the later ones update it.
@@ -101,7 +101,7 @@ fn the_other_private_operations() {
                 &raw_private_full_width(&key, 1, &salt, &c).unwrap()
             ));
             let _busy = key.blind_cache.hold();
-            let m = raw_private_checked_boxed(&key, &c, &salt).unwrap();
+            let m = raw_private_checked(&key, &c, &salt).unwrap();
             assert!(is_secret(&m));
         });
     });

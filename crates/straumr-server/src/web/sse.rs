@@ -171,7 +171,7 @@ impl Lines {
 
 /// The source of an event stream, with a heartbeat where one was asked for.
 pub(crate) struct Events {
-    source: Box<dyn AsyncRead + Unpin + Send>,
+    source: Reader,
     lines: Lines,
     /// The next poll gives a heartbeat if the source has nothing.
     due: bool,
@@ -186,7 +186,7 @@ pub(crate) struct Events {
 impl Events {
     fn new(source: impl AsyncRead + Unpin + Send + 'static) -> Box<Self> {
         Box::new(Self {
-            source: Box::new(source),
+            source: Reader::plain(source),
             lines: Lines {
                 start: true,
                 between: true,
@@ -212,7 +212,7 @@ impl Events {
         if self.ended {
             return Poll::Ready(Ok(Some(0)));
         }
-        let source = Pin::new(&mut *self.source);
+        let source = Pin::new(&mut self.source);
         let Some(held) = self.held else {
             let n = ready!(source.poll_read(cx, out))?;
             self.ended = n == 0;

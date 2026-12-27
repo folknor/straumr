@@ -402,7 +402,7 @@ fn cipher_suite_name_table() {
 #[test]
 fn negotiated_cipher_suite_is_none_before_handshake() {
     let mut rng = crate::test_util::drbg(b"suite-none", b"nonce");
-    let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+    let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let validity = Validity::new(
         Time::utc(2024, 1, 1, 0, 0, 0),
         Time::utc(2034, 1, 1, 0, 0, 0),

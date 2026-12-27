@@ -104,7 +104,7 @@ impl Transcript {
         let mut synthetic = Vec::with_capacity(4 + h.as_slice().len());
         synthetic.push(254); // message_hash
         synthetic.extend_from_slice(&[0, 0]);
-        synthetic.push(u8::try_from(h.as_slice().len()).map_err(|_| Error::InappropriateState)?);
+        synthetic.push(h.len());
         synthetic.extend_from_slice(h.as_slice());
         self.buf = synthetic;
         Ok(())

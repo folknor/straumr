@@ -164,7 +164,7 @@ mod tests {
     use crate::x509::{CertSigner, Certificate, DistinguishedName, Extension};
     use alloc::vec;
     use straumr_crypto::der::{Oid, OidBuf};
-    use straumr_crypto::rsa::BoxedRsaPrivateKey;
+    use straumr_crypto::rsa::RsaPrivateKey;
 
     static ANY: PolicyOid = PolicyOid::ANY;
     // Two example policy OIDs and the CA/B-forum DV policy.
@@ -960,7 +960,7 @@ mod tests {
         int_all.extend_from_slice(int_exts);
         let mut top_down: Vec<Vec<u8>> = Vec::new();
         let mut issuer_name = root_name;
-        let mut signer: &BoxedRsaPrivateKey = &root_k;
+        let mut signer: &RsaPrivateKey = &root_k;
         for i in 0..intermediates {
             let name = DistinguishedName::common_name(&alloc::format!("Policy Intermediate {i}"));
             let cert = Certificate::issue_with_extensions(

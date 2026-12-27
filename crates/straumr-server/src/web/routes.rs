@@ -302,6 +302,7 @@ impl Routes {
     ///
     /// # Panics
     /// Panics on an invalid pattern, repeated capture name or duplicate method and path shape.
+    #[expect(clippy::panic, reason = "documented, and no peer gets here")]
     #[track_caller]
     pub fn route<F>(
         &mut self,
@@ -340,6 +341,7 @@ impl Routes {
     ///
     /// # Panics
     /// Panics where [`try_mount`](Self::try_mount) fails.
+    #[expect(clippy::panic, reason = "documented, and no peer gets here")]
     #[track_caller]
     pub fn mount(&mut self, prefix: &str, routes: Self) {
         if let Err(error) = self.try_mount(prefix, routes) {

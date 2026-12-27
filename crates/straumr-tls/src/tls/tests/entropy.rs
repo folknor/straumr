@@ -157,7 +157,7 @@ fn server_drives_handshake_from_injected_entropy_source() {
     }
 
     let mut kg = crate::test_util::drbg(b"rng-inject-leaf", b"nonce");
-    let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut kg).unwrap();
+    let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut kg).unwrap();
     let name = DistinguishedName::common_name("rng.example");
     let validity = Validity::new(
         Time::utc(2024, 1, 1, 0, 0, 0),

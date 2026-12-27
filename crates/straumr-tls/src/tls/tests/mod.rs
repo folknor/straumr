@@ -8,7 +8,7 @@ use crate::tls::SupportedCipherSuite;
 use crate::tls::pair::{drive_pair, drive_until_error, try_drive_pair};
 use crate::tls::{ClientPolicy, ConfigError, Identity, Negotiated, ServerPolicy, Trust};
 use crate::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
-use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
+use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
 use straumr_crypto::hash::Sha256;
 use straumr_crypto::rng::HmacDrbg;
 
@@ -50,7 +50,7 @@ fn tls13_client_cfg() -> ClientConfig {
 /// their own.
 fn tls13_server_builder() -> super::super::ServerConfigBuilder {
     let mut rng = crate::test_util::drbg(b"tls13-conn-test", b"nonce");
-    let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+    let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let name = DistinguishedName::common_name("tls.example");
     let validity = Validity::new(
         Time::utc(2024, 1, 1, 0, 0, 0),
@@ -91,7 +91,7 @@ fn tls13_client_builder() -> super::super::ClientConfigBuilder {
 /// `ServerSelector` engine. P-256 ECDSA self-signed leaf for `tls.example`.
 fn auto_server_cfg() -> ServerConfig {
     let mut rng = crate::test_util::drbg(b"tls-auto-test", b"nonce");
-    let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+    let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let name = DistinguishedName::common_name("tls.example");
     let validity = Validity::new(
         Time::utc(2024, 1, 1, 0, 0, 0),
@@ -185,7 +185,7 @@ fn auto_client_cfg() -> ClientConfig {
 /// A pinned TLS 1.2-only server configuration (ECDSA P-256 leaf for `tls.example`).
 fn tls12_server_cfg() -> ServerConfig {
     let mut rng = crate::test_util::drbg(b"tls12-server-test", b"nonce");
-    let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+    let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let name = DistinguishedName::common_name("tls.example");
     let validity = Validity::new(
         Time::utc(2024, 1, 1, 0, 0, 0),
@@ -216,9 +216,9 @@ fn tls12_server_cfg() -> ServerConfig {
 /// A self-signed ECDSA P-256 leaf + its key (seeded for reproducibility),
 /// for external-signing tests. `cn` is used as both the subject CN and the
 /// single DNS SAN.
-fn ecdsa_identity(seed: &[u8], cn: &str) -> (BoxedEcdsaPrivateKey, Vec<u8>) {
+fn ecdsa_identity(seed: &[u8], cn: &str) -> (EcdsaPrivateKey, Vec<u8>) {
     let mut kg = crate::test_util::drbg(seed, b"nonce");
-    let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut kg).unwrap();
+    let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut kg).unwrap();
     let name = DistinguishedName::common_name(cn);
     let validity = Validity::new(
         Time::utc(2024, 1, 1, 0, 0, 0),
@@ -238,7 +238,7 @@ fn ecdsa_identity(seed: &[u8], cn: &str) -> (BoxedEcdsaPrivateKey, Vec<u8>) {
 }
 
 /// A self-signed ECDSA P-256 leaf + its key, for external-signing tests.
-fn ecdsa_p256_identity() -> (BoxedEcdsaPrivateKey, Vec<u8>) {
+fn ecdsa_p256_identity() -> (EcdsaPrivateKey, Vec<u8>) {
     ecdsa_identity(b"ext-sign-leaf", "ext.example")
 }
 

@@ -14,10 +14,10 @@ use crate::tls::{
 use crate::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
 use alloc::vec::Vec;
 use fixtures::{client_config, client_config12, fixture_time};
-use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
+use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
 use straumr_crypto::hash::Sha256;
 use straumr_crypto::rng::{HmacDrbg, RngCore};
-use straumr_crypto::rsa::BoxedRsaPrivateKey;
+use straumr_crypto::rsa::RsaPrivateKey;
 
 /// An RSA self-signed server config plus its certificate DER (for the
 /// client's trust store).
@@ -30,7 +30,7 @@ fn rsa_server() -> (ServerConfig, Vec<u8>) {
     );
     let cert = Certificate::rsa_server_cert(&key, &name, &validity, "loopback.example");
     let der = cert.to_der().to_vec();
-    let boxed = BoxedRsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
+    let boxed = RsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
     (ServerConfig::with_rsa(alloc::vec![der.clone()], boxed), der)
 }
 
@@ -50,11 +50,11 @@ fn p384_server12() -> (ServerConfig12, Vec<u8>) {
 }
 
 /// A self-signed P-384 client certificate (DER) and its key.
-fn p384_client_cert(seed: &[u8]) -> (Vec<u8>, BoxedEcdsaPrivateKey) {
+fn p384_client_cert(seed: &[u8]) -> (Vec<u8>, EcdsaPrivateKey) {
     p384_cert(seed, "audit-client")
 }
 
-fn p384_cert(seed: &[u8], name: &str) -> (Vec<u8>, BoxedEcdsaPrivateKey) {
+fn p384_cert(seed: &[u8], name: &str) -> (Vec<u8>, EcdsaPrivateKey) {
     let key = crate::test_util::p384_key(seed);
     let cert = Certificate::self_signed_general(
         &CertSigner::Ecdsa(&key),
@@ -132,7 +132,7 @@ fn rsa_server12() -> (ServerConfig12, Vec<u8>) {
     );
     let cert = Certificate::rsa_server_cert(&key, &name, &validity, "loopback.example");
     let der = cert.to_der().to_vec();
-    let boxed = BoxedRsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
+    let boxed = RsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
     (
         ServerConfig12::with_rsa(alloc::vec![der.clone()], boxed),
         der,
@@ -142,7 +142,7 @@ fn rsa_server12() -> (ServerConfig12, Vec<u8>) {
 /// A P-256 ECDSA self-signed server config plus its certificate DER.
 fn ecdsa_server12() -> (ServerConfig12, Vec<u8>) {
     let mut rng = crate::test_util::drbg(b"loopback-ec12-key", b"nonce");
-    let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+    let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let name = DistinguishedName::common_name("loopback.example");
     let validity = Validity::new(
         Time::utc(2024, 1, 1, 0, 0, 0),

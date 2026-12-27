@@ -29,7 +29,7 @@ impl fmt::Display for Expired {
         f.write_str("the time for it is up")
     }
 }
-impl std::error::Error for Expired {}
+impl std::error::Error for Expired where Self: Send + Sync + 'static {}
 
 pub(crate) fn expired() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, Expired)
@@ -85,17 +85,38 @@ pub(crate) fn left(end: Deadline, now: Instant) -> io::Result<Duration> {
     }
 }
 
+/// The least that a wait takes which comes to nothing, or a thread would spin. It is less than
+/// the [`PACE`](straumr_time::sockets::PACE) of a bare socket, because here a wait can be over
+/// early and for nothing with no fault of the stream: part of a TLS record has come, which nobody
+/// is told, or a stream of the application waits in shorter steps than it may.
+pub(crate) const PAUSE: Duration = Duration::from_millis(1);
+
+/// How long to pause after a wait that came to nothing. One that took all it was allowed was a
+/// wait, however short.
+fn owed(allowed: Duration, took: Duration) -> Duration {
+    PAUSE.min(allowed).saturating_sub(took)
+}
+
 /// Call `op` with what `left` says, until it makes progress or fails. Only
 /// [`WouldBlock`](io::ErrorKind::WouldBlock) and an interruption are asked
 /// again, after another look at `left`, which knows the clock and whatever
 /// else may end the wait. Waits come back early: they are capped, and timers
 /// can fire ahead of the caller's clock.
+#[cfg(any(test, feature = "web"))]
 pub(crate) fn retry<T>(
+    left: impl FnMut() -> io::Result<Duration>,
+    op: impl FnMut(Duration) -> io::Result<T>,
+) -> io::Result<T> {
+    retry_in_steps(|| Duration::MAX, left, op)
+}
+
+/// [`retry`] for an `op` that waits for less than it is given: `step` says how long it may at the
+/// moment. No pause is longer than that either, for the sake of what is looked at in between.
+pub(crate) fn retry_in_steps<T>(
+    step: impl Fn() -> Duration,
     mut left: impl FnMut() -> io::Result<Duration>,
     mut op: impl FnMut(Duration) -> io::Result<T>,
 ) -> io::Result<T> {
-    // For a stream that says it has to wait and does not.
-    const PAUSE: Duration = Duration::from_millis(1);
     loop {
         let budget = left()?;
         // real-time: it is about a thread that would spin, whatever the clock says.
@@ -104,8 +125,12 @@ pub(crate) fn retry<T>(
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 // real-time: as above.
-                if start.elapsed() < PAUSE {
-                    thread::sleep(PAUSE.min(budget));
+                if !owed(step(), start.elapsed()).is_zero() {
+                    // By now less may be left, and by a clock of another pace much less. To ask
+                    // takes time too.
+                    let left = left()?;
+                    // real-time: as above.
+                    thread::sleep(owed(step(), start.elapsed()).min(left));
                 }
             }
             result => return result,
@@ -175,6 +200,21 @@ mod tests {
         )
         .unwrap_err();
         assert!(is_expired(&error) && budgets.next().is_none());
+    }
+
+    #[test]
+    fn a_wait_that_took_what_it_was_allowed_owes_no_pause() {
+        let us = Duration::from_micros;
+        for (allowed, took, pause) in [
+            (Duration::MAX, us(0), us(1000)),
+            (Duration::MAX, us(300), us(700)),
+            (Duration::MAX, us(1000), us(0)),
+            (us(200), us(50), us(150)),
+            (us(200), us(200), us(0)),
+            (us(0), us(0), us(0)),
+        ] {
+            assert_eq!(owed(allowed, took), pause, "{allowed:?} {took:?}");
+        }
     }
 
     #[cfg(any(feature = "tls", feature = "web"))]

@@ -1,6 +1,6 @@
 [package]
 name = "straumr-base"
-description = "What every crate of the straumr networking stack does with errors, panics, locks and wiping memory"
+description = "What every crate of the straumr networking stack does with errors, panics, locks, wiping memory, Base64 and the calendar"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,6 +11,9 @@ categories = ["rust-patterns", "network-programming"]
 
 [package.metadata.docs.rs]
 all-features = true
+
+[dev-dependencies]
+base64.workspace = true
 
 [lints]
 workspace = true

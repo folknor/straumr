@@ -386,8 +386,8 @@ own, `web::runtime::serve_connection` can speak HTTP/2 (over TLS, after
 `Acceptor::accept_http2`), and `web::serve_connection` speaks only HTTP/1.1.
 
 On HTTP/2, synchronous handlers, layers and body sources run on worker threads,
-on `web::blocking::Server` too. `App::max_workers` bounds them, and a request
-that finds no free worker gets 503.
+on `web::blocking::Server` too. `App::max_workers` bounds them, but for the body of a reply
+that was given `Workers` of its own, and a request that finds no free worker gets 503.
 
 On HTTP/2 a handler can read on in the request while its reply is being sent, and
 `Reply::trailers` says how it went behind the last byte. That is what a gRPC
@@ -434,7 +434,7 @@ On `web::blocking::Server`, `Reply::takeover` runs the upgraded session on the
 connection's thread, while `Reply::session` parks idle sessions on the OS
 poller. The timers of a blocking WebSocket run in a session that took over, with no timeout set
 on its stream, and `ws.shutdown_with(Stream::close)` ends both. On Tokio, `Reply::takeover_tokio` awaits the session in the connection's task, on
-every listener (watch `up.info.shutdown` during drain). So each route has a session of its
+every listener (await `up.info.stop.stopped()` for a stop). So each route has a session of its
 own, and what it captures is dropped if the upgrade never comes about:
 
 ```rust,no_run
@@ -503,8 +503,17 @@ server.serve()?;
 # }
 ```
 
-Single-connection drivers (`serve_connection`) take an `EventSink` and return a
-`ConnectionError`.
+Single-connection drivers (`serve_connection`) return a `ConnectionError`. For the rest
+`blocking::serve_connection` takes an `EventSink`, and those of `web` and `web::runtime` take
+`web::Resources`, which also has the threads for synchronous work.
+
+## Stopping
+
+Every request has the stop of its server in `ContextInfo::stop`, a `StopToken`, whichever server that
+is. Async code awaits `stopped()` on any executor, and synchronous code sleeps in
+`ContextInfo::wait_stop`. A `StopSource` of your own makes such a token: for a connection that
+you drive yourself, which ends with it as those of a server do, or as the shutdown future of a Tokio
+server. `ShutdownHandle::token()` is that of a blocking server.
 
 ## Guides
 

@@ -175,6 +175,12 @@ left in. `logs_keys()` on `ClientConfig` and `ServerConfig` says whether there i
 every `build()` with one reports `TlsKeyLogEnabled` to `straumr-diagnostics`, with the side
 (`TlsRole`) that the configuration is for.
 
+`file_keylog` makes one that writes to a file whose permissions are for the effective user
+alone. On Unix it sets the mode of a file that is there already, and refuses one of another
+user. On Windows such a file has to have permissions like that before. Neither takes the file away
+from somebody who has it open. On other systems it fails. A log through `WriterKeyLog::new` goes
+wherever its writer does, and nothing is checked.
+
 ## Features across crates and builds without defaults
 
 Cargo unifies features across the whole dependency graph. Enabling

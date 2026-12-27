@@ -6,7 +6,7 @@ use super::common::{
     Expected, Fields, Outcome, TestFile, check, check_eq, load, run_at_every_level, run_with,
 };
 use crate::bignum::BoxedUint;
-use crate::ec::{BoxedEcPublicKey, BoxedEcdhPrivateKey, CurveId, X25519PrivateKey};
+use crate::ec::{CurveId, EcPublicKey, EcdhPrivateKey, X25519PrivateKey};
 use crate::keys::AnyPublicKey;
 use std::prelude::rust_2021::*;
 
@@ -29,14 +29,14 @@ pub fn curve_id(name: &str) -> Option<CurveId> {
 /// (`None` = rejected), then `private * public` must equal `shared`.
 fn ecdh_case<P>(curve: CurveId, case: &Fields, parse: P) -> Outcome
 where
-    P: FnOnce(CurveId, &[u8]) -> Option<BoxedEcPublicKey>,
+    P: FnOnce(CurveId, &[u8]) -> Option<EcPublicKey>,
 {
     let Some(peer) = parse(curve, &case.hex("public")) else {
         return Outcome::Rejected;
     };
     // The vector's scalar may carry a leading `00` sign byte or be shorter
     // than the order; `from_bytes` takes any big-endian width.
-    let Ok(sk) = BoxedEcdhPrivateKey::from_bytes(curve, &case.hex("private")) else {
+    let Ok(sk) = EcdhPrivateKey::from_bytes(curve, &case.hex("private")) else {
         return Outcome::Rejected;
     };
     match sk.diffie_hellman(&peer) {
@@ -45,7 +45,7 @@ where
     }
 }
 
-/// `acceptable` policy for the boxed ECDH API. The crate only parses
+/// `acceptable` policy for the ECDH API. The crate only parses
 /// named-curve SPKIs through a strict DER reader, so explicit parameters
 /// (`UnnamedCurve`, whatever else they claim) and sloppy encodings
 /// (`InvalidAsn`) must stay rejected; compressed points are supported and
@@ -108,7 +108,7 @@ fn ecdh_ecpoint(file: &TestFile) {
     run_with(file, ecdh_strict, |group, case| {
         let curve = curve_id(group.str("curve")).expect("supported curve");
         ecdh_case(curve, case, |curve, sec1| {
-            BoxedEcPublicKey::from_sec1(curve, sec1).ok()
+            EcPublicKey::from_sec1(curve, sec1).ok()
         })
     });
 }
@@ -182,14 +182,13 @@ fn ec_prime_order_curves() {
         if case.int("h") != 1 {
             return Outcome::Wrong("cofactor");
         }
-        let Ok(parsed) = BoxedEcPublicKey::from_sec1(curve, &g) else {
+        let Ok(parsed) = EcPublicKey::from_sec1(curve, &g) else {
             return Outcome::Wrong("generator not on the crate's curve");
         };
         if parsed.to_sec1() != g {
             return Outcome::Wrong("generator round-trip");
         }
-        let mul =
-            |d: &[u8]| BoxedEcdhPrivateKey::from_bytes(curve, d).map(|k| k.public_key().to_sec1());
+        let mul = |d: &[u8]| EcdhPrivateKey::from_bytes(curve, d).map(|k| k.public_key().to_sec1());
         if mul(&[1]) != Ok(g.clone()) {
             return Outcome::Wrong("1*G");
         }
@@ -247,7 +246,7 @@ fn x25519() {
     let ran = run_at_every_level("x25519", xdh_strict, |_, case| {
         xdh_case(case, case.hex_array("public"), |pk| {
             let sk = X25519PrivateKey::from_bytes(&case.hex_array("private")?);
-            sk.diffie_hellman(&crate::ec::x25519::X25519PublicKey::from_bytes(*pk))
+            sk.diffie_hellman(&crate::ec::X25519PublicKey::from_bytes(*pk))
                 .ok()
         })
     });
@@ -268,7 +267,7 @@ fn x25519_asn() {
         };
         xdh_case(case, public, |pk| {
             let sk = X25519PrivateKey::from_pkcs8_der(&case.hex("private")).ok()?;
-            sk.diffie_hellman(&crate::ec::x25519::X25519PublicKey::from_bytes(*pk))
+            sk.diffie_hellman(&crate::ec::X25519PublicKey::from_bytes(*pk))
                 .ok()
         })
     });

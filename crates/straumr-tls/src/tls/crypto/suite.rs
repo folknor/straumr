@@ -2,7 +2,9 @@
 //! and AEAD.
 
 use super::schedule::HashAlg;
-use crate::tls::{ProtocolVersion, codec::CipherSuite};
+use crate::tls::ProtocolVersion;
+use crate::tls::codec::{CipherSuite, legacy_suite_name};
+use crate::tls::limits::{Bound, MAX_AES_GCM_WRITE_RECORDS, MAX_CHACHA20_WRITE_RECORDS};
 use alloc::vec::Vec;
 use straumr_crypto::cipher::AeadAlgorithm;
 
@@ -41,22 +43,11 @@ impl AeadAlg {
         }
     }
 
-    /// The most records one key may protect on the write side, in TLS
-    /// records of at most 2^14 plaintext bytes - the hard ceiling both the
-    /// TLS 1.2 and the TLS 1.3 record crypters enforce (RFC 8446 §5.5,
-    /// RFC 9325 §4.4, which recommends the same AES-GCM limit for 1.2).
-    ///
-    /// - AES-GCM: 2^24.5 ≈ 23 726 566 full-size records.
-    /// - ChaCha20-Poly1305: none below the 64-bit sequence number, which
-    ///   wraps first (RFC 8446 §5.5).
-    ///
-    /// This is a TLS-layer fact (it is counted in TLS records), which is why
-    /// it lives here and not on the primitives in `straumr_crypto::cipher`; their own
-    /// per-message caps sit orders of magnitude above a TLS record.
-    pub(crate) const fn max_tls_write_records_per_key(self) -> u64 {
+    /// The most records one key may protect on the write side, for TLS 1.2 and 1.3 alike.
+    pub(crate) const fn write_records_per_key(self) -> Bound<u64> {
         match self {
-            AeadAlg::Aes128Gcm | AeadAlg::Aes256Gcm => 23_726_566,
-            AeadAlg::ChaCha20Poly1305 => u64::MAX,
+            Self::Aes128Gcm | Self::Aes256Gcm => MAX_AES_GCM_WRITE_RECORDS,
+            Self::ChaCha20Poly1305 => MAX_CHACHA20_WRITE_RECORDS,
         }
     }
 }
@@ -84,15 +75,6 @@ pub(crate) struct SuiteParams {
     pub(crate) name: &'static str,
 }
 
-impl SuiteParams {
-    /// Builds a [`RecordCrypter`](super::aead::RecordCrypter) for this suite
-    /// keyed from `secret`, supplying the suite's hash, AEAD, and key length in
-    /// one call instead of spelling all three out at every key-install site.
-    pub(crate) fn crypter(&self, secret: &super::schedule::Secret) -> super::aead::RecordCrypter {
-        super::aead::RecordCrypter::new(self.hash, self.aead, secret)
-    }
-}
-
 macro_rules! implemented_suites {
     ($($variant:ident => ($wire:ident, $hash:ident, $aead:ident, $sig:expr, $name:literal)),+ $(,)?) => {
         /// A cipher suite implemented by the TLS engines.
@@ -111,15 +93,12 @@ macro_rules! implemented_suites {
 
             /// Recognizes an implemented suite by wire code point.
             pub fn from_codepoint(codepoint: u16) -> Option<Self> {
-                match CipherSuite(codepoint) {
-                    $(CipherSuite::$wire => Some(Self::$variant),)+
-                    _ => None,
-                }
+                Self::ALL.iter().copied().find(|suite| suite.codepoint() == codepoint)
             }
 
             /// The TLS cipher suite code point.
             pub fn codepoint(self) -> u16 {
-                self.params().suite.0
+                self.params().suite.codepoint()
             }
 
             /// The IANA registry name.
@@ -182,10 +161,7 @@ impl SupportedCipherSuite {
     /// Diagnostic name for a peer offer, including legacy CBC suites
     /// that can never be selected.
     pub fn offer_name(id: u16) -> &'static str {
-        if let Some(suite) = Self::from_codepoint(id) {
-            return suite.name();
-        }
-        CipherSuite(id).legacy_offer_name()
+        Self::from_codepoint(id).map_or_else(|| legacy_suite_name(id), Self::name)
     }
 }
 
@@ -195,7 +171,7 @@ pub(crate) fn lookup_tls12(suite: CipherSuite) -> Option<SuiteParams> {
 
 /// Registry lookup for any implemented suite.
 pub(crate) fn lookup_any(suite: CipherSuite) -> Option<SuiteParams> {
-    SupportedCipherSuite::from_codepoint(suite.0).map(SupportedCipherSuite::params)
+    SupportedCipherSuite::from_codepoint(suite.codepoint()).map(SupportedCipherSuite::params)
 }
 
 /// Looks up the parameters for a TLS 1.3 wire suite.
@@ -253,7 +229,8 @@ mod tests {
                 SupportedCipherSuite::from_codepoint(suite.codepoint()),
                 Some(suite)
             );
-            let params = lookup_any(CipherSuite(suite.codepoint())).unwrap();
+            let params = suite.params();
+            assert_eq!(lookup_any(params.suite).unwrap().id, suite);
             assert_eq!(params.name, suite.name());
             assert!(
                 default_suites(suite.version())

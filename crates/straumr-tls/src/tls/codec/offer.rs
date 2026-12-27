@@ -263,7 +263,7 @@ impl<'a> OfferedHello<'a> {
             let mut supported = groups.iter();
             let mut seen = alloc::collections::BTreeSet::new();
             for (group, _) in &shares {
-                if !seen.insert(group.0) {
+                if !seen.insert(group.codepoint()) {
                     return Err(ProtocolFault::DuplicateShare.into());
                 }
                 if !supported.any(|g| g == group) {

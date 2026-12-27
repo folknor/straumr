@@ -296,7 +296,7 @@ fn the_time_of_the_connection_ends_a_read_whose_output_is_stuck() {
     for tls in kinds() {
         let (ended, end) = mpsc::channel();
         let limit = |server: &mut Server| {
-            server.config.transport.connection_timeout = Some(SHORT * 20);
+            server.config.transport.connection_timeout = SHORT * 20;
         };
         let server = Running::start_with(tls, limit, move |mut ws, _| {
             ws.get_mut().set_write_timeout(SHORT);

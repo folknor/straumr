@@ -379,7 +379,7 @@ fn tls12_server_closes_on_fatal_alert() {
     );
     let cert = Certificate::rsa_server_cert(&key, &name, &validity, "loopback.example");
     let der = cert.to_der().to_vec();
-    let boxed = BoxedRsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
+    let boxed = RsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
     let server_config = ServerConfig12::with_rsa(alloc::vec![der], boxed);
     let srng = crate::test_util::drbg(b"alert12-s", b"nonce");
     let mut server = ServerConnection12::new(server_config, srng);

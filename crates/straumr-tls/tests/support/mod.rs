@@ -1,7 +1,7 @@
 use straumr_crypto::{
-    ec::{BoxedEcdsaPrivateKey, CurveId},
+    ec::{CurveId, EcdsaPrivateKey},
     rng::OsRng,
-    rsa::BoxedRsaPrivateKey,
+    rsa::RsaPrivateKey,
 };
 use straumr_tls::{
     tls::{RootCertStore, SigningKey},
@@ -19,13 +19,13 @@ pub fn identity(kind: &str) -> (SigningKey, Certificate, String, RootCertStore) 
             SigningKey::MlDsa(PrivateKey::try_generate(set, &mut OsRng).unwrap())
         }
         "rsa" | "pss256" | "pss384" | "pss512" => SigningKey::Rsa(
-            BoxedRsaPrivateKey::from_pkcs1_pem(include_str!(
+            RsaPrivateKey::from_pkcs1_pem(include_str!(
                 "../../../straumr-crypto/testdata/rsa2048_test_a.pem"
             ))
             .unwrap(),
         ),
         curve => SigningKey::Ecdsa(
-            BoxedEcdsaPrivateKey::try_generate(
+            EcdsaPrivateKey::try_generate(
                 match curve {
                     "p256" => CurveId::P256,
                     "p384" => CurveId::P384,

@@ -103,8 +103,8 @@ impl Trail {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::observed::observed;
     use straumr_diagnostics::CertificateRejection as Cause;
+    use straumr_test_support::observed;
 
     /// The position of the certificate and that of the response are two things, and what is
     /// no refusal is not told.

@@ -230,7 +230,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
             ("XDG_CONFIG_DIRS", &*empty),
             ("XDG_CONFIG_HOME", &*empty),
         ])
-        .refresh(Some(Duration::ZERO))
+        .refresh(Duration::ZERO)
         .build();
     let target = Target::parse("http://far.example/").map_err(|e| e.to_string())?;
     let read = || -> Outcome {

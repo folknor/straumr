@@ -1,0 +1,347 @@
+//! The numbers and points that keys and signatures are made of. Their fields are private
+//! to this module, so whoever has one relies on what its type says and checks nothing again.
+//!
+//! The curve is part of the type, by its parameters and not by the backend that computes
+//! on it: both P-256 implementations take the same values.
+
+use super::Error;
+use super::ecdsa::CurveArith;
+use super::weierstrass::{CurveParams, Engine, MAX_LIMBS};
+use crate::bignum::Uint;
+use crate::ct::{Choice, ConstantTimeEq, ConstantTimeLess, declassify_mut};
+use crate::rng::{CryptoRng, RngCore, RngError};
+use crate::zeroize::{SecretBytes, Zeroizing};
+use alloc::boxed::Box;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::marker::PhantomData;
+
+/// Octets of the widest [`Uint`] here.
+pub(super) const MAX_BYTES: usize = MAX_LIMBS * 8;
+
+/// `v` big-endian, at the end of the buffer. A `Uint` encodes whole limbs, while SEC 1 and
+/// RFC 6979 use just the octets of the modulus, 66 of the 72 on P-521. The caller
+/// cuts off the front.
+pub(super) fn octets<const L: usize>(v: &Uint<L>) -> Zeroizing<[u8; MAX_BYTES]> {
+    let mut buf = Zeroizing::new([0; MAX_BYTES]);
+    v.write_be_bytes(&mut buf[MAX_BYTES - 8 * L..]);
+    buf
+}
+
+/// `1 <= v < n`. Both bounds are looked at, whatever the first one says.
+fn in_range<C: CurveParams<L>, const L: usize>(v: &Uint<L>) -> Choice {
+    !v.is_zero() & v.ct_lt(&C::N)
+}
+
+/// Reads big-endian octets of any number into `value` and says whether they are a scalar.
+/// The time depends on the number of octets alone, so they may be secret. The caller
+/// releases that one verdict.
+fn read<C: CurveParams<L>, const L: usize>(value: &mut Uint<L>, octets: &[u8]) -> Choice {
+    let (excess, low) = octets.split_at(octets.len().saturating_sub(8 * L));
+    value.read_be_bytes(low);
+    let excess = excess.iter().fold(0u8, |all, octet| all | octet);
+    excess.ct_eq(&0) & in_range::<C, L>(value)
+}
+
+/// A number in `[1, n-1]`, where `n` is the order of the curve `C`.
+///
+/// It wipes itself, whether it is secret or half of a signature. That says nothing about
+/// whether it may be shown, so there is neither `Debug` nor `==`. To wipe it earlier
+/// would leave a zero, so that is not offered.
+pub(super) struct Scalar<C, const L: usize> {
+    value: Zeroizing<Uint<L>>,
+    curve: PhantomData<C>,
+}
+
+impl<C: CurveParams<L>, const L: usize> Scalar<C, L> {
+    /// `None` for zero and for the order and above. Only that is released.
+    pub(super) fn new(value: Zeroizing<Uint<L>>) -> Option<Self> {
+        in_range::<C, L>(&value).declassify().then(|| Self {
+            value,
+            curve: PhantomData,
+        })
+    }
+
+    /// The same for big-endian octets of any number.
+    pub(super) fn from_be_bytes(octets: &[u8]) -> Option<Self> {
+        let mut value = Zeroizing::new(Uint::ZERO);
+        read::<C, L>(&mut value, octets).declassify().then(|| Self {
+            value,
+            curve: PhantomData,
+        })
+    }
+
+    pub(super) fn value(&self) -> &Uint<L> {
+        &self.value
+    }
+
+    /// Big-endian, as wide as the order.
+    pub(super) fn to_be_bytes(&self) -> SecretBytes {
+        let mut out = Zeroizing::new(vec![0; C::N_BITS.div_ceil(8)]);
+        self.value.write_low_be_bytes(&mut out);
+        SecretBytes::new(out)
+    }
+
+    /// This number times the generator.
+    pub(super) fn times_generator<A: CurveArith<L, Params = C>>(&self, c: &A) -> Product<C, L> {
+        Product::finite(c.generator_mul(&self.value))
+    }
+
+    /// This number times `point`.
+    pub(super) fn times<A: CurveArith<L, Params = C>>(
+        &self,
+        c: &A,
+        point: &Affine<C, L>,
+    ) -> Product<C, L> {
+        Product::finite(c.point_mul(&self.value, &point.x, &point.y))
+    }
+}
+
+impl<C, const L: usize> Clone for Scalar<C, L> {
+    fn clone(&self) -> Self {
+        Self {
+            value: self.value.clone(),
+            curve: PhantomData,
+        }
+    }
+}
+
+/// The scalar of a private key. It has an allocation of its own from the start, so moving
+/// the key leaves no copy behind.
+pub(super) struct SecretScalar<C, const L: usize>(Box<Scalar<C, L>>);
+
+impl<C, const L: usize> SecretScalar<C, L> {
+    /// The allocation that a constructor below fills before anybody gets it. Until then it
+    /// holds a zero, which no `Scalar` is otherwise, so nothing may be computed with it.
+    fn unfilled() -> Self {
+        Self(Box::new(Scalar {
+            value: Zeroizing::new(Uint::ZERO),
+            curve: PhantomData,
+        }))
+    }
+}
+
+impl<C: CurveParams<L>, const L: usize> SecretScalar<C, L> {
+    /// [`Scalar::from_be_bytes`], decoded in place.
+    pub(super) fn from_be_bytes(octets: &[u8]) -> Option<Self> {
+        let mut key = Self::unfilled();
+        read::<C, L>(&mut key.0.value, octets)
+            .declassify()
+            .then_some(key)
+    }
+
+    /// A uniformly random one.
+    pub(super) fn try_generate<R: RngCore + CryptoRng>(rng: &mut R) -> Result<Self, RngError> {
+        crate::bignum::prime::draw(C::N_BITS, rng, Self::from_be_bytes)
+    }
+
+    /// The public key of this private one, and with it the only product that is released.
+    pub(super) fn public_point<A: CurveArith<L, Params = C>>(&self, c: &A) -> Affine<C, L> {
+        self.times_generator(c).release()
+    }
+}
+
+impl<C, const L: usize> Clone for SecretScalar<C, L> {
+    fn clone(&self) -> Self {
+        let mut copy = Self::unfilled();
+        *copy.0.value = *self.0.value;
+        copy
+    }
+}
+
+impl<C, const L: usize> core::ops::Deref for SecretScalar<C, L> {
+    type Target = Scalar<C, L>;
+    fn deref(&self) -> &Scalar<C, L> {
+        &self.0
+    }
+}
+
+/// A public point on the curve `C`, which is not the identity. The coordinates are plain
+/// residues.
+pub(super) struct Affine<C, const L: usize> {
+    x: Uint<L>,
+    y: Uint<L>,
+    curve: PhantomData<C>,
+}
+
+impl<C: CurveParams<L>, const L: usize> Affine<C, L> {
+    /// Reads either SEC 1 form of a point. [`Error::Malformed`] for another length or tag,
+    /// [`Error::InvalidPoint`] for coordinates that are no point of the curve.
+    pub(super) fn from_sec1(bytes: &[u8]) -> Result<Self, Error> {
+        let len = C::P_BITS.div_ceil(8);
+        let engine = Engine::<C, L>::new();
+        let (x, y) = match bytes {
+            [tag @ (2 | 3), x @ ..] if x.len() == len => engine
+                .decompress(&Uint::from_be_bytes(x), *tag == 3)
+                .ok_or(Error::InvalidPoint)?,
+            [4, xy @ ..] if xy.len() == 2 * len => {
+                let x = Uint::from_be_bytes(&xy[..len]);
+                let y = Uint::from_be_bytes(&xy[len..]);
+                if !engine.is_on_curve(&x, &y) {
+                    return Err(Error::InvalidPoint);
+                }
+                (x, y)
+            }
+            _ => return Err(Error::Malformed),
+        };
+        Ok(Self {
+            x,
+            y,
+            curve: PhantomData,
+        })
+    }
+
+    /// The uncompressed SEC 1 form.
+    pub(super) fn to_sec1(&self) -> Vec<u8> {
+        let len = C::P_BITS.div_ceil(8);
+        let mut out = vec![4; 1 + 2 * len];
+        let (x, y) = out[1..].split_at_mut(len);
+        self.x.write_low_be_bytes(x);
+        self.y.write_low_be_bytes(y);
+        out
+    }
+
+    pub(super) fn x(&self) -> &Uint<L> {
+        &self.x
+    }
+
+    pub(super) fn y(&self) -> &Uint<L> {
+        &self.y
+    }
+}
+
+impl<C, const L: usize> Clone for Affine<C, L> {
+    fn clone(&self) -> Self {
+        Self {
+            x: self.x,
+            y: self.y,
+            curve: PhantomData,
+        }
+    }
+}
+
+/// What a scalar times a point is, as secret as the scalar.
+pub(super) struct Product<C, const L: usize> {
+    at: Zeroizing<[Uint<L>; 2]>,
+    curve: PhantomData<C>,
+}
+
+impl<C, const L: usize> Product<C, L> {
+    /// The scalar is in `[1, n-1]` and the point on a curve of prime order `n` and not the
+    /// identity, as their types say. So no peer can make the product the identity.
+    fn finite(point: Option<[Uint<L>; 2]>) -> Self {
+        Self {
+            at: Zeroizing::new(point.expect("a scalar in [1, n-1] times a point is finite")),
+            curve: PhantomData,
+        }
+    }
+
+    /// The first coordinate, still secret.
+    pub(super) fn x(&self) -> &Uint<L> {
+        &self.at[0]
+    }
+
+    /// Makes it public. Private, since the products of a signature and of an agreement are
+    /// not to be.
+    fn release(mut self) -> Affine<C, L> {
+        let [x, y] = &mut *self.at;
+        declassify_mut(x);
+        declassify_mut(y);
+        Affine {
+            x: *x,
+            y: *y,
+            curve: PhantomData,
+        }
+    }
+}
+
+/// Both halves of an ECDSA signature. They are public.
+pub(super) struct Signature<C, const L: usize> {
+    r: Scalar<C, L>,
+    s: Scalar<C, L>,
+}
+
+impl<C: CurveParams<L>, const L: usize> Signature<C, L> {
+    /// Makes public what signing has computed.
+    pub(super) fn finish(mut r: Scalar<C, L>, mut s: Scalar<C, L>) -> Self {
+        declassify_mut(&mut *r.value);
+        declassify_mut(&mut *s.value);
+        Self { r, s }
+    }
+
+    /// `None` if either half is no scalar of the curve.
+    pub(super) fn from_be_bytes(r: &[u8], s: &[u8]) -> Option<Self> {
+        Some(Self {
+            r: Scalar::from_be_bytes(r)?,
+            s: Scalar::from_be_bytes(s)?,
+        })
+    }
+
+    pub(super) fn r(&self) -> &Scalar<C, L> {
+        &self.r
+    }
+
+    pub(super) fn s(&self) -> &Scalar<C, L> {
+        &self.s
+    }
+}
+
+impl<C, const L: usize> Clone for Signature<C, L> {
+    fn clone(&self) -> Self {
+        Self {
+            r: self.r.clone(),
+            s: self.s.clone(),
+        }
+    }
+}
+
+impl<C, const L: usize> PartialEq for Signature<C, L> {
+    fn eq(&self, other: &Self) -> bool {
+        *self.r.value == *other.r.value && *self.s.value == *other.s.value
+    }
+}
+
+impl<C, const L: usize> Eq for Signature<C, L> {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ec::curves::{CurveId, for_each_engine};
+
+    /// Every width of the same number is the same scalar, and nothing in the octets that do
+    /// not fit is overlooked, wherever it is.
+    #[test]
+    fn a_scalar_is_read_from_any_number_of_octets() {
+        for_each_engine!(check);
+
+        fn check<C: CurveParams<L>, const L: usize>(id: CurveId, _: &Engine<C, L>) {
+            let read = |octets: &[u8]| {
+                let secret = SecretScalar::<C, L>::from_be_bytes(octets);
+                let public = Scalar::<C, L>::from_be_bytes(octets);
+                assert_eq!(secret.is_some(), public.is_some(), "{id:?} {octets:x?}");
+                secret.map(|scalar| {
+                    assert_eq!(scalar.value(), public.unwrap().value());
+                    assert_eq!(scalar.value(), scalar.clone().value());
+                    *scalar.value()
+                })
+            };
+            let max = C::N.wrapping_sub(&Uint::ONE);
+            let mut wide = vec![0; 8 * L];
+            max.write_be_bytes(&mut wide);
+            let mut order = wide.clone();
+            C::N.write_be_bytes(&mut order);
+            for excess in [0, 1, 7, 8, 9, 40] {
+                let padded = |octets: &[u8]| [&vec![0; excess][..], octets].concat();
+                assert_eq!(read(&padded(&wide)), Some(max), "{id:?} {excess}");
+                assert_eq!(read(&padded(&[3])), Some(Uint::from_u64(3)));
+                assert_eq!(read(&padded(&order)), None, "{id:?} {excess}");
+                assert_eq!(read(&vec![0; excess]), None, "{id:?} {excess}");
+                for at in 0..excess {
+                    let mut above = padded(&wide);
+                    above[at] = 1;
+                    assert_eq!(read(&above), None, "{id:?} {excess} {at}");
+                }
+            }
+        }
+    }
+}

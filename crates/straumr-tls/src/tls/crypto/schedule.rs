@@ -22,65 +22,210 @@
 //! connection of a hash.
 //!
 //! The negotiated cipher suite fixes the hash (SHA-256 or SHA-384), but that is
-//! not known until the `ServerHello` is processed. The primitives below are
-//! generic over [`Digest`]; the runtime [`KeySchedule`] dispatches to the right
-//! monomorphization and stores secrets in a length-tagged [`Secret`] buffer so
-//! a single type holds either a 32- or 48-byte secret.
+//! not known until the `ServerHello` is processed. A [`Secret`] is one output of
+//! either hash and knows which. A [`TrafficSecret`] also knows the AEAD that its keys
+//! are for, and only the [`KeySchedule`] of a suite makes one. So nobody passes a hash or a
+//! suite beside a secret, and no length is left to check at run time but those that an
+//! application gives an exporter.
 //!
 //! The client signer in `crypto/sign.rs` also uses a local personalization
 //! string, `TLS client CertificateVerify`, followed by the wire version and
 //! signature scheme. This personalizes the SHA-256 HMAC-DRBG for signing.
 
-use super::suite::AeadAlg;
-use crate::tls::Error;
+use super::aead::RecordCrypter;
+use super::suite::{AeadAlg, SupportedCipherSuite};
+use crate::tls::{Error, ExporterFault};
 use alloc::vec::Vec;
+use straumr_crypto::Zeroizing;
 use straumr_crypto::cipher::AeadKey;
-use straumr_crypto::hash::{Digest, HashId, Hmac, IdentifiedDigest};
-use straumr_crypto::kdf::{Prk, hkdf_expand, hkdf_extract};
+use straumr_crypto::hash::{Digest, HashId, Hmac, HmacKey, IdentifiedDigest};
+use straumr_crypto::kdf::{Prk, hkdf_expand, hkdf_extract, try_hkdf_expand};
 
-/// The largest secret the schedule holds: the 80-byte concatenated shared
-/// secret of the SecP384r1MLKEM1024 hybrid (48 + 32, RFC 10024 §4.3). The
-/// other (EC)DHE outputs are shorter - 66 bytes for secp521r1, 64 for the
-/// ML-KEM-768 hybrids - and hash outputs and traffic secrets are at most a
-/// SHA-384 (48-byte) value.
-const MAX_SECRET: usize = 80;
-
-const LABEL_PREFIX: &[u8] = b"tls13 ";
-
-/// A short byte string held inline: a key-schedule secret, a transcript hash,
-/// or a (possibly hybrid) (EC)DHE shared secret (≤ 80 bytes). Avoids heap
-/// allocation.
+/// One output of the hash of a suite, held inline: a secret of the key schedule, or a
+/// transcript hash. It is never of another length, so there is no empty one either: a secret
+/// that is gone is an `Option` or a state of its own.
 ///
-/// Deliberately NOT `Copy`: the buffer is wiped on drop (the
-/// volatile stores of [`Zeroizing`](straumr_crypto::Zeroizing)), so
-/// long-lived holders - `KeySchedule.secret`, the `Option<Secret>`
-/// traffic/exporter fields on the TLS 1.3
-/// engines - do not retain key material after teardown. (Like every
-/// drop-wipe, this scrubs the final resting place; intermediate moves can
-/// still leave transient stack copies behind.)
+/// Deliberately NOT `Copy`: the buffer is wiped on drop (the volatile stores of
+/// [`Zeroizing`]), so long-lived holders do not retain key material after teardown. (Like
+/// every drop-wipe, this scrubs the final resting place; intermediate moves can still leave
+/// transient stack copies behind.)
 #[derive(Clone)]
-pub(crate) struct Secret {
-    buf: straumr_crypto::Zeroizing<[u8; MAX_SECRET]>,
-    len: u8,
+pub(crate) enum Secret {
+    Sha256(Zeroizing<[u8; 32]>),
+    Sha384(Zeroizing<[u8; 48]>),
+}
+
+/// Runs `$body` with the digest of a [`Secret`] as `$digest` and its bytes as `$bytes`.
+macro_rules! with_secret {
+    ($secret:expr, |$digest:ident, $bytes:ident| $body:expr) => {
+        match $secret {
+            Secret::Sha256($bytes) => {
+                type $digest = straumr_crypto::hash::Sha256;
+                $body
+            }
+            Secret::Sha384($bytes) => {
+                type $digest = straumr_crypto::hash::Sha384;
+                $body
+            }
+        }
+    };
+}
+
+impl From<Zeroizing<[u8; 32]>> for Secret {
+    fn from(bytes: Zeroizing<[u8; 32]>) -> Self {
+        Self::Sha256(bytes)
+    }
+}
+
+impl From<Zeroizing<[u8; 48]>> for Secret {
+    fn from(bytes: Zeroizing<[u8; 48]>) -> Self {
+        Self::Sha384(bytes)
+    }
+}
+
+impl From<[u8; 32]> for Secret {
+    fn from(bytes: [u8; 32]) -> Self {
+        Self::Sha256(bytes.into())
+    }
+}
+
+impl From<[u8; 48]> for Secret {
+    fn from(bytes: [u8; 48]) -> Self {
+        Self::Sha384(bytes.into())
+    }
 }
 
 impl Secret {
-    /// Builds a secret from `bytes` (which must be ≤ [`MAX_SECRET`] bytes
-    /// long).
-    pub(crate) fn new(bytes: &[u8]) -> Self {
-        debug_assert!(bytes.len() <= MAX_SECRET);
-        let mut buf = straumr_crypto::Zeroizing::new([0u8; MAX_SECRET]);
-        buf[..bytes.len()].copy_from_slice(bytes);
-        Secret {
-            buf,
-            len: u8::try_from(bytes.len()).expect("secret fits the fixed buffer"),
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Sha256(bytes) => &bytes[..],
+            Self::Sha384(bytes) => &bytes[..],
         }
     }
 
-    /// The secret as a byte slice.
-    pub(crate) fn as_slice(&self) -> &[u8] {
-        &self.buf[..self.len as usize]
+    /// Its length, for a field of one octet.
+    pub(crate) fn len(&self) -> u8 {
+        match self {
+            Self::Sha256(_) => 32,
+            Self::Sha384(_) => 48,
+        }
     }
+
+    /// `Derive-Secret(self, label, context)`, or with `None` HKDF-Expand-Label with an empty
+    /// context: one more output of the same hash. An empty context is not the hash of
+    /// nothing, which is a context too.
+    fn derive(&self, label: Label<'_>, context: Option<&Self>) -> Self {
+        with_secret!(self, |D, secret| {
+            Self::from(expand_label::<D, { D::OUTPUT_LEN }>(secret, label, context))
+        })
+    }
+
+    /// The MAC of `message` under this secret.
+    fn hmac(&self, message: &[u8]) -> Self {
+        with_secret!(self, |D, secret| {
+            Self::from(Hmac::<D>::mac(HmacKey::new(&secret[..]), message))
+        })
+    }
+
+    /// HKDF-Extract with this as the salt.
+    fn extract(&self, ikm: &[u8]) -> Self {
+        with_secret!(self, |D, salt| {
+            Self::from(hkdf_extract::<D>(&salt[..], ikm).into_output())
+        })
+    }
+
+    /// HKDF-Extract with this as the salt, of as many zeros as the hash has bytes, which RFC
+    /// 8446 §7.1 puts where there is no input.
+    fn extract_nothing(&self) -> Self {
+        with_secret!(self, |D, salt| {
+            Self::from(hkdf_extract::<D>(&salt[..], &[0; D::OUTPUT_LEN]).into_output())
+        })
+    }
+}
+
+/// The label of an HKDF-Expand-Label, whose length with the prefix is known to fit its octet.
+#[derive(Clone, Copy)]
+struct Label<'a> {
+    text: &'a [u8],
+    /// Of the prefix and the text.
+    len: u8,
+}
+
+macro_rules! schedule_labels {
+    ($($name:ident = $text:literal),+ $(,)?) => {
+        impl Label<'static> {
+            $(const $name: Self = match Label::checked($text) {
+                Some(label) => label,
+                None => panic!("a label of the schedule is empty or too long"),
+            };)+
+        }
+    };
+}
+
+schedule_labels! {
+    DERIVED = b"derived",
+    CLIENT_HANDSHAKE = b"c hs traffic",
+    SERVER_HANDSHAKE = b"s hs traffic",
+    CLIENT_APPLICATION = b"c ap traffic",
+    SERVER_APPLICATION = b"s ap traffic",
+    EXPORTER_MASTER = b"exp master",
+    EXPORTER = b"exporter",
+    UPDATE = b"traffic upd",
+    KEY = b"key",
+    IV = b"iv",
+    FINISHED = b"finished",
+}
+
+impl<'a> Label<'a> {
+    const PREFIX: &'static [u8] = b"tls13 ";
+
+    /// RFC 8446 §7.1 counts the prefix in `opaque label<7..255>`.
+    const fn checked(text: &'a [u8]) -> Option<Self> {
+        let whole = Self::PREFIX.len() + text.len();
+        if text.is_empty() || whole > 255 {
+            return None;
+        }
+        let [.., len] = whole.to_be_bytes();
+        Some(Self { text, len })
+    }
+
+    /// The `HkdfLabel` of RFC 8446 §7.1:
+    ///
+    /// ```text
+    /// struct {
+    ///   uint16 length = Length;
+    ///   opaque label<7..255> = "tls13 " + Label;
+    ///   opaque context<0..255> = Context;
+    /// } HkdfLabel;
+    /// ```
+    fn info(self, length: [u8; 2], context: Option<&Secret>) -> Vec<u8> {
+        let hash = context.map_or(&[][..], Secret::as_slice);
+        let mut info = Vec::with_capacity(4 + usize::from(self.len) + hash.len());
+        info.extend_from_slice(&length);
+        info.push(self.len);
+        info.extend_from_slice(Self::PREFIX);
+        info.extend_from_slice(self.text);
+        info.push(context.map_or(0, Secret::len));
+        info.extend_from_slice(hash);
+        info
+    }
+}
+
+/// HKDF-Expand-Label (RFC 8446 §7.1) to a length that is known here, which has to be one that
+/// HKDF can give and that `HkdfLabel.length` can say.
+fn expand_label<D: Digest, const N: usize>(
+    secret: &Zeroizing<D::Output>,
+    label: Label<'_>,
+    context: Option<&Secret>,
+) -> Zeroizing<[u8; N]> {
+    const {
+        assert!(N <= 255 * D::OUTPUT_LEN && N <= 0xffff);
+    }
+    let [.., high, low] = N.to_be_bytes();
+    let mut out = Zeroizing::new([0; N]);
+    let prk = Prk::<D>::from_output(secret.clone());
+    hkdf_expand::<D>(&prk, &label.info([high, low], context), &mut out[..]);
+    out
 }
 
 /// The hash function fixed by the negotiated cipher suite.
@@ -132,78 +277,109 @@ impl HashAlg {
             let mut hash = D::new();
             hash.update(first);
             hash.update(second);
-            Secret::new(hash.finalize().as_ref())
+            Secret::from(hash.finalize())
         })
     }
 
-    /// Computes a handshake MAC with the negotiated digest.
-    pub(crate) fn hmac(self, key: &[u8], message: &[u8]) -> Secret {
-        with_suite_hash!(self, |D| {
-            let tag = Hmac::<D>::mac(straumr_crypto::hash::HmacKey::new(key), message);
-            Secret::new(&*straumr_crypto::Zeroizing::new(tag))
-        })
+    /// The Early Secret, `HKDF-Extract(0, 0)`: with no PSK, RFC 8446 §7.1 has a string of
+    /// `Hash.length` zeros in its place.
+    fn early_secret(self) -> Secret {
+        // As the salt, zeros are what HKDF takes for none.
+        match self {
+            Self::Sha256 => Secret::from([0; 32]),
+            Self::Sha384 => Secret::from([0; 48]),
+        }
+        .extract_nothing()
     }
 }
 
-/// HKDF-Expand-Label (RFC 8446 §7.1), generic over the hash.
-///
-/// ```text
-/// struct {
-///   uint16 length = out.len();
-///   opaque label<7..255> = "tls13 " + Label;
-///   opaque context<0..255> = Context;
-/// } HkdfLabel;
-/// ```
-fn expand_label<D: Digest>(secret: &[u8], label: &[u8], context: &[u8], out: &mut [u8]) {
-    // RFC 8446 §7.1 gives HkdfLabel.length two bytes. The exporter
-    // checks the caller's buffer length before reaching this point.
-    // All other uses have fixed key, IV or digest lengths.
-    let label_length = u16::try_from(out.len())
-        .expect("HKDF output length must fit in u16 (RFC 8446 §7.1 HkdfLabel.length)");
-    let prefixed_len = LABEL_PREFIX.len() + label.len();
-    let mut info = Vec::with_capacity(4 + prefixed_len + context.len());
-    info.extend_from_slice(&label_length.to_be_bytes());
-    info.push(u8::try_from(prefixed_len).expect("prefixed TLS label length fits in one byte"));
-    info.extend_from_slice(LABEL_PREFIX);
-    info.extend_from_slice(label);
-    info.push(u8::try_from(context.len()).expect("TLS label context fits in one byte"));
-    info.extend_from_slice(context);
-
-    let prk = Prk::<D>::from_secret(secret).expect("a secret of the schedule is one hash long");
-    hkdf_expand::<D>(&prk, &info, out);
+/// A secret that record keys come from, with the AEAD that they are for. Both are of the
+/// suite that the [`KeySchedule`] was made for, and stay together through every key update.
+#[derive(Clone)]
+pub(crate) struct TrafficSecret {
+    secret: Secret,
+    aead: AeadAlg,
 }
 
-/// Runtime HKDF-Expand-Label dispatched on the negotiated hash, under the
-/// TLS 1.3 label prefix.
-pub(crate) fn expand_label_dyn(
-    alg: HashAlg,
-    secret: &[u8],
-    label: &[u8],
-    context: &[u8],
-    out: &mut [u8],
-) {
-    with_suite_hash!(alg, |D| expand_label::<D>(secret, label, context, out));
-}
+impl TrafficSecret {
+    #[cfg(test)]
+    pub(crate) fn of(aead: AeadAlg, secret: impl Into<Secret>) -> Self {
+        let secret = secret.into();
+        Self { secret, aead }
+    }
 
-/// `Derive-Secret(secret, label, transcript_hash)` - an HKDF-Expand-Label whose
-/// context is the transcript hash and whose output is one hash long.
-pub(crate) fn derive_secret(
-    alg: HashAlg,
-    secret: &[u8],
-    label: &[u8],
-    transcript_hash: &[u8],
-) -> Secret {
-    let mut out = straumr_crypto::Zeroizing::new([0u8; MAX_SECRET]);
-    let n = alg.output_len();
-    expand_label_dyn(alg, secret, label, transcript_hash, &mut out[..n]);
-    Secret::new(&out[..n])
-}
+    /// For TLS_AES_128_GCM_SHA256.
+    #[cfg(test)]
+    pub(crate) fn aes128(secret: [u8; 32]) -> Self {
+        Self::of(AeadAlg::Aes128Gcm, secret)
+    }
 
-/// `HKDF-Extract(salt, ikm)` dispatched on the negotiated hash.
-pub(crate) fn extract(alg: HashAlg, salt: &[u8], ikm: &[u8]) -> Secret {
-    with_suite_hash!(alg, |D| Secret::new(
-        hkdf_extract::<D>(salt, ikm).as_bytes()
-    ))
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        self.secret.as_slice()
+    }
+
+    pub(crate) fn aead(&self) -> AeadAlg {
+        self.aead
+    }
+
+    /// The record protection under this secret, from its first record.
+    pub(crate) fn crypter(&self) -> RecordCrypter {
+        RecordCrypter::new(self)
+    }
+
+    /// `application_traffic_secret_{N+1}` from the one before it (RFC 8446 §7.2):
+    /// `HKDF-Expand-Label(prev, "traffic upd", "", Hash.length)`, for a `KeyUpdate`.
+    pub(crate) fn next(&self) -> Self {
+        Self {
+            secret: self.secret.derive(Label::UPDATE, None),
+            aead: self.aead,
+        }
+    }
+
+    /// The AEAD key and the IV (RFC 8446 §7.3).
+    pub(super) fn key_iv(&self) -> (AeadKey, Zeroizing<[u8; 12]>) {
+        with_secret!(&self.secret, |D, secret| {
+            let key = match self.aead {
+                AeadAlg::Aes128Gcm => {
+                    AeadKey::aes_128_gcm(expand_label::<D, 16>(secret, Label::KEY, None))
+                }
+                AeadAlg::Aes256Gcm => {
+                    AeadKey::aes_256_gcm(expand_label::<D, 32>(secret, Label::KEY, None))
+                }
+                AeadAlg::ChaCha20Poly1305 => {
+                    AeadKey::chacha20_poly1305(expand_label::<D, 32>(secret, Label::KEY, None))
+                }
+            };
+            (key, expand_label::<D, 12>(secret, Label::IV, None))
+        })
+    }
+
+    /// The `finished_key` (RFC 8446 §4.4.4).
+    fn finished_key(&self) -> Secret {
+        self.secret.derive(Label::FINISHED, None)
+    }
+
+    /// The Finished message `verify_data`:
+    /// `HMAC(finished_key, Transcript-Hash(handshake))` (RFC 8446 §4.4.4).
+    pub(crate) fn finished_verify_data(&self, transcript: &Secret) -> Secret {
+        self.finished_key().hmac(transcript.as_slice())
+    }
+
+    /// Verifies the Finished MAC of the side whose handshake traffic secret this is.
+    pub(crate) fn verify_finished(
+        &self,
+        transcript: &Secret,
+        presented: &[u8],
+    ) -> Result<(), Error> {
+        use straumr_crypto::ct::ConstantTimeEq;
+
+        let expected = self.finished_verify_data(transcript);
+        if expected.as_slice().ct_eq(presented).declassify() {
+            Ok(())
+        } else {
+            Err(Error::FinishedInvalid)
+        }
+    }
 }
 
 /// The TLS 1.3 key schedule, carried through the handshake.
@@ -211,97 +387,69 @@ pub(crate) fn extract(alg: HashAlg, salt: &[u8], ikm: &[u8]) -> Secret {
 /// Built at the `ServerHello` boundary (when the suite is known); each method
 /// advances the secret chain or derives a leaf secret.
 pub(crate) struct KeySchedule {
-    alg: HashAlg,
+    aead: AeadAlg,
     /// The current chaining secret (early → handshake → master).
     secret: Secret,
 }
 
 impl KeySchedule {
-    /// Starts the schedule at the Early Secret, `HKDF-Extract(0, 0)`: with no
-    /// PSK, RFC 8446 §7.1 has a string of `Hash.length` zeros in its place.
-    pub(crate) fn new(alg: HashAlg) -> Self {
-        let zeros = straumr_crypto::Zeroizing::new([0u8; MAX_SECRET]);
-        let n = alg.output_len();
-        let early = extract(alg, &[], &zeros[..n]);
-        KeySchedule { alg, secret: early }
-    }
-
-    /// The current Early Secret (only meaningful right after `new`).
-    #[cfg(test)]
-    pub(crate) fn early_secret(&self) -> Secret {
-        self.secret.clone()
+    /// Starts the schedule of a suite at the Early Secret.
+    pub(crate) fn new(suite: SupportedCipherSuite) -> Self {
+        let suite = suite.params();
+        KeySchedule {
+            aead: suite.aead,
+            secret: suite.hash.early_secret(),
+        }
     }
 
     /// Advances Early → Handshake Secret with the (EC)DHE shared secret.
     pub(crate) fn enter_handshake(&mut self, ecdhe: &[u8]) {
-        let derived = self.derive_for_next();
-        self.secret = extract(self.alg, derived.as_slice(), ecdhe);
+        self.secret = self.salt_for_next().extract(ecdhe);
     }
 
     /// Advances Handshake → Master Secret (extract with a zero IKM).
     pub(crate) fn enter_master(&mut self) {
-        let derived = self.derive_for_next();
-        let zeros = straumr_crypto::Zeroizing::new([0u8; MAX_SECRET]);
-        let n = self.alg.output_len();
-        self.secret = extract(self.alg, derived.as_slice(), &zeros[..n]);
+        self.secret = self.salt_for_next().extract_nothing();
     }
 
     /// `Derive-Secret(current, "derived", "")` - the chaining step between
     /// extracts.
-    fn derive_for_next(&self) -> Secret {
-        let empty = self.alg.hash(&[]);
-        derive_secret(
-            self.alg,
-            self.secret.as_slice(),
-            b"derived",
-            empty.as_slice(),
-        )
+    fn salt_for_next(&self) -> Secret {
+        let empty = with_secret!(&self.secret, |D, _secret| Secret::from(D::digest(&[])));
+        self.secret.derive(Label::DERIVED, Some(&empty))
+    }
+
+    fn traffic(&self, label: Label<'_>, transcript: &Secret) -> TrafficSecret {
+        TrafficSecret {
+            secret: self.secret.derive(label, Some(transcript)),
+            aead: self.aead,
+        }
     }
 
     /// `client_handshake_traffic_secret` from `Hash(CH..SH)`.
-    pub(crate) fn client_handshake_traffic_secret(&self, transcript: &[u8]) -> Secret {
-        derive_secret(
-            self.alg,
-            self.secret.as_slice(),
-            b"c hs traffic",
-            transcript,
-        )
+    pub(crate) fn client_handshake_traffic_secret(&self, transcript: &Secret) -> TrafficSecret {
+        self.traffic(Label::CLIENT_HANDSHAKE, transcript)
     }
 
     /// `server_handshake_traffic_secret` from `Hash(CH..SH)`.
-    pub(crate) fn server_handshake_traffic_secret(&self, transcript: &[u8]) -> Secret {
-        derive_secret(
-            self.alg,
-            self.secret.as_slice(),
-            b"s hs traffic",
-            transcript,
-        )
+    pub(crate) fn server_handshake_traffic_secret(&self, transcript: &Secret) -> TrafficSecret {
+        self.traffic(Label::SERVER_HANDSHAKE, transcript)
     }
 
     /// `client_application_traffic_secret_0` from `Hash(CH..server Finished)`.
-    pub(crate) fn client_application_traffic_secret(&self, transcript: &[u8]) -> Secret {
-        derive_secret(
-            self.alg,
-            self.secret.as_slice(),
-            b"c ap traffic",
-            transcript,
-        )
+    pub(crate) fn client_application_traffic_secret(&self, transcript: &Secret) -> TrafficSecret {
+        self.traffic(Label::CLIENT_APPLICATION, transcript)
     }
 
     /// `server_application_traffic_secret_0` from `Hash(CH..server Finished)`.
-    pub(crate) fn server_application_traffic_secret(&self, transcript: &[u8]) -> Secret {
-        derive_secret(
-            self.alg,
-            self.secret.as_slice(),
-            b"s ap traffic",
-            transcript,
-        )
+    pub(crate) fn server_application_traffic_secret(&self, transcript: &Secret) -> TrafficSecret {
+        self.traffic(Label::SERVER_APPLICATION, transcript)
     }
 
     /// `exporter_master_secret` from `Hash(CH..server Finished)` - the seed
     /// for the application-layer [`tls_exporter`] (RFC 8446 §7.5).
-    pub(crate) fn exporter_master_secret(&self, transcript: &[u8]) -> Secret {
-        derive_secret(self.alg, self.secret.as_slice(), b"exp master", transcript)
+    pub(crate) fn exporter_master_secret(&self, transcript: &Secret) -> Secret {
+        self.secret.derive(Label::EXPORTER_MASTER, Some(transcript))
     }
 }
 
@@ -309,103 +457,36 @@ impl KeySchedule {
 /// from `exporter_master_secret`. Two-step HKDF: first an intermediate
 /// `Secret_export`, then the caller-controlled output.
 ///
-/// `out` and `label` are caller-supplied, so both bounds the wire format
-/// imposes are checked here rather than left to the encoder:
+/// `out` and `label` are caller-supplied, so both bounds of the wire format are checked here:
 ///
-/// * `out.len()` must fit HKDF-Expand's `255 * HashLen` ceiling and
-///   `HkdfLabel.length`'s `u16` (the underlying `hkdf_expand` panics past
-///   the first; `expand_label` past the second);
-/// * A nonempty label must leave room for the `"tls13 "` prefix inside
-///   `HkdfLabel.label`'s `u8` length - a longer label used to be truncated
-///   silently by an `as u8` cast, producing a keystream that disagrees with
-///   the peer's for no visible reason.
+/// * `out.len()` must fit HKDF-Expand's `255 * HashLen` ceiling, which is below what
+///   `HkdfLabel.length` can say;
+/// * a nonempty label must leave room for the `"tls13 "` prefix inside
+///   `HkdfLabel.label`'s `u8` length.
 ///
 /// Either violation returns [`Error::Exporter`] with nothing
-/// written.
+/// written. The length comes first.
 pub(crate) fn tls_exporter(
-    alg: HashAlg,
     exporter_master_secret: &Secret,
     label: &[u8],
     context: &[u8],
     out: &mut [u8],
 ) -> Result<(), Error> {
-    if out.len() > 255 * alg.output_len() || out.len() > u16::MAX as usize {
-        return Err(Error::Exporter(crate::tls::ExporterFault::OutputLength));
+    const TOO_LONG: Error = Error::Exporter(ExporterFault::OutputLength);
+    let length = u16::try_from(out.len()).map_err(|_| TOO_LONG)?;
+    if out.len() > 255 * usize::from(exporter_master_secret.len()) {
+        return Err(TOO_LONG);
     }
-    // RFC 8446 §7.1 counts the protocol prefix in opaque label<7..255>.
-    if !(7..=255).contains(&(LABEL_PREFIX.len() + label.len())) {
-        return Err(Error::Exporter(crate::tls::ExporterFault::LabelLength));
-    }
-    let empty_hash = alg.hash(&[]);
-    // Secret_export = HKDF-Expand-Label(EMS, label, Hash(""), Hash.length)
-    let mut export = straumr_crypto::Zeroizing::new([0u8; MAX_SECRET]);
-    let n = alg.output_len();
-    expand_label_dyn(
-        alg,
-        exporter_master_secret.as_slice(),
-        label,
-        empty_hash.as_slice(),
-        &mut export[..n],
-    );
-    // Output = HKDF-Expand-Label(Secret_export, "exporter", Hash(context), L)
-    let ctx_hash = alg.hash(context);
-    expand_label_dyn(alg, &export[..n], b"exporter", ctx_hash.as_slice(), out);
-    Ok(())
-}
-
-/// Derives `application_traffic_secret_{N+1}` from the previous-generation
-/// traffic secret (RFC 8446 §7.2): `HKDF-Expand-Label(prev, "traffic upd",
-/// "", Hash.length)`. Used by `KeyUpdate` re-keying.
-pub(crate) fn next_traffic_secret(alg: HashAlg, prev: &Secret) -> Secret {
-    let mut next = straumr_crypto::Zeroizing::new([0u8; MAX_SECRET]);
-    let n = alg.output_len();
-    expand_label_dyn(alg, prev.as_slice(), b"traffic upd", &[], &mut next[..n]);
-    Secret::new(&next[..n])
-}
-
-/// Derives the AEAD write key and IV from a traffic secret (RFC 8446 §7.3).
-pub(crate) fn traffic_key_iv(alg: HashAlg, secret: &Secret, aead: AeadAlg) -> (AeadKey, [u8; 12]) {
-    let mut key = AeadKey::zeroed(aead.algorithm());
-    expand_label_dyn(alg, secret.as_slice(), b"key", &[], key.bytes_mut());
-    let mut iv = [0u8; 12];
-    expand_label_dyn(alg, secret.as_slice(), b"iv", &[], &mut iv);
-    (key, iv)
-}
-
-/// The `finished_key` for a traffic secret (RFC 8446 §4.4.4).
-pub(crate) fn finished_key(alg: HashAlg, secret: &Secret) -> Secret {
-    let mut out = straumr_crypto::Zeroizing::new([0u8; MAX_SECRET]);
-    let n = alg.output_len();
-    expand_label_dyn(alg, secret.as_slice(), b"finished", &[], &mut out[..n]);
-    Secret::new(&out[..n])
-}
-
-/// The Finished message `verify_data`:
-/// `HMAC(finished_key, Transcript-Hash(handshake))` (RFC 8446 §4.4.4).
-pub(crate) fn finished_verify_data(
-    alg: HashAlg,
-    traffic_secret: &Secret,
-    transcript_hash: &[u8],
-) -> Secret {
-    let fk = finished_key(alg, traffic_secret);
-    alg.hmac(fk.as_slice(), transcript_hash)
-}
-
-/// Verifies a TLS 1.3 Finished MAC using the handshake traffic secret.
-pub(crate) fn verify_finished(
-    alg: HashAlg,
-    traffic_secret: &Secret,
-    transcript_hash: &[u8],
-    presented: &[u8],
-) -> Result<(), Error> {
-    use straumr_crypto::ct::ConstantTimeEq;
-
-    let expected = finished_verify_data(alg, traffic_secret, transcript_hash);
-    if expected.as_slice().ct_eq(presented).declassify() {
-        Ok(())
-    } else {
-        Err(Error::FinishedInvalid)
-    }
+    let label = Label::checked(label).ok_or(Error::Exporter(ExporterFault::LabelLength))?;
+    with_secret!(exporter_master_secret, |D, secret| {
+        // Secret_export = HKDF-Expand-Label(EMS, label, Hash(""), Hash.length)
+        let nothing = Secret::from(D::digest(&[]));
+        let export = expand_label::<D, { D::OUTPUT_LEN }>(secret, label, Some(&nothing));
+        // Output = HKDF-Expand-Label(Secret_export, "exporter", Hash(context), L)
+        let context = Secret::from(D::digest(context));
+        let info = Label::EXPORTER.info(length.to_be_bytes(), Some(&context));
+        try_hkdf_expand::<D>(&Prk::from_output(export), &info, out).map_err(|_| TOO_LONG)
+    })
 }
 
 #[cfg(test)]
@@ -417,28 +498,21 @@ mod tests {
     #[test]
     fn finished_rejects_wrong_contents_and_length() {
         for alg in [HashAlg::Sha256, HashAlg::Sha384] {
-            let traffic_secret = alg.hash(b"handshake traffic");
+            let secret = alg.hash(b"handshake traffic");
+            let traffic_secret = TrafficSecret::of(AeadAlg::Aes128Gcm, secret);
             let transcript = alg.hash(b"handshake transcript");
-            let transcript = transcript.as_slice();
-            let expected = finished_verify_data(alg, &traffic_secret, transcript);
+            let expected = traffic_secret.finished_verify_data(&transcript);
             let expected = expected.as_slice();
+            assert_eq!(expected.len(), alg.output_len());
 
-            assert!(verify_finished(alg, &traffic_secret, transcript, expected).is_ok());
-            assert!(matches!(
-                verify_finished(
-                    alg,
-                    &traffic_secret,
-                    transcript,
-                    &expected[..expected.len() - 1]
-                ),
-                Err(Error::FinishedInvalid)
-            ));
+            let verify = |presented: &[u8]| traffic_secret.verify_finished(&transcript, presented);
+            assert_eq!(verify(expected), Ok(()));
+            for wrong in [&expected[..expected.len() - 1], &[]] {
+                assert_eq!(verify(wrong), Err(Error::FinishedInvalid));
+            }
             let mut altered = expected.to_vec();
             altered[0] ^= 1;
-            assert!(matches!(
-                verify_finished(alg, &traffic_secret, transcript, &altered),
-                Err(Error::FinishedInvalid)
-            ));
+            assert_eq!(verify(&altered), Err(Error::FinishedInvalid));
         }
     }
 
@@ -446,17 +520,17 @@ mod tests {
     // TLS_AES_128_GCM_SHA256).
     #[test]
     fn rfc8448_key_schedule() {
-        let alg = HashAlg::Sha256;
         let ecdhe =
             from_hex::<32>("8bd4054fb55b9d63fdfbacf9f04b9f0d35e6d63f537563efd46272900f89492d");
-        let transcript_ch_sh =
-            from_hex::<32>("860c06edc07858ee8e78f0e7428c58edd6b43f2ca3e6e95f02ed063cf0e1cad8");
+        let transcript_ch_sh = Secret::from(from_hex::<32>(
+            "860c06edc07858ee8e78f0e7428c58edd6b43f2ca3e6e95f02ed063cf0e1cad8",
+        ));
 
-        let mut ks = KeySchedule::new(alg);
+        let mut ks = KeySchedule::new(SupportedCipherSuite::Aes128GcmSha256);
 
         // Early Secret.
         assert_eq!(
-            ks.early_secret().as_slice(),
+            ks.secret.as_slice(),
             &from_hex::<32>("33ad0a1c607ec03b09e6cd9893680ce210adf300aa1f2660e1b22e10f170f92a")[..]
         );
 
@@ -480,25 +554,25 @@ mod tests {
         );
 
         // Server handshake key/iv (AES-128 → 16-byte key).
-        let (mut skey, siv) = traffic_key_iv(alg, &shts, AeadAlg::Aes128Gcm);
+        let (mut skey, siv) = shts.key_iv();
         assert_eq!(skey.algorithm(), AeadAlgorithm::Aes128Gcm);
         assert_eq!(
             skey.bytes_mut(),
             from_hex::<16>("3fce516009c21727d0f2e4e86ee403bc")
         );
-        assert_eq!(siv, from_hex::<12>("5d313eb2671276ee13000b30"));
+        assert_eq!(*siv, from_hex::<12>("5d313eb2671276ee13000b30"));
 
         // Client handshake key/iv.
-        let (mut ckey, civ) = traffic_key_iv(alg, &chts, AeadAlg::Aes128Gcm);
+        let (mut ckey, civ) = chts.key_iv();
         assert_eq!(ckey.algorithm(), AeadAlgorithm::Aes128Gcm);
         assert_eq!(
             ckey.bytes_mut(),
             from_hex::<16>("dbfaa693d1762c5b666af5d950258d01")
         );
-        assert_eq!(civ, from_hex::<12>("5bd3c71b836e0b76bb73265f"));
+        assert_eq!(*civ, from_hex::<12>("5bd3c71b836e0b76bb73265f"));
 
         // Server finished_key.
-        let sfin = finished_key(alg, &shts);
+        let sfin = shts.finished_key();
         assert_eq!(
             sfin.as_slice(),
             &from_hex::<32>("008d3b66f816ea559f96b537e885c31fc068bf492c652f01f288a1d8cdc19fc8")[..]
@@ -520,38 +594,38 @@ mod tests {
     #[test]
     fn tls_exporter_rejects_out_of_range_output_and_label() {
         for alg in [HashAlg::Sha256, HashAlg::Sha384] {
-            let ems = Secret::new(&alloc::vec![0x42u8; alg.output_len()]);
+            let ems = alg.hash(b"exporter master");
             let hash_len = alg.output_len();
 
             // Largest legal output still works.
             let mut ok = alloc::vec![0u8; 255 * hash_len];
-            assert!(tls_exporter(alg, &ems, b"EXPORTER-test", b"ctx", &mut ok).is_ok());
+            assert!(tls_exporter(&ems, b"EXPORTER-test", b"ctx", &mut ok).is_ok());
             assert!(ok.iter().any(|b| *b != 0));
 
             // One byte past the HKDF ceiling.
             let mut too_long = alloc::vec![0u8; 255 * hash_len + 1];
             assert!(matches!(
-                tls_exporter(alg, &ems, b"EXPORTER-test", b"ctx", &mut too_long),
-                Err(Error::Exporter(crate::tls::ExporterFault::OutputLength))
+                tls_exporter(&ems, b"EXPORTER-test", b"ctx", &mut too_long),
+                Err(Error::Exporter(ExporterFault::OutputLength))
             ));
             assert!(too_long.iter().all(|b| *b == 0), "nothing may be written");
 
             // The six-byte prefix leaves room for 1 to 249 caller bytes.
             let mut out = [0u8; 32];
             assert_eq!(
-                tls_exporter(alg, &ems, b"", b"ctx", &mut out),
-                Err(Error::Exporter(crate::tls::ExporterFault::LabelLength))
+                tls_exporter(&ems, b"", b"ctx", &mut out),
+                Err(Error::Exporter(ExporterFault::LabelLength))
             );
             assert_eq!(out, [0; 32]);
-            assert!(tls_exporter(alg, &ems, b"x", b"", &mut out).is_ok());
-            assert!(tls_exporter(alg, &ems, &alloc::vec![b'x'; 249], b"", &mut out).is_ok());
+            assert!(tls_exporter(&ems, b"x", b"", &mut out).is_ok());
+            assert!(tls_exporter(&ems, &alloc::vec![b'x'; 249], b"", &mut out).is_ok());
             assert!(matches!(
-                tls_exporter(alg, &ems, &alloc::vec![b'x'; 250], b"", &mut out),
-                Err(Error::Exporter(crate::tls::ExporterFault::LabelLength))
+                tls_exporter(&ems, &alloc::vec![b'x'; 250], b"", &mut out),
+                Err(Error::Exporter(ExporterFault::LabelLength))
             ));
             assert_eq!(
-                tls_exporter(alg, &ems, b"", b"", &mut too_long),
-                Err(Error::Exporter(crate::tls::ExporterFault::OutputLength))
+                tls_exporter(&ems, b"", b"", &mut too_long),
+                Err(Error::Exporter(ExporterFault::OutputLength))
             );
             assert!(too_long.iter().all(|&b| b == 0));
         }

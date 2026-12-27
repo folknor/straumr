@@ -1,7 +1,7 @@
 # straumr-base
 
-What every crate of the straumr networking stack does with errors, panics and locks, and how
-it wipes memory, with no dependencies. `unsafe` code is in the wiping alone. The crate opens
+What every crate of the straumr networking stack does with errors, panics and locks, how it
+wipes memory, and its Base64 and calendar, with no dependencies. `unsafe` code is in the wiping alone. The crate opens
 nothing, reports nothing and starts nothing.
 
 An application needs this crate itself for one thing only: to give the errors of a TLS of its own
@@ -38,9 +38,13 @@ release:
   things none is left out because another one panicked. It also wraps the waker of a task for code
   that would not outlive its panic.
 - `Lock` and `Signal` are a mutex and a condition variable that a panic elsewhere does not turn
-  into a panic here.
+  into a panic here. `Ranked` is a mutex with a place in the order in which locks are taken. In a
+  build with debug assertions, a lock that is taken out of order ends the process with a message
+  on standard error, and so does code of others that would run with one held.
 - `wipe` overwrites memory with zeros by stores that the compiler cannot leave out.
   `straumr-crypto` has the types for secrets on top of it.
+- `base64` writes Base64 into whatever the caller has for it, and reads the canonical form alone.
+- `calendar` turns a date into days since 1970 and back, and knows which dates exist.
 
 ## License
 

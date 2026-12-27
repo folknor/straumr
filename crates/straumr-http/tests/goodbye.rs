@@ -100,7 +100,7 @@ fn an_expired_connection_says_goodbye_over_tls() {
                 max_per_host: NonZeroUsize::MIN,
             }),
             // Nor does anything else happen on it meanwhile.
-            ping_interval: None,
+            ping_interval: NonZeroDuration::MAX,
             clock: Some(clock.handle()),
             ..Config::default()
         });

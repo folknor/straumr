@@ -3,9 +3,7 @@ use crate::der::{self, PemLabel};
 use crate::hash::{HashId, Sha256};
 use crate::keys::{AnyPublicKey, PublicKeyError};
 use crate::rng::{CryptoRng, OsRng, RngCore};
-use crate::rsa::{
-    BoxedRsaPrivateKey, BoxedRsaPublicKey, Error, Mgf1Scheme, PssSalt, PssSpec, RsaPolicy,
-};
+use crate::rsa::{Error, Mgf1Scheme, PssSalt, PssSpec, RsaPolicy, RsaPrivateKey, RsaPublicKey};
 use alloc::vec::Vec;
 
 /// JOSE PS256: SHA-256, MGF1-SHA256 and a 32-byte salt.
@@ -25,16 +23,16 @@ const POLICY: RsaPolicy = RsaPolicy {
 /// stricter limits read the key under an [`RsaPolicy`] of your own and pass it to
 /// [`new`](Self::new).
 #[derive(Debug)]
-pub struct Ps256Signer(BoxedRsaPrivateKey);
+pub struct Ps256Signer(RsaPrivateKey);
 
 impl Ps256Signer {
     /// Signs with `key`, however it was read or made.
     ///
     /// Checks the size of the modulus and the public exponent. The private parts fit
-    /// together in any [`BoxedRsaPrivateKey`], but nobody tests its factors for being
+    /// together in any [`RsaPrivateKey`], but nobody tests its factors for being
     /// prime. A signature that comes out wrong because of that is not returned:
-    /// signing fails with [`Error::InvalidKey`].
-    pub fn new(key: BoxedRsaPrivateKey) -> Result<Self, Error> {
+    /// signing fails with [`Error::SelfCheck`].
+    pub fn new(key: RsaPrivateKey) -> Result<Self, Error> {
         key.check_public_policy(&POLICY)?;
         Ok(Self(key))
     }
@@ -46,8 +44,8 @@ impl Ps256Signer {
         let read = |pem| -> Result<_, der::Error> {
             let block = der::only_private_key(pem)?;
             let read = match block.known() {
-                Some(PemLabel::PrivateKey) => BoxedRsaPrivateKey::from_pkcs8_der_with_policy,
-                Some(PemLabel::RsaPrivateKey) => BoxedRsaPrivateKey::from_pkcs1_der_with_policy,
+                Some(PemLabel::PrivateKey) => RsaPrivateKey::from_pkcs8_der_with_policy,
+                Some(PemLabel::RsaPrivateKey) => RsaPrivateKey::from_pkcs1_der_with_policy,
                 _ => return Err(block.unwanted().into()),
             };
             Ok((read, block.decode_secret()?))
@@ -58,12 +56,12 @@ impl Ps256Signer {
 
     /// Load unencrypted PKCS#8 DER, as [`from_pem`](Self::from_pem).
     pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, Error> {
-        BoxedRsaPrivateKey::from_pkcs8_der_with_policy(der, &POLICY).map(Self)
+        RsaPrivateKey::from_pkcs8_der_with_policy(der, &POLICY).map(Self)
     }
 
     /// The public half. As an [`AnyPublicKey::Rsa`] it can be compared with the key of a
     /// certificate.
-    pub fn public_key(&self) -> BoxedRsaPublicKey {
+    pub fn public_key(&self) -> RsaPublicKey {
         self.0.public_key().clone()
     }
 
@@ -87,7 +85,7 @@ impl Ps256Signer {
 
 /// Verifies JOSE PS256 signatures, as [`Ps256Signer`] makes them, under one key.
 #[derive(Clone, Debug)]
-pub struct Ps256Verifier(BoxedRsaPublicKey);
+pub struct Ps256Verifier(RsaPublicKey);
 
 impl Ps256Verifier {
     /// Verifies under `key`, such as that of a certificate. Whether to trust it, and for
@@ -127,9 +125,9 @@ mod tests {
         p384_key, rsa_key_with_a_composite_factor, rsa_test_key_a, rsa_test_key_b,
     };
 
-    fn small() -> BoxedRsaPrivateKey {
+    fn small() -> RsaPrivateKey {
         let pem = include_str!("../testdata/rsa512_selfsigned_key.pem");
-        BoxedRsaPrivateKey::from_pkcs8_pem_with_policy(pem, &RsaPolicy::LEGACY).unwrap()
+        RsaPrivateKey::from_pkcs8_pem_with_policy(pem, &RsaPolicy::LEGACY).unwrap()
     }
 
     #[test]
@@ -145,7 +143,7 @@ mod tests {
         assert_eq!(Ps256Signer::new(open).err(), Some(Error::Exponent));
         // That a factor is not prime is found out by signing.
         let composite = Ps256Signer::new(rsa_key_with_a_composite_factor()).unwrap();
-        assert_eq!(composite.sign(b"m"), Err(Error::InvalidKey));
+        assert_eq!(composite.sign(b"m"), Err(Error::SelfCheck));
         assert_eq!(
             Ps256Signer::new(good.clone())
                 .unwrap()
@@ -247,10 +245,7 @@ mod tests {
     fn debug_shows_no_key() {
         let signer = Ps256Signer::new(rsa_test_key_a()).unwrap();
         let shown = alloc::format!("{signer:?}");
-        assert!(
-            shown.starts_with("Ps256Signer(BoxedRsaPrivateKey {"),
-            "{shown}"
-        );
+        assert!(shown.starts_with("Ps256Signer(RsaPrivateKey {"), "{shown}");
         for limb in signer.0.private_exponent().as_limbs() {
             assert!(!shown.contains(&alloc::format!("{limb}")), "{shown}");
         }

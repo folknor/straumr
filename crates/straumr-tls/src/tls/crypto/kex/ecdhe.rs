@@ -5,8 +5,8 @@ use crate::tls::codec::NamedGroup;
 use crate::tls::{Error, HandshakeMessage, InternalFault, KeyShareRule, ProtocolFault};
 use alloc::{boxed::Box, vec::Vec};
 use straumr_crypto::Zeroizing;
-use straumr_crypto::ec::x25519::{X25519PrivateKey, X25519PublicKey};
-use straumr_crypto::ec::{BoxedEcPublicKey, BoxedEcdhPrivateKey, CurveId};
+use straumr_crypto::ec::{CurveId, EcPublicKey, EcdhPrivateKey};
+use straumr_crypto::ec::{X25519PrivateKey, X25519PublicKey};
 use straumr_crypto::rng::{CryptoRng, RngCore};
 
 /// What an exchange, or the classical half of a hybrid, is done over.
@@ -32,7 +32,7 @@ impl Curve {
 /// X25519 is boxed for it, and those of the NIST curves have an allocation of their own.
 pub(crate) enum EcdheKey {
     X25519(Box<X25519PrivateKey>),
-    Nist(BoxedEcdhPrivateKey),
+    Nist(EcdhPrivateKey),
 }
 
 impl EcdheKey {
@@ -44,7 +44,7 @@ impl EcdheKey {
             Curve::X25519 => {
                 X25519PrivateKey::try_generate(rng).map(|key| Self::X25519(Box::new(key)))
             }
-            Curve::Nist(curve) => BoxedEcdhPrivateKey::try_generate(curve, rng).map(Self::Nist),
+            Curve::Nist(curve) => EcdhPrivateKey::try_generate(curve, rng).map(Self::Nist),
         }
         .map_err(Error::Entropy)
     }
@@ -91,8 +91,8 @@ impl EcdheKey {
                 if peer[0] != 0x04 {
                     return Err(refuse(KeyShareRule::Form).into());
                 }
-                let peer = BoxedEcPublicKey::from_sec1(curve, peer)
-                    .map_err(|_| refuse(KeyShareRule::Point))?;
+                let peer =
+                    EcPublicKey::from_sec1(curve, peer).map_err(|_| refuse(KeyShareRule::Point))?;
                 // Fails for a point of another curve alone, and this one was read for ours. The
                 // identity cannot come out of a point on a curve of prime order and a scalar in
                 // `[1, n-1]`.
@@ -161,7 +161,7 @@ mod tests {
                     share[0] = 2 | (share[length - 1] & 1);
                     share.truncate(1 + field);
                 });
-                assert!(BoxedEcPublicKey::from_sec1(id, &compressed).is_ok());
+                assert!(EcPublicKey::from_sec1(id, &compressed).is_ok());
                 bad.extend([
                     // The length comes first.
                     (compressed, KeyShareRule::Length),

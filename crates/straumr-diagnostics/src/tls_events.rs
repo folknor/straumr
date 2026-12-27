@@ -1,0 +1,139 @@
+use crate::CertificateFault;
+
+/// The side of a TLS connection that a configuration is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlsRole {
+    Client,
+    Server,
+}
+
+/// A revocation list that a search had.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlsCrl {
+    /// One of the application's, by its place in `CrlStore::iter` of the store that the search
+    /// had. That is the store of the configuration, or of the `CertificatePolicy` that a
+    /// verifier asked.
+    Configured(usize),
+    /// The one that the server sent.
+    Stapled,
+}
+
+/// What the system said about a server, after everything that the configuration allows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TlsSystemVerdict {
+    /// It trusts the server by itself.
+    Trusted,
+    /// It accepted a path to an extra root that the application had supplied.
+    ExtraRoot,
+    /// The error of the SSL policy and the status bits of the path.
+    WindowsRefused { policy: u32, status: u32 },
+    /// The code of the error, if there was one.
+    MacOsRefused { code: Option<i64> },
+}
+
+/// Which limit on the threads for verifiers that block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TlsVerifierLimit {
+    /// On those at work for handshakes that were given up, as when a verifier hangs.
+    Abandoned,
+    /// On all that are at work, for whomever.
+    AtOnce,
+}
+
+/// Why a peer certificate could not be used as a path candidate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CertificateRejection {
+    RejectedIssuer,
+    /// It cannot be read, for this rule.
+    Malformed(CertificateFault),
+    InvalidSerial,
+    DisallowedKey,
+    /// An issuer has a P-256 key, and the issuer policy does not accept that.
+    P256Issuer,
+    UnsupportedCritical,
+    NotCa,
+    /// The rejected keyUsage BIT STRING position (RFC 5280 section 4.2.1.3).
+    KeyUsage(u8),
+    Purpose,
+    CaExtensionOnLeaf,
+    ExactAnchorRequired,
+    PathLen,
+    MissingHost,
+    UnsupportedNameForm,
+    DnsConstraint,
+    IpConstraint,
+    EmailConstraint,
+    UriConstraint,
+    DirectoryConstraint,
+    Policy,
+    PathDepthLimit,
+    Distrusted,
+    RevocationUndetermined,
+    UnsupportedAlgorithm,
+    DisallowedAlgorithm,
+    InvalidSignature,
+    Expired,
+    /// An OCSP response stapled on the certificate does not vouch for it.
+    OcspResponse,
+    Revoked,
+    UnknownIssuer,
+    SelfSigned,
+    CertificateCountLimit,
+    CertificateSizeLimit,
+    ChainSizeLimit,
+    ExpansionLimit,
+    SignatureLimit,
+    ClosureLimit,
+    ComparisonLimit,
+    /// Issued for another name than the one asked for.
+    NameMismatch,
+    /// No certificate was sent.
+    Missing,
+    /// A stapled CRL that cannot be read.
+    StapledCrl,
+    /// A verifier outside the built-in one refused, and gave no closer reason.
+    Verifier,
+}
+
+/// Why a candidate revocation list was skipped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CrlRejection {
+    InvalidAlgorithm,
+    UnsupportedAlgorithm,
+    DisallowedAlgorithm,
+    MissingOrInvalidNumber,
+    OutsideValidity,
+    InvalidSignature,
+    /// It does not revoke the certificate, and without a `nextUpdate` it does
+    /// not vouch for it either.
+    MissingNextUpdate,
+}
+
+/// Why a stapled OCSP response established no status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StapleRejection {
+    /// What it takes of the certificate it came with, or of that one's issuer, cannot be read
+    /// or used.
+    Certificate,
+    /// The response is malformed, or has something that is not supported.
+    Unreadable,
+    /// The responder gave an error in place of a status.
+    Unsuccessful,
+    /// Nobody known is the signer it names, or that one may not sign it.
+    Signer,
+    /// A signature is of an algorithm, or by a key, that is not supported or not permitted.
+    Algorithm,
+    /// The signature of the response does not verify.
+    Signature,
+    /// None of its entries is known to be about the certificate.
+    NoMatchingEntry,
+    /// It is out of date, or not valid yet.
+    NotCurrent,
+    /// It is authentic, and the responder does not know the certificate.
+    StatusUnknown,
+}

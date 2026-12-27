@@ -1,0 +1,291 @@
+//! What the end of an attempt, or of its turn, allows and says. Nothing here knows a clock or a
+//! lock, or acts on the answer.
+//!
+//! Two questions are asked of the same [`Standing`], and neither answer follows from the other.
+//! A proxy whose TLS broke off after its first byte is held to be down, and no other route may be
+//! tried. One that this host has no route to is passed over, and nothing is held against it.
+use crate::{Error, socket::DialError};
+use std::time::Duration;
+
+/// How far the proxy had come. It only ever goes forward: across cancellation, reconnects and
+/// retries of SOCKS addresses.
+///
+/// `TlsAnswered` is of proxies with TLS and `ProxyReady` of those without, so an attempt has one
+/// of them at most. A proxy with TLS is `Answered` once that is there. If it became `ProxyReady`,
+/// its first byte would be forgotten, and with it that no other route may be tried.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, PartialOrd, Ord)]
+pub(super) enum Reach {
+    #[default]
+    NotStarted,
+    Dialing,
+    /// A byte came from the proxy, and its TLS is not there yet.
+    TlsAnswered,
+    /// It took the connection. It need not have said anything.
+    ProxyReady,
+    Answered,
+}
+
+/// What an attempt was waiting on when its time ran out. Unlike `Reach`, this
+/// goes back and forth: a reconnect prepares its TLS session again after an
+/// answer. A deadline that ends a wait on this side (a login permit, a login
+/// provider, loading the TLS roots) says nothing about whether the proxy
+/// can be reached, so it never lets the next route be tried.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Phase {
+    Local,
+    /// Addresses of the peer, of which some were never tried. The next route
+    /// can be tried, but one of the others might have answered.
+    PartialDial,
+    Network,
+}
+
+/// What an attempt says against its proxy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Evidence {
+    Nothing,
+    /// The proxy could not be reached.
+    Failed,
+    /// The proxy itself did not answer for so long.
+    Silent(Duration),
+    /// It took the connection, and then nothing came in answer to the request for so
+    /// long. Any proxy is silent while it waits for an origin that is.
+    Unanswered(Duration),
+}
+
+/// What there is to know of an attempt beside its error, at the moment that is judged.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Standing {
+    pub reach: Reach,
+    /// The proxy has refused another address of the origin.
+    pub refused: bool,
+    /// What was waited on. It counts only for a timeout, as `waited` does: every other error
+    /// names its own cause.
+    pub phase: Phase,
+    /// For how long.
+    pub waited: Duration,
+}
+
+impl Standing {
+    /// Whether the next route may be tried after this.
+    ///
+    /// Only if the proxy never sent a byte: it could not be reached, there is no route to it, the
+    /// connection ended or failed before the first byte, also under its TLS, or it was silent. An
+    /// answer of any kind is final, a refusal or a malformed one too, and so is whatever failed
+    /// on this side: a socket, the setup of TLS, or time that went on a wait for something here.
+    pub fn leaves_next(&self, error: &Error) -> bool {
+        let here = is_timeout(error) && self.phase == Phase::Local;
+        error.unreachable()
+            && !self.refused
+            && !here
+            && !matches!(self.reach, Reach::TlsAnswered | Reach::Answered)
+    }
+
+    /// What this says against the proxy, for an attempt that had one.
+    ///
+    /// It is down if it could not be reached or was silent for long enough while it was dialled,
+    /// before its TLS was there, or before SOCKS 5 had greeted. It is not for want of a route from
+    /// this host, nor if some of its addresses were never tried.
+    ///
+    /// Once an `http`, `socks4` or `socks4a` proxy has taken the connection, its silence can be
+    /// that of the origin, and counts for that target alone. If it closes without a word then, it
+    /// is not held to be silent, however long that took: it can be its way to refuse this target.
+    pub fn evidence(&self, error: &Error) -> Evidence {
+        let no_route = matches!(
+            error,
+            Error::Dial {
+                source: DialError::NoRoute(_),
+                ..
+            }
+        );
+        if !error.unreachable() || no_route {
+            return Evidence::Nothing;
+        }
+        let timeout = is_timeout(error);
+        match self.reach {
+            Reach::Dialing | Reach::TlsAnswered if !timeout => Evidence::Failed,
+            _ if !timeout || self.phase != Phase::Network => Evidence::Nothing,
+            Reach::Dialing | Reach::TlsAnswered => Evidence::Silent(self.waited),
+            Reach::ProxyReady => Evidence::Unanswered(self.waited),
+            Reach::NotStarted | Reach::Answered => Evidence::Nothing,
+        }
+    }
+}
+
+fn is_timeout(error: &Error) -> bool {
+    matches!(error, Error::Timeout { .. })
+}
+
+/// The error to report for an attempt. That the proxy has refused another address of the origin is
+/// worth more than its silence after that.
+pub(super) fn told(error: Error, refusal: Option<Error>) -> Error {
+    refusal.filter(|_| error.unreachable()).unwrap_or(error)
+}
+
+#[cfg(test)]
+pub(super) mod cases {
+    use super::*;
+    use crate::{ConnectStep, DialStep, DialTarget, TimeLimit};
+    use straumr_http::SocksReply;
+
+    pub const WAITED: Duration = Duration::from_millis(700);
+    pub fn timed_out() -> Error {
+        Error::Timeout {
+            step: ConnectStep::Handshake,
+            limit: TimeLimit::Connector,
+            shared_out: false,
+        }
+    }
+    pub fn failed_dial(target: DialTarget, source: DialError) -> Error {
+        Error::Dial {
+            target,
+            step: DialStep::Connect,
+            source,
+        }
+    }
+    pub fn proxy_dial(source: DialError) -> Error {
+        failed_dial(DialTarget::Proxy, source)
+    }
+    pub fn origin_dial(source: DialError) -> Error {
+        failed_dial(DialTarget::Origin, source)
+    }
+    pub fn socks(code: u8) -> Error {
+        Error::Socks(SocksReply::V5(code.into()))
+    }
+    pub fn at(reach: Reach, phase: Phase) -> Standing {
+        Standing {
+            reach,
+            refused: false,
+            phase,
+            waited: WAITED,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cases::*, *};
+    use std::io;
+
+    const REACHES: [Reach; 5] = [
+        Reach::NotStarted,
+        Reach::Dialing,
+        Reach::TlsAnswered,
+        Reach::ProxyReady,
+        Reach::Answered,
+    ];
+
+    #[test]
+    fn the_next_route_and_the_evidence_have_distinct_thresholds() {
+        use Evidence::{Failed, Nothing, Silent, Unanswered};
+        use Reach::*;
+        for (reach, next, silence, closed) in [
+            (NotStarted, true, Nothing, Nothing),
+            (Dialing, true, Silent(WAITED), Failed),
+            (TlsAnswered, false, Silent(WAITED), Failed),
+            (ProxyReady, true, Unanswered(WAITED), Nothing),
+            (Answered, false, Nothing, Nothing),
+        ] {
+            let standing = at(reach, Phase::Network);
+            for error in [timed_out(), Error::Closed] {
+                assert_eq!(standing.leaves_next(&error), next, "{reach:?}");
+            }
+            assert_eq!(standing.evidence(&timed_out()), silence);
+            assert_eq!(standing.evidence(&Error::Closed), closed);
+            let refused = Error::AuthenticationRejected { remembered: false };
+            assert_eq!(standing.evidence(&refused), Nothing);
+            assert!(!standing.leaves_next(&refused));
+        }
+    }
+
+    /// A deadline that ended a wait on this side is final and leaves the
+    /// proxy's health alone, at every stage. The phase is the timeout's only: an
+    /// error that names its own cause is judged by it.
+    #[test]
+    fn a_local_wait_that_times_out_is_final() {
+        for reach in REACHES {
+            let standing = at(reach, Phase::Local);
+            assert!(!standing.leaves_next(&timed_out()));
+            assert_eq!(standing.evidence(&timed_out()), Evidence::Nothing);
+            let network = at(reach, Phase::Network);
+            let closed = |standing: Standing| {
+                let error = Error::Closed;
+                (standing.leaves_next(&error), standing.evidence(&error))
+            };
+            assert_eq!(closed(standing), closed(network));
+        }
+    }
+
+    /// Whatever comes after a refusal, no other route is tried, and the refusal is told unless
+    /// the proxy has said something else since.
+    #[test]
+    fn a_refusal_outlasts_the_silence_after_it() {
+        for reach in REACHES {
+            for phase in [Phase::Local, Phase::PartialDial, Phase::Network] {
+                let standing = Standing {
+                    refused: true,
+                    ..at(reach, phase)
+                };
+                assert!(!standing.leaves_next(&timed_out()));
+                assert!(!standing.leaves_next(&Error::Closed));
+            }
+        }
+        let no_route = proxy_dial(DialError::NoRoute(io::ErrorKind::Other.into()));
+        for silence in [timed_out(), Error::Closed, no_route] {
+            let error = told(silence, Some(socks(3)));
+            assert!(matches!(error, Error::Socks(reply) if reply.code() == 3));
+        }
+        let error = told(socks(5), Some(socks(3)));
+        assert!(matches!(error, Error::Socks(reply) if reply.code() == 5));
+        assert!(matches!(told(Error::Closed, None), Error::Closed));
+    }
+
+    /// A failure to dial on this side is final, on a direct route too. A
+    /// proxy this host has no route to is passed over, not marked down, and
+    /// what an earlier connection to it heard still counts.
+    #[test]
+    fn dial_failures_route_by_whose_they_are() {
+        let io = || io::Error::from(io::ErrorKind::Other);
+        for (dialled, next, evidence) in [
+            (DialError::Local as fn(_) -> _, false, Evidence::Nothing),
+            (DialError::NoRoute, true, Evidence::Nothing),
+            (DialError::Unreachable, true, Evidence::Failed),
+            (DialError::Silent, true, Evidence::Failed),
+        ] {
+            let dialing = at(Reach::Dialing, Phase::Network);
+            let answered = at(Reach::Answered, Phase::Network);
+            let error = proxy_dial(dialled(io()));
+            assert_eq!(dialing.evidence(&error), evidence);
+            assert_eq!(dialing.leaves_next(&error), next);
+            assert!(!answered.leaves_next(&error));
+            assert_eq!(dialing.leaves_next(&origin_dial(dialled(io()))), next);
+        }
+    }
+
+    /// Only the transport's failures lets the next route be tried: a setting
+    /// that cannot be used, a certificate, and a handshake that went wrong on
+    /// either side are final, and only the transport marks the proxy down.
+    #[test]
+    fn proxy_tls_faults_route_by_where_they_came_from() {
+        use crate::ProxyTlsFault::*;
+        let broken = || io::Error::from(io::ErrorKind::ConnectionReset);
+        let tls = |fault| Error::ProxyTls {
+            source: broken(),
+            fault,
+        };
+        for (error, next) in [
+            (tls(Transport), true),
+            (tls(Certificate), false),
+            (tls(Handshake), false),
+            (Error::ProxyTlsSetup(broken()), false),
+        ] {
+            let standing = at(Reach::Dialing, Phase::Network);
+            let expected = if next {
+                Evidence::Failed
+            } else {
+                Evidence::Nothing
+            };
+            assert_eq!(standing.evidence(&error), expected);
+            assert_eq!(standing.leaves_next(&error), next);
+        }
+    }
+}

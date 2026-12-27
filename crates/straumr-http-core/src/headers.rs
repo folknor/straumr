@@ -47,9 +47,22 @@ impl FieldBlock {
         Ok(())
     }
 
-    pub(crate) fn push_upgrade(&mut self, protocol: &str) -> Result<(), UsageError> {
-        self.push("connection", b"upgrade", usize::MAX)?;
-        self.push("upgrade", protocol.as_bytes(), usize::MAX)
+    /// Adds `connection: upgrade` and the `upgrade` that it names, or neither: one
+    /// alone would say something else.
+    pub(crate) fn push_upgrade(&mut self, protocol: &str, limit: usize) -> Result<(), UsageError> {
+        let (bytes, fields) = (self.bytes.len(), self.fields.len());
+        self.push("connection", b"upgrade", limit)?;
+        self.push("upgrade", protocol.as_bytes(), limit)
+            .inspect_err(|_| {
+                self.bytes.truncate(bytes);
+                self.fields.truncate(fields);
+            })
+    }
+
+    /// Takes back all that [`push_upgrade`](Self::push_upgrade) added.
+    pub(crate) fn remove_upgrade(&mut self) {
+        self.remove("connection");
+        self.remove("upgrade");
     }
 
     pub(crate) fn remove(&mut self, name: &str) {
@@ -331,6 +344,24 @@ mod tests {
         assert_eq!(block.push("y", b"", 10), Err(UsageError::HeadersTooLarge));
         assert_eq!(block.bytes, b"x: 1\r\n");
         assert_eq!(block.iter().len(), 1);
+    }
+
+    #[test]
+    fn an_upgrade_is_both_fields_or_neither() {
+        const PAIR: &[u8] = b"connection: upgrade\r\nupgrade: a\r\n";
+        let mut block = FieldBlock::default();
+        block.push("x", b"1", usize::MAX).unwrap();
+        let before = block.clone();
+        for limit in 0..before.bytes.len() + PAIR.len() {
+            let refused = block.push_upgrade("a", limit);
+            assert_eq!(refused, Err(UsageError::HeadersTooLarge), "{limit}");
+            assert!(block == before, "{limit}");
+        }
+        let whole = before.bytes.len() + PAIR.len();
+        block.push_upgrade("a", whole).unwrap();
+        assert_eq!(block.bytes, [&before.bytes, PAIR].concat());
+        block.remove_upgrade();
+        assert!(block == before);
     }
 
     fn check(list: ListElements<'_, '_>) {

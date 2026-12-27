@@ -1,7 +1,7 @@
 //! What holds a login, or something made of one, while this crate has it. All of it is
 //! overwritten with zeros when it is dropped, replaced or outgrown.
-use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{fmt, ops::Deref};
+use straumr_base::base64;
 use straumr_crypto::Zeroizing;
 
 /// A setting that can have a login in it, such as the URL of a proxy. `Debug` shows
@@ -85,13 +85,8 @@ impl SecretBuf {
     }
 
     pub fn push_base64(&mut self, bytes: &[u8]) {
-        let len = base64::encoded_len(bytes.len(), true).expect("bytes in memory encode");
-        self.make_room(len);
-        let start = self.0.len();
-        self.0.resize(start + len, 0);
-        STANDARD
-            .encode_slice(bytes, &mut self.0[start..])
-            .expect("the room was measured");
+        self.make_room(base64::encoded_len(bytes));
+        self.0.extend(base64::groups(bytes).flatten());
     }
 
     /// For `write!`, which cannot fail here. The text goes straight into the buffer.
@@ -140,6 +135,7 @@ mod tests {
 
     #[test]
     fn a_buffer_grows_with_everything_in_it() {
+        use ::base64::{Engine, engine::general_purpose::STANDARD};
         use straumr_http_core::Output;
         let mut buf = SecretBuf::default();
         let mut expected = Vec::new();

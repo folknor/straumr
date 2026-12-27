@@ -1,7 +1,7 @@
 //! Test keys, raw primitive checks and generation.
 use super::key::public_exponent_shape;
-use super::private_op::raw_private_checked_boxed;
-use super::{BoxedRsaPrivateKey, Error, RsaPolicy};
+use super::private_op::raw_private_checked;
+use super::{Error, RsaPolicy, RsaPrivateKey};
 use crate::bignum::BoxedUint;
 use crate::bignum::prime::TrialDivision;
 use crate::bignum::test_support::inverse_oracle::inv_mod_boxed;
@@ -9,7 +9,7 @@ use crate::ct::ConstantTimeLess;
 use crate::rng::{CryptoRng, RngCore};
 use alloc::{vec, vec::Vec};
 
-/// Smallest modulus [`try_generate`] produces and [`BoxedRsaPrivateKey::from_crt_components`] accepts:
+/// Smallest modulus [`try_generate`] produces and [`RsaPrivateKey::from_crt_components`] accepts:
 /// [`RsaPolicy::LEGACY`]'s floor, so every generated key reads back under it.
 /// Both primes have 128 bits or more, far above the trial-division table.
 pub(super) const MIN_RSA_KEYGEN_BITS: usize = RsaPolicy::LEGACY.min_bits;
@@ -40,17 +40,16 @@ pub(super) fn raw_input(k: usize, n: &BoxedUint, input: &[u8]) -> Result<BoxedUi
 /// `d mod (p − 1)`, `d mod (q − 1)` and `q⁻¹ mod p` (OpenSSL's `dmp1`,
 /// `dmq1`, `iqmp`) - as the private operation uses them. A multi-prime key's
 /// per-prime `(dᵢ, tᵢ)` are not included.
-pub(super) fn crt_params(key: &BoxedRsaPrivateKey) -> (&BoxedUint, &BoxedUint, &BoxedUint) {
+pub(super) fn crt_params(key: &RsaPrivateKey) -> (&BoxedUint, &BoxedUint, &BoxedUint) {
     (&key.crt.dp, &key.crt.dq, &key.crt.qinv)
 }
 
 /// The modulus of `key` and its factors with the exponents `e = d = 1`. The private
 /// parts are consistent, and no parser and no policy takes the public exponent.
-pub(crate) fn with_exponent_one(key: &BoxedRsaPrivateKey) -> BoxedRsaPrivateKey {
+pub(crate) fn with_exponent_one(key: &RsaPrivateKey) -> RsaPrivateKey {
     let one = BoxedUint::from_u64(1);
     let (p, q) = (key.p.clone(), key.q.clone());
-    BoxedRsaPrivateKey::from_factors(key.public.n.clone(), one.clone(), one, p, q, Vec::new())
-        .unwrap()
+    RsaPrivateKey::from_factors(key.public.n.clone(), one.clone(), one, p, q, Vec::new()).unwrap()
 }
 
 /// The components of a three-prime key: `n = p · q · r`, `e = 65537`,
@@ -86,8 +85,8 @@ pub(super) fn three_prime_components(seed: &[u8]) -> ThreePrime {
 }
 
 impl ThreePrime {
-    pub(super) fn key(&self) -> BoxedRsaPrivateKey {
-        BoxedRsaPrivateKey::from_factors(
+    pub(super) fn key(&self) -> RsaPrivateKey {
+        RsaPrivateKey::from_factors(
             self.n.clone(),
             self.e.clone(),
             self.d.clone(),
@@ -99,7 +98,7 @@ impl ThreePrime {
     }
 }
 
-pub(super) fn three_prime_key(seed: &[u8]) -> BoxedRsaPrivateKey {
+pub(super) fn three_prime_key(seed: &[u8]) -> RsaPrivateKey {
     three_prime_components(seed).key()
 }
 
@@ -113,7 +112,7 @@ pub(super) fn three_prime_key(seed: &[u8]) -> BoxedRsaPrivateKey {
 ///
 /// This is the same private operation every padded scheme on this key
 /// runs: Coron base blinding (`c · r^e`, the
-/// blinder derived as described in the [type docs](BoxedRsaPrivateKey), so no RNG is
+/// blinder derived as described in the [type docs](RsaPrivateKey), so no RNG is
 /// needed) over the CRT, with the result fault-checked by re-applying
 /// the public exponent (`m^e ≡ c mod n`) and recomputed on the
 /// full-width path if that fails.
@@ -126,26 +125,23 @@ pub(super) fn three_prime_key(seed: &[u8]) -> BoxedRsaPrivateKey {
 /// * [`Error::InvalidLength`] - `input` is longer than `k` octets.
 /// * [`Error::MessageTooLong`] - the value is `≥ n` (RFC 8017
 ///   "ciphertext / message representative out of range").
-/// * [`Error::InvalidKey`] - the full-width result failed verification (a persistent fault, or a key whose
+/// * [`Error::SelfCheck`] - the full-width result failed verification (a persistent fault, or a key whose
 ///   `e`, `d` and primes are not consistent); nothing is released.
-pub(super) fn raw_private(key: &BoxedRsaPrivateKey, input: &[u8]) -> Result<Vec<u8>, Error> {
+pub(super) fn raw_private(key: &RsaPrivateKey, input: &[u8]) -> Result<Vec<u8>, Error> {
     let c = raw_input(key.public.k, &key.public.n, input)?;
     let salt = crate::rsa::private_op::salt_from(&mut crate::rng::OsRng).map_err(Error::Entropy)?;
-    let m = raw_private_checked_boxed(key, &c, &salt)?;
+    let m = raw_private_checked(key, &c, &salt)?;
     Ok(m.to_be_bytes(key.public.k))
 }
 
-/// PEM-wrapped variant of [`BoxedRsaPrivateKey::from_pkcs8_der_encrypted`].
-pub(super) fn from_pkcs8_pem_encrypted(
-    pem: &str,
-    password: &[u8],
-) -> Result<BoxedRsaPrivateKey, Error> {
+/// PEM-wrapped variant of [`RsaPrivateKey::from_pkcs8_der_encrypted`].
+pub(super) fn from_pkcs8_pem_encrypted(pem: &str, password: &[u8]) -> Result<RsaPrivateKey, Error> {
     let inner = crate::der::pkcs8::pbes2::decrypt_pem(pem, password).map_err(Error::Decryption)?;
-    BoxedRsaPrivateKey::from_pkcs8_der(&inner)
+    RsaPrivateKey::from_pkcs8_der(&inner)
 }
 
 /// A test key with a modulus of 256 to 16384 bits and any public exponent, where
-/// [`BoxedRsaPrivateKey::try_generate`] makes only what is fit for use.
+/// [`RsaPrivateKey::try_generate`] makes only what is fit for use.
 ///
 /// # Errors
 /// * [`Error::InvalidLength`] - another size.
@@ -160,7 +156,7 @@ pub(crate) fn try_generate<R: RngCore + CryptoRng>(
     bits: usize,
     e: BoxedUint,
     rng: &mut R,
-) -> Result<BoxedRsaPrivateKey, Error> {
+) -> Result<RsaPrivateKey, Error> {
     if !(MIN_RSA_KEYGEN_BITS..=RsaPolicy::LEGACY.max_bits).contains(&bits) {
         return Err(Error::InvalidLength);
     }

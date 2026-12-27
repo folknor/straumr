@@ -2,7 +2,8 @@
 //! time: [`TimedSocket`](crate::TimedSocket) here, and the blocking drivers of
 //! straumr-server, which have a clock of their own and look for a stop between two waits. And
 //! when the Unix sockets that are polled look again.
-//! Sibling crates depend on this hidden API under the same compatibility rules as the visible API.
+//! It is hidden since it is for the sibling crates alone. They require exactly their own version of
+//! this crate, so it can change with every release.
 use crate::{MAX_WAIT, Socket, system::SystemSleep};
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
@@ -20,9 +21,7 @@ use std::{
 /// How long to leave a socket alone that says it is ready and is not, or that cannot be
 /// waited for.
 pub use crate::waits::PACE;
-
-/// How often a wait that nothing may wake looks for a reason to end.
-pub const SAMPLE: Duration = Duration::from_millis(100);
+pub use crate::{SAMPLE, waits::Vain};
 
 /// The longest wait at a time. Shutting a socket down ends no wait for it on
 /// Windows, so whoever waits there has to look up now and then.

@@ -1,7 +1,7 @@
 //! What a caller has said about lookups and dials, in one piece, so that none of it is
 //! lost on the way to the socket.
 use super::{DEFAULT_ATTEMPT_DELAY, DEFAULT_TCP_KEEPALIVE, DialError, DnsPool, Driver, Socket};
-use super::{Wait, Waits};
+use super::{DialWait, DialWaitObserver};
 use crate::Cutoff;
 use std::{
     fmt, io,
@@ -64,11 +64,11 @@ pub struct DialOptions {
     /// [`Duration::MAX`] waits for one to fail before the next.
     /// Default: 250 ms.
     pub attempt_delay: Duration,
-    /// Idle time before TCP probes the peer. `None` and [`Duration::MAX`] leave it to the
-    /// system. Any other time is rounded up to a positive whole second on Unix or
+    /// Idle time before TCP probes the peer. [`Duration::MAX`] leaves the setting of the
+    /// system as it is. Any other time is rounded up to a positive whole second on Unix or
     /// millisecond on Windows, and down to 32767 seconds.
     /// Default: 60 s.
-    pub keepalive: Option<Duration>,
+    pub keepalive: Duration,
 }
 impl Default for DialOptions {
     fn default() -> Self {
@@ -76,7 +76,7 @@ impl Default for DialOptions {
             resolver: None,
             dns: DnsPool::default(),
             attempt_delay: DEFAULT_ATTEMPT_DELAY,
-            keepalive: Some(DEFAULT_TCP_KEEPALIVE),
+            keepalive: DEFAULT_TCP_KEEPALIVE,
         }
     }
 }
@@ -129,21 +129,21 @@ impl DialContext {
         &self,
         host: &str,
         port: u16,
-        waits: &Waits,
+        observer: &DialWaitObserver,
     ) -> Result<Vec<SocketAddr>, DialError> {
         if let Some(list) = known_host(host, port) {
             return Ok(list);
         }
         let list = if let Some(resolver) = &self.options.resolver {
             // Before the call, which can already do some of the work.
-            waits.on(Wait::Resolver);
+            observer.on(DialWait::Resolver);
             match resolver.resolve(host, port).await {
                 Err(DialError::Expired) => Err(DialError::Silent(DialError::Expired.into())),
                 result => result,
             }
         } else {
             let dns = &self.options.dns;
-            dns.lookup(self.connection, host, port, waits).await
+            dns.lookup(self.connection, host, port, observer).await
         }?;
         if list.is_empty() {
             return Err(DialError::Unreachable(io::ErrorKind::NotFound.into()));
@@ -169,7 +169,7 @@ impl DialContext {
         list: Vec<SocketAddr>,
         reactor: Driver,
         cutoff: &Cutoff,
-        waits: &Waits,
+        observer: &DialWaitObserver,
     ) -> Result<Socket, DialError> {
         let DialOptions {
             keepalive,
@@ -184,6 +184,6 @@ impl DialContext {
                 cutoff.clone(),
             ))
         };
-        super::race(self.connection, list, delay, cutoff, waits, connect).await
+        super::race(self.connection, list, delay, cutoff, observer, connect).await
     }
 }

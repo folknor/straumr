@@ -403,7 +403,7 @@ fn write_side_rekeys_before_the_per_key_record_cap() {
 
     let _ = server.write_tls();
     // The first fragment reaches the threshold. The second must rekey.
-    server.set_write_seq_for_test(crate::tls::crypto::KEY_UPDATE_SOFT_LIMIT - 1);
+    server.set_write_seq_for_test(crate::tls::limits::KEY_UPDATE_SOFT_LIMIT - 1);
     let data = vec![0; crate::tls::codec::MAX_PLAINTEXT_FRAGMENT + 1];
     server.send_application_data(&data).unwrap();
     assert_eq!(server.write_seq_for_test(), Some(1));

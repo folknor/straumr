@@ -79,7 +79,7 @@ impl fmt::Display for InvalidSetting {
         })
     }
 }
-impl Error for InvalidSetting {}
+impl Error for InvalidSetting where Self: Send + Sync + 'static {}
 impl From<InvalidSetting> for io::Error {
     fn from(error: InvalidSetting) -> Self {
         Self::new(io::ErrorKind::InvalidInput, error)

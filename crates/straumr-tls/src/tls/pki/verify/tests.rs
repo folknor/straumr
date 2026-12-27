@@ -1,0 +1,861 @@
+use super::*;
+use crate::test_util::{rsa_test_key_a, rsa_test_key_b};
+use crate::tls::pki::test_support::*;
+use crate::tls::pki::verify_hostname;
+use crate::tls::refusal::expect::*;
+use crate::x509::{Certificate, DistinguishedName, Time};
+use crate::x509::{Validity, oid};
+use straumr_crypto::algorithm_oid;
+use straumr_crypto::der::Oid;
+use straumr_test_support::from_hex_vec;
+
+mod anchors;
+mod signatures;
+
+#[test]
+fn rfc8448_self_signed_anchor() {
+    // The RFC 8448 server certificate is self-signed ("rsa" -> "rsa"); its
+    // key is RSA-1024, so a default-policy verify would refuse it on the
+    // min_rsa_bits check. Lower the floor for this single legacy fixture.
+    let flight = from_hex_vec(include_str!(
+        "../../../../testdata/rfc8448_server_flight_payload.hex"
+    ));
+    let cert_der = flight[51..483].to_vec();
+
+    let mut store = RootCertStore::new();
+    store.add_der(cert_der.clone()).unwrap();
+
+    let relaxed = SignaturePolicy::modern().with_min_rsa_bits(1024);
+    let leaf_key = Verifier::new(
+        &store,
+        &CrlStore::new(),
+        &now(),
+        &relaxed,
+        ChainPurpose::Server,
+    )
+    .verify(&[cert_der])
+    .map(|path| path.leaf_key)
+    .unwrap();
+    assert!(matches!(leaf_key, AnyPublicKey::Rsa(_)));
+}
+
+/// A root that is installed may have the serial number zero, and a peer's certificate may
+/// not, which is found before anybody asks what the policy thinks of its key.
+#[test]
+fn a_serial_of_zero_is_for_anchors_only() {
+    use crate::x509::cert::{build_tbs_raw, legacy_extensions};
+    use straumr_crypto::der::{algorithm_identifier, encode_bit_string, encode_sequence};
+    use straumr_crypto::hash::Sha256;
+    let key = rsa_test_key_a();
+    let name = DistinguishedName::common_name("zero root");
+    let algorithm = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
+    let leaf = Certificate::issue(
+        &key,
+        &name,
+        &DistinguishedName::common_name("leaf.example"),
+        rsa_test_key_b().public_key(),
+        &validity(),
+        2,
+        false,
+    )
+    .unwrap();
+    for (serial, own, small_key) in [
+        (
+            0u64,
+            Some(Fault::at(Reason::InvalidSerial, 0)),
+            Reason::InvalidSerial,
+        ),
+        (1, None, Reason::DisallowedKey),
+    ] {
+        let tbs = build_tbs_raw(
+            serial,
+            &name.to_der(),
+            &name.to_der(),
+            &validity(),
+            &AnyPublicKey::Rsa(key.public_key().clone()).to_spki_der(),
+            &algorithm,
+            &legacy_extensions(true, &[]),
+        )
+        .unwrap();
+        let signature = encode_bit_string(&key.sign_pkcs1v15::<Sha256>(&tbs).unwrap());
+        let root = encode_sequence(&[tbs, algorithm.clone(), signature].concat());
+        let parsed = Certificate::decode_checked(&root).unwrap();
+        assert_eq!(parsed.fields.serial, serial.into());
+
+        let mut store = RootCertStore::new();
+        store.add_der(root.clone()).unwrap();
+        assert_eq!(store.len(), 1);
+        let verify = |policy: &SignaturePolicy, der: &[u8]| {
+            let (crls, time) = (CrlStore::new(), &now());
+            Verifier::new(&store, &crls, time, policy, ChainPurpose::Server)
+                .verify(&[der.to_vec()])
+                .err()
+                .map(why_err)
+        };
+        assert_eq!(verify(&policy(), leaf.to_der()), None);
+        assert_eq!(verify(&policy(), &root), own);
+        let refused = Some(Fault::at(small_key, 0));
+        assert_eq!(verify(&policy().with_min_rsa_bits(4096), &root), refused);
+    }
+}
+
+#[test]
+fn two_cert_chain_to_root() {
+    let ca_key = rsa_test_key_a();
+    let leaf_key = rsa_test_key_b();
+    let ca_name = DistinguishedName::common_name("straumr Root");
+    let leaf_name = DistinguishedName::common_name("leaf.example");
+
+    let root = Certificate::self_signed(&ca_key, &ca_name, &validity(), 1, true).unwrap();
+    let leaf = Certificate::issue(
+        &ca_key,
+        &ca_name,
+        &leaf_name,
+        leaf_key.public_key(),
+        &validity(),
+        2,
+        false,
+    )
+    .unwrap();
+
+    let mut store = RootCertStore::new();
+    store.add_der(root.to_der().to_vec()).unwrap();
+
+    // Within the validity window (exercises the expiry check positively).
+    let now = Time::utc(2026, 1, 1, 0, 0, 0);
+    let policy = policy();
+    // Chain with the leaf alone (root supplied by the store).
+    Verifier::new(
+        &store,
+        &CrlStore::new(),
+        &now,
+        &policy,
+        ChainPurpose::Server,
+    )
+    .verify(&[leaf.to_der().to_vec()])
+    .unwrap();
+    // Chain that also carries the root certificate.
+    Verifier::new(
+        &store,
+        &CrlStore::new(),
+        &now,
+        &policy,
+        ChainPurpose::Server,
+    )
+    .verify(&[leaf.to_der().to_vec(), root.to_der().to_vec()])
+    .unwrap();
+}
+
+#[test]
+fn platform_and_builtin_leaf_profiles_agree() {
+    use crate::x509::{CertSigner, GeneralName, extension::*};
+
+    let key = rsa_test_key_a();
+
+    let signer = CertSigner::Rsa(&key);
+    let issuer = DistinguishedName::common_name("profile issuer");
+    let subject = DistinguishedName::common_name("leaf.example");
+    let root = Certificate::self_signed(&key, &issuer, &validity(), 1, true).unwrap();
+    let mut roots = RootCertStore::new();
+    roots.add_der(root.to_der().to_vec()).unwrap();
+
+    for (extension, accepted) in [
+        (basic_constraints(false, None).unwrap(), true),
+        (basic_constraints(true, None).unwrap(), false),
+        (
+            key_usage(KeyUsageBits::DIGITAL_SIGNATURE | KeyUsageBits::KEY_CERT_SIGN).unwrap(),
+            false,
+        ),
+        (
+            name_constraints(&[GeneralName::Dns(".example".into())], &[]).unwrap(),
+            false,
+        ),
+        (
+            policy_mappings(&[(
+                &PolicyOid::from_static(straumr_crypto::oid!(1, 2, 3)),
+                &PolicyOid::from_static(straumr_crypto::oid!(1, 2, 4)),
+            )])
+            .unwrap(),
+            false,
+        ),
+        (inhibit_any_policy(1), false),
+    ] {
+        let leaf = Certificate::issue_with_extensions(
+            &signer,
+            &issuer,
+            &subject,
+            &AnyPublicKey::Rsa(key.public_key().clone()),
+            &validity(),
+            2,
+            &[
+                subject_alt_name(&[GeneralName::Dns("leaf.example".into())]).unwrap(),
+                extension,
+            ],
+        )
+        .unwrap();
+        let der = leaf.to_der();
+        assert_eq!(
+            platform_leaf(
+                der,
+                &ReferenceName::parse("leaf.example").unwrap(),
+                NameCheck::Required,
+                false
+            )
+            .is_ok(),
+            accepted
+        );
+        // An exemption is about the name and nothing else.
+        let other = ReferenceName::parse("other.example").unwrap();
+        assert!(platform_leaf(der, &other, NameCheck::Required, false).is_err());
+        assert_eq!(
+            platform_leaf(der, &other, NameCheck::Exempt, false).is_ok(),
+            accepted
+        );
+        assert_eq!(
+            Verifier::new(
+                &roots,
+                &CrlStore::new(),
+                &now(),
+                &policy(),
+                ChainPurpose::Server
+            )
+            .verify(&[der.to_vec()])
+            .is_ok(),
+            accepted
+        );
+    }
+}
+
+#[test]
+fn external_leaf_pin_and_ca_leaf_require_the_exact_fingerprint() {
+    use crate::x509::{CertSigner, GeneralName, extension::*};
+
+    let key = rsa_test_key_a();
+    let signer = CertSigner::Rsa(&key);
+    let name = DistinguishedName::common_name("leaf.example");
+    let external = DistinguishedName::common_name("issuer");
+    for (issuer, ca) in [(&external, false), (&name, true)] {
+        let issue = |serial| {
+            Certificate::issue_with_extensions(
+                &signer,
+                issuer,
+                &name,
+                &signer.public_key(),
+                &validity(),
+                serial,
+                &[
+                    basic_constraints(ca, None).unwrap(),
+                    subject_alt_name(&[GeneralName::Dns("leaf.example".into())]).unwrap(),
+                ],
+            )
+            .unwrap()
+            .to_der()
+            .to_vec()
+        };
+        let pinned = issue(1);
+        let mut roots = RootCertStore::new();
+        roots.add_der(pinned.clone()).unwrap();
+        for supplied in [false, true] {
+            let ask = |name| {
+                let name = ReferenceName::parse(name).unwrap();
+                platform_leaf(&pinned, &name, NameCheck::Required, supplied).is_ok()
+            };
+            assert_eq!(ask("leaf.example"), !ca || supplied);
+            assert!(!ask("other.example"));
+        }
+        Verifier::new(
+            &roots,
+            &CrlStore::new(),
+            &now(),
+            &policy(),
+            ChainPurpose::Server,
+        )
+        .verify(&[pinned])
+        .unwrap();
+        // Same subject, signing key, SAN and usages. Only the serial changed.
+        assert!(
+            Verifier::new(
+                &roots,
+                &CrlStore::new(),
+                &now(),
+                &policy(),
+                ChainPurpose::Server
+            )
+            .verify(&[issue(2)])
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn rejects_untrusted_and_empty() {
+    let ca_key = rsa_test_key_a();
+    let ca_name = DistinguishedName::common_name("Untrusted Root");
+    let root = Certificate::self_signed(&ca_key, &ca_name, &validity(), 1, true).unwrap();
+
+    // Empty store -> no anchor.
+    let empty = RootCertStore::new();
+    let policy = policy();
+    assert_eq!(
+        why(Verifier::new(
+            &empty,
+            &CrlStore::new(),
+            &now(),
+            &policy,
+            ChainPurpose::Server
+        )
+        .verify(&[root.to_der().to_vec()])),
+        Fault::at(Reason::SelfSigned, 0)
+    );
+
+    // Empty chain.
+    assert_eq!(
+        why(Verifier::new(
+            &empty,
+            &CrlStore::new(),
+            &now(),
+            &policy,
+            ChainPurpose::Server
+        )
+        .verify(&[])),
+        Fault::from(Reason::Missing)
+    );
+}
+
+#[test]
+fn rejects_broken_signature() {
+    let ca_key = rsa_test_key_a();
+    let leaf_key = rsa_test_key_b();
+    let ca_name = DistinguishedName::common_name("straumr Root");
+    let leaf_name = DistinguishedName::common_name("leaf.example");
+
+    let root = Certificate::self_signed(&ca_key, &ca_name, &validity(), 1, true).unwrap();
+    // Leaf "signed" by the leaf's own key, not the CA -> chain to root fails.
+    let bogus = Certificate::issue(
+        &leaf_key,
+        &ca_name,
+        &leaf_name,
+        leaf_key.public_key(),
+        &validity(),
+        3,
+        false,
+    )
+    .unwrap();
+
+    let mut store = RootCertStore::new();
+    store.add_der(root.to_der().to_vec()).unwrap();
+    assert_eq!(
+        why(Verifier::new(
+            &store,
+            &CrlStore::new(),
+            &now(),
+            &policy(),
+            ChainPurpose::Server
+        )
+        .verify(&[bogus.to_der().to_vec()])),
+        Fault::at(
+            Reason::InvalidSignature(Some(crate::x509::Error::Rsa(
+                straumr_crypto::rsa::Error::Verification
+            ))),
+            0
+        )
+    );
+}
+
+/// An "intermediate" that lacks `basicConstraints.cA = true` cannot sign
+/// the leaf - chain validation rejects.
+#[test]
+fn rejects_non_ca_as_intermediate() {
+    let ca_key = rsa_test_key_a();
+    let leaf_key = rsa_test_key_b();
+    let ca_name = DistinguishedName::common_name("straumr Root");
+    let leaf_name = DistinguishedName::common_name("leaf.example");
+
+    let root = Certificate::self_signed(&ca_key, &ca_name, &validity(), 1, true).unwrap();
+    // The "intermediate" is signed by the root but is itself marked as
+    // a non-CA (is_ca = false). It still issues a leaf - a forged path.
+    let bad_int = Certificate::issue(
+        &ca_key,
+        &ca_name,
+        &DistinguishedName::common_name("fake-intermediate"),
+        leaf_key.public_key(),
+        &validity(),
+        2,
+        false,
+    )
+    .unwrap();
+    let leaf = Certificate::issue(
+        &leaf_key,
+        &DistinguishedName::common_name("fake-intermediate"),
+        &leaf_name,
+        leaf_key.public_key(),
+        &validity(),
+        3,
+        false,
+    )
+    .unwrap();
+
+    let mut store = RootCertStore::new();
+    store.add_der(root.to_der().to_vec()).unwrap();
+    let chain = alloc::vec![leaf.to_der().to_vec(), bad_int.to_der().to_vec()];
+    assert_eq!(
+        why(Verifier::new(
+            &store,
+            &CrlStore::new(),
+            &now(),
+            &policy(),
+            ChainPurpose::Server
+        )
+        .verify(&chain)),
+        Fault::at(Reason::RejectedIssuerCandidate(Reason::NotCa.into()), 1)
+    );
+}
+
+#[test]
+fn rejects_expired_certificate() {
+    let ca_key = rsa_test_key_a();
+    let name = DistinguishedName::common_name("expired.example");
+    let past = Validity::new(
+        Time::utc(2020, 1, 1, 0, 0, 0),
+        Time::utc(2021, 1, 1, 0, 0, 0),
+    );
+    let cert = Certificate::self_signed(&ca_key, &name, &past, 1, true).unwrap();
+
+    let mut store = RootCertStore::new();
+    store.add_der(cert.to_der().to_vec()).unwrap();
+
+    let now = Time::utc(2026, 1, 1, 0, 0, 0);
+    let policy = policy();
+    // Expired at `now`.
+    assert_eq!(
+        why(Verifier::new(
+            &store,
+            &CrlStore::new(),
+            &now,
+            &policy,
+            ChainPurpose::Server
+        )
+        .verify(&[cert.to_der().to_vec()])),
+        Fault::at(Reason::Expired, 0)
+    );
+    // Nothing but the time was wrong with it.
+    let then = Time::utc(2020, 6, 1, 0, 0, 0);
+    Verifier::new(
+        &store,
+        &CrlStore::new(),
+        &then,
+        &policy,
+        ChainPurpose::Server,
+    )
+    .verify(&[cert.to_der().to_vec()])
+    .unwrap();
+}
+
+/// Builds a `[leaf, intermediate]` chain + anchored store where the
+/// intermediate carries the given EKU OIDs (none ⇒ no EKU extension). The
+/// leaf always has serverAuth. Returns `(store, chain_der)`.
+fn build_chain_with_int_eku(
+    int_ekus: &[Oid<'_>],
+) -> (RootCertStore, alloc::vec::Vec<alloc::vec::Vec<u8>>) {
+    use crate::x509::GeneralName;
+    use crate::x509::{
+        CertSigner, DistinguishedName, Extension, KeyUsageBits,
+        extension::{basic_constraints, extended_key_usage, key_usage, subject_alt_name},
+    };
+    use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
+
+    let mut rng = crate::test_util::drbg(b"eku-chain", b"n");
+    let root_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+    let int_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+    let leaf_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+    let root_signer = CertSigner::Ecdsa(&root_key);
+    let int_signer = CertSigner::Ecdsa(&int_key);
+
+    let root_name = DistinguishedName::common_name("eku-root");
+    let int_name = DistinguishedName::common_name("eku-int");
+    let leaf_name = DistinguishedName::common_name("eku-leaf");
+
+    let root = Certificate::self_signed_with_extensions(
+        &root_signer,
+        &root_name,
+        &validity(),
+        1,
+        &[
+            basic_constraints(true, None).unwrap(),
+            key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
+        ],
+    )
+    .unwrap();
+
+    let mut int_exts: alloc::vec::Vec<Extension> = alloc::vec![
+        basic_constraints(true, Some(0)).unwrap(),
+        key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
+    ];
+    if !int_ekus.is_empty() {
+        int_exts.push(extended_key_usage(int_ekus).unwrap());
+    }
+    let int_pub = straumr_crypto::keys::AnyPublicKey::Ecdsa(int_key.public_key());
+    let int = Certificate::issue_with_extensions(
+        &root_signer,
+        &root_name,
+        &int_name,
+        &int_pub,
+        &validity(),
+        2,
+        &int_exts,
+    )
+    .unwrap();
+
+    let leaf = Certificate::issue_with_extensions(
+        &int_signer,
+        &int_name,
+        &leaf_name,
+        &straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf_key.public_key()),
+        &validity(),
+        3,
+        &[
+            basic_constraints(false, None).unwrap(),
+            key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
+            extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
+            subject_alt_name(&[GeneralName::Dns("eku-leaf".into())]).unwrap(),
+        ],
+    )
+    .unwrap();
+
+    let mut store = RootCertStore::new();
+    store.add_der(root.to_der().to_vec()).unwrap();
+    let chain = alloc::vec![leaf.to_der().to_vec(), int.to_der().to_vec()];
+    (store, chain)
+}
+
+fn verify_chain_now(store: &RootCertStore, chain: &[alloc::vec::Vec<u8>]) -> Result<(), Error> {
+    let now = Time::utc(2026, 1, 1, 0, 0, 0);
+    Verifier::new(
+        store,
+        &CrlStore::new(),
+        &now,
+        &policy(),
+        ChainPurpose::Server,
+    )
+    .verify(chain)
+    .map(|_| ())
+}
+
+#[test]
+fn intermediate_with_no_eku_is_unconstrained() {
+    // An intermediate carrying no extKeyUsage extension is unconstrained
+    // and must still validate.
+    let (store, chain) = build_chain_with_int_eku(&[]);
+    verify_chain_now(&store, &chain).unwrap();
+}
+
+/// The store's distrust list refuses a chain through a distrusted
+/// intermediate (by key or by fingerprint), a distrusted leaf, and a
+/// chain anchored on a distrusted root key. Entries that match nothing
+/// in the path leave verification untouched.
+#[test]
+fn distrust_list_refuses_listed_keys_and_certificates() {
+    use straumr_crypto::hash::sha256;
+    let (store, chain) = build_chain_with_int_eku(&[]);
+    verify_chain_now(&store, &chain).unwrap();
+    let leaf = Certificate::from_der(chain[0].clone()).unwrap();
+    let int = Certificate::from_der(chain[1].clone()).unwrap();
+    let root = store
+        .anchors_with_subject(int.issuer_der().unwrap())
+        .next()
+        .unwrap();
+    let root_spki_hash = sha256(&root.spki_der);
+
+    let with = |f: &dyn Fn(&mut RootCertStore)| {
+        let mut s = store.clone();
+        f(&mut s);
+        s
+    };
+    let candidate = Reason::RejectedIssuerCandidate(Reason::Distrusted.into());
+    for (what, s, expected) in [
+        (
+            "intermediate key",
+            with(&|s| {
+                s.distrust_spki_sha256(crate::SpkiSha256(sha256(int.spki_der().unwrap())));
+            }),
+            Fault::at(candidate.clone(), 1),
+        ),
+        (
+            "intermediate cert",
+            with(&|s| s.distrust_cert_sha256(crate::CertSha256(sha256(&chain[1])))),
+            Fault::at(candidate, 1),
+        ),
+        (
+            "leaf key",
+            with(&|s| {
+                s.distrust_spki_sha256(crate::SpkiSha256(sha256(leaf.spki_der().unwrap())));
+            }),
+            Fault::at(Reason::Distrusted, 0),
+        ),
+        (
+            "root key",
+            with(&|s| s.distrust_spki_sha256(crate::SpkiSha256(root_spki_hash))),
+            Fault::from(Reason::Distrusted),
+        ),
+    ] {
+        assert_eq!(
+            why(verify_chain_now(&s, &chain)),
+            expected,
+            "{what} not refused"
+        );
+    }
+
+    // Unrelated entries change nothing; the original store is untouched
+    // by the clones above (copy-on-write).
+    let s = with(&|s| {
+        s.distrust_spki_sha256(crate::SpkiSha256([0x11; 32]));
+        s.distrust_cert_sha256(crate::CertSha256([0x22; 32]));
+    });
+    verify_chain_now(&s, &chain).unwrap();
+    verify_chain_now(&store, &chain).unwrap();
+
+    // `is_distrusted` reports the same thing for a single certificate.
+    let s = with(&|s| s.distrust_cert_sha256(crate::CertSha256(sha256(&chain[1]))));
+    assert!(s.is_distrusted(&chain[1]));
+    assert!(!s.is_distrusted(&chain[0]));
+    assert!(!store.is_distrusted(&chain[1]));
+}
+
+#[test]
+fn distrust_ec_key_in_either_point_encoding() {
+    use straumr_crypto::der::{Reader, encode_bit_string, encode_sequence};
+    use straumr_crypto::hash::sha256;
+    let (store, chain) = build_chain_with_int_eku(&[]);
+    let leaf = Certificate::parse_der(&chain[0]).unwrap();
+    let int = Certificate::parse_der(&chain[1]).unwrap();
+    let root = store
+        .anchors_with_subject(int.issuer_der().unwrap())
+        .next()
+        .unwrap();
+    let compressed = |spki: &[u8]| {
+        let mut seq = Reader::new(spki).read_sequence().unwrap();
+        let alg = seq.read_element().unwrap();
+        let point = seq.read_bit_string().unwrap();
+        assert_eq!(point.len(), 65);
+        let mut short = point[..33].to_vec();
+        short[0] = 2 | (point[64] & 1);
+        encode_sequence(&[alg, &encode_bit_string(&short)].concat())
+    };
+    for (spki, fault) in [
+        (leaf.spki_der().unwrap(), Fault::at(Reason::Distrusted, 0)),
+        (
+            int.spki_der().unwrap(),
+            Fault::at(
+                Reason::RejectedIssuerCandidate(Reason::Distrusted.into()),
+                1,
+            ),
+        ),
+        (root.spki_der.as_slice(), Fault::from(Reason::Distrusted)),
+    ] {
+        let mut listed = store.clone();
+        listed.distrust_spki_sha256(crate::SpkiSha256(sha256(&compressed(spki))));
+        assert_eq!(why(verify_chain_now(&listed, &chain)), fault);
+        assert_eq!(listed.has_issuer(), spki != root.spki_der);
+        assert_eq!(
+            listed.is_distrusted(&chain[0]),
+            spki == leaf.spki_der().unwrap()
+        );
+    }
+    // The reverse direction, with a valid compressed self-signed leaf.
+    use crate::x509::{
+        CertSigner,
+        cert::{build_tbs_raw, legacy_extensions},
+    };
+    use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
+    let mut rng = crate::test_util::drbg(b"compressed", b"n");
+    let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+    let signer = CertSigner::Ecdsa(&key);
+    let name = DistinguishedName::common_name("compressed.example");
+    let alg = signer.algorithm_identifier();
+    let spki = signer.public_key().to_spki_der();
+    let tbs = build_tbs_raw(
+        1,
+        &name.to_der(),
+        &name.to_der(),
+        &validity(),
+        &compressed(&spki),
+        &alg,
+        &legacy_extensions(false, &["compressed.example"]),
+    )
+    .unwrap();
+    let signature = signer.sign(&tbs).unwrap();
+    let chain = [encode_sequence(
+        &[tbs, alg, encode_bit_string(&signature)].concat(),
+    )];
+    let mut listed = RootCertStore::new();
+    listed.add_der(chain[0].clone()).unwrap();
+    verify_chain_now(&listed, &chain).unwrap();
+    // A reissued pin still needs exact certificate trust. The same
+    // key in the store rules out a namesake with a different key.
+    let reissued = Certificate::self_signed_general(
+        &signer,
+        &name,
+        &validity(),
+        2,
+        false,
+        &["compressed.example"],
+    )
+    .unwrap();
+    assert_eq!(
+        why(verify_chain_now(&listed, &[reissued.to_der().to_vec()])),
+        Fault::from(Reason::ExactAnchorRequired)
+    );
+
+    listed.distrust_spki_sha256(crate::SpkiSha256(sha256(&spki)));
+    assert!(listed.is_distrusted(&chain[0]));
+    assert_eq!(
+        why(verify_chain_now(&listed, &chain)),
+        Fault::at(Reason::Distrusted, 0)
+    );
+}
+
+/// A fingerprint-only distrust entry for a root that is *in the store*
+/// must take that root out of service. The root certificate is never
+/// part of the validated path (the path closes at the first anchored
+/// certificate), so it has to be honoured at anchor selection.
+#[test]
+fn distrust_cert_fingerprint_applies_to_a_root_in_the_store() {
+    use crate::x509::{
+        CertSigner, DistinguishedName, KeyUsageBits,
+        extension::{basic_constraints, key_usage},
+    };
+    use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
+    use straumr_crypto::hash::sha256;
+
+    let mut rng = crate::test_util::drbg(b"distrust-root", b"n");
+    let root_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+    let int_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+    let leaf_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+    let root_signer = CertSigner::Ecdsa(&root_key);
+    let int_signer = CertSigner::Ecdsa(&int_key);
+    let root_name = DistinguishedName::common_name("distrust-root");
+    let int_name = DistinguishedName::common_name("distrust-int");
+    let ca_exts = [
+        basic_constraints(true, None).unwrap(),
+        key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
+    ];
+    // Two root certificates for the same name and key (a re-issue):
+    // only the serial differs, so their fingerprints differ.
+    let mk_root = |serial| {
+        Certificate::self_signed_with_extensions(
+            &root_signer,
+            &root_name,
+            &validity(),
+            serial,
+            &ca_exts,
+        )
+        .unwrap()
+        .to_der()
+        .to_vec()
+    };
+    let root_der = mk_root(1);
+    let reissued_root_der = mk_root(9);
+    assert_ne!(root_der, reissued_root_der);
+    let int = Certificate::issue_with_extensions(
+        &root_signer,
+        &root_name,
+        &int_name,
+        &straumr_crypto::keys::AnyPublicKey::Ecdsa(int_key.public_key()),
+        &validity(),
+        2,
+        &ca_exts,
+    )
+    .unwrap();
+    let leaf = Certificate::issue_with_extensions(
+        &int_signer,
+        &int_name,
+        &DistinguishedName::common_name("distrust-leaf"),
+        &straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf_key.public_key()),
+        &validity(),
+        3,
+        &[
+            basic_constraints(false, None).unwrap(),
+            key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
+        ],
+    )
+    .unwrap();
+    let chain = alloc::vec![leaf.to_der().to_vec(), int.to_der().to_vec()];
+    let mut with_root = chain.clone();
+    with_root.push(root_der.clone());
+
+    let mut store = RootCertStore::new();
+    store.add_der(root_der.clone()).unwrap();
+    verify_chain_now(&store, &chain).unwrap();
+    verify_chain_now(&store, &with_root).unwrap();
+
+    // Distrusted after it was added.
+    let mut s = store.clone();
+    s.distrust_cert_sha256(crate::CertSha256(sha256(&root_der)));
+    assert!(s.is_distrusted(&root_der));
+    assert_eq!(
+        why(verify_chain_now(&s, &chain)),
+        Fault::from(Reason::Distrusted)
+    );
+    assert_eq!(
+        why(verify_chain_now(&s, &with_root)),
+        Fault::from(Reason::Distrusted)
+    );
+    // A certificate issued directly by the distrusted root has no
+    // issuer to resolve either.
+    assert!(verify_chain_now(&s, &chain[1..]).is_err());
+    assert!(verify_chain_now(&store, &chain[1..]).is_err()); // CA cannot be a TLS leaf
+
+    // Distrusted before it was added: the order does not matter.
+    let mut s = RootCertStore::new();
+    s.distrust_cert_sha256(crate::CertSha256(sha256(&root_der)));
+    s.add_der(root_der.clone()).unwrap();
+    assert_eq!(
+        why(verify_chain_now(&s, &chain)),
+        Fault::from(Reason::Distrusted)
+    );
+
+    // A fingerprint names one certificate, not its key: a re-issued
+    // root for the same key that is also in the store still anchors
+    // the chain, whichever of the two was added first.
+    for first_is_distrusted in [true, false] {
+        let mut s = RootCertStore::new();
+        s.distrust_cert_sha256(crate::CertSha256(sha256(&root_der)));
+        if first_is_distrusted {
+            s.add_der(root_der.clone()).unwrap();
+            s.add_der(reissued_root_der.clone()).unwrap();
+        } else {
+            s.add_der(reissued_root_der.clone()).unwrap();
+            s.add_der(root_der.clone()).unwrap();
+        }
+        verify_chain_now(&s, &chain).unwrap();
+    }
+
+    // The original store is untouched.
+    verify_chain_now(&store, &chain).unwrap();
+}
+
+#[test]
+fn intermediate_with_serverauth_eku_passes() {
+    // serverAuth on the intermediate covers the server chain purpose.
+    let (store, chain) = build_chain_with_int_eku(&[oid::ID_KP_SERVER_AUTH]);
+    verify_chain_now(&store, &chain).unwrap();
+}
+
+#[test]
+fn intermediate_with_any_eku_passes() {
+    // anyExtendedKeyUsage on the intermediate satisfies every purpose.
+    let (store, chain) = build_chain_with_int_eku(&[oid::ANY_EXTENDED_KEY_USAGE]);
+    verify_chain_now(&store, &chain).unwrap();
+}
+
+#[test]
+fn intermediate_eku_without_serverauth_is_rejected() {
+    // A TLS-scoped intermediate that carries an extKeyUsage NOT including
+    // serverAuth (here only clientAuth) must NOT be usable to issue a
+    // serverAuth leaf - EKU is now chained to intermediates.
+    let (store, chain) = build_chain_with_int_eku(&[oid::ID_KP_CLIENT_AUTH]);
+    assert_eq!(
+        why(verify_chain_now(&store, &chain)),
+        Fault::at(Reason::Purpose, 1)
+    );
+}

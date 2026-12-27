@@ -24,7 +24,7 @@ pub(crate) use handshake::{
 };
 #[cfg(test)]
 pub(crate) use handshake12::{CertificateRequest12, ServerKeyExchange, signed_message};
-pub(crate) use primitives::{CipherSuite, NamedGroup, Random};
+pub(crate) use primitives::{CipherSuite, NamedGroup, Random, legacy_suite_name};
 pub use primitives::{ExtensionType, SignatureScheme};
 pub(crate) use record::{
     Framing, ParsedRecord, RecordHeader, encode_header, fragments, is_legal_record_version,
@@ -156,7 +156,8 @@ pub(crate) fn with_len_u8(out: &mut Vec<u8>, f: impl FnOnce(&mut Vec<u8>)) {
     f(out);
     let len = out.len() - pos - 1;
     assert!(len <= 0xFF, "with_len_u8: block of {len} bytes exceeds 255");
-    out[pos] = u8::try_from(len).expect("length fits the checked wire field");
+    let [.., low] = len.to_be_bytes();
+    out[pos] = low;
 }
 
 /// Writes a block produced by `f`, prefixed by its `u16` length.
@@ -174,8 +175,8 @@ pub(crate) fn with_len_u16(out: &mut Vec<u8>, f: impl FnOnce(&mut Vec<u8>)) {
         inner <= 0xFFFF,
         "with_len_u16: block of {inner} bytes exceeds 65535",
     );
-    let len = u16::try_from(inner).expect("length fits the checked wire field");
-    out[pos..pos + 2].copy_from_slice(&len.to_be_bytes());
+    let [.., high, low] = inner.to_be_bytes();
+    out[pos..pos + 2].copy_from_slice(&[high, low]);
 }
 
 /// Writes a block produced by `f`, prefixed by its `u24` length.
@@ -190,6 +191,6 @@ pub(crate) fn with_len_u24(out: &mut Vec<u8>, f: impl FnOnce(&mut Vec<u8>)) {
         inner <= 0xFF_FFFF,
         "with_len_u24: block of {inner} bytes exceeds 16_777_215",
     );
-    let len = u32::try_from(inner).expect("length fits the checked wire field");
-    out[pos..pos + 3].copy_from_slice(&len.to_be_bytes()[1..]);
+    let [.., high, mid, low] = inner.to_be_bytes();
+    out[pos..pos + 3].copy_from_slice(&[high, mid, low]);
 }

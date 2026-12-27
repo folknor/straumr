@@ -19,9 +19,13 @@ fn prime_curves() {
                 let mut scalar = vec![0x5a; curve.order_len()];
                 scalar[0] = 0;
                 hide(&mut scalar[..]);
-                let read = BoxedEcdsaPrivateKey::from_bytes(curve, &scalar).unwrap();
-                let drawn = BoxedEcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
-                for key in [&read, &drawn] {
+                let read = EcdsaPrivateKey::from_bytes(curve, &scalar).unwrap();
+                // In more octets than fit, which do not show either.
+                let mut wide = [vec![0; 80], scalar.clone()].concat();
+                hide(&mut wide[..]);
+                let wide = EcdsaPrivateKey::from_bytes(curve, &wide).unwrap();
+                let drawn = EcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
+                for key in [&read, &wide, &drawn] {
                     assert!(hidden(&key.to_bytes()) >= curve.order_len() - 1);
                     let public = key.public_key();
                     assert_eq!(hidden(&public.to_sec1()), 0);
@@ -35,8 +39,8 @@ fn prime_curves() {
                     });
                 }
 
-                let ours = BoxedEcdhPrivateKey::from(read);
-                let theirs = BoxedEcdhPrivateKey::try_generate(curve, &mut rng).unwrap();
+                let ours = EcdhPrivateKey::from(read);
+                let theirs = EcdhPrivateKey::try_generate(curve, &mut rng).unwrap();
                 let mut one = ours.diffie_hellman(&theirs.public_key()).unwrap();
                 let mut other = theirs.diffie_hellman(&ours.public_key()).unwrap();
                 assert!(all_hidden(&one) && all_hidden(&other));
@@ -77,7 +81,7 @@ fn x25519() {
 #[ignore = "requires Valgrind Memcheck and a release build"]
 fn a_secret_in_the_verification_is_reported() {
     check_reports("Conditional jump", || {
-        let key = BoxedEcdsaPrivateKey::from_bytes(CurveId::P256, &[0x5a; 32]).unwrap();
+        let key = EcdsaPrivateKey::from_bytes(CurveId::P256, &[0x5a; 32]).unwrap();
         let signature = key.sign::<crate::hash::Sha256>(NOT_THE_KEY).unwrap();
         let mut digest = crate::hash::sha256(NOT_THE_KEY);
         hide(&mut digest);

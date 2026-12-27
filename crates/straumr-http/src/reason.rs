@@ -25,7 +25,7 @@ impl fmt::Display for InvalidSetting {
         write!(f, "the client setting {} cannot be used", self.0)
     }
 }
-impl std::error::Error for InvalidSetting {}
+impl std::error::Error for InvalidSetting where Self: Send + Sync + 'static {}
 
 /// A list of reasons, each with its sentence.
 macro_rules! reasons {
@@ -39,7 +39,10 @@ macro_rules! reasons {
                 f.write_str(match self { $(Self::$variant => $text,)* })
             }
         }
-        impl std::error::Error for $name {}
+        impl std::error::Error for $name
+        where
+            Self: Send + Sync + 'static,
+        {}
     };
 }
 
@@ -180,7 +183,7 @@ impl fmt::Display for DecodeError {
         }
     }
 }
-impl std::error::Error for DecodeError {}
+impl std::error::Error for DecodeError where Self: Send + Sync + 'static {}
 
 /// Where and how the JSON of a response is not what was asked for: the source of
 /// [`ErrorKind::Json`](crate::ErrorKind::Json). It has none of the text.
@@ -238,4 +241,4 @@ impl fmt::Display for InvalidJson {
         write!(f, "{fault}, at line {} column {}", self.line, self.column)
     }
 }
-impl std::error::Error for InvalidJson {}
+impl std::error::Error for InvalidJson where Self: Send + Sync + 'static {}

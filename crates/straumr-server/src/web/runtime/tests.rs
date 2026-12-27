@@ -1,0 +1,751 @@
+use super::*;
+use {
+    crate::clock::{hand, system},
+    straumr_test_support::AskedClock,
+    tokio::time::timeout,
+};
+
+#[tokio::test]
+async fn an_interruption_retries_inside_the_original_wait() {
+    for expire in [false, true] {
+        let mut attempts = 0;
+        let until = hand::now() + Duration::from_secs(1);
+        let result = timed(&hand::clock(), Deadline::NEVER, Deadline::at(until), |_| {
+            attempts += 1;
+            if attempts == 1 {
+                if expire {
+                    hand::set(until);
+                }
+                return Poll::Ready(Err(io::ErrorKind::Interrupted.into()));
+            }
+            Poll::Ready(Ok(17))
+        })
+        .await;
+        if expire {
+            assert!(crate::time::is_expired(&result.unwrap_err()));
+            assert_eq!(attempts, 1);
+        } else {
+            assert_eq!(result.unwrap(), 17);
+            assert_eq!(attempts, 2);
+        }
+    }
+}
+
+#[tokio::test]
+async fn lingering_never_reads_past_eof() {
+    struct Input(&'static [u8], bool);
+    impl AsyncRead for Input {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            assert!(!self.1, "read past EOF");
+            self.1 = self.0.is_empty();
+            let n = buf.remaining().min(self.0.len());
+            buf.put_slice(&self.0[..n]);
+            self.0 = &self.0[n..];
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+    let input = Input(b"GET / HTTP/1.1\r\n", false);
+    let mut response = Vec::new();
+    let upgrade = serve_connection(
+        tokio::io::join(input, &mut response),
+        &App::default(),
+        Config::default(),
+        ContextInfo::default(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    assert!(upgrade.is_none());
+    drop(upgrade);
+    assert!(response.starts_with(b"HTTP/1.1 400 "));
+}
+
+/// A client that has ended its input, and what comes of the server's own end.
+struct Gone {
+    input: &'static [u8],
+    /// Without one that end waits for ever.
+    error: Option<fn() -> io::Error>,
+    /// Has the server stop as it ends its output, which goes well then without an error.
+    stop: Option<StopSource>,
+    /// It has not ended its input, and says nothing more.
+    stays: bool,
+}
+impl AsyncRead for Gone {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.stays && self.input.is_empty() {
+            return Poll::Pending;
+        }
+        buf.put_slice(std::mem::take(&mut self.input));
+        Poll::Ready(Ok(()))
+    }
+}
+impl AsyncWrite for Gone {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Poll::Ready(Ok(data.len()))
+    }
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Some(stop) = &self.stop {
+            stop.stop();
+        }
+        match self.error {
+            Some(error) => Poll::Ready(Err(error())),
+            None if self.stays => Poll::Ready(Ok(())),
+            None => Poll::Pending,
+        }
+    }
+}
+/// Its reply to HTTP/1.0 ends with the connection.
+fn unmeasured() -> (App, &'static [u8]) {
+    let mut app = App::default();
+    app.route(crate::Method::GET, "/", crate::BodyLimit(0), |_| async {
+        let response = crate::Response::new(crate::FinalStatus::OK);
+        crate::web::Reply::reader(response, None, &b"all of it"[..])
+    });
+    (app, b"GET / HTTP/1.0\r\n\r\n")
+}
+
+/// Nor is one that finds the client gone, whether there is a stop or not. What a reply
+/// needs of it has failed in any case.
+#[tokio::test]
+async fn a_goodbye_that_fails_during_a_stop_is_no_failure() {
+    let (app, old) = unmeasured();
+    let errors: [(fn() -> io::Error, bool); 5] = [
+        (|| io::ErrorKind::NotConnected.into(), true),
+        (|| io::ErrorKind::ConnectionReset.into(), true),
+        (|| io::ErrorKind::BrokenPipe.into(), true),
+        (|| straumr_time::over(io::ErrorKind::TimedOut.into()), false),
+        (|| io::ErrorKind::PermissionDenied.into(), false),
+    ];
+    for (error, left) in errors {
+        // The stop is there from the start, or comes with the goodbye.
+        for (stop, early, input) in [
+            (false, false, &b""[..]),
+            (true, true, b""),
+            (true, false, b""),
+            (false, false, old),
+            (true, false, old),
+        ] {
+            let source = StopSource::new();
+            if early {
+                source.stop();
+            }
+            let info = ContextInfo {
+                stop: source.token(),
+                ..ContextInfo::default()
+            };
+            let stream = Gone {
+                input,
+                error: Some(error),
+                stop: stop.then_some(source),
+                stays: false,
+            };
+            let (tx, events) = std::sync::mpsc::sync_channel(4);
+            let sink = EventSink::new(tx);
+            let served = serve_connection(stream, &app, Config::default(), info, sink.into());
+            let ended = served.await.err().map(|ended| ended.phase);
+            let expected = if input.is_empty() {
+                (!stop && !left).then_some(Phase::Linger)
+            } else {
+                Some(Phase::Response)
+            };
+            assert_eq!(ended, expected, "stop={stop} {early} {:?}", error());
+            assert_eq!(events.try_iter().count(), 0);
+        }
+    }
+}
+
+/// The rest of an upload that nobody wants does not come. The server waits for that no
+/// longer than it says, which is told unless it is on its way out.
+#[tokio::test]
+async fn a_stop_excuses_what_goes_wrong_behind_the_goodbye() {
+    let app = App::default();
+    for stop in [false, true] {
+        let source = StopSource::new();
+        let info = ContextInfo {
+            stop: source.token(),
+            ..ContextInfo::default()
+        };
+        let stream = Gone {
+            input: b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 9\r\n\r\n",
+            error: None,
+            stop: stop.then_some(source),
+            stays: true,
+        };
+        let mut config = Config::default();
+        config.transport.linger_timeout = Duration::from_millis(20);
+        let (tx, events) = std::sync::mpsc::sync_channel(4);
+        let served = serve_connection(stream, &app, config, info, EventSink::new(tx).into()).await;
+        assert!(served.is_ok());
+        let told: Vec<_> = events.try_iter().collect();
+        if stop {
+            assert!(told.is_empty(), "{told:?}");
+        } else {
+            let [ListenerEvent::Failure { phase, cause, .. }] = &told[..] else {
+                panic!("{told:?}");
+            };
+            let expected = (Phase::Linger, crate::FailureCause::Timeout);
+            assert_eq!((*phase, *cause), expected);
+        }
+    }
+}
+
+/// Whoever drops the task of a connection goes by its phase, and there is no error then.
+#[tokio::test]
+async fn a_reply_that_waits_for_its_end_is_not_over() {
+    let (app, old) = unmeasured();
+    let measured = b"GET /none HTTP/1.0\r\n\r\n";
+    for (input, expected) in [(old, Phase::Response), (measured, Phase::Linger)] {
+        let place = Held::admit(Arc::default(), (1, 0), system());
+        let (mut phase, mut ended) = (Phase::Setup, None);
+        let host = Host {
+            total: Deadline::NEVER,
+            place: &place,
+            ends: Arc::default(),
+            owner: Caller,
+            threads: &Threads::shared(),
+            phase: &mut phase,
+            ended: &mut ended,
+            whose: Whose::default(),
+        };
+        let stream = Gone {
+            input,
+            error: None,
+            stop: None,
+            stays: false,
+        };
+        let (info, cfg) = (ContextInfo::default(), Config::default());
+        let serving = connection(stream, &app, &cfg, info, host);
+        assert!(timeout(Duration::from_millis(50), serving).await.is_err());
+        assert_eq!(phase, expected);
+        assert_eq!(waits(phase), expected == Phase::Linger);
+    }
+}
+
+/// Its heartbeat is always due, on a clock that stands still. The turn goes back to the
+/// runtime, which comes again without a call from the source.
+#[tokio::test]
+async fn a_source_in_the_middle_of_an_event_is_polled_again_and_keeps_nobody() {
+    use crate::web::{Reply, sse};
+    use crate::{BodyLimit, Method, clock::hand};
+    let mut app = App::default();
+    app.route(Method::GET, "/", BodyLimit(0), |_| async {
+        Reply::sse(sse::Unfinished::default())
+    });
+    let mut config = Config {
+        silence: Duration::from_nanos(1),
+        ..Config::default()
+    };
+    config.transport.clocks = hand::clocks();
+    let stream = Gone {
+        input: b"GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+        error: None,
+        stop: None,
+        stays: true,
+    };
+    let (info, sink) = (ContextInfo::default(), EventSink::default());
+    let mut serving = std::pin::pin!(serve_connection(stream, &app, config, info, sink.into()));
+    let calls = Arc::new(sse::Calls::default());
+    let waker = std::task::Waker::from(Arc::clone(&calls));
+    for polls in 1..4 {
+        let polled = serving.as_mut().poll(&mut Context::from_waker(&waker));
+        assert!(polled.is_pending());
+        assert_eq!(calls.count(), polls);
+    }
+    // Which ends once the time moves.
+    hand::pass(Duration::from_secs(1));
+    let polled = serving.as_mut().poll(&mut Context::from_waker(&waker));
+    let Poll::Ready(Err(ended)) = polled else {
+        panic!("it was silent for too long")
+    };
+    assert_eq!(ended.cause, crate::FailureCause::Application);
+}
+
+/// The caller of `serve_connection` may have dropped its source long ago.
+#[tokio::test]
+async fn a_source_that_is_gone_is_no_stop() {
+    use tokio::io::{AsyncReadExt, duplex};
+    const TIME: Duration = Duration::from_secs(5);
+    for stop in [false, true] {
+        let source = StopSource::new();
+        let info = ContextInfo {
+            stop: source.token(),
+            ..ContextInfo::default()
+        };
+        if stop {
+            source.stop();
+        }
+        drop(source);
+        let (stream, mut peer) = duplex(4096);
+        let app = App::default();
+        let served = serve_connection(stream, &app, Config::default(), info, Default::default());
+        let client = async move {
+            let mut response = Vec::new();
+            if !stop {
+                // In two parts, so that the driver waits with half a head.
+                peer.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+                tokio::task::yield_now().await;
+                peer.write_all(b"Host: a\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
+            peer.read_to_end(&mut response).await.unwrap();
+            response
+        };
+        let both = async { tokio::join!(served, client) };
+        let (served, response) = timeout(TIME, both).await.expect("it goes on");
+        assert!(served.unwrap().is_none());
+        if stop {
+            assert!(response.is_empty());
+        } else {
+            assert!(response.starts_with(b"HTTP/1.1 404 "));
+        }
+    }
+}
+
+#[tokio::test]
+async fn web_driver_expiry_inside_a_handler_prevents_output() {
+    use crate::{BodyLimit, FailureCause, FinalStatus, Method, Response};
+    let mut cfg = Config::default();
+    cfg.transport.clocks = hand::clocks();
+    cfg.transport.connection_timeout = Duration::from_secs(1);
+    let mut app = App::default();
+    app.route(Method::GET, "/", BodyLimit(0), |_| async {
+        hand::pass(Duration::from_secs(1));
+        Response::new(FinalStatus::OK)
+    });
+    let mut output = Vec::new();
+    let stream = tokio::io::join(&b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"[..], &mut output);
+    let failed = serve_connection(
+        stream,
+        &app,
+        cfg,
+        ContextInfo::default(),
+        Default::default(),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert_eq!(failed.phase, Phase::Connection);
+    assert_eq!(
+        failed.cause,
+        FailureCause::Cancelled(Cancelled::ConnectionDeadline)
+    );
+    assert!(output.is_empty());
+}
+
+#[tokio::test]
+async fn web_driver_expiry_while_pending_prevents_another_poll() {
+    let end = Deadline::after(hand::now(), Duration::from_secs(1));
+    let task = async {
+        hand::pass(Duration::from_secs(1));
+        tokio::task::yield_now().await;
+        panic!("continued after deadline");
+    };
+    assert!(within(&hand::clock(), end, task).await.is_none());
+}
+
+#[tokio::test]
+async fn web_driver_cancelling_the_listener_signals_its_workers() {
+    use crate::{BodyLimit, FinalStatus, Method, Response};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let mut app = App::default();
+    app.blocking_route(Method::GET, "/", BodyLimit(0), move |req| {
+        tx.try_send(req.info).unwrap();
+        Response::new(FinalStatus::OK)
+    });
+    let serving = tokio::spawn(Server::new(app).tcp(listener, std::future::pending()));
+    let mut peer = TcpStream::connect(addr).await.unwrap();
+    peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+        .await
+        .unwrap();
+    let info = timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!info.stop.stopping());
+    serving.abort();
+    assert!(serving.await.unwrap_err().is_cancelled());
+    assert!(info.stop.stopping());
+}
+
+#[tokio::test]
+async fn web_driver_each_partial_write_spends_the_same_time() {
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+    };
+    struct Partial(usize);
+    impl AsyncWrite for Partial {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.0 += 1;
+            hand::pass(Duration::from_secs(1));
+            Poll::Ready(Ok(1))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    for total in [true, false] {
+        let mut cfg = Config::default();
+        cfg.transport.clocks = hand::clocks();
+        let budget = Duration::from_secs(1);
+        if total {
+            cfg.transport.connection_timeout = budget;
+        } else {
+            cfg.transport.write_timeout = budget;
+        }
+        let mut output = Partial(0);
+        let stream = tokio::io::join(&b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"[..], &mut output);
+        let failed = serve_connection(
+            stream,
+            &App::default(),
+            cfg,
+            ContextInfo::default(),
+            Default::default(),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(output.0, 1);
+        assert_eq!(
+            failed.phase,
+            if total {
+                Phase::Connection
+            } else {
+                Phase::Response
+            }
+        );
+    }
+}
+
+/// The stop comes while the clock is asked for the nth time after the request
+/// has been read. The third time the application has it.
+#[tokio::test]
+async fn no_request_is_served_once_the_stop_is_there() {
+    use crate::{BodyLimit, FinalStatus, Method, Response};
+    use std::cell::{Cell, RefCell};
+    thread_local! {
+        static STOP: RefCell<Option<StopSource>> = const { RefCell::new(None) };
+        /// How often to ask the clock until then, once the input is read.
+        static ASKED: Cell<Option<u32>> = const { Cell::new(None) };
+    }
+    let clock = AskedClock::new(|| {
+        if let Some(left) = ASKED.get() {
+            ASKED.set(left.checked_sub(1));
+            if left == 0 {
+                STOP.with_borrow(|stop| stop.as_ref().unwrap().stop());
+            }
+        }
+    });
+    struct Input(&'static [u8], u32);
+    impl AsyncRead for Input {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if !self.0.is_empty() {
+                ASKED.set(Some(self.1));
+            }
+            buf.put_slice(std::mem::take(&mut self.0));
+            Poll::Ready(Ok(()))
+        }
+    }
+    let good: &[u8] = b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
+    let bad: &[u8] = b"GET / HTTP/1.1\r\n\r\n";
+    for (input, asked, answered, failed) in [
+        (good, 0, false, false),
+        (good, 1, false, false),
+        (good, 2, true, false),
+        // Judged all the same.
+        (bad, 0, false, true),
+    ] {
+        let source = StopSource::new();
+        let info = ContextInfo {
+            stop: source.token(),
+            ..ContextInfo::default()
+        };
+        STOP.set(Some(source));
+        let mut cfg = Config::default();
+        cfg.transport.clocks.monotonic = Some(clock.handle());
+        let mut app = App::default();
+        app.route(Method::GET, "/", BodyLimit(0), |_| async {
+            Response::new(FinalStatus::OK)
+        });
+        let (tx, events) = std::sync::mpsc::sync_channel(4);
+        let mut output = Vec::new();
+        let stream = tokio::io::join(Input(input, asked), &mut output);
+        let served = serve_connection(stream, &app, cfg, info, EventSink::new(tx).into()).await;
+        assert!(served.is_ok());
+        assert!(ASKED.get().is_none(), "the stop never came");
+        assert_eq!(!output.is_empty(), answered, "{asked}");
+        assert_eq!(events.try_iter().count(), usize::from(failed), "{asked}");
+    }
+}
+
+/// Two requests come in one read, and the stop with the nth look at the clock after that. A
+/// request that the connection comes to later is refused, also behind one that it has taken.
+#[tokio::test]
+async fn no_http2_request_is_taken_once_the_stop_is_there() {
+    use crate::{
+        BodyLimit, FinalStatus, Method, Response,
+        h2::{
+            ErrorCode,
+            conn::{ClientConn, Event, RequestMarks, RequestParts, ResetCause, Scheme},
+            frame::StreamId,
+        },
+    };
+    use std::cell::{Cell, RefCell};
+    use straumr_http_core::{Authority, OriginForm};
+    thread_local! {
+        static STOP: RefCell<Option<StopSource>> = const { RefCell::new(None) };
+        static ASKED: Cell<Option<u32>> = const { Cell::new(None) };
+    }
+    let clock = AskedClock::new(|| {
+        if let Some(left) = ASKED.get() {
+            ASKED.set(left.checked_sub(1));
+            if left == 0 {
+                STOP.with_borrow(|stop| stop.as_ref().unwrap().stop());
+            }
+        }
+    });
+    struct Input(Vec<u8>, u32);
+    impl AsyncRead for Input {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if !self.0.is_empty() {
+                ASKED.set(Some(self.1));
+            }
+            buf.put_slice(&std::mem::take(&mut self.0));
+            Poll::Ready(Ok(()))
+        }
+    }
+    let mut counts = Vec::new();
+    for asked in 0.. {
+        let source = StopSource::new();
+        let info = ContextInfo {
+            stop: source.token(),
+            ..ContextInfo::default()
+        };
+        STOP.set(Some(source));
+        let mut cfg = Config::default();
+        cfg.transport.clocks.monotonic = Some(clock.handle());
+        cfg.http2 = Some(crate::web::Http2::default().with_prior_knowledge(true));
+        let mut app = App::default();
+        app.route(Method::GET, "/", BodyLimit(0), |_| async {
+            Response::new(FinalStatus::OK)
+        });
+        let mut client = ClientConn::new(crate::h2::conn::Config::default());
+        let mut ask = || {
+            let parts = RequestParts {
+                method: Method::GET,
+                scheme: Scheme::Http,
+                authority: Authority::parse("a").unwrap(),
+                path: OriginForm::parse("/"),
+                fields: &[],
+                marks: RequestMarks::default(),
+            };
+            client.send_request(&parts, true).unwrap()
+        };
+        let both: [StreamId; 2] = [ask(), ask()];
+        let input = client.output().to_vec();
+        client.consume_output(input.len());
+        let mut output = Vec::new();
+        let stream = tokio::io::join(Input(input, asked), &mut output);
+        let served = serve_connection(stream, &app, cfg, info, Default::default()).await;
+        assert!(served.is_ok());
+        if ASKED.take().is_some() {
+            break;
+        }
+        let (mut wire, mut answered, mut refused) = (&output[..], Vec::new(), Vec::new());
+        while !wire.is_empty() {
+            wire = &wire[client.feed(wire)..];
+            while let Some(event) = client.poll().unwrap() {
+                match event {
+                    Event::Response { stream, .. } => answered.push(stream),
+                    Event::Reset { stream, cause, .. } => {
+                        let expected = ResetCause::Peer(ErrorCode::REFUSED_STREAM);
+                        assert_eq!(cause, expected);
+                        refused.push(stream);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        answered.sort_unstable_by_key(|stream| stream.value());
+        let (first, rest) = both.split_at(answered.len());
+        assert_eq!(answered, first, "{asked}");
+        if !first.is_empty() {
+            assert_eq!(refused, rest, "{asked}");
+        }
+        counts.push(answered.len());
+    }
+    assert!(counts.is_sorted(), "{counts:?}");
+    counts.dedup();
+    assert_eq!(counts, [0, 1, 2]);
+}
+
+/// Only the timer around a connection that waits gives way to a stop. Whoever
+/// has a request keeps the time it was given, and what a stream says itself is
+/// told, also if it looks like that.
+#[test]
+fn a_stop_hides_no_deadline_but_that_of_a_wait() {
+    let over = || Unfinished::Over;
+    for phase in [Phase::Handshake, Phase::Head, Phase::Linger] {
+        assert!(over().failure(phase, true).is_none());
+        assert!(over().failure(phase, false).is_some());
+        let said = Unfinished::Failed(Cancelled::ConnectionDeadline.into());
+        assert!(said.failure(phase, true).is_some());
+    }
+    for phase in [Phase::Handler, Phase::Body, Phase::Response, Phase::Upgrade] {
+        let failed = over().failure(phase, true).unwrap();
+        assert_eq!(failed.phase, Some(Phase::Connection));
+    }
+}
+
+/// The line of an HTTP/2 connection asks to be called again after an
+/// interruption, and passes none on.
+#[tokio::test]
+async fn an_interruption_is_no_error_to_http2() {
+    use h2::Link as _;
+    /// Every other call is interrupted.
+    struct Fickle(bool);
+    impl Fickle {
+        fn call<T>(&mut self, done: T) -> Poll<io::Result<T>> {
+            self.0 = !self.0;
+            Poll::Ready(if self.0 {
+                Err(io::ErrorKind::Interrupted.into())
+            } else {
+                Ok(done)
+            })
+        }
+    }
+    impl AsyncRead for Fickle {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let read = self.call(());
+            if matches!(read, Poll::Ready(Ok(()))) {
+                buf.put_slice(b"x");
+            }
+            read
+        }
+    }
+    impl AsyncWrite for Fickle {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.call(data.len())
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.call(())
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    let info = ContextInfo::default();
+    let place = Held::admit(Arc::default(), (info.id, info.listener), system());
+    let socket = Socket {
+        stream: Fickle(false),
+        cfg: &Config::default(),
+        total: Deadline::NEVER,
+        stop: info.stop.stopped(),
+        place: &place,
+        ends: Arc::default(),
+        owner: Caller,
+        head: true,
+        inlet: Inlet::default(),
+        whose: info.whose(),
+        phase: &mut Phase::Head,
+        ended: &mut None,
+    };
+    let mut line = Line::new(socket);
+    let mut buf = [0; 2];
+    let calls = async {
+        let wrote = poll_fn(|cx| line.poll_write(cx, b"ab")).await;
+        assert_eq!(wrote.unwrap(), 2);
+        poll_fn(|cx| line.poll_flush(cx)).await.unwrap();
+        let read = poll_fn(|cx| line.poll_read(cx, &mut buf)).await;
+        assert_eq!(read.unwrap(), 1);
+    };
+    // Whoever is interrupted is polled again without anybody else's doing.
+    timeout(Duration::from_secs(5), calls).await.unwrap();
+}
+
+#[tokio::test]
+async fn idle_buffers_expire_even_with_empty_lines_ready() {
+    let info = ContextInfo::default();
+    let place = Held::admit(Arc::default(), (info.id, info.listener), system());
+    let mut socket = Socket {
+        stream: tokio::io::join(&b"\r\n"[..], tokio::io::sink()),
+        cfg: &Config::default(),
+        total: Deadline::NEVER,
+        stop: info.stop.stopped(),
+        place: &place,
+        ends: Arc::default(),
+        owner: Caller,
+        head: true,
+        inlet: Inlet::default(),
+        whose: info.whose(),
+        phase: &mut Phase::Head,
+        ended: &mut None,
+    };
+    let mut shrunk = false;
+    let mut buf = [0; 2];
+    let n = socket
+        .idle_read(
+            &mut buf,
+            Deadline::NEVER,
+            Deadline::at(Instant::now()),
+            &mut || {
+                shrunk = true;
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(&buf[..n], b"\r\n");
+    assert!(shrunk);
+}
+
+#[test]
+fn listener_settings_use_the_last_number() {
+    let mut server = Server::new(App::default());
+    server.listener = usize::MAX;
+    assert_eq!(server.validate(0), Err(InvalidSetting::NoListener));
+    assert_eq!(server.validate(2), Err(InvalidSetting::ListenerNumbers));
+    server.validate(1).unwrap();
+    server.admission.accept_retry = Duration::ZERO;
+    assert_eq!(server.validate(1), Err(InvalidSetting::NoAcceptRetry));
+}

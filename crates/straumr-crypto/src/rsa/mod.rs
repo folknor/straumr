@@ -20,7 +20,7 @@ mod private_op;
 mod pss;
 pub use pss::{PssSalt, PssSpec};
 
-pub use key::{BoxedRsaPrivateKey, BoxedRsaPublicKey};
+pub use key::{RsaPrivateKey, RsaPublicKey};
 #[cfg(any(test, straumr_probe))]
 pub use private_op::assert_fresh_blinding;
 
@@ -58,7 +58,7 @@ pub struct RsaPolicy {
 // all RSA keys, and max_primes < 2 denies private key parsing but allows
 // public verification. Preserve these fail-closed policy intersections.
 impl RsaPolicy {
-    /// The sizes that [`BoxedRsaPrivateKey::try_generate`] makes, 2048 to 8192 bits.
+    /// The sizes that [`RsaPrivateKey::try_generate`] makes, 2048 to 8192 bits.
     /// `max_exponent_bits` and `max_primes` are those of [`DEFAULT`](Self::DEFAULT) and
     /// say nothing of a generated key, which has two primes.
     pub const GENERATION: Self = Self {
@@ -120,11 +120,12 @@ pub enum Error {
     /// Signature verification failed.
     Verification,
     /// The components of a private key do not fit together, or the public key
-    /// beside it in a PKCS#8 structure is not its own. From signing: the
-    /// result failed the check with the public exponent, because of that or
-    /// of a fault in the computation, and was not released. From generating a
-    /// key: the new key did not pass its check.
+    /// beside it in a PKCS#8 structure is not its own.
     InvalidKey,
+    /// The result of a private operation failed its check with the public exponent, so
+    /// no signature came out, or no new key. Why is not known. The computation can have
+    /// gone wrong, or a factor of the key is not prime, which nobody tests as a key is read.
+    SelfCheck,
     /// An encrypted PKCS#8 key was not decrypted, for the reason given.
     Decryption(crate::der::pkcs8::pbes2::Error),
 }
@@ -148,14 +149,18 @@ impl core::fmt::Display for Error {
             Error::EvenModulus => "even RSA modulus",
             Error::Exponent => "invalid RSA public exponent",
             Error::PrimeCount => "too many RSA prime factors",
-            Error::InvalidKey => "RSA key components are malformed",
+            Error::InvalidKey => "the components of the RSA key do not fit together",
+            Error::SelfCheck => "the result of the RSA private operation failed its check",
             Error::Decryption(_) => "the encrypted RSA key was not decrypted",
         };
         f.write_str(msg)
     }
 }
 
-impl core::error::Error for Error {
+impl core::error::Error for Error
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Der(cause) => Some(cause),

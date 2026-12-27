@@ -47,7 +47,7 @@ impl std::fmt::Display for HandoffRefused {
         f.write_str("nobody can take the connection over from this driver")
     }
 }
-impl std::error::Error for HandoffRefused {}
+impl std::error::Error for HandoffRefused where Self: Send + Sync + 'static {}
 impl From<HandoffRefused> for io::Error {
     fn from(error: HandoffRefused) -> Self {
         Self::new(io::ErrorKind::InvalidInput, error)
@@ -828,10 +828,14 @@ pub(crate) struct UploadPump {
     expect: bool,
 }
 pub(crate) enum UploadStep<'a> {
-    Continue(Deadline),
-    Read(Deadline, UploadLimit),
+    Need(UploadNeed),
     Data(&'a [u8]),
     End,
+}
+/// What has to happen before the parser can go on.
+pub(crate) enum UploadNeed {
+    Continue(Deadline),
+    Read(Deadline, UploadLimit),
 }
 
 impl UploadPump {
@@ -857,7 +861,7 @@ impl UploadPump {
                 self.pace.moved(bytes.len());
                 Ok(UploadStep::Data(bytes))
             }
-            ServerEvent::NeedInput => self.need(now),
+            ServerEvent::NeedInput => self.need(now).map(UploadStep::Need),
             ServerEvent::RequestEnd => Ok(UploadStep::End),
             _ => Err(BodyError::Invariant),
         }
@@ -865,15 +869,15 @@ impl UploadPump {
     /// What to do for the parser once it has asked for input, with its time
     /// counted from now. Asking changes nothing, so whoever may not wait can
     /// leave it to somebody else.
-    pub fn need(&self, now: Instant) -> Result<UploadStep<'static>, BodyError> {
+    pub fn need(&self, now: Instant) -> Result<UploadNeed, BodyError> {
         if self.total.passed(now) {
             return Err(BodyError::Timeout(UploadLimit::Total));
         }
         Ok(if self.expect {
-            UploadStep::Continue(Deadline::after(now, self.write).min(self.total))
+            UploadNeed::Continue(Deadline::after(now, self.write).min(self.total))
         } else {
             let (end, limit) = pace::first(self.pace.from(now), self.total);
-            UploadStep::Read(end, limit)
+            UploadNeed::Read(end, limit)
         })
     }
     /// The interim response, to be sent now. It is asked for no more. That the engine

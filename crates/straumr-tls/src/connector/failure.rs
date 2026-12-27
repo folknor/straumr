@@ -106,7 +106,10 @@ impl fmt::Debug for Failure {
         self.view().fmt(f)
     }
 }
-impl core::error::Error for Failure {
+impl core::error::Error for Failure
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self.tls() {
             Some(tls) => tls.source(),

@@ -38,7 +38,7 @@ pub struct Timer {
 /// What ends the wait of a thread, apart from what it waits for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[must_use]
-pub enum Wait {
+pub enum TimerWait {
     /// Nothing is to be waited for: the time is up.
     Expired,
     /// The thread itself, at this time of the system's. There can be more left then.
@@ -47,7 +47,7 @@ pub enum Wait {
     Signalled,
 }
 
-impl Wait {
+impl TimerWait {
     /// How long to wait now, a day at most, and no longer than until `cap` by the time of
     /// the system. `None` once the time is up. Ask again after a wait that ended for nothing.
     #[must_use]
@@ -81,24 +81,24 @@ impl Timer {
 
     /// Get ready for a wait until `end`, on the clock of this timer. Once it is over, ask
     /// again.
-    pub fn wait(&mut self, end: Deadline) -> Wait {
+    pub fn wait(&mut self, end: Deadline) -> TimerWait {
         let clock = self.alarm.cutoff().clock();
         if clock.keeps_system_time() {
             if end == Deadline::NEVER {
-                return Wait::Signalled;
+                return TimerWait::Signalled;
             }
             let now = clock.now();
             if end.passed(now) {
-                return Wait::Expired;
+                return TimerWait::Expired;
             }
-            return end.wake(now).map_or(Wait::Signalled, Wait::Until);
+            return end.wake(now).map_or(TimerWait::Signalled, TimerWait::Until);
         }
         self.alarm.set(end);
         let polled = self.alarm.poll(&mut Context::from_waker(&self.waker));
         if polled.is_ready() {
-            Wait::Expired
+            TimerWait::Expired
         } else {
-            Wait::Signalled
+            TimerWait::Signalled
         }
     }
 
@@ -175,15 +175,15 @@ mod tests {
     fn the_time_of_the_system_arms_nothing() {
         let mut timer = Timer::new(Arc::new(Unarmed), Waker::noop().clone());
         let now = Instant::now();
-        assert_eq!(timer.wait(Deadline::NEVER), Wait::Signalled);
-        assert_eq!(timer.wait(Deadline::at(now)), Wait::Expired);
+        assert_eq!(timer.wait(Deadline::NEVER), TimerWait::Signalled);
+        assert_eq!(timer.wait(Deadline::at(now)), TimerWait::Expired);
         let end = now + HOUR;
         let wait = timer.wait(Deadline::at(end));
-        assert_eq!(wait, Wait::Until(end));
+        assert_eq!(wait, TimerWait::Until(end));
         let left = wait.left(None).unwrap();
         assert!(left <= HOUR && left > HOUR / 2);
         let far = timer.wait(Deadline::after(now, MAX_WAIT * 3));
-        assert!(matches!(far, Wait::Until(at) if at <= Instant::now() + MAX_WAIT));
+        assert!(matches!(far, TimerWait::Until(at) if at <= Instant::now() + MAX_WAIT));
         assert!(SystemClock.keeps_system_time());
     }
 
@@ -194,13 +194,13 @@ mod tests {
         let woken = Arc::new(Woken::default());
         let clock = Arc::new(Hand(Arc::clone(&time)));
         let mut timer = Timer::new(clock, Arc::clone(&woken).into());
-        assert_eq!(timer.wait(Deadline::NEVER), Wait::Signalled);
+        assert_eq!(timer.wait(Deadline::NEVER), TimerWait::Signalled);
         assert_eq!(woken.0.load(Ordering::Relaxed), 0);
         let end = Deadline::after(start, HOUR);
-        assert_eq!(timer.wait(end), Wait::Signalled);
+        assert_eq!(timer.wait(end), TimerWait::Signalled);
         assert_eq!(woken.0.load(Ordering::Relaxed), 1);
         *time.lock().unwrap() += HOUR;
-        assert_eq!(timer.wait(end), Wait::Expired);
+        assert_eq!(timer.wait(end), TimerWait::Expired);
         assert_eq!(timer.now(), start + HOUR);
     }
 
@@ -208,11 +208,11 @@ mod tests {
     fn a_cap_of_the_systems_counts_beside_the_clock() {
         let now = Instant::now();
         let soon = Some(now + HOUR);
-        assert_eq!(Wait::Expired.left(soon), None);
-        assert_eq!(Wait::Signalled.left(None), Some(MAX_WAIT));
-        assert_eq!(Wait::Signalled.left(Some(now)), Some(Duration::ZERO));
-        assert!(Wait::Signalled.left(soon).unwrap() <= HOUR);
-        assert!(Wait::Until(now + HOUR * 2).left(soon).unwrap() <= HOUR);
-        assert_eq!(Wait::Until(now).left(soon), Some(Duration::ZERO));
+        assert_eq!(TimerWait::Expired.left(soon), None);
+        assert_eq!(TimerWait::Signalled.left(None), Some(MAX_WAIT));
+        assert_eq!(TimerWait::Signalled.left(Some(now)), Some(Duration::ZERO));
+        assert!(TimerWait::Signalled.left(soon).unwrap() <= HOUR);
+        assert!(TimerWait::Until(now + HOUR * 2).left(soon).unwrap() <= HOUR);
+        assert_eq!(TimerWait::Until(now).left(soon), Some(Duration::ZERO));
     }
 }

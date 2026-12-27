@@ -21,8 +21,8 @@ use crate::der::{
     },
     tag,
 };
-use crate::ec::{BoxedEcdsaPrivateKey, X25519PrivateKey};
-use crate::rsa::BoxedRsaPrivateKey;
+use crate::ec::{EcdsaPrivateKey, X25519PrivateKey};
+use crate::rsa::RsaPrivateKey;
 use crate::zeroize::SecretBytes;
 
 /// Why a private key cannot be read.
@@ -38,7 +38,7 @@ pub enum PrivateKeyError {
     /// The elliptic curve key is not well formed.
     Ec(crate::ec::Error),
     /// The X25519 key is not well formed.
-    X25519(crate::ec::x25519::X25519Error),
+    X25519(crate::ec::X25519Error),
     /// The ML-DSA key is not well formed.
     MlDsa(crate::mldsa::Error),
     /// A key of a kind or on a curve, or an envelope with an algorithm, that is not
@@ -68,8 +68,8 @@ impl From<crate::rsa::Error> for PrivateKeyError {
     }
 }
 
-impl From<crate::ec::x25519::X25519Error> for PrivateKeyError {
-    fn from(cause: crate::ec::x25519::X25519Error) -> Self {
+impl From<crate::ec::X25519Error> for PrivateKeyError {
+    fn from(cause: crate::ec::X25519Error) -> Self {
         Self::X25519(cause)
     }
 }
@@ -99,7 +99,10 @@ impl core::fmt::Display for PrivateKeyError {
     }
 }
 
-impl core::error::Error for PrivateKeyError {
+impl core::error::Error for PrivateKeyError
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Der(cause) => Some(cause),
@@ -130,9 +133,9 @@ impl core::error::Error for PrivateKeyError {
 )]
 pub enum AnyPrivateKey {
     /// An RSA private key (runtime-sized).
-    Rsa(BoxedRsaPrivateKey),
+    Rsa(RsaPrivateKey),
     /// An ECDSA private key on one of the supported curves.
-    Ecdsa(BoxedEcdsaPrivateKey),
+    Ecdsa(EcdsaPrivateKey),
     /// An X25519 key-agreement private key.
     X25519(X25519PrivateKey),
     /// An RFC 9881 ML-DSA signing key.
@@ -242,13 +245,13 @@ impl AnyPrivateKey {
         let info = PrivateKeyInfo::parse(plain)?;
         let alg = info.algorithm.oid();
         if alg == algorithm_oid::RSA_ENCRYPTION {
-            Ok(AnyPrivateKey::Rsa(BoxedRsaPrivateKey::from_pkcs8_info(
+            Ok(AnyPrivateKey::Rsa(RsaPrivateKey::from_pkcs8_info(
                 &info,
                 &opts.rsa_policy,
             )?))
         } else if alg == algorithm_oid::EC_PUBLIC_KEY {
             Ok(AnyPrivateKey::Ecdsa(
-                BoxedEcdsaPrivateKey::from_pkcs8_info(&info).map_err(ec_error)?,
+                EcdsaPrivateKey::from_pkcs8_info(&info).map_err(ec_error)?,
             ))
         } else if crate::mldsa::ParameterSet::from_oid(alg).is_some() {
             Ok(Self::MlDsa(crate::mldsa::PrivateKey::from_pkcs8_info(
@@ -287,12 +290,11 @@ impl AnyPrivateKey {
             Some(PemLabel::PrivateKey) => (der()?, false),
             Some(PemLabel::EncryptedPrivateKey) => (der()?, true),
             Some(PemLabel::EcPrivateKey) => {
-                let key = BoxedEcdsaPrivateKey::from_sec1_der(&der()?).map_err(ec_error)?;
+                let key = EcdsaPrivateKey::from_sec1_der(&der()?).map_err(ec_error)?;
                 return Ok(Self::Ecdsa(key));
             }
             Some(PemLabel::RsaPrivateKey) => {
-                let key =
-                    BoxedRsaPrivateKey::from_pkcs1_der_with_policy(&der()?, &opts.rsa_policy)?;
+                let key = RsaPrivateKey::from_pkcs1_der_with_policy(&der()?, &opts.rsa_policy)?;
                 return Ok(Self::Rsa(key));
             }
             _ => return Err(der_error(block.unwanted()).into()),
@@ -366,7 +368,7 @@ mod tests {
     #[test]
     fn dispatch_ecdsa() {
         let mut r = rng(b"any-ec");
-        let sk = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut r).unwrap();
+        let sk = EcdsaPrivateKey::try_generate(CurveId::P256, &mut r).unwrap();
         let der = sk.to_pkcs8_der();
         match AnyPrivateKey::from_pkcs8_der(&der, PrivateKeyReadOptions::new()).unwrap() {
             AnyPrivateKey::Ecdsa(k) => {
@@ -422,7 +424,7 @@ mod tests {
     fn a_text_gives_its_only_private_key() {
         use crate::der::{Error as DerError, PemError, pem_encode};
         let read = |pem: &str| AnyPrivateKey::from_pem(pem, PrivateKeyReadOptions::new());
-        let ec = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng(b"any-pem")).unwrap();
+        let ec = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng(b"any-pem")).unwrap();
         let rsa = crate::test_util::rsa_test_key_a();
         let pems = [
             ec.to_sec1_pem(),
@@ -522,13 +524,11 @@ mod tests {
         let encrypted = key
             .to_pkcs8_der_encrypted(b"pw", &params, &mut rng(b"rsa-policy-der"))
             .unwrap();
-        let read = |policy| {
-            BoxedRsaPrivateKey::from_pkcs8_der_encrypted_with_policy(&encrypted, b"pw", policy)
-        };
+        let read =
+            |policy| RsaPrivateKey::from_pkcs8_der_encrypted_with_policy(&encrypted, b"pw", policy);
         assert!(read(&strict).is_err() && read(&crate::rsa::RsaPolicy::DEFAULT).is_ok());
         let public = key.public_key().to_pkcs1_pem();
-        let read =
-            |policy| crate::rsa::BoxedRsaPublicKey::from_pkcs1_pem_with_policy(&public, policy);
+        let read = |policy| crate::rsa::RsaPublicKey::from_pkcs1_pem_with_policy(&public, policy);
         assert!(read(&strict).is_err() && read(&crate::rsa::RsaPolicy::DEFAULT).is_ok());
         let defaults = PrivateKeyReadOptions::new().password(b"pw");
         assert!(AnyPrivateKey::from_pem(&pem, defaults).is_ok());
@@ -541,7 +541,7 @@ mod tests {
     #[test]
     fn encrypted_roundtrip_and_password_errors() {
         let mut r = rng(b"any-enc");
-        let sk = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut r).unwrap();
+        let sk = EcdsaPrivateKey::try_generate(CurveId::P256, &mut r).unwrap();
         let params = crate::der::pkcs8::pbes2::Pbes2Params {
             kdf: crate::der::pkcs8::pbes2::KdfChoice::Pbkdf2HmacSha256 { iterations: 10_000 },
             cipher: crate::der::pkcs8::pbes2::CipherChoice::Aes256Gcm,

@@ -595,7 +595,7 @@ mod tests {
 
         // The queue is asked before the key. TLS 1.3 has it the other way round.
         let mut write = RecordCrypter12::new(AeadKey::zeroed(AeadAlgorithm::Aes128Gcm), &[0; 4]);
-        write.set_seq_for_test(AeadAlg::Aes128Gcm.max_tls_write_records_per_key());
+        write.set_seq_for_test(AeadAlg::Aes128Gcm.write_records_per_key().max());
         let mut records = Records12::new();
         records.write = Some(write.into());
         let full = crate::tls::limits::MAX_PENDING_OUTPUT;
@@ -614,7 +614,7 @@ mod tests {
     #[test]
     fn close_notify_at_write_cap_latches_error() {
         let mut write = RecordCrypter12::new(AeadKey::zeroed(AeadAlgorithm::Aes128Gcm), &[0; 4]);
-        write.set_seq_for_test(AeadAlg::Aes128Gcm.max_tls_write_records_per_key());
+        write.set_seq_for_test(AeadAlg::Aes128Gcm.write_records_per_key().max());
         let mut records = Records12::new();
         records.write = Some(write.into());
 

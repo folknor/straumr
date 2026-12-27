@@ -582,7 +582,7 @@ pub(super) fn synthetic_hrr_record(suite: CipherSuite, selected_group: NamedGrou
 
     // key_share extension body: selected_group u16.
     let mut ks_body = Vec::new();
-    put_u16(&mut ks_body, selected_group.0);
+    put_u16(&mut ks_body, selected_group.codepoint());
 
     // supported_versions extension body: 0x0304.
     let sv_body = alloc::vec![0x03, 0x04];
@@ -627,7 +627,7 @@ pub(super) fn synthetic_cookie_only_hrr_record(cookie: &[u8]) -> Vec<u8> {
         cipher_suite: CipherSuite::AES_128_GCM_SHA256,
         extensions: alloc::vec![
             (ExtensionType::SUPPORTED_VERSIONS, alloc::vec![0x03, 0x04]),
-            (ExtensionType(0x002c), cookie_body),
+            (ExtensionType::numbered(0x002c), cookie_body),
         ],
     };
     let mut out = Vec::new();
@@ -657,7 +657,7 @@ fn client_hello_shares(record: &[u8]) -> Vec<(NamedGroup, Vec<u8>)> {
 fn retry_record(selected_group: crate::tls::codec::NamedGroup) -> Vec<u8> {
     use crate::tls::codec::{CipherSuite, ExtensionType, ServerHello, put_u16, write_record};
     let mut ks_body = Vec::new();
-    put_u16(&mut ks_body, selected_group.0);
+    put_u16(&mut ks_body, selected_group.codepoint());
     let sh = ServerHello {
         random: crate::tls::codec::HRR_RANDOM,
         session_id: Vec::new(),

@@ -2,7 +2,7 @@
 #![cfg(all(feature = "tokio", feature = "json", feature = "form"))]
 
 use straumr_server::{
-    BodyLimit, EventSink, Response,
+    BodyLimit, Response,
     web::{runtime::Server, *},
 };
 use tokio::{
@@ -202,7 +202,7 @@ async fn gateway_upload_sizes() {
             &app,
             Config::default(),
             ContextInfo::default(),
-            EventSink::default()
+            Default::default()
         ),
         send
     );

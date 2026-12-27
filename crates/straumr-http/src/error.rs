@@ -1,7 +1,7 @@
 use crate::{SocksReply, StatusCode, socket::DialError, tls::TlsPeer};
 use std::{error::Error as StdError, fmt, io, sync::Arc};
 use straumr_base::{Shown, panics::Contained};
-use straumr_diagnostics::{HttpDialStage, HttpFailure, TlsCause};
+use straumr_diagnostics::{HttpDialStage, HttpFailure, HttpLimit, TlsCause};
 use straumr_http_core::h2::{self, conn::PeerGoAway, frame::StreamId};
 use straumr_time::Deadline;
 use straumr_tls::tls;
@@ -84,19 +84,53 @@ pub enum LimitKind {
     /// response, 8 KiB each. Not a setting.
     ResponseLine,
     /// [`ClientLimits::h2_response_header_list_size`](crate::ClientLimits::h2_response_header_list_size).
-    /// If the source is a `ConnError`, a field block was too large before it was
+    /// It is for each list of fields in a response, and for those of its interim heads
+    /// together. If the source is a `ConnError`, a field block was too large before it was
     /// decoded. That ends the connection, for requests it had nothing to do with
     /// too.
     ResponseHeaderList,
+    /// More `CONTINUATION` frames in one HTTP/2 field block than any response needs. Not a
+    /// setting. This and the next two end the connection.
+    H2Continuations,
+    /// Too many HTTP/2 frames that carry no message, such as `PING`, for the requests
+    /// and the content that went over the connection. Not a setting, but it is higher with
+    /// more than 100 [`ClientLimits::h2_streams`](crate::ClientLimits::h2_streams).
+    H2ControlFrames,
+    /// The server sent HTTP/2 frames that need an answer, and too many of those wait in the
+    /// output for it to take them. Not a setting, as [`Self::H2ControlFrames`].
+    H2UnreadAnswers,
     /// [`Config::wire_limit`](crate::Config::wire_limit).
     WireBody,
     /// The zstd window exceeds 16 MiB.
     DecoderWindow,
-    /// [`Config::body_limit`](crate::Config::body_limit) or
+    /// [`Config::decoded_limit`](crate::Config::decoded_limit) or
     /// [`Request::decoded_limit`](crate::Request::decoded_limit).
     DecodedBody,
     /// [`ClientLimits::buffered_body`](crate::ClientLimits::buffered_body).
     BufferedBody,
+}
+
+impl LimitKind {
+    fn diagnostic(self) -> HttpLimit {
+        match self {
+            Self::UrlBytes => HttpLimit::UrlBytes,
+            Self::RequestFields => HttpLimit::RequestFields,
+            Self::RequestFieldBytes => HttpLimit::RequestFieldBytes,
+            Self::HeaderMap => HttpLimit::HeaderMap,
+            Self::InterimResponses => HttpLimit::InterimResponses,
+            Self::ResponseHeadBytes => HttpLimit::ResponseHeadBytes,
+            Self::ResponseFields => HttpLimit::ResponseFields,
+            Self::ResponseLine => HttpLimit::ResponseLine,
+            Self::ResponseHeaderList => HttpLimit::ResponseHeaderList,
+            Self::H2Continuations => HttpLimit::H2Continuations,
+            Self::H2ControlFrames => HttpLimit::H2ControlFrames,
+            Self::H2UnreadAnswers => HttpLimit::H2UnreadAnswers,
+            Self::WireBody => HttpLimit::WireBody,
+            Self::DecoderWindow => HttpLimit::DecoderWindow,
+            Self::DecodedBody => HttpLimit::DecodedBody,
+            Self::BufferedBody => HttpLimit::BufferedBody,
+        }
+    }
 }
 
 /// What failed on this host, whatever the peer and the network did.
@@ -271,6 +305,7 @@ pub(crate) struct Evidence {
     pub reused: Option<bool>,
     pub redirected: bool,
     pub goaway: Option<PeerGoAway>,
+    pub ended_without_input: bool,
 }
 
 /// Why a request could not be made. Only what makes one gives this. It becomes an
@@ -293,7 +328,7 @@ impl From<Unbuilt> for Error {
         // As of a call that failed before it had a connection.
         let (_, evidence) = crate::session::Progress::evidence(None, &[]);
         Self {
-            evidence: Some(evidence),
+            evidence: Some(Box::new(evidence)),
             ..error
         }
     }
@@ -354,7 +389,8 @@ pub struct Error {
     /// Whose limit ended the attempt, if that is known. Only for a connect
     /// timeout.
     limit: Option<Spent>,
-    evidence: Option<Evidence>,
+    /// In a box, since every result of this crate has room for an error.
+    evidence: Option<Box<Evidence>>,
     /// What became of earlier attempts at the same requests. `None` for none.
     lost: Option<Arc<Vec<Self>>>,
     /// A response gives it as a reader, in an `io::Error`. Only [`Self::into_read`]
@@ -486,7 +522,7 @@ impl Error {
         Self {
             known: self.known.clone(),
             connect_stage: self.connect_stage,
-            evidence: self.evidence,
+            evidence: self.evidence.clone(),
             ..Self::caused(ErrorKind::TotalTimeout, Arc::new(self), true)
         }
     }
@@ -644,7 +680,7 @@ impl Error {
     pub(crate) fn diagnostic(&self) -> HttpFailure {
         use ErrorKind as Kind;
         match self.kind {
-            Kind::Limit(_) => return HttpFailure::Limit,
+            Kind::Limit(limit) => return HttpFailure::Limit(limit.diagnostic()),
             Kind::Truncated => return HttpFailure::Truncated,
             Kind::TotalTimeout => return HttpFailure::Timeout,
             Kind::TlsSetup => return HttpFailure::TlsSetup,
@@ -669,7 +705,7 @@ impl Error {
         let under_tls = || io.map_or(TlsCause::Unknown, straumr_tls::failure_cause);
         let kind = io.map(io::Error::kind);
         match self.kind {
-            Kind::Limit(_) => HttpFailure::Limit,
+            Kind::Limit(limit) => HttpFailure::Limit(limit.diagnostic()),
             Kind::Truncated => HttpFailure::Truncated,
             Kind::TlsSetup => HttpFailure::TlsSetup,
             Kind::Local(_) => HttpFailure::Local(kind),
@@ -704,16 +740,16 @@ impl Error {
     /// error says of another one.
     pub(crate) fn of_dial(mut self, connection: u64) -> Self {
         let (_, evidence) = crate::session::Progress::evidence(None, &[]);
-        self.evidence = Some(Evidence {
+        self.evidence = Some(Box::new(Evidence {
             connection,
             ..evidence
-        });
+        }));
         self
     }
 
     /// See [`Self::of_dial`]. Zero for none.
     pub(crate) fn dial(&self) -> u64 {
-        self.evidence.map_or(0, |known| known.connection)
+        self.evidence.as_ref().map_or(0, |known| known.connection)
     }
 
     /// The end of that dial.
@@ -797,10 +833,10 @@ impl Error {
             0 => self.dial(),
             given => given,
         };
-        self.evidence = Some(Evidence {
+        self.evidence = Some(Box::new(Evidence {
             connection,
             ..evidence
-        });
+        }));
         self.lost = (!lost.is_empty()).then(|| Arc::new(lost.to_vec()));
         self
     }
@@ -825,7 +861,7 @@ impl Error {
     /// complete request can still have been refused: see [`Self::unprocessed`]. The
     /// [attempts that were lost](Self::lost_attempts) count too.
     pub fn dispatch(&self) -> Option<Dispatch> {
-        self.evidence.map(|known| known.dispatch)
+        self.evidence.as_ref().map(|known| known.dispatch)
     }
 
     /// Whether it is certain that nobody acted on the HTTP request: it could not be
@@ -843,7 +879,9 @@ impl Error {
     /// about those before it. If the client [made the request again](crate::Replay), it
     /// is true only if it is certain of every attempt.
     pub fn unprocessed(&self) -> bool {
-        self.evidence.is_some_and(|known| known.unprocessed)
+        self.evidence
+            .as_ref()
+            .is_some_and(|known| known.unprocessed)
     }
 
     /// Whether an earlier request had begun on the connection when this one did. `None`
@@ -852,11 +890,34 @@ impl Error {
     ///
     /// `Some(true)` does not say that the server had closed the connection before the
     /// request came. A [`Truncated`](ErrorKind::Truncated) request can have been
-    /// answered in part, up to a piece of the response's head, which no error tells.
+    /// answered in part, up to a piece of the response's head, which no error tells of a
+    /// connection that had been used before.
     /// [`Replay::StaleConnection`](crate::Replay::StaleConnection) does make that
-    /// difference.
+    /// difference. For a new connection there is [`Self::connection_ended_without_input`].
     pub fn connection_reused(&self) -> Option<bool> {
-        self.evidence?.reused
+        self.evidence.as_ref()?.reused
+    }
+
+    /// Whether the connection of the request is known to have ended without having given HTTP
+    /// anything: no answer to any request on it, no part of one, no frame of HTTP/2 and nothing
+    /// that came unasked. A request that had not begun there can have this as well. It says that
+    /// an address takes connections, and not that there is an HTTP server.
+    ///
+    /// False also means that it is not known. It is what had been settled when the request was done
+    /// with the connection, so it is false for one that ran out of time, was refused while the client
+    /// still looked for an answer, or failed with a write after which nothing more could be read,
+    /// not even the end.
+    ///
+    /// It is about the stream of the [`Transport`](crate::Transport) alone. The TLS that this runs,
+    /// or a proxy on the way, has said something before. Over TLS only an end that the peer has
+    /// announced counts, and a connection that breaks does not. Of a connector that does not say in
+    /// [`Transport::tls_peer`](crate::Transport::tls_peer) that it runs TLS, or whose stream has other
+    /// errors than a socket, see [`Transport::io`](crate::Transport::io). After a redirect or a lost
+    /// attempt it is about the last request.
+    pub fn connection_ended_without_input(&self) -> bool {
+        self.evidence
+            .as_ref()
+            .is_some_and(|known| known.ended_without_input)
     }
 
     /// The last `GOAWAY` that is known to have come on the HTTP/2 connection of the
@@ -871,7 +932,7 @@ impl Error {
     /// [`NO_ERROR`](h2::ErrorCode::NO_ERROR) announces an ordinary end. `None` also
     /// means that it is not known. After a redirect it is about the last request.
     pub fn peer_goaway(&self) -> Option<PeerGoAway> {
-        self.evidence?.goaway
+        self.evidence.as_ref()?.goaway
     }
 
     /// The number of the connection that the request was given a place on, whether or not it
@@ -886,7 +947,7 @@ impl Error {
 
     /// Whether an earlier hop already returned a redirect that was followed.
     pub fn redirected(&self) -> bool {
-        self.evidence.is_some_and(|known| known.redirected)
+        self.evidence.as_ref().is_some_and(|known| known.redirected)
     }
 
     /// The failures behind which this client made a request of the call again, for
@@ -957,6 +1018,11 @@ impl fmt::Display for LimitKind {
             Self::ResponseLine => "a line in the head of the response is too long",
             Self::ResponseHeaderList => {
                 "the header fields of an HTTP/2 response are over the limit"
+            }
+            Self::H2Continuations => "the server cut an HTTP/2 field block into too many frames",
+            Self::H2ControlFrames => "the server sent too many HTTP/2 frames that carry no message",
+            Self::H2UnreadAnswers => {
+                "too many answers to HTTP/2 frames of the server wait for it to take them"
             }
             Self::DecoderWindow => "the decoder window is over the limit",
             Self::WireBody => "the encoded body of the response is over the limit",
@@ -1075,9 +1141,12 @@ impl fmt::Display for InvariantSite {
     }
 }
 
-impl StdError for InvariantSite {}
+impl StdError for InvariantSite where Self: Send + Sync + 'static {}
 
-impl StdError for Error {
+impl StdError for Error
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
         Some(self.source.as_ref()?.error())
     }
@@ -1183,473 +1252,4 @@ impl From<io::Error> for Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use straumr_tls::tls::{
-        AlertDescription as Alert, CertificateReason as Reason, Error as TlsError,
-        VerifierUnavailable,
-    };
-
-    /// The payload of its panic can do the same, and stays here too.
-    #[test]
-    fn a_cause_that_panics_when_it_is_dropped_costs_nobody_anything() {
-        #[derive(Debug)]
-        struct Bomb(usize);
-        impl fmt::Display for Bomb {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("bomb")
-            }
-        }
-        impl StdError for Bomb {}
-        impl Drop for Bomb {
-            fn drop(&mut self) {
-                if let Some(left) = self.0.checked_sub(1) {
-                    std::panic::panic_any(Self(left));
-                }
-            }
-        }
-        for panics in 0..4 {
-            drop(Error::with_source(ErrorKind::Connect, Bomb(panics)));
-            // The TLS error is there twice, or only beside the source.
-            let failed = || TlsError::from(tls::SignerFailure::new(Bomb(panics)));
-            drop(Error::from_tls(
-                crate::TlsPeer::Origin,
-                io::Error::other(failed()),
-            ));
-            drop(Error::new(ErrorKind::OriginTls).with_tls(crate::TlsPeer::Origin, failed()));
-        }
-    }
-
-    #[test]
-    fn a_foreign_error_says_nothing_about_a_request() {
-        let sink = Error::from(io::Error::from(io::ErrorKind::BrokenPipe));
-        assert_eq!(sink.kind(), ErrorKind::Io);
-        for error in [sink, Error::new(ErrorKind::Resume)] {
-            assert_eq!(error.dispatch(), None);
-            assert_eq!(error.connection_reused(), None);
-            assert!(!error.unprocessed() && !error.redirected());
-        }
-        let known = |dispatch, unprocessed| {
-            let known = Evidence {
-                connection: 1,
-                dispatch,
-                unprocessed,
-                reused: Some(true),
-                redirected: false,
-                goaway: None,
-            };
-            let origin = Arc::new(url::Origin::new_opaque());
-            Error::new(ErrorKind::PingTimeout).of(&origin, None, known, &[])
-        };
-        // An early answer can end a request of which nothing had gone.
-        for dispatch in [Dispatch::NotSent, Dispatch::MaybeSent, Dispatch::Sent] {
-            let ours = Error::from(known(dispatch, false).into_read());
-            assert_eq!(ours.kind(), ErrorKind::PingTimeout);
-            assert_eq!(ours.dispatch(), Some(dispatch));
-            // What a response gave is not that any more once somebody has made
-            // another `io::Error` of it.
-            for unprocessed in [false, true] {
-                let error = Error::from(known(dispatch, unprocessed).into_read());
-                let other = Error::from(io::Error::from(error));
-                assert_eq!(other.kind(), ErrorKind::Io);
-                assert_eq!(other.dispatch(), None);
-                assert!(!other.unprocessed() && other.origin().is_none());
-                let io = other.source().unwrap().downcast_ref::<io::Error>().unwrap();
-                let kept = io.get_ref().unwrap().downcast_ref::<Error>().unwrap();
-                assert_eq!(kept.kind(), ErrorKind::PingTimeout);
-                assert_eq!(kept.dispatch(), Some(dispatch));
-                assert_eq!(kept.unprocessed(), unprocessed);
-            }
-        }
-    }
-
-    /// Only what ended a connection is said with it, and it is no part of a cause.
-    #[test]
-    fn a_goaway_is_told_beside_the_cause() {
-        use straumr_http_core::h2::conn::ClientConn;
-        let mut conn = ClientConn::new(h2::conn::Config::new());
-        conn.feed(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
-        conn.feed(&[0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 11]);
-        while conn.poll().unwrap().is_some() {}
-        let goaway = conn.peer_goaway();
-        let origin = Arc::new(url::Origin::new_opaque());
-        for (kind, said) in [(ErrorKind::Transport, true), (ErrorKind::Decode, false)] {
-            let known = Evidence {
-                connection: 1,
-                dispatch: Dispatch::Sent,
-                unprocessed: false,
-                reused: None,
-                redirected: false,
-                goaway,
-            };
-            let reset = io::Error::from(io::ErrorKind::ConnectionReset);
-            let error = Error::with_source(kind, reset).of(&origin, None, known, &[]);
-            let code = error.peer_goaway().map(|goaway| goaway.code);
-            assert_eq!(code, Some(h2::ErrorCode::ENHANCE_YOUR_CALM));
-            assert_eq!(error.to_string().contains("ENHANCE_YOUR_CALM"), said);
-            assert!(error.source().unwrap().is::<io::Error>());
-        }
-    }
-
-    /// Every way for a request not to be made, and beside it the same kinds from
-    /// where a request may have been sent.
-    #[test]
-    fn a_request_that_could_not_be_made_was_not_sent() {
-        use crate::{Body, InvalidRequest as Why, Multipart, Request, resume};
-        struct Unserialisable;
-        impl serde::Serialize for Unserialisable {
-            fn serialize<S: serde::Serializer>(
-                &self,
-                _: S,
-            ) -> std::result::Result<S::Ok, S::Error> {
-                Err(serde::ser::Error::custom("no"))
-            }
-        }
-        const URL: &str = "https://a.test/";
-        let get = || Request::get(URL).unwrap();
-        let full = || {
-            let mut request = get();
-            for n in 0.. {
-                match request.header(&format!("x-{n}"), "") {
-                    Ok(more) => request = more,
-                    Err(error) => return error,
-                }
-            }
-            unreachable!()
-        };
-        let form = Multipart::new;
-        let invalid = |result: Result<Request>, why| (result.err().unwrap(), Some(why));
-        let part = |form: Multipart, why| invalid(get().multipart(form), why);
-        for (error, why) in [
-            invalid(Request::new(http::Method::PUT, "a"), Why::Url),
-            invalid(Request::get("https://["), Why::Url),
-            invalid(get().header("a b", ""), Why::HeaderName),
-            invalid(get().header("a", "\n"), Why::HeaderValue),
-            invalid(get().bearer("\n"), Why::HeaderValue),
-            invalid(get().basic("a:b", ""), Why::BasicCredentials),
-            invalid(get().query(&Unserialisable), Why::Query),
-            invalid(get().json(&Unserialisable), Why::Json),
-            invalid(get().form(&Unserialisable), Why::Form),
-            invalid(get().range(2, Some(1)), Why::Range),
-            part(form().text("\n", ""), Why::PartName),
-            part(
-                form().part("a", Some("\n"), "a/b", Body::empty()),
-                Why::PartName,
-            ),
-            part(form().part("a", None, "\n", Body::empty()), Why::PartType),
-            // The first of two, behind a part that is in order.
-            part(
-                form()
-                    .text("a", "b")
-                    .part("a", None, "\n", Body::empty())
-                    .text("\n", ""),
-                Why::PartType,
-            ),
-            invalid(resume::download("a", 0, "\"e\""), Why::Url),
-            invalid(resume::download(URL, 0, "e"), Why::EntityTag),
-            invalid(
-                resume::download_sized(URL, 1, "\"e\"", 1),
-                Why::ResumeOffset,
-            ),
-            invalid(resume::upload(URL, 0, 1, Body::empty()), Why::UploadChunk),
-            invalid(resume::upload("a", 0, 1, Body::bytes(*b"b")), Why::Url),
-            invalid(resume::probe("a", 1), Why::Url),
-            (full(), None),
-            (get().header(&"a".repeat(1 << 16), "").err().unwrap(), None),
-            // The system does not fail to order.
-            (
-                Unbuilt::Random(straumr_crypto::rng::RngError::Unavailable).into(),
-                None,
-            ),
-        ] {
-            assert_eq!(error.dispatch(), Some(Dispatch::NotSent), "{error:?}");
-            assert!(error.unprocessed() && !error.redirected());
-            assert_eq!(error.connection_reused(), None);
-            assert!(error.origin().is_none() && error.stream().is_none());
-            let source = error.source().and_then(|e| e.downcast_ref::<Why>());
-            assert_eq!(source, why.as_ref());
-        }
-        assert_eq!(full().kind(), ErrorKind::Limit(LimitKind::HeaderMap));
-
-        let answer = resume::next_expected(&serde_json::Value::Null, 1).unwrap_err();
-        let mut headers = http::HeaderMap::new();
-        headers.insert(http::header::RANGE, http::HeaderValue::from_static("x"));
-        let mut config = crate::Config::default();
-        config.limits.origins = 0;
-        for error in [
-            answer,
-            resume::acknowledged(&headers, 1).unwrap_err(),
-            config.validate().unwrap_err(),
-            // As a connector or a response gives them, until the client knows better.
-            Error::invalid(Why::Scheme),
-            Error::limit(LimitKind::HeaderMap),
-        ] {
-            assert_eq!(error.dispatch(), None, "{error:?}");
-            assert!(!error.unprocessed());
-        }
-    }
-
-    #[test]
-    fn a_tls_failure_is_named_by_its_owner() {
-        use TlsPeer::{Origin, Proxy};
-        use straumr_tls::tls::ProtocolFault;
-        for (cause, refused) in [
-            (TlsError::Certificate(Reason::Expired.into()), true),
-            (TlsError::AlertReceived(Alert::UnknownCa), false),
-            (
-                TlsError::VerifierUnavailable(VerifierUnavailable::new("no clock")),
-                false,
-            ),
-            (TlsError::Protocol(ProtocolFault::NoKeyExchange), false),
-        ] {
-            for (peer, kind) in [
-                (Origin, [ErrorKind::OriginTls, ErrorKind::OriginCertificate]),
-                (Proxy, [ErrorKind::ProxyTls, ErrorKind::ProxyCertificate]),
-            ] {
-                let source = io::Error::new(io::ErrorKind::InvalidData, cause.clone());
-                let error = Error::from_tls(peer, source);
-                assert_eq!(error.kind(), kind[usize::from(refused)]);
-                assert_eq!(error.tls(), Some((peer, &cause)));
-                assert!(error.source().unwrap().is::<io::Error>());
-            }
-        }
-        let script = Error::from_tls(
-            TlsPeer::PacServer,
-            io::Error::other(TlsError::Protocol(ProtocolFault::NoKeyExchange)),
-        );
-        assert_eq!(script.kind(), ErrorKind::Proxy);
-        // The connection under it, and what TLS under the TLS said.
-        let error = Error::from_tls(Origin, io::Error::from(io::ErrorKind::BrokenPipe));
-        assert_eq!((error.kind(), error.tls()), (ErrorKind::OriginTls, None));
-    }
-
-    #[test]
-    fn an_answer_that_is_cut_off_is_that_over_any_stream() {
-        let cut = || io::Error::new(io::ErrorKind::UnexpectedEof, TlsError::Truncated);
-        let mac = || io::Error::new(io::ErrorKind::InvalidData, TlsError::BadRecordMac);
-        let origin = Some(TlsPeer::Origin);
-        for (peer, reading, error, kind, recorded) in [
-            (origin, true, cut(), ErrorKind::Truncated, true),
-            (None, true, cut(), ErrorKind::Truncated, false),
-            // Reported by a proxy's TLS to that of the origin.
-            (
-                origin,
-                true,
-                io::ErrorKind::UnexpectedEof.into(),
-                ErrorKind::Truncated,
-                false,
-            ),
-            (origin, false, cut(), ErrorKind::OriginTls, true),
-            (origin, true, mac(), ErrorKind::OriginTls, true),
-            (
-                Some(TlsPeer::Proxy),
-                false,
-                mac(),
-                ErrorKind::ProxyTls,
-                true,
-            ),
-            (None, true, mac(), ErrorKind::Transport, false),
-        ] {
-            let error = Error::broken(peer, reading, error);
-            assert_eq!(error.kind(), kind);
-            assert_eq!(error.tls().map(|(peer, _)| peer), peer.filter(|_| recorded));
-        }
-    }
-
-    /// The reader can be the response of another request.
-    #[test]
-    fn the_reader_of_a_body_says_nothing_about_this_connection() {
-        let other = Error::from_tls(
-            TlsPeer::Origin,
-            io::Error::new(io::ErrorKind::InvalidData, TlsError::BadRecordMac),
-        );
-        let error = Error::request_body(other.into());
-        assert_eq!((error.kind(), error.tls()), (ErrorKind::RequestBody, None));
-        let source = error.source().unwrap().downcast_ref::<io::Error>().unwrap();
-        assert!(source.get_ref().unwrap().is::<Error>());
-        let short = crate::BodyMismatch::Short;
-        let ours = io::Error::other(crate::body::Missed(short));
-        let error = Error::request_body(ours);
-        assert!(error.source().unwrap().is::<crate::BodyMismatch>());
-        // One that a reader took from elsewhere says nothing of this length.
-        let error = Error::request_body(io::Error::other(short));
-        assert!(error.source().unwrap().is::<io::Error>());
-    }
-
-    /// What the total timeout replaces stays in sight, unless it was the same end.
-    #[test]
-    fn the_total_timeout_keeps_what_it_replaces() {
-        let refused = || DialError::Unreachable(io::ErrorKind::ConnectionRefused.into());
-        let total = Error::from_dial(ConnectStage::Dial, refused()).behind_total(Deadline::NEVER);
-        assert_eq!(total.kind(), ErrorKind::TotalTimeout);
-        assert_eq!(total.connect_stage(), Some(ConnectStage::Dial));
-        let cause = total.source().unwrap().downcast_ref::<Error>().unwrap();
-        assert_eq!(cause.kind(), ErrorKind::Connect);
-
-        let certificate = io::Error::other(TlsError::Certificate(Reason::Expired.into()));
-        let total = Error::from_tls(TlsPeer::Origin, certificate).behind_total(Deadline::NEVER);
-        assert_eq!(total.tls().unwrap().0, TlsPeer::Origin);
-
-        let timeout = || {
-            let slow = io::Error::from(io::ErrorKind::TimedOut);
-            Error::with_source(ErrorKind::ConnectTimeout, slow).at_stage(ConnectStage::Tls)
-        };
-        let start = std::time::Instant::now();
-        let [end, earlier] =
-            [2, 1].map(|s| Deadline::at(start + std::time::Duration::from_secs(s)));
-        // Whether others are told, and whether it was the same end.
-        for (error, shared, same) in [
-            (timeout().of_deadline(end), false, true),
-            // A connector gave another one a part of the time.
-            (timeout().of_deadline(earlier), false, false),
-            (timeout().of_own_limit(), true, false),
-            (timeout(), false, false),
-        ] {
-            assert_eq!(error.is_shared(), shared);
-            let total = error.behind_total(end);
-            assert_eq!(total.kind(), ErrorKind::TotalTimeout);
-            assert_eq!(total.connect_stage(), Some(ConnectStage::Tls));
-            assert_eq!(total.source().unwrap().is::<io::Error>(), same);
-            assert!(!total.is_shared());
-            // That of another request, which a connector made.
-            let outer = total.behind_total(end);
-            assert!(outer.source().unwrap().is::<Error>());
-        }
-    }
-
-    /// Also of what the total timeout replaced and of the attempts before.
-    #[test]
-    fn an_error_can_do_without_its_origin() {
-        let origin = Arc::new(url::Url::parse("https://o.invalid/").unwrap().origin());
-        let of = |error: Error, lost: &[Error]| {
-            let (stream, evidence) = crate::session::Progress::evidence(None, &[]);
-            error.of(&origin, stream, evidence, lost)
-        };
-        let lost = of(Error::new(ErrorKind::Truncated), &[]);
-        let inner = of(
-            Error::from_tls(TlsPeer::Origin, io::Error::other(TlsError::BadRecordMac)),
-            &[],
-        );
-        let whole = of(
-            inner.behind_total(Deadline::NEVER),
-            std::slice::from_ref(&lost),
-        );
-        let known = |error: &Error| {
-            let inner = error.source().unwrap().downcast_ref::<Error>().unwrap();
-            assert_eq!(inner.kind(), ErrorKind::OriginTls);
-            assert!(inner.source().unwrap().is::<io::Error>());
-            [error, inner, &error.lost_attempts()[0]].map(|error| error.origin().is_some())
-        };
-        assert_eq!(known(&whole), [true; 3]);
-        let bare = whole.clone().without_origin();
-        assert_eq!(known(&bare), [false; 3]);
-        // A copy that somebody else has keeps its own.
-        assert_eq!(known(&whole), [true; 3]);
-        assert_eq!(bare.kind(), ErrorKind::TotalTimeout);
-        assert_eq!(bare.tls(), whole.tls());
-        assert_eq!(bare.dispatch(), whole.dispatch());
-    }
-
-    #[test]
-    fn a_dial_is_named_by_whose_failure_it_was() {
-        let io = || io::Error::from(io::ErrorKind::ConnectionRefused);
-        let socket = ErrorKind::Local(LocalKind::Socket);
-        for (error, kind, reader) in [
-            (
-                DialError::Local(io()),
-                socket,
-                io::ErrorKind::ConnectionRefused,
-            ),
-            (
-                DialError::NoRoute(io()),
-                ErrorKind::Connect,
-                io::ErrorKind::ConnectionRefused,
-            ),
-            (
-                DialError::Silent(io::ErrorKind::TimedOut.into()),
-                ErrorKind::Connect,
-                io::ErrorKind::ConnectionAborted,
-            ),
-            (
-                DialError::Expired,
-                ErrorKind::ConnectTimeout,
-                io::ErrorKind::ConnectionAborted,
-            ),
-        ] {
-            let error = Error::from_dial(ConnectStage::Dial, error);
-            assert_eq!(error.kind(), kind);
-            assert_eq!(error.connect_stage(), Some(ConnectStage::Dial));
-            assert!(error.source().unwrap().is::<DialError>());
-            assert!(error.to_string().ends_with(", connecting"), "{error}");
-            assert_eq!(io::Error::from(error).kind(), reader);
-        }
-    }
-
-    /// Whoever attached it finds it in `source()`.
-    #[test]
-    fn foreign_text_is_in_no_debug_and_no_display() {
-        const MARKER: &str = "hunter2";
-        let foreign = || io::Error::other(MARKER);
-        let nested = |error| Error::with_source(ErrorKind::Transport, error);
-        for error in [
-            nested(foreign()),
-            Error::from_tls(TlsPeer::Origin, foreign()),
-            Error::with_source(ErrorKind::Proxy, io::Error::other(nested(foreign()))),
-            Error::cut_short(Some(&nested(foreign()))),
-            Error::request_body(foreign()),
-        ] {
-            let shown = format!("{error:?} {error:#?} {error}");
-            assert!(!shown.contains(MARKER), "{shown}");
-        }
-        #[derive(Debug)]
-        struct Named;
-        impl fmt::Display for Named {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str(MARKER)
-            }
-        }
-        impl StdError for Named {}
-        let hidden = Error::with_source(ErrorKind::Proxy, Named);
-        assert!(!format!("{hidden:?}").contains("Named"));
-        let vouched = Error::with_plain_source(ErrorKind::Proxy, Named);
-        assert!(format!("{vouched:?}").contains("Named"));
-        assert!(!vouched.to_string().contains(MARKER));
-    }
-
-    /// A reader of `std` goes on after each of the three.
-    #[test]
-    fn no_failure_tells_a_reader_to_go_on() {
-        for (kind, below, expected) in [
-            (
-                ErrorKind::IdleTimeout,
-                None,
-                io::ErrorKind::ConnectionAborted,
-            ),
-            (ErrorKind::Truncated, None, io::ErrorKind::UnexpectedEof),
-            (ErrorKind::Decode, None, io::ErrorKind::InvalidData),
-            (
-                ErrorKind::Transport,
-                Some(io::ErrorKind::Interrupted),
-                io::ErrorKind::ConnectionAborted,
-            ),
-            (
-                ErrorKind::Transport,
-                Some(io::ErrorKind::TimedOut),
-                io::ErrorKind::ConnectionAborted,
-            ),
-            (
-                ErrorKind::Transport,
-                Some(io::ErrorKind::ConnectionReset),
-                io::ErrorKind::ConnectionReset,
-            ),
-        ] {
-            let error = match below {
-                Some(below) => Error::with_source(kind, io::Error::from(below)),
-                None => Error::new(kind),
-            };
-            let error = error.into_read();
-            assert_eq!(error.kind(), expected);
-            assert_eq!(Error::from(error).kind(), kind);
-        }
-    }
-}
+mod tests;

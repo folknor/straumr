@@ -27,9 +27,9 @@ const READERS: &[(&str, Evidence)] = &[
         "SignatureAlgorithmIdentifier::from_der",
         Mark("keys", "algorithm"),
     ),
-    ("BoxedEcdsaSignature::from_der", Mark("keys", "signature")),
+    ("EcdsaSignature::from_der", Mark("keys", "signature")),
     ("CurveId::from_ec_parameters_der", Mark("keys", "explicit")),
-    ("BoxedEcPublicKey::from_sec1", Mark("keys", "point")),
+    ("EcPublicKey::from_sec1", Mark("keys", "point")),
     (
         "SubjectPublicKeyInfo::from_der",
         Through("AnyPublicKey::from_spki_der"),
@@ -45,19 +45,19 @@ const READERS: &[(&str, Evidence)] = &[
         Mark("keys", "rsa"),
     ),
     (
-        "BoxedRsaPublicKey::from_pkcs1_der",
+        "RsaPublicKey::from_pkcs1_der",
         Mark("keys", "pkcs1 default"),
     ),
     (
-        "BoxedRsaPublicKey::from_pkcs1_pem",
+        "RsaPublicKey::from_pkcs1_pem",
         Mark("keys", "pkcs1 default"),
     ),
     (
-        "BoxedRsaPublicKey::from_pkcs1_der_with_policy",
+        "RsaPublicKey::from_pkcs1_der_with_policy",
         Mark("keys", "pkcs1"),
     ),
     (
-        "BoxedRsaPublicKey::from_pkcs1_pem_with_policy",
+        "RsaPublicKey::from_pkcs1_pem_with_policy",
         Mark("keys", "pkcs1"),
     ),
     ("PublicKey::from_spki_der", Mark("keys", "mldsa")),
@@ -66,19 +66,19 @@ const READERS: &[(&str, Evidence)] = &[
     ("AnyPrivateKey::from_pkcs8_der", Mark("private_keys", "ec")),
     ("AnyPrivateKey::from_pem", Mark("private_keys", "ec")),
     (
-        "BoxedEcdsaPrivateKey::from_pkcs8_der",
+        "EcdsaPrivateKey::from_pkcs8_der",
         Mark("private_keys", "ec"),
     ),
     (
-        "BoxedEcdsaPrivateKey::from_pkcs8_pem",
+        "EcdsaPrivateKey::from_pkcs8_pem",
         Mark("private_keys", "ec"),
     ),
     (
-        "BoxedEcdsaPrivateKey::from_sec1_der",
+        "EcdsaPrivateKey::from_sec1_der",
         Mark("private_keys", "sec1"),
     ),
     (
-        "BoxedEcdsaPrivateKey::from_sec1_pem",
+        "EcdsaPrivateKey::from_sec1_pem",
         Mark("private_keys", "sec1"),
     ),
     (
@@ -92,35 +92,35 @@ const READERS: &[(&str, Evidence)] = &[
     ("PrivateKey::from_pkcs8_der", Mark("private_keys", "mldsa")),
     ("PrivateKey::from_pkcs8_pem", Mark("private_keys", "mldsa")),
     (
-        "BoxedRsaPrivateKey::from_pkcs8_der",
+        "RsaPrivateKey::from_pkcs8_der",
         Mark("private_keys", "rsa default"),
     ),
     (
-        "BoxedRsaPrivateKey::from_pkcs8_pem",
+        "RsaPrivateKey::from_pkcs8_pem",
         Mark("private_keys", "rsa default"),
     ),
     (
-        "BoxedRsaPrivateKey::from_pkcs8_der_with_policy",
+        "RsaPrivateKey::from_pkcs8_der_with_policy",
         Mark("private_keys", "rsa"),
     ),
     (
-        "BoxedRsaPrivateKey::from_pkcs8_pem_with_policy",
+        "RsaPrivateKey::from_pkcs8_pem_with_policy",
         Mark("private_keys", "rsa"),
     ),
     (
-        "BoxedRsaPrivateKey::from_pkcs1_der",
+        "RsaPrivateKey::from_pkcs1_der",
         Mark("private_keys", "pkcs1 default"),
     ),
     (
-        "BoxedRsaPrivateKey::from_pkcs1_pem",
+        "RsaPrivateKey::from_pkcs1_pem",
         Mark("private_keys", "pkcs1 default"),
     ),
     (
-        "BoxedRsaPrivateKey::from_pkcs1_der_with_policy",
+        "RsaPrivateKey::from_pkcs1_der_with_policy",
         Mark("private_keys", "pkcs1"),
     ),
     (
-        "BoxedRsaPrivateKey::from_pkcs1_pem_with_policy",
+        "RsaPrivateKey::from_pkcs1_pem_with_policy",
         Mark("private_keys", "pkcs1"),
     ),
     ("Ps256Signer::from_pkcs8_der", Mark("private_keys", "jose")),
@@ -130,15 +130,15 @@ const READERS: &[(&str, Evidence)] = &[
     ("decrypt", Mark("pbes2", "default")),
     ("decrypt_pem", Mark("pbes2", "default")),
     (
-        "BoxedEcdsaPrivateKey::from_pkcs8_der_encrypted",
+        "EcdsaPrivateKey::from_pkcs8_der_encrypted",
         Mark("pbes2", "ec"),
     ),
     (
-        "BoxedRsaPrivateKey::from_pkcs8_der_encrypted",
+        "RsaPrivateKey::from_pkcs8_der_encrypted",
         Mark("pbes2", "rsa default"),
     ),
     (
-        "BoxedRsaPrivateKey::from_pkcs8_der_encrypted_with_policy",
+        "RsaPrivateKey::from_pkcs8_der_encrypted_with_policy",
         Mark("pbes2", "rsa"),
     ),
     // Certificates, and what is signed like one.

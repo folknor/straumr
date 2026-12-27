@@ -9,12 +9,12 @@ use crate::tls::{
 use crate::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
 use alloc::{string::ToString, vec};
 use core::sync::atomic::{AtomicUsize, Ordering};
-use straumr_crypto::ec::BoxedEcdsaPrivateKey;
+use straumr_crypto::ec::EcdsaPrivateKey;
 use straumr_crypto::hash::Sha384;
 
 const SCHEME: SignatureScheme = SignatureScheme::ECDSA_SECP384R1_SHA384;
 
-fn key() -> BoxedEcdsaPrivateKey {
+fn key() -> EcdsaPrivateKey {
     crate::test_util::p384_key(b"signer")
 }
 

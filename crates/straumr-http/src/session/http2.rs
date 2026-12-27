@@ -10,8 +10,8 @@ pub(super) struct H2Engine {
     conn: conn::ClientConn,
     limit: usize,
     quiet: Instant,
-    ping_timeout: Duration,
-    ping_interval: Option<NonZeroDuration>,
+    ping_timeout: NonZeroDuration,
+    ping_interval: NonZeroDuration,
     /// Set while a probe is unanswered, even one that is given forever.
     ping_end: Option<Deadline>,
     probe_bytes: usize,
@@ -84,7 +84,7 @@ impl Engine for H2Engine {
         // A partial write toward a queued probe is still progress.
         if self.probe_bytes != 0 && self.ping_end.is_some() {
             self.probe_bytes = self.probe_bytes.saturating_sub(n);
-            self.ping_end = Some(Deadline::after(now, self.ping_timeout));
+            self.ping_end = Some(Deadline::after(now, self.ping_timeout.get()));
         }
         self.conn.consume_output(n);
     }
@@ -196,6 +196,12 @@ impl Engine for H2Engine {
                 conn::ConnErrorKind::HeaderBlockTooLarge => {
                     ErrorKind::Limit(LimitKind::ResponseHeaderList)
                 }
+                // Each frame of these can be allowed. It is our limit that they are over.
+                conn::ConnErrorKind::ContinuationFlood => {
+                    ErrorKind::Limit(LimitKind::H2Continuations)
+                }
+                conn::ConnErrorKind::ControlFlood => ErrorKind::Limit(LimitKind::H2ControlFrames),
+                conn::ConnErrorKind::OutputBacklog => ErrorKind::Limit(LimitKind::H2UnreadAnswers),
                 conn::ConnErrorKind::Protocol(conn::Violation::GoAwayRaised) => {
                     self.raised = true;
                     ErrorKind::Protocol
@@ -299,7 +305,7 @@ impl Engine for H2Engine {
             // The server has got too many responses wrong. The requests that are
             // open go on. If there are none, the connection closes at once, perhaps
             // before the GOAWAY is out, which says nothing that a server needs.
-            Event::ResetsSpent => Step::Retire(Retirement::Failure),
+            Event::ResetsSpent => Step::Retire(Retirement::ResetsSpent),
             _ => Step::Control,
         })
     }
@@ -313,19 +319,13 @@ impl Engine for H2Engine {
         if !self.conn.awaiting_ping() {
             self.ping_end = None;
         }
-        let Some(interval) = self.ping_interval else {
-            return Ok(Deadline::NEVER);
-        };
         if let Some(end) = self.ping_end {
             if end.passed(asked) {
-                straumr_diagnostics::report!(straumr_diagnostics::Event::HttpPingTimeout {
-                    connection: self.connection
-                });
                 return Err(Error::new(ErrorKind::PingTimeout));
             }
             return Ok(end);
         }
-        let due = Deadline::after(self.quiet, interval.get());
+        let due = Deadline::after(self.quiet, self.ping_interval.get());
         if !due.passed(asked) {
             return Ok(due);
         }
@@ -334,7 +334,7 @@ impl Engine for H2Engine {
         match self.conn.ping() {
             conn::Probe::Queued => {
                 self.probe_bytes = self.conn.output().len();
-                let end = Deadline::after(now, self.ping_timeout);
+                let end = Deadline::after(now, self.ping_timeout.get());
                 self.ping_end = Some(end);
                 Ok(end)
             }
@@ -385,12 +385,12 @@ mod tests {
     #[test]
     fn a_ping_deadline_is_never_in_the_past() {
         let cfg = Settings::new(Config::default()).unwrap();
-        let interval = cfg.ping_interval.unwrap().get();
+        let interval = cfg.ping_interval.get();
         let start = Instant::now();
         let mut engine = H2Engine::new(&cfg, start);
         let due = start + interval;
         assert_eq!(engine.tick_at(start).unwrap(), due.into());
-        let end = due + cfg.ping_timeout;
+        let end = due + cfg.ping_timeout.get();
         assert_eq!(engine.tick_at(due).unwrap(), end.into());
         assert_eq!(engine.tick_at(due).unwrap(), end.into());
         assert_eq!(
@@ -404,7 +404,7 @@ mod tests {
 
         // With forever to answer in, one probe is sent and none after it.
         let patient = Config {
-            ping_timeout: Duration::MAX,
+            ping_timeout: NonZeroDuration::MAX,
             ..Config::default()
         };
         let patient = Settings::new(patient).unwrap();
@@ -431,10 +431,9 @@ mod tests {
         assert_eq!(engine.tick_at(next).unwrap(), Deadline::NEVER);
         assert_eq!(engine.output()[quiet + 3], 6);
 
-        // An interval that is off sends no probe, so its timeout is not used.
+        // An interval that is off sends no probe.
         let off = Config {
-            ping_interval: NonZeroDuration::new(Duration::MAX),
-            ping_timeout: Duration::ZERO,
+            ping_interval: NonZeroDuration::MAX,
             ..Config::default()
         };
         let off = Settings::new(off).unwrap();
@@ -442,23 +441,6 @@ mod tests {
         let quiet = engine.output().len();
         assert_eq!(engine.tick_at(end).unwrap(), Deadline::NEVER);
         assert_eq!(engine.output().len(), quiet);
-
-        // No time to answer in is refused whatever is asked for: a connector
-        // can return HTTP/2 where HTTP/1 was.
-        for protocol in [
-            ProtocolPolicy::Http1,
-            ProtocolPolicy::NegotiateHttp2OverTls,
-            ProtocolPolicy::Http2PriorKnowledgeOnHttp,
-        ] {
-            let mut cfg = Config {
-                protocol,
-                ping_timeout: Duration::ZERO,
-                ..Config::default()
-            };
-            assert!(cfg.validate().is_err());
-            cfg.ping_interval = None;
-            cfg.validate().unwrap();
-        }
     }
 
     #[test]
@@ -658,7 +640,7 @@ mod tests {
                 match engine.poll(false, now, &mut |_| {}).unwrap() {
                     Step::NeedInput => break,
                     Step::Retire(reason) => {
-                        assert_eq!(reason, Retirement::Failure);
+                        assert_eq!(reason, Retirement::ResetsSpent);
                         assert!(!failed && !engine.can_begin());
                         retired = true;
                     }
@@ -680,6 +662,33 @@ mod tests {
             step,
             Step::Exchange(of, ExchangeEvent::Head { end: true, .. }) if of == other
         ));
+    }
+
+    /// The server asks for answers and takes none.
+    #[test]
+    fn answers_that_nobody_takes_are_over_a_limit() {
+        let now = Instant::now();
+        let mut engine = H2Engine::new(&Settings::new(Config::default()).unwrap(), now);
+        let mut wire = Vec::new();
+        frame::settings_frame(&[], 16_384, &mut wire).unwrap();
+        // The answer to that one waits too.
+        for _ in 0..1000 {
+            wire.extend([0, 0, 8, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        }
+        let mut rest = &wire[..];
+        let error = loop {
+            match engine.poll(false, now, &mut |_| {}) {
+                Err(error) => break error,
+                Ok(Step::NeedInput) => {
+                    assert!(!rest.is_empty(), "all of it was answered");
+                    let n = engine.feed(rest, false, now).unwrap();
+                    rest = &rest[n..];
+                }
+                Ok(_) => {}
+            }
+        };
+        let limit = ErrorKind::Limit(LimitKind::H2UnreadAnswers);
+        assert_eq!(error.kind(), limit);
     }
 
     /// What the list size allows arrives, however many frames it takes.

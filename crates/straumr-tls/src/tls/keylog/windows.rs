@@ -1,0 +1,507 @@
+//! The file of a key log on Windows, where who may read a file is in its security descriptor.
+//!
+//! A new file gets a descriptor with its first moment that names the user as its owner and
+//! lets nobody else in. One that was there has to have such a descriptor already: nothing is
+//! tightened here, so no file goes from open to private while somebody has a handle on it.
+#![allow(unsafe_code)]
+
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use core::{
+    mem::{offset_of, size_of},
+    ptr,
+};
+use std::{
+    fs::File,
+    io,
+    os::windows::{
+        ffi::OsStrExt,
+        io::{AsRawHandle, FromRawHandle},
+    },
+    path::{Component, Path, Prefix},
+};
+use windows_sys::{
+    Win32::{
+        Foundation::{ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE, LocalFree},
+        Security::{
+            ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, AddAccessAllowedAce,
+            Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
+            DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetSecurityDescriptorControl,
+            GetTokenInformation, InitializeAcl, InitializeSecurityDescriptor,
+            OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
+            SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE,
+            SetSecurityDescriptorControl, SetSecurityDescriptorDacl, SetSecurityDescriptorOwner,
+            TOKEN_USER, TokenUser,
+        },
+        Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ALL_ACCESS, FILE_APPEND_DATA,
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+            FILE_SHARE_WRITE, FILE_TYPE_DISK, GetFileInformationByHandle, GetFileType,
+            GetVolumeInformationByHandleW, OPEN_ALWAYS, READ_CONTROL, SYNCHRONIZE,
+        },
+        System::SystemServices::{
+            ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, FILE_PERSISTENT_ACLS,
+            SECURITY_DESCRIPTOR_REVISION,
+        },
+    },
+    core::BOOL,
+};
+
+/// Creates the file, or opens it to append if it is there, and checks the open handle in
+/// either case.
+pub(super) fn open_private(path: &Path) -> io::Result<File> {
+    let path = verbatim(path)?;
+    let user = User::effective()?;
+    let file = open_or_create(&path, &user)?;
+    check(&file, &user)?;
+    Ok(file)
+}
+
+fn refuse<T>(why: &'static str) -> io::Result<T> {
+    Err(io::Error::other(why))
+}
+
+/// The result of a call that leaves its reason in `GetLastError`.
+fn done(result: BOOL) -> io::Result<()> {
+    if result == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn size<T>() -> io::Result<u32> {
+    u32::try_from(size_of::<T>()).map_err(io::Error::other)
+}
+
+/// `path` as `CreateFileW` takes one of any length, ending in a NUL. The standard library does
+/// this only inside its own functions.
+fn verbatim(path: &Path) -> io::Result<Vec<u16>> {
+    const COLON: u16 = b':' as u16;
+    let path = std::path::absolute(path)?;
+    // A colon there names another stream of a file, whose permissions are those of the file.
+    if path
+        .file_name()
+        .is_none_or(|name| name.encode_wide().any(|unit| unit == COLON))
+    {
+        return refuse("keylog path does not name a plain file; refusing to write secrets to it");
+    }
+    let units: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if units.contains(&0) {
+        return refuse("keylog path holds a NUL");
+    }
+    let prefix = match path.components().next() {
+        Some(Component::Prefix(prefix)) => Some(prefix.kind()),
+        _ => None,
+    };
+    let (start, rest) = match prefix {
+        Some(Prefix::VerbatimUNC(..) | Prefix::VerbatimDisk(_)) => ("", &units[..]),
+        Some(Prefix::Disk(_)) => (r"\\?\", &units[..]),
+        // Behind the two separators that it begins with.
+        Some(Prefix::UNC(..)) => (r"\\?\UNC\", &units[2..]),
+        // Whatever else is verbatim can lead to any object of the system.
+        Some(Prefix::DeviceNS(_) | Prefix::Verbatim(_)) | None => {
+            return refuse("keylog path names a device; refusing to write secrets to it");
+        }
+    };
+    let mut whole: Vec<u16> = start.encode_utf16().collect();
+    whole.extend_from_slice(rest);
+    whole.push(0);
+    Ok(whole)
+}
+
+const USER_SIZE: usize = size_of::<TOKEN_USER>() + SECURITY_MAX_SID_SIZE as usize;
+
+/// The user whom files are opened as: a `TOKEN_USER`, and behind it the SID that it points
+/// to. In words, for the alignment of a pointer.
+struct User(Box<[usize; USER_SIZE.div_ceil(size_of::<usize>())]>);
+
+impl User {
+    /// The one that this thread impersonates, or else the one of the process.
+    fn effective() -> io::Result<Self> {
+        // What `GetCurrentThreadEffectiveToken` of processthreadsapi.h gives, which is an inline
+        // function there. It is no handle to close.
+        let token: HANDLE = ptr::without_provenance_mut((-6_isize).cast_unsigned());
+        let mut user = Self(Box::new([0; _]));
+        let mut used = 0;
+        let size = u32::try_from(size_of_val(&*user.0)).map_err(io::Error::other)?;
+        // SAFETY: the buffer is writable for `size` bytes and aligned for a `TOKEN_USER`.
+        done(unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                user.0.as_mut_ptr().cast(),
+                size,
+                &raw mut used,
+            )
+        })?;
+        Ok(user)
+    }
+
+    /// Valid as long as `self`.
+    fn sid(&self) -> PSID {
+        // SAFETY: `effective` had the buffer filled with a `TOKEN_USER`, and it is aligned for
+        // one. The SID is in the same buffer, which never moves.
+        unsafe { (*self.0.as_ptr().cast::<TOKEN_USER>()).User.Sid }
+    }
+
+    fn is(&self, sid: PSID) -> bool {
+        // SAFETY: callers pass a SID of a descriptor that they hold.
+        !sid.is_null() && unsafe { EqualSid(self.sid(), sid) } != 0
+    }
+}
+
+const ACL_SIZE: usize =
+    size_of::<ACL>() + size_of::<ACCESS_ALLOWED_ACE>() + SECURITY_MAX_SID_SIZE as usize;
+
+/// The descriptor is only for a file that is created. One that is there keeps its own.
+fn open_or_create(path: &[u16], user: &User) -> io::Result<File> {
+    let mut acl = [0_u32; ACL_SIZE.div_ceil(size_of::<u32>())];
+    let acl_size = u32::try_from(size_of_val(&acl)).map_err(io::Error::other)?;
+    let acl = acl.as_mut_ptr().cast::<ACL>();
+    let mut descriptor = SECURITY_DESCRIPTOR::default();
+    let descriptor: PSECURITY_DESCRIPTOR = (&raw mut descriptor).cast();
+    // SAFETY: `acl` is writable for `acl_size` bytes and aligned to a DWORD, `descriptor` is a
+    // whole descriptor, and the SID is valid. The descriptor points to the list and to the SID,
+    // which both live until the end of this function.
+    unsafe {
+        done(InitializeAcl(acl, acl_size, ACL_REVISION))?;
+        done(AddAccessAllowedAce(
+            acl,
+            ACL_REVISION,
+            FILE_ALL_ACCESS,
+            user.sid(),
+        ))?;
+        done(InitializeSecurityDescriptor(
+            descriptor,
+            SECURITY_DESCRIPTOR_REVISION,
+        ))?;
+        done(SetSecurityDescriptorOwner(descriptor, user.sid(), 0))?;
+        done(SetSecurityDescriptorDacl(descriptor, 1, acl, 0))?;
+        // Nothing of the directory is added.
+        done(SetSecurityDescriptorControl(
+            descriptor,
+            SE_DACL_PROTECTED,
+            SE_DACL_PROTECTED,
+        ))?;
+    }
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: size::<SECURITY_ATTRIBUTES>()?,
+        lpSecurityDescriptor: descriptor,
+        bInheritHandle: 0,
+    };
+    // SAFETY: the path ends in a NUL, and the attributes and all that they point to are valid
+    // for the call.
+    let handle = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            // Without FILE_WRITE_DATA every write goes to the end.
+            FILE_APPEND_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+            // As the standard library opens files, for whoever reads the log as it grows.
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            &raw const attributes,
+            OPEN_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the call succeeded and gave a handle that nobody else owns.
+    Ok(unsafe { File::from_raw_handle(handle) })
+}
+
+/// Whether secrets may be written to `file`. All of it is asked of the open handle, so the
+/// file examined is the file written to.
+fn check(file: &File, user: &User) -> io::Result<()> {
+    let handle = file.as_raw_handle();
+    // SAFETY: the handle is open.
+    if unsafe { GetFileType(handle) } != FILE_TYPE_DISK {
+        return refuse("keylog path is not a regular file; refusing to write secrets to it");
+    }
+    let mut about = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is open and `about` is writable.
+    done(unsafe { GetFileInformationByHandle(handle, &raw mut about) })?;
+    if about.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return refuse("keylog path is not a regular file; refusing to write secrets to it");
+    }
+    if about.nNumberOfLinks != 1 {
+        return refuse("keylog file has more than one hard link; refusing to write secrets to it");
+    }
+    // A file system can show a descriptor that it does not go by.
+    let mut volume = 0;
+    // SAFETY: the handle is open, `volume` is writable, and whatever else the call could give
+    // is declined with a null pointer.
+    done(unsafe {
+        GetVolumeInformationByHandleW(
+            handle,
+            ptr::null_mut(),
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &raw mut volume,
+            ptr::null_mut(),
+            0,
+        )
+    })?;
+    if volume & FILE_PERSISTENT_ACLS == 0 {
+        return refuse(
+            "keylog file is on a volume without permissions; refusing to write secrets to it",
+        );
+    }
+    let descriptor = Descriptor::of(file)?;
+    if !user.is(descriptor.owner) {
+        return refuse(
+            "keylog file already exists and is owned by another user; refusing to write secrets to it",
+        );
+    }
+    if !descriptor.grants_only(user)? {
+        return refuse(
+            "keylog file already exists and others may have access to it; \
+             refusing to write secrets to it (delete it, or name a new one)",
+        );
+    }
+    Ok(())
+}
+
+/// The owner and the permissions of an open file.
+struct Descriptor {
+    /// What the other two point into.
+    memory: PSECURITY_DESCRIPTOR,
+    owner: PSID,
+    /// Null if there is no list, which lets everybody do everything.
+    list: *mut ACL,
+}
+
+impl Descriptor {
+    fn of(file: &File) -> io::Result<Self> {
+        let (mut memory, mut owner, mut list) = (ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+        // SAFETY: the handle is open, with READ_CONTROL, and the pointers asked for are
+        // writable.
+        let code = unsafe {
+            GetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &raw mut owner,
+                ptr::null_mut(),
+                &raw mut list,
+                ptr::null_mut(),
+                &raw mut memory,
+            )
+        };
+        if code == ERROR_SUCCESS {
+            // Only now is there something to free.
+            Ok(Self {
+                memory,
+                owner,
+                list,
+            })
+        } else {
+            Err(io::Error::from_raw_os_error(code.cast_signed()))
+        }
+    }
+
+    /// Whether the list gives nobody but `user` anything, and takes nothing over from the
+    /// directory, now or later. An entry of a kind that is not known here gives something.
+    fn grants_only(&self, user: &User) -> io::Result<bool> {
+        let (mut control, mut revision) = (0, 0);
+        // SAFETY: the descriptor is valid until it is dropped, and both numbers are writable.
+        done(unsafe {
+            GetSecurityDescriptorControl(self.memory, &raw mut control, &raw mut revision)
+        })?;
+        if self.list.is_null() || control & SE_DACL_PROTECTED == 0 {
+            return Ok(false);
+        }
+        // SAFETY: the list is not null, and valid as long as the descriptor.
+        let entries = unsafe { (*self.list).AceCount };
+        for index in 0..entries {
+            let mut entry = ptr::null_mut();
+            // SAFETY: as above, and `entry` is writable.
+            done(unsafe { GetAce(self.list, index.into(), &raw mut entry) })?;
+            // SAFETY: the entry is in the list and begins with a header, whatever its kind.
+            let kind = unsafe { (*entry.cast::<ACE_HEADER>()).AceType };
+            let harmless = match u32::from(kind) {
+                ACCESS_DENIED_ACE_TYPE => true,
+                ACCESS_ALLOWED_ACE_TYPE => {
+                    // SAFETY: in an entry of this kind the SID begins there.
+                    let sid = unsafe { entry.byte_add(offset_of!(ACCESS_ALLOWED_ACE, SidStart)) };
+                    user.is(sid)
+                }
+                _ => false,
+            };
+            if !harmless {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+impl Drop for Descriptor {
+    fn drop(&mut self) {
+        // SAFETY: `GetSecurityInfo` succeeded and allocated it for its caller to free.
+        unsafe { LocalFree(self.memory) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tls::{KeyLog, file_keylog};
+    use alloc::format;
+    use std::fs;
+    use straumr_test_support::{Scratch, require_peer, skipped};
+
+    /// A directory whose new files anybody may read and change.
+    fn open_directory() -> Scratch {
+        let scratch = Scratch::new("keylog");
+        let given = require_peer("icacls")
+            .arg(scratch.path())
+            // Everybody, for files and directories below it too.
+            .args(["/grant", "*S-1-1-0:(OI)(CI)F"])
+            .output()
+            .unwrap();
+        assert!(given.status.success(), "{given:?}");
+        scratch
+    }
+
+    fn private(path: &Path) -> bool {
+        let user = User::effective().unwrap();
+        let descriptor = Descriptor::of(&File::open(path).unwrap()).unwrap();
+        user.is(descriptor.owner) && descriptor.grants_only(&user).unwrap()
+    }
+
+    fn log(path: &Path) {
+        let sink = file_keylog(path).unwrap();
+        sink.log("CLIENT_RANDOM", &[1; 32], &[2; 48]);
+    }
+
+    /// In a directory that everybody may read, a log is for its user alone, and is taken again
+    /// by the next run, which appends.
+    #[test]
+    fn file_keylog_is_private_in_an_open_directory() {
+        let scratch = open_directory();
+        let ordinary = scratch.path().join("ordinary.txt");
+        fs::write(&ordinary, b"x").unwrap();
+        assert!(!private(&ordinary), "the directory gives nothing on");
+
+        let path = scratch.path().join("keys.log");
+        log(&path);
+        assert!(private(&path));
+        // Not by the same code that decides.
+        let descriptor = Descriptor::of(&File::open(&path).unwrap()).unwrap();
+        // SAFETY: the list is that of a valid descriptor, and its first entry gives something,
+        // so it has a mask.
+        let (entries, kind, mask) = unsafe {
+            let mut entry = ptr::null_mut();
+            done(GetAce(descriptor.list, 0, &raw mut entry)).unwrap();
+            let entry = entry.cast::<ACCESS_ALLOWED_ACE>();
+            (
+                (*descriptor.list).AceCount,
+                (*entry).Header.AceType,
+                (*entry).Mask,
+            )
+        };
+        assert_eq!((entries, mask), (1, FILE_ALL_ACCESS));
+        assert_eq!(u32::from(kind), ACCESS_ALLOWED_ACE_TYPE);
+        let once = fs::read(&path).unwrap();
+        assert!(!once.is_empty());
+        log(&path);
+        assert!(private(&path));
+        assert_eq!(fs::read(&path).unwrap(), [&once[..], &once].concat());
+
+        // Longer than a path may be without the prefix.
+        let mut deep = scratch.path().to_path_buf();
+        for _ in 0..6 {
+            deep.push("d".repeat(60));
+        }
+        fs::create_dir_all(&deep).unwrap();
+        let path = deep.join("keys.log");
+        log(&path);
+        assert!(private(&path));
+    }
+
+    /// What others may read, or what is no file of its own, gets nothing and stays as it is.
+    #[test]
+    fn file_keylog_refuses_what_others_may_read() {
+        let scratch = open_directory();
+        let dir = scratch.path();
+
+        let ordinary = dir.join("ordinary.txt");
+        fs::write(&ordinary, b"before").unwrap();
+        assert!(file_keylog(&ordinary).is_err());
+        assert_eq!(fs::read(&ordinary).unwrap(), b"before");
+        assert!(!private(&ordinary));
+
+        // Our own, until somebody else is let in.
+        let path = dir.join("keys.log");
+        log(&path);
+        let given = require_peer("icacls")
+            .arg(&path)
+            .args(["/grant", "*S-1-1-0:R"])
+            .output()
+            .unwrap();
+        assert!(given.status.success(), "{given:?}");
+        assert!(file_keylog(&path).is_err());
+
+        let linked = dir.join("linked.log");
+        log(&linked);
+        fs::hard_link(&linked, dir.join("second-name.log")).unwrap();
+        assert!(file_keylog(&linked).is_err());
+
+        assert!(file_keylog(dir).is_err());
+        assert!(file_keylog(Path::new(r"\\.\NUL")).is_err());
+        let stream = format!("{}:stream", dir.join("keys2.log").display());
+        assert!(file_keylog(Path::new(&stream)).is_err());
+        assert!(!dir.join("keys2.log").exists());
+    }
+
+    #[test]
+    fn file_keylog_does_not_follow_a_link() {
+        /// ERROR_PRIVILEGE_NOT_HELD: who may make links is a setting of the system.
+        const NOT_ALLOWED: i32 = 1314;
+        let scratch = open_directory();
+        let target = scratch.path().join("keys.log");
+        log(&target);
+        let before = fs::read(&target).unwrap();
+        let link = scratch.path().join("link.log");
+        match std::os::windows::fs::symlink_file(&target, &link) {
+            Err(error) if error.raw_os_error() == Some(NOT_ALLOWED) => {
+                skipped("this user may not make symbolic links");
+                return;
+            }
+            made => made.unwrap(),
+        }
+        assert!(file_keylog(&link).is_err());
+        // Without the look at the path that comes first.
+        assert!(open_private(&link).is_err());
+        assert_eq!(fs::read(&target).unwrap(), before);
+    }
+
+    #[test]
+    fn a_path_is_made_verbatim() {
+        let made = |path: &str| {
+            let path = verbatim(Path::new(path)).ok()?;
+            let (nul, path) = path.split_last().unwrap();
+            assert_eq!(*nul, 0);
+            Some(alloc::string::String::from_utf16(path).unwrap())
+        };
+        for (path, expected) in [
+            (r"C:\logs\keys", Some(r"\\?\C:\logs\keys")),
+            (r"C:/logs/../keys", Some(r"\\?\C:\keys")),
+            (r"\\server\share\keys", Some(r"\\?\UNC\server\share\keys")),
+            (r"\\?\C:\logs\keys", Some(r"\\?\C:\logs\keys")),
+            (r"\\.\pipe\keys", None),
+            (r"\\?\GLOBALROOT\Device\keys", None),
+            (r"C:\logs\keys:stream", None),
+            (r"\\?\C:\logs\ke\0ys", Some(r"\\?\C:\logs\ke\0ys")),
+            ("\\\\?\\C:\\logs\\ke\0ys", None),
+            (r"C:\", None),
+        ] {
+            assert_eq!(made(path).as_deref(), expected, "{path:?}");
+        }
+    }
+}

@@ -6,15 +6,17 @@ use crate::{
     exchange::{BLOCK, UploadFailure, UploadState},
     failure::Failed,
     web::{
-        App, Config, Reply, ReplyBody, Request, Source, Trailers, Whose,
+        App, Config, Reader, Reply, ReplyBody, Request, Trailers, Whose,
         blocks::{Block, Blocks},
-        drive::{self, Runs, Unsent},
+        drive::{self, Runs, Unsent, disagree},
         quiet::{self, Patience, Wait},
+        stage::{Stage, Started, furnish},
         sync,
     },
 };
 use futures_lite::FutureExt as _;
 use std::{
+    convert::Infallible,
     future::poll_fn,
     io,
     ops::Deref,
@@ -82,6 +84,7 @@ impl<A: Deref<Target = App>> Job<A> {
         }
         drive::tell(&whose, &mut reply);
         reply.answers(&method);
+        let mut stage = Stage::default();
         let sent = if mail.is_over() {
             Ok(())
         } else {
@@ -90,7 +93,7 @@ impl<A: Deref<Target = App>> Job<A> {
                 mail: &mail,
                 cfg: &cfg,
             };
-            match answer(&mut page, &app, &whose, &method, &mut reply).await {
+            match answer(&mut page, &app, &whose, &method, &mut reply, &mut stage).await {
                 // Nobody wants it, and why that is has been said, also to a worker
                 // that writes it. This is asked once: what is told to a worker is
                 // reported, whatever becomes of the stream since.
@@ -98,6 +101,7 @@ impl<A: Deref<Target = App>> Job<A> {
                 sent => sent.map_err(|failed| whose.break_off(failed)),
             }
         };
+        drop(stage);
         drop(reply);
         // The body goes on beside the reply, and can fail as long. The stream
         // looks once more when it ends.
@@ -134,7 +138,9 @@ fn gone() -> Cancelled {
     Cancelled::PeerDisconnected(io::ErrorKind::ConnectionReset)
 }
 impl Runs for Page<'_> {
-    async fn source(&mut self, source: &mut Source, out: &mut [u8]) -> Result<usize, Failed> {
+    /// Whoever polls this has other requests to see to.
+    type Inline = Infallible;
+    async fn source(&mut self, source: &mut Reader, out: &mut [u8]) -> Result<usize, Failed> {
         let clock = self.cfg.transport.clocks.clock();
         let mut quiet = Patience::of(self.cfg).read(source, clock);
         poll_fn(|cx: &mut Context<'_>| {
@@ -157,8 +163,8 @@ impl Runs for Page<'_> {
     }
 }
 
-/// The source of the body stays in the reply, so that the caller can say why this
-/// has failed before its reader goes. `drive::answer` says what it shares with
+/// The reader of the body stays on the `stage`, so that the caller can say why this
+/// has failed before it goes. `drive::answer` says what it shares with
 /// this.
 async fn answer(
     page: &mut Page<'_>,
@@ -166,6 +172,7 @@ async fn answer(
     whose: &Whose,
     method: &Method,
     reply: &mut Reply,
+    stage: &mut Stage<Infallible>,
 ) -> Result<(), Failed> {
     let clocks = &page.cfg.transport.clocks;
     let date = || clocks.date();
@@ -178,19 +185,22 @@ async fn answer(
     } else {
         match head(reply) {
             Err(error) => Err(Unsent::Refused(Failed::application(usage(error)))),
-            Ok(head) if head.takes_body() => {
-                let furnished = drive::furnish(page, whose, reply).await;
-                furnished.map(|admitted| (head, admitted))
-            }
-            Ok(head) => Ok((head, None)),
+            Ok(head) => match &mut reply.body {
+                ReplyBody::Stream(body) if head.takes_body() => {
+                    let furnished = furnish(page, whose, body, &reply.response, stage).await;
+                    furnished.map(|()| head)
+                }
+                _ => Ok(head),
+            },
         }
     };
-    let (head, admitted) = match ready {
-        Ok(ready) => ready,
+    let head = match ready {
+        Ok(head) => head,
         Err(unsent) => {
-            *reply = unsent.stand_in(app, whose)?.into();
-            let head = head(reply).map_err(|error| Failed::internal(usage(error)))?;
-            (head, None)
+            let instead = unsent.stand_in(app, whose)?;
+            *stage = Stage::default();
+            *reply = instead.into();
+            head(reply).map_err(|error| Failed::internal(usage(error)))?
         }
     };
     let trailers = reply.take_trailers();
@@ -203,19 +213,21 @@ async fn answer(
             })
             .await;
     }
-    let ReplyBody::Stream(body) = &mut reply.body else {
+    if !matches!(reply.body, ReplyBody::Stream(_)) {
         let bytes = reply.response.take_body().unwrap_or_default();
         return buffered(page, head, &bytes, trailers).await;
-    };
-    if let Some(admitted) = admitted {
-        body.launch(admitted, &reply.response);
     }
+    // On its worker before the head is out.
+    let source = match stage.start() {
+        Some(Started::Read(source)) => source,
+        None => return Err(disagree("a body that nobody has furnished")),
+    };
     page.publish(Part {
         head: Some(head),
         ..Part::default()
     })
     .await?;
-    let mut blocks = Blocks::new(body, &reply.response);
+    let mut blocks = Blocks::new(source, &reply.response);
     loop {
         let mut block = page.mail.buffer();
         block.resize(BLOCK, 0);
@@ -329,7 +341,16 @@ mod tests {
             cfg: &Config::default(),
         };
         let (app, whose) = (App::default(), Whose::default());
-        let mut send = std::pin::pin!(answer(&mut page, &app, &whose, &Method::GET, &mut reply));
+        let mut stage = Stage::default();
+        let send = answer(
+            &mut page,
+            &app,
+            &whose,
+            &Method::GET,
+            &mut reply,
+            &mut stage,
+        );
+        let mut send = std::pin::pin!(send);
         let mut cx = Context::from_waker(Waker::noop());
         let mut parts = Vec::new();
         loop {
@@ -362,13 +383,16 @@ mod tests {
             mail: &mail,
             cfg: &cfg,
         };
-        let ReplyBody::Stream(mut body) = Reply::sse(sse::Unfinished::default()).body else {
+        let ReplyBody::Stream(body) = Reply::sse(sse::Unfinished::default()).body else {
             unreachable!("just made")
         };
+        let crate::web::reply::Source::Async(mut source) = body.source else {
+            unreachable!("it is asynchronous")
+        };
         let mut out = [0; 64];
-        let first = std::pin::pin!(page.source(&mut body.source, &mut out)).poll(&mut cx);
+        let first = std::pin::pin!(page.source(&mut source, &mut out)).poll(&mut cx);
         assert!(matches!(first, Poll::Ready(Ok(n)) if n > 0));
-        let mut next = std::pin::pin!(page.source(&mut body.source, &mut out));
+        let mut next = std::pin::pin!(page.source(&mut source, &mut out));
         for polls in 1..4 {
             assert!(next.as_mut().poll(&mut cx).is_pending());
             assert_eq!(calls.count(), polls);
@@ -430,7 +454,9 @@ mod tests {
         let app = App::default();
         let whose = Whose::default();
         let method = Method::GET;
-        let mut send = std::pin::pin!(answer(&mut page, &app, &whose, &method, &mut reply));
+        let mut stage = Stage::default();
+        let send = answer(&mut page, &app, &whose, &method, &mut reply, &mut stage);
+        let mut send = std::pin::pin!(send);
         let mut cx = Context::from_waker(Waker::noop());
         assert!(send.as_mut().poll(&mut cx).is_pending());
         assert!(mail.collect().unwrap().head.is_some());
@@ -474,7 +500,9 @@ mod tests {
         let app = App::default();
         let whose = Whose::default();
         let method = Method::GET;
-        let mut send = std::pin::pin!(answer(&mut page, &app, &whose, &method, &mut reply));
+        let mut stage = Stage::default();
+        let send = answer(&mut page, &app, &whose, &method, &mut reply, &mut stage);
+        let mut send = std::pin::pin!(send);
         let mut cx = Context::from_waker(Waker::noop());
         assert!(send.as_mut().poll(&mut cx).is_pending());
         let first = mail.collect().unwrap();

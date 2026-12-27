@@ -253,7 +253,10 @@ impl fmt::Display for WsError {
     }
 }
 
-impl core::error::Error for WsError {
+impl core::error::Error for WsError
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::RandomUnavailable(error) | Self::ReplyMaskUnavailable(error) => Some(error),
@@ -375,7 +378,7 @@ impl fmt::Display for RequestRefusal {
 
 /// `HttpHead` prints the rule itself, so it is no source as well: whoever prints
 /// the whole chain would read it twice.
-impl core::error::Error for RequestRefusal {}
+impl core::error::Error for RequestRefusal where Self: Send + Sync + 'static {}
 
 impl RequestRefusal {
     /// The HTTP status a server should answer a refused request with: 426
@@ -494,7 +497,7 @@ impl fmt::Display for ResponseRejected {
 }
 
 /// As for [`RequestRefusal`], the rule in `HttpHead` is the message, not a source.
-impl core::error::Error for ResponseRejected {}
+impl core::error::Error for ResponseRejected where Self: Send + Sync + 'static {}
 
 /// Invalid handshake options or response writer arguments.
 #[non_exhaustive]
@@ -531,7 +534,7 @@ impl fmt::Display for ConfigError {
     }
 }
 
-impl core::error::Error for ConfigError {}
+impl core::error::Error for ConfigError where Self: Send + Sync + 'static {}
 
 /// Why a WebSocket URL could not be used.
 #[non_exhaustive]
@@ -584,7 +587,7 @@ impl fmt::Display for UrlError {
     }
 }
 
-impl core::error::Error for UrlError {}
+impl core::error::Error for UrlError where Self: Send + Sync + 'static {}
 
 /// An incremental reader needs a growing buffer. Only a rejected head
 /// carries a request refusal or a response verification failure.
@@ -607,6 +610,8 @@ impl<E> fmt::Display for HeadReadError<E> {
     }
 }
 
+// bounds proved: below. In a `where` clause they would take the impl away from an `E`
+// without them, and from every `E` if a variant came to lack them.
 impl<E: core::error::Error + 'static> core::error::Error for HeadReadError<E> {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
@@ -615,6 +620,19 @@ impl<E: core::error::Error + 'static> core::error::Error for HeadReadError<E> {
         }
     }
 }
+/// It crosses threads whenever `E` does, and is an error whenever `E` is.
+const _: () = {
+    const fn shared<T: Send + Sync + 'static>() {}
+    const fn error<T: core::error::Error + 'static>() {}
+    const fn if_shared<E: Send + Sync + 'static>() {
+        shared::<HeadReadError<E>>();
+    }
+    const fn if_error<E: core::error::Error + 'static>() {
+        error::<HeadReadError<E>>();
+    }
+    if_shared::<RequestRefusal>();
+    if_error::<RequestRefusal>();
+};
 
 /// Why a driver call ([`blocking`](crate::blocking) or `tokio`) failed.
 ///
@@ -789,7 +807,10 @@ impl fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {
+impl std::error::Error for Error
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(e) => Some(&**e),

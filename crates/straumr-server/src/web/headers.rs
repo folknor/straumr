@@ -1,7 +1,7 @@
 //! Authentication and cookie helpers.
 use crate::RequestHead;
-use base64::{Engine, engine::general_purpose::STANDARD};
 use std::io;
+use straumr_base::base64;
 use straumr_http_core::grammar::is_token;
 
 pub(super) fn invalid() -> io::Error {
@@ -34,7 +34,10 @@ pub fn bearer<'a>(h: &RequestHead<'a>) -> Option<&'a str> {
     credential(h, "bearer")
 }
 pub fn basic(h: &RequestHead<'_>) -> Option<(String, String)> {
-    let decoded = String::from_utf8(STANDARD.decode(credential(h, "basic")?).ok()?).ok()?;
+    let token = credential(h, "basic")?;
+    let mut decoded = Vec::with_capacity(token.len().div_ceil(4) * 3);
+    base64::decode(token.bytes(), |byte| decoded.push(byte)).ok()?;
+    let decoded = String::from_utf8(decoded).ok()?;
     if decoded.chars().any(char::is_control) {
         return None;
     }
@@ -102,6 +105,38 @@ pub fn session(name: &str, value: &str, secure: bool, max_age: Option<u64>) -> i
 mod tests {
     use super::*;
     use crate::{ServerConn, ServerEvent};
+
+    #[test]
+    fn basic_credentials_are_read_in_their_one_form() {
+        let basic_of = |value: &str| {
+            let request = format!("GET / HTTP/1.1\r\nHost: a\r\nAuthorization: {value}\r\n\r\n");
+            let mut conn = ServerConn::new();
+            assert_eq!(conn.feed(request.as_bytes()), request.len());
+            let ServerEvent::Request(head) = conn.poll().unwrap() else {
+                panic!("expected request");
+            };
+            basic(&head)
+        };
+        let pair = |user: &str, password: &str| Some((user.into(), password.into()));
+        assert_eq!(basic_of("Basic dTpw"), pair("u", "p"));
+        assert_eq!(basic_of("bASIC  dTpwOng="), pair("u", "p:x"));
+        assert_eq!(basic_of("Basic Og=="), pair("", ""));
+        for refused in [
+            "Basic",
+            "Basic dTpwOng",
+            "Basic dTpwOnh=",
+            "Basic dTpw====",
+            "Basic dT pw",
+            "Basic dTpw-_==",
+            // No colon, a control character, and no UTF-8.
+            "Basic dXA=",
+            "Basic dToK",
+            "Basic /zr/",
+            "Bearer dTpw",
+        ] {
+            assert_eq!(basic_of(refused), None, "{refused}");
+        }
+    }
 
     #[test]
     fn cookies_share_pair_validation_and_lookup_requires_uniqueness() {

@@ -1,8 +1,8 @@
 #[cfg(unix)]
 use crate::sockets::{SAMPLE, timespec};
 use crate::{
-    Deadline, SystemClock, Until, Waits, Watch, Way, over,
-    sockets::{PACE, READABLE, STEP, first, no_linger, wait},
+    Deadline, SystemClock, TransportWaits, Until, Watch, Way, over,
+    sockets::{PACE, READABLE, STEP, Vain, first, no_linger, wait},
 };
 use rustix::event::PollFlags;
 #[cfg(unix)]
@@ -125,7 +125,7 @@ pub struct TimedSocket<S = TcpStream> {
     socket: Arc<S>,
     read_timeout: Option<Duration>,
     write_timeout: Option<Duration>,
-    waits: Waits,
+    waits: TransportWaits,
 }
 
 impl<S> fmt::Debug for TimedSocket<S> {
@@ -148,7 +148,7 @@ impl<S: Socket> TimedSocket<S> {
             socket: Arc::new(socket),
             read_timeout,
             write_timeout,
-            waits: Waits::default(),
+            waits: TransportWaits::default(),
         })
     }
 
@@ -188,11 +188,13 @@ impl<S: Socket> TimedSocket<S> {
 
     /// The longest that one read waits, from the next one on. `None` and
     /// [`Duration::MAX`] both wait without a limit, and zero does not wait.
+    // None means: no limit, as on the sockets of the standard library
     pub fn set_read_timeout(&mut self, timeout: Option<Duration>) {
         self.read_timeout = timeout;
     }
 
     /// The same for one write.
+    // None means: no limit, as on the sockets of the standard library
     pub fn set_write_timeout(&mut self, timeout: Option<Duration>) {
         self.write_timeout = timeout;
     }
@@ -282,19 +284,16 @@ impl<S: Socket> TimedSocket<S> {
 struct BothWays<S>(Weak<S>);
 
 impl<S: Socket> Watch for BothWays<S> {
-    fn wait(&self, end: Deadline) -> io::Result<()> {
+    fn wait(&self, end: Deadline) -> io::Result<bool> {
         // Without the socket the next step says what there is to say.
         let Some(socket) = self.0.upgrade() else {
-            return Ok(());
+            return Ok(true);
         };
         // What no wait for room is told of, the next attempt finds out.
         match wait(&*socket, READABLE | PollFlags::OUT, self.left(end)) {
-            Err(error)
-                if !matches!(error.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) =>
-            {
-                Err(error)
-            }
-            _ => Ok(()),
+            // Some systems say this of `poll` itself, for want of memory.
+            Err(error) if error.kind() == ErrorKind::WouldBlock => Ok(true),
+            waited => waited,
         }
     }
 }
@@ -353,9 +352,8 @@ fn complete<T>(
     may_wait: bool,
 ) -> io::Result<T> {
     let not_now = || Err(ErrorKind::WouldBlock.into());
-    // Readiness is no promise: another reader can be faster, and an error queue that
-    // nobody empties says it for ever. The second time in a row costs a pause.
-    let (mut at_once, mut in_vain) = (false, 0_u8);
+    // An error queue that nobody empties says for ever that the socket is ready.
+    let mut vain = Vain::new(PACE);
     loop {
         let began = steps.now();
         if bar.passed(began) {
@@ -369,10 +367,7 @@ fn complete<T>(
         if !may_wait || end.passed(began) {
             return not_now();
         }
-        if at_once {
-            in_vain = in_vain.saturating_add(1);
-        }
-        if in_vain > 1 {
+        if vain.failed() {
             steps.pause(PACE.min(end.left(steps.now())));
         }
         let start = steps.now();
@@ -382,16 +377,12 @@ fn complete<T>(
         }
         let ready = match steps.wait(left) {
             Ok(ready) => ready,
-            Err(error) if error.kind() == ErrorKind::Interrupted => false,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             // Some systems say this of `poll` itself, for want of memory.
             Err(error) if error.kind() == ErrorKind::WouldBlock => true,
             Err(error) => return Err(error),
         };
-        let waited = steps.now().saturating_duration_since(start) >= PACE;
-        if waited {
-            in_vain = 0;
-        }
-        at_once = ready && !waited;
+        vain.waited(ready, steps.now().saturating_duration_since(start));
     }
 }
 

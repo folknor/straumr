@@ -111,7 +111,7 @@ mod tests {
     use alloc::vec::Vec;
     use straumr_crypto::algorithm_oid;
     use straumr_crypto::der::Oid;
-    use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId, X25519PublicKey};
+    use straumr_crypto::ec::{CurveId, EcdsaPrivateKey, X25519PublicKey};
     use straumr_crypto::hash::{HashId, Sha256, Sha384, Sha512};
     use straumr_crypto::keys::{AnyPublicKey, PssParams, PssRestriction};
     use straumr_crypto::mldsa::{ParameterSet, PrivateKey};
@@ -128,7 +128,7 @@ mod tests {
     fn ecdsa(curve: CurveId) -> AnyPublicKey {
         let mut rng = crate::test_util::drbg(b"resolve", b"n");
         AnyPublicKey::Ecdsa(
-            BoxedEcdsaPrivateKey::try_generate(curve, &mut rng)
+            EcdsaPrivateKey::try_generate(curve, &mut rng)
                 .unwrap()
                 .public_key(),
         )
@@ -492,7 +492,7 @@ mod tests {
             (CurveId::P521, algorithm_oid::ECDSA_WITH_SHA512),
         ] {
             let mut rng = crate::test_util::drbg(b"spki-ec", b"n");
-            let sk = BoxedEcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
+            let sk = EcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
             let any = AnyPublicKey::Ecdsa(sk.public_key());
 
             let der = any.to_spki_der();

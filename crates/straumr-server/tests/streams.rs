@@ -123,13 +123,14 @@ fn get_seen(
                 return runtime.block_on(async {
                     stream.set_nonblocking(true).unwrap();
                     let stream = tokio::net::TcpStream::from_std(stream).unwrap();
-                    let served = runtime::serve_connection(stream, &app, config, info, events);
+                    let served =
+                        runtime::serve_connection(stream, &app, config, info, events.into());
                     let ended = served.await.err();
                     ended.map(|ended| (ended.cause, ended.error.kind()))
                 });
             }
             let stream = blocking::Socket::new(stream).unwrap();
-            let served = web::serve_connection(stream, &app, config, info, events);
+            let served = web::serve_connection(stream, &app, config, info, events.into());
             served.err().map(|ended| (ended.cause, ended.error.kind()))
         });
         read(&mut peer);

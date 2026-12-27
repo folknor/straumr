@@ -29,103 +29,6 @@ Since then the cryptography has become `straumr-crypto`. Where an entry gives pa
 
 ---
 
-## SHR-008 - The observer cannot be handed in, so tests of events need workarounds
-
-*From `foundations`; paths relative to `crates/`.*
-
-`OBSERVER` is a process-wide `OnceLock<fn(Event)>`. Being a `fn` and set once, a
-second test in the same binary cannot install one, and the state has to be a
-`static`. The tests say so: "only observer in the unit test binary" in
-straumr-server, a separate `tests/diagnostics.rs` in http, proxy, sftp, ws and tls, and the crate's
-own `tests/log.rs`, "separate from tests that install an observer".
-
-For events told on the thread of the test a process of its own is not needed: `straumr-tls/src/observed.rs`
-installs one observer for the unit tests of that crate, which keeps the events of each thread apart and gives a
-test those of one closure. The same helper in straumr-test-support would serve the other crates without a change
-of straumr-diagnostics. It cannot hear events of other threads.
-
-The contract "must not panic, must not call back into straumr" is on the caller's
-word alone. `straumr-sftp/src/process.rs` goes to some length to call it without
-locks. I did not check that every site does.
-
-Move: a thread-scoped observer for tests (`with_observer(|e| ..., || work)`),
-behind the `observer` feature, and an `Arc<dyn Fn(Event)>` for the global one.
-
-Bench: N/A
-
-## SHR-022 - How often a wait looks up is chosen per site
-
-*From `foundations`; paths relative to `crates/`.*
-
-`straumr_time::sockets::SAMPLE` is 100 ms. The same question has other answers:
-50 ms `SIGNER_WAIT_SLICE` in straumr-tls, 50 ms `CF_RUN_LOOP_SLICE` in straumr-proxy,
-and 100 ms `TransportConfig::read_slice`, a literal that is not `SAMPLE`. The
-pause for a stream that says it is ready and is not is `PACE` (10 ms) in
-straumr-time and `PAUSE` (1 ms) in `straumr-server/src/time.rs`, `retry`, for the
-same situation.
-
-Move: use the two constants, or say at each site why it is another. Enforceable:
-no, except by the constants being the only ones there.
-
-*From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
-*A 1 ms pause for a stream that lies, twice.*
-
-`time::retry` has `const PAUSE` "for a stream that says it has to wait and does not".
-`Outbox::room` has another `const PAUSE` "for a socket that says it has room and takes
-nothing". Same value, same reason. The neighbouring case in `Crowd` uses
-`straumr_time::sockets::PACE` instead.
-
-Bench: PARTLY - `brokkr bench server-idle --server callback --state idle,sync`, `brokkr bench server-idle --server blocking --state sync,stalled` and, for the slice of a signer, `brokkr bench tls-connect --driver tokio --signer descriptor --wait-us 100000`. Read voluntary_switches_per_connection_s for the servers and signer_done_to_resume for the signer. Misses the macOS run loop, and the pauses for a stream that lies about being ready. See straumr#112.
-
-## SHR-023 - Base64 and the civil calendar are written again
-
-*From `foundations`; paths relative to `crates/`.*
-*Base64 again.*
-
-- Base64: `straumr_crypto::der::base64_encode`/`base64_decode` (public),
-  `straumr-ws/src/keys.rs` (`encode_base64`, with its own alphabet), and the
-  `base64` crate in straumr-http, straumr-proxy and straumr-server. Two
-  hand-written encoders and a dependency for one alphabet. ws can say that it
-  wants a fixed-size array without allocating; `is_opening_key` needs only the alphabet.
-
-*From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-*Two calendars and two Base64 encoders in the family.*
-
-`x509/time.rs` and `straumr-http-core/src/date.rs` both have Hinnant's `days_from_civil` and `civil_from_days`, for `i64` and `i32` years. `straumr-crypto/src/der/pem.rs`
-has Base64, `straumr-ws/src/keys.rs` its own encoder, and straumr-http, straumr-proxy and straumr-server depend on the `base64` crate.
-straumr-tls and straumr-http-core do not depend on each other, and should not for this. straumr-tls does depend on
-straumr-time, whose job is "what a timeout means". So for the calendar there is either a small home in straumr-time, or two copies with a reason.
-Neither is a wrong answer today: both have tests. If they stay, the family tests could compare them over a range of days. That test is the enforcement.
-
-*From `ws`; paths relative to `crates/straumr-ws/`.*
-
-- `keys::encode_base64` with its own alphabet. straumr-crypto has an encoder for PEM and exports it, and three other
-  crates use the `base64` crate. The check of the output size there is an `assert_eq!` at run time over a const
-  generic, where a type for the two sizes that occur (16 to 24, 20 to 28) would need none.
-
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-- The civil calendar is in `date.rs` and in `straumr-tls/src/x509/time.rs`, with the
-  same names. `straumr-tls` cannot depend on this crate, so a copy is forced as
-  long as there is no lower home. Both depend on, or could depend on, a small crate:
-  `straumr-time` is under `straumr-tls` already, though its subject is timeouts.
-  Nothing keeps the two in step; each has its own tests.
-
-Bench: PARTLY - `brokkr bench ws-handshake --side client --transport memory` (us_per_handshake) has the encoder of straumr-ws, and `brokkr bench roots-load --source pem` (wall) the PEM decoder of straumr-crypto. Misses the users of the `base64` crate and both calendars by themselves.
-
-## SHR-032 - Names in `straumr-time` that collide, and hidden API that nothing compares
-
-*From `foundations`; paths relative to `crates/`.*
-
-- `Limit`, "which of two limits came first", stands beside `Limit` in straumr-sftp and `Limits` in http-core. `Waits`,
-  the mark of a transport, stands beside `straumr_http::socket::Waits`, which hears what a dial waits for, and straumr-ws
-  and straumr-proxy have both in reach. Either rename touches several crates at once.
-- `sockets` is public and hidden from the documentation, and its siblings use it by a caret requirement. It promises
-  the same as the visible API now. Nothing checks that before a release: a comparison of the public API that includes
-  hidden items would.
-
-Bench: N/A
-
 ## SHR-033 - Every crate's tests make clocks of their own
 
 *From `foundations`; paths relative to `crates/`.*
@@ -244,28 +147,6 @@ reason.
 
 Bench: N/A
 
-## SHR-039 - Nothing says when a public error type is missing from the family's lists
-
-*From `foundations`; paths relative to `crates/`.*
-
-`straumr-family-tests/tests/errors.rs` lists every public error type by hand, and `straumr-server/src/lib.rs` a second
-time for its own. A new type has two places to be forgotten in. A search of the sources is not enough, since it does not
-see re-exports and features. Move: an `error!` macro that defines the assertion with the type, or a comparison with the
-output of rustdoc.
-
-Bench: N/A
-
-## SHR-046 - What an observer may call is said in two ways
-
-`set_observer` in `crates/straumr-diagnostics/src/lib.rs`, the README of that crate, the root README and
-`docs/timeouts-and-errors.md` say that the observer must not call back into straumr. `docs/proxy-discovery.md` says that
-an application logger that needs a proxy itself can use the same resolver. Nobody says which other calls are allowed,
-say an HTTP request of a logger that ships its records: the other crates report while connections and handshakes wait.
-
-Move: one rule in all of these places, which says what may be called and from which events.
-
-Bench: N/A
-
 ## SHR-049 - An interrupted read of an upload source is retried by SFTP and fails an HTTP request
 
 *Paths relative to `crates/`. From reading, not reproduced.*
@@ -297,26 +178,6 @@ arithmetic are in `straumr-server/src/tls/aging.rs`.
 
 Bench: N/A
 
-## SHR-053 - Three doc pages link to items behind a feature, which the lint document says not to do
-
-*Paths relative to `crates/`.*
-
-`docs/lints.md`, "The documentation", says that an item behind a feature that the page itself does not need is named as
-code, without a link. Three places have such a link in a `cfg_attr(.., doc = ..)` instead:
-
-- `straumr-server/src/web/drive.rs`, on `OnDisconnect`: a paragraph that is there only with `tls` and `tokio`.
-- `straumr-tls/src/stream.rs`, on `TlsStream`: a sentence about `end_before_answer` that is there only with `tokio` or
-  `futures-io`.
-- `straumr-server/src/web/h2.rs`: a link to `tcp_with` with `tokio`, and the bare name without it.
-
-No link is broken in any build, so rustdoc passes. A build without the feature leaves out the first two texts and says
-nothing of them.
-
-Move: decide first. Either these three name the item as code, or the rule allows a conditional link where the guidance is
-for users of that feature alone.
-
-Bench: N/A
-
 ## SHR-054 - A caller's waker that panics twice ends the process where it is woken directly
 
 *Paths relative to `crates/`. From reading, not run.*
@@ -334,13 +195,71 @@ Move: use `straumr_base::panics::wake` at each.
 
 Bench: N/A
 
-## SHR-055 - One accepted limit of telling a yield is not written down
+## SHR-056 - A blocking call through `ProxyConnector` can wait for itself if the observer looks up a proxy
 
-"Streams" in `reference/error-model.md` says when `straumr_time::ask` takes a yield for an empty stream: a stream that
-yields without a word or is read in another task, and `tokio::task::coop::cooperative` with the last of the budget.
-Tokio's unstable task dumps were accepted as a limit beside these, and neither the document nor the rustdoc of `ask`
-names them.
+*Paths relative to `crates/`. From reading, not run.*
 
-Move: add them to the sentence in the reference document, after seeing what a dump does to such a poll.
+`Configured::turn` in `straumr-http/src/tls/roots.rs` publishes a load of roots before it has begun.
+`Configured::get` then waits for `self.places.take().await` with the claim in its own future. If that future is not
+polled, nobody can begin the load, and everybody who joined it waits.
+
+It takes a blocking connector with two routes. The first is past its share of the time and has not ended. `Search::run`
+in `straumr-proxy/src/connector/search.rs` has begun the second beside it, an HTTPS proxy whose policy has to load its
+roots while all places for loads are taken. The first then fails, and `ProxyMarkedDown` or `ProxyRouteFailed` is told on
+that thread. The observer does what it is permitted to do, a synchronous lookup, of a script over HTTPS under the same
+policy. That joins the load, which only the thread that sits in the observer could begin. It lasts as long as the lookup
+may, or for ever without a limit. A place for a name lookup that was handed to a waiter which is not polled has the same
+shape.
+
+That the permission to look up is no promise that every lookup ends is settled, and `docs/proxy-discovery.md` ("Events of
+a lookup") names the blocking call too.
+
+Move: decide whether to end it. A load that somebody waits for would have to go on without its first caller, or whoever
+joins could begin it.
+
+Bench: N/A
+
+## SHR-057 - Outside straumr-http nothing checks that code of others runs with no lock held
+
+*Paths relative to `crates/`.*
+
+`straumr_base::panics` (`wake`, `wake_all`, `discard`, the drop of a `Contained`, `CallerWaker::new`, `QuietWaker`)
+ends the process in debug builds if the thread holds a `Ranked` lock. Only straumr-http has such locks. straumr-proxy,
+straumr-server, straumr-tls, straumr-ws, straumr-time and straumr-diagnostics keep theirs in a plain
+`straumr_base::Lock`, which does not count, so there the rule, and the order of the locks, are kept by comments and
+review alone. The check caught one place on its first day in straumr-http, an error with a cause that was dropped with a
+connection's lock held. Nobody has looked for such a place in the other crates.
+
+Move: a crate declares its classes as `straumr-http/src/locks.rs` does. The bits of a class are of the whole process, so
+with a second crate they need one list, or a set for each crate. The observer of straumr-diagnostics is code of others
+too and could ask `nothing_locked()` in `report!`.
+
+Bench: N/A
+
+## SHR-058 - TLS with the server of a PAC script is told like TLS with an origin of the application
+
+*Paths relative to `crates/`. From reading, not run.*
+
+A script that is fetched over `https` goes through an HTTP client of straumr-proxy's own (`fetch` in
+`straumr-proxy/src/pac/script/cache/fetch.rs`). `Target::connect` in `straumr-http/src/transport.rs` tells its handshake
+as `HttpTlsEstablished`, with the number of a connection that the application never sees. An `HttpFailure` keeps the two
+apart, as `PacTls` and `OriginTls`, and the event has nothing that does. So whoever counts which versions their origins
+speak counts that server too. It takes a PAC script at an `https` address.
+
+Move: let the event say whose server it was, or have the fetch tell an event of its own.
+
+Bench: N/A
+
+## SHR-059 - Basic credentials outside the proxy's sending side are in buffers that nobody wipes
+
+*Paths relative to `crates/`.*
+
+`Request::basic` in `straumr-http/src/request.rs` formats `user:password` into a `String` and encodes it into another.
+`basic` in `straumr-server/src/web/headers.rs` decodes into a `Vec` and returns `String`s. straumr-proxy decodes a token
+that it receives from a proxy into a plain `Vec` (`auth/challenge.rs`). `docs/security.md` ("What is wiped") promises the
+wiping for what straumr-proxy makes of a login and sends, so no promise is broken, and its list of what stays as it is
+names none of the three.
+
+Move: decide with the wiping of HTTP messages (HTTP-028). Either wipe these, or name them in that list.
 
 Bench: N/A

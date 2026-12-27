@@ -149,9 +149,9 @@ mod tests {
     use straumr_crypto::der::{
         Oid, encode_bit_string, encode_context, encode_null, encode_oid, encode_sequence,
     };
-    use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
+    use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
     use straumr_crypto::hash::Sha1;
-    use straumr_crypto::rsa::BoxedRsaPrivateKey;
+    use straumr_crypto::rsa::RsaPrivateKey;
 
     fn validity() -> Validity {
         Validity::new(
@@ -162,12 +162,11 @@ mod tests {
 
     fn ecdsa(curve: CurveId, seed: &[u8]) -> SigningKey {
         let mut rng = crate::test_util::drbg(seed, b"shown");
-        SigningKey::Ecdsa(BoxedEcdsaPrivateKey::try_generate(curve, &mut rng).unwrap())
+        SigningKey::Ecdsa(EcdsaPrivateKey::try_generate(curve, &mut rng).unwrap())
     }
 
-    fn rsa() -> BoxedRsaPrivateKey {
-        BoxedRsaPrivateKey::from_pkcs1_der(&crate::test_util::rsa_test_key_a().to_pkcs1_der())
-            .unwrap()
+    fn rsa() -> RsaPrivateKey {
+        RsaPrivateKey::from_pkcs1_der(&crate::test_util::rsa_test_key_a().to_pkcs1_der()).unwrap()
     }
 
     fn signer(key: &SigningKey) -> CertSigner<'_> {

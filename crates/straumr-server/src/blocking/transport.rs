@@ -24,7 +24,7 @@ impl Life {
     pub(crate) fn new(config: &TransportConfig, start: Instant, slot: Option<&Arc<Slot>>) -> Self {
         Self {
             slot: slot.cloned(),
-            total: Deadline::after(start, config.connection_timeout.unwrap_or(Duration::MAX)),
+            total: Deadline::after(start, config.connection_timeout),
             clock: Arc::clone(config.clocks.clock()),
         }
     }
@@ -58,6 +58,11 @@ pub(crate) struct Conn {
     discarded: Cell<bool>,
     /// The stream returned EOF or a permanent read error.
     ended: Cell<bool>,
+    /// What stops a connection without a slot. One with a slot goes by that alone, which knows
+    /// of the stop of its server and of more.
+    stop: crate::StopToken,
+    /// Whether such a connection reads a head, or waits for one. A stop ends that.
+    head: Cell<bool>,
 }
 
 impl Conn {
@@ -75,14 +80,48 @@ impl Conn {
             phase: Cell::new(Phase::Setup),
             discarded: Cell::new(false),
             ended: Cell::new(false),
+            stop: crate::StopToken::default(),
+            head: Cell::new(true),
         }
+    }
+    /// For a connection without a slot.
+    #[cfg(feature = "web")]
+    pub(crate) fn stopped_by(self, stop: crate::StopToken) -> Self {
+        Self { stop, ..self }
+    }
+    /// A connection without a slot reads a head from here on, or does no more. False if it is
+    /// to close.
+    #[cfg(feature = "web")]
+    pub(crate) fn reads_head(&self, head: bool) -> bool {
+        self.head.set(head);
+        !self.stopping()
+    }
+    /// Whether the connection has to end: the server stops or wants the place, or there is none
+    /// and the caller stops it.
+    pub(crate) fn stopping(&self) -> bool {
+        match self.slot() {
+            Some(slot) => slot.woken(),
+            None => self.stop.stopping(),
+        }
+    }
+    /// Whether a stop can end the wait for a head on a connection without a slot.
+    fn heeds_stop(&self) -> bool {
+        self.life.slot.is_none() && self.head.get() && self.stop.can_stop()
+    }
+    /// The time was up, unless a stop has ended the wait. This is not for an error of the
+    /// stream's: nobody but the caller can have shut that.
+    fn late(&self, error: io::Error) -> io::Error {
+        if self.heeds_stop() && self.stop.stopping() {
+            return crate::failure::CutShort.into();
+        }
+        error
     }
 
     pub(crate) fn now(&self) -> Instant {
         self.config.clocks.now()
     }
 
-    pub(super) fn slot(&self) -> Option<&Slot> {
+    pub(crate) fn slot(&self) -> Option<&Slot> {
         self.life.slot.as_deref()
     }
 
@@ -181,24 +220,27 @@ impl Conn {
     /// successful I/O. What ended the stream for good is not blamed on
     /// `deadline`, however late it is: that would call for an answer, on a
     /// connection that is dead. It is blamed on the connection's own end,
-    /// which may have caused it.
+    /// which may have caused it. `op` waits for `step` at a time at most.
     fn attempt<T>(
         &self,
         deadline: Deadline,
+        step: Duration,
         stop: Option<&dyn Fn() -> Option<io::Error>>,
         mut op: impl FnMut(Duration, Deadline) -> io::Result<T>,
     ) -> io::Result<T> {
         let end = Cell::new(deadline);
-        crate::time::retry(
+        crate::time::retry_in_steps(
+            || step,
             || match stop.and_then(|stop| stop()) {
                 Some(error) => Err(error),
-                None => self.until(deadline).map(|(left, until)| {
+                None => {
+                    let (left, until) = self.until(deadline).map_err(|e| self.late(e))?;
                     end.set(until);
-                    left
-                }),
+                    Ok(left)
+                }
             },
             |left| match op(left, end.get()) {
-                Ok(done) => self.left(deadline).map(|_| done),
+                Ok(done) => self.left(deadline).map(|_| done).map_err(|e| self.late(e)),
                 Err(error) => Err(self.blame(error)),
             },
         )
@@ -242,31 +284,33 @@ impl Conn {
         deadline: Deadline,
         buf: &mut [u8],
     ) -> io::Result<usize> {
-        match self.slot().filter(|slot| slot.reading_head()) {
-            Some(slot) => {
-                let woken = || slot.woken().then(|| crate::failure::CutShort.into());
-                self.read_unless(stream, deadline, Some(&woken), buf)
-            }
-            None => self.read_unless(stream, deadline, None, buf),
-        }
+        let heeds = self.heeds_stop() || self.slot().is_some_and(Slot::reading_head);
+        let woken = || self.stopping().then(|| crate::failure::CutShort.into());
+        let stop: Option<&dyn Fn() -> Option<io::Error>> = if heeds { Some(&woken) } else { None };
+        // Without a slot whoever could stop it may be gone before the read is over.
+        let watched = || heeds && (self.slot().is_some() || self.stop.can_stop());
+        self.read_unless(stream, deadline, stop, watched, buf)
     }
 
     /// A read that also ends when `stop` has an error for it, looked at once
-    /// per read slice. The slice bounds the wait alone: bytes a read has
+    /// per read slice for as long as it is `watched`. The slice bounds the wait alone: bytes a read has
     /// taken from the socket are delivered however long it took.
     fn read_unless(
         &self,
         stream: &mut impl Stream,
         deadline: Deadline,
         stop: Option<&dyn Fn() -> Option<io::Error>>,
+        watched: impl Fn() -> bool,
         buf: &mut [u8],
     ) -> io::Result<usize> {
-        let slice = match stop {
-            None if self.look == MAX_WAIT => MAX_WAIT,
-            _ => self.read_slice(),
-        };
-        self.attempt(deadline, stop, |left, end| {
+        let step = self.read_slice();
+        self.attempt(deadline, step, stop, |left, end| {
             stream.end_at(self.clock(), end);
+            let slice = if watched() || self.look != MAX_WAIT {
+                step
+            } else {
+                MAX_WAIT
+            };
             let result = stream.read_within(buf, left.min(slice), left);
             if !buf.is_empty() || result.is_err() {
                 self.note(&result);
@@ -296,7 +340,7 @@ impl Conn {
     ) -> io::Result<()> {
         for mut data in parts.iter().copied() {
             while !data.is_empty() {
-                let n = self.attempt(deadline, None, |left, end| {
+                let n = self.attempt(deadline, MAX_WAIT, None, |left, end| {
                     stream.end_at(self.clock(), end);
                     self.write_once(stream, data, left)
                 })?;
@@ -306,7 +350,7 @@ impl Conn {
                 data = &data[n..];
             }
         }
-        self.attempt(deadline, None, |left, end| {
+        self.attempt(deadline, MAX_WAIT, None, |left, end| {
             stream.end_at(self.clock(), end);
             stream.flush_within(left)
         })
@@ -366,6 +410,7 @@ impl<S: Stream> Closes for Closing<'_, S> {
         self.0.phase(phase);
     }
     fn leave_place(&mut self) -> Place {
+        self.0.head.set(false);
         self.0.slot().map_or(Place::Kept, Slot::closing)
     }
     fn now(&self) -> Instant {
@@ -378,7 +423,7 @@ impl<S: Stream> Closes for Closing<'_, S> {
         (unread || self.0.discarded.get()) && !self.0.ended.get()
     }
     fn is_stopping(&self) -> bool {
-        self.0.slot().is_some_and(Slot::woken)
+        self.0.stopping()
     }
     /// Goes by its own time, since a stream of the application's can say anything.
     fn over(&self, _: &io::Error) -> Option<Cancelled> {
@@ -534,6 +579,7 @@ impl Transport {
             // The last flight can be done just too late.
             conn.left(end).map_err(Failed::wire)?;
             let info = Arc::clone(stream.info());
+            conn.whose.secured(&info);
             return Ok(Self::Tls(Box::new(std::cell::RefCell::new(stream)), info));
         }
         #[cfg(not(feature = "tls"))]
@@ -754,7 +800,8 @@ impl Socket<Transport> {
         if let Some(n) = self.held(buf, d)? {
             return Ok(n);
         }
-        self.io.read_unless(&mut &self.stream, d, Some(stop), buf)
+        self.io
+            .read_unless(&mut &self.stream, d, Some(stop), || true, buf)
     }
     pub fn write(&self, data: &[u8], d: Deadline) -> io::Result<()> {
         self.io.output(&mut &self.stream, d, &[data])

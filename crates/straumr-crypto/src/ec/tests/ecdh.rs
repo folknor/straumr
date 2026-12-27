@@ -1,5 +1,5 @@
 use super::p256::fe_from_hex;
-use crate::ec::{BoxedEcPublicKey, BoxedEcdhPrivateKey, CurveId};
+use crate::ec::{CurveId, EcPublicKey, EcdhPrivateKey};
 
 fn be32(hex: &str) -> [u8; 32] {
     let mut out = [0u8; 32];
@@ -10,7 +10,7 @@ fn be32(hex: &str) -> [u8; 32] {
 #[test]
 fn nist_kas_ecc_cdh_p256() {
     // NIST CAVP KAS-ECC-CDH, P-256, first vector.
-    let secret = BoxedEcdhPrivateKey::from_bytes(
+    let secret = EcdhPrivateKey::from_bytes(
         CurveId::P256,
         &be32("7d7dc5f71eb29ddaf80d6214632eeae03d9058af1fb6d22ed80badb62bc1a534"),
     )
@@ -24,7 +24,7 @@ fn nist_kas_ecc_cdh_p256() {
     sec1[33..65].copy_from_slice(&be32(
         "db71e509e3fd9b060ddb20ba5c51dcc5948d46fbf640dfe0441782cab85fa4ac",
     ));
-    let peer = BoxedEcPublicKey::from_sec1(CurveId::P256, &sec1).unwrap();
+    let peer = EcPublicKey::from_sec1(CurveId::P256, &sec1).unwrap();
 
     let z = secret.diffie_hellman(&peer).unwrap();
     assert_eq!(
@@ -35,8 +35,8 @@ fn nist_kas_ecc_cdh_p256() {
 
 #[test]
 fn rejects_peer_on_a_different_curve() {
-    let local = BoxedEcdhPrivateKey::from_bytes(CurveId::P256, &[1]).unwrap();
-    let peer = BoxedEcdhPrivateKey::from_bytes(CurveId::P384, &[1])
+    let local = EcdhPrivateKey::from_bytes(CurveId::P256, &[1]).unwrap();
+    let peer = EcdhPrivateKey::from_bytes(CurveId::P384, &[1])
         .unwrap()
         .public_key();
     assert_eq!(
@@ -48,8 +48,8 @@ fn rejects_peer_on_a_different_curve() {
 #[test]
 fn alice_bob_agree() {
     let mut rng = crate::test_util::drbg(b"ecdh-agree", b"nonce");
-    let alice = crate::ec::BoxedEcdhPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
-    let bob = crate::ec::BoxedEcdhPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+    let alice = crate::ec::EcdhPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+    let bob = crate::ec::EcdhPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
 
     let a_shared = alice.diffie_hellman(&bob.public_key()).unwrap();
     let b_shared = bob.diffie_hellman(&alice.public_key()).unwrap();
@@ -62,16 +62,16 @@ fn alice_bob_agree() {
 #[test]
 fn to_bytes_roundtrip() {
     let d = be32("7d7dc5f71eb29ddaf80d6214632eeae03d9058af1fb6d22ed80badb62bc1a534");
-    let k = crate::ec::BoxedEcdhPrivateKey::from_bytes(CurveId::P256, &d).unwrap();
+    let k = crate::ec::EcdhPrivateKey::from_bytes(CurveId::P256, &d).unwrap();
     assert_eq!(*k.to_bytes(), d);
     assert_eq!(
-        *crate::ec::BoxedEcdsaPrivateKey::from_bytes(CurveId::P256, &d)
+        *crate::ec::EcdsaPrivateKey::from_bytes(CurveId::P256, &d)
             .unwrap()
             .to_bytes(),
         *k.to_bytes()
     );
     let mut rng = crate::test_util::drbg(b"ecdh-to-bytes", b"n");
-    let k = crate::ec::BoxedEcdhPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
-    let back = crate::ec::BoxedEcdhPrivateKey::from_bytes(CurveId::P256, &k.to_bytes()).unwrap();
+    let k = crate::ec::EcdhPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+    let back = crate::ec::EcdhPrivateKey::from_bytes(CurveId::P256, &k.to_bytes()).unwrap();
     assert_eq!(back.public_key().to_sec1(), k.public_key().to_sec1());
 }

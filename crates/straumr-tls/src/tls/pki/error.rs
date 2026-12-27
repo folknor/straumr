@@ -202,7 +202,10 @@ impl core::fmt::Display for OcspRefusal {
     }
 }
 
-impl core::error::Error for OcspRefusal {
+impl core::error::Error for OcspRefusal
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Response(cause) => Some(cause),
@@ -258,7 +261,10 @@ impl core::fmt::Display for CertificateReason {
     }
 }
 
-impl core::error::Error for CertificateReason {
+impl core::error::Error for CertificateReason
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Malformed(Some(cause)) | Self::InvalidSignature(Some(cause)) => Some(cause),
@@ -484,7 +490,10 @@ impl core::fmt::Display for StoreError {
     }
 }
 
-impl core::error::Error for StoreError {
+impl core::error::Error for StoreError
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Certificate(e) => Some(e),

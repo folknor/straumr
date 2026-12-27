@@ -109,7 +109,7 @@ impl TrialDivision {
 const MR_FIXED_SQUARINGS: u32 = 64;
 
 /// `(d, s)` with `x = d · 2^s` and `d` odd, without branching on `x`.
-fn split_pow2_boxed(x: &BoxedUint) -> (BoxedUint, u32) {
+fn split_pow2(x: &BoxedUint) -> (BoxedUint, u32) {
     let mut s = 0u32;
     let mut still_zero = 1u64;
     for &limb in x.as_limbs() {
@@ -140,14 +140,14 @@ fn split_pow2_boxed(x: &BoxedUint) -> (BoxedUint, u32) {
 /// while a rejected one is discarded. There are two exceptions: the bases that are
 /// drawn anew because they are out of range, see [`random_base`], and the squarings
 /// added for a candidate where 2^65 divides `n − 1`.
-pub(crate) fn miller_rabin_boxed<R: RngCore>(
+pub(crate) fn miller_rabin<R: RngCore>(
     n: &BoxedUint,
     rng: &mut R,
     rounds: usize,
 ) -> Result<bool, RngError> {
     let one = BoxedUint::from_u64(1);
     let n_minus_1 = n.sub(&one);
-    let (d, s) = split_pow2_boxed(&n_minus_1);
+    let (d, s) = split_pow2(&n_minus_1);
 
     let modulus = BoxedMontModulus::new(n);
     // The squarings stay in the Montgomery domain (one CIOS squaring each,
@@ -203,17 +203,35 @@ pub(crate) fn uniform_below<R: RngCore>(
     upper: &BoxedUint,
     rng: &mut R,
 ) -> Result<BoxedUint, RngError> {
-    let bits = upper.public_bit_len();
     let lower = BoxedUint::from_u64(low);
+    draw(upper.public_bit_len(), rng, |bytes| {
+        let base = BoxedUint::from_be_bytes(bytes);
+        (!base.ct_lt(&lower) & base.ct_lt(upper))
+            .declassify()
+            .then_some(base)
+    })
+}
+
+/// Draws numbers of at most `bits` bits, big-endian, until `accept` makes something of one,
+/// or [`DRAW_LIMIT`] is reached. Every number is as likely as another, so if `accept` goes by
+/// the number alone and takes each for something else, so is every result. How many
+/// were refused is public.
+///
+/// The highest bits are cut off here. The nonces of RFC 6979 lose the lowest instead, so they do
+/// not come from here.
+pub(crate) fn draw<T, R: RngCore>(
+    bits: usize,
+    rng: &mut R,
+    accept: impl Fn(&[u8]) -> Option<T>,
+) -> Result<T, RngError> {
     let mut bytes = Zeroizing::new(alloc::vec![0u8; bits.div_ceil(8)]);
     for _ in 0..DRAW_LIMIT {
         rng.try_fill_bytes(&mut bytes)?;
         if !bits.is_multiple_of(8) {
             bytes[0] &= (1 << (bits % 8)) - 1;
         }
-        let base = BoxedUint::from_be_bytes(&bytes);
-        if (!base.ct_lt(&lower) & base.ct_lt(upper)).declassify() {
-            return Ok(base);
+        if let Some(accepted) = accept(&bytes) {
+            return Ok(accepted);
         }
     }
     Err(RngError::RetryLimitExceeded)
@@ -222,7 +240,7 @@ pub(crate) fn uniform_below<R: RngCore>(
 /// Whether `n` is prime, for tests: exact for the small numbers that key generation
 /// never asks about, and Miller-Rabin above them.
 #[cfg(test)]
-pub(crate) fn is_prime_boxed<R: RngCore>(n: &BoxedUint, rng: &mut R, rounds: usize) -> bool {
+pub(crate) fn is_prime<R: RngCore>(n: &BoxedUint, rng: &mut R, rounds: usize) -> bool {
     let table = TrialDivision::new();
     if n.bit_len() <= 1 {
         return false;
@@ -233,7 +251,7 @@ pub(crate) fn is_prime_boxed<R: RngCore>(n: &BoxedUint, rng: &mut R, rounds: usi
     }
     n.is_odd()
         && table.passes(&table.residues(n.as_limbs()), 0)
-        && (n.bit_len() <= 28 || miller_rabin_boxed(n, rng, rounds).unwrap())
+        && (n.bit_len() <= 28 || miller_rabin(n, rng, rounds).unwrap())
 }
 
 #[cfg(test)]
@@ -300,11 +318,11 @@ mod tests {
     }
 
     #[test]
-    fn is_prime_boxed_small_values_are_exact() {
+    fn is_prime_is_exact_for_small_values() {
         let mut r = rng();
         for n in 0..3000u64 {
             assert_eq!(
-                is_prime_boxed(&BoxedUint::from_u64(n), &mut r, 4),
+                is_prime(&BoxedUint::from_u64(n), &mut r, 4),
                 is_prime_u64(n),
                 "n = {n}"
             );
@@ -319,22 +337,22 @@ mod tests {
             (1 << 28) + 1,
         ] {
             assert_eq!(
-                is_prime_boxed(&BoxedUint::from_u64(n), &mut r, 8),
+                is_prime(&BoxedUint::from_u64(n), &mut r, 8),
                 is_prime_u64(n),
                 "n = {n}"
             );
         }
         // 2^61 − 1 is prime; 2^127 − 1 too.
-        assert!(is_prime_boxed(
+        assert!(is_prime(
             &BoxedUint::from_u64(2_305_843_009_213_693_951),
             &mut r,
             8
         ));
         let m127 = BoxedUint::from_limbs(alloc::vec![u64::MAX, u64::MAX >> 1]);
-        assert!(is_prime_boxed(&m127, &mut r, 8));
+        assert!(is_prime(&m127, &mut r, 8));
         // A product of two primes above the trial-division bound must be
         // rejected by Miller-Rabin proper.
-        assert!(!is_prime_boxed(
+        assert!(!is_prime(
             &BoxedUint::from_u64(4_294_967_291 * 4_294_967_279),
             &mut r,
             8
@@ -352,7 +370,7 @@ mod tests {
             k += 2;
         }
         for n in [(2 * k + 1) * (4 * k + 1), 4_294_967_291 * 4_294_967_279] {
-            assert!(!miller_rabin_boxed(&BoxedUint::from_u64(n), &mut r, 32).unwrap());
+            assert!(!miller_rabin(&BoxedUint::from_u64(n), &mut r, 32).unwrap());
         }
     }
 
@@ -371,7 +389,7 @@ mod tests {
         limbs[8] = (1 << 9) - 1;
         let prime = BoxedUint::from_limbs(limbs);
         let mut source = Counted(rng(), 0);
-        assert!(miller_rabin_boxed(&prime, &mut source, 64).unwrap());
+        assert!(miller_rabin(&prime, &mut source, 64).unwrap());
         assert_eq!(source.1, 64);
     }
 

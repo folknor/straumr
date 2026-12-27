@@ -22,7 +22,7 @@
 //!             ..Default::default()
 //!         },
 //!         transport: straumr_server::TransportConfig {
-//!             connection_timeout: Some(Duration::from_secs(300)),
+//!             connection_timeout: Duration::from_secs(300),
 //!             write_timeout: Duration::from_secs(300),
 //!             ..Default::default()
 //!         },
@@ -85,15 +85,15 @@ impl std::fmt::Display for BufferedFinalRequired {
         f.write_str("blocking driver requires a buffered final response")
     }
 }
-impl std::error::Error for BufferedFinalRequired {}
+impl std::error::Error for BufferedFinalRequired where Self: Send + Sync + 'static {}
 
 use crate::{
     BodyError, BodyFraming, BodyLimit, Cancelled, ConnectionError, EventSink, InvalidSetting,
     Phase, RequestHead, Response, ServerConn, UploadLimit,
     events::Whose,
     exchange::{
-        BLOCK, BodyBudget, Exchange, Head, HeadFailure, UploadPump, UploadStep, declared_length,
-        expectation_refusal, head_out,
+        BLOCK, BodyBudget, Exchange, Head, HeadFailure, UploadNeed, UploadPump, UploadStep,
+        declared_length, expectation_refusal, head_out,
     },
     failure::Failed,
     goodbye::Goodbye,
@@ -107,7 +107,7 @@ use listener::Slot;
 pub(crate) mod taken;
 pub(crate) mod transport;
 pub use endpoint::Socket;
-pub use listener::{Server, ShutdownHandle, StopToken};
+pub use listener::{Server, ShutdownHandle};
 use std::cell::Cell;
 use std::io;
 use std::net::{Shutdown, TcpStream};
@@ -384,13 +384,13 @@ impl Driver {
                     body.extend_from_slice(bytes);
                 }
                 Ok(UploadStep::End) => return Ok(Ok(body)),
-                Ok(UploadStep::Read(d, limit)) => {
+                Ok(UploadStep::Need(UploadNeed::Read(d, limit))) => {
                     if let Err(e) = self.receive(stream, conn, d, usize::MAX) {
                         self.io.remaining()?;
                         return cut_off(e, limit).map(Err);
                     }
                 }
-                Ok(UploadStep::Continue(d)) => {
+                Ok(UploadStep::Need(UploadNeed::Continue(d))) => {
                     self.io.phase(Phase::Continue);
                     // A partial interim response forbids any final response.
                     let interim = pump.interim(conn)?;

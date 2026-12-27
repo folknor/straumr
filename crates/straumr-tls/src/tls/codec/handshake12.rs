@@ -62,9 +62,9 @@ impl ServerKeyExchange {
         put_u8(&mut out, hs_type::SERVER_KEY_EXCHANGE);
         with_len_u24(&mut out, |b| {
             put_u8(b, NAMED_CURVE);
-            put_u16(b, self.group.0);
+            put_u16(b, self.group.codepoint());
             with_len_u8(b, |p| p.extend_from_slice(&self.point));
-            put_u16(b, self.scheme.0);
+            put_u16(b, self.scheme.codepoint());
             with_len_u16(b, |s| s.extend_from_slice(&self.signature));
         });
         out
@@ -81,9 +81,9 @@ impl ServerKeyExchange {
             // were deprecated and have no modern use.
             return Err(ProtocolFault::CurveType.into());
         }
-        let group = NamedGroup(c.u16(THIS.field(Field::Group))?);
+        let group = NamedGroup::from_wire(c.u16(THIS.field(Field::Group))?);
         let point = read_point(&mut c, THIS)?;
-        let scheme = SignatureScheme(c.u16(THIS.field(Field::SignatureScheme))?);
+        let scheme = SignatureScheme::from_wire(c.u16(THIS.field(Field::SignatureScheme))?);
         let signature = c.vec_u16(THIS.field(Field::Signature))?.to_vec();
         c.end(THIS.field(Field::Body))?;
         Ok(ServerKeyExchange {
@@ -116,7 +116,7 @@ pub(crate) fn signed_message(
     out.extend_from_slice(client_random);
     out.extend_from_slice(server_random);
     out.push(NAMED_CURVE);
-    out.extend_from_slice(&group.0.to_be_bytes());
+    out.extend_from_slice(&group.codepoint().to_be_bytes());
     with_len_u8(&mut out, |p| p.extend_from_slice(point));
     out
 }
@@ -196,7 +196,7 @@ impl CertificateRequest12 {
             with_len_u8(b, |t| t.extend_from_slice(&self.cert_types));
             with_len_u16(b, |s| {
                 for sch in &self.sig_schemes {
-                    put_u16(s, sch.0);
+                    put_u16(s, sch.codepoint());
                 }
             });
             with_len_u16(b, |cas| {
@@ -228,7 +228,7 @@ impl CertificateRequest12 {
         let mut sig_cur = Cursor::entries(sig_bytes);
         let mut sig_schemes = Vec::with_capacity(sig_bytes.len() / 2);
         while !sig_cur.is_empty() {
-            sig_schemes.push(SignatureScheme(sig_cur.u16(schemes)?));
+            sig_schemes.push(SignatureScheme::from_wire(sig_cur.u16(schemes)?));
         }
 
         let mut ca_cur = Cursor::entries(c.vec_u16(authorities)?);
@@ -499,7 +499,7 @@ mod tests {
         expected.extend_from_slice(&cr);
         expected.extend_from_slice(&sr);
         expected.push(0x03); // curve_type
-        expected.extend_from_slice(&NamedGroup::SECP256R1.0.to_be_bytes());
+        expected.extend_from_slice(&NamedGroup::SECP256R1.codepoint().to_be_bytes());
         expected.push(u8::try_from(point.len()).unwrap());
         expected.extend_from_slice(&point);
 

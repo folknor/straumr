@@ -1,0 +1,285 @@
+use super::*;
+
+/// The tasks of connections that ended with a panic themselves. One test here has any.
+static TASKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The connections that panicked, by the listener number of each test. Call it
+/// before the panic as well, so that somebody listens.
+fn panics(listener: usize) -> Vec<(u64, straumr_diagnostics::ServerPhase)> {
+    use std::sync::{Mutex, Once};
+    use straumr_diagnostics::{Event, ServerPhase};
+    static SEEN: Mutex<Vec<(usize, u64, ServerPhase)>> = Mutex::new(Vec::new());
+    static INSTALLED: Once = Once::new();
+    INSTALLED.call_once(|| {
+        straumr_diagnostics::set_observer(|event| {
+            if let Event::ServerPanicked { connection, phase } = event {
+                let seen = (connection.listener, connection.id, phase);
+                SEEN.lock().unwrap().push(seen);
+            }
+            if let Event::ServerTaskPanicked { connection } = event {
+                assert!(connection.server != 0 && connection.id != 0);
+                assert_eq!(connection.listener, 0);
+                TASKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        })
+        .expect("test observer is the only observer in this binary");
+    });
+    let seen = SEEN.lock().unwrap();
+    let ours = seen.iter().filter(|(at, ..)| *at == listener);
+    ours.map(|&(_, id, phase)| (id, phase)).collect()
+}
+
+/// A call of its own, not a server's, whose waker says when it was woken.
+fn polled(
+    call: impl Future<Output = Reply>,
+) -> (
+    std::pin::Pin<Box<impl Future<Output = Reply>>>,
+    std::sync::mpsc::Receiver<()>,
+) {
+    use std::sync::{Arc, mpsc};
+    struct Rung(mpsc::Sender<()>);
+    impl std::task::Wake for Rung {
+        fn wake(self: Arc<Self>) {
+            let _heard = self.0.send(());
+        }
+    }
+    let (tx, rung) = mpsc::channel();
+    let waker = Arc::new(Rung(tx)).into();
+    let mut call = Box::pin(call);
+    let first = call
+        .as_mut()
+        .poll(&mut std::task::Context::from_waker(&waker));
+    assert!(first.is_pending());
+    (call, rung)
+}
+fn request(id: u64, listener: usize) -> Request {
+    let mut conn = straumr_http_core::ServerConn::new();
+    assert_eq!(conn.feed(GET), GET.len());
+    let straumr_http_core::ServerEvent::Request(head) = conn.poll().unwrap() else {
+        panic!("request")
+    };
+    let mut request = Request::new(head.to_owned(), Vec::new());
+    (request.info.id, request.info.listener) = (id, listener);
+    request
+}
+
+#[test]
+fn a_panic_is_reported_once_whenever_its_waiter_leaves() {
+    use std::sync::{Mutex, mpsc};
+    use straumr_diagnostics::ServerPhase;
+    const LISTENER: usize = 454;
+    static BOMB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    /// Dropped with the panic nobody took.
+    struct Bomb;
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            panic!("test payload panic");
+        }
+    }
+    assert_eq!(panics(LISTENER), []);
+    let (release, gate) = mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    let (entered, running) = mpsc::channel();
+    let mut app = App::default();
+    app.blocking_route(
+        straumr_server::Method::GET,
+        "/",
+        BodyLimit(0),
+        move |_| -> Response {
+            entered.send(()).unwrap();
+            gate.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .recv()
+                .unwrap();
+            if BOMB.load(std::sync::atomic::Ordering::SeqCst) {
+                std::panic::panic_any(Bomb);
+            }
+            panic!("test handler panic")
+        },
+    );
+    // A layer that makes a request of its own does not hide the connection.
+    app.layer(|req, next| {
+        let id = req.info.id;
+        BOMB.store(id == 2, std::sync::atomic::Ordering::SeqCst);
+        next.run(request(0, 0))
+    });
+    let mut expected = Vec::new();
+    for id in 0..3 {
+        let (call, rung) = polled(app.call(request(id, LISTENER)));
+        // Before that, nobody would run it for a waiter that has left.
+        running.recv_timeout(LONG).unwrap();
+        if id == 0 {
+            // It is told of the panic, and leaves before it looks.
+            release.send(()).unwrap();
+            rung.recv_timeout(LONG).unwrap();
+            drop(call);
+        } else {
+            drop(call);
+            release.send(()).unwrap();
+        }
+        expected.push((id, ServerPhase::Handler));
+        let start = std::time::Instant::now();
+        while panics(LISTENER).len() < expected.len() {
+            assert!(start.elapsed() < LONG, "nobody reports {id}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(panics(LISTENER), expected);
+    }
+}
+
+/// What something panicked with panics as well when it is dropped, and is not heard of outside
+/// of the connection: a handler, and an error that a session returned and that nobody listens
+/// for, which goes in the connection's task when all else is done.
+#[tokio::test(flavor = "current_thread")]
+async fn a_panic_whose_payload_panics_ends_only_its_connection() {
+    use std::sync::atomic::Ordering::SeqCst;
+    const LISTENER: usize = 0;
+    const SWITCH: &[u8] =
+        b"GET /up HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: demo\r\n\r\n";
+    struct Bomb;
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            panic!("test payload panic");
+        }
+    }
+    #[derive(Debug)]
+    struct Failed;
+    impl std::fmt::Display for Failed {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("test session")
+        }
+    }
+    impl std::error::Error for Failed {}
+    impl Drop for Failed {
+        fn drop(&mut self) {
+            std::panic::panic_any(Bomb);
+        }
+    }
+    let mut app = App::default();
+    app.route(straumr_server::Method::GET, "/", BodyLimit(0), |_| async {
+        std::panic::panic_any(Bomb) as Response
+    });
+    app.route(
+        straumr_server::Method::GET,
+        "/up",
+        BodyLimit(0),
+        |_| async {
+            Reply::takeover_tokio(Response::switching_protocols("demo"), |_| async {
+                Err(io::Error::other(Failed))
+            })
+        },
+    );
+    let before = panics(LISTENER).len();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, rx) = oneshot::channel();
+    let task = tokio::spawn(Server::new(app).tcp(listener, async { rx.await.unwrap() }));
+    for (request, tasks) in [(GET, 0), (SWITCH, 1), (GET, 1)] {
+        let mut peer = TcpStream::connect(addr).await.unwrap();
+        peer.write_all(request).await.unwrap();
+        let mut out = Vec::new();
+        // Closed with nothing said, or reset.
+        let read = timeout(LONG, peer.read_to_end(&mut out)).await.unwrap();
+        assert!(read.is_err() || out.is_empty() || request == SWITCH);
+        timeout(LONG, async {
+            while TASKS.load(SeqCst) < tasks {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the task of the connection is told of");
+        assert_eq!(TASKS.load(SeqCst), tasks);
+    }
+    assert!(panics(LISTENER).len() >= before + 2);
+    stop.send(()).unwrap();
+    timeout(LONG, task).await.unwrap().unwrap().unwrap();
+}
+
+/// The connection ends while a worker runs a body, one that should be empty or
+/// one that has begun. The report names it, whatever request the reply was made
+/// for.
+#[tokio::test(flavor = "current_thread")]
+async fn a_late_panic_of_a_body_is_reported_for_its_connection() {
+    for (listener, len) in [(455, Some(0)), (456, None)] {
+        late_panic(listener, len).await;
+    }
+}
+async fn late_panic(listener: usize, len: Option<u64>) {
+    assert_eq!(panics(listener), []);
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let gate = std::sync::Arc::new(std::sync::Mutex::new(gate));
+    let (entered, running) = async_channel::bounded(1);
+    let mut inner = App::default();
+    inner.route(straumr_server::Method::GET, "/", BodyLimit(0), move |_| {
+        let (entered, gate) = (entered.clone(), std::sync::Arc::clone(&gate));
+        async move {
+            let head = Response::new(straumr_server::FinalStatus::OK);
+            Reply::writer(head, len, move |_| {
+                entered.send_blocking(()).unwrap();
+                gate.lock().unwrap().recv().unwrap();
+                panic!("test producer panic")
+            })
+        }
+    });
+    let inner = std::sync::Arc::new(inner);
+    let mut app = App::default();
+    app.route(straumr_server::Method::GET, "/", BodyLimit(0), move |_| {
+        let inner = std::sync::Arc::clone(&inner);
+        async move { inner.call(request(0, 0)).await }
+    });
+    let (stream, mut peer) = tokio::io::duplex(1024);
+    peer.write_all(GET).await.unwrap();
+    let mut info = ContextInfo::default();
+    (info.id, info.listener) = (7, listener);
+    let serving = tokio::spawn(async move {
+        let done =
+            runtime::serve_connection(stream, &app, Config::default(), info, Default::default())
+                .await;
+        done.map(drop)
+    });
+    timeout(LONG, running.recv()).await.unwrap().unwrap();
+    serving.abort();
+    assert!(serving.await.unwrap_err().is_cancelled());
+    assert_eq!(panics(listener), []);
+    release.send(()).unwrap();
+    timeout(LONG, async {
+        while panics(listener).is_empty() {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("nobody reports it");
+    let response = straumr_diagnostics::ServerPhase::Response;
+    assert_eq!(panics(listener), [(7, response)]);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn handler_panic_reports_connection_identity() {
+    const LISTENER: usize = 453;
+    assert_eq!(panics(LISTENER), []);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut app = App::default();
+    app.route(straumr_server::Method::GET, "/", BodyLimit(0), |_| async {
+        fails()
+    });
+    let mut server = Server::new(app);
+    server.listener = LISTENER;
+    let (stop, stopped) = oneshot::channel();
+    let task = tokio::spawn(server.tcp(listener, async { drop(stopped.await) }));
+    let mut conn = TcpStream::connect(addr).await.unwrap();
+    conn.write_all(GET).await.unwrap();
+    let mut response = Vec::new();
+    timeout(Duration::from_secs(2), conn.read_to_end(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let handler = straumr_diagnostics::ServerPhase::Handler;
+    let told = panics(LISTENER);
+    assert!(
+        matches!(told[..], [(1.., phase)] if phase == handler),
+        "{told:?}"
+    );
+}

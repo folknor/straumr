@@ -43,8 +43,6 @@ pub struct Response<S = crate::FinalStatus> {
     fields: FieldBlock,
     pub(crate) body: OutBody,
     pub(crate) close: bool,
-    pub(crate) upgrade: bool,
-    pub(crate) has_date: bool,
     /// Boxed, since few have one and responses are moved around.
     error: Option<Box<Fault>>,
 }
@@ -110,8 +108,6 @@ impl<S: Copy> Response<S> {
             fields: FieldBlock::default(),
             body: OutBody::Unbuffered(Framing::Empty),
             close: false,
-            upgrade: false,
-            has_date: false,
             error: None,
         }
     }
@@ -186,12 +182,10 @@ impl Response {
     #[must_use]
     pub fn switching_protocols(protocol: &str) -> Self {
         let mut r = Self::new(crate::FinalStatus::SWITCHING_PROTOCOLS);
-        r.upgrade = true;
-        if let Err(e) = check_upgrade_protocol(protocol.as_bytes()) {
-            r.error = Some(Fault::own(e));
-            return r;
-        }
-        r.error = r.fields.push_upgrade(protocol).err().map(Fault::own);
+        r.error = check_upgrade_protocol(protocol.as_bytes())
+            .and_then(|()| r.fields.push_upgrade(protocol, usize::MAX))
+            .err()
+            .map(Fault::own);
         r
     }
 
@@ -227,9 +221,8 @@ impl Response {
     #[must_use]
     pub fn upgrade_required(protocols: &str) -> Self {
         let mut r = Self::new(crate::FinalStatus::UPGRADE_REQUIRED);
-        r.upgrade = true;
         r.error = check_advertised_protocols(protocols.as_bytes())
-            .and_then(|()| r.fields.push_upgrade(protocols))
+            .and_then(|()| r.fields.push_upgrade(protocols, usize::MAX))
             .err()
             .map(Fault::own);
         r
@@ -260,10 +253,8 @@ impl<S: Copy> Response<S> {
     pub fn header(mut self, name: &str, value: impl AsRef<[u8]>) -> Self {
         if self.error.is_none() {
             let value = value.as_ref();
-            let added = check_response_field(name, value).and_then(|date| {
-                self.has_date |= date;
-                self.fields.push(name, value, usize::MAX)
-            });
+            let added = check_response_field(name, value)
+                .and_then(|_| self.fields.push(name, value, usize::MAX));
             if let Err(error) = added {
                 let field = Some(self.fields.count());
                 self.error = Some(Box::new(Fault { error, field }));
@@ -419,8 +410,6 @@ impl<S: Copy> Response<S> {
         self.fields.clear();
         self.body = OutBody::Unbuffered(Framing::Empty);
         self.close = false;
-        self.upgrade = false;
-        self.has_date = false;
         self.error = None;
     }
 
@@ -527,14 +516,10 @@ impl<S: Copy> Response<S> {
     /// ```
     #[must_use]
     pub fn without_header(mut self, name: &str) -> Self {
-        self.fields.remove(name);
-        if name.eq_ignore_ascii_case("date") {
-            self.has_date = false;
-        }
         if name.eq_ignore_ascii_case("connection") || name.eq_ignore_ascii_case("upgrade") {
-            self.fields.remove("connection");
-            self.fields.remove("upgrade");
-            self.upgrade = false;
+            self.fields.remove_upgrade();
+        } else {
+            self.fields.remove(name);
         }
         self
     }
@@ -592,13 +577,15 @@ impl<S: Copy> Response<S> {
     }
 
     /// The protocol a `101` built with `switching_protocols` switches to, or
-    /// those a `426` built with `upgrade_required` names.
+    /// those a `426` built with `upgrade_required` names. Nothing else can add
+    /// the field, since [`header`](Self::header) refuses it.
     pub(crate) fn upgrade_protocol(&self) -> Option<&[u8]> {
-        if self.upgrade {
-            self.header_value("upgrade")
-        } else {
-            None
-        }
+        self.header_value("upgrade")
+    }
+
+    /// Whether the response brings its own `date`.
+    pub(crate) fn has_date(&self) -> bool {
+        self.header_value("date").is_some()
     }
 }
 
@@ -736,6 +723,29 @@ mod tests {
             assert_eq!(r.fields(), b"x: 1\r\n");
             assert_eq!(r.upgrade_protocol(), None);
         }
+    }
+
+    /// The place is that at the time, with the two fields that are gone since.
+    #[test]
+    fn a_rejected_field_keeps_its_place_without_the_upgrade() {
+        let r = Response::upgrade_required("a")
+            .header("x", "1")
+            .header("content-length", "4")
+            .without_header("upgrade");
+        assert_eq!(r.rejected_field_index(), Some(3));
+        assert_eq!(r.fields(), b"x: 1\r\n");
+    }
+
+    /// An empty one counts too, and `clear` and `without_header` take it back.
+    #[test]
+    fn a_date_counts_for_as_long_as_it_is_there() {
+        let mut r = Response::new(crate::FinalStatus::OK).header("Date", "");
+        assert!(r.has_date());
+        r = r.header("DATE", "second").without_header("dAtE");
+        assert!(!r.has_date());
+        r = r.header("date", "x");
+        r.clear(crate::FinalStatus::OK);
+        assert!(!r.has_date());
     }
 
     #[test]

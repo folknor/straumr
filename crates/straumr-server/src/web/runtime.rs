@@ -9,7 +9,7 @@
 //! deadline with [`App::request_timeout`] where handlers need one. The
 //! deadline ends when a handler returns a reply, so event streams can
 //! stay open. The server sends a heartbeat in a quiet one every
-//! [`Config::heartbeat`]. Producers should watch [`ContextInfo::shutdown`] to
+//! [`Config::heartbeat`]. Producers should watch [`ContextInfo::stop`] to
 //! finish during drain.
 //! [`Config::on_disconnect`] drops one, or a handler, whose client has left.
 //!
@@ -32,16 +32,18 @@
 //! }
 //! ```
 use super::{
-    App, Config, ContextInfo, Handoff, OnDisconnect, Peer, Source, Threads, Upgrade, Upgraded,
-    Whose,
+    App, Config, ContextInfo, Handoff, OnDisconnect, Peer, Reader, Resources, Threads, Upgrade,
+    Upgraded, Whose,
     ahead::Ahead,
     blocking::waits,
     drive::{self, Cut, Wire},
     h2,
     quiet::{self, Patience, Wait},
+    reply::TokioTakeover,
 };
 use crate::{
-    Cancelled, ConnectionError, EventSink, InvalidSetting, ListenerEvent, Phase, Security, Streak,
+    Cancelled, ConnectionError, EventSink, InvalidSetting, ListenerEvent, Phase, Security,
+    StopSource, Stopped, Streak,
     admission::{AcceptBackoff, AdmissionQueue, Demand, Places, Stage, Victim},
     events::{Counts, Failing, next_connection_id},
     failure::{CutShort, Failed, departed},
@@ -50,7 +52,9 @@ use crate::{
 };
 use futures_lite::FutureExt as _;
 use std::{
+    any::Any,
     collections::HashMap,
+    convert::Infallible,
     future::{Future, poll_fn},
     io,
     pin::Pin,
@@ -67,7 +71,7 @@ use straumr_time::{Alarm, Clock, Cutoff, SystemClock, TokioClock};
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpListener, TcpStream},
-    sync::{Notify, watch},
+    sync::Notify,
     task::JoinSet,
 };
 
@@ -89,10 +93,11 @@ impl Pressure {
         let mut places = self.lock();
         let (victims, next) = places.evict(demand, limit, now);
         for victim in &victims {
-            let wake = places
-                .holder(victim.id)
-                .expect("selected under registry lock");
-            wake.notify_one();
+            let wake = places.holder(victim.id);
+            debug_assert!(wake.is_some(), "chosen under this lock");
+            if let Some(wake) = wake {
+                wake.notify_one();
+            }
         }
         (victims, next)
     }
@@ -104,7 +109,7 @@ pub(super) fn evict_idle_connection() {
     let held = Held::admit(Arc::clone(&pressure), (1, 3), crate::clock::system());
     let now = Instant::now();
     assert!(held.enter(Stage::Idle(now)));
-    let mut pending = AdmissionQueue::new(crate::Admission::default(), None);
+    let mut pending = AdmissionQueue::new(crate::Admission::default(), Duration::MAX);
     pending.push(now, ()).unwrap();
     let (evicted, _) = pressure.evict(pending.demand(), 1, now);
     EventSink::default().evicted(&evicted);
@@ -167,16 +172,59 @@ impl Drop for Held {
     }
 }
 
-struct Socket<'a, S> {
-    /// None once HTTP/2 has let go of it.
-    stream: Option<S>,
+/// Whose a connection is, which settles three things together: what it can be handed over
+/// to, whether its requests can have tasks of their own, and who hears how it ended.
+trait Owner {
+    type Handoff;
+    fn takes(upgrade: Upgrade) -> Result<Self::Handoff, Upgrade>;
+    fn shared(&self) -> Option<h2::Shared>;
+    /// Tell of the failure that has ended it, or give it back for its caller.
+    fn hear(&self, whose: &Whose, phase: Phase, failed: Failed) -> Result<(), Failed>;
+}
+/// That of a listener. It has nobody to give a state to.
+impl Owner for h2::Shared {
+    type Handoff = TokioTakeover;
+    fn takes(upgrade: Upgrade) -> Result<TokioTakeover, Upgrade> {
+        match upgrade {
+            Upgrade::Tokio(session) => Ok(session),
+            other => Err(other),
+        }
+    }
+    fn shared(&self) -> Option<h2::Shared> {
+        Some(self.clone())
+    }
+    fn hear(&self, whose: &Whose, phase: Phase, failed: Failed) -> Result<(), Failed> {
+        whose.failure(phase, failed);
+        Ok(())
+    }
+}
+/// Whoever drives a stream of its own, and has not asked for any session to run.
+struct Caller;
+impl Owner for Caller {
+    type Handoff = Box<dyn Any + Send>;
+    fn takes(upgrade: Upgrade) -> Result<Self::Handoff, Upgrade> {
+        match upgrade {
+            Upgrade::State(state) => Ok(state),
+            other => Err(other),
+        }
+    }
+    fn shared(&self) -> Option<h2::Shared> {
+        None
+    }
+    fn hear(&self, _: &Whose, _: Phase, failed: Failed) -> Result<(), Failed> {
+        Err(failed)
+    }
+}
+
+struct Socket<'a, S, O> {
+    stream: S,
     cfg: &'a Config,
     total: Deadline,
-    stop: watch::Receiver<bool>,
+    /// One for as long as this lives, so that no read has to register anew.
+    stop: Stopped,
     place: &'a Held,
     ends: Arc<Ends>,
-    /// On a listener, whose requests can have tasks of their own.
-    shared: Option<h2::Shared>,
+    owner: O,
     head: bool,
     inlet: Inlet,
     whose: Whose,
@@ -188,12 +236,10 @@ struct Socket<'a, S> {
 /// which changes nothing. Also that its end is no failure, for as long as that
 /// holds. An error is for whoever drives a stream of its own.
 type Ending = Option<Result<(), Failed>>;
-/// Whose stream is gone is over.
-const HELD: &str = "only the end of HTTP/2 lets go of the stream";
 /// What came of a wait for input: what the stream has given, or, outside of
 /// that, that a time is up.
 type Input = io::Result<io::Result<usize>>;
-impl<S: AsyncRead + AsyncWrite + Unpin> Socket<'_, S> {
+impl<S: AsyncRead + AsyncWrite + Unpin, O> Socket<'_, S, O> {
     /// Wait for input, unless this is for a head and the server ends that.
     async fn input(&mut self, b: &mut [u8], d: Deadline) -> Input {
         let (clock, head) = (self.cfg.transport.clocks.clock(), self.head);
@@ -202,11 +248,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Socket<'_, S> {
         let mut failed = None;
         let read = tokio::select! {
             biased;
-            _ = stopped(&mut self.stop), if head => return Ok(Err(CutShort.into())),
+            _ = &mut self.stop, if head => return Ok(Err(CutShort.into())),
             _ = self.place.wake.notified(), if head => return Ok(Err(CutShort.into())),
             read = timed(clock, self.total, d, |cx| {
-                let stream = self.stream.as_mut().expect(HELD);
-                match std::task::ready!(self.inlet.poll_read(cx, stream, b)) {
+                match std::task::ready!(self.inlet.poll_read(cx, &mut self.stream, b)) {
                     Err(error) if head && error.kind() != io::ErrorKind::Interrupted => {
                         failed = Some(error);
                         Poll::Ready(Ok(0))
@@ -223,12 +268,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Socket<'_, S> {
     /// A time that is up counts only if the server still waited.
     fn settle(&self, input: Input) -> io::Result<usize> {
         input.unwrap_or_else(|late| {
-            let called_back = self.head && (self.stopping() || self.place.evicted());
+            let called_back = self.head && (self.stop.stopping() || self.place.evicted());
             Err(if called_back { CutShort.into() } else { late })
         })
     }
 }
-impl<S: AsyncRead + AsyncWrite + Unpin> Closes for Socket<'_, S> {
+impl<S: AsyncRead + AsyncWrite + Unpin, O> Closes for Socket<'_, S, O> {
     fn enter(&mut self, phase: Phase) {
         *self.phase = phase;
     }
@@ -249,7 +294,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Closes for Socket<'_, S> {
         unread && !self.inlet.eof
     }
     fn is_stopping(&self) -> bool {
-        *self.stop.borrow()
+        self.stop.stopping()
     }
     fn over(&self, error: &io::Error) -> Option<Cancelled> {
         crate::time::cancelled(error)
@@ -259,7 +304,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Closes for Socket<'_, S> {
         let start = clock.now();
         // Nobody wants it, and it is out of the peer's way.
         self.inlet.ahead.clear();
-        let stream = self.stream.as_mut().expect(HELD);
+        let stream = &mut self.stream;
         timed(clock, self.total, Deadline::after(start, time), |cx| {
             Pin::new(&mut *stream).poll_shutdown(cx)
         })
@@ -267,11 +312,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Closes for Socket<'_, S> {
         Ok(start)
     }
     async fn finish_now(&mut self, _: Duration) {
-        let stream = self.stream.as_mut().expect(HELD);
-        drop(futures_lite::future::poll_once(stream.shutdown()).await);
+        drop(futures_lite::future::poll_once(self.stream.shutdown()).await);
     }
     async fn skip(&mut self, buf: &mut [u8], end: Deadline) -> io::Result<usize> {
-        let stream = self.stream.as_mut().expect(HELD);
+        let stream = &mut self.stream;
         timed(self.cfg.transport.clocks.clock(), self.total, end, |cx| {
             self.inlet.poll_read(cx, stream, buf)
         })
@@ -455,14 +499,6 @@ impl Unfinished {
     }
 }
 
-/// Wait for a stop. Once the sender is gone there is nobody left to ask for
-/// one, and taking that for a stop would end a request that is on its way.
-async fn stopped(stop: &mut watch::Receiver<bool>) {
-    let abandoned = stop.wait_for(|v| *v).await.is_err();
-    if abandoned {
-        std::future::pending::<()>().await;
-    }
-}
 /// The peer's input, all of which goes through here.
 #[derive(Default)]
 struct Inlet {
@@ -536,7 +572,8 @@ impl Inlet {
     }
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
+impl<S: AsyncRead + AsyncWrite + Unpin, O: Owner> Wire for Socket<'_, S, O> {
+    type Handoff = O::Handoff;
     fn cut(&self) -> Cut {
         Cut::Task(Arc::clone(&self.ends))
     }
@@ -562,7 +599,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
     }
     async fn write(&mut self, mut b: &[u8], d: Deadline) -> io::Result<()> {
         let clock = self.cfg.transport.clocks.clock();
-        let stream = self.stream.as_mut().expect(HELD);
+        let stream = &mut self.stream;
         // A sequence of ready partial writes can span the whole budget
         // without once returning Pending to the timer.
         while !b.is_empty() {
@@ -594,7 +631,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
             return Ok(work.await);
         }
         let mut work = std::pin::pin!(work);
-        let stream = self.stream.as_mut().expect(HELD);
+        let stream = &mut self.stream;
         poll_fn(|cx| {
             if let Poll::Ready(done) = work.as_mut().poll(cx) {
                 return Poll::Ready(Ok(done));
@@ -608,26 +645,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
     fn multiplexes(&self) -> bool {
         true
     }
-    async fn multiplex(&mut self, start: h2::Start<'_>) -> Result<(), Failed> {
-        h2::serve(&mut Line::new(self), start).await
+    async fn multiplex(self, start: h2::Start<'_>) -> Result<(), Failed> {
+        h2::serve(Line::new(self), start).await
     }
     fn ahead(&mut self) -> Option<&mut Ahead> {
         Some(&mut self.inlet.ahead)
     }
-    fn takes(&self, upgrade: &Upgrade) -> bool {
-        // A listener has nobody to give a state to, and whoever drives a stream of its
-        // own has not asked for any session to run.
-        match upgrade {
-            Upgrade::Tokio(_) => self.shared.is_some(),
-            Upgrade::State(_) => self.shared.is_none(),
-            Upgrade::Takeover(_) | Upgrade::Session(_) => false,
-        }
+    fn takes(&self, upgrade: Upgrade) -> Result<O::Handoff, Upgrade> {
+        O::takes(upgrade)
     }
     fn phase(&mut self, phase: Phase) {
         *self.phase = phase;
     }
     fn stopping(&self) -> bool {
-        *self.stop.borrow()
+        self.stop.stopping()
     }
     fn idle(&mut self, since: Instant) -> bool {
         self.place.enter(Stage::Idle(since))
@@ -647,12 +678,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
         }
     }
 }
-impl<S: AsyncRead + AsyncWrite + Unpin> drive::Runs for Socket<'_, S> {
-    async fn source(&mut self, r: &mut Source, b: &mut [u8]) -> Result<usize, Failed> {
+impl<S: AsyncRead + AsyncWrite + Unpin, O> drive::Runs for Socket<'_, S, O> {
+    type Inline = Infallible;
+    async fn source(&mut self, r: &mut Reader, b: &mut [u8]) -> Result<usize, Failed> {
         let clock = self.cfg.transport.clocks.clock();
         let mut quiet = Patience::of(self.cfg).read(r, clock);
         let watch = self.cfg.on_disconnect.watches();
-        let stream = self.stream.as_mut().expect(HELD);
+        let stream = &mut self.stream;
         // Most reads find something, and need none.
         let mut alarm = None;
         poll_fn(|cx| {
@@ -687,22 +719,57 @@ impl<S: AsyncRead + AsyncWrite + Unpin> drive::Runs for Socket<'_, S> {
 }
 /// The socket of an HTTP/2 connection, with what it waits for besides. Waiters
 /// for a notification keep their place in the queue only while they live.
-struct Line<'s, 'p, S> {
-    socket: &'s mut Socket<'p, S>,
-    stop: Pin<Box<dyn Future<Output = ()> + Send>>,
+struct Line<'p, S, O> {
+    socket: Socket<'p, S, O>,
     evicted: Pin<Box<dyn Future<Output = ()> + Send>>,
     alarm: Alarm,
 }
-impl<'s, 'p, S> Line<'s, 'p, S> {
-    fn new(socket: &'s mut Socket<'p, S>) -> Self {
-        let (mut stop, wake) = (socket.stop.clone(), Arc::clone(&socket.place.wake));
+impl<'p, S, O> Line<'p, S, O> {
+    fn new(socket: Socket<'p, S, O>) -> Self {
+        let wake = Arc::clone(&socket.place.wake);
         let alarm = alarm_of(socket.cfg.transport.clocks.clock());
         Self {
             socket,
-            stop: Box::pin(async move { stopped(&mut stop).await }),
             evicted: Box::pin(async move { wake.notified().await }),
             alarm,
         }
+    }
+}
+/// What is left of the line once HTTP/2 has let go of the stream. Work on the requests can go
+/// on, and has the place of the connection for as long.
+struct Ashore<'p> {
+    cfg: &'p Config,
+    total: Deadline,
+    stop: Stopped,
+    phase: &'p mut Phase,
+    alarm: Alarm,
+}
+impl h2::Stay for Ashore<'_> {
+    fn alive(&self) -> Result<(), Cancelled> {
+        connected(self.total, self.cfg.transport.clocks.now())
+    }
+    fn phase(&mut self, phase: Phase) {
+        *self.phase = phase;
+    }
+    fn poll_wait(&mut self, cx: &mut Context<'_>, end: Deadline) -> Poll<()> {
+        poll_until(&mut self.alarm, cx, end)
+    }
+    fn poll_stop(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        Pin::new(&mut self.stop).poll(cx)
+    }
+}
+fn poll_until(alarm: &mut Alarm, cx: &mut Context<'_>, end: Deadline) -> Poll<()> {
+    // Most ends move away with every frame. The timer stays as it is then, and goes off
+    // too early once.
+    if end < alarm.cutoff().end() {
+        alarm.set(end);
+    }
+    loop {
+        std::task::ready!(alarm.poll(cx));
+        if alarm.cutoff().end() == end {
+            return Poll::Ready(());
+        }
+        alarm.set(end);
     }
 }
 /// The connection has a bound of its own on how long it goes on. The budget of
@@ -715,55 +782,54 @@ fn unbudgeted<T>(
     let polled = std::pin::pin!(tokio::task::unconstrained(poll_fn(poll))).poll(cx);
     straumr_time::poll_again(polled, cx)
 }
-impl<'p, S: AsyncRead + AsyncWrite + Unpin> h2::Link for Line<'_, 'p, S> {
-    type Wire = Socket<'p, S>;
+impl<S: AsyncRead + AsyncWrite + Unpin, O: Owner> h2::Stay for Line<'_, S, O> {
+    fn alive(&self) -> Result<(), Cancelled> {
+        drive::Runs::alive(&self.socket)
+    }
+    fn phase(&mut self, phase: Phase) {
+        *self.socket.phase = phase;
+    }
+    fn poll_wait(&mut self, cx: &mut Context<'_>, end: Deadline) -> Poll<()> {
+        poll_until(&mut self.alarm, cx, end)
+    }
+    fn poll_stop(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        Pin::new(&mut self.socket.stop).poll(cx)
+    }
+}
+impl<'p, S: AsyncRead + AsyncWrite + Unpin, O: Owner> h2::Link for Line<'p, S, O> {
+    type Wire = Socket<'p, S, O>;
+    type Left = Ashore<'p>;
     fn wire(&mut self) -> &mut Self::Wire {
-        self.socket
+        &mut self.socket
     }
     fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
-        let Socket { inlet, stream, .. } = &mut *self.socket;
-        let stream = stream.as_mut().expect(HELD);
+        let Socket { inlet, stream, .. } = &mut self.socket;
         unbudgeted(cx, |cx| inlet.poll_read(cx, stream, buf))
     }
     fn poll_write(&mut self, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
         let data = crate::blocking::endpoint::first(data);
-        let stream = self.socket.stream.as_mut().expect(HELD);
+        let stream = &mut self.socket.stream;
         unbudgeted(cx, |cx| Pin::new(&mut *stream).poll_write(cx, data))
     }
     fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let stream = self.socket.stream.as_mut().expect(HELD);
+        let stream = &mut self.socket.stream;
         unbudgeted(cx, |cx| Pin::new(&mut *stream).poll_flush(cx))
-    }
-    fn poll_wait(&mut self, cx: &mut Context<'_>, end: Deadline) -> Poll<()> {
-        // Most ends move away with every frame. The timer stays as it is then, and goes off
-        // too early once.
-        if end < self.alarm.cutoff().end() {
-            self.alarm.set(end);
-        }
-        loop {
-            std::task::ready!(self.alarm.poll(cx));
-            if self.alarm.cutoff().end() == end {
-                return Poll::Ready(());
-            }
-            self.alarm.set(end);
-        }
-    }
-    fn poll_stop(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-        self.stop.as_mut().poll(cx)
     }
     fn poll_evicted(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         self.evicted.as_mut().poll(cx)
     }
     fn shared(&self) -> Option<h2::Shared> {
-        self.socket.shared.clone()
+        self.socket.owner.shared()
     }
     fn report(&mut self, failed: Failed) -> Result<(), Failed> {
-        *self.socket.ended = Some(if self.socket.shared.is_some() {
-            self.socket.whose.failure(*self.socket.phase, failed);
-            Ok(())
-        } else {
-            Err(failed)
-        });
+        let Socket {
+            owner,
+            whose,
+            phase,
+            ended,
+            ..
+        } = &mut self.socket;
+        **ended = Some(owner.hear(whose, **phase, failed));
         Ok(())
     }
     fn excuse(&mut self, excused: bool) {
@@ -774,9 +840,26 @@ impl<'p, S: AsyncRead + AsyncWrite + Unpin> h2::Link for Line<'_, 'p, S> {
             *ended = None;
         }
     }
-    fn release(&mut self) {
-        self.socket.ended.get_or_insert(Ok(()));
-        self.socket.stream = None;
+    fn release(self) -> Ashore<'p> {
+        let Self { socket, alarm, .. } = self;
+        let Socket {
+            stream,
+            cfg,
+            total,
+            stop,
+            phase,
+            ended,
+            ..
+        } = socket;
+        ended.get_or_insert(Ok(()));
+        drop(stream);
+        Ashore {
+            cfg,
+            total,
+            stop,
+            phase,
+            alarm,
+        }
     }
 }
 /// How a connection of the listener ended without a failure.
@@ -788,47 +871,45 @@ enum Ended {
     Cut,
 }
 /// What a connection borrows from whoever accepted it.
-struct Host<'a> {
+struct Host<'a, O> {
     total: Deadline,
     place: &'a Held,
     ends: Arc<Ends>,
-    shared: Option<h2::Shared>,
+    owner: O,
     threads: &'a Threads,
     phase: &'a mut Phase,
     ended: &'a mut Ending,
     whose: Whose,
 }
-async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
+async fn connection<S: AsyncRead + AsyncWrite + Unpin, O: Owner>(
     stream: S,
     app: &App,
     cfg: &Config,
     mut info: ContextInfo,
-    host: Host<'_>,
-) -> Result<Option<(Upgraded<S>, Upgrade)>, Failed> {
-    let (_hold, rx) = watch::channel(false);
-    let mut wire = Socket {
-        stream: Some(stream),
+    host: Host<'_, O>,
+) -> Result<Option<(Upgraded<S>, O::Handoff)>, Failed> {
+    let wire = Socket {
+        stream,
         cfg,
         total: host.total,
-        stop: info.shutdown.clone().unwrap_or(rx),
+        stop: info.stop.stopped(),
         place: host.place,
         ends: host.ends,
-        shared: host.shared,
+        owner: host.owner,
         head: true,
         inlet: Inlet::default(),
         whose: host.whose.clone(),
         phase: host.phase,
         ended: host.ended,
     };
-    let served = drive::drive(&mut wire, app, cfg, &mut info, host.whose, host.threads);
-    let result = served.await?;
-    Ok(result.map(|(leftover, upgrade)| {
+    let served = drive::drive(wire, app, cfg, &mut info, host.whose, host.threads).await?;
+    Ok(served.map(|(wire, leftover, handoff)| {
         let up = Upgraded {
-            stream: wire.stream.expect(HELD),
+            stream: wire.stream,
             leftover,
             info,
         };
-        (up, upgrade)
+        (up, handoff)
     }))
 }
 /// The clock that everything of a driver goes by: that of its runtime, if there is no other.
@@ -842,7 +923,12 @@ fn own_clock(cfg: &mut Config) -> Arc<dyn Clock> {
 /// If the application has answered with [`Reply::upgrade`](super::Reply::upgrade), the
 /// connection comes back once that is sent, with the state that the reply had.
 ///
-/// What went wrong and was answered goes to `events`, for the connection that
+/// A stop of [`ContextInfo::stop`] ends the wait for a request, also with half a head, and the
+/// connection says goodbye. On HTTP/2 the goodbye begins once the connection sees the stop, and a
+/// request that comes in just before can still be served. One that is served goes on, for as long
+/// as `connection_timeout` lets it.
+///
+/// What went wrong and was answered goes to [`Resources::events`], for the connection that
 /// `info` names. What ends the connection is returned, and nowhere else. A client that is
 /// gone by the time the connection is closed has not failed, as with
 /// [`blocking::serve_connection`](crate::blocking::serve_connection). Only a streamed
@@ -853,8 +939,9 @@ pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
     app: &App,
     mut cfg: Config,
     info: ContextInfo,
-    events: EventSink,
+    resources: Resources,
 ) -> Result<Option<Handoff<S>>, ConnectionError> {
+    let Resources { threads, events } = resources;
     let clock = own_clock(&mut cfg);
     // Nobody waits for the place of a connection without a listener.
     let place = Held::admit(Arc::default(), (info.id, info.listener), Arc::clone(&clock));
@@ -863,11 +950,8 @@ pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
         ..info.whose()
     };
     let (mut phase, mut ended) = (Phase::Setup, None);
-    let stop = info.shutdown.clone();
-    let total = Deadline::after(
-        clock.now(),
-        cfg.transport.connection_timeout.unwrap_or(Duration::MAX),
-    );
+    let stop = info.stop.clone();
+    let total = Deadline::after(clock.now(), cfg.transport.connection_timeout);
     let ends = Arc::<Ends>::default();
     let served = bounded(
         &clock,
@@ -883,8 +967,8 @@ pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 total,
                 place: &place,
                 ends: Arc::clone(&ends),
-                shared: None,
-                threads: &Threads::shared(),
+                owner: Caller,
+                threads: &threads,
                 phase: &mut phase,
                 ended: &mut ended,
                 whose,
@@ -895,14 +979,12 @@ pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
     if let Some(ended) = ended {
         return ended.map(|()| None).map_err(|failed| failed.ended(phase));
     }
-    let served = served.map(|up| up.map(|(up, upgrade)| (up, upgrade.into_state())));
-    served.or_else(|unfinished| {
-        let stopping = stop.is_some_and(|stop| *stop.borrow());
-        match unfinished.failure(phase, stopping) {
+    served.or_else(
+        |unfinished| match unfinished.failure(phase, stop.stopping()) {
             Some(failed) => Err(failed.ended(phase)),
             None => Ok(None),
-        }
-    })
+        },
+    )
 }
 
 impl App {
@@ -964,7 +1046,7 @@ impl Drop for Running {
 /// waiting socket and signal even workers that outlive the JoinSet.
 struct StopOnDrop<'a, S> {
     server: &'a Server,
-    stop: &'a watch::Sender<bool>,
+    stop: &'a StopSource,
     pending: AdmissionQueue<(S, Peer, usize, u64, Instant)>,
 }
 
@@ -973,7 +1055,7 @@ impl<S> Drop for StopOnDrop<'_, S> {
         for (_, peer, listener, id, _) in self.pending.drain() {
             self.server.reject(id, peer, listener);
         }
-        self.stop.send_replace(true);
+        self.stop.stop();
     }
 }
 
@@ -1223,7 +1305,7 @@ impl Server {
         let (alive, requests) = async_channel::bounded(1);
         let cut = Arc::new(OnceLock::new());
         let limit = self.admission.max_connections;
-        let (stop, _) = watch::channel(false);
+        let stop = StopSource::new();
         let pressure = Arc::new(Pressure::default());
         pressure.lock().grace = self.admission.head_grace;
         // This loop alone gives places away. Others only make room.
@@ -1276,8 +1358,10 @@ impl Server {
                 _ = async { SystemClock.sleep_until(backoff.unwrap_or(now)).await }, if backoff.is_some() => continue,
                 (index, next) = next_accept(&listeners, &mut cursor, now) => match next {
                     Ok((stream, peer)) => {
-                        let (_, retry) = listeners[index].as_mut().expect("polled listener");
-                        *retry = AcceptBackoff::default();
+                        debug_assert!(listeners[index].is_some(), "it was just polled");
+                        if let Some((_, retry)) = &mut listeners[index] {
+                            *retry = AcceptBackoff::default();
+                        }
                         let listener = self.listener + index;
                         let start = clock.now();
                         let id = next_connection_id();
@@ -1295,9 +1379,11 @@ impl Server {
                         }
                     }
                     Err(e) if crate::blocking::listener::retryable_accept(&e) => {
-                        let (_, retry) = listeners[index].as_mut().expect("polled listener");
-                        // real-time: as above.
-                        retry.fail(Instant::now(), self.admission.accept_retry);
+                        debug_assert!(listeners[index].is_some(), "it was just polled");
+                        if let Some((_, retry)) = &mut listeners[index] {
+                            // real-time: as above.
+                            retry.fail(Instant::now(), self.admission.accept_retry);
+                        }
                         if accepts[index].failed() {
                             let listener = self.listener + index;
                             self.events.emit(ListenerEvent::AcceptRetry { listener, error: e });
@@ -1322,12 +1408,12 @@ impl Server {
                 },
             };
             self.events.accepted(id, listener);
-            let mut rx = stop.subscribe();
+            let stop = stop.token();
             let info = ContextInfo {
                 peer,
                 id,
                 listener,
-                shutdown: Some(rx.clone()),
+                stop: stop.clone(),
                 ..ContextInfo::default()
             };
             let whose = Whose {
@@ -1366,10 +1452,7 @@ impl Server {
                 };
                 let (phase, whose) = (&mut running.phase, &running.whose);
                 let ended = &mut running.ended;
-                let total = Deadline::after(
-                    start,
-                    cfg.transport.connection_timeout.unwrap_or(Duration::MAX),
-                );
+                let total = Deadline::after(start, cfg.transport.connection_timeout);
                 let result = std::panic::AssertUnwindSafe(bounded(
                     &clock,
                     total,
@@ -1382,7 +1465,7 @@ impl Server {
                         // The hook goes no further once it is not wanted any more.
                         let ready = tokio::select! {
                             biased;
-                            _ = stopped(&mut rx) => return Ok(Ended::Cut),
+                            _ = stop.stopped() => return Ok(Ended::Cut),
                             _ = place.wake.notified() => return Ok(Ended::Cut),
                             r = accept(stream, handshake) => r?,
                         };
@@ -1390,10 +1473,14 @@ impl Server {
                         // the connection's. No request is served then.
                         if let Err(over) = connected(total, clock.now()) {
                             // It may have been called back meanwhile.
-                            if *rx.borrow() || place.evicted() {
+                            if stop.stopping() || place.evicted() {
                                 return Ok(Ended::Cut);
                             }
                             return Err(over.into());
+                        }
+                        #[cfg(feature = "tls")]
+                        if let Some(info) = &ready.tls {
+                            whose.secured(info);
                         }
                         #[cfg(feature = "tls")]
                         let info = ContextInfo {
@@ -1404,17 +1491,17 @@ impl Server {
                             total,
                             place: &place,
                             ends: Arc::clone(&ends),
-                            shared: Some(h2::Shared {
+                            owner: h2::Shared {
                                 app: Arc::clone(&app),
                                 alive,
-                            }),
+                            },
                             threads: &threads,
                             phase: &mut *phase,
                             ended,
                             whose: whose.clone(),
                         };
                         let served = connection(ready.stream, &app, &cfg, info, host).await?;
-                        if let Some((up, upgrade)) = served {
+                        if let Some((up, session)) = served {
                             connected(total, clock.now())?;
                             *phase = Phase::Upgrade;
                             let up = Upgraded {
@@ -1422,7 +1509,7 @@ impl Server {
                                 leftover: up.leftover,
                                 info: up.info,
                             };
-                            let done = upgrade.into_session()(up).await;
+                            let done = session(up).await;
                             done.map_err(|e| Failed::callback(e).during(Phase::Upgrade))?;
                         } else if place.evicted() {
                             return Ok(Ended::Cut);
@@ -1438,7 +1525,7 @@ impl Server {
                     Ok(Ok(_)) => {}
                     Ok(Err(Unfinished::Over)) if running.ended.is_some() => {}
                     Ok(Err(unfinished)) => {
-                        let called_back = *rx.borrow() || place.evicted();
+                        let called_back = stop.stopping() || place.evicted();
                         if let Some(failed) = unfinished.failure(running.phase, called_back) {
                             running.whose.failure(running.phase, failed);
                         }
@@ -1597,664 +1684,4 @@ impl Local {
 }
 
 #[cfg(test)]
-use {
-    crate::clock::{hand, system},
-    straumr_test_support::AskedClock,
-    tokio::time::timeout,
-};
-
-#[cfg(test)]
-#[tokio::test]
-async fn an_interruption_retries_inside_the_original_wait() {
-    for expire in [false, true] {
-        let mut attempts = 0;
-        let until = hand::now() + Duration::from_secs(1);
-        let result = timed(&hand::clock(), Deadline::NEVER, Deadline::at(until), |_| {
-            attempts += 1;
-            if attempts == 1 {
-                if expire {
-                    hand::set(until);
-                }
-                return Poll::Ready(Err(io::ErrorKind::Interrupted.into()));
-            }
-            Poll::Ready(Ok(17))
-        })
-        .await;
-        if expire {
-            assert!(crate::time::is_expired(&result.unwrap_err()));
-            assert_eq!(attempts, 1);
-        } else {
-            assert_eq!(result.unwrap(), 17);
-            assert_eq!(attempts, 2);
-        }
-    }
-}
-
-#[cfg(test)]
-#[tokio::test]
-async fn lingering_never_reads_past_eof() {
-    struct Input(&'static [u8], bool);
-    impl AsyncRead for Input {
-        fn poll_read(
-            mut self: std::pin::Pin<&mut Self>,
-            _: &mut std::task::Context<'_>,
-            buf: &mut tokio::io::ReadBuf<'_>,
-        ) -> std::task::Poll<io::Result<()>> {
-            assert!(!self.1, "read past EOF");
-            self.1 = self.0.is_empty();
-            let n = buf.remaining().min(self.0.len());
-            buf.put_slice(&self.0[..n]);
-            self.0 = &self.0[n..];
-            std::task::Poll::Ready(Ok(()))
-        }
-    }
-    let input = Input(b"GET / HTTP/1.1\r\n", false);
-    let mut response = Vec::new();
-    let upgrade = serve_connection(
-        tokio::io::join(input, &mut response),
-        &App::default(),
-        Config::default(),
-        ContextInfo::default(),
-        EventSink::default(),
-    )
-    .await
-    .unwrap();
-    assert!(upgrade.is_none());
-    drop(upgrade);
-    assert!(response.starts_with(b"HTTP/1.1 400 "));
-}
-
-/// A client that has ended its input, and what comes of the server's own end.
-#[cfg(test)]
-struct Gone {
-    input: &'static [u8],
-    /// Without one that end waits for ever.
-    error: Option<fn() -> io::Error>,
-    /// Has the server stop as it ends its output, which goes well then without an error.
-    stop: Option<watch::Sender<bool>>,
-    /// It has not ended its input, and says nothing more.
-    stays: bool,
-}
-#[cfg(test)]
-impl AsyncRead for Gone {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        _: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        if self.stays && self.input.is_empty() {
-            return Poll::Pending;
-        }
-        buf.put_slice(std::mem::take(&mut self.input));
-        Poll::Ready(Ok(()))
-    }
-}
-#[cfg(test)]
-impl AsyncWrite for Gone {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        _: &mut Context<'_>,
-        data: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Poll::Ready(Ok(data.len()))
-    }
-    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Some(stop) = &self.stop {
-            stop.send_replace(true);
-        }
-        match self.error {
-            Some(error) => Poll::Ready(Err(error())),
-            None if self.stays => Poll::Ready(Ok(())),
-            None => Poll::Pending,
-        }
-    }
-}
-/// Its reply to HTTP/1.0 ends with the connection.
-#[cfg(test)]
-fn unmeasured() -> (App, &'static [u8]) {
-    let mut app = App::default();
-    app.route(crate::Method::GET, "/", crate::BodyLimit(0), |_| async {
-        let response = crate::Response::new(crate::FinalStatus::OK);
-        super::Reply::reader(response, None, &b"all of it"[..])
-    });
-    (app, b"GET / HTTP/1.0\r\n\r\n")
-}
-
-/// Nor is one that finds the client gone, whether there is a stop or not. What a reply
-/// needs of it has failed in any case.
-#[cfg(test)]
-#[tokio::test]
-async fn a_goodbye_that_fails_during_a_stop_is_no_failure() {
-    let (app, old) = unmeasured();
-    let errors: [(fn() -> io::Error, bool); 5] = [
-        (|| io::ErrorKind::NotConnected.into(), true),
-        (|| io::ErrorKind::ConnectionReset.into(), true),
-        (|| io::ErrorKind::BrokenPipe.into(), true),
-        (|| straumr_time::over(io::ErrorKind::TimedOut.into()), false),
-        (|| io::ErrorKind::PermissionDenied.into(), false),
-    ];
-    for (error, left) in errors {
-        // The stop is there from the start, or comes with the goodbye.
-        for (stop, early, input) in [
-            (false, false, &b""[..]),
-            (true, true, b""),
-            (true, false, b""),
-            (false, false, old),
-            (true, false, old),
-        ] {
-            let (sender, shutdown) = watch::channel(early);
-            let info = ContextInfo {
-                shutdown: Some(shutdown),
-                ..ContextInfo::default()
-            };
-            let stream = Gone {
-                input,
-                error: Some(error),
-                stop: stop.then_some(sender),
-                stays: false,
-            };
-            let (tx, events) = std::sync::mpsc::sync_channel(4);
-            let sink = EventSink::new(tx);
-            let served = serve_connection(stream, &app, Config::default(), info, sink);
-            let ended = served.await.err().map(|ended| ended.phase);
-            let expected = if input.is_empty() {
-                (!stop && !left).then_some(Phase::Linger)
-            } else {
-                Some(Phase::Response)
-            };
-            assert_eq!(ended, expected, "stop={stop} {early} {:?}", error());
-            assert_eq!(events.try_iter().count(), 0);
-        }
-    }
-}
-
-/// The rest of an upload that nobody wants does not come. The server waits for that no
-/// longer than it says, which is told unless it is on its way out.
-#[cfg(test)]
-#[tokio::test]
-async fn a_stop_excuses_what_goes_wrong_behind_the_goodbye() {
-    let app = App::default();
-    for stop in [false, true] {
-        let (sender, shutdown) = watch::channel(false);
-        let info = ContextInfo {
-            shutdown: Some(shutdown),
-            ..ContextInfo::default()
-        };
-        let stream = Gone {
-            input: b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 9\r\n\r\n",
-            error: None,
-            stop: stop.then_some(sender),
-            stays: true,
-        };
-        let mut config = Config::default();
-        config.transport.linger_timeout = Duration::from_millis(20);
-        let (tx, events) = std::sync::mpsc::sync_channel(4);
-        let served = serve_connection(stream, &app, config, info, EventSink::new(tx)).await;
-        assert!(served.is_ok());
-        let told: Vec<_> = events.try_iter().collect();
-        if stop {
-            assert!(told.is_empty(), "{told:?}");
-        } else {
-            let [ListenerEvent::Failure { phase, cause, .. }] = &told[..] else {
-                panic!("{told:?}");
-            };
-            let expected = (Phase::Linger, crate::FailureCause::Timeout);
-            assert_eq!((*phase, *cause), expected);
-        }
-    }
-}
-
-/// Whoever drops the task of a connection goes by its phase, and there is no error then.
-#[cfg(test)]
-#[tokio::test]
-async fn a_reply_that_waits_for_its_end_is_not_over() {
-    let (app, old) = unmeasured();
-    let measured = b"GET /none HTTP/1.0\r\n\r\n";
-    for (input, expected) in [(old, Phase::Response), (measured, Phase::Linger)] {
-        let place = Held::admit(Arc::default(), (1, 0), system());
-        let (mut phase, mut ended) = (Phase::Setup, None);
-        let host = Host {
-            total: Deadline::NEVER,
-            place: &place,
-            ends: Arc::default(),
-            shared: None,
-            threads: &Threads::shared(),
-            phase: &mut phase,
-            ended: &mut ended,
-            whose: Whose::default(),
-        };
-        let stream = Gone {
-            input,
-            error: None,
-            stop: None,
-            stays: false,
-        };
-        let (info, cfg) = (ContextInfo::default(), Config::default());
-        let serving = connection(stream, &app, &cfg, info, host);
-        assert!(timeout(Duration::from_millis(50), serving).await.is_err());
-        assert_eq!(phase, expected);
-        assert_eq!(waits(phase), expected == Phase::Linger);
-    }
-}
-
-/// Its heartbeat is always due, on a clock that stands still. The turn goes back to the
-/// runtime, which comes again without a call from the source.
-#[cfg(test)]
-#[tokio::test]
-async fn a_source_in_the_middle_of_an_event_is_polled_again_and_keeps_nobody() {
-    use super::{Reply, sse};
-    use crate::{BodyLimit, Method, clock::hand};
-    let mut app = App::default();
-    app.route(Method::GET, "/", BodyLimit(0), |_| async {
-        Reply::sse(sse::Unfinished::default())
-    });
-    let mut config = Config {
-        silence: Duration::from_nanos(1),
-        ..Config::default()
-    };
-    config.transport.clocks = hand::clocks();
-    let stream = Gone {
-        input: b"GET / HTTP/1.1\r\nHost: a\r\n\r\n",
-        error: None,
-        stop: None,
-        stays: true,
-    };
-    let (info, sink) = (ContextInfo::default(), EventSink::default());
-    let mut serving = std::pin::pin!(serve_connection(stream, &app, config, info, sink));
-    let calls = Arc::new(sse::Calls::default());
-    let waker = std::task::Waker::from(Arc::clone(&calls));
-    for polls in 1..4 {
-        let polled = serving.as_mut().poll(&mut Context::from_waker(&waker));
-        assert!(polled.is_pending());
-        assert_eq!(calls.count(), polls);
-    }
-    // Which ends once the time moves.
-    hand::pass(Duration::from_secs(1));
-    let polled = serving.as_mut().poll(&mut Context::from_waker(&waker));
-    let Poll::Ready(Err(ended)) = polled else {
-        panic!("it was silent for too long")
-    };
-    assert_eq!(ended.cause, crate::FailureCause::Application);
-}
-
-/// The caller of `serve_connection` may have dropped its sender long ago. Only
-/// a value it has sent is a stop.
-#[cfg(test)]
-#[tokio::test]
-async fn a_shutdown_sender_that_is_gone_is_no_stop() {
-    use tokio::io::{AsyncReadExt, duplex};
-    const TIME: Duration = Duration::from_secs(5);
-    for stop in [false, true] {
-        let (sender, shutdown) = watch::channel(stop);
-        drop(sender);
-        let info = ContextInfo {
-            shutdown: Some(shutdown),
-            ..ContextInfo::default()
-        };
-        let (stream, mut peer) = duplex(4096);
-        let app = App::default();
-        let served = serve_connection(stream, &app, Config::default(), info, EventSink::default());
-        let client = async move {
-            let mut response = Vec::new();
-            if !stop {
-                // In two parts, so that the driver waits with half a head.
-                peer.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
-                tokio::task::yield_now().await;
-                peer.write_all(b"Host: a\r\nConnection: close\r\n\r\n")
-                    .await
-                    .unwrap();
-            }
-            peer.read_to_end(&mut response).await.unwrap();
-            response
-        };
-        let both = async { tokio::join!(served, client) };
-        let (served, response) = timeout(TIME, both).await.expect("it goes on");
-        assert!(served.unwrap().is_none());
-        if stop {
-            assert!(response.is_empty());
-        } else {
-            assert!(response.starts_with(b"HTTP/1.1 404 "));
-        }
-    }
-}
-
-#[cfg(test)]
-#[tokio::test]
-async fn web_driver_expiry_inside_a_handler_prevents_output() {
-    use crate::{BodyLimit, FailureCause, FinalStatus, Method, Response};
-    let mut cfg = Config::default();
-    cfg.transport.clocks = hand::clocks();
-    cfg.transport.connection_timeout = Some(Duration::from_secs(1));
-    let mut app = App::default();
-    app.route(Method::GET, "/", BodyLimit(0), |_| async {
-        hand::pass(Duration::from_secs(1));
-        Response::new(FinalStatus::OK)
-    });
-    let mut output = Vec::new();
-    let stream = tokio::io::join(&b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"[..], &mut output);
-    let failed = serve_connection(
-        stream,
-        &app,
-        cfg,
-        ContextInfo::default(),
-        EventSink::default(),
-    )
-    .await
-    .err()
-    .unwrap();
-    assert_eq!(failed.phase, Phase::Connection);
-    assert_eq!(
-        failed.cause,
-        FailureCause::Cancelled(Cancelled::ConnectionDeadline)
-    );
-    assert!(output.is_empty());
-}
-
-#[cfg(test)]
-#[tokio::test]
-async fn web_driver_expiry_while_pending_prevents_another_poll() {
-    let end = Deadline::after(hand::now(), Duration::from_secs(1));
-    let task = async {
-        hand::pass(Duration::from_secs(1));
-        tokio::task::yield_now().await;
-        panic!("continued after deadline");
-    };
-    assert!(within(&hand::clock(), end, task).await.is_none());
-}
-
-#[cfg(test)]
-#[tokio::test]
-async fn web_driver_cancelling_the_listener_signals_its_workers() {
-    use crate::{BodyLimit, FinalStatus, Method, Response};
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-    let mut app = App::default();
-    app.blocking_route(Method::GET, "/", BodyLimit(0), move |req| {
-        tx.try_send(req.info).unwrap();
-        Response::new(FinalStatus::OK)
-    });
-    let serving = tokio::spawn(Server::new(app).tcp(listener, std::future::pending()));
-    let mut peer = TcpStream::connect(addr).await.unwrap();
-    peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
-        .await
-        .unwrap();
-    let info = timeout(Duration::from_secs(5), rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(!info.stopping());
-    serving.abort();
-    assert!(serving.await.unwrap_err().is_cancelled());
-    assert!(info.stopping());
-}
-
-#[cfg(test)]
-#[tokio::test]
-async fn web_driver_each_partial_write_spends_the_same_time() {
-    use std::{
-        pin::Pin,
-        task::{Context, Poll},
-    };
-    struct Partial(usize);
-    impl AsyncWrite for Partial {
-        fn poll_write(
-            mut self: Pin<&mut Self>,
-            _: &mut Context<'_>,
-            _: &[u8],
-        ) -> Poll<io::Result<usize>> {
-            self.0 += 1;
-            hand::pass(Duration::from_secs(1));
-            Poll::Ready(Ok(1))
-        }
-        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-    }
-    for total in [true, false] {
-        let mut cfg = Config::default();
-        cfg.transport.clocks = hand::clocks();
-        let budget = Duration::from_secs(1);
-        if total {
-            cfg.transport.connection_timeout = Some(budget);
-        } else {
-            cfg.transport.write_timeout = budget;
-        }
-        let mut output = Partial(0);
-        let stream = tokio::io::join(&b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"[..], &mut output);
-        let failed = serve_connection(
-            stream,
-            &App::default(),
-            cfg,
-            ContextInfo::default(),
-            EventSink::default(),
-        )
-        .await
-        .err()
-        .unwrap();
-        assert_eq!(output.0, 1);
-        assert_eq!(
-            failed.phase,
-            if total {
-                Phase::Connection
-            } else {
-                Phase::Response
-            }
-        );
-    }
-}
-
-/// The stop comes while the clock is asked for the nth time after the request
-/// has been read. The third time the application has it.
-#[cfg(test)]
-#[tokio::test]
-async fn no_request_is_served_once_the_stop_is_there() {
-    use crate::{BodyLimit, FinalStatus, Method, Response};
-    use std::cell::{Cell, RefCell};
-    thread_local! {
-        static STOP: RefCell<Option<watch::Sender<bool>>> = const { RefCell::new(None) };
-        /// How often to ask the clock until then, once the input is read.
-        static ASKED: Cell<Option<u32>> = const { Cell::new(None) };
-    }
-    let clock = AskedClock::new(|| {
-        if let Some(left) = ASKED.get() {
-            ASKED.set(left.checked_sub(1));
-            if left == 0 {
-                STOP.with_borrow(|stop| stop.as_ref().unwrap().send_replace(true));
-            }
-        }
-    });
-    struct Input(&'static [u8], u32);
-    impl AsyncRead for Input {
-        fn poll_read(
-            mut self: Pin<&mut Self>,
-            _: &mut Context<'_>,
-            buf: &mut ReadBuf<'_>,
-        ) -> Poll<io::Result<()>> {
-            if !self.0.is_empty() {
-                ASKED.set(Some(self.1));
-            }
-            buf.put_slice(std::mem::take(&mut self.0));
-            Poll::Ready(Ok(()))
-        }
-    }
-    let good: &[u8] = b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
-    let bad: &[u8] = b"GET / HTTP/1.1\r\n\r\n";
-    for (input, asked, answered, failed) in [
-        (good, 0, false, false),
-        (good, 1, false, false),
-        (good, 2, true, false),
-        // Judged all the same.
-        (bad, 0, false, true),
-    ] {
-        let (stop, shutdown) = watch::channel(false);
-        STOP.set(Some(stop));
-        let info = ContextInfo {
-            shutdown: Some(shutdown),
-            ..ContextInfo::default()
-        };
-        let mut cfg = Config::default();
-        cfg.transport.clocks.monotonic = Some(clock.handle());
-        let mut app = App::default();
-        app.route(Method::GET, "/", BodyLimit(0), |_| async {
-            Response::new(FinalStatus::OK)
-        });
-        let (tx, events) = std::sync::mpsc::sync_channel(4);
-        let mut output = Vec::new();
-        let stream = tokio::io::join(Input(input, asked), &mut output);
-        let served = serve_connection(stream, &app, cfg, info, EventSink::new(tx)).await;
-        assert!(served.is_ok());
-        assert!(ASKED.get().is_none(), "the stop never came");
-        assert_eq!(!output.is_empty(), answered, "{asked}");
-        assert_eq!(events.try_iter().count(), usize::from(failed), "{asked}");
-    }
-}
-
-/// Only the timer around a connection that waits gives way to a stop. Whoever
-/// has a request keeps the time it was given, and what a stream says itself is
-/// told, also if it looks like that.
-#[cfg(test)]
-#[test]
-fn a_stop_hides_no_deadline_but_that_of_a_wait() {
-    let over = || Unfinished::Over;
-    for phase in [Phase::Handshake, Phase::Head, Phase::Linger] {
-        assert!(over().failure(phase, true).is_none());
-        assert!(over().failure(phase, false).is_some());
-        let said = Unfinished::Failed(Cancelled::ConnectionDeadline.into());
-        assert!(said.failure(phase, true).is_some());
-    }
-    for phase in [Phase::Handler, Phase::Body, Phase::Response, Phase::Upgrade] {
-        let failed = over().failure(phase, true).unwrap();
-        assert_eq!(failed.phase, Some(Phase::Connection));
-    }
-}
-
-/// The line of an HTTP/2 connection asks to be called again after an
-/// interruption, and passes none on.
-#[cfg(test)]
-#[tokio::test]
-async fn an_interruption_is_no_error_to_http2() {
-    use h2::Link as _;
-    /// Every other call is interrupted.
-    struct Fickle(bool);
-    impl Fickle {
-        fn call<T>(&mut self, done: T) -> Poll<io::Result<T>> {
-            self.0 = !self.0;
-            Poll::Ready(if self.0 {
-                Err(io::ErrorKind::Interrupted.into())
-            } else {
-                Ok(done)
-            })
-        }
-    }
-    impl AsyncRead for Fickle {
-        fn poll_read(
-            mut self: Pin<&mut Self>,
-            _: &mut Context<'_>,
-            buf: &mut ReadBuf<'_>,
-        ) -> Poll<io::Result<()>> {
-            let read = self.call(());
-            if matches!(read, Poll::Ready(Ok(()))) {
-                buf.put_slice(b"x");
-            }
-            read
-        }
-    }
-    impl AsyncWrite for Fickle {
-        fn poll_write(
-            mut self: Pin<&mut Self>,
-            _: &mut Context<'_>,
-            data: &[u8],
-        ) -> Poll<io::Result<usize>> {
-            self.call(data.len())
-        }
-        fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-            self.call(())
-        }
-        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-    }
-    let info = ContextInfo::default();
-    let place = Held::admit(Arc::default(), (info.id, info.listener), system());
-    let (_sender, stop) = watch::channel(false);
-    let mut socket = Socket {
-        stream: Some(Fickle(false)),
-        cfg: &Config::default(),
-        total: Deadline::NEVER,
-        stop,
-        place: &place,
-        ends: Arc::default(),
-        shared: None,
-        head: true,
-        inlet: Inlet::default(),
-        whose: info.whose(),
-        phase: &mut Phase::Head,
-        ended: &mut None,
-    };
-    let mut line = Line::new(&mut socket);
-    let mut buf = [0; 2];
-    let calls = async {
-        let wrote = poll_fn(|cx| line.poll_write(cx, b"ab")).await;
-        assert_eq!(wrote.unwrap(), 2);
-        poll_fn(|cx| line.poll_flush(cx)).await.unwrap();
-        let read = poll_fn(|cx| line.poll_read(cx, &mut buf)).await;
-        assert_eq!(read.unwrap(), 1);
-    };
-    // Whoever is interrupted is polled again without anybody else's doing.
-    timeout(Duration::from_secs(5), calls).await.unwrap();
-}
-
-#[cfg(test)]
-#[tokio::test]
-async fn idle_buffers_expire_even_with_empty_lines_ready() {
-    let info = ContextInfo::default();
-    let place = Held::admit(Arc::default(), (info.id, info.listener), system());
-    let (_sender, stop) = watch::channel(false);
-    let mut socket = Socket {
-        stream: Some(tokio::io::join(&b"\r\n"[..], tokio::io::sink())),
-        cfg: &Config::default(),
-        total: Deadline::NEVER,
-        stop,
-        place: &place,
-        ends: Arc::default(),
-        shared: None,
-        head: true,
-        inlet: Inlet::default(),
-        whose: info.whose(),
-        phase: &mut Phase::Head,
-        ended: &mut None,
-    };
-    let mut shrunk = false;
-    let mut buf = [0; 2];
-    let n = socket
-        .idle_read(
-            &mut buf,
-            Deadline::NEVER,
-            Deadline::at(Instant::now()),
-            &mut || {
-                shrunk = true;
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(&buf[..n], b"\r\n");
-    assert!(shrunk);
-}
-
-#[test]
-fn listener_settings_use_the_last_number() {
-    let mut server = Server::new(App::default());
-    server.listener = usize::MAX;
-    assert_eq!(server.validate(0), Err(InvalidSetting::NoListener));
-    assert_eq!(server.validate(2), Err(InvalidSetting::ListenerNumbers));
-    server.validate(1).unwrap();
-    server.admission.accept_retry = Duration::ZERO;
-    assert_eq!(server.validate(1), Err(InvalidSetting::NoAcceptRetry));
-}
+mod tests;

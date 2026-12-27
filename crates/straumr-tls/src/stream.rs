@@ -104,10 +104,7 @@ use crate::tls::limits::MAX_QUIET_BYTES as MAX_QUIET;
 /// as long as the transport's write takes, and gives the end even if that fails. An asynchronous read gives the end only once the answer
 /// is out, since many callers drop the stream there: if the peer goes on with its
 /// connection and takes nothing any more, that is not before its connection ends.
-#[cfg_attr(
-    any(feature = "tokio", feature = "futures-io"),
-    doc = "[`end_before_answer`](Self::end_before_answer) is for those who have to know at once."
-)]
+/// `end_before_answer` is for those who have to know at once.
 ///
 /// # Two tasks
 ///
@@ -244,17 +241,14 @@ impl<S> TlsStream<S> {
     fn fail(&mut self, error: Error) -> io::Error {
         let failure = Failure::Own(error);
         self.end_output(failure.clone());
-        self.end_input(failure);
-        self.input.check().expect_err("latched above")
+        self.end_input(failure)
     }
     fn fail_input(&mut self, error: io::Error) -> io::Error {
-        self.end_input(Failure::input(error));
-        self.input.check().expect_err("latched above")
+        self.end_input(Failure::input(error))
     }
     /// Part of a record may be gone, so no other can follow.
     fn fail_output(&mut self, error: io::Error) -> io::Error {
-        self.end_output(Failure::output(error));
-        self.output.check().expect_err("latched above")
+        self.end_output(Failure::output(error))
     }
     /// The error of a constructor, which nobody can ask for again.
     fn never_opened(self, error: io::Error) -> io::Error {

@@ -178,7 +178,10 @@ impl core::fmt::Display for SignerFailure {
     }
 }
 
-impl core::error::Error for SignerFailure {
+impl core::error::Error for SignerFailure
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         Some(&*self.0)
     }
@@ -268,7 +271,8 @@ impl Readiness {
                 let timespec = timeout
                     .map(rustix::event::Timespec::try_from)
                     .transpose()
-                    .expect("a wait of a day at most fits in a timespec");
+                    // A wait of a day at most fits.
+                    .map_err(std::io::Error::other)?;
                 Ok(poll(&mut fds, timespec.as_ref())? > 0)
             })
         }

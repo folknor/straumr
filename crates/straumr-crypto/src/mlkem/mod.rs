@@ -49,7 +49,7 @@ impl core::fmt::Display for KeyValidationError {
     }
 }
 
-impl core::error::Error for KeyValidationError {}
+impl core::error::Error for KeyValidationError where Self: Send + Sync + 'static {}
 
 /// Size in bytes of a shared secret (same across all ML-KEM sets).
 pub const SHARED_SECRET_BYTES: usize = 32;

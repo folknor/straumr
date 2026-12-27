@@ -165,18 +165,28 @@ pub(crate) fn key_block(
     prf(hash, master, Label::KEY_EXPANSION, &seed, out);
 }
 
-/// Whether an application may export under `label` and `context`, or
-/// [`Error::Exporter`]. The handshake derives its own values from the same
-/// secrets under labels that RFC 5705 §6 and RFC 7627 reserve for it, and a
-/// context has a `uint16` for its length (RFC 5705 §4).
-pub(crate) fn check_exporter(label: &[u8], context: Option<&[u8]>) -> Result<(), Error> {
-    if Label::RESERVED.contains(&label) {
-        return Err(Error::Exporter(crate::tls::ExporterFault::ReservedLabel));
+/// What an application exports under, which [`tls12_exporter`] can encode.
+#[derive(Clone, Copy)]
+pub(crate) struct ExporterInput<'a> {
+    label: &'a [u8],
+    /// With its length.
+    context: Option<(u16, &'a [u8])>,
+}
+
+impl<'a> ExporterInput<'a> {
+    /// [`Error::Exporter`] unless an application may export under `label` and `context`. The
+    /// handshake derives its own values from the same secrets under labels that RFC 5705 §6
+    /// and RFC 7627 reserve for it, and a context has a `uint16` for its length (RFC 5705 §4).
+    pub(crate) fn new(label: &'a [u8], context: Option<&'a [u8]>) -> Result<Self, Error> {
+        if Label::RESERVED.contains(&label) {
+            return Err(Error::Exporter(crate::tls::ExporterFault::ReservedLabel));
+        }
+        let context = context
+            .map(|c| u16::try_from(c.len()).map(|len| (len, c)))
+            .transpose()
+            .map_err(|_| Error::Exporter(crate::tls::ExporterFault::ContextLength))?;
+        Ok(Self { label, context })
     }
-    if context.is_some_and(|c| c.len() > usize::from(u16::MAX)) {
-        return Err(Error::Exporter(crate::tls::ExporterFault::ContextLength));
-    }
-    Ok(())
 }
 
 /// RFC 5705 §4 - TLS 1.2 exporter: derives application-layer keying material
@@ -194,31 +204,24 @@ pub(crate) fn check_exporter(label: &[u8], context: Option<&[u8]>) -> Result<(),
 ///   `use_context = 0`; `context = Some(_)` matches `use_context = 1`. Modern
 ///   over-TLS protocols (DTLS-SRTP, EAP-TLS, IEEE 802.1AR, ...) use the
 ///   with-context form.
-///
-/// The caller has put `label` and `context` through [`check_exporter`].
 pub(crate) fn tls12_exporter(
     hash: HashAlg,
     master: &[u8; 48],
-    label: &[u8],
+    input: ExporterInput<'_>,
     client_random: &[u8; 32],
     server_random: &[u8; 32],
-    context: Option<&[u8]>,
     out: &mut [u8],
 ) {
     // seed = client_random ‖ server_random [‖ uint16(len(context)) ‖ context]
-    let extra = match context {
-        Some(c) => 2 + c.len(),
-        None => 0,
-    };
+    let extra = input.context.map_or(0, |(_, context)| 2 + context.len());
     let mut seed = alloc::vec::Vec::with_capacity(64 + extra);
     seed.extend_from_slice(client_random);
     seed.extend_from_slice(server_random);
-    if let Some(c) = context {
-        let len = u16::try_from(c.len()).expect("exporter context fits the TLS length field");
+    if let Some((len, context)) = input.context {
         seed.extend_from_slice(&len.to_be_bytes());
-        seed.extend_from_slice(c);
+        seed.extend_from_slice(context);
     }
-    prf_bytes(hash, master, label, &seed, out);
+    prf_bytes(hash, master, input.label, &seed, out);
 }
 
 /// Computes a TLS 1.2 Finished `verify_data` (RFC 5246 §7.4.9):
@@ -432,25 +435,25 @@ mod tests {
         let cr = [0x11u8; 32];
         let sr = [0x22u8; 32];
 
+        let input = |label, context| ExporterInput::new(label, context).unwrap();
+
         // Determinism + length flexibility.
         let mut a = [0u8; 32];
         tls12_exporter(
             HashAlg::Sha256,
             &master,
-            b"EXPERIMENTAL-test",
+            input(b"EXPERIMENTAL-test", None),
             &cr,
             &sr,
-            None,
             &mut a,
         );
         let mut b = [0u8; 32];
         tls12_exporter(
             HashAlg::Sha256,
             &master,
-            b"EXPERIMENTAL-test",
+            input(b"EXPERIMENTAL-test", None),
             &cr,
             &sr,
-            None,
             &mut b,
         );
         assert_eq!(a, b);
@@ -458,10 +461,9 @@ mod tests {
         tls12_exporter(
             HashAlg::Sha256,
             &master,
-            b"EXPERIMENTAL-test",
+            input(b"EXPERIMENTAL-test", None),
             &cr,
             &sr,
-            None,
             &mut long,
         );
         // Prefix-extension property of P_hash.
@@ -472,10 +474,9 @@ mod tests {
         tls12_exporter(
             HashAlg::Sha256,
             &master,
-            b"EXPERIMENTAL-other",
+            input(b"EXPERIMENTAL-other", None),
             &cr,
             &sr,
-            None,
             &mut other_label,
         );
         assert_ne!(a, other_label);
@@ -487,19 +488,17 @@ mod tests {
         tls12_exporter(
             HashAlg::Sha256,
             &master,
-            b"EXPERIMENTAL-test",
+            input(b"EXPERIMENTAL-test", None),
             &cr,
             &sr,
-            None,
             &mut no_ctx,
         );
         tls12_exporter(
             HashAlg::Sha256,
             &master,
-            b"EXPERIMENTAL-test",
+            input(b"EXPERIMENTAL-test", Some(&[])),
             &cr,
             &sr,
-            Some(&[]),
             &mut empty_ctx,
         );
         assert_ne!(
@@ -513,19 +512,17 @@ mod tests {
         tls12_exporter(
             HashAlg::Sha256,
             &master,
-            b"EXPERIMENTAL-test",
+            input(b"EXPERIMENTAL-test", Some(b"alpha")),
             &cr,
             &sr,
-            Some(b"alpha"),
             &mut ctx1,
         );
         tls12_exporter(
             HashAlg::Sha256,
             &master,
-            b"EXPERIMENTAL-test",
+            input(b"EXPERIMENTAL-test", Some(b"beta")),
             &cr,
             &sr,
-            Some(b"beta"),
             &mut ctx2,
         );
         assert_ne!(ctx1, ctx2);
@@ -535,10 +532,9 @@ mod tests {
         tls12_exporter(
             HashAlg::Sha384,
             &master,
-            b"EXPERIMENTAL-test",
+            input(b"EXPERIMENTAL-test", None),
             &cr,
             &sr,
-            None,
             &mut sha384,
         );
         assert_ne!(a, sha384);

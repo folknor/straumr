@@ -12,7 +12,7 @@ use std::{
 use straumr_base::Lock;
 use straumr_http::{
     Cutoff, DialContext, Driver,
-    socket::{Socket, Wait, Waits},
+    socket::{DialWait, DialWaitObserver, Socket},
 };
 
 /// What [`Network::lookup`] returns.
@@ -119,7 +119,7 @@ macro_rules! peer {
         /// From now on this waits for something on this side, such as a place in a queue.
         /// So it is from the start. After the cutoff that is final for the attempt.
         pub fn waiting_here(&self) {
-            self.peer.report.pass_on(Wait::Local, &self.peer.end);
+            self.peer.report.pass_on(DialWait::Local, &self.peer.end);
         }
     };
 }
@@ -292,13 +292,13 @@ impl Report {
             (self.hear)(news);
         }
     }
-    fn pass_on(&self, wait: Wait, end: &Cutoff) {
+    fn pass_on(&self, wait: DialWait, end: &Cutoff) {
         // The clock is asked first. It is the code of others, and must not run under
         // the lock that the end of the term waits for.
         self.say(match wait {
-            Wait::Local => News::Here { left: end.left() },
-            Wait::Resolver => News::Resolver { left: end.left() },
-            Wait::Peer { all_tried } => News::Peer {
+            DialWait::Local => News::Here { left: end.left() },
+            DialWait::Resolver => News::Resolver { left: end.left() },
+            DialWait::Peer { all_tried } => News::Peer {
                 all_tried,
                 left: end.left(),
             },
@@ -322,9 +322,9 @@ impl Term {
     pub fn report(&self) -> Report {
         self.0.clone()
     }
-    fn waits(&self, end: &Cutoff) -> Waits {
+    fn observer(&self, end: &Cutoff) -> DialWaitObserver {
         let (report, end) = (self.report(), end.clone());
-        Waits::new(move |wait| report.pass_on(wait, &end))
+        DialWaitObserver::new(move |wait| report.pass_on(wait, &end))
     }
 }
 impl Drop for Term {
@@ -341,8 +341,8 @@ impl Network for SystemNetwork {
     fn lookup(&self, ask: Lookup) -> Looking {
         let term = ask.peer.report.part();
         Box::pin(async move {
-            let waits = term.waits(ask.cutoff());
-            let lookup = ask.context.resolve(ask.host(), ask.port(), &waits);
+            let observer = term.observer(ask.cutoff());
+            let lookup = ask.context.resolve(ask.host(), ask.port(), &observer);
             let list = lookup.await?;
             Ok(Found::Addresses(list))
         })
@@ -357,8 +357,8 @@ impl Network for SystemNetwork {
             let Means {
                 driver, context, ..
             } = ask.means;
-            let waits = term.waits(&ask.peer.end);
-            let dial = context.dial(ask.addresses, driver, &ask.peer.end, &waits);
+            let observer = term.observer(&ask.peer.end);
+            let dial = context.dial(ask.addresses, driver, &ask.peer.end, &observer);
             let socket = dial.await?;
             Ok(NetworkStream(Kind::Socket(socket)))
         })
@@ -481,7 +481,7 @@ mod tests {
                 Box::pin(std::future::pending())
             }
         }
-        for wait in [Wait::Resolver, Wait::Local] {
+        for wait in [DialWait::Resolver, DialWait::Local] {
             let clock = Arc::new(Ending(Mutex::default()));
             let end = Cutoff::after(Arc::<Ending>::clone(&clock), Duration::from_secs(60));
             let term = Term::new(|news| panic!("{news:?} after the end"));

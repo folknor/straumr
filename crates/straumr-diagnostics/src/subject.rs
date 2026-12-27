@@ -1,7 +1,7 @@
 //! What an event is about, so that those about the same thing can be put together.
 use crate::{
-    Event, ProcessOwner, ProxyOriginTlsFailure, ProxyRouteFailure, ServerCause, ServerConnection,
-    TlsHandshake,
+    Event, HttpConnectionEnd, ProcessOwner, ProxyOriginTlsFailure, ProxyRouteFailure, ServerCause,
+    ServerConnection, TlsHandshake,
 };
 
 /// What an [`Event`] is about, by its number. Each kind counts for itself, and a number says
@@ -23,21 +23,49 @@ impl Event {
     /// What this is about, if it is about one thing that has a number: the narrowest, so a
     /// connection and not its server. `None` too if that is not known, for which some fields
     /// have a zero.
-    #[deny(clippy::wildcard_enum_match_arm)]
     pub const fn subject(self) -> Option<EventSubject> {
         use EventSubject::{Connection, Judgement, Server, SftpSession};
+        let (subject, _) = self.parts();
+        match subject {
+            None | Some(Connection(0) | SftpSession(0) | Judgement(0) | Server(0)) => None,
+            subject => subject,
+        }
+    }
+
+    /// What the TLS handshake settled that this tells of, whoever ran it.
+    pub const fn handshake(self) -> Option<TlsHandshake> {
+        let (_, handshake) = self.parts();
+        handshake
+    }
+
+    /// The subject, also with a zero for its number, and the handshake. Both are in the one match that
+    /// has to name every event, so that a new one with a handshake is not forgotten.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    const fn parts(self) -> (Option<EventSubject>, Option<TlsHandshake>) {
+        use EventSubject::{Connection, Judgement, Server, SftpSession};
         let subject = match self {
+            // Each with all of its fields, and no other event has a handshake.
+            Self::HttpTlsEstablished {
+                connection,
+                handshake,
+            } => return (Some(Connection(connection)), Some(handshake)),
+            Self::ProxyTlsEstablished { route, handshake } => {
+                return (Some(Connection(route.connection)), Some(handshake));
+            }
+            Self::ServerTlsEstablished {
+                connection,
+                handshake,
+            } => return (Some(Connection(connection.id)), Some(handshake)),
             Self::HttpAlternateAddress { connection }
+            | Self::HttpConnectionOpened { connection, .. }
             | Self::HttpConnectionRetired { connection, .. }
             | Self::HttpDecodeRejected { connection, .. }
             | Self::HttpDialFailed { connection, .. }
             | Self::HttpDialFailureReused { connection }
             | Self::HttpGoAway { connection, .. }
             | Self::HttpLookupQueued { connection }
-            | Self::HttpPingTimeout { connection }
             | Self::HttpRedirect { connection, .. }
             | Self::HttpReplay { connection, .. }
-            | Self::HttpTlsEstablished { connection, .. }
             | Self::ServerRequestTimeout { id: connection, .. }
             | Self::WsCloseTimeout { connection }
             | Self::WsFailed { connection, .. }
@@ -134,19 +162,9 @@ impl Event {
             | Self::TlsInstalledRootsSkipped { .. }
             | Self::TlsKeyLogEnabled { .. }
             | Self::TlsKeyLogFailed { .. }
-            | Self::TlsVerifierLimitReached { .. } => return None,
+            | Self::TlsVerifierLimitReached { .. } => return (None, None),
         };
-        let (Connection(number) | SftpSession(number) | Judgement(number) | Server(number)) =
-            subject;
-        if number == 0 { None } else { Some(subject) }
-    }
-
-    /// What the TLS handshake settled that this tells of, whoever ran it.
-    pub const fn handshake(self) -> Option<TlsHandshake> {
-        match self {
-            Self::HttpTlsEstablished { handshake, .. } => Some(handshake),
-            _ => None,
-        }
+        (Some(subject), None)
     }
 
     /// The judgement of a certificate that this is a detail or the end of, or that made the
@@ -158,7 +176,7 @@ impl Event {
                 ..
             } => failure.judgement(),
             Self::HttpConnectionRetired {
-                failure: Some(failure),
+                end: HttpConnectionEnd::Failed { failure, .. },
                 ..
             }
             | Self::HttpDialFailed { cause: failure, .. }
@@ -186,23 +204,35 @@ impl Event {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CertificateRejection, HttpFailure, HttpRetirement, TlsCause, TlsFailure, TlsRole};
+    use crate::{
+        CertificateRejection, HttpFailure, HttpProtocol, HttpRetirement, Level, ProxyRoute,
+        ProxyScheme, TlsCause, TlsFailure, TlsRole,
+    };
 
     #[test]
     fn a_failed_connection_leads_to_the_judgement_behind_it() {
         let cause = CertificateRejection::Expired;
         let judgement = Some(7);
         let failure = TlsFailure::Certificate { judgement, cause };
-        let retired = |failure| Event::HttpConnectionRetired {
+        let retired = |end| Event::HttpConnectionRetired {
             connection: 3,
-            reason: HttpRetirement::Failure,
-            failure: Some(failure),
+            protocol: HttpProtocol::Http2,
+            requests: 1,
+            end,
             code: None,
         };
-        let client = retired(HttpFailure::OriginTls(TlsCause::Tls(failure)));
-        assert_eq!(client.subject(), Some(EventSubject::Connection(3)));
-        assert_eq!(client.judgement(), judgement);
-        assert_eq!(retired(HttpFailure::Protocol).judgement(), None);
+        // What came before it hides nothing of a failure.
+        for earlier in [None, Some(HttpRetirement::GoAway)] {
+            let failed = |failure| retired(HttpConnectionEnd::Failed { earlier, failure });
+            let client = failed(HttpFailure::OriginTls(TlsCause::Tls(failure)));
+            assert_eq!(client.subject(), Some(EventSubject::Connection(3)));
+            assert_eq!(client.judgement(), judgement);
+            let ours = failed(HttpFailure::OriginTls(TlsCause::Tls(TlsFailure::Signer)));
+            assert_eq!(ours.level(), Level::Warn);
+            assert_eq!(failed(HttpFailure::Protocol).judgement(), None);
+        }
+        let went = retired(HttpConnectionEnd::Retired(HttpRetirement::GoAway));
+        assert_eq!((went.judgement(), went.level()), (None, Level::Debug));
         let refused = Event::TlsPeerRefused {
             judgement: 7,
             role: TlsRole::Client,
@@ -228,5 +258,47 @@ mod tests {
         let session = late(ProcessOwner::SftpSession(4));
         assert_eq!(session.subject(), Some(EventSubject::SftpSession(4)));
         assert_eq!(late(ProcessOwner::ProxyHelper).subject(), None);
+    }
+
+    /// A connection without a number has had its handshake all the same.
+    #[test]
+    fn every_established_tls_gives_its_handshake() {
+        let handshake = TlsHandshake {
+            version: 0x0303,
+            cipher_suite: 0xc02f,
+            group: 0x0017,
+            retried: false,
+        };
+        for connection in [0, 5] {
+            for event in [
+                Event::HttpTlsEstablished {
+                    connection,
+                    handshake,
+                },
+                Event::ProxyTlsEstablished {
+                    route: ProxyRoute {
+                        connection,
+                        index: 1,
+                        count: 2,
+                        proxy: Some(ProxyScheme::Https),
+                    },
+                    handshake,
+                },
+                Event::ServerTlsEstablished {
+                    connection: ServerConnection {
+                        server: 3,
+                        id: connection,
+                        listener: 4,
+                    },
+                    handshake,
+                },
+            ] {
+                assert_eq!(event.handshake(), Some(handshake));
+                let numbered = (connection != 0).then_some(EventSubject::Connection(connection));
+                assert_eq!(event.subject(), numbered);
+                assert_eq!(event.level(), Level::Debug);
+            }
+        }
+        assert_eq!(Event::EntropyUnavailable.handshake(), None);
     }
 }

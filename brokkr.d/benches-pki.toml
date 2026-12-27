@@ -330,7 +330,7 @@ params.count = { integer = "u64", min = 1, help = "verifications in the window (
 
 [bench.rsa-public-key]
 script_file = "../benches/pki/rsa-public-key.lua"
-description = "Clone the stored public key and Montgomery context with BoxedRsaPublicKey::clone and drop each clone"
+description = "Clone the stored public key and Montgomery context with RsaPublicKey::clone and drop each clone"
 version = 1
 date = 2026-12-21
 changelog = [

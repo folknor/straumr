@@ -66,6 +66,8 @@ impl Home {
                 Self::Thread => None,
                 Self::Runtime(runtime) => Some(runtime.enter()),
             };
+            // It can be a connector's.
+            straumr_base::nothing_locked();
             work.as_mut().poll(cx)
         })
         .await

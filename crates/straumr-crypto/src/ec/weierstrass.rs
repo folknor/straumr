@@ -18,7 +18,9 @@
     reason = "two's-complement reinterpretation in constant-time and carry arithmetic"
 )]
 
-use crate::bignum::{BoxedUint, Limb, MontModulus, Uint, adc, inv_mod_2_64, mac, sbb};
+#[cfg(test)]
+use crate::bignum::BoxedUint;
+use crate::bignum::{Limb, MontModulus, Uint, adc, inv_mod_2_64, mac, sbb};
 use crate::ct::barrier::mask_from_bit;
 use crate::ct::{Choice, ConstantTimeEq};
 use crate::zeroize::{Zeroize, Zeroizing};
@@ -193,22 +195,19 @@ fn ct_lt<const L: usize>(a: &Uint<L>, b: &Uint<L>) -> Choice {
     Choice::from(a.sbb(b, 0).1 as u8)
 }
 
-/// The low `L` limbs of `v` - a straight copy, so `v` may be secret.
-/// Every value crossing into the engine is bounded by `p` or `n` (validated
-/// at import, reduced by the scalar arithmetic), so nothing above limb `L`
-/// is ever set; a wider *allocation* with zero high limbs is still exact.
+/// `v` as a `Uint`, for the tests that compare with the heap arithmetic. Its allocation may
+/// be wider, its value may not.
+#[cfg(test)]
 pub(super) fn narrow<const L: usize>(v: &BoxedUint) -> Uint<L> {
+    let (low, high) = v.as_limbs().split_at(v.limbs().min(L));
+    assert!(high.iter().all(|&limb| limb == 0), "wider than {L} limbs");
     let mut limbs = [0 as Limb; L];
-    for (dst, src) in limbs.iter_mut().zip(v.as_limbs()) {
-        *dst = *src;
-    }
-    let out = Uint::from_limbs(limbs);
-    limbs.zeroize();
-    out
+    limbs[..low.len()].copy_from_slice(low);
+    Uint::from_limbs(limbs)
 }
 
-/// `v` as an `L`-limb `BoxedUint` - the width the heap arithmetic produced
-/// for this curve, so byte encoders and widths downstream see no change.
+/// `v` as an `L`-limb `BoxedUint`, for the same tests.
+#[cfg(test)]
 pub(super) fn widen<const L: usize>(v: &Uint<L>) -> BoxedUint {
     BoxedUint::from_slice(v.as_limbs())
 }
@@ -886,7 +885,7 @@ mod tests {
     /// inverses, including the edge residues `0`, `1` and `m − 1`, and for the
     /// field the Montgomery form itself.
     #[test]
-    fn field_and_scalar_ops_match_boxed() {
+    fn field_and_scalar_ops_match_the_heap_arithmetic() {
         let mut st = 0xf1e1_u64;
         for_each_engine!(check, &mut st);
 

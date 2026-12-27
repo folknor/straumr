@@ -248,7 +248,7 @@ impl fmt::Display for FrameError {
     }
 }
 
-impl std::error::Error for FrameError {}
+impl std::error::Error for FrameError where Self: Send + Sync + 'static {}
 
 #[cfg(test)]
 mod tests {

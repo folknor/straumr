@@ -1,5 +1,6 @@
 //! What a handshake on a thread waits for while a signer works.
 use crate::tls::Readiness;
+use crate::tls::limits::{SIGNER_FIRST_PAUSE, SIGNER_LONGEST_PAUSE};
 use core::time::Duration;
 use std::io;
 
@@ -46,14 +47,14 @@ pub struct SignerPause(straumr_time::Backoff);
 
 impl Default for SignerPause {
     fn default() -> Self {
-        Self(straumr_time::Backoff::new(Self::FIRST, Self::LONGEST))
+        Self(straumr_time::Backoff::new(
+            SIGNER_FIRST_PAUSE,
+            SIGNER_LONGEST_PAUSE,
+        ))
     }
 }
 
 impl SignerPause {
-    const FIRST: Duration = Duration::from_micros(50);
-    const LONGEST: Duration = Duration::from_millis(10);
-
     /// How long to wait before the signer is asked again: 50 microseconds at first, and
     /// twice as long each time up to 10 milliseconds. This does not wait itself.
     #[must_use]

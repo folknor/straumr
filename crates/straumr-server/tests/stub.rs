@@ -392,7 +392,7 @@ fn connection_deadline_bounds_scripted_delay() {
         )],
         Config {
             transport: straumr_server::TransportConfig {
-                connection_timeout: Some(Duration::from_millis(100)),
+                connection_timeout: Duration::from_millis(100),
                 ..Default::default()
             },
             ..Config::default()
@@ -467,7 +467,7 @@ fn a_stub_is_dropped_during_a_scripted_delay() {
             let clock = HandClock::new();
             let mut config = Config::default();
             config.transport.write_timeout = Duration::MAX;
-            config.transport.connection_timeout = None;
+            config.transport.connection_timeout = Duration::MAX;
             if stands_still {
                 config.transport.clocks = Clocks {
                     monotonic: Some(clock.handle()),

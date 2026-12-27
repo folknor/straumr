@@ -33,7 +33,7 @@ webpki-roots = ["dep:webpki-root-certs"]
 native-roots = []
 # SystemTrust: CryptoAPI on Windows, Security.framework on macOS, the installed
 # root bundle elsewhere.
-system-trust = ["dep:windows-sys"]
+system-trust = ["windows-sys/Win32_Networking_WinHttp", "windows-sys/Win32_Security_Cryptography"]
 tokio = ["dep:tokio", "straumr-time/tokio"]
 # The same async stream over futures-io (async-io, smol), for other runtimes.
 futures-io = ["dep:futures-io"]
@@ -55,7 +55,8 @@ webpki-root-certs = { workspace = true, optional = true}
 rustix = { workspace = true, features = ["event", "fs", "process"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, optional = true, features = ["Win32_Foundation", "Win32_Networking_WinHttp", "Win32_Security_Cryptography"]}
+# For the file of a key log. The feature `system-trust` adds to it.
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_SystemServices"]}
 
 [dev-dependencies]
 straumr-diagnostics = { workspace = true, features = ["observer"] }

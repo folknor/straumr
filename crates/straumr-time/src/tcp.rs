@@ -4,14 +4,14 @@ use std::{io, time::Duration};
 
 pub const DEFAULT_TCP_KEEPALIVE: Duration = Duration::from_secs(60);
 
-/// Idle time for a fresh socket. None and the maximum leave the OS default.
+/// Idle time for a fresh socket. The maximum leaves the setting of the system as it is.
 #[derive(Clone, Copy, Debug)]
 pub struct Keepalive(Option<Duration>);
 
 impl Keepalive {
     #[must_use]
-    pub fn new(idle: Option<Duration>) -> Self {
-        Self(idle.and_then(crate::limit).map(|time| {
+    pub fn new(idle: Duration) -> Self {
+        Self(crate::limit(idle).map(|time| {
             // socket2 truncates. Round up to at least one tick and respect
             // Linux's maximum even on systems that accept longer timers.
             let time = time.min(Duration::from_secs(32_767));
@@ -92,7 +92,7 @@ mod tests {
     #[test]
     fn idle_ticks() {
         let tick = Duration::from_millis(if cfg!(windows) { 1 } else { 1000 });
-        let idle = |time| Keepalive::new(Some(time)).0;
+        let idle = |time| Keepalive::new(time).0;
         assert_eq!(idle(Duration::MAX), None);
         assert_eq!(idle(Duration::ZERO), Some(tick));
         assert_eq!(idle(tick), Some(tick));

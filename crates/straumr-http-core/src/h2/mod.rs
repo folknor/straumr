@@ -34,11 +34,9 @@ mod tests {
     fn test_public_types_are_send_and_sync() {
         fn assert<T: Send + Sync>() {}
         assert::<crate::h2::ErrorCode>();
-        assert::<crate::h2::FrameError>();
         assert::<crate::h2::frame::Frame<'_>>();
         assert::<crate::h2::hpack::Decoder>();
         assert::<crate::h2::hpack::Encoder>();
         assert::<crate::h2::hpack::HeaderList>();
-        assert::<crate::h2::HpackError>();
     }
 }

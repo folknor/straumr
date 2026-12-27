@@ -67,7 +67,7 @@ limits.
   only (connection IDs, stages, counts, error kinds) and omit peer-provided
   text, credentials, URLs, paths, bodies, and raw errors.
 - **`straumr-base`:** the rule for what `Debug` shows of an error that somebody else
-  made, the wiping of memory, and other code that every crate shares. It depends on
+  made, the wiping of memory, Base64, the calendar, and other code that every crate shares. It depends on
   nothing.
 
 ## Secure defaults and policies
@@ -89,7 +89,7 @@ limits.
   downgrades, refuses cross-origin request bodies unless rewritten, and strips
   credentials and custom headers across origins (retaining only `Accept`,
   `Accept-Language`, `Accept-Encoding`, and `User-Agent`). `SchemePolicy` can
-  restrict cleartext (`HttpsOnly`, `HttpsOrLoopback`). `wire_limit`, `body_limit`, and
+  restrict cleartext (`HttpsOnly`, `HttpsOrLoopback`). `wire_limit`, `decoded_limit`, and
   `ClientLimits::buffered_body` (32 MiB default) bound response memory. Errors
   and `Debug` output omit URLs, header values, and bodies.
 - **HTTP server (`straumr-server`):** listeners share `Admission` limits (256
@@ -133,7 +133,9 @@ limits.
   configured.
 - **Proxies (`straumr-proxy`):** malformed proxy environment variables or
   settings fail the targets they cover instead of silently going direct.
-  `HTTP_PROXY` is ignored when `REQUEST_METHOD` is set (CGI). `LoginPolicy` for
+  `HTTP_PROXY` is ignored when `REQUEST_METHOD` is set (CGI). Neither holds for a
+  `ureq` agent, also not for one of `straumr-tls`: `ureq` reads the variables
+  [by its own rule](proxy-discovery.md#ureq-reads-the-variables-by-its-own-rule). `LoginPolicy` for
   Negotiate/NTLM is empty by default and requires explicit opt-in
   (`allow_plain_http`) before authenticating over plain HTTP outside a literal
   loopback address. Refused credentials are remembered until cleared so retries
@@ -290,7 +292,8 @@ the request, the request counts again while that code runs. This can temporarily
 put the connection over its limit. `App::max_workers` (256 by default)
 separately limits the synchronous handlers, layers and body sources that run on
 worker threads, across the app. On HTTP/2 all of them do, and a request that
-finds no free worker gets a `503`. The server tells its listener of each request that it
+finds no free worker gets a `503`. The body of a reply that the application has given
+`web::Workers` of its own counts there and not in the app. The server tells its listener of each request that it
 has no room for, see [Timeouts and errors](timeouts-and-errors.md#requests-without-room).
 
 ## Testing and verification
@@ -379,7 +382,8 @@ Every published crate sets either `#![forbid(unsafe_code)]` or
   (`src/ct/barrier.rs`), and test-only Valgrind Memcheck requests
   (`src/memcheck.rs`). See [CPU.md](../crates/straumr-crypto/CPU.md).
 - **`straumr-tls` (`#![deny(unsafe_code)]`):** Windows CryptoAPI and
-  macOS Security.framework bindings (`src/system/`).
+  macOS Security.framework bindings (`src/system/`), and the owner and permissions of a key log
+  file on Windows (`src/tls/keylog/windows.rs`).
 - **`straumr-proxy` (`#![deny(unsafe_code)]`):** Windows WinHTTP
   (`src/system/winhttp.rs`), Windows SSPI (`src/auth/sspi.rs`), macOS
   CFNetwork and System Configuration (`src/system/cfnetwork.rs`), and for PAC scripts

@@ -127,9 +127,7 @@ impl RequestPolicy {
         }
         Ok(Admitted {
             host,
-            decoded_limit: request
-                .decoded_limit
-                .unwrap_or(DecodedBytes(cfg.body_limit)),
+            decoded_limit: request.decoded_limit.unwrap_or(cfg.decoded_limit),
             request,
             route,
             decode,

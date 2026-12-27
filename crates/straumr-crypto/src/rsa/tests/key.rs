@@ -1,0 +1,369 @@
+mod blinding;
+mod key_construction;
+mod key_encoding;
+mod multi_prime;
+mod policy;
+
+use super::*;
+use crate::bignum::SecretExponent;
+use crate::bignum::test_support::inverse_oracle::inv_mod_boxed;
+use crate::hash::{Sha1, Sha256};
+use crate::rsa::fixtures::{raw_input, raw_private, three_prime_components};
+use crate::rsa::{Mgf1Scheme, PssSalt, PssSpec, ShakeScheme};
+use crate::test_util::rsa_test_key_a;
+
+fn raw_public(key: &RsaPublicKey, input: &[u8]) -> Result<Vec<u8>, Error> {
+    let m = raw_input(key.k, &key.n, input)?;
+    let c = key.mont.pow_public(&m, PublicExponent(&key.e));
+    Ok(c.to_be_bytes(key.k))
+}
+
+/// A finished key of which both the full-width exponent and a CRT one were changed.
+fn wrong_on_both_paths() -> RsaPrivateKey {
+    let mut key = rsa_test_key_a();
+    key.d = key.d.sub(&BoxedUint::from_u64(2));
+    key.crt.dp = BoxedUint::from_u64(0x1337);
+    key
+}
+
+/// Default and explicit MGF1 digests agree. A mixed pair binds both digests.
+#[test]
+fn mgf1_default_and_mixed_digests() {
+    let (sk, pk) = test_key_pair();
+    let drbg = || crate::test_util::drbg(b"boxed-mgf", b"nonce");
+
+    let a = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
+        .sign(&sk, b"m", &mut drbg())
+        .unwrap();
+    let b = PssSpec::<Mgf1Scheme<Sha256, Sha256>>::new(PssSalt::Digest)
+        .sign(&sk, b"m", &mut drbg())
+        .unwrap();
+    assert_eq!(a, b);
+    let a = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Exact(20))
+        .sign(&sk, b"m", &mut drbg())
+        .unwrap();
+    let b = PssSpec::<Mgf1Scheme<Sha256, Sha256>>::new(PssSalt::Exact(20))
+        .sign(&sk, b"m", &mut drbg())
+        .unwrap();
+    assert_eq!(a, b);
+    PssSpec::<Mgf1Scheme<Sha256, Sha256>>::new(PssSalt::Exact(20))
+        .verify(&pk, b"m", &a)
+        .unwrap();
+    PssSpec::<Mgf1Scheme<Sha256, Sha256>>::verify_any_salt(&pk, b"m", &a).unwrap();
+
+    let sig = PssSpec::<Mgf1Scheme<Sha256, Sha1>>::new(PssSalt::Digest)
+        .sign(&sk, b"m", &mut drbg())
+        .unwrap();
+    PssSpec::<Mgf1Scheme<Sha256, Sha1>>::new(PssSalt::Digest)
+        .verify(&pk, b"m", &sig)
+        .unwrap();
+    PssSpec::<Mgf1Scheme<Sha256, Sha1>>::new(PssSalt::Exact(32))
+        .verify(&pk, b"m", &sig)
+        .unwrap();
+    PssSpec::<Mgf1Scheme<Sha256, Sha1>>::verify_any_salt(&pk, b"m", &sig).unwrap();
+    assert_eq!(
+        PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest).verify(&pk, b"m", &sig),
+        Err(Error::Verification)
+    );
+    assert_eq!(
+        PssSpec::<Mgf1Scheme<Sha1>>::new(PssSalt::Digest).verify(&pk, b"m", &sig),
+        Err(Error::Verification)
+    );
+    assert_eq!(
+        PssSpec::<Mgf1Scheme<Sha1, Sha256>>::new(PssSalt::Digest).verify(&pk, b"m", &sig),
+        Err(Error::Verification)
+    );
+    assert_eq!(
+        PssSpec::<Mgf1Scheme<Sha256, Sha1>>::new(PssSalt::Digest).verify(&pk, b"other", &sig),
+        Err(Error::Verification)
+    );
+}
+
+/// The test key and its public half, made of its numbers.
+fn test_key_pair() -> (crate::rsa::RsaPrivateKey, RsaPublicKey) {
+    let key = rsa_test_key_a();
+    let pk = key.public_key();
+    let mut n = [0u8; 256];
+    pk.modulus().write_be_bytes(&mut n);
+    let mut e = [0u8; 256];
+    pk.exponent().write_be_bytes(&mut e);
+    let public =
+        RsaPublicKey::try_new(BoxedUint::from_be_bytes(&n), BoxedUint::from_be_bytes(&e)).unwrap();
+    (key, public)
+}
+
+#[test]
+fn reconstructed_public_key_verifies_signatures() {
+    let (key, public) = test_key_pair();
+    let mut r = crate::test_util::drbg(b"boxed-rsa", b"nonce");
+
+    let s1 = key.sign_pkcs1v15::<Sha256>(b"hello").unwrap();
+    public.verify_pkcs1v15::<Sha256>(b"hello", &s1).unwrap();
+    assert!(public.verify_pkcs1v15::<Sha256>(b"other", &s1).is_err());
+
+    let s2 = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
+        .sign(&key, b"hello", &mut r)
+        .unwrap();
+    PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
+        .verify(&public, b"hello", &s2)
+        .unwrap();
+}
+
+/// The `Debug` impl must never print secret key material: not the private
+/// exponent, not the primes, not the CRT parameters, not the blinding
+/// seed.
+#[test]
+fn private_key_debug_redacts_secrets() {
+    let key = rsa_test_key_a();
+    let s = alloc::format!("{key:?}");
+    // The number that `private_exponent` hands out does not show itself either.
+    let d = alloc::format!("{:?}", key.private_exponent());
+    for (name, secret) in [("d", &key.d), ("p", &key.p), ("q", &key.q)] {
+        assert!(
+            !s.contains(&alloc::format!(" {name}: ")),
+            "Debug output names `{name}`"
+        );
+        for limb in secret.as_limbs().iter().filter(|limb| **limb > 0xFFFF) {
+            let limb = alloc::format!("{limb}");
+            assert!(!s.contains(&limb), "Debug output leaks `{name}`");
+            assert!(!d.contains(&limb), "Debug output leaks `{name}`");
+        }
+    }
+    assert!(s.contains("RsaPrivateKey"));
+    assert!(s.ends_with(".. }"), "expected finish_non_exhaustive: {s}");
+}
+
+/// Boneh-DeMillo-Lipton guard: corrupt one CRT half and the `m^e ≡ c`
+/// fault check must reject it and fall back to the full-width path - the
+/// emitted signature is still correct, and the factorable half-fault
+/// never escapes.
+#[test]
+fn corrupted_crt_half_falls_back_to_correct_signature() {
+    let mut key = rsa_test_key_a();
+    let good = key.sign_pkcs1v15::<Sha256>(b"fault me").unwrap();
+    assert!(key.blind_cache.uses_left() > 0);
+    key.crt.dp = BoxedUint::from_u64(0x1337);
+
+    // The first time there is a cached blinding pair. The fault may be in there, so
+    // none is left for the next operation.
+    for _ in 0..2 {
+        assert_eq!(key.sign_pkcs1v15::<Sha256>(b"fault me").unwrap(), good);
+        assert_eq!(key.blind_cache.uses_left(), 0);
+    }
+}
+
+/// If both attempts fail verification, no signing API returns a signature.
+#[test]
+fn unverifiable_private_op_fails_closed() {
+    let key = wrong_on_both_paths();
+    let c = BoxedUint::from_u64(0x1234_5678);
+    assert_eq!(
+        raw_private_checked(&key, &c, &[0; 16]),
+        Err(Error::SelfCheck)
+    );
+    let mut rng = crate::test_util::drbg(b"broken key", b"nonce");
+    assert_eq!(
+        key.sign_pkcs1v15::<Sha256>(b"broken key"),
+        Err(Error::SelfCheck)
+    );
+    assert_eq!(
+        key.sign_pkcs1v15_with_rng::<Sha256, _>(b"broken key", &mut rng),
+        Err(Error::SelfCheck)
+    );
+    assert_eq!(
+        PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest).sign(&key, b"broken key", &mut rng),
+        Err(Error::SelfCheck)
+    );
+    // Sanity: with the correct `d` the same path still works.
+    let key = rsa_test_key_a();
+    let sig = key.sign_pkcs1v15::<Sha256>(b"broken key").unwrap();
+    key.public_key()
+        .verify_pkcs1v15::<Sha256>(b"broken key", &sig)
+        .unwrap();
+}
+
+/// Helper: generates a small (1024-bit) RSA key. Faster than 2048 in
+/// debug and exercises the same encoding path.
+fn gen_small_key(seed: &[u8]) -> RsaPrivateKey {
+    let mut rng = crate::test_util::drbg(seed, b"n");
+    crate::rsa::fixtures::try_generate(1024, BoxedUint::from_u64(65537), &mut rng).unwrap()
+}
+
+// ---- raw private / public primitive ----
+
+/// `raw_private` inverts `raw_public` (and vice versa), equals the
+/// unblinded `c^d mod n`, pads short input, and rejects input `≥ n` or
+/// wider than the modulus.
+#[test]
+fn raw_private_roundtrips_against_raw_public() {
+    let key = rsa_test_key_a();
+    let pk = key.public_key();
+    let k = key.public.k;
+    let mut m = vec![0u8; k];
+    for (i, b) in m.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(37).wrapping_add(11);
+    }
+    m[0] = 0x01; // below n
+    let c = raw_public(pk, &m).unwrap();
+    assert_eq!(raw_private(&key, &c).unwrap(), m);
+    // Raw "private encryption" (the signing primitive) the other way.
+    let s = raw_private(&key, &m).unwrap();
+    assert_eq!(s.len(), k);
+    assert_eq!(raw_public(pk, &s).unwrap(), m);
+    // Matches the plain full-width exponentiation.
+    let expect = key
+        .public
+        .mont
+        .pow(&BoxedUint::from_be_bytes(&m), SecretExponent(&key.d))
+        .to_be_bytes(k);
+    assert_eq!(s, expect);
+    // Repeated calls (fresh blinders) agree.
+    assert_eq!(raw_private(&key, &m).unwrap(), s);
+
+    // Short input is a left-padded integer; zero maps to zero.
+    let short = raw_private(&key, &[0x02]).unwrap();
+    let mut padded = vec![0u8; k];
+    padded[k - 1] = 0x02;
+    assert_eq!(short, raw_private(&key, &padded).unwrap());
+    assert_eq!(raw_private(&key, &[]).unwrap(), vec![0u8; k]);
+    assert_eq!(raw_public(pk, &[0, 0]).unwrap(), vec![0u8; k]);
+
+    // Out of range: n itself, n − 1 is the largest accepted value.
+    let n_be = key.public.n.to_be_bytes(k);
+    assert_eq!(raw_private(&key, &n_be), Err(Error::MessageTooLong));
+    assert_eq!(raw_public(pk, &n_be), Err(Error::MessageTooLong));
+    assert_eq!(
+        raw_private(&key, &vec![0xff; k]),
+        Err(Error::MessageTooLong)
+    );
+    let n_minus_1 = key.public.n.sub(&BoxedUint::from_u64(1)).to_be_bytes(k);
+    let r = raw_private(&key, &n_minus_1).unwrap();
+    assert_eq!(raw_public(pk, &r).unwrap(), n_minus_1);
+    // Wider than the modulus, even with a leading zero.
+    let mut wide = vec![0u8; k + 1];
+    wide[k] = 1;
+    assert_eq!(raw_private(&key, &wide), Err(Error::InvalidLength));
+    assert_eq!(raw_public(pk, &wide), Err(Error::InvalidLength));
+}
+
+/// A key whose `d` fails the fault check on both paths reports
+/// `SelfCheck` rather than releasing a value.
+#[test]
+fn raw_private_releases_nothing_on_a_fault() {
+    let broken = wrong_on_both_paths();
+    assert_eq!(raw_private(&broken, &[0x42; 64]), Err(Error::SelfCheck));
+}
+
+/// What a key can do beside being a key: be shared, outlive a panic, wipe itself.
+#[test]
+fn private_keys_are_shared_and_wipe_themselves() {
+    use std::panic::{RefUnwindSafe, UnwindSafe};
+    fn holds<T: Send + Sync + Unpin + UnwindSafe + RefUnwindSafe + crate::ZeroizeOnDrop>() {}
+    holds::<BoxedUint>();
+    holds::<RsaPrivateKey>();
+    holds::<crate::ec::EcdsaPrivateKey>();
+    holds::<crate::ec::EcdhPrivateKey>();
+}
+
+/// Raw private / public round trips (both directions) at modulus sizes
+/// that land on and off the limb and 52-bit-digit boundaries of the
+/// exponentiation kernels, under the cached-blinding CRT path.
+#[test]
+fn raw_round_trips_across_sizes() {
+    for bits in [512usize, 768, 1024, 1031, 1536, 2048, 2049] {
+        let mut rng = crate::test_util::drbg(b"sizes", &bits.to_be_bytes());
+        let key =
+            crate::rsa::fixtures::try_generate(bits, BoxedUint::from_u64(65537), &mut rng).unwrap();
+        let pk = key.public_key();
+        let k = key.public.k;
+        for j in 0..3u8 {
+            let mut msg = vec![0u8; k];
+            for (i, b) in msg.iter_mut().enumerate().skip(1) {
+                *b = (i as u8).wrapping_mul(31).wrapping_add(j);
+            }
+            let c = raw_public(pk, &msg).unwrap();
+            assert_eq!(raw_private(&key, &c).unwrap(), msg, "bits={bits} j={j}");
+            let s = raw_private(&key, &msg).unwrap();
+            assert_eq!(raw_public(pk, &s).unwrap(), msg, "bits={bits} j={j}");
+        }
+    }
+}
+
+/// What a private operation makes with a wrong exponent stays inside. In every
+/// padding.
+#[test]
+fn a_key_that_is_wrong_on_both_paths_signs_nothing() {
+    use crate::hash::{Sha384, Sha512};
+    let good = rsa_test_key_a();
+    let wrong = wrong_on_both_paths();
+    let mut rng = crate::test_util::drbg(b"wrong", b"n");
+    macro_rules! pss {
+        ($($hash:ty),+) => {$(
+            let spec = PssSpec::<Mgf1Scheme<$hash>>::new(PssSalt::Digest);
+            assert_eq!(spec.sign(&wrong, b"m", &mut rng), Err(Error::SelfCheck));
+            spec.sign(&good, b"m", &mut rng).unwrap();
+        )+};
+    }
+    pss!(Sha256, Sha384, Sha512);
+    assert_eq!(
+        wrong.sign_pkcs1v15_with_rng::<Sha256, _>(b"m", &mut rng),
+        Err(Error::SelfCheck)
+    );
+    good.sign_pkcs1v15_with_rng::<Sha256, _>(b"m", &mut rng)
+        .unwrap();
+}
+
+/// A reader does not test the factors for being prime. The key it lets through
+/// has all its parts, and neither path makes a signature with them.
+#[test]
+fn a_composite_factor_signs_nothing() {
+    let key = crate::test_util::rsa_key_with_a_composite_factor();
+    assert_eq!(key.sign_pkcs1v15::<Sha256>(b"m"), Err(Error::SelfCheck));
+}
+
+/// With 1025 bits the encoded message has one octet less than the modulus. What
+/// the signature leaves in that octet has to be zero.
+#[test]
+fn pss_refuses_a_value_above_the_encoded_message() {
+    let mut rng = crate::test_util::drbg(b"pss-1025", b"nonce");
+    let key =
+        crate::rsa::fixtures::try_generate(1025, BoxedUint::from_u64(65537), &mut rng).unwrap();
+    let pk = key.public_key();
+    let spec = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest);
+    // At least one encoding in eight stays below the modulus with the bit added.
+    let verdict = (0..256).find_map(|_| {
+        let sig = spec.sign(&key, b"m", &mut rng).unwrap();
+        spec.verify(pk, b"m", &sig).unwrap();
+        let mut em = raw_public(pk, &sig).unwrap();
+        assert_eq!((em.len(), em[0]), (129, 0));
+        em[0] = 1;
+        let sig = raw_private(&key, &em).ok()?;
+        Some(spec.verify(pk, b"m", &sig))
+    });
+    assert_eq!(verdict, Some(Err(Error::Verification)));
+}
+
+/// A signature that takes nothing from its source for itself still fails with it. The
+/// source is asked once, for the blinding, and not at all if there is no room.
+#[test]
+fn no_signature_is_made_without_randomness() {
+    use crate::rng::{CryptoRng, RngCore, RngError};
+    struct Dry(usize);
+    impl CryptoRng for Dry {}
+    impl RngCore for Dry {
+        fn try_fill_bytes(&mut self, _: &mut [u8]) -> Result<(), RngError> {
+            self.0 += 1;
+            Err(RngError::Os(5))
+        }
+    }
+    type Pss = PssSpec<Mgf1Scheme<Sha256>>;
+    let key = rsa_test_key_a();
+    let failed = Err(Error::Entropy(RngError::Os(5)));
+    let mut dry = Dry(0);
+    let signed = Pss::sign_with_salt(&key, b"m", &[7; 300], &mut dry);
+    assert_eq!((signed, dry.0), (Err(Error::MessageTooLong), 0));
+    let signed = Pss::sign_with_salt(&key, b"m", &[7; 32], &mut dry);
+    assert_eq!((signed, dry.0), (failed.clone(), 1));
+    let signed = key.sign_pkcs1v15_with_rng::<Sha256, _>(b"m", &mut dry);
+    assert_eq!((signed, dry.0), (failed, 2));
+}

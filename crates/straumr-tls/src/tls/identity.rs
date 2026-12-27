@@ -11,9 +11,9 @@ use crate::x509::cert::{ParsedCert, certifies};
 use crate::x509::{Certificate, Fault, KeyUsageBit, OcspResponse};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use straumr_crypto::ec::BoxedEcdsaPrivateKey;
+use straumr_crypto::ec::EcdsaPrivateKey;
 use straumr_crypto::keys::AnyPublicKey;
-use straumr_crypto::rsa::BoxedRsaPrivateKey;
+use straumr_crypto::rsa::RsaPrivateKey;
 
 /// A signing key for the local endpoint (server certificate signing, or
 /// client mTLS signing).
@@ -30,9 +30,9 @@ pub enum SigningKey {
     /// when as `id-RSASSA-PSS` (RFC 4055) - over the digest the SPKI's
     /// restriction names, preferring SHA-256 when unrestricted. TLS 1.2
     /// also supports PKCS#1 v1.5 for rsaEncryption.
-    Rsa(BoxedRsaPrivateKey),
+    Rsa(RsaPrivateKey),
     /// ECDSA key; the scheme is chosen from the curve at sign time.
-    Ecdsa(BoxedEcdsaPrivateKey),
+    Ecdsa(EcdsaPrivateKey),
     /// Pure ML-DSA in TLS 1.3, with the parameter set of the leaf.
     MlDsa(straumr_crypto::mldsa::PrivateKey),
     /// An **external** signing key: no key material is held in-process. When the
@@ -93,10 +93,6 @@ pub struct Identity {
     #[cfg(test)]
     insists: Option<SignatureScheme>,
 }
-
-/// What a `Certificate` message can hold: a 24-bit length, less some room for what may
-/// be stapled.
-const MAX_CHAIN: usize = (1 << 24) - (1 << 17);
 
 // Check the algorithm identifiers even for links that ShownChain cannot
 // verify. An omitted issuer does not hide the algorithm of its signature.
@@ -186,7 +182,7 @@ impl Identity {
         }
         // Each has three bytes of length, and two for its extensions in TLS 1.3.
         let size = chain.iter().map(|der| der.len().saturating_add(5));
-        if size.fold(0, usize::saturating_add) > MAX_CHAIN {
+        if size.fold(0, usize::saturating_add) > super::limits::MAX_OWN_CHAIN {
             return Err(ConfigError::IdentityChainTooLarge);
         }
         let chain = CertChain::new(chain).ok_or(ConfigError::IdentityChainEmpty)?;
@@ -393,14 +389,13 @@ impl Identity {
 /// Who a server is, with what it staples to its certificate for clients that ask. The two
 /// go together, so a server that takes another one drops the staples of the one before.
 ///
-/// An [`Identity`] is one that staples nothing. To renew a staple start from
-/// [`identity`](Self::identity) again.
+/// An [`Identity`] is one that staples nothing. To renew one staple change a copy of the whole,
+/// which keeps the other. What [`identity`](Self::identity) gives has neither.
 ///
 /// ```no_run
-/// use straumr_tls::tls::{ConfigError, ServerConfig, ServerIdentity};
+/// use straumr_tls::tls::{ConfigError, ServerConfig};
 /// fn renew(server: &ServerConfig, response: Vec<u8>) -> Result<ServerConfig, ConfigError> {
-///     let own = ServerIdentity::new(server.identity().identity().clone());
-///     let own = own.stapled_ocsp_response(response)?;
+///     let own = server.identity().clone().stapled_ocsp_response(response)?;
 ///     server.to_builder().identity(own).build()
 /// }
 /// ```
@@ -551,7 +546,7 @@ mod tests {
     }
 
     fn numbers(schemes: &[SignatureScheme]) -> Vec<u16> {
-        schemes.iter().map(|s| s.0).collect()
+        schemes.iter().map(|s| s.codepoint()).collect()
     }
 
     /// The chain, the leaf and the key are judged together, with a reason for each.
@@ -559,7 +554,7 @@ mod tests {
     fn a_key_that_is_not_the_leafs_makes_no_identity() {
         let (right, wrong) = (p384_key(b"right"), p384_key(b"wrong"));
         let leaf = leaf_of(&CertSigner::Ecdsa(&right));
-        let of = |chain: Vec<Vec<u8>>, key: &BoxedEcdsaPrivateKey| {
+        let of = |chain: Vec<Vec<u8>>, key: &EcdsaPrivateKey| {
             Identity::new(chain, SigningKey::Ecdsa(key.clone())).err()
         };
         assert_eq!(of(vec![leaf.clone()], &right), None);
@@ -778,7 +773,7 @@ mod tests {
         let of =
             |signer: Arc<dyn HandshakeSigner>| Identity::with_signer(vec![leaf.clone()], signer);
         let local =
-            |key: &BoxedEcdsaPrivateKey| Arc::new(LocalSigner::new(SigningKey::Ecdsa(key.clone())));
+            |key: &EcdsaPrivateKey| Arc::new(LocalSigner::new(SigningKey::Ecdsa(key.clone())));
         let manual = Identity::new(
             vec![leaf.clone()],
             SigningKey::External {
@@ -811,14 +806,14 @@ mod tests {
     #[test]
     fn an_identity_signs_only_with_what_the_policy_permits_a_peer() {
         let mut rng = crate::test_util::drbg(b"curves", b"n");
-        let mut on = |curve| BoxedEcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
-        let ecdsa = |key: BoxedEcdsaPrivateKey| {
+        let mut on = |curve| EcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
+        let ecdsa = |key: EcdsaPrivateKey| {
             let leaf = leaf_of(&CertSigner::Ecdsa(&key));
             Identity::new(vec![leaf], SigningKey::Ecdsa(key)).unwrap()
         };
         let (p256, p384, p521) = (on(CurveId::P256), on(CurveId::P384), on(CurveId::P521));
         let rsa = crate::test_util::rsa_test_key_a().to_pkcs1_der();
-        let rsa = BoxedRsaPrivateKey::from_pkcs1_der(&rsa).unwrap();
+        let rsa = RsaPrivateKey::from_pkcs1_der(&rsa).unwrap();
         let of_rsa = |leaf| Identity::new(vec![leaf], SigningKey::Rsa(rsa.clone())).unwrap();
         let sha384 = CertSigner::RsaPss(&rsa, straumr_crypto::hash::HashId::Sha384);
 
@@ -843,7 +838,9 @@ mod tests {
         }
         // A device that lists what its key cannot do is not believed.
         let leaf = leaf_of(&CertSigner::Ecdsa(&p384_key(b"device")));
-        let schemes = [0x0403, 0x0804, 0x0503].map(SignatureScheme).to_vec();
+        let schemes = [0x0403, 0x0804, 0x0503]
+            .map(SignatureScheme::numbered)
+            .to_vec();
         let device = Identity::new(vec![leaf], SigningKey::External { schemes }).unwrap();
         let policy = SignaturePolicy::modern();
         assert_eq!(numbers(&device.schemes(TLSv1_3, &policy)), [0x0503]);

@@ -1,0 +1,1208 @@
+use super::*;
+use crate::x509::fault::{ExtensionsRule, TimeRule};
+use crate::x509::{CertSigner, DistinguishedName, Validity};
+use straumr_crypto::algorithm_oid;
+use straumr_crypto::der::algorithm_identifier;
+use straumr_crypto::der::{encode_octet_string, encode_oid, encode_tlv};
+use straumr_crypto::rsa::RsaPrivateKey;
+
+fn rsa_a() -> RsaPrivateKey {
+    RsaPrivateKey::from_pkcs1_pem(include_str!(
+        "../../../../straumr-crypto/testdata/rsa2048_test_a.pem"
+    ))
+    .expect("rsa key A")
+}
+fn rsa_b() -> RsaPrivateKey {
+    RsaPrivateKey::from_pkcs1_pem(include_str!(
+        "../../../../straumr-crypto/testdata/rsa2048_test_b.pem"
+    ))
+    .expect("rsa key B")
+}
+
+fn validity() -> Validity {
+    Validity::new(
+        Time::utc(2024, 1, 1, 0, 0, 0),
+        Time::utc(2034, 1, 1, 0, 0, 0),
+    )
+}
+
+fn issuer_dn() -> DistinguishedName {
+    DistinguishedName::common_name("straumr CRL test")
+}
+
+/// `from_pem` must apply the same trailing-bytes check as `from_der`:
+/// a PEM body carrying junk after the CertificateList SEQUENCE is
+/// rejected, so `to_der()` of a parsed CRL is always exactly one DER
+/// object regardless of which constructor produced it.
+#[test]
+fn from_pem_rejects_trailing_bytes() {
+    let key = rsa_a();
+    let crl = CrlBuilder::new(
+        &issuer_dn(),
+        Time::utc(2026, 1, 1, 0, 0, 0),
+        Time::utc(2099, 1, 1, 0, 0, 0),
+    )
+    .unwrap()
+    .sign(&CertSigner::Rsa(&key))
+    .unwrap();
+    let mut der = crl.to_der().to_vec();
+    der.push(0x00);
+    assert!(CertificateRevocationList::from_der(der.clone()).is_err());
+    assert!(CertificateRevocationList::from_pem(&pem_encode(PEM_LABEL, &der)).is_err());
+    // The clean encoding still parses through PEM.
+    CertificateRevocationList::from_pem(&crl.to_pem()).unwrap();
+}
+
+#[test]
+fn roundtrip_two_entries_and_verify() {
+    let key = rsa_a();
+    let signer = CertSigner::Rsa(&key);
+    let dn = issuer_dn();
+    let mut b = CrlBuilder::new(
+        &dn,
+        Time::utc(2026, 1, 1, 0, 0, 0),
+        Time::utc(2026, 12, 31, 0, 0, 0),
+    )
+    .unwrap();
+    b.revoke(
+        SerialNumber::from_magnitude(&[0x01]),
+        Time::utc(2026, 2, 1, 0, 0, 0),
+        Some(CrlReason::KeyCompromise),
+    );
+    b.revoke(
+        SerialNumber::from_magnitude(&[0x02, 0x03]),
+        Time::utc(2026, 2, 2, 0, 0, 0),
+        Some(CrlReason::Superseded),
+    );
+    let crl = b.sign(&signer).unwrap();
+
+    // Round-trip through DER and PEM.
+    let from_der = CertificateRevocationList::from_der(crl.to_der().to_vec()).unwrap();
+    assert_eq!(from_der, crl);
+    let pem = crl.to_pem();
+    assert!(pem.contains("BEGIN X509 CRL"));
+    let from_pem = CertificateRevocationList::from_pem(&pem).unwrap();
+    assert_eq!(from_pem, crl);
+
+    // Issuer / dates.
+    assert_eq!(*crl.issuer(), dn.to_name().unwrap());
+    assert_eq!(crl.this_update(), Time::utc(2026, 1, 1, 0, 0, 0));
+    assert_eq!(crl.next_update().unwrap(), Time::utc(2026, 12, 31, 0, 0, 0));
+
+    // Entries decode the way we encoded.
+    let entries = crl.entries();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].serial.magnitude(), &[0x01]);
+    assert_eq!(entries[0].reason, Some(CrlReason::KeyCompromise));
+    assert_eq!(entries[1].serial.magnitude(), &[0x02, 0x03]);
+    assert_eq!(entries[1].reason, Some(CrlReason::Superseded));
+
+    // Signature verifies against the issuer.
+    let issuer_pub = signer.public_key();
+    crl.verify_signature_with(&issuer_pub).unwrap();
+
+    // Lookup matches on the magnitude.
+    assert!(crl.contains_serial(&SerialNumber::from_magnitude(&[0x01])));
+    assert!(crl.contains_serial(&SerialNumber::from_magnitude(&[0x02, 0x03])));
+    // Fixed-width magnitudes can have multiple leading zeros.
+    assert!(crl.contains_serial(&SerialNumber::from_magnitude(&[0x00, 0x01])));
+    assert!(crl.contains_serial(&SerialNumber::from_magnitude(&[0x00, 0x00, 0x01])));
+    // A different serial: not revoked.
+    assert!(!crl.contains_serial(&SerialNumber::from_magnitude(&[0x07])));
+    assert!(!crl.contains_serial(&SerialNumber::from_magnitude(&[0x02])));
+    assert!(!crl.contains_serial(&SerialNumber::from_magnitude(&[0x02, 0x03, 0x00])));
+    assert!(crl.contains_serial(&SerialNumber::from_magnitude(&[0, 0, 2, 3])));
+    assert!(!crl.contains_serial(&SerialNumber::from_magnitude(&[3])));
+}
+
+/// An `id-RSASSA-PSS` CRL signature carries its `RSASSA-PSS-params`
+/// (RFC 4055 §3.1) in both `TBSCertList.signature` and the outer
+/// `signatureAlgorithm`; verification honours the digest they name
+/// under either form of the issuer key, and the two-phase path writes
+/// the same identifier.
+#[test]
+fn pss_signed_crl_verifies_under_its_parameters() {
+    use crate::x509::SignatureAlgorithmIdentifier;
+    use straumr_crypto::keys::{PssParams, PssRestriction};
+    let key = rsa_a();
+    let dn = issuer_dn();
+    let build = || {
+        let mut b = CrlBuilder::new(
+            &dn,
+            Time::utc(2026, 1, 1, 0, 0, 0),
+            Time::utc(2026, 12, 31, 0, 0, 0),
+        )
+        .unwrap();
+        b.revoke(
+            SerialNumber::from_magnitude(&[0x01]),
+            Time::utc(2026, 2, 1, 0, 0, 0),
+            None,
+        );
+        b
+    };
+    let rsa_form = AnyPublicKey::Rsa(key.public_key().clone());
+    for (hash, alg_id) in [
+        (
+            straumr_crypto::hash::HashId::Sha256,
+            SignatureAlgId::RsaPss(straumr_crypto::hash::HashId::Sha256),
+        ),
+        (
+            straumr_crypto::hash::HashId::Sha384,
+            SignatureAlgId::RsaPss(straumr_crypto::hash::HashId::Sha384),
+        ),
+        (
+            straumr_crypto::hash::HashId::Sha512,
+            SignatureAlgId::RsaPss(straumr_crypto::hash::HashId::Sha512),
+        ),
+    ] {
+        let signer = CertSigner::RsaPss(&key, hash);
+        let crl = build().sign(&signer).unwrap();
+        let want = SignatureAlgorithmIdentifier::rsa_pss(PssParams::for_hash(hash));
+        assert_eq!(crl.signature_algorithm().unwrap(), want);
+        assert_eq!(crl.signature_algorithm_oid(), algorithm_oid::ID_RSASSA_PSS);
+        // The PSS-restricted issuer key the signer certifies, and the
+        // plain `rsaEncryption` form of the same key.
+        crl.verify_signature_with(&signer.public_key()).unwrap();
+        crl.verify_signature_with(&rsa_form).unwrap();
+        crl.verify_signature_with(&AnyPublicKey::RsaPss(
+            key.public_key().clone(),
+            PssRestriction::Unrestricted,
+        ))
+        .unwrap();
+        // A key restricted to another digest refuses it.
+        let other = if hash == straumr_crypto::hash::HashId::Sha512 {
+            straumr_crypto::hash::HashId::Sha256
+        } else {
+            straumr_crypto::hash::HashId::Sha512
+        };
+        assert_eq!(
+            crl.verify_signature_with(&AnyPublicKey::RsaPss(
+                key.public_key().clone(),
+                PssRestriction::for_hash(other),
+            ))
+            .err(),
+            Some(Error::UnsupportedAlgorithm)
+        );
+        assert!(crl.contains_serial(&SerialNumber::from_magnitude(&[0x01])));
+        // Two-phase: the same identifier, an external PSS signature.
+        let prepared = build().prepare(alg_id).unwrap();
+        let sig = signer.sign(prepared.tbs()).unwrap();
+        let two_phase = prepared.finish(&sig).unwrap();
+        assert_eq!(two_phase.to_der(), crl.to_der());
+        two_phase.verify_signature_with(&rsa_form).unwrap();
+        let mut der = crl.to_der().to_vec();
+        let i = der.len() / 2;
+        der[i] ^= 0x01;
+        if let Ok(bad) = CertificateRevocationList::from_der(der) {
+            assert!(bad.verify_signature_with(&rsa_form).is_err());
+        }
+    }
+}
+
+#[test]
+fn two_phase_external_signing_matches_one_shot() {
+    let key = rsa_a();
+    let signer = CertSigner::Rsa(&key);
+    let dn = issuer_dn();
+    let build = || {
+        let mut b = CrlBuilder::new(
+            &dn,
+            Time::utc(2026, 1, 1, 0, 0, 0),
+            Time::utc(2026, 12, 31, 0, 0, 0),
+        )
+        .unwrap();
+        b.revoke(
+            SerialNumber::from_magnitude(&[0x01]),
+            Time::utc(2026, 2, 1, 0, 0, 0),
+            Some(CrlReason::KeyCompromise),
+        );
+        b
+    };
+
+    // One-shot, in-process signing.
+    let one_shot = build().sign(&signer).unwrap();
+
+    // Two-phase: the "HSM" is the same in-process key, but invoked only on
+    // the prepared TBS bytes - no key was handed to the builder.
+    let prepared = build()
+        .prepare(SignatureAlgId::RsaPkcs1(
+            straumr_crypto::hash::HashId::Sha256,
+        ))
+        .unwrap();
+    let sig = signer.sign(prepared.tbs()).unwrap();
+    let two_phase = prepared.finish(&sig).unwrap();
+
+    // RSA PKCS#1 v1.5 is deterministic, so the two paths are byte-identical.
+    assert_eq!(one_shot.to_der(), two_phase.to_der());
+    // And the externally assembled CRL verifies against the issuer key.
+    two_phase
+        .verify_signature_with(&signer.public_key())
+        .unwrap();
+}
+
+#[test]
+fn verify_signature_rejects_wrong_key() {
+    let key_a = rsa_a();
+    let key_b = rsa_b();
+    let signer = CertSigner::Rsa(&key_a);
+    let dn = issuer_dn();
+    let b = CrlBuilder::new(
+        &dn,
+        Time::utc(2026, 1, 1, 0, 0, 0),
+        Time::utc(2099, 1, 1, 0, 0, 0),
+    )
+    .unwrap();
+    let crl = b.sign(&signer).unwrap();
+
+    // Signed by A; verifies under A, rejects under B.
+    crl.verify_signature_with(&CertSigner::Rsa(&key_a).public_key())
+        .unwrap();
+    assert!(
+        crl.verify_signature_with(&CertSigner::Rsa(&key_b).public_key())
+            .is_err()
+    );
+}
+
+/// What the policy does not permit is not checked, and says so. Whoever signed is another
+/// question.
+#[test]
+fn a_policy_refuses_before_the_signature_is_checked() {
+    use crate::signature_registry::AlgorithmId;
+    let (key_a, key_b) = (rsa_a(), rsa_b());
+    let keys = [&key_a, &key_b].map(|key| CertSigner::Rsa(key).public_key());
+    let from = Time::utc(2026, 1, 1, 0, 0, 0);
+    let crl = CrlBuilder::new(&issuer_dn(), from, Time::utc(2099, 1, 1, 0, 0, 0))
+        .unwrap()
+        .sign(&CertSigner::Rsa(&key_a))
+        .unwrap();
+    let modern = SignaturePolicy::modern();
+    crl.verify_signature_with_policy(&keys[0], &modern).unwrap();
+    let not_by_it = crl.verify_signature_with_policy(&keys[1], &modern);
+    assert!(matches!(not_by_it, Err(Error::Rsa(_))), "{not_by_it:?}");
+    for (policy, refusal) in [
+        (
+            SignaturePolicy::empty().permit(AlgorithmId::EcdsaP384Sha384),
+            Error::DisallowedAlgorithm,
+        ),
+        (modern.with_min_rsa_bits(4096), Error::DisallowedKey),
+    ] {
+        for key in &keys {
+            assert_eq!(crl.verify_signature_with_policy(key, &policy), Err(refusal));
+        }
+    }
+}
+
+#[test]
+fn verify_signature_rejects_tampered_byte() {
+    let key = rsa_a();
+    let signer = CertSigner::Rsa(&key);
+    let dn = issuer_dn();
+    let mut b = CrlBuilder::new(
+        &dn,
+        Time::utc(2026, 1, 1, 0, 0, 0),
+        Time::utc(2099, 1, 1, 0, 0, 0),
+    )
+    .unwrap();
+    b.revoke(
+        SerialNumber::from_magnitude(&[0x05]),
+        Time::utc(2026, 1, 2, 0, 0, 0),
+        None,
+    );
+    let crl = b.sign(&signer).unwrap();
+
+    let mut der = crl.to_der().to_vec();
+    // Flip a byte of the issuer name's text inside the TBS.
+    let name = dn.to_der();
+    let start = der
+        .windows(name.len())
+        .position(|w| w == name.as_slice())
+        .unwrap();
+    der[start + name.len() - 1] ^= 1;
+    let bad = CertificateRevocationList::from_der(der).unwrap();
+    assert!(bad.verify_signature_with(&signer.public_key()).is_err());
+
+    // The unmodified CRL still verifies.
+    crl.verify_signature_with(&signer.public_key()).unwrap();
+    let _ = validity(); // keep the helper used.
+}
+
+#[test]
+fn rejects_inner_outer_algid_mismatch() {
+    // Construct a CRL whose outer signatureAlgorithm differs from the
+    // inner one (RFC 5280 §5.1.1.2 forbids this). The signature itself
+    // is over the TBS bytes (with the inner algid), so the *signature*
+    // would technically verify - but there never is such a CRL.
+    let key = rsa_a();
+    let signer = CertSigner::Rsa(&key);
+    let dn = issuer_dn();
+
+    // Build a TBS with inner = ECDSA-SHA256 (any non-RSA algid will do).
+    // We can't actually *sign* with ECDSA-SHA256 using an RSA key, so we
+    // sign with the matching RSA algid for the wire encoding and then
+    // splice the outer to a different OID.
+    let inner_algid = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
+    let tbs = encode_tbs_cert_list(
+        &dn.to_der(),
+        &Time::utc(2026, 1, 1, 0, 0, 0),
+        None,
+        &[],
+        None,
+        &inner_algid,
+    )
+    .unwrap();
+    let sig = signer.sign(&tbs).unwrap();
+    // Outer = sha1WithRSAEncryption (different OID than inner).
+    let outer_algid = algorithm_identifier(algorithm_oid::SHA1_WITH_RSA, true);
+    let der = encode_sequence(&[tbs, outer_algid, encode_bit_string(&sig)].concat());
+    assert_eq!(
+        CertificateRevocationList::from_der(der),
+        Err(CrlError::AlgorithmMismatch)
+    );
+}
+
+/// The builder cannot make the CRL the parser refuses: a serial listed
+/// twice, also when only its magnitude repeats, fails before signing.
+#[test]
+fn builder_refuses_a_serial_listed_twice() {
+    let key = rsa_a();
+    let at = Time::utc(2026, 1, 2, 0, 0, 0);
+    for second in [&[0x05][..], &[0x00, 0x05]] {
+        let mut b = CrlBuilder::new(
+            &issuer_dn(),
+            Time::utc(2026, 1, 1, 0, 0, 0),
+            Time::utc(2099, 1, 1, 0, 0, 0),
+        )
+        .unwrap();
+        b.revoke(SerialNumber::from_magnitude(&[0x05]), at, None)
+            .revoke(SerialNumber::from_magnitude(second), at, None);
+        assert!(matches!(
+            b.sign(&CertSigner::Rsa(&key)),
+            Err(CrlError::Invalid(Error::Malformed(
+                Fault::CrlDuplicateSerial
+            )))
+        ));
+    }
+    let mut b = CrlBuilder::new(
+        &issuer_dn(),
+        Time::utc(2026, 1, 1, 0, 0, 0),
+        Time::utc(2099, 1, 1, 0, 0, 0),
+    )
+    .unwrap();
+    b.revoke(SerialNumber::from_magnitude(&[0x05]), at, None)
+        .revoke(SerialNumber::from_magnitude(&[0x00, 0x05]), at, None);
+    assert!(matches!(
+        b.prepare(SignatureAlgId::RsaPkcs1(
+            straumr_crypto::hash::HashId::Sha256
+        ))
+        .map(drop),
+        Err(Error::Malformed(Fault::CrlDuplicateSerial))
+    ));
+}
+
+/// A CRL as a peer may send it, unsigned (nothing here verifies), with
+/// these INTEGER bodies as its serials, in this order.
+fn wire_crl(serials: &[&[u8]]) -> Vec<u8> {
+    let algid = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
+    let rdate = Time::utc(2026, 1, 2, 0, 0, 0)
+        .to_der_choice(TimeField::Time)
+        .unwrap();
+    let mut list = Vec::new();
+    for body in serials {
+        let entry = [encode_tlv(0x02, body), rdate.clone()].concat();
+        list.extend_from_slice(&encode_sequence(&entry));
+    }
+    let mut tbs = Vec::new();
+    tbs.extend_from_slice(&encode_integer(&[1]));
+    tbs.extend_from_slice(&algid);
+    tbs.extend_from_slice(&issuer_dn().to_der());
+    tbs.extend_from_slice(
+        &Time::utc(2026, 1, 1, 0, 0, 0)
+            .to_der_choice(TimeField::Time)
+            .unwrap(),
+    );
+    tbs.extend_from_slice(&encode_sequence(&list));
+    let tbs = encode_sequence(&tbs);
+    encode_sequence(&[tbs, algid, encode_bit_string(&[0])].concat())
+}
+
+/// Lookups against a list of mixed widths in no particular order, zero
+/// and a sign-padded serial among them: magnitude normalization, and the wire order `entries` keeps.
+#[test]
+fn lookups_over_an_unsorted_list() {
+    let wire: [&[u8]; 6] = [
+        &[0x00, 0x80],
+        &[0x05],
+        &[0x00],
+        &[0x01, 0x00],
+        &[0x7f],
+        &[0x04, 0xff],
+    ];
+    let crl = CertificateRevocationList::from_der(wire_crl(&wire)).unwrap();
+    let order: Vec<_> = crl
+        .entries()
+        .iter()
+        .map(|e| e.serial.magnitude().to_vec())
+        .collect();
+    let magnitudes: [&[u8]; 6] = [
+        &[0x80],
+        &[0x05],
+        &[0x00],
+        &[0x01, 0x00],
+        &[0x7f],
+        &[0x04, 0xff],
+    ];
+    assert_eq!(order, magnitudes.map(<[u8]>::to_vec));
+    for (query, listed) in [
+        (&[][..], true),
+        (&[0x00], true),
+        (&[0x00, 0x00], true),
+        (&[0x00, 0x00, 0x00], true),
+        (&[0x80], true),
+        (&[0x00, 0x80], true),
+        (&[0x00, 0x00, 0x80], true),
+        (&[0x7f], true),
+        (&[0x00, 0x7f], true),
+        (&[0x01], false),
+        (&[0x01, 0x00], true),
+        (&[0x01, 0x00, 0x00], false),
+        (&[0x04], false),
+        (&[0x04, 0xff], true),
+        (&[0x06], false),
+        (&[0xff], false),
+    ] {
+        assert_eq!(
+            crl.contains_serial(&SerialNumber::from_magnitude(query)),
+            listed,
+            "{query:02x?}"
+        );
+    }
+    for magnitude in magnitudes {
+        assert!(crl.contains_serial(&SerialNumber::from_magnitude(magnitude)));
+    }
+    for absent in [&[0x01][..], &[0x81], &[0x01, 0x01], &[0x04, 0xfe]] {
+        assert!(!crl.contains_serial(&SerialNumber::from_magnitude(absent)));
+    }
+    assert!(crl.contains_serial(&SerialNumber::from_magnitude(&[])));
+}
+
+/// A serial number is the shortest INTEGER for it and not negative, however wide.
+#[test]
+fn a_received_serial_is_minimal_and_unsigned() {
+    let read = |body: &[u8]| CertificateRevocationList::from_der(wire_crl(&[body]));
+    let malformed = Error::Der(straumr_crypto::der::Error::Malformed);
+    for body in [&[][..], &[0x80], &[0xff, 0x7f], &[0, 0x7f], &[0, 0]] {
+        assert_eq!(read(body), Err(CrlError::Invalid(malformed)), "{body:02x?}");
+    }
+    for body in [&[0][..], &[0x7f], &[0, 0x80], &[0x7f; 40]] {
+        let serial = SerialNumber::from_magnitude(body);
+        assert!(read(body).unwrap().contains_serial(&serial), "{body:02x?}");
+    }
+}
+
+/// The same serial in two rows apart, as received: refused when made.
+#[test]
+fn a_received_serial_listed_twice_is_refused() {
+    let wire: [&[u8]; 4] = [&[0x05], &[0x01], &[0x00, 0x90], &[0x05]];
+    assert!(matches!(
+        CertificateRevocationList::from_der(wire_crl(&wire)),
+        Err(CrlError::Invalid(Error::Malformed(
+            Fault::CrlDuplicateSerial
+        )))
+    ));
+    let unique: [&[u8]; 3] = [&[0x05], &[0x01], &[0x00, 0x90]];
+    assert!(CertificateRevocationList::from_der(wire_crl(&unique)).is_ok());
+}
+
+#[test]
+fn rejects_unknown_version() {
+    // Forge a TBSCertList carrying version=99. RFC 5280 §5.1 only
+    // defines v1 (absent) and v2 (1); anything else is malformed.
+    let key = rsa_a();
+    let signer = CertSigner::Rsa(&key);
+    let dn = issuer_dn();
+    let algid = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
+
+    let mut body = Vec::new();
+    body.extend_from_slice(&encode_integer(&[99])); // bogus version
+    body.extend_from_slice(&algid);
+    body.extend_from_slice(&dn.to_der());
+    body.extend_from_slice(
+        &Time::utc(2026, 1, 1, 0, 0, 0)
+            .to_der_choice(TimeField::Time)
+            .unwrap(),
+    );
+    let tbs = encode_sequence(&body);
+    let sig = signer.sign(&tbs).unwrap();
+    let der = encode_sequence(&[tbs, algid, encode_bit_string(&sig)].concat());
+
+    // Fail closed at the boundary.
+    assert!(matches!(
+        CertificateRevocationList::from_der(der),
+        Err(CrlError::Invalid(Error::Malformed(Fault::CrlVersion)))
+    ));
+}
+
+#[test]
+fn rejects_unknown_revocation_reason() {
+    // Forge a CRL entry with reason ENUMERATED = 255 - outside the
+    // {0..=6, 8..=10} set defined by RFC 5280 §5.3.1.
+    let key = rsa_a();
+    let signer = CertSigner::Rsa(&key);
+    let dn = issuer_dn();
+    let algid = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
+
+    // Build a revoked-cert entry by hand.
+    let serial = encode_integer(&[0x07]);
+    let rdate = Time::utc(2026, 1, 2, 0, 0, 0)
+        .to_der_choice(TimeField::Time)
+        .unwrap();
+    let enumerated = encode_tlv(0x0a, &[0xff]);
+    let mut ext_body = encode_oid(oid::CRL_REASON_CODE);
+    ext_body.extend_from_slice(&encode_octet_string(&enumerated));
+    let ext = encode_sequence(&ext_body);
+    let exts = encode_sequence(&ext);
+    let mut entry = Vec::new();
+    entry.extend_from_slice(&serial);
+    entry.extend_from_slice(&rdate);
+    entry.extend_from_slice(&exts);
+    let revoked = encode_sequence(&entry);
+    let revoked_seq = encode_sequence(&revoked);
+
+    let mut tbs_body = Vec::new();
+    tbs_body.extend_from_slice(&encode_integer(&[1]));
+    tbs_body.extend_from_slice(&algid);
+    tbs_body.extend_from_slice(&dn.to_der());
+    tbs_body.extend_from_slice(
+        &Time::utc(2026, 1, 1, 0, 0, 0)
+            .to_der_choice(TimeField::Time)
+            .unwrap(),
+    );
+    tbs_body.extend_from_slice(&revoked_seq);
+    let tbs = encode_sequence(&tbs_body);
+    let sig = signer.sign(&tbs).unwrap();
+    let der = encode_sequence(&[tbs, algid, encode_bit_string(&sig)].concat());
+
+    // Refused when the CRL is made: the entries are checked there.
+    assert!(matches!(
+        CertificateRevocationList::from_der(der),
+        Err(CrlError::Invalid(Error::Malformed(Fault::RevocationReason)))
+    ));
+}
+
+/// `entries()` used to be last-write-wins on a repeated `cRLReason`
+/// and never called `finish()` on the entry or extension SEQUENCEs - a
+/// parser differential on a *signed* object, and inconsistent with the
+/// strict duplicate rejection in the top-level block. Two implementations
+/// must not disagree on the revocation reason carried by the same DER.
+#[test]
+fn rejects_duplicate_crl_entry_extension() {
+    let key = rsa_a();
+    let signer = CertSigner::Rsa(&key);
+    let dn = issuer_dn();
+    let algid = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
+
+    // One entry carrying cRLReason TWICE: keyCompromise then unspecified.
+    let reason_ext = |code: u8| {
+        let mut body = encode_oid(oid::CRL_REASON_CODE);
+        body.extend_from_slice(&encode_octet_string(&encode_tlv(0x0a, &[code])));
+        encode_sequence(&body)
+    };
+    let exts = encode_sequence(&[reason_ext(1), reason_ext(0)].concat());
+    let mut entry = encode_integer(&[0x07]);
+    entry.extend_from_slice(
+        &Time::utc(2026, 1, 2, 0, 0, 0)
+            .to_der_choice(TimeField::Time)
+            .unwrap(),
+    );
+    entry.extend_from_slice(&exts);
+    let revoked_seq = encode_sequence(&encode_sequence(&entry));
+
+    let mut tbs_body = encode_integer(&[1]);
+    tbs_body.extend_from_slice(&algid);
+    tbs_body.extend_from_slice(&dn.to_der());
+    tbs_body.extend_from_slice(
+        &Time::utc(2026, 1, 1, 0, 0, 0)
+            .to_der_choice(TimeField::Time)
+            .unwrap(),
+    );
+    tbs_body.extend_from_slice(&revoked_seq);
+    let tbs = encode_sequence(&tbs_body);
+    let sig = signer.sign(&tbs).unwrap();
+    let der = encode_sequence(&[tbs, algid, encode_bit_string(&sig)].concat());
+
+    // Refused when the CRL is made: the entries are checked there.
+    assert!(matches!(
+        CertificateRevocationList::from_der(der),
+        Err(CrlError::Invalid(Error::Malformed(Fault::Extensions(
+            ExtensionsField::CrlEntry,
+            ExtensionsRule::Duplicate
+        ))))
+    ));
+}
+
+/// Encodes one `Extension ::= SEQUENCE { OID, critical?, OCTET STRING }`.
+fn ext(oid_arcs: Oid<'_>, critical: bool, value: &[u8]) -> Vec<u8> {
+    let mut body = encode_oid(oid_arcs);
+    if critical {
+        body.extend_from_slice(&encode_tlv(0x01, &[0xff])); // BOOLEAN TRUE
+    }
+    body.extend_from_slice(&encode_octet_string(value));
+    encode_sequence(&body)
+}
+
+/// Signs a `TBSCertList` carrying a top-level `crlExtensions [0]` built from
+/// the concatenated `exts`, returning the full CRL DER (unparsed).
+fn crl_der_with_extensions(exts: &[u8]) -> Vec<u8> {
+    crl_der_with_splices(&[], exts, &[])
+}
+
+/// [`crl_der_with_extensions`] with `before` spliced in after
+/// `thisUpdate` (ahead of `crlExtensions`) and `after` appended at the
+/// end of the `TBSCertList`. An empty `exts` omits `crlExtensions`.
+fn crl_der_with_splices(before: &[u8], exts: &[u8], after: &[u8]) -> Vec<u8> {
+    let key = rsa_a();
+    let signer = CertSigner::Rsa(&key);
+    let dn = issuer_dn();
+    let algid = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
+    let mut tbs_body = Vec::new();
+    tbs_body.extend_from_slice(&encode_integer(&[1]));
+    tbs_body.extend_from_slice(&algid);
+    tbs_body.extend_from_slice(&dn.to_der());
+    tbs_body.extend_from_slice(
+        &Time::utc(2026, 1, 1, 0, 0, 0)
+            .to_der_choice(TimeField::Time)
+            .unwrap(),
+    );
+    tbs_body.extend_from_slice(before);
+    if !exts.is_empty() {
+        // crlExtensions [0] EXPLICIT Extensions.
+        let extensions = encode_sequence(exts);
+        tbs_body.extend_from_slice(&encode_tlv(tag::context(0), &extensions));
+    }
+    tbs_body.extend_from_slice(after);
+    let tbs = encode_sequence(&tbs_body);
+    let sig = signer.sign(&tbs).unwrap();
+    encode_sequence(&[tbs, algid, encode_bit_string(&sig)].concat())
+}
+
+/// Regression: the reader treated any tag other than `[0]`
+/// after the revoked list as "no extensions" and never checked that
+/// TBSCertList ended. A `[4] NULL` spliced in before `[0]` hid every CRL
+/// extension - here an unrecognized *critical* one, which must fail
+/// closed - and junk after `[0]` was accepted. Both must be rejected.
+#[test]
+fn tbs_cert_list_is_parsed_to_the_end() {
+    let critical_unknown = ext(straumr_crypto::oid!(2, 5, 29, 99), true, &[0x05, 0x00]);
+    let benign = ext(straumr_crypto::oid!(2, 5, 29, 98), false, &[0x05, 0x00]);
+    let stray = [0xA4u8, 0x02, 0x05, 0x00];
+    let junk = [0x05u8, 0x00];
+
+    // Baselines: the splice helper itself produces acceptable CRLs.
+    CertificateRevocationList::from_der(crl_der_with_splices(&[], &benign, &[])).unwrap();
+    CertificateRevocationList::from_der(crl_der_with_splices(&[], &[], &[])).unwrap();
+    assert_eq!(
+        CertificateRevocationList::from_der(crl_der_with_splices(&[], &critical_unknown, &[])),
+        Err(CrlError::UnsupportedExtension(
+            straumr_crypto::oid!(2, 5, 29, 99).into()
+        ))
+    );
+
+    for (before, exts, after, what) in [
+        (
+            &stray[..],
+            &critical_unknown[..],
+            &[][..],
+            "[4] hiding a critical ext",
+        ),
+        (&stray[..], &benign[..], &[][..], "[4] before [0]"),
+        (&[][..], &benign[..], &junk[..], "junk after [0]"),
+        (&[][..], &benign[..], &stray[..], "[4] after [0]"),
+        (&stray[..], &[][..], &[][..], "[4] with no [0]"),
+        (&junk[..], &[][..], &[][..], "junk with no [0]"),
+    ] {
+        // `Malformed` for an unexpected element where `[0]` belongs, the
+        // DER layer's `TrailingData` for bytes after it.
+        assert!(
+            matches!(
+                CertificateRevocationList::from_der(crl_der_with_splices(before, exts, after)),
+                Err(CrlError::Invalid(
+                    Error::Malformed(Fault::Extensions(
+                        ExtensionsField::Crl,
+                        ExtensionsRule::Unexpected
+                    )) | Error::Der(straumr_crypto::der::Error::TrailingData)
+                ))
+            ),
+            "{what}"
+        );
+    }
+}
+
+#[test]
+fn rejects_unknown_critical_crl_extension() {
+    // A bogus critical top-level extension (OID 2.5.29.99) must cause the
+    // CRL to be rejected at parse time (RFC 5280 §5.2 fail-closed).
+    let der = crl_der_with_extensions(&ext(
+        straumr_crypto::oid!(2, 5, 29, 99),
+        true,
+        &[0x05, 0x00],
+    ));
+    assert_eq!(
+        CertificateRevocationList::from_der(der),
+        Err(CrlError::UnsupportedExtension(
+            straumr_crypto::oid!(2, 5, 29, 99).into()
+        ))
+    );
+}
+
+#[test]
+fn rejects_delta_crl_indicator() {
+    // deltaCRLIndicator (2.5.29.27) marks an unsupported delta CRL.
+    let base_crl_number = encode_integer(&[0x01]);
+    let der = crl_der_with_extensions(&ext(
+        straumr_crypto::oid!(2, 5, 29, 27),
+        true,
+        &base_crl_number,
+    ));
+    assert_eq!(
+        CertificateRevocationList::from_der(der),
+        Err(CrlError::UnsupportedExtension(
+            oid::DELTA_CRL_INDICATOR.into()
+        ))
+    );
+}
+
+#[test]
+fn rejects_critical_issuing_distribution_point() {
+    // A critical IDP narrows scope in ways we don't evaluate → fail closed.
+    let idp = encode_sequence(&[]); // empty IssuingDistributionPoint SEQUENCE
+    let der = crl_der_with_extensions(&ext(straumr_crypto::oid!(2, 5, 29, 28), true, &idp));
+    assert_eq!(
+        CertificateRevocationList::from_der(der),
+        Err(CrlError::UnsupportedExtension(
+            oid::ISSUING_DISTRIBUTION_POINT.into()
+        ))
+    );
+}
+
+/// A **non-critical** IDP is just as scope-narrowing as a critical
+/// one. A CRL scoped `onlyContainsCACerts` legitimately omits revoked
+/// end-entity serials; treating it as authoritative for everything its
+/// issuer signed turns that absence into "not revoked" - an
+/// under-revocation the operator believed they had covered.
+#[test]
+fn rejects_noncritical_issuing_distribution_point() {
+    // IssuingDistributionPoint { onlyContainsCACerts [2] BOOLEAN TRUE }.
+    let idp = encode_sequence(&encode_tlv(tag::context(2), &[0xff]));
+    let der = crl_der_with_extensions(&ext(straumr_crypto::oid!(2, 5, 29, 28), false, &idp));
+    assert_eq!(
+        CertificateRevocationList::from_der(der),
+        Err(CrlError::UnsupportedExtension(
+            oid::ISSUING_DISTRIBUTION_POINT.into()
+        ))
+    );
+}
+
+fn with_entry_extension(ext: &[u8]) -> Result<CertificateRevocationList, CrlError> {
+    let algid = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
+    let date = |month| {
+        Time::utc(2026, month, 1, 0, 0, 0)
+            .to_der_choice(TimeField::Time)
+            .unwrap()
+    };
+    let entry = [encode_integer(&[7]), date(2), encode_sequence(ext)].concat();
+    let tbs = [
+        encode_integer(&[1]),
+        algid.clone(),
+        issuer_dn().to_der(),
+        date(1),
+        encode_sequence(&encode_sequence(&entry)),
+    ]
+    .concat();
+    let crl = [encode_sequence(&tbs), algid, encode_bit_string(&[0])].concat();
+    CertificateRevocationList::from_der(encode_sequence(&crl))
+}
+
+/// Each date and the issuer by its own name, in what is read and in what is written.
+#[test]
+fn a_broken_field_of_a_crl_is_named() {
+    use TimeField::{NextUpdate, RevocationDate, ThisUpdate};
+    let algid = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
+    let good = Time::utc(2026, 1, 1, 0, 0, 0)
+        .to_der_choice(TimeField::Time)
+        .unwrap();
+    let bad = encode_tlv(tag::UTC_TIME, b"261301000000Z");
+    let read = |issuer: &DistinguishedName, broken: Option<TimeField>| {
+        let date = |field| if broken == Some(field) { &bad } else { &good };
+        let entry = [encode_integer(&[7]), date(RevocationDate).clone()].concat();
+        let tbs = [
+            encode_integer(&[1]),
+            algid.clone(),
+            issuer.to_der(),
+            date(ThisUpdate).clone(),
+            date(NextUpdate).clone(),
+            encode_sequence(&encode_sequence(&entry)),
+        ];
+        let tbs = encode_sequence(&tbs.concat());
+        let crl = [tbs, algid.clone(), encode_bit_string(&[0])].concat();
+        CertificateRevocationList::from_der(encode_sequence(&crl)).map(drop)
+    };
+    assert_eq!(read(&issuer_dn(), None), Ok(()));
+    for (issuer, rule) in [
+        (DistinguishedName::new(), NameRule::Empty),
+        (DistinguishedName::common_name("\n"), NameRule::Control),
+    ] {
+        let refused = CrlError::Issuer(NameField::Issuer.breaks(rule));
+        assert_eq!(read(&issuer, None), Err(refused));
+    }
+
+    let from = Time::from_unix(0);
+    let late = Time::from_unix(Time::LAST_UTC_SECOND + 1);
+    let write = |this_update, next_update, date| {
+        let mut list = CrlBuilder::new(&issuer_dn(), this_update, next_update).unwrap();
+        list.revoke(SerialNumber::from_magnitude(&[7]), date, None);
+        list.prepare(SignatureAlgId::RsaPkcs1(
+            straumr_crypto::hash::HashId::Sha256,
+        ))
+        .err()
+    };
+    assert_eq!(write(from, from, from), None);
+    for (field, written) in [
+        (ThisUpdate, write(late, late, from)),
+        (NextUpdate, write(from, late, from)),
+        (RevocationDate, write(from, from, late)),
+    ] {
+        let month = field.breaks(TimeRule::Month);
+        assert_eq!(
+            read(&issuer_dn(), Some(field)),
+            Err(CrlError::Invalid(month))
+        );
+        assert_eq!(written, Some(field.breaks(TimeRule::Year)));
+    }
+}
+
+#[test]
+fn removal_belongs_only_in_a_delta_crl() {
+    let removal = CrlReason::RemoveFromCRL;
+    assert_eq!(
+        with_entry_extension(&crl_reason_extension(removal).to_der()),
+        Err(CrlError::Invalid(Error::Malformed(Fault::RemoveFromCrl)))
+    );
+    let hold = CrlReason::CertificateHold;
+    let crl = with_entry_extension(&crl_reason_extension(hold).to_der()).unwrap();
+    assert_eq!(crl.entries()[0].reason, Some(hold));
+
+    let at = Time::utc(2026, 1, 1, 0, 0, 0);
+    let mut builder = CrlBuilder::new(&issuer_dn(), at, Time::utc(2099, 1, 1, 0, 0, 0)).unwrap();
+    builder.revoke(SerialNumber::from_magnitude(&[7]), at, Some(removal));
+    assert!(matches!(
+        builder.prepare(SignatureAlgId::RsaPkcs1(
+            straumr_crypto::hash::HashId::Sha256
+        )),
+        Err(Error::Malformed(Fault::RemoveFromCrl))
+    ));
+}
+
+/// An entry's extension is refused as an entry's, with its identifier,
+/// and the reason never speaks of an algorithm.
+#[test]
+fn unsupported_entry_extensions_say_where_and_which() {
+    for (id, critical) in [
+        (straumr_crypto::oid!(2, 5, 29, 99), true),
+        (oid::CERTIFICATE_ISSUER, true),
+        (oid::CERTIFICATE_ISSUER, false),
+    ] {
+        let error = with_entry_extension(&ext(id, critical, &[0x05, 0x00])).unwrap_err();
+        let CrlError::UnsupportedEntryExtension(extension) = &error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(extension.oid(), id);
+        assert_eq!(alloc::format!("{error}"), "unsupported CRL entry extension");
+    }
+    for ignored in [straumr_crypto::oid!(2, 5, 29, 99), oid::INVALIDITY_DATE] {
+        with_entry_extension(&ext(ignored, false, &[0x05, 0x00])).unwrap();
+    }
+}
+
+/// RFC 5280 §§5.3.1 and 5.3.2 have both as non-critical, as §5.2 has the number of the
+/// list and the identifier of its key.
+#[test]
+fn what_is_known_and_never_critical_is_refused_as_critical() {
+    let reason = crl_reason_extension(CrlReason::KeyCompromise).value;
+    let date = Time::utc(2026, 1, 1, 0, 0, 0)
+        .to_generalized_time(TimeField::Time)
+        .unwrap();
+    for (id, value, fault) in [
+        (oid::CRL_REASON_CODE, reason, Fault::CriticalReason),
+        (oid::INVALIDITY_DATE, date, Fault::CriticalInvalidityDate),
+    ] {
+        with_entry_extension(&ext(id, false, &value)).unwrap();
+        assert_eq!(
+            with_entry_extension(&ext(id, true, &value)),
+            Err(CrlError::Invalid(Error::Malformed(fault)))
+        );
+    }
+    let key = encode_sequence(&[]);
+    let of = |critical| {
+        let extension = ext(oid::AUTHORITY_KEY_IDENTIFIER, critical, &key);
+        CertificateRevocationList::from_der(crl_der_with_extensions(&extension))
+    };
+    of(false).unwrap();
+    assert_eq!(
+        of(true),
+        Err(CrlError::Invalid(Error::Malformed(
+            Fault::CriticalAuthorityKeyIdentifier
+        )))
+    );
+}
+
+#[test]
+fn extensions_with_identifiers_of_any_size() {
+    for id in oid::of_any_size() {
+        let of = |critical| ext(id.as_oid(), critical, &[0x05, 0x00]);
+        CertificateRevocationList::from_der(crl_der_with_extensions(&of(false))).unwrap();
+        with_entry_extension(&of(false)).unwrap();
+        let refused = UnsupportedExtension::from(id.as_oid());
+        assert_eq!(
+            CertificateRevocationList::from_der(crl_der_with_extensions(&of(true))),
+            Err(CrlError::UnsupportedExtension(refused.clone()))
+        );
+        assert_eq!(
+            with_entry_extension(&of(true)),
+            Err(CrlError::UnsupportedEntryExtension(refused))
+        );
+        let twice = [of(false), of(false)].concat();
+        assert!(CertificateRevocationList::from_der(crl_der_with_extensions(&twice)).is_err());
+    }
+}
+
+#[test]
+fn accepts_known_noncritical_crl_extensions() {
+    // cRLNumber (2.5.29.20) + authorityKeyIdentifier (2.5.29.35), both
+    // non-critical, are recognized and accepted.
+    let crl_number = ext(
+        straumr_crypto::oid!(2, 5, 29, 20),
+        false,
+        &encode_integer(&[0x2a]),
+    );
+    let aki = ext(
+        straumr_crypto::oid!(2, 5, 29, 35),
+        false,
+        &encode_sequence(&[]),
+    );
+    let der = crl_der_with_extensions(&[crl_number, aki].concat());
+    let crl = CertificateRevocationList::from_der(der).expect("known exts accepted");
+    // And the parsed CRL still behaves normally.
+    assert!(crl.entries().is_empty());
+    assert_eq!(crl.crl_number().unwrap(), Some(&CrlNumber::from(0x2a)));
+}
+
+#[test]
+fn wide_numbers_and_external_serials() {
+    let key = rsa_a();
+    let signer = CertSigner::Rsa(&key);
+    let make = || CrlBuilder::new(&issuer_dn(), Time::from_unix(1), Time::from_unix(100)).unwrap();
+    let number = CrlNumber::from_magnitude(&[0xff; 19]);
+    let next = number.successor();
+    assert!(next > number);
+    assert_eq!(next.magnitude(), &[&[1][..], &[0; 19]].concat());
+    let serial = SerialNumber::from_magnitude(&[0xff; 21]);
+    let mut builder = make();
+    builder
+        .crl_number(next.clone())
+        .revoke(serial.clone(), Time::from_unix(1), None);
+    let list = builder.sign(&signer).unwrap();
+    assert_eq!(list.crl_number(), Ok(Some(&next)));
+    assert!(list.contains_serial(&serial));
+    assert_eq!(list.entries()[0].serial, serial);
+    let wide = CrlNumber::from_magnitude(&[0xff; 20]).successor();
+    assert_eq!(wide.magnitude(), &[&[1][..], &[0; 20]].concat());
+    assert_eq!(
+        read_number(&encode_integer(wide.magnitude())),
+        Ok(wide.clone())
+    );
+    for n in [CrlNumber::from_magnitude(&[0x80; 20]), wide] {
+        let mut b = make();
+        b.crl_number(n);
+        assert!(matches!(
+            b.prepare(SignatureAlgId::RsaPkcs1(
+                straumr_crypto::hash::HashId::Sha256
+            )),
+            Err(Error::Malformed(Fault::CrlNumberTooWide))
+        ));
+    }
+}
+
+/// `CrlBuilder::crl_number` emits a non-critical `cRLNumber`
+/// (RFC 5280 §5.2.3) that survives sign → parse → verify, alongside the
+/// revoked entries; a CRL built without a call carries 1.
+#[test]
+fn builder_emits_crl_number() {
+    let key = rsa_a();
+    let signer = CertSigner::Rsa(&key);
+    let dn = issuer_dn();
+    for (number, magnitude) in [
+        (0u64, alloc::vec![0x00u8]),
+        (0x2a, alloc::vec![0x2a]),
+        (0x80, alloc::vec![0x80]),
+        (0x1_0000, alloc::vec![0x01, 0x00, 0x00]),
+        (u64::MAX, alloc::vec![0xff; 8]),
+    ] {
+        let mut b = CrlBuilder::new(
+            &dn,
+            Time::utc(2026, 1, 1, 0, 0, 0),
+            Time::utc(2026, 12, 31, 0, 0, 0),
+        )
+        .unwrap();
+        b.crl_number(number.into());
+        b.revoke(
+            SerialNumber::from_magnitude(&[0x07]),
+            Time::utc(2026, 2, 1, 0, 0, 0),
+            None,
+        );
+        let crl = b.sign(&signer).unwrap();
+        // Re-parse from DER and verify.
+        let parsed = CertificateRevocationList::from_der(crl.to_der().to_vec()).unwrap();
+        parsed.verify_signature_with(&signer.public_key()).unwrap();
+        assert_eq!(parsed.crl_number().unwrap().unwrap().magnitude(), magnitude);
+        assert!(parsed.contains_serial(&SerialNumber::from_magnitude(&[0x07])));
+        assert_eq!(parsed.entries().len(), 1);
+    }
+
+    // The two-phase path carries it too, and a later call replaces the
+    // earlier value.
+    let mut b = CrlBuilder::new(
+        &dn,
+        Time::utc(2026, 1, 1, 0, 0, 0),
+        Time::utc(2099, 1, 1, 0, 0, 0),
+    )
+    .unwrap();
+    b.crl_number(1.into()).crl_number(5.into());
+    let prepared = b
+        .prepare(SignatureAlgId::RsaPkcs1(
+            straumr_crypto::hash::HashId::Sha256,
+        ))
+        .unwrap();
+    let sig = signer.sign(prepared.tbs()).unwrap();
+    let crl = prepared.finish(&sig).unwrap();
+    let parsed = CertificateRevocationList::from_der(crl.to_der().to_vec()).unwrap();
+    assert_eq!(parsed.crl_number().unwrap(), Some(&CrlNumber::from(0x05)));
+
+    // No number set → the builder's conformant default of 1.
+    let crl = CrlBuilder::new(
+        &dn,
+        Time::utc(2026, 1, 1, 0, 0, 0),
+        Time::utc(2099, 1, 1, 0, 0, 0),
+    )
+    .unwrap()
+    .sign(&signer)
+    .unwrap();
+    assert_eq!(crl.crl_number().unwrap(), Some(&CrlNumber::from(0x01)));
+}
+
+#[test]
+fn rejects_critical_crl_number() {
+    // cRLNumber MUST be non-critical (RFC 5280 §5.2.3): a critical instance
+    // is malformed.
+    let der = crl_der_with_extensions(&ext(
+        straumr_crypto::oid!(2, 5, 29, 20),
+        true,
+        &encode_integer(&[0x01]),
+    ));
+    assert!(matches!(
+        CertificateRevocationList::from_der(der),
+        Err(CrlError::Invalid(Error::Malformed(
+            Fault::CriticalCrlNumber
+        )))
+    ));
+}
+
+#[test]
+fn empty_crl_has_no_entries() {
+    let key = rsa_a();
+    let signer = CertSigner::Rsa(&key);
+    let dn = issuer_dn();
+    let until = Time::utc(2099, 1, 1, 0, 0, 0);
+    let b = || CrlBuilder::new(&dn, Time::utc(2026, 1, 1, 0, 0, 0), until).unwrap();
+    for (b, next) in [(b(), Some(until)), (b().undated(), None)] {
+        let crl = b.sign(&signer).unwrap();
+        assert!(crl.entries().is_empty());
+        assert!(!crl.contains_serial(&SerialNumber::from_magnitude(&[0x42])));
+        assert_eq!(crl.next_update(), next);
+    }
+}
+
+/// A list that ends before it begins is never current, so it says nothing. One that
+/// ends as it begins is, once.
+#[test]
+fn a_crl_does_not_end_before_it_begins() {
+    let begins = Time::utc(2026, 1, 1, 0, 0, 0);
+    for (ends, expected) in [
+        (
+            Time::utc(2025, 12, 31, 23, 59, 59),
+            Err(Error::Malformed(Fault::CrlWindow)),
+        ),
+        (begins, Ok(())),
+    ] {
+        let built = CrlBuilder::new(&issuer_dn(), begins, ends);
+        assert_eq!(built.map(drop), expected);
+        let next = ends.to_der_choice(TimeField::Time).unwrap();
+        let read = CertificateRevocationList::from_der(crl_der_with_splices(&next, &[], &[]));
+        assert_eq!(read.map(drop), expected.map_err(CrlError::Invalid));
+    }
+}
+
+#[test]
+fn a_crl_is_signed() {
+    let from = Time::utc(2026, 1, 1, 0, 0, 0);
+    let prepared = CrlBuilder::new(&issuer_dn(), from, from)
+        .unwrap()
+        .prepare(SignatureAlgId::RsaPkcs1(
+            straumr_crypto::hash::HashId::Sha256,
+        ))
+        .unwrap();
+    let (tbs, algorithm) = (prepared.tbs.clone(), prepared.algid.clone());
+    assert!(prepared.finish(&[]).is_err());
+    let unsigned = encode_sequence(&[tbs, algorithm, encode_bit_string(&[])].concat());
+    assert_eq!(
+        CertificateRevocationList::from_der(unsigned),
+        Err(CrlError::Invalid(Error::Malformed(Fault::EmptySignature)))
+    );
+}
+
+/// A list that nobody could read, or that is nobody's, is not begun.
+#[test]
+fn a_crl_has_an_issuer_that_can_be_read() {
+    let new = |issuer: &dyn ToName| {
+        CrlBuilder::new(
+            issuer,
+            Time::utc(2026, 1, 1, 0, 0, 0),
+            Time::utc(2099, 1, 1, 0, 0, 0),
+        )
+        .map(drop)
+    };
+    assert_eq!(new(&issuer_dn()), Ok(()));
+    assert_eq!(new(&issuer_dn().to_name().unwrap()), Ok(()));
+    assert_eq!(
+        new(&DistinguishedName::new()),
+        Err(Error::Malformed(Fault::Name(
+            NameField::Issuer,
+            NameRule::Empty
+        )))
+    );
+    assert_eq!(
+        new(&DistinguishedName::common_name("two\nlines")),
+        Err(Error::Malformed(Fault::Name(
+            NameField::Issuer,
+            NameRule::Control
+        )))
+    );
+    let blank = DistinguishedName::common_name(" ").to_der();
+    let blank = Name::from_der(&blank).unwrap();
+    assert_eq!(
+        new(&blank),
+        Err(Error::Malformed(Fault::Name(
+            NameField::Issuer,
+            NameRule::Blank
+        )))
+    );
+}

@@ -5,16 +5,28 @@ them. Only the owner publishes. Nothing here is done by an agent beyond step 3.
 
 ## Versions
 
-A crate asks for its siblings by a caret requirement, such
-as `0.0.1`, beside the path.
+A crate asks for its siblings by an exact requirement, such as `=0.0.1`, beside the path.
+The release check refuses any other in the workspace, in what Cargo makes of it, and in the
+packaged manifests. So no crate of the family is ever built against a sibling of another
+version, and none has to work with one.
 
 - As long as the version is 0.0.x, Cargo counts every version as breaking: `0.0.1` takes
   0.0.1 and nothing else. So crates of two versions never share their types, and a
   dependent has to raise its requirements on all of the family together. Any version may
   change the public API.
-- From 0.1.0 on a dependent can hold an older crate of the family with a newer one of the
-  same minor version, and that has to work. A change that breaks any public API, whether
-  or not a sibling uses it, is then a new minor version for all of them.
+- From 0.1.0 on a change that breaks what is public and visible in the documentation is a new
+  minor version for all of them. That goes for whatever a user reaches by a visible name or macro,
+  also where hidden code does the work or a visible name stands for a hidden item. No tool
+  compares the public API with that of the release before: see step 1 below.
+- What is `#[doc(hidden)]` is for the siblings, or for the expansion of a macro. Used
+  directly it promises nothing from one release to the next, a patch release included.
+- Releases that Cargo counts as incompatible can still be in one program side by side. Each
+  has its own types, its own observer and connection numbers in `straumr-diagnostics`, and its own state
+  of a thread in `straumr-time`.
+- The price is that the family is updated as a whole. Within one minor version, a requirement of
+  somebody else's on exactly one version of any of the crates holds the others there too. A crate
+  is out of reach for new lockfiles as soon as a sibling that it needs is yanked. And while a
+  release is only partly published, a crate can be taken as soon as all that it needs is there.
 - With every version, all requirements on siblings under `[workspace.dependencies]` go up
   together with `[workspace.package] version`.
 

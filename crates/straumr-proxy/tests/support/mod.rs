@@ -14,7 +14,7 @@ use std::{
 use straumr_proxy::{
     TlsPolicy,
     straumr_crypto::{
-        ec::{BoxedEcdsaPrivateKey, CurveId},
+        ec::{CurveId, EcdsaPrivateKey},
         rng::{EntropySource, OsRng, RngError},
     },
     straumr_tls::{
@@ -39,7 +39,7 @@ pub fn identity(alpn: &[&[u8]]) -> (ServerConfig, TlsPolicy) {
 }
 /// The same with the certificate itself.
 pub fn certified(alpn: &[&[u8]]) -> (ServerConfig, Certificate) {
-    let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
+    let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
     let cert = Certificate::self_signed_general(
         &CertSigner::Ecdsa(&key),
         &DistinguishedName::common_name("localhost"),

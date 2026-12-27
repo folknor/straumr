@@ -1,7 +1,7 @@
 //! Somebody with a name and a key that are the same in every run, the
 //! certificates they give each other, and an in-memory handshake.
 use straumr_crypto::{
-    ec::{BoxedEcdsaPrivateKey, CurveId},
+    ec::{CurveId, EcdsaPrivateKey},
     hash::{Sha256, sha256},
     mldsa::{ParameterSet, PrivateKey},
     rng::HmacDrbg,
@@ -40,7 +40,7 @@ impl Party {
     /// The name gives the key.
     pub fn p256(name: &str) -> Self {
         let mut rng = HmacDrbg::<Sha256>::new(name.as_bytes(), b"party", &[]).unwrap();
-        let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+        let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         Self::new(name, SigningKey::Ecdsa(key))
     }
 

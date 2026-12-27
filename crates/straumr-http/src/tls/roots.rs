@@ -9,12 +9,14 @@
 //! to fail, such as a directory whose server is gone, the last of them would run out of time
 //! and never hear why. So whoever comes while a load is under way has part in it, whatever
 //! comes of it.
-use crate::offload::{self, Later, Places};
+use crate::{
+    locks::RootsLock,
+    offload::{self, Later, Places},
+};
 use std::{
     io,
     sync::{Arc, LazyLock},
 };
-use straumr_base::Lock;
 use straumr_tls::{RootsError, tls::RootCertStore};
 
 /// How many loads there can be at a time in the process. Nothing ends one that hangs, and a
@@ -29,7 +31,7 @@ type Attempt = Later<Option<Result<RootCertStore, RootsError>>>;
 /// Shared by a policy and its clones, and by no other policy: one that is made after the
 /// roots have changed must not get what a load before that has read.
 pub(super) struct Configured {
-    current: Lock<Option<Arc<Attempt>>>,
+    current: RootsLock<Option<Arc<Attempt>>>,
     places: Arc<Places>,
 }
 
@@ -64,7 +66,7 @@ impl Drop for Claim {
 impl Configured {
     fn within(places: Arc<Places>) -> Self {
         Self {
-            current: Lock::default(),
+            current: RootsLock::default(),
             places,
         }
     }
@@ -79,8 +81,13 @@ impl Configured {
             return Turn::Join(Arc::clone(attempt));
         }
         let attempt = Arc::<Attempt>::default();
-        *current = Some(Arc::clone(&attempt));
-        Turn::Begin(Claim(Some(attempt)))
+        let before = current.replace(Arc::clone(&attempt));
+        // From here on somebody can wait for it, whatever becomes of this caller.
+        let claim = Claim(Some(attempt));
+        drop(current);
+        // Its failure has a cause, which can be anybody's.
+        drop(before);
+        Turn::Begin(claim)
     }
 
     /// Once the load has begun it is finished, also when every caller has given up, and its
@@ -113,6 +120,7 @@ mod tests {
     use super::*;
     use futures_lite::future::{block_on, poll_once};
     use std::sync::mpsc;
+    use straumr_base::Lock;
     use straumr_test_support::{patience, watched};
 
     fn fails() -> Result<RootCertStore, RootsError> {
@@ -243,6 +251,41 @@ mod tests {
             assert!(std::panic::catch_unwind(first).is_err());
             block_on(roots.get(|| panic!("already loaded"))).unwrap();
         });
+    }
+
+    /// It has a client of its own with this policy, or with another one while no more loads than
+    /// this can run.
+    #[test]
+    fn a_logger_can_need_the_roots_that_it_hears_of() {
+        use straumr_diagnostics::Event::TlsInstalledRootsSkipped;
+        type Logger = Box<dyn FnOnce() + Send>;
+        static LOGGER: Lock<Option<Logger>> = Lock::new(None);
+        // The only observer of the unit tests.
+        straumr_diagnostics::set_observer(|event| {
+            if event == (TlsInstalledRootsSkipped { count: 4711 }) {
+                let logger = LOGGER.lock().take();
+                logger.into_iter().for_each(|logger| logger());
+            }
+        })
+        .unwrap();
+        for works_out in [true, false] {
+            let places = Places::new(1);
+            let same = Arc::new(Configured::within(Arc::clone(&places)));
+            let other = Configured::within(places);
+            let (tell, told) = mpsc::channel();
+            let own = Arc::clone(&same);
+            *LOGGER.lock() = Some(Box::new(move || {
+                let got = [&*own, &other].map(|roots| block_on(roots.get(works)).is_ok());
+                tell.send(got).unwrap();
+            }));
+            let load = move || {
+                straumr_diagnostics::report!(TlsInstalledRootsSkipped { count: 4711 });
+                if works_out { works() } else { fails() }
+            };
+            let got = watched(patience(), move || block_on(same.get(load)));
+            assert_eq!(got.is_ok(), works_out);
+            assert_eq!(told.recv_timeout(patience()), Ok([true, true]));
+        }
     }
 
     /// What one policy reads is not what another gets, though both ask at the same time.

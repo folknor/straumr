@@ -199,18 +199,25 @@ impl<const LIMBS: usize> Uint<LIMBS> {
     /// # Panics
     /// Panics if `bytes` is longer than the integer can hold (`LIMBS * 8`).
     pub(crate) const fn from_be_bytes(bytes: &[u8]) -> Self {
+        let mut value = Self::ZERO;
+        value.read_be_bytes(bytes);
+        value
+    }
+
+    /// [`from_be_bytes`](Self::from_be_bytes) in place, over all limbs, so that a secret
+    /// is written straight to where it is kept.
+    pub(crate) const fn read_be_bytes(&mut self, bytes: &[u8]) {
         assert!(bytes.len() <= LIMBS * 8, "input too large for Uint");
-        let mut limbs = [0; LIMBS];
+        self.limbs = [0; LIMBS];
         // Byte `j` counted from the least-significant end lands in limb
         // `j / 8` at bit offset `8 * (j % 8)`. Byte-wise so it stays `const`
         // (slice range indexing is not); the loop bound is the public length.
         let len = bytes.len();
         let mut j = 0;
         while j < len {
-            limbs[j / 8] |= (bytes[len - 1 - j] as Limb) << (8 * (j % 8));
+            self.limbs[j / 8] |= (bytes[len - 1 - j] as Limb) << (8 * (j % 8));
             j += 1;
         }
-        Uint { limbs }
     }
 
     /// Writes this integer big-endian into `out`, which must be exactly
@@ -223,6 +230,15 @@ impl<const LIMBS: usize> Uint<LIMBS> {
         for i in 0..LIMBS {
             let limb = self.limbs[LIMBS - 1 - i];
             out[i * 8..i * 8 + 8].copy_from_slice(&limb.to_be_bytes());
+        }
+    }
+
+    /// Writes the lowest octets big-endian, as many as `out` has. The value is known
+    /// to have no more, as one below a modulus of that length is.
+    pub(crate) fn write_low_be_bytes(&self, out: &mut [u8]) {
+        assert!(out.len() <= LIMBS * 8, "output buffer longer than the Uint");
+        for (i, octet) in out.iter_mut().rev().enumerate() {
+            *octet = (self.limbs[i / 8] >> (8 * (i % 8))) as u8;
         }
     }
 
@@ -595,10 +611,20 @@ mod tests {
         u.write_be_bytes(&mut buf);
         assert_eq!(buf, v.to_be_bytes());
         assert_eq!(U128::from_be_bytes(&buf), u);
+        for len in 0..=16 {
+            let mut low = [0xaa; 16];
+            u.write_low_be_bytes(&mut low[..len]);
+            assert_eq!(low[..len], v.to_be_bytes()[16 - len..]);
+        }
 
         // Short, zero-extended input.
         assert_eq!(U128::from_be_bytes(&[0x01, 0x00]), from_u128(0x100));
         assert_eq!(U128::from_be_bytes(&[]), U128::ZERO);
+
+        // In place nothing of the old value stays.
+        let mut over = from_u128(u128::MAX);
+        over.read_be_bytes(&[0x01, 0x00]);
+        assert_eq!(over, from_u128(0x100));
     }
 
     #[test]

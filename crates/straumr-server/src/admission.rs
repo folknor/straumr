@@ -60,10 +60,8 @@ pub(crate) struct AdmissionQueue<T> {
 impl<T> AdmissionQueue<T> {
     /// Both budgets count from acceptance, so whichever is shorter ends the
     /// wait, and the oldest waiter is always the next to expire.
-    pub(crate) fn new(config: Admission, connection_timeout: Option<Duration>) -> Self {
-        let timeout = connection_timeout.map_or(config.admission_timeout, |total| {
-            total.min(config.admission_timeout)
-        });
+    pub(crate) fn new(config: Admission, connection_timeout: Duration) -> Self {
+        let timeout = connection_timeout.min(config.admission_timeout);
         let capacity = if config.max_connections == 0 || timeout.is_zero() {
             0
         } else {
@@ -354,14 +352,14 @@ mod tests {
         let now = Instant::now();
         let step = Duration::from_millis(10);
         // The shorter budget counts, whichever it is.
-        for (admission, connection) in [(2, None), (2, Some(3)), (3, Some(2))] {
+        for (admission, connection) in [(2, Duration::MAX), (2, step * 3), (3, step * 2)] {
             let config = Admission {
                 max_connections: 1,
                 max_pending: 2,
                 admission_timeout: step * admission,
                 ..Admission::default()
             };
-            let mut queue = AdmissionQueue::new(config, connection.map(|n| step * n));
+            let mut queue = AdmissionQueue::new(config, connection);
             assert_eq!(queue.push(now, 1), Ok(()));
             assert_eq!(queue.push(now + step, 2), Ok(()));
             assert_eq!(queue.push(now + step, 3), Err(3));
@@ -372,7 +370,7 @@ mod tests {
             assert_eq!(rejected, [1]);
             assert_eq!(next, Some(2));
         }
-        let mut queue = AdmissionQueue::new(Admission::default(), Some(Duration::ZERO));
+        let mut queue = AdmissionQueue::new(Admission::default(), Duration::ZERO);
         assert_eq!(queue.push(now, 1), Err(1));
     }
 
@@ -384,7 +382,7 @@ mod tests {
                 admission_timeout: step * 3,
                 ..Admission::default()
             },
-            None,
+            Duration::MAX,
         );
         let start = Instant::now();
         for i in 0..3 {
@@ -413,7 +411,7 @@ mod tests {
                 admission_timeout: timeout,
                 ..Admission::default()
             };
-            let mut queue = AdmissionQueue::new(config, Some(Duration::MAX));
+            let mut queue = AdmissionQueue::new(config, Duration::MAX);
             assert_eq!(queue.push(now, 1), Ok(()));
             assert_eq!(queue.next_deadline() != Deadline::NEVER, ends);
             queue.expire(|| now + MAX_WAIT * 9, |_| panic!("expired early"));
@@ -631,7 +629,7 @@ mod tests {
     #[test]
     fn the_queue_numbers_whoever_waits() {
         let now = Instant::now();
-        let mut queue = AdmissionQueue::new(Admission::default(), None);
+        let mut queue = AdmissionQueue::new(Admission::default(), Duration::MAX);
         assert!(queue.demand().is_none());
         for i in 0..3 {
             queue.push(now, i).unwrap();

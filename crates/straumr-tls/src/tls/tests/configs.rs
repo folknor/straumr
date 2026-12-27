@@ -15,8 +15,8 @@ use crate::tls::{
 use crate::x509::CertSigner;
 use alloc::sync::Arc;
 use alloc::{format, vec, vec::Vec};
-use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
-use straumr_crypto::rsa::BoxedRsaPrivateKey;
+use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
+use straumr_crypto::rsa::RsaPrivateKey;
 
 fn ecdsa(curve: CurveId) -> Identity {
     ecdsa_from(b"configs", curve)
@@ -24,7 +24,7 @@ fn ecdsa(curve: CurveId) -> Identity {
 
 fn ecdsa_from(seed: &[u8], curve: CurveId) -> Identity {
     let mut rng = crate::test_util::drbg(seed, b"n");
-    let key = BoxedEcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
+    let key = EcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
     let leaf = self_signed(&CertSigner::Ecdsa(&key), &validity());
     Identity::new(vec![leaf], SigningKey::Ecdsa(key)).unwrap()
 }
@@ -32,7 +32,7 @@ fn ecdsa_from(seed: &[u8], curve: CurveId) -> Identity {
 /// With 2048 bits.
 fn rsa() -> Identity {
     let key = crate::test_util::rsa_test_key_a().to_pkcs1_der();
-    let key = BoxedRsaPrivateKey::from_pkcs1_der(&key).unwrap();
+    let key = RsaPrivateKey::from_pkcs1_der(&key).unwrap();
     let leaf = self_signed(&CertSigner::Rsa(&key), &validity());
     Identity::new(vec![leaf], SigningKey::Rsa(key)).unwrap()
 }
@@ -57,7 +57,7 @@ fn an_external_key_needs_a_scheme_of_tls13() {
     use SignatureScheme as Scheme;
     for schemes in [
         &[][..],
-        &[Scheme(0xffff)],
+        &[Scheme::numbered(0xffff)],
         // Of TLS 1.2 alone, and only a name.
         &[Scheme::RSA_PKCS1_SHA256],
         &[Scheme::ED25519],
@@ -307,7 +307,7 @@ fn a_configuration_offers_what_it_says() {
             schemes(ExtensionType::SIGNATURE_ALGORITHMS_CERT),
             offer.certificate_schemes
         );
-        let suites: Vec<_> = hello.cipher_suites.iter().map(|s| s.0).collect();
+        let suites: Vec<_> = hello.cipher_suites.iter().map(|s| s.codepoint()).collect();
         let expected: Vec<_> = offer.cipher_suites.iter().map(|s| s.codepoint()).collect();
         assert_eq!(suites, expected);
         let versions = ext::find(&hello.extensions, ExtensionType::SUPPORTED_VERSIONS);

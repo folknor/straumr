@@ -15,8 +15,8 @@ use straumr_http::{BlockingClient, Config, Request};
 use straumr_proxy::{HttpConnector, Proxy, ProxyConnector, Resolver, Route, Target};
 use support::{head, serve};
 
-// Use the observer as a test probe for a synchronous application logger.
-// The public observer contract itself forbids calling back into straumr.
+// The observer stands for an application logger, which may make a synchronous lookup from an
+// event. That is the one thing it may have straumr do.
 #[cfg(all(unix, not(target_os = "macos")))]
 mod reentry {
     use super::*;
@@ -313,7 +313,7 @@ fn settings_that_change(target: &Target, events: impl Fn() -> Vec<Event>) {
     let reading = Arc::clone(&next);
     let resolver = Resolver::builder()
         .environment([] as [(&str, &str); 0])
-        .refresh(Some(Duration::ZERO))
+        .refresh(Duration::ZERO)
         .settings(straumr_proxy::SettingsSource::reader(move |_| {
             reading.lock().unwrap().take().unwrap()
         }))
@@ -713,7 +713,7 @@ fn helpers_without_an_answer(target: &Target, events: impl Fn() -> Vec<Event>) {
         .environment([("XDG_CURRENT_DESKTOP", "GNOME")])
         .helper_environment([("PATH", scratch.path().to_str().unwrap())])
         .unwrap()
-        .refresh(Some(Duration::ZERO))
+        .refresh(Duration::ZERO)
         .build();
     assert!(resolver.settings().unwrap().is_none());
     assert_eq!(events().len(), 3);
@@ -738,7 +738,6 @@ fn helpers_without_an_answer(target: &Target, events: impl Fn() -> Vec<Event>) {
 }
 
 /// Runs the test again in a process of its own with these variables. True in that one.
-#[cfg(all(unix, not(target_os = "macos")))]
 fn alone(test: &str, variables: &[(&str, &str)]) -> bool {
     use std::process::{Command, Stdio};
     const ALONE: &str = "ALONE_IN_PROCESS";
@@ -867,6 +866,33 @@ fn a_reader_of_the_application_can_read_the_system() {
         read,
     ];
     assert_eq!(*EVENTS.lock().unwrap(), expected);
+}
+
+/// The environment has an entry that cannot be read, and the logger that is told of it goes by the
+/// connector that is being made.
+#[test]
+fn a_logger_can_use_the_shared_connector_that_it_hears_of() {
+    const TEST: &str = "a_logger_can_use_the_shared_connector_that_it_hears_of";
+    const PROXY: &str = "http://proxy.test:3128";
+    if !alone(TEST, &[("HTTPS_PROXY", PROXY), ("NO_PROXY", "a.test,[bad")]) {
+        return;
+    }
+    let target = Target::parse("https://logger.test").unwrap();
+    let (events, told) = std::sync::mpsc::channel();
+    let asked = target.clone();
+    set_observer(move |event| {
+        let answer = ProxyConnector::shared().resolver().lookup(&asked);
+        events.send((event, answer.unwrap())).unwrap();
+    })
+    .unwrap();
+    let routes = ProxyConnector::shared().resolver().lookup(&target).unwrap();
+    assert_eq!(routes, [Route::Proxy(Proxy::parse(PROXY).unwrap())]);
+    let skipped = Event::ProxyBypassEntrySkipped {
+        list: ProxyBypassList::Environment,
+        reversed: false,
+        index: 1,
+    };
+    assert_eq!(told.try_iter().collect::<Vec<_>>(), [(skipped, routes)]);
 }
 
 /// The system reaps the children of such an application by itself. A helper has said all

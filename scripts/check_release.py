@@ -63,8 +63,8 @@ def check_workspace(config, packages, members, graph):
             declared.add(name)
             path = ROOT / spec.get("path", "") / "Cargo.toml"
             if (path.resolve() != Path(members[name]["manifest_path"])
-                    or spec.get("version") not in (version, f"^{version}")):
-                yield f"workspace: {alias} must name the path and version {version} of {name}"
+                    or spec.get("version") != f"={version}"):
+                yield f"workspace: {alias} must name the path and version ={version} of {name}"
     for name in sorted(members.keys() - declared):
         yield f"workspace: no requirement on {name}"
 
@@ -77,8 +77,9 @@ def check_workspace(config, packages, members, graph):
         for dep in pkg["dependencies"]:
             other, req = dep["name"], dep["req"]
             if other in members:
-                if not dep.get("path") or req != f"^{version}":
-                    yield f"{name}: expected a path and ^{version} for {other}, got {req}"
+                # Exact, so that no crate of the family meets a sibling of another version.
+                if not dep.get("path") or req != f"={version}":
+                    yield f"{name}: expected a path and ={version} for {other}, got {req}"
             elif other in packages:
                 if name in members and (dep["kind"] != "dev" or req != "*" or not dep.get("path")):
                     yield f"{name}: {other} must be a versionless path dev-dependency"
@@ -173,8 +174,8 @@ def check_package(pkg, path, packages, graph, checksums, commit):
                     continue
                 if packages[dependency]["publish"] == []:
                     yield f"{name}: {section} names unpublished {dependency}"
-                elif spec.get("version") not in (version, f"^{version}"):
-                    yield f"{name}: {section} wants {dependency} {spec.get('version')}, expected {version}"
+                elif spec.get("version") != f"={version}":
+                    yield f"{name}: {section} wants {dependency} {spec.get('version')}, expected ={version}"
     yield from check_lock(pkg, tomllib.loads(files["Cargo.lock"].decode())["package"], graph, checksums)
 
 

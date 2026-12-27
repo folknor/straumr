@@ -22,7 +22,7 @@
 //!
 //! The scan is textual (the growth calls of `Vec` and `String`, `vec!`,
 //! `format!`, `to_vec`, `to_string`, `collect`) over `src/`, skipping
-//! top-level test items and the out-of-line connection tests.
+//! top-level test items and out-of-line test modules.
 
 use std::{collections::BTreeMap, fs, path::Path};
 
@@ -115,7 +115,7 @@ fn audit_resumes_after_test_items_and_resets_async_guards() {
     );
     assert!(starts_fn("    pub(crate) async unsafe fn run() {"));
     let drivers = include_str!("../src/dial.rs");
-    for driver in ["pub(crate) mod blocking {", "pub(crate) mod tokio {"] {
+    for driver in ["pub(crate) mod blocking;", "pub(crate) mod tokio;"] {
         assert!(production_lines(drivers).any(|(_, line)| line == driver));
     }
 }
@@ -136,17 +136,23 @@ fn test_budget_audit_every_growth_site_names_its_guard() {
         for entry in fs::read_dir(dir).unwrap() {
             let entry = entry.unwrap();
             let path = entry.path();
-            // conn/tests.rs is the connection's out-of-line #[cfg(test)] module.
+            // Out-of-line #[cfg(test)] modules.
             if entry.file_type().unwrap().is_dir() {
                 directories.push(path);
             } else if path.extension().is_some_and(|x| x == "rs")
                 && path != src.join("conn/tests.rs")
+                && path != src.join("dial/tests.rs")
+                && path != src.join("ending/tests.rs")
             {
                 files.push(path);
             }
         }
     }
     assert!(files.contains(&src.join("conn/memory.rs")));
+    assert!(files.contains(&src.join("dial/blocking.rs")));
+    assert!(files.contains(&src.join("dial/tokio.rs")));
+    assert!(files.contains(&src.join("blocking/handshake.rs")));
+    assert!(files.contains(&src.join("tokio/handshake.rs")));
     files.sort();
     let mut missing = Vec::new();
     let mut unknown = Vec::new();

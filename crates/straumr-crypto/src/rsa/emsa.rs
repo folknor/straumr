@@ -2,7 +2,7 @@
 //!
 //! Everything here is about octets, and nothing about keys. The primitives that turn an
 //! encoded message into a signature and back are methods of the keys,
-//! `BoxedRsaPrivateKey::sign_encoded` and `BoxedRsaPublicKey::recover`.
+//! `RsaPrivateKey::sign_encoded` and `RsaPublicKey::recover`.
 //!
 //! No mask and no `m'` of PSS is ever assembled: `m'` is streamed into the digest, and the
 //! mask generation function XORs its mask directly into the destination ([`mgf1_xor`],
@@ -396,19 +396,19 @@ mod tests {
         );
     }
 
-    /// The boxed verify path (minimal-width modulus) also rejects `s + n`.
+    /// `s + n` verifies nowhere that `s` does.
     /// A full-width 2048-bit modulus has the top bit set, so `s + n` overflows
     /// `k` octets for roughly half of all signatures; we scan messages until we
     /// find one whose `s + n` still fits in `k` octets (and is therefore a
     /// representable value `>= n`), then assert it is rejected.
     #[test]
-    fn boxed_pkcs1v15_rejects_s_plus_n() {
+    fn pkcs1v15_rejects_s_plus_n() {
         let key = rsa_test_key_a();
         let mut nb = [0u8; 256];
         key.modulus().write_be_bytes(&mut nb);
         let mut eb = [0u8; 256];
         key.exponent().write_be_bytes(&mut eb);
-        let boxed_pk = crate::rsa::BoxedRsaPublicKey::try_new(
+        let public = crate::rsa::RsaPublicKey::try_new(
             BoxedUint::from_be_bytes(&nb),
             BoxedUint::from_be_bytes(&eb),
         )
@@ -419,8 +419,8 @@ mod tests {
         for i in 0u32..256 {
             let msg = i.to_be_bytes();
             let sig = key.sign_pkcs1v15::<Sha256>(&msg).unwrap();
-            // Sanity: the honest signature verifies on the boxed path.
-            boxed_pk.verify_pkcs1v15::<Sha256>(&msg, &sig).unwrap();
+            // Sanity: the honest signature verifies.
+            public.verify_pkcs1v15::<Sha256>(&msg, &sig).unwrap();
 
             let s = BoxedUint::from_be_bytes(&sig);
             let sum = s.add(&n);
@@ -430,9 +430,9 @@ mod tests {
             let mal = sum.to_be_bytes(k);
             assert_ne!(mal, sig);
             assert_eq!(
-                boxed_pk.verify_pkcs1v15::<Sha256>(&msg, &mal),
+                public.verify_pkcs1v15::<Sha256>(&msg, &mal),
                 Err(Error::Verification),
-                "boxed: s + n must be rejected (RSAVP1 step 1)"
+                "s + n must be rejected (RSAVP1 step 1)"
             );
             return; // found a representable s + n and asserted rejection.
         }

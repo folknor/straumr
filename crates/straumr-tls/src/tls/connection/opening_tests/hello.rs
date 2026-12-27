@@ -10,7 +10,7 @@ use ProtocolFault as Fault;
 
 const X: Group = Group::X25519;
 const P: Group = Group::SECP384R1;
-const UNKNOWN: Ty = Ty(0xfafa);
+const UNKNOWN: Ty = Ty::numbered(0xfafa);
 const THIS: Message = Message::ClientHello;
 /// What is reported, and the alert that has to go with it on the wire.
 type Failure = (Error, u8);
@@ -222,7 +222,7 @@ fn duplicate_unknown_and_count() {
         ch.extensions.pop();
         for i in ch.extensions.len()..64 {
             ch.extensions
-                .push((Ty(0xe000 + u16::try_from(i).unwrap()), vec![]));
+                .push((Ty::numbered(0xe000 + u16::try_from(i).unwrap()), vec![]));
         }
         accepts(v, &wire(&ch));
         ch.extensions.push(duplicate);
@@ -362,7 +362,7 @@ fn groups_and_signatures() {
                 continue;
             }
             let [a, b] = if ty == Ty::SUPPORTED_GROUPS {
-                (if v == TLSv1_2 { P } else { X }).0.to_be_bytes()
+                (if v == TLSv1_2 { P } else { X }).codepoint().to_be_bytes()
             } else {
                 [5, 3] // ecdsa_secp384r1_sha384
             };
@@ -529,7 +529,7 @@ fn share_lengths() {
 /// even for an unknown group. Unknown shares still need membership.
 #[test]
 fn share_membership() {
-    let unknown = Group(0xfafa);
+    let unknown = Group::numbered(0xfafa);
     for group in [X, unknown] {
         let mut ch = hello(TLSv1_3);
         let share = (group, vec![42; 32]);

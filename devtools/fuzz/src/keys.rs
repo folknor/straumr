@@ -11,13 +11,13 @@ use straumr_crypto::{
         encode_octet_string, encode_sequence, pem_encode,
         pkcs8::pbes2::{self, Pbes2Limits},
     },
-    ec::{BoxedEcPublicKey, BoxedEcdsaPrivateKey, BoxedEcdsaSignature, CurveId, X25519PrivateKey},
+    ec::{CurveId, EcPublicKey, EcdsaPrivateKey, EcdsaSignature, X25519PrivateKey},
     hash::{HashId, Sha256, Sha512, sha256},
     jose::Ps256Signer,
     kdf::pbkdf2,
     keys::{AnyPrivateKey, AnyPublicKey, PrivateKeyReadOptions, PssParams, PssRestriction},
     mldsa::{self, ParameterSet},
-    rsa::{BoxedRsaPrivateKey, BoxedRsaPublicKey, RsaPolicy},
+    rsa::{RsaPolicy, RsaPrivateKey, RsaPublicKey},
 };
 use straumr_fuzz_engine::{Marks, Rng, Seed, Target};
 use straumr_tls::x509::{CtLog, SignatureAlgorithmIdentifier};
@@ -170,14 +170,14 @@ pub fn public_keys(data: &[u8], marks: &mut Marks) {
         marks.reached("log");
     }
 
-    if let Ok(key) = BoxedRsaPublicKey::from_pkcs1_der_with_policy(data, ANY_SIZE) {
+    if let Ok(key) = RsaPublicKey::from_pkcs1_der_with_policy(data, ANY_SIZE) {
         assert_eq!(key.to_pkcs1_der(), data);
         let pem = key.to_pkcs1_pem();
-        let again = BoxedRsaPublicKey::from_pkcs1_pem_with_policy(&pem, ANY_SIZE);
+        let again = RsaPublicKey::from_pkcs1_pem_with_policy(&pem, ANY_SIZE);
         assert_eq!(again.map(|key| key.to_pkcs1_der()).as_deref(), Ok(data));
         marks.reached("pkcs1");
-        let default = BoxedRsaPublicKey::from_pkcs1_der(data);
-        let again = BoxedRsaPublicKey::from_pkcs1_pem(&pem);
+        let default = RsaPublicKey::from_pkcs1_der(data);
+        let again = RsaPublicKey::from_pkcs1_pem(&pem);
         assert_eq!(default.is_ok(), again.is_ok());
         if let (Ok(key), Ok(again)) = (default, again) {
             assert_eq!(key.to_pkcs1_der(), data);
@@ -185,7 +185,7 @@ pub fn public_keys(data: &[u8], marks: &mut Marks) {
             marks.reached("pkcs1 default");
         }
     } else {
-        assert!(BoxedRsaPublicKey::from_pkcs1_der(data).is_err());
+        assert!(RsaPublicKey::from_pkcs1_der(data).is_err());
     }
 
     if let Ok(algorithm) = SignatureAlgorithmIdentifier::from_der(data) {
@@ -193,7 +193,7 @@ pub fn public_keys(data: &[u8], marks: &mut Marks) {
         assert_eq!(algorithm.oid(), frame.oid());
         marks.reached("algorithm");
     }
-    if let Ok(signature) = BoxedEcdsaSignature::from_der(data, CurveId::P256) {
+    if let Ok(signature) = EcdsaSignature::from_der(data, CurveId::P256) {
         assert_eq!(signature.to_der(), data);
         marks.reached("signature");
     }
@@ -205,11 +205,11 @@ pub fn public_keys(data: &[u8], marks: &mut Marks) {
             marks.reached("explicit");
         }
     }
-    if let Ok(point) = BoxedEcPublicKey::from_sec1(CurveId::P256, data) {
+    if let Ok(point) = EcPublicKey::from_sec1(CurveId::P256, data) {
         let whole = point.to_sec1();
         assert_eq!(whole[1..data.len().min(33)], data[1..data.len().min(33)]);
         assert!(data == whole || data.len() == 33);
-        let again = BoxedEcPublicKey::from_sec1(CurveId::P256, &whole);
+        let again = EcPublicKey::from_sec1(CurveId::P256, &whole);
         assert_eq!(again.map(|point| point.to_sec1()), Ok(whole));
         marks.reached("point");
     }
@@ -264,9 +264,9 @@ fn private_keys(data: &[u8], marks: &mut Marks) {
     let options = PrivateKeyReadOptions::new().rsa_policy(*ANY_SIZE);
     let any = AnyPrivateKey::from_pkcs8_der(data, options.clone()).ok();
     let is = |kind: fn(&AnyPrivateKey) -> bool| any.as_ref().is_some_and(kind);
-    let rsa = BoxedRsaPrivateKey::from_pkcs8_der_with_policy(data, ANY_SIZE);
+    let rsa = RsaPrivateKey::from_pkcs8_der_with_policy(data, ANY_SIZE);
     assert_eq!(rsa.is_ok(), is(|key| matches!(key, AnyPrivateKey::Rsa(_))));
-    let ec = BoxedEcdsaPrivateKey::from_pkcs8_der(data);
+    let ec = EcdsaPrivateKey::from_pkcs8_der(data);
     assert_eq!(ec.is_ok(), is(|key| matches!(key, AnyPrivateKey::Ecdsa(_))));
     let x25519 = X25519PrivateKey::from_pkcs8_der(data);
     assert_eq!(
@@ -291,14 +291,14 @@ fn private_keys(data: &[u8], marks: &mut Marks) {
         let (typed, again, mark) = match any {
             AnyPrivateKey::Rsa(_) => (
                 rsa.unwrap().to_pkcs8_der(),
-                BoxedRsaPrivateKey::from_pkcs8_pem_with_policy(&pem, ANY_SIZE)
+                RsaPrivateKey::from_pkcs8_pem_with_policy(&pem, ANY_SIZE)
                     .unwrap()
                     .to_pkcs8_der(),
                 "rsa",
             ),
             AnyPrivateKey::Ecdsa(_) => (
                 ec.unwrap().to_pkcs8_der(),
-                BoxedEcdsaPrivateKey::from_pkcs8_pem(&pem)
+                EcdsaPrivateKey::from_pkcs8_pem(&pem)
                     .unwrap()
                     .to_pkcs8_der(),
                 "ec",
@@ -321,8 +321,8 @@ fn private_keys(data: &[u8], marks: &mut Marks) {
         assert!(*typed == *der && *again == *der);
         marks.reached(mark);
 
-        let default = BoxedRsaPrivateKey::from_pkcs8_der(data);
-        let again = BoxedRsaPrivateKey::from_pkcs8_pem(&pem);
+        let default = RsaPrivateKey::from_pkcs8_der(data);
+        let again = RsaPrivateKey::from_pkcs8_pem(&pem);
         assert_eq!(default.is_ok(), again.is_ok());
         if let (Ok(key), Ok(again)) = (default, again) {
             assert!(*key.to_pkcs8_der() == *der && *again.to_pkcs8_der() == *der);
@@ -331,26 +331,26 @@ fn private_keys(data: &[u8], marks: &mut Marks) {
         signer(Ps256Signer::from_pkcs8_der(data).ok(), &pem, marks);
     }
 
-    if let Ok(key) = BoxedEcdsaPrivateKey::from_sec1_der(data) {
+    if let Ok(key) = EcdsaPrivateKey::from_sec1_der(data) {
         let der = key.to_sec1_der();
         let pem = key.to_sec1_pem();
-        let again = BoxedEcdsaPrivateKey::from_sec1_pem(&pem);
+        let again = EcdsaPrivateKey::from_sec1_pem(&pem);
         assert_eq!(*again.unwrap().to_sec1_der(), *der);
         let any = AnyPrivateKey::from_pem(&pem, options.clone()).unwrap();
         assert!(matches!(any, AnyPrivateKey::Ecdsa(_)));
         marks.reached("sec1");
     }
 
-    let default = BoxedRsaPrivateKey::from_pkcs1_der(data);
-    if let Ok(key) = BoxedRsaPrivateKey::from_pkcs1_der_with_policy(data, ANY_SIZE) {
+    let default = RsaPrivateKey::from_pkcs1_der(data);
+    if let Ok(key) = RsaPrivateKey::from_pkcs1_der_with_policy(data, ANY_SIZE) {
         let der = key.to_pkcs1_der();
         let pem = key.to_pkcs1_pem();
-        let again = BoxedRsaPrivateKey::from_pkcs1_pem_with_policy(&pem, ANY_SIZE);
+        let again = RsaPrivateKey::from_pkcs1_pem_with_policy(&pem, ANY_SIZE);
         assert_eq!(*again.unwrap().to_pkcs1_der(), *der);
         let any = AnyPrivateKey::from_pem(&pem, options).unwrap();
         assert!(matches!(any, AnyPrivateKey::Rsa(_)));
         marks.reached("pkcs1");
-        let again = BoxedRsaPrivateKey::from_pkcs1_pem(&pem);
+        let again = RsaPrivateKey::from_pkcs1_pem(&pem);
         assert_eq!(default.is_ok(), again.is_ok());
         if let (Ok(key), Ok(again)) = (default, again) {
             assert!(*key.to_pkcs1_der() == *der && *again.to_pkcs1_der() == *der);
@@ -486,21 +486,17 @@ fn encrypted_keys(data: &[u8], marks: &mut Marks) {
     assert_eq!(again.as_ref().map(pkcs8), expected);
     marks.reached("default");
 
-    let ec = BoxedEcdsaPrivateKey::from_pkcs8_der_encrypted(data, PASSWORD);
-    assert_eq!(
-        ec.is_ok(),
-        BoxedEcdsaPrivateKey::from_pkcs8_der(&plain).is_ok()
-    );
+    let ec = EcdsaPrivateKey::from_pkcs8_der_encrypted(data, PASSWORD);
+    assert_eq!(ec.is_ok(), EcdsaPrivateKey::from_pkcs8_der(&plain).is_ok());
     if let Ok(ec) = ec {
         assert_eq!(Some(ec.to_pkcs8_der().to_vec()), expected);
         marks.reached("ec");
     }
-    let rsa =
-        BoxedRsaPrivateKey::from_pkcs8_der_encrypted_with_policy(data, PASSWORD, ANY_SIZE).ok();
-    let open = BoxedRsaPrivateKey::from_pkcs8_der_with_policy(&plain, ANY_SIZE);
+    let rsa = RsaPrivateKey::from_pkcs8_der_encrypted_with_policy(data, PASSWORD, ANY_SIZE).ok();
+    let open = RsaPrivateKey::from_pkcs8_der_with_policy(&plain, ANY_SIZE);
     assert_eq!(rsa.is_some(), open.is_ok());
-    let default = BoxedRsaPrivateKey::from_pkcs8_der_encrypted(data, PASSWORD).ok();
-    let open = BoxedRsaPrivateKey::from_pkcs8_der(&plain);
+    let default = RsaPrivateKey::from_pkcs8_der_encrypted(data, PASSWORD).ok();
+    let open = RsaPrivateKey::from_pkcs8_der(&plain);
     assert_eq!(default.is_some(), open.is_ok());
     for (key, mark) in [(rsa, "rsa"), (default, "rsa default")] {
         if let Some(key) = key {

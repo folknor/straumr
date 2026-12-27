@@ -17,14 +17,13 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
 use straumr_crypto::ec::{
-    BoxedEcPublicKey, BoxedEcdhPrivateKey, BoxedEcdsaPrivateKey, CurveId, X25519PrivateKey,
-    X25519PublicKey,
+    CurveId, EcPublicKey, EcdhPrivateKey, EcdsaPrivateKey, X25519PrivateKey, X25519PublicKey,
 };
 use straumr_crypto::hash::Sha256;
 use straumr_crypto::keys::AnyPublicKey;
 use straumr_crypto::mldsa::{ParameterSet, PrivateKey as MlDsaPrivateKey};
 use straumr_crypto::rng::{EntropySource, HmacDrbg, OsRng, RngError};
-use straumr_crypto::rsa::BoxedRsaPrivateKey;
+use straumr_crypto::rsa::RsaPrivateKey;
 use straumr_tls::signature_registry::{Use, find_by_tls_scheme};
 use straumr_tls::tls::{
     HandshakeSigner as _, LocalSigner, ProtocolVersion, SignProgress, SigningKey,
@@ -58,12 +57,12 @@ const KINDS: &[(&str, Kind)] = &[
 ];
 
 /// The key of number `i`: always the same one, on any revision.
-fn ecdsa_key(curve: CurveId, i: u64) -> Result<BoxedEcdsaPrivateKey, Failure> {
+fn ecdsa_key(curve: CurveId, i: u64) -> Result<EcdsaPrivateKey, Failure> {
     let mut scalar = vec![0x5a; curve.order_len()];
     if let Some(low) = scalar.last_chunk_mut() {
         *low = i.to_be_bytes();
     }
-    BoxedEcdsaPrivateKey::from_bytes(curve, &scalar).map_err(|e| format!("ECDSA key: {e:?}"))
+    EcdsaPrivateKey::from_bytes(curve, &scalar).map_err(|e| format!("ECDSA key: {e:?}"))
 }
 
 fn load(kind: Kind, pem: Option<&Path>) -> Result<SigningKey, Failure> {
@@ -73,7 +72,7 @@ fn load(kind: Kind, pem: Option<&Path>) -> Result<SigningKey, Failure> {
         Kind::Rsa => {
             let pem = pem.ok_or("--pem is required for an RSA key")?;
             let text = String::from_utf8(read_fixture(pem)?).map_err(|e| e.to_string())?;
-            let key = BoxedRsaPrivateKey::from_pkcs1_pem(&text)
+            let key = RsaPrivateKey::from_pkcs1_pem(&text)
                 .map_err(|e| format!("{}: {e:?}", pem.display()))?;
             SigningKey::Rsa(key)
         }
@@ -326,8 +325,11 @@ pub(super) fn signature(args: &mut Args, report: &mut Report, markers: &Markers)
         count_busy()?;
     }
     let signing = Signing::new(key)?;
-    if signing.scheme.0 != kind.scheme() {
-        return Err(format!("{name} signs with {:#06x}", signing.scheme.0));
+    if signing.scheme.codepoint() != kind.scheme() {
+        return Err(format!(
+            "{name} signs with {:#06x}",
+            signing.scheme.codepoint()
+        ));
     }
     let algorithm = find_by_tls_scheme(ProtocolVersion::TLSv1_3, Use::Handshake, signing.scheme)
         .ok_or("the scheme is not in the registry")?;
@@ -343,7 +345,7 @@ pub(super) fn signature(args: &mut Args, report: &mut Report, markers: &Markers)
     }
     report.put("op", op.as_str());
     report.put("key", name.as_str());
-    report.put("scheme", format!("x{:04x}", signing.scheme.0));
+    report.put("scheme", format!("x{:04x}", signing.scheme.codepoint()));
     report.put("signature_bytes", first.len());
     report.put("threads", threads);
     put_kernels(report);
@@ -406,9 +408,9 @@ fn agree(curve: Option<CurveId>, peer: &[u8]) -> Result<(Vec<u8>, Vec<u8>), Fail
             .map_err(|e| format!("agree: {e:?}"))?;
         return Ok((key.public_key().to_bytes().to_vec(), secret[..].to_vec()));
     };
-    let key = BoxedEcdhPrivateKey::try_generate(curve, &mut OsRng).map_err(|e| e.to_string())?;
+    let key = EcdhPrivateKey::try_generate(curve, &mut OsRng).map_err(|e| e.to_string())?;
     let share = key.public_key().to_sec1();
-    let peer = BoxedEcPublicKey::from_sec1(curve, peer).map_err(|e| format!("peer: {e:?}"))?;
+    let peer = EcPublicKey::from_sec1(curve, peer).map_err(|e| format!("peer: {e:?}"))?;
     let secret = key
         .diffie_hellman(&peer)
         .map_err(|e| format!("agree: {e:?}"))?;
@@ -447,12 +449,11 @@ pub(super) fn agreement(args: &mut Args, report: &mut Report, markers: &Markers)
             // The same key in every run.
             let mut drbg = HmacDrbg::<Sha256>::new(b"straumr-bench/key-agreement", b"peer", &[])
                 .map_err(|e| e.to_string())?;
-            let key =
-                BoxedEcdhPrivateKey::try_generate(curve, &mut drbg).map_err(|e| e.to_string())?;
+            let key = EcdhPrivateKey::try_generate(curve, &mut drbg).map_err(|e| e.to_string())?;
             let share = key.public_key().to_sec1();
             let secret = move |other: &[u8]| {
-                let other = BoxedEcPublicKey::from_sec1(curve, other)
-                    .map_err(|e| format!("peer: {e:?}"))?;
+                let other =
+                    EcPublicKey::from_sec1(curve, other).map_err(|e| format!("peer: {e:?}"))?;
                 key.diffie_hellman(&other)
                     .map(|s| s.to_vec())
                     .map_err(|e| format!("peer: {e:?}"))

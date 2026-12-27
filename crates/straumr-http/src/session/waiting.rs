@@ -1,7 +1,12 @@
 //! The checkouts that would take a place on any connection of one route.
+use super::pipe::Room;
 use super::*;
-use std::sync::{MutexGuard, Weak};
-use straumr_base::{Lock, panics::wake_all};
+use crate::locks::WaitingLock;
+use std::sync::Weak;
+use straumr_base::{
+    RankedGuard, nothing_locked,
+    panics::{CallerWaker, wake_all},
+};
 
 /// Shared by the callers that wait and by the connections of the route, those
 /// that come later too, so no connection has to be told who waits for it.
@@ -26,10 +31,8 @@ use straumr_base::{Lock, panics::wake_all};
 /// A caller that makes its request again after a connection was lost wants none that
 /// was in the pool before that. It has its turn like the others, and is offered
 /// places on later connections only.
-///
-/// This lock is the last in the order: pool, slots, capacity, waiting.
 #[derive(Default)]
-pub(crate) struct Waiting(Lock<Table>);
+pub(crate) struct Waiting(WaitingLock<Table>);
 
 #[derive(Default)]
 struct Table {
@@ -51,7 +54,7 @@ struct Table {
 
 #[derive(Default)]
 struct Seat {
-    waker: Option<Waker>,
+    waker: Option<CallerWaker>,
     /// It gets no offer: it is about to leave, or let one lapse and was not polled
     /// since.
     absent: bool,
@@ -60,14 +63,14 @@ struct Seat {
 }
 
 struct Spare {
-    cap: Weak<Capacity>,
+    cap: Weak<dyn Room>,
     /// When it came into the pool.
     opened: u64,
 }
 
 struct Offer {
     waiter: u64,
-    cap: Weak<Capacity>,
+    cap: Weak<dyn Room>,
     /// Set by the pump when it first sees the offer.
     end: Option<Deadline>,
 }
@@ -76,7 +79,7 @@ impl Table {
     /// Takes back the offers of a connection that are more than its free places, the
     /// latest first, and returns how many are left. Whoever loses one was woken for
     /// it and has not looked since, so it needs no other wake.
-    fn trim(&mut self, cap: &Weak<Capacity>, free: usize) -> usize {
+    fn trim(&mut self, cap: &Weak<dyn Room>, free: usize) -> usize {
         let mut held = 0;
         self.offers.retain(|offer| {
             let own = offer.cap.ptr_eq(cap);
@@ -98,7 +101,7 @@ impl Table {
     }
 
     /// Brings the offers of a connection in line with its free places.
-    fn align(&mut self, cap: &Weak<Capacity>, opened: u64, free: usize) -> Calls {
+    fn align(&mut self, cap: &Weak<dyn Room>, opened: u64, free: usize) -> Calls {
         let mut held = self.trim(cap, free);
         let mut calls = Calls::default();
         if held == free {
@@ -157,7 +160,7 @@ pub(crate) enum Claim<'a> {
 #[derive(Default)]
 #[must_use]
 pub(crate) struct Calls {
-    wakers: Vec<Waker>,
+    wakers: Vec<CallerWaker>,
     /// There is a new offer, also if its caller has left no waker yet. The pump has
     /// to be woken for it, to see to its end.
     pub(super) offered: bool,
@@ -165,12 +168,14 @@ pub(crate) struct Calls {
 
 impl Drop for Calls {
     fn drop(&mut self) {
+        // Also if there is nobody to wake this time.
+        nothing_locked();
         wake_all(std::mem::take(&mut self.wakers));
     }
 }
 
 impl Waiting {
-    fn lock(&self) -> MutexGuard<'_, Table> {
+    fn lock(&self) -> RankedGuard<'_, Table> {
         self.0.lock()
     }
 
@@ -192,18 +197,18 @@ impl Waiting {
     /// The connection has `free` places. Its capacity is locked here and in all
     /// that follows with a `cap`, so that the number is right. `opened` is when the
     /// connection came into the pool.
-    pub(super) fn offer(&self, cap: &Weak<Capacity>, opened: u64, free: usize) -> Calls {
+    pub(super) fn offer(&self, cap: &Weak<dyn Room>, opened: u64, free: usize) -> Calls {
         self.lock().align(cap, opened, free)
     }
 
     /// The connection has no more than `free` places. Offers none.
-    pub(super) fn trim(&self, cap: &Weak<Capacity>, free: usize) {
+    pub(super) fn trim(&self, cap: &Weak<dyn Room>, free: usize) {
         self.lock().trim(cap, free);
     }
 
     /// Whether one of the `free` places, of which there is one at least, is there for
     /// `claim`, which then takes it.
-    pub(super) fn take(&self, cap: &Weak<Capacity>, free: usize, claim: Claim<'_>) -> bool {
+    pub(super) fn take(&self, cap: &Weak<dyn Room>, free: usize, claim: Claim<'_>) -> bool {
         let mut table = self.lock();
         let own = match claim {
             Claim::Any => {
@@ -236,7 +241,7 @@ impl Waiting {
     /// The caller does not use its offer, which goes on to the next.
     pub(super) fn withdraw(
         &self,
-        cap: &Weak<Capacity>,
+        cap: &Weak<dyn Room>,
         opened: u64,
         free: usize,
         waiter: u64,
@@ -251,7 +256,7 @@ impl Waiting {
     /// Passes on the offers that have lapsed. Returns when the next one does.
     pub(super) fn lapse(
         &self,
-        cap: &Weak<Capacity>,
+        cap: &Weak<dyn Room>,
         opened: u64,
         free: usize,
         now: Instant,
@@ -281,7 +286,7 @@ impl Waiting {
     }
 
     /// Whether the idle connection may stay open for a caller that waits.
-    pub(super) fn keep(&self, cap: &Weak<Capacity>, opened: u64) -> bool {
+    pub(super) fn keep(&self, cap: &Weak<dyn Room>, opened: u64) -> bool {
         let mut table = self.lock();
         if table.spares.iter().any(|spare| spare.cap.ptr_eq(cap)) {
             return true;
@@ -296,7 +301,7 @@ impl Waiting {
         wanted
     }
 
-    pub(super) fn forget(&self, cap: &Weak<Capacity>) {
+    pub(super) fn forget(&self, cap: &Weak<dyn Room>) {
         self.lock().spares.retain(|spare| !spare.cap.ptr_eq(cap));
     }
 }
@@ -305,7 +310,7 @@ impl Waiter {
     /// Look for a place after this and not before: one that comes free in between
     /// would wake nobody.
     pub(crate) fn watch(&self, waker: &Waker) {
-        let mut waker = Some(waker.clone());
+        let mut waker = Some(CallerWaker::new(waker));
         if let Some(seat) = self.waiting.lock().waiters.get_mut(&self.id) {
             seat.absent = false;
             std::mem::swap(&mut seat.waker, &mut waker);
@@ -367,7 +372,7 @@ impl Drop for Waiter {
         let mut first = Calls::default();
         let _next = self.leave();
         let mut table = self.waiting.lock();
-        let _seat = Contained::new(table.waiters.remove(&self.id));
+        let _seat = table.waiters.remove(&self.id);
         if table.first == Some(self.id) {
             table.first = None;
         }
@@ -407,7 +412,7 @@ mod tests {
             Arc::clone(&self.waiting).join(0)
         }
         fn open(&self) -> (Entry, Reservation, Line) {
-            let opened = Entry::open(1, 1, None, None);
+            let opened = Entry::open(1, Protocol::Http1, 1, None, None);
             let waiting = Arc::clone(&self.waiting);
             opened.0.join(Arc::clone(&self.room), waiting, &self.count);
             opened

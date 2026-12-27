@@ -62,13 +62,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ## Signing
 
 ```rust
-use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
+use straumr_crypto::ec::{EcdsaPrivateKey, CurveId};
 use straumr_crypto::hash::Sha384;
 use straumr_crypto::keys::{AnyPrivateKey, PrivateKeyReadOptions};
 use straumr_crypto::rng::OsRng;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P384, &mut OsRng)?;
+    let key = EcdsaPrivateKey::try_generate(CurveId::P384, &mut OsRng)?;
     let signature = key.sign::<Sha384>(b"message")?;
     key.public_key().verify::<Sha384>(b"message", &signature)?;
 
@@ -79,7 +79,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Generating RSA keys (`BoxedRsaPrivateKey::try_generate`) is slow in unoptimized
+Generating RSA keys (`RsaPrivateKey::try_generate`) is slow in unoptimized
 builds. If your tests generate keys, set `opt-level = 2` under
 `[profile.dev.package.straumr-crypto]`.
 

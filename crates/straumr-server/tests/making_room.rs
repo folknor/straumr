@@ -505,13 +505,13 @@ fn a_stop_that_is_noticed_late_is_no_failure() {
     // An hour later from the stop on, and not a moment before.
     let clock = SkewedClock::new(|| {
         let watched = WATCHED.lock().unwrap().clone();
-        let stopped = watched.is_some_and(|info| info.stopping());
+        let stopped = watched.is_some_and(|info| info.stop.stopping());
         let hour = Duration::from_secs(3600);
         if stopped { hour } else { Duration::ZERO }
     });
     for kind in ALL {
         for tls in [false, true] {
-            for total in [None, Some(TIME * 4)] {
+            for total in [Duration::MAX, TIME * 4] {
                 *WATCHED.lock().unwrap() = None;
                 let mut admission = full(9, GRACE);
                 // The server has yet to see them go.

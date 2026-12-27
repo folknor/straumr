@@ -1,0 +1,643 @@
+use super::*;
+
+/// Advance between peer actions, while arming the driver's own timers
+/// for the requested durations. These timers are all off or days away.
+struct Recorder {
+    clock: Arc<dyn Clock>,
+    offset: AtomicU32,
+    armed: std::sync::Mutex<Vec<Duration>>,
+}
+impl Recorder {
+    fn new(driver: Driver) -> Arc<Self> {
+        Arc::new(Self {
+            clock: driver.clock(),
+            offset: AtomicU32::new(0),
+            armed: std::sync::Mutex::default(),
+        })
+    }
+    fn step(&self) {
+        self.offset.fetch_add(1, Ordering::SeqCst);
+    }
+    /// None for a timeout that is off. A finite one is armed, in steps.
+    fn check(&self, timeout: Duration) {
+        let armed = self.armed.lock().unwrap();
+        assert_eq!(armed.is_empty(), timeout == Duration::MAX, "{armed:?}");
+        assert!(
+            armed.iter().all(|ahead| *ahead <= straumr_time::MAX_WAIT),
+            "{armed:?}"
+        );
+    }
+}
+impl Clock for Recorder {
+    fn now(&self) -> std::time::Instant {
+        self.clock.now() + T * self.offset.load(Ordering::SeqCst)
+    }
+    fn sleep_until(&self, at: std::time::Instant) -> Sleep {
+        let ahead = at.saturating_duration_since(self.now());
+        self.armed.lock().unwrap().push(ahead);
+        self.clock.sleep_until(self.clock.now() + ahead)
+    }
+}
+
+/// Every timeout off, or as long as a finite one can be.
+fn patient(protocol: Protocol, timeout: Duration, clock: &Arc<Recorder>) -> Config {
+    let positive = NonZeroDuration::new(timeout).unwrap();
+    let mut cfg = Config {
+        clock: Some(Arc::<Recorder>::clone(clock)),
+        protocol: spoken(protocol),
+        connect_timeout: positive,
+        head_timeout: timeout,
+        idle_timeout: timeout,
+        total_timeout: timeout,
+        continue_timeout: timeout,
+        tcp_keepalive: Duration::MAX,
+        ping_interval: positive,
+        ping_timeout: positive,
+        idle_pool: Some(IdlePool {
+            timeout: positive,
+            ..Config::default().idle_pool.unwrap()
+        }),
+        ..Config::default()
+    };
+    cfg.limits.attempt_delay = timeout;
+    cfg
+}
+const PATIENT: [Duration; 2] = [
+    Duration::MAX,
+    Duration::MAX.saturating_sub(Duration::from_nanos(1)),
+];
+/// Move the clock between stages of the exchange and before reuse.
+fn late_h1_peer(clock: Arc<Recorder>) -> (String, thread::JoinHandle<()>) {
+    server(move |mut s| {
+        assert!(head(&mut s).contains("expect: 100-continue"));
+        // Nothing but the peer's word releases the upload.
+        clock.step();
+        s.set_read_timeout(Some(Duration::ZERO));
+        let early = s.read(&mut [0]).map_err(|e| e.kind());
+        assert_eq!(early, Err(io::ErrorKind::WouldBlock));
+        s.set_read_timeout(Some(LIMIT));
+        s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
+        let mut body = [0; 4];
+        s.read_exact(&mut body).unwrap();
+        clock.step();
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\no")
+            .unwrap();
+        clock.step();
+        s.write_all(b"k").unwrap();
+        head(&mut s);
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nagain")
+            .unwrap();
+        assert_eq!(s.read(&mut [0]).unwrap(), 0);
+    })
+}
+fn late_h2_peer(clock: Arc<Recorder>) -> (String, thread::JoinHandle<()>) {
+    h2_peer(move |s| {
+        clock.step();
+        s.write_all(&frame(1, 4, 1, b"\x88")).unwrap();
+        clock.step();
+        s.write_all(&frame(0, 1, 1, b"ok")).unwrap();
+        while read_frame(s).0 != 1 {}
+        s.write_all(&frame(1, 4, 3, b"\x88")).unwrap();
+        s.write_all(&frame(0, 1, 3, b"again")).unwrap();
+        drop(io::copy(s, &mut io::sink()));
+    })
+}
+fn first_request(protocol: Protocol, url: &str) -> Request {
+    if protocol == Protocol::Http2 {
+        return Request::get(url).unwrap();
+    }
+    let mut request = Request::new(Method::POST, url)
+        .unwrap()
+        .body(Body::bytes(b"test"));
+    request.expect_continue = true;
+    request
+}
+#[test]
+fn driver_timeouts_can_be_off_or_huge() {
+    for timeout in PATIENT {
+        for protocol in [Protocol::Http1, Protocol::Http2] {
+            let clock = Recorder::new(Driver::Blocking);
+            let (url, peer) = if protocol == Protocol::Http1 {
+                late_h1_peer(Arc::clone(&clock))
+            } else {
+                late_h2_peer(Arc::clone(&clock))
+            };
+            let client = BlockingClient::new(patient(protocol, timeout, &clock));
+            let mut request = first_request(protocol, &url);
+            request.timeout = Some(timeout);
+            request.head_timeout = Some(timeout);
+            let response = client.send(request).unwrap();
+            assert_eq!(response.bytes().unwrap(), b"ok");
+            clock.step();
+            let response = client.send(Request::get(&url).unwrap()).unwrap();
+            assert_eq!(response.bytes().unwrap(), b"again");
+            drop(client);
+            peer.join().unwrap();
+            clock.check(timeout);
+        }
+    }
+}
+#[cfg(feature = "tokio")]
+#[test]
+fn tokio_timeouts_can_be_off_or_huge() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for timeout in PATIENT {
+        for protocol in [Protocol::Http1, Protocol::Http2] {
+            let clock = runtime.block_on(async { Recorder::new(Driver::Tokio) });
+            let (url, peer) = if protocol == Protocol::Http1 {
+                late_h1_peer(Arc::clone(&clock))
+            } else {
+                late_h2_peer(Arc::clone(&clock))
+            };
+            runtime.block_on(async {
+                let client = Client::tokio(patient(protocol, timeout, &clock));
+                let response = client.send(first_request(protocol, &url)).await.unwrap();
+                assert_eq!(response.bytes().await.unwrap(), b"ok");
+                clock.step();
+                let again = Request::get(&url).unwrap();
+                let response = client.send(again).await.unwrap();
+                assert_eq!(response.bytes().await.unwrap(), b"again");
+                drop(client);
+                tokio::time::timeout(LIMIT, async {
+                    while !peer.is_finished() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("waiting for the peer to see shutdown");
+            });
+            peer.join().unwrap();
+            clock.check(timeout);
+        }
+    }
+}
+
+/// All four count from one instant, which does not pass before each of them
+/// waits, for the dial or for whoever has it.
+#[test]
+fn driver_callers_share_a_dial_and_its_timeout() {
+    // Wherever the dial can bring HTTP/2.
+    for (protocol, url) in [
+        (ProtocolPolicy::Http2PriorKnowledgeOnHttp, "http://dummy/"),
+        (ProtocolPolicy::NegotiateHttp2OverTls, "https://dummy/"),
+    ] {
+        callers_share_a_dial(protocol, url);
+    }
+}
+fn callers_share_a_dial(protocol: ProtocolPolicy, url: &str) {
+    let never = Arc::new(Never(AtomicUsize::new(0)));
+    let clock = Manual::new();
+    let c = BlockingClient::new(Config {
+        protocol,
+        connector: Arc::<Never>::clone(&never),
+        connect_timeout: NonZeroDuration::new(T).unwrap(),
+        clock: Some(Arc::<Manual>::clone(&clock)),
+        ..setup()
+    });
+    let end = clock.now() + T;
+    thread::scope(|s| {
+        let callers = [(); 4].map(|()| {
+            s.spawn(|| {
+                let sent = c.send(Request::get(url).unwrap());
+                let error = sent.err().unwrap();
+                assert_eq!(error.kind(), ErrorKind::ConnectTimeout);
+                error.connect_stage().unwrap()
+            })
+        });
+        // The dial begins only after its own wait is armed.
+        until(
+            "four timers and the shared dial",
+            || clock.waiting_for(end) >= 4 && never.0.load(Ordering::SeqCst) > 0,
+            || clock.advance(LIMIT),
+        );
+        clock.advance(T);
+        // One had the dial, and the others waited for it.
+        let stages = callers.map(|caller| caller.join().unwrap());
+        let of = |stage| stages.iter().filter(|s| **s == stage).count();
+        assert_eq!(of(ConnectStage::Connector), 1);
+        assert_eq!(of(ConnectStage::Pool), 3);
+    });
+    assert_eq!(never.0.load(Ordering::SeqCst), 1);
+}
+
+/// The timeout of one request says nothing to another that has time left. One of
+/// a limit that the connector has itself does.
+#[test]
+fn driver_a_timeout_is_shared_only_if_it_is_the_connectors_own() {
+    struct Slow {
+        dials: AtomicUsize,
+        fail: async_channel::Receiver<()>,
+        own: bool,
+    }
+    impl Connector for Slow {
+        /// It does not say where it was.
+        fn connect(&self, _: Target) -> Connect<'_> {
+            self.dials.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                assert!(self.fail.recv().await.is_err());
+                let error = Error::new(ErrorKind::ConnectTimeout);
+                Err(if self.own {
+                    error.of_own_limit()
+                } else {
+                    error
+                })
+            })
+        }
+    }
+    for (own, dials) in [(true, 1), (false, 2)] {
+        let (go, fail) = async_channel::unbounded::<()>();
+        let slow = Arc::new(Slow {
+            dials: AtomicUsize::new(0),
+            fail,
+            own,
+        });
+        let clock = Manual::new();
+        let c = BlockingClient::new(Config {
+            protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
+            connector: Arc::<Slow>::clone(&slow),
+            connect_timeout: NonZeroDuration::new(T).unwrap(),
+            clock: Some(Arc::<Manual>::clone(&clock)),
+            ..setup()
+        });
+        let send = || {
+            let error = c
+                .send(Request::get("http://dummy/").unwrap())
+                .err()
+                .unwrap();
+            assert_eq!(error.kind(), ErrorKind::ConnectTimeout);
+            assert_eq!(error.connect_stage(), Some(ConnectStage::Connector));
+        };
+        thread::scope(|s| {
+            s.spawn(send);
+            until(
+                "the slow dial to start",
+                || slow.dials.load(Ordering::SeqCst) == 1,
+                || {
+                    let _closed = go.close();
+                },
+            );
+            clock.advance(T / 2);
+            let end = clock.now() + T;
+            s.spawn(send);
+            until(
+                "the shared deadline to arm",
+                || clock.waiting_for(end) > 0,
+                || {
+                    let _closed = go.close();
+                },
+            );
+            // Every dial fails from now on.
+            drop(go);
+        });
+        assert_eq!(slow.dials.load(Ordering::SeqCst), dials);
+    }
+}
+/// A dial that fails when its request is out of time has still failed for whoever
+/// waits, and is the cause of that timeout.
+#[test]
+fn driver_a_failure_behind_the_total_is_shared_as_it_was() {
+    struct Refused {
+        clock: Arc<Manual>,
+        dials: AtomicUsize,
+        fail: async_channel::Receiver<()>,
+    }
+    impl Connector for Refused {
+        fn connect(&self, _: Target) -> Connect<'_> {
+            self.dials.fetch_add(1, Ordering::SeqCst);
+            let (clock, fail) = (Arc::clone(&self.clock), self.fail.clone());
+            Box::pin(async move {
+                assert!(fail.recv().await.is_err());
+                clock.advance(T);
+                let refused = io::ErrorKind::ConnectionRefused.into();
+                let error = socket::DialError::Unreachable(refused);
+                Err(Error::from_dial(ConnectStage::Dial, error))
+            })
+        }
+    }
+    let (go, fail) = async_channel::unbounded::<()>();
+    let clock = Manual::new();
+    let route = Arc::new(Refused {
+        clock: Arc::clone(&clock),
+        dials: AtomicUsize::new(0),
+        fail,
+    });
+    let c = BlockingClient::new(Config {
+        protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
+        connector: Arc::<Refused>::clone(&route),
+        connect_timeout: NonZeroDuration::MAX,
+        clock: Some(Arc::<Manual>::clone(&clock)),
+        ..setup()
+    });
+    let send = |total| {
+        let mut request = Request::get("http://dummy/").unwrap();
+        request.timeout = Some(total);
+        let error = c.send(request).err().unwrap();
+        assert_eq!(error.connect_stage(), Some(ConnectStage::Dial));
+        error
+    };
+    let start = clock.now();
+    let (first, second) = thread::scope(|s| {
+        let first = s.spawn(|| send(T));
+        until(
+            "the route to start dialing",
+            || route.dials.load(Ordering::SeqCst) == 1,
+            || {
+                let _closed = go.close();
+            },
+        );
+        let second = s.spawn(|| send(T * 9));
+        // The request itself, and behind the gate of the dial.
+        until(
+            "both timers at the connector deadline",
+            || clock.waiting_for(start + T * 9) == 2,
+            || {
+                let _closed = go.close();
+            },
+        );
+        drop(go);
+        (first.join().unwrap(), second.join().unwrap())
+    });
+    assert_eq!(first.kind(), ErrorKind::TotalTimeout);
+    let cause = std::error::Error::source(&first).unwrap();
+    let cause = cause.downcast_ref::<Error>().unwrap();
+    for error in [cause, &second] {
+        assert_eq!(error.kind(), ErrorKind::Connect);
+        assert!(matches!(dialled(error), socket::DialError::Unreachable(_)));
+    }
+    assert_eq!(route.dials.load(Ordering::SeqCst), 1);
+}
+/// The total timeout ends the request from outside, and still says where.
+#[test]
+fn driver_a_total_timeout_says_what_it_ended() {
+    let never = Arc::new(Never(AtomicUsize::new(0)));
+    let clock = Manual::new();
+    let c = BlockingClient::new(Config {
+        protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
+        connector: Arc::<Never>::clone(&never),
+        connect_timeout: NonZeroDuration::MAX,
+        clock: Some(Arc::<Manual>::clone(&clock)),
+        ..setup()
+    });
+    let send = |total, stage| {
+        let mut request = Request::get("http://dummy/").unwrap();
+        request.timeout = Some(total);
+        let error = c.send(request).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::TotalTimeout);
+        assert_eq!(error.connect_stage(), Some(stage));
+    };
+    let start = clock.now();
+    thread::scope(|s| {
+        let first = s.spawn(|| send(T * 2, ConnectStage::Connector));
+        until(
+            "the stalled dial to start",
+            || never.0.load(Ordering::SeqCst) == 1,
+            || clock.advance(LIMIT),
+        );
+        let second = s.spawn(|| send(T, ConnectStage::Pool));
+        // The second is armed behind the gate of the dial.
+        until(
+            "both timers at the request deadline",
+            || clock.waiting_for(start + T) == 2,
+            || clock.advance(LIMIT),
+        );
+        // Expire the queued request while the connector still has time.
+        clock.advance(T);
+        until(
+            "the queued timeout",
+            || second.is_finished(),
+            || clock.advance(LIMIT),
+        );
+        clock.advance(T);
+        first.join().unwrap();
+        second.join().unwrap();
+    });
+    assert_eq!(never.0.load(Ordering::SeqCst), 1);
+}
+/// Asking the connector about the path takes as long as `hold` says.
+struct Asked {
+    clock: Arc<Manual>,
+    hold: std::sync::Mutex<Duration>,
+    dials: AtomicUsize,
+}
+impl Connector for Asked {
+    fn path_dependent(&self, _: &Url) -> bool {
+        self.clock.advance(*self.hold.lock().unwrap());
+        false
+    }
+    fn connect(&self, target: Target) -> Connect<'_> {
+        self.dials.fetch_add(1, Ordering::SeqCst);
+        Tcp.connect(target)
+    }
+}
+/// A connection that waits in the pool is no way around the timeouts, and
+/// comes to no harm from a request that is out of time.
+#[test]
+fn driver_admission_to_the_pool_counts_against_the_deadlines() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let peer = thread::spawn(move || {
+        let mut s = accept(&listener);
+        for _ in 0..2 {
+            head(&mut s);
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+        }
+        assert_eq!(s.read(&mut [0]).unwrap(), 0);
+    });
+    let clock = Manual::new();
+    let route = Arc::new(Asked {
+        clock: Arc::clone(&clock),
+        hold: std::sync::Mutex::default(),
+        dials: AtomicUsize::new(0),
+    });
+    let client = BlockingClient::new(Config {
+        clock: Some(Arc::<Manual>::clone(&clock)),
+        connector: Arc::<Asked>::clone(&route),
+        addresses: [("a.test".into(), address)].into(),
+        connect_timeout: NonZeroDuration::new(T).unwrap(),
+        ..setup()
+    });
+    let ask = |hold, total| {
+        *route.hold.lock().unwrap() = hold;
+        let mut request = Request::get("http://a.test/").unwrap();
+        request.timeout = Some(total);
+        client.send(request).map(|response| response.status)
+    };
+    let late = |total| {
+        let error = ask(T, total).unwrap_err();
+        assert_eq!(error.dispatch(), Some(Dispatch::NotSent));
+        error.kind()
+    };
+    for dials in [0, 1] {
+        assert_eq!(late(T * 20), ErrorKind::ConnectTimeout);
+        // Both are over, and the connect timeout was never the limit.
+        assert_eq!(late(T / 2), ErrorKind::TotalTimeout);
+        assert_eq!(route.dials.load(Ordering::SeqCst), dials);
+        assert_eq!(ask(Duration::ZERO, T * 20).unwrap(), 200);
+    }
+    assert_eq!(route.dials.load(Ordering::SeqCst), 1);
+    drop(client);
+    peer.join().unwrap();
+}
+/// Each byte is within the idle timeout of the one before, all of them are
+/// not within the total. Nothing here depends on how long anything takes.
+#[test]
+fn driver_total_deadline_holds_while_the_peer_goes_on() {
+    let clock = Manual::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let peer = thread::spawn(move || {
+        let mut s = accept(&listener);
+        head(&mut s);
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n")
+            .unwrap();
+        s
+    });
+    let mut response = BlockingClient::new(Config {
+        clock: Some(Arc::<Manual>::clone(&clock)),
+        total_timeout: T * 2,
+        idle_timeout: T,
+        ..setup()
+    })
+    .send(Request::get(&url).unwrap())
+    .unwrap();
+    let mut peer = peer.join().unwrap();
+    for _ in 0..5 {
+        clock.advance(T / 3);
+        peer.write_all(b".").unwrap();
+        let mut byte = [0];
+        response.read_exact(&mut byte).unwrap();
+        assert_eq!(&byte, b".");
+    }
+    clock.advance(T);
+    let error = Error::from(response.read(&mut [0]).unwrap_err());
+    assert_eq!(error.kind(), ErrorKind::TotalTimeout);
+    // Half a body does not become a whole one for a caller that reads on.
+    let again = response.chunk().unwrap_err();
+    assert_eq!(again.kind(), ErrorKind::TotalTimeout);
+}
+
+#[test]
+fn driver_deadlines() {
+    let clock = Manual::new();
+    let (url, peer) = server(|mut s| {
+        head(&mut s);
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\na")
+            .unwrap();
+        hold(&mut s);
+    });
+    let client = BlockingClient::new(Config {
+        clock: Some(Arc::<Manual>::clone(&clock)),
+        idle_timeout: T,
+        ..setup()
+    });
+    let mut response = client.send(Request::get(&url).unwrap()).unwrap();
+    let mut first = [0];
+    response.read_exact(&mut first).unwrap();
+    assert_eq!(first, [b'a']);
+    let expiry = clock.now() + T;
+    until(
+        "the body idle timer",
+        || clock.waiting_for(expiry) > 0,
+        || {},
+    );
+    clock.advance(T);
+    assert_eq!(response.bytes().unwrap_err().kind(), ErrorKind::IdleTimeout);
+    drop(client);
+    peer.join().unwrap();
+
+    let clock = Manual::new();
+    let timer = Arc::clone(&clock);
+    assert_eq!(
+        exchange(
+            Config {
+                clock: Some(clock),
+                head_timeout: T,
+                ..setup()
+            },
+            move |s| {
+                let at = timer.now() + T;
+                until("the head timer", || timer.waiting_for(at) > 0, || {});
+                timer.advance(T);
+                hold(s);
+            }
+        )
+        .unwrap_err()
+        .kind(),
+        ErrorKind::HeadTimeout
+    );
+}
+
+#[test]
+fn driver_head_and_idle_are_separate() {
+    let clock = Manual::new();
+    let timer = Arc::clone(&clock);
+    let result = exchange(
+        Config {
+            clock: Some(clock),
+            idle_timeout: T,
+            head_timeout: T * 6,
+            ..setup()
+        },
+        move |s| {
+            timer.advance(T * 2);
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .unwrap();
+        },
+    );
+    assert_eq!(result.unwrap(), b"ok");
+    let clock = Manual::new();
+    let timer = Arc::clone(&clock);
+    let (url, t) = server(move |mut s| {
+        head(&mut s);
+        let at = timer.now() + T;
+        until("the head timer", || timer.waiting_for(at) > 0, || {});
+        timer.advance(T);
+        hold(&mut s);
+    });
+    let mut req = Request::get(&url).unwrap();
+    req.head_timeout = Some(T);
+    let client = BlockingClient::new(Config {
+        clock: Some(clock),
+        ..setup()
+    });
+    assert_eq!(
+        client.send(req).err().map(|e| e.kind()),
+        Some(ErrorKind::HeadTimeout)
+    );
+    t.join().unwrap();
+}
+
+#[test]
+fn driver_deadline_reaches_connector_and_late_success_is_dropped() {
+    struct Slow(Arc<Manual>);
+    impl Connector for Slow {
+        fn connect(&self, target: Target) -> Connect<'_> {
+            assert!(target.deadline.left() <= T);
+            let clock = Arc::clone(&self.0);
+            Box::pin(async move {
+                clock.advance(T * 2);
+                Ok(Transport::origin(
+                    futures_lite::io::Cursor::new(Vec::new()),
+                    Protocol::Http1,
+                ))
+            })
+        }
+    }
+    let clock = Manual::new();
+    let c = BlockingClient::new(Config {
+        connector: Arc::new(Slow(Arc::clone(&clock))),
+        clock: Some(clock),
+        connect_timeout: NonZeroDuration::new(T).unwrap(),
+        ..setup()
+    });
+    assert_eq!(
+        c.send(Request::get("http://a/").unwrap())
+            .err()
+            .map(|e| e.kind()),
+        Some(ErrorKind::ConnectTimeout)
+    );
+}

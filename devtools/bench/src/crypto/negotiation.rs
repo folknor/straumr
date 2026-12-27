@@ -396,7 +396,7 @@ pub(super) fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Ou
         report.put("agreed_suite", info.cipher_suite.name());
         report.put("agreed_group", info.group.name());
         if let Some(scheme) = info.peer_signature_scheme {
-            report.put("server_scheme", format!("x{:04x}", scheme.0));
+            report.put("server_scheme", format!("x{:04x}", scheme.codepoint()));
         }
     }
     put_kernels(report);

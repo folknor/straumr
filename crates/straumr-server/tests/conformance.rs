@@ -621,7 +621,7 @@ impl Row {
             transport: transport(self),
             exchange: self.exchange(),
             upload_timeout: self.budgets.or(self.upload).unwrap_or(WATCHDOG),
-            upload_total: self.budgets.or(self.upload),
+            upload_total: self.budgets.or(self.upload).unwrap_or(Duration::MAX),
             // Buffers go at once, so rows that wait also cover starting over.
             idle_buffer_timeout: self.budgets.unwrap_or_default(),
             silence: self.budgets.unwrap_or(WATCHDOG),
@@ -675,11 +675,13 @@ fn transport(row: &Row) -> TransportConfig {
             })),
         },
         write_timeout: row.budgets.unwrap_or(row.write_timeout),
-        connection_timeout: row.budgets,
+        connection_timeout: row.budgets.unwrap_or(Duration::MAX),
         tcp: straumr_server::TcpOptions {
             // The kernel takes neither as it is.
-            user_timeout_floor: row.budgets.map(|_| Duration::from_nanos(1)),
-            keepalive: row.budgets,
+            user_timeout_floor: row
+                .budgets
+                .map_or(Duration::MAX, |_| Duration::from_nanos(1)),
+            keepalive: row.budgets.unwrap_or(Duration::MAX),
         },
         ..TransportConfig::default()
     }
@@ -1356,8 +1358,13 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
         }
         Web => {
             let app = app(row, calls);
-            let result =
-                web::serve_connection(script(), &app, row.web(), ContextInfo::default(), sink());
+            let result = web::serve_connection(
+                script(),
+                &app,
+                row.web(),
+                ContextInfo::default(),
+                sink().into(),
+            );
             let (result, up) = split(result);
             drop(tx);
             Outcome {
@@ -1470,11 +1477,17 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
                 // The stream goes with the result, or the peer waits for more.
                 let server = async {
                     if delivery == Drip {
-                        let served =
-                            runtime::serve_connection(ByByte(stream), &app, config, info, sink());
+                        let served = runtime::serve_connection(
+                            ByByte(stream),
+                            &app,
+                            config,
+                            info,
+                            sink().into(),
+                        );
                         served.await.map(|up| up.map(|(up, _)| up.leftover))
                     } else {
-                        let served = runtime::serve_connection(stream, &app, config, info, sink());
+                        let served =
+                            runtime::serve_connection(stream, &app, config, info, sink().into());
                         served.await.map(|up| up.map(|(up, _)| up.leftover))
                     }
                 };

@@ -80,7 +80,7 @@ impl fmt::Debug for SaidByPeer {
     }
 }
 
-impl Error for SaidByPeer {}
+impl Error for SaidByPeer where Self: Send + Sync + 'static {}
 
 #[cfg(test)]
 mod tests {

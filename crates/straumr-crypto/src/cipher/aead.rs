@@ -32,6 +32,21 @@ enum KeyBytes {
 }
 
 impl AeadKey {
+    /// For [`AeadAlgorithm::Aes128Gcm`].
+    pub fn aes_128_gcm(key: Zeroizing<[u8; 16]>) -> Self {
+        Self(KeyBytes::Aes128(key))
+    }
+
+    /// For [`AeadAlgorithm::Aes256Gcm`].
+    pub fn aes_256_gcm(key: Zeroizing<[u8; 32]>) -> Self {
+        Self(KeyBytes::Aes256(key))
+    }
+
+    /// For [`AeadAlgorithm::ChaCha20Poly1305`].
+    pub fn chacha20_poly1305(key: Zeroizing<[u8; 32]>) -> Self {
+        Self(KeyBytes::ChaCha20Poly1305(key))
+    }
+
     /// A key of zeros, to derive or copy the real one into through
     /// [`bytes_mut`](Self::bytes_mut).
     ///
@@ -140,6 +155,31 @@ impl Aead {
 mod tests {
     use super::*;
     use alloc::vec::Vec;
+
+    /// The constructors of whole keys name the algorithm that they say.
+    #[test]
+    fn a_whole_key_is_for_the_algorithm_it_names() {
+        for (mut key, algorithm, bytes) in [
+            (
+                AeadKey::aes_128_gcm([1; 16].into()),
+                AeadAlgorithm::Aes128Gcm,
+                &[1; 16][..],
+            ),
+            (
+                AeadKey::aes_256_gcm([2; 32].into()),
+                AeadAlgorithm::Aes256Gcm,
+                &[2; 32],
+            ),
+            (
+                AeadKey::chacha20_poly1305([3; 32].into()),
+                AeadAlgorithm::ChaCha20Poly1305,
+                &[3; 32],
+            ),
+        ] {
+            assert_eq!(key.algorithm(), algorithm);
+            assert_eq!(key.bytes_mut(), bytes);
+        }
+    }
 
     /// Each algorithm is the cipher of its name. The three ciphers here are
     /// chosen without asking the key, since two of the algorithms take keys of

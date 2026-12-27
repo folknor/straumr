@@ -188,7 +188,7 @@ fn config(wire: Wire, dialed: &Arc<AtomicU64>) -> Config {
             dialed: Arc::clone(dialed),
         }),
         decode: false,
-        ping_interval: None,
+        ping_interval: straumr_http::NonZeroDuration::MAX,
         ..Config::default()
     }
 }

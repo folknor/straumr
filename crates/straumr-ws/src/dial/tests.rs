@@ -1,0 +1,84 @@
+use super::*;
+
+#[test]
+fn connector_rejection_is_a_parse_error() {
+    assert_eq!(WsUrl::parse("ws://xn--a/"), Err(crate::UrlError::Connector));
+}
+
+#[test]
+fn connector_receives_normalized_http_components() {
+    for (ws, http) in [
+        ("ws://A.example/x?y", "http://a.example/x?y"),
+        ("wss://a.example:8443", "https://a.example:8443/"),
+        ("ws://a.example:443/", "http://a.example:443/"),
+        ("wss://[::ffff:1.2.3.4]/", "https://[::ffff:102:304]/"),
+        ("ws://127.0.0.1:9222/d", "http://127.0.0.1:9222/d"),
+        (
+            "WS://A.example:80//other.example/?",
+            "http://a.example//other.example/?",
+        ),
+        (
+            "wss://a.example:443/x/%2e%2e/y?x=1?2",
+            "https://a.example/y?x=1?2",
+        ),
+        ("wss://[::1]:80?next=//b", "https://[::1]:80/?next=//b"),
+    ] {
+        let mapped = WsUrl::parse(ws).unwrap().origin;
+        assert_eq!(mapped.url().as_str(), http);
+    }
+}
+
+#[test]
+fn test_connector_mapping_preserves_routing_and_wire_target() {
+    for (input, wire) in [
+        ("WS://Example.COM:80?x=%2f", "/?x=%2f"),
+        ("wss://example.com:443/a/%2e%2e/b", "/a/%2e%2e/b"),
+        ("ws://example.com./a/../b", "/a/../b"),
+        ("ws://[2001:db8::1]:9123/%FF?q=+%20", "/%FF?q=+%20"),
+        ("ws://127.0.0.1:8888//x", "//x"),
+    ] {
+        let ws = WsUrl::parse(input).unwrap();
+        assert_eq!(ws.origin.url().port_or_known_default(), Some(ws.port()));
+        assert!(ws.origin.dial_host().eq_ignore_ascii_case(ws.host()));
+        let mut request = Vec::new();
+        ClientHandshake::with_nonce([0; 16])
+            .write_request(ws.authority(), ws.target(), &mut request)
+            .unwrap();
+        assert!(request.starts_with(format!("GET {wire} HTTP/1.1\r\n").as_bytes()));
+    }
+}
+
+#[test]
+fn dial_template_draws_nonce_then_mask_batch_from_one_source() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let expected = [16, 1024, 16, 1024];
+    let draws = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&draws);
+    let dialer = Dialer::new().with_entropy(straumr_crypto::rng::entropy_source(move |bytes| {
+        let index = observed.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(bytes.len(), expected[index]);
+        bytes.fill(u8::try_from(index).unwrap());
+        Ok(())
+    }));
+    let template = ClientHandshake::template();
+    let prepare = || dialer.prepare("ws://example.test/", &template, Driver::Blocking);
+    let first = prepare().unwrap();
+    let second = prepare().unwrap();
+    for (opening, nonce) in [(first, [0; 16]), (second, [2; 16])] {
+        let expected = ClientHandshake::with_nonce(nonce);
+        let request = std::str::from_utf8(opening.client.request()).unwrap();
+        assert!(request.contains(&format!("\r\nsec-websocket-key: {}\r\n", expected.key())));
+    }
+    assert_eq!(draws.load(Ordering::Relaxed), expected.len());
+}
+
+#[test]
+fn test_dial_types_are_send_and_sync() {
+    fn both<T: Send + Sync>() {}
+    #[cfg(feature = "tokio")]
+    fn send<T: Send>(_: &T) {}
+    both::<Dialer>();
+    #[cfg(feature = "tokio")]
+    send(&Dialer::new().open("", &ClientHandshake::template()));
+}

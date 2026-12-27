@@ -22,6 +22,21 @@ pub use straumr_base::WithCauses;
 /// and returns.
 pub use straumr_crypto;
 // The two roles share the connection state machine.
+//
+// What a peer sends and the order in which calls come must not end in a panic. A state that
+// has to be there is part of a type, or its absence is an `Error`: docs/lints.md. Tests are
+// left out, and so is the library as they are built with it.
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::expect_used,
+        clippy::panic,
+        clippy::todo,
+        clippy::unimplemented,
+        clippy::unreachable,
+        clippy::unwrap_used
+    )
+)]
 pub mod tls;
 
 /// Compiles the examples of the README.
@@ -40,6 +55,18 @@ pub const ALPN_HTTP_11: &[u8] = b"http/1.1";
 pub const ALPN_H2: &[u8] = b"h2";
 pub mod x509;
 
+// As `tls`.
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::expect_used,
+        clippy::panic,
+        clippy::todo,
+        clippy::unimplemented,
+        clippy::unreachable,
+        clippy::unwrap_used
+    )
+)]
 mod stream;
 #[cfg(any(feature = "tokio", feature = "futures-io"))]
 pub use stream::VerifierLimit;
@@ -63,8 +90,6 @@ mod system;
 #[cfg(feature = "system-trust")]
 pub use system::{ExtraRootError, ExtraRootFault, PlatformError, PlatformOperation, SystemTrust};
 
-#[cfg(test)]
-mod observed;
 // The same file as in straumr-crypto, over the public API alone.
 #[cfg(test)]
 #[path = "../../straumr-crypto/src/test_util.rs"]

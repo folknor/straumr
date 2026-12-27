@@ -178,8 +178,10 @@ use ureq::Agent;
 fn agent() -> Result<Agent, ConfigError> {
     let trust = Trust::roots(RootCertStore::mozilla())?;
     let config = ClientConfig::builder(ClientPolicy::public(), trust).build()?;
-    // Without a deadline a silent peer can stall the TLS handshake indefinitely.
+    // ureq takes a proxy from the environment here. Set `.proxy(None)` for none, and
+    // choose the proxy yourself in a program that can run under CGI.
     let settings = Agent::config_builder()
+        // Without a deadline a silent peer can stall the TLS handshake indefinitely.
         .timeout_global(Some(std::time::Duration::from_secs(10)))
         .build();
     Ok(TlsConnector::new(&config)?.agent(settings))
@@ -188,6 +190,14 @@ fn agent() -> Result<Agent, ConfigError> {
 
 The agent uses the HTTP, HTTPS or SOCKS proxy of its `ureq` configuration. By
 default `ureq` looks for one in the environment. Set `.proxy(None)` if you never want one.
+
+`ureq` reads the proxy variables by a rule of its own, which is not that of `straumr-proxy`.
+It uses `HTTP_PROXY` under CGI too, where whoever sends a request can choose it with a `Proxy`
+header, and if it can read none of the values it goes to the server directly. Where that matters,
+give the configuration a proxy that you made yourself.
+[Proxy discovery](https://github.com/folknor/straumr/blob/main/docs/proxy-discovery.md#ureq-reads-the-variables-by-its-own-rule)
+compares the two.
+
 Only for a transport of your own is there a need to chain the connectors by hand
 with `Agent::with_parts`.
 

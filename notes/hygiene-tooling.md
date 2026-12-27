@@ -102,6 +102,21 @@ a8c5f54a gave the rules of RSASSA-PSS parameters and of X25519 keys errors of th
 (`resolve` in `straumr-tls/src/signature_registry/resolve.rs`), with what is accepted meant to be as before. `x509`
 reaches it where it verifies the signatures of certificates, requests, CRLs and OCSP responses.
 
+2048f24c made the strict reader of certificates accept a critical `subjectAltName` with an `otherName`, `x400Address`,
+`ediPartyName` or `registeredID`, which it refused, and gave the reader of SCT lists (`x509/sct.rs`) a cursor of its
+own. What is refused of an SCT list, and in which order, is meant to be as before. `x509` and `sct` reach them. The
+seeds of `x509` have no name of those forms, so a seed with a critical one would help. No target runs path validation,
+which refuses such a certificate now.
+
+f51331c0 gave the reader of private keys two errors in place of `PrivateKeyError::Malformed`
+(`keys/private.rs` of straumr-crypto), with what is accepted meant to be as before. `private_keys` reaches it.
+
+The work on Base64 and the calendar moved both into `straumr-base` (`base64.rs`, `calendar.rs`). The Base64 reader came
+from `straumr-crypto/src/der/pem.rs`, where whitespace is now taken out before it, and the days of X.509 times
+(`straumr-tls/src/x509/time.rs`) come from the calendar, which also refuses the dates that do not exist. Unit tests
+compare the reader with the crate `base64` over all short texts and walk the calendar day by day. `pem` and
+`private_keys` reach the reader, and `x509`, `crl` and `ocsp` the times.
+
 From `devtools/fuzz`: `python3 run_all.py 10 - der pem keys private_keys pbes2 x509 csr crl ocsp sct mldsa_der`
 
 Bench: N/A
@@ -177,6 +192,11 @@ what is refused first and the alerts are meant to be as before. `client_hello` r
 cursor of the list of SCTs in `x509/sct.rs`. No target gives a client or a server bytes of its own choosing for the other
 messages, the server's among them; that target has to be written before there is anything to run for those.
 
+The work that put secrets and codepoints into types changed the codecs again: identifiers are made from what is read
+through `from_wire` (`tls/codec/primitives.rs`), and the length prefixes are written without a conversion that could
+fail (`tls/codec/mod.rs`). What is accepted and what is sent are meant to be as before. `client_hello` reaches the
+reading of the hello, and the two `p384_mlkem1024` targets write every message of a handshake.
+
 From `devtools/fuzz`: `python3 run_all.py 10 - client_hello p384_mlkem1024_client_share p384_mlkem1024_server_share sct`
 
 Bench: N/A
@@ -201,6 +221,10 @@ the scanner of the wire (`scan` in `parse/parts.rs`), and no target reaches it. 
 is equal to what `parse_request_head` makes of the same lines written out, or both refuse, and a refused change leaves the
 head as it was. The target would take a head and a list of names with and without values. It needs a new arm in
 `devtools/fuzz/src/main.rs` first, best together with the names, start lines and limits of `OwnedRequestHead::build`.
+
+The work that made the fields of a message the only record of its upgrade also put all events of an HTTP/2 step into one
+queue (`h2/conn/mod.rs`), `ResetsSpent` among them. `h2_client` and `h2_server` reach it. What to look for: an event of a
+step that comes after one that its frame queued, or that is lost.
 
 From `devtools/fuzz`: `python3 run_all.py 10 - h2_client h2_server`, and once it is written
 `python3 run_all.py 10 - NAME_OF_THE_NEW_TARGET`.
@@ -230,9 +254,51 @@ list that is over its budget, scratch space that grows over its bound, and an ov
 head (`head.rs`), which `client_head` reaches, and the buffer of `ClientOpening` grows by its own rule and is wiped
 (`client/opening.rs`), which no target reaches.
 
+The check of a WebSocket opening key (`is_opening_key` in `straumr-ws/src/keys.rs`) goes through the Base64 reader of
+`straumr-base` now, in place of rules of its own, with what is accepted meant to be as before. `server_head` and
+`handshake_key` reach it.
+
 From `devtools/fuzz`:
 `python3 run_all.py 10 - field_section obs_fold reference_diff chunk_line http1_server http1_client h2_client h2_server hpack proxy_reply`
 
 From `devtools/fuzz-ws`: `python3 run_all.py 60 1 server_head client_head handshake_key`
+
+Bench: N/A
+
+## TOOL-056 - No fuzz target reads HTTP dates, proxy challenges, Basic credentials or `Accept-Encoding`
+
+All four read what a peer sends, all four were changed by the work on Base64, the calendar and the web layer, and only
+unit tests cover them. What is accepted is meant to be as before.
+
+- `HttpDate::parse` (`crates/straumr-http-core/src/date.rs`) takes its days from `straumr_base::calendar` now.
+- The token of a `Proxy-Authenticate` challenge (`crates/straumr-proxy/src/auth/challenge.rs`) is read by
+  `straumr_base::base64`. A token is taken only in an NTLM or Negotiate exchange, which takes a login provider, and
+  `proxy_reply` configures a user and password in a URL alone.
+- `basic` in `crates/straumr-server/src/web/headers.rs` reads the same way.
+- The weights of `Accept-Encoding` (`crates/straumr-server/src/web/coding.rs`) are computed in another form.
+
+The targets have to be written first: arms in `devtools/fuzz/src/main.rs` for the date and the challenge, and for the
+two of the server, which no target there reaches.
+
+From `devtools/fuzz`, once they are written: `python3 run_all.py 10 - NAMES_OF_THE_NEW_TARGETS`
+
+Bench: N/A
+
+## TOOL-057 - No fuzz target runs path validation over changed certificates
+
+A target has to be written first; then a run for the user to start.
+
+The targets of `devtools/fuzz` mutate certificates for the readers, for the verification of single signatures, for
+`RootCertStore` and for `Identity::new` (`x509`, `mldsa_der`), and the two `p384_mlkem1024` targets run handshakes with a
+fixed chain and mutate only the key shares. None calls path validation on a mutated chain. 3706d654 rewrote how it
+processes certificate policies (`crates/straumr-tls/src/tls/pki/policy.rs`), which unit tests compare with the tree of
+RFC 5280.
+
+The target to write: a chain of a root, an intermediate and a leaf from the fixtures, with certificate policies, policy
+mappings, policy constraints, inhibit anyPolicy and name constraints among its extensions; one certificate is mutated and
+signed again, as `sign_again` in `x509.rs` does, and `CertificatePolicy::verify_server_path` judges the chain. It should
+find panics and runs that take far longer than the size of the chain accounts for.
+
+From `devtools/fuzz`, once it is written: `python3 run_all.py 10 - NAME_OF_THE_NEW_TARGET`
 
 Bench: N/A

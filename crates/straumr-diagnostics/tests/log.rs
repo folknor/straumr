@@ -126,7 +126,13 @@ fn each_event_level_can_enable_diagnostics() {
                 since: None,
             },
         ),
-        (log::Level::Debug, Event::HttpPingTimeout { connection: 1 }),
+        (
+            log::Level::Debug,
+            Event::HttpGoAway {
+                connection: 1,
+                code: 0,
+            },
+        ),
         (log::Level::Debug, drained(0)),
         (log::Level::Warn, drained(1)),
         // Whoever has heard that it failed hears this too.

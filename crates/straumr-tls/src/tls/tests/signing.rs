@@ -266,7 +266,7 @@ fn local_signer_rejects_wrong_schemes_and_uses_supplied_entropy() {
     }
     let ec = LocalSigner::new(SigningKey::Ecdsa(ecdsa_p256_identity().0));
     let rsa = LocalSigner::new(SigningKey::Rsa(
-        straumr_crypto::rsa::BoxedRsaPrivateKey::from_pkcs1_der(
+        straumr_crypto::rsa::RsaPrivateKey::from_pkcs1_der(
             &crate::test_util::rsa_test_key_a().to_pkcs1_der(),
         )
         .unwrap(),
@@ -274,13 +274,15 @@ fn local_signer_rejects_wrong_schemes_and_uses_supplied_entropy() {
     for (signer, scheme) in [(&ec, 0x0503), (&ec, 0x0807), (&rsa, 0x0401), (&rsa, 0xffff)] {
         assert_eq!(
             signer
-                .start_sign(SignatureScheme(scheme), b"message", &Unavailable)
+                .start_sign(SignatureScheme::numbered(scheme), b"message", &Unavailable)
                 .err(),
-            Some(Error::UnsupportedSignatureScheme(SignatureScheme(scheme)))
+            Some(Error::UnsupportedSignatureScheme(
+                SignatureScheme::numbered(scheme)
+            ))
         );
     }
     assert_eq!(
-        rsa.start_sign(SignatureScheme(0x0806), b"message", &Unavailable)
+        rsa.start_sign(SignatureScheme::numbered(0x0806), b"message", &Unavailable)
             .err(),
         Some(Error::Entropy(RngError::Unavailable))
     );
@@ -302,10 +304,10 @@ fn drive_with_device_signer_round_trips() {
     const ECDSA_SECP256R1_SHA256: SignatureScheme = SignatureScheme::ECDSA_SECP256R1_SHA256;
 
     struct DeviceKey {
-        key: BoxedEcdsaPrivateKey,
+        key: EcdsaPrivateKey,
     }
     struct DeviceOp {
-        key: BoxedEcdsaPrivateKey,
+        key: EcdsaPrivateKey,
         message: Vec<u8>,
         // `near` is the fd we expose; `_far` keeps the peer end (and its
         // pre-written byte) alive so `near` stays readable.

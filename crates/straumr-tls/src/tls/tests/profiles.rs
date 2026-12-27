@@ -22,7 +22,7 @@ use crate::tls::{
     PolicySetting, ProtocolFault, ProtocolVersion, RootCertStore, ServerConfig,
     ServerConfigBuilder, ServerPolicy, SignOp, SignProgress, SigningKey, Trust,
 };
-use crate::tls::{LocalSigner, PrivateAuthentication as Auth, PrivateExchange as Exchange};
+use crate::tls::{PrivateAuthentication as Auth, PrivateExchange as Exchange};
 use crate::x509::{
     CertSigner, Certificate, DistinguishedName, Extension, OcspResponseBuilder, SignatureAlgId,
     extension, oid,
@@ -30,7 +30,7 @@ use crate::x509::{
 use alloc::{boxed::Box, format, string::String, sync::Arc, vec, vec::Vec};
 use straumr_crypto::algorithm_oid;
 use straumr_crypto::der::algorithm_identifier;
-use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
+use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
 use straumr_crypto::hash::{Sha256, Sha384, Sha512};
 use straumr_crypto::keys::AnyPublicKey;
 use straumr_crypto::mldsa::{ParameterSet, PrivateKey};
@@ -154,7 +154,7 @@ impl Party {
     fn new(name: &str, kind: Kind) -> Self {
         let ecdsa = |curve| {
             let mut rng = crate::test_util::drbg(name.as_bytes(), b"profiles");
-            let key = BoxedEcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
+            let key = EcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
             Some(SigningKey::Ecdsa(key))
         };
         Self {
@@ -202,7 +202,7 @@ impl Party {
                 .concat(),
             ),
             (None, _) => {
-                let key = straumr_crypto::ec::x25519::X25519PublicKey::from_bytes([9; 32]);
+                let key = straumr_crypto::ec::X25519PublicKey::from_bytes([9; 32]);
                 AnyPublicKey::X25519(key).to_spki_der()
             }
         }
@@ -290,7 +290,7 @@ fn signature(key: Option<&SigningKey>, scheme: u16, message: &[u8]) -> Vec<u8> {
             if scheme != 0x0807 && scheme != 0x0808 =>
         {
             let mut rng = straumr_crypto::rng::OsRng;
-            let scheme = SignatureScheme(scheme);
+            let scheme = SignatureScheme::numbered(scheme);
             key.sign(TLSv1_2, scheme, message, Some(&mut rng)).unwrap()
         }
         (Some(SigningKey::MlDsa(key)), 0x0904..=0x0906) => key
@@ -313,7 +313,7 @@ impl HandshakeSigner for Forger {
         message: &[u8],
         _: &dyn straumr_crypto::rng::EntropySource,
     ) -> Result<Box<dyn SignOp>, Error> {
-        let signed = signature(self.0.as_ref(), scheme.0, message);
+        let signed = signature(self.0.as_ref(), scheme.codepoint(), message);
         Ok(Box::new(Forged(Some(signed))))
     }
 }
@@ -329,7 +329,7 @@ impl SignOp for Forged {
 /// Shows `chain` and signs under `scheme` with `key`, whatever it was asked for.
 fn hostile(chain: Vec<Vec<u8>>, scheme: u16, key: Option<&SigningKey>) -> Identity {
     let signer = Arc::new(Forger(key.cloned()));
-    Identity::hostile(chain, SignatureScheme(scheme), signer)
+    Identity::hostile(chain, SignatureScheme::numbered(scheme), signer)
 }
 
 /// What one end of TLS 1.2 says in place of what it would.
@@ -403,12 +403,12 @@ fn lying_server(client: &ClientConfig, server: &ServerConfig, lie: &Lie<'_>) -> 
             (hs_type::SERVER_KEY_EXCHANGE, _) => {
                 let mut said = codec::ServerKeyExchange::decode(&message[4..]).unwrap();
                 if let Some((group, share)) = &lie.group {
-                    said.group = Wire(*group);
+                    said.group = Wire::numbered(*group);
                     said.point.clone_from(share);
                 }
                 if let Some((scheme, key)) = lie.signs {
                     let over = codec::signed_message(&ours, &theirs, said.group, &said.point);
-                    said.scheme = SignatureScheme(scheme);
+                    said.scheme = SignatureScheme::numbered(scheme);
                     said.signature = signature(key, scheme, &over);
                 }
                 said.encode()
@@ -461,7 +461,7 @@ fn lying_client(client: &ClientConfig, server: &ServerConfig, lie: &Lie<'_>) -> 
 
 fn accepted(end: &Connection) -> Option<u16> {
     let scheme = end.session.seen().negotiated().peer_signature_scheme;
-    scheme.map(|scheme| scheme.0)
+    scheme.map(SignatureScheme::codepoint)
 }
 
 fn client(policy: ClientPolicy, roots: &RootCertStore) -> ClientConfigBuilder {
@@ -627,15 +627,6 @@ type Refusal = fn(Message) -> Error;
 const UNOFFERED: Refusal = |signed| ProtocolFault::UnofferedScheme(signed).into();
 /// It was, and does not go with the key of the leaf.
 const MISFIT: Refusal = |signed| ProtocolFault::SchemeKey(signed).into();
-
-/// The message that a server signs.
-fn by_server_signed(version: ProtocolVersion) -> Message {
-    if version == TLSv1_2 {
-        Message::ServerKeyExchange
-    } else {
-        Message::CertificateVerify
-    }
-}
 
 /// Every kind of key in the leaf of a server.
 #[test]
@@ -855,7 +846,7 @@ fn a_profile_takes_more_certificates_than_it_can_name() {
     let roots = roots_of(&ca.ca(&ca));
     let judge = client(ClientPolicy::private(), &roots).build().unwrap();
     let advice = judge.offer().certificate_schemes.clone();
-    assert_eq!(advice, Some(vec![SignatureScheme(0x0503)]));
+    assert_eq!(advice, Some(vec![SignatureScheme::numbered(0x0503)]));
     let extensions = crate::x509::cert::legacy_extensions(false, &[HOST]);
     for (algorithm, scheme) in [
         (algorithm_oid::ECDSA_WITH_SHA256, 0x0403),
@@ -869,649 +860,6 @@ fn a_profile_takes_more_certificates_than_it_can_name() {
         assert_eq!(shown.to_client(&judge, TLSv1_3), Ok(Some(0x0503)));
         let judge = judging(ServerPolicy::private(), &roots);
         assert_eq!(shown.to_server(&judge, TLSv1_3), Ok(Some(0x0503)));
-    }
-}
-
-/// The schemes that a peer can claim, each with a signature that is what it says where the
-/// key can make one. Only what was offered counts, however good the signature is.
-#[test]
-fn a_handshake_signature_is_one_that_was_offered() {
-    let ca = Party::new("ca", P384);
-    let roots = roots_of(&ca.ca(&ca));
-    let leaf = Party::new("leaf", P384);
-    let stranger = Party::new("stranger", P384);
-    // The others offer the schemes of the first.
-    for policy in [Public, NoAuth, NoCurve256, Private] {
-        let banned = policy != Public;
-        for &(version, versions) in policy.ways() {
-            if (policy, version) == (NoAuth, TLSv1_2) {
-                // Its client has no suite for this key. The next test has one for RSA.
-                continue;
-            }
-            // What 0x0403 comes to with a P-384 key. In TLS 1.2 it is one for any curve. A
-            // client that offers TLS 1.3 besides cannot say it, though it would permit it.
-            let sha256 = |by_client: bool| match (version == TLSv1_2, banned) {
-                (false, false) => Err(MISFIT),
-                (false, true) => Err(UNOFFERED),
-                (true, true) if by_client && versions.len() > 1 => Err(UNOFFERED),
-                (true, _) => Ok(Some(0x0403)),
-            };
-            let rsa = Err(if policy == Private { UNOFFERED } else { MISFIT });
-            let (own, fine) = (leaf.key.as_ref(), Ok(Some(0x0503)));
-            const WRONG: Refusal = |_| {
-                Error::PeerSignatureInvalid(crate::x509::Error::Ec(
-                    straumr_crypto::ec::Error::Verification,
-                ))
-            };
-            let (wrong, nothing) = (Err(WRONG), Err(UNOFFERED));
-            let by_client = client(policy.client(versions), &roots).build().unwrap();
-            let by_server = judging(policy.server(versions), &roots);
-            for (scheme, key, client, server) in [
-                (0x0503, own, fine, fine),
-                (0x0403, own, sha256(true), sha256(false)),
-                (0x0603, own, nothing, nothing),
-                (0x0804, own, rsa, rsa),
-                // Ed25519, Ed448 and SHA-1.
-                (0x0807, None, nothing, nothing),
-                (0x0808, None, nothing, nothing),
-                (0x0904, None, nothing, nothing),
-                (0x0905, None, nothing, nothing),
-                (0x0906, None, nothing, nothing),
-                (0x0203, None, nothing, nothing),
-                // By somebody without the key of the certificate.
-                (0x0503, stranger.key.as_ref(), wrong, wrong),
-            ] {
-                let what = format!("{policy:?} {version:?} of {versions:?}: {scheme:#06x}");
-                let shown = Shown {
-                    party: &leaf,
-                    chain: vec![ca.leaf(&leaf)],
-                    scheme,
-                    key,
-                };
-                let client = client.map_err(|refusal| refusal(by_server_signed(version)));
-                let server = server.map_err(|refusal| refusal(Message::CertificateVerify));
-                assert_eq!(shown.to_client(&by_client, version), client, "{what}");
-                assert_eq!(shown.to_server(&by_server, version), server, "{what}");
-            }
-            if version == TLSv1_3 {
-                // A server that has nothing but P-256 and does everything right with it, but
-                // that it was not asked for it.
-                let p256 = Party::new("leaf", P256);
-                let shown = Shown::by(&p256, vec![ca.leaf(&p256)]);
-                let expected = if banned {
-                    Err(UNOFFERED(Message::CertificateVerify))
-                } else {
-                    Ok(Some(0x0403))
-                };
-                let result = shown.to_client(&by_client, version);
-                assert_eq!(result, expected, "{policy:?} of {versions:?}");
-            }
-        }
-    }
-}
-
-/// With the ban on P-256 signatures alone a client of TLS 1.2 meets servers with RSA only.
-#[test]
-fn a_client_that_has_only_rsa_left_is_as_strict_with_it() {
-    let ca = Party::new("ca", P384);
-    let roots = roots_of(&ca.ca(&ca));
-    let leaf = Party::new("leaf", Rsa);
-    let stranger = Party::new("issuer", Rsa);
-    let own = leaf.key.as_ref();
-    for versions in [&[TLSv1_2][..], &[TLSv1_2, TLSv1_3]] {
-        let by_client = client(NoAuth.client(versions), &roots).build().unwrap();
-        let by_server = judging(NoAuth.server(versions), &roots);
-        // The scheme for P-384 is there for TLS 1.3.
-        let ecdsa = Err(if versions.len() > 1 {
-            MISFIT
-        } else {
-            UNOFFERED
-        });
-        const WRONG: Refusal = |_| {
-            Error::PeerSignatureInvalid(crate::x509::Error::Rsa(
-                straumr_crypto::rsa::Error::Verification,
-            ))
-        };
-        for (scheme, key, client, server) in [
-            (0x0804, own, Ok(Some(0x0804)), Ok(Some(0x0804))),
-            (0x0401, own, Ok(Some(0x0401)), Ok(Some(0x0401))),
-            (0x0501, own, Ok(Some(0x0501)), Ok(Some(0x0501))),
-            (0x0601, own, Err(UNOFFERED), Err(UNOFFERED)),
-            (0x0809, own, Err(MISFIT), Err(MISFIT)),
-            (0x0403, own, Err(UNOFFERED), Err(MISFIT)),
-            (0x0503, own, ecdsa, Err(MISFIT)),
-            (0x0807, None, Err(UNOFFERED), Err(UNOFFERED)),
-            (0x0804, stranger.key.as_ref(), Err(WRONG), Err(WRONG)),
-        ] {
-            let shown = Shown {
-                party: &leaf,
-                chain: vec![ca.leaf(&leaf)],
-                scheme,
-                key,
-            };
-            let what = format!("{versions:?}: {scheme:#06x}");
-            let client = client.map_err(|refusal| refusal(Message::ServerKeyExchange));
-            let server = server.map_err(|refusal| refusal(Message::CertificateVerify));
-            assert_eq!(shown.to_client(&by_client, TLSv1_2), client, "{what}");
-            assert_eq!(shown.to_server(&by_server, TLSv1_2), server, "{what}");
-        }
-    }
-}
-
-/// A server of TLS 1.2 names hashes and no curves. A key that it admits may use either of
-/// the hashes, with the ban on P-256 too.
-#[test]
-fn a_tls12_server_judges_the_hash_and_the_key_together() {
-    let ca = Party::new("ca", P384);
-    let roots = roots_of(&ca.ca(&ca));
-    for (policy, kinds) in [
-        (Public, &[P256, P384][..]),
-        (NoExchange, &[P256, P384]),
-        (NoAuth, &[P384]),
-        (NoCurve256, &[P384]),
-    ] {
-        for versions in [&[TLSv1_2][..], &[TLSv1_2, TLSv1_3]] {
-            let judge = judging(policy.server(versions), &roots);
-            for &kind in kinds {
-                let leaf = Party::new("leaf", kind);
-                for (scheme, expected) in [
-                    (0x0403, Ok(Some(0x0403))),
-                    (0x0503, Ok(Some(0x0503))),
-                    (0x0603, Err(UNOFFERED(Message::CertificateVerify))),
-                    (0x0807, Err(UNOFFERED(Message::CertificateVerify))),
-                ] {
-                    let shown = Shown {
-                        scheme,
-                        ..Shown::by(&leaf, vec![ca.leaf(&leaf)])
-                    };
-                    let result = shown.to_server(&judge, TLSv1_2);
-                    assert_eq!(result, expected, "{policy:?} {kind:?} {scheme:#06x}");
-                }
-            }
-        }
-    }
-}
-
-/// Whoever judges the chain, or nobody, the server has to have the key of its leaf.
-#[test]
-fn a_client_that_checks_no_chain_still_checks_the_signature() {
-    struct Anyone;
-    impl crate::tls::CertificateVerifier for Anyone {
-        fn verify(
-            &self,
-            _: &crate::tls::PeerCertificates<'_>,
-        ) -> Result<(), crate::tls::VerifierError> {
-            Ok(())
-        }
-    }
-    let (ca, leaf) = (Party::new("ca", P384), Party::new("leaf", P384));
-    let stranger = Party::new("stranger", P384);
-    for &(version, versions) in Public.ways() {
-        let bare = |policy: Policy| {
-            ClientConfig::builder(policy.client(versions), Trust::in_a_stranger()).server_name(HOST)
-        };
-        for judge in [
-            bare(Public).trust(Trust::dangerously_accept_invalid_certificates()),
-            bare(NoCurve256).trust(Trust::dangerously_accept_invalid_certificates()),
-            // The chain is its business, so only the public policy goes with it.
-            bare(Public).trust(Trust::platform_verifier(Arc::new(Anyone))),
-        ] {
-            let judge = judge.build().unwrap();
-            for (key, expected) in [
-                (&leaf.key, Ok(Some(0x0503))),
-                (
-                    &stranger.key,
-                    Err(Error::PeerSignatureInvalid(crate::x509::Error::Ec(
-                        straumr_crypto::ec::Error::Verification,
-                    ))),
-                ),
-            ] {
-                let shown = Shown {
-                    key: key.as_ref(),
-                    ..Shown::by(&leaf, vec![ca.leaf(&leaf)])
-                };
-                let result = shown.to_client(&judge, version);
-                assert_eq!(result, expected, "{version:?} of {versions:?}");
-            }
-        }
-    }
-}
-
-/// The offer and the leaf stop everything that a profile forbids, so what each engine asks
-/// of the signature itself never shows. Here an engine offers more than its policy has: the
-/// key is good for another hash, and only the pair of the two is not permitted.
-#[test]
-fn every_engine_holds_the_signature_to_its_own_policy() {
-    let ca = Party::new("ca", P384);
-    let roots = roots_of(&ca.ca(&ca));
-    let leaf = Party::new("leaf", P256);
-    // As if 0x0403 had been taken out to ban P-256.
-    let pairs = SignaturePolicy::empty()
-        .permit(AlgorithmId::EcdsaP256Sha384)
-        .permit(AlgorithmId::EcdsaP384Sha384);
-    let modern = SignaturePolicy::modern();
-    let refusal = Error::DisallowedSignature {
-        scheme: SignatureScheme::ECDSA_SECP256R1_SHA256,
-        algorithm: AlgorithmId::EcdsaP256Sha256,
-    };
-    for version in [TLSv1_2, TLSv1_3] {
-        let own = || leaf.under(&ca);
-        let honest = server(ServerPolicy::public().versions(&[version]), own());
-        let honest = honest.build().unwrap();
-        let mut judge = peer(version, &roots).build().unwrap();
-        let engines = Arc::clone(&judge.engines);
-        for (policy, expected) in [(&modern, None), (&pairs, Some(refusal.clone()))] {
-            judge.engines = Arc::new(ClientEngines {
-                common: {
-                    let mut common = (*engines.common).clone();
-                    common.signature_policy = policy.clone();
-                    Arc::new(common)
-                },
-                plan: engines.plan.clone(),
-                offer: Arc::clone(&engines.offer),
-                signer: None,
-                rng: Arc::clone(&engines.rng),
-            });
-            let (result, other) = meet(&judge, &honest, version);
-            assert_eq!(other.is_ok(), expected.is_none());
-            assert_eq!(result.err(), expected, "client, {version:?}");
-        }
-
-        let honest = peer(version, &roots).identity(own()).build().unwrap();
-        let mut judge = asking(
-            server(ServerPolicy::public().versions(&[version]), own()),
-            &roots,
-        );
-        let engines = Arc::clone(&judge.engines);
-        for (policy, expected) in [(&modern, None), (&pairs, Some(refusal.clone()))] {
-            let mut common = (*engines.common).clone();
-            common.signature_policy = policy.clone();
-            let common = Arc::new(common);
-            let identity =
-                crate::tls::opts::EngineIdentity::new(judge.identity().identity(), &modern);
-            let identity = Arc::new(identity);
-            let request =
-                CertificateRequestPlan::new(version, &modern, &IssuerPolicy::accept_p256());
-            let engine = if version == TLSv1_2 {
-                let mut config = crate::tls::conn::ServerConfig12::new(
-                    Arc::clone(&common),
-                    identity,
-                    &engines.plan,
-                );
-                config.request = request;
-                ServerEngine::Tls12(Arc::new(config))
-            } else {
-                let mut config = crate::tls::conn::ServerConfig::new(
-                    Arc::clone(&common),
-                    identity,
-                    &engines.plan,
-                    None,
-                    Vec::new(),
-                );
-                config.request = request;
-                ServerEngine::Tls13(Arc::new(config))
-            };
-            judge.engines = Arc::new(ServerEngines {
-                plan: engines.plan.clone(),
-                common,
-                engine,
-                signer: None,
-                rng: Arc::clone(&engines.rng),
-            });
-            let (other, result) = meet(&honest, &judge, version);
-            // A client of TLS 1.3 is done before it is judged.
-            assert!(expected.is_some() || other.is_ok());
-            assert_eq!(result.err(), expected, "server, {version:?}");
-        }
-    }
-}
-
-/// Every scheme with every key, in both versions, by the sets of signatures that there are.
-/// A policy says no to a signature that is good, and nothing else gets as far as a policy.
-#[test]
-fn a_signature_counts_by_scheme_key_and_version() {
-    use crate::tls::crypto::verify_signature;
-    use straumr_crypto::hash::HashId;
-    use straumr_crypto::keys::PssRestriction;
-    let party = |kind| Party::new("table", kind);
-    let public = |party: &Party| party.signer().unwrap().public_key();
-    let rsa = party(Rsa);
-    let AnyPublicKey::Rsa(modulus) = public(&rsa) else {
-        unreachable!()
-    };
-    let pss = |restriction| AnyPublicKey::RsaPss(modulus.clone(), restriction);
-    let x25519 = AnyPublicKey::from_spki_der(&party(X25519Key).spki()).unwrap();
-    let keys = [
-        ("p256", public(&party(P256)), party(P256).key),
-        ("p384", public(&party(P384)), party(P384).key),
-        ("p521", public(&party(P521)), party(P521).key),
-        ("rsa", public(&rsa), rsa.key.clone()),
-        ("pss", pss(PssRestriction::Unrestricted), rsa.key.clone()),
-        ("x25519", x25519, None),
-        (
-            "ml-dsa-44",
-            public(&party(MlDsa(ParameterSet::MlDsa44))),
-            party(MlDsa(ParameterSet::MlDsa44)).key,
-        ),
-        (
-            "ml-dsa-65",
-            public(&party(MlDsa(ParameterSet::MlDsa65))),
-            party(MlDsa(ParameterSet::MlDsa65)).key,
-        ),
-        (
-            "ml-dsa-87",
-            public(&party(MlDsa(ParameterSet::MlDsa87))),
-            party(MlDsa(ParameterSet::MlDsa87)).key,
-        ),
-        (
-            "pss256",
-            pss(PssRestriction::for_hash(HashId::Sha256)),
-            rsa.key.clone(),
-        ),
-    ];
-    const SIGNED: Message = Message::CertificateVerify;
-    // What can be right at all, before anybody has a say.
-    const RSAE: [u16; 3] = [0x0804, 0x0805, 0x0806];
-    const PSS: [u16; 3] = [0x0809, 0x080a, 0x080b];
-    const PKCS1: [u16; 3] = [0x0401, 0x0501, 0x0601];
-    const ECDSA: [u16; 3] = [0x0403, 0x0503, 0x0603];
-    let possible = |version, scheme: u16, key: &str| match key {
-        "rsa" => RSAE.contains(&scheme) || version == TLSv1_2 && PKCS1.contains(&scheme),
-        "pss" => PSS.contains(&scheme),
-        "pss256" => scheme == 0x0809,
-        "x25519" => false,
-        "ml-dsa-44" => version == TLSv1_3 && scheme == 0x0904,
-        "ml-dsa-65" => version == TLSv1_3 && scheme == 0x0905,
-        "ml-dsa-87" => version == TLSv1_3 && scheme == 0x0906,
-        curve if version == TLSv1_3 => {
-            [("p256", 0x0403), ("p384", 0x0503), ("p521", 0x0603)].contains(&(curve, scheme))
-        }
-        _ => ECDSA.contains(&scheme),
-    };
-    // What the version has at all. The rest is unknown to it whatever the key is.
-    const MLDSA: [u16; 3] = [0x0904, 0x0905, 0x0906];
-    let known = |version, scheme: u16| {
-        let own = if version == TLSv1_2 { PKCS1 } else { MLDSA };
-        [ECDSA, RSAE, PSS, own].concat().contains(&scheme)
-    };
-    let modern = SignaturePolicy::modern;
-    for (name, policy, keys_permitted, schemes_barred) in [
-        // PKCS#1 with SHA-512, and SHA-512 with ECDSA, are for certificates.
-        (
-            "public",
-            modern(),
-            &["p256", "p384", "rsa", "pss", "pss256"][..],
-            &[0x0601, 0x0603][..],
-        ),
-        (
-            "without P-256",
-            modern().without_curve(CurveId::P256),
-            &["p384", "rsa", "pss", "pss256"],
-            &[0x0601, 0x0603],
-        ),
-        (
-            "large RSA",
-            modern().with_min_rsa_bits(2049),
-            &["p256", "p384"],
-            &[0x0603],
-        ),
-        (
-            "transition",
-            Auth::P384OrMlDsa.signatures(),
-            &["p384", "ml-dsa-44", "ml-dsa-65", "ml-dsa-87"],
-            &[0x0403, 0x0603],
-        ),
-        (
-            "ML-DSA",
-            Auth::MlDsa.signatures(),
-            &["ml-dsa-44", "ml-dsa-65", "ml-dsa-87"],
-            &[],
-        ),
-        (
-            "private",
-            SignaturePolicy::private(),
-            &["p384"],
-            &[0x0403, 0x0603],
-        ),
-    ] {
-        for version in [TLSv1_2, TLSv1_3] {
-            let schemes = [
-                &ECDSA[..],
-                &RSAE,
-                &PSS,
-                &PKCS1,
-                &[0x0807, 0x0808, 0x0203, 0x0904, 0x0905, 0x0906],
-            ]
-            .concat();
-            for scheme in schemes {
-                for (kind, public, key) in &keys {
-                    let what = format!("{name} {version:?} {scheme:#06x} {kind}");
-                    let signed = signature(key.as_ref(), scheme, b"message");
-                    let judge = |signed: &[u8]| {
-                        let scheme = SignatureScheme(scheme);
-                        verify_signature(
-                            version, SIGNED, scheme, public, b"message", signed, &policy,
-                        )
-                    };
-                    let permitted =
-                        keys_permitted.contains(kind) && !schemes_barred.contains(&scheme);
-                    let result = judge(&signed);
-                    if !possible(version, scheme, kind) {
-                        let fault = if known(version, scheme) {
-                            ProtocolFault::SchemeKey(SIGNED)
-                        } else {
-                            ProtocolFault::SchemeVersion(SIGNED)
-                        };
-                        assert_eq!(result, Err(fault.into()), "{what}");
-                    } else if permitted {
-                        assert_eq!(result, Ok(()), "{what}");
-                        let mut broken = signed.clone();
-                        *broken.last_mut().unwrap() ^= 1;
-                        let result = judge(&broken);
-                        assert!(
-                            matches!(result, Err(Error::PeerSignatureInvalid(_))),
-                            "{what}: {result:?}"
-                        );
-                    } else {
-                        let named = matches!(
-                            result,
-                            Err(Error::DisallowedSignature { scheme: s, .. }) if s.0 == scheme
-                        );
-                        assert!(named, "{what}: {result:?}");
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// The groups that a client takes, best first.
-fn client_groups(policy: Policy, version: ProtocolVersion) -> &'static [NamedGroup] {
-    match (policy, version) {
-        (Hybrid | Private, _) => &[X25519MlKem768],
-        (PrivateP384, _) => &[Secp384r1MlKem1024],
-        (NoExchange | NoCurve256, TLSv1_3) => &[X25519MlKem768, Secp384r1],
-        (NoExchange | NoCurve256, _) => &[Secp384r1],
-        (_, TLSv1_3) => &[X25519MlKem768, Secp384r1, X25519, Secp256r1],
-        _ => &[Secp384r1, X25519, Secp256r1],
-    }
-}
-
-/// Peers that have one group each, for either role. The end with a P-384 certificate would
-/// miss the curve first in TLS 1.2, so there it is an RSA one.
-#[test]
-fn a_key_exchange_has_a_group_of_the_profile() {
-    let ca = Party::new("ca", P384);
-    let roots = roots_of(&ca.ca(&ca));
-    for policy in POLICIES.into_iter().chain([PrivateP384]) {
-        for &(version, versions) in policy.ways() {
-            let kind = if version == TLSv1_2 { Rsa } else { P384 };
-            let identity = Party::new("server", kind).under(&ca);
-            for group in NamedGroup::ALL {
-                if matches!(group, X25519MlKem768 | Secp384r1MlKem1024) && version == TLSv1_2 {
-                    continue;
-                }
-                let what = format!("{policy:?} {version:?} of {versions:?}: {group:?}");
-                let judge = |client: &ClientConfig, server: &ServerConfig, taken: bool, retried| {
-                    let mut client = Connection::client(client).unwrap();
-                    let mut server = Connection::server(server);
-                    let out = run(&mut client, &mut server);
-                    if !taken {
-                        let expected = Err(Error::NothingInCommon(Negotiated::Group));
-                        assert_eq!(out.server, expected, "{what}");
-                        return;
-                    }
-                    assert_eq!((out.client, out.server), (Ok(()), Ok(())), "{what}");
-                    for end in [&client, &server] {
-                        let info = end.handshake_info().unwrap();
-                        assert_eq!(info.version, version, "{what}");
-                        assert_eq!((info.group, info.retried), (group, retried), "{what}");
-                    }
-                };
-
-                let ours = client(policy.client(versions), &roots).build().unwrap();
-                let one = ServerPolicy::public()
-                    .versions(&[version])
-                    .with_groups(&[group]);
-                let one = server(one, identity.clone()).build().unwrap();
-                let shared = matches!(group, X25519MlKem768 | Secp384r1MlKem1024 | Secp384r1);
-                let taken = client_groups(policy, version).contains(&group);
-                judge(&ours, &one, taken, version == TLSv1_3 && !shared);
-
-                let ours = server(policy.server(versions), identity.clone());
-                let ours = ours.build().unwrap();
-                let one = ClientPolicy::public()
-                    .versions(&[version])
-                    .with_groups(&[group]);
-                let one = client(one, &roots).build().unwrap();
-                // No server takes P-256.
-                judge(&one, &ours, taken && group != Secp256r1, false);
-            }
-        }
-    }
-}
-
-/// A share of a server in TLS 1.2 for the group with this number, if it could have one.
-fn share(group: u16) -> Vec<u8> {
-    let mut rng = crate::test_util::drbg(b"share", b"profiles");
-    let mut on = |curve| {
-        let key = straumr_crypto::ec::BoxedEcdhPrivateKey::try_generate(curve, &mut rng).unwrap();
-        key.public_key().to_sec1()
-    };
-    match group {
-        0x17 => on(CurveId::P256),
-        0x18 => on(CurveId::P384),
-        0x19 => on(CurveId::P521),
-        0x1d => {
-            let key = straumr_crypto::ec::x25519::X25519PrivateKey::try_generate(&mut rng).unwrap();
-            key.public_key().as_bytes().to_vec()
-        }
-        // Nothing here has X448, and the hybrids are too long for the message.
-        _ => vec![9; 56],
-    }
-}
-
-/// A server that names a group which is not in the offer, in each message that names one.
-/// The numbers are those of P-256, P-384, P-521, X25519, X448 and the hybrids.
-#[test]
-fn a_server_cannot_choose_another_group() {
-    use crate::tls::codec::{CipherSuite, ExtensionType, HRR_RANDOM, ServerHello};
-    let ca = Party::new("ca", P384);
-    let roots = roots_of(&ca.ca(&ca));
-    for policy in POLICIES.into_iter().chain([PrivateP384]) {
-        for &(version, versions) in policy.ways() {
-            let ours = client(policy.client(versions), &roots).build().unwrap();
-            let offered = client_groups(policy, version);
-            for group in [0x17, 0x18, 0x19, 0x1d, 0x1e, 0x11ec, 0x11ed] {
-                if offered.iter().any(|g| g.codepoint() == group) {
-                    continue;
-                }
-                let what = format!("{policy:?} {version:?} of {versions:?}: {group:#06x}");
-                if version == TLSv1_2 {
-                    // The hello for both versions has the hybrid, and this version has none.
-                    let hello = Connection::client(&ours).unwrap().pop();
-                    let hello = codec::ClientHello::decode(&hello[9..]).unwrap();
-                    let said =
-                        codec::extension::find(&hello.extensions, ExtensionType::SUPPORTED_GROUPS);
-                    let said = codec::extension::parse_supported_groups(
-                        said.unwrap(),
-                        Message::ClientHello,
-                    )
-                    .unwrap();
-                    assert_eq!(said.contains(&Wire(0x11ec)), versions.len() > 1, "{what}");
-                    assert!(!said.contains(&Wire(0x11ed)), "{what}");
-                    let kind = if policy == NoAuth { Rsa } else { P384 };
-                    let party = Party::new("leaf", kind);
-                    let public = ServerPolicy::public().versions(&[version]);
-                    let honest = server(public, party.under(&ca)).build().unwrap();
-                    // Signed again each time and with a share that would do, so that it is about
-                    // the group alone.
-                    for (group, expected) in [
-                        (
-                            Some((group, share(group))),
-                            Err(ProtocolFault::UnofferedGroup12.into()),
-                        ),
-                        (None, Ok(Some(party.scheme()))),
-                    ] {
-                        let lie = Lie {
-                            shows: None,
-                            signs: Some((party.scheme(), party.key.as_ref())),
-                            group,
-                        };
-                        let result = lying_server(&ours, &honest, &lie);
-                        assert_eq!(result, expected, "{what}");
-                    }
-                    continue;
-                }
-                // To ask for it is refused for the group alone. To take it is also to take a
-                // share that there was not.
-                let mut share = group.to_be_bytes().to_vec();
-                let ask = share.clone();
-                codec::with_len_u16(&mut share, |key| key.extend_from_slice(&[4; 32]));
-                for (random, body, fault) in [
-                    (HRR_RANDOM, ask, ProtocolFault::RetryUnoffered),
-                    ([7; 32], share, ProtocolFault::UnsharedGroup),
-                ] {
-                    let hello = ServerHello {
-                        random,
-                        session_id: Vec::new(),
-                        cipher_suite: CipherSuite::AES_128_GCM_SHA256,
-                        extensions: vec![
-                            (ExtensionType::SUPPORTED_VERSIONS, vec![3, 4]),
-                            (ExtensionType::KEY_SHARE, body),
-                        ],
-                    };
-                    let mut client = Connection::client(&ours).unwrap();
-                    client.pop();
-                    let result = client.feed(&record(&hello.encode()));
-                    assert_eq!(result.err(), Some(fault.into()), "{what}");
-                }
-            }
-        }
-    }
-}
-
-/// A server of any profile asks for its best group rather than take a worse one that it has
-/// a key for.
-#[test]
-fn a_server_asks_for_the_best_group_of_its_profile() {
-    let ca = Party::new("ca", P384);
-    let roots = roots_of(&ca.ca(&ca));
-    for policy in POLICIES.into_iter().chain([PrivateP384]) {
-        let own = Party::new("server", P384).under(&ca);
-        let server = server(policy.server(&[TLSv1_3]), own).build().unwrap();
-        for shares in [&[Secp384r1][..], &[]] {
-            let best = client_groups(policy, TLSv1_3)[0];
-            let mut sparing = ClientPolicy::public().first_shares(shares);
-            if policy == PrivateP384 {
-                sparing = sparing.with_groups(&[best, Secp384r1]);
-            }
-            let mut client = Connection::client(&client(sparing, &roots).build().unwrap()).unwrap();
-            let out = run(&mut client, &mut Connection::server(&server));
-            assert_eq!((out.client, out.server), (Ok(()), Ok(())));
-            let info = client.handshake_info().unwrap();
-            assert_eq!((info.group, info.retried), (best, true), "{policy:?}");
-        }
     }
 }
 
@@ -1598,11 +946,11 @@ fn the_exact_terms_of_each_server_profile() {
     type Terms = (Vec<u16>, Vec<u16>, Vec<u16>, Vec<u16>);
     const PSS: [u16; 6] = [0x0804, 0x0805, 0x0806, 0x0809, 0x080a, 0x080b];
     let terms = |groups: &[Wire], suites: Vec<Suite>, request: &CertificateRequestPlan| -> Terms {
-        let numbers = |list: &[SignatureScheme]| list.iter().map(|s| s.0).collect();
+        let numbers = |list: &[SignatureScheme]| list.iter().map(|s| s.codepoint()).collect();
         let mut suites: Vec<_> = suites.iter().map(|s| s.codepoint()).collect();
         suites.sort_unstable();
         (
-            groups.iter().map(|g| g.0).collect(),
+            groups.iter().map(|g| g.codepoint()).collect(),
             suites,
             numbers(&request.schemes),
             numbers(&request.certificate_schemes),
@@ -1637,8 +985,8 @@ fn the_exact_terms_of_each_server_profile() {
             terms
         });
         // The same for TLS 1.3, where the client has to open it first.
-        let peer = if matches!(kind, MlDsa(_)) || new.groups == [Wire(0x11ed)] {
-            let exchange = if new.groups == [Wire(0x11ed)] {
+        let peer = if matches!(kind, MlDsa(_)) || new.groups == [Wire::numbered(0x11ed)] {
+            let exchange = if new.groups == [Wire::numbered(0x11ed)] {
                 Exchange::Secp384r1MlKem1024
             } else {
                 Exchange::X25519MlKem768
@@ -1745,7 +1093,11 @@ fn the_exact_terms_of_each_server_profile() {
             assert_eq!(offer.versions, [TLSv1_3]);
             assert_eq!(offer.groups, [group]);
             assert_eq!(offer.first_shares, [group]);
-            let names: Vec<_> = schemes.iter().copied().map(SignatureScheme).collect();
+            let names: Vec<_> = schemes
+                .iter()
+                .copied()
+                .map(SignatureScheme::numbered)
+                .collect();
             assert_eq!(offer.signature_schemes, names);
             assert_eq!(offer.certificate_schemes, Some(names));
             assert_eq!(
@@ -1972,7 +1324,10 @@ fn an_impossible_narrowing_builds_nothing() {
 
     // A key outside claims another curve than it has. In either role that is not believed.
     let chain = vec![ca.leaf(&Party::new("outside", P256))];
-    let schemes = vec![SignatureScheme(0x0403), SignatureScheme(0x0503)];
+    let schemes = vec![
+        SignatureScheme::numbered(0x0403),
+        SignatureScheme::numbered(0x0503),
+    ];
     let outside = Identity::new(chain, SigningKey::External { schemes }).unwrap();
     for policy in [NoAuth, NoCurve256, Private] {
         let versions = &[TLSv1_2, TLSv1_3];
@@ -2010,345 +1365,6 @@ const PRIVATE_AUTH: [(Auth, &[u16], Kind); 3] = [
     (Auth::MlDsa, &[0x0906, 0x0905, 0x0904], ML87),
 ];
 
-#[test]
-fn mldsa_local_and_external_identities_match_the_private_profile() {
-    for kind in [P256, P384, P521, Rsa, ML44, ML65, ML87] {
-        let party = Party::new("leaf", kind);
-        let chain = vec![party.leaf(&party)];
-        let local = Identity::new(chain.clone(), party.key()).unwrap();
-        let external =
-            Identity::with_signer(chain, Arc::new(LocalSigner::new(party.key()))).unwrap();
-        for (exchange, _) in EXCHANGES {
-            for (auth, schemes, _) in PRIVATE_AUTH {
-                for id in [&local, &external] {
-                    let allowed = schemes.contains(&party.scheme());
-                    let c = client(
-                        ClientPolicy::private_with(exchange, auth),
-                        &crate::tls::trust::a_strangers_root(),
-                    )
-                    .identity(id.clone());
-                    let s = server(ServerPolicy::private_with(exchange, auth), id.clone());
-                    for error in [c.build().err(), s.build().err()] {
-                        assert_eq!(
-                            error,
-                            (!allowed).then_some(ConfigError::IdentityNotPermitted),
-                            "{kind:?} {auth:?}"
-                        );
-                    }
-                }
-            }
-        }
-        if matches!(kind, MlDsa(_)) {
-            for id in [local, external] {
-                let c = client(
-                    ClientPolicy::public(),
-                    &crate::tls::trust::a_strangers_root(),
-                )
-                .identity(id.clone());
-                let s = server(ServerPolicy::public(), id);
-                assert_eq!(c.build().err(), Some(ConfigError::IdentityNotPermitted));
-                assert_eq!(s.build().err(), Some(ConfigError::IdentityNotPermitted));
-            }
-        }
-    }
-}
-
-#[test]
-fn mldsa_paths_and_peer_signatures_follow_the_selected_mode() {
-    let transition = Auth::P384OrMlDsa;
-    let exchange = Exchange::X25519MlKem768;
-    let strict = ClientPolicy::private_with(exchange, Auth::MlDsa);
-    let classic = Party::new("classic", P384);
-    let pq = Party::new("pq", ML65);
-    let ca = Party::new("issuer", ML44);
-    let leaf = Party::new("leaf", ML87);
-    let cross = vec![ca.leaf(&leaf), classic.ca(&ca), pq.ca(&ca)];
-    let mut both = roots_of(&classic.ca(&classic));
-    let by_classic = roots_of(&classic.ca(&classic));
-    both.add_der(pq.ca(&pq)).unwrap();
-    let pin = vec![classic.leaf(&leaf)];
-    let reverse = vec![pq.leaf(&classic)];
-    let check = |chain: &[Vec<u8>], roots: &RootCertStore, policy, party: &Party| {
-        let judge = client(policy, roots).build().unwrap();
-        Shown::by(party, chain.to_vec()).to_client(&judge, TLSv1_3)
-    };
-    assert_eq!(
-        check(&cross, &both, strict.clone(), &leaf),
-        Ok(Some(0x0906))
-    );
-    assert!(check(&cross, &by_classic, strict.clone(), &leaf).is_err());
-    assert_eq!(
-        check(&pin, &roots_of(&pin[0]), strict.clone(), &leaf),
-        Ok(Some(0x0906))
-    );
-    assert_eq!(
-        check(&reverse, &roots_of(&reverse[0]), strict, &classic),
-        Err(UNOFFERED(Message::CertificateVerify))
-    );
-    for (chain, party) in [(&pin, &leaf), (&reverse, &classic)] {
-        let policy = ClientPolicy::private_with(exchange, transition);
-        assert_eq!(check(chain, &both, policy, party), Ok(Some(party.scheme())));
-    }
-
-    // The other end can sign correctly under the wrong declared set or
-    // ignore a list that permits only one family. Check both engines.
-    for (auth, schemes, own) in PRIVATE_AUTH {
-        let root = Party::new("root", own);
-        let roots = roots_of(&root.ca(&root));
-        let judge = client(ClientPolicy::private_with(exchange, auth), &roots)
-            .build()
-            .unwrap();
-        let server = asking(
-            server(
-                ServerPolicy::private_with(exchange, auth),
-                Party::new("server", own).under(&root),
-            ),
-            &roots,
-        );
-        let party = Party::new("peer", own);
-        for scheme in [0x0503, 0x0904, 0x0905, 0x0906] {
-            let shown = Shown {
-                party: &party,
-                chain: vec![root.leaf(&party)],
-                scheme,
-                key: party.key.as_ref(),
-            };
-            let expected = if scheme == party.scheme() {
-                Ok(Some(scheme))
-            } else if schemes.contains(&scheme) {
-                Err(MISFIT(Message::CertificateVerify))
-            } else {
-                Err(UNOFFERED(Message::CertificateVerify))
-            };
-            assert_eq!(shown.to_client(&judge, TLSv1_3), expected);
-            let peer = client(ClientPolicy::private_with(exchange, transition), &roots)
-                .identity(shown.hostile())
-                .build()
-                .unwrap();
-            let mut judge = Connection::server(&server);
-            let result = run(&mut Connection::client(&peer).unwrap(), &mut judge);
-            assert_eq!(verdict(&judge, result.server, &result.client), expected);
-        }
-    }
-}
-
-#[test]
-fn mldsa_manual_signers_receive_the_complete_input_and_must_sign_it() {
-    let ca = Party::new("issuer", ML44);
-    let roots = roots_of(&ca.ca(&ca));
-    let leaf = Party::new("leaf", ML65);
-    let SigningKey::MlDsa(key) = leaf.key() else {
-        unreachable!()
-    };
-    let external =
-        |schemes| Identity::new(vec![ca.leaf(&leaf)], SigningKey::External { schemes }).unwrap();
-    let exchange = Exchange::X25519MlKem768;
-    let policy = ServerPolicy::private_with(exchange, Auth::MlDsa);
-    let wrong = external(vec![SignatureScheme::MLDSA44, SignatureScheme::MLDSA87]);
-    assert_eq!(
-        server(policy.clone(), wrong).build().err(),
-        Some(ConfigError::IdentityNotPermitted)
-    );
-    let id = external(vec![SignatureScheme::MLDSA87, SignatureScheme::MLDSA65]);
-    let c = client(
-        ClientPolicy::private_with(exchange, Auth::MlDsa).first_shares(&[]),
-        &roots,
-    )
-    .identity(id.clone())
-    .build()
-    .unwrap();
-    let s = asking(server(policy, id), &roots);
-    for bad in [Some(true), Some(false), None] {
-        let mut client = Connection::client(&c).unwrap();
-        let mut server = Connection::server(&s);
-        server.feed(&client.pop()).unwrap();
-        client.feed(&server.pop()).unwrap();
-        server.feed(&client.pop()).unwrap();
-        let sign = |end: &mut Connection, is_server| {
-            let request = end.signature_request().unwrap();
-            assert_eq!(request.scheme, SignatureScheme::MLDSA65);
-            assert_eq!(end.drive().err(), Some(Error::ManualSignatureRequired));
-            assert!(end.handshake_info().is_none());
-            assert_eq!(&request.message[..64], &[0x20; 64]);
-            let context = if is_server {
-                b"TLS 1.3, server CertificateVerify\0"
-            } else {
-                b"TLS 1.3, client CertificateVerify\0"
-            };
-            let hash_at = 64 + context.len();
-            assert_eq!(&request.message[64..hash_at], context);
-            assert!(matches!(request.message.len() - hash_at, 32 | 48));
-            let mut sig = key
-                .try_sign(&mut straumr_crypto::rng::OsRng, &request.message)
-                .unwrap();
-            if bad == Some(is_server) {
-                sig[0] ^= 1;
-                assert_eq!(end.provide_signature(sig), Err(Error::OwnSignatureInvalid));
-                return false;
-            }
-            end.provide_signature(sig).unwrap();
-            true
-        };
-        if !sign(&mut server, true) {
-            continue;
-        }
-        client.feed(&server.pop()).unwrap();
-        if !sign(&mut client, false) {
-            continue;
-        }
-        let out = run(&mut client, &mut server);
-        assert_eq!((out.client, out.server), (Ok(()), Ok(())));
-        for end in [&client, &server] {
-            let info = end.handshake_info().unwrap();
-            assert!(info.retried);
-            assert_eq!(info.peer_signature_scheme, Some(SignatureScheme::MLDSA65));
-        }
-    }
-}
-
-#[test]
-fn mldsa_signing_entropy_is_fallible_on_either_side() {
-    use core::sync::atomic::{AtomicUsize, Ordering};
-    use straumr_crypto::rng::EntropySource;
-    use straumr_crypto::rng::RngError;
-    struct FailOnSignature(AtomicUsize);
-    impl EntropySource for FailOnSignature {
-        fn try_fill(&self, dest: &mut [u8]) -> Result<(), RngError> {
-            // The client draws scalar, seeds, random. The server draws
-            // random, scalar and encapsulation randomness. Signing follows.
-            if self.0.fetch_add(1, Ordering::Relaxed) == 3 {
-                assert_eq!(dest.len(), 32);
-                dest[..16].fill(3);
-                return Err(RngError::Unavailable);
-            }
-            dest.fill(1);
-            Ok(())
-        }
-    }
-    let fail = || Arc::new(FailOnSignature(AtomicUsize::new(0)));
-    let ca = Party::new("issuer", ML44);
-    let leaf = Party::new("leaf", ML65);
-    let exchange = Exchange::Secp384r1MlKem1024;
-    let c = client(
-        ClientPolicy::private_with(exchange, Auth::MlDsa),
-        &roots_of(&ca.ca(&ca)),
-    )
-    .identity(leaf.under(&ca))
-    .build()
-    .unwrap();
-    let s = server(
-        ServerPolicy::private_with(exchange, Auth::MlDsa),
-        leaf.under(&ca),
-    )
-    .rng(fail())
-    .build()
-    .unwrap();
-    let error = Error::Entropy(RngError::Unavailable);
-    assert_eq!(
-        Connection::client(&c.to_builder().rng(fail()).build().unwrap()).err(),
-        Some(error.clone())
-    );
-    let mut c = Connection::client(&c).unwrap();
-    assert_eq!(Connection::server(&s).feed(&c.pop()), Err(error.clone()));
-    assert_eq!(
-        LocalSigner::new(leaf.key())
-            .start_sign(
-                SignatureScheme::MLDSA65,
-                b"m",
-                &FailOnSignature(AtomicUsize::new(3))
-            )
-            .err(),
-        Some(error)
-    );
-}
-
-#[test]
-fn mldsa_issuers_and_delegated_responders_use_chain_permissions() {
-    let exchange = Exchange::X25519MlKem768;
-    let transition = ClientPolicy::private_with(exchange, Auth::P384OrMlDsa);
-    let authority = |party: &Party| roots_of(&party.ca(party));
-    for (auth, schemes, own) in PRIVATE_AUTH {
-        let server_policy = ServerPolicy::private_with(exchange, auth);
-        let client_policy = ClientPolicy::private_with(exchange, auth);
-        let root = Party::new("root", own);
-        let roots = authority(&root);
-        let leaf = Party::new("leaf", own);
-        let own_id = leaf.under(&root);
-        let cert = |der| Certificate::from_der(der).unwrap();
-        let good = OcspResponseBuilder::good(
-            &cert(own_id.chain().leaf().to_vec()),
-            &cert(root.ca(&root)),
-            now(),
-            None,
-        )
-        .unwrap();
-        for kind in [P256, P384, P521, Rsa, ML44, ML65, ML87] {
-            let issuer = Party::new("issuer", kind);
-            let permitted = schemes.contains(&issuer.scheme());
-            let what = format!("{auth:?} with {kind:?}");
-            let through = vec![issuer.leaf(&leaf), root.ca(&issuer)];
-            let shown = Identity::new(through.clone(), leaf.key()).unwrap();
-            let error =
-                (!permitted).then_some(ConfigError::IdentityIssuerNotPermitted { index: 0 });
-            assert_eq!(
-                server(server_policy.clone(), shown.clone()).build().err(),
-                error,
-                "{what}"
-            );
-            assert_eq!(
-                client(client_policy.clone(), &roots)
-                    .identity(shown)
-                    .build()
-                    .err(),
-                error,
-                "{what}"
-            );
-            for (chain, store) in [
-                (through, roots.clone()),
-                (vec![issuer.leaf(&leaf)], authority(&issuer)),
-            ] {
-                let shown = Shown::by(&leaf, chain);
-                let c = client(client_policy.clone(), &store).build().unwrap();
-                let result = shown.to_client(&c, TLSv1_3);
-                assert_eq!(result.is_ok(), permitted, "{what} {result:?}");
-                let s = asking(server(server_policy.clone(), own_id.clone()), &store);
-                let peer = client(transition.clone(), &roots)
-                    .identity(shown.hostile())
-                    .build()
-                    .unwrap();
-                let result = meet(&peer, &s, TLSv1_3).1;
-                assert_eq!(result.is_ok(), permitted, "{what} {result:?}");
-            }
-
-            let delegated = root.certify(
-                &issuer,
-                20,
-                &[
-                    extension::basic_constraints(false, None).unwrap(),
-                    extension::extended_key_usage(&[oid::ID_KP_OCSP_SIGNING]).unwrap(),
-                ],
-            );
-            let response = good
-                .clone()
-                .delegated_responder_cert(delegated)
-                .sign(&issuer.signer().unwrap())
-                .unwrap();
-            let s = server(server_policy.clone(), own_id.clone())
-                .staple(|own| own.stapled_ocsp_response(response.to_der().to_vec()))
-                .build()
-                .unwrap();
-            let c = client(client_policy.clone(), &roots).build().unwrap();
-            let result = meet(&c, &s, TLSv1_3).0;
-            let outside = Reason::OcspResponse(OcspRefusal::Check(OcspCheckError::SignaturePolicy));
-            assert_eq!(
-                result,
-                if permitted {
-                    Ok(())
-                } else {
-                    Err(stapled(outside, 0, 0))
-                },
-                "{what}"
-            );
-        }
-    }
-}
+mod groups;
+mod mldsa;
+mod signatures;

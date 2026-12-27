@@ -82,6 +82,7 @@ its own socket options. A dynamic desktop origin is known only after a read.
 
 For failed opens, diagnostics report `ProxyLookupFailed` before a route can be
 tried and `ProxyRouteFailed` per failed attempt, including `LoginCapacity`.
+`ProxyTlsEstablished` says what TLS with an `https` proxy has settled, whatever becomes of the route.
 `ProxyOriginTlsFailed` says that a route was open and TLS with the origin failed over it, and how. A
 policy for the origin that gives no session is only in the error, since nothing was tried.
 `ProxyForward407` reports whether the transport took the whole request and
@@ -107,12 +108,16 @@ What else is told of the settings:
 ### Events of a lookup
 
 What happens while the settings are read, or a script is searched for, fetched, loaded or asked, is
-reported once the result is there and the lookup no longer waits for whoever reports. That goes
+reported once the part of it that others share is done, or can end without whoever reports. That goes
 for every event that comes of it: also the redirect of a script, a
-refused certificate of its server and a thread that the system did not give. So an application logger that
-needs a proxy itself can use the same resolver without waiting for itself. The events come on the thread that did the work, not
-always the one that they are about, and reporting them can delay the caller but does
+refused certificate of its server and a thread that the system did not give. The thread that reports them need not be the one that did the work or that
+asked, and reporting can delay the caller but does
 not use the lookup allowance. If the work panics, they are lost.
+
+So an observer or an application logger that needs a proxy itself can make a synchronous lookup, with the same resolver too,
+and from any event of the family. That is the one exception to
+[what a logger may do](timeouts-and-errors.md#process-wide-diagnostics-straumr-diagnostics). What a
+lookup can still wait for:
 
 - A `SettingsSource::reader` gets the same for what it calls on its own thread of `straumr-proxy`,
   such as `SystemSettings::read`, and of the client of `straumr-http`, and for the threads that those
@@ -120,10 +125,23 @@ not use the lookup allowance. If the work panics, they are lost.
   come before them. Not covered are threads of your own, those of the other crates, and
   connections that an HTTP client had open before: their events
   come at once, and a logger that then asks the resolver waits for the reader.
+- A reader that uses an HTTP client of the application shares its connections, its dials and its
+  limits with all that this client does. If the event is of a dial that is still under way there, the reader can wait
+  for that dial, which waits for the logger. Give a reader a client of its own.
 - A logger that causes another read with each event, as with a `refresh` of zero, never comes to an
   end. A guard against recursion does not help, since the events come one after the other.
+- A lookup of the logger's tells its own events, most of them before it returns and on its thread. The logger must
+  not hold a lock then that it takes for each event.
 - A synchronous lookup waits for work that is queued on the application's blocking pool. A logger that does
   one there can wait for ever if every thread of the pool does.
+- On the thread of an async runtime a lookup keeps other tasks waiting, and can itself need
+  one of them. A script that comes over TLS needs the roots of its policy, and a single task that cannot run
+  can hold up their load. Name lookups run out of places if tasks that cannot run have been given all of them. The
+  lookup can spend all its time on that, or wait for ever without a limit. Hand such an event to another thread.
+- The same goes for the thread of a blocking call of `ProxyConnector`. It can have a second route under
+  way while it tells what became of the first, and that one can be the next in turn to load the roots of a policy or
+  to look up a name. If the script of the lookup needs the same, the lookup waits for its own caller.
+- Code of the application that a lookup runs, such as a clock or a certificate verifier, must not wait for the logger.
 
 ## Environment variables and `NO_PROXY`
 
@@ -174,6 +192,51 @@ Its `source` preserves the parse error.
 `String` or `&str`, since they can hold a login. `no_proxy` is a plain `String`, and entries of it
 can be shown, so put no secret there. Which copies of a login are wiped is in
 [Security](security.md#what-is-wiped).
+
+### `ureq` reads the variables by its own rule
+
+`TlsConnector::agent` of `straumr-tls` builds an agent for `ureq`, whose default
+configuration takes a proxy from the same variables. `ureq` reads them itself, and one
+program that uses both can get two answers:
+
+- It keeps one proxy for every target, whatever the scheme: the first that it can read of
+  `ALL_PROXY`, `HTTPS_PROXY` and `HTTP_PROXY`.
+- A value that it cannot read is skipped. If no other variable has a proxy, the
+  request goes to the server directly.
+- `HTTP_PROXY` counts under CGI too, where the client that sent the request chooses it with a
+  `Proxy` header.
+- Loopback targets go through the proxy as well, unless `NO_PROXY` names them.
+- `NO_PROXY` is split at commas only, and spaces stay part of an entry. A name matches exactly, a
+  leading `.` or `*.` covers subdomains only, and there are no ports or address ranges.
+
+In a program that can run under CGI, or where a request must not go around the proxy, do not leave
+the choice to `ureq`: give its configuration a proxy that you made yourself, or `.proxy(None)`
+for none.
+
+The table has what each reader makes of some environments in which no other proxy variable is set.
+"direct" means that the variables name no proxy for the target. `straumr-proxy` asks the system
+settings then if none of the three proxy variables is set, and so does `ureq` on Windows if it was
+built with `win-system-proxy`.
+
+| Variables | Target | `straumr-proxy` | `ureq` |
+| --- | --- | --- | --- |
+| `HTTP_PROXY=http://one.test:8080` | `https://example.com` | direct | `http://one.test:8080` |
+| `HTTPS_PROXY=http://one.test:8080` | `http://example.com` | direct | `http://one.test:8080` |
+| `HTTP_PROXY=http://one.test:8080`, `HTTPS_PROXY=http://two.test:8080` | `http://example.com` | `http://one.test:8080` | `http://two.test:8080` |
+| `HTTPS_PROXY=http://one.test:8080`, `ALL_PROXY=http://two.test:8080` | `https://example.com` | `http://one.test:8080` | `http://two.test:8080` |
+| `HTTPS_PROXY=ftp://one.test`, `HTTP_PROXY=http://two.test:8080` | `https://example.com` | fails | `http://two.test:8080` |
+| `HTTPS_PROXY=ftp://one.test` | `https://example.com` | fails | direct |
+| `HTTP_PROXY=http://one.test:8080`, `REQUEST_METHOD=GET` | `http://example.com` | direct | `http://one.test:8080` |
+| `ALL_PROXY=http://one.test:8080` | `http://127.0.0.1` | direct | `http://one.test:8080` |
+| `ALL_PROXY=http://one.test:8080`, `NO_PROXY=example.com` | `https://example.com` | direct | direct |
+| `ALL_PROXY=http://one.test:8080`, `NO_PROXY=example.com` | `https://a.example.com` | direct | `http://one.test:8080` |
+| `ALL_PROXY=http://one.test:8080`, `NO_PROXY=.example.com` | `https://a.example.com` | direct | direct |
+| `ALL_PROXY=http://one.test:8080`, `NO_PROXY=.example.com` | `https://example.com` | direct | `http://one.test:8080` |
+| `ALL_PROXY=http://one.test:8080`, `NO_PROXY=example.com:443` | `https://example.com` | direct | `http://one.test:8080` |
+| `ALL_PROXY=http://one.test:8080`, `NO_PROXY=10.0.0.0/8` | `https://10.1.2.3` | direct | `http://one.test:8080` |
+| `ALL_PROXY=http://one.test:8080`, `NO_PROXY=other.test, example.com` | `https://example.com` | direct | `http://one.test:8080` |
+| `ALL_PROXY=http://one.test:8080`, `NO_PROXY=other.test` | `https://example.com` | `http://one.test:8080` | `http://one.test:8080` |
+| `ALL_PROXY=socks://one.test:1080` | `https://example.com` | `socks4://one.test:1080` | `socks5://one.test:1080` |
 
 ## Proxy URLs, schemes, and percent-encoding
 
@@ -625,7 +688,8 @@ script or its name does not resolve, and finishes with no script found when no c
     not even by address. So a failure of DNS that passes can hide a candidate, and what the
     search came to then is kept for `PacTuning::failure_ttl`, or a script from a later candidate
     for `script_ttl`. A resolver that is still trying when the time of the lookup is over ends the search
-    with an error, as below.
+    with an error, as below. A TLS connection that breaks without a goodbye
+    (`close_notify`) after its handshake is an error and is not skipped.
   - For a **guessed** `wpad.<domain>` host only: HTTP status `404`, `410`, or
     `421`; or a document that fails to load as JavaScript, does not contain
     `FindProxyForURL`, and is not served with

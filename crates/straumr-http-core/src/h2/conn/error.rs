@@ -105,7 +105,10 @@ impl fmt::Display for ConnError {
     }
 }
 
-impl std::error::Error for ConnError {
+impl std::error::Error for ConnError
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match &self.kind {
             ConnErrorKind::Frame(e) => Some(e),
@@ -257,7 +260,10 @@ impl std::fmt::Display for Rejection {
     }
 }
 
-impl std::error::Error for Rejection {
+impl std::error::Error for Rejection
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Malformed(rule) => Some(rule),
@@ -353,7 +359,10 @@ impl std::fmt::Display for Malformed {
     }
 }
 
-impl std::error::Error for Malformed {
+impl std::error::Error for Malformed
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Http(e) => Some(e),
@@ -380,7 +389,7 @@ impl fmt::Display for PeerGoAway {
     }
 }
 
-impl std::error::Error for PeerGoAway {}
+impl std::error::Error for PeerGoAway where Self: Send + Sync + 'static {}
 
 /// Why this side reset an open stream for a fault of its peer.
 #[non_exhaustive]
@@ -434,7 +443,10 @@ impl fmt::Display for StreamError {
     }
 }
 
-impl std::error::Error for StreamError {
+impl std::error::Error for StreamError
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Frame(error) => Some(error),

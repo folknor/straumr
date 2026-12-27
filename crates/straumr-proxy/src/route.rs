@@ -124,7 +124,10 @@ impl fmt::Display for ConnectError {
         }
     }
 }
-impl std::error::Error for ConnectError {
+impl std::error::Error for ConnectError
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.0.error)
     }
@@ -141,12 +144,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn errors_cross_threads_and_stay_small() {
-        fn both<T: Send + Sync>() {}
-        both::<Error>();
-        both::<ConnectError>();
-        both::<FailedRoute>();
-        both::<crate::LoginError>();
+    fn a_failure_of_routes_stays_small() {
         assert_eq!(size_of::<ConnectError>(), size_of::<usize>());
     }
 }

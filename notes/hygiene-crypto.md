@@ -60,41 +60,9 @@ that `NOTICE` names, and credit or rule out each.
 
 Bench: PARTLY - if other code has to replace them: `brokkr bench digest --algo sha512 --mask haswell` for the AVX2 SHA-512 (check record.child.kernel_sha512), wall, and `brokkr bench tls-bulk --suite tls13-chacha20 --mask sandybridge,haswell --record-bytes 200,16384`, wall, for Poly1305. Missed: Poly1305 without the cipher. Where the code came from is no measurement.
 
-## CRY-056 - The error types for public-key operations differ by algorithm
+## CRY-068 - Point formulas written twice
 
 *From `tls-pubkey`; paths relative to `crates/straumr-crypto/`, or its `src/`.*
-
-`rsa`, `ec` and `mldsa` each have an `Error` enum with a `Verification` variant.
-ECDH shares `ec::Error` with ECDSA. X25519 has a separate
-`ec::x25519::X25519Error` for a small-order peer and errors reading a key.
-ML-KEM uses the unit struct `KeyValidationError` for key validation.
-
-Bench: N/A
-
-## CRY-067 - "Boxed" no longer distinguishes anything
-
-*From `tls-pubkey`; paths relative to `crates/straumr-crypto/`, or its `src/`.*
-
-`BoxedRsaPublicKey`, `BoxedRsaPrivateKey`, `BoxedEcPublicKey`,
-`BoxedEcdsaPrivateKey`, `BoxedEcdhPrivateKey`, `BoxedEcdsaSignature`,
-`ec::boxed`, `derive_crt_boxed`, `miller_rabin_boxed`, `inv_mod_ct_boxed` and more
-were named against const-generic siblings. The remaining pairs include
-`Uint` / `BoxedUint` and `MontModulus` / `BoxedMontModulus`. The prefix is in the
-public API and says how the number is stored.
-
-The test `ecdh_p256_matches_const_generic` (`ec/boxed.rs`) says it compares with
-the const-generic implementation. It checks that two parties agree.
-
-Bench: N/A
-
-## CRY-068 - The generic P-256 engine, and point formulas written twice
-
-*From `tls-pubkey`; paths relative to `crates/straumr-crypto/`, or its `src/`.*
-
-`curve_params!` builds `P256_ENGINE`, a complete generic engine. Production uses
-it for decoding a point (`is_on_curve`, `decompress`) and for its constants. All
-its scalar multiplication on P-256 is for tests, as an oracle. That is a fair
-use, but the code does not say that the P-256 instance is half a test tool.
 
 The complete addition formulas for `a = -3` (Renes, Costello, Batina, algorithms
 4, 5 and 6) are transcribed twice, in `ec/weierstrass.rs` (`add_complete`,
@@ -125,16 +93,3 @@ generality is probably worth making live; I have not measured it. ECDSA on P-384
 is in the bench `signature`, ECDH in `key-agreement`.
 
 Bench: COVERED - `brokkr bench signature --key ecdsa-p384 --op sign,keygen` and `brokkr bench key-agreement --group p384`, kv.us_per_op, for safegcd in place of Fermat; the same with `ecdsa-p256`, `--group p256` and `--group x25519` for a cut to four limbs. P-521 is in no bench.
-
-## CRY-072 - Keys on the heap, arithmetic on the stack
-
-*From `tls-pubkey`; paths relative to `crates/straumr-crypto/`, or its `src/`.*
-
-EC keys and signatures are `BoxedUint`, and every operation converts with
-`narrow` and `widen`. `narrow` cuts off high limbs silently and its doc says why
-that is safe. This boundary explains why `ecdsa::public_key` calls
-`expect("validated nonzero scalar")` after key validation. A `[u8; 66]`-backed
-or `Uint<9>` scalar with a private constructor would carry the validation in the
-type.
-
-Bench: COVERED - `brokkr bench signature --key ecdsa-p256,ecdsa-p384 --op sign,verify,keygen`, kv.us_per_op, and kv.allocations_per_op with `--build allocations`; `brokkr bench key-load --key ecdsa-p256,ecdsa-p384`, wall and the same allocations, for the import.

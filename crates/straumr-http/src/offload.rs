@@ -11,19 +11,18 @@
 //! A waker is the executor's code. It can poll the task at once, or panic. So one is
 //! called with no lock held and only after everything is up to date that a task could look
 //! at: the result, and the place, which is free or already the next caller's.
+use crate::locks::{LaterLock, PlacesLock};
 use std::{
     cell::RefCell,
     collections::VecDeque,
     io, mem,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     sync::{Arc, Weak},
-    task::{Context, Poll, Waker},
+    task::{Context, Poll},
     thread,
 };
-use straumr_base::{
-    Lock,
-    panics::{Contained, discard, wake_all},
-};
+use straumr_base::panics::{CallerWaker, Contained, discard, wake_all};
+use straumr_diagnostics::{Event, NamedThread, gather, pass_on};
 
 /// Runs `work` on a thread of its own, and a panic of it goes on here. An error is that of the
 /// thread, which did not start.
@@ -31,6 +30,10 @@ use straumr_base::{
 /// Once the thread has started the work runs to its end, also if this is dropped. It has the
 /// place until then. `settle` is told what came of it, or nothing after a panic, before
 /// anybody is woken, and must not panic. It is dropped unused if there is no thread.
+///
+/// A logger can need what this is for, such as the roots of a policy, and nobody but this thread
+/// can give it to it. So events of the work, or that there is no thread, are told once all of that is done, unless
+/// whoever asked gathers them.
 pub(crate) async fn run<T: Send + 'static>(
     place: Place,
     work: impl FnOnce() -> T + Send + 'static,
@@ -40,19 +43,24 @@ pub(crate) async fn run<T: Send + 'static>(
     let promise = Arc::clone(&done);
     let body = move || {
         // panic: goes to whoever waits. If nobody does, `Contained` drops it.
-        let outcome = catch_unwind(AssertUnwindSafe(work));
-        let _all = Together::begin();
+        let (outcome, events) = gather(|| catch_unwind(AssertUnwindSafe(work)));
+        // Whoever gathers has them by the time that it has the outcome.
+        let events = pass_on(events);
+        let all = Together::begin();
         settle(outcome.as_ref().ok());
         promise.put(Contained::new(Some(outcome)));
         drop(place);
+        drop(all);
+        tell(events);
     };
-    {
-        // Without a thread the place and what `settle` has are given back here.
-        let _all = Together::begin();
-        // Somebody waits for it, so its events go where that one's go.
-        let body = straumr_diagnostics::carry(body);
-        straumr_diagnostics::NamedThread::new("offload").spawn(body)?;
-    }
+    // Somebody waits for it, so its events go where that one's go.
+    let body = straumr_diagnostics::carry(body);
+    // Without a thread the place and what `settle` has are given back here.
+    let all = Together::begin();
+    let (started, refusal) = gather(|| NamedThread::new("offload").spawn(body));
+    drop(all);
+    tell(refusal);
+    started?;
     let outcome: thread::Result<T> = done
         .wait(|outcome: &mut Contained<Option<_>>| outcome.take().expect("taken only here"))
         .await;
@@ -60,9 +68,15 @@ pub(crate) async fn run<T: Send + 'static>(
     Ok(outcome.unwrap_or_else(|panic| resume_unwind(panic)))
 }
 
+fn tell(events: Vec<Event>) {
+    for event in events {
+        straumr_diagnostics::report!(event);
+    }
+}
+
 thread_local! {
     /// Who is to be woken by this thread, while a [`Together`] is there.
-    static WAKES: RefCell<Option<VecDeque<Waker>>> = const { RefCell::new(None) };
+    static WAKES: RefCell<Option<VecDeque<CallerWaker>>> = const { RefCell::new(None) };
 }
 
 /// While the first one on a thread lasts, wakes are put off. It then wakes them one after the
@@ -99,7 +113,7 @@ impl Drop for Together {
     }
 }
 
-fn wake(wakers: Vec<Waker>) {
+fn wake(wakers: Vec<CallerWaker>) {
     let _all = Together::begin();
     let mut left = Some(wakers);
     let _gone = WAKES.try_with(|wakes| {
@@ -112,18 +126,18 @@ fn wake(wakers: Vec<Waker>) {
 }
 
 /// A value that is not there yet, for any number of tasks.
-pub(crate) struct Later<T>(Lock<Held<T>>);
+pub(crate) struct Later<T>(LaterLock<Held<T>>);
 
 struct Held<T> {
     value: Option<T>,
     /// One for each wait that was polled and is not over, with that of its last poll.
-    waiting: Vec<(u64, Waker)>,
+    waiting: Vec<(u64, CallerWaker)>,
     next: u64,
 }
 
 impl<T> Default for Later<T> {
     fn default() -> Self {
-        Self(Lock::new(Held {
+        Self(LaterLock::new(Held {
             value: None,
             waiting: Vec::new(),
             next: 0,
@@ -164,7 +178,7 @@ struct Waiting<'a, T> {
 
 impl<T> Waiting<'_, T> {
     fn poll<R>(&mut self, cx: &Context<'_>, look: &mut impl FnMut(&mut T) -> R) -> Poll<R> {
-        let mut waker = Some(cx.waker().clone());
+        let mut waker = Some(CallerWaker::new(cx.waker()));
         let mut held = self.later.0.lock();
         let found = held.value.as_mut().map(look);
         if found.is_none() {
@@ -196,7 +210,7 @@ impl<T> Drop for Waiting<'_, T> {
 
 /// How many pieces of work can run at a time. Whoever finds no place free gets one in the order
 /// of asking.
-pub(crate) struct Places(Lock<Queue>);
+pub(crate) struct Places(PlacesLock<Queue>);
 
 struct Queue {
     free: usize,
@@ -209,7 +223,7 @@ pub(crate) struct Place(Option<Arc<Places>>);
 
 impl Places {
     pub(crate) fn new(count: usize) -> Arc<Self> {
-        Arc::new(Self(Lock::new(Queue {
+        Arc::new(Self(PlacesLock::new(Queue {
             free: count,
             waiting: VecDeque::new(),
         })))
@@ -275,6 +289,7 @@ mod tests {
         },
         task::Wake,
     };
+    use straumr_base::Lock;
     use straumr_test_support::{eventually, patience, watched};
 
     type Task = Pin<Box<dyn Future<Output = ()> + Send>>;

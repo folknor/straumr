@@ -1,0 +1,390 @@
+use super::*;
+
+/// The callers know at once. The peer is told after them and gets a moment to
+/// read it. A request whose caller was told that it was not sent is not sent.
+#[test]
+fn a_connection_that_fails_tells_the_peer_why() {
+    // The first turn writes nothing, or everything, before the fault comes.
+    for written in [false, true] {
+        let (mut p, mut call) = pumped(h2, Duration::MAX, Body::bytes(b"abc"));
+        p.script.0.lock().unwrap().writes = written;
+        p.push(&SETTINGS);
+        p.run();
+        p.push(&BAD);
+        p.turn();
+        assert_eq!(call.refusal(), ErrorKind::Protocol);
+        let sent = if written {
+            Dispatch::Sent
+        } else {
+            Dispatch::NotSent
+        };
+        assert_eq!(evidence(&call).dispatch, sent);
+        assert!(p.entry.leaving() && !p.done);
+        p.script.0.lock().unwrap().writes = true;
+        p.run();
+        let frames = frames(&p.output());
+        assert_eq!(frames[0].0, 4, "SETTINGS come first");
+        assert_eq!(frames.iter().any(|frame| frame.0 == 1), written);
+        // FRAME_SIZE_ERROR.
+        let last = (7, 0, vec![0, 0, 0, 0, 0, 0, 0, 6]);
+        assert_eq!(frames.last(), Some(&last));
+        // It reads on until the peer ends as well.
+        p.push(&SETTINGS);
+        p.run();
+        assert!(!p.done && p.script.0.lock().unwrap().input.is_empty());
+        p.push(b"");
+        p.run();
+        assert!(p.done);
+    }
+}
+
+#[test]
+fn a_goodbye_has_an_end() {
+    let failed = |writes| {
+        let (mut p, mut call) = pumped(h2, Duration::MAX, Body::empty());
+        p.push(&SETTINGS);
+        p.run();
+        p.script.0.lock().unwrap().writes = writes;
+        p.push(&BAD);
+        p.run();
+        assert_eq!(call.refusal(), ErrorKind::Protocol);
+        assert!(!p.done);
+        p
+    };
+    // The peer reads nothing, or does not end.
+    for writes in [false, true] {
+        let mut p = failed(writes);
+        p.script.0.lock().unwrap().now += FAREWELL_TIME;
+        p.run();
+        assert!(p.done);
+    }
+    // It sends on and on.
+    let mut p = failed(true);
+    for _ in 0..FAREWELL_BYTES / READ_BLOCK {
+        assert!(!p.done);
+        p.push(&[0; READ_BLOCK]);
+        p.run();
+    }
+    assert!(p.done);
+    // It is gone.
+    let mut p = failed(false);
+    {
+        let mut script = p.script.0.lock().unwrap();
+        script.writes = true;
+        script.breaks = Some(Vec::new());
+    }
+    p.run();
+    assert!(p.done);
+}
+
+#[test]
+fn a_ping_timeout_is_told_to_the_peer() {
+    let (mut p, mut call) = pumped(h2, Duration::MAX, Body::empty());
+    p.push(&SETTINGS);
+    p.run();
+    for wait in [IDLE, PING] {
+        p.pass(wait);
+        p.run();
+    }
+    assert_eq!(call.refusal(), ErrorKind::PingTimeout);
+    let (kind, _, payload) = frames(&p.output()).pop().unwrap();
+    assert_eq!((kind, &payload[..8]), (7, &[0; 8][..]));
+    assert_eq!(&payload[8..], b"ping timeout");
+}
+
+const NO_CONTENT: &[u8] = b"HTTP/1.1 204 No Content\r\n\r\n";
+/// One request was answered, and nobody uses the connection.
+fn pooled() -> Pumped {
+    let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+    p.run();
+    p.push(NO_CONTENT);
+    p.run();
+    drop(call.answer().unwrap());
+    p.run();
+    assert!(p.entry.idle() && !p.done);
+    p
+}
+fn idle_time() -> u64 {
+    Config::default().idle_pool.unwrap().timeout.get().as_secs()
+}
+
+/// Over TLS that is what tells the peer that nothing is missing. It asks for no
+/// answer to it, and is not said of a transport that has failed.
+#[test]
+fn every_end_closes_a_transport_that_still_works() {
+    let ended = |mut p: Pumped, closes, how| {
+        p.run();
+        assert!(p.done, "{how}");
+        assert_eq!(p.closes(), closes, "{how}");
+        p.output()
+    };
+    let p = pooled();
+    let sent = p.output();
+    p.pass(idle_time());
+    assert_eq!(ended(p, 1, "expired"), sent);
+    for reason in [Retirement::EvictedForHost, Retirement::PoolClosed] {
+        let p = pooled();
+        p.entry.capacity().drain(reason);
+        assert_eq!(ended(p, 1, "retired"), sent);
+    }
+    let p = pooled();
+    p.push(b"");
+    assert_eq!(ended(p, 1, "the peer was first"), sent);
+    let p = pooled();
+    p.push(b"x");
+    assert_eq!(ended(p, 1, "HTTP/1.1 has nothing to say of a fault"), sent);
+    let p = pooled();
+    p.script.0.lock().unwrap().ends = Some(TlsError::BadRecordMac);
+    assert_eq!(ended(p, 0, "a failed read"), sent);
+    let (mut p, call) = pumped(h1, Duration::MAX, Body::empty());
+    p.run();
+    drop(call);
+    assert_eq!(ended(p, 1, "given up"), sent);
+    // The answer is read all the same, and what comes behind it changes nothing.
+    for behind in [&b""[..], b"x"] {
+        let (p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+        p.script.0.lock().unwrap().breaks = Some(vec![NO_CONTENT.to_vec(), behind.to_vec()]);
+        assert!(ended(p, 0, "a failed write").is_empty());
+        call.answer().unwrap();
+    }
+
+    // Nothing of it goes to a peer that has ended in the middle of a frame.
+    let (mut p, mut call) = pumped(h2, Duration::MAX, Body::empty());
+    p.push(&SETTINGS);
+    p.run();
+    p.push(&H2_HEAD[..4]);
+    p.push(b"");
+    let output = ended(p, 1, "cut off");
+    assert!(frames(&output).iter().all(|frame| frame.0 != 7));
+    assert_eq!(call.refusal(), ErrorKind::Truncated);
+    let (mut p, call) = pumped(h2, Duration::MAX, Body::empty());
+    p.push(&SETTINGS);
+    p.push(&[0, 0, 1, 1, 5, 0, 0, 0, 1, 0x89]);
+    p.run();
+    drop(call);
+    p.entry.capacity().drain(Retirement::PoolClosed);
+    let output = ended(p, 1, "HTTP/2 retired");
+    assert!(frames(&output).iter().all(|frame| frame.0 != 7));
+}
+
+#[test]
+fn a_goodbye_goes_on_for_a_moment_if_nobody_is_held_up() {
+    let leaving = |early| {
+        let mut p = pooled();
+        p.script.0.lock().unwrap().early = early;
+        p.entry.capacity().drain(Retirement::PoolClosed);
+        p.run();
+        assert_eq!((p.closes(), p.done), (1, early == 0));
+        p
+    };
+    leaving(0);
+    // It takes a second attempt, before the time is up and too late.
+    let last = FAREWELL_TIME - Duration::from_nanos(1);
+    for (passed, closes) in [(last, 2), (FAREWELL_TIME, 1)] {
+        let mut p = leaving(1);
+        p.script.0.lock().unwrap().now += passed;
+        p.run();
+        assert_eq!((p.closes(), p.done), (closes, true));
+    }
+    // Somebody needs the slot, and the time stands still.
+    let mut p = leaving(usize::MAX);
+    let slot = p.slots.claim().unwrap();
+    assert!(!p.woken.0.load(SeqCst));
+    let mut wait = std::pin::pin!(slot.wait());
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    assert!(wait.as_mut().poll(&mut cx).is_pending());
+    assert!(p.woken.0.load(SeqCst));
+    p.run();
+    assert_eq!((p.closes(), p.done), (1, true));
+    assert!(slot.granted());
+    // Somebody comes for it during the one attempt.
+    let mut p = pooled();
+    let came = Arc::new(std::sync::Mutex::new(None));
+    {
+        let (slots, came) = (Arc::clone(&p.slots), Arc::clone(&came));
+        let mut script = p.script.0.lock().unwrap();
+        script.early = usize::MAX;
+        script.at_close = Some(Box::new(move || *came.lock().unwrap() = slots.claim()));
+    }
+    p.entry.capacity().drain(Retirement::PoolClosed);
+    p.run();
+    assert_eq!((p.closes(), p.done), (1, true));
+    assert!(came.lock().unwrap().take().unwrap().granted());
+}
+
+/// The proxy is asked once there is a request, which waits in the queue until then. All
+/// that can end that wait does so without its caller.
+#[test]
+fn a_request_waits_for_a_proxy_to_be_ready() {
+    #[derive(Default)]
+    struct Asked {
+        count: std::sync::atomic::AtomicUsize,
+        ready: AtomicBool,
+        waker: std::sync::Mutex<Option<Waker>>,
+    }
+    struct Hook(Arc<Asked>);
+    impl ForwardProxy for Hook {
+        fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+            self.0.count.fetch_add(1, SeqCst);
+            *self.0.waker.lock().unwrap() = Some(cx.waker().clone());
+            if self.0.ready.load(SeqCst) {
+                return Poll::Ready(());
+            }
+            Poll::Pending
+        }
+        fn authorize(self: Box<Self>, _: &http::Method, _: &str) -> Result<PreparedForward> {
+            assert!(self.0.ready.load(SeqCst));
+            Ok(PreparedForward {
+                header: None,
+                exchange: self,
+            })
+        }
+    }
+    impl ForwardExchange for Hook {
+        fn before_write(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn response(
+            self: Box<Self>,
+            _: straumr_http_core::Status,
+            _: &[&[u8]],
+            _: Dispatch,
+        ) -> Result<()> {
+            Ok(())
+        }
+    }
+    #[derive(Clone, Copy, Debug)]
+    enum Ends {
+        Ready,
+        Late,
+        GivenUp,
+        Closed,
+    }
+    for ends in [Ends::Ready, Ends::Late, Ends::GivenUp, Ends::Closed] {
+        let asked = Arc::<Asked>::default();
+        let hook = Box::new(Hook(Arc::clone(&asked)));
+        let (w, first) = wired(|cfg, _| http1::H1Engine::new(cfg, Some(hook)));
+        let end = w.now + Duration::from_secs(5);
+        let mut p = pump_of(w);
+        p.run();
+        assert_eq!(asked.count.load(SeqCst), 0, "there is no request yet");
+        let mut call = queued(first, end.into(), Body::empty());
+        p.run();
+        assert!(asked.count.load(SeqCst) > 0 && p.output().is_empty());
+        assert!(!p.done && call.pipe.progress.dispatch() != Dispatch::Sent);
+        assert_eq!(p.script.0.lock().unwrap().sleeps, Some(end));
+        match ends {
+            Ends::Ready => {
+                asked.ready.store(true, SeqCst);
+                asked.waker.lock().unwrap().take().unwrap().wake();
+                assert!(p.woken.0.load(SeqCst), "nobody hears of it");
+                p.run();
+                assert!(p.output().starts_with(b"POST http://example.test/ "));
+                continue;
+            }
+            Ends::Late => {
+                p.pass(5);
+                p.run();
+                assert_eq!(call.refusal(), ErrorKind::TotalTimeout);
+                assert!(evidence(&call).unprocessed);
+            }
+            Ends::GivenUp => {
+                drop(call);
+                let before = asked.count.load(SeqCst);
+                p.run();
+                assert_eq!(asked.count.load(SeqCst), before);
+            }
+            Ends::Closed => {
+                p.entry.capacity().drain(Retirement::PeerClosed);
+                p.run();
+                assert_eq!(call.refusal(), ErrorKind::ConnectionClosed);
+                assert!(evidence(&call).unprocessed);
+                assert!(p.done);
+                assert_eq!(Arc::strong_count(&asked), 1, "it holds a turn");
+            }
+        }
+        assert!(p.output().is_empty(), "{ends:?}");
+    }
+}
+
+/// What it holds can be a password that another connection waits to try. That
+/// may not happen while something of the head can still go out.
+#[test]
+fn a_goodbye_does_not_keep_what_a_proxy_login_holds() {
+    type Socket = Arc<std::sync::OnceLock<std::sync::Weak<std::sync::Mutex<Scripted>>>>;
+    struct Hook {
+        socket: Socket,
+        /// Whether the pump still had the socket when this was dropped.
+        dropped: Arc<std::sync::OnceLock<bool>>,
+    }
+    impl Drop for Hook {
+        fn drop(&mut self) {
+            // The test has one, and so does the clock while the pump runs.
+            let socket = self.socket.get().unwrap().strong_count() > 1;
+            self.dropped.set(socket).unwrap();
+        }
+    }
+    impl ForwardProxy for Hook {
+        fn authorize(self: Box<Self>, _: &http::Method, _: &str) -> Result<PreparedForward> {
+            Ok(PreparedForward {
+                header: None,
+                exchange: self,
+            })
+        }
+    }
+    impl ForwardExchange for Hook {
+        fn before_write(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn response(
+            self: Box<Self>,
+            _: straumr_http_core::Status,
+            _: &[&[u8]],
+            _: Dispatch,
+        ) -> Result<()> {
+            Ok(())
+        }
+    }
+    // How much of the head is taken, if there is a request at all, and whether the
+    // task is taken down.
+    for (taken, cancelled) in [
+        (None, false),
+        (Some(0), false),
+        (Some(3), false),
+        (Some(usize::MAX), false),
+        (Some(3), true),
+    ] {
+        let (socket, dropped) = (Socket::default(), Arc::default());
+        let hook = Box::new(Hook {
+            socket: Arc::clone(&socket),
+            dropped: Arc::clone(&dropped),
+        });
+        let (w, first) = wired(|cfg, _| http1::H1Engine::new(cfg, Some(hook)));
+        let mut p = pump_of(w);
+        assert!(socket.set(Arc::downgrade(&p.script.0)).is_ok());
+        {
+            let mut script = p.script.0.lock().unwrap();
+            script.room = taken.unwrap_or(0);
+            script.early = usize::MAX;
+        }
+        let call = taken.map(|_| queued(first, Deadline::NEVER, Body::empty()));
+        p.run();
+        assert!(!p.done && dropped.get().is_none());
+        let output = p.output();
+        // From here on it would take the rest.
+        p.script.0.lock().unwrap().room = usize::MAX;
+        if cancelled {
+            p.pump = Box::pin(std::future::pending());
+            assert_eq!(dropped.get(), Some(&false));
+            continue;
+        }
+        drop(call);
+        p.entry.capacity().drain(Retirement::PoolClosed);
+        p.run();
+        assert_eq!(p.closes(), 1);
+        let unsent = taken.unwrap_or(0) == 0;
+        assert_eq!(p.done, !unsent, "{taken:?}");
+        assert_eq!(dropped.get(), Some(&unsent), "{taken:?}");
+        assert_eq!(p.output(), output, "{taken:?}");
+    }
+}

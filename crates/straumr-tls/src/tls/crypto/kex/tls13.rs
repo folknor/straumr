@@ -4,7 +4,6 @@
 
 use super::ecdhe::{Curve, EcdheKey};
 use crate::tls::codec::{NamedGroup as Group, RawExtension, extension};
-use crate::tls::crypto::Secret;
 use crate::tls::{Error, HandshakeMessage, KeyShareRule, ProtocolFault};
 use alloc::{boxed::Box, vec::Vec};
 use straumr_crypto::ec::CurveId;
@@ -41,6 +40,9 @@ fn seeds(rng: &mut impl RngCore) -> Result<Seeds, Error> {
         .map_err(Error::Entropy)?;
     Ok(bytes)
 }
+
+/// The input to HKDF-Extract that a group makes.
+type EcdheSecret = Zeroizing<Vec<u8>>;
 
 const P384: Curve = Curve::Nist(CurveId::P384);
 
@@ -157,7 +159,7 @@ impl ClientExchange {
     }
 
     /// With the share `peer` of the ServerHello.
-    pub(crate) fn agree(&self, group: Group, peer: &[u8]) -> Result<Secret, Error> {
+    pub(crate) fn agree(&self, group: Group, peer: &[u8]) -> Result<EcdheSecret, Error> {
         const FROM: HandshakeMessage = HandshakeMessage::ServerHello;
         let (_, key) = self
             .sent
@@ -166,7 +168,7 @@ impl ClientExchange {
             .find(|(g, _)| *g == group)
             .ok_or(ProtocolFault::UnsharedGroup)?;
         match key {
-            Sent::Ecdhe(key) => Ok(Secret::new(&key.agree(peer, FROM)?)),
+            Sent::Ecdhe(key) => key.agree(peer, FROM),
             Sent::X25519MlKem768(key, dk) => {
                 let (ct, x) = split::<{ MlKem768Ciphertext::BYTES }, 32>(peer, FROM)?;
                 let dh = key.agree(&x, FROM)?;
@@ -189,7 +191,7 @@ pub(crate) fn server(
     group: Group,
     peer: &[u8],
     rng: &mut (impl RngCore + CryptoRng),
-) -> Result<(Vec<u8>, Secret), Error> {
+) -> Result<(Vec<u8>, EcdheSecret), Error> {
     let (share, secret) = answer(group, peer, rng)?;
     Ok((super::outgoing(share), secret))
 }
@@ -198,13 +200,13 @@ fn answer(
     group: Group,
     peer: &[u8],
     rng: &mut (impl RngCore + CryptoRng),
-) -> Result<(Vec<u8>, Secret), Error> {
+) -> Result<(Vec<u8>, EcdheSecret), Error> {
     const FROM: HandshakeMessage = HandshakeMessage::ClientHello;
     let bad_key = || ProtocolFault::KeyShare(FROM, KeyShareRule::EncapsulationKey);
     if let Some(curve) = Curve::of(group) {
         let key = EcdheKey::generate(curve, rng)?;
         let dh = key.agree(peer, FROM)?;
-        return Ok((key.share(), Secret::new(&dh)));
+        return Ok((key.share(), dh));
     }
     match group {
         Group::X25519MLKEM768 => {
@@ -243,18 +245,20 @@ fn split<const A: usize, const B: usize>(
         .ok_or(ProtocolFault::KeyShare(message, KeyShareRule::Length).into())
 }
 
-fn x_combined(dh: &[u8], kem: &SharedSecret<32>) -> Secret {
-    let mut combined = Zeroizing::new([0; 64]);
-    combined[..32].copy_from_slice(kem);
-    combined[32..].copy_from_slice(dh);
-    Secret::new(&combined[..])
+fn x_combined(dh: &[u8], kem: &SharedSecret<32>) -> EcdheSecret {
+    joined(&kem[..], dh)
 }
 
-fn p_combined(dh: &[u8], kem: &SharedSecret<32>) -> Secret {
-    let mut combined = Zeroizing::new([0; 80]);
-    combined[..48].copy_from_slice(dh);
-    combined[48..].copy_from_slice(kem);
-    Secret::new(&combined[..])
+fn p_combined(dh: &[u8], kem: &SharedSecret<32>) -> EcdheSecret {
+    joined(dh, &kem[..])
+}
+
+fn joined(first: &[u8], second: &[u8]) -> EcdheSecret {
+    // Room for all of it at once: a buffer that grows leaves a copy behind.
+    let mut both = Zeroizing::new(Vec::with_capacity(first.len() + second.len()));
+    both.extend_from_slice(first);
+    both.extend_from_slice(second);
+    both
 }
 
 #[cfg(test)]
@@ -264,7 +268,7 @@ mod tests {
     #[test]
     fn the_engine_must_choose_a_supported_group() {
         let mut rng = crate::test_util::drbg(b"unsupported", b"nonce");
-        let group = Group(0x0a0a);
+        let group = Group::numbered(0x0a0a);
         let expected = Some(Error::Internal(crate::tls::InternalFault::UnsupportedGroup));
         assert_eq!(Reserved::new(group, &mut rng).err(), expected);
         assert_eq!(answer(group, &[], &mut rng).err(), expected);

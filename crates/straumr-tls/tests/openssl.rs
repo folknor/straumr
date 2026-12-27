@@ -520,7 +520,8 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
         if let Some(expected) = pq {
             let info = tls.connection().handshake_info().unwrap();
             assert_eq!(
-                info.peer_signature_scheme.map(|s| s.0),
+                info.peer_signature_scheme
+                    .map(straumr_tls::signature_registry::SignatureScheme::codepoint),
                 (!server || mutual).then_some(expected)
             );
             assert_eq!(
@@ -701,7 +702,7 @@ fn openssl_staples_for_the_whole_chain() {
     let Some(openssl) = straumr_test_support::test_peer("openssl") else {
         return;
     };
-    use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
+    use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
     use straumr_crypto::keys::AnyPublicKey;
     use straumr_crypto::rng::OsRng;
     use straumr_tls::tls::{Error, RootCertStore};
@@ -709,7 +710,7 @@ fn openssl_staples_for_the_whole_chain() {
         CertSigner, Certificate, DistinguishedName, Extension, GeneralName, OcspResponseBuilder,
         Time, Validity, extension,
     };
-    let key = || BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
+    let key = || EcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
     let (root_key, middle_key, leaf_key) = (key(), key(), key());
     let [root_signer, middle_signer, leaf_signer] =
         [&root_key, &middle_key, &leaf_key].map(CertSigner::Ecdsa);

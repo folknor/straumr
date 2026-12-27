@@ -1,6 +1,6 @@
 //! Host dependencies, filesystem isolation, connected peers, closed ports, a
 //! clock moved by hand, hang guards, allocation counts, a look at what is freed,
-//! hex and streams of numbers for workspace tests.
+//! the diagnostics that one thread hears, hex and streams of numbers for workspace tests.
 #![deny(unsafe_code)]
 
 #[allow(unsafe_code)]
@@ -13,6 +13,7 @@ mod clock;
 mod hex;
 mod machine;
 mod net;
+mod observed;
 mod peer;
 pub mod random;
 mod wait;
@@ -20,6 +21,7 @@ pub use clock::{AskedClock, HandClock, SkewedClock};
 pub use hex::{from_hex, from_hex_vec};
 pub use machine::{is_test_machine, on_test_machine};
 pub use net::ClosedPort;
+pub use observed::{observe, observed};
 pub use peer::{Peer, accept_until};
 pub use wait::{eventually, guarded, patience, watched};
 

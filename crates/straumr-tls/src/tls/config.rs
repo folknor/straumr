@@ -947,8 +947,8 @@ impl core::fmt::Display for ConfigError {
                 return write!(
                     f,
                     "record_size_limit must be {} to {} bytes",
-                    RecordSizeLimit::MIN,
-                    super::codec::extension::RECORD_SIZE_LIMIT_MAX
+                    super::limits::MIN_RECORD_SIZE_LIMIT,
+                    super::limits::MAX_RECORD_SIZE_LIMIT
                 );
             }
             ConfigError::PlatformVerifierConflict => {
@@ -959,7 +959,10 @@ impl core::fmt::Display for ConfigError {
     }
 }
 
-impl core::error::Error for ConfigError {
+impl core::error::Error for ConfigError
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::StapledCrl(cause) => Some(cause),
@@ -1217,10 +1220,10 @@ impl ServerConfigBuilder {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RecordSizeLimit(u16);
 impl RecordSizeLimit {
-    const MIN: u16 = 64;
-
     pub fn new(bytes: u16) -> Result<Self, ConfigError> {
-        if (Self::MIN..=super::codec::extension::RECORD_SIZE_LIMIT_MAX).contains(&bytes) {
+        if (super::limits::MIN_RECORD_SIZE_LIMIT..=super::limits::MAX_RECORD_SIZE_LIMIT)
+            .contains(&bytes)
+        {
             Ok(Self(bytes))
         } else {
             Err(ConfigError::RecordSizeLimit)
@@ -1235,8 +1238,7 @@ impl RecordSizeLimit {
     /// (RFC 8449 §4). A hello for both versions names what TLS 1.3 allows.
     pub(crate) fn announced(self, version: ProtocolVersion) -> u16 {
         let inner = u16::from(version == ProtocolVersion::TLSv1_3);
-        self.0
-            .min(super::codec::extension::RECORD_SIZE_LIMIT_MAX - 1 + inner)
+        self.0.min(super::limits::MAX_RECORD_SIZE_LIMIT - 1 + inner)
     }
 
     pub(crate) fn send_cap(self, version: ProtocolVersion) -> usize {

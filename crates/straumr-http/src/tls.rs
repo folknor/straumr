@@ -286,7 +286,7 @@ impl fmt::Display for PolicyBesideFactory {
         f.write_str("a client policy cannot be set beside a factory of TLS configurations")
     }
 }
-impl std::error::Error for PolicyBesideFactory {}
+impl std::error::Error for PolicyBesideFactory where Self: Send + Sync + 'static {}
 
 /// A TLS connection was asked for under [`TlsPolicy::disabled`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -296,7 +296,7 @@ impl fmt::Display for TlsDisabled {
         f.write_str("this client makes no TLS connections")
     }
 }
-impl std::error::Error for TlsDisabled {}
+impl std::error::Error for TlsDisabled where Self: Send + Sync + 'static {}
 
 /// The configuration returned by a factory does not identify the requested peer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -306,7 +306,7 @@ impl fmt::Display for WrongServerName {
         f.write_str("the TLS configuration does not name the requested server")
     }
 }
-impl std::error::Error for WrongServerName {}
+impl std::error::Error for WrongServerName where Self: Send + Sync + 'static {}
 
 /// The factory of a [`TlsPolicy`] offers an ALPN protocol that it was not asked
 /// for, so the server could choose one that nobody here speaks.
@@ -317,7 +317,7 @@ impl fmt::Display for UnofferedProtocol {
         f.write_str("the TLS configuration offers an ALPN protocol that was not asked for")
     }
 }
-impl std::error::Error for UnofferedProtocol {}
+impl std::error::Error for UnofferedProtocol where Self: Send + Sync + 'static {}
 
 /// A client session before its handshake, from [`TlsPolicy::client`]. It offers no
 /// ALPN protocol but those asked for, so the server can choose no other.
@@ -465,9 +465,9 @@ mod tests {
     async fn dial(address: std::net::SocketAddr) -> crate::socket::Socket {
         use crate::{Cutoff, Driver, socket};
         let long = Cutoff::after(Driver::Blocking.clock(), Duration::MAX);
-        let waits = socket::Waits::default();
+        let observer = socket::DialWaitObserver::default();
         socket::DialContext::new(socket::DialOptions::default())
-            .dial(vec![address], Driver::Blocking, &long, &waits)
+            .dial(vec![address], Driver::Blocking, &long, &observer)
             .await
             .unwrap()
     }
@@ -678,14 +678,14 @@ mod tests {
     #[test]
     fn issuers_are_judged_by_the_client_policy_alone() {
         use straumr_crypto::{
-            ec::{BoxedEcdsaPrivateKey, CurveId},
+            ec::{CurveId, EcdsaPrivateKey},
             rng::OsRng,
         };
         use straumr_tls::{
             tls::{CertificateReason, IssuerPolicy},
             x509::{CertSigner, DistinguishedName},
         };
-        let key = |curve| BoxedEcdsaPrivateKey::try_generate(curve, &mut OsRng).unwrap();
+        let key = |curve| EcdsaPrivateKey::try_generate(curve, &mut OsRng).unwrap();
         let day = Duration::from_secs(24 * 60 * 60);
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
         let [from, to] = [now - day, now + day * 90].map(|at| Time::from_unix(at.as_secs()));

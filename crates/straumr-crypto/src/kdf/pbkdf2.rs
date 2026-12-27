@@ -29,7 +29,7 @@ impl core::fmt::Display for Error {
     }
 }
 
-impl core::error::Error for Error {}
+impl core::error::Error for Error where Self: Send + Sync + 'static {}
 
 /// Derives a key of length `out.len()` from `password` and `salt` using
 /// PBKDF2 with `iterations` rounds of HMAC-`D` as the PRF.

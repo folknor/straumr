@@ -10,12 +10,12 @@ use crate::der::{
     Oid, algorithm_identifier_with, encode_bit_string, encode_context, encode_null,
     encode_octet_string, encode_oid, encode_sequence, encode_tlv, tag,
 };
-use crate::ec::{self, BoxedEcdsaPrivateKey, CurveId, X25519PrivateKey, x25519::X25519Error};
+use crate::ec::{self, CurveId, EcdsaPrivateKey, X25519Error, X25519PrivateKey};
 use crate::hash::Sha256;
 use crate::mldsa::{self, ParameterSet};
 use crate::mlkem::{KeyValidationError, MlKem768DecapsKey, MlKem1024DecapsKey};
 use crate::rng::HmacDrbg;
-use crate::rsa::{self, BoxedRsaPrivateKey};
+use crate::rsa::{self, RsaPrivateKey};
 use crate::test_util::{drbg, rsa_test_key_a, rsa_test_key_b};
 use crate::{SecretBytes, SecretPem};
 use alloc::string::String;
@@ -56,8 +56,8 @@ impl Kind {
     /// By the reader for this type alone. Gives the key as it is written here.
     fn read(self, der: &[u8]) -> Result<Vec<u8>, PrivateKeyError> {
         let written = match self {
-            Self::Rsa => BoxedRsaPrivateKey::from_pkcs8_der(der)?.to_pkcs8_der(),
-            Self::Ec => BoxedEcdsaPrivateKey::from_pkcs8_der(der)
+            Self::Rsa => RsaPrivateKey::from_pkcs8_der(der)?.to_pkcs8_der(),
+            Self::Ec => EcdsaPrivateKey::from_pkcs8_der(der)
                 .map_err(PrivateKeyError::Ec)?
                 .to_pkcs8_der(),
             Self::X25519 => X25519PrivateKey::from_pkcs8_der(der)?.to_pkcs8_der(),
@@ -164,7 +164,7 @@ fn read_any(der: &[u8]) -> Result<Vec<u8>, PrivateKeyError> {
 
 fn samples() -> [Sample; 4] {
     let rsa = [rsa_test_key_a(), rsa_test_key_b()];
-    let ec = [7, 8].map(|d| BoxedEcdsaPrivateKey::from_bytes(CurveId::P256, &[d]).unwrap());
+    let ec = [7, 8].map(|d| EcdsaPrivateKey::from_bytes(CurveId::P256, &[d]).unwrap());
     let x25519 = [7, 8].map(|d| X25519PrivateKey::from_bytes(&[d; 32]));
     let mldsa = [7, 8].map(|d| mldsa::PrivateKey::from_seed(ParameterSet::MlDsa44, &[d; 32]));
     let [public, foreign] = rsa.each_ref().map(|key| key.public_key().to_pkcs1_der());
@@ -449,13 +449,13 @@ fn encryption_hides_only_a_broken_envelope() {
                 let sealed = pbes2::encrypt(&plain, b"p", &params, &mut rng).unwrap();
                 assert_eq!(read_any(&sealed), expected, "{kind:?} {cipher:?}");
                 let typed = match kind {
-                    Kind::Rsa => BoxedRsaPrivateKey::from_pkcs8_der_encrypted(&sealed, b"p")
+                    Kind::Rsa => RsaPrivateKey::from_pkcs8_der_encrypted(&sealed, b"p")
                         .map(|key| key.to_pkcs8_der().to_vec())
                         .map_err(|error| match error {
                             rsa::Error::Decryption(cause) => PrivateKeyError::Decryption(cause),
                             cause => cause.into(),
                         }),
-                    Kind::Ec => BoxedEcdsaPrivateKey::from_pkcs8_der_encrypted(&sealed, b"p")
+                    Kind::Ec => EcdsaPrivateKey::from_pkcs8_der_encrypted(&sealed, b"p")
                         .map(|key| key.to_pkcs8_der().to_vec())
                         .map_err(|error| match error {
                             ec::Error::Decryption(cause) => PrivateKeyError::Decryption(cause),
@@ -519,7 +519,7 @@ fn every_type_of_key_is_written_in_every_form() {
     }
     check!(rsa_test_key_a(), AnyPrivateKey::Rsa);
     for &curve in CurveId::ALL {
-        let key = BoxedEcdsaPrivateKey::from_bytes(curve, &[7]).unwrap();
+        let key = EcdsaPrivateKey::from_bytes(curve, &[7]).unwrap();
         check!(key, AnyPrivateKey::Ecdsa);
     }
     check!(
@@ -554,17 +554,17 @@ fn a_private_key_leaves_only_in_a_guarded_buffer() {
         )+};
     }
     check!(
-        BoxedRsaPrivateKey,
-        BoxedEcdsaPrivateKey,
+        RsaPrivateKey,
+        EcdsaPrivateKey,
         X25519PrivateKey,
         mldsa::PrivateKey,
         AnyPrivateKey
     );
-    let _: fn(&BoxedRsaPrivateKey) -> SecretBytes = BoxedRsaPrivateKey::to_pkcs1_der;
-    let _: fn(&BoxedRsaPrivateKey) -> SecretPem = BoxedRsaPrivateKey::to_pkcs1_pem;
-    let _: fn(&BoxedEcdsaPrivateKey) -> SecretBytes = BoxedEcdsaPrivateKey::to_sec1_der;
-    let _: fn(&BoxedEcdsaPrivateKey) -> SecretPem = BoxedEcdsaPrivateKey::to_sec1_pem;
-    let _: fn(&BoxedEcdsaPrivateKey) -> SecretBytes = BoxedEcdsaPrivateKey::to_bytes;
+    let _: fn(&RsaPrivateKey) -> SecretBytes = RsaPrivateKey::to_pkcs1_der;
+    let _: fn(&RsaPrivateKey) -> SecretPem = RsaPrivateKey::to_pkcs1_pem;
+    let _: fn(&EcdsaPrivateKey) -> SecretBytes = EcdsaPrivateKey::to_sec1_der;
+    let _: fn(&EcdsaPrivateKey) -> SecretPem = EcdsaPrivateKey::to_sec1_pem;
+    let _: fn(&EcdsaPrivateKey) -> SecretBytes = EcdsaPrivateKey::to_bytes;
     let _: fn(&X25519PrivateKey) -> &[u8; 32] = X25519PrivateKey::as_bytes;
     let _: fn(&[u8; 32]) -> X25519PrivateKey = X25519PrivateKey::from_bytes;
     macro_rules! lent {

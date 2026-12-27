@@ -52,7 +52,6 @@ pub struct Request {
     rejected_field: Option<u32>,
     pub(crate) body: OutBody,
     pub(crate) close: bool,
-    pub(crate) upgrade: bool,
     pub(crate) has_host: bool,
     pub(crate) expect_continue: Continue,
     error: Option<UsageError>,
@@ -82,7 +81,6 @@ impl Request {
             rejected_field: None,
             body: OutBody::Unbuffered(Framing::Empty),
             close: false,
-            upgrade: false,
             has_host: false,
             expect_continue: Continue::Absent,
             error,
@@ -462,8 +460,7 @@ impl Request {
             if let Err(e) = check_upgrade_protocol(protocol.as_bytes()) {
                 self.error = Some(e);
             } else {
-                self.upgrade = true;
-                self.error = self.fields.push_upgrade(protocol).err();
+                self.error = self.fields.push_upgrade(protocol, usize::MAX).err();
             }
         }
         self
@@ -605,6 +602,11 @@ mod tests {
             Request::get("/").upgrade("h2c").error(),
             Some(UsageError::DeprecatedProtocol)
         );
-        assert!(Request::get("/").upgrade("websocket/13").upgrade);
+        let request = Request::get("/").upgrade("websocket/13");
+        assert_eq!(request.error(), None);
+        assert_eq!(
+            request.fields(),
+            b"connection: upgrade\r\nupgrade: websocket/13\r\n"
+        );
     }
 }

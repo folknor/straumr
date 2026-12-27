@@ -1,5 +1,7 @@
 use super::*;
 use crate::error::Unbuilt;
+#[cfg(feature = "blocking")]
+use crate::locks::ReadLock;
 use futures_lite::{AsyncRead, AsyncReadExt, io::Cursor};
 #[cfg(feature = "blocking")]
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -8,9 +10,9 @@ use std::{
     sync::Arc,
     task::{Context, Poll},
 };
-use straumr_base::panics::Contained;
 #[cfg(feature = "blocking")]
-use straumr_base::{Lock, panics::QuietWaker};
+use straumr_base::panics::QuietWaker;
+use straumr_base::{nothing_locked, panics::Contained};
 use straumr_crypto::rng::{EntropySource, OsRng};
 
 pub(crate) type Reader = Box<dyn AsyncRead + Unpin + Send>;
@@ -101,6 +103,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for Guarded<R> {
         cx: &mut Context<'_>,
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>> {
+        nothing_locked();
         Pin::new(&mut *self.0).poll_read(cx, buf)
     }
 }
@@ -113,6 +116,7 @@ struct Apart<R>(Contained<R>);
 #[cfg(feature = "blocking")]
 impl<R: io::Read> io::Read for Apart<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        nothing_locked();
         // panic: goes on in `Blocking`, where the read is waited for.
         let failed = match catch_unwind(AssertUnwindSafe(|| self.0.read(buf))) {
             Ok(Ok(n)) => return Ok(n),
@@ -120,14 +124,14 @@ impl<R: io::Read> io::Read for Apart<R> {
             Err(panic) => Err(panic),
         };
         let failed = Contained::new(Some(failed));
-        Err(io::Error::other(ReadFailed(Lock::new(failed))))
+        Err(io::Error::other(ReadFailed(ReadLock::new(failed))))
     }
 }
 
 /// How the read of an [`Apart`] failed: its error, or its panic. Only [`Blocking`] sees it. The
 /// lock is there since the payload of a panic cannot be shared.
 #[cfg(feature = "blocking")]
-struct ReadFailed(Lock<Contained<Option<std::thread::Result<io::Error>>>>);
+struct ReadFailed(ReadLock<Contained<Option<std::thread::Result<io::Error>>>>);
 #[cfg(feature = "blocking")]
 impl std::fmt::Debug for ReadFailed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -141,7 +145,7 @@ impl std::fmt::Display for ReadFailed {
     }
 }
 #[cfg(feature = "blocking")]
-impl std::error::Error for ReadFailed {}
+impl std::error::Error for ReadFailed where Self: Send + Sync + 'static {}
 
 /// The other end of an [`Apart`].
 #[cfg(feature = "blocking")]
@@ -179,7 +183,7 @@ impl std::fmt::Display for Panicked {
         f.write_str("the reader of the request body panicked")
     }
 }
-impl std::error::Error for Panicked {}
+impl std::error::Error for Panicked where Self: Send + Sync + 'static {}
 
 /// Only [`Checked`] says this. The reader's own error can look like a
 /// [`BodyMismatch`] too, and is about something else.
@@ -190,7 +194,7 @@ impl std::fmt::Display for Missed {
         self.0.fmt(f)
     }
 }
-impl std::error::Error for Missed {}
+impl std::error::Error for Missed where Self: Send + Sync + 'static {}
 
 struct Checked {
     source: Reader,

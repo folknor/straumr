@@ -118,7 +118,10 @@ impl std::fmt::Display for IdentityError {
     }
 }
 
-impl Error for IdentityError {
+impl Error for IdentityError
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         Some(self.source.as_ref())
     }
@@ -132,7 +135,7 @@ impl std::fmt::Display for Wrong {
         f.write_str(self.0)
     }
 }
-impl Error for Wrong {}
+impl Error for Wrong where Self: Send + Sync + 'static {}
 
 fn identity_input(
     field: IdentityField,
@@ -371,7 +374,10 @@ impl std::fmt::Display for ReplaceError {
     }
 }
 
-impl Error for ReplaceError {
+impl Error for ReplaceError
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Changed => None,
@@ -713,9 +719,9 @@ mod tests {
 
     /// One with a P-256 key, which the public profile takes and the private one does not.
     fn p256() -> Identity {
-        use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
+        use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
         use straumr_tls::x509::{CertSigner, DistinguishedName};
-        let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
+        let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
         let validity = Validity::new(
             Time::utc(2024, 1, 1, 0, 0, 0),
             Time::utc(2044, 1, 1, 0, 0, 0),

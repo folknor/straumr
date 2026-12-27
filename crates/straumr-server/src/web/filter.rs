@@ -354,10 +354,15 @@ impl BodySink for FilterWriter<'_> {
     }
 }
 
-/// Reads a source through its filters. A failed one lets go of its source,
-/// which may keep a worker.
+/// Reads a source through its filters. A failed one reads its source no more, but
+/// keeps it: a worker behind it is to hear why it has failed, and whoever has this knows.
+/// That is the [`Stage`](super::stage::Stage) of a driver, or a [`BodyReader`]. There is no
+/// worker behind a buffered reply that is read ahead of its head. A panic lets go of the
+/// source.
 pub(crate) struct Filtered {
     source: Option<Reader>,
+    /// It is not read any more. See above.
+    spent: Option<Reader>,
     chain: Box<Chain>,
     output: Cursor<Vec<u8>>,
     /// The filters are finished, and this is their last output.
@@ -367,6 +372,7 @@ impl Filtered {
     pub(super) fn new(source: Reader, chain: Box<Chain>) -> Self {
         Self {
             source: Some(source),
+            spent: None,
             chain,
             output: Cursor::new(Vec::new()),
             ended: false,
@@ -429,11 +435,13 @@ impl AsyncRead for Filtered {
         if out.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        // It comes back only from a good call, so a panic lets go of it too.
+        // It comes back only from a good call, so nothing reads it after a panic either.
         let mut source = self.source.take();
         let result = self.poll(&mut source, cx, out);
         if !matches!(result, Poll::Ready(Err(_))) {
             self.source = source;
+        } else if source.is_some() {
+            self.spent = source;
         }
         result
     }
@@ -450,8 +458,18 @@ impl<R: AsyncRead + Unpin> io::Read for Awaited<R> {
 /// The application sees one terminal outcome, even if the source would
 /// resume after an error or EOF. Check any declared length on the way. Its last
 /// bytes do not wait for the end: whoever reads them here can still be told.
+///
+/// A failed one lets go of its source at once, since the application may keep it and
+/// there may be a worker behind it. That worker is not told why: no exchange has ended
+/// over this, and the application can still answer with something else. If it has
+/// [sent this on](Self::send_on) instead, the source stays for as long as this does, as
+/// behind any [filter](Filtered). Whoever has this decides then: a driver, over whose
+/// exchange it is, tells the worker first, and another one of these lets go at once.
 pub(super) struct BodyReader {
     source: Option<Reader>,
+    /// It is not read any more. See above.
+    spent: Option<Reader>,
+    sent_on: bool,
     owed: Owed,
     ended: bool,
 }
@@ -459,9 +477,27 @@ impl BodyReader {
     pub fn new(source: Reader, length: Option<u64>) -> Self {
         Self {
             source: Some(source),
+            spent: None,
+            sent_on: false,
             owed: Owed::new(length),
             ended: false,
         }
+    }
+    /// It is the source of a reply again. Whoever takes the body of that gets another
+    /// one of these around it, which lets go of this.
+    pub fn send_on(&mut self) {
+        self.sent_on = true;
+    }
+    /// Count what a read has given. None is the end.
+    fn count(&mut self, read: io::Result<usize>) -> io::Result<usize> {
+        let n = read.map_err(terminal)?;
+        if n == 0 {
+            self.owed.finish()?;
+            self.ended = true;
+        } else {
+            self.owed.take(n)?;
+        }
+        Ok(n)
     }
 }
 impl AsyncRead for BodyReader {
@@ -482,14 +518,14 @@ impl AsyncRead for BodyReader {
             this.source = Some(source);
             return Poll::Pending;
         };
-        let n = read.map_err(terminal)?;
-        if n == 0 {
-            this.owed.finish()?;
-            this.ended = true;
-        } else {
-            this.owed.take(n)?;
-            this.source = Some(source);
+        let read = this.count(read);
+        match read {
+            // It has come to its end.
+            Ok(0) => {}
+            Ok(_) => this.source = Some(source),
+            Err(_) if this.sent_on => this.spent = Some(source),
+            Err(_) => {}
         }
-        Poll::Ready(Ok(n))
+        Poll::Ready(read)
     }
 }

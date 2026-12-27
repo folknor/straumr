@@ -89,7 +89,7 @@ impl fmt::Display for PathError {
         }
     }
 }
-impl std::error::Error for PathError {}
+impl std::error::Error for PathError where Self: Send + Sync + 'static {}
 impl From<PathError> for io::Error {
     fn from(error: PathError) -> Self {
         match error {
@@ -153,7 +153,7 @@ impl fmt::Display for Error {
         f.write_str("the path is not the expected one")
     }
 }
-impl std::error::Error for Error {}
+impl std::error::Error for Error where Self: Send + Sync + 'static {}
 impl de::Error for Error {
     fn custom<T: fmt::Display>(_: T) -> Self {
         Self::Content

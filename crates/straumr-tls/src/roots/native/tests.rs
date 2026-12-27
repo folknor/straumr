@@ -1,0 +1,666 @@
+use super::*;
+use alloc::string::ToString;
+use straumr_crypto::der::PemError;
+
+/// A fresh self-signed certificate, a new key every call.
+fn pem() -> alloc::string::String {
+    use crate::x509::{Certificate, Time, Validity};
+    let valid = Validity::new(
+        Time::utc(2024, 1, 1, 0, 0, 0),
+        Time::utc(2044, 1, 1, 0, 0, 0),
+    );
+    let (cert, _) = Certificate::loopback_server(&valid, &[]).unwrap();
+    straumr_crypto::der::pem_encode("CERTIFICATE", cert.to_der())
+}
+
+#[test]
+fn explicitly_named_directory_needs_hash_names() {
+    let scratch = straumr_test_support::Scratch::new("unhashed");
+    let dir = scratch.path();
+    let bundle = dir.join("corp-ca.pem");
+    std::fs::write(&bundle, pem()).unwrap();
+    let mut store = RootCertStore::new();
+    let report = store.add_native_roots_from(Some(&bundle), Some(&[dir.to_path_buf()]));
+    assert_eq!(report.loaded, 1);
+    assert_eq!(report.skipped.len(), 1);
+    assert_eq!(report.skipped[0].path, dir);
+    assert_eq!(report.skipped[0].index, None);
+    assert!(matches!(
+        report.skipped[0].reason,
+        SkipReason::NoHashedFiles
+    ));
+}
+
+#[test]
+fn hashed_names() {
+    assert!(hashed("5ad8a5d6.0"));
+    assert!(hashed("5AD8A5D6.12"));
+    assert!(!hashed("5ad8a5d6.r0"));
+    assert!(!hashed("ca-certificates.crt"));
+    assert!(!hashed("5ad8a5d.0"));
+}
+
+/// Bad entries are skipped and reported, good ones still load, a
+/// root seen in the bundle and in the directory counts once, and the
+/// bundle in the hashed directory is not read.
+#[test]
+fn skips_and_reports() {
+    let dir = straumr_test_support::Scratch::new("skips");
+    let dir = dir.path();
+    let good = pem();
+    let other = pem();
+    let bundle = dir.join("bundle.pem");
+    let broken = good.replace("MI", "!!");
+    std::fs::write(
+        &bundle,
+        alloc::format!(
+            "{good}{broken}-----BEGIN X509 CRL-----\nAA==\n-----END X509 CRL-----\n{other}"
+        ),
+    )
+    .unwrap();
+    let hashed_dir = dir.join("certs");
+    std::fs::create_dir_all(&hashed_dir).unwrap();
+    std::fs::write(hashed_dir.join("00000000.0"), &good).unwrap();
+    std::fs::write(hashed_dir.join("00000001.0"), "garbage").unwrap();
+    std::fs::write(hashed_dir.join("ca-certificates.crt"), "garbage").unwrap();
+    let sources = Sources {
+        files: alloc::vec![dir.join("missing.pem"), bundle.clone()],
+        first_file_only: true,
+        explicit_dirs: false,
+        env: false,
+        dirs: alloc::vec![hashed_dir.clone(), dir.join("nowhere")],
+    };
+    let mut store = RootCertStore::new();
+    let report = load(&mut store, &sources);
+    assert_eq!(report.loaded, 2, "{report:?}");
+    assert_eq!(store.len(), 2);
+    assert_eq!(report.sources, [bundle.clone(), hashed_dir.clone()]);
+    let skipped: Vec<_> = report
+        .skipped
+        .iter()
+        .map(|s| (s.path.clone(), s.index))
+        .collect();
+    assert_eq!(
+        skipped,
+        [(bundle, Some(1)), (hashed_dir.join("00000001.0"), None)],
+        "{report:?}"
+    );
+}
+
+/// Installed bundles come from Mozilla too, and have lost what it imposes.
+#[cfg(feature = "webpki-roots")]
+#[test]
+fn an_installed_root_has_the_constraint_of_mozilla() {
+    let scratch = straumr_test_support::Scratch::new("imposed");
+    let bundle = scratch.path().join("bundle.pem");
+    let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter();
+    let pem: alloc::string::String = roots
+        .map(|der| straumr_crypto::der::pem_encode("CERTIFICATE", der))
+        .collect();
+    std::fs::write(&bundle, pem).unwrap();
+    let mut store = RootCertStore::new();
+    store
+        .add_native_roots_from(Some(&bundle), Some(&[]))
+        .into_result()
+        .unwrap();
+    let bundled = RootCertStore::mozilla();
+    let mut limited = 0;
+    for der in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
+        let cert = crate::x509::Certificate::decode_checked(der).unwrap();
+        let subject = cert.fields.subject;
+        let names = |store: &RootCertStore| -> Vec<_> {
+            let anchors = store.anchors_with_subject(subject);
+            anchors.flat_map(|a| a.names().cloned()).collect()
+        };
+        assert_eq!(names(&store), names(&bundled));
+        limited += names(&store).len();
+    }
+    assert_ne!(limited, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dangling_hash_link_reports_the_read_error() {
+    let scratch = straumr_test_support::Scratch::new("dangling");
+    let dir = scratch.path();
+    let link = dir.join("00000001.0");
+    std::os::unix::fs::symlink("missing.pem", &link).unwrap();
+    let bundle = dir.join("bundle.pem");
+    std::fs::write(&bundle, pem()).unwrap();
+    let mut store = RootCertStore::new();
+    let report = store.add_native_roots_from(Some(&bundle), Some(&[dir.to_path_buf()]));
+    assert_eq!(report.loaded, 1);
+    let [skipped] = &report.skipped[..] else {
+        panic!("{report:?}");
+    };
+    assert_eq!(skipped.path, link);
+    assert_eq!(skipped.index, None);
+    assert!(matches!(&skipped.reason, SkipReason::Io(e) if e.kind() == ErrorKind::NotFound));
+}
+
+#[test]
+fn an_installed_root_already_in_the_store_is_usable_once() {
+    let scratch = straumr_test_support::Scratch::new("overlap");
+    let bundle = scratch.path().join("bundle.pem");
+    let root = pem();
+    let mut store = RootCertStore::new();
+    store.add_pem(&root).unwrap();
+    std::fs::write(&bundle, &root).unwrap();
+    let report = store.add_native_roots_from(Some(&bundle), Some(&[]));
+    assert!(report.skipped.is_empty());
+    assert_eq!(report.into_result().unwrap(), 0);
+    assert_eq!(store.len(), 1);
+
+    // A different certificate with the very same subject still counts.
+    std::fs::write(&bundle, alloc::format!("{root}{}", pem())).unwrap();
+    let report = store.add_native_roots_from(Some(&bundle), Some(&[]));
+    assert_eq!(report.into_result().unwrap(), 1);
+    assert_eq!(store.len(), 2);
+}
+
+fn read_bundle(bundle: &str) -> NativeRoots {
+    let mut store = RootCertStore::new();
+    let mut report = NativeRoots::default();
+    add_file(
+        &mut store,
+        &mut HashMap::new(),
+        &mut report,
+        Path::new("bundle.pem"),
+        bundle.as_bytes(),
+    );
+    assert_eq!(store.len(), report.loaded);
+    report
+}
+
+#[test]
+fn a_broken_block_does_not_consume_the_next_certificate() {
+    let good = pem();
+    let broken = "-----BEGIN CERTIFICATE-----\nAA==\n";
+    for (bundle, loaded, index) in [
+        (alloc::format!("{broken}{good}"), 1, 0),
+        (alloc::format!("{good}{broken}"), 1, 1),
+        (broken.to_string(), 0, 0),
+    ] {
+        let report = read_bundle(&bundle);
+        assert_eq!(report.loaded, loaded);
+        let [skipped] = &report.skipped[..] else {
+            panic!("{report:?}");
+        };
+        assert_eq!(skipped.index, Some(index));
+        let unterminated = matches!(skipped.reason, SkipReason::Pem(PemError::Unterminated));
+        assert!(unterminated);
+    }
+    for prefix in ["", broken] {
+        let report = read_bundle(&alloc::format!("{prefix}# {good}"));
+        assert_eq!(report.loaded, 0);
+        assert_eq!(report.skipped.len(), 1);
+    }
+}
+
+/// Files that were joined without a line end between them.
+#[test]
+fn a_block_can_follow_another_in_its_line() {
+    let (first, second) = (pem(), pem());
+    let report = read_bundle(&[first.trim_end(), &second].concat());
+    assert_eq!(report.loaded, 2, "{report:?}");
+    assert!(report.skipped.is_empty());
+}
+
+/// The comments of a bundle are of no concern, and neither is their encoding.
+#[test]
+fn text_that_is_not_utf8_costs_no_certificate() {
+    let read = |bytes: &[u8]| {
+        let mut report = NativeRoots::default();
+        add_file(
+            &mut RootCertStore::new(),
+            &mut HashMap::new(),
+            &mut report,
+            Path::new("bundle.pem"),
+            bytes,
+        );
+        report
+    };
+    let latin1 = &b"# Autorit\xe9 Racine\n"[..];
+    let (first, second) = (pem(), pem());
+    let bundle = [latin1, first.as_bytes(), latin1, second.as_bytes()].concat();
+    let report = read(&bundle);
+    assert_eq!(report.loaded, 2, "{report:?}");
+    assert!(report.skipped.is_empty());
+
+    // Inside a certificate it does count.
+    let broken = first.replace("MI", "??").into_bytes();
+    let broken = broken.iter().map(|&b| if b == b'?' { 0xe9 } else { b });
+    let report = read(&broken.collect::<Vec<_>>());
+    assert_eq!(report.loaded, 0);
+    assert!(matches!(
+        report.skipped[0].reason,
+        SkipReason::Pem(PemError::Base64)
+    ));
+    for (bytes, text) in [(latin1, false), (&b"# nothing"[..], true)] {
+        let report = read(bytes);
+        let [skipped] = &report.skipped[..] else {
+            panic!("{report:?}");
+        };
+        assert_eq!(matches!(skipped.reason, SkipReason::NoCertificate), text);
+        assert_eq!(matches!(skipped.reason, SkipReason::UnknownFormat), !text);
+    }
+}
+
+/// The tag of a SEQUENCE is the digit 0. A file of DER is never searched for PEM, not even
+/// if it is refused, since what is within it is no root that anybody installed.
+#[test]
+fn text_can_begin_with_the_digit_0_and_der_is_never_text() {
+    use crate::x509::{CertSigner, Certificate, DistinguishedName, Extension};
+    use crate::x509::{Time, Validity};
+    let read = |bytes: &[u8]| {
+        let mut store = RootCertStore::new();
+        let mut report = NativeRoots::default();
+        let path = Path::new("bundle.pem");
+        add_file(&mut store, &mut HashMap::new(), &mut report, path, bytes);
+        assert_eq!(store.len(), report.loaded);
+        let skipped = report.skipped.into_iter().map(|s| (s.index, s.reason));
+        (report.loaded, skipped.collect::<Vec<_>>())
+    };
+    let good = pem();
+    // The last two are in Latin-1 and in Shift-JIS.
+    for before in [
+        &b"0 roots\n"[..],
+        b"0\r\n\t\n",
+        b"01 Root\n",
+        b"0\xe9\n",
+        b"0\x81\x46\n",
+    ] {
+        let (loaded, skipped) = read(&[before, good.as_bytes()].concat());
+        assert_eq!(loaded, 1, "{before:02x?}");
+        assert!(skipped.is_empty());
+        let (_, skipped) = read(before);
+        let [(None, reason)] = &skipped[..] else {
+            panic!("{skipped:?}");
+        };
+        let text = core::str::from_utf8(before).is_ok();
+        assert_eq!(matches!(reason, SkipReason::NoCertificate), text);
+        assert_eq!(matches!(reason, SkipReason::UnknownFormat), !text);
+    }
+
+    // One with a whole block of PEM in it, and one that is refused besides.
+    let key = crate::test_util::p384_key(b"nested");
+    let nested = |critical| {
+        let comment = Extension {
+            oid: straumr_crypto::oid!(1, 2, 3, 4).into(),
+            critical,
+            value: [b"\n", good.as_bytes()].concat(),
+        };
+        let valid = Validity::new(Time::from_unix(1), Time::from_unix(2));
+        let name = DistinguishedName::common_name("nested");
+        let signer = CertSigner::Ecdsa(&key);
+        Certificate::self_signed_with_extensions(&signer, &name, &valid, 1, &[comment])
+            .unwrap()
+            .to_der()
+            .to_vec()
+    };
+    let sound = nested(false);
+    let (loaded, skipped) = read(&sound);
+    assert_eq!((loaded, skipped.len()), (1, 0));
+    let mut damaged = alloc::vec![nested(true), [&sound[..], b"\n"].concat()];
+    damaged.push(sound[..sound.len() - 1].to_vec());
+    // Of the outer length: indefinite, not the shortest, and a short one.
+    assert_eq!(sound[..2], [0x30, 0x82]);
+    for (length, rest) in [(&[0x80][..], 4), (&[0x84, 0, 0], 2), (&[2], 2)] {
+        damaged.push([&[0x30], length, &sound[rest..]].concat());
+    }
+    for file in damaged {
+        let (loaded, skipped) = read(&file);
+        assert_eq!(loaded, 0);
+        assert!(matches!(skipped[..], [(None, SkipReason::Refused(_))]));
+    }
+}
+
+#[test]
+fn environment_overrides_each_source_independently() {
+    let resolve = |file: &str, dirs: &str| {
+        Sources::resolve(|name| match name {
+            ENV_FILE => Some(file.into()),
+            ENV_DIR => Some(dirs.into()),
+            _ => panic!("unexpected variable {name}"),
+        })
+    };
+    let defaults = Sources::resolve(|_| None);
+    let empty = resolve("", "");
+    assert_eq!(empty.files, defaults.files);
+    assert_eq!(empty.dirs, defaults.dirs);
+    let file = resolve("bundle", "");
+    assert_eq!(file.files, [PathBuf::from("bundle")]);
+    assert_eq!(file.dirs, defaults.dirs);
+    let dirs = resolve("", "certs");
+    assert_eq!(dirs.files, defaults.files);
+    assert_eq!(dirs.dirs, [PathBuf::from("certs")]);
+    let separators = std::env::join_paths(["", ""]).unwrap();
+    let none = resolve("", separators.to_str().unwrap());
+    assert!(none.explicit_dirs && none.dirs.is_empty());
+}
+
+#[test]
+fn root_file_limits() {
+    let dir = straumr_test_support::Scratch::new("root-limits");
+    let path = dir.path().join("roots");
+    std::fs::write(&path, b"abc").unwrap();
+    assert_eq!(read_root_file(&path, 3).unwrap(), b"abc");
+    for limit in [MAX_HASHED_FILE_BYTES, MAX_BUNDLE_BYTES] {
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(limit + 1)
+            .unwrap();
+        assert!(matches!(
+            read_root_file(&path, limit),
+            Err(SkipReason::TooLarge)
+        ));
+    }
+    let sources = Sources::with_overrides(Some(&path), Some(&[]));
+    let error = load(&mut RootCertStore::new(), &sources)
+        .into_result()
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+}
+
+#[test]
+fn an_empty_entry_names_no_directory() {
+    let joined = |dirs: &[&str]| std::env::join_paths(dirs).unwrap();
+    for (value, expected) in [
+        (joined(&["a", ""]), &["a"][..]),
+        (joined(&["", "a", "", "b"]), &["a", "b"]),
+        (joined(&["", ""]), &[]),
+    ] {
+        let expected: Vec<_> = expected.iter().map(PathBuf::from).collect();
+        assert_eq!(listed_dirs(&value), expected);
+    }
+}
+
+#[test]
+fn each_refused_root_is_reported_where_it_was_found() {
+    let bad = straumr_crypto::der::pem_encode("CERTIFICATE", &[0x30, 0]);
+    let report = read_bundle(&bad.repeat(2));
+    assert_eq!(report.loaded, 0);
+    assert_eq!(report.skipped.len(), 2);
+    for (index, skipped) in report.skipped.iter().enumerate() {
+        assert_eq!(skipped.index, Some(index));
+        assert!(matches!(skipped.reason, SkipReason::Refused(_)));
+    }
+}
+
+#[test]
+fn named_directory_missing_rolls_back_bundle() {
+    let dir = straumr_test_support::Scratch::new("named-directory");
+    let bundle = dir.path().join("bundle.pem");
+    std::fs::write(&bundle, pem()).unwrap();
+    let missing = dir.path().join("missing");
+    let sources = Sources {
+        files: alloc::vec![bundle],
+        first_file_only: true,
+        dirs: alloc::vec![missing.clone()],
+        explicit_dirs: true,
+        env: false,
+    };
+    let mut store = RootCertStore::new();
+    let error = load(&mut store, &sources).into_result().unwrap_err();
+    assert_eq!(store.len(), 0);
+    assert_eq!(error.kind(), ErrorKind::NotFound);
+    // The path is the setting's value, which the caller has.
+    let said = alloc::format!("{error} {error:?}");
+    assert!(said.contains("a given directory"), "{said}");
+    assert!(!said.contains(&missing.display().to_string()), "{said}");
+}
+
+/// Only where there is no place to look may the native roots be left
+/// out. A bundle that is missing, unreadable or empty stays an error
+/// beside other roots, and changes nothing.
+#[test]
+fn native_roots_are_left_out_only_with_nowhere_to_look() {
+    let scratch = straumr_test_support::Scratch::new("expected");
+    let dir = scratch.path();
+    let (empty, bundle) = (dir.join("empty.pem"), dir.join("bundle.pem"));
+    std::fs::write(&empty, "").unwrap();
+    std::fs::write(&bundle, pem()).unwrap();
+    let missing = dir.join("missing");
+    let sources = |files: &[&PathBuf], dirs: &[&PathBuf], named: bool| Sources {
+        files: files.iter().copied().cloned().collect(),
+        first_file_only: !named,
+        dirs: dirs.iter().copied().cloned().collect(),
+        explicit_dirs: named,
+        env: false,
+    };
+    let nowhere = sources(&[], &[], false);
+    for (sources, expected) in [
+        (&nowhere, Ok(0)),
+        (&sources(&[&bundle], &[], false), Ok(1)),
+        (&sources(&[&bundle], &[], true), Ok(1)),
+        (
+            &sources(&[&missing], &[&missing], false),
+            Err(ErrorKind::NotFound),
+        ),
+        (&sources(&[&missing], &[], true), Err(ErrorKind::NotFound)),
+        (&sources(&[], &[&missing], true), Err(ErrorKind::NotFound)),
+        (&sources(&[&empty], &[], false), Err(ErrorKind::InvalidData)),
+    ] {
+        let mut store = RootCertStore::new();
+        store
+            .add_der(straumr_crypto::der::pem_decode(&pem(), "CERTIFICATE").unwrap())
+            .unwrap();
+        let result = add_if_expected(&mut store, sources);
+        assert_eq!(
+            result.map(|()| store.len() - 1).map_err(|e| e.kind()),
+            expected
+        );
+        if expected.is_err() {
+            assert_eq!(store.len(), 1);
+        }
+    }
+    // Asked for alone they are never left out.
+    let alone = load(&mut RootCertStore::new(), &nowhere).into_result();
+    assert_eq!(alone.unwrap_err().kind(), ErrorKind::NotFound);
+}
+
+/// Naming one source leaves the other to the known locations, of
+/// which only Unix has any.
+#[test]
+fn known_locations_are_those_of_unix() {
+    let named = [PathBuf::from("named")];
+    let sources = Sources::with_overrides(None, None);
+    assert_eq!(sources.files.is_empty(), !HAS_KNOWN_LOCATIONS);
+    assert_eq!(sources.dirs.is_empty(), !HAS_KNOWN_LOCATIONS);
+    let sources = Sources::with_overrides(Some(&named[0]), None);
+    assert_eq!(sources.files, named);
+    assert_eq!(sources.dirs.is_empty(), !HAS_KNOWN_LOCATIONS);
+    let sources = Sources::with_overrides(None, Some(&named));
+    assert_eq!(sources.files.is_empty(), !HAS_KNOWN_LOCATIONS);
+    assert_eq!(sources.dirs, named);
+}
+
+/// Whoever names a file and no directory trusts what is in it and nothing else, also
+/// where the system has a verifier of its own. Without the file nobody is trusted.
+#[test]
+fn a_named_file_is_all_that_is_trusted_on_every_system() {
+    use crate::tls::{ClientConfig, ClientPolicy, ReferenceName, Trust};
+    use crate::x509::{Certificate, Time, Validity};
+    let valid = Validity::new(
+        Time::utc(2024, 1, 1, 0, 0, 0),
+        Time::utc(2044, 1, 1, 0, 0, 0),
+    );
+    let server = || {
+        Certificate::loopback_server(&valid, &["localhost"])
+            .unwrap()
+            .0
+    };
+    let (known, stranger) = (server(), server());
+    let scratch = straumr_test_support::Scratch::new("named-alone");
+    let file = scratch.path().join("roots.pem");
+    std::fs::write(
+        &file,
+        straumr_crypto::der::pem_encode("CERTIFICATE", known.to_der()),
+    )
+    .unwrap();
+    let mut roots = RootCertStore::new();
+    let report = roots.add_native_roots_from(Some(&file), Some(&[]));
+    assert_eq!((report.into_result().unwrap(), roots.len()), (1, 1));
+    let config = ClientConfig::builder(ClientPolicy::public(), Trust::roots(roots).unwrap());
+    let policy = config.build().unwrap().server_policy().unwrap();
+    let now = Time::utc(2026, 1, 1, 0, 0, 0);
+    let name = ReferenceName::parse("localhost").unwrap();
+    for (cert, trusted) in [(&known, true), (&stranger, false)] {
+        let chain = [cert.to_der().to_vec()];
+        let verdict = policy.verify_server_chain(&chain, &name, &now);
+        assert_eq!(verdict.is_ok(), trusted, "{verdict:?}");
+    }
+
+    let absent = scratch.path().join("absent.pem");
+    let mut roots = RootCertStore::new();
+    let report = roots.add_native_roots_from(Some(&absent), Some(&[]));
+    let error = report.into_result().unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::NotFound);
+    assert!(roots.is_empty());
+}
+
+/// A named file that is missing is reported, not silently passed.
+#[test]
+fn named_file_missing() {
+    let dir = straumr_test_support::Scratch::new("named");
+    let sources = Sources {
+        files: alloc::vec![dir.path().join("absent.pem")],
+        first_file_only: false,
+        dirs: alloc::vec![dir.path().to_path_buf()],
+        explicit_dirs: false,
+        env: false,
+    };
+    std::fs::write(dir.path().join("00000000.0"), pem()).unwrap();
+    let mut store = RootCertStore::new();
+    let report = load(&mut store, &sources);
+    assert_eq!(store.len(), 0);
+    assert_eq!(report.skipped.len(), 1);
+    let e = report.into_result().unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::NotFound);
+    assert!(e.to_string().contains("given file"), "{e}");
+}
+
+fn cause(error: &std::io::Error) -> &RootsError {
+    error.get_ref().unwrap().downcast_ref().unwrap()
+}
+
+/// A failure keeps its reason, and names the variable only if that is where
+/// the source comes from.
+#[test]
+fn an_unusable_named_file_says_why() {
+    let dir = straumr_test_support::Scratch::new("unreadable");
+    // A directory is no regular file. Unlike a file without permission it
+    // also fails for root.
+    for (env, expected) in [(true, RootSetting::EnvFile), (false, RootSetting::File)] {
+        let sources = Sources {
+            env,
+            ..Sources::with_overrides(Some(dir.path()), Some(&[]))
+        };
+        let report = load(&mut RootCertStore::new(), &sources);
+        assert!(matches!(report.skipped[0].reason, SkipReason::NotAFile));
+        let error = report.into_result().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        let RootsError::Unreadable { setting, source } = cause(&error) else {
+            panic!("{error:?}");
+        };
+        assert_eq!(*setting, expected);
+        let reason = source.get_ref().unwrap().downcast_ref::<SkipReason>();
+        assert!(matches!(reason, Some(SkipReason::NotAFile)));
+        assert_eq!(error.to_string().contains(ENV_FILE), env);
+    }
+}
+
+#[test]
+fn a_parse_error_does_not_hide_the_first_read_error() {
+    let dir = straumr_test_support::Scratch::new("mixed-errors");
+    let bundle = dir.path().join("bundle.pem");
+    std::fs::write(&bundle, "no certificates").unwrap();
+    let sources = Sources {
+        dirs: alloc::vec![bundle.clone()],
+        ..Sources::with_overrides(Some(&bundle), None)
+    };
+    let system = std::fs::read_dir(&bundle).unwrap_err();
+    let report = load(&mut RootCertStore::new(), &sources);
+    assert!(matches!(
+        report.skipped[0].reason,
+        SkipReason::NoCertificate
+    ));
+    let error = report.into_result().unwrap_err();
+    assert_eq!(error.kind(), system.kind());
+    let RootsError::Unusable(Some(SkipReason::Io(source))) = cause(&error) else {
+        panic!("{error:?}");
+    };
+    assert_eq!(source.raw_os_error(), system.raw_os_error());
+}
+
+/// A usual place that is there and cannot be read is not a missing one.
+#[test]
+fn an_unreadable_usual_place_is_not_called_missing() {
+    let dir = straumr_test_support::Scratch::new("unreadable-usual");
+    let sources = Sources {
+        files: alloc::vec![dir.path().join("missing"), dir.path().to_path_buf()],
+        ..Sources::with_overrides(None, Some(&[]))
+    };
+    let error = load(&mut RootCertStore::new(), &sources)
+        .into_result()
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+    assert!(matches!(
+        cause(&error),
+        RootsError::Unusable(Some(SkipReason::NotAFile))
+    ));
+}
+
+/// A label comes from the file, which may be something else entirely.
+#[test]
+fn nothing_from_a_file_is_quoted() {
+    const MARKER: &str = "hunter2";
+    let dir = straumr_test_support::Scratch::new("marker");
+    let file = dir.path().join("roots.pem");
+    let label = alloc::format!("{MARKER} CERTIFICATE");
+    let body = alloc::format!("-----BEGIN {label}-----\nAA==\n-----END {label}-----\n");
+    std::fs::write(&file, body).unwrap();
+    let sources = Sources::with_overrides(Some(&file), Some(&[]));
+    let report = load(&mut RootCertStore::new(), &sources);
+    let skipped = &report.skipped[0];
+    let other = PemError::OtherLabel { found: None };
+    assert!(matches!(skipped.reason, SkipReason::Pem(cause) if cause == other));
+    assert_eq!(skipped.index, Some(0));
+    let mut said = alloc::format!("{skipped} {skipped:?}");
+    assert!(said.contains("the PEM block cannot be used"), "{said}");
+    let error = report.into_result().unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+    said += &alloc::format!("{error} {error:?}");
+    let mut next = std::error::Error::source(&error);
+    while let Some(cause) = next {
+        said += &alloc::format!("{cause}");
+        next = cause.source();
+    }
+    assert!(!said.contains(MARKER), "{said}");
+}
+
+/// A usual directory that is there and empty gives no reason but itself.
+/// One that was named is told that it has no hash names.
+#[test]
+fn an_empty_directory_holds_no_usable_root() {
+    let dir = straumr_test_support::Scratch::new("empty-directory");
+    for explicit_dirs in [false, true] {
+        let sources = Sources {
+            files: Vec::new(),
+            explicit_dirs,
+            ..Sources::with_overrides(None, Some(&[dir.path().to_path_buf()]))
+        };
+        let error = load(&mut RootCertStore::new(), &sources)
+            .into_result()
+            .unwrap_err();
+        let cause = cause(&error);
+        assert!(
+            matches!(
+                (explicit_dirs, cause),
+                (false, RootsError::Unusable(None))
+                    | (true, RootsError::Unusable(Some(SkipReason::NoHashedFiles)))
+            ),
+            "{cause:?}"
+        );
+    }
+}

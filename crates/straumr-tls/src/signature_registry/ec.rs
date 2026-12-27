@@ -7,13 +7,13 @@
 //! for handshakes SHA-256 and SHA-384 with either P-256 or P-384.
 
 use crate::x509::Error;
-use straumr_crypto::ec::{BoxedEcPublicKey, BoxedEcdsaSignature, CurveId};
+use straumr_crypto::ec::{CurveId, EcPublicKey, EcdsaSignature};
 use straumr_crypto::hash::HashId;
 use straumr_crypto::keys::AnyPublicKey;
 
 /// The ECDSA key inside `key` - on `curve` when one is named, on any
 /// supported curve otherwise.
-fn ecdsa_key(key: &AnyPublicKey, curve: Option<CurveId>) -> Result<&BoxedEcPublicKey, Error> {
+fn ecdsa_key(key: &AnyPublicKey, curve: Option<CurveId>) -> Result<&EcPublicKey, Error> {
     match key {
         AnyPublicKey::Ecdsa(k) if curve.is_none_or(|c| c == k.curve()) => Ok(k),
         AnyPublicKey::Ecdsa(_)
@@ -33,7 +33,7 @@ pub(super) fn verify(
     signature: &[u8],
 ) -> Result<(), Error> {
     let key = ecdsa_key(key, curve)?;
-    let signature = BoxedEcdsaSignature::from_der(signature, key.curve()).map_err(Error::Ec)?;
+    let signature = EcdsaSignature::from_der(signature, key.curve()).map_err(Error::Ec)?;
     straumr_crypto::with_digest!(hash, D => key.verify::<D>(message, &signature)).map_err(Error::Ec)
 }
 
@@ -42,13 +42,13 @@ mod tests {
     use super::*;
     use crate::signature_registry::{SignaturePolicy, find_by_oid};
     use straumr_crypto::algorithm_oid;
-    use straumr_crypto::ec::BoxedEcdsaPrivateKey;
+    use straumr_crypto::ec::EcdsaPrivateKey;
     use straumr_crypto::hash::Sha256;
 
     #[test]
     fn ecdsa_p256_sha256_verify_via_registry() {
         let mut rng = crate::test_util::drbg(b"reg-ec-p256", b"n");
-        let sk = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+        let sk = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let pk = AnyPublicKey::Ecdsa(sk.public_key());
         let sig = sk.sign::<Sha256>(b"hi").unwrap().to_der();
 
@@ -82,7 +82,7 @@ mod tests {
         let mut rng = crate::test_util::drbg(b"reg-ec-floor", b"n");
         let modern = SignaturePolicy::modern();
         for &curve in CurveId::ALL {
-            let key = BoxedEcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
+            let key = EcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
             let key = AnyPublicKey::Ecdsa(key.public_key());
             let handshakes = curve != CurveId::P521;
             assert_eq!(modern.admit_key(Use::Handshake, &key).is_ok(), handshakes);
@@ -109,7 +109,7 @@ mod tests {
     #[test]
     fn ecdsa_entries_refuse_other_curves_and_key_types() {
         let mut rng = crate::test_util::drbg(b"reg-ec-p256-2", b"n");
-        let sk = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+        let sk = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let pk = AnyPublicKey::Ecdsa(sk.public_key());
         let sig = sk.sign::<Sha256>(b"hi").unwrap().to_der();
         let algo = crate::signature_registry::AlgorithmId::EcdsaP384Sha384;

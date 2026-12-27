@@ -82,8 +82,9 @@ impl TlsConnector {
     /// use straumr_tls::{TlsConnector, tls::{ClientConfig, ClientPolicy, RootCertStore, Trust}};
     /// let trust = Trust::roots(RootCertStore::mozilla())?;
     /// let config = ClientConfig::builder(ClientPolicy::public(), trust).build()?;
-    /// // Bound the handshake too. By default ureq has no global deadline.
+    /// // ureq takes a proxy from the environment here, see `agent`.
     /// let settings = ureq::Agent::config_builder()
+    ///     // Bound the handshake too. By default ureq has no global deadline.
     ///     .timeout_global(Some(std::time::Duration::from_secs(10)))
     ///     .build();
     /// let agent = TlsConnector::new(&config)?.agent(settings);
@@ -116,11 +117,21 @@ impl TlsConnector {
     /// `CONNECT`, also for an `http` URL, and SOCKS proxies work too. TLS to an HTTPS proxy
     /// is that of this connector, and so has to satisfy the same [`ClientConfig`].
     ///
+    /// ureq reads the variables by a rule of its own, and nothing here changes that. It uses
+    /// `HTTP_PROXY` under CGI too, where whoever sends a request can choose it with a `Proxy`
+    /// header, and if it can read none of the values it goes to the server directly. Where that
+    /// matters, give the configuration a proxy that you made yourself, or `proxy(None)`.
+    /// [Proxy discovery](https://github.com/folknor/straumr/blob/main/docs/proxy-discovery.md#ureq-reads-the-variables-by-its-own-rule)
+    /// compares this rule with that of straumr-proxy.
+    ///
     /// For a transport of your own, chain this connector after it and construct the agent with
     /// `Agent::with_parts`. A host that cannot be verified is then refused once the chain
     /// comes to this connector, and [`UreqFailure`] knows less about a lookup or a dial that
     /// failed. A proxy is used only if the chain has a connector for it: without one, ureq may
     /// go to the server directly.
+    // A proxy from the environment is honoured and not refused. ureq says that one is, but not
+    // from which variable, nor whether the caller asked for it. Leaving it out would go
+    // around a proxy that the host needs, and refusing it would fail for whoever has one.
     pub fn agent(self, config: ureq::config::Config) -> Agent {
         // Whichever has a connection first is the way, and the rest pass it on.
         let way =

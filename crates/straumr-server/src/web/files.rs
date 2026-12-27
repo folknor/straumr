@@ -121,8 +121,11 @@ pub fn embedded(h: &RequestHead<'_>, mime: &str, variants: &[Asset]) -> Reply {
     match span {
         None => r.into(),
         Some(ByteRange { start: s, count: n }) => {
-            let start = usize::try_from(s).expect("range starts within the asset");
-            let end = usize::try_from(s + n).expect("range ends within the asset");
+            #[expect(
+                clippy::expect_used,
+                reason = "the range was cut to the length of the asset, which is a `usize`"
+            )]
+            let [start, end] = [s, s + n].map(|at| usize::try_from(at).expect("within the asset"));
             r.body(&asset.data[start..end]).into()
         }
     }
@@ -290,7 +293,10 @@ mod disk {
             )
         }
     }
-    impl std::error::Error for FileError {
+    impl std::error::Error for FileError
+    where
+        Self: Send + Sync + 'static,
+    {
         fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
             Some(&self.source)
         }

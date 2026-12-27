@@ -150,7 +150,7 @@ impl std::fmt::Display for RouteError {
     }
 }
 
-impl std::error::Error for RouteError {}
+impl std::error::Error for RouteError where Self: Send + Sync + 'static {}
 
 /// Why a table of routes was not added to another.
 ///
@@ -177,7 +177,7 @@ impl std::fmt::Display for MountError {
     }
 }
 
-impl std::error::Error for MountError {}
+impl std::error::Error for MountError where Self: Send + Sync + 'static {}
 
 impl<T> Router<T> {
     /// Add a route, and return its value. Capture names do not distinguish route shapes.

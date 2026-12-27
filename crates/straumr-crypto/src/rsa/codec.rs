@@ -1,6 +1,6 @@
 //! PKCS#1 and PKCS#8 for runtime-sized RSA keys.
 use super::key::validate_public_params;
-use super::{BoxedRsaPrivateKey, BoxedRsaPublicKey, RsaPolicy};
+use super::{RsaPolicy, RsaPrivateKey, RsaPublicKey};
 use crate::bignum::BoxedUint;
 use alloc::vec::Vec;
 
@@ -11,7 +11,7 @@ use alloc::string::String;
 const PUBLIC_LABEL: PemLabel = PemLabel::RsaPublicKey;
 
 /// PKCS#1 DER for runtime-sized keys.
-impl BoxedRsaPublicKey {
+impl RsaPublicKey {
     /// Parses a PKCS#1 `RSAPublicKey` DER structure (`SEQUENCE { n, e }`)
     /// under [`RsaPolicy::DEFAULT`].
     pub fn from_pkcs1_der(der: &[u8]) -> Result<Self, super::Error> {
@@ -60,10 +60,10 @@ impl BoxedRsaPublicKey {
     }
 }
 
-crate::der::pkcs8::pkcs8_writers!(BoxedRsaPrivateKey);
+crate::der::pkcs8::pkcs8_writers!(RsaPrivateKey);
 
 /// PKCS#1 DER/PEM for runtime-sized private keys.
-impl BoxedRsaPrivateKey {
+impl RsaPrivateKey {
     /// Parses a PKCS#1 `RSAPrivateKey` DER structure, retaining the modulus,
     /// public exponent, private exponent, and the prime factors (the CRT
     /// parameters `dP`/`dQ`/`qInv` - and a multi-prime key's `dᵢ`/`tᵢ` -

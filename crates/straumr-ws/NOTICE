@@ -6,8 +6,8 @@ Apache-2.0: Copyright 2025 James Gober.
 The sans-IO engine (connection, frames, handshake, policy, limits, keepalive,
 prepared messages), the shape of the blocking driver, and their
 tests. Changed:
-SHA-1 replaced with that of straumr-crypto and base64 with code of our own in
-src/keys.rs; permessage-deflate,
+SHA-1 replaced with that of straumr-crypto and base64 with that of
+straumr-base; permessage-deflate,
 the extension parser, and no_std support removed; the
 client refuses any Sec-WebSocket-Extensions field; the message timeout also
 covers incomplete frame headers and control frames; the default frame limit
@@ -16,7 +16,8 @@ messages moved out instead of copied; frames the connection queues by itself
 (Pongs, keepalive Pings) not counted against the caller's output budget; the
 blocking driver's timeouts, write failures, idle clock, and close deadline
 rewritten. New: src/tokio.rs, src/ending.rs, src/url.rs, the examples,
-everything in autobahn/ and tools/, and
+src/tokio/handshake.rs, src/ending/tests.rs, everything in autobahn/,
+tools/, tests/async_driver/ and tests/blocking_driver/, and
 tests/{async_driver,async_model,blocking_driver,connections,node}.rs.
 autobahn/, tools/ and tests/ are in the repository and not in the published
 package.

@@ -523,7 +523,7 @@ mod tests {
                 "the extension key_share (51) of the ServerHello is missing",
             ),
             (
-                P::Extension(M::EncryptedExtensions, Ty(0x1a1a), E::Unasked).into(),
+                P::Extension(M::EncryptedExtensions, Ty::numbered(0x1a1a), E::Unasked).into(),
                 110,
                 "the extension 6682 of the EncryptedExtensions answers none that was sent",
             ),

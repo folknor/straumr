@@ -1,6 +1,6 @@
 //! Runtime-sized RSA keys.
 //!
-//! [`BoxedRsaPublicKey`]/[`BoxedRsaPrivateKey`] hold their modulus as a
+//! [`RsaPublicKey`]/[`RsaPrivateKey`] hold their modulus as a
 //! [`BoxedUint`], so they accept keys of a size only known at runtime (e.g.
 //! parsed from a certificate).
 #![allow(
@@ -12,8 +12,8 @@ use alloc::vec::Vec;
 
 use super::emsa;
 use super::private_op::{
-    BlindingCache, BoxedRsaCrt, blinding_seed, derive_crt_boxed, raw_private_checked_boxed,
-    salt_from, totient_minus_1,
+    BlindingCache, RsaCrt, blinding_seed, derive_crt, raw_private_checked, salt_from,
+    totient_minus_1,
 };
 use super::{Error, Pkcs1Digest, RsaPolicy};
 use crate::bignum::{BoxedMontModulus, BoxedUint, PublicExponent};
@@ -24,7 +24,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 /// A runtime-sized RSA public key.
 #[derive(Clone, Debug)]
-pub struct BoxedRsaPublicKey {
+pub struct RsaPublicKey {
     pub(super) n: BoxedUint,
     pub(super) e: BoxedUint,
     pub(super) mont: BoxedMontModulus,
@@ -62,13 +62,13 @@ pub struct BoxedRsaPublicKey {
 /// Every result is checked with the public exponent before it is released. If
 /// one that was computed with the primes fails, it is computed again without
 /// the CRT, and `RsaFault` is reported to diagnostics. Signing returns
-/// [`Error::InvalidKey`] if that fails too.
-pub struct BoxedRsaPrivateKey {
+/// [`Error::SelfCheck`] if that result fails its check too.
+pub struct RsaPrivateKey {
     /// HMAC-SHA256 key (derived from `d`) for per-call blinding values.
     pub(super) blinding_seed: Zeroizing<[u8; 32]>,
     /// The public half, `n`, `e`, `k` and the Montgomery context of `n`,
     /// which the private operations work in too.
-    pub(super) public: BoxedRsaPublicKey,
+    pub(super) public: RsaPublicKey,
     pub(super) d: BoxedUint,
     pub(super) p: BoxedUint,
     pub(super) q: BoxedUint,
@@ -78,9 +78,9 @@ pub struct BoxedRsaPrivateKey {
     /// `∏(rᵢ − 1) − 1`, which is `φ(n) − 1` if the factors are prime.
     pub(super) phi_n_minus_1: BoxedUint,
     /// CRT parameters (`dP`, `dQ`, `qInv`, Fermat exponents, and the
-    /// per-extra-prime `(dᵢ, tᵢ)` of a multi-prime key). Boxed so the
+    /// per-extra-prime `(dᵢ, tᵢ)` of a multi-prime key). In a `Box` so the
     /// extra `BoxedUint`s don't bloat every `AnyPrivateKey`.
-    pub(super) crt: alloc::boxed::Box<BoxedRsaCrt>,
+    pub(super) crt: alloc::boxed::Box<RsaCrt>,
     /// Per-key operation counter, mixed into every blinder so that repeating a
     /// ciphertext does not repeat the blinded computation. `AtomicU32` (not
     /// `u64`) because some 32-bit targets (e.g. 32-bit PowerPC and MIPS)
@@ -93,9 +93,9 @@ pub struct BoxedRsaPrivateKey {
 
 // Manual `Clone`: `AtomicU32` is not `Clone`. The clone starts from the
 // original's current counter value.
-impl Clone for BoxedRsaPrivateKey {
+impl Clone for RsaPrivateKey {
     fn clone(&self) -> Self {
-        BoxedRsaPrivateKey {
+        RsaPrivateKey {
             public: self.public.clone(),
             d: self.d.clone(),
             p: self.p.clone(),
@@ -114,9 +114,9 @@ impl Clone for BoxedRsaPrivateKey {
 
 // Show only the public key. Derived Debug would expose the private exponent,
 // primes, CRT parameters and blinding seed.
-impl core::fmt::Debug for BoxedRsaPrivateKey {
+impl core::fmt::Debug for RsaPrivateKey {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("BoxedRsaPrivateKey")
+        f.debug_struct("RsaPrivateKey")
             .field("n", &self.public.n)
             .field("e", &self.public.e)
             .field("k", &self.public.k)
@@ -125,7 +125,7 @@ impl core::fmt::Debug for BoxedRsaPrivateKey {
 }
 
 // Each field with a secret in it wipes itself.
-impl crate::zeroize::ZeroizeOnDrop for BoxedRsaPrivateKey {}
+impl crate::zeroize::ZeroizeOnDrop for RsaPrivateKey {}
 
 /// Check sizes on the borrowed DER before allocating either bignum.
 pub(super) fn check_public_sizes(
@@ -209,7 +209,7 @@ fn validate_private_exponent(n: &BoxedUint, d: &BoxedUint) -> Result<(), Error> 
 /// schoolbook product quadratically (a 2 MB key file cost ~12 s of CPU)
 /// before the final comparison rejected it.
 ///
-/// What passes here is what `derive_crt_boxed` can work with: distinct odd
+/// What passes here is what `derive_crt` can work with: distinct odd
 /// factors with an exponent `r − 2` that is no degenerate one, hence the floor
 /// of 5 (bit length ≥ 3). No real RSA factor is anywhere near that small.
 pub(super) fn validate_private_components(
@@ -282,11 +282,11 @@ pub(super) fn public_exponent_shape(e: &BoxedUint, policy: &RsaPolicy) -> bool {
     e.is_odd() && (2..=policy.max_exponent_bits).contains(&e.bit_len())
 }
 
-impl BoxedRsaPublicKey {
+impl RsaPublicKey {
     fn from_checked_components(n: BoxedUint, e: BoxedUint) -> Self {
         let k = n.bit_len().div_ceil(8);
         let mont = BoxedMontModulus::new(&n);
-        BoxedRsaPublicKey { n, e, mont, k }
+        RsaPublicKey { n, e, mont, k }
     }
 
     /// [`try_new_with_policy`](Self::try_new_with_policy) under
@@ -367,8 +367,8 @@ impl BoxedRsaPublicKey {
     }
 }
 
-impl BoxedRsaPrivateKey {
-    /// [`BoxedRsaPublicKey::check_policy`] of the public half. Says nothing about the
+impl RsaPrivateKey {
+    /// [`RsaPublicKey::check_policy`] of the public half. Says nothing about the
     /// private components.
     pub(crate) fn check_public_policy(&self, policy: &RsaPolicy) -> Result<(), Error> {
         self.public.check_policy(policy)
@@ -451,11 +451,11 @@ impl BoxedRsaPrivateKey {
             validate_crt_consistency(&e, &d, &factors)?;
             (
                 totient_minus_1(&factors),
-                derive_crt_boxed(&p, &q, &other_primes, &d),
+                derive_crt(&p, &q, &other_primes, &d),
             )
         };
-        let public = BoxedRsaPublicKey::from_checked_components(n, e);
-        Ok(BoxedRsaPrivateKey {
+        let public = RsaPublicKey::from_checked_components(n, e);
+        Ok(RsaPrivateKey {
             blinding_seed: blinding_seed(&d),
             public,
             d,
@@ -471,7 +471,7 @@ impl BoxedRsaPrivateKey {
 
     /// The public half. It has had the checks of the constructor that built this
     /// key, no more.
-    pub fn public_key(&self) -> &BoxedRsaPublicKey {
+    pub fn public_key(&self) -> &RsaPublicKey {
         &self.public
     }
 
@@ -537,7 +537,7 @@ impl BoxedRsaPrivateKey {
     ) -> Result<Vec<u8>, Error> {
         let salt = salt_from(rng).map_err(Error::Entropy)?;
         let m = BoxedUint::from_be_bytes(&em);
-        let s = raw_private_checked_boxed(self, &m, &salt)?;
+        let s = raw_private_checked(self, &m, &salt)?;
         em.resize(self.public.k, 0);
         s.write_be_bytes(&mut em);
         crate::ct::declassify_mut(em.as_mut_slice());
@@ -546,5 +546,5 @@ impl BoxedRsaPrivateKey {
 }
 
 #[cfg(test)]
-#[path = "tests/boxed.rs"]
+#[path = "tests/key.rs"]
 mod tests;

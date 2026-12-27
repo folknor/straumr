@@ -179,14 +179,9 @@ mod tests {
         assert::<crate::ClientHandshake>();
         assert::<crate::ClientOpening>();
         assert::<crate::Opened<'static>>();
-        assert::<crate::WsError>();
-        assert::<crate::RequestRefusal>();
-        assert::<crate::Error>();
         assert::<crate::Limits>();
         assert::<crate::HeadReader<crate::RequestRefusal>>();
         assert::<crate::HeadReader<crate::ResponseRejected>>();
-        assert::<crate::ConfigError>();
-        assert::<crate::UrlError>();
         assert::<crate::AcceptPolicy>();
         assert::<crate::OriginPolicy>();
         assert::<crate::Acceptor>();

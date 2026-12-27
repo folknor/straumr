@@ -11,7 +11,10 @@ In `straumr-time`, `straumr-http`, `straumr-server`, `straumr-ws`, and
 a timer. Any smaller duration is finite: deadlines past the end of the clock
 clamp to the clock's last representable instant, and drivers wait at most
 `straumr_time::MAX_WAIT` (one day) at a time so distant deadlines never overflow
-a timer. In `straumr-tls`, `Readiness::wait_timeout(Duration::MAX)` waits
+a timer. It is the only way for a setting to be off. Where one is an `Option`, `None` says
+something else: a `Request` goes by its client's timeout, and without `HeadTimeouts::idle` the
+head timeout covers the wait as well. Only the read and write timeouts of a stream take `None`
+too, as those of the standard library do. In `straumr-tls`, `Readiness::wait_timeout(Duration::MAX)` waits
 indefinitely for the signer.
 
 There are two exceptions to keep in mind:
@@ -29,9 +32,9 @@ There are two exceptions to keep in mind:
 ### `straumr-http`
 
 Configured on `Config` (validated with `Config::validate`, `BlockingClient::try_new`,
-or `Client::try_tokio`). Setting any of these to `Duration::MAX` turns it off;
-`connect_timeout` cannot be zero, and `ping_timeout` cannot be zero while
-`ping_interval` is finite.
+or `Client::try_tokio`). Setting any of these to `Duration::MAX` turns it off.
+`connect_timeout`, `ping_interval`, `ping_timeout` and `IdlePool::timeout` are of the type
+`NonZeroDuration`, so none of them can be zero.
 
 | Setting | Default | What it counts |
 | --- | --- | --- |
@@ -40,9 +43,9 @@ or `Client::try_tokio`). Setting any of these to `Duration::MAX` turns it off;
 | `idle_timeout` | 30 s | Time without progress during a request upload or response body (bytes sent, received, or released by the body reader). Waiting only for the final head uses `head_timeout`. |
 | `total_timeout` | 600 s | Whole call: queueing, DNS, dial, redirects, response head, and reading the response body to EOF. Overridable per request with `Request::timeout`. |
 | `continue_timeout` | 1 s | Wait for `100 Continue` when `Request::expect_continue` is set before sending the request body anyway. |
-| `ping_interval` / `ping_timeout` | 30 s / 10 s | HTTP/2 only, on idle pooled connections too. After `ping_interval` without any incoming byte the client sends a `PING`. `ping_timeout` is the time for its answer, and starts again with each write until the `PING` has gone out. Nothing else that comes in counts as the answer. Without one the connection ends (`ErrorKind::PingTimeout`). Set `ping_interval` to `None` or `Duration::MAX` to disable. |
-| `idle_pool` (`IdlePool::timeout`) | 60 s | Retention time for an idle pooled connection. Set `idle_pool` to `None` to disable reuse. |
-| `tcp_keepalive` | `Some(60 s)` | OS TCP keepalive idle time (not on `Config::clock`). `None` or `Duration::MAX` keeps the OS default. Any other time works in every crate: it is rounded up to a positive whole second (Windows: millisecond) and capped at 32,767 s, the most that Linux takes. |
+| `ping_interval` / `ping_timeout` | 30 s / 10 s | HTTP/2 only, on idle pooled connections too. After `ping_interval` without any incoming byte the client sends a `PING`. `ping_timeout` is the time for its answer, and starts again with each write until the `PING` has gone out. Nothing else that comes in counts as the answer. Without one the connection ends (`ErrorKind::PingTimeout`). A `ping_interval` of `Duration::MAX` sends none. |
+| `idle_pool` (`IdlePool::timeout`) | 60 s | Retention time for an idle pooled connection. `Duration::MAX` keeps connections for ever, and an `idle_pool` of `None` disables reuse. |
+| `tcp_keepalive` | 60 s | OS TCP keepalive idle time (not on `Config::clock`). `Duration::MAX` keeps the OS default. Any other time works in every crate: it is rounded up to a positive whole second (Windows: millisecond) and capped at 32,767 s, the most that Linux takes. |
 | `limits.attempt_delay` | 250 ms | Delay before starting the next concurrent attempt at another address of the origin or, through `HttpConnector`, of a proxy. |
 
 While the body reader has buffered bytes to take, the idle limit does not
@@ -80,10 +83,10 @@ ALPN list, and a driver of a single connection give an `io::Error` of the kind
 
 | Setting | Default | What it counts |
 | --- | --- | --- |
-| `TransportConfig::connection_timeout` | `None` | Whole connection lifetime from acceptance through queueing, TLS handshake, every exchange, and upgrades. The web servers and `web::serve_connection` drop an async handler that still waits then. Synchronous code cannot be interrupted. |
+| `TransportConfig::connection_timeout` | off | Whole connection lifetime from acceptance through queueing, TLS handshake, every exchange, and upgrades. The web servers and `web::serve_connection` drop an async handler that still waits then. Synchronous code cannot be interrupted. |
 | `TransportConfig::write_timeout` | 10 s | Whole final response on `blocking::Server` and `stub`; on `web` servers, the response head and again each block of `straumr_server::BLOCK` bytes (16 KiB). On HTTP/2, each such block that the connection sends, and each one of a reply for as long as only its own window holds it up (it is then reset with `CANCEL`). |
 | `TransportConfig::linger_timeout` | 1 s | Time to drain suspected unread client bytes during closing. `Duration::ZERO` disables discarding. On HTTP/2 also the time a client has to answer the `PING` that asks if it has read everything, see [below](#the-end-of-an-http2-connection). |
-| `TransportConfig::tcp` (`keepalive`, `user_timeout_floor`) | `None` (`TransportConfig::default`) / 60 s, 90 s (`web::Config::default`, both web servers) | OS TCP keepalive idle time and Linux/Android `TCP_USER_TIMEOUT` floor. `None` or `Duration::MAX` keeps the OS default. |
+| `TransportConfig::tcp` (`keepalive`, `user_timeout_floor`) | off (`TransportConfig::default`) / 60 s, 90 s (`web::Config::default`, both web servers) | OS TCP keepalive idle time and Linux/Android `TCP_USER_TIMEOUT` floor. `Duration::MAX` keeps the OS default. |
 | `HeadTimeouts::head` | 10 s (`ExchangeConfig::default`) / 30 s (`ExchangeConfig::streaming`, used by `web::Config`) | Time to receive a complete request head once the connection has its slot and any handshake is done. On HTTP/2, the time to the first request, and for each field block that comes in parts, until the server takes no more requests. A block that is late ends the connection, but not the requests that are open on it: see [below](#the-end-of-an-http2-connection). |
 | `HeadTimeouts::idle` | `None` / `Some(60 s)` (`streaming`) | Separate wait for the first byte between keep-alive requests. When `None`, `head` covers that wait too. On HTTP/2 it runs while the connection is [idle](#the-end-of-an-http2-connection) and no field block is on its way, and only a request starts it again: a `PING` does not. |
 | `Admission::admission_timeout` | 5 s | Time an accepted connection may wait in the queue for a slot (capped by `connection_timeout`). |
@@ -92,13 +95,14 @@ ALPN list, and a driver of a single connection give an `io::Error` of the kind
 | `Admission::drain_timeout` | 30 s | Time for admitted exchanges to finish after graceful `shutdown()`. |
 | `blocking::Config::body_timeout` | 30 s | Total time to collect an admitted request body, including interim responses. |
 | `web::Config::upload_timeout` | 30 s | Wait for each `straumr_server::BLOCK` bytes (16 KiB) of decoded request body progress. It runs from a read that finds nothing until the next bytes or the end of the body come, also if that read was given up, for example by a `select`. It is checked when something comes or the body is read again. On HTTP/2 it no longer counts once the handler has answered. |
-| `web::Config::upload_total` | `None` | Total time to read a request body. |
+| `web::Config::upload_total` | off | Total time to read a request body. |
 | `web::Concurrency::with_queue` (`timeout`) | set by the caller | Wait for a place under the limit, until one is given to this caller. If none is in time, the answer is 503, and the server reports [`Refused`](#requests-without-room). `connection_timeout` and `drain_timeout` count this wait as well. |
 | `web::Config::silence` | 60 s | Per-read silence limit for async response body sources (including filters). |
 | `web::Config::heartbeat` | 15 s | Interval for automatic SSE heartbeats on quiet async event streams (shortened to half of `silence` if smaller; `Duration::MAX` disables heartbeats). |
 | `web::Config::idle_buffer_timeout` | 1 s | Time to retain connection buffers while idle between keep-alive requests before shrinking them. |
 | `web::blocking::Server::worker_idle_timeout` | 10 s | How long to keep an idle worker available for reuse. |
 | `web::runtime::Server::worker_idle_timeout` | 10 s | How long to keep an idle worker for synchronous work. |
+| `web::Threads::new` | 10 s (`Threads::default`, and `Threads::shared` of the process) | The same for work that no server drives. |
 
 These intervals control how often the server checks or retries something.
 `Duration::MAX` does not turn off the checks.
@@ -117,7 +121,7 @@ These intervals control how often the server checks or retries something.
 | `Dialer::with_timeout` (`straumr-ws/dial` feature) | 30 s | Opening handshake from DNS lookup through proxy, TLS, and verified `101` response. (A connector such as `ProxyConnector` may enforce a shorter limit.) |
 | `accept`, `accept_with`, `connect`, `connect_with` | 10 s (`OPENING_TIMEOUT`) | The whole opening handshake on a stream of your own. `accept_until` and `connect_until` take any other time. On the blocking driver all of these take only a `TimedSocket`, with the feature `tls` a blocking `TlsStream` over one, or the stream of `blocking::dial`. `connect_over` takes any stream and a `Deadline`, which cannot interrupt every one of them, such as a bare `TcpStream`: see below. |
 | The end of a refused opening, after any `accept` | 1 s, not adjustable | Once the refusal is out, the server ends its output and throws away what still comes until the client closes too: 1 MiB at most, as the socket has it on the blocking driver, and as the stream you gave does on Tokio. Without that a reset could take the refusal along, as it still can for a client that goes on past these limits. It counts towards the time for the opening. The call returns `Error::Request` when it is over, also if either time ran out. |
-| `Dialer::with_tcp_keepalive` (`straumr-ws/dial` feature) | `Some(60 s)` | OS TCP keepalive idle time on dialled sockets. |
+| `Dialer::with_tcp_keepalive` (`straumr-ws/dial` feature) | 60 s | OS TCP keepalive idle time on dialled sockets. |
 | `Dialer::with_attempt_delay` (`straumr-ws/dial` feature) | 250 ms | As `limits.attempt_delay` of `straumr-http`. |
 | `Keepalive::with_ping_interval` | off | Silence without any incoming byte before queueing a Ping. Never zero, by its type. |
 | `Keepalive::with_idle_timeout` | off | Silence without any incoming byte before failing with `WsError::IdleTimeout` (queues Close 1001). |
@@ -165,7 +169,7 @@ opening:
   stream, if the stream takes part: a `TimedSocket`, also under a blocking `TlsStream`, the
   stream that `blocking::dial` returns, that of a `Reply::takeover` or of
   `tls::Acceptor::accept` in `straumr-server`, and any transport that asks its
-  `straumr_time::Waits` how long it may wait. The read and write timeouts of such a stream
+  `straumr_time::TransportWaits` how long it may wait. The read and write timeouts of such a stream
   are for a call that is to return before that. Over any other stream, such as a bare
   `TcpStream`, nothing can interrupt a call: the
   timers, the write timeout and the limit of a `connect_over` are looked at between calls. Give
@@ -201,9 +205,9 @@ opening:
 | `ProxyConnector::with_login_backoff` | 64 s | Maximum wait after password attempts that received no clear verdict. |
 | `ProxyConnector::with_limits` | 16384 bytes per head, 131072 bytes total, 6 requests | `Limits` for a [tunnel handshake](proxy-discovery.md#tunnels-http-forwarding-and-failover). Total reads include reconnections. Head and request counts apply to CONNECT, including the initial request. |
 | `ProxyConnector::with_socks_addresses` | 4 | Origin addresses actually tried with local DNS and SOCKS 5. A skipped family costs no attempts. |
-| `ProxyConnector::with_keepalive` | `Some(60 s)` | OS TCP keepalive idle time (overridden by `straumr-http`'s `tcp_keepalive` when used through `HttpConnector`). |
+| `ProxyConnector::with_keepalive` | 60 s | OS TCP keepalive idle time (overridden by `straumr-http`'s `tcp_keepalive` when used through `HttpConnector`). |
 | `ResolverBuilder::lookup_timeout` | 3 s | Time allowed for system proxy settings reads and PAC lookups, including script fetching and evaluation. |
-| `ResolverBuilder::refresh` | 60 s | How long to cache a successful read of system proxy settings. |
+| `ResolverBuilder::refresh` | 60 s | How long to cache a successful read of system proxy settings. `Duration::MAX` keeps the first one. |
 | `ResolverBuilder::settings_failure_ttl` | 30 s | How long a failed system-settings read is cached. A read that failed for want of a reader or a thread is tried again at once. |
 | `PacScriptTuning` (`straumr-proxy/pac` feature) | `dns_timeout` 2 s, `dns_ttl` 30 s, `quarantine` 30 s | Name lookups and the quarantine of one script on the portable PAC engine, for a `PacScript` and as `PacTuning::script`; any field may be `Duration::MAX`. |
 | `PacTuning` (`straumr-proxy/pac` feature) | `script_ttl` 300 s, `failure_ttl` 30 s | How long a resolver keeps a script on that engine, and a failure to load one; both may be `Duration::MAX`. |
@@ -249,7 +253,7 @@ top of `idle_timeout`. Calling it again replaces the previous deadline; passing
 | `scheme_policy` | any HTTP or HTTPS origin |
 | `wire_limit` | 2 GiB |
 | `decode` | enabled |
-| `body_limit` | 2 GiB |
+| `decoded_limit` | 2 GiB |
 | `user_agent` | none |
 | `limits.origins` | 256 |
 | `limits.request_fields` | 1,024 |
@@ -420,7 +424,9 @@ HTTP request (`origin()`), other attempts and routes (`lost_attempts()`,
   - `straumr-http`: `error.kind()`, `origin()`, `connect_stage()`, `stream()`,
     `tls()`, `peer_goaway()`, `lost_attempts()`. `peer_goaway()` has the latest HTTP/2
     `GOAWAY` known when the request was done with its connection, whatever the failure
-    looked like.
+    looked like. `connection_ended_without_input()` says that the connection is known to have
+    ended before HTTP got a single byte from it. `false` also means that it is not known, and
+    over TLS a connection that breaks without a goodbye never counts.
     With `?` an `io::Error` becomes the client's own error again only if its
     payload is one that a `Response` gave as a reader. Any other is
     `ErrorKind::Io` with the original as its source.
@@ -463,7 +469,11 @@ If the connection or the request ends under synchronous code that writes a reply
 gives the error that ended it:
 `Cancelled::ConnectionDeadline` for `connection_timeout`, for one, and not that the client has
 left. A bare `ErrorKind::BrokenPipe` from a worker means that nobody reads the reply any more
-and that no such error is the reason, for example because a layer has dropped its reader.
+and that no such error is known to be the reason, for example because a layer has dropped its reader.
+A layer that takes the body out of the reply of `Next::run` with `Reply::into_reader` and gives that
+reader, as it is, to `Reply::stream` or `Reply::sse` takes nothing away: the worker still hears what
+has ended the request, also if that was a filter. A worker that `into_reader` has started for a reply
+that no app had yet belongs to no request, and hears only that nobody reads.
 
 An HTTP/2 upload that had arrived in full has not failed when its stream or its
 connection ends. If `on_disconnect` lets the handler go on, it can read the rest until the
@@ -497,7 +507,8 @@ the time runs out, or you drop the future. If TLS with the proxy was established
 `straumr-proxy` tries once to send a `close_notify`, and drops the connection without any wait. It
 does not try after that TLS stream has failed in either direction, nor while a part of what it had
 written still waits to go out, since that can hold a password. Once you have a `Tunnel` its end is
-yours to announce, with a close.
+yours to announce, with a close: `close` of futures-io, `shutdown` of tokio, or
+`BlockingTunnel::close`. Do that also after a read has given the end.
 
 A dial of `straumr-ws` can also fail once its connector has handed over the connection: the
 server refuses the upgrade or answers wrongly, the time runs out, or you drop the future of
@@ -623,7 +634,8 @@ setting that asks.
 
   If you repeat requests yourself, do not take `ErrorKind::Truncated` with
   `connection_reused() == Some(true)` for a request that nobody had looked at. The server can
-  have sent a part of its answer's head by then, and no error tells that apart. A request that
+  have sent a part of its answer's head by then, and no error tells that apart on a connection that
+  had been used. A request that
   was given a pooled connection and never began on it has `connection_reused() == None`, with
   `ErrorKind::ConnectionClosed`.
 - **`straumr-ws`:** On the blocking driver, after `is_timeout()` on `read`,
@@ -667,21 +679,45 @@ application's `Cargo.toml`:
 straumr-diagnostics = { version = "0.0.1", features = ["observer"] }
 ```
 
-- `observer` enables `set_observer(fn(Event))`, installed once before starting
-  drivers. It runs synchronously on the emitting thread, may be called
-  concurrently, and must be quick, never panic, and never call back into
-  straumr. The events of a proxy lookup come [after it](proxy-discovery.md#events-of-a-lookup):
+- `observer` enables `set_observer`, which takes a function or a closure. Install it once, before
+  starting drivers. It runs synchronously on the emitting thread, and stays until the process ends
+  with all that it holds:
 
 ```rust
-use std::io::Write;
+use std::{sync::mpsc, thread};
+use straumr_diagnostics::Level;
 
-let _ = straumr_diagnostics::set_observer(|event| {
-    let _ = writeln!(std::io::stderr(), "{event:?}");
+let (sender, events) = mpsc::sync_channel(1024);
+straumr_diagnostics::set_observer(move |event| {
+    if event.level() != Level::Debug {
+        // Without waiting: one that finds no room is lost.
+        let _ = sender.try_send(event);
+    }
+})
+.expect("the only observer");
+thread::spawn(move || {
+    for event in events {
+        eprintln!("{event:?}");
+    }
 });
 ```
 
 - `log` (which enables `observer`) forwards every event to the `log` crate with
   target `straumr`, using `Event::level()` (`Debug`, `Warn`, or `Error`).
+
+One rule holds for the observer and for the application's logger, its `enabled` included. An event is
+told in the middle of the work, and a connection, a handshake or all tasks of a runtime's thread can wait
+until the call returns. So be quick and do not panic. Calls can come from several threads at once,
+and one within another. Neither have straumr do any work there nor wait for some: a request can need the
+very connection, dial or thread that is telling the event, and would wait for itself. What only
+computes, such as `Event::level()`, is fine. Hand what has to be sent to a thread or a task of your
+own, without waiting for room. That one can use everything, and has to leave out the events that it
+causes itself, or it never comes to an end.
+
+The one exception is for an observer or logger that needs a proxy: a synchronous lookup, with a `Resolver` or a
+`PacScript`, also with the one that the event is about. It takes its time, and whoever waits for
+the logger waits for that. [Events of a lookup](proxy-discovery.md#events-of-a-lookup) says when
+those are told and what such a lookup can wait for.
 
 `Event` values carry typed fields only (numbers of connections and sessions, stages, counts, numeric
 protocol codes, `io::ErrorKind`) and no peer-provided text, credentials, URLs,
@@ -695,7 +731,9 @@ whoever drives them decides about that. A server reports what a client got wrong
 `ServerFailed`, with the phase and a `cause` such as `Malformed` or `Http2`, and has the exact
 rule in [its own events](#server-events-straumr-server). An HTTP client reports the end of a
 connection as `HttpConnectionRetired`, with the kind of failure. A response that it refuses
-while an HTTP/2 connection goes on is only in the error of its request.
+while an HTTP/2 connection goes on is only in the error of its request. A server that sends more HTTP/2
+frames than the client puts up with has reached a limit and need not have broken a rule: the error and the event
+name the `LimitKind`, such as `H2ControlFrames`.
 
 A `connection` in an event is a number that no other connection in the process has, of a client or
 of a server. A client's connection has it from its dial on, so the events of a lookup, of the routes of
@@ -709,7 +747,9 @@ Keep the name beside the number if you need it.
 What a call returns to the code that made it is not told as an event too. What is shared or can outlive its
 caller tells how it ended, once: a dial of the HTTP client's pool, a connection, a judgement. A single
 attempt within something larger, which can still succeed, tells its own failure, as a route of a proxy
-does. So one connection that could not be made can give a `ProxyRouteFailed` for each route and one
+does. So a request of the HTTP client that runs out of time, finds no place in the pool (`PoolFull`)
+or gets a redirect that is not followed (`Response::redirect_refused`) has no event of its own: count
+those where you make the requests. And one connection that could not be made can give a `ProxyRouteFailed` for each route and one
 `HttpDialFailed`, and the sum of them counts nothing.
 
 TLS has the same words everywhere. `ServerFailed` has a `ServerCause::Tls`, and an `HttpFailure` an
@@ -789,19 +829,37 @@ driver keeps apart, which takes a stream that drives other connections.
 
 Some events say what no error does:
 
-- `HttpConnectionRetired` has the `reason` that first kept a connection from taking more
-  requests, the `failure` it ended with if there was one, and the `code` of the
-  peer's last `GOAWAY`.
+- `HttpConnectionOpened`: the client has a connection to run HTTP on. If it `preferred` HTTP/2 and the
+  `protocol` is HTTP/1.1, then the server did not choose HTTP/2 over TLS, or a connector of your own
+  decided so.
+- `HttpConnectionRetired` comes once for each of those, by the same number, and is complete in itself. It has the
+  `protocol`, how many `requests` began on the connection, and the `code` of the peer's last `GOAWAY`. Its `end`
+  is `Retired` with the reason that first kept it from taking more requests, or `Failed` with the
+  `failure`, and with the `earlier` reason if there was one. `ResetsSpent` means that the server got too many
+  responses wrong, and `OutputStalled` that it took the output too slowly for another request to go out. The requests under way
+  go on after both. All requests but the first of each connection used it again, so the sum of `requests` less the
+  number of connections that had any is how often that happened. A connection that a lookup of a proxy
+  opened can be told as retired first, since the events of a lookup come after it.
 - `HttpDialFailed`: a dial of the client's pool gave no connection, with the `stage` if the connector
   said one, and the `cause`. It comes once, however many requests waited for that dial. Each of the others has a
   `HttpDialFailureReused`, with the same number. A dial that is given up, as when the time of its only
   request is over, can end without an event.
 - `HttpTlsEstablished`: a dial of the client or of a WebSocket got a connection in time on which TLS with the
   origin is set up, also through a proxy. `handshake` has the version, the cipher suite and the group in the
-  numbers of TLS, and whether there was a HelloRetryRequest. So these say who still has TLS 1.2 only. It
+  numbers of TLS, and whether there was a HelloRetryRequest. It
   comes once for each such dial, and not for a connection that is used again. The connection can still come to
-  nothing after that. TLS with a proxy and that of `straumr-server` have no event of this kind. For a connection
-  of your own, `HandshakeInfo::diagnostic()` gives the same numbers, and with ureq
+  nothing after that.
+- `ProxyTlsEstablished`: the same for TLS with an `https` proxy, with the `route`. It comes for each handshake that was
+  completed, so several times for one route if a login needs a new connection. It does not say that the route
+  opened: the proxy can still refuse, the time can be over, or another route can be used. It can come after the
+  `ProxyRouteFailed` of its route, or after the dial has ended.
+- `ServerTlsEstablished`: the same for a client of a listener of `straumr-server`, with the numbers of the connection. A
+  handshake that failed or was done too late has none.
+
+  `Event::handshake()` gives the `handshake` of any of these three. They say which version the two sides agreed on, so
+  they show who still ends up with TLS 1.2. That can also be the highest version that this side was set to use. With TLS
+  1.3 a client is done before it can hear that its certificate is refused, so a failure for that comes after the
+  event. For a handshake that you run yourself, `HandshakeInfo::diagnostic()` gives the same numbers, and with ureq
   `TlsConnector::on_handshake` says more.
 - `HttpOriginEvicted`: the pool had as many origins as `limits.origins` permits and forgot one. It has the
   count of `connections` that were there for it, and each that was open is also retired as
@@ -855,8 +913,8 @@ Some events say what no error does:
 ### Server events (`straumr-server`)
 
 Every server listener accepts a bounded `mpsc::SyncSender<ListenerEvent>` via
-`with_events(tx)` (single-connection `serve_connection` takes an `EventSink`
-and returns the connection-ending `ConnectionError` directly, never both).
+`with_events(tx)` (single-connection `serve_connection` takes an `EventSink`,
+those of the web layer inside `web::Resources`, and returns the connection-ending `ConnectionError` directly, never both).
 Sending is non-blocking (`try_send`): a slow or dropped receiver loses events
 without blocking the server, and `dropped_events()` (on `ShutdownHandle`,
 `web::runtime::AdmissionStats`, or `EventSink`) counts every event that found no room or
@@ -914,7 +972,10 @@ stack-wide metrics and logs, and `with_events` when you need the server's
 `Peer`, `FailureCause`, or full `io::Error` cause chain.
 
 Some things only the diagnostics hear. `ServerAccepted` comes for each connection that got a
-place, and in a small channel would take the room of the failures. `ServerRequestTimeout` comes from
+place, and in a small channel would take the room of the failures. The same goes for `ServerTlsEstablished`, which
+comes once the server has done the TLS handshake of a connection in time, before it handles a request. There is none for
+a handshake of the application's own, in the hook of `tcp_with` or with `Acceptor::accept`. Your code finds the same in
+`tls::Info::handshake`. `ServerRequestTimeout` comes from
 the layer of `App::request_timeout`, which knows the connection and the listener but no server. `ServerEventsDropped` is above, and
 `ServerIdentityAges` [below](#a-certificate-that-ages). `ServerPathLockUnavailable` and
 `ServerSocketCleanupFailed` are about a path, and `EntropyUnavailable` can come before there is a
@@ -998,4 +1059,5 @@ or its limits had no room for, and not that of the 503s that were sent. These do
 `NoThread` says that the system gives a web server no more threads. The server goes on: what
 needs one is refused or tried again after `poll_retry`. It comes once, and again only
 after a thread has started in between. It is about the threads of this server alone, and not about
-those that `Threads::default` or `Request::set_threads` gives to work outside of it.
+those of `Threads::shared`, `web::Resources` or `Request::set_threads`, which are for work outside
+of it.

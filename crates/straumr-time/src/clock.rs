@@ -98,12 +98,12 @@ pub struct Cutoff {
     clock: Arc<dyn Clock>,
 }
 
-/// Which of two limits ends first.
+/// Whose end a [capped](Cutoff::cap) cutoff has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Limit {
-    /// The one there was.
+pub enum CutoffSource {
+    /// That of the cutoff there was.
     Outer,
-    /// The one that was added. Also when both end at once.
+    /// That of the timeout that was added. Also when both end at once, or neither ever does.
     Added,
 }
 
@@ -157,14 +157,14 @@ impl Cutoff {
         self.end.left(self.clock.now())
     }
 
-    /// This, or `timeout` from now if that is first, and which it is.
+    /// This, or `timeout` from now unless this ends before it, and which of them it is.
     #[must_use]
-    pub fn cap(&self, timeout: Duration) -> (Self, Limit) {
+    pub fn cap(&self, timeout: Duration) -> (Self, CutoffSource) {
         let added = Self::after(Arc::clone(&self.clock), timeout);
         if added.end <= self.end {
-            (added, Limit::Added)
+            (added, CutoffSource::Added)
         } else {
-            (self.clone(), Limit::Outer)
+            (self.clone(), CutoffSource::Outer)
         }
     }
 
@@ -513,7 +513,7 @@ mod tests {
         assert_eq!(off.share(2).end(), Deadline::NEVER);
         assert_eq!(block_on(off.race(ready(Ok::<_, ()>(1)), ())), Ok(1));
         assert!(block_on(poll_once(off.wait())).is_none());
-        assert_eq!(off.cap(Duration::MAX).1, Limit::Added);
+        assert_eq!(off.cap(Duration::MAX).1, CutoffSource::Added);
     }
 
     #[test]
@@ -521,10 +521,10 @@ mod tests {
         let clock = Arc::new(Manual(Mutex::new(Instant::now())));
         let outer = Cutoff::after(clock, HOUR);
         for (timeout, first, left) in [
-            (HOUR * 2, Limit::Outer, HOUR),
-            (Duration::MAX, Limit::Outer, HOUR),
-            (HOUR, Limit::Added, HOUR),
-            (HOUR / 2, Limit::Added, HOUR / 2),
+            (HOUR * 2, CutoffSource::Outer, HOUR),
+            (Duration::MAX, CutoffSource::Outer, HOUR),
+            (HOUR, CutoffSource::Added, HOUR),
+            (HOUR / 2, CutoffSource::Added, HOUR / 2),
         ] {
             let (capped, which) = outer.cap(timeout);
             assert_eq!((which, capped.left()), (first, left));

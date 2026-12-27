@@ -1,42 +1,28 @@
-//! One observer for the whole binary. Check exactly what each operation added.
+//! Check exactly what each operation tells.
 mod common;
 
-use std::{cell::RefCell, time::Duration};
-use straumr_diagnostics::{Event, EventSubject, Level, WsFailure, set_observer};
+use std::time::Duration;
+use straumr_diagnostics::{Event, EventSubject, Level, WsFailure};
 use straumr_http_core::{ServerConn, ServerEvent};
+use straumr_test_support::observed;
 use straumr_ws::{
     AcceptPolicy, CloseCode, Connection, Keepalive, Limits, Millis, PolicyRefusal, RequestRefusal,
     Role, ServerHandshake, WsError, accept,
 };
 
-thread_local! {
-    static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
-}
-
-fn expect(events: &[Event]) {
-    assert_eq!(EVENTS.take(), events);
+/// Runs `work`, and compares what it told with what `expected` makes of its outcome.
+#[track_caller]
+fn tells<T>(work: impl FnOnce() -> T, expected: impl FnOnce(&T) -> Vec<Event>) -> T {
+    let (outcome, events) = observed(work);
+    assert_eq!(events, expected(&outcome));
     for event in events {
         assert_eq!(event.level(), Level::Debug);
     }
-}
-
-/// The number of the connection that the only event is about.
-fn number() -> u64 {
-    match EVENTS.with_borrow(|events| events[0].subject()) {
-        Some(EventSubject::Connection(number)) => number,
-        subject => panic!("{subject:?}"),
-    }
+    outcome
 }
 
 #[test]
-fn decisions_and_failures_are_counted_at_the_source() {
-    set_observer(|event| EVENTS.with_borrow_mut(|events| events.push(event))).unwrap();
-    policy();
-    failures();
-    timers();
-}
-
-fn policy() {
+fn each_refusal_of_a_policy_is_told_once() {
     use PolicyRefusal::{Host, Origin, ProtocolRequired};
     let wire = b"GET / HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
         Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
@@ -47,40 +33,42 @@ fn policy() {
         .unwrap();
     let hosts = strict.clone().with_hosts(&["other"]).unwrap();
     for _ in 0..2 {
-        assert_eq!(
-            hosts.check(&request).unwrap_err(),
-            RequestRefusal::Policy(Host)
+        let checked = tells(
+            || hosts.check(&request),
+            |_| {
+                vec![Event::WsRefused {
+                    connection: request.connection(),
+                    cause: Host,
+                }]
+            },
         );
-        expect(&[Event::WsRefused {
-            connection: request.connection(),
-            cause: Host,
-        }]);
+        assert_eq!(checked.unwrap_err(), RequestRefusal::Policy(Host));
     }
-    let refused = accept(wire).unwrap_err();
-    assert_eq!(refused, RequestRefusal::Policy(Origin));
-    refused.write_response(&mut Vec::new());
-    assert_eq!(refused.response().status(), 403);
-    let connection = number();
+    let ((), events) = observed(|| {
+        let refused = accept(wire).unwrap_err();
+        assert_eq!(refused, RequestRefusal::Policy(Origin));
+        refused.write_response(&mut Vec::new());
+        assert_eq!(refused.response().status(), 403);
+    });
+    let Some(EventSubject::Connection(connection)) = events[0].subject() else {
+        panic!("{events:?}")
+    };
     assert_ne!(connection, request.connection());
-    expect(&[Event::WsRefused {
-        connection,
-        cause: Origin,
-    }]);
+    let cause = Origin;
+    assert_eq!(events, [Event::WsRefused { connection, cause }]);
 
     let mut http = ServerConn::new();
     assert_eq!(http.feed(wire), wire.len());
     let ServerEvent::Request(head) = http.poll().unwrap() else {
         panic!("missing head")
     };
-    assert_eq!(
-        strict.upgrade(&head, 77).unwrap_err(),
-        RequestRefusal::Policy(Origin)
-    );
     // The HTTP server's own.
-    expect(&[Event::WsRefused {
-        connection: 77,
-        cause: Origin,
-    }]);
+    let connection = 77;
+    let refused = tells(
+        || strict.upgrade(&head, connection).unwrap_err(),
+        |_| vec![Event::WsRefused { connection, cause }],
+    );
+    assert_eq!(refused, RequestRefusal::Policy(Origin));
 
     let local = String::from_utf8(wire.to_vec())
         .unwrap()
@@ -88,32 +76,54 @@ fn policy() {
     let (request, _) = ServerHandshake::from_head(local.as_bytes())
         .unwrap()
         .unwrap();
-    assert_eq!(
-        strict.check(&request).unwrap_err(),
-        RequestRefusal::Policy(ProtocolRequired)
+    let refused = tells(
+        || {
+            let refused = strict.check(&request).unwrap_err();
+            assert!(AcceptPolicy::new().check(&request).is_ok());
+            assert!(accept(local.replace("Host: a", "Host: [").as_bytes()).is_err());
+            refused
+        },
+        |_| {
+            vec![Event::WsRefused {
+                connection: request.connection(),
+                cause: ProtocolRequired,
+            }]
+        },
     );
-    assert!(AcceptPolicy::new().check(&request).is_ok());
-    assert!(accept(local.replace("Host: a", "Host: [").as_bytes()).is_err());
-    expect(&[Event::WsRefused {
-        connection: request.connection(),
-        cause: ProtocolRequired,
-    }]);
+    assert_eq!(refused, RequestRefusal::Policy(ProtocolRequired));
 }
 
-fn failures() {
-    let mut server = Connection::server();
-    server.close(CloseCode::NORMAL, "").unwrap();
-    assert!(server.send_text("late").is_err());
-    expect(&[]);
-    server.feed_all(&[0x81, 0]);
-    assert_eq!(server.poll().unwrap_err(), WsError::UnmaskedFrame);
-    assert!(matches!(server.poll(), Ok(straumr_ws::Event::Closed)));
-    server.wipe();
-    expect(&[Event::WsFailed {
-        connection: server.id(),
-        role: Role::Server,
-        cause: WsFailure::Protocol,
-    }]);
+/// The one event of a connection that has failed.
+fn failed(connection: &Connection, role: Role, cause: WsFailure) -> Vec<Event> {
+    let connection = connection.id();
+    vec![Event::WsFailed {
+        connection,
+        role,
+        cause,
+    }]
+}
+
+#[test]
+fn a_connection_that_fails_tells_why_and_once() {
+    let mut server = tells(
+        || {
+            let mut server = Connection::server();
+            server.close(CloseCode::NORMAL, "").unwrap();
+            assert!(server.send_text("late").is_err());
+            server
+        },
+        |_| vec![],
+    );
+    tells(
+        || {
+            server.feed_all(&[0x81, 0]);
+            assert_eq!(server.poll().unwrap_err(), WsError::UnmaskedFrame);
+            assert!(matches!(server.poll(), Ok(straumr_ws::Event::Closed)));
+            server.wipe();
+            server
+        },
+        |server| failed(server, Role::Server, WsFailure::Protocol),
+    );
 
     let limits = Limits::new()
         .try_with_max_frame(125)
@@ -137,41 +147,46 @@ fn failures() {
         ),
         (&[], WsError::UnexpectedEof, WsFailure::UnexpectedEof),
     ] {
-        let mut client = Connection::try_client().unwrap().with_limits(limits);
-        client.feed_all(wire);
-        client.feed_eof();
-        assert_eq!(client.poll().unwrap_err(), error);
-        expect(&[Event::WsFailed {
-            connection: client.id(),
-            role: Role::Client,
-            cause,
-        }]);
+        tells(
+            || {
+                let mut client = Connection::try_client().unwrap().with_limits(limits);
+                client.feed_all(wire);
+                client.feed_eof();
+                assert_eq!(client.poll().unwrap_err(), error);
+                client
+            },
+            |client| failed(client, Role::Client, cause),
+        );
     }
 }
 
-fn timers() {
-    let mut conn = Connection::server()
-        .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_secs(1)));
-    conn.on_time(Millis(0)).unwrap();
-    assert_eq!(conn.on_time(Millis(1000)), Err(WsError::IdleTimeout));
-    expect(&[Event::WsFailed {
-        connection: conn.id(),
-        role: Role::Server,
-        cause: WsFailure::IdleTimeout,
-    }]);
-    conn.on_time(Millis(6000)).unwrap();
-    expect(&[Event::WsCloseTimeout {
-        connection: conn.id(),
-    }]);
+#[test]
+fn a_time_that_runs_out_is_told_by_its_name() {
+    let mut conn = tells(
+        || {
+            let mut conn = Connection::server()
+                .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_secs(1)));
+            conn.on_time(Millis(0)).unwrap();
+            assert_eq!(conn.on_time(Millis(1000)), Err(WsError::IdleTimeout));
+            conn
+        },
+        |conn| failed(conn, Role::Server, WsFailure::IdleTimeout),
+    );
+    let connection = conn.id();
+    tells(
+        || conn.on_time(Millis(6000)).unwrap(),
+        |_| vec![Event::WsCloseTimeout { connection }],
+    );
 
-    let mut conn = Connection::server();
-    conn.feed_all(&common::client_frame(2, false, b"partial"));
-    assert!(matches!(conn.poll(), Ok(straumr_ws::Event::NeedInput)));
-    conn.on_time(Millis(0)).unwrap();
-    assert_eq!(conn.on_time(Millis(60_000)), Err(WsError::MessageTimeout));
-    expect(&[Event::WsFailed {
-        connection: conn.id(),
-        role: Role::Server,
-        cause: WsFailure::MessageTimeout,
-    }]);
+    tells(
+        || {
+            let mut conn = Connection::server();
+            conn.feed_all(&common::client_frame(2, false, b"partial"));
+            assert!(matches!(conn.poll(), Ok(straumr_ws::Event::NeedInput)));
+            conn.on_time(Millis(0)).unwrap();
+            assert_eq!(conn.on_time(Millis(60_000)), Err(WsError::MessageTimeout));
+            conn
+        },
+        |conn| failed(conn, Role::Server, WsFailure::MessageTimeout),
+    );
 }

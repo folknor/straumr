@@ -489,7 +489,10 @@ impl std::fmt::Display for WakeError {
 }
 
 #[cfg(any(windows, test))]
-impl std::error::Error for WakeError {
+impl std::error::Error for WakeError
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.0)
     }
@@ -678,8 +681,8 @@ mod tests {
         assert_eq!(lingers.is_some(), cfg!(target_vendor = "apple"));
         assert_eq!(socket.read_within(&mut [0], limit, limit).unwrap(), 0);
         let tcp = crate::TcpOptions {
-            keepalive: Some(limit),
-            user_timeout_floor: Some(limit),
+            keepalive: limit,
+            user_timeout_floor: limit,
         };
         let endpoint = Endpoint::Tcp(Arc::new(socket.0), Security::Plain);
         endpoint.setup(tcp, limit).unwrap();

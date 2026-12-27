@@ -44,7 +44,10 @@ impl core::fmt::Display for PssParamsError {
     }
 }
 
-impl core::error::Error for PssParamsError {
+impl core::error::Error for PssParamsError
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Der(cause) => Some(cause),

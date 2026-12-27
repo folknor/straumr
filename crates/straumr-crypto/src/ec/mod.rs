@@ -1,35 +1,36 @@
 //! P-256, P-384 and P-521 arithmetic, and X25519 key exchange.
-//! Use [BoxedEcdsaPrivateKey] and [CurveId] for runtime selection.
+//! Use [EcdsaPrivateKey] and [CurveId] for runtime selection.
 #![allow(
     clippy::cast_possible_truncation,
     reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
 )]
 // Whoever reads a key here hears what was wrong with it.
 #![deny(clippy::map_err_ignore)]
-pub mod boxed;
 mod curve25519;
 pub mod curves;
 #[cfg(test)]
 #[path = "tests/ecdh.rs"]
 mod ecdh;
 mod ecdsa;
+mod key;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 mod memcheck;
 mod p256;
 mod p256_field;
 mod p256_gtable;
 mod parameters;
+mod values;
 mod weierstrass;
-pub mod x25519;
+mod x25519;
 
-pub use boxed::{BoxedEcPublicKey, BoxedEcdhPrivateKey, BoxedEcdsaPrivateKey, BoxedEcdsaSignature};
 #[cfg(straumr_bench)]
 pub(crate) use curve25519::bench_kernel as x25519_bench_kernel;
 pub use curves::CurveId;
+pub use key::{EcPublicKey, EcdhPrivateKey, EcdsaPrivateKey, EcdsaSignature};
 /// Limbs of the widest prime field any curve here uses (P-521), the bound
 /// every fixed-size curve buffer and the field inversion are sized by.
 pub(crate) use weierstrass::MAX_LIMBS as MAX_FIELD_LIMBS;
-pub use x25519::{X25519PrivateKey, X25519PublicKey};
+pub use x25519::{X25519Error, X25519PrivateKey, X25519PublicKey};
 
 /// Errors from elliptic-curve operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,7 +79,10 @@ impl core::fmt::Display for Error {
     }
 }
 
-impl core::error::Error for Error {
+impl core::error::Error for Error
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Der(cause) => Some(cause),
@@ -100,14 +104,9 @@ impl From<crate::der::Error> for Error {
     }
 }
 
-/// Evaluate both scalar bounds before revealing the import, retry or verification verdict.
-fn scalar_in_range(is_zero: crate::ct::Choice, below_order: crate::ct::Choice) -> bool {
-    (!is_zero & below_order).declassify()
-}
-
 #[cfg(test)]
 mod secret_debug {
-    use super::{BoxedEcdhPrivateKey, BoxedEcdsaPrivateKey, X25519PrivateKey};
+    use super::{EcdhPrivateKey, EcdsaPrivateKey, X25519PrivateKey};
     use crate::mldsa::PrivateKey;
     use crate::mlkem::{MlKem768DecapsKey, MlKem1024DecapsKey};
 
@@ -122,8 +121,8 @@ mod secret_debug {
         const OK: () = ();
     }
 
-    const _: () = <BoxedEcdsaPrivateKey as Check<_>>::OK;
-    const _: () = <BoxedEcdhPrivateKey as Check<_>>::OK;
+    const _: () = <EcdsaPrivateKey as Check<_>>::OK;
+    const _: () = <EcdhPrivateKey as Check<_>>::OK;
     const _: () = <X25519PrivateKey as Check<_>>::OK;
     const _: () = <PrivateKey as Check<_>>::OK;
     const _: () = <MlKem768DecapsKey as Check<_>>::OK;

@@ -18,6 +18,12 @@ pub enum Protocol {
 }
 
 impl Protocol {
+    pub(crate) const fn diagnostic(self) -> straumr_diagnostics::HttpProtocol {
+        match self {
+            Self::Http1 => straumr_diagnostics::HttpProtocol::Http1,
+            Self::Http2 => straumr_diagnostics::HttpProtocol::Http2,
+        }
+    }
     const fn alpn(self) -> &'static [u8] {
         match self {
             Self::Http1 => straumr_tls::ALPN_HTTP_11,
@@ -281,6 +287,11 @@ pub struct Transport {
     /// you open yourself, also below another, needs [`TlsStream::end_before_answer`]. Those of
     /// [`TlsPolicy`] have it. The answer is then on
     /// its way when the stream is closed, as the client does with every one that still works.
+    ///
+    /// Without a [`tls_peer`](Self::tls_peer), a read that fails with a bare `ConnectionReset` or
+    /// `BrokenPipe` is taken for the end of what the peer sends, as it is from a socket: see
+    /// [`Error::connection_ended_without_input`]. A stream of your own that repeats a failed write
+    /// to whoever reads gives that error a payload.
     pub io: Box<dyn Duplex>,
     /// Whose TLS it is that `io` runs itself, so that an error with a
     /// [`tls::Error`](straumr_tls::tls::Error) as its payload is about that peer:
@@ -480,12 +491,12 @@ impl Target {
                 use std::sync::atomic::{AtomicBool, Ordering};
                 let local = Arc::new(AtomicBool::new(false));
                 let state = Arc::clone(&local);
-                let waits = socket::Waits::new(move |wait| {
-                    state.store(matches!(wait, socket::Wait::Local), Ordering::Release);
+                let observer = socket::DialWaitObserver::new(move |wait| {
+                    state.store(matches!(wait, socket::DialWait::Local), Ordering::Release);
                 });
                 let lookup = async {
                     let (host, port) = (self.origin.dial_host(), self.origin.port());
-                    let list = self.context.resolve(host, port, &waits).await;
+                    let list = self.context.resolve(host, port, &observer).await;
                     list.map_err(|e| Error::from_dial(stage, e))
                 };
                 self.phase(stage, lookup).await.map_err(|error| {
@@ -508,8 +519,10 @@ impl Target {
         };
         let stage = ConnectStage::Dial;
         self.phase(stage, async {
-            let waits = socket::Waits::default();
-            let dial = self.context.dial(list, self.driver, &self.deadline, &waits);
+            let observer = socket::DialWaitObserver::default();
+            let dial = self
+                .context
+                .dial(list, self.driver, &self.deadline, &observer);
             let socket = dial.await;
             // A dial that expired did so at this very deadline.
             socket.map_err(|e| Error::from_dial(stage, e).of_deadline(self.deadline.end()))

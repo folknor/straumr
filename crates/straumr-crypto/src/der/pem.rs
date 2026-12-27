@@ -4,6 +4,7 @@ use super::Error;
 use crate::zeroize::{SecretBytes, SecretPem, Zeroizing};
 use alloc::string::String;
 use alloc::vec::Vec;
+use straumr_base::base64;
 
 mod blocks;
 pub(crate) use blocks::only_private_key;
@@ -107,51 +108,17 @@ impl core::fmt::Display for PemError {
     }
 }
 
-impl core::error::Error for PemError {}
-
-const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+impl core::error::Error for PemError where Self: Send + Sync + 'static {}
 
 /// Base64-encodes `data` (standard alphabet, with `=` padding).
 pub fn base64_encode(data: &[u8]) -> String {
-    let mut out = String::with_capacity(encoded_len(data.len()));
-    push_base64(&mut out, data);
-    out
+    base64::encode(data)
 }
 
-fn encoded_len(bytes: usize) -> usize {
-    bytes.div_ceil(3) * 4
-}
-
+/// The caller has made room, so that nothing is moved.
 fn push_base64(out: &mut String, data: &[u8]) {
-    for chunk in data.chunks(3) {
-        let b0 = chunk[0];
-        let b1 = chunk.get(1).copied().unwrap_or(0);
-        let b2 = chunk.get(2).copied().unwrap_or(0);
-
-        out.push(ALPHABET[(b0 >> 2) as usize] as char);
-        out.push(ALPHABET[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            ALPHABET[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            ALPHABET[(b2 & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-    }
-}
-
-/// Maps a Base64 character to its 6-bit value.
-fn decode_char(c: u8) -> Option<u8> {
-    match c {
-        b'A'..=b'Z' => Some(c - b'A'),
-        b'a'..=b'z' => Some(c - b'a' + 26),
-        b'0'..=b'9' => Some(c - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
+    for group in base64::groups(data) {
+        out.extend(group.map(char::from));
     }
 }
 
@@ -212,42 +179,11 @@ fn has_headers(body: &str) -> bool {
     })
 }
 
-/// The one reader of Base64, for [`base64_decode`] and for whoever only checks.
-fn run_base64(s: &str, mut push: impl FnMut(u8)) -> Result<(), PemError> {
-    let mut acc = 0u32;
-    let mut bits = 0u32;
-    let mut characters: usize = 0;
-    let mut padding: u32 = 0;
-    for &c in s.as_bytes() {
-        if c.is_ascii_whitespace() {
-            continue;
-        }
-        characters += 1;
-        if c == b'=' {
-            padding += 1;
-            if padding > 2 {
-                return Err(PemError::Base64);
-            }
-            continue;
-        }
-        if padding > 0 {
-            return Err(PemError::Base64); // data byte after padding
-        }
-        let v = decode_char(c).ok_or(PemError::Base64)?;
-        acc = (acc << 6) | u32::from(v);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            push((acc >> bits).to_le_bytes()[0]);
-        }
-    }
-    // One '=' leaves two low bits in `acc`, two leave four, and no padding
-    // leaves none. All remaining bits must be zero.
-    let spurious = acc & ((1u32 << bits) - 1) != 0;
-    if !characters.is_multiple_of(4) || spurious {
-        return Err(PemError::Base64);
-    }
-    Ok(())
+/// The one reader of Base64 here, for [`base64_decode`] and for whoever only checks. RFC 7468 lets
+/// whitespace be anywhere.
+fn run_base64(s: &str, push: impl FnMut(u8)) -> Result<(), PemError> {
+    let text = s.bytes().filter(|c| !c.is_ascii_whitespace());
+    base64::decode(text, push).map_err(|base64::Malformed| PemError::Base64)
 }
 
 /// Wraps DER `der` bytes in a PEM document with the given `label`, a [`PemLabel`] or a text of
@@ -282,7 +218,7 @@ const LINE: usize = 48;
 fn document_len(label: &str, der: &[u8]) -> usize {
     /// The two boundaries with their line ends and without the label.
     const BOUNDARIES: usize = BEGIN.len() + END.len() + 2 * (DASHES.len() + 1);
-    BOUNDARIES + 2 * label.len() + encoded_len(der.len()) + der.len().div_ceil(LINE)
+    BOUNDARIES + 2 * label.len() + base64::encoded_len(der) + der.len().div_ceil(LINE)
 }
 
 /// Writes exactly [`document_len`] bytes into `out` and nothing anywhere else.

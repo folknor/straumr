@@ -14,7 +14,7 @@ mod party;
 use party::{HOST, Party, asking, client, connect, server, validity};
 #[cfg(straumr_probe)]
 use straumr_crypto::probe;
-use straumr_crypto::{hash::HashId, keys::AnyPublicKey, rsa::BoxedRsaPrivateKey};
+use straumr_crypto::{hash::HashId, keys::AnyPublicKey, rsa::RsaPrivateKey};
 use straumr_tls::{
     signature_registry::SignatureScheme,
     tls::{
@@ -25,8 +25,8 @@ use straumr_tls::{
     x509::{CertSigner, Certificate, DistinguishedName},
 };
 
-fn rsa_key(pem: &str) -> BoxedRsaPrivateKey {
-    BoxedRsaPrivateKey::from_pkcs1_pem(pem).unwrap()
+fn rsa_key(pem: &str) -> RsaPrivateKey {
+    RsaPrivateKey::from_pkcs1_pem(pem).unwrap()
 }
 
 /// What is done with a record.
@@ -173,7 +173,7 @@ fn mldsa_on_baseline_and_avx2_without_aes() {
 }
 
 /// A certificate signed with PSS, whose salt depends on public values alone.
-fn issue_with_pss(key: &BoxedRsaPrivateKey) -> Vec<u8> {
+fn issue_with_pss(key: &RsaPrivateKey) -> Vec<u8> {
     let signer = CertSigner::RsaPss(key, HashId::Sha256);
     let name = DistinguishedName::common_name(HOST);
     let certificate =
@@ -207,7 +207,7 @@ fn deterministic_pss_issuance_does_not_repeat_the_blinding() {
 /// A client that holds `broken` and a certificate for its public half notices
 /// that its signature is wrong. The server gets the alert and no certificate,
 /// which TLS 1.2 would send in the clear.
-fn no_certificate_is_shown(broken: &BoxedRsaPrivateKey) {
+fn no_certificate_is_shown(broken: &RsaPrivateKey) {
     let ca = Party::p256("broken-ca");
     let server_key = Party::p256("broken-server");
     let leaf = Certificate::issue_general(

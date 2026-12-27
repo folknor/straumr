@@ -3,13 +3,40 @@
 /// The 32-byte ClientHello/ServerHello `Random`.
 pub(crate) type Random = [u8; 32];
 
+// The number in an identifier is private to this file, so outside the codec an identifier was
+// read from the wire or has a name in one of the tables here.
+
+/// What every identifier can do with its number.
+macro_rules! wire_id {
+    ($vis:vis $name:ident) => {
+        impl $name {
+            /// What a peer sent, whether there is a name for it or not.
+            pub(in crate::tls::codec) const fn from_wire(number: u16) -> Self {
+                Self(number)
+            }
+
+            /// The number that it has on the wire.
+            $vis const fn codepoint(self) -> u16 {
+                self.0
+            }
+
+            /// Any number, for tests of what is unknown or wrong.
+            #[cfg(test)]
+            pub(crate) const fn numbered(number: u16) -> Self {
+                Self(number)
+            }
+        }
+    };
+}
+
 /// Defines a `u16` newtype identifier with named constants that still
 /// round-trips unknown values.
 macro_rules! u16_id {
     ($(#[$m:meta])* $name:ident { $($(#[$cm:meta])* $variant:ident = $value:expr),+ $(,)? }) => {
         $(#[$m])*
         #[derive(Copy, Clone, PartialEq, Eq, Debug)]
-        pub(crate) struct $name(pub u16);
+        pub(crate) struct $name(u16);
+        wire_id!(pub(crate) $name);
         impl $name {
             $($(#[$cm])* pub(crate) const $variant: $name = $name($value);)+
         }
@@ -45,22 +72,21 @@ u16_id!(
     }
 );
 
-impl CipherSuite {
-    /// Diagnostic names only. These CBC offers cannot be negotiated.
-    pub(crate) fn legacy_offer_name(self) -> &'static str {
-        match self.0 {
-            0x000A => "TLS_RSA_WITH_3DES_EDE_CBC_SHA",
-            0x002F => "TLS_RSA_WITH_AES_128_CBC_SHA",
-            0x0035 => "TLS_RSA_WITH_AES_256_CBC_SHA",
-            0x003C => "TLS_RSA_WITH_AES_128_CBC_SHA256",
-            0x003D => "TLS_RSA_WITH_AES_256_CBC_SHA256",
-            0xC012 => "TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA",
-            0xC013 => "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA",
-            0xC014 => "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA",
-            0xC027 => "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256",
-            0xC028 => "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA256",
-            _ => "UNKNOWN",
-        }
+/// The names of CBC suites that a peer may offer, for diagnostics only: they are no
+/// [`CipherSuite`] of ours, and cannot be negotiated.
+pub(crate) fn legacy_suite_name(codepoint: u16) -> &'static str {
+    match codepoint {
+        0x000A => "TLS_RSA_WITH_3DES_EDE_CBC_SHA",
+        0x002F => "TLS_RSA_WITH_AES_128_CBC_SHA",
+        0x0035 => "TLS_RSA_WITH_AES_256_CBC_SHA",
+        0x003C => "TLS_RSA_WITH_AES_128_CBC_SHA256",
+        0x003D => "TLS_RSA_WITH_AES_256_CBC_SHA256",
+        0xC012 => "TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA",
+        0xC013 => "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA",
+        0xC014 => "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA",
+        0xC027 => "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256",
+        0xC028 => "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA256",
+        _ => "UNKNOWN",
     }
 }
 
@@ -84,7 +110,9 @@ u16_id!(
 
 /// A TLS signature scheme code point (RFC 8446 §4.2.3).
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub struct SignatureScheme(pub u16);
+pub struct SignatureScheme(u16);
+
+wire_id!(pub SignatureScheme);
 
 macro_rules! signature_schemes {
     ($( $(#[$doc:meta])* $name:ident = $code:literal, )*) => {
@@ -93,6 +121,15 @@ macro_rules! signature_schemes {
                 $(#[$doc])*
                 pub const $name: Self = Self($code);
             )*
+
+            /// The scheme with this number, if it has a name here. That says nothing of
+            /// whether anything here supports it. One without a name can only come from a peer.
+            pub const fn from_codepoint(codepoint: u16) -> Option<Self> {
+                match codepoint {
+                    $($code => Some(Self::$name),)*
+                    _ => None,
+                }
+            }
         }
 
         impl core::fmt::Display for SignatureScheme {
@@ -107,6 +144,10 @@ macro_rules! signature_schemes {
 }
 
 signature_schemes! {
+    /// rsa_pkcs1_sha1. Only a name, for the `CertificateRequest` of TLS 1.2: a chain that is
+    /// signed with it is only sent to a client that lists it. Nothing is offered or signed
+    /// with it.
+    RSA_PKCS1_SHA1 = 0x0201,
     /// rsa_pkcs1_sha256 (RFC 8446 §4.4.3 forbids in `CertificateVerify`,
     /// retained for the wire-level rejection check in `is_rsa_pkcs1`).
     RSA_PKCS1_SHA256 = 0x0401,
@@ -160,7 +201,9 @@ signature_schemes! {
 /// [IANA registry](https://www.iana.org/assignments/tls-extensiontype-values/). The constants are
 /// those that this crate knows.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub struct ExtensionType(pub u16);
+pub struct ExtensionType(u16);
+
+wire_id!(pub ExtensionType);
 
 macro_rules! extension_types {
     ($( $(#[$doc:meta])* $name:ident = $code:literal => $text:literal, )*) => {
@@ -169,6 +212,15 @@ macro_rules! extension_types {
                 $(#[$doc])*
                 pub const $name: Self = Self($code);
             )*
+
+            /// The type with this number, if it has a name here. That says nothing of
+            /// whether anything here supports it. One without a name can only come from a peer.
+            pub const fn from_codepoint(codepoint: u16) -> Option<Self> {
+                match codepoint {
+                    $($code => Some(Self::$name),)*
+                    _ => None,
+                }
+            }
         }
 
         /// The name, if it is known here, and the number.
@@ -271,4 +323,30 @@ extension_types! {
     /// substitutes the named outer extensions for this entry to
     /// reconstruct the canonical inner CH.
     ECH_OUTER_EXTENSIONS = 0xfd00 => "ech_outer_extensions",
+}
+
+#[test]
+fn only_a_number_with_a_name_makes_an_identifier() {
+    let scheme = SignatureScheme::from_codepoint;
+    assert_eq!(
+        scheme(0x0403),
+        Some(SignatureScheme::ECDSA_SECP256R1_SHA256)
+    );
+    // A name is no support.
+    assert_eq!(scheme(0x0201), Some(SignatureScheme::RSA_PKCS1_SHA1));
+    assert!(!crate::signature_registry::SCHEMES.contains(&SignatureScheme::RSA_PKCS1_SHA1));
+    for unnamed in [0, 0x0202, 0x0808, 0xffff] {
+        assert_eq!(scheme(unnamed), None);
+    }
+
+    let extension = ExtensionType::from_codepoint;
+    assert_eq!(extension(0), Some(ExtensionType::SERVER_NAME));
+    assert_eq!(extension(0xff01), Some(ExtensionType::RENEGOTIATION_INFO));
+    for unnamed in [1, 0x0a0a, 0xffff] {
+        assert_eq!(extension(unnamed), None);
+    }
+    for number in 0..=u16::MAX {
+        assert!(scheme(number).is_none_or(|known| known.codepoint() == number));
+        assert!(extension(number).is_none_or(|known| known.codepoint() == number));
+    }
 }

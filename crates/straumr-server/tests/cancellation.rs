@@ -91,7 +91,11 @@ fn exercise(end: End, claim: bool) {
         "127.0.0.1:0",
         Config {
             transport: straumr_server::TransportConfig {
-                connection_timeout: (end == End::Deadline).then_some(Duration::from_secs(1)),
+                connection_timeout: if end == End::Deadline {
+                    Duration::from_secs(1)
+                } else {
+                    Duration::MAX
+                },
                 ..Default::default()
             },
             cancel_on_disconnect: true,

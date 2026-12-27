@@ -2,11 +2,11 @@
 //!
 //! Nothing below waits for them, TLS included. They are attempted at once, and what cannot go on
 //! is waited for here, above every record that has begun. So a wait can end at any moment, for a
-//! timeout, for a timer of the driver above, see [`Waits`], or for a look at the server, and the
+//! timeout, for a timer of the driver above, see [`TransportWaits`], or for a look at the server, and the
 //! same call goes on later. An exchange of HTTP has it the other way round: there a record that is
 //! not sent in time is the end of the connection.
 use super::endpoint::{Endpoint, READABLE, SAMPLE};
-use crate::time::{Deadline, expired, for_application};
+use crate::time::{Deadline, PAUSE, expired, for_application};
 use rustix::event::PollFlags;
 use std::{
     io::{self, ErrorKind},
@@ -14,7 +14,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use straumr_time::{Clock, Until, Waits, Watch, Way};
+use straumr_time::{Clock, TransportWaits, Until, Watch, Way, sockets::Vain};
 
 /// What came of an attempt, or what the socket has to be ready for before the next.
 pub(crate) enum Attempt<T> {
@@ -33,7 +33,7 @@ pub(crate) fn input(owes: bool) -> PollFlags {
 }
 
 pub(crate) struct Taken<'a> {
-    pub waits: &'a Waits,
+    pub waits: &'a TransportWaits,
     pub socket: Endpoint,
     pub clock: Arc<dyn Clock>,
     /// How long to wait at most before the server and the clock are looked at again.
@@ -147,9 +147,7 @@ impl Taken<'_> {
         mut look: impl FnMut() -> io::Result<Deadline>,
         mut attempt: impl FnMut() -> io::Result<Attempt<T>>,
     ) -> io::Result<Option<T>> {
-        const PAUSE: Duration = Duration::from_millis(1);
-        // Waits in a row that ended at once and led nowhere.
-        let mut in_vain = 0_u8;
+        let mut vain = Vain::new(PAUSE);
         loop {
             let (began, outer) = self.begin(&mut look)?;
             if bar.passed(began) {
@@ -163,26 +161,28 @@ impl Taken<'_> {
             if over {
                 return Ok(None);
             }
-            let left = || until.end().min(outer).left(self.clock.now());
-            let mut step = left().min(self.slice);
+            let left = until.end().min(outer).left(self.clock.now());
+            let mut step = left.min(self.slice);
+            if vain.failed() {
+                thread::sleep(PAUSE.min(step));
+                // What is there by now is taken, and not waited for.
+                continue;
+            }
             if flags.contains(PollFlags::OUT) {
                 // Nobody may be told that there will never be room.
                 step = step.min(SAMPLE);
             }
             // real-time: it is about a thread that would spin.
             let start = Instant::now();
-            match self.socket.wait(flags, step) {
-                Ok(_) => {}
-                // Some systems say the second of `poll` itself, for want of memory.
-                Err(e) if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => {}
+            let ready = match self.socket.wait(flags, step) {
+                Ok(ready) => ready,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                // Some systems say this of `poll` itself, for want of memory.
+                Err(e) if e.kind() == ErrorKind::WouldBlock => true,
                 Err(e) => return Err(for_application(e)),
-            }
+            };
             // real-time: as above.
-            let waited = start.elapsed() >= PAUSE;
-            in_vain = if waited { 0 } else { in_vain.saturating_add(1) };
-            if in_vain > 1 {
-                thread::sleep(PAUSE.min(left()));
-            }
+            vain.waited(ready, start.elapsed());
         }
     }
 }
@@ -200,11 +200,17 @@ impl Watch for BothWays {
     fn now(&self) -> Instant {
         self.clock.now()
     }
-    fn wait(&self, end: Deadline) -> io::Result<()> {
+    /// The step behind it looks at the server too, so it comes as soon as after a wait.
+    fn pause(&self, length: Duration) {
+        let most = self.left(self.outer).min(self.slice).min(PAUSE);
+        thread::sleep(length.min(most));
+    }
+    fn wait(&self, end: Deadline) -> io::Result<bool> {
         let step = self.left(end.min(self.outer)).min(self.slice).min(SAMPLE);
         match self.socket.wait(input(true), step) {
-            Err(e) if !matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => Err(e),
-            _ => Ok(()),
+            // For want of memory, as above.
+            Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(true),
+            waited => waited,
         }
     }
 }
@@ -245,7 +251,7 @@ mod tests {
     fn nothing_begins_after_the_end_of_the_connection() {
         let (socket, _peer) = pair();
         let clock = HandClock::new();
-        let waits = Waits::default();
+        let waits = TransportWaits::default();
         let call = Taken {
             waits: &waits,
             socket,
@@ -270,6 +276,36 @@ mod tests {
         };
         calls();
         straumr_time::without_waiting(&waits.no_room(), calls).unwrap();
+    }
+
+    /// The socket has room all along, and the attempt makes nothing of it.
+    #[test]
+    fn a_socket_that_is_ready_for_nothing_does_not_spin() {
+        let (socket, _peer) = pair();
+        let waits = TransportWaits::default();
+        let call = Taken {
+            waits: &waits,
+            socket,
+            clock: system(),
+            slice: HOUR,
+        };
+        let mut attempts = 0;
+        let start = Instant::now();
+        call.write(
+            HOUR,
+            || Ok(Deadline::NEVER),
+            || {
+                attempts += 1;
+                Ok(if attempts == 41 {
+                    Attempt::Done(())
+                } else {
+                    Attempt::Later(PollFlags::OUT)
+                })
+            },
+        )
+        .unwrap();
+        // A pause for every second one, but for the first few.
+        assert!(start.elapsed() >= PAUSE * 15);
     }
 
     /// Whoever waits in an exchange has no longer than the connection either.
@@ -308,7 +344,7 @@ mod tests {
             let writer = socket.clone();
             let (full, is_full) = std::sync::mpsc::channel();
             let writing = thread::spawn(move || {
-                let waits = Waits::default();
+                let waits = TransportWaits::default();
                 let call = Taken {
                     waits: &waits,
                     socket: writer.clone(),
@@ -347,7 +383,7 @@ mod tests {
                 let handle = clock.handle();
                 let end = Deadline::after(clock.time(), HOUR);
                 let waiting = thread::spawn(move || {
-                    let waits = Waits::default();
+                    let waits = TransportWaits::default();
                     let call = Taken {
                         waits: &waits,
                         socket,

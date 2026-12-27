@@ -8,6 +8,13 @@ All crates in the family share one version and are released together. While on
 `0.0.x`, any release may change the public API, so update all straumr
 dependencies together.
 
+Each crate requires exactly its own version of the others, so an update of one crate alone can
+leave it where it was, because another one still requires the old version. As long as the version is `0.0.x`,
+raise the versions in your `Cargo.toml` with every release. From `0.1.0` on, `cargo update`
+takes the patch releases of a minor version. To change nothing else in the lockfile, name all the straumr
+packages in it in one command. After a security fix, look in `Cargo.lock` for the fixed
+version of every affected crate.
+
 ## Getting started
 
 Pick the crate for your task and add it to `Cargo.toml`. Each crate README
@@ -138,8 +145,10 @@ and it refuses one longer than a day. See [straumr-time](crates/straumr-time).
 [straumr-diagnostics](crates/straumr-diagnostics). By default, dispatch
 compiles away; enable `observer` or `log` in your application as shown above.
 Register an observer once before starting drivers; it runs synchronously on the
-emitting thread, may be called concurrently, and must be quick and never panic
-or call back into straumr. Events carry typed fields (connection IDs, stages,
+emitting thread, may be called concurrently, and must be quick, never panic, and never have straumr
+do any work, such as a request. The same goes for a logger, and
+[one kind of lookup](docs/timeouts-and-errors.md#process-wide-diagnostics-straumr-diagnostics) is
+excepted. Events carry typed fields (connection IDs, stages,
 counts, error kinds) and no peer-provided text, credentials, URLs, paths, or
 bodies.
 

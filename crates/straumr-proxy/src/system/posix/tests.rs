@@ -1,0 +1,871 @@
+use super::*;
+use crate::{Route, Target};
+
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn desktop_helpers_share_one_cutoff_and_classify_exits_before_decoding() {
+    use crate::SettingsHelper::{Gsettings, Nmcli};
+    use std::{
+        cell::RefCell, os::unix::process::ExitStatusExt, process::ExitStatus, sync::Arc,
+        time::Duration,
+    };
+    let end =
+        straumr_http::Cutoff::after(Arc::new(straumr_http::SystemClock), Duration::from_secs(5));
+    let env = DesktopEnvironment::from_vars(vec![("XDG_CURRENT_DESKTOP".into(), "GNOME".into())]);
+    let gnome = ["list-recursively", SCHEMA];
+    let active = ["-g", "UUID", "connection", "show", "--active"];
+    let methods = [
+        "-g",
+        "proxy.method",
+        "connection",
+        "show",
+        "uuid",
+        "a",
+        "uuid",
+        "b",
+    ];
+    let profile = [
+        "-g",
+        "proxy.method,proxy.pac-url,proxy.pac-script",
+        "connection",
+        "show",
+        "uuid",
+        "b",
+    ];
+    let exit = |code: i32, bytes: &[u8]| {
+        Some((
+            Zeroizing::new(bytes.to_vec()),
+            ExitStatus::from_raw(code << 8),
+        ))
+    };
+    type Call<'a> = (
+        crate::SettingsHelper,
+        &'a [&'a str],
+        Option<super::super::process::Ended>,
+    );
+    let query = |calls: Vec<Call<'_>>| {
+        let queue = RefCell::new(calls.into_iter());
+        let result = read_with(&end, &env, |program, args, cutoff| {
+            assert!(std::ptr::eq(cutoff, &end));
+            let (expected, arguments, output) = queue.borrow_mut().next().unwrap();
+            assert_eq!(program, expected);
+            assert_eq!(args, arguments);
+            Ok(output)
+        });
+        assert_eq!(queue.into_inner().len(), 0);
+        result
+    };
+    let auto = format!("{SCHEMA} mode 'auto'\n{SCHEMA} autoconfig-url 'http://p/x'\n");
+    let winner = query(vec![(Gsettings, &gnome, exit(0, auto.as_bytes()))])
+        .unwrap()
+        .unwrap();
+    assert_eq!(winner.origin, Origin::Gnome);
+    let winner = query(vec![
+        (Gsettings, &gnome, None),
+        (Nmcli, &active, exit(0, b"a\nb\n")),
+        (Nmcli, &methods, exit(10, b"auto\n\xff")),
+        (Nmcli, &active, exit(0, b"a\nb\n")),
+        (Nmcli, &methods, exit(0, b"none\n\nauto\n")),
+        (Nmcli, &profile, exit(0, b"auto\nhttp://p/x\n\n")),
+    ])
+    .unwrap()
+    .unwrap();
+    assert_eq!(winner.origin, Origin::NetworkManager);
+    assert_eq!(winner.pac, Some(PacSource::Location("http://p/x".into())));
+    assert!(
+        query(vec![
+            (Gsettings, &gnome, exit(1, b"")),
+            (Nmcli, &active, exit(8, b""))
+        ])
+        .unwrap()
+        .is_none()
+    );
+    let signal = Some((Zeroizing::new(Vec::new()), ExitStatus::from_raw(9)));
+    assert!(matches!(
+        query(vec![(Gsettings, &gnome, signal)]),
+        Err(crate::Error::SettingsProgram {
+            program: Gsettings,
+            cause: crate::SettingsProgramFailure::Exit(None)
+        })
+    ));
+}
+
+#[test]
+fn active_methods_follow_profile_order() {
+    let ids = ["bridge", "vpn", "wifi"];
+    assert_eq!(first_proxy(&ids, "none\n\nauto\n\nauto\n"), Some("vpn"));
+    assert_eq!(first_proxy(&ids, "\n\n--\n\nnone\n"), None);
+    assert_eq!(first_proxy(&ids, "new\n\nauto\n"), Some("bridge"));
+}
+
+#[test]
+fn vanished_profiles_restart_from_the_active_list_once() {
+    for lost in [1, 2] {
+        let mut calls = 0;
+        let missing = || {
+            Err(crate::Error::SettingsProgram {
+                program: crate::SettingsHelper::Nmcli,
+                cause: crate::SettingsProgramFailure::Exit(Some(10)),
+            })
+        };
+        let settings = active_proxy(|args| {
+            let step = calls;
+            calls += 1;
+            let output = match step {
+                0 => {
+                    assert_eq!(args.last(), Some(&"--active"));
+                    "old\nvpn"
+                }
+                1 if lost == 1 => return missing(),
+                1 => "auto\n\nnone",
+                2 if lost == 2 => return missing(),
+                n if n == lost + 1 => {
+                    assert_eq!(args.last(), Some(&"--active"));
+                    "vpn"
+                }
+                n if n == lost + 2 => {
+                    assert_eq!(&args[4..], &["uuid", "vpn"]);
+                    "auto"
+                }
+                _ => {
+                    assert_eq!(&args[4..], &["uuid", "vpn"]);
+                    "auto\n--\n--"
+                }
+            };
+            Ok(Some(Zeroizing::new(output.to_owned())))
+        })
+        .unwrap()
+        .unwrap();
+        assert!(settings.auto_detect);
+        assert_eq!(calls, lost + 4);
+    }
+}
+
+#[test]
+fn missing_profiles_retry_once_and_other_exits_are_final() {
+    for code in [1, 10] {
+        let mut calls = 0;
+        let result = active_proxy(|args| {
+            calls += 1;
+            if args.last() == Some(&"--active") {
+                return Ok(Some(Zeroizing::new("vpn".to_owned())));
+            }
+            Err(crate::Error::SettingsProgram {
+                program: crate::SettingsHelper::Nmcli,
+                cause: crate::SettingsProgramFailure::Exit(Some(code)),
+            })
+        });
+        if code == 10 {
+            assert!(result.unwrap().is_none());
+            assert_eq!(calls, 4);
+        } else {
+            assert!(result.is_err());
+            assert_eq!(calls, 2);
+        }
+    }
+}
+
+fn direct(s: &SystemSettings, url: &str) -> bool {
+    s.manual(&Target::parse(url).unwrap()).unwrap() == [Route::Direct]
+}
+fn gnome(text: &str) -> Option<SystemSettings> {
+    gsettings(&parse_gsettings(text))
+}
+fn merged(files: &[&str], env: &KdeEnvironment) -> Option<SystemSettings> {
+    let files = files.iter().map(|text| Ok(Zeroizing::new((*text).into())));
+    let values = merge_kde::<std::convert::Infallible>(files).unwrap();
+    values.and_then(|values| super::kde(&values, env))
+}
+fn kde(text: &str) -> Option<SystemSettings> {
+    merged(&[text], &KdeEnvironment::new())
+}
+
+/// Behind a lock nothing is read, and so nothing can fail.
+#[test]
+fn a_locked_kde_file_ends_the_reading() {
+    let own = |text: &str| {
+        let first = Ok(Zeroizing::new(text.to_string()));
+        merge_kde([first, Err("the home")]).map(|values| values.is_some())
+    };
+    assert_eq!(own("[$i]\n[Proxy Settings]\nProxyType=0"), Ok(true));
+    assert_eq!(own("[Proxy Settings][$i]\nProxyType=0"), Ok(true));
+    assert_eq!(own("[$i]\n[Other]\nProxyType=0"), Ok(false));
+    assert_eq!(own("[Proxy Settings]\nProxyType[$i]=0"), Err("the home"));
+}
+
+/// Nothing interrupts the opening of a pipe that nobody writes to.
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn a_kioslaverc_that_cannot_be_read_in_time_is_left_behind() {
+    use crate::{Error, FileFailure as Failure, Resolver};
+    use std::time::Duration;
+    let scratch = straumr_test_support::Scratch::new("kde-pipe");
+    let file = scratch.path().join("kioslaverc");
+    assert!(
+        straumr_test_support::require_peer("mkfifo")
+            .arg(&file)
+            .status()
+            .unwrap()
+            .success()
+    );
+    // Lets go of whoever still waits for a writer. For reading as well, or
+    // it would wait for a reader itself.
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    let writer = std::thread::spawn(move || {
+        let _released = wait.recv_timeout(Duration::from_secs(10));
+        let both = std::fs::File::options().read(true).write(true).open(file);
+        drop(both.unwrap());
+    });
+    let resolver = Resolver::builder()
+        .environment([
+            ("XDG_CURRENT_DESKTOP".into(), "KDE".into()),
+            ("XDG_CONFIG_DIRS".into(), "relative".into()),
+            (
+                "XDG_CONFIG_HOME".into(),
+                scratch.path().as_os_str().to_owned(),
+            ),
+        ] as [(std::ffi::OsString, std::ffi::OsString); 3])
+        .lookup_timeout(Duration::from_millis(50))
+        .build();
+    let Err(Error::SystemRead(why)) = resolver.lookup(&Target::parse("http://a.x/").unwrap())
+    else {
+        panic!("a pipe without a writer has no settings");
+    };
+    assert!(
+        matches!(*why, Error::KdeSettings(Failure::Deadline)),
+        "{why:?}"
+    );
+    drop(done);
+    writer.join().unwrap();
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn kde_files_share_one_limit() {
+    use crate::{FileFailure as Failure, tuning::files};
+    let scratch = straumr_test_support::Scratch::new("kde-limit");
+    let dirs = ["a", "b", "missing"].map(|dir| scratch.path().join(dir));
+    let end = straumr_http::Cutoff::after(
+        std::sync::Arc::new(straumr_http::SystemClock),
+        std::time::Duration::from_secs(10),
+    );
+    let write = |dir: usize, bytes: &[u8]| {
+        std::fs::create_dir_all(&dirs[dir]).unwrap();
+        std::fs::write(dirs[dir].join("kioslaverc"), bytes).unwrap();
+    };
+    let mut half = b"[Proxy Settings]\nProxyType=3\n".to_vec();
+    half.resize(files::BYTES / 2, b' ');
+    write(0, &half);
+    write(1, &half);
+    assert!(read_kde(&dirs, &end).unwrap().is_some());
+    half.push(b' ');
+    write(1, &half);
+    assert!(matches!(read_kde(&dirs, &end), Err(Failure::TooLong)));
+    write(1, b"\xff");
+    assert!(matches!(read_kde(&dirs, &end), Err(Failure::InvalidUtf8)));
+    std::fs::remove_file(dirs[1].join("kioslaverc")).unwrap();
+    std::fs::create_dir(dirs[1].join("kioslaverc")).unwrap();
+    assert!(matches!(read_kde(&dirs, &end), Err(Failure::Read(_))));
+}
+
+/// Only a mode that says so means that there is nothing here.
+#[test]
+fn an_unknown_mode_is_not_an_absent_one() {
+    let target = Target::parse("https://a.x/").unwrap();
+    for (settings, origin) in [
+        (gnome(&format!("{SCHEMA} mode 'other'")), Origin::Gnome),
+        (gnome(&format!("{SCHEMA} mode ''")), Origin::Gnome),
+        (kde("[Proxy Settings]\nProxyType=5"), Origin::Kde),
+        (kde("[Proxy Settings]\nProxyType=manual"), Origin::Kde),
+        (network_manager("other\n\n\n"), Origin::NetworkManager),
+    ] {
+        let settings = settings.unwrap();
+        assert!(settings.covers_more_than_ftp(), "{origin:?}");
+        assert!(matches!(
+            settings.manual(&target),
+            Err(crate::Error::InvalidSystemSettings(of)) if of == origin
+        ));
+    }
+    for absent in ["", "\n\n", "--\n--\n--\n", "none\n\n\n"] {
+        assert!(network_manager(absent).is_none(), "{absent:?}");
+    }
+}
+
+#[test]
+fn discovery_kde_looks_up_the_merged_names_once() {
+    let mut vars = kde_variables(crate::resolver::EnvironmentSnapshot::new(
+        crate::resolver::hold_variables(
+            [
+                ("REQUEST_METHOD".into(), "".into()),
+                ("HTTP_PROXY".into(), "header".into()),
+                ("HTTP_SKIP".into(), "*".into()),
+                ("EMPTY".into(), "  ".into()),
+                ("Office".into(), " https://u:p@p.example ".into()),
+                ("ONLY".into(), "inside.example".into()),
+            ]
+            .into_iter(),
+        ),
+        false,
+    ));
+    vars.insert("INVALID".into(), Zeroizing::new(vec![0xff]));
+    let admin = "[Proxy Settings]\nProxyType=4\nhttpProxy[$i]=Office\nReversedException=true";
+    let settings = |name: &str| {
+        let user =
+            format!("[Proxy Settings]\nhttpProxy=changed\nhttpsProxy={name}\nNoProxyFor={name}");
+        merged(&[admin, &user], &vars).unwrap()
+    };
+    for name in [
+        "office",
+        "HTTP_PROXY",
+        "HTTP_SKIP",
+        "EMPTY",
+        "INVALID",
+        "proxy:3128",
+    ] {
+        let s = settings(name);
+        let proxy = s.proxies.http.expect_proxy();
+        assert_eq!(proxy.to_string(), "https://p.example:443");
+        assert!(proxy.has_credentials());
+        assert!(!direct(&s, "http://outside.example/"));
+        assert_eq!(s.proxies.https, crate::ProxySlot::Unreadable);
+    }
+    // ReversedException is left over from the manual mode, and is not
+    // taken for a list of the only hosts that use the proxy.
+    let s = settings("ONLY");
+    assert!(direct(&s, "http://inside.example/"));
+    assert!(!direct(&s, "http://outside.example/"));
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn only_possible_kde_readers_keep_named_variables() {
+    for (desktop, kept) in [("GNOME", false), ("", true), ("other:kDe", true)] {
+        let env = DesktopEnvironment::from_vars(vec![
+            ("XDG_CURRENT_DESKTOP".into(), desktop.into()),
+            ("Office".into(), "first".into()),
+        ]);
+        assert_eq!(env.variables.contains_key("Office"), kept);
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn the_first_of_two_variables_with_one_name_counts() {
+    let env = DesktopEnvironment::from_vars(vec![
+        ("Office".into(), "first".into()),
+        ("Office".into(), "second".into()),
+    ]);
+    assert_eq!(env.variables["Office"].as_slice(), b"first");
+}
+
+#[test]
+fn kde_files_are_merged_and_can_be_locked() {
+    let proxy = |files: &[&str]| {
+        let s = merged(files, &KdeEnvironment::new()).unwrap();
+        match &s.proxies.http {
+            slot if slot.is_unset() => "Unset".into(),
+            slot @ crate::ProxySlot::Proxies(_) => slot.expect_proxy().to_string(),
+            other => format!("{other:?}"),
+        }
+    };
+    const OWN: &str = "[Proxy Settings]\nProxyType=0\nhttpProxy=http://own 1\n";
+    let shared = |section: &str, option: &str| {
+        format!("{section}\nProxyType{option}=1\nhttpProxy{option}=http://shared 1\n")
+    };
+    for (section, option, both) in [
+        ("[Proxy Settings]", "", "Unset"),
+        ("[Proxy Settings]", "[$e]", "Unset"),
+        ("[Proxy Settings]", "[$i]", "http://shared:1"),
+        ("[Proxy Settings]", "[$ie]", "http://shared:1"),
+        ("[Proxy Settings]", "[$e][$i]", "http://shared:1"),
+        ("[Proxy Settings][$i]", "", "http://shared:1"),
+        ("[$i]\n[Proxy Settings]", "", "http://shared:1"),
+    ] {
+        let shared = shared(section, option);
+        assert_eq!(proxy(&[&shared]), "http://shared:1", "{shared}");
+        assert_eq!(proxy(&[&shared, OWN]), both, "{shared}");
+    }
+    // The user's file wins key by key.
+    let shared = shared("[Proxy Settings]", "");
+    let host = "[Proxy Settings]\nhttpProxy=http://own 1\n";
+    assert_eq!(proxy(&[&shared, host]), "http://own:1");
+    assert_eq!(proxy(&[&shared, "[Other]\nhttpProxy=x"]), "http://shared:1");
+    assert!(kde("[Proxy Settings][Inner]\nProxyType=1").is_none());
+    assert!(merged(&[], &KdeEnvironment::new()).is_none());
+}
+
+/// The list means the opposite, so nothing else than a no may be one.
+#[test]
+fn a_reversed_kde_list_is_known_by_any_yes() {
+    for (value, reversed) in [
+        ("true", true),
+        ("True", true),
+        ("1", true),
+        ("yes", true),
+        ("on", true),
+        ("false", false),
+        ("No", false),
+        ("off", false),
+        ("0", false),
+        ("", false),
+    ] {
+        let s = kde(&format!(
+            "[Proxy Settings]\nProxyType=1\nhttpProxy=http://p 1\n\
+                 NoProxyFor=a.x\nReversedException={value}\n"
+        ))
+        .unwrap();
+        assert_eq!(direct(&s, "http://a.x/"), !reversed, "{value}");
+        assert_eq!(direct(&s, "http://b.x/"), reversed, "{value}");
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn kde_directories_end_with_the_users_own() {
+    let dirs = |vars: &[(&str, &str)]| {
+        let vars: Vec<(std::ffi::OsString, std::ffi::OsString)> =
+            vars.iter().map(|(k, v)| (k.into(), v.into())).collect();
+        let env = DesktopEnvironment::from_vars(vars);
+        let shown = env.config_dirs.iter().map(|dir| dir.to_str().unwrap());
+        shown.collect::<Vec<_>>().join(" ")
+    };
+    for (vars, expected) in [
+        (&[][..], "/etc/xdg"),
+        (&[("HOME", "")], "/etc/xdg"),
+        (&[("HOME", "relative")], "/etc/xdg"),
+        (
+            &[("HOME", "/h"), ("XDG_CONFIG_HOME", "relative")],
+            "/etc/xdg /h/.config",
+        ),
+        (&[("HOME", "/h")], "/etc/xdg /h/.config"),
+        (&[("HOME", "/h"), ("XDG_CONFIG_HOME", "/c")], "/etc/xdg /c"),
+        (
+            &[("HOME", "/h"), ("XDG_CONFIG_DIRS", "/first:relative:/last")],
+            "/last /first /h/.config",
+        ),
+        (&[("XDG_CONFIG_DIRS", "")], "/etc/xdg"),
+    ] {
+        assert_eq!(dirs(vars), expected);
+    }
+}
+
+#[test]
+fn discovery_gsettings_preserves_escaped_values() {
+    let values = strings(r#"['a\tb', 'c\\d', 'x\ny', 'a\u0007b']"#);
+    let decoded: Vec<_> = values.iter().map(|v| v.as_str()).collect();
+    assert_eq!(decoded, ["a\tb", "c\\d", "x\ny", "a\u{7}b"]);
+}
+
+#[test]
+fn discovery_gnome_enabled_slots_and_https_default() {
+    let settings = |port, https| {
+        gnome(&format!(
+            "{SCHEMA} mode 'manual'\n{SCHEMA} use-same-proxy false\n\
+                {SCHEMA}.http host 'p'\n{SCHEMA}.http port {port}\n\
+                {SCHEMA}.http use-authentication true\n\
+                {SCHEMA}.http authentication-user 'alice'\n\
+                {SCHEMA}.https host 'q'\n{SCHEMA}.https port {https}"
+        ))
+        .unwrap()
+    };
+    let off = settings("0", "0");
+    assert!(off.proxies.is_empty());
+    let inherited = settings("3128", "0");
+    assert!(inherited.proxies.http.expect_proxy().has_credentials());
+    assert_eq!(inherited.proxies.https, inherited.proxies.http);
+    assert_eq!(
+        settings("bad", "0").proxies.https,
+        crate::ProxySlot::Unreadable
+    );
+    let own = settings("3128", "3129");
+    assert!(!own.proxies.https.expect_proxy().has_credentials());
+    assert_eq!(own.proxies.https.expect_proxy().host(), "q");
+    for s in [off, inherited, own, settings("bad", "0")] {
+        assert!(s.proxies.fallback.is_unset());
+    }
+}
+
+#[test]
+fn a_gnome_http_proxy_is_used_for_all_protocols() {
+    const HTTP: &str = "http host 'p'|http port 1|http use-authentication true|\
+                            http authentication-user 'u'";
+    let read = |same: &str, slots: &str| {
+        let mut text = format!("{SCHEMA} mode 'manual'\n{SCHEMA} ignore-hosts ['near.x']\n");
+        if !same.is_empty() {
+            text += &format!("{SCHEMA} use-same-proxy {same}\n");
+        }
+        for line in slots.split('|') {
+            text += &format!("{SCHEMA}.{line}\n");
+        }
+        gnome(&text).unwrap()
+    };
+    for (same, slots, imap, ftp) in [
+        ("true", HTTP, "http://p:1", "http://p:1"),
+        ("", HTTP, "http://p:1", "http://p:1"),
+        ("false", HTTP, "direct", "direct"),
+        // Off, or not there.
+        ("true", "http host 'p'|http port 0", "direct", "direct"),
+        ("true", "https host 'p'|https port 1", "direct", "direct"),
+        // What cannot be read is not taken for unset, in either slot.
+        ("true", "http host 'p'|http port bad", "refused", "refused"),
+        ("false", "http host 'p'|http port bad", "direct", "direct"),
+        (
+            "true",
+            "http host 'p'|http port 1|socks host 's'|socks port bad",
+            "refused",
+            "refused",
+        ),
+        (
+            "true",
+            "http host 'p'|http port 1|socks host 's'|socks port 2",
+            "socks5h://s:2",
+            "socks5h://s:2",
+        ),
+        (
+            "true",
+            "http host 'p'|http port 1|socks host 's'|socks port 0",
+            "http://p:1",
+            "http://p:1",
+        ),
+        (
+            "true",
+            "http host 'p'|http port 1|ftp host 'f'|ftp port 2",
+            "http://p:1",
+            "http://f:2",
+        ),
+    ] {
+        let s = read(same, slots);
+        let found = [via(&s, "imap://mail.x:143"), via(&s, "ftp://a.x/")];
+        assert_eq!(found, [imap, ftp], "{same:?} {slots}");
+        assert_eq!(via(&s, "imap://near.x:143"), "direct");
+    }
+    let s = read("true", HTTP);
+    assert!(s.proxies.fallback.expect_proxy().has_credentials());
+}
+
+#[test]
+fn gnome_settings() {
+    let s = gnome(
+            "org.gnome.system.proxy mode 'manual'
+org.gnome.system.proxy ignore-hosts ['localhost', 'pc?.office', 'blå.office', '*.internal', '10.0.0.0/8', '::1']
+org.gnome.system.proxy autoconfig-url 'http://stale/p.pac'
+org.gnome.system.proxy use-same-proxy true
+org.gnome.system.proxy.http host 'proxy.corp'
+org.gnome.system.proxy.http port 3128
+org.gnome.system.proxy.http use-authentication true
+org.gnome.system.proxy.http authentication-user 'al\\'ice'
+org.gnome.system.proxy.http authentication-password 'sø?ret'
+org.gnome.system.proxy.https host 'proxy.corp'
+org.gnome.system.proxy.https port 3129
+org.gnome.system.proxy.socks host ''
+org.gnome.system.proxy.socks port 0
+",
+        )
+        .unwrap();
+    assert!(!s.uses_pac());
+    let http = s.proxies.http.expect_proxy().clone();
+    assert_eq!(http.to_string(), "http://proxy.corp:3128");
+    assert_eq!(
+        http.credentials,
+        Some(crate::Credentials::new("al'ice", "sø?ret"))
+    );
+    assert!(!format!("{s:?}").contains("sø?ret"));
+    assert_eq!(s.proxies.https.expect_proxy().port(), 3129);
+    assert_eq!(s.proxies.fallback, s.proxies.http);
+    assert!(direct(&s, "http://a.internal/") && direct(&s, "http://10.9.9.9/"));
+    assert!(direct(&s, "http://blå.office/"));
+    assert!(direct(&s, "http://pc1.office/"));
+    assert!(!direct(&s, "http://pc12.office/"));
+    assert!(!direct(&s, "http://a.x/"));
+
+    // A password the endpoint cannot carry is not dropped: the entry
+    // is unusable, and an HTTP target is refused rather than sent direct.
+    let s = gnome(
+        "org.gnome.system.proxy mode 'manual'
+org.gnome.system.proxy.http host 'socks4://proxy.corp'
+org.gnome.system.proxy.http port 1080
+org.gnome.system.proxy.http use-authentication true
+org.gnome.system.proxy.http authentication-user 'alice'
+org.gnome.system.proxy.http authentication-password 's3cret'
+",
+    )
+    .unwrap();
+    assert_eq!(s.proxies.http, crate::ProxySlot::Unreadable);
+    assert!(s.manual(&Target::parse("http://a.x/").unwrap()).is_err());
+
+    let s = gnome("org.gnome.system.proxy mode 'auto'").unwrap();
+    assert!(s.auto_detect);
+    let s = gnome(
+        "org.gnome.system.proxy mode 'auto'\norg.gnome.system.proxy autoconfig-url 'http://p/x'",
+    )
+    .unwrap();
+    assert!(!s.auto_detect);
+    assert_eq!(s.pac, Some(PacSource::Location("http://p/x".into())));
+    let s = gnome("org.gnome.system.proxy mode 'none'").unwrap();
+    assert!(!s.covers_more_than_ftp() && s.proxies.is_empty());
+    assert!(gnome("").is_none());
+    assert!(strings("@as []").is_empty());
+}
+#[test]
+fn kde_settings() {
+    let text = "[General]\nProxyType=3\n[Proxy Settings]\nProxyType[$e]=1\n\
+            httpProxy=http://proxy.corp 3128\nsocksProxy=socks://s.corp 1081\n\
+            NoProxyFor=corp.example,10.0.0.0/8\nReversedException=false\n";
+    let s = kde(text).unwrap();
+    assert_eq!(
+        s.proxies.http.expect_proxy().to_string(),
+        "http://proxy.corp:3128"
+    );
+    assert_eq!(
+        s.proxies.fallback.expect_proxy().to_string(),
+        "socks5h://s.corp:1081"
+    );
+    assert!(direct(&s, "http://a.corp.example/") && !direct(&s, "https://a.x/"));
+    let s = kde(&text.replace("=false", "=true")).unwrap();
+    assert!(!direct(&s, "http://a.corp.example/") && direct(&s, "http://a.x/"));
+    let mode = |body: &str| kde(&format!("[Proxy Settings]\n{body}"));
+    assert!(mode("ProxyType=4").is_none());
+    assert!(mode("ProxyType=3").unwrap().auto_detect);
+    assert!(!mode("ProxyType=0").unwrap().covers_more_than_ftp());
+    let pac = mode("ProxyType=2\nProxy Config Script=http://p/x.pac").unwrap();
+    assert_eq!(pac.pac, Some(PacSource::Location("http://p/x.pac".into())));
+    assert_eq!(
+        mode("ProxyType=2").unwrap().pac,
+        Some(PacSource::Unreadable)
+    );
+    assert!(kde("[Other]\nProxyType=1").is_none());
+    for host in ["::1", "http://::1", "http://[::1]"] {
+        let ipv6 = mode(&format!("ProxyType=1\nhttpProxy={host} 3128")).unwrap();
+        assert_eq!(
+            ipv6.proxies.http.expect_proxy().to_string(),
+            "http://[::1]:3128"
+        );
+    }
+    let logged_in = mode("ProxyType=1\nhttpProxy=http://u:p@::1 3128").unwrap();
+    assert_eq!(
+        logged_in.proxies.http.expect_proxy().to_string(),
+        "http://[::1]:3128"
+    );
+    let extra = mode("ProxyType=1\nhttpProxy=http://p 3128 extra").unwrap();
+    assert_eq!(extra.proxies.http, crate::ProxySlot::Unreadable);
+    let broken = mode("ProxyType=1\nhttpsProxy=http://p notaport").unwrap();
+    let target = Target::parse("https://a.x/").unwrap();
+    assert!(broken.manual(&target).is_err());
+}
+
+fn via(s: &SystemSettings, url: &str) -> String {
+    match s.manual(&Target::parse(url).unwrap()).as_deref() {
+        Ok([Route::Direct]) => "direct".into(),
+        Ok([Route::Proxy(proxy)]) => proxy.to_string(),
+        Err(crate::Error::InvalidSystemSettings(_)) => "refused".into(),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_gnome_proxy_for_ftp() {
+    let read = |host: &str, port: &str, rest: &str| {
+        gnome(&format!(
+            "{SCHEMA} mode 'manual'\n{SCHEMA}.ftp host '{host}'\n{SCHEMA}.ftp port {port}\n{rest}"
+        ))
+        .unwrap()
+    };
+    let gnome = |host: &str, port: &str, rest: &str| {
+        let s = read(host, port, rest);
+        [via(&s, "ftp://a.x/"), via(&s, "https://a.x/")]
+    };
+    assert_eq!(gnome("p", "3128", ""), ["http://p:3128", "direct"]);
+    assert_eq!(gnome("ftp://p", "21", ""), ["refused", "direct"]);
+    // HTTPS always inherits the HTTP proxy, and FTP only as one of all the
+    // protocols. A proxy of its own does not borrow the login.
+    let http = format!(
+        "{SCHEMA} use-same-proxy false\n{SCHEMA}.http host 'q'\n{SCHEMA}.http port 1\n\
+             {SCHEMA}.http use-authentication true\n{SCHEMA}.http authentication-user 'u'\n"
+    );
+    assert_eq!(gnome("p", "0", &http), ["direct", "http://q:1"]);
+    let s = read("p", "2", &http);
+    assert!(s.proxies.http.expect_proxy().has_credentials());
+    assert!(!s.proxies.ftp.expect_proxy().has_credentials());
+    let socks = format!("{SCHEMA}.socks host 's'\n{SCHEMA}.socks port 3\n");
+    assert_eq!(gnome("p", "0", &socks), ["socks5h://s:3", "socks5h://s:3"]);
+}
+
+#[test]
+fn a_kde_proxy_for_ftp() {
+    let manual = |value: &str| {
+        let s = kde(&format!(
+            "[Proxy Settings]\nProxyType=1\nftpProxy={value}\nsocksProxy=socks://s 3\n\
+                 NoProxyFor=near.x"
+        ))
+        .unwrap();
+        assert_eq!(via(&s, "https://a.x/"), "socks5h://s:3");
+        assert_eq!(via(&s, "ftp://near.x/"), "direct");
+        via(&s, "ftp://a.x/")
+    };
+    assert_eq!(manual("p 3128"), "http://p:3128");
+    assert_eq!(manual("http://p 3128"), "http://p:3128");
+    assert_eq!(manual("socks://p 3128"), "socks5h://p:3128");
+    assert_eq!(manual("ftp://p 3128"), "refused");
+    assert_eq!(manual(""), "socks5h://s:3");
+
+    // The usual name of the variable, which is not read by itself.
+    let vars =
+        |value: &str| KdeEnvironment::from([("FTP_PROXY".into(), Zeroizing::new(value.into()))]);
+    let named = |value: &str| {
+        let text = "[Proxy Settings]\nProxyType=4\nftpProxy=FTP_PROXY";
+        let s = merged(&[text], &vars(value)).expect("a proxy is named");
+        assert_eq!(via(&s, "https://a.x/"), "direct");
+        via(&s, "ftp://a.x/")
+    };
+    assert_eq!(named("p:3128"), "http://p:3128");
+    assert_eq!(named("ftp://p:21"), "refused");
+    assert_eq!(named(""), "refused");
+}
+
+#[test]
+fn manual_endpoint_validation_agrees_across_readers() {
+    let target = Target::parse("http://website.example/").unwrap();
+    for (host, port, invalid) in [
+        ("proxy.example", "80", false),
+        ("proxy.example", "99999", true),
+        ("/", "80", true),
+    ] {
+        let linux = gnome(&format!(
+            "{SCHEMA} mode 'manual'\n{SCHEMA}.http host '{host}'\n{SCHEMA}.http port {port}"
+        ));
+        let kde = kde(&format!(
+            "[Proxy Settings]\nProxyType=1\nhttpProxy={host} {port}"
+        ));
+        let mac = {
+            use super::super::macos::{Value, settings, tests as macos};
+            settings(&macos::of([
+                ("HTTPEnable", Value::Number(1)),
+                ("HTTPProxy", macos::text(host)),
+                ("HTTPPort", Value::Number(port.parse().unwrap())),
+            ]))
+        };
+        for settings in [linux, kde, mac] {
+            assert_eq!(settings.unwrap().manual(&target).is_err(), invalid);
+        }
+    }
+}
+
+#[test]
+fn discovery_configured_script_is_never_replaced_by_wpad() {
+    let s = network_manager("auto\n\nthrow 1;\n").unwrap();
+    assert_eq!(s.pac, Some(PacSource::Text("throw 1;".into())));
+    assert!(!s.auto_detect);
+    let s = network_manager("auto\n  http\\://p/x  \n\n").unwrap();
+    assert_eq!(s.pac, Some(PacSource::Location("http://p/x".into())));
+    assert!(!s.auto_detect);
+    let s = network_manager("auto\n").unwrap();
+    assert_eq!(s.pac, Some(PacSource::Unreadable));
+    assert!(!s.auto_detect);
+}
+
+#[test]
+fn discovery_separate_port_must_be_a_port() {
+    for (host, port) in [
+        ("proxy.example", "80/extra"),
+        ("proxy.example", "80@other.example"),
+        ("proxy.example/path", "bad"),
+        ("proxy.example?query", "3128"),
+        ("proxy.example:81", "3128"),
+    ] {
+        let mut s = SystemSettings::new(Origin::Gnome);
+        s.set_at(RouteSlot::Http, Some((host, port)), Vocabulary::GSettings);
+        assert_eq!(
+            s.proxies.http,
+            crate::ProxySlot::Unreadable,
+            "{host} {port}"
+        );
+    }
+}
+
+#[test]
+fn network_manager_settings() {
+    assert!(network_manager("none\n\n\n").is_none());
+    assert!(network_manager("auto\n\n\n").unwrap().auto_detect);
+    let s = network_manager("auto\nhttp\\://p/x.pac\n\n").unwrap();
+    assert_eq!(s.pac, Some(PacSource::Location("http://p/x.pac".into())));
+    let s = network_manager("auto\n\nfunction FindProxyForURL(u, h) {}\n").unwrap();
+    assert!(matches!(s.pac, Some(PacSource::Text(_))) && !s.auto_detect);
+    let both =
+        network_manager("auto\nhttp\\://p/x.pac\nfunction FindProxyForURL(u, h) {}\n").unwrap();
+    assert_eq!(both.pac, Some(PacSource::Location("http://p/x.pac".into())));
+}
+#[test]
+fn the_running_desktop_decides() {
+    let of = |origin, on| {
+        move || {
+            let mut s = SystemSettings::new(origin);
+            s.auto_detect = on;
+            Ok(Some(s))
+        }
+    };
+    let pick = |desktop: &str, gnome_on, kde_on, net: bool| {
+        choose(
+            desktop,
+            &of(Origin::Gnome, gnome_on),
+            &of(Origin::Kde, kde_on),
+            &|| match net {
+                true => of(Origin::NetworkManager, true)(),
+                false => Ok(None),
+            },
+        )
+        .unwrap()
+        .unwrap()
+        .origin
+    };
+    assert_eq!(pick("KDE", true, false, false), Origin::Kde);
+    assert_eq!(pick("ubuntu:GNOME", false, true, false), Origin::Gnome);
+    assert_eq!(pick("", false, true, false), Origin::Kde);
+    assert_eq!(pick("KDE", false, false, true), Origin::NetworkManager);
+    assert_eq!(pick("GNOME:KDE", true, false, true), Origin::NetworkManager);
+    // MATE and the others keep theirs in GNOME's schema.
+    let network = of(Origin::NetworkManager, true);
+    for desktop in ["MATE", "vendor:MaTe", "X-Cinnamon"] {
+        assert_eq!(pick(desktop, true, true, true), Origin::Gnome);
+        assert_eq!(pick(desktop, false, true, true), Origin::NetworkManager);
+        // Without the schema.
+        let found = choose(desktop, &|| Ok(None), &of(Origin::Kde, true), &network);
+        assert_eq!(found.unwrap().unwrap().origin, Origin::NetworkManager);
+    }
+}
+
+/// It takes no other target from the sources after it, and is not lost
+/// where these have nothing.
+#[test]
+fn a_proxy_for_ftp_alone_waits_for_the_other_sources() {
+    let empty = |origin| move || Ok(Some(SystemSettings::new(origin)));
+    let ftp = |origin, slot: crate::ProxySlot| {
+        move || {
+            let mut s = SystemSettings::new(origin);
+            s.proxies.ftp = slot.clone();
+            Ok(Some(s))
+        }
+    };
+    let script = || {
+        let mut s = SystemSettings::new(Origin::NetworkManager);
+        s.auto_detect = true;
+        Ok(Some(s))
+    };
+    let none = || Ok(None);
+    let fails = || Err(crate::Error::MissingEngine);
+    let gnome = empty(Origin::Gnome);
+    let usable = crate::ProxySlot::from(crate::Proxy::parse("p").unwrap());
+    for slot in [usable, crate::ProxySlot::Unreadable] {
+        let of = |found: Result<Option<SystemSettings>>| found.unwrap().unwrap().origin;
+        let kde = ftp(Origin::Kde, slot.clone());
+        for desktop in ["", "KDE"] {
+            let pick = |network: Reader<'_>| choose(desktop, &gnome, &kde, network);
+            assert_eq!(of(pick(&none)), Origin::Kde);
+            assert_eq!(of(pick(&script)), Origin::NetworkManager);
+            // What cannot be read may cover the other targets.
+            assert!(pick(&fails).is_err());
+        }
+        // The first of two.
+        let gnome = ftp(Origin::Gnome, slot);
+        assert_eq!(of(choose("", &gnome, &kde, &none)), Origin::Gnome);
+    }
+}

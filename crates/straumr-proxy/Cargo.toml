@@ -44,7 +44,6 @@ url.workspace = true
 bytes.workspace = true
 http.workspace = true
 percent-encoding.workspace = true
-base64.workspace = true
 tokio = { workspace = true, optional = true, features = ["net", "rt"] }
 boa_engine = { workspace = true, optional = true }
 
@@ -63,6 +62,7 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+base64.workspace = true
 straumr-diagnostics = { workspace = true, features = ["observer"] }
 straumr-test-support.workspace = true
 straumr-tls = { workspace = true, features = ["webpki-roots", "public-suffix"] }

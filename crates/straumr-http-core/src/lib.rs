@@ -123,8 +123,6 @@ const _: () = {
     assert::<Headers<'_>>();
     assert::<HeaderValues<'_, '_>>();
     assert::<ChunkedDecoder>();
-    assert::<PeerError>();
-    assert::<UsageError>();
     assert::<Limits>();
     assert::<Method>();
     assert::<MethodSet>();

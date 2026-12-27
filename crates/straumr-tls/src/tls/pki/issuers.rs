@@ -116,13 +116,13 @@ mod tests {
         },
     };
     use alloc::{format, vec, vec::Vec};
-    use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId::*};
+    use straumr_crypto::ec::{CurveId::*, EcdsaPrivateKey};
 
     /// A name with a key. The name gives the key, unless another is asked for.
     #[derive(Clone)]
     struct Party {
         name: Name,
-        key: BoxedEcdsaPrivateKey,
+        key: EcdsaPrivateKey,
     }
 
     fn party(name: &str, curve: CurveId) -> Party {
@@ -133,7 +133,7 @@ mod tests {
         let mut rng = crate::test_util::drbg(seed.as_bytes(), b"n");
         Party {
             name: Name::common_name(name),
-            key: BoxedEcdsaPrivateKey::try_generate(curve, &mut rng).unwrap(),
+            key: EcdsaPrivateKey::try_generate(curve, &mut rng).unwrap(),
         }
     }
 

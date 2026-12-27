@@ -1,0 +1,218 @@
+use super::*;
+
+// X509-4: RFC 6960 §4.4.1 - nonce extension binds an OCSP response to the
+// request that asked for it. A client that requested a nonce and gets back
+// a response with no nonce (or a different one) must reject; otherwise an
+// attacker who captured a still-fresh response can replay it indefinitely
+// until its `nextUpdate` lapses.
+#[test]
+fn nonce_round_trips_through_builder_and_response() {
+    let (issuer, leaf, issuer_key) = issuer_and_leaf();
+    let signer = CertSigner::Rsa(&issuer_key);
+    let nonce = [0x42u8; 16];
+    let resp = OcspResponseBuilder::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
+        .unwrap()
+        .nonce(&nonce)
+        .unwrap()
+        .sign(&signer)
+        .unwrap();
+    // The accessor returns exactly the bytes the builder embedded.
+    let got = resp.nonce().unwrap().unwrap();
+    assert_eq!(got, nonce);
+    // Signature still verifies - the nonce extension is part of tbsResponseData.
+    resp.verify_signature_with(&signer.public_key()).unwrap();
+}
+
+#[test]
+fn response_without_nonce_returns_none() {
+    let (issuer, leaf, issuer_key) = issuer_and_leaf();
+    let signer = CertSigner::Rsa(&issuer_key);
+    let resp = OcspResponseBuilder::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
+        .unwrap()
+        .sign(&signer)
+        .unwrap();
+    assert!(resp.nonce().unwrap().is_none());
+}
+
+#[test]
+fn check_with_nonce_accepts_matching_nonce() {
+    let (issuer, leaf, issuer_key) = issuer_and_leaf();
+    let signer = CertSigner::Rsa(&issuer_key);
+    let nonce = b"client-nonce-aaaa";
+    let now = Time::utc(2026, 1, 2, 0, 0, 0);
+    let resp = OcspResponseBuilder::good(
+        &leaf,
+        &issuer,
+        Time::utc(2026, 1, 1, 0, 0, 0),
+        Some(Time::utc(2026, 1, 8, 0, 0, 0)),
+    )
+    .unwrap()
+    .nonce(nonce)
+    .unwrap()
+    .sign(&signer)
+    .unwrap();
+    let status = resp
+        .check_for_cert_with_nonce(&leaf, &issuer, &now, nonce)
+        .unwrap();
+    assert_eq!(status, OcspCertStatus::Good);
+}
+
+#[test]
+fn check_with_nonce_rejects_missing_nonce() {
+    let (issuer, leaf, issuer_key) = issuer_and_leaf();
+    let signer = CertSigner::Rsa(&issuer_key);
+    let now = Time::utc(2026, 1, 2, 0, 0, 0);
+    let resp = OcspResponseBuilder::good(
+        &leaf,
+        &issuer,
+        Time::utc(2026, 1, 1, 0, 0, 0),
+        Some(Time::utc(2026, 1, 8, 0, 0, 0)),
+    )
+    .unwrap()
+    // No nonce embedded.
+    .sign(&signer)
+    .unwrap();
+    let result = resp.check_for_cert_with_nonce(&leaf, &issuer, &now, b"expected");
+    assert!(matches!(result, Err(OcspCheckError::NonceMissing)));
+}
+
+#[test]
+fn check_with_nonce_rejects_mismatched_nonce() {
+    let (issuer, leaf, issuer_key) = issuer_and_leaf();
+    let signer = CertSigner::Rsa(&issuer_key);
+    let now = Time::utc(2026, 1, 2, 0, 0, 0);
+    let resp = OcspResponseBuilder::good(
+        &leaf,
+        &issuer,
+        Time::utc(2026, 1, 1, 0, 0, 0),
+        Some(Time::utc(2026, 1, 8, 0, 0, 0)),
+    )
+    .unwrap()
+    .nonce(b"responder-chose-different")
+    .unwrap()
+    .sign(&signer)
+    .unwrap();
+    let result = resp.check_for_cert_with_nonce(&leaf, &issuer, &now, b"client-asked");
+    assert!(matches!(result, Err(OcspCheckError::NonceMismatch)));
+}
+
+#[test]
+fn request_builder_round_trips_nonce() {
+    let (issuer, leaf, _) = issuer_and_leaf();
+    let nonce = &[0x42; 128];
+    let req = OcspRequestBuilder::new(&leaf, &issuer)
+        .unwrap()
+        .nonce(nonce)
+        .unwrap()
+        .build()
+        .unwrap();
+    assert_eq!(req.nonce(), Some(nonce.as_slice()));
+
+    // The DER decodes as a well-formed OCSPRequest carrying our nonce in
+    // requestExtensions [2] EXPLICIT Extensions.
+    let mut r = Reader::new(req.to_der());
+    let mut outer = r.read_sequence().unwrap();
+    let mut tbs = outer.read_sequence().unwrap();
+    // requestList SEQUENCE OF Request - skip it.
+    let _req_list = tbs.read_element().unwrap();
+    // requestExtensions [2] EXPLICIT
+    let exts_wrapper = tbs.read_tlv(tag::context(2)).unwrap();
+    let mut exts_outer = Reader::new(exts_wrapper);
+    let mut exts = exts_outer.read_sequence().unwrap();
+    let mut ext = exts.read_sequence().unwrap();
+    let id = ext.read_oid().unwrap();
+    assert_eq!(id, oid::ID_PKIX_OCSP_NONCE);
+    let value = ext.read_octet_string().unwrap();
+    // RFC 9654 §2.1: extnValue OCTET STRING wraps an inner OCTET STRING.
+    let mut nr = Reader::new(value);
+    let inner = nr.read_octet_string().unwrap();
+    assert_eq!(inner, nonce);
+}
+
+#[test]
+fn request_builder_rejects_oversize_nonce() {
+    let (issuer, leaf, _) = issuer_and_leaf();
+    // RFC 9654 §2.1 caps the nonce at 128 octets.
+    let too_long = [0u8; 129];
+    let r = OcspRequestBuilder::new(&leaf, &issuer)
+        .unwrap()
+        .nonce(&too_long);
+    assert!(matches!(
+        r,
+        Err(Error::Malformed(Fault::RequestNonceLength))
+    ));
+}
+
+#[test]
+fn request_builder_rejects_short_nonce() {
+    let (issuer, leaf, _) = issuer_and_leaf();
+    let r = OcspRequestBuilder::new(&leaf, &issuer)
+        .unwrap()
+        .nonce(&[0; 31]);
+    assert!(matches!(
+        r,
+        Err(Error::Malformed(Fault::RequestNonceLength))
+    ));
+}
+
+#[test]
+fn nonce_limits_depend_on_direction() {
+    let (issuer, leaf, _) = issuer_and_leaf();
+    let now = Time::utc(2026, 1, 1, 0, 0, 0);
+    let response = OcspResponseBuilder::good(&leaf, &issuer, now, None).unwrap();
+    assert!(matches!(
+        response.clone().nonce(&[]),
+        Err(Error::Malformed(Fault::ResponseNonceLength))
+    ));
+    assert!(response.nonce(&[0]).is_ok());
+    let request = OcspRequestBuilder::new(&leaf, &issuer).unwrap();
+    assert!(request.nonce(&[0; 32]).is_ok());
+}
+
+#[test]
+fn response_builder_rejects_oversize_nonce() {
+    let (issuer, leaf, _) = issuer_and_leaf();
+    let too_long = [0u8; 129];
+    let r = OcspResponseBuilder::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
+        .unwrap()
+        .nonce(&too_long);
+    assert!(matches!(
+        r,
+        Err(Error::Malformed(Fault::ResponseNonceLength))
+    ));
+}
+
+#[test]
+fn random_nonce_is_present_and_correct_length() {
+    let (issuer, leaf, _) = issuer_and_leaf();
+    let mut rng = crate::test_util::drbg(b"ocsp-nonce", b"n");
+    let req = OcspRequestBuilder::new(&leaf, &issuer)
+        .unwrap()
+        .random_nonce(&mut rng)
+        .unwrap()
+        .build()
+        .unwrap();
+    let n = req.nonce().unwrap();
+    assert_eq!(n.len(), 32);
+}
+
+#[test]
+fn random_nonce_reports_a_partial_draw() {
+    use straumr_crypto::rng::RngError;
+
+    struct Interrupted;
+    impl CryptoRng for Interrupted {}
+    impl RngCore for Interrupted {
+        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
+            dest[0] = 42;
+            Err(RngError::Unavailable)
+        }
+    }
+
+    let (issuer, leaf, _) = issuer_and_leaf();
+    let builder = OcspRequestBuilder::new(&leaf, &issuer).unwrap();
+    assert_eq!(
+        builder.random_nonce(&mut Interrupted).unwrap_err(),
+        Error::Entropy(RngError::Unavailable)
+    );
+}

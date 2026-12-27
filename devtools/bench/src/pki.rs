@@ -39,7 +39,7 @@ use std::path::Path;
 use straumr_crypto::ec::CurveId;
 use straumr_crypto::keys::{AnyPrivateKey, AnyPublicKey, PrivateKeyReadOptions};
 use straumr_crypto::mldsa::ParameterSet;
-use straumr_crypto::rsa::BoxedRsaPrivateKey;
+use straumr_crypto::rsa::RsaPrivateKey;
 use straumr_tls::tls::{
     CertificatePolicy, CertificateReason, CrlStore, Error, IssuerPolicy, ReferenceName,
     RootCertStore,
@@ -321,7 +321,7 @@ fn rsa_public_key(args: &mut Args, report: &mut Report, markers: &Markers) -> Ou
     let count = args.u64("count")?;
     let pem =
         String::from_utf8(read_fixture(&path)?).map_err(|e| format!("{}: {e}", path.display()))?;
-    let key = BoxedRsaPrivateKey::from_pkcs1_pem(&pem)
+    let key = RsaPrivateKey::from_pkcs1_pem(&pem)
         .map_err(|e| format!("{}: not a PKCS#1 RSA key: {e:?}", path.display()))?;
     let found = key.modulus().bit_len();
     if u64::try_from(found).ok() != Some(bits) {

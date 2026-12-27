@@ -54,8 +54,8 @@ knows both. Most faults this model was made for were in such conversions.
    and text. What is reported twice is the same error, names the original as its source, or
    has the same code of the operating system, which says all that there was.
 8. **A stream says "go on" in one way**, see below.
-9. **An error type that can grow is `#[non_exhaustive]`, and every public one is `Send`
-   and `Sync`**, one with a parameter if that is. `Dispatch`, `HeadReadError`,
+9. **An error type that can grow is `#[non_exhaustive]`, and every one that ships, public or
+   not, is `Send`, `Sync` and `'static`**, one with a parameter whenever that is. `Dispatch`, `HeadReadError`,
    `VerifierError`, `PublicKeyError` and `PssParamsError` are closed on purpose:
    whoever matches them has to deal with every case. So is `straumr_proxy::Step`, since
    a caller that passes over a step gets no further. Settings and other enums that are no errors are not
@@ -132,7 +132,7 @@ That one look is all that a read of TLS does, whose caller hears of the timeout 
 blocking WebSocket has the rest of its message itself and has to notice when there is room, for the
 peer may say nothing until it has all of it. `straumr_time::exchange` makes steps that write and read under the
 same promise, and waits between them, with no stream in the way, for input or for room. The
-transport says how with `Waits::no_input`. The end is the first of those that its reads had when
+transport says how with `TransportWaits::no_input`. The end is the first of those that its reads had when
 they found nothing, whatever moves meanwhile, and behind it comes a last look for input alone, so that nothing
 that came during a write is taken for silence. Nobody waits within a `without_waiting` that is
 around the exchange. A transport that has the mark and does not say how to wait gives a timeout
@@ -140,7 +140,7 @@ after such a step. Without the mark the WebSocket waits for input alone.
 
 A driver can have timers of its own, as the blocking WebSocket has, and a call that waits has to
 return for them. It makes the call within a `straumr_time::Operation`, whose `Bound` holds for this
-thread. The transport asks `Waits::until` before it waits and gets the earlier of that end and its
+thread. The transport asks `TransportWaits::until` before it waits and gets the earlier of that end and its
 own. If the bound was first, the `WouldBlock` carries a mark for that one use of it, also through a
 `TlsStream`, and so does that of the read that a write without room leads to. Only the driver
 that set the bound knows the mark, by `Operation::cut`. It does its work and makes the call again,
@@ -196,7 +196,11 @@ is a single operation. So a stream that asks the one below says it again if it p
 polls on the side has an `ask` of its own: output that `TlsStream` sends during a read says nothing of the
 input. `ask` also knows when Tokio holds back a task that has used its share of a turn, but
 only while the budget still shows it: not if `tokio::task::coop::cooperative` in between has given
-the last of it back. A stream of somebody else's that yields without a word, or is read in another task, is taken at its
+the last of it back. Nor does it know of a task dump, which Tokio has only with `--cfg tokio_unstable` and its feature
+`taskdump`. Tokio's sockets then give `Pending` before they look at the socket or the budget, and `ask` says
+`Nothing` if there is budget left. So an HTTP/1.1 connection that is dumped just before its next request can take a response that lay
+there for the answer, over TLS above all, which accepts the request before it has been written. A stream of
+somebody else's that yields without a word, or is read in another task, is taken at its
 `Pending`, as `Transport::io` says. A WebSocket also asks again if such a stream woke its task within the call, which costs it no more than
 another look. An end that waits for its own answer is no yield: before TLS 1.3 the `Pending` of an asynchronous
 `TlsStream` does not say that the peer has said goodbye, while the answer to that finds no room. Whoever has to know at once calls
@@ -445,7 +449,8 @@ wrong besides, and everything in a listener, goes to one `EventSink`. Its channe
 for the receiver: an event without room is dropped and counted. A request holds the channel
 weakly, and work that may outlive its connection strongly. So do the listener and the poller
 until each has nothing more to say. The process-wide diagnostics hear all of it as well, in
-short, and of a peer that got a place only they do, since those would take the room of the failures.
+short. Of a peer that got a place, and of a TLS handshake that was done in time, only they do, since those would
+take the room of the failures.
 Whoever stops a blocking server leaves word of it with the state of the stop, and the listener tells
 it: a thread that stops the server may get no further before the server has ended. A listener that cannot recover is
 retired and told of as `AcceptFailed`, while the others go on. Only if it was the last one, or
@@ -530,7 +535,14 @@ A worker that writes the body of a reply finds out that its reader has gone, and
 error that ended the exchange as well. That is told before the reader is dropped, and
 settled with that: a worker whose reader the application had dropped before has lost nothing
 with the connection, and gets a bare `BrokenPipe`, which says that nobody reads and nothing
-of the client. So does one behind a panic, which is none of the connection's ends. If this
+of the client. So does one behind a panic, which is none of the connection's ends. A reader
+that fails under a driver, or a filter around it, is kept until the driver has told why. That holds
+through layers which take the body out with `into_reader` and give that very reader to `stream` or
+`sse`. In the hands of the application a failed one lets go of its worker at once, untold: nothing
+has ended over it yet. A synchronous source that runs on a worker or through filters is dropped where
+it has run, with all that it reads from, before its own outcome is told, and
+wrapped in anything a reader that was taken out is one of the application's. A worker that
+`into_reader` starts for a reply that no app has had belongs to no exchange and is told nothing. If this
 side breaks a reply off, because its source was silent or had another length, only the
 workers that write for the same request by then get the error. If there are none left, the
 listener gets the original and no copy of it.
@@ -622,7 +634,14 @@ The identifier of an unsupported extension is not printed either:
 `tests/errors.rs` in straumr-family-tests sends the same failures through the direct
 connector, the proxy adapter and the WebSocket dialler, and pins kind, stage, evidence and
 cause. It reads every chain for text that is repeated or that quotes the URL, and has a TLS
-factory whose own words may be nowhere but in its error, and in a chain that is printed whole. It also lists the public error types
-of the family and requires `Send` and `Sync` of them: add new ones there. And it puts an error that panics
+factory whose own words may be nowhere but in its error, and in a chain that is printed whole. And it puts an error that panics
 when it is asked for its text into the errors that a caller can make around an I/O error, at several
 depths, and prints them.
+
+That an error can cross threads is said where it becomes one, and there is no list to add it to: `impl Error
+for X where Self: Send + Sync + 'static`. The compiler refuses that for a type that does not hold
+to it, in every build that has the type. The rule `error-impl-says-its-bounds` in `brokkr.toml` finds an
+impl without the clause. It goes by text, so it knows neither an alias of the trait whose name does not end in
+`Error` nor an impl that a macro writes with the trait as its argument. For a type with
+parameters the clause would only make the impl conditional. Such a one has an assertion beside it, for every
+parameter that qualifies, as `HeadReadError` of straumr-ws does.

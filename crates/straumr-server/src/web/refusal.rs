@@ -53,7 +53,10 @@ impl fmt::Display for Refusal {
         }
     }
 }
-impl Error for Refusal {
+impl Error for Refusal
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Worker(error) => error.source(),

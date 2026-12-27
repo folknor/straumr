@@ -75,7 +75,10 @@ impl core::fmt::Display for RngError {
     }
 }
 
-impl core::error::Error for RngError {
+impl core::error::Error for RngError
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::System(failure) => Some(&failure.0),
@@ -134,10 +137,10 @@ impl<R: CryptoRng + ?Sized> CryptoRng for &mut R {}
 ///
 /// ```
 /// use straumr_crypto::rng::{EntropySource, RngError};
-/// use straumr_crypto::rsa::{BoxedRsaPrivateKey, Error};
+/// use straumr_crypto::rsa::{RsaPrivateKey, Error};
 ///
-/// fn make(mut source: &dyn EntropySource) -> Result<BoxedRsaPrivateKey, Error> {
-///     BoxedRsaPrivateKey::try_generate(3072, &mut source)
+/// fn make(mut source: &dyn EntropySource) -> Result<RsaPrivateKey, Error> {
+///     RsaPrivateKey::try_generate(3072, &mut source)
 /// }
 /// # let dry = straumr_crypto::rng::entropy_source(|_| Err(RngError::Unavailable));
 /// # assert_eq!(make(&*dry).err(), Some(Error::Entropy(RngError::Unavailable)));

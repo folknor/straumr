@@ -1,10 +1,10 @@
 //! The `Date` field: IMF-fixdate formatting and a per-second cache.
 //!
-//! The caller supplies the time as Unix seconds, and the civil calendar is
-//! computed here. The fixed layout and cache let both constructors stay `const`.
+//! The caller supplies the time as Unix seconds. The fixed layout and cache let both constructors stay `const`.
 
 use crate::grammar::{parse_decimal, trim_ows};
 use std::fmt;
+use straumr_base::calendar;
 
 /// A Retry-After value before conversion against the driver's clock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,9 +45,9 @@ const MONTHS: [&[u8; 3]; 12] = [
     b"Jan", b"Feb", b"Mar", b"Apr", b"May", b"Jun", b"Jul", b"Aug", b"Sep", b"Oct", b"Nov", b"Dec",
 ];
 
-fn decimal(value: &[u8]) -> Option<i32> {
+fn decimal(value: &[u8]) -> Option<i64> {
     value.iter().try_fold(0, |n, &b| {
-        b.is_ascii_digit().then(|| n * 10 + i32::from(b - b'0'))
+        b.is_ascii_digit().then(|| n * 10 + i64::from(b - b'0'))
     })
 }
 
@@ -124,7 +124,7 @@ impl HttpDate {
                     };
                     let short = decimal(&[*y1, *y2])?;
                     let days = i64::try_from(now?.min(Self::MAX_SECONDS) / 86400).ok()?;
-                    let (current, _, _) = civil_from_days(days);
+                    let (current, _, _) = calendar::date(days);
                     let latest = current + 50;
                     let year = latest - (latest - short).rem_euclid(100);
                     (
@@ -179,17 +179,14 @@ impl HttpDate {
         // The time of day goes to 23:59:60, a leap second. Unix time has no
         // number of its own for that, and it reads as the next midnight.
         let leap = (hour, minute, second) == (23, 59, 60);
-        if year < 1970 || day == 0 || day > 31 || hour > 23 || minute > 59 || (second > 59 && !leap)
-        {
+        if year < 1970 || hour > 23 || minute > 59 || (second > 59 && !leap) {
             return None;
         }
-        let days = days_from_civil(year, month, day);
-        if civil_from_days(days) != (year, month, day)
-            || WEEKDAYS[usize::from(weekday_from_days(days) - 1)] != weekday
-        {
+        let days = calendar::days(year, month, day)?;
+        if WEEKDAYS[usize::from(weekday_from_days(days) - 1)] != weekday {
             return None;
         }
-        u64::try_from(days * 86400 + i64::from(hour * 3600 + minute * 60 + second)).ok()
+        u64::try_from(days * 86400 + hour * 3600 + minute * 60 + second).ok()
     }
 
     /// Formats `secs` seconds after the Unix epoch. Times after the year
@@ -214,7 +211,7 @@ impl HttpDate {
         #[expect(clippy::cast_possible_wrap, reason = "at most 2,932,896 days")]
         let days = (secs / 86_400) as i64;
         let rem = secs % 86_400;
-        let (year, month, day) = civil_from_days(days);
+        let (year, month, day) = calendar::date(days);
         let weekday = weekday_from_days(days);
         let mut out = *b"Thu, 01 Jan 1970 00:00:00 GMT";
         copy3(&mut out, 0, WEEKDAYS[(weekday - 1) as usize]);
@@ -361,49 +358,6 @@ const fn two_digits(dst: &mut [u8; 29], at: usize, v: u64) {
     dst[at + 1] = b'0' + (v % 10) as u8;
 }
 
-pub(crate) const fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
-    let m = month as i64;
-    let y = if m <= 2 { year as i64 - 1 } else { year as i64 };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-const DAYS_MIN: i64 = days_from_civil(i32::MIN, 1, 1);
-const DAYS_MAX: i64 = days_from_civil(i32::MAX, 12, 31);
-
-#[must_use]
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "the clamp keeps every part in range"
-)]
-pub(crate) const fn civil_from_days(days: i64) -> (i32, u8, u8) {
-    let days = if days > DAYS_MAX {
-        DAYS_MAX
-    } else if days < DAYS_MIN {
-        DAYS_MIN
-    } else {
-        days
-    };
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    // The clamp keeps `y` in `i32`; `m` is 1 to 12 and `d` is 1 to 31 by
-    // construction.
-    (y as i32, m as u8, d as u8)
-}
-
 #[must_use]
 #[expect(
     clippy::cast_possible_truncation,
@@ -538,7 +492,7 @@ mod tests {
                 HttpDate::parse_unix_seconds(date.as_str(), 1_577_836_800),
                 Some(secs)
             );
-            let (py, pm, pd) = civil_from_days(days as i64);
+            let (py, pm, pd) = calendar::date(days as i64);
             assert_eq!((py as u64, pm as u64, pd as u64), (y, m, d), "day {days}");
             let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
             let len = match m {

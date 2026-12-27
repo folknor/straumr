@@ -1,0 +1,260 @@
+use super::*;
+
+/// The request reaches the socket with the URL's host in `Host`, as kvakk's
+/// calls to tailscaled's LocalAPI need, and a silent peer runs into the head
+/// deadline exactly as over TCP.
+#[cfg(unix)]
+#[test]
+fn unix_socket_carries_host_and_keeps_deadlines() {
+    let scratch = straumr_test_support::Scratch::new("driver-unix");
+    let path = scratch.path().join("s.sock");
+    let l = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    // The client's time passes only once its request is here.
+    let clock = Manual::new();
+    let hand = Arc::<Manual>::clone(&clock);
+    let serve = thread::spawn(move || {
+        let mut heads = Vec::new();
+        for answer in [true, false] {
+            let mut s = Peer::new(l.accept().unwrap().0, LIMIT);
+            let mut buf = Vec::new();
+            while !buf.ends_with(b"\r\n\r\n") {
+                let mut b = [0];
+                s.read_exact(&mut b).unwrap();
+                buf.push(b[0]);
+            }
+            heads.push(String::from_utf8(buf).unwrap().to_ascii_lowercase());
+            if answer {
+                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    .unwrap();
+            } else {
+                // Hold the connection open and say nothing.
+                hand.advance(T);
+                drop(s.read(&mut [0]));
+            }
+        }
+        heads
+    });
+    let c = BlockingClient::new(Config {
+        connector: Arc::new(Unix::new(&path)),
+        clock: Some(clock),
+        ..setup()
+    });
+    let url = "http://local-tailscaled.sock/localapi/v0/status";
+    let body = c
+        .send(Request::get(url).unwrap())
+        .and_then(BlockingResponse::bytes)
+        .unwrap();
+    assert_eq!(body, b"ok");
+    let mut quiet = Request::get(url).unwrap();
+    quiet.head_timeout = Some(T);
+    assert_eq!(
+        c.send(quiet).err().map(|e| e.kind()),
+        Some(ErrorKind::HeadTimeout)
+    );
+    drop(c);
+    let heads = serve.join().unwrap();
+    assert!(
+        heads[0].starts_with("get /localapi/v0/status http/1.1\r\n"),
+        "{}",
+        heads[0]
+    );
+    assert!(
+        heads[0].contains("\r\nhost: local-tailscaled.sock\r\n"),
+        "{}",
+        heads[0]
+    );
+    // A path with nobody listening fails to connect.
+    std::fs::remove_file(&path).unwrap();
+    let c = BlockingClient::new(Config {
+        connector: Arc::new(Unix::new(&path)),
+        ..setup()
+    });
+    let error = c.send(Request::get(url).unwrap()).err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::Connect);
+    assert_eq!(error.connect_stage(), Some(ConnectStage::Dial));
+    assert!(matches!(
+        dialled(&error),
+        socket::DialError::Unreachable(e) if e.kind() == io::ErrorKind::NotFound
+    ));
+}
+
+/// A path that cannot be a socket's is a setting. It is said before anything is
+/// asked, and not repeated.
+#[cfg(unix)]
+#[test]
+fn an_unusable_unix_path_is_a_setting() {
+    for path in ["", "hunter2\0", &"hunter2".repeat(50)] {
+        let unix = Unix::new(path);
+        assert!(!format!("{unix:?}").contains("hunter2"));
+        let error = BlockingClient::new(Config {
+            connector: Arc::new(unix),
+            ..setup()
+        })
+        .send(Request::get("http://daemon/").unwrap())
+        .err()
+        .unwrap();
+        assert_eq!(error.kind(), ErrorKind::Invalid);
+        let reason = std::error::Error::source(&error).unwrap();
+        assert_eq!(
+            reason.downcast_ref::<InvalidRequest>(),
+            Some(&InvalidRequest::SocketPath)
+        );
+    }
+}
+
+/// Linux refuses at once what does not fit in the queue of the listener. That is
+/// no wait, and no failure of this side.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_full_unix_listener_is_not_waited_for() {
+    use socket2::{Domain, SockAddr, Socket, Type};
+    let scratch = straumr_test_support::Scratch::new("driver-unix-full");
+    let path = scratch.path().join("s.sock");
+    let address = SockAddr::unix(&path).unwrap();
+    let listener = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+    listener.bind(&address).unwrap();
+    listener.listen(0).unwrap();
+    let mut held = Vec::new();
+    loop {
+        let socket = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let connected = socket.connect(&address);
+        held.push(socket);
+        if let Err(e) = connected {
+            assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+            break;
+        }
+    }
+    let config = || Config {
+        connector: Arc::new(Unix::new(&path)),
+        ..setup()
+    };
+    let request = || Request::get("http://daemon/").unwrap();
+    let full = |error: Error| {
+        assert_eq!(error.kind(), ErrorKind::Connect);
+        assert!(matches!(
+            dialled(&error),
+            socket::DialError::Unreachable(e) if e.kind() == io::ErrorKind::WouldBlock
+        ));
+    };
+    full(BlockingClient::new(config()).send(request()).err().unwrap());
+    #[cfg(feature = "tokio")]
+    {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let sent = async { Client::tokio(config()).send(request()).await };
+        full(runtime.block_on(sent).err().unwrap());
+    }
+}
+
+#[cfg(all(unix, feature = "tokio"))]
+#[test]
+fn unix_socket_on_tokio() {
+    let scratch = straumr_test_support::Scratch::new("driver-unix-tokio");
+    let path = scratch.path().join("s.sock");
+    let l = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let serve = thread::spawn(move || {
+        let mut s = Peer::new(l.accept().unwrap().0, LIMIT);
+        let mut buf = Vec::new();
+        while !buf.ends_with(b"\r\n\r\n") {
+            let mut b = [0];
+            s.read_exact(&mut b).unwrap();
+            buf.push(b[0]);
+        }
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+            .unwrap();
+        String::from_utf8(buf).unwrap().to_ascii_lowercase()
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let body = runtime.block_on(async {
+        let c = Client::tokio(Config {
+            connector: Arc::new(Unix::new(&path)),
+            ..setup()
+        });
+        let r = c.send(Request::get("http://daemon/v1").unwrap()).await?;
+        r.bytes().await
+    });
+    assert_eq!(body.unwrap(), b"hello");
+    assert!(serve.join().unwrap().contains("\r\nhost: daemon\r\n"));
+}
+
+/// Linux tells nobody who waits for room in a Unix socket that the peer has shut down reading.
+/// The client finds out without any timeout, on both drivers.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_upload_ends_if_a_unix_server_reads_no_more() {
+    use std::task::{Context, Poll};
+    /// Never at its end, and tells how often it was asked.
+    struct Endless(Arc<AtomicUsize>);
+    impl futures_lite::AsyncRead for Endless {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut [u8],
+        ) -> Poll<io::Result<usize>> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Poll::Ready(Ok(buf.len()))
+        }
+    }
+    let drivers = if cfg!(feature = "tokio") { 2 } else { 1 };
+    for on_tokio in [false, true].into_iter().take(drivers) {
+        let scratch = straumr_test_support::Scratch::new("driver-unix-room");
+        let path = scratch.path().join("s.sock");
+        let l = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let reads = Arc::clone(&asked);
+        let (done, end) = std::sync::mpsc::channel::<()>();
+        let serve = thread::spawn(move || {
+            let mut s = Peer::new(l.accept().unwrap().0, LIMIT);
+            s.read_exact(&mut [0; 4]).unwrap();
+            // Nothing is asked of the body any more once the output has no room. A client
+            // that is held up for as long looks the same, and then fails at once. The tests of
+            // the two transports do not depend on that.
+            let mut last = 0;
+            straumr_test_support::eventually("a full socket", || {
+                // real-time: nothing tells that the client waits for room.
+                thread::sleep(T);
+                let now = reads.load(Ordering::Relaxed);
+                now > 0 && std::mem::replace(&mut last, now) == now
+            });
+            s.shutdown(std::net::Shutdown::Read).unwrap();
+            // The socket stays.
+            assert!(end.recv().is_err());
+        });
+        let error = straumr_test_support::watched(straumr_test_support::patience(), move || {
+            let config = Config {
+                connector: Arc::new(Unix::new(&path)),
+                connect_timeout: NonZeroDuration::MAX,
+                head_timeout: Duration::MAX,
+                idle_timeout: Duration::MAX,
+                total_timeout: Duration::MAX,
+                ..Config::default()
+            };
+            let request = Request::new(Method::POST, "http://daemon/")
+                .unwrap()
+                .body(Body::stream(Endless(asked), None));
+            #[cfg(feature = "tokio")]
+            if on_tokio {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let sent = async { Client::tokio(config).send(request).await };
+                return runtime.block_on(sent).err().unwrap();
+            }
+            assert!(!on_tokio);
+            BlockingClient::new(config).send(request).err().unwrap()
+        });
+        assert_eq!(error.kind(), ErrorKind::Transport, "{error:?}");
+        let cause = std::error::Error::source(&error).unwrap();
+        let cause = cause.downcast_ref::<io::Error>().unwrap();
+        assert_eq!(cause.kind(), io::ErrorKind::BrokenPipe);
+        drop(done);
+        serve.join().unwrap();
+    }
+}

@@ -141,13 +141,15 @@ impl NamedGroup {
     /// The IANA "TLS Supported Groups" codepoint (`0x001d` for x25519,
     /// `0x11ec` for X25519MLKEM768, ...).
     pub fn codepoint(self) -> u16 {
-        self.to_wire().0
+        self.to_wire().codepoint()
     }
 
     /// The group with the given IANA codepoint, when it is one the engines
     /// implement.
     pub fn from_codepoint(codepoint: u16) -> Option<Self> {
-        Self::from_wire(Wire(codepoint))
+        Self::ALL
+            .into_iter()
+            .find(|group| group.codepoint() == codepoint)
     }
 
     /// The group behind an internal wire codepoint, when it is one the

@@ -251,10 +251,10 @@ impl CrlStore {
 mod tests {
     use super::*;
     use crate::x509::{CertSigner, CrlBuilder, DistinguishedName, Time};
-    use straumr_crypto::rsa::BoxedRsaPrivateKey;
+    use straumr_crypto::rsa::RsaPrivateKey;
 
-    fn rsa_a() -> BoxedRsaPrivateKey {
-        BoxedRsaPrivateKey::from_pkcs1_pem(include_str!(
+    fn rsa_a() -> RsaPrivateKey {
+        RsaPrivateKey::from_pkcs1_pem(include_str!(
             "../../../../straumr-crypto/testdata/rsa2048_test_a.pem"
         ))
         .expect("rsa key A")

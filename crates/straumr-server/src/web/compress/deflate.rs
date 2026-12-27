@@ -135,6 +135,7 @@ pub struct Deflater {
     taken: u32,
 }
 
+#[expect(clippy::unwrap_used, reason = "the slice is as long as the array")]
 #[inline(always)]
 fn load64(buf: &[u8], at: usize) -> u64 {
     let b: &[u8; 8] = buf[at..at + 8].try_into().unwrap();
@@ -170,6 +171,10 @@ struct Freq {
 }
 
 impl Deflater {
+    #[expect(
+        clippy::unwrap_used,
+        reason = "each vector is made as long as its array"
+    )]
     pub fn new() -> Self {
         Self {
             buf: vec![0; HISTORY + BLOCK].try_into().unwrap(),
@@ -519,6 +524,7 @@ impl Bits<'_> {
     #[inline(always)]
     fn literals(&mut self, lits: &[u8], mut at: usize, end: usize, table: &[u32; 256]) {
         loop {
+            #[expect(clippy::unwrap_used, reason = "the slice is as long as the array")]
             let four: [u8; 4] = lits[at..at + 4].try_into().unwrap();
             let [a, b, c, d] = four.map(|b| table[usize::from(b)]);
             let ab = a & 0xFF;

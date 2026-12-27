@@ -22,121 +22,6 @@ use common::{LIMIT, serve, tunnel};
 /// In the path of every URL, and so in no message and no `Debug`.
 const SECRET: &str = "hunter2";
 
-/// An error goes to whoever reports it, on whatever thread.
-#[test]
-fn every_public_error_can_be_sent_and_shared() {
-    const fn error<T: StdError + Send + Sync + 'static>() {}
-    error::<straumr_base::SaidByPeer>();
-
-    error::<straumr_http_core::HeaderMapError>();
-    error::<straumr_http_core::InvalidLimit>();
-    error::<straumr_http_core::OverLimit>();
-    error::<straumr_http_core::ParseError>();
-    error::<straumr_http_core::PeerError>();
-    error::<straumr_http_core::UsageError>();
-    error::<straumr_http_core::h2::FrameError>();
-    error::<straumr_http_core::h2::HpackError>();
-    error::<straumr_http_core::h2::conn::ConnError>();
-    error::<straumr_http_core::h2::conn::Malformed>();
-    error::<straumr_http_core::h2::conn::PeerGoAway>();
-    error::<straumr_http_core::h2::conn::Rejection>();
-    error::<straumr_http_core::h2::conn::ResetCause>();
-    error::<straumr_http_core::h2::conn::StreamError>();
-    error::<straumr_http_core::h2::conn::SendError>();
-
-    error::<Error>();
-    error::<DialError>();
-    error::<straumr_http::BodyMismatch>();
-    error::<straumr_http::DecodeError>();
-    error::<straumr_http::InvalidJson>();
-    error::<straumr_http::InvalidRequest>();
-    error::<straumr_http::InvalidSetting>();
-    error::<straumr_http::ReservedHeader>();
-    error::<straumr_http::ResumeError>();
-    error::<straumr_http::tls::PolicyBesideFactory>();
-    error::<straumr_http::tls::UnofferedProtocol>();
-    error::<straumr_http::tls::WrongServerName>();
-
-    error::<straumr_proxy::ConfigError>();
-    error::<straumr_proxy::Error>();
-    error::<straumr_proxy::ConnectError>();
-    error::<straumr_proxy::LoginError>();
-    error::<straumr_proxy::PacFailureCause>();
-    #[cfg(windows)]
-    error::<straumr_proxy::SspiFailure>();
-
-    error::<straumr_server::BodyError>();
-    error::<straumr_server::Cancelled>();
-    error::<straumr_server::ConnectionError>();
-    error::<straumr_server::ContentError>();
-    error::<straumr_server::HandoffRefused>();
-    error::<straumr_server::InvalidSetting>();
-    error::<straumr_server::ListenerError>();
-    error::<straumr_server::Http2Error>();
-    error::<straumr_server::blocking::BufferedFinalRequired>();
-    error::<straumr_server::tls::IdentityError>();
-    error::<straumr_server::tls::ReplaceError>();
-    error::<straumr_server::router::MountError>();
-    error::<straumr_server::router::RouteError>();
-    error::<straumr_server::web::NoPlace>();
-    error::<straumr_server::web::NoValue>();
-    error::<straumr_server::web::NoWorker>();
-    error::<straumr_server::web::Refusal>();
-    error::<straumr_server::web::extract::PathError>();
-    error::<straumr_server::web::forwarded::WalkError>();
-
-    error::<straumr_sftp::Error>();
-    error::<straumr_sftp::InvalidConfig>();
-
-    error::<TlsError>();
-    error::<CertificateReason>();
-    error::<straumr_tls::ExtraRootError>();
-    error::<straumr_tls::InvalidFingerprint>();
-    error::<straumr_tls::PlatformError>();
-    error::<straumr_tls::RootsError>();
-    error::<straumr_tls::SkipReason>();
-    error::<straumr_tls::VerifierLimit>();
-    error::<straumr_crypto::der::Error>();
-    error::<straumr_crypto::der::PemError>();
-    error::<straumr_tls::PemRootsError>();
-    error::<straumr_crypto::der::InvalidOidArcs>();
-    error::<straumr_crypto::der::pkcs8::pbes2::Error>();
-    error::<straumr_crypto::ec::Error>();
-    error::<straumr_crypto::ec::x25519::X25519Error>();
-    error::<straumr_crypto::kdf::HkdfError>();
-    error::<straumr_crypto::kdf::Pbkdf2Error>();
-    error::<straumr_crypto::keys::PrivateKeyError>();
-    error::<straumr_crypto::keys::PssParamsError>();
-    error::<straumr_crypto::keys::PublicKeyError>();
-    error::<straumr_crypto::mldsa::Error>();
-    error::<straumr_crypto::mlkem::KeyValidationError>();
-    error::<straumr_crypto::rng::RngError>();
-    error::<straumr_crypto::rsa::Error>();
-    error::<straumr_tls::tls::CertificateError>();
-    error::<straumr_tls::tls::ConfigError>();
-    error::<straumr_tls::tls::OcspRefusal>();
-    error::<straumr_tls::tls::StoreError>();
-    error::<straumr_tls::tls::VerifierError>();
-    error::<straumr_tls::tls::VerifierUnavailable>();
-    error::<straumr_tls::tls::SignerFailure>();
-    error::<straumr_tls::x509::CrlError>();
-    error::<straumr_tls::x509::CtLogError>();
-    error::<straumr_tls::x509::Error>();
-    error::<straumr_tls::x509::OcspError>();
-    error::<straumr_tls::x509::ocsp::OcspCheckError>();
-
-    error::<ws::ConfigError>();
-    error::<ws::DialError>();
-    error::<ws::Error>();
-    error::<ws::HeadReadError<ws::RequestRefusal>>();
-    error::<ws::HeadReadError<ws::ResponseRejected>>();
-    error::<ws::InvalidLimit>();
-    error::<ws::RequestRefusal>();
-    error::<ws::ResponseRejected>();
-    error::<ws::UrlError>();
-    error::<ws::WsError>();
-}
-
 /// Up to the empty line, or to the end of the stream.
 fn head(stream: &mut impl Read) -> Vec<u8> {
     let (mut head, mut byte) = (Vec::new(), [0]);
@@ -384,7 +269,7 @@ fn process_and_identity_errors_read_well() {
 /// The server says which part of an identity is at fault, and the reader of the key why.
 #[test]
 fn an_unusable_private_key_keeps_its_cause() {
-    use straumr_crypto::ec::x25519::X25519Error;
+    use straumr_crypto::ec::X25519Error;
     use straumr_crypto::{algorithm_oid, der, ec, keys::PrivateKeyError as KeyError, mldsa};
     use straumr_server::tls::{IdentityError, IdentityField};
     let encrypted = include_str!("../../straumr-crypto/testdata/p256_pkcs8_openssl_default.pem");

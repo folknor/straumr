@@ -118,8 +118,8 @@ impl Next {
         // A layer may have chosen other threads, or replaced the request with
         // one that has none.
         match &req.threads {
-            Some(threads) => self.offload.threads = threads.clone(),
-            None => req.threads = Some(self.offload.threads.clone()),
+            Some(threads) => self.offload.workers.threads = threads.clone(),
+            None => req.threads = Some(self.offload.workers.threads.clone()),
         }
         let (task, offload) = match self.layers.next() {
             Some(layer) => {
@@ -160,7 +160,7 @@ pub struct App {
     pub(super) has_deadline: bool,
     #[cfg(feature = "compression")]
     pub(super) compression: Option<super::Compression>,
-    pub(super) workers: Arc<sync::Workers>,
+    pub(super) workers: Arc<sync::Permits>,
 }
 impl App {
     /// Allow all origins without credentials. Preflight bypasses application
@@ -457,8 +457,10 @@ impl App {
             #[cfg(feature = "tokio")]
             clock: Arc::clone(req.info.clocks.clock()),
             offload: sync::Offload {
-                workers: Arc::clone(&self.workers),
-                threads: req.threads.clone().unwrap_or_else(Threads::shared),
+                workers: sync::Workers {
+                    permits: Arc::clone(&self.workers),
+                    threads: req.threads.clone().unwrap_or_else(Threads::shared),
+                },
                 whose: req.whose(),
                 ambient: sync::Ambient::here(),
             },

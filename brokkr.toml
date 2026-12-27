@@ -343,15 +343,22 @@ paths = ["crates/straumr-crypto/src/**/*.rs", "crates/straumr-tls/src/**/*.rs"]
 exclude = ["crates/straumr-crypto/src/ct/barrier.rs"]
 message = "in straumr-crypto use crate::ct::barrier::{opaque, mask_from_bit}, or const_mask_from_bit in a const fn; TLS makes no masks"
 
-# The TLS engines' bounds on what a peer may send live in one file, beside the
-# assertions that keep the overlapping ones consistent.
+# What the TLS engines and drivers go by, above all their bounds on what a peer may send, is in
+# one file, beside the assertions that keep the overlapping ones consistent. This goes by the
+# form, whatever the name: a constant that is a number or a time. What is excepted is part of a
+# wire format and has only the value that its RFC gives it. A number inside of an expression is
+# not seen. Path validation has its own limits, in `x509/limits.rs`, and the file of the key log
+# has only sizes of structures of Windows.
 [[textlint]]
 name = "tls-limits-owner"
-pattern = '^(?:pub(?:\([a-z]+\))? )?const (?:MAX|MIN)_'
+pattern = '^\s*(?:pub(?:\([^)]*\))? )?(?:const|static) \w+: (?:u8|u16|u32|u64|usize|(?:\w+::)*Duration|(?:\w+::)*Bound<\w+>) ='
+except = ['\bconst (?:HANDSHAKE_HEADER_LEN|ENCODED_LEN|OVERHEAD|AEAD_TAG_LEN|P384_POINT): usize =', '\bconst (?:OCSP|NAMED_CURVE|RSA_SIGN|ECDSA_SIGN|PSK_KE): u8 =', '\bconst (?:HELLO_REQUEST|CLIENT_HELLO|SERVER_HELLO|NEW_SESSION_TICKET|END_OF_EARLY_DATA|ENCRYPTED_EXTENSIONS|CERTIFICATE|SERVER_KEY_EXCHANGE|CERTIFICATE_STATUS|CERTIFICATE_REQUEST|SERVER_HELLO_DONE|CERTIFICATE_VERIFY|CLIENT_KEY_EXCHANGE|FINISHED|KEY_UPDATE|COMPRESSED_CERTIFICATE): u8 =']
 require_live_paths = true
-paths = ["crates/straumr-tls/src/tls/conn/**/*.rs", "crates/straumr-tls/src/tls/connection/**/*.rs", "crates/straumr-tls/src/tls/peek.rs", "crates/straumr-tls/src/tls/codec/handshake.rs", "crates/straumr-tls/src/tls/codec/handshake12.rs", "crates/straumr-tls/src/tls/codec/extension.rs", "crates/straumr-tls/src/stream.rs", "crates/straumr-tls/src/stream/**/*.rs"]
-exclude = ["crates/straumr-tls/src/tls/connection/opening_tests.rs", "crates/straumr-tls/src/tls/connection/signer_tests.rs"]
-message = "declare peer-facing bounds in crates/straumr-tls/src/tls/limits.rs"
+paths = ["crates/straumr-tls/src/tls/**/*.rs", "crates/straumr-tls/src/stream.rs", "crates/straumr-tls/src/stream/**/*.rs"]
+exclude = ["crates/straumr-tls/src/tls/limits.rs", "crates/straumr-tls/src/tls/keylog/windows.rs", "crates/straumr-tls/src/tls/pki/**/*.rs"]
+region = "code"
+test_code = "skip"
+message = "declare it in crates/straumr-tls/src/tls/limits.rs, or except it here if a wire format gives it"
 
 # What the tests of path validation run is what ships: no field, parameter, variant or step of it
 # is there for tests alone. Whatever is inside an item is indented or has something before it, so
@@ -375,22 +382,11 @@ paths = ["crates/straumr-tls/src/tls/**/*.rs", "crates/straumr-tls/src/stream.rs
 exclude = ["crates/straumr-tls/src/tls/limits.rs"]
 message = "name the record-size constant from crates/straumr-tls/src/tls/limits.rs"
 
-# Wire codepoints are named once, in the codec's `u16_id!` tables; the engines
-# use the names. Tests may build unnamed or bogus codepoints on purpose.
-[[textlint]]
-name = "tls-codepoint-owner"
-pattern = '\b(?:ExtensionType|CipherSuite|SignatureScheme|NamedGroup)\(\s*(?:0x[0-9A-Fa-f_]+|[0-9][0-9_]*)(?:u16)?\s*\)'
-require_live_paths = true
-paths = ["crates/straumr-tls/src/tls/conn/**/*.rs", "crates/straumr-tls/src/tls/connection/**/*.rs", "crates/straumr-tls/src/tls/crypto/**/*.rs", "crates/straumr-tls/src/tls/peek.rs", "crates/straumr-tls/src/tls/plan.rs", "crates/straumr-tls/src/stream.rs", "crates/straumr-tls/src/stream/**/*.rs"]
-region = "code"
-test_code = "skip"
-message = "add the codepoint to the codec's u16_id! table and use its name"
-
 # A peer's ECDHE share is read in one place, so the same bad one gets the same alert in both
 # versions, from both roles and as half of a hybrid.
 [[textlint]]
 name = "tls-peer-share-owner"
-pattern = '\b(?:BoxedEcPublicKey::from_sec1|X25519PublicKey::from_bytes)\b|\.diffie_hellman\('
+pattern = '\b(?:EcPublicKey::from_sec1|X25519PublicKey::from_bytes)\b|\.diffie_hellman\('
 require_live_paths = true
 paths = ["crates/straumr-tls/src/tls/conn/**/*.rs", "crates/straumr-tls/src/tls/connection/**/*.rs", "crates/straumr-tls/src/tls/crypto/**/*.rs"]
 exclude = ["crates/straumr-tls/src/tls/crypto/kex/ecdhe.rs"]
@@ -408,18 +404,6 @@ region = "code"
 multiline = true
 test_code = "skip"
 message = "read and write handshake messages through tls::codec"
-
-# Handshake state the engines derive in one step is held in one type
-# (`Session12`, `HandshakeKeys`, `ClientFinishKeys`), so no handler unwraps a
-# field on the promise that an earlier handler set it. No `region`: under "code"
-# the text of the message, which this goes by, is not seen.
-[[textlint]]
-name = "tls-engine-no-expect-set"
-pattern = '\.expect\("[^"]*\bset\b[^"]*"\)'
-require_live_paths = true
-paths = ["crates/straumr-tls/src/tls/conn/**/*.rs"]
-test_code = "skip"
-message = "keep state derived together in one type and fail with an Error, not a panic on call order"
 
 # Every object identifier is in one of two tables, those of algorithms and keys in straumr-crypto
 # and those that only certificates know in straumr-tls, so that a wrong arc has one place to be and a
@@ -495,7 +479,7 @@ message = "wipe with straumr_crypto::Zeroizing or straumr_base::wipe, or say wit
 name = "crypto-no-hand-wipe"
 pattern = '\bzeroize\('
 require_live_paths = true
-paths = ["crates/straumr-crypto/src/rsa/**/*.rs", "crates/straumr-crypto/src/bignum/boxed*.rs", "crates/straumr-crypto/src/bignum/inverse.rs", "crates/straumr-crypto/src/bignum/limbs.rs", "crates/straumr-crypto/src/mlkem/indcpa.rs", "crates/straumr-crypto/src/mlkem/kem.rs", "crates/straumr-crypto/src/ec/boxed.rs"]
+paths = ["crates/straumr-crypto/src/rsa/**/*.rs", "crates/straumr-crypto/src/bignum/boxed*.rs", "crates/straumr-crypto/src/bignum/inverse.rs", "crates/straumr-crypto/src/bignum/limbs.rs", "crates/straumr-crypto/src/mlkem/indcpa.rs", "crates/straumr-crypto/src/mlkem/kem.rs", "crates/straumr-crypto/src/ec/key.rs", "crates/straumr-crypto/src/ec/values.rs", "crates/straumr-crypto/src/ec/ecdsa.rs"]
 region = "code"
 test_code = "skip"
 message = "hold the secret in BoxedUint, Limbs or Zeroizing, which wipe it on drop"
@@ -568,6 +552,15 @@ pattern = '(?:```|~~~)(?:[\w-]+,\s*)*ignore\b'
 require_live_paths = true
 paths = ["crates/**/*.rs", "crates/**/*.md"]
 message = "make the example compile, with no_run if it cannot run here"
+
+# What is said of an item is said in every build that has it. docs/lints.md has the rule. This
+# sees only literal text, also on the line after the condition, and leaves an included README alone.
+[[textlint]]
+name = "conditional-doc-text"
+pattern = '^\s*(?:#!?\[\s*cfg_attr\s*\(.*)?\bdoc\s*=\s*(?:r#*)?"'
+require_live_paths = true
+paths = ["crates/*/src/**/*.rs"]
+message = "say it in every build, and name an item behind a feature as code without a link"
 
 # Trust from an installed bundle would make a test depend on the machine that runs it.
 [[textlint]]
@@ -1009,6 +1002,35 @@ allow_marker = "// poison:"
 allow_marker_above = 1
 message = "use Lock and Signal of straumr_base, or say with // poison: on the line above what the poison is for"
 
+# The pool, the slots and the connections of the HTTP client take each other's locks. Debug builds
+# check the order, but only of locks that have a place in it.
+[[textlint]]
+name = "http-lock-rank"
+pattern = '\b(?:Lock|Mutex|RwLock|Rank|Ranked)\b'
+require_live_paths = true
+paths = ["crates/straumr-http/src/**/*.rs"]
+exclude = ["crates/straumr-http/src/locks.rs"]
+region = "code"
+test_code = "skip"
+message = "give the lock a class in crates/straumr-http/src/locks.rs, with what may be held when it is taken"
+
+# An error goes to whoever reports it, on whatever thread. The impl says so itself, and the
+# compiler holds it to that, so nobody keeps a list of the error types. With parameters the
+# clause would only make the impl conditional, so such a one names its proof in the marker.
+# A lifetime that the impl leaves out (`for X` where `X<'a>` is meant) gets by.
+[[textlint]]
+name = "error-impl-says-its-bounds"
+pattern = '\bimpl\s+(?:::)?(?:\w+::)*\w*Error\s+for\s+[\w:$]+\s*(?:\{|<)|\bimpl\s*<[^{};]*>\s*(?:::)?(?:\w+::)*\w*Error\s+for\b[^{};]*\{'
+except = ['^\s*impl de::Error for \w+ \{$'] # serde's trait
+require_live_paths = true
+paths = ["crates/*/src/**/*.rs"]
+region = "code"
+multiline = true
+test_code = "skip"
+allow_marker = "// bounds proved:"
+allow_marker_above = 2
+message = "add `where Self: Send + Sync + 'static` to the impl, or with parameters prove it beside the impl and say so in `// bounds proved: ...`"
+
 # What `Debug` shows of an error of somebody else is one rule, `Shown` of straumr-base. This is
 # how most of its copies began: the name that the standard library shows.
 [[textlint]]
@@ -1050,6 +1072,21 @@ allow_marker = "// real-time:"
 allow_marker_above = 1
 message = "ask the clock that was injected, or say with // real-time: on the line above why it has to be the system's"
 
+# A setting that is a time is off with `Duration::MAX`. With an `Option` around it `None` would be a
+# second way to say so. Where `None` means something else, a comment on the line above says what.
+[[textlint]]
+name = "one-way-off"
+pattern = '\bpub\s+(?:(?:const|async)\s+)*(?:fn\s+\w+[^{};]*?\b)?\w+\s*:\s*(?:impl\s+Into\s*<\s*)?(?:Option\s*<\s*)+(?:\w+\s*::\s*)*(?:NonZero)?Duration\b'
+require_live_paths = true
+paths = ["crates/*/src/**/*.rs"]
+exclude = ["crates/straumr-family-tests/src/**", "crates/straumr-test-support/src/**"]
+region = "code"
+multiline = true
+test_code = "skip"
+allow_marker = "// None means:"
+allow_marker_above = 1
+message = "take a Duration or NonZeroDuration, which Duration::MAX turns off, or say with // None means: on the line above what else None is"
+
 # One clock of the system for the family, with one timer thread. A clock of Boa is not one of
 # ours, and is only a face of the one it is given.
 [[textlint]]
@@ -1062,6 +1099,29 @@ exclude = ["crates/straumr-family-tests/src/**", "crates/straumr-test-support/sr
 region = "code"
 test_code = "skip"
 message = "use SystemClock or TokioClock of straumr_time"
+
+# One alphabet of Base64 and one calendar for the family. Both rules go by what no other text has:
+# the alphabet in a row, and the days of 400 years. The grammar of a structured field in
+# straumr-http-core only looks at the characters, and takes a text without padding.
+[[textlint]]
+name = "base64-owner"
+pattern = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
+require_live_paths = true
+paths = ["crates/*/src/**/*.rs"]
+exclude = ["crates/straumr-base/src/base64.rs"]
+region = "string"
+test_code = "skip"
+message = "use straumr_base::base64"
+
+[[textlint]]
+name = "calendar-owner"
+pattern = '\b(?:146_?09[67]|719_?468)\b'
+require_live_paths = true
+paths = ["crates/*/src/**/*.rs"]
+exclude = ["crates/straumr-base/src/calendar.rs"]
+region = "code"
+test_code = "skip"
+message = "use straumr_base::calendar"
 
 # Not adopted: a rule that a `cfg` with `target_os` in crates/straumr-proxy/src/pac/ stands
 # only on `mod` lines, enum variants and match arms. pac/mod.rs is where the engine of the
@@ -1201,14 +1261,14 @@ test_code = "skip"
 allow_marker = "// no HTTP/2 initial value"
 message = "use INITIAL_WINDOW_SIZE or INITIAL_HEADER_TABLE_SIZE of h2::frame, or mark a number that is neither"
 
-# The names and codes of SFTP come from the crate's own tables. tests/wire.rs
-# spells them out, as vectors that depend on none of them.
+# The names and codes of SFTP come from the crate's own tables. tests/wire.rs and
+# tests/wire/session.rs spell them out, as vectors that depend on none of them.
 [[textlint]]
 name = "sftp-extension-name-owner"
 pattern = '@openssh\.com'
 require_live_paths = true
 paths = ["crates/straumr-sftp/src/**/*.rs", "crates/straumr-sftp/tests/**/*.rs"]
-exclude = ["crates/straumr-sftp/src/proto/extension.rs", "crates/straumr-sftp/tests/wire.rs"]
+exclude = ["crates/straumr-sftp/src/proto/extension.rs", "crates/straumr-sftp/tests/wire.rs", "crates/straumr-sftp/tests/wire/session.rs"]
 region = "string"
 message = "use the name of a straumr_sftp::Extension"
 
@@ -1217,7 +1277,7 @@ name = "sftp-message-kind-names"
 pattern = '\.message\(\s*[0-9]'
 require_live_paths = true
 paths = ["crates/straumr-sftp/tests/**/*.rs"]
-exclude = ["crates/straumr-sftp/tests/wire.rs"]
+exclude = ["crates/straumr-sftp/tests/wire.rs", "crates/straumr-sftp/tests/wire/session.rs"]
 region = "code"
 multiline = true
 message = "use straumr_sftp::proto::kinds"
@@ -1248,7 +1308,7 @@ name = "proxy-tuning-owner"
 pattern = '^\s*(?:pub(?:\([a-z]+\))? )?const [A-Z_][A-Z_0-9]*: (?:usize|u32|u64|Duration)\b'
 require_live_paths = true
 paths = ["crates/straumr-proxy/src/**/*.rs"]
-exclude = ["crates/straumr-proxy/src/tuning.rs", "crates/straumr-proxy/src/testing.rs", "crates/straumr-proxy/src/**/tests.rs"]
+exclude = ["crates/straumr-proxy/src/tuning.rs", "crates/straumr-proxy/src/testing.rs", "crates/straumr-proxy/src/**/tests.rs", "crates/straumr-proxy/src/pac/script/cache/tests/*.rs"]
 region = "code"
 test_code = "skip"
 except = ['\bconst (?:UNICODE|REQUEST_TARGET|NTLM|ALWAYS_SIGN|EXTENDED_SESSION_SECURITY|TARGET_INFO|VERSION|KEY_128|KEY_56|FLAGS|ERROR_FILE_NOT_FOUND|ERROR_IO_PENDING|UTF8): u32\b']

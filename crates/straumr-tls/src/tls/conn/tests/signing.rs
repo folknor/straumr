@@ -149,8 +149,12 @@ fn tls12_rsa_server_falls_back_to_pkcs1() {
         let mut roots = RootCertStore::new();
         roots.add_der(server_cert_der).unwrap();
         let mut client_cfg = client_config12(roots);
-        client_cfg.test_signature_algorithms =
-            Some(offer.iter().map(|&c| SignatureScheme(c)).collect());
+        client_cfg.test_signature_algorithms = Some(
+            offer
+                .iter()
+                .map(|&c| SignatureScheme::numbered(c))
+                .collect(),
+        );
         let mut crng = crate::test_util::drbg(b"pkcs1-fallback-c", b"nonce");
         let srng = crate::test_util::drbg(b"pkcs1-fallback-s", b"nonce");
         let mut client = ClientConnection12::new(client_cfg, loopback(), &mut crng).unwrap();
@@ -162,7 +166,7 @@ fn tls12_rsa_server_falls_back_to_pkcs1() {
                 assert!(!client.is_handshaking() && !server.is_handshaking());
                 assert_eq!(
                     client.peer_signature_scheme(),
-                    Some(SignatureScheme(scheme))
+                    Some(SignatureScheme::numbered(scheme))
                 );
                 client.send_application_data(b"pkcs1-ping").unwrap();
                 let c = client.write_tls();
@@ -183,7 +187,7 @@ fn tls12_rsa_server_falls_back_to_pkcs1() {
 /// the server signs `CertificateVerify` with the matching IANA scheme.
 fn ecdsa_server(curve: straumr_crypto::ec::CurveId) -> (ServerConfig, Vec<u8>) {
     let mut rng = crate::test_util::drbg(b"loopback-ecdsa-key", b"nonce");
-    let key = straumr_crypto::ec::BoxedEcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
+    let key = straumr_crypto::ec::EcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
     let name = DistinguishedName::common_name("loopback.example");
     let validity = Validity::new(
         Time::utc(2024, 1, 1, 0, 0, 0),

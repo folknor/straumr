@@ -108,7 +108,10 @@ impl fmt::Display for LoginError {
         }
     }
 }
-impl std::error::Error for LoginError {
+impl std::error::Error for LoginError
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Protocol(ProxyViolation::HttpResponse(error)) => Some(error),

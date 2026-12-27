@@ -11,10 +11,11 @@
 //!
 //! At most one attempt still has its turn, and it is the one that began last.
 use super::{
-    Attempt, AttemptProgress, Connected, Evidence, Failure, Judged, Opened, Phase, Plan,
-    ProxyConnector, Reach, Reached, Tunnel,
+    Connected, Opened, ProxyConnector, Reached, Tunnel,
+    attempt::{Attempt, AttemptProgress, Judged, Plan},
     job::{self, Rest},
-    place, route_failure, selection_failure,
+    report::{place, route_failure, selection_failure},
+    verdict::{Evidence, Phase, Reach, Standing, told},
 };
 use crate::{
     ConnectError, ConnectStep, Error, FailedRoute, Proxy, Route, Target, down::Reader,
@@ -74,11 +75,8 @@ impl Running {
             && alarm.poll(cx).is_ready()
         {
             let (error, phase) = self.attempt.turn_over(*beyond);
-            let (reach, refused) = match &self.proxy {
-                Some(proxy) => (proxy.reach.get(), proxy.refusal.lock().is_some()),
-                None => (Reach::Dialing, false),
-            };
-            if error.leaves_next(reach, refused, phase) {
+            // Nothing counts that it was silent for: this is not its end.
+            if self.standing(phase, Duration::ZERO).leaves_next(&error) {
                 self.turn = Turn::Over(error);
                 return Poll::Ready(None);
             }
@@ -86,14 +84,25 @@ impl Running {
         }
         Poll::Pending
     }
-    /// What this end of it says against its proxy.
-    fn evidence(&self, error: &Error, phase: Phase, waited: Duration) -> Evidence {
-        match &self.proxy {
-            Some(seen) => error.evidence(seen.reach.get(), phase, waited),
-            None => Evidence::Nothing,
+    /// How it stands with this wait. Asked anew each time that something is judged.
+    ///
+    /// Others can poll the work, so what is read here can be later than the wait. That can only
+    /// keep the next route from being tried: no step from an answer or a refusal leads back to
+    /// where one may be, see [`Reach`]. As evidence it is good only once nobody polls the work.
+    fn standing(&self, phase: Phase, waited: Duration) -> Standing {
+        let (reach, refused) = match &self.proxy {
+            Some(seen) => (seen.reach.get(), seen.refusal.lock().is_some()),
+            None => (Reach::Dialing, false),
+        };
+        Standing {
+            reach,
+            refused,
+            phase,
+            waited,
         }
     }
-    /// Tells the memory. The result is that of [`Evidence::Unanswered`].
+    /// Tells the memory, if there is a proxy to hold it against. The result is that of
+    /// [`Evidence::Unanswered`].
     fn hold_against(&self, evidence: Evidence, error: &Error) -> Option<Duration> {
         let seen = self.proxy.as_ref()?;
         let is_down = match evidence {
@@ -344,7 +353,7 @@ impl<'a> Search<'a> {
     fn failed(&mut self, i: usize, (error, phase, waited): Judged) {
         let now = self.now();
         let running = self.running.remove(i);
-        let evidence = running.evidence(&error, phase, waited);
+        let standing = running.standing(phase, waited);
         // It never came to anything of this route.
         if matches!(error, Error::Timeout { step, .. } if step == ConnectStep::Routes) {
             if self.decided.is_some() {
@@ -355,11 +364,7 @@ impl<'a> Search<'a> {
             return;
         }
         let (order, index) = (running.order, running.index);
-        let (reach, refusal) = match &running.proxy {
-            Some(seen) => (seen.reach.get(), seen.refusal.lock().take()),
-            None => (Reach::Dialing, None),
-        };
-        let last = !error.leaves_next(reach, refusal.is_some(), phase);
+        let last = !standing.leaves_next(&error);
         // They have had what they were due.
         let over = if last {
             let over = self.take_over(now, |_| true);
@@ -369,8 +374,10 @@ impl<'a> Search<'a> {
         } else {
             Vec::new()
         };
-        let unanswered = running.hold_against(evidence, &error);
-        let (Failure::Retry(error) | Failure::Final(error)) = error.fallback(reach, refusal, phase);
+        let unanswered = running.hold_against(standing.evidence(&error), &error);
+        let refusal = running.proxy.as_ref();
+        let refusal = refusal.and_then(|seen| seen.refusal.lock().take());
+        let error = told(error, refusal);
         // That the part of the time is over which there is after a verdict is worth less than
         // the verdict.
         let is_worth_more = self.decided.is_none() || !matches!(error, Error::Timeout { .. });
@@ -426,7 +433,7 @@ impl<'a> Search<'a> {
                 // If somebody does right now, something has happened there, and nobody can
                 // say yet that it was silence.
                 let evidence = if at_rest {
-                    running.evidence(&error, phase, waited)
+                    running.standing(phase, waited).evidence(&error)
                 } else {
                     Evidence::Nothing
                 };

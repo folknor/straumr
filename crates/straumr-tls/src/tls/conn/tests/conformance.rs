@@ -109,7 +109,7 @@ fn signature_lists_have_distinct_scopes() {
     );
     let twice = ProtocolFault::Extension(
         Message::CertificateRequest,
-        ExtensionType(0xff05),
+        ExtensionType::numbered(0xff05),
         ExtensionRule::Twice,
     );
     assert_eq!(

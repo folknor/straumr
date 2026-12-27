@@ -99,8 +99,6 @@ pub(crate) mod files {
     /// Shared by the settings files together, or applied to each host file.
     pub(crate) const BYTES: usize = 1 << 20;
 }
-#[cfg(target_os = "macos")]
-pub(crate) const CF_RUN_LOOP_SLICE: Duration = Duration::from_millis(50);
 /// Evaluations of a script by CFNetwork, one for each lookup under way. Each holds
 /// a thread, also when it was given up. Well above `LOOKUP_CAPACITY`, since every
 /// thread that calls the synchronous interface can have one too.

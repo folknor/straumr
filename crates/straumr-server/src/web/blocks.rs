@@ -13,10 +13,7 @@
 //!   does pass it on, so that the driver sees that the source is not silent.
 //!
 //! [`Owed`] tells all of them which piece that is.
-use super::{
-    drive::Runs,
-    reply::{Source, Streamed},
-};
+use super::{drive::Runs, stage::Running};
 use crate::{OutgoingBody, Response, UsageError, failure::Failed};
 use futures_lite::AsyncRead;
 use std::{future::poll_fn, io, num::NonZeroUsize, pin::Pin};
@@ -78,26 +75,21 @@ pub(super) enum Block {
     /// The source has ended well, and this is all there was left, or nothing.
     End(usize),
 }
-/// Reads the body of a reply that has been furnished, held to the length in its
-/// head. The source stays in the reply: whoever fails with it says why before its
-/// reader goes.
-pub(super) struct Blocks<'a> {
-    source: &'a mut Source,
-    /// The source was there in memory.
-    held: bool,
+/// Reads the body of a reply that has been started, held to the length in its
+/// head. The reader stays on the [`Stage`](super::stage::Stage): whoever fails with it
+/// says why before it goes.
+pub(super) struct Blocks<'a, I> {
+    source: &'a mut Running<I>,
     owed: Owed,
     ended: bool,
 }
-impl<'a> Blocks<'a> {
-    /// The body has been launched if it needs a worker. One with a length of zero
-    /// in its head was read to its end before that went out, and is not read again.
-    pub fn new(body: &'a mut Streamed, response: &Response) -> Self {
-        let held = matches!(body.source, Source::Held(_));
+impl<'a, I> Blocks<'a, I> {
+    /// A body with a length of zero in its head was read to its end before that went out,
+    /// and is not read again.
+    pub fn new(source: &'a mut Running<I>, response: &Response) -> Self {
         let owed = Owed::of(response);
-        body.join();
         Self {
-            source: &mut body.source,
-            held,
+            source,
             owed,
             ended: owed.is_done(),
         }
@@ -105,18 +97,22 @@ impl<'a> Blocks<'a> {
     /// Read into `buf`, which has room for a whole block whatever is still owed.
     /// A source has its time to be silent for the bytes, and once more for its end
     /// behind them. There is no going on after an error.
-    pub async fn next(&mut self, w: &mut impl Runs, buf: &mut [u8]) -> Result<Block, Failed> {
+    pub async fn next(
+        &mut self,
+        w: &mut impl Runs<Inline = I>,
+        buf: &mut [u8],
+    ) -> Result<Block, Failed> {
         debug_assert!(!buf.is_empty(), "a read of nothing looks like the end");
         if self.ended {
             return Ok(Block::End(0));
         }
-        let n = pull(w, self.source, self.held, buf).await?;
+        let n = pull(w, self.source, buf).await?;
         if let Some(some) = NonZeroUsize::new(n) {
             self.owed.take(n).map_err(Failed::application)?;
             if !self.owed.is_done() {
                 return Ok(Block::More(some));
             }
-            expect_eof(w, self.source, self.held).await?;
+            expect_eof(w, self.source).await?;
         } else {
             self.owed.finish().map_err(Failed::application)?;
         }
@@ -125,44 +121,43 @@ impl<'a> Blocks<'a> {
     }
 }
 
-/// Read a source that has been joined or launched, or a synchronous one on a
-/// driver that may block. One that was `held` in memory is never silent, but
-/// its filters may take longer than the connection has.
-async fn pull(
-    w: &mut impl Runs,
-    source: &mut Source,
-    held: bool,
+/// Read a body that has been started.
+async fn pull<W: Runs>(
+    w: &mut W,
+    source: &mut Running<W::Inline>,
     buf: &mut [u8],
 ) -> Result<usize, Failed> {
-    if held {
-        let reader = source.reader();
-        poll_fn(move |cx| {
-            w.alive()?;
-            let read = Pin::new(&mut *reader).poll_read(cx, buf);
-            read.map_err(Failed::application)
-        })
-        .await
-    } else {
-        w.source(source, buf).await
+    match source {
+        Running::Held(reader) => {
+            poll_fn(move |cx| {
+                w.alive()?;
+                let read = Pin::new(&mut *reader).poll_read(cx, buf);
+                read.map_err(Failed::application)
+            })
+            .await
+        }
+        Running::Reader(reader) => w.source(reader, buf).await,
+        Running::InPlace(_, reader) => loop {
+            match reader.read(buf) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => w.alive()?,
+                result => return result.map_err(Failed::application),
+            }
+        },
     }
 }
 /// The same for a source that has given all it may.
-pub(super) async fn expect_eof(
-    w: &mut impl Runs,
-    source: &mut Source,
-    held: bool,
+pub(super) async fn expect_eof<W: Runs>(
+    w: &mut W,
+    source: &mut Running<W::Inline>,
 ) -> Result<(), Failed> {
-    let extra = pull(w, source, held, &mut [0]).await?;
+    let extra = pull(w, source, &mut [0]).await?;
     Owed::NOTHING.check(extra).map_err(Failed::application)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        FinalStatus,
-        web::{Reply, ReplyBody, drive::BLOCK},
-    };
+    use crate::web::{Reader, drive::BLOCK};
     use futures_lite::future::block_on;
     use std::{
         collections::VecDeque,
@@ -187,9 +182,10 @@ mod tests {
     #[derive(Default)]
     struct Reads(Vec<usize>);
     impl Runs for Reads {
-        async fn source(&mut self, r: &mut Source, b: &mut [u8]) -> Result<usize, Failed> {
+        type Inline = std::convert::Infallible;
+        async fn source(&mut self, r: &mut Reader, b: &mut [u8]) -> Result<usize, Failed> {
             self.0.push(b.len());
-            let read = poll_fn(|cx| Pin::new(r.reader()).poll_read(cx, b)).await;
+            let read = poll_fn(|cx| Pin::new(&mut *r).poll_read(cx, b)).await;
             read.map_err(Failed::application)
         }
     }
@@ -247,12 +243,13 @@ mod tests {
             // That was seen to before the head went out.
             (Some(0), vec![], vec![Block::End(0)], None, vec![]),
         ] {
-            let source = Steps(steps.into());
-            let mut reply = Reply::stream(Response::new(FinalStatus::OK), length, source);
-            let ReplyBody::Stream(body) = &mut reply.body else {
-                panic!("it is a stream");
+            let response = Response::new(crate::FinalStatus::OK);
+            let response = match length {
+                Some(n) => response.content_length(n),
+                None => response.chunked(),
             };
-            let mut body = Blocks::new(body, &reply.response);
+            let mut source = Running::Reader(Reader::plain(Steps(steps.into())));
+            let mut body = Blocks::new(&mut source, &response);
             let mut runs = Reads::default();
             let mut next = || block_on(body.next(&mut runs, &mut [0; BLOCK]));
             for block in blocks {

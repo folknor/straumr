@@ -3,7 +3,7 @@
 //! The search for a prime starts at a random number and tries the odd numbers
 //! after it, as OpenSSL and BoringSSL do. How many were tried, and how often the
 //! search began anew, shows in the time it takes. What the Miller-Rabin test shows of a
-//! prime that is kept is said at [`miller_rabin_boxed`].
+//! prime that is kept is said at [`miller_rabin`].
 //!
 //! The searches for a prime, for a Miller-Rabin base and for a pair of primes are
 //! bounded, so that a source that is stuck does not keep them going for ever. One
@@ -11,9 +11,9 @@
 //! source: a predictable one gives a key like any other.
 
 use super::private_op::{raw_private_crt_blinded, salt_from};
-use super::{BoxedRsaPrivateKey, Error, RsaPolicy};
-use crate::bignum::inverse::inv_mod_ct_boxed;
-use crate::bignum::prime::{TrialDivision, miller_rabin_boxed};
+use super::{Error, RsaPolicy, RsaPrivateKey};
+use crate::bignum::inverse::invert_public_exponent;
+use crate::bignum::prime::{TrialDivision, miller_rabin};
 use crate::bignum::{BoxedUint, PublicExponent};
 use crate::ct::{Choice, ConstantTimeEq, ConstantTimeLess};
 use crate::rng::{CryptoRng, RngCore, RngError};
@@ -44,7 +44,7 @@ const WINDOWS: usize = 8;
 /// that more frequent.
 const PAIRS: usize = 512;
 
-impl BoxedRsaPrivateKey {
+impl RsaPrivateKey {
     /// Generates a new key with a modulus of exactly `bits` bits, from 2048 to
     /// 8192, and the public exponent 65537. The two
     /// primes have half the bits each, or one more in the first for an odd size.
@@ -60,11 +60,11 @@ impl BoxedRsaPrivateKey {
     /// * [`Error::Entropy`] if `rng` fails, or, as
     ///   [`RngError::RetryLimitExceeded`], if a search was given up. With a random
     ///   source that is too unlikely to happen.
-    /// * [`Error::InvalidKey`] if the finished key does not pass its check.
+    /// * [`Error::SelfCheck`] if the finished key does not pass its check.
     ///
     /// ```no_run
-    /// use straumr_crypto::{rng::OsRng, rsa::BoxedRsaPrivateKey};
-    /// let key = BoxedRsaPrivateKey::try_generate(3072, &mut OsRng)?;
+    /// use straumr_crypto::{rng::OsRng, rsa::RsaPrivateKey};
+    /// let key = RsaPrivateKey::try_generate(3072, &mut OsRng)?;
     /// # Ok::<_, straumr_crypto::rsa::Error>(())
     /// ```
     pub fn try_generate<R: RngCore + CryptoRng>(bits: usize, rng: &mut R) -> Result<Self, Error> {
@@ -84,7 +84,7 @@ pub(super) fn generate<R: RngCore + CryptoRng>(
     bits: usize,
     e: &BoxedUint,
     rng: &mut R,
-) -> Result<BoxedRsaPrivateKey, Error> {
+) -> Result<RsaPrivateKey, Error> {
     let one = BoxedUint::from_u64(1);
     let table = TrialDivision::new();
     // An odd size splits as ⌈bits/2⌉ + ⌊bits/2⌋. With the top two bits of
@@ -113,11 +113,11 @@ pub(super) fn generate<R: RngCore + CryptoRng>(
         let phi = p.sub(&one).mul(&q.sub(&one));
         // That `e` has no inverse shows in another pair being drawn, and the
         // primes it was about are gone.
-        let (d, invertible) = inv_mod_ct_boxed(e, &phi);
+        let (d, invertible) = invert_public_exponent(e, &phi);
         if invertible.declassify() {
             let mut n = p.mul(&q);
             n.declassify();
-            let key = BoxedRsaPrivateKey::from_factors(n, e.clone(), d, p, q, Vec::new())?;
+            let key = RsaPrivateKey::from_factors(n, e.clone(), d, p, q, Vec::new())?;
             check(&key, rng)?;
             return Ok(key);
         }
@@ -127,7 +127,7 @@ pub(super) fn generate<R: RngCore + CryptoRng>(
 
 /// One private operation on the CRT path alone. Signing goes on without that path if
 /// its result is wrong, so a signature would not tell that it does not work.
-fn check(key: &BoxedRsaPrivateKey, rng: &mut impl RngCore) -> Result<(), Error> {
+fn check(key: &RsaPrivateKey, rng: &mut impl RngCore) -> Result<(), Error> {
     let salt = salt_from(rng).map_err(Error::Entropy)?;
     let c = BoxedUint::from_u64(2);
     let m = raw_private_crt_blinded(key, 0, &salt, &c)?;
@@ -138,7 +138,7 @@ fn check(key: &BoxedRsaPrivateKey, rng: &mut impl RngCore) -> Result<(), Error> 
     if (m.ct_lt(&key.public.n) & back.ct_eq(&c)).declassify() {
         Ok(())
     } else {
-        Err(Error::InvalidKey)
+        Err(Error::SelfCheck)
     }
 }
 
@@ -162,7 +162,7 @@ pub(super) fn random_prime(
             let Some(candidate) = offset(&start, delta, bits) else {
                 break;
             };
-            if miller_rabin_boxed(&candidate, rng, ROUNDS)? {
+            if miller_rabin(&candidate, rng, ROUNDS)? {
                 return Ok(candidate);
             }
         }
@@ -201,7 +201,7 @@ fn offset(start: &[u64], delta: u64, bits: usize) -> Option<BoxedUint> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bignum::prime::is_prime_boxed;
+    use crate::bignum::prime::is_prime;
     use crate::hash::Sha256;
     use crate::rng::{HmacDrbg, OsRng};
 
@@ -248,15 +248,15 @@ mod tests {
 
     #[test]
     fn a_generated_key_signs_and_reads_back() {
-        let key = BoxedRsaPrivateKey::try_generate(2048, &mut OsRng).unwrap();
+        let key = RsaPrivateKey::try_generate(2048, &mut OsRng).unwrap();
         assert_eq!(key.modulus().bit_len(), 2048);
         assert_eq!(key.exponent(), &BoxedUint::from_u64(65537));
         let (p, q) = key.primes();
         for prime in [p, q] {
             assert_eq!(prime.bit_len(), 1024);
-            assert!(is_prime_boxed(prime, &mut OsRng, 8));
+            assert!(is_prime(prime, &mut OsRng, 8));
         }
-        let back = BoxedRsaPrivateKey::from_pkcs8_der(&key.to_pkcs8_der()).unwrap();
+        let back = RsaPrivateKey::from_pkcs8_der(&key.to_pkcs8_der()).unwrap();
         let signature = back.sign_pkcs1v15::<Sha256>(b"m").unwrap();
         key.public_key()
             .verify_pkcs1v15::<Sha256>(b"m", &signature)
@@ -268,7 +268,7 @@ mod tests {
         for bits in [0, 1024, 2047, 8193, usize::MAX] {
             let mut source = Source::new(0, Then::Fail);
             assert_eq!(
-                BoxedRsaPrivateKey::try_generate(bits, &mut source).err(),
+                RsaPrivateKey::try_generate(bits, &mut source).err(),
                 Some(Error::ModulusBits {
                     bits,
                     policy: GENERATED
@@ -285,7 +285,7 @@ mod tests {
         let expected = Some(Error::Entropy(RngError::Unavailable));
         for good in [0, 1, 15, 16, 40, 100] {
             let mut source = Source::new(good, Then::Fail);
-            let key = BoxedRsaPrivateKey::try_generate(2048, &mut source);
+            let key = RsaPrivateKey::try_generate(2048, &mut source);
             assert_eq!(key.err(), expected, "after {good}");
         }
     }
@@ -295,10 +295,10 @@ mod tests {
     #[test]
     fn a_key_is_checked_before_it_is_handed_out() {
         let mut whole = Source::new(usize::MAX, Then::Fail);
-        BoxedRsaPrivateKey::try_generate(2048, &mut whole).unwrap();
+        RsaPrivateKey::try_generate(2048, &mut whole).unwrap();
         assert_eq!(whole.asked.last(), Some(&16));
         let mut short = Source::new(whole.asked.len() - 1, Then::Fail);
-        let key = BoxedRsaPrivateKey::try_generate(2048, &mut short);
+        let key = RsaPrivateKey::try_generate(2048, &mut short);
         assert_eq!(key.err(), Some(Error::Entropy(RngError::Unavailable)));
         assert_eq!(short.asked, whole.asked);
     }
@@ -320,7 +320,7 @@ mod tests {
         let mut key = crate::test_util::rsa_test_key_a();
         check(&key, &mut OsRng).unwrap();
         key.crt.dp = BoxedUint::from_u64(0x1337);
-        assert_eq!(check(&key, &mut OsRng), Err(Error::InvalidKey));
+        assert_eq!(check(&key, &mut OsRng), Err(Error::SelfCheck));
     }
 
     #[test]
@@ -331,7 +331,7 @@ mod tests {
             let prime = random_prime(&mut rng, bits, &table).unwrap();
             assert_eq!(prime.bit_len(), bits);
             assert_eq!(prime.shr_bits(bits - 2), BoxedUint::from_u64(3));
-            assert!(is_prime_boxed(&prime, &mut rng, 40), "composite at {bits}");
+            assert!(is_prime(&prime, &mut rng, 40), "composite at {bits}");
         }
     }
 

@@ -1,7 +1,10 @@
 //! Every bound the TLS engines and drivers place on what a peer may send or
-//! make them hold. Each one is documented here, beside the relationships
-//! between them, which are checked at compile time. Nothing under `conn/`
-//! defines a `MAX_*` or `MIN_*` of its own (`brokkr.toml` checks).
+//! make them hold, and every number and time that they go by. Each one is documented here,
+//! beside the relationships between them, which are checked at compile time. In the rest of
+//! `tls/` and in `stream/` a constant that is a number or a time is part of a wire format
+//! (`brokkr.toml` checks). What a certificate may hold and what a path may cost is in
+//! `x509/limits.rs`. The number of certificates in a message follows from that and is
+//! `pki::MAX_CERTIFICATE_ENTRIES`.
 //!
 //! # A peer that sends nothing useful
 //!
@@ -24,8 +27,10 @@
 //! below the looser layer it backs up, and keep a real handshake well inside
 //! all of them.
 
+use super::crypto::AeadAlg;
 use super::{Error, TlsLimit};
 use core::ops::Sub;
+use core::time::Duration;
 
 /// The most of something, and the name that a refusal over it has. The two are joined here
 /// alone: a site asks one of the checks and passes on what it says. None of them counts
@@ -80,6 +85,24 @@ pub(crate) const fn write_key_records(max: u64) -> Bound<u64> {
     Bound::new(max, TlsLimit::WriteKeyRecords)
 }
 
+/// The most full-size records that one AES-GCM key may protect: 2^24.5 (RFC 8446 §5.5, and
+/// RFC 9325 §4.4 for TLS 1.2). It is counted in TLS records, so it is no fact about the cipher,
+/// whose own cap for a message is orders of magnitude above a record.
+pub(crate) const MAX_AES_GCM_WRITE_RECORDS: Bound<u64> = write_key_records(23_726_566);
+
+/// ChaCha20-Poly1305 has no limit below the sequence number, which wraps first (RFC 8446
+/// §5.5).
+pub(crate) const MAX_CHACHA20_WRITE_RECORDS: Bound<u64> = write_key_records(u64::MAX);
+
+/// Write-side record count at which the TLS 1.3 engines initiate a `KeyUpdate`.
+///
+/// This is a rekey *cadence*, the same for every suite, not a safety bound: that is
+/// [`AeadAlg::write_records_per_key`]. A `KeyUpdate` is cheap, so
+/// rotating well before it costs nothing. It is not derived from the
+/// ceiling, which would move ChaCha20-Poly1305's rotation out to sequence
+/// exhaustion.
+pub(crate) const KEY_UPDATE_SOFT_LIMIT: u64 = (1 << 23) - (1 << 16);
+
 /// Read-side ceiling on the record sequence number. RFC 8446 §5.5 bounds
 /// what a *sender* may protect under one key (it is the sender's plaintext
 /// the AES-GCM confidentiality bound protects, and the sender's job to
@@ -104,6 +127,21 @@ pub(crate) const MAX_PLAINTEXT_FRAGMENT: usize = 1 << 14;
 /// records: their expansion is at most 24 bytes (RFC 5288 §3), so the
 /// tighter cap costs nothing and rejects garbage sooner.
 pub(crate) const MAX_FRAGMENT: usize = MAX_PLAINTEXT_FRAGMENT + 256;
+
+/// The least `record_size_limit` that may be sent (RFC 8449 §4).
+pub(crate) const MIN_RECORD_SIZE_LIMIT: u16 = 64;
+
+/// The largest `record_size_limit` a TLS 1.3 endpoint may send: the 2^14
+/// plaintext ceiling plus the inner content-type byte (RFC 8449 §4).
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the assertion checks it at compile time"
+)]
+pub(crate) const MAX_RECORD_SIZE_LIMIT: u16 = {
+    let limit = MAX_PLAINTEXT_FRAGMENT + 1;
+    assert!(limit <= u16::MAX as usize);
+    limit as u16
+};
 
 /// Received transport bytes a driver allows without any application data
 /// coming out of them. Tickets and key updates cost the peer little and give
@@ -201,6 +239,14 @@ pub(crate) const MAX_ALPN_BYTES: usize = u16::MAX as usize - MAX_HRR_COOKIE_LEN.
 /// otherwise force ~10^8 comparisons per ClientHello).
 pub(crate) const MAX_EXTENSIONS: Bound<usize> = Bound::new(64, TlsLimit::Extensions);
 
+/// The least bytes a PSK binder may have, `PskBinderEntry<32..255>` (RFC 8446
+/// §4.2.11). Which length fits the hash of a PSK is for a server that uses one.
+pub(crate) const MIN_PSK_BINDER: usize = 32;
+
+/// The most of our own chain that a `Certificate` message can hold: a 24-bit length, less some
+/// room for what may be stapled. A peer may take far less.
+pub(crate) const MAX_OWN_CHAIN: usize = (1 << 24) - (1 << 17);
+
 /// What a TLS 1.3 server skips of the early data it declined before a record
 /// that cannot be opened is fatal again (RFC 8446 §4.2.10), counted in whole
 /// records with their headers. Our own servers issue no tickets, so a client
@@ -240,13 +286,54 @@ pub(crate) const DRIVER_WRITE_CHUNK: usize = MAX_PLAINTEXT_FRAGMENT;
 /// rest of the handshake may take must not depend on how long the signer took.
 pub(crate) const SIGNER_LISTEN_BYTES: usize = 512 * 1024;
 
-/// How long one readiness poll of an asynchronous driver's signer wait
-/// lasts before it looks again whether the handshake was dropped: the
-/// bound on how long a cancelled handshake keeps the waiting thread and
-/// its descriptor.
-#[cfg(any(feature = "tokio", feature = "futures-io"))]
-pub(crate) const SIGNER_WAIT_SLICE: core::time::Duration = core::time::Duration::from_millis(50);
+/// How long a driver first waits before it asks again a signer that has no readiness to wait
+/// for. The wait doubles each time.
+pub(crate) const SIGNER_FIRST_PAUSE: Duration = Duration::from_micros(50);
 
+/// The longest of these waits.
+pub(crate) const SIGNER_LONGEST_PAUSE: Duration = Duration::from_millis(10);
+
+/// The threads of the process that may be at work for verifiers that block, waited for or
+/// not. It bounds the damage if every check hangs at the same moment and all the
+/// handshakes are given up together. It is not to be met in good times, since whoever comes
+/// next is refused and does not queue: a verifier that makes a handshake of its own would
+/// wait for a place that only it can free.
+#[cfg(any(feature = "tokio", feature = "futures-io"))]
+pub(crate) const VERIFIER_THREADS: usize = 1024;
+
+/// With this many of them at work for handshakes that were given up, no other begins, which
+/// ends a row of attempts much sooner. More can come of those that have begun, up to
+/// [`VERIFIER_THREADS`].
+#[cfg(any(feature = "tokio", feature = "futures-io"))]
+pub(crate) const ABANDONED_VERIFIER_THREADS: usize = 64;
+
+/// After a refusal for one of these two limits that was told, how long the next ones are
+/// only counted.
+#[cfg(any(feature = "tokio", feature = "futures-io"))]
+pub(crate) const VERIFIER_REFUSALS_QUIET: Duration = Duration::from_secs(60);
+
+/// How long a thread that has verified a peer or waited for a signer stays for more work
+/// before it ends.
+#[cfg(any(feature = "tokio", feature = "futures-io"))]
+pub(crate) const IDLE_THREAD: Duration = Duration::from_secs(5);
+
+// An update comes before the key is used up, whatever the suite, and not before every record.
+const _: () = {
+    let mut suites = [
+        AeadAlg::Aes128Gcm,
+        AeadAlg::Aes256Gcm,
+        AeadAlg::ChaCha20Poly1305,
+    ]
+    .as_slice();
+    while let [aead, rest @ ..] = suites {
+        assert!(0 < KEY_UPDATE_SOFT_LIMIT);
+        assert!(KEY_UPDATE_SOFT_LIMIT < aead.write_records_per_key().max());
+        suites = rest;
+    }
+};
+// Checks that nobody waits for are refused before all the threads are taken by them.
+#[cfg(any(feature = "tokio", feature = "futures-io"))]
+const _: () = assert!(ABANDONED_VERIFIER_THREADS < VERIFIER_THREADS);
 // A whole handshake flight (several messages, each up to the reassembly cap)
 // fits inside the driver's quiet budget.
 const _: () = assert!(MAX_QUIET_BYTES.max() >= 4 * MAX_HANDSHAKE_REASSEMBLY.max());

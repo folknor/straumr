@@ -12,7 +12,7 @@ pub fn known<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
         crate::der::PemError,
         crate::der::pkcs8::pbes2::Error,
         crate::ec::Error,
-        crate::ec::x25519::X25519Error,
+        crate::ec::X25519Error,
         crate::kdf::HkdfError,
         crate::kdf::Pbkdf2Error,
         crate::keys::PrivateKeyError,

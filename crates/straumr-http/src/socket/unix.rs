@@ -126,7 +126,7 @@ mod tests {
         future::{block_on, poll_fn, poll_once, zip},
     };
     use straumr_test_support::{patience, watched};
-    use straumr_time::sockets::SAMPLE;
+    use straumr_time::SAMPLE;
 
     /// With no room left.
     async fn full() -> (AsyncIoUnixStream, Async<UnixStream>, usize) {

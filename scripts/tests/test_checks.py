@@ -1,7 +1,7 @@
 """Exercise script rejection paths without invoking Cargo or killing real processes."""
 
 from contextlib import redirect_stdout
-from io import StringIO
+from io import BytesIO, StringIO
 from pathlib import Path
 import subprocess
 import sys
@@ -19,6 +19,12 @@ import ci_required_tests as required
 from check_vectors import crypto
 import vectors
 from fuzz import run_all as fuzz
+
+
+def scratch():
+    directory = release.ROOT / "target"
+    directory.mkdir(exist_ok=True)
+    return directory
 
 
 class Checks(unittest.TestCase):
@@ -76,13 +82,53 @@ class Checks(unittest.TestCase):
             ])
 
     def test_release_renamed_sibling(self):
-        spec = {"package": "app", "path": "app", "version": "1"}
-        config = {"package": {"version": "1"}, "dependencies": {"alias": spec}}
+        spec = {"package": "app", "path": "app", "version": "=0.1.2"}
+        config = {"package": {"version": "0.1.2"}, "dependencies": {"alias": spec}}
         members = {"app": {"manifest_path": str(release.ROOT / "app/Cargo.toml")}}
         self.assertEqual(list(release.check_workspace(config, {}, members, {})), [])
-        spec["version"] = "2"
-        self.assertEqual(list(release.check_workspace(config, {}, members, {})),
-                         ["workspace: alias must name the path and version 1 of app"])
+        for version in ("0.1.2", "^0.1.2", "=0.1", "=0.1.1", None):
+            spec["version"] = version
+            with self.subTest(version=version):
+                self.assertEqual(list(release.check_workspace(config, {}, members, {})),
+                                 ["workspace: alias must name the path and version =0.1.2 of app"])
+
+    def test_release_siblings_are_exact_for_cargo_too(self):
+        spec = {"path": "app", "version": "=0.1.2"}
+        config = {"package": {"version": "0.1.2"}, "dependencies": {"app": spec}}
+        dep = dict(name="app", path="app", kind=None, source=None)
+        app = dict(version="0.1.2", dependencies=[dep], manifest_path=str(release.ROOT / "app/Cargo.toml"))
+        for req, wrong in (("=0.1.2", 0), ("^0.1.2", 1), ("=0.1", 1), ("=0.1.1", 1)):
+            dep["req"] = req
+            with self.subTest(req=req):
+                errors = list(release.check_workspace(config, {"app": app}, {"app": app}, {("app", "0.1.2"): set()}))
+                self.assertEqual(errors, [f"app: expected a path and =0.1.2 for app, got {req}"] * wrong)
+
+    def test_release_siblings_are_exact_in_the_archive(self):
+        packages = {"app": {"publish": None}, "peer": {"publish": None}}
+        pkg = dict(name="app", version="0.1.2", manifest_path=str(release.ROOT / "crates/app/Cargo.toml"))
+        for table in ("[dependencies]", "[dev-dependencies]", "[target.'cfg(unix)'.dependencies]"):
+            section = "dev-dependencies" if "dev" in table else "dependencies"
+            for version, wrong in (("=0.1.2", 0), ("0.1.2", 1), ("^0.1.2", 1), ("=0.1", 1), ("=0.1.1", 1)):
+                files = {
+                    ".cargo_vcs_info.json": '{"git": {"sha1": "abc"}, "path_in_vcs": "crates/app"}',
+                    "Cargo.lock": "package = []",
+                    "Cargo.toml": '[package]\nname = "app"\nversion = "0.1.2"\n'
+                                  f'{table}\nalias = {{ package = "peer", version = "{version}" }}\n',
+                }
+                with self.subTest(table=table, version=version), \
+                        tempfile.TemporaryDirectory(dir=scratch()) as name, \
+                        patch.object(release, "GENERATED", set()), \
+                        patch.object(release, "check_files", return_value=[]), \
+                        patch.object(release, "check_metadata", return_value=[]), \
+                        patch.object(release, "check_lock", return_value=[]):
+                    path = Path(name) / "app-0.1.2.crate"
+                    with release.tarfile.open(path, "w:gz") as archive:
+                        for file, content in files.items():
+                            entry = release.tarfile.TarInfo(f"app-0.1.2/{file}")
+                            entry.size = len(content)
+                            archive.addfile(entry, BytesIO(content.encode()))
+                    errors = list(release.check_package(pkg, path, packages, {}, {}, "abc"))
+                    self.assertEqual(errors, [f"app: {section} wants peer {version}, expected =0.1.2"] * wrong)
 
     def test_junit_requires_one_clean_pass(self):
         case = '<testcase classname="app" name="peer">{}</testcase>'
@@ -181,9 +227,7 @@ class Checks(unittest.TestCase):
 
     def test_fuzz_runs_are_logged_and_skipped(self):
         """With a repository of its own, and with a program in the place of brokkr."""
-        scratch = fuzz.ROOT / "target"
-        scratch.mkdir(exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=scratch) as name, patch.object(fuzz, "ROOT", Path(name)), \
+        with tempfile.TemporaryDirectory(dir=scratch()) as name, patch.object(fuzz, "ROOT", Path(name)), \
                 patch.dict(fuzz.os.environ, GIT_CONFIG_GLOBAL=fuzz.os.devnull, GIT_CONFIG_NOSYSTEM="1"), \
                 redirect_stdout(StringIO()) as printed:
             root = Path(name)

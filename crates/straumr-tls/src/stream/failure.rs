@@ -31,7 +31,10 @@ impl fmt::Debug for TransportError {
     }
 }
 
-impl core::error::Error for TransportError {
+impl core::error::Error for TransportError
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         Some(&*self.0)
     }
@@ -48,7 +51,7 @@ impl fmt::Display for Panicked {
     }
 }
 
-impl core::error::Error for Panicked {}
+impl core::error::Error for Panicked where Self: Send + Sync + 'static {}
 
 /// The payloads of this module, for [`crate::known`].
 pub(crate) fn known<'a>(error: &'a (dyn core::error::Error + 'static)) -> Option<Known<'a>> {
@@ -150,8 +153,9 @@ pub(super) fn unmistaken(error: io::Error) -> io::Error {
 pub(super) struct Latch(Option<Failure>);
 
 impl Latch {
-    fn set(&mut self, failure: Failure) {
-        self.0.get_or_insert(failure);
+    /// Gives the first one.
+    fn set(&mut self, failure: Failure) -> &Failure {
+        self.0.get_or_insert(failure)
     }
     pub(super) fn is_set(&self) -> bool {
         self.0.is_some()
@@ -171,15 +175,19 @@ impl Latch {
 }
 
 impl<S> TlsStream<S> {
-    /// No more input is taken in. The first failure stays.
-    pub(super) fn end_input(&mut self, failure: Failure) {
-        self.input.set(failure);
+    /// No more input is taken in. The first failure stays, and is what this gives and every
+    /// later operation repeats.
+    pub(super) fn end_input(&mut self, failure: Failure) -> io::Error {
+        let error = self.input.set(failure).error();
         self.forget_if_over();
+        error
     }
-    /// The caller can send no more. The first failure stays.
-    pub(super) fn end_output(&mut self, failure: Failure) {
-        self.output.set(failure);
+    /// The caller can send no more. The first failure stays, and is what this gives and every
+    /// later operation repeats.
+    pub(super) fn end_output(&mut self, failure: Failure) -> io::Error {
+        let error = self.output.set(failure).error();
         self.forget_if_over();
+        error
     }
     /// After a panic the transport is not used again in either direction. An end that
     /// the peer had already said needs no more input, and is still reached behind the data

@@ -10,7 +10,9 @@ type Row = (String, String);
 const DOCUMENT: &str = include_str!("../../../../docs/timeouts-and-errors.md");
 
 fn time(time: Duration) -> String {
-    if time.subsec_nanos() == 0 {
+    if time == Duration::MAX {
+        "off".to_owned()
+    } else if time.subsec_nanos() == 0 {
         format!("{} s", time.as_secs())
     } else {
         format!("{} ms", time.as_millis())
@@ -63,7 +65,7 @@ fn actual() -> Vec<Row> {
         scheme_policy,
         wire_limit,
         decode,
-        body_limit,
+        decoded_limit,
         user_agent,
     } = Config::default();
     let ClientLimits {
@@ -106,14 +108,16 @@ fn actual() -> Vec<Row> {
         SchemePolicy::HttpsOnly => "HTTPS",
         SchemePolicy::HttpsOrLoopback => "HTTPS or loopback",
     };
-    let off = || "off".to_owned();
-    let idle_pool = idle_pool.map_or_else(off, |pool| {
-        format!(
-            "{}, up to {} idle connections per host",
-            time(pool.timeout.get()),
-            pool.max_per_host
-        )
-    });
+    let idle_pool = idle_pool.map_or_else(
+        || "no reuse".to_owned(),
+        |pool| {
+            format!(
+                "{}, up to {} idle connections per host",
+                time(pool.timeout.get()),
+                pool.max_per_host
+            )
+        },
+    );
     let per_host = max_connections_per_host;
     [
         ("limits", "`ClientLimits::default()`".to_owned()),
@@ -122,17 +126,14 @@ fn actual() -> Vec<Row> {
             "system clock for blocking, current runtime clock for Tokio".to_owned(),
         ),
         ("protocol", protocol.to_owned()),
-        ("connect_timeout", time(connect_timeout)),
+        ("connect_timeout", time(connect_timeout.get())),
         ("head_timeout", time(head_timeout)),
         ("idle_timeout", time(idle_timeout)),
         ("total_timeout", time(total_timeout)),
         ("continue_timeout", time(continue_timeout)),
-        ("tcp_keepalive", tcp_keepalive.map_or_else(off, time)),
-        (
-            "ping_interval",
-            ping_interval.map_or_else(off, |interval| time(interval.get())),
-        ),
-        ("ping_timeout", time(ping_timeout)),
+        ("tcp_keepalive", time(tcp_keepalive)),
+        ("ping_interval", time(ping_interval.get())),
+        ("ping_timeout", time(ping_timeout.get())),
         ("idle_pool", idle_pool),
         (
             "max_connections_per_host",
@@ -149,7 +150,7 @@ fn actual() -> Vec<Row> {
             "decode",
             if decode { "enabled" } else { "disabled" }.to_owned(),
         ),
-        ("body_limit", bytes(body_limit)),
+        ("decoded_limit", bytes(decoded_limit.0)),
         ("user_agent", "none".to_owned()),
         ("limits.origins", count(origins as u64)),
         ("limits.request_fields", count(request_fields as u64)),

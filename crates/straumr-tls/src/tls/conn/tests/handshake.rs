@@ -375,7 +375,7 @@ fn tls12_client_refuses_a_second_certificate_request() {
     );
     let cert = Certificate::rsa_server_cert(&key, &name, &validity, "loopback.example");
     let der = cert.to_der().to_vec();
-    let boxed = BoxedRsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
+    let boxed = RsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
     let server_config = ServerConfig12::with_rsa(alloc::vec![der.clone()], boxed);
     let mut roots = RootCertStore::new();
     roots.add_der(der).unwrap();

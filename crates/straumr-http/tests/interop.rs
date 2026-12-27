@@ -172,7 +172,7 @@ fn interop_pool_race_keepalive() {
     };
     let p = Peer::new(&node, Protocol::Http2);
     let c = BlockingClient::new(Config {
-        ping_interval: straumr_http::NonZeroDuration::new(Duration::from_millis(30)),
+        ping_interval: NonZeroDuration::new(Duration::from_millis(30)).unwrap(),
         ..p.config()
     });
     let barrier = std::sync::Barrier::new(8);
@@ -355,7 +355,7 @@ fn interop_curl_and_node() {
 fn interop_node_https() {
     use std::{io::Write, sync::Arc};
     use straumr_crypto::{
-        ec::{BoxedEcdsaPrivateKey, CurveId},
+        ec::{CurveId, EcdsaPrivateKey},
         rng::OsRng,
     };
     use straumr_tls::{
@@ -365,7 +365,7 @@ fn interop_node_https() {
     let Some(node) = straumr_test_support::test_peer("node") else {
         return;
     };
-    let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
+    let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
     let cert = Certificate::self_signed_general(
         &CertSigner::Ecdsa(&key),
         &DistinguishedName::common_name("localhost"),

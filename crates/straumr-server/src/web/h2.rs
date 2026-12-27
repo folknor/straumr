@@ -9,7 +9,7 @@ mod tests;
 
 use super::{
     App, Body, Config, ContextInfo, OnDisconnect, Refusal, Request, Threads, Whose,
-    drive::{Cut, Runs, Wire},
+    drive::{Cut, Wire},
 };
 use crate::{
     BodyError, BodyFraming, Cancelled, FailureCause, Http2Error, InvalidLimit, Method, PeerError,
@@ -32,7 +32,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
     task::{Context, Poll, Waker},
-    time::{Duration, Instant},
+    time::Instant,
 };
 use straumr_base::panics::discard;
 use straumr_http_core::{
@@ -78,12 +78,7 @@ pub struct Http2 {
     adaptive_window: bool,
     /// Also speak HTTP/2 with a client that begins with that, without having
     /// asked. This is for connections whose encryption the server knows nothing
-    /// of: cleartext, or a stream from the hook of a
-    #[cfg_attr(
-        feature = "tokio",
-        doc = "[`tcp_with`](super::runtime::Server::tcp_with)."
-    )]
-    #[cfg_attr(not(feature = "tokio"), doc = "`tcp_with`.")]
+    /// of: cleartext, or a stream from the hook of a `tcp_with`.
     /// On those of its own TLS listeners the handshake decides.
     ///
     /// Off by default. To turn it on is to vouch for whoever is at the other end,
@@ -272,21 +267,31 @@ const KEPT: usize = 1024 * 1024;
 /// How often one poll of the connection goes round before others get a turn.
 const ROUNDS: usize = 32;
 
-/// The connection as something to poll. Each call leaves word for `cx`, if it is
-/// not ready.
-pub(super) trait Link {
+/// The place of a connection, which the work on its requests keeps for as long as it goes on,
+/// with a socket or without. Each call leaves word for `cx`, if it is not ready.
+pub(super) trait Stay {
+    /// See [`Runs::alive`].
+    fn alive(&self) -> Result<(), Cancelled>;
+    fn phase(&mut self, phase: Phase);
+    /// There is nothing to do until whatever was not ready is, or until `end`.
+    /// Ready at that time, or some time before it. Asked only for a wait that begins then.
+    fn poll_wait(&mut self, cx: &mut Context<'_>, end: Deadline) -> Poll<()>;
+    /// The server stops. Not asked again after that.
+    fn poll_stop(&mut self, cx: &mut Context<'_>) -> Poll<()>;
+}
+/// The connection as something to poll, while it has its socket.
+pub(super) trait Link: Stay {
     type Wire: Wire;
+    /// What there is without the socket.
+    type Left: Stay;
     fn wire(&mut self) -> &mut Self::Wire;
+    /// A turn begins. Whatever was not ready is tried again in it, or is not wanted any more.
+    fn begin(&mut self) {}
     /// Zero is the end of the peer's input.
     fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>>;
     /// Called again with the same bytes, and maybe more behind them.
     fn poll_write(&mut self, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>>;
     fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
-    /// There is nothing to do until whatever was not ready is, or until `end`.
-    /// Ready at that time, or some time before it.
-    fn poll_wait(&mut self, cx: &mut Context<'_>, end: Deadline) -> Poll<()>;
-    /// The server stops. Not asked again after that.
-    fn poll_stop(&mut self, cx: &mut Context<'_>) -> Poll<()>;
     /// The connection has to make room. Not asked again after that.
     fn poll_evicted(&mut self, cx: &mut Context<'_>) -> Poll<()>;
     /// Tell why the connection has ended, now that it has: work on its requests
@@ -299,8 +304,8 @@ pub(super) trait Link {
     /// one again. For a driver whose own timer can do that before the connection
     /// hears of it.
     fn excuse(&mut self, _excused: bool) {}
-    /// Let go of the socket. Only the place of the connection is still needed.
-    fn release(&mut self);
+    /// Let go of the socket.
+    fn release(self) -> Self::Left;
     /// If requests are to run as tasks of their own.
     #[cfg(feature = "tokio")]
     fn shared(&self) -> Option<Shared> {
@@ -332,7 +337,7 @@ pub(crate) struct Start<'a> {
 }
 
 /// Serve the connection to its end, which includes the goodbye.
-pub(super) async fn serve<L: Link>(link: &mut L, start: Start<'_>) -> Result<(), Failed> {
+pub(super) async fn serve<L: Link>(mut link: L, start: Start<'_>) -> Result<(), Failed> {
     let mut conn = Conn::new(start);
     conn.cut = link.wire().cut();
     #[cfg(feature = "tokio")]
@@ -343,7 +348,7 @@ pub(super) async fn serve<L: Link>(link: &mut L, start: Start<'_>) -> Result<(),
         result,
         close,
         excused,
-    } = std::future::poll_fn(|cx| conn.poll(cx, |conn, cx| conn.turn(link, cx))).await;
+    } = std::future::poll_fn(|cx| conn.poll(&mut link, cx, Conn::turn)).await;
     let failed = result.is_err();
     let mut ended = result.or_else(|failed| link.report(failed));
     if !failed {
@@ -359,9 +364,9 @@ pub(super) async fn serve<L: Link>(link: &mut L, start: Start<'_>) -> Result<(),
         }
     }
     // Whatever still runs has no connection any more, but the place of one.
-    link.release();
-    link.wire().phase(Phase::Linger);
-    std::future::poll_fn(|cx| conn.poll(cx, |conn, cx| conn.outlive(link, cx))).await;
+    let mut left = link.release();
+    left.phase(Phase::Linger);
+    std::future::poll_fn(|cx| conn.poll(&mut left, cx, Conn::outlive)).await;
     ended
 }
 
@@ -383,7 +388,8 @@ struct Over {
 }
 enum Turn<T> {
     Again,
-    Wait,
+    /// Nothing moves until then. Whoever has called decides if that is waited for.
+    Wait(Deadline),
     Over(T),
 }
 
@@ -642,16 +648,22 @@ impl<'a> Conn<'a> {
     fn now(&self) -> Instant {
         self.cfg.transport.clocks.now()
     }
-    /// Go on for as long as anything moves, but not for ever.
-    fn poll<T>(
+    /// Go on for as long as anything moves, but not for ever. This alone waits, so that
+    /// nothing is left behind by a wait that never came.
+    fn poll<L: Stay, T>(
         &mut self,
+        link: &mut L,
         cx: &mut Context<'_>,
-        mut turn: impl FnMut(&mut Self, &mut Context<'_>) -> Turn<T>,
+        mut turn: impl FnMut(&mut Self, &mut L, &mut Context<'_>) -> Turn<T>,
     ) -> Poll<T> {
         for _ in 0..ROUNDS {
-            match turn(self, cx) {
+            match turn(self, link, cx) {
                 Turn::Again => {}
-                Turn::Wait => return Poll::Pending,
+                Turn::Wait(end) => {
+                    if link.poll_wait(cx, end).is_pending() {
+                        return Poll::Pending;
+                    }
+                }
                 Turn::Over(over) => return Poll::Ready(over),
             }
         }
@@ -660,7 +672,8 @@ impl<'a> Conn<'a> {
     }
 
     fn turn<L: Link>(&mut self, link: &mut L, cx: &mut Context<'_>) -> Turn<Over> {
-        if let Err(over) = link.wire().alive() {
+        link.begin();
+        if let Err(over) = link.alive() {
             // The time for all of it is up, whatever the policy.
             self.cfg.on_disconnect = OnDisconnect::EndRequest;
             let phase = self.phase();
@@ -672,10 +685,7 @@ impl<'a> Conn<'a> {
             self.evicted = true;
             self.dismiss(self.now());
         }
-        if !self.stopped && link.poll_stop(cx).is_ready() {
-            self.stopped = true;
-            self.drain();
-        }
+        self.hear_stop(link, cx);
         // A read and its timer may become ready together. Check before
         // dispatch, while the previous field block is still identifiable.
         if self.last.is_none() && !self.input.is_empty() {
@@ -690,7 +700,7 @@ impl<'a> Conn<'a> {
             // Nobody takes what is left of it after that.
             moved = !self.input.is_empty();
             moved |= self.hear(cx);
-            if let Err(error) = self.digest(link) {
+            if let Err(error) = self.digest(link, cx) {
                 self.finish(Err(Http2Error::Connection(error).into()));
             }
             // Another read can follow without a call to settle.
@@ -749,12 +759,19 @@ impl<'a> Conn<'a> {
         if moved && self.round != 0 {
             return Turn::Again;
         }
-        match self.settle(link, cx) {
-            Turn::Wait if moved => Turn::Again,
+        match self.settle(link) {
+            Turn::Wait(_) if moved => Turn::Again,
             turn => turn,
         }
     }
 
+    /// Look if the server stops. From then on no more requests are taken.
+    fn hear_stop<L: Link>(&mut self, link: &mut L, cx: &mut Context<'_>) {
+        if !self.stopped && link.poll_stop(cx).is_ready() {
+            self.stopped = true;
+            self.drain();
+        }
+    }
     /// See what the requests have to say.
     fn hear(&mut self, cx: &Context<'_>) -> bool {
         let rung = self.bell.answer(cx);
@@ -813,7 +830,7 @@ impl<'a> Conn<'a> {
     }
 
     /// Hand the engine what was read, and deal with what it makes of that.
-    fn digest<L: Link>(&mut self, link: &mut L) -> Result<(), ConnError> {
+    fn digest<L: Link>(&mut self, link: &mut L, cx: &mut Context<'_>) -> Result<(), ConnError> {
         let mut input = std::mem::take(&mut self.input);
         let mut fed = 0;
         let now = self.adaptive_window.then(|| self.now());
@@ -830,10 +847,13 @@ impl<'a> Conn<'a> {
                         request,
                         priority,
                         end_stream,
-                    } => match request.map(|request| request.head) {
-                        Ok(head) => self.request(link, stream, head, priority, end_stream),
-                        Err(head) => self.oversized(link, stream, &head, priority, end_stream),
-                    },
+                    } => {
+                        let on = (&mut *link, &mut *cx);
+                        match request.map(|request| request.head) {
+                            Ok(head) => self.request(on, stream, head, priority, end_stream),
+                            Err(head) => self.oversized(on, stream, &head, priority, end_stream),
+                        }
+                    }
                     Event::Data {
                         stream,
                         data,
@@ -894,8 +914,17 @@ impl<'a> Conn<'a> {
     /// Take a request in, or refuse it. That is before the application has seen
     /// it, so the client can try again elsewhere. It comes before everything else
     /// about the request, so that a server that stops is not kept by an answer.
-    fn admit<L: Link>(&mut self, link: &mut L, stream: StreamId, phase: Phase) -> Room {
+    ///
+    /// Each request looks for the stop itself. It can have come since the turn began, and
+    /// what the application still gets after that it could not have on HTTP/1.1.
+    fn admit<L: Link>(
+        &mut self,
+        (link, cx): (&mut L, &mut Context<'_>),
+        stream: StreamId,
+        phase: Phase,
+    ) -> Room {
         self.shrunk = false;
+        self.hear_stop(link, cx);
         let room = if self.draining {
             Room::Gone
         } else if self.places() >= self.max_streams {
@@ -907,8 +936,10 @@ impl<'a> Conn<'a> {
             self.served = true;
             return Room::Yes;
         } else {
-            // The next turn hears whether the server stops or somebody else has
+            // The stop may have come since. It has to be known before the rest of this turn
+            // finds that the time for a head is up. The next one hears if somebody else has
             // the place.
+            self.hear_stop(link, cx);
             Room::Gone
         };
         self.engine.reset(stream, ErrorCode::REFUSED_STREAM);
@@ -930,7 +961,7 @@ impl<'a> Conn<'a> {
 
     fn request<L: Link>(
         &mut self,
-        link: &mut L,
+        on: (&mut L, &mut Context<'_>),
         stream: StreamId,
         head: OwnedRequestHead,
         priority: PriorityParams,
@@ -944,7 +975,7 @@ impl<'a> Conn<'a> {
         } else {
             Phase::Handler
         };
-        let Room::Yes = self.admit(link, stream, phase) else {
+        let Room::Yes = self.admit(on, stream, phase) else {
             return;
         };
         let mut known = self.track(stream, framing, priority, complete);
@@ -974,13 +1005,13 @@ impl<'a> Conn<'a> {
     /// that. HTTP/1.1 tells of such a head also where it is not answered any more.
     fn oversized<L: Link>(
         &mut self,
-        link: &mut L,
+        on: (&mut L, &mut Context<'_>),
         stream: StreamId,
         head: &OversizedHead,
         priority: PriorityParams,
         complete: bool,
     ) {
-        let room = self.admit(link, stream, Phase::Response);
+        let room = self.admit(on, stream, Phase::Response);
         if !matches!(room, Room::Full) {
             let reason = Http2Error::Request(head.reason());
             self.whose.failure(Phase::Head, reason.into());
@@ -1013,7 +1044,7 @@ impl<'a> Conn<'a> {
     ) -> Stream<'a> {
         let cfg = &self.cfg;
         let clock = cfg.transport.clocks.clock();
-        let total = cfg.budget(cfg.upload_total.unwrap_or(Duration::MAX));
+        let total = cfg.budget(cfg.upload_total);
         let state = Arc::new(UploadState::duplex(framing, total, clock));
         let mail = Mail::new(
             stream.value(),
@@ -1260,7 +1291,7 @@ impl<'a> Conn<'a> {
     /// Nothing moves, or much has. See whether that is all, and how long it may last. Output has been tried
     /// before this: a wait whose time is up, but which is over by now, is not held against the
     /// client. The connection may have been busy with the work of another request all along.
-    fn settle<L: Link>(&mut self, link: &mut L, cx: &mut Context<'_>) -> Turn<Over> {
+    fn settle<L: Link>(&mut self, link: &mut L) -> Turn<Over> {
         let now = self.now();
         let silent = self.engine.output().is_empty() && self.flushed;
         let room = self.engine.connection_send_window() > 0;
@@ -1313,7 +1344,7 @@ impl<'a> Conn<'a> {
         if self.last.is_some() {
             let excused = self.excused(link);
             link.excuse(excused);
-            return self.wait(link, cx, end);
+            return Turn::Wait(end);
         }
 
         let open = self.streams.values().any(|stream| stream.open);
@@ -1352,7 +1383,7 @@ impl<'a> Conn<'a> {
         }
         let excused = self.excused(link);
         link.excuse(excused);
-        self.wait(link, cx, end)
+        Turn::Wait(end)
     }
     fn reply_pending(&self) -> bool {
         self.written < self.owed || self.buffered_reply
@@ -1478,13 +1509,6 @@ impl<'a> Conn<'a> {
         self.whose
             .failure(Phase::Head, HeadFailure::Timeout.failed());
     }
-    fn wait<T, L: Link>(&self, link: &mut L, cx: &mut Context<'_>, end: Deadline) -> Turn<T> {
-        match link.poll_wait(cx, end) {
-            Poll::Ready(()) => Turn::Again,
-            Poll::Pending => Turn::Wait,
-        }
-    }
-
     /// The client takes none of a reply. Its other requests go on.
     fn give_up(&mut self, number: u32) {
         let failed = if self.eof {
@@ -1657,8 +1681,8 @@ impl<'a> Conn<'a> {
     }
 
     /// Wait for the work that goes on without its client.
-    fn outlive<L: Link>(&mut self, link: &mut L, cx: &mut Context<'_>) -> Turn<()> {
-        if let Err(over) = link.wire().alive() {
+    fn outlive<L: Stay>(&mut self, link: &mut L, cx: &mut Context<'_>) -> Turn<()> {
+        if let Err(over) = link.alive() {
             self.clear(over);
         }
         if self.streams.is_empty() {
@@ -1677,7 +1701,7 @@ impl<'a> Conn<'a> {
             }
             end = end.min(stream.until);
         }
-        self.wait(link, cx, end)
+        Turn::Wait(end)
     }
 }
 

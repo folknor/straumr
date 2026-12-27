@@ -58,41 +58,6 @@ and for numeric literals in `Config::new`.
 
 Bench: N/A
 
-## HTTP-013 - The resets and connection ends of HTTP/2 have no event of their own
-
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-Continuation flood, an oversized header block, control flood and output backlog end a connection
-as abuse (`is_abuse`). The core says it only in the returned error, which is right
-for a sans-IO core as long as the drivers report it. The client maps the oversized block to
-`LimitKind::ResponseHeaderList` and the others to `ErrorKind::Protocol`.
-
-A connection whose reset budget is used up is no such error: `Event::ResetsSpent`
-tells of it, and the web server tells its listener. The client retires the
-connection with `HttpRetirement::Failure` and no `HttpFailure`, although its other
-requests can still end well. A reason of its own in `straumr-diagnostics` would say
-what happened.
-
-Bench: N/A
-
-## HTTP-026 - Two invariants of the HTTP core rest on order
-
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-Nothing with a lock or a suspension is in this crate. Two invariants rest on order:
-
-- `Connection::poll` relies on "a step that lends a part of the connection queues
-  no event", with a `debug_assert`. `Step` and `Queued` are two types, so half of
-  it is structural.
-- `Response` keeps `upgrade: bool` beside the `connection` and `upgrade` fields in
-  its block. `without_header` has to clear both fields and the flag, and
-  `h2::conn::ResponseHead::new` filters the fields out by name, trusting that "the
-  two only come from the builders". An `Option<Protocols>` in place of the flag and
-  the two fields would make the pair one thing; `header_fields()` would then have to
-  yield them.
-
-Bench: N/A
-
 ## HTTP-028 - Wiping exists for one protocol of two, and no driver can turn it on
 
 *From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
@@ -123,62 +88,6 @@ branch in the buffer, test hooks inside production functions
 (`wipe_growth::inspect` in `spare` and `drop`), and gives a promise that no user of
 the family can call in.
 Bench: PARTLY - `brokkr bench http-send --protocol h1` and `brokkr bench server-reply --protocol h1`: wall and server_cpu_us_per_request with the branch and without it, probably below the noise. Missed: no bench turns wiping on, so what wiping costs needs a parameter once a driver has the setting.
-
-## HTTP-049 - `Duration::MAX`, `None` and "no timer" are three spellings of off
-
-*From `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-For one pair of settings: `ping_interval` is `Option<NonZeroDuration>`, where `None` and `MAX` both mean off.
-`tcp_keepalive` is `Option<Duration>` with the same double, `ping_timeout` a bare `Duration`, and
-`IdlePool::timeout` a `NonZeroDuration`.
-
-Byte limits have three spellings as well: `WireBytes` for `wire_limit`, `DecodedBytes` for
-`Request::decoded_limit`, `BufferedBytes` for `buffered_body`, but a bare `u64` for `Config::body_limit`,
-which is the default of `decoded_limit`.
-
-Repair: one `Limit` type for times in `straumr-time` whose only "off" is a variant. `Config::body_limit:
-DecodedBytes`, or better the name `decoded_limit` in both places.
-
-Enforce: by the types.
-
-Bench: N/A
-
-## HTTP-055 - The same class of failure is told with a cause at one place and without at the next
-
-*From `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-A dial, a connection and a replay are told with a cause (`Error::diagnostic`). What is left:
-
-- `HttpPingTimeout` is an event. The head, idle and total timeouts of a request are none by themselves, and
-  neither is a request that is refused for `PoolFull`, the first thing to look for when a client is slow under
-  load.
-- `HttpRedirect` is sent for a redirect that is followed. One that is refused, which is the unusual one, is
-  not reported.
-- `HttpConnectionRetired` has no counterpart for a connection that was opened, so reuse cannot be computed
-  from the events. An HTTP/2 client that is served by a fallback to HTTP/1.1 is not told either.
-
-A failure that a call returns to its caller is not told as an event (`docs/timeouts-and-errors.md`), so the first two
-need a reason why an operator has to hear of them beside the caller, or this entry is closed with a comment.
-
-Bench: N/A
-
-## HTTP-058 - The lock order is prose in two files, for some of the locks
-
-*From `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-`session/slots.rs` and `session/waiting.rs` both say "pool, slots, capacity, waiting". Not named there are
-`Place::stage` and `Progress::record`, which are taken inside the capacity's lock, `LastWord`, which `next`,
-`fail` and `close` take inside it too, and the lock of `Bin`. Many comments beside the code explain that a
-waker, an error or a reader may not be dropped under a lock, and the code follows them everywhere I looked.
-Nothing but review keeps it so: one reordered `drop` compiles and passes most tests.
-
-Repair: a small `Ranked<T, const RANK: u8>` around `Mutex` that asserts in debug builds, through a
-thread-local, that ranks only rise. The same thread-local answers "is any of our locks held?", which can be
-asserted in `Calls::drop`, `Cause::drop` and `Guarded::drop`, where foreign code runs.
-
-Enforce: that is the enforcement. A textlint can keep a bare `Mutex<` out of `client/` and `session/`.
-
-Bench: N/A
 
 ## HTTP-068 - Nothing answers what the tunables of the server are
 
@@ -297,65 +206,6 @@ Enforcement: a textlint against `const TIME: Duration` and `struct Running` in
 
 Bench: N/A
 
-## HTTP-106 - Two mechanisms for one stop
-
-*From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
-
-`ContextInfo` has `shutdown: Option<watch::Receiver<bool>>` for Tokio and
-`stop: Option<StopToken>` for the blocking server, and `stopping()` and `wait_stop()` or
-them together. Application code that wants to await a stop has to know which server it
-is on, since `StopToken` has no future. `wait_stop` builds a `Sleeper` even for a
-Tokio-only stop and polls the watch receiver with its waker.
-
-Direction: one `StopToken` with `stopping()`, `wait(timeout)` and an async `stopped()`.
-
-Bench: PARTLY - `brokkr bench server-idle --server blocking,tokio --state sync`: threads_start, cpu_ticks and voluntary_switches of handlers in wait_stop. Missed: an async wait for the stop, which no bench has.
-
-## HTTP-113 - The process-wide workers cannot be configured
-
-*From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
-
-`Threads::shared()` and the `static WORKERS` inside `Reply::into_reader` are fixed at
-their defaults, 10 s idle and 256 at once. The two `serve_connection`s and `App::exchange` use shared threads, as do
-`App::call` by default and `Concurrency` through its public constructors. `Reply::into_reader`
-uses its own shared workers for synchronous work. The rustdoc points to `Request::set_threads`, but the two
-`serve_connection`s overwrite that: `drive` sets `req.threads = Some(threads.clone())`
-from `Threads::shared()`, and neither takes a `Threads`. `Concurrency::on` has the
-injection point, and it is private and used by one test.
-
-Direction: a `Threads` (and an event sink, and a stop) in one `Driver` or `Host` value
-that every `serve_connection` takes.
-
-Bench: N/A
-
-## HTTP-118 - The server's socket is lent and given back by promise
-
-*From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
-
-- `Direct::link` is an `Option<Socket<Transport>>` that `exchange` takes and puts back.
-  Six sites say `expect("returned by the exchange")`.
-- `Socket::stream` in `runtime.rs` is an `Option` for the time after HTTP/2 lets go. Ten
-  sites say `expect(HELD)`.
-- `furnish` takes `reply.offload.take().expect("set by Next::run")`, a promise between
-  `drive.rs` and `app.rs`.
-- `Source::reader()` and `Streamed::launch()`, `work()`, `drain()` and
-  `launch_empty()` each have an `unreachable!` for unexpected variants.
-- `Exec::advance` and the future it polls talk through a `ParkCell`: whoever returns
-  `Pending` has to have left an `Ask`, or means "only wake me". Nothing checks that. The
-  failure mode is a connection that sleeps on.
-
-All of these hold as far as I could follow them. They are held by the order of calls. A
-violation is a panic in the middle of a connection, or a hang.
-
-Direction: for the first two, states in the type (`Idle(Link)`, `Lent(Lease)`), with the
-operations only on the first. For `Source`, separate `Unstarted` and `Started`.
-
-Enforcement: `brokkr.toml` has the precedent, `tls-engine-no-expect-set`, which forbids
-`expect("... set ...")` in the TLS engines for just this reason. The same rule fits
-`src/web/**` once these are gone.
-
-Bench: N/A
-
 ## HTTP-172 - After a write fails, the client does not wait for an answer that is still on its way
 
 *Paths relative to `crates/straumr-http/src/`. From reading, not run.*
@@ -365,5 +215,17 @@ not waited for: the request ends with `ErrorKind::Transport`, and a `413` that s
 `docs/timeouts-and-errors.md` says so.
 
 Move: decide first. Waiting would hold for every failed write, not for one kind of it, and needs a bound of its own.
+
+Bench: N/A
+
+## HTTP-182 - A test of what `Debug` shows leaves out one of the client's own errors
+
+*Paths relative to `crates/straumr-http/src/`.*
+
+`only_what_is_known_is_shown` in `shown.rs` goes over `PolicyBesideFactory`, `UnofferedProtocol` and `WrongServerName`
+and not over `TlsDisabled` (`tls.rs`), which the list `known` in the same file has too. Nothing goes wrong by it: the
+test covers one type less.
+
+Move: add it to the test.
 
 Bench: N/A
