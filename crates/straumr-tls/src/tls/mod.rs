@@ -42,7 +42,9 @@ pub use crypto::SupportedCipherSuite;
 #[cfg(feature = "ureq")]
 pub(crate) use error::ClientFault;
 pub(crate) use error::{Alert, AlertLevel};
-pub use error::{AlertDescription, Error, Negotiated, OfferRefused, RetryRequest};
+pub use error::{
+    AlertDescription, Error, ExporterFault, InternalFault, Negotiated, OfferRefused, RetryRequest,
+};
 pub use groups::{NamedGroup, PrivateExchange};
 pub use identity::{Identity, ServerIdentity, SigningKey};
 pub use keylog::KeyLog;

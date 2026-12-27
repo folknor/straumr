@@ -56,7 +56,7 @@ impl Reserved {
             Group::SECP384R1MLKEM1024 => {
                 Self::P384MlKem1024(EcdheKey::generate(P384, rng)?, seeds(rng)?)
             }
-            _ => return Err(Error::HandshakeFailure),
+            _ => return Err(Error::Internal(crate::tls::InternalFault::UnsupportedGroup)),
         })
     }
 
@@ -217,7 +217,7 @@ fn answer(
             let share = [&key.share()[..], &ct.to_bytes()].concat();
             Ok((share, p_combined(&dh, &kem)))
         }
-        _ => Err(Error::HandshakeFailure),
+        _ => Err(Error::Internal(crate::tls::InternalFault::UnsupportedGroup)),
     }
 }
 
@@ -247,4 +247,18 @@ fn p_combined(dh: &[u8], kem: &SharedSecret<32>) -> Secret {
     combined[..48].copy_from_slice(dh);
     combined[48..].copy_from_slice(kem);
     Secret::new(&combined[..])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_engine_must_choose_a_supported_group() {
+        let mut rng = crate::test_util::drbg(b"unsupported", b"nonce");
+        let group = Group(0x0a0a);
+        let expected = Some(Error::Internal(crate::tls::InternalFault::UnsupportedGroup));
+        assert_eq!(Reserved::new(group, &mut rng).err(), expected);
+        assert_eq!(answer(group, &[], &mut rng).err(), expected);
+    }
 }

@@ -918,7 +918,8 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection12<R> {
         let sr = hello.server_random;
 
         // Generate our ephemeral key and capture the on-wire share.
-        let curve = Curve::of(group).ok_or(Error::HandshakeFailure)?;
+        let curve =
+            Curve::of(group).ok_or(Error::Internal(crate::tls::InternalFault::UnsupportedGroup))?;
         let own = EcdheKey::generate(curve, &mut self.rng)?;
         let point = crate::tls::crypto::kex::outgoing(own.share());
         self.ephemeral = Some(own);

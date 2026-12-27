@@ -1469,6 +1469,45 @@ mod tests {
                 .copied()
                 .eq(ch.extensions.iter().map(|(ty, _)| *ty))
         );
+
+        use crate::tls::conn::{ClientConfig12, ClientConnection12};
+        let mut hello = hello;
+        hello
+            .extensions
+            .retain(|ty| *ty != ExtensionType::EXTENDED_MASTER_SECRET);
+        let result = ClientConnection12::adopt_sent_client_hello(
+            ClientConfig12::trusting(RootCertStore::new()),
+            host("example.com"),
+            hello,
+            &mut rng,
+        );
+        assert_eq!(
+            result.err(),
+            Some(Error::Internal(crate::tls::InternalFault::MissingEmsOffer))
+        );
+    }
+
+    #[test]
+    fn tls12_suite_in_a_tls13_answer_is_the_peers_choice() {
+        for random in [[0x11; 32], crate::tls::codec::HRR_RANDOM] {
+            let mut rng = crate::test_util::drbg(b"mixed", b"nonce");
+            let config = ClientConfig::trusting(RootCertStore::new()).spanning();
+            let mut client = ClientConnection::new(config, host("example.com"), &mut rng).unwrap();
+            let cipher_suite = CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256;
+            assert!(client.offered_suites.contains(&cipher_suite));
+            let raw = ServerHello {
+                random,
+                session_id: Vec::new(),
+                cipher_suite,
+                extensions: alloc::vec![(ExtensionType::SUPPORTED_VERSIONS, alloc::vec![3, 4])],
+            }
+            .encode();
+            let (kind, body) = read_handshake(&mut ReadCursor::new(&raw)).unwrap();
+            assert_eq!(
+                client.on_server_hello(kind, body, &raw),
+                Err(Error::HandshakeFailure)
+            );
+        }
     }
 
     #[test]

@@ -262,6 +262,21 @@ mod tests {
             (Error::Certificate(CertificateReason::Expired.into()), true),
             (Error::AlertReceived(AlertDescription::InternalError), true),
             (Error::AlertReceived(AlertDescription::CloseNotify), true),
+            (Error::IllegalParameter, true),
+            (Error::UnexpectedMessage, true),
+            (Error::HandshakeFailure, true),
+            (
+                Error::Internal(crate::tls::InternalFault::MissingTrafficSecrets),
+                false,
+            ),
+            (
+                Error::Exporter(crate::tls::ExporterFault::ReservedLabel),
+                false,
+            ),
+            (
+                Error::RsaSigning(straumr_crypto::rsa::Error::MessageTooLong),
+                false,
+            ),
             (Error::BadRecordMac, true),
             (Error::NotTls, true),
             (Error::QuietLimit, true),

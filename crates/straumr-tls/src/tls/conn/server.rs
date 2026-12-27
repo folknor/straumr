@@ -467,7 +467,7 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection<R> {
             "second HelloRetryRequest attempted",
         );
         if matches!(self.state, State::WaitClientHelloRetry) {
-            return Err(Error::HandshakeFailure);
+            return Err(Error::Internal(crate::tls::InternalFault::SecondRetry));
         }
 
         // The transcript already had `set_alg(suite.hash)` called and CH1's
@@ -874,11 +874,14 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection<R> {
         // recomputed, optional padding). Compare the snapshot we stashed at
         // HRR-emit time; any drift kills the handshake with
         // `illegal_parameter`.
-        let retry_group = if is_retry {
+        let retry_selection = if is_retry {
             let Some(Retry::Requested { group, first }) = self.hrr.as_ref() else {
-                return Err(Error::HandshakeFailure);
+                return Err(Error::Internal(crate::tls::InternalFault::MissingRetry));
             };
-            let hash_len = self.suite.ok_or(Error::HandshakeFailure)?.hash.output_len();
+            let suite = self.suite.ok_or(Error::Internal(
+                crate::tls::InternalFault::MissingRetrySuite,
+            ))?;
+            let hash_len = suite.hash.output_len();
             // CH1 necessarily had key_share for us to request a retry.
             if !fields.has_shares() {
                 return Err(Error::MissingExtension);
@@ -888,7 +891,7 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection<R> {
             first.verify_ch2_matches(&retry, early_data, hash_len)?;
             let group = *group;
             self.hrr = Some(Retry::Completed);
-            Some(group)
+            Some((group, suite))
         } else {
             None
         };
@@ -909,8 +912,8 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection<R> {
         // check guarantees CH2's `cipher_suites` is byte-identical to CH1's, so
         // re-negotiation would produce the same result, but using the cached
         // value avoids any risk of drift.
-        let suite = if is_retry {
-            self.suite.ok_or(Error::HandshakeFailure)?
+        let suite = if let Some((_, suite)) = retry_selection {
+            suite
         } else {
             super::choose_suite(
                 &self.config.cipher_suites,
@@ -976,10 +979,10 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection<R> {
         // The group: the best of ours that the client supports, shared or not
         // (RFC 8446 §4.1.1). After a retry it is the one we asked for.
         let shares = exchange.shares;
-        let group = match retry_group {
+        let group = match retry_selection {
             // CH2 MUST carry exactly one share, for that group (RFC 8446
             // §4.2.8).
-            Some(asked) => {
+            Some((asked, _)) => {
                 if shares.len() != 1 || shares[0].0 != asked {
                     return Err(Error::IllegalParameter);
                 }
@@ -1955,7 +1958,12 @@ mod tests {
                 server.suite = None;
             }
             server.read_tls(&record);
-            assert_eq!(server.process_new_packets(), Err(Error::HandshakeFailure));
+            let fault = if lose_request {
+                crate::tls::InternalFault::MissingRetry
+            } else {
+                crate::tls::InternalFault::MissingRetrySuite
+            };
+            assert_eq!(server.process_new_packets(), Err(Error::Internal(fault)));
             assert_eq!(server.write_tls(), [21, 3, 3, 0, 2, 2, 40]);
         }
     }
@@ -1975,7 +1983,7 @@ mod tests {
         let err = server
             .emit_hello_retry_request(forged_hello(&[x], &[]), Vec::new(), suite, x)
             .unwrap_err();
-        assert_eq!(err, Error::HandshakeFailure);
+        assert_eq!(err, Error::Internal(crate::tls::InternalFault::SecondRetry));
         assert_eq!(err.alert(), AlertDescription::HandshakeFailure);
     }
 

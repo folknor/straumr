@@ -170,21 +170,24 @@ pub(super) fn encode_extensions(out: &mut Vec<u8>, extensions: &[RawExtension]) 
     });
 }
 
-/// Whether `extensions` fit the `Extension extensions<0..2^16-1>` wire
+/// Checks that `extensions` fit the `Extension extensions<0..2^16-1>` wire
 /// vector: every body must fit its own `u16` length and the whole block
 /// (4 bytes of type + length per entry, plus bodies) must fit the outer
 /// `u16`. An encoder that carries peer-influenced bytes (an HRR cookie)
 /// checks this first so an oversized input surfaces as an error instead of
 /// tripping the [`with_len_u16`] assertion.
-pub(crate) fn extensions_fit(extensions: &[RawExtension]) -> bool {
+fn check_extension_lengths(extensions: &[RawExtension]) -> Result<(), Error> {
     let mut total: usize = 0;
     for (_, data) in extensions {
         if data.len() > 0xFFFF {
-            return false;
+            return Err(Error::Internal(crate::tls::InternalFault::ExtensionLength));
         }
         total = total.saturating_add(4 + data.len());
     }
-    total <= 0xFFFF
+    if total > 0xFFFF {
+        return Err(Error::Internal(crate::tls::InternalFault::ExtensionsLength));
+    }
+    Ok(())
 }
 
 pub(crate) fn parse_extensions(bytes: &[u8]) -> Result<Vec<RawExtension>, Error> {
@@ -277,16 +280,19 @@ impl ClientHello {
         out
     }
 
-    /// Fallible [`Self::encode`]: returns `Err(HandshakeFailure)` instead of
+    /// Fallible [`Self::encode`]: returns `Err(Error::Internal(_))` instead of
     /// panicking when a field would overflow its wire length prefix. Use
     /// whenever the hello carries bytes a peer can influence (an HRR `cookie`).
     pub(crate) fn try_encode(&self) -> Result<Vec<u8>, Error> {
-        if self.session_id.len() > 0xFF
-            || self.cipher_suites.len() > 0xFFFF / 2
-            || !extensions_fit(&self.extensions)
-        {
-            return Err(Error::HandshakeFailure);
+        if self.session_id.len() > 0xFF {
+            return Err(Error::Internal(crate::tls::InternalFault::SessionIdLength));
         }
+        if self.cipher_suites.len() > 0xFFFF / 2 {
+            return Err(Error::Internal(
+                crate::tls::InternalFault::CipherSuitesLength,
+            ));
+        }
+        check_extension_lengths(&self.extensions)?;
         Ok(self.encode())
     }
 
@@ -519,6 +525,30 @@ mod tests {
             read_random(&mut ReadCursor::new(&[7; 31])),
             Err(Error::Decode)
         );
+    }
+
+    #[test]
+    fn encoding_checks_individual_extensions_before_the_list() {
+        use crate::tls::InternalFault as I;
+        let mut ch = ClientHello {
+            legacy_version: 0x0303,
+            random: [0; 32],
+            session_id: alloc::vec![0;256],
+            cipher_suites: alloc::vec![CipherSuite::AES_128_GCM_SHA256;32768],
+            extensions: alloc::vec![
+                (ExtensionType::ALPN, alloc::vec![0;65532]),
+                (ExtensionType::KEY_SHARE, alloc::vec![0;65536]),
+            ],
+        };
+        assert_eq!(ch.try_encode(), Err(Error::Internal(I::SessionIdLength)));
+        ch.session_id.pop();
+        assert_eq!(ch.try_encode(), Err(Error::Internal(I::CipherSuitesLength)));
+        ch.cipher_suites.pop();
+        assert_eq!(ch.try_encode(), Err(Error::Internal(I::ExtensionLength)));
+        ch.extensions.pop();
+        assert_eq!(ch.try_encode(), Err(Error::Internal(I::ExtensionsLength)));
+        ch.extensions[0].1.pop();
+        assert!(ch.try_encode().is_ok());
     }
 
     #[test]

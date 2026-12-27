@@ -27,3 +27,50 @@ fn tls_exporter_agrees_across_peers() {
         .unwrap();
     assert_ne!(ce, ce2, "different label must derive different material");
 }
+
+#[test]
+fn exporter_argument_errors_leave_the_connection_usable() {
+    use crate::tls::ExporterFault as E;
+    for (client, server, twelve) in [
+        (tls12_client_cfg(), tls12_server_cfg(), true),
+        (tls13_client_cfg(), tls13_server_cfg(), false),
+    ] {
+        let mut client = Connection::client(&client).unwrap();
+        let mut server = Connection::server(&server);
+        let label = if twelve { &b"master secret"[..] } else { b"" };
+        let context = alloc::vec![0;65536];
+        let refused = Error::Exporter(if twelve {
+            E::ReservedLabel
+        } else {
+            E::LabelLength
+        });
+        let check = |conn: &Connection, expected: &Error| {
+            let queued = conn.pending_output();
+            let mut out = [0xa5; 16];
+            assert_eq!(
+                conn.tls_exporter(label, &context, &mut out).as_ref(),
+                Err(expected)
+            );
+            assert_eq!(out, [0xa5; 16]);
+            assert_eq!(conn.pending_output(), queued);
+        };
+        check(
+            &client,
+            if twelve {
+                &refused
+            } else {
+                &Error::InappropriateState
+            },
+        );
+        drive_pair(&mut client, &mut server);
+        for conn in [&mut client, &mut server] {
+            check(conn, &refused);
+            conn.tls_exporter(b"app", b"", &mut [0; 16]).unwrap();
+            conn.close().unwrap();
+            check(conn, &refused);
+            conn.tls_exporter(b"app", b"", &mut [0; 16]).unwrap();
+            conn.abort_with_alert(AlertDescription::InternalError);
+            check(conn, &Error::InappropriateState);
+        }
+    }
+}

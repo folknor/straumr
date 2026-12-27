@@ -200,6 +200,18 @@ impl Ephemerals {
 
 type Premaster = straumr_crypto::Zeroizing<Vec<u8>>;
 
+// Both a fresh offer and a handoff keep the recognized suites in wire
+// order. Membership then supplies the parameters for the chosen suite.
+fn suites_for_tls12(
+    suites: impl IntoIterator<Item = CipherSuite>,
+) -> Vec<crate::tls::SupportedCipherSuite> {
+    suites
+        .into_iter()
+        .filter_map(lookup_tls12)
+        .map(|suite| suite.id)
+        .collect()
+}
+
 /// A TLS 1.2 client connection.
 ///
 /// Created by [`ClientConnection12::new`]; drive it with `read_tls` /
@@ -227,7 +239,7 @@ pub struct ClientConnection12 {
     /// Our random, sent in the ClientHello.
     client_random: Random,
     /// Our offered suites (preference order).
-    offered_suites: Vec<CipherSuite>,
+    offered_suites: Vec<crate::tls::SupportedCipherSuite>,
     /// Our offered groups.
     offered_groups: Vec<NamedGroup>,
 
@@ -310,7 +322,7 @@ impl ClientConnection12 {
     /// Like [`new`](Self::new) but with an explicit cipher-suite and
     /// key-exchange-group offer. The given suites are filtered to those we
     /// recognise; unknown codepoints are silently dropped. Fails with
-    /// `HandshakeFailure` when the ClientHello cannot be encoded.
+    /// `Error::Internal` when the ClientHello cannot be encoded.
     pub(crate) fn try_new_with_offer<R: RngCore + straumr_crypto::rng::CryptoRng>(
         config: ClientConfig12,
         server_name: Option<ReferenceName>,
@@ -322,11 +334,7 @@ impl ClientConnection12 {
         let mut random: Random = [0u8; 32];
         rng.try_fill_bytes(&mut random).map_err(Error::Entropy)?;
 
-        let offered_suites: Vec<CipherSuite> = suites
-            .iter()
-            .copied()
-            .filter(|s| lookup_tls12(*s).is_some())
-            .collect();
+        let offered_suites = suites_for_tls12(suites.iter().copied());
 
         let offered_sig_schemes = config.tls12_signature_schemes();
         let offered_ocsp = config.common.requests_ocsp();
@@ -343,7 +351,7 @@ impl ClientConnection12 {
             transcript: Transcript::new(),
             ephemerals: Some(ephemerals),
             client_random: random,
-            offered_suites: offered_suites.clone(),
+            offered_suites,
             offered_groups: groups.to_vec(),
             session: Session12::Unnegotiated,
 
@@ -360,7 +368,7 @@ impl ClientConnection12 {
             server_echoed_ocsp_staple: false,
             peer_ocsp_response: None,
         };
-        let hello = conn.build_client_hello(&offered_suites, groups)?;
+        let hello = conn.build_client_hello(groups)?;
         // Update the transcript even though the hash isn't selected yet -
         // `Transcript` buffers the bytes and applies the hash on demand once
         // `set_alg` is called (when we process SH).
@@ -382,19 +390,19 @@ impl ClientConnection12 {
         let super::SentHello {
             transcript,
             random: client_random,
-            suites: mut offered_suites,
+            suites,
             mut groups,
             schemes: offered_sig_schemes,
             extensions,
             signing_seed,
         } = hello;
         if !extensions.contains(&ExtensionType::EXTENDED_MASTER_SECRET) {
-            return Err(Error::IllegalParameter);
+            return Err(Error::Internal(crate::tls::InternalFault::MissingEmsOffer));
         }
         let offered_ocsp = extensions.contains(&ExtensionType::STATUS_REQUEST);
         // Validate the server's choices against the TLS 1.2 subset of the
         // actual advertisement, which can differ from a pinned 1.2 offer.
-        offered_suites.retain(|s| lookup_tls12(*s).is_some());
+        let offered_suites = suites_for_tls12(suites);
         groups.retain(|&g| {
             crate::tls::NamedGroup::from_wire(g).is_some_and(crate::tls::NamedGroup::in_tls12)
         });
@@ -432,12 +440,8 @@ impl ClientConnection12 {
     /// Builds the ClientHello with all the TLS-1.2-required extensions.
     /// Encodes this engine's ClientHello. Fallible rather than panicking:
     /// the hello carries caller-configured lists, and one that would overflow a
-    /// wire length prefix is refused with `HandshakeFailure`.
-    fn build_client_hello(
-        &self,
-        suites: &[CipherSuite],
-        groups: &[NamedGroup],
-    ) -> Result<Vec<u8>, Error> {
+    /// wire length prefix is refused with `Error::Internal`.
+    fn build_client_hello(&self, groups: &[NamedGroup]) -> Result<Vec<u8>, Error> {
         let mut extensions: Vec<(ExtensionType, Vec<u8>)> = Vec::new();
         extensions.push(ext::supported_groups_list(groups));
         extensions.push(ext::signature_algorithms_list(&self.offered_sig_schemes));
@@ -482,7 +486,11 @@ impl ClientConnection12 {
             random: self.client_random,
             // Empty: this client resumes nothing.
             session_id: Vec::new(),
-            cipher_suites: suites.to_vec(),
+            cipher_suites: self
+                .offered_suites
+                .iter()
+                .map(|id| id.params().suite)
+                .collect(),
             extensions,
         }
         .try_encode()
@@ -574,7 +582,7 @@ impl ClientConnection12 {
     /// `use_context = 0`; `context = Some(_)` matches `use_context = 1`. An
     /// empty `Some(&[])` is *not* equivalent to `None`. Returns
     /// `Err(InappropriateState)` before the handshake completes (i.e. before
-    /// the master secret has been derived), and `Err(IllegalParameter)` for what
+    /// the master secret has been derived), and `Err(Error::Exporter(_))` for what
     /// [`check_exporter`] refuses.
     pub fn tls_exporter(
         &self,
@@ -877,10 +885,12 @@ impl ClientConnection12 {
         // Selected suite must be one we offered AND one we recognise. (The
         // SCSV pseudo-suite 0x5600 is never in `offered_suites`, so a server
         // echoing it as the selected suite gets rejected here.)
-        if !self.offered_suites.contains(&sh.cipher_suite) {
-            return Err(Error::IllegalParameter);
-        }
-        let suite = lookup_tls12(sh.cipher_suite).ok_or(Error::HandshakeFailure)?;
+        let suite = self
+            .offered_suites
+            .iter()
+            .find(|id| id.params().suite == sh.cipher_suite)
+            .ok_or(Error::IllegalParameter)?
+            .params();
 
         // RFC 5746 §3.4: if the client included `renegotiation_info` (which
         // we always do), the server MUST echo it with an empty body in SH.
@@ -1326,6 +1336,20 @@ mod tests {
         suite
     }
     use crate::tls::codec::{ClientHello, ExtensionType, hs_type, read_record};
+
+    #[test]
+    fn suite_filter_keeps_order_and_repetitions() {
+        let a = CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256;
+        let b = CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256;
+        let suites = suites_for_tls12([
+            a,
+            CipherSuite(0xffff),
+            b,
+            CipherSuite::AES_128_GCM_SHA256,
+            a,
+        ]);
+        assert!(suites.iter().map(|id| id.params().suite).eq([a, b, a]));
+    }
 
     /// The first emitted bytes are a TLS 1.2 ClientHello carrying our six
     /// ECDHE-AEAD suites and the required extensions.

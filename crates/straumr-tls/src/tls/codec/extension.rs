@@ -205,11 +205,11 @@ pub(crate) fn try_alpn_protocols(protocols: &[&[u8]]) -> Result<RawExtension, Er
     let mut remaining = usize::from(u16::MAX) - 2;
     for proto in protocols {
         if proto.is_empty() || proto.len() > usize::from(u8::MAX) {
-            return Err(Error::HandshakeFailure);
+            return Err(Error::Internal(crate::tls::InternalFault::AlpnNameLength));
         }
         remaining = remaining
             .checked_sub(1 + proto.len())
-            .ok_or(Error::HandshakeFailure)?;
+            .ok_or(Error::Internal(crate::tls::InternalFault::AlpnListLength))?;
     }
     Ok(alpn_protocols(protocols))
 }
@@ -478,7 +478,7 @@ pub(crate) fn server_name(host: &str) -> RawExtension {
 /// Encodes an SNI name that fits both the name list and extension body.
 pub(crate) fn try_server_name(host: &str) -> Result<RawExtension, Error> {
     if host.len() > usize::from(u16::MAX) - 5 {
-        return Err(Error::HandshakeFailure);
+        return Err(Error::Internal(crate::tls::InternalFault::ServerNameLength));
     }
     Ok(server_name(host))
 }
@@ -726,6 +726,33 @@ pub(crate) fn mixed_psk_lists(ids: &[u8], binders: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn own_names_fit_their_wire_lengths() {
+        use crate::tls::InternalFault as I;
+        for name in [&[][..], &[0; 256]] {
+            assert_eq!(
+                try_alpn_protocols(&[name]),
+                Err(Error::Internal(I::AlpnNameLength))
+            );
+        }
+        let mut names = alloc::vec![&[0;255][..];255];
+        names.push(&[0; 252]);
+        assert!(try_alpn_protocols(&names).is_ok());
+        names.push(b"x");
+        names.push(b"");
+        assert_eq!(
+            try_alpn_protocols(&names),
+            Err(Error::Internal(I::AlpnListLength))
+        );
+        let mut host = "a".repeat(65530);
+        assert!(try_server_name(&host).is_ok());
+        host.push('a');
+        assert_eq!(
+            try_server_name(&host),
+            Err(Error::Internal(I::ServerNameLength))
+        );
+    }
 
     #[test]
     fn client_status_request_selects_the_body_format() {

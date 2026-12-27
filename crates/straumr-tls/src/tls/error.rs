@@ -188,10 +188,98 @@ impl core::fmt::Display for OfferRefused {
     }
 }
 
+/// An invariant of the TLS engine failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum InternalFault {
+    /// Our ClientHello session ID exceeds its wire length.
+    SessionIdLength,
+    /// Our ClientHello cipher suites exceed their wire length.
+    CipherSuitesLength,
+    /// A ClientHello extension we built exceeds its wire length.
+    ExtensionLength,
+    /// Our ClientHello extension list exceeds its wire length.
+    ExtensionsLength,
+    /// An ALPN name we configured is outside 1 to 255 bytes.
+    AlpnNameLength,
+    /// Our ALPN list exceeds its wire length.
+    AlpnListLength,
+    /// Our server name exceeds the SNI extension length.
+    ServerNameLength,
+    /// The engine selected a key exchange group it cannot use.
+    UnsupportedGroup,
+    /// The server attempted a second HelloRetryRequest.
+    SecondRetry,
+    /// The server lost its outstanding HelloRetryRequest.
+    MissingRetry,
+    /// The server lost the cipher suite selected for retry.
+    MissingRetrySuite,
+    /// Our ClientHello lacked extended_master_secret at TLS 1.2 handoff.
+    MissingEmsOffer,
+    /// The engine has no traffic secrets for KeyUpdate.
+    MissingTrafficSecrets,
+    /// The engine has no application read key for KeyUpdate.
+    MissingApplicationEpoch,
+}
+
+/// An argument to the TLS exporter was invalid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ExporterFault {
+    /// TLS 1.2 reserves this exporter label for the handshake.
+    ReservedLabel,
+    /// The TLS 1.2 exporter context exceeds 65535 bytes.
+    ContextLength,
+    /// The TLS 1.3 exporter output exceeds 255 hash outputs.
+    OutputLength,
+    /// The TLS 1.3 exporter label is outside 1 to 249 bytes.
+    LabelLength,
+}
+
+impl core::fmt::Display for InternalFault {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::SessionIdLength => "our ClientHello session ID exceeds its wire length",
+            Self::CipherSuitesLength => "our ClientHello cipher suites exceed their wire length",
+            Self::ExtensionLength => "a ClientHello extension we built exceeds its wire length",
+            Self::ExtensionsLength => "our ClientHello extension list exceeds its wire length",
+            Self::AlpnNameLength => "an ALPN name we configured is outside 1 to 255 bytes",
+            Self::AlpnListLength => "our ALPN list exceeds its wire length",
+            Self::ServerNameLength => "our server name exceeds the SNI extension length",
+            Self::UnsupportedGroup => "the engine selected a key exchange group it cannot use",
+            Self::SecondRetry => "the server attempted a second HelloRetryRequest",
+            Self::MissingRetry => "the server lost its outstanding HelloRetryRequest",
+            Self::MissingRetrySuite => "the server lost the cipher suite selected for retry",
+            Self::MissingEmsOffer => {
+                "our ClientHello lacked extended_master_secret at TLS 1.2 handoff"
+            }
+            Self::MissingTrafficSecrets => "the engine has no traffic secrets for KeyUpdate",
+            Self::MissingApplicationEpoch => "the engine has no application read key for KeyUpdate",
+        })
+    }
+}
+
+impl core::fmt::Display for ExporterFault {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::ReservedLabel => "TLS 1.2 reserves this exporter label for the handshake",
+            Self::ContextLength => "the TLS 1.2 exporter context exceeds 65535 bytes",
+            Self::OutputLength => "the TLS 1.3 exporter output exceeds 255 hash outputs",
+            Self::LabelLength => "the TLS 1.3 exporter label is outside 1 to 249 bytes",
+        })
+    }
+}
+
 /// Errors produced by the TLS state machine.
 #[derive(Clone, PartialEq, Eq, Debug)]
 #[non_exhaustive]
 pub enum Error {
+    /// A TLS engine invariant failed locally.
+    Internal(InternalFault),
+    /// The exporter's arguments were refused. No alert is queued.
+    Exporter(ExporterFault),
+    /// Our RSA signer failed before it could produce a signature.
+    RsaSigning(straumr_crypto::rsa::Error),
     /// A message could not be decoded (maps to `decode_error`).
     Decode,
     /// A message arrived out of sequence (maps to `unexpected_message`).
@@ -336,6 +424,9 @@ pub enum Error {
 impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Error::Internal(fault) => fault.fmt(f),
+            Error::Exporter(fault) => fault.fmt(f),
+            Error::RsaSigning(_) => f.write_str("could not sign the TLS handshake with our RSA key"),
             Error::Decode => f.write_str("TLS decode error"),
             Error::UnexpectedMessage => f.write_str("unexpected TLS message"),
             Error::BadRecordMac => f.write_str("TLS record authentication failed"),
@@ -420,6 +511,7 @@ impl core::error::Error for Error {
             Self::Certificate(refusal) => refusal.source(),
             Self::VerifierUnavailable(cause) => cause.source(),
             Self::SignerFailed(failure) => failure.source(),
+            Self::RsaSigning(cause) => Some(cause),
             Self::Entropy(cause) => Some(cause),
             Self::PeerSignatureInvalid(cause) => Some(cause),
             // For those who do not know this type, such as straumr-ws.
@@ -500,6 +592,25 @@ impl Error {
     pub(crate) fn alert(&self) -> AlertDescription {
         use AlertDescription as A;
         match self {
+            Self::Internal(fault) => match fault {
+                InternalFault::SessionIdLength
+                | InternalFault::CipherSuitesLength
+                | InternalFault::ExtensionLength
+                | InternalFault::ExtensionsLength
+                | InternalFault::AlpnNameLength
+                | InternalFault::AlpnListLength
+                | InternalFault::ServerNameLength
+                | InternalFault::UnsupportedGroup
+                | InternalFault::SecondRetry
+                | InternalFault::MissingRetry
+                | InternalFault::MissingRetrySuite => A::HandshakeFailure,
+                InternalFault::MissingTrafficSecrets | InternalFault::MissingEmsOffer => {
+                    A::IllegalParameter
+                }
+                InternalFault::MissingApplicationEpoch => A::UnexpectedMessage,
+            },
+            Self::Exporter(_) => A::IllegalParameter,
+            Self::RsaSigning(_) => A::HandshakeFailure,
             Self::Decode => A::DecodeError,
             Self::UnexpectedMessage | Self::NotTls => A::UnexpectedMessage,
             Self::BadRecordMac => A::BadRecordMac,
@@ -539,10 +650,7 @@ impl Error {
         }
     }
 
-    /// What failed when a client's stream without an identity gave this error. Elsewhere the
-    /// same variant can be about something else: [`IllegalParameter`](Self::IllegalParameter)
-    /// is also an exporter's answer to its caller, and
-    /// [`HandshakeFailure`](Self::HandshakeFailure) a signer's.
+    /// Whose failure a client stream reports, independent of the wire alert.
     #[cfg(feature = "ureq")]
     pub(crate) fn client_fault(&self) -> ClientFault {
         match self {
@@ -571,8 +679,11 @@ impl Error {
             | Self::CertificateRequired
             | Self::ExtendedMasterSecretRequired
             | Self::NotTls => ClientFault::Peer,
+            Self::Internal(_)
+            | Self::Exporter(_)
+            | Self::RsaSigning(_)
             // The keys can be used up in either direction.
-            Self::TooManyRecords
+            | Self::TooManyRecords
             | Self::VerifierUnavailable(_)
             | Self::OutputQueued
             | Self::InappropriateState
@@ -658,6 +769,45 @@ mod tests {
         assert!(known.to_string().ends_with("RSA_PSS_RSAE_SHA256 (0x0804)"));
         let unknown = Error::UnsupportedSignatureScheme(SignatureScheme(0xffff));
         assert!(unknown.to_string().ends_with("0xffff"));
+    }
+
+    #[test]
+    fn local_failures_keep_their_alerts() {
+        use super::{ExporterFault as E, InternalFault as I};
+        for (error, code) in [
+            (Error::Internal(I::SessionIdLength), 40),
+            (Error::Internal(I::CipherSuitesLength), 40),
+            (Error::Internal(I::ExtensionLength), 40),
+            (Error::Internal(I::ExtensionsLength), 40),
+            (Error::Internal(I::AlpnNameLength), 40),
+            (Error::Internal(I::AlpnListLength), 40),
+            (Error::Internal(I::ServerNameLength), 40),
+            (Error::Internal(I::UnsupportedGroup), 40),
+            (Error::Internal(I::SecondRetry), 40),
+            (Error::Internal(I::MissingRetry), 40),
+            (Error::Internal(I::MissingRetrySuite), 40),
+            (Error::Internal(I::MissingEmsOffer), 47),
+            (Error::Internal(I::MissingTrafficSecrets), 47),
+            (Error::Internal(I::MissingApplicationEpoch), 10),
+            (Error::Exporter(E::ReservedLabel), 47),
+            (Error::Exporter(E::ContextLength), 47),
+            (Error::Exporter(E::OutputLength), 47),
+            (Error::Exporter(E::LabelLength), 47),
+            (
+                Error::RsaSigning(straumr_crypto::rsa::Error::MessageTooLong),
+                40,
+            ),
+        ] {
+            assert_eq!(error.alert().as_u8(), code);
+            assert_eq!(error.alert_tls12(), error.alert());
+            assert_eq!(error.peer_alert(), None);
+            assert!(
+                !core::error::Error::source(&error)
+                    .is_some_and(<dyn core::error::Error>::is::<straumr_base::SaidByPeer>)
+            );
+            #[cfg(feature = "ureq")]
+            assert!(matches!(error.client_fault(), super::ClientFault::Local));
+        }
     }
 
     #[test]

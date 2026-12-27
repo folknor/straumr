@@ -568,6 +568,8 @@ impl Connection {
     /// label of 1 to 249 bytes and allows up to 255 times the suite's
     /// hash length in output bytes. TLS 1.2 refuses the labels of its own
     /// handshake, such as `key expansion`, and a context past 65,535 bytes.
+    /// [`Error::Exporter`] identifies the invalid argument. It leaves `out`
+    /// untouched and the connection usable.
     pub fn tls_exporter(&self, label: &[u8], context: &[u8], out: &mut [u8]) -> Result<(), Error> {
         self.session.live()?.exporter(label, context, out)
     }

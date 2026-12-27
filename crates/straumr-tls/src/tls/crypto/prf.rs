@@ -166,13 +166,15 @@ pub(crate) fn key_block(
 }
 
 /// Whether an application may export under `label` and `context`, or
-/// `IllegalParameter`. The handshake derives its own values from the same
+/// [`Error::Exporter`]. The handshake derives its own values from the same
 /// secrets under labels that RFC 5705 §6 and RFC 7627 reserve for it, and a
 /// context has a `uint16` for its length (RFC 5705 §4).
 pub(crate) fn check_exporter(label: &[u8], context: Option<&[u8]>) -> Result<(), Error> {
-    if Label::RESERVED.contains(&label) || context.is_some_and(|c| c.len() > usize::from(u16::MAX))
-    {
-        return Err(Error::IllegalParameter);
+    if Label::RESERVED.contains(&label) {
+        return Err(Error::Exporter(crate::tls::ExporterFault::ReservedLabel));
+    }
+    if context.is_some_and(|c| c.len() > usize::from(u16::MAX)) {
+        return Err(Error::Exporter(crate::tls::ExporterFault::ContextLength));
     }
     Ok(())
 }

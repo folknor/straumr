@@ -799,7 +799,9 @@ impl ConnectionCore {
     pub(crate) fn receive_key_update(&mut self, body: &[u8]) -> Result<(), Error> {
         let ku = KeyUpdate::decode(body)?;
         let under_retired_key = self.read.crypter().map_or(0, RecordCrypter::seq);
-        let traffic = self.traffic.as_mut().ok_or(Error::IllegalParameter)?;
+        let traffic = self.traffic.as_mut().ok_or(Error::Internal(
+            crate::tls::InternalFault::MissingTrafficSecrets,
+        ))?;
         if under_retired_key > 1 {
             traffic.consecutive = 0;
         }
@@ -816,10 +818,11 @@ impl ConnectionCore {
             return Err(Error::UnexpectedMessage);
         }
         let ReadEpoch::Application { crypter: read, .. } = &mut self.read else {
-            return Err(Error::UnexpectedMessage);
+            return Err(Error::Internal(
+                crate::tls::InternalFault::MissingApplicationEpoch,
+            ));
         };
         *read = crypter;
-        let traffic = self.traffic.as_mut().ok_or(Error::IllegalParameter)?;
         traffic.read = next;
         // Owe the peer our own KeyUpdate (not_requested - RFC 9846 §4.7.3
         // permits only one round of request). A half-closed sender has no
@@ -1286,6 +1289,26 @@ mod tests {
         )
         .unwrap();
         core
+    }
+
+    #[test]
+    fn key_update_checks_the_peer_before_the_epoch() {
+        use crate::tls::InternalFault as I;
+        let mut core = ConnectionCore::new_client();
+        assert_eq!(core.receive_key_update(&[]), Err(Error::Decode));
+        assert_eq!(core.receive_key_update(&[2]), Err(Error::IllegalParameter));
+        assert_eq!(
+            core.receive_key_update(&[0]),
+            Err(Error::Internal(I::MissingTrafficSecrets))
+        );
+        let mut core = application_core(&Secret::new(&[7; 32]));
+        core.read = ReadEpoch::AwaitingHello;
+        assert_eq!(
+            core.receive_key_update(&[0]),
+            Err(Error::Internal(I::MissingApplicationEpoch))
+        );
+        core.io.hs_pending.push(&[0]).unwrap();
+        assert_eq!(core.receive_key_update(&[0]), Err(Error::UnexpectedMessage));
     }
 
     /// RFC 8446 sections 5.1 and 5.2: the legacy record version does not affect

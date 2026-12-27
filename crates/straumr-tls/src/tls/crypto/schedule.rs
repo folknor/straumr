@@ -320,7 +320,7 @@ impl KeySchedule {
 ///   silently by an `as u8` cast, producing a keystream that disagrees with
 ///   the peer's for no visible reason.
 ///
-/// Either violation returns [`Error::IllegalParameter`] with nothing
+/// Either violation returns [`Error::Exporter`] with nothing
 /// written.
 pub(crate) fn tls_exporter(
     alg: HashAlg,
@@ -330,11 +330,11 @@ pub(crate) fn tls_exporter(
     out: &mut [u8],
 ) -> Result<(), Error> {
     if out.len() > 255 * alg.output_len() || out.len() > u16::MAX as usize {
-        return Err(Error::IllegalParameter);
+        return Err(Error::Exporter(crate::tls::ExporterFault::OutputLength));
     }
     // RFC 8446 §7.1 counts the protocol prefix in opaque label<7..255>.
     if !(7..=255).contains(&(LABEL_PREFIX.len() + label.len())) {
-        return Err(Error::IllegalParameter);
+        return Err(Error::Exporter(crate::tls::ExporterFault::LabelLength));
     }
     let empty_hash = alg.hash(&[]);
     // Secret_export = HKDF-Expand-Label(EMS, label, Hash(""), Hash.length)
@@ -519,35 +519,41 @@ mod tests {
     /// reproduce). Both must be refused instead.
     #[test]
     fn tls_exporter_rejects_out_of_range_output_and_label() {
-        let alg = HashAlg::Sha256;
-        let ems = Secret::new(&[0x42u8; 32]);
-        let hash_len = alg.output_len();
+        for alg in [HashAlg::Sha256, HashAlg::Sha384] {
+            let ems = Secret::new(&alloc::vec![0x42u8; alg.output_len()]);
+            let hash_len = alg.output_len();
 
-        // Largest legal output still works.
-        let mut ok = alloc::vec![0u8; 255 * hash_len];
-        assert!(tls_exporter(alg, &ems, b"EXPORTER-test", b"ctx", &mut ok).is_ok());
-        assert!(ok.iter().any(|b| *b != 0));
+            // Largest legal output still works.
+            let mut ok = alloc::vec![0u8; 255 * hash_len];
+            assert!(tls_exporter(alg, &ems, b"EXPORTER-test", b"ctx", &mut ok).is_ok());
+            assert!(ok.iter().any(|b| *b != 0));
 
-        // One byte past the HKDF ceiling.
-        let mut too_long = alloc::vec![0u8; 255 * hash_len + 1];
-        assert!(matches!(
-            tls_exporter(alg, &ems, b"EXPORTER-test", b"ctx", &mut too_long),
-            Err(Error::IllegalParameter)
-        ));
-        assert!(too_long.iter().all(|b| *b == 0), "nothing may be written");
+            // One byte past the HKDF ceiling.
+            let mut too_long = alloc::vec![0u8; 255 * hash_len + 1];
+            assert!(matches!(
+                tls_exporter(alg, &ems, b"EXPORTER-test", b"ctx", &mut too_long),
+                Err(Error::Exporter(crate::tls::ExporterFault::OutputLength))
+            ));
+            assert!(too_long.iter().all(|b| *b == 0), "nothing may be written");
 
-        // The six-byte prefix leaves room for 1 to 249 caller bytes.
-        let mut out = [0u8; 32];
-        assert_eq!(
-            tls_exporter(alg, &ems, b"", b"ctx", &mut out),
-            Err(Error::IllegalParameter)
-        );
-        assert_eq!(out, [0; 32]);
-        assert!(tls_exporter(alg, &ems, b"x", b"", &mut out).is_ok());
-        assert!(tls_exporter(alg, &ems, &alloc::vec![b'x'; 249], b"", &mut out).is_ok());
-        assert!(matches!(
-            tls_exporter(alg, &ems, &alloc::vec![b'x'; 250], b"", &mut out),
-            Err(Error::IllegalParameter)
-        ));
+            // The six-byte prefix leaves room for 1 to 249 caller bytes.
+            let mut out = [0u8; 32];
+            assert_eq!(
+                tls_exporter(alg, &ems, b"", b"ctx", &mut out),
+                Err(Error::Exporter(crate::tls::ExporterFault::LabelLength))
+            );
+            assert_eq!(out, [0; 32]);
+            assert!(tls_exporter(alg, &ems, b"x", b"", &mut out).is_ok());
+            assert!(tls_exporter(alg, &ems, &alloc::vec![b'x'; 249], b"", &mut out).is_ok());
+            assert!(matches!(
+                tls_exporter(alg, &ems, &alloc::vec![b'x'; 250], b"", &mut out),
+                Err(Error::Exporter(crate::tls::ExporterFault::LabelLength))
+            ));
+            assert_eq!(
+                tls_exporter(alg, &ems, b"", b"", &mut too_long),
+                Err(Error::Exporter(crate::tls::ExporterFault::OutputLength))
+            );
+            assert!(too_long.iter().all(|&b| b == 0));
+        }
     }
 }

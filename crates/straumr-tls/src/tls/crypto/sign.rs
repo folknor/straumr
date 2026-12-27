@@ -65,6 +65,15 @@ fn rsa_pss_digest(scheme: SignatureScheme) -> Option<HashId> {
     }
 }
 
+fn rsa_signing_error(error: straumr_crypto::rsa::Error) -> Error {
+    use straumr_crypto::rsa::Error as Rsa;
+    match error {
+        Rsa::Entropy(cause) => Error::Entropy(cause),
+        Rsa::InvalidKey => Error::OwnSignatureInvalid,
+        cause => Error::RsaSigning(cause),
+    }
+}
+
 /// Signs `content` with RSASSA-PSS under `scheme`'s digest (any of the six
 /// RSA-PSS schemes; the RSAE and PSS families differ only in the SPKI form
 /// the peer requires, not in the signature). [`Error::UnsupportedKeyType`]
@@ -79,11 +88,7 @@ fn sign_rsa_pss<R: RngCore + CryptoRng>(
     straumr_crypto::with_digest!(hash, D => {
         PssSpec::<Mgf1Scheme<D>>::new(PssSalt::Digest).sign(key, content, rng)
     })
-    .map_err(|error| match error {
-        straumr_crypto::rsa::Error::Entropy(error) => Error::Entropy(error),
-        straumr_crypto::rsa::Error::InvalidKey => Error::OwnSignatureInvalid,
-        _ => Error::HandshakeFailure,
-    })
+    .map_err(rsa_signing_error)
 }
 
 /// Preference within each SPKI family. Only TLS 1.2 permits the PKCS#1
@@ -119,11 +124,7 @@ fn sign_rsa_tls12<R: RngCore + CryptoRng>(
         _ => return sign_rsa_pss(key, scheme, content, rng),
     };
     straumr_crypto::with_digest!(hash, D => key.sign_pkcs1v15_with_rng::<D, _>(content, rng))
-        .map_err(|error| match error {
-            straumr_crypto::rsa::Error::Entropy(error) => Error::Entropy(error),
-            straumr_crypto::rsa::Error::InvalidKey => Error::OwnSignatureInvalid,
-            _ => Error::HandshakeFailure,
-        })
+        .map_err(rsa_signing_error)
 }
 
 /// The client borrows the configured entropy source only while creating
@@ -399,6 +400,30 @@ mod tests {
 
     const TLS12: ProtocolVersion = ProtocolVersion::TLSv1_2;
     const TLS13: ProtocolVersion = ProtocolVersion::TLSv1_3;
+
+    #[test]
+    fn rsa_signing_keeps_the_local_cause() {
+        use straumr_crypto::rsa::Error as Rsa;
+        let rng = straumr_crypto::rng::RngError::Unavailable;
+        assert_eq!(rsa_signing_error(Rsa::Entropy(rng)), Error::Entropy(rng));
+        assert_eq!(
+            rsa_signing_error(Rsa::InvalidKey),
+            Error::OwnSignatureInvalid
+        );
+        let cause = Rsa::MessageTooLong;
+        let error = rsa_signing_error(cause);
+        assert_eq!(error, Error::RsaSigning(cause));
+        assert_eq!(
+            core::error::Error::source(&error)
+                .unwrap()
+                .downcast_ref::<Rsa>(),
+            Some(&cause)
+        );
+        assert_eq!(
+            alloc::format!("{}", crate::WithCauses(&error)),
+            alloc::format!("{error}: {cause}")
+        );
+    }
 
     /// The private operation's error reaches TLS in every padding.
     #[test]

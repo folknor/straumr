@@ -152,11 +152,15 @@ fn tls12_exporter_agrees_both_sides() {
     let too_long = alloc::vec![0x5au8; u16::MAX as usize + 1];
     assert!(matches!(
         client.tls_exporter(b"EXPERIMENTAL-test", Some(&too_long), &mut c_max),
-        Err(crate::tls::Error::IllegalParameter)
+        Err(crate::tls::Error::Exporter(
+            crate::tls::ExporterFault::ContextLength
+        ))
     ));
     assert!(matches!(
         server.tls_exporter(b"EXPERIMENTAL-test", Some(&too_long), &mut s_max),
-        Err(crate::tls::Error::IllegalParameter)
+        Err(crate::tls::Error::Exporter(
+            crate::tls::ExporterFault::ContextLength
+        ))
     ));
 
     // What TLS 1.2 derives for itself under the same secret is no label for
@@ -170,7 +174,9 @@ fn tls12_exporter_agrees_both_sides() {
     ] {
         for context in [None, Some(&b"binding"[..])] {
             let mut out = [0u8; 48];
-            let refused = Err(crate::tls::Error::IllegalParameter);
+            let refused = Err(crate::tls::Error::Exporter(
+                crate::tls::ExporterFault::ReservedLabel,
+            ));
             assert_eq!(client.tls_exporter(label, context, &mut out), refused);
             assert_eq!(server.tls_exporter(label, context, &mut out), refused);
             assert_eq!(out, [0; 48]);
