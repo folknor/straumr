@@ -1,6 +1,7 @@
 //! What ends a connection before a version is chosen, and who answers it.
 
 use super::*;
+use crate::tls::TlsLimit;
 use crate::tls::codec::write_record;
 use crate::tls::limits::{MAX_HS_PEEK, MAX_QUIET_MESSAGES};
 use crate::tls::pair::drive_pair;
@@ -11,6 +12,9 @@ use crate::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
 use AlertDescription as A;
 use ProtocolVersion::{TLSv1_2, TLSv1_3};
 use alloc::vec;
+
+const FLOOD: Error = Error::Limit(TlsLimit::QuietMessages);
+const LONG_HELLO: Error = Error::Limit(TlsLimit::ClientHello);
 
 mod hello;
 
@@ -177,14 +181,14 @@ fn a_cancellation_by_warning_is_passed_over_and_counted() {
         (Error::AlertReceived(A::CloseNotify), vec![])
     );
 
-    let mut wire = alert(CANCELED).repeat(usize::from(MAX_QUIET_MESSAGES));
+    let mut wire = alert(CANCELED).repeat(usize::from(MAX_QUIET_MESSAGES.max()));
     assert_eq!(ClientHelloPeeker::default().feed(&wire), Ok(None));
     // What ends the connection is told, however many came before it.
     let last = [&wire[..], &alert([2, 40])].concat();
     let expected = Error::AlertReceived(A::HandshakeFailure);
     assert_eq!(ends(BOTH, &last), (expected, vec![]));
     wire.extend(alert(CANCELED));
-    assert_eq!(ends(BOTH, &wire), (Error::PeerFlood, vec![[2, 47]]));
+    assert_eq!(ends(BOTH, &wire), (FLOOD, vec![[2, 47]]));
 }
 
 /// A server that has not chosen a version answers as one that has.
@@ -216,7 +220,7 @@ fn what_is_no_hello_gets_one_alert() {
     // A 65533-byte body exceeds the cap by one with its handshake header.
     let wire = [handshake(&[1, 0]), handshake(&[0xff, 0xfd])].concat();
     for versions in [BOTH, &[TLSv1_3], &[TLSv1_2]] {
-        assert_eq!(ends(versions, &wire), (Error::Decode, vec![[2, 50]]));
+        assert_eq!(ends(versions, &wire), (LONG_HELLO, vec![[2, 50]]));
     }
 }
 
@@ -291,13 +295,13 @@ fn what_is_behind_the_hello_is_judged_last() {
         (
             handshake(&[&old[..], &TOO_LONG].concat()),
             true,
-            Error::Decode,
+            LONG_HELLO,
             50,
         ),
         (
             handshake(&[&new[..], &TOO_LONG].concat()),
             true,
-            Error::Decode,
+            LONG_HELLO,
             50,
         ),
         // RFC 8446 §5.1: a change of keys follows the hello, and not one byte comes between.
@@ -371,8 +375,8 @@ fn the_major_version_of_an_early_record_is_judged_by_the_version_chosen() {
 /// The engine goes on with the count of what was passed over before it was there.
 #[test]
 fn alerts_ahead_of_the_hello_count_for_the_engine() {
-    let most = usize::from(MAX_QUIET_MESSAGES);
-    let flood = (Error::PeerFlood, vec![[2, 47]]);
+    let most = usize::from(MAX_QUIET_MESSAGES.max());
+    let flood = (FLOOD, vec![[2, 47]]);
     for (version, next) in [
         (TLSv1_2, record(ContentType::Handshake, &[16, 0, 0, 0])),
         (TLSv1_3, record(ContentType::ChangeCipherSpec, &[1])),
@@ -390,7 +394,7 @@ fn alerts_ahead_of_the_hello_count_for_the_engine() {
             .feed(&[alert(CANCELED).repeat(most - 1), hello].concat())
             .unwrap();
         assert_eq!(server.negotiated_version(), Some(version));
-        assert_eq!(server.feed(&next), Err(Error::PeerFlood));
+        assert_eq!(server.feed(&next), Err(FLOOD));
     }
     // One that cannot be read is no message to count.
     let hello = cut(&repetitive_hello(), usize::MAX);
@@ -495,7 +499,7 @@ fn a_version_is_known_beside_a_refusal_in_the_same_read() {
 fn a_client_that_gives_up_has_no_version() {
     let mut endless = vec![2, 0xff, 0xff, 0xff];
     endless.resize(16384, 0);
-    let endless = record(ContentType::Handshake, &endless).repeat(MAX_HS_PEEK / 16384 + 1);
+    let endless = record(ContentType::Handshake, &endless).repeat(MAX_HS_PEEK.max() / 16384 + 1);
     for by_caller in [false, true] {
         let mut client = client(BOTH);
         client.pop();
@@ -505,7 +509,7 @@ fn a_client_that_gives_up_has_no_version() {
         } else {
             let mut parts = endless.chunks(16389);
             let error = parts.find_map(|part| client.feed(part).err());
-            assert_eq!(error, Some(Error::Decode));
+            assert_eq!(error, Some(Error::Limit(TlsLimit::VersionSelection)));
             50
         };
         assert_eq!(client.negotiated_version(), None);
@@ -514,6 +518,38 @@ fn a_client_that_gives_up_has_no_version() {
         assert_eq!(client.feed(&endless), Err(Error::InappropriateState));
         assert_eq!(client.negotiated_version(), None);
     }
+}
+
+/// What a read has behind the ServerHello is not kept, so the bound on what is comes after the
+/// hello. The engine that was chosen finds the fault in it.
+#[test]
+fn a_read_that_decides_the_version_is_not_charged() {
+    let junk = vec![0xff; MAX_HS_PEEK.max()];
+    for version in [TLSv1_2, TLSv1_3] {
+        let mut client = client(BOTH);
+        let mut server = server(&[version]);
+        server.feed(&client.pop()).unwrap();
+        let flight = server.pop();
+        let hello = 5 + usize::from(u16::from_be_bytes([flight[3], flight[4]]));
+        client.feed(&flight[..5]).unwrap();
+        // The connection would cut it into chunks that stay below the bound.
+        let engine = client.session.live_mut().unwrap();
+        let rest = [&flight[5..hello], &junk].concat();
+        assert_eq!(engine.feed(&rest), Err(Error::RecordOverflow));
+        assert_eq!(client.negotiated_version(), Some(version));
+    }
+
+    // Without a fault: the whole flight, and data that does not wait for our Finished.
+    let mut client = client(BOTH);
+    let mut server = server(&[TLSv1_3]);
+    server.feed(&client.pop()).unwrap();
+    let mut wire = server.pop();
+    while wire.len() <= MAX_HS_PEEK.max() {
+        server.send_early(&[7; 16384]).unwrap();
+        wire.extend(server.pop());
+    }
+    assert_eq!(client.session.live_mut().unwrap().feed(&wire), Ok(()));
+    assert_eq!(client.negotiated_version(), Some(TLSv1_3));
 }
 
 /// A ServerHello by hand, which can have what no server of ours says. `extensions` is

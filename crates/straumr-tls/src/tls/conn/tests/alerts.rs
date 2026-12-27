@@ -498,7 +498,7 @@ fn tls12_alerts_follow_message_boundaries() {
 fn tls12_alerts_count_each_warning_in_a_record() {
     let (mut client, mut server) = drive_ems_handshake();
     server.send_application_data(b"ready").unwrap();
-    let warnings = [1, 90].repeat(usize::from(crate::tls::limits::MAX_QUIET_MESSAGES));
+    let warnings = [1, 90].repeat(usize::from(crate::tls::limits::MAX_QUIET_MESSAGES.max()));
     server
         .test_emit_encrypted(ContentType::Alert, &warnings)
         .unwrap();
@@ -508,5 +508,8 @@ fn tls12_alerts_count_each_warning_in_a_record() {
         .test_emit_encrypted(ContentType::Alert, &[1, 90])
         .unwrap();
     client.read_tls(&server.write_tls());
-    assert_eq!(client.process_new_packets(), Err(Error::PeerFlood));
+    assert_eq!(
+        client.process_new_packets(),
+        Err(Error::Limit(crate::tls::TlsLimit::QuietMessages))
+    );
 }

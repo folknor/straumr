@@ -98,7 +98,10 @@ fn sealed_output_reports_a_close_that_could_not_be_queued() {
     assert!(server.is_handshake_complete());
     server.set_write_seq_for_test(u64::MAX);
     for _ in 0..2 {
-        assert_eq!(server.close_notify(), Err(Error::TooManyRecords));
+        assert_eq!(
+            server.close_notify(),
+            Err(Error::Limit(crate::tls::TlsLimit::WriteKeyRecords))
+        );
         assert!(server.write_tls().is_empty());
     }
 }

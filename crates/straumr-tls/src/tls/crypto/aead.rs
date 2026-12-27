@@ -18,19 +18,10 @@
 use super::schedule::{HashAlg, Secret, traffic_key_iv};
 use super::suite::AeadAlg;
 use crate::tls::codec::{RECORD_HEADER_LEN, RecordHeader, encode_header};
-use crate::tls::{ContentType, Error};
+use crate::tls::limits::{Bound, MAX_READ_KEY_RECORDS, write_key_records};
+use crate::tls::{ContentType, Error, InternalFault};
 use alloc::vec::Vec;
 use straumr_crypto::cipher::{Aead, AeadTag, Nonce96};
-
-/// Read-side ceiling on the record sequence number. RFC 8446 §5.5 bounds
-/// what a *sender* may protect under one key (it is the sender's plaintext
-/// the AES-GCM confidentiality bound protects, and the sender's job to
-/// rekey); the receiver's only hard requirement is §5.3's "the sequence
-/// number MUST NOT wrap". Enforcing the sender's cap on the read side used
-/// to fail the connection after 2²³ inbound records against peers that never
-/// initiate `KeyUpdate` on their own (OpenSSL, Go), which a long-lived bulk
-/// transfer reaches in a few GiB of small records.
-const MAX_READ_SEQ: u64 = u64::MAX;
 
 /// Write-side record count at which the engines initiate a `KeyUpdate`.
 ///
@@ -55,7 +46,9 @@ pub(crate) struct RecordCrypter {
     seq: u64,
     /// The write-side per-key ceiling for this AEAD
     /// ([`AeadAlg::max_tls_write_records_per_key`]).
-    max_write: u64,
+    max_write: Bound<u64>,
+    #[cfg(test)]
+    fail_seals: bool,
 }
 
 impl RecordCrypter {
@@ -69,26 +62,26 @@ impl RecordCrypter {
             aead,
             iv,
             seq: 0,
-            max_write: alg.max_tls_write_records_per_key(),
+            max_write: write_key_records(alg.max_tls_write_records_per_key()),
+            #[cfg(test)]
+            fail_seals: false,
         }
     }
 
     /// The per-record nonce for the *current* sequence number - static IV XOR
     /// the 64-bit big-endian sequence number (right-aligned) - WITHOUT
-    /// advancing the counter. Returns `Err(TooManyRecords)` once the sequence
+    /// advancing the counter. Fails once the sequence
     /// number reaches `cap`: the write side passes the RFC 8446 §5.5 per-key
     /// limit (the AEAD's [`AeadAlg::max_tls_write_records_per_key`],
     /// "`KeyUpdate` first"), the read side the
-    /// wrap-around guard ([`MAX_READ_SEQ`]).
+    /// wrap-around guard ([`MAX_READ_KEY_RECORDS`]).
     ///
     /// The read path deliberately peeks rather than consumes: a record that
     /// fails the AEAD check was never accepted, and the RFC 8446 §4.2.10
     /// "skip rejected early data" path must be able to discard it and try the
     /// *same* sequence number against the next record.
-    fn peek_nonce(&self, cap: u64) -> Result<[u8; 12], Error> {
-        if self.seq >= cap {
-            return Err(Error::TooManyRecords);
-        }
+    fn peek_nonce(&self, cap: Bound<u64>) -> Result<[u8; 12], Error> {
+        cap.check_next(self.seq)?;
         let mut nonce = self.iv;
         let seq = self.seq.to_be_bytes();
         for i in 0..8 {
@@ -108,8 +101,8 @@ impl RecordCrypter {
     /// The number of records already protected/accepted under this key. Used
     /// by the state machines to initiate a `KeyUpdate` once the rekey cadence
     /// ([`KEY_UPDATE_SOFT_LIMIT`]) is reached, well before the suite's hard
-    /// per-key ceiling turns every further `encrypt` into
-    /// `Err(TooManyRecords)`.
+    /// per-key ceiling refuses every further
+    /// `encrypt`.
     pub(crate) fn seq(&self) -> u64 {
         self.seq
     }
@@ -122,12 +115,19 @@ impl RecordCrypter {
         self.seq = seq;
     }
 
+    /// Test hook: from now on every seal is taken for a failed one, which no length that TLS
+    /// allows brings about.
+    #[cfg(test)]
+    pub(crate) fn fail_seals_for_test(&mut self) {
+        self.fail_seals = true;
+    }
+
     /// Encrypts one record, returning the complete wire `TLSCiphertext`
     /// (5-byte header included). `content_type` is the true inner content type;
     /// no padding is added.
     ///
-    /// Returns `Err(TooManyRecords)` once the per-key record cap is hit and
-    /// `Err(RecordOverflow)` if `content` would exceed the `2^14` plaintext
+    /// Fails with `TlsLimit::WriteKeyRecords` once the per-key record cap is hit and
+    /// with `InternalFault::RecordLength` if `content` would exceed the `2^14` plaintext
     /// fragment limit (RFC 8446 §5.1). The engines use
     /// [`Self::encrypt_into`]; this wrapper serves the tests.
     #[cfg(test)]
@@ -150,14 +150,15 @@ impl RecordCrypter {
         content: &[u8],
         out: &mut Vec<u8>,
     ) -> Result<(), Error> {
+        const TOO_LONG: Error = Error::Internal(InternalFault::RecordLength);
         if content.len() > crate::tls::codec::MAX_PLAINTEXT_FRAGMENT {
-            return Err(Error::RecordOverflow);
+            return Err(TOO_LONG);
         }
         let fragment_len = content.len() + 1 + AEAD_TAG_LEN; // inner + type byte + tag
         let header = encode_header(
             ContentType::ApplicationData,
             crate::tls::ProtocolVersion::TLSv1_2,
-            u16::try_from(fragment_len).map_err(|_| Error::RecordOverflow)?,
+            u16::try_from(fragment_len).map_err(|_| TOO_LONG)?,
         );
         let nonce = self.next_nonce()?;
 
@@ -168,8 +169,14 @@ impl RecordCrypter {
         out.push(content_type.as_u8());
         let sealed = self
             .aead
-            .seal(Nonce96(nonce), &header, &mut out[inner_start..])
-            .map_err(|_| Error::RecordOverflow);
+            .seal(Nonce96(nonce), &header, &mut out[inner_start..]);
+        #[cfg(test)]
+        let sealed = if self.fail_seals {
+            Err(straumr_crypto::cipher::AeadError::InputTooLong)
+        } else {
+            sealed
+        };
+        let sealed = sealed.map_err(|cause| Error::Internal(InternalFault::RecordSeal(cause)));
         // Never leave the plaintext in what goes to the peer.
         let tag = sealed.inspect_err(|_| out.truncate(inner_start - RECORD_HEADER_LEN))?;
         out.extend_from_slice(&tag.0);
@@ -211,7 +218,7 @@ impl RecordCrypter {
 
         // Peek, don't consume: the sequence number advances only once the
         // AEAD has actually accepted the record (see `peek_nonce`).
-        let nonce = self.peek_nonce(MAX_READ_SEQ)?;
+        let nonce = self.peek_nonce(MAX_READ_KEY_RECORDS)?;
         if self.aead.open(Nonce96(nonce), header, buf, &tag).is_err() {
             return Err(Error::BadRecordMac);
         }
@@ -249,7 +256,43 @@ impl Drop for RecordCrypter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tls::TlsLimit;
     use straumr_test_support::from_hex_vec;
+
+    const WRITE_FULL: Error = Error::Limit(TlsLimit::WriteKeyRecords);
+    const READ_FULL: Error = Error::Limit(TlsLimit::ReadKeyRecords);
+
+    /// A record that is too long costs no sequence number, and one that the cipher does not
+    /// seal costs its own. Neither leaves anything behind, the plaintext least of all.
+    #[test]
+    fn a_record_that_is_not_built_leaves_no_trace() {
+        use straumr_crypto::cipher::AeadError;
+        let secret = Secret::new(&[0x77; 32]);
+        let mut writer = RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, &secret);
+        let mut out = alloc::vec![1, 2, 3];
+        let long = alloc::vec![0; crate::tls::codec::MAX_PLAINTEXT_FRAGMENT + 1];
+        let ct = ContentType::ApplicationData;
+        // The length comes before the room under the key.
+        writer.set_seq_for_test(u64::MAX);
+        assert_eq!(
+            writer.encrypt_into(ct, &long, &mut out),
+            Err(Error::Internal(InternalFault::RecordLength))
+        );
+        writer.set_seq_for_test(7);
+        assert_eq!(
+            writer.encrypt_into(ct, &long, &mut out),
+            Err(Error::Internal(InternalFault::RecordLength))
+        );
+        assert_eq!((writer.seq(), &out[..]), (7, &[1, 2, 3][..]));
+        writer.fail_seals_for_test();
+        assert_eq!(
+            writer.encrypt_into(ct, b"secret", &mut out),
+            Err(Error::Internal(InternalFault::RecordSeal(
+                AeadError::InputTooLong
+            )))
+        );
+        assert_eq!((writer.seq(), &out[..]), (8, &[1, 2, 3][..]));
+    }
 
     // RFC 8448 §3: the server's first encrypted handshake record (the flight
     // carrying EncryptedExtensions, Certificate, CertificateVerify, Finished),
@@ -377,7 +420,7 @@ mod tests {
         let mut reader = RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, &secret);
         let header = [23, 3, 3, 0, 0];
 
-        reader.set_seq_for_test(MAX_READ_SEQ);
+        reader.set_seq_for_test(MAX_READ_KEY_RECORDS.max());
         let mut short = [0; AEAD_TAG_LEN - 1];
         assert_eq!(
             reader.decrypt_in_place(&header, &mut short),
@@ -434,14 +477,11 @@ mod tests {
         assert!(writer.encrypt(ContentType::ApplicationData, b"x").is_ok());
         assert!(matches!(
             writer.encrypt(ContentType::ApplicationData, b"x"),
-            Err(Error::TooManyRecords)
+            Err(WRITE_FULL)
         ));
         // And the read side refuses to let the sequence number wrap.
         reader.set_seq_for_test(u64::MAX);
-        assert!(matches!(
-            reader.decrypt(&header, &fragment),
-            Err(Error::TooManyRecords)
-        ));
+        assert!(matches!(reader.decrypt(&header, &fragment), Err(READ_FULL)));
     }
 
     /// The published per-key ceilings, pinned as literals so a change to the
@@ -477,7 +517,7 @@ mod tests {
         assert!(w.encrypt(ContentType::ApplicationData, b"x").is_ok());
         assert!(matches!(
             w.encrypt(ContentType::ApplicationData, b"x"),
-            Err(Error::TooManyRecords)
+            Err(WRITE_FULL)
         ));
     }
 

@@ -6,7 +6,7 @@
 //! record-protection layer); here we only frame the opaque payload.
 
 use crate::tls::limits::{MAX_FRAGMENT, RECORD_HEADER_LEN};
-use crate::tls::{ContentType, Error, ProtocolVersion};
+use crate::tls::{ContentType, Error, InternalFault, ProtocolVersion};
 use alloc::vec::Vec;
 
 /// Preserve the received legacy version for authentication.
@@ -77,7 +77,7 @@ pub(crate) fn is_legal_record_version(version: u16) -> bool {
 
 /// Writes a record (header + `fragment`) to `out`.
 ///
-/// Refuses (`Err(RecordOverflow)`, nothing written) a fragment longer than
+/// Refuses (`InternalFault::RecordLength`, nothing written) a fragment longer than
 /// [`MAX_FRAGMENT`], the ciphertext ceiling for supported suites: the length
 /// field is 16 bits, so a longer fragment used to be framed with a
 /// silently truncated length and the peer would have read the tail as the
@@ -89,10 +89,11 @@ pub(crate) fn write_record(
     version: ProtocolVersion,
     fragment: &[u8],
 ) -> Result<(), Error> {
+    const TOO_LONG: Error = Error::Internal(InternalFault::RecordLength);
     if fragment.len() > MAX_FRAGMENT {
-        return Err(Error::RecordOverflow);
+        return Err(TOO_LONG);
     }
-    let len = u16::try_from(fragment.len()).map_err(|_| Error::RecordOverflow)?;
+    let len = u16::try_from(fragment.len()).map_err(|_| TOO_LONG)?;
     out.extend_from_slice(&encode_header(ct, version, len));
     out.extend_from_slice(fragment);
     Ok(())
@@ -172,7 +173,7 @@ mod tests {
                 ProtocolVersion::TLSv1_2,
                 &too_big
             ),
-            Err(Error::RecordOverflow)
+            Err(Error::Internal(InternalFault::RecordLength))
         ));
         assert!(
             out.is_empty(),
@@ -187,7 +188,7 @@ mod tests {
                 ProtocolVersion::TLSv1_2,
                 &huge
             ),
-            Err(Error::RecordOverflow)
+            Err(Error::Internal(InternalFault::RecordLength))
         ));
         assert!(out.is_empty());
         // Exactly the ceiling still frames.

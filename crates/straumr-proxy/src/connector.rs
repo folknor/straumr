@@ -2028,7 +2028,10 @@ mod tests {
         use io::ErrorKind::*;
         let wire = |kind: io::ErrorKind| io::Error::new(kind, Wire(kind.into()));
         let truncated = io::Error::new(UnexpectedEof, straumr_tls::tls::Error::Truncated);
-        let bad = io::Error::new(InvalidData, straumr_tls::tls::Error::QuietLimit);
+        let bad = io::Error::new(
+            InvalidData,
+            straumr_tls::tls::Error::Limit(straumr_tls::tls::TlsLimit::QuietBytes),
+        );
         for (error, expected) in [
             (wire(ConnectionReset), Transport),
             (wire(WriteZero), Transport),

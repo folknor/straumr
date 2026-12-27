@@ -663,7 +663,7 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection<R> {
     /// anything after our own `close_notify`. Both misuses are reported as
     /// `InappropriateState`; the read side is unaffected).
     ///
-    /// Returns `Err(TooManyRecords)` if the write side hit the per-key
+    /// Fails with `TlsLimit::WriteKeyRecords` if the write side hit the per-key
     /// record-sequence cap and the record could not be protected - the bytes
     /// were NOT transmitted. The automatic `KeyUpdate` normally rekeys long
     /// before that point (see `ConnectionCore::send_application_data`).

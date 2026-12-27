@@ -1,4 +1,8 @@
 use super::*;
+use crate::tls::TlsLimit;
+
+const IN_A_ROW: u32 = crate::tls::limits::MAX_CONSECUTIVE_KEY_UPDATES.max();
+const RUN: Error = Error::Limit(TlsLimit::ConsecutiveKeyUpdates);
 
 /// `request_key_update` on the client side rolls the client's write keys
 /// forward, the server replies with its own `KeyUpdate(not_requested)`,
@@ -186,7 +190,7 @@ fn key_update_flood_is_rate_limited() {
         }
     }
     assert!(
-        matches!(err, Some(Error::PeerFlood)),
+        matches!(err, Some(RUN)),
         "a KeyUpdate flood must be refused, got {err:?}"
     );
 }
@@ -197,12 +201,11 @@ fn key_update_flood_is_rate_limited() {
 /// row.
 #[test]
 fn key_update_flood_is_rate_limited_on_the_client_too() {
-    use crate::tls::limits::MAX_CONSECUTIVE_KEY_UPDATES;
     let (server_config, cert_der) = rsa_server();
     let (mut client, mut server) =
         connected_pair_with_identity(server_config, cert_der, b"ku-flood-c");
 
-    for i in 0..MAX_CONSECUTIVE_KEY_UPDATES {
+    for i in 0..IN_A_ROW {
         server.emit_key_update_for_test().unwrap();
         client.read_tls(&server.write_tls());
         client
@@ -215,9 +218,9 @@ fn key_update_flood_is_rate_limited_on_the_client_too() {
     server.emit_key_update_for_test().unwrap();
     client.read_tls(&server.write_tls());
     assert!(
-        matches!(client.process_new_packets(), Err(Error::PeerFlood)),
+        matches!(client.process_new_packets(), Err(RUN)),
         "the {}th back-to-back KeyUpdate must be refused",
-        MAX_CONSECUTIVE_KEY_UPDATES + 1
+        IN_A_ROW + 1
     );
 }
 
@@ -227,7 +230,6 @@ fn key_update_flood_is_rate_limited_on_the_client_too() {
 ///   directions, three times the cap.
 #[test]
 fn timer_style_key_updates_with_traffic_are_unlimited() {
-    use crate::tls::limits::MAX_CONSECUTIVE_KEY_UPDATES;
     let (server_config, cert_der) = rsa_server();
     let (mut client, mut server) =
         connected_pair_with_identity(server_config, cert_der, b"ku-timer");
@@ -235,7 +237,7 @@ fn timer_style_key_updates_with_traffic_are_unlimited() {
     // Client-initiated rekeys, each preceded by a record under the key
     // it retires; the server answers with data of its own before its
     // next reply, so the client sees traffic under every key too.
-    for _ in 0..MAX_CONSECUTIVE_KEY_UPDATES * 3 {
+    for _ in 0..IN_A_ROW * 3 {
         client.send_application_data(b"tick").unwrap();
         client.request_key_update().unwrap();
         server.read_tls(&client.write_tls());
@@ -247,7 +249,7 @@ fn timer_style_key_updates_with_traffic_are_unlimited() {
         assert_eq!(client.take_received_plaintext(), b"tock");
     }
     // Server-initiated rekeys, same shape.
-    for _ in 0..MAX_CONSECUTIVE_KEY_UPDATES * 3 {
+    for _ in 0..IN_A_ROW * 3 {
         server.send_application_data(b"tick").unwrap();
         server.request_key_update().unwrap();
         client.read_tls(&server.write_tls());
@@ -270,7 +272,6 @@ fn timer_style_key_updates_with_traffic_are_unlimited() {
 /// back-to-back updates begin.
 #[test]
 fn key_update_run_is_reset_by_traffic() {
-    use crate::tls::limits::MAX_CONSECUTIVE_KEY_UPDATES;
     let (server_config, cert_der) = rsa_server();
     let (mut client, mut server) =
         connected_pair_with_identity(server_config, cert_der, b"ku-reset");
@@ -278,7 +279,7 @@ fn key_update_run_is_reset_by_traffic() {
     // A run of exactly the cap: every update is the only record under the key
     // it retires.
     fn burst(client: &mut ClientConnection, server: &mut ServerConnection<HmacDrbg<Sha256>>) {
-        for _ in 0..MAX_CONSECUTIVE_KEY_UPDATES {
+        for _ in 0..IN_A_ROW {
             client.emit_key_update_for_test().unwrap();
             server.read_tls(&client.write_tls());
             server.process_new_packets().unwrap();
@@ -301,10 +302,7 @@ fn key_update_run_is_reset_by_traffic() {
     // Without a breather the next one tips the run over the cap.
     client.emit_key_update_for_test().unwrap();
     server.read_tls(&client.write_tls());
-    assert!(matches!(
-        server.process_new_packets(),
-        Err(Error::PeerFlood)
-    ));
+    assert!(matches!(server.process_new_packets(), Err(RUN)));
 }
 
 /// RFC 9846 section 4.7.3: whoever is silent answers once, however often it is
@@ -344,8 +342,7 @@ fn a_silent_endpoint_answers_once_and_again_before_its_data() {
 /// between them.
 #[test]
 fn a_request_waits_for_the_one_before_it() {
-    use crate::tls::limits::MAX_CONSECUTIVE_KEY_UPDATES;
-    let rounds = MAX_CONSECUTIVE_KEY_UPDATES * 3;
+    let rounds = IN_A_ROW * 3;
     let (mut client, mut server) = connected_pair(b"ku-asked");
     for _ in 0..rounds {
         client.send_application_data(b"tick").unwrap();
@@ -392,10 +389,7 @@ fn a_request_waits_for_the_one_before_it() {
             Err(error) => break error,
         }
     };
-    assert_eq!(
-        (run, error),
-        (MAX_CONSECUTIVE_KEY_UPDATES, Error::PeerFlood)
-    );
+    assert_eq!((run, error), (IN_A_ROW, RUN));
 }
 
 /// The write side used to drop records silently once the
@@ -448,14 +442,14 @@ fn write_past_the_cap_reports_instead_of_dropping() {
     server.set_write_seq_for_test(u64::MAX);
     let r = server.send_application_data(b"never reaches the wire");
     assert!(
-        matches!(r, Err(Error::TooManyRecords)),
+        matches!(r, Err(Error::Limit(TlsLimit::WriteKeyRecords))),
         "a record we could not protect must not report success, got {r:?}"
     );
     assert_eq!(server.write_seq_for_test(), Some(u64::MAX));
     assert!(server.write_tls().is_empty());
     assert!(matches!(
         server.request_key_update(),
-        Err(Error::TooManyRecords)
+        Err(Error::Limit(TlsLimit::WriteKeyRecords))
     ));
     assert!(server.write_tls().is_empty());
 }

@@ -30,7 +30,7 @@ TEST = re.compile(r"""^[ ]*\#\[(?:\w+::)?test(?:\([^\]]*\))?\]\s*
 CODE = re.compile(r"`([^`]+)`")
 
 GUIDE = ROOT / "docs/tls-trust.md"
-LIMIT = re.compile(r"^ *(?:pub\(crate\) const )?(\w+): (?:usize = )?([\d_]+)( \* 1024)?[,;]", re.M)
+LIMIT = re.compile(r"^ *(?:pub\(crate\) const )?(\w+): (?:Bound<\w+> =\s+Bound::new\()?([\d_]+)( \* 1024)?[,;]", re.M)
 # How the guide words each limit, by its name in the code.
 WORDING = {
     "certificates": "At most **{} certificates** in the chain",

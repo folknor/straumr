@@ -44,6 +44,7 @@ pub(crate) use error::ClientFault;
 pub(crate) use error::{Alert, AlertLevel};
 pub use error::{
     AlertDescription, Error, ExporterFault, InternalFault, Negotiated, OfferRefused, RetryRequest,
+    TlsLimit,
 };
 pub use groups::{NamedGroup, PrivateExchange};
 pub use identity::{Identity, ServerIdentity, SigningKey};

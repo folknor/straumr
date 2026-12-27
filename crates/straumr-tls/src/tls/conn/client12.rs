@@ -1507,7 +1507,7 @@ mod tests {
 
     /// A peer that claims a giant handshake-message length and then dribbles
     /// fragments that never complete the message must be rejected with
-    /// `RecordOverflow` once the reassembly buffer would exceed
+    /// our own limit once the reassembly buffer would exceed
     /// `MAX_HANDSHAKE_REASSEMBLY`, rather than growing without bound.
     #[test]
     fn client12_caps_handshake_reassembly() {
@@ -1535,12 +1535,13 @@ mod tests {
         )
         .unwrap();
         c.read_tls(&rec);
-        drop(c.process_new_packets());
+        c.process_new_packets().unwrap();
 
-        // Dribble plaintext handshake records until we cross the 128 KiB cap.
+        // Records of 16 KiB fill the buffer to its bound, and the next one is too much.
         let chunk = alloc::vec![0u8; 16 * 1024];
-        let mut hit_overflow = false;
-        for _ in 0..(MAX_HANDSHAKE_REASSEMBLY / chunk.len() + 2) {
+        let fits = MAX_HANDSHAKE_REASSEMBLY.max() / chunk.len() - 1;
+        let over = Err(Error::Limit(crate::tls::TlsLimit::HandshakeReassembly));
+        for n in 0..=fits {
             let mut rec = Vec::new();
             write_record(
                 &mut rec,
@@ -1550,15 +1551,9 @@ mod tests {
             )
             .unwrap();
             c.read_tls(&rec);
-            if matches!(c.process_new_packets(), Err(Error::RecordOverflow)) {
-                hit_overflow = true;
-                break;
-            }
+            let expected = if n < fits { Ok(()) } else { over.clone() };
+            assert_eq!(c.process_new_packets(), expected, "{n}");
         }
-        assert!(
-            hit_overflow,
-            "dribbled oversize handshake must be rejected with RecordOverflow"
-        );
     }
 
     /// A ServerHello picking an unsupported cipher suite is rejected with

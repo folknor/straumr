@@ -24,6 +24,72 @@
 //! below the looser layer it backs up, and keep a real handshake well inside
 //! all of them.
 
+use super::{Error, TlsLimit};
+use core::ops::Sub;
+
+/// The most of something, and the name that a refusal over it has. The two are joined here
+/// alone: a site asks one of the checks and passes on what it says. None of them counts
+/// anything, so whether an attempt that was refused is counted is up to the caller.
+///
+/// `T` is an unsigned integer. [`check_add`](Self::check_add) relies on that.
+#[derive(Clone, Copy)]
+pub(crate) struct Bound<T> {
+    max: T,
+    limit: TlsLimit,
+}
+
+impl<T: Copy + PartialOrd> Bound<T> {
+    const fn new(max: T, limit: TlsLimit) -> Self {
+        Self { max, limit }
+    }
+
+    pub(crate) const fn max(&self) -> T {
+        self.max
+    }
+
+    fn accept(&self, fits: bool) -> Result<(), Error> {
+        if fits {
+            Ok(())
+        } else {
+            Err(Error::Limit(self.limit))
+        }
+    }
+
+    /// Refuses more than the maximum.
+    pub(crate) fn check(&self, amount: T) -> Result<(), Error> {
+        self.accept(amount <= self.max)
+    }
+
+    /// Whether one more may follow the `used` ones. It adds nothing, so it is right for a
+    /// maximum that `T` cannot go beyond.
+    pub(crate) fn check_next(&self, used: T) -> Result<(), Error> {
+        self.accept(used < self.max)
+    }
+
+    /// Whether `more` may follow the `used` ones. No sum is made that could overflow.
+    pub(crate) fn check_add(&self, used: T, more: T) -> Result<(), Error>
+    where
+        T: Sub<Output = T>,
+    {
+        self.accept(used <= self.max && more <= self.max - used)
+    }
+}
+
+/// The records that a write key may protect, which its AEAD decides.
+pub(crate) const fn write_key_records(max: u64) -> Bound<u64> {
+    Bound::new(max, TlsLimit::WriteKeyRecords)
+}
+
+/// Read-side ceiling on the record sequence number. RFC 8446 §5.5 bounds
+/// what a *sender* may protect under one key (it is the sender's plaintext
+/// the AES-GCM confidentiality bound protects, and the sender's job to
+/// rekey); the receiver's only hard requirement is §5.3's "the sequence
+/// number MUST NOT wrap". Enforcing the sender's cap on the read side used
+/// to fail the connection after 2²³ inbound records against peers that never
+/// initiate `KeyUpdate` on their own (OpenSSL, Go), which a long-lived bulk
+/// transfer reaches in a few GiB of small records.
+pub(crate) const MAX_READ_KEY_RECORDS: Bound<u64> = Bound::new(u64::MAX, TlsLimit::ReadKeyRecords);
+
 /// Content type, legacy version and fragment length.
 pub(crate) const RECORD_HEADER_LEN: usize = 5;
 
@@ -43,24 +109,27 @@ pub(crate) const MAX_FRAGMENT: usize = MAX_PLAINTEXT_FRAGMENT + 256;
 /// coming out of them. Tickets and key updates cost the peer little and give
 /// the reader nothing, so there is an end to them. Well above what any
 /// handshake takes.
-pub(crate) const MAX_QUIET_BYTES: usize = 1 << 20;
+pub(crate) const MAX_QUIET_BYTES: Bound<usize> = Bound::new(1 << 20, TlsLimit::QuietBytes);
 
 /// Handshake and other non-application messages the record core accepts in a
 /// row without application data. Counted per message, not per fragment, so a
 /// fragmented certificate counts once. A `KeyUpdate` that answers a request of
 /// ours does not count.
-pub(crate) const MAX_QUIET_MESSAGES: u16 = 1024;
+pub(crate) const MAX_QUIET_MESSAGES: Bound<u16> = Bound::new(1024, TlsLimit::QuietMessages);
 
-/// Consecutive zero-length records the record core accepts before failing
-/// the connection.
-pub(crate) const MAX_EMPTY_RECORDS: u8 = 32;
+/// Zero-length application records the record core accepts before failing the
+/// connection. One with data or a fragment of a handshake message starts the count again,
+/// an alert does not.
+pub(crate) const MAX_EMPTY_RECORDS: Bound<u8> = Bound::new(32, TlsLimit::EmptyApplicationRecords);
 
 /// Decrypted application bytes the record core buffers for a reader.
-/// Exceeding this causes a terminal `PlaintextBufferFull` on feed.
-pub(crate) const MAX_PENDING_PLAINTEXT: usize = 4 * 1024 * 1024;
+/// Exceeding this ends the connection on feed.
+pub(crate) const MAX_PENDING_PLAINTEXT: Bound<usize> =
+    Bound::new(4 * 1024 * 1024, TlsLimit::UnreadPlaintext);
 
 /// Limit on sealed bytes when `Connection::send` adds to a nonempty
-/// queue. Draining the queue allows a single larger write.
+/// queue. Draining the queue allows a single larger write. It is no [`Bound`], since
+/// nothing is over then: `OutputBufferFull` asks for the same call again.
 pub(crate) const MAX_PENDING_OUTPUT: usize = 4 * 1024 * 1024;
 
 /// Flood guard on post-handshake `KeyUpdate` messages (RFC 8446 §4.6.3),
@@ -75,7 +144,7 @@ pub(crate) const MAX_PENDING_OUTPUT: usize = 4 * 1024 * 1024;
 /// key it retires (the read sequence number is at most 1 when it is
 /// processed) extends the run; any other record under that key - application
 /// data, a ticket, an alert - resets it to zero. Once a run exceeds this
-/// constant the connection is failed as `PeerFlood`. A peer that
+/// constant the connection is failed. A peer that
 /// rekeys on a timer over live traffic is therefore never limited, however
 /// long the connection lives; only a peer sending nothing but `KeyUpdate`s,
 /// sixty-five in a row, is cut off. One that hides them from this count, by
@@ -83,11 +152,13 @@ pub(crate) const MAX_PENDING_OUTPUT: usize = 4 * 1024 * 1024;
 /// [`MAX_QUIET_MESSAGES`]. (A legitimate peer that rekeys
 /// *because* the key is nearing its per-key record cap always has traffic
 /// under it.)
-pub(crate) const MAX_CONSECUTIVE_KEY_UPDATES: u32 = 64;
+pub(crate) const MAX_CONSECUTIVE_KEY_UPDATES: Bound<u32> =
+    Bound::new(64, TlsLimit::ConsecutiveKeyUpdates);
 
 /// The updates one side may send in the life of a connection (RFC 9846
 /// §4.7.3). Only the sender keeps to it.
-pub(crate) const MAX_SENT_KEY_UPDATES: u64 = (1 << 48) - 1;
+pub(crate) const MAX_SENT_KEY_UPDATES: Bound<u64> =
+    Bound::new((1 << 48) - 1, TlsLimit::SentKeyUpdates);
 
 /// Maximum bytes the handshake-message reassembly buffer is allowed to hold
 /// at once. The TLS record layer caps a single record's plaintext at
@@ -99,34 +170,36 @@ pub(crate) const MAX_SENT_KEY_UPDATES: u64 = (1 << 48) - 1;
 /// 128 KiB comfortably covers a real-world chain (4-5 X.509 certs of a few
 /// kilobytes each, a hybrid ML-KEM keyshare blob) with margin to spare, and is far below what an oversized
 /// handshake message could justify.
-pub(crate) const MAX_HANDSHAKE_REASSEMBLY: usize = 128 * 1024;
+pub(crate) const MAX_HANDSHAKE_REASSEMBLY: Bound<usize> =
+    Bound::new(128 * 1024, TlsLimit::HandshakeReassembly);
 
 /// ClientHello including its four-byte handshake header, in every engine.
-pub(crate) const MAX_CLIENT_HELLO: usize = 64 * 1024;
+pub(crate) const MAX_CLIENT_HELLO: Bound<usize> = Bound::new(64 * 1024, TlsLimit::ClientHello);
 
-/// A deferred client bounds the bytes retained for an incomplete ServerHello.
+/// A deferred client bounds the bytes it retains until the ServerHello is complete, record
+/// headers and passed-over alerts included.
 /// Offer the bytes to the engine first: a large read may already decide the
 /// version and include the rest of the server flight.
-pub(crate) const MAX_HS_PEEK: usize = 64 * 1024;
+pub(crate) const MAX_HS_PEEK: Bound<usize> = Bound::new(64 * 1024, TlsLimit::VersionSelection);
 
-/// Upper bound on a HelloRetryRequest `cookie` we are willing to echo in the
-/// retry ClientHello (RFC 8446 §4.2.2). The wire vector allows up to 2^16-1
+/// Upper bound on the body of a HelloRetryRequest `cookie` extension, the length of the
+/// cookie included, that we are willing to echo in the retry ClientHello (RFC 8446 §4.2.2). The wire vector allows up to 2^16-1
 /// bytes, but the cookie has to fit *inside* CH2 alongside the key shares. A
 /// pre-auth peer that sent a 64 KiB cookie would otherwise push the
 /// encoder past the `u16` extensions-block length. Real stateless-HRR cookies
 /// are a transcript hash plus a little state (tens to a few hundred bytes);
 /// 8 KiB is ample and keeps CH2 well inside the wire limits.
-pub(crate) const MAX_HRR_COOKIE_LEN: usize = 8 * 1024;
+pub(crate) const MAX_HRR_COOKIE_LEN: Bound<usize> = Bound::new(8 * 1024, TlsLimit::RetryCookie);
 
 /// Leave room for the retry cookie and the other ClientHello extensions.
-pub(crate) const MAX_ALPN_BYTES: usize = u16::MAX as usize - MAX_HRR_COOKIE_LEN - 8 * 1024;
+pub(crate) const MAX_ALPN_BYTES: usize = u16::MAX as usize - MAX_HRR_COOKIE_LEN.max() - 8 * 1024;
 
-/// Upper bound on the number of extensions accepted in a single handshake
-/// message. Real hellos carry well under 30 even with GREASE + ECH
+/// Upper bound on the number of extensions accepted in a single list, of which a
+/// TLS 1.3 Certificate has one for each entry. Real hellos carry well under 30 even with GREASE + ECH
 /// extensions. The cap keeps the codec's linear duplicate scan from being
 /// quadratic on attacker-controlled input (~16k minimal extensions would
 /// otherwise force ~10^8 comparisons per ClientHello).
-pub(crate) const MAX_EXTENSIONS: usize = 64;
+pub(crate) const MAX_EXTENSIONS: Bound<usize> = Bound::new(64, TlsLimit::Extensions);
 
 /// What a TLS 1.3 server skips of the early data it declined before a record
 /// that cannot be opened is fatal again (RFC 8446 §4.2.10), counted in whole
@@ -173,22 +246,24 @@ pub(crate) const SIGNER_WAIT_SLICE: core::time::Duration = core::time::Duration:
 
 // A whole handshake flight (several messages, each up to the reassembly cap)
 // fits inside the driver's quiet budget.
-const _: () = assert!(MAX_QUIET_BYTES >= 4 * MAX_HANDSHAKE_REASSEMBLY);
+const _: () = assert!(MAX_QUIET_BYTES.max() >= 4 * MAX_HANDSHAKE_REASSEMBLY.max());
 // The driver's byte budget binds before the core's message count whenever
 // the messages are anywhere near full records.
-const _: () = assert!(MAX_QUIET_BYTES < MAX_QUIET_MESSAGES as usize * MAX_PLAINTEXT_FRAGMENT);
-// All that can be read before a handshake is done fits into the engine.
 const _: () =
-    assert!(SIGNER_LISTEN_BYTES + DRIVER_READ_CHUNK + MAX_QUIET_BYTES < MAX_PENDING_PLAINTEXT);
+    assert!(MAX_QUIET_BYTES.max() < MAX_QUIET_MESSAGES.max() as usize * MAX_PLAINTEXT_FRAGMENT);
+// All that can be read before a handshake is done fits into the engine.
+const _: () = assert!(
+    SIGNER_LISTEN_BYTES + DRIVER_READ_CHUNK + MAX_QUIET_BYTES.max() < MAX_PENDING_PLAINTEXT.max()
+);
 // A run of key updates is cut off before the general message count.
-const _: () = assert!(MAX_CONSECUTIVE_KEY_UPDATES < MAX_QUIET_MESSAGES as u32);
-const _: () = assert!((MAX_EMPTY_RECORDS as u16) < MAX_QUIET_MESSAGES);
+const _: () = assert!(MAX_CONSECUTIVE_KEY_UPDATES.max() < MAX_QUIET_MESSAGES.max() as u32);
+const _: () = assert!((MAX_EMPTY_RECORDS.max() as u16) < MAX_QUIET_MESSAGES.max());
 // The handshake buffer accommodates a complete ClientHello and the
 // ServerHello a deferred client retains for version selection.
-const _: () = assert!(MAX_CLIENT_HELLO <= MAX_HANDSHAKE_REASSEMBLY);
-const _: () = assert!(MAX_HS_PEEK <= MAX_HANDSHAKE_REASSEMBLY);
+const _: () = assert!(MAX_CLIENT_HELLO.max() <= MAX_HANDSHAKE_REASSEMBLY.max());
+const _: () = assert!(MAX_HS_PEEK.max() <= MAX_HANDSHAKE_REASSEMBLY.max());
 // An echoed cookie fits in one ClientHello.
-const _: () = assert!(MAX_HRR_COOKIE_LEN < u16::MAX as usize);
+const _: () = assert!(MAX_HRR_COOKIE_LEN.max() < u16::MAX as usize);
 // 16384 bytes of early data in records of 63: 261 of them, each with a header,
 // the inner content type and a tag.
 const _: () = assert!(
@@ -200,57 +275,85 @@ fn published_limits_match_the_engines() {
     use alloc::format;
 
     let readme = include_str!("../../README.md");
-    assert_eq!(MAX_QUIET_BYTES % (1024 * 1024), 0);
-    let quiet = MAX_QUIET_BYTES / (1024 * 1024);
+    assert_eq!(MAX_QUIET_BYTES.max() % (1024 * 1024), 0);
+    let quiet = MAX_QUIET_BYTES.max() / (1024 * 1024);
     assert!(readme.contains(&format!("{quiet} MiB without")));
 
     let handbook = include_str!("../../HANDSHAKE.md");
     for (bytes, suffix) in [
         (SIGNER_LISTEN_BYTES, ", since"),
         (REJECTED_EARLY_DATA_BUDGET, ", record headers"),
-        (MAX_CLIENT_HELLO, " ClientHello"),
-        (MAX_HANDSHAKE_REASSEMBLY, " and a chain"),
+        (MAX_CLIENT_HELLO.max(), " ClientHello"),
+        (MAX_HANDSHAKE_REASSEMBLY.max(), " and a chain"),
     ] {
         assert_eq!(bytes % 1024, 0);
         assert!(handbook.contains(&format!("{} KiB{suffix}", bytes / 1024)));
     }
     let certificates = crate::tls::pki::MAX_CERTIFICATE_ENTRIES;
     assert!(handbook.contains(&format!("{certificates} certificates")));
-    assert!(handbook.contains(&format!("{MAX_EMPTY_RECORDS} consecutive empty")));
-    let events = MAX_QUIET_MESSAGES;
+    assert!(handbook.contains(&format!(
+        "{} empty application records without",
+        MAX_EMPTY_RECORDS.max()
+    )));
+    let events = MAX_QUIET_MESSAGES.max();
     assert!(handbook.contains(&format!("{},{:03}-event", events / 1000, events % 1000)));
-    assert!(handbook.contains(&format!("{MAX_CONSECUTIVE_KEY_UPDATES} key")));
+    assert!(handbook.contains(&format!("{} key", MAX_CONSECUTIVE_KEY_UPDATES.max())));
 
     let connection = include_str!("connection/mod.rs");
     let errors = include_str!("error.rs");
     let output = format!("{} MiB", MAX_PENDING_OUTPUT / (1024 * 1024));
-    let plaintext = format!("{} MiB", MAX_PENDING_PLAINTEXT / (1024 * 1024));
+    let plaintext = format!("{} MiB", MAX_PENDING_PLAINTEXT.max() / (1024 * 1024));
     assert_eq!(MAX_PENDING_OUTPUT % (1024 * 1024), 0);
-    assert_eq!(MAX_PENDING_PLAINTEXT % (1024 * 1024), 0);
+    assert_eq!(MAX_PENDING_PLAINTEXT.max() % (1024 * 1024), 0);
     assert!(handbook.contains(&format!("queue past {output}")));
     assert!(handbook.contains(&format!("{plaintext} of plaintext")));
     assert!(errors.contains(&format!("plaintext past {plaintext}")));
     assert!(errors.contains(&format!("queue past {output}")));
     assert!(connection.contains(&format!("queue past {output}")));
-    assert!(connection.contains(&format!("{} updates", MAX_CONSECUTIVE_KEY_UPDATES + 1)));
-    let hello = MAX_CLIENT_HELLO / 1024;
+    assert!(connection.contains(&format!(
+        "{} updates",
+        MAX_CONSECUTIVE_KEY_UPDATES.max() + 1
+    )));
+    let hello = MAX_CLIENT_HELLO.max() / 1024;
     let peek = include_str!("peek.rs");
     assert!(peek.contains(&format!("{hello} KiB limit")));
     // The longest buffer without a complete hello, by the rules of `Opening`: alerts, a byte
     // of the hello in each record, and a last record without its end. It is just short of this.
     let wire = usize::from(events) * (RECORD_HEADER_LEN + 2)
-        + MAX_CLIENT_HELLO * (RECORD_HEADER_LEN + 1)
+        + MAX_CLIENT_HELLO.max() * (RECORD_HEADER_LEN + 1)
         + MAX_PLAINTEXT_FRAGMENT;
     assert_eq!(wire % 1024, 0);
     assert!(peek.contains(&format!("{} KiB or more", wire / 1024)));
     assert!(handbook.contains(&format!("can approach {} KiB", wire / 1024)));
     let identity = include_str!("identity.rs");
     assert!(identity.contains(&format!("{certificates} certificates")));
-    assert!(identity.contains(&format!("{} KiB", MAX_HANDSHAKE_REASSEMBLY / 1024)));
+    assert!(identity.contains(&format!("{} KiB", MAX_HANDSHAKE_REASSEMBLY.max() / 1024)));
     for source in [
         include_str!("config.rs"),
         include_str!("codec/extension.rs"),
     ] {
         assert!(source.contains(&format!("{MAX_ALPN_BYTES} bytes")));
+    }
+}
+
+#[test]
+fn a_bound_takes_its_maximum_and_no_more() {
+    let over = Err(Error::Limit(TlsLimit::EmptyApplicationRecords));
+    for max in [0, 7, u8::MAX - 1, u8::MAX] {
+        let bound = Bound::new(max, TlsLimit::EmptyApplicationRecords);
+        assert_eq!(bound.max(), max);
+        let expected = |fits| if fits { Ok(()) } else { over.clone() };
+        for used in 0..=u8::MAX {
+            assert_eq!(bound.check(used), expected(used <= max));
+            assert_eq!(bound.check_next(used), expected(used < max));
+            for more in 0..=u8::MAX {
+                let fits = u16::from(used) + u16::from(more) <= u16::from(max);
+                assert_eq!(
+                    bound.check_add(used, more),
+                    expected(fits),
+                    "{used} {more} {max}"
+                );
+            }
+        }
     }
 }

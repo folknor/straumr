@@ -304,8 +304,9 @@ mod tests {
             let said = transport_error(&error).unwrap();
             assert_eq!(Error::of(said), Some(&Error::BadRecordMac));
         }
-        let own = Failure::Own(ErrorKind::InvalidData, Error::QuietLimit).error();
-        assert_eq!(Error::of(&own), Some(&Error::QuietLimit));
+        const QUIET: Error = Error::Limit(crate::tls::TlsLimit::QuietBytes);
+        let own = Failure::Own(ErrorKind::InvalidData, QUIET).error();
+        assert_eq!(Error::of(&own), Some(&QUIET));
         assert!(transport_error(&own).is_none());
     }
 }

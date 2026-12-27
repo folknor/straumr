@@ -20,9 +20,7 @@ pub(crate) struct ReceiveBudget {
 impl ReceiveBudget {
     // Count messages, not fragments, so a fragmented certificate counts once.
     pub(crate) fn control(&mut self) -> Result<(), Error> {
-        if self.quiet >= MAX_QUIET_MESSAGES {
-            return Err(Error::PeerFlood);
-        }
+        MAX_QUIET_MESSAGES.check_next(self.quiet)?;
         self.quiet += 1;
         Ok(())
     }
@@ -33,18 +31,13 @@ impl ReceiveBudget {
     pub(super) fn account(&mut self, pending: usize, incoming: usize) -> Result<(), Error> {
         if incoming == 0 {
             self.control()?;
-            if self.empty >= MAX_EMPTY_RECORDS {
-                return Err(Error::PeerFlood);
-            }
+            MAX_EMPTY_RECORDS.check_next(self.empty)?;
             self.empty += 1;
         } else {
             self.empty = 0;
             self.quiet = 0;
         }
-        if pending.saturating_add(incoming) > MAX_PENDING_PLAINTEXT {
-            return Err(Error::PlaintextBufferFull);
-        }
-        Ok(())
+        MAX_PENDING_PLAINTEXT.check_add(pending, incoming)
     }
 }
 
@@ -177,14 +170,12 @@ impl HandshakeReassembly {
     /// [`MAX_HANDSHAKE_REASSEMBLY`]. A peer that streams a giant length-claim
     /// or fragments without ever completing a message would otherwise grow
     /// the buffer without bound (up to ~16 MiB per connection before
-    /// authentication); refuse with `RecordOverflow` instead.
+    /// authentication).
     ///
     /// Before another record is appended, all complete messages are [popped](Self::pop).
     pub(crate) fn push(&mut self, bytes: &[u8]) -> Result<(), Error> {
         debug_assert_eq!(self.start, 0, "a complete message is waiting");
-        if self.bytes.len().saturating_add(bytes.len()) > MAX_HANDSHAKE_REASSEMBLY {
-            return Err(Error::RecordOverflow);
-        }
+        MAX_HANDSHAKE_REASSEMBLY.check_add(self.bytes.len(), bytes.len())?;
         let before = self.bytes.len();
         self.bytes.extend_from_slice(bytes);
         // A header may straddle records or follow another buffered message.
@@ -266,6 +257,7 @@ impl HandshakeReassembly {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tls::TlsLimit;
 
     /// A handshake message of `len` bytes, of a type without a limit of its own.
     fn message(len: usize, fill: u8) -> Vec<u8> {
@@ -356,7 +348,8 @@ mod tests {
         buffer.push(front).unwrap();
         // A ClientHello that says it is as long as a length can say.
         let bad = [last, &[hs_type::CLIENT_HELLO, 0xff, 0xff, 0xff]].concat();
-        buffer.push(&bad).unwrap_err();
+        let over = Err(Error::Limit(TlsLimit::ClientHello));
+        assert_eq!(buffer.push(&bad), over);
         assert_eq!(buffer.waiting(), front);
         buffer.push(last).unwrap();
         assert_eq!(buffer.pop(), Some(whole));
@@ -366,11 +359,12 @@ mod tests {
     #[test]
     fn what_was_popped_does_not_count_against_the_bound() {
         let mut buffer = HandshakeReassembly::default();
-        let whole = message(MAX_HANDSHAKE_REASSEMBLY, 7);
+        let whole = message(MAX_HANDSHAKE_REASSEMBLY.max(), 7);
         for _ in 0..2 {
             let (front, last) = whole.split_at(whole.len() - 1);
             buffer.push(front).unwrap();
-            assert_eq!(buffer.push(&[7, 7]), Err(Error::RecordOverflow));
+            let over = Err(Error::Limit(TlsLimit::HandshakeReassembly));
+            assert_eq!(buffer.push(&[7, 7]), over);
             assert_eq!(buffer.first(), None);
             buffer.push(last).unwrap();
             assert_eq!(buffer.pop().as_ref(), Some(&whole));

@@ -16,13 +16,13 @@ use super::super::crypto::{
     AEAD_TAG_LEN, KEY_UPDATE_SOFT_LIMIT, RecordCrypter, Secret, SuiteParams, Transcript,
     next_traffic_secret,
 };
-use crate::tls::{Alert, AlertDescription, ContentType, Error, ProtocolVersion};
+use crate::tls::{Alert, AlertDescription, ContentType, Error, ProtocolVersion, TlsLimit};
 use alloc::vec::Vec;
 
 use super::records::RecordBuffers;
 #[cfg(test)]
 use crate::tls::limits::MAX_HANDSHAKE_REASSEMBLY;
-use crate::tls::limits::{MAX_CONSECUTIVE_KEY_UPDATES, MAX_SENT_KEY_UPDATES};
+use crate::tls::limits::{MAX_CONSECUTIVE_KEY_UPDATES, MAX_SENT_KEY_UPDATES, write_key_records};
 
 /// A decoded inbound message handed to the state machine.
 pub(crate) enum Incoming {
@@ -151,6 +151,27 @@ impl ReadEpoch {
         }
     }
 
+    /// Spends a record of `len` fragment bytes that could not be opened, with
+    /// its header, from the budget for skipping early data, or fails once that
+    /// cannot cover it. `Ok(false)` when no skip window is open. What is
+    /// skipped need not be early data: nobody can tell.
+    fn skip_record(&mut self, len: usize) -> Result<bool, Error> {
+        let (skip, limit) = match self {
+            // The hello of a client that gets no retry leads to the next epoch at once.
+            Self::Plaintext { skip } => (skip, TlsLimit::EarlyDataSkipAfterRetry),
+            Self::Handshake { skip, .. } => (skip, TlsLimit::EarlyDataSkip),
+            Self::AwaitingHello | Self::Application { .. } => return Ok(false),
+        };
+        let Some(budget) = *skip else {
+            return Ok(false);
+        };
+        *skip = budget.checked_sub(RECORD_HEADER_LEN + len);
+        if skip.is_none() {
+            return Err(Error::Limit(limit));
+        }
+        Ok(true)
+    }
+
     /// The rejected-early-data skip budget, where one can be armed.
     fn skip_mut(&mut self) -> Option<&mut Option<usize>> {
         match self {
@@ -241,7 +262,7 @@ impl TrafficSecrets {
         } else {
             KEY_UPDATE_SOFT_LIMIT.saturating_sub(seq)
         };
-        let available = MAX_SENT_KEY_UPDATES - self.sent;
+        let available = MAX_SENT_KEY_UPDATES.max() - self.sent;
         // Anything beyond usize::MAX lies outside this write.
         let index = |n| usize::try_from(n).unwrap_or(usize::MAX);
         let updates = (index(first)..records)
@@ -251,14 +272,16 @@ impl TrafficSecrets {
         // The current key must carry at least one record, even for
         // an immediate update. Every intermediate key has room for
         // the soft limit and the update itself. Check the final run
-        // before committing any prefix of the caller's data.
-        let cap = self.suite.aead.max_tls_write_records_per_key();
-        let fits = match updates.clone().next_back() {
-            Some(last) => seq < cap && (records - last) as u64 <= cap,
-            None => records as u64 <= cap.saturating_sub(seq),
-        };
-        if !fits {
-            return Err(Error::TooManyRecords);
+        // before committing any prefix of the caller's data. That
+        // run is too long only if no more updates may be sent, but
+        // what the write lacks is room under a key.
+        let cap = write_key_records(self.suite.aead.max_tls_write_records_per_key());
+        match updates.clone().next_back() {
+            Some(last) => {
+                cap.check_next(seq)?;
+                cap.check((records - last) as u64)?;
+            }
+            None => cap.check_add(seq, records as u64)?,
         }
         Ok(updates)
     }
@@ -708,7 +731,7 @@ impl ConnectionCore {
     /// it was asked (RFC 9846 §4.7.3).
     fn reply_to_key_update(&mut self) -> Result<(), Error> {
         if let Some(traffic) = self.traffic.as_mut()
-            && traffic.sent >= MAX_SENT_KEY_UPDATES
+            && traffic.sent >= MAX_SENT_KEY_UPDATES.max()
         {
             traffic.reply_pending = false;
             return Ok(());
@@ -748,9 +771,7 @@ impl ConnectionCore {
         if !traffic.write_installed {
             return Err(Error::InappropriateState);
         }
-        if traffic.sent >= MAX_SENT_KEY_UPDATES {
-            return Err(Error::TooManyRecords);
-        }
+        MAX_SENT_KEY_UPDATES.check_next(traffic.sent)?;
         self.check_write_error()?;
         let ku = KeyUpdate {
             request_update: request_peer_update,
@@ -783,8 +804,7 @@ impl ConnectionCore {
     /// [`discharge_key_update_reply`](Self::discharge_key_update_reply), so they
     /// cost no more output than the first one. A `KeyUpdate` that was the only
     /// record under the key it retires extends the run; any other traffic
-    /// under that key resets it. Past the limit the connection is failed as
-    /// `PeerFlood`.
+    /// under that key resets it. Past the limit the connection is failed.
     ///
     /// The run is told from the read sequence number alone, so an update split
     /// over two records, or one behind an empty data record, never extends it.
@@ -808,9 +828,7 @@ impl ConnectionCore {
         if !core::mem::take(&mut traffic.asked) || ku.request_update {
             traffic.consecutive = traffic.consecutive.saturating_add(1);
         }
-        if traffic.consecutive > MAX_CONSECUTIVE_KEY_UPDATES {
-            return Err(Error::PeerFlood);
-        }
+        MAX_CONSECUTIVE_KEY_UPDATES.check(traffic.consecutive)?;
         traffic.received = traffic.received.saturating_add(1);
         let next = next_traffic_secret(traffic.suite.hash, &traffic.read);
         let crypter = traffic.suite.crypter(&next);
@@ -925,7 +943,7 @@ impl ConnectionCore {
     /// carrying at most [`Self::outbound_fragment_cap`] bytes. Every sender
     /// path funnels through here, so a handshake message or application
     /// write of any length is fragmented as RFC 8446 §5.1 requires - the
-    /// crypter would otherwise refuse anything past 2¹⁴ as `RecordOverflow`
+    /// crypter would otherwise refuse anything past 2¹⁴ as a fault of ours
     /// and the message would never reach the wire. Alerts are two bytes and
     /// never split.
     pub(crate) fn emit_record(&mut self, ct: ContentType, payload: &[u8]) {
@@ -946,11 +964,11 @@ impl ConnectionCore {
             Some(crypter) => match crypter.encrypt_into(ct, payload, &mut self.io.outbuf) {
                 Ok(()) => {}
                 Err(e) => {
-                    // The only failures here are `TooManyRecords` (the
-                    // per-key sequence cap - the engines pre-empt it with an
-                    // automatic `KeyUpdate`, but a peer that never lets us
-                    // rekey can still get here) and `RecordOverflow` (a
-                    // caller bypassed `emit_record`'s fragmentation). The
+                    // The only failures here are the per-key sequence cap
+                    // (the engines pre-empt it with an automatic `KeyUpdate`,
+                    // but not once the last one is spent) and an
+                    // `InternalFault` (a caller bypassed `emit_record`'s
+                    // fragmentation, or the cipher did not seal). The
                     // record is NOT on the wire, so silently returning
                     // would leave `send_application_data` /
                     // `send_close_notify` as no-ops that still report
@@ -1055,29 +1073,6 @@ impl ConnectionCore {
         }
     }
 
-    /// Spends a record of `len` fragment bytes that could not be opened, with
-    /// its header, from the budget for skipping early data, or fails with
-    /// `exhausted` once that cannot cover it. `Ok(false)` when no skip window is
-    /// open.
-    fn skip_record(&mut self, len: usize, exhausted: Error) -> Result<bool, Error> {
-        let Some(skip) = self.read.skip_mut() else {
-            return Ok(false);
-        };
-        let Some(budget) = *skip else {
-            return Ok(false);
-        };
-        match budget.checked_sub(RECORD_HEADER_LEN + len) {
-            Some(rest) => {
-                *skip = Some(rest);
-                Ok(true)
-            }
-            None => {
-                *skip = None;
-                Err(exhausted)
-            }
-        }
-    }
-
     /// Handles one record read by [`Self::next_message`]: `Ok(None)` when
     /// it yields no message and the next record should be read.
     fn process_record(
@@ -1102,9 +1097,7 @@ impl ConnectionCore {
                 // Early data comes under the suite of the session it resumes,
                 // and a tag there can be shorter than any of ours (CCM_8). Too
                 // short to open is as good as not opened while skipping.
-                if fragment.len() < AEAD_TAG_LEN
-                    && self.skip_record(fragment.len(), Error::BadRecordMac)?
-                {
+                if fragment.len() < AEAD_TAG_LEN && self.read.skip_record(fragment.len())? {
                     return Ok(None);
                 }
                 let opened = self
@@ -1138,9 +1131,9 @@ impl ConnectionCore {
                     // the nonce, so the read sequence number has NOT
                     // advanced - the next record is tried at the same seq,
                     // which is exactly what the client's real flight
-                    // expects. Past the budget this really is a bad record.
+                    // expects. Past the budget the connection fails.
                     Err(Error::BadRecordMac) => {
-                        if !self.skip_record(fragment.len(), Error::BadRecordMac)? {
+                        if !self.read.skip_record(fragment.len())? {
                             return Err(Error::BadRecordMac);
                         }
                     }
@@ -1153,9 +1146,8 @@ impl ConnectionCore {
                 // ClientHello with a HelloRetryRequest and the client's
                 // early-data records were already in flight (RFC 8446
                 // §4.2.10 / §4.1.4). They can never be deprotected, so
-                // discard them against the budget; exhausting it is a real
-                // protocol violation.
-                if !self.skip_record(fragment.len(), Error::UnexpectedMessage)? {
+                // discard them against the budget.
+                if !self.read.skip_record(fragment.len())? {
                     return Err(Error::UnexpectedMessage);
                 }
             }
@@ -1266,6 +1258,54 @@ mod tests {
     use super::*;
     use crate::tls::crypto::{AeadAlg, HashAlg};
 
+    const FULL: Error = Error::Limit(TlsLimit::WriteKeyRecords);
+
+    /// Both failures to build a record are ours, leave nothing behind and are kept: what fails
+    /// later does not replace the first.
+    #[test]
+    fn a_record_that_was_not_built_is_the_first_failure() {
+        use crate::tls::InternalFault as I;
+        use straumr_crypto::cipher::AeadError;
+        let length = Error::Internal(I::RecordLength);
+        let seal = Error::Internal(I::RecordSeal(AeadError::InputTooLong));
+        let long = alloc::vec![0; MAX_PLAINTEXT_FRAGMENT + 1];
+        for seal_first in [false, true] {
+            let mut core = application_core(&Secret::new(&[7; 32]));
+            core.write.as_mut().unwrap().fail_seals_for_test();
+            let first = if seal_first {
+                assert_eq!(core.send_application_data(b"x"), Err(seal.clone()));
+                core.emit_unfragmented_application_data_for_test(&long);
+                &seal
+            } else {
+                core.emit_unfragmented_application_data_for_test(&long);
+                core.emit_record(ContentType::ApplicationData, b"x");
+                &length
+            };
+            assert_eq!(core.check_write_error().as_ref(), Err(first));
+            assert_eq!(core.send_application_data(b"y").as_ref(), Err(first));
+            assert_eq!(core.send_close_notify().as_ref(), Err(first));
+            assert_eq!(core.pending_output(), 0);
+        }
+    }
+
+    /// Room under the key is asked for before room in the queue. TLS 1.2 has it the other
+    /// way round.
+    #[test]
+    fn a_write_that_no_key_carries_is_refused_before_the_queue() {
+        let mut core = application_core(&Secret::new(&[8; 32]));
+        core.traffic.as_mut().unwrap().sent = MAX_SENT_KEY_UPDATES.max();
+        core.set_write_seq_for_test(AeadAlg::Aes128Gcm.max_tls_write_records_per_key());
+        core.io
+            .outbuf
+            .resize(crate::tls::limits::MAX_PENDING_OUTPUT, 0);
+        assert_eq!(core.send_application_data(b"x"), Err(FULL));
+        core.set_write_seq_for_test(0);
+        assert_eq!(
+            core.send_application_data(b"x"),
+            Err(Error::OutputBufferFull)
+        );
+    }
+
     fn crypter(secret: &Secret) -> RecordCrypter {
         RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, secret)
     }
@@ -1335,26 +1375,26 @@ mod tests {
     /// `append_handshake_bytes` (and the record path it shares with) caps the
     /// reassembly buffer at `MAX_HANDSHAKE_REASSEMBLY`. A peer dripping
     /// fragments without ever completing a message can't grow it past that
-    /// ceiling - the bounded extend returns `RecordOverflow`.
+    /// ceiling.
     #[test]
     fn handshake_reassembly_bound_enforces_ceiling() {
         let mut core = ConnectionCore::new_client();
         // Plausible chunk size matching a TLS record payload (~16 KiB).
         let chunk = alloc::vec![0u8; 16 * 1024];
-        let chunks_to_fill = MAX_HANDSHAKE_REASSEMBLY / chunk.len();
+        let chunks_to_fill = MAX_HANDSHAKE_REASSEMBLY.max() / chunk.len();
         for _ in 0..chunks_to_fill {
             core.append_handshake_bytes(&chunk).unwrap();
         }
-        // One more chunk pushes us past the cap → RecordOverflow.
+        // One more chunk pushes us past the cap.
         assert!(matches!(
             core.append_handshake_bytes(&chunk),
-            Err(Error::RecordOverflow)
+            Err(Error::Limit(TlsLimit::HandshakeReassembly))
         ));
     }
 
     /// `emit_handshake` handed the whole message to the record
     /// crypter, which refuses anything past 2¹⁴ bytes, so a long
-    /// `Certificate` latched `RecordOverflow` and never went out. Every
+    /// `Certificate` latched a failure and never went out. Every
     /// emit path now splits at the record cap - the protocol's 2¹⁴, or the
     /// peer's `record_size_limit` (minus the inner type byte) for protected
     /// records - while unprotected records honour only the protocol cap
@@ -1411,7 +1451,7 @@ mod tests {
 
         // And without a peer limit the protocol cap applies to protected
         // records too: 2^14 + 1 bytes is two records, not a latched
-        // `RecordOverflow`.
+        // failure.
         let mut core = application_core(&secret);
         core.send_application_data(&alloc::vec![0u8; MAX_PLAINTEXT_FRAGMENT + 1])
             .unwrap();
@@ -1452,7 +1492,7 @@ mod tests {
 
         // Only completion spends the last slot, even across two records.
         let mut limited = ConnectionCore::new_client();
-        for _ in 1..crate::tls::limits::MAX_QUIET_MESSAGES {
+        for _ in 1..crate::tls::limits::MAX_QUIET_MESSAGES.max() {
             limited.io.budget.control().unwrap();
         }
         limited.read_tls(&plain(ContentType::Handshake, first));
@@ -1463,7 +1503,10 @@ mod tests {
             Ok(Some(Incoming::Handshake(_)))
         ));
         limited.read_tls(&plain(ContentType::Handshake, &msg));
-        assert!(matches!(limited.next_message(), Err(Error::PeerFlood)));
+        assert!(matches!(
+            limited.next_message(),
+            Err(Error::Limit(TlsLimit::QuietMessages))
+        ));
 
         // Plaintext alert, or a middlebox CCS, between the fragments.
         for (ct, body) in [
@@ -1541,7 +1584,7 @@ mod tests {
             b"this one cannot be protected",
         );
         assert!(
-            matches!(core.check_write_error(), Err(Error::TooManyRecords)),
+            matches!(core.check_write_error(), Err(FULL)),
             "a dropped record must surface, not be swallowed"
         );
         assert!(
@@ -1550,12 +1593,9 @@ mod tests {
         );
         // The latch is sticky: a close_notify after the cap is equally lost,
         // and the caller must keep seeing the error.
-        assert_eq!(core.send_close_notify(), Err(Error::TooManyRecords));
+        assert_eq!(core.send_close_notify(), Err(FULL));
         assert!(!core.sent_close_notify());
-        assert!(matches!(
-            core.check_write_error(),
-            Err(Error::TooManyRecords)
-        ));
+        assert!(matches!(core.check_write_error(), Err(FULL)));
     }
 
     /// Rejected 0-RTT killed the connection. RFC 8446 §4.2.10 wants
@@ -1658,10 +1698,16 @@ mod tests {
         core.read_tls(&[&early[..], &early, &fatal].concat());
         hears(&mut core, 40);
         // What did not open ends the connection first where it is not to be skipped.
-        for budget in [None, Some(2 * early.len() - 1)] {
+        for (budget, expected) in [
+            (None, Error::BadRecordMac),
+            (
+                Some(2 * early.len() - 1),
+                Error::Limit(TlsLimit::EarlyDataSkip),
+            ),
+        ] {
             let mut core = server(budget);
             core.read_tls(&[&early[..], &early, &fatal].concat());
-            assert!(matches!(core.next_message(), Err(Error::BadRecordMac)));
+            assert_eq!(core.next_message().err(), Some(expected));
         }
 
         // Not one that can be read, but one that may be there.
@@ -1698,7 +1744,7 @@ mod tests {
         }
     }
 
-    /// The skip budget is finite: past it a `bad_record_mac` is fatal again,
+    /// The skip budget is finite: past it a record that does not open is fatal again,
     /// so an attacker cannot make us burn unbounded work discarding records.
     /// A record costs its header too, so empty ones do not go on forever.
     #[test]
@@ -1718,7 +1764,10 @@ mod tests {
             );
         }
         core.read_tls(&wire);
-        assert!(matches!(core.next_message(), Err(Error::BadRecordMac)));
+        assert!(matches!(
+            core.next_message(),
+            Err(Error::Limit(TlsLimit::EarlyDataSkip))
+        ));
 
         // Shorter than a tag too: a suite of another server can have an
         // eight-byte one.
@@ -1736,8 +1785,17 @@ mod tests {
                 core.read_tls(&record);
                 assert!(matches!(core.next_message(), Ok(None)), "{keyed}");
             }
+            assert!(core.skipping_early_data(), "an empty window is one");
             core.read_tls(&record);
-            assert!(core.next_message().is_err(), "{keyed}");
+            let (limit, code) = if keyed {
+                (TlsLimit::EarlyDataSkip, 20)
+            } else {
+                (TlsLimit::EarlyDataSkipAfterRetry, 10)
+            };
+            let error = core.next_message().err().unwrap();
+            assert_eq!(error, Error::Limit(limit), "{len}");
+            assert_eq!(error.alert().as_u8(), code);
+            assert!(!core.skipping_early_data());
         }
     }
 
@@ -1826,22 +1884,19 @@ mod tests {
         let interval = usize::try_from(KEY_UPDATE_SOFT_LIMIT).unwrap();
         let hard = usize::try_from(traffic.suite.aead.max_tls_write_records_per_key()).unwrap();
         let seq = KEY_UPDATE_SOFT_LIMIT - 1;
-        traffic.sent = MAX_SENT_KEY_UPDATES - 2;
+        traffic.sent = MAX_SENT_KEY_UPDATES.max() - 2;
         let count = 1 + interval + hard;
         let updates = traffic.updates_for_write(seq, count).unwrap();
         assert_eq!(updates.len(), 2);
         assert!(updates.eq([1, 1 + interval]));
         assert!(matches!(
             traffic.updates_for_write(seq, count + 1),
-            Err(Error::TooManyRecords)
+            Err(FULL)
         ));
         traffic.reply_pending = true;
         let updates = traffic.updates_for_write(seq, count - 1).unwrap();
         assert!(updates.eq([0, interval]));
-        assert!(matches!(
-            traffic.updates_for_write(seq, count),
-            Err(Error::TooManyRecords)
-        ));
+        assert!(matches!(traffic.updates_for_write(seq, count), Err(FULL)));
     }
 
     #[test]
@@ -1874,14 +1929,11 @@ mod tests {
     #[test]
     fn sealed_output_at_the_last_key_refuses_a_whole_write() {
         let mut core = application_core(&Secret::new(&[18; 32]));
-        core.traffic.as_mut().unwrap().sent = MAX_SENT_KEY_UPDATES;
+        core.traffic.as_mut().unwrap().sent = MAX_SENT_KEY_UPDATES.max();
         let seq = AeadAlg::Aes128Gcm.max_tls_write_records_per_key() - 1;
         core.set_write_seq_for_test(seq);
         let data = alloc::vec![0; MAX_PLAINTEXT_FRAGMENT + 1];
-        assert_eq!(
-            core.send_application_data(&data),
-            Err(Error::TooManyRecords)
-        );
+        assert_eq!(core.send_application_data(&data), Err(FULL));
         assert_eq!(core.pending_output(), 0);
         assert_eq!(core.write_seq(), Some(seq));
         core.send_close_notify().unwrap();
@@ -1895,10 +1947,15 @@ mod tests {
     fn there_is_a_last_key_update() {
         let secret = Secret::new(&[0x9au8; 32]);
         let mut core = application_core(&secret);
-        core.traffic.as_mut().unwrap().sent = MAX_SENT_KEY_UPDATES - 1;
+        core.traffic.as_mut().unwrap().sent = MAX_SENT_KEY_UPDATES.max() - 1;
         core.request_key_update().unwrap();
-        assert_eq!(core.request_key_update(), Err(Error::TooManyRecords));
-        assert_eq!(core.traffic().unwrap().sent(), MAX_SENT_KEY_UPDATES);
+        let spent = Err(Error::Limit(TlsLimit::SentKeyUpdates));
+        assert_eq!(core.request_key_update(), spent);
+        // Even a write that has failed before does not come first.
+        core.write_error = Some(FULL);
+        assert_eq!(core.request_key_update(), spent);
+        core.write_error = None;
+        assert_eq!(core.traffic().unwrap().sent(), MAX_SENT_KEY_UPDATES.max());
         core.write_tls();
         for _ in 0..2 {
             core.traffic.as_mut().unwrap().reply_pending = true;
@@ -1954,7 +2011,7 @@ mod tests {
                 write: crypter(&secret),
             };
             for _ in 0..2 {
-                for _ in 0..MAX_QUIET_MESSAGES {
+                for _ in 0..MAX_QUIET_MESSAGES.max() {
                     take(&mut core, &peer.update(request_update)).unwrap();
                 }
                 core.read_tls(
@@ -1968,15 +2025,17 @@ mod tests {
                     Ok(Some(Incoming::ApplicationData))
                 ));
             }
-            for _ in 0..MAX_QUIET_MESSAGES {
+            for _ in 0..MAX_QUIET_MESSAGES.max() {
                 take(&mut core, &peer.update(request_update)).unwrap();
             }
             core.traffic.as_mut().unwrap().asked = true;
             take(&mut core, &peer.update(false)).unwrap();
-            assert!(core.traffic.as_ref().unwrap().consecutive <= MAX_CONSECUTIVE_KEY_UPDATES);
+            assert!(
+                core.traffic.as_ref().unwrap().consecutive <= MAX_CONSECUTIVE_KEY_UPDATES.max()
+            );
             assert_eq!(
                 take(&mut core, &peer.update(request_update)),
-                Err(Error::PeerFlood)
+                Err(Error::Limit(TlsLimit::QuietMessages))
             );
         }
 
@@ -1985,7 +2044,7 @@ mod tests {
             secret: secret.clone(),
             write: crypter(&secret),
         };
-        for _ in 0..2 * MAX_QUIET_MESSAGES {
+        for _ in 0..2 * MAX_QUIET_MESSAGES.max() {
             core.traffic.as_mut().unwrap().asked = true;
             take(&mut core, &peer.update(false)).unwrap();
         }
@@ -2010,10 +2069,10 @@ mod tests {
     #[test]
     fn handshake_reassembly_bound_rejects_oversize_fragment() {
         let mut core = ConnectionCore::new_client();
-        let too_big = alloc::vec![0u8; MAX_HANDSHAKE_REASSEMBLY + 1];
+        let too_big = alloc::vec![0u8; MAX_HANDSHAKE_REASSEMBLY.max() + 1];
         assert!(matches!(
             core.append_handshake_bytes(&too_big),
-            Err(Error::RecordOverflow)
+            Err(Error::Limit(TlsLimit::HandshakeReassembly))
         ));
     }
 }

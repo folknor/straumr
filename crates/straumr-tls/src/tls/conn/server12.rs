@@ -1180,7 +1180,7 @@ mod tests {
 
     /// A peer that claims a giant handshake-message length in the 3-byte
     /// header and then dribbles fragments that never complete the message
-    /// must be rejected with `RecordOverflow` once the reassembly buffer
+    /// must be rejected with our own limit once the reassembly buffer
     /// would exceed `MAX_HANDSHAKE_REASSEMBLY`, rather than growing without
     /// bound (memory DoS, pre-authentication).
     #[test]
@@ -1205,14 +1205,13 @@ mod tests {
         s.read_tls(&rec);
         // The first record alone is under the cap; draining it yields no
         // complete message yet (Ok(None) - buffer just grows).
-        drop(s.process_new_packets());
+        s.process_new_packets().unwrap();
 
-        // Now dribble plenty of plaintext handshake records (each 16 KiB of
-        // body) until we cross the 128 KiB ceiling. One of these must fail
-        // with RecordOverflow instead of the buffer growing unbounded.
+        // Records of 16 KiB fill the buffer to its bound, and the next one is too much.
         let chunk = alloc::vec![0u8; 16 * 1024];
-        let mut hit_overflow = false;
-        for _ in 0..(MAX_HANDSHAKE_REASSEMBLY / chunk.len() + 2) {
+        let fits = MAX_HANDSHAKE_REASSEMBLY.max() / chunk.len() - 1;
+        let over = Err(Error::Limit(crate::tls::TlsLimit::HandshakeReassembly));
+        for n in 0..=fits {
             let mut rec = Vec::new();
             write_record(
                 &mut rec,
@@ -1222,15 +1221,9 @@ mod tests {
             )
             .unwrap();
             s.read_tls(&rec);
-            if matches!(s.process_new_packets(), Err(Error::RecordOverflow)) {
-                hit_overflow = true;
-                break;
-            }
+            let expected = if n < fits { Ok(()) } else { over.clone() };
+            assert_eq!(s.process_new_packets(), expected, "{n}");
         }
-        assert!(
-            hit_overflow,
-            "dribbled oversize handshake must be rejected with RecordOverflow"
-        );
     }
 
     /// A server with no offered cipher suites matching ours returns

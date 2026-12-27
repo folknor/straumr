@@ -1,6 +1,6 @@
 # TLS and X.509 errors
 
-The design has four links. The first landed in debb69a. TLS-068, TLS-006 and
+The design has four links. The first two, local failures and limits, have landed. TLS-006 and
 TLS-069 remain open. Each grammar needs its own review of first faults.
 
 ## Rules across links
@@ -24,21 +24,20 @@ and `RsaSigning(rsa::Error)`. In `tls/error.rs`, `Error::client_fault` classifie
 all three as local for ureq. Keep their alert mappings and sources when
 changing the remaining errors.
 
-## 2. TLS-068, limits
+## 2. Limits (landed)
 
-Use `Limit(TlsLimit)` to name conflated implementation budgets. Inventory
-the live constants and both roles again. Cover hello and peek bounds,
-extension count, reassembly, retry cookie, flood budgets, rejected early data
-and sent updates. Keep certificate limits under Certificate and preserve
-recoverable queue behavior. For extension lists, read type and body first,
-then check count, then duplicates. Give the live engine its current chance
-to select a version before charging the peek bound.
+`Error::Limit(TlsLimit)` names every bound that ends a connection or refuses a write for want of
+room under a key. `Bound` in `tls/limits.rs` joins a number to its name, and sites call `check`,
+`check_next` or `check_add`. Two early-data variants exist because their alerts differ. `ReadEpoch::skip_record` picks one.
+`OutputBufferFull` stays apart as backpressure, and certificate limits stay under Certificate.
 
-Split three uses of alert 22. Handshake reassembly is a local budget on
-bytes waiting. Oversized inbound records violate protocol. Outbound guards
-in codec/record and crypto/aead and aead12 are local production failures
-under `Internal` with new reasons for these guards. Test rollback, sequence use and first latched write error.
-Leave BadRecordMac and its early-data skip behavior intact.
+`RecordOverflow` is now only a peer's record over a protocol bound, so the last link can take it as a
+rule. Guards on our own records are `InternalFault::RecordLength` and `RecordSeal`, the latter with
+the cipher's error as its source. `BadRecordMac` without a skip window is unchanged.
+
+What the last link must leave alone: the count of extensions comes after the type and the body and before
+duplicates, the bound on the cookie extension after the key share and before its form, and the live engine has its
+chance before an undecided client is charged.
 
 ## 3. TLS-006, X.509 grammar
 

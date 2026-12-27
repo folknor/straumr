@@ -220,6 +220,187 @@ pub enum InternalFault {
     MissingTrafficSecrets,
     /// The engine has no application read key for KeyUpdate.
     MissingApplicationEpoch,
+    /// A record we built is longer than TLS allows.
+    RecordLength,
+    /// The cipher did not seal a record we built. The cause is the `source()`.
+    RecordSeal(straumr_crypto::cipher::AeadError),
+}
+
+/// A bound that ended a call or the connection, in [`Error::Limit`]. Most are this
+/// implementation's own, and what a peer did to reach one need not be forbidden by TLS. A few are
+/// what TLS lets a key or a connection have. A certificate list that was read and has too many or
+/// too large certificates is an [`Error::Certificate`]. One that is too long to be kept until it can be read
+/// is [`HandshakeReassembly`](Self::HandshakeReassembly).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TlsLimit {
+    /// A ClientHello says that it is longer than 64 KiB, its handshake header included. Maps to
+    /// `decode_error`.
+    ClientHello,
+    /// A client that offers TLS 1.2 and 1.3 would have to keep more than 64 KiB of what the
+    /// server sent, record headers included, before it can tell which of them is spoken. Maps to
+    /// `decode_error`.
+    VersionSelection,
+    /// A list of more than 64 extensions. Maps to `decode_error`.
+    Extensions,
+    /// More than 128 KiB of handshake messages would have to be kept at once until one is
+    /// complete. A long certificate chain can do that. Maps to `record_overflow`.
+    HandshakeReassembly,
+    /// The body of the cookie extension of a HelloRetryRequest is longer than 8 KiB. Maps to
+    /// `illegal_parameter`.
+    RetryCookie,
+    /// A client offered early data, which is always declined, and more bytes followed in records
+    /// that do not open than are skipped for it. Maps to `bad_record_mac`.
+    EarlyDataSkip,
+    /// The same between a HelloRetryRequest and the second ClientHello, where nothing can be
+    /// opened yet. Maps to `unexpected_message`.
+    EarlyDataSkipAfterRetry,
+    /// More than 1024 handshake messages, alerts, empty records and the like without
+    /// application data. Maps to `illegal_parameter`.
+    QuietMessages,
+    /// More than 32 empty application records with neither data nor a part of a handshake message
+    /// among them. An alert that ends nothing does not start the count again.
+    /// Maps to `illegal_parameter`.
+    EmptyApplicationRecords,
+    /// More than 64 `KeyUpdate`s in a run. One that comes behind another record under its key
+    /// starts a new run, and an answer to a request of ours does not count. Maps to
+    /// `illegal_parameter`.
+    ConsecutiveKeyUpdates,
+    /// A [`TlsStream`](crate::TlsStream) read more than 1 MiB without getting application data
+    /// out of it. The last record can be incomplete. No alert is sent.
+    QuietBytes,
+    /// The next record would take plaintext past 4 MiB that nobody has collected. Maps to
+    /// `internal_error`.
+    UnreadPlaintext,
+    /// The write key may not protect as many records as the call needs, and no `KeyUpdate` can
+    /// help. A smaller write, or the `close_notify`, can still fit.
+    WriteKeyRecords,
+    /// The sequence number for the records of the peer cannot go on without wrapping. Maps to
+    /// `internal_error`.
+    ReadKeyRecords,
+    /// This side has sent every `KeyUpdate` that a connection may have (RFC 9846 §4.7.3).
+    SentKeyUpdates,
+}
+
+impl TlsLimit {
+    fn alert(self) -> AlertDescription {
+        use AlertDescription as A;
+        match self {
+            Self::ClientHello | Self::VersionSelection | Self::Extensions => A::DecodeError,
+            Self::HandshakeReassembly => A::RecordOverflow,
+            Self::RetryCookie
+            | Self::QuietMessages
+            | Self::EmptyApplicationRecords
+            | Self::ConsecutiveKeyUpdates => A::IllegalParameter,
+            Self::EarlyDataSkip => A::BadRecordMac,
+            Self::EarlyDataSkipAfterRetry => A::UnexpectedMessage,
+            Self::QuietBytes
+            | Self::UnreadPlaintext
+            | Self::WriteKeyRecords
+            | Self::ReadKeyRecords
+            | Self::SentKeyUpdates => A::InternalError,
+        }
+    }
+
+    /// By who has to do something else. The bound is ours in any case.
+    #[cfg(feature = "ureq")]
+    fn client_fault(self) -> ClientFault {
+        match self {
+            Self::ClientHello
+            | Self::VersionSelection
+            | Self::Extensions
+            | Self::HandshakeReassembly
+            | Self::RetryCookie
+            | Self::EarlyDataSkip
+            | Self::EarlyDataSkipAfterRetry
+            | Self::QuietMessages
+            | Self::EmptyApplicationRecords
+            | Self::ConsecutiveKeyUpdates
+            | Self::QuietBytes => ClientFault::Peer,
+            // Nobody collected it here, and keys can be used up in either direction.
+            Self::UnreadPlaintext
+            | Self::WriteKeyRecords
+            | Self::ReadKeyRecords
+            | Self::SentKeyUpdates => ClientFault::Local,
+        }
+    }
+}
+
+impl core::fmt::Display for TlsLimit {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        use super::limits as l;
+        match self {
+            Self::ClientHello => write!(
+                f,
+                "the ClientHello is longer than the {} bytes accepted here",
+                l::MAX_CLIENT_HELLO.max()
+            ),
+            Self::VersionSelection => write!(
+                f,
+                "the client would have to keep more than {} bytes before it can tell the TLS version",
+                l::MAX_HS_PEEK.max()
+            ),
+            Self::Extensions => write!(
+                f,
+                "the peer sent a list of more than {} TLS extensions",
+                l::MAX_EXTENSIONS.max()
+            ),
+            Self::HandshakeReassembly => write!(
+                f,
+                "more than {} bytes of handshake messages, such as a certificate chain, would have to be kept at once",
+                l::MAX_HANDSHAKE_REASSEMBLY.max()
+            ),
+            Self::RetryCookie => write!(
+                f,
+                "the body of the HelloRetryRequest's cookie extension is longer than the {} bytes accepted here",
+                l::MAX_HRR_COOKIE_LEN.max()
+            ),
+            Self::EarlyDataSkip => f.write_str(
+                "more bytes in records that do not open than are skipped for declined early data",
+            ),
+            Self::EarlyDataSkipAfterRetry => f.write_str(
+                "more bytes before the second ClientHello than are skipped for declined early data",
+            ),
+            Self::QuietMessages => write!(
+                f,
+                "the peer sent more than {} TLS messages without application data",
+                l::MAX_QUIET_MESSAGES.max()
+            ),
+            Self::EmptyApplicationRecords => write!(
+                f,
+                "the peer sent more than {} empty application records without data or a handshake message among them",
+                l::MAX_EMPTY_RECORDS.max()
+            ),
+            Self::ConsecutiveKeyUpdates => write!(
+                f,
+                "the peer sent more than {} key updates in a row",
+                l::MAX_CONSECUTIVE_KEY_UPDATES.max()
+            ),
+            Self::QuietBytes => write!(
+                f,
+                "more than {} bytes of TLS were read without getting application data",
+                l::MAX_QUIET_BYTES.max()
+            ),
+            Self::UnreadPlaintext => write!(
+                f,
+                "more than {} bytes of received plaintext would wait to be collected",
+                l::MAX_PENDING_PLAINTEXT.max()
+            ),
+            Self::WriteKeyRecords => {
+                f.write_str("the TLS write key may not protect as many records as this needs")
+            }
+            Self::ReadKeyRecords => write!(
+                f,
+                "the sequence number for the peer's TLS records cannot go on after {}",
+                l::MAX_READ_KEY_RECORDS.max()
+            ),
+            Self::SentKeyUpdates => write!(
+                f,
+                "this side has sent the {} TLS key updates that a connection may have",
+                l::MAX_SENT_KEY_UPDATES.max()
+            ),
+        }
+    }
 }
 
 /// An argument to the TLS exporter was invalid.
@@ -255,6 +436,8 @@ impl core::fmt::Display for InternalFault {
             }
             Self::MissingTrafficSecrets => "the engine has no traffic secrets for KeyUpdate",
             Self::MissingApplicationEpoch => "the engine has no application read key for KeyUpdate",
+            Self::RecordLength => "a TLS record we built is longer than TLS allows",
+            Self::RecordSeal(_) => "could not seal an outgoing TLS record",
         })
     }
 }
@@ -280,6 +463,9 @@ pub enum Error {
     Exporter(ExporterFault),
     /// Our RSA signer failed before it could produce a signature.
     RsaSigning(straumr_crypto::rsa::Error),
+    /// A bound on what this side takes, keeps or may protect was reached, and which. The rest
+    /// of what is wrong with a message has other variants.
+    Limit(TlsLimit),
     /// A message could not be decoded (maps to `decode_error`).
     Decode,
     /// A message arrived out of sequence (maps to `unexpected_message`).
@@ -320,14 +506,10 @@ pub enum Error {
         /// What the policy would have to permit for handshakes.
         algorithm: crate::signature_registry::AlgorithmId,
     },
-    /// The stream received too many bytes without application data.
-    QuietLimit,
     /// The transport ended before the peer sent close_notify.
     Truncated,
     /// A stream handoff would lose queued ciphertext.
     OutputQueued,
-    /// The peer exceeded a control, empty-record or KeyUpdate budget.
-    PeerFlood,
     /// Invalid peer key material, signature parameters or record contents.
     PeerMisbehaved,
     /// The peer ended the connection with this alert. During the handshake that can be a
@@ -344,13 +526,11 @@ pub enum Error {
     /// spec (e.g. an unknown `KeyUpdate` request byte). Maps to
     /// `illegal_parameter`.
     IllegalParameter,
-    /// A record's plaintext exceeded `2^14` bytes (RFC 8446 §5.1) or its
-    /// ciphertext exceeded `2^14 + 256` bytes (RFC 8446 §5.2). Maps to
-    /// `record_overflow`.
+    /// The peer sent a record that is longer than TLS allows: over `2^14` bytes of plaintext
+    /// (RFC 8446 §5.1), over `2^14 + 256` of ciphertext (§5.2), over `2^14 + 1` with the content
+    /// type and the padding (§5.4), or over the `record_size_limit` of this side (RFC 8449
+    /// §4). Maps to `record_overflow`.
     RecordOverflow,
-    /// The per-key record-sequence cap has been reached without a `KeyUpdate`.
-    /// Maps to `internal_error`; the connection should rekey before continuing.
-    TooManyRecords,
     /// The client offered `TLS_FALLBACK_SCSV` (0x5600) in a ClientHello that
     /// asks for a lower version than this server can actually negotiate -
     /// the signature of a downgrade attack driven by an in-path attacker
@@ -413,8 +593,6 @@ pub enum Error {
     UnsupportedSignatureScheme(crate::signature_registry::SignatureScheme),
     /// TLS 1.2 peer did not negotiate RFC 7627.
     ExtendedMasterSecretRequired,
-    /// The next record would take buffered plaintext past 4 MiB.
-    PlaintextBufferFull,
     /// The write would take a nonempty output queue past 4 MiB. Nothing
     /// was queued and the connection stays usable once the caller drains it.
     OutputBufferFull,
@@ -429,6 +607,7 @@ impl core::fmt::Display for Error {
             Error::Internal(fault) => fault.fmt(f),
             Error::Exporter(fault) => fault.fmt(f),
             Error::RsaSigning(_) => f.write_str("could not sign the TLS handshake with our RSA key"),
+            Error::Limit(limit) => limit.fmt(f),
             Error::Decode => f.write_str("TLS decode error"),
             Error::UnexpectedMessage => f.write_str("unexpected TLS message"),
             Error::BadRecordMac => f.write_str("TLS record authentication failed"),
@@ -454,18 +633,15 @@ impl core::fmt::Display for Error {
                 "the peer signed under scheme {:#06x} ({algorithm}), which the signature policy refuses",
                 scheme.0
             ),
-            Error::QuietLimit => f.write_str("too much TLS traffic without data"),
             Error::Truncated => f.write_str("TLS EOF without close_notify"),
             Error::OutputQueued => f.write_str("TLS output is still queued"),
-            Error::PeerFlood => f.write_str("TLS peer exceeded receive budget"),
             Error::PeerMisbehaved => f.write_str("invalid TLS peer parameters or record contents"),
             Error::AlertReceived(a) => {
                 write!(f, "the TLS peer ended the connection with an alert: {a}")
             }
             Error::InappropriateState => f.write_str("operation not valid in this state"),
             Error::IllegalParameter => f.write_str("TLS illegal parameter"),
-            Error::RecordOverflow => f.write_str("TLS record-size limit exceeded"),
-            Error::TooManyRecords => f.write_str("per-key record-sequence cap reached"),
+            Error::RecordOverflow => f.write_str("the peer sent a TLS record that is too long"),
             Error::NoApplicationProtocol => f.write_str("no ALPN overlap with peer"),
             Error::UnsupportedExtension => f.write_str("peer sent an extension we did not offer"),
             Error::MissingExtension => f.write_str("peer omitted a mandatory extension"),
@@ -500,7 +676,6 @@ impl core::fmt::Display for Error {
             Error::ExtendedMasterSecretRequired => {
                 f.write_str("TLS 1.2 requires Extended Master Secret (RFC 7627)")
             }
-            Error::PlaintextBufferFull => f.write_str("TLS plaintext receive buffer full"),
             Error::OutputBufferFull => f.write_str("TLS output buffer full; pop before sending"),
             Error::NotTls => f.write_str("peer is not speaking TLS (plain HTTP on a TLS port?)"),
         }
@@ -514,6 +689,7 @@ impl core::error::Error for Error {
             Self::VerifierUnavailable(cause) => cause.source(),
             Self::SignerFailed(failure) => failure.source(),
             Self::RsaSigning(cause) => Some(cause),
+            Self::Internal(InternalFault::RecordSeal(cause)) => Some(cause),
             Self::Entropy(cause) => Some(cause),
             Self::PeerSignatureInvalid(cause) => Some(cause),
             // For those who do not know this type, such as straumr-ws.
@@ -610,7 +786,9 @@ impl Error {
                     A::IllegalParameter
                 }
                 InternalFault::MissingApplicationEpoch => A::UnexpectedMessage,
+                InternalFault::RecordLength | InternalFault::RecordSeal(_) => A::RecordOverflow,
             },
+            Self::Limit(limit) => limit.alert(),
             Self::Exporter(_) => A::IllegalParameter,
             Self::RsaSigning(_) => A::HandshakeFailure,
             Self::Decode => A::DecodeError,
@@ -621,7 +799,7 @@ impl Error {
             | Self::ExtendedMasterSecretRequired => A::HandshakeFailure,
             Self::UnsupportedVersion => A::ProtocolVersion,
             Self::Certificate(refusal) => refusal.alert(),
-            Self::PeerFlood | Self::PeerMisbehaved | Self::IllegalParameter => A::IllegalParameter,
+            Self::PeerMisbehaved | Self::IllegalParameter => A::IllegalParameter,
             Self::RecordOverflow => A::RecordOverflow,
             Self::InappropriateFallback => A::InappropriateFallback,
             Self::NoApplicationProtocol => A::NoApplicationProtocol,
@@ -631,13 +809,11 @@ impl Error {
             | Self::PeerSignatureInvalid(_)
             | Self::DisallowedSignature { .. } => A::DecryptError,
             Self::CertificateRequired => A::CertificateRequired,
-            Self::QuietLimit
-            | Self::Truncated
+            Self::Truncated
             | Self::OutputQueued
             | Self::AlertReceived(_)
             | Self::OfferRefused(_)
             | Self::InappropriateState
-            | Self::TooManyRecords
             | Self::NoVerificationTime
             | Self::VerifierUnavailable(_)
             | Self::MissingServerName
@@ -647,7 +823,6 @@ impl Error {
             | Self::ManualSignatureRequired
             | Self::UnsupportedSignatureScheme(_)
             | Self::UnsupportedKeyType
-            | Self::PlaintextBufferFull
             | Self::OutputBufferFull => A::InternalError,
         }
     }
@@ -657,6 +832,7 @@ impl Error {
     pub(crate) fn client_fault(&self) -> ClientFault {
         match self {
             Self::Truncated => ClientFault::Connection,
+            Self::Limit(limit) => limit.client_fault(),
             Self::Decode
             | Self::UnexpectedMessage
             | Self::BadRecordMac
@@ -666,8 +842,6 @@ impl Error {
             | Self::UnsupportedVersion
             | Self::Certificate(_)
             | Self::DisallowedSignature { .. }
-            | Self::QuietLimit
-            | Self::PeerFlood
             | Self::PeerMisbehaved
             | Self::AlertReceived(_)
             | Self::IllegalParameter
@@ -684,8 +858,6 @@ impl Error {
             Self::Internal(_)
             | Self::Exporter(_)
             | Self::RsaSigning(_)
-            // The keys can be used up in either direction.
-            | Self::TooManyRecords
             | Self::VerifierUnavailable(_)
             | Self::OutputQueued
             | Self::InappropriateState
@@ -697,7 +869,6 @@ impl Error {
             | Self::ManualSignatureRequired
             | Self::UnsupportedKeyType
             | Self::UnsupportedSignatureScheme(_)
-            | Self::PlaintextBufferFull
             | Self::OutputBufferFull => ClientFault::Local,
         }
     }
@@ -791,6 +962,13 @@ mod tests {
             (Error::Internal(I::MissingEmsOffer), 47),
             (Error::Internal(I::MissingTrafficSecrets), 47),
             (Error::Internal(I::MissingApplicationEpoch), 10),
+            (Error::Internal(I::RecordLength), 22),
+            (
+                Error::Internal(I::RecordSeal(
+                    straumr_crypto::cipher::AeadError::InputTooLong,
+                )),
+                22,
+            ),
             (Error::Exporter(E::ReservedLabel), 47),
             (Error::Exporter(E::ContextLength), 47),
             (Error::Exporter(E::OutputLength), 47),
@@ -810,6 +988,92 @@ mod tests {
             #[cfg(feature = "ureq")]
             assert!(matches!(error.client_fault(), super::ClientFault::Local));
         }
+    }
+
+    /// Each limit has the alert that its refusal had when it had no name, and the numbers of
+    /// its sentence are those of the engines.
+    #[test]
+    fn a_limit_says_which_it_is() {
+        use super::TlsLimit as L;
+        use alloc::string::ToString;
+        for (limit, code, peer, about, number) in [
+            (L::ClientHello, 50, true, "ClientHello is", Some("65536")),
+            (L::VersionSelection, 50, true, "version", Some("65536")),
+            (L::Extensions, 50, true, "extensions", Some("64")),
+            (
+                L::HandshakeReassembly,
+                22,
+                true,
+                "certificate chain",
+                Some("131072"),
+            ),
+            (L::RetryCookie, 47, true, "cookie", Some("8192")),
+            (L::EarlyDataSkip, 20, true, "do not open", None),
+            (
+                L::EarlyDataSkipAfterRetry,
+                10,
+                true,
+                "second ClientHello",
+                None,
+            ),
+            (L::QuietMessages, 47, true, "messages without", Some("1024")),
+            (
+                L::EmptyApplicationRecords,
+                47,
+                true,
+                "empty application",
+                Some("32"),
+            ),
+            (L::ConsecutiveKeyUpdates, 47, true, "in a row", Some("64")),
+            (L::QuietBytes, 80, true, "bytes of TLS", Some("1048576")),
+            (
+                L::UnreadPlaintext,
+                80,
+                false,
+                "received plaintext",
+                Some("4194304"),
+            ),
+            (L::WriteKeyRecords, 80, false, "write key", None),
+            (
+                L::ReadKeyRecords,
+                80,
+                false,
+                "sequence number",
+                Some("18446744073709551615"),
+            ),
+            (
+                L::SentKeyUpdates,
+                80,
+                false,
+                "this side has sent",
+                Some("281474976710655"),
+            ),
+        ] {
+            let error = Error::Limit(limit);
+            assert_eq!(error.alert().as_u8(), code, "{limit:?}");
+            assert_eq!(error.alert_tls12(), error.alert());
+            assert_eq!(error.peer_alert(), None);
+            assert!(core::error::Error::source(&error).is_none());
+            let said = error.to_string();
+            assert!(said.contains(about), "{limit:?}: {said}");
+            let found = said.split(' ').find(|word| word.parse::<u64>().is_ok());
+            assert_eq!(found, number, "{said}");
+            #[cfg(feature = "ureq")]
+            assert!(matches!(
+                (error.client_fault(), peer),
+                (super::ClientFault::Peer, true) | (super::ClientFault::Local, false)
+            ));
+            #[cfg(not(feature = "ureq"))]
+            let _ = peer;
+        }
+    }
+
+    #[test]
+    fn a_failed_seal_keeps_its_cause() {
+        use straumr_crypto::cipher::AeadError;
+        let error = Error::Internal(super::InternalFault::RecordSeal(AeadError::InputTooLong));
+        let cause = core::error::Error::source(&error).unwrap();
+        assert_eq!(cause.downcast_ref(), Some(&AeadError::InputTooLong));
     }
 
     #[test]

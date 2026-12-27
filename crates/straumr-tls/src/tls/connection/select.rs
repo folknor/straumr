@@ -340,9 +340,9 @@ impl SessionEngine for ClientSelector {
         // Still undecided (a partial ServerHello): retain the bytes for a
         // possible replay, bounded - a server that dribbles without ever
         // completing a ServerHello is cut off rather than buffered forever.
-        if self.recv_buffer.len().saturating_add(wire.len()) > MAX_HS_PEEK {
-            self.abort(Error::Decode.alert());
-            return Err(Error::Decode);
+        if let Err(error) = MAX_HS_PEEK.check_add(self.recv_buffer.len(), wire.len()) {
+            self.abort(error.alert());
+            return Err(error);
         }
         self.recv_buffer.extend_from_slice(wire);
         Ok(())

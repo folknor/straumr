@@ -291,7 +291,7 @@ what a peer did. What a peer sends of these all the same is answered so:
   certificate. A client that offers it for PSK-only key exchange and sends no
   key share gets `handshake_failure`. A TLS 1.2 `session_ticket` is ignored.
 * A server skips early data within 32 KiB, record headers included, and fails
-  the connection past that. After a HelloRetryRequest it ends with the first byte
+  the connection past that, with `TlsLimit::EarlyDataSkip` or `EarlyDataSkipAfterRetry`. After a HelloRetryRequest it ends with the first byte
   of the second ClientHello.
 * A TLS 1.3 client asks for no tickets, checks one it gets and drops it. A
   TLS 1.2 client refuses one, since a server may not send it unasked.
@@ -327,6 +327,11 @@ They decline renegotiation.
 
 ## Limits
 
+A bound that is reached is `Error::Limit`, whose `TlsLimit` says which. Two are not: a full
+output queue, after which the same call can be made again, and too many or too large certificates
+in a list that could be read, which are an `Error::Certificate`. `Error::RecordOverflow` is a record of the peer that is longer than TLS
+or the negotiated `record_size_limit` allows. The alert `record_overflow` alone does not tell that from too many handshake bytes.
+
 * Drain `Connection::pop` and `recv` regularly. A failed `feed` is terminal.
   A prefix may already have been accepted. Never retry the same bytes.
 * Once output is queued, `Connection::send` refuses a write that would take
@@ -341,7 +346,7 @@ They decline renegotiation.
   an answer. Handshake reassembly is bounded at 128 KiB and a chain at 64 certificates within
   that byte budget. Once the complete messages are processed, a connection keeps a buffer for
   reassembly only while part of another waits. At most 4 MiB of plaintext may await collection.
-* The receiver permits 32 consecutive empty application records. A separate
+* The receiver permits 32 empty application records without data or a handshake message among them. A separate
   1,024-event budget covers empty records, alerts that end nothing, change_cipher_spec
   and every complete handshake message between nonempty application records. 64 key
   updates in a row are accepted. Neither counts a key update that may answer a request

@@ -267,7 +267,7 @@ fn a_server_goes_on_after_a_cancellation_in_plaintext() {
         (client, server)
     };
     // The hello counts as well.
-    let most = usize::from(crate::tls::limits::MAX_QUIET_MESSAGES) - 1;
+    let most = usize::from(crate::tls::limits::MAX_QUIET_MESSAGES.max()) - 1;
 
     let (mut client, mut server) = greeted();
     server.feed(&CANCELED).unwrap();
@@ -279,6 +279,9 @@ fn a_server_goes_on_after_a_cancellation_in_plaintext() {
     server.pop();
     server.feed(&CANCELED.repeat(most)).unwrap();
     assert_eq!(server.pending_output(), 0);
-    assert_eq!(server.feed(&CANCELED), Err(Error::PeerFlood));
+    assert_eq!(
+        server.feed(&CANCELED),
+        Err(Error::Limit(crate::tls::TlsLimit::QuietMessages))
+    );
     assert!(server.pending_output() > 0, "the client is told");
 }

@@ -77,7 +77,7 @@ fn tls13_server_honours_cipher_suites_preference() {
 fn a_hello_has_room_for_every_accepted_alpn_list() {
     let name =
         "a".repeat(63) + "." + &"b".repeat(63) + "." + &"c".repeat(63) + "." + &"d".repeat(61);
-    let most = usize::from(u16::MAX) - crate::tls::limits::MAX_HRR_COOKIE_LEN - 8 * 1024;
+    let most = usize::from(u16::MAX) - crate::tls::limits::MAX_HRR_COOKIE_LEN.max() - 8 * 1024;
     let mut full = alloc::vec![alloc::vec![b'a'; 255]; most / 256];
     full.push(alloc::vec![b'a'; most % 256 - 1]);
     for versions in [

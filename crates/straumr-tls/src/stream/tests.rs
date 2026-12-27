@@ -703,7 +703,7 @@ fn kind<T: fmt::Debug>(result: io::Result<T>) -> ErrorKind {
 fn a_tls_failure_is_repeated_with_its_cause() {
     for (kind, cause) in [
         (ErrorKind::UnexpectedEof, Error::Truncated),
-        (ErrorKind::InvalidData, Error::QuietLimit),
+        (ErrorKind::InvalidData, Error::Limit(TlsLimit::QuietBytes)),
         (
             ErrorKind::InvalidData,
             Error::Certificate(crate::tls::CertificateReason::Purpose.into()),
@@ -712,7 +712,7 @@ fn a_tls_failure_is_repeated_with_its_cause() {
         let mut stream = open(TLS13);
         let first = match cause {
             Error::Truncated => stream.feed(&[]),
-            Error::QuietLimit => stream.hear(MAX_QUIET + 1),
+            Error::Limit(TlsLimit::QuietBytes) => stream.hear(MAX_QUIET.max() + 1),
             _ => stream.fed(|_| Err::<(), _>(cause.clone())),
         };
         for e in [
@@ -907,7 +907,7 @@ fn an_undelivered_goodbye_does_not_explain_an_end_of_the_peer() {
 fn at_quiet_limit(short_by: usize) -> TlsStream<Pipe> {
     let mut s = open(TLS13);
     s.get_mut().say(b"a");
-    s.quiet = MAX_QUIET - s.get_ref().inbox.len() + short_by;
+    s.quiet = MAX_QUIET.max() - s.get_ref().inbox.len() + short_by;
     s.get_mut().say(b"b");
     s
 }
@@ -921,7 +921,39 @@ fn the_quiet_limit_is_independent_of_read_ahead() {
 
     let mut s = at_quiet_limit(1);
     let error = s.read(&mut bytes).unwrap_err();
-    assert_eq!(Error::of(&error), Some(&Error::QuietLimit));
+    assert_eq!(Error::of(&error), Some(&Error::Limit(TlsLimit::QuietBytes)));
+}
+
+/// No alert goes out for the quiet limit, and what was queued before stays where it is. A fault
+/// that the engine finds takes both along.
+#[test]
+fn a_quiet_peer_is_not_told() {
+    for version in [TLS12, TLS13] {
+        for quiet in [true, false] {
+            let mut s = open(version);
+            let pipe = s.get_mut();
+            pipe.room = 0;
+            pipe.room_after_read = Some(usize::MAX);
+            // So that the read looks for input though the output is stuck.
+            pipe.waits = Some(Waits::default());
+            pipe.inbox.extend_from_slice(&[23, 3, 3, 0xff, 0xff]);
+            assert_eq!(s.write(b"x").unwrap(), 1);
+            if quiet {
+                s.quiet = MAX_QUIET.max();
+            }
+            let error = s.read(&mut [0]).unwrap_err();
+            let pipe = s.get_mut();
+            if quiet {
+                assert_eq!(Error::of(&error), Some(&Error::Limit(TlsLimit::QuietBytes)));
+                assert!(pipe.unflushed.is_empty());
+                assert_eq!((pipe.peer.recv(), pipe.alert), (vec![], None));
+            } else {
+                assert_eq!(Error::of(&error), Some(&Error::RecordOverflow));
+                let told = Some(AlertDescription::RecordOverflow);
+                assert_eq!((pipe.peer.recv(), pipe.alert), (b"x".to_vec(), told));
+            }
+        }
+    }
 }
 
 /// The data in front of a failure is there whether or not both arrived at once.
@@ -1271,10 +1303,10 @@ fn a_stream_that_failed_and_is_over_has_no_secrets_left() {
         assert_eq!(s.connection().pending_output(), 0, "nobody is told");
 
         let mut s = open(version);
-        s.quiet = MAX_QUIET;
+        s.quiet = MAX_QUIET.max();
         s.get_mut().say(b"a");
         let error = s.read(&mut out).unwrap_err();
-        assert_eq!(Error::of(&error), Some(&Error::QuietLimit));
+        assert_eq!(Error::of(&error), Some(&Error::Limit(TlsLimit::QuietBytes)));
         assert!(!remembers(&s));
         assert_eq!(s.connection().pending_output(), 0, "nobody is told");
 

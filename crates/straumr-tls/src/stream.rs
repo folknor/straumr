@@ -1,5 +1,5 @@
 use crate::tls::limits::{DRIVER_READ_CHUNK, DRIVER_WRITE_CHUNK, SIGNER_LISTEN_BYTES};
-use crate::tls::{Connection, Error, Readiness, Step};
+use crate::tls::{Connection, Error, Readiness, Step, TlsLimit};
 use alloc::vec::Vec;
 use core::{fmt, time::Duration};
 use std::{
@@ -319,16 +319,16 @@ impl<S> TlsStream<S> {
     /// distinguishes excess traffic from EOF or a transport error.
     fn read_size(&self) -> usize {
         MAX_QUIET
+            .max()
             .saturating_sub(self.quiet)
             .clamp(1, DRIVER_READ_CHUNK)
     }
     /// Count received bytes against the quiet limit.
     fn hear(&mut self, n: usize) -> io::Result<()> {
         self.quiet += n;
-        if self.quiet > MAX_QUIET {
-            return Err(self.fail(ErrorKind::InvalidData, Error::QuietLimit));
-        }
-        Ok(())
+        MAX_QUIET
+            .check(self.quiet)
+            .map_err(|error| self.fail(ErrorKind::InvalidData, error))
     }
     fn feed(&mut self, input: &[u8]) -> io::Result<()> {
         if input.is_empty() {
@@ -364,7 +364,8 @@ impl<S> TlsStream<S> {
     /// to go on, such as a flight that waits for its signature.
     fn tells_peer(error: &io::Error) -> bool {
         Error::of(error).is_some_and(|error| {
-            error.peer_alert().is_none() && !matches!(error, Error::Truncated | Error::QuietLimit)
+            error.peer_alert().is_none()
+                && !matches!(error, Error::Truncated | Error::Limit(TlsLimit::QuietBytes))
         })
     }
     /// Nobody can wait for the signer, so there will be no signature. That is not

@@ -74,8 +74,8 @@ pub(crate) fn handshake_len(bytes: &[u8]) -> Result<Option<usize>, Error> {
     }
     let (kind, body_len) = read_header(&mut ReadCursor::new(bytes))?;
     let len = HANDSHAKE_HEADER_LEN + body_len;
-    if kind == hs_type::CLIENT_HELLO && len > crate::tls::limits::MAX_CLIENT_HELLO {
-        return Err(Error::Decode);
+    if kind == hs_type::CLIENT_HELLO {
+        crate::tls::limits::MAX_CLIENT_HELLO.check(len)?;
     }
     Ok(Some(len))
 }
@@ -196,9 +196,7 @@ pub(crate) fn parse_extensions(bytes: &[u8]) -> Result<Vec<RawExtension>, Error>
     while !c.is_empty() {
         let ty = ExtensionType(c.u16()?);
         let data = c.vec_u16()?;
-        if out.len() >= MAX_EXTENSIONS {
-            return Err(Error::Decode);
-        }
+        MAX_EXTENSIONS.check_next(out.len())?;
         // RFC 8446 §4.2: every extension type may appear at most once in a
         // single handshake message. With the count capped above, this scan
         // is at most MAX_EXTENSIONS^2 comparisons - negligible.
@@ -659,8 +657,10 @@ mod tests {
 
     #[test]
     fn extension_count_capped() {
-        // Exactly MAX_EXTENSIONS distinct types decode fine; one more is a
-        // decode error (DoS bound on the duplicate scan, not a spec rule).
+        // Exactly MAX_EXTENSIONS distinct types decode fine. One more is over our
+        // bound on the duplicate scan, which is no rule of TLS.
+        let most = MAX_EXTENSIONS.max();
+        let over = Err(Error::Limit(crate::tls::TlsLimit::Extensions));
         let encode_n = |n: usize| {
             let mut bytes = Vec::new();
             for i in 0..n {
@@ -669,12 +669,15 @@ mod tests {
             }
             bytes
         };
-        let ok = parse_extensions(&encode_n(MAX_EXTENSIONS)).unwrap();
-        assert_eq!(ok.len(), MAX_EXTENSIONS);
-        assert!(matches!(
-            parse_extensions(&encode_n(MAX_EXTENSIONS + 1)),
-            Err(Error::Decode)
-        ));
+        let ok = parse_extensions(&encode_n(most)).unwrap();
+        assert_eq!(ok.len(), most);
+        assert_eq!(parse_extensions(&encode_n(most + 1)), over);
+        // The type and the body are read first, the count comes next, and a duplicate last.
+        let mut cut = encode_n(most + 1);
+        *cut.last_mut().unwrap() = 1; // a body of one byte, which is missing
+        assert_eq!(parse_extensions(&cut), Err(Error::Decode));
+        let twice = [encode_n(most), encode_n(1)].concat();
+        assert_eq!(parse_extensions(&twice), over);
     }
 
     #[test]

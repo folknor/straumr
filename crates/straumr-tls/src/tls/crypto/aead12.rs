@@ -44,7 +44,10 @@ use super::prf;
 use super::schedule::HashAlg;
 use super::suite::AeadAlg;
 use crate::tls::codec::{RECORD_HEADER_LEN, RecordHeader, encode_header};
-use crate::tls::{Alert, AlertDescription, AlertLevel, ContentType, Error, ProtocolVersion};
+use crate::tls::limits::{MAX_READ_KEY_RECORDS, write_key_records};
+use crate::tls::{
+    Alert, AlertDescription, AlertLevel, ContentType, Error, InternalFault, ProtocolVersion,
+};
 use alloc::vec::Vec;
 use straumr_crypto::cipher::{Aead, AeadKey, AeadTag, Nonce96};
 
@@ -88,6 +91,8 @@ pub(crate) struct RecordCrypter12 {
     /// and - as the explicit nonce for GCM, XORed into the write IV for
     /// ChaCha20 - in the nonce.
     seq: u64,
+    #[cfg(test)]
+    fail_seals: bool,
 }
 
 impl RecordCrypter12 {
@@ -120,6 +125,8 @@ impl RecordCrypter12 {
             max_records: alg.max_tls_write_records_per_key(),
             nonce,
             seq: 0,
+            #[cfg(test)]
+            fail_seals: false,
         }
     }
 
@@ -170,6 +177,13 @@ impl RecordCrypter12 {
         self.seq = seq;
     }
 
+    /// Test hook: from now on every seal is taken for a failed one, which no length that TLS
+    /// allows brings about.
+    #[cfg(test)]
+    pub(crate) fn fail_seals_for_test(&mut self) {
+        self.fail_seals = true;
+    }
+
     /// The bytes of explicit nonce at the front of each record fragment for
     /// this suite (8 for GCM, 0 for ChaCha20-Poly1305).
     fn explicit_len(&self) -> usize {
@@ -211,10 +225,7 @@ impl RecordCrypter12 {
     /// Reserve space for an entire application write before the first
     /// fragment is emitted. A failed write cannot queue a partial prefix.
     pub(crate) fn check_application_capacity(&self, count: usize) -> Result<(), Error> {
-        if count as u64 > self.ordinary_limit().saturating_sub(self.seq) {
-            return Err(Error::TooManyRecords);
-        }
-        Ok(())
+        write_key_records(self.ordinary_limit()).check_add(self.seq, count as u64)
     }
 
     /// The sequence numbers ordinary records may use: everything below the
@@ -248,9 +259,7 @@ impl RecordCrypter12 {
 
     fn check_read(&self, header: &RecordHeader) -> Result<(), Error> {
         // The local write policy does not specify the peer's send limit.
-        if self.seq == u64::MAX {
-            return Err(Error::TooManyRecords);
-        }
+        MAX_READ_KEY_RECORDS.check_next(self.seq)?;
         if header[1..3] != ProtocolVersion::TLSv1_2.as_u16().to_be_bytes() {
             return Err(Error::IllegalParameter);
         }
@@ -284,10 +293,14 @@ impl RecordCrypter12 {
         out.extend_from_slice(explicit);
         let start = out.len();
         out.extend_from_slice(payload);
-        let tag = self
-            .aead
-            .seal(Nonce96(nonce), aad, &mut out[start..])
-            .map_err(|_| Error::RecordOverflow)?;
+        let sealed = self.aead.seal(Nonce96(nonce), aad, &mut out[start..]);
+        #[cfg(test)]
+        let sealed = if self.fail_seals {
+            Err(straumr_crypto::cipher::AeadError::InputTooLong)
+        } else {
+            sealed
+        };
+        let tag = sealed.map_err(|cause| Error::Internal(InternalFault::RecordSeal(cause)))?;
         out.extend_from_slice(&tag.0);
         Ok(())
     }
@@ -345,9 +358,9 @@ impl RecordCrypter12 {
     /// `content_type` is the true content type - TLS 1.2 records carry it
     /// in the cleartext header (there is no `TLSInnerPlaintext` byte).
     ///
-    /// Returns `Err(TooManyRecords)` once the AEAD's per-key record cap is
-    /// hit (a closing alert is still allowed through) and
-    /// `Err(RecordOverflow)` if the payload is larger than the 2^14 TLS
+    /// Fails with `TlsLimit::WriteKeyRecords` once the AEAD's per-key record cap is
+    /// hit (AES-GCM keeps the last record below it for a closing alert) and
+    /// with `InternalFault::RecordLength` if the payload is larger than the 2^14 TLS
     /// plaintext fragment limit (RFC 5246 §6.2.1).
     pub(crate) fn encrypt(
         &mut self,
@@ -370,17 +383,18 @@ impl RecordCrypter12 {
         payload: &[u8],
         out: &mut Vec<u8>,
     ) -> Result<(), Error> {
+        const TOO_LONG: Error = Error::Internal(InternalFault::RecordLength);
         if payload.len() > crate::tls::codec::MAX_PLAINTEXT_FRAGMENT {
-            return Err(Error::RecordOverflow);
+            return Err(TOO_LONG);
         }
         self.check_write(content_type, payload)?;
         let aad = Self::aad(
             self.seq,
             content_type,
-            u16::try_from(payload.len()).map_err(|_| Error::RecordOverflow)?,
+            u16::try_from(payload.len()).map_err(|_| TOO_LONG)?,
         );
         let fragment_len = self.expansion() + payload.len();
-        let wire_len = u16::try_from(fragment_len).map_err(|_| Error::RecordOverflow)?;
+        let wire_len = u16::try_from(fragment_len).map_err(|_| TOO_LONG)?;
         out.reserve(RECORD_HEADER_LEN + fragment_len);
         let header = encode_header(content_type, ProtocolVersion::TLSv1_2, wire_len);
         let start = out.len();
@@ -760,6 +774,9 @@ mod tests {
     /// AES-GCM's per-key cap, shared with TLS 1.3.
     const MAX_RECORDS_GCM: u64 = AeadAlg::Aes128Gcm.max_tls_write_records_per_key();
 
+    const WRITE_FULL: Error = Error::Limit(crate::tls::TlsLimit::WriteKeyRecords);
+    const READ_FULL: Error = Error::Limit(crate::tls::TlsLimit::ReadKeyRecords);
+
     /// The per-key record cap is the AEAD's own bound: 2^24.5 for AES-GCM,
     /// effectively unbounded for ChaCha20-Poly1305 (RFC 8446 §5.5). The last
     /// slot below the GCM cap is reserved for a closing alert so the
@@ -778,7 +795,7 @@ mod tests {
         assert!(gcm.encrypt(ContentType::ApplicationData, &[0u8; 8]).is_ok());
         assert!(matches!(
             gcm.encrypt(ContentType::ApplicationData, &[0u8; 8]),
-            Err(Error::TooManyRecords)
+            Err(WRITE_FULL)
         ));
         // close_notify (level warning, description 0) still goes out.
         let alert = gcm.encrypt(ContentType::Alert, &[1u8, 0u8]).unwrap();
@@ -787,7 +804,7 @@ mod tests {
         // ... and nothing at all goes out at the cap itself.
         assert!(matches!(
             gcm.encrypt(ContentType::Alert, &[1u8, 0u8]),
-            Err(Error::TooManyRecords)
+            Err(WRITE_FULL)
         ));
         // The alert is read in its slot.
         let mut gcm_reader = RecordCrypter12::new(test_key(AeadAlg::Aes256Gcm, &key), &[0; 4]);
@@ -821,15 +838,12 @@ mod tests {
         let alert = ContentType::Alert;
         let (mut writer, mut reader) = pair(AeadAlg::Aes128Gcm, &[1; 16], &[0; 4]);
         writer.set_seq_for_test(MAX_RECORDS_GCM - 2);
-        assert_eq!(
-            writer.check_application_capacity(2),
-            Err(Error::TooManyRecords)
-        );
+        assert_eq!(writer.check_application_capacity(2), Err(WRITE_FULL));
         writer.check_application_capacity(1).unwrap();
         writer.encrypt(ct, b"last").unwrap();
-        assert_eq!(writer.encrypt(alert, &[1, 100]), Err(Error::TooManyRecords));
+        assert_eq!(writer.encrypt(alert, &[1, 100]), Err(WRITE_FULL));
         writer.encrypt(alert, &[2, 40]).unwrap();
-        assert_eq!(writer.encrypt(alert, &[1, 0]), Err(Error::TooManyRecords));
+        assert_eq!(writer.encrypt(alert, &[1, 0]), Err(WRITE_FULL));
 
         // A peer can use a different send policy. Its record still has to
         // authenticate at exactly the expected sequence and record version.
@@ -860,14 +874,11 @@ mod tests {
             r.decrypt_in_place(&h, &mut wire[RECORD_HEADER_LEN..])
                 .unwrap();
             let n = wire.len();
-            assert_eq!(
-                w.encrypt_into(ty, &[1, 0], &mut wire),
-                Err(Error::TooManyRecords)
-            );
+            assert_eq!(w.encrypt_into(ty, &[1, 0], &mut wire), Err(WRITE_FULL));
             assert_eq!(wire.len(), n);
             assert_eq!(
                 r.decrypt_in_place(&h, &mut wire[RECORD_HEADER_LEN..]),
-                Err(Error::TooManyRecords)
+                Err(READ_FULL)
             );
         }
     }
@@ -877,7 +888,8 @@ mod tests {
         let (mut writer, mut reader) = pair(AeadAlg::Aes128Gcm, &[7; 16], &[0; 4]);
         let ct = ContentType::ApplicationData;
         let mut bytes = alloc::vec![0; crate::tls::codec::MAX_PLAINTEXT_FRAGMENT + 1];
-        assert_eq!(writer.encrypt(ct, &bytes), Err(Error::RecordOverflow));
+        let ours = Err(Error::Internal(InternalFault::RecordLength));
+        assert_eq!(writer.encrypt(ct, &bytes), ours);
         bytes.resize(bytes.len() + reader.expansion(), 0);
         assert_eq!(
             reader.decrypt(&header(ct, &bytes), &bytes),
@@ -887,10 +899,30 @@ mod tests {
 
         // A record that is also too short to hold a tag: the number comes first.
         reader.set_seq_for_test(u64::MAX);
-        assert_eq!(
-            reader.decrypt(&header(ct, &[]), &[]),
-            Err(Error::TooManyRecords)
-        );
+        assert_eq!(reader.decrypt(&header(ct, &[]), &[]), Err(READ_FULL));
+    }
+
+    /// Unlike in TLS 1.3 the sequence number is not used then. What was queued before stays,
+    /// and nothing of the plaintext does.
+    #[test]
+    fn a_failed_seal_leaves_no_trace() {
+        use straumr_crypto::cipher::AeadError;
+        for (alg, key, iv) in [
+            (AeadAlg::Aes128Gcm, &[7; 16][..], &[0; 4][..]),
+            (AeadAlg::ChaCha20Poly1305, &[7; 32], &[0; 12]),
+        ] {
+            let (mut writer, _) = pair(alg, key, iv);
+            writer.set_seq_for_test(7);
+            writer.fail_seals_for_test();
+            let mut out = alloc::vec![1, 2, 3];
+            assert_eq!(
+                writer.encrypt_into(ContentType::ApplicationData, b"secret", &mut out),
+                Err(Error::Internal(InternalFault::RecordSeal(
+                    AeadError::InputTooLong
+                )))
+            );
+            assert_eq!((writer.seq(), &out[..]), (7, &[1, 2, 3][..]));
+        }
     }
 
     /// Decrypting a fragment shorter than `explicit_nonce + tag` returns

@@ -614,7 +614,7 @@ impl ClientConnection {
     /// anything after our own `close_notify`. Both misuses are reported as
     /// `InappropriateState`; the read side is unaffected).
     ///
-    /// Returns `Err(TooManyRecords)` if the write side hit the per-key
+    /// Fails with `TlsLimit::WriteKeyRecords` if the write side hit the per-key
     /// record-sequence cap and the record could not be protected - the bytes
     /// were NOT transmitted. The automatic `KeyUpdate` normally rekeys long
     /// before that point (see `ConnectionCore::send_application_data`).
@@ -956,9 +956,7 @@ impl ClientConnection {
         // (see `MAX_HRR_COOKIE_LEN`) so a pre-auth peer cannot hand us a
         // cookie no ClientHello could carry.
         if let Some((_, body)) = cookie_ext.as_ref() {
-            if body.len() > MAX_HRR_COOKIE_LEN {
-                return Err(Error::IllegalParameter);
-            }
+            MAX_HRR_COOKIE_LEN.check(body.len())?;
             let mut c = ReadCursor::new(body);
             if c.vec_u16()?.is_empty() {
                 return Err(Error::Decode);
@@ -1837,10 +1835,10 @@ mod tests {
     /// `MAX_EXTENSIONS` so its linear duplicate scan cannot be driven
     /// quadratic by an attacker stuffing tens of thousands of (distinct,
     /// otherwise-ignored) extensions into the EE body. The over-limit case
-    /// is rejected with `Decode`; exactly `MAX_EXTENSIONS` is fine.
+    /// is rejected as our limit; exactly `MAX_EXTENSIONS` is fine.
     #[test]
     fn client_caps_ee_extension_count() {
-        use crate::tls::limits::MAX_EXTENSIONS;
+        let most = crate::tls::limits::MAX_EXTENSIONS.max();
 
         // Build an EE body with `n` distinct empty extensions of unknown
         // (GREASE-ish) types.
@@ -1865,7 +1863,7 @@ mod tests {
 
         // Exactly MAX_EXTENSIONS distinct extensions get through the cap;
         // being unsolicited they are then refused (RFC 8446 §4.2) - but with
-        // `unsupported_extension`, not the cap's `Decode`.
+        // `unsupported_extension`, not the cap's error.
         let mut rng = crate::test_util::drbg(b"h1-ee-cap-ok", b"nonce");
         let mut client = ClientConnection::new(
             ClientConfig::trusting(RootCertStore::new()),
@@ -1873,15 +1871,13 @@ mod tests {
             &mut rng,
         )
         .unwrap();
-        let err = client
-            .receive_ee(&ee_with_n_exts(MAX_EXTENSIONS))
-            .unwrap_err();
+        let err = client.receive_ee(&ee_with_n_exts(most)).unwrap_err();
         assert!(
             matches!(err, Error::UnsupportedExtension),
             "exactly MAX_EXTENSIONS must pass the cap, got {err:?}"
         );
 
-        // One more crosses the ceiling and is rejected with `Decode`.
+        // One more crosses the ceiling.
         let mut rng2 = crate::test_util::drbg(b"h1-ee-cap-bad", b"nonce");
         let mut client2 = ClientConnection::new(
             ClientConfig::trusting(RootCertStore::new()),
@@ -1889,13 +1885,8 @@ mod tests {
             &mut rng2,
         )
         .unwrap();
-        let err = client2
-            .receive_ee(&ee_with_n_exts(MAX_EXTENSIONS + 1))
-            .unwrap_err();
-        assert!(
-            matches!(err, Error::Decode),
-            "over-limit EE extension count must be rejected with Decode, got {err:?}"
-        );
+        let err = client2.receive_ee(&ee_with_n_exts(most + 1)).unwrap_err();
+        assert_eq!(err, Error::Limit(crate::tls::TlsLimit::Extensions));
     }
 
     /// A stapled CRL counts on an X.509 leaf whose client asked for one.
@@ -2642,7 +2633,7 @@ mod tests {
         // and answers nothing.
         let (mut client, mut server) = waiting();
         // As much as is kept for a reader. It must not hold up what follows.
-        client.core.io.app_in = vec![0; crate::tls::limits::MAX_PENDING_PLAINTEXT];
+        client.core.io.app_in = vec![0; crate::tls::limits::MAX_PENDING_PLAINTEXT.max()];
         client.send_close_notify().unwrap();
         let mut wire = client.write_tls();
         let mut handshake = Direction::new(Secret::new(&CLIENT_HANDSHAKE));
@@ -2665,7 +2656,8 @@ mod tests {
     /// A HelloRetryRequest cookie is echoed verbatim in CH2, so an
     /// oversized one used to make the ClientHello encoder overflow its
     /// `u16` extensions-block length and panic - a pre-auth remote crash.
-    /// It must be rejected with `illegal_parameter` instead.
+    /// It must be rejected with `illegal_parameter` instead, as our limit on the body
+    /// of the extension, before that is read.
     #[test]
     fn client_rejects_oversized_hrr_cookie() {
         use crate::tls::codec::{CipherSuite, HRR_RANDOM, ServerHello};
@@ -2679,25 +2671,35 @@ mod tests {
         .unwrap();
         let _ = client.write_tls();
 
-        let mut cookie_body = alloc::vec![0xFDu8, 0xE8]; // opaque cookie<...>: 65000
-        cookie_body.extend(core::iter::repeat_n(0x41u8, 65_000));
-        let hrr = ServerHello {
-            random: HRR_RANDOM,
-            session_id: alloc::vec![],
-            cipher_suite: CipherSuite::AES_128_GCM_SHA256,
-            extensions: alloc::vec![
-                (ExtensionType::SUPPORTED_VERSIONS, alloc::vec![0x03, 0x04]),
-                (ExtensionType(0x002c), cookie_body),
-            ],
-        };
-        let raw = hrr.encode();
-        let mut c = ReadCursor::new(&raw);
-        assert_eq!(c.u8().unwrap(), hs_type::SERVER_HELLO);
-        let body = c.vec_u24().unwrap();
-        assert!(matches!(
-            client.on_server_hello(hs_type::SERVER_HELLO, body, &raw),
-            Err(Error::IllegalParameter)
-        ));
+        // An `opaque cookie<..>` of 65000 bytes, and one that would be malformed. The body of
+        // the last is at the limit, so its form is what is wrong with it.
+        let over = Error::Limit(crate::tls::TlsLimit::RetryCookie);
+        for (length, len, expected) in [
+            (65_000u16, 65_000, over.clone()),
+            (0, 8191, over),
+            (0, 8190, Error::Decode),
+        ] {
+            let mut cookie_body = length.to_be_bytes().to_vec();
+            cookie_body.extend(core::iter::repeat_n(0x41u8, len));
+            let hrr = ServerHello {
+                random: HRR_RANDOM,
+                session_id: alloc::vec![],
+                cipher_suite: CipherSuite::AES_128_GCM_SHA256,
+                extensions: alloc::vec![
+                    (ExtensionType::SUPPORTED_VERSIONS, alloc::vec![0x03, 0x04]),
+                    (ExtensionType(0x002c), cookie_body),
+                ],
+            };
+            let raw = hrr.encode();
+            let mut c = ReadCursor::new(&raw);
+            assert_eq!(c.u8().unwrap(), hs_type::SERVER_HELLO);
+            let body = c.vec_u24().unwrap();
+            assert_eq!(
+                client.on_server_hello(hs_type::SERVER_HELLO, body, &raw),
+                Err(expected),
+                "{len}"
+            );
+        }
 
         // Control: a small cookie is still accepted and echoed.
         let mut rng2 = crate::test_util::drbg(b"hrr-ok-cookie", b"nonce");
@@ -2771,13 +2773,16 @@ mod tests {
             &ticket(64, 3600),
         )
         .unwrap();
-        let most = crate::tls::limits::MAX_QUIET_MESSAGES;
+        let most = crate::tls::limits::MAX_QUIET_MESSAGES.max();
         for _ in 0..most {
             client.read_tls(&record);
             client.process_new_packets().unwrap();
         }
         client.read_tls(&record);
         let flood = client.process_new_packets().err();
-        assert_eq!(flood, Some(Error::PeerFlood));
+        assert_eq!(
+            flood,
+            Some(Error::Limit(crate::tls::TlsLimit::QuietMessages))
+        );
     }
 }

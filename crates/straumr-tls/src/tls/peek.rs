@@ -48,9 +48,10 @@ pub struct ClientHelloInfo {
 ///   wants no answer. A `user_canceled` at warning level is passed over, and nothing else:
 ///   the versions differ about the level of that one and about `no_renegotiation`, and
 ///   nobody knows yet which is spoken. A server for one version alone can be more lenient.
-/// - `Err(Error::Decode)` if the declared ClientHello including its handshake
+/// - `Err(Error::Limit(TlsLimit::ClientHello))` if the declared ClientHello including its handshake
 ///   header exceeds 64 KiB. Record headers and later messages do not count.
-/// - `Err(Error::PeerFlood)` - it sent too many of those.
+/// - `Err(Error::Limit(TlsLimit::QuietMessages))` - it sent too many `user_canceled` alerts.
+/// - `Err(Error::Limit(TlsLimit::Extensions))` - it has more than 64 extensions.
 /// - `Err(_)` - the bytes are not a well-formed TLS client handshake (e.g. the
 ///   first record isn't a handshake record, or the first handshake message
 ///   isn't a ClientHello).
@@ -118,6 +119,8 @@ mod tests {
     use crate::tls::ContentType;
     use crate::tls::codec::{CipherSuite, ClientHello, ExtensionType, extension as ext, hs_type};
 
+    const TOO_LONG: Error = Error::Limit(crate::tls::TlsLimit::ClientHello);
+
     /// Wraps an encoded handshake message in one or more TLS handshake records
     /// of at most `chunk` fragment bytes each.
     fn records(msg: &[u8], chunk: usize) -> Vec<u8> {
@@ -166,18 +169,18 @@ mod tests {
     #[test]
     fn record_headers_do_not_consume_the_hello_budget() {
         let mut hello = ClientHello::decode(&sample_client_hello()[4..]).unwrap();
-        let padding = crate::tls::limits::MAX_CLIENT_HELLO - hello.encode().len() - 4;
+        let padding = crate::tls::limits::MAX_CLIENT_HELLO.max() - hello.encode().len() - 4;
         hello
             .extensions
             .push((ExtensionType::PADDING, alloc::vec![0; padding]));
         let msg = hello.encode();
-        assert_eq!(msg.len(), crate::tls::limits::MAX_CLIENT_HELLO);
+        assert_eq!(msg.len(), crate::tls::limits::MAX_CLIENT_HELLO.max());
         for chunk in [1, 16384] {
             assert!(peek_client_hello(&records(&msg, chunk)).unwrap().is_some());
         }
         let mut header = msg[..4].to_vec();
         header[3] += 1;
-        assert_eq!(peek_client_hello(&records(&header, 1)), Err(Error::Decode));
+        assert_eq!(peek_client_hello(&records(&header, 1)), Err(TOO_LONG));
     }
 
     /// The most that a stranger can have a caller hold: every alert that may precede a
@@ -186,8 +189,8 @@ mod tests {
     #[test]
     fn the_longest_undecided_buffer() {
         use crate::tls::limits::{MAX_CLIENT_HELLO, MAX_PLAINTEXT_FRAGMENT, MAX_QUIET_MESSAGES};
-        let mut wire = [21, 3, 1, 0, 2, 1, 90].repeat(usize::from(MAX_QUIET_MESSAGES));
-        let mut hello = alloc::vec![0; MAX_CLIENT_HELLO - 1];
+        let mut wire = [21, 3, 1, 0, 2, 1, 90].repeat(usize::from(MAX_QUIET_MESSAGES.max()));
+        let mut hello = alloc::vec![0; MAX_CLIENT_HELLO.max() - 1];
         hello[..4].copy_from_slice(&[hs_type::CLIENT_HELLO, 0, 0xff, 0xfc]);
         wire.extend(records(&hello, 1));
         wire.extend_from_slice(&[22, 3, 1, 0x40, 0]);
@@ -205,10 +208,10 @@ mod tests {
     #[test]
     fn oversized_hello_is_rejected_by_both_peekers() {
         let wire = records(&[hs_type::CLIENT_HELLO, 0xff, 0xff, 0xff], 1);
-        assert_eq!(peek_client_hello(&wire).unwrap_err(), Error::Decode);
+        assert_eq!(peek_client_hello(&wire), Err(TOO_LONG));
         let mut peeker = ClientHelloPeeker::default();
         assert_eq!(peeker.feed(&wire[..18]).unwrap(), None);
-        assert_eq!(peeker.feed(&wire).unwrap_err(), Error::Decode);
+        assert_eq!(peeker.feed(&wire), Err(TOO_LONG));
     }
 
     #[test]

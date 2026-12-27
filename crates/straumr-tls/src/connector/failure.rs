@@ -174,8 +174,8 @@ pub enum UreqFailure<'a> {
     /// [`TlsConnector::agent`](crate::TlsConnector::agent), and is [`Io`](Self::Io) in a chain
     /// made by hand.
     Connection(&'a io::Error),
-    /// The peer's TLS: its certificate was refused, it sent an alert, or something that TLS or
-    /// the policy does not permit.
+    /// The peer's TLS: its certificate was refused, it sent an alert, something that TLS or
+    /// the policy does not permit, or more than this side takes.
     Peer(&'a Error),
     /// TLS on this side: no entropy, no time to check a certificate at, a verifier that could
     /// not check, or a key that is used up.
@@ -241,7 +241,7 @@ impl fmt::Debug for UreqFailure<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tls::{AlertDescription, CertificateReason};
+    use crate::tls::{AlertDescription, CertificateReason, TlsLimit};
     use alloc::{format, string::ToString};
     use core::error::Error as _;
     use io::ErrorKind;
@@ -279,7 +279,12 @@ mod tests {
             ),
             (Error::BadRecordMac, true),
             (Error::NotTls, true),
-            (Error::QuietLimit, true),
+            (Error::Limit(TlsLimit::QuietBytes), true),
+            (Error::Limit(TlsLimit::HandshakeReassembly), true),
+            (
+                Error::Internal(crate::tls::InternalFault::RecordLength),
+                false,
+            ),
             (Error::ExtendedMasterSecretRequired, true),
             (
                 Error::Entropy(straumr_crypto::rng::RngError::Unavailable),
@@ -290,7 +295,7 @@ mod tests {
                 Error::VerifierUnavailable(crate::tls::VerifierUnavailable::new("busy")),
                 false,
             ),
-            (Error::TooManyRecords, false),
+            (Error::Limit(TlsLimit::WriteKeyRecords), false),
         ] {
             let stream = Failure::Stream(crate::stream::invalid(error.clone()));
             told(stream.into(), |failure| match failure {

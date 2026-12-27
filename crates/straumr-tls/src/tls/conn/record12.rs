@@ -553,6 +553,46 @@ mod tests {
     use crate::tls::crypto::AeadAlg;
     use straumr_crypto::cipher::{AeadAlgorithm, AeadKey};
 
+    /// A failed write is returned to whoever asked for it, and only the infallible
+    /// `send_close_notify` has to keep its failure. That one is not replaced.
+    #[test]
+    fn a_kept_write_failure_is_the_first() {
+        use crate::tls::{InternalFault as I, TlsLimit};
+        use straumr_crypto::cipher::AeadError;
+        let seal = Err(Error::Internal(I::RecordSeal(AeadError::InputTooLong)));
+        let length = Err(Error::Internal(I::RecordLength));
+        let long = alloc::vec![0; MAX_PLAINTEXT_FRAGMENT + 1];
+        let mut write = RecordCrypter12::new(AeadKey::zeroed(AeadAlgorithm::Aes128Gcm), &[0; 4]);
+        write.fail_seals_for_test();
+        let mut records = Records12::new();
+        records.write = Some(write.into());
+        let data = ContentType::ApplicationData;
+        assert_eq!(records.emit_encrypted(data, &long), length);
+        assert_eq!(records.send_application_data(b"x"), seal);
+        records.check_write_error().unwrap();
+        records.send_close_notify();
+        assert_eq!(records.check_write_error(), seal);
+        assert_eq!(records.emit_encrypted(data, &long), seal);
+        assert!(records.io.write_tls().is_empty());
+
+        // The queue is asked before the key. TLS 1.3 has it the other way round.
+        let mut write = RecordCrypter12::new(AeadKey::zeroed(AeadAlgorithm::Aes128Gcm), &[0; 4]);
+        write.set_seq_for_test(AeadAlg::Aes128Gcm.max_tls_write_records_per_key());
+        let mut records = Records12::new();
+        records.write = Some(write.into());
+        let full = crate::tls::limits::MAX_PENDING_OUTPUT;
+        records.io.outbuf.resize(full, 0);
+        assert_eq!(
+            records.send_application_data(b"x"),
+            Err(Error::OutputBufferFull)
+        );
+        records.io.write_tls();
+        assert_eq!(
+            records.send_application_data(b"x"),
+            Err(Error::Limit(TlsLimit::WriteKeyRecords))
+        );
+    }
+
     #[test]
     fn close_notify_at_write_cap_latches_error() {
         let mut write = RecordCrypter12::new(AeadKey::zeroed(AeadAlgorithm::Aes128Gcm), &[0; 4]);
@@ -562,7 +602,10 @@ mod tests {
 
         for _ in 0..2 {
             records.send_close_notify();
-            assert_eq!(records.check_write_error(), Err(Error::TooManyRecords));
+            assert_eq!(
+                records.check_write_error(),
+                Err(Error::Limit(crate::tls::TlsLimit::WriteKeyRecords))
+            );
             assert!(!records.sent_close_notify);
             assert!(records.io.write_tls().is_empty());
         }

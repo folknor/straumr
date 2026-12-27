@@ -182,8 +182,9 @@ fn duplicate_unknown_and_count() {
         }
         accepts(v, &wire(&ch));
         ch.extensions.push(duplicate);
-        rejects(v, &ch, DECODE);
-        assert_eq!(peek_client_hello(&wire(&ch)), Err(Error::Decode));
+        let over = Error::Limit(TlsLimit::Extensions);
+        rejects(v, &ch, (over.clone(), A::DecodeError));
+        assert_eq!(peek_client_hello(&wire(&ch)), Err(over));
     }
 }
 

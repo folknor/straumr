@@ -53,20 +53,31 @@ fn chain_limit_matches_path_builder() {
 
 #[test]
 fn receive_limits_and_progress() {
+    use crate::tls::TlsLimit as L;
     let mut budget = records::ReceiveBudget::default();
     for _ in 0..32 {
         budget.account(0, 0).unwrap();
     }
-    assert_eq!(budget.account(0, 0), Err(Error::PeerFlood));
+    let over = |limit| Err(Error::Limit(limit));
+    assert_eq!(budget.account(0, 0), over(L::EmptyApplicationRecords));
     budget.account(0, 1).unwrap();
     for _ in 0..1024 {
         budget.control().unwrap();
     }
-    assert_eq!(budget.control(), Err(Error::PeerFlood));
-    let limit = crate::tls::limits::MAX_PENDING_PLAINTEXT;
+    assert_eq!(budget.control(), over(L::QuietMessages));
+    // An empty record that is one too many for both is charged as a message first.
+    budget.account(0, 1).unwrap();
+    for _ in 0..1024 - 32 {
+        budget.control().unwrap();
+    }
+    for _ in 0..32 {
+        budget.account(0, 0).unwrap();
+    }
+    assert_eq!(budget.account(0, 0), over(L::QuietMessages));
+    let limit = crate::tls::limits::MAX_PENDING_PLAINTEXT.max();
     budget.account(limit - 1, 1).unwrap();
     budget.account(limit, 0).unwrap();
-    assert_eq!(budget.account(limit, 1), Err(Error::PlaintextBufferFull));
+    assert_eq!(budget.account(limit, 1), over(L::UnreadPlaintext));
 }
 
 #[test]

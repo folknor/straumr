@@ -1124,7 +1124,9 @@ fn tls_traffic_without_data_comes_to_an_end() {
     let route = format!("https://localhost:{}", addr.port());
     let c = through_on(&HandClock::new(), &[&route]).with_proxy_tls(policy);
     let e = why(c.connect_blocking(&Target::new("x", "o.x", 1).unwrap()));
-    let flood = straumr_proxy::straumr_tls::tls::Error::PeerFlood;
+    let flood = straumr_proxy::straumr_tls::tls::Error::Limit(
+        straumr_proxy::straumr_tls::tls::TlsLimit::ConsecutiveKeyUpdates,
+    );
     assert!(
         matches!(e.tls(), Some((straumr_proxy::TlsPeer::Proxy, cause)) if *cause == flood),
         "{e:?}"
