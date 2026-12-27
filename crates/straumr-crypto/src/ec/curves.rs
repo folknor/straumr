@@ -244,9 +244,6 @@ mod tests {
             widen(&p).sub(&widen(&gy)).to_be_bytes(flen),
             "{id:?} (n-1)*G != -G"
         );
-        // The declared byte widths match the parameters.
-        assert_eq!(flen, p.bit_len().div_ceil(8), "{id:?} field_len");
-        assert_eq!(id.order_len(), n.bit_len().div_ceil(8), "{id:?} order_len");
         // 2G via doubling matches G+G, and is on the curve.
         let g = curve.generator();
         let two_g = curve.point_add(&g, &g);
@@ -260,14 +257,26 @@ mod tests {
         for_each_engine!(check);
     }
 
+    /// The constants that the engines compute with, against the parameters
+    /// decoded at run time by other code.
     #[test]
-    fn order_bits_match_params() {
-        for (id, bits) in [
-            (CurveId::P256, P256Params::N_BITS),
-            (CurveId::P384, P384Params::N_BITS),
-            (CurveId::P521, P521Params::N_BITS),
-        ] {
-            assert_eq!(bits, hex(id.params().n).bit_len(), "{id:?}");
+    fn engine_constants_match_the_parameters() {
+        for_each_engine!(check);
+
+        fn check<C: CurveParams<L>, const L: usize>(id: CurveId, _: &Engine<C, L>) {
+            let params = id.params();
+            for (constant, text, name) in [
+                (C::P, params.p, "p"),
+                (C::A, params.a, "a"),
+                (C::B, params.b, "b"),
+                (C::GX, params.gx, "gx"),
+                (C::GY, params.gy, "gy"),
+                (C::N, params.n, "n"),
+            ] {
+                assert_eq!(widen(&constant), hex(text), "{id:?} {name}");
+            }
+            assert_eq!(C::P_BITS, hex(params.p).bit_len(), "{id:?} bits of p");
+            assert_eq!(C::N_BITS, hex(params.n).bit_len(), "{id:?} bits of n");
         }
     }
 

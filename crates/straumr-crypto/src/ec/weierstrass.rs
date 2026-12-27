@@ -105,8 +105,9 @@ pub(crate) trait CurveParams<const L: usize>: 'static + Sync {
 /// `bignum::montgomery` has its own CIOS loop and modular add and subtract, on
 /// purpose. Those take the modulus as run-time data and are `const fn`s, so
 /// their masks can only go through `black_box`. Here the modulus is a
-/// compile-time constant and every mask passes the `asm!` barrier. One
-/// function for both would lose the specialisation or the barrier.
+/// compile-time constant and every mask goes through [`mask_from_bit`], which
+/// is an `asm!` barrier where `ct::barrier` has one and `black_box` elsewhere.
+/// One function for both would lose the specialisation or the barrier.
 #[inline(always)]
 pub(crate) fn mont_mul<const L: usize>(
     a: &Uint<L>,
@@ -425,7 +426,7 @@ impl<C: CurveParams<L>, const L: usize> Engine<C, L> {
     /// every caller: on these prime-order curves `[k]P` is the identity iff
     /// `k ≡ 0 (mod n)` or `P` is - a degenerate scalar or peer the caller
     /// rejects as an error. The inversion is the constant-time Fermat
-    /// ladder.
+    /// power of [`Self::invert_mont`].
     pub(crate) fn to_affine(&self, p: &Point<L>) -> Option<(Uint<L>, Uint<L>)> {
         if p.z.is_zero().declassify() {
             return None;
@@ -826,7 +827,8 @@ fn wnaf5<const L: usize>(k: &Uint<L>) -> ([i8; MAX_NAF], usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ec::curves::{CurveId, P256_ENGINE, P256Params, for_each_engine};
+    use crate::bignum::{BoxedMontModulus, PublicExponent};
+    use crate::ec::curves::{CurveId, for_each_engine};
     use alloc::vec;
     use alloc::vec::Vec;
 
@@ -879,22 +881,56 @@ mod tests {
         }
     }
 
-    /// The stack field kernel against the heap Montgomery arithmetic on
-    /// every curve: products, sums, differences, inversion and the scalar
-    /// ring, including the edge residues `0`, `1` and `m − 1`.
+    /// The stack arithmetic of the field and of the scalars against the heap
+    /// Montgomery arithmetic on every curve: products, sums, differences and
+    /// inverses, including the edge residues `0`, `1` and `m − 1`, and for the
+    /// field the Montgomery form itself.
     #[test]
     fn field_and_scalar_ops_match_boxed() {
         let mut st = 0xf1e1_u64;
         for_each_engine!(check, &mut st);
 
         fn check<C: CurveParams<L>, const L: usize>(id: CurveId, c: &Engine<C, L>, st: &mut u64) {
-            let n = widen(&C::N);
-            let fq = crate::bignum::BoxedMontModulus::new(&n);
             let one = BoxedUint::from_u64(1);
-            let mut vals = vec![BoxedUint::zero(1), one.clone(), n.sub(&one)];
-            for _ in 0..4 {
-                vals.push(rand_below(&n, st));
+            let two = BoxedUint::from_u64(2);
+            let mut residues = |m: &BoxedUint| {
+                let mut vals = vec![BoxedUint::zero(1), one.clone(), m.sub(&one)];
+                vals.extend((0..4).map(|_| rand_below(m, st)));
+                vals
+            };
+
+            let p = widen(&C::P);
+            let fp = BoxedMontModulus::new(&p);
+            let vals = residues(&p);
+            for a in &vals {
+                let am = c.to_mont(&narrow(a));
+                assert_eq!(widen(&am), fp.to_mont(a), "{id:?} field to_mont");
+                assert_eq!(widen(&c.to_plain(&am)), *a, "{id:?} field to_plain");
+                for b in &vals {
+                    // The edges as the kernel itself gets them, and as residues.
+                    let raw = c.mul(&narrow(a), &narrow(b));
+                    assert_eq!(widen(&raw), fp.mont_mul(a, b), "{id:?} field kernel");
+                    let bm = c.to_mont(&narrow(b));
+                    for (got, want, op) in [
+                        (c.mul(&am, &bm), fp.mul_mod(a, b), "mul"),
+                        (c.add(&am, &bm), fp.add_mod(a, b), "add"),
+                        (c.sub(&am, &bm), fp.sub_residues(a, b), "sub"),
+                    ] {
+                        assert_eq!(widen(&got), fp.to_mont(&want), "{id:?} field {op}");
+                    }
+                }
+                // Zero is its own "inverse" on both sides.
+                let inv = fp.pow_public(a, PublicExponent(&p.sub(&two)));
+                assert_eq!(
+                    widen(&c.invert_mont(&am)),
+                    fp.to_mont(&inv),
+                    "{id:?} field inverse"
+                );
             }
+
+            let n = widen(&C::N);
+            let fq = BoxedMontModulus::new(&n);
+            let vals = residues(&n);
             for a in &vals {
                 for b in &vals {
                     assert_eq!(
@@ -914,13 +950,15 @@ mod tests {
                     );
                 }
                 if !a.is_zero() {
+                    let want = fq.pow_public(a, PublicExponent(&n.sub(&two)));
                     let a = narrow(a);
                     let inv = c.invert_mod_n(&a);
+                    assert_eq!(widen(&inv), want, "{id:?} inverse");
                     assert_eq!(c.mul_mod_n(&a, &inv), Uint::ONE, "{id:?} inverse");
                 }
             }
-            // The field: a random point rescaled by λ then normalised is the
-            // same affine point (exercises mul, inversion and conversions).
+            // The generator rescaled by a random λ and then normalised is the
+            // same affine point.
             let g = c.generator();
             let gl = rescale(c, &g, st);
             assert_eq!(c.to_affine(&gl), c.to_affine(&g), "{id:?} rescale");
@@ -972,25 +1010,46 @@ mod tests {
         }
     }
 
-    /// A scalar allocated wider than the curve is reduced, not truncated:
-    /// `[k + n]P == [k]P` with `k + n` stored in extra limbs.
+    /// The ladder and the fixed-base multiplication take any scalar that fits the
+    /// limbs, not only those below the order: `[k]P == [k mod n]P` for `k` from
+    /// `n` up to all ones, with the reduction done by long division. A value
+    /// stored with zero limbs on top is narrowed without loss.
     #[test]
-    fn wide_scalar_is_reduced() {
-        let c = &P256_ENGINE;
-        let n = widen(&P256Params::N);
-        let k = BoxedUint::from_u64(12345);
-        // k + n fits in four limbs. k + 2n also exercises a nonzero high limb.
-        for value in [k.add(&n), k.add(&n).add(&n)] {
-            let mut limbs = value.as_limbs().to_vec();
-            limbs.extend_from_slice(&[0, 0, 0]);
-            let wide = BoxedUint::from_limbs(limbs);
-            assert!(wide.limbs() > 4);
-            let reduced = wide.reduce(&n);
-            assert_eq!(reduced, k);
-            assert_eq!(
-                c.to_affine(&c.mul_generator(&narrow(&reduced))),
-                c.to_affine(&c.mul_generator(&narrow(&k)))
-            );
+    fn scalars_from_the_order_up_are_multiplied_exactly() {
+        let mut st = 0x5ca1_u64;
+        for_each_engine!(check, &mut st);
+
+        fn check<C: CurveParams<L>, const L: usize>(id: CurveId, c: &Engine<C, L>, st: &mut u64) {
+            let n = widen(&C::N);
+            let g = c.generator();
+            let q = c.scalar_mul(&narrow(&rand_below(&n, st)), &g);
+            let q = rescale(c, &q, st);
+            let room = BoxedUint::from_limbs(vec![u64::MAX; L]).sub(&n);
+            // Two identities would compare equal whatever the scalar was.
+            assert!(c.to_affine(&q).is_some(), "{id:?}");
+            let mut above: Vec<_> = [0, 1, 12345].map(BoxedUint::from_u64).into();
+            above.push(room.clone());
+            above.extend((0..4).map(|_| rand_below(&room, st)));
+            for r in &above {
+                let k = n.add(r);
+                let mut limbs = k.as_limbs().to_vec();
+                limbs.resize(L + 3, 0);
+                let scalar = narrow::<L>(&BoxedUint::from_limbs(limbs));
+                assert_eq!(widen(&scalar), k, "{id:?} narrow");
+                let reduced = narrow::<L>(&k.reduce(&n));
+                assert_ne!(scalar, reduced, "{id:?}");
+                for (got, point) in [
+                    (c.mul_generator(&scalar), &g),
+                    (c.scalar_mul(&scalar, &q), &q),
+                ] {
+                    assert_eq!(
+                        c.to_affine(&got),
+                        c.to_affine(&c.scalar_mul(&reduced, point)),
+                        "{id:?} {:x?}",
+                        k.as_limbs()
+                    );
+                }
+            }
         }
     }
 

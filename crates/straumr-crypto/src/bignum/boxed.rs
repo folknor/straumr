@@ -482,7 +482,7 @@ impl BoxedUint {
     pub(crate) fn reduce_once(&self, modulus: &Self) -> Self {
         let below = self.ct_lt(modulus);
         let result = Self::conditional_select(self, &self.sub(modulus), below);
-        // Both candidates fit the modulus's width.
+        // The one selected is below the modulus, so it fits its width.
         Self::from_limbs(result.as_limbs()[..modulus.limbs()].to_vec())
     }
 }

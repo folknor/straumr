@@ -1327,8 +1327,8 @@ x2dqVh/sT12MnE=\n\
         assert_eq!(&widen(&reduced), expected);
     }
 
-    /// `ct_lt` / `reduce_once` against the bit-serial `lt` / `reduce` they
-    /// replace, for every curve's order and field prime, on the edges of the
+    /// `ct_lt` against `lt`, and `reduce_once` against the long division of
+    /// `reduce`, for every curve's order and field prime, on the edges of the
     /// `[0, 2n)` domain and a random sweep (including operands stored wider
     /// than the modulus, as a 64-byte digest is).
     #[test]
