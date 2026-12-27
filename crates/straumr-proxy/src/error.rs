@@ -127,7 +127,8 @@ pub enum Error {
     Socks(SocksReply),
     /// What the proxy sent broke its protocol or went over a limit.
     Protocol(ProxyViolation),
-    /// A sans-IO `Handshake` was driven in a way its contract forbids.
+    /// A sans-IO `Handshake`, or a proxy that forwards, was driven in a way its contract
+    /// forbids.
     Misuse(Misuse),
     /// An internal invariant of the connector or handshake did not hold. A bug here.
     Internal(Invariant),
@@ -559,10 +560,12 @@ reasons! {
 }
 
 reasons! {
-    /// How a caller drove a `Handshake` against its contract.
+    /// How a caller drove a `Handshake`, or a connection that forwards, against its contract.
     Misuse {
         BytesBeforeRequest => "bytes before a request",
         OutOfOrder => "handshake driven out of order",
+        /// The login of a request was asked for before the `ForwardProxy` was ready.
+        NotReady => "a forwarded request without its turn",
     }
 }
 
@@ -808,6 +811,47 @@ impl fmt::Display for PacFetchFailure {
     }
 }
 
+/// Why nothing came of work on a thread of its own, which such work gets where nothing would
+/// interrupt it. It says nothing about what was to be read or asked. Another try can succeed,
+/// so it is not remembered.
+#[non_exhaustive]
+pub enum WorkerFailure {
+    /// Too much other work of this kind is not over yet, some of which may have been left
+    /// behind. This was not begun.
+    Capacity,
+    /// The thread is gone without a result.
+    Stopped,
+    /// The system refused the thread.
+    Start(io::Error),
+}
+impl WorkerFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Start(error) => Some(error),
+            Self::Capacity | Self::Stopped => None,
+        }
+    }
+}
+impl fmt::Debug for WorkerFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Start(e) => return f.debug_tuple("Start").field(&SafeDebug(e)).finish(),
+            Self::Capacity => "Capacity",
+            Self::Stopped => "Stopped",
+        })
+    }
+}
+/// Fits behind the name of what was to be read and behind a colon.
+impl fmt::Display for WorkerFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Capacity => "got no turn, as too many others are not over",
+            Self::Stopped => "was broken off, as its thread is gone",
+            Self::Start(_) => "got no turn, as there was no thread for it",
+        })
+    }
+}
+
 /// Why the system PAC engine failed.
 #[non_exhaustive]
 pub enum NativePacFailure {
@@ -828,16 +872,13 @@ pub enum NativePacFailure {
     /// The wait for CFNetwork's answer ran out of time.
     CfNetworkWait,
     ScriptLocation,
-    /// Too many other evaluations are not over yet. This one was not begun.
-    CfNetworkCapacity,
-    /// The system refused the thread that asks CFNetwork.
-    CfNetworkThread(io::Error),
-    CfNetworkPanicked,
+    /// That of the thread that asks CFNetwork.
+    Worker(WorkerFailure),
 }
 impl NativePacFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::CfNetworkThread(error) => Some(error),
+            Self::Worker(why) => why.source(),
             _ => None,
         }
     }
@@ -854,17 +895,12 @@ impl fmt::Debug for NativePacFailure {
                     .field("code", code)
                     .finish();
             }
-            Self::CfNetworkThread(e) => {
-                let mut shown = f.debug_tuple("CfNetworkThread");
-                return shown.field(&SafeDebug(e)).finish();
-            }
+            Self::Worker(why) => return f.debug_tuple("Worker").field(why).finish(),
             Self::WinHttpWait => "WinHttpWait",
             Self::WinHttpCallbackLost => "WinHttpCallbackLost",
             Self::NoCfNetworkAnswer => "NoCfNetworkAnswer",
             Self::CfNetworkWait => "CfNetworkWait",
             Self::ScriptLocation => "ScriptLocation",
-            Self::CfNetworkCapacity => "CfNetworkCapacity",
-            Self::CfNetworkPanicked => "CfNetworkPanicked",
         })
     }
 }
@@ -894,11 +930,7 @@ impl fmt::Display for NativePacFailure {
             ),
             Self::CfNetworkWait => f.write_str("CFNetwork evaluation timed out"),
             Self::ScriptLocation => f.write_str("script location"),
-            Self::CfNetworkCapacity => {
-                f.write_str("too many other CFNetwork evaluations are not over")
-            }
-            Self::CfNetworkThread(_) => f.write_str("no thread for the CFNetwork evaluation"),
-            Self::CfNetworkPanicked => f.write_str("CFNetwork evaluation thread panicked"),
+            Self::Worker(why) => write!(f, "the CFNetwork evaluation {why}"),
         }
     }
 }
@@ -923,14 +955,10 @@ impl fmt::Display for SettingsHelper {
 #[non_exhaustive]
 pub enum SettingsProgramFailure {
     Spawn(io::Error),
-    /// There was no thread to run it on or to read its output.
-    WorkerStart(io::Error),
-    /// The thread that ran it is gone.
-    Stopped,
+    /// That of the thread that ran it, or of one more that it needed. Too many others are
+    /// also programs whose output is not over yet.
+    Worker(WorkerFailure),
     MissingOutput,
-    /// Too many other programs are not over yet, or their output is not. This
-    /// one was not started.
-    ReaderCapacity,
     /// None if the output thread disappeared before reporting a result.
     ReadOutput(Option<io::Error>),
     Wait(io::Error),
@@ -949,13 +977,11 @@ impl SettingsProgramFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Spawn(error)
-            | Self::WorkerStart(error)
             | Self::ReadOutput(Some(error))
             | Self::Wait(error)
             | Self::Reaped(error) => Some(error),
-            Self::Stopped
-            | Self::MissingOutput
-            | Self::ReaderCapacity
+            Self::Worker(why) => why.source(),
+            Self::MissingOutput
             | Self::ReadOutput(None)
             | Self::Deadline
             | Self::OutputLimit
@@ -968,10 +994,7 @@ impl SettingsProgramFailure {
     pub(crate) fn says(&self) -> Says {
         match self {
             // The thread that read the output is gone, which says nothing of the program.
-            Self::ReaderCapacity
-            | Self::WorkerStart(_)
-            | Self::Stopped
-            | Self::ReadOutput(None) => Says::Here,
+            Self::Worker(_) | Self::ReadOutput(None) => Says::Here,
             Self::Spawn(e) | Self::ReadOutput(Some(e)) if exhausted(e) => Says::Here,
             Self::Deadline => Says::Time,
             Self::Spawn(_)
@@ -991,13 +1014,9 @@ impl fmt::Debug for SettingsProgramFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Spawn(e) => return f.debug_tuple("Spawn").field(&SafeDebug(e)).finish(),
-            Self::WorkerStart(e) => {
-                return f.debug_tuple("WorkerStart").field(&SafeDebug(e)).finish();
-            }
+            Self::Worker(why) => return f.debug_tuple("Worker").field(why).finish(),
             Self::Exit(code) => return f.debug_tuple("Exit").field(code).finish(),
-            Self::Stopped => "Stopped",
             Self::MissingOutput => "MissingOutput",
-            Self::ReaderCapacity => "ReaderCapacity",
             Self::ReadOutput(Some(e)) => {
                 return f.debug_tuple("ReadOutput").field(&SafeDebug(e)).finish();
             }
@@ -1015,9 +1034,7 @@ impl fmt::Display for SettingsProgramFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Spawn(_) => "could not start",
-            Self::WorkerStart(_) => "there was no thread for it",
-            Self::Stopped => "running it was broken off",
-            Self::ReaderCapacity => "too many other programs or their output are not over",
+            Self::Worker(why) => return why.fmt(f),
             Self::MissingOutput => "missing standard output pipe",
             Self::ReadOutput(_) => "could not read output",
             Self::Wait(_) => "could not wait for exit",
@@ -1042,24 +1059,33 @@ pub enum MacOsSettingsFailure {
     Unreadable,
     /// The time for the lookup was over.
     Deadline,
-    /// There was no thread to read them on.
-    WorkerStart(io::Error),
-    /// The thread that read them is gone.
-    Stopped,
-    /// Too many other reads have not come back yet. This one was not begun.
-    ReaderCapacity,
+    /// That of the thread that read them.
+    Worker(WorkerFailure),
+}
+impl MacOsSettingsFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Worker(why) => why.source(),
+            Self::Store(_) | Self::Unreadable | Self::Deadline => None,
+        }
+    }
+
+    #[cfg(any(unix, windows, feature = "pac"))]
+    pub(crate) fn says(&self) -> Says {
+        match self {
+            Self::Worker(_) => Says::Here,
+            Self::Deadline => Says::Time,
+            Self::Store(_) | Self::Unreadable => Says::Source,
+        }
+    }
 }
 impl fmt::Debug for MacOsSettingsFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Store(code) => return f.debug_tuple("Store").field(code).finish(),
-            Self::WorkerStart(e) => {
-                return f.debug_tuple("WorkerStart").field(&SafeDebug(e)).finish();
-            }
+            Self::Worker(why) => return f.debug_tuple("Worker").field(why).finish(),
             Self::Unreadable => "Unreadable",
             Self::Deadline => "Deadline",
-            Self::Stopped => "Stopped",
-            Self::ReaderCapacity => "ReaderCapacity",
         })
     }
 }
@@ -1071,9 +1097,7 @@ impl fmt::Display for MacOsSettingsFailure {
             }
             Self::Unreadable => "cannot be read",
             Self::Deadline => "were not read within the deadline",
-            Self::WorkerStart(_) => "there was no thread to read them",
-            Self::Stopped => "reading them was broken off",
-            Self::ReaderCapacity => "too many other reads have not come back",
+            Self::Worker(why) => return why.fmt(f),
         })
     }
 }
@@ -1086,12 +1110,8 @@ pub enum FileFailure {
     Open(io::Error),
     /// The same, after it was opened.
     Read(io::Error),
-    /// There was no thread to read it on.
-    WorkerStart(io::Error),
-    /// The thread that read it is gone.
-    Stopped,
-    /// Too many other reads have not come back yet. This one was not begun.
-    ReaderCapacity,
+    /// That of the thread that read it.
+    Worker(WorkerFailure),
     /// The time for the lookup was over.
     Deadline,
     /// It has more than 1 MiB, or the settings files have together.
@@ -1102,19 +1122,16 @@ pub enum FileFailure {
 impl FileFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Open(error) | Self::Read(error) | Self::WorkerStart(error) => Some(error),
-            Self::Stopped
-            | Self::ReaderCapacity
-            | Self::Deadline
-            | Self::TooLong
-            | Self::InvalidUtf8 => None,
+            Self::Open(error) | Self::Read(error) => Some(error),
+            Self::Worker(why) => why.source(),
+            Self::Deadline | Self::TooLong | Self::InvalidUtf8 => None,
         }
     }
 
     #[cfg(any(unix, windows, feature = "pac"))]
     pub(crate) fn says(&self) -> Says {
         match self {
-            Self::ReaderCapacity | Self::WorkerStart(_) | Self::Stopped => Says::Here,
+            Self::Worker(_) => Says::Here,
             Self::Open(e) | Self::Read(e) if exhausted(e) => Says::Here,
             Self::Deadline => Says::Time,
             Self::Open(_) | Self::Read(_) | Self::TooLong | Self::InvalidUtf8 => Says::Source,
@@ -1127,11 +1144,7 @@ impl fmt::Debug for FileFailure {
         f.write_str(match self {
             Self::Open(e) => return f.debug_tuple("Open").field(&SafeDebug(e)).finish(),
             Self::Read(e) => return f.debug_tuple("Read").field(&SafeDebug(e)).finish(),
-            Self::WorkerStart(e) => {
-                return f.debug_tuple("WorkerStart").field(&SafeDebug(e)).finish();
-            }
-            Self::Stopped => "Stopped",
-            Self::ReaderCapacity => "ReaderCapacity",
+            Self::Worker(why) => return f.debug_tuple("Worker").field(why).finish(),
             Self::Deadline => "Deadline",
             Self::TooLong => "TooLong",
             Self::InvalidUtf8 => "InvalidUtf8",
@@ -1144,9 +1157,7 @@ impl fmt::Display for FileFailure {
         f.write_str(match self {
             Self::Open(_) => "could not be opened",
             Self::Read(_) => "could not be read",
-            Self::WorkerStart(_) => "there was no thread to read it",
-            Self::Stopped => "reading it was broken off",
-            Self::ReaderCapacity => "too many other reads have not come back",
+            Self::Worker(why) => return why.fmt(f),
             Self::Deadline => "was not read within the deadline",
             Self::TooLong => "is too long",
             Self::InvalidUtf8 => "is not UTF-8",
@@ -1296,7 +1307,7 @@ impl fmt::Display for Error {
                 what.fmt(f)
             }
             Self::Protocol(what) => write!(f, "proxy protocol error: {what}"),
-            Self::Misuse(what) => write!(f, "proxy handshake misuse: {what}"),
+            Self::Misuse(what) => write!(f, "proxy misuse: {what}"),
             Self::Internal(Invariant::EmptyPlan) => f.write_str("proxy connector bug: empty plan"),
             Self::Internal(what) => write!(f, "proxy handshake bug: {what}"),
             Self::Closed => f.write_str("the proxy closed the connection during setup"),
@@ -1336,7 +1347,7 @@ impl std::error::Error for Error {
             Self::PacLookup { cause, .. } => Some(cause.as_ref()),
             Self::SettingsProgram { cause, .. } => cause.source(),
             Self::KdeSettings(cause) => cause.source(),
-            Self::MacOsSettings(MacOsSettingsFailure::WorkerStart(error)) => Some(error),
+            Self::MacOsSettings(cause) => cause.source(),
             Self::Script(why) => why.source(),
             Self::Dial { source, .. } => Some(source),
             Self::Io(e)
@@ -1345,8 +1356,7 @@ impl std::error::Error for Error {
             | Self::OriginTlsSetup(e)
             | Self::ProxyTlsSetup(e)
             | Self::ProxyTls { source: e, .. } => Some(e),
-            Self::MacOsSettings(_)
-            | Self::Invalid(_)
+            Self::Invalid(_)
             | Self::Unsupported(_)
             | Self::InvalidEnvironment(_)
             | Self::InvalidSystemSettings(_)
@@ -1538,14 +1548,17 @@ mod tests {
                 cause: FileFailure::Open(foreign()),
             })),
             lookup(PacFailureCause::Fetch(PacFetchFailure::File(
-                FileFailure::WorkerStart(foreign()),
+                FileFailure::Worker(WorkerFailure::Start(foreign())),
             ))),
+            Error::MacOsSettings(MacOsSettingsFailure::Worker(
+                WorkerFailure::Start(foreign()),
+            )),
             Error::Script(ScriptFailure::WorkerStart(foreign())),
             lookup(PacFailureCause::Evaluate(ScriptFailure::WorkerStart(
                 foreign(),
             ))),
-            lookup(PacFailureCause::Native(NativePacFailure::CfNetworkThread(
-                foreign(),
+            lookup(PacFailureCause::Native(NativePacFailure::Worker(
+                WorkerFailure::Start(foreign()),
             ))),
         ] {
             let shown = format!("{error:?} {error:#?} {error}");
@@ -1568,8 +1581,15 @@ mod tests {
     #[test]
     fn a_refused_thread_keeps_its_cause() {
         let refused = || io::Error::other("no thread");
-        let native = || NativePacFailure::CfNetworkThread(refused());
+        let worker = || WorkerFailure::Start(refused());
+        let native = || NativePacFailure::Worker(worker());
         for error in [
+            Error::KdeSettings(FileFailure::Worker(worker())),
+            Error::MacOsSettings(MacOsSettingsFailure::Worker(worker())),
+            Error::SettingsProgram {
+                program: SettingsHelper::Gsettings,
+                cause: SettingsProgramFailure::Worker(worker()),
+            },
             Error::Script(ScriptFailure::WorkerStart(refused())),
             lookup(PacFailureCause::Evaluate(ScriptFailure::WorkerStart(
                 refused(),
@@ -1587,6 +1607,38 @@ mod tests {
             let said = system.map(ToString::to_string);
             assert_eq!(said.as_deref(), Some("no thread"), "{error:?}");
         }
+    }
+
+    /// Each of them stands behind a name or a colon, and all are one sentence.
+    #[test]
+    fn a_failure_of_a_worker_reads_well_wherever_it_is() {
+        let domain = |why| {
+            lookup(PacFailureCause::Discovery(WpadFailure::Domain {
+                file: Some(HostFile::ResolvConf),
+                cause: FileFailure::Worker(why),
+            }))
+        };
+        let chain = |error: &Error| {
+            let cause = std::error::Error::source(error).unwrap();
+            cause.to_string()
+        };
+        assert_eq!(
+            chain(&domain(WorkerFailure::Capacity)),
+            "discovery: the domain of this host cannot be read (/etc/resolv.conf got no turn, \
+             as too many others are not over)"
+        );
+        let stopped = Error::KdeSettings(FileFailure::Worker(WorkerFailure::Stopped));
+        assert_eq!(
+            stopped.to_string(),
+            "kioslaverc: was broken off, as its thread is gone"
+        );
+        let native = lookup(PacFailureCause::Native(NativePacFailure::Worker(
+            WorkerFailure::Start(io::ErrorKind::WouldBlock.into()),
+        )));
+        assert_eq!(
+            chain(&native),
+            "the CFNetwork evaluation got no turn, as there was no thread for it"
+        );
     }
 
     /// Whoever prints the chain reads nothing twice.
@@ -1618,8 +1670,8 @@ mod tests {
             ))),
             Error::Io(io::ErrorKind::BrokenPipe.into()),
             Error::Script(ScriptFailure::WorkerStart(io::ErrorKind::WouldBlock.into())),
-            lookup(PacFailureCause::Native(NativePacFailure::CfNetworkThread(
-                io::ErrorKind::WouldBlock.into(),
+            lookup(PacFailureCause::Native(NativePacFailure::Worker(
+                WorkerFailure::Start(io::ErrorKind::WouldBlock.into()),
             ))),
         ] {
             let mut link: &dyn std::error::Error = &error;

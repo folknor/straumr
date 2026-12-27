@@ -462,13 +462,10 @@ fn execute(source: &Source, target: &Target, budget: &straumr_http::Cutoff) -> R
         // SAFETY: each function is paired above with a script of its kind.
         Ok(unsafe { run(execute, &script, &target, &until) })
     });
-    let failed = |why| source.native_failure(why);
     match asked {
         Ok(outcome) => outcome,
-        Err(Unanswered::Capacity) => Err(failed(NativePacFailure::CfNetworkCapacity)),
         Err(Unanswered::Expired) => Ok(Outcome::Expired),
-        Err(Unanswered::Gone) => Err(failed(NativePacFailure::CfNetworkPanicked)),
-        Err(Unanswered::Start(error)) => Err(failed(NativePacFailure::CfNetworkThread(error))),
+        Err(Unanswered::Worker(why)) => Err(source.native_failure(NativePacFailure::Worker(why))),
     }
 }
 

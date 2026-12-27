@@ -2,19 +2,20 @@
 use crate::{
     Credentials, Error, Proxy, Result, Scheme,
     auth::{LoginVerdict, Nonces},
+    board::Board,
     proxy::ProxyAddress,
 };
-use async_lock::{Mutex as Gate, MutexGuardArc};
 use std::{
+    ops::ControlFlow::{Break, Continue},
     sync::{
-        Arc, MutexGuard,
+        Arc, Weak,
         atomic::{AtomicBool, Ordering::SeqCst},
     },
     task::Poll,
-    time::Duration,
+    time::{Duration, Instant},
 };
-use straumr_base::Lock;
-use straumr_http::{Clock, Cutoff};
+use straumr_base::{Lock, panics::contain};
+use straumr_http::{Clock, Cutoff, Deadline};
 
 #[derive(PartialEq, Eq)]
 struct Key {
@@ -36,41 +37,81 @@ struct Login {
     state: State,
     /// Attempts in a row that sent the password and learned nothing.
     doubts: u32,
-    not_before: Option<Cutoff>,
+    /// On the clock of the list. Nobody has this wait: each caller waits by itself.
+    not_before: Option<Deadline>,
+    /// The one attempt that may send a password which was never seen to work. Only its
+    /// [`Permit`] ends that, also where the attempt itself cannot be found any more.
+    holder: Option<Holder>,
+    /// The number of the last turn.
+    turns: u64,
 }
+struct Holder {
+    turn: u64,
+    /// Not for a forwarded request, which the task of its connection sees to.
+    attempt: Option<Weak<dyn Helped>>,
+}
+/// A turn, for the attempt that has it and for those who wait for it.
+#[derive(Clone)]
+pub(crate) struct Turn {
+    entry: Arc<Entry>,
+    number: u64,
+}
+impl Turn {
+    /// The attempt can go on, and any of those who wait for the turn may see to that.
+    pub fn call(&self) {
+        self.entry.login.call();
+    }
+    pub fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.entry, &other.entry) && self.number == other.number
+    }
+}
+/// An attempt that goes on also while its own caller is not polled, as long as somebody waits
+/// for its turn.
+pub(crate) trait Helped: Send + Sync {
+    /// It has this turn now, or none any more. Told by the poll of the attempt itself.
+    fn serve(&self, turn: Option<Turn>);
+    /// Polls it once if it can go on and still has this turn. Whether it did.
+    fn help(&self, turn: &Turn) -> bool;
+}
+
 struct Entry {
-    login: Lock<Login>,
+    login: Board<Login>,
     /// Has its own lock, under which one reply is judged as a whole. Whether the
     /// renewals are exhausted is there and nowhere else.
     nonces: Arc<Nonces>,
-    gate: Arc<Gate<()>>,
 }
 impl Entry {
-    fn lock(&self) -> MutexGuard<'_, Login> {
-        self.login.lock()
-    }
-    /// The login, unless its credentials are not to be sent.
-    fn usable(&self) -> Result<MutexGuard<'_, Login>> {
-        let login = self.lock();
+    /// The state of the login, unless its credentials are not to be sent.
+    fn usable(&self, login: &Login) -> Result<State> {
         if login.state == State::Refused || self.nonces.is_exhausted() {
             return Err(REMEMBERED);
         }
-        Ok(login)
+        Ok(login.state)
+    }
+    fn check(&self) -> Result<()> {
+        self.login.with(|login| self.usable(login)).map(drop)
     }
     /// Forgetting it could send a rejected password again, or renew a nonce that
     /// had its renewal.
     ///
     /// For whoever has locked the list, so that nobody new gets hold of it. Those who
-    /// have it come first: what they still change is seen after they have let go. And
-    /// whoever has the entry can get at the nonces.
-    fn is_needed(self: &Arc<Self>, now: std::time::Instant) -> bool {
-        if Arc::strong_count(self) > 1 || Arc::strong_count(&self.nonces) > 1 {
+    /// have it come first: what they still change is seen after they have let go. Nobody can
+    /// change it without having it, or its nonces, which are handed out by themselves. So
+    /// the pointers know who is left, where a count kept beside them could be forgotten by
+    /// somebody. [`Arc::get_mut`] also sees what the last one of them wrote, and takes a
+    /// `Weak` for somebody who can come back. The entry comes before its nonces: who has
+    /// the entry can take those from it and let go of it.
+    fn is_needed(this: &mut Arc<Self>, now: Instant) -> bool {
+        let Some(entry) = Arc::get_mut(this) else {
+            return true;
+        };
+        if Arc::get_mut(&mut entry.nonces).is_none() {
             return true;
         }
-        let login = self.lock();
-        login.state == State::Refused
-            || (login.not_before.as_ref()).is_some_and(|end| !end.end().passed(now))
-            || self.nonces.is_spent()
+        let waits = |login: &mut Login| {
+            login.state == State::Refused || login.not_before.is_some_and(|end| !end.passed(now))
+        };
+        entry.login.with(waits) || entry.nonces.is_spent()
     }
 }
 
@@ -114,22 +155,23 @@ impl Logins {
         if list.len() >= crate::tuning::LOGIN_SWEEP {
             // That a proxy wants Digest is worth keeping too, since Basic goes out
             // to one that is not known.
-            list.retain(|(_, e)| e.is_needed(now) || e.nonces.wants_digest());
+            list.retain_mut(|(_, e)| Entry::is_needed(e, now) || e.nonces.wants_digest());
         }
         if list.len() >= crate::tuning::LOGIN_CAPACITY {
-            list.retain(|(_, e)| e.is_needed(now));
+            list.retain_mut(|(_, e)| Entry::is_needed(e, now));
         }
         if list.len() >= crate::tuning::LOGIN_CAPACITY {
             return Err(Error::LoginCapacity);
         }
         let entry = Arc::new(Entry {
-            login: Lock::new(Login {
+            login: Board::new(Login {
                 state: State::Unknown,
                 doubts: 0,
                 not_before: None,
+                holder: None,
+                turns: 0,
             }),
             nonces: Arc::default(),
-            gate: Arc::default(),
         });
         list.push((key, std::sync::Arc::<_>::clone(&entry)));
         Ok(Some(entry))
@@ -142,13 +184,13 @@ impl Logins {
             .lock()
             .iter()
             .find(|(key, _)| key.address.matches(proxy) && &key.login == credentials)
-            .is_some_and(|(_, entry)| entry.usable().is_err())
+            .is_some_and(|(_, entry)| entry.check().is_err())
     }
     pub fn refusal_count(&self) -> usize {
         self.list
             .lock()
             .iter()
-            .filter(|(_, entry)| entry.usable().is_err())
+            .filter(|(_, entry)| entry.check().is_err())
             .count()
     }
     pub fn clear_refusal(&self, proxy: &Proxy) -> bool {
@@ -157,7 +199,7 @@ impl Logins {
         };
         let mut list = self.list.lock();
         let Some(index) = list.iter().position(|(key, entry)| {
-            key.address.matches(proxy) && &key.login == login && entry.usable().is_err()
+            key.address.matches(proxy) && &key.login == login && entry.check().is_err()
         }) else {
             return false;
         };
@@ -179,56 +221,130 @@ impl Logins {
         self.list.lock().clear();
     }
     /// Wait for permission to send the credentials of a proxy. None when it
-    /// has none that need one.
-    pub async fn admit(&self, proxy: &Proxy, max_backoff: Duration) -> Result<Option<Permit>> {
+    /// has none that need one. `attempt` is what others can poll while it has the turn.
+    pub async fn admit(
+        &self,
+        proxy: &Proxy,
+        max_backoff: Duration,
+        attempt: Option<Weak<dyn Helped>>,
+    ) -> Result<Option<Permit>> {
         loop {
             let Some(entry) = self.entry(proxy)? else {
                 return Ok(None);
             };
-            let permit = self.turn(&entry, max_backoff).await;
-            // The refusals can have been cleared meanwhile. What was learned since is
-            // in another entry, and another attempt may have its turn there.
-            if self
-                .entry(proxy)?
-                .is_some_and(|now| Arc::ptr_eq(&now, &entry))
-            {
+            let taken = self.wait(&entry, Some(attempt.as_ref())).await;
+            // First, so that a turn that is of no use is over.
+            let permit = taken.map(|turn| {
+                let attempt = attempt.clone().filter(|_| turn.is_some());
+                let turn = turn.map(|number| Turn {
+                    entry: Arc::clone(&entry),
+                    number,
+                });
+                if let Some(attempt) = attempt.as_ref().and_then(Weak::upgrade) {
+                    attempt.serve(turn.clone());
+                }
+                Permit {
+                    clock: Arc::clone(&self.clock),
+                    max_backoff,
+                    entry: Arc::clone(&entry),
+                    turn: turn.map(|turn| turn.number),
+                    attempt,
+                    pending: false,
+                    watched: None,
+                }
+            });
+            if self.has(proxy, &entry)? {
                 return permit.map(Some);
             }
         }
     }
-    async fn turn(&self, entry: &Arc<Entry>, max_backoff: Duration) -> Result<Permit> {
-        let open = |gate| {
-            let login = entry.usable()?;
-            Ok::<_, Error>((
-                login.state,
-                login.not_before.clone(),
-                Permit {
-                    entry: Arc::clone(entry),
-                    clock: Arc::clone(&self.clock),
-                    max_backoff,
-                    gate,
-                    pending: false,
-                    watched: None,
-                },
-            ))
-        };
-        let (state, _, permit) = open(None)?;
-        if state == State::Proven {
-            return Ok(permit);
+    /// Wait until nobody has the turn, without taking it: somebody else can by the time that
+    /// it is asked for. Fails if the credentials are not to be sent.
+    pub async fn free(&self, proxy: &Proxy) -> Result<()> {
+        loop {
+            let Some(entry) = self.entry(proxy)? else {
+                return Ok(());
+            };
+            let free = self.wait(&entry, None).await;
+            if self.has(proxy, &entry)? {
+                return free.map(drop);
+            }
         }
-        drop(permit);
-        // The async gate admits one unproven password attempt at a time,
-        // including its backoff. The state mutex is released before waiting.
-        let gate = entry.gate.lock_arc().await;
-        let (state, not_before, mut permit) = open(Some(gate))?;
-        if state == State::Proven {
-            // It was shown to work while this one waited. Those behind it need not
-            // wait for this one's connection as well.
-            permit.pass_turn();
-        } else if let Some(end) = not_before {
-            end.wait().await;
+    }
+    /// The refusals can have been cleared while somebody waited. What was learned since is
+    /// in another entry, and another attempt may have its turn there.
+    fn has(&self, proxy: &Proxy, entry: &Arc<Entry>) -> Result<bool> {
+        let now = self.entry(proxy)?;
+        Ok(now.is_some_and(|now| Arc::ptr_eq(&now, entry)))
+    }
+    /// One unproven password attempt at a time, and a pause after each that learned nothing.
+    /// With `take` this ends with the number of a turn, or without one for a login that works.
+    ///
+    /// Whoever waits here has nothing that others need, not even the next turn: that is taken
+    /// by the poll that finds it free. So a caller that is not polled holds up nobody. The
+    /// turn itself is another matter. Once the password is out, only the answer to it says
+    /// whether the next one may send it. Then it is not taken from a caller that is not
+    /// polled, but those who wait for it poll the attempt.
+    async fn wait(
+        &self,
+        entry: &Arc<Entry>,
+        take: Option<Option<&Weak<dyn Helped>>>,
+    ) -> Result<Option<u64>> {
+        enum Waits {
+            For(u64, Option<Arc<dyn Helped>>),
+            Until(Deadline),
         }
-        Ok(permit)
+        let mut watch = entry.login.watch();
+        let mut pause = Cutoff::after(Arc::clone(&self.clock), Duration::MAX).alarm();
+        std::future::poll_fn(|cx| {
+            let mut helped = false;
+            loop {
+                // The clock is somebody else's, and not asked under the lock.
+                let over = pause.poll(cx).is_ready().then(|| pause.cutoff().end());
+                let found = watch.look(cx, |login| {
+                    match entry.usable(login) {
+                        Ok(State::Proven) => return Break(Ok(None)),
+                        Ok(_) => {}
+                        Err(refused) => return Break(Err(refused)),
+                    }
+                    if let Some(holder) = &login.holder {
+                        let attempt = holder.attempt.as_ref().and_then(Weak::upgrade);
+                        return Continue(Waits::For(holder.turn, attempt));
+                    }
+                    if let Some(end) = login.not_before
+                        && over != Some(end)
+                    {
+                        return Continue(Waits::Until(end));
+                    }
+                    Break(Ok(take.map(|attempt| {
+                        login.turns += 1;
+                        login.holder = Some(Holder {
+                            turn: login.turns,
+                            attempt: attempt.cloned(),
+                        });
+                        login.turns
+                    })))
+                });
+                match found {
+                    Break(done) => return Poll::Ready(done),
+                    Continue(Waits::Until(end)) if pause.cutoff().end() == end => {
+                        return Poll::Pending;
+                    }
+                    Continue(Waits::Until(end)) => pause.set(end),
+                    Continue(Waits::For(number, attempt)) => {
+                        let entry = Arc::clone(entry);
+                        let turn = Turn { entry, number };
+                        // Once in each poll: if it can go on after that, this one was woken.
+                        if std::mem::replace(&mut helped, true)
+                            || !attempt.is_some_and(|attempt| attempt.help(&turn))
+                        {
+                            return Poll::Pending;
+                        }
+                    }
+                }
+            }
+        })
+        .await
     }
 }
 
@@ -240,8 +356,10 @@ pub(crate) struct Permit {
     clock: Arc<dyn Clock>,
     max_backoff: Duration,
     entry: Arc<Entry>,
-    /// The turn, while nobody else may try this password.
-    gate: Option<MutexGuardArc<()>>,
+    /// The number of the turn, while nobody else may try this password.
+    turn: Option<u64>,
+    /// Whose turn it is.
+    attempt: Option<Weak<dyn Helped>>,
     /// The password was sent and nothing has come back yet.
     pending: bool,
     /// The same where somebody else writes it: whether the stream can have taken any of
@@ -252,14 +370,25 @@ impl Permit {
     /// Asked right before the password goes out, as another attempt may have
     /// been refused since this one was admitted.
     pub fn check(&self) -> Result<()> {
-        self.entry.usable().map(drop)
+        self.entry.check()
     }
     /// This attempt sends the password no more, or it is known to work.
     pub fn pass_turn(&mut self) {
-        self.gate = None;
+        if let Some(turn) = self.leave() {
+            self.entry.login.change(|login| login.pass(Some(turn)));
+        }
+    }
+    /// The first half of that. From here on nobody polls the attempt for the turn, which
+    /// ends with a change of the login.
+    fn leave(&mut self) -> Option<u64> {
+        let turn = self.turn.take()?;
+        if let Some(attempt) = self.attempt.take().and_then(|attempt| attempt.upgrade()) {
+            attempt.serve(None);
+        }
+        Some(turn)
     }
     pub fn has_turn(&self) -> bool {
-        self.gate.is_some()
+        self.turn.is_some()
     }
     /// Count the first byte of a message carrying the password. TLS reports
     /// accepted plaintext even when pushing the record out stalls or fails.
@@ -301,21 +430,32 @@ impl Permit {
         }
     }
     fn accepted(&mut self) {
-        let mut login = self.entry.lock();
-        if login.state == State::Unknown {
-            login.state = State::Proven;
-        }
-        login.doubts = 0;
-        login.not_before = None;
-        drop(login);
-        self.pass_turn();
+        let turn = self.leave();
+        self.entry.login.change(|login| {
+            if login.state == State::Unknown {
+                login.state = State::Proven;
+            }
+            login.doubts = 0;
+            login.not_before = None;
+            login.pass(turn);
+        });
     }
+    /// It keeps the turn, which nobody waits for any more.
     fn refused(&self) {
-        self.entry.lock().state = State::Refused;
+        self.entry
+            .login
+            .change(|login| login.state = State::Refused);
         straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyPasswordRefused);
     }
     pub fn nonces(&self) -> Arc<Nonces> {
         Arc::clone(&self.entry.nonces)
+    }
+}
+impl Login {
+    fn pass(&mut self, turn: Option<u64>) {
+        if self.holder.as_ref().map(|holder| holder.turn) == turn {
+            self.holder = None;
+        }
     }
 }
 impl Drop for Permit {
@@ -324,23 +464,29 @@ impl Drop for Permit {
             .watched
             .as_ref()
             .is_some_and(|taken| taken.load(SeqCst));
-        if self.pending || taken {
-            let mut login = self.entry.lock();
+        if !self.pending && !taken {
+            return self.pass_turn();
+        }
+        // The clock is somebody else's. It is not asked under the lock, and if it panics the
+        // turn is over all the same.
+        let mut now = None;
+        contain(|| now = Some(self.clock.now()));
+        let turn = self.leave();
+        // In one step with the end of the turn: nobody may find that without the pause.
+        let paused = self.entry.login.change(|login| {
             // A login that has worked is not in doubt: silence after it is that of a
             // slow origin, and must not hold up every other connection.
-            if login.state != State::Unknown {
-                return;
-            }
-            login.doubts = login.doubts.saturating_add(1);
-            let wait = crate::tuning::login_delay(login.doubts, self.max_backoff);
-            login.not_before = Some(Cutoff::after(Arc::clone(&self.clock), wait));
-            drop(login);
-            self.pass_turn();
-            if !wait.is_zero() {
-                straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyPasswordBackoff {
-                    wait
-                });
-            }
+            let paused = (login.state == State::Unknown).then(|| {
+                login.doubts = login.doubts.saturating_add(1);
+                let wait = crate::tuning::login_delay(login.doubts, self.max_backoff);
+                login.not_before = now.map(|now| Deadline::after(now, wait));
+                wait
+            });
+            login.pass(turn);
+            paused
+        });
+        if let Some(wait) = paused.filter(|wait| !wait.is_zero()) {
+            straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyPasswordBackoff { wait });
         }
     }
 }
@@ -351,14 +497,13 @@ mod tests {
     use crate::tuning::{LOGIN_BACKOFF, LOGIN_CAPACITY, LOGIN_SWEEP};
     use futures_lite::future::{block_on, poll_once};
     use std::sync::Mutex;
-    use straumr_http::Deadline;
 
     fn system() -> Logins {
         Logins::new(Arc::new(straumr_http::SystemClock))
     }
     impl Logins {
         async fn ask(&self, proxy: &Proxy) -> Result<Option<Permit>> {
-            self.admit(proxy, LOGIN_BACKOFF).await
+            self.admit(proxy, LOGIN_BACKOFF, None).await
         }
     }
 
@@ -560,7 +705,7 @@ mod tests {
                     &nonces.look(),
                 );
                 permit.record(verdict);
-                assert!(permit.entry.lock().not_before.is_none());
+                assert!(permit.entry.login.with(|login| login.not_before.is_none()));
                 drop(permit);
                 let held = poll_once(logins.ask(&proxy))
                     .await
@@ -588,7 +733,7 @@ mod tests {
                 assert!(permit.poll_send(|| Poll::Pending).is_pending());
                 drop(permit.poll_send(|| result));
                 drop(permit);
-                assert!(entry.lock().not_before.is_none());
+                assert!(entry.login.with(|login| login.not_before.is_none()));
             }
         });
     }
@@ -614,14 +759,18 @@ mod tests {
         block_on(async {
             for doubts in [0, 200] {
                 logins.clear();
-                let mut permit = logins.admit(&proxy, Duration::MAX).await.unwrap().unwrap();
+                let mut permit = logins
+                    .admit(&proxy, Duration::MAX, None)
+                    .await
+                    .unwrap()
+                    .unwrap();
                 let entry = Arc::clone(&permit.entry);
-                entry.lock().doubts = doubts;
+                entry.login.with(|login| login.doubts = doubts);
                 send_byte(&mut permit);
                 drop(permit);
-                let end = entry.lock().not_before.clone().unwrap();
-                assert!(end.end() < Deadline::NEVER);
-                let left = end.left();
+                let end = entry.login.with(|login| login.not_before).unwrap();
+                assert!(end < Deadline::NEVER);
+                let left = end.left(crate::testing::monotonic_now());
                 if doubts == 0 {
                     assert!(left <= Duration::from_secs(2));
                 } else {
@@ -728,6 +877,32 @@ mod tests {
         assert_eq!(logins.refusal_count(), 1);
         assert!(logins.clear_refusal(&spent));
         assert_eq!(logins.refusal_count(), 0);
+    }
+
+    /// Whoever has them alone, as a request that is under way, changes them for the login that
+    /// asks next.
+    #[test]
+    fn nonces_that_somebody_has_stay_those_of_their_login() {
+        let logins = system();
+        let proxy = |i| Proxy::parse(&format!("http://u:p{i}@p:1")).unwrap();
+        let nonces = logins.nonces(&proxy(0));
+        let sweep = |from: usize| {
+            for i in from..from + 4 * LOGIN_SWEEP {
+                logins.nonces(&proxy(i));
+            }
+        };
+        sweep(1);
+        assert!(Arc::ptr_eq(&nonces, &logins.nonces(&proxy(0))));
+        // A `Weak` can come back, so that is somebody too.
+        let weak = Arc::downgrade(&nonces);
+        drop(nonces);
+        sweep(1000);
+        assert!(weak.upgrade().is_some());
+        drop(weak);
+        sweep(2000);
+        let first = proxy(0);
+        let is_first = |key: &Key| Some(&key.login) == remembered(&first);
+        assert!(!logins.list.lock().iter().any(|(key, _)| is_first(key)));
     }
 
     #[test]

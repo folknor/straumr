@@ -149,10 +149,8 @@ pub(super) fn read(end: &straumr_http::Cutoff) -> crate::Result<Option<SystemSet
     })
     .map_err(|why| {
         Error::MacOsSettings(match why {
-            Unanswered::Capacity => Failure::ReaderCapacity,
             Unanswered::Expired => Failure::Deadline,
-            Unanswered::Gone => Failure::Stopped,
-            Unanswered::Start(error) => Failure::WorkerStart(error),
+            Unanswered::Worker(why) => Failure::Worker(why),
         })
     })?
 }

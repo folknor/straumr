@@ -217,15 +217,19 @@ its place after the caller gives up.
   no such place.
 - Helper programs, KDE settings, WPAD host files, local PAC files and macOS
   settings have separate pools of 64 readers each where supported. A full
-  pool returns `ReaderCapacity` for that operation. A helper program that does not end when
+  pool fails that operation with `Worker(WorkerFailure::Capacity)`, which `FileFailure`,
+  `SettingsProgramFailure` and `MacOsSettingsFailure` have alike, as they have a thread that the system
+  refused (`Start`) and one that is gone without a result (`Stopped`). A helper program that does not end when
   it is killed keeps its place for as long as it can be waited for, and no lookup waits
   for that. The events
   `ProcessStopFailed` and `ProcessOutlivesKill` of `straumr-diagnostics` tell of it. On macOS the limit of
-  256 concurrent CFNetwork evaluations is separate (`CfNetworkCapacity`).
+  256 concurrent CFNetwork evaluations is separate (`NativePacFailure::Worker`).
 - Boa has 64 script workers with 16 MiB of stack each (`WorkerCapacity`) and
-  16 DNS workers. A DNS shortage raises an exception the script can catch.
+  16 DNS workers. A shortage of these raises an exception the script can catch.
   The `NameCapacity` diagnostic can also mean that the script's own name
   cache has no room.
+  A resolver keeps up to 8 scripts at a time. If all of them are in use, one more
+  fails with `ScriptFailure::CacheCapacity`.
 
 The [login limit](#logins) applies to connectors sharing login memory.
 
@@ -454,8 +458,8 @@ during loading is remembered for the failure TTL.
 
 `dnsResolve`, `dnsResolveEx`, `isResolvable`, `isResolvableEx` and `isInNet` ask the
 system's resolver in Boa. A name that it says does not exist, one that it says nothing about within
-`PacScriptTuning::dns_timeout`, and one that it cannot say anything about are the same to the
-script: `null`, `false` or an empty text. Many scripts ask for a name of the office to find out whether they are in it, and
+`PacScriptTuning::dns_timeout`, and one that no name server says anything about are the same to the
+script: `null`, `false` or an empty text. If this host could not ask, the function throws. Many scripts ask for a name of the office to find out whether they are in it, and
 say `DIRECT` if not. So while DNS is slow or broken, traffic can go past the proxy.
 
 - The event `ProxyPacShortage` says that a script was told less than it asked for, and
@@ -470,19 +474,21 @@ say `DIRECT` if not. So while DNS is slow or broken, traffic can go past the pro
   `dns_ttl` if that is shorter. It can be sooner if the script asks for so many names that there is no room
   to remember this one, and all names are forgotten with the thread of the script: when it did not load, was
   set aside, or is not kept any longer (`PacTuning::script_ttl`). For some names a system says so each time, such as those of a
-  zone whose name servers are broken. A failure for want of something on this host, such
-  as too many open files, has the cause `NameLookup` and is not remembered at all. On Unix the resolver itself often says of such
-  a lookup only that there is no such name. It counts as one of these if this host was seen to be
-  out of descriptors or memory during it.
+  zone whose name servers are broken.
+- With a failure for want of something on this host, such as too many open files, too many lookups
+  under way, no thread for one, or more than 32 new lookups in one call, the function throws. That says
+  nothing of the name, and a script that took it for a missing one would go past the proxy. If the script
+  does not catch it, the lookup fails with `ScriptFailure::Limit`, which is not remembered. If it does,
+  it gets the same for that name until its call is over, and the next call asks again.
+  A failed lookup has the cause `NameLookup` in the event. On Unix the resolver itself often says of
+  one only that there is no such name. It counts as one of these if this host was seen to be
+  out of descriptors or memory during it, so also a name that really is missing can be an exception then.
 - A script whose top level was told so is loaded again, without another fetch, before the
   next question once it is known that the name does exist, when a name that the resolver could not say
   anything about is to be asked for again, or if this host could not look
   it up at all. This happens once for a question, at its beginning. The script begins anew then, with nothing of what it had put aside. If it does not
   load, the lookup fails, and the next one tries again. What a script puts aside in a call
   of `FindProxyForURL` is no reason to load it again, also if that rests on such an answer.
-- With too many lookups under way, no thread for one, or more than 32 new lookups in one
-  call, the function throws. If the script does not catch that, the lookup fails with
-  `ScriptFailure::Limit`.
 
 ### What a failure says
 
@@ -968,6 +974,16 @@ connector lives, so [share one](#one-connector-for-the-program).
 Until a password is known to work, only one connection at a time tries it for a
 given `(ProxyAddress, Credentials)`; other connections wait for a turn.
 
+- The turn does not depend on the task that has it. Whoever waits for it also polls the attempt that has it, so a caller
+  that is no longer polled, without having dropped its connection, holds up nobody while others wait. The futures of a
+  `Network` can thus be polled, and a `LoginProvider` called, by the task of another connection through
+  the same proxy, on its thread. Under tokio an attempt goes on in the runtime it was begun in, which
+  has to be running: one that was stopped, or is not driven, holds up the others until the
+  attempt runs out of time.
+- A forwarded request takes its turn when there is a request to send, and not when its
+  connection is opened. So several connections to the proxy can be open and wait, and the proxy can close
+  one of them meanwhile, which fails that request like any on a connection that was
+  closed. The wait ends with the time for the connection or that of the request, whichever is over first.
 - A `2xx` reply after the full credential-bearing message was sent (on either
   `CONNECT` or a forwarded request), or a successful SOCKS 5 login, marks the
   password proven and releases waiting connections immediately. Even if the

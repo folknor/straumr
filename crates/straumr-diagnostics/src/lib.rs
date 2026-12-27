@@ -1354,8 +1354,8 @@ pub enum ProxyPacShortage {
     /// The same for a name that was asked for earlier. The resolver is still at it, and
     /// nobody waited for it again.
     NamePending,
-    /// The lookup failed for a reason of this host, such as too many open files. To the script
-    /// the name does not exist.
+    /// The lookup failed for a reason of this host, such as too many open files, or ended without
+    /// a result. The script got an exception.
     NameLookup,
     /// The resolver could not say anything about the name, as when no name server answers.
     /// To the script the name does not exist, and it is asked for again after a pause.

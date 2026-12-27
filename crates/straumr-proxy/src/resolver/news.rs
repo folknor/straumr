@@ -1,5 +1,7 @@
 //! What there is to tell about the settings that a resolver reads again and again.
-use crate::{Error, FileFailure, MacOsSettingsFailure, SettingsHelper, SettingsProgramFailure};
+use crate::{
+    Error, FileFailure, MacOsSettingsFailure, SettingsHelper, SettingsProgramFailure, WorkerFailure,
+};
 use crate::{Origin, SystemSettings};
 use async_lock::Mutex as Gate;
 use std::{collections::VecDeque, io};
@@ -161,10 +163,9 @@ fn of_program(cause: &SettingsProgramFailure) -> Failure {
     use SettingsProgramFailure as Program;
     match cause {
         Program::Spawn(e) => Failure::Spawn(e.kind()),
-        Program::WorkerStart(e) => Failure::WorkerStart(e.kind()),
-        Program::Stopped | Program::ReadOutput(None) => Failure::Stopped,
+        Program::Worker(why) => of_worker(why),
+        Program::ReadOutput(None) => Failure::Stopped,
         Program::MissingOutput => Failure::Io(io::ErrorKind::BrokenPipe),
-        Program::ReaderCapacity => Failure::ReaderCapacity,
         Program::ReadOutput(Some(e)) | Program::Wait(e) => Failure::Io(e.kind()),
         Program::Reaped(e) => Failure::Reaped(e.kind()),
         Program::Deadline => Failure::Deadline,
@@ -176,9 +177,7 @@ fn of_program(cause: &SettingsProgramFailure) -> Failure {
 fn of_file(cause: &FileFailure) -> Failure {
     match cause {
         FileFailure::Open(e) | FileFailure::Read(e) => Failure::Io(e.kind()),
-        FileFailure::WorkerStart(e) => Failure::WorkerStart(e.kind()),
-        FileFailure::Stopped => Failure::Stopped,
-        FileFailure::ReaderCapacity => Failure::ReaderCapacity,
+        FileFailure::Worker(why) => of_worker(why),
         FileFailure::Deadline => Failure::Deadline,
         FileFailure::TooLong => Failure::TooLong,
         FileFailure::InvalidUtf8 => Failure::Unreadable,
@@ -189,9 +188,14 @@ fn of_macos(cause: &MacOsSettingsFailure) -> Failure {
         MacOsSettingsFailure::Store(status) => Failure::System(i64::from(*status)),
         MacOsSettingsFailure::Unreadable => Failure::Unreadable,
         MacOsSettingsFailure::Deadline => Failure::Deadline,
-        MacOsSettingsFailure::WorkerStart(e) => Failure::WorkerStart(e.kind()),
-        MacOsSettingsFailure::Stopped => Failure::Stopped,
-        MacOsSettingsFailure::ReaderCapacity => Failure::ReaderCapacity,
+        MacOsSettingsFailure::Worker(why) => of_worker(why),
+    }
+}
+fn of_worker(why: &WorkerFailure) -> Failure {
+    match why {
+        WorkerFailure::Capacity => Failure::ReaderCapacity,
+        WorkerFailure::Stopped => Failure::Stopped,
+        WorkerFailure::Start(e) => Failure::WorkerStart(e.kind()),
     }
 }
 

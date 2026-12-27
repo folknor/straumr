@@ -57,8 +57,9 @@ mod unix {
     /// glibc says of a process that may open nothing more that the name does not exist, since
     /// it could not read its settings or ask anybody. What was refused is still in `errno`
     /// then. POSIX gives that a meaning only for `EAI_SYSTEM`, so this is evidence and no
-    /// promise. A missing name is kept, and a script that was loaded with it goes on with it.
-    /// Taken for a shortage by mistake, it is only asked for again.
+    /// promise. A missing name is kept, and a script that was loaded with it goes on with it, so
+    /// that a shortage taken for one sends requests the wrong way unseen. A missing name that
+    /// is taken for a shortage fails one evaluation, says so, and is asked for again.
     pub(in crate::pac::script) fn lookup(name: &str) -> Found {
         // No name has a zero byte.
         let Ok(name) = CString::new(name) else {

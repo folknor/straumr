@@ -199,7 +199,7 @@ fn abandoned_loads_do_not_fill_the_cache() {
     let clock: Arc<dyn straumr_http::Clock> = Arc::new(straumr_http::SystemClock);
     let cache = cache(Arc::clone(&clock));
     let target = Target::parse("https://example.test/").unwrap();
-    let none = Runner::Pool(Arc::new(async_lock::Semaphore::new(0)));
+    let none = Runner::with_places(0);
     let time = || Allowance::new(Arc::clone(&clock), Duration::from_secs(5));
     let text = |i| {
         Source::Text(format!(
@@ -799,6 +799,7 @@ fn an_answer_is_judged_by_who_named_the_address() {
 /// long a server takes, so only those who shared it get its failure.
 #[test]
 fn a_failure_in_a_hurry_is_not_kept() {
+    use crate::WorkerFailure as Worker;
     struct Manual(Mutex<Instant>);
     impl straumr_http::Clock for Manual {
         fn now(&self) -> Instant {
@@ -842,13 +843,13 @@ fn a_failure_in_a_hurry_is_not_kept() {
         (file(FileFailure::Deadline), Says::Time),
         (http(straumr_http::ErrorKind::TotalTimeout), Says::Time),
         // A local limit says nothing about the source, even on a full budget.
-        (file(FileFailure::ReaderCapacity), Says::Here),
-        (domain(FileFailure::ReaderCapacity), Says::Here),
-        (lease(Program::ReaderCapacity), Says::Here),
-        (domain(FileFailure::WorkerStart(io())), Says::Here),
-        (lease(Program::WorkerStart(io())), Says::Here),
-        (file(FileFailure::WorkerStart(io())), Says::Here),
-        (file(FileFailure::Stopped), Says::Here),
+        (file(FileFailure::Worker(Worker::Capacity)), Says::Here),
+        (domain(FileFailure::Worker(Worker::Capacity)), Says::Here),
+        (lease(Program::Worker(Worker::Capacity)), Says::Here),
+        (domain(FileFailure::Worker(Worker::Start(io()))), Says::Here),
+        (lease(Program::Worker(Worker::Start(io()))), Says::Here),
+        (file(FileFailure::Worker(Worker::Start(io()))), Says::Here),
+        (file(FileFailure::Worker(Worker::Stopped)), Says::Here),
         (Cause::Evaluate(ScriptFailure::WorkerCapacity), Says::Here),
         (
             Cause::Evaluate(ScriptFailure::WorkerStart(io())),
@@ -1002,20 +1003,22 @@ fn whoever_is_told_of_a_quarantine_can_ask_again() {
     let (hung, questions) = mpsc::channel();
     block_on(script.worker.enter()).state = State::Running(hung);
     let target = Target::parse("http://a.x/").unwrap();
-    let places = Arc::new(async_lock::Semaphore::new(1));
-    let pool = Runner::Pool(Arc::clone(&places));
+    let pool = Runner::with_places(1);
+    let Runner::Pool(places) = &pool else {
+        panic!("no pool");
+    };
     let mut time = Allowance::new(clock.handle(), LONG);
     let (told_tx, told) = mpsc::channel();
     let _question = block_on(async {
         let claim = pool.claim_turn(&script.worker).await;
-        let (again, free) = (Arc::clone(&script), Arc::clone(&places));
+        let (again, free) = (Arc::clone(&script), places.clone());
         let asked = target.clone();
         let mut lookup = Box::pin(claim.run_then(
             &mut time,
             move |worker, budget| worker.ask(&asked, budget),
             move |asked| {
                 assert!(matches!(asked, Err(Error::Script(ScriptFailure::NoAnswer))));
-                let place = free.try_acquire().is_some();
+                let place = free.try_take().is_some();
                 told_tx.send((place, again.find_proxy(&target))).unwrap();
             },
         ));

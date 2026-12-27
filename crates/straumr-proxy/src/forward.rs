@@ -2,17 +2,20 @@
 #[cfg(feature = "http-connector")]
 use crate::{
     Error,
-    auth::{Answer, Seen},
+    auth::{Answer, Nonces, Seen},
+    logins::Permit,
 };
-use crate::{Proxy, ProxyConnector, Result, auth::Nonces, logins::Permit};
+use crate::{Proxy, ProxyConnector, Result};
 #[cfg(feature = "http-connector")]
 use futures_lite::{AsyncRead, AsyncWrite};
-use std::sync::{Arc, atomic::AtomicBool};
 #[cfg(feature = "http-connector")]
 use std::{
     io,
     pin::Pin,
-    sync::atomic::Ordering::SeqCst,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::SeqCst},
+    },
     task::{Context, Poll},
 };
 
@@ -61,13 +64,12 @@ impl Mode {
         if self.tunnels(proxy, || provider.is_some()) {
             return Ok(None);
         }
-        let permit = routes.admit(proxy).await?;
-        let nonces = permit.as_ref().map(Permit::nonces).unwrap_or_default();
+        // The proxy is not dialled for a login that it has refused, nor long before the
+        // password may be tried again. The turn itself is for the request, which may never
+        // come: see `Forward`.
+        routes.login_is_free(proxy).await?;
         Ok(Some(Forward {
             proxy: proxy.clone(),
-            nonces,
-            permit,
-            taken: Arc::default(),
         }))
     }
 }
@@ -81,12 +83,20 @@ enum Used {
     Digest(Answer),
 }
 
-/// The turn to use a login, for a request that is not made yet.
+/// A proxy that is there for one request, which is not made yet.
+///
+/// It has no turn with the login. Nobody knows when the request comes, or whether, and others
+/// would wait for that.
 #[cfg_attr(
     not(feature = "http-connector"),
     expect(dead_code, reason = "Consumed by the HTTP integration")
 )]
 pub(crate) struct Forward {
+    proxy: Proxy,
+}
+/// The turn to use a login, for a request that is there.
+#[cfg(feature = "http-connector")]
+pub(crate) struct Admitted {
     proxy: Proxy,
     nonces: Arc<Nonces>,
     permit: Option<Permit>,
@@ -96,7 +106,7 @@ pub(crate) struct Forward {
 /// The same once the login for the request is chosen.
 #[cfg(feature = "http-connector")]
 pub(crate) struct Forwarded {
-    turn: Forward,
+    turn: Admitted,
     used: Used,
 }
 
@@ -147,12 +157,32 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Watched<T> {
 }
 
 #[cfg(feature = "http-connector")]
-impl Forward {
-    /// The stream for the request. What it takes counts as sent.
-    pub fn watch<T>(&self, io: T) -> Watched<T> {
-        let taken = Arc::clone(&self.taken);
-        Watched { io, taken }
+impl<T> Watched<T> {
+    /// The stream for the request. What it takes counts as sent. The second is for
+    /// [`Forward::admit`].
+    pub fn new(io: T) -> (Self, Arc<AtomicBool>) {
+        let taken = Arc::<AtomicBool>::default();
+        let of = Arc::clone(&taken);
+        (Self { io, taken: of }, taken)
     }
+}
+#[cfg(feature = "http-connector")]
+impl Forward {
+    /// Waits for the turn. The task of the connection polls this, so nobody else has to.
+    pub async fn admit(self, routes: ProxyConnector, taken: Arc<AtomicBool>) -> Result<Admitted> {
+        let permit = routes.admit(&self.proxy, None).await?;
+        let nonces = permit.as_ref().map(Permit::nonces).unwrap_or_default();
+        Ok(Admitted {
+            proxy: self.proxy,
+            nonces,
+            permit,
+            taken,
+        })
+    }
+}
+
+#[cfg(feature = "http-connector")]
+impl Admitted {
     /// Chosen now and not with the route: another request can have learned since
     /// that the proxy wants Digest, or with which nonce. A failure gives up the turn,
     /// which others may be waiting for.
@@ -212,7 +242,7 @@ impl Forwarded {
         let whole = asked == Dispatch::Sent;
         use crate::auth::{Challenges, LoginVerdict, Sent};
         let Self { turn, used } = self;
-        let Forward {
+        let Admitted {
             proxy,
             nonces,
             permit,
@@ -267,6 +297,12 @@ mod tests {
     use super::*;
     use futures_lite::future::block_on;
 
+    async fn admitted(routes: &ProxyConnector, proxy: &Proxy) -> Admitted {
+        let forward = Mode::Forward.prepare(routes, proxy, None).await;
+        let forward = forward.unwrap().unwrap();
+        forward.admit(routes.clone(), Arc::default()).await.unwrap()
+    }
+
     #[test]
     fn forwarding_excludes_socks_and_connect_only_headers() {
         let routes = ProxyConnector::new(crate::Resolver::direct());
@@ -313,10 +349,8 @@ mod tests {
         let proxy = Proxy::parse("http://a%3Ab:p@p").unwrap();
         block_on(async {
             let anonymous = async || {
-                let turn = Mode::Forward.prepare(&routes, &proxy, None).await;
-                let (header, login) = turn
-                    .unwrap()
-                    .unwrap()
+                let (header, login) = admitted(&routes, &proxy)
+                    .await
                     .authorize(&http::Method::GET, "http://o/", &straumr_crypto::rng::OsRng)
                     .unwrap();
                 assert!(header.is_none());
@@ -346,9 +380,7 @@ mod tests {
         use crate::{Handshake, Limits, Target, auth::Challenges};
         let routes = ProxyConnector::new(crate::Resolver::direct());
         let proxy = Proxy::parse("http://u:p@p").unwrap();
-        let forward = block_on(Mode::Forward.prepare(&routes, &proxy, None))
-            .unwrap()
-            .unwrap();
+        let forward = block_on(admitted(&routes, &proxy));
         let nonces = Arc::clone(&forward.nonces);
         let (header, mut forward) = forward
             .authorize(&http::Method::GET, "http://o/", &straumr_crypto::rng::OsRng)

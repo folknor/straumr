@@ -12,15 +12,16 @@
 //! At most one attempt still has its turn, and it is the one that began last.
 use super::{
     Attempt, AttemptProgress, Connected, Evidence, Failure, Judged, Opened, Phase, Plan,
-    ProxyConnector, Reach, Reached, Tunnel, place, route_failure, selection_failure,
+    ProxyConnector, Reach, Reached, Tunnel,
+    job::{self, Rest},
+    place, route_failure, selection_failure,
 };
 use crate::{
     ConnectError, ConnectStep, Error, FailedRoute, Proxy, Route, Target, down::Reader,
     network::Means, route::Way, tuning::FAIR_WAIT,
 };
 use std::{
-    future::{Future, poll_fn},
-    pin::Pin,
+    future::poll_fn,
     sync::Arc,
     task::{Context, Poll},
     time::{Duration, Instant},
@@ -32,20 +33,23 @@ enum Turn {
     /// `beyond` is the time that is left to the attempt after its turn.
     Within { alarm: Alarm, beyond: Duration },
     /// Nobody begins beside it: no route comes after it, or it was not the peer that was
-    /// waited for when the turn was over, or the peer had answered.
+    /// waited for when the turn was over, or the peer had answered, or another route has
+    /// failed for good.
     Keeps,
     /// The next route may have begun. This is how it has failed if it is given up.
     Over(Error),
-    /// Another route has failed for good. It is given up at `end`, and not polled after
-    /// that, since it was told of more time. A poll that began before can pass it.
-    Last { alarm: Alarm, end: Instant },
 }
 
 /// One that is given up after its turn, how it has failed, and what speaks against its proxy.
-type Over<'a> = (Running<'a>, Error, Evidence);
-type Work<'a> = dyn Future<Output = Result<Reached, Judged>> + Send + 'a;
+struct Over {
+    running: Running,
+    error: Error,
+    evidence: Evidence,
+    /// Dropped only once all that is known is told.
+    _rest: Rest<Result<Reached, Judged>>,
+}
 
-struct Running<'a> {
+struct Running {
     /// Which one it was to begin.
     order: usize,
     /// Of its route.
@@ -53,31 +57,18 @@ struct Running<'a> {
     begun: Instant,
     attempt: Arc<Attempt>,
     /// `None` for a direct connection.
-    proxy: Option<Arc<AttemptProgress<'a>>>,
-    work: Pin<Box<Work<'a>>>,
+    proxy: Option<Arc<AttemptProgress>>,
+    /// Others can poll it too. What comes of it is judged here alone.
+    work: job::Running<Result<Reached, Judged>>,
     turn: Turn,
 }
 
-impl Running<'_> {
+impl Running {
     /// Its end, or `None` once it has had its turn and the next one may begin.
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Reached, Judged>>> {
-        if let Turn::Last { alarm, end } = &mut self.turn
-            && alarm.poll(cx).is_ready()
-        {
-            // However late this is.
-            return Poll::Ready(Some(Err(self.attempt.given_up(*end))));
-        }
         // Before the alarm, so that what has ended in time is not taken to be silent.
-        if let Poll::Ready(done) = self.work.as_mut().poll(cx) {
-            return Poll::Ready(Some(match &self.turn {
-                Turn::Last { alarm, end }
-                    if matches!(done, Ok(_) | Err((Error::Timeout { .. }, ..)))
-                        && alarm.cutoff().expired() =>
-                {
-                    Err(self.attempt.given_up(*end))
-                }
-                _ => done,
-            }));
+        if let Poll::Ready(done) = self.work.poll(cx) {
+            return Poll::Ready(Some(self.attempt.accept(done)));
         }
         if let Turn::Within { alarm, beyond } = &mut self.turn
             && alarm.poll(cx).is_ready()
@@ -106,7 +97,7 @@ impl Running<'_> {
     fn hold_against(&self, evidence: Evidence, error: &Error) -> Option<Duration> {
         let seen = self.proxy.as_ref()?;
         let is_down = match evidence {
-            Evidence::Failed => seen.down.failed(seen.proxy, seen.reader),
+            Evidence::Failed => seen.down.failed(&seen.proxy, seen.reader),
             Evidence::Silent(waited) => {
                 let wait = seen.wait.lock().take();
                 wait.is_some_and(|wait| wait.silent(seen.reader, waited))
@@ -137,7 +128,7 @@ pub(super) struct Search<'a> {
     /// Indexes of those that have not begun, in the order in which they will.
     waiting: Vec<usize>,
     /// In the order in which they began.
-    running: Vec<Running<'a>>,
+    running: Vec<Running>,
     begun: usize,
     /// Each with its [`Running::order`].
     tried: Vec<(usize, FailedRoute)>,
@@ -257,15 +248,19 @@ impl<'a> Search<'a> {
             Turn::Keeps
         };
         let index = self.waiting.remove(0);
-        let (connector, target, means) = (self.connector, self.target, self.means);
         let mode = plan.mode;
         let attempt = Arc::new(Attempt::new(plan));
         let current = Arc::clone(&attempt);
-        let (proxy, work): (_, Pin<Box<Work<'a>>>) = match &self.routes[index] {
+        // All that the work needs is its own: others can have it while nobody polls this.
+        let (connector, means) = (self.connector.clone(), self.means.clone());
+        let target = self.target.clone();
+        let (proxy, work) = match &self.routes[index] {
             Route::Direct => {
-                let work =
-                    async move { current.run(connector.direct(&current, target, means)).await };
-                (None, Box::pin(work))
+                let work = job::Running::new(|_| async move {
+                    let work = connector.direct(&current, &target, &means);
+                    current.run(work).await
+                });
+                (None, work)
             }
             Route::Proxy(proxy) => {
                 // It would wait here for a turn with the login that the other one has.
@@ -276,18 +271,18 @@ impl<'a> Search<'a> {
                 self.give_up(others);
                 let seen = Arc::new(AttemptProgress::new(
                     Arc::clone(&attempt),
-                    &connector.shared.down,
-                    proxy,
+                    self.connector.shared.down.clone(),
+                    proxy.clone(),
                     self.place(index),
                     target,
                     self.reader,
                 ));
                 let progress = Arc::clone(&seen);
-                let work = async move {
-                    let work = connector.via_proxy(proxy, target, means, mode, &progress);
+                let work = job::Running::new(|own| async move {
+                    let work = connector.via_proxy(&means, mode, &progress, own);
                     current.run(work).await
-                };
-                (Some(seen), Box::pin(work))
+                });
+                (Some(seen), work)
             }
         };
         self.running.push(Running {
@@ -409,26 +404,38 @@ impl<'a> Search<'a> {
         let part = left / count.max(1);
         let end = now + part;
         for running in &mut self.running {
-            running.attempt.end_early(left - part);
-            let mut alarm = self.plan.end.alarm();
-            alarm.set(Deadline::at(end));
-            running.turn = Turn::Last { alarm, end };
+            running.attempt.end_early(end, left - part);
+            running.turn = Turn::Keeps;
+            running.work.ring();
         }
     }
 
     /// Those among `which` whose turn is over, and what speaks against each at `now`. For all
     /// of them before anything is told or dropped: that runs code of others, and until then
     /// what they wait for can still change.
-    fn take_over(&mut self, now: Instant, which: impl Fn(&Running<'a>) -> bool) -> Vec<Over<'a>> {
+    fn take_over(&mut self, now: Instant, which: impl Fn(&Running) -> bool) -> Vec<Over> {
         let mut over = Vec::new();
         for mut running in std::mem::take(&mut self.running) {
             if which(&running)
                 && let Turn::Over(_) = &running.turn
                 && let Turn::Over(error) = std::mem::replace(&mut running.turn, Turn::Keeps)
             {
+                // First, so that nobody polls it from here on.
+                let (rest, at_rest) = running.work.give_up();
                 let (_, phase, waited) = running.attempt.given_up(now);
-                let evidence = running.evidence(&error, phase, waited);
-                over.push((running, error, evidence));
+                // If somebody does right now, something has happened there, and nobody can
+                // say yet that it was silence.
+                let evidence = if at_rest {
+                    running.evidence(&error, phase, waited)
+                } else {
+                    Evidence::Nothing
+                };
+                over.push(Over {
+                    running,
+                    error,
+                    evidence,
+                    _rest: rest,
+                });
             } else {
                 self.running.push(running);
             }
@@ -436,14 +443,14 @@ impl<'a> Search<'a> {
         over
     }
     /// They have failed.
-    fn give_up(&mut self, over: Vec<Over<'a>>) {
-        for (running, error, evidence) in over {
-            let unanswered = running.hold_against(evidence, &error);
-            self.tell(&running, error, unanswered);
+    fn give_up(&mut self, over: Vec<Over>) {
+        for over in over {
+            let unanswered = over.running.hold_against(over.evidence, &over.error);
+            self.tell(&over.running, over.error, unanswered);
         }
     }
     /// If the proxy has answered here, what it did not answer before counts no more.
-    fn forgive(&mut self, running: &Running<'a>) {
+    fn forgive(&mut self, running: &Running) {
         if let Some(seen) = &running.proxy
             && seen.reach.get() == Reach::Answered
         {
@@ -452,7 +459,7 @@ impl<'a> Search<'a> {
         }
     }
 
-    fn tell(&mut self, running: &Running<'a>, error: Error, unanswered: Option<Duration>) {
+    fn tell(&mut self, running: &Running, error: Error, unanswered: Option<Duration>) {
         let place = self.place(running.index);
         if let Some(cause) = route_failure(&error) {
             report!(Event::ProxyRouteFailed {
@@ -463,9 +470,10 @@ impl<'a> Search<'a> {
         if let Some(seen) = &running.proxy
             && seen.asked_for_tunnel()
         {
-            seen.down.failed_for(self.target, seen.proxy);
-            let unanswered = unanswered.map(|waited| (seen.proxy, place, waited));
-            self.unanswered.extend(unanswered);
+            seen.down.failed_for(self.target, &seen.proxy);
+            if let (Some(waited), Route::Proxy(proxy)) = (unanswered, &self.routes[running.index]) {
+                self.unanswered.push((proxy, place, waited));
+            }
         }
         self.forgive(running);
         let route = (&self.routes[running.index]).into();

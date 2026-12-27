@@ -2,6 +2,7 @@
 //! lookups, which have one each: the system's resolver has no time limit.
 use super::{BUDGET, RUNTIME, Refused, Runtime, fell_short, limits, spend};
 use crate::{
+    WorkerFailure,
     answer::NoAnswer,
     aside::{Unanswered, Underway, begin},
 };
@@ -44,6 +45,26 @@ enum Entry {
     Failed(Instant),
 }
 
+/// What a script makes of a name that nobody knows.
+#[derive(Clone, Copy)]
+pub(super) enum Told {
+    /// That it is missing.
+    Missing,
+    /// Nothing: it gets an exception.
+    Refused,
+}
+
+/// Why nobody knows a name, by what the script is told.
+#[derive(Clone, Copy)]
+enum Lack {
+    /// It was asked for, and there was no answer yet or none that says anything. A script that
+    /// looks for the names of an office finds out that way that it is not there.
+    Answer(Shortage),
+    /// This host could not ask. That is no sign of anything, and a script that took it for one
+    /// would send what belongs to the office another way, without anybody hearing of it.
+    Means(Shortage),
+}
+
 #[derive(Default)]
 pub(super) struct Names {
     entries: HashMap<String, Entry>,
@@ -69,23 +90,23 @@ impl Names {
         &mut self,
         host: &str,
         end: Result<Option<Answer>, NoAnswer>,
-    ) -> Result<Vec<IpAddr>, Shortage> {
+    ) -> Result<Vec<IpAddr>, Lack> {
         let (at, list) = match end {
             Ok(Some((at, Ok(list)))) => (at, list),
             Ok(Some((at, Err(Unresolved::Missing)))) => (at, Vec::new()),
             // The script had better not be loaded again before there is a new lookup.
             Ok(Some((at, Err(Unresolved::ForNow)))) => {
                 self.entries.insert(host.into(), Entry::Failed(at));
-                return Err(Shortage::NameUnavailable);
+                return Err(Lack::Answer(Shortage::NameUnavailable));
             }
             // It never began.
             Ok(None) => {
                 self.lose(host);
-                return Err(Shortage::NameTimeout);
+                return Err(Lack::Answer(Shortage::NameTimeout));
             }
             Ok(Some((_, Err(Unresolved::Local)))) | Err(_) => {
                 self.lose(host);
-                return Err(Shortage::NameLookup);
+                return Err(Lack::Means(Shortage::NameLookup));
             }
         };
         // That it does not exist is what the script had assumed.
@@ -204,23 +225,21 @@ pub(super) fn contradict_the_load() -> bool {
 }
 
 /// The addresses of `host`. None are there for a name that does not exist, and for one that
-/// is not known: scripts ask for the names of an office to find out whether they are in
-/// it, and a resolver out of reach of that office can keep silent. The second is reported.
+/// nobody could say anything about: scripts ask for the names of an office to find out whether
+/// they are in it, and a resolver out of reach of that office can keep silent. If this host
+/// could not even ask, there is no answer. The second and the third are reported.
 ///
-/// One load, or one call, is told the same of such a name each time.
+/// One load, or one call, is told the same of such a name each time. That its own time is up
+/// goes before all of it.
 pub(super) fn resolve(host: &str) -> Result<Vec<IpAddr>, Refused> {
     if let Ok(ip) = host.parse() {
         return Ok(vec![ip]);
     }
-    let told = BUDGET.with_borrow(|budget| {
-        budget
-            .as_ref()
-            .is_some_and(|budget| budget.unknown.contains(host))
-    });
-    if told {
-        return Ok(Vec::new());
+    let (deadline, told) =
+        spend(|budget| Some((budget.deadline.clone(), budget.told.get(host).copied())))?;
+    if let Some(told) = told {
+        return told.answer();
     }
-    let deadline = spend(|budget| Some(budget.deadline.clone()))?;
     let runtime = RUNTIME.with_borrow(Runtime::clone);
     // Not while the names are borrowed, for this and the wait run code of others.
     let now = runtime.clock.now();
@@ -231,81 +250,102 @@ pub(super) fn resolve(host: &str) -> Result<Vec<IpAddr>, Refused> {
     if let Some(list) = known {
         return Ok(list);
     }
-    let unknown = |cause| {
+    let found = look_up(host, &deadline, &runtime)?;
+    let told = found.as_ref().err().map(|lack| {
+        let (cause, told) = match *lack {
+            Lack::Answer(cause) => (cause, Told::Missing),
+            Lack::Means(cause) => (cause, Told::Refused),
+        };
         fell_short(cause);
         let loading = BUDGET.with_borrow_mut(|budget| {
             budget.as_mut().is_some_and(|budget| {
-                budget.unknown.insert(host.into());
+                budget.told.insert(host.into(), told);
                 budget.loading
             })
         });
-        // Without time for any lookup the next load would find out no more.
-        if loading && !runtime.tuning.dns_timeout.is_zero() {
-            NAMES.with_borrow_mut(|names| names.doubt(host));
+        if loading {
+            NAMES.with_borrow_mut(|names| match told {
+                // Without time for any lookup the next load would find out no more.
+                Told::Missing if runtime.tuning.dns_timeout.is_zero() => {}
+                Told::Missing => names.doubt(host),
+                // The next load can find what this one did not get, also if the script went on.
+                Told::Refused => names.stale = true,
+            });
         }
-        Vec::new()
-    };
+        told
+    });
+    // An exhausted evaluation deadline must never produce a false DNS predicate.
+    spend(|_| Some(()))?;
+    match (found, told) {
+        (Ok(list), _) => Ok(list),
+        (Err(_), Some(told)) => told.answer(),
+        (Err(_), None) => Err(Refused { late: false }),
+    }
+}
+
+impl Told {
+    fn answer(self) -> Result<Vec<IpAddr>, Refused> {
+        match self {
+            Self::Missing => Ok(Vec::new()),
+            Self::Refused => Err(Refused { late: false }),
+        }
+    }
+}
+
+/// For a name that is not known.
+fn look_up(
+    host: &str,
+    deadline: &Cutoff,
+    runtime: &Runtime,
+) -> Result<Result<Vec<IpAddr>, Lack>, Refused> {
     let failed = |names: &Names| matches!(names.entries.get(host), Some(Entry::Failed(_)));
     if NAMES.with_borrow(failed) {
-        let none = unknown(Shortage::NameUnavailable);
-        spend(|_| Some(()))?;
-        return Ok(none);
+        return Ok(Err(Lack::Answer(Shortage::NameUnavailable)));
     }
     // Of a lookup that begins here nobody has told yet, however late this thread looks.
     let (asked, told) = match NAMES.with_borrow_mut(|names| names.entries.remove(host)) {
         Some(Entry::Asked(asked)) => {
             let over = asked.until.expired();
-            (Some(asked), over)
+            (asked, over)
         }
-        _ => (ask(host, &runtime)?, false),
-    };
-    let Some(asked) = asked else {
-        let none = unknown(Shortage::NameTimeout);
-        spend(|_| Some(()))?;
-        return Ok(none);
+        _ => {
+            spend(|budget| {
+                budget.lookups = budget.lookups.checked_sub(1)?;
+                Some(())
+            })?;
+            match ask(host, deadline, runtime) {
+                Ok(asked) => (asked, false),
+                Err(lack) => return Ok(Err(lack)),
+            }
+        }
     };
     let end = if deadline.end() < asked.until.end() {
-        &deadline
+        deadline
     } else {
         &asked.until
     };
-    let list = match asked.lookup.wait(end) {
+    Ok(match asked.lookup.wait(end) {
         Err(NoAnswer::Expired) => {
             NAMES.with_borrow_mut(|names| names.entries.insert(host.into(), Entry::Asked(asked)));
-            unknown(if told {
+            Err(Lack::Answer(if told {
                 Shortage::NamePending
             } else {
                 Shortage::NameTimeout
-            })
+            }))
         }
-        end => NAMES
-            .with_borrow_mut(|names| names.settle(host, end))
-            .unwrap_or_else(unknown),
-    };
-    // An exhausted evaluation deadline must never produce a false DNS predicate.
-    spend(|_| Some(()))?;
-    Ok(list)
+        end => NAMES.with_borrow_mut(|names| names.settle(host, end)),
+    })
 }
 
-/// `None` if there was no time to begin.
-fn ask(host: &str, runtime: &Runtime) -> Result<Option<Asked>, Refused> {
-    let deadline = spend(|budget| {
-        budget.lookups = budget.lookups.checked_sub(1)?;
-        Some(budget.deadline.clone())
-    })?;
-    // The next load can find what this one did not get.
-    let refused = |cause| {
-        fell_short(cause);
-        if BUDGET.with_borrow(|budget| budget.as_ref().is_some_and(|budget| budget.loading)) {
-            NAMES.with_borrow_mut(|names| names.stale = true);
-        }
-        Err(Refused { late: false })
-    };
+/// Has a thread ask the system.
+fn ask(host: &str, deadline: &Cutoff, runtime: &Runtime) -> Result<Asked, Lack> {
+    // There was no time to begin.
+    const NO_TIME: Lack = Lack::Answer(Shortage::NameTimeout);
     if runtime.tuning.dns_timeout.is_zero() {
-        return Ok(None);
+        return Err(NO_TIME);
     }
     if !NAMES.with_borrow_mut(Names::make_room) {
-        return refused(Shortage::NameCapacity);
+        return Err(Lack::Means(Shortage::NameCapacity));
     }
     let until = Cutoff::after(Arc::clone(deadline.clock()), runtime.tuning.dns_timeout);
     let places = &runtime.capacity.lookups;
@@ -315,13 +355,13 @@ fn ask(host: &str, runtime: &Runtime) -> Result<Option<Asked>, Refused> {
         (runtime.clock.now(), answer)
     });
     match lookup {
-        Ok(lookup) => Ok(Some(Asked { until, lookup })),
-        Err(Unanswered::Expired) => Ok(None),
-        #[cfg(any(not(windows), test))]
-        Err(Unanswered::Gone) => Ok(None),
-        Err(Unanswered::Capacity) => refused(Shortage::NameCapacity),
-        // Bound, so that the error counts as read where no other code reads it.
-        Err(Unanswered::Start(_error)) => refused(Shortage::NameThread),
+        Ok(lookup) => Ok(Asked { until, lookup }),
+        Err(Unanswered::Expired) => Err(NO_TIME),
+        Err(Unanswered::Worker(why)) => Err(Lack::Means(match why {
+            WorkerFailure::Capacity => Shortage::NameCapacity,
+            WorkerFailure::Start(_) => Shortage::NameThread,
+            WorkerFailure::Stopped => Shortage::NameLookup,
+        })),
     }
 }
 

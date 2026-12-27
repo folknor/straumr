@@ -30,9 +30,10 @@ use url::Host;
 /// On the list's own clock: the attempts that report and ask need not be on the same one.
 /// So how long a wait was is told by whoever waited, and which wait came after which by
 /// what it had seen here when it began.
+#[derive(Clone)]
 pub(crate) struct DownList {
     clock: Arc<dyn Clock>,
-    known: Lock<Known>,
+    known: Arc<Lock<Known>>,
 }
 
 /// For whom the memory is read. Clones share it and can differ in both.
@@ -94,8 +95,8 @@ impl Chain {
 }
 
 /// Somebody waits for a proxy, and this is how things were when that began.
-pub(crate) struct Wait<'a> {
-    list: &'a DownList,
+pub(crate) struct Wait {
+    list: DownList,
     proxy: ProxyAddress,
     /// Of the share that the request had.
     class: usize,
@@ -248,12 +249,12 @@ impl DownList {
     pub fn new(clock: Arc<dyn Clock>) -> Self {
         Self {
             clock,
-            known: Lock::default(),
+            known: Arc::default(),
         }
     }
 
     /// Asked right before the proxy is dialled.
-    pub fn before(&self, proxy: &Proxy, share: Duration) -> Wait<'_> {
+    pub fn before(&self, proxy: &Proxy, share: Duration) -> Wait {
         let (now, proxy, class) = (self.clock.now(), proxy.address(), class(share));
         let mut known = self.known.lock();
         let record = known.proxies.get(&proxy);
@@ -264,7 +265,7 @@ impl DownList {
         let answers = asked.answers;
         drop(known);
         Wait {
-            list: self,
+            list: self.clone(),
             proxy,
             class,
             answers,
@@ -401,7 +402,7 @@ impl DownList {
     }
 }
 
-impl Wait<'_> {
+impl Wait {
     /// The proxy did not answer while it was waited for. The result is that of
     /// [`DownList::failed`].
     pub fn silent(self, reader: Reader, waited: Duration) -> bool {
@@ -456,7 +457,7 @@ impl Wait<'_> {
     }
 }
 
-impl Drop for Wait<'_> {
+impl Drop for Wait {
     fn drop(&mut self) {
         let mut known = self.list.known.lock();
         if let Some(asked) = known.asked.get_mut(&self.proxy) {

@@ -48,7 +48,7 @@ impl Fixture {
     fn is_behind(&self, reader: Reader) -> bool {
         self.order("p q", None, reader) == "q p"
     }
-    fn before(&self, share: Duration) -> Wait<'_> {
+    fn before(&self, share: Duration) -> Wait {
         self.list.before(&proxy("p"), share)
     }
     /// All of the share, after whatever was before.

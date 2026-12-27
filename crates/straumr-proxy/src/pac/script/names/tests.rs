@@ -230,8 +230,10 @@ fn a_reply_that_is_too_late_is_drained() {
     assert_eq!(events, [event]);
 }
 
+/// The script gets no answer then, and the same each time until its call is over.
 #[test]
 fn what_failed_here_is_asked_for_again_at_once() {
+    let refused = |host| matches!(resolve(host), Err(Refused { late: false }));
     let failures = AtomicUsize::new(0);
     RUNTIME.set(quick(move |_| {
         if failures.fetch_add(1, SeqCst) == 0 {
@@ -241,7 +243,7 @@ fn what_failed_here_is_asked_for_again_at_once() {
     }));
     arm_long(false);
     for _ in 0..2 {
-        assert!(resolve("office").unwrap().is_empty());
+        assert!(refused("office"));
     }
     assert_eq!(short(), [Shortage::NameLookup]);
     arm_long(false);
@@ -250,7 +252,7 @@ fn what_failed_here_is_asked_for_again_at_once() {
     // One that panics is no answer either, and nothing begins without time for it.
     RUNTIME.set(quick(|_| panic!("the resolver")));
     arm_long(false);
-    assert!(resolve("other").unwrap().is_empty());
+    assert!(refused("other"));
     assert_eq!(short(), [Shortage::NameLookup]);
     let mut none = quick(|_| panic!("asked"));
     none.tuning.dns_timeout = Duration::ZERO;
@@ -259,6 +261,95 @@ fn what_failed_here_is_asked_for_again_at_once() {
     assert!(resolve("third").unwrap().is_empty());
     assert_eq!(short(), [Shortage::NameTimeout]);
     assert!(!contradict_the_load());
+}
+
+/// That its time is up is what a call hears first, whatever else it had been told or would be.
+#[test]
+fn the_end_of_a_call_goes_before_a_failure_of_this_host() {
+    let clock = HandClock::new();
+    let end = || Cutoff::after(clock.handle(), LONG);
+    let moved = Arc::clone(&clock);
+    let slips = Arc::new(AtomicBool::new(false));
+    let late = Arc::clone(&slips);
+    RUNTIME.set(Runtime {
+        clock: clock.handle(),
+        ..quick(move |_| {
+            if late.load(SeqCst) {
+                moved.slip(LONG);
+            }
+            Err(Unresolved::Local)
+        })
+    });
+    let is_late = |found| matches!(found, Err(Refused { late: true }));
+    arm(end(), false);
+    assert!(!is_late(resolve("office")));
+    clock.advance(LONG);
+    assert!(is_late(resolve("office")), "it was told before");
+    slips.store(true, SeqCst);
+    arm(end(), false);
+    assert!(is_late(resolve("office")));
+}
+
+/// A script that does without the name goes on, and is loaded again for the next question. One
+/// that does not has no fault for that.
+#[test]
+fn a_script_decides_what_a_failure_of_this_host_means() {
+    let failing = |failures| {
+        let count = AtomicUsize::new(0);
+        quick(move |_| match count.fetch_add(1, SeqCst) {
+            n if n < failures => Err(Unresolved::Local),
+            _ => Ok(vec![OFFICE]),
+        })
+    };
+    let lacks = |loading| (loading, Shortage::NameLookup);
+    let uncaught = PacScript::load_inline(LOADED, LONG, failing(1));
+    assert!(matches!(
+        uncaught.map(drop),
+        Err(Error::Script(ScriptFailure::Limit))
+    ));
+
+    let catches = format!(
+        "var asked = 0, office; try {{ office = isResolvable('office'); }} catch (e) {{}} {}",
+        LOADED.split_once(";\n").unwrap().1
+    );
+    let script = PacScript::load_inline(&catches, LONG, failing(1)).unwrap();
+    assert_eq!(told(&ask(&script)), Ok("PROXY o:1; 1"));
+    let script = PacScript::load_inline(&catches, LONG, failing(2)).unwrap();
+    let answered = ask(&script);
+    assert_eq!(told(&answered), Ok("DIRECT; 1"));
+    assert_eq!(causes(&answered), [lacks(true)]);
+    assert_eq!(told(&ask(&script)), Ok("PROXY o:1; 1"));
+
+    // In a call, caught once and then not.
+    let text = "function FindProxyForURL() {
+        try { dnsResolve('office'); } catch (e) {} return dnsResolve('office'); }";
+    let script = PacScript::load_inline(text, LONG, failing(1)).unwrap();
+    let answered = ask(&script);
+    assert_eq!(told(&answered), Err("Limit"));
+    assert_eq!(causes(&answered), [lacks(false)]);
+    assert_eq!(told(&ask(&script)), Ok("192.0.2.7"));
+}
+
+/// Nobody waits for it any more, so nobody gets an exception for it. A script that was loaded in
+/// doubt of the name is loaded again.
+#[test]
+fn a_late_failure_of_this_host_throws_nothing() {
+    for (failure, contradicts) in [(Err(Unresolved::Local), true), (Ok(Vec::new()), false)] {
+        let slow = Slow::new();
+        RUNTIME.set(slow.runtime.clone());
+        NAMES.take();
+        arm(slow.deadline(), true);
+        assert!(resolve("office").unwrap().is_empty());
+        slow.answers.send(failure).unwrap();
+        eventually("the lookup", || {
+            NAMES.with_borrow_mut(|names| {
+                names.harvest();
+                !matches!(names.entries.get("office"), Some(Entry::Asked(_)))
+            })
+        });
+        assert!(resolve("office").unwrap().is_empty(), "as it was told");
+        assert_eq!(contradict_the_load(), contradicts);
+    }
 }
 
 /// A lookup whose thread gets to run when its time is up is never begun. Nobody knows more
@@ -361,15 +452,6 @@ fn a_load_without_an_answer_is_done_again_with_it() {
     slow.answers.send(Ok(Vec::new())).unwrap();
     eventually("the answer", &mut is_known);
     assert!(is_known());
-
-    // What this host lacked can be there the next time, without a lookup to wait for.
-    let failing = AtomicUsize::new(0);
-    let runtime = quick(move |_| match failing.fetch_add(1, SeqCst) {
-        0 => Err(Unresolved::Local),
-        _ => Ok(vec![OFFICE]),
-    });
-    let script = PacScript::load_inline(LOADED, LONG, runtime).unwrap();
-    assert_eq!(told(&ask(&script)), Ok("PROXY o:1; 1"));
 
     // A thread that begins anew tells of its load and of the question.
     let slow = Slow::new();

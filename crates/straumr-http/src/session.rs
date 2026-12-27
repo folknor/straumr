@@ -414,6 +414,12 @@ mod pipe {
             shared.settle(job.place(), Stage::Admitted);
             Next::Admitted(job)
         }
+        /// Until when the next request can wait, if there is one that may still begin.
+        pub(super) fn queued(&self) -> Option<Deadline> {
+            let shared = self.lock();
+            let admits = shared.state.admits() && !shared.settling;
+            shared.queue.front().filter(|_| admits).map(|job| job.end)
+        }
         /// Whether callers have given up exchanges since this was last asked.
         /// Look for them after this, and [`Pipe::cancel`] shows every one.
         pub(super) fn take_reap(&self) -> bool {
@@ -1600,6 +1606,10 @@ trait Engine: Send + 'static {
     fn can_begin(&self) -> bool {
         true
     }
+    /// Whether the request that waits can begin. Asked only if there is one.
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<()> {
+        Poll::Ready(())
+    }
     /// Some of the head of the one request on the wire has not gone out, and can
     /// still be taken back.
     fn head_waits(&self) -> bool {
@@ -1742,8 +1752,15 @@ impl<E: Engine> Session<E> {
         let wire = &self.wire;
         self.cap.update(wire.limit(), wire.goaway(), retire);
     }
-    /// Take one request from the queue. Returns whether anything was done.
-    fn take(&mut self, now: Instant) -> bool {
+    /// Until when the next request can wait, if it cannot begin yet. The proxy that it waits
+    /// for can run code of others, so nothing is locked.
+    fn poll_waits(&mut self, cx: &mut Context<'_>) -> Option<Deadline> {
+        let end = self.cap.queued()?;
+        self.wire.poll_ready(cx).is_pending().then_some(end)
+    }
+    /// Take one request from the queue. `ready`: it could begin. Returns whether anything was
+    /// done.
+    fn begin_next(&mut self, now: Instant, ready: bool) -> bool {
         // A request that waits here can still be sent elsewhere.
         let full = self.wire.output().len() >= OUTPUT_HIGH_WATER;
         // A request with the wire to itself has times that cover this.
@@ -1753,7 +1770,7 @@ impl<E: Engine> Session<E> {
                 room: Deadline::after(now, self.cfg.head_timeout),
             });
         }
-        let room = !full && !self.wire.overdue(now);
+        let room = ready && !full && !self.wire.overdue(now);
         match self.cap.next(now, room) {
             Next::Idle => return false,
             // `tick` does it, before the queue is looked at again.
@@ -1762,6 +1779,10 @@ impl<E: Engine> Session<E> {
             Next::Admitted(job) => self.admit(job, now),
         }
         true
+    }
+    #[cfg(test)]
+    fn take(&mut self, now: Instant) -> bool {
+        self.begin_next(now, true)
     }
     fn admit(&mut self, job: Job, now: Instant) {
         let ahead = self.wire.output().len();
@@ -2465,7 +2486,13 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
             let clear = s.wire.exclusive().is_none() || nothing;
             // An upload that was refused dropped its reader, which is one of
             // the caller's too.
-            again |= clear && s.take(clock.now());
+            let mut waits = Deadline::NEVER;
+            if clear {
+                let until = s.poll_waits(cx);
+                again |= s.begin_next(clock.now(), until.is_none());
+                // Its caller need not be there to see that it is too late.
+                waits = until.unwrap_or(waits);
+            }
             if s.dead.is_none() {
                 // The answer can lie there that makes a body needless whose time to wait for
                 // a 100 is up. When the verdict is due it goes on all the same, or a transport that
@@ -2522,7 +2549,7 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
                 }
                 // Never arms no timer: the wakers registered above are all
                 // that can change anything.
-                alarm.set(next.min(verdict.next));
+                alarm.set(next.min(verdict.next).min(waits));
                 std::task::ready!(alarm.poll(cx));
             }
         }
@@ -3941,6 +3968,8 @@ mod tests {
         puts_off: usize,
         /// After this many reads one is put off, and from then on flushes wait.
         put_off_after: Option<usize>,
+        /// The end of the last sleep that was asked for.
+        sleeps: Option<Instant>,
     }
     impl Scripted {
         fn interrupt(&mut self, way: usize) -> io::Result<()> {
@@ -3976,6 +4005,7 @@ mod tests {
         /// Wakes nobody: the test runs the pump when the time has moved.
         fn sleep_until(&self, at: Instant) -> Sleep {
             let script = self.clone();
+            script.0.lock().unwrap().sleeps = Some(at);
             Box::pin(std::future::poll_fn(move |_| {
                 if script.now() < at {
                     return Poll::Pending;
@@ -4155,6 +4185,7 @@ mod tests {
             bombs: false,
             puts_off: 0,
             put_off_after: None,
+            sleeps: None,
         })));
         work.io = Contained::new(Box::new(script.clone()));
         work.session.tls_peer = Some(TlsPeer::Origin);
@@ -5850,6 +5881,101 @@ mod tests {
         p.run();
         assert_eq!((p.closes(), p.done), (1, true));
         assert!(came.lock().unwrap().take().unwrap().granted());
+    }
+
+    /// The proxy is asked once there is a request, which waits in the queue until then. All
+    /// that can end that wait does so without its caller.
+    #[test]
+    fn a_request_waits_for_a_proxy_to_be_ready() {
+        #[derive(Default)]
+        struct Asked {
+            count: std::sync::atomic::AtomicUsize,
+            ready: AtomicBool,
+            waker: std::sync::Mutex<Option<Waker>>,
+        }
+        struct Hook(Arc<Asked>);
+        impl ForwardProxy for Hook {
+            fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+                self.0.count.fetch_add(1, SeqCst);
+                *self.0.waker.lock().unwrap() = Some(cx.waker().clone());
+                if self.0.ready.load(SeqCst) {
+                    return Poll::Ready(());
+                }
+                Poll::Pending
+            }
+            fn authorize(self: Box<Self>, _: &http::Method, _: &str) -> Result<PreparedForward> {
+                assert!(self.0.ready.load(SeqCst));
+                Ok(PreparedForward {
+                    header: None,
+                    exchange: self,
+                })
+            }
+        }
+        impl ForwardExchange for Hook {
+            fn before_write(&mut self) -> Result<()> {
+                Ok(())
+            }
+            fn response(
+                self: Box<Self>,
+                _: straumr_http_core::Status,
+                _: &[&[u8]],
+                _: Dispatch,
+            ) -> Result<()> {
+                Ok(())
+            }
+        }
+        #[derive(Clone, Copy, Debug)]
+        enum Ends {
+            Ready,
+            Late,
+            GivenUp,
+            Closed,
+        }
+        for ends in [Ends::Ready, Ends::Late, Ends::GivenUp, Ends::Closed] {
+            let asked = Arc::<Asked>::default();
+            let hook = Box::new(Hook(Arc::clone(&asked)));
+            let (w, first) = wired(|cfg, _| http1::H1Engine::new(cfg, Some(hook)));
+            let end = w.now + Duration::from_secs(5);
+            let mut p = pump_of(w);
+            p.run();
+            assert_eq!(asked.count.load(SeqCst), 0, "there is no request yet");
+            let mut call = queued(first, end.into(), Body::empty());
+            p.run();
+            assert!(asked.count.load(SeqCst) > 0 && p.output().is_empty());
+            assert!(!p.done && call.pipe.progress.dispatch() != Dispatch::Sent);
+            assert_eq!(p.script.0.lock().unwrap().sleeps, Some(end));
+            match ends {
+                Ends::Ready => {
+                    asked.ready.store(true, SeqCst);
+                    asked.waker.lock().unwrap().take().unwrap().wake();
+                    assert!(p.woken.0.load(SeqCst), "nobody hears of it");
+                    p.run();
+                    assert!(p.output().starts_with(b"POST http://example.test/ "));
+                    continue;
+                }
+                Ends::Late => {
+                    p.pass(5);
+                    p.run();
+                    assert_eq!(call.refusal(), ErrorKind::TotalTimeout);
+                    assert!(evidence(&call).unprocessed);
+                }
+                Ends::GivenUp => {
+                    drop(call);
+                    let before = asked.count.load(SeqCst);
+                    p.run();
+                    assert_eq!(asked.count.load(SeqCst), before);
+                }
+                Ends::Closed => {
+                    p.entry.capacity().drain(Retirement::PeerClosed);
+                    p.run();
+                    assert_eq!(call.refusal(), ErrorKind::ConnectionClosed);
+                    assert!(evidence(&call).unprocessed);
+                    assert!(p.done);
+                    assert_eq!(Arc::strong_count(&asked), 1, "it holds a turn");
+                }
+            }
+            assert!(p.output().is_empty(), "{ends:?}");
+        }
     }
 
     /// What it holds can be a password that another connection waits to try. That

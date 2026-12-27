@@ -194,10 +194,19 @@ fn client(connector: HttpConnector) -> BlockingClient {
 fn get(url: &str) -> Request {
     Request::get(url).unwrap()
 }
+/// Whether a connection that forwards has the turn with its login, if there is one.
+fn has_turn(route: &mut straumr_http::TransportRoute) -> bool {
+    let straumr_http::TransportRoute::Forward(proxy) = route else {
+        panic!("it leads to the origin");
+    };
+    let mut cx = Context::from_waker(Waker::noop());
+    proxy.poll_ready(&mut cx).is_ready()
+}
 /// What a driver does with a connection that forwards, for `http://o.test/`.
 fn authorize(
-    route: straumr_http::TransportRoute,
+    mut route: straumr_http::TransportRoute,
 ) -> straumr_http::Result<straumr_http::PreparedForward> {
+    assert!(has_turn(&mut route));
     let straumr_http::TransportRoute::Forward(proxy) = route else {
         panic!("it leads to the origin");
     };
@@ -281,9 +290,10 @@ fn a_login_that_cannot_be_made_gives_up_its_turn() {
             requirement: straumr_http::RouteRequirement::Any,
         })
     };
-    let Transport { route, io, .. } = block_on(poll_once(connect()))
+    let Transport { mut route, io, .. } = block_on(poll_once(connect()))
         .expect("it waits for nobody")
         .unwrap();
+    assert!(has_turn(&mut route));
     assert_eq!(fake.dialled().len(), 1);
     let mut waiting = connect();
     assert!(block_on(poll_once(&mut waiting)).is_none());

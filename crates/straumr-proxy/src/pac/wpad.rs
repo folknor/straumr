@@ -365,7 +365,7 @@ mod tests {
             || {
                 Err(WpadFailure::Domain {
                     file: None,
-                    cause: FileFailure::Stopped,
+                    cause: FileFailure::Worker(crate::WorkerFailure::Stopped),
                 })
             },
         )
@@ -483,7 +483,7 @@ mod tests {
                 Ok(())
             }),
             Err(WpadFailure::Domain {
-                cause: FileFailure::ReaderCapacity,
+                cause: FileFailure::Worker(crate::WorkerFailure::Capacity),
                 ..
             })
         ));

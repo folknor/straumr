@@ -1,6 +1,6 @@
 //! The programs that Unix systems keep their settings behind.
 use crate::{
-    SettingsHelper, SettingsProgramFailure as Failure,
+    SettingsHelper, SettingsProgramFailure as Failure, WorkerFailure,
     aside::{
         Unanswered, aside,
         bounded::{Unread, read_output, read_within},
@@ -107,7 +107,7 @@ fn command(environment: &HelperEnvironment, name: &str, args: &[&str], end: &Cut
         .stderr(Stdio::null());
     let until = end.clone();
     aside(end, &READERS, move |slot| supervise(command, slot, &until))
-        .unwrap_or_else(|why| Err(unanswered(why, Failure::Stopped)))
+        .unwrap_or_else(|why| Err(why.into()))
 }
 
 /// Standard output, untranslated and in UTF-8. None when the program is
@@ -140,12 +140,19 @@ pub(crate) fn classify(
         .map_err(|_| Failure::InvalidUtf8)
 }
 
-fn unanswered(why: Unanswered, gone: Failure) -> Failure {
+impl From<Unanswered> for Failure {
+    fn from(why: Unanswered) -> Self {
+        match why {
+            Unanswered::Expired => Self::Deadline,
+            Unanswered::Worker(why) => Self::Worker(why),
+        }
+    }
+}
+/// Of the thread that reads the output. If that one is gone, who runs the program is not.
+fn unread(why: Unanswered) -> Failure {
     match why {
-        Unanswered::Capacity => Failure::ReaderCapacity,
-        Unanswered::Expired => Failure::Deadline,
-        Unanswered::Gone => gone,
-        Unanswered::Start(error) => Failure::WorkerStart(error),
+        Unanswered::Worker(WorkerFailure::Stopped) => Failure::ReadOutput(None),
+        why => why.into(),
     }
 }
 
@@ -158,7 +165,8 @@ fn supervise(
     // Held until the program is over and its output is read. Either can take longer than
     // this does.
     let slot = Arc::new(slot);
-    let reaper = straumr_diagnostics::process::reaper().map_err(Failure::WorkerStart)?;
+    let reaper = straumr_diagnostics::process::reaper()
+        .map_err(|error| Failure::Worker(WorkerFailure::Start(error)))?;
     let child = match command.spawn() {
         Ok(child) => child,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -177,7 +185,7 @@ fn supervise(
     let out = read_output(end, slot, move || {
         read_within(stdout, helper::OUTPUT, &until)
     })
-    .map_err(|why| unanswered(why, Failure::ReadOutput(None)))?
+    .map_err(unread)?
     .map_err(|why| match why {
         Unread::Expired => Failure::Deadline,
         Unread::TooLong => Failure::OutputLimit,
@@ -193,7 +201,7 @@ fn supervise(
     let mut pauses = straumr_time::Backoff::new(helper::FIRST_POLL, helper::MAX_POLL);
     loop {
         let Some(child) = &mut running.child else {
-            return Err(Failure::Stopped);
+            return Err(Failure::Worker(WorkerFailure::Stopped));
         };
         match child.try_wait() {
             Ok(Some(status)) => return Ok(Some((out, status))),

@@ -7,7 +7,7 @@ use crate::{
     drive::{Line, Progress, poll_drive},
     forward::{Forward, Mode},
     host::bare,
-    logins::{Logins, Permit},
+    logins::{Helped, Logins, Permit},
     network::{Dial, Lookup, Means, News, Term},
     route::Way,
     socket::{DialError, Driver},
@@ -22,11 +22,11 @@ use std::{
     net::SocketAddr,
     pin::Pin,
     sync::{
-        Arc, LazyLock,
+        Arc, LazyLock, Weak,
         atomic::{AtomicBool, Ordering::Relaxed},
     },
     task::{Context, Poll},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use straumr_base::Lock;
 use straumr_diagnostics::{Event, ProxyRoute, report};
@@ -35,6 +35,7 @@ use straumr_http::{
 };
 use straumr_time::TimedSocket;
 
+mod job;
 mod search;
 use search::Search;
 
@@ -233,6 +234,8 @@ enum Phase {
 struct Attempt {
     plan: Plan,
     waiting: Lock<Waiting>,
+    /// See [`Attempt::end_early`].
+    last: Lock<Option<Instant>>,
 }
 
 /// A late start is terminal. Keep the previous step for its timeout.
@@ -257,6 +260,7 @@ impl Attempt {
                 given: Duration::ZERO,
                 beyond: Duration::ZERO,
             }),
+            last: Lock::default(),
         }
     }
     fn step(&self) -> ConnectStep {
@@ -453,9 +457,13 @@ impl Attempt {
         };
         (error.unwrap_or_else(timeout), phase, wait.given)
     }
-    /// It is given up when so much time is left, of which the network was not told. What
+    /// It is given up at `end`, when `beyond` of its time is left, and not polled after that,
+    /// since the network was told of more time. A poll that began before can pass it. What
     /// comes after that changes nothing about what was waited for then.
-    fn end_early(&self, beyond: Duration) {
+    ///
+    /// The work has to be polled again to see to it.
+    fn end_early(&self, end: Instant, beyond: Duration) {
+        *self.last.lock() = Some(end);
         self.waiting.lock().beyond = beyond;
     }
     /// The turn of this route is over and its time is not: `beyond` of it was to be left
@@ -466,7 +474,7 @@ impl Attempt {
         (self.part_over(wait.step), phase.unwrap_or(Phase::Local))
     }
     /// The same if nobody waits for it any more at `now`.
-    fn given_up(&self, now: std::time::Instant) -> Judged {
+    fn given_up(&self, now: Instant) -> Judged {
         let wait = *self.waiting.lock();
         let left = self.plan.end.end().left(now);
         let waited = wait.given.saturating_sub(left);
@@ -482,59 +490,80 @@ impl Attempt {
     }
     /// Run the attempt until its end. The work is polled before the timer,
     /// so an operation that ended in time is not taken for a silent one.
+    ///
+    /// Every limit is seen to in here, and not by the caller, who may not be polled while
+    /// somebody else polls this.
     async fn run<T>(
         &self,
         work: impl Future<Output = Result<T>>,
     ) -> std::result::Result<T, Judged> {
-        let result = future::or(
-            async {
-                let work = async {
-                    self.start(self.step())?;
-                    work.await
-                };
-                work.await.map_err(|e| self.judge(Some(e)))
-            },
-            async {
-                self.plan.end.wait().await;
-                Err(self.judge(None))
-            },
-        )
-        .await;
-        match result {
+        let mut work = std::pin::pin!(async {
+            self.start(self.step())?;
+            work.await
+        });
+        let (mut last, mut end) = (self.plan.end.alarm(), self.plan.end.alarm());
+        std::future::poll_fn(|cx| {
+            let early = *self.last.lock();
+            if let Some(early) = early {
+                last.set(early.into());
+                if last.poll(cx).is_ready() {
+                    // However late this is.
+                    return Poll::Ready(Err(self.given_up(early)));
+                }
+            }
+            if let Poll::Ready(done) = work.as_mut().poll(cx) {
+                return Poll::Ready(self.accept(done.map_err(|e| self.judge(Some(e)))));
+            }
+            std::task::ready!(end.poll(cx));
+            Poll::Ready(self.accept(Err(self.judge(None))))
+        })
+        .await
+    }
+    /// What came of it, for whoever gets it now. A connection that is there is of no use after
+    /// the time: whether it took that long, or its caller did not come for it.
+    fn accept<T>(&self, done: std::result::Result<T, Judged>) -> std::result::Result<T, Judged> {
+        let early = *self.last.lock();
+        if let Some(early) = early
+            && matches!(done, Ok(_) | Err((Error::Timeout { .. }, ..)))
+            && early <= self.plan.end.clock().now()
+        {
+            return Err(self.given_up(early));
+        }
+        match done {
             // The work was done, so the timeout is no evidence about the peer.
             Ok(_) if self.expired() => Err((self.timeout(), Phase::Local, Duration::ZERO)),
-            result => result,
+            done => done,
         }
     }
 }
 
-struct AttemptProgress<'a> {
+struct AttemptProgress {
     attempt: Arc<Attempt>,
     reach: Arc<ProgressMark>,
     /// The latest refusal, while other addresses of the origin are tried.
     refusal: Lock<Option<Error>>,
-    down: &'a DownList,
-    proxy: &'a Proxy,
+    down: DownList,
+    proxy: Proxy,
     /// The proxy for an event.
     place: ProxyRoute,
-    target: &'a Target,
+    target: Target,
     /// The proxy is asked for a tunnel to `target`, and not to forward.
     tunnel: AtomicBool,
     reader: Reader,
     /// Since the proxy was dialled.
-    wait: Lock<Option<Wait<'a>>>,
+    wait: Lock<Option<Wait>>,
     /// Whether it has answered since then. That is news for others on every connection,
     /// where `reach` is about all of the attempt.
     heard: AtomicBool,
 }
 
-impl<'a> AttemptProgress<'a> {
+impl AttemptProgress {
     fn new(
         attempt: Arc<Attempt>,
-        down: &'a DownList,
-        proxy: &'a Proxy,
+        down: DownList,
+        proxy: Proxy,
         place: ProxyRoute,
-        target: &'a Target,
+        target: Target,
         reader: Reader,
     ) -> Self {
         Self {
@@ -562,12 +591,12 @@ impl<'a> AttemptProgress<'a> {
         }
         self.no_longer_down();
         if self.asked_for_tunnel() {
-            self.down.answered_for(self.target, self.proxy);
+            self.down.answered_for(&self.target, &self.proxy);
         }
     }
     /// The proxy itself is there. That alone does not say that it answers for the target.
     fn no_longer_down(&self) {
-        if self.down.answered(self.proxy) {
+        if self.down.answered(&self.proxy) {
             report!(Event::ProxyAnsweredAgain { route: self.place });
         }
     }
@@ -1079,23 +1108,34 @@ impl ProxyConnector {
         Ok((Unclaimed::new(Inner::Plain(stream.await?)), None))
     }
 
-    pub(crate) async fn admit(&self, proxy: &Proxy) -> Result<Option<Permit>> {
-        self.shared.logins.admit(proxy, self.login_backoff).await
+    /// `attempt` is what asks, if others can poll it while it has the turn.
+    pub(crate) async fn admit(
+        &self,
+        proxy: &Proxy,
+        attempt: Option<Weak<dyn Helped>>,
+    ) -> Result<Option<Permit>> {
+        let logins = &self.shared.logins;
+        logins.admit(proxy, self.login_backoff, attempt).await
+    }
+    /// Until a login could have its turn, which it does not take.
+    pub(crate) async fn login_is_free(&self, proxy: &Proxy) -> Result<()> {
+        self.shared.logins.free(proxy).await
     }
 
     async fn via_proxy(
         &self,
-        proxy: &Proxy,
-        target: &Target,
         means: &Means,
         mode: Mode,
-        seen: &AttemptProgress<'_>,
+        seen: &AttemptProgress,
+        own: Weak<dyn Helped>,
     ) -> Result<Reached> {
         let attempt = Arc::clone(&seen.attempt);
+        let (proxy, target) = (&seen.proxy, &seen.target);
+        let admit = || self.admit(proxy, Some(Weak::clone(&own)));
         attempt.start(ConnectStep::Login)?;
         let provider = crate::auth::provider_for(proxy, self.provider.clone());
         if let Some(forward) = mode.prepare(self, proxy, provider.as_ref()).await? {
-            let io = self.reach(proxy, means, seen).await?;
+            let io = self.reach(means, seen).await?;
             return Ok((io, Some(forward)));
         }
         seen.tunnel.store(true, Relaxed);
@@ -1127,7 +1167,7 @@ impl ProxyConnector {
         let mut permit = if provider.as_ref().is_some_and(|s| !s.configured) {
             None
         } else {
-            self.admit(proxy).await?
+            admit().await?
         };
         let nonces = match &permit {
             Some(permit) => permit.nonces(),
@@ -1141,7 +1181,7 @@ impl ProxyConnector {
             // The connection before gave up its turn, and the proxy can ask this one
             // for the password.
             if tried > 1 && permit.as_ref().is_some_and(|p| !p.has_turn()) {
-                permit = self.admit(proxy).await?;
+                permit = admit().await?;
                 attempt.start(ConnectStep::Login)?;
             }
             let mut handshake = Handshake::selected(
@@ -1153,9 +1193,8 @@ impl ProxyConnector {
                 Arc::clone(&nonces),
             )?;
             let result = loop {
-                let mut tunnel = self.reach(proxy, means, seen).await?;
+                let mut tunnel = self.reach(means, seen).await?;
                 let io = tunnel.get_mut();
-                let admit = || self.admit(proxy);
                 match negotiate(io, &mut handshake, seen, &mut permit, admit).await {
                     Ok(Progress::Open) => break Ok(tunnel),
                     Ok(Progress::Reconnect) => handshake.reconnected(),
@@ -1189,12 +1228,8 @@ impl ProxyConnector {
         }
     }
     /// A stream to the proxy itself.
-    async fn reach(
-        &self,
-        proxy: &Proxy,
-        means: &Means,
-        seen: &AttemptProgress<'_>,
-    ) -> Result<Unclaimed<Inner>> {
+    async fn reach(&self, means: &Means, seen: &AttemptProgress) -> Result<Unclaimed<Inner>> {
+        let proxy = &seen.proxy;
         let host = bare(&proxy.host);
         let offer: &[&[u8]] = &[straumr_tls::ALPN_HTTP_11];
         // Built before the proxy is dialled, so a TLS setting that cannot be
@@ -1256,7 +1291,7 @@ impl ProxyConnector {
 async fn negotiate<F: Future<Output = Result<Option<Permit>>>>(
     io: &mut Inner,
     handshake: &mut Handshake,
-    seen: &AttemptProgress<'_>,
+    seen: &AttemptProgress,
     permit: &mut Option<Permit>,
     admit: impl FnOnce() -> F,
 ) -> Result<Progress> {
@@ -1279,11 +1314,11 @@ async fn negotiate<F: Future<Output = Result<Option<Permit>>>>(
     .await
 }
 
-struct Leg<'a, 'c, 'p, F> {
+struct Leg<'a, 'c, F> {
     io: &'a mut Inner,
     cx: &'a mut Context<'c>,
     attempt: &'a Attempt,
-    seen: &'a AttemptProgress<'p>,
+    seen: &'a AttemptProgress,
     permit: &'a mut Option<Permit>,
     admission: Pin<&'a mut F>,
     /// Whether that was waited for already, or is not needed.
@@ -1304,7 +1339,7 @@ fn broken(over_tls: bool) -> impl Fn(io::Error) -> Error {
         _ => Error::Io(error),
     }
 }
-impl<F: Future<Output = Result<Option<Permit>>>> Line for Leg<'_, '_, '_, F> {
+impl<F: Future<Output = Result<Option<Permit>>>> Line for Leg<'_, '_, F> {
     fn write(&mut self, bytes: &[u8], credentials: bool) -> Poll<Result<usize>> {
         if std::mem::replace(self.started, true) {
             self.attempt.go_on()?;

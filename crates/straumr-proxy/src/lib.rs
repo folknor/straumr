@@ -6,6 +6,7 @@ mod answer;
 #[cfg(any(unix, feature = "pac"))]
 mod aside;
 mod auth;
+mod board;
 mod bypass;
 mod connector;
 mod down;
@@ -47,7 +48,7 @@ pub use crate::error::{
     Invariant, MacOsSettingsFailure, Misuse, NativeErrorDomain, NativePacFailure, NtlmViolation,
     PacDiscovery, PacFailureCause, PacFetchFailure, PacUnreachable, ProxyTlsFault, ProxyViolation,
     Result, ScriptFailure, ScriptPosition, SettingsHelper, SettingsProgramFailure, SocksViolation,
-    TimeLimit, UnsupportedFeature, WpadCandidate, WpadFailure,
+    TimeLimit, UnsupportedFeature, WorkerFailure, WpadCandidate, WpadFailure,
 };
 pub use crate::handshake::{Handshake, Limits, Step};
 #[cfg(feature = "http-connector")]

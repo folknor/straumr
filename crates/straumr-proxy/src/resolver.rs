@@ -153,15 +153,10 @@ struct Reading {
 }
 
 fn cache_settings_error(error: &Error, whole: bool) -> bool {
-    use crate::MacOsSettingsFailure as Mac;
     match error {
         Error::SettingsProgram { cause, .. } => cause.says().lasts(whole),
         Error::KdeSettings(cause) => cause.says().lasts(whole),
-        Error::MacOsSettings(cause) => match cause {
-            Mac::ReaderCapacity | Mac::WorkerStart(_) | Mac::Stopped => false,
-            Mac::Deadline => whole,
-            Mac::Store(_) | Mac::Unreadable => true,
-        },
+        Error::MacOsSettings(cause) => cause.says().lasts(whole),
         Error::SystemRead(inner) => cache_settings_error(inner, whole),
         // A custom reader can return any other error.
         _ => true,
@@ -847,7 +842,7 @@ impl ResolverBuilder {
     /// server that is gone. Reading the settings of a desktop, or a script from
     /// a file, fails in time all the same and leaves a thread behind until that
     /// ends. There can be only so many in a process: past that, reads fail at
-    /// once with a `ReaderCapacity`. A reader given with
+    /// once with a [`WorkerFailure::Capacity`](crate::WorkerFailure::Capacity). A reader given with
     /// [`SettingsSource::reader`] has to keep to the time itself.
     pub fn lookup_timeout(mut self, timeout: Duration) -> Self {
         self.options.lookup_timeout = Some(timeout);
@@ -1240,10 +1235,13 @@ mod tests {
         let late = Error::MacOsSettings(crate::MacOsSettingsFailure::Deadline);
         assert!(!cache_settings_error(&late, false));
         assert!(cache_settings_error(&late, true));
-        let start = Error::KdeSettings(crate::FileFailure::WorkerStart(std::io::Error::other(
-            "thread",
-        )));
-        assert!(!cache_settings_error(&start, true));
+        let start = || crate::WorkerFailure::Start(std::io::Error::other("thread"));
+        for here in [
+            Error::KdeSettings(crate::FileFailure::Worker(start())),
+            Error::MacOsSettings(crate::MacOsSettingsFailure::Worker(start())),
+        ] {
+            assert!(!cache_settings_error(&here, true));
+        }
     }
 
     #[test]
@@ -1253,7 +1251,8 @@ mod tests {
             .environment([("", ""); 0])
             .settings(SettingsSource::reader(move |_| {
                 if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
-                    return Err(Error::KdeSettings(crate::FileFailure::ReaderCapacity));
+                    let full = crate::WorkerFailure::Capacity;
+                    return Err(Error::KdeSettings(crate::FileFailure::Worker(full)));
                 }
                 Ok(None)
             }))

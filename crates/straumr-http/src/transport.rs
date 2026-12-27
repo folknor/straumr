@@ -1,7 +1,12 @@
 //! Route and negotiation boundary. A connector is fixed for a pool's lifetime.
 use super::*;
 use futures_lite::{AsyncRead, AsyncWrite};
-use std::{net::SocketAddr, pin::Pin, sync::Arc};
+use std::{
+    net::SocketAddr,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+};
 use straumr_tls::tls::HandshakeInfo;
 
 /// The version of HTTP that a connection speaks. What a client asks for is a
@@ -179,6 +184,16 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Duplex for T {}
 /// password. A driver that does not go on drops it at once, and likewise the
 /// [`ForwardExchange`] that comes of it.
 pub trait ForwardProxy: Send {
+    /// Whether the credentials can be settled now, or have to wait, as for a request on another
+    /// connection that tries the same password. A driver asks once it has a request for this
+    /// connection and not before, and calls [`authorize`](Self::authorize) when this is ready.
+    /// It goes on with the connection and with the deadline of the request meanwhile.
+    ///
+    /// Once ready it stays so. What went wrong is for `authorize` to say.
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        let _ = cx;
+        Poll::Ready(())
+    }
     /// Settles the credentials of the request with this method and absolute-form
     /// target. Digest answers each request on its own.
     ///

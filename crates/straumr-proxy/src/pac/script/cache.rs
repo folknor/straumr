@@ -164,7 +164,8 @@ impl Cache {
         let mut gone = Vec::new();
         let mut cache = self.entries.lock();
         cache.retain(|_, entry| {
-            // Asked first: a load can end, and let go, in between.
+            // Whoever runs the load has the entry until the result is there. Asked first: a
+            // load can end, and let go, in between.
             let held = Arc::get_mut(entry).is_none();
             let stays = match entry.done() {
                 Some((at, judged)) => {
@@ -187,10 +188,11 @@ impl Cache {
             return Ok(Arc::clone(entry));
         }
         if cache.len() >= limits::CACHED_SCRIPTS {
+            // One that somebody has is of use to them, and a load ends only for who has it.
+            // New ones come from here alone, so `get_mut` tells it for sure.
             let oldest = cache
-                .iter()
-                .filter(|(_, entry)| Arc::strong_count(entry) == 1)
-                .filter_map(|(key, entry)| entry.done().map(|(at, _)| (at, key)))
+                .iter_mut()
+                .filter_map(|(key, entry)| Some((Arc::get_mut(entry)?.done()?.0, key)))
                 .min_by_key(|(at, _)| *at)
                 .map(|(_, key)| key.clone())
                 .ok_or_else(|| {

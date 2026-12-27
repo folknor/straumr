@@ -212,6 +212,12 @@ impl Engine for H1Engine {
     fn reset(&mut self, (): ()) {
         self.stop_upload();
     }
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        match &mut self.forward {
+            Forward::Ready(proxy) => proxy.poll_ready(cx),
+            Forward::Direct | Forward::Prepared(_) | Forward::Over => Poll::Ready(()),
+        }
+    }
     fn head_waits(&self) -> bool {
         self.head_left > 0
     }

@@ -19,7 +19,7 @@ use boa_engine::{
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::HashSet,
+    collections::HashMap,
     marker::PhantomData,
     net::{IpAddr, Ipv4Addr, UdpSocket},
     sync::{
@@ -32,7 +32,7 @@ use std::{
 use crate::ScriptFailure;
 use crate::answer::{NoAnswer, answer};
 use crate::tuning::pac as limits;
-use names::{NAMES, Names, resolve, system::Found};
+use names::{NAMES, Names, Told, resolve, system::Found};
 use straumr_diagnostics::{Event, ProxyPacShortage as Shortage, gather, report};
 use straumr_http::Cutoff;
 
@@ -730,8 +730,9 @@ struct WorkBudget {
     /// What host functions had to do without, each once. The script is not to blame for
     /// what it makes of that.
     short: Vec<Shortage>,
-    /// Names that the script was told are missing though nobody knows.
-    unknown: HashSet<String>,
+    /// What the script was told of names that nobody knows, so that it is told the same of
+    /// each until it ends.
+    told: HashMap<String, Told>,
     /// The script is being loaded, and keeps what it finds out.
     loading: bool,
 }
@@ -767,7 +768,7 @@ fn arm(deadline: Cutoff, loading: bool) {
         deadline,
         late: Cell::new(false),
         short: Vec::new(),
-        unknown: HashSet::new(),
+        told: HashMap::new(),
         loading,
     }));
 }

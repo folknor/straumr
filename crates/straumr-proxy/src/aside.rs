@@ -1,21 +1,18 @@
 //! Calls to the system that nothing interrupts, such as reading a file whose
 //! server is gone.
-use crate::answer::{NoAnswer, answer};
-use std::io;
+use crate::{
+    WorkerFailure,
+    answer::{NoAnswer, answer},
+};
 use straumr_http::Cutoff;
 
 /// Why there is no result.
 #[derive(Debug)]
 pub(crate) enum Unanswered {
-    /// Every place is taken, by work that may have been left behind.
-    Capacity,
     /// The time is up. The work may still be at it, or was never begun.
     Expired,
-    /// The work panicked. Only who waits for the result can find this out, and on
-    /// Windows nothing does so through here.
-    #[cfg(any(not(windows), test))]
-    Gone,
-    Start(io::Error),
+    /// The work itself has no part in it, unless it panicked.
+    Worker(WorkerFailure),
 }
 
 /// Of a file, which nothing else is read by that is reported as one.
@@ -23,11 +20,8 @@ pub(crate) enum Unanswered {
 impl From<Unanswered> for crate::FileFailure {
     fn from(why: Unanswered) -> Self {
         match why {
-            Unanswered::Capacity => Self::ReaderCapacity,
             Unanswered::Expired => Self::Deadline,
-            #[cfg(any(not(windows), test))]
-            Unanswered::Gone => Self::Stopped,
-            Unanswered::Start(error) => Self::WorkerStart(error),
+            Unanswered::Worker(why) => Self::Worker(why),
         }
     }
 }
@@ -61,7 +55,9 @@ pub(crate) fn begin<T: Send + 'static>(
     if end.expired() {
         return Err(Unanswered::Expired);
     }
-    let slot = places.try_acquire().ok_or(Unanswered::Capacity)?;
+    let slot = places
+        .try_acquire()
+        .ok_or(Unanswered::Worker(WorkerFailure::Capacity))?;
     spawn(end, move || work(slot))
 }
 
@@ -97,7 +93,7 @@ impl<T> Underway<T> {
         match self.wait(end) {
             Ok(Some(result)) => Ok(result),
             Ok(None) | Err(NoAnswer::Expired) => Err(Unanswered::Expired),
-            Err(NoAnswer::Gone) => Err(Unanswered::Gone),
+            Err(NoAnswer::Gone) => Err(Unanswered::Worker(WorkerFailure::Stopped)),
         }
     }
 }
@@ -116,7 +112,7 @@ fn spawn<T: Send + 'static>(
     });
     straumr_diagnostics::NamedThread::new("aside")
         .spawn(run)
-        .map_err(Unanswered::Start)?;
+        .map_err(|error| Unanswered::Worker(WorkerFailure::Start(error)))?;
     Ok(Underway(rx))
 }
 
@@ -125,7 +121,8 @@ fn spawn<T: Send + 'static>(
     all(feature = "pac", any(test, not(any(windows, target_os = "macos"))))
 ))]
 pub(crate) mod bounded {
-    use super::{Cutoff, Unanswered, io};
+    use super::{Cutoff, Unanswered};
+    use std::io;
 
     /// Reads the output of a helper under the place that its supervisor has, which is
     /// taken until both are done.
@@ -191,6 +188,7 @@ pub(crate) mod bounded {
 mod tests {
     use super::*;
     use std::{
+        io,
         sync::{Arc, Mutex, mpsc},
         thread,
         time::{Duration, Instant},
@@ -222,7 +220,10 @@ mod tests {
         assert!(slot().is_none());
         let live = Cutoff::after(Arc::new(SystemClock), LONG);
         let full = aside::<()>(&live, &PLACES, |_| panic!("no free place"));
-        assert!(matches!(full, Err(Unanswered::Capacity)));
+        assert!(matches!(
+            full,
+            Err(Unanswered::Worker(WorkerFailure::Capacity))
+        ));
         drop(release);
         let begun = crate::testing::monotonic_now();
         while slot().is_none() {
@@ -231,7 +232,10 @@ mod tests {
         }
         let end = Cutoff::after(Arc::new(SystemClock), LONG);
         let broken = aside(&end, &PLACES, |_slot| panic!("the work"));
-        assert!(matches!(broken, Err::<(), _>(Unanswered::Gone)));
+        assert!(matches!(
+            broken,
+            Err::<(), _>(Unanswered::Worker(WorkerFailure::Stopped))
+        ));
         assert!(slot().is_some());
     }
 
