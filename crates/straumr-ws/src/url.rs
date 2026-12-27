@@ -123,7 +123,8 @@ impl WsUrl {
     ///
     /// # Errors
     ///
-    /// [`UrlError::InvalidScheme`] for an unsupported scheme and
+    /// [`UrlError::InvalidScheme`] for a scheme other than `ws` and `wss`,
+    /// [`UrlError::MalformedScheme`] for what is no scheme at all, and
     /// a field-specific error for other malformed URLs. With `dial`, parsing
     /// also builds the HTTP connector origin and returns [`UrlError::Connector`]
     /// if the HTTP URL parser rejects a name such as `xn--a`.
@@ -148,7 +149,7 @@ impl WsUrl {
             Scheme::Wss
         } else if name.eq_ignore_ascii_case("ws") {
             Scheme::Ws
-        } else if crate::grammar::is_token(name.as_bytes()) {
+        } else if crate::grammar::is_scheme(name.as_bytes()) {
             return Err(UrlError::InvalidScheme);
         } else {
             return Err(UrlError::MalformedScheme);
@@ -373,6 +374,9 @@ mod tests {
             ("ws:///x", UrlError::MissingHost),
             ("ws://:80/", UrlError::MissingHost),
             (" ws://a", UrlError::MalformedScheme),
+            ("1ws://a", UrlError::MalformedScheme),
+            ("a!://a", UrlError::MalformedScheme),
+            ("a+b-c.1://a", UrlError::InvalidScheme),
             ("ws://a\r\nx: y", UrlError::NonVisible),
             ("ws://a/\u{e6}", UrlError::NonVisible),
             ("ws://user@a", UrlError::UserInfo),

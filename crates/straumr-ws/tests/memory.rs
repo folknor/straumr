@@ -6,8 +6,8 @@
 //! run in one test function, one after another.
 
 use straumr_ws::{
-    CloseCode, Connection, Event, Keepalive, Limits, Millis, PreparedMessage, ServerHandshake,
-    WsError,
+    CallRefusal, CloseCode, Connection, Event, Keepalive, Limits, Millis, PreparedMessage,
+    ServerHandshake, WsError,
 };
 
 use straumr_test_support::Heap;
@@ -232,6 +232,7 @@ fn test_memory_per_connection_matches_formula() {
     let previous = sender.output().to_vec();
     GLOBAL.fail_above(512 * 1024);
     let refused = sender.send_binary(&big);
+    let refused_fragment = sender.send_binary_fragment(&big, true);
     assert_eq!(FAILURES.load(Relaxed), 0);
     let mut buffered = Connection::server();
     buffered.feed_all(&big);
@@ -245,10 +246,13 @@ fn test_memory_per_connection_matches_formula() {
     }
     GLOBAL.fail_above(usize::MAX);
     assert_eq!(input_error, Some(WsError::AllocationFailed));
-    assert_eq!(refused, Err(WsError::AllocationFailed));
+    let no_memory = WsError::Refused(CallRefusal::AllocationFailed);
+    assert_eq!(refused, Err(no_memory));
+    assert_eq!(refused_fragment, Err(no_memory));
+    assert_eq!(no_memory.close_code(), None);
     assert_eq!(
-        refused.unwrap_err().close_code(),
-        Some(CloseCode::INTERNAL_ERROR)
+        straumr_ws::Error::from(no_memory).to_string(),
+        "the WebSocket refused the call"
     );
     assert_eq!(sender.output(), previous);
     assert!(sender.is_open());
@@ -267,16 +271,46 @@ fn test_memory_per_connection_matches_formula() {
 
     // Lowering the budget behind queued data defers a Pong. Making room
     // for it fails in advance_output. Poll only delivers the latched error.
-    let mut conn = Connection::server();
-    conn.send_binary(&[0; 300]).unwrap();
-    let mut conn = conn.with_limits(Limits::new().with_max_output(2));
-    conn.feed_all(&common::client_frame(9, true, &[1; 125]));
-    assert!(matches!(conn.poll(), Ok(Event::Ping(_))));
-    GLOBAL.fail_above(400);
-    conn.advance_output(200);
-    GLOBAL.fail_above(usize::MAX);
-    assert_eq!(FAILURES.load(Relaxed), 3);
-    assert_eq!(conn.poll().unwrap_err(), WsError::AllocationFailed);
-    assert!(matches!(conn.poll(), Ok(Event::Closed)));
-    assert_eq!(FAILURES.load(Relaxed), 3);
+    // Releasing memory before that poll does not lose it, and a wipe does.
+    for (release, wipe) in [(false, false), (true, false), (true, true)] {
+        let before = FAILURES.load(Relaxed);
+        let mut conn = Connection::server();
+        conn.send_binary(&[0; 300]).unwrap();
+        let mut conn = conn.with_limits(Limits::new().with_max_output(2));
+        conn.feed_all(&common::client_frame(9, true, &[1; 125]));
+        assert!(matches!(conn.poll(), Ok(Event::Ping(_))));
+        GLOBAL.fail_above(400);
+        conn.advance_output(200);
+        GLOBAL.fail_above(usize::MAX);
+        assert_eq!(FAILURES.load(Relaxed), before + 1);
+        if release {
+            conn.release_memory();
+        }
+        if wipe {
+            conn.wipe();
+            assert_eq!(conn.memory_in_use(), 0);
+        } else {
+            assert_eq!(conn.poll().unwrap_err(), WsError::AllocationFailed);
+        }
+        assert!(matches!(conn.poll(), Ok(Event::Closed)));
+        assert_eq!(FAILURES.load(Relaxed), before + 1);
+    }
+
+    // Every other way to send is refused alike, and can be tried again.
+    let prepared = PreparedMessage::text("abc");
+    type Send = fn(&mut Connection, &PreparedMessage) -> Result<(), WsError>;
+    let sends: [Send; 3] = [
+        |conn, _| conn.send_ping(b"abc"),
+        |conn, prepared| conn.send_prepared(prepared),
+        |conn, _| conn.close(CloseCode::NORMAL, "abc"),
+    ];
+    for send in sends {
+        let mut conn = Connection::server();
+        GLOBAL.fail_above(0);
+        let refused = send(&mut conn, &prepared);
+        GLOBAL.fail_above(usize::MAX);
+        assert_eq!(refused, Err(no_memory));
+        assert!(conn.is_open() && conn.output().is_empty());
+        send(&mut conn, &prepared).unwrap();
+    }
 }

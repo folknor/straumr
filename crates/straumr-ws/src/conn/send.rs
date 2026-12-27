@@ -36,6 +36,15 @@ impl MessageKind {
     }
 }
 
+/// A send that finds no memory leaves the connection as it was. For a reply
+/// that the connection owes, the same failure is the end of it.
+fn unsent(error: WsError) -> WsError {
+    match error {
+        WsError::AllocationFailed => WsError::Refused(CallRefusal::AllocationFailed),
+        other => other,
+    }
+}
+
 /// The endpoint determines the masking cost and supplies the keys.
 /// All positions are offsets into this queue, adjusted together on advance.
 pub(super) struct OutputQueue {
@@ -412,7 +421,9 @@ impl Writer {
         if let Some(kind) = self.sending {
             return Err(WsError::Refused(CallRefusal::FragmentInProgress { kind }));
         }
-        self.queue.write_fragments(kind.opcode(), data, true)?;
+        self.queue
+            .write_fragments(kind.opcode(), data, true)
+            .map_err(unsent)?;
         self.messages_out = self.messages_out.saturating_add(1);
         Ok(())
     }
@@ -426,7 +437,9 @@ impl Writer {
                 return Err(WsError::Refused(CallRefusal::OtherKindInProgress));
             }
         };
-        self.queue.write_fragments(opcode, data, fin)?;
+        self.queue
+            .write_fragments(opcode, data, fin)
+            .map_err(unsent)?;
         self.sending = if fin { None } else { Some(kind) };
         if fin {
             self.messages_out = self.messages_out.saturating_add(1);
@@ -441,7 +454,7 @@ impl Writer {
         }
         self.queue
             .check_data_room(self.queue.frame_size(payload.len()))?;
-        self.queue.control(opcode, payload)
+        self.queue.control(opcode, payload).map_err(unsent)
     }
 
     fn close(&mut self, code: Option<CloseCode>, reason: &str) -> Result<(), WsError> {
@@ -460,7 +473,7 @@ impl Writer {
         if reason.len() > crate::frame::MAX_CLOSE_REASON {
             return Err(WsError::Refused(CallRefusal::ReasonTooLong));
         }
-        self.queue_close(code, reason)?;
+        self.queue_close(code, reason).map_err(unsent)?;
         self.phase.sent_close();
         Ok(())
     }
@@ -476,7 +489,7 @@ impl Writer {
         if message.largest_frame() > self.queue.limits.send_frame() {
             return Err(WsError::Refused(CallRefusal::PreparedFrameTooLarge));
         }
-        self.queue.prepared(message.as_bytes())?;
+        self.queue.prepared(message.as_bytes()).map_err(unsent)?;
         self.messages_out = self.messages_out.saturating_add(1);
         Ok(())
     }

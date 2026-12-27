@@ -317,8 +317,13 @@ impl Reader {
     }
 
     pub(super) fn wipe(&mut self) {
-        self.frame = None;
         self.allocation_failed = false;
+        self.release_all();
+    }
+
+    /// Lets go of all input. A failure that the next poll has to tell stays.
+    pub(super) fn release_all(&mut self) {
+        self.frame = None;
         self.release_input();
         self.release_message();
     }

@@ -3,7 +3,7 @@
 use crate::ConfigError;
 
 pub(crate) use straumr_http_core::grammar::{
-    Host, HostPort, Origin, is_protocol, is_token, list_elements, trim_ows,
+    Host, HostPort, Origin, is_protocol, is_scheme, is_token, list_elements, trim_ows,
 };
 
 /// One member looked for in the `#rule` lists of every field of a name. A

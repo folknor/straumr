@@ -330,16 +330,31 @@ fn local(host: &str, stream: Option<Stream>) -> straumr_ws::Dialer {
 }
 
 pub fn route(url: &str) {
+    // With `dial` enabled, parsing already builds the connector origin.
+    // Even a name like `xn--a` must fail here, never first at dial time.
     let parsed = straumr_ws::WsUrl::parse(url).unwrap();
     let dialer = local(parsed.host(), None);
     let result = blocking::dial(url, &straumr_ws::ClientHandshake::template(), &dialer);
     if let Err(straumr_ws::DialError::Url(error)) = result {
-        // WsUrl does not check international names, such as `xn--a`. Nothing
-        // but a host the URL parser refuses may fail here.
-        assert_eq!(error, straumr_ws::UrlError::Connector, "{url}");
-        let refused = format!("http://{}/", parsed.authority());
-        assert!(straumr_http::Url::parse(&refused).is_err(), "{url}");
+        panic!("{url} parsed before: {error}");
     }
+}
+
+/// Only a name that the URL parser refuses, such as `xn--a`, or makes another
+/// host of, may be refused for the connector.
+pub fn refused(url: &str) {
+    use straumr_http_core::Authority;
+    let (_, rest) = url.split_once("://").unwrap();
+    let authority = rest.split(['/', '?']).next().unwrap();
+    let given = Authority::parse(authority).unwrap().endpoint().host;
+    let Ok(parsed) = straumr_http::Url::parse(&format!("http://{authority}/")) else {
+        return;
+    };
+    let host = Authority::parse(parsed.host_str().unwrap()).map(|a| a.endpoint().host);
+    assert!(
+        !host.is_some_and(|host| given.eq_ignore_ascii_case(&host)),
+        "{url}"
+    );
 }
 
 fn dialled(stream: Stream) {

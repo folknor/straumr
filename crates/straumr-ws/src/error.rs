@@ -37,6 +37,8 @@ pub enum CallRefusal {
     PreparedFrameTooLarge,
     /// Buffer shorter than the header.
     HeaderBufferShort,
+    /// There was no memory to queue what was to be sent. Earlier output is intact.
+    AllocationFailed,
 }
 
 impl fmt::Display for CallRefusal {
@@ -63,22 +65,21 @@ impl fmt::Display for CallRefusal {
             }
             Self::PreparedFrameTooLarge => f.write_str("prepared frame exceeds the send limit"),
             Self::HeaderBufferShort => f.write_str("buffer shorter than the header"),
+            Self::AllocationFailed => f.write_str("no memory to queue what was to be sent"),
         }
     }
 }
 
 /// Why a connection failed, or why a call was refused.
 ///
-/// [`close_code`](WsError::close_code) classifies failures with one exception.
-/// [`AllocationFailed`](Self::AllocationFailed) has code 1011 even when
-/// a send is refused and the connection remains usable.
+/// Two kinds, told apart by [`close_code`](WsError::close_code):
 ///
 /// - **Connection failures** (`Some(code)`): the peer broke the protocol, a
 ///   budget was exceeded, or the transport ended early. The connection fails
 ///   as RFC 6455 section 7.1.7 requires: it queues a Close frame with that
 ///   code (except for 1006, which is never sent), stops reading, and reports
 ///   the error once. Flush the output, then close the socket.
-/// - **Refused calls** (normally `None`) leave the connection unchanged.
+/// - **Refused calls** (`None`): the call did nothing and the connection is unchanged.
 ///
 /// # Examples
 ///
@@ -169,9 +170,10 @@ pub enum WsError {
     /// there was some all the time. Nothing more is sent (1006 is reported, never sent);
     /// close the transport.
     WriteTimeout,
-    /// A connection buffer could not grow. A refused data send leaves
-    /// earlier output intact. Receive failures attempt a 1011 Close when
-    /// there is enough memory to queue it.
+    /// A connection buffer could not grow for input or for a reply, which ends
+    /// the connection, with a 1011 Close when there is enough memory to queue it.
+    /// A send that finds no memory is refused with
+    /// [`CallRefusal::AllocationFailed`].
     AllocationFailed,
 }
 
@@ -179,8 +181,7 @@ impl WsError {
     /// For a connection failure, its status code: the code of the Close
     /// frame to send if possible, or 1006 for abnormal closure (EOF,
     /// close or write timeout, or failure to obtain a mandatory reply's mask).
-    /// A refused call leaves the connection unchanged and returns `None` here
-    /// except for [`Self::AllocationFailed`], which always has code 1011.
+    /// `None` for a refused call, which leaves the connection unchanged.
     ///
     /// # Examples
     ///
@@ -669,7 +670,8 @@ impl Error {
                 | CallRefusal::OtherKindInProgress
                 | CallRefusal::ClientCannotSendPrepared
                 | CallRefusal::PreparedFrameTooLarge
-                | CallRefusal::HeaderBufferShort => Self::Protocol(e),
+                | CallRefusal::HeaderBufferShort
+                | CallRefusal::AllocationFailed => Self::Protocol(e),
             },
             e => Self::Protocol(e),
         }

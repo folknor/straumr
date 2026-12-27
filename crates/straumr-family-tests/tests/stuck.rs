@@ -3,7 +3,7 @@
 //! once the peer takes something, a read sends the rest.
 
 use std::{
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     net::{TcpListener, TcpStream},
     sync::Arc,
     thread,
@@ -59,6 +59,16 @@ fn guarded(socket: TcpStream, work: impl FnOnce()) {
     straumr_test_support::guarded(shut, work);
 }
 
+/// Waits until `socket` has input. What a peer has sent can come later: with an earlier
+/// small segment unacknowledged its system holds the next one back, for as long as this
+/// side's puts off the acknowledgement. Nobody but the caller reads meanwhile.
+fn arrived(socket: &TcpStream) {
+    while let Err(error) = socket.peek(&mut [0]) {
+        assert_eq!(error.kind(), ErrorKind::WouldBlock);
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// One TLS session over what is already there.
 fn secured<C, P>(client: C, server: P) -> (TlsStream<C>, TlsStream<P>)
 where
@@ -92,8 +102,9 @@ fn fill<C: Read + Write>(ws: &mut WebSocket<C>) -> usize {
 
 /// `client` has a write timeout and none for its reads, so a wait for input that never
 /// comes would be for ever. `patience` sets one where silence is expected. `nudge` has the
-/// TLS next to the socket ask for new keys.
+/// TLS next to the socket ask for new keys. `socket` is that of the client.
 fn talk<C, P>(
+    socket: &TcpStream,
     client: C,
     server: P,
     patience: impl Fn(&mut C, Option<Duration>),
@@ -117,6 +128,7 @@ fn talk<C, P>(
     patience(ws.get_mut(), None);
     for text in ["one", "two"] {
         peer.send_text(text).unwrap();
+        arrived(socket);
         // Nobody has looked for so long.
         clock.advance(IDLE * 2);
         assert_eq!(ws.read().unwrap(), Message::text(text));
@@ -143,8 +155,9 @@ fn a_peer_that_takes_nothing_is_heard_over_a_socket() {
     let (mut client, server) = sockets();
     client.set_write_timeout(Some(WRITE));
     let socket = client.get_ref().try_clone().unwrap();
+    let seen = socket.try_clone().unwrap();
     guarded(socket, || {
-        talk(client, server, TimedSocket::set_read_timeout, |_| ());
+        talk(&seen, client, server, TimedSocket::set_read_timeout, |_| ());
     });
 }
 
@@ -182,13 +195,15 @@ fn a_peer_that_takes_nothing_is_heard_over_tls() {
     let (mut client, server) = sockets();
     client.set_write_timeout(Some(WRITE));
     let socket = client.get_ref().try_clone().unwrap();
+    let seen = socket.try_clone().unwrap();
     guarded(socket, || {
         let (client, server) = secured(client, server);
         let patience = |tls: &mut TlsStream<TimedSocket>, time| {
             tls.get_mut().set_read_timeout(time);
         };
-        talk(client, server, patience, |tls| {
+        talk(&seen, client, server, patience, |tls| {
             tls.request_key_update().unwrap();
+            arrived(&seen);
         });
     });
 }
@@ -199,14 +214,16 @@ fn a_peer_that_takes_nothing_is_heard_over_tls_within_tls() {
     let (mut client, server) = sockets();
     client.set_write_timeout(Some(WRITE));
     let socket = client.get_ref().try_clone().unwrap();
+    let seen = socket.try_clone().unwrap();
     guarded(socket, || {
         let (client, server) = secured(client, server);
         let (client, server) = secured(client, server);
         let patience = |tls: &mut TlsStream<TlsStream<TimedSocket>>, time| {
             tls.get_mut().get_mut().set_read_timeout(time);
         };
-        talk(client, server, patience, |tls| {
+        talk(&seen, client, server, patience, |tls| {
             tls.get_mut().request_key_update().unwrap();
+            arrived(&seen);
         });
     });
 }

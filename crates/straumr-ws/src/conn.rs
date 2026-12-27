@@ -396,7 +396,7 @@ impl Connection {
     pub(crate) fn release_buffers(&mut self) {
         if self.state() == State::Closed {
             // No subsequent poll can use an interrupted message or trailing input.
-            self.reader.wipe();
+            self.reader.release_all();
         } else {
             self.reader.release_idle();
         }

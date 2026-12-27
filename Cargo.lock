@@ -1742,6 +1742,7 @@ dependencies = [
  "futures-lite",
  "straumr-fuzz-engine",
  "straumr-http",
+ "straumr-http-core",
  "straumr-ws",
  "tokio",
  "tungstenite",

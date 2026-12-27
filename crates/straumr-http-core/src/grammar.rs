@@ -17,7 +17,22 @@ use class::{is_host_char, is_target_char};
 use crate::{error::PeerError, memchr::find_byte};
 use std::net::Ipv6Addr;
 
-pub(crate) fn is_scheme(scheme: &[u8]) -> bool {
+/// Whether `scheme` is the name of a URI scheme, without its colon (RFC 3986
+/// section 3.1).
+///
+/// # Examples
+///
+/// ```
+/// use straumr_http_core::grammar::is_scheme;
+///
+/// assert!(is_scheme(b"wss"));
+/// assert!(is_scheme(b"a+b-c.1"));
+/// assert!(!is_scheme(b"1a"));
+/// assert!(!is_scheme(b"a!"));
+/// assert!(!is_scheme(b""));
+/// ```
+#[must_use]
+pub fn is_scheme(scheme: &[u8]) -> bool {
     scheme.first().is_some_and(u8::is_ascii_alphabetic)
         && scheme
             .iter()

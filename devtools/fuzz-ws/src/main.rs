@@ -374,8 +374,14 @@ fn handshake_key(data: &[u8], marks: &mut Marks) {
 
 /// What a URL gives back parses to the same URL, and can be asked for.
 fn url(data: &[u8], marks: &mut Marks) {
-    let Ok(u) = WsUrl::parse(&String::from_utf8_lossy(data)) else {
-        return;
+    let text = String::from_utf8_lossy(data);
+    let u = match WsUrl::parse(&text) {
+        Ok(u) => u,
+        Err(straumr_ws::UrlError::Connector) => {
+            drivers::refused(&text);
+            return marks.reached("connector");
+        }
+        Err(_) => return,
     };
     let scheme = if u.scheme() == straumr_ws::Scheme::Wss {
         "wss"
@@ -578,7 +584,12 @@ const TARGETS: &[Target] = &[
         name: "url",
         run: url,
         words: URL_WORDS,
-        seeds: || vec![Seed::new("wss", b"wss://a.example:8443/x?y=%20", &["url"])],
+        seeds: || {
+            vec![
+                Seed::new("wss", b"wss://a.example:8443/x?y=%20", &["url"]),
+                Seed::new("bad name", b"ws://xn--a:80/x", &["connector"]),
+            ]
+        },
         mutate: None,
     },
     Target {
