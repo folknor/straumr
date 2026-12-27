@@ -139,6 +139,10 @@ on invalid settings.
   is reused only from the runtime that opened it. Requests that wait for a place
   on an HTTP/2 connection get one in the order in which they came. One whose
   future is not polled when its turn comes loses it to the next after a moment.
+  The same goes for the turn to dial, of which there is one at a time where the
+  connection could be shared. A dial that others wait for goes on without its
+  caller: if that one does not poll it when it could go on, a task on the Tokio
+  runtime does, and the connection is for whoever is there first.
 - **Connections that are gone**: A server can close an idle connection just as a
   request starts on it. With `Config::replay` (or `Request::replay`) set to
   `Replay::StaleConnection` the client makes such a request again, once and on a newer

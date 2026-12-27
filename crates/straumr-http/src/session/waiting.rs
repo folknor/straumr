@@ -20,8 +20,8 @@ use straumr_base::{Lock, panics::wake_all};
 ///
 /// There are two who take a place without a look at offers: a caller that cannot
 /// wait for one, and one that is about to return the failure of a shared dial.
-/// Whoever has the gate, and so may dial, waits for a place that only an offer
-/// hides from it, but no longer than an offer lasts.
+/// Whoever has the turn to dial waits for a place that only an offer hides from it, but
+/// no longer than an offer lasts.
 ///
 /// A caller that makes its request again after a connection was lost wants none that
 /// was in the pool before that. It has its turn like the others, and is offered
@@ -39,7 +39,7 @@ struct Table {
     /// At most one for each of them, and for each connection no more than it has
     /// places free.
     offers: Vec<Offer>,
-    /// The one that has the gate and only waits because of an offer to another. It
+    /// The last to have the turn to dial. It can be waiting because of an offer to another. It
     /// is woken when anybody leaves, since that can be what it waits for.
     first: Option<u64>,
     /// Connections that are idle beyond the limit of the origin and stay open for
@@ -314,7 +314,7 @@ impl Waiter {
         discard(waker);
     }
 
-    /// Before the look of a caller that has the gate.
+    /// Before the look of a caller that has the turn to dial, and of no other.
     pub(crate) fn lead(&self) {
         self.waiting.lock().first = Some(self.id);
     }

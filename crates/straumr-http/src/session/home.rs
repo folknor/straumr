@@ -89,21 +89,44 @@ impl Home {
                     .map_err(|e| Error::with_source(ErrorKind::Local(LocalKind::Thread), e))?;
             }
             #[cfg(feature = "tokio")]
-            Self::Runtime(runtime) => {
-                let mut task = Contained::new(Box::pin(task));
-                runtime.spawn(async move {
-                    let run = AssertUnwindSafe(std::future::poll_fn(|cx| task.as_mut().poll(cx)));
-                    // Nobody waits for the task, and Tokio can end the process over what a panic
-                    // carries. `NamedThread` sees to that itself.
-                    // panic: is dropped here.
-                    if let Err(panic) = futures_lite::FutureExt::catch_unwind(run).await {
-                        discard(panic);
-                    }
-                });
-            }
+            Self::Runtime(runtime) => run_on(runtime, task),
         }
         Ok(())
     }
+
+    /// Runs what sees to callers that may not be polled. Those of the blocking client are
+    /// threads that wait for their own request, so nothing is made for them. `make` can say
+    /// that there is no need.
+    #[cfg_attr(not(feature = "tokio"), expect(unused_variables))]
+    pub(crate) fn attend<T: Future<Output = ()> + Send + 'static>(
+        &self,
+        make: impl FnOnce() -> Option<T>,
+    ) {
+        match self {
+            #[cfg(feature = "blocking")]
+            Self::Thread => {}
+            #[cfg(feature = "tokio")]
+            Self::Runtime(runtime) => {
+                if let Some(task) = make() {
+                    run_on(runtime, task);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "tokio")]
+fn run_on(runtime: &tokio::runtime::Handle, task: impl Future<Output = ()> + Send + 'static) {
+    let mut task = Contained::new(Box::pin(task));
+    runtime.spawn(async move {
+        let run = AssertUnwindSafe(std::future::poll_fn(|cx| task.as_mut().poll(cx)));
+        // Nobody waits for the task, and Tokio can end the process over what a panic
+        // carries. `NamedThread` sees to that itself.
+        // panic: is dropped here.
+        if let Err(panic) = futures_lite::FutureExt::catch_unwind(run).await {
+            discard(panic);
+        }
+    });
 }
 
 #[cfg(all(test, feature = "tokio"))]

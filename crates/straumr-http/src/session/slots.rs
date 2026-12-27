@@ -89,17 +89,18 @@ impl Slot {
 
     /// Connections that are leaving are told once that somebody waits, since one may
     /// take its time over that. They see for themselves whether that is still so.
-    pub(crate) async fn wait(&self) {
-        poll_fn(|cx| {
+    pub(crate) fn wait(&self) -> impl Future<Output = ()> + Send + use<> {
+        let (slots, own) = (Arc::clone(&self.slots), self.id);
+        poll_fn(move |cx| {
             // A caller's waker can run any code when it is cloned or dropped,
             // so that happens outside the lock.
             let mut waker = Some(cx.waker().clone());
-            let mut table = self.slots.lock();
-            if table.held.contains_key(&self.id) {
+            let mut table = slots.lock();
+            if table.held.contains_key(&own) {
                 return Poll::Ready(());
             }
             let mut leaving = Vec::new();
-            if let Some((_, slot)) = table.queue.iter_mut().find(|(id, _)| *id == self.id) {
+            if let Some((_, slot)) = table.queue.iter_mut().find(|(id, _)| *id == own) {
                 std::mem::swap(slot, &mut waker);
                 if waker.is_none() {
                     let held = table.held.values().flatten();
@@ -113,7 +114,6 @@ impl Slot {
             }
             Poll::Pending
         })
-        .await;
     }
 
     /// The connection this slot is for from now on.

@@ -1,11 +1,17 @@
 //! Connection admission and reuse. The pool never runs a connector.
-use super::*;
-use async_lock::MutexGuardArc;
+use super::{
+    dial::Dial,
+    gate::{Gate, Look, Spot},
+    *,
+};
 use std::sync::{
     MutexGuard, Weak,
     atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst},
 };
-use straumr_base::{Lock, panics::quietly};
+use straumr_base::{
+    Lock,
+    panics::{discard, wake_all},
+};
 use straumr_diagnostics::HttpRetirement as Retirement;
 
 type Origins = HashMap<Arc<url::Origin>, Origin>;
@@ -51,15 +57,12 @@ struct Connection {
     entry: Entry,
 }
 
-/// Checkouts that wait for the same route share one answer. The pool
-/// never owns the failure: its cause can itself own a client or a response.
-type Gate = async_lock::Mutex<Option<Error>>;
-type Guard = MutexGuardArc<Option<Error>>;
-
 struct Origin {
     last_checkout: u64,
     idle_room: Arc<AtomicUsize>,
     connections: Vec<Connection>,
+    /// The pool never owns the failure of a dial: its cause can itself own a client or a
+    /// response. A gate that has one leaves this map first.
     gates: HashMap<RouteKey, Weak<Gate>>,
     waiting: HashMap<RouteKey, Weak<Waiting>>,
     // One clone per outstanding dial. Clones are minted only under the
@@ -80,12 +83,14 @@ impl Origin {
     }
 
     fn gate(&mut self, route: &RouteKey) -> Arc<Gate> {
-        if let Some(gate) = self.gates.get(route).and_then(Weak::upgrade) {
+        // It has failed while it is still here if nobody is left to see to it.
+        let gate = self.gates.get(route).and_then(Weak::upgrade);
+        if let Some(gate) = gate.filter(|gate| !gate.failed()) {
             return gate;
         }
         // A cancelled checkout need not take the pool lock.
         self.gates.retain(|_, gate| gate.strong_count() > 0);
-        let gate = Arc::default();
+        let gate = Arc::<Gate>::default();
         self.gates.insert(route.clone(), Arc::downgrade(&gate));
         gate
     }
@@ -133,7 +138,10 @@ impl Origin {
 
     fn evictable(&self) -> bool {
         self.dialing() == 0
-            && self.gates.values().all(|gate| gate.strong_count() == 0)
+            && !self
+                .gates
+                .values()
+                .any(|gate| gate.upgrade().is_some_and(|gate| gate.in_use()))
             && !self.connections.iter().any(|c| c.entry.busy())
     }
 
@@ -158,33 +166,77 @@ fn full(limit: PoolLimit) -> Error {
     Error::new(ErrorKind::PoolFull(limit))
 }
 
-pub(super) enum Checkout<'a> {
+pub(super) enum Checkout {
     Reused(Reservation),
-    Dial(DialTicket<'a>),
+    Dial(DialTicket),
+    /// Another caller's dial, which that one did not see to its end.
+    // In this order: the room is given back last.
+    Dialed(Transport, DialTicket),
 }
 
-enum Entered<'a> {
-    Ahead(Checkout<'a>),
-    /// The gate also pins its origin while it is waited for, until its dial fails.
-    /// Who has it already waits for a place that is offered to somebody else.
-    Behind(Arc<Gate>, Option<Guard>, Wanted, Waiter),
+enum Entered {
+    Ahead(Checkout),
+    /// The spot also pins its origin, polled or not, until its dial fails. It can have the
+    /// turn already.
+    Behind(Wanted, Spot, Waiter),
 }
 
-// The gate stays locked through checkin so concurrent HTTP/2 callers can
-// share the first connection or observe its failure before deciding to dial.
-pub(super) struct DialTicket<'a> {
-    pool: &'a Pool,
-    key: &'a Arc<url::Origin>,
+/// The right to dial, and the room for the connection. If it has a spot at the gate, the turn
+/// goes on only after checkin, so that callers of HTTP/2 can share the first connection or
+/// hear of its failure before they dial. Only [`Dialing`] may keep one from one poll to the
+/// next: the gate can look after that and not after a ticket by itself.
+pub(super) struct DialTicket {
+    pool: Arc<Pool>,
+    key: Arc<url::Origin>,
     route: RouteKey,
-    home: &'a Home,
+    home: Home,
     pending: Arc<()>,
     slot: Slot,
-    // Whoever waits for the gate goes on when it is dropped, and must find
+    // Whoever waits at the gate goes on when it is dropped, and must find
     // the host's and the client's room given back by then.
-    gate: Option<Guard>,
+    spot: Option<Spot>,
 }
 
-impl DialTicket<'_> {
+impl DialTicket {
+    pub fn granted(&self) -> bool {
+        self.slot.granted()
+    }
+
+    /// Ready once it is [`granted`](Self::granted).
+    pub fn slot(&self) -> impl Future<Output = ()> + Send + use<> {
+        self.slot.wait()
+    }
+
+    pub fn home(&self) -> &Home {
+        &self.home
+    }
+
+    pub fn gate(&self) -> Option<&Arc<Gate>> {
+        self.spot.as_ref().map(Spot::gate)
+    }
+
+    /// As [`Spot::dials`].
+    pub fn dials(&self, dial: &Arc<Dial>) -> Option<Error> {
+        self.spot.as_ref()?.dials(dial)
+    }
+
+    /// Its caller was not there at the end, so whoever has the turn next does the checkin.
+    /// A connection through a forward proxy was made ready for one request, and can hold what
+    /// others wait for. Nobody else can use it, so it goes.
+    pub fn hand_over(mut self, transport: Transport, end: Deadline) {
+        match self.spot.take() {
+            Some(spot) if matches!(transport.route, TransportRoute::Origin(_)) => {
+                let number = self.pool.lost();
+                spot.finish(transport, self, number, end);
+            }
+            spot => {
+                discard(transport);
+                drop(self);
+                drop(spot);
+            }
+        }
+    }
+
     pub fn connected(
         self,
         transport: Transport,
@@ -193,7 +245,7 @@ impl DialTicket<'_> {
     ) -> Result<Reservation> {
         // Dropped from the last to the first.
         let Self {
-            gate: _gate,
+            spot,
             pending,
             slot,
             pool,
@@ -203,9 +255,9 @@ impl DialTicket<'_> {
         } = self;
         let protocol = transport.route.protocol();
         let (entry, reservation) =
-            session::spawn(slot, transport, Arc::clone(cfg), home, Arc::clone(clock))?;
+            session::spawn(slot, transport, Arc::clone(cfg), &home, Arc::clone(clock))?;
         let mut origins = pool.lock();
-        let origin = origins.get_mut(key).ok_or_else(|| Error::invariant())?;
+        let origin = origins.get_mut(&key).ok_or_else(|| Error::invariant())?;
         let waiting = origin.waiting(&route);
         let opened = entry.join(Arc::clone(&origin.idle_room), waiting, &pool.count);
         origin.connections.push(Connection {
@@ -219,35 +271,41 @@ impl DialTicket<'_> {
         // Whoever gets the gate next can start another dial at once. As many of
         // the rest as there are places have to see the new connection as well.
         drop(origins);
+        if let Some(spot) = spot.as_ref().filter(|_| protocol == Protocol::Http1) {
+            // Nobody has to wait any more, and not for one another either.
+            spot.stir();
+        }
         reservation.share();
+        drop(spot);
         Ok(reservation)
     }
 
     /// Whoever waits for this dial is given its failure too, unless that is only
     /// the end of the time that this request had, or may be: they have their own,
     /// and go on to dial one after the other.
-    pub fn failed(mut self, error: Error) {
+    pub fn failed(self, error: Error) {
         straumr_diagnostics::report!(straumr_diagnostics::Event::HttpDialFailed);
-        // Detach the failed gate before releasing it. Its waiters all
-        // get this answer, even if another dial begins or ends before
-        // they run. A later checkout gets a fresh gate.
+        // Detach the failed gate first. All who have a spot there get this answer, even if
+        // another dial begins or ends before they run. A later checkout gets a fresh gate.
+        let mut waiting = Vec::new();
         if error.is_shared()
-            && let Some(guard) = &mut self.gate
+            && let Some(spot) = &self.spot
         {
             let mut origins = self.pool.lock();
-            if let Some(origin) = origins.get_mut(self.key) {
-                origin.gates.remove(&self.route);
+            if let Some(origin) = origins.get_mut(&self.key) {
+                origin.gates.retain(|_, gate| !spot.is_at(gate));
             }
-            **guard = Some(error.clone());
+            waiting = spot.fail(error.clone());
         }
         drop(self);
+        wake_all(waiting);
         drop(error);
     }
 }
 
 impl Pool {
-    pub fn new(cfg: &Config) -> Self {
-        Self {
+    pub fn new(cfg: &Config) -> Arc<Self> {
+        Arc::new(Self {
             origins: Lock::default(),
             count: Arc::default(),
             slots: Slots::new(cfg.limits.connections),
@@ -255,7 +313,7 @@ impl Pool {
             max_connections_per_host: cfg.max_connections_per_host,
             max_idle: cfg.idle_pool.map_or(0, |p| p.max_per_host.get()),
             reuses: cfg.idle_pool.is_some(),
-        }
+        })
     }
 
     /// The topology is whole after each statement under this, so a panic with it costs the
@@ -280,15 +338,15 @@ impl Pool {
     /// If somebody is ahead there, this returns it. Otherwise it is one step
     /// from here to the claim of a slot, so a caller that evicts an origin
     /// gets the slot it freed.
-    fn enter<'a>(
-        &'a self,
-        key: &'a Arc<url::Origin>,
+    fn enter(
+        self: &Arc<Self>,
+        key: &Arc<url::Origin>,
         preferred: Protocol,
         route: Wanted,
-        home: &'a Home,
+        home: &Home,
         now: Instant,
         evicted: &mut bool,
-    ) -> Result<Entered<'a>> {
+    ) -> Result<Entered> {
         // Declared first, to be dropped without the lock.
         let mut waiter = None;
         let mut origins = self.lock();
@@ -331,93 +389,120 @@ impl Pool {
         if let Some(reservation) = place {
             return Ok(Entered::Ahead(Checkout::Reused(reservation)));
         }
-        let gate = shares.then(|| origin.gate(&route.key));
-        let guard = gate.as_ref().and_then(Gate::try_lock_arc);
-        let waits = waiter
-            .as_ref()
-            .is_some_and(|waiter| guard.is_none() || origin.worth_waiting(&route, waiter));
-        if waits
-            && let Some(gate) = gate
-            && let Some(waiter) = waiter
-        {
-            return Ok(Entered::Behind(gate, guard, route, waiter));
+        let Some(waiter) = waiter else {
+            return self
+                .take(key, &route, home, None, now, origins)
+                .map(Entered::Ahead);
+        };
+        let spot = origin.gate(&route.key).join();
+        // What is finished there may have to be dropped, which this lock is not held for.
+        if !spot.claim() || spot.has_finished() || origin.worth_waiting(&route, &waiter) {
+            return Ok(Entered::Behind(route, spot, waiter));
         }
-        self.take(key, route, home, guard, now, origins)
+        self.take(key, &route, home, Some(spot), now, origins)
             .map(Entered::Ahead)
     }
 
-    /// Keep the original place in the gate queue while watching matching
-    /// connections. A wake promises nothing: the connection may be gone again.
-    async fn available(
-        &self,
+    /// Waits for a place on a matching connection and for the turn to dial at once. A wake
+    /// promises nothing: the connection may be gone again, and the turn too if this was not
+    /// polled for a while.
+    ///
+    /// Whoever has the turn waits a little longer for a place that is only hidden by an offer
+    /// to somebody else, for that one to take it or not. Then this takes any that is free, or
+    /// a connection that somebody else has dialled and left, or dials.
+    async fn admit(
+        self: &Arc<Self>,
         key: &Arc<url::Origin>,
         route: &Wanted,
-        waiter: &Waiter,
-        clock: &dyn Clock,
-    ) -> Reservation {
-        std::future::poll_fn(|cx| {
-            loop {
-                waiter.watch(cx.waker());
-                let now = clock.now();
-                // Only a detached, failed gate can outlive its origin. If there is
-                // another by now, its connections do not wake us, but that gate will.
-                let place = self
-                    .lock()
-                    .get(key)
-                    .and_then(|o| o.reserve(route, now, Claim::Waiter(waiter)));
-                if let Some(place) = place {
-                    return Poll::Ready(place);
-                }
-                if !waiter.offered() {
-                    return Poll::Pending;
-                }
-            }
-        })
-        .await
-    }
-
-    /// With the gate. A place that is only hidden by an offer to somebody else is
-    /// worth a short wait, for that one to take it or not. Then this takes any
-    /// that is free, or dials.
-    async fn place_or_dial<'a>(
-        &'a self,
-        key: &'a Arc<url::Origin>,
-        route: &Wanted,
-        home: &'a Home,
-        guard: Guard,
-        waiter: &Waiter,
+        home: &Home,
+        // The turn goes on after the last look for a place, and after any offer.
+        spot: Spot,
+        waiter: Waiter,
         clock: &Arc<dyn Clock>,
-    ) -> Result<Checkout<'a>> {
-        let mut guard = Some(guard);
-        let mut patience = Cutoff::after(Arc::clone(clock), OFFER_TIME).alarm();
+    ) -> Result<Checkout> {
+        let mut spot = Some(spot);
+        // Dropped first.
+        let waiter = waiter;
+        // One for each time that it has the turn, however often it is polled meanwhile.
+        let mut patience: Option<Alarm> = None;
         let mut over = false;
         std::future::poll_fn(|cx| {
             loop {
-                waiter.lead();
                 waiter.watch(cx.waker());
+                let Some(own) = &spot else {
+                    return Poll::Pending;
+                };
+                let mine = match own.look(cx.waker()) {
+                    Look::Mine => true,
+                    Look::Waits => false,
+                    Look::Failed(error) => {
+                        // As in `enter`: that dial may not be needed any more. Nothing
+                        // pins the origin behind a failed gate, so it can be gone.
+                        let now = clock.now();
+                        let reused = self
+                            .lock()
+                            .get(key)
+                            .and_then(|o| o.reserve(route, now, Claim::Any));
+                        return Poll::Ready(match reused {
+                            Some(reservation) => Ok(Checkout::Reused(reservation)),
+                            None => {
+                                straumr_diagnostics::report!(
+                                    straumr_diagnostics::Event::HttpDialFailureReused
+                                );
+                                Err(error)
+                            }
+                        });
+                    }
+                };
                 let now = clock.now();
+                if mine {
+                    waiter.lead();
+                    own.sort_out(route.after, now);
+                } else {
+                    (patience, over) = (None, false);
+                }
                 let origins = self.lock();
+                if own.gate().failed() {
+                    // Since the look above. By now this can be another origin, whose
+                    // connections and waiters are not ours.
+                    drop(origins);
+                    continue;
+                }
                 let origin = origins.get(key).ok_or_else(|| Error::invariant())?;
-                if let Some(place) = origin.reserve(route, now, Claim::Waiter(waiter)) {
+                if let Some(place) = origin.reserve(route, now, Claim::Waiter(&waiter)) {
                     return Poll::Ready(Ok(Checkout::Reused(place)));
                 }
                 // After a fallback nobody waits for anybody.
-                if origin.fell_back(route)
-                    || !origin.worth_waiting(route, waiter)
-                    || over && waiter.resign()
-                {
-                    let route = Wanted {
-                        key: route.key.clone(),
-                        after: route.after,
-                    };
-                    return Poll::Ready(self.take(key, route, home, guard.take(), now, origins));
+                if origin.fell_back(route) {
+                    if waiter.resign() {
+                        return Poll::Ready(self.take(key, route, home, None, now, origins));
+                    }
+                } else if mine {
+                    if let Some((transport, mut ticket)) = own.take_over() {
+                        drop(origins);
+                        ticket.spot = spot.take();
+                        return Poll::Ready(Ok(Checkout::Dialed(transport, ticket)));
+                    }
+                    if !origin.worth_waiting(route, &waiter) || over && waiter.resign() {
+                        let spot = spot.take();
+                        return Poll::Ready(self.take(key, route, home, spot, now, origins));
+                    }
                 }
                 drop(origins);
                 if waiter.offered() {
                     continue;
                 }
-                std::task::ready!(patience.poll(cx));
-                over = true;
+                if mine {
+                    let end = || Cutoff::after(Arc::clone(clock), OFFER_TIME).alarm();
+                    if patience.get_or_insert_with(end).poll(cx).is_ready() {
+                        over = true;
+                        continue;
+                    }
+                    own.leave_open();
+                } else {
+                    own.attend(home, clock);
+                }
+                return Poll::Pending;
             }
         })
         .await
@@ -430,15 +515,15 @@ impl Pool {
     /// speaks, but only if it came into the pool after `after`. With the time at
     /// which a connection was lost ([`session::Loss::retired`]) that leaves out all
     /// that have been idle since before then and can be as dead. Zero takes any.
-    pub async fn checkout<'a>(
-        &'a self,
-        key: &'a Arc<url::Origin>,
+    pub async fn checkout(
+        self: &Arc<Self>,
+        key: &Arc<url::Origin>,
         preferred: Protocol,
         partition: RoutePartition,
-        home: &'a Home,
+        home: &Home,
         after: u64,
         deadline: &Cutoff,
-    ) -> Result<Checkout<'a>> {
+    ) -> Result<Checkout> {
         let timeout = || Error::timeout(ConnectStage::Pool, deadline.end());
         // The clock is the caller's own code, so it is not asked with the
         // lock held.
@@ -455,82 +540,32 @@ impl Pool {
         if evicted {
             straumr_diagnostics::report!(straumr_diagnostics::Event::HttpOriginEvicted);
         }
-        let checkout = match entered? {
-            Entered::Ahead(checkout) => checkout,
-            // The waiter stays until this has looked for a place for the last time:
-            // the gate can open as one comes free.
-            Entered::Behind(gate, guard, route, waiter) => {
-                enum Ready {
-                    Dial(Guard),
-                    Place(Reservation),
-                }
-                let wait = futures_lite::future::or(
-                    // The gate wakes in the middle of its own bookkeeping, from the task of
-                    // another caller.
-                    async { Ok(Ready::Dial(quietly(gate.lock_arc()).await)) },
-                    async {
-                        let clock = deadline.clock().as_ref();
-                        let place = self.available(key, &route, &waiter, clock).await;
-                        Ok(Ready::Place(place))
-                    },
-                );
-                let ready = match guard {
-                    Some(guard) => Ready::Dial(guard),
-                    None => deadline.race(wait, timeout()).await?,
-                };
-                let guard = match ready {
-                    Ready::Dial(guard) => guard,
-                    Ready::Place(place) => return Ok(Checkout::Reused(place)),
-                };
-                let now = deadline.clock().now();
-                if let Some(error) = guard.clone() {
-                    drop(guard);
-                    // As in `enter`: that dial may not be needed any more. Nothing
-                    // pins the origin behind a failed gate, so it can be gone.
-                    let reused = self
-                        .lock()
-                        .get(key)
-                        .and_then(|o| o.reserve(&route, now, Claim::Any));
-                    if let Some(reservation) = reused {
-                        return Ok(Checkout::Reused(reservation));
-                    }
-                    straumr_diagnostics::report!(straumr_diagnostics::Event::HttpDialFailureReused);
-                    return Err(error);
-                }
-                let clock = deadline.clock();
-                let dial = self.place_or_dial(key, &route, home, guard, &waiter, clock);
-                deadline.race(dial, timeout()).await?
+        match entered? {
+            Entered::Ahead(checkout) => Ok(checkout),
+            Entered::Behind(route, spot, waiter) => {
+                let admit = self.admit(key, &route, home, spot, waiter, deadline.clock());
+                deadline.race(admit, timeout()).await
             }
-        };
-        if let Checkout::Dial(ticket) = &checkout
-            && !ticket.slot.granted()
-        {
-            let granted = async {
-                ticket.slot.wait().await;
-                Ok(())
-            };
-            deadline.race(granted, timeout()).await?;
         }
-        Ok(checkout)
     }
 
     /// The slot of a dial may still have to be waited for.
     ///
-    /// `origins` comes after `guard`, to be dropped before it: letting go of
-    /// the gate wakes a caller, whose waker can run any code.
-    fn take<'a>(
-        &'a self,
-        key: &'a Arc<url::Origin>,
-        route: Wanted,
-        home: &'a Home,
-        guard: Option<Guard>,
+    /// `origins` comes after `spot`, to be dropped before it: letting go of
+    /// the turn wakes a caller, whose waker can run any code. Whoever waited for places has
+    /// resigned from that before, so no offer to it is left to hide one from that caller.
+    fn take(
+        self: &Arc<Self>,
+        key: &Arc<url::Origin>,
+        route: &Wanted,
+        home: &Home,
+        spot: Option<Spot>,
         now: Instant,
         mut origins: MutexGuard<'_, Origins>,
-    ) -> Result<Checkout<'a>> {
+    ) -> Result<Checkout> {
         let origin = origins.get_mut(key).ok_or_else(|| Error::invariant())?;
-        let fell_back = origin.fell_back(&route);
         origin.prune();
-        if let Some(reservation) = origin.reserve(&route, now, Claim::Any) {
+        if let Some(reservation) = origin.reserve(route, now, Claim::Any) {
             return Ok(Checkout::Reused(reservation));
         }
         if origin.connections.len() + origin.dialing() >= self.max_connections_per_host
@@ -554,15 +589,13 @@ impl Pool {
         };
         drop(origins);
         let ticket = DialTicket {
-            pool: self,
-            key,
-            route: route.key,
-            home,
+            pool: Arc::clone(self),
+            key: Arc::clone(key),
+            route: route.key.clone(),
+            home: home.clone(),
             pending,
             slot,
-            // Whoever waited to share a connection learns that there is none to
-            // share. All of them go on at once and not one dial after the other.
-            gate: guard.filter(|_| !fell_back),
+            spot,
         };
         Ok(Checkout::Dial(ticket))
     }
@@ -583,6 +616,14 @@ mod tests {
     }
     fn home() -> Home {
         Home::current(Driver::Tokio).unwrap()
+    }
+    /// With the slot too, which the dial would wait for.
+    async fn granted(checkout: impl Future<Output = Result<Checkout>>) -> Result<Checkout> {
+        let checkout = checkout.await?;
+        if let Checkout::Dial(ticket) = &checkout {
+            ticket.slot().await;
+        }
+        Ok(checkout)
     }
     fn deadline() -> Cutoff {
         Cutoff::after(Driver::Tokio.clock(), Duration::from_secs(1))
@@ -905,6 +946,40 @@ mod tests {
         drop((dials, held));
     }
 
+    /// The first of them is not polled, and the turn is not needed any more.
+    #[tokio::test(start_paused = true)]
+    async fn after_an_http1_fallback_nobody_waits_for_a_turn() {
+        let cfg = Config::default();
+        let pool = Pool::new(&cfg);
+        let a = key("a.test");
+        let home = home();
+        let end = deadline();
+        let checkout = || Box::pin(pool.checkout(&a, Protocol::Http2, Shared, &home, 0, &end));
+        let Checkout::Dial(first) = checkout().await.unwrap() else {
+            panic!()
+        };
+        let mut parked = checkout();
+        assert!(poll_once(&mut parked).await.is_none());
+        let waiter = tokio::spawn({
+            let (pool, a, home, end) =
+                (Arc::clone(&pool), Arc::clone(&a), home.clone(), end.clone());
+            async move {
+                pool.checkout(&a, Protocol::Http2, Shared, &home, 0, &end)
+                    .await
+            }
+        });
+        tokio::task::yield_now().await;
+        let transport =
+            Transport::origin(futures_lite::io::Cursor::new(Vec::new()), Protocol::Http1);
+        let begun = tokio::time::Instant::now();
+        let _held = first
+            .connected(transport, &settings(&cfg), end.clock())
+            .unwrap();
+        let dial = waiter.await.unwrap();
+        assert!(matches!(dial, Ok(Checkout::Dial(_))));
+        assert_eq!(begun.elapsed(), Duration::ZERO);
+    }
+
     /// It is offered nothing then, and no pump arms a timer for an offer that nobody
     /// needs. The pump can run on another thread, during the checkout.
     #[tokio::test]
@@ -983,7 +1058,7 @@ mod tests {
                 ..Config::default()
             };
             cfg.limits.h2_streams = 2;
-            let pool = Arc::new(Pool::new(&cfg));
+            let pool = Pool::new(&cfg);
             let a = key("a.test");
             let home = home();
             let end = Cutoff::after(Driver::Tokio.clock(), Duration::MAX);
@@ -1027,6 +1102,7 @@ mod tests {
                             .await;
                         let place = match place.unwrap() {
                             Checkout::Reused(place) => place,
+                            Checkout::Dialed(..) => panic!("nobody left one"),
                             Checkout::Dial(ticket) => {
                                 assert!(given_up);
                                 tokio::time::sleep(Duration::from_millis(3)).await;
@@ -1424,8 +1500,14 @@ mod tests {
             let connected = ticket.connected(transport, &settings(&cfg), end.clock());
             drop(connected.unwrap());
         });
-        let mut other =
-            std::pin::pin!(pool.checkout(&a, Protocol::Http1, Shared, &there, 0, &late));
+        let mut other = std::pin::pin!(granted(pool.checkout(
+            &a,
+            Protocol::Http1,
+            Shared,
+            &there,
+            0,
+            &late
+        )));
         two.block_on(async {
             // Not reused. It was evicted, and its slot is not back yet.
             assert!(poll_once(&mut other).await.is_none());
@@ -1461,8 +1543,14 @@ mod tests {
                 Transport::origin(futures_lite::io::Cursor::new(Vec::new()), Protocol::Http1);
             let connected = ticket.connected(transport, &settings(&cfg), end.clock());
             drop(connected.unwrap());
-            let mut first =
-                std::pin::pin!(pool.checkout(&b, Protocol::Http1, Shared, &home, 0, &end));
+            let mut first = std::pin::pin!(granted(pool.checkout(
+                &b,
+                Protocol::Http1,
+                Shared,
+                &home,
+                0,
+                &end
+            )));
             assert!(poll_once(&mut first).await.is_none());
             for gone in [false, true] {
                 if gone {
@@ -1510,7 +1598,14 @@ mod tests {
             Transport::origin(futures_lite::io::Cursor::new(Vec::new()), Protocol::Http2);
         let connected = ticket.connected(transport, &settings(&cfg), end.clock());
         drop(connected.unwrap());
-        let mut first = Box::pin(pool.checkout(&b, Protocol::Http2, Shared, &home, 0, &end));
+        let mut first = Box::pin(granted(pool.checkout(
+            &b,
+            Protocol::Http2,
+            Shared,
+            &home,
+            0,
+            &end,
+        )));
         assert!(poll_once(&mut first).await.is_none(), "waits for the slot");
         let behind = Arc::new(Behind {
             slots: Arc::clone(&pool.slots),
@@ -1617,7 +1712,7 @@ mod tests {
             let mut cfg = Config::default();
             cfg.limits.origins = 1;
             cfg.limits.connections = 1;
-            let pool = Arc::new(Pool::new(&cfg));
+            let pool = Pool::new(&cfg);
             let late = |key, open| Late {
                 pool: Arc::clone(&pool),
                 key,

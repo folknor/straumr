@@ -1,5 +1,7 @@
 #[cfg(test)]
 mod defaults;
+mod dial;
+mod gate;
 mod policy;
 use straumr_http_core::{self as h1, h2};
 mod pool;
@@ -10,6 +12,7 @@ use crate::{
     body::Reader,
     session::{self, Claim, Entry, Home, Reservation, Slot, Slots, Waiter, Waiting},
 };
+use dial::{Dialed, Dialing};
 #[cfg(feature = "blocking")]
 use futures_lite::future::block_on;
 use futures_lite::{AsyncRead, AsyncReadExt};
@@ -21,7 +24,10 @@ use std::{
     net::SocketAddr,
     num::NonZeroUsize,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::SeqCst},
+    },
     task::{Context, Poll},
 };
 use straumr_time::Alarm;
@@ -212,6 +218,10 @@ pub struct Config {
     /// that is an invalid setting.
     /// Default: empty.
     pub addresses: HashMap<String, SocketAddr>,
+    /// Its future is polled by the request that needs the connection. If that is not
+    /// polled itself while others wait for the dial, a task on the same Tokio runtime does
+    /// it, so do not count on task-local values. If it panics there, the panic goes on in
+    /// that request.
     /// Default: direct.
     pub connector: Arc<dyn Connector>,
     /// Looks up every name that is dialled from here, whichever connector there is: that
@@ -450,6 +460,17 @@ struct Connecting {
     /// What the request does as long as it has no connection. Kept here, so that
     /// a deadline that ends all of it from outside can say what it ended.
     stage: Option<ConnectStage>,
+    /// Of the last dial, which can go on while the request is not polled.
+    connects: Arc<AtomicBool>,
+}
+
+impl Connecting {
+    fn stage(&self) -> Option<ConnectStage> {
+        match self.stage {
+            Some(ConnectStage::Pool) if self.connects.load(SeqCst) => Some(ConnectStage::Connector),
+            stage => stage,
+        }
+    }
 }
 
 impl Hop {
@@ -550,7 +571,7 @@ impl Client {
     fn new(cfg: Config, driver: Driver) -> Result<Self> {
         let cfg = Settings::new(cfg)?;
         Ok(Self {
-            pool: Arc::new(Pool::new(&cfg)),
+            pool: Pool::new(&cfg),
             cfg: Arc::new(cfg),
             driver,
         })
@@ -569,7 +590,6 @@ impl Client {
     ) -> Result<(Reservation, bool)> {
         let cfg = &self.cfg;
         let origin = Arc::clone(&call.hop.origin);
-        call.stage = Some(ConnectStage::Pool);
         let deadline = total.within(cfg.connect_timeout);
         let url = host.url();
         let partition =
@@ -579,48 +599,61 @@ impl Client {
                 RoutePartition::Shared
             };
         let preferred = cfg.protocol.preferred(host.scheme());
-        let checkout = self
-            .pool
-            .checkout(&origin, preferred, partition, home, after, &deadline);
-        let ticket = match in_time(total, &deadline, checkout.await)? {
-            Checkout::Reused(r) => {
-                call.stage = None;
-                return Ok((r, true));
+        // Once more if the dial was ended for this caller while nobody polled it.
+        let (stream, ticket) = loop {
+            call.stage = Some(ConnectStage::Pool);
+            let checkout = self.pool.checkout(
+                &origin,
+                preferred,
+                partition.clone(),
+                home,
+                after,
+                &deadline,
+            );
+            let ticket = match in_time(total, &deadline, checkout.await)? {
+                Checkout::Reused(r) => {
+                    call.stage = None;
+                    return Ok((r, true));
+                }
+                Checkout::Dialed(stream, ticket) => break (stream, ticket),
+                Checkout::Dial(ticket) => ticket,
+            };
+            let (address, loopback) = match route {
+                Route::Configured(addr) => (addr, false),
+                Route::Loopback(addr) => (addr, true),
+            };
+            let target = Target {
+                origin: host.clone(),
+                deadline: deadline.clone(),
+                address,
+                preferred_protocol: preferred,
+                options: DialOptions {
+                    resolver: cfg.resolver.clone(),
+                    dns: cfg.limits.dns.clone(),
+                    attempt_delay: cfg.limits.attempt_delay,
+                    keepalive: cfg.tcp_keepalive,
+                },
+                driver: self.driver,
+                requirement: RouteRequirement::Any,
+            };
+            let connector = Arc::clone(cfg);
+            let work = async move {
+                let connector: &dyn Connector = if loopback {
+                    &Tcp
+                } else {
+                    connector.connector.as_ref()
+                };
+                target.connect(connector).await
+            };
+            let mut dialing = Dialing::new(ticket, &deadline, work);
+            call.connects = dialing.connects();
+            let dialed = std::future::poll_fn(|cx| dialing.poll(cx));
+            match in_time(total, &deadline, dialed.await)? {
+                Dialed::Here(stream, ticket) => break (stream, ticket),
+                Dialed::Elsewhere => call.connects = Arc::default(),
             }
-            Checkout::Dial(ticket) => ticket,
         };
-        let target = Target {
-            origin: host.clone(),
-            deadline: deadline.clone(),
-            address: match route {
-                Route::Configured(addr) | Route::Loopback(addr) => addr,
-            },
-            preferred_protocol: preferred,
-            options: DialOptions {
-                resolver: cfg.resolver.clone(),
-                dns: cfg.limits.dns.clone(),
-                attempt_delay: cfg.limits.attempt_delay,
-                keepalive: cfg.tcp_keepalive,
-            },
-            driver: self.driver,
-            requirement: RouteRequirement::Any,
-        };
-        let connector: &dyn Connector = match route {
-            Route::Loopback(_) => &Tcp,
-            Route::Configured(_) => cfg.connector.as_ref(),
-        };
-        call.stage = Some(ConnectStage::Connector);
-        let transport = home.run(target.connect(connector)).await;
-        let stream = match transport {
-            Ok(stream) => in_time(total, &deadline, Ok(stream))?,
-            Err(e) => {
-                // Before it is made this request's own, and before the clock is
-                // read: this can wake others and drop what is not ours.
-                ticket.failed(e.clone());
-                return in_time(total, &deadline, Err(e));
-            }
-        };
-        call.stage = Some(ConnectStage::Pool);
+        call.connects = Arc::default();
         // If this took too long, the connection is there for another request.
         let connected = ticket.connected(stream, cfg, total.clock());
         let reservation = in_time(total, &deadline, connected)?;
@@ -664,6 +697,7 @@ impl Client {
                 lost: Vec::new(),
             },
             stage: None,
+            connects: Arc::default(),
         };
         let timeout = req.timeout.unwrap_or(self.cfg.total_timeout);
         let total = match outer {
@@ -680,7 +714,7 @@ impl Client {
             )
             .await;
         within_total(&total, result)
-            .map_err(|error| call.hop.failure(error.timed_out_in(call.stage)))
+            .map_err(|error| call.hop.failure(error.timed_out_in(call.stage())))
     }
     async fn follow(
         &self,
