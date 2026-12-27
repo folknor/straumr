@@ -384,7 +384,10 @@ connection: it takes no more requests, finishes those it has and says so once
 (`Http2Error::ResetsSpent`), beside what is told of each request.
 
 Whatever ends a connection or a stream under a body that is still read is told to the
-reader as well, and it is the same error (`Failed::shared`). An HTTP/2 upload that had
+reader as well, and it is the same error (`Failed::shared`). The exception is a fault of this
+server's own that has it lose track of the upload: the reader gets `BodyError::Invariant`. If that
+fault ends the exchange, and no panic comes first, the listener hears of it as `Internal` and the
+workers of the reply get the underlying error. An HTTP/2 upload that had
 arrived in full has not failed then. If the work on its request goes on, the rest of it can
 still be read. If there is no room to keep that, a reset is what a read of it finds, and only a read of it makes this a failed upload: a
 handler that never asks for it has none. If the work is dropped, the rest goes too, and a synchronous reader

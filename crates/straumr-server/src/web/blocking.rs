@@ -1127,10 +1127,12 @@ impl Wire for Direct<'_> {
         let upload = lease.recall().expect("lent above");
         self.link = Some(upload.link);
         *c = upload.conn;
-        match upload.broken {
+        let ended = match upload.broken {
             Some(failed) => Err(failed),
             None => reply,
-        }
+        };
+        // Only now is it what ends the exchange, and `work` has yet to go.
+        ended.map_err(|failed| failed.shared(|lost| state.end(lost)))
     }
     fn takes(&self, upgrade: &Upgrade) -> bool {
         matches!(upgrade, Upgrade::Takeover(_) | Upgrade::Session(_))
@@ -1273,7 +1275,7 @@ struct Upload {
     ended: bool,
     /// What the parser has not delivered yet of a body with a length.
     left: Option<u64>,
-    /// The transport failed, so there is nobody to answer.
+    /// The transport failed, or this server lost track, so there is no answer.
     broken: Option<Failed>,
 }
 impl Upload {
@@ -1284,11 +1286,11 @@ impl Upload {
     fn lost(&mut self, phase: Phase, error: io::Error) {
         self.broken = Some(self.state.lose_wire(phase, error));
     }
-    /// It cannot be told any more what the parser has seen.
-    fn astray(&mut self, how: &'static str) {
-        self.state.lose(BodyError::Invariant);
-        let failed = Failed::internal(io::Error::other(how));
-        self.broken = Some(failed.at(Phase::Body));
+    /// It cannot be told any more what the parser has seen. The connection ends
+    /// over that, unless the application panics first.
+    fn astray(&mut self, failed: Failed) {
+        self.state.lose_track();
+        self.broken = Some(failed);
     }
     /// None if the peer has to be waited for, which [`wait`](Self::wait) does,
     /// here or elsewhere.
@@ -1356,7 +1358,11 @@ impl Upload {
                     let Some(sent) = self.state.interim(&mut self.pump, &mut self.conn) else {
                         return;
                     };
-                    if let Err(e) = sent.and_then(|out| self.link.write(&out, d)) {
+                    let out = match sent {
+                        Ok(out) => out,
+                        Err(failed) => return self.astray(failed.at(Phase::Continue)),
+                    };
+                    if let Err(e) = self.link.write(&out, d) {
                         self.lost(Phase::Continue, e);
                     } else {
                         continue;
@@ -1371,7 +1377,8 @@ impl Upload {
     fn receive(&mut self, start: Instant, end: Deadline, limit: crate::UploadLimit) {
         let buf = self.conn.read_buf();
         if buf.is_empty() {
-            return self.astray("parser input full");
+            let full = Failed::internal(io::Error::other("parser input full"));
+            return self.astray(full.at(Phase::Body));
         }
         let result = {
             let given_up = std::cell::Cell::new(false);
@@ -1425,7 +1432,8 @@ impl Lent {
         // so nothing that follows them can be trusted.
         self.upload.clear_poison();
         if let Some(upload) = &mut *upload {
-            upload.astray("a read of the upload panicked");
+            let panicked = io::Error::other("a read of the upload panicked");
+            upload.astray(Failed::internal(panicked).at(Phase::Body));
         }
         upload
     }
@@ -1836,6 +1844,89 @@ mod tests {
         assert_eq!(error.cause, crate::FailureCause::Application);
         let refused = InvalidSetting::of(&error.error);
         assert_eq!(refused, Some(InvalidSetting::RequestTimeoutWithoutTokio));
+    }
+
+    /// The engine refuses to ask for the body, by a fault of this server's own. That is
+    /// nothing the connection said, and everybody hears so, unless the exchange ends by
+    /// a panic.
+    #[test]
+    fn a_refused_interim_response_is_not_the_connections_failure() {
+        use crate::{BodyFraming, BodyLimit, FailureCause, FinalStatus, Method, Response};
+        for panics in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let limit = Duration::from_secs(5);
+            let _peer = straumr_test_support::Peer::connect(listener.local_addr().unwrap(), limit);
+            let (socket, _) = listener.accept().unwrap();
+            socket.set_nonblocking(true).unwrap();
+            let cfg = Config::default();
+            let link = Socket {
+                stream: Transport::Plain(endpoint::Endpoint::Tcp(
+                    Arc::new(socket),
+                    Security::Plain,
+                )),
+                io: crate::blocking::transport::Conn::new(
+                    cfg.transport.clone(),
+                    Instant::now(),
+                    None,
+                    super::super::Whose::default(),
+                ),
+                silence: cfg.silence,
+                heartbeat: None,
+                on_disconnect: cfg.on_disconnect,
+                ahead: Ahead::default(),
+            };
+            let mut app = App::default();
+            let (tx, heard) = std::sync::mpsc::channel();
+            app.route(Method::POST, "/", BodyLimit(1), move |req| {
+                let read = req.body.blocking().read(&mut [0]).unwrap_err();
+                tx.send(matches!(BodyError::of(&read), Some(BodyError::Invariant)))
+                    .unwrap();
+                assert!(!panics, "on purpose");
+                async { Response::new(FinalStatus::OK) }
+            });
+            let mut req = Request::build(Method::POST, "/")
+                .header("host", "a")
+                .header("expect", "100-continue")
+                .body("x")
+                .unwrap();
+            let state = Arc::new(UploadState::wire(
+                BodyFraming::Length(1),
+                Deadline::NEVER,
+                cfg.transport.clocks.clock(),
+            ));
+            req.info = ContextInfo::default();
+            // The application has it on another thread.
+            let (reading, writing) = crate::exchange::Reading::new(Some(Arc::clone(&state)));
+            let cell = ParkCell::default();
+            let mut wire = Direct {
+                link: Some(link),
+                cell: &cell,
+            };
+            // It has seen no head, so there is nothing to go on with.
+            let mut conn = ServerConn::new();
+            let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let exchange = wire.exchange(&mut conn, &app, &cfg, req, state);
+                futures_lite::future::block_on(exchange).map(drop)
+            }));
+            assert_eq!(heard.try_iter().collect::<Vec<_>>(), [true]);
+            drop(reading);
+            let told = writing.error();
+            assert!(BodyError::of(&told).is_none(), "{told:?}");
+            match ended {
+                Ok(ended) => {
+                    let failed = ended.unwrap_err();
+                    assert!(!panics);
+                    assert_eq!(failed.cause, FailureCause::Internal);
+                    assert_eq!(failed.phase, Some(Phase::Continue));
+                    assert_eq!(told.kind(), ErrorKind::Other);
+                }
+                Err(payload) => {
+                    assert!(panics);
+                    assert_eq!(payload.downcast_ref(), Some(&"on purpose"));
+                    assert_eq!(told.kind(), ErrorKind::BrokenPipe);
+                }
+            }
+        }
     }
 
     fn lent() -> Arc<Lent> {

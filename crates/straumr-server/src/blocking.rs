@@ -384,23 +384,13 @@ impl Driver {
                 Ok(UploadStep::Read(d, limit)) => {
                     if let Err(e) = self.receive(stream, conn, d, usize::MAX) {
                         self.io.remaining()?;
-                        // A phase deadline can still get a final response.
-                        let error = e.error;
-                        // A system timeout may have killed the socket. EOF
-                        // alone still permits a response on the write half.
-                        let kind = crate::time::said(&error).kind();
-                        if !crate::exchange::phase_timeout(&error)
-                            && (crate::failure::is_gone(kind) || kind == io::ErrorKind::TimedOut)
-                        {
-                            return Err(Failed::new(crate::FailureCause::wire(&error), error));
-                        }
-                        return Ok(Err(BodyError::read(error, limit)));
+                        return cut_off(e, limit).map(Err);
                     }
                 }
                 Ok(UploadStep::Continue(d)) => {
                     self.io.phase(Phase::Continue);
                     // A partial interim response forbids any final response.
-                    let interim = pump.interim(conn).map_err(Failed::internal)?;
+                    let interim = pump.interim(conn)?;
                     let sent = self.io.output(stream, d, &[&interim]);
                     sent.map_err(Failed::wire)?;
                     self.io.phase(Phase::Body);
@@ -615,6 +605,37 @@ impl Driver {
             }
         }
     }
+}
+
+/// What the application hears of an upload whose `receive` failed, or the failure if
+/// that ends the connection.
+fn cut_off(failed: Failed, limit: UploadLimit) -> Result<BodyError, Failed> {
+    // This server's own fault is nothing that the client did to its upload.
+    if failed.cause == crate::FailureCause::Internal {
+        return Err(failed);
+    }
+    // A phase deadline can still get a final response. A system timeout may have
+    // killed the socket. EOF alone still permits a response on the write half.
+    let kind = crate::time::said(&failed.error).kind();
+    if !crate::exchange::phase_timeout(&failed.error)
+        && (crate::failure::is_gone(kind) || kind == io::ErrorKind::TimedOut)
+    {
+        return Err(failed);
+    }
+    Ok(BodyError::read(failed.error, limit))
+}
+
+#[test]
+fn only_what_the_connection_said_is_a_failure_of_the_upload() {
+    let cut = |failed| cut_off(failed, UploadLimit::Total);
+    let own = cut(Failed::internal(io::Error::other("no space"))).unwrap_err();
+    assert_eq!(own.cause, crate::FailureCause::Internal);
+    let gone = cut(Failed::wire(io::ErrorKind::ConnectionReset.into())).unwrap_err();
+    assert_eq!(gone.cause, crate::FailureCause::Transport);
+    let late = cut(Failed::wire(crate::time::expired()));
+    assert!(matches!(late, Ok(BodyError::Timeout(UploadLimit::Total))));
+    let other = cut(Failed::wire(io::Error::other("the stream's own")));
+    assert!(matches!(other, Ok(BodyError::Io(_))));
 }
 
 #[cfg(test)]

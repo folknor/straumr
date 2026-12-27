@@ -803,10 +803,9 @@ impl Upload {
         self.send.close();
     }
     fn astray(&self, failed: Failed) -> Failed {
-        // Give reply workers the original failure before lose records the
-        // connection loss shared with the body reader.
-        let failed = self.state.break_off(failed);
-        self.state.lose(BodyError::Invariant);
+        // This ends the exchange, whatever becomes of the reader.
+        let failed = failed.shared(|lost| self.state.end(lost));
+        self.state.lose_track();
         failed
     }
     /// Wait for `work` of the application's while the parser stands still.
@@ -843,7 +842,7 @@ impl Upload {
         let Some(interim) = self.state.interim(&mut self.pump, c) else {
             return Ok(false);
         };
-        let interim = interim.map_err(|e| self.astray(Failed::internal(e).at(Phase::Continue)))?;
+        let interim = interim.map_err(|failed| self.astray(failed.at(Phase::Continue)))?;
         let sent = w.write(&interim, d).await;
         sent.map_err(|e| self.state.lose_wire(Phase::Continue, e))?;
         Ok(true)
@@ -1737,7 +1736,9 @@ mod tests {
                 Deadline::NEVER,
                 &crate::clock::system(),
             );
-            let (mut upload, mut body) = Upload::new(&Config::default(), true, Arc::new(state));
+            let state = Arc::new(state);
+            let (reading, writing) = crate::exchange::Reading::new(Some(Arc::clone(&state)));
+            let (mut upload, mut body) = Upload::new(&Config::default(), true, Arc::clone(&state));
             let mut wire = Memory(&[], Vec::new(), Phase::Setup);
             let mut conn = ServerConn::new();
             let failed = if phase == Phase::Continue {
@@ -1754,6 +1755,13 @@ mod tests {
                 block_on(body.read(&mut [0])),
                 Err(BodyError::Invariant)
             ));
+            // The workers of the reply hear what the listener does, also one that comes late.
+            let (late, another) = crate::exchange::Reading::new(Some(state));
+            drop((reading, late));
+            for writing in [writing, another] {
+                assert!(BodyError::of(&writing.error()).is_none());
+                assert_eq!(writing.error().kind(), io::ErrorKind::Other);
+            }
         }
     }
 

@@ -660,9 +660,6 @@ impl UploadState {
         })
     }
     fn record(&self, failure: UploadFailure) -> BodyError {
-        if let UploadFailure::Connection(loss) = &failure {
-            self.end(loss);
-        }
         let mut flow = self.flow();
         flow.lost |= matches!(failure, UploadFailure::Connection(_));
         // Whoever has all of the body has lost nothing with the connection.
@@ -684,7 +681,15 @@ impl UploadState {
     }
     /// The same for a failure that nobody is left to be told of over there.
     pub fn lose(&self, failure: BodyError) {
+        self.end(&failure);
         let _told = self.record(UploadFailure::Connection(failure));
+    }
+    /// This server does not know any more what the parser has seen, by a fault of its
+    /// own. That is for the reader of the body. Whoever ends the exchange over it
+    /// says so to the workers of the reply, with [`end`](Self::end): it may
+    /// still end by a panic before that.
+    pub fn lose_track(&self) {
+        let _told = self.record(UploadFailure::Connection(BodyError::Invariant));
     }
     /// The connection failed with `error` while the body was wanted: the
     /// driver returns this, and who still reads the body is told as well.
@@ -829,7 +834,7 @@ impl UploadState {
         &self,
         pump: &mut UploadPump,
         conn: &mut ServerConn,
-    ) -> Option<io::Result<Vec<u8>>> {
+    ) -> Option<Result<Vec<u8>, Failed>> {
         let flow = self.flow();
         (!flow.closed).then(|| pump.interim(conn))
     }
@@ -915,11 +920,13 @@ impl UploadPump {
             }
         })
     }
-    /// The interim response, to be sent now. It is asked for no more.
-    pub fn interim(&mut self, conn: &mut ServerConn) -> io::Result<Vec<u8>> {
+    /// The interim response, to be sent now. It is asked for no more. That the engine
+    /// refuses it is no failure of the connection.
+    pub fn interim(&mut self, conn: &mut ServerConn) -> Result<Vec<u8>, Failed> {
         self.expect = false;
         let mut out = Vec::new();
-        conn.send_continue(&mut out).map_err(io::Error::other)?;
+        let made = conn.send_continue(&mut out);
+        made.map_err(|error| Failed::internal(io::Error::other(error)))?;
         Ok(out)
     }
     #[cfg(feature = "web")]
