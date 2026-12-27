@@ -53,38 +53,6 @@ family test that feeds both with one environment.
 
 Bench: N/A
 
-## EDGE-006 - The proxy crate's tunables have no single answer
-
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
-
-`tuning.rs` looks like it, and is not:
-
-- `Limits::default()` in `handshake.rs`: 16 KiB per head, 128 KiB in all, 6 login
-  requests, and 65,536 header fields inside `Limits::new`.
-- `HANDSHAKE_READ_SIZE` in `handshake.rs`.
-- The first step and the doubling of the login backoff: `Duration::from_secs(1 <<
-  doubts.min(63))` in `Permit::drop` (`logins.rs`). `LOGIN_BACKOFF` in `tuning.rs` is
-  its maximum only.
-- `PacTuning::default()` and `PacScriptTuning::default()` have their numbers inline, below the constants.
-- `Meter::POLL`, `FIRST`, `WIDEST` in `bypass.rs`; 300 in `parse_entry`.
-
-And `tuning.rs` holds things that are no tunables: `wall_now`, `answer`, `NoAnswer`.
-
-For whoever tunes from outside: `with_limits` and `Limits` appear in no document and
-not in the README. `with_socks_addresses` (4) is
-missing from the table in `docs/timeouts-and-errors.md` that its siblings are in. The
-process-wide capacities (16 lookups, 4 per resolver, 16 DNS workers, 64 script workers
-with 16 MiB of stack each, 16 helpers) can be neither changed nor found, though
-running into one is a public error (`ReaderCapacity`, `WorkerCapacity`,
-`LoginCapacity`).
-
-Enforce: a text rule like `tls-limits-owner` (`^(?:pub(?:\([a-z]+\))? )?const [A-Z_]+:
-(usize|u32|u64|Duration)` outside `tuning.rs`, with exceptions for wire constants), and
-for completeness the test that compares the guide's tables with the compiled settings
-(`crates/straumr-family-tests/tests/settings.rs`).
-
-Bench: N/A
-
 ## EDGE-011 - Fetching a script over HTTPS trusts what cannot be changed
 
 *From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
@@ -151,34 +119,6 @@ whether to forget a refused login or a script. They are asked under the lock of 
 which is what makes it sound, and the comments say so. A `Weak`, or a clone kept for a
 debug field, would silently change what is evicted. Noted, not urgent: a test pins the
 logins.
-
-Bench: N/A
-
-## EDGE-036 - What the proxy crate assumes about its host
-
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
-
-- **The BSDs have no WPAD domain.** `fqdn` reads `/proc/sys/kernel/hostname`, then
-  `/etc/hostname`. To my knowledge FreeBSD, NetBSD and OpenBSD normally have
-  neither. The result is "no name", so the search ends as "this network has no
-  script" and the lookup goes on to direct. The doc offers this for "other Unix systems".
-  `rustix::system::uname().nodename()` answers on all of them and in another UTS
-  namespace, without a file, a thread or a permit. `rustix` is in the workspace, though not
-  yet a dependency of this crate.
-- **The C.UTF-8 locale.** `command` in `system/process.rs` sets `LC_ALL=C.UTF-8`, and its comment says what
-  happens without that locale: GLib prints `?` for every letter outside ASCII, "a
-  password would be another one, and a `?` in a bypass list is a wildcard". A system
-  without it "gives that one", with no notice. A `?` in `ignore-hosts` or in the user or
-  password could be made an unreadable slot when it cannot be told from a replaced
-  letter, or the locale be checked once.
-- **Any `gsettings` or `nmcli` on `PATH`** is run. Documented. The absolute path is
-  resolved by each spawn anew.
-- **`/etc/xdg`** is the default for `XDG_CONFIG_DIRS`, as the specification has it.
-- **Documentation addresses** in `own_address`: a host with no default route tells the
-  script `127.0.0.1`, as browsers do.
-- **Windows services** see no Internet Options. Documented.
-- Nothing in this crate writes a file, in production or in its tests outside the shared
-  scratch directory.
 
 Bench: N/A
 
@@ -269,19 +209,13 @@ the two apart for a load (`LoadTimeout` and `Engine`). It takes a panic on the s
 
 Bench: N/A
 
-## EDGE-078 - A short wait after a login can count against a proxy given much longer next time
+## EDGE-079 - A logger can still wait on its own proxy settings read
 
-From reading. In `straumr-proxy/src/connector.rs` the reader divides the initial budget by the route count.
-`DownList::silent` in `down.rs` adds the actual silence to the class of that initial share. The class stays
-the same when a login takes most of a turn or an earlier route gives up early.
+Two reports can run before publication. In straumr-proxy, `aside.rs` and `pac/script.rs` start a
+`NamedThread`. On failure straumr-diagnostics reports `ThreadStartFailed` before returning.
+Also, `pac/script/cache/fetch.rs` follows redirects through straumr-http, which reports
+`HttpRedirect` before the script is available. A synchronous application logger that needs
+the same resolver can wait for the read that called it. Arrange delivery after publication
+and test reentry with a refused start and a redirected script under a hang guard.
 
-With two routes and two seconds, wait 900 ms for a login turn, then 150 ms for a proxy before the other
-route wins. Ten such attempts without an answer add up to 1.5 seconds in the one-second class. A proxy
-that answers in 200 ms can now go behind another even when it would have the full second. An answer
-clears the mark. This affects order only.
-
-The request budget is the intended basis for the classes. Clarify in "Failover between routes" in
-`docs/proxy-discovery.md` that the comparison of budgets gives no guarantee about the time actually
-available after local waits. Pin the distinction with a hand clock and check the order after recovery.
-
-Bench: PARTLY - `brokkr bench proxy-down` exercises silence but misses contention for the login.
+Bench: N/A

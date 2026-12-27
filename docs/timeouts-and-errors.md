@@ -173,7 +173,14 @@ opening:
 - On the **Tokio driver**, there is no background task: `recv` drives automatic
   Pongs, Close echoes, and `Keepalive` timers. Split the socket (`split`) so a
   slow send does not stall `recv`. The write timeout is judged by whichever half
-  finds no room.
+  finds no room. Both halves expose the limits and the state and counters through
+  the last completed poll. Sample `SendHalf::stats` while a receive waits to see
+  fragments and Pings even when no message finishes. Use `RecvHalf::reunite` for
+  access to the stream.
+- During a receive poll, `SendHalf` can accept one `Sink::start_send` item into
+  a buffer. The engine tries to queue it at the end of that poll. A Close starts
+  its deadline on successful queueing under the rules then in force. A refusal
+  reaches the next sending operation, even after reunion. Flush to check the result.
 
 ### `straumr-proxy`
 
@@ -182,6 +189,8 @@ opening:
 | `ProxyConnector::with_timeout` | 9 s | Whole connection attempt from route lookup to open stream. Bounded by any shorter HTTP/caller deadline. Each candidate route has an equal part of the remaining time before [the next begins beside it](proxy-discovery.md#failover-between-routes). Default is 1 s under `straumr-http`'s 10 s `connect_timeout` so proxy timeouts report themselves first. |
 | `ProxyConnector::with_down_ttl` | 300 s | How long a proxy that did not answer goes behind the other proxies of its group, for all targets or for one. [Proxy discovery](proxy-discovery.md#failover-between-routes) says when, and that it is still asked if another one refuses. |
 | `ProxyConnector::with_login_backoff` | 64 s | Maximum wait after password attempts that received no clear verdict. |
+| `ProxyConnector::with_limits` | 16384 bytes per head, 131072 bytes total, 6 requests | `Limits` for a [tunnel handshake](proxy-discovery.md#tunnels-http-forwarding-and-failover). Total reads include reconnections. Head and request counts apply to CONNECT, including the initial request. |
+| `ProxyConnector::with_socks_addresses` | 4 | Origin addresses actually tried with local DNS and SOCKS 5. A skipped family costs no attempts. |
 | `ProxyConnector::with_keepalive` | `Some(60 s)` | OS TCP keepalive idle time (overridden by `straumr-http`'s `tcp_keepalive` when used through `HttpConnector`). |
 | `ResolverBuilder::lookup_timeout` | 3 s | Time allowed for system proxy settings reads and PAC lookups, including script fetching and evaluation. |
 | `ResolverBuilder::refresh` | 60 s | How long to cache a successful read of system proxy settings. |
@@ -703,7 +712,7 @@ returns an earlier write error. It gives the local `role` and the `cause`. A buf
 that ends the connection is a warning. A refused send that leaves the connection usable gives
 no such event. `WsCloseTimeout` and `WsWriteTimeout` report separate deadlines, so a connection
 can have both a failure and a timeout while draining. The Tokio driver counts engine and policy
-events during a poll and delivers them after the outermost poll unlocks, in no guaranteed order.
+events during a poll and delivers them after the outermost poll returns the connection, in no guaranteed order.
 
 Some events say what no error does:
 

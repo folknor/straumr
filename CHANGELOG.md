@@ -6,6 +6,24 @@ breaking: raise the requirements on all straumr crates together.
 
 ## Unreleased
 
+- **straumr-tls** distinguishes local TLS failures from peer refusals.
+  **Breaking change** for error matching. Invalid exporter arguments now give
+  `Error::Exporter`, broken engine invariants give `Error::Internal`, and
+  `Error::RsaSigning` retains the RSA cause for signing failures that used to
+  give `HandshakeFailure`. The ureq connector treats these as local failures.
+  Wire alerts are unchanged.
+
+- **straumr-ws** runs Tokio stream and clock callbacks outside driver locks. Both
+  halves expose `stats`, `state` and `limits`. Use `RecvHalf::reunite` to recover
+  the socket. If a receive is polling, `SendHalf` can buffer one `Sink::start_send`
+  item until that poll ends. A refusal then reaches the next sending operation.
+  Flush to learn the outcome.
+
+- **straumr-proxy** uses `gethostname` for portable WPAD on FreeBSD, NetBSD,
+  OpenBSD and DragonFly BSD. Desktop helpers now get `CHARSET=UTF-8` even
+  with a pinned environment, so GLib can print non-ASCII settings when the
+  requested locale is missing.
+
 - **straumr-tls** caches certificate fields on inspection. An unsigned certificate can still
   be inspected. **Breaking changes** in `x509` follow.
   - Pass the `VerifiedRequest` returned by `verify_self_signed` by reference to

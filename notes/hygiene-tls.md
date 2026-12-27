@@ -127,10 +127,9 @@ relations, as `tls/limits.rs` does already.
 `x509/limits.rs` holds "fixed bounds for X.509 parsing and path verification". Elsewhere:
 
 - `sct::MAX_SCTS` (32);
-- 20 octets of a serial number, inline in `Certificate::read_serial` and twice more in rustdoc. The CRL reader and the OCSP reader
-  do not have the limit, and the rustdoc of `CertificateRevocationList::crl_number` says "up to 20 octets per the RFC", which nothing
-  checks;
-- 1 to 32 octets of an OCSP nonce, inline in both builders, and 16 for a random one (see TLS-013);
+- 20 octets of magnitude in `Tbs::serial`, versus 20 INTEGER contents octets including sign padding
+  for newly issued serials and list numbers. External CRL and OCSP serials can be wider;
+- OCSP nonces of 32 to 128 octets in requests and 1 to 128 in responses, 32 for a random one;
 - `STAPLE_MAX_AGE` in `tls/pki/revocation.rs`;
 - `Pbes2Params::MAX_SALT_LEN` and the iteration bounds, which are public and well placed.
 
@@ -144,7 +143,7 @@ or `straumr-crypto/src/der/`. Inline numbers escape it.
 *The answer to "what does this module limit or tune" is spread.*
 
 `docs/tls-trust.md`, "Path limits and search budgets", has about half of `VerifyLimits`: certificates, bytes, depth, signatures, expansions,
-closures and comparisons. It is a hand copy of `x509/limits.rs`, in step today, and nothing keeps it so. The other half is in no
+closures and comparisons. It is a hand copy of `x509/limits.rs`, checked by `scripts/check_tls_evidence.py` under `tls-evidence`. The other half is in no
 document I found: 64 extensions, 256 policy entries, 1,000 policy nodes, 8 attributes in an RDN. Nor are the 32 SCTs and the PBES2
 bounds, which are outside `limits.rs`. The missing ones are those that an operator meets as `LimitExceeded`, also without
 the number. Move: with TLS-012, `ParseLimit` can say it, and the table in `docs/tls-trust.md` gets the rest. Enforce: a unit test
@@ -324,36 +323,6 @@ Enforceable: by the type, since an error without a rule could not be made.
 
 Bench: N/A
 
-## TLS-070 - `HandshakeFailure` and `IllegalParameter` are also used for our own faults
-
-*From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-The error model has "a wrong setting is not the peer's fault". Against it:
-
-- **Our own signing failed**: `sign_rsa_pss`, `sign_rsa_tls12` and the ECDSA arm of `SigningKey::sign`
-  (`crypto/sign.rs`) give `HandshakeFailure`, sent as `handshake_failure`. `OwnSignatureInvalid`
-  sits in the next arm.
-- **Our own hello does not encode**: `try_encode`, `try_server_name`, `try_alpn_protocols`. All three
-  guard what `build` has already checked (`alpn_names`, `alpn_fits`) or what a parsed `DnsName`
-  cannot be.
-- **A state that cannot be**: `emit_hello_retry_request` and `process_client_hello` in `server.rs`
-  (four sites), and an unknown group in `Reserved::new`, `kex::tls13::server`, `client12.rs::ecdhe`
-  and `send_server_key_exchange`. Everywhere else the engines use `InappropriateState` for it.
-  `receive_key_update` uses `IllegalParameter` for missing traffic secrets, blaming the peer.
-- **Misuse of the exporter**: a reserved label or too much output is `IllegalParameter`, documented
-  as "the peer supplied ...".
-
-`Error::client_fault` has a comment that apologises for exactly these two double meanings, and
-classifies both as the peer's. So an internal fault reaches a user of the ureq connector as the
-server's.
-
-Move: `InappropriateState` or a new `Internal` for the first three, and a variant for the exporter's
-caller. Then drop the comment.
-
-Enforceable: after finding TLS-069, `HandshakeFailure` need not exist as a bare variant.
-
-Bench: N/A
-
 ## TLS-075 - The state of a handshake is spread over options that the state enum implies
 
 *From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
@@ -512,5 +481,22 @@ CA whose signer writes a bad encoding, learns less than we knew.
 
 Move: the reasons carry the `x509::Error` as their source, as `CertificateReason::Malformed` carries its own. Enforced by:
 a test with a malformed signature in a chain and in a response.
+
+Bench: N/A
+
+## TLS-115 - Loading an identity reads the same certificates repeatedly
+
+In `tls/shown.rs`, `ShownChain::of` runs `decode_checked` and then `Certificate::parse_der`
+on successful inputs. In `tls/identity.rs`, `checked` parses the leaf again. Reuse the checked
+fields while retaining the separate handling of unreadable links and leaf errors.
+Count strict reads for a valid multi-certificate identity. The cost is unmeasured.
+
+Bench: Compare identity construction with one and several certificates.
+
+## TLS-116 - A rejected ML-DSA public key is described as a signature failure
+
+In `x509/mod.rs`, both the docs and Display of `Error::MlDsa` mention only signatures.
+Reading a subject key one byte short yields this error with `InvalidKey` before any signature
+check. Cover keys in both places and pin the outer message and source on that input.
 
 Bench: N/A
