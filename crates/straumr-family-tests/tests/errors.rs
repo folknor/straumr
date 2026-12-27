@@ -73,6 +73,7 @@ fn every_public_error_can_be_sent_and_shared() {
     error::<straumr_server::Http2Error>();
     error::<straumr_server::blocking::BufferedFinalRequired>();
     error::<straumr_server::tls::IdentityError>();
+    error::<straumr_server::tls::ReplaceError>();
     error::<straumr_server::router::MountError>();
     error::<straumr_server::router::RouteError>();
     error::<straumr_server::web::NoPlace>();
@@ -278,6 +279,10 @@ fn debugs(make: &dyn Fn() -> io::Error) -> Vec<(&'static str, String)> {
         (
             "server place",
             Box::new(straumr_server::web::NoPlace::NoThread(shared())),
+        ),
+        (
+            "server configuration",
+            Box::new(straumr_server::tls::ReplaceError::Invalid(make())),
         ),
         (
             "signer",

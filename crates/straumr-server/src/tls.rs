@@ -2,7 +2,7 @@
 //!
 //! An [`Identity`] is a certificate chain and its key, loaded from PEM or DER
 //! or generated on the spot. An [`Acceptor`] serves it, and every clone of it
-//! sees a later [`Acceptor::set_identity`].
+//! sees a later [`Acceptor::set_identity`] or [`Acceptor::replace`].
 //!
 //! ```no_run
 //! use straumr_server::{BodyError, Response, blocking::{Config, Decision, Server}};
@@ -22,9 +22,9 @@
 //! and under the server's handshake timeout. Handlers find the negotiated
 //! [`Info`] in `blocking::Context::tls` or `web::ContextInfo::tls`.
 //!
-//! With [`Acceptor::new`] and [`Acceptor::private`] a web server answers ALPN with
+//! With the configuration of [`Acceptor::new`] and [`Acceptor::private`] a web server answers ALPN with
 //! `h2` if the client offers it, and else with `http/1.1`. With
-//! [`Acceptor::with_config`] the ALPN list of the configuration decides, and `h2` has
+//! [`Acceptor::with_config`] and [`Acceptor::replace`] the ALPN list of the configuration decides, and `h2` has
 //! to be in it. In any case `h2` is for TLS 1.3 alone, and for as long as
 //! `web::Config::http2` is there. The callback server speaks `http/1.1` only. A
 //! client that offers nothing the server can choose is refused, and one that does not
@@ -155,7 +155,7 @@ impl From<Identity> for tls::Identity {
     }
 }
 
-/// For [`ServerConfig::builder`] and [`Acceptor::with_config`], with nothing stapled.
+/// For [`ServerConfig::builder`] and [`Acceptor::set_identity`], with nothing stapled.
 impl From<Identity> for tls::ServerIdentity {
     fn from(identity: Identity) -> Self {
         identity.0.into()
@@ -342,11 +342,67 @@ impl Info {
 
 /// Starts TLS on accepted connections. Clones share one configuration.
 #[derive(Clone)]
-pub struct Acceptor(Arc<Shared>);
+pub struct Acceptor(Arc<Lock<Arc<Offers>>>);
 
-struct Shared {
-    writers: Lock<()>,
-    offers: Lock<Arc<Offers>>,
+/// What an [`Acceptor`] was serving at one moment, from [`Acceptor::snapshot`]. It keeps that
+/// configuration alive, with its keys.
+#[derive(Clone)]
+pub struct Snapshot(Arc<Offers>);
+
+impl Snapshot {
+    /// The configuration, to start a new one from with [`ServerConfig::to_builder`]. If it was
+    /// made with an empty ALPN list, that is `http/1.1` here, which is what an acceptor takes
+    /// it for.
+    pub fn config(&self) -> &ServerConfig {
+        &self.0.all
+    }
+}
+
+impl std::fmt::Debug for Snapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Snapshot").field(self.config()).finish()
+    }
+}
+
+/// Why [`Acceptor::replace`] changed nothing.
+#[non_exhaustive]
+pub enum ReplaceError {
+    /// The snapshot is not of what the acceptor serves now. It has been given a configuration
+    /// since, be it an equal one, or the snapshot is of another acceptor.
+    Changed,
+    /// The new configuration cannot be served, for the reason that
+    /// [`Acceptor::with_config`] would give.
+    Invalid(io::Error),
+}
+
+impl std::fmt::Debug for ReplaceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Changed => f.write_str("Changed"),
+            Self::Invalid(error) => f
+                .debug_tuple("Invalid")
+                .field(&crate::failure::shown(error))
+                .finish(),
+        }
+    }
+}
+
+impl std::fmt::Display for ReplaceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Changed => "the snapshot is not of what the acceptor serves now",
+            Self::Invalid(_) => "the acceptor cannot serve the new configuration",
+        })
+    }
+}
+
+impl Error for ReplaceError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Changed => None,
+            Self::Invalid(error) => Some(error),
+        }
+    }
 }
 
 /// One configuration for drivers of either kind.
@@ -394,33 +450,107 @@ impl Acceptor {
     /// whatever else the thread runs. Nobody here would sign by hand for a
     /// [`SigningKey::External`], so that is an error.
     pub fn with_config(config: &ServerConfig) -> io::Result<Self> {
-        Ok(Self(Arc::new(Shared {
-            writers: Lock::new(()),
-            offers: Lock::new(prepare(config)?),
-        })))
+        Ok(Self(Arc::new(Lock::new(prepare(config)?))))
     }
 
-    /// Swap the certificate. Handshakes that start later use it. Connections
-    /// and handshakes under way keep the old one. Whatever was stapled to the
-    /// old certificate goes with it. The policy stays, and one that does not let the new
-    /// identity sign is an error. On error nothing changes.
-    pub fn set_identity(&self, identity: Identity) -> io::Result<()> {
-        // Serialize rotations while handshakes keep using the current offers.
-        let _writer = self.0.writers.lock();
-        let current = self.offers();
-        let config = current.all.to_builder().identity(identity.0).build();
-        let next = prepare(&config.map_err(invalid)?)?;
-        *self.0.offers.lock() = next;
-        Ok(())
+    /// Replace the certificate, what signs for it and all that is stapled to it. Handshakes
+    /// that start later use the new ones. Connections and handshakes under way keep the old.
+    /// The policy and every other setting stay, also one that is
+    /// [replaced](Self::replace) at the same time. A policy that does not let the new
+    /// identity sign is an error, and on error this changes nothing.
+    ///
+    /// An [`Identity`] will do. A [`tls::Identity`] can have its key in a device, as in
+    /// [`with_config`](Self::with_config), and turns TLS 1.2 off if it has a
+    /// [`HandshakeSigner`](straumr_tls::tls::HandshakeSigner). A [`tls::ServerIdentity`] comes
+    /// with staples.
+    ///
+    /// It does not matter which identity is there before. So do not renew a staple with a changed
+    /// copy of an earlier identity: that would bring back an old certificate, or an old staple
+    /// beside the new one, if somebody has replaced it since. [`replace`](Self::replace) notices.
+    pub fn set_identity(&self, identity: impl Into<tls::ServerIdentity>) -> io::Result<()> {
+        let identity = identity.into();
+        self.change(|config| config.to_builder().identity(identity.clone()).build())
+    }
+
+    /// What is served now, to change it with [`replace`](Self::replace).
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot(self.offers())
+    }
+
+    /// Serve `config` from now on, if nothing has changed since the snapshot. This is for what
+    /// ages beside the certificate, such as a staple, or the CRLs and the roots that client
+    /// certificates are checked against, and for a new policy. `config` has to be as
+    /// [`with_config`](Self::with_config) wants it. As with
+    /// [`set_identity`](Self::set_identity), connections and handshakes under way keep what
+    /// they have: nobody is asked again, also if the new CRLs revoke a client's certificate. A
+    /// socket that was accepted and whose handshake has yet to start gets the new configuration.
+    ///
+    /// Take the snapshot before the work that depends on it. Nobody but the client checks that a
+    /// staple is for the certificate, so one that was asked for before a rotation must not be
+    /// installed after it:
+    ///
+    /// ```no_run
+    /// use straumr_server::tls::{Acceptor, straumr_tls::tls::CertChain};
+    /// fn renew(
+    ///     acceptor: &Acceptor,
+    ///     ask_the_ca: impl Fn(&CertChain) -> std::io::Result<Vec<u8>>,
+    /// ) -> Result<(), Box<dyn std::error::Error>> {
+    ///     let now = acceptor.snapshot();
+    ///     let own = now.config().identity().clone();
+    ///     let response = ask_the_ca(own.identity().chain())?;
+    ///     let own = own.stapled_ocsp_response(response)?;
+    ///     acceptor.replace(&now, &now.config().to_builder().identity(own).build()?)?;
+    ///     Ok(())
+    /// }
+    /// ```
+    ///
+    /// After [`ReplaceError::Changed`] start again from a new snapshot, and see whether what you
+    /// have still fits. The same `config` with a newer snapshot would undo what has changed. One
+    /// that cannot be served is [`ReplaceError::Invalid`], also if the snapshot is old.
+    pub fn replace(&self, since: &Snapshot, config: &ServerConfig) -> Result<(), ReplaceError> {
+        let next = prepare(config).map_err(ReplaceError::Invalid)?;
+        if self.publish(&since.0, next) {
+            Ok(())
+        } else {
+            Err(ReplaceError::Changed)
+        }
+    }
+
+    /// Goes on from whatever is there, and again if that is replaced meanwhile.
+    fn change(
+        &self,
+        change: impl Fn(&ServerConfig) -> Result<ServerConfig, tls::ConfigError>,
+    ) -> io::Result<()> {
+        loop {
+            let since = self.offers();
+            let next = prepare(&change(&since.all).map_err(invalid)?)?;
+            if self.publish(&since, next) {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Whether `since` was still there. `next` has to be new: one that was served before
+    /// would make an old snapshot count again.
+    ///
+    /// Signers and verifiers are the application's, and nothing of that is dropped under the
+    /// lock: `since` keeps what is replaced, and a parameter outlives the guard.
+    fn publish(&self, since: &Arc<Offers>, next: Arc<Offers>) -> bool {
+        let mut offers = self.0.lock();
+        let unchanged = Arc::ptr_eq(&offers, since);
+        if unchanged {
+            *offers = next;
+        }
+        unchanged
     }
 
     fn offers(&self) -> Arc<Offers> {
-        Arc::clone(&self.0.offers.lock())
+        Arc::clone(&self.0.lock())
     }
 
     /// For a driver that speaks HTTP/2 or does not.
     pub(crate) fn connection(&self, http2: bool) -> Connection {
-        // Building the connection must not hold up a swap.
+        // Building the connection must not hold up a change.
         let offers = self.offers();
         Connection::server(if http2 { &offers.all } else { &offers.http1 })
     }
@@ -467,7 +597,7 @@ impl Acceptor {
     }
 
     /// As [`accept_async`](Self::accept_async), and offer HTTP/2 too, unless the
-    /// acceptor was [made](Self::with_config) without. This is for
+    /// configuration served now is [without](Self::with_config). This is for
     /// `web::runtime::serve_connection`, which speaks what the client has chosen if
     /// it is told: put the [`Info`] into `ContextInfo::tls`, and leave `Config::http2`
     /// on. If that is off, a connection whose client has chosen HTTP/2 ends with an
@@ -588,7 +718,6 @@ mod tests {
 
     #[test]
     fn a_refused_identity_leaves_the_old_one() {
-        let generated = || Identity::self_signed(&["localhost"]).unwrap();
         let acceptor = Acceptor::private(generated()).unwrap();
         let before = acceptor.offers();
         let refused = Some(&tls::ConfigError::IdentityNotPermitted);
@@ -606,33 +735,154 @@ mod tests {
         Acceptor::new(p256()).unwrap();
     }
 
+    /// Does something when nobody holds it any more. It signs nothing.
+    struct Device<F: Fn() + Send + Sync>(F);
+    impl<F: Fn() + Send + Sync> Drop for Device<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+    impl<F: Fn() + Send + Sync> tls::HandshakeSigner for Device<F> {
+        fn schemes(&self) -> Vec<straumr_tls::signature_registry::SignatureScheme> {
+            vec![straumr_tls::signature_registry::SignatureScheme::ECDSA_SECP384R1_SHA384]
+        }
+        fn start_sign(
+            &self,
+            _: straumr_tls::signature_registry::SignatureScheme,
+            _: &[u8],
+            _: &dyn straumr_crypto::rng::EntropySource,
+        ) -> Result<Box<dyn tls::SignOp>, tls::Error> {
+            Err(tls::Error::InappropriateState)
+        }
+    }
+
+    fn generated() -> Identity {
+        Identity::self_signed(&["localhost"]).unwrap()
+    }
+
+    fn in_a_device(dropped: impl Fn() + Send + Sync + 'static) -> tls::Identity {
+        let chain = tls::Identity::from(generated()).chain().as_slice().to_vec();
+        tls::Identity::with_signer(chain, Arc::new(Device(dropped))).unwrap()
+    }
+
     /// Nobody is there to sign by hand. A device signs by itself.
     #[test]
     fn a_manual_key_is_refused() {
-        let identity = tls::Identity::from(Identity::self_signed(&["localhost"]).unwrap());
-        let chain = identity.chain().as_slice().to_vec();
-        struct Device;
-        impl tls::HandshakeSigner for Device {
-            fn schemes(&self) -> Vec<straumr_tls::signature_registry::SignatureScheme> {
-                vec![straumr_tls::signature_registry::SignatureScheme::ECDSA_SECP384R1_SHA384]
-            }
-            fn start_sign(
-                &self,
-                _: straumr_tls::signature_registry::SignatureScheme,
-                _: &[u8],
-                _: &dyn straumr_crypto::rng::EntropySource,
-            ) -> Result<Box<dyn tls::SignOp>, tls::Error> {
-                Err(tls::Error::InappropriateState)
-            }
-        }
-        let schemes = tls::HandshakeSigner::schemes(&Device);
-        let accept = |identity: tls::Identity| {
+        let device = in_a_device(|| {});
+        let chain = device.chain().as_slice().to_vec();
+        let schemes = tls::HandshakeSigner::schemes(&Device(|| {}));
+        let manual = tls::Identity::new(chain, SigningKey::External { schemes }).unwrap();
+        let config = |identity: tls::Identity| {
             let config = ServerConfig::builder(ServerPolicy::private(), identity);
-            Acceptor::with_config(&config.build().unwrap())
+            config.build().unwrap()
         };
-        let manual = tls::Identity::new(chain.clone(), SigningKey::External { schemes });
-        let error = accept(manual.unwrap()).err().unwrap();
-        assert_eq!(config_error(&error), Some(&tls::ConfigError::ManualSigner));
-        accept(tls::Identity::with_signer(chain, Arc::new(Device)).unwrap()).unwrap();
+        let refused = |error: io::Error| {
+            assert_eq!(config_error(&error), Some(&tls::ConfigError::ManualSigner));
+        };
+        refused(
+            Acceptor::with_config(&config(manual.clone()))
+                .err()
+                .unwrap(),
+        );
+        let acceptor = Acceptor::with_config(&config(device.clone())).unwrap();
+        let before = acceptor.snapshot();
+        refused(acceptor.set_identity(manual.clone()).unwrap_err());
+        match acceptor.replace(&before, &config(manual)).unwrap_err() {
+            ReplaceError::Invalid(error) => refused(error),
+            other => panic!("{other:?}"),
+        }
+        assert!(Arc::ptr_eq(&before.0, &acceptor.offers()));
+        acceptor.set_identity(generated()).unwrap();
+        acceptor.set_identity(device).unwrap();
+    }
+
+    fn named(acceptor: &Acceptor) -> tls::CertChain {
+        let now = acceptor.snapshot();
+        now.config().identity().identity().chain().clone()
+    }
+
+    /// Not even one that is served again in the end.
+    #[test]
+    fn a_snapshot_counts_until_the_next_change() {
+        let acceptor = Acceptor::new(generated()).unwrap();
+        let first = acceptor.snapshot();
+        // Nor does one that is refused make the others old.
+        let is_changed = |acceptor: &Acceptor, since: &Snapshot| {
+            let before = acceptor.offers();
+            let result = acceptor.replace(since, since.config());
+            assert!(matches!(result, Err(ReplaceError::Changed)));
+            assert!(Arc::ptr_eq(&before, &acceptor.offers()));
+        };
+        // The same configuration, and still somebody else.
+        let other = Acceptor::with_config(first.config()).unwrap();
+        is_changed(&other, &first);
+
+        acceptor.clone().replace(&first, first.config()).unwrap();
+        let second = acceptor.snapshot();
+        is_changed(&acceptor, &first);
+        acceptor.set_identity(generated()).unwrap();
+        is_changed(&acceptor, &second);
+
+        // What can never be served is told as that.
+        let before = acceptor.offers();
+        let odd = first.config().to_builder().alpn(vec![b"h2".to_vec()]);
+        let error = acceptor.replace(&first, &odd.build().unwrap()).unwrap_err();
+        let ReplaceError::Invalid(error) = error else {
+            panic!("{error:?}")
+        };
+        let missing = crate::InvalidSetting::Http11Missing;
+        assert_eq!(crate::InvalidSetting::of(&error), Some(missing));
+        assert!(Arc::ptr_eq(&before, &acceptor.offers()));
+    }
+
+    #[test]
+    fn a_new_identity_keeps_what_is_replaced_meanwhile() {
+        let acceptor = Acceptor::new(generated()).unwrap();
+        let new = tls::Identity::from(generated());
+        let tries = std::cell::Cell::new(0);
+        let change = acceptor.change(|config| {
+            tries.set(tries.get() + 1);
+            if tries.get() == 1 {
+                let now = acceptor.snapshot();
+                let http1 = now.config().to_builder().alpn(vec![]).build()?;
+                acceptor.replace(&now, &http1).unwrap();
+            }
+            config.to_builder().identity(new.clone()).build()
+        });
+        change.unwrap();
+        assert_eq!(tries.get(), 2);
+        assert_eq!(&named(&acceptor), new.chain());
+        let now = acceptor.snapshot();
+        assert_eq!(now.config().alpn_protocols(), [b"http/1.1"]);
+    }
+
+    /// Whatever its end does, handshakes do not wait for it.
+    #[test]
+    fn a_device_is_let_go_outside_the_lock() {
+        use std::sync::{OnceLock, mpsc};
+        for conditional in [false, true] {
+            let place = Arc::new(OnceLock::<Acceptor>::new());
+            let (said, free) = mpsc::channel();
+            let device = {
+                let place = Arc::clone(&place);
+                in_a_device(move || {
+                    let acceptor = place.get().unwrap();
+                    said.send(acceptor.0.try_lock().is_some()).unwrap();
+                })
+            };
+            let config = ServerConfig::builder(ServerPolicy::public(), device);
+            let acceptor = Acceptor::with_config(&config.build().unwrap()).unwrap();
+            place.set(acceptor.clone()).ok().unwrap();
+            if conditional {
+                let now = acceptor.snapshot();
+                let next = now.config().to_builder().identity(generated());
+                acceptor.replace(&now, &next.build().unwrap()).unwrap();
+                assert!(free.try_recv().is_err(), "the snapshot has it still");
+                drop(now);
+            } else {
+                acceptor.set_identity(generated()).unwrap();
+            }
+            assert_eq!(free.try_recv(), Ok(true));
+        }
     }
 }

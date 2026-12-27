@@ -119,7 +119,11 @@ const _: () = {
         error::<web::extract::PathError>();
     }
     #[cfg(feature = "tls")]
-    error::<tls::IdentityError>();
+    {
+        error::<tls::IdentityError>();
+        error::<tls::ReplaceError>();
+        assert::<tls::Snapshot>();
+    }
 };
 
 #[cfg(feature = "stub")]

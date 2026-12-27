@@ -937,6 +937,8 @@ fn known<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
         #[cfg(feature = "tls")]
         crate::tls::IdentityError,
         #[cfg(feature = "tls")]
+        crate::tls::ReplaceError,
+        #[cfg(feature = "tls")]
         crate::tls::Wrong,
         #[cfg(feature = "tls")]
         crate::tls::stream::WireTimeout,

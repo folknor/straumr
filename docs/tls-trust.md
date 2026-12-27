@@ -146,6 +146,8 @@ are enforced, on every platform (see
   `straumr_server::tls::Acceptor::with_config`. Handlers read verified client
   certificates from `request.info.tls` or `Context::tls()`. Without a certificate in
   `roots` it is `ConfigError::NoTrust`, also where clients may stay anonymous.
+  `Acceptor::replace` installs newer CRLs or other roots while the server runs. They count
+  for handshakes that start later: existing TLS connections are not checked again or closed.
 - **Opt-outs for testing or aliases:** `dangerously_accept_invalid_hostnames()`,
   called on a `Trust` from any source, skips only the
   hostname/IP check while keeping chain, validity, usage, revocation, and OS

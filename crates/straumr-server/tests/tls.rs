@@ -664,6 +664,17 @@ impl Drop for Signing {
 
 /// An acceptor whose key is in a device, and what its clients have to trust.
 fn with_device(signs: bool, descriptor: bool) -> (Acceptor, Identity, mpsc::Receiver<bool>) {
+    let (own, id, heard) = device(signs, descriptor);
+    let config = ServerConfig::builder(ServerPolicy::public(), own);
+    let acceptor = Acceptor::with_config(&config.build().unwrap()).unwrap();
+    (acceptor, id, heard)
+}
+
+/// An identity whose key is in a device, and what its clients have to trust.
+fn device(
+    signs: bool,
+    descriptor: bool,
+) -> (straumr_tls::tls::Identity, Identity, mpsc::Receiver<bool>) {
     use straumr_tls::x509::{Certificate, Time, Validity};
     let validity = Validity::new(
         Time::utc(2024, 1, 1, 0, 0, 0),
@@ -680,9 +691,7 @@ fn with_device(signs: bool, descriptor: bool) -> (Acceptor, Identity, mpsc::Rece
     };
     let chain = vec![leaf.to_der().to_vec()];
     let own = straumr_tls::tls::Identity::with_signer(chain, std::sync::Arc::new(device));
-    let config = ServerConfig::builder(ServerPolicy::public(), own.unwrap());
-    let acceptor = Acceptor::with_config(&config.build().unwrap()).unwrap();
-    (acceptor, id, heard)
+    (own.unwrap(), id, heard)
 }
 
 #[test]
@@ -759,6 +768,155 @@ fn swap_affects_only_later_handshakes() {
         ask(&mut open);
         assert!(connect(server.addr, trust(&old)).is_err());
         ask(&mut connect(server.addr, trust(&new)).unwrap());
+        server.finish();
+    }
+}
+
+fn signed_once(heard: &mpsc::Receiver<bool>) {
+    for asked in [true, false] {
+        assert_eq!(heard.recv_timeout(TIME), Ok(asked));
+    }
+}
+
+/// From a key in memory to one in a device, and to another device.
+#[test]
+fn a_device_takes_over_while_the_server_runs() {
+    for kind in ALL {
+        let mut old = identity();
+        let acceptor = Acceptor::new(old.clone()).unwrap();
+        let server = start(kind, acceptor.clone(), TIME, 8);
+        for _ in 0..2 {
+            let mut open = connect(server.addr, trust(&old)).unwrap();
+            ask(&mut open);
+            let (own, new, heard) = device(true, false);
+            acceptor.set_identity(own).unwrap();
+            ask(&mut open);
+            assert!(connect(server.addr, trust(&old)).is_err());
+            signed_once(&heard);
+            ask(&mut connect(server.addr, trust(&new)).unwrap());
+            signed_once(&heard);
+            old = new;
+        }
+        server.finish();
+    }
+}
+
+/// The key stays where it is, and so does the certificate.
+#[test]
+fn a_staple_is_renewed_under_the_same_device() {
+    use straumr_crypto::{
+        ec::{BoxedEcdsaPrivateKey, CurveId},
+        rng::OsRng,
+    };
+    use straumr_tls::x509::{CertSigner, Certificate, OcspResponseBuilder, Time};
+    // Nobody here checks who has signed the response.
+    let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P384, &mut OsRng).unwrap();
+    for kind in ALL {
+        let (acceptor, id, heard) = with_device(true, false);
+        let server = start(kind, acceptor.clone(), TIME, 8);
+        let stapled = || {
+            let trust = Trust::dangerously_accept_invalid_certificates();
+            let client = ClientConfig::builder(ClientPolicy::public(), trust);
+            let mut stream = connect(server.addr, client.server_name("localhost")).unwrap();
+            ask(&mut stream);
+            signed_once(&heard);
+            let shown = stream.connection();
+            assert_eq!(
+                shown.peer_certificates(),
+                Some(straumr_tls::tls::Identity::from(id.clone()).chain())
+            );
+            shown.peer_ocsp_response(0).map(<[u8]>::to_vec)
+        };
+        assert_eq!(stapled(), None);
+        for year in [2025, 2026] {
+            let now = acceptor.snapshot();
+            let own = now.config().identity().clone();
+            let leaf = Certificate::from_der(own.identity().chain().leaf().to_vec()).unwrap();
+            let from = Time::utc(year, 1, 1, 0, 0, 0);
+            let response = OcspResponseBuilder::good(&leaf, &leaf, from, None).unwrap();
+            let response = response.sign(&CertSigner::Ecdsa(&key)).unwrap();
+            let response = response.to_der().to_vec();
+            let own = own.stapled_ocsp_response(response.clone()).unwrap();
+            let next = now.config().to_builder().identity(own).build().unwrap();
+            acceptor.replace(&now, &next).unwrap();
+            assert_eq!(stapled(), Some(response), "{kind:?}");
+        }
+        server.finish();
+    }
+}
+
+/// Whoever is in stays in, and the server is who it was.
+#[test]
+fn new_crls_count_for_clients_that_come_later() {
+    use straumr_crypto::{
+        ec::{BoxedEcdsaPrivateKey, CurveId},
+        keys::AnyPublicKey,
+        rng::OsRng,
+    };
+    use straumr_tls::{
+        tls::CrlStore,
+        x509::{CertSigner, Certificate, CrlBuilder, DistinguishedName, Time, Validity},
+    };
+    let (from, until) = (
+        Time::utc(2024, 1, 1, 0, 0, 0),
+        Time::utc(2044, 1, 1, 0, 0, 0),
+    );
+    let validity = Validity::new(from, until);
+    let key = || BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
+    let (ca_key, client_key) = (key(), key());
+    let ca_signer = CertSigner::Ecdsa(&ca_key);
+    let ca_name = DistinguishedName::common_name("client CA");
+    let ca = Certificate::self_signed_general(&ca_signer, &ca_name, &validity, 1, true, &[]);
+    let leaf = Certificate::issue_general(
+        &ca_signer,
+        &ca_name,
+        &DistinguishedName::common_name("client"),
+        &AnyPublicKey::Ecdsa(client_key.public_key()),
+        &validity,
+        2,
+        false,
+        &["client"],
+    );
+    let own = straumr_tls::tls::Identity::new(
+        vec![leaf.unwrap().to_der().to_vec()],
+        SigningKey::Ecdsa(client_key),
+    )
+    .unwrap();
+    let mut roots = RootCertStore::new();
+    roots.add_der(ca.unwrap().to_der().to_vec()).unwrap();
+    let crls = |revoked: &[u64]| {
+        let mut crl = CrlBuilder::new(&ca_name, from, until).unwrap();
+        for &serial in revoked {
+            crl.revoke(serial.into(), from, None);
+        }
+        let mut store = CrlStore::new();
+        store.add(crl.sign(&ca_signer).unwrap());
+        store
+    };
+    for kind in ALL {
+        let id = identity();
+        let config = ServerConfig::builder(ServerPolicy::public(), id.clone())
+            .client_auth(ClientAuth::new(roots.clone(), true).unwrap())
+            .crls(crls(&[]))
+            .build()
+            .unwrap();
+        let acceptor = Acceptor::with_config(&config).unwrap();
+        let server = start(kind, acceptor.clone(), TIME, 8);
+        // A TLS 1.2 client learns of the refusal in the handshake.
+        let client = || trust_under(only(TLSv1_2), &id).identity(own.clone());
+        let mut open = connect(server.addr, client()).unwrap();
+        assert!(ask(&mut open).contains("certs=1"));
+
+        let now = acceptor.snapshot();
+        let next = now.config().to_builder().crls(crls(&[2])).build().unwrap();
+        acceptor.replace(&now, &next).unwrap();
+        assert!(ask(&mut open).contains("certs=1"));
+        let error = connect(server.addr, client()).err().unwrap();
+        assert_eq!(
+            straumr_tls::tls::Error::of(&error).and_then(straumr_tls::tls::Error::peer_alert),
+            Some(straumr_tls::tls::AlertDescription::CertificateRevoked),
+            "{kind:?}: {error:?}"
+        );
         server.finish();
     }
 }
